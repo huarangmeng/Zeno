@@ -113,7 +113,7 @@ return self Self static struct true trust try type val var while
 | `if` | 条件表达式或条件语句。 |
 | `impl` | 给类型添加方法，或声明类型实现某个接口。 |
 | `import` | 导入外部依赖或内建包的模块 / 公开项。 |
-| `in` | `for item in items` 中连接循环变量和被遍历对象。 |
+| `in` | `for (item in items)` 中连接循环变量和被遍历对象。 |
 | `interface` | 定义能力契约。 |
 | `match` | 模式匹配表达式，必须穷尽。 |
 | `module` | 可选声明当前文件所属模块；省略时由文件路径推断。 |
@@ -479,7 +479,7 @@ val owner = file;
 // file 现在不可再用
 ```
 
-`move` 不是普通表达式前缀。它只出现在参数声明、`move self`、调用实参、消费接收者、闭包捕获、`match move`、`if (expr is move pattern)`、`while (expr is move pattern)` 和 `for move` 这类所有权模式位置。`return move value` 和普通 `val owner = move value` 是无效语法；这些拥有位置直接写 `return value`、`val owner = value`。
+`move` 不是普通表达式前缀。它只出现在参数声明、`move self`、调用实参、消费接收者、闭包捕获、`match move`、`if (expr is move pattern)`、`while (expr is move pattern)` 和 `for (move item in items)` 这类所有权模式位置。`return move value` 和普通 `val owner = move value` 是无效语法；这些拥有位置直接写 `return value`、`val owner = value`。
 
 `Copy` 是显式选择：
 
@@ -639,7 +639,7 @@ Zeno 不要求用户写生命周期标注。日常表面规则是：
 ```zn
 fn checksum(data: ArraySlice<U8>) -> U32 {
     var sum: U32 = 0;
-    for byte in data {
+    for (byte in data) {
         sum = sum + byte as U32;
     }
     return sum;
@@ -650,7 +650,7 @@ fn checksum(data: ArraySlice<U8>) -> U32 {
 
 ```zn
 fn fill(mut out: ArraySlice<U8>, value: U8) {
-    for i in 0..out.len {
+    for (i in 0..out.len) {
         out[i] = value;
     }
 }
@@ -688,9 +688,9 @@ val arenaBytes = Vector<U8>.withCapacityIn(1024, mut arena); // 指定 allocator
 - 活跃视图结束后，`Vector<T>` 可以继续增长或收缩。
 - `reserve(additional)` 和 `reserveExact(additional)` 提前扩容，失败时调用当前 profile 的 `oom(layout) -> Never`。
 - `tryReserve(additional)` 和 `tryReserveExact(additional)` 返回 `Result<Unit, AllocError>`，只预留容量，不插入元素；失败时原集合内容不变。它们用于复杂流程前先保证后续 `push` 不会中途 OOM。
-- `for item in data` 对 `Array<T>`、`Vector<T>` 和 `ArraySlice<T>` 做只读元素遍历。
-- `for mut item in mut data` 对连续集合做唯一可写元素遍历。
-- `for move item in data` 消耗拥有集合，逐个移动元素；只适用于拥有的 `Array<T>` 和 `Vector<T>`，不适用于 `ArraySlice<T>`。
+- `for (item in data)` 对 `Array<T>`、`Vector<T>` 和 `ArraySlice<T>` 做只读元素遍历。
+- `for (mut item in mut data)` 对连续集合做唯一可写元素遍历。
+- `for (move item in data)` 消耗拥有集合，逐个移动元素；只适用于拥有的 `Array<T>` 和 `Vector<T>`，不适用于 `ArraySlice<T>`。
 - `splitDisjoint(parts)` 把连续集合切成互不重叠的 scoped 可写片段。它返回的 `DisjointSlices<T>` 是 view-like 值，只能局部使用，特别适合 `Thread.scope`。
 
 关联集合是标准库类型，不是语言关键字。`Map<K, V>` 和 `Set<T>` 默认使用高性能哈希表实现，元素顺序不稳定，不能依赖遍历顺序做持久化、网络协议或可复现输出。需要有序遍历时，后续可由 `OrderedMap` / `OrderedSet` 或排序后的 `Vector<T>` 表达，不能让默认 `Map` 为顺序付出隐藏成本。
@@ -757,8 +757,8 @@ if (entry.exists()) {
 
 - 默认实现使用开放寻址或等价 cache-friendly 哈希表，不为每个元素做单独堆分配。
 - 扩容和 rehash 成本只出现在 `reserve`、`tryReserve`、`insert`、`entry.insert` 等会改变容量的 API 中。
-- `for move item in set` 消耗集合并逐个移动出元素。
-- `for move pair in map` 消耗集合并逐个移动出 `(K, V)`。
+- `for (move item in set)` 消耗集合并逐个移动出元素。
+- `for (move pair in map)` 消耗集合并逐个移动出 `(K, V)`。
 - 只读遍历和可写遍历不得分配迭代器对象；迭代顺序不稳定。
 - `Map<K, V>.clone` 只在 `K: Copy` 且 `V: Copy` 时进入 v1；`Set<T>.clone` 只在 `T: Copy` 时进入 v1。
 
@@ -1011,10 +1011,13 @@ fn archive(move packet: Packet) -> I32 { ... }
 
 当所有分支产生兼容类型时，`if`、`match`、`while`、`for` 和块可以作为表达式。
 
-`if` 和 `while` 的条件必须被括号包住；`if condition { ... }` 和 `while condition { ... }` 是语法错误。
+`if` / `while` 的条件和 `for` 的 header 必须被括号包住；`if condition { ... }`、`while condition { ... }` 和 `for item in items { ... }` 是语法错误。
 
 ```zn
 val sign = if (value < 0) { -1 } else { 1 };
+for (item in items) {
+    consume(item);
+}
 ```
 
 `if (expr is pattern)` 和 `while (expr is pattern)` 使用第 15 节的 pattern 系统：
@@ -1042,7 +1045,7 @@ while (condition) {
     step();
 }
 
-for item in items {
+for (item in items) {
     visit(item);
 }
 ```
@@ -1052,7 +1055,7 @@ for item in items {
 只读遍历：
 
 ```zn
-for item in items {
+for (item in items) {
     inspect(item);
 }
 ```
@@ -1064,7 +1067,7 @@ for item in items {
 可写遍历：
 
 ```zn
-for mut item in mut items {
+for (mut item in mut items) {
     item = normalize(item);
 }
 ```
@@ -1076,12 +1079,12 @@ for mut item in mut items {
 消耗遍历：
 
 ```zn
-for move item in items {
+for (move item in items) {
     consume(move item);
 }
 ```
 
-- 右侧必须是拥有集合。循环模式中的 `for move` 已经表示消耗右侧拥有者，右侧表达式不再写 `move items`。
+- 右侧必须是拥有集合。循环模式中的 `for (move item in items)` 已经表示消耗右侧拥有者，右侧表达式不再写 `move items`。
 - `ArraySlice<T>` 不能消耗遍历，因为它不拥有元素。
 - 每次迭代把一个元素移动到 `item`；如果 `item` 没有继续移动出去，它会在该次迭代结束时销毁。
 - 循环正常结束后，集合的元素都已被移动或销毁，原集合绑定不可再用。
@@ -1090,7 +1093,7 @@ for move item in items {
 整数范围遍历：
 
 ```zn
-for i in 0..data.len {
+for (i in 0..data.len) {
     sum = sum + data[i];
 }
 ```
@@ -1107,17 +1110,17 @@ interface Iterator<T> {
     fn next(mut self) -> Option<T>;
 }
 
-for move item in iterator {
+for (move item in iterator) {
     consume(move item);
 }
 ```
 
 - `Iterator<T>` 表示拥有或生成 `T` 值的流。
 - `next(mut self)` 最多产生一个拥有的 `T`；`None` 表示结束。
-- `for move item in iterator` 消费迭代器对象，循环内每个 `item` 都是拥有值。
-- 命名的非 `Copy` 迭代器作为循环源时，由 `for move` 模式触发所有权转移；循环后原迭代器不可再用。
+- `for (move item in iterator)` 消费迭代器对象，循环内每个 `item` 都是拥有值。
+- 命名的非 `Copy` 迭代器作为循环源时，由 `for (move item in iterator)` 模式触发所有权转移；循环后原迭代器不可再用。
 - `Iterator<T>` 默认走静态派发和内联；只有显式使用 `Box<Iterator<T>>` 或 `Shared<Iterator<T>>` 这类接口拥有者时才产生动态派发。
-- `Iterator<T>` 不替代核心集合的只读/可写元素遍历。`for item in array` 和 `for mut item in mut array` 仍然直接 lower，避免把短期元素访问装进 `Option` 或堆对象。
+- `Iterator<T>` 不替代核心集合的只读/可写元素遍历。`for (item in array)` 和 `for (mut item in mut array)` 仍然直接 lower，避免把短期元素访问装进 `Option` 或堆对象。
 - 自定义容器如果要提供拥有式遍历，可以暴露自己的迭代器类型，并让该迭代器实现 `Iterator<T>`。
 
 Zeno v1 不提供 `defer` 关键字。作用域清理统一由 RAII、`destroy` 和 guard 类型表达：
@@ -1875,7 +1878,7 @@ fn panicHandler(info: PanicInfo) -> Never {
     log(info.location().file());
 
     var frames = info.stack();
-    for move frame in frames {
+    for (move frame in frames) {
         logAddress(frame.instructionPointer());
     }
 
@@ -2187,7 +2190,7 @@ fn readByte(address: USize) -> U8 {
 - 接口派发：显式接口拥有者 `Box<Writer>` / `Shared<Writer>`。`writer: Writer` 和 `W: Writer` 都是静态约束，不属于动态派发成本。
 - 锁：`Mutex`、`RwLock`、`Once` 或等价 guard 类型。
 - 原子操作：`Atomic<T>`。
-- 非 `Copy` 值的所有权转移：被调用函数签名中的 `move` 参数、方法签名中的 `move self`、`match move`、`for move` 或 `move` 闭包捕获。
+- 非 `Copy` 值的所有权转移：被调用函数签名中的 `move` 参数、方法签名中的 `move self`、`match move`、`for (move item in items)` 或 `move` 闭包捕获。
 - 逃逸 callable 分配：显式 `Box<Fn<...>>`、`Box<MutFn<...>>`、`Box<OnceFn<...>>` 或任务类型。
 - 底层信任边界：`trust`。
 - 任务运行时 / executor：显式 `Runtime`、`Executor`、`TaskGroup` 或等价类型。

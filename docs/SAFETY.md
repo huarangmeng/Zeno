@@ -45,7 +45,7 @@ Zeno 不暴露用户 `unsafe` 模式。和原始地址、C ABI、硬件交互相
 
 - 任意时刻只有一个拥有者。
 - 不能隐式复制。
-- 所有权转移由拥有位置表达：赋值、绑定、返回和字段初始化可以自动移动；函数 / 方法 `move` 参数从已有命名位置接收所有权时必须在调用点写 `move value`；`move self` 方法从已有命名接收者接收所有权时必须写 `move receiver.method()`；`match move`、`for move` 和 `move` 闭包捕获也会触发所有权转移。
+- 所有权转移由拥有位置表达：赋值、绑定、返回和字段初始化可以自动移动；函数 / 方法 `move` 参数从已有命名位置接收所有权时必须在调用点写 `move value`；`move self` 方法从已有命名接收者接收所有权时必须写 `move receiver.method()`；`match move`、`for (move item in items)` 和 `move` 闭包捕获也会触发所有权转移。
 - 被移动后的绑定不可再用。
 - 活跃拥有者会被销毁一次。
 - 部分初始化状态会记录哪些字段需要销毁。
@@ -284,14 +284,14 @@ fn pushAfterView(mut allocator: GlobalAllocator) -> Result<Unit, AllocError> {
 - 动态索引需要检查，除非编译器能证明范围安全。
 - `Array<T>`、`Vector<T>` 或 `ArraySlice<T>` 上的典型范围循环应消除冗余边界检查。
 - 拆分 API 必须证明可写访问不重叠。
-- `for item in data` 不移动非 `Copy` 元素，只创建只读元素访问。
-- `for mut item in mut data` 在循环体内持有当前元素的唯一可写访问；循环期间不能结构性修改同一个 `Vector<T>`。
-- `for move item in data` 只能用于拥有集合，提前退出时必须销毁尚未迭代的元素。
+- `for (item in data)` 不移动非 `Copy` 元素，只创建只读元素访问。
+- `for (mut item in mut data)` 在循环体内持有当前元素的唯一可写访问；循环期间不能结构性修改同一个 `Vector<T>`。
+- `for (move item in data)` 只能用于拥有集合，提前退出时必须销毁尚未迭代的元素。
 
 示例：
 
 ```zn
-for i in 0..data.len {
+for (i in 0..data.len) {
     sum = sum + data[i]; // 边界检查应被消除
 }
 ```

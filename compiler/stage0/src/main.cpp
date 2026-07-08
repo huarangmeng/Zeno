@@ -591,7 +591,7 @@ std::vector<Diagnostic> lexicalAndSyntaxDiagnostics(const SourceText &source) {
         add("E0004", "unsafe blocks are not part of Zeno user syntax", line, startColumn);
       } else if (ident == "defer") {
         add("E0004", "defer is not a Zeno keyword; use a RAII guard with destroy", line, startColumn);
-      } else if (ident == "if" || ident == "while") {
+      } else if (ident == "if" || ident == "while" || ident == "for") {
         std::size_t previous = identStart;
         while (previous > 0 && std::isspace(static_cast<unsigned char>(source.text[previous - 1]))) {
           --previous;
@@ -623,7 +623,8 @@ std::vector<Diagnostic> lexicalAndSyntaxDiagnostics(const SourceText &source) {
         }
         if ((statementStart || expressionStart) &&
             (lookahead >= source.text.size() || source.text[lookahead] != '(')) {
-          add("E0003", ident + " condition must be parenthesized", line, startColumn);
+          const std::string noun = ident == "for" ? "header" : "condition";
+          add("E0003", ident + " " + noun + " must be parenthesized", line, startColumn);
         }
       }
       continue;
@@ -1006,6 +1007,145 @@ struct EnumVariantShape {
   std::size_t payloadArity = 0;
 };
 
+struct SemanticSyntaxBinding {
+  int lineNo = 1;
+  std::string name;
+};
+
+struct SemanticSyntaxForLoop {
+  int lineNo = 1;
+  std::string itemName;
+  std::string itemMode;
+  std::string sourceName;
+  std::string iterableMode;
+};
+
+struct SemanticSyntaxCondition {
+  int lineNo = 1;
+  std::string control;
+  std::string kind;
+  std::string sourceExpr;
+};
+
+struct SemanticSyntaxLocalBinding {
+  int lineNo = 1;
+  std::string kind;
+  std::string name;
+  std::string type;
+  bool hasInitializer = false;
+};
+
+struct SemanticSyntaxDestroyPatternMove {
+  int lineNo = 1;
+  std::string typeName;
+};
+
+struct SemanticSyntaxRefutableValPattern {
+  int lineNo = 1;
+  std::string pattern;
+};
+
+struct SemanticSyntaxAsyncMutCallBinding {
+  int lineNo = 1;
+  std::string name;
+  std::string expr;
+};
+
+struct SemanticSyntaxAssignment {
+  int lineNo = 1;
+  std::string target;
+  std::string op;
+  std::string expr;
+  std::string sourceExpr;
+};
+
+struct SemanticSyntaxReturnField {
+  int lineNo = 1;
+  std::string receiver;
+  std::string field;
+  std::string expr;
+};
+
+struct SemanticSyntaxMoveUse {
+  int lineNo = 1;
+  std::string name;
+  std::string reason;
+};
+
+struct SemanticSyntaxMethodCall {
+  int lineNo = 1;
+  std::string receiver;
+  std::string receiverExpr;
+  std::string method;
+  std::string mode;
+  std::vector<std::string> args;
+  std::vector<std::string> modes;
+};
+
+struct SemanticSyntaxIndexReturn {
+  int lineNo = 1;
+  std::string base;
+  std::string expr;
+};
+
+struct SemanticSyntaxMethodReturn {
+  int lineNo = 1;
+  std::string method;
+  std::string expr;
+};
+
+struct SemanticSyntaxCall {
+  int lineNo = 1;
+  std::string callee;
+  std::vector<std::string> args;
+  std::vector<std::string> sources;
+  std::vector<std::string> modes;
+};
+
+struct SemanticSyntaxIndexAccess {
+  int lineNo = 1;
+  std::string base;
+  std::string index;
+};
+
+struct SemanticSyntaxTypeStaticCall {
+  int lineNo = 1;
+  std::string targetType;
+  std::string method;
+};
+
+struct SemanticSyntaxAwaitExpression {
+  int lineNo = 1;
+  std::string expr;
+};
+
+struct SemanticSyntaxCallReturn {
+  int lineNo = 1;
+  std::string callee;
+  std::vector<std::string> args;
+  std::vector<std::string> modes;
+};
+
+std::vector<SemanticSyntaxBinding> semanticSyntaxBindings(const SourceText &source);
+std::vector<SemanticSyntaxForLoop> semanticSyntaxForLoops(const SourceText &source);
+std::vector<SemanticSyntaxCondition> semanticSyntaxConditions(const SourceText &source);
+std::vector<SemanticSyntaxLocalBinding> semanticSyntaxLocalBindings(const SourceText &source);
+std::vector<SemanticSyntaxDestroyPatternMove> semanticSyntaxDestroyPatternMoves(const SourceText &source);
+std::vector<SemanticSyntaxRefutableValPattern> semanticSyntaxRefutableValPatterns(const SourceText &source);
+std::vector<SemanticSyntaxAsyncMutCallBinding> semanticSyntaxAsyncMutCallBindings(const SourceText &source);
+std::vector<SemanticSyntaxAssignment> semanticSyntaxAssignments(const SourceText &source);
+std::vector<SemanticSyntaxReturnField> semanticSyntaxReturnFields(const SourceText &source);
+std::vector<SemanticSyntaxMoveUse> semanticSyntaxMoveUses(const SourceText &source);
+std::vector<SemanticSyntaxMethodCall> semanticSyntaxMethodCalls(const SourceText &source);
+std::vector<SemanticSyntaxIndexReturn> semanticSyntaxIndexReturns(const SourceText &source);
+std::vector<SemanticSyntaxMethodReturn> semanticSyntaxMethodReturns(const SourceText &source);
+std::vector<SemanticSyntaxCall> semanticSyntaxCalls(const SourceText &source);
+std::vector<SemanticSyntaxIndexAccess> semanticSyntaxIndexAccesses(const SourceText &source);
+std::vector<SemanticSyntaxTypeStaticCall> semanticSyntaxTypeStaticCalls(const SourceText &source);
+std::vector<SemanticSyntaxAwaitExpression> semanticSyntaxAwaitExpressions(const SourceText &source);
+std::vector<SemanticSyntaxCallReturn> semanticSyntaxCallReturns(const SourceText &source);
+std::optional<std::string> semanticSyntaxNamedExpression(std::string fact);
+
 std::optional<ExportAttribute> exportAttributeFromLine(const std::string &line) {
   const std::regex pattern(R"re(@export\s*\(\s*"([^"]+)")re");
   if (auto match = matchRegex(line, pattern)) {
@@ -1088,6 +1228,80 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
   std::set<std::string> directAllocatingFunctions;
   std::set<std::string> allocatingReachableFunctions;
   std::map<std::string, int> exportedSymbols;
+  std::map<int, std::vector<std::string>> semanticSyntaxBindingNamesByLine;
+  for (const auto &binding : semanticSyntaxBindings(source)) {
+    if (!binding.name.empty() && binding.name != "_") {
+      semanticSyntaxBindingNamesByLine[binding.lineNo].push_back(binding.name);
+    }
+  }
+  std::map<int, std::vector<SemanticSyntaxForLoop>> semanticSyntaxForLoopsByLine;
+  for (const auto &loop : semanticSyntaxForLoops(source)) {
+    semanticSyntaxForLoopsByLine[loop.lineNo].push_back(loop);
+  }
+  std::map<int, std::vector<SemanticSyntaxCondition>> semanticSyntaxConditionsByLine;
+  for (const auto &condition : semanticSyntaxConditions(source)) {
+    semanticSyntaxConditionsByLine[condition.lineNo].push_back(condition);
+  }
+  std::map<int, std::vector<SemanticSyntaxLocalBinding>> semanticSyntaxLocalBindingsByLine;
+  for (const auto &binding : semanticSyntaxLocalBindings(source)) {
+    semanticSyntaxLocalBindingsByLine[binding.lineNo].push_back(binding);
+  }
+  std::map<int, std::vector<SemanticSyntaxDestroyPatternMove>> semanticSyntaxDestroyPatternMovesByLine;
+  for (const auto &move : semanticSyntaxDestroyPatternMoves(source)) {
+    semanticSyntaxDestroyPatternMovesByLine[move.lineNo].push_back(move);
+  }
+  std::map<int, std::vector<SemanticSyntaxRefutableValPattern>> semanticSyntaxRefutableValPatternsByLine;
+  for (const auto &pattern : semanticSyntaxRefutableValPatterns(source)) {
+    semanticSyntaxRefutableValPatternsByLine[pattern.lineNo].push_back(pattern);
+  }
+  std::map<int, std::vector<SemanticSyntaxAsyncMutCallBinding>> semanticSyntaxAsyncMutCallBindingsByLine;
+  for (const auto &binding : semanticSyntaxAsyncMutCallBindings(source)) {
+    semanticSyntaxAsyncMutCallBindingsByLine[binding.lineNo].push_back(binding);
+  }
+  std::map<int, std::vector<SemanticSyntaxAssignment>> semanticSyntaxAssignmentsByLine;
+  for (const auto &assignment : semanticSyntaxAssignments(source)) {
+    semanticSyntaxAssignmentsByLine[assignment.lineNo].push_back(assignment);
+  }
+  std::map<int, std::vector<SemanticSyntaxReturnField>> semanticSyntaxReturnFieldsByLine;
+  for (const auto &returnField : semanticSyntaxReturnFields(source)) {
+    semanticSyntaxReturnFieldsByLine[returnField.lineNo].push_back(returnField);
+  }
+  std::map<int, std::vector<SemanticSyntaxMoveUse>> semanticSyntaxMoveUsesByLine;
+  for (const auto &moveUse : semanticSyntaxMoveUses(source)) {
+    semanticSyntaxMoveUsesByLine[moveUse.lineNo].push_back(moveUse);
+  }
+  std::map<int, std::vector<SemanticSyntaxMethodCall>> semanticSyntaxMethodCallsByLine;
+  for (const auto &methodCall : semanticSyntaxMethodCalls(source)) {
+    semanticSyntaxMethodCallsByLine[methodCall.lineNo].push_back(methodCall);
+  }
+  std::map<int, std::vector<SemanticSyntaxIndexReturn>> semanticSyntaxIndexReturnsByLine;
+  for (const auto &indexReturn : semanticSyntaxIndexReturns(source)) {
+    semanticSyntaxIndexReturnsByLine[indexReturn.lineNo].push_back(indexReturn);
+  }
+  std::map<int, std::vector<SemanticSyntaxMethodReturn>> semanticSyntaxMethodReturnsByLine;
+  for (const auto &methodReturn : semanticSyntaxMethodReturns(source)) {
+    semanticSyntaxMethodReturnsByLine[methodReturn.lineNo].push_back(methodReturn);
+  }
+  std::map<int, std::vector<SemanticSyntaxCall>> semanticSyntaxCallsByLine;
+  for (const auto &call : semanticSyntaxCalls(source)) {
+    semanticSyntaxCallsByLine[call.lineNo].push_back(call);
+  }
+  std::map<int, std::vector<SemanticSyntaxIndexAccess>> semanticSyntaxIndexAccessesByLine;
+  for (const auto &indexAccess : semanticSyntaxIndexAccesses(source)) {
+    semanticSyntaxIndexAccessesByLine[indexAccess.lineNo].push_back(indexAccess);
+  }
+  std::map<int, std::vector<SemanticSyntaxTypeStaticCall>> semanticSyntaxTypeStaticCallsByLine;
+  for (const auto &call : semanticSyntaxTypeStaticCalls(source)) {
+    semanticSyntaxTypeStaticCallsByLine[call.lineNo].push_back(call);
+  }
+  std::map<int, std::vector<SemanticSyntaxAwaitExpression>> semanticSyntaxAwaitExpressionsByLine;
+  for (const auto &awaitExpression : semanticSyntaxAwaitExpressions(source)) {
+    semanticSyntaxAwaitExpressionsByLine[awaitExpression.lineNo].push_back(awaitExpression);
+  }
+  std::map<int, std::vector<SemanticSyntaxCallReturn>> semanticSyntaxCallReturnsByLine;
+  for (const auto &callReturn : semanticSyntaxCallReturns(source)) {
+    semanticSyntaxCallReturnsByLine[callReturn.lineNo].push_back(callReturn);
+  }
 
   const std::regex fnPattern(R"(^\s*(?:pub\s+|private\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^()]*>)?\s*\(([^)]*)\))");
   const std::regex topFnPattern(R"(^\s*(pub\s+|private\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)(<[^()]*>)?\s*\(([^)]*)\)\s*(?:->\s*([A-Za-z_][A-Za-z0-9_]*(?:<[^()]*>)?))?)");
@@ -1099,19 +1313,8 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
   const std::regex valPattern(R"(^\s*val\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^=;]+))?\s*=\s*(.+);)");
   const std::regex valTuplePattern(R"(^\s*val\s*\(([^)]*)\)\s*=\s*(.+);)");
   const std::regex valStartPattern(R"(^\s*val\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^=;]+))?\s*=)");
-  const std::regex valUninitPattern(R"(^\s*val\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^=;]+);)");
   const std::regex closureValPattern(R"(^\s*(val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(move\s+)?\(\)\s*(?:->\s*[A-Za-z_][A-Za-z0-9_]*)?\s*\{)");
   const std::regex varInitPattern(R"(^\s*var\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^=;]+))?\s*=\s*(.+);)");
-  const std::regex varUninitPattern(R"(^\s*var\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^=;]+);)");
-  const std::regex assignPattern(R"(^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=)");
-  const std::regex assignValuePattern(R"(^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);)");
-  const std::regex callPattern(R"(([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*;)");
-  const std::regex ifConditionPattern(R"(^\s*if\s*\((.+)\)\s*\{)");
-  const std::regex whileConditionPattern(R"(^\s*while\s*\((.+)\)\s*\{)");
-  const std::regex forItemPattern(R"(^\s*for\s+(?:move\s+|mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+in\b)");
-  const std::regex mutCallPattern(R"(\bmut\s+([A-Za-z_][A-Za-z0-9_]*)\.)");
-  const std::regex moveUsePattern(R"(\bmove\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
-  const std::regex returnFieldPattern(R"(\breturn\s+([A-Za-z_][A-Za-z0-9_]*)\.)");
   const std::regex interfacePattern(R"(^\s*interface\s+([A-Za-z_][A-Za-z0-9_]*))");
   const std::regex fieldPattern(R"(^\s*(?:pub\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,;]+),?)");
   const std::regex staticDeclPattern(R"(^\s*static\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*([^=;]+))");
@@ -1476,6 +1679,44 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     };
     auto simpleExpressionType = [&](std::string expr) -> std::optional<std::string> {
       expr = trim(expr);
+      if (startsWith(expr, "move:")) expr = trim(expr.substr(5));
+      if (startsWith(expr, "mut:")) expr = trim(expr.substr(4));
+      if (startsWith(expr, "name:")) expr = trim(expr.substr(5));
+      if (startsWith(expr, "int-literal:")) return "IntLiteral";
+      if (startsWith(expr, "float-literal:")) return "FloatLiteral";
+      if (startsWith(expr, "bool-literal:")) return "Bool";
+      if (expr == "string-literal") return "StringSlice";
+      if (expr == "char-literal") return "Char";
+      if (startsWith(expr, "struct-literal:")) {
+        const std::string typeName = trim(expr.substr(15));
+        if (structFields.count(typeName)) return typeName;
+      }
+      if (startsWith(expr, "variant-literal:")) {
+        const std::string constructor = trim(expr.substr(16));
+        const std::size_t dot = constructor.find('.');
+        if (dot != std::string::npos) {
+          const std::string enumName = constructor.substr(0, dot);
+          const std::string variantName = constructor.substr(dot + 1);
+          if (enumVariants.count(enumName) && enumVariants[enumName].count(variantName)) return enumName;
+        }
+      }
+      if (startsWith(expr, "variant-value:")) {
+        const std::string constructor = trim(expr.substr(14));
+        const std::size_t dot = constructor.find('.');
+        if (dot != std::string::npos) {
+          const std::string enumName = constructor.substr(0, dot);
+          const std::string variantName = constructor.substr(dot + 1);
+          if (enumVariants.count(enumName) && enumVariants[enumName].count(variantName)) return enumName;
+        }
+      }
+      if (startsWith(expr, "call:")) {
+        const std::string callee = trim(expr.substr(5));
+        if (!genericFunctionNames.count(callee) && functionReturnTypeLists.count(callee) &&
+            functionReturnTypeLists[callee].size() == 1) {
+          const std::string returnType = normalizeSignatureType(functionReturnTypeLists[callee].front());
+          if (!returnType.empty()) return returnType;
+        }
+      }
       if (startsWith(expr, "move ")) expr = trim(expr.substr(5));
       if (startsWith(expr, "mut ")) expr = trim(expr.substr(4));
       if (expr == "true" || expr == "false") return "Bool";
@@ -1550,8 +1791,13 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     };
     auto checkKnownIdentifierExpression = [&](std::string expr) {
       expr = trim(expr);
+      if (expr == "block" || expr == "closure" || expr == "tuple" || expr == "unit") return;
       if (startsWith(expr, "move ")) expr = trim(expr.substr(5));
       if (startsWith(expr, "mut ")) expr = trim(expr.substr(4));
+      if (startsWith(expr, "move:")) expr = trim(expr.substr(5));
+      if (startsWith(expr, "mut:")) expr = trim(expr.substr(4));
+      if (startsWith(expr, "name:")) expr = trim(expr.substr(5));
+      if (contains(expr, ":")) return;
       static const std::regex plainIdentifierPattern(R"(^[A-Za-z_][A-Za-z0-9_]*$)");
       if (!std::regex_match(expr, plainIdentifierPattern)) return;
       if (variableTypes.count(expr) || valBindings.count(expr) || topLevelValueNames.count(expr) ||
@@ -1772,6 +2018,136 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
                         displayExpressionType(*leftType) + " and " + displayExpressionType(*rightType));
       }
     };
+    auto findTopLevelComparisonOperator = [&](const std::string &expr) -> std::optional<std::pair<std::size_t, std::string>> {
+      bool inString = false;
+      int parenDepth = 0;
+      int bracketDepth = 0;
+      int braceDepth = 0;
+      std::optional<std::pair<std::size_t, std::string>> found;
+      for (std::size_t i = 0; i < expr.size(); ++i) {
+        const char c = expr[i];
+        if (c == '"' && (i == 0 || expr[i - 1] != '\\')) {
+          inString = !inString;
+          continue;
+        }
+        if (inString) continue;
+        if (c == '(') {
+          ++parenDepth;
+          continue;
+        }
+        if (c == ')') {
+          --parenDepth;
+          continue;
+        }
+        if (c == '[') {
+          ++bracketDepth;
+          continue;
+        }
+        if (c == ']') {
+          --bracketDepth;
+          continue;
+        }
+        if (c == '{') {
+          ++braceDepth;
+          continue;
+        }
+        if (c == '}') {
+          --braceDepth;
+          continue;
+        }
+        if (parenDepth != 0 || bracketDepth != 0 || braceDepth != 0) continue;
+        std::string op;
+        if (i + 1 < expr.size()) {
+          const std::string two = expr.substr(i, 2);
+          if (two == "==" || two == "!=" || two == "<=" || two == ">=") op = two;
+        }
+        if (op.empty() && (c == '<' || c == '>')) op = std::string(1, c);
+        if (op.empty()) continue;
+        if (found) return std::nullopt;
+        found = std::make_pair(i, op);
+        if (op.size() == 2) ++i;
+      }
+      return found;
+    };
+    auto findTopLevelAssignmentOperator = [&](const std::string &expr) -> std::optional<std::size_t> {
+      bool inString = false;
+      int parenDepth = 0;
+      int bracketDepth = 0;
+      int braceDepth = 0;
+      for (std::size_t i = 0; i < expr.size(); ++i) {
+        const char c = expr[i];
+        if (c == '"' && (i == 0 || expr[i - 1] != '\\')) {
+          inString = !inString;
+          continue;
+        }
+        if (inString) continue;
+        if (c == '(') {
+          ++parenDepth;
+          continue;
+        }
+        if (c == ')') {
+          --parenDepth;
+          continue;
+        }
+        if (c == '[') {
+          ++bracketDepth;
+          continue;
+        }
+        if (c == ']') {
+          --bracketDepth;
+          continue;
+        }
+        if (c == '{') {
+          ++braceDepth;
+          continue;
+        }
+        if (c == '}') {
+          --braceDepth;
+          continue;
+        }
+        if (parenDepth != 0 || bracketDepth != 0 || braceDepth != 0) continue;
+        if (c != '=') continue;
+        const char before = i > 0 ? expr[i - 1] : '\0';
+        const char after = i + 1 < expr.size() ? expr[i + 1] : '\0';
+        if (before == '=' || before == '!' || before == '<' || before == '>' || after == '=' || after == '>') {
+          continue;
+        }
+        return i;
+      }
+      return std::nullopt;
+    };
+    auto constructorPatternLikeBindingPayload = [&](const std::string &expr) -> bool {
+      const std::regex constructorPattern(R"((?:^|[^A-Za-z0-9_\.])(?:[A-Z][A-Za-z0-9_]*\.)?[A-Z][A-Za-z0-9_]*\s*\(([^()]*)\)\s*$)");
+      const auto match = matchRegex(trim(expr), constructorPattern);
+      if (!match) return false;
+      for (const auto &arg : splitArguments((*match)[1])) {
+        const std::string name = trim(arg);
+        if (name == "_") return true;
+        if (!std::regex_match(name, std::regex(R"([a-z_][A-Za-z0-9_]*)"))) continue;
+        if (variableTypes.count(name) || valBindings.count(name) || topLevelValueNames.count(name) ||
+            enumVariantValueNames.count(name) || constGenericValueNames.count(name)) {
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
+    auto checkConditionOperatorBoundary = [&](const std::string &condition) {
+      const std::string expr = trim(condition);
+      if (findTopLevelAssignmentOperator(expr)) {
+        add("E0003", "condition cannot use assignment; use == for equality or is for pattern tests");
+        return true;
+      }
+      const auto op = findTopLevelComparisonOperator(expr);
+      if (!op || (op->second != "==" && op->second != "!=")) return false;
+      const std::string left = trim(std::string_view(expr).substr(0, op->first));
+      const std::string right = trim(std::string_view(expr).substr(op->first + op->second.size()));
+      if (constructorPatternLikeBindingPayload(left) || constructorPatternLikeBindingPayload(right)) {
+        add("E0003", "pattern tests must use is; comparison operators cannot bind pattern names");
+        return true;
+      }
+      return false;
+    };
     auto checkInitializerType = [&](const std::string &declaredType, const std::string &rhs) {
       const std::string targetType = normalizeSignatureType(declaredType);
       if (targetType.empty()) return;
@@ -1928,6 +2304,7 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     };
     auto checkConditionType = [&](const std::string &kind, const std::string &condition) {
       const std::string expr = trim(condition);
+      if (checkConditionOperatorBoundary(expr)) return;
       if (matchRegex(expr, std::regex(R"(^.+\s+is\s+(?:(?:move|mut)\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?\s*\([^)]*\)$)"))) return;
       const auto exprType = simpleExpressionType(expr);
       if (!exprType) {
@@ -2363,18 +2740,17 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
          it != std::sregex_iterator(); ++it) {
       constGenericValueNames.insert((*it)[1]);
     }
-    const std::regex patternBindingPattern(R"(^\s*(?:if|while)\s*\(.+\s+is\s+(?:move\s+|mut\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\)\s*\{)");
-    if (auto binding = matchRegex(trimmed, patternBindingPattern)) {
-      variableTypes[(*binding)[1]] = "Unknown";
+    if (auto bindings = semanticSyntaxBindingNamesByLine.find(lineNo);
+        bindings != semanticSyntaxBindingNamesByLine.end()) {
+      for (const auto &name : bindings->second) variableTypes[name] = "Unknown";
     }
-    if (auto forItem = matchRegex(trimmed, forItemPattern)) {
-      variableTypes[(*forItem)[1]] = "Unknown";
-    }
-    if (auto condition = matchRegex(trimmed, ifConditionPattern)) {
-      checkConditionType("if", (*condition)[1]);
-    }
-    if (auto condition = matchRegex(trimmed, whileConditionPattern)) {
-      checkConditionType("while", (*condition)[1]);
+    if (auto conditions = semanticSyntaxConditionsByLine.find(lineNo);
+        conditions != semanticSyntaxConditionsByLine.end()) {
+      for (const auto &condition : conditions->second) {
+        if (condition.kind != "expr" || condition.sourceExpr.empty()) continue;
+        const std::string control = startsWith(condition.control, "while") ? "while" : "if";
+        checkConditionType(control, condition.sourceExpr);
+      }
     }
     if (startsWith(trimmed, "const ")) {
       for (const auto &fnName : ctfeUnsafeFunctions) {
@@ -2449,7 +2825,7 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     }
     if (inDestroy) {
       if (contains(trimmed, "try ")) add("E0405", "destroy cannot use try");
-      if (contains(trimmed, "await ")) add("E0405", "destroy cannot use await");
+      if (semanticSyntaxAwaitExpressionsByLine.count(lineNo)) add("E0405", "destroy cannot use await");
       if (contains(trimmed, "panic(")) add("E0405", "destroy cannot call panic");
       if (allocatingApiMessage(trimmed)) add("E0405", "destroy cannot allocate");
       if (callsReachableFunction(trimmed, panicReachableFunctions)) add("E0405", "destroy cannot call panic");
@@ -2473,8 +2849,8 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     if (contains(trimmed, "try U8.fromChecked(") && !contains(trimmed, ".okOr(") && !contains(trimmed, ".okOrElse(")) {
       add("E0301", "try on Option in Result function requires explicit okOr or okOrElse");
     }
-    if (std::regex_search(trimmed, std::regex(R"(^\s*val\s+(?:move\s+|mut\s+)?[A-Z][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\([^)]*\)\s*=)"))) {
-      add("E0507", "refutable pattern is not allowed in val; use match or if (value is Pattern)");
+    if (semanticSyntaxRefutableValPatternsByLine.count(lineNo)) {
+      add("E0507", "refutable pattern is not allowed in val; use match or if (expr is Pattern)");
     }
     if (freestandingProfile && contains(trimmed, ".withCapacity(") && !contains(trimmed, ".withCapacityIn(")) {
       add("E1002", "no profile default allocator is available; use withCapacityIn");
@@ -2484,32 +2860,32 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         contains(source.text, "impl Consumer<Message> for MultiConsumer")) {
       add("E0307", "cannot infer T; MultiConsumer implements multiple Consumer<T> instances");
     }
-    const std::regex forPattern(R"(^\s*for\s+(mut\s+|move\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{)");
-    if (auto forLoop = matchRegex(trimmed, forPattern)) {
-      const std::string mode = (*forLoop)[1];
-      const std::string itemName = (*forLoop)[2];
-      const bool sourceMut = (*forLoop)[3].matched;
-      const std::string sourceName = (*forLoop)[4];
-      const std::string sourceType = variableTypes[sourceName];
-      const bool itemMut = contains(mode, "mut");
-      const bool itemMove = contains(mode, "move");
-      if (itemMut && !sourceMut) {
-        add("E0503", "for mut item requires `mut` source access");
-      }
-      if (itemMove) {
-        if (startsWith(sourceType, "ArraySlice<")) {
-          add("E0503", "iteration requires an owning Array or Vector source");
+    if (auto forLoops = semanticSyntaxForLoopsByLine.find(lineNo);
+        forLoops != semanticSyntaxForLoopsByLine.end()) {
+      for (const auto &forLoop : forLoops->second) {
+        if (forLoop.sourceName.empty()) continue;
+        const std::string sourceType = variableTypes[forLoop.sourceName];
+        const bool itemMut = forLoop.itemMode == "mut";
+        const bool itemMove = forLoop.itemMode == "move";
+        const bool sourceMut = forLoop.iterableMode == "mut";
+        if (itemMut && !sourceMut) {
+          add("E0503", "for (mut item in source) requires `mut` source access");
         }
-        movedBindings.insert(sourceName);
-        if (startsWith(sourceType, "Vector<")) {
-          movedBindingMessages[sourceName] = "use of moved collection after consuming for iteration";
-        } else if (destroyTypes.count(sourceType)) {
-          movedBindingMessages[sourceName] = "use of moved iterator after consuming for iteration";
-        }
-      } else if (!itemMut) {
-        readOnlyLoopItems.insert(itemName);
-        if (destroyTypes.count(sourceType)) {
-          add("E0503", "Iterator traversal yields owned values; use `for move " + itemName + " in " + sourceName + "`");
+        if (itemMove) {
+          if (startsWith(sourceType, "ArraySlice<")) {
+            add("E0503", "iteration requires an owning Array or Vector source");
+          }
+          movedBindings.insert(forLoop.sourceName);
+          if (startsWith(sourceType, "Vector<")) {
+            movedBindingMessages[forLoop.sourceName] = "use of moved collection after consuming for iteration";
+          } else if (destroyTypes.count(sourceType)) {
+            movedBindingMessages[forLoop.sourceName] = "use of moved iterator after consuming for iteration";
+          }
+        } else if (!itemMut) {
+          readOnlyLoopItems.insert(forLoop.itemName);
+          if (destroyTypes.count(sourceType)) {
+            add("E0503", "Iterator traversal yields owned values; use `for (move " + forLoop.itemName + " in " + forLoop.sourceName + ")`");
+          }
         }
       }
     }
@@ -2519,17 +2895,33 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       taskHandles.insert(taskName);
       variableTypes[taskName] = "Task";
     }
-    if (inAsyncFunction && contains(trimmed, ".blockOn(")) {
-      add("E0521", "blockOn is only allowed in synchronous contexts; use await task");
+    if (inAsyncFunction) {
+      if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+          methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+        for (const auto &methodCall : methodCalls->second) {
+          if (methodCall.method == "blockOn") {
+            add("E0521", "blockOn is only allowed in synchronous contexts; use await task");
+            break;
+          }
+        }
+      }
     }
-    if (inAsyncFunction && std::regex_search(trimmed, std::regex(R"(^\s*val\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*mut\s+[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\()"))) {
+    if (inAsyncFunction && semanticSyntaxAsyncMutCallBindingsByLine.count(lineNo)) {
       add("E0522", "async mut self call must be immediately awaited");
     }
-    if (contains(trimmed, "await ")) {
+    if (semanticSyntaxAwaitExpressionsByLine.count(lineNo)) {
       asyncSawAwait = true;
     }
-    if (currentSelfMode == "read" && std::regex_search(trimmed, std::regex(R"(^\s*self\.[A-Za-z_][A-Za-z0-9_]*\s*=)"))) {
-      add("E0406", "self is read-only");
+    if (currentSelfMode == "read") {
+      if (auto assignments = semanticSyntaxAssignmentsByLine.find(lineNo);
+          assignments != semanticSyntaxAssignmentsByLine.end()) {
+        for (const auto &assignment : assignments->second) {
+          if (startsWith(trim(assignment.target), "self.")) {
+            add("E0406", "self is read-only");
+            break;
+          }
+        }
+      }
     }
     if (contains(trimmed, "return Vector<") && contains(trimmed, ".withCapacityIn(") && contains(trimmed, "mut arena")) {
       add("E0502", "scoped allocation escapes allocator");
@@ -2581,24 +2973,49 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       }
     }
     for (const auto &taskName : taskHandles) {
-      if (contains(trimmed, ".blockOn(" + taskName + ")")) {
-        add("E0521", "blockOn consumes the task handle; use move " + taskName);
-      }
-      if (contains(trimmed, ".blockOn(move " + taskName + ")") || contains(trimmed, "await " + taskName) ||
-          contains(trimmed, "move " + taskName + ".cancel()") || contains(trimmed, "move " + taskName + ".detach()")) {
-        if (settledTaskHandles.count(taskName) && contains(trimmed, "await " + taskName)) {
-          add("E0521", "task handle was consumed by await");
+      if (auto awaitExpressions = semanticSyntaxAwaitExpressionsByLine.find(lineNo);
+          awaitExpressions != semanticSyntaxAwaitExpressionsByLine.end()) {
+        for (const auto &awaitExpression : awaitExpressions->second) {
+          const auto awaitedName = semanticSyntaxNamedExpression(awaitExpression.expr);
+          if (!awaitedName || *awaitedName != taskName) continue;
+          if (settledTaskHandles.count(taskName)) {
+            add("E0521", "task handle was consumed by await");
+          }
+          settledTaskHandles.insert(taskName);
         }
-        settledTaskHandles.insert(taskName);
       }
-      if (contains(trimmed, taskName + ".cancel()") && !contains(trimmed, "move " + taskName + ".cancel()")) {
-        add("E0521", "cancel consumes the task handle; use move " + taskName + ".cancel()");
-      }
-      if (contains(trimmed, taskName + ".detach()") && !contains(trimmed, "move " + taskName + ".detach()")) {
-        add("E0521", "detach consumes the task handle; use move " + taskName + ".detach()");
-      }
-      if (contains(trimmed, "move " + taskName + ".await()")) {
-        add("E0521", "Task<T> has no await method; use await " + taskName);
+      if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+          methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+        for (const auto &methodCall : methodCalls->second) {
+          if (methodCall.method == "blockOn" && !methodCall.args.empty()) {
+            const auto blockOnTask = semanticSyntaxNamedExpression(methodCall.args.front());
+            const std::string argMode = methodCall.modes.empty() ? "read" : methodCall.modes.front();
+            if (blockOnTask && *blockOnTask == taskName) {
+              if (argMode != "move") {
+                add("E0521", "blockOn consumes the task handle; use move " + taskName);
+              } else {
+                settledTaskHandles.insert(taskName);
+              }
+            }
+          }
+          if (methodCall.receiver == taskName && methodCall.method == "cancel") {
+            if (methodCall.mode != "move") {
+              add("E0521", "cancel consumes the task handle; use move " + taskName + ".cancel()");
+            } else {
+              settledTaskHandles.insert(taskName);
+            }
+          }
+          if (methodCall.receiver == taskName && methodCall.method == "detach") {
+            if (methodCall.mode != "move") {
+              add("E0521", "detach consumes the task handle; use move " + taskName + ".detach()");
+            } else {
+              settledTaskHandles.insert(taskName);
+            }
+          }
+          if (methodCall.receiver == taskName && methodCall.mode == "move" && methodCall.method == "await") {
+            add("E0521", "Task<T> has no await method; use await " + taskName);
+          }
+        }
       }
     }
     for (const auto &[sliceName, ownerName] : liveSliceOwners) {
@@ -2612,13 +3029,25 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         add("E0501", "cannot replace element while a dependent access is live");
       }
     }
-    const std::regex destroyPatternMovePattern(R"(^\s*val\s+([A-Z][A-Za-z0-9_]*)\s*\{[^}]+\}\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*;)");
-    if (auto patternMove = matchRegex(trimmed, destroyPatternMovePattern)) {
-      const std::string typeName = (*patternMove)[1];
-      if (destroyTypes.count(typeName)) {
-        add("E0406", "cannot move field from type with destroy block through pattern");
+    if (auto patternMoves = semanticSyntaxDestroyPatternMovesByLine.find(lineNo);
+        patternMoves != semanticSyntaxDestroyPatternMovesByLine.end()) {
+      for (const auto &patternMove : patternMoves->second) {
+        if (destroyTypes.count(patternMove.typeName)) {
+          add("E0406", "cannot move field from type with destroy block through pattern");
+        }
       }
     }
+
+    auto semanticUninitializedLocal = [&](const std::string &kind) -> std::optional<SemanticSyntaxLocalBinding> {
+      auto bindings = semanticSyntaxLocalBindingsByLine.find(lineNo);
+      if (bindings == semanticSyntaxLocalBindingsByLine.end()) return std::nullopt;
+      for (const auto &binding : bindings->second) {
+        if (binding.kind == kind && !binding.hasInitializer && !binding.name.empty() && !binding.type.empty()) {
+          return binding;
+        }
+      }
+      return std::nullopt;
+    };
 
     if (auto localConst = matchRegex(trimmed, constPattern)) {
       const std::string name = (*localConst)[1];
@@ -2656,11 +3085,11 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         }
       }
       checkKnownIdentifierExpression((*tupleVal)[2]);
-    } else if (auto uninitVal = matchRegex(trimmed, valUninitPattern)) {
-      const std::string name = (*uninitVal)[1];
+    } else if (auto uninitVal = semanticUninitializedLocal("val")) {
+      const std::string name = uninitVal->name;
       valBindings.insert(name);
       uninitializedVars.insert(name);
-      variableTypes[name] = normalizeSignatureType((*uninitVal)[2]);
+      variableTypes[name] = normalizeSignatureType(uninitVal->type);
       checkHashKeyCollectionType(variableTypes[name]);
       checkMapEntryStorageType(variableTypes[name]);
       checkNestedDiagnosticAccessStorageType(variableTypes[name]);
@@ -2868,62 +3297,67 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         variableTypes[name] = "TaskGroup";
       }
       if (variableTypes[name] == "TaskGroup" || contains(rhs, "TaskGroup<")) taskGroupNames.insert(name);
-    } else if (auto match = matchRegex(trimmed, varUninitPattern)) {
-      uninitializedVars.insert((*match)[1]);
-      variableTypes[(*match)[1]] = normalizeSignatureType((*match)[2]);
-      checkHashKeyCollectionType(variableTypes[(*match)[1]]);
-      checkMapEntryStorageType(variableTypes[(*match)[1]]);
-      checkNestedDiagnosticAccessStorageType(variableTypes[(*match)[1]]);
-    } else if (auto match = matchRegex(trimmed, assignPattern); !contains(trimmed, "=>") && match) {
-      const std::string name = (*match)[1];
-      if (!valBindings.count(name) && variableTypes.count(name)) {
-        if (auto assigned = matchRegex(trimmed, assignValuePattern)) {
-          checkAssignmentType(variableTypes[name], std::string((*assigned)[2]));
-        }
-      } else if (!valBindings.count(name) && !variableTypes.count(name)) {
-        add("E0201", "value " + name + " is not declared");
-      }
-      for (const auto &[sliceName, ownerName] : liveSliceOwners) {
-        (void)sliceName;
-        if (ownerName == name) {
-          add("E0501", "cannot overwrite value while a dependent access is live");
-        }
-      }
-      if (valBindings.count(name) && movedBindings.count(name)) {
-        add("E0403", "val cannot be reinitialized after move");
-      } else if (valBindings.count(name) && maybeInitializedVals.count(name)) {
-        const std::string previousTrimmed = index > 0 ? trim(lines[index - 1]) : "";
-        if (contains(previousTrimmed, "else")) {
-          maybeInitializedVals.erase(name);
-          uninitializedVars.erase(name);
-        } else {
-          add("E0403", "val may already be initialized on some path");
-        }
-      } else if (valBindings.count(name) && uninitializedVars.count(name)) {
-        if (maybeInitializedVals.count(name)) {
-          add("E0403", "val may already be initialized on some path");
-        }
-        maybeInitializedVals.insert(name);
-        uninitializedVars.erase(name);
-      } else if (valBindings.count(name)) {
-        add("E0403", "val binding cannot be reassigned after initialization");
-      }
-      if (readOnlyLoopItems.count(name)) {
-        add("E0503", "read iteration item is not writable; use `for mut byte in mut bytes`");
-      }
-      uninitializedVars.erase(name);
+    } else if (auto uninitVar = semanticUninitializedLocal("var")) {
+      uninitializedVars.insert(uninitVar->name);
+      variableTypes[uninitVar->name] = normalizeSignatureType(uninitVar->type);
+      checkHashKeyCollectionType(variableTypes[uninitVar->name]);
+      checkMapEntryStorageType(variableTypes[uninitVar->name]);
+      checkNestedDiagnosticAccessStorageType(variableTypes[uninitVar->name]);
     }
-    const std::regex fieldAssignPattern(R"(^\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);)");
-    if (auto fieldAssign = matchRegex(trimmed, fieldAssignPattern)) {
-      const std::string objectName = (*fieldAssign)[1];
-      const std::string fieldName = (*fieldAssign)[2];
-      const std::string receiverType = objectName == "self" ? currentImplType : (variableTypes.count(objectName) ? variableTypes[objectName] : "");
-      if (!receiverType.empty()) {
-        checkFieldAssignmentType(receiverType, fieldName, std::string((*fieldAssign)[3]));
-      }
-      if (uninitializedVars.count(objectName)) {
-        partialStructVals.insert(objectName);
-        partialStructFields[objectName].insert(fieldName);
+    if (auto assignments = semanticSyntaxAssignmentsByLine.find(lineNo);
+        assignments != semanticSyntaxAssignmentsByLine.end()) {
+      for (const auto &assignment : assignments->second) {
+        const std::string target = trim(assignment.target);
+        const std::string rhs = trim(assignment.sourceExpr.empty() ? assignment.expr : assignment.sourceExpr);
+        if (std::regex_match(target, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) {
+          const std::string name = target;
+          if (!valBindings.count(name) && variableTypes.count(name)) {
+            if (assignment.op == "=") checkAssignmentType(variableTypes[name], rhs);
+          } else if (!valBindings.count(name) && !variableTypes.count(name)) {
+            add("E0201", "value " + name + " is not declared");
+          }
+          for (const auto &[sliceName, ownerName] : liveSliceOwners) {
+            (void)sliceName;
+            if (ownerName == name) {
+              add("E0501", "cannot overwrite value while a dependent access is live");
+            }
+          }
+          if (valBindings.count(name) && movedBindings.count(name)) {
+            add("E0403", "val cannot be reinitialized after move");
+          } else if (valBindings.count(name) && maybeInitializedVals.count(name)) {
+            const std::string previousTrimmed = index > 0 ? trim(lines[index - 1]) : "";
+            if (contains(previousTrimmed, "else")) {
+              maybeInitializedVals.erase(name);
+              uninitializedVars.erase(name);
+            } else {
+              add("E0403", "val may already be initialized on some path");
+            }
+          } else if (valBindings.count(name) && uninitializedVars.count(name)) {
+            if (maybeInitializedVals.count(name)) {
+              add("E0403", "val may already be initialized on some path");
+            }
+            maybeInitializedVals.insert(name);
+            uninitializedVars.erase(name);
+          } else if (valBindings.count(name)) {
+            add("E0403", "val binding cannot be reassigned after initialization");
+          }
+          if (readOnlyLoopItems.count(name)) {
+            add("E0503", "read iteration item is not writable; use `for (mut byte in mut bytes)`");
+          }
+          uninitializedVars.erase(name);
+        }
+        if (auto fieldAssign = matchRegex(target, std::regex(R"(^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$)"))) {
+          const std::string objectName = (*fieldAssign)[1];
+          const std::string fieldName = (*fieldAssign)[2];
+          const std::string receiverType = objectName == "self" ? currentImplType : (variableTypes.count(objectName) ? variableTypes[objectName] : "");
+          if (!receiverType.empty() && assignment.op == "=") {
+            checkFieldAssignmentType(receiverType, fieldName, rhs);
+          }
+          if (uninitializedVars.count(objectName)) {
+            partialStructVals.insert(objectName);
+            partialStructFields[objectName].insert(fieldName);
+          }
+        }
       }
     }
 
@@ -3013,10 +3447,12 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       pendingExport.reset();
     }
 
-    if (auto match = matchRegex(trimmed, returnFieldPattern)) {
-      const std::string name = (*match)[1];
-      if (uninitializedVars.count(name)) {
-        add("E0404", name + " is used before initialization");
+    if (auto returnFields = semanticSyntaxReturnFieldsByLine.find(lineNo);
+        returnFields != semanticSyntaxReturnFieldsByLine.end()) {
+      for (const auto &returnField : returnFields->second) {
+        if (uninitializedVars.count(returnField.receiver)) {
+          add("E0404", returnField.receiver + " is used before initialization");
+        }
       }
     }
     if (!startsWith(trimmed, "val ") && !startsWith(trimmed, "var ") &&
@@ -3170,13 +3606,6 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       if (contains(trimmed, "return ctx")) {
         add("E0811", "TaskContext cannot escape the task body");
       }
-      if (contains(trimmed, "return Ok(")) {
-        for (const auto &taskName : taskHandles) {
-          if (!settledTaskHandles.count(taskName)) {
-            add("E0521", "task handle must be settled with await, blockOn, cancel, or detach");
-          }
-        }
-      }
       if (interfaceTypes.count(currentReturnType)) {
         const std::regex returnCtorPattern(R"(return\s+([A-Z][A-Za-z0-9_]*)\s*\{)");
         if (auto returnCtor = matchRegex(trimmed, returnCtorPattern)) {
@@ -3199,18 +3628,18 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
                            : "static interface return must use one concrete type; use Box<Writer> for heterogeneous returns");
         }
       }
-      const std::regex returnedFieldPattern(R"(return\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*;)");
-      if (auto returnedField = matchRegex(trimmed, returnedFieldPattern)) {
-        const std::string receiver = (*returnedField)[1];
-        const std::string fieldName = (*returnedField)[2];
-        const bool ownedReturn = startsWith(currentReturnType, "Array<") || startsWith(currentReturnType, "Vector<") ||
-                                 startsWith(currentReturnType, "Box<") || currentReturnType == "String";
-        if (receiver == "self" && ownedReturn && (currentSelfMode == "read" || currentSelfMode == "mut")) {
-          add("E0406", currentSelfMode == "read" ? "cannot move field from read-only self" : "cannot move field from mut self");
-        }
-        const std::string receiverType = receiver == "self" ? currentImplType : variableTypes[receiver];
-        if (destroyTypes.count(receiverType) && (ownedReturn || fieldName == "bytes")) {
-          add("E0406", "cannot move field from type with destroy block");
+      if (auto returnFields = semanticSyntaxReturnFieldsByLine.find(lineNo);
+          returnFields != semanticSyntaxReturnFieldsByLine.end()) {
+        for (const auto &returnField : returnFields->second) {
+          const bool ownedReturn = startsWith(currentReturnType, "Array<") || startsWith(currentReturnType, "Vector<") ||
+                                   startsWith(currentReturnType, "Box<") || currentReturnType == "String";
+          if (returnField.receiver == "self" && ownedReturn && (currentSelfMode == "read" || currentSelfMode == "mut")) {
+            add("E0406", currentSelfMode == "read" ? "cannot move field from read-only self" : "cannot move field from mut self");
+          }
+          const std::string receiverType = returnField.receiver == "self" ? currentImplType : variableTypes[returnField.receiver];
+          if (destroyTypes.count(receiverType) && (ownedReturn || returnField.field == "bytes")) {
+            add("E0406", "cannot move field from type with destroy block");
+          }
         }
       }
     }
@@ -3236,99 +3665,89 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         }
       }
       for (const auto &name : asyncViewNames) {
-        if (contains(trimmed, name + "[")) {
-          add("E0502", "ArraySlice cannot cross await into future state");
+        if (auto indexAccesses = semanticSyntaxIndexAccessesByLine.find(lineNo);
+            indexAccesses != semanticSyntaxIndexAccessesByLine.end()) {
+          for (const auto &indexAccess : indexAccesses->second) {
+            if (indexAccess.base == name) add("E0502", "ArraySlice cannot cross await into future state");
+          }
         }
       }
     }
-    const std::regex indexReadPattern(R"(\b([A-Za-z_][A-Za-z0-9_]*)\[([0-9]+)\])");
-    if (auto indexRead = matchRegex(trimmed, indexReadPattern)) {
-      const std::string arrayName = (*indexRead)[1];
-      const int indexValue = std::stoi(std::string((*indexRead)[2]));
-      if (arrayLengths.count(arrayName) && indexValue >= arrayLengths[arrayName]) {
-        add("E0812", "constant index is out of bounds");
+    if (auto indexAccesses = semanticSyntaxIndexAccessesByLine.find(lineNo);
+        indexAccesses != semanticSyntaxIndexAccessesByLine.end()) {
+      for (const auto &indexAccess : indexAccesses->second) {
+        if (!startsWith(indexAccess.index, "int-literal:")) continue;
+        const std::string indexText = indexAccess.index.substr(12);
+        if (!isIntegerLiteralText(indexText)) continue;
+        const int indexValue = std::stoi(indexText);
+        if (arrayLengths.count(indexAccess.base) && indexValue >= arrayLengths[indexAccess.base]) {
+          add("E0812", "constant index is out of bounds");
+        }
       }
     }
-    if (contains(trimmed, "return Ok(")) {
-      for (const auto &name : localArrayOwners) {
-        if (contains(trimmed, "return Ok(" + name + ")")) {
+    if (auto callReturns = semanticSyntaxCallReturnsByLine.find(lineNo);
+        callReturns != semanticSyntaxCallReturnsByLine.end()) {
+      bool returnsOk = false;
+      for (const auto &callReturn : callReturns->second) {
+        if (callReturn.callee != "Ok") continue;
+        returnsOk = true;
+        if (callReturn.args.empty()) continue;
+        const auto returnedName = semanticSyntaxNamedExpression(callReturn.args.front());
+        if (returnedName && localArrayOwners.count(*returnedName)) {
           add("E0502", "returns slice to local storage");
         }
       }
-      for (const auto &group : taskGroupNames) {
-        if (!settledTaskGroups.count(group) && (!taskGroupStreamingLoop || taskGroupEarlyExitBlock)) {
-          add("E0523", taskGroupStreamingLoop
-                           ? "task group may still contain unfinished tasks; call move group.cancelRemaining() before leaving"
-                           : "task group must be settled with joinAll, tryJoinAll, cancelRemaining, or drained to None");
+      if (returnsOk) {
+        for (const auto &taskName : taskHandles) {
+          if (!settledTaskHandles.count(taskName)) {
+            add("E0521", "task handle must be settled with await, blockOn, cancel, or detach");
+          }
+        }
+        for (const auto &group : taskGroupNames) {
+          if (!settledTaskGroups.count(group) && (!taskGroupStreamingLoop || taskGroupEarlyExitBlock)) {
+            add("E0523", taskGroupStreamingLoop
+                             ? "task group may still contain unfinished tasks; call move group.cancelRemaining() before leaving"
+                             : "task group must be settled with joinAll, tryJoinAll, cancelRemaining, or drained to None");
+          }
         }
       }
     }
 
-    if (!startsWith(trimmed, "fn ") && !startsWith(trimmed, "async fn ")) {
-      if (auto match = matchRegex(trimmed, callPattern)) {
-        const std::string callee = (*match)[1];
-        const std::size_t calleePos = static_cast<std::size_t>(match->position(1));
-        std::size_t callOpen = calleePos + callee.size();
-        while (callOpen < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[callOpen]))) ++callOpen;
-        std::size_t callClose = std::string::npos;
-        if (callOpen < trimmed.size() && trimmed[callOpen] == '(') {
-          bool inString = false;
-          int depth = 0;
-          for (std::size_t i = callOpen; i < trimmed.size(); ++i) {
-            const char c = trimmed[i];
-            if (c == '"' && (i == 0 || trimmed[i - 1] != '\\')) {
-              inString = !inString;
-              continue;
-            }
-            if (inString) continue;
-            if (c == '(') ++depth;
-            if (c == ')') {
-              --depth;
-              if (depth == 0) {
-                callClose = i;
-                break;
-              }
-            }
+    if (auto calls = semanticSyntaxCallsByLine.find(lineNo);
+        calls != semanticSyntaxCallsByLine.end()) {
+      for (const auto &call : calls->second) {
+        const std::string callee = call.callee;
+        std::vector<std::string> typeCheckArgs = call.args;
+        for (std::size_t i = 0; i < typeCheckArgs.size() && i < call.sources.size(); ++i) {
+          if (startsWith(typeCheckArgs[i], "binary:") || startsWith(typeCheckArgs[i], "compare:")) {
+            typeCheckArgs[i] = call.sources[i];
           }
         }
-        auto callArgs = callClose == std::string::npos
-            ? splitArguments((*match)[2])
-            : splitArguments(trimmed.substr(callOpen + 1, callClose - callOpen - 1));
-        std::size_t afterCall = callClose == std::string::npos ? std::string::npos : callClose + 1;
-        while (afterCall < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[afterCall]))) ++afterCall;
-        const bool methodCall = calleePos > 0 && trimmed[calleePos - 1] == '.';
-        const bool chainedCall = afterCall < trimmed.size() && trimmed[afterCall] == '.';
-        if (!methodCall && !chainedCall) checkCallArgumentTypes(callee, callArgs);
+        checkCallArgumentTypes(callee, typeCheckArgs);
         if (overloadArgumentTypes[callee].count("I32") && overloadArgumentTypes[callee].count("U32") &&
-            !callArgs.empty() && std::regex_match(trim(callArgs[0]), std::regex(R"([0-9]+)"))) {
+            !call.args.empty() && startsWith(call.args[0], "int-literal:")) {
           add("E0302", "ambiguous overload; annotate the literal or variable type");
         }
-        if (callee == "inspect" && !callArgs.empty()) {
-          const std::regex ctorArgPattern(R"(^([A-Z][A-Za-z0-9_]*)\s*\{)");
-          if (auto ctorArg = matchRegex(trim(callArgs[0]), ctorArgPattern)) {
-            const std::string argType = (*ctorArg)[1];
-            if (genericInterfaceImplArgs[argType]["Consumer"].size() > 1) {
-              add("E0307", "cannot infer T; " + argType + " implements multiple Consumer<T> instances");
-            }
+        if (callee == "inspect" && !call.args.empty() && startsWith(call.args[0], "struct-literal:")) {
+          const std::string argType = trim(call.args[0].substr(15));
+          if (genericInterfaceImplArgs[argType]["Consumer"].size() > 1) {
+            add("E0307", "cannot infer T; " + argType + " implements multiple Consumer<T> instances");
           }
         }
-        if (callee == "same" && callArgs.size() >= 2) {
-          const std::regex ctorArgPattern(R"(^([A-Z][A-Za-z0-9_]*)\s*\{)");
-          auto leftCtor = matchRegex(trim(callArgs[0]), ctorArgPattern);
-          auto rightCtor = matchRegex(trim(callArgs[1]), ctorArgPattern);
-          if (leftCtor && rightCtor && std::string((*leftCtor)[1]) != std::string((*rightCtor)[1])) {
-            add("E0307", "W must be one concrete type");
+        if (callee == "same" && call.args.size() >= 2 &&
+            startsWith(call.args[0], "struct-literal:") && startsWith(call.args[1], "struct-literal:")) {
+          const std::string leftType = trim(call.args[0].substr(15));
+          const std::string rightType = trim(call.args[1].substr(15));
+          if (leftType != rightType) add("E0307", "W must be one concrete type");
+        }
+        if (moveParameterFunctions.count(callee) && !genericFunctionNames.count(callee) && !call.args.empty()) {
+          const auto firstName = semanticSyntaxNamedExpression(call.args[0]);
+          const std::string firstMode = call.modes.empty() ? "read" : call.modes.front();
+          if (firstName && firstMode != "move") {
+            add("E0402", "move parameter requires explicit `move` at call site");
           }
         }
-        if (moveParameterFunctions.count(callee)) {
-          if (!callArgs.empty()) {
-            const std::string firstArg = trim(callArgs[0]);
-            if (!startsWith(firstArg, "move ") && std::regex_match(firstArg, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) {
-              add("E0402", "move parameter requires explicit `move` at call site");
-            }
-          }
-        }
-        if (callableParameterKinds[callee] == "MutFn" && !mutableCallableParameters.count(callee) && !startsWith(trimmed, "mut ")) {
+        if (callableParameterKinds[callee] == "MutFn" && !mutableCallableParameters.count(callee)) {
           add("E0508", "calling MutFn requires mut access to the callable");
         }
         if (callableParameterKinds[callee] == "OnceFn") {
@@ -3337,59 +3756,68 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
           }
           consumedOnceCallables.insert(callee);
         }
-        if ((callee == "readOnly" || callableParameterKinds[callee] == "Fn") && !splitArguments((*match)[2]).empty()) {
-          const std::string firstArg = trim(splitArguments((*match)[2])[0]);
-          if (localClosureKinds[firstArg] == "MutFn") {
+        if ((callee == "readOnly" || callableParameterKinds[callee] == "Fn") && !call.args.empty()) {
+          const auto firstArgName = semanticSyntaxNamedExpression(call.args[0]);
+          const std::string firstArgMode = call.modes.empty() ? "read" : call.modes.front();
+          if (firstArgName && localClosureKinds[*firstArgName] == "MutFn") {
             add("E0508", "mutating closure implements MutFn, not Fn");
-          } else if (localClosureKinds[firstArg] == "OnceFn") {
+          } else if ((firstArgName && localClosureKinds[*firstArgName] == "OnceFn") ||
+                     (firstArgMode == "move" && startsWith(call.args[0], "closure:"))) {
             add("E0508", "consuming closure implements OnceFn, not Fn");
           }
         }
       }
     }
-    if (contains(trimmed, "readOnly(move ()")) {
-      add("E0508", "consuming closure implements OnceFn, not Fn");
-    }
-    if (contains(trimmed, "Thread.spawn(")) {
-      inThreadSpawn = true;
-      threadSpawnBraceDepth = 0;
-    }
-    const std::regex methodCallPattern(R"((?:move\s+|mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\()");
-    if (auto methodCall = matchRegex(trimmed, methodCallPattern)) {
-      const std::string receiver = (*methodCall)[1];
-      const std::string method = (*methodCall)[2];
-      const std::string receiverType = variableTypes[receiver];
-      if (movedBindings.count(receiver)) {
-        add("E0401", "receiver used after move self call");
-      }
-      if (moveSelfMethods.count(method) || contains(trimmed, "move " + receiver + "." + method + "(")) {
-        movedBindings.insert(receiver);
-      }
-      if (auto iface = firstGenericArgument(receiverType, "Box")) {
-        const auto flags = interfaceMethodFlags[*iface][method];
-        if (flags.count("self-return")) add("E0511", "method returning Self cannot be dynamically dispatched");
-        if (flags.count("generic")) add("E0511", "generic interface method cannot be dynamically dispatched");
-        if (flags.count("move-self")) add("E0511", "self interface method cannot be dynamically dispatched");
-      }
-      if (auto iface = firstGenericArgument(receiverType, "Shared")) {
-        const auto flags = interfaceMethodFlags[*iface][method];
-        if (flags.count("mut-self")) add("E0511", "Shared<Interface> cannot call mut self interface methods");
-      }
-      if (method == "clone" || method == "cloneIn") {
-        if (auto element = firstGenericArgument(receiverType, "Array")) {
-          if (destroyTypes.count(*element)) add("E0513", "Array.clone requires T: Copy");
+    if (auto typeStaticCalls = semanticSyntaxTypeStaticCallsByLine.find(lineNo);
+        typeStaticCalls != semanticSyntaxTypeStaticCallsByLine.end()) {
+      for (const auto &call : typeStaticCalls->second) {
+        if (call.targetType == "Thread" && call.method == "spawn") {
+          inThreadSpawn = true;
+          threadSpawnBraceDepth = 0;
         }
-        if (auto element = firstGenericArgument(receiverType, "Vector")) {
-          if (destroyTypes.count(*element)) add("E0513", "Vector.clone requires T: Copy");
+      }
+    }
+    if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+        methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+      for (const auto &methodCall : methodCalls->second) {
+        const std::string receiver = methodCall.receiver;
+        const std::string method = methodCall.method;
+        const std::string receiverType = variableTypes[receiver];
+        if (movedBindings.count(receiver)) {
+          add("E0401", "receiver used after move self call");
         }
-        if (auto mapArgs = firstGenericArgument(receiverType, "Map")) {
-          const auto args = splitArguments(*mapArgs);
-          if (args.size() == 2 && (destroyTypes.count(args[0]) || destroyTypes.count(args[1]))) {
-            add("E0513", "Map.clone requires K: Copy and V: Copy");
+        if (moveSelfMethods.count(method) || methodCall.mode == "move") {
+          movedBindings.insert(receiver);
+        }
+        if (auto iface = firstGenericArgument(receiverType, "Box")) {
+          const auto flags = interfaceMethodFlags[*iface][method];
+          if (flags.count("self-return")) add("E0511", "method returning Self cannot be dynamically dispatched");
+          if (flags.count("generic")) add("E0511", "generic interface method cannot be dynamically dispatched");
+          if (flags.count("move-self")) add("E0511", "self interface method cannot be dynamically dispatched");
+        }
+        if (auto iface = firstGenericArgument(receiverType, "Shared")) {
+          const auto flags = interfaceMethodFlags[*iface][method];
+          if (flags.count("mut-self")) add("E0511", "Shared<Interface> cannot call mut self interface methods");
+        }
+        if (method == "clone" || method == "cloneIn") {
+          if (auto element = firstGenericArgument(receiverType, "Array")) {
+            if (destroyTypes.count(*element)) add("E0513", "Array.clone requires T: Copy");
+          }
+          if (auto element = firstGenericArgument(receiverType, "Vector")) {
+            if (destroyTypes.count(*element)) add("E0513", "Vector.clone requires T: Copy");
+          }
+          if (auto mapArgs = firstGenericArgument(receiverType, "Map")) {
+            const auto args = splitArguments(*mapArgs);
+            if (args.size() == 2 && (destroyTypes.count(args[0]) || destroyTypes.count(args[1]))) {
+              add("E0513", "Map.clone requires K: Copy and V: Copy");
+            }
+          }
+          if (auto element = firstGenericArgument(receiverType, "Set")) {
+            if (destroyTypes.count(*element)) add("E0513", "Set.clone requires T: Copy");
           }
         }
-        if (auto element = firstGenericArgument(receiverType, "Set")) {
-          if (destroyTypes.count(*element)) add("E0513", "Set.clone requires T: Copy");
+        if (methodCall.mode == "mut" && valBindings.count(receiver)) {
+          add("E0504", "mut self method requires writable receiver");
         }
       }
     }
@@ -3422,47 +3850,45 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         }
       }
     }
-    if (contains(trimmed, "return ") && contains(trimmed, "[0]")) {
-      const std::regex indexPattern(R"(return\s+([A-Za-z_][A-Za-z0-9_]*)\[)");
-      if (auto indexed = matchRegex(trimmed, indexPattern)) {
-        const std::string collectionType = variableTypes[(*indexed)[1]];
+    if (auto indexReturns = semanticSyntaxIndexReturnsByLine.find(lineNo);
+        indexReturns != semanticSyntaxIndexReturnsByLine.end()) {
+      for (const auto &indexReturn : indexReturns->second) {
+        const std::string collectionType = variableTypes[indexReturn.base];
         if (auto element = firstGenericArgument(collectionType, "Vector")) {
           if (destroyTypes.count(*element)) add("E0513", "cannot move out through indexed access; use removeAt or swapRemove");
         }
       }
     }
-    if (contains(trimmed, ".get(")) {
-      const std::regex getPattern(R"(return\s+([A-Za-z_][A-Za-z0-9_]*)\.get\()");
-      if (auto get = matchRegex(trimmed, getPattern)) {
-        const std::string collectionType = variableTypes[(*get)[1]];
-        if (auto element = firstGenericArgument(collectionType, "ArraySlice")) {
-          if (destroyTypes.count(*element)) add("E0513", "get(index) -> Option<T> requires T: Copy");
-        }
-        if (auto mapArgs = firstGenericArgument(collectionType, "Map")) {
-          auto args = splitArguments(*mapArgs);
-          if (args.size() == 2 && destroyTypes.count(args[1])) add("E0513", "Map.get(key) -> Option<V> requires V: Copy");
+    if (auto methodReturns = semanticSyntaxMethodReturnsByLine.find(lineNo);
+        methodReturns != semanticSyntaxMethodReturnsByLine.end()) {
+      for (const auto &methodReturn : methodReturns->second) {
+        if (methodReturn.method != "get") continue;
+        if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+            methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+          for (const auto &methodCall : methodCalls->second) {
+            if (methodCall.method != "get") continue;
+            const std::string collectionType = variableTypes[methodCall.receiver];
+            if (auto element = firstGenericArgument(collectionType, "ArraySlice")) {
+              if (destroyTypes.count(*element)) add("E0513", "get(index) -> Option<T> requires T: Copy");
+            }
+            if (auto mapArgs = firstGenericArgument(collectionType, "Map")) {
+              auto args = splitArguments(*mapArgs);
+              if (args.size() == 2 && destroyTypes.count(args[1])) add("E0513", "Map.get(key) -> Option<V> requires V: Copy");
+            }
+          }
         }
       }
     }
-    if (auto match = matchRegex(trimmed, mutCallPattern)) {
-      const std::string receiver = (*match)[1];
-      if (valBindings.count(receiver)) {
-        add("E0504", "mut self method requires writable receiver");
-      }
-    }
-
-    if (!startsWith(trimmed, "fn ") && !startsWith(trimmed, "async fn ") && !startsWith(trimmed, "for move ")) {
-      auto moveBegin = std::sregex_iterator(trimmed.begin(), trimmed.end(), moveUsePattern);
-      auto moveEnd = std::sregex_iterator();
-      for (auto it = moveBegin; it != moveEnd; ++it) {
-        const std::string name = (*it)[1];
-        if (contains(trimmed, "move " + name + ".")) {
-          continue;
-        }
-        if (movedBindings.count(name)) {
-          add("E0401", movedBindingMessages.count(name) ? movedBindingMessages[name] : "use of moved value");
+    if (auto moveUses = semanticSyntaxMoveUsesByLine.find(lineNo);
+        moveUses != semanticSyntaxMoveUsesByLine.end()) {
+      for (const auto &moveUse : moveUses->second) {
+        if (movedBindings.count(moveUse.name)) {
+          add("E0401", movedBindingMessages.count(moveUse.name) ? movedBindingMessages[moveUse.name] : "use of moved value");
         } else {
-          movedBindings.insert(name);
+          movedBindings.insert(moveUse.name);
+          if (moveUse.reason == "match-move") {
+            movedBindingMessages[moveUse.name] = "use of moved enum after match move";
+          }
         }
       }
     }
@@ -3473,14 +3899,6 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     if (contains(trimmed, "return match ") || startsWith(trimmed, "match ") || contains(trimmed, "match move ")) {
       inMatch = true;
       matchIsMove = contains(trimmed, "match move ");
-      if (matchIsMove) {
-        const std::regex matchMovePattern(R"(match\s+move\s+([A-Za-z_][A-Za-z0-9_]*))");
-        if (auto movedEnum = matchRegex(trimmed, matchMovePattern)) {
-          const std::string name = (*movedEnum)[1];
-          movedBindings.insert(name);
-          movedBindingMessages[name] = "use of moved enum after match move";
-        }
-      }
       matchBraceDepth = 0;
       matchSawWildcard = false;
       matchSawReady = false;
@@ -4695,6 +5113,12 @@ std::size_t findTopLevelChar(const std::string &text, char target) {
   return std::string::npos;
 }
 
+bool isPatternBindingIdentifier(const std::string &text) {
+  if (!std::regex_match(text, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) return false;
+  if (text == "_") return false;
+  return !std::isupper(static_cast<unsigned char>(text.front()));
+}
+
 std::vector<std::string> enumPayloadBindings(const std::string &patternText) {
   std::vector<std::string> bindings;
   for (const auto &rawAlt : splitTopLevelAlternatives(patternText)) {
@@ -4706,7 +5130,7 @@ std::vector<std::string> enumPayloadBindings(const std::string &patternText) {
     for (const auto &rawElement : splitArguments(*content)) {
       const std::string element = stripPatternAccessMode(rawElement);
       if (syntaxPatternKind(element) != "binding") continue;
-      if (std::regex_match(element, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) {
+      if (isPatternBindingIdentifier(element)) {
         bindings.push_back(element);
       }
     }
@@ -4735,7 +5159,7 @@ void collectPatternBindingNames(const std::string &patternText,
   }
 
   const std::string kind = syntaxPatternKind(pattern);
-  if (kind == "binding" && std::regex_match(pattern, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) {
+  if (kind == "binding" && isPatternBindingIdentifier(pattern)) {
     rememberBinding(pattern);
     return;
   }
@@ -4786,6 +5210,7 @@ private:
   std::vector<SyntaxSpineNode> nodes_;
   std::vector<std::string> pendingAttributes_;
   std::string pendingLayout_;
+  std::string activeFunctionBodyId_;
   std::size_t current_ = 0;
 
   struct TopLevelOperator {
@@ -4818,12 +5243,78 @@ private:
     return tokens_[current_++];
   }
 
+  static std::optional<std::string> localDetailValue(const std::string &detail, const std::string &key) {
+    const std::string needle = key + "=";
+    const std::size_t pos = detail.find(needle);
+    if (pos == std::string::npos) return std::nullopt;
+    const std::size_t start = pos + needle.size();
+    std::size_t end = detail.size();
+    static const std::vector<std::string> keys{
+        "kind", "owner", "visibility", "async", "trusted", "abi", "attrs", "layout",
+        "signature", "generic", "params", "return", "parents", "marker", "payload",
+        "attr", "role", "component", "index", "text", "parent", "blockId", "parentBlockId",
+        "functionBodyId", "parentFunctionBodyId", "closureId", "parentClosureId",
+        "asyncBodyId", "parentAsyncBodyId", "trustBodyId", "parentTrustBodyId", "stmtId",
+        "exprId", "parentExprId", "childExprId", "exprKind", "fact", "constraint", "mode",
+        "name", "pattern", "subject", "literalKind", "codepoint", "type", "value", "expr",
+        "target", "op", "scrutinee", "condition", "path", "item", "iterable", "iterableExpr",
+        "iterableMode", "field", "endLine", "variant", "segment", "side", "baseExpr", "base",
+        "receiverExpr", "receiver", "callee", "targetType", "left", "right", "operand",
+        "method", "guard", "guardOp", "guardLeft", "guardRight", "capture", "form", "body",
+        "returnType", "capability", "futureCandidate", "constructor", "control", "sourceExpr"};
+    for (const auto &candidate : keys) {
+      const std::string marker = " " + candidate + "=";
+      const std::size_t next = detail.find(marker, start);
+      if (next != std::string::npos) end = std::min(end, next);
+    }
+    return trim(detail.substr(start, end - start));
+  }
+
+  static bool localDetailHasKey(const std::string &detail, const std::string &key) {
+    return localDetailValue(detail, key).has_value();
+  }
+
+  static void appendDetailField(std::string &detail, const std::string &key, const std::string &value) {
+    if (value.empty() || localDetailHasKey(detail, key)) return;
+    detail += " " + key + "=" + value;
+  }
+
+  static std::string enrichStatementDetail(std::string detail) {
+    const std::string stmtKind = localDetailValue(detail, "kind").value_or("");
+    if (stmtKind.empty()) return detail;
+
+    if (!localDetailHasKey(detail, "subject")) {
+      std::string subject = localDetailValue(detail, "name").value_or("");
+      if (subject.empty()) subject = localDetailValue(detail, "target").value_or("");
+      if (subject.empty()) subject = localDetailValue(detail, "pattern").value_or("");
+      if (subject.empty()) subject = localDetailValue(detail, "item").value_or("");
+      if (subject.empty()) subject = localDetailValue(detail, "scrutinee").value_or("");
+      if (subject.empty()) subject = localDetailValue(detail, "condition").value_or("");
+      appendDetailField(detail, "subject", subject);
+    }
+
+    if (!localDetailHasKey(detail, "expr")) {
+      std::string expr;
+      if (stmtKind == "if" || stmtKind == "while") {
+        expr = localDetailValue(detail, "condition").value_or("");
+      } else if (stmtKind == "if-pattern" || stmtKind == "while-pattern") {
+        expr = localDetailValue(detail, "scrutinee").value_or("");
+      } else if (stmtKind == "for") {
+        expr = localDetailValue(detail, "iterable").value_or("");
+      } else if (stmtKind == "match") {
+        expr = localDetailValue(detail, "scrutinee").value_or("");
+      }
+      appendDetailField(detail, "expr", expr);
+    }
+    return detail;
+  }
+
   void add(const std::string &kind,
            const std::string &owner,
            const std::string &name,
            const std::string &detail,
            int lineNo) {
-    nodes_.push_back(SyntaxSpineNode{kind, owner, name, detail, lineNo});
+    nodes_.push_back(SyntaxSpineNode{kind, owner, name, kind == "stmt" ? enrichStatementDetail(detail) : detail, lineNo});
   }
 
   static bool isItemKeyword(const std::string &text) {
@@ -4856,6 +5347,126 @@ private:
 
   std::string exprFact(std::size_t begin, std::size_t end) const {
     return syntaxExpressionFact(tokens_, begin, end);
+  }
+
+  std::string exprAstId(std::size_t begin, std::size_t end) const {
+    return "e" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string blockAstId(std::size_t begin, std::size_t end) const {
+    return "b" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string blockStmtAstId(std::size_t begin, std::size_t end) const {
+    return "bs" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string functionBodyAstId(std::size_t begin, std::size_t end) const {
+    return "fb" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string functionBodyStmtAstId(std::size_t begin, std::size_t end) const {
+    return "fs" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string closureStmtAstId(std::size_t begin, std::size_t end) const {
+    return "cs" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string asyncBodyAstId(std::size_t begin, std::size_t end) const {
+    return "ab" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string asyncBodyStmtAstId(std::size_t begin, std::size_t end) const {
+    return "as" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string trustBodyAstId(std::size_t begin, std::size_t end) const {
+    return "tb" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string trustBodyStmtAstId(std::size_t begin, std::size_t end) const {
+    return "ts" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string exprAstKind(const std::string &fact) const {
+    if (startsWith(fact, "binary:")) return "binary";
+    if (startsWith(fact, "compare:")) return "compare";
+    if (startsWith(fact, "name:")) return "name";
+    if (startsWith(fact, "int-literal:")) return "literal-int";
+    if (startsWith(fact, "float-literal:")) return "literal-float";
+    if (startsWith(fact, "bool-literal:")) return "literal-bool";
+    if (fact == "char-literal") return "literal-char";
+    if (fact == "string-literal") return "literal-string";
+    if (startsWith(fact, "call:")) return "call";
+    if (startsWith(fact, "method-call:")) return "method-call";
+    if (startsWith(fact, "type-static-call:")) return "type-static-call";
+    if (startsWith(fact, "variant-value:")) return "variant-value";
+    if (startsWith(fact, "variant-literal:")) return "variant-literal";
+    if (startsWith(fact, "struct-literal:")) return "struct-literal";
+    if (startsWith(fact, "field:")) return "field-access";
+    if (startsWith(fact, "index:")) return "index";
+    if (startsWith(fact, "mut:")) return "access-mut";
+    if (startsWith(fact, "move:")) return "access-move";
+    if (startsWith(fact, "try:")) return "try";
+    if (startsWith(fact, "return-expr:")) return "return";
+    if (startsWith(fact, "cast:")) return "cast";
+    if (startsWith(fact, "range:")) return "range";
+    if (startsWith(fact, "prefix:")) return "prefix";
+    if (fact == "match") return "match";
+    if (fact == "closure" || startsWith(fact, "closure:")) return "closure";
+    if (fact == "tuple") return "tuple";
+    if (fact == "unit") return "unit";
+    return fact.empty() ? "unknown" : fact;
+  }
+
+  void emitExprAstEdge(const std::string &owner,
+                       const std::string &parentExprId,
+                       const std::string &role,
+                       std::size_t childBegin,
+                       std::size_t childEnd,
+                       int lineNo) {
+    if (parentExprId.empty() || childBegin >= childEnd) return;
+    add("expr-edge",
+        owner,
+        owner + "." + parentExprId + "." + role,
+        "parentExprId=" + parentExprId + " childExprId=" + exprAstId(childBegin, childEnd) + " role=" + role,
+        childBegin < tokens_.size() ? tokens_[childBegin].line : lineNo);
+  }
+
+  void emitMatchArmExprAstEdges(const std::string &owner,
+                                const std::string &exprId,
+                                std::size_t bodyOpen,
+                                std::size_t end,
+                                int lineNo) {
+    const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
+    if (bodyOpen >= end || bodyClose >= end) return;
+    std::size_t index = 0;
+    std::size_t cursor = bodyOpen + 1;
+    while (cursor < bodyClose) {
+      while (cursor < bodyClose && tokens_[cursor].text == ",") ++cursor;
+      if (cursor >= bodyClose) break;
+      const std::size_t armBegin = cursor;
+      const std::size_t arrow = findTopLevelToken(armBegin, bodyClose, "=>");
+      if (arrow >= bodyClose) break;
+      const std::size_t guardToken = findTopLevelToken(armBegin, arrow, "if");
+      if (guardToken < arrow && guardToken + 1 < arrow) {
+        emitExprAstEdge(owner, exprId, "guard" + std::to_string(index), guardToken + 1, arrow, lineNo);
+      }
+      const std::size_t exprBegin = arrow + 1;
+      std::size_t armEnd = bodyClose;
+      if (exprBegin < bodyClose && tokens_[exprBegin].text == "{") {
+        const std::size_t close = findMatchingToken(exprBegin, bodyClose, "{", "}");
+        if (close >= bodyClose) break;
+        armEnd = close + 1;
+      } else {
+        armEnd = collectMatchExpressionArmEnd(exprBegin, bodyClose);
+      }
+      if (exprBegin < armEnd) emitExprAstEdge(owner, exprId, "arm" + std::to_string(index), exprBegin, armEnd, lineNo);
+      ++index;
+      cursor = armEnd;
+      if (cursor < bodyClose && tokens_[cursor].text == ",") ++cursor;
+    }
   }
 
   void skipAttribute() {
@@ -5056,12 +5667,17 @@ private:
     appendPendingAttributes(detail);
     if (detailBegin < current_) detail += " signature=" + join(detailBegin, current_);
     const std::size_t equals = findTopLevelToken(detailBegin, current_, "=");
+    const std::size_t colon = findTopLevelToken(detailBegin, current_, ":");
+    if ((kind == "const" || kind == "static") && colon < current_) {
+      detail += " type=" + join(colon + 1, equals < current_ ? equals : current_);
+    } else if (kind == "type" && equals < current_) {
+      detail += " target=" + join(equals + 1, current_);
+    }
     if ((kind == "const" || kind == "static") && equals < current_ && equals + 1 < current_) {
       detail += " expr=" + exprFact(equals + 1, current_);
     }
     add("item", owner.empty() ? moduleName_ : owner, qualified, detail, line);
     clearPendingAttributes();
-    const std::size_t colon = findTopLevelToken(detailBegin, current_, ":");
     if ((kind == "const" || kind == "static") && colon < current_) {
       emitType(qualified.empty() ? owner : qualified, "decl", colon + 1, equals < current_ ? equals : current_, line);
       if (equals < current_ && equals + 1 < current_) emitExpression(qualified.empty() ? owner : qualified, equals + 1, current_, line);
@@ -5085,6 +5701,7 @@ private:
       if (trusted) detail += " trusted=true";
       appendPendingAttributes(detail);
       detail += " signature=" + join(signatureBegin, current_);
+      appendFunctionSignatureDetail(detail, signatureBegin, current_);
       add("item", moduleName_, name, detail, line);
       clearPendingAttributes();
       emitSignatureNodes(name, signatureBegin, current_, line);
@@ -5108,6 +5725,7 @@ private:
     if (async) detail += " async=true";
     appendPendingAttributes(detail);
     detail += " signature=" + join(signatureBegin, current_);
+    appendFunctionSignatureDetail(detail, signatureBegin, current_);
     add("item", enclosingOwner.empty() ? moduleName_ : enclosingOwner, qualified, detail, line);
     clearPendingAttributes();
     emitSignatureNodes(qualified, signatureBegin, current_, line);
@@ -5125,6 +5743,7 @@ private:
     if (!visibility.empty()) detail += " visibility=" + visibility;
     appendPendingAttributes(detail);
     if (signatureBegin < current_) detail += " signature=" + join(signatureBegin, current_);
+    appendAggregateSignatureDetail(detail, kind, signatureBegin, current_);
     add("item", moduleName_, name, detail, line);
     clearPendingAttributes();
     emitGenericParams(name, signatureBegin, current_, line);
@@ -5141,6 +5760,7 @@ private:
     std::string detail = "kind=impl";
     if (trusted) detail += " trusted=true";
     appendPendingAttributes(detail);
+    appendImplSignatureDetail(detail, begin, current_);
     add("item", moduleName_, name, detail, line);
     clearPendingAttributes();
     const std::size_t forToken = findTopLevelToken(begin, current_, "for");
@@ -5178,6 +5798,62 @@ private:
   void clearPendingAttributes() {
     pendingAttributes_.clear();
     pendingLayout_.clear();
+  }
+
+  std::size_t findLeadingGenericEnd(std::size_t begin, std::size_t end) const {
+    if (begin >= end || begin >= tokens_.size() || tokens_[begin].text != "<") return end;
+    int depth = 0;
+    for (std::size_t i = begin; i < end && i < tokens_.size(); ++i) {
+      if (tokens_[i].text == "<") {
+        ++depth;
+      } else if (tokens_[i].text == ">") {
+        --depth;
+        if (depth == 0) return i + 1;
+      }
+    }
+    return end;
+  }
+
+  void appendFunctionSignatureDetail(std::string &detail, std::size_t begin, std::size_t end) const {
+    std::size_t cursor = begin;
+    const std::size_t genericEnd = findLeadingGenericEnd(cursor, end);
+    if (cursor < end && cursor < tokens_.size() && tokens_[cursor].text == "<" && genericEnd <= end) {
+      detail += " generic=" + join(cursor, genericEnd);
+      cursor = genericEnd;
+    }
+    const std::size_t paramsOpen = findTopLevelToken(cursor, end, "(");
+    if (paramsOpen < end) {
+      const std::size_t paramsClose = findMatchingToken(paramsOpen, end, "(", ")");
+      if (paramsClose < end) {
+        detail += " params=" + join(paramsOpen + 1, paramsClose);
+        const std::size_t arrow = findTopLevelToken(paramsClose + 1, end, "->");
+        if (arrow < end && arrow + 1 < end) detail += " return=" + join(arrow + 1, end);
+      }
+    }
+  }
+
+  void appendAggregateSignatureDetail(std::string &detail,
+                                      const std::string &kind,
+                                      std::size_t begin,
+                                      std::size_t end) const {
+    const std::size_t genericEnd = findLeadingGenericEnd(begin, end);
+    if (begin < end && begin < tokens_.size() && tokens_[begin].text == "<" && genericEnd <= end) {
+      detail += " generic=" + join(begin, genericEnd);
+    }
+    if (kind == "interface") {
+      const std::size_t colon = findTopLevelToken(begin, end, ":");
+      if (colon < end && colon + 1 < end) detail += " parents=" + join(colon + 1, end);
+    } else if (kind == "struct") {
+      const std::size_t colon = findTopLevelToken(begin, end, ":");
+      if (colon < end && colon + 1 < end) detail += " marker=" + join(colon + 1, end);
+    }
+  }
+
+  void appendImplSignatureDetail(std::string &detail, std::size_t begin, std::size_t end) const {
+    const std::size_t genericEnd = findLeadingGenericEnd(begin, end);
+    if (begin < end && begin < tokens_.size() && tokens_[begin].text == "<" && genericEnd <= end) {
+      detail += " generic=" + join(begin, genericEnd);
+    }
   }
 
   void emitImportParts(std::size_t begin, std::size_t end, int lineNo) {
@@ -5227,16 +5903,18 @@ private:
         if (aggregateKind == "struct") {
           const std::size_t colon = findTopLevelToken(memberBegin, memberEnd, ":");
           const std::string fieldName = colon < memberEnd ? join(memberBegin, colon) : join(memberBegin, memberEnd);
-          std::string detail = "kind=struct-field";
+          std::string detail = "kind=struct-field field=" + fieldName;
           if (!visibility.empty()) detail += " visibility=" + visibility;
+          if (colon < memberEnd && colon + 1 < memberEnd) detail += " type=" + join(colon + 1, memberEnd);
           add("field", owner, owner + "." + fieldName, detail, memberLine);
           if (colon < memberEnd) emitType(owner + "." + fieldName, "field", colon + 1, memberEnd, memberLine);
         } else if (aggregateKind == "enum") {
           const std::string variantName = tokens_[memberBegin].text;
-          add("variant", owner, owner + "." + variantName, "kind=enum-variant text=" + join(memberBegin, memberEnd), memberLine);
+          std::string variantDetail = "kind=enum-variant variant=" + variantName + " text=" + join(memberBegin, memberEnd);
           const std::size_t paren = findTopLevelToken(memberBegin, memberEnd, "(");
           if (paren < memberEnd) {
             const std::size_t close = findMatchingToken(paren, memberEnd, "(", ")");
+            if (close < memberEnd) variantDetail += " payload=" + join(paren, close + 1);
             std::size_t payloadIndex = 0;
             for (const auto &[payloadBegin, payloadEnd] : splitTopLevel(paren + 1, close, ",")) {
               const std::string payloadType = join(payloadBegin, payloadEnd);
@@ -5254,6 +5932,7 @@ private:
           const std::size_t brace = findTopLevelToken(memberBegin, memberEnd, "{");
           if (brace < memberEnd) {
             const std::size_t close = findMatchingToken(brace, memberEnd, "{", "}");
+            if (close < memberEnd) variantDetail += " payload=" + join(brace, close + 1);
             if (close < memberEnd) {
               for (const auto &[fieldBeginRaw, fieldEnd] : splitTopLevel(brace + 1, close, ",")) {
                 if (fieldBeginRaw >= fieldEnd) continue;
@@ -5268,6 +5947,7 @@ private:
                 if (fieldName.empty()) continue;
                 std::string detail = "kind=variant-field variant=" + variantName + " field=" + fieldName;
                 if (!fieldVisibility.empty()) detail += " visibility=" + fieldVisibility;
+                if (colon + 1 < fieldEnd) detail += " type=" + join(colon + 1, fieldEnd);
                 add("variant-field", owner, owner + "." + variantName + "." + fieldName, detail,
                     fieldBegin < tokens_.size() ? tokens_[fieldBegin].line : memberLine);
                 emitType(owner + "." + variantName + "." + fieldName, "variant-field", colon + 1, fieldEnd,
@@ -5275,6 +5955,7 @@ private:
               }
             }
           }
+          add("variant", owner, owner + "." + variantName, variantDetail, memberLine);
         }
       }
       if (check(",") || check(";")) advance();
@@ -5313,13 +5994,28 @@ private:
                   bool alreadyConsumedOpen,
                   const std::string &role = "body") {
     if (!alreadyConsumedOpen && !match("{")) return;
+    const std::string previousFunctionBodyId = activeFunctionBodyId_;
     std::string detail = "kind=body";
     if (!role.empty()) detail += " role=" + role;
+    std::string functionBodyId;
     if (current_ > 0 && tokens_[current_ - 1].text == "{") {
       const std::size_t close = findMatchingToken(current_ - 1, tokens_.size(), "{", "}");
-      if (close < tokens_.size()) detail += " endLine=" + std::to_string(tokens_[close].line);
+      if (close < tokens_.size()) {
+        detail += " endLine=" + std::to_string(tokens_[close].line);
+        if (role == "body") functionBodyId = functionBodyAstId(current_ - 1, close + 1);
+      }
     }
     add("block", owner, owner, detail, lineNo);
+    if (role == "body" && !functionBodyId.empty()) {
+      activeFunctionBodyId_ = functionBodyId;
+      add("function-body",
+          owner,
+          owner + "." + functionBodyId,
+          "bodyId=" + functionBodyId,
+          lineNo);
+    } else {
+      activeFunctionBodyId_.clear();
+    }
     while (!eof() && !check("}")) {
       if (isItemKeyword(peek().text) && (peek().text != "const" && peek().text != "static")) {
         parseItem(owner);
@@ -5328,6 +6024,7 @@ private:
       }
     }
     match("}");
+    activeFunctionBodyId_ = previousFunctionBodyId;
   }
 
   std::size_t findTopLevelToken(std::size_t begin, std::size_t end, const std::string &needle) const {
@@ -5720,6 +6417,13 @@ private:
             rangeOp + 1 < tokens_.size() ? tokens_[rangeOp + 1].line : lineNo);
       }
     }
+
+    const std::string kind = syntaxPatternKind(text);
+    add("pattern-atom",
+        owner,
+        owner,
+        "role=" + role + " kind=" + kind + " text=" + text + " parent=" + parent,
+        begin < tokens_.size() ? tokens_[begin].line : lineNo);
   }
 
   void emitGenericParams(const std::string &owner,
@@ -5891,11 +6595,20 @@ private:
 
   void emitClosureBodyStatementRange(const std::string &owner,
                                      std::size_t begin,
-                                     std::size_t end) {
+                                     std::size_t end,
+                                     const std::string &parentClosureId = "") {
     while (begin < end && tokens_[begin].text == ";") ++begin;
     while (end > begin && tokens_[end - 1].text == ";") --end;
     if (begin >= end) return;
     const int line = tokens_[begin].line;
+    const std::string stmtId = closureStmtAstId(begin, end);
+    const std::string syntaxName = parentClosureId.empty() ? owner : owner + "." + stmtId;
+    const auto withClosureBodyIds = [&](std::string detail) {
+      if (!parentClosureId.empty()) {
+        detail += " parentClosureId=" + parentClosureId + " stmtId=" + stmtId;
+      }
+      return detail;
+    };
     if (tokens_[begin].text == "val" || tokens_[begin].text == "var" || tokens_[begin].text == "const") {
       const std::string mode = tokens_[begin].text;
       const std::size_t patternBegin = begin + 1;
@@ -5909,7 +6622,7 @@ private:
       if (pattern != name) detail += " pattern=" + pattern;
       if (colon < patternEnd) detail += " type=" + join(colon + 1, patternEnd);
       if (equals < end && equals + 1 < end) detail += " expr=" + exprFact(equals + 1, end);
-      add("closure-body-stmt", owner, owner, detail, line);
+      add("closure-body-stmt", owner, syntaxName, withClosureBodyIds(detail), line);
       emitPattern(owner, "closure-body-" + mode, patternBegin, colon < patternEnd ? colon : patternEnd, line);
       if (colon < patternEnd) emitType(owner, "closure-body-local", colon + 1, patternEnd, line);
       if (equals < end && equals + 1 < end) emitExpression(owner, equals + 1, end, line);
@@ -5918,38 +6631,76 @@ private:
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("closure-body-stmt", owner, owner, "kind=return expr=" + expr, line);
+      add("closure-body-stmt", owner, syntaxName, withClosureBodyIds("kind=return expr=" + expr), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "try") {
+      const std::size_t exprBegin = begin + 1;
+      const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
+      add("closure-body-stmt", owner, syntaxName, withClosureBodyIds("kind=try expr=" + expr), line);
+      if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "break") {
+      const std::size_t exprBegin = begin + 1;
+      std::string detail = "kind=break";
+      if (exprBegin < end) detail += " expr=" + exprFact(exprBegin, end);
+      add("closure-body-stmt", owner, syntaxName, withClosureBodyIds(detail), line);
+      if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "continue") {
+      add("closure-body-stmt", owner, syntaxName, withClosureBodyIds("kind=continue"), line);
+      return;
+    }
+    if (tokens_[begin].text == "if" || tokens_[begin].text == "while" ||
+        tokens_[begin].text == "for" || tokens_[begin].text == "match") {
+      const std::string kind = tokens_[begin].text;
+      add("closure-body-stmt", owner, syntaxName,
+          withClosureBodyIds("kind=" + kind + " expr=" + exprFact(begin, end)), line);
+      emitExpression(owner, begin, end, line);
       return;
     }
     if (auto assignment = findTopLevelAssignmentOperator(begin, end)) {
       const std::string target = join(begin, assignment->begin);
       const std::string expr = assignment->end < end ? exprFact(assignment->end, end) : "unit";
-      add("closure-body-stmt", owner, owner,
-          "kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr,
+      const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
+      add("closure-body-stmt", owner, syntaxName,
+          withClosureBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr + " sourceExpr=" + sourceExpr),
           line);
       if (assignment->end < end) emitExpression(owner, assignment->end, end, line);
       return;
     }
-    add("closure-body-stmt", owner, owner, "kind=expr expr=" + exprFact(begin, end), line);
+    add("closure-body-stmt", owner, syntaxName, withClosureBodyIds("kind=expr expr=" + exprFact(begin, end)), line);
     emitExpression(owner, begin, end, line);
   }
 
   void emitClosureBodyStatements(const std::string &owner,
                                  std::size_t begin,
-                                 std::size_t end) {
+                                 std::size_t end,
+                                 const std::string &parentClosureId = "") {
     for (const auto &[stmtBegin, stmtEnd] : splitTopLevel(begin, end, ";")) {
-      emitClosureBodyStatementRange(owner, stmtBegin, stmtEnd);
+      emitClosureBodyStatementRange(owner, stmtBegin, stmtEnd, parentClosureId);
     }
   }
 
   void emitAsyncBodyStatementRange(const std::string &owner,
                                    std::size_t begin,
-                                   std::size_t end) {
+                                   std::size_t end,
+                                   const std::string &parentAsyncBodyId = "") {
     while (begin < end && tokens_[begin].text == ";") ++begin;
     while (end > begin && tokens_[end - 1].text == ";") --end;
     if (begin >= end) return;
     const int line = tokens_[begin].line;
+    const std::string stmtId = asyncBodyStmtAstId(begin, end);
+    const std::string syntaxName = parentAsyncBodyId.empty() ? owner : owner + "." + stmtId;
+    const auto withAsyncBodyIds = [&](std::string detail) {
+      if (!parentAsyncBodyId.empty()) {
+        detail += " parentAsyncBodyId=" + parentAsyncBodyId + " stmtId=" + stmtId;
+      }
+      return detail;
+    };
     if (tokens_[begin].text == "val" || tokens_[begin].text == "var" || tokens_[begin].text == "const") {
       const std::string mode = tokens_[begin].text;
       const std::size_t patternBegin = begin + 1;
@@ -5963,7 +6714,7 @@ private:
       if (pattern != name) detail += " pattern=" + pattern;
       if (colon < patternEnd) detail += " type=" + join(colon + 1, patternEnd);
       if (equals < end && equals + 1 < end) detail += " expr=" + exprFact(equals + 1, end);
-      add("async-body-stmt", owner, owner, detail, line);
+      add("async-body-stmt", owner, syntaxName, withAsyncBodyIds(detail), line);
       emitPattern(owner, "async-body-" + mode, patternBegin, colon < patternEnd ? colon : patternEnd, line);
       if (colon < patternEnd) emitType(owner, "async-body-local", colon + 1, patternEnd, line);
       if (equals < end && equals + 1 < end) emitExpression(owner, equals + 1, end, line);
@@ -5972,38 +6723,75 @@ private:
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("async-body-stmt", owner, owner, "kind=return expr=" + expr, line);
+      add("async-body-stmt", owner, syntaxName, withAsyncBodyIds("kind=return expr=" + expr), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "try") {
+      const std::size_t exprBegin = begin + 1;
+      const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
+      add("async-body-stmt", owner, syntaxName, withAsyncBodyIds("kind=try expr=" + expr), line);
+      if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "break") {
+      const std::size_t exprBegin = begin + 1;
+      std::string detail = "kind=break";
+      if (exprBegin < end) detail += " expr=" + exprFact(exprBegin, end);
+      add("async-body-stmt", owner, syntaxName, withAsyncBodyIds(detail), line);
+      if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "continue") {
+      add("async-body-stmt", owner, syntaxName, withAsyncBodyIds("kind=continue"), line);
+      return;
+    }
+    if (tokens_[begin].text == "if" || tokens_[begin].text == "while" ||
+        tokens_[begin].text == "for" || tokens_[begin].text == "match") {
+      const std::string kind = tokens_[begin].text;
+      add("async-body-stmt", owner, syntaxName,
+          withAsyncBodyIds("kind=" + kind + " expr=" + exprFact(begin, end)), line);
+      emitExpression(owner, begin, end, line);
       return;
     }
     if (auto assignment = findTopLevelAssignmentOperator(begin, end)) {
       const std::string target = join(begin, assignment->begin);
       const std::string expr = assignment->end < end ? exprFact(assignment->end, end) : "unit";
-      add("async-body-stmt", owner, owner,
-          "kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr,
+      const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
+      add("async-body-stmt", owner, syntaxName,
+          withAsyncBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr + " sourceExpr=" + sourceExpr),
           line);
       if (assignment->end < end) emitExpression(owner, assignment->end, end, line);
       return;
     }
-    add("async-body-stmt", owner, owner, "kind=expr expr=" + exprFact(begin, end), line);
+    add("async-body-stmt", owner, syntaxName, withAsyncBodyIds("kind=expr expr=" + exprFact(begin, end)), line);
     emitExpression(owner, begin, end, line);
   }
 
   void emitAsyncBodyStatements(const std::string &owner,
                                std::size_t begin,
-                               std::size_t end) {
+                               std::size_t end,
+                               const std::string &parentAsyncBodyId = "") {
     for (const auto &[stmtBegin, stmtEnd] : splitTopLevel(begin, end, ";")) {
-      emitAsyncBodyStatementRange(owner, stmtBegin, stmtEnd);
+      emitAsyncBodyStatementRange(owner, stmtBegin, stmtEnd, parentAsyncBodyId);
     }
   }
 
   void emitBlockBodyStatementRange(const std::string &owner,
                                    std::size_t begin,
-                                   std::size_t end) {
+                                   std::size_t end,
+                                   const std::string &parentBlockId = "") {
     while (begin < end && tokens_[begin].text == ";") ++begin;
     while (end > begin && tokens_[end - 1].text == ";") --end;
     if (begin >= end) return;
     const int line = tokens_[begin].line;
+    const std::string stmtId = blockStmtAstId(begin, end);
+    auto withBlockFields = [&](std::string detail) {
+      if (!parentBlockId.empty()) {
+        detail += " parentBlockId=" + parentBlockId + " stmtId=" + stmtId;
+      }
+      return detail;
+    };
     if (tokens_[begin].text == "val" || tokens_[begin].text == "var" || tokens_[begin].text == "const") {
       const std::string mode = tokens_[begin].text;
       const std::size_t patternBegin = begin + 1;
@@ -6017,7 +6805,7 @@ private:
       if (pattern != name) detail += " pattern=" + pattern;
       if (colon < patternEnd) detail += " type=" + join(colon + 1, patternEnd);
       if (equals < end && equals + 1 < end) detail += " expr=" + exprFact(equals + 1, end);
-      add("block-body-stmt", owner, owner, detail, line);
+      add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields(detail), line);
       emitPattern(owner, "block-body-" + mode, patternBegin, colon < patternEnd ? colon : patternEnd, line);
       if (colon < patternEnd) emitType(owner, "block-body-local", colon + 1, patternEnd, line);
       if (equals < end && equals + 1 < end) emitExpression(owner, equals + 1, end, line);
@@ -6026,38 +6814,76 @@ private:
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("block-body-stmt", owner, owner, "kind=return expr=" + expr, line);
+      add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields("kind=return expr=" + expr), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "try") {
+      const std::size_t exprBegin = begin + 1;
+      const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
+      add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields("kind=try expr=" + expr), line);
+      if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "break") {
+      const std::size_t exprBegin = begin + 1;
+      std::string detail = "kind=break";
+      if (exprBegin < end) detail += " expr=" + exprFact(exprBegin, end);
+      add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields(detail), line);
+      if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "continue") {
+      add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields("kind=continue"), line);
+      return;
+    }
+    if (tokens_[begin].text == "if" || tokens_[begin].text == "while" ||
+        tokens_[begin].text == "for" || tokens_[begin].text == "match") {
+      const std::string kind = tokens_[begin].text;
+      add("block-body-stmt", owner, owner + "." + stmtId,
+          withBlockFields("kind=" + kind + " expr=" + exprFact(begin, end)), line);
+      emitExpression(owner, begin, end, line);
       return;
     }
     if (auto assignment = findTopLevelAssignmentOperator(begin, end)) {
       const std::string target = join(begin, assignment->begin);
       const std::string expr = assignment->end < end ? exprFact(assignment->end, end) : "unit";
-      add("block-body-stmt", owner, owner,
-          "kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr,
+      const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
+      add("block-body-stmt", owner, owner + "." + stmtId,
+          withBlockFields("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr + " sourceExpr=" + sourceExpr),
           line);
       if (assignment->end < end) emitExpression(owner, assignment->end, end, line);
       return;
     }
-    add("block-body-stmt", owner, owner, "kind=expr expr=" + exprFact(begin, end), line);
+    add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields("kind=expr expr=" + exprFact(begin, end)), line);
     emitExpression(owner, begin, end, line);
   }
 
   void emitBlockBodyStatements(const std::string &owner,
                                std::size_t begin,
-                               std::size_t end) {
+                               std::size_t end,
+                               const std::string &parentBlockId = "") {
     for (const auto &[stmtBegin, stmtEnd] : splitTopLevel(begin, end, ";")) {
-      emitBlockBodyStatementRange(owner, stmtBegin, stmtEnd);
+      emitBlockBodyStatementRange(owner, stmtBegin, stmtEnd, parentBlockId);
     }
   }
 
   void emitTrustBodyStatementRange(const std::string &owner,
                                    std::size_t begin,
-                                   std::size_t end) {
+                                   std::size_t end,
+                                   const std::string &parentTrustBodyId = "") {
     while (begin < end && tokens_[begin].text == ";") ++begin;
     while (end > begin && tokens_[end - 1].text == ";") --end;
     if (begin >= end) return;
     const int line = tokens_[begin].line;
+    const std::string stmtId = trustBodyStmtAstId(begin, end);
+    const std::string syntaxName = parentTrustBodyId.empty() ? owner : owner + "." + stmtId;
+    const auto withTrustBodyIds = [&](std::string detail) {
+      if (!parentTrustBodyId.empty()) {
+        detail += " parentTrustBodyId=" + parentTrustBodyId + " stmtId=" + stmtId;
+      }
+      return detail;
+    };
     if (tokens_[begin].text == "val" || tokens_[begin].text == "var" || tokens_[begin].text == "const") {
       const std::string mode = tokens_[begin].text;
       const std::size_t patternBegin = begin + 1;
@@ -6071,7 +6897,7 @@ private:
       if (pattern != name) detail += " pattern=" + pattern;
       if (colon < patternEnd) detail += " type=" + join(colon + 1, patternEnd);
       if (equals < end && equals + 1 < end) detail += " expr=" + exprFact(equals + 1, end);
-      add("trust-body-stmt", owner, owner, detail, line);
+      add("trust-body-stmt", owner, syntaxName, withTrustBodyIds(detail), line);
       emitPattern(owner, "trust-body-" + mode, patternBegin, colon < patternEnd ? colon : patternEnd, line);
       if (colon < patternEnd) emitType(owner, "trust-body-local", colon + 1, patternEnd, line);
       if (equals < end && equals + 1 < end) emitExpression(owner, equals + 1, end, line);
@@ -6080,28 +6906,57 @@ private:
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("trust-body-stmt", owner, owner, "kind=return expr=" + expr, line);
+      add("trust-body-stmt", owner, syntaxName, withTrustBodyIds("kind=return expr=" + expr), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "try") {
+      const std::size_t exprBegin = begin + 1;
+      const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
+      add("trust-body-stmt", owner, syntaxName, withTrustBodyIds("kind=try expr=" + expr), line);
+      if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "break") {
+      const std::size_t exprBegin = begin + 1;
+      std::string detail = "kind=break";
+      if (exprBegin < end) detail += " expr=" + exprFact(exprBegin, end);
+      add("trust-body-stmt", owner, syntaxName, withTrustBodyIds(detail), line);
+      if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
+      return;
+    }
+    if (tokens_[begin].text == "continue") {
+      add("trust-body-stmt", owner, syntaxName, withTrustBodyIds("kind=continue"), line);
+      return;
+    }
+    if (tokens_[begin].text == "if" || tokens_[begin].text == "while" ||
+        tokens_[begin].text == "for" || tokens_[begin].text == "match") {
+      const std::string kind = tokens_[begin].text;
+      add("trust-body-stmt", owner, syntaxName,
+          withTrustBodyIds("kind=" + kind + " expr=" + exprFact(begin, end)), line);
+      emitExpression(owner, begin, end, line);
       return;
     }
     if (auto assignment = findTopLevelAssignmentOperator(begin, end)) {
       const std::string target = join(begin, assignment->begin);
       const std::string expr = assignment->end < end ? exprFact(assignment->end, end) : "unit";
-      add("trust-body-stmt", owner, owner,
-          "kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr,
+      const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
+      add("trust-body-stmt", owner, syntaxName,
+          withTrustBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr + " sourceExpr=" + sourceExpr),
           line);
       if (assignment->end < end) emitExpression(owner, assignment->end, end, line);
       return;
     }
-    add("trust-body-stmt", owner, owner, "kind=expr expr=" + exprFact(begin, end), line);
+    add("trust-body-stmt", owner, syntaxName, withTrustBodyIds("kind=expr expr=" + exprFact(begin, end)), line);
     emitExpression(owner, begin, end, line);
   }
 
   void emitTrustBodyStatements(const std::string &owner,
                                std::size_t begin,
-                               std::size_t end) {
+                               std::size_t end,
+                               const std::string &parentTrustBodyId = "") {
     for (const auto &[stmtBegin, stmtEnd] : splitTopLevel(begin, end, ";")) {
-      emitTrustBodyStatementRange(owner, stmtBegin, stmtEnd);
+      emitTrustBodyStatementRange(owner, stmtBegin, stmtEnd, parentTrustBodyId);
     }
   }
 
@@ -6183,13 +7038,14 @@ private:
     const std::string capability = capture == "move"
                                        ? "OnceFn"
                                        : (form == "block" && hasMutatingAssignment(bodyBegin, end) ? "MutFn" : "Fn");
-    std::string detail = "capture=" + capture + " form=" + form + " body=" + body;
+    const std::string closureId = exprAstId(begin, end);
+    std::string detail = "capture=" + capture + " form=" + form + " body=" + body + " closureId=" + closureId;
     if (!returnType.empty()) detail += " returnType=" + returnType;
     detail += " capability=" + capability;
-    add("closure-expr", owner, owner, detail, lineNo);
+    add("closure-expr", owner, owner + "." + closureId, detail, lineNo);
     if (form == "expr" && bodyBegin < bodyEnd) emitExpression(owner, bodyBegin, bodyEnd, lineNo);
     if (form == "block" && bodyBegin < bodyEnd) {
-      emitClosureBodyStatements(owner, bodyBegin, bodyEnd);
+      emitClosureBodyStatements(owner, bodyBegin, bodyEnd, closureId);
     }
   }
 
@@ -6323,14 +7179,15 @@ private:
     const std::string receiver = join(receiverBegin, dot);
     const std::string method = join(dot + 1, paren);
     if (receiver.empty() || method.empty()) return;
+    const std::size_t close = findMatchingToken(paren, end, "(", ")");
+    const std::string argDetail = close < end ? " " + callArgumentDetail(paren + 1, close) : "";
     add("method-call",
         owner,
         owner + "." + method,
         "receiver=" + receiver + " receiverExpr=" + exprFact(receiverBegin, dot) +
-            " method=" + method + " mode=" + mode,
+            " method=" + method + " mode=" + mode + argDetail,
         lineNo);
     emitExpression(owner, receiverBegin, dot, lineNo);
-    const std::size_t close = findMatchingToken(paren, end, "(", ")");
     if (close < end) emitArguments(owner, paren + 1, close, tokens_[paren].line);
   }
 
@@ -6341,6 +7198,38 @@ private:
       ++begin;
     }
     return begin;
+  }
+
+  std::string callArgumentDetail(std::size_t begin, std::size_t end) const {
+    std::string detail = "argCount=0";
+    std::size_t index = 0;
+    struct CallArgumentFact {
+      std::string expr;
+      std::string source;
+      std::string mode;
+    };
+    std::vector<CallArgumentFact> args;
+    for (const auto &[argBeginRaw, argEnd] : splitTopLevel(begin, end, ",")) {
+      if (argBeginRaw >= argEnd) continue;
+      std::size_t argBegin = argBeginRaw;
+      std::string mode = "read";
+      if (tokens_[argBegin].text == "mut" || tokens_[argBegin].text == "move") mode = tokens_[argBegin++].text;
+      bool modePrefixesClosure = false;
+      if (mode == "move" && argBegin < argEnd && tokens_[argBegin].text == "(") {
+        const std::size_t close = findMatchingToken(argBegin, argEnd, "(", ")");
+        modePrefixesClosure = close < argEnd && isClosureParamList(argBegin, close, argBeginRaw, argEnd);
+      }
+      const std::size_t exprBegin = modePrefixesClosure ? argBeginRaw : argBegin;
+      args.push_back(CallArgumentFact{exprFact(exprBegin, argEnd), join(exprBegin, argEnd), mode});
+    }
+    detail = "argCount=" + std::to_string(args.size());
+    for (const auto &arg : args) {
+      detail += " arg" + std::to_string(index) + "=" + arg.expr +
+                " arg" + std::to_string(index) + "Source=" + arg.source +
+                " arg" + std::to_string(index) + "Mode=" + arg.mode;
+      ++index;
+    }
+    return detail;
   }
 
   void emitDirectCall(const std::string &owner,
@@ -6354,12 +7243,13 @@ private:
     if (paren >= end || paren == calleeBegin) return;
     const std::string callee = join(calleeBegin, paren);
     if (callee.empty() || contains(callee, ".") || contains(callee, " ")) return;
+    const std::size_t close = findMatchingToken(paren, end, "(", ")");
+    const std::string argDetail = close < end ? " " + callArgumentDetail(paren + 1, close) : "";
     add("call",
         owner,
         owner + "." + callee,
-        "callee=" + callee,
+        "callee=" + callee + argDetail,
         lineNo);
-    const std::size_t close = findMatchingToken(paren, end, "(", ")");
     if (close < end) emitArguments(owner, paren + 1, close, tokens_[paren].line);
   }
 
@@ -6457,10 +7347,13 @@ private:
     } else if (fact == "unit") {
       add("unit-expr", owner, owner, "expr=unit", lineNo);
     } else if (fact == "block") {
-      add("block-expr", owner, owner, "expr=block", lineNo);
       if (begin < end && tokens_[begin].text == "{") {
         const std::size_t close = findMatchingToken(begin, end, "{", "}");
-        if (close < end) emitBlockBodyStatements(owner, begin + 1, close);
+        const std::string blockId = close < end ? blockAstId(begin, close + 1) : blockAstId(begin, end);
+        add("block-expr", owner, owner + "." + blockId, "expr=block blockId=" + blockId, lineNo);
+        if (close < end) emitBlockBodyStatements(owner, begin + 1, close, blockId);
+      } else {
+        add("block-expr", owner, owner, "expr=block", lineNo);
       }
     } else if (startsWith(fact, "int-literal:")) {
       add("literal-expr", owner, owner, "literalKind=int expr=" + fact, lineNo);
@@ -6495,18 +7388,40 @@ private:
       if (exprBegin < end && !startsWith(operand, "method-call:")) emitExpression(owner, exprBegin, end, lineNo);
     } else if (fact == "async-block") {
       const bool moveCapture = begin + 1 < end && tokens_[begin].text == "async" && tokens_[begin + 1].text == "move";
-      add("async-expr", owner, owner, std::string("capture=") + (moveCapture ? "move" : "read") + " body=block", lineNo);
       const std::size_t blockBegin = findTopLevelToken(begin, end, "{");
+      std::string detail = std::string("capture=") + (moveCapture ? "move" : "read") + " body=block";
       if (blockBegin < end) {
         const std::size_t blockClose = findMatchingToken(blockBegin, end, "{", "}");
-        if (blockClose < end) emitAsyncBodyStatements(owner, blockBegin + 1, blockClose);
+        if (blockClose < end) {
+          const std::string asyncBodyId = asyncBodyAstId(blockBegin, blockClose + 1);
+          detail += " asyncBodyId=" + asyncBodyId;
+          add("async-expr", owner, owner + "." + asyncBodyId, detail, lineNo);
+          emitAsyncBodyStatements(owner, blockBegin + 1, blockClose, asyncBodyId);
+        } else {
+          add("async-expr", owner, owner, detail, lineNo);
+        }
+      } else {
+        add("async-expr", owner, owner, detail, lineNo);
       }
     } else if (startsWith(fact, "await:")) {
       const std::size_t exprBegin = begin < end && tokens_[begin].text == "await" ? begin + 1 : begin;
       add("await-expr", owner, owner, "expr=" + fact.substr(6), lineNo);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, lineNo);
     } else if (fact == "trust-block") {
-      add("trust-expr", owner, owner, "expr=trust-block", lineNo);
+      const std::size_t blockBegin = findTopLevelToken(begin, end, "{");
+      std::string detail = "expr=trust-block";
+      if (blockBegin < end) {
+        const std::size_t blockClose = findMatchingToken(blockBegin, end, "{", "}");
+        if (blockClose < end) {
+          const std::string trustBodyId = trustBodyAstId(blockBegin, blockClose + 1);
+          detail += " trustBodyId=" + trustBodyId;
+          add("trust-expr", owner, owner + "." + trustBodyId, detail, lineNo);
+        } else {
+          add("trust-expr", owner, owner, detail, lineNo);
+        }
+      } else {
+        add("trust-expr", owner, owner, detail, lineNo);
+      }
     }
   }
 
@@ -6522,6 +7437,7 @@ private:
       const std::string kind = fact == "if-expr" ? "if-expr" : "while-expr";
       const std::size_t conditionBegin = begin + 2;
       const std::size_t conditionEnd = close;
+      const std::string sourceExpr = join(conditionBegin, conditionEnd);
       const std::size_t isToken = findTopLevelToken(conditionBegin, conditionEnd, "is");
       if (isToken < conditionEnd) {
         std::size_t patternBegin = isToken + 1;
@@ -6537,7 +7453,7 @@ private:
             owner,
             "control=" + std::string(kind == "if-expr" ? "if-expr" : "while-expr") +
                 " kind=pattern scrutinee=" + scrutinee +
-                " pattern=" + pattern + " mode=" + mode,
+                " pattern=" + pattern + " mode=" + mode + " sourceExpr=" + sourceExpr,
             lineNo);
         add(kind,
             owner,
@@ -6559,7 +7475,7 @@ private:
             owner,
             owner,
             "control=" + std::string(kind == "if-expr" ? "if-expr" : "while-expr") +
-                " kind=expr expr=" + condition,
+                " kind=expr expr=" + condition + " sourceExpr=" + sourceExpr,
             lineNo);
         add(kind, owner, owner, "kind=condition condition=" + condition, lineNo);
         emitExpression(owner, conditionBegin, conditionEnd, lineNo);
@@ -6580,18 +7496,33 @@ private:
     }
 
     if (fact == "for-expr") {
-      std::size_t cursor = begin + 1;
+      if (begin + 1 >= end || tokens_[begin + 1].text != "(") return;
+      const std::size_t headerOpen = begin + 1;
+      const std::size_t headerClose = findMatchingToken(headerOpen, end, "(", ")");
+      if (headerClose >= end) return;
+      std::size_t cursor = headerOpen + 1;
       std::string mode = "read";
-      if (cursor < end && (tokens_[cursor].text == "move" || tokens_[cursor].text == "mut")) mode = tokens_[cursor++].text;
+      if (cursor < headerClose && (tokens_[cursor].text == "move" || tokens_[cursor].text == "mut")) mode = tokens_[cursor++].text;
       const std::size_t itemBegin = cursor;
-      const std::size_t inToken = findTopLevelToken(itemBegin, end, "in");
-      if (inToken >= end) return;
-      const std::size_t bodyOpen = findTopLevelToken(inToken + 1, end, "{");
-      const std::size_t iterableEnd = bodyOpen < end ? bodyOpen : end;
+      const std::size_t inToken = findTopLevelToken(itemBegin, headerClose, "in");
+      if (inToken >= headerClose) return;
+      const std::size_t iterableEnd = headerClose;
+      const std::size_t bodyOpen = headerClose + 1 < end && tokens_[headerClose + 1].text == "{"
+                                       ? headerClose + 1
+                                       : findTopLevelToken(headerClose + 1, end, "{");
+      const std::string item = join(itemBegin, inToken);
+      const std::string iterableExpr = exprFact(inToken + 1, iterableEnd);
+      std::string iterable = iterableExpr;
+      std::string iterableMode = mode == "move" ? "move" : "read";
+      if (startsWith(iterableExpr, "mut:")) {
+        iterableMode = "mut";
+        iterable = trim(iterableExpr.substr(4));
+      }
       add("for-expr",
           owner,
           owner,
-          "item=" + join(itemBegin, inToken) + " iterable=" + exprFact(inToken + 1, iterableEnd) + " mode=" + mode,
+          "item=" + item + " iterable=" + iterable + " mode=" + mode +
+              " iterableExpr=" + iterableExpr + " iterableMode=" + iterableMode,
           lineNo);
       emitPattern(owner, "for-expr-binding", itemBegin, inToken, lineNo);
       emitExpression(owner, inToken + 1, iterableEnd, lineNo);
@@ -6704,9 +7635,160 @@ private:
     }
   }
 
+  void emitExprAstEdges(const std::string &owner,
+                        std::size_t begin,
+                        std::size_t end,
+                        int lineNo,
+                        const std::string &fact,
+                        const std::string &exprId) {
+    if (fact != "tuple" && fact != "unit" && isFullyParenthesizedExpression(begin, end)) {
+      emitExprAstEdge(owner, exprId, "inner", begin + 1, end - 1, lineNo);
+      return;
+    }
+    if (fact == "match" || startsWith(fact, "match:")) {
+      std::size_t scrutineeBegin = begin + 1;
+      if (scrutineeBegin < end && (tokens_[scrutineeBegin].text == "move" || tokens_[scrutineeBegin].text == "mut")) {
+        ++scrutineeBegin;
+      }
+      const std::size_t bodyOpen = findTopLevelToken(scrutineeBegin, end, "{");
+      const std::size_t scrutineeEnd = bodyOpen < end ? bodyOpen : end;
+      if (scrutineeBegin < scrutineeEnd) emitExprAstEdge(owner, exprId, "scrutinee", scrutineeBegin, scrutineeEnd, lineNo);
+      emitMatchArmExprAstEdges(owner, exprId, bodyOpen, end, lineNo);
+      return;
+    }
+    if (fact == "closure" || startsWith(fact, "closure:")) {
+      std::size_t cursor = begin;
+      if (cursor < end && tokens_[cursor].text == "move") ++cursor;
+      if (cursor >= end || tokens_[cursor].text != "(") return;
+      const std::size_t close = findMatchingToken(cursor, end, "(", ")");
+      if (close >= end) return;
+      std::size_t after = close + 1;
+      if (after < end && tokens_[after].text == "->") {
+        const std::size_t fatArrow = findTopLevelToken(after + 1, end, "=>");
+        const std::size_t bodyOpen = findTopLevelToken(after + 1, end, "{");
+        if (fatArrow < end && (bodyOpen >= end || fatArrow < bodyOpen) && fatArrow + 1 < end) {
+          emitExprAstEdge(owner, exprId, "body", fatArrow + 1, end, lineNo);
+        }
+      } else if (after < end && tokens_[after].text == "=>" && after + 1 < end) {
+        emitExprAstEdge(owner, exprId, "body", after + 1, end, lineNo);
+      }
+      return;
+    }
+    if (startsWith(fact, "binary:") || startsWith(fact, "compare:") || startsWith(fact, "range:")) {
+      const std::string op = startsWith(fact, "binary:")
+                                 ? fact.substr(7)
+                                 : (startsWith(fact, "compare:")
+                                        ? fact.substr(8)
+                                        : (fact == "range:closed" ? "..=" : ".."));
+      const auto found = findLastTopLevelOperator(begin, end, {op});
+      if (found && found->begin > begin && found->end < end) {
+        emitExprAstEdge(owner, exprId, "left", begin, found->begin, lineNo);
+        emitExprAstEdge(owner, exprId, "right", found->end, end, lineNo);
+      }
+      return;
+    }
+    if (startsWith(fact, "prefix:")) {
+      if (begin + 1 < end) emitExprAstEdge(owner, exprId, "operand", begin + 1, end, lineNo);
+      return;
+    }
+    if (startsWith(fact, "cast:")) {
+      const std::size_t asToken = findTopLevelToken(begin, end, "as");
+      if (asToken > begin && asToken < end) emitExprAstEdge(owner, exprId, "value", begin, asToken, lineNo);
+      return;
+    }
+    if (startsWith(fact, "try:")) {
+      const std::size_t exprBegin = begin < end && tokens_[begin].text == "try" ? begin + 1 : begin;
+      if (exprBegin < end) emitExprAstEdge(owner, exprId, "value", exprBegin, end, lineNo);
+      return;
+    }
+    if (startsWith(fact, "return-expr:")) {
+      const std::size_t exprBegin = begin < end && tokens_[begin].text == "return" ? begin + 1 : begin;
+      if (exprBegin < end) emitExprAstEdge(owner, exprId, "value", exprBegin, end, lineNo);
+      return;
+    }
+    if (startsWith(fact, "await:")) {
+      const std::size_t exprBegin = begin < end && tokens_[begin].text == "await" ? begin + 1 : begin;
+      if (exprBegin < end) emitExprAstEdge(owner, exprId, "value", exprBegin, end, lineNo);
+      return;
+    }
+    if (startsWith(fact, "mut:") || startsWith(fact, "move:")) {
+      const std::string mode = startsWith(fact, "move:") ? "move" : "mut";
+      const std::string operand = fact.substr(mode.size() + 1);
+      const std::size_t exprBegin = begin < end && tokens_[begin].text == mode ? begin + 1 : begin;
+      if (exprBegin < end && !startsWith(operand, "method-call:")) emitExprAstEdge(owner, exprId, "operand", exprBegin, end, lineNo);
+      return;
+    }
+    if (startsWith(fact, "method-call:")) {
+      std::size_t receiverBegin = begin;
+      if (receiverBegin < end && (tokens_[receiverBegin].text == "mut" || tokens_[receiverBegin].text == "move")) ++receiverBegin;
+      const std::size_t paren = findTopLevelToken(receiverBegin, end, "(");
+      const std::size_t dot = paren < end ? findLastTopLevelToken(receiverBegin, paren, ".") : end;
+      if (dot < paren && dot > receiverBegin) emitExprAstEdge(owner, exprId, "receiver", receiverBegin, dot, lineNo);
+      const std::size_t close = paren < end ? findMatchingToken(paren, end, "(", ")") : end;
+      if (paren < end && close < end) {
+        std::size_t index = 0;
+        for (const auto &[argBegin, argEnd] : splitTopLevel(paren + 1, close, ",")) {
+          emitExprAstEdge(owner, exprId, "arg" + std::to_string(index++), argBegin, argEnd, lineNo);
+        }
+      }
+      return;
+    }
+    if ((startsWith(fact, "call:") || startsWith(fact, "type-static-call:")) && !startsWith(fact, "method-call:")) {
+      const std::size_t calleeBegin = skipExpressionPrefixes(begin, end);
+      const std::size_t paren = findTopLevelToken(calleeBegin, end, "(");
+      const std::size_t close = paren < end ? findMatchingToken(paren, end, "(", ")") : end;
+      if (paren < end && close < end) {
+        std::size_t index = 0;
+        for (const auto &[argBegin, argEnd] : splitTopLevel(paren + 1, close, ",")) {
+          emitExprAstEdge(owner, exprId, "arg" + std::to_string(index++), argBegin, argEnd, lineNo);
+        }
+      }
+      return;
+    }
+    if (startsWith(fact, "struct-literal:") || startsWith(fact, "variant-literal:")) {
+      const std::size_t brace = findTopLevelToken(begin, end, "{");
+      const std::size_t close = brace < end ? findMatchingToken(brace, end, "{", "}") : end;
+      if (brace < end && close < end) {
+        std::size_t index = 0;
+        for (const auto &[fieldBegin, fieldEnd] : splitTopLevel(brace + 1, close, ",")) {
+          if (fieldBegin >= fieldEnd) continue;
+          const std::size_t colon = findTopLevelToken(fieldBegin, fieldEnd, ":");
+          if (colon >= fieldEnd || colon + 1 >= fieldEnd) continue;
+          const std::string fieldName = join(fieldBegin, colon);
+          const std::string role = isIdentifierLike(fieldName)
+                                       ? "field:" + fieldName
+                                       : "field" + std::to_string(index);
+          emitExprAstEdge(owner, exprId, role, colon + 1, fieldEnd, lineNo);
+          ++index;
+        }
+      }
+      return;
+    }
+    if (startsWith(fact, "field:")) {
+      const std::size_t dot = findLastTopLevelToken(begin, end, ".");
+      if (dot > begin && dot < end) emitExprAstEdge(owner, exprId, "base", begin, dot, lineNo);
+      return;
+    }
+    if (startsWith(fact, "index:")) {
+      const std::size_t bracket = findTopLevelToken(begin, end, "[");
+      if (bracket > begin && bracket < end) {
+        emitExprAstEdge(owner, exprId, "base", begin, bracket, lineNo);
+        const std::size_t close = findMatchingToken(bracket, end, "[", "]");
+        if (close < end) emitExprAstEdge(owner, exprId, "index", bracket + 1, close, lineNo);
+      }
+    }
+  }
+
   void emitExpression(const std::string &owner, std::size_t begin, std::size_t end, int lineNo) {
     if (begin >= end) return;
     const std::string fact = exprFact(begin, end);
+    const std::string exprId = exprAstId(begin, end);
+    add("expr-node",
+        owner,
+        owner + "." + exprId,
+        "exprId=" + exprId + " exprKind=" + exprAstKind(fact) + " fact=" + fact,
+        lineNo);
+    emitExprAstEdges(owner, begin, end, lineNo, fact, exprId);
     if (fact != "tuple" && fact != "unit" && isFullyParenthesizedExpression(begin, end)) {
       add("paren-expr", owner, owner, "expr=" + fact, lineNo);
       emitExpression(owner, begin + 1, end - 1, lineNo);
@@ -6808,9 +7890,10 @@ private:
       return;
     }
     if (auto assignment = findTopLevelAssignmentOperator(begin, end)) {
+      const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
       add("stmt", owner, owner,
           "kind=assign target=" + join(begin, assignment->begin) + " op=" + assignment->text +
-              " expr=" + exprFact(assignment->end, end),
+              " expr=" + exprFact(assignment->end, end) + " sourceExpr=" + sourceExpr,
           line);
       emitExpression(owner, assignment->end, end, line);
       return;
@@ -6824,7 +7907,8 @@ private:
       if (tokens_[i].text != "trust" || tokens_[i + 1].text != "{") continue;
       const std::size_t close = findMatchingToken(i + 1, end, "{", "}");
       if (close >= end) continue;
-      emitTrustBodyStatements(owner, i + 2, close);
+      const std::string trustBodyId = trustBodyAstId(i + 1, close + 1);
+      emitTrustBodyStatements(owner, i + 2, close, trustBodyId);
       i = close;
     }
   }
@@ -6833,6 +7917,20 @@ private:
     for (const auto &[stmtBegin, stmtEnd] : splitTopLevel(begin, end, ";")) {
       emitStatementRange(owner, stmtBegin, stmtEnd);
     }
+  }
+
+  void emitFunctionBodyStatement(const std::string &owner,
+                                 std::size_t begin,
+                                 std::size_t end,
+                                 const std::string &detail,
+                                 int line) {
+    if (activeFunctionBodyId_.empty() || begin >= end) return;
+    const std::string stmtId = functionBodyStmtAstId(begin, end);
+    add("function-body-stmt",
+        owner,
+        owner + "." + stmtId,
+        detail + " parentFunctionBodyId=" + activeFunctionBodyId_ + " stmtId=" + stmtId,
+        line);
   }
 
   void parseStatement(const std::string &owner) {
@@ -6847,15 +7945,18 @@ private:
       return;
     }
     if (check("return")) {
+      const std::size_t stmtBegin = current_;
       const int line = advance().line;
       if (check("match")) {
-        parseReturnMatch(owner, line);
+        parseReturnMatch(owner, line, stmtBegin);
         return;
       }
       const std::size_t begin = current_;
       const std::size_t end = collectUntilTopLevel({";"}, true);
       const std::string expr = exprFact(begin, end);
-      add("stmt", owner, owner, "kind=return expr=" + expr, line);
+      const std::string detail = "kind=return expr=" + expr;
+      add("stmt", owner, owner, detail, line);
+      emitFunctionBodyStatement(owner, stmtBegin, end, detail, line);
       emitExpression(owner, begin, end, line);
       if (expr == "trust-block") emitTrustBlockStatements(owner, begin, end);
       return;
@@ -6886,33 +7987,40 @@ private:
       return;
     }
     if (check("try")) {
+      const std::size_t stmtBegin = current_;
       const int line = advance().line;
       const std::size_t begin = current_;
       const std::size_t end = collectUntilTopLevel({";"}, true);
       const std::string expr = exprFact(begin, end);
-      add("stmt", owner, owner, "kind=try expr=" + expr, line);
+      const std::string detail = "kind=try expr=" + expr;
+      add("stmt", owner, owner, detail, line);
+      emitFunctionBodyStatement(owner, stmtBegin, end, detail, line);
       emitExpression(owner, begin, end, line);
       return;
     }
     if (check("break")) {
+      const std::size_t stmtBegin = current_;
       const int line = advance().line;
       const std::size_t begin = current_;
       const std::size_t end = collectUntilTopLevel({";"}, true);
       std::string detail = "kind=break";
       if (begin < end) detail += " expr=" + exprFact(begin, end);
       add("stmt", owner, owner, detail, line);
+      emitFunctionBodyStatement(owner, stmtBegin, end, detail, line);
       return;
     }
     if (check("continue")) {
+      const std::size_t stmtBegin = current_;
       const int line = advance().line;
-      collectUntilTopLevel({";"}, true);
+      const std::size_t end = collectUntilTopLevel({";"}, true);
       add("stmt", owner, owner, "kind=continue", line);
+      emitFunctionBodyStatement(owner, stmtBegin, end, "kind=continue", line);
       return;
     }
     parseExpressionOrAssignment(owner);
   }
 
-  void parseReturnMatch(const std::string &owner, int returnLine) {
+  void parseReturnMatch(const std::string &owner, int returnLine, std::size_t stmtBegin) {
     const std::size_t matchBegin = current_;
     const int matchLine = advance().line;
     std::string mode = "read";
@@ -6924,12 +8032,15 @@ private:
     add("stmt", owner, owner,
         "kind=match scrutinee=" + exprFact(scrutineeBegin, scrutineeEnd) + " mode=" + mode,
         matchLine);
+    const std::string matchExprId = exprAstId(matchBegin, scrutineeEnd);
     emitExpression(owner, matchBegin, scrutineeEnd, matchLine);
-    if (match("{")) parseMatchBlock(owner, matchLine, true, true);
+    if (match("{")) parseMatchBlock(owner, matchLine, true, true, matchExprId);
     match(";");
+    emitFunctionBodyStatement(owner, stmtBegin, current_, "kind=return expr=" + returnExpr, returnLine);
   }
 
   void parseLocalBinding(const std::string &owner, const std::string &mode) {
+    const std::size_t stmtBegin = current_ - 1;
     const int line = tokens_[current_ - 1].line;
     const std::size_t patternBegin = current_;
     const std::size_t equals = collectUntilTopLevel({"=", ";"}, false);
@@ -6943,30 +8054,34 @@ private:
     std::string detail = "kind=" + mode;
     if (!localName.empty()) detail += " name=" + localName;
     if (pattern != localName) detail += " pattern=" + pattern;
+    if (colon < equals) detail += " type=" + join(colon + 1, equals);
     if (hasEquals && exprBegin < exprEnd) detail += " expr=" + exprFact(exprBegin, exprEnd);
     add("stmt", owner, owner, detail, line);
+    emitFunctionBodyStatement(owner, stmtBegin, exprEnd, detail, line);
     emitPattern(owner, mode, patternBegin, colon < equals ? colon : equals, line);
     if (colon < equals) emitType(owner, "local", colon + 1, equals, line);
     emitExpression(owner, exprBegin, exprEnd, line);
     if (hasEquals && exprFact(exprBegin, exprEnd) == "trust-block") emitTrustBlockStatements(owner, exprBegin, exprEnd);
   }
 
-  void parsePatternCondition(const std::string &owner,
-                             const std::string &statementKind,
-                             std::size_t begin,
-                             std::size_t end,
-                             int line) {
+  std::string parsePatternCondition(const std::string &owner,
+                                    const std::string &statementKind,
+                                    std::size_t begin,
+                                    std::size_t end,
+                                    int line) {
+    const std::string sourceExpr = join(begin, end);
     const std::size_t isToken = findTopLevelToken(begin, end, "is");
     if (isToken >= end) {
       const std::string condition = exprFact(begin, end);
       add("condition",
           owner,
           owner,
-          "control=" + statementKind + " kind=expr expr=" + condition,
+          "control=" + statementKind + " kind=expr expr=" + condition + " sourceExpr=" + sourceExpr,
           line);
-      add("stmt", owner, owner, "kind=" + statementKind + " condition=" + condition, line);
+      const std::string detail = "kind=" + statementKind + " condition=" + condition;
+      add("stmt", owner, owner, detail, line);
       emitExpression(owner, begin, end, line);
-      return;
+      return detail;
     }
     std::size_t patternBegin = isToken + 1;
     std::string mode = "read";
@@ -6981,7 +8096,7 @@ private:
         owner,
         "control=" + statementKind +
             " kind=pattern scrutinee=" + scrutinee +
-            " pattern=" + pattern + " mode=" + mode,
+            " pattern=" + pattern + " mode=" + mode + " sourceExpr=" + sourceExpr,
         line);
     add("stmt", owner, owner,
         "kind=" + statementKind + "-pattern scrutinee=" + scrutinee +
@@ -6995,9 +8110,12 @@ private:
         line);
     emitPattern(owner, statementKind + "-condition", patternBegin, end, line);
     emitExpression(owner, begin, isToken, line);
+    return "kind=" + statementKind + "-pattern scrutinee=" + scrutinee +
+           " pattern=" + pattern + " mode=" + mode;
   }
 
   void parseIf(const std::string &owner) {
+    const std::size_t stmtBegin = current_;
     const int line = advance().line;
     auto condition = collectRequiredParenContents();
     if (!condition) {
@@ -7005,7 +8123,7 @@ private:
       return;
     }
     auto [conditionBegin, conditionEnd] = *condition;
-    parsePatternCondition(owner, "if", conditionBegin, conditionEnd, line);
+    const std::string detail = parsePatternCondition(owner, "if", conditionBegin, conditionEnd, line);
     if (check("{")) {
       match("{");
       parseBlock(owner, line, true, "if-then");
@@ -7020,9 +8138,11 @@ private:
         parseBlock(owner, blockLine, true, "if-else");
       }
     }
+    emitFunctionBodyStatement(owner, stmtBegin, current_, detail, line);
   }
 
   void parseWhile(const std::string &owner) {
+    const std::size_t stmtBegin = current_;
     const int line = advance().line;
     auto condition = collectRequiredParenContents();
     if (!condition) {
@@ -7030,28 +8150,45 @@ private:
       return;
     }
     auto [conditionBegin, conditionEnd] = *condition;
-    parsePatternCondition(owner, "while", conditionBegin, conditionEnd, line);
+    const std::string detail = parsePatternCondition(owner, "while", conditionBegin, conditionEnd, line);
     if (check("{")) {
       match("{");
       parseBlock(owner, line, true, "while-body");
     }
+    emitFunctionBodyStatement(owner, stmtBegin, current_, detail, line);
   }
 
   void parseFor(const std::string &owner) {
+    const std::size_t stmtBegin = current_;
     const int line = advance().line;
+    auto header = collectRequiredParenContents();
+    if (!header) {
+      skipInvalidControlStatement();
+      return;
+    }
+    auto [headerBegin, headerEnd] = *header;
     std::string mode = "read";
-    if (check("move") || check("mut")) mode = advance().text;
-    const std::size_t itemBegin = current_;
-    const std::size_t inToken = collectUntilTopLevel({"in", "{"}, false);
+    if (headerBegin < headerEnd && (tokens_[headerBegin].text == "move" || tokens_[headerBegin].text == "mut")) {
+      mode = tokens_[headerBegin].text;
+      ++headerBegin;
+    }
+    const std::size_t itemBegin = headerBegin;
+    const std::size_t inToken = findTopLevelToken(headerBegin, headerEnd, "in");
     const std::string item = join(itemBegin, inToken);
     emitPattern(owner, "for-binding", itemBegin, inToken, line);
-    if (match("in")) {
-      const std::size_t iterableBegin = current_;
-      const std::size_t iterableEnd = collectUntilTopLevel({"{"}, false);
-      const std::string iterable = exprFact(iterableBegin, iterableEnd);
-      add("stmt", owner, owner,
-          "kind=for item=" + item + " iterable=" + iterable + " mode=" + mode,
-          line);
+    std::string detail = "kind=for item=" + item + " mode=" + mode;
+    if (inToken < headerEnd) {
+      const std::size_t iterableBegin = inToken + 1;
+      const std::size_t iterableEnd = headerEnd;
+      const std::string iterableExpr = exprFact(iterableBegin, iterableEnd);
+      std::string iterable = iterableExpr;
+      std::string iterableMode = mode == "move" ? "move" : "read";
+      if (startsWith(iterableExpr, "mut:")) {
+        iterableMode = "mut";
+        iterable = trim(iterableExpr.substr(4));
+      }
+      detail += " iterable=" + iterable + " iterableExpr=" + iterableExpr + " iterableMode=" + iterableMode;
+      add("stmt", owner, owner, detail, line);
       emitExpression(owner, iterableBegin, iterableEnd, line);
     } else {
       add("stmt", owner, owner, "kind=for item=" + item + " mode=" + mode, line);
@@ -7060,9 +8197,11 @@ private:
       match("{");
       parseBlock(owner, line, true, "for-body");
     }
+    emitFunctionBodyStatement(owner, stmtBegin, current_, detail, line);
   }
 
   void parseMatchStatement(const std::string &owner) {
+    const std::size_t stmtBegin = current_;
     const int line = advance().line;
     std::string mode = "read";
     if (check("move") || check("mut")) mode = advance().text;
@@ -7072,12 +8211,14 @@ private:
     add("stmt", owner, owner, "kind=match scrutinee=" + scrutinee + " mode=" + mode, line);
     emitExpression(owner, scrutineeBegin, scrutineeEnd, line);
     if (match("{")) parseMatchBlock(owner, line, true);
+    emitFunctionBodyStatement(owner, stmtBegin, current_, "kind=match scrutinee=" + scrutinee + " mode=" + mode, line);
   }
 
   void parseMatchBlock(const std::string &owner,
                        int lineNo,
                        bool alreadyConsumedOpen,
-                       bool emitExpressionArms = false) {
+                       bool emitExpressionArms = false,
+                       const std::string &parentMatchExprId = "") {
     if (!alreadyConsumedOpen && !match("{")) return;
     add("block", owner, owner, "kind=match role=match", lineNo);
     std::size_t expressionArmIndex = 0;
@@ -7114,10 +8255,30 @@ private:
             detail += guardFieldDetail;
           }
         }
+        if (!parentMatchExprId.empty()) {
+          emitExprAstEdge(owner,
+                          parentMatchExprId,
+                          "guard" + std::to_string(expressionArmIndex),
+                          guardBegin,
+                          guardEnd,
+                          tokens_[guardToken].line);
+        }
         emitExpression(owner, guardBegin, guardEnd, tokens_[guardToken].line);
       }
       if (check("{")) {
         add("stmt", owner, owner, detail + " expr=block", line);
+        if (!parentMatchExprId.empty()) {
+          const std::size_t blockBegin = current_;
+          const std::size_t blockClose = findMatchingToken(blockBegin, tokens_.size(), "{", "}");
+          if (blockClose < tokens_.size()) {
+            emitExprAstEdge(owner,
+                            parentMatchExprId,
+                            "arm" + std::to_string(expressionArmIndex),
+                            blockBegin,
+                            blockClose + 1,
+                            line);
+          }
+        }
         if (emitExpressionArms) {
           add("match-arm-expr",
               owner,
@@ -7134,6 +8295,14 @@ private:
         const std::string expr = exprFact(exprBegin, exprEnd);
         detail += " expr=" + expr;
         add("stmt", owner, owner, detail, line);
+        if (!parentMatchExprId.empty()) {
+          emitExprAstEdge(owner,
+                          parentMatchExprId,
+                          "arm" + std::to_string(expressionArmIndex),
+                          exprBegin,
+                          exprEnd,
+                          line);
+        }
         if (emitExpressionArms) {
           add("match-arm-expr",
               owner,
@@ -7154,16 +8323,19 @@ private:
     const std::size_t end = collectUntilTopLevel({";"}, true);
     if (begin >= end) return;
     if (auto assignment = findTopLevelAssignmentOperator(begin, end)) {
-      add("stmt", owner, owner,
+      const std::string detail =
           "kind=assign target=" + join(begin, assignment->begin) + " op=" + assignment->text +
-              " expr=" + exprFact(assignment->end, end),
-          line);
+          " expr=" + exprFact(assignment->end, end) + " sourceExpr=" + join(assignment->end, end);
+      add("stmt", owner, owner, detail, line);
+      emitFunctionBodyStatement(owner, begin, end, detail, line);
       emitFieldAccess(owner, begin, assignment->begin, line, "write");
       emitExpression(owner, assignment->end, end, line);
       return;
     }
     const std::string expr = exprFact(begin, end);
-    add("stmt", owner, owner, "kind=expr expr=" + expr, line);
+    const std::string detail = "kind=expr expr=" + expr;
+    add("stmt", owner, owner, detail, line);
+    emitFunctionBodyStatement(owner, begin, end, detail, line);
     emitExpression(owner, begin, end, line);
   }
 };
@@ -7204,11 +8376,16 @@ std::optional<std::string> syntaxDetailValue(const std::string &detail, const st
   std::size_t end = detail.size();
   static const std::vector<std::string> keys{
       "kind", "owner", "visibility", "async", "trusted", "abi", "attrs", "layout",
-      "signature", "attr", "role", "component", "index", "text", "parent", "constraint", "mode", "name", "pattern", "literalKind", "codepoint",
-      "type", "value", "expr", "target", "op", "scrutinee", "condition", "path", "item", "iterable", "field", "endLine",
-      "variant", "segment", "side", "baseExpr", "base", "receiverExpr", "receiver", "callee", "targetType", "left", "right", "operand", "method", "guard",
+      "signature", "generic", "params", "return", "parents", "marker", "payload",
+      "attr", "role", "component", "index", "text", "parent", "blockId", "parentBlockId", "functionBodyId", "parentFunctionBodyId", "closureId", "parentClosureId", "asyncBodyId", "parentAsyncBodyId", "trustBodyId", "parentTrustBodyId", "stmtId", "exprId", "parentExprId", "childExprId", "exprKind", "fact", "constraint", "mode", "name", "pattern", "subject", "literalKind", "codepoint",
+      "type", "value", "expr", "target", "op", "scrutinee", "condition", "path", "item", "iterable", "iterableExpr", "iterableMode", "field", "endLine",
+      "variant", "segment", "side", "baseExpr", "base", "receiverExpr", "receiver", "callee", "argCount",
+      "arg0", "arg0Source", "arg0Mode", "arg1", "arg1Source", "arg1Mode",
+      "arg2", "arg2Source", "arg2Mode", "arg3", "arg3Source", "arg3Mode",
+      "arg4", "arg4Source", "arg4Mode",
+      "targetType", "left", "right", "operand", "method", "guard",
       "guardOp", "guardLeft", "guardRight",
-      "capture", "form", "body", "returnType", "capability", "futureCandidate", "constructor", "control"};
+      "capture", "form", "body", "returnType", "capability", "futureCandidate", "constructor", "control", "sourceExpr"};
   for (const auto &candidate : keys) {
     const std::string marker = " " + candidate + "=";
     const std::size_t next = detail.find(marker, start);
@@ -7296,6 +8473,570 @@ std::string syntaxNameFragment(std::string text) {
     if (node.owner.empty()) node.owner = moduleName;
   }
   return nodes;
+}
+
+std::vector<SemanticSyntaxBinding> semanticSyntaxBindings(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxBinding> bindings;
+  std::set<std::pair<int, std::string>> seen;
+
+  auto remember = [&](int lineNo, const std::string &pattern) {
+    for (const auto &name : patternBindingNames(pattern)) {
+      if (name.empty() || name == "_") continue;
+      if (seen.insert({lineNo, name}).second) bindings.push_back(SemanticSyntaxBinding{lineNo, name});
+    }
+  };
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind == "stmt") {
+      const std::string stmtKind = syntaxDetailValue(syntax.detail, "kind").value_or("");
+      if (stmtKind == "for") {
+        remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "item").value_or(""));
+      } else if (stmtKind == "if-pattern" || stmtKind == "while-pattern" || stmtKind == "match-arm") {
+        remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "pattern").value_or(""));
+      }
+    } else if (syntax.kind == "for-expr") {
+      remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "item").value_or(""));
+    } else if (syntax.kind == "if-expr" || syntax.kind == "while-expr") {
+      if (syntaxDetailValue(syntax.detail, "kind").value_or("") == "pattern") {
+        remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "pattern").value_or(""));
+      }
+    } else if (syntax.kind == "match-arm-expr" || syntax.kind == "closure-param") {
+      remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "pattern").value_or(""));
+    }
+  }
+  return bindings;
+}
+
+std::optional<std::string> semanticSyntaxNamedExpression(std::string fact) {
+  fact = trim(fact);
+  if (startsWith(fact, "mut:")) fact = trim(fact.substr(4));
+  if (startsWith(fact, "move:")) fact = trim(fact.substr(5));
+  if (startsWith(fact, "name:")) return fact.substr(5);
+  if (std::regex_match(fact, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) return fact;
+  return std::nullopt;
+}
+
+std::vector<SemanticSyntaxForLoop> semanticSyntaxForLoops(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxForLoop> loops;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+
+  auto remember = [&](const SyntaxSpineNode &syntax, const std::string &detail) {
+    const std::string itemPattern = syntaxDetailValue(detail, "item").value_or("");
+    const auto itemNames = patternBindingNames(itemPattern);
+    if (itemNames.size() != 1) return;
+    const std::string itemName = itemNames.front();
+    const std::string sourceFact = syntaxDetailValue(detail, "iterable").value_or("");
+    const auto sourceName = semanticSyntaxNamedExpression(sourceFact);
+    if (!sourceName) return;
+    const std::string itemMode = syntaxDetailValue(detail, "mode").value_or("read");
+    const std::string iterableMode = syntaxDetailValue(detail, "iterableMode").value_or(itemMode == "move" ? "move" : "read");
+    if (!seen.insert({syntax.lineNo, itemName, *sourceName}).second) return;
+    loops.push_back(SemanticSyntaxForLoop{syntax.lineNo, itemName, itemMode, *sourceName, iterableMode});
+  };
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind == "stmt" && syntaxDetailValue(syntax.detail, "kind").value_or("") == "for") {
+      remember(syntax, syntax.detail);
+    } else if (syntax.kind == "for-expr") {
+      remember(syntax, syntax.detail);
+    }
+  }
+  return loops;
+}
+
+std::vector<SemanticSyntaxCondition> semanticSyntaxConditions(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxCondition> conditions;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "condition") continue;
+    const std::string control = syntaxDetailValue(syntax.detail, "control").value_or("");
+    if (control != "if" && control != "while" && control != "if-expr" && control != "while-expr") continue;
+    const std::string conditionKind = syntaxDetailValue(syntax.detail, "kind").value_or("expr");
+    const std::string sourceExpr = syntaxDetailValue(syntax.detail, "sourceExpr").value_or("");
+    if (sourceExpr.empty()) continue;
+    if (!seen.insert({syntax.lineNo, control, sourceExpr}).second) continue;
+    conditions.push_back(SemanticSyntaxCondition{syntax.lineNo, control, conditionKind, sourceExpr});
+  }
+  return conditions;
+}
+
+std::vector<SemanticSyntaxLocalBinding> semanticSyntaxLocalBindings(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxLocalBinding> bindings;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    const std::string kind = syntaxDetailValue(syntax.detail, "kind").value_or("");
+    if (kind != "val" && kind != "var" && kind != "const") continue;
+    const std::string name = syntaxDetailValue(syntax.detail, "name").value_or("");
+    if (name.empty()) continue;
+    if (!seen.insert({syntax.lineNo, kind, name}).second) continue;
+    const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
+    const bool hasInitializer = syntaxDetailValue(syntax.detail, "expr").has_value();
+    bindings.push_back(SemanticSyntaxLocalBinding{syntax.lineNo, kind, name, type, hasInitializer});
+  }
+  return bindings;
+}
+
+std::vector<SemanticSyntaxDestroyPatternMove> semanticSyntaxDestroyPatternMoves(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxDestroyPatternMove> moves;
+  std::set<std::pair<int, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "val") continue;
+    std::string pattern = syntaxDetailValue(syntax.detail, "pattern")
+                              .value_or(syntaxDetailValue(syntax.detail, "name").value_or(""));
+    pattern = trim(pattern);
+    const std::size_t brace = findTopLevelChar(pattern, '{');
+    if (brace == std::string::npos) continue;
+    const std::string typeName = trim(pattern.substr(0, brace));
+    if (!std::regex_match(typeName, std::regex(R"([A-Z][A-Za-z0-9_]*)"))) continue;
+    if (seen.insert({syntax.lineNo, typeName}).second) {
+      moves.push_back(SemanticSyntaxDestroyPatternMove{syntax.lineNo, typeName});
+    }
+  }
+  return moves;
+}
+
+std::vector<SemanticSyntaxRefutableValPattern> semanticSyntaxRefutableValPatterns(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxRefutableValPattern> patterns;
+  std::set<std::pair<int, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "val") continue;
+    std::string pattern = syntaxDetailValue(syntax.detail, "pattern")
+                              .value_or(syntaxDetailValue(syntax.detail, "name").value_or(""));
+    pattern = stripPatternAccessMode(pattern);
+    if (syntaxPatternKind(pattern) != "enum") continue;
+    const std::size_t paren = findTopLevelChar(pattern, '(');
+    if (paren == std::string::npos) continue;
+    const std::string constructor = trim(pattern.substr(0, paren));
+    if (constructor.empty() || !std::isupper(static_cast<unsigned char>(constructor.front()))) continue;
+    if (seen.insert({syntax.lineNo, pattern}).second) {
+      patterns.push_back(SemanticSyntaxRefutableValPattern{syntax.lineNo, pattern});
+    }
+  }
+  return patterns;
+}
+
+std::vector<SemanticSyntaxAsyncMutCallBinding> semanticSyntaxAsyncMutCallBindings(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxAsyncMutCallBinding> bindings;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    const std::string kind = syntaxDetailValue(syntax.detail, "kind").value_or("");
+    if (kind != "val" && kind != "var") continue;
+    const std::string name = syntaxDetailValue(syntax.detail, "name").value_or("");
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    if (name.empty() || !startsWith(expr, "mut:method-call:")) continue;
+    if (seen.insert({syntax.lineNo, name, expr}).second) {
+      bindings.push_back(SemanticSyntaxAsyncMutCallBinding{syntax.lineNo, name, expr});
+    }
+  }
+  return bindings;
+}
+
+std::vector<SemanticSyntaxAssignment> semanticSyntaxAssignments(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxAssignment> assignments;
+  std::set<std::tuple<int, std::string, std::string, std::string, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "assign") continue;
+    const std::string target = syntaxDetailValue(syntax.detail, "target").value_or("");
+    const std::string op = syntaxDetailValue(syntax.detail, "op").value_or("");
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    const std::string sourceExpr = syntaxDetailValue(syntax.detail, "sourceExpr").value_or("");
+    if (target.empty() || op.empty()) continue;
+    if (seen.insert({syntax.lineNo, target, op, expr, sourceExpr}).second) {
+      assignments.push_back(SemanticSyntaxAssignment{syntax.lineNo, target, op, expr, sourceExpr});
+    }
+  }
+  return assignments;
+}
+
+std::vector<SemanticSyntaxReturnField> semanticSyntaxReturnFields(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxReturnField> fields;
+  std::set<std::tuple<int, std::string, std::string, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "return") continue;
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    if (!startsWith(expr, "field:")) continue;
+    const std::string fieldAccess = expr.substr(6);
+    const std::size_t dot = fieldAccess.find('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 >= fieldAccess.size()) continue;
+    const std::string receiver = fieldAccess.substr(0, dot);
+    const std::string field = fieldAccess.substr(dot + 1);
+    if (!std::regex_match(receiver, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) continue;
+    if (!std::regex_match(field, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) continue;
+    if (seen.insert({syntax.lineNo, receiver, field, expr}).second) {
+      fields.push_back(SemanticSyntaxReturnField{syntax.lineNo, receiver, field, expr});
+    }
+  }
+  return fields;
+}
+
+std::vector<SemanticSyntaxMethodCall> semanticSyntaxMethodCalls(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxMethodCall> calls;
+  std::set<std::tuple<int, std::string, std::string, std::string, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "method-call") continue;
+    const std::string receiverExpr = syntaxDetailValue(syntax.detail, "receiverExpr")
+                                         .value_or(syntaxDetailValue(syntax.detail, "receiver").value_or(""));
+    const auto receiver = semanticSyntaxNamedExpression(receiverExpr);
+    if (!receiver || receiver->empty()) continue;
+    const std::string method = syntaxDetailValue(syntax.detail, "method").value_or("");
+    if (method.empty()) continue;
+    const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
+    std::vector<std::string> args;
+    std::vector<std::string> modes;
+    const std::string argCountText = syntaxDetailValue(syntax.detail, "argCount").value_or("0");
+    const std::size_t argCount = std::regex_match(argCountText, std::regex(R"([0-9]+)"))
+                                     ? static_cast<std::size_t>(std::stoul(argCountText))
+                                     : 0;
+    for (std::size_t i = 0; i < argCount; ++i) {
+      const std::string argKey = "arg" + std::to_string(i);
+      args.push_back(syntaxDetailValue(syntax.detail, argKey).value_or(""));
+      modes.push_back(syntaxDetailValue(syntax.detail, argKey + "Mode").value_or("read"));
+    }
+    std::string signature = mode;
+    for (const auto &arg : args) signature += "|" + arg;
+    if (!seen.insert({syntax.lineNo, *receiver, method, mode, signature}).second) continue;
+    calls.push_back(SemanticSyntaxMethodCall{syntax.lineNo, *receiver, receiverExpr, method, mode, args, modes});
+  }
+  return calls;
+}
+
+std::vector<SemanticSyntaxIndexReturn> semanticSyntaxIndexReturns(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxIndexReturn> returns;
+  std::set<std::pair<int, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "return") continue;
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    if (!startsWith(expr, "index:")) continue;
+    const std::string base = trim(expr.substr(6));
+    if (!std::regex_match(base, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) continue;
+    if (!seen.insert({syntax.lineNo, base}).second) continue;
+    returns.push_back(SemanticSyntaxIndexReturn{syntax.lineNo, base, expr});
+  }
+  return returns;
+}
+
+std::vector<SemanticSyntaxMethodReturn> semanticSyntaxMethodReturns(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxMethodReturn> returns;
+  std::set<std::pair<int, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  auto methodFromExpr = [](std::string expr) -> std::optional<std::string> {
+    expr = trim(expr);
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const std::string prefix : {"try:", "await:", "mut:", "move:"}) {
+        if (startsWith(expr, prefix)) {
+          expr = trim(expr.substr(prefix.size()));
+          changed = true;
+        }
+      }
+    }
+    if (!startsWith(expr, "method-call:")) return std::nullopt;
+    const std::string method = trim(expr.substr(12));
+    if (method.empty()) return std::nullopt;
+    return method;
+  };
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "return") continue;
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    const auto method = methodFromExpr(expr);
+    if (!method) continue;
+    if (!seen.insert({syntax.lineNo, *method}).second) continue;
+    returns.push_back(SemanticSyntaxMethodReturn{syntax.lineNo, *method, expr});
+  }
+  return returns;
+}
+
+std::vector<SemanticSyntaxCall> semanticSyntaxCalls(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxCall> calls;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "call") continue;
+    const std::string callee = syntaxDetailValue(syntax.detail, "callee").value_or("");
+    if (callee.empty()) continue;
+    std::vector<std::string> args;
+    std::vector<std::string> sources;
+    std::vector<std::string> modes;
+    const std::string argCountText = syntaxDetailValue(syntax.detail, "argCount").value_or("0");
+    const std::size_t argCount = std::regex_match(argCountText, std::regex(R"([0-9]+)"))
+                                     ? static_cast<std::size_t>(std::stoul(argCountText))
+                                     : 0;
+    std::string argKey;
+    for (std::size_t i = 0; i < argCount; ++i) {
+      argKey = "arg" + std::to_string(i);
+      args.push_back(syntaxDetailValue(syntax.detail, argKey).value_or(""));
+      sources.push_back(syntaxDetailValue(syntax.detail, argKey + "Source").value_or(args.back()));
+      modes.push_back(syntaxDetailValue(syntax.detail, argKey + "Mode").value_or("read"));
+    }
+    std::string signature = callee;
+    for (const auto &arg : args) signature += "|" + arg;
+    if (!seen.insert({syntax.lineNo, callee, signature}).second) continue;
+    calls.push_back(SemanticSyntaxCall{syntax.lineNo, callee, args, sources, modes});
+  }
+  return calls;
+}
+
+std::vector<SemanticSyntaxIndexAccess> semanticSyntaxIndexAccesses(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxIndexAccess> accesses;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "index-access") continue;
+    const std::string base = syntaxDetailValue(syntax.detail, "base").value_or("");
+    if (!std::regex_match(base, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) continue;
+    const std::string index = syntaxDetailValue(syntax.detail, "index").value_or("");
+    if (index.empty()) continue;
+    if (!seen.insert({syntax.lineNo, base, index}).second) continue;
+    accesses.push_back(SemanticSyntaxIndexAccess{syntax.lineNo, base, index});
+  }
+  return accesses;
+}
+
+std::vector<SemanticSyntaxTypeStaticCall> semanticSyntaxTypeStaticCalls(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxTypeStaticCall> calls;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "type-static-call") continue;
+    const std::string targetType = syntaxDetailValue(syntax.detail, "targetType").value_or("");
+    const std::string method = syntaxDetailValue(syntax.detail, "method").value_or("");
+    if (targetType.empty() || method.empty()) continue;
+    if (!seen.insert({syntax.lineNo, targetType, method}).second) continue;
+    calls.push_back(SemanticSyntaxTypeStaticCall{syntax.lineNo, targetType, method});
+  }
+  return calls;
+}
+
+std::vector<SemanticSyntaxAwaitExpression> semanticSyntaxAwaitExpressions(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxAwaitExpression> expressions;
+  std::set<std::pair<int, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "await-expr") continue;
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    if (expr.empty()) continue;
+    if (!seen.insert({syntax.lineNo, expr}).second) continue;
+    expressions.push_back(SemanticSyntaxAwaitExpression{syntax.lineNo, expr});
+  }
+  return expressions;
+}
+
+std::vector<SemanticSyntaxCallReturn> semanticSyntaxCallReturns(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::map<std::pair<int, std::string>, std::vector<const SyntaxSpineNode *>> callsByLineAndCallee;
+  std::vector<SemanticSyntaxCallReturn> returns;
+  std::set<std::pair<int, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  auto callArgs = [](const std::string &detail) {
+    std::vector<std::string> args;
+    std::vector<std::string> modes;
+    const std::string argCountText = syntaxDetailValue(detail, "argCount").value_or("0");
+    const std::size_t argCount = std::regex_match(argCountText, std::regex(R"([0-9]+)"))
+                                     ? static_cast<std::size_t>(std::stoul(argCountText))
+                                     : 0;
+    for (std::size_t i = 0; i < argCount; ++i) {
+      const std::string key = "arg" + std::to_string(i);
+      args.push_back(syntaxDetailValue(detail, key).value_or(""));
+      modes.push_back(syntaxDetailValue(detail, key + "Mode").value_or("read"));
+    }
+    return std::make_pair(args, modes);
+  };
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "call") continue;
+    const std::string callee = syntaxDetailValue(syntax.detail, "callee").value_or("");
+    if (callee.empty()) continue;
+    callsByLineAndCallee[{syntax.lineNo, callee}].push_back(&syntax);
+  }
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "return") continue;
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    if (!startsWith(expr, "call:")) continue;
+    const std::string callee = trim(expr.substr(5));
+    if (callee.empty()) continue;
+    const auto callIt = callsByLineAndCallee.find({syntax.lineNo, callee});
+    if (callIt == callsByLineAndCallee.end() || callIt->second.empty()) continue;
+    const auto [args, modes] = callArgs(callIt->second.front()->detail);
+    std::string signature = callee;
+    for (const auto &arg : args) signature += "|" + arg;
+    if (!seen.insert({syntax.lineNo, signature}).second) continue;
+    returns.push_back(SemanticSyntaxCallReturn{syntax.lineNo, callee, args, modes});
+  }
+  return returns;
+}
+
+std::vector<SemanticSyntaxMoveUse> semanticSyntaxMoveUses(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxMoveUse> uses;
+  std::set<std::pair<int, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  auto remember = [&](int lineNo, const std::string &fact, const std::string &reason) {
+    const auto name = semanticSyntaxNamedExpression(fact);
+    if (!name || name->empty() || *name == "self" || *name == "_") return;
+    if (seen.insert({lineNo, *name}).second) {
+      uses.push_back(SemanticSyntaxMoveUse{lineNo, *name, reason});
+    }
+  };
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind == "arg" && syntaxDetailValue(syntax.detail, "mode").value_or("") == "move") {
+      remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "expr").value_or(""), "move-arg");
+      continue;
+    }
+    if (syntax.kind == "match-expr" && syntaxDetailValue(syntax.detail, "mode").value_or("") == "move") {
+      remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "scrutinee").value_or(""), "match-move");
+      continue;
+    }
+    if (statementKinds.count(syntax.kind) &&
+        syntaxDetailValue(syntax.detail, "kind").value_or("") == "match" &&
+        syntaxDetailValue(syntax.detail, "mode").value_or("") == "move") {
+      remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "scrutinee").value_or(""), "match-move");
+    }
+  }
+  return uses;
 }
 
 std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
@@ -7432,14 +9173,14 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         addNode(file, module, "import", syntax.name, "", syntax.lineNo);
       } else if (syntax.kind == "import-path") {
         const std::string path = syntaxDetailValue(syntax.detail, "path").value_or(syntax.name);
-        addNode(file, module, "import.path", path, "", syntax.lineNo, {}, "", path);
+        addNode(file, module, "import.path", path, "", syntax.lineNo, {}, "", path, "", "Auto", false, "", "", "", "", "", {{"path", path}});
       } else if (syntax.kind == "import-item") {
         const std::string path = syntaxDetailValue(syntax.detail, "path").value_or("");
         const std::string fallback = syntax.name.find_last_of('.') == std::string::npos
                                          ? syntax.name
                                          : syntax.name.substr(syntax.name.find_last_of('.') + 1);
         const std::string item = syntaxDetailValue(syntax.detail, "item").value_or(fallback);
-        addNode(file, module, "import.item", syntax.name, "", syntax.lineNo, {}, path, item);
+        addNode(file, module, "import.item", syntax.name, "", syntax.lineNo, {}, path, item, "", "Auto", false, "", "", "", "", "", {{"path", path}, {"item", item}});
       } else if (syntax.kind == "attribute") {
         addNode(file, module, "attribute", syntax.name, "", syntax.lineNo);
       } else if (syntax.kind == "attribute-arg") {
@@ -7457,7 +9198,15 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 {},
                 argKind,
                 value,
-                name);
+                name,
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"attr", attr}, {"index", index}, {"kind", argKind}, {"name", name}, {"value", value}});
       } else if (syntax.kind == "arg") {
         const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
         const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
@@ -7471,10 +9220,20 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 syntax.lineNo,
                 {},
                 mode,
-                expr);
+                expr,
+                "",
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"index", index}, {"mode", mode}, {"expr", expr}});
       } else if (syntax.kind == "block-arg") {
         const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
         const std::string index = syntaxDetailValue(syntax.detail, "index").value_or("0");
+        const std::string futureCandidate = syntaxDetailValue(syntax.detail, "futureCandidate").value_or("false");
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         addNode(file,
                 module,
@@ -7485,7 +9244,15 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 {},
                 mode,
                 "block",
-                syntaxDetailValue(syntax.detail, "futureCandidate").value_or("false"));
+                futureCandidate,
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"index", index}, {"mode", mode}, {"expr", "block"}, {"futureCandidate", futureCandidate}});
       } else if (syntax.kind == "path-segment") {
         const std::string role = syntaxDetailValue(syntax.detail, "role").value_or("unknown");
         const std::string index = syntaxDetailValue(syntax.detail, "index").value_or("0");
@@ -7576,7 +9343,49 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 {},
                 role,
                 text,
-                parent);
+                parent,
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"component", componentKind},
+                 {"kind", patternKind},
+                 {"role", role},
+                 {"index", index},
+                 {"text", text},
+                 {"parent", parent},
+                 {"field", field}});
+      } else if (syntax.kind == "pattern-atom") {
+        const std::string patternKind = syntaxDetailValue(syntax.detail, "kind").value_or("unknown");
+        const std::string role = syntaxDetailValue(syntax.detail, "role").value_or("unknown");
+        const std::string text = syntaxDetailValue(syntax.detail, "text").value_or("");
+        const std::string parent = syntaxDetailValue(syntax.detail, "parent").value_or("");
+        const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
+        addNode(file,
+                module,
+                "pattern-atom." + patternKind,
+                owner + "." + role + ".atom." + legacySyntaxText(text),
+                "",
+                syntax.lineNo,
+                {},
+                role,
+                text,
+                parent,
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"component", "atom"},
+                 {"kind", patternKind},
+                 {"role", role},
+                 {"text", text},
+                 {"parent", parent}});
       } else if (syntax.kind == "pattern-bound") {
         const std::string role = syntaxDetailValue(syntax.detail, "role").value_or("unknown");
         const std::string side = syntaxDetailValue(syntax.detail, "side").value_or("unknown");
@@ -7593,7 +9402,21 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 {},
                 role,
                 text,
-                parent);
+                parent,
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"component", "bound"},
+                 {"kind", side},
+                 {"role", role},
+                 {"side", side},
+                 {"op", op},
+                 {"text", text},
+                 {"parent", parent}});
       } else if (syntax.kind == "block") {
         const std::string blockKind = syntaxDetailValue(syntax.detail, "kind").value_or("unknown");
         const std::string role = syntaxDetailValue(syntax.detail, "role").value_or(blockKind);
@@ -7609,7 +9432,15 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 {},
                 blockKind,
                 role,
-                endLine);
+                endLine,
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"index", ordinal}, {"kind", blockKind}, {"role", role}, {"endLine", endLine}});
         addNode(file,
                 module,
                 "block." + blockKind,
@@ -7618,19 +9449,100 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 syntax.lineNo,
                 {},
                 blockKind,
-                role);
+                role,
+                "",
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"kind", blockKind}, {"role", role}});
+      } else if (syntax.kind == "function-body") {
+        const std::string functionBodyId = syntaxDetailValue(syntax.detail, "bodyId").value_or("");
+        const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
+        addNode(file,
+                module,
+                "expr.function-body",
+                owner + "." + functionBodyId,
+                "",
+                syntax.lineNo,
+                {},
+                "",
+                "body",
+                "",
+                "Auto",
+                false,
+                "",
+                "body",
+                "",
+                "",
+                "",
+                {{"functionBodyId", functionBodyId}});
+      } else if (syntax.kind == "expr-node") {
+        const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
+        const std::string exprKind = syntaxDetailValue(syntax.detail, "exprKind").value_or("unknown");
+        const std::string fact = syntaxDetailValue(syntax.detail, "fact").value_or("");
+        const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
+        addNode(file,
+                module,
+                "ast.expr-node",
+                owner + "." + exprId,
+                "",
+                syntax.lineNo,
+                {},
+                exprKind,
+                fact,
+                "",
+                "Auto",
+                false,
+                "",
+                fact,
+                "",
+                "",
+                "",
+                {{"exprId", exprId}, {"exprKind", exprKind}, {"fact", fact}});
+      } else if (syntax.kind == "expr-edge") {
+        const std::string parentExprId = syntaxDetailValue(syntax.detail, "parentExprId").value_or("");
+        const std::string childExprId = syntaxDetailValue(syntax.detail, "childExprId").value_or("");
+        const std::string role = syntaxDetailValue(syntax.detail, "role").value_or("child");
+        const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
+        addNode(file,
+                module,
+                "ast.expr-edge",
+                owner + "." + parentExprId + "." + role,
+                role,
+                syntax.lineNo,
+                {},
+                parentExprId,
+                childExprId,
+                "",
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"parentExprId", parentExprId}, {"childExprId", childExprId}, {"role", role}});
       } else if (syntax.kind == "field") {
+        std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
         const auto typeIt = typeFacts.find(legacySyntaxText(syntax.name));
-        const std::string type = typeIt != typeFacts.end() && typeIt->second.count("field") && !typeIt->second.at("field").empty()
-                                     ? typeIt->second.at("field").front()
-                                     : "";
+        if (type.empty() && typeIt != typeFacts.end() && typeIt->second.count("field") && !typeIt->second.at("field").empty()) {
+          type = typeIt->second.at("field").front();
+        }
         const std::string visibility = syntaxDetailValue(syntax.detail, "visibility").value_or("");
-        addNode(file, module, "decl.field", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, {}, "", "", type, "Auto", false, "", "", "", "", "", {{"type", type}});
+        const std::size_t dot = syntax.name.find_last_of('.');
+        const std::string fallbackField = dot == std::string::npos ? syntax.name : syntax.name.substr(dot + 1);
+        const std::string field = syntaxDetailValue(syntax.detail, "field").value_or(fallbackField);
+        addNode(file, module, "decl.field", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, {}, "", "", type, "Auto", false, "", "", "", "", "", {{"field", field}, {"type", type}});
       } else if (syntax.kind == "variant-field") {
+        std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
         const auto typeIt = typeFacts.find(legacySyntaxText(syntax.name));
-        const std::string type = typeIt != typeFacts.end() && typeIt->second.count("variant-field") && !typeIt->second.at("variant-field").empty()
-                                     ? typeIt->second.at("variant-field").front()
-                                     : "";
+        if (type.empty() && typeIt != typeFacts.end() && typeIt->second.count("variant-field") && !typeIt->second.at("variant-field").empty()) {
+          type = typeIt->second.at("variant-field").front();
+        }
         const std::string visibility = syntaxDetailValue(syntax.detail, "visibility").value_or("");
         const std::string variant = syntaxDetailValue(syntax.detail, "variant").value_or("");
         const std::string field = syntaxDetailValue(syntax.detail, "field").value_or("");
@@ -7689,7 +9601,11 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                expr);
+                expr,
+                "",
+                "",
+                "",
+                {{"field", syntaxDetailValue(syntax.detail, "field").value_or("")}, {"expr", expr}});
       } else if (syntax.kind == "struct-literal") {
         const std::string typeName = syntaxDetailValue(syntax.detail, "type").value_or("unknown");
         addNode(file,
@@ -7705,7 +9621,11 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                "struct-literal:" + typeName);
+                "struct-literal:" + typeName,
+                "",
+                "",
+                "",
+                {{"type", typeName}});
       } else if (syntax.kind == "index-access") {
         const std::string base = syntaxDetailValue(syntax.detail, "base").value_or("");
         const std::string index = syntaxDetailValue(syntax.detail, "index").value_or("");
@@ -7722,8 +9642,13 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                base.empty() ? "" : "index:" + base);
+                base.empty() ? "" : "index:" + base,
+                "",
+                "",
+                "",
+                {{"base", base}, {"index", index}});
       } else if (syntax.kind == "tuple-expr") {
+        const std::string elements = syntaxDetailValue(syntax.detail, "elements").value_or("0");
         addNode(file,
                 module,
                 "expr.tuple",
@@ -7733,13 +9658,18 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 {},
                 "",
                 "tuple",
-                syntaxDetailValue(syntax.detail, "elements").value_or("0"),
+                elements,
                 "Auto",
                 false,
                 "",
-                "tuple");
+                "tuple",
+                "",
+                "",
+                "",
+                {{"elements", elements}});
       } else if (syntax.kind == "tuple-element") {
         const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+        const std::string index = syntaxDetailValue(syntax.detail, "index").value_or("");
         addNode(file,
                 module,
                 "expr.tuple-element",
@@ -7749,11 +9679,15 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 {},
                 "",
                 expr,
-                syntaxDetailValue(syntax.detail, "index").value_or(""),
+                index,
                 "Auto",
                 false,
                 "",
-                expr);
+                expr,
+                "",
+                "",
+                "",
+                {{"index", index}, {"expr", expr}});
       } else if (syntax.kind == "field-access") {
         const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
         const std::string base = syntaxDetailValue(syntax.detail, "base").value_or("");
@@ -7966,7 +9900,11 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                name.empty() ? "" : "name:" + name);
+                name.empty() ? "" : "name:" + name,
+                "",
+                "",
+                "",
+                {{"name", name}});
       } else if (syntax.kind == "literal-expr") {
         const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
         const std::string literalKind = syntaxDetailValue(syntax.detail, "literalKind").value_or("unknown");
@@ -7990,7 +9928,24 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 {{"literalKind", literalKind}, {"expr", expr}, {"codepoint", codepoint}});
       } else if (syntax.kind == "unit-expr") {
-        addNode(file, module, "expr.unit", syntax.name, "", syntax.lineNo, {}, "", "unit", "", "Auto", false, "", "unit");
+        addNode(file,
+                module,
+                "expr.unit",
+                syntax.name,
+                "",
+                syntax.lineNo,
+                {},
+                "",
+                "unit",
+                "",
+                "Auto",
+                false,
+                "",
+                "unit",
+                "",
+                "",
+                "",
+                {{"expr", "unit"}});
       } else if (syntax.kind == "paren-expr") {
         const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("unit");
         addNode(file,
@@ -8006,9 +9961,31 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                expr);
+                expr,
+                "",
+                "",
+                "",
+                {{"expr", expr}});
       } else if (syntax.kind == "block-expr") {
-        addNode(file, module, "expr.block", syntax.name, "", syntax.lineNo, {}, "", "block", "", "Auto", false, "", "block");
+        const std::string blockId = syntaxDetailValue(syntax.detail, "blockId").value_or("");
+        addNode(file,
+                module,
+                "expr.block",
+                syntax.name,
+                "",
+                syntax.lineNo,
+                {},
+                "",
+                "block",
+                "",
+                "Auto",
+                false,
+                "",
+                "block",
+                "",
+                "",
+                "",
+                {{"expr", "block"}, {"blockId", blockId}});
       } else if (syntax.kind == "block-body-stmt") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string stmtKind = syntaxDetailValue(syntax.detail, "kind").value_or("expr");
@@ -8018,6 +9995,8 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string name = syntaxDetailValue(syntax.detail, "name").value_or("");
         const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or(name);
         const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
+        const std::string parentBlockId = syntaxDetailValue(syntax.detail, "parentBlockId").value_or("");
+        const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
         addNode(file,
                 module,
                 "expr.block-body-stmt",
@@ -8041,7 +10020,100 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"op", op},
                  {"name", name},
                  {"pattern", pattern},
-                 {"type", type}});
+                 {"type", type},
+                 {"parentBlockId", parentBlockId},
+                 {"stmtId", stmtId}});
+        if (!parentBlockId.empty() && !stmtId.empty()) {
+          addNode(file,
+                  module,
+                  "ast.block-edge",
+                  owner + ".blockEdge." + parentBlockId + "." + stmtId,
+                  stmtKind,
+                  syntax.lineNo,
+                  {},
+                  parentBlockId,
+                  stmtId,
+                  "",
+                  "Auto",
+                  false,
+                  "",
+                  "",
+                  "",
+                  "",
+                  "",
+                  {{"parentBlockId", parentBlockId}, {"stmtId", stmtId}, {"role", stmtKind}});
+        }
+      } else if (syntax.kind == "function-body-stmt") {
+        const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
+        const std::string stmtKind = syntaxDetailValue(syntax.detail, "kind").value_or("expr");
+        const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("unit");
+        const std::string target = syntaxDetailValue(syntax.detail, "target").value_or("");
+        const std::string op = syntaxDetailValue(syntax.detail, "op").value_or("");
+        const std::string name = syntaxDetailValue(syntax.detail, "name").value_or("");
+        const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or(name);
+        const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
+        const std::string condition = syntaxDetailValue(syntax.detail, "condition").value_or("");
+        const std::string scrutinee = syntaxDetailValue(syntax.detail, "scrutinee").value_or("");
+        const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("");
+        const std::string item = syntaxDetailValue(syntax.detail, "item").value_or("");
+        const std::string iterable = syntaxDetailValue(syntax.detail, "iterable").value_or("");
+        const std::string iterableExpr = syntaxDetailValue(syntax.detail, "iterableExpr").value_or("");
+        const std::string iterableMode = syntaxDetailValue(syntax.detail, "iterableMode").value_or("");
+        const std::string parentFunctionBodyId = syntaxDetailValue(syntax.detail, "parentFunctionBodyId").value_or("");
+        const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
+        addNode(file,
+                module,
+                "expr.function-body-stmt",
+                owner + ".function-body." + stmtKind + "." + std::to_string(syntax.lineNo),
+                target,
+                syntax.lineNo,
+                {},
+                stmtKind,
+                expr,
+                "",
+                "Auto",
+                false,
+                "",
+                expr,
+                "",
+                "",
+                "",
+                {{"kind", stmtKind},
+                 {"expr", expr},
+                 {"target", target},
+                 {"op", op},
+                 {"name", name},
+                 {"pattern", pattern},
+                 {"type", type},
+                 {"condition", condition},
+                 {"scrutinee", scrutinee},
+                 {"mode", mode},
+                 {"item", item},
+                 {"iterable", iterable},
+                 {"iterableExpr", iterableExpr},
+                 {"iterableMode", iterableMode},
+                 {"parentFunctionBodyId", parentFunctionBodyId},
+                 {"stmtId", stmtId}});
+        if (!parentFunctionBodyId.empty() && !stmtId.empty()) {
+          addNode(file,
+                  module,
+                  "ast.function-body-edge",
+                  owner + ".functionBodyEdge." + parentFunctionBodyId + "." + stmtId,
+                  stmtKind,
+                  syntax.lineNo,
+                  {},
+                  parentFunctionBodyId,
+                  stmtId,
+                  "",
+                  "Auto",
+                  false,
+                  "",
+                  "",
+                  "",
+                  "",
+                  "",
+                  {{"parentFunctionBodyId", parentFunctionBodyId}, {"stmtId", stmtId}, {"role", stmtKind}});
+        }
       } else if (syntax.kind == "try-expr") {
         const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
         addNode(file,
@@ -8057,7 +10129,11 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                expr.empty() ? "" : "try:" + expr);
+                expr.empty() ? "" : "try:" + expr,
+                "",
+                "",
+                "",
+                {{"expr", expr}});
       } else if (syntax.kind == "return-expr") {
         const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
         addNode(file,
@@ -8073,8 +10149,15 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                expr.empty() ? "return-expr:unit" : "return-expr:" + expr);
+                expr.empty() ? "return-expr:unit" : "return-expr:" + expr,
+                "",
+                "",
+                "",
+                {{"expr", expr.empty() ? "unit" : expr}});
       } else if (syntax.kind == "async-expr") {
+        const std::string asyncBodyId = syntaxDetailValue(syntax.detail, "asyncBodyId").value_or("");
+        const std::string capture = syntaxDetailValue(syntax.detail, "capture").value_or("read");
+        const std::string body = syntaxDetailValue(syntax.detail, "body").value_or("block");
         addNode(file,
                 module,
                 "expr.async-block",
@@ -8082,13 +10165,19 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 syntax.lineNo,
                 {},
-                syntaxDetailValue(syntax.detail, "capture").value_or("read"),
-                syntaxDetailValue(syntax.detail, "body").value_or("block"),
+                capture,
+                body,
                 "",
                 "Auto",
                 false,
                 "",
-                "async-block");
+                "async-block",
+                "",
+                "",
+                "",
+                {{"capture", capture},
+                 {"body", body},
+                 {"asyncBodyId", asyncBodyId}});
       } else if (syntax.kind == "async-body-stmt") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string stmtKind = syntaxDetailValue(syntax.detail, "kind").value_or("expr");
@@ -8098,6 +10187,8 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string name = syntaxDetailValue(syntax.detail, "name").value_or("");
         const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or(name);
         const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
+        const std::string parentAsyncBodyId = syntaxDetailValue(syntax.detail, "parentAsyncBodyId").value_or("");
+        const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
         addNode(file,
                 module,
                 "expr.async-body-stmt",
@@ -8121,7 +10212,29 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"op", op},
                  {"name", name},
                  {"pattern", pattern},
-                 {"type", type}});
+                 {"type", type},
+                 {"parentAsyncBodyId", parentAsyncBodyId},
+                 {"stmtId", stmtId}});
+        if (!parentAsyncBodyId.empty() && !stmtId.empty()) {
+          addNode(file,
+                  module,
+                  "ast.async-body-edge",
+                  owner + ".asyncBodyEdge." + parentAsyncBodyId + "." + stmtId,
+                  stmtKind,
+                  syntax.lineNo,
+                  {},
+                  parentAsyncBodyId,
+                  stmtId,
+                  "",
+                  "Auto",
+                  false,
+                  "",
+                  "",
+                  "",
+                  "",
+                  "",
+                  {{"parentAsyncBodyId", parentAsyncBodyId}, {"stmtId", stmtId}, {"role", stmtKind}});
+        }
       } else if (syntax.kind == "await-expr") {
         const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
         addNode(file,
@@ -8137,7 +10250,11 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                expr.empty() ? "" : "await:" + expr);
+                expr.empty() ? "" : "await:" + expr,
+                "",
+                "",
+                "",
+                {{"expr", expr}});
       } else if (syntax.kind == "access-expr") {
         const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
         const std::string operand = syntaxDetailValue(syntax.detail, "operand").value_or("");
@@ -8154,9 +10271,15 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                mode == "read" ? operand : mode + ":" + operand);
+                mode == "read" ? operand : mode + ":" + operand,
+                "",
+                "",
+                "",
+                {{"mode", mode},
+                 {"operand", operand}});
       } else if (syntax.kind == "trust-expr") {
-        addNode(file, module, "expr.trust-block", syntax.name, "", syntax.lineNo, {}, "", "trust-block", "", "Auto", false, "", "trust-block");
+        const std::string trustBodyId = syntaxDetailValue(syntax.detail, "trustBodyId").value_or("");
+        addNode(file, module, "expr.trust-block", syntax.name, "", syntax.lineNo, {}, "", "trust-block", "", "Auto", false, "", "trust-block", "", "", "", {{"expr", "trust-block"}, {"trustBodyId", trustBodyId}});
       } else if (syntax.kind == "trust-body-stmt") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string stmtKind = syntaxDetailValue(syntax.detail, "kind").value_or("expr");
@@ -8166,6 +10289,8 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string name = syntaxDetailValue(syntax.detail, "name").value_or("");
         const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or(name);
         const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
+        const std::string parentTrustBodyId = syntaxDetailValue(syntax.detail, "parentTrustBodyId").value_or("");
+        const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
         addNode(file,
                 module,
                 "expr.trust-body-stmt",
@@ -8189,11 +10314,37 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"op", op},
                  {"name", name},
                  {"pattern", pattern},
-                 {"type", type}});
+                 {"type", type},
+                 {"parentTrustBodyId", parentTrustBodyId},
+                 {"stmtId", stmtId}});
+        if (!parentTrustBodyId.empty() && !stmtId.empty()) {
+          addNode(file,
+                  module,
+                  "ast.trust-body-edge",
+                  owner + ".trustBodyEdge." + parentTrustBodyId + "." + stmtId,
+                  stmtKind,
+                  syntax.lineNo,
+                  {},
+                  parentTrustBodyId,
+                  stmtId,
+                  "",
+                  "Auto",
+                  false,
+                  "",
+                  "",
+                  "",
+                  "",
+                  "",
+                  {{"parentTrustBodyId", parentTrustBodyId}, {"stmtId", stmtId}, {"role", stmtKind}});
+        }
       } else if (syntax.kind == "closure-expr") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string capture = syntaxDetailValue(syntax.detail, "capture").value_or("read");
         const std::string form = syntaxDetailValue(syntax.detail, "form").value_or("expr");
+        const std::string closureId = syntaxDetailValue(syntax.detail, "closureId").value_or("");
+        const std::string body = syntaxDetailValue(syntax.detail, "body").value_or("unit");
+        const std::string returnType = syntaxDetailValue(syntax.detail, "returnType").value_or("");
+        const std::string capability = syntaxDetailValue(syntax.detail, "capability").value_or("Fn");
         const std::string closureExpr = capture == "move" ? "closure:move" : (form == "block" ? "closure:block" : "closure");
         addNode(file,
                 module,
@@ -8203,12 +10354,21 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 syntax.lineNo,
                 {},
                 capture,
-                syntaxDetailValue(syntax.detail, "body").value_or("unit"),
-                syntaxDetailValue(syntax.detail, "returnType").value_or(""),
-                syntaxDetailValue(syntax.detail, "capability").value_or("Fn"),
+                body,
+                returnType,
+                capability,
                 false,
                 "",
-                closureExpr);
+                closureExpr,
+                "",
+                "",
+                "",
+                {{"capture", capture},
+                 {"form", form},
+                 {"body", body},
+                 {"returnType", returnType},
+                 {"capability", capability},
+                 {"closureId", closureId}});
       } else if (syntax.kind == "closure-body-stmt") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string stmtKind = syntaxDetailValue(syntax.detail, "kind").value_or("expr");
@@ -8218,6 +10378,8 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string name = syntaxDetailValue(syntax.detail, "name").value_or("");
         const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or(name);
         const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
+        const std::string parentClosureId = syntaxDetailValue(syntax.detail, "parentClosureId").value_or("");
+        const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
         addNode(file,
                 module,
                 "expr.closure-body-stmt",
@@ -8241,7 +10403,29 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"op", op},
                  {"name", name},
                  {"pattern", pattern},
-                 {"type", type}});
+                 {"type", type},
+                 {"parentClosureId", parentClosureId},
+                 {"stmtId", stmtId}});
+        if (!parentClosureId.empty() && !stmtId.empty()) {
+          addNode(file,
+                  module,
+                  "ast.closure-edge",
+                  owner + ".closureEdge." + parentClosureId + "." + stmtId,
+                  stmtKind,
+                  syntax.lineNo,
+                  {},
+                  parentClosureId,
+                  stmtId,
+                  "",
+                  "Auto",
+                  false,
+                  "",
+                  "",
+                  "",
+                  "",
+                  "",
+                  {{"parentClosureId", parentClosureId}, {"stmtId", stmtId}, {"role", stmtKind}});
+        }
       } else if (syntax.kind == "condition") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string control = syntaxDetailValue(syntax.detail, "control").value_or("condition");
@@ -8270,19 +10454,24 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  "",
                  {{"control", control},
                   {"kind", conditionKind},
-                  {"mode", mode}});
+                  {"mode", mode},
+                  {"expr", conditionExpr},
+                  {"scrutinee", scrutinee},
+                  {"pattern", pattern}});
       } else if (syntax.kind == "pattern-condition") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string scrutinee = syntaxDetailValue(syntax.detail, "scrutinee").value_or("");
         const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or("");
+        const std::string control = syntaxDetailValue(syntax.detail, "control").value_or("condition");
+        const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
         addNode(file,
                 module,
                 "expr.pattern-condition",
                 owner + ".pattern-condition." + std::to_string(syntax.lineNo),
-                syntaxDetailValue(syntax.detail, "mode").value_or("read"),
+                mode,
                 syntax.lineNo,
                 {},
-                syntaxDetailValue(syntax.detail, "control").value_or("condition"),
+                control,
                 scrutinee,
                 pattern,
                 "Auto",
@@ -8290,15 +10479,22 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 scrutinee,
                 pattern,
-                scrutinee);
+                scrutinee,
+                "",
+                {{"control", control},
+                 {"mode", mode},
+                 {"expr", scrutinee},
+                 {"scrutinee", scrutinee},
+                 {"pattern", pattern}});
       } else if (syntax.kind == "if-expr" || syntax.kind == "while-expr") {
         const std::string exprKind = syntax.kind == "if-expr" ? "expr.if" : "expr.while";
         const std::string exprFact = syntax.kind == "if-expr" ? "if-expr" : "while-expr";
-        const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("");
+        const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
         const std::string conditionKind = syntaxDetailValue(syntax.detail, "kind").value_or("condition");
         const std::string condition = conditionKind == "pattern"
                                           ? syntaxDetailValue(syntax.detail, "scrutinee").value_or("")
                                           : syntaxDetailValue(syntax.detail, "condition").value_or("");
+        const std::string scrutinee = syntaxDetailValue(syntax.detail, "scrutinee").value_or(condition);
         const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or("");
         addNode(file,
                 module,
@@ -8315,8 +10511,19 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 exprFact,
                 pattern,
-                condition);
+                scrutinee,
+                "",
+                {{"kind", conditionKind},
+                 {"mode", mode},
+                 {"condition", condition},
+                 {"scrutinee", scrutinee},
+                 {"pattern", pattern}});
       } else if (syntax.kind == "for-expr") {
+        const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
+        const std::string item = syntaxDetailValue(syntax.detail, "item").value_or("");
+        const std::string iterable = syntaxDetailValue(syntax.detail, "iterable").value_or("");
+        const std::string iterableExpr = syntaxDetailValue(syntax.detail, "iterableExpr").value_or(iterable);
+        const std::string iterableMode = syntaxDetailValue(syntax.detail, "iterableMode").value_or(mode == "move" ? "move" : "read");
         addNode(file,
                 module,
                 "expr.for",
@@ -8324,13 +10531,21 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 syntax.lineNo,
                 {},
-                syntaxDetailValue(syntax.detail, "mode").value_or("read"),
-                syntaxDetailValue(syntax.detail, "iterable").value_or(""),
-                syntaxDetailValue(syntax.detail, "item").value_or(""),
+                mode,
+                iterable,
+                item,
                 "Auto",
                 false,
                 "",
-                "for-expr");
+                "for-expr",
+                "",
+                iterable,
+                "",
+                {{"mode", mode},
+                 {"item", item},
+                 {"iterable", iterable},
+                 {"iterableExpr", iterableExpr},
+                 {"iterableMode", iterableMode}});
       } else if (syntax.kind == "control-body-expr") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string control = syntaxDetailValue(syntax.detail, "kind").value_or("control");
@@ -8349,9 +10564,16 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "Auto",
                 false,
                 "",
-                expr);
+                expr,
+                "",
+                "",
+                "",
+                {{"control", control},
+                 {"role", role},
+                 {"expr", expr}});
       } else if (syntax.kind == "match-expr") {
         const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
+        const std::string scrutinee = syntaxDetailValue(syntax.detail, "scrutinee").value_or("");
         addNode(file,
                 module,
                 "expr.match",
@@ -8360,14 +10582,17 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 syntax.lineNo,
                 {},
                 mode == "read" ? "" : mode,
-                syntaxDetailValue(syntax.detail, "scrutinee").value_or(""),
+                scrutinee,
                 "",
                 "Auto",
                 false,
                 "",
                 mode == "move" ? "match:move" : (mode == "mut" ? "match:mut" : "match"),
                 "",
-                syntaxDetailValue(syntax.detail, "scrutinee").value_or(""));
+                scrutinee,
+                "",
+                {{"mode", mode},
+                 {"scrutinee", scrutinee}});
       } else if (syntax.kind == "match-arm-expr") {
         const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
         const std::string index = syntaxDetailValue(syntax.detail, "index").value_or("0");
@@ -8394,7 +10619,8 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 pattern,
                 "",
                 guard,
-                {{"pattern", pattern},
+                {{"index", index},
+                 {"pattern", pattern},
                  {"expr", expr},
                  {"guard", guard},
                  {"guardOp", guardOp},
@@ -8413,7 +10639,16 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 syntax.lineNo,
                 {},
                 role,
-                text);
+                text,
+                "",
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"kind", patternKind}, {"role", role}, {"text", text}});
       } else if (syntax.kind == "type") {
         const std::string typeKind = syntaxDetailValue(syntax.detail, "kind").value_or("unknown");
         const std::string role = syntaxDetailValue(syntax.detail, "role").value_or("unknown");
@@ -8536,9 +10771,9 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 {{"kind", paramKind}, {"mode", mode}, {"name", name}, {"index", index}, {"type", type}});
       } else if (syntax.kind == "variant") {
-        std::string payload;
+        std::string payload = syntaxDetailValue(syntax.detail, "payload").value_or("");
         const auto typeIt = typeFacts.find(legacySyntaxText(syntax.name));
-        if (typeIt != typeFacts.end() && typeIt->second.count("variant-payload")) {
+        if (payload.empty() && typeIt != typeFacts.end() && typeIt->second.count("variant-payload")) {
           payload = "(";
           const auto &payloadTypes = typeIt->second.at("variant-payload");
           for (std::size_t i = 0; i < payloadTypes.size(); ++i) {
@@ -8546,7 +10781,9 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
             payload += payloadTypes[i];
           }
           payload += ")";
-        } else if (auto text = syntaxDetailValue(syntax.detail, "text")) {
+        } else if (payload.empty()) {
+          auto text = syntaxDetailValue(syntax.detail, "text");
+          if (!text) text = "";
           const std::string variantText = legacySyntaxText(*text);
           const std::string variantName = legacySyntaxText(syntax.name.substr(syntax.name.find_last_of('.') + 1));
           if (startsWith(variantText, variantName) && variantText.size() > variantName.size()) {
@@ -8554,9 +10791,27 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
           }
         }
         const std::size_t dot = syntax.name.find_last_of('.');
-        const std::string variantName = dot == std::string::npos ? syntax.name : syntax.name.substr(dot + 1);
+        const std::string fallbackVariant = dot == std::string::npos ? syntax.name : syntax.name.substr(dot + 1);
+        const std::string variantName = syntaxDetailValue(syntax.detail, "variant").value_or(fallbackVariant);
         const std::string owner = legacySyntaxText(syntax.owner);
-        addNode(file, module, "decl.variant", variantName, aggregateVisibility.count(owner) ? aggregateVisibility[owner] : "", syntax.lineNo, {}, "", payload, "");
+        addNode(file,
+                module,
+                "decl.variant",
+                variantName,
+                aggregateVisibility.count(owner) ? aggregateVisibility[owner] : "",
+                syntax.lineNo,
+                {},
+                "",
+                payload,
+                "",
+                "Auto",
+                false,
+                "",
+                "",
+                "",
+                "",
+                "",
+                {{"variant", variantName}, {"payload", payload}});
       } else if (syntax.kind == "item") {
         const std::string itemKind = syntaxDetailValue(syntax.detail, "kind").value_or("");
         const std::string visibility = syntaxDetailValue(syntax.detail, "visibility").value_or("");
@@ -8566,51 +10821,53 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const bool trusted = syntaxDetailValue(syntax.detail, "trusted").value_or("") == "true";
         const std::string abi = syntaxDetailValue(syntax.detail, "abi").value_or("");
         const SyntaxSignatureParts sig = parseSyntaxSignatureParts(signature);
+        const std::string detailGeneric = syntaxDetailValue(syntax.detail, "generic").value_or(sig.generic);
+        const std::string detailParams = syntaxDetailValue(syntax.detail, "params").value_or(sig.params);
+        const std::string detailReturn = normalizeSignatureType(syntaxDetailValue(syntax.detail, "return").value_or(sig.returnType));
         const bool topLevel = syntax.owner.empty() || syntax.owner == module;
 
         if (itemKind == "fn") {
           const std::string kind = topLevel ? (syntaxDetailValue(syntax.detail, "async").value_or("") == "true" ? "decl.async-fn" : "decl.fn")
                                             : (interfaceNames.count(legacySyntaxText(syntax.owner)) ? "decl.interface-method" : "decl.impl-method");
-          addNode(file, module, kind, syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, sig.generic, sig.params, sig.returnType, layout, trusted, abi, "", "", "", "", {{"kind", itemKind}, {"generic", sig.generic}, {"params", sig.params}, {"return", sig.returnType}, {"layout", layout}, {"abi", abi}});
-          functionReturnTypes[legacySyntaxText(syntax.name)] = sig.returnType;
+          addNode(file, module, kind, syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, detailGeneric, detailParams, detailReturn, layout, trusted, abi, "", "", "", "", {{"kind", itemKind}, {"generic", detailGeneric}, {"params", detailParams}, {"return", detailReturn}, {"layout", layout}, {"abi", abi}});
+          functionReturnTypes[legacySyntaxText(syntax.name)] = detailReturn;
         } else if (itemKind == "extern") {
-          addNode(file, module, "decl.extern", syntax.name, "", syntax.lineNo, attrs, sig.generic, sig.params, sig.returnType, layout, trusted, abi, "", "", "", "", {{"kind", itemKind}, {"generic", sig.generic}, {"params", sig.params}, {"return", sig.returnType}, {"layout", layout}, {"abi", abi}});
-          functionReturnTypes[legacySyntaxText(syntax.name)] = sig.returnType;
+          addNode(file, module, "decl.extern", syntax.name, "", syntax.lineNo, attrs, detailGeneric, detailParams, detailReturn, layout, trusted, abi, "", "", "", "", {{"kind", itemKind}, {"generic", detailGeneric}, {"params", detailParams}, {"return", detailReturn}, {"layout", layout}, {"abi", abi}});
+          functionReturnTypes[legacySyntaxText(syntax.name)] = detailReturn;
         } else if (itemKind == "struct") {
-          std::string marker;
-          const std::size_t copy = signature.find(": Copy");
-          if (copy != std::string::npos) marker = "Copy";
-          addNode(file, module, "decl.struct", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, sig.generic, "", marker, layout, false, "", "", "", "", "", {{"kind", itemKind}, {"generic", sig.generic}, {"marker", marker}, {"layout", layout}});
+          std::string marker = syntaxDetailValue(syntax.detail, "marker").value_or("");
+          if (marker.empty() && signature.find(": Copy") != std::string::npos) marker = "Copy";
+          addNode(file, module, "decl.struct", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, detailGeneric, "", marker, layout, false, "", "", "", "", "", {{"kind", itemKind}, {"generic", detailGeneric}, {"marker", marker}, {"layout", layout}});
         } else if (itemKind == "enum") {
-          addNode(file, module, "decl.enum", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, sig.generic, "", "", layout, false, "", "", "", "", "", {{"kind", itemKind}, {"generic", sig.generic}, {"layout", layout}});
+          addNode(file, module, "decl.enum", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, detailGeneric, "", "", layout, false, "", "", "", "", "", {{"kind", itemKind}, {"generic", detailGeneric}, {"layout", layout}});
         } else if (itemKind == "interface") {
-          std::string generic = sig.generic;
+          std::string generic = detailGeneric;
           if (generic.empty() && startsWith(signature, "<")) {
             const auto parts = parseSyntaxSignatureParts(signature + "()");
             generic = parts.generic;
           }
-          std::string parents;
+          std::string parents = syntaxDetailValue(syntax.detail, "parents").value_or("");
           const std::size_t colon = signature.find(':');
-          if (colon != std::string::npos) parents = legacySyntaxText(signature.substr(colon + 1));
+          if (parents.empty() && colon != std::string::npos) parents = legacySyntaxText(signature.substr(colon + 1));
           addNode(file, module, "decl.interface", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, generic, parents, "", layout, false, "", "", "", "", "", {{"kind", itemKind}, {"generic", generic}, {"parents", parents}, {"layout", layout}});
         } else if (itemKind == "impl") {
-          std::string generic;
+          std::string generic = detailGeneric;
           if (startsWith(signature, "<")) generic = parseSyntaxSignatureParts(signature + "()").generic;
           addNode(file, module, "decl.impl", syntax.name, "", syntax.lineNo, attrs, generic, "", "", layout, trusted, "", "", "", "", "", {{"kind", itemKind}, {"generic", generic}, {"layout", layout}});
         } else if (itemKind == "const" || itemKind == "static") {
           const bool member = !topLevel;
           const std::string kind = member ? "decl.impl-const" : "decl." + itemKind;
           const std::string nodeName = syntax.name;
-          std::string type;
+          std::string type = normalizeSignatureType(syntaxDetailValue(syntax.detail, "type").value_or(""));
           const auto typeIt = typeFacts.find(legacySyntaxText(syntax.name));
-          if (typeIt != typeFacts.end() && typeIt->second.count("decl") && !typeIt->second.at("decl").empty()) type = typeIt->second.at("decl").front();
+          if (type.empty() && typeIt != typeFacts.end() && typeIt->second.count("decl") && !typeIt->second.at("decl").empty()) type = typeIt->second.at("decl").front();
           std::string init = syntaxDetailValue(syntax.detail, "expr").value_or("");
           addNode(file, module, kind, nodeName, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, "", init, type, layout, false, "", init, "", "", "", {{"kind", itemKind}, {"expr", init}, {"type", type}, {"layout", layout}});
         } else if (itemKind == "type") {
-          std::string target;
+          std::string target = syntaxDetailValue(syntax.detail, "target").value_or("");
           const auto typeIt = typeFacts.find(legacySyntaxText(syntax.name));
-          if (typeIt != typeFacts.end() && typeIt->second.count("alias-target") && !typeIt->second.at("alias-target").empty()) target = typeIt->second.at("alias-target").front();
-          addNode(file, module, "decl.type", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, sig.generic, target, "", layout, false, "", "", "", "", "", {{"kind", itemKind}, {"generic", sig.generic}, {"target", target}, {"layout", layout}});
+          if (target.empty() && typeIt != typeFacts.end() && typeIt->second.count("alias-target") && !typeIt->second.at("alias-target").empty()) target = typeIt->second.at("alias-target").front();
+          addNode(file, module, "decl.type", syntax.name, visibility.empty() ? "" : visibility + " ", syntax.lineNo, attrs, detailGeneric, target, "", layout, false, "", "", "", "", "", {{"kind", itemKind}, {"generic", detailGeneric}, {"target", target}, {"layout", layout}});
         } else if (itemKind == "destroy") {
           addNode(file, module, "decl.destroy", syntax.name, "", syntax.lineNo, attrs);
         }
@@ -8619,7 +10876,8 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string owner = legacySyntaxText(syntax.owner);
         const std::string expected = functionReturnTypes.count(owner) ? functionReturnTypes[owner] : "";
         const std::string ordinal = std::to_string(statementOrdinals[owner]++);
-        std::string stmtSubject = syntaxDetailValue(syntax.detail, "name").value_or("");
+        std::string stmtSubject = syntaxDetailValue(syntax.detail, "subject").value_or("");
+        if (stmtSubject.empty()) stmtSubject = syntaxDetailValue(syntax.detail, "name").value_or("");
         if (stmtSubject.empty()) stmtSubject = syntaxDetailValue(syntax.detail, "target").value_or("");
         if (stmtSubject.empty()) stmtSubject = syntaxDetailValue(syntax.detail, "pattern").value_or("");
         if (stmtSubject.empty()) stmtSubject = syntaxDetailValue(syntax.detail, "item").value_or("");
@@ -8652,7 +10910,25 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 "",
                 "",
-                {{"kind", stmtKind}, {"subject", stmtSubject}, {"expr", stmtExpr}});
+                {{"index", ordinal}, {"kind", stmtKind}, {"subject", stmtSubject}, {"expr", stmtExpr}});
+        addNode(file,
+                module,
+                "ast.stmt-node",
+                owner + ".stmtNode." + ordinal,
+                ordinal,
+                syntax.lineNo,
+                {},
+                stmtKind,
+                stmtSubject,
+                stmtExpr,
+                "Auto",
+                false,
+                "",
+                stmtExpr,
+                "",
+                "",
+                "",
+                {{"stmtId", "s" + ordinal}, {"index", ordinal}, {"kind", stmtKind}, {"subject", stmtSubject}, {"expr", stmtExpr}});
         const std::string controlBodyRole = enclosingControlBodyRole(owner, syntax.lineNo, stmtKind);
         if (!controlBodyRole.empty()) {
           const std::string expr = stmtExpr.empty() ? "unit" : stmtExpr;
@@ -8819,7 +11095,24 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                   {{"target", target}, {"op", op}, {"expr", expr}});
         } else if (stmtKind == "if" || stmtKind == "while") {
           const std::string condition = syntaxDetailValue(syntax.detail, "condition").value_or("");
-          addNode(file, module, "stmt." + stmtKind, owner, "", syntax.lineNo, {}, "", condition, "", "Auto", false, "", condition, "", condition, "", {{"condition", condition}});
+          addNode(file,
+                  module,
+                  "stmt." + stmtKind,
+                  owner,
+                  "",
+                  syntax.lineNo,
+                  {},
+                  "",
+                  condition,
+                  "",
+                  "Auto",
+                  false,
+                  "",
+                  condition,
+                  "",
+                  condition,
+                  "",
+                  {{"condition", condition}, {"expr", condition}});
         } else if (stmtKind == "if-pattern" || stmtKind == "while-pattern") {
           const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or("");
           const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
@@ -8842,18 +11135,54 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                   pattern,
                   scrutinee,
                   "",
-                  {{"pattern", pattern}, {"scrutinee", scrutinee}, {"mode", mode}});
+                  {{"pattern", pattern}, {"scrutinee", scrutinee}, {"condition", scrutinee}, {"expr", scrutinee}, {"mode", mode}});
         } else if (stmtKind == "else") {
           addNode(file, module, "stmt.else", owner, "", syntax.lineNo);
         } else if (stmtKind == "for") {
           const std::string iterable = syntaxDetailValue(syntax.detail, "iterable").value_or("");
           const std::string item = syntaxDetailValue(syntax.detail, "item").value_or("");
           const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
-          addNode(file, module, "stmt.for", owner + "." + item, "", syntax.lineNo, {}, "", iterable, mode, "Auto", false, "", iterable, "", "", "", {{"item", item}, {"iterable", iterable}, {"mode", mode}});
+          const std::string iterableExpr = syntaxDetailValue(syntax.detail, "iterableExpr").value_or(iterable);
+          const std::string iterableMode = syntaxDetailValue(syntax.detail, "iterableMode").value_or(mode == "move" ? "move" : "read");
+          addNode(file,
+                  module,
+                  "stmt.for",
+                  owner + "." + item,
+                  "",
+                  syntax.lineNo,
+                  {},
+                  "",
+                  iterable,
+                  mode,
+                  "Auto",
+                  false,
+                  "",
+                  iterableExpr,
+                  "",
+                  "",
+                  "",
+                  {{"item", item}, {"iterable", iterable}, {"expr", iterableExpr}, {"mode", mode}, {"iterableExpr", iterableExpr}, {"iterableMode", iterableMode}});
         } else if (stmtKind == "match") {
           const std::string mode = syntaxDetailValue(syntax.detail, "mode").value_or("read");
           const std::string scrutinee = syntaxDetailValue(syntax.detail, "scrutinee").value_or("");
-          addNode(file, module, "stmt.match", owner, "", syntax.lineNo, {}, mode == "read" ? "" : mode, scrutinee, "", "Auto", false, "", scrutinee, "", scrutinee, "", {{"scrutinee", scrutinee}, {"mode", mode}});
+          addNode(file,
+                  module,
+                  "stmt.match",
+                  owner,
+                  "",
+                  syntax.lineNo,
+                  {},
+                  mode == "read" ? "" : mode,
+                  scrutinee,
+                  "",
+                  "Auto",
+                  false,
+                  "",
+                  scrutinee,
+                  "",
+                  scrutinee,
+                  "",
+                  {{"scrutinee", scrutinee}, {"condition", scrutinee}, {"expr", scrutinee}, {"mode", mode}});
         } else if (stmtKind == "match-arm") {
           const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or("");
           const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
@@ -8888,7 +11217,24 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
           const std::string operand = syntaxDetailValue(syntax.detail, "expr").value_or("");
           const std::string expr = "try:" + operand;
           addNode(file, module, "stmt.try", owner, "", syntax.lineNo, {}, "", expr, "", "Auto", false, "", expr, "", "", "", {{"expr", expr}});
-          addNode(file, module, "expr.try", owner, "", syntax.lineNo, {}, "", operand, "", "Auto", false, "", operand, operand.empty() ? "" : "try:" + operand);
+          addNode(file,
+                  module,
+                  "expr.try",
+                  owner,
+                  "",
+                  syntax.lineNo,
+                  {},
+                  "",
+                  operand,
+                  "",
+                  "Auto",
+                  false,
+                  "",
+                  operand,
+                  operand.empty() ? "" : "try:" + operand,
+                  "",
+                  "",
+                  {{"expr", operand}});
         } else if (stmtKind == "break") {
           std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
           if (expr.empty()) expr = "unit";
@@ -10169,6 +12515,10 @@ std::vector<fs::path> buildSourceFiles(const BuildPackage &package);
 
 std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
   std::set<std::string> nodes;
+  auto nodeFieldFact = [](const ParsedAstNode &node, const std::string &key, const std::string &fallback) {
+    const auto found = node.fields.find(key);
+    return found == node.fields.end() || found->second.empty() ? fallback : found->second;
+  };
   for (const auto &node : parseTopLevelAst(package.root, package.name, buildSourceFiles(package))) {
     const std::string module = node.moduleName.empty() ? "root" : node.moduleName;
     std::string fact = node.kind + " " + node.name +
@@ -10181,7 +12531,8 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
         fact += node.attributes[i];
       }
     }
-    if (!node.generic.empty() && !startsWith(node.kind, "block.") &&
+    const std::string genericFact = nodeFieldFact(node, "generic", "");
+    if (!genericFact.empty() && !startsWith(node.kind, "block.") &&
         !startsWith(node.kind, "import.") &&
         node.kind != "attribute.arg" &&
         node.kind != "arg" &&
@@ -10191,238 +12542,462 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
         !startsWith(node.kind, "pattern.") && !startsWith(node.kind, "type.") &&
         !startsWith(node.kind, "pattern-alt.") && !startsWith(node.kind, "pattern-element.") &&
         !startsWith(node.kind, "pattern-field.") && !startsWith(node.kind, "pattern-bound.") &&
+        !startsWith(node.kind, "pattern-atom.") &&
         node.kind != "path.segment" &&
         !startsWith(node.kind, "type-component.") &&
         !startsWith(node.kind, "generic-param.") && !startsWith(node.kind, "generic-arg.") &&
         node.kind != "expr.if" && node.kind != "expr.while" && node.kind != "expr.for" && node.kind != "expr.match" &&
         node.kind != "expr.closure" && node.kind != "expr.closure-body-stmt" &&
         node.kind != "expr.async-body-stmt" &&
+        node.kind != "expr.function-body" &&
         node.kind != "expr.block-body-stmt" &&
+        node.kind != "expr.function-body-stmt" &&
         node.kind != "expr.control-body-stmt" &&
         node.kind != "expr.trust-body-stmt" &&
         node.kind != "expr.condition" &&
         node.kind != "expr.match-arm" && node.kind != "expr.control-body" &&
+        !startsWith(node.kind, "ast.expr-") &&
+        node.kind != "ast.function-body-edge" &&
+        node.kind != "ast.block-edge" &&
+        node.kind != "ast.closure-edge" &&
+        node.kind != "ast.async-body-edge" &&
+        node.kind != "ast.trust-body-edge" &&
+        node.kind != "ast.stmt-node" &&
         node.kind != "stmt.order" &&
         !startsWith(node.kind, "param.")) {
-      if (startsWith(node.kind, "stmt.")) fact += " mode=" + node.generic;
-      else fact += " generic=" + node.generic;
+      if (startsWith(node.kind, "stmt.")) fact += " mode=" + genericFact;
+      else fact += " generic=" + genericFact;
     }
     if (node.trusted) fact += " trusted=true";
     if (!node.abi.empty()) fact += " abi=" + node.abi;
     if (node.kind == "decl.fn" || node.kind == "decl.async-fn" ||
         node.kind == "decl.extern" || node.kind == "decl.interface-method" ||
         node.kind == "decl.impl-method") {
-      fact += " params=(" + node.params + ")";
-      if (!node.returnType.empty()) fact += " return=" + node.returnType;
-    } else if (node.kind == "decl.field" && !node.returnType.empty()) {
-      fact += " type=" + node.returnType;
+      const std::string params = nodeFieldFact(node, "params", node.params);
+      const std::string returnType = nodeFieldFact(node, "return", node.returnType);
+      fact += " params=(" + params + ")";
+      if (!returnType.empty()) fact += " return=" + returnType;
+    } else if (node.kind == "decl.field" && !nodeFieldFact(node, "type", node.returnType).empty()) {
+      const std::string type = nodeFieldFact(node, "type", node.returnType);
+      fact += " type=" + type;
       if (!node.visibility.empty()) fact += " visibility=" + declarationVisibility(node.visibility);
     } else if (node.kind == "decl.variant-field") {
-      if (!node.generic.empty()) fact += " variant=" + node.generic;
-      if (!node.params.empty()) fact += " field=" + node.params;
-      if (!node.returnType.empty()) fact += " type=" + node.returnType;
+      const std::string variant = nodeFieldFact(node, "variant", node.generic);
+      const std::string field = nodeFieldFact(node, "field", node.params);
+      const std::string type = nodeFieldFact(node, "type", node.returnType);
+      if (!variant.empty()) fact += " variant=" + variant;
+      if (!field.empty()) fact += " field=" + field;
+      if (!type.empty()) fact += " type=" + type;
       if (!node.visibility.empty()) fact += " visibility=" + declarationVisibility(node.visibility);
     } else if (node.kind == "decl.variant-payload") {
-      if (!node.generic.empty()) fact += " variant=" + node.generic;
-      if (!node.visibility.empty()) fact += " index=" + node.visibility;
-      if (!node.params.empty()) fact += " type=" + node.params;
-    } else if (node.kind == "decl.variant" && !node.params.empty()) {
-      fact += " payload=" + node.params;
-    } else if (node.kind == "decl.type" && !node.params.empty()) {
-      fact += " target=" + node.params;
-    } else if (node.kind == "decl.interface" && !node.params.empty()) {
-      fact += " parents=" + node.params;
-    } else if (node.kind == "decl.struct" && !node.returnType.empty()) {
-      fact += " marker=" + node.returnType;
+      const std::string variant = nodeFieldFact(node, "variant", node.generic);
+      const std::string index = nodeFieldFact(node, "index", node.visibility);
+      const std::string type = nodeFieldFact(node, "type", node.params);
+      if (!variant.empty()) fact += " variant=" + variant;
+      if (!index.empty()) fact += " index=" + index;
+      if (!type.empty()) fact += " type=" + type;
+    } else if (node.kind == "decl.variant" && !nodeFieldFact(node, "payload", node.params).empty()) {
+      fact += " payload=" + nodeFieldFact(node, "payload", node.params);
+    } else if (node.kind == "decl.type" && !nodeFieldFact(node, "target", node.params).empty()) {
+      fact += " target=" + nodeFieldFact(node, "target", node.params);
+    } else if (node.kind == "decl.interface" && !nodeFieldFact(node, "parents", node.params).empty()) {
+      fact += " parents=" + nodeFieldFact(node, "parents", node.params);
+    } else if (node.kind == "decl.struct" && !nodeFieldFact(node, "marker", node.returnType).empty()) {
+      fact += " marker=" + nodeFieldFact(node, "marker", node.returnType);
     } else if (node.kind == "attribute.arg") {
-      if (!node.visibility.empty()) fact += " attr=" + node.visibility;
-      if (!node.generic.empty()) fact += " kind=" + node.generic;
-      if (!node.returnType.empty()) fact += " name=" + node.returnType;
-      if (!node.params.empty()) fact += " value=" + node.params;
+      const std::string attr = nodeFieldFact(node, "attr", "");
+      const std::string kind = nodeFieldFact(node, "kind", "");
+      const std::string name = nodeFieldFact(node, "name", "");
+      const std::string value = nodeFieldFact(node, "value", "");
+      if (!attr.empty()) fact += " attr=" + attr;
+      if (!kind.empty()) fact += " kind=" + kind;
+      if (!name.empty()) fact += " name=" + name;
+      if (!value.empty()) fact += " value=" + value;
     } else if (node.kind == "import.path") {
-      if (!node.params.empty()) fact += " path=" + node.params;
+      const std::string path = nodeFieldFact(node, "path", "");
+      if (!path.empty()) fact += " path=" + path;
     } else if (node.kind == "import.item") {
-      if (!node.generic.empty()) fact += " path=" + node.generic;
-      if (!node.params.empty()) fact += " item=" + node.params;
+      const std::string path = nodeFieldFact(node, "path", "");
+      const std::string item = nodeFieldFact(node, "item", "");
+      if (!path.empty()) fact += " path=" + path;
+      if (!item.empty()) fact += " item=" + item;
     } else if (node.kind == "block.order") {
-      if (!node.visibility.empty()) fact += " index=" + node.visibility;
-      if (!node.generic.empty()) fact += " kind=" + node.generic;
-      if (!node.params.empty()) fact += " role=" + node.params;
-      if (!node.returnType.empty()) fact += " endLine=" + node.returnType;
+      const std::string index = nodeFieldFact(node, "index", "");
+      const std::string kind = nodeFieldFact(node, "kind", "");
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string endLine = nodeFieldFact(node, "endLine", "");
+      if (!index.empty()) fact += " index=" + index;
+      if (!kind.empty()) fact += " kind=" + kind;
+      if (!role.empty()) fact += " role=" + role;
+      if (!endLine.empty()) fact += " endLine=" + endLine;
     } else if (startsWith(node.kind, "block.")) {
-      if (!node.generic.empty()) fact += " kind=" + node.generic;
-      if (!node.params.empty()) fact += " role=" + node.params;
+      const std::string kind = nodeFieldFact(node, "kind", "");
+      const std::string role = nodeFieldFact(node, "role", "");
+      if (!kind.empty()) fact += " kind=" + kind;
+      if (!role.empty()) fact += " role=" + role;
     } else if (startsWith(node.kind, "pattern.")) {
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.params.empty()) fact += " text=" + node.params;
+      const std::string patternKind = nodeFieldFact(node, "kind", node.kind.substr(8));
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string text = nodeFieldFact(node, "text", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!text.empty()) fact += " text=" + text;
+      if (!patternKind.empty()) fact += " kind=" + patternKind;
     } else if (startsWith(node.kind, "pattern-alt.") || startsWith(node.kind, "pattern-element.")) {
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.params.empty()) fact += " text=" + node.params;
-      if (!node.returnType.empty()) fact += " parent=" + node.returnType;
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string text = nodeFieldFact(node, "text", "");
+      const std::string parent = nodeFieldFact(node, "parent", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!text.empty()) fact += " text=" + text;
+      if (!parent.empty()) fact += " parent=" + parent;
     } else if (startsWith(node.kind, "pattern-field.")) {
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.visibility.empty()) fact += " field=" + node.visibility;
-      if (!node.params.empty()) fact += " text=" + node.params;
-      if (!node.returnType.empty()) fact += " parent=" + node.returnType;
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string field = nodeFieldFact(node, "field", "");
+      const std::string text = nodeFieldFact(node, "text", "");
+      const std::string parent = nodeFieldFact(node, "parent", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!field.empty()) fact += " field=" + field;
+      if (!text.empty()) fact += " text=" + text;
+      if (!parent.empty()) fact += " parent=" + parent;
     } else if (startsWith(node.kind, "pattern-bound.")) {
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.visibility.empty()) fact += " op=" + node.visibility;
-      if (!node.params.empty()) fact += " text=" + node.params;
-      if (!node.returnType.empty()) fact += " parent=" + node.returnType;
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string op = nodeFieldFact(node, "op", "");
+      const std::string text = nodeFieldFact(node, "text", "");
+      const std::string parent = nodeFieldFact(node, "parent", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!op.empty()) fact += " op=" + op;
+      if (!text.empty()) fact += " text=" + text;
+      if (!parent.empty()) fact += " parent=" + parent;
+    } else if (startsWith(node.kind, "pattern-atom.")) {
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string text = nodeFieldFact(node, "text", "");
+      const std::string parent = nodeFieldFact(node, "parent", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!text.empty()) fact += " text=" + text;
+      if (!parent.empty()) fact += " parent=" + parent;
     } else if (startsWith(node.kind, "type.")) {
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.params.empty()) fact += " text=" + node.params;
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string text = nodeFieldFact(node, "text", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!text.empty()) fact += " text=" + text;
     } else if (startsWith(node.kind, "type-component.")) {
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.visibility.empty()) fact += " kind=" + node.visibility;
-      if (!node.params.empty()) fact += " text=" + node.params;
-      if (!node.layout.empty() && node.layout != "Auto") fact += " parent=" + node.layout;
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string kind = nodeFieldFact(node, "kind", "");
+      const std::string text = nodeFieldFact(node, "text", "");
+      const std::string parent = nodeFieldFact(node, "parent", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!kind.empty()) fact += " kind=" + kind;
+      if (!text.empty()) fact += " text=" + text;
+      if (!parent.empty()) fact += " parent=" + parent;
     } else if (startsWith(node.kind, "generic-param.")) {
-      if (!node.params.empty()) fact += " text=" + node.params;
-      if (!node.generic.empty()) fact += " constraint=" + node.generic;
-      if (!node.returnType.empty()) fact += " name=" + node.returnType;
-      if (!node.visibility.empty()) fact += " type=" + node.visibility;
+      const std::string text = nodeFieldFact(node, "text", "");
+      const std::string constraint = nodeFieldFact(node, "constraint", "");
+      const std::string name = nodeFieldFact(node, "name", "");
+      const std::string type = nodeFieldFact(node, "type", "");
+      if (!text.empty()) fact += " text=" + text;
+      if (!constraint.empty()) fact += " constraint=" + constraint;
+      if (!name.empty()) fact += " name=" + name;
+      if (!type.empty()) fact += " type=" + type;
     } else if (startsWith(node.kind, "generic-arg.")) {
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.params.empty()) fact += " text=" + node.params;
-      if (!node.returnType.empty()) fact += " parent=" + node.returnType;
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string text = nodeFieldFact(node, "text", "");
+      const std::string parent = nodeFieldFact(node, "parent", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!text.empty()) fact += " text=" + text;
+      if (!parent.empty()) fact += " parent=" + parent;
     } else if (startsWith(node.kind, "param.")) {
-      if (!node.generic.empty()) fact += " mode=" + node.generic;
-      if (!node.params.empty()) fact += " name=" + node.params;
-      if (!node.visibility.empty()) fact += " index=" + node.visibility;
-      if (!node.returnType.empty()) fact += " type=" + node.returnType;
+      const std::string mode = nodeFieldFact(node, "mode", "");
+      const std::string name = nodeFieldFact(node, "name", "");
+      const std::string index = nodeFieldFact(node, "index", "");
+      const std::string type = nodeFieldFact(node, "type", "");
+      if (!mode.empty()) fact += " mode=" + mode;
+      if (!name.empty()) fact += " name=" + name;
+      if (!index.empty()) fact += " index=" + index;
+      if (!type.empty()) fact += " type=" + type;
     } else if (node.kind == "closure-param") {
-      if (!node.params.empty()) fact += " pattern=" + node.params;
-      if (!node.returnType.empty()) fact += " type=" + node.returnType;
+      const std::string pattern = nodeFieldFact(node, "pattern", "");
+      const std::string type = nodeFieldFact(node, "type", "");
+      if (!pattern.empty()) fact += " pattern=" + pattern;
+      if (!type.empty()) fact += " type=" + type;
     } else if (node.kind == "path.segment") {
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.visibility.empty()) fact += " index=" + node.visibility;
-      if (!node.params.empty()) fact += " segment=" + node.params;
-      if (!node.returnType.empty()) fact += " path=" + node.returnType;
+      const std::string role = nodeFieldFact(node, "role", "");
+      const std::string index = nodeFieldFact(node, "index", "");
+      const std::string segment = nodeFieldFact(node, "segment", "");
+      const std::string path = nodeFieldFact(node, "path", "");
+      if (!role.empty()) fact += " role=" + role;
+      if (!index.empty()) fact += " index=" + index;
+      if (!segment.empty()) fact += " segment=" + segment;
+      if (!path.empty()) fact += " path=" + path;
     } else if (node.kind == "interface.parent") {
-      if (!node.visibility.empty()) fact += " index=" + node.visibility;
-      if (!node.params.empty()) fact += " parent=" + node.params;
+      const std::string index = nodeFieldFact(node, "index", "");
+      const std::string parent = nodeFieldFact(node, "parent", "");
+      if (!index.empty()) fact += " index=" + index;
+      if (!parent.empty()) fact += " parent=" + parent;
     } else if (node.kind == "arg" || node.kind == "arg.block") {
-      if (!node.visibility.empty()) fact += " index=" + node.visibility;
-      if (!node.generic.empty()) fact += " mode=" + node.generic;
-      if (!node.params.empty()) fact += " expr=" + node.params;
-      if (node.kind == "arg.block" && !node.returnType.empty()) fact += " futureCandidate=" + node.returnType;
+      const std::string index = nodeFieldFact(node, "index", "");
+      const std::string mode = nodeFieldFact(node, "mode", "");
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      const std::string futureCandidate = nodeFieldFact(node, "futureCandidate", "");
+      if (!index.empty()) fact += " index=" + index;
+      if (!mode.empty()) fact += " mode=" + mode;
+      if (!expr.empty()) fact += " expr=" + expr;
+      if (node.kind == "arg.block" && !futureCandidate.empty()) fact += " futureCandidate=" + futureCandidate;
+    } else if (node.kind == "ast.expr-node") {
+      const std::string exprId = nodeFieldFact(node, "exprId", "");
+      const std::string exprKind = nodeFieldFact(node, "exprKind", "");
+      const std::string nodeFact = nodeFieldFact(node, "fact", "");
+      if (!exprId.empty()) fact += " exprId=" + exprId;
+      if (!exprKind.empty()) fact += " exprKind=" + exprKind;
+      if (!nodeFact.empty()) fact += " fact=" + nodeFact;
+    } else if (node.kind == "ast.expr-edge") {
+      const std::string parentExprId = nodeFieldFact(node, "parentExprId", "");
+      const std::string childExprId = nodeFieldFact(node, "childExprId", "");
+      const std::string role = nodeFieldFact(node, "role", "");
+      if (!parentExprId.empty()) fact += " parentExprId=" + parentExprId;
+      if (!childExprId.empty()) fact += " childExprId=" + childExprId;
+      if (!role.empty()) fact += " role=" + role;
+    } else if (node.kind == "ast.function-body-edge") {
+      const std::string parentFunctionBodyId = nodeFieldFact(node, "parentFunctionBodyId", "");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "");
+      const std::string role = nodeFieldFact(node, "role", "");
+      if (!parentFunctionBodyId.empty()) fact += " parentFunctionBodyId=" + parentFunctionBodyId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+      if (!role.empty()) fact += " role=" + role;
+    } else if (node.kind == "ast.block-edge") {
+      const std::string parentBlockId = nodeFieldFact(node, "parentBlockId", "");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "");
+      const std::string role = nodeFieldFact(node, "role", "");
+      if (!parentBlockId.empty()) fact += " parentBlockId=" + parentBlockId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+      if (!role.empty()) fact += " role=" + role;
+    } else if (node.kind == "ast.closure-edge") {
+      const std::string parentClosureId = nodeFieldFact(node, "parentClosureId", "");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "");
+      const std::string role = nodeFieldFact(node, "role", "");
+      if (!parentClosureId.empty()) fact += " parentClosureId=" + parentClosureId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+      if (!role.empty()) fact += " role=" + role;
+    } else if (node.kind == "ast.async-body-edge") {
+      const std::string parentAsyncBodyId = nodeFieldFact(node, "parentAsyncBodyId", "");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "");
+      const std::string role = nodeFieldFact(node, "role", "");
+      if (!parentAsyncBodyId.empty()) fact += " parentAsyncBodyId=" + parentAsyncBodyId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+      if (!role.empty()) fact += " role=" + role;
+    } else if (node.kind == "ast.trust-body-edge") {
+      const std::string parentTrustBodyId = nodeFieldFact(node, "parentTrustBodyId", "");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "");
+      const std::string role = nodeFieldFact(node, "role", "");
+      if (!parentTrustBodyId.empty()) fact += " parentTrustBodyId=" + parentTrustBodyId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+      if (!role.empty()) fact += " role=" + role;
+    } else if (node.kind == "ast.stmt-node") {
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "");
+      const std::string index = nodeFieldFact(node, "index", "");
+      const std::string kind = nodeFieldFact(node, "kind", "");
+      const std::string subject = nodeFieldFact(node, "subject", "");
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+      if (!index.empty()) fact += " index=" + index;
+      if (!kind.empty()) fact += " kind=" + kind;
+      if (!subject.empty()) fact += " subject=" + subject;
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.binary" || node.kind == "expr.compare" || node.kind == "expr.range") {
-      if (!node.generic.empty()) fact += " op=" + node.generic;
-      if (!node.params.empty()) fact += " left=" + node.params;
-      if (!node.returnType.empty()) fact += " right=" + node.returnType;
+      const std::string op = nodeFieldFact(node, "op", "");
+      const std::string left = nodeFieldFact(node, "left", "");
+      const std::string right = nodeFieldFact(node, "right", "");
+      if (!op.empty()) fact += " op=" + op;
+      if (!left.empty()) fact += " left=" + left;
+      if (!right.empty()) fact += " right=" + right;
     } else if (node.kind == "expr.prefix") {
-      if (!node.generic.empty()) fact += " op=" + node.generic;
-      if (!node.params.empty()) fact += " operand=" + node.params;
+      const std::string op = nodeFieldFact(node, "op", "");
+      const std::string operand = nodeFieldFact(node, "operand", "");
+      if (!op.empty()) fact += " op=" + op;
+      if (!operand.empty()) fact += " operand=" + operand;
     } else if (node.kind == "expr.cast") {
-      if (!node.generic.empty()) fact += " targetType=" + node.generic;
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const std::string targetType = nodeFieldFact(node, "targetType", "");
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      if (!targetType.empty()) fact += " targetType=" + targetType;
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.name") {
-      if (!node.params.empty()) fact += " name=" + node.params;
+      const std::string name = nodeFieldFact(node, "name", "");
+      if (!name.empty()) fact += " name=" + name;
     } else if (node.kind == "expr.literal") {
-      if (!node.generic.empty()) fact += " literalKind=" + node.generic;
-      if (!node.params.empty()) fact += " expr=" + node.params;
-      const auto codepoint = node.fields.find("codepoint");
-      if (codepoint != node.fields.end() && !codepoint->second.empty()) fact += " codepoint=" + codepoint->second;
+      const std::string literalKind = nodeFieldFact(node, "literalKind", "");
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      const std::string codepoint = nodeFieldFact(node, "codepoint", "");
+      if (!literalKind.empty()) fact += " literalKind=" + literalKind;
+      if (!expr.empty()) fact += " expr=" + expr;
+      if (!codepoint.empty()) fact += " codepoint=" + codepoint;
     } else if (node.kind == "expr.call") {
-      if (!node.params.empty()) fact += " callee=" + node.params;
+      const std::string callee = nodeFieldFact(node, "callee", "");
+      if (!callee.empty()) fact += " callee=" + callee;
     } else if (node.kind == "expr.type-static-call") {
-      if (!node.generic.empty()) fact += " targetType=" + node.generic;
-      if (!node.params.empty()) fact += " method=" + node.params;
+      const std::string targetType = nodeFieldFact(node, "targetType", "");
+      const std::string method = nodeFieldFact(node, "method", "");
+      if (!targetType.empty()) fact += " targetType=" + targetType;
+      if (!method.empty()) fact += " method=" + method;
     } else if (node.kind == "expr.method-call") {
-      if (!node.generic.empty()) fact += " mode=" + node.generic;
-      if (!node.params.empty()) fact += " receiver=" + node.params;
-      if (!node.returnType.empty()) fact += " method=" + node.returnType;
+      const std::string mode = nodeFieldFact(node, "mode", "");
+      const std::string receiver = nodeFieldFact(node, "receiver", "");
+      const std::string method = nodeFieldFact(node, "method", "");
+      if (!mode.empty()) fact += " mode=" + mode;
+      if (!receiver.empty()) fact += " receiver=" + receiver;
+      if (!method.empty()) fact += " method=" + method;
     } else if (node.kind == "expr.field-access") {
-      if (!node.generic.empty()) fact += " mode=" + node.generic;
-      if (!node.params.empty()) fact += " base=" + node.params;
-      if (!node.returnType.empty()) fact += " field=" + node.returnType;
+      const std::string mode = nodeFieldFact(node, "mode", "");
+      const std::string base = nodeFieldFact(node, "base", "");
+      const std::string field = nodeFieldFact(node, "field", "");
+      if (!mode.empty()) fact += " mode=" + mode;
+      if (!base.empty()) fact += " base=" + base;
+      if (!field.empty()) fact += " field=" + field;
     } else if (node.kind == "expr.index-access") {
-      if (!node.returnType.empty()) fact += " base=" + node.returnType;
-      if (!node.params.empty()) fact += " index=" + node.params;
+      const std::string base = nodeFieldFact(node, "base", "");
+      const std::string index = nodeFieldFact(node, "index", "");
+      if (!base.empty()) fact += " base=" + base;
+      if (!index.empty()) fact += " index=" + index;
     } else if (node.kind == "expr.field-init") {
-      if (!node.returnType.empty()) fact += " field=" + node.returnType;
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const std::string field = nodeFieldFact(node, "field", "");
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      if (!field.empty()) fact += " field=" + field;
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.tuple-element") {
-      if (!node.returnType.empty()) fact += " index=" + node.returnType;
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const std::string index = nodeFieldFact(node, "index", "");
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      if (!index.empty()) fact += " index=" + index;
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.closure") {
-      if (!node.generic.empty()) fact += " capture=" + node.generic;
-      if (!node.visibility.empty()) fact += " form=" + node.visibility;
-      if (!node.params.empty()) fact += " body=" + node.params;
-      if (!node.returnType.empty()) fact += " returnType=" + node.returnType;
-      if (!node.layout.empty() && node.layout != "Auto") fact += " capability=" + node.layout;
+      const std::string capture = nodeFieldFact(node, "capture", "");
+      const std::string form = nodeFieldFact(node, "form", "");
+      const std::string body = nodeFieldFact(node, "body", "");
+      const std::string returnType = nodeFieldFact(node, "returnType", "");
+      const std::string capability = nodeFieldFact(node, "capability", "");
+      const std::string closureId = nodeFieldFact(node, "closureId", "");
+      if (!capture.empty()) fact += " capture=" + capture;
+      if (!form.empty()) fact += " form=" + form;
+      if (!body.empty()) fact += " body=" + body;
+      if (!returnType.empty()) fact += " returnType=" + returnType;
+      if (!capability.empty()) fact += " capability=" + capability;
+      if (!closureId.empty()) fact += " closureId=" + closureId;
     } else if (node.kind == "expr.closure-body-stmt") {
       const auto fieldValue = [&](const std::string &key) -> std::string {
         const auto it = node.fields.find(key);
         return it == node.fields.end() ? "" : it->second;
       };
-      const std::string stmtKind = fieldValue("kind").empty() ? node.generic : fieldValue("kind");
-      const std::string target = fieldValue("target").empty() ? node.visibility : fieldValue("target");
-      const std::string op = fieldValue("op");
-      const std::string name = fieldValue("name");
-      const std::string pattern = fieldValue("pattern");
-      const std::string type = fieldValue("type");
-      const std::string expr = fieldValue("expr").empty() ? node.params : fieldValue("expr");
-      if (!stmtKind.empty()) fact += " kind=" + stmtKind;
-      if (!target.empty()) fact += " target=" + target;
-      if (!op.empty()) fact += " op=" + op;
-      if (!name.empty()) fact += " name=" + name;
-      if (!pattern.empty() && pattern != name) fact += " pattern=" + pattern;
-      if (!type.empty()) fact += " type=" + type;
-      if (!expr.empty()) fact += " expr=" + expr;
-    } else if (node.kind == "expr.async-body-stmt") {
-      const auto fieldValue = [&](const std::string &key) -> std::string {
-        const auto it = node.fields.find(key);
-        return it == node.fields.end() ? "" : it->second;
-      };
-      const std::string stmtKind = fieldValue("kind").empty() ? node.generic : fieldValue("kind");
-      const std::string target = fieldValue("target").empty() ? node.visibility : fieldValue("target");
-      const std::string op = fieldValue("op");
-      const std::string name = fieldValue("name");
-      const std::string pattern = fieldValue("pattern");
-      const std::string type = fieldValue("type");
-      const std::string expr = fieldValue("expr").empty() ? node.params : fieldValue("expr");
-      if (!stmtKind.empty()) fact += " kind=" + stmtKind;
-      if (!target.empty()) fact += " target=" + target;
-      if (!op.empty()) fact += " op=" + op;
-      if (!name.empty()) fact += " name=" + name;
-      if (!pattern.empty() && pattern != name) fact += " pattern=" + pattern;
-      if (!type.empty()) fact += " type=" + type;
-      if (!expr.empty()) fact += " expr=" + expr;
-    } else if (node.kind == "expr.block-body-stmt") {
-      const auto fieldValue = [&](const std::string &key) -> std::string {
-        const auto it = node.fields.find(key);
-        return it == node.fields.end() ? "" : it->second;
-      };
-      const std::string stmtKind = fieldValue("kind").empty() ? node.generic : fieldValue("kind");
-      const std::string target = fieldValue("target").empty() ? node.visibility : fieldValue("target");
-      const std::string op = fieldValue("op");
-      const std::string name = fieldValue("name");
-      const std::string pattern = fieldValue("pattern");
-      const std::string type = fieldValue("type");
-      const std::string expr = fieldValue("expr").empty() ? node.params : fieldValue("expr");
-      if (!stmtKind.empty()) fact += " kind=" + stmtKind;
-      if (!target.empty()) fact += " target=" + target;
-      if (!op.empty()) fact += " op=" + op;
-      if (!name.empty()) fact += " name=" + name;
-      if (!pattern.empty() && pattern != name) fact += " pattern=" + pattern;
-      if (!type.empty()) fact += " type=" + type;
-      if (!expr.empty()) fact += " expr=" + expr;
-    } else if (node.kind == "expr.control-body-stmt") {
-      const auto fieldValue = [&](const std::string &key) -> std::string {
-        const auto it = node.fields.find(key);
-        return it == node.fields.end() ? "" : it->second;
-      };
-      const std::string role = fieldValue("role").empty() ? node.visibility : fieldValue("role");
-      const std::string stmtKind = fieldValue("kind").empty() ? node.generic : fieldValue("kind");
+      const std::string stmtKind = fieldValue("kind");
       const std::string target = fieldValue("target");
       const std::string op = fieldValue("op");
       const std::string name = fieldValue("name");
       const std::string pattern = fieldValue("pattern");
       const std::string type = fieldValue("type");
-      const std::string condition = fieldValue("condition").empty() ? node.scrutinee : fieldValue("condition");
-      const std::string expr = fieldValue("expr").empty() ? node.params : fieldValue("expr");
+      const std::string expr = fieldValue("expr");
+      if (!stmtKind.empty()) fact += " kind=" + stmtKind;
+      if (!target.empty()) fact += " target=" + target;
+      if (!op.empty()) fact += " op=" + op;
+      if (!name.empty()) fact += " name=" + name;
+      if (!pattern.empty() && pattern != name) fact += " pattern=" + pattern;
+      if (!type.empty()) fact += " type=" + type;
+      if (!expr.empty()) fact += " expr=" + expr;
+      const std::string parentClosureId = fieldValue("parentClosureId");
+      const std::string stmtId = fieldValue("stmtId");
+      if (!parentClosureId.empty()) fact += " parentClosureId=" + parentClosureId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+    } else if (node.kind == "expr.async-body-stmt") {
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string stmtKind = fieldValue("kind");
+      const std::string target = fieldValue("target");
+      const std::string op = fieldValue("op");
+      const std::string name = fieldValue("name");
+      const std::string pattern = fieldValue("pattern");
+      const std::string type = fieldValue("type");
+      const std::string expr = fieldValue("expr");
+      if (!stmtKind.empty()) fact += " kind=" + stmtKind;
+      if (!target.empty()) fact += " target=" + target;
+      if (!op.empty()) fact += " op=" + op;
+      if (!name.empty()) fact += " name=" + name;
+      if (!pattern.empty() && pattern != name) fact += " pattern=" + pattern;
+      if (!type.empty()) fact += " type=" + type;
+      if (!expr.empty()) fact += " expr=" + expr;
+      const std::string parentAsyncBodyId = fieldValue("parentAsyncBodyId");
+      const std::string stmtId = fieldValue("stmtId");
+      if (!parentAsyncBodyId.empty()) fact += " parentAsyncBodyId=" + parentAsyncBodyId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+    } else if (node.kind == "expr.function-body-stmt") {
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string stmtKind = fieldValue("kind");
+      const std::string target = fieldValue("target");
+      const std::string op = fieldValue("op");
+      const std::string name = fieldValue("name");
+      const std::string pattern = fieldValue("pattern");
+      const std::string type = fieldValue("type");
+      const std::string condition = fieldValue("condition");
+      const std::string scrutinee = fieldValue("scrutinee");
+      const std::string mode = fieldValue("mode");
+      const std::string item = fieldValue("item");
+      const std::string iterable = fieldValue("iterable");
+      const std::string iterableExpr = fieldValue("iterableExpr");
+      const std::string iterableMode = fieldValue("iterableMode");
+      const std::string expr = fieldValue("expr");
+      if (!stmtKind.empty()) fact += " kind=" + stmtKind;
+      if (!target.empty()) fact += " target=" + target;
+      if (!op.empty()) fact += " op=" + op;
+      if (!name.empty()) fact += " name=" + name;
+      if (!pattern.empty() && pattern != name) fact += " pattern=" + pattern;
+      if (!type.empty()) fact += " type=" + type;
+      if (!condition.empty()) fact += " condition=" + condition;
+      if (!scrutinee.empty()) fact += " scrutinee=" + scrutinee;
+      if (!mode.empty()) fact += " mode=" + mode;
+      if (!item.empty()) fact += " item=" + item;
+      if (!iterable.empty()) fact += " iterable=" + iterable;
+      if (!iterableExpr.empty()) fact += " iterableExpr=" + iterableExpr;
+      if (!iterableMode.empty()) fact += " iterableMode=" + iterableMode;
+      if (!expr.empty()) fact += " expr=" + expr;
+      const std::string parentFunctionBodyId = fieldValue("parentFunctionBodyId");
+      const std::string stmtId = fieldValue("stmtId");
+      if (!parentFunctionBodyId.empty()) fact += " parentFunctionBodyId=" + parentFunctionBodyId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+    } else if (node.kind == "expr.block-body-stmt") {
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string stmtKind = fieldValue("kind");
+      const std::string target = fieldValue("target");
+      const std::string op = fieldValue("op");
+      const std::string name = fieldValue("name");
+      const std::string pattern = fieldValue("pattern");
+      const std::string type = fieldValue("type");
+      const std::string expr = fieldValue("expr");
+      if (!stmtKind.empty()) fact += " kind=" + stmtKind;
+      if (!target.empty()) fact += " target=" + target;
+      if (!op.empty()) fact += " op=" + op;
+      if (!name.empty()) fact += " name=" + name;
+      if (!pattern.empty() && pattern != name) fact += " pattern=" + pattern;
+      if (!type.empty()) fact += " type=" + type;
+      if (!expr.empty()) fact += " expr=" + expr;
+      const std::string parentBlockId = fieldValue("parentBlockId");
+      const std::string stmtId = fieldValue("stmtId");
+      if (!parentBlockId.empty()) fact += " parentBlockId=" + parentBlockId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
+    } else if (node.kind == "expr.control-body-stmt") {
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string role = fieldValue("role");
+      const std::string stmtKind = fieldValue("kind");
+      const std::string target = fieldValue("target");
+      const std::string op = fieldValue("op");
+      const std::string name = fieldValue("name");
+      const std::string pattern = fieldValue("pattern");
+      const std::string type = fieldValue("type");
+      const std::string condition = fieldValue("condition");
+      const std::string expr = fieldValue("expr");
       if (!role.empty()) fact += " role=" + role;
       if (!stmtKind.empty()) fact += " kind=" + stmtKind;
       if (!target.empty()) fact += " target=" + target;
@@ -10437,13 +13012,13 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
         const auto it = node.fields.find(key);
         return it == node.fields.end() ? "" : it->second;
       };
-      const std::string stmtKind = fieldValue("kind").empty() ? node.generic : fieldValue("kind");
-      const std::string target = fieldValue("target").empty() ? node.visibility : fieldValue("target");
+      const std::string stmtKind = fieldValue("kind");
+      const std::string target = fieldValue("target");
       const std::string op = fieldValue("op");
       const std::string name = fieldValue("name");
       const std::string pattern = fieldValue("pattern");
       const std::string type = fieldValue("type");
-      const std::string expr = fieldValue("expr").empty() ? node.params : fieldValue("expr");
+      const std::string expr = fieldValue("expr");
       if (!stmtKind.empty()) fact += " kind=" + stmtKind;
       if (!target.empty()) fact += " target=" + target;
       if (!op.empty()) fact += " op=" + op;
@@ -10451,61 +13026,145 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
       if (!pattern.empty() && pattern != name) fact += " pattern=" + pattern;
       if (!type.empty()) fact += " type=" + type;
       if (!expr.empty()) fact += " expr=" + expr;
+      const std::string parentTrustBodyId = fieldValue("parentTrustBodyId");
+      const std::string stmtId = fieldValue("stmtId");
+      if (!parentTrustBodyId.empty()) fact += " parentTrustBodyId=" + parentTrustBodyId;
+      if (!stmtId.empty()) fact += " stmtId=" + stmtId;
     } else if (node.kind == "expr.struct-literal") {
-      if (!node.generic.empty()) fact += " type=" + node.generic;
+      const std::string typeName = nodeFieldFact(node, "type", "");
+      if (!typeName.empty()) fact += " type=" + typeName;
     } else if (node.kind == "expr.tuple") {
-      if (!node.returnType.empty()) fact += " elements=" + node.returnType;
+      const std::string elements = nodeFieldFact(node, "elements", "");
+      if (!elements.empty()) fact += " elements=" + elements;
+    } else if (node.kind == "expr.unit") {
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      if (!expr.empty()) fact += " expr=" + expr;
+    } else if (node.kind == "expr.paren") {
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      if (!expr.empty()) fact += " expr=" + expr;
+    } else if (node.kind == "expr.block") {
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      const std::string blockId = nodeFieldFact(node, "blockId", "");
+      if (!expr.empty()) fact += " expr=" + expr;
+      if (!blockId.empty()) fact += " blockId=" + blockId;
     } else if (node.kind == "expr.try") {
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const auto it = node.fields.find("expr");
+      const std::string expr = (it != node.fields.end() && !it->second.empty()) ? it->second : "";
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.async-block") {
-      if (!node.generic.empty()) fact += " capture=" + node.generic;
-      if (!node.params.empty()) fact += " body=" + node.params;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string capture = fieldValue("capture");
+      const std::string body = fieldValue("body");
+      const std::string asyncBodyId = fieldValue("asyncBodyId");
+      if (!capture.empty()) fact += " capture=" + capture;
+      if (!body.empty()) fact += " body=" + body;
+      if (!asyncBodyId.empty()) fact += " asyncBodyId=" + asyncBodyId;
+    } else if (node.kind == "expr.function-body") {
+      const auto functionBodyId = node.fields.find("functionBodyId");
+      const auto body = node.fields.find("body");
+      if (body != node.fields.end() && !body->second.empty()) fact += " body=" + body->second;
+      if (functionBodyId != node.fields.end() && !functionBodyId->second.empty()) fact += " functionBodyId=" + functionBodyId->second;
     } else if (node.kind == "expr.await") {
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const auto it = node.fields.find("expr");
+      const std::string expr = (it != node.fields.end() && !it->second.empty()) ? it->second : "";
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.access") {
-      if (!node.generic.empty()) fact += " mode=" + node.generic;
-      if (!node.params.empty()) fact += " operand=" + node.params;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string mode = fieldValue("mode");
+      const std::string operand = fieldValue("operand");
+      if (!mode.empty()) fact += " mode=" + mode;
+      if (!operand.empty()) fact += " operand=" + operand;
     } else if (node.kind == "expr.trust-block") {
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string expr = fieldValue("expr");
+      const std::string trustBodyId = fieldValue("trustBodyId");
+      if (!expr.empty()) fact += " expr=" + expr;
+      if (!trustBodyId.empty()) fact += " trustBodyId=" + trustBodyId;
     } else if (node.kind == "expr.return") {
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const auto it = node.fields.find("expr");
+      const std::string expr = (it != node.fields.end() && !it->second.empty()) ? it->second : "";
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.if" || node.kind == "expr.while") {
-      if (!node.visibility.empty()) fact += " kind=" + node.visibility;
-      if (!node.generic.empty()) fact += " mode=" + node.generic;
-      const std::string condition = node.scrutinee.empty() ? node.params : node.scrutinee;
-      const std::string pattern = node.pattern.empty() ? node.returnType : node.pattern;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string conditionKind = fieldValue("kind");
+      const std::string mode = fieldValue("mode");
+      const std::string condition = fieldValue("condition");
+      const std::string pattern = fieldValue("pattern");
+      if (!conditionKind.empty()) fact += " kind=" + conditionKind;
+      if (!mode.empty() && mode != "read") fact += " mode=" + mode;
       if (!condition.empty()) fact += " condition=" + condition;
       if (!pattern.empty()) fact += " pattern=" + pattern;
     } else if (node.kind == "expr.for") {
-      if (!node.generic.empty()) fact += " mode=" + node.generic;
-      if (!node.returnType.empty()) fact += " item=" + node.returnType;
-      if (!node.params.empty()) fact += " iterable=" + node.params;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string mode = fieldValue("mode");
+      const std::string item = fieldValue("item");
+      const std::string iterable = fieldValue("iterable");
+      const std::string iterableExpr = fieldValue("iterableExpr");
+      const std::string iterableMode = fieldValue("iterableMode");
+      if (!mode.empty()) fact += " mode=" + mode;
+      if (!item.empty()) fact += " item=" + item;
+      if (!iterable.empty()) fact += " iterable=" + iterable;
+      if (!iterableExpr.empty() && iterableExpr != iterable) fact += " iterableExpr=" + iterableExpr;
+      if (!iterableMode.empty() && iterableMode != mode) fact += " iterableMode=" + iterableMode;
     } else if (node.kind == "expr.control-body") {
-      if (!node.visibility.empty()) fact += " control=" + node.visibility;
-      if (!node.generic.empty()) fact += " role=" + node.generic;
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string control = fieldValue("control");
+      const std::string role = fieldValue("role");
+      const std::string expr = fieldValue("expr");
+      if (!control.empty()) fact += " control=" + control;
+      if (!role.empty()) fact += " role=" + role;
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.match") {
-      if (!node.generic.empty()) fact += " mode=" + node.generic;
-      const std::string scrutinee = node.scrutinee.empty() ? node.params : node.scrutinee;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string mode = fieldValue("mode");
+      const std::string scrutinee = fieldValue("scrutinee");
+      if (!mode.empty() && mode != "read") fact += " mode=" + mode;
       if (!scrutinee.empty()) fact += " scrutinee=" + scrutinee;
     } else if (node.kind == "expr.match-arm") {
-      if (!node.visibility.empty()) fact += " index=" + node.visibility;
-      const std::string pattern = node.pattern.empty() ? node.returnType : node.pattern;
-      const std::string guard = node.guard.empty() ? node.generic : node.guard;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string index = fieldValue("index");
+      const std::string pattern = fieldValue("pattern");
+      const std::string guard = fieldValue("guard");
+      const std::string expr = fieldValue("expr");
+      if (!index.empty()) fact += " index=" + index;
       if (!pattern.empty()) fact += " pattern=" + pattern;
       if (!guard.empty()) fact += " guard=" + guard;
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "expr.condition") {
       const auto fieldValue = [&](const std::string &key) -> std::string {
         const auto it = node.fields.find(key);
         return it == node.fields.end() ? "" : it->second;
       };
-      const std::string control = fieldValue("control").empty() ? node.visibility : fieldValue("control");
-      const std::string conditionKind = fieldValue("kind").empty() ? node.generic : fieldValue("kind");
+      const std::string control = fieldValue("control");
+      const std::string conditionKind = fieldValue("kind");
       const std::string mode = fieldValue("mode");
-      const std::string expr = fieldValue("expr").empty() ? node.params : fieldValue("expr");
-      const std::string scrutinee = fieldValue("scrutinee").empty() ? node.scrutinee : fieldValue("scrutinee");
-      const std::string pattern = fieldValue("pattern").empty() ? node.pattern : fieldValue("pattern");
+      const std::string expr = fieldValue("expr");
+      const std::string scrutinee = fieldValue("scrutinee");
+      const std::string pattern = fieldValue("pattern");
       if (!control.empty()) fact += " control=" + control;
       if (!conditionKind.empty()) fact += " kind=" + conditionKind;
       if (!mode.empty()) fact += " mode=" + mode;
@@ -10513,21 +13172,36 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
       if (!scrutinee.empty() && scrutinee != expr) fact += " scrutinee=" + scrutinee;
       if (!pattern.empty()) fact += " pattern=" + pattern;
     } else if (node.kind == "expr.pattern-condition") {
-      if (!node.generic.empty()) fact += " control=" + node.generic;
-      if (!node.visibility.empty()) fact += " mode=" + node.visibility;
-      const std::string scrutinee = node.scrutinee.empty() ? node.params : node.scrutinee;
-      const std::string pattern = node.pattern.empty() ? node.returnType : node.pattern;
+      const auto fieldValue = [&](const std::string &key) -> std::string {
+        const auto it = node.fields.find(key);
+        return it == node.fields.end() ? "" : it->second;
+      };
+      const std::string control = fieldValue("control");
+      const std::string mode = fieldValue("mode");
+      const std::string expr = fieldValue("expr");
+      const std::string scrutinee = fieldValue("scrutinee");
+      const std::string pattern = fieldValue("pattern");
+      if (!control.empty()) fact += " control=" + control;
+      if (!mode.empty()) fact += " mode=" + mode;
+      if (!expr.empty()) fact += " expr=" + expr;
       if (!scrutinee.empty()) fact += " scrutinee=" + scrutinee;
       if (!pattern.empty()) fact += " pattern=" + pattern;
     } else if (node.kind == "expr.assign") {
-      if (!node.generic.empty()) fact += " target=" + node.generic;
-      if (!node.visibility.empty()) fact += " op=" + node.visibility;
-      if (!node.params.empty()) fact += " expr=" + node.params;
+      const std::string target = nodeFieldFact(node, "target", "");
+      const std::string op = nodeFieldFact(node, "op", "");
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      if (!target.empty()) fact += " target=" + target;
+      if (!op.empty()) fact += " op=" + op;
+      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "stmt.order") {
-      if (!node.visibility.empty()) fact += " index=" + node.visibility;
-      if (!node.generic.empty()) fact += " kind=" + node.generic;
-      if (!node.params.empty()) fact += " subject=" + node.params;
-      if (!node.returnType.empty()) fact += " expr=" + node.returnType;
+      const std::string index = nodeFieldFact(node, "index", "");
+      const std::string kind = nodeFieldFact(node, "kind", "");
+      const std::string subject = nodeFieldFact(node, "subject", "");
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      if (!index.empty()) fact += " index=" + index;
+      if (!kind.empty()) fact += " kind=" + kind;
+      if (!subject.empty()) fact += " subject=" + subject;
+      if (!expr.empty()) fact += " expr=" + expr;
     }
     if (startsWith(node.kind, "expr.") && !node.expression.empty()) {
       fact += " exprFact=" + node.expression;
@@ -10540,42 +13214,53 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
          node.kind == "stmt.while" || node.kind == "stmt.while-pattern" ||
          node.kind == "stmt.for" || node.kind == "stmt.match" || node.kind == "stmt.match-arm" ||
          node.kind == "stmt.try" || node.kind == "stmt.expr") &&
-        !node.params.empty()) {
+        (!nodeFieldFact(node, "expr", "").empty() ||
+         !nodeFieldFact(node, "condition", "").empty() ||
+         !nodeFieldFact(node, "iterable", "").empty())) {
+      const std::string expr = nodeFieldFact(node, "expr", "");
+      const std::string condition = nodeFieldFact(node, "condition", expr);
+      const std::string iterable = nodeFieldFact(node, "iterable", expr);
+      const std::string op = nodeFieldFact(node, "op", "");
+      const std::string expected = nodeFieldFact(node, "expected", "");
+      const std::string guard = nodeFieldFact(node, "guard", "");
+      const std::string type = nodeFieldFact(node, "type", "");
+      const std::string mode = nodeFieldFact(node, "mode", "");
+      const std::string pattern = nodeFieldFact(node, "pattern", "");
       if (node.kind == "stmt.if" || node.kind == "stmt.if-pattern" ||
           node.kind == "stmt.while" || node.kind == "stmt.while-pattern" ||
           node.kind == "stmt.match") {
-        fact += " condition=" + node.params;
+        if (!condition.empty()) fact += " condition=" + condition;
       } else if (node.kind == "stmt.for") {
-        fact += " iterable=" + node.params;
+        if (!iterable.empty()) fact += " iterable=" + iterable;
       } else {
-        fact += " expr=" + node.params;
+        if (!expr.empty()) fact += " expr=" + expr;
       }
-      if (node.kind == "stmt.assign" && !node.visibility.empty()) {
-        fact += " op=" + node.visibility;
+      if (node.kind == "stmt.assign" && !op.empty()) {
+        fact += " op=" + op;
       }
       if (node.kind == "stmt.return") {
-        if (!node.returnType.empty()) fact += " expected=" + node.returnType;
-      } else if (node.kind == "stmt.match-arm" && !node.returnType.empty()) {
-        fact += " guard=" + (node.guard.empty() ? node.returnType : node.guard);
-      } else if (!node.returnType.empty() &&
+        if (!expected.empty()) fact += " expected=" + expected;
+      } else if (node.kind == "stmt.match-arm" && !guard.empty()) {
+        fact += " guard=" + guard;
+      } else if (!type.empty() &&
                  node.kind != "stmt.if-pattern" && node.kind != "stmt.while-pattern" &&
                  node.kind != "stmt.for" &&
                  node.kind != "stmt.pattern-val" && node.kind != "stmt.pattern-var" &&
                  node.kind != "stmt.match-arm") {
-        fact += " type=" + node.returnType;
+        fact += " type=" + type;
       }
-      if (node.kind == "stmt.for" && !node.returnType.empty()) {
-        fact += " mode=" + node.returnType;
+      if (node.kind == "stmt.for" && !mode.empty()) {
+        fact += " mode=" + mode;
       }
       if ((node.kind == "stmt.if-pattern" || node.kind == "stmt.while-pattern" ||
            node.kind == "stmt.pattern-val" || node.kind == "stmt.pattern-var" ||
            node.kind == "stmt.match-arm") &&
-          (!node.pattern.empty() || !node.returnType.empty())) {
-        fact += " pattern=" + (node.pattern.empty() ? node.returnType : node.pattern);
+          !pattern.empty()) {
+        fact += " pattern=" + pattern;
       }
       if (!node.expression.empty()) fact += " exprFact=" + node.expression;
-    } else if ((node.kind == "decl.const" || node.kind == "decl.static") && !node.returnType.empty()) {
-      fact += " type=" + node.returnType;
+    } else if ((node.kind == "decl.const" || node.kind == "decl.static") && !nodeFieldFact(node, "type", node.returnType).empty()) {
+      fact += " type=" + nodeFieldFact(node, "type", node.returnType);
     }
     if (!node.pattern.empty()) fact += " patternFact=" + node.pattern;
     if (!node.scrutinee.empty()) fact += " scrutineeFact=" + node.scrutinee;
@@ -10687,6 +13372,11 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string callee = expr.substr(5);
       if (functionReturnTypes.count(callee)) return functionReturnTypes[callee];
     }
+    if (startsWith(expr, "type-static-call:")) {
+      const std::string targetAndMethod = expr.substr(std::string("type-static-call:").size());
+      const std::size_t dot = targetAndMethod.rfind('.');
+      if (dot != std::string::npos && dot > 0) return targetAndMethod.substr(0, dot);
+    }
     if (startsWith(expr, "struct-literal:")) return expr.substr(15);
     if (startsWith(expr, "variant-literal:")) {
       const std::string constructor = expr.substr(16);
@@ -10732,6 +13422,22 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
     }
     if (node.kind == "expr.block-body-stmt") {
       const std::size_t marker = node.name.find(".block-body.");
+      if (marker != std::string::npos) return node.name.substr(0, marker);
+    }
+    if (node.kind == "ast.block-edge") {
+      const std::size_t marker = node.name.find(".blockEdge.");
+      if (marker != std::string::npos) return node.name.substr(0, marker);
+    }
+    if (node.kind == "ast.closure-edge") {
+      const std::size_t marker = node.name.find(".closureEdge.");
+      if (marker != std::string::npos) return node.name.substr(0, marker);
+    }
+    if (node.kind == "ast.async-body-edge") {
+      const std::size_t marker = node.name.find(".asyncBodyEdge.");
+      if (marker != std::string::npos) return node.name.substr(0, marker);
+    }
+    if (node.kind == "ast.trust-body-edge") {
+      const std::size_t marker = node.name.find(".trustBodyEdge.");
       if (marker != std::string::npos) return node.name.substr(0, marker);
     }
     if (node.kind == "expr.control-body-stmt") {
@@ -10861,11 +13567,17 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
     std::string visibility;
   };
 
+  struct MethodCallFact {
+    std::string receiver;
+    std::string method;
+  };
+
   std::map<std::string, std::vector<std::string>> genericParamOrder;
   std::map<std::string, std::map<std::string, std::string>> genericInterfaceConstraints;
   std::map<std::string, std::map<std::string, std::string>> functionParamTypes;
   std::map<std::string, std::map<std::string, std::string>> localValueTypes;
   std::map<std::string, std::vector<ParsedAstNode>> callArgsByFunctionLine;
+  std::map<std::string, MethodCallFact> methodCallByFunctionLine;
   std::map<std::string, std::vector<OverloadCandidate>> overloadCandidates;
   std::map<std::string, std::string> packageSymbolKinds;
   std::map<std::string, std::string> packageSymbolModules;
@@ -10883,6 +13595,43 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
   std::map<std::string, std::string> structLayouts;
   std::map<std::string, std::vector<std::string>> structFieldOrder;
   std::map<std::string, std::map<std::string, std::string>> structFieldTypesByOwner;
+  for (const auto &node : ast) {
+    if (node.kind != "expr.method-call") continue;
+    const std::string functionName = functionNameForNode(node);
+    const std::string receiver = nodeFieldFact(node, "receiver", node.params);
+    const std::string method = nodeFieldFact(node, "method", node.returnType.empty() ? localNameForNode(node) : node.returnType);
+    methodCallByFunctionLine[functionName + ":" + std::to_string(node.lineNo)] = MethodCallFact{receiver, method};
+  }
+  auto knownLocalOrParamType = [&](const std::string &functionName,
+                                   const std::string &name) -> std::optional<std::string> {
+    auto localIt = localValueTypes.find(functionName);
+    if (localIt != localValueTypes.end() && localIt->second.count(name)) return localIt->second[name];
+    auto paramIt = functionParamTypes.find(functionName);
+    if (paramIt != functionParamTypes.end() && paramIt->second.count(name)) return paramIt->second[name];
+    return std::nullopt;
+  };
+  auto inferredLocalExpressionType = [&](const std::string &functionName,
+                                         int lineNo,
+                                         const std::string &expr) -> std::optional<std::string> {
+    if (auto inferred = inferredExpressionType(expr)) return inferred;
+    if (!startsWith(expr, "method-call:")) return std::nullopt;
+    const auto methodIt = methodCallByFunctionLine.find(functionName + ":" + std::to_string(lineNo));
+    if (methodIt == methodCallByFunctionLine.end()) return std::nullopt;
+    const auto &[receiver, method] = methodIt->second;
+    if (method == "clone" || method == "cloneIn") return knownLocalOrParamType(functionName, receiver);
+    return std::nullopt;
+  };
+  auto displayedInferredLocalType = [&](const std::string &functionName,
+                                        int lineNo,
+                                        const std::string &expr) -> std::optional<std::string> {
+    if (startsWith(expr, "type-static-call:")) return inferredExpressionType(expr);
+    if (!startsWith(expr, "method-call:")) return std::nullopt;
+    const auto methodIt = methodCallByFunctionLine.find(functionName + ":" + std::to_string(lineNo));
+    if (methodIt == methodCallByFunctionLine.end()) return std::nullopt;
+    const auto &[receiver, method] = methodIt->second;
+    if (method == "clone" || method == "cloneIn") return knownLocalOrParamType(functionName, receiver);
+    return std::nullopt;
+  };
   for (const auto &node : ast) {
     if (startsWith(node.kind, "decl.")) {
       const std::string declKind = node.kind.substr(5);
@@ -10944,8 +13693,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
         }
       }
     } else if (node.kind == "import.item") {
-      const std::string path = node.generic.empty() ? "unknown" : node.generic;
-      const std::string item = node.params.empty() ? node.name : node.params;
+      const std::string path = nodeFieldFact(node, "path", node.generic.empty() ? "unknown" : node.generic);
+      const std::string item = nodeFieldFact(node, "item", node.params.empty() ? node.name : node.params);
       if (!item.empty()) {
         importedItemPaths[item] = path;
         importedItemTargets[item] = path == "unknown" ? item : path + "." + item;
@@ -10969,71 +13718,71 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       functionParamTypes[owner][paramName] = type;
     } else if (node.kind == "closure-param") {
       const std::string functionName = functionNameForNode(node);
-      const std::string pattern = nodeFieldFact(node, "pattern", node.params.empty() ? localNameForNode(node) : node.params);
-      const std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+      const std::string pattern = nodeFieldFact(node, "pattern", localNameForNode(node));
+      const std::string type = nodeFieldFact(node, "type", "inferred");
       for (const auto &binding : patternBindingNames(pattern)) {
         localValueTypes[functionName][binding] = type;
       }
     } else if (node.kind == "stmt.val" || node.kind == "stmt.var" || node.kind == "stmt.const") {
       const std::string functionName = functionNameForNode(node);
       const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-      std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+      std::string type = nodeFieldFact(node, "type", "inferred");
       if (type == "inferred") {
-        if (auto inferred = inferredExpressionType(nodeFieldFact(node, "expr", node.params))) type = *inferred;
+        if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, nodeFieldFact(node, "expr", "unit"))) type = *inferred;
       }
       localValueTypes[functionName][localName] = type;
     } else if (node.kind == "expr.closure-body-stmt") {
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "");
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string functionName = functionNameForNode(node);
         const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-        std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+        std::string type = nodeFieldFact(node, "type", "inferred");
         if (type == "inferred") {
-          if (auto inferred = inferredExpressionType(nodeFieldFact(node, "expr", node.params))) type = *inferred;
+          if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, nodeFieldFact(node, "expr", "unit"))) type = *inferred;
         }
         localValueTypes[functionName][localName] = type;
       }
     } else if (node.kind == "expr.async-body-stmt") {
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "");
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string functionName = functionNameForNode(node);
         const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-        std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+        std::string type = nodeFieldFact(node, "type", "inferred");
         if (type == "inferred") {
-          if (auto inferred = inferredExpressionType(nodeFieldFact(node, "expr", node.params))) type = *inferred;
+          if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, nodeFieldFact(node, "expr", "unit"))) type = *inferred;
         }
         localValueTypes[functionName][localName] = type;
       }
     } else if (node.kind == "expr.block-body-stmt") {
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "");
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string functionName = functionNameForNode(node);
         const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-        std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+        std::string type = nodeFieldFact(node, "type", "inferred");
         if (type == "inferred") {
-          if (auto inferred = inferredExpressionType(nodeFieldFact(node, "expr", node.params))) type = *inferred;
+          if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, nodeFieldFact(node, "expr", "unit"))) type = *inferred;
         }
         localValueTypes[functionName][localName] = type;
       }
     } else if (node.kind == "expr.control-body-stmt") {
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "");
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string functionName = functionNameForNode(node);
         const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-        std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+        std::string type = nodeFieldFact(node, "type", "inferred");
         if (type == "inferred") {
-          if (auto inferred = inferredExpressionType(nodeFieldFact(node, "expr", node.params))) type = *inferred;
+          if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, nodeFieldFact(node, "expr", "unit"))) type = *inferred;
         }
         localValueTypes[functionName][localName] = type;
       }
     } else if (node.kind == "expr.trust-body-stmt") {
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "");
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string functionName = functionNameForNode(node);
         const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-        std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+        std::string type = nodeFieldFact(node, "type", "inferred");
         if (type == "inferred") {
-          if (auto inferred = inferredExpressionType(nodeFieldFact(node, "expr", node.params))) type = *inferred;
+          if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, nodeFieldFact(node, "expr", "unit"))) type = *inferred;
         }
         localValueTypes[functionName][localName] = type;
       }
@@ -11046,6 +13795,19 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       for (const auto &binding : patternBindingNames(pattern)) {
         localValueTypes[functionName][binding] = "pattern";
       }
+    } else if (node.kind == "stmt.match-arm" || node.kind == "expr.match-arm" ||
+               node.kind == "stmt.if-pattern" || node.kind == "stmt.while-pattern") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string pattern = !node.pattern.empty()
+                                      ? node.pattern
+                                      : (node.returnType.empty() ? localNameForNode(node) : node.returnType);
+      for (const auto &binding : patternBindingNames(pattern)) {
+        localValueTypes[functionName][binding] = "pattern";
+      }
+    } else if (node.kind == "stmt.for") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string localName = nodeFieldFact(node, "item", localNameForNode(node));
+      localValueTypes[functionName][localName] = "iterator-item";
     } else if (node.kind == "arg" || node.kind == "arg.block") {
       callArgsByFunctionLine[functionNameForNode(node) + ":" + std::to_string(node.lineNo)].push_back(node);
     }
@@ -11601,7 +14363,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
     const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
     std::string dropType = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
     if (dropType == "inferred") {
-      if (auto inferred = inferredExpressionType(nodeFieldFact(node, "expr", node.params))) dropType = *inferred;
+      if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, nodeFieldFact(node, "expr", node.params))) dropType = *inferred;
     }
     if (destroyTypes.count(dropType)) plannedDropLocalTypes[functionName][localName] = dropType;
   }
@@ -11739,6 +14501,60 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                              " role=" + role + " mode=" + mode +
                              " operand=" + operand + " attrs=" + attrs +
                              " source=mir.alias-proof");
+  };
+  auto emitPatternBindingLocals = [&](const std::string &functionName,
+                                      const std::string &role,
+                                      const std::string &pattern,
+                                      const std::string &mode,
+                                      const std::string &source,
+                                      const std::string &bindingScope,
+                                      const std::string &span) {
+    const bool mutableBinding = mode == "mut" || role == "pattern-var";
+    const std::string mutableFlag = mutableBinding ? "true" : "false";
+    const std::string scope = bindingScope.empty() ? role : bindingScope;
+    for (const auto &binding : patternBindingNames(pattern)) {
+      summary.hirNodes.insert("hir.local " + functionName + "." + binding +
+                              " mode=" + role +
+                              " expr=pattern:" + pattern +
+                              " source=" + source +
+                              " type=pattern span=" + span);
+      summary.mirNodes.insert("mir.local-slot " + functionName +
+                              " %" + binding +
+                              " mutable=" + mutableFlag +
+                              " type=pattern");
+      summary.mirNodes.insert("mir.pattern-binding " + functionName +
+                              " role=" + role +
+                              " binding=%" + binding +
+                              " pattern=" + pattern +
+                              " mode=" + mode +
+                              " source=" + source);
+      summary.hirNodes.insert("hir.pattern-binding-scope " + functionName +
+                              " role=" + role +
+                              " binding=" + binding +
+                              " pattern=" + pattern +
+                              " mode=" + mode +
+                              " source=" + source +
+                              " scope=" + scope +
+                              " span=" + span);
+      summary.mirNodes.insert("mir.pattern-binding-scope " + functionName +
+                              " role=" + role +
+                              " binding=%" + binding +
+                              " mode=" + mode +
+                              " source=" + source +
+                              " scope=" + scope);
+      summary.llvmNodes.insert("llvm.pattern-binding-preview @" + functionName +
+                               " role=" + role +
+                               " binding=" + binding +
+                               " mode=" + mode +
+                               " source=" + source);
+      summary.llvmNodes.insert("llvm.pattern-binding-scope-preview @" + functionName +
+                               " role=" + role +
+                               " binding=" + binding +
+                               " scope=" + scope +
+                               " source=mir.pattern-binding-scope");
+      emitInitializationState(functionName, binding, "pattern", role + "-binding", span);
+      emitOwnershipState(functionName, binding, "pattern", "available", role + "-binding", span);
+    }
   };
   auto emitEnumPayloadAccessFacts = [&](const std::string &functionName,
                                         const std::string &role,
@@ -11910,6 +14726,14 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
   };
   auto nodeExpressionFact = [](const ParsedAstNode &node, const std::string &fallback) {
     return node.expression.empty() ? fallback : node.expression;
+  };
+  auto functionBodyOwnerName = [&](const ParsedAstNode &node) {
+    const std::vector<std::string> markers{".functionBodyEdge.", ".function-body.", ".fb"};
+    for (const auto &marker : markers) {
+      const std::size_t pos = node.name.find(marker);
+      if (pos != std::string::npos) return node.name.substr(0, pos);
+    }
+    return functionNameForNode(node);
   };
   auto nodePatternFact = [](const ParsedAstNode &node, const std::string &fallback) {
     if (!node.pattern.empty()) return node.pattern;
@@ -12119,7 +14943,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
     }
     if (node.kind == "import.path") {
-      const std::string path = node.params.empty() ? node.name : node.params;
+      const std::string path = nodeFieldFact(node, "path", "unknown");
       summary.hirNodes.insert("hir.import-path " + path + " module=" + module + " span=" + span);
       summary.hirNodes.insert("hir.module-resolution " + module + " import=" + path +
                               " root=" + pathRootName(path) + " source=builtin-or-package span=" + span);
@@ -12128,8 +14952,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                               " source=hir.module-resolution");
       summary.llvmNodes.insert("llvm.import-preview module=" + module + " path=" + path + " runtime=none");
     } else if (node.kind == "import.item") {
-      const std::string path = node.generic.empty() ? "unknown" : node.generic;
-      const std::string item = node.params.empty() ? node.name : node.params;
+      const std::string path = nodeFieldFact(node, "path", "unknown");
+      const std::string item = nodeFieldFact(node, "item", "unknown");
       summary.hirNodes.insert("hir.import-item " + node.name + " path=" + path + " item=" + item + " span=" + span);
       summary.hirNodes.insert("hir.import-binding " + item + " target=" + path + "." + item +
                               " module=" + module + " visibility=module span=" + span);
@@ -12140,18 +14964,106 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.import-binding-preview module=" + module + " item=" + item +
                                " target=" + path + "." + item + " runtime=none");
     } else if (node.kind == "attribute.arg") {
-      const std::string attr = node.visibility.empty() ? "unknown" : node.visibility;
-      const std::string argKind = node.generic.empty() ? "unknown" : node.generic;
-      const std::string name = node.returnType.empty() ? "none" : node.returnType;
-      const std::string value = node.params.empty() ? "none" : node.params;
+      const std::string attr = nodeFieldFact(node, "attr", "unknown");
+      const std::string argKind = nodeFieldFact(node, "kind", "unknown");
+      const std::string name = nodeFieldFact(node, "name", "none");
+      const std::string value = nodeFieldFact(node, "value", "none");
       summary.hirNodes.insert("hir.attribute-arg " + node.name + " attr=" + attr + " kind=" + argKind + " name=" + name + " value=" + value + " span=" + span);
       summary.mirNodes.insert("mir.attribute-arg " + node.name + " attr=" + attr + " kind=" + argKind + " name=" + name + " value=" + value);
       summary.llvmNodes.insert("llvm.attribute-preview " + node.name + " attr=" + attr + " kind=" + argKind + " name=" + name + " value=" + value);
+    } else if (node.kind == "ast.expr-node") {
+      const std::size_t exprMarker = node.name.find(".e");
+      const std::string functionName = exprMarker == std::string::npos ? functionNameForNode(node) : node.name.substr(0, exprMarker);
+      const std::string exprId = nodeFieldFact(node, "exprId", localNameForNode(node));
+      const std::string exprKind = nodeFieldFact(node, "exprKind", "unknown");
+      const std::string fact = nodeFieldFact(node, "fact", "unit");
+      summary.hirNodes.insert("hir.expr-node " + functionName + " id=" + exprId + " kind=" + exprKind + " fact=" + fact + " span=" + span);
+      summary.mirNodes.insert("mir.expr-node " + functionName + " id=" + exprId + " kind=" + exprKind + " fact=" + fact);
+      summary.llvmNodes.insert("llvm.expr-node-preview @" + functionName + " id=" + exprId + " kind=" + exprKind + " fact=" + fact + " source=mir.expr-node");
+    } else if (node.kind == "ast.expr-edge") {
+      const std::size_t exprMarker = node.name.find(".e");
+      const std::string functionName = exprMarker == std::string::npos ? functionNameForNode(node) : node.name.substr(0, exprMarker);
+      const std::string parentExprId = nodeFieldFact(node, "parentExprId", "unknown");
+      const std::string childExprId = nodeFieldFact(node, "childExprId", "unknown");
+      const std::string role = nodeFieldFact(node, "role", "child");
+      summary.hirNodes.insert("hir.expr-edge " + functionName + " parent=" + parentExprId + " child=" + childExprId + " role=" + role + " span=" + span);
+      summary.mirNodes.insert("mir.expr-edge " + functionName + " parent=" + parentExprId + " child=" + childExprId + " role=" + role);
+      summary.llvmNodes.insert("llvm.expr-edge-preview @" + functionName + " parent=" + parentExprId + " child=" + childExprId + " role=" + role + " source=mir.expr-edge");
+    } else if (node.kind == "ast.function-body-edge") {
+      const std::string functionName = functionBodyOwnerName(node);
+      const std::string parentFunctionBodyId = nodeFieldFact(node, "parentFunctionBodyId", "unknown");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "unknown");
+      const std::string role = nodeFieldFact(node, "role", "stmt");
+      summary.hirNodes.insert("hir.function-body-edge " + functionName + " parent=" + parentFunctionBodyId + " child=" + stmtId + " role=" + role + " span=" + span);
+      summary.mirNodes.insert("mir.function-body-edge " + functionName + " parent=" + parentFunctionBodyId + " child=" + stmtId + " role=" + role);
+      summary.llvmNodes.insert("llvm.function-body-edge-preview @" + functionName + " parent=" + parentFunctionBodyId + " child=" + stmtId + " role=" + role + " source=mir.function-body-edge");
+    } else if (node.kind == "ast.block-edge") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string parentBlockId = nodeFieldFact(node, "parentBlockId", "unknown");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "unknown");
+      const std::string role = nodeFieldFact(node, "role", "stmt");
+      summary.hirNodes.insert("hir.block-edge " + functionName + " parent=" + parentBlockId + " child=" + stmtId + " role=" + role + " span=" + span);
+      summary.mirNodes.insert("mir.block-edge " + functionName + " parent=" + parentBlockId + " child=" + stmtId + " role=" + role);
+      summary.llvmNodes.insert("llvm.block-edge-preview @" + functionName + " parent=" + parentBlockId + " child=" + stmtId + " role=" + role + " source=mir.block-edge");
+    } else if (node.kind == "ast.closure-edge") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string parentClosureId = nodeFieldFact(node, "parentClosureId", "unknown");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "unknown");
+      const std::string role = nodeFieldFact(node, "role", "stmt");
+      summary.hirNodes.insert("hir.closure-edge " + functionName + " parent=" + parentClosureId + " child=" + stmtId + " role=" + role + " span=" + span);
+      summary.mirNodes.insert("mir.closure-edge " + functionName + " parent=" + parentClosureId + " child=" + stmtId + " role=" + role);
+      summary.llvmNodes.insert("llvm.closure-edge-preview @" + functionName + " parent=" + parentClosureId + " child=" + stmtId + " role=" + role + " source=mir.closure-edge");
+    } else if (node.kind == "ast.async-body-edge") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string parentAsyncBodyId = nodeFieldFact(node, "parentAsyncBodyId", "unknown");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "unknown");
+      const std::string role = nodeFieldFact(node, "role", "stmt");
+      summary.hirNodes.insert("hir.async-body-edge " + functionName + " parent=" + parentAsyncBodyId + " child=" + stmtId + " role=" + role + " span=" + span);
+      summary.mirNodes.insert("mir.async-body-edge " + functionName + " parent=" + parentAsyncBodyId + " child=" + stmtId + " role=" + role);
+      summary.llvmNodes.insert("llvm.async-body-edge-preview @" + functionName + " parent=" + parentAsyncBodyId + " child=" + stmtId + " role=" + role + " source=mir.async-body-edge");
+    } else if (node.kind == "ast.trust-body-edge") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string parentTrustBodyId = nodeFieldFact(node, "parentTrustBodyId", "unknown");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "unknown");
+      const std::string role = nodeFieldFact(node, "role", "stmt");
+      summary.hirNodes.insert("hir.trust-body-edge " + functionName + " parent=" + parentTrustBodyId + " child=" + stmtId + " role=" + role + " span=" + span);
+      summary.mirNodes.insert("mir.trust-body-edge " + functionName + " parent=" + parentTrustBodyId + " child=" + stmtId + " role=" + role);
+      summary.llvmNodes.insert("llvm.trust-body-edge-preview @" + functionName + " parent=" + parentTrustBodyId + " child=" + stmtId + " role=" + role + " source=mir.trust-body-edge");
+    } else if (node.kind == "ast.stmt-node") {
+      const std::size_t stmtMarker = node.name.find(".stmtNode.");
+      const std::string functionName = stmtMarker == std::string::npos ? functionNameForNode(node) : node.name.substr(0, stmtMarker);
+      const std::string index = nodeFieldFact(node, "index", "0");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "s" + index);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "unknown");
+      const std::string subject = nodeFieldFact(node, "subject", "");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      summary.hirNodes.insert("hir.stmt-node " + functionName + " id=" + stmtId + " index=" + index + " kind=" + stmtKind + " subject=" + (subject.empty() ? "none" : subject) + " expr=" + expr + " span=" + span);
+      summary.mirNodes.insert("mir.stmt-node " + functionName + " id=" + stmtId + " index=" + index + " kind=" + stmtKind + " subject=" + (subject.empty() ? "none" : subject) + " expr=" + expr);
+      summary.llvmNodes.insert("llvm.stmt-node-preview @" + functionName + " id=" + stmtId + " index=" + index + " kind=" + stmtKind + " source=mir.stmt-node");
+      const auto emitAstControlEdge = [&](const std::string &detail) {
+        summary.hirNodes.insert("hir.control-edge " + functionName + " stmt=" + stmtId + " " + detail + " span=" + span + " source=ast.stmt-node");
+        summary.mirNodes.insert("mir.control-edge " + functionName + " stmt=" + stmtId + " " + detail + " source=hir.control-edge");
+        summary.llvmNodes.insert("llvm.control-edge-preview @" + functionName + " stmt=" + stmtId + " " + detail + " source=mir.control-edge");
+      };
+      if (stmtKind == "if" || stmtKind == "if-pattern") {
+        const std::string thenBlock = findCfgBlock(functionName, "if-then", node.lineNo).value_or("if.then");
+        const std::string elseBlock = findCfgBlock(functionName, "if-else", node.lineNo).value_or("fallthrough");
+        emitAstControlEdge("kind=" + stmtKind + " then=" + thenBlock + " else=" + elseBlock + " condition=" + expr);
+      } else if (stmtKind == "while" || stmtKind == "while-pattern") {
+        const std::string bodyBlock = findCfgBlock(functionName, "while-body", node.lineNo).value_or("while.body");
+        emitAstControlEdge("kind=" + stmtKind + " body=" + bodyBlock + " exit=while.exit condition=" + expr);
+      } else if (stmtKind == "for") {
+        const std::string bodyBlock = findCfgBlock(functionName, "for-body", node.lineNo).value_or("for.body");
+        emitAstControlEdge("kind=for body=" + bodyBlock + " exit=for.exit iterable=" + expr);
+      } else if (stmtKind == "match") {
+        const std::string matchBlock = findCfgBlock(functionName, "match", node.lineNo).value_or("match.dispatch");
+        emitAstControlEdge("kind=match dispatch=" + matchBlock + " scrutinee=" + expr);
+      }
     } else if (node.kind == "arg" || node.kind == "arg.block") {
       const std::string functionName = functionNameForNode(node);
-      const std::string index = node.visibility.empty() ? "0" : node.visibility;
-      const std::string mode = node.generic.empty() ? "read" : node.generic;
-      const std::string expr = node.params.empty() ? "unit" : node.params;
+      const std::string index = nodeFieldFact(node, "index", "0");
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
       summary.hirNodes.insert("hir.arg " + node.name + " index=" + index + " mode=" + mode + " expr=" + expr + " owner=" + functionName + " span=" + span);
       emitMirExpressionFacts(functionName, expr, span);
       summary.mirNodes.insert("mir.arg " + functionName + " index=" + index + " mode=" + mode + " operand=" + expr);
@@ -12167,7 +15079,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
       summary.llvmNodes.insert("llvm.arg-preview @" + functionName + " index=" + index + " mode=" + mode + " operand=" + expr);
       if (node.kind == "arg.block") {
-        const std::string futureCandidate = node.returnType.empty() ? "false" : node.returnType;
+        const std::string futureCandidate = nodeFieldFact(node, "futureCandidate", "false");
         summary.hirNodes.insert("hir.block-arg " + functionName + " index=" + index + " mode=" + mode + " futureCandidate=" + futureCandidate + " span=" + span);
         summary.mirNodes.insert("mir.block-arg " + functionName + " index=" + index + " mode=" + mode + " futureCandidate=" + futureCandidate);
         if (futureCandidate == "true") {
@@ -12177,10 +15089,10 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
         summary.llvmNodes.insert("llvm.block-arg-preview @" + functionName + " index=" + index + " mode=" + mode + " futureCandidate=" + futureCandidate);
       }
     } else if (node.kind == "path.segment") {
-      const std::string role = nodeFieldFact(node, "role", node.generic.empty() ? "unknown" : node.generic);
-      const std::string index = nodeFieldFact(node, "index", node.visibility.empty() ? "0" : node.visibility);
-      const std::string segment = nodeFieldFact(node, "segment", node.params.empty() ? "unknown" : node.params);
-      const std::string path = nodeFieldFact(node, "path", node.returnType.empty() ? "unknown" : node.returnType);
+      const std::string role = nodeFieldFact(node, "role", "unknown");
+      const std::string index = nodeFieldFact(node, "index", "0");
+      const std::string segment = nodeFieldFact(node, "segment", "unknown");
+      const std::string path = nodeFieldFact(node, "path", "unknown");
       summary.hirNodes.insert("hir.path-segment " + node.name + " role=" + role + " index=" + index + " segment=" + segment + " path=" + path + " span=" + span);
       summary.mirNodes.insert("mir.path-segment " + node.name + " role=" + role + " index=" + index + " segment=" + segment + " path=" + path);
       summary.llvmNodes.insert("llvm.path-segment-preview " + node.name + " role=" + role + " index=" + index + " segment=" + segment + " path=" + path);
@@ -12201,8 +15113,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
         emitVisibilityCheckFacts(functionName, "path:" + role, segment, node.file, span);
       }
     } else if (node.kind == "interface.parent") {
-      const std::string index = nodeFieldFact(node, "index", node.visibility.empty() ? "0" : node.visibility);
-      const std::string parent = nodeFieldFact(node, "parent", node.params.empty() ? "unknown" : node.params);
+      const std::string index = nodeFieldFact(node, "index", "0");
+      const std::string parent = nodeFieldFact(node, "parent", "unknown");
       summary.hirNodes.insert("hir.interface-parent " + node.name + " index=" + index + " parent=" + parent + " span=" + span);
       summary.mirNodes.insert("mir.interface-parent " + node.name + " index=" + index + " parent=" + parent);
       summary.llvmNodes.insert("llvm.interface-parent-preview " + node.name + " index=" + index + " parent=" + parent);
@@ -12268,7 +15180,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.mirNodes.insert("mir.field " + node.name + " type=" + type + " visibility=" + visibility);
       summary.llvmNodes.insert("llvm.field-preview " + node.name + " type=" + type + " visibility=" + visibility);
     } else if (node.kind == "decl.variant") {
-      const std::string payload = node.params.empty() ? "unit" : node.params;
+      const std::string payload = nodeFieldFact(node, "payload", node.params.empty() ? "unit" : node.params);
       summary.hirNodes.insert("hir.enum-variant " + node.name + " payload=" + payload + " span=" + span);
       summary.mirNodes.insert("mir.enum-variant " + node.name + " payload=" + payload);
       summary.llvmNodes.insert("llvm.variant-preview " + node.name + " payload=" + payload);
@@ -12331,21 +15243,23 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
     } else if (node.kind == "expr.field-init") {
       const std::string functionName = functionNameForNode(node);
-      const std::string fieldName = node.returnType.empty() ? localNameForNode(node) : node.returnType;
-      summary.hirNodes.insert("hir.field-init " + node.name + " field=" + fieldName + " expr=" + node.params + " span=" + span);
-      emitMirExpressionFacts(functionName, node.params, span);
-      summary.mirNodes.insert("mir.aggregate-field-init " + functionName + " field=" + fieldName + " value=" + node.params);
+      const std::string fieldName = nodeFieldFact(node, "field", localNameForNode(node));
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      summary.hirNodes.insert("hir.field-init " + node.name + " field=" + fieldName + " expr=" + expr + " span=" + span);
+      emitMirExpressionFacts(functionName, expr, span);
+      summary.mirNodes.insert("mir.aggregate-field-init " + functionName + " field=" + fieldName + " value=" + expr);
       emitInitializationState(functionName,
                               node.name,
                               "field",
                               "aggregate-field-init",
                               span);
-      summary.llvmNodes.insert("llvm.aggregate-field-preview @" + functionName + " field=" + fieldName + " value=" + node.params);
+      summary.llvmNodes.insert("llvm.aggregate-field-preview @" + functionName + " field=" + fieldName + " value=" + expr);
     } else if (node.kind == "expr.struct-literal") {
       const std::string functionName = functionNameForNode(node);
-      const std::string typeName = node.generic.empty()
-                                       ? (node.returnType.empty() ? "unknown" : node.returnType)
-                                       : node.generic;
+      const std::string typeName = nodeFieldFact(
+          node,
+          "type",
+          "unknown");
       const std::string expr = nodeExpressionFact(node, "struct-literal:" + typeName);
       summary.hirNodes.insert("hir.struct-literal " + functionName + " type=" + typeName + " span=" + span);
       emitMirExpressionFacts(functionName, expr, span);
@@ -12353,40 +15267,42 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.struct-literal-detail-preview @" + functionName + " type=" + typeName);
     } else if (node.kind == "expr.index-access") {
       const std::string functionName = functionNameForNode(node);
-      const std::string base = node.returnType.empty() ? "unknown" : node.returnType;
-      summary.hirNodes.insert("hir.index-access " + functionName + " base=" + base + " index=" + node.params + " span=" + span);
+      const std::string base = nodeFieldFact(node, "base", "unknown");
+      const std::string index = nodeFieldFact(node, "index", "unit");
+      summary.hirNodes.insert("hir.index-access " + functionName + " base=" + base + " index=" + index + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, base.empty() ? "" : "index:" + base), span);
-      emitMirExpressionFacts(functionName, node.params, span);
-      summary.mirNodes.insert("mir.index-access " + functionName + " base=" + base + " index=" + node.params);
-      summary.llvmNodes.insert("llvm.index-preview @" + functionName + " base=" + base + " index=" + node.params);
+      emitMirExpressionFacts(functionName, index, span);
+      summary.mirNodes.insert("mir.index-access " + functionName + " base=" + base + " index=" + index);
+      summary.llvmNodes.insert("llvm.index-preview @" + functionName + " base=" + base + " index=" + index);
     } else if (node.kind == "expr.tuple") {
       const std::string functionName = functionNameForNode(node);
-      const std::string elements = node.returnType.empty() ? "0" : node.returnType;
+      const std::string elements = nodeFieldFact(node, "elements", "0");
       summary.hirNodes.insert("hir.tuple-expr " + functionName + " elements=" + elements + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "tuple"), span);
       summary.mirNodes.insert("mir.tuple-expr " + functionName + " elements=" + elements);
       summary.llvmNodes.insert("llvm.tuple-detail-preview @" + functionName + " elements=" + elements);
     } else if (node.kind == "expr.tuple-element") {
       const std::string functionName = functionNameForNode(node);
-      const std::string index = node.returnType.empty() ? localNameForNode(node) : node.returnType;
-      summary.hirNodes.insert("hir.tuple-element " + node.name + " index=" + index + " expr=" + node.params + " span=" + span);
-      emitMirExpressionFacts(functionName, node.params, span);
-      summary.mirNodes.insert("mir.aggregate-element-init " + functionName + " index=" + index + " value=" + node.params);
-      summary.llvmNodes.insert("llvm.aggregate-element-preview @" + functionName + " index=" + index + " value=" + node.params);
+      const std::string index = nodeFieldFact(node, "index", localNameForNode(node));
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      summary.hirNodes.insert("hir.tuple-element " + node.name + " index=" + index + " expr=" + expr + " span=" + span);
+      emitMirExpressionFacts(functionName, expr, span);
+      summary.mirNodes.insert("mir.aggregate-element-init " + functionName + " index=" + index + " value=" + expr);
+      summary.llvmNodes.insert("llvm.aggregate-element-preview @" + functionName + " index=" + index + " value=" + expr);
     } else if (node.kind == "expr.field-access") {
       const std::string functionName = functionNameForNode(node);
-      const std::string field = nodeFieldFact(node, "field", node.returnType.empty() ? localNameForNode(node) : node.returnType);
-      const std::string mode = nodeFieldFact(node, "mode", node.generic.empty() ? "read" : node.generic);
-      const std::string base = nodeFieldFact(node, "base", node.params);
+      const std::string field = nodeFieldFact(node, "field", localNameForNode(node));
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string base = nodeFieldFact(node, "base", "unknown");
       summary.hirNodes.insert("hir.field-access " + node.name + " base=" + base + " field=" + field + " mode=" + mode + " span=" + span);
       emitMirExpressionFacts(functionName, node.expression, span);
       summary.mirNodes.insert("mir.field-access " + functionName + " base=" + base + " field=" + field + " mode=" + mode);
       summary.llvmNodes.insert("llvm.field-access-preview @" + functionName + " base=" + base + " field=" + field + " mode=" + mode);
     } else if (node.kind == "expr.method-call") {
       const std::string functionName = functionNameForNode(node);
-      const std::string method = nodeFieldFact(node, "method", node.returnType.empty() ? localNameForNode(node) : node.returnType);
-      const std::string mode = nodeFieldFact(node, "mode", node.generic.empty() ? "read" : node.generic);
-      const std::string receiver = nodeFieldFact(node, "receiver", node.params);
+      const std::string method = nodeFieldFact(node, "method", localNameForNode(node));
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string receiver = nodeFieldFact(node, "receiver", "unknown");
       summary.hirNodes.insert("hir.method-call " + node.name + " receiver=" + receiver + " method=" + method + " mode=" + mode + " span=" + span);
       emitResolutionFacts(functionName, "method-receiver", receiver, node.file, span);
       emitMirExpressionFacts(functionName, node.expression, span);
@@ -12455,7 +15371,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.method-call-preview @" + functionName + " receiver=" + receiver + " method=" + method + " mode=" + mode);
     } else if (node.kind == "expr.call") {
       const std::string functionName = functionNameForNode(node);
-      const std::string callee = nodeFieldFact(node, "callee", node.params.empty() ? localNameForNode(node) : node.params);
+      const std::string callee = nodeFieldFact(node, "callee", localNameForNode(node));
       summary.hirNodes.insert("hir.call " + node.name + " callee=" + callee + " span=" + span);
       emitResolutionFacts(functionName, "callee", callee, node.file, span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "call:" + callee), span);
@@ -12502,8 +15418,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.call-detail-preview @" + functionName + " callee=@" + callee);
     } else if (node.kind == "expr.type-static-call") {
       const std::string functionName = functionNameForNode(node);
-      const std::string method = nodeFieldFact(node, "method", node.params.empty() ? localNameForNode(node) : node.params);
-      const std::string targetType = nodeFieldFact(node, "targetType", node.generic.empty() ? "unknown" : node.generic);
+      const std::string method = nodeFieldFact(node, "method", localNameForNode(node));
+      const std::string targetType = nodeFieldFact(node, "targetType", "unknown");
       summary.hirNodes.insert("hir.type-static-call " + node.name + " target=" + targetType + " method=" + method + " span=" + span);
       emitResolutionFacts(functionName, "static-target", targetType, node.file, span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "type-static-call:" + targetType + "." + method), span);
@@ -12514,9 +15430,9 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.type-static-call-preview @" + functionName + " target=" + targetType + " method=" + method);
     } else if (node.kind == "expr.variant-literal") {
       const std::string functionName = functionNameForNode(node);
-      const std::string enumName = nodeFieldFact(node, "enum", node.generic.empty() ? "unknown" : node.generic);
-      const std::string variantName = nodeFieldFact(node, "variant", node.params.empty() ? "unknown" : node.params);
-      const std::string constructor = nodeFieldFact(node, "constructor", node.returnType.empty() ? enumName + "." + variantName : node.returnType);
+      const std::string enumName = nodeFieldFact(node, "enum", "unknown");
+      const std::string variantName = nodeFieldFact(node, "variant", "unknown");
+      const std::string constructor = nodeFieldFact(node, "constructor", enumName + "." + variantName);
       summary.hirNodes.insert("hir.variant-literal " + functionName +
                               " enum=" + enumName +
                               " variant=" + variantName +
@@ -12537,9 +15453,9 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                                " constructor=" + constructor);
     } else if (node.kind == "expr.variant-value") {
       const std::string functionName = functionNameForNode(node);
-      const std::string enumName = nodeFieldFact(node, "enum", node.generic.empty() ? "unknown" : node.generic);
-      const std::string variantName = nodeFieldFact(node, "variant", node.params.empty() ? "unknown" : node.params);
-      const std::string constructor = nodeFieldFact(node, "constructor", node.returnType.empty() ? enumName + "." + variantName : node.returnType);
+      const std::string enumName = nodeFieldFact(node, "enum", "unknown");
+      const std::string variantName = nodeFieldFact(node, "variant", "unknown");
+      const std::string constructor = nodeFieldFact(node, "constructor", enumName + "." + variantName);
       summary.hirNodes.insert("hir.variant-value " + functionName +
                               " enum=" + enumName +
                               " variant=" + variantName +
@@ -12561,9 +15477,9 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
     } else if (node.kind == "expr.binary" || node.kind == "expr.compare" || node.kind == "expr.range") {
       const std::string functionName = functionNameForNode(node);
       const std::string exprKind = node.kind.substr(5);
-      const std::string op = nodeFieldFact(node, "op", node.generic.empty() ? "unknown" : node.generic);
-      const std::string left = nodeFieldFact(node, "left", node.params);
-      const std::string right = nodeFieldFact(node, "right", node.returnType);
+      const std::string op = nodeFieldFact(node, "op", "unknown");
+      const std::string left = nodeFieldFact(node, "left", "unit");
+      const std::string right = nodeFieldFact(node, "right", "unit");
       summary.hirNodes.insert("hir." + exprKind + " " + functionName + " op=" + op + " left=" + left + " right=" + right + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, exprKind == "compare" ? "compare:" + op : (exprKind == "range" ? (op == "..=" ? "range:closed" : "range:half-open") : "binary:" + op)), span);
       emitMirExpressionFacts(functionName, left, span);
@@ -12572,8 +15488,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm." + exprKind + "-detail-preview @" + functionName + " op=" + op + " left=" + left + " right=" + right);
     } else if (node.kind == "expr.prefix") {
       const std::string functionName = functionNameForNode(node);
-      const std::string op = nodeFieldFact(node, "op", node.generic.empty() ? "unknown" : node.generic);
-      const std::string operand = nodeFieldFact(node, "operand", node.params);
+      const std::string op = nodeFieldFact(node, "op", "unknown");
+      const std::string operand = nodeFieldFact(node, "operand", "unit");
       summary.hirNodes.insert("hir.prefix " + functionName + " op=" + op + " operand=" + operand + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "prefix:" + op), span);
       emitMirExpressionFacts(functionName, operand, span);
@@ -12581,8 +15497,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.prefix-detail-preview @" + functionName + " op=" + op + " operand=" + operand);
     } else if (node.kind == "expr.cast") {
       const std::string functionName = functionNameForNode(node);
-      const std::string targetType = nodeFieldFact(node, "targetType", node.generic.empty() ? "unknown" : node.generic);
-      const std::string expr = nodeFieldFact(node, "expr", node.params);
+      const std::string targetType = nodeFieldFact(node, "targetType", "unknown");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
       summary.hirNodes.insert("hir.cast " + functionName + " expr=" + expr + " target=" + targetType + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "cast:" + targetType), span);
       emitMirExpressionFacts(functionName, expr, span);
@@ -12590,7 +15506,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.cast-detail-preview @" + functionName + " expr=" + expr + " target=" + targetType);
     } else if (node.kind == "expr.name") {
       const std::string functionName = functionNameForNode(node);
-      const std::string name = node.params.empty() ? localNameForNode(node) : node.params;
+      const std::string name = nodeFieldFact(node, "name", localNameForNode(node));
       summary.hirNodes.insert("hir.name " + functionName + " name=" + name + " span=" + span);
       emitResolutionFacts(functionName, "value", name, node.file, span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "name:" + name), span);
@@ -12598,11 +15514,12 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.name-detail-preview @" + functionName + " name=" + name);
     } else if (node.kind == "expr.literal") {
       const std::string functionName = functionNameForNode(node);
-      const std::string literalKind = node.generic.empty() ? "unknown" : node.generic;
-      summary.hirNodes.insert("hir.literal " + functionName + " kind=" + literalKind + " expr=" + node.params + " span=" + span);
-      emitMirExpressionFacts(functionName, nodeExpressionFact(node, node.params), span);
-      summary.mirNodes.insert("mir.literal " + functionName + " kind=" + literalKind + " expr=" + node.params);
-      summary.llvmNodes.insert("llvm.literal-detail-preview @" + functionName + " kind=" + literalKind + " expr=" + node.params);
+      const std::string literalKind = nodeFieldFact(node, "literalKind", "unknown");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      summary.hirNodes.insert("hir.literal " + functionName + " kind=" + literalKind + " expr=" + expr + " span=" + span);
+      emitMirExpressionFacts(functionName, nodeExpressionFact(node, expr), span);
+      summary.mirNodes.insert("mir.literal " + functionName + " kind=" + literalKind + " expr=" + expr);
+      summary.llvmNodes.insert("llvm.literal-detail-preview @" + functionName + " kind=" + literalKind + " expr=" + expr);
     } else if (node.kind == "expr.unit") {
       const std::string functionName = functionNameForNode(node);
       summary.hirNodes.insert("hir.unit " + functionName + " span=" + span);
@@ -12611,34 +15528,102 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.unit-detail-preview @" + functionName);
     } else if (node.kind == "expr.paren") {
       const std::string functionName = functionNameForNode(node);
-      const std::string expr = node.params.empty() ? "unit" : node.params;
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
       summary.hirNodes.insert("hir.paren-expr " + functionName + " expr=" + expr + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, expr), span);
       summary.mirNodes.insert("mir.paren-expr " + functionName + " expr=" + expr);
       summary.llvmNodes.insert("llvm.paren-expr-preview @" + functionName + " expr=" + expr);
     } else if (node.kind == "expr.block") {
       const std::string functionName = functionNameForNode(node);
+      const std::string expr = nodeFieldFact(node, "expr", "block");
       summary.hirNodes.insert("hir.block-expr " + functionName + " span=" + span);
-      emitMirExpressionFacts(functionName, nodeExpressionFact(node, "block"), span);
+      emitMirExpressionFacts(functionName, nodeExpressionFact(node, expr), span);
       summary.mirNodes.insert("mir.block-expr " + functionName + " span=" + span);
       summary.llvmNodes.insert("llvm.block-expr-detail-preview @" + functionName);
-    } else if (node.kind == "expr.block-body-stmt") {
-      const std::string functionName = functionNameForNode(node);
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic.empty() ? "expr" : node.generic);
-      const std::string expr = nodeFieldFact(node, "expr", node.params.empty() ? "unit" : node.params);
-      const std::string target = nodeFieldFact(node, "target", node.visibility);
+    } else if (node.kind == "expr.function-body") {
+      const std::string functionName = functionBodyOwnerName(node);
+      const std::string functionBodyId = nodeFieldFact(node, "functionBodyId", "");
+      const std::string detail = functionBodyId.empty() ? "" : " bodyId=" + functionBodyId;
+      summary.hirNodes.insert("hir.function-body " + functionName + detail + " span=" + span);
+      summary.mirNodes.insert("mir.function-body " + functionName + detail);
+      summary.llvmNodes.insert("llvm.function-body-preview @" + functionName + detail);
+    } else if (node.kind == "expr.function-body-stmt") {
+      const std::string functionName = functionBodyOwnerName(node);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "expr");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
       const std::string name = nodeFieldFact(node, "name", "");
       const std::string pattern = nodeFieldFact(node, "pattern", name);
-      std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "" : node.returnType);
+      const std::string condition = nodeFieldFact(node, "condition", "");
+      const std::string scrutinee = nodeFieldFact(node, "scrutinee", "");
+      const std::string mode = nodeFieldFact(node, "mode", "");
+      const std::string item = nodeFieldFact(node, "item", "");
+      const std::string iterable = nodeFieldFact(node, "iterable", "");
+      const std::string iterableExpr = nodeFieldFact(node, "iterableExpr", "");
+      const std::string iterableMode = nodeFieldFact(node, "iterableMode", "");
+      std::string type = nodeFieldFact(node, "type", "");
       std::string detail = "kind=" + stmtKind;
       if (!target.empty()) detail += " target=" + target;
       if (!assignOp.empty()) detail += " op=" + assignOp;
       if (!name.empty()) detail += " name=" + name;
       if (!pattern.empty() && pattern != name) detail += " pattern=" + pattern;
       if (type.empty()) type = "inferred";
+      if ((stmtKind == "val" || stmtKind == "var" || stmtKind == "const") && type == "inferred") {
+        if (auto inferred = displayedInferredLocalType(functionName, node.lineNo, expr)) type = *inferred;
+      }
+      if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") detail += " type=" + type;
+      if (!condition.empty()) detail += " condition=" + condition;
+      if (!scrutinee.empty()) detail += " scrutinee=" + scrutinee;
+      if (!mode.empty()) detail += " mode=" + mode;
+      if (!item.empty()) detail += " item=" + item;
+      if (!iterable.empty()) detail += " iterable=" + iterable;
+      if (!iterableExpr.empty()) detail += " iterableExpr=" + iterableExpr;
+      if (!iterableMode.empty()) detail += " iterableMode=" + iterableMode;
+      if (!expr.empty()) detail += " expr=" + expr;
+      summary.hirNodes.insert("hir.function-body-stmt " + functionName + " " + detail + " span=" + span);
+      if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
+        const std::string localName = name.empty() ? pattern : name;
+        const bool mutableLocal = stmtKind == "var";
+        summary.hirNodes.insert("hir.local " + functionName + "." + localName +
+                                " mode=function-body-" + stmtKind +
+                                " expr=" + expr +
+                                " type=" + type + " span=" + span);
+        summary.mirNodes.insert("mir.local-slot " + functionName +
+                                " %" + localName +
+                                " mutable=" + std::string(mutableLocal ? "true" : "false") +
+                                " type=" + type);
+        emitInitializationState(functionName, localName, type, "function-body-" + stmtKind, span);
+        emitOwnershipState(functionName, localName, type, "available", "function-body-" + stmtKind, span);
+      }
+      if (!condition.empty()) emitMirExpressionFacts(functionName, nodeExpressionFact(node, condition), span);
+      if (expr != "unit") emitMirExpressionFacts(functionName, nodeExpressionFact(node, expr), span);
+      summary.mirNodes.insert("mir.function-body-stmt " + functionName + " " + detail);
+      summary.llvmNodes.insert("llvm.function-body-stmt-preview @" + functionName + " " + detail);
+    } else if (node.kind == "expr.block-body-stmt") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "expr");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      const std::string target = nodeFieldFact(node, "target", "");
+      const std::string assignOp = nodeFieldFact(node, "op", "");
+      const std::string name = nodeFieldFact(node, "name", "");
+      const std::string pattern = nodeFieldFact(node, "pattern", name);
+      const std::string parentBlockId = nodeFieldFact(node, "parentBlockId", "");
+      const std::string stmtId = nodeFieldFact(node, "stmtId", "");
+      std::string type = nodeFieldFact(node, "type", "");
+      std::string detail = "kind=" + stmtKind;
+      if (!target.empty()) detail += " target=" + target;
+      if (!assignOp.empty()) detail += " op=" + assignOp;
+      if (!name.empty()) detail += " name=" + name;
+      if (!pattern.empty() && pattern != name) detail += " pattern=" + pattern;
+      if (type.empty()) type = "inferred";
+      if ((stmtKind == "val" || stmtKind == "var" || stmtKind == "const") && type == "inferred") {
+        if (auto inferred = displayedInferredLocalType(functionName, node.lineNo, expr)) type = *inferred;
+      }
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") detail += " type=" + type;
       if (!expr.empty()) detail += " expr=" + expr;
+      if (!parentBlockId.empty()) detail += " parentBlockId=" + parentBlockId;
+      if (!stmtId.empty()) detail += " stmtId=" + stmtId;
       summary.hirNodes.insert("hir.block-body-stmt " + functionName + " " + detail + " span=" + span);
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string localName = name.empty() ? pattern : name;
@@ -12659,21 +15644,24 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.block-body-preview @" + functionName + " " + detail);
     } else if (node.kind == "expr.control-body-stmt") {
       const std::string functionName = functionNameForNode(node);
-      const std::string role = nodeFieldFact(node, "role", node.visibility.empty() ? "body" : node.visibility);
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic.empty() ? "expr" : node.generic);
-      const std::string expr = nodeFieldFact(node, "expr", node.params.empty() ? "unit" : node.params);
-      const std::string condition = nodeFieldFact(node, "condition", node.scrutinee);
+      const std::string role = nodeFieldFact(node, "role", "body");
+      const std::string stmtKind = nodeFieldFact(node, "kind", "expr");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      const std::string condition = nodeFieldFact(node, "condition", "");
       const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
       const std::string name = nodeFieldFact(node, "name", "");
       const std::string pattern = nodeFieldFact(node, "pattern", name);
-      std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "" : node.returnType);
+      std::string type = nodeFieldFact(node, "type", "");
       std::string detail = "role=" + role + " kind=" + stmtKind;
       if (!target.empty()) detail += " target=" + target;
       if (!assignOp.empty()) detail += " op=" + assignOp;
       if (!name.empty()) detail += " name=" + name;
       if (!pattern.empty() && pattern != name) detail += " pattern=" + pattern;
       if (type.empty()) type = "inferred";
+      if ((stmtKind == "val" || stmtKind == "var" || stmtKind == "const") && type == "inferred") {
+        if (auto inferred = displayedInferredLocalType(functionName, node.lineNo, expr)) type = *inferred;
+      }
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") detail += " type=" + type;
       if (!condition.empty()) detail += " condition=" + condition;
       if (!expr.empty()) detail += " expr=" + expr;
@@ -12699,14 +15687,15 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.control-body-preview @" + functionName + " " + detail);
     } else if (node.kind == "expr.try") {
       const std::string functionName = functionNameForNode(node);
-      summary.hirNodes.insert("hir.try-expr " + functionName + " expr=" + node.params + " span=" + span);
-      emitMirExpressionFacts(functionName, nodeExpressionFact(node, node.params.empty() ? "" : "try:" + node.params), span);
-      emitMirExpressionFacts(functionName, node.params, span);
-      summary.mirNodes.insert("mir.try-expr " + functionName + " expr=" + node.params);
-      summary.llvmNodes.insert("llvm.try-detail-preview @" + functionName + " expr=" + node.params);
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      summary.hirNodes.insert("hir.try-expr " + functionName + " expr=" + expr + " span=" + span);
+      emitMirExpressionFacts(functionName, nodeExpressionFact(node, expr.empty() ? "" : "try:" + expr), span);
+      emitMirExpressionFacts(functionName, expr, span);
+      summary.mirNodes.insert("mir.try-expr " + functionName + " expr=" + expr);
+      summary.llvmNodes.insert("llvm.try-detail-preview @" + functionName + " expr=" + expr);
     } else if (node.kind == "expr.return") {
       const std::string functionName = functionNameForNode(node);
-      const std::string value = node.params.empty() ? "unit" : node.params;
+      const std::string value = nodeFieldFact(node, "expr", "unit");
       summary.hirNodes.insert("hir.return-expr " + functionName + " value=" + value + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "return-expr:" + value), span);
       summary.mirNodes.insert("mir.return-expr " + functionName + " value=" + value);
@@ -12714,27 +15703,32 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.return-expr-detail-preview @" + functionName + " value=" + value);
     } else if (node.kind == "expr.async-block") {
       const std::string functionName = functionNameForNode(node);
-      const std::string capture = node.generic.empty() ? "read" : node.generic;
-      const std::string body = node.params.empty() ? "block" : node.params;
-      summary.hirNodes.insert("hir.async-expr " + functionName + " capture=" + capture + " body=" + body + " span=" + span);
+      const std::string capture = nodeFieldFact(node, "capture", "read");
+      const std::string body = nodeFieldFact(node, "body", "block");
+      const std::string asyncBodyId = nodeFieldFact(node, "asyncBodyId", "");
+      const std::string bodyDetail = asyncBodyId.empty() ? "" : " bodyId=" + asyncBodyId;
+      summary.hirNodes.insert("hir.async-expr " + functionName + " capture=" + capture + " body=" + body + bodyDetail + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "async-block"), span);
-      summary.mirNodes.insert("mir.async-expr " + functionName + " capture=" + capture + " body=" + body + " staged=true");
-      summary.llvmNodes.insert("llvm.async-detail-preview @" + functionName + " capture=" + capture + " body=" + body + " staged=true");
+      summary.mirNodes.insert("mir.async-expr " + functionName + " capture=" + capture + " body=" + body + bodyDetail + " staged=true");
+      summary.llvmNodes.insert("llvm.async-detail-preview @" + functionName + " capture=" + capture + " body=" + body + bodyDetail + " staged=true");
     } else if (node.kind == "expr.async-body-stmt") {
       const std::string functionName = functionNameForNode(node);
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic.empty() ? "expr" : node.generic);
-      const std::string expr = nodeFieldFact(node, "expr", node.params.empty() ? "unit" : node.params);
-      const std::string target = nodeFieldFact(node, "target", node.visibility);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "expr");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
       const std::string name = nodeFieldFact(node, "name", "");
       const std::string pattern = nodeFieldFact(node, "pattern", name);
-      std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "" : node.returnType);
+      std::string type = nodeFieldFact(node, "type", "");
       std::string detail = "kind=" + stmtKind;
       if (!target.empty()) detail += " target=" + target;
       if (!assignOp.empty()) detail += " op=" + assignOp;
       if (!name.empty()) detail += " name=" + name;
       if (!pattern.empty() && pattern != name) detail += " pattern=" + pattern;
       if (type.empty()) type = "inferred";
+      if ((stmtKind == "val" || stmtKind == "var" || stmtKind == "const") && type == "inferred") {
+        if (auto inferred = displayedInferredLocalType(functionName, node.lineNo, expr)) type = *inferred;
+      }
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") detail += " type=" + type;
       if (!expr.empty()) detail += " expr=" + expr;
       summary.hirNodes.insert("hir.async-body-stmt " + functionName + " " + detail + " span=" + span);
@@ -12757,21 +15751,22 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.async-body-preview @" + functionName + " " + detail);
     } else if (node.kind == "expr.await") {
       const std::string functionName = functionNameForNode(node);
-      const std::string expr = node.params.empty() ? "unit" : node.params;
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
       summary.hirNodes.insert("hir.await-expr " + functionName + " expr=" + expr + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "await:" + expr), span);
       summary.mirNodes.insert("mir.await-expr " + functionName + " expr=" + expr + " staged=true");
       summary.llvmNodes.insert("llvm.await-detail-preview @" + functionName + " expr=" + expr + " staged=true");
     } else if (node.kind == "expr.access") {
       const std::string functionName = functionNameForNode(node);
-      const std::string mode = node.generic.empty() ? "read" : node.generic;
-      summary.hirNodes.insert("hir.access-expr " + functionName + " mode=" + mode + " operand=" + node.params + " span=" + span);
-      emitMirExpressionFacts(functionName, nodeExpressionFact(node, mode == "read" ? node.params : mode + ":" + node.params), span);
-      emitMirExpressionFacts(functionName, node.params, span);
-      summary.mirNodes.insert("mir.access-expr " + functionName + " mode=" + mode + " operand=" + node.params);
-      emitAccessProof(functionName, "access-expr", mode, node.params, span);
-      if (mode == "move" && startsWith(node.params, "name:")) {
-        const std::string subject = ownershipSubjectFromOperand(node.params);
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string operand = nodeFieldFact(node, "operand", "unit");
+      summary.hirNodes.insert("hir.access-expr " + functionName + " mode=" + mode + " operand=" + operand + " span=" + span);
+      emitMirExpressionFacts(functionName, nodeExpressionFact(node, mode == "read" ? operand : mode + ":" + operand), span);
+      emitMirExpressionFacts(functionName, operand, span);
+      summary.mirNodes.insert("mir.access-expr " + functionName + " mode=" + mode + " operand=" + operand);
+      emitAccessProof(functionName, "access-expr", mode, operand, span);
+      if (mode == "move" && startsWith(operand, "name:")) {
+        const std::string subject = ownershipSubjectFromOperand(operand);
         emitOwnershipState(functionName,
                            subject,
                            typeForOwnershipSubject(functionName, subject, "unknown"),
@@ -12779,27 +15774,32 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                            "move-access",
                            span);
       }
-      summary.llvmNodes.insert("llvm.access-detail-preview @" + functionName + " mode=" + mode + " operand=" + node.params);
+      summary.llvmNodes.insert("llvm.access-detail-preview @" + functionName + " mode=" + mode + " operand=" + operand);
     } else if (node.kind == "expr.trust-block") {
       const std::string functionName = functionNameForNode(node);
-      summary.hirNodes.insert("hir.trust-expr " + functionName + " span=" + span);
-      summary.mirNodes.insert("mir.trust-expr " + functionName);
-      summary.llvmNodes.insert("llvm.trust-detail-preview @" + functionName);
+      const std::string trustBodyId = nodeFieldFact(node, "trustBodyId", "");
+      const std::string bodyDetail = trustBodyId.empty() ? "" : " bodyId=" + trustBodyId;
+      summary.hirNodes.insert("hir.trust-expr " + functionName + bodyDetail + " span=" + span);
+      summary.mirNodes.insert("mir.trust-expr " + functionName + bodyDetail);
+      summary.llvmNodes.insert("llvm.trust-detail-preview @" + functionName + bodyDetail);
     } else if (node.kind == "expr.trust-body-stmt") {
       const std::string functionName = functionNameForNode(node);
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic.empty() ? "expr" : node.generic);
-      const std::string expr = nodeFieldFact(node, "expr", node.params.empty() ? "unit" : node.params);
-      const std::string target = nodeFieldFact(node, "target", node.visibility);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "expr");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
       const std::string name = nodeFieldFact(node, "name", "");
       const std::string pattern = nodeFieldFact(node, "pattern", name);
-      std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "" : node.returnType);
+      std::string type = nodeFieldFact(node, "type", "");
       std::string detail = "kind=" + stmtKind;
       if (!target.empty()) detail += " target=" + target;
       if (!assignOp.empty()) detail += " op=" + assignOp;
       if (!name.empty()) detail += " name=" + name;
       if (!pattern.empty() && pattern != name) detail += " pattern=" + pattern;
       if (type.empty()) type = "inferred";
+      if ((stmtKind == "val" || stmtKind == "var" || stmtKind == "const") && type == "inferred") {
+        if (auto inferred = displayedInferredLocalType(functionName, node.lineNo, expr)) type = *inferred;
+      }
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") detail += " type=" + type;
       if (!expr.empty()) detail += " expr=" + expr;
       summary.hirNodes.insert("hir.trust-body-stmt " + functionName + " " + detail + " span=" + span);
@@ -12822,13 +15822,14 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.trust-body-preview @" + functionName + " " + detail);
     } else if (node.kind == "expr.closure") {
       const std::string functionName = functionNameForNode(node);
-      const std::string capture = node.generic.empty() ? "read" : node.generic;
-      const std::string form = node.visibility.empty() ? "expr" : node.visibility;
-      const std::string body = node.params.empty() ? (form == "block" ? "block" : "unit") : node.params;
-      const std::string returnType = node.returnType.empty() ? "inferred" : node.returnType;
-      const std::string capability = (!node.layout.empty() && node.layout != "Auto")
-                                         ? node.layout
-                                         : (capture == "move" ? "OnceFn" : "Fn");
+      const std::string capture = nodeFieldFact(node, "capture", "read");
+      const std::string form = nodeFieldFact(node, "form", "expr");
+      const std::string body = nodeFieldFact(node, "body", form == "block" ? "block" : "unit");
+      const std::string returnType = nodeFieldFact(node, "returnType", "inferred");
+      const std::string capability = nodeFieldFact(
+          node,
+          "capability",
+          capture == "move" ? "OnceFn" : "Fn");
       summary.hirNodes.insert("hir.closure-expr " + functionName + " capture=" + capture + " form=" + form + " body=" + body + " return=" + returnType + " span=" + span);
       summary.hirNodes.insert("hir.callable-capability " + functionName + " capture=" + capture + " form=" + form + " body=" + body + " capability=" + capability + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, capture == "move" ? "closure:move" : (form == "block" ? "closure:block" : "closure")), span);
@@ -12840,12 +15841,12 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.callable-capability-preview @" + functionName + " capability=" + capability + " mayEscape=false");
     } else if (node.kind == "expr.closure-body-stmt") {
       const std::string functionName = functionNameForNode(node);
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic.empty() ? "expr" : node.generic);
-      const std::string expr = nodeFieldFact(node, "expr", node.params.empty() ? "unit" : node.params);
-      const std::string target = nodeFieldFact(node, "target", node.visibility);
+      const std::string stmtKind = nodeFieldFact(node, "kind", "expr");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
       const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-      std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+      std::string type = nodeFieldFact(node, "type", "inferred");
       if (type == "inferred") {
         if (auto inferred = inferredExpressionType(expr)) type = *inferred;
       }
@@ -12875,14 +15876,15 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.closure-body-preview @" + functionName + " " + detail);
     } else if (startsWith(node.kind, "pattern.")) {
       const std::string functionName = functionNameForNode(node);
-      const std::string patternKind = node.kind.substr(8);
-      const std::string role = node.generic.empty() ? "unknown" : node.generic;
-      const std::string text = node.params.empty() ? localNameForNode(node) : node.params;
+      const std::string patternKind = nodeFieldFact(node, "kind", node.kind.substr(8));
+      const std::string role = nodeFieldFact(node, "role", "unknown");
+      const std::string text = nodeFieldFact(node, "text", "unknown");
       summary.hirNodes.insert("hir.pattern " + functionName + " role=" + role + " kind=" + patternKind + " text=" + text + " span=" + span);
       summary.mirNodes.insert("mir.pattern " + functionName + " role=" + role + " kind=" + patternKind + " text=" + text);
       summary.llvmNodes.insert("llvm.pattern-detail-preview @" + functionName + " role=" + role + " kind=" + patternKind + " text=" + text);
     } else if (startsWith(node.kind, "pattern-alt.") || startsWith(node.kind, "pattern-element.") ||
-               startsWith(node.kind, "pattern-field.") || startsWith(node.kind, "pattern-bound.")) {
+               startsWith(node.kind, "pattern-field.") || startsWith(node.kind, "pattern-bound.") ||
+               startsWith(node.kind, "pattern-atom.")) {
       const std::string functionName = functionNameForNode(node);
       std::string component = "unknown";
       std::string componentKind = "unknown";
@@ -12895,25 +15897,31 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       } else if (startsWith(node.kind, "pattern-field.")) {
         component = "field";
         componentKind = node.kind.substr(14);
-      } else {
+      } else if (startsWith(node.kind, "pattern-bound.")) {
         component = "bound";
         componentKind = node.kind.substr(14);
+      } else {
+        component = "atom";
+        componentKind = node.kind.substr(13);
       }
-      const std::string role = node.generic.empty() ? "unknown" : node.generic;
-      const std::string text = node.params.empty() ? localNameForNode(node) : node.params;
+      component = nodeFieldFact(node, "component", component);
+      componentKind = nodeFieldFact(node, "kind", componentKind);
+      const std::string role = nodeFieldFact(node, "role", "unknown");
+      const std::string text = nodeFieldFact(node, "text", "unknown");
+      const std::string field = nodeFieldFact(node, "field", "");
+      const std::string op = nodeFieldFact(node, "op", "");
+      const std::string parent = nodeFieldFact(node, "parent", "");
       std::string detail = " role=" + role + " component=" + component + " kind=" + componentKind + " text=" + text;
-      if (!node.visibility.empty()) {
-        if (component == "field") detail += " field=" + node.visibility;
-        else if (component == "bound") detail += " op=" + node.visibility;
-      }
-      if (!node.returnType.empty()) detail += " parent=" + node.returnType;
+      if (!field.empty()) detail += " field=" + field;
+      if (!op.empty()) detail += " op=" + op;
+      if (!parent.empty()) detail += " parent=" + parent;
       summary.hirNodes.insert("hir.pattern-component " + functionName + detail + " span=" + span);
       summary.mirNodes.insert("mir.pattern-component " + functionName + detail);
       summary.llvmNodes.insert("llvm.pattern-component-preview @" + functionName + detail);
     } else if (startsWith(node.kind, "type.")) {
       const std::string typeKind = nodeFieldFact(node, "kind", node.kind.substr(5));
-      const std::string role = nodeFieldFact(node, "role", node.generic.empty() ? "unknown" : node.generic);
-      const std::string text = nodeFieldFact(node, "text", node.params.empty() ? "unknown" : node.params);
+      const std::string role = nodeFieldFact(node, "role", "unknown");
+      const std::string text = nodeFieldFact(node, "text", "unknown");
       summary.hirNodes.insert("hir.type-ref " + node.name + " role=" + role + " kind=" + typeKind + " text=" + text + " span=" + span);
       summary.mirNodes.insert("mir.type-ref " + node.name + " role=" + role + " kind=" + typeKind + " text=" + text);
       summary.llvmNodes.insert("llvm.type-ref-preview " + node.name + " role=" + role + " kind=" + typeKind + " text=" + text);
@@ -12926,20 +15934,20 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
     } else if (startsWith(node.kind, "type-component.")) {
       const std::string component = nodeFieldFact(node, "component", node.kind.substr(15));
-      const std::string role = nodeFieldFact(node, "role", node.generic.empty() ? "unknown" : node.generic);
-      const std::string kind = nodeFieldFact(node, "kind", node.visibility.empty() ? "unknown" : node.visibility);
-      const std::string text = nodeFieldFact(node, "text", node.params.empty() ? localNameForNode(node) : node.params);
-      const std::string parent = nodeFieldFact(node, "parent", node.layout.empty() || node.layout == "Auto" ? "unknown" : node.layout);
+      const std::string role = nodeFieldFact(node, "role", "unknown");
+      const std::string kind = nodeFieldFact(node, "kind", "unknown");
+      const std::string text = nodeFieldFact(node, "text", "unknown");
+      const std::string parent = nodeFieldFact(node, "parent", "unknown");
       summary.hirNodes.insert("hir.type-component " + node.name + " component=" + component + " role=" + role + " kind=" + kind + " text=" + text + " parent=" + parent + " span=" + span);
       summary.mirNodes.insert("mir.type-component " + node.name + " component=" + component + " role=" + role + " kind=" + kind + " text=" + text + " parent=" + parent);
       summary.llvmNodes.insert("llvm.type-component-preview " + node.name + " component=" + component + " role=" + role + " kind=" + kind + " text=" + text + " parent=" + parent);
       emitTypeBindingFacts(typeOwnerForNode(node, role), node.name, "type-component:" + component, text, kind, span);
     } else if (startsWith(node.kind, "generic-param.")) {
       const std::string paramKind = nodeFieldFact(node, "kind", node.kind.substr(14));
-      const std::string text = nodeFieldFact(node, "text", node.params.empty() ? localNameForNode(node) : node.params);
-      const std::string constraint = nodeFieldFact(node, "constraint", node.generic.empty() ? "none" : node.generic);
-      const std::string paramName = nodeFieldFact(node, "name", node.returnType.empty() ? "unknown" : node.returnType);
-      const std::string paramType = nodeFieldFact(node, "type", node.visibility.empty() ? "none" : node.visibility);
+      const std::string text = nodeFieldFact(node, "text", "unknown");
+      const std::string constraint = nodeFieldFact(node, "constraint", "none");
+      const std::string paramName = nodeFieldFact(node, "name", "unknown");
+      const std::string paramType = nodeFieldFact(node, "type", "none");
       const std::string owner = genericOwnerForNode(node);
       summary.hirNodes.insert("hir.generic-param " + node.name + " kind=" + paramKind + " text=" + text + " constraint=" + constraint + " span=" + span + " name=" + paramName + " type=" + paramType);
       summary.mirNodes.insert("mir.generic-param " + node.name + " kind=" + paramKind + " text=" + text + " constraint=" + constraint + " name=" + paramName + " type=" + paramType);
@@ -12957,9 +15965,9 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.generic-param-preview " + node.name + " kind=" + paramKind + " text=" + text + " constraint=" + constraint + " name=" + paramName + " type=" + paramType);
     } else if (startsWith(node.kind, "generic-arg.")) {
       const std::string argKind = nodeFieldFact(node, "kind", node.kind.substr(12));
-      const std::string role = nodeFieldFact(node, "role", node.generic.empty() ? "unknown" : node.generic);
-      const std::string text = nodeFieldFact(node, "text", node.params.empty() ? localNameForNode(node) : node.params);
-      const std::string parent = nodeFieldFact(node, "parent", node.returnType.empty() ? "unknown" : node.returnType);
+      const std::string role = nodeFieldFact(node, "role", "unknown");
+      const std::string text = nodeFieldFact(node, "text", "unknown");
+      const std::string parent = nodeFieldFact(node, "parent", "unknown");
       summary.hirNodes.insert("hir.generic-arg " + node.name + " kind=" + argKind + " role=" + role + " text=" + text + " parent=" + parent + " span=" + span);
       summary.mirNodes.insert("mir.generic-arg " + node.name + " kind=" + argKind + " role=" + role + " text=" + text + " parent=" + parent);
       summary.llvmNodes.insert("llvm.generic-arg-preview " + node.name + " kind=" + argKind + " role=" + role + " text=" + text + " parent=" + parent);
@@ -12979,10 +15987,10 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
     } else if (startsWith(node.kind, "param.")) {
       const std::string paramKind = nodeFieldFact(node, "kind", node.kind.substr(6));
-      const std::string mode = nodeFieldFact(node, "mode", node.generic.empty() ? "read" : node.generic);
-      const std::string name = nodeFieldFact(node, "name", node.params.empty() ? localNameForNode(node) : node.params);
-      const std::string index = nodeFieldFact(node, "index", node.visibility.empty() ? "0" : node.visibility);
-      const std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string name = nodeFieldFact(node, "name", "unknown");
+      const std::string index = nodeFieldFact(node, "index", "0");
+      const std::string type = nodeFieldFact(node, "type", "inferred");
       const std::size_t ownerDot = node.name.rfind('.');
       const std::string functionName = ownerDot == std::string::npos ? node.name : node.name.substr(0, ownerDot);
       const std::string baseDetail = " kind=" + paramKind + " mode=" + mode + " name=" + name;
@@ -13006,12 +16014,29 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
         summary.llvmNodes.insert("llvm.static-interface-param-preview @" + functionName +
                                  " param=" + name + " generic=" + type +
                                  " interface=" + iface + " dispatch=direct noVtable=true noAlloc=true");
+      } else {
+        const std::string iface = pathRootName(type);
+        if (interfaceNames.count(iface)) {
+          const std::string hidden = functionName + "." + name + "#" + index;
+          summary.hirNodes.insert("hir.static-interface-param " + functionName + " param=" + name +
+                                  " hidden=" + hidden + " interface=" + type +
+                                  " concrete=anonymous span=" + span);
+          summary.mirNodes.insert("mir.static-interface-param " + functionName + " param=" + name +
+                                  " hidden=" + hidden + " interface=" + type +
+                                  " dispatch=static witness=anonymous-concrete");
+          summary.mirNodes.insert("mir.dispatch-proof " + functionName + " param=" + name +
+                                  " interface=" + type + " kind=static noVtable=true noBox=true");
+          summary.llvmNodes.insert("llvm.static-interface-param-preview @" + functionName +
+                                   " param=" + name + " hidden=" + hidden +
+                                   " interface=" + type +
+                                   " dispatch=direct noVtable=true noAlloc=true");
+        }
       }
       summary.llvmNodes.insert("llvm.param-preview " + node.name + typedDetail);
     } else if (node.kind == "closure-param") {
       const std::string functionName = functionNameForNode(node);
-      const std::string pattern = nodeFieldFact(node, "pattern", node.params.empty() ? localNameForNode(node) : node.params);
-      const std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+      const std::string pattern = nodeFieldFact(node, "pattern", "unknown");
+      const std::string type = nodeFieldFact(node, "type", "inferred");
       summary.hirNodes.insert("hir.closure-param " + functionName + " pattern=" + pattern + " type=" + type + " span=" + span);
       summary.mirNodes.insert("mir.closure-param " + functionName + " pattern=" + pattern + " type=" + type);
       emitInitializationState(functionName, pattern, type, "closure-param", span);
@@ -13028,10 +16053,10 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.closure-param-preview @" + functionName + " pattern=" + pattern + " type=" + type);
     } else if (node.kind == "block.order") {
       const std::string functionName = functionNameForNode(node);
-      const std::string index = node.visibility.empty() ? "0" : node.visibility;
-      const std::string blockKind = node.generic.empty() ? "unknown" : node.generic;
-      const std::string role = node.params.empty() ? blockKind : node.params;
-      const std::string endLine = node.returnType.empty() ? std::to_string(node.lineNo) : node.returnType;
+      const std::string index = nodeFieldFact(node, "index", "0");
+      const std::string blockKind = nodeFieldFact(node, "kind", "unknown");
+      const std::string role = nodeFieldFact(node, "role", blockKind);
+      const std::string endLine = nodeFieldFact(node, "endLine", std::to_string(node.lineNo));
       summary.hirNodes.insert("hir.block-order " + functionName + " index=" + index +
                               " kind=" + blockKind + " role=" + role + " span=" + span +
                               " endLine=" + endLine);
@@ -13041,19 +16066,19 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                                " kind=" + blockKind + " role=" + role + " endLine=" + endLine);
     } else if (startsWith(node.kind, "block.")) {
       const std::string functionName = functionNameForNode(node);
-      const std::string blockKind = node.generic.empty() ? node.kind.substr(6) : node.generic;
-      const std::string blockRole = node.params.empty() ? blockKind : node.params;
+      const std::string blockKind = nodeFieldFact(node, "kind", node.kind.substr(6));
+      const std::string blockRole = nodeFieldFact(node, "role", blockKind);
       summary.hirNodes.insert("hir.block " + node.name + " kind=" + blockKind + " role=" + blockRole + " owner=" + functionName + " span=" + span);
       summary.mirNodes.insert("mir.block " + functionName + " kind=" + blockKind + " role=" + blockRole + " span=" + span);
       summary.llvmNodes.insert("llvm.block-preview @" + functionName + " kind=" + blockKind + " role=" + blockRole);
     } else if (node.kind == "expr.condition") {
       const std::string functionName = functionNameForNode(node);
-      const std::string control = nodeFieldFact(node, "control", node.visibility.empty() ? "condition" : node.visibility);
-      const std::string conditionKind = nodeFieldFact(node, "kind", node.generic.empty() ? "expr" : node.generic);
+      const std::string control = nodeFieldFact(node, "control", "condition");
+      const std::string conditionKind = nodeFieldFact(node, "kind", "expr");
       const std::string mode = nodeFieldFact(node, "mode", "read");
-      const std::string expr = nodeFieldFact(node, "expr", node.params.empty() ? "unit" : node.params);
-      const std::string scrutinee = nodeFieldFact(node, "scrutinee", nodeScrutineeFact(node, expr));
-      const std::string pattern = nodeFieldFact(node, "pattern", nodePatternFact(node, ""));
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      const std::string scrutinee = nodeFieldFact(node, "scrutinee", expr);
+      const std::string pattern = nodeFieldFact(node, "pattern", "");
       std::string detail = "control=" + control + " kind=" + conditionKind;
       if (conditionKind == "pattern") {
         detail += " mode=" + mode + " scrutinee=" + scrutinee + " pattern=" + pattern;
@@ -13069,16 +16094,18 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
     } else if (node.kind == "expr.if" || node.kind == "expr.while") {
       const std::string functionName = functionNameForNode(node);
       const std::string exprKind = node.kind.substr(5);
-      const std::string conditionKind = node.visibility.empty() ? "condition" : node.visibility;
-      const std::string mode = node.generic.empty() ? "read" : node.generic;
-      const std::string condition = nodeScrutineeFact(node, node.params);
-      const std::string pattern = nodePatternFact(node, "");
+      const std::string conditionKind = nodeFieldFact(node, "kind", "condition");
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string condition = nodeFieldFact(node, "condition", "unit");
+      const std::string scrutinee = nodeFieldFact(node, "scrutinee", condition);
+      const std::string pattern = nodeFieldFact(node, "pattern", "");
       std::string detail = "conditionKind=" + conditionKind + " condition=" + condition;
-      if (!node.generic.empty()) detail += " mode=" + mode;
+      if (conditionKind == "pattern" || mode != "read") detail += " mode=" + mode;
+      if (conditionKind == "pattern" && scrutinee != condition) detail += " scrutinee=" + scrutinee;
       if (!pattern.empty()) detail += " pattern=" + pattern;
       summary.hirNodes.insert("hir." + exprKind + "-expr " + functionName + " " + detail + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, exprKind + "-expr"), span);
-      emitMirExpressionFacts(functionName, condition, span);
+      emitMirExpressionFacts(functionName, conditionKind == "pattern" ? scrutinee : condition, span);
       emitCtfeStepFacts(functionName, exprKind == "while" ? "loop" : "branch",
                         exprKind,
                         detail,
@@ -13087,29 +16114,35 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.control-preview @" + functionName + " expr=" + exprKind + " " + detail);
     } else if (node.kind == "expr.for") {
       const std::string functionName = functionNameForNode(node);
-      const std::string mode = node.generic.empty() ? "read" : node.generic;
-      const std::string item = node.returnType.empty() ? "unknown" : node.returnType;
-      summary.hirNodes.insert("hir.for-expr " + functionName + " item=" + item + " mode=" + mode + " iterable=" + node.params + " span=" + span);
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string item = nodeFieldFact(node, "item", "unknown");
+      const std::string iterable = nodeFieldFact(node, "iterable", "unit");
+      const std::string iterableExpr = nodeFieldFact(node, "iterableExpr", iterable);
+      const std::string iterableMode = nodeFieldFact(node, "iterableMode", mode == "move" ? "move" : "read");
+      std::string detail = "item=" + item + " mode=" + mode + " iterable=" + iterable;
+      if (iterableExpr != iterable) detail += " iterableExpr=" + iterableExpr;
+      if (iterableMode != mode) detail += " iterableMode=" + iterableMode;
+      summary.hirNodes.insert("hir.for-expr " + functionName + " " + detail + " span=" + span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, "for-expr"), span);
-      emitMirExpressionFacts(functionName, node.params, span);
+      emitMirExpressionFacts(functionName, iterableExpr, span);
       emitCtfeStepFacts(functionName, "loop", "for-expr",
-                        "item=" + item + " mode=" + mode + " iterable=" + node.params,
+                        detail,
                         span);
-      summary.mirNodes.insert("mir.rvalue " + functionName + " expr=for kind=for item=" + item + " mode=" + mode + " iterable=" + node.params);
-      summary.llvmNodes.insert("llvm.control-preview @" + functionName + " expr=for item=" + item + " mode=" + mode + " iterable=" + node.params);
+      summary.mirNodes.insert("mir.rvalue " + functionName + " expr=for kind=for " + detail);
+      summary.llvmNodes.insert("llvm.control-preview @" + functionName + " expr=for " + detail);
     } else if (node.kind == "expr.control-body") {
       const std::string functionName = functionNameForNode(node);
-      const std::string control = node.visibility.empty() ? "control" : node.visibility;
-      const std::string role = node.generic.empty() ? "body" : node.generic;
-      const std::string body = node.params.empty() ? "unit" : node.params;
+      const std::string control = nodeFieldFact(node, "control", "control");
+      const std::string role = nodeFieldFact(node, "role", "body");
+      const std::string body = nodeFieldFact(node, "expr", "unit");
       summary.hirNodes.insert("hir.control-body-expr " + functionName + " control=" + control + " role=" + role + " expr=" + body + " span=" + span);
       if (body != "unit" && body != "block") emitMirExpressionFacts(functionName, nodeExpressionFact(node, body), span);
       summary.mirNodes.insert("mir.control-body " + functionName + " control=" + control + " role=" + role + " body=" + body);
       summary.llvmNodes.insert("llvm.control-body-preview @" + functionName + " control=" + control + " role=" + role + " body=" + body);
     } else if (node.kind == "expr.match") {
       const std::string functionName = functionNameForNode(node);
-      const std::string mode = node.generic.empty() ? "read" : node.generic;
-      const std::string scrutinee = nodeScrutineeFact(node, node.params);
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string scrutinee = nodeFieldFact(node, "scrutinee", "unknown");
       const std::string arms = std::to_string(countExprMatchArmsFor(functionName, astIndex));
       activeMatchExprMode[functionName] = mode;
       activeMatchExprScrutinee[functionName] = scrutinee;
@@ -13133,27 +16166,36 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.control-preview @" + functionName + " expr=match mode=" + mode + " scrutinee=" + scrutinee + " arms=" + arms);
     } else if (node.kind == "expr.match-arm") {
       const std::string functionName = functionNameForNode(node);
-      const std::string index = node.visibility.empty() ? "0" : node.visibility;
-      const std::string pattern = nodePatternFact(node, "unknown");
-      const std::string guard = node.guard.empty() ? (node.generic.empty() ? "none" : node.generic) : node.guard;
-      const std::string body = node.params.empty() ? "unit" : node.params;
+      const std::string index = nodeFieldFact(node, "index", "0");
+      const std::string pattern = nodeFieldFact(node, "pattern", "unknown");
+      const std::string guard = nodeFieldFact(node, "guard", "none");
+      const std::string body = nodeFieldFact(node, "expr", "unit");
+      const std::string guardOp = nodeFieldFact(node, "guardOp", "");
+      const std::string guardLeft = nodeFieldFact(node, "guardLeft", "");
+      const std::string guardRight = nodeFieldFact(node, "guardRight", "");
       const std::string mode = activeMatchExprMode.count(functionName) ? activeMatchExprMode[functionName] : "read";
       const std::string scrutinee = activeMatchExprScrutinee.count(functionName) ? activeMatchExprScrutinee[functionName] : "unknown";
-      summary.hirNodes.insert("hir.match-expr-arm " + functionName + " index=" + index + " pattern=" + pattern + " guard=" + guard + " expr=" + body + " span=" + span);
+      std::string detail = "index=" + index + " pattern=" + pattern + " guard=" + guard + " expr=" + body;
+      if (!guardOp.empty()) detail += " guardOp=" + guardOp;
+      if (!guardLeft.empty()) detail += " guardLeft=" + guardLeft;
+      if (!guardRight.empty()) detail += " guardRight=" + guardRight;
+      summary.hirNodes.insert("hir.match-expr-arm " + functionName + " " + detail + " span=" + span);
       emitCtfeStepFacts(functionName, "match-arm", pattern,
                         "index=" + index + " guard=" + guard + " body=" + body,
                         span);
       emitEnumPayloadAccessFacts(functionName, "match-expr-arm", pattern, mode, scrutinee, span);
+      emitPatternBindingLocals(functionName, "match-expr-arm", pattern, mode, scrutinee, "index:" + index, span);
       if (guard != "none") emitMirExpressionFacts(functionName, guard, span);
       emitMirExpressionFacts(functionName, nodeExpressionFact(node, body), span);
-      summary.mirNodes.insert("mir.match-expr-arm " + functionName + " index=" + index + " pattern=" + pattern + " guard=" + guard + " body=" + body);
-      summary.llvmNodes.insert("llvm.match-arm-preview @" + functionName + " index=" + index + " pattern=" + pattern + " guard=" + guard + " body=" + body);
+      summary.mirNodes.insert("mir.match-expr-arm " + functionName + " " + detail);
+      summary.llvmNodes.insert("llvm.match-arm-preview @" + functionName + " " + detail);
     } else if (node.kind == "expr.pattern-condition") {
       const std::string functionName = functionNameForNode(node);
-      const std::string control = node.generic.empty() ? "condition" : node.generic;
-      const std::string mode = node.visibility.empty() ? "read" : node.visibility;
-      const std::string scrutinee = nodeScrutineeFact(node, node.params.empty() ? "unit" : node.params);
-      const std::string pattern = nodePatternFact(node, "unknown");
+      const std::string control = nodeFieldFact(node, "control", "condition");
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string expr = nodeFieldFact(node, "expr", "unit");
+      const std::string scrutinee = nodeFieldFact(node, "scrutinee", expr);
+      const std::string pattern = nodeFieldFact(node, "pattern", "unknown");
       summary.hirNodes.insert("hir.pattern-condition " + functionName +
                               " control=" + control +
                               " mode=" + mode +
@@ -13174,10 +16216,10 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                                " pattern=" + pattern);
     } else if (node.kind == "stmt.order") {
       const std::string functionName = functionNameForNode(node);
-      const std::string index = node.visibility.empty() ? "0" : node.visibility;
-      const std::string stmtKind = nodeFieldFact(node, "kind", node.generic.empty() ? "unknown" : node.generic);
-      const std::string subject = nodeFieldFact(node, "subject", node.params);
-      const std::string stmtExpr = nodeFieldFact(node, "expr", node.returnType);
+      const std::string index = nodeFieldFact(node, "index", "0");
+      const std::string stmtKind = nodeFieldFact(node, "kind", "unknown");
+      const std::string subject = nodeFieldFact(node, "subject", "");
+      const std::string stmtExpr = nodeFieldFact(node, "expr", "");
       std::string detail = functionName + " index=" + index + " kind=" + stmtKind;
       if (!subject.empty()) detail += " subject=" + subject;
       if (!stmtExpr.empty()) detail += " expr=" + stmtExpr;
@@ -13185,8 +16227,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.mirNodes.insert("mir.stmt-order " + detail);
       summary.llvmNodes.insert("llvm.stmt-order-preview @" + detail);
     } else if (node.kind == "stmt.return") {
-      const std::string returnType = nodeFieldFact(node, "expected", node.returnType.empty() ? "Unit" : node.returnType);
-      const std::string value = nodeFieldFact(node, "expr", node.params);
+      const std::string returnType = nodeFieldFact(node, "expected", "Unit");
+      const std::string value = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, value);
       summary.hirNodes.insert("hir.return " + node.name + " expr=" + value + " expected=" + returnType + " span=" + span);
       emitMirExpressionFacts(node.name, expr, span);
@@ -13214,12 +16256,15 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.ret-preview @" + node.name + " type=" + returnType + " value=" + value);
     } else if (node.kind == "stmt.val" || node.kind == "stmt.var") {
       const std::string mode = nodeFieldFact(node, "mode", node.kind == "stmt.var" ? "var" : "val");
-      const std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+      std::string type = nodeFieldFact(node, "type", "inferred");
       const std::string mutableFlag = node.kind == "stmt.var" ? "true" : "false";
       const std::string functionName = functionNameForNode(node);
       const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-      const std::string init = nodeFieldFact(node, "expr", node.params);
+      const std::string init = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, init);
+      if (type == "inferred") {
+        if (auto inferred = displayedInferredLocalType(functionName, node.lineNo, init)) type = *inferred;
+      }
       summary.hirNodes.insert("hir.local " + node.name + " mode=" + mode + " expr=" + init + " type=" + type + " span=" + span);
       emitMirExpressionFacts(functionName, expr, span);
       summary.mirNodes.insert("mir.local " + node.name + " init=" + init + " mutable=" + mutableFlag);
@@ -13229,13 +16274,13 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                               " place=%" + localName + " rvalue=" + init);
       std::string localFactType = type;
       if (localFactType == "inferred") {
-        if (auto inferred = inferredExpressionType(init)) localFactType = *inferred;
+        if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, init)) localFactType = *inferred;
       }
       emitInitializationState(functionName, localName, localFactType, mode + "-binding", span);
       emitOwnershipState(functionName, localName, localFactType, "available", "local-binding", span);
       std::string dropType = type;
       if (dropType == "inferred") {
-        if (auto inferred = inferredExpressionType(init)) dropType = *inferred;
+        if (auto inferred = inferredLocalExpressionType(functionName, node.lineNo, init)) dropType = *inferred;
       }
       if (destroyTypes.count(dropType)) {
         dropLocalTypes[functionName][localName] = dropType;
@@ -13249,10 +16294,10 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
       emitCallPreview(expr, functionName);
     } else if (node.kind == "stmt.const") {
-      const std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
+      const std::string type = nodeFieldFact(node, "type", "inferred");
       const std::string functionName = functionNameForNode(node);
       const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
-      const std::string value = nodeFieldFact(node, "expr", node.params);
+      const std::string value = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, value);
       summary.hirNodes.insert("hir.local-const " + node.name + " expr=" + value + " type=" + type + " span=" + span);
       emitMirExpressionFacts(functionName, expr, span);
@@ -13265,8 +16310,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
     } else if (node.kind == "stmt.assign") {
       const std::string functionName = functionNameForNode(node);
       const std::string localName = nodeFieldFact(node, "target", localNameForNode(node));
-      const std::string assignOp = nodeFieldFact(node, "op", node.visibility.empty() ? "=" : node.visibility);
-      const std::string value = nodeFieldFact(node, "expr", node.params);
+      const std::string assignOp = nodeFieldFact(node, "op", "=");
+      const std::string value = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, value);
       summary.hirNodes.insert("hir.assign " + node.name + " expr=" + value + " span=" + span + " op=" + assignOp);
       emitMirExpressionFacts(functionName, expr, span);
@@ -13277,9 +16322,9 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       emitCallPreview(expr, functionName);
     } else if (node.kind == "expr.assign") {
       const std::string functionName = functionNameForNode(node);
-      const std::string target = nodeFieldFact(node, "target", node.generic.empty() ? "unknown" : node.generic);
-      const std::string assignOp = nodeFieldFact(node, "op", node.visibility.empty() ? "=" : node.visibility);
-      const std::string value = nodeFieldFact(node, "expr", node.params.empty() ? "unit" : node.params);
+      const std::string target = nodeFieldFact(node, "target", "unknown");
+      const std::string assignOp = nodeFieldFact(node, "op", "=");
+      const std::string value = nodeFieldFact(node, "expr", "unit");
       summary.hirNodes.insert("hir.assign-expr " + functionName +
                               " target=" + target +
                               " op=" + assignOp +
@@ -13297,10 +16342,10 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       emitCallPreview(value, functionName);
     } else if (node.kind == "stmt.pattern-val" || node.kind == "stmt.pattern-var") {
       const std::string functionName = functionNameForNode(node);
-      const std::string pattern = nodePatternFact(node, localNameForNode(node));
+      const std::string pattern = nodeFieldFact(node, "pattern", localNameForNode(node));
       const std::string mode = nodeFieldFact(node, "mode", node.kind == "stmt.pattern-var" ? "var" : "val");
       const std::string mutableFlag = node.kind == "stmt.pattern-var" ? "true" : "false";
-      const std::string source = nodeFieldFact(node, "expr", nodeScrutineeFact(node, node.params));
+      const std::string source = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, source);
       summary.hirNodes.insert("hir.pattern-local " + functionName + " mode=" + mode + " pattern=" + pattern + " expr=" + source + " span=" + span);
       emitMirExpressionFacts(functionName, expr, span);
@@ -13320,7 +16365,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
       summary.llvmNodes.insert("llvm.pattern-preview @" + functionName + " pattern=" + pattern + " source=" + source);
     } else if (node.kind == "stmt.if") {
-      const std::string condition = nodeFieldFact(node, "condition", node.params);
+      const std::string condition = nodeFieldFact(node, "condition", "unit");
       const std::string expr = nodeExpressionFact(node, condition);
       summary.hirNodes.insert("hir.if " + node.name + " condition=" + condition + " span=" + span);
       emitMirExpressionFacts(node.name, expr, span);
@@ -13329,12 +16374,13 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.branch @" + node.name + " kind=if condition=" + condition + " source=mir.branch");
     } else if (node.kind == "stmt.if-pattern") {
       const std::string functionName = functionNameForNode(node);
-      const std::string pattern = nodePatternFact(node, localNameForNode(node));
-      const std::string mode = nodeFieldFact(node, "mode", node.generic.empty() ? "read" : node.generic);
-      const std::string scrutinee = nodeFieldFact(node, "scrutinee", nodeScrutineeFact(node, node.params));
+      const std::string pattern = nodeFieldFact(node, "pattern", localNameForNode(node));
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string scrutinee = nodeFieldFact(node, "scrutinee", nodeFieldFact(node, "condition", "unit"));
       const std::string expr = nodeExpressionFact(node, scrutinee);
       summary.hirNodes.insert("hir.if-pattern " + functionName + " pattern=" + pattern + " mode=" + mode + " scrutinee=" + scrutinee + " span=" + span);
       emitEnumPayloadAccessFacts(functionName, "if-condition", pattern, mode, scrutinee, span);
+      emitPatternBindingLocals(functionName, "if-condition", pattern, mode, scrutinee, "then-line:" + std::to_string(node.lineNo), span);
       if (mode == "move") {
         const std::string subject = ownershipSubjectFromOperand(scrutinee);
         emitOwnershipState(functionName,
@@ -13351,7 +16397,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.hirNodes.insert("hir.else " + node.name + " span=" + span);
       summary.mirNodes.insert("mir.branch " + node.name + " kind=else target=else.body");
     } else if (node.kind == "stmt.while") {
-      const std::string condition = nodeFieldFact(node, "condition", node.params);
+      const std::string condition = nodeFieldFact(node, "condition", "unit");
       const std::string expr = nodeExpressionFact(node, condition);
       summary.hirNodes.insert("hir.while " + node.name + " condition=" + condition + " span=" + span);
       emitMirExpressionFacts(node.name, expr, span);
@@ -13365,12 +16411,13 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.branch @" + node.name + " kind=while condition=" + condition + " source=mir.branch");
     } else if (node.kind == "stmt.while-pattern") {
       const std::string functionName = functionNameForNode(node);
-      const std::string pattern = nodePatternFact(node, localNameForNode(node));
-      const std::string mode = nodeFieldFact(node, "mode", node.generic.empty() ? "read" : node.generic);
-      const std::string scrutinee = nodeFieldFact(node, "scrutinee", nodeScrutineeFact(node, node.params));
+      const std::string pattern = nodeFieldFact(node, "pattern", localNameForNode(node));
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string scrutinee = nodeFieldFact(node, "scrutinee", nodeFieldFact(node, "condition", "unit"));
       const std::string expr = nodeExpressionFact(node, scrutinee);
       summary.hirNodes.insert("hir.while-pattern " + functionName + " pattern=" + pattern + " mode=" + mode + " scrutinee=" + scrutinee + " span=" + span);
       emitEnumPayloadAccessFacts(functionName, "while-condition", pattern, mode, scrutinee, span);
+      emitPatternBindingLocals(functionName, "while-condition", pattern, mode, scrutinee, "body-line:" + std::to_string(node.lineNo), span);
       if (mode == "move") {
         const std::string subject = ownershipSubjectFromOperand(scrutinee);
         emitOwnershipState(functionName,
@@ -13390,19 +16437,39 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
     } else if (node.kind == "stmt.for") {
       const std::string functionName = functionNameForNode(node);
       const std::string localName = nodeFieldFact(node, "item", localNameForNode(node));
-      const std::string mode = nodeFieldFact(node, "mode", node.returnType.empty() ? "read" : node.returnType);
-      const std::string iterable = nodeFieldFact(node, "iterable", node.params);
+      const std::string mode = nodeFieldFact(node, "mode", "read");
+      const std::string iterable = nodeFieldFact(node, "iterable", "unknown");
+      const std::string iterableExpr = nodeFieldFact(node, "iterableExpr", iterable);
+      const std::string iterableMode = nodeFieldFact(node, "iterableMode", mode == "move" ? "move" : "read");
       const std::string expr = nodeExpressionFact(node, iterable);
       summary.hirNodes.insert("hir.for " + functionName + " item=" + localName + " mode=" + mode + " iterable=" + iterable + " span=" + span);
+      summary.hirNodes.insert("hir.for-access " + functionName + " item=" + localName + " itemMode=" + mode + " iterable=" + iterable + " iterableMode=" + iterableMode + " iterableExpr=" + iterableExpr + " span=" + span);
       emitMirExpressionFacts(functionName, expr, span);
       emitCtfeStepFacts(functionName, "loop", "for",
                         "item=" + localName + " mode=" + mode + " iterable=" + iterable,
                         span);
+      summary.hirNodes.insert("hir.local " + functionName + "." + localName +
+                              " mode=for-item expr=for:" + iterable +
+                              " type=iterator-item span=" + span);
+      summary.hirNodes.insert("hir.for-item-scope " + functionName +
+                              " item=" + localName +
+                              " mode=" + mode +
+                              " iterable=" + iterable +
+                              " scope=body-line:" + std::to_string(node.lineNo) +
+                              " span=" + span);
       summary.mirNodes.insert("mir.loop " + functionName + " kind=for item=%" + localName + " mode=" + mode + " iterable=" + iterable);
+      summary.mirNodes.insert("mir.for-access " + functionName + " item=%" + localName + " itemMode=" + mode + " iterable=" + iterable + " iterableMode=" + iterableMode + " iterableExpr=" + iterableExpr);
+      summary.mirNodes.insert("mir.for-item-scope " + functionName +
+                              " item=%" + localName +
+                              " mode=" + mode +
+                              " iterable=" + iterable +
+                              " scope=body-line:" + std::to_string(node.lineNo));
       summary.mirNodes.insert("mir.branch " + functionName + " kind=for item=%" + localName + " mode=" + mode + " iterable=" + iterable + " then=for.body else=for.exit");
       summary.mirNodes.insert("mir.local-slot " + functionName + " %" + localName + " mutable=" + std::string(mode == "mut" ? "true" : "false") + " type=iterator-item");
+      emitAccessProof(functionName, "for-iterable", iterableMode, iterable, span);
       emitInitializationState(functionName, localName, "iterator-item", "for-binding", span);
-      if (mode == "move") {
+      emitOwnershipState(functionName, localName, "iterator-item", "available", "for-binding", span);
+      if (iterableMode == "move") {
         const std::string subject = ownershipSubjectFromOperand(iterable);
         emitOwnershipState(functionName,
                            subject,
@@ -13412,11 +16479,16 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                            span);
       }
       summary.llvmNodes.insert("llvm.loop @" + functionName + " kind=for mode=" + mode + " iterable=" + iterable + " source=mir.loop");
+      summary.llvmNodes.insert("llvm.for-access-preview @" + functionName + " item=" + localName + " itemMode=" + mode + " iterable=" + iterable + " iterableMode=" + iterableMode + " source=mir.for-access");
+      summary.llvmNodes.insert("llvm.for-item-scope-preview @" + functionName +
+                               " item=" + localName +
+                               " scope=body-line:" + std::to_string(node.lineNo) +
+                               " source=mir.for-item-scope");
       summary.llvmNodes.insert("llvm.branch @" + functionName + " kind=for mode=" + mode + " iterable=" + iterable + " source=mir.branch");
     } else if (node.kind == "stmt.match") {
-      const std::string mode = nodeFieldFact(node, "mode", node.generic.empty() ? "read" : node.generic);
+      const std::string mode = nodeFieldFact(node, "mode", "read");
       activeMatchMode[node.name] = mode;
-      const std::string scrutinee = nodeFieldFact(node, "scrutinee", nodeScrutineeFact(node, node.params));
+      const std::string scrutinee = nodeFieldFact(node, "scrutinee", nodeFieldFact(node, "condition", "unknown"));
       activeMatchScrutinee[node.name] = scrutinee;
       const std::string expr = nodeExpressionFact(node, scrutinee);
       summary.hirNodes.insert("hir.match " + node.name + " mode=" + mode + " scrutinee=" + scrutinee + " span=" + span);
@@ -13439,31 +16511,32 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.llvmNodes.insert("llvm.switch-preview @" + node.name + " mode=" + mode + " scrutinee=" + scrutinee + " arms=" + arms);
     } else if (node.kind == "stmt.match-arm") {
       const std::string functionName = functionNameForNode(node);
-      const std::string pattern = nodePatternFact(node, localNameForNode(node));
-      const std::string guard = nodeGuardFact(node, "none");
+      const std::string pattern = nodeFieldFact(node, "pattern", localNameForNode(node));
+      const std::string guard = nodeFieldFact(node, "guard", "none");
       const std::string mode = activeMatchMode.count(functionName) ? activeMatchMode[functionName] : "read";
       const std::string scrutinee = activeMatchScrutinee.count(functionName) ? activeMatchScrutinee[functionName] : "unknown";
-      const std::string body = nodeFieldFact(node, "expr", node.params);
+      const std::string body = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, body);
       summary.hirNodes.insert("hir.match-arm " + functionName + " pattern=" + pattern + " guard=" + guard + " expr=" + body + " span=" + span);
       emitCtfeStepFacts(functionName, "match-arm", pattern,
                         "guard=" + guard + " body=" + body,
                         span);
       emitEnumPayloadAccessFacts(functionName, "match-arm", pattern, mode, scrutinee, span);
+      emitPatternBindingLocals(functionName, "match-arm", pattern, mode, scrutinee, "line:" + std::to_string(node.lineNo), span);
       emitMirExpressionFacts(functionName, expr, span);
-      if (!node.returnType.empty()) emitMirExpressionFacts(functionName, node.returnType, span);
+      if (guard != "none") emitMirExpressionFacts(functionName, guard, span);
       summary.mirNodes.insert("mir.match-arm " + functionName + " pattern=" + pattern + " guard=" + guard + " body=" + body);
       if (startsWith(body, "return-expr:")) {
         const std::string value = body.substr(12);
         summary.mirNodes.insert("mir.match-arm-return " + functionName + " pattern=" + pattern + " value=" + value);
         summary.llvmNodes.insert("llvm.match-arm-return-preview @" + functionName + " pattern=" + pattern + " value=" + value);
       }
-      if (!node.returnType.empty()) {
-        summary.mirNodes.insert("mir.branch " + functionName + " kind=match-guard pattern=" + pattern + " condition=" + node.returnType);
-        summary.llvmNodes.insert("llvm.branch @" + functionName + " kind=match-guard pattern=" + pattern + " condition=" + node.returnType + " source=mir.branch");
+      if (guard != "none") {
+        summary.mirNodes.insert("mir.branch " + functionName + " kind=match-guard pattern=" + pattern + " condition=" + guard);
+        summary.llvmNodes.insert("llvm.branch @" + functionName + " kind=match-guard pattern=" + pattern + " condition=" + guard + " source=mir.branch");
       }
     } else if (node.kind == "stmt.try") {
-      const std::string value = nodeFieldFact(node, "expr", node.params);
+      const std::string value = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, value);
       summary.hirNodes.insert("hir.try " + node.name + " expr=" + value + " span=" + span);
       emitMirExpressionFacts(node.name, expr, span);
@@ -13473,7 +16546,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                               " ok=continue err=return cleanup=" + cleanupStateForFunction(node.name));
       summary.llvmNodes.insert("llvm.branch @" + node.name + " kind=try expr=" + value + " source=mir.verifier-try");
     } else if (node.kind == "stmt.break") {
-      const std::string value = nodeFieldFact(node, "expr", node.params);
+      const std::string value = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, value);
       summary.hirNodes.insert("hir.break " + node.name + " expr=" + value + " span=" + span);
       emitMirExpressionFacts(node.name, expr, span);
@@ -13486,7 +16559,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                               " kind=continue target=loop.header");
       summary.llvmNodes.insert("llvm.branch @" + node.name + " kind=continue target=loop.header source=mir.terminator");
     } else if (node.kind == "stmt.expr") {
-      const std::string value = nodeFieldFact(node, "expr", node.params);
+      const std::string value = nodeFieldFact(node, "expr", "unit");
       const std::string expr = nodeExpressionFact(node, value);
       summary.hirNodes.insert("hir.expr " + node.name + " expr=" + value + " span=" + span);
       emitMirExpressionFacts(node.name, expr, span);
@@ -16312,7 +19385,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     const std::regex returnMatchPattern(R"(^\s*return\s+match\s+(.+?)\s*\{\s*$)");
     const std::regex ifPatternBindingPattern(R"(^\s*if\s*\((.+)\s+is\s+(?:(move|mut)\s+)?(.+)\)\s*\{\s*$)");
     const std::regex whilePatternBindingPattern(R"(^\s*while\s*\((.+)\s+is\s+(?:(move|mut)\s+)?(.+)\)\s*\{\s*$)");
-    const std::regex forRangePattern(R"(^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?)(\.\.=|\.\.)(.+?)\s*\{\s*$)");
+    const std::regex forRangePattern(R"(^\s*for\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?)(\.\.=|\.\.)(.+?)\s*\)\s*\{\s*$)");
     const std::regex breakPattern(R"(^\s*break(?:\s+(.+?))?\s*;?\s*$)");
     const std::regex continuePattern(R"(^\s*continue\s*;?\s*$)");
     const std::regex tryStatementPattern(R"(^\s*try\s+(.+?)\s*;?\s*$)");
@@ -17327,8 +20400,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       std::size_t candidateIndex = 0;
       for (const auto &node : nodesIt->second) {
         if (node.lineNo != lineNo || node.kind != "expr.literal") continue;
-        if ((astField(node, "expr").empty() ? node.params : astField(node, "expr")) != "char-literal") continue;
-        if ((astField(node, "literalKind").empty() ? node.generic : astField(node, "literalKind")) != "char") continue;
+        if (astField(node, "expr") != "char-literal") continue;
+        if (astField(node, "literalKind") != "char") continue;
         if (candidateIndex++ < cursor) continue;
         cursor = candidateIndex;
         const std::string codepoint = astField(node, "codepoint");
@@ -17354,7 +20427,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         std::size_t &argCursor = nativeAstArgCursors[argCursorKey];
         for (std::size_t consumed = 0; consumed < expectedArgCount && argCursor < argsIt->second.size(); ++consumed) {
           const auto &arg = argsIt->second[argCursor++];
-          const std::string argFact = astField(arg, "expr").empty() ? arg.params : astField(arg, "expr");
+          const std::string argFact = astField(arg, "expr");
+          if (argFact.empty()) return std::nullopt;
           auto loweredArg = self(self, functionName, arg.lineNo, argFact);
           if (!loweredArg) return std::nullopt;
           args.push_back(*loweredArg);
@@ -17383,12 +20457,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       if (fieldInits.empty()) return std::nullopt;
       std::string source = constructor + " { ";
       for (std::size_t i = 0; i < fieldInits.size(); ++i) {
-        const std::string fieldName = astField(fieldInits[i], "field").empty()
-                                          ? fieldInits[i].returnType
-                                          : astField(fieldInits[i], "field");
-        const std::string fieldExpr = astField(fieldInits[i], "expr").empty()
-                                          ? fieldInits[i].params
-                                          : astField(fieldInits[i], "expr");
+        const std::string fieldName = astField(fieldInits[i], "field");
+        const std::string fieldExpr = astField(fieldInits[i], "expr");
         auto fieldSource = self(self, functionName, fieldInits[i].lineNo, fieldExpr);
         if (fieldName.empty() || !fieldSource) return std::nullopt;
         if (i != 0) source += ", ";
@@ -17419,7 +20489,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         std::size_t &argCursor = nativeAstArgCursors[argCursorKey];
         for (std::size_t consumed = 0; consumed < expectedArgCount && argCursor < argsIt->second.size(); ++consumed) {
           const auto &arg = argsIt->second[argCursor++];
-          const std::string argFact = astField(arg, "expr").empty() ? arg.params : astField(arg, "expr");
+          const std::string argFact = astField(arg, "expr");
+          if (argFact.empty()) return std::nullopt;
           auto loweredArg = self(self, functionName, arg.lineNo, argFact);
           if (!loweredArg) return std::nullopt;
           args.push_back(*loweredArg);
@@ -17442,9 +20513,9 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       std::string receiver;
       for (const auto &node : nodesIt->second) {
         if (node.lineNo != lineNo || node.kind != "expr.method-call") continue;
-        const std::string nodeMethod = astField(node, "method").empty() ? node.returnType : astField(node, "method");
+        const std::string nodeMethod = astField(node, "method");
         if (nodeMethod != method) continue;
-        receiver = astField(node, "receiver").empty() ? node.params : astField(node, "receiver");
+        receiver = astField(node, "receiver");
         break;
       }
       if (!isPathDependencyCallReceiver(receiver)) return std::nullopt;
@@ -17460,7 +20531,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         std::size_t &argCursor = nativeAstArgCursors[argCursorKey];
         for (std::size_t consumed = 0; consumed < expectedArgCount && argCursor < argsIt->second.size(); ++consumed) {
           const auto &arg = argsIt->second[argCursor++];
-          const std::string argFact = astField(arg, "expr").empty() ? arg.params : astField(arg, "expr");
+          const std::string argFact = astField(arg, "expr");
+          if (argFact.empty()) return std::nullopt;
           auto loweredArg = self(self, functionName, arg.lineNo, argFact);
           if (!loweredArg) return std::nullopt;
           args.push_back(*loweredArg);
@@ -17489,12 +20561,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       if (fieldInits.empty()) return std::nullopt;
       std::string source = typeName + " { ";
       for (std::size_t i = 0; i < fieldInits.size(); ++i) {
-        const std::string fieldName = astField(fieldInits[i], "field").empty()
-                                          ? fieldInits[i].returnType
-                                          : astField(fieldInits[i], "field");
-        const std::string fieldExpr = astField(fieldInits[i], "expr").empty()
-                                          ? fieldInits[i].params
-                                          : astField(fieldInits[i], "expr");
+        const std::string fieldName = astField(fieldInits[i], "field");
+        const std::string fieldExpr = astField(fieldInits[i], "expr");
         auto fieldSource = self(self, functionName, fieldInits[i].lineNo, fieldExpr);
         if (fieldName.empty() || !fieldSource) return std::nullopt;
         if (i != 0) source += ", ";
@@ -17512,12 +20580,12 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       std::size_t candidateIndex = 0;
       for (const auto &node : nodesIt->second) {
         if (node.lineNo != lineNo || node.kind != targetKind) continue;
-        const std::string op = astField(node, "op").empty() ? node.generic : astField(node, "op");
+        const std::string op = astField(node, "op");
         if (expr != (startsWith(expr, "compare:") ? "compare:" + op : "binary:" + op)) continue;
         if (candidateIndex++ < cursor) continue;
         cursor = candidateIndex;
-        const std::string leftFact = astField(node, "left").empty() ? node.params : astField(node, "left");
-        const std::string rightFact = astField(node, "right").empty() ? node.returnType : astField(node, "right");
+        const std::string leftFact = astField(node, "left");
+        const std::string rightFact = astField(node, "right");
         auto left = self(self, functionName, node.lineNo, leftFact);
         auto right = self(self, functionName, node.lineNo, rightFact);
         if (!left || !right || op.empty()) return std::nullopt;
@@ -17534,11 +20602,11 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       std::size_t candidateIndex = 0;
       for (const auto &node : nodesIt->second) {
         if (node.lineNo != lineNo || node.kind != "expr.prefix") continue;
-        const std::string op = astField(node, "op").empty() ? node.generic : astField(node, "op");
+        const std::string op = astField(node, "op");
         if (op != expectedOp) continue;
         if (candidateIndex++ < cursor) continue;
         cursor = candidateIndex;
-        const std::string operandFact = astField(node, "operand").empty() ? node.params : astField(node, "operand");
+        const std::string operandFact = astField(node, "operand");
         auto operand = self(self, functionName, node.lineNo, operandFact);
         if (!operand || op.empty()) return std::nullopt;
         return op + *operand;
@@ -17616,7 +20684,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       if (node.kind == "stmt.if") {
         exprFact = astField(node, "condition").empty() ? astField(node, "expr") : astField(node, "condition");
       } else {
-        exprFact = astField(node, "expr").empty() ? node.params : astField(node, "expr");
+        exprFact = astField(node, "expr");
       }
       if (exprFact.empty()) continue;
       const auto exprSource = nativeAstExprSource(nativeAstExprSource, functionName, node.lineNo, exprFact);
@@ -17666,8 +20734,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         }();
         for (const auto &node : nodesIt->second) {
           if (node.lineNo != lineNo || node.kind != "expr.literal") continue;
-          const std::string nodeFact = astField(node, "expr").empty() ? node.params : astField(node, "expr");
-          const std::string literalKind = astField(node, "literalKind").empty() ? node.generic : astField(node, "literalKind");
+          const std::string nodeFact = astField(node, "expr");
+          const std::string literalKind = astField(node, "literalKind");
           if (nodeFact == fact && literalKind == expectedLiteralKind) return true;
         }
         return false;
@@ -17676,7 +20744,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         const std::string name = fact.substr(5);
         for (const auto &node : nodesIt->second) {
           if (node.lineNo != lineNo || node.kind != "expr.name") continue;
-          const std::string nodeName = astField(node, "name").empty() ? node.params : astField(node, "name");
+          const std::string nodeName = astField(node, "name");
           if (nodeName == name) return true;
         }
         return false;
@@ -17689,8 +20757,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         const std::string field = access.substr(dot + 1);
         for (const auto &node : nodesIt->second) {
           if (node.lineNo != lineNo || node.kind != "expr.field-access") continue;
-          const std::string nodeBase = astField(node, "base").empty() ? node.params : astField(node, "base");
-          const std::string nodeField = astField(node, "field").empty() ? node.returnType : astField(node, "field");
+          const std::string nodeBase = astField(node, "base");
+          const std::string nodeField = astField(node, "field");
           const std::string baseExpr = astField(node, "baseExpr").empty()
                                            ? (nodeBase.empty() ? std::string{} : "name:" + nodeBase)
                                            : astField(node, "baseExpr");
@@ -17702,7 +20770,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         const std::string callee = fact.substr(5);
         for (const auto &node : nodesIt->second) {
           if (node.lineNo != lineNo || node.kind != "expr.call") continue;
-          const std::string nodeCallee = astField(node, "callee").empty() ? node.params : astField(node, "callee");
+          const std::string nodeCallee = astField(node, "callee");
           if (nodeCallee == callee) return true;
         }
         return false;
@@ -17712,9 +20780,9 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         if (!candidateCallees.count(method)) return false;
         for (const auto &node : nodesIt->second) {
           if (node.lineNo != lineNo || node.kind != "expr.method-call") continue;
-          const std::string nodeMethod = astField(node, "method").empty() ? node.returnType : astField(node, "method");
+          const std::string nodeMethod = astField(node, "method");
           if (nodeMethod != method) continue;
-          const std::string receiver = astField(node, "receiver").empty() ? node.params : astField(node, "receiver");
+          const std::string receiver = astField(node, "receiver");
           if (isPathDependencyCallReceiver(receiver)) return true;
         }
         return false;
@@ -17723,7 +20791,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         const std::string typeName = normalizeSignatureType(fact.substr(15));
         for (const auto &node : nodesIt->second) {
           if (node.lineNo != lineNo || node.kind != "expr.struct-literal") continue;
-          const std::string nodeType = normalizeSignatureType(astField(node, "type").empty() ? node.generic : astField(node, "type"));
+          const std::string nodeType = normalizeSignatureType(astField(node, "type"));
           if (nodeType == typeName) return true;
         }
         return false;
@@ -17734,10 +20802,10 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         const std::string expectedOp = fact.substr(compare ? 8 : 7);
         for (const auto &node : nodesIt->second) {
           if (node.lineNo != lineNo || node.kind != expectedKind) continue;
-          const std::string op = astField(node, "op").empty() ? node.generic : astField(node, "op");
+          const std::string op = astField(node, "op");
           if (op != expectedOp) continue;
-          const std::string left = astField(node, "left").empty() ? node.params : astField(node, "left");
-          const std::string right = astField(node, "right").empty() ? node.returnType : astField(node, "right");
+          const std::string left = astField(node, "left");
+          const std::string right = astField(node, "right");
           const bool leftOk = startsWith(left, "binary:") || startsWith(left, "compare:") || self(self, lineNo, left);
           const bool rightOk = startsWith(right, "binary:") || startsWith(right, "compare:") || self(self, lineNo, right);
           if (leftOk && rightOk) return true;
@@ -17748,7 +20816,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     };
     for (const auto &stmt : statements) {
       if (returned) return std::nullopt;
-      const std::string exprFact = astField(stmt, "expr").empty() ? stmt.params : astField(stmt, "expr");
+      const std::string exprFact = astField(stmt, "expr");
       if (!hasAggregateI32ExprNode(hasAggregateI32ExprNode, stmt.lineNo, exprFact)) return std::nullopt;
       auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, stmt.lineNo, exprFact);
       if (!exprSource) return std::nullopt;
@@ -17820,8 +20888,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role != "if-then" || stmtKind != "return") return std::nullopt;
         if (thenReturn) return std::nullopt;
         thenReturn = node;
@@ -17953,27 +21021,27 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         const std::string explicitFact = astField(node, "expr");
         if (!explicitFact.empty()) return explicitFact;
         if (node.kind == "expr.compare") {
-          const std::string op = astField(node, "op").empty() ? node.generic : astField(node, "op");
+          const std::string op = astField(node, "op");
           return op.empty() ? std::string{} : "compare:" + op;
         }
         if (node.kind == "expr.call") {
-          const std::string callee = astField(node, "callee").empty() ? node.params : astField(node, "callee");
+          const std::string callee = astField(node, "callee");
           return callee.empty() ? std::string{} : "call:" + callee;
         }
         if (node.kind == "expr.binary") {
-          const std::string op = astField(node, "op").empty() ? node.generic : astField(node, "op");
+          const std::string op = astField(node, "op");
           return op.empty() ? std::string{} : "binary:" + op;
         }
         if (node.kind == "expr.prefix") {
-          const std::string op = astField(node, "op").empty() ? node.generic : astField(node, "op");
+          const std::string op = astField(node, "op");
           return op.empty() ? std::string{} : "prefix:" + op;
         }
         if (node.kind == "expr.name") {
-          const std::string name = astField(node, "name").empty() ? node.params : astField(node, "name");
+          const std::string name = astField(node, "name");
           return name.empty() ? std::string{} : "name:" + name;
         }
         if (node.kind == "expr.literal") {
-          return node.params;
+          return astField(node, "expr");
         }
         return std::string{};
       };
@@ -18051,22 +21119,22 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       const std::string explicitFact = astField(node, "expr");
       if (!explicitFact.empty()) return explicitFact;
       if (node.kind == "expr.binary") {
-        const std::string op = astField(node, "op").empty() ? node.generic : astField(node, "op");
+        const std::string op = astField(node, "op");
         return op.empty() ? std::string{} : "binary:" + op;
       }
       if (node.kind == "expr.prefix") {
-        const std::string op = astField(node, "op").empty() ? node.generic : astField(node, "op");
+        const std::string op = astField(node, "op");
         return op.empty() ? std::string{} : "prefix:" + op;
       }
       if (node.kind == "expr.call") {
-        const std::string callee = astField(node, "callee").empty() ? node.params : astField(node, "callee");
+        const std::string callee = astField(node, "callee");
         return callee.empty() ? std::string{} : "call:" + callee;
       }
       if (node.kind == "expr.name") {
-        const std::string name = astField(node, "name").empty() ? node.params : astField(node, "name");
+        const std::string name = astField(node, "name");
         return name.empty() ? std::string{} : "name:" + name;
       }
-      if (node.kind == "expr.literal") return node.params;
+      if (node.kind == "expr.literal") return astField(node, "expr");
       return std::string{};
     };
     const std::string expectedKind =
@@ -18129,8 +21197,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role != "if-then" || stmtKind != "return") return std::nullopt;
         thenReturns.push_back(node);
       }
@@ -18176,7 +21244,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       if (explicitType.empty()) {
         explicitType = inferNativeAstLocalUseType(decl.name, nodesIt->second, localName, stmt.lineNo, locals);
       }
-      const std::string exprFact = astField(stmt, "expr").empty() ? stmt.params : astField(stmt, "expr");
+      const std::string exprFact = astField(stmt, "expr");
       auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, stmt.lineNo, exprFact);
       if (localName.empty() || (!explicitType.empty() && !isNativeScalarType(explicitType)) || !exprSource) return false;
       auto lowered = lowerNativeI32Expr(*exprSource,
@@ -18210,9 +21278,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
                                             ? astField(ifStmt, "expr")
                                             : astField(ifStmt, "condition");
       auto conditionSource = nativeAstExprSource(nativeAstExprSource, decl.name, ifStmt.lineNo, conditionFact);
-      const std::string thenFact = astField(thenReturn, "expr").empty()
-                                       ? thenReturn.params
-                                       : astField(thenReturn, "expr");
+      const std::string thenFact = astField(thenReturn, "expr");
       auto thenSource = nativeAstExprSource(nativeAstExprSource, decl.name, thenReturn.lineNo, thenFact);
       if (!conditionSource || !thenSource) return std::nullopt;
       auto loweredCondition = lowerNativeI32Condition(*conditionSource,
@@ -18247,9 +21313,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       body += "  ret i32 " + loweredThen.value + "\n";
       body += contLabel + ":\n";
     }
-    const std::string returnFact = astField(*fallbackReturn, "expr").empty()
-                                       ? fallbackReturn->params
-                                       : astField(*fallbackReturn, "expr");
+    const std::string returnFact = astField(*fallbackReturn, "expr");
     auto returnSource = nativeAstExprSource(nativeAstExprSource, decl.name, fallbackReturn->lineNo, returnFact);
     if (!returnSource) return std::nullopt;
     auto loweredReturn = lowerNativeI32Expr(*returnSource,
@@ -18298,9 +21362,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     }
 
     const ParsedAstNode &returnStmt = statements[0];
-    const std::string exprFact = astField(returnStmt, "expr").empty()
-                                     ? returnStmt.params
-                                     : astField(returnStmt, "expr");
+    const std::string exprFact = astField(returnStmt, "expr");
     auto hasAggregateReturnExprNode = [&]() {
       const std::string expectedKind =
           startsWith(exprFact, "struct-literal:") ? "expr.struct-literal"
@@ -18310,18 +21372,18 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       if (expectedKind.empty()) return false;
       for (const auto &node : nodesIt->second) {
         if (node.lineNo != returnStmt.lineNo || node.kind != expectedKind) continue;
-        const std::string nodeFact = astField(node, "expr").empty() ? node.expression : astField(node, "expr");
+        const std::string nodeFact = astField(node, "expr");
         if (!nodeFact.empty()) return nodeFact == exprFact;
         if (node.kind == "expr.struct-literal") {
-          const std::string typeName = astField(node, "type").empty() ? node.generic : astField(node, "type");
+          const std::string typeName = astField(node, "type");
           return "struct-literal:" + normalizeSignatureType(typeName) == exprFact;
         }
         if (node.kind == "expr.call") {
-          const std::string callee = astField(node, "callee").empty() ? node.params : astField(node, "callee");
+          const std::string callee = astField(node, "callee");
           return "call:" + callee == exprFact;
         }
         if (node.kind == "expr.name") {
-          const std::string name = astField(node, "name").empty() ? node.params : astField(node, "name");
+          const std::string name = astField(node, "name");
           return "name:" + name == exprFact;
         }
       }
@@ -18384,7 +21446,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     std::string body;
     for (const auto &stmt : statements) {
       if (returned) return std::nullopt;
-      const std::string exprFact = astField(stmt, "expr").empty() ? stmt.params : astField(stmt, "expr");
+      const std::string exprFact = astField(stmt, "expr");
       auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, stmt.lineNo, exprFact);
       if (!exprSource) return std::nullopt;
       if (stmt.kind == "stmt.val") {
@@ -18484,7 +21546,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       if (stmt.kind == "stmt.var") {
         const std::string localName = astField(stmt, "name").empty() ? nativeAstLocalName(stmt) : astField(stmt, "name");
         const std::string explicitType = normalizeSignatureType(astField(stmt, "type"));
-        const std::string exprFact = astField(stmt, "expr").empty() ? stmt.params : astField(stmt, "expr");
+        const std::string exprFact = astField(stmt, "expr");
         auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, stmt.lineNo, exprFact);
         if (localName.empty() || explicitType.empty() || !isNativeScalarType(explicitType) || !exprSource) return std::nullopt;
         auto lowered = lowerNativeI32Expr(*exprSource,
@@ -18505,7 +21567,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       } else if (stmt.kind == "stmt.assign") {
         const std::string localName = astField(stmt, "target").empty() ? nativeAstLocalName(stmt) : astField(stmt, "target");
         const std::string assignOp = astField(stmt, "op").empty() ? "=" : astField(stmt, "op");
-        const std::string exprFact = astField(stmt, "expr").empty() ? stmt.params : astField(stmt, "expr");
+        const std::string exprFact = astField(stmt, "expr");
         auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, stmt.lineNo, exprFact);
         if (!exprSource ||
             !emitNativeScalarAssignmentIr(body,
@@ -18523,7 +21585,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         }
         if (assignOp != "=") sawCompoundAssignment = true;
       } else if (stmt.kind == "stmt.return") {
-        const std::string exprFact = astField(stmt, "expr").empty() ? stmt.params : astField(stmt, "expr");
+        const std::string exprFact = astField(stmt, "expr");
         auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, stmt.lineNo, exprFact);
         if (!exprSource) return std::nullopt;
         auto lowered = lowerNativeI32Expr(*exprSource,
@@ -18567,8 +21629,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role != "while-body" || stmtKind != "assign") return std::nullopt;
         bodyAssignments.push_back(node);
       }
@@ -18723,8 +21785,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role == "while-body" && stmtKind == "assign") bodyAssignments.push_back(node);
         else if (role == "while-body" && stmtKind == "if") bodyIfs.push_back(node);
         else if (role == "if-then" && stmtKind == "continue") thenContinues.push_back(node);
@@ -18927,8 +21989,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role != "for-body" || stmtKind != "assign") return std::nullopt;
         bodyAssignments.push_back(node);
       }
@@ -18960,7 +22022,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       }
     }
     if (!foundRange) return std::nullopt;
-    const std::string rangeOp = astField(rangeExpr, "op").empty() ? rangeExpr.generic : astField(rangeExpr, "op");
+    const std::string rangeOp = astField(rangeExpr, "op");
     const bool closedRange = rangeOp == "..=";
     if (!closedRange && rangeOp != "..") return std::nullopt;
 
@@ -19001,8 +22063,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     if (!emitVar(statements[0])) return std::nullopt;
 
     const std::string itemName = astField(forStmt, "item").empty() ? nativeAstLocalName(forStmt) : astField(forStmt, "item");
-    const std::string leftFact = astField(rangeExpr, "left").empty() ? rangeExpr.params : astField(rangeExpr, "left");
-    const std::string rightFact = astField(rangeExpr, "right").empty() ? rangeExpr.returnType : astField(rangeExpr, "right");
+    const std::string leftFact = astField(rangeExpr, "left");
+    const std::string rightFact = astField(rangeExpr, "right");
     auto startSource = nativeAstExprSource(nativeAstExprSource, decl.name, rangeExpr.lineNo, leftFact);
     auto endSource = nativeAstExprSource(nativeAstExprSource, decl.name, rangeExpr.lineNo, rightFact);
     if (itemName.empty() || !startSource || !endSource) return std::nullopt;
@@ -19131,8 +22193,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role == "for-body" && stmtKind == "assign") bodyAssignments.push_back(node);
         else if (role == "for-body" && stmtKind == "if") bodyIfs.push_back(node);
         else if (role == "if-then" && stmtKind == "continue") thenContinues.push_back(node);
@@ -19176,7 +22238,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       }
     }
     if (!foundRange) return std::nullopt;
-    const std::string rangeOp = astField(rangeExpr, "op").empty() ? rangeExpr.generic : astField(rangeExpr, "op");
+    const std::string rangeOp = astField(rangeExpr, "op");
     const bool closedRange = rangeOp == "..=";
     if (!closedRange && rangeOp != "..") return std::nullopt;
 
@@ -19213,8 +22275,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     locals[localName] = NativeI32Local{true, localPtr, localType};
 
     const std::string itemName = astField(forStmt, "item").empty() ? nativeAstLocalName(forStmt) : astField(forStmt, "item");
-    const std::string leftFact = astField(rangeExpr, "left").empty() ? rangeExpr.params : astField(rangeExpr, "left");
-    const std::string rightFact = astField(rangeExpr, "right").empty() ? rangeExpr.returnType : astField(rangeExpr, "right");
+    const std::string leftFact = astField(rangeExpr, "left");
+    const std::string rightFact = astField(rangeExpr, "right");
     auto startSource = nativeAstExprSource(nativeAstExprSource, decl.name, rangeExpr.lineNo, leftFact);
     auto endSource = nativeAstExprSource(nativeAstExprSource, decl.name, rangeExpr.lineNo, rightFact);
     if (itemName.empty() || !startSource || !endSource) return std::nullopt;
@@ -19370,8 +22432,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role != "while-body" || stmtKind != "return") return std::nullopt;
         bodyReturns.push_back(node);
       }
@@ -19463,9 +22525,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     const std::string bodyExprFact = astField(bodyReturns[0], "expr").empty()
                                          ? bodyReturns[0].params
                                          : astField(bodyReturns[0], "expr");
-    const std::string fallbackExprFact = astField(*fallbackReturn, "expr").empty()
-                                             ? fallbackReturn->params
-                                             : astField(*fallbackReturn, "expr");
+    const std::string fallbackExprFact = astField(*fallbackReturn, "expr");
     auto bodyReturnSource = nativeAstExprSource(nativeAstExprSource, decl.name, bodyReturns[0].lineNo, bodyExprFact);
     auto fallbackReturnSource = nativeAstExprSource(nativeAstExprSource, decl.name, fallbackReturn->lineNo, fallbackExprFact);
     if (!bodyReturnSource || !fallbackReturnSource) return std::nullopt;
@@ -19535,8 +22595,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role != "while-body" || stmtKind != "assign") return std::nullopt;
         bodyAssignments.push_back(node);
       }
@@ -19741,7 +22801,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       const ParsedAstNode &stmt = statements[i];
       if (stmt.kind != "stmt.val") return std::nullopt;
       const std::string localName = astField(stmt, "name").empty() ? nativeAstLocalName(stmt) : astField(stmt, "name");
-      const std::string exprFact = astField(stmt, "expr").empty() ? stmt.params : astField(stmt, "expr");
+      const std::string exprFact = astField(stmt, "expr");
       auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, stmt.lineNo, exprFact);
       if (localName.empty() || !exprSource) return std::nullopt;
       auto aggregate = lowerNativeAggregateExpr(*exprSource,
@@ -19842,17 +22902,13 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     }
 
     const ParsedAstNode &returnStmt = statements.back();
-    const std::string returnExprFact = astField(returnStmt, "expr").empty()
-                                           ? returnStmt.params
-                                           : astField(returnStmt, "expr");
+    const std::string returnExprFact = astField(returnStmt, "expr");
     auto hasReturnConstructorNode = [&]() {
       const auto constructorMatches = [&](const ParsedAstNode &node, const std::string &constructor) {
-        const std::string nodeConstructor = astField(node, "constructor").empty()
-                                                ? node.pattern
-                                                : astField(node, "constructor");
+        const std::string nodeConstructor = astField(node, "constructor");
         if (!nodeConstructor.empty()) return nodeConstructor == constructor;
-        const std::string target = astField(node, "targetType").empty() ? node.generic : astField(node, "targetType");
-        const std::string method = astField(node, "method").empty() ? node.params : astField(node, "method");
+        const std::string target = astField(node, "targetType");
+        const std::string method = astField(node, "method");
         return !target.empty() && !method.empty() && target + "." + method == constructor;
       };
       if (startsWith(returnExprFact, "type-static-call:")) {
@@ -19900,8 +22956,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       std::string constructor;
       for (const auto &node : nodesIt->second) {
         if (node.lineNo != returnStmt.lineNo || node.kind != "expr.type-static-call") continue;
-        const std::string target = astField(node, "targetType").empty() ? node.generic : astField(node, "targetType");
-        const std::string method = astField(node, "method").empty() ? node.name : astField(node, "method");
+        const std::string target = astField(node, "targetType");
+        const std::string method = astField(node, "method");
         if (target.empty() || method.empty()) return std::nullopt;
         constructor = target + "." + method;
         break;
@@ -19911,7 +22967,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       const auto argsIt = nativeAstArgsByFunctionLine.find(decl.name + ":" + std::to_string(returnStmt.lineNo));
       if (argsIt != nativeAstArgsByFunctionLine.end()) {
         for (const auto &arg : argsIt->second) {
-          const std::string argFact = astField(arg, "expr").empty() ? arg.params : astField(arg, "expr");
+          const std::string argFact = astField(arg, "expr");
           auto argSource = nativeAstExprSource(nativeAstExprSource, decl.name, arg.lineNo, argFact);
           if (!argSource) return std::nullopt;
           args.push_back(*argSource);
@@ -19973,8 +23029,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role != "if-then" || stmtKind != "return") return std::nullopt;
         if (thenReturn) return std::nullopt;
         thenReturn = node;
@@ -20332,8 +23388,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (stmtKind != "return") return std::nullopt;
         if (role == "if-then") {
           if (thenReturn) return std::nullopt;
@@ -20472,9 +23528,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       }
     }
 
-    const std::string scrutineeFact = astField(matches.front(), "scrutinee").empty()
-                                          ? matches.front().scrutinee
-                                          : astField(matches.front(), "scrutinee");
+    const std::string scrutineeFact = astField(matches.front(), "scrutinee");
     auto scrutineeSource = nativeAstExprSource(nativeAstExprSource, decl.name, matches.front().lineNo, scrutineeFact);
     if (!scrutineeSource) return std::nullopt;
     auto scrutinee = locals.find(*scrutineeSource);
@@ -20487,8 +23541,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     std::string matchEnumType = scrutinee->second.typeName;
     for (const auto &armNode : arms) {
       NativeMatchArm arm;
-      const std::string pattern = astField(armNode, "pattern").empty() ? armNode.pattern : astField(armNode, "pattern");
-      const std::string exprFact = astField(armNode, "expr").empty() ? armNode.params : astField(armNode, "expr");
+      const std::string pattern = astField(armNode, "pattern");
+      const std::string exprFact = astField(armNode, "expr");
       auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, armNode.lineNo, exprFact);
       if (pattern.empty() || !exprSource) return std::nullopt;
       arm.expr = *exprSource;
@@ -20558,9 +23612,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       }
     }
 
-    const std::string scrutineeFact = astField(matches.front(), "scrutinee").empty()
-                                          ? matches.front().scrutinee
-                                          : astField(matches.front(), "scrutinee");
+    const std::string scrutineeFact = astField(matches.front(), "scrutinee");
     auto scrutineeSource = nativeAstExprSource(nativeAstExprSource, decl.name, matches.front().lineNo, scrutineeFact);
     if (!scrutineeSource) return std::nullopt;
     auto scrutinee = locals.find(*scrutineeSource);
@@ -20573,8 +23625,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     std::string matchEnumType = scrutinee->second.typeName;
     for (const auto &armNode : arms) {
       NativeMatchArm arm;
-      const std::string pattern = astField(armNode, "pattern").empty() ? armNode.pattern : astField(armNode, "pattern");
-      std::string exprFact = astField(armNode, "expr").empty() ? armNode.params : astField(armNode, "expr");
+      const std::string pattern = astField(armNode, "pattern");
+      std::string exprFact = astField(armNode, "expr");
       if (!startsWith(exprFact, "return-expr:")) return std::nullopt;
       exprFact = exprFact.substr(12);
       auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, armNode.lineNo, exprFact);
@@ -20647,12 +23699,10 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       if (!startsWith(constructor, returnType + ".")) return false;
       for (const auto &node : nodesIt->second) {
         if (node.lineNo != returnStmt.lineNo || node.kind != expectedKind) continue;
-        const std::string nodeConstructor = astField(node, "constructor").empty()
-                                                ? node.pattern
-                                                : astField(node, "constructor");
+        const std::string nodeConstructor = astField(node, "constructor");
         if (!nodeConstructor.empty()) return nodeConstructor == constructor;
-        const std::string enumName = astField(node, "enum").empty() ? node.generic : astField(node, "enum");
-        const std::string variantName = astField(node, "variant").empty() ? node.params : astField(node, "variant");
+        const std::string enumName = astField(node, "enum");
+        const std::string variantName = astField(node, "variant");
         if (enumName + "." + variantName == constructor) return true;
       }
       return false;
@@ -20725,9 +23775,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       }
     }
 
-    const std::string scrutineeFact = astField(matches.front(), "scrutinee").empty()
-                                          ? matches.front().scrutinee
-                                          : astField(matches.front(), "scrutinee");
+    const std::string scrutineeFact = astField(matches.front(), "scrutinee");
     auto scrutineeSource = nativeAstExprSource(nativeAstExprSource, decl.name, matches.front().lineNo, scrutineeFact);
     if (!scrutineeSource) return std::nullopt;
     const auto aggregate = structLocals.find(*scrutineeSource);
@@ -20745,12 +23793,12 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
 
     for (const auto &armNode : arms) {
       NativeMatchArm arm;
-      const std::string pattern = astField(armNode, "pattern").empty() ? armNode.pattern : astField(armNode, "pattern");
-      const std::string exprFact = astField(armNode, "expr").empty() ? armNode.params : astField(armNode, "expr");
+      const std::string pattern = astField(armNode, "pattern");
+      const std::string exprFact = astField(armNode, "expr");
       auto exprSource = nativeAstExprSource(nativeAstExprSource, decl.name, armNode.lineNo, exprFact);
       if (pattern.empty() || !exprSource) return std::nullopt;
       arm.expr = *exprSource;
-      const std::string guardFact = astField(armNode, "guard").empty() ? armNode.guard : astField(armNode, "guard");
+      const std::string guardFact = astField(armNode, "guard");
       if (!guardFact.empty() && guardFact != "none") {
         auto guardSource = nativeAstExprSource(nativeAstExprSource, decl.name, armNode.lineNo, guardFact);
         if (!guardSource) return std::nullopt;
@@ -20809,8 +23857,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (stmtKind != "return") return std::nullopt;
         if (role == "if-then") {
           if (thenReturn) return std::nullopt;
@@ -20850,12 +23898,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     }
 
     const ParsedAstNode &ifPattern = controlStatements[0];
-    const std::string scrutineeFact = astField(ifPattern, "scrutinee").empty()
-                                          ? ifPattern.scrutinee
-                                          : astField(ifPattern, "scrutinee");
-    const std::string patternText = astField(ifPattern, "pattern").empty()
-                                        ? ifPattern.pattern
-                                        : astField(ifPattern, "pattern");
+    const std::string scrutineeFact = astField(ifPattern, "scrutinee");
+    const std::string patternText = astField(ifPattern, "pattern");
     auto scrutineeSource = nativeAstExprSource(nativeAstExprSource, decl.name, ifPattern.lineNo, scrutineeFact);
     auto pattern = parseNativeMatchPatternAlt(patternText);
     if (!scrutineeSource || !pattern || pattern->hasRange) return std::nullopt;
@@ -20890,12 +23934,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     auto tag = lowerNativePayloadEnumTag(aggregate->second, tempId);
     if (!tag.ok) return std::nullopt;
 
-    const std::string thenExprFact = astField(*thenReturn, "expr").empty()
-                                         ? thenReturn->params
-                                         : astField(*thenReturn, "expr");
-    const std::string elseExprFact = astField(*elseReturn, "expr").empty()
-                                         ? elseReturn->params
-                                         : astField(*elseReturn, "expr");
+    const std::string thenExprFact = astField(*thenReturn, "expr");
+    const std::string elseExprFact = astField(*elseReturn, "expr");
     auto thenSource = nativeAstExprSource(nativeAstExprSource, decl.name, thenReturn->lineNo, thenExprFact);
     auto elseSource = nativeAstExprSource(nativeAstExprSource, decl.name, elseReturn->lineNo, elseExprFact);
     if (!thenSource || !elseSource) return std::nullopt;
@@ -20960,8 +24000,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
         continue;
       }
       if (node.kind == "expr.control-body-stmt") {
-        const std::string role = astField(node, "role").empty() ? node.visibility : astField(node, "role");
-        const std::string stmtKind = astField(node, "kind").empty() ? node.generic : astField(node, "kind");
+        const std::string role = astField(node, "role");
+        const std::string stmtKind = astField(node, "kind");
         if (role != "if-then" || stmtKind != "return") return std::nullopt;
         if (thenReturn) return std::nullopt;
         thenReturn = node;
@@ -21005,12 +24045,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     }
 
     const ParsedAstNode &ifPattern = controlStatements[0];
-    const std::string scrutineeFact = astField(ifPattern, "scrutinee").empty()
-                                          ? ifPattern.scrutinee
-                                          : astField(ifPattern, "scrutinee");
-    const std::string patternText = astField(ifPattern, "pattern").empty()
-                                        ? ifPattern.pattern
-                                        : astField(ifPattern, "pattern");
+    const std::string scrutineeFact = astField(ifPattern, "scrutinee");
+    const std::string patternText = astField(ifPattern, "pattern");
     auto scrutineeSource = nativeAstExprSource(nativeAstExprSource, decl.name, ifPattern.lineNo, scrutineeFact);
     auto pattern = parseNativeMatchPatternAlt(patternText);
     if (!scrutineeSource || !pattern || pattern->hasRange) return std::nullopt;
@@ -21045,12 +24081,8 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     auto tag = lowerNativePayloadEnumTag(aggregate->second, tempId);
     if (!tag.ok) return std::nullopt;
 
-    const std::string thenExprFact = astField(*thenReturn, "expr").empty()
-                                         ? thenReturn->params
-                                         : astField(*thenReturn, "expr");
-    const std::string fallbackExprFact = astField(*fallbackReturn, "expr").empty()
-                                             ? fallbackReturn->params
-                                             : astField(*fallbackReturn, "expr");
+    const std::string thenExprFact = astField(*thenReturn, "expr");
+    const std::string fallbackExprFact = astField(*fallbackReturn, "expr");
     auto thenSource = nativeAstExprSource(nativeAstExprSource, decl.name, thenReturn->lineNo, thenExprFact);
     auto fallbackSource = nativeAstExprSource(nativeAstExprSource, decl.name, fallbackReturn->lineNo, fallbackExprFact);
     if (!thenSource || !fallbackSource) return std::nullopt;
@@ -22201,7 +25233,7 @@ std::set<std::string> previewCodegenFacts(const SourceText &caseSource, const st
     add("data.ptr noalias");
     add("data.ptr nocapture");
   }
-  if (contains(src, "for i in 0..data.len")) {
+  if (contains(src, "for (i in 0..data.len)")) {
     if (contains(expectSection, "before_opt")) add("boundsCheck(i, data.len)");
     add("rangeFact 0 <= i < data.len");
     add("load data[i]");

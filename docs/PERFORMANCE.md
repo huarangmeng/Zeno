@@ -161,21 +161,21 @@ MIR 必须显式记录：
 必须优化的形式：
 
 ```zn
-for i in 0..data.len {
+for (i in 0..data.len) {
     use(data[i]);
 }
 ```
 
 ```zn
 val tail = data.dropPrefix(4);
-for i in 0..tail.len {
+for (i in 0..tail.len) {
     use(tail[i]);
 }
 ```
 
 ```zn
 try mut out.tryReserve(input.len);
-for item in input {
+for (item in input) {
     mut out.push(item);
 }
 ```
@@ -263,7 +263,7 @@ scoped concurrency 是性能重要能力，因为它允许短期访问不逃逸�
 
 ```zn
 Thread.scope((mut scope) {
-    for mut shard in mut shards.splitDisjoint(workerCount) {
+    for (mut shard in mut shards.splitDisjoint(workerCount)) {
         scope.spawn(move () {
             processShard(mut shard);
         });

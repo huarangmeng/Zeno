@@ -348,7 +348,7 @@ LLVM 属性只能来自 MIR 中已证明的事实，例如唯一 `mut` 访问才
 - MIR 中非逃逸闭包应降低为局部环境或标量，不出现 `Box`、`Shared` 或 allocator call。
 - `okOrElse`、`unwrapOrElse` 和 `mapErr` 的 `OnceFn` 非逃逸闭包内联为分支，不污染成功热路径。
 - 核心连续集合的 `for` 遍历直接 lowering 为循环，不分配 iterator，不走接口派发。
-- 具体 `Iterator<T>` 的 `for move` 遍历静态派发 `next`，可内联。
+- 具体 `Iterator<T>` 的 `for (move item in iterator)` 遍历静态派发 `next`，可内联。
 - 访问检查除了无法证明的边界检查外都在编译期完成。
 - 典型 `ArraySlice<T>` / `Array<T>` / `Vector<T>` 循环中的冗余边界检查被消除。
 - `Map<K, V>` / `Set<T>` 默认实现不做每元素堆分配，预留容量成功后的批量插入不重复触发 rehash 慢路径。

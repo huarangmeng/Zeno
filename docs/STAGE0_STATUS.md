@@ -32,7 +32,12 @@ semantic phases.
   and `isStaged` / `feature` for staged diagnostics; the spec runner rejects
   `E9000-E9099` diagnostics that omit staged metadata.
 - Source loading, byte-offset line mapping, ASCII lexer checks, delimiter
-  recovery, removed-keyword diagnostics, and staged async diagnostics.
+  recovery, removed-keyword diagnostics, staged async diagnostics, and
+  front-end rejection of unparenthesized `if` / `while` conditions and `for`
+  headers for both ordinary Bool expressions and `is` pattern tests. Condition parsing also
+  rejects top-level assignment and pattern-shaped comparison bindings: ordinary
+  value equality/inequality remains `==` / `!=`, while pattern tests must use
+  `expr is Pattern`.
 - Lightweight source semantic checks for the first MVP gates:
   - move-parameter call sites requiring explicit `move`;
   - repeated move use of the same local binding inside a function;
@@ -137,8 +142,10 @@ semantic phases.
   - active `ArraySlice` views block covered vector structural mutations,
     owner overwrite, element replacement, and thread escape until a local block
     ends;
-  - `for mut`, read item assignment, `for move` over slices, consumed for-loop
-    sources, and non-Copy iterator traversal without `for move` are diagnosed.
+  - `for (mut item in data)`, read item assignment, `for (move item in slice)`,
+    consumed for-loop sources, and non-Copy iterator traversal without `for (move ...)` are diagnosed;
+    `for (mut item in mut data)` now preserves the right-hand mutable access mode
+    from syntax/AST through HIR/MIR alias proof and LLVM alias-preview facts.
 - Lightweight task and ABI bridge checks:
   - `runtime.spawn*` task handles must be settled by `await`, `blockOn`,
     `cancel`, or `detach`, and consuming task APIs require explicit `move`;
@@ -440,9 +447,9 @@ semantic phases.
     per-variant slot layouts remain preview-backed
     until the native monomorphization path is widened;
   - the first native `for` lowering path now covers I32 range iteration:
-    `for i in start..end` lowers to a real `for.cond` header with `icmp slt`,
+    `for (i in start..end)` lowers to a real `for.cond` header with `icmp slt`,
     body block, `for.step` increment, mutable accumulator stores, and a loop
-    back-edge; `for i in start..=end` uses the same shape with `icmp sle`.
+    back-edge; `for (i in start..=end)` uses the same shape with `icmp sle`.
     The concentrated fixture covers parameter bounds, empty half-open ranges,
     single-element closed ranges, object code, host executable output, and
     runner-checked exit code;
@@ -560,7 +567,9 @@ The following V01 areas are still preview-backed or placeholder-backed today:
   expression node facts, emitted as `syntax.*` facts alongside the legacy
   top-level/body AST node parser used by module symbols, declaration
   summaries, artifact metadata, cache keys, and AST-derived HIR/MIR/LLVM
-  preview facts. Expression facts in the syntax spine are now classified
+  preview facts. Import path/item nodes now carry structured `path` / `item`
+  fields into AST facts and the HIR/MIR/LLVM-preview import summaries before
+  falling back to older positional slots. Expression facts in the syntax spine are now classified
   directly from token ranges rather than by joining source text back through
   the legacy expression fallback; generic argument type/value classification,
   field-access bases, method-call receivers, and top-level / impl `const` /
@@ -569,34 +578,199 @@ The following V01 areas are still preview-backed or placeholder-backed today:
   AST expression nodes now also preserve a token-derived `exprFact` field for
   calls, names, literals, access expressions, casts, prefix/binary/range
   expressions, closures, control expressions, and match expressions; MIR
-  operand/rvalue facts consume that field first, with the older node fields
-  only used as compatibility fallbacks inside stage0. Expression AST nodes now
+  operand/rvalue facts consume that field first. Expression AST nodes now
   also have a structured field table for call callees, field/method receivers,
   binary/range operands, casts, type-static calls, and enum constructors; the
-  corresponding HIR/MIR facts consume those fields before falling back to the
-  older generic/params/returnType slots. Statement and
+  corresponding primary `.zmeta`, HIR, MIR, and LLVM-preview facts for the
+  covered expression/control nodes now consume those fields directly instead
+  of the older `generic` / `params` / `returnType` slots. Expression-body closures now also
+  carry `body` expression edges through syntax, AST, HIR, MIR, and
+  LLVM-preview facts. Native LLVM expression-source reconstruction for the
+  covered scalar, Bool, aggregate, constructor, call, prefix, binary/compare,
+  field-init, and char-literal paths now also requires structured AST fields
+  on expression and argument nodes instead of rebuilding operands from legacy
+  expression slots. Native range-loop LLVM lowering now reads `expr.range`
+  `op` / `left` / `right` from structured AST fields, and native payload
+  constructor / aggregate-return paths validate `targetType` / `method` /
+  `constructor` / argument expression fields before emitting LLVM, rather than
+  recovering those operands from legacy expression slots. Native control-body,
+  enum match, statement match, payload match, and payload `if` lowering now
+  also consume structured `role`, `kind`, `pattern`, `expr`, `guard`,
+  `scrutinee`, `enum`, and `variant` fields on AST nodes instead of falling
+  back to older control/pattern slots; the native lowering path no longer has
+  direct `astField(...).empty() ? node.generic/params/returnType/expression/
+  pattern/scrutinee/guard/visibility` compatibility reads. Statement and
   control-flow AST nodes now carry the same token-derived `exprFact` for
   return/local/const/assign/pattern bindings, if/while/for/match/try/break,
   and expression statements, and their MIR expression facts consume that field
   before falling back to legacy parameter fields. Statement AST nodes now also
+  require parenthesized `if` / `while` conditions and parenthesized `for`
+  headers before AST construction, so naked `for item in items` never produces
+  a control-flow node. Statement AST nodes now also
   carry structured fields for local names, declared types, return expectations,
   assignment targets/operators, for-loop items/iterables, and statement-order
-  subject/expr data; statement HIR/MIR lowering consumes these fields before
-  falling back to the older slots. Control-flow conditions now have a unified
+  subject/expr data; the syntax spine now writes statement `subject` / `expr`
+  directly for covered statement forms, and statement HIR/MIR lowering consumes
+  these fields before falling back to the older slots. Statement primary
+  `.zmeta` facts now also render `expr` / `condition` / `iterable` /
+  `expected` / `type` / `op` / `mode` / `pattern` from structured fields
+  before legacy statement slots. Source semantic binding environments for
+  `for` items, `if` / `while` pattern conditions, match-arm payload bindings,
+  and closure control-expression bindings now also come from syntax-spine
+  binding facts instead of line regex extraction. Source semantic `for`
+  access checks for `mut` item access, read-only loop item assignment,
+  consuming collection/iterator traversal, and named iterator move-after-use
+  now consume syntax-spine `item` / `mode` / `iterable` / `iterableMode`
+  facts instead of a line regex over `for (...)` headers. Source semantic
+  `if` / `while` Bool-condition checks and condition operator-boundary
+  diagnostics now consume syntax-spine `condition` facts with token-derived
+  `sourceExpr` ranges instead of line regex extraction. Source semantic
+  definite-initialization tracking for typed uninitialized `val` / `var`
+  locals now consumes syntax-spine local-binding facts instead of dedicated
+  `val x: T;` / `var x: T;` line regexes. Source semantic destroy-type
+  record-pattern move checks now consume syntax-spine local pattern facts
+  instead of a dedicated `val Type { ... } = source;` line regex. Source
+  semantic refutable `val` enum-constructor pattern rejection now also consumes
+  syntax-spine local pattern facts instead of a dedicated `val Type.Variant(...) =`
+  line regex. Source semantic async `mut self` future-escape diagnostics now
+  consume syntax-spine local binding expression facts instead of a dedicated
+  `val pending = mut receiver.method(...)` line regex. Source semantic
+  read-only `self` field assignment diagnostics now consume syntax-spine
+  assignment target facts instead of a dedicated `self.field =` line regex.
+  Source semantic assignment checks for local reassignments, read-only loop
+  item writes, active-access overwrites, field assignment type checks, and
+  partial field initialization now consume syntax-spine `target` / `op` /
+  `expr` assignment facts instead of dedicated `name =` / `object.field =`
+  line regexes. Source semantic return-field checks for uninitialized
+  receivers, read/mut `self` field moves, and destroy-type field moves now
+  consume syntax-spine `return` expression facts such as `field:self.bytes`
+  instead of dedicated `return receiver.field;` line regexes.
+  Source semantic move-use tracking for explicit `move` arguments and
+  `match move` scrutinees now consumes syntax-spine argument, statement-match,
+  and expression-match facts instead of a broad `move name` line scan; move
+  method receivers remain handled by the method-call receiver facts. Source
+  semantic method-call receiver checks for move-self use-after-move, explicit
+  `move receiver.method()` consumption, `mut receiver.method()` writeability,
+  interface dynamic-dispatch restrictions, and collection `clone` Copy bounds
+  now consume syntax-spine `method-call` receiver / method / mode facts instead
+  of dedicated `receiver.method(` / `mut receiver.` line regexes. Source
+  semantic return-position collection access checks for non-Copy `Vector`
+  index move-out and `ArraySlice` / `Map` `get` Copy bounds now consume
+  syntax-spine `return` expression facts plus `method-call` receiver facts
+  instead of dedicated `return receiver[index]` / `return receiver.get(...)`
+  line regexes. Source semantic direct-call checks for fixed function
+  argument arity/types, ambiguous overload literals, generic interface
+  inference, move-parameter call sites, and `Fn` / `MutFn` / `OnceFn`
+  callable capability rules now consume syntax-spine `call` facts with
+  `argCount` / `argN` / `argNSource` / `argNMode` fields instead of a broad
+  `callee(...)` line regex and ad-hoc argument splitting. Source semantic
+  constant-index bounds checks and async-after-await `ArraySlice` view checks
+  now consume syntax-spine `index-access` base / index facts instead of
+  dedicated `name[integer]` / `name[` line regexes. Source semantic thread
+  spawn region tracking now enters `Thread.spawn` closures from syntax-spine
+  `type-static-call` target / method facts instead of a direct
+  `Thread.spawn(` line scan. Source semantic local-storage escape checks for
+  `return Ok(local)` now consume syntax-spine return-call facts derived from
+  `stmt.return expr=call:Ok` plus `call` argument facts instead of a dedicated
+  `return Ok(name)` line scan; task handle and task group settle-before-return
+  checks use the same return-call facts instead of scanning for `return Ok(`.
+  Source semantic await checks for destroy bodies, async-after-await state,
+  task-handle consumption by `await task`, repeated awaits, and removed
+  `move task.await()` syntax now consume syntax-spine `await-expr` and
+  `method-call` facts instead of scanning for `await name` / `.await()`.
+  Syntax-spine `method-call` facts now carry the same `argCount` / `argN` /
+  `argNMode` fields as direct calls, and source semantic task handle checks
+  for `blockOn`, `cancel`, and `detach` consume those method-call facts
+  instead of scanning for `.blockOn(...)`, `.cancel()`, or `.detach()`.
+  Statement-order and
+  statement-node HIR/MIR
+  summaries now also use structured `index` / `stmtId` fields before legacy
+  visibility slots, and guarded statement match arms emit their guard
+  expression facts from the structured `guard` field. Control-flow conditions now have a unified
   `expr.condition` AST node for statement `if` / `while` and expression
   `if` / `while`, with `kind=expr` for Bool conditions and `kind=pattern`
   for `is` pattern tests; HIR/MIR/LLVM-preview condition facts consume that
   node instead of re-reading condition strings from the parent statement or
-  expression. Pattern/control AST nodes now also carry structured `pattern`,
+  expression. Pattern-condition nodes now carry structured `expr`,
+  `scrutinee`, and `pattern` fields on both `expr.condition` and
+  `expr.pattern-condition`, so the AST-to-HIR/MIR path no longer has to infer
+  those operands from legacy generic slots. `if` / `while` control-expression
+  nodes now carry structured `kind`, `mode`, `condition`, `scrutinee`, and
+  `pattern` fields into `expr.if` / `expr.while`, and `for` control
+  expressions now carry structured `mode`, `item`, `iterable`, `iterableExpr`,
+  and `iterableMode` fields from the token-cursor syntax spine into
+  `expr.for`; expression `match` nodes now carry structured `mode` and
+  `scrutinee` fields, and expression match arms carry structured `index`,
+  `pattern`, `guard`, `expr`, and guard operand fields into AST, HIR, MIR, and
+  LLVM-preview facts. Control-body expression nodes now carry structured
+  `control`, `role`, and `expr` fields from `expr.control-body` into HIR/MIR
+  control-body summaries. HIR/MIR lowering consumes those fields before
+  falling back to legacy slots. Simple wrapper expressions (`try`, `return`,
+  `await`, access, async block, and trust block) now carry structured
+  expression/capture/body/id fields into AST facts, and HIR/MIR lowering
+  consumes those fields before legacy slots. Closure expressions now carry
+  structured `capture`, `form`, `body`, `returnType`, `capability`, and
+  `closureId` fields through AST facts, and HIR/MIR closure summaries consume
+  those fields before legacy slots. Assignment expression facts now render
+  `target`, `op`, and `expr` from structured fields before legacy slots, with
+  HIR/MIR assignment expression summaries already consuming the same fields.
+  Basic and aggregate expression
+  nodes (`name`, `literal`, `unit`, `paren`, `block`, index access, field
+  init, struct literal, tuple, and tuple element) now also expose structured
+  operand/value/type/index/id fields in `.zmeta`, and HIR/MIR summaries consume
+  those fields before legacy slots. The token-cursor `for-expr` emitter now
+  requires the header `(` to immediately follow `for`, matching the parser's
+  parenthesized-control rule. Enum variant declarations now carry structured
+  `variant` and `payload` fields through AST facts, and HIR/MIR enum-variant
+  summaries consume the payload field before legacy slots. Pattern AST nodes
+  now carry structured `kind`, `role`, and `text` fields on the primary
+  `pattern.*` facts, and HIR/MIR/LLVM-preview pattern summaries consume those
+  fields directly instead of falling back to legacy slots. Declaration, type,
+  generic argument/parameter, and parameter primary `.zmeta` facts now render
+  their visible
+  `generic`/`params`/`return`/`type`/`target`/`parents`/`marker`/`role`/`text`/
+  `index`/`name` fields directly from structured AST fields, matching their
+  appended `*Fact` payloads. Type, generic, parameter, import, block, argument,
+  path-segment, interface-parent, attribute, expression-edge/body-edge, and
+  statement-node HIR/MIR/LLVM-preview summaries now also require structured
+  field values before using explicit defaults, rather than reading legacy
+  generic/params/visibility/returnType slots. Statement-order and ordinary
+  statement HIR/MIR lowering for returns, locals, constants, assignments,
+  pattern locals, `if`/`while`, parenthesized `for`, statement `match`, `try`,
+  `break`, and expression statements now also consume structured statement
+  fields directly before applying explicit semantic defaults. Structural AST
+  metadata nodes for attributes, imports, paths, interface parents, blocks,
+  arguments, statement order, statement nodes, and body edges now also render
+  their primary facts from structured fields; block/closure/async/trust body
+  edges no longer expose the old generic id slot in their primary `.zmeta`
+  line.
+  Pattern/control AST nodes now also carry structured `pattern`,
   `scrutinee`, and `guard` fields; guarded statement and expression match arms
   additionally preserve compare guard operands as `guardLeft`, `guardOp`, and
-  `guardRight`. Pattern
+  `guardRight`. Pattern component AST nodes for alternatives, tuple/enum
+  elements, record fields, atoms, and range bounds now carry structured
+  `component`, `kind`, `role`, `text`, `parent`, `field`, `side`, and `op`
+  fields, and HIR/MIR/LLVM-preview pattern-component facts consume those
+  fields before falling back to older positional slots. Call argument AST nodes
+  now carry structured `index`, `mode`, `expr`, and future-block candidate
+  fields, so HIR/MIR/LLVM-preview argument facts consume syntax-spine fields
+  before falling back to older positional slots. Pattern
   locals, if-pattern / while-pattern, statement and expression match arms, and
   pattern-condition HIR/MIR facts consume those AST fields before falling back
-  to older node-name or parameter-derived facts. Constructor patterns with
+  to older node-name or parameter-derived facts. The concentrated AST syntax
+  surface now also pins `match mut` and `while (... is mut/move Pattern)`
+  through syntax, `expr.condition` / `expr.function-body-stmt`,
+  `ast.function-body-edge`, HIR, MIR verifier alias/access facts, and
+  LLVM-preview loop/switch facts. The enum/control concentrated fixtures now
+  also pin `match move` expression returns, `break` / `continue` / `return`
+  terminators, `try` branch edges, and RAII/drop-flag cleanup facts through
+  AST statement/expression nodes, HIR, MIR verifier/CFG facts, and
+  LLVM-preview facts. Constructor patterns with
   range payloads are now classified as enum patterns at the outer node, with
   the nested payload emitted as a `range-closed` / `range-half-open` pattern
-  element and separate bound facts. Struct pattern field renames such as
+  element, explicit `pattern-atom` leaf facts for literal, discard, binding,
+  closed range, and open-ended half-open ranges, and separate lower/upper
+  bound facts. Struct pattern field renames such as
   `Point { x: left }` now keep the declared field name and local binding name
   distinct through AST pattern-field facts and HIR/MIR/LLVM-preview pattern
   components, and tuple destructuring patterns such as `(left, right)` now
@@ -609,30 +783,112 @@ The following V01 areas are still preview-backed or placeholder-backed today:
   overload/interface/layout/generic indexes, and HIR/MIR facts consume those
   fields first for function signatures, extern ABI declarations, type aliases,
   const generic params, generic arguments, path/type refs, value params, and
-  `Fn` / `MutFn` / `OnceFn` function-type components. Multi-argument
+  `Fn` / `MutFn` / `OnceFn` function-type components. `syntax.item` facts now
+  carry token-derived `generic`, `params`, `return`, const/static `type`, and
+  type-alias `target` fields directly, so declaration AST nodes no longer need
+  to re-parse those common declarations from the joined `signature` string
+  before flowing into HIR/MIR/LLVM-preview facts. Struct fields, tuple enum
+  payloads, and record enum payload fields now likewise carry token-derived
+  `field` / `variant` identity fields and `type` / `payload` fields on their
+  syntax nodes, and declaration AST collection consumes those fields before
+  falling back to side-channel type facts, dotted-name splitting, or variant
+  text reconstruction. The AST syntax surface
+  now also has concentrated coverage for naked interface-typed parameters,
+  method-level interface generics, `Self` in non-receiver positions,
+  constrained generic structs, generic inherent impls, and core collection
+  type refs (`Array`, `Vector`, `Map`, `Set`, and owned `String`) flowing
+  through syntax, declaration, HIR, MIR, and LLVM-preview facts. The same
+  concentrated fixture now also covers explicit-allocator collection API call
+  shapes (`Array.filledIn`, `Vector.withCapacityIn` / `tryReserve` / `push` /
+  `cloneIn`, `Map.emptyIn` / `tryReserveExact` / `insert` / `entry`,
+  short-lived `MapEntry.insert`, `Set.emptyIn` / `tryReserve` / `insert` /
+  `cloneIn`, and `String.fromIn` / `tryReserve` / `push` / `cloneIn`) through
+  syntax, expression/function-body AST nodes, HIR, MIR, and LLVM-preview call
+  facts, including inferred local slots, mut allocator arguments, CTFE-step
+  preview facts, and `tryReserve*` error/ok CFG edges. Type-static collection
+  constructors now also feed local type inference facts: unannotated locals
+  initialized from `Array<U8>.filledIn`, `Vector<U8>.withCapacityIn`,
+  `Map<U64, USize>.emptyIn`, `Set<U64>.emptyIn`, and `String.fromIn` carry
+  concrete HIR local, MIR local-slot, initialization, and LLVM-preview
+  initialization types; `clone` / `cloneIn` locals now propagate the receiver
+  collection type through the same HIR local, MIR local-slot, function-body
+  statement, and LLVM-preview initialization facts while ordinary call-result
+  locals can still remain source-level inferred. Naked
+  interface parameters now also materialize anonymous static-interface
+  parameter facts through HIR/MIR/LLVM-preview, including independent hidden
+  concrete slots for multiple `Writer` parameters in the same signature.
+  Match-arm pattern bindings now materialize as HIR locals, MIR local slots,
+  MIR pattern-binding verifier facts, initialization/ownership states, and
+  LLVM-preview pattern-binding facts for both statement and expression match
+  arms, and later arm-body `name:*` uses now resolve back to those bindings as
+  local HIR name-resolution, MIR symbol-ref, and LLVM symbol-ref-preview facts;
+  the bindings also carry HIR/MIR/LLVM-preview `pattern-binding-scope` facts
+  keyed by statement-arm source line or expression-arm index so later
+  scope-aware binding can consume explicit arm-local anchors. Bare upper-case
+  variants such as `None` are filtered out and no longer become synthetic
+  pattern locals. `if (... is Pattern)` and `while (... is Pattern)` payload
+  bindings now use the same HIR local, MIR local-slot, initialization,
+  ownership, symbol-ref, and LLVM-preview pattern-binding-scope path with
+  `then-line:*` / `body-line:*` anchors for condition-local payload names.
+  Multi-argument
   function type aliases such as `Fn<U32, Bool, U32>` now preserve each
   `fn-param` / `fn-return` component through AST, HIR, MIR, and LLVM-preview
   facts, and closure parameters now materialize as local HIR bindings,
   MIR local slots, initialization/ownership states, and local
   name-resolution/symbol-ref facts for expression and block closures. Block
+  expression body statements now preserve their `parentBlockId` / `stmtId`
+  directly on `expr.block-body-stmt`, HIR, MIR, and LLVM-preview facts, so
+  block-local statement ordering and edges can be consumed from the AST spine
+  without re-reading the sibling `ast.block-edge` fact. Block
   closures now also emit dedicated closure-body statement AST nodes for
   covered local bindings, return, assignment, and expression statements; local
   bindings inside block closures now materialize as local HIR bindings, MIR
   local slots, initialization/ownership facts, and local name-resolution /
-  symbol-ref facts for later closure-body uses, without being confused with
-  the outer function body. Async blocks now likewise emit dedicated
+  symbol-ref facts for later closure-body uses, and each block closure body
+  statement carries a stable closure-edge fact through AST, HIR, MIR, and
+  LLVM-preview, without being confused with the outer function body. Async
+  blocks now likewise emit dedicated
   async-body statement AST nodes for covered local bindings, return,
-  assignment, and expression statements, so `return` inside `async move { ... }`
+  assignment, and expression statements; the async block parent and each
+  async-body statement now carry stable async-body-edge facts through AST,
+  HIR, MIR, and LLVM-preview, so `return` inside `async move { ... }`
   is tracked as async-body control flow instead of an outer function
   `stmt.return`. Ordinary block expressions, including match-arm block
   expressions and block arguments, now emit dedicated block-body statement AST
-  nodes for covered local bindings, return, assignment, and expression
-  statements; block-local facts flow through HIR/MIR/LLVM-preview without
+  nodes for covered local bindings, return, assignment, expression, break,
+  continue, and control statements (`if`/`while`/`for`/`match`); the block
+  expression parent and each block-body statement now
+  carry stable block-edge facts through AST, HIR, MIR, and LLVM-preview, so
+  block-local facts flow through HIR/MIR/LLVM-preview without
   masquerading as outer function-body statements. Trust blocks now also emit
   dedicated trust-body statement AST nodes for covered local bindings, return,
-  assignment, and expression statements, so calls inside `trust { ... }` flow
-  through HIR/MIR/LLVM-preview as trust-body facts instead of outer
-  function-body statements.
+  assignment, and expression statements; the trust block parent and each
+  trust-body statement now carry stable trust-body-edge facts through AST, HIR,
+  MIR, and LLVM-preview, so calls inside `trust { ... }` flow through
+  HIR/MIR/LLVM-preview as trust-body facts instead of outer function-body
+  statements. Ordinary function bodies now also have stable parent body ids
+  and top-level `function-body-stmt` children for representative `const` /
+  `var` / `val` / `assign` / `if` / `while` / `for` / `match` / `expr` /
+  `try` / `return` statements; each child carries a
+  stable `function-body-edge` through AST, HIR, MIR, and LLVM-preview, so
+  ordinary function-body statements no longer only exist as a flat `stmt.*`
+  stream while nested block bodies have parented AST structure. The
+  concentrated `straightFunctionBodyControl` fixture now pins function-body
+  top-level `var`, assignment, `if`, `while`, `for`, statement `match`,
+  expression statement, and `return` through `syntax.function-body-stmt`,
+  `expr.function-body-stmt`, `ast.function-body-edge`,
+  `hir.function-body-stmt`, `mir.function-body-stmt`, and
+  `llvm.function-body-stmt-preview`, plus control-edge previews for the
+  top-level `if`/`while`/`for`/`match` statements; its statement match arm now
+  also pins `Some(found) => { total = found; }` through match-arm pattern
+  facts, HIR local/name-resolution, MIR pattern-binding/symbol-ref, and
+  LLVM-preview pattern-binding/symbol-ref facts for the covered block-arm
+  payload path. The same concentrated fixture now includes `tryBodyContexts`,
+  which pins standalone `try` statements and `val = try ...` bindings across
+  ordinary function bodies, block expressions, block closures, async blocks,
+  and trust blocks, with parent body edges through AST, HIR/MIR body-stmt
+  facts, MIR verifier-try facts, LLVM-preview branch/body facts, and local
+  slots for the inferred try-binding values in each body context.
   The native LLVM subset now also reads those structured fields directly for
   decl fields, top-level const/static materialization, function/extern
   signatures, C ABI extern declarations, generic payload instance discovery,
@@ -900,6 +1156,8 @@ build/stage0/zeno check tests/spec/compile-fail/182_binary_operand_type_mismatch
   -> error[E0302]: operator + requires numeric operands, got Bool and U32; error[E0302]: operator - requires numeric operands, got Bool and U32; error[E0302]: operator * requires numeric operands, got U32 and Bool; error[E0302]: operator / requires numeric operands, got Bool and U32; error[E0302]: operator + requires numeric operands, got Bool and U32; error[E0302]: operator - requires numeric operands, got Bool and U32; error[E0302]: operator * requires numeric operands, got Bool and U32
 build/stage0/zeno check tests/spec/compile-fail/183_comparison_operand_type_mismatch.zn --diagnostic-format json
   -> error[E0302]: operator == requires operands of the same comparable type, got U32 and Bool; error[E0302]: operator < requires numeric operands, got Bool and U32; error[E0302]: operator <= requires numeric operands, got U32 and Bool; error[E0302]: operator != requires operands of the same comparable type, got U32 and Bool; error[E0302]: operator > requires numeric operands, got U32 and Bool; error[E0302]: operator >= requires numeric operands, got Bool and U32; error[E0302]: operator == requires operands of the same comparable type, got U32 and Bool; error[E0302]: operator < requires numeric operands, got U32 and Bool; error[E0302]: operator > requires numeric operands, got Bool and U32
+build/stage0/zeno check tests/spec/compile-fail/198_condition_pattern_operator_boundary.zn --diagnostic-format json
+  -> error[E0003]: condition cannot use assignment; use == for equality or is for pattern tests; error[E0003]: pattern tests must use is; comparison operators cannot bind pattern names
 build/stage0/zeno check tests/spec/compile-pass/083_char_literals.zn
   -> no diagnostics
 build/stage0/zeno check tests/spec/compile-fail/184_char_literal_type_mismatch.zn --diagnostic-format json
@@ -947,7 +1205,7 @@ build/stage0/zeno check tests/spec/compile-fail/195_effect_guards_reject_reachab
 build/stage0/zeno check tests/spec/compile-fail/196_panic_diagnostic_storage_escape.zn --diagnostic-format json
   -> error[E0809]: PanicInfo is a diagnostic access value and cannot be stored; error[E0809]: StackFrames is valid only inside the panic handler path
 build/stage0/zeno test
-  -> zeno test: 150 passed, 0 failed (stage mvp)
+  -> zeno test: 151 passed, 0 failed (stage mvp)
 build/stage0/zeno test --feature diagnostic-order
   -> zeno test: 1 passed, 0 failed
 build/stage0/zeno test --feature build-artifact
@@ -999,27 +1257,27 @@ build/stage0/zeno build tests/spec/package-pass/020_native_application_artifact 
 build/stage0/zeno build tests/spec/package-pass/021_native_bool_condition_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeBoolApp.ll contains real LLVM IR for `answer() -> I32`, `isPositive(value: I32) -> Bool`, `pick(value: I32) -> I32`, and `main() -> I32`, and `.zmeta` records `nativeBodySources = ["answer:ast-expr-scalar-return", "isPositive:ast-expr-bool-return", "main:ast-expr-straight-line", "pick:ast-control-body-scalar-if-return"]` for the scalar-return helper, expression-AST-driven Bool return, control-body-AST-driven scalar if-return, and straight-line bodies; `main` now verifies the source-level unannotated `val base = answer();` path with `stmt.val main.base` carrying no scalar `type=I32` annotation, `hir.local main.base ... type=inferred`, `mir.local-slot main %base ... type=inferred`, and real LLVM `%t0 = call i32 @answer()`, `%base = add i32 0, %t0`, `%t1 = call i32 @pick(i32 %base)`, and `ret i32 %t1`; `pick` still includes inferred local const `const target = 0`, `.zmeta/.mir` facts for `stmt.const pick.target`, `hir.local-const pick.target ... type=inferred`, `mir.local-const pick.target`, `mir.verifier-ctfe pick.target`, `mir.rvalue pick expr=binary:-`, `llvm.ctfe-materialized-preview @pick.target`, `llvm.initialization-preview @pick place=%target`, and `llvm.binary-preview @pick op=-`, while LLVM includes `define i1 @isPositive(i32 %value)`, `%t0 = icmp sgt i32 %value, 0`, `ret i1 %t0`, `define i32 @pick(i32 %value)`, `%target = add i32 0, 0`, `%t0 = sub i32 %value, %target`, `%t1 = call i1 @isPositive(i32 %t0)`, `br i1 %t1, label %if.then.2, label %if.cont.2`, and `ret i32 7`; target/.../obj/nativeBoolApp.o contains `_answer`, target/.../bin/nativeBoolApp is `Mach-O 64-bit executable arm64`, and the build-artifact runner verifies `run-exit-code: 7`
 build/stage0/zeno build tests/spec/package-pass/022_ast_syntax_surface_artifact --emit mir
-  -> target/.../meta/astSyntaxSurface.zmeta and target/.../mir/astSyntaxSurface.mir record token-cursor `syntax.*` spine facts for file/item/block/field/variant/generic-param/param/type/pattern/argument/statement/expression structure, including `fn sumValues`, its body block, struct fields, enum variants and payload types, const generic parameters, generic interface bounds, receiver/move parameters, local type annotations, call arguments, `for value in values`, `if (maybe is Some(value))`, `while (nextMaybe(total) is Some(value))`, guarded return-position match arms, or-pattern/range-pattern facts, and `return a + b`, plus AST expression `exprFact` payloads such as `expr.call ... exprFact=call:parseDigit`, `expr.name ... exprFact=name:LIMIT`, `expr.try ... exprFact=try:call:parseDigit`, `expr.access ... exprFact=mut:method-call:consume`, structured expression fields such as `expr.call ... calleeFact=parseDigit`, `expr.method-call ... receiverFact=counter methodFact=consume`, `expr.field-access ... baseFact=counter fieldFact=current`, `expr.binary ... leftFact=name:a rightFact=name:b`, and `expr.cast ... sourceExprFact=int-literal:1 targetTypeFact=U32`, statement `exprFact` payloads such as `stmt.const ... exprFact=name:LIMIT`, `stmt.for ... exprFact=name:values`, `stmt.val ... exprFact=try:call:parseDigit`, `stmt.assign ... exprFact=call:mutateValue`, and `stmt.expr ... exprFact=mut:method-call:consume`, structured statement fields such as `stmt.val ... nameFact=parsed`, `stmt.const ... typeFact=U32`, `stmt.for ... itemFact=value iterableFact=name:values`, `stmt.assign ... targetFact=total opFact==`, and `stmt.return ... expectedFact=I32`, structured pattern/control payloads such as `stmt.if-pattern ... patternFact=Some(value) scrutineeFact=name:maybe`, `stmt.while-pattern ... patternFact=Some(value) scrutineeFact=call:nextMaybe`, `stmt.match-arm ... patternFact=Some(value) guardFact=compare:>`, field/method receiver facts, declaration/type/generic/parameter field facts such as `decl.fn exportedAdd ... paramsFact=a: I32, b: I32 returnFact=I32`, `decl.type ByteBuffer ... targetFact=Buffer<U8, 4>`, `generic-param.const Buffer.const Capacity: USize ... nameFact=Capacity typeFact=USize`, `generic-arg.expr ByteBuffer.alias-target.1 ... textFact=4 parentFact=Buffer<U8, 4>`, `param.value accessModes.value ... indexFact=1 typeFact=U32`, `type.path-generic staticConsumer.generic-bound ... textFact=Consumer<U32>`, and HIR/MIR consumers such as `hir.fn-signature exportedAdd ... return=I32`, `hir.type-alias ByteBuffer target=Buffer<U8, 4>`, `mir.type-alias ByteBuffer target=Buffer<U8, 4>`, and `mir.generic-input Buffer params=<T, const Capacity: USize>`; the same fixture also covers top-level `const LIMIT`, `static Seed`, enum variant payload `Code(U32)`, `struct Point: Copy`, `@layout(Source) struct Buffer<T, const Capacity: USize>`, struct fields, `type ByteBuffer = Buffer<U8, 4>`, `interface Writer: Send, Sync`, interface method signatures, `impl Writer for Buffer<U8, 4>`, impl consts, impl methods, `destroy`, generic `interface Consumer<T>`, `impl Consumer<U32> for Counter`, `fn genericIdentity<T: Copy>`, nested generic constraint `fn staticConsumer<T: Consumer<U32>>`, `trust extern "C" fn hostRead`, `return trust { ... }`, `@export("zeno_surface_add", abi: C) pub fn exportedAdd`, local `const`, `static NativeSeed`, `fn nativeStaticAdd`, struct/tuple/unit/char/cast/index/type-static-call expressions, statement and expression `match`, `try`, closures, access modes, HIR/MIR/LLVM-preview facts, real LLVM declarations/definitions for the native subset, and a native object whose symbol table contains `NativeSeed`, `nativeConstAdd`, `nativeStaticAdd`, `trustedHostRead`, `zeno_surface_add`, and unresolved external `hostRead`
+  -> target/.../meta/astSyntaxSurface.zmeta and target/.../mir/astSyntaxSurface.mir record token-cursor `syntax.*` spine facts for file/item/block/field/variant/generic-param/param/type/pattern/argument/statement/expression structure, including `fn sumValues`, its body block, struct fields, enum variants and payload types, const generic parameters, generic interface bounds, receiver/move parameters, local type annotations, call arguments, `for (value in values)`, `for (mut value in mut values)`, `if (maybe is Some(value))`, `while (nextMaybe(total) is Some(value))`, guarded return-position match arms, or-pattern/range-pattern facts, and `return a + b`; expression parsing now also emits typed expression spine nodes and edges such as `syntax.expr-node exportedAdd... exprKind=binary`, `ast.expr-node exportedAdd... fact=binary:+`, `ast.expr-edge ... role=left`, `hir.expr-node`, `mir.expr-edge`, and `llvm.expr-node-preview`, so representative binary, try/call/arg, record-literal field, match scrutinee/guard/arm, and mut-access expressions carry stable AST ids from syntax through HIR/MIR/LLVM-preview; statement/control parsing now emits `ast.stmt-node` facts and derives `hir.stmt-node`, `mir.stmt-node`, `llvm.stmt-node-preview`, plus `hir.control-edge`, `mir.control-edge`, and `llvm.control-edge-preview` for representative `for`, `if-pattern`, and `while-pattern` statements; plus AST expression `exprFact` payloads such as `expr.call ... exprFact=call:parseDigit`, `expr.name ... exprFact=name:LIMIT`, `expr.try ... exprFact=try:call:parseDigit`, `expr.access ... exprFact=mut:method-call:consume`, structured expression fields such as `expr.call ... calleeFact=parseDigit`, `expr.method-call ... receiverFact=counter methodFact=consume`, `expr.field-access ... baseFact=counter fieldFact=current`, `expr.binary ... leftFact=name:a rightFact=name:b`, and `expr.cast ... sourceExprFact=int-literal:1 targetTypeFact=U32`, statement `exprFact` payloads such as `stmt.const ... exprFact=name:LIMIT`, `stmt.for ... exprFact=name:values`, `stmt.for mutateIteration ... exprFact=mut:name:values`, `stmt.val ... exprFact=try:call:parseDigit`, `stmt.assign ... exprFact=call:mutateValue`, and `stmt.expr ... exprFact=mut:method-call:consume`, structured statement fields such as `stmt.val ... nameFact=parsed`, `stmt.const ... typeFact=U32`, `stmt.for ... itemFact=value iterableFact=name:values`, `stmt.for mutateIteration ... iterableExprFact=mut:name:values iterableModeFact=mut`, `stmt.assign ... targetFact=total opFact==`, and `stmt.return ... expectedFact=I32`, structured pattern/control payloads such as `stmt.if-pattern ... patternFact=Some(value) scrutineeFact=name:maybe`, `stmt.while-pattern ... patternFact=Some(value) scrutineeFact=call:nextMaybe`, `stmt.match-arm ... patternFact=Some(value) guardFact=compare:>`, field/method receiver facts, declaration/type/generic/parameter field facts such as `decl.fn exportedAdd ... paramsFact=a: I32, b: I32 returnFact=I32`, `decl.type ByteBuffer ... targetFact=Buffer<U8, 4>`, `generic-param.const Buffer.const Capacity: USize ... nameFact=Capacity typeFact=USize`, `generic-arg.expr ByteBuffer.alias-target.1 ... textFact=4 parentFact=Buffer<U8, 4>`, `param.value accessModes.value ... indexFact=1 typeFact=U32`, `type.path-generic staticConsumer.generic-bound ... textFact=Consumer<U32>`, and HIR/MIR consumers such as `hir.fn-signature exportedAdd ... return=I32`, `hir.type-alias ByteBuffer target=Buffer<U8, 4>`, `mir.type-alias ByteBuffer target=Buffer<U8, 4>`, `mir.generic-input Buffer params=<T, const Capacity: USize>`, `hir.for-access mutateIteration ... iterableMode=mut`, `mir.for-access mutateIteration ... iterableExpr=mut:name:values`, `hir.local sumValues.value mode=for-item`, `hir.for-item-scope sumValues ... scope=body-line:62`, `mir.for-item-scope mutateIteration ... scope=body-line:568`, `mir.symbol-ref ... name=value scope=local`, `mir.ownership-state ... reason=for-binding`, and `llvm.for-item-scope-preview @mutateIteration ... source=mir.for-item-scope`; the same fixture also covers top-level `const LIMIT`, `static Seed`, enum variant payload `Code(U32)`, `struct Point: Copy`, `@layout(Source) struct Buffer<T, const Capacity: USize>`, struct fields, `type ByteBuffer = Buffer<U8, 4>`, `interface Writer: Send, Sync`, interface method signatures, `impl Writer for Buffer<U8, 4>`, impl consts, impl methods, `destroy`, generic `interface Consumer<T>`, `impl Consumer<U32> for Counter`, `fn genericIdentity<T: Copy>`, nested generic constraint `fn staticConsumer<T: Consumer<U32>>`, `trust extern "C" fn hostRead`, `return trust { ... }`, `@export("zeno_surface_add", abi: C) pub fn exportedAdd`, local `const`, `static NativeSeed`, `fn nativeStaticAdd`, struct/tuple/unit/char/cast/index/type-static-call expressions, statement and expression `match`, `try`, closures, access modes, HIR/MIR/LLVM-preview facts, real LLVM declarations/definitions for the native subset, and a native object whose symbol table contains `NativeSeed`, `nativeConstAdd`, `nativeStaticAdd`, `trustedHostRead`, `zeno_surface_add`, and unresolved external `hostRead`
 build/stage0/zeno build tests/spec/package-pass/022_ast_syntax_surface_artifact --emit mir --update-lock
-  -> the AST spine keeps bare `>>` split as two `>` tokens so nested generic constraints such as `fn staticConsumer<T: Consumer<U32>>` still emit `generic-param.type`, `syntax.type`, and `type.path-generic ... kindFact=path-generic roleFact=generic-bound textFact=Consumer<U32>` facts, while expression operator scanning still recognizes shift `>>`; the concentrated `compoundAssignmentBodies` fixture records assignment operators across function/block/closure/async/trust bodies, including AST `expr.assign ... op=&=`, `expr.block-body-stmt ... op=<<=`, `expr.closure-body-stmt ... op=>>=`, `expr.async-body-stmt ... op=|=`, `expr.trust-body-stmt ... op=^=`, plus matching HIR/MIR and LLVM-preview `op=` facts.
+  -> the AST spine keeps bare `>>` split as two `>` tokens so nested generic constraints such as `fn staticConsumer<T: Consumer<U32>>` still emit `generic-param.type`, `syntax.type`, and `type.path-generic ... kindFact=path-generic roleFact=generic-bound textFact=Consumer<U32>` facts, while expression operator scanning still recognizes shift `>>`; the concentrated `compoundAssignmentBodies` fixture records assignment operators across function/block/closure/async/trust bodies, including AST `expr.assign ... op=&=`, `expr.block-body-stmt ... op=<<=`, `expr.closure-body-stmt ... op=>>=`, `expr.async-body-stmt ... op=|=`, `expr.trust-body-stmt ... op=^=`, plus matching HIR/MIR and LLVM-preview `op=` facts. The appended `closureAsyncTrustControlBodies` fixture now proves `if`/`while`/`for`/`match` statements inside closure, async, and trust bodies with parented `closure-edge` / `async-body-edge` / `trust-body-edge` facts through AST, HIR, MIR, and LLVM-preview.
 build/stage0/zeno build tests/spec/package-pass/023_native_if_else_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeIfElseApp.ll contains real LLVM IR for `choosePositive(value: I32) -> I32`, including `%t0 = icmp sgt i32 %value, 0`, `br i1 %t0, label %if.then.1, label %if.cont.1`, `if.then.1:`, `ret i32 %value`, `if.cont.1:`, and `ret i32 7`; .zmeta records `nativeBodySources = ["choosePositive:ast-control-body-if-else-return", "main:ast-expr-straight-line"]` for the control-body-AST-driven if/else-return and straight-line bodies, plus `expr.control-body-stmt` / `hir.control-body-stmt` / `mir.control-body-stmt` / `llvm.control-body-preview` facts for the then and else returns; target/.../obj/nativeIfElseApp.o is a native object, target/.../bin/nativeIfElseApp is a host executable, and the build-artifact runner executes it and verifies `run-exit-code: 7`
 build/stage0/zeno build tests/spec/package-pass/024_native_struct_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeStructApp.ll is now generated through expression-AST aggregate return and I32 consumer lowering (`nativeBodySources = ["consumePair:ast-expr-aggregate-i32", "exportedConsumePair:ast-expr-aggregate-i32", "identityPair:ast-expr-aggregate-return", "main:ast-expr-aggregate-i32", "makePair:ast-expr-aggregate-return", "sumPair:ast-expr-aggregate-i32"]`) for `struct Pair { left: I32, right: I32 }`, `fn makePair(a: I32, b: I32) -> Pair`, `val pair = makePair(a, b)`, `fn identityPair(pair: Pair) -> Pair`, `val normalized = identityPair(pair)`, `fn consumePair(pair: Pair) -> I32`, `@layout(C) pub struct ExportPair { left: I32, right: I32 }`, and `@export("zeno_consume_pair", abi: C) pub fn exportedConsumePair(pair: ExportPair) -> I32`, including `%Pair = type { i32, i32 }`, `%ExportPair = type { i32, i32 }`, `define %Pair @makePair(i32 %a, i32 %b)`, `%t0 = insertvalue %Pair undef, i32 %a, 0`, `%t1 = insertvalue %Pair %t0, i32 %b, 1`, `ret %Pair %t1`, `define %Pair @identityPair(%Pair %pair)`, `ret %Pair %pair`, `define i32 @consumePair(%Pair %pair)`, `%t0 = extractvalue %Pair %pair, 0`, `%t1 = extractvalue %Pair %pair, 1`, `%t2 = add i32 %t0, %t1`, `%t0 = call %Pair @makePair(i32 %a, i32 %b)`, `%t1 = call %Pair @identityPair(%Pair %t0)`, `%t2 = call i32 @consumePair(%Pair %t1)`, `%t0 = call i32 @sumPair(i32 3, i32 4)`, `define i32 @exportedConsumePair(%ExportPair %pair)`, `extractvalue %ExportPair %pair`, `define i32 @zeno_consume_pair(%ExportPair %pair)`, and `%ret = call i32 @exportedConsumePair(%ExportPair %pair)`; target/.../obj/nativeStructApp.o contains `_consumePair` / `_exportedConsumePair` / `_identityPair` / `_makePair` / `_sumPair` / `_zeno_consume_pair` / `_main`, target/.../bin/nativeStructApp is a host executable, and the build-artifact runner executes it and verifies `run-exit-code: 7`
 build/stage0/zeno build tests/spec/package-pass/025_native_enum_match_artifact --emit llvm-ir
-  -> target/aarch64-apple-darwin/hosted/ir/nativeEnumMatchApp.ll contains real LLVM lowering for no-payload enum discriminants plus tuple/record all-I32 payload enum ABI paths: `.zmeta` records `chooseMode:ast-constructor-enum-return` only after matching the `expr.variant-value` node for `Mode.Hot`, `isHot:ast-expr-bool-return` only after matching the enum equality `expr.compare`, `score:ast-match-expr-enum-return` and expression-level `expr.match-arm` nodes for `return match mode { ... }`, `statementScore:ast-match-stmt-enum-return` for statement-position match, AST-field sources for `consume` and `main`, payload constructors, and payload if-pattern lowering, and `ast-match-expr-payload-return` sources for payload `return match` functions such as `eventCode`, `inspect`, `matchMaybe`, `matchJob`, and `matchTask`, while `bump`, `unwrapMaybe`, `unwrapJob`, `keyUntil`, `maybeUntil`, `firstKey`, `sumKeys`, and `sumMaybe` consume `expr.control-body-stmt` return/assign nodes for their if/while branches before LLVM emission. Guarded match arms now preserve guard expression structure on the AST spine, e.g. `Event.Key(code) if code < 10` records `guardLeftFact=name:code`, `guardOpFact=<`, `guardRightFact=int-literal:10`, and an `expr.compare` node; the native object and host executable are produced and the build-artifact runner verifies `run-exit-code: 114`.
+  -> target/aarch64-apple-darwin/hosted/ir/nativeEnumMatchApp.ll contains real LLVM lowering for no-payload enum discriminants plus tuple/record all-I32 payload enum ABI paths: `.zmeta` records `chooseMode:ast-constructor-enum-return` only after matching the `expr.variant-value` node for `Mode.Hot`, `isHot:ast-expr-bool-return` only after matching the enum equality `expr.compare`, `score:ast-match-expr-enum-return` and expression-level `expr.match-arm` nodes for `return match mode { ... }`, `statementScore:ast-match-stmt-enum-return` for statement-position match, AST-field sources for `consume` and `main`, payload constructors, and payload if-pattern lowering, and `ast-match-expr-payload-return` sources for payload `return match` functions such as `eventCode`, `inspect`, `matchMaybe`, `matchJob`, and `matchTask`, while `bump`, `unwrapMaybe`, `unwrapJob`, `keyUntil`, `maybeUntil`, `firstKey`, `sumKeys`, and `sumMaybe` consume `expr.control-body-stmt` return/assign nodes for their if/while branches before LLVM emission. Enum constructor expression spine facts now use normalized `exprKind=variant-value` / `exprKind=variant-literal` while keeping exact `fact=variant-value:Mode.Hot` / `fact=variant-literal:Event.Pair`, record payloads such as `Event.Pair { left, right }` now carry `field:left` / `field:right` expression edges through AST/HIR/MIR/LLVM-preview, `return match event { ... }` carries match scrutinee/guard/arm expression edges through AST/HIR/MIR/LLVM-preview, and the enum-focused fixture pins `ast.stmt-node` through `hir.control-edge`, `mir.control-edge`, and `llvm.control-edge-preview` for statement match, `if-pattern`, and `while-pattern` cases such as `eventCode`, `unwrapMaybe`, `firstKey`, and `sumMaybe`. Guarded match arms now preserve guard expression structure on the AST spine, e.g. `Event.Key(code) if code < 10` records `guardLeftFact=name:code`, `guardOpFact=<`, `guardRightFact=int-literal:10`, and an `expr.compare` node; the native object and host executable are produced and the build-artifact runner verifies `run-exit-code: 114`.
 build/stage0/zeno build tests/spec/package-pass/026_native_try_result_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeTryResultApp.ll contains real LLVM lowering for `Result<I32, I32>`: `.zmeta` records `nativeBodySources = ["checkErr:ast-try-result-stmt", "checkOk:ast-try-result-stmt", "errValue:ast-constructor-payload-return", "fail:ast-try-result-binding", "okValue:ast-constructor-payload-return", "step:ast-try-result-binding", "unwrapOrCode:ast-match-expr-payload-return"]`; `%Result_I32_I32 = type { i32, i32 }`, `define %Result_I32_I32 @okValue(i32 %value)` builds `Result.Ok` with tag 0, `define %Result_I32_I32 @errValue(i32 %code)` builds `Result.Err` with tag 1, `define %Result_I32_I32 @step(i32 %value)` lowers two `val ... = try okValue(...)` bindings only after matching same-line `expr.try` AST nodes, tag `extractvalue`, `icmp eq ... 1`, `br i1` to `try.err.*` / `try.ok.*`, direct Err aggregate `ret`, Ok payload extraction, and final `Result.Ok`; `define %Result_I32_I32 @fail(i32 %value)` lowers the second `try errValue(...)` to an early `ret %Result_I32_I32 %t6`; `define %Result_I32_I32 @checkOk(i32 %value)` lowers standalone `try okValue(value);` from `stmt.try` plus `expr.try` to Err early-return and Ok continuation before returning `Result.Ok(value + 2)`, `define %Result_I32_I32 @checkErr(i32 %value)` lowers standalone `try errValue(value + 9);` to an early `ret %Result_I32_I32 %t1`; `define i32 @unwrapOrCode(%Result_I32_I32 %result)` lowers expression-AST `return match result` arms over `Result.Ok(value)` / `Result.Err(code)` to ordered tag branches and payload extraction; `main` calls `@step`, `@fail`, `@checkOk`, `@checkErr`, and `@unwrapOrCode`, target/.../obj/nativeTryResultApp.o contains `_okValue` / `_errValue` / `_step` / `_fail` / `_checkOk` / `_checkErr` / `_unwrapOrCode` / `_main`, target/.../bin/nativeTryResultApp is a host executable, and the build-artifact runner executes it and verifies `run-exit-code: 34`
 build/stage0/zeno build tests/spec/package-pass/027_native_for_range_artifact --emit llvm-ir
-  -> target/aarch64-apple-darwin/hosted/ir/nativeForRangeApp.ll contains real LLVM lowering for I32 range `for` loops and loop control, and `.zmeta` records `nativeBodySources = ["emptyHalfOpen:ast-range-for-assign", "main:ast-expr-straight-line", "singleClosed:ast-range-for-assign", "sumClosed:ast-range-for-assign", "sumForSkipBreak:ast-control-body-for-range-control", "sumHalfOpen:ast-range-for-assign", "sumWhileSkipBreak:ast-control-body-while-control"]`: `define i32 @sumHalfOpen(i32 %limit)` lowers `for i in 0..limit` only after matching `expr.range` plus a `for-body` `expr.control-body-stmt` assignment to `%i.range.0.addr = alloca i32`, `store i32 0`, `for.cond.0:`, `load`, `icmp slt`, `br i1` to `for.body.0` / `for.exit.0`, body accumulator `store`, `for.step.0:`, increment, and a back-edge to `for.cond.0`; `define i32 @sumClosed(i32 %start, i32 %end)` lowers `for i in start..=end` with `icmp sle`; `define i32 @emptyHalfOpen(i32 %limit)` verifies an empty half-open range path, `define i32 @singleClosed(i32 %value)` verifies a one-element closed range path, and `define i32 @sumForSkipBreak(i32 %limit)` lowers `for-body` `expr.control-body-stmt` if nodes plus `if-then` continue/break control-body nodes inside a `stmt.for` range to real `if.then.*`, `if.cont.*`, `for.step.0`, and `for.exit.0` branches; `main` is rebuilt from AST call/binary fields after fixing argument facts to be emitted by call nodes instead of a whole-expression parenthesis scan. `define i32 @sumWhileSkipBreak(i32 %limit)` lowers AST `stmt.while`, `while-body` assignment/if control-body nodes, `if-then` continue/break control-body nodes, and final accumulator assignment to real `while.cond.0`, `while.body.0`, `if.then.*`, `if.cont.*`, and `while.exit.0` branches; target/.../obj/nativeForRangeApp.o contains `_sumHalfOpen` / `_sumClosed` / `_emptyHalfOpen` / `_singleClosed` / `_sumForSkipBreak` / `_sumWhileSkipBreak` / `_main`, target/.../bin/nativeForRangeApp is a host executable, and the build-artifact runner executes it and verifies `run-exit-code: 38`
+  -> target/aarch64-apple-darwin/hosted/ir/nativeForRangeApp.ll contains real LLVM lowering for I32 range `for` loops and loop control, and `.zmeta` records `nativeBodySources = ["emptyHalfOpen:ast-range-for-assign", "main:ast-expr-straight-line", "singleClosed:ast-range-for-assign", "sumClosed:ast-range-for-assign", "sumForSkipBreak:ast-control-body-for-range-control", "sumHalfOpen:ast-range-for-assign", "sumWhileSkipBreak:ast-control-body-while-control"]`: `define i32 @sumHalfOpen(i32 %limit)` lowers `for (i in 0..limit)` only after matching `expr.range` plus a `for-body` `expr.control-body-stmt` assignment to `%i.range.0.addr = alloca i32`, `store i32 0`, `for.cond.0:`, `load`, `icmp slt`, `br i1` to `for.body.0` / `for.exit.0`, body accumulator `store`, `for.step.0:`, increment, and a back-edge to `for.cond.0`; `define i32 @sumClosed(i32 %start, i32 %end)` lowers `for (i in start..=end)` with `icmp sle`; `define i32 @emptyHalfOpen(i32 %limit)` verifies an empty half-open range path, `define i32 @singleClosed(i32 %value)` verifies a one-element closed range path, and `define i32 @sumForSkipBreak(i32 %limit)` lowers `for-body` `expr.control-body-stmt` if nodes plus `if-then` continue/break control-body nodes inside a `stmt.for` range to real `if.then.*`, `if.cont.*`, `for.step.0`, and `for.exit.0` branches; `main` is rebuilt from AST call/binary fields after fixing argument facts to be emitted by call nodes instead of a whole-expression parenthesis scan. `define i32 @sumWhileSkipBreak(i32 %limit)` lowers AST `stmt.while`, `while-body` assignment/if control-body nodes, `if-then` continue/break control-body nodes, and final accumulator assignment to real `while.cond.0`, `while.body.0`, `if.then.*`, `if.cont.*`, and `while.exit.0` branches; target/.../obj/nativeForRangeApp.o contains `_sumHalfOpen` / `_sumClosed` / `_emptyHalfOpen` / `_singleClosed` / `_sumForSkipBreak` / `_sumWhileSkipBreak` / `_main`, target/.../bin/nativeForRangeApp is a host executable, and the build-artifact runner executes it and verifies `run-exit-code: 38`
 build/stage0/zeno build tests/spec/package-pass/028_native_char_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeCharApp.ll contains real LLVM lowering for `Char` as an internal i32 scalar, and `.zmeta` records `nativeBodySources = ["isAsciiA:ast-expr-bool-return", "main:ast-expr-straight-line", "score:ast-control-body-scalar-if-return"]`; `expr.literal` now carries structured `codepoint` fields so `define i1 @isAsciiA(i32 %ch)` compares `%ch` with literal codepoint `65`, `define i32 @score(i32 %ch)` materializes inferred `val newline = '\n'` as `10`, calls the Bool function, and branches on Char equality/inequality while taking scalar if-return bodies from `expr.control-body-stmt`; `define i32 @main()` calls `@score` with inferred local Char values `val a = 'A'` / `val nl = '\n'` and literal `'z'`; target/.../obj/nativeCharApp.o contains `_isAsciiA` / `_score` / `_main`, target/.../bin/nativeCharApp is a host executable, and direct execution verifies `run-exit-code: 43`
 build/stage0/zeno build tests/spec/package-pass/029_native_f64_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeF64App.ll contains real LLVM lowering for `F64` as an internal double scalar, and `.zmeta` records `nativeBodySources = ["classify:ast-control-body-scalar-if-return", "isLarge:ast-expr-bool-return", "main:ast-expr-straight-line", "scale:ast-expr-scalar-return"]`: `define i1 @isLarge(double %value)` compares with `fcmp ogt`, `define double @scale(double %value)` lowers `return value * 2.000000` through `ast-expr-scalar-return`, `fmul double`, and `ret double`, `define i32 @classify(double %value)` materializes inferred F64 locals from `val scaled = scale(value)` through `call double @scale(double %value)` and unannotated `val pivot = 2.5`, then lowers `if (isLarge(scale(value)))` by emitting another `call double @scale(double %value)` as the Bool call argument before `call i1 @isLarge(double %t1)`; the second comparison still branches through control-body-AST scalar if-return lowering, while `define i32 @main()` materializes unannotated `val low = 1.5` / `val high = 4.0` through call-site type inference before calling `@classify`; `.zmeta/.mir` record the nested `arg classify.arg.14.0 ... expr=call:scale`, `hir.local ... type=inferred`, `mir.local-slot ... type=inferred`, and `llvm.initialization-preview ... type=inferred` / `type=F64` facts for those locals while LLVM still emits `double`; target/.../obj/nativeF64App.o contains `_classify` / `_isLarge` / `_scale` / `_main`, target/.../bin/nativeF64App is a host executable, and direct execution verifies `run-exit-code: 42`
 build/stage0/zeno build tests/spec/package-pass/030_native_f32_artifact --emit llvm-ir
-  -> target/aarch64-apple-darwin/hosted/ir/nativeF32App.ll contains real LLVM lowering for `F32` as an internal float scalar, and `.zmeta` records `nativeBodySources = ["classify:ast-control-body-scalar-if-return", "isWide:ast-expr-bool-return", "main:ast-expr-straight-line"]`: `define i1 @isWide(float %value)` compares with `fcmp ogt`, `define i32 @classify(float %value)` materializes inferred F32 locals from `val squared = value * value` and unannotated `val pivot = 1.250000`, multiplies with `fmul`, calls the Bool function, and branches on a second floating comparison through control-body-AST scalar if-return lowering, while `define i32 @main()` materializes unannotated `val low = 1.500000` / `val high = 2.000000` through call-site type inference before calling `@classify`; `.zmeta/.mir` record `hir.local ... type=inferred`, `mir.local-slot ... type=inferred`, and `llvm.initialization-preview ... type=inferred` for those locals while LLVM still emits `float`; target/.../obj/nativeF32App.o contains `_classify` / `_isWide` / `_main`, target/.../bin/nativeF32App is a host executable, and direct execution verifies `run-exit-code: 35`
+  -> target/aarch64-apple-darwin/hosted/ir/nativeF32App.ll contains real LLVM lowering for `F32` as an internal float scalar, and `.zmeta` records `nativeBodySources = ["classify:ast-control-body-scalar-if-return", "isWide:ast-expr-bool-return", "main:ast-expr-straight-line", "scale:ast-expr-scalar-return"]`: `define i1 @isWide(float %value)` compares with `fcmp ogt`, `define float @scale(float %value)` lowers `return value * 2.000000` through `ast-expr-scalar-return`, `fmul float`, and `ret float`, `define i32 @classify(float %value)` materializes inferred F32 locals from `val scaled = scale(value)` through `call float @scale(float %value)` and unannotated `val pivot = 2.500000`, then lowers `if (isWide(scale(value)))` by emitting another `call float @scale(float %value)` as the Bool call argument before `call i1 @isWide(float %t1)`; the second comparison still branches through control-body-AST scalar if-return lowering, while `define i32 @main()` materializes unannotated `val low = 1.500000` / `val high = 2.000000` through call-site type inference before calling `@classify`; `.zmeta/.mir` record the nested `arg classify.arg.14.0 ... expr=call:scale`, `hir.local ... type=inferred`, `mir.local-slot ... type=inferred`, `mir.rvalue classify expr=call:scale`, `llvm.call-detail-preview @classify callee=@scale`, and `llvm.initialization-preview ... type=inferred` / `type=F32` facts while LLVM still emits `float`; target/.../obj/nativeF32App.o contains `_classify` / `_isWide` / `_scale` / `_main`, target/.../bin/nativeF32App is a host executable, and direct execution verifies `run-exit-code: 35`
 build/stage0/zeno build tests/spec/package-pass/031_native_u32_artifact --emit llvm-ir
-  -> target/aarch64-apple-darwin/hosted/ir/nativeU32App.ll contains real LLVM lowering for `U32` as an internal i32 scalar with unsigned semantics, and `.zmeta` records `nativeBodySources = ["classify:ast-control-body-scalar-if-return", "isLarge:ast-expr-bool-return", "main:ast-expr-straight-line"]`: `define i1 @isLarge(i32 %value)` compares with `icmp uge`, `define i32 @classify(i32 %value)` materializes inferred U32 locals from `val doubled = value * 2` and `val half = doubled / 2` with `add i32 0`, multiplies with `mul`, divides with `udiv`, calls the Bool function, and branches on `icmp ult` through control-body-AST scalar if-return lowering, while `define i32 @main()` materializes unannotated `val low = 6` / `val high = 11` through call-site type inference before calling `@classify`; `.zmeta/.mir` record `hir.local ... type=inferred`, `mir.local-slot ... type=inferred`, and `llvm.initialization-preview ... type=inferred` for those locals while LLVM still emits `i32`; target/.../obj/nativeU32App.o contains `_classify` / `_isLarge` / `_main`, target/.../bin/nativeU32App is a host executable, and direct execution verifies `run-exit-code: 34`
+  -> target/aarch64-apple-darwin/hosted/ir/nativeU32App.ll contains real LLVM lowering for `U32` as an internal i32 scalar with unsigned semantics, and `.zmeta` records `nativeBodySources = ["classify:ast-control-body-scalar-if-return", "isLarge:ast-expr-bool-return", "main:ast-expr-straight-line", "normalize:ast-expr-scalar-return"]`: `define i1 @isLarge(i32 %value)` compares with `icmp uge`, `define i32 @normalize(i32 %value)` lowers `return value + 0` through `ast-expr-scalar-return`, and `define i32 @classify(i32 %value)` materializes inferred U32 locals from `val doubled = value * 2` and `val half = normalize(doubled / 2)`, including `mul`, `udiv`, `%t2 = call i32 @normalize(i32 %t1)`, and `%half = add i32 0, %t2`, then lowers `if (isLarge(normalize(half)))` by emitting another `%t3 = call i32 @normalize(i32 %half)` before `%t4 = call i1 @isLarge(i32 %t3)`; the second comparison still branches on `icmp ult i32 %half, 7` through control-body-AST scalar if-return lowering, while `define i32 @main()` materializes unannotated `val low = 6` / `val high = 11` through call-site type inference before calling `@classify`; `.zmeta/.mir` record the nested `arg classify.arg.14.0 ... expr=call:normalize`, `hir.local classify.half ... type=inferred`, `mir.local-slot classify %half ... type=inferred`, `mir.rvalue classify expr=call:normalize`, `llvm.call-preview @normalize in @classify`, and `llvm.initialization-preview @classify place=%half type=U32` facts while LLVM still emits `i32`; target/.../obj/nativeU32App.o contains `_classify` / `_isLarge` / `_normalize` / `_main`, target/.../bin/nativeU32App is a host executable, and direct execution verifies `run-exit-code: 34`
 build/stage0/zeno build tests/spec/package-pass/032_native_u64_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeU64App.ll contains real LLVM lowering for `U64` as an internal i64 scalar with unsigned semantics and a value wider than U32, and `.zmeta` records `nativeBodySources = ["classify:ast-control-body-scalar-if-return", "isHuge:ast-expr-bool-return", "main:ast-expr-straight-line", "normalize:ast-expr-scalar-return"]`: `define i1 @isHuge(i64 %value)` compares with `icmp uge i64 %value, 4294967296`, `define i64 @normalize(i64 %value)` lowers `return value + 0` through `ast-expr-scalar-return` and `ret i64`, and `define i32 @classify(i64 %value)` materializes inferred U64 locals from `val doubled = value * 2` and `val half = normalize(doubled / 2)`, including `%t1 = udiv i64 %doubled, 2`, `%t2 = call i64 @normalize(i64 %t1)`, `%half = add i64 0, %t2`, then lowers `if (isHuge(normalize(half)))` by emitting another `%t3 = call i64 @normalize(i64 %half)` before `%t4 = call i1 @isHuge(i64 %t3)`; the second comparison still branches on `icmp ult i64 %half, 9` through control-body-AST scalar if-return lowering, while `define i32 @main()` materializes unannotated `val low = 8` / `val high = 4294967296` through call-site type inference before calling `@classify`; `.zmeta/.mir` record the nested `arg classify.arg.14.0 ... expr=call:normalize`, `hir.local classify.half ... type=inferred`, `mir.local-slot classify %half ... type=inferred`, and `llvm.initialization-preview @classify place=%half type=U64` facts while LLVM still emits `i64`; target/.../obj/nativeU64App.o contains `_classify` / `_isHuge` / `_normalize` / `_main`, target/.../bin/nativeU64App is a host executable, and direct execution verifies `run-exit-code: 35`
 build/stage0/zeno build tests/spec/package-pass/033_native_i64_artifact --emit llvm-ir
@@ -1035,7 +1293,7 @@ build/stage0/zeno build tests/spec/package-pass/037_native_mixed_enum_artifact -
 build/stage0/zeno build tests/spec/package-pass/038_native_generic_mixed_enum_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeGenericMixedEnumApp.ll contains real LLVM monomorphization and aggregate lowering for `Maybe<Header>`, with AST constructor sources now recorded for `makeNone` and `makeSome`, reusable scalar-return source for `consume`, aggregate sources for `main` / `makeHeader`, expression-match source for `inspect`, score helpers, and `unwrap`; `%Maybe_Header = type { i32, i8, i16, i64, float, double }`; `define %Maybe_Header @makeSome(i8 %tag, i16 %length, i64 %weight, float %ratio, double %exact)` calls `@makeHeader`, extracts each mixed scalar field, and inserts typed payload slots through `ast-constructor-payload-return`; `define %Maybe_Header @makeNone()` inserts the unit-variant tag; `define i32 @inspect(%Maybe_Header %maybe)` lowers `return match maybe` to ordered tag branches and reconstructs `%Header`; `define i32 @unwrap(%Maybe_Header %maybe)` lowers `if (maybe is Maybe.Some(header))` to a tag test and typed payload reconstruction. target/.../obj/nativeGenericMixedEnumApp.o contains `_makeSome` / `_makeNone` / `_inspect` / `_unwrap` / `_consume` / `_main`, target/.../bin/nativeGenericMixedEnumApp is a host executable, and direct execution verifies `run-exit-code: 98`
 build/stage0/zeno test --stage mvp --milestone M2
-  -> zeno test: 80 passed, 0 failed (stage mvp, M2)
+  -> zeno test: 83 passed, 0 failed (stage mvp, M2)
 build/stage0/zeno test --stage mvp --milestone M3
   -> zeno test: 10 passed, 0 failed (stage mvp, M3)
 build/stage0/zeno test --stage mvp --milestone M5
@@ -1047,7 +1305,7 @@ build/stage0/zeno test --workspace /private/tmp/zeno-metadata-check
 build/stage0/zeno test --workspace /private/tmp/zeno-target-metadata
   -> invalid test target metadata ... wasm32-unknown-unknown
 build/stage0/zeno test --stage full-spec
-  -> zeno test: 432 passed, 0 failed
+  -> zeno test: 433 passed, 0 failed
 build/stage0/zeno test --stage full-spec --target x86_64-unknown-linux-gnu
   -> zeno test: 410 passed, 0 failed
 build/stage0/zeno test --stage full-spec --target aarch64-apple-darwin
@@ -1060,8 +1318,8 @@ build/stage0/zeno test --feature build-artifact --target x86_64-unknown-linux-gn
   -> zeno test: 16 passed, 0 failed
 build/stage0/zeno test --stage full-spec --feature build-artifact
   -> zeno test: 37 passed, 0 failed
-zeno test: 150 passed, 0 failed (stage mvp)
-zeno test: 432 passed, 0 failed
+zeno test: 151 passed, 0 failed (stage mvp)
+zeno test: 433 passed, 0 failed
 ```
 
 At this point, every `tests/spec/compile-fail/*.zn` file is rejected by ordinary

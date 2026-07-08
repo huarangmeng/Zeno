@@ -286,13 +286,13 @@ error code
 - `try` 提前返回会执行离开作用域的 RAII 销毁。
 - `panic(message) -> Never` 和 `oom(layout) -> Never` 可以出现在任意返回类型位置。
 - profile `panicHandler(info: PanicInfo) -> Never` 可以读取 panic 消息、调用点位置和惰性调用栈。
-- `PanicInfo.stack()` 可以通过 `for move frame in frames` 无分配遍历 `StackFrame`。
+- `PanicInfo.stack()` 可以通过 `for (move frame in frames)` 无分配遍历 `StackFrame`。
 - 默认分配 API 和 `In` 后缀 API 失败时调用 profile 的 `oom(layout)`，普通调用点不写 `try`。
-- `for item in data` 只读遍历连续集合，不移动非 `Copy` 元素。
-- `for mut item in mut data` 可写遍历连续集合。
-- `for move item in data` 消耗遍历拥有集合。
-- `for i in 0..data.len` 整数半开区间遍历。
-- `Iterator<T>` 可以通过 `for move item in iterator` 做拥有式遍历。
+- `for (item in data)` 只读遍历连续集合，不移动非 `Copy` 元素。
+- `for (mut item in mut data)` 可写遍历连续集合。
+- `for (move item in data)` 消耗遍历拥有集合。
+- `for (i in 0..data.len)` 整数半开区间遍历。
+- `Iterator<T>` 可以通过 `for (move item in iterator)` 做拥有式遍历。
 - 字符串 literal 的类型是 `StringSlice`，不分配。
 - 拥有字符串必须显式使用 `String.from(text)` 或 `String.fromIn(text, mut allocator)`。
 - 默认分配 API 使用 profile 默认 allocator；显式 allocator API 使用 `In` 后缀。
@@ -427,12 +427,12 @@ error code
 - 明显不可达的无 guard pattern 分支。
 - 字符串、regex、downcast、extractor 或 collection tail pattern。
 - 带 `destroy` 的类型通过 pattern 解构移动出非 `Copy` 字段或 payload。
-- `for mut item in data` 缺少右侧 `mut` 可写访问。
-- `for item in mut data` 中修改只读循环元素。
-- `for move item in slice` 试图消耗遍历非拥有 `ArraySlice<T>`。
+- `for (mut item in data)` 缺少右侧 `mut` 可写访问。
+- `for (item in mut data)` 中修改只读循环元素。
+- `for (move item in slice)` 试图消耗遍历非拥有 `ArraySlice<T>`。
 - 消耗遍历后继续使用被 `move` 的集合。
-- 对 `Iterator<T>` 使用非消耗 `for item in iterator` 遍历。
-- 命名非 `Copy` 迭代器作为 `for move` 源后继续使用原迭代器。
+- 对 `Iterator<T>` 使用非消耗 `for (item in iterator)` 遍历。
+- 命名非 `Copy` 迭代器作为 `for (move item in iterator)` 源后继续使用原迭代器。
 - `val text: String = "literal"` 这类通过类型标注隐式构造拥有字符串。
 - `StringSlice` 作为结构体字段、集合元素、`static`、逃逸闭包捕获、线程任务捕获或 async future 状态。
 - `@noAlloc` 中调用 `String.from`、`String.fromIn`、`String.push`、`String.reserve`、`String.tryReserve`、`String.clone`、`cloneIn`、集合/Box/Shared 分配 API 或会分配的格式化 API。
@@ -556,10 +556,10 @@ help: 在移动前读取该值，或只移动一次
 - literal、range 和 or pattern 应降低为比较、tag switch 或分支合并，不创建 pattern 对象。
 - guard 应降低为 pattern 成功后的条件分支，guard 失败继续尝试后续分支。
 - `okOrElse`、`unwrapOrElse` 和 `mapErr` 的 `OnceFn` 非逃逸闭包应内联成条件分支；成功路径不得构造失败路径值。
-- `for item in data`、`for mut item in mut data` 和 `for move item in data` 应对核心连续集合降低为直接循环，不分配 iterator、不做接口派发。
-- 具体 `Iterator<T>` 的 `for move` 遍历应静态派发并可内联 `next`；只有显式接口拥有者才允许动态派发。
+- `for (item in data)`、`for (mut item in mut data)` 和 `for (move item in data)` 应对核心连续集合降低为直接循环，不分配 iterator、不做接口派发。
+- 具体 `Iterator<T>` 的 `for (move item in iterator)` 遍历应静态派发并可内联 `next`；只有显式接口拥有者才允许动态派发。
 - 字符串 literal 和 `StringSlice` 传参不应分配。
-- `for i in 0..data.len` 形式的 `ArraySlice<T>` / `Array<T>` / `Vector<T>` 循环优化后不应包含冗余边界检查。
+- `for (i in 0..data.len)` 形式的 `ArraySlice<T>` / `Array<T>` / `Vector<T>` 循环优化后不应包含冗余边界检查。
 - 传给泛型函数的非逃逸闭包不应分配。
 - 非逃逸闭包环境应栈上分配或被标量替换，不应生成 `Box`、`Shared` 或 allocator call。
 - `mut` 参数只有在唯一且不逃逸时才可以生成 LLVM `noalias`；可逃逸或可能重叠时不能生成 `noalias`。

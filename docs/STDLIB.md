@@ -512,7 +512,7 @@ impl<T: Send, E: Send> TaskGroup<Result<T, E>> {
 
 `Set.insert(move value)` 的签名接收 value 所有权；集合已有等价值时返回 false，并销毁传入 value。集合中原有 value 保持不变。`Set.take(value)` 用于把集合中的真实存储值移动出来。
 
-`Map` / `Set` 的只读遍历、可写遍历和消耗遍历不得分配 iterator 对象。`for move pair in map` 逐个移动出 `(K, V)`；`for move item in set` 逐个移动出 `T`。
+`Map` / `Set` 的只读遍历、可写遍历和消耗遍历不得分配 iterator 对象。`for (move pair in map)` 逐个移动出 `(K, V)`；`for (move item in set)` 逐个移动出 `T`。
 
 `Array<T>`、`Vector<T>` 和 `ArraySlice<T>` 的索引语法会降低为检查访问，或在编译器能证明安全时降低为无冗余检查访问。索引访问不从容器中取走所有权；非 `Copy` 元素只能被短期只读访问或通过 `mut collection[index]` 短期可写访问。`collection[index] = value` 销毁旧元素并写入新元素，不返回旧元素；若 `value` 是非 `Copy` 命名值，它会被移动。需要从 `Vector<T>` 中取走拥有值时使用 `pop`、`removeAt` 或 `swapRemove`；需要替换元素并取回旧值时使用 `replaceAt`。
 
@@ -530,10 +530,10 @@ impl<T: Send, E: Send> TaskGroup<Result<T, E>> {
 
 `for` 对核心连续集合是编译器识别的语法 lowering，不要求分配 iterator 对象：
 
-- `for item in data`：只读元素遍历，可用于 `Array<T>`、`Vector<T>` 和 `ArraySlice<T>`。
-- `for mut item in mut data`：唯一可写元素遍历，可用于 `Array<T>`、`Vector<T>` 和 `ArraySlice<T>`。
-- `for move item in data`：消耗元素遍历，只用于拥有的 `Array<T>` 和 `Vector<T>`。
-- `for i in start..end`：整数半开区间遍历。
+- `for (item in data)`：只读元素遍历，可用于 `Array<T>`、`Vector<T>` 和 `ArraySlice<T>`。
+- `for (mut item in mut data)`：唯一可写元素遍历，可用于 `Array<T>`、`Vector<T>` 和 `ArraySlice<T>`。
+- `for (move item in data)`：消耗元素遍历，只用于拥有的 `Array<T>` 和 `Vector<T>`。
+- `for (i in start..end)`：整数半开区间遍历。
 
 这些形式不得通过隐藏接口派发或堆分配实现。
 
@@ -545,7 +545,7 @@ interface Iterator<T> {
 }
 ```
 
-`Iterator<T>` 表示拥有或生成 `T` 值的流。`for move item in iterator` 可以用于实现了 `Iterator<T>` 的具体迭代器类型。核心集合的只读和可写元素遍历不强制走 `Iterator<T>`，因为它们产生的是短期元素访问，不应被包装进 `Option` 或长期对象。
+`Iterator<T>` 表示拥有或生成 `T` 值的流。`for (move item in iterator)` 可以用于实现了 `Iterator<T>` 的具体迭代器类型。核心集合的只读和可写元素遍历不强制走 `Iterator<T>`，因为它们产生的是短期元素访问，不应被包装进 `Option` 或长期对象。
 
 `ArraySlice<T>` 是非拥有访问值，不能作为结构体字段，也不能通过 `Array<ArraySlice<T>>`、`Vector<ArraySlice<T>>` 等形式间接保存。结构体应保存拥有者：
 
@@ -845,7 +845,7 @@ interface Iterator<T> {
 }
 ```
 
-`Iterator<T>` 是普通接口，可以由用户类型实现。为了保持成本可见，`for move item in iterator` 对具体迭代器默认静态派发；泛型约束 `I: Iterator<T>` 也是静态派发。只有显式写成 `Box<Iterator<T>>` 或 `Shared<Iterator<T>>` 这类接口拥有者时，才会出现接口派发。
+`Iterator<T>` 是普通接口，可以由用户类型实现。为了保持成本可见，`for (move item in iterator)` 对具体迭代器默认静态派发；泛型约束 `I: Iterator<T>` 也是静态派发。只有显式写成 `Box<Iterator<T>>` 或 `Shared<Iterator<T>>` 这类接口拥有者时，才会出现接口派发。
 
 `Send` 和 `Sync` 是编译器认识的标记接口。
 

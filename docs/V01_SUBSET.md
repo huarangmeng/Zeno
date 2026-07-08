@@ -64,7 +64,7 @@
 ### 2.3 所有权、访问和销毁
 
 - `Copy` 标记、非 `Copy` 默认移动。
-- `move` 参数、`move self`、调用点 `move value`、`match move`、`for move` 和 `move` 闭包捕获；赋值、绑定、返回和字段初始化保留自动移动。
+- `move` 参数、`move self`、调用点 `move value`、`match move`、`for (move item in items)` 和 `move` 闭包捕获；赋值、绑定、返回和字段初始化保留自动移动。
 - 默认只读访问、`mut` 唯一可写访问。
 - `self`、`mut self`、`move self` 接收者。
 - 初始化检查、move 后不可用、部分初始化 drop flags。

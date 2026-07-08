@@ -47,7 +47,7 @@ scoped 并发允许短期访问进入子任务，但必须证明所有子任务�
 
 ```zn
 Thread.scope((mut scope) {
-    for mut shard in mut shards.splitDisjoint(workerCount) {
+    for (mut shard in mut shards.splitDisjoint(workerCount)) {
         scope.spawn(move () {
             processShard(mut shard);
         });
@@ -172,7 +172,7 @@ fn main() -> Result<Unit, WorkError> {
 async fn loadAll(move runtime: Runtime, move jobs: Vector<Job>) -> Result<Vector<Page>, FetchError> {
     var group = TaskGroup<Result<Page, FetchError>>.withCapacity(jobs.len(), mut runtime);
 
-    for move job in jobs {
+    for (move job in jobs) {
         try mut group.spawn({
             return fetch(move job);
         });
@@ -188,7 +188,7 @@ async fn loadAll(move runtime: Runtime, move jobs: Vector<Job>) -> Result<Vector
 async fn loadStreaming(move runtime: Runtime, move jobs: Vector<Job>) -> Result<Unit, FetchError> {
     var group = TaskGroup<Result<Page, FetchError>>.withCapacity(jobs.len(), mut runtime);
 
-    for move job in jobs {
+    for (move job in jobs) {
         try mut group.spawn({
             return fetch(move job);
         });

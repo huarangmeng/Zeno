@@ -356,7 +356,7 @@ if_condition    = pattern_condition | expr ;
 while_expr      = "while" "(" while_condition ")" block ;
 while_condition = pattern_condition | expr ;
 pattern_condition = expr "is" pattern_mode? pattern ;
-for_expr        = "for" for_binding "in" expr block ;
+for_expr        = "for" "(" for_binding "in" expr ")" block ;
 for_binding     = for_binding_mode? pattern ;
 for_binding_mode = pattern_mode ;
 match_expr      = "match" match_mode? expr "{" match_arm* "}" ;
@@ -450,7 +450,7 @@ Future block 实参的捕获按逃逸 future 处理：`Copy` 值复制，非 `Co
 
 `if` / `while` 条件必须写在括号内：`if (expr) { ... }`、`while (expr) { ... }`、`if (expr is pattern) { ... }`、`while (expr is pattern) { ... }`。无括号控制条件不是 Zeno 语法。
 
-`match`、`if (expr is pattern)`、`while (expr is pattern)` 和 `for` 绑定上的 `mut` / `move` 表示 pattern 访问模式；`for` 的 `in` 右侧只保留 `mut expr` 这种可写访问形式。消耗遍历写成 `for move item in items`，由 `for move` 本身表示消耗右侧拥有者。`is` 只用于可失败 pattern 测试和解构，不表示值相等；整数、浮点、Bool、Char 和可比较 enum 值的相等比较使用 `==` / `!=`。
+`match`、`if (expr is pattern)`、`while (expr is pattern)` 和 `for (...)` 绑定上的 `mut` / `move` 表示 pattern 访问模式；`for` 的 `in` 右侧只保留 `mut expr` 这种可写访问形式。消耗遍历写成 `for (move item in items)`，由括号内的 `move` 绑定表示消耗右侧拥有者。`is` 只用于可失败 pattern 测试和解构，不表示值相等；整数、浮点、Bool、Char 和可比较 enum 值的相等比较使用 `==` / `!=`。
 
 ## 11. 运算符
 

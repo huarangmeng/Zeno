@@ -108,7 +108,7 @@ fn sumFirst(n: USize) -> USize {
     }
 
     var sum: USize = 0;
-    for value in values {
+    for (value in values) {
         sum = sum + value;
     }
     return sum;

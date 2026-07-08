@@ -334,7 +334,7 @@ MIR 必须记录：
 典型形式：
 
 ```zn
-for i in 0..data.len {
+for (i in 0..data.len) {
     sum = sum + data[i];
 }
 ```
