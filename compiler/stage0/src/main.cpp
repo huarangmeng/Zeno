@@ -1024,6 +1024,7 @@ struct SemanticSyntaxCondition {
   int lineNo = 1;
   std::string control;
   std::string kind;
+  std::string expr;
   std::string sourceExpr;
 };
 
@@ -1032,7 +1033,14 @@ struct SemanticSyntaxLocalBinding {
   std::string kind;
   std::string name;
   std::string type;
+  std::string expr;
   bool hasInitializer = false;
+};
+
+struct SemanticSyntaxClosureParam {
+  int lineNo = 1;
+  std::string name;
+  std::string type;
 };
 
 struct SemanticSyntaxDestroyPatternMove {
@@ -1072,6 +1080,12 @@ struct SemanticSyntaxMoveUse {
   std::string reason;
 };
 
+struct SemanticSyntaxMatchUse {
+  int lineNo = 1;
+  std::string name;
+  std::string mode;
+};
+
 struct SemanticSyntaxMethodCall {
   int lineNo = 1;
   std::string receiver;
@@ -1080,6 +1094,13 @@ struct SemanticSyntaxMethodCall {
   std::string mode;
   std::vector<std::string> args;
   std::vector<std::string> modes;
+};
+
+struct SemanticSyntaxFieldAccess {
+  int lineNo = 1;
+  std::string base;
+  std::string field;
+  std::string expr;
 };
 
 struct SemanticSyntaxIndexReturn {
@@ -1091,6 +1112,11 @@ struct SemanticSyntaxIndexReturn {
 struct SemanticSyntaxMethodReturn {
   int lineNo = 1;
   std::string method;
+  std::string expr;
+};
+
+struct SemanticSyntaxReturnExpression {
+  int lineNo = 1;
   std::string expr;
 };
 
@@ -1114,7 +1140,18 @@ struct SemanticSyntaxTypeStaticCall {
   std::string method;
 };
 
+struct SemanticSyntaxCast {
+  int lineNo = 1;
+  std::string expr;
+  std::string targetType;
+};
+
 struct SemanticSyntaxAwaitExpression {
+  int lineNo = 1;
+  std::string expr;
+};
+
+struct SemanticSyntaxTryUse {
   int lineNo = 1;
   std::string expr;
 };
@@ -1130,19 +1167,25 @@ std::vector<SemanticSyntaxBinding> semanticSyntaxBindings(const SourceText &sour
 std::vector<SemanticSyntaxForLoop> semanticSyntaxForLoops(const SourceText &source);
 std::vector<SemanticSyntaxCondition> semanticSyntaxConditions(const SourceText &source);
 std::vector<SemanticSyntaxLocalBinding> semanticSyntaxLocalBindings(const SourceText &source);
+std::vector<SemanticSyntaxClosureParam> semanticSyntaxClosureParams(const SourceText &source);
 std::vector<SemanticSyntaxDestroyPatternMove> semanticSyntaxDestroyPatternMoves(const SourceText &source);
 std::vector<SemanticSyntaxRefutableValPattern> semanticSyntaxRefutableValPatterns(const SourceText &source);
 std::vector<SemanticSyntaxAsyncMutCallBinding> semanticSyntaxAsyncMutCallBindings(const SourceText &source);
 std::vector<SemanticSyntaxAssignment> semanticSyntaxAssignments(const SourceText &source);
 std::vector<SemanticSyntaxReturnField> semanticSyntaxReturnFields(const SourceText &source);
 std::vector<SemanticSyntaxMoveUse> semanticSyntaxMoveUses(const SourceText &source);
+std::vector<SemanticSyntaxMatchUse> semanticSyntaxMatchUses(const SourceText &source);
 std::vector<SemanticSyntaxMethodCall> semanticSyntaxMethodCalls(const SourceText &source);
+std::vector<SemanticSyntaxFieldAccess> semanticSyntaxFieldAccesses(const SourceText &source);
 std::vector<SemanticSyntaxIndexReturn> semanticSyntaxIndexReturns(const SourceText &source);
 std::vector<SemanticSyntaxMethodReturn> semanticSyntaxMethodReturns(const SourceText &source);
+std::vector<SemanticSyntaxReturnExpression> semanticSyntaxReturnExpressions(const SourceText &source);
 std::vector<SemanticSyntaxCall> semanticSyntaxCalls(const SourceText &source);
 std::vector<SemanticSyntaxIndexAccess> semanticSyntaxIndexAccesses(const SourceText &source);
 std::vector<SemanticSyntaxTypeStaticCall> semanticSyntaxTypeStaticCalls(const SourceText &source);
+std::vector<SemanticSyntaxCast> semanticSyntaxCasts(const SourceText &source);
 std::vector<SemanticSyntaxAwaitExpression> semanticSyntaxAwaitExpressions(const SourceText &source);
+std::vector<SemanticSyntaxTryUse> semanticSyntaxTryUses(const SourceText &source);
 std::vector<SemanticSyntaxCallReturn> semanticSyntaxCallReturns(const SourceText &source);
 std::optional<std::string> semanticSyntaxNamedExpression(std::string fact);
 
@@ -1246,6 +1289,12 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
   for (const auto &binding : semanticSyntaxLocalBindings(source)) {
     semanticSyntaxLocalBindingsByLine[binding.lineNo].push_back(binding);
   }
+  std::map<int, std::vector<SemanticSyntaxClosureParam>> semanticSyntaxClosureParamsByLine;
+  std::set<std::string> taskContextClosureParams;
+  for (const auto &param : semanticSyntaxClosureParams(source)) {
+    semanticSyntaxClosureParamsByLine[param.lineNo].push_back(param);
+    if (normalizeSignatureType(param.type) == "TaskContext") taskContextClosureParams.insert(param.name);
+  }
   std::map<int, std::vector<SemanticSyntaxDestroyPatternMove>> semanticSyntaxDestroyPatternMovesByLine;
   for (const auto &move : semanticSyntaxDestroyPatternMoves(source)) {
     semanticSyntaxDestroyPatternMovesByLine[move.lineNo].push_back(move);
@@ -1270,9 +1319,17 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
   for (const auto &moveUse : semanticSyntaxMoveUses(source)) {
     semanticSyntaxMoveUsesByLine[moveUse.lineNo].push_back(moveUse);
   }
+  std::map<int, std::vector<SemanticSyntaxMatchUse>> semanticSyntaxMatchUsesByLine;
+  for (const auto &matchUse : semanticSyntaxMatchUses(source)) {
+    semanticSyntaxMatchUsesByLine[matchUse.lineNo].push_back(matchUse);
+  }
   std::map<int, std::vector<SemanticSyntaxMethodCall>> semanticSyntaxMethodCallsByLine;
   for (const auto &methodCall : semanticSyntaxMethodCalls(source)) {
     semanticSyntaxMethodCallsByLine[methodCall.lineNo].push_back(methodCall);
+  }
+  std::map<int, std::vector<SemanticSyntaxFieldAccess>> semanticSyntaxFieldAccessesByLine;
+  for (const auto &fieldAccess : semanticSyntaxFieldAccesses(source)) {
+    semanticSyntaxFieldAccessesByLine[fieldAccess.lineNo].push_back(fieldAccess);
   }
   std::map<int, std::vector<SemanticSyntaxIndexReturn>> semanticSyntaxIndexReturnsByLine;
   for (const auto &indexReturn : semanticSyntaxIndexReturns(source)) {
@@ -1281,6 +1338,10 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
   std::map<int, std::vector<SemanticSyntaxMethodReturn>> semanticSyntaxMethodReturnsByLine;
   for (const auto &methodReturn : semanticSyntaxMethodReturns(source)) {
     semanticSyntaxMethodReturnsByLine[methodReturn.lineNo].push_back(methodReturn);
+  }
+  std::map<int, std::vector<SemanticSyntaxReturnExpression>> semanticSyntaxReturnExpressionsByLine;
+  for (const auto &returnExpression : semanticSyntaxReturnExpressions(source)) {
+    semanticSyntaxReturnExpressionsByLine[returnExpression.lineNo].push_back(returnExpression);
   }
   std::map<int, std::vector<SemanticSyntaxCall>> semanticSyntaxCallsByLine;
   for (const auto &call : semanticSyntaxCalls(source)) {
@@ -1294,9 +1355,17 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
   for (const auto &call : semanticSyntaxTypeStaticCalls(source)) {
     semanticSyntaxTypeStaticCallsByLine[call.lineNo].push_back(call);
   }
+  std::map<int, std::vector<SemanticSyntaxCast>> semanticSyntaxCastsByLine;
+  for (const auto &cast : semanticSyntaxCasts(source)) {
+    semanticSyntaxCastsByLine[cast.lineNo].push_back(cast);
+  }
   std::map<int, std::vector<SemanticSyntaxAwaitExpression>> semanticSyntaxAwaitExpressionsByLine;
   for (const auto &awaitExpression : semanticSyntaxAwaitExpressions(source)) {
     semanticSyntaxAwaitExpressionsByLine[awaitExpression.lineNo].push_back(awaitExpression);
+  }
+  std::map<int, std::vector<SemanticSyntaxTryUse>> semanticSyntaxTryUsesByLine;
+  for (const auto &tryUse : semanticSyntaxTryUses(source)) {
+    semanticSyntaxTryUsesByLine[tryUse.lineNo].push_back(tryUse);
   }
   std::map<int, std::vector<SemanticSyntaxCallReturn>> semanticSyntaxCallReturnsByLine;
   for (const auto &callReturn : semanticSyntaxCallReturns(source)) {
@@ -1531,46 +1600,67 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     auto add = [&](const std::string &code, const std::string &message) {
       diagnostics.push_back(makeDiagnostic(source, code, message, lineNo));
     };
-    auto allocatingApiMessage = [&](const std::string &expr) -> std::optional<std::string> {
-      if (contains(expr, "format(")) return "hidden heap allocation";
-      if (contains(expr, "String.from(") || contains(expr, "String.fromIn(")) {
-        return "String.from may allocate in no-allocation context";
+    auto semanticDirectCall = [&](const std::string &calleeName) {
+      auto calls = semanticSyntaxCallsByLine.find(lineNo);
+      if (calls == semanticSyntaxCallsByLine.end()) return false;
+      for (const auto &call : calls->second) {
+        if (call.callee == calleeName) return true;
       }
-      if (contains(expr, ".push(")) return "push may allocate in no-allocation context";
-      if (contains(expr, ".reserve(") || contains(expr, ".reserveExact(") ||
-          contains(expr, ".tryReserve(") || contains(expr, ".tryReserveExact(")) {
-        return "reserve may allocate in no-allocation context";
+      return false;
+    };
+    auto semanticCallsReachableFunction = [&](const std::set<std::string> &reachable) {
+      auto calls = semanticSyntaxCallsByLine.find(lineNo);
+      if (calls == semanticSyntaxCallsByLine.end()) return false;
+      for (const auto &call : calls->second) {
+        if (reachable.count(call.callee)) return true;
       }
-      if (contains(expr, ".clone(") || contains(expr, ".cloneIn(")) {
-        return "clone may allocate in no-allocation context";
+      return false;
+    };
+    if (auto closureParams = semanticSyntaxClosureParamsByLine.find(lineNo);
+        closureParams != semanticSyntaxClosureParamsByLine.end()) {
+      for (const auto &param : closureParams->second) {
+        if (!param.name.empty() && !param.type.empty()) variableTypes[param.name] = normalizeSignatureType(param.type);
       }
-      if (contains(expr, ".withCapacity(") || contains(expr, ".withCapacityIn(") ||
-          contains(expr, ".filled(") || contains(expr, ".filledIn(") ||
-          contains(expr, ".emptyIn(")) {
-        return "collection allocation is not allowed in no-allocation context";
+    }
+    auto semanticAllocatingApiMessage = [&]() -> std::optional<std::string> {
+      if (semanticDirectCall("format")) return "hidden heap allocation";
+      if (auto typeStaticCalls = semanticSyntaxTypeStaticCallsByLine.find(lineNo);
+          typeStaticCalls != semanticSyntaxTypeStaticCallsByLine.end()) {
+        for (const auto &call : typeStaticCalls->second) {
+          const std::string target = baseTypeName(call.targetType);
+          if (target == "String" && (call.method == "from" || call.method == "fromIn")) {
+            return "String.from may allocate in no-allocation context";
+          }
+          if ((target == "Box" || target == "Shared") && (call.method == "new" || call.method == "newIn")) {
+            return "Box/Shared allocation is not allowed in no-allocation context";
+          }
+          if (call.method == "withCapacity" || call.method == "withCapacityIn" ||
+              call.method == "filled" || call.method == "filledIn" ||
+              call.method == "emptyIn") {
+            return "collection allocation is not allowed in no-allocation context";
+          }
+        }
       }
-      if (contains(expr, "Box.new(") || contains(expr, "Box.newIn(") ||
-          contains(expr, "Shared.new(") || contains(expr, "Shared.newIn(")) {
-        return "Box/Shared allocation is not allowed in no-allocation context";
-      }
-      if (contains(expr, ".insert(") || contains(expr, ".entry(")) {
-        return "collection insertion may allocate in no-allocation context";
+      if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+          methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+        for (const auto &call : methodCalls->second) {
+          if (call.method == "push") return "push may allocate in no-allocation context";
+          if (call.method == "reserve" || call.method == "reserveExact" ||
+              call.method == "tryReserve" || call.method == "tryReserveExact") {
+            return "reserve may allocate in no-allocation context";
+          }
+          if (call.method == "clone" || call.method == "cloneIn") {
+            return "clone may allocate in no-allocation context";
+          }
+          if (call.method == "insert" || call.method == "entry") {
+            return "collection insertion may allocate in no-allocation context";
+          }
+        }
       }
       return std::nullopt;
     };
-    auto oomPanicAllocatingApiMessage = [&](const std::string &expr) -> std::optional<std::string> {
-      if (contains(expr, "format(")) return "allocation failure would call panic in this profile";
-      if (contains(expr, "String.from(") || contains(expr, "String.fromIn(") ||
-          contains(expr, ".push(") || contains(expr, ".reserve(") ||
-          contains(expr, ".reserveExact(") || contains(expr, ".clone(") ||
-          contains(expr, ".cloneIn(") || contains(expr, ".withCapacity(") ||
-          contains(expr, ".withCapacityIn(") || contains(expr, ".filled(") ||
-          contains(expr, ".filledIn(") || contains(expr, ".emptyIn(") ||
-          contains(expr, "Box.new(") || contains(expr, "Box.newIn(") ||
-          contains(expr, "Shared.new(") || contains(expr, "Shared.newIn(") ||
-          contains(expr, ".insert(") || contains(expr, ".entry(")) {
-        return "allocation failure would call panic in this profile";
-      }
+    auto semanticOomPanicAllocatingApiMessage = [&]() -> std::optional<std::string> {
+      if (semanticAllocatingApiMessage()) return "allocation failure would call panic in this profile";
       return std::nullopt;
     };
     auto isFunctionDeclarationLine = [&](const std::string &expr) {
@@ -2719,21 +2809,26 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     if (contains(trimmed, " / 0")) {
       add("E0806", "constant division by zero");
     }
-    if (inNoPanic && contains(trimmed, "panic(")) {
+    if (inNoPanic && semanticDirectCall("panic")) {
       add("E0807", "noPanic function cannot call panic");
     }
-    if (inNoPanic && callsReachableFunction(trimmed, panicReachableFunctions)) {
+    if (inNoPanic && semanticCallsReachableFunction(panicReachableFunctions)) {
       add("E0807", "noPanic function cannot call function that may panic");
     }
     if (inNoPanic && contains(source.text, "// oom: panic")) {
-      if (auto message = oomPanicAllocatingApiMessage(trimmed)) {
+      if (auto message = semanticOomPanicAllocatingApiMessage()) {
         add("E0807", *message);
-      } else if (callsReachableFunction(trimmed, allocatingReachableFunctions)) {
+      } else if (semanticCallsReachableFunction(allocatingReachableFunctions)) {
         add("E0807", "allocation failure would call panic in this profile");
       }
     }
-    if (contains(trimmed, "Task.isCancellationRequested(")) {
-      add("E0808", "cancellation checks require an explicit TaskContext parameter");
+    if (auto typeStaticCalls = semanticSyntaxTypeStaticCallsByLine.find(lineNo);
+        typeStaticCalls != semanticSyntaxTypeStaticCallsByLine.end()) {
+      for (const auto &call : typeStaticCalls->second) {
+        if (call.targetType == "Task" && call.method == "isCancellationRequested") {
+          add("E0808", "cancellation checks require an explicit TaskContext parameter");
+        }
+      }
     }
     const std::regex constGenericNamePattern(R"(\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*:)");
     for (auto it = std::sregex_iterator(trimmed.begin(), trimmed.end(), constGenericNamePattern);
@@ -2824,16 +2919,21 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       destroyTypes.insert(currentImplType);
     }
     if (inDestroy) {
-      if (contains(trimmed, "try ")) add("E0405", "destroy cannot use try");
+      if (semanticSyntaxTryUsesByLine.count(lineNo)) add("E0405", "destroy cannot use try");
       if (semanticSyntaxAwaitExpressionsByLine.count(lineNo)) add("E0405", "destroy cannot use await");
-      if (contains(trimmed, "panic(")) add("E0405", "destroy cannot call panic");
-      if (allocatingApiMessage(trimmed)) add("E0405", "destroy cannot allocate");
-      if (callsReachableFunction(trimmed, panicReachableFunctions)) add("E0405", "destroy cannot call panic");
-      if (callsReachableFunction(trimmed, allocatingReachableFunctions)) add("E0405", "destroy cannot allocate");
-      if (contains(trimmed, "closeChecked(")) add("E0405", "destroy cannot call Result-returning cleanup API");
+      if (semanticDirectCall("panic")) add("E0405", "destroy cannot call panic");
+      if (semanticAllocatingApiMessage()) add("E0405", "destroy cannot allocate");
+      if (semanticCallsReachableFunction(panicReachableFunctions)) add("E0405", "destroy cannot call panic");
+      if (semanticCallsReachableFunction(allocatingReachableFunctions)) add("E0405", "destroy cannot allocate");
+      if (semanticDirectCall("closeChecked")) add("E0405", "destroy cannot call Result-returning cleanup API");
     }
-    if (!inDestroy && contains(trimmed, ".destroy(")) {
-      add("E0405", "destroy cannot be called directly");
+    if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+        methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+      for (const auto &methodCall : methodCalls->second) {
+        if (methodCall.method == "destroy") {
+          add("E0405", "destroy cannot be called directly");
+        }
+      }
     }
     if (contains(trimmed, "mut ") && contains(trimmed, ".")) {
       for (const auto &packedType : packedLayoutTypes) {
@@ -2843,17 +2943,38 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         }
       }
     }
-    if (contains(trimmed, " as U8")) {
-      add("E0304", "lossy integer conversion requires U8.fromChecked, U8.truncate, or U8.saturate");
+    if (auto casts = semanticSyntaxCastsByLine.find(lineNo);
+        casts != semanticSyntaxCastsByLine.end()) {
+      for (const auto &cast : casts->second) {
+        if (normalizeSignatureType(cast.targetType) == "U8") {
+          add("E0304", "lossy integer conversion requires U8.fromChecked, U8.truncate, or U8.saturate");
+        }
+      }
     }
-    if (contains(trimmed, "try U8.fromChecked(") && !contains(trimmed, ".okOr(") && !contains(trimmed, ".okOrElse(")) {
-      add("E0301", "try on Option in Result function requires explicit okOr or okOrElse");
+    if (auto tryUses = semanticSyntaxTryUsesByLine.find(lineNo);
+        tryUses != semanticSyntaxTryUsesByLine.end()) {
+      bool triesCheckedOption = false;
+      bool mapsOptionToResult = false;
+      for (const auto &tryUse : tryUses->second) {
+        triesCheckedOption = triesCheckedOption || tryUse.expr == "type-static-call:U8.fromChecked";
+        mapsOptionToResult = mapsOptionToResult || tryUse.expr == "method-call:okOr" || tryUse.expr == "method-call:okOrElse";
+      }
+      if (triesCheckedOption && !mapsOptionToResult) {
+        add("E0301", "try on Option in Result function requires explicit okOr or okOrElse");
+      }
     }
     if (semanticSyntaxRefutableValPatternsByLine.count(lineNo)) {
       add("E0507", "refutable pattern is not allowed in val; use match or if (expr is Pattern)");
     }
-    if (freestandingProfile && contains(trimmed, ".withCapacity(") && !contains(trimmed, ".withCapacityIn(")) {
-      add("E1002", "no profile default allocator is available; use withCapacityIn");
+    if (freestandingProfile) {
+      if (auto typeStaticCalls = semanticSyntaxTypeStaticCallsByLine.find(lineNo);
+          typeStaticCalls != semanticSyntaxTypeStaticCallsByLine.end()) {
+        for (const auto &call : typeStaticCalls->second) {
+          if (call.method == "withCapacity") {
+            add("E1002", "no profile default allocator is available; use withCapacityIn");
+          }
+        }
+      }
     }
     if (contains(trimmed, "inspect(MultiConsumer") &&
         contains(source.text, "impl Consumer<Event> for MultiConsumer") &&
@@ -2888,12 +3009,6 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
           }
         }
       }
-    }
-    const std::regex taskSpawnDeclPattern(R"(^\s*val\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*try\s+runtime\.spawn(?:Blocking)?(?:WithContext)?\s*\()");
-    if (auto taskDecl = matchRegex(trimmed, taskSpawnDeclPattern)) {
-      const std::string taskName = (*taskDecl)[1];
-      taskHandles.insert(taskName);
-      variableTypes[taskName] = "Task";
     }
     if (inAsyncFunction) {
       if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
@@ -2944,9 +3059,9 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       }
     }
     if (inNoAlloc) {
-      if (auto message = allocatingApiMessage(trimmed)) {
+      if (auto message = semanticAllocatingApiMessage()) {
         add("E0305", *message);
-      } else if (callsReachableFunction(trimmed, allocatingReachableFunctions)) {
+      } else if (semanticCallsReachableFunction(allocatingReachableFunctions)) {
         add("E0305", "noAlloc function cannot call function that may allocate");
       }
     }
@@ -2957,9 +3072,17 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         }
       }
     }
-    const std::regex spawnBlockingNamedPattern(R"(spawnBlocking\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\))");
-    if (auto spawnBlockingNamed = matchRegex(trimmed, spawnBlockingNamedPattern)) {
-      add("E0520", "spawnBlocking consumes the job; use move " + std::string((*spawnBlockingNamed)[1]));
+    if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+        methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+      for (const auto &methodCall : methodCalls->second) {
+        if (methodCall.method != "spawnBlocking" && methodCall.method != "spawnBlockingWithContext") continue;
+        if (methodCall.args.empty()) continue;
+        const auto jobName = semanticSyntaxNamedExpression(methodCall.args.front());
+        const std::string argMode = methodCall.modes.empty() ? "read" : methodCall.modes.front();
+        if (jobName && argMode != "move") {
+          add("E0520", "spawnBlocking consumes the job; use move " + *jobName);
+        }
+      }
     }
     if (contains(trimmed, "spawnBlocking(move ()")) {
       inSpawnBlockingClosure = true;
@@ -2967,7 +3090,21 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     }
     if (inSpawnBlockingClosure) {
       for (const auto &[name, type] : variableTypes) {
-        if (destroyTypes.count(type) && contains(trimmed, name + ".")) {
+        if (!destroyTypes.count(type)) continue;
+        bool capturesName = false;
+        if (auto fieldAccesses = semanticSyntaxFieldAccessesByLine.find(lineNo);
+            fieldAccesses != semanticSyntaxFieldAccessesByLine.end()) {
+          for (const auto &fieldAccess : fieldAccesses->second) {
+            if (fieldAccess.base == name) capturesName = true;
+          }
+        }
+        if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+            methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+          for (const auto &methodCall : methodCalls->second) {
+            if (methodCall.receiver == name) capturesName = true;
+          }
+        }
+        if (capturesName) {
           add("E0520", type + " is not Send for spawnBlocking");
         }
       }
@@ -2987,6 +3124,19 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
           methodCalls != semanticSyntaxMethodCallsByLine.end()) {
         for (const auto &methodCall : methodCalls->second) {
+          auto methodCallMovedByArgument = [&]() {
+            auto calls = semanticSyntaxCallsByLine.find(lineNo);
+            if (calls == semanticSyntaxCallsByLine.end()) return false;
+            const std::string methodExpr = "method-call:" + methodCall.method;
+            const std::string receiverSource = methodCall.receiver + "." + methodCall.method + "(";
+            for (const auto &call : calls->second) {
+              for (std::size_t i = 0; i < call.args.size() && i < call.modes.size(); ++i) {
+                if (call.args[i] != methodExpr || call.modes[i] != "move") continue;
+                if (i < call.sources.size() && contains(call.sources[i], receiverSource)) return true;
+              }
+            }
+            return false;
+          };
           if (methodCall.method == "blockOn" && !methodCall.args.empty()) {
             const auto blockOnTask = semanticSyntaxNamedExpression(methodCall.args.front());
             const std::string argMode = methodCall.modes.empty() ? "read" : methodCall.modes.front();
@@ -2999,14 +3149,14 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
             }
           }
           if (methodCall.receiver == taskName && methodCall.method == "cancel") {
-            if (methodCall.mode != "move") {
+            if (methodCall.mode != "move" && !methodCallMovedByArgument()) {
               add("E0521", "cancel consumes the task handle; use move " + taskName + ".cancel()");
             } else {
               settledTaskHandles.insert(taskName);
             }
           }
           if (methodCall.receiver == taskName && methodCall.method == "detach") {
-            if (methodCall.mode != "move") {
+            if (methodCall.mode != "move" && !methodCallMovedByArgument()) {
               add("E0521", "detach consumes the task handle; use move " + taskName + ".detach()");
             } else {
               settledTaskHandles.insert(taskName);
@@ -3048,6 +3198,47 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       }
       return std::nullopt;
     };
+    auto semanticTaskSpawnBinding = [&]() -> std::optional<std::string> {
+      auto bindings = semanticSyntaxLocalBindingsByLine.find(lineNo);
+      auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+      if (bindings == semanticSyntaxLocalBindingsByLine.end() || methodCalls == semanticSyntaxMethodCallsByLine.end()) {
+        return std::nullopt;
+      }
+      for (const auto &binding : bindings->second) {
+        if (binding.kind != "val" || binding.name.empty() || binding.expr.empty()) continue;
+        std::string expr = binding.expr;
+        if (startsWith(expr, "try:")) expr = trim(expr.substr(4));
+        for (const auto &methodCall : methodCalls->second) {
+          const bool spawnMethod = methodCall.method == "spawn" ||
+                                   methodCall.method == "spawnBlocking" ||
+                                   methodCall.method == "spawnWithContext" ||
+                                   methodCall.method == "spawnBlockingWithContext";
+          if (!spawnMethod || methodCall.receiver != "runtime") continue;
+          if (expr == "method-call:" + methodCall.method) return binding.name;
+        }
+      }
+      return std::nullopt;
+    };
+    auto semanticTaskGroupBinding = [&](const std::string &localName) {
+      auto bindings = semanticSyntaxLocalBindingsByLine.find(lineNo);
+      auto typeStaticCalls = semanticSyntaxTypeStaticCallsByLine.find(lineNo);
+      if (bindings == semanticSyntaxLocalBindingsByLine.end() || typeStaticCalls == semanticSyntaxTypeStaticCallsByLine.end()) {
+        return false;
+      }
+      for (const auto &binding : bindings->second) {
+        if (binding.name != localName || binding.expr.empty()) continue;
+        for (const auto &call : typeStaticCalls->second) {
+          if (!startsWith(call.targetType, "TaskGroup<") || call.method != "withCapacity") continue;
+          if (binding.expr == "type-static-call:" + call.targetType + "." + call.method) return true;
+        }
+      }
+      return false;
+    };
+
+    if (auto taskName = semanticTaskSpawnBinding()) {
+      taskHandles.insert(*taskName);
+      variableTypes[*taskName] = "Task";
+    }
 
     if (auto localConst = matchRegex(trimmed, constPattern)) {
       const std::string name = (*localConst)[1];
@@ -3170,11 +3361,6 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
           variableTypes[name] = "ArraySlice<U8>";
         }
       }
-      if (contains(rhs, "runtime.spawn(") || contains(rhs, "runtime.spawnBlocking(") || contains(rhs, "runtime.spawnWithContext(") ||
-          contains(rhs, "runtime.spawnBlockingWithContext(")) {
-        taskHandles.insert(name);
-        variableTypes[name] = "Task";
-      }
       const std::regex plainIdentifierPattern(R"(^[A-Za-z_][A-Za-z0-9_]*$)");
       if (std::regex_match(trim(rhs), plainIdentifierPattern)) {
         const std::string rhsName = trim(rhs);
@@ -3293,10 +3479,10 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         const auto start = rhs.find("Vector<");
         const auto end = rhs.find('>', start);
         if (start != std::string::npos && end != std::string::npos) variableTypes[name] = rhs.substr(start, end - start + 1);
-      } else if (trim(type).empty() && contains(rhs, "TaskGroup<")) {
+      } else if (trim(type).empty() && semanticTaskGroupBinding(name)) {
         variableTypes[name] = "TaskGroup";
       }
-      if (variableTypes[name] == "TaskGroup" || contains(rhs, "TaskGroup<")) taskGroupNames.insert(name);
+      if (variableTypes[name] == "TaskGroup" || semanticTaskGroupBinding(name)) taskGroupNames.insert(name);
     } else if (auto uninitVar = semanticUninitializedLocal("var")) {
       uninitializedVars.insert(uninitVar->name);
       variableTypes[uninitVar->name] = normalizeSignatureType(uninitVar->type);
@@ -3581,41 +3767,48 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
           checkKnownIdentifierExpression(expr);
         }
       }
-      for (const auto &name : maybeInitializedVals) {
-        if (contains(trimmed, "return " + name)) {
-          add("E0404", name + " is not definitely initialized on every path");
+      if (auto returnExpressions = semanticSyntaxReturnExpressionsByLine.find(lineNo);
+          returnExpressions != semanticSyntaxReturnExpressionsByLine.end()) {
+        for (const auto &returnExpression : returnExpressions->second) {
+          const auto returnedName = semanticSyntaxNamedExpression(returnExpression.expr);
+          if (!returnedName) continue;
+          if (maybeInitializedVals.count(*returnedName)) {
+            add("E0404", *returnedName + " is not definitely initialized on every path");
+          }
+          if (partialStructVals.count(*returnedName) && variableTypes[*returnedName] == "Header" &&
+              !partialStructFields[*returnedName].count("version")) {
+            add("E0404", *returnedName + ".version is not initialized");
+          }
+          if (readParameters.count(*returnedName)) {
+            const std::string paramType = variableTypes[*returnedName];
+            if (destroyTypes.count(paramType) || resourceTypes.count(paramType)) {
+              add("E0406", "read parameter is not owned");
+            }
+          }
+          if (constOwnedStrings.count(*returnedName)) {
+            add("E0810", "const String cannot be materialized as a runtime owned String without explicit String.from");
+          }
+          const auto returnedType = variableTypes.find(*returnedName);
+          if ((returnedType != variableTypes.end() && returnedType->second == "TaskContext") ||
+              taskContextClosureParams.count(*returnedName)) {
+            add("E0811", "TaskContext cannot escape the task body");
+          }
         }
-      }
-      for (const auto &name : partialStructVals) {
-        if (contains(trimmed, "return " + name) && variableTypes[name] == "Header" &&
-            !partialStructFields[name].count("version")) {
-          add("E0404", name + ".version is not initialized");
-        }
-      }
-      for (const auto &name : readParameters) {
-        const std::string paramType = variableTypes[name];
-        if (contains(trimmed, "return " + name + ";") && (destroyTypes.count(paramType) || resourceTypes.count(paramType))) {
-          add("E0406", "read parameter is not owned");
-        }
-      }
-      for (const auto &name : constOwnedStrings) {
-        if (contains(trimmed, "return " + name)) {
-          add("E0810", "const String cannot be materialized as a runtime owned String without explicit String.from");
-        }
-      }
-      if (contains(trimmed, "return ctx")) {
-        add("E0811", "TaskContext cannot escape the task body");
       }
       if (interfaceTypes.count(currentReturnType)) {
-        const std::regex returnCtorPattern(R"(return\s+([A-Z][A-Za-z0-9_]*)\s*\{)");
-        if (auto returnCtor = matchRegex(trimmed, returnCtorPattern)) {
-          currentInterfaceReturnTypes.insert("type:" + std::string((*returnCtor)[1]));
-        }
-        const std::regex returnNamePattern(R"(return\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
-        if (auto returnName = matchRegex(trimmed, returnNamePattern)) {
-          const std::string returnedName = (*returnName)[1];
-          if (variableTypes[returnedName] == currentReturnType) {
-            currentInterfaceReturnTypes.insert("param:" + returnedName);
+        if (auto returnExpressions = semanticSyntaxReturnExpressionsByLine.find(lineNo);
+            returnExpressions != semanticSyntaxReturnExpressionsByLine.end()) {
+          for (const auto &returnExpression : returnExpressions->second) {
+            if (startsWith(returnExpression.expr, "struct-literal:")) {
+              currentInterfaceReturnTypes.insert("type:" + trim(returnExpression.expr.substr(15)));
+              continue;
+            }
+            const auto returnedName = semanticSyntaxNamedExpression(returnExpression.expr);
+            if (!returnedName) continue;
+            const auto returnedType = variableTypes.find(*returnedName);
+            if (returnedType != variableTypes.end() && returnedType->second == currentReturnType) {
+              currentInterfaceReturnTypes.insert("param:" + *returnedName);
+            }
           }
         }
         if (currentInterfaceReturnTypes.size() > 1) {
@@ -3645,22 +3838,89 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
     }
     for (const auto &[objectName, fields] : movedFields) {
       for (const auto &fieldName : fields) {
-        if (contains(trimmed, objectName + "." + fieldName) && !contains(trimmed, "val " + fieldName + " = " + objectName + "." + fieldName)) {
-          add("E0401", "field used after move");
+        if (auto fieldAccesses = semanticSyntaxFieldAccessesByLine.find(lineNo);
+            fieldAccesses != semanticSyntaxFieldAccessesByLine.end()) {
+          for (const auto &fieldAccess : fieldAccesses->second) {
+            if (fieldAccess.base != objectName || fieldAccess.field != fieldName) continue;
+            bool moveBindingLine = false;
+            if (auto bindings = semanticSyntaxLocalBindingsByLine.find(lineNo);
+                bindings != semanticSyntaxLocalBindingsByLine.end()) {
+              for (const auto &binding : bindings->second) {
+                if (binding.expr == fieldAccess.expr) moveBindingLine = true;
+              }
+            }
+            if (!moveBindingLine) add("E0401", "field used after move");
+          }
         }
       }
-      if (!fields.empty() && contains(trimmed, "move " + objectName)) {
-        add("E0401", "partially moved object cannot be used as complete value");
+      if (!fields.empty()) {
+        if (auto calls = semanticSyntaxCallsByLine.find(lineNo);
+            calls != semanticSyntaxCallsByLine.end()) {
+          for (const auto &call : calls->second) {
+            for (std::size_t i = 0; i < call.args.size() && i < call.modes.size(); ++i) {
+              if (call.modes[i] != "move") continue;
+              const auto movedName = semanticSyntaxNamedExpression(call.args[i]);
+              if (movedName && *movedName == objectName) {
+                add("E0401", "partially moved object cannot be used as complete value");
+              }
+            }
+          }
+        }
+        if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+            methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+          for (const auto &methodCall : methodCalls->second) {
+            if (methodCall.mode == "move" && methodCall.receiver == objectName) {
+              add("E0401", "partially moved object cannot be used as complete value");
+            }
+          }
+        }
+        if (auto moveUses = semanticSyntaxMoveUsesByLine.find(lineNo);
+            moveUses != semanticSyntaxMoveUsesByLine.end()) {
+          for (const auto &moveUse : moveUses->second) {
+            if (moveUse.name == objectName) {
+              add("E0401", "partially moved object cannot be used as complete value");
+            }
+          }
+        }
       }
     }
     for (const auto &name : movedBindings) {
-      if (contains(trimmed, name + ".") || contains(trimmed, "move " + name) || contains(trimmed, "match " + name)) {
-        add("E0401", movedBindingMessages.count(name) ? movedBindingMessages[name] : "use of moved value");
+      const std::string message = movedBindingMessages.count(name) ? movedBindingMessages[name] : "use of moved value";
+      if (auto fieldAccesses = semanticSyntaxFieldAccessesByLine.find(lineNo);
+          fieldAccesses != semanticSyntaxFieldAccessesByLine.end()) {
+        for (const auto &fieldAccess : fieldAccesses->second) {
+          if (fieldAccess.base == name) add("E0401", message);
+        }
+      }
+      if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+          methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+        for (const auto &methodCall : methodCalls->second) {
+          if (methodCall.receiver == name) add("E0401", message);
+        }
+      }
+      if (auto matchUses = semanticSyntaxMatchUsesByLine.find(lineNo);
+          matchUses != semanticSyntaxMatchUsesByLine.end()) {
+        for (const auto &matchUse : matchUses->second) {
+          if (matchUse.name == name) add("E0401", message);
+        }
       }
     }
     if (inAsyncFunction && asyncSawAwait) {
       for (const auto &name : scopedFutureOwners) {
-        if (contains(trimmed, name + ".")) {
+        bool usesScopedOwner = false;
+        if (auto fieldAccesses = semanticSyntaxFieldAccessesByLine.find(lineNo);
+            fieldAccesses != semanticSyntaxFieldAccessesByLine.end()) {
+          for (const auto &fieldAccess : fieldAccesses->second) {
+            if (fieldAccess.base == name) usesScopedOwner = true;
+          }
+        }
+        if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+            methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+          for (const auto &methodCall : methodCalls->second) {
+            if (methodCall.receiver == name) usesScopedOwner = true;
+          }
+        }
+        if (usesScopedOwner) {
           add("E0502", "scoped allocation cannot cross await into future state");
         }
       }
@@ -3821,17 +4081,88 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
         }
       }
     }
+    auto semanticLineUsesName = [&](const std::string &name) {
+      if (name.empty()) return false;
+      if (auto bindings = semanticSyntaxLocalBindingsByLine.find(lineNo);
+          bindings != semanticSyntaxLocalBindingsByLine.end()) {
+        for (const auto &binding : bindings->second) {
+          const auto boundExpr = semanticSyntaxNamedExpression(binding.expr);
+          if (boundExpr && *boundExpr == name) return true;
+        }
+      }
+      if (auto assignments = semanticSyntaxAssignmentsByLine.find(lineNo);
+          assignments != semanticSyntaxAssignmentsByLine.end()) {
+        for (const auto &assignment : assignments->second) {
+          if (assignment.target == name) return true;
+          const auto assignedExpr = semanticSyntaxNamedExpression(assignment.expr);
+          if (assignedExpr && *assignedExpr == name) return true;
+        }
+      }
+      if (auto returnExpressions = semanticSyntaxReturnExpressionsByLine.find(lineNo);
+          returnExpressions != semanticSyntaxReturnExpressionsByLine.end()) {
+        for (const auto &returnExpression : returnExpressions->second) {
+          const auto returnedName = semanticSyntaxNamedExpression(returnExpression.expr);
+          if (returnedName && *returnedName == name) return true;
+        }
+      }
+      if (auto calls = semanticSyntaxCallsByLine.find(lineNo);
+          calls != semanticSyntaxCallsByLine.end()) {
+        for (const auto &call : calls->second) {
+          for (const auto &arg : call.args) {
+            const auto argName = semanticSyntaxNamedExpression(arg);
+            if (argName && *argName == name) return true;
+          }
+        }
+      }
+      if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+          methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+        for (const auto &methodCall : methodCalls->second) {
+          if (methodCall.receiver == name) return true;
+          for (const auto &arg : methodCall.args) {
+            const auto argName = semanticSyntaxNamedExpression(arg);
+            if (argName && *argName == name) return true;
+          }
+        }
+      }
+      if (auto fieldAccesses = semanticSyntaxFieldAccessesByLine.find(lineNo);
+          fieldAccesses != semanticSyntaxFieldAccessesByLine.end()) {
+        for (const auto &fieldAccess : fieldAccesses->second) {
+          if (fieldAccess.base == name) return true;
+        }
+      }
+      if (auto indexAccesses = semanticSyntaxIndexAccessesByLine.find(lineNo);
+          indexAccesses != semanticSyntaxIndexAccessesByLine.end()) {
+        for (const auto &indexAccess : indexAccesses->second) {
+          if (indexAccess.base == name) return true;
+        }
+      }
+      if (auto matchUses = semanticSyntaxMatchUsesByLine.find(lineNo);
+          matchUses != semanticSyntaxMatchUsesByLine.end()) {
+        for (const auto &matchUse : matchUses->second) {
+          if (matchUse.name == name) return true;
+        }
+      }
+      if (auto moveUses = semanticSyntaxMoveUsesByLine.find(lineNo);
+          moveUses != semanticSyntaxMoveUsesByLine.end()) {
+        for (const auto &moveUse : moveUses->second) {
+          if (moveUse.name == name) return true;
+        }
+      }
+      return false;
+    };
+
     if (inThreadSpawn) {
       for (const auto &[sliceName, ownerName] : liveSliceOwners) {
         (void)ownerName;
-        if (contains(trimmed, sliceName)) {
+        if (semanticLineUsesName(sliceName)) {
           add("E0502", "ArraySlice cannot escape to a thread");
         }
       }
       for (const auto &[name, type] : variableTypes) {
-        if ((type == "MutAccess" && contains(trimmed, name)) ||
-            (type == "TaskContext" && contains(trimmed, name + ".")) ||
-            contains(trimmed, name + ".")) {
+        if (!semanticLineUsesName(name)) continue;
+        if (type == "MutAccess" || type == "TaskContext" ||
+            destroyTypes.count(type) || firstGenericArgument(type, "Box") ||
+            firstGenericArgument(type, "Shared")) {
           if (type == "MutAccess") {
             add("E0502", "writable access cannot escape to unscoped thread");
           }
@@ -3946,17 +4277,26 @@ std::vector<Diagnostic> sourceSemanticDiagnostics(const SourceText &source) {
       else if (contains(trimmed, "Some")) matchSawSomeUnguarded = true;
       if (contains(trimmed, "None")) matchSawNone = true;
     }
-    if (contains(trimmed, "if (shouldStop(")) {
-      taskGroupEarlyExitBlock = true;
-    }
-    if (contains(trimmed, ".joinAll(") || contains(trimmed, ".tryJoinAll(") ||
-        contains(trimmed, ".cancelRemaining(")) {
-      for (const auto &group : taskGroupNames) {
-        if (contains(trimmed, group + ".")) settledTaskGroups.insert(group);
+    if (auto conditions = semanticSyntaxConditionsByLine.find(lineNo);
+        conditions != semanticSyntaxConditionsByLine.end()) {
+      for (const auto &condition : conditions->second) {
+        if (condition.control == "if" && condition.kind == "expr" && condition.expr == "call:shouldStop") {
+          taskGroupEarlyExitBlock = true;
+        }
       }
     }
-    if (contains(trimmed, ".tryNext(")) {
-      if (contains(trimmed, ".tryNext(")) taskGroupStreamingLoop = true;
+    if (auto methodCalls = semanticSyntaxMethodCallsByLine.find(lineNo);
+        methodCalls != semanticSyntaxMethodCallsByLine.end()) {
+      for (const auto &methodCall : methodCalls->second) {
+        if (!taskGroupNames.count(methodCall.receiver)) continue;
+        if (methodCall.method == "joinAll" || methodCall.method == "tryJoinAll" ||
+            methodCall.method == "cancelRemaining") {
+          settledTaskGroups.insert(methodCall.receiver);
+        }
+        if (methodCall.method == "tryNext") {
+          taskGroupStreamingLoop = true;
+        }
+      }
     }
 
     if (inNoAlloc) {
@@ -4874,6 +5214,23 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
     }
     return to;
   };
+  auto findLastTopLevel = [&](std::size_t from, std::size_t to, const std::string &needle) {
+    int parenDepth = 0;
+    int braceDepth = 0;
+    int bracketDepth = 0;
+    std::size_t found = to;
+    for (std::size_t i = from; i < to && i < tokens.size(); ++i) {
+      const std::string &text = tokens[i].text;
+      if (parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 && text == needle) found = i;
+      if (text == "(") ++parenDepth;
+      else if (text == ")" && parenDepth > 0) --parenDepth;
+      else if (text == "{") ++braceDepth;
+      else if (text == "}" && braceDepth > 0) --braceDepth;
+      else if (text == "[") ++bracketDepth;
+      else if (text == "]" && bracketDepth > 0) --bracketDepth;
+    }
+    return found;
+  };
   auto tokenMatchesOperator = [&](std::size_t from, std::size_t index, std::size_t to, const std::string &op) {
     if (index >= to || index >= tokens.size()) return false;
     if (op == ">>") return index + 1 < to && tokens[index].text == ">" && tokens[index + 1].text == ">";
@@ -4929,6 +5286,9 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
     const std::string &after = tokens[close + 1].text;
     return after == "=>" || after == "->" || after == "{";
   };
+  auto requiredControlExpr = [&](std::size_t from, std::size_t to, const std::string &kind) {
+    return from + 1 < to && tokens[from + 1].text == "(" ? kind : "expr:" + tokenText(from, to);
+  };
   auto classify = [&](auto &self, std::size_t from, std::size_t to) -> std::string {
     while (from < to && tokens[from].text == ";") ++from;
     while (to > from && tokens[to - 1].text == ";") --to;
@@ -4940,9 +5300,9 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
     if (first == "await") return "await:" + self(self, from + 1, to);
     if (first == "trust") return "trust-block";
     if (first == "return") return "return-expr:" + self(self, from + 1, to);
-    if (first == "if") return "if-expr";
-    if (first == "while") return "while-expr";
-    if (first == "for") return "for-expr";
+    if (first == "if") return requiredControlExpr(from, to, "if-expr");
+    if (first == "while") return requiredControlExpr(from, to, "while-expr");
+    if (first == "for") return requiredControlExpr(from, to, "for-expr");
     if (first == "!") return "prefix:!";
     if (first == "-") return "prefix:-";
     if (isClosure(from, to)) {
@@ -4976,6 +5336,39 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
       return tuple ? "tuple" : self(self, from + 1, close);
     }
     if (isClosure(from, to)) return first == "move" ? "closure:move" : "closure";
+    const std::size_t completeCallParen = findTopLevel(from, to, "(");
+    if (completeCallParen < to) {
+      const std::size_t dot = findTopLevel(from, completeCallParen, ".");
+      const std::size_t close = findMatching(completeCallParen, to, "(", ")");
+      if (dot < completeCallParen && startsUpper(tokens[from].text) && close + 1 == to) {
+        return "type-static-call:" + tokenText(from, dot) + "." + tokenText(dot + 1, completeCallParen);
+      }
+    }
+    const std::size_t completeBrace = findTopLevel(from, to, "{");
+    if (completeBrace < to) {
+      const std::size_t close = findMatching(completeBrace, to, "{", "}");
+      const std::size_t dot = findTopLevel(from, completeBrace, ".");
+      const std::string head = tokenText(from, completeBrace);
+      if (close + 1 == to && dot < completeBrace && startsUpper(tokens[from].text)) {
+        const std::string enumName = tokenText(from, dot);
+        const std::string variant = tokenText(dot + 1, completeBrace);
+        if (!enumName.empty() && startsUpper(variant)) return "variant-literal:" + enumName + "." + variant;
+      }
+      if (close + 1 == to && startsUpper(tokens[from].text) && !head.empty()) return "struct-literal:" + head;
+    }
+    if (auto found = findLastOperator(from, to, {"..=", ".."})) return found->second == "..=" ? "range:closed" : "range:half-open";
+    for (const auto &op : {std::vector<std::string>{"||", "&&", "|", "^", "&"},
+                           std::vector<std::string>{"==", "!="},
+                           std::vector<std::string>{">=", "<=", ">", "<"},
+                           std::vector<std::string>{"<<", ">>", "+", "-", "*", "/", "%"}}) {
+      if (auto found = findLastOperator(from, to, op)) {
+        if (found->second == "==" || found->second == "!=" || found->second == ">=" ||
+            found->second == "<=" || found->second == ">" || found->second == "<") {
+          return "compare:" + found->second;
+        }
+        return "binary:" + found->second;
+      }
+    }
     const std::size_t topBrace = findTopLevel(from, to, "{");
     if (topBrace < to) {
       const std::size_t dot = findTopLevel(from, topBrace, ".");
@@ -4988,6 +5381,12 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
       if (startsUpper(tokens[from].text) && !head.empty()) return "struct-literal:" + head;
     }
     const std::size_t topParen = findTopLevel(from, to, "(");
+    const std::size_t callParen = findLastTopLevel(from, to, "(");
+    if (callParen < to) {
+      const std::size_t dot = findLastTopLevel(from, callParen, ".");
+      const bool simpleTypeStaticCall = callParen == topParen && dot < callParen && startsUpper(tokens[from].text);
+      if (dot < callParen && !simpleTypeStaticCall) return "method-call:" + tokenText(dot + 1, callParen);
+    }
     if (topParen < to) {
       const std::size_t dot = findTopLevel(from, topParen, ".");
       if (dot < topParen && startsUpper(tokens[from].text)) {
@@ -5002,19 +5401,6 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
     }
     const std::size_t bracket = findTopLevel(from, to, "[");
     if (bracket < to) return "index:" + tokenText(from, bracket);
-    if (auto found = findLastOperator(from, to, {"..=", ".."})) return found->second == "..=" ? "range:closed" : "range:half-open";
-    for (const auto &op : {std::vector<std::string>{"||", "&&", "|", "^", "&"},
-                           std::vector<std::string>{"==", "!="},
-                           std::vector<std::string>{">=", "<=", ">", "<"},
-                           std::vector<std::string>{"<<", ">>", "+", "-", "*", "/", "%"}}) {
-      if (auto found = findLastOperator(from, to, op)) {
-        if (found->second == "==" || found->second == "!=" || found->second == ">=" ||
-            found->second == "<=" || found->second == ">" || found->second == "<") {
-          return "compare:" + found->second;
-        }
-        return "binary:" + found->second;
-      }
-    }
     if (topParen < to) {
       const std::size_t dot = findTopLevel(from, topParen, ".");
       if (dot < topParen) return "method-call:" + tokenText(dot + 1, topParen);
@@ -7172,7 +7558,7 @@ private:
       mode = tokens_[receiverBegin].text;
       ++receiverBegin;
     }
-    const std::size_t paren = findTopLevelToken(receiverBegin, end, "(");
+    const std::size_t paren = findLastTopLevelToken(receiverBegin, end, "(");
     if (paren >= end || paren == receiverBegin) return;
     const std::size_t dot = findLastTopLevelToken(receiverBegin, paren, ".");
     if (dot >= paren || dot <= receiverBegin || dot + 1 >= paren) return;
@@ -7250,6 +7636,7 @@ private:
         owner + "." + callee,
         "callee=" + callee + argDetail,
         lineNo);
+    emitExpression(owner, calleeBegin, paren, lineNo);
     if (close < end) emitArguments(owner, paren + 1, close, tokens_[paren].line);
   }
 
@@ -7486,10 +7873,15 @@ private:
                                                                 kind == "if-expr" ? "then" : "body",
                                                                 thenOpen, end, lineNo);
         if (kind == "if-expr" && thenClose < end && thenClose + 1 < end && tokens_[thenClose + 1].text == "else") {
-          const std::size_t elseOpen = thenClose + 2 < end && tokens_[thenClose + 2].text == "{"
-                                           ? thenClose + 2
-                                           : findTopLevelToken(thenClose + 2, end, "{");
-          if (elseOpen < end) emitControlBodyExpression(owner, "if", "else", elseOpen, end, tokens_[thenClose + 1].line);
+          const std::size_t elseBegin = thenClose + 2;
+          if (elseBegin < end && tokens_[elseBegin].text == "if") {
+            emitExpression(owner, elseBegin, end, tokens_[elseBegin].line);
+          } else {
+            const std::size_t elseOpen = elseBegin < end && tokens_[elseBegin].text == "{"
+                                             ? elseBegin
+                                             : findTopLevelToken(elseBegin, end, "{");
+            if (elseOpen < end) emitControlBodyExpression(owner, "if", "else", elseOpen, end, tokens_[thenClose + 1].line);
+          }
         }
       }
       return;
@@ -7645,6 +8037,27 @@ private:
       emitExprAstEdge(owner, exprId, "inner", begin + 1, end - 1, lineNo);
       return;
     }
+    if (fact == "tuple") {
+      if (begin >= end || tokens_[begin].text != "(") return;
+      const std::size_t close = findMatchingToken(begin, end, "(", ")");
+      if (close >= end) return;
+      std::size_t index = 0;
+      for (const auto &[elementBegin, elementEnd] : splitTopLevel(begin + 1, close, ",")) {
+        if (elementBegin >= elementEnd) continue;
+        emitExprAstEdge(owner, exprId, "element" + std::to_string(index++), elementBegin, elementEnd, lineNo);
+      }
+      return;
+    }
+    if (fact == "block" || fact == "async-block" || fact == "trust-block") {
+      const std::size_t bodyOpen = fact == "block" && begin < end && tokens_[begin].text == "{"
+                                       ? begin
+                                       : findTopLevelToken(begin, end, "{");
+      const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
+      if (bodyOpen < end && bodyClose < end && bodyOpen + 1 < bodyClose) {
+        emitExprAstEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
+      }
+      return;
+    }
     if (fact == "match" || startsWith(fact, "match:")) {
       std::size_t scrutineeBegin = begin + 1;
       if (scrutineeBegin < end && (tokens_[scrutineeBegin].text == "move" || tokens_[scrutineeBegin].text == "mut")) {
@@ -7654,6 +8067,53 @@ private:
       const std::size_t scrutineeEnd = bodyOpen < end ? bodyOpen : end;
       if (scrutineeBegin < scrutineeEnd) emitExprAstEdge(owner, exprId, "scrutinee", scrutineeBegin, scrutineeEnd, lineNo);
       emitMatchArmExprAstEdges(owner, exprId, bodyOpen, end, lineNo);
+      return;
+    }
+    if (fact == "if-expr" || fact == "while-expr") {
+      if (begin + 1 >= end || tokens_[begin + 1].text != "(") return;
+      const std::size_t close = findMatchingToken(begin + 1, end, "(", ")");
+      if (close >= end) return;
+      const std::size_t conditionBegin = begin + 2;
+      const std::size_t conditionEnd = close;
+      if (conditionBegin < conditionEnd) emitExprAstEdge(owner, exprId, "condition", conditionBegin, conditionEnd, lineNo);
+      const std::size_t bodyOpen = close + 1 < end && tokens_[close + 1].text == "{" ? close + 1 : findTopLevelToken(close + 1, end, "{");
+      const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
+      if (bodyOpen < end && bodyClose < end) {
+        const std::size_t bodyBegin = bodyOpen + 1;
+        if (bodyBegin < bodyClose) emitExprAstEdge(owner, exprId, fact == "if-expr" ? "then" : "body", bodyBegin, bodyClose, lineNo);
+        if (fact == "if-expr" && bodyClose + 1 < end && tokens_[bodyClose + 1].text == "else") {
+          const std::size_t elseBegin = bodyClose + 2;
+          if (elseBegin < end && tokens_[elseBegin].text == "if") {
+            emitExprAstEdge(owner, exprId, "else", elseBegin, end, lineNo);
+          } else {
+            const std::size_t elseOpen = elseBegin < end && tokens_[elseBegin].text == "{"
+                                             ? elseBegin
+                                             : findTopLevelToken(elseBegin, end, "{");
+            const std::size_t elseClose = elseOpen < end ? findMatchingToken(elseOpen, end, "{", "}") : end;
+            if (elseOpen < end && elseClose < end && elseOpen + 1 < elseClose) {
+              emitExprAstEdge(owner, exprId, "else", elseOpen + 1, elseClose, lineNo);
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (fact == "for-expr") {
+      if (begin + 1 >= end || tokens_[begin + 1].text != "(") return;
+      const std::size_t headerOpen = begin + 1;
+      const std::size_t headerClose = findMatchingToken(headerOpen, end, "(", ")");
+      if (headerClose >= end) return;
+      std::size_t cursor = headerOpen + 1;
+      if (cursor < headerClose && (tokens_[cursor].text == "move" || tokens_[cursor].text == "mut")) ++cursor;
+      const std::size_t inToken = findTopLevelToken(cursor, headerClose, "in");
+      if (inToken < headerClose && inToken + 1 < headerClose) emitExprAstEdge(owner, exprId, "iterable", inToken + 1, headerClose, lineNo);
+      const std::size_t bodyOpen = headerClose + 1 < end && tokens_[headerClose + 1].text == "{"
+                                       ? headerClose + 1
+                                       : findTopLevelToken(headerClose + 1, end, "{");
+      const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
+      if (bodyOpen < end && bodyClose < end && bodyOpen + 1 < bodyClose) {
+        emitExprAstEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
+      }
       return;
     }
     if (fact == "closure" || startsWith(fact, "closure:")) {
@@ -7668,9 +8128,22 @@ private:
         const std::size_t bodyOpen = findTopLevelToken(after + 1, end, "{");
         if (fatArrow < end && (bodyOpen >= end || fatArrow < bodyOpen) && fatArrow + 1 < end) {
           emitExprAstEdge(owner, exprId, "body", fatArrow + 1, end, lineNo);
+        } else if (bodyOpen < end) {
+          const std::size_t bodyClose = findMatchingToken(bodyOpen, end, "{", "}");
+          if (bodyClose < end && bodyOpen + 1 < bodyClose) {
+            emitExprAstEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
+          }
         }
       } else if (after < end && tokens_[after].text == "=>" && after + 1 < end) {
         emitExprAstEdge(owner, exprId, "body", after + 1, end, lineNo);
+      } else {
+        const std::size_t bodyOpen = after < end && tokens_[after].text == "{"
+                                         ? after
+                                         : findTopLevelToken(after, end, "{");
+        const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
+        if (bodyOpen < end && bodyClose < end && bodyOpen + 1 < bodyClose) {
+          emitExprAstEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
+        }
       }
       return;
     }
@@ -7715,13 +8188,13 @@ private:
       const std::string mode = startsWith(fact, "move:") ? "move" : "mut";
       const std::string operand = fact.substr(mode.size() + 1);
       const std::size_t exprBegin = begin < end && tokens_[begin].text == mode ? begin + 1 : begin;
-      if (exprBegin < end && !startsWith(operand, "method-call:")) emitExprAstEdge(owner, exprId, "operand", exprBegin, end, lineNo);
+      if (exprBegin < end) emitExprAstEdge(owner, exprId, "operand", exprBegin, end, lineNo);
       return;
     }
     if (startsWith(fact, "method-call:")) {
       std::size_t receiverBegin = begin;
       if (receiverBegin < end && (tokens_[receiverBegin].text == "mut" || tokens_[receiverBegin].text == "move")) ++receiverBegin;
-      const std::size_t paren = findTopLevelToken(receiverBegin, end, "(");
+      const std::size_t paren = findLastTopLevelToken(receiverBegin, end, "(");
       const std::size_t dot = paren < end ? findLastTopLevelToken(receiverBegin, paren, ".") : end;
       if (dot < paren && dot > receiverBegin) emitExprAstEdge(owner, exprId, "receiver", receiverBegin, dot, lineNo);
       const std::size_t close = paren < end ? findMatchingToken(paren, end, "(", ")") : end;
@@ -7738,6 +8211,9 @@ private:
       const std::size_t paren = findTopLevelToken(calleeBegin, end, "(");
       const std::size_t close = paren < end ? findMatchingToken(paren, end, "(", ")") : end;
       if (paren < end && close < end) {
+        if (startsWith(fact, "call:") && calleeBegin < paren) {
+          emitExprAstEdge(owner, exprId, "callee", calleeBegin, paren, lineNo);
+        }
         std::size_t index = 0;
         for (const auto &[argBegin, argEnd] : splitTopLevel(paren + 1, close, ",")) {
           emitExprAstEdge(owner, exprId, "arg" + std::to_string(index++), argBegin, argEnd, lineNo);
@@ -8562,10 +9038,11 @@ std::vector<SemanticSyntaxCondition> semanticSyntaxConditions(const SourceText &
     const std::string control = syntaxDetailValue(syntax.detail, "control").value_or("");
     if (control != "if" && control != "while" && control != "if-expr" && control != "while-expr") continue;
     const std::string conditionKind = syntaxDetailValue(syntax.detail, "kind").value_or("expr");
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
     const std::string sourceExpr = syntaxDetailValue(syntax.detail, "sourceExpr").value_or("");
     if (sourceExpr.empty()) continue;
     if (!seen.insert({syntax.lineNo, control, sourceExpr}).second) continue;
-    conditions.push_back(SemanticSyntaxCondition{syntax.lineNo, control, conditionKind, sourceExpr});
+    conditions.push_back(SemanticSyntaxCondition{syntax.lineNo, control, conditionKind, expr, sourceExpr});
   }
   return conditions;
 }
@@ -8592,10 +9069,32 @@ std::vector<SemanticSyntaxLocalBinding> semanticSyntaxLocalBindings(const Source
     if (name.empty()) continue;
     if (!seen.insert({syntax.lineNo, kind, name}).second) continue;
     const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
-    const bool hasInitializer = syntaxDetailValue(syntax.detail, "expr").has_value();
-    bindings.push_back(SemanticSyntaxLocalBinding{syntax.lineNo, kind, name, type, hasInitializer});
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    const bool hasInitializer = !expr.empty();
+    bindings.push_back(SemanticSyntaxLocalBinding{syntax.lineNo, kind, name, type, expr, hasInitializer});
   }
   return bindings;
+}
+
+std::vector<SemanticSyntaxClosureParam> semanticSyntaxClosureParams(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxClosureParam> params;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "closure-param") continue;
+    const std::string pattern = syntaxDetailValue(syntax.detail, "pattern").value_or("");
+    const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
+    if (type.empty()) continue;
+    for (const auto &name : patternBindingNames(pattern)) {
+      if (name.empty() || name == "_") continue;
+      if (!seen.insert({syntax.lineNo, name, type}).second) continue;
+      params.push_back(SemanticSyntaxClosureParam{syntax.lineNo, name, type});
+    }
+  }
+  return params;
 }
 
 std::vector<SemanticSyntaxDestroyPatternMove> semanticSyntaxDestroyPatternMoves(const SourceText &source) {
@@ -8786,6 +9285,28 @@ std::vector<SemanticSyntaxMethodCall> semanticSyntaxMethodCalls(const SourceText
   return calls;
 }
 
+std::vector<SemanticSyntaxFieldAccess> semanticSyntaxFieldAccesses(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxFieldAccess> accesses;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "field-access") continue;
+    const std::string baseExpr = syntaxDetailValue(syntax.detail, "baseExpr")
+                                     .value_or(syntaxDetailValue(syntax.detail, "base").value_or(""));
+    const auto baseName = semanticSyntaxNamedExpression(baseExpr);
+    if (!baseName || baseName->empty()) continue;
+    const std::string field = syntaxDetailValue(syntax.detail, "field").value_or("");
+    if (field.empty()) continue;
+    const std::string expr = "field:" + *baseName + "." + field;
+    if (!seen.insert({syntax.lineNo, *baseName, field}).second) continue;
+    accesses.push_back(SemanticSyntaxFieldAccess{syntax.lineNo, *baseName, field, expr});
+  }
+  return accesses;
+}
+
 std::vector<SemanticSyntaxIndexReturn> semanticSyntaxIndexReturns(const SourceText &source) {
   const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
   SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
@@ -8853,6 +9374,31 @@ std::vector<SemanticSyntaxMethodReturn> semanticSyntaxMethodReturns(const Source
     if (!method) continue;
     if (!seen.insert({syntax.lineNo, *method}).second) continue;
     returns.push_back(SemanticSyntaxMethodReturn{syntax.lineNo, *method, expr});
+  }
+  return returns;
+}
+
+std::vector<SemanticSyntaxReturnExpression> semanticSyntaxReturnExpressions(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxReturnExpression> returns;
+  std::set<std::pair<int, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  for (const auto &syntax : syntaxNodes) {
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "return") continue;
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    if (expr.empty()) continue;
+    if (!seen.insert({syntax.lineNo, expr}).second) continue;
+    returns.push_back(SemanticSyntaxReturnExpression{syntax.lineNo, expr});
   }
   return returns;
 }
@@ -8927,6 +9473,24 @@ std::vector<SemanticSyntaxTypeStaticCall> semanticSyntaxTypeStaticCalls(const So
   return calls;
 }
 
+std::vector<SemanticSyntaxCast> semanticSyntaxCasts(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxCast> casts;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind != "cast-expr") continue;
+    const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+    const std::string targetType = syntaxDetailValue(syntax.detail, "targetType").value_or("");
+    if (expr.empty() || targetType.empty()) continue;
+    if (!seen.insert({syntax.lineNo, expr, targetType}).second) continue;
+    casts.push_back(SemanticSyntaxCast{syntax.lineNo, expr, targetType});
+  }
+  return casts;
+}
+
 std::vector<SemanticSyntaxAwaitExpression> semanticSyntaxAwaitExpressions(const SourceText &source) {
   const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
   SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
@@ -8942,6 +9506,38 @@ std::vector<SemanticSyntaxAwaitExpression> semanticSyntaxAwaitExpressions(const 
     expressions.push_back(SemanticSyntaxAwaitExpression{syntax.lineNo, expr});
   }
   return expressions;
+}
+
+std::vector<SemanticSyntaxTryUse> semanticSyntaxTryUses(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxTryUse> uses;
+  std::set<std::pair<int, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  auto remember = [&](int lineNo, const std::string &expr) {
+    if (expr.empty()) return;
+    if (!seen.insert({lineNo, expr}).second) return;
+    uses.push_back(SemanticSyntaxTryUse{lineNo, expr});
+  };
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind == "try-expr") {
+      remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "expr").value_or(""));
+      continue;
+    }
+    if (!statementKinds.count(syntax.kind)) continue;
+    if (syntaxDetailValue(syntax.detail, "kind").value_or("") != "try") continue;
+    remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "expr").value_or(""));
+  }
+  return uses;
 }
 
 std::vector<SemanticSyntaxCallReturn> semanticSyntaxCallReturns(const SourceText &source) {
@@ -9034,6 +9630,44 @@ std::vector<SemanticSyntaxMoveUse> semanticSyntaxMoveUses(const SourceText &sour
         syntaxDetailValue(syntax.detail, "kind").value_or("") == "match" &&
         syntaxDetailValue(syntax.detail, "mode").value_or("") == "move") {
       remember(syntax.lineNo, syntaxDetailValue(syntax.detail, "scrutinee").value_or(""), "match-move");
+    }
+  }
+  return uses;
+}
+
+std::vector<SemanticSyntaxMatchUse> semanticSyntaxMatchUses(const SourceText &source) {
+  const std::string moduleName = explicitModulePath(source.text).value_or("semantic");
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
+  const auto syntaxNodes = parser.parseFile();
+  std::vector<SemanticSyntaxMatchUse> uses;
+  std::set<std::tuple<int, std::string, std::string>> seen;
+  const std::set<std::string> statementKinds{
+      "stmt",
+      "function-body-stmt",
+      "block-body-stmt",
+      "closure-body-stmt",
+      "async-body-stmt",
+      "trust-body-stmt"};
+
+  auto remember = [&](int lineNo, const std::string &fact, const std::string &mode) {
+    const auto name = semanticSyntaxNamedExpression(fact);
+    if (!name || name->empty() || *name == "_") return;
+    if (!seen.insert({lineNo, *name, mode}).second) return;
+    uses.push_back(SemanticSyntaxMatchUse{lineNo, *name, mode});
+  };
+
+  for (const auto &syntax : syntaxNodes) {
+    if (syntax.kind == "match-expr") {
+      remember(syntax.lineNo,
+               syntaxDetailValue(syntax.detail, "scrutinee").value_or(""),
+               syntaxDetailValue(syntax.detail, "mode").value_or("read"));
+      continue;
+    }
+    if (statementKinds.count(syntax.kind) &&
+        syntaxDetailValue(syntax.detail, "kind").value_or("") == "match") {
+      remember(syntax.lineNo,
+               syntaxDetailValue(syntax.detail, "scrutinee").value_or(""),
+               syntaxDetailValue(syntax.detail, "mode").value_or("read"));
     }
   }
   return uses;
@@ -16816,6 +17450,10 @@ BuildSummary summarizeBuildPackage(const BuildPackage &package) {
     if (file.extension() != ".zn") continue;
     const SourceText source = loadSource(file);
     const auto sourceLines = splitLines(source.text);
+    std::set<int> syntaxTryLines;
+    for (const auto &tryUse : semanticSyntaxTryUses(source)) {
+      syntaxTryLines.insert(tryUse.lineNo);
+    }
     std::string currentFunctionName;
     int functionBraceDepth = 0;
     bool inThreadSpawnMetadata = false;
@@ -16935,7 +17573,7 @@ BuildSummary summarizeBuildPackage(const BuildPackage &package) {
       if (contains(trimmed, "withCapacity") || contains(trimmed, "String.from")) summary.runtimeNeeds.insert("allocator");
       if (contains(trimmed, "panic(")) summary.runtimeNeeds.insert("panic");
       if (contains(trimmed, "oom(")) summary.runtimeNeeds.insert("oom");
-      if (contains(trimmed, "try ")) summary.costInputs.insert("try-cleanup");
+      if (syntaxTryLines.count(lineNo)) summary.costInputs.insert("try-cleanup");
       if (contains(trimmed, "=>")) summary.costInputs.insert("pattern-lowering");
       if (contains(trimmed, "fn ") && contains(trimmed, "Fn<")) summary.costInputs.insert("closure-dispatch");
       if (contains(trimmed, "Box<")) summary.costInputs.insert("box-interface");

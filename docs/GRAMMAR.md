@@ -372,7 +372,8 @@ closure_param_list = closure_param ("," closure_param)* ","? ;
 closure_param   = pattern type_annotation? ;
 
 assignment      = binary_expr (assign_op assignment)? ;
-assign_op       = "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
+assign_op       = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+                | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 
 binary_expr     = cast_expr (binary_op cast_expr)* ;
 binary_op       = "||" | "&&" | "|" | "^" | "&"
@@ -471,7 +472,7 @@ bit_or:        |
 logic_and:     &&
 logic_or:      ||
 range:         ..
-assignment:    = += -= *= /= %=
+assignment:    = += -= *= /= %= &= |= ^= <<= >>=
 ```
 
 `&` 是按位与运算符，不是访问或所有权语法。Zeno 的访问通过参数模式、调用点 `mut` 和控制流里的 `move` 模式表达，不使用 `&T` 或 `&mut T`。

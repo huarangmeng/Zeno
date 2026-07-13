@@ -603,10 +603,11 @@ The following V01 areas are still preview-backed or placeholder-backed today:
   control-flow AST nodes now carry the same token-derived `exprFact` for
   return/local/const/assign/pattern bindings, if/while/for/match/try/break,
   and expression statements, and their MIR expression facts consume that field
-  before falling back to legacy parameter fields. Statement AST nodes now also
-  require parenthesized `if` / `while` conditions and parenthesized `for`
-  headers before AST construction, so naked `for item in items` never produces
-  a control-flow node. Statement AST nodes now also
+  before falling back to legacy parameter fields. Statement and expression AST
+  control entries now require parenthesized `if` / `while` conditions and
+  parenthesized `for` headers before AST construction, so naked
+  `for item in items` never produces a control-flow node or `for-expr`
+  expression fact. Statement AST nodes now also
   carry structured fields for local names, declared types, return expectations,
   assignment targets/operators, for-loop items/iterables, and statement-order
   subject/expr data; the syntax spine now writes statement `subject` / `expr`
@@ -669,7 +670,11 @@ The following V01 areas are still preview-backed or placeholder-backed today:
   dedicated `name[integer]` / `name[` line regexes. Source semantic thread
   spawn region tracking now enters `Thread.spawn` closures from syntax-spine
   `type-static-call` target / method facts instead of a direct
-  `Thread.spawn(` line scan. Source semantic local-storage escape checks for
+  `Thread.spawn(` line scan, and `Thread.spawn` capture diagnostics for
+  `ArraySlice`, writable access, `TaskContext`, non-`Send` destroy types,
+  `Box<Interface>`, and `Shared<T>` now consume local-binding, assignment,
+  call, method-call, field-access, index-access, return, match, and move-use
+  facts instead of searching for captured-name substrings. Source semantic local-storage escape checks for
   `return Ok(local)` now consume syntax-spine return-call facts derived from
   `stmt.return expr=call:Ok` plus `call` argument facts instead of a dedicated
   `return Ok(name)` line scan; task handle and task group settle-before-return
@@ -682,6 +687,64 @@ The following V01 areas are still preview-backed or placeholder-backed today:
   `argNMode` fields as direct calls, and source semantic task handle checks
   for `blockOn`, `cancel`, and `detach` consume those method-call facts
   instead of scanning for `.blockOn(...)`, `.cancel()`, or `.detach()`.
+  Task handle creation from `val task = try runtime.spawn*` and
+  `spawnBlocking` named-job move checks now consume local-binding expression
+  facts plus method-call receiver / method / argument-mode facts instead of
+  dedicated `runtime.spawn...` / `spawnBlocking(job)` line regexes.
+  TaskGroup creation from `var group = TaskGroup<...>.withCapacity(...)`,
+  `joinAll` / `tryJoinAll` / `cancelRemaining` settlement, and `tryNext`
+  streaming-drain tracking now consume local-binding, type-static-call, and
+  method-call facts instead of scanning for `TaskGroup<` or group method names.
+  Hidden current-task cancellation queries now consume type-static-call facts
+  for `Task.isCancellationRequested`, and TaskGroup early-exit tracking now
+  consumes condition facts with `expr=call:shouldStop` instead of scanning the
+  source line for `shouldStop`. TaskContext return escape checks now consume
+  return-expression facts plus closure-param type facts instead of scanning for
+  `return ctx`. Return-name checks for maybe-uninitialized vals, partial
+  struct initialization, read-parameter ownership, and const owned String
+  materialization now also consume return-expression facts instead of scanning
+  for `return name`. Static interface return hidden-concrete tracking now
+  consumes return-expression facts for `struct-literal:*` and `name:*`
+  returns instead of dedicated `return Type { ... }` / `return name;` regexes.
+  Direct `destroy()` call rejection now consumes syntax-spine method-call
+  facts instead of scanning source lines for `.destroy(` text.
+  `@noPanic`, `@noAlloc`, and destroy-body direct/reachable helper call
+  guards now consume syntax-spine direct-call facts instead of line regexes
+  for direct `panic(...)`, `closeChecked(...)`, or local helper calls.
+  Direct allocating API guards for `format`, `String.from*`,
+  collection capacity/fill/insert/entry APIs, `push`, `reserve`, `clone`,
+  `Box.new*`, and `Shared.new*` now consume direct-call, method-call, and
+  type-static-call facts instead of matching source text.
+  Freestanding default-allocator rejection for `withCapacity` now consumes
+  type-static-call facts instead of scanning source text for `.withCapacity(`.
+  Lossy `as U8` diagnostics now consume syntax-spine cast facts instead of
+  searching source lines for ` as U8`.
+  Destroy-body `try` rejection now consumes syntax-spine `try` facts instead
+  of scanning source lines for `try ` text.
+  `try U8.fromChecked(...)` Option-to-Result diagnostics now consume
+  syntax-spine `try` expression facts, and chained calls such as
+  `.okOr(...)` / `.okOrElse(...)` are represented as outer `method-call`
+  expression facts instead of being hidden behind the inner type-static call.
+  Expression classification now applies top-level range, binary, and compare
+  precedence before postfix forms, so expressions such as `maybe.unwrapOr(0) + 1`,
+  `values[0] + x`, and `ParseError.Empty == ParseError.Empty` keep
+  `binary` / `compare` as the outer AST/HIR/MIR/LLVM-preview shape while
+  preserving method-call, index, field, and variant children.
+  Control expressions now emit generic expression edges for `if` conditions
+  and then/else bodies, `while` conditions and bodies, and `for` iterables and
+  bodies, with those edges projected through HIR, MIR, and LLVM-preview.
+  Expression-form `else if` chains now preserve the nested `if` as the outer
+  `else` child, and the nested node keeps its own condition/then/else edges,
+  instead of flattening its then block into the outer branch.
+  Field-use-after-move and partially moved object checks now consume
+  syntax-spine `field-access`, direct-call argument-mode, method-call receiver
+  mode, and move-use facts instead of scanning for `object.field` or
+  `move object` text. General use-after-move checks for moved bindings now
+  consume field-access, method-call, match-use, and move-use facts instead of
+  scanning for `name.`, `move name`, or `match name`. Scoped future owner
+  after-await diagnostics and `spawnBlocking` non-Send capture checks now
+  consume field-access and method-call facts instead of scanning for `name.`
+  text.
   Statement-order and
   statement-node HIR/MIR
   summaries now also use structured `index` / `stmtId` fields before legacy
@@ -708,7 +771,17 @@ The following V01 areas are still preview-backed or placeholder-backed today:
   falling back to legacy slots. Simple wrapper expressions (`try`, `return`,
   `await`, access, async block, and trust block) now carry structured
   expression/capture/body/id fields into AST facts, and HIR/MIR lowering
-  consumes those fields before legacy slots. Closure expressions now carry
+  consumes those fields before legacy slots. `mut` / `move` access expressions
+  that wrap method calls now also keep operand expression edges through
+  syntax, AST, HIR, MIR, and LLVM-preview facts, so access-mode calls remain
+  connected without duplicating semantic method-call effects. Tuple elements,
+  ordinary block bodies, block-form closure bodies, async block bodies, and
+  trust block bodies now also keep parent-to-child expression edges through
+  syntax, AST, HIR, MIR, and LLVM-preview facts; their existing specialized
+  body-statement nodes remain the source of statement semantics. Direct-call
+  expressions now keep a `callee` edge to an explicit name-expression node in
+  addition to their argument edges, so the call subtree is structurally closed
+  through the same phases. Closure expressions now carry
   structured `capture`, `form`, `body`, `returnType`, `capability`, and
   `closureId` fields through AST facts, and HIR/MIR closure summaries consume
   those fields before legacy slots. Assignment expression facts now render
@@ -1259,7 +1332,7 @@ build/stage0/zeno build tests/spec/package-pass/021_native_bool_condition_artifa
 build/stage0/zeno build tests/spec/package-pass/022_ast_syntax_surface_artifact --emit mir
   -> target/.../meta/astSyntaxSurface.zmeta and target/.../mir/astSyntaxSurface.mir record token-cursor `syntax.*` spine facts for file/item/block/field/variant/generic-param/param/type/pattern/argument/statement/expression structure, including `fn sumValues`, its body block, struct fields, enum variants and payload types, const generic parameters, generic interface bounds, receiver/move parameters, local type annotations, call arguments, `for (value in values)`, `for (mut value in mut values)`, `if (maybe is Some(value))`, `while (nextMaybe(total) is Some(value))`, guarded return-position match arms, or-pattern/range-pattern facts, and `return a + b`; expression parsing now also emits typed expression spine nodes and edges such as `syntax.expr-node exportedAdd... exprKind=binary`, `ast.expr-node exportedAdd... fact=binary:+`, `ast.expr-edge ... role=left`, `hir.expr-node`, `mir.expr-edge`, and `llvm.expr-node-preview`, so representative binary, try/call/arg, record-literal field, match scrutinee/guard/arm, and mut-access expressions carry stable AST ids from syntax through HIR/MIR/LLVM-preview; statement/control parsing now emits `ast.stmt-node` facts and derives `hir.stmt-node`, `mir.stmt-node`, `llvm.stmt-node-preview`, plus `hir.control-edge`, `mir.control-edge`, and `llvm.control-edge-preview` for representative `for`, `if-pattern`, and `while-pattern` statements; plus AST expression `exprFact` payloads such as `expr.call ... exprFact=call:parseDigit`, `expr.name ... exprFact=name:LIMIT`, `expr.try ... exprFact=try:call:parseDigit`, `expr.access ... exprFact=mut:method-call:consume`, structured expression fields such as `expr.call ... calleeFact=parseDigit`, `expr.method-call ... receiverFact=counter methodFact=consume`, `expr.field-access ... baseFact=counter fieldFact=current`, `expr.binary ... leftFact=name:a rightFact=name:b`, and `expr.cast ... sourceExprFact=int-literal:1 targetTypeFact=U32`, statement `exprFact` payloads such as `stmt.const ... exprFact=name:LIMIT`, `stmt.for ... exprFact=name:values`, `stmt.for mutateIteration ... exprFact=mut:name:values`, `stmt.val ... exprFact=try:call:parseDigit`, `stmt.assign ... exprFact=call:mutateValue`, and `stmt.expr ... exprFact=mut:method-call:consume`, structured statement fields such as `stmt.val ... nameFact=parsed`, `stmt.const ... typeFact=U32`, `stmt.for ... itemFact=value iterableFact=name:values`, `stmt.for mutateIteration ... iterableExprFact=mut:name:values iterableModeFact=mut`, `stmt.assign ... targetFact=total opFact==`, and `stmt.return ... expectedFact=I32`, structured pattern/control payloads such as `stmt.if-pattern ... patternFact=Some(value) scrutineeFact=name:maybe`, `stmt.while-pattern ... patternFact=Some(value) scrutineeFact=call:nextMaybe`, `stmt.match-arm ... patternFact=Some(value) guardFact=compare:>`, field/method receiver facts, declaration/type/generic/parameter field facts such as `decl.fn exportedAdd ... paramsFact=a: I32, b: I32 returnFact=I32`, `decl.type ByteBuffer ... targetFact=Buffer<U8, 4>`, `generic-param.const Buffer.const Capacity: USize ... nameFact=Capacity typeFact=USize`, `generic-arg.expr ByteBuffer.alias-target.1 ... textFact=4 parentFact=Buffer<U8, 4>`, `param.value accessModes.value ... indexFact=1 typeFact=U32`, `type.path-generic staticConsumer.generic-bound ... textFact=Consumer<U32>`, and HIR/MIR consumers such as `hir.fn-signature exportedAdd ... return=I32`, `hir.type-alias ByteBuffer target=Buffer<U8, 4>`, `mir.type-alias ByteBuffer target=Buffer<U8, 4>`, `mir.generic-input Buffer params=<T, const Capacity: USize>`, `hir.for-access mutateIteration ... iterableMode=mut`, `mir.for-access mutateIteration ... iterableExpr=mut:name:values`, `hir.local sumValues.value mode=for-item`, `hir.for-item-scope sumValues ... scope=body-line:62`, `mir.for-item-scope mutateIteration ... scope=body-line:568`, `mir.symbol-ref ... name=value scope=local`, `mir.ownership-state ... reason=for-binding`, and `llvm.for-item-scope-preview @mutateIteration ... source=mir.for-item-scope`; the same fixture also covers top-level `const LIMIT`, `static Seed`, enum variant payload `Code(U32)`, `struct Point: Copy`, `@layout(Source) struct Buffer<T, const Capacity: USize>`, struct fields, `type ByteBuffer = Buffer<U8, 4>`, `interface Writer: Send, Sync`, interface method signatures, `impl Writer for Buffer<U8, 4>`, impl consts, impl methods, `destroy`, generic `interface Consumer<T>`, `impl Consumer<U32> for Counter`, `fn genericIdentity<T: Copy>`, nested generic constraint `fn staticConsumer<T: Consumer<U32>>`, `trust extern "C" fn hostRead`, `return trust { ... }`, `@export("zeno_surface_add", abi: C) pub fn exportedAdd`, local `const`, `static NativeSeed`, `fn nativeStaticAdd`, struct/tuple/unit/char/cast/index/type-static-call expressions, statement and expression `match`, `try`, closures, access modes, HIR/MIR/LLVM-preview facts, real LLVM declarations/definitions for the native subset, and a native object whose symbol table contains `NativeSeed`, `nativeConstAdd`, `nativeStaticAdd`, `trustedHostRead`, `zeno_surface_add`, and unresolved external `hostRead`
 build/stage0/zeno build tests/spec/package-pass/022_ast_syntax_surface_artifact --emit mir --update-lock
-  -> the AST spine keeps bare `>>` split as two `>` tokens so nested generic constraints such as `fn staticConsumer<T: Consumer<U32>>` still emit `generic-param.type`, `syntax.type`, and `type.path-generic ... kindFact=path-generic roleFact=generic-bound textFact=Consumer<U32>` facts, while expression operator scanning still recognizes shift `>>`; the concentrated `compoundAssignmentBodies` fixture records assignment operators across function/block/closure/async/trust bodies, including AST `expr.assign ... op=&=`, `expr.block-body-stmt ... op=<<=`, `expr.closure-body-stmt ... op=>>=`, `expr.async-body-stmt ... op=|=`, `expr.trust-body-stmt ... op=^=`, plus matching HIR/MIR and LLVM-preview `op=` facts. The appended `closureAsyncTrustControlBodies` fixture now proves `if`/`while`/`for`/`match` statements inside closure, async, and trust bodies with parented `closure-edge` / `async-body-edge` / `trust-body-edge` facts through AST, HIR, MIR, and LLVM-preview.
+  -> the AST spine keeps bare `>>` split as two `>` tokens so nested generic constraints such as `fn staticConsumer<T: Consumer<U32>>` still emit `generic-param.type`, `syntax.type`, and `type.path-generic ... kindFact=path-generic roleFact=generic-bound textFact=Consumer<U32>` facts, while expression operator scanning still recognizes shift `>>`; `assign_op` grammar is now aligned with the implemented compound assignment set through `&=`, `|=`, `^=`, `<<=`, and `>>=`. The concentrated `compoundAssignmentBodies` fixture records assignment operators across function/block/closure/async/trust bodies, including AST `expr.assign ... op=&=`, `expr.block-body-stmt ... op=<<=`, `expr.closure-body-stmt ... op=>>=`, `expr.async-body-stmt ... op=|=`, `expr.trust-body-stmt ... op=^=`, plus matching HIR/MIR and LLVM-preview `op=` facts. The appended `closureAsyncTrustControlBodies` fixture now proves `if`/`while`/`for`/`match` statements inside closure, async, and trust bodies with parented `closure-edge` / `async-body-edge` / `trust-body-edge` facts through AST, HIR, MIR, and LLVM-preview. The appended `elseIfChain` fixture now pins `else if` syntax through `syntax.stmt kind=else`, nested `stmt.order kind=if`, `expr.control-body-stmt`, HIR/MIR `control-edge`, and LLVM-preview control-edge facts.
 build/stage0/zeno build tests/spec/package-pass/023_native_if_else_artifact --emit llvm-ir
   -> target/aarch64-apple-darwin/hosted/ir/nativeIfElseApp.ll contains real LLVM IR for `choosePositive(value: I32) -> I32`, including `%t0 = icmp sgt i32 %value, 0`, `br i1 %t0, label %if.then.1, label %if.cont.1`, `if.then.1:`, `ret i32 %value`, `if.cont.1:`, and `ret i32 7`; .zmeta records `nativeBodySources = ["choosePositive:ast-control-body-if-else-return", "main:ast-expr-straight-line"]` for the control-body-AST-driven if/else-return and straight-line bodies, plus `expr.control-body-stmt` / `hir.control-body-stmt` / `mir.control-body-stmt` / `llvm.control-body-preview` facts for the then and else returns; target/.../obj/nativeIfElseApp.o is a native object, target/.../bin/nativeIfElseApp is a host executable, and the build-artifact runner executes it and verifies `run-exit-code: 7`
 build/stage0/zeno build tests/spec/package-pass/024_native_struct_artifact --emit llvm-ir
