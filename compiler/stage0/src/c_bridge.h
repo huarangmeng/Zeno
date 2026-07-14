@@ -1,5 +1,8 @@
 #pragma once
 
+#include "mir.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -73,6 +76,11 @@ struct CBridgeOptions {
   // Stage0 supports the hosted 32-bit and 64-bit size ABIs. This controls
   // ISize/USize and slice lengths in the emitted LLVM types.
   std::uint16_t pointerBitWidth = 64;
+
+  // Standalone thunk modules need a declaration for the Zeno implementation.
+  // Production artifact merging disables it because the definition is already
+  // present in the verified semantic LLVM module.
+  bool emitImplementationDeclaration = true;
 };
 
 enum class CBridgeDiagnosticCode : std::uint8_t {
@@ -85,6 +93,11 @@ enum class CBridgeDiagnosticCode : std::uint8_t {
   UnsupportedParameterType,
   UnsupportedReturnType,
   UnsupportedTarget,
+  MissingSemanticDeclaration,
+  MissingSemanticImplementation,
+  GenericSemanticFunction,
+  UnsupportedSemanticType,
+  DuplicateSemanticExport,
 };
 
 struct CBridgeDiagnostic {
@@ -114,5 +127,22 @@ struct CBridgeThunkResult {
 [[nodiscard]] CBridgeThunkResult
 generateCBridgeThunk(const CBridgeSignature &signature,
                      const CBridgeOptions &options = {});
+
+struct CBridgeModuleResult {
+  std::string llvmIr;
+  std::vector<CBridgeDiagnostic> diagnostics;
+  std::size_t thunkCount = 0;
+
+  [[nodiscard]] bool accepted() const { return diagnostics.empty(); }
+};
+
+// Selects defined, monomorphic HirAbi::C functions from a verified,
+// monomorphized semantic module and lowers their structured HIR signatures.
+// Scalar-only definitions whose LLVM symbol is already their C export need no
+// thunk. Any unsupported export rejects the complete module bridge so callers
+// cannot accidentally publish a partial ABI.
+[[nodiscard]] CBridgeModuleResult generateCBridgeThunks(
+    const semantic::SemanticIrModule &module,
+    const CBridgeOptions &options = {});
 
 } // namespace zeno::stage0::cbridge

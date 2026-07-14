@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1975,6 +1976,196 @@ void testTypedGraphStrongRelations() {
          "joint verification should reject duplicate role/index slots");
 }
 
+void testForAndMatchControlRelations() {
+  ExpressionGraph expressions;
+  for (const auto &[id, kind, fact] :
+       std::array<std::tuple<std::string_view, ExpressionKind,
+                             std::string_view>, 9>{
+           {{"for-expression", ExpressionKind::For, "for-expr"},
+            {"iterable", ExpressionKind::Name, "name:items"},
+            {"match-expression", ExpressionKind::Match, "match"},
+            {"scrutinee", ExpressionKind::Name, "name:value"},
+            {"guard", ExpressionKind::Compare, "compare:>"},
+            {"arm-body-0", ExpressionKind::LiteralInt, "int-literal:1"},
+            {"arm-body-1", ExpressionKind::LiteralInt, "int-literal:0"},
+            {"statement-scrutinee", ExpressionKind::Name, "name:state"},
+            {"statement-arm-body", ExpressionKind::Name, "name:result"}}}) {
+    appendExpressionGraph(
+        expressions,
+        expression("owner", std::string(id), kind, std::string(fact)));
+  }
+  appendExpressionGraph(
+      expressions,
+      body("owner", "for-expression-body", "for-expression", "body"));
+
+  StatementGraph statements;
+  appendStatementGraph(
+      statements,
+      statement("owner", "for-statement", StatementKind::For, 0));
+  appendStatementGraph(
+      statements,
+      statement("owner", "match-statement", StatementKind::Match, 1));
+  appendStatementGraph(
+      statements,
+      statementBody("owner", "for-statement-body",
+                    StatementBodyKind::Control, "body"));
+  appendStatementGraph(
+      statements,
+      statementBody("owner", "statement-arm-block",
+                    StatementBodyKind::Control, "body"));
+
+  PatternGraph patterns;
+  for (const std::string id : {"for-pattern", "arm-pattern-0",
+                               "arm-pattern-1", "statement-for-pattern",
+                               "statement-arm-pattern"}) {
+    appendPatternGraph(
+        patterns, patternNode("owner", id, PatternKind::Binding, id));
+  }
+
+  ControlGraph controls;
+  appendControlGraph(
+      controls,
+      ForControlRelation{
+          origin("owner"), ControlId{ExpressionId{"for-expression"}},
+          ExpressionId{"iterable"}, PatternId{"for-pattern"},
+          ControlBodyId{ExpressionBodyId{"for-expression-body"}}});
+  appendControlGraph(
+      controls,
+      ForControlRelation{
+          origin("owner"), ControlId{StatementId{"for-statement"}},
+          ExpressionId{"iterable"}, PatternId{"statement-for-pattern"},
+          ControlBodyId{StatementBodyId{"for-statement-body"}}});
+  appendControlGraph(
+      controls,
+      MatchControlRelation{
+          origin("owner"), ControlId{ExpressionId{"match-expression"}},
+          ExpressionId{"scrutinee"}});
+  appendControlGraph(
+      controls,
+      MatchControlRelation{
+          origin("owner"), ControlId{StatementId{"match-statement"}},
+          ExpressionId{"statement-scrutinee"}});
+
+  MatchArmRelation firstArm{
+      origin("owner"), MatchArmId{"expression-arm-0"},
+      ControlId{ExpressionId{"match-expression"}}, 0,
+      PatternId{"arm-pattern-0"}, ExpressionId{"guard"},
+      ControlBodyId{ExpressionId{"arm-body-0"}}};
+  firstArm.armRole.index = 0;
+  appendControlGraph(controls, std::move(firstArm));
+  MatchArmRelation secondArm{
+      origin("owner"), MatchArmId{"expression-arm-1"},
+      ControlId{ExpressionId{"match-expression"}}, 1,
+      PatternId{"arm-pattern-1"}, std::nullopt,
+      ControlBodyId{ExpressionId{"arm-body-1"}}};
+  secondArm.armRole.index = 1;
+  appendControlGraph(controls, std::move(secondArm));
+  MatchArmRelation statementArm{
+      origin("owner"), MatchArmId{"statement-arm-0"},
+      ControlId{StatementId{"match-statement"}}, 0,
+      PatternId{"statement-arm-pattern"}, std::nullopt,
+      ControlBodyId{StatementBodyId{"statement-arm-block"}}};
+  statementArm.armRole.index = 0;
+  appendControlGraph(controls, std::move(statementArm));
+
+  const auto verification = verifyTypedAstGraphs(
+      DeclarationGraph{}, TypeGraph{}, patterns, statements, expressions,
+      controls);
+  expect(controls.forRelations.size() == 2 &&
+             controls.matchRelations.size() == 2 &&
+             controls.matchArms.size() == 3,
+         "for and match should retain every explicit control relation");
+  expect(std::get<ExpressionId>(controls.forRelations[0].iterator).value ==
+                 "for-expression" &&
+             controls.forRelations[0].iterable.value == "iterable" &&
+             controls.forRelations[0].pattern.value == "for-pattern" &&
+             std::get<ExpressionBodyId>(controls.forRelations[0].body).value ==
+                 "for-expression-body" &&
+             controls.forRelations[0].iterableRole.kind ==
+                 AstChildRoleKind::Iterable &&
+             controls.forRelations[0].patternRole.kind ==
+                 AstChildRoleKind::Pattern &&
+             controls.forRelations[0].bodyRole.kind == AstChildRoleKind::Body,
+         "for should expose iterator, iterable, pattern, body, and child roles");
+  expect(controls.matchArms[0].index == 0 &&
+             controls.matchArms[1].index == 1 &&
+             controls.matchArms[0].guard.has_value() &&
+             !controls.matchArms[1].guard.has_value() &&
+             controls.matchArms[0].pattern.value == "arm-pattern-0" &&
+             controls.matchArms[0].armRole.index == 0 &&
+             controls.matchArms[1].armRole.index == 1,
+         "match should expose ordered arms with pattern, optional guard, and body");
+  expect(verification.controls.accepted() && verification.accepted(),
+         "complete for and match relations should verify without text facts");
+}
+
+void testControlRelationVerifierFailures() {
+  ExpressionGraph expressions;
+  appendExpressionGraph(
+      expressions,
+      expression("owner", "for", ExpressionKind::For, "for-expr"));
+  appendExpressionGraph(
+      expressions,
+      expression("owner", "match", ExpressionKind::Match, "match"));
+  appendExpressionGraph(
+      expressions,
+      expression("owner", "present", ExpressionKind::Name, "name:value"));
+  PatternGraph patterns;
+  appendPatternGraph(
+      patterns,
+      patternNode("owner", "present", PatternKind::Binding, "value"));
+
+  ControlGraph controls;
+  ForControlRelation invalidFor{
+      origin("owner"), ControlId{ExpressionId{"missing-control"}},
+      ExpressionId{"missing-expression"}, PatternId{"missing-pattern"},
+      ControlBodyId{ExpressionBodyId{"missing-body"}}};
+  invalidFor.bodyRole.kind = AstChildRoleKind::Unknown;
+  appendControlGraph(controls, invalidFor);
+  appendControlGraph(controls, invalidFor);
+
+  MatchControlRelation invalidMatch{
+      origin("owner"), ControlId{ExpressionId{"match"}},
+      ExpressionId{"missing-scrutinee"}};
+  appendControlGraph(controls, invalidMatch);
+  appendControlGraph(controls, invalidMatch);
+
+  MatchArmRelation duplicateArm{
+      origin("owner"), MatchArmId{"duplicate-arm"},
+      ControlId{ExpressionId{"match"}}, 0, PatternId{"missing-pattern"},
+      ExpressionId{"missing-guard"},
+      ControlBodyId{ExpressionId{"missing-arm-body"}}};
+  duplicateArm.armRole.index = 0;
+  appendControlGraph(controls, duplicateArm);
+  appendControlGraph(controls, duplicateArm);
+  MatchArmRelation orphanArm{
+      origin("owner"), MatchArmId{"orphan-arm"},
+      ControlId{ExpressionId{"for"}}, 0, PatternId{"present"}, std::nullopt,
+      ControlBodyId{ExpressionId{"present"}}};
+  orphanArm.armRole.index = 0;
+  appendControlGraph(controls, orphanArm);
+
+  const auto verification =
+      verifyControlGraph(controls, expressions, StatementGraph{}, patterns);
+  expect(verification.danglingControls == 2 &&
+             verification.danglingExpressions >= 4 &&
+             verification.danglingPatterns >= 3 &&
+             verification.danglingBodies >= 4 &&
+             verification.danglingMatchParents == 1,
+         "control verifier should report every dangling relation class");
+  expect(verification.duplicateForControls == 1 &&
+             verification.duplicateMatchControls == 1 &&
+             verification.duplicateMatchArmIds == 1 &&
+             verification.duplicateMatchArmIndexes == 1,
+         "control verifier should reject duplicate controls and arm slots");
+  expect(verification.malformedRelations == 2 && !verification.accepted(),
+         "control verifier should reject malformed child roles");
+  expect(verification.missingForRelations == 1 &&
+             verification.missingMatchRelations == 0 &&
+             verification.missingMatchArmRelations == 0,
+         "control verifier should require contracts for every typed control");
+}
+
 void testTypedSourceGraphCoverageAndTopology() {
   constexpr std::array sourceKinds{
       SourceKind::AccessExpression,   SourceKind::Attribute,
@@ -2131,6 +2322,9 @@ int main() {
       {"typed graph shape failures", testTypedGraphShapeFailures},
       {"typed graph cross references", testTypedGraphCrossReferences},
       {"typed graph strong relations", testTypedGraphStrongRelations},
+      {"for and match control relations", testForAndMatchControlRelations},
+      {"control relation verifier failures",
+       testControlRelationVerifierFailures},
       {"typed source graph coverage and topology",
        testTypedSourceGraphCoverageAndTopology},
   };

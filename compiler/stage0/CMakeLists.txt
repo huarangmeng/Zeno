@@ -208,12 +208,16 @@ if(BUILD_TESTING)
 
   add_executable(zeno-semantic-driver-test
     tests/semantic_driver_test.cpp
+    src/ctfe.cpp
     src/effect_check.cpp
     src/hir_decl_lowering.cpp
     src/hir_expr_lowering.cpp
     src/llvm_lowering.cpp
     src/mir_value_lowering.cpp
     src/ownership_check.cpp
+    src/package_ctfe.cpp
+    src/runtime_call_lowering.cpp
+    src/runtime_symbol_registry.cpp
     src/semantic_driver.cpp
     src/semantic_ir.cpp
     src/semantic_pipeline.cpp
@@ -225,6 +229,7 @@ if(BUILD_TESTING)
 
   add_executable(zeno-package-semantic-input-test
     tests/package_semantic_input_test.cpp
+    src/ctfe.cpp
     src/effect_check.cpp
     src/hir_decl_lowering.cpp
     src/hir_expr_lowering.cpp
@@ -234,7 +239,10 @@ if(BUILD_TESTING)
     src/monomorphization.cpp
     src/ownership_check.cpp
     src/package_semantic_input.cpp
+    src/package_ctfe.cpp
     src/package_type_materialization.cpp
+    src/runtime_call_lowering.cpp
+    src/runtime_symbol_registry.cpp
     src/semantic_driver.cpp
     src/semantic_ir.cpp
     src/semantic_pipeline.cpp

@@ -25,6 +25,7 @@
 
 #include "incremental_cache.h"
 #include "c_bindgen.h"
+#include "c_bridge.h"
 #include "package_semantic_input.h"
 #include "parallel_scheduler.h"
 #include "structured_mir.h"
@@ -5080,6 +5081,7 @@ struct SyntaxParseResult {
   zeno::stage0::DeclarationGraph declarations;
   zeno::stage0::TypeGraph types;
   zeno::stage0::PatternGraph patterns;
+  zeno::stage0::ControlGraph controls;
   std::vector<SyntaxParseIssue> issues;
 };
 
@@ -5781,6 +5783,10 @@ public:
     return patternGraph_;
   }
 
+  const zeno::stage0::ControlGraph &controlGraph() const {
+    return controlGraph_;
+  }
+
   const std::vector<SyntaxParseIssue> &issues() const {
     return issues_;
   }
@@ -5796,6 +5802,7 @@ private:
   zeno::stage0::DeclarationGraph declarationGraph_;
   zeno::stage0::TypeGraph typeGraph_;
   zeno::stage0::PatternGraph patternGraph_;
+  zeno::stage0::ControlGraph controlGraph_;
   std::vector<SyntaxParseIssue> issues_;
   std::set<std::string> typedExpressionNodeIds_;
   std::set<std::string> typedExpressionTopologyIds_;
@@ -5810,6 +5817,8 @@ private:
   std::map<std::string, std::size_t> typedDeclarationTypeRoleIndexes_;
   std::map<std::string, std::deque<zeno::stage0::PatternId>>
       typedAvailableStatementPatterns_;
+  std::map<std::string, std::deque<zeno::stage0::PatternId>>
+      typedControlPatterns_;
   std::map<std::string, std::deque<std::size_t>>
       typedWaitingPatternStatements_;
   std::map<std::string, std::deque<zeno::stage0::TypeId>>
@@ -6887,7 +6896,23 @@ private:
     if (text.empty()) return;
     const auto root = appendTypedPatternText(text, lineNo);
     const std::string role = localDetailValue(detail, "role").value_or("");
-    if (!role.empty()) offerTypedStatementPattern(owner, role, lineNo, root);
+    if (!role.empty()) {
+      typedControlPatterns_[typedStatementReferenceKey(owner, role, lineNo)]
+          .push_back(root);
+      offerTypedStatementPattern(owner, role, lineNo, root);
+    }
+  }
+
+  std::optional<zeno::stage0::PatternId>
+  takeTypedControlPattern(const std::string &owner,
+                          const std::string &role,
+                          int lineNo) {
+    auto &patterns = typedControlPatterns_[
+        typedStatementReferenceKey(owner, role, lineNo)];
+    if (patterns.empty()) return std::nullopt;
+    const auto pattern = patterns.front();
+    patterns.pop_front();
+    return pattern;
   }
 
   void appendTypedStatementBody(const std::string &owner,
@@ -7061,6 +7086,84 @@ private:
                                        patternRole,
                                    lineNo,
                                    typedStatementIndex);
+    }
+    const auto &typedStatement = statementGraph_.nodes[typedStatementIndex];
+    const zeno::stage0::ControlId controlId = typedStatement.id;
+    if (typedStatement.kind == zeno::stage0::StatementKind::For &&
+        typedStatement.expression.has_value() &&
+        typedStatement.patternId.has_value()) {
+      const std::string loopBodyId =
+          localDetailValue(detail, "loopBodyId").value_or("");
+      if (!loopBodyId.empty()) {
+        zeno::stage0::appendControlGraph(
+            controlGraph_,
+            zeno::stage0::ForControlRelation{
+                typedStatement.origin,
+                controlId,
+                *typedStatement.expression,
+                *typedStatement.patternId,
+                zeno::stage0::ControlBodyId{
+                    zeno::stage0::StatementBodyId{loopBodyId}}});
+      }
+    } else if (typedStatement.kind == zeno::stage0::StatementKind::Match &&
+               typedStatement.expression.has_value()) {
+      zeno::stage0::appendControlGraph(
+          controlGraph_,
+          zeno::stage0::MatchControlRelation{
+              typedStatement.origin, controlId, *typedStatement.expression});
+      const std::string matchBodyId =
+          localDetailValue(detail, "matchBodyId").value_or("");
+      std::vector<const zeno::stage0::StatementNode *> arms;
+      for (const auto &edge : statementGraph_.edges) {
+        if (edge.origin.owner != owner || edge.parent.value != matchBodyId)
+          continue;
+        const auto found = std::find_if(
+            statementGraph_.nodes.begin(), statementGraph_.nodes.end(),
+            [&](const auto &candidate) {
+              return candidate.origin.owner == owner &&
+                     candidate.id == edge.child &&
+                     candidate.kind == zeno::stage0::StatementKind::MatchArm;
+            });
+        if (found != statementGraph_.nodes.end()) arms.push_back(&*found);
+      }
+      std::sort(arms.begin(), arms.end(), [](const auto *left,
+                                             const auto *right) {
+        return left->index < right->index;
+      });
+      for (std::size_t armIndex = 0; armIndex < arms.size(); ++armIndex) {
+        const auto &arm = *arms[armIndex];
+        if (!arm.patternId.has_value()) continue;
+        std::optional<zeno::stage0::ExpressionId> guard;
+        for (const auto &edge : statementGraph_.expressionEdges) {
+          if (edge.origin.owner == owner && edge.parent == arm.id &&
+              edge.role == "guard") {
+            guard = edge.child;
+            break;
+          }
+        }
+        std::optional<zeno::stage0::ControlBodyId> armBody;
+        for (const auto &edge : statementGraph_.bodyEdges) {
+          if (edge.origin.owner == owner && edge.parent == arm.id &&
+              edge.role == "arm") {
+            armBody = zeno::stage0::ControlBodyId{edge.child};
+            break;
+          }
+        }
+        if (!armBody.has_value() && arm.expression.has_value())
+          armBody = zeno::stage0::ControlBodyId{*arm.expression};
+        if (!armBody.has_value()) continue;
+        zeno::stage0::MatchArmRelation relation{
+            arm.origin,
+            zeno::stage0::MatchArmId{typedStatement.id.value + ".arm." +
+                                     std::to_string(armIndex)},
+            controlId,
+            armIndex,
+            *arm.patternId,
+            guard,
+            *armBody};
+        relation.armRole.index = armIndex;
+        zeno::stage0::appendControlGraph(controlGraph_, std::move(relation));
+      }
     }
     zeno::stage0::appendStatementGraph(
         statementGraph_,
@@ -10464,7 +10567,28 @@ private:
           lineNo);
       emitPattern(owner, "for-expr-binding", itemBegin, inToken, lineNo);
       emitExpression(owner, inToken + 1, iterableEnd, lineNo);
-      if (bodyOpen < end) emitControlBodyExpression(owner, "for", "body", bodyOpen, end, lineNo);
+      if (bodyOpen < end) {
+        const std::size_t bodyClose =
+            findMatchingToken(bodyOpen, end, "{", "}");
+        emitControlBodyExpression(owner, "for", "body", bodyOpen, end,
+                                  lineNo);
+        const auto pattern =
+            takeTypedControlPattern(owner, "for-expr-binding", lineNo);
+        if (pattern.has_value() && bodyClose < end) {
+          zeno::stage0::appendControlGraph(
+              controlGraph_,
+              zeno::stage0::ForControlRelation{
+                  {sourcePath_, moduleName_, owner, lineNo, 1},
+                  zeno::stage0::ControlId{zeno::stage0::ExpressionId{
+                      exprAstId(begin, end)}},
+                  zeno::stage0::ExpressionId{
+                      exprAstId(inToken + 1, iterableEnd)},
+                  *pattern,
+                  zeno::stage0::ControlBodyId{
+                      zeno::stage0::ExpressionBodyId{
+                          exprBodyAstId(bodyOpen + 1, bodyClose)}}});
+        }
+      }
       return;
     }
 
@@ -10479,7 +10603,16 @@ private:
       const std::size_t scrutineeEnd = bodyOpen < end ? bodyOpen : end;
       add("match-expr", owner, owner, "scrutinee=" + exprFact(scrutineeBegin, scrutineeEnd) + " mode=" + mode, lineNo);
       emitExpression(owner, scrutineeBegin, scrutineeEnd, lineNo);
-      if (bodyOpen < end) emitMatchExpressionArms(owner, bodyOpen, end, lineNo);
+      const zeno::stage0::ControlId matchId{
+          zeno::stage0::ExpressionId{exprAstId(begin, end)}};
+      zeno::stage0::appendControlGraph(
+          controlGraph_,
+          zeno::stage0::MatchControlRelation{
+              {sourcePath_, moduleName_, owner, lineNo, 1}, matchId,
+              zeno::stage0::ExpressionId{
+                  exprAstId(scrutineeBegin, scrutineeEnd)}});
+      if (bodyOpen < end)
+        emitMatchExpressionArms(owner, bodyOpen, end, lineNo, matchId);
     }
   }
 
@@ -10520,7 +10653,8 @@ private:
   void emitMatchExpressionArms(const std::string &owner,
                                std::size_t bodyOpen,
                                std::size_t end,
-                               int lineNo) {
+                               int lineNo,
+                               const zeno::stage0::ControlId &matchId) {
     const std::size_t bodyClose = findMatchingToken(bodyOpen, end, "{", "}");
     if (bodyClose >= end) return;
     std::size_t index = 0;
@@ -10563,8 +10697,30 @@ private:
       }
       add("match-arm-expr", owner, owner, detail,
           armBegin < tokens_.size() ? tokens_[armBegin].line : lineNo);
-      emitPattern(owner, "match-expr-arm", armBegin, patternEnd,
-                  armBegin < tokens_.size() ? tokens_[armBegin].line : lineNo);
+      const int armLine =
+          armBegin < tokens_.size() ? tokens_[armBegin].line : lineNo;
+      emitPattern(owner, "match-expr-arm", armBegin, patternEnd, armLine);
+      const auto patternId =
+          takeTypedControlPattern(owner, "match-expr-arm", armLine);
+      if (patternId.has_value()) {
+        zeno::stage0::MatchArmRelation relation{
+            {sourcePath_, moduleName_, owner, armLine, 1},
+            zeno::stage0::MatchArmId{
+                std::get<zeno::stage0::ExpressionId>(matchId).value +
+                ".arm." + std::to_string(index)},
+            matchId,
+            index,
+            *patternId,
+            guardToken < arrow
+                ? std::optional<zeno::stage0::ExpressionId>{
+                      zeno::stage0::ExpressionId{
+                          exprAstId(guardToken + 1, arrow)}}
+                : std::optional<zeno::stage0::ExpressionId>{},
+            zeno::stage0::ControlBodyId{
+                zeno::stage0::ExpressionId{exprAstId(exprBegin, armEnd)}}};
+        relation.armRole.index = index;
+        zeno::stage0::appendControlGraph(controlGraph_, std::move(relation));
+      }
       if (guardToken < arrow) emitExpression(owner, guardToken + 1, arrow, tokens_[guardToken].line);
       emitExpression(owner, exprBegin, armEnd, exprBegin < tokens_.size() ? tokens_[exprBegin].line : lineNo);
       ++index;
@@ -10599,7 +10755,7 @@ private:
                                        ? begin
                                        : findTopLevelToken(begin, end, "{");
       const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
-      if (bodyOpen < end && bodyClose < end && bodyOpen + 1 < bodyClose) {
+      if (bodyOpen < end && bodyClose < end && bodyOpen + 1 <= bodyClose) {
         emitExprAstBodyEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
       }
       return;
@@ -10657,7 +10813,7 @@ private:
                                        ? headerClose + 1
                                        : findTopLevelToken(headerClose + 1, end, "{");
       const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
-      if (bodyOpen < end && bodyClose < end && bodyOpen + 1 < bodyClose) {
+      if (bodyOpen < end && bodyClose < end && bodyOpen + 1 <= bodyClose) {
         emitExprAstBodyEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
       }
       return;
@@ -11619,6 +11775,7 @@ SyntaxParseResult parseSyntaxSpine(const SourceText &source,
   result.declarations = parser.declarationGraph();
   result.types = parser.typeGraph();
   result.patterns = parser.patternGraph();
+  result.controls = parser.controlGraph();
   result.issues = parser.issues();
   return result;
 }
@@ -12488,6 +12645,7 @@ struct ParsedPackageAst {
   zeno::stage0::DeclarationGraph declarations;
   zeno::stage0::TypeGraph types;
   zeno::stage0::PatternGraph patterns;
+  zeno::stage0::ControlGraph controls;
   std::vector<SyntaxParseIssue> issues;
 };
 
@@ -12501,6 +12659,7 @@ ParsedPackageAst parsePackageAst(const fs::path &packageRoot,
   zeno::stage0::DeclarationGraph declarations;
   zeno::stage0::TypeGraph types;
   zeno::stage0::PatternGraph patterns;
+  zeno::stage0::ControlGraph controls;
   std::vector<SyntaxParseIssue> issues;
   auto addNode = [&](const fs::path &file,
                      const std::string &moduleName,
@@ -12561,6 +12720,7 @@ ParsedPackageAst parsePackageAst(const fs::path &packageRoot,
     zeno::stage0::appendDeclarationGraph(declarations, parsed.declarations);
     zeno::stage0::appendTypeGraph(types, parsed.types);
     zeno::stage0::appendPatternGraph(patterns, parsed.patterns);
+    zeno::stage0::appendControlGraph(controls, parsed.controls);
     issues.insert(issues.end(), parsed.issues.begin(), parsed.issues.end());
     std::set<std::string> interfaceNames;
     std::map<std::string, std::string> aggregateVisibility;
@@ -14724,7 +14884,7 @@ ParsedPackageAst parsePackageAst(const fs::path &packageRoot,
   return ParsedPackageAst{
       std::move(nodes), std::move(sources), std::move(expressions),
       std::move(statements), std::move(declarations), std::move(types),
-      std::move(patterns), std::move(issues)};
+      std::move(patterns), std::move(controls), std::move(issues)};
 }
 
 std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
@@ -17020,7 +17180,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
   }
   const auto typedAstGraphVerification = zeno::stage0::verifyTypedAstGraphs(
       parsedAst.declarations, parsedAst.types, parsedAst.patterns,
-      parsedAst.statements, parsedAst.expressions);
+      parsedAst.statements, parsedAst.expressions, parsedAst.controls);
   const auto graphResult = [](bool accepted) {
     return accepted ? std::string("accepted") : std::string("rejected");
   };
@@ -23510,7 +23670,6 @@ std::map<std::string, std::string> nativeCBridgeIrDefinitions(const BuildPackage
 std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPackage &package,
                                                                   std::set<std::string> *astBodySources = nullptr) {
   std::map<std::string, std::string> out;
-  out = nativeCBridgeIrDefinitions(package, astBodySources);
   auto astField = [](const ParsedAstNode &node, const std::string &key) {
     const auto found = node.fields.find(key);
     return found == node.fields.end() ? std::string() : found->second;
@@ -29436,6 +29595,39 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
           : (verifiedSemanticLlvm
                  ? "structured-semantic-mir-verified-llvm"
                  : "legacy-native-lowering");
+  if (!usesPackageSemanticDriver && !summary.exports.empty()) {
+    std::cerr << "zeno build: C ABI exports require the verified, "
+                 "monomorphized semantic backend; legacy export thunks are "
+                 "disabled\n";
+    return 1;
+  }
+  std::optional<zeno::stage0::cbridge::CBridgeModuleResult>
+      packageCBridge;
+  if (usesPackageSemanticDriver) {
+    const std::string targetArchitecture =
+        target.substr(0, target.find('-'));
+    static const std::set<std::string> thirtyTwoBitArchitectures = {
+        "i386", "i486", "i586", "i686", "mips", "powerpc", "riscv32",
+        "sparc", "wasm32"};
+    const bool thirtyTwoBitTarget =
+        thirtyTwoBitArchitectures.contains(targetArchitecture) ||
+        startsWith(targetArchitecture, "armv") ||
+        startsWith(targetArchitecture, "thumb");
+    zeno::stage0::cbridge::CBridgeOptions bridgeOptions;
+    bridgeOptions.pointerBitWidth = thirtyTwoBitTarget ? 32 : 64;
+    packageCBridge = zeno::stage0::cbridge::generateCBridgeThunks(
+        packageSemanticResult->monomorphization->module, bridgeOptions);
+    if (!packageCBridge->accepted()) {
+      for (const auto &diagnostic : packageCBridge->diagnostics) {
+        std::cerr << "zeno build: " << diagnostic.message;
+        if (!diagnostic.subject.empty())
+          std::cerr << ": " << diagnostic.subject;
+        std::cerr << "\n";
+      }
+      std::cerr << "zeno build: C ABI bridge lowering failed\n";
+      return 1;
+    }
+  }
   if (usesVerifiedSemanticBackend) {
     nativeBodySources.clear();
     if (usesPackageSemanticDriver) {
@@ -29608,7 +29800,7 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
       std::string("zeno-stage0 0.1.0;llvm=") + ZENO_LLVM_VERSION +
       ";backend=" +
       (usesPackageSemanticDriver
-           ? "package-semantic-driver-v3"
+           ? "package-semantic-driver-v4-c-bridge"
            : (verifiedSemanticLlvm ? "structured-semantic-v1"
                                    : "legacy-native-v1"));
   objectCacheKey.abiFingerprint = buildHash;
@@ -29844,6 +30036,8 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
   if (semanticCacheReplay) {
     emittedMirArtifact = objectCacheLookup.entry->semanticMir;
     emittedLlvmArtifact = objectCacheLookup.entry->llvmIr;
+  } else if (packageCBridge && !packageCBridge->llvmIr.empty()) {
+    emittedLlvmArtifact += packageCBridge->llvmIr;
   }
   if (usesPackageSemanticDriver && package.kind == "application" &&
       !contains(emittedLlvmArtifact, "define i32 @main(")) {
@@ -29862,43 +30056,6 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
           "  %result = call i32 @\"" + found->name + "\"()\n"
           "  ret i32 %result\n"
           "}\n";
-    }
-  }
-  if (usesPackageSemanticDriver && package.kind == "library") {
-    for (const auto &function :
-         packageSemanticResult->monomorphization->module.mir.functions) {
-      const std::size_t separator = function.name.rfind("::");
-      const std::string exportName =
-          separator == std::string::npos
-              ? function.name
-              : function.name.substr(separator + 2);
-      if (exportName == function.name ||
-          contains(emittedLlvmArtifact,
-                   "define i32 @" + exportName + "(")) {
-        continue;
-      }
-      std::vector<const zeno::stage0::semantic::MirLocal *> parameters;
-      for (const auto &local : function.locals) {
-        if (local.kind == zeno::stage0::semantic::MirLocalKind::Parameter)
-          parameters.push_back(&local);
-      }
-      std::sort(parameters.begin(), parameters.end(),
-                [](const auto *left, const auto *right) {
-                  return left->id.value < right->id.value;
-                });
-      emittedLlvmArtifact += "\n; package C ABI export thunk\ndefine i32 @" +
-                             exportName + "(";
-      for (std::size_t index = 0; index < parameters.size(); ++index) {
-        if (index != 0) emittedLlvmArtifact += ", ";
-        emittedLlvmArtifact += "i32 %arg" + std::to_string(index);
-      }
-      emittedLlvmArtifact += ") {\nentry:\n  %result = call i32 @\"" +
-                             function.name + "\"(";
-      for (std::size_t index = 0; index < parameters.size(); ++index) {
-        if (index != 0) emittedLlvmArtifact += ", ";
-        emittedLlvmArtifact += "i32 %arg" + std::to_string(index);
-      }
-      emittedLlvmArtifact += ")\n  ret i32 %result\n}\n";
     }
   }
   writeFile(outRoot / "mir" / (package.name + ".mir"), emittedMirArtifact);

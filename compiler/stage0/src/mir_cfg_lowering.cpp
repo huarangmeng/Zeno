@@ -1115,12 +1115,15 @@ private:
       cleanup = ensureCleanupBlock(expression.span);
       result_.facts.effects.add(Effect::MayPanic);
     }
-    const auto destination = temporary(expression);
+    std::optional<MirPlace> destination;
+    if (!isUnitType(expression.type)) {
+      const auto local = temporary(expression);
+      destination = place(expression.span, local, AccessMode::Write);
+    }
     auto lowered = takeValueResult(
         lowerMirCallTerminator(
             module_, expression.id,
-            MirCallSite{next, cleanup,
-                        place(expression.span, destination, AccessMode::Write)},
+            MirCallSite{next, cleanup, std::move(destination)},
             valueResolvers()),
         expression);
     if (!lowered)

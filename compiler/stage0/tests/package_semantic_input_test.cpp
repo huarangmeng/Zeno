@@ -252,6 +252,166 @@ Fixture fixture() {
   return value;
 }
 
+Fixture runtimeFixture(std::string ownerName, std::string operationName,
+                       TypeId resultType,
+                       std::vector<TypeId> parameterTypes,
+                       std::optional<TypeId> mainParameterType = std::nullopt) {
+  Fixture value;
+  const TypeId i32{"t_i32"};
+  const TypeId u64{"t_u64"};
+  const TypeId u8{"t_u8"};
+  const TypeId unit{"t_unit"};
+  const TypeId owner{"t_owner"};
+  const TypeId ownerPointer{"t_owner_ptr"};
+  const TypeId opaquePointer{"t_opaque_ptr"};
+  value.types.nodes = {
+      {origin("types"), i32, TypeKind::Path, "I32", std::nullopt, false,
+       std::nullopt, std::nullopt},
+      {origin("types"), u64, TypeKind::Path, "U64", std::nullopt, false,
+       std::nullopt, std::nullopt},
+      {origin("types"), u8, TypeKind::Path, "U8", std::nullopt, false,
+       std::nullopt, std::nullopt},
+      {origin("types"), unit, TypeKind::Unit, "", std::nullopt, false,
+       std::nullopt, std::nullopt},
+      {origin("types"), owner, TypeKind::Path, ownerName, std::nullopt, false,
+       AstPath{false, {AstName{ownerName}}}, std::nullopt},
+      {origin("types"), ownerPointer, TypeKind::Reference, "", std::nullopt,
+       false, std::nullopt, std::nullopt},
+      {origin("types"), opaquePointer, TypeKind::Reference, "", std::nullopt,
+       false, std::nullopt, std::nullopt},
+  };
+  value.types.edges = {
+      {origin("types"), ownerPointer, owner, "referent", 0,
+       {AstChildRoleKind::Referent}},
+      {origin("types"), opaquePointer, u8, "referent", 0,
+       {AstChildRoleKind::Referent}},
+  };
+
+  value.declarations.nodes = {
+      {origin("production"), DeclarationId{"d_module"},
+       DeclarationKind::Module, "production", {}, {}},
+      {origin("production"), DeclarationId{"d_owner"},
+       DeclarationKind::Struct, ownerName, {}, {}},
+      {origin("production"), DeclarationId{"d_runtime"},
+       DeclarationKind::Extern, operationName, resultType, {}},
+      {origin("production"), DeclarationId{"d_main"},
+       DeclarationKind::Function, "main", i32, {}},
+  };
+  value.declarations.edges = {
+      {origin("production"), DeclarationId{"d_module"},
+       DeclarationId{"d_owner"}, "item", 0},
+      {origin("production"), DeclarationId{"d_module"},
+       DeclarationId{"d_runtime"}, "item", 1},
+      {origin("production"), DeclarationId{"d_module"},
+       DeclarationId{"d_main"}, "item", 2},
+  };
+  for (std::size_t index = 0; index < parameterTypes.size(); ++index) {
+    const std::string suffix = std::to_string(index);
+    const PatternId pattern{"p_runtime_" + suffix};
+    const DeclarationId parameter{"d_runtime_" + suffix};
+    value.patterns.nodes.push_back(
+        {origin("production"), pattern, PatternKind::Binding, "arg" + suffix,
+         {}, {}, false, AstName{"arg" + suffix}, {}, {}, {},
+         parameterTypes[index]});
+    value.declarations.nodes.push_back(
+        {origin("production"), parameter, DeclarationKind::ValueParameter,
+         "arg" + suffix, parameterTypes[index], pattern});
+    value.declarations.edges.push_back(
+        {origin("production"), DeclarationId{"d_runtime"}, parameter,
+         "parameter", index});
+  }
+
+  std::vector<ExpressionNode> arguments;
+  if (mainParameterType) {
+    const PatternId pattern{"p_main_arg"};
+    value.patterns.nodes.push_back(
+        {origin("production"), pattern, PatternKind::Binding, "value",
+         {}, {}, false, AstName{"value"}, {}, {}, {}, *mainParameterType});
+    value.declarations.nodes.push_back(
+        {origin("production"), DeclarationId{"d_main_arg"},
+         DeclarationKind::ValueParameter, "value", *mainParameterType,
+         pattern});
+    value.declarations.edges.push_back(
+        {origin("production"), DeclarationId{"d_main"},
+         DeclarationId{"d_main_arg"}, "parameter", 0});
+    auto argument =
+        expression("e_arg", "d_main", ExpressionKind::Name,
+                   *mainParameterType);
+    argument.name = AstName{"value"};
+    arguments.push_back(std::move(argument));
+  } else {
+    for (std::size_t index = 0; index < parameterTypes.size(); ++index) {
+      auto argument = expression("e_arg_" + std::to_string(index), "d_main",
+                                 ExpressionKind::LiteralInt,
+                                 parameterTypes[index]);
+      argument.literal = AstLiteral{std::uint64_t{index + 8}, ""};
+      argument.literal->suffix = "U64";
+      arguments.push_back(std::move(argument));
+    }
+  }
+
+  auto call = expression("e_runtime_call", "d_main",
+                         ExpressionKind::Call, resultType);
+  auto callee = expression("e_runtime_callee", "d_main",
+                           ExpressionKind::Name, resultType);
+  callee.name = AstName{operationName};
+  callee.path = AstPath{false, {AstName{ownerName}, AstName{operationName}}};
+  auto zero = expression("e_zero", "d_main", ExpressionKind::LiteralInt, i32);
+  zero.literal = AstLiteral{std::int64_t{0}, ""};
+  value.expressions.nodes = arguments;
+  value.expressions.nodes.push_back(callee);
+  value.expressions.nodes.push_back(call);
+  value.expressions.nodes.push_back(zero);
+  value.expressions.edges.push_back(
+      {origin("d_main"), ExpressionId{"e_runtime_call"},
+       ExpressionId{"e_runtime_callee"}, "ignored",
+       {AstChildRoleKind::Callee}});
+  for (std::size_t index = 0; index < arguments.size(); ++index)
+    value.expressions.edges.push_back(
+        {origin("d_main"), ExpressionId{"e_runtime_call"},
+         arguments[index].id, "ignored",
+         {AstChildRoleKind::Argument, index}});
+
+  value.statements.bodyNodes = {
+      {origin("d_main"), StatementBodyId{"body_main"},
+       StatementBodyKind::Function, "body"},
+  };
+  StatementNode runtimeStatement;
+  runtimeStatement.origin = origin("d_main", 2);
+  runtimeStatement.id = StatementId{"s_runtime"};
+  runtimeStatement.kind = StatementKind::Expr;
+  runtimeStatement.index = 0;
+  runtimeStatement.expression = ExpressionId{"e_runtime_call"};
+  StatementNode returnStatement;
+  returnStatement.origin = origin("d_main", 3);
+  returnStatement.id = StatementId{"s_return"};
+  returnStatement.kind = StatementKind::Return;
+  returnStatement.index = 1;
+  returnStatement.expression = ExpressionId{"e_zero"};
+  value.statements.nodes = {runtimeStatement, returnStatement};
+  value.statements.edges = {
+      {origin("d_main"), StatementBodyId{"body_main"},
+       StatementId{"s_runtime"}, "statement"},
+      {origin("d_main"), StatementBodyId{"body_main"},
+       StatementId{"s_return"}, "statement"},
+  };
+  value.statements.expressionEdges = {
+      {origin("d_main"), StatementId{"s_runtime"},
+       ExpressionId{"e_runtime_call"}, "value", 0},
+      {origin("d_main"), StatementId{"s_return"}, ExpressionId{"e_zero"},
+       "value", 0},
+  };
+  value.configuration.packageName = "production";
+  value.configuration.modulePath = SymbolPath{{"production"}};
+  value.configuration.sources.emplace("package_semantic_input_test.zn",
+                                      std::string(512, 'x'));
+  value.configuration.functionBodies = {
+      {DeclarationId{"d_main"}, StatementBodyId{"body_main"}},
+  };
+  value.configuration.cAbiFunctions = {DeclarationId{"d_main"}};
+  return value;
+}
+
 StatementNode
 statementNode(std::string id, StatementKind kind, std::size_t index, int line,
               std::optional<ExpressionId> expressionId = std::nullopt,
@@ -435,6 +595,9 @@ void printFailure(const SemanticDriverResult &result) {
     for (const auto &function : result.ownership->functions)
       for (const auto &diagnostic : function.diagnostics)
         std::cerr << "ownership: " << diagnostic.message << '\n';
+  if (result.runtimeCallLowering)
+    for (const auto &diagnostic : result.runtimeCallLowering->diagnostics)
+      std::cerr << "runtime: " << diagnostic.message << '\n';
   if (result.llvmLowering)
     for (const auto &diagnostic : result.llvmLowering->diagnostics)
       std::cerr << "llvm: " << diagnostic.message << '\n';
@@ -602,6 +765,147 @@ void testDanglingFunctionBodyFailsClosed() {
   expect(!input.accepted(), "dangling function/body id must fail closed");
 }
 
+void testAllocatorRuntimeSiteAddsOomCfg() {
+  auto value = runtimeFixture("Allocator", "allocate", TypeId{"t_opaque_ptr"},
+                              {TypeId{"t_u64"}, TypeId{"t_u64"}});
+  auto input = buildPackageSemanticInput(
+      value.declarations, value.types, value.patterns, value.expressions,
+      value.statements, std::move(value.configuration));
+  for (const auto &diagnostic : input.diagnostics)
+    std::cerr << "allocator builder: " << diagnostic.nodeId << ": "
+              << diagnostic.message << '\n';
+  expect(input.accepted(), "typed Allocator.allocate should build input");
+  expect(input.runtimeFunctions.size() == 1,
+         "allocator call should resolve one runtime function binding");
+  const auto registry = runtime::createDefaultRuntimeSymbolRegistry();
+  const auto contract = registry.lookup(
+      {runtime::RuntimeSemanticOwner::Allocator,
+       runtime::RuntimeSemanticOperation::Allocate},
+      runtime::RuntimeProfile::Hosted);
+  expect(contract.accepted() && contract.contract &&
+             input.runtimeFunctions.front().abi == contract.contract->abi,
+         "runtime binding must snapshot the registry ABI exactly");
+
+  const auto result = input.run();
+  if (result && !result->accepted())
+    printFailure(*result);
+  expect(result && result->accepted(),
+         "Allocator.allocate should pass the complete semantic driver");
+  expect(result->runtimeCallLowering->calls.size() == 2 &&
+             result->runtimeCallLowering->calls.front().semanticId ==
+                 runtime::RuntimeSemanticId{
+                     runtime::RuntimeSemanticOwner::Allocator,
+                     runtime::RuntimeSemanticOperation::Allocate} &&
+             result->runtimeCallLowering->calls.back().semanticId ==
+                 runtime::RuntimeSemanticId{
+                     runtime::RuntimeSemanticOwner::Oom,
+                     runtime::RuntimeSemanticOperation::Abort},
+         "allocator site should lower at its real block and append OOM");
+}
+
+void testVectorThreadAndTaskRuntimeSites() {
+  struct Case {
+    std::string owner;
+    std::string operation;
+    TypeId result;
+    runtime::RuntimeSemanticOwner semanticOwner;
+    runtime::RuntimeSemanticOperation semanticOperation;
+  };
+  const std::vector<Case> cases{
+      {"Vector", "drop", TypeId{"t_unit"},
+       runtime::RuntimeSemanticOwner::Vector,
+       runtime::RuntimeSemanticOperation::Drop},
+      {"Thread", "join", TypeId{"t_i32"},
+       runtime::RuntimeSemanticOwner::Thread,
+       runtime::RuntimeSemanticOperation::Join},
+      {"Task", "cancel", TypeId{"t_i32"},
+       runtime::RuntimeSemanticOwner::Task,
+       runtime::RuntimeSemanticOperation::Cancel},
+  };
+  for (const auto &item : cases) {
+    auto value = runtimeFixture(item.owner, item.operation, item.result,
+                                {TypeId{"t_owner_ptr"}},
+                                TypeId{"t_owner_ptr"});
+    auto input = buildPackageSemanticInput(
+        value.declarations, value.types, value.patterns, value.expressions,
+        value.statements, std::move(value.configuration));
+    expect(input.accepted(), "core runtime family should build typed input");
+    const auto result = input.run();
+    if (result && !result->accepted())
+      printFailure(*result);
+    expect(result && result->accepted() && result->runtimeCallLowering &&
+               result->runtimeCallLowering->calls.size() == 1,
+           "core runtime family should produce one real runtime site");
+    const auto &call = result->runtimeCallLowering->calls.front();
+    expect(call.semanticId == runtime::RuntimeSemanticId{item.semanticOwner,
+                                                         item.semanticOperation},
+           "runtime site should retain its typed semantic identity");
+    const auto function = std::find_if(
+        result->semanticPipeline->module.mir.functions.begin(),
+        result->semanticPipeline->module.mir.functions.end(),
+        [&](const auto &candidate) { return candidate.hirFunction == call.caller; });
+    expect(function != result->semanticPipeline->module.mir.functions.end() &&
+               std::any_of(function->blocks.begin(), function->blocks.end(),
+                           [&](const auto &block) {
+                             return block.id == call.block &&
+                                    std::holds_alternative<MirCallTerminator>(
+                                        block.terminator.payload);
+                           }),
+           "runtime site must name a real control-lowered call block");
+  }
+}
+
+void testRuntimeProfileAndResolutionFailClosed() {
+  auto profile = runtimeFixture("Vector", "drop", TypeId{"t_unit"},
+                                {TypeId{"t_owner_ptr"}},
+                                TypeId{"t_owner_ptr"});
+  auto profileInput = buildPackageSemanticInput(
+      profile.declarations, profile.types, profile.patterns,
+      profile.expressions, profile.statements, std::move(profile.configuration));
+  profileInput.driverOptions.runtimeCallLowering.profile =
+      runtime::RuntimeProfile::Freestanding;
+  const auto profileResult = profileInput.run();
+  expect(profileResult &&
+             profileResult->failedStage ==
+                 SemanticDriverStage::RuntimeCallLowering &&
+             profileResult->runtimeCallLowering &&
+             !profileResult->runtimeCallLowering->accepted(),
+         "runtime profile rejection must stop at runtime lowering");
+
+  auto unknown = runtimeFixture("Vector", "mystery", TypeId{"t_unit"},
+                                {TypeId{"t_owner_ptr"}},
+                                TypeId{"t_owner_ptr"});
+  auto unknownInput = buildPackageSemanticInput(
+      unknown.declarations, unknown.types, unknown.patterns,
+      unknown.expressions, unknown.statements, std::move(unknown.configuration));
+  expect(!unknownInput.accepted() &&
+             std::any_of(unknownInput.diagnostics.begin(),
+                         unknownInput.diagnostics.end(), [](const auto &item) {
+                           return item.code ==
+                                  PackageSemanticDiagnosticCode::
+                                      RuntimeCallResolution;
+                         }),
+         "unknown core runtime operation must fail closed stably");
+
+  auto ordinary = fixture();
+  for (auto &declaration : ordinary.declarations.nodes)
+    if (declaration.id.value == "d_bump")
+      declaration.name = "drop";
+  for (auto &node : ordinary.expressions.nodes)
+    if (node.id.value == "e_callee")
+      node.name = AstName{"drop"};
+  auto ordinaryInput = buildPackageSemanticInput(
+      ordinary.declarations, ordinary.types, ordinary.patterns,
+      ordinary.expressions, ordinary.statements,
+      std::move(ordinary.configuration));
+  expect(ordinaryInput.accepted() && ordinaryInput.runtimeFunctions.empty(),
+         "ordinary user function with runtime-like operation name is not runtime");
+  const auto ordinaryResult = ordinaryInput.run();
+  expect(ordinaryResult && ordinaryResult->accepted() &&
+             ordinaryResult->runtimeCallLowering->calls.empty(),
+         "ordinary user call must reach LLVM without runtime rewriting");
+}
+
 } // namespace
 
 int main() {
@@ -612,6 +916,9 @@ int main() {
     testIncompleteForAndMatchContractsFailClosed();
     testMissingStructuredRoleFailsClosed();
     testDanglingFunctionBodyFailsClosed();
+    testAllocatorRuntimeSiteAddsOomCfg();
+    testVectorThreadAndTaskRuntimeSites();
+    testRuntimeProfileAndResolutionFailClosed();
   } catch (const std::exception &error) {
     std::cerr << "package_semantic_input_test: FAIL: " << error.what() << '\n';
     return 1;

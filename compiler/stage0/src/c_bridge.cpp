@@ -1,10 +1,13 @@
 #include "c_bridge.h"
 
 #include <algorithm>
+#include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 namespace zeno::stage0::cbridge {
 namespace {
@@ -22,6 +25,24 @@ bool isIdentifier(std::string_view value) {
   if (value.empty() || !isIdentifierStart(value.front()))
     return false;
   return std::all_of(value.begin() + 1, value.end(), isIdentifierContinue);
+}
+
+std::string llvmName(std::string_view name) {
+  if (isIdentifier(name))
+    return "@" + std::string(name);
+  std::ostringstream out;
+  out << "@\"";
+  for (const unsigned char value : name) {
+    if (value == '\\' || value == '"' || value < 0x20U || value >= 0x7fU) {
+      out << '\\' << std::uppercase << std::hex << std::setw(2)
+          << std::setfill('0') << static_cast<unsigned>(value)
+          << std::nouppercase << std::dec << std::setfill(' ');
+    } else {
+      out << static_cast<char>(value);
+    }
+  }
+  out << '"';
+  return out.str();
 }
 
 std::string scalarName(CBridgeScalar scalar) {
@@ -335,10 +356,10 @@ CBridgeThunkResult generateCBridgeThunk(const CBridgeSignature &signature,
                   signature.exportedSymbol,
                   "CB0001: exported C symbol must be an identifier");
   }
-  if (!isIdentifier(signature.implementationSymbol)) {
+  if (signature.implementationSymbol.empty()) {
     addDiagnostic(result, CBridgeDiagnosticCode::InvalidImplementationSymbol,
                   signature.implementationSymbol,
-                  "CB0002: implementation symbol must be an identifier");
+                  "CB0002: implementation symbol must not be empty");
   }
   if (!signature.exportedSymbol.empty() &&
       signature.exportedSymbol == signature.implementationSymbol) {
@@ -423,20 +444,24 @@ CBridgeThunkResult generateCBridgeThunk(const CBridgeSignature &signature,
 
   std::ostringstream ir;
   ir << "; Zeno structured C bridge thunk, LLVM 21 compatible\n";
-  ir << "declare " << internalReturn << " @" << signature.implementationSymbol
-     << "(" << join(internalParameterTypes) << ")\n\n";
+  if (options.emitImplementationDeclaration) {
+    ir << "declare " << internalReturn << " "
+       << llvmName(signature.implementationSymbol) << "("
+       << join(internalParameterTypes) << ")\n\n";
+  }
   ir << "define " << externalReturn << " @" << signature.exportedSymbol << "("
      << join(externalParameters) << ") {\n";
   ir << "entry:\n";
   for (const auto &instruction : setupInstructions)
     ir << instruction << "\n";
   if (signature.result.kind == CBridgeTypeKind::Unit) {
-    ir << "  call void @" << signature.implementationSymbol << "("
+    ir << "  call void " << llvmName(signature.implementationSymbol) << "("
        << join(internalArguments) << ")\n";
     ir << "  ret void\n";
   } else {
-    ir << "  %call = call " << internalReturn << " @"
-       << signature.implementationSymbol << "(" << join(internalArguments)
+    ir << "  %call = call " << internalReturn << " "
+       << llvmName(signature.implementationSymbol) << "("
+       << join(internalArguments)
        << ")\n";
     if (tagged)
       emitTaggedReturn(ir, signature.result, options);
@@ -445,6 +470,452 @@ CBridgeThunkResult generateCBridgeThunk(const CBridgeSignature &signature,
   }
   ir << "}\n";
   result.llvmIr = ir.str();
+  return result;
+}
+
+namespace {
+
+using semantic::HirAbi;
+using semantic::HirArrayType;
+using semantic::HirDeclaration;
+using semantic::HirEnumDeclaration;
+using semantic::HirFunction;
+using semantic::HirFunctionDeclaration;
+using semantic::HirGenericArgument;
+using semantic::HirInferredType;
+using semantic::HirNamedType;
+using semantic::HirPrimitiveKind;
+using semantic::HirPrimitiveType;
+using semantic::HirReferenceType;
+using semantic::HirSliceType;
+using semantic::HirStructDeclaration;
+using semantic::HirType;
+using semantic::HirTypeGenericArgument;
+using semantic::HirTypeId;
+using semantic::HirTypeAliasDeclaration;
+using semantic::MirFunction;
+using semantic::SemanticIrModule;
+
+std::string leafName(std::string_view name) {
+  const std::size_t separator = name.rfind("::");
+  std::string result(separator == std::string_view::npos
+                         ? name
+                         : name.substr(separator + 2));
+  if (const std::size_t mono = result.find("$mono$");
+      mono != std::string::npos) {
+    result.resize(mono);
+  }
+  return result;
+}
+
+const HirDeclaration *declarationFor(const SemanticIrModule &module,
+                                     const HirFunction &function) {
+  const auto found = std::find_if(
+      module.hir.declarations.begin(), module.hir.declarations.end(),
+      [&](const HirDeclaration &declaration) {
+        const auto *payload =
+            std::get_if<HirFunctionDeclaration>(&declaration.payload);
+        return payload != nullptr && payload->function == function.id;
+      });
+  return found == module.hir.declarations.end() ? nullptr : &*found;
+}
+
+const HirDeclaration *findDeclaration(const SemanticIrModule &module,
+                                      semantic::HirDeclarationId id) {
+  const auto found = std::find_if(
+      module.hir.declarations.begin(), module.hir.declarations.end(),
+      [id](const HirDeclaration &declaration) { return declaration.id == id; });
+  return found == module.hir.declarations.end() ? nullptr : &*found;
+}
+
+const HirType *findType(const SemanticIrModule &module, HirTypeId id) {
+  const auto found = std::find_if(
+      module.hir.types.begin(), module.hir.types.end(),
+      [id](const HirType &type) { return type.id == id; });
+  return found == module.hir.types.end() ? nullptr : &*found;
+}
+
+const MirFunction *implementationFor(const SemanticIrModule &module,
+                                     const HirFunction &function) {
+  const auto found = std::find_if(
+      module.mir.functions.begin(), module.mir.functions.end(),
+      [&](const MirFunction &implementation) {
+        return implementation.hirFunction == function.id;
+      });
+  return found == module.mir.functions.end() ? nullptr : &*found;
+}
+
+std::vector<HirTypeId>
+typeArguments(const std::vector<HirGenericArgument> &arguments) {
+  std::vector<HirTypeId> result;
+  result.reserve(arguments.size());
+  for (const auto &argument : arguments) {
+    const auto *type = std::get_if<HirTypeGenericArgument>(&argument);
+    if (type == nullptr)
+      return {};
+    result.push_back(type->type);
+  }
+  return result;
+}
+
+class SemanticTypeLowerer {
+public:
+  explicit SemanticTypeLowerer(const SemanticIrModule &module)
+      : module_(module) {}
+
+  std::optional<CBridgeType> lower(HirTypeId id) {
+    if (!active_.insert(id.value).second)
+      return std::nullopt;
+    const HirType *type = findType(module_, id);
+    const auto result = type == nullptr ? std::optional<CBridgeType>{}
+                                        : lower(*type);
+    active_.erase(id.value);
+    return result;
+  }
+
+private:
+  std::optional<CBridgeType> lower(const HirType &type) {
+    if (const auto *primitive =
+            std::get_if<HirPrimitiveType>(&type.payload)) {
+      switch (primitive->kind) {
+      case HirPrimitiveKind::Unit:
+        return CBridgeType::unit();
+      case HirPrimitiveKind::Bool:
+        return CBridgeType::scalarType(CBridgeScalar::Bool);
+      case HirPrimitiveKind::I8:
+        return CBridgeType::scalarType(CBridgeScalar::I8);
+      case HirPrimitiveKind::I16:
+        return CBridgeType::scalarType(CBridgeScalar::I16);
+      case HirPrimitiveKind::I32:
+        return CBridgeType::scalarType(CBridgeScalar::I32);
+      case HirPrimitiveKind::I64:
+        return CBridgeType::scalarType(CBridgeScalar::I64);
+      case HirPrimitiveKind::U8:
+        return CBridgeType::scalarType(CBridgeScalar::U8);
+      case HirPrimitiveKind::U16:
+        return CBridgeType::scalarType(CBridgeScalar::U16);
+      case HirPrimitiveKind::U32:
+        return CBridgeType::scalarType(CBridgeScalar::U32);
+      case HirPrimitiveKind::U64:
+        return CBridgeType::scalarType(CBridgeScalar::U64);
+      case HirPrimitiveKind::F32:
+        return CBridgeType::scalarType(CBridgeScalar::F32);
+      case HirPrimitiveKind::F64:
+        return CBridgeType::scalarType(CBridgeScalar::F64);
+      case HirPrimitiveKind::Char:
+      case HirPrimitiveKind::I128:
+      case HirPrimitiveKind::U128:
+      case HirPrimitiveKind::String:
+      case HirPrimitiveKind::Never:
+        return std::nullopt;
+      }
+    }
+    if (const auto *slice = std::get_if<HirSliceType>(&type.payload)) {
+      auto element = lower(slice->element);
+      if (!element)
+        return std::nullopt;
+      return CBridgeType::arraySlice(std::move(*element));
+    }
+    if (const auto *reference =
+            std::get_if<HirReferenceType>(&type.payload)) {
+      const HirType *referent = findType(module_, reference->referent);
+      const auto *slice = referent == nullptr
+                              ? nullptr
+                              : std::get_if<HirSliceType>(&referent->payload);
+      if (slice == nullptr)
+        return CBridgeType::scalarType(CBridgeScalar::RawPointer);
+      auto element = lower(slice->element);
+      if (!element)
+        return std::nullopt;
+      const bool mutableAccess =
+          reference->access == semantic::AccessMode::BorrowMutable ||
+          reference->access == semantic::AccessMode::ReadWrite ||
+          reference->access == semantic::AccessMode::Write;
+      return CBridgeType::arraySlice(std::move(*element), mutableAccess);
+    }
+    if (const auto *named = std::get_if<HirNamedType>(&type.payload))
+      return lowerNamed(*named);
+    if (const auto *inferred = std::get_if<HirInferredType>(&type.payload)) {
+      static_cast<void>(inferred);
+      return std::nullopt;
+    }
+    if (std::holds_alternative<HirArrayType>(type.payload))
+      return std::nullopt;
+    return std::nullopt;
+  }
+
+  std::optional<CBridgeType> lowerNamed(const HirNamedType &named) {
+    const HirDeclaration *declaration =
+        findDeclaration(module_, named.declaration);
+    if (declaration == nullptr)
+      return std::nullopt;
+    const std::string name = leafName(declaration->name);
+    const auto arguments = typeArguments(named.arguments);
+    if (!named.arguments.empty() && arguments.size() != named.arguments.size())
+      return std::nullopt;
+
+    if (name == "ISize" && arguments.empty())
+      return CBridgeType::scalarType(CBridgeScalar::ISize);
+    if (name == "USize" && arguments.empty())
+      return CBridgeType::scalarType(CBridgeScalar::USize);
+    if (name == "CChar" && arguments.empty())
+      return CBridgeType::scalarType(CBridgeScalar::CChar);
+    if (name == "RawPointer")
+      return arguments.size() <= 1
+                 ? std::optional(CBridgeType::scalarType(
+                       CBridgeScalar::RawPointer))
+                 : std::nullopt;
+    if (name == "StringSlice" && arguments.empty())
+      return CBridgeType::stringSlice();
+    if (name == "ArraySlice" && arguments.size() == 1) {
+      auto element = lower(arguments.front());
+      return element ? std::optional(
+                           CBridgeType::arraySlice(std::move(*element)))
+                     : std::nullopt;
+    }
+    if (name == "Option" && arguments.size() == 1) {
+      auto payload = lower(arguments.front());
+      return payload
+                 ? std::optional(CBridgeType::option(std::move(*payload)))
+                 : std::nullopt;
+    }
+    if (name == "Result" && arguments.size() == 2) {
+      auto ok = lower(arguments[0]);
+      auto error = lower(arguments[1]);
+      return ok && error
+                 ? std::optional(CBridgeType::result(std::move(*ok),
+                                                     std::move(*error)))
+                 : std::nullopt;
+    }
+    if (!arguments.empty())
+      return std::nullopt;
+
+    if (const auto *alias =
+            std::get_if<HirTypeAliasDeclaration>(&declaration->payload)) {
+      if (!alias->genericParameters.empty())
+        return std::nullopt;
+      return lower(alias->target);
+    }
+    if (name == "Option")
+      return lowerMonomorphicOption(*declaration);
+    if (name == "Result")
+      return lowerMonomorphicResult(*declaration);
+    if (name == "ArraySlice")
+      return lowerMonomorphicSlice(*declaration);
+    return std::nullopt;
+  }
+
+  std::optional<CBridgeType>
+  lowerMonomorphicOption(const HirDeclaration &declaration) {
+    const auto *enumeration =
+        std::get_if<HirEnumDeclaration>(&declaration.payload);
+    if (enumeration == nullptr || !enumeration->genericParameters.empty() ||
+        enumeration->variants.size() != 2)
+      return std::nullopt;
+    const auto some = std::find_if(
+        enumeration->variants.begin(), enumeration->variants.end(),
+        [](const auto &variant) { return leafName(variant.name) == "Some"; });
+    const auto none = std::find_if(
+        enumeration->variants.begin(), enumeration->variants.end(),
+        [](const auto &variant) { return leafName(variant.name) == "None"; });
+    if (some == enumeration->variants.end() ||
+        none == enumeration->variants.end() || some->fields.size() != 1 ||
+        !none->fields.empty())
+      return std::nullopt;
+    auto payload = lower(some->fields.front().type);
+    return payload ? std::optional(CBridgeType::option(std::move(*payload)))
+                   : std::nullopt;
+  }
+
+  std::optional<CBridgeType>
+  lowerMonomorphicResult(const HirDeclaration &declaration) {
+    const auto *enumeration =
+        std::get_if<HirEnumDeclaration>(&declaration.payload);
+    if (enumeration == nullptr || !enumeration->genericParameters.empty() ||
+        enumeration->variants.size() != 2)
+      return std::nullopt;
+    const auto ok = std::find_if(
+        enumeration->variants.begin(), enumeration->variants.end(),
+        [](const auto &variant) { return leafName(variant.name) == "Ok"; });
+    const auto error = std::find_if(
+        enumeration->variants.begin(), enumeration->variants.end(),
+        [](const auto &variant) { return leafName(variant.name) == "Err"; });
+    if (ok == enumeration->variants.end() ||
+        error == enumeration->variants.end() || ok->fields.size() != 1 ||
+        error->fields.size() != 1)
+      return std::nullopt;
+    auto okType = lower(ok->fields.front().type);
+    auto errorType = lower(error->fields.front().type);
+    return okType && errorType
+               ? std::optional(CBridgeType::result(std::move(*okType),
+                                                   std::move(*errorType)))
+               : std::nullopt;
+  }
+
+  std::optional<CBridgeType>
+  lowerMonomorphicSlice(const HirDeclaration &declaration) {
+    const auto *structure =
+        std::get_if<HirStructDeclaration>(&declaration.payload);
+    if (structure == nullptr || !structure->genericParameters.empty())
+      return std::nullopt;
+    const auto data = std::find_if(
+        structure->fields.begin(), structure->fields.end(), [](const auto &field) {
+          const std::string name = leafName(field.name);
+          return name == "data" || name == "ptr";
+        });
+    if (data == structure->fields.end())
+      return std::nullopt;
+    const HirType *pointer = findType(module_, data->type);
+    const auto *named = pointer == nullptr
+                            ? nullptr
+                            : std::get_if<HirNamedType>(&pointer->payload);
+    if (named == nullptr)
+      return std::nullopt;
+    const HirDeclaration *pointerDeclaration =
+        findDeclaration(module_, named->declaration);
+    const auto arguments = typeArguments(named->arguments);
+    if (pointerDeclaration == nullptr ||
+        leafName(pointerDeclaration->name) != "RawPointer" ||
+        arguments.size() != 1)
+      return std::nullopt;
+    auto element = lower(arguments.front());
+    return element
+               ? std::optional(CBridgeType::arraySlice(std::move(*element)))
+               : std::nullopt;
+  }
+
+  const SemanticIrModule &module_;
+  std::unordered_set<std::uint32_t> active_;
+};
+
+bool identityBridgeType(const CBridgeType &type) {
+  return type.kind == CBridgeTypeKind::Unit ||
+         type.kind == CBridgeTypeKind::Scalar;
+}
+
+void appendModuleDiagnostic(CBridgeModuleResult &result,
+                            CBridgeDiagnosticCode code, std::string subject,
+                            std::string message) {
+  result.diagnostics.push_back(
+      {code, std::move(subject), std::move(message)});
+}
+
+} // namespace
+
+CBridgeModuleResult generateCBridgeThunks(const semantic::SemanticIrModule &module,
+                                           const CBridgeOptions &options) {
+  CBridgeModuleResult result;
+  SemanticTypeLowerer types(module);
+  std::vector<const semantic::HirFunction *> functions;
+  for (const auto &function : module.hir.functions) {
+    if (function.abi == semantic::HirAbi::C && !function.isExtern)
+      functions.push_back(&function);
+  }
+  std::sort(functions.begin(), functions.end(), [](const auto *left,
+                                                    const auto *right) {
+    return left->id.value < right->id.value;
+  });
+
+  std::unordered_set<std::string> exports;
+  std::vector<std::string> thunks;
+  for (const auto *function : functions) {
+    const std::string subject = function->name;
+    if (declarationFor(module, *function) == nullptr) {
+      appendModuleDiagnostic(
+          result, CBridgeDiagnosticCode::MissingSemanticDeclaration, subject,
+          "CB0010: C ABI function has no semantic declaration");
+      continue;
+    }
+    if (function->body == std::nullopt ||
+        implementationFor(module, *function) == nullptr) {
+      appendModuleDiagnostic(
+          result, CBridgeDiagnosticCode::MissingSemanticImplementation,
+          subject, "CB0011: C ABI export has no MIR implementation");
+      continue;
+    }
+    if (!function->genericParameters.empty()) {
+      appendModuleDiagnostic(
+          result, CBridgeDiagnosticCode::GenericSemanticFunction, subject,
+          "CB0012: generic C ABI function reached bridge lowering before "
+          "monomorphization");
+      continue;
+    }
+
+    CBridgeSignature signature;
+    signature.implementationSymbol = function->name;
+    signature.exportedSymbol = leafName(function->name);
+    bool supported = true;
+    for (std::size_t index = 0; index < function->parameters.size(); ++index) {
+      auto type = types.lower(function->parameters[index].type);
+      if (!type) {
+        appendModuleDiagnostic(
+            result, CBridgeDiagnosticCode::UnsupportedSemanticType,
+            subject + ":arg" + std::to_string(index),
+            "CB0013: C ABI parameter has no stable structured bridge "
+            "lowering");
+        supported = false;
+        continue;
+      }
+      if (type->kind == CBridgeTypeKind::ArraySlice) {
+        const auto access = function->parameters[index].access;
+        type->mutableAccess = access == semantic::AccessMode::BorrowMutable ||
+                              access == semantic::AccessMode::ReadWrite ||
+                              access == semantic::AccessMode::Write;
+      }
+      signature.parameters.push_back(
+          {"arg" + std::to_string(index), std::move(*type)});
+    }
+    auto returnType = types.lower(function->returnType);
+    if (!returnType) {
+      appendModuleDiagnostic(
+          result, CBridgeDiagnosticCode::UnsupportedSemanticType,
+          subject + ":return",
+          "CB0014: C ABI return type has no stable structured bridge "
+          "lowering");
+      supported = false;
+    } else {
+      signature.result = std::move(*returnType);
+    }
+    if (!supported)
+      continue;
+    if (!exports.insert(signature.exportedSymbol).second) {
+      appendModuleDiagnostic(
+          result, CBridgeDiagnosticCode::DuplicateSemanticExport,
+          signature.exportedSymbol,
+          "CB0015: multiple C ABI functions resolve to the same export");
+      continue;
+    }
+
+    const bool identity =
+        std::all_of(signature.parameters.begin(), signature.parameters.end(),
+                    [](const CBridgeParameter &parameter) {
+                      return identityBridgeType(parameter.type);
+                    }) &&
+        identityBridgeType(signature.result);
+    if (signature.implementationSymbol == signature.exportedSymbol &&
+        identity) {
+      continue;
+    }
+
+    CBridgeOptions mergeOptions = options;
+    mergeOptions.emitImplementationDeclaration = false;
+    auto thunk = generateCBridgeThunk(signature, mergeOptions);
+    if (!thunk.accepted()) {
+      result.diagnostics.insert(result.diagnostics.end(),
+                                thunk.diagnostics.begin(),
+                                thunk.diagnostics.end());
+      continue;
+    }
+    thunks.push_back(std::move(thunk.llvmIr));
+  }
+
+  if (!result.diagnostics.empty())
+    return result;
+  std::ostringstream ir;
+  for (const auto &thunk : thunks)
+    ir << '\n' << thunk;
+  result.llvmIr = ir.str();
+  result.thunkCount = thunks.size();
   return result;
 }
 

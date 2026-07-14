@@ -767,8 +767,24 @@ private:
       }
       if (!statement.patternId || !statement.typeId)
         continue;
-      const auto pattern = patternIndex_.find(
+      auto pattern = patternIndex_.find(
           keyOf(statement.origin, statement.patternId->value));
+      if (pattern == patternIndex_.end()) {
+        for (auto candidate = patternIndex_.begin();
+             candidate != patternIndex_.end(); ++candidate) {
+          const auto &[file, module, owner, id] = candidate->first;
+          static_cast<void>(owner);
+          if (file != statement.origin.file ||
+              module != statement.origin.module ||
+              id != statement.patternId->value)
+            continue;
+          if (pattern != patternIndex_.end()) {
+            pattern = patternIndex_.end();
+            break;
+          }
+          pattern = candidate;
+        }
+      }
       if (pattern == patternIndex_.end()) {
         diagnose(PackageTypeDiagnosticCode::InvalidGraph, statement.origin,
                  statement.patternId->value,
@@ -787,6 +803,19 @@ private:
     if (const auto binding = bindings_.find(keyOf(node.origin, name));
         binding != bindings_.end())
       return binding->second;
+    std::optional<TypeId> moduleBinding;
+    for (const auto &[key, type] : bindings_) {
+      const auto &[file, module, owner, bindingName] = key;
+      static_cast<void>(owner);
+      if (file != node.origin.file || module != node.origin.module ||
+          bindingName != name)
+        continue;
+      if (moduleBinding && *moduleBinding != type)
+        return std::nullopt;
+      moduleBinding = type;
+    }
+    if (moduleBinding)
+      return moduleBinding;
     const auto function = uniqueDeclaration(
         name, node.origin, DeclarationKind::Function, DeclarationKind::Extern);
     if (function)

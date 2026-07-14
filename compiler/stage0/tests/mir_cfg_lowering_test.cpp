@@ -306,6 +306,7 @@ void testMultiBlockIfMatchCallCleanupAndVerification() {
 
   bool sawCleanupBlock = false;
   bool sawCleanupEdge = false;
+  bool sawCallDestination = false;
   bool sawAssignment = false;
   bool sawUserLocal = false;
   for (const auto &local : mir.locals)
@@ -318,6 +319,7 @@ void testMultiBlockIfMatchCallCleanupAndVerification() {
                           statement.payload);
     if (const auto *call =
             std::get_if<MirCallTerminator>(&block.terminator.payload)) {
+      sawCallDestination = call->destination.has_value();
       sawCleanupEdge = call->cleanup &&
                        call->cleanup->kind == MirEdgeKind::Cleanup &&
                        mir.find(call->cleanup->target)->isCleanup;
@@ -325,6 +327,8 @@ void testMultiBlockIfMatchCallCleanupAndVerification() {
   }
   expect(sawCleanupBlock && sawCleanupEdge,
          "call cleanup edge should target a typed cleanup block");
+  expect(sawCallDestination,
+         "a non-Unit call should retain its MIR destination");
   expect(sawAssignment && sawUserLocal,
          "let/assignment lowering should create and write user storage");
 

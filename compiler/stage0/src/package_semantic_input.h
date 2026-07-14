@@ -21,6 +21,7 @@ enum class PackageSemanticDiagnosticCode : std::uint8_t {
   InvalidControlContract,
   TypeMaterialization,
   LoweringContract,
+  RuntimeCallResolution,
 };
 
 struct PackageSemanticDiagnostic {
@@ -38,6 +39,14 @@ struct PackageFunctionBodyBinding {
   StatementBodyId body;
 
   auto operator<=>(const PackageFunctionBodyBinding &) const = default;
+};
+
+struct PackageRuntimeFunctionBinding {
+  HirFunctionId function;
+  runtime::RuntimeSemanticId semanticId;
+  runtime::RuntimeFunctionAbi abi;
+
+  auto operator<=>(const PackageRuntimeFunctionBinding &) const = default;
 };
 
 struct PackageSemanticConfiguration {
@@ -61,6 +70,7 @@ struct PackageSemanticInput {
   HirDeclPackageContext package;
   HirExpressionResolvers expressionResolvers;
   SemanticDriverOptions driverOptions;
+  std::vector<PackageRuntimeFunctionBinding> runtimeFunctions;
   std::vector<PackageSemanticDiagnostic> diagnostics;
 
   [[nodiscard]] bool accepted() const { return diagnostics.empty(); }

@@ -1,5 +1,6 @@
 #include "../src/semantic_driver.h"
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -140,6 +141,150 @@ SemanticPipelineOptions pipelineOptions(bool invalidOwnership) {
   return options;
 }
 
+HirTypeId runtimeAbiType(const runtime::RuntimeAbiType &abi) {
+  if (abi.pointerDepth > 0)
+    return HirTypeId{6};
+  switch (abi.type) {
+  case runtime::RuntimeCType::Void:
+    return HirTypeId{1};
+  case runtime::RuntimeCType::U8:
+    return HirTypeId{3};
+  case runtime::RuntimeCType::I32:
+    return HirTypeId{0};
+  case runtime::RuntimeCType::U32:
+    return HirTypeId{4};
+  case runtime::RuntimeCType::U64:
+  case runtime::RuntimeCType::USize:
+    return HirTypeId{5};
+  default:
+    throw TestFailure("runtime driver fixture does not support callback ABI");
+  }
+}
+
+MirOperand runtimeConstant(const runtime::RuntimeAbiType &abi) {
+  HirConstValue value;
+  if (abi.pointerDepth > 0)
+    value = HirNullValue{};
+  else if (abi.type == runtime::RuntimeCType::I32)
+    value = std::int64_t{0};
+  else
+    value = std::uint64_t{0};
+  return MirConstantOperand{
+      HirLiteral{span(), runtimeAbiType(abi), std::move(value)}};
+}
+
+SemanticPipelineOptions
+runtimePipelineOptions(runtime::RuntimeSymbolContract contract) {
+  auto options = pipelineOptions(false);
+  const auto hirGate = options.hirGate;
+  options.hirGate = [hirGate](HirModule &hir,
+                              const SemanticPipelineMappings &mappings) {
+    const auto gate = hirGate(hir, mappings);
+    if (!gate.accepted)
+      return gate;
+    hir.types.push_back(
+        {HirTypeId{1}, span(), HirPrimitiveType{HirPrimitiveKind::Unit}});
+    hir.types.push_back(
+        {HirTypeId{2}, span(), HirPrimitiveType{HirPrimitiveKind::Bool}});
+    hir.types.push_back(
+        {HirTypeId{3}, span(), HirPrimitiveType{HirPrimitiveKind::U8}});
+    hir.types.push_back(
+        {HirTypeId{4}, span(), HirPrimitiveType{HirPrimitiveKind::U32}});
+    hir.types.push_back(
+        {HirTypeId{5}, span(), HirPrimitiveType{HirPrimitiveKind::U64}});
+    hir.types.push_back(
+        {HirTypeId{6}, span(),
+         HirReferenceType{HirTypeId{3}, AccessMode::BorrowShared}});
+    return gate;
+  };
+  options.controlLowerer = [contract = std::move(contract)](
+                               const SemanticControlLoweringRequest &request) {
+    SemanticControlLoweringResult result;
+    const auto functionId = request.mappings.functions.at("d_main");
+    MirFunction function;
+    function.hirFunction = functionId;
+    function.span = span();
+    function.name = "main";
+    function.entry = MirBasicBlockId{0};
+    function.locals.push_back({MirLocalId{0}, span(), "return", HirTypeId{0},
+                               MirLocalKind::Return, OwnershipKind::Copy, true,
+                               std::nullopt});
+
+    MirCallTerminator call;
+    call.callee = MirFunctionOperand{functionId, {}};
+    for (const auto &parameter : contract.abi.parameters)
+      call.arguments.push_back(runtimeConstant(parameter));
+    if (contract.abi.result.type != runtime::RuntimeCType::Void ||
+        contract.abi.result.pointerDepth != 0) {
+      const auto resultType = runtimeAbiType(contract.abi.result);
+      function.locals.push_back({MirLocalId{1}, span(), "runtime.result",
+                                 resultType, MirLocalKind::Temporary,
+                                 OwnershipKind::Copy, true, std::nullopt});
+      call.destination = MirPlace{span(), MirLocalId{1}, {}, AccessMode::Write};
+    }
+    call.next = {MirBasicBlockId{1}, MirEdgeKind::Normal};
+    function.blocks = {
+        {MirBasicBlockId{0}, span(), false, {}, {span(), std::move(call)}},
+        {MirBasicBlockId{1},
+         span(),
+         false,
+         {{span(),
+           MirAssignStatement{
+               MirPlace{span(), MirLocalId{0}, {}, AccessMode::Write},
+               MirUseRvalue{MirConstantOperand{HirLiteral{
+                   span(), HirTypeId{0}, HirConstValue{std::int64_t{0}}}}}}}},
+         {span(), MirReturnTerminator{}}},
+    };
+    result.mir.span = request.hir.span;
+    result.mir.path = request.hir.path;
+    result.mir.functions.push_back(std::move(function));
+    result.loweredStatements.push_back(StatementId{"s_value"});
+    return result;
+  };
+  return options;
+}
+
+runtime::RuntimeSymbolContract
+runtimeContract(runtime::RuntimeSemanticOwner owner,
+                runtime::RuntimeSemanticOperation operation) {
+  const auto registry = runtime::createDefaultRuntimeSymbolRegistry();
+  const auto lookup =
+      registry.lookup({owner, operation}, runtime::RuntimeProfile::Hosted);
+  if (!lookup.accepted())
+    throw TestFailure("runtime contract is missing from the default registry");
+  return *lookup.contract;
+}
+
+SemanticDriverResult runRuntimeCall(
+    const runtime::RuntimeSymbolContract &contract,
+    RuntimeCallLoweringOptions loweringOptions = {},
+    std::optional<runtime::RuntimeFunctionAbi> markerAbi = std::nullopt) {
+  const auto value = fixture();
+  SemanticDriverOptions options;
+  options.semanticPipeline = runtimePipelineOptions(contract);
+  options.runtimeCallLowering = loweringOptions;
+  RuntimeCallSite site{HirFunctionId{0}, MirBasicBlockId{0},
+                       contract.semanticId, markerAbi.value_or(contract.abi)};
+  return runSemanticDriver({value.declarations,
+                            value.types,
+                            value.patterns,
+                            value.expressions,
+                            value.statements,
+                            value.sources,
+                            value.package,
+                            expressionResolvers(false),
+                            std::move(options),
+                            {std::move(site)}});
+}
+
+bool hasRuntimeNeed(const SemanticDriverResult &result,
+                    runtime::RuntimeNeed need) {
+  return result.runtimeCallLowering &&
+         std::find(result.runtimeCallLowering->runtimeNeeds.begin(),
+                   result.runtimeCallLowering->runtimeNeeds.end(),
+                   need) != result.runtimeCallLowering->runtimeNeeds.end();
+}
+
 SemanticDriverResult run(bool invalidLiteral = false,
                          bool invalidOwnership = false) {
   const auto value = fixture();
@@ -148,6 +293,22 @@ SemanticDriverResult run(bool invalidLiteral = false,
   return runSemanticDriver({value.declarations, value.types, value.patterns,
                             value.expressions, value.statements, value.sources,
                             value.package, expressionResolvers(invalidLiteral),
+                            std::move(options)});
+}
+
+SemanticDriverResult runCtfe(HirFunctionId function) {
+  auto value = fixture();
+  value.package.declarations["d_main"].abi = HirAbi::Zeno;
+  SemanticDriverOptions options;
+  options.semanticPipeline = pipelineOptions(false);
+  PackageCtfeValueRequest request;
+  request.id = "answer";
+  request.span = span();
+  request.function = function;
+  options.packageCtfePlan.values.push_back(std::move(request));
+  return runSemanticDriver({value.declarations, value.types, value.patterns,
+                            value.expressions, value.statements, value.sources,
+                            value.package, expressionResolvers(false),
                             std::move(options)});
 }
 
@@ -469,6 +630,37 @@ void testMinimalI32ProgramReachesLlvm() {
   expect(result.accepted(), "minimal typed I32 graph should reach LLVM");
   expect(result.llvmLowering->ir.find("define ") != std::string::npos,
          "driver should expose a real LLVM function definition");
+  expect(result.packageCtfe && result.packageCtfe->accepted(),
+         "verified monomorphized modules must pass the CTFE gate");
+}
+
+void testPackageCtfeRunsAfterMonomorphizationBeforeLlvm() {
+  const auto result = runCtfe(HirFunctionId{0});
+  if (!result.accepted()) {
+    if (result.failedStage)
+      std::cerr << "CTFE failed stage: "
+                << static_cast<int>(*result.failedStage) << '\n';
+    if (result.packageCtfe)
+      for (const auto &diagnostic : result.packageCtfe->diagnostics)
+        std::cerr << "CTFE: " << diagnostic.message << '\n';
+  }
+  expect(result.accepted() && result.packageCtfe &&
+             result.packageCtfe->materialized.size() == 1,
+         "structured package CTFE request should reach LLVM");
+  const auto *value = std::get_if<CtfeValue>(
+      &result.packageCtfe->materialized.front().payload);
+  expect(value != nullptr &&
+             std::get<std::int64_t>(value->payload) == std::int64_t{42},
+         "CTFE must evaluate the monomorphized MIR result");
+
+  const auto rejected = runCtfe(HirFunctionId{99});
+  expect(rejected.failedStage == SemanticDriverStage::Ctfe &&
+             rejected.packageCtfe && !rejected.packageCtfe->accepted() &&
+             rejected.packageCtfe->diagnostics.front().code ==
+                 PackageCtfeDiagnosticCode::MissingFunction,
+         "missing CTFE function should fail at the dedicated gate");
+  expect(!rejected.llvmLowering,
+         "rejected CTFE must not expose an LLVM result");
 }
 
 void testTypeFailureDoesNotEnterLlvm() {
@@ -477,8 +669,9 @@ void testTypeFailureDoesNotEnterLlvm() {
          "invalid I32 literal payload should fail type checking");
   expect(result.typeCheck && !result.typeCheck->accepted(),
          "type diagnostics should remain structured");
-  expect(!result.semanticPipeline && !result.ownership &&
-             !result.monomorphization && !result.llvmLowering,
+  expect(!result.semanticPipeline && !result.runtimeCallLowering &&
+             !result.ownership && !result.monomorphization &&
+             !result.llvmLowering,
          "type failure must expose no later-stage results");
 }
 
@@ -492,6 +685,8 @@ void testOwnershipFailureDoesNotEnterLlvm() {
          "ownership failure must not enter LLVM lowering");
   expect(!result.monomorphization,
          "ownership failure must not enter monomorphization");
+  expect(result.runtimeCallLowering && result.runtimeCallLowering->accepted(),
+         "runtime lowering must run before ownership");
 }
 
 void testTransitiveEffectViolationStopsBeforeMirAndLlvm() {
@@ -518,8 +713,9 @@ void testTransitiveEffectViolationStopsBeforeMirAndLlvm() {
              result.diagnostics.front().code ==
                  SemanticDriverDiagnosticCode::EffectNoPanicViolation,
          "effect violation should map to a stable driver diagnostic");
-  expect(!mirRan && !result.semanticPipeline && !result.ownership &&
-             !result.monomorphization && !result.llvmLowering,
+  expect(!mirRan && !result.semanticPipeline && !result.runtimeCallLowering &&
+             !result.ownership && !result.monomorphization &&
+             !result.llvmLowering,
          "rejected effect gate must not construct MIR or enter LLVM");
 }
 
@@ -631,11 +827,127 @@ void testMultiFunctionParameterBinaryAndDirectCallReachLlvm() {
          "verified LLVM should preserve the direct call");
 }
 
+void testRuntimeFamiliesReachOwnershipMonoAndLlvm() {
+  struct Representative {
+    runtime::RuntimeSemanticOwner owner;
+    runtime::RuntimeSemanticOperation operation;
+    runtime::RuntimeNeed primaryNeed;
+    bool needsCollections;
+  };
+  const std::vector<Representative> representatives{
+      {runtime::RuntimeSemanticOwner::Vector,
+       runtime::RuntimeSemanticOperation::Drop, runtime::RuntimeNeed::Allocator,
+       true},
+      {runtime::RuntimeSemanticOwner::Thread,
+       runtime::RuntimeSemanticOperation::Join, runtime::RuntimeNeed::Thread,
+       false},
+      {runtime::RuntimeSemanticOwner::Task,
+       runtime::RuntimeSemanticOperation::Cancel, runtime::RuntimeNeed::Task,
+       false},
+  };
+
+  for (const auto &representative : representatives) {
+    const auto contract =
+        runtimeContract(representative.owner, representative.operation);
+    RuntimeCallLoweringOptions options;
+    options.lowerDefaultAllocatorFailure = false;
+    const auto result = runRuntimeCall(contract, options);
+    expect(result.accepted(),
+           "representative runtime family call should reach LLVM");
+    expect(result.runtimeCallLowering &&
+               result.runtimeCallLowering->calls.size() == 1 &&
+               result.runtimeCallLowering->calls.front().symbol ==
+                   contract.symbol,
+           "driver should expose the structured runtime rewrite");
+    expect(hasRuntimeNeed(result, representative.primaryNeed) &&
+               (!representative.needsCollections ||
+                hasRuntimeNeed(result, runtime::RuntimeNeed::Collections)),
+           "driver should preserve registry runtime needs");
+
+    const auto &module = result.monomorphization->module;
+    const auto &facts = module.mir.functions.front().facts.effects;
+    expect(facts.contains(Effect::ForeignCall),
+           "monomorphization must consume runtime-propagated effects");
+    const auto externFunction = std::find_if(
+        module.hir.functions.begin(), module.hir.functions.end(),
+        [&](const HirFunction &function) {
+          return function.isExtern && function.name == contract.symbol;
+        });
+    expect(externFunction != module.hir.functions.end(),
+           "monomorphization must consume the rewritten HIR extern");
+    expect(result.llvmLowering->ir.find(contract.symbol) != std::string::npos,
+           "LLVM must consume the rewritten runtime call target");
+  }
+}
+
+void testAllocatorOomCfgFlowsThroughRealDriverChain() {
+  const auto contract =
+      runtimeContract(runtime::RuntimeSemanticOwner::Allocator,
+                      runtime::RuntimeSemanticOperation::Allocate);
+  const auto result = runRuntimeCall(contract);
+
+  expect(result.accepted(),
+         "allocator runtime call with default OOM handling should reach LLVM");
+  expect(result.runtimeCallLowering->calls.size() == 2 &&
+             result.runtimeCallLowering->calls.back().semanticId ==
+                 runtime::RuntimeSemanticId{
+                     runtime::RuntimeSemanticOwner::Oom,
+                     runtime::RuntimeSemanticOperation::Abort},
+         "driver lowering should append the no-return OOM call");
+  expect(hasRuntimeNeed(result, runtime::RuntimeNeed::Allocator) &&
+             hasRuntimeNeed(result, runtime::RuntimeNeed::Oom),
+         "allocator and OOM runtime needs should survive the driver");
+  expect(result.ownership && result.ownership->accepted(),
+         "ownership must accept the rewritten allocator failure CFG");
+
+  const auto &function = result.monomorphization->module.mir.functions.front();
+  expect(function.blocks.size() == 5 &&
+             function.facts.effects.contains(Effect::Allocates) &&
+             function.facts.effects.contains(Effect::MayPanic),
+         "mono must receive allocator null-check/OOM CFG and effects");
+  expect(result.llvmLowering->ir.find("icmp eq ptr") != std::string::npos &&
+             result.llvmLowering->ir.find("zeno_stage0_allocator_allocate") !=
+                 std::string::npos &&
+             result.llvmLowering->ir.find("zeno_stage0_oom_abort") !=
+                 std::string::npos,
+         "LLVM must contain the allocator call, null check, and OOM call");
+}
+
+void testRuntimeAbiAndProfileErrorsStopLaterStages() {
+  const auto contract =
+      runtimeContract(runtime::RuntimeSemanticOwner::Panic,
+                      runtime::RuntimeSemanticOperation::Abort);
+  auto staleAbi = contract.abi;
+  staleAbi.parameters.clear();
+  const auto abi = runRuntimeCall(contract, {}, std::move(staleAbi));
+  expect(abi.failedStage == SemanticDriverStage::RuntimeCallLowering &&
+             abi.runtimeCallLowering && !abi.runtimeCallLowering->accepted() &&
+             abi.runtimeCallLowering->diagnostics.front().code ==
+                 RuntimeCallLoweringDiagnosticCode::AbiMismatch,
+         "stale ABI marker should fail at the driver runtime gate");
+  expect(!abi.ownership && !abi.monomorphization && !abi.llvmLowering,
+         "ABI rejection must expose no later-stage results");
+
+  RuntimeCallLoweringOptions freestanding;
+  freestanding.profile = runtime::RuntimeProfile::Freestanding;
+  const auto profile = runRuntimeCall(contract, freestanding);
+  expect(profile.failedStage == SemanticDriverStage::RuntimeCallLowering &&
+             profile.runtimeCallLowering &&
+             !profile.runtimeCallLowering->accepted() &&
+             profile.runtimeCallLowering->diagnostics.front().code ==
+                 RuntimeCallLoweringDiagnosticCode::RegistryRejected,
+         "profile-unavailable runtime call should fail at the driver gate");
+  expect(!profile.ownership && !profile.monomorphization &&
+             !profile.llvmLowering,
+         "profile rejection must expose no later-stage results");
+}
+
 } // namespace
 
 int main() {
   try {
     testMinimalI32ProgramReachesLlvm();
+    testPackageCtfeRunsAfterMonomorphizationBeforeLlvm();
     testTypeFailureDoesNotEnterLlvm();
     testOwnershipFailureDoesNotEnterLlvm();
     testTransitiveEffectViolationStopsBeforeMirAndLlvm();
@@ -643,6 +955,9 @@ int main() {
     testUnknownAndPureExternalsUseConservativePolicy();
     testInferredReturnTypeIsMaterializedBeforeMir();
     testMultiFunctionParameterBinaryAndDirectCallReachLlvm();
+    testRuntimeFamiliesReachOwnershipMonoAndLlvm();
+    testAllocatorOomCfgFlowsThroughRealDriverChain();
+    testRuntimeAbiAndProfileErrorsStopLaterStages();
   } catch (const std::exception &error) {
     std::cerr << "semantic_driver_test: FAIL: " << error.what() << '\n';
     return 1;

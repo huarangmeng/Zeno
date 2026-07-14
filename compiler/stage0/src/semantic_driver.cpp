@@ -191,10 +191,12 @@ monomorphizeModule(const SemanticIrModule &module,
 
 bool SemanticDriverResult::accepted() const {
   return !failedStage && diagnostics.empty() && typeCheck &&
-         typeCheck->accepted() &&
-         (!effectCheck || effectCheck->accepted()) && semanticPipeline &&
-         semanticPipeline->accepted() && ownership && ownership->accepted() &&
-         monomorphization && monomorphization->accepted() && llvmLowering &&
+         typeCheck->accepted() && (!effectCheck || effectCheck->accepted()) &&
+         semanticPipeline && semanticPipeline->accepted() &&
+         runtimeCallLowering && runtimeCallLowering->accepted() && ownership &&
+         ownership->accepted() && monomorphization &&
+         monomorphization->accepted() && packageCtfe &&
+         packageCtfe->accepted() && llvmLowering &&
          llvmLowering->accepted();
 }
 
@@ -259,16 +261,34 @@ SemanticDriverResult runSemanticDriver(const SemanticDriverRequest &request) {
   }
 
   result.semanticPipeline = std::move(pipeline);
-  result.ownership = checkMirOwnership(result.semanticPipeline->module);
+  const auto runtimeRegistry = runtime::createDefaultRuntimeSymbolRegistry();
+  result.runtimeCallLowering =
+      lowerRuntimeCalls(result.semanticPipeline->module, request.runtimeCalls,
+                        runtimeRegistry, request.options.runtimeCallLowering);
+  if (!result.runtimeCallLowering->accepted()) {
+    result.failedStage = SemanticDriverStage::RuntimeCallLowering;
+    return result;
+  }
+
+  const auto &loweredModule = *result.runtimeCallLowering->module;
+  result.ownership = checkMirOwnership(loweredModule);
   if (!result.ownership->accepted()) {
     result.failedStage = SemanticDriverStage::Ownership;
     return result;
   }
 
-  result.monomorphization = monomorphizeModule(
-      result.semanticPipeline->module, request.options, result.diagnostics);
+  result.monomorphization =
+      monomorphizeModule(loweredModule, request.options, result.diagnostics);
   if (!result.monomorphization->accepted() || !result.diagnostics.empty()) {
     result.failedStage = SemanticDriverStage::Monomorphization;
+    return result;
+  }
+
+  result.packageCtfe = materializePackageCtfe(
+      result.monomorphization->module, request.options.packageCtfePlan,
+      request.options.packageCtfe);
+  if (!result.packageCtfe->accepted()) {
+    result.failedStage = SemanticDriverStage::Ctfe;
     return result;
   }
 

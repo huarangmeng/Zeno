@@ -66,12 +66,139 @@ struct BuilderState {
   std::unordered_map<std::string, std::string> bodyOwners;
   std::unordered_map<std::string, std::vector<ExpressionRelation>> exprEdges;
   std::unordered_map<std::string, HirTypeId> expressionTypes;
+  std::unordered_map<std::string, HirFunctionId> runtimeCallTargets;
   std::unordered_map<std::uint32_t, std::uint32_t> patternLocals;
   std::unordered_map<std::string, std::string> sourceText;
   std::optional<HirTypeId> unitType;
   std::optional<HirTypeId> boolType;
   std::optional<HirTypeId> neverType;
 };
+
+using RuntimeOwner = runtime::RuntimeSemanticOwner;
+using RuntimeOperation = runtime::RuntimeSemanticOperation;
+
+std::optional<RuntimeOwner> runtimeOwner(std::string_view name) {
+  static constexpr std::pair<std::string_view, RuntimeOwner> owners[] = {
+      {"Allocator", RuntimeOwner::Allocator},
+      {"Vector", RuntimeOwner::Vector},
+      {"String", RuntimeOwner::String},
+      {"Map", RuntimeOwner::Map},
+      {"Set", RuntimeOwner::Set},
+      {"Box", RuntimeOwner::Box},
+      {"Thread", RuntimeOwner::Thread},
+      {"Mutex", RuntimeOwner::Mutex},
+      {"Atomic", RuntimeOwner::AtomicU64},
+      {"AtomicU64", RuntimeOwner::AtomicU64},
+      {"Task", RuntimeOwner::Task},
+  };
+  const auto found = std::find_if(std::begin(owners), std::end(owners),
+                                  [&](const auto &item) {
+                                    return item.first == name;
+                                  });
+  return found == std::end(owners) ? std::optional<RuntimeOwner>{}
+                                   : std::optional{found->second};
+}
+
+std::optional<RuntimeOperation> runtimeOperation(RuntimeOwner owner,
+                                                 std::string_view name) {
+  using Entry = std::tuple<RuntimeOwner, std::string_view, RuntimeOperation>;
+  static constexpr Entry operations[] = {
+      {RuntimeOwner::Allocator, "allocate", RuntimeOperation::Allocate},
+      {RuntimeOwner::Allocator, "deallocate", RuntimeOperation::Deallocate},
+      {RuntimeOwner::Allocator, "reallocate", RuntimeOperation::Reallocate},
+      {RuntimeOwner::Allocator, "defaultAllocator",
+       RuntimeOperation::DefaultAllocator},
+      {RuntimeOwner::Vector, "init", RuntimeOperation::Init},
+      {RuntimeOwner::Vector, "initDefault", RuntimeOperation::InitDefault},
+      {RuntimeOwner::Vector, "reserve", RuntimeOperation::Reserve},
+      {RuntimeOwner::Vector, "tryReserve", RuntimeOperation::TryReserve},
+      {RuntimeOwner::Vector, "push", RuntimeOperation::Push},
+      {RuntimeOwner::Vector, "cloneBytes", RuntimeOperation::CloneBytes},
+      {RuntimeOwner::Vector, "drop", RuntimeOperation::Drop},
+      {RuntimeOwner::String, "init", RuntimeOperation::Init},
+      {RuntimeOwner::String, "initDefault", RuntimeOperation::InitDefault},
+      {RuntimeOwner::String, "reserve", RuntimeOperation::Reserve},
+      {RuntimeOwner::String, "tryReserve", RuntimeOperation::TryReserve},
+      {RuntimeOwner::String, "push", RuntimeOperation::Push},
+      {RuntimeOwner::String, "cloneBytes", RuntimeOperation::CloneBytes},
+      {RuntimeOwner::String, "drop", RuntimeOperation::Drop},
+      {RuntimeOwner::Map, "init", RuntimeOperation::Init},
+      {RuntimeOwner::Map, "initDefault", RuntimeOperation::InitDefault},
+      {RuntimeOwner::Map, "reserve", RuntimeOperation::Reserve},
+      {RuntimeOwner::Map, "tryReserve", RuntimeOperation::TryReserve},
+      {RuntimeOwner::Map, "drop", RuntimeOperation::Drop},
+      {RuntimeOwner::Map, "lookup", RuntimeOperation::Lookup},
+      {RuntimeOwner::Map, "insert", RuntimeOperation::Insert},
+      {RuntimeOwner::Map, "remove", RuntimeOperation::Remove},
+      {RuntimeOwner::Map, "cloneBytes", RuntimeOperation::CloneBytes},
+      {RuntimeOwner::Set, "init", RuntimeOperation::Init},
+      {RuntimeOwner::Set, "initDefault", RuntimeOperation::InitDefault},
+      {RuntimeOwner::Set, "reserve", RuntimeOperation::Reserve},
+      {RuntimeOwner::Set, "tryReserve", RuntimeOperation::TryReserve},
+      {RuntimeOwner::Set, "drop", RuntimeOperation::Drop},
+      {RuntimeOwner::Set, "lookup", RuntimeOperation::Lookup},
+      {RuntimeOwner::Set, "insert", RuntimeOperation::Insert},
+      {RuntimeOwner::Set, "remove", RuntimeOperation::Remove},
+      {RuntimeOwner::Set, "cloneBytes", RuntimeOperation::CloneBytes},
+      {RuntimeOwner::Box, "initCopy", RuntimeOperation::InitCopy},
+      {RuntimeOwner::Box, "initCopyDefault", RuntimeOperation::InitCopyDefault},
+      {RuntimeOwner::Box, "cloneBytes", RuntimeOperation::CloneBytes},
+      {RuntimeOwner::Box, "drop", RuntimeOperation::Drop},
+      {RuntimeOwner::Thread, "spawn", RuntimeOperation::Spawn},
+      {RuntimeOwner::Thread, "join", RuntimeOperation::Join},
+      {RuntimeOwner::Thread, "detach", RuntimeOperation::Detach},
+      {RuntimeOwner::Mutex, "create", RuntimeOperation::Create},
+      {RuntimeOwner::Mutex, "destroy", RuntimeOperation::Destroy},
+      {RuntimeOwner::Mutex, "lock", RuntimeOperation::Lock},
+      {RuntimeOwner::Mutex, "tryLock", RuntimeOperation::TryLock},
+      {RuntimeOwner::Mutex, "unlock", RuntimeOperation::Unlock},
+      {RuntimeOwner::AtomicU64, "init", RuntimeOperation::AtomicInit},
+      {RuntimeOwner::AtomicU64, "load", RuntimeOperation::AtomicLoad},
+      {RuntimeOwner::AtomicU64, "store", RuntimeOperation::AtomicStore},
+      {RuntimeOwner::AtomicU64, "exchange", RuntimeOperation::AtomicExchange},
+      {RuntimeOwner::AtomicU64, "compareExchange",
+       RuntimeOperation::AtomicCompareExchange},
+      {RuntimeOwner::AtomicU64, "fetchAdd", RuntimeOperation::AtomicFetchAdd},
+      {RuntimeOwner::AtomicU64, "fetchSub", RuntimeOperation::AtomicFetchSub},
+      {RuntimeOwner::Task, "spawn", RuntimeOperation::Spawn},
+      {RuntimeOwner::Task, "join", RuntimeOperation::Join},
+      {RuntimeOwner::Task, "joinTimeout", RuntimeOperation::JoinTimeout},
+      {RuntimeOwner::Task, "cancel", RuntimeOperation::Cancel},
+      {RuntimeOwner::Task, "detach", RuntimeOperation::Detach},
+      {RuntimeOwner::Task, "cancelRequested",
+       RuntimeOperation::CancelRequested},
+      {RuntimeOwner::Task, "cancellationPoint",
+       RuntimeOperation::CancellationPoint},
+  };
+  const auto found = std::find_if(
+      std::begin(operations), std::end(operations), [&](const auto &item) {
+        return std::get<0>(item) == owner && std::get<1>(item) == name;
+      });
+  return found == std::end(operations)
+             ? std::optional<RuntimeOperation>{}
+             : std::optional{std::get<2>(*found)};
+}
+
+bool callableDeclaration(DeclarationKind kind) {
+  return kind == DeclarationKind::Function || kind == DeclarationKind::Extern ||
+         kind == DeclarationKind::InterfaceMethod ||
+         kind == DeclarationKind::ImplMethod || kind == DeclarationKind::Destroy;
+}
+
+std::optional<std::string_view> pathLast(const AstPath &path) {
+  return path.segments.empty()
+             ? std::optional<std::string_view>{}
+             : std::optional<std::string_view>{path.segments.back().value};
+}
+
+std::optional<RuntimeOwner> ownerFromPath(const AstPath &path,
+                                         std::string_view operation) {
+  if (path.segments.empty())
+    return std::nullopt;
+  if (path.segments.back().value == operation && path.segments.size() >= 2)
+    return runtimeOwner(path.segments[path.segments.size() - 2].value);
+  return runtimeOwner(path.segments.back().value);
+}
 
 SourceSpan spanFor(const AstOrigin &origin,
                    const std::unordered_map<std::string, std::string> &sources,
@@ -125,6 +252,8 @@ std::optional<std::string> normalizedRole(const ExpressionEdge &edge) {
     return simple("value");
   case AstChildRoleKind::Callee:
     return simple("callee");
+  case AstChildRoleKind::Receiver:
+    return simple("receiver");
   case AstChildRoleKind::Argument:
     if (!edge.childRole.index || edge.childRole.name)
       return std::nullopt;
@@ -132,6 +261,42 @@ std::optional<std::string> normalizedRole(const ExpressionEdge &edge) {
   default:
     return std::nullopt;
   }
+}
+
+std::optional<RuntimeOwner>
+ownerFromType(const TypeGraph &types, const TypeId &id,
+              std::set<std::string> &active) {
+  if (!active.insert(id.value).second)
+    return std::nullopt;
+  const auto node = std::find_if(types.nodes.begin(), types.nodes.end(),
+                                 [&](const auto &item) { return item.id == id; });
+  if (node == types.nodes.end())
+    return std::nullopt;
+  if (node->path) {
+    if (const auto name = pathLast(*node->path))
+      if (const auto owner = runtimeOwner(*name))
+        return owner;
+  }
+  if (const auto owner = runtimeOwner(node->name))
+    return owner;
+  if (node->resolvedType)
+    if (const auto owner = ownerFromType(types, *node->resolvedType, active))
+      return owner;
+  for (const auto &edge : types.edges) {
+    if (edge.parent != id ||
+        (edge.childRole.kind != AstChildRoleKind::Referent &&
+         edge.role != "referent"))
+      continue;
+    if (const auto owner = ownerFromType(types, edge.child, active))
+      return owner;
+  }
+  return std::nullopt;
+}
+
+std::optional<RuntimeOwner> ownerFromType(const TypeGraph &types,
+                                          const TypeId &id) {
+  std::set<std::string> active;
+  return ownerFromType(types, id, active);
 }
 
 std::optional<HirBinaryOperator> binaryOperator(ExpressionOperator operation) {
@@ -527,14 +692,56 @@ bool materializeControlFunction(
   return diagnostics.empty();
 }
 
+std::vector<RuntimeCallSite> runtimeCallSites(
+    const SemanticIrModule &module,
+    const std::vector<PackageRuntimeFunctionBinding> &bindings) {
+  std::vector<RuntimeCallSite> sites;
+  for (const auto &function : module.mir.functions) {
+    for (const auto &block : function.blocks) {
+      const auto *call =
+          std::get_if<MirCallTerminator>(&block.terminator.payload);
+      const auto *callee = call == nullptr
+                               ? nullptr
+                               : std::get_if<MirFunctionOperand>(&call->callee);
+      if (callee == nullptr)
+        continue;
+      const auto binding = std::find_if(
+          bindings.begin(), bindings.end(), [&](const auto &candidate) {
+            return candidate.function == callee->function;
+          });
+      if (binding == bindings.end())
+        continue;
+      sites.push_back({function.hirFunction, block.id,
+                       binding->semanticId, binding->abi});
+    }
+  }
+  std::sort(sites.begin(), sites.end(), [](const auto &left, const auto &right) {
+    return std::tie(left.caller, left.block, left.semanticId) <
+           std::tie(right.caller, right.block, right.semanticId);
+  });
+  return sites;
+}
+
 } // namespace
 
 std::optional<SemanticDriverResult> PackageSemanticInput::run() const {
   if (!accepted())
     return std::nullopt;
-  return runSemanticDriver({declarations, types, patterns, expressions,
-                            statements, sources, package, expressionResolvers,
-                            driverOptions});
+  auto discovery = runSemanticDriver(
+      {declarations, types, patterns, expressions, statements, sources,
+       package, expressionResolvers, driverOptions, {}});
+  if (runtimeFunctions.empty() || !discovery.semanticPipeline ||
+      !discovery.semanticPipeline->accepted())
+    return discovery;
+
+  auto sites = runtimeCallSites(discovery.semanticPipeline->module,
+                                runtimeFunctions);
+  if (sites.empty())
+    return discovery;
+  SemanticDriverRequest runtimeRequest{
+      declarations, types, patterns, expressions, statements, sources,
+      package, expressionResolvers, driverOptions, std::move(sites)};
+  return runSemanticDriver(runtimeRequest);
 }
 
 PackageSemanticInput
@@ -554,6 +761,9 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
   result.package.packageName = std::move(configuration.packageName);
   result.package.modulePath = std::move(configuration.modulePath);
   result.package.sources = std::move(configuration.sources);
+  for (const auto &declaration : result.declarations.nodes)
+    if (declaration.kind == DeclarationKind::Extern)
+      result.package.declarations[declaration.id.value].isExtern = true;
 
   for (const auto &diagnostic : materialized.diagnostics) {
     diagnose(result, PackageSemanticDiagnosticCode::TypeMaterialization,
@@ -1013,17 +1223,190 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
   }
   state->declarations = declarationLowering.declarationIds;
   state->functions = declarationLowering.functionIds;
-  for (const auto &[id, function] : state->functionsByDeclaration) {
-    const auto mapped = state->functions.find(id);
-    if (mapped == state->functions.end())
+  for (const auto &declaration : result.declarations.nodes) {
+    if (!callableDeclaration(declaration.kind) ||
+        !state->functions.contains(declaration.id.value))
       continue;
-    if (!state->functionByName.emplace(function.name, id).second)
+    if (!state->functionByName
+             .emplace(declaration.name, declaration.id.value)
+             .second)
       result.diagnostics.push_back(
           {PackageSemanticDiagnosticCode::DuplicateBinding,
-           id,
+           declaration.id.value,
            {},
            "function name is ambiguous in the package semantic input"});
   }
+
+  const auto declarationOwner = [&](const DeclarationNode &declaration)
+      -> std::optional<RuntimeOwner> {
+    for (const auto &edge : result.declarations.edges) {
+      if (edge.child != declaration.id)
+        continue;
+      const auto parent = declarationNodes.find(edge.parent.value);
+      if (parent == declarationNodes.end())
+        continue;
+      if (const auto owner = runtimeOwner(parent->second->name))
+        return owner;
+      if (parent->second->declaredType)
+        if (const auto owner =
+                ownerFromType(result.types, *parent->second->declaredType))
+          return owner;
+    }
+    for (const auto &edge : result.declarations.edges) {
+      if (edge.parent != declaration.id)
+        continue;
+      const auto parameter = declarationNodes.find(edge.child.value);
+      if (parameter == declarationNodes.end() ||
+          parameter->second->kind != DeclarationKind::ReceiverParameter ||
+          !parameter->second->declaredType)
+        continue;
+      if (const auto owner =
+              ownerFromType(result.types, *parameter->second->declaredType))
+        return owner;
+    }
+    return std::nullopt;
+  };
+
+  const auto resolveRuntimeDeclaration = [&](RuntimeOwner owner,
+                                             std::string_view operation)
+      -> std::optional<DeclarationId> {
+    std::vector<const DeclarationNode *> candidates;
+    const auto ownerName = runtime::semanticIdSpelling(
+        {owner, runtimeOperation(owner, operation).value()});
+    for (const auto &declaration : result.declarations.nodes) {
+      if (!callableDeclaration(declaration.kind) ||
+          !state->functions.contains(declaration.id.value))
+        continue;
+      const bool nameMatches =
+          declaration.name == operation || declaration.name == ownerName ||
+          declaration.name ==
+              ownerName.substr(0, ownerName.find('.')) + "::" +
+                  std::string(operation);
+      if (nameMatches)
+        candidates.push_back(&declaration);
+    }
+    std::vector<const DeclarationNode *> ownerMatches;
+    for (const auto *candidate : candidates)
+      if (declarationOwner(*candidate) == owner)
+        ownerMatches.push_back(candidate);
+    if (ownerMatches.size() == 1)
+      return ownerMatches.front()->id;
+    if (ownerMatches.empty() && candidates.size() == 1)
+      return candidates.front()->id;
+    return std::nullopt;
+  };
+
+  const auto registry = runtime::createDefaultRuntimeSymbolRegistry();
+  std::map<HirFunctionId, runtime::RuntimeSemanticId> runtimeIds;
+  for (const auto &node : result.expressions.nodes) {
+    if (node.kind != ExpressionKind::Call &&
+        node.kind != ExpressionKind::MethodCall &&
+        node.kind != ExpressionKind::TypeStaticCall)
+      continue;
+
+    const ExpressionNode *callee = nullptr;
+    const ExpressionNode *receiver = nullptr;
+    if (node.kind == ExpressionKind::Call) {
+      const auto *relation =
+          oneEdge(*state, node.id.value, AstChildRoleKind::Callee);
+      const auto found = relation == nullptr
+                             ? state->expressionNodes.end()
+                             : state->expressionNodes.find(
+                                   relation->child.value);
+      if (found != state->expressionNodes.end())
+        callee = &found->second;
+    } else if (node.kind == ExpressionKind::MethodCall) {
+      const auto *relation =
+          oneEdge(*state, node.id.value, AstChildRoleKind::Receiver);
+      const auto found = relation == nullptr
+                             ? state->expressionNodes.end()
+                             : state->expressionNodes.find(
+                                   relation->child.value);
+      if (found != state->expressionNodes.end())
+        receiver = &found->second;
+    }
+
+    std::optional<std::string_view> operation;
+    if (node.name && !node.name->empty())
+      operation = node.name->value;
+    if (!operation && node.path)
+      operation = pathLast(*node.path);
+    if (!operation && callee && callee->name && !callee->name->empty())
+      operation = callee->name->value;
+    if (callee && callee->path) {
+      const auto last = pathLast(*callee->path);
+      if (last && !runtimeOwner(*last))
+        operation = last;
+    }
+
+    std::vector<RuntimeOwner> ownerSignals;
+    const auto appendOwner = [&](std::optional<RuntimeOwner> owner) {
+      if (owner)
+        ownerSignals.push_back(*owner);
+    };
+    if (operation && node.path)
+      appendOwner(ownerFromPath(*node.path, *operation));
+    if (operation && callee && callee->path)
+      appendOwner(ownerFromPath(*callee->path, *operation));
+    if (receiver && receiver->type)
+      appendOwner(ownerFromType(result.types, *receiver->type));
+    std::sort(ownerSignals.begin(), ownerSignals.end());
+    ownerSignals.erase(std::unique(ownerSignals.begin(), ownerSignals.end()),
+                       ownerSignals.end());
+    if (ownerSignals.empty())
+      continue;
+    if (ownerSignals.size() != 1 || !operation) {
+      diagnose(result, PackageSemanticDiagnosticCode::RuntimeCallResolution,
+               node.id.value, node.origin,
+               "runtime call owner or operation is ambiguous");
+      continue;
+    }
+    const auto semanticOperation =
+        runtimeOperation(ownerSignals.front(), *operation);
+    if (!semanticOperation) {
+      diagnose(result, PackageSemanticDiagnosticCode::RuntimeCallResolution,
+               node.id.value, node.origin,
+               "runtime call operation is unknown for its resolved owner");
+      continue;
+    }
+    const runtime::RuntimeSemanticId semanticId{ownerSignals.front(),
+                                                 *semanticOperation};
+    const auto declaration =
+        resolveRuntimeDeclaration(ownerSignals.front(), *operation);
+    if (!declaration) {
+      diagnose(result, PackageSemanticDiagnosticCode::RuntimeCallResolution,
+               node.id.value, node.origin,
+               "runtime call declaration is missing or ambiguous");
+      continue;
+    }
+    const auto function = state->functions.find(declaration->value);
+    const auto contract = registry.lookup(semanticId, runtime::RuntimeProfile::Hosted);
+    if (function == state->functions.end() || !contract.accepted() ||
+        contract.contract == nullptr) {
+      diagnose(result, PackageSemanticDiagnosticCode::RuntimeCallResolution,
+               node.id.value, node.origin,
+               "runtime call has no resolved HIR function or ABI contract");
+      continue;
+    }
+    const auto prior = runtimeIds.find(function->second);
+    if (prior != runtimeIds.end() && prior->second != semanticId) {
+      diagnose(result, PackageSemanticDiagnosticCode::RuntimeCallResolution,
+               node.id.value, node.origin,
+               "runtime declaration resolves to conflicting semantic IDs");
+      continue;
+    }
+    runtimeIds.insert_or_assign(function->second, semanticId);
+    state->runtimeCallTargets.insert_or_assign(node.id.value,
+                                               function->second);
+    if (prior == runtimeIds.end())
+      result.runtimeFunctions.push_back(
+          {function->second, semanticId, contract.contract->abi});
+  }
+  std::sort(result.runtimeFunctions.begin(), result.runtimeFunctions.end(),
+            [](const auto &left, const auto &right) {
+              return std::tie(left.function, left.semanticId) <
+                     std::tie(right.function, right.semanticId);
+            });
 
   for (const auto &node : result.expressions.nodes) {
     const auto type =
@@ -1074,6 +1457,21 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
         diagnose(result, PackageSemanticDiagnosticCode::MissingPayload,
                  node.id.value, node.origin,
                  "direct call requires one callee childRole edge");
+      break;
+    case ExpressionKind::MethodCall:
+      if (!oneEdge(*state, node.id.value, AstChildRoleKind::Receiver) ||
+          !state->runtimeCallTargets.contains(node.id.value))
+        diagnose(result, PackageSemanticDiagnosticCode::MissingPayload,
+                 node.id.value, node.origin,
+                 "runtime method call requires a receiver and resolved "
+                 "runtime declaration");
+      break;
+    case ExpressionKind::TypeStaticCall:
+      if (!state->runtimeCallTargets.contains(node.id.value))
+        diagnose(result, PackageSemanticDiagnosticCode::MissingPayload,
+                 node.id.value, node.origin,
+                 "runtime type-static call requires a resolved runtime "
+                 "declaration");
       break;
     default:
       diagnose(result, PackageSemanticDiagnosticCode::UnsupportedNode,
@@ -1219,6 +1617,10 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
   };
   result.expressionResolvers.call =
       [state](const ExpressionNode &node) -> std::optional<HirResolvedCall> {
+    const auto runtimeTarget = state->runtimeCallTargets.find(node.id.value);
+    if (runtimeTarget != state->runtimeCallTargets.end())
+      return HirResolvedCall{HirDirectCallTarget{runtimeTarget->second}, {},
+                             node.kind == ExpressionKind::MethodCall};
     const auto callee =
         oneEdge(*state, node.id.value, AstChildRoleKind::Callee);
     const auto expression =
@@ -1288,8 +1690,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
 
     std::unordered_map<std::uint32_t, HirTypeId> functionTypes;
     std::unordered_map<std::string, HirBodyId> bodies;
-    for (const auto &bound : functions) {
-      auto &function = hir.functions.at(bound.function.value);
+    for (const auto &function : hir.functions) {
       std::vector<HirTypeId> parameters;
       for (const auto &parameter : function.parameters)
         parameters.push_back(parameter.type);
@@ -1297,7 +1698,10 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
       hir.types.push_back(
           {type, function.span,
            HirFunctionType{std::move(parameters), function.returnType, false}});
-      functionTypes.emplace(bound.function.value, type);
+      functionTypes.emplace(function.id.value, type);
+    }
+    for (const auto &bound : functions) {
+      auto &function = hir.functions.at(bound.function.value);
       for (const auto &sourceBody : bound.input->bodies) {
         const auto node = state->statementBodyNodes.find(sourceBody);
         const SourceSpan bodySpan =
@@ -1567,11 +1971,17 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
     return std::nullopt;
   };
   result.driverOptions.semanticPipeline
-      .mirCallSite = [](const ExpressionNode &, HirExpressionId expression) {
-    return std::optional{MirCallSite{
-        MirBasicBlockId{1}, std::nullopt,
-        MirPlace{
-            {}, MirLocalId{expression.value + 1024}, {}, AccessMode::Write}}};
+      .mirCallSite = [state](const ExpressionNode &node,
+                             HirExpressionId expression) {
+    std::optional<MirPlace> destination;
+    const auto type = state->expressionTypes.find(node.id.value);
+    if (!state->unitType || type == state->expressionTypes.end() ||
+        type->second != *state->unitType) {
+      destination = MirPlace{
+          {}, MirLocalId{expression.value + 1024}, {}, AccessMode::Write};
+    }
+    return std::optional{MirCallSite{MirBasicBlockId{1}, std::nullopt,
+                                     std::move(destination)}};
   };
 
   result.driverOptions.semanticPipeline

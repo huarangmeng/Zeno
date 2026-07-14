@@ -4,6 +4,8 @@
 #include "llvm_lowering.h"
 #include "monomorphization.h"
 #include "ownership_check.h"
+#include "package_ctfe.h"
+#include "runtime_call_lowering.h"
 #include "semantic_pipeline.h"
 #include "type_check.h"
 
@@ -19,8 +21,10 @@ enum class SemanticDriverStage : std::uint8_t {
   TypeCheck,
   EffectCheck,
   SemanticPipeline,
+  RuntimeCallLowering,
   Ownership,
   Monomorphization,
+  Ctfe,
   LlvmLowering,
 };
 
@@ -58,6 +62,9 @@ struct SemanticDriverOptions {
   TypeCheckOptions typeCheck;
   SemanticPipelineOptions semanticPipeline;
   SemanticEffectOptions effects;
+  RuntimeCallLoweringOptions runtimeCallLowering;
+  PackageCtfePlan packageCtfePlan;
+  PackageCtfeOptions packageCtfe;
   std::vector<MonomorphizationRequest> monomorphizationRoots;
   std::function<MonomorphizationResult(const SemanticIrModule &,
                                        const MonomorphizationRequest &)>
@@ -83,6 +90,7 @@ struct SemanticDriverRequest {
   const HirDeclPackageContext &package;
   const HirExpressionResolvers &expressionResolvers;
   SemanticDriverOptions options;
+  std::vector<RuntimeCallSite> runtimeCalls;
 };
 
 struct SemanticDriverResult {
@@ -90,8 +98,10 @@ struct SemanticDriverResult {
   std::optional<TypeCheckResult> typeCheck;
   std::optional<EffectCheckResult> effectCheck;
   std::optional<SemanticPipelineResult> semanticPipeline;
+  std::optional<RuntimeCallLoweringResult> runtimeCallLowering;
   std::optional<OwnershipModuleCheckResult> ownership;
   std::optional<SemanticMonomorphizationResult> monomorphization;
+  std::optional<PackageCtfeResult> packageCtfe;
   std::optional<LlvmLoweringResult> llvmLowering;
   std::vector<SemanticDriverDiagnostic> diagnostics;
 

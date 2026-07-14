@@ -11,6 +11,8 @@ namespace {
 
 using ScopedId = std::tuple<std::string, std::string, std::string, std::string>;
 using CrossGraphId = std::tuple<std::string, std::string, std::string>;
+using ControlKey =
+    std::tuple<std::string, std::string, std::string, std::string, std::string>;
 
 ScopedId scopedId(const AstOrigin &origin, std::string_view id) {
   return {origin.file, origin.module, origin.owner, std::string(id)};
@@ -18,6 +20,17 @@ ScopedId scopedId(const AstOrigin &origin, std::string_view id) {
 
 CrossGraphId crossGraphId(const AstOrigin &origin, std::string_view id) {
   return {origin.file, origin.module, std::string(id)};
+}
+
+ControlKey controlKey(const AstOrigin &origin, const ControlId &id) {
+  return std::visit(
+      [&](const auto &value) {
+        using Id = std::decay_t<decltype(value)>;
+        return ControlKey{
+            std::is_same_v<Id, ExpressionId> ? "expression" : "statement",
+            origin.file, origin.module, origin.owner, value.value};
+      },
+      id);
 }
 
 bool hasPrefix(std::string_view value, std::string_view prefix) {
@@ -118,6 +131,26 @@ bool PatternGraphVerification::shapesAccepted() const {
   return malformedNodes == 0;
 }
 
+bool ControlGraphVerification::accepted() const {
+  return zeno::stage0::accepted(*this);
+}
+
+bool ControlGraphVerification::referencesAccepted() const {
+  return danglingControls == 0 && danglingExpressions == 0 &&
+         danglingPatterns == 0 && danglingBodies == 0 &&
+         danglingMatchParents == 0;
+}
+
+bool ControlGraphVerification::uniquenessAccepted() const {
+  return duplicateForControls == 0 && duplicateMatchControls == 0 &&
+         duplicateMatchArmIds == 0 && duplicateMatchArmIndexes == 0;
+}
+
+bool ControlGraphVerification::shapesAccepted() const {
+  return malformedRelations == 0 && missingForRelations == 0 &&
+         missingMatchRelations == 0 && missingMatchArmRelations == 0;
+}
+
 bool SourceGraphVerification::accepted() const {
   return zeno::stage0::accepted(*this);
 }
@@ -159,6 +192,11 @@ bool accepted(const PatternGraphVerification &verification) {
   return verification.topologyAccepted() && verification.shapesAccepted();
 }
 
+bool accepted(const ControlGraphVerification &verification) {
+  return verification.referencesAccepted() &&
+         verification.uniquenessAccepted() && verification.shapesAccepted();
+}
+
 bool accepted(const SourceGraphVerification &verification) {
   return verification.topologyAccepted() && verification.referencesAccepted();
 }
@@ -167,7 +205,7 @@ bool accepted(const TypedAstGraphVerification &verification) {
   return verification.declarations.accepted() &&
          verification.statements.accepted() &&
          verification.expressions.accepted() && verification.types.accepted() &&
-         verification.patterns.accepted() &&
+         verification.patterns.accepted() && verification.controls.accepted() &&
          verification.danglingDeclarationTypes == 0 &&
          verification.danglingDeclarationPatterns == 0 &&
          verification.danglingStatementTypes == 0 &&
@@ -786,6 +824,7 @@ std::string_view childRoleName(AstChildRoleKind role) {
   case AstChildRoleKind::Body: return "body";
   case AstChildRoleKind::Guard: return "guard";
   case AstChildRoleKind::Arm: return "arm";
+  case AstChildRoleKind::Pattern: return "pattern";
   case AstChildRoleKind::LowerBound: return "lower-bound";
   case AstChildRoleKind::UpperBound: return "upper-bound";
   case AstChildRoleKind::TypeArgument: return "type-argument";
@@ -974,6 +1013,45 @@ void appendPatternGraph(PatternGraph &destination, PatternGraph &&source) {
   destination.edges.insert(destination.edges.end(),
                            std::make_move_iterator(source.edges.begin()),
                            std::make_move_iterator(source.edges.end()));
+}
+
+void appendControlGraph(ControlGraph &graph, ForControlRelation relation) {
+  graph.forRelations.push_back(std::move(relation));
+}
+
+void appendControlGraph(ControlGraph &graph, MatchControlRelation relation) {
+  graph.matchRelations.push_back(std::move(relation));
+}
+
+void appendControlGraph(ControlGraph &graph, MatchArmRelation relation) {
+  graph.matchArms.push_back(std::move(relation));
+}
+
+void appendControlGraph(ControlGraph &destination, const ControlGraph &source) {
+  destination.forRelations.insert(destination.forRelations.end(),
+                                  source.forRelations.begin(),
+                                  source.forRelations.end());
+  destination.matchRelations.insert(destination.matchRelations.end(),
+                                    source.matchRelations.begin(),
+                                    source.matchRelations.end());
+  destination.matchArms.insert(destination.matchArms.end(),
+                               source.matchArms.begin(),
+                               source.matchArms.end());
+}
+
+void appendControlGraph(ControlGraph &destination, ControlGraph &&source) {
+  destination.forRelations.insert(
+      destination.forRelations.end(),
+      std::make_move_iterator(source.forRelations.begin()),
+      std::make_move_iterator(source.forRelations.end()));
+  destination.matchRelations.insert(
+      destination.matchRelations.end(),
+      std::make_move_iterator(source.matchRelations.begin()),
+      std::make_move_iterator(source.matchRelations.end()));
+  destination.matchArms.insert(
+      destination.matchArms.end(),
+      std::make_move_iterator(source.matchArms.begin()),
+      std::make_move_iterator(source.matchArms.end()));
 }
 
 void appendSourceGraph(SourceGraph &graph, SourceNode node) {
@@ -1391,6 +1469,192 @@ PatternGraphVerification verifyPatternGraph(const PatternGraph &graph) {
   return verification;
 }
 
+ControlGraphVerification
+verifyControlGraph(const ControlGraph &graph,
+                   const ExpressionGraph &expressions,
+                   const StatementGraph &statements,
+                   const PatternGraph &patterns) {
+  std::set<ScopedId> expressionKeys;
+  std::set<ScopedId> expressionBodyKeys;
+  std::set<ScopedId> statementKeys;
+  std::set<ScopedId> statementBodyKeys;
+  std::set<CrossGraphId> referencedExpressionKeys;
+  std::set<CrossGraphId> patternKeys;
+  for (const auto &node : expressions.nodes) {
+    expressionKeys.insert(scopedId(node.origin, node.id.value));
+    referencedExpressionKeys.insert(crossGraphId(node.origin, node.id.value));
+  }
+  for (const auto &node : expressions.bodyNodes)
+    expressionBodyKeys.insert(scopedId(node.origin, node.id.value));
+  for (const auto &node : statements.nodes)
+    statementKeys.insert(scopedId(node.origin, node.id.value));
+  for (const auto &node : statements.bodyNodes)
+    statementBodyKeys.insert(scopedId(node.origin, node.id.value));
+  for (const auto &node : patterns.nodes)
+    patternKeys.insert(crossGraphId(node.origin, node.id.value));
+
+  const auto controlExists = [&](const AstOrigin &origin,
+                                 const ControlId &control) {
+    return std::visit(
+        [&](const auto &id) {
+          using Id = std::decay_t<decltype(id)>;
+          const ScopedId key = scopedId(origin, id.value);
+          if constexpr (std::is_same_v<Id, ExpressionId>)
+            return expressionKeys.contains(key);
+          return statementKeys.contains(key);
+        },
+        control);
+  };
+  const auto bodyExists = [&](const AstOrigin &origin,
+                              const ControlBodyId &body) {
+    return std::visit(
+        [&](const auto &id) {
+          using Id = std::decay_t<decltype(id)>;
+          if constexpr (std::is_same_v<Id, ExpressionId>) {
+            return referencedExpressionKeys.contains(
+                crossGraphId(origin, id.value));
+          } else if constexpr (std::is_same_v<Id, ExpressionBodyId>) {
+            return expressionBodyKeys.contains(scopedId(origin, id.value));
+          } else {
+            return statementBodyKeys.contains(scopedId(origin, id.value));
+          }
+        },
+        body);
+  };
+  const auto expressionExists = [&](const AstOrigin &origin,
+                                    const ExpressionId &expression) {
+    return referencedExpressionKeys.contains(
+        crossGraphId(origin, expression.value));
+  };
+  const auto patternExists = [&](const AstOrigin &origin,
+                                 const PatternId &pattern) {
+    return patternKeys.contains(crossGraphId(origin, pattern.value));
+  };
+
+  ControlGraphVerification verification;
+  verification.forRelations = graph.forRelations.size();
+  verification.matchRelations = graph.matchRelations.size();
+  verification.matchArms = graph.matchArms.size();
+
+  std::map<ControlKey, std::size_t> forControls;
+  std::map<ControlKey, std::size_t> matchControls;
+  std::map<ScopedId, std::size_t> armIds;
+  std::map<ControlKey, std::map<std::size_t, std::size_t>> armIndexes;
+  std::set<ControlKey> expectedForControls;
+  std::set<ControlKey> expectedMatchControls;
+  std::map<ControlKey, std::set<std::size_t>> expectedExpressionArmIndexes;
+  std::map<ScopedId, std::size_t> expectedStatementArms;
+  std::map<ScopedId, std::size_t> actualStatementArms;
+  for (const auto &node : expressions.nodes) {
+    const ControlId id = node.id;
+    if (node.kind == ExpressionKind::For)
+      expectedForControls.insert(controlKey(node.origin, id));
+    if (node.kind == ExpressionKind::Match)
+      expectedMatchControls.insert(controlKey(node.origin, id));
+  }
+  for (const auto &node : statements.nodes) {
+    const ControlId id = node.id;
+    if (node.kind == StatementKind::For)
+      expectedForControls.insert(controlKey(node.origin, id));
+    if (node.kind == StatementKind::Match)
+      expectedMatchControls.insert(controlKey(node.origin, id));
+    if (node.kind == StatementKind::MatchArm)
+      ++expectedStatementArms[scopedId(node.origin, "match-arms")];
+  }
+  for (const auto &edge : expressions.edges) {
+    if (edge.childRole.kind != AstChildRoleKind::Arm ||
+        !edge.childRole.index.has_value())
+      continue;
+    expectedExpressionArmIndexes[controlKey(
+        edge.origin, ControlId{edge.parent})]
+        .insert(*edge.childRole.index);
+  }
+
+  for (const auto &relation : graph.forRelations) {
+    const ControlKey key = controlKey(relation.origin, relation.iterator);
+    if (++forControls[key] > 1) ++verification.duplicateForControls;
+    if (!controlExists(relation.origin, relation.iterator))
+      ++verification.danglingControls;
+    if (!expressionExists(relation.origin, relation.iterable))
+      ++verification.danglingExpressions;
+    if (!patternExists(relation.origin, relation.pattern))
+      ++verification.danglingPatterns;
+    if (!bodyExists(relation.origin, relation.body))
+      ++verification.danglingBodies;
+    if (relation.iterableRole.kind != AstChildRoleKind::Iterable ||
+        relation.iterableRole.index.has_value() ||
+        relation.patternRole.kind != AstChildRoleKind::Pattern ||
+        relation.patternRole.index.has_value() ||
+        relation.bodyRole.kind != AstChildRoleKind::Body ||
+        relation.bodyRole.index.has_value()) {
+      ++verification.malformedRelations;
+    }
+  }
+
+  for (const auto &relation : graph.matchRelations) {
+    const ControlKey key = controlKey(relation.origin, relation.match);
+    if (++matchControls[key] > 1) ++verification.duplicateMatchControls;
+    if (!controlExists(relation.origin, relation.match))
+      ++verification.danglingControls;
+    if (!expressionExists(relation.origin, relation.scrutinee))
+      ++verification.danglingExpressions;
+    if (relation.scrutineeRole.kind != AstChildRoleKind::Scrutinee ||
+        relation.scrutineeRole.index.has_value()) {
+      ++verification.malformedRelations;
+    }
+  }
+
+  for (const auto &arm : graph.matchArms) {
+    const ScopedId armKey = scopedId(arm.origin, arm.id.value);
+    if (++armIds[armKey] > 1) ++verification.duplicateMatchArmIds;
+    const ControlKey parentKey = controlKey(arm.origin, arm.match);
+    if (!matchControls.contains(parentKey))
+      ++verification.danglingMatchParents;
+    if (++armIndexes[parentKey][arm.index] > 1)
+      ++verification.duplicateMatchArmIndexes;
+    if (std::holds_alternative<StatementId>(arm.match))
+      ++actualStatementArms[scopedId(arm.origin, "match-arms")];
+    if (!patternExists(arm.origin, arm.pattern))
+      ++verification.danglingPatterns;
+    if (arm.guard.has_value() &&
+        !expressionExists(arm.origin, *arm.guard))
+      ++verification.danglingExpressions;
+    if (!bodyExists(arm.origin, arm.body))
+      ++verification.danglingBodies;
+    if (arm.armRole.kind != AstChildRoleKind::Arm ||
+        arm.armRole.index != std::optional<std::size_t>{arm.index} ||
+        arm.patternRole.kind != AstChildRoleKind::Pattern ||
+        arm.patternRole.index.has_value() ||
+        arm.guardRole.kind != AstChildRoleKind::Guard ||
+        arm.guardRole.index.has_value() ||
+        arm.bodyRole.kind != AstChildRoleKind::Body ||
+        arm.bodyRole.index.has_value()) {
+      ++verification.malformedRelations;
+    }
+  }
+  for (const auto &key : expectedForControls) {
+    if (!forControls.contains(key)) ++verification.missingForRelations;
+  }
+  for (const auto &key : expectedMatchControls) {
+    if (!matchControls.contains(key)) ++verification.missingMatchRelations;
+  }
+  for (const auto &[parent, indexes] : expectedExpressionArmIndexes) {
+    for (const std::size_t index : indexes) {
+      const auto found = armIndexes.find(parent);
+      if (found == armIndexes.end() || !found->second.contains(index))
+        ++verification.missingMatchArmRelations;
+    }
+  }
+  for (const auto &[owner, expected] : expectedStatementArms) {
+    const auto found = actualStatementArms.find(owner);
+    const std::size_t actual =
+        found == actualStatementArms.end() ? 0 : found->second;
+    if (actual < expected)
+      verification.missingMatchArmRelations += expected - actual;
+  }
+  return verification;
+}
+
 SourceGraphVerification verifySourceGraph(const SourceGraph &graph) {
   std::set<ScopedId> nodeKeys;
   std::map<ScopedId, std::size_t> idCounts;
@@ -1491,7 +1755,7 @@ namespace {
 TypedAstGraphVerification verifyTypedAstGraphsImpl(
     const DeclarationGraph &declarations, const TypeGraph &types,
     const PatternGraph &patterns, const StatementGraph &statements,
-    const ExpressionGraph *expressions) {
+    const ExpressionGraph *expressions, const ControlGraph *controls) {
   TypedAstGraphVerification verification;
   verification.declarations = verifyDeclarationGraph(declarations);
   verification.statements = verifyStatementGraph(statements);
@@ -1500,6 +1764,12 @@ TypedAstGraphVerification verifyTypedAstGraphsImpl(
                                                    : *expressions);
   verification.types = verifyTypeGraph(types);
   verification.patterns = verifyPatternGraph(patterns);
+  if (controls != nullptr) {
+    verification.controls = verifyControlGraph(
+        *controls,
+        expressions == nullptr ? ExpressionGraph{} : *expressions,
+        statements, patterns);
+  }
 
   std::set<ScopedId> declarationKeys;
   std::set<ScopedId> statementKeys;
@@ -1591,7 +1861,7 @@ TypedAstGraphVerification
 verifyTypedAstGraphs(const DeclarationGraph &declarations,
                      const TypeGraph &types, const PatternGraph &patterns) {
   return verifyTypedAstGraphsImpl(declarations, types, patterns,
-                                  StatementGraph{}, nullptr);
+                                  StatementGraph{}, nullptr, nullptr);
 }
 
 TypedAstGraphVerification
@@ -1599,7 +1869,7 @@ verifyTypedAstGraphs(const DeclarationGraph &declarations,
                      const TypeGraph &types, const PatternGraph &patterns,
                      const StatementGraph &statements) {
   return verifyTypedAstGraphsImpl(declarations, types, patterns, statements,
-                                  nullptr);
+                                  nullptr, nullptr);
 }
 
 TypedAstGraphVerification
@@ -1608,7 +1878,17 @@ verifyTypedAstGraphs(const DeclarationGraph &declarations,
                      const StatementGraph &statements,
                      const ExpressionGraph &expressions) {
   return verifyTypedAstGraphsImpl(declarations, types, patterns, statements,
-                                  &expressions);
+                                  &expressions, nullptr);
+}
+
+TypedAstGraphVerification
+verifyTypedAstGraphs(const DeclarationGraph &declarations,
+                     const TypeGraph &types, const PatternGraph &patterns,
+                     const StatementGraph &statements,
+                     const ExpressionGraph &expressions,
+                     const ControlGraph &controls) {
+  return verifyTypedAstGraphsImpl(declarations, types, patterns, statements,
+                                  &expressions, &controls);
 }
 
 } // namespace zeno::stage0

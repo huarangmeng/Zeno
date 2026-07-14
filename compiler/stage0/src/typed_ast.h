@@ -64,6 +64,12 @@ struct PatternId {
   auto operator<=>(const PatternId &) const = default;
 };
 
+struct MatchArmId {
+  std::string value;
+
+  auto operator<=>(const MatchArmId &) const = default;
+};
+
 struct SourceId {
   std::string value;
 
@@ -156,6 +162,7 @@ enum class AstChildRoleKind {
   Body,
   Guard,
   Arm,
+  Pattern,
   LowerBound,
   UpperBound,
   TypeArgument,
@@ -497,6 +504,48 @@ struct PatternGraph {
   std::vector<PatternEdge> edges;
 };
 
+using ControlId = std::variant<ExpressionId, StatementId>;
+using ControlBodyId =
+    std::variant<ExpressionId, ExpressionBodyId, StatementBodyId>;
+
+struct ForControlRelation {
+  AstOrigin origin;
+  ControlId iterator;
+  ExpressionId iterable;
+  PatternId pattern;
+  ControlBodyId body;
+  AstChildRole iterableRole{AstChildRoleKind::Iterable};
+  AstChildRole patternRole{AstChildRoleKind::Pattern};
+  AstChildRole bodyRole{AstChildRoleKind::Body};
+};
+
+struct MatchControlRelation {
+  AstOrigin origin;
+  ControlId match;
+  ExpressionId scrutinee;
+  AstChildRole scrutineeRole{AstChildRoleKind::Scrutinee};
+};
+
+struct MatchArmRelation {
+  AstOrigin origin;
+  MatchArmId id;
+  ControlId match;
+  std::size_t index = 0;
+  PatternId pattern;
+  std::optional<ExpressionId> guard;
+  ControlBodyId body;
+  AstChildRole armRole{AstChildRoleKind::Arm};
+  AstChildRole patternRole{AstChildRoleKind::Pattern};
+  AstChildRole guardRole{AstChildRoleKind::Guard};
+  AstChildRole bodyRole{AstChildRoleKind::Body};
+};
+
+struct ControlGraph {
+  std::vector<ForControlRelation> forRelations;
+  std::vector<MatchControlRelation> matchRelations;
+  std::vector<MatchArmRelation> matchArms;
+};
+
 struct SourceNode {
   AstOrigin origin;
   SourceId id;
@@ -599,6 +648,30 @@ struct PatternGraphVerification {
   [[nodiscard]] bool accepted() const;
 };
 
+struct ControlGraphVerification {
+  std::size_t forRelations = 0;
+  std::size_t matchRelations = 0;
+  std::size_t matchArms = 0;
+  std::size_t danglingControls = 0;
+  std::size_t danglingExpressions = 0;
+  std::size_t danglingPatterns = 0;
+  std::size_t danglingBodies = 0;
+  std::size_t danglingMatchParents = 0;
+  std::size_t missingForRelations = 0;
+  std::size_t missingMatchRelations = 0;
+  std::size_t missingMatchArmRelations = 0;
+  std::size_t duplicateForControls = 0;
+  std::size_t duplicateMatchControls = 0;
+  std::size_t duplicateMatchArmIds = 0;
+  std::size_t duplicateMatchArmIndexes = 0;
+  std::size_t malformedRelations = 0;
+
+  [[nodiscard]] bool referencesAccepted() const;
+  [[nodiscard]] bool uniquenessAccepted() const;
+  [[nodiscard]] bool shapesAccepted() const;
+  [[nodiscard]] bool accepted() const;
+};
+
 struct SourceGraphVerification {
   std::size_t sourceNodes = 0;
   std::size_t edges = 0;
@@ -624,6 +697,7 @@ struct TypedAstGraphVerification {
   ExpressionGraphVerification expressions;
   TypeGraphVerification types;
   PatternGraphVerification patterns;
+  ControlGraphVerification controls;
   std::size_t danglingDeclarationTypes = 0;
   std::size_t danglingDeclarationPatterns = 0;
   std::size_t danglingStatementTypes = 0;
@@ -643,6 +717,7 @@ struct TypedAstGraphVerification {
 [[nodiscard]] bool accepted(const DeclarationGraphVerification &verification);
 [[nodiscard]] bool accepted(const TypeGraphVerification &verification);
 [[nodiscard]] bool accepted(const PatternGraphVerification &verification);
+[[nodiscard]] bool accepted(const ControlGraphVerification &verification);
 [[nodiscard]] bool accepted(const SourceGraphVerification &verification);
 [[nodiscard]] bool accepted(const TypedAstGraphVerification &verification);
 [[nodiscard]] ExpressionKind classifyExpressionFact(std::string_view fact);
@@ -703,6 +778,12 @@ void appendPatternGraph(PatternGraph &graph, PatternEdge edge);
 void appendPatternGraph(PatternGraph &destination, const PatternGraph &source);
 void appendPatternGraph(PatternGraph &destination, PatternGraph &&source);
 
+void appendControlGraph(ControlGraph &graph, ForControlRelation relation);
+void appendControlGraph(ControlGraph &graph, MatchControlRelation relation);
+void appendControlGraph(ControlGraph &graph, MatchArmRelation relation);
+void appendControlGraph(ControlGraph &destination, const ControlGraph &source);
+void appendControlGraph(ControlGraph &destination, ControlGraph &&source);
+
 void appendSourceGraph(SourceGraph &graph, SourceNode node);
 void appendSourceGraph(SourceGraph &graph, SourceEdge edge);
 void appendSourceGraph(SourceGraph &destination, const SourceGraph &source);
@@ -721,6 +802,11 @@ verifyDeclarationGraph(const DeclarationGraph &graph);
 
 [[nodiscard]] PatternGraphVerification
 verifyPatternGraph(const PatternGraph &graph);
+[[nodiscard]] ControlGraphVerification
+verifyControlGraph(const ControlGraph &graph,
+                   const ExpressionGraph &expressions,
+                   const StatementGraph &statements,
+                   const PatternGraph &patterns);
 
 [[nodiscard]] SourceGraphVerification
 verifySourceGraph(const SourceGraph &graph);
@@ -744,5 +830,11 @@ verifyTypedAstGraphs(const DeclarationGraph &declarations,
                      const TypeGraph &types, const PatternGraph &patterns,
                      const StatementGraph &statements,
                      const ExpressionGraph &expressions);
+[[nodiscard]] TypedAstGraphVerification
+verifyTypedAstGraphs(const DeclarationGraph &declarations,
+                     const TypeGraph &types, const PatternGraph &patterns,
+                     const StatementGraph &statements,
+                     const ExpressionGraph &expressions,
+                     const ControlGraph &controls);
 
 } // namespace zeno::stage0
