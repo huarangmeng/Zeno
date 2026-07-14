@@ -29,6 +29,11 @@ struct FunctionState {
   std::unordered_map<std::string, MirBasicBlockId> blocks;
 };
 
+struct DirectCallTarget {
+  const StructuredMirFunction *function = nullptr;
+  HirFunctionId hirId;
+};
+
 class Adapter {
 public:
   Adapter(const StructuredMirModule &source,
@@ -59,8 +64,8 @@ public:
 
     const SemanticIrVerification verification = verifySemanticIr(module);
     for (const auto &issue : verification.issues) {
-      diagnose(StructuredSemanticAdapterDiagnosticCode::SemanticIrRejected,
-               {}, {}, "adapted semantic IR was rejected: " + issue.message);
+      diagnose(StructuredSemanticAdapterDiagnosticCode::SemanticIrRejected, {},
+               {}, "adapted semantic IR was rejected: " + issue.message);
     }
     if (!diagnostics_.empty())
       return rejected();
@@ -76,14 +81,14 @@ private:
       controlFlow_;
   std::set<std::pair<std::string, std::string>> usedControlFlow_;
   std::set<std::string> functionNames_;
+  std::unordered_map<std::string, DirectCallTarget> callTargets_;
 
   StructuredSemanticAdapterResult rejected() {
     return {std::nullopt, std::move(diagnostics_)};
   }
 
   void diagnose(StructuredSemanticAdapterDiagnosticCode code,
-                std::string function, std::string block,
-                std::string message) {
+                std::string function, std::string block, std::string message) {
     diagnostics_.push_back(
         {code, std::move(function), std::move(block), std::move(message)});
   }
@@ -125,13 +130,19 @@ private:
   }
 
   void indexFunctions() {
-    for (const auto &function : source_.functions) {
+    for (std::size_t index = 0; index < source_.functions.size(); ++index) {
+      const auto &function = source_.functions[index];
       if (function.name.empty()) {
         diagnose(StructuredSemanticAdapterDiagnosticCode::InvalidFunction, {},
                  {}, "structured MIR function name is empty");
       } else if (!functionNames_.insert(function.name).second) {
         diagnose(StructuredSemanticAdapterDiagnosticCode::DuplicateSymbol,
                  function.name, {}, "duplicate structured MIR function name");
+      } else {
+        callTargets_.emplace(
+            function.name,
+            DirectCallTarget{&function,
+                             HirFunctionId{static_cast<std::uint32_t>(index)}});
       }
     }
   }
@@ -145,6 +156,22 @@ private:
     for (const auto &statement : block.statements)
       result.emplace_back(statement);
     return result;
+  }
+
+  static const StructuredMirDirectCall *
+  directCall(const StructuredMirInstruction &instruction) {
+    const auto *statement = std::get_if<StructuredMirStatement>(&instruction);
+    return statement == nullptr
+               ? nullptr
+               : std::get_if<StructuredMirDirectCall>(&statement->value);
+  }
+
+  static std::size_t directCallCount(const StructuredMirBasicBlock &block) {
+    const auto instructions = instructionStream(block);
+    return static_cast<std::size_t>(std::count_if(
+        instructions.begin(), instructions.end(), [](const auto &instruction) {
+          return directCall(instruction) != nullptr;
+        }));
   }
 
   void validateStatementViews(const StructuredMirFunction &function,
@@ -225,10 +252,10 @@ private:
                 -> std::optional<MirOperand> {
               const auto found = state.parameters.find(value.name);
               if (found == state.parameters.end()) {
-                diagnose(StructuredSemanticAdapterDiagnosticCode::
-                             InvalidOperand,
-                         state.source->name, std::string(block),
-                         "unknown parameter operand '" + value.name + "'");
+                diagnose(
+                    StructuredSemanticAdapterDiagnosticCode::InvalidOperand,
+                    state.source->name, std::string(block),
+                    "unknown parameter operand '" + value.name + "'");
                 return std::nullopt;
               }
               return MirCopyOperand{place(found->second, AccessMode::Read)};
@@ -237,33 +264,31 @@ private:
                 -> std::optional<MirOperand> {
               const auto found = state.temporaries.find(value.index);
               if (found == state.temporaries.end()) {
-                diagnose(StructuredSemanticAdapterDiagnosticCode::
-                             InvalidOperand,
-                         state.source->name, std::string(block),
-                         "unknown temporary operand %t" +
-                             std::to_string(value.index));
+                diagnose(
+                    StructuredSemanticAdapterDiagnosticCode::InvalidOperand,
+                    state.source->name, std::string(block),
+                    "unknown temporary operand %t" +
+                        std::to_string(value.index));
                 return std::nullopt;
               }
               return MirCopyOperand{place(found->second, AccessMode::Read)};
             },
-            [&](const StructuredMirLocal &value)
-                -> std::optional<MirOperand> {
+            [&](const StructuredMirLocal &value) -> std::optional<MirOperand> {
               const auto found = state.locals.find(value.index);
               const auto definition = state.localDefinitions.find(value.index);
               if (found == state.locals.end() ||
                   definition == state.localDefinitions.end()) {
-                diagnose(StructuredSemanticAdapterDiagnosticCode::
-                             InvalidOperand,
-                         state.source->name, std::string(block),
-                         "unknown local operand #" +
-                             std::to_string(value.index));
+                diagnose(
+                    StructuredSemanticAdapterDiagnosticCode::InvalidOperand,
+                    state.source->name, std::string(block),
+                    "unknown local operand #" + std::to_string(value.index));
                 return std::nullopt;
               }
               if (definition->second != value) {
-                diagnose(StructuredSemanticAdapterDiagnosticCode::
-                             InvalidOperand,
-                         state.source->name, std::string(block),
-                         "local operand metadata disagrees with its binding");
+                diagnose(
+                    StructuredSemanticAdapterDiagnosticCode::InvalidOperand,
+                    state.source->name, std::string(block),
+                    "local operand metadata disagrees with its binding");
                 return std::nullopt;
               }
               return MirCopyOperand{place(found->second, AccessMode::Read)};
@@ -287,8 +312,8 @@ private:
   }
 
   std::optional<MirRvalue> lowerRvalue(const StructuredMirRvalue &rvalue,
-                                      FunctionState &state,
-                                      std::string_view block) {
+                                       FunctionState &state,
+                                       std::string_view block) {
     return std::visit(
         Overloaded{
             [&](const StructuredMirUse &value) -> std::optional<MirRvalue> {
@@ -297,8 +322,7 @@ private:
                 return std::nullopt;
               return MirUseRvalue{std::move(*operand)};
             },
-            [&](const StructuredMirBinary &value)
-                -> std::optional<MirRvalue> {
+            [&](const StructuredMirBinary &value) -> std::optional<MirRvalue> {
               auto left = lowerOperand(value.left, state, block);
               auto right = lowerOperand(value.right, state, block);
               if (!left || !right)
@@ -306,16 +330,72 @@ private:
               return MirBinaryRvalue{lowerBinaryOperator(value.operation),
                                      std::move(*left), std::move(*right)};
             },
-            [&](const StructuredMirDirectCall &)
-                -> std::optional<MirRvalue> {
-              diagnose(StructuredSemanticAdapterDiagnosticCode::
-                           UnsupportedInstruction,
+            [&](const StructuredMirDirectCall &) -> std::optional<MirRvalue> {
+              diagnose(StructuredSemanticAdapterDiagnosticCode::InvalidCall,
                        state.source->name, std::string(block),
-                       "structured direct calls cannot be represented as a "
-                       "semantic MIR rvalue; a call terminator is required");
+                       "structured direct call was not split into a semantic "
+                       "MIR call terminator");
               return std::nullopt;
             }},
         rvalue);
+  }
+
+  std::optional<MirCallTerminator>
+  lowerDirectCall(const StructuredMirDirectCall &call,
+                  const StructuredMirTemporary &destination,
+                  FunctionState &state, std::string_view block,
+                  MirBasicBlockId continuation) {
+    const auto target = callTargets_.find(call.function);
+    if (call.function.empty() || target == callTargets_.end()) {
+      diagnose(StructuredSemanticAdapterDiagnosticCode::InvalidCall,
+               state.source->name, std::string(block),
+               "direct call targets unknown function '" + call.function + "'");
+      return std::nullopt;
+    }
+
+    bool valid = true;
+    if (target->second.function->returnType != StructuredMirType::I32) {
+      diagnose(StructuredSemanticAdapterDiagnosticCode::InvalidCall,
+               state.source->name, std::string(block),
+               "direct call target '" + call.function +
+                   "' does not return I32");
+      valid = false;
+    }
+    if (call.arguments.size() != target->second.function->parameters.size()) {
+      diagnose(StructuredSemanticAdapterDiagnosticCode::InvalidCall,
+               state.source->name, std::string(block),
+               "direct call target '" + call.function + "' expects " +
+                   std::to_string(target->second.function->parameters.size()) +
+                   " I32 arguments but received " +
+                   std::to_string(call.arguments.size()));
+      valid = false;
+    }
+
+    const auto targetLocal = state.temporaries.find(destination.index);
+    if (targetLocal == state.temporaries.end()) {
+      diagnose(StructuredSemanticAdapterDiagnosticCode::InvalidCall,
+               state.source->name, std::string(block),
+               "direct call destination %t" +
+                   std::to_string(destination.index) + " is not defined");
+      valid = false;
+    }
+
+    std::vector<MirOperand> arguments;
+    arguments.reserve(call.arguments.size());
+    for (const auto &argument : call.arguments) {
+      auto lowered = lowerOperand(argument, state, block);
+      if (lowered)
+        arguments.push_back(std::move(*lowered));
+      else
+        valid = false;
+    }
+    if (!valid || targetLocal == state.temporaries.end())
+      return std::nullopt;
+
+    return MirCallTerminator{
+        MirFunctionOperand{target->second.hirId, {}}, std::move(arguments),
+        place(targetLocal->second, AccessMode::Write),
+        MirEdge{continuation, MirEdgeKind::Normal}, std::nullopt};
   }
 
   void appendAssignment(MirBasicBlock &block, MirLocalId destination,
@@ -435,9 +515,9 @@ private:
                              "switch contains a duplicate case value");
                   auto target = edgeTo(item.target, state, sourceBlock.name);
                   if (target)
-                    targets.push_back({HirConstValue{static_cast<std::int64_t>(
-                                           item.value)},
-                                       *target});
+                    targets.push_back(
+                        {HirConstValue{static_cast<std::int64_t>(item.value)},
+                         *target});
                 }
                 if (value.cases.empty())
                   diagnose(StructuredSemanticAdapterDiagnosticCode::
@@ -448,8 +528,7 @@ private:
                   return {options_.span, MirUnreachableTerminator{}};
                 return {options_.span,
                         MirSwitchIntTerminator{std::move(*discriminant),
-                                               std::move(targets),
-                                               *otherwise}};
+                                               std::move(targets), *otherwise}};
               }},
           *override->second);
     }
@@ -464,8 +543,7 @@ private:
     }
     auto value = lowerOperand(sourceReturn->value, state, sourceBlock.name);
     if (value)
-      appendAssignment(block, MirLocalId{0},
-                       MirUseRvalue{std::move(*value)});
+      appendAssignment(block, MirLocalId{0}, MirUseRvalue{std::move(*value)});
     return {options_.span, MirReturnTerminator{}};
   }
 
@@ -503,23 +581,32 @@ private:
           MirLocalId{1U + static_cast<std::uint32_t>(parameterIndex)});
     }
 
-    for (std::size_t blockIndex = 0; blockIndex < source.blocks.size();
-         ++blockIndex) {
-      const auto &sourceBlock = source.blocks[blockIndex];
-      if (sourceBlock.name.empty() ||
-          !state.blocks
-               .emplace(sourceBlock.name,
-                        MirBasicBlockId{static_cast<std::uint32_t>(blockIndex)})
-               .second)
+    std::uint32_t nextBlockId = 0;
+    bool blockNamesValid = true;
+    for (const auto &sourceBlock : source.blocks) {
+      if (sourceBlock.name.empty()) {
         diagnose(StructuredSemanticAdapterDiagnosticCode::InvalidBasicBlock,
                  source.name, sourceBlock.name,
                  "basic block name is empty or duplicate");
+        blockNamesValid = false;
+      } else if (!state.blocks
+                      .emplace(sourceBlock.name, MirBasicBlockId{nextBlockId})
+                      .second) {
+        diagnose(StructuredSemanticAdapterDiagnosticCode::InvalidBasicBlock,
+                 source.name, sourceBlock.name,
+                 "basic block name is empty or duplicate");
+        blockNamesValid = false;
+      }
+      nextBlockId +=
+          1U + static_cast<std::uint32_t>(directCallCount(sourceBlock));
     }
     collectDefinitions(state);
+    if (!blockNamesValid)
+      return;
 
-    state.target.locals.push_back(
-        {MirLocalId{0}, options_.span, "return", i32Type,
-         MirLocalKind::Return, OwnershipKind::Copy, true, std::nullopt});
+    state.target.locals.push_back({MirLocalId{0}, options_.span, "return",
+                                   i32Type, MirLocalKind::Return,
+                                   OwnershipKind::Copy, true, std::nullopt});
     for (std::size_t parameterIndex = 0;
          parameterIndex < source.parameters.size(); ++parameterIndex) {
       state.target.locals.push_back(
@@ -542,21 +629,20 @@ private:
     const HirBodyId bodyId{
         static_cast<std::uint32_t>(module.hir.bodies.size())};
     module.hir.bodies.push_back({bodyId, options_.span, {}, std::nullopt});
-    HirFunction hirFunction{state.hirId,
-                            options_.span,
-                            source.name,
-                            {},
-                            {},
-                            i32Type,
-                            bodyId,
-                            std::find(options_.cAbiFunctions.begin(),
-                                      options_.cAbiFunctions.end(),
-                                      source.name) !=
-                                    options_.cAbiFunctions.end()
-                                ? HirAbi::C
-                                : HirAbi::Zeno,
-                            false,
-                            false};
+    HirFunction hirFunction{
+        state.hirId,
+        options_.span,
+        source.name,
+        {},
+        {},
+        i32Type,
+        bodyId,
+        std::find(options_.cAbiFunctions.begin(), options_.cAbiFunctions.end(),
+                  source.name) != options_.cAbiFunctions.end()
+            ? HirAbi::C
+            : HirAbi::Zeno,
+        false,
+        false};
     for (std::size_t parameterIndex = 0;
          parameterIndex < source.parameters.size(); ++parameterIndex) {
       const HirPatternId patternId{
@@ -571,15 +657,35 @@ private:
     }
     module.hir.functions.push_back(std::move(hirFunction));
 
-    state.target.entry = MirBasicBlockId{0};
-    for (std::size_t blockIndex = 0; blockIndex < source.blocks.size();
-         ++blockIndex) {
-      const auto &sourceBlock = source.blocks[blockIndex];
+    state.target.entry = state.blocks.at(source.blocks.front().name);
+    for (const auto &sourceBlock : source.blocks) {
+      const MirBasicBlockId sourceBlockId = state.blocks.at(sourceBlock.name);
       MirBasicBlock block;
-      block.id = MirBasicBlockId{static_cast<std::uint32_t>(blockIndex)};
+      block.id = sourceBlockId;
       block.span = options_.span;
-      for (const auto &instruction : instructionStream(sourceBlock))
-        lowerInstruction(instruction, state, block, sourceBlock.name);
+      std::uint32_t continuationOffset = 0;
+      for (const auto &instruction : instructionStream(sourceBlock)) {
+        const auto *call = directCall(instruction);
+        if (call == nullptr) {
+          lowerInstruction(instruction, state, block, sourceBlock.name);
+          continue;
+        }
+
+        const auto &statement = std::get<StructuredMirStatement>(instruction);
+        const MirBasicBlockId continuation{sourceBlockId.value +
+                                           ++continuationOffset};
+        const auto terminator =
+            lowerDirectCall(*call, statement.destination, state,
+                            sourceBlock.name, continuation);
+        block.terminator =
+            terminator
+                ? MirTerminator{options_.span, std::move(*terminator)}
+                : MirTerminator{options_.span, MirUnreachableTerminator{}};
+        state.target.blocks.push_back(std::move(block));
+        block = {};
+        block.id = continuation;
+        block.span = options_.span;
+      }
       block.terminator = lowerTerminator(sourceBlock, state, block);
       state.target.blocks.push_back(std::move(block));
     }
@@ -599,9 +705,9 @@ private:
 
 } // namespace
 
-StructuredSemanticAdapterResult adaptStructuredMirToSemantic(
-    const StructuredMirModule &module,
-    const StructuredSemanticAdapterOptions &options) {
+StructuredSemanticAdapterResult
+adaptStructuredMirToSemantic(const StructuredMirModule &module,
+                             const StructuredSemanticAdapterOptions &options) {
   return Adapter(module, options).run();
 }
 
@@ -615,8 +721,7 @@ StructuredVerifiedLlvmResult lowerStructuredMirToVerifiedLlvm(
 
   LlvmLoweringResult lowered = lowerSemanticMirToLlvmIr(*adapted.module);
   if (!lowered.accepted())
-    return {std::move(adapted.module), {}, {},
-            std::move(lowered.diagnostics)};
+    return {std::move(adapted.module), {}, {}, std::move(lowered.diagnostics)};
   return {std::move(adapted.module), std::move(lowered.ir), {}, {}};
 }
 

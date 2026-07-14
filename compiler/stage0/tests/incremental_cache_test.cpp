@@ -1,10 +1,12 @@
 #include "../src/incremental_cache.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -60,6 +62,10 @@ IncrementalCacheKey key() {
 
 IncrementalCacheEntry entry() {
   IncrementalCacheEntry value;
+  value.semanticMir =
+      "semantic-ir verified\nmodule app\nfn main() -> I32 { return %0; }\n";
+  value.llvmIr =
+      "; ModuleID = 'app'\ndefine i32 @main() { ret i32 0 }\n";
   const std::string artifact("\0ZENO\xffOBJECT", 12);
   value.artifact.assign(artifact.begin(), artifact.end());
   value.diagnostics = {
@@ -91,6 +97,10 @@ void testPersistentReopenAndDiagnosticReplay() {
          "reopened lookup should use the same content address");
   expect(hit.entry->artifact == cacheEntry.artifact,
          "binary artifact should survive reopening exactly");
+  expect(hit.entry->semanticMir == cacheEntry.semanticMir,
+         "semantic MIR should survive reopening byte-for-byte");
+  expect(hit.entry->llvmIr == cacheEntry.llvmIr,
+         "LLVM IR should survive reopening byte-for-byte");
   expect(hit.entry->diagnostics.size() == 2 &&
              hit.entry->diagnostics[0].file == "src/a.zn" &&
              hit.entry->diagnostics[1].file == "src/z.zn",
@@ -104,6 +114,44 @@ void testPersistentReopenAndDiagnosticReplay() {
          "dependency insertion order must not affect the key");
   expect(reopened.lookup(reordered).hit(),
          "a reordered dependency set should hit the same object");
+}
+
+std::vector<std::uint8_t> readBytes(const std::filesystem::path &path) {
+  std::ifstream input(path, std::ios::binary);
+  expect(static_cast<bool>(input), "cache object should be readable in test");
+  return {std::istreambuf_iterator<char>(input),
+          std::istreambuf_iterator<char>()};
+}
+
+void testDeterministicEntryBytesAndDiagnosticOrder() {
+  TemporaryDirectory firstDirectory;
+  TemporaryDirectory secondDirectory;
+  const auto cacheKey = key();
+  auto firstEntry = entry();
+  auto secondEntry = firstEntry;
+  std::reverse(secondEntry.diagnostics.begin(), secondEntry.diagnostics.end());
+
+  IncrementalCache first(firstDirectory.path);
+  IncrementalCache second(secondDirectory.path);
+  expect(first.store(cacheKey, firstEntry).accepted(),
+         "first deterministic entry should store");
+  expect(second.store(cacheKey, secondEntry).accepted(),
+         "reordered deterministic entry should store");
+
+  const auto firstBytes = readBytes(first.objectPath(cacheKey));
+  const auto secondBytes = readBytes(second.objectPath(cacheKey));
+  expect(firstBytes == secondBytes,
+         "the same key and structured entry should encode identically");
+
+  const auto before = firstBytes;
+  IncrementalCache reopened(firstDirectory.path);
+  const auto hit = reopened.lookup(cacheKey);
+  expect(hit.hit(), "deterministic entry should round trip across instances");
+  expect(reopened.store(cacheKey, *hit.entry).status ==
+             IncrementalCacheStoreStatus::AlreadyPresent,
+         "round-tripped entry should reuse the committed object");
+  expect(readBytes(reopened.objectPath(cacheKey)) == before,
+         "round trip must not change any cache object byte");
 }
 
 void testEverySingleInputInvalidates() {
@@ -159,10 +207,12 @@ void testCorruptionDetectionAndRepair() {
     object.write(&byte, 1);
   }
   const auto corrupt = cache.lookup(cacheKey);
-  expect(corrupt.status == IncrementalCacheLookupStatus::Corrupt,
-         "checksum mismatch must be reported as corruption");
+  expect(corrupt.status == IncrementalCacheLookupStatus::Miss,
+         "checksum mismatch must fail closed as a cache miss");
   expect(!corrupt.entry.has_value(),
          "corrupt data must never be returned as a cache hit");
+  expect(corrupt.message.find("checksum") != std::string::npos,
+         "corrupt miss should retain its checksum failure reason");
 
   expect(cache.store(cacheKey, entry()).status ==
              IncrementalCacheStoreStatus::Stored,
@@ -170,9 +220,39 @@ void testCorruptionDetectionAndRepair() {
   expect(cache.lookup(cacheKey).hit(), "repaired object should be readable");
 
   std::filesystem::resize_file(path, 10);
-  expect(cache.lookup(cacheKey).status ==
-             IncrementalCacheLookupStatus::Corrupt,
-         "a truncated object must be reported as corruption");
+  const auto truncated = cache.lookup(cacheKey);
+  expect(truncated.status == IncrementalCacheLookupStatus::Miss &&
+             !truncated.entry.has_value(),
+         "a truncated object must fail closed as a cache miss");
+}
+
+void testUnsupportedVersionIsMiss() {
+  TemporaryDirectory directory;
+  IncrementalCache cache(directory.path);
+  const auto cacheKey = key();
+  expect(cache.store(cacheKey, entry()).accepted(),
+         "object should exist before version mutation");
+
+  const auto path = cache.objectPath(cacheKey);
+  {
+    std::fstream object(path, std::ios::in | std::ios::out | std::ios::binary);
+    expect(static_cast<bool>(object), "cache object version should be writable");
+    object.seekp(8);
+    const std::array<char, 4> unsupportedVersion{99, 0, 0, 0};
+    object.write(unsupportedVersion.data(), unsupportedVersion.size());
+  }
+
+  const auto miss = cache.lookup(cacheKey);
+  expect(miss.status == IncrementalCacheLookupStatus::Miss && !miss.hit() &&
+             !miss.entry.has_value(),
+         "an unsupported entry version must fail closed as a miss");
+  expect(miss.message.find("version") != std::string::npos,
+         "version miss should retain a useful reason");
+  expect(cache.store(cacheKey, entry()).status ==
+             IncrementalCacheStoreStatus::Stored,
+         "a store should atomically replace an unsupported entry version");
+  expect(cache.lookup(cacheKey).hit(),
+         "replacement after version mismatch should be readable");
 }
 
 void testConcurrentProcessWriters() {
@@ -225,8 +305,10 @@ void testConcurrentProcessWriters() {
 int main() {
   try {
     testPersistentReopenAndDiagnosticReplay();
+    testDeterministicEntryBytesAndDiagnosticOrder();
     testEverySingleInputInvalidates();
     testCorruptionDetectionAndRepair();
+    testUnsupportedVersionIsMiss();
     testConcurrentProcessWriters();
     std::cout << "incremental_cache_test: PASS\n";
     return 0;

@@ -25,17 +25,12 @@ enum class MirCfgDiagnosticCode : std::uint8_t {
   InvalidValue,
   InvalidCall,
   InvalidControlFlow,
+  InvalidForIteratorContract,
+  InvalidTryContract,
+  InvalidOwnershipContract,
   OutsideLoop,
   ResolverFailure,
   InternalInvariant,
-};
-
-enum class MirUnsupportedHirControl : std::uint8_t {
-  While,
-  For,
-  Try,
-  Break,
-  Continue,
 };
 
 enum class MirLoopTransferKind : std::uint8_t { Break, Continue };
@@ -47,7 +42,6 @@ struct MirCfgDiagnostic {
   std::optional<HirBodyId> body;
   std::optional<HirExpressionId> expression;
   std::optional<HirPatternId> pattern;
-  std::optional<MirUnsupportedHirControl> unsupportedControl;
   std::string message;
 
   auto operator<=>(const MirCfgDiagnostic &) const = default;
@@ -122,11 +116,6 @@ struct MirCfgLoweringResult {
     return function.has_value() && diagnostics.empty();
   }
 };
-
-[[nodiscard]] MirCfgDiagnostic makeUnsupportedHirControlDiagnostic(
-    MirUnsupportedHirControl control, const SourceSpan &span,
-    std::optional<HirFunctionId> function = std::nullopt,
-    std::optional<HirBodyId> body = std::nullopt);
 
 [[nodiscard]] MirCfgLoweringResult lowerMirCfg(
     const HirModule &module, const HirFunction &function, const HirBody &body,

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <regex>
@@ -23,7 +24,11 @@
 #include <sys/wait.h>
 
 #include "incremental_cache.h"
+#include "c_bindgen.h"
+#include "package_semantic_input.h"
+#include "parallel_scheduler.h"
 #include "structured_mir.h"
+#include "structured_semantic_adapter.h"
 #include "typed_ast.h"
 
 #ifndef ZENO_LLVM_VERSION
@@ -66,6 +71,12 @@ struct Options {
   std::string feature;
   std::string diagnosticFormat = "human";
   std::string emit;
+  std::string output;
+  std::string bindgenHeader;
+  std::string bindgenModule;
+  std::vector<std::string> bindgenIncludePaths;
+  std::vector<std::string> bindgenDefinitions;
+  std::vector<std::string> bindgenClangArguments;
   bool stageExplicit = false;
   bool release = false;
   bool frozen = true;
@@ -294,7 +305,8 @@ std::string readFile(const fs::path &path) {
 }
 
 void writeFile(const fs::path &path, const std::string &text) {
-  fs::create_directories(path.parent_path());
+  if (!path.parent_path().empty())
+    fs::create_directories(path.parent_path());
   std::ofstream out(path, std::ios::binary);
   if (!out) {
     throw std::runtime_error("cannot write " + path.string());
@@ -5920,6 +5932,275 @@ private:
     return detail;
   }
 
+  static zeno::stage0::AstPath structuredPath(std::string_view text) {
+    zeno::stage0::AstPath path;
+    std::size_t cursor = 0;
+    while (cursor < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[cursor]))) {
+      ++cursor;
+    }
+    if (cursor + 1 < text.size() && text[cursor] == ':' &&
+        text[cursor + 1] == ':') {
+      path.absolute = true;
+      cursor += 2;
+    }
+    while (cursor < text.size()) {
+      while (cursor < text.size() &&
+             (std::isspace(static_cast<unsigned char>(text[cursor])) ||
+              text[cursor] == '.' || text[cursor] == ':')) {
+        ++cursor;
+      }
+      if (cursor >= text.size() || text[cursor] == '<' ||
+          text[cursor] == '(' || text[cursor] == '{' ||
+          text[cursor] == '[') {
+        break;
+      }
+      const std::size_t begin = cursor;
+      while (cursor < text.size() &&
+             (std::isalnum(static_cast<unsigned char>(text[cursor])) ||
+              text[cursor] == '_')) {
+        ++cursor;
+      }
+      if (cursor == begin) break;
+      path.segments.push_back(
+          zeno::stage0::AstName{std::string(text.substr(begin, cursor - begin))});
+    }
+    return path;
+  }
+
+  static std::optional<zeno::stage0::AstLiteral>
+  structuredLiteral(std::string text) {
+    using zeno::stage0::AstLiteral;
+    if (text == "true" || text == "false") {
+      return AstLiteral{text == "true", {}};
+    }
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+      return AstLiteral{text.substr(1, text.size() - 2), {}};
+    }
+    if (text.size() >= 3 && text.front() == '\'' && text.back() == '\'') {
+      char32_t value = static_cast<unsigned char>(text[1]);
+      if (text[1] == '\\' && text.size() >= 4) {
+        switch (text[2]) {
+        case 'n': value = U'\n'; break;
+        case 'r': value = U'\r'; break;
+        case 't': value = U'\t'; break;
+        case '0': value = U'\0'; break;
+        default: value = static_cast<unsigned char>(text[2]); break;
+        }
+      }
+      return AstLiteral{value, {}};
+    }
+
+    text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
+    try {
+      if (isIntegerLiteralText(text)) {
+        std::uint64_t value = 0;
+        if (startsWith(text, "0b") || startsWith(text, "0B")) {
+          for (std::size_t index = 2; index < text.size(); ++index) {
+            value = value * 2 + static_cast<std::uint64_t>(text[index] - '0');
+          }
+        } else if (startsWith(text, "0x") || startsWith(text, "0X")) {
+          value = std::stoull(text.substr(2), nullptr, 16);
+        } else {
+          value = std::stoull(text, nullptr, 10);
+        }
+        if (value <= static_cast<std::uint64_t>(
+                         std::numeric_limits<std::int64_t>::max())) {
+          return AstLiteral{static_cast<std::int64_t>(value), {}};
+        }
+        return AstLiteral{value, {}};
+      }
+      if (isFloatLiteralText(text)) return AstLiteral{std::stod(text), {}};
+    } catch (...) {
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  static zeno::stage0::AstChildRole
+  structuredChildRole(const std::string &role,
+                      std::optional<std::size_t> fallbackIndex = std::nullopt) {
+    using zeno::stage0::AstChildRole;
+    using zeno::stage0::AstChildRoleKind;
+    AstChildRole result;
+    result.index = fallbackIndex;
+    const auto indexed = [&](std::string_view prefix,
+                             AstChildRoleKind kind) -> bool {
+      if (!startsWith(role, prefix)) return false;
+      const std::string tail = role.substr(prefix.size());
+      if (!tail.empty() &&
+          std::all_of(tail.begin(), tail.end(), [](unsigned char ch) {
+            return std::isdigit(ch);
+          })) {
+        result.index = static_cast<std::size_t>(std::stoull(tail));
+      }
+      result.kind = kind;
+      return true;
+    };
+    if (indexed("arg", AstChildRoleKind::Argument) ||
+        indexed("element", AstChildRoleKind::Element) ||
+        indexed("guard", AstChildRoleKind::Guard) ||
+        indexed("arm", AstChildRoleKind::Arm) ||
+        indexed("alternative", AstChildRoleKind::Alternative)) {
+      return result;
+    }
+    if (startsWith(role, "field:")) {
+      result.kind = AstChildRoleKind::Field;
+      result.name = zeno::stage0::AstName{role.substr(6)};
+      return result;
+    }
+    if (indexed("field", AstChildRoleKind::Field)) return result;
+    static const std::map<std::string, AstChildRoleKind> roles{
+        {"operand", AstChildRoleKind::Operand},
+        {"left", AstChildRoleKind::Left},
+        {"right", AstChildRoleKind::Right},
+        {"target", AstChildRoleKind::Target},
+        {"value", AstChildRoleKind::Value},
+        {"callee", AstChildRoleKind::Callee},
+        {"receiver", AstChildRoleKind::Receiver},
+        {"base", AstChildRoleKind::Base},
+        {"index", AstChildRoleKind::Index},
+        {"condition", AstChildRoleKind::Condition},
+        {"scrutinee", AstChildRoleKind::Scrutinee},
+        {"iterable", AstChildRoleKind::Iterable},
+        {"then", AstChildRoleKind::Then},
+        {"else", AstChildRoleKind::Else},
+        {"body", AstChildRoleKind::Body},
+        {"lower", AstChildRoleKind::LowerBound},
+        {"upper", AstChildRoleKind::UpperBound},
+        {"referent", AstChildRoleKind::Referent},
+        {"bound", AstChildRoleKind::Bound},
+        {"payload", AstChildRoleKind::Payload}};
+    if (const auto found = roles.find(role); found != roles.end()) {
+      result.kind = found->second;
+    }
+    return result;
+  }
+
+  static std::optional<zeno::stage0::ExpressionOperator>
+  structuredOperator(std::string_view text) {
+    using zeno::stage0::ExpressionOperator;
+    static const std::map<std::string_view, ExpressionOperator> operations{
+        {"=", ExpressionOperator::Assign},
+        {"+=", ExpressionOperator::AddAssign},
+        {"-=", ExpressionOperator::SubtractAssign},
+        {"*=", ExpressionOperator::MultiplyAssign},
+        {"/=", ExpressionOperator::DivideAssign},
+        {"%=", ExpressionOperator::RemainderAssign},
+        {"&=", ExpressionOperator::BitAndAssign},
+        {"|=", ExpressionOperator::BitOrAssign},
+        {"^=", ExpressionOperator::BitXorAssign},
+        {"<<=", ExpressionOperator::ShiftLeftAssign},
+        {">>=", ExpressionOperator::ShiftRightAssign},
+        {"+", ExpressionOperator::Add},
+        {"-", ExpressionOperator::Subtract},
+        {"*", ExpressionOperator::Multiply},
+        {"/", ExpressionOperator::Divide},
+        {"%", ExpressionOperator::Remainder},
+        {"==", ExpressionOperator::Equal},
+        {"!=", ExpressionOperator::NotEqual},
+        {"<", ExpressionOperator::Less},
+        {"<=", ExpressionOperator::LessEqual},
+        {">", ExpressionOperator::Greater},
+        {">=", ExpressionOperator::GreaterEqual},
+        {"&&", ExpressionOperator::LogicalAnd},
+        {"||", ExpressionOperator::LogicalOr},
+        {"&", ExpressionOperator::BitAnd},
+        {"|", ExpressionOperator::BitOr},
+        {"^", ExpressionOperator::BitXor},
+        {"<<", ExpressionOperator::ShiftLeft},
+        {">>", ExpressionOperator::ShiftRight},
+        {"!", ExpressionOperator::LogicalNot},
+        {"~", ExpressionOperator::BitNot},
+        {"..", ExpressionOperator::RangeExclusive},
+        {"..=", ExpressionOperator::RangeInclusive}};
+    const auto found = operations.find(text);
+    return found == operations.end() ? std::nullopt
+                                     : std::optional{found->second};
+  }
+
+  std::optional<zeno::stage0::ExpressionOperator>
+  expressionOperation(std::size_t begin, std::size_t end,
+                      zeno::stage0::ExpressionKind kind) const {
+    using zeno::stage0::ExpressionKind;
+    if (begin >= end) return std::nullopt;
+    if (kind == ExpressionKind::Prefix) {
+      if (tokens_[begin].text == "-") {
+        return zeno::stage0::ExpressionOperator::Negate;
+      }
+      return structuredOperator(tokens_[begin].text);
+    }
+    if (kind != ExpressionKind::Assignment && kind != ExpressionKind::Binary &&
+        kind != ExpressionKind::Compare && kind != ExpressionKind::Range) {
+      return std::nullopt;
+    }
+    const std::array<std::vector<std::string>, 12> groups{
+        std::vector<std::string>{"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="},
+        std::vector<std::string>{"..=", ".."},
+        std::vector<std::string>{"||"},
+        std::vector<std::string>{"&&"},
+        std::vector<std::string>{"|"},
+        std::vector<std::string>{"^"},
+        std::vector<std::string>{"&"},
+        std::vector<std::string>{"==", "!="},
+        std::vector<std::string>{">=", "<=", ">", "<"},
+        std::vector<std::string>{"<<", ">>"},
+        std::vector<std::string>{"+", "-"},
+        std::vector<std::string>{"*", "/", "%"}};
+    for (const auto &operators : groups) {
+      if (const auto found = findLastTopLevelOperator(begin, end, operators)) {
+        if (const auto operation = structuredOperator(found->text)) return operation;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void populateExpressionPayload(zeno::stage0::ExpressionNode &node,
+                                 std::size_t begin,
+                                 std::size_t end) const {
+    using zeno::stage0::ExpressionKind;
+    if (begin >= end) return;
+    if (node.kind == ExpressionKind::LiteralInt ||
+        node.kind == ExpressionKind::LiteralFloat ||
+        node.kind == ExpressionKind::LiteralBool ||
+        node.kind == ExpressionKind::LiteralChar ||
+        node.kind == ExpressionKind::LiteralString) {
+      node.literal = structuredLiteral(tokens_[begin].text);
+    }
+    node.operation = expressionOperation(begin, end, node.kind);
+
+    std::size_t pathBegin = begin;
+    std::size_t pathEnd = end;
+    if (node.kind == ExpressionKind::Call ||
+        node.kind == ExpressionKind::MethodCall ||
+        node.kind == ExpressionKind::TypeStaticCall) {
+      pathEnd = findLastTopLevelToken(begin, end, "(");
+      if (node.kind == ExpressionKind::MethodCall) {
+        const std::size_t dot = findLastTopLevelToken(begin, pathEnd, ".");
+        if (dot < pathEnd) pathBegin = dot + 1;
+      }
+    } else if (node.kind == ExpressionKind::Field) {
+      const std::size_t dot = findLastTopLevelToken(begin, end, ".");
+      if (dot < end) pathBegin = dot + 1;
+    } else if (node.kind == ExpressionKind::StructLiteral ||
+               node.kind == ExpressionKind::VariantLiteral) {
+      pathEnd = findTopLevelToken(begin, end, "{");
+    }
+    const bool hasSemanticName =
+        node.kind == ExpressionKind::Name || node.kind == ExpressionKind::Call ||
+        node.kind == ExpressionKind::MethodCall ||
+        node.kind == ExpressionKind::TypeStaticCall ||
+        node.kind == ExpressionKind::Field ||
+        node.kind == ExpressionKind::StructLiteral ||
+        node.kind == ExpressionKind::VariantLiteral ||
+        node.kind == ExpressionKind::VariantValue;
+    if (!hasSemanticName || pathBegin >= pathEnd || pathEnd > end) return;
+    auto path = structuredPath(join(pathBegin, pathEnd));
+    if (path.empty()) return;
+    node.name = path.segments.back();
+    node.path = std::move(path);
+  }
+
   zeno::stage0::AstOrigin typedOrigin(int lineNo) const {
     return {sourcePath_, moduleName_, moduleName_.empty() ? "root" : moduleName_,
             lineNo, 1};
@@ -6184,6 +6465,12 @@ private:
         std::to_string(typedDeclarationEventCounter_++);
     const std::size_t declarationIndex = ensureTypedDeclaration(
         identity, lookupName, sourceName, kind, parentName, edgeRole, lineNo);
+    if (kind == zeno::stage0::DeclarationKind::ValueParameter &&
+        !sourceName.empty() &&
+        !declarationGraph_.nodes[declarationIndex].pattern) {
+      declarationGraph_.nodes[declarationIndex].pattern =
+          appendTypedPatternText(sourceName, lineNo);
+    }
     const bool functionLike =
         kind == zeno::stage0::DeclarationKind::Function ||
         kind == zeno::stage0::DeclarationKind::Extern ||
@@ -6238,6 +6525,8 @@ private:
       const std::size_t genericOpen = findTopLevelChar(text, '<');
       node.name = trim(text.substr(0, genericOpen));
       if (node.name.empty()) node.name = text;
+      auto path = structuredPath(node.name);
+      if (!path.empty()) node.path = std::move(path);
     }
     zeno::stage0::appendTypeGraph(typeGraph_, std::move(node));
 
@@ -6245,9 +6534,12 @@ private:
                                  const std::string &role,
                                  std::size_t index) {
       const auto child = appendTypedTypeText(childText, lineNo);
-      zeno::stage0::appendTypeGraph(
-          typeGraph_,
-          zeno::stage0::TypeEdge{typedOrigin(lineNo), id, child, role, index});
+      zeno::stage0::TypeEdge edge{typedOrigin(lineNo), id, child, role, index};
+      edge.childRole = structuredChildRole(role, index);
+      if (role == "argument") {
+        edge.childRole.kind = zeno::stage0::AstChildRoleKind::TypeArgument;
+      }
+      zeno::stage0::appendTypeGraph(typeGraph_, std::move(edge));
     };
 
     if (startsWith(text, "mut ")) {
@@ -6439,15 +6731,20 @@ private:
     } else if (kind == "literal") {
       node.kind = zeno::stage0::PatternKind::Literal;
       node.literal = text;
+      node.literalValue = structuredLiteral(text);
     } else if (kind == "tuple") {
       node.kind = zeno::stage0::PatternKind::Tuple;
     } else if (kind == "struct") {
       node.kind = zeno::stage0::PatternKind::Struct;
       node.name = trim(text.substr(0, text.find('{')));
+      auto path = structuredPath(node.name);
+      if (!path.empty()) node.path = std::move(path);
     } else if (kind == "enum" || kind == "path") {
       node.kind = zeno::stage0::PatternKind::Variant;
       const std::size_t open = text.find('(');
       node.name = trim(text.substr(0, open));
+      auto path = structuredPath(node.name);
+      if (!path.empty()) node.path = std::move(path);
     } else if (kind == "range-closed" || kind == "range-half-open") {
       node.kind = zeno::stage0::PatternKind::Range;
       const std::string op = kind == "range-closed" ? "..=" : "..";
@@ -6457,11 +6754,14 @@ private:
       if (node.literal.empty()) node.literal = "_";
       if (node.rangeEnd.empty()) node.rangeEnd = "_";
       node.inclusiveRange = kind == "range-closed";
+      node.literalValue = structuredLiteral(node.literal);
+      node.rangeEndValue = structuredLiteral(node.rangeEnd);
     } else if (kind == "or") {
       node.kind = zeno::stage0::PatternKind::Or;
     } else {
       node.kind = zeno::stage0::PatternKind::Binding;
       node.name = text;
+      node.binding = zeno::stage0::AstName{text};
     }
     zeno::stage0::appendPatternGraph(patternGraph_, std::move(node));
 
@@ -6469,10 +6769,10 @@ private:
                                  const std::string &role,
                                  std::size_t index) {
       const auto child = appendTypedPatternText(childText, lineNo);
-      zeno::stage0::appendPatternGraph(
-          patternGraph_,
-          zeno::stage0::PatternEdge{
-              typedOrigin(lineNo), id, child, role, index});
+      zeno::stage0::PatternEdge edge{
+          typedOrigin(lineNo), id, child, role, index};
+      edge.childRole = structuredChildRole(role, index);
+      zeno::stage0::appendPatternGraph(patternGraph_, std::move(edge));
     };
     if (kind == "or") {
       const auto alternatives = splitTopLevelAlternatives(text);
@@ -7190,7 +7490,8 @@ private:
             {sourcePath_, moduleName_, owner, lineNo, 1},
             {parentExprId},
             std::move(child),
-            role});
+            role,
+            structuredChildRole(role)});
   }
 
   void emitExprAstEdge(const std::string &owner,
@@ -7482,6 +7783,7 @@ private:
 
   void appendTypedExprAstNode(const std::string &owner,
                               std::size_t begin,
+                              std::size_t end,
                               int lineNo,
                               const std::string &exprId,
                               zeno::stage0::ExpressionKind kind,
@@ -7489,13 +7791,13 @@ private:
     if (!typedExpressionNodeIds_.insert(owner + "|" + exprId).second) return;
     const int nodeLine = begin < tokens_.size() ? tokens_[begin].line : lineNo;
     const int nodeColumn = begin < tokens_.size() ? tokens_[begin].column : 1;
-    zeno::stage0::appendExpressionGraph(
-        expressionGraph_,
-        zeno::stage0::ExpressionNode{
-            {sourcePath_, moduleName_, owner, nodeLine, nodeColumn},
-            {exprId},
-            kind,
-            fact});
+    zeno::stage0::ExpressionNode node{
+        {sourcePath_, moduleName_, owner, nodeLine, nodeColumn},
+        {exprId},
+        kind,
+        fact};
+    populateExpressionPayload(node, begin, end);
+    zeno::stage0::appendExpressionGraph(expressionGraph_, std::move(node));
   }
 
   void emitExprAstNodeOnly(const std::string &owner,
@@ -7512,6 +7814,7 @@ private:
         begin < tokens_.size() ? tokens_[begin].line : lineNo);
     appendTypedExprAstNode(owner,
                            begin,
+                           end,
                            lineNo,
                            exprId,
                            typedExpressionKind(begin, end),
@@ -10528,6 +10831,7 @@ private:
         lineNo);
     appendTypedExprAstNode(owner,
                            begin,
+                           end,
                            lineNo,
                            exprId,
                            kind,
@@ -15141,6 +15445,14 @@ Options parseOptions(int argc, char **argv) {
     else if (arg == "--feature") options.feature = argValue(args, i, arg);
     else if (arg == "--diagnostic-format") options.diagnosticFormat = argValue(args, i, arg);
     else if (arg == "--emit") options.emit = argValue(args, i, arg);
+    else if (arg == "--output" || arg == "-o") options.output = argValue(args, i, arg);
+    else if (arg == "--header") options.bindgenHeader = argValue(args, i, arg);
+    else if (arg == "--module") options.bindgenModule = argValue(args, i, arg);
+    else if (arg == "--include") options.bindgenIncludePaths.push_back(argValue(args, i, arg));
+    else if (arg == "--define") options.bindgenDefinitions.push_back(argValue(args, i, arg));
+    else if (arg == "--clang-arg") options.bindgenClangArguments.push_back(argValue(args, i, arg));
+    else if (startsWith(arg, "-I") && arg.size() > 2) options.bindgenIncludePaths.push_back(arg.substr(2));
+    else if (startsWith(arg, "-D") && arg.size() > 2) options.bindgenDefinitions.push_back(arg.substr(2));
     else if (arg == "--release") options.release = true;
     else if (arg == "--frozen") options.frozen = true;
     else if (arg == "--update-lock") { options.updateLock = true; options.frozen = false; }
@@ -15181,6 +15493,7 @@ void printHelp() {
       << "  zeno check [path] [--diagnostic-format human|json]\n"
       << "  zeno build [path] [--emit mir|llvm-ir]\n"
       << "  zeno test [--stage mvp|full-spec] [--milestone M0-M9]\n"
+      << "  zeno bindgen c --header <header.h> --module <name> [--output <file>]\n"
       << "  zeno --version\n\n"
       << "Common options:\n"
       << "  --manifest <path> --workspace <path> --target <triple>\n"
@@ -15542,11 +15855,18 @@ std::optional<CheckedRuntimeNeed>
 checkedRuntimeNeed(const zeno::stage0::ExpressionNode &expression,
                    const zeno::stage0::ExpressionGraph &graph) {
   if (expression.kind != zeno::stage0::ExpressionKind::Call) return std::nullopt;
-  const std::string expected = "call:" + std::string(kNativeAllocatorRoundTripBuiltin);
-  if (expression.fact != expected) return std::nullopt;
+  const bool namesAllocatorBuiltin =
+      (expression.name &&
+       expression.name->value == kNativeAllocatorRoundTripBuiltin) ||
+      (expression.path && !expression.path->segments.empty() &&
+       expression.path->segments.back().value ==
+           kNativeAllocatorRoundTripBuiltin);
+  if (!namesAllocatorBuiltin) return std::nullopt;
   const bool hasArgument = std::any_of(
       graph.edges.begin(), graph.edges.end(), [&](const auto &edge) {
-        return edge.parent == expression.id && startsWith(edge.role, "arg");
+        return edge.parent == expression.id &&
+               edge.childRole.kind ==
+                   zeno::stage0::AstChildRoleKind::Argument;
       });
   return hasArgument ? std::nullopt
                      : std::optional<CheckedRuntimeNeed>{CheckedRuntimeNeed::Allocator};
@@ -16498,14 +16818,54 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package,
     return sourceRelativePathForMetadata(package, fs::path(origin.file)) + ":" +
            std::to_string(origin.line) + ":1";
   };
+  const auto structuredPathText = [](const zeno::stage0::AstPath &path) {
+    std::string text = path.absolute ? "::" : "";
+    for (std::size_t index = 0; index < path.segments.size(); ++index) {
+      if (index != 0) text += "::";
+      text += path.segments[index].value;
+    }
+    return text;
+  };
+  const auto structuredLiteralText = [](const zeno::stage0::AstLiteral &literal) {
+    return std::visit(
+        [](const auto &value) -> std::string {
+          using Value = std::decay_t<decltype(value)>;
+          if constexpr (std::is_same_v<Value, bool>) {
+            return value ? "true" : "false";
+          } else if constexpr (std::is_same_v<Value, char32_t>) {
+            return std::to_string(static_cast<std::uint32_t>(value));
+          } else if constexpr (std::is_same_v<Value, std::string>) {
+            return value;
+          } else {
+            return std::to_string(value);
+          }
+        },
+        literal.value);
+  };
   for (const auto &node : parsedAst.expressions.nodes) {
     const std::string module = node.origin.module.empty() ? "root" : node.origin.module;
     const std::string exprKind = zeno::stage0::legacyExpressionKind(node);
+    std::string structured;
+    if (node.literal) {
+      structured += " literal=" + structuredLiteralText(*node.literal);
+      if (!node.literal->suffix.empty()) {
+        structured += " literalSuffix=" + node.literal->suffix;
+      }
+    }
+    if (node.operation) {
+      structured += " operation=" +
+                    std::string(zeno::stage0::expressionOperatorName(
+                        *node.operation));
+    }
+    if (node.name) structured += " name=" + node.name->value;
+    if (node.path) structured += " path=" + structuredPathText(*node.path);
+    if (node.type) structured += " typeId=" + node.type->value;
     nodes.insert("ast.expr-node " + node.origin.owner + "." + node.id.value +
                  " module=" + module + " span=" + expressionSpan(node.origin) +
                  " exprId=" + node.id.value + " exprKind=" + exprKind +
-                 " fact=" + node.fact + " exprIdFact=" + node.id.value +
-                 " exprKindFact=" + exprKind + " factFact=" + node.fact);
+                 " fact=" + node.fact +
+                 " exprIdFact=" + node.id.value + " exprKindFact=" + exprKind +
+                 " factFact=" + node.fact + structured);
   }
   for (const auto &body : parsedAst.expressions.bodyNodes) {
     const std::string module = body.origin.module.empty() ? "root" : body.origin.module;
@@ -16520,12 +16880,23 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package,
     const std::string childId = std::visit(
         [](const auto &child) { return child.value; }, edge.child);
     const std::string childKind(zeno::stage0::legacyChildKind(edge.child));
+    std::string structuredRole =
+        " childRole=" +
+        std::string(zeno::stage0::childRoleName(edge.childRole.kind));
+    if (edge.childRole.index) {
+      structuredRole += " childIndex=" +
+                        std::to_string(*edge.childRole.index);
+    }
+    if (edge.childRole.name) {
+      structuredRole += " childName=" + edge.childRole.name->value;
+    }
     nodes.insert("ast.expr-edge " + edge.origin.owner + "." + edge.parent.value + "." + edge.role +
                  " module=" + module + " span=" + expressionSpan(edge.origin) +
                  " parentExprId=" + edge.parent.value + " childNodeId=" + childId +
                  " childKind=" + childKind + " role=" + edge.role +
                  " childKindFact=" + childKind + " childNodeIdFact=" + childId +
-                 " parentExprIdFact=" + edge.parent.value + " roleFact=" + edge.role);
+                 " parentExprIdFact=" + edge.parent.value + " roleFact=" + edge.role +
+                 structuredRole);
   }
   return nodes;
 }
@@ -20632,6 +21003,51 @@ structuredMirFunctionInputs(const ParsedPackageAst &ast) {
         std::move(body)});
   }
   return inputs;
+}
+
+zeno::stage0::semantic::PackageSemanticConfiguration
+packageSemanticConfiguration(
+    const BuildPackage &package, const ParsedPackageAst &ast,
+    const std::vector<fs::path> &sourceFiles) {
+  using namespace zeno::stage0;
+  using namespace zeno::stage0::semantic;
+
+  PackageSemanticConfiguration configuration;
+  configuration.packageName = package.name;
+  configuration.modulePath = SymbolPath{{package.name}};
+  const std::size_t entrySeparator = package.entry.rfind('.');
+  const std::string entryName =
+      entrySeparator == std::string::npos
+          ? (package.entry.empty() ? "main" : package.entry)
+          : package.entry.substr(entrySeparator + 1);
+  for (const auto &file : sourceFiles) {
+    if (file.extension() != ".zn") continue;
+    configuration.sources.emplace(file.generic_string(), readFile(file));
+  }
+
+  for (const auto &body : ast.statements.bodyNodes) {
+    if (body.kind != StatementBodyKind::Function) continue;
+    const DeclarationNode *match = nullptr;
+    bool ambiguous = false;
+    for (const auto &declaration : ast.declarations.nodes) {
+      if (declaration.kind != DeclarationKind::Function ||
+          declaration.name != body.origin.owner ||
+          declaration.origin.file != body.origin.file ||
+          declaration.origin.module != body.origin.module) {
+        continue;
+      }
+      if (match != nullptr) {
+        ambiguous = true;
+        break;
+      }
+      match = &declaration;
+    }
+    if (match == nullptr || ambiguous) continue;
+    configuration.functionBodies.push_back({match->id, body.id});
+    if (match->name == entryName)
+      configuration.cAbiFunctions.push_back(match->id);
+  }
+  return configuration;
 }
 
 std::string structuredMirOperandText(const zeno::stage0::MirOperand &operand) {
@@ -28816,6 +29232,66 @@ int commandCheck(const Options &options) {
   return diagnostics.empty() ? 0 : 1;
 }
 
+int commandBindgen(const Options &options) {
+  if (options.inputs.empty() || options.inputs.front() != "c") {
+    throw std::runtime_error(
+        "bindgen requires a frontend; stage0 supports only 'zeno bindgen c'");
+  }
+  if (options.inputs.size() > 2) {
+    throw std::runtime_error("bindgen c accepts at most one positional header");
+  }
+  std::string header = options.bindgenHeader;
+  if (header.empty() && options.inputs.size() == 2)
+    header = options.inputs[1];
+  if (header.empty())
+    throw std::runtime_error("bindgen c requires --header <header.h>");
+
+  zeno::stage0::CBindgenOptions bindgenOptions;
+  bindgenOptions.clangPath = ZENO_NATIVE_CLANG;
+  if (!options.bindgenModule.empty()) {
+    bindgenOptions.moduleName = options.bindgenModule;
+    if (!endsWith(bindgenOptions.moduleName, ".raw"))
+      bindgenOptions.moduleName += ".raw";
+  }
+  bindgenOptions.targetTriple = options.target;
+  for (const auto &path : options.bindgenIncludePaths)
+    bindgenOptions.includePaths.emplace_back(path);
+  bindgenOptions.definitions = options.bindgenDefinitions;
+  bindgenOptions.clangArguments = options.bindgenClangArguments;
+
+  const auto generated =
+      zeno::stage0::bindgenCHeaderFile(header, std::move(bindgenOptions));
+  if (!generated.succeeded()) {
+    std::vector<Diagnostic> diagnostics;
+    diagnostics.reserve(generated.diagnostics.size());
+    for (const auto &failure : generated.diagnostics) {
+      Diagnostic diagnostic;
+      diagnostic.code = "E0703";
+      diagnostic.message = failure.message;
+      diagnostic.stageName = "bindgen";
+      diagnostic.category = "abi";
+      diagnostic.span.file = failure.location.file.empty()
+                                 ? header
+                                 : failure.location.file;
+      diagnostic.span.line = static_cast<int>(
+          failure.location.line == 0 ? 1 : failure.location.line);
+      diagnostic.span.column = static_cast<int>(
+          failure.location.column == 0 ? 1 : failure.location.column);
+      diagnostic.span.startByte = failure.location.offset;
+      diagnostic.span.endByte = failure.location.offset;
+      diagnostics.push_back(std::move(diagnostic));
+    }
+    emitDiagnostics(diagnostics, options, std::cerr);
+    return 1;
+  }
+
+  if (options.output.empty())
+    std::cout << generated.source;
+  else
+    writeFile(options.output, generated.source);
+  return 0;
+}
+
 int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
   fs::path root = options.inputs.empty() ? fs::current_path() : fs::path(options.inputs.front());
   if (!options.manifest.empty()) {
@@ -28878,8 +29354,105 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
   const std::string linkRuntimeHash = setFingerprint(linkRuntime);
   std::set<std::string> nativeBodySources;
   const std::map<std::string, std::string> nativeFunctions = nativeI32FunctionIrDefinitions(package, &nativeBodySources);
+  const auto semanticSourceFiles = buildSourceFiles(package);
+  const ParsedPackageAst semanticSourceAst =
+      parsePackageAst(package.root, package.name, semanticSourceFiles);
+  auto packageSemanticInput =
+      zeno::stage0::semantic::buildPackageSemanticInput(
+          semanticSourceAst.declarations, semanticSourceAst.types,
+          semanticSourceAst.patterns, semanticSourceAst.expressions,
+          semanticSourceAst.statements,
+          packageSemanticConfiguration(package, semanticSourceAst,
+                                       semanticSourceFiles));
+  std::optional<zeno::stage0::semantic::SemanticDriverResult>
+      packageSemanticResult;
+  if (packageSemanticInput.accepted()) {
+    auto lowered = packageSemanticInput.run();
+    if (lowered && lowered->accepted() && lowered->llvmLowering &&
+        lowered->monomorphization) {
+      packageSemanticResult = std::move(*lowered);
+    } else if (options.verbose && lowered) {
+      std::cerr << "zeno build: package semantic driver rejected input";
+      if (lowered->failedStage)
+        std::cerr << " at stage "
+                  << static_cast<int>(*lowered->failedStage);
+      std::cerr << "\n";
+      for (const auto &diagnostic : lowered->diagnostics)
+        std::cerr << "  " << diagnostic.message << "\n";
+      if (lowered->typeCheck)
+        for (const auto &diagnostic : lowered->typeCheck->diagnostics) {
+          std::cerr << "  " << diagnostic.message;
+          if (diagnostic.hirExpression)
+            std::cerr << " hir-expression="
+                      << diagnostic.hirExpression->value;
+          std::cerr << "\n";
+        }
+      if (lowered->semanticPipeline)
+        for (const auto &diagnostic : lowered->semanticPipeline->diagnostics)
+          std::cerr << "  " << diagnostic.message << "\n";
+    }
+  } else if (options.verbose) {
+    std::cerr << "zeno build: package semantic input rejected parser graphs\n";
+    for (const auto &diagnostic : packageSemanticInput.diagnostics)
+      std::cerr << "  " << diagnostic.nodeId << ": "
+                << diagnostic.message << "\n";
+  }
+
+  std::optional<zeno::stage0::StructuredMirLoweringResult>
+      packageStructuredMir;
+  std::optional<zeno::stage0::semantic::StructuredVerifiedLlvmResult>
+      verifiedSemanticLlvm;
+  if (!packageSemanticResult) {
+    packageStructuredMir = zeno::stage0::lowerStructuredMir(
+        semanticSourceAst.expressions,
+        structuredMirFunctionInputs(semanticSourceAst));
+  }
+  if (packageStructuredMir && packageStructuredMir->accepted() &&
+      packageStructuredMir->module.findFunction(entryFunctionName(package)) !=
+          nullptr) {
+    const std::string semanticSourceFile =
+        semanticSourceFiles.empty() ? package.manifest.string()
+                                    : semanticSourceFiles.front().string();
+    zeno::stage0::semantic::StructuredSemanticAdapterOptions adapterOptions;
+    adapterOptions.span = {
+        semanticSourceFile,
+        {0, 1, 1},
+        {1, 1, 2}};
+    adapterOptions.modulePath = {{package.name}};
+    for (const auto &function : packageStructuredMir->module.functions) {
+      adapterOptions.cAbiFunctions.push_back(function.name);
+    }
+    auto lowered =
+        zeno::stage0::semantic::lowerStructuredMirToVerifiedLlvm(
+            packageStructuredMir->module, adapterOptions);
+    if (lowered.accepted()) verifiedSemanticLlvm = std::move(lowered);
+  }
+  const bool usesPackageSemanticDriver = packageSemanticResult.has_value();
+  const bool usesVerifiedSemanticBackend =
+      usesPackageSemanticDriver || verifiedSemanticLlvm.has_value();
+  const std::string semanticBackendName =
+      usesPackageSemanticDriver
+          ? "package-semantic-driver-verified-llvm"
+          : (verifiedSemanticLlvm
+                 ? "structured-semantic-mir-verified-llvm"
+                 : "legacy-native-lowering");
+  if (usesVerifiedSemanticBackend) {
+    nativeBodySources.clear();
+    if (usesPackageSemanticDriver) {
+      for (const auto &function :
+           packageSemanticResult->monomorphization->module.mir.functions) {
+        nativeBodySources.insert(function.name + ":package-semantic-driver");
+      }
+    } else {
+      for (const auto &function : packageStructuredMir->module.functions) {
+        nativeBodySources.insert(function.name +
+                                 ":semantic-mir-verified-llvm");
+      }
+    }
+  }
   const bool canLinkNativeExecutable = package.kind == "application" && target == hostTriple() &&
-                                       nativeFunctions.count(entryFunctionName(package)) != 0;
+                                       (usesVerifiedSemanticBackend ||
+                                        nativeFunctions.count(entryFunctionName(package)) != 0);
   const std::string buildHash = buildFingerprint(package,
                                                  target,
                                                  profile,
@@ -28906,45 +29479,107 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
   std::vector<fs::path> linkedLibraryArchives;
   std::set<std::string> linkedLibraryFacts;
   std::vector<std::string> linkedLibraryOrderFacts;
+  std::vector<std::string> parallelBuildStarted;
+  std::vector<std::string> parallelBuildCompleted;
   std::set<fs::path> visitedLinkDependencies;
-  std::function<int(const fs::path &)> buildLinkDependency = [&](const fs::path &dependencyRoot) -> int {
+  std::map<std::string, fs::path> linkDependencyRoots;
+  std::map<std::string, std::vector<std::string>> linkDependencyEdges;
+  std::vector<std::string> linkDependencyOrder;
+  bool invalidLinkDependencyGraph = false;
+  std::function<void(const fs::path &)> collectLinkDependency =
+      [&](const fs::path &dependencyRoot) {
     const fs::path canonicalRoot = stableAbsolutePath(dependencyRoot);
-    if (visitedLinkDependencies.count(canonicalRoot)) return 0;
+    if (visitedLinkDependencies.count(canonicalRoot)) return;
     visitedLinkDependencies.insert(canonicalRoot);
 
     const BuildPackage dependencyPackage = readBuildPackage(dependencyRoot);
     if (dependencyPackage.kind == "library") {
-      Options dependencyOptions = options;
-      dependencyOptions.command = "build";
-      dependencyOptions.inputs = {dependencyRoot.string()};
-      dependencyOptions.manifest.clear();
-      dependencyOptions.target = target;
-      dependencyOptions.profile = profile;
-      dependencyOptions.updateLock = false;
-      if (commandBuild(dependencyOptions, nullptr) != 0) return 1;
-
-      const fs::path archive = outRoot / "lib" / ("lib" + dependencyPackage.name + ".a");
-      linkedLibraryArchives.push_back(archive);
-      const std::string archiveFact = dependencyPackage.name + ":" + fs::relative(archive, outRoot).string();
-      linkedLibraryFacts.insert(archiveFact);
-      linkedLibraryOrderFacts.push_back(archiveFact);
+      const auto [existing, inserted] =
+          linkDependencyRoots.emplace(dependencyPackage.name, canonicalRoot);
+      if (!inserted && existing->second != canonicalRoot) {
+        std::cerr << "zeno build: duplicate path dependency package name "
+                  << dependencyPackage.name << "\n";
+        invalidLinkDependencyGraph = true;
+        return;
+      }
+      linkDependencyOrder.push_back(dependencyPackage.name);
     }
 
     const PackageInfo dependencyInfo = parsePackageInfo(dependencyRoot);
     for (const auto &[key, transitiveRoot] : dependencyInfo.dependencies) {
       (void)key;
-      if (buildLinkDependency(transitiveRoot) != 0) return 1;
+      const BuildPackage transitivePackage = readBuildPackage(transitiveRoot);
+      if (dependencyPackage.kind == "library" &&
+          transitivePackage.kind == "library") {
+        linkDependencyEdges[dependencyPackage.name].push_back(
+            transitivePackage.name);
+      }
+      collectLinkDependency(transitiveRoot);
     }
-    return 0;
   };
   if (package.kind == "application") {
     const PackageInfo packageInfo = parsePackageInfo(package.root);
     for (const auto &[key, dependencyRoot] : packageInfo.dependencies) {
       (void)key;
-      if (buildLinkDependency(dependencyRoot) != 0) {
-        std::cerr << "zeno build: path dependency archive generation failed\n";
-        return 1;
+      collectLinkDependency(dependencyRoot);
+    }
+    if (invalidLinkDependencyGraph) return 1;
+
+    std::vector<zeno::stage0::ParallelTask> dependencyTasks;
+    dependencyTasks.reserve(linkDependencyRoots.size());
+    for (const auto &[dependencyName, dependencyRoot] : linkDependencyRoots) {
+      auto dependencies = linkDependencyEdges[dependencyName];
+      std::sort(dependencies.begin(), dependencies.end());
+      dependencies.erase(std::unique(dependencies.begin(), dependencies.end()),
+                         dependencies.end());
+      dependencyTasks.push_back(zeno::stage0::ParallelTask{
+          dependencyName,
+          std::move(dependencies),
+          [&, dependencyName, dependencyRoot] {
+            Options dependencyOptions = options;
+            dependencyOptions.command = "build";
+            dependencyOptions.inputs = {dependencyRoot.string()};
+            dependencyOptions.manifest.clear();
+            dependencyOptions.target = target;
+            dependencyOptions.profile = profile;
+            dependencyOptions.updateLock = false;
+            zeno::stage0::ParallelTaskResult result;
+            if (commandBuild(dependencyOptions, nullptr) != 0) {
+              result.success = false;
+              result.diagnostics.push_back(
+                  {dependencyName,
+                   (dependencyRoot / "Zeno.toml").string(),
+                   0,
+                   "PB0001",
+                   "error",
+                   "path dependency build failed"});
+            }
+            return result;
+          }});
+    }
+    const auto scheduled = zeno::stage0::scheduleParallel(dependencyTasks);
+    parallelBuildStarted = scheduled.startedPackages;
+    parallelBuildCompleted = scheduled.completedPackages;
+    if (!scheduled.succeeded()) {
+      for (const auto &diagnostic : scheduled.diagnostics) {
+        std::cerr << diagnostic.package << ":" << diagnostic.file << ":"
+                  << diagnostic.offset << ": " << diagnostic.code << " "
+                  << diagnostic.message << "\n";
       }
+      std::cerr << "zeno build: path dependency archive generation failed\n";
+      return 1;
+    }
+
+    std::set<std::string> linkedNames;
+    for (const auto &dependencyName : linkDependencyOrder) {
+      if (!linkedNames.insert(dependencyName).second) continue;
+      const fs::path archive =
+          outRoot / "lib" / ("lib" + dependencyName + ".a");
+      linkedLibraryArchives.push_back(archive);
+      const std::string archiveFact =
+          dependencyName + ":" + fs::relative(archive, outRoot).string();
+      linkedLibraryFacts.insert(archiveFact);
+      linkedLibraryOrderFacts.push_back(archiveFact);
     }
   }
   Stage0RuntimeArtifact runtimeArtifact;
@@ -28970,7 +29605,12 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
   objectCacheKey.targetTriple = target;
   objectCacheKey.profile = profile;
   objectCacheKey.compilerIdentity =
-      std::string("zeno-stage0 0.1.0;llvm=") + ZENO_LLVM_VERSION;
+      std::string("zeno-stage0 0.1.0;llvm=") + ZENO_LLVM_VERSION +
+      ";backend=" +
+      (usesPackageSemanticDriver
+           ? "package-semantic-driver-v3"
+           : (verifiedSemanticLlvm ? "structured-semantic-v1"
+                                   : "legacy-native-v1"));
   objectCacheKey.abiFingerprint = buildHash;
   for (const auto &dependency : dependencyPackages) {
     objectCacheKey.dependencies.push_back(
@@ -28984,6 +29624,9 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
       objectCache.lookup(objectCacheKey);
   bool objectCacheHit = objectCacheLookup.hit() &&
                         !objectCacheLookup.entry->artifact.empty();
+  const bool semanticCacheReplay =
+      objectCacheHit && !objectCacheLookup.entry->semanticMir.empty() &&
+      !objectCacheLookup.entry->llvmIr.empty();
   std::string objectCacheStatus;
   switch (objectCacheLookup.status) {
   case zeno::stage0::IncrementalCacheLookupStatus::Hit:
@@ -29044,6 +29687,14 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
        << zeno::stage0::IncrementalCache::fingerprint(objectCacheKey)
        << "\"\n"
        << "incrementalObjectCacheStatus = \"" << objectCacheStatus << "\"\n"
+       << "incrementalSemanticCacheReplay = "
+       << (semanticCacheReplay ? "true" : "false") << "\n"
+       << "semanticBackend = \""
+       << semanticBackendName
+       << "\"\n"
+       << "semanticIrVerifier = \""
+       << (usesVerifiedSemanticBackend ? "accepted" : "not-authoritative")
+       << "\"\n"
        << "builtinCore = \"stage0-declarations\"\n"
        << "builtinPackages = " << joinedSet(builtinFacts) << "\n"
        << "builtinPublicApi = " << joinedSet(builtinApiFacts) << "\n"
@@ -29059,6 +29710,8 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
        << "runtimeLinkFlags = " << joinedVector(runtimeArtifact.linkFlags) << "\n"
        << "linkedLibraries = " << joinedSet(linkedLibraryFacts) << "\n"
        << "linkedLibraryOrder = " << joinedVector(linkedLibraryOrderFacts) << "\n"
+       << "parallelBuildStarted = " << joinedVector(parallelBuildStarted) << "\n"
+       << "parallelBuildCompleted = " << joinedVector(parallelBuildCompleted) << "\n"
        << "mirArtifact = \"mir/" << package.name << ".mir\"\n"
        << "llvmIrArtifact = \"ir/" << package.name << ".ll\"\n"
        << "objectArtifact = \"obj/" << package.name << ".o\"\n"
@@ -29173,8 +29826,83 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
     (void)functionName;
     nativeIrDefinitions += definition;
   }
-  writeFile(outRoot / "mir" / (package.name + ".mir"), mirArtifact);
-  writeFile(outRoot / "ir" / (package.name + ".ll"), llvmIrArtifact + nativeIrDefinitions);
+  std::string emittedMirArtifact = mirArtifact;
+  std::string emittedLlvmArtifact = llvmIrArtifact + nativeIrDefinitions;
+  if (usesPackageSemanticDriver) {
+    emittedMirArtifact =
+        "semantic-ir verified\n" +
+        zeno::stage0::semantic::serializeSemanticIr(
+            packageSemanticResult->monomorphization->module);
+    emittedLlvmArtifact = packageSemanticResult->llvmLowering->ir;
+  } else if (verifiedSemanticLlvm) {
+    emittedMirArtifact =
+        "semantic-ir verified\n" +
+        zeno::stage0::semantic::serializeSemanticIr(
+            *verifiedSemanticLlvm->module);
+    emittedLlvmArtifact = verifiedSemanticLlvm->ir;
+  }
+  if (semanticCacheReplay) {
+    emittedMirArtifact = objectCacheLookup.entry->semanticMir;
+    emittedLlvmArtifact = objectCacheLookup.entry->llvmIr;
+  }
+  if (usesPackageSemanticDriver && package.kind == "application" &&
+      !contains(emittedLlvmArtifact, "define i32 @main(")) {
+    const std::string entry = entryFunctionName(package);
+    const auto &mirFunctions =
+        packageSemanticResult->monomorphization->module.mir.functions;
+    const auto found = std::find_if(
+        mirFunctions.begin(), mirFunctions.end(), [&](const auto &function) {
+          return function.name == entry || endsWith(function.name, "::" + entry);
+        });
+    if (found != mirFunctions.end() && found->name != "main") {
+      emittedLlvmArtifact +=
+          "\n; hosted C entry thunk\n"
+          "define i32 @main() {\n"
+          "entry:\n"
+          "  %result = call i32 @\"" + found->name + "\"()\n"
+          "  ret i32 %result\n"
+          "}\n";
+    }
+  }
+  if (usesPackageSemanticDriver && package.kind == "library") {
+    for (const auto &function :
+         packageSemanticResult->monomorphization->module.mir.functions) {
+      const std::size_t separator = function.name.rfind("::");
+      const std::string exportName =
+          separator == std::string::npos
+              ? function.name
+              : function.name.substr(separator + 2);
+      if (exportName == function.name ||
+          contains(emittedLlvmArtifact,
+                   "define i32 @" + exportName + "(")) {
+        continue;
+      }
+      std::vector<const zeno::stage0::semantic::MirLocal *> parameters;
+      for (const auto &local : function.locals) {
+        if (local.kind == zeno::stage0::semantic::MirLocalKind::Parameter)
+          parameters.push_back(&local);
+      }
+      std::sort(parameters.begin(), parameters.end(),
+                [](const auto *left, const auto *right) {
+                  return left->id.value < right->id.value;
+                });
+      emittedLlvmArtifact += "\n; package C ABI export thunk\ndefine i32 @" +
+                             exportName + "(";
+      for (std::size_t index = 0; index < parameters.size(); ++index) {
+        if (index != 0) emittedLlvmArtifact += ", ";
+        emittedLlvmArtifact += "i32 %arg" + std::to_string(index);
+      }
+      emittedLlvmArtifact += ") {\nentry:\n  %result = call i32 @\"" +
+                             function.name + "\"(";
+      for (std::size_t index = 0; index < parameters.size(); ++index) {
+        if (index != 0) emittedLlvmArtifact += ", ";
+        emittedLlvmArtifact += "i32 %arg" + std::to_string(index);
+      }
+      emittedLlvmArtifact += ")\n  ret i32 %result\n}\n";
+    }
+  }
+  writeFile(outRoot / "mir" / (package.name + ".mir"), emittedMirArtifact);
+  writeFile(outRoot / "ir" / (package.name + ".ll"), emittedLlvmArtifact);
 
   const fs::path objectPath = outRoot / "obj" / (package.name + ".o");
   const fs::path clangLog = outRoot / "obj" / (package.name + ".clang.log");
@@ -29194,6 +29922,8 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
     }
     const std::string objectBytes = readFile(objectPath);
     zeno::stage0::IncrementalCacheEntry cacheEntry;
+    cacheEntry.semanticMir = emittedMirArtifact;
+    cacheEntry.llvmIr = emittedLlvmArtifact;
     cacheEntry.artifact.assign(objectBytes.begin(), objectBytes.end());
     const auto storeResult = objectCache.store(objectCacheKey,
                                                 std::move(cacheEntry));
@@ -29880,6 +30610,10 @@ bool verifyBuildArtifact(const TestCase &test, const Options &options, std::stri
     }
   }
   if (test.metadata.objectCacheReuse) {
+    const fs::path cachedMirPath = outRoot / "mir" / (package.name + ".mir");
+    const fs::path cachedLlvmPath = outRoot / "ir" / (package.name + ".ll");
+    const std::string cachedMir = readFile(cachedMirPath);
+    const std::string cachedLlvm = readFile(cachedLlvmPath);
     if (commandBuild(buildOptions, nullptr) != 0) {
       failure = "second zeno build failed for object-cache reuse check";
       return false;
@@ -29890,8 +30624,18 @@ bool verifyBuildArtifact(const TestCase &test, const Options &options, std::stri
       failure = "second build did not report an incremental object cache hit";
       return false;
     }
+    if (!contains(rebuiltMeta,
+                  "incrementalSemanticCacheReplay = true")) {
+      failure = "second build did not replay cached semantic MIR and LLVM IR";
+      return false;
+    }
     if (readFile(objectPath) != objectBytes) {
       failure = "incremental object cache changed the restored native object";
+      return false;
+    }
+    if (readFile(cachedMirPath) != cachedMir ||
+        readFile(cachedLlvmPath) != cachedLlvm) {
+      failure = "incremental semantic cache changed MIR or LLVM IR";
       return false;
     }
     const fs::path clangLog =
@@ -30150,6 +30894,7 @@ int run(int argc, char **argv) {
   if (options.command == "check") return commandCheck(options);
   if (options.command == "build") return commandBuild(options);
   if (options.command == "test") return commandTest(options);
+  if (options.command == "bindgen") return commandBindgen(options);
   std::cerr << "unknown command: " << options.command << "\n";
   return 2;
 }

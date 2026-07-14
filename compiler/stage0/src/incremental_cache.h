@@ -42,6 +42,8 @@ struct IncrementalCacheDiagnostic {
 };
 
 struct IncrementalCacheEntry {
+  std::string semanticMir;
+  std::string llvmIr;
   std::vector<std::uint8_t> artifact;
   std::vector<IncrementalCacheDiagnostic> diagnostics;
 

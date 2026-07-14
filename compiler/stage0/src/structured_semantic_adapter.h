@@ -19,6 +19,7 @@ enum class StructuredSemanticAdapterDiagnosticCode : std::uint8_t {
   InvalidBasicBlock,
   InvalidOperand,
   InvalidInstruction,
+  InvalidCall,
   UnsupportedInstruction,
   InvalidControlFlow,
   SemanticIrRejected,
@@ -31,8 +32,7 @@ struct StructuredSemanticAdapterDiagnostic {
   std::string block;
   std::string message;
 
-  auto operator<=>(const StructuredSemanticAdapterDiagnostic &) const =
-      default;
+  auto operator<=>(const StructuredSemanticAdapterDiagnostic &) const = default;
 };
 
 struct StructuredSemanticGoto {
@@ -81,9 +81,9 @@ struct StructuredSemanticAdapterResult {
 
 // Structured MIR currently has only a return terminator. Explicit goto/switch
 // records in options replace that return for the named source block.
-[[nodiscard]] StructuredSemanticAdapterResult adaptStructuredMirToSemantic(
-    const StructuredMirModule &module,
-    const StructuredSemanticAdapterOptions &options);
+[[nodiscard]] StructuredSemanticAdapterResult
+adaptStructuredMirToSemantic(const StructuredMirModule &module,
+                             const StructuredSemanticAdapterOptions &options);
 
 struct StructuredVerifiedLlvmResult {
   std::optional<SemanticIrModule> module;

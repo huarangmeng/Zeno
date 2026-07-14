@@ -1,6 +1,7 @@
 #include "mir_cfg_lowering.h"
 
 #include <algorithm>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,17 +21,6 @@ static_assert(std::variant_size_v<HirStatementPayload> == 2,
               "update CFG lowering for the new HIR statement variant");
 static_assert(std::variant_size_v<HirPatternPayload> == 8,
               "update CFG lowering for the new HIR pattern variant");
-
-const char *unsupportedControlName(MirUnsupportedHirControl control) {
-  switch (control) {
-  case MirUnsupportedHirControl::While: return "while";
-  case MirUnsupportedHirControl::For: return "for";
-  case MirUnsupportedHirControl::Try: return "try";
-  case MirUnsupportedHirControl::Break: return "break";
-  case MirUnsupportedHirControl::Continue: return "continue";
-  }
-  return "unknown";
-}
 
 class MirCfgLowerer {
 public:
@@ -79,8 +69,7 @@ private:
                 std::optional<HirExpressionId> expression = std::nullopt,
                 std::optional<HirPatternId> pattern = std::nullopt) {
     diagnostics_.push_back({code, span, hirFunction_.id, rootBody_.id,
-                            expression, pattern, std::nullopt,
-                            std::move(message)});
+                            expression, pattern, std::move(message)});
   }
 
   void validateInput() {
@@ -120,6 +109,20 @@ private:
     const auto *primitive =
         node == nullptr ? nullptr : std::get_if<HirPrimitiveType>(&node->payload);
     return primitive != nullptr && primitive->kind == HirPrimitiveKind::Unit;
+  }
+
+  bool isBoolType(HirTypeId type) const {
+    const auto *node = module_.find(type);
+    const auto *primitive =
+        node == nullptr ? nullptr : std::get_if<HirPrimitiveType>(&node->payload);
+    return primitive != nullptr && primitive->kind == HirPrimitiveKind::Bool;
+  }
+
+  bool isNeverType(HirTypeId type) const {
+    const auto *node = module_.find(type);
+    const auto *primitive =
+        node == nullptr ? nullptr : std::get_if<HirPrimitiveType>(&node->payload);
+    return primitive != nullptr && primitive->kind == HirPrimitiveKind::Never;
   }
 
   MirLocalId addLocal(const SourceSpan &span, std::string name, HirTypeId type,
@@ -519,30 +522,589 @@ private:
                 -> std::optional<MirBasicBlockId> {
               return lowerMatch(*expression, value, current);
             },
-            [&](const HirReturnExpression &value)
+            [&](const HirControlExpression &value)
+                -> std::optional<MirBasicBlockId> {
+              return lowerControl(*expression, value, current);
+            }},
+        expression->payload);
+  }
+
+  const HirBody *validateLoopBody(const HirExpression &expression,
+                                  HirBodyId bodyId,
+                                  std::string_view loopName) {
+    if (!isUnitType(expression.type)) {
+      diagnose(MirCfgDiagnosticCode::InvalidValue, expression.span,
+               std::string(loopName) + " expression requires Unit type",
+               expression.id);
+      return nullptr;
+    }
+    const auto *body = module_.find(bodyId);
+    if (body == nullptr) {
+      diagnose(MirCfgDiagnosticCode::DanglingReference, expression.span,
+               std::string(loopName) + " body is dangling", expression.id);
+      return nullptr;
+    }
+    if (body->tail) {
+      const auto *tail = module_.find(*body->tail);
+      if (tail == nullptr) {
+        diagnose(MirCfgDiagnosticCode::DanglingReference, body->span,
+                 std::string(loopName) + " body tail is dangling",
+                 expression.id);
+        return nullptr;
+      }
+      if (!isUnitType(tail->type) && !isNeverType(tail->type)) {
+        diagnose(MirCfgDiagnosticCode::InvalidValue, tail->span,
+                 std::string(loopName) +
+                     " body must complete with Unit or Never",
+                 expression.id);
+        return nullptr;
+      }
+    }
+    return body;
+  }
+
+  std::optional<MirBasicBlockId>
+  lowerLoopTransfer(const HirExpression &expression, MirBasicBlockId current,
+                    MirLoopTransferKind transfer) {
+    auto resolved = loopContext_.target(transfer, expression.span);
+    if (!resolved.accepted()) {
+      if (resolved.diagnostic) {
+        resolved.diagnostic->function = hirFunction_.id;
+        resolved.diagnostic->body = rootBody_.id;
+        resolved.diagnostic->expression = expression.id;
+        diagnostics_.push_back(std::move(*resolved.diagnostic));
+      }
+      return std::nullopt;
+    }
+    terminate(current, expression.span,
+              MirGotoTerminator{MirEdge{*resolved.target,
+                                        MirEdgeKind::Normal}});
+    return std::nullopt;
+  }
+
+  std::optional<MirBasicBlockId>
+  lowerWhile(const HirExpression &expression, const HirWhileExpression &value,
+             MirBasicBlockId current) {
+    const auto *condition = module_.find(value.condition);
+    const auto *body = validateLoopBody(expression, value.body, "while");
+    if (condition == nullptr) {
+      diagnose(MirCfgDiagnosticCode::DanglingReference, expression.span,
+               "while condition is dangling", expression.id);
+      return std::nullopt;
+    }
+    if (!isBoolType(condition->type)) {
+      diagnose(MirCfgDiagnosticCode::InvalidValue, condition->span,
+               "while condition requires Bool type", expression.id);
+      return std::nullopt;
+    }
+    if (body == nullptr)
+      return std::nullopt;
+
+    const auto conditionBlock = addBlock(condition->span, false);
+    terminate(current, expression.span,
+              MirGotoTerminator{MirEdge{conditionBlock, MirEdgeKind::Normal}});
+    auto conditionFlow = lowerExpression(value.condition, conditionBlock);
+    const auto conditionValue = operand(value.condition);
+    if (!conditionFlow || !conditionValue)
+      return std::nullopt;
+
+    const auto bodyBlock = addBlock(body->span, false);
+    const auto exitBlock = addBlock(expression.span, false);
+    terminate(*conditionFlow, condition->span,
+              MirSwitchIntTerminator{
+                  *conditionValue,
+                  {{HirConstValue{true},
+                    MirEdge{bodyBlock, MirEdgeKind::Normal}}},
+                  MirEdge{exitBlock, MirEdgeKind::Normal}});
+
+    loopContext_.push(
+        {exitBlock, conditionBlock, cleanupContext_.size()});
+    const auto bodyFlow = lowerBody(*body, bodyBlock, std::nullopt);
+    const bool popped = loopContext_.pop();
+    if (!popped) {
+      diagnose(MirCfgDiagnosticCode::InternalInvariant, expression.span,
+               "while loop scope was lost during CFG lowering",
+               expression.id);
+      return std::nullopt;
+    }
+    if (bodyFlow) {
+      terminate(*bodyFlow, body->span,
+                MirGotoTerminator{
+                    MirEdge{conditionBlock, MirEdgeKind::Normal}});
+    }
+    emitUnit(exitBlock, expression.span, temporary(expression),
+             expression.type);
+    return exitBlock;
+  }
+
+  bool validateForPattern(HirPatternId id, bool iteratorPattern,
+                          const SourceSpan &span,
+                          HirExpressionId expression) {
+    const auto *pattern = module_.find(id);
+    if (pattern == nullptr) {
+      diagnose(MirCfgDiagnosticCode::InvalidForIteratorContract, span,
+               iteratorPattern ? "for iterator binding pattern is dangling"
+                               : "for item pattern is dangling",
+               expression, id);
+      return false;
+    }
+    if (!iteratorPattern &&
+        std::holds_alternative<HirWildcardPattern>(pattern->payload))
+      return true;
+    const auto *binding = std::get_if<HirBindingPattern>(&pattern->payload);
+    if (binding == nullptr || binding->subpattern) {
+      diagnose(
+          MirCfgDiagnosticCode::InvalidForIteratorContract, pattern->span,
+          iteratorPattern
+              ? "for iterator contract requires one plain binding pattern"
+              : "for item contract supports only wildcard or plain binding",
+          expression, id);
+      return false;
+    }
+    return true;
+  }
+
+  bool bindForPattern(HirPatternId pattern, HirExpressionId source,
+                      MirBasicBlockId current, bool allowWildcard) {
+    const auto *node = module_.find(pattern);
+    if (node == nullptr)
+      return false;
+    if (allowWildcard &&
+        std::holds_alternative<HirWildcardPattern>(node->payload))
+      return true;
+    const auto local = ensureBindingLocal(pattern);
+    if (!local)
+      return false;
+    emit(current, node->span, MirStorageLiveStatement{*local});
+    return assignExpression(current, node->span, *local, source);
+  }
+
+  std::optional<MirBasicBlockId>
+  lowerFor(const HirExpression &expression, const HirForExpression &value,
+           MirBasicBlockId current) {
+    const auto &contract = value.iterator;
+    const auto *body = validateLoopBody(expression, value.body, "for");
+    const auto *initialize = module_.find(contract.initialize);
+    const auto *hasNext = module_.find(contract.hasNext);
+    const auto *next = module_.find(contract.next);
+    const auto *iteratorPattern = module_.find(contract.iteratorPattern);
+    const auto *itemPattern = module_.find(value.itemPattern);
+    bool valid = body != nullptr;
+    valid = validateForPattern(contract.iteratorPattern, true, expression.span,
+                               expression.id) &&
+            valid;
+    valid = validateForPattern(value.itemPattern, false, expression.span,
+                               expression.id) &&
+            valid;
+    if (contract.initialize == contract.hasNext ||
+        contract.initialize == contract.next ||
+        contract.hasNext == contract.next) {
+      diagnose(MirCfgDiagnosticCode::InvalidForIteratorContract,
+               expression.span,
+               "for iterator contract requires distinct initialize, "
+               "has-next, and next expressions",
+               expression.id);
+      valid = false;
+    }
+    if (initialize == nullptr || hasNext == nullptr || next == nullptr) {
+      diagnose(MirCfgDiagnosticCode::InvalidForIteratorContract,
+               expression.span,
+               "for iterator contract contains a dangling expression",
+               expression.id);
+      valid = false;
+    }
+    if (hasNext != nullptr && !isBoolType(hasNext->type)) {
+      diagnose(MirCfgDiagnosticCode::InvalidForIteratorContract,
+               hasNext->span,
+               "for iterator has-next expression requires Bool type",
+               expression.id);
+      valid = false;
+    }
+    if (initialize != nullptr && iteratorPattern != nullptr &&
+        initialize->type != iteratorPattern->type) {
+      diagnose(MirCfgDiagnosticCode::InvalidForIteratorContract,
+               initialize->span,
+               "for iterator initializer type does not match its binding",
+               expression.id, contract.iteratorPattern);
+      valid = false;
+    }
+    if (next != nullptr && itemPattern != nullptr &&
+        next->type != itemPattern->type) {
+      diagnose(MirCfgDiagnosticCode::InvalidForIteratorContract, next->span,
+               "for iterator next type does not match the item pattern",
+               expression.id, value.itemPattern);
+      valid = false;
+    }
+    if (!valid)
+      return std::nullopt;
+
+    auto initialized = lowerExpression(contract.initialize, current);
+    if (!initialized ||
+        !bindForPattern(contract.iteratorPattern, contract.initialize,
+                        *initialized, false))
+      return std::nullopt;
+
+    const auto conditionBlock = addBlock(hasNext->span, false);
+    terminate(*initialized, expression.span,
+              MirGotoTerminator{MirEdge{conditionBlock, MirEdgeKind::Normal}});
+    auto conditionFlow = lowerExpression(contract.hasNext, conditionBlock);
+    const auto conditionValue = operand(contract.hasNext);
+    if (!conditionFlow || !conditionValue)
+      return std::nullopt;
+
+    const auto bodyBlock = addBlock(body->span, false);
+    const auto exitBlock = addBlock(expression.span, false);
+    terminate(*conditionFlow, hasNext->span,
+              MirSwitchIntTerminator{
+                  *conditionValue,
+                  {{HirConstValue{true},
+                    MirEdge{bodyBlock, MirEdgeKind::Normal}}},
+                  MirEdge{exitBlock, MirEdgeKind::Normal}});
+
+    loopContext_.push(
+        {exitBlock, conditionBlock, cleanupContext_.size()});
+    auto itemFlow = lowerExpression(contract.next, bodyBlock);
+    if (itemFlow &&
+        !bindForPattern(value.itemPattern, contract.next, *itemFlow, true))
+      itemFlow = std::nullopt;
+    const auto bodyFlow = itemFlow
+                              ? lowerBody(*body, *itemFlow, std::nullopt)
+                              : std::optional<MirBasicBlockId>{};
+    const bool popped = loopContext_.pop();
+    if (!popped) {
+      diagnose(MirCfgDiagnosticCode::InternalInvariant, expression.span,
+               "for loop scope was lost during CFG lowering", expression.id);
+      return std::nullopt;
+    }
+    if (bodyFlow) {
+      terminate(*bodyFlow, body->span,
+                MirGotoTerminator{
+                    MirEdge{conditionBlock, MirEdgeKind::Normal}});
+    }
+    if (!diagnostics_.empty())
+      return std::nullopt;
+    emitUnit(exitBlock, expression.span, temporary(expression),
+             expression.type);
+    return exitBlock;
+  }
+
+  const HirBody *validateTryBody(const HirExpression &expression,
+                                 HirBodyId bodyId,
+                                 std::string_view branchName) {
+    const auto *body = module_.find(bodyId);
+    if (body == nullptr) {
+      diagnose(MirCfgDiagnosticCode::InvalidTryContract, expression.span,
+               std::string("try ") + std::string(branchName) +
+                   " body is dangling",
+               expression.id);
+      return nullptr;
+    }
+    if (!body->tail) {
+      if (!isUnitType(expression.type)) {
+        diagnose(MirCfgDiagnosticCode::InvalidTryContract, body->span,
+                 std::string("try ") + std::string(branchName) +
+                     " body without a tail requires Unit result type",
+                 expression.id);
+        return nullptr;
+      }
+      return body;
+    }
+    const auto *tail = module_.find(*body->tail);
+    if (tail == nullptr) {
+      diagnose(MirCfgDiagnosticCode::InvalidTryContract, body->span,
+               std::string("try ") + std::string(branchName) +
+                   " body tail is dangling",
+               expression.id);
+      return nullptr;
+    }
+    if (tail->type != expression.type && !isNeverType(tail->type)) {
+      diagnose(MirCfgDiagnosticCode::InvalidTryContract, tail->span,
+               std::string("try ") + std::string(branchName) +
+                   " body result type does not match the try expression",
+               expression.id);
+      return nullptr;
+    }
+    return body;
+  }
+
+  bool validateTryProjectedValue(const HirExpression &expression,
+                                 HirPatternId patternId,
+                                 HirExpressionId valueId,
+                                 std::string_view branchName) {
+    const auto *pattern = module_.find(patternId);
+    const auto *value = module_.find(valueId);
+    if (pattern == nullptr || value == nullptr) {
+      diagnose(MirCfgDiagnosticCode::InvalidTryContract, expression.span,
+               std::string("try ") + std::string(branchName) +
+                   " binding contains a dangling pattern or value",
+               expression.id, patternId);
+      return false;
+    }
+    if (!std::holds_alternative<HirWildcardPattern>(pattern->payload)) {
+      const auto *binding = std::get_if<HirBindingPattern>(&pattern->payload);
+      if (binding == nullptr || binding->subpattern) {
+        diagnose(MirCfgDiagnosticCode::InvalidTryContract, pattern->span,
+                 std::string("try ") + std::string(branchName) +
+                     " requires a wildcard or plain binding pattern",
+                 expression.id, patternId);
+        return false;
+      }
+    }
+    if (pattern->type != value->type) {
+      diagnose(MirCfgDiagnosticCode::InvalidTryContract, value->span,
+               std::string("try ") + std::string(branchName) +
+                   " projected value type does not match its pattern",
+               expression.id, patternId);
+      return false;
+    }
+    if (ownership(value->type) == OwnershipKind::Owned &&
+        value->access != AccessMode::Move) {
+      diagnose(MirCfgDiagnosticCode::InvalidOwnershipContract, value->span,
+               std::string("try ") + std::string(branchName) +
+                   " Owned projection must be moved into its binding",
+               expression.id, patternId);
+      return false;
+    }
+    return true;
+  }
+
+  bool bindTryPattern(const HirTryBranch &branch, MirBasicBlockId current) {
+    const auto *pattern = module_.find(branch.pattern);
+    if (pattern == nullptr)
+      return false;
+    if (std::holds_alternative<HirWildcardPattern>(pattern->payload))
+      return true;
+    const auto local = ensureBindingLocal(branch.pattern);
+    if (!local)
+      return false;
+    emit(current, pattern->span, MirStorageLiveStatement{*local});
+    return assignExpression(current, pattern->span, *local, branch.value);
+  }
+
+  std::optional<MirBasicBlockId>
+  lowerTryBranch(const HirTryBranch &branch, const HirBody &body,
+                 MirBasicBlockId entry,
+                 MirLocalId destination, MirBasicBlockId join) {
+    auto flow = lowerExpression(branch.value, entry);
+    if (!flow || !bindTryPattern(branch, *flow))
+      return std::nullopt;
+    flow = lowerBody(body, *flow, destination);
+    if (!flow)
+      return std::nullopt;
+    terminate(*flow, body.span,
+              MirGotoTerminator{MirEdge{join, MirEdgeKind::Normal}});
+    return join;
+  }
+
+  void lowerTryPropagation(const HirExpression &expression,
+                           const HirTryPropagation &propagation,
+                           MirBasicBlockId entry) {
+    auto flow = lowerExpression(propagation.value, entry);
+    if (!flow || !assignExpression(*flow, expression.span, returnLocal_,
+                                   propagation.value))
+      return;
+    if (!options_.emitCleanupEdges) {
+      terminate(*flow, expression.span, MirReturnTerminator{});
+      return;
+    }
+    // Result-error propagation is an ordinary return, not an unwind. Keep its
+    // exit block distinct so calls evaluated on the error path retain their
+    // own typed cleanup edges without turning this return into an exception
+    // cleanup block.
+    const auto propagationExit = addBlock(expression.span, false);
+    terminate(propagationExit, expression.span, MirReturnTerminator{});
+    terminate(*flow, expression.span,
+              MirGotoTerminator{
+                  MirEdge{propagationExit, MirEdgeKind::Normal}});
+  }
+
+  std::optional<MirBasicBlockId>
+  lowerTry(const HirExpression &expression, const HirTryExpression &value,
+           MirBasicBlockId current) {
+    const auto *source = module_.find(value.source);
+    const auto *discriminant = module_.find(value.isSuccess);
+    const auto *successBody =
+        validateTryBody(expression, value.success.body, "success");
+    bool valid = successBody != nullptr;
+    if (source == nullptr || discriminant == nullptr) {
+      diagnose(MirCfgDiagnosticCode::InvalidTryContract, expression.span,
+               "try source or success discriminator is dangling",
+               expression.id);
+      valid = false;
+    }
+    if (discriminant != nullptr && !isBoolType(discriminant->type)) {
+      diagnose(MirCfgDiagnosticCode::InvalidTryContract,
+               discriminant->span,
+               "try success discriminator requires Bool type",
+               expression.id);
+      valid = false;
+    }
+    if (source != nullptr && ownership(source->type) == OwnershipKind::Owned &&
+        source->access != AccessMode::Move) {
+      diagnose(MirCfgDiagnosticCode::InvalidOwnershipContract, source->span,
+               "try consumes an Owned source and therefore requires Move "
+               "access",
+               expression.id);
+      valid = false;
+    }
+    valid = validateTryProjectedValue(expression, value.success.pattern,
+                                      value.success.value, "success") &&
+            valid;
+
+    const HirBody *errorBody = nullptr;
+    std::visit(
+        Overloaded{
+            [&](const HirTryBranch &branch) {
+              errorBody = validateTryBody(expression, branch.body, "error");
+              valid = validateTryProjectedValue(expression, branch.pattern,
+                                                branch.value, "error") &&
+                      errorBody != nullptr && valid;
+            },
+            [&](const HirTryPropagation &propagation) {
+              const auto *projected = module_.find(propagation.value);
+              if (projected == nullptr) {
+                diagnose(MirCfgDiagnosticCode::InvalidTryContract,
+                         expression.span,
+                         "try propagation value is dangling", expression.id);
+                valid = false;
+                return;
+              }
+              if (projected->type != hirFunction_.returnType) {
+                diagnose(MirCfgDiagnosticCode::InvalidTryContract,
+                         projected->span,
+                         "try propagation value type does not match the "
+                         "function return type",
+                         expression.id);
+                valid = false;
+              }
+              if (ownership(projected->type) == OwnershipKind::Owned &&
+                  projected->access != AccessMode::Move) {
+                diagnose(MirCfgDiagnosticCode::InvalidOwnershipContract,
+                         projected->span,
+                         "try propagation of an Owned error requires Move "
+                         "access",
+                         expression.id);
+                valid = false;
+              }
+            }},
+        value.error);
+
+    std::unordered_set<std::uint32_t> contractExpressions{
+        value.source.value, value.isSuccess.value, value.success.value.value};
+    const auto errorValue = std::visit(
+        [](const auto &action) { return action.value; }, value.error);
+    if (!contractExpressions.insert(errorValue.value).second ||
+        contractExpressions.size() != 4) {
+      diagnose(MirCfgDiagnosticCode::InvalidTryContract, expression.span,
+               "try source, discriminator, success value, and error value "
+               "must be distinct expressions",
+               expression.id);
+      valid = false;
+    }
+    if (!valid)
+      return std::nullopt;
+
+    auto sourceFlow = lowerExpression(value.source, current);
+    if (!sourceFlow)
+      return std::nullopt;
+    auto discriminantFlow = lowerExpression(value.isSuccess, *sourceFlow);
+    const auto condition = operand(value.isSuccess);
+    if (!discriminantFlow || !condition)
+      return std::nullopt;
+
+    const auto successBlock = addBlock(successBody->span, false);
+    const auto errorBlock = addBlock(expression.span, false);
+    const auto join = addBlock(expression.span, false);
+    terminate(*discriminantFlow, discriminant->span,
+              MirSwitchIntTerminator{
+                  *condition,
+                  {{HirConstValue{true},
+                    MirEdge{successBlock, MirEdgeKind::Normal}}},
+                  MirEdge{errorBlock, MirEdgeKind::Normal}});
+
+    const auto destination = temporary(expression);
+    const bool successReachesJoin =
+        lowerTryBranch(value.success, *successBody, successBlock, destination,
+                       join)
+            .has_value();
+    bool errorReachesJoin = false;
+    std::visit(
+        Overloaded{
+            [&](const HirTryBranch &branch) {
+              errorReachesJoin =
+                  lowerTryBranch(branch, *errorBody, errorBlock, destination,
+                                 join)
+                      .has_value();
+            },
+            [&](const HirTryPropagation &propagation) {
+              lowerTryPropagation(expression, propagation, errorBlock);
+            }},
+        value.error);
+
+    if (!successReachesJoin && !errorReachesJoin)
+      terminate(join, expression.span, MirUnreachableTerminator{});
+    return successReachesJoin || errorReachesJoin
+               ? std::optional<MirBasicBlockId>(join)
+               : std::nullopt;
+  }
+
+  std::optional<MirBasicBlockId>
+  lowerControl(const HirExpression &expression,
+               const HirControlExpression &value,
+               MirBasicBlockId current) {
+    return std::visit(
+        Overloaded{
+            [&](const std::monostate &)
                 -> std::optional<MirBasicBlockId> {
               if (value.value) {
                 auto flow = lowerExpression(*value.value, current);
                 if (!flow ||
-                    !assignExpression(*flow, expression->span, returnLocal_,
+                    !assignExpression(*flow, expression.span, returnLocal_,
                                       *value.value))
                   return std::nullopt;
-                terminate(*flow, expression->span, MirReturnTerminator{});
+                terminate(*flow, expression.span, MirReturnTerminator{});
               } else {
                 if (!isUnitType(hirFunction_.returnType)) {
                   diagnose(MirCfgDiagnosticCode::InvalidValue,
-                           expression->span,
+                           expression.span,
                            "return without a value requires Unit return type",
-                           expression->id);
+                           expression.id);
                   return std::nullopt;
                 }
-                emitUnit(current, expression->span, returnLocal_,
+                emitUnit(current, expression.span, returnLocal_,
                          hirFunction_.returnType);
-                terminate(current, expression->span, MirReturnTerminator{});
+                terminate(current, expression.span, MirReturnTerminator{});
               }
               return std::nullopt;
+            },
+            [&](const auto &control) -> std::optional<MirBasicBlockId> {
+              if (value.value) {
+                diagnose(MirCfgDiagnosticCode::InvalidControlFlow,
+                         expression.span,
+                         "non-return control expression cannot carry a "
+                         "return value",
+                         expression.id);
+                return std::nullopt;
+              }
+              using Control = std::decay_t<decltype(control)>;
+              if constexpr (std::is_same_v<Control, HirWhileExpression>) {
+                return lowerWhile(expression, control, current);
+              } else if constexpr (std::is_same_v<Control,
+                                                  HirForExpression>) {
+                return lowerFor(expression, control, current);
+              } else if constexpr (std::is_same_v<Control,
+                                                  HirTryExpression>) {
+                return lowerTry(expression, control, current);
+              } else if constexpr (std::is_same_v<Control,
+                                                  HirBreakExpression>) {
+                return lowerLoopTransfer(expression, current,
+                                         MirLoopTransferKind::Break);
+              } else {
+                return lowerLoopTransfer(expression, current,
+                                         MirLoopTransferKind::Continue);
+              }
             }},
-        expression->payload);
+        value.control);
   }
 
   std::optional<MirBasicBlockId> lowerCall(const HirExpression &expression,
@@ -1008,6 +1570,7 @@ private:
   std::unordered_set<std::uint32_t> activeExpressions_;
   std::vector<bool> terminated_;
   MirCleanupContext cleanupContext_;
+  MirLoopContext loopContext_;
   std::vector<MirCfgDiagnostic> diagnostics_;
 };
 
@@ -1040,14 +1603,16 @@ MirLoopContext::target(MirLoopTransferKind transfer,
                                                    : scope->continueTarget,
             std::nullopt};
   }
-  const auto control = transfer == MirLoopTransferKind::Break
-                           ? MirUnsupportedHirControl::Break
-                           : MirUnsupportedHirControl::Continue;
-  MirCfgDiagnostic diagnostic = makeUnsupportedHirControlDiagnostic(control, span);
-  diagnostic.code = MirCfgDiagnosticCode::OutsideLoop;
-  diagnostic.message = transfer == MirLoopTransferKind::Break
-                           ? "break requested outside a loop context"
-                           : "continue requested outside a loop context";
+  MirCfgDiagnostic diagnostic{
+      MirCfgDiagnosticCode::OutsideLoop,
+      span,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      transfer == MirLoopTransferKind::Break
+          ? "break requested outside a loop context"
+          : "continue requested outside a loop context"};
   return {std::nullopt, std::move(diagnostic)};
 }
 
@@ -1078,20 +1643,6 @@ std::optional<MirEdge> MirCleanupContext::currentEdge() const {
                 : std::nullopt;
 }
 
-MirCfgDiagnostic makeUnsupportedHirControlDiagnostic(
-    MirUnsupportedHirControl control, const SourceSpan &span,
-    std::optional<HirFunctionId> function, std::optional<HirBodyId> body) {
-  return {MirCfgDiagnosticCode::UnsupportedSchemaControlFlow,
-          span,
-          function,
-          body,
-          std::nullopt,
-          std::nullopt,
-          control,
-          std::string("HIR schema has no ") + unsupportedControlName(control) +
-              " control-flow variant"};
-}
-
 MirCfgLoweringResult lowerMirCfg(const HirModule &module,
                                  const HirFunction &function,
                                  const HirBody &body,
@@ -1106,7 +1657,7 @@ MirCfgLoweringResult lowerMirCfg(const HirModule &module,
     MirCfgLoweringResult result;
     result.diagnostics.push_back(
         {MirCfgDiagnosticCode::MissingBody, function.span, function.id,
-         std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+         std::nullopt, std::nullopt, std::nullopt,
          "HIR function has no body"});
     return result;
   }
@@ -1115,7 +1666,7 @@ MirCfgLoweringResult lowerMirCfg(const HirModule &module,
     MirCfgLoweringResult result;
     result.diagnostics.push_back(
         {MirCfgDiagnosticCode::MissingBody, function.span, function.id,
-         *function.body, std::nullopt, std::nullopt, std::nullopt,
+         *function.body, std::nullopt, std::nullopt,
          "HIR function body is dangling"});
     return result;
   }
@@ -1130,7 +1681,7 @@ MirCfgLoweringResult lowerMirCfg(const HirModule &module,
     MirCfgLoweringResult result;
     result.diagnostics.push_back(
         {MirCfgDiagnosticCode::MissingFunction, module.span, function,
-         std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+         std::nullopt, std::nullopt, std::nullopt,
          "HIR module does not contain the requested function"});
     return result;
   }

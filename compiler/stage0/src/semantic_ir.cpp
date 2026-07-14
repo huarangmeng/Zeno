@@ -1314,6 +1314,8 @@ void appendPatternPayload(std::ostringstream &out,
             out << "(binding "; appendEscaped(out, value.name);
             out << " mode=" << static_cast<unsigned>(value.mode) << " sub=";
             if (value.subpattern) appendId(out, *value.subpattern); else out << "none";
+            out << " local=";
+            if (value.local) out << *value.local; else out << "none";
             out << ')';
           },
           [&](const HirLiteralPattern &value) {

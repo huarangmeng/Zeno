@@ -15,8 +15,7 @@ namespace {
 using NodeKey = std::pair<SemanticPipelineNodeKind, std::string>;
 using ScopedNodeKey =
     std::tuple<std::string, std::string, std::string, std::string>;
-using CrossGraphNodeKey =
-    std::tuple<std::string, std::string, std::string>;
+using CrossGraphNodeKey = std::tuple<std::string, std::string, std::string>;
 
 constexpr std::size_t nodeKindCount = 6;
 
@@ -95,14 +94,15 @@ std::vector<const Node *> sortedUniqueNodes(const std::vector<Node> &nodes,
   result.reserve(nodes.size());
   for (const auto &node : nodes)
     result.push_back(&node);
-  std::sort(result.begin(), result.end(), [&](const Node *left,
-                                               const Node *right) {
-    return (left->*idMember).value < (right->*idMember).value;
-  });
-  result.erase(std::unique(result.begin(), result.end(), [&](const Node *left,
-                                                              const Node *right) {
-                 return (left->*idMember).value == (right->*idMember).value;
-               }),
+  std::sort(result.begin(), result.end(),
+            [&](const Node *left, const Node *right) {
+              return (left->*idMember).value < (right->*idMember).value;
+            });
+  result.erase(std::unique(result.begin(), result.end(),
+                           [&](const Node *left, const Node *right) {
+                             return (left->*idMember).value ==
+                                    (right->*idMember).value;
+                           }),
                result.end());
   return result;
 }
@@ -120,10 +120,9 @@ void appendCoverage(std::vector<SemanticCoverageEntry> &entries,
 }
 
 template <typename Node, typename Id>
-void diagnoseDuplicateIds(
-    std::vector<SemanticPipelineDiagnostic> &diagnostics,
-    SemanticPipelineNodeKind kind, const std::vector<Node> &nodes,
-    Id Node::*idMember) {
+void diagnoseDuplicateIds(std::vector<SemanticPipelineDiagnostic> &diagnostics,
+                          SemanticPipelineNodeKind kind,
+                          const std::vector<Node> &nodes, Id Node::*idMember) {
   std::map<std::string, std::vector<const Node *>> grouped;
   for (const auto &node : nodes)
     grouped[(node.*idMember).value].push_back(&node);
@@ -147,8 +146,8 @@ std::unordered_set<std::string> nodeIds(const std::vector<Node> &nodes,
   return result;
 }
 
-std::optional<NodeKey> declarationDiagnosticNode(
-    const HirDeclDiagnostic &diagnostic) {
+std::optional<NodeKey>
+declarationDiagnosticNode(const HirDeclDiagnostic &diagnostic) {
   if (diagnostic.declaration)
     return NodeKey{SemanticPipelineNodeKind::Declaration,
                    diagnostic.declaration->value};
@@ -182,18 +181,18 @@ void appendMirDiagnostics(
     const MirValueLoweringResult<T> &lowering, const ExpressionNode &source,
     std::vector<SemanticPipelineDiagnostic> &diagnostics) {
   for (const auto &item : lowering.diagnostics) {
-    addDiagnostic(diagnostics,
-                  SemanticPipelineDiagnosticCode::MirValueLowering,
+    addDiagnostic(diagnostics, SemanticPipelineDiagnosticCode::MirValueLowering,
                   SemanticPipelineStage::MirValues, item.message,
                   SemanticPipelineNodeKind::Expression, source.id.value,
                   item.span);
   }
 }
 
-std::vector<SemanticCoverageEntry> expectedCoverage(
-    const DeclarationGraph &declarations, const TypeGraph &types,
-    const PatternGraph &patterns, const ExpressionGraph &expressions,
-    const StatementGraph &statements, const SourceGraph &sources) {
+std::vector<SemanticCoverageEntry>
+expectedCoverage(const DeclarationGraph &declarations, const TypeGraph &types,
+                 const PatternGraph &patterns,
+                 const ExpressionGraph &expressions,
+                 const StatementGraph &statements, const SourceGraph &sources) {
   std::vector<SemanticCoverageEntry> result;
   appendCoverage(result, SemanticPipelineNodeKind::Declaration,
                  declarations.nodes, &DeclarationNode::id);
@@ -203,15 +202,15 @@ std::vector<SemanticCoverageEntry> expectedCoverage(
                  &PatternNode::id);
   appendCoverage(result, SemanticPipelineNodeKind::Expression,
                  expressions.nodes, &ExpressionNode::id);
-  appendCoverage(result, SemanticPipelineNodeKind::Statement,
-                 statements.nodes, &StatementNode::id);
+  appendCoverage(result, SemanticPipelineNodeKind::Statement, statements.nodes,
+                 &StatementNode::id);
   appendCoverage(result, SemanticPipelineNodeKind::Source, sources.nodes,
                  &SourceNode::id);
-  std::sort(result.begin(), result.end(), [](const auto &left,
-                                             const auto &right) {
-    return std::tie(left.kind, left.sourceId, left.occurrence) <
-           std::tie(right.kind, right.sourceId, right.occurrence);
-  });
+  std::sort(result.begin(), result.end(),
+            [](const auto &left, const auto &right) {
+              return std::tie(left.kind, left.sourceId, left.occurrence) <
+                     std::tie(right.kind, right.sourceId, right.occurrence);
+            });
   return result;
 }
 
@@ -229,19 +228,17 @@ const SemanticCoverageEntry *
 SemanticCoverageMatrix::find(SemanticPipelineNodeKind kind,
                              std::string_view sourceId,
                              std::size_t occurrence) const {
-  const auto found = std::find_if(entries.begin(), entries.end(),
-                                  [&](const auto &entry) {
-                                    return entry.kind == kind &&
-                                           entry.sourceId == sourceId &&
-                                           entry.occurrence == occurrence;
-                                  });
+  const auto found =
+      std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+        return entry.kind == kind && entry.sourceId == sourceId &&
+               entry.occurrence == occurrence;
+      });
   return found == entries.end() ? nullptr : &*found;
 }
 
 bool SemanticPipelineVerification::accepted() const {
   return typedGraphsAccepted && invalidDiagnosticReferences == 0 &&
-         errors == 0 &&
-         semanticIr.accepted() &&
+         errors == 0 && semanticIr.accepted() &&
          std::all_of(coverage.begin(), coverage.end(),
                      [](const auto &item) { return item.accepted(); });
 }
@@ -274,13 +271,13 @@ SemanticPipelineResult lowerSemanticPipeline(
     addDiagnostic(result.diagnostics,
                   SemanticPipelineDiagnosticCode::InvalidTypedGraph,
                   SemanticPipelineStage::TypedGraphs,
-                  "typed declaration, type, pattern, expression, or statement graph is invalid");
+                  "typed declaration, type, pattern, expression, or statement "
+                  "graph is invalid");
   }
   if (!sourceVerification.accepted()) {
-    addDiagnostic(result.diagnostics,
-                  SemanticPipelineDiagnosticCode::InvalidTypedGraph,
-                  SemanticPipelineStage::TypedGraphs,
-                  "typed source graph is invalid");
+    addDiagnostic(
+        result.diagnostics, SemanticPipelineDiagnosticCode::InvalidTypedGraph,
+        SemanticPipelineStage::TypedGraphs, "typed source graph is invalid");
   }
   diagnoseDuplicateIds(result.diagnostics,
                        SemanticPipelineNodeKind::Declaration,
@@ -289,11 +286,9 @@ SemanticPipelineResult lowerSemanticPipeline(
                        types.nodes, &TypeNode::id);
   diagnoseDuplicateIds(result.diagnostics, SemanticPipelineNodeKind::Pattern,
                        patterns.nodes, &PatternNode::id);
-  diagnoseDuplicateIds(result.diagnostics,
-                       SemanticPipelineNodeKind::Expression,
+  diagnoseDuplicateIds(result.diagnostics, SemanticPipelineNodeKind::Expression,
                        expressions.nodes, &ExpressionNode::id);
-  diagnoseDuplicateIds(result.diagnostics,
-                       SemanticPipelineNodeKind::Statement,
+  diagnoseDuplicateIds(result.diagnostics, SemanticPipelineNodeKind::Statement,
                        statements.nodes, &StatementNode::id);
   diagnoseDuplicateIds(result.diagnostics, SemanticPipelineNodeKind::Source,
                        sources.nodes, &SourceNode::id);
@@ -302,15 +297,14 @@ SemanticPipelineResult lowerSemanticPipeline(
       lowerHirDeclarations(declarations, types, patterns, package);
   for (const auto &diagnostic : declarationLowering.diagnostics) {
     const auto node = declarationDiagnosticNode(diagnostic);
-    addDiagnostic(
-        result.diagnostics,
-        SemanticPipelineDiagnosticCode::DeclarationLowering,
-        SemanticPipelineStage::HirDeclarations, diagnostic.message,
-        node ? std::optional(node->first) : std::nullopt,
-        node ? node->second : std::string{}, diagnostic.span,
-        diagnostic.severity == HirDeclDiagnosticSeverity::Warning
-            ? SemanticPipelineDiagnosticSeverity::Warning
-            : SemanticPipelineDiagnosticSeverity::Error);
+    addDiagnostic(result.diagnostics,
+                  SemanticPipelineDiagnosticCode::DeclarationLowering,
+                  SemanticPipelineStage::HirDeclarations, diagnostic.message,
+                  node ? std::optional(node->first) : std::nullopt,
+                  node ? node->second : std::string{}, diagnostic.span,
+                  diagnostic.severity == HirDeclDiagnosticSeverity::Warning
+                      ? SemanticPipelineDiagnosticSeverity::Warning
+                      : SemanticPipelineDiagnosticSeverity::Error);
   }
 
   result.mappings.declarations = declarationLowering.declarationIds;
@@ -332,9 +326,24 @@ SemanticPipelineResult lowerSemanticPipeline(
   for (const auto &[source, target] : result.mappings.patterns)
     context.bind(PatternId{source}, target);
 
-  const auto orderedExpressions = sortedUniqueNodes(
-      expressions.nodes, &ExpressionNode::id);
+  const auto orderedExpressions =
+      sortedUniqueNodes(expressions.nodes, &ExpressionNode::id);
+  std::unordered_set<std::string> expressionChildren;
+  for (const auto &edge : expressions.edges) {
+    if (const auto *child = std::get_if<ExpressionId>(&edge.child))
+      expressionChildren.insert(child->value);
+  }
+  std::vector<const ExpressionNode *> expressionLoweringOrder;
+  expressionLoweringOrder.reserve(orderedExpressions.size());
   for (const auto *node : orderedExpressions) {
+    if (!expressionChildren.contains(node->id.value))
+      expressionLoweringOrder.push_back(node);
+  }
+  for (const auto *node : orderedExpressions) {
+    if (expressionChildren.contains(node->id.value))
+      expressionLoweringOrder.push_back(node);
+  }
+  for (const auto *node : expressionLoweringOrder) {
     if (isControlExpressionKind(node->kind))
       continue;
     const auto lowered = lowerHirExpression(expressions, statements, node->id,
@@ -342,8 +351,7 @@ SemanticPipelineResult lowerSemanticPipeline(
     for (const auto &diagnostic : lowered.diagnostics) {
       addDiagnostic(result.diagnostics,
                     SemanticPipelineDiagnosticCode::ExpressionLowering,
-                    SemanticPipelineStage::HirExpressions,
-                    diagnostic.message,
+                    SemanticPipelineStage::HirExpressions, diagnostic.message,
                     SemanticPipelineNodeKind::Expression,
                     diagnostic.expression.value, spanFor(diagnostic.origin));
     }
@@ -369,9 +377,9 @@ SemanticPipelineResult lowerSemanticPipeline(
       result.diagnostics.erase(
           std::unique(result.diagnostics.begin(), result.diagnostics.end()),
           result.diagnostics.end());
-      result.verification = verifySemanticPipeline(
-          result, declarations, types, patterns, expressions, statements,
-          sources);
+      result.verification =
+          verifySemanticPipeline(result, declarations, types, patterns,
+                                 expressions, statements, sources);
       return result;
     }
   }
@@ -436,8 +444,8 @@ SemanticPipelineResult lowerSemanticPipeline(
       continue;
     }
 
-    const auto lowered = lowerMirRvalue(result.module.hir, hir->id,
-                                        options.mirValueResolvers);
+    const auto lowered =
+        lowerMirRvalue(result.module.hir, hir->id, options.mirValueResolvers);
     appendMirDiagnostics(lowered, *node, result.diagnostics);
     if (lowered.accepted()) {
       result.mirFragments.push_back(
@@ -457,14 +465,14 @@ SemanticPipelineResult lowerSemanticPipeline(
   result.module.mir.path = result.module.hir.path;
   if (options.controlLowerer) {
     const SemanticControlLoweringRequest request{
-        statements, expressions, sources, result.module.hir, context,
-        result.mappings, result.mirFragments};
+        statements,         expressions, sources,
+        result.module.hir,  context,     result.mappings,
+        result.mirFragments};
     auto control = options.controlLowerer(request);
     result.module.mir = std::move(control.mir);
     const auto expressionIds = nodeIds(expressions.nodes, &ExpressionNode::id);
     const auto statementIds = nodeIds(statements.nodes, &StatementNode::id);
-    const auto bodyIds =
-        nodeIds(statements.bodyNodes, &StatementBodyNode::id);
+    const auto bodyIds = nodeIds(statements.bodyNodes, &StatementBodyNode::id);
     for (const auto &source : control.loweredExpressions) {
       const auto mapped = context.lookup(source);
       if (!expressionIds.contains(source.value) || !mapped ||
@@ -510,35 +518,32 @@ SemanticPipelineResult lowerSemanticPipeline(
     }
   } else {
     for (const auto &source : expressionsRequiringControl) {
-      const auto found = std::find_if(orderedExpressions.begin(),
-                                      orderedExpressions.end(),
-                                      [&](const auto *node) {
-                                        return node->id.value == source;
-                                      });
-      addDiagnostic(result.diagnostics,
-                    SemanticPipelineDiagnosticCode::MissingControlLowerer,
-                    SemanticPipelineStage::ControlFlow,
-                    "control expression requires an installed control/CFG lowerer",
-                    SemanticPipelineNodeKind::Expression, source,
-                    found == orderedExpressions.end()
-                        ? SourceSpan{}
-                        : spanFor((*found)->origin));
+      const auto found = std::find_if(
+          orderedExpressions.begin(), orderedExpressions.end(),
+          [&](const auto *node) { return node->id.value == source; });
+      addDiagnostic(
+          result.diagnostics,
+          SemanticPipelineDiagnosticCode::MissingControlLowerer,
+          SemanticPipelineStage::ControlFlow,
+          "control expression requires an installed control/CFG lowerer",
+          SemanticPipelineNodeKind::Expression, source,
+          found == orderedExpressions.end() ? SourceSpan{}
+                                            : spanFor((*found)->origin));
     }
     for (const auto &statement : statements.nodes) {
       addDiagnostic(result.diagnostics,
                     SemanticPipelineDiagnosticCode::MissingControlLowerer,
                     SemanticPipelineStage::ControlFlow,
                     "statement requires an installed control/CFG lowerer",
-                    SemanticPipelineNodeKind::Statement,
-                    statement.id.value, spanFor(statement.origin));
+                    SemanticPipelineNodeKind::Statement, statement.id.value,
+                    spanFor(statement.origin));
     }
   }
 
   std::set<NodeKey> lowered;
   for (const auto &item : declarationLowering.declarations) {
     if (item.representation != HirDeclarationRepresentation::ErrorPlaceholder)
-      lowered.emplace(SemanticPipelineNodeKind::Declaration,
-                      item.source.value);
+      lowered.emplace(SemanticPipelineNodeKind::Declaration, item.source.value);
   }
   for (const auto &[source, target] : result.mappings.types) {
     if (result.module.hir.find(target) != nullptr)
@@ -595,19 +600,18 @@ SemanticPipelineResult lowerSemanticPipeline(
     if (!childExists) {
       if (parentExists)
         invalidSources.insert(edge.parent.value);
-      addDiagnostic(result.diagnostics,
-                    SemanticPipelineDiagnosticCode::InvalidSourceLink,
-                    SemanticPipelineStage::SourceLinks,
-                    "source edge has a dangling child",
-                    parentExists
-                        ? std::optional(SemanticPipelineNodeKind::Source)
-                        : std::nullopt,
-                    parentExists ? edge.parent.value : std::string{},
-                    spanFor(edge.origin));
+      addDiagnostic(
+          result.diagnostics, SemanticPipelineDiagnosticCode::InvalidSourceLink,
+          SemanticPipelineStage::SourceLinks,
+          "source edge has a dangling child",
+          parentExists ? std::optional(SemanticPipelineNodeKind::Source)
+                       : std::nullopt,
+          parentExists ? edge.parent.value : std::string{},
+          spanFor(edge.origin));
     }
-    const auto key = std::tuple{edge.origin.file, edge.origin.module,
-                                edge.origin.owner, edge.parent.value,
-                                edge.role, edge.index};
+    const auto key =
+        std::tuple{edge.origin.file,  edge.origin.module, edge.origin.owner,
+                   edge.parent.value, edge.role,          edge.index};
     if (!sourceEdgeKeys.insert(key).second && parentExists) {
       invalidSources.insert(edge.parent.value);
       addDiagnostic(result.diagnostics,
@@ -621,8 +625,7 @@ SemanticPipelineResult lowerSemanticPipeline(
 
   const auto requireSourceReference = [&](const SourceNode &source,
                                           SemanticPipelineNodeKind kind,
-                                          const std::string &id,
-                                          bool exists) {
+                                          const std::string &id, bool exists) {
     if (!exists || !lowered.contains({kind, id}) ||
         hasNodeDiagnostic(result.diagnostics, kind, id)) {
       invalidSources.insert(source.id.value);
@@ -664,12 +667,12 @@ SemanticPipelineResult lowerSemanticPipeline(
         (!bodyIds.contains(scopedNodeKey(source.origin, source.body->value)) ||
          !controlLoweredBodies.contains(source.body->value))) {
       invalidSources.insert(source.id.value);
-      addDiagnostic(result.diagnostics,
-                    SemanticPipelineDiagnosticCode::InvalidSourceLink,
-                    SemanticPipelineStage::SourceLinks,
-                    "source node refers to a statement body that was not lowered",
-                    SemanticPipelineNodeKind::Source, source.id.value,
-                    spanFor(source.origin));
+      addDiagnostic(
+          result.diagnostics, SemanticPipelineDiagnosticCode::InvalidSourceLink,
+          SemanticPipelineStage::SourceLinks,
+          "source node refers to a statement body that was not lowered",
+          SemanticPipelineNodeKind::Source, source.id.value,
+          spanFor(source.origin));
     }
   }
   for (const auto &source : sources.nodes) {
@@ -691,11 +694,11 @@ SemanticPipelineResult lowerSemanticPipeline(
         !hasNodeDiagnostic(result.diagnostics, entry.kind, entry.sourceId))
       continue;
     if (!hasNodeDiagnostic(result.diagnostics, entry.kind, entry.sourceId)) {
-      addDiagnostic(result.diagnostics,
-                    SemanticPipelineDiagnosticCode::MissingCoverage,
-                    SemanticPipelineStage::Completeness,
-                    "typed node was neither lowered nor diagnosed by its lowering stage",
-                    entry.kind, entry.sourceId);
+      addDiagnostic(
+          result.diagnostics, SemanticPipelineDiagnosticCode::MissingCoverage,
+          SemanticPipelineStage::Completeness,
+          "typed node was neither lowered nor diagnosed by its lowering stage",
+          entry.kind, entry.sourceId);
     }
   }
 
@@ -721,10 +724,10 @@ SemanticPipelineResult lowerSemanticPipeline(
 }
 
 SemanticPipelineVerification verifySemanticPipeline(
-    const SemanticPipelineResult &result,
-    const DeclarationGraph &declarations, const TypeGraph &types,
-    const PatternGraph &patterns, const ExpressionGraph &expressions,
-    const StatementGraph &statements, const SourceGraph &sources) {
+    const SemanticPipelineResult &result, const DeclarationGraph &declarations,
+    const TypeGraph &types, const PatternGraph &patterns,
+    const ExpressionGraph &expressions, const StatementGraph &statements,
+    const SourceGraph &sources) {
   SemanticPipelineVerification verification;
   verification.typedGraphsAccepted =
       verifyTypedAstGraphs(declarations, types, patterns, statements,
@@ -791,8 +794,8 @@ SemanticPipelineVerification verifySemanticPipeline(
       ++verification.errors;
     if (diagnostic.nodeKind &&
         (!validNodeKind(*diagnostic.nodeKind) ||
-         !expectedNodeIds.contains({*diagnostic.nodeKind,
-                                    diagnostic.sourceId})))
+         !expectedNodeIds.contains(
+             {*diagnostic.nodeKind, diagnostic.sourceId})))
       ++verification.invalidDiagnosticReferences;
   }
   return verification;

@@ -80,14 +80,6 @@ enum class SemanticPipelineDiagnosticCode : std::uint8_t {
   SemanticIrVerification,
 };
 
-struct SemanticHirGateResult {
-  bool accepted = true;
-  std::vector<SemanticPipelineDiagnostic> diagnostics;
-};
-
-using SemanticHirGate = std::function<SemanticHirGateResult(
-    HirModule &, const SemanticPipelineMappings &)>;
-
 struct SemanticPipelineDiagnostic {
   SemanticPipelineDiagnosticCode code =
       SemanticPipelineDiagnosticCode::InvalidTypedGraph;
@@ -109,6 +101,14 @@ struct SemanticPipelineMappings {
   std::unordered_map<std::string, HirPatternId> patterns;
   std::unordered_map<std::string, HirExpressionId> expressions;
 };
+
+struct SemanticHirGateResult {
+  bool accepted = true;
+  std::vector<SemanticPipelineDiagnostic> diagnostics;
+};
+
+using SemanticHirGate = std::function<SemanticHirGateResult(
+    HirModule &, const SemanticPipelineMappings &)>;
 
 using SemanticMirFragmentPayload =
     std::variant<MirRvalue, MirAssignStatement, MirCallTerminator>;
@@ -217,9 +217,9 @@ struct SemanticPipelineResult {
     const SemanticPipelineOptions &options = {});
 
 [[nodiscard]] SemanticPipelineVerification verifySemanticPipeline(
-    const SemanticPipelineResult &result,
-    const DeclarationGraph &declarations, const TypeGraph &types,
-    const PatternGraph &patterns, const ExpressionGraph &expressions,
-    const StatementGraph &statements, const SourceGraph &sources);
+    const SemanticPipelineResult &result, const DeclarationGraph &declarations,
+    const TypeGraph &types, const PatternGraph &patterns,
+    const ExpressionGraph &expressions, const StatementGraph &statements,
+    const SourceGraph &sources);
 
 } // namespace zeno::stage0::semantic

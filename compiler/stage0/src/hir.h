@@ -239,6 +239,7 @@ struct HirBindingPattern {
   std::string name;
   HirBindingMode mode = HirBindingMode::Value;
   std::optional<HirPatternId> subpattern;
+  std::optional<std::uint32_t> local;
   auto operator<=>(const HirBindingPattern &) const = default;
 };
 
@@ -435,10 +436,80 @@ struct HirMatchExpression {
   auto operator<=>(const HirMatchExpression &) const = default;
 };
 
-struct HirReturnExpression {
-  std::optional<HirExpressionId> value;
-  auto operator<=>(const HirReturnExpression &) const = default;
+struct HirWhileExpression {
+  HirExpressionId condition;
+  HirBodyId body;
+  auto operator<=>(const HirWhileExpression &) const = default;
 };
+
+// `for (item in source)` is desugared before MIR CFG lowering. `initialize`
+// constructs the iterator and is bound to `iteratorPattern` once. `hasNext`
+// must produce Bool on every loop test, and `next` must produce one item before
+// the body executes. The expressions may refer to the generated iterator local.
+struct HirForIteratorContract {
+  HirPatternId iteratorPattern;
+  HirExpressionId initialize;
+  HirExpressionId hasNext;
+  HirExpressionId next;
+  auto operator<=>(const HirForIteratorContract &) const = default;
+};
+
+struct HirForExpression {
+  HirPatternId itemPattern;
+  HirForIteratorContract iterator;
+  HirBodyId body;
+  auto operator<=>(const HirForExpression &) const = default;
+};
+
+struct HirBreakExpression {
+  auto operator<=>(const HirBreakExpression &) const = default;
+};
+
+struct HirContinueExpression {
+  auto operator<=>(const HirContinueExpression &) const = default;
+};
+
+// `try` evaluates `source` exactly once, then evaluates `isSuccess`. The
+// selected branch alone evaluates its projected `value` and binds it to the
+// branch pattern. A projected Owned value must use AccessMode::Move; Copy
+// values may use Read or Move. Branch bodies produce the try expression type.
+struct HirTryBranch {
+  HirPatternId pattern;
+  HirExpressionId value;
+  HirBodyId body;
+  auto operator<=>(const HirTryBranch &) const = default;
+};
+
+struct HirTryPropagation {
+  HirExpressionId value;
+  auto operator<=>(const HirTryPropagation &) const = default;
+};
+
+using HirTryErrorAction =
+    std::variant<HirTryBranch, HirTryPropagation>;
+
+struct HirTryExpression {
+  HirExpressionId source;
+  HirExpressionId isSuccess;
+  HirTryBranch success;
+  HirTryErrorAction error;
+  auto operator<=>(const HirTryExpression &) const = default;
+};
+
+using HirControlKind =
+    std::variant<std::monostate, HirWhileExpression, HirForExpression,
+                 HirTryExpression, HirBreakExpression, HirContinueExpression>;
+
+// Control transfers share one outer HIR variant so existing semantic arenas
+// keep a stable variant layout. `monostate` denotes return and uses `value`;
+// every other alternative requires `value` to be empty.
+struct HirControlExpression {
+  std::optional<HirExpressionId> value;
+  HirControlKind control;
+  auto operator<=>(const HirControlExpression &) const = default;
+};
+
+using HirReturnExpression = HirControlExpression;
 
 using HirExpressionPayload =
     std::variant<HirLiteralExpression, HirLocalExpression,
@@ -447,7 +518,7 @@ using HirExpressionPayload =
                  HirCallExpression, HirFieldExpression, HirIndexExpression,
                  HirTupleExpression, HirBorrowExpression, HirCastExpression,
                  HirBlockExpression, HirIfExpression, HirMatchExpression,
-                 HirReturnExpression>;
+                 HirControlExpression>;
 
 struct HirExpression {
   HirExpressionId id;

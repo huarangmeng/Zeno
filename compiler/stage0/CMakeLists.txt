@@ -1,5 +1,8 @@
 add_executable(zeno-stage0
+  src/c_bindgen.cpp
+  src/c_bridge.cpp
   src/ctfe.cpp
+  src/effect_check.cpp
   src/hir_decl_lowering.cpp
   src/hir_expr_lowering.cpp
   src/hir_pattern_lowering.cpp
@@ -10,6 +13,12 @@ add_executable(zeno-stage0
   src/mir_value_lowering.cpp
   src/monomorphization.cpp
   src/ownership_check.cpp
+  src/package_ctfe.cpp
+  src/package_semantic_input.cpp
+  src/package_type_materialization.cpp
+  src/parallel_scheduler.cpp
+  src/runtime_symbol_registry.cpp
+  src/runtime_call_lowering.cpp
   src/semantic_ir.cpp
   src/semantic_driver.cpp
   src/semantic_pipeline.cpp
@@ -24,6 +33,7 @@ set_target_properties(zeno-stage0 PROPERTIES OUTPUT_NAME zeno)
 target_compile_features(zeno-stage0 PRIVATE cxx_std_20)
 
 find_package(LLVM REQUIRED CONFIG)
+find_package(Threads REQUIRED)
 if(NOT LLVM_PACKAGE_VERSION MATCHES "^21\\.")
   message(FATAL_ERROR "Zeno stage0 requires LLVM 21.x, found ${LLVM_PACKAGE_VERSION}")
 endif()
@@ -78,6 +88,7 @@ target_compile_definitions(zeno-stage0 PRIVATE
   ZENO_NATIVE_NM="${ZENO_LLVM_NM}"
   ZENO_STAGE0_RUNTIME_SOURCE_DIR="${PROJECT_SOURCE_DIR}/runtime/stage0"
 )
+target_link_libraries(zeno-stage0 PRIVATE Threads::Threads)
 
 if(BUILD_TESTING)
   add_executable(zeno-structured-mir-test
@@ -197,6 +208,7 @@ if(BUILD_TESTING)
 
   add_executable(zeno-semantic-driver-test
     tests/semantic_driver_test.cpp
+    src/effect_check.cpp
     src/hir_decl_lowering.cpp
     src/hir_expr_lowering.cpp
     src/llvm_lowering.cpp
@@ -211,6 +223,46 @@ if(BUILD_TESTING)
   target_compile_features(zeno-semantic-driver-test PRIVATE cxx_std_20)
   add_test(NAME zeno-semantic-driver COMMAND zeno-semantic-driver-test)
 
+  add_executable(zeno-package-semantic-input-test
+    tests/package_semantic_input_test.cpp
+    src/effect_check.cpp
+    src/hir_decl_lowering.cpp
+    src/hir_expr_lowering.cpp
+    src/llvm_lowering.cpp
+    src/mir_cfg_lowering.cpp
+    src/mir_value_lowering.cpp
+    src/monomorphization.cpp
+    src/ownership_check.cpp
+    src/package_semantic_input.cpp
+    src/package_type_materialization.cpp
+    src/semantic_driver.cpp
+    src/semantic_ir.cpp
+    src/semantic_pipeline.cpp
+    src/type_check.cpp
+    src/typed_ast.cpp
+  )
+  target_compile_features(zeno-package-semantic-input-test PRIVATE cxx_std_20)
+  add_test(NAME zeno-package-semantic-input
+    COMMAND zeno-package-semantic-input-test)
+
+  add_executable(zeno-package-type-materialization-test
+    tests/package_type_materialization_test.cpp
+    src/package_type_materialization.cpp
+    src/typed_ast.cpp
+  )
+  target_compile_features(zeno-package-type-materialization-test PRIVATE cxx_std_20)
+  add_test(NAME zeno-package-type-materialization
+    COMMAND zeno-package-type-materialization-test)
+
+  add_executable(zeno-package-ctfe-test
+    tests/package_ctfe_test.cpp
+    src/ctfe.cpp
+    src/package_ctfe.cpp
+    src/semantic_ir.cpp
+  )
+  target_compile_features(zeno-package-ctfe-test PRIVATE cxx_std_20)
+  add_test(NAME zeno-package-ctfe COMMAND zeno-package-ctfe-test)
+
   add_executable(zeno-structured-semantic-adapter-test
     tests/structured_semantic_adapter_test.cpp
     src/llvm_lowering.cpp
@@ -223,4 +275,70 @@ if(BUILD_TESTING)
   )
   add_test(NAME zeno-structured-semantic-adapter
     COMMAND zeno-structured-semantic-adapter-test)
+
+  add_executable(zeno-parallel-scheduler-test
+    tests/parallel_scheduler_test.cpp
+    src/parallel_scheduler.cpp
+  )
+  target_compile_features(zeno-parallel-scheduler-test PRIVATE cxx_std_20)
+  target_link_libraries(zeno-parallel-scheduler-test PRIVATE Threads::Threads)
+  add_test(NAME zeno-parallel-scheduler COMMAND zeno-parallel-scheduler-test)
+
+  add_executable(zeno-effect-check-test
+    tests/effect_check_test.cpp
+    src/effect_check.cpp
+  )
+  target_compile_features(zeno-effect-check-test PRIVATE cxx_std_20)
+  add_test(NAME zeno-effect-check COMMAND zeno-effect-check-test)
+
+  add_executable(zeno-c-bindgen-test
+    tests/c_bindgen_test.cpp
+    src/c_bindgen.cpp
+  )
+  target_compile_features(zeno-c-bindgen-test PRIVATE cxx_std_20)
+  target_compile_definitions(zeno-c-bindgen-test PRIVATE
+    ZENO_LLVM_CLANG="${ZENO_LLVM_CLANG}"
+  )
+  add_test(NAME zeno-c-bindgen COMMAND zeno-c-bindgen-test)
+
+  add_test(NAME zeno-c-bindgen-cli
+    COMMAND zeno-stage0 bindgen c
+      --header ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bindgen_cli.h
+      --module fixture
+  )
+  set_tests_properties(zeno-c-bindgen-cli PROPERTIES
+    PASS_REGULAR_EXPRESSION "module fixture.raw;"
+  )
+
+  add_executable(zeno-c-bridge-test
+    tests/c_bridge_test.cpp
+    src/c_bridge.cpp
+  )
+  target_compile_features(zeno-c-bridge-test PRIVATE cxx_std_20)
+  add_test(NAME zeno-c-bridge COMMAND zeno-c-bridge-test)
+  set_tests_properties(zeno-c-bridge PROPERTIES
+    ENVIRONMENT "ZENO_LLVM_CLANG=${ZENO_LLVM_CLANG}"
+  )
+
+  add_executable(zeno-runtime-symbol-registry-test
+    tests/runtime_symbol_registry_test.cpp
+    src/runtime_symbol_registry.cpp
+  )
+  target_compile_features(zeno-runtime-symbol-registry-test PRIVATE cxx_std_20)
+  add_test(NAME zeno-runtime-symbol-registry
+    COMMAND zeno-runtime-symbol-registry-test)
+
+  add_executable(zeno-runtime-call-lowering-test
+    tests/runtime_call_lowering_test.cpp
+    src/llvm_lowering.cpp
+    src/runtime_call_lowering.cpp
+    src/runtime_symbol_registry.cpp
+    src/semantic_ir.cpp
+  )
+  target_compile_features(zeno-runtime-call-lowering-test PRIVATE cxx_std_20)
+  target_compile_definitions(zeno-runtime-call-lowering-test PRIVATE
+    ZENO_LLVM_CLANG="${ZENO_LLVM_CLANG}"
+  )
+  add_test(NAME zeno-runtime-call-lowering
+    COMMAND zeno-runtime-call-lowering-test)
 endif()

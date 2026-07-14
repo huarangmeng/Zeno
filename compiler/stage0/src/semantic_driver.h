@@ -1,5 +1,6 @@
 #pragma once
 
+#include "effect_check.h"
 #include "llvm_lowering.h"
 #include "monomorphization.h"
 #include "ownership_check.h"
@@ -16,6 +17,7 @@ namespace zeno::stage0::semantic {
 
 enum class SemanticDriverStage : std::uint8_t {
   TypeCheck,
+  EffectCheck,
   SemanticPipeline,
   Ownership,
   Monomorphization,
@@ -24,6 +26,10 @@ enum class SemanticDriverStage : std::uint8_t {
 
 enum class SemanticDriverDiagnosticCode : std::uint8_t {
   TypeMaterialization,
+  EffectNoPanicViolation,
+  EffectNoAllocViolation,
+  EffectDuplicateFunction,
+  EffectUnknownCaller,
   MissingMonomorphizationRoot,
   MissingMonomorphizer,
 };
@@ -31,19 +37,30 @@ enum class SemanticDriverDiagnosticCode : std::uint8_t {
 struct SemanticDriverDiagnostic {
   SemanticDriverStage stage = SemanticDriverStage::TypeCheck;
   SemanticDriverDiagnosticCode code =
-      SemanticDriverDiagnosticCode::UnsupportedInput;
+      SemanticDriverDiagnosticCode::TypeMaterialization;
   SourceSpan span;
   std::string message;
 
   auto operator<=>(const SemanticDriverDiagnostic &) const = default;
 };
 
+enum class SemanticEffectPolicy : std::uint8_t {
+  Disabled,
+  Enforce,
+};
+
+struct SemanticEffectOptions {
+  SemanticEffectPolicy policy = SemanticEffectPolicy::Disabled;
+  EffectCheckInput graph;
+};
+
 struct SemanticDriverOptions {
   TypeCheckOptions typeCheck;
   SemanticPipelineOptions semanticPipeline;
+  SemanticEffectOptions effects;
   std::vector<MonomorphizationRequest> monomorphizationRoots;
-  std::function<MonomorphizationResult(
-      const SemanticIrModule &, const MonomorphizationRequest &)>
+  std::function<MonomorphizationResult(const SemanticIrModule &,
+                                       const MonomorphizationRequest &)>
       monomorphizer;
 };
 
@@ -71,6 +88,7 @@ struct SemanticDriverRequest {
 struct SemanticDriverResult {
   std::optional<SemanticDriverStage> failedStage;
   std::optional<TypeCheckResult> typeCheck;
+  std::optional<EffectCheckResult> effectCheck;
   std::optional<SemanticPipelineResult> semanticPipeline;
   std::optional<OwnershipModuleCheckResult> ownership;
   std::optional<SemanticMonomorphizationResult> monomorphization;

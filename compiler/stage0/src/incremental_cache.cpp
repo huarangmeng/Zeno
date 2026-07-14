@@ -26,7 +26,8 @@ using Bytes = std::vector<std::uint8_t>;
 
 constexpr std::array<std::uint8_t, 8> kMagic{'Z', 'E', 'N', 'O', 'I', 'C',
                                              '0', '1'};
-constexpr std::uint32_t kFormatVersion = 1;
+constexpr std::uint32_t kKeyFormatVersion = 1;
+constexpr std::uint32_t kEntryFormatVersion = 2;
 constexpr std::uint64_t kMaximumObjectSize = 1024ULL * 1024ULL * 1024ULL;
 
 class Sha256 {
@@ -235,7 +236,7 @@ bool validateKey(const IncrementalCacheKey &key, std::string &message) {
 Bytes canonicalKey(const IncrementalCacheKey &key) {
   Bytes output;
   appendString(output, "zeno.incremental-cache-key");
-  appendU32(output, kFormatVersion);
+  appendU32(output, kKeyFormatVersion);
   appendString(output, "source");
   appendString(output, key.sourceFingerprint);
   appendString(output, "manifest");
@@ -261,16 +262,20 @@ void canonicalizeDiagnostics(IncrementalCacheEntry &entry) {
   std::stable_sort(entry.diagnostics.begin(), entry.diagnostics.end(),
                    [](const auto &left, const auto &right) {
                      return std::tie(left.package, left.file, left.offset,
-                                     left.code, left.stage, left.message) <
+                                     left.length, left.code, left.severity,
+                                     left.stage, left.message, left.notes) <
                             std::tie(right.package, right.file, right.offset,
-                                     right.code, right.stage, right.message);
+                                     right.length, right.code, right.severity,
+                                     right.stage, right.message, right.notes);
                    });
 }
 
 Bytes encodeObject(const Bytes &key, const IncrementalCacheEntry &entry) {
   Bytes output(kMagic.begin(), kMagic.end());
-  appendU32(output, kFormatVersion);
+  appendU32(output, kEntryFormatVersion);
   appendBytes(output, key);
+  appendString(output, entry.semanticMir);
+  appendString(output, entry.llvmIr);
   appendBytes(output, entry.artifact);
   appendU64(output, entry.diagnostics.size());
   for (const auto &diagnostic : entry.diagnostics) {
@@ -345,45 +350,67 @@ private:
   std::size_t position_ = 0;
 };
 
-bool decodeObject(std::span<const std::uint8_t> object,
-                  const Bytes &expectedKey, IncrementalCacheEntry &entry,
-                  std::string &message) {
+enum class DecodeStatus { Valid, Corrupt, UnsupportedVersion };
+
+DecodeStatus decodeObject(std::span<const std::uint8_t> object,
+                          const Bytes &expectedKey,
+                          IncrementalCacheEntry &entry,
+                          std::string &message) {
   if (object.size() < kMagic.size() + 4 + 32) {
     message = "cache object is truncated";
-    return false;
+    return DecodeStatus::Corrupt;
   }
   if (!std::equal(kMagic.begin(), kMagic.end(), object.begin())) {
     message = "cache object magic does not match";
-    return false;
+    return DecodeStatus::Corrupt;
+  }
+
+  Decoder header(object.subspan(kMagic.size(), 4));
+  std::uint32_t version = 0;
+  if (!header.u32(version)) {
+    message = "cache object version is truncated";
+    return DecodeStatus::Corrupt;
+  }
+  if (version != kEntryFormatVersion) {
+    message = "cache object version is unsupported";
+    return DecodeStatus::UnsupportedVersion;
   }
   const auto content = object.first(object.size() - 32);
   const auto expectedChecksum = sha256(content);
   if (!std::equal(expectedChecksum.begin(), expectedChecksum.end(),
                   object.end() - 32)) {
     message = "cache object checksum does not match";
-    return false;
+    return DecodeStatus::Corrupt;
   }
 
   Decoder decoder(content.subspan(kMagic.size()));
-  std::uint32_t version = 0;
   Bytes storedKey;
-  if (!decoder.u32(version) || version != kFormatVersion) {
-    message = "cache object version is unsupported";
-    return false;
+  std::uint32_t decodedVersion = 0;
+  if (!decoder.u32(decodedVersion) || decodedVersion != version) {
+    message = "cache object version is invalid";
+    return DecodeStatus::Corrupt;
   }
   if (!decoder.bytes(storedKey) || storedKey != expectedKey) {
     message = "cache object key does not match its address";
-    return false;
+    return DecodeStatus::Corrupt;
+  }
+  if (!decoder.string(entry.semanticMir)) {
+    message = "cache semantic MIR is truncated";
+    return DecodeStatus::Corrupt;
+  }
+  if (!decoder.string(entry.llvmIr)) {
+    message = "cache LLVM IR is truncated";
+    return DecodeStatus::Corrupt;
   }
   if (!decoder.bytes(entry.artifact)) {
     message = "cache artifact is truncated";
-    return false;
+    return DecodeStatus::Corrupt;
   }
   std::uint64_t diagnosticCount = 0;
   if (!decoder.u64(diagnosticCount) ||
       diagnosticCount > decoder.remaining() / 8) {
     message = "cache diagnostic count is invalid";
-    return false;
+    return DecodeStatus::Corrupt;
   }
   entry.diagnostics.clear();
   entry.diagnostics.reserve(static_cast<std::size_t>(diagnosticCount));
@@ -398,14 +425,14 @@ bool decodeObject(std::span<const std::uint8_t> object,
         !decoder.string(diagnostic.message) || !decoder.u64(noteCount) ||
         noteCount > decoder.remaining() / 8) {
       message = "cache diagnostic is truncated";
-      return false;
+      return DecodeStatus::Corrupt;
     }
     diagnostic.notes.reserve(static_cast<std::size_t>(noteCount));
     for (std::uint64_t note = 0; note < noteCount; ++note) {
       std::string text;
       if (!decoder.string(text)) {
         message = "cache diagnostic note is truncated";
-        return false;
+        return DecodeStatus::Corrupt;
       }
       diagnostic.notes.push_back(std::move(text));
     }
@@ -413,9 +440,9 @@ bool decodeObject(std::span<const std::uint8_t> object,
   }
   if (decoder.remaining() != 0) {
     message = "cache object contains trailing data";
-    return false;
+    return DecodeStatus::Corrupt;
   }
-  return true;
+  return DecodeStatus::Valid;
 }
 
 std::shared_ptr<std::mutex> mutexFor(const std::filesystem::path &path) {
@@ -651,8 +678,13 @@ IncrementalCache::lookup(const IncrementalCacheKey &key) const {
     return result;
   }
   IncrementalCacheEntry entry;
-  if (!decodeObject(object, encodedKey, entry, result.message)) {
-    result.status = IncrementalCacheLookupStatus::Corrupt;
+  const auto decoded = decodeObject(object, encodedKey, entry, result.message);
+  if (decoded == DecodeStatus::UnsupportedVersion) {
+    result.status = IncrementalCacheLookupStatus::Miss;
+    return result;
+  }
+  if (decoded != DecodeStatus::Valid) {
+    result.status = IncrementalCacheLookupStatus::Miss;
     return result;
   }
   result.status = IncrementalCacheLookupStatus::Hit;
@@ -691,7 +723,8 @@ IncrementalCache::store(const IncrementalCacheKey &key,
   if (read == ReadStatus::Found) {
     IncrementalCacheEntry decoded;
     std::string decodeMessage;
-    if (decodeObject(existing, encodedKey, decoded, decodeMessage)) {
+    if (decodeObject(existing, encodedKey, decoded, decodeMessage) ==
+        DecodeStatus::Valid) {
       result.status = IncrementalCacheStoreStatus::AlreadyPresent;
       return result;
     }

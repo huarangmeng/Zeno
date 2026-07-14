@@ -1092,6 +1092,15 @@ private:
     }
     expect(pattern->type, expected, pattern->span,
            "pattern type does not match expected type");
+    if (const auto *binding =
+            std::get_if<HirBindingPattern>(&pattern->payload);
+        binding != nullptr && binding->local) {
+      const auto [found, inserted] =
+          context.locals.emplace(*binding->local, pattern->type);
+      if (!inserted)
+        expect(found->second, pattern->type, pattern->span,
+               "binding local type does not match an existing local");
+    }
     if (!checkedPatterns_.insert(id.value).second)
       return true;
     return std::visit(

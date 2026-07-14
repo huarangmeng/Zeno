@@ -1,6 +1,7 @@
 #include "semantic_driver.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 #include <utility>
@@ -42,15 +43,17 @@ resolvedInferredType(const HirModule &module,
   }
 }
 
-bool materializeInferredTypes(HirModule &module, const TypeCheckResult &types,
-                              std::vector<SemanticDriverDiagnostic> &diagnostics) {
+bool materializeInferredTypes(
+    HirModule &module, const TypeCheckResult &types,
+    std::vector<SemanticDriverDiagnostic> &diagnostics) {
   bool accepted = true;
   for (auto &type : module.types) {
     if (!std::holds_alternative<HirInferredType>(type.payload))
       continue;
     const auto replacement =
         resolvedInferredType(module, types.inferredTypes, type.id);
-    const auto *resolved = replacement ? findType(module, *replacement) : nullptr;
+    const auto *resolved =
+        replacement ? findType(module, *replacement) : nullptr;
     if (resolved == nullptr ||
         std::holds_alternative<HirInferredType>(resolved->payload)) {
       diagnostics.push_back(
@@ -70,13 +73,47 @@ bool materializeInferredTypes(HirModule &module, const TypeCheckResult &types,
   return accepted;
 }
 
+SemanticDriverDiagnosticCode
+driverCode(EffectDiagnosticCode code) {
+  switch (code) {
+  case EffectDiagnosticCode::NoPanicViolation:
+    return SemanticDriverDiagnosticCode::EffectNoPanicViolation;
+  case EffectDiagnosticCode::NoAllocViolation:
+    return SemanticDriverDiagnosticCode::EffectNoAllocViolation;
+  case EffectDiagnosticCode::DuplicateFunction:
+    return SemanticDriverDiagnosticCode::EffectDuplicateFunction;
+  case EffectDiagnosticCode::UnknownCaller:
+    return SemanticDriverDiagnosticCode::EffectUnknownCaller;
+  }
+  return SemanticDriverDiagnosticCode::EffectUnknownCaller;
+}
+
+SourceSpan driverSpan(const EffectSourceLocation &location) {
+  const auto offset = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+      location.offset, std::numeric_limits<std::uint32_t>::max()));
+  const SourcePosition position{offset, 1, 1};
+  return {location.file, position, position};
+}
+
+void appendEffectDiagnostics(
+    const EffectCheckResult &effects,
+    std::vector<SemanticDriverDiagnostic> &diagnostics) {
+  for (const auto &diagnostic : effects.diagnostics) {
+    diagnostics.push_back({SemanticDriverStage::EffectCheck,
+                           driverCode(diagnostic.code),
+                           driverSpan(diagnostic.location),
+                           diagnostic.message});
+  }
+}
+
 const HirFunction *findFunction(const HirModule &module, HirFunctionId id) {
   return module.find(id);
 }
 
-SemanticMonomorphizationResult monomorphizeModule(
-    const SemanticIrModule &module, const SemanticDriverOptions &options,
-    std::vector<SemanticDriverDiagnostic> &driverDiagnostics) {
+SemanticMonomorphizationResult
+monomorphizeModule(const SemanticIrModule &module,
+                   const SemanticDriverOptions &options,
+                   std::vector<SemanticDriverDiagnostic> &driverDiagnostics) {
   SemanticMonomorphizationResult result;
   result.module = module;
 
@@ -85,15 +122,17 @@ SemanticMonomorphizationResult monomorphizeModule(
     roots.insert_or_assign(root.function.value, &root);
 
   for (const auto &mirFunction : module.mir.functions) {
-    const auto *function = findFunction(result.module.hir,
-                                        mirFunction.hirFunction);
+    const auto *function =
+        findFunction(result.module.hir, mirFunction.hirFunction);
     if (function == nullptr)
       continue;
     if (function->genericParameters.empty()) {
       result.identityFunctions.push_back(function->id);
       result.functions.push_back(
           {"identity:function:" + std::to_string(function->id.value),
-           function->id, function->id, {}});
+           function->id,
+           function->id,
+           {}});
       continue;
     }
 
@@ -122,6 +161,29 @@ SemanticMonomorphizationResult monomorphizeModule(
     if (instance.accepted())
       result.module = std::move(instance.module);
   }
+
+  if (driverDiagnostics.empty() && result.diagnostics.empty()) {
+    std::set<std::uint32_t> genericTemplates;
+    for (const auto &function : result.module.hir.functions) {
+      if (!function.genericParameters.empty())
+        genericTemplates.insert(function.id.value);
+    }
+    std::erase_if(
+        result.module.mir.functions, [&](const MirFunction &function) {
+          return genericTemplates.contains(function.hirFunction.value);
+        });
+    std::erase_if(
+        result.module.hir.declarations, [&](const HirDeclaration &declaration) {
+          const auto *function =
+              std::get_if<HirFunctionDeclaration>(&declaration.payload);
+          return function != nullptr &&
+                 genericTemplates.contains(function->function.value);
+        });
+    std::erase_if(result.module.hir.functions,
+                  [&](const HirFunction &function) {
+                    return genericTemplates.contains(function.id.value);
+                  });
+  }
   return result;
 }
 
@@ -129,54 +191,66 @@ SemanticMonomorphizationResult monomorphizeModule(
 
 bool SemanticDriverResult::accepted() const {
   return !failedStage && diagnostics.empty() && typeCheck &&
-         typeCheck->accepted() && semanticPipeline &&
+         typeCheck->accepted() &&
+         (!effectCheck || effectCheck->accepted()) && semanticPipeline &&
          semanticPipeline->accepted() && ownership && ownership->accepted() &&
-         monomorphization && monomorphization->accepted() &&
-         llvmLowering && llvmLowering->accepted();
+         monomorphization && monomorphization->accepted() && llvmLowering &&
+         llvmLowering->accepted();
 }
 
-SemanticDriverResult
-runSemanticDriver(const SemanticDriverRequest &request) {
+SemanticDriverResult runSemanticDriver(const SemanticDriverRequest &request) {
   SemanticDriverResult result;
 
   auto pipelineOptions = request.options.semanticPipeline;
   const auto callerHirGate = pipelineOptions.hirGate;
   bool typeGateRan = false;
   bool typeGateAccepted = false;
+  bool effectGateRan = false;
+  bool effectGateAccepted = false;
   pipelineOptions.hirGate = [&](HirModule &hir,
                                 const SemanticPipelineMappings &mappings) {
     SemanticHirGateResult gate;
-    typeGateRan = true;
-    result.typeCheck = checkTypes(
-        request.declarations, request.types, request.expressions,
-        request.statements, hir, bindingsFor(mappings),
-        request.options.typeCheck);
-    if (!result.typeCheck->accepted()) {
-      gate.accepted = false;
-      return gate;
-    }
-    if (!materializeInferredTypes(hir, *result.typeCheck,
-                                  result.diagnostics)) {
-      gate.accepted = false;
-      return gate;
-    }
     if (callerHirGate) {
       gate = callerHirGate(hir, mappings);
       if (!gate.accepted)
         return gate;
     }
+    typeGateRan = true;
+    result.typeCheck =
+        checkTypes(request.declarations, request.types, request.expressions,
+                   request.statements, hir, bindingsFor(mappings),
+                   request.options.typeCheck);
+    if (!result.typeCheck->accepted()) {
+      gate.accepted = false;
+      return gate;
+    }
+    if (!materializeInferredTypes(hir, *result.typeCheck, result.diagnostics)) {
+      gate.accepted = false;
+      return gate;
+    }
     typeGateAccepted = true;
+    if (request.options.effects.policy == SemanticEffectPolicy::Enforce) {
+      effectGateRan = true;
+      result.effectCheck = checkEffects(request.options.effects.graph);
+      if (!result.effectCheck->accepted()) {
+        appendEffectDiagnostics(*result.effectCheck, result.diagnostics);
+        gate.accepted = false;
+        return gate;
+      }
+      effectGateAccepted = true;
+    }
     return gate;
   };
 
   auto pipeline = lowerSemanticPipeline(
       request.declarations, request.types, request.patterns,
-      request.expressions, request.statements, request.sources,
-      request.package, request.expressionResolvers,
-      pipelineOptions);
+      request.expressions, request.statements, request.sources, request.package,
+      request.expressionResolvers, pipelineOptions);
   if (!pipeline.accepted()) {
     if (typeGateRan && !typeGateAccepted) {
       result.failedStage = SemanticDriverStage::TypeCheck;
+    } else if (effectGateRan && !effectGateAccepted) {
+      result.failedStage = SemanticDriverStage::EffectCheck;
     } else {
       result.semanticPipeline = std::move(pipeline);
       result.failedStage = SemanticDriverStage::SemanticPipeline;
@@ -198,8 +272,8 @@ runSemanticDriver(const SemanticDriverRequest &request) {
     return result;
   }
 
-  result.llvmLowering = lowerSemanticMirToLlvmIr(
-      result.monomorphization->module);
+  result.llvmLowering =
+      lowerSemanticMirToLlvmIr(result.monomorphization->module);
   if (!result.llvmLowering->accepted())
     result.failedStage = SemanticDriverStage::LlvmLowering;
   return result;

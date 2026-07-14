@@ -27,8 +27,8 @@ AstOrigin origin(std::string owner = "main", int line = 1) {
 }
 
 SourceSpan span(std::uint32_t begin = 0, std::uint32_t end = 4) {
-  return {"semantic_pipeline_test.zn", {begin, 1, begin + 1},
-          {end, 1, end + 1}};
+  return {
+      "semantic_pipeline_test.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
 }
 
 struct Fixture {
@@ -52,36 +52,37 @@ SourceNode sourceNode(std::string id, SourceKind kind) {
 Fixture fixture() {
   Fixture value;
   value.types.nodes = {
-      {origin(), TypeId{"t_i32"}, TypeKind::Path, "I32", std::nullopt,
-       false},
+      {origin(), TypeId{"t_i32"}, TypeKind::Path, "I32", std::nullopt, false},
   };
   value.patterns.nodes = {
       {origin(), PatternId{"p_any"}, PatternKind::Wildcard, {}, {}, {}, false},
   };
   value.declarations.nodes = {
-      {origin("pipeline"), DeclarationId{"d_module"},
-       DeclarationKind::Module, "pipeline", std::nullopt, std::nullopt},
-      {origin("pipeline"), DeclarationId{"d_callee"},
-       DeclarationKind::Function, "callee", TypeId{"t_i32"}, std::nullopt},
-      {origin("pipeline"), DeclarationId{"d_main"},
-       DeclarationKind::Function, "main", TypeId{"t_i32"}, std::nullopt},
+      {origin("pipeline"), DeclarationId{"d_module"}, DeclarationKind::Module,
+       "pipeline", std::nullopt, std::nullopt},
+      {origin("pipeline"), DeclarationId{"d_callee"}, DeclarationKind::Function,
+       "callee", TypeId{"t_i32"}, std::nullopt},
+      {origin("pipeline"), DeclarationId{"d_main"}, DeclarationKind::Function,
+       "main", TypeId{"t_i32"}, std::nullopt},
   };
   value.declarations.edges = {
-      {origin("pipeline"), DeclarationId{"d_module"},
-       DeclarationId{"d_callee"}, "item", 0},
-      {origin("pipeline"), DeclarationId{"d_module"},
-       DeclarationId{"d_main"}, "item", 1},
+      {origin("pipeline"), DeclarationId{"d_module"}, DeclarationId{"d_callee"},
+       "item", 0},
+      {origin("pipeline"), DeclarationId{"d_module"}, DeclarationId{"d_main"},
+       "item", 1},
   };
 
   value.expressions.nodes = {
       {origin("main", 1), ExpressionId{"e_callee"}, ExpressionKind::Name, {}},
-      {origin("main", 2), ExpressionId{"e_arg"}, ExpressionKind::LiteralInt,
+      {origin("main", 2),
+       ExpressionId{"e_arg"},
+       ExpressionKind::LiteralInt,
        {}},
       {origin("main", 3), ExpressionId{"e_call"}, ExpressionKind::Call, {}},
   };
   value.expressions.edges = {
-      {origin("main", 3), ExpressionId{"e_call"},
-       ExpressionId{"e_callee"}, "callee"},
+      {origin("main", 3), ExpressionId{"e_call"}, ExpressionId{"e_callee"},
+       "callee"},
       {origin("main", 3), ExpressionId{"e_call"}, ExpressionId{"e_arg"},
        "arg0"},
   };
@@ -109,8 +110,8 @@ Fixture fixture() {
   expression.expression = ExpressionId{"e_call"};
   auto statementSource = sourceNode("src_stmt", SourceKind::Statement);
   statementSource.statement = StatementId{"s_call"};
-  value.sources.nodes = {file, declaration, type, pattern, expression,
-                         statementSource};
+  value.sources.nodes = {file,    declaration, type,
+                         pattern, expression,  statementSource};
 
   value.package.packageName = "pipeline";
   value.package.modulePath = SymbolPath{{"pipeline"}};
@@ -160,9 +161,8 @@ SemanticPipelineOptions optionsWithControl() {
       return HirFunctionId{0};
     return std::nullopt;
   };
-  options.mirCallSite =
-      [](const ExpressionNode &node,
-         HirExpressionId) -> std::optional<MirCallSite> {
+  options.mirCallSite = [](const ExpressionNode &node,
+                           HirExpressionId) -> std::optional<MirCallSite> {
     if (node.id.value != "e_call")
       return std::nullopt;
     return MirCallSite{MirBasicBlockId{1}, std::nullopt,
@@ -173,7 +173,8 @@ SemanticPipelineOptions optionsWithControl() {
     const auto mainFunction = request.mappings.functions.at("d_main");
     const auto callExpression = request.mappings.expressions.at("e_call");
     const auto body = request.context.addBody(
-        {HirBodyId{}, span(),
+        {HirBodyId{},
+         span(),
          {{span(), HirExpressionStatement{callExpression, true}}},
          std::nullopt});
     request.hir.functions.at(mainFunction.value).body = body;
@@ -199,9 +200,15 @@ SemanticPipelineOptions optionsWithControl() {
                    std::nullopt}};
     mir.entry = MirBasicBlockId{0};
     mir.blocks = {
-        {MirBasicBlockId{0}, span(), false, {},
+        {MirBasicBlockId{0},
+         span(),
+         false,
+         {},
          {span(), std::get<MirCallTerminator>(fragment->payload)}},
-        {MirBasicBlockId{1}, span(), false, {},
+        {MirBasicBlockId{1},
+         span(),
+         false,
+         {},
          {span(), MirReturnTerminator{}}},
     };
     result.mir.span = request.hir.span;
@@ -215,10 +222,10 @@ SemanticPipelineOptions optionsWithControl() {
 
 SemanticPipelineResult run(const Fixture &value,
                            const SemanticPipelineOptions &options) {
-  return lowerSemanticPipeline(
-      value.declarations, value.types, value.patterns, value.expressions,
-      value.statements, value.sources, value.package, expressionResolvers(),
-      options);
+  return lowerSemanticPipeline(value.declarations, value.types, value.patterns,
+                               value.expressions, value.statements,
+                               value.sources, value.package,
+                               expressionResolvers(), options);
 }
 
 void testEndToEndPipeline() {
@@ -235,7 +242,8 @@ void testEndToEndPipeline() {
   expect(result.coverage.entries.size() == 15,
          "coverage should contain every node from all six typed graphs");
   expect(std::all_of(result.coverage.entries.begin(),
-                     result.coverage.entries.end(), [](const auto &entry) {
+                     result.coverage.entries.end(),
+                     [](const auto &entry) {
                        return entry.status == SemanticCoverageStatus::Lowered;
                      }),
          "successful pipeline should lower every typed node");
@@ -274,8 +282,8 @@ void testMissingControlLowererIsExplicitAndDeterministic() {
   const auto second = run(value, options);
 
   expect(!first.accepted(), "missing CFG lowerer must not look complete");
-  const auto *statement = first.coverage.find(
-      SemanticPipelineNodeKind::Statement, "s_call");
+  const auto *statement =
+      first.coverage.find(SemanticPipelineNodeKind::Statement, "s_call");
   const auto *source =
       first.coverage.find(SemanticPipelineNodeKind::Source, "src_stmt");
   expect(statement != nullptr &&
@@ -291,12 +299,45 @@ void testMissingControlLowererIsExplicitAndDeterministic() {
          "diagnostic order should not depend on source node storage order");
 }
 
+void testRejectedHirGateNeverConstructsMir() {
+  const auto value = fixture();
+  auto options = optionsWithControl();
+  bool sawCompleteHir = false;
+  bool controlRan = false;
+  options.hirGate = [&](HirModule &hir,
+                        const SemanticPipelineMappings &mappings) {
+    sawCompleteHir =
+        hir.functions.size() == 2 && mappings.expressions.size() == 3;
+    SemanticHirGateResult gate;
+    gate.accepted = false;
+    gate.diagnostics.push_back({SemanticPipelineDiagnosticCode::HirGateRejected,
+                                SemanticPipelineDiagnosticSeverity::Error,
+                                SemanticPipelineStage::HirGate,
+                                SemanticPipelineNodeKind::Expression, "e_call",
+                                span(), "test HIR gate rejected the module"});
+    return gate;
+  };
+  options.controlLowerer = [&](const SemanticControlLoweringRequest &) {
+    controlRan = true;
+    return SemanticControlLoweringResult{};
+  };
+
+  const auto result = run(value, options);
+  expect(!result.accepted(), "rejected HIR gate must reject the pipeline");
+  expect(sawCompleteHir,
+         "HIR gate should observe all declaration and expression mappings");
+  expect(result.mirFragments.empty() && result.module.mir.functions.empty(),
+         "rejected HIR gate must expose no MIR fragments or functions");
+  expect(!controlRan, "rejected HIR gate must not invoke CFG lowering");
+}
+
 } // namespace
 
 int main() {
   try {
     testEndToEndPipeline();
     testMissingControlLowererIsExplicitAndDeterministic();
+    testRejectedHirGateNeverConstructsMir();
     std::cout << "semantic_pipeline_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {
