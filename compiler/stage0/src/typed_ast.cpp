@@ -1543,23 +1543,81 @@ verifyControlGraph(const ControlGraph &graph,
   std::set<ControlKey> expectedForControls;
   std::set<ControlKey> expectedMatchControls;
   std::map<ControlKey, std::set<std::size_t>> expectedExpressionArmIndexes;
-  std::map<ScopedId, std::size_t> expectedStatementArms;
-  std::map<ScopedId, std::size_t> actualStatementArms;
+  std::map<ControlKey, std::set<std::size_t>> expectedStatementArmIndexes;
   for (const auto &node : expressions.nodes) {
     const ControlId id = node.id;
-    if (node.kind == ExpressionKind::For)
-      expectedForControls.insert(controlKey(node.origin, id));
+    if (node.kind == ExpressionKind::For) {
+      const auto iterable = std::find_if(
+          expressions.edges.begin(), expressions.edges.end(),
+          [&](const auto &edge) {
+            return edge.origin.owner == node.origin.owner &&
+                   edge.parent == node.id &&
+                   edge.childRole.kind == AstChildRoleKind::Iterable;
+          });
+      const auto *iterableId =
+          iterable == expressions.edges.end()
+              ? nullptr
+              : std::get_if<ExpressionId>(&iterable->child);
+      const bool coveredByStatement =
+          std::any_of(graph.forRelations.begin(), graph.forRelations.end(),
+                      [&](const auto &relation) {
+                        return std::holds_alternative<StatementId>(
+                                   relation.iterator) &&
+                               relation.origin.file == node.origin.file &&
+                               relation.origin.module == node.origin.module &&
+                               relation.origin.owner == node.origin.owner &&
+                               relation.origin.line == node.origin.line &&
+                               (iterableId == nullptr ||
+                                relation.iterable == *iterableId);
+                      });
+      if (!coveredByStatement)
+        expectedForControls.insert(controlKey(node.origin, id));
+    }
     if (node.kind == ExpressionKind::Match)
       expectedMatchControls.insert(controlKey(node.origin, id));
   }
   for (const auto &node : statements.nodes) {
     const ControlId id = node.id;
-    if (node.kind == StatementKind::For)
-      expectedForControls.insert(controlKey(node.origin, id));
+    if (node.kind == StatementKind::For) {
+      const bool coveredByExpression =
+          node.expression.has_value() &&
+          std::any_of(graph.forRelations.begin(), graph.forRelations.end(),
+                      [&](const auto &relation) {
+                        return std::holds_alternative<ExpressionId>(
+                                   relation.iterator) &&
+                               relation.origin.file == node.origin.file &&
+                               relation.origin.module == node.origin.module &&
+                               relation.origin.owner == node.origin.owner &&
+                               relation.origin.line == node.origin.line &&
+                               relation.iterable == *node.expression;
+                      });
+      if (!coveredByExpression)
+        expectedForControls.insert(controlKey(node.origin, id));
+    }
     if (node.kind == StatementKind::Match)
       expectedMatchControls.insert(controlKey(node.origin, id));
-    if (node.kind == StatementKind::MatchArm)
-      ++expectedStatementArms[scopedId(node.origin, "match-arms")];
+    if (node.kind != StatementKind::Match)
+      continue;
+    const ControlKey parent = controlKey(node.origin, ControlId{node.id});
+    for (const auto &bodyEdge : statements.bodyEdges) {
+      if (bodyEdge.origin.owner != node.origin.owner ||
+          bodyEdge.parent != node.id || bodyEdge.role != "match")
+        continue;
+      for (const auto &statementEdge : statements.edges) {
+        if (statementEdge.origin.owner != node.origin.owner ||
+            statementEdge.parent != bodyEdge.child)
+          continue;
+        const auto arm = std::find_if(
+            statements.nodes.begin(), statements.nodes.end(),
+            [&](const auto &candidate) {
+              return candidate.origin.owner == node.origin.owner &&
+                     candidate.id == statementEdge.child &&
+                     candidate.kind == StatementKind::MatchArm;
+            });
+        if (arm != statements.nodes.end())
+          expectedStatementArmIndexes[parent].insert(arm->index);
+      }
+    }
   }
   for (const auto &edge : expressions.edges) {
     if (edge.childRole.kind != AstChildRoleKind::Arm ||
@@ -1612,8 +1670,6 @@ verifyControlGraph(const ControlGraph &graph,
       ++verification.danglingMatchParents;
     if (++armIndexes[parentKey][arm.index] > 1)
       ++verification.duplicateMatchArmIndexes;
-    if (std::holds_alternative<StatementId>(arm.match))
-      ++actualStatementArms[scopedId(arm.origin, "match-arms")];
     if (!patternExists(arm.origin, arm.pattern))
       ++verification.danglingPatterns;
     if (arm.guard.has_value() &&
@@ -1645,12 +1701,12 @@ verifyControlGraph(const ControlGraph &graph,
         ++verification.missingMatchArmRelations;
     }
   }
-  for (const auto &[owner, expected] : expectedStatementArms) {
-    const auto found = actualStatementArms.find(owner);
-    const std::size_t actual =
-        found == actualStatementArms.end() ? 0 : found->second;
-    if (actual < expected)
-      verification.missingMatchArmRelations += expected - actual;
+  for (const auto &[parent, indexes] : expectedStatementArmIndexes) {
+    for (const std::size_t index : indexes) {
+      const auto found = armIndexes.find(parent);
+      if (found == armIndexes.end() || !found->second.contains(index))
+        ++verification.missingMatchArmRelations;
+    }
   }
   return verification;
 }

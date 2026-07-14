@@ -147,11 +147,18 @@ enum class MirAggregateKind : std::uint8_t {
   Closure,
 };
 
+struct MirEnumVariantIdentity {
+  std::uint32_t variantIndex = 0;
+  std::uint32_t discriminant = 0;
+  auto operator<=>(const MirEnumVariantIdentity &) const = default;
+};
+
 struct MirAggregateRvalue {
   MirAggregateKind kind = MirAggregateKind::Tuple;
   std::optional<HirDeclarationId> declaration;
   std::vector<HirGenericArgument> genericArguments;
   std::vector<MirOperand> fields;
+  std::optional<MirEnumVariantIdentity> enumVariant;
   auto operator<=>(const MirAggregateRvalue &) const = default;
 };
 

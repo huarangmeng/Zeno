@@ -32,6 +32,8 @@ struct PlaceValue {
   HirTypeId type;
   std::string llvmType;
   std::string pointer;
+  std::optional<HirDeclarationId> enumDeclaration;
+  std::optional<std::uint32_t> enumVariantIndex;
 };
 
 bool isIdentifierStart(unsigned char value) {
@@ -197,6 +199,134 @@ private:
             std::holds_alternative<HirFunctionType>(type->payload));
   }
 
+  const HirEnumDeclaration *enumDeclaration(HirTypeId id,
+                                             const SourceSpan &span) {
+    const auto *type = typeNode(id, span);
+    const auto *named =
+        type == nullptr ? nullptr : std::get_if<HirNamedType>(&type->payload);
+    const auto *declaration =
+        named == nullptr ? nullptr : module_.hir.find(named->declaration);
+    return declaration == nullptr
+               ? nullptr
+               : std::get_if<HirEnumDeclaration>(&declaration->payload);
+  }
+
+  std::uint64_t storageWords(HirTypeId id, const SourceSpan &span,
+                             std::set<std::uint32_t> &active) {
+    const auto *type = typeNode(id, span);
+    if (type == nullptr)
+      return 1;
+    if (!active.insert(id.value).second) {
+      diagnose(LlvmLoweringDiagnosticCode::UnsupportedType, span,
+               "recursive by-value aggregate has no finite LLVM layout");
+      return 1;
+    }
+    const auto finish = [&](std::uint64_t words) {
+      active.erase(id.value);
+      return words;
+    };
+    return std::visit(
+        Overloaded{
+            [&](const HirPrimitiveType &primitive) {
+              return finish(primitive.kind == HirPrimitiveKind::Unit ? 0 : 1);
+            },
+            [&](const HirNamedType &named) {
+              if (!named.arguments.empty()) {
+                diagnose(LlvmLoweringDiagnosticCode::UnsupportedType, span,
+                         "generic aggregate reached LLVM layout");
+                return finish(std::uint64_t{1});
+              }
+              const auto *declaration = module_.hir.find(named.declaration);
+              if (declaration == nullptr)
+                return finish(std::uint64_t{1});
+              if (const auto *structure =
+                      std::get_if<HirStructDeclaration>(
+                          &declaration->payload)) {
+                std::uint64_t words = 0;
+                for (const auto &field : structure->fields)
+                  words += storageWords(field.type, field.span, active);
+                return finish(std::max<std::uint64_t>(words, 1));
+              }
+              if (const auto *enumeration =
+                      std::get_if<HirEnumDeclaration>(
+                          &declaration->payload)) {
+                std::uint64_t payloadWords = 0;
+                for (const auto &variant : enumeration->variants) {
+                  std::uint64_t variantWords = 0;
+                  for (const auto &field : variant.fields)
+                    variantWords += storageWords(field.type, field.span, active);
+                  payloadWords = std::max(payloadWords, variantWords);
+                }
+                return finish(1 + payloadWords);
+              }
+              return finish(std::uint64_t{1});
+            },
+            [&](const HirTupleType &tuple) {
+              std::uint64_t words = 0;
+              for (const auto element : tuple.elements)
+                words += storageWords(element, span, active);
+              return finish(std::max<std::uint64_t>(words, 1));
+            },
+            [&](const HirArrayType &array) {
+              const auto element = storageWords(array.element, span, active);
+              if (array.length != 0 &&
+                  element > std::numeric_limits<std::uint64_t>::max() /
+                                array.length) {
+                diagnose(LlvmLoweringDiagnosticCode::UnsupportedType, span,
+                         "array layout exceeds stage0 addressable storage");
+                return finish(std::uint64_t{1});
+              }
+              return finish(std::max<std::uint64_t>(element * array.length, 1));
+            },
+            [&](const HirSliceType &) { return finish(std::uint64_t{1}); },
+            [&](const HirReferenceType &) { return finish(std::uint64_t{1}); },
+            [&](const HirFunctionType &) { return finish(std::uint64_t{1}); },
+            [&](const HirInferredType &) { return finish(std::uint64_t{1}); }},
+        type->payload);
+  }
+
+  std::uint64_t enumPayloadWords(const HirEnumDeclaration &enumeration,
+                                 const SourceSpan &span) {
+    std::uint64_t result = 0;
+    for (const auto &variant : enumeration.variants) {
+      std::uint64_t words = 0;
+      std::set<std::uint32_t> active;
+      for (const auto &field : variant.fields)
+        words += storageWords(field.type, field.span.valid() ? field.span : span,
+                              active);
+      result = std::max(result, words);
+    }
+    return result;
+  }
+
+  static std::vector<HirFieldDeclaration>
+  orderedFields(const HirEnumVariantDeclaration &variant) {
+    auto fields = variant.fields;
+    std::sort(fields.begin(), fields.end(),
+              [](const auto &left, const auto &right) {
+                return left.index < right.index;
+              });
+    return fields;
+  }
+
+  std::string variantPayloadType(const HirEnumVariantDeclaration &variant,
+                                 const SourceSpan &span) {
+    const auto fields = orderedFields(variant);
+    std::ostringstream out;
+    out << "{ ";
+    for (std::size_t index = 0; index < fields.size(); ++index) {
+      if (fields[index].index != index)
+        diagnose(LlvmLoweringDiagnosticCode::UnsupportedType,
+                 fields[index].span,
+                 "enum variant field indexes must be contiguous from zero");
+      if (index != 0)
+        out << ", ";
+      out << llvmType(fields[index].type, span);
+    }
+    out << " }";
+    return out.str();
+  }
+
   unsigned integerWidth(HirTypeId id, const SourceSpan &span) {
     const auto *value = primitive(id, span);
     if (value == nullptr)
@@ -274,19 +404,30 @@ private:
             },
             [&](const HirNamedType &value) -> std::string {
               const auto *declaration = module_.hir.find(value.declaration);
-              if (declaration == nullptr ||
-                  !std::holds_alternative<HirStructDeclaration>(
-                      declaration->payload)) {
+              const auto *structure =
+                  declaration == nullptr
+                      ? nullptr
+                      : std::get_if<HirStructDeclaration>(
+                            &declaration->payload);
+              const auto *enumeration =
+                  declaration == nullptr
+                      ? nullptr
+                      : std::get_if<HirEnumDeclaration>(
+                            &declaration->payload);
+              if (structure == nullptr && enumeration == nullptr) {
                 diagnose(LlvmLoweringDiagnosticCode::UnsupportedType, span,
-                         "only struct named types have a stage0 LLVM layout");
+                         "named type has no struct or enum LLVM layout");
                 return "i8";
               }
-              const auto &structure =
-                  std::get<HirStructDeclaration>(declaration->payload);
-              if (!structure.genericParameters.empty() ||
+              const bool generic =
+                  (structure != nullptr &&
+                   !structure->genericParameters.empty()) ||
+                  (enumeration != nullptr &&
+                   !enumeration->genericParameters.empty());
+              if (generic ||
                   !value.arguments.empty()) {
                 diagnose(LlvmLoweringDiagnosticCode::UnsupportedType, span,
-                         "generic struct layout requires monomorphized field "
+                         "generic aggregate layout requires monomorphized field "
                          "types in semantic MIR");
                 return "i8";
               }
@@ -333,25 +474,37 @@ private:
         continue;
       const auto *structure =
           std::get_if<HirStructDeclaration>(&declaration->payload);
-      if (structure == nullptr || !structure->genericParameters.empty() ||
+      const auto *enumeration =
+          std::get_if<HirEnumDeclaration>(&declaration->payload);
+      if ((structure == nullptr && enumeration == nullptr) ||
+          (structure != nullptr && !structure->genericParameters.empty()) ||
+          (enumeration != nullptr &&
+           !enumeration->genericParameters.empty()) ||
           !named->arguments.empty()) {
         continue;
       }
-      auto fields = structure->fields;
-      std::sort(fields.begin(), fields.end(),
-                [](const auto &left, const auto &right) {
-                  return left.index < right.index;
-                });
       typeDefinitions_ << "%type." << type.id.value << " = type { ";
-      for (std::size_t index = 0; index < fields.size(); ++index) {
-        if (fields[index].index != index)
-          diagnose(LlvmLoweringDiagnosticCode::UnsupportedType,
-                   fields[index].span,
-                   "struct field indexes must be contiguous from zero for "
-                   "LLVM layout");
-        if (index != 0)
-          typeDefinitions_ << ", ";
-        typeDefinitions_ << llvmType(fields[index].type, fields[index].span);
+      if (structure != nullptr) {
+        auto fields = structure->fields;
+        std::sort(fields.begin(), fields.end(),
+                  [](const auto &left, const auto &right) {
+                    return left.index < right.index;
+                  });
+        for (std::size_t index = 0; index < fields.size(); ++index) {
+          if (fields[index].index != index)
+            diagnose(LlvmLoweringDiagnosticCode::UnsupportedType,
+                     fields[index].span,
+                     "struct field indexes must be contiguous from zero for "
+                     "LLVM layout");
+          if (index != 0)
+            typeDefinitions_ << ", ";
+          typeDefinitions_ << llvmType(fields[index].type, fields[index].span);
+        }
+      } else {
+        typeDefinitions_ << "i32";
+        const auto payloadWords = enumPayloadWords(*enumeration, type.span);
+        if (payloadWords != 0)
+          typeDefinitions_ << ", [" << payloadWords << " x i128]";
       }
       typeDefinitions_ << " }\n";
     }
@@ -500,19 +653,56 @@ private:
                 result.pointer = pointer;
               },
               [&](const MirFieldProjection &field) {
-                const HirTypeId projected =
-                    projectedFieldType(result.type, field.index, place.span);
+                HirTypeId projected;
+                std::string aggregateType = result.llvmType;
+                if (result.enumDeclaration && result.enumVariantIndex) {
+                  const auto *declaration =
+                      module_.hir.find(*result.enumDeclaration);
+                  const auto *enumeration =
+                      declaration == nullptr
+                          ? nullptr
+                          : std::get_if<HirEnumDeclaration>(
+                                &declaration->payload);
+                  if (enumeration == nullptr ||
+                      *result.enumVariantIndex >=
+                          enumeration->variants.size()) {
+                    diagnose(LlvmLoweringDiagnosticCode::TypeMismatch,
+                             place.span,
+                             "downcast variant is unavailable during field "
+                             "projection");
+                  } else {
+                    const auto &variant =
+                        enumeration->variants[*result.enumVariantIndex];
+                    const auto fields = orderedFields(variant);
+                    const auto candidate = std::find_if(
+                        fields.begin(), fields.end(), [&](const auto &item) {
+                          return item.index == field.index;
+                        });
+                    if (candidate != fields.end())
+                      projected = candidate->type;
+                    else
+                      diagnose(LlvmLoweringDiagnosticCode::TypeMismatch,
+                               place.span,
+                               "enum payload field projection is out of range");
+                    aggregateType = variantPayloadType(variant, place.span);
+                  }
+                } else {
+                  projected =
+                      projectedFieldType(result.type, field.index, place.span);
+                }
                 if (projected.valid() && projected != field.type)
                   diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, place.span,
                            "field projection type disagrees with aggregate "
                            "layout");
                 const std::string pointer = temporary();
                 *body_ << "  " << pointer << " = getelementptr inbounds "
-                       << result.llvmType << ", ptr " << result.pointer
+                       << aggregateType << ", ptr " << result.pointer
                        << ", i32 0, i32 " << field.index << "\n";
                 result.type = field.type;
                 result.llvmType = llvmType(field.type, place.span);
                 result.pointer = pointer;
+                result.enumDeclaration.reset();
+                result.enumVariantIndex.reset();
               },
               [&](const MirIndexProjection &index) {
                 const auto *node = typeNode(result.type, place.span);
@@ -568,10 +758,41 @@ private:
                 result.llvmType = llvmType(result.type, place.span);
                 result.pointer = pointer;
               },
-              [&](const MirDowncastProjection &) {
-                diagnose(LlvmLoweringDiagnosticCode::UnsupportedOperation,
-                         place.span,
-                         "enum downcast requires a verified variant layout");
+              [&](const MirDowncastProjection &downcast) {
+                const auto *type = typeNode(result.type, place.span);
+                const auto *named =
+                    type == nullptr
+                        ? nullptr
+                        : std::get_if<HirNamedType>(&type->payload);
+                const auto *declaration =
+                    named == nullptr
+                        ? nullptr
+                        : module_.hir.find(named->declaration);
+                const auto *enumeration =
+                    declaration == nullptr
+                        ? nullptr
+                        : std::get_if<HirEnumDeclaration>(
+                              &declaration->payload);
+                if (named == nullptr || enumeration == nullptr ||
+                    named->declaration != downcast.variant ||
+                    downcast.variantIndex >= enumeration->variants.size()) {
+                  diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, place.span,
+                           "enum downcast disagrees with the named enum "
+                           "layout");
+                  return;
+                }
+                if (enumPayloadWords(*enumeration, place.span) == 0) {
+                  diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, place.span,
+                           "payload-free enum cannot be downcast to storage");
+                  return;
+                }
+                const std::string pointer = temporary();
+                *body_ << "  " << pointer << " = getelementptr inbounds "
+                       << result.llvmType << ", ptr " << result.pointer
+                       << ", i32 0, i32 1\n";
+                result.pointer = pointer;
+                result.enumDeclaration = downcast.variant;
+                result.enumVariantIndex = downcast.variantIndex;
               }},
           projection);
     }
@@ -889,12 +1110,96 @@ private:
 
   Value lowerAggregate(const MirAggregateRvalue &aggregate, HirTypeId target,
                        const SourceSpan &span) {
-    if (aggregate.kind == MirAggregateKind::EnumVariant ||
-        aggregate.kind == MirAggregateKind::Closure) {
-      diagnose(LlvmLoweringDiagnosticCode::UnsupportedOperation, span,
-               "enum and closure aggregates require a finalized runtime "
-               "layout");
+    if (aggregate.kind == MirAggregateKind::EnumVariant) {
+      const auto *targetNode = typeNode(target, span);
+      const auto *named =
+          targetNode == nullptr
+              ? nullptr
+              : std::get_if<HirNamedType>(&targetNode->payload);
+      const auto *declaration =
+          named == nullptr ? nullptr : module_.hir.find(named->declaration);
+      const auto *enumeration =
+          declaration == nullptr
+              ? nullptr
+              : std::get_if<HirEnumDeclaration>(&declaration->payload);
+      if (named == nullptr || enumeration == nullptr ||
+          !aggregate.declaration ||
+          *aggregate.declaration != named->declaration ||
+          !aggregate.enumVariant ||
+          aggregate.enumVariant->variantIndex >=
+              enumeration->variants.size()) {
+        diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                 "enum aggregate identity disagrees with destination layout");
+        return {target, llvmType(target, span), "zeroinitializer"};
+      }
+      if (!aggregate.genericArguments.empty() ||
+          !named->arguments.empty() ||
+          !enumeration->genericParameters.empty()) {
+        diagnose(LlvmLoweringDiagnosticCode::InvalidFunctionInterface, span,
+                 "generic enum reached LLVM before monomorphization");
+        return {target, llvmType(target, span), "zeroinitializer"};
+      }
+      const auto &variant =
+          enumeration->variants[aggregate.enumVariant->variantIndex];
+      if (aggregate.enumVariant->discriminant != variant.discriminant) {
+        diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                 "MIR enum discriminant disagrees with HIR variant layout");
+      }
+      const auto fields = orderedFields(variant);
+      if (fields.size() != aggregate.fields.size()) {
+        diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                 "enum payload operand count disagrees with variant layout");
+      }
+
+      const std::string aggregateType = llvmType(target, span);
+      const std::string storage = temporary();
+      *body_ << "  " << storage << " = alloca " << aggregateType << "\n";
+      *body_ << "  store " << aggregateType << " zeroinitializer, ptr "
+             << storage << "\n";
+      const std::string tagPointer = temporary();
+      *body_ << "  " << tagPointer << " = getelementptr inbounds "
+             << aggregateType << ", ptr " << storage << ", i32 0, i32 0\n";
+      *body_ << "  store i32 " << variant.discriminant << ", ptr "
+             << tagPointer << "\n";
+
+      if (!aggregate.fields.empty()) {
+        if (enumPayloadWords(*enumeration, span) == 0) {
+          diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                   "enum payload has no allocated storage");
+        } else {
+          const std::string payloadPointer = temporary();
+          *body_ << "  " << payloadPointer << " = getelementptr inbounds "
+                 << aggregateType << ", ptr " << storage
+                 << ", i32 0, i32 1\n";
+          const std::string payloadType = variantPayloadType(variant, span);
+          for (std::size_t index = 0;
+               index < std::min(fields.size(), aggregate.fields.size());
+               ++index) {
+            Value field = lowerOperand(aggregate.fields[index], span);
+            if (field.type != fields[index].type)
+              diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                       "enum payload field type disagrees with variant layout");
+            const std::string fieldPointer = temporary();
+            *body_ << "  " << fieldPointer << " = getelementptr inbounds "
+                   << payloadType << ", ptr " << payloadPointer
+                   << ", i32 0, i32 " << index << "\n";
+            *body_ << "  store " << field.llvmType << ' ' << field.expression
+                   << ", ptr " << fieldPointer << "\n";
+          }
+        }
+      }
+      const std::string loaded = temporary();
+      *body_ << "  " << loaded << " = load " << aggregateType << ", ptr "
+             << storage << "\n";
+      return {target, aggregateType, loaded};
     }
+    if (aggregate.kind == MirAggregateKind::Closure) {
+      diagnose(LlvmLoweringDiagnosticCode::UnsupportedOperation, span,
+               "closure aggregate requires a finalized runtime layout");
+    }
+    if (aggregate.enumVariant)
+      diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+               "non-enum aggregate carries a variant identity");
     if (!aggregate.genericArguments.empty())
       diagnose(LlvmLoweringDiagnosticCode::InvalidFunctionInterface, span,
                "generic aggregate reached LLVM before monomorphization");
@@ -1021,10 +1326,27 @@ private:
               return Value{destination, llvmType(destination, span),
                            std::to_string(array->length)};
             },
-            [&](const MirDiscriminantRvalue &) {
-              diagnose(LlvmLoweringDiagnosticCode::UnsupportedOperation, span,
-                       "enum discriminant requires a finalized enum layout");
-              return Value{destination, llvmType(destination, span), "0"};
+            [&](const MirDiscriminantRvalue &value) {
+              const auto place = lowerPlace(value.place);
+              if (place.enumDeclaration ||
+                  enumDeclaration(place.type, span) == nullptr) {
+                diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                         "discriminant rvalue requires a whole enum place");
+                return Value{destination, llvmType(destination, span), "0"};
+              }
+              if (integerWidth(destination, span) != 32) {
+                diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                         "enum discriminant destination must be a 32-bit "
+                         "integer");
+              }
+              const std::string pointer = temporary();
+              *body_ << "  " << pointer << " = getelementptr inbounds "
+                     << place.llvmType << ", ptr " << place.pointer
+                     << ", i32 0, i32 0\n";
+              const std::string loaded = temporary();
+              *body_ << "  " << loaded << " = load i32, ptr " << pointer
+                     << "\n";
+              return Value{destination, llvmType(destination, span), loaded};
             }},
         rvalue);
   }

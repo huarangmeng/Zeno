@@ -609,7 +609,8 @@ private:
         return std::nullopt;
       return emit(node, *sourceSpan, *sourceType,
                   HirCallExpression{HirConstructorCallTarget{
-                                        aggregate->declaration},
+                                        aggregate->declaration,
+                                        aggregate->enumVariantIndex},
                                     aggregate->genericArguments, *lowered});
     }
     case ExpressionKind::Field: {

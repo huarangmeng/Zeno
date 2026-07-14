@@ -354,6 +354,7 @@ struct HirIndirectCallTarget {
 
 struct HirConstructorCallTarget {
   HirDeclarationId declaration;
+  std::optional<std::uint32_t> enumVariantIndex;
   auto operator<=>(const HirConstructorCallTarget &) const = default;
 };
 

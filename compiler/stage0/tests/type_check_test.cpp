@@ -134,7 +134,7 @@ Fixture validFixture() {
                                      HirExpressionId{2}, HirExpressionId{4}}),
       expression(6, 10,
                  HirCallExpression{
-                     HirConstructorCallTarget{HirDeclarationId{3}}, {},
+                     HirConstructorCallTarget{HirDeclarationId{3}, 0}, {},
                      {HirExpressionId{1}}}),
       expression(7, 11,
                  HirCallExpression{

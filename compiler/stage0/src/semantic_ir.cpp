@@ -179,6 +179,17 @@ void verifyRvalue(SemanticIrVerification &result, const MirRvalue &rvalue,
             if (value.declaration)
               requireId(result, hir.declarations, *value.declaration, span,
                         "aggregate declaration is dangling");
+            if (value.kind == MirAggregateKind::EnumVariant) {
+              if (!value.declaration || !value.enumVariant) {
+                result.issues.push_back(
+                    {SemanticIrIssueCode::InvalidPayload, span,
+                     "enum aggregate lacks declaration or variant identity"});
+              }
+            } else if (value.enumVariant) {
+              result.issues.push_back(
+                  {SemanticIrIssueCode::InvalidPayload, span,
+                   "non-enum aggregate carries a variant identity"});
+            }
             for (const auto &argument : value.genericArguments)
               verifyGenericArgument(result, argument, span, hir.types);
             for (const auto &field : value.fields)
@@ -887,6 +898,28 @@ SemanticIrVerification verifySemanticIr(const SemanticIrModule &module) {
                         requireId(result, declarationIds, target.declaration,
                                   expression.span,
                                   "constructor declaration is dangling");
+                        const auto *declaration =
+                            module.hir.find(target.declaration);
+                        if (declaration != nullptr) {
+                          if (const auto *enumeration =
+                                  std::get_if<HirEnumDeclaration>(
+                                      &declaration->payload)) {
+                            if (!target.enumVariantIndex ||
+                                *target.enumVariantIndex >=
+                                    enumeration->variants.size())
+                              result.issues.push_back(
+                                  {SemanticIrIssueCode::InvalidPayload,
+                                   expression.span,
+                                   "enum constructor variant identity is "
+                                   "missing or out of range"});
+                          } else if (target.enumVariantIndex) {
+                            result.issues.push_back(
+                                {SemanticIrIssueCode::InvalidPayload,
+                                 expression.span,
+                                 "non-enum constructor carries a variant "
+                                 "identity"});
+                          }
+                        }
                       },
                       [](const HirBuiltinCallTarget &) {}},
                   value.target);
@@ -1390,7 +1423,13 @@ void appendExpressionPayload(std::ostringstream &out,
                       out << "(indirect "; appendId(out, target.callee); out << ')';
                     },
                     [&](const HirConstructorCallTarget &target) {
-                      out << "(constructor "; appendId(out, target.declaration); out << ')';
+                      out << "(constructor "; appendId(out, target.declaration);
+                      out << " variant=";
+                      if (target.enumVariantIndex)
+                        out << *target.enumVariantIndex;
+                      else
+                        out << "none";
+                      out << ')';
                     },
                     [&](const HirBuiltinCallTarget &target) {
                       out << "(builtin " << static_cast<unsigned>(target.builtin) << ')';
@@ -1517,6 +1556,12 @@ void appendRvalue(std::ostringstream &out, const MirRvalue &rvalue) {
           [&](const MirAggregateRvalue &value) {
             out << "(aggregate " << static_cast<unsigned>(value.kind) << " declaration=";
             if (value.declaration) appendId(out, *value.declaration); else out << "none";
+            out << " variant=";
+            if (value.enumVariant)
+              out << value.enumVariant->variantIndex << ':'
+                  << value.enumVariant->discriminant;
+            else
+              out << "none";
             out << ' '; appendGenerics(out, value.genericArguments); out << " (fields";
             for (const auto &field : value.fields) { out << ' '; appendOperand(out, field); }
             out << "))";

@@ -70,6 +70,9 @@ struct HirResolvedAggregate {
   std::vector<HirGenericArgument> genericArguments;
   // Empty means graph order. Otherwise every entry names one field edge role.
   std::vector<std::string> fieldOrder;
+  // Present only for enum constructors. This is the declaration-order variant
+  // identity and must come from structured name resolution.
+  std::optional<std::uint32_t> enumVariantIndex;
 };
 
 struct HirResolvedRange {

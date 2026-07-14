@@ -453,9 +453,40 @@ private:
         else
           valid = false;
       }
+
+      std::optional<MirEnumVariantIdentity> enumVariant;
+      if (*kind == MirAggregateKind::EnumVariant) {
+        const auto *declaration = module_.find(constructor->declaration);
+        const auto *enumeration =
+            declaration == nullptr
+                ? nullptr
+                : std::get_if<HirEnumDeclaration>(&declaration->payload);
+        if (!constructor->enumVariantIndex || enumeration == nullptr ||
+            *constructor->enumVariantIndex >= enumeration->variants.size()) {
+          diagnose(MirValueDiagnosticCode::InvalidCall, node,
+                   "enum constructor has no valid structured variant identity");
+          valid = false;
+        } else {
+          const auto &variant =
+              enumeration->variants[*constructor->enumVariantIndex];
+          if (variant.fields.size() != fields.size()) {
+            diagnose(MirValueDiagnosticCode::InvalidCall, node,
+                     "enum constructor payload disagrees with its variant");
+            valid = false;
+          } else {
+            enumVariant = MirEnumVariantIdentity{
+                *constructor->enumVariantIndex, variant.discriminant};
+          }
+        }
+      } else if (constructor->enumVariantIndex) {
+        diagnose(MirValueDiagnosticCode::InvalidCall, node,
+                 "non-enum constructor carries an enum variant identity");
+        valid = false;
+      }
       return valid ? std::optional<MirRvalue>(MirAggregateRvalue{
                          *kind, constructor->declaration,
-                         call->genericArguments, std::move(fields)})
+                         call->genericArguments, std::move(fields),
+                         enumVariant})
                    : std::nullopt;
     }
     if (std::holds_alternative<HirAssignmentExpression>(node.payload)) {

@@ -65,6 +65,7 @@ struct BuilderState {
       statementBodies;
   std::unordered_map<std::string, std::string> bodyOwners;
   std::unordered_map<std::string, std::vector<ExpressionRelation>> exprEdges;
+  ControlGraph controls;
   std::unordered_map<std::string, HirTypeId> expressionTypes;
   std::unordered_map<std::string, HirFunctionId> runtimeCallTargets;
   std::unordered_map<std::uint32_t, std::uint32_t> patternLocals;
@@ -457,6 +458,55 @@ bool hasStatementBodyRole(const BuilderState &state, std::string_view statement,
                      [&](const auto &edge) { return edge.role == role; });
 }
 
+bool sameControl(const ControlId &control, const StatementInput &statement) {
+  const auto *id = std::get_if<StatementId>(&control);
+  return id != nullptr && *id == statement.id;
+}
+
+const ForControlRelation *forRelation(const BuilderState &state,
+                                      const StatementInput &statement) {
+  const ForControlRelation *result = nullptr;
+  for (const auto &relation : state.controls.forRelations) {
+    if (relation.origin.owner != statement.origin.owner ||
+        !sameControl(relation.iterator, statement))
+      continue;
+    if (result != nullptr) return nullptr;
+    result = &relation;
+  }
+  return result;
+}
+
+const MatchControlRelation *matchRelation(const BuilderState &state,
+                                          const StatementInput &statement) {
+  const MatchControlRelation *result = nullptr;
+  for (const auto &relation : state.controls.matchRelations) {
+    if (relation.origin.owner != statement.origin.owner ||
+        !sameControl(relation.match, statement))
+      continue;
+    if (result != nullptr) return nullptr;
+    result = &relation;
+  }
+  return result;
+}
+
+std::vector<const MatchArmRelation *>
+matchArms(const BuilderState &state, const StatementInput &statement) {
+  std::vector<const MatchArmRelation *> result;
+  for (const auto &arm : state.controls.matchArms)
+    if (arm.origin.owner == statement.origin.owner &&
+        sameControl(arm.match, statement))
+      result.push_back(&arm);
+  std::sort(result.begin(), result.end(), [](const auto *left,
+                                             const auto *right) {
+    return left->index < right->index;
+  });
+  return result;
+}
+
+const StatementBodyId *statementBody(const ControlBodyId &body) {
+  return std::get_if<StatementBodyId>(&body);
+}
+
 SemanticPipelineDiagnostic gateDiagnostic(const SourceSpan &span,
                                           std::string id, std::string message) {
   return {SemanticPipelineDiagnosticCode::HirGateRejected,
@@ -683,6 +733,41 @@ bool materializeControlFunction(
             {statementSpan, HirExpressionStatement{expression, true}});
         break;
       }
+      case StatementKind::Match: {
+        const auto *relation = matchRelation(state, statement);
+        const auto source = relation == nullptr
+                                ? std::optional<HirExpressionId>{}
+                                : mappedExpression(relation->scrutinee);
+        std::vector<HirMatchArm> hirArms;
+        bool valid = source.has_value() && state.unitType.has_value();
+        for (const auto *arm : matchArms(state, statement)) {
+          const auto pattern = mappings.patterns.find(arm->pattern.value);
+          const auto *sourceBody = statementBody(arm->body);
+          const auto guard = arm->guard ? mappedExpression(*arm->guard)
+                                        : std::optional<HirExpressionId>{};
+          if (pattern == mappings.patterns.end() || sourceBody == nullptr ||
+              !bodies.contains(sourceBody->value) ||
+              (arm->guard.has_value() && !guard.has_value())) {
+            valid = false;
+            break;
+          }
+          hirArms.push_back(
+              {spanFor(arm->origin, state.sourceText), pattern->second, guard,
+               bodies.at(sourceBody->value)});
+        }
+        if (!valid || hirArms.empty()) {
+          reject(statement, "match relation ids did not map into control HIR");
+          continue;
+        }
+        const auto expression = addExpression(
+            statementSpan, *state.unitType,
+            HirMatchExpression{*source, std::move(hirArms)});
+        body.statements.push_back(
+            {statementSpan, HirExpressionStatement{expression, true}});
+        break;
+      }
+      case StatementKind::MatchArm:
+        break;
       default:
         reject(statement, "unsupported statement reached control HIR builder");
         break;
@@ -749,6 +834,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
                           const TypeGraph &types, const PatternGraph &patterns,
                           const ExpressionGraph &expressions,
                           const StatementGraph &statements,
+                          const ControlGraph &controls,
                           PackageSemanticConfiguration configuration) {
   PackageSemanticInput result;
   auto materialized = materializePackageTypes(
@@ -758,6 +844,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
   result.patterns = std::move(materialized.patterns);
   result.expressions = std::move(materialized.expressions);
   result.statements = std::move(materialized.statements);
+  result.controls = controls;
   result.package.packageName = std::move(configuration.packageName);
   result.package.modulePath = std::move(configuration.modulePath);
   result.package.sources = std::move(configuration.sources);
@@ -796,7 +883,9 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
   constexpr bool needsUnit = true;
   const bool needsBool = hasStatementKind(StatementKind::If) ||
                          hasStatementKind(StatementKind::While) ||
-                         hasStatementKind(StatementKind::Try);
+                         hasStatementKind(StatementKind::Try) ||
+                         hasStatementKind(StatementKind::For) ||
+                         hasStatementKind(StatementKind::Match);
   const bool needsNever = hasStatementKind(StatementKind::Return) ||
                           hasStatementKind(StatementKind::Break) ||
                           hasStatementKind(StatementKind::Continue);
@@ -865,6 +954,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
 
   auto state = std::make_shared<BuilderState>();
   state->sourceText = result.package.sources;
+  state->controls = result.controls;
   for (const auto &node : result.expressions.nodes)
     state->expressionNodes.emplace(node.id.value, node);
   for (const auto &node : result.patterns.nodes)
@@ -928,6 +1018,42 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
              std::to_string(graphVerification.danglingStatementExpressions) +
              ", dangling-statement-bodies=" +
              std::to_string(graphVerification.danglingStatementBodies)});
+
+  const auto controlVerification = verifyControlGraph(
+      result.controls, result.expressions, result.statements, result.patterns);
+  if (!controlVerification.accepted())
+    result.diagnostics.push_back(
+        {PackageSemanticDiagnosticCode::InvalidControlContract,
+         {},
+         {},
+         "typed control graph is invalid: dangling=" +
+             std::to_string(controlVerification.danglingControls +
+                            controlVerification.danglingExpressions +
+                            controlVerification.danglingPatterns +
+                            controlVerification.danglingBodies +
+                            controlVerification.danglingMatchParents) +
+             ", missing=" +
+             std::to_string(controlVerification.missingForRelations +
+                            controlVerification.missingMatchRelations +
+                            controlVerification.missingMatchArmRelations) +
+             ", duplicates=" +
+             std::to_string(controlVerification.duplicateForControls +
+                            controlVerification.duplicateMatchControls +
+                            controlVerification.duplicateMatchArmIds +
+                            controlVerification.duplicateMatchArmIndexes) +
+             ", malformed=" +
+             std::to_string(controlVerification.malformedRelations)});
+
+  std::set<std::string> rangeIterables;
+  for (const auto &relation : result.controls.forRelations)
+    rangeIterables.insert(relation.iterable.value);
+  for (auto &node : result.expressions.nodes) {
+    if (node.kind != ExpressionKind::Range ||
+        !rangeIterables.contains(node.id.value))
+      continue;
+    node.kind = ExpressionKind::Binary;
+    node.operation = ExpressionOperator::Add;
+  }
 
   std::unordered_map<std::string, const DeclarationNode *> declarationNodes;
   std::unordered_map<std::string, const StatementBodyNode *> bodyNodes;
@@ -1045,6 +1171,16 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
                 continue;
               for (const auto &child : children->second)
                 visit(child.child.value);
+            }
+            for (const auto &item : items->second) {
+              if (const auto *relation = forRelation(*state, item)) {
+                if (const auto *child = statementBody(relation->body))
+                  visit(child->value);
+              }
+              if (matchRelation(*state, item) != nullptr)
+                for (const auto *arm : matchArms(*state, item))
+                  if (const auto *child = statementBody(arm->body))
+                    visit(child->value);
             }
           }
           active.erase(body);
@@ -1550,17 +1686,46 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
                    "error branches require a second PatternId and fail closed");
         break;
       case StatementKind::For:
-        diagnose(result, PackageSemanticDiagnosticCode::InvalidControlContract,
-                 statement.id.value, statement.origin,
-                 "for typed graphs do not yet carry distinct iterator "
-                 "initialize/hasNext/next expressions and fail closed");
+        if (const auto *relation = forRelation(*state, statement);
+            relation == nullptr || statementBody(relation->body) == nullptr) {
+          diagnose(result,
+                   PackageSemanticDiagnosticCode::InvalidControlContract,
+                   statement.id.value, statement.origin,
+                   "for requires one typed relation with iterable, PatternId, "
+                   "and StatementBodyId");
+        } else {
+          const auto iterable =
+              state->expressionNodes.find(relation->iterable.value);
+          if (iterable == state->expressionNodes.end() ||
+              iterable->second.kind != ExpressionKind::Range ||
+              (iterable->second.operation != ExpressionOperator::RangeExclusive &&
+               iterable->second.operation != ExpressionOperator::RangeInclusive) ||
+              !oneEdge(*state, relation->iterable.value,
+                       AstChildRoleKind::Left) ||
+              !oneEdge(*state, relation->iterable.value,
+                       AstChildRoleKind::Right))
+            diagnose(result,
+                     PackageSemanticDiagnosticCode::InvalidControlContract,
+                     statement.id.value, statement.origin,
+                     "for iterable requires a typed half-open or closed range "
+                     "until iterator-protocol resolution is available");
+        }
         break;
-      case StatementKind::Match:
+      case StatementKind::Match: {
+        const auto arms = matchArms(*state, statement);
+        bool valid = matchRelation(*state, statement) != nullptr && !arms.empty();
+        for (std::size_t arm = 0; arm < arms.size(); ++arm)
+          valid = valid && arms[arm]->index == arm &&
+                  statementBody(arms[arm]->body) != nullptr;
+        if (!valid)
+          diagnose(result,
+                   PackageSemanticDiagnosticCode::InvalidControlContract,
+                   statement.id.value, statement.origin,
+                   "match requires one scrutinee relation and contiguous "
+                   "ordered PatternId/guard/StatementBodyId arm relations");
+        break;
+      }
       case StatementKind::MatchArm:
-        diagnose(result, PackageSemanticDiagnosticCode::InvalidControlContract,
-                 statement.id.value, statement.origin,
-                 "match typed graphs do not yet provide a complete ordered arm "
-                 "PatternId/body contract and fail closed");
         break;
       default:
         diagnose(result, PackageSemanticDiagnosticCode::UnsupportedNode,
@@ -1921,6 +2086,41 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
                 {statementSpan, HirExpressionStatement{control, true}});
             break;
           }
+          case StatementKind::Match: {
+            const auto *relation = matchRelation(*state, statement);
+            const auto source = relation == nullptr
+                                    ? std::optional<HirExpressionId>{}
+                                    : mappedExpression(relation->scrutinee);
+            std::vector<HirMatchArm> hirArms;
+            bool valid = source.has_value() && state->unitType.has_value();
+            for (const auto *arm : matchArms(*state, statement)) {
+              const auto pattern = mappings.patterns.find(arm->pattern.value);
+              const auto *sourceBody = statementBody(arm->body);
+              const auto guard = arm->guard ? mappedExpression(*arm->guard)
+                                            : std::optional<HirExpressionId>{};
+              if (pattern == mappings.patterns.end() || sourceBody == nullptr ||
+                  !bodies.contains(sourceBody->value) ||
+                  (arm->guard.has_value() && !guard.has_value())) {
+                valid = false;
+                break;
+              }
+              hirArms.push_back(
+                  {spanFor(arm->origin, state->sourceText), pattern->second,
+                   guard, bodies.at(sourceBody->value)});
+            }
+            if (!valid || hirArms.empty()) {
+              reject(statement, "match relation ids did not map to HIR");
+              continue;
+            }
+            const auto control = addExpression(
+                statementSpan, *state->unitType,
+                HirMatchExpression{*source, std::move(hirArms)});
+            body.statements.push_back(
+                {statementSpan, HirExpressionStatement{control, true}});
+            break;
+          }
+          case StatementKind::MatchArm:
+            break;
           default:
             reject(statement,
                    "unsupported statement reached production HIR gate");
@@ -2089,6 +2289,17 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
       std::unique(result.diagnostics.begin(), result.diagnostics.end()),
       result.diagnostics.end());
   return result;
+}
+
+PackageSemanticInput
+buildPackageSemanticInput(const DeclarationGraph &declarations,
+                          const TypeGraph &types, const PatternGraph &patterns,
+                          const ExpressionGraph &expressions,
+                          const StatementGraph &statements,
+                          PackageSemanticConfiguration configuration) {
+  return buildPackageSemanticInput(declarations, types, patterns, expressions,
+                                   statements, ControlGraph{},
+                                   std::move(configuration));
 }
 
 } // namespace zeno::stage0::semantic

@@ -238,6 +238,81 @@ SemanticIrModule fixture() {
   return module;
 }
 
+SemanticIrModule optionMethodFixture() {
+  constexpr HirTypeId i32{0};
+  constexpr HirTypeId boolean{1};
+  constexpr HirTypeId generic{2};
+  constexpr HirTypeId optionOfGeneric{3};
+
+  SemanticIrModule module;
+  module.hir.span = span(0, 100);
+  module.hir.path = SymbolPath{{"tests", "option_method"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {boolean, span(), HirPrimitiveType{HirPrimitiveKind::Bool}},
+      {generic, span(), HirInferredType{17}},
+      {optionOfGeneric, span(),
+       HirNamedType{HirDeclarationId{0}, {HirTypeGenericArgument{generic}}}},
+  };
+  module.hir.patterns = {
+      {HirPatternId{0}, span(), optionOfGeneric,
+       HirBindingPattern{"self", HirBindingMode::Value, std::nullopt, 1}},
+  };
+  module.hir.expressions = {
+      {HirExpressionId{0}, span(), boolean, AccessMode::Read,
+       HirLiteralExpression{HirLiteral{span(), boolean, HirConstValue{true}}}},
+  };
+  module.hir.bodies = {
+      {HirBodyId{0}, span(), {}, HirExpressionId{0}},
+  };
+  module.hir.declarations = {
+      {HirDeclarationId{0}, span(), "Option",
+       HirEnumDeclaration{{typeParameter("T")},
+                          {{span(), "Some", 0, {{span(), "value", generic, 0}}},
+                           {span(), "None", 1, {}}}}},
+      {HirDeclarationId{1}, span(), "Option::isSome",
+       HirFunctionDeclaration{HirFunctionId{0}}},
+  };
+  module.hir.functions = {
+      {HirFunctionId{0},
+       span(),
+       "Option::isSome",
+       {},
+       {{span(), 1, HirPatternId{0}, optionOfGeneric, AccessMode::Read}},
+       boolean,
+       HirBodyId{0},
+       HirAbi::Zeno,
+       false,
+       false},
+  };
+
+  MirFunction method;
+  method.hirFunction = HirFunctionId{0};
+  method.span = span();
+  method.name = "Option::isSome";
+  method.locals = {
+      {MirLocalId{0}, span(), "return", boolean, MirLocalKind::Return,
+       OwnershipKind::Copy, true, std::nullopt},
+      {MirLocalId{1}, span(), "self", optionOfGeneric, MirLocalKind::Parameter,
+       OwnershipKind::Owned, false, std::nullopt},
+  };
+  method.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {{span(),
+         MirAssignStatement{place(0, AccessMode::Write),
+                            MirUseRvalue{MirConstantOperand{HirLiteral{
+                                span(), boolean, HirConstValue{true}}}}}}},
+       terminator(MirReturnTerminator{})},
+  };
+  method.entry = MirBasicBlockId{0};
+  module.mir.functions.push_back(std::move(method));
+  return module;
+}
+
 void testStablePrimitiveAndNestedKeys() {
   const auto module = fixture();
   const std::vector<HirGenericArgument> i32 = {
@@ -346,6 +421,80 @@ void testTypedHirMirReplacementAndDeduplication() {
          "monomorphized HIR/MIR must pass semantic IR verification");
 }
 
+void testGenericEnumOwnerMethodMonomorphization() {
+  const auto module = optionMethodFixture();
+  MonomorphizationRequest request;
+  request.function = HirFunctionId{0};
+  request.methodOwner = MonomorphizationMethodOwner{
+      HirDeclarationId{0}, {HirTypeGenericArgument{HirTypeId{0}}}, 0};
+
+  const auto result = monomorphize(module, request);
+  for (const auto &diagnostic : result.diagnostics)
+    std::cerr << "method monomorphization diagnostic: " << diagnostic.message
+              << '\n';
+  expect(result.accepted(),
+         "Option<I32>.isSome must monomorphize through its impl owner");
+  expect(result.functions.size() == 1,
+         "one concrete method request must emit one method instance");
+  const auto &instance = result.functions.front();
+  expect(instance.genericFunction == HirFunctionId{0} &&
+             instance.methodOwner == request.methodOwner,
+         "method instance must retain its structured owner identity");
+  expect(instance.key.find("@owner{") != std::string::npos,
+         "method instance key must include the generic owner");
+  expect(instance.key == makeMonomorphizationInstanceKey(module, request),
+         "method instance key must be deterministic at the concrete call");
+
+  const auto &method = hirFunction(result.module, instance.function);
+  expect(method.genericParameters.empty() && method.body.has_value() &&
+             *method.body != HirBodyId{0},
+         "concrete method must contain a cloned monomorphic HIR body");
+  expect(method.parameters.size() == 1,
+         "concrete method must preserve its receiver parameter");
+  const auto &receiver = std::get<HirNamedType>(
+      hirType(result.module, method.parameters.front().type).payload);
+  expect(receiver.arguments.empty() &&
+             receiver.declaration != HirDeclarationId{0},
+         "method receiver must reference a concrete Option declaration");
+
+  const auto &option = std::get<HirEnumDeclaration>(
+      hirDeclaration(result.module, receiver.declaration).payload);
+  expect(option.genericParameters.empty(),
+         "concrete Option declaration must not retain owner parameters");
+  expect(option.variants.front().fields.front().type == HirTypeId{0},
+         "Option<I32> payload must be materialized as I32");
+
+  const auto &methodMir = mirFunction(result.module, instance.function);
+  expect(methodMir.locals.size() == 2 &&
+             methodMir.locals[1].type == method.parameters.front().type,
+         "concrete method MIR receiver must use the monomorphic owner type");
+  expect(!methodMir.blocks.empty(),
+         "concrete method must contain a real MIR function body");
+
+  const auto verification = verifySemanticIr(result.module);
+  for (const auto &issue : verification.issues)
+    std::cerr << "method semantic IR issue: " << issue.message << '\n';
+  expect(verification.accepted(),
+         "owner-method monomorphization must preserve valid HIR/MIR");
+}
+
+void testMethodOwnerDiagnostics() {
+  const auto module = optionMethodFixture();
+  const auto missing = monomorphize(module, HirFunctionId{0}, {});
+  expect(hasDiagnostic(missing,
+                       MonomorphizationDiagnosticCode::MissingMethodOwner),
+         "owner-dependent method without owner metadata must fail closed");
+
+  MonomorphizationRequest wrongReceiver;
+  wrongReceiver.function = HirFunctionId{0};
+  wrongReceiver.methodOwner = MonomorphizationMethodOwner{
+      HirDeclarationId{0}, {HirTypeGenericArgument{HirTypeId{0}}}, 1};
+  const auto invalid = monomorphize(module, wrongReceiver);
+  expect(hasDiagnostic(invalid,
+                       MonomorphizationDiagnosticCode::InvalidMethodReceiver),
+         "invalid receiver metadata must fail closed");
+}
+
 void testFailureDiagnostics() {
   const auto module = fixture();
   const auto missing = monomorphize(module, HirFunctionId{0}, {});
@@ -390,6 +539,8 @@ int main() {
   try {
     testStablePrimitiveAndNestedKeys();
     testTypedHirMirReplacementAndDeduplication();
+    testGenericEnumOwnerMethodMonomorphization();
+    testMethodOwnerDiagnostics();
     testFailureDiagnostics();
     std::cout << "monomorphization tests passed\n";
     return 0;

@@ -387,14 +387,25 @@ void testCallsAggregatesPlacesAndAssignments() {
   };
   fixture.aggregates = {
       {"struct", {HirDeclarationId{30}, {}, {"field:x", "field:y"}}},
-      {"variant", {HirDeclarationId{31}, {}, {"field:value"}}},
-      {"variant.value", {HirDeclarationId{32}, {}, {}}},
+      {"variant",
+       {HirDeclarationId{31}, {}, {"field:value"}, std::uint32_t{0}}},
+      {"variant.value",
+       {HirDeclarationId{32}, {}, {}, std::uint32_t{1}}},
   };
   fixture.fields = {{"field", {"items", 4}}};
   fixture.assignments = {{"assign", HirAssignmentOperator::Assign},
                          {"compound", HirAssignmentOperator::Add}};
 
   HirModule module;
+  module.declarations = {
+      {HirDeclarationId{31}, span(), "PayloadChoice",
+       HirEnumDeclaration{
+           {}, {{span(), "WithValue", 17,
+                 {{span(), "value", HirTypeId{0}, 0}}}}}},
+      {HirDeclarationId{32}, span(), "UnitChoice",
+       HirEnumDeclaration{
+           {}, {{span(), "First", 3, {}}, {span(), "Second", 29, {}}}}},
+  };
   LoweringContext context(module);
   const auto lowered = lowerHirExpression(graph, {}, ExpressionId{"all"},
                                           context, fixture.resolvers());
@@ -413,6 +424,13 @@ void testCallsAggregatesPlacesAndAssignments() {
              std::get<HirLiteralExpression>(firstField->payload).literal.value) ==
              1,
          "aggregate resolver field order should control constructor arguments");
+  const auto &variantCall =
+      payload<HirCallExpression>(module, context, "variant");
+  const auto *variantTarget =
+      std::get_if<HirConstructorCallTarget>(&variantCall.target);
+  expect(variantTarget != nullptr &&
+             variantTarget->enumVariantIndex == std::uint32_t{0},
+         "HIR constructor should retain the resolved enum variant index");
 
   const auto mir = mirResolvers();
   const auto structValue = lowerMirRvalue(
@@ -421,11 +439,28 @@ void testCallsAggregatesPlacesAndAssignments() {
              std::get<MirAggregateRvalue>(*structValue.value).kind ==
                  MirAggregateKind::Struct,
          "struct constructor should lower to aggregate rvalue");
+  const auto variant = lowerMirRvalue(
+      module, *context.lookup(ExpressionId{"variant"}), mir);
+  const auto *variantAggregate =
+      variant.accepted()
+          ? std::get_if<MirAggregateRvalue>(&*variant.value)
+          : nullptr;
+  expect(variantAggregate != nullptr && variantAggregate->enumVariant &&
+             variantAggregate->enumVariant->variantIndex == 0 &&
+             variantAggregate->enumVariant->discriminant == 17 &&
+             variantAggregate->fields.size() == 1,
+         "payload enum constructor should lower explicit identity and payload");
   const auto variantValue = lowerMirRvalue(
       module, *context.lookup(ExpressionId{"variant.value"}), mir);
-  expect(variantValue.accepted() &&
-             std::get<MirAggregateRvalue>(*variantValue.value).fields.empty(),
-         "unit enum variant should lower to an empty aggregate");
+  const auto *unitAggregate =
+      variantValue.accepted()
+          ? std::get_if<MirAggregateRvalue>(&*variantValue.value)
+          : nullptr;
+  expect(unitAggregate != nullptr && unitAggregate->fields.empty() &&
+             unitAggregate->enumVariant &&
+             unitAggregate->enumVariant->variantIndex == 1 &&
+             unitAggregate->enumVariant->discriminant == 29,
+         "unit enum variant should retain its explicit tag without payload");
 
   const auto place = lowerMirPlace(
       module, *context.lookup(ExpressionId{"index"}), AccessMode::Write, mir);

@@ -204,7 +204,9 @@ private:
 };
 
 std::string functionKey(const SemanticIrModule &module, HirFunctionId function,
-                        const std::vector<HirGenericArgument> &arguments) {
+                        const std::vector<HirGenericArgument> &arguments,
+                        const std::optional<MonomorphizationMethodOwner>
+                            &methodOwner = std::nullopt) {
   Canonicalizer canonical(module);
   std::string result = "fn:";
   for (const auto &segment : module.hir.path.segments)
@@ -214,7 +216,15 @@ std::string functionKey(const SemanticIrModule &module, HirFunctionId function,
   result += "#" + std::to_string(function.value) + "[";
   for (const auto &argument : arguments)
     result += canonical.generic(argument) + ";";
-  return result + "]";
+  result += "]";
+  if (methodOwner) {
+    result += "@owner{" + canonical.declaration(methodOwner->declaration) + "[";
+    for (const auto &argument : methodOwner->genericArguments)
+      result += canonical.generic(argument) + ";";
+    result +=
+        "];receiver:" + std::to_string(methodOwner->receiverParameter) + "}";
+  }
+  return result;
 }
 
 std::string declarationKey(const SemanticIrModule &module,
@@ -261,6 +271,7 @@ struct WorkItem {
   std::uint32_t generated = 0;
   std::vector<HirGenericArgument> arguments;
   std::vector<StackFrame> stack;
+  std::optional<MonomorphizationMethodOwner> methodOwner;
 };
 
 class Monomorphizer {
@@ -284,13 +295,25 @@ public:
                "monomorphization root function is missing");
       return std::move(result_);
     }
-    if (function->genericParameters.empty()) {
+    if (function->genericParameters.empty() && !request.methodOwner) {
+      std::set<std::uint32_t> variables;
+      std::unordered_set<std::uint32_t> seen;
+      for (const auto &parameter : function->parameters)
+        collectVariables(parameter.type, variables, seen);
+      collectVariables(function->returnType, variables, seen);
+      if (!variables.empty()) {
+        diagnose(MonomorphizationDiagnosticCode::MissingMethodOwner,
+                 function->span,
+                 "method depends on impl owner type parameters, but the "
+                 "monomorphization request has no structured method owner");
+        return std::move(result_);
+      }
       diagnose(MonomorphizationDiagnosticCode::NonGenericTarget, function->span,
                "monomorphization root is not a generic function");
       return std::move(result_);
     }
-    static_cast<void>(
-        ensureFunction(request.function, request.genericArguments, {}));
+    static_cast<void>(ensureFunction(request.function, request.genericArguments,
+                                     {}, request.methodOwner));
     while (!worklist_.empty()) {
       WorkItem item = std::move(worklist_.front());
       worklist_.pop_front();
@@ -311,6 +334,8 @@ private:
     std::unordered_map<std::uint32_t, HirBodyId> bodyCache;
     std::vector<StackFrame> stack;
     std::string key;
+    std::optional<HirFunctionId> sourceFunction;
+    std::optional<MonomorphizationMethodOwner> methodOwner;
   };
 
   void diagnose(MonomorphizationDiagnosticCode code, SourceSpan span,
@@ -367,6 +392,78 @@ private:
     return true;
   }
 
+  const HirNamedType *receiverOwnerType(HirTypeId id,
+                                        HirDeclarationId owner) const {
+    std::unordered_set<std::uint32_t> seen;
+    while (seen.insert(id.value).second) {
+      const auto *type = findType(input_, id);
+      if (type == nullptr)
+        return nullptr;
+      if (const auto *reference =
+              std::get_if<HirReferenceType>(&type->payload)) {
+        id = reference->referent;
+        continue;
+      }
+      const auto *named = std::get_if<HirNamedType>(&type->payload);
+      return named != nullptr && named->declaration == owner ? named : nullptr;
+    }
+    return nullptr;
+  }
+
+  bool validateMethodOwner(const HirFunction &function,
+                           const MonomorphizationMethodOwner &owner,
+                           const std::string &key,
+                           const std::vector<StackFrame> &stack) {
+    Context context;
+    context.key = key;
+    context.stack = stack;
+    const auto *declaration = findDeclaration(input_, owner.declaration);
+    if (declaration == nullptr) {
+      diagnose(
+          MonomorphizationDiagnosticCode::UnknownDeclaration, function.span,
+          "impl method owner refers to a missing type declaration", &context);
+      return false;
+    }
+    const auto *parameters = genericParameters(*declaration);
+    if (parameters == nullptr || parameters->empty()) {
+      diagnose(MonomorphizationDiagnosticCode::MethodOwnerMismatch,
+               declaration->span,
+               "impl method owner must be a generic type declaration",
+               &context);
+      return false;
+    }
+    if (!validateArguments(*parameters, owner.genericArguments,
+                           declaration->span, key, stack))
+      return false;
+    if (owner.receiverParameter >= function.parameters.size()) {
+      diagnose(
+          MonomorphizationDiagnosticCode::InvalidMethodReceiver, function.span,
+          "impl method receiver parameter index is out of bounds", &context);
+      return false;
+    }
+    const auto *receiver = receiverOwnerType(
+        function.parameters[owner.receiverParameter].type, owner.declaration);
+    if (receiver == nullptr) {
+      diagnose(MonomorphizationDiagnosticCode::MethodOwnerMismatch,
+               function.parameters[owner.receiverParameter].span,
+               "impl method receiver does not structurally reference the "
+               "requested owner declaration",
+               &context);
+      return false;
+    }
+    if (!validateArguments(*parameters, receiver->arguments,
+                           function.parameters[owner.receiverParameter].span,
+                           key, stack)) {
+      diagnose(MonomorphizationDiagnosticCode::InvalidMethodReceiver,
+               function.parameters[owner.receiverParameter].span,
+               "impl method receiver generic arguments do not match its "
+               "owner declaration",
+               &context);
+      return false;
+    }
+    return true;
+  }
+
   bool exceedsLimits(StackFrame::Kind kind, std::uint32_t source,
                      const std::string &key,
                      const std::vector<StackFrame> &stack, SourceSpan span) {
@@ -402,17 +499,33 @@ private:
     return false;
   }
 
-  std::optional<HirFunctionId>
-  ensureFunction(HirFunctionId source,
-                 const std::vector<HirGenericArgument> &arguments,
-                 const std::vector<StackFrame> &parentStack) {
+  std::optional<HirFunctionId> ensureFunction(
+      HirFunctionId source, const std::vector<HirGenericArgument> &arguments,
+      const std::vector<StackFrame> &parentStack,
+      std::optional<MonomorphizationMethodOwner> methodOwner = std::nullopt) {
     const auto *function = findFunction(input_, source);
     if (function == nullptr) {
       diagnose(MonomorphizationDiagnosticCode::UnknownFunction, input_.hir.span,
                "generic call refers to a missing function");
       return std::nullopt;
     }
-    if (function->genericParameters.empty()) {
+    if (function->genericParameters.empty() && !methodOwner) {
+      std::set<std::uint32_t> variables;
+      std::unordered_set<std::uint32_t> seen;
+      for (const auto &parameter : function->parameters)
+        collectVariables(parameter.type, variables, seen);
+      collectVariables(function->returnType, variables, seen);
+      if (!variables.empty()) {
+        Context context;
+        context.key = functionKey(result_.module, source, arguments);
+        context.stack = parentStack;
+        diagnose(MonomorphizationDiagnosticCode::MissingMethodOwner,
+                 function->span,
+                 "call target depends on impl owner type parameters, but no "
+                 "structured method owner was supplied",
+                 &context);
+        return std::nullopt;
+      }
       if (!arguments.empty())
         diagnose(MonomorphizationDiagnosticCode::NonGenericTarget,
                  function->span,
@@ -420,12 +533,15 @@ private:
       return arguments.empty() ? std::optional<HirFunctionId>(source)
                                : std::nullopt;
     }
-    const auto key = functionKey(result_.module, source, arguments);
+    const auto key =
+        functionKey(result_.module, source, arguments, methodOwner);
     if (const auto found = functionInstances_.find(key);
         found != functionInstances_.end())
       return found->second;
     if (!validateArguments(function->genericParameters, arguments,
                            function->span, key, parentStack) ||
+        (methodOwner &&
+         !validateMethodOwner(*function, *methodOwner, key, parentStack)) ||
         exceedsLimits(StackFrame::Kind::Function, source.value, key,
                       parentStack, function->span))
       return std::nullopt;
@@ -469,11 +585,13 @@ private:
       }
     }
 
-    result_.functions.push_back({key, source, generated, arguments});
+    result_.functions.push_back(
+        {key, source, generated, arguments, methodOwner});
     auto stack = parentStack;
     stack.push_back({StackFrame::Kind::Function, source.value, key});
     worklist_.push_back({StackFrame::Kind::Function, key, source.value,
-                         generated.value, arguments, std::move(stack)});
+                         generated.value, arguments, std::move(stack),
+                         std::move(methodOwner)});
     return generated;
   }
 
@@ -570,6 +688,8 @@ private:
     Context context;
     context.key = item.key;
     context.stack = item.stack;
+    context.sourceFunction = function.id;
+    context.methodOwner = item.methodOwner;
     std::set<std::uint32_t> variables;
     std::unordered_set<std::uint32_t> seen;
     for (const auto &parameter : function.parameters)
@@ -578,6 +698,8 @@ private:
     if (const auto *mir = findMirFunction(input_, function.id))
       for (const auto &local : mir->locals)
         collectVariables(local.type, variables, seen);
+    if (item.methodOwner)
+      bindMethodOwner(function, *item.methodOwner, context);
     bindTypeArguments(function.genericParameters, item.arguments, variables,
                       function.span, context);
     return context;
@@ -618,19 +740,151 @@ private:
       if (parameters[index].kind == HirGenericParameterKind::Type)
         typeArguments.push_back(
             std::get<HirTypeGenericArgument>(arguments[index]).type);
-    if (variables.size() < typeArguments.size()) {
+    std::vector<std::uint32_t> unboundVariables;
+    for (const auto variable : variables)
+      if (!context.substitutions.contains(variable))
+        unboundVariables.push_back(variable);
+    if (unboundVariables.size() < typeArguments.size()) {
       diagnose(MonomorphizationDiagnosticCode::UnresolvedTypeParameter, span,
                "generic parameter has no typed HIR variable", &context);
       return;
     }
-    auto variable = variables.begin();
-    for (const auto argument : typeArguments) {
-      context.substitutions.emplace(*variable, argument);
-      ++variable;
-    }
-    if (variable != variables.end())
+    auto variable = unboundVariables.begin();
+    for (const auto argument : typeArguments)
+      context.substitutions.emplace(*variable++, argument);
+    if (variable != unboundVariables.end())
       diagnose(MonomorphizationDiagnosticCode::UnresolvedTypeParameter, span,
                "typed HIR contains an unmapped generic variable", &context);
+  }
+
+  bool bindOwnerType(HirTypeId pattern, HirTypeId concrete, Context &context) {
+    const auto *patternType = findType(input_, pattern);
+    const auto *concreteType = findType(input_, concrete);
+    if (patternType == nullptr || concreteType == nullptr) {
+      diagnose(MonomorphizationDiagnosticCode::DanglingType, input_.hir.span,
+               "impl method owner binding encountered a dangling type",
+               &context);
+      return false;
+    }
+    if (const auto *variable =
+            std::get_if<HirInferredType>(&patternType->payload)) {
+      const auto [found, inserted] =
+          context.substitutions.emplace(variable->variable, concrete);
+      if (!inserted && Canonicalizer(input_).type(found->second) !=
+                           Canonicalizer(input_).type(concrete)) {
+        diagnose(MonomorphizationDiagnosticCode::MethodOwnerMismatch,
+                 patternType->span,
+                 "impl method receiver binds one owner type variable to "
+                 "different concrete types",
+                 &context);
+        return false;
+      }
+      return true;
+    }
+
+    bool matches = false;
+    std::visit(
+        Overloaded{
+            [&](const HirPrimitiveType &value) {
+              const auto *other =
+                  std::get_if<HirPrimitiveType>(&concreteType->payload);
+              matches = other != nullptr && other->kind == value.kind;
+            },
+            [&](const HirNamedType &value) {
+              const auto *other =
+                  std::get_if<HirNamedType>(&concreteType->payload);
+              if (other == nullptr || other->declaration != value.declaration ||
+                  other->arguments.size() != value.arguments.size())
+                return;
+              matches = true;
+              for (std::size_t index = 0; index < value.arguments.size();
+                   ++index)
+                matches = bindOwnerArgument(value.arguments[index],
+                                            other->arguments[index], context) &&
+                          matches;
+            },
+            [&](const HirTupleType &value) {
+              const auto *other =
+                  std::get_if<HirTupleType>(&concreteType->payload);
+              if (other == nullptr ||
+                  other->elements.size() != value.elements.size())
+                return;
+              matches = true;
+              for (std::size_t index = 0; index < value.elements.size();
+                   ++index)
+                matches = bindOwnerType(value.elements[index],
+                                        other->elements[index], context) &&
+                          matches;
+            },
+            [&](const HirArrayType &value) {
+              const auto *other =
+                  std::get_if<HirArrayType>(&concreteType->payload);
+              matches = other != nullptr && other->length == value.length &&
+                        bindOwnerType(value.element, other->element, context);
+            },
+            [&](const HirSliceType &value) {
+              const auto *other =
+                  std::get_if<HirSliceType>(&concreteType->payload);
+              matches = other != nullptr &&
+                        bindOwnerType(value.element, other->element, context);
+            },
+            [&](const HirReferenceType &value) {
+              const auto *other =
+                  std::get_if<HirReferenceType>(&concreteType->payload);
+              matches = other != nullptr && other->access == value.access &&
+                        bindOwnerType(value.referent, other->referent, context);
+            },
+            [&](const HirFunctionType &value) {
+              const auto *other =
+                  std::get_if<HirFunctionType>(&concreteType->payload);
+              if (other == nullptr || other->variadic != value.variadic ||
+                  other->parameters.size() != value.parameters.size())
+                return;
+              matches = bindOwnerType(value.result, other->result, context);
+              for (std::size_t index = 0; index < value.parameters.size();
+                   ++index)
+                matches = bindOwnerType(value.parameters[index],
+                                        other->parameters[index], context) &&
+                          matches;
+            },
+            [&](const HirInferredType &) {}},
+        patternType->payload);
+    if (!matches)
+      diagnose(MonomorphizationDiagnosticCode::MethodOwnerMismatch,
+               patternType->span,
+               "impl method receiver owner argument does not match the "
+               "concrete owner type argument",
+               &context);
+    return matches;
+  }
+
+  bool bindOwnerArgument(const HirGenericArgument &pattern,
+                         const HirGenericArgument &concrete, Context &context) {
+    if (const auto *type = std::get_if<HirTypeGenericArgument>(&pattern)) {
+      const auto *other = std::get_if<HirTypeGenericArgument>(&concrete);
+      return other != nullptr &&
+             bindOwnerType(type->type, other->type, context);
+    }
+    if (const auto *constant = std::get_if<HirConstGenericArgument>(&pattern)) {
+      const auto *other = std::get_if<HirConstGenericArgument>(&concrete);
+      return other != nullptr && constant->value == other->value &&
+             bindOwnerType(constant->type, other->type, context);
+    }
+    const auto *lifetime = std::get_if<HirLifetimeGenericArgument>(&pattern);
+    const auto *other = std::get_if<HirLifetimeGenericArgument>(&concrete);
+    return lifetime != nullptr && other != nullptr && *lifetime == *other;
+  }
+
+  void bindMethodOwner(const HirFunction &function,
+                       const MonomorphizationMethodOwner &owner,
+                       Context &context) {
+    const auto *receiver = receiverOwnerType(
+        function.parameters[owner.receiverParameter].type, owner.declaration);
+    if (receiver == nullptr)
+      return;
+    for (std::size_t index = 0; index < receiver->arguments.size(); ++index)
+      static_cast<void>(bindOwnerArgument(
+          receiver->arguments[index], owner.genericArguments[index], context));
   }
 
   std::vector<HirGenericArgument>
@@ -846,7 +1100,10 @@ private:
                   Overloaded{[&](HirDirectCallTarget &target) {
                                const auto generated = ensureFunction(
                                    target.function, value.genericArguments,
-                                   context.stack);
+                                   context.stack,
+                                   context.sourceFunction == target.function
+                                       ? context.methodOwner
+                                       : std::nullopt);
                                if (generated) {
                                  target.function = *generated;
                                  value.genericArguments.clear();
@@ -975,7 +1232,10 @@ private:
                      value.genericArguments =
                          substituteArguments(value.genericArguments, context);
                      const auto generated = ensureFunction(
-                         value.function, value.genericArguments, context.stack);
+                         value.function, value.genericArguments, context.stack,
+                         context.sourceFunction == value.function
+                             ? context.methodOwner
+                             : std::nullopt);
                      if (generated) {
                        value.function = *generated;
                        value.genericArguments.clear();
@@ -1158,6 +1418,13 @@ std::string makeMonomorphizationInstanceKey(
     const SemanticIrModule &module, HirFunctionId function,
     const std::vector<HirGenericArgument> &genericArguments) {
   return functionKey(module, function, genericArguments);
+}
+
+std::string
+makeMonomorphizationInstanceKey(const SemanticIrModule &module,
+                                const MonomorphizationRequest &request) {
+  return functionKey(module, request.function, request.genericArguments,
+                     request.methodOwner);
 }
 
 MonomorphizationResult monomorphize(const SemanticIrModule &module,

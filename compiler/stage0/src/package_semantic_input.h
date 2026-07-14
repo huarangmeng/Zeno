@@ -66,6 +66,7 @@ struct PackageSemanticInput {
   PatternGraph patterns;
   ExpressionGraph expressions;
   StatementGraph statements;
+  ControlGraph controls;
   SourceGraph sources;
   HirDeclPackageContext package;
   HirExpressionResolvers expressionResolvers;
@@ -80,8 +81,16 @@ struct PackageSemanticInput {
 // Control statements are consumed only through typed graph relations. `if` and
 // `while` require condition expression edges plus then/else/body edges. A
 // propagating `try` requires operand, condition, value[0], value[1], a success
-// PatternId, and a then body. Incomplete for/match contracts fail closed until
-// their iterator and ordered-arm relations are represented explicitly.
+// PatternId, and a then body. `for` and `match` consume ControlGraph relations;
+// no compatibility fact or source-text fallback participates in lowering.
+[[nodiscard]] PackageSemanticInput
+buildPackageSemanticInput(const DeclarationGraph &declarations,
+                          const TypeGraph &types, const PatternGraph &patterns,
+                          const ExpressionGraph &expressions,
+                          const StatementGraph &statements,
+                          const ControlGraph &controls,
+                          PackageSemanticConfiguration configuration);
+
 [[nodiscard]] PackageSemanticInput
 buildPackageSemanticInput(const DeclarationGraph &declarations,
                           const TypeGraph &types, const PatternGraph &patterns,

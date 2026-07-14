@@ -461,8 +461,7 @@ CBridgeThunkResult generateCBridgeThunk(const CBridgeSignature &signature,
   } else {
     ir << "  %call = call " << internalReturn << " "
        << llvmName(signature.implementationSymbol) << "("
-       << join(internalArguments)
-       << ")\n";
+       << join(internalArguments) << ")\n";
     if (tagged)
       emitTaggedReturn(ir, signature.result, options);
     else
@@ -490,17 +489,16 @@ using semantic::HirReferenceType;
 using semantic::HirSliceType;
 using semantic::HirStructDeclaration;
 using semantic::HirType;
+using semantic::HirTypeAliasDeclaration;
 using semantic::HirTypeGenericArgument;
 using semantic::HirTypeId;
-using semantic::HirTypeAliasDeclaration;
 using semantic::MirFunction;
 using semantic::SemanticIrModule;
 
 std::string leafName(std::string_view name) {
   const std::size_t separator = name.rfind("::");
-  std::string result(separator == std::string_view::npos
-                         ? name
-                         : name.substr(separator + 2));
+  std::string result(
+      separator == std::string_view::npos ? name : name.substr(separator + 2));
   if (const std::size_t mono = result.find("$mono$");
       mono != std::string::npos) {
     result.resize(mono);
@@ -529,19 +527,19 @@ const HirDeclaration *findDeclaration(const SemanticIrModule &module,
 }
 
 const HirType *findType(const SemanticIrModule &module, HirTypeId id) {
-  const auto found = std::find_if(
-      module.hir.types.begin(), module.hir.types.end(),
-      [id](const HirType &type) { return type.id == id; });
+  const auto found =
+      std::find_if(module.hir.types.begin(), module.hir.types.end(),
+                   [id](const HirType &type) { return type.id == id; });
   return found == module.hir.types.end() ? nullptr : &*found;
 }
 
 const MirFunction *implementationFor(const SemanticIrModule &module,
                                      const HirFunction &function) {
-  const auto found = std::find_if(
-      module.mir.functions.begin(), module.mir.functions.end(),
-      [&](const MirFunction &implementation) {
-        return implementation.hirFunction == function.id;
-      });
+  const auto found =
+      std::find_if(module.mir.functions.begin(), module.mir.functions.end(),
+                   [&](const MirFunction &implementation) {
+                     return implementation.hirFunction == function.id;
+                   });
   return found == module.mir.functions.end() ? nullptr : &*found;
 }
 
@@ -567,16 +565,15 @@ public:
     if (!active_.insert(id.value).second)
       return std::nullopt;
     const HirType *type = findType(module_, id);
-    const auto result = type == nullptr ? std::optional<CBridgeType>{}
-                                        : lower(*type);
+    const auto result =
+        type == nullptr ? std::optional<CBridgeType>{} : lower(*type);
     active_.erase(id.value);
     return result;
   }
 
 private:
   std::optional<CBridgeType> lower(const HirType &type) {
-    if (const auto *primitive =
-            std::get_if<HirPrimitiveType>(&type.payload)) {
+    if (const auto *primitive = std::get_if<HirPrimitiveType>(&type.payload)) {
       switch (primitive->kind) {
       case HirPrimitiveKind::Unit:
         return CBridgeType::unit();
@@ -616,8 +613,7 @@ private:
         return std::nullopt;
       return CBridgeType::arraySlice(std::move(*element));
     }
-    if (const auto *reference =
-            std::get_if<HirReferenceType>(&type.payload)) {
+    if (const auto *reference = std::get_if<HirReferenceType>(&type.payload)) {
       const HirType *referent = findType(module_, reference->referent);
       const auto *slice = referent == nullptr
                               ? nullptr
@@ -661,31 +657,28 @@ private:
     if (name == "CChar" && arguments.empty())
       return CBridgeType::scalarType(CBridgeScalar::CChar);
     if (name == "RawPointer")
-      return arguments.size() <= 1
-                 ? std::optional(CBridgeType::scalarType(
-                       CBridgeScalar::RawPointer))
-                 : std::nullopt;
+      return arguments.size() <= 1 ? std::optional(CBridgeType::scalarType(
+                                         CBridgeScalar::RawPointer))
+                                   : std::nullopt;
     if (name == "StringSlice" && arguments.empty())
       return CBridgeType::stringSlice();
     if (name == "ArraySlice" && arguments.size() == 1) {
       auto element = lower(arguments.front());
-      return element ? std::optional(
-                           CBridgeType::arraySlice(std::move(*element)))
-                     : std::nullopt;
+      return element
+                 ? std::optional(CBridgeType::arraySlice(std::move(*element)))
+                 : std::nullopt;
     }
     if (name == "Option" && arguments.size() == 1) {
       auto payload = lower(arguments.front());
-      return payload
-                 ? std::optional(CBridgeType::option(std::move(*payload)))
-                 : std::nullopt;
+      return payload ? std::optional(CBridgeType::option(std::move(*payload)))
+                     : std::nullopt;
     }
     if (name == "Result" && arguments.size() == 2) {
       auto ok = lower(arguments[0]);
       auto error = lower(arguments[1]);
-      return ok && error
-                 ? std::optional(CBridgeType::result(std::move(*ok),
-                                                     std::move(*error)))
-                 : std::nullopt;
+      return ok && error ? std::optional(CBridgeType::result(std::move(*ok),
+                                                             std::move(*error)))
+                         : std::nullopt;
     }
     if (!arguments.empty())
       return std::nullopt;
@@ -746,10 +739,9 @@ private:
       return std::nullopt;
     auto okType = lower(ok->fields.front().type);
     auto errorType = lower(error->fields.front().type);
-    return okType && errorType
-               ? std::optional(CBridgeType::result(std::move(*okType),
-                                                   std::move(*errorType)))
-               : std::nullopt;
+    return okType && errorType ? std::optional(CBridgeType::result(
+                                     std::move(*okType), std::move(*errorType)))
+                               : std::nullopt;
   }
 
   std::optional<CBridgeType>
@@ -758,11 +750,12 @@ private:
         std::get_if<HirStructDeclaration>(&declaration.payload);
     if (structure == nullptr || !structure->genericParameters.empty())
       return std::nullopt;
-    const auto data = std::find_if(
-        structure->fields.begin(), structure->fields.end(), [](const auto &field) {
-          const std::string name = leafName(field.name);
-          return name == "data" || name == "ptr";
-        });
+    const auto data =
+        std::find_if(structure->fields.begin(), structure->fields.end(),
+                     [](const auto &field) {
+                       const std::string name = leafName(field.name);
+                       return name == "data" || name == "ptr";
+                     });
     if (data == structure->fields.end())
       return std::nullopt;
     const HirType *pointer = findType(module_, data->type);
@@ -779,9 +772,8 @@ private:
         arguments.size() != 1)
       return std::nullopt;
     auto element = lower(arguments.front());
-    return element
-               ? std::optional(CBridgeType::arraySlice(std::move(*element)))
-               : std::nullopt;
+    return element ? std::optional(CBridgeType::arraySlice(std::move(*element)))
+                   : std::nullopt;
   }
 
   const SemanticIrModule &module_;
@@ -796,25 +788,32 @@ bool identityBridgeType(const CBridgeType &type) {
 void appendModuleDiagnostic(CBridgeModuleResult &result,
                             CBridgeDiagnosticCode code, std::string subject,
                             std::string message) {
-  result.diagnostics.push_back(
-      {code, std::move(subject), std::move(message)});
+  result.diagnostics.push_back({code, std::move(subject), std::move(message)});
 }
 
 } // namespace
 
-CBridgeModuleResult generateCBridgeThunks(const semantic::SemanticIrModule &module,
-                                           const CBridgeOptions &options) {
+CBridgeModuleResult
+generateCBridgeThunks(const semantic::SemanticIrModule &module,
+                      const CBridgeOptions &options) {
   CBridgeModuleResult result;
+  if (options.pointerBitWidth != 32 && options.pointerBitWidth != 64) {
+    appendModuleDiagnostic(
+        result, CBridgeDiagnosticCode::UnsupportedTarget,
+        std::to_string(options.pointerBitWidth),
+        "CB0004: C bridge pointer width must be 32 or 64 bits");
+    return result;
+  }
   SemanticTypeLowerer types(module);
   std::vector<const semantic::HirFunction *> functions;
   for (const auto &function : module.hir.functions) {
     if (function.abi == semantic::HirAbi::C && !function.isExtern)
       functions.push_back(&function);
   }
-  std::sort(functions.begin(), functions.end(), [](const auto *left,
-                                                    const auto *right) {
-    return left->id.value < right->id.value;
-  });
+  std::sort(functions.begin(), functions.end(),
+            [](const auto *left, const auto *right) {
+              return left->id.value < right->id.value;
+            });
 
   std::unordered_set<std::string> exports;
   std::vector<std::string> thunks;
@@ -829,8 +828,8 @@ CBridgeModuleResult generateCBridgeThunks(const semantic::SemanticIrModule &modu
     if (function->body == std::nullopt ||
         implementationFor(module, *function) == nullptr) {
       appendModuleDiagnostic(
-          result, CBridgeDiagnosticCode::MissingSemanticImplementation,
-          subject, "CB0011: C ABI export has no MIR implementation");
+          result, CBridgeDiagnosticCode::MissingSemanticImplementation, subject,
+          "CB0011: C ABI export has no MIR implementation");
       continue;
     }
     if (!function->genericParameters.empty()) {

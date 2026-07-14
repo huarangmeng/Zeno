@@ -115,17 +115,19 @@ zeno::stage0::semantic::SemanticIrModule semanticBridgeModule() {
   module.hir.declarations = {
       {HirDeclarationId{0}, span, "ArraySlice$mono$u8",
        HirStructDeclaration{
-           {}, {{span, "data", HirTypeId{8}, 0},
-                {span, "len", HirTypeId{0}, 1}}}},
+           {},
+           {{span, "data", HirTypeId{8}, 0}, {span, "len", HirTypeId{0}, 1}}}},
       {HirDeclarationId{1}, span, "StringSlice", HirStructDeclaration{}},
       {HirDeclarationId{2}, span, "Option$mono$u8",
        HirEnumDeclaration{
-           {}, {{span, "None", 0, {}},
-                {span, "Some", 1, {{span, "value", HirTypeId{1}, 0}}}}}},
+           {},
+           {{span, "None", 0, {}},
+            {span, "Some", 1, {{span, "value", HirTypeId{1}, 0}}}}}},
       {HirDeclarationId{3}, span, "Result$mono$i32_u8",
        HirEnumDeclaration{
-           {}, {{span, "Err", 0, {{span, "error", HirTypeId{1}, 0}}},
-                {span, "Ok", 1, {{span, "value", HirTypeId{0}, 0}}}}}},
+           {},
+           {{span, "Err", 0, {{span, "error", HirTypeId{1}, 0}}},
+            {span, "Ok", 1, {{span, "value", HirTypeId{0}, 0}}}}}},
       {HirDeclarationId{4}, span, "RawPointer", HirStructDeclaration{}},
       {HirDeclarationId{5}, span, "process_bytes",
        HirFunctionDeclaration{HirFunctionId{0}}},
@@ -152,23 +154,68 @@ zeno::stage0::semantic::SemanticIrModule semanticBridgeModule() {
     return HirParameter{span, local, HirPatternId{local}, type, access};
   };
   module.hir.functions = {
-      {HirFunctionId{0}, span, "zeno::process_bytes", {},
+      {HirFunctionId{0},
+       span,
+       "zeno::process_bytes",
+       {},
        {parameter(0, HirTypeId{0}),
         parameter(1, HirTypeId{3}, AccessMode::BorrowMutable),
         parameter(2, HirTypeId{4})},
-       HirTypeId{6}, HirBodyId{0}, HirAbi::C, false, false},
-      {HirFunctionId{1}, span, "zeno::find_byte", {},
-       {parameter(0, HirTypeId{3})}, HirTypeId{5}, HirBodyId{1}, HirAbi::C,
-       false, false},
-      {HirFunctionId{2}, span, "zeno::scalar_mix", {},
-       {parameter(0, HirTypeId{0})}, HirTypeId{0}, HirBodyId{2}, HirAbi::C,
-       false, false},
-      {HirFunctionId{3}, span, "main", {}, {}, HirTypeId{0}, HirBodyId{3},
-       HirAbi::C, false, false},
-      {HirFunctionId{4}, span, "zeno::private_helper", {}, {}, HirTypeId{0},
-       HirBodyId{4}, HirAbi::Zeno, false, false},
-      {HirFunctionId{5}, span, "foreign", {}, {}, HirTypeId{0}, std::nullopt,
-       HirAbi::C, false, true},
+       HirTypeId{6},
+       HirBodyId{0},
+       HirAbi::C,
+       false,
+       false},
+      {HirFunctionId{1},
+       span,
+       "zeno::find_byte",
+       {},
+       {parameter(0, HirTypeId{3})},
+       HirTypeId{5},
+       HirBodyId{1},
+       HirAbi::C,
+       false,
+       false},
+      {HirFunctionId{2},
+       span,
+       "zeno::scalar_mix",
+       {},
+       {parameter(0, HirTypeId{0})},
+       HirTypeId{0},
+       HirBodyId{2},
+       HirAbi::C,
+       false,
+       false},
+      {HirFunctionId{3},
+       span,
+       "main",
+       {},
+       {},
+       HirTypeId{0},
+       HirBodyId{3},
+       HirAbi::C,
+       false,
+       false},
+      {HirFunctionId{4},
+       span,
+       "zeno::private_helper",
+       {},
+       {},
+       HirTypeId{0},
+       HirBodyId{4},
+       HirAbi::Zeno,
+       false,
+       false},
+      {HirFunctionId{5},
+       span,
+       "foreign",
+       {},
+       {},
+       HirTypeId{0},
+       std::nullopt,
+       HirAbi::C,
+       false,
+       true},
   };
   for (std::uint32_t id = 0; id < 5; ++id) {
     MirFunction function;
@@ -307,8 +354,9 @@ void testSemanticModuleSelectionAndFailClosedLowering() {
                  "semantic Option return should lower through an out pointer");
   expectContains(lowered.llvmIr, "define i32 @scalar_mix(i32 %arg0)",
                  "semantic scalar bridge should remain scalar");
-  expect(lowered.llvmIr.find("declare ") == std::string::npos,
-         "production semantic thunks must merge without duplicate declarations");
+  expect(
+      lowered.llvmIr.find("declare ") == std::string::npos,
+      "production semantic thunks must merge without duplicate declarations");
   expect(lowered.llvmIr.find("private_helper") == std::string::npos &&
              lowered.llvmIr.find("foreign") == std::string::npos &&
              lowered.llvmIr.find("define i32 @main") == std::string::npos,
@@ -320,6 +368,20 @@ void testSemanticModuleSelectionAndFailClosedLowering() {
                  "ptr %arg1.ptr, i32 %arg1.len, ptr %arg2.ptr, i32 "
                  "%arg2.len",
                  "target pointer width should control flattened slice lengths");
+
+  auto identityOnly = module;
+  identityOnly.hir.functions = {module.hir.functions[3]};
+  CBridgeOptions invalidTarget;
+  invalidTarget.pointerBitWidth = 128;
+  const auto invalidTargetResult =
+      generateCBridgeThunks(identityOnly, invalidTarget);
+  expect(!invalidTargetResult.accepted() &&
+             invalidTargetResult.llvmIr.empty() &&
+             invalidTargetResult.diagnostics.size() == 1 &&
+             invalidTargetResult.diagnostics.front().code ==
+                 CBridgeDiagnosticCode::UnsupportedTarget,
+         "module bridge must reject invalid targets even when no thunk is "
+         "needed");
 
   auto unsupported = module;
   unsupported.hir.functions[0].parameters[0].type = HirTypeId{7};
@@ -341,29 +403,9 @@ void testSemanticModuleSelectionAndFailClosedLowering() {
 }
 
 void testLlvm21ObjectAndNativeExecution() {
-  CBridgeSignature resultSignature;
-  resultSignature.implementationSymbol = "zeno_process";
-  resultSignature.exportedSymbol = "process_bytes";
-  resultSignature.parameters = {
-      {"seed", scalar(CBridgeScalar::I32)},
-      {"bytes", CBridgeType::arraySlice(scalar(CBridgeScalar::U8), true)},
-      {"name", CBridgeType::stringSlice()},
-  };
-  resultSignature.result = CBridgeType::result(scalar(CBridgeScalar::I32),
-                                               scalar(CBridgeScalar::U8));
-  const auto resultThunk = generateCBridgeThunk(resultSignature);
-
-  CBridgeSignature optionSignature;
-  optionSignature.implementationSymbol = "zeno_find";
-  optionSignature.exportedSymbol = "find_byte";
-  optionSignature.parameters = {
-      {"bytes", CBridgeType::arraySlice(scalar(CBridgeScalar::U8))},
-  };
-  optionSignature.result = CBridgeType::option(scalar(CBridgeScalar::U8));
-  const auto optionThunk = generateCBridgeThunk(optionSignature);
   CBridgeSignature scalarSignature;
-  scalarSignature.implementationSymbol = "zeno_scalar_mix";
-  scalarSignature.exportedSymbol = "scalar_mix";
+  scalarSignature.implementationSymbol = "zeno_scalar_abi";
+  scalarSignature.exportedSymbol = "scalar_abi";
   scalarSignature.parameters = {
       {"flag", scalar(CBridgeScalar::Bool)},
       {"scale", scalar(CBridgeScalar::F64)},
@@ -371,23 +413,34 @@ void testLlvm21ObjectAndNativeExecution() {
       {"size", scalar(CBridgeScalar::USize)},
   };
   scalarSignature.result = scalar(CBridgeScalar::USize);
-  const auto scalarThunk = generateCBridgeThunk(scalarSignature);
+  CBridgeOptions mergedOptions;
+  mergedOptions.emitImplementationDeclaration = false;
+  const auto scalarThunk = generateCBridgeThunk(scalarSignature, mergedOptions);
   const auto semanticThunks = generateCBridgeThunks(semanticBridgeModule());
-  expect(resultThunk.accepted() && optionThunk.accepted() &&
-             scalarThunk.accepted() && semanticThunks.accepted(),
+  expect(scalarThunk.accepted() && semanticThunks.accepted(),
          "native fixture thunks must lower");
 
   const std::string implementations = R"llvm(
 define { i1, i32, i8 } @"zeno::process_bytes"(i32 %seed, { ptr, i64 } %bytes, { ptr, i64 } %name) {
 entry:
+  %bytes.data = extractvalue { ptr, i64 } %bytes, 0
   %bytes.len = extractvalue { ptr, i64 } %bytes, 1
+  %name.data = extractvalue { ptr, i64 } %name, 0
   %name.len = extractvalue { ptr, i64 } %name, 1
+  %byte = load i8, ptr %bytes.data
+  %name.byte = load i8, ptr %name.data
+  %byte.i32 = zext i8 %byte to i32
+  %name.byte.i32 = zext i8 %name.byte to i32
   %lengths = add i64 %bytes.len, %name.len
   %lengths.i32 = trunc i64 %lengths to i32
-  %value = add i32 %seed, %lengths.i32
+  %value0 = add i32 %seed, %lengths.i32
+  %value1 = add i32 %value0, %byte.i32
+  %value = add i32 %value1, %name.byte.i32
   %ok = icmp sge i32 %seed, 0
   br i1 %ok, label %success, label %failure
 success:
+  %next.byte = add i8 %byte, 1
+  store i8 %next.byte, ptr %bytes.data
   %r0 = insertvalue { i1, i32, i8 } undef, i1 true, 0
   %r1 = insertvalue { i1, i32, i8 } %r0, i32 %value, 1
   %r2 = insertvalue { i1, i32, i8 } %r1, i8 0, 2
@@ -419,78 +472,111 @@ entry:
   ret i32 %value
 }
 
-define i32 @main() {
+define i64 @zeno_scalar_abi(i1 %flag, double %scale, ptr %context, i64 %size) {
 entry:
-  %bytes = alloca [2 x i8], align 1
-  %byte0 = getelementptr inbounds [2 x i8], ptr %bytes, i32 0, i32 0
-  store i8 7, ptr %byte0
-  %byte1 = getelementptr inbounds [2 x i8], ptr %bytes, i32 0, i32 1
-  store i8 9, ptr %byte1
-  %name = alloca [3 x i8], align 1
-  %result = alloca { i8, i32, i8 }, align 4
-  call void @process_bytes(i32 37, ptr %bytes, i64 2, ptr %name, i64 3, ptr %result)
-  %result.tag.ptr = getelementptr inbounds { i8, i32, i8 }, ptr %result, i32 0, i32 0
-  %result.tag = load i8, ptr %result.tag.ptr
-  %result.value.ptr = getelementptr inbounds { i8, i32, i8 }, ptr %result, i32 0, i32 1
-  %result.value = load i32, ptr %result.value.ptr
-  %option = alloca { i8, i8 }, align 1
-  call void @find_byte(ptr %bytes, i64 2, ptr %option)
-  %option.tag.ptr = getelementptr inbounds { i8, i8 }, ptr %option, i32 0, i32 0
-  %option.tag = load i8, ptr %option.tag.ptr
-  %option.value.ptr = getelementptr inbounds { i8, i8 }, ptr %option, i32 0, i32 1
-  %option.value = load i8, ptr %option.value.ptr
-  %error = alloca { i8, i32, i8 }, align 4
-  call void @process_bytes(i32 -1, ptr %bytes, i64 2, ptr %name, i64 3, ptr %error)
-  %error.tag.ptr = getelementptr inbounds { i8, i32, i8 }, ptr %error, i32 0, i32 0
-  %error.tag = load i8, ptr %error.tag.ptr
-  %error.value.ptr = getelementptr inbounds { i8, i32, i8 }, ptr %error, i32 0, i32 2
-  %error.value = load i8, ptr %error.value.ptr
-  %none = alloca { i8, i8 }, align 1
-  call void @find_byte(ptr %bytes, i64 0, ptr %none)
-  %none.tag.ptr = getelementptr inbounds { i8, i8 }, ptr %none, i32 0, i32 0
-  %none.tag = load i8, ptr %none.tag.ptr
-  %scalar = call i32 @scalar_mix(i32 11)
-  %result.ok = icmp eq i32 %result.value, 42
-  %result.tag.ok = icmp eq i8 %result.tag, 1
-  %option.tag.ok = icmp eq i8 %option.tag, 1
-  %option.value.ok = icmp eq i8 %option.value, 7
-  %error.tag.ok = icmp eq i8 %error.tag, 0
-  %error.value.ok = icmp eq i8 %error.value, 5
-  %none.tag.ok = icmp eq i8 %none.tag, 0
-  %scalar.ok = icmp eq i32 %scalar, 11
-  %ok0 = and i1 %result.ok, %result.tag.ok
-  %ok1 = and i1 %option.tag.ok, %option.value.ok
-  %ok2 = and i1 %error.tag.ok, %error.value.ok
-  %ok3 = and i1 %none.tag.ok, %scalar.ok
-  %ok4 = and i1 %ok0, %ok1
-  %ok5 = and i1 %ok2, %ok3
-  %all.ok = and i1 %ok4, %ok5
-  %exit = select i1 %all.ok, i32 0, i32 91
-  ret i32 %exit
+  %flag.i64 = zext i1 %flag to i64
+  %scale.i64 = fptoui double %scale to i64
+  %has.context = icmp ne ptr %context, null
+  %context.i64 = zext i1 %has.context to i64
+  %sum0 = add i64 %size, %flag.i64
+  %sum1 = add i64 %sum0, %scale.i64
+  %sum2 = add i64 %sum1, %context.i64
+  ret i64 %sum2
 }
 )llvm";
+
+  const std::string harness = R"c(
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+  uint8_t tag;
+  int32_t value;
+  uint8_t error;
+} ResultI32U8;
+
+typedef struct {
+  uint8_t tag;
+  uint8_t value;
+} OptionU8;
+
+extern void process_bytes(int32_t seed, uint8_t *bytes, uintptr_t bytes_len,
+                          const uint8_t *name, uintptr_t name_len,
+                          ResultI32U8 *out);
+extern void find_byte(const uint8_t *bytes, uintptr_t bytes_len,
+                      OptionU8 *out);
+extern int32_t scalar_mix(int32_t value);
+extern uintptr_t scalar_abi(bool flag, double scale, void *context,
+                            uintptr_t size);
+
+int main(void) {
+  uint8_t bytes[2] = {7, 9};
+  const uint8_t name[3] = {4, 2, 1};
+
+  ResultI32U8 success = {.tag = 0xEE, .value = -1, .error = 0xA5};
+  process_bytes(37, bytes, 2, name, 3, &success);
+  if (success.tag != 1 || success.value != 53 || success.error != 0xA5 ||
+      bytes[0] != 8)
+    return 11;
+
+  OptionU8 some = {.tag = 0xEE, .value = 0xCC};
+  find_byte(bytes, 2, &some);
+  if (some.tag != 1 || some.value != 8)
+    return 12;
+
+  ResultI32U8 failure = {
+      .tag = 0xEE, .value = INT32_C(0x12345678), .error = 0xA5};
+  process_bytes(-1, bytes, 2, name, 3, &failure);
+  if (failure.tag != 0 || failure.value != INT32_C(0x12345678) ||
+      failure.error != 5 || bytes[0] != 8)
+    return 13;
+
+  OptionU8 none = {.tag = 0xEE, .value = 0x5A};
+  find_byte(bytes, 0, &none);
+  if (none.tag != 0 || none.value != 0x5A)
+    return 14;
+  if (scalar_mix(11) != 11)
+    return 15;
+  if (scalar_abi(true, 2.0, bytes, 11) != 15)
+    return 16;
+  return 0;
+}
+)c";
 
   const fs::path directory =
       fs::temp_directory_path() /
       ("zeno-c-bridge-" + std::to_string(static_cast<long long>(getpid())));
+  fs::remove_all(directory);
   fs::create_directories(directory);
   const fs::path clang = findLlvm21Clang(directory);
-  const fs::path thunkIr = directory / "artifact.ll";
-  const fs::path thunkObject = directory / "artifact.o";
+  const fs::path bridgeIr = directory / "bridge.ll";
+  const fs::path bridgeObject = directory / "bridge.o";
+  const fs::path harnessC = directory / "harness.c";
+  const fs::path harnessObject = directory / "harness.o";
   const fs::path executable = directory / "bridge-test";
   const fs::path log = directory / "clang.log";
-  writeFile(thunkIr, implementations + semanticThunks.llvmIr);
+  writeFile(bridgeIr,
+            implementations + semanticThunks.llvmIr + scalarThunk.llvmIr);
+  writeFile(harnessC, harness);
 
-  const std::string compile =
-      shellQuote(clang) + " -x ir -c " + shellQuote(thunkIr) + " -o " +
-      shellQuote(thunkObject) + " > " + shellQuote(log) + " 2>&1";
-  expect(std::system(compile.c_str()) == 0,
+  const std::string compileBridge =
+      shellQuote(clang) + " -x ir -c " + shellQuote(bridgeIr) + " -o " +
+      shellQuote(bridgeObject) + " > " + shellQuote(log) + " 2>&1";
+  expect(std::system(compileBridge.c_str()) == 0,
          "LLVM 21 clang must verify and compile generated bridge IR");
-  expect(fs::exists(thunkObject) && fs::file_size(thunkObject) > 0,
+  expect(fs::exists(bridgeObject) && fs::file_size(bridgeObject) > 0,
          "bridge lowering must produce a real object file");
-  const std::string link = shellQuote(clang) + " " + shellQuote(thunkObject) +
-                           " -o " + shellQuote(executable) + " >> " +
-                           shellQuote(log) + " 2>&1";
+  const std::string compileHarness =
+      shellQuote(clang) + " -std=c17 -c " + shellQuote(harnessC) + " -o " +
+      shellQuote(harnessObject) + " >> " + shellQuote(log) + " 2>&1";
+  expect(std::system(compileHarness.c_str()) == 0,
+         "LLVM 21 clang must compile the independent C ABI harness");
+  expect(fs::exists(harnessObject) && fs::file_size(harnessObject) > 0,
+         "C ABI harness must produce a separate real object file");
+  const std::string link = shellQuote(clang) + " " + shellQuote(bridgeObject) +
+                           " " + shellQuote(harnessObject) + " -o " +
+                           shellQuote(executable) + " >> " + shellQuote(log) +
+                           " 2>&1";
   expect(std::system(link.c_str()) == 0,
          "LLVM 21 clang must link the generated bridge object");
   const int status = std::system(shellQuote(executable).c_str());

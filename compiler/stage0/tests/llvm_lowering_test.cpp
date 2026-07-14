@@ -324,6 +324,92 @@ SemanticIrModule makeExecutableModule() {
   return module;
 }
 
+SemanticIrModule makeEnumExecutableModule() {
+  constexpr HirTypeId i32Type{0};
+  constexpr HirTypeId choiceType{1};
+  constexpr HirDeclarationId choiceDeclaration{0};
+
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "llvm_enum_lowering"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {i32Type, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {choiceType, span(), HirNamedType{choiceDeclaration, {}}},
+  };
+  module.hir.declarations = {
+      {choiceDeclaration, span(), "Choice",
+       HirEnumDeclaration{
+           {},
+           {{span(), "None", 3, {}},
+            {span(), "Some", 7,
+             {{span(), "value", i32Type, 0}}}}}},
+  };
+  module.hir.bodies = {
+      {HirBodyId{0}, span(), {}, std::nullopt},
+  };
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "main", {}, {}, i32Type, HirBodyId{0},
+       HirAbi::C, false, false},
+  };
+
+  MirFunction main;
+  main.hirFunction = HirFunctionId{0};
+  main.span = span();
+  main.name = "main";
+  main.locals = {
+      local(0, "return", i32Type, MirLocalKind::Return),
+      local(1, "none", choiceType, MirLocalKind::User),
+      local(2, "some", choiceType, MirLocalKind::User),
+      local(3, "none_tag", i32Type),
+      local(4, "some_tag", i32Type),
+      local(5, "payload", i32Type),
+  };
+  const std::vector<MirProjection> somePayload{
+      MirDowncastProjection{choiceDeclaration, 1},
+      MirFieldProjection{0, i32Type},
+  };
+  main.entry = MirBasicBlockId{0};
+  main.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {
+           assign(MirLocalId{1},
+                  MirAggregateRvalue{MirAggregateKind::EnumVariant,
+                                     choiceDeclaration,
+                                     {},
+                                     {},
+                                     MirEnumVariantIdentity{0, 3}}),
+           assign(MirLocalId{3},
+                  MirDiscriminantRvalue{place(MirLocalId{1})}),
+           assign(MirLocalId{2},
+                  MirAggregateRvalue{
+                      MirAggregateKind::EnumVariant,
+                      choiceDeclaration,
+                      {},
+                      {MirConstantOperand{i32(35)}},
+                      MirEnumVariantIdentity{1, 7}}),
+           assign(MirLocalId{4},
+                  MirDiscriminantRvalue{place(MirLocalId{2})}),
+           assign(MirLocalId{5},
+                  MirUseRvalue{copy(MirLocalId{2}, somePayload)}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{3}),
+                                  copy(MirLocalId{4})}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{0}),
+                                  copy(MirLocalId{5})}),
+       },
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions.push_back(std::move(main));
+  return module;
+}
+
 std::string shellQuote(const fs::path &path) {
   std::string result = "'";
   for (const char value : path.string()) {
@@ -443,6 +529,60 @@ void testVerifiedLoweringAndMachineCode() {
   fs::remove_all(directory);
 }
 
+void testEnumTagPayloadObjectLinkAndRun() {
+  const SemanticIrModule module = makeEnumExecutableModule();
+  const auto verification = verifySemanticIr(module);
+  if (!verification.accepted()) {
+    std::string message = "enum module failed semantic verification:";
+    for (const auto &issue : verification.issues)
+      message += "\n- " + issue.message;
+    throw TestFailure(message);
+  }
+  const LlvmLoweringResult lowered = lowerSemanticMirToLlvmIr(module);
+  if (!lowered.accepted()) {
+    std::string message = "enum MIR failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("%type.1 = type { i32, [1 x i128] }") !=
+             std::string::npos,
+         "enum should have deterministic tag plus payload storage layout");
+  expect(lowered.ir.find("store i32 3") != std::string::npos &&
+             lowered.ir.find("store i32 7") != std::string::npos &&
+             lowered.ir.find("store i32 35") != std::string::npos,
+         "both variant tags and payload should be materialized in LLVM IR");
+
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-enum-lowering-" +
+       std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path ir = directory / "enum.ll";
+  const fs::path object = directory / "enum.o";
+  const fs::path executable = directory / "enum-test";
+  const fs::path log = directory / "clang.log";
+  writeFile(ir, lowered.ir);
+
+  const std::string compile = shellQuote(clang) + " -x ir -c " +
+                              shellQuote(ir) + " -o " + shellQuote(object) +
+                              " > " + shellQuote(log) + " 2>&1";
+  expect(std::system(compile.c_str()) == 0,
+         "LLVM 21 clang should compile enum IR into an object");
+  expect(fs::exists(object) && fs::file_size(object) > 0,
+         "enum lowering should produce a non-empty object file");
+  const std::string link = shellQuote(clang) + " " + shellQuote(object) +
+                           " -o " + shellQuote(executable) + " >> " +
+                           shellQuote(log) + " 2>&1";
+  expect(std::system(link.c_str()) == 0,
+         "LLVM 21 clang should link enum machine code");
+  const int status = std::system(shellQuote(executable).c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 45,
+         "enum machine code should return None tag + Some tag + payload");
+  fs::remove_all(directory);
+}
+
 void testRejectedAndUnsupportedInputsProduceNoIr() {
   auto invalid = makeExecutableModule();
   invalid.mir.functions[1].entry = MirBasicBlockId{99};
@@ -495,6 +635,7 @@ void testRejectedAndUnsupportedInputsProduceNoIr() {
 int main() {
   try {
     testVerifiedLoweringAndMachineCode();
+    testEnumTagPayloadObjectLinkAndRun();
     testRejectedAndUnsupportedInputsProduceNoIr();
   } catch (const std::exception &error) {
     std::cerr << "llvm_lowering_test: FAIL: " << error.what() << '\n';

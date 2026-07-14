@@ -13,6 +13,9 @@ namespace zeno::stage0::semantic {
 enum class MonomorphizationDiagnosticCode : std::uint8_t {
   UnknownFunction,
   UnknownDeclaration,
+  MissingMethodOwner,
+  InvalidMethodReceiver,
+  MethodOwnerMismatch,
   GenericArgumentCountMismatch,
   GenericArgumentKindMismatch,
   NonGenericTarget,
@@ -38,10 +41,24 @@ struct MonomorphizationLimits {
   std::size_t maximumDepth = 128;
 };
 
+// HIR keeps an impl method's receiver type, but the enclosing Impl declaration
+// is intentionally not part of HirModule. Call resolution therefore supplies
+// the generic type declaration implemented by the method and its concrete
+// arguments. The receiver parameter is the structural link that proves the
+// association; monomorphization never infers an owner from names.
+struct MonomorphizationMethodOwner {
+  HirDeclarationId declaration;
+  std::vector<HirGenericArgument> genericArguments;
+  std::size_t receiverParameter = 0;
+
+  auto operator<=>(const MonomorphizationMethodOwner &) const = default;
+};
+
 struct MonomorphizationRequest {
   HirFunctionId function;
   std::vector<HirGenericArgument> genericArguments;
   MonomorphizationLimits limits;
+  std::optional<MonomorphizationMethodOwner> methodOwner;
 };
 
 struct MonomorphizedFunction {
@@ -49,6 +66,7 @@ struct MonomorphizedFunction {
   HirFunctionId genericFunction;
   HirFunctionId function;
   std::vector<HirGenericArgument> genericArguments;
+  std::optional<MonomorphizationMethodOwner> methodOwner;
 
   auto operator<=>(const MonomorphizedFunction &) const = default;
 };
@@ -69,6 +87,10 @@ struct MonomorphizationResult {
 [[nodiscard]] std::string makeMonomorphizationInstanceKey(
     const SemanticIrModule &module, HirFunctionId function,
     const std::vector<HirGenericArgument> &genericArguments);
+
+[[nodiscard]] std::string
+makeMonomorphizationInstanceKey(const SemanticIrModule &module,
+                                const MonomorphizationRequest &request);
 
 [[nodiscard]] MonomorphizationResult
 monomorphize(const SemanticIrModule &module,

@@ -56,6 +56,7 @@ struct Fixture {
   PatternGraph patterns;
   ExpressionGraph expressions;
   StatementGraph statements;
+  ControlGraph controls;
   PackageSemanticConfiguration configuration;
 };
 
@@ -580,6 +581,94 @@ Fixture tryControlFixture() {
   return value;
 }
 
+Fixture matchControlFixture() {
+  auto value = fixture();
+  removeMainStatements(value);
+  value.declarations.nodes.erase(
+      std::remove_if(value.declarations.nodes.begin(),
+                     value.declarations.nodes.end(), [](const auto &node) {
+                       return node.id.value == "d_bump" ||
+                              node.id.value == "d_x";
+                     }),
+      value.declarations.nodes.end());
+  value.declarations.edges.erase(
+      std::remove_if(value.declarations.edges.begin(),
+                     value.declarations.edges.end(), [](const auto &edge) {
+                       return edge.parent.value == "d_bump" ||
+                              edge.child.value == "d_bump" ||
+                              edge.child.value == "d_x";
+                     }),
+      value.declarations.edges.end());
+  value.expressions.nodes.erase(
+      std::remove_if(value.expressions.nodes.begin(), value.expressions.nodes.end(),
+                     [](const auto &node) {
+                       return node.id.value != "e_answer";
+                     }),
+      value.expressions.nodes.end());
+  value.expressions.edges.clear();
+  value.patterns.nodes.clear();
+  value.patterns.edges.clear();
+  value.configuration.functionBodies = {
+      {DeclarationId{"d_main"}, StatementBodyId{"body_main"}}};
+  const TypeId boolean{"t_bool"};
+  value.types.nodes.push_back({origin("types"), boolean, TypeKind::Path, "Bool",
+                               std::nullopt, false, std::nullopt, std::nullopt});
+  auto scrutinee = expression("e_match_scrutinee", "d_main",
+                              ExpressionKind::LiteralBool, boolean);
+  scrutinee.literal = AstLiteral{true, ""};
+  value.expressions.nodes.push_back(scrutinee);
+
+  PatternNode truth;
+  truth.origin = origin("d_main", 10);
+  truth.id = PatternId{"p_match_true"};
+  truth.kind = PatternKind::Literal;
+  truth.literal = "true";
+  truth.literalValue = AstLiteral{true, ""};
+  truth.type = boolean;
+  PatternNode fallback;
+  fallback.origin = origin("d_main", 11);
+  fallback.id = PatternId{"p_match_fallback"};
+  fallback.kind = PatternKind::Wildcard;
+  fallback.type = boolean;
+  value.patterns.nodes.insert(value.patterns.nodes.end(), {truth, fallback});
+
+  value.statements.bodyNodes.insert(
+      value.statements.bodyNodes.end(),
+      {{origin("d_main"), StatementBodyId{"body_match_true"},
+        StatementBodyKind::Control, "arm"},
+       {origin("d_main"), StatementBodyId{"body_match_fallback"},
+        StatementBodyKind::Control, "arm"}});
+  value.statements.nodes = {
+      statementNode("s_match", StatementKind::Match, 0, 9),
+      statementNode("s_main_return", StatementKind::Return, 1, 12,
+                    ExpressionId{"e_answer"}),
+  };
+  value.statements.edges = {
+      {origin("d_main"), StatementBodyId{"body_main"}, StatementId{"s_match"},
+       "statement"},
+      {origin("d_main"), StatementBodyId{"body_main"},
+       StatementId{"s_main_return"}, "statement"},
+  };
+  value.statements.expressionEdges = {
+      {origin("d_main"), StatementId{"s_main_return"},
+       ExpressionId{"e_answer"}, "value", 0},
+  };
+  const ControlId match{StatementId{"s_match"}};
+  value.controls.matchRelations.push_back(
+      {origin("d_main", 9), match, ExpressionId{"e_match_scrutinee"}});
+  MatchArmRelation trueArm{origin("d_main", 10), MatchArmId{"ma_true"},
+                           match, 0, PatternId{"p_match_true"}, std::nullopt,
+                           ControlBodyId{StatementBodyId{"body_match_true"}}};
+  trueArm.armRole.index = 0;
+  MatchArmRelation fallbackArm{
+      origin("d_main", 11), MatchArmId{"ma_fallback"}, match, 1,
+      PatternId{"p_match_fallback"}, std::nullopt,
+      ControlBodyId{StatementBodyId{"body_match_fallback"}}};
+  fallbackArm.armRole.index = 1;
+  value.controls.matchArms = {trueArm, fallbackArm};
+  return value;
+}
+
 void printFailure(const SemanticDriverResult &result) {
   if (result.typeCheck)
     for (const auto &diagnostic : result.typeCheck->diagnostics)
@@ -721,6 +810,32 @@ void testTryPropagationRetainsCallCleanup() {
          "try source call must retain a typed MIR unwind cleanup edge");
   expect(sawTrySwitch,
          "try success discriminator must remain a real MIR switch");
+}
+
+void testOrderedMatchRelationsReachMirCfg() {
+  auto value = matchControlFixture();
+  auto input = buildPackageSemanticInput(
+      value.declarations, value.types, value.patterns, value.expressions,
+      value.statements, value.controls, std::move(value.configuration));
+  for (const auto &diagnostic : input.diagnostics)
+    std::cerr << "match builder: " << diagnostic.nodeId << ": "
+              << diagnostic.message << '\n';
+  expect(input.accepted(), "complete ordered match relations should build");
+  const auto result = input.run();
+  if (result && !result->accepted()) printFailure(*result);
+  expect(result && result->accepted(),
+         "typed match relations should reach verified LLVM");
+  const auto function = std::find_if(
+      result->semanticPipeline->module.mir.functions.begin(),
+      result->semanticPipeline->module.mir.functions.end(),
+      [](const auto &candidate) { return candidate.name.ends_with("main"); });
+  expect(function != result->semanticPipeline->module.mir.functions.end() &&
+             std::any_of(function->blocks.begin(), function->blocks.end(),
+                         [](const auto &block) {
+                           return std::holds_alternative<MirSwitchIntTerminator>(
+                               block.terminator.payload);
+                         }),
+         "ordered match must remain a real MIR switch");
 }
 
 void testIncompleteForAndMatchContractsFailClosed() {
@@ -913,6 +1028,7 @@ int main() {
     testProductionGraphsReachVerifiedLlvm();
     testNestedControlFlowReachesVerifiedLlvm();
     testTryPropagationRetainsCallCleanup();
+    testOrderedMatchRelationsReachMirCfg();
     testIncompleteForAndMatchContractsFailClosed();
     testMissingStructuredRoleFailsClosed();
     testDanglingFunctionBodyFailsClosed();

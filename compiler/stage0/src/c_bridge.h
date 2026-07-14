@@ -141,8 +141,8 @@ struct CBridgeModuleResult {
 // Scalar-only definitions whose LLVM symbol is already their C export need no
 // thunk. Any unsupported export rejects the complete module bridge so callers
 // cannot accidentally publish a partial ABI.
-[[nodiscard]] CBridgeModuleResult generateCBridgeThunks(
-    const semantic::SemanticIrModule &module,
-    const CBridgeOptions &options = {});
+[[nodiscard]] CBridgeModuleResult
+generateCBridgeThunks(const semantic::SemanticIrModule &module,
+                      const CBridgeOptions &options = {});
 
 } // namespace zeno::stage0::cbridge

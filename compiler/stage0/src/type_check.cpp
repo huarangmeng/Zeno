@@ -1743,8 +1743,7 @@ private:
             },
             [&](const HirConstructorCallTarget &target)
                 -> std::optional<HirTypeId> {
-              return checkConstructor(target.declaration, value, expression,
-                                      context);
+              return checkConstructor(target, value, expression, context);
             },
             [&](const HirBuiltinCallTarget &target)
                 -> std::optional<HirTypeId> {
@@ -1754,8 +1753,10 @@ private:
   }
 
   std::optional<HirTypeId>
-  checkConstructor(HirDeclarationId id, const HirCallExpression &call,
+  checkConstructor(const HirConstructorCallTarget &target,
+                   const HirCallExpression &call,
                    const HirExpression &expression, Context &context) {
+    const HirDeclarationId id = target.declaration;
     const auto *declaration = index_.find(id);
     if (declaration == nullptr) {
       diagnose(TypeCheckDiagnosticCode::UnresolvedSymbol, expression.span,
@@ -1766,6 +1767,12 @@ private:
         Overloaded{
             [&](const HirStructDeclaration &structure)
                 -> std::optional<HirTypeId> {
+              if (target.enumVariantIndex) {
+                diagnose(TypeCheckDiagnosticCode::InvalidCall, expression.span,
+                         "struct constructor carries an enum variant identity",
+                         id);
+                return std::nullopt;
+              }
               validateGenericArguments(structure.genericParameters,
                                        call.genericArguments, expression.span,
                                        declaration->name);
@@ -1783,30 +1790,22 @@ private:
               validateGenericArguments(enumeration.genericParameters,
                                        call.genericArguments, expression.span,
                                        declaration->name);
-              bool matched = false;
-              for (const auto &variant : enumeration.variants) {
-                if (variant.fields.size() != call.arguments.size())
-                  continue;
-                std::vector<HirTypeId> fields;
-                for (const auto &field : variant.fields)
-                  fields.push_back(field.type);
-                Unifier probe(module_, unifier_.substitutions());
-                bool compatible = true;
-                for (std::size_t i = 0; i < fields.size(); ++i) {
-                  const auto *argument = index_.find(call.arguments[i]);
-                  compatible &= argument != nullptr &&
-                                probe.unify(argument->type, fields[i]);
-                }
-                if (compatible) {
-                  matched = true;
-                  checkArguments(call.arguments, fields, false,
-                                 expression.span, context);
-                  break;
-                }
-              }
-              if (!matched)
+              if (!target.enumVariantIndex ||
+                  *target.enumVariantIndex >= enumeration.variants.size()) {
                 diagnose(TypeCheckDiagnosticCode::InvalidCall, expression.span,
-                         "no enum variant constructor matches arguments", id);
+                         "enum constructor has no valid structured variant "
+                         "identity",
+                         id);
+                return std::nullopt;
+              }
+              const auto &variant =
+                  enumeration.variants[*target.enumVariantIndex];
+              std::vector<HirTypeId> fields;
+              fields.reserve(variant.fields.size());
+              for (const auto &field : variant.fields)
+                fields.push_back(field.type);
+              checkArguments(call.arguments, fields, false, expression.span,
+                             context);
               expectNamed(expression.type, id, expression.span,
                           call.genericArguments);
               return expression.type;
