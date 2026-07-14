@@ -1,0 +1,612 @@
+#pragma once
+
+#include <compare>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace zeno::stage0::semantic {
+
+struct SourcePosition {
+  std::uint32_t offset = 0;
+  std::uint32_t line = 1;
+  std::uint32_t column = 1;
+
+  auto operator<=>(const SourcePosition &) const = default;
+};
+
+struct SourceSpan {
+  std::string file;
+  SourcePosition begin;
+  SourcePosition end;
+
+  [[nodiscard]] bool valid() const;
+  auto operator<=>(const SourceSpan &) const = default;
+};
+
+enum class AccessMode : std::uint8_t {
+  Read,
+  Write,
+  ReadWrite,
+  Move,
+  BorrowShared,
+  BorrowMutable,
+};
+
+template <typename Tag> struct SemanticId {
+  static constexpr std::uint32_t invalidValue =
+      std::numeric_limits<std::uint32_t>::max();
+
+  std::uint32_t value = invalidValue;
+
+  [[nodiscard]] constexpr bool valid() const { return value != invalidValue; }
+  auto operator<=>(const SemanticId &) const = default;
+};
+
+struct HirDeclarationTag;
+struct HirTypeTag;
+struct HirPatternTag;
+struct HirExpressionTag;
+struct HirBodyTag;
+struct HirFunctionTag;
+
+using HirDeclarationId = SemanticId<HirDeclarationTag>;
+using HirTypeId = SemanticId<HirTypeTag>;
+using HirPatternId = SemanticId<HirPatternTag>;
+using HirExpressionId = SemanticId<HirExpressionTag>;
+using HirBodyId = SemanticId<HirBodyTag>;
+using HirFunctionId = SemanticId<HirFunctionTag>;
+
+struct SymbolPath {
+  std::vector<std::string> segments;
+
+  auto operator<=>(const SymbolPath &) const = default;
+};
+
+enum class HirPrimitiveKind : std::uint8_t {
+  Unit,
+  Bool,
+  Char,
+  I8,
+  I16,
+  I32,
+  I64,
+  I128,
+  U8,
+  U16,
+  U32,
+  U64,
+  U128,
+  F32,
+  F64,
+  String,
+  Never,
+};
+
+struct HirUnitValue {
+  auto operator<=>(const HirUnitValue &) const = default;
+};
+
+struct HirNullValue {
+  auto operator<=>(const HirNullValue &) const = default;
+};
+
+using HirConstValue =
+    std::variant<HirUnitValue, HirNullValue, bool, std::int64_t,
+                 std::uint64_t, double, char32_t, std::string>;
+
+struct HirTypeGenericArgument {
+  HirTypeId type;
+  auto operator<=>(const HirTypeGenericArgument &) const = default;
+};
+
+struct HirConstGenericArgument {
+  HirTypeId type;
+  HirConstValue value;
+  auto operator<=>(const HirConstGenericArgument &) const = default;
+};
+
+enum class HirLifetimeKind : std::uint8_t { Static, Inferred, Bound };
+
+struct HirLifetimeGenericArgument {
+  HirLifetimeKind kind = HirLifetimeKind::Inferred;
+  std::uint32_t binder = 0;
+  auto operator<=>(const HirLifetimeGenericArgument &) const = default;
+};
+
+using HirGenericArgument =
+    std::variant<HirTypeGenericArgument, HirConstGenericArgument,
+                 HirLifetimeGenericArgument>;
+
+struct HirPrimitiveType {
+  HirPrimitiveKind kind = HirPrimitiveKind::Unit;
+  auto operator<=>(const HirPrimitiveType &) const = default;
+};
+
+struct HirNamedType {
+  HirDeclarationId declaration;
+  std::vector<HirGenericArgument> arguments;
+  auto operator<=>(const HirNamedType &) const = default;
+};
+
+struct HirTupleType {
+  std::vector<HirTypeId> elements;
+  auto operator<=>(const HirTupleType &) const = default;
+};
+
+struct HirArrayType {
+  HirTypeId element;
+  std::uint64_t length = 0;
+  auto operator<=>(const HirArrayType &) const = default;
+};
+
+struct HirSliceType {
+  HirTypeId element;
+  auto operator<=>(const HirSliceType &) const = default;
+};
+
+struct HirReferenceType {
+  HirTypeId referent;
+  AccessMode access = AccessMode::BorrowShared;
+  auto operator<=>(const HirReferenceType &) const = default;
+};
+
+struct HirFunctionType {
+  std::vector<HirTypeId> parameters;
+  HirTypeId result;
+  bool variadic = false;
+  auto operator<=>(const HirFunctionType &) const = default;
+};
+
+struct HirInferredType {
+  std::uint32_t variable = 0;
+  auto operator<=>(const HirInferredType &) const = default;
+};
+
+using HirTypePayload =
+    std::variant<HirPrimitiveType, HirNamedType, HirTupleType, HirArrayType,
+                 HirSliceType, HirReferenceType, HirFunctionType,
+                 HirInferredType>;
+
+struct HirType {
+  HirTypeId id;
+  SourceSpan span;
+  HirTypePayload payload;
+
+  auto operator<=>(const HirType &) const = default;
+};
+
+struct HirLiteral {
+  SourceSpan span;
+  HirTypeId type;
+  HirConstValue value;
+
+  auto operator<=>(const HirLiteral &) const = default;
+};
+
+enum class HirUnaryOperator : std::uint8_t {
+  Negate,
+  LogicalNot,
+  BitwiseNot,
+  Dereference,
+};
+
+enum class HirBinaryOperator : std::uint8_t {
+  Add,
+  Subtract,
+  Multiply,
+  Divide,
+  Remainder,
+  LogicalAnd,
+  LogicalOr,
+  BitAnd,
+  BitOr,
+  BitXor,
+  ShiftLeft,
+  ShiftRight,
+  Equal,
+  NotEqual,
+  Less,
+  LessEqual,
+  Greater,
+  GreaterEqual,
+};
+
+enum class HirAssignmentOperator : std::uint8_t {
+  Assign,
+  Add,
+  Subtract,
+  Multiply,
+  Divide,
+  Remainder,
+  BitAnd,
+  BitOr,
+  BitXor,
+  ShiftLeft,
+  ShiftRight,
+};
+
+struct HirWildcardPattern {
+  auto operator<=>(const HirWildcardPattern &) const = default;
+};
+
+enum class HirBindingMode : std::uint8_t { Value, Ref, RefMut };
+
+struct HirBindingPattern {
+  std::string name;
+  HirBindingMode mode = HirBindingMode::Value;
+  std::optional<HirPatternId> subpattern;
+  auto operator<=>(const HirBindingPattern &) const = default;
+};
+
+struct HirLiteralPattern {
+  HirLiteral literal;
+  auto operator<=>(const HirLiteralPattern &) const = default;
+};
+
+struct HirTuplePattern {
+  std::vector<HirPatternId> elements;
+  std::optional<std::uint32_t> restIndex;
+  auto operator<=>(const HirTuplePattern &) const = default;
+};
+
+struct HirPatternField {
+  SourceSpan span;
+  std::string name;
+  std::uint32_t declarationIndex = 0;
+  HirPatternId pattern;
+  bool shorthand = false;
+
+  auto operator<=>(const HirPatternField &) const = default;
+};
+
+struct HirStructPattern {
+  HirDeclarationId declaration;
+  std::vector<HirGenericArgument> arguments;
+  std::vector<HirPatternField> fields;
+  bool hasRest = false;
+  auto operator<=>(const HirStructPattern &) const = default;
+};
+
+struct HirVariantPattern {
+  HirDeclarationId variant;
+  std::vector<HirGenericArgument> arguments;
+  std::vector<HirPatternId> positional;
+  std::vector<HirPatternField> fields;
+  auto operator<=>(const HirVariantPattern &) const = default;
+};
+
+struct HirRangePattern {
+  HirLiteral lower;
+  HirLiteral upper;
+  bool inclusive = false;
+  auto operator<=>(const HirRangePattern &) const = default;
+};
+
+struct HirOrPattern {
+  std::vector<HirPatternId> alternatives;
+  auto operator<=>(const HirOrPattern &) const = default;
+};
+
+using HirPatternPayload =
+    std::variant<HirWildcardPattern, HirBindingPattern, HirLiteralPattern,
+                 HirTuplePattern, HirStructPattern, HirVariantPattern,
+                 HirRangePattern, HirOrPattern>;
+
+struct HirPattern {
+  HirPatternId id;
+  SourceSpan span;
+  HirTypeId type;
+  HirPatternPayload payload;
+
+  auto operator<=>(const HirPattern &) const = default;
+};
+
+struct HirLiteralExpression {
+  HirLiteral literal;
+  auto operator<=>(const HirLiteralExpression &) const = default;
+};
+
+struct HirLocalExpression {
+  std::uint32_t local = 0;
+  auto operator<=>(const HirLocalExpression &) const = default;
+};
+
+struct HirDeclarationExpression {
+  HirDeclarationId declaration;
+  std::vector<HirGenericArgument> arguments;
+  auto operator<=>(const HirDeclarationExpression &) const = default;
+};
+
+struct HirUnaryExpression {
+  HirUnaryOperator operation = HirUnaryOperator::Negate;
+  HirExpressionId operand;
+  auto operator<=>(const HirUnaryExpression &) const = default;
+};
+
+struct HirBinaryExpression {
+  HirBinaryOperator operation = HirBinaryOperator::Add;
+  HirExpressionId left;
+  HirExpressionId right;
+  auto operator<=>(const HirBinaryExpression &) const = default;
+};
+
+struct HirAssignmentExpression {
+  HirAssignmentOperator operation = HirAssignmentOperator::Assign;
+  HirExpressionId target;
+  HirExpressionId value;
+  auto operator<=>(const HirAssignmentExpression &) const = default;
+};
+
+struct HirDirectCallTarget {
+  HirFunctionId function;
+  auto operator<=>(const HirDirectCallTarget &) const = default;
+};
+
+struct HirIndirectCallTarget {
+  HirExpressionId callee;
+  auto operator<=>(const HirIndirectCallTarget &) const = default;
+};
+
+struct HirConstructorCallTarget {
+  HirDeclarationId declaration;
+  auto operator<=>(const HirConstructorCallTarget &) const = default;
+};
+
+enum class HirBuiltinFunction : std::uint8_t {
+  SizeOf,
+  AlignOf,
+  Panic,
+  Assert,
+};
+
+struct HirBuiltinCallTarget {
+  HirBuiltinFunction builtin = HirBuiltinFunction::SizeOf;
+  auto operator<=>(const HirBuiltinCallTarget &) const = default;
+};
+
+using HirCallTarget =
+    std::variant<HirDirectCallTarget, HirIndirectCallTarget,
+                 HirConstructorCallTarget, HirBuiltinCallTarget>;
+
+struct HirCallExpression {
+  HirCallTarget target;
+  std::vector<HirGenericArgument> genericArguments;
+  std::vector<HirExpressionId> arguments;
+  auto operator<=>(const HirCallExpression &) const = default;
+};
+
+struct HirFieldExpression {
+  HirExpressionId base;
+  std::string name;
+  std::uint32_t declarationIndex = 0;
+  auto operator<=>(const HirFieldExpression &) const = default;
+};
+
+struct HirIndexExpression {
+  HirExpressionId base;
+  HirExpressionId index;
+  auto operator<=>(const HirIndexExpression &) const = default;
+};
+
+struct HirTupleExpression {
+  std::vector<HirExpressionId> elements;
+  auto operator<=>(const HirTupleExpression &) const = default;
+};
+
+struct HirBorrowExpression {
+  AccessMode access = AccessMode::BorrowShared;
+  HirExpressionId value;
+  auto operator<=>(const HirBorrowExpression &) const = default;
+};
+
+struct HirCastExpression {
+  HirExpressionId value;
+  HirTypeId target;
+  auto operator<=>(const HirCastExpression &) const = default;
+};
+
+struct HirBlockExpression {
+  HirBodyId body;
+  auto operator<=>(const HirBlockExpression &) const = default;
+};
+
+struct HirIfExpression {
+  HirExpressionId condition;
+  HirBodyId thenBody;
+  std::optional<HirBodyId> elseBody;
+  auto operator<=>(const HirIfExpression &) const = default;
+};
+
+struct HirMatchArm {
+  SourceSpan span;
+  HirPatternId pattern;
+  std::optional<HirExpressionId> guard;
+  HirBodyId body;
+  auto operator<=>(const HirMatchArm &) const = default;
+};
+
+struct HirMatchExpression {
+  HirExpressionId scrutinee;
+  std::vector<HirMatchArm> arms;
+  auto operator<=>(const HirMatchExpression &) const = default;
+};
+
+struct HirReturnExpression {
+  std::optional<HirExpressionId> value;
+  auto operator<=>(const HirReturnExpression &) const = default;
+};
+
+using HirExpressionPayload =
+    std::variant<HirLiteralExpression, HirLocalExpression,
+                 HirDeclarationExpression, HirUnaryExpression,
+                 HirBinaryExpression, HirAssignmentExpression,
+                 HirCallExpression, HirFieldExpression, HirIndexExpression,
+                 HirTupleExpression, HirBorrowExpression, HirCastExpression,
+                 HirBlockExpression, HirIfExpression, HirMatchExpression,
+                 HirReturnExpression>;
+
+struct HirExpression {
+  HirExpressionId id;
+  SourceSpan span;
+  HirTypeId type;
+  AccessMode access = AccessMode::Read;
+  HirExpressionPayload payload;
+
+  auto operator<=>(const HirExpression &) const = default;
+};
+
+struct HirLetStatement {
+  HirPatternId pattern;
+  std::optional<HirTypeId> annotation;
+  HirExpressionId initializer;
+  auto operator<=>(const HirLetStatement &) const = default;
+};
+
+struct HirExpressionStatement {
+  HirExpressionId expression;
+  bool hasSemicolon = false;
+  auto operator<=>(const HirExpressionStatement &) const = default;
+};
+
+using HirStatementPayload =
+    std::variant<HirLetStatement, HirExpressionStatement>;
+
+struct HirStatement {
+  SourceSpan span;
+  HirStatementPayload payload;
+  auto operator<=>(const HirStatement &) const = default;
+};
+
+struct HirBody {
+  HirBodyId id;
+  SourceSpan span;
+  std::vector<HirStatement> statements;
+  std::optional<HirExpressionId> tail;
+
+  auto operator<=>(const HirBody &) const = default;
+};
+
+enum class HirGenericParameterKind : std::uint8_t { Type, Const, Lifetime };
+
+struct HirGenericParameter {
+  SourceSpan span;
+  std::string name;
+  HirGenericParameterKind kind = HirGenericParameterKind::Type;
+  std::optional<HirTypeId> type;
+  auto operator<=>(const HirGenericParameter &) const = default;
+};
+
+struct HirParameter {
+  SourceSpan span;
+  std::uint32_t local = 0;
+  HirPatternId pattern;
+  HirTypeId type;
+  AccessMode access = AccessMode::Read;
+  auto operator<=>(const HirParameter &) const = default;
+};
+
+enum class HirAbi : std::uint8_t { Zeno, C };
+
+struct HirFunction {
+  HirFunctionId id;
+  SourceSpan span;
+  std::string name;
+  std::vector<HirGenericParameter> genericParameters;
+  std::vector<HirParameter> parameters;
+  HirTypeId returnType;
+  std::optional<HirBodyId> body;
+  HirAbi abi = HirAbi::Zeno;
+  bool isAsync = false;
+  bool isExtern = false;
+
+  auto operator<=>(const HirFunction &) const = default;
+};
+
+struct HirFunctionDeclaration {
+  HirFunctionId function;
+  auto operator<=>(const HirFunctionDeclaration &) const = default;
+};
+
+struct HirFieldDeclaration {
+  SourceSpan span;
+  std::string name;
+  HirTypeId type;
+  std::uint32_t index = 0;
+  auto operator<=>(const HirFieldDeclaration &) const = default;
+};
+
+struct HirStructDeclaration {
+  std::vector<HirGenericParameter> genericParameters;
+  std::vector<HirFieldDeclaration> fields;
+  auto operator<=>(const HirStructDeclaration &) const = default;
+};
+
+struct HirEnumVariantDeclaration {
+  SourceSpan span;
+  std::string name;
+  std::uint32_t discriminant = 0;
+  std::vector<HirFieldDeclaration> fields;
+  auto operator<=>(const HirEnumVariantDeclaration &) const = default;
+};
+
+struct HirEnumDeclaration {
+  std::vector<HirGenericParameter> genericParameters;
+  std::vector<HirEnumVariantDeclaration> variants;
+  auto operator<=>(const HirEnumDeclaration &) const = default;
+};
+
+struct HirConstDeclaration {
+  HirTypeId type;
+  HirExpressionId initializer;
+  auto operator<=>(const HirConstDeclaration &) const = default;
+};
+
+struct HirTypeAliasDeclaration {
+  std::vector<HirGenericParameter> genericParameters;
+  HirTypeId target;
+  auto operator<=>(const HirTypeAliasDeclaration &) const = default;
+};
+
+struct HirImportDeclaration {
+  SymbolPath path;
+  std::optional<std::string> alias;
+  auto operator<=>(const HirImportDeclaration &) const = default;
+};
+
+using HirDeclarationPayload =
+    std::variant<HirFunctionDeclaration, HirStructDeclaration,
+                 HirEnumDeclaration, HirConstDeclaration,
+                 HirTypeAliasDeclaration, HirImportDeclaration>;
+
+struct HirDeclaration {
+  HirDeclarationId id;
+  SourceSpan span;
+  std::string name;
+  HirDeclarationPayload payload;
+
+  auto operator<=>(const HirDeclaration &) const = default;
+};
+
+struct HirModule {
+  SourceSpan span;
+  SymbolPath path;
+  std::vector<HirDeclaration> declarations;
+  std::vector<HirType> types;
+  std::vector<HirPattern> patterns;
+  std::vector<HirExpression> expressions;
+  std::vector<HirBody> bodies;
+  std::vector<HirFunction> functions;
+
+  [[nodiscard]] const HirDeclaration *find(HirDeclarationId id) const;
+  [[nodiscard]] const HirType *find(HirTypeId id) const;
+  [[nodiscard]] const HirPattern *find(HirPatternId id) const;
+  [[nodiscard]] const HirExpression *find(HirExpressionId id) const;
+  [[nodiscard]] const HirBody *find(HirBodyId id) const;
+  [[nodiscard]] const HirFunction *find(HirFunctionId id) const;
+};
+
+} // namespace zeno::stage0::semantic

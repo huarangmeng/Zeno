@@ -1,0 +1,88 @@
+#pragma once
+
+#include "llvm_lowering.h"
+#include "monomorphization.h"
+#include "ownership_check.h"
+#include "semantic_pipeline.h"
+#include "type_check.h"
+
+#include <compare>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace zeno::stage0::semantic {
+
+enum class SemanticDriverStage : std::uint8_t {
+  TypeCheck,
+  SemanticPipeline,
+  Ownership,
+  Monomorphization,
+  LlvmLowering,
+};
+
+enum class SemanticDriverDiagnosticCode : std::uint8_t {
+  TypeMaterialization,
+  MissingMonomorphizationRoot,
+  MissingMonomorphizer,
+};
+
+struct SemanticDriverDiagnostic {
+  SemanticDriverStage stage = SemanticDriverStage::TypeCheck;
+  SemanticDriverDiagnosticCode code =
+      SemanticDriverDiagnosticCode::UnsupportedInput;
+  SourceSpan span;
+  std::string message;
+
+  auto operator<=>(const SemanticDriverDiagnostic &) const = default;
+};
+
+struct SemanticDriverOptions {
+  TypeCheckOptions typeCheck;
+  SemanticPipelineOptions semanticPipeline;
+  std::vector<MonomorphizationRequest> monomorphizationRoots;
+  std::function<MonomorphizationResult(
+      const SemanticIrModule &, const MonomorphizationRequest &)>
+      monomorphizer;
+};
+
+struct SemanticMonomorphizationResult {
+  SemanticIrModule module;
+  std::vector<MonomorphizedFunction> functions;
+  std::vector<MonomorphizationDiagnostic> diagnostics;
+  std::vector<HirFunctionId> identityFunctions;
+
+  [[nodiscard]] bool accepted() const { return diagnostics.empty(); }
+};
+
+struct SemanticDriverRequest {
+  const DeclarationGraph &declarations;
+  const TypeGraph &types;
+  const PatternGraph &patterns;
+  const ExpressionGraph &expressions;
+  const StatementGraph &statements;
+  const SourceGraph &sources;
+  const HirDeclPackageContext &package;
+  const HirExpressionResolvers &expressionResolvers;
+  SemanticDriverOptions options;
+};
+
+struct SemanticDriverResult {
+  std::optional<SemanticDriverStage> failedStage;
+  std::optional<TypeCheckResult> typeCheck;
+  std::optional<SemanticPipelineResult> semanticPipeline;
+  std::optional<OwnershipModuleCheckResult> ownership;
+  std::optional<SemanticMonomorphizationResult> monomorphization;
+  std::optional<LlvmLoweringResult> llvmLowering;
+  std::vector<SemanticDriverDiagnostic> diagnostics;
+
+  [[nodiscard]] bool accepted() const;
+};
+
+// Authoritative fail-closed entry point. No later-stage result is exposed after
+// a rejected gate.
+[[nodiscard]] SemanticDriverResult
+runSemanticDriver(const SemanticDriverRequest &request);
+
+} // namespace zeno::stage0::semantic

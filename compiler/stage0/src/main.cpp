@@ -1,8 +1,10 @@
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -15,8 +17,14 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
+#include <tuple>
 #include <vector>
 #include <sys/wait.h>
+
+#include "incremental_cache.h"
+#include "structured_mir.h"
+#include "typed_ast.h"
 
 #ifndef ZENO_LLVM_VERSION
 #define ZENO_LLVM_VERSION "unavailable"
@@ -26,8 +34,20 @@
 #define ZENO_NATIVE_CLANG "clang"
 #endif
 
+#ifndef ZENO_NATIVE_CLANGXX
+#define ZENO_NATIVE_CLANGXX "clang++"
+#endif
+
 #ifndef ZENO_NATIVE_AR
 #define ZENO_NATIVE_AR "llvm-ar"
+#endif
+
+#ifndef ZENO_NATIVE_NM
+#define ZENO_NATIVE_NM "llvm-nm"
+#endif
+
+#ifndef ZENO_STAGE0_RUNTIME_SOURCE_DIR
+#define ZENO_STAGE0_RUNTIME_SOURCE_DIR "runtime/stage0"
 #endif
 
 namespace fs = std::filesystem;
@@ -96,6 +116,7 @@ struct Metadata {
   std::string buildArtifact;
   std::string artifactEmit;
   std::string runExitCode;
+  bool objectCacheReuse = false;
   std::vector<std::string> zmetaContains;
   std::vector<std::string> zmetaForbid;
   std::vector<std::string> emitContains;
@@ -104,6 +125,8 @@ struct Metadata {
   std::vector<std::string> objectForbid;
   std::vector<std::string> archiveContains;
   std::vector<std::string> archiveForbid;
+  std::vector<std::string> nmContains;
+  std::vector<std::string> nmForbid;
 };
 
 struct TestCase {
@@ -442,6 +465,7 @@ Metadata readMetadataFromText(const std::string &text, const fs::path &path) {
       if (key == "build-artifact") metadata.buildArtifact = value;
       if (key == "artifact-emit") metadata.artifactEmit = value;
       if (key == "run-exit-code") metadata.runExitCode = value;
+      if (key == "object-cache-reuse") metadata.objectCacheReuse = value == "true";
       if (key == "zmeta-contains") metadata.zmetaContains.push_back(value);
       if (key == "zmeta-forbid") metadata.zmetaForbid.push_back(value);
       if (key == "emit-contains") metadata.emitContains.push_back(value);
@@ -450,6 +474,8 @@ Metadata readMetadataFromText(const std::string &text, const fs::path &path) {
       if (key == "object-forbid") metadata.objectForbid.push_back(value);
       if (key == "archive-contains") metadata.archiveContains.push_back(value);
       if (key == "archive-forbid") metadata.archiveForbid.push_back(value);
+      if (key == "nm-contains") metadata.nmContains.push_back(value);
+      if (key == "nm-forbid") metadata.nmForbid.push_back(value);
     } else if (structuredTomlMetadata) {
       if (auto match = matchRegex(line, sectionPattern)) {
         section = (*match)[1];
@@ -467,6 +493,7 @@ Metadata readMetadataFromText(const std::string &text, const fs::path &path) {
       if (key == "build-artifact") metadata.buildArtifact = value;
       if (key == "artifact-emit") metadata.artifactEmit = value;
       if (key == "run-exit-code") metadata.runExitCode = value;
+      if (key == "object-cache-reuse") metadata.objectCacheReuse = value == "true";
       if (key == "zmeta-contains") metadata.zmetaContains.push_back(value);
       if (key == "zmeta-forbid") metadata.zmetaForbid.push_back(value);
       if (key == "emit-contains") metadata.emitContains.push_back(value);
@@ -475,6 +502,8 @@ Metadata readMetadataFromText(const std::string &text, const fs::path &path) {
       if (key == "object-forbid") metadata.objectForbid.push_back(value);
       if (key == "archive-contains") metadata.archiveContains.push_back(value);
       if (key == "archive-forbid") metadata.archiveForbid.push_back(value);
+      if (key == "nm-contains") metadata.nmContains.push_back(value);
+      if (key == "nm-forbid") metadata.nmForbid.push_back(value);
       if (section == "target" && key == "profile") metadata.profile = value;
       if (section == "target" && key == "triple") metadata.target = value;
     }
@@ -522,6 +551,7 @@ std::vector<Diagnostic> lexicalAndSyntaxDiagnostics(const SourceText &source) {
   int column = 1;
   std::vector<std::pair<char, Span>> stack;
   bool inString = false;
+  bool inChar = false;
   bool inLineComment = false;
   bool inBlockComment = false;
 
@@ -536,6 +566,10 @@ std::vector<Diagnostic> lexicalAndSyntaxDiagnostics(const SourceText &source) {
       ++line;
       column = 1;
       inLineComment = false;
+      continue;
+    }
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      ++column;
       continue;
     }
     if (inLineComment) {
@@ -564,12 +598,22 @@ std::vector<Diagnostic> lexicalAndSyntaxDiagnostics(const SourceText &source) {
       column += 2;
       continue;
     }
-    if (c == '"') {
+    const bool escaped = i > 0 && source.text[i - 1] == '\\';
+    if (!inChar && c == '"' && !escaped) {
       inString = !inString;
       ++column;
       continue;
     }
     if (inString) {
+      ++column;
+      continue;
+    }
+    if (c == '\'' && !escaped) {
+      inChar = !inChar;
+      ++column;
+      continue;
+    }
+    if (inChar) {
       ++column;
       continue;
     }
@@ -644,12 +688,20 @@ std::vector<Diagnostic> lexicalAndSyntaxDiagnostics(const SourceText &source) {
       }
     } else if (static_cast<unsigned char>(c) >= 0x80) {
       add("E0001", "stage0 source accepts only ASCII outside string literals", line, column);
+    } else if (!std::isdigit(static_cast<unsigned char>(c)) &&
+               std::string_view("{}()[];,:.@+-*/%&|^!<>=").find(c) ==
+                   std::string_view::npos) {
+      add("E0001", "illegal character '" + std::string(1, c) + "'", line,
+          column);
     }
     ++column;
   }
 
   if (inString) {
     add("E0002", "unterminated string literal", line, column);
+  }
+  if (inChar) {
+    add("E0002", "unterminated character literal", line, column);
   }
   if (inBlockComment) {
     add("E0002", "unterminated block comment", line, column);
@@ -5001,6 +5053,24 @@ struct SyntaxSpineNode {
   int lineNo = 1;
 };
 
+struct SyntaxParseIssue {
+  std::string code = "E0004";
+  std::string message;
+  int line = 1;
+  int column = 1;
+};
+
+struct SyntaxParseResult {
+  std::vector<SyntaxSpineNode> nodes;
+  zeno::stage0::SourceGraph sources;
+  zeno::stage0::ExpressionGraph expressions;
+  zeno::stage0::StatementGraph statements;
+  zeno::stage0::DeclarationGraph declarations;
+  zeno::stage0::TypeGraph types;
+  zeno::stage0::PatternGraph patterns;
+  std::vector<SyntaxParseIssue> issues;
+};
+
 std::vector<SyntaxToken> lexSyntaxSpine(const SourceText &source) {
   std::vector<SyntaxToken> tokens;
   int line = 1;
@@ -5198,6 +5268,28 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
     }
     return limit;
   };
+  auto genericAngleClose = [&](std::size_t openIndex, std::size_t limit) {
+    if (openIndex >= limit || tokens[openIndex].text != "<" || openIndex == 0) return limit;
+    const std::string &before = tokens[openIndex - 1].text;
+    if (!isIdent(before) && before != ">" && before != "]" && before != ")") return limit;
+    int depth = 0;
+    for (std::size_t i = openIndex; i < limit && i < tokens.size(); ++i) {
+      if (tokens[i].text == "<") {
+        ++depth;
+      } else if (tokens[i].text == ">") {
+        --depth;
+        if (depth != 0) continue;
+        if (i + 1 >= limit) return i;
+        static const std::set<std::string> validAfter{
+            ".", "::", "(", ")", "[", "]", "{", "}", ",", ";", "=", "->", "=>", "as"};
+        return validAfter.count(tokens[i + 1].text) ? i : limit;
+      }
+    }
+    return limit;
+  };
+  auto isGenericAngleOpen = [&](std::size_t index, std::size_t limit) {
+    return genericAngleClose(index, limit) < limit;
+  };
   auto findTopLevel = [&](std::size_t from, std::size_t to, const std::string &needle) {
     int parenDepth = 0;
     int braceDepth = 0;
@@ -5252,10 +5344,12 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
     int parenDepth = 0;
     int braceDepth = 0;
     int bracketDepth = 0;
+    int angleDepth = 0;
     std::optional<std::pair<std::size_t, std::string>> found;
     for (std::size_t i = from; i < to && i < tokens.size(); ++i) {
       const std::string &text = tokens[i].text;
-      if (parenDepth == 0 && braceDepth == 0 && bracketDepth == 0) {
+      const bool genericOpen = text == "<" && isGenericAngleOpen(i, to);
+      if (parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 && angleDepth == 0 && !genericOpen) {
         for (const auto &op : operators) {
           if (!tokenMatchesOperator(from, i, to, op)) continue;
           const std::string left = tokenText(from, i);
@@ -5269,8 +5363,42 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
       else if (text == "}" && braceDepth > 0) --braceDepth;
       else if (text == "[") ++bracketDepth;
       else if (text == "]" && bracketDepth > 0) --bracketDepth;
+      else if (genericOpen) ++angleDepth;
+      else if (text == "<" && angleDepth > 0) ++angleDepth;
+      else if (text == ">" && angleDepth > 0) --angleDepth;
     }
     return found;
+  };
+  auto findFirstOperator = [&](std::size_t from,
+                               std::size_t to,
+                               const std::vector<std::string> &operators)
+      -> std::optional<std::pair<std::size_t, std::string>> {
+    int parenDepth = 0;
+    int braceDepth = 0;
+    int bracketDepth = 0;
+    int angleDepth = 0;
+    for (std::size_t i = from; i < to && i < tokens.size(); ++i) {
+      const std::string &text = tokens[i].text;
+      const bool genericOpen = text == "<" && isGenericAngleOpen(i, to);
+      if (parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 && angleDepth == 0 && !genericOpen) {
+        for (const auto &op : operators) {
+          if (!tokenMatchesOperator(from, i, to, op)) continue;
+          const std::string left = tokenText(from, i);
+          const std::string right = tokenText(operatorEnd(i, op), to);
+          if (!left.empty() && !right.empty()) return std::make_pair(i, op);
+        }
+      }
+      if (text == "(") ++parenDepth;
+      else if (text == ")" && parenDepth > 0) --parenDepth;
+      else if (text == "{") ++braceDepth;
+      else if (text == "}" && braceDepth > 0) --braceDepth;
+      else if (text == "[") ++bracketDepth;
+      else if (text == "]" && bracketDepth > 0) --bracketDepth;
+      else if (genericOpen) ++angleDepth;
+      else if (text == "<" && angleDepth > 0) ++angleDepth;
+      else if (text == ">" && angleDepth > 0) --angleDepth;
+    }
+    return std::nullopt;
   };
   auto fullyParenthesized = [&](std::size_t from, std::size_t to) {
     if (from >= to || tokens[from].text != "(") return false;
@@ -5297,22 +5425,16 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
     if (first == "(" && from + 1 < to && tokens[from + 1].text == ")" && from + 2 == to) return "unit";
     if (first == "{" && to > from && tokens[to - 1].text == "}") return "block";
     if (first == "async") return "async-block";
-    if (first == "await") return "await:" + self(self, from + 1, to);
     if (first == "trust") return "trust-block";
     if (first == "return") return "return-expr:" + self(self, from + 1, to);
     if (first == "if") return requiredControlExpr(from, to, "if-expr");
     if (first == "while") return requiredControlExpr(from, to, "while-expr");
     if (first == "for") return requiredControlExpr(from, to, "for-expr");
-    if (first == "!") return "prefix:!";
-    if (first == "-") return "prefix:-";
     if (isClosure(from, to)) {
       if (first == "move") return "closure:move";
       const std::size_t close = findMatching(from, to, "(", ")");
       return close + 1 < to && tokens[close + 1].text == "->" ? "closure:block" : "closure";
     }
-    if (first == "move") return "move:" + self(self, from + 1, to);
-    if (first == "mut") return "mut:" + self(self, from + 1, to);
-    if (first == "try") return "try:" + self(self, from + 1, to);
     if (first == "match") {
       if (from + 1 < to && (tokens[from + 1].text == "move" || tokens[from + 1].text == "mut")) {
         return "match:" + tokens[from + 1].text;
@@ -5328,8 +5450,6 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
       if (isIntegerLiteralText(text)) return "int-literal:" + text;
       if (isIdent(text)) return "name:" + text;
     }
-    const std::size_t asToken = findTopLevel(from, to, "as");
-    if (asToken < to) return "cast:" + tokenText(asToken + 1, to);
     if (fullyParenthesized(from, to)) {
       const std::size_t close = findMatching(from, to, "(", ")");
       const bool tuple = findTopLevel(from + 1, close, ",") < close;
@@ -5356,12 +5476,26 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
       }
       if (close + 1 == to && startsUpper(tokens[from].text) && !head.empty()) return "struct-literal:" + head;
     }
-    if (auto found = findLastOperator(from, to, {"..=", ".."})) return found->second == "..=" ? "range:closed" : "range:half-open";
-    for (const auto &op : {std::vector<std::string>{"||", "&&", "|", "^", "&"},
+    if (auto found = findFirstOperator(from,
+                                       to,
+                                       {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="})) {
+      return "assignment:" + found->second;
+    }
+    for (const auto &op : {std::vector<std::string>{"..=", ".."},
+                           std::vector<std::string>{"||"},
+                           std::vector<std::string>{"&&"},
+                           std::vector<std::string>{"|"},
+                           std::vector<std::string>{"^"},
+                           std::vector<std::string>{"&"},
                            std::vector<std::string>{"==", "!="},
                            std::vector<std::string>{">=", "<=", ">", "<"},
-                           std::vector<std::string>{"<<", ">>", "+", "-", "*", "/", "%"}}) {
+                           std::vector<std::string>{"<<", ">>"},
+                           std::vector<std::string>{"+", "-"},
+                           std::vector<std::string>{"*", "/", "%"}}) {
       if (auto found = findLastOperator(from, to, op)) {
+        if (found->second == "..=" || found->second == "..") {
+          return found->second == "..=" ? "range:closed" : "range:half-open";
+        }
         if (found->second == "==" || found->second == "!=" || found->second == ">=" ||
             found->second == "<=" || found->second == ">" || found->second == "<") {
           return "compare:" + found->second;
@@ -5369,6 +5503,16 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
         return "binary:" + found->second;
       }
     }
+    const std::size_t asToken = findLastTopLevel(from, to, "as");
+    if (asToken < to && asToken > from && asToken + 1 < to) {
+      return "cast:" + tokenText(asToken + 1, to);
+    }
+    if (first == "await") return "await:" + self(self, from + 1, to);
+    if (first == "!") return "prefix:!";
+    if (first == "-") return "prefix:-";
+    if (first == "move") return "move:" + self(self, from + 1, to);
+    if (first == "mut") return "mut:" + self(self, from + 1, to);
+    if (first == "try") return "try:" + self(self, from + 1, to);
     const std::size_t topBrace = findTopLevel(from, to, "{");
     if (topBrace < to) {
       const std::size_t dot = findTopLevel(from, topBrace, ".");
@@ -5382,32 +5526,27 @@ std::string syntaxExpressionFact(const std::vector<SyntaxToken> &tokens,
     }
     const std::size_t topParen = findTopLevel(from, to, "(");
     const std::size_t callParen = findLastTopLevel(from, to, "(");
-    if (callParen < to) {
+    if (callParen < to && findMatching(callParen, to, "(", ")") + 1 == to) {
       const std::size_t dot = findLastTopLevel(from, callParen, ".");
       const bool simpleTypeStaticCall = callParen == topParen && dot < callParen && startsUpper(tokens[from].text);
       if (dot < callParen && !simpleTypeStaticCall) return "method-call:" + tokenText(dot + 1, callParen);
-    }
-    if (topParen < to) {
-      const std::size_t dot = findTopLevel(from, topParen, ".");
-      if (dot < topParen && startsUpper(tokens[from].text)) {
-        return "type-static-call:" + tokenText(from, dot) + "." + tokenText(dot + 1, topParen);
+      if (dot < callParen && simpleTypeStaticCall) {
+        return "type-static-call:" + tokenText(from, dot) + "." + tokenText(dot + 1, callParen);
       }
+      const std::string callee = tokenText(from, callParen);
+      return isIdent(callee) ? "call:" + callee : "call-expr";
     }
     if (to >= from + 3) {
-      const std::size_t dot = findTopLevel(from, to, ".");
-      if (dot < to && startsUpper(tokens[from].text) && startsUpper(tokenText(dot + 1, to))) {
+      const std::size_t dot = findLastTopLevel(from, to, ".");
+      if (dot < to && dot + 2 == to && startsUpper(tokens[from].text) && startsUpper(tokenText(dot + 1, to))) {
         return "variant-value:" + tokenText(from, dot) + "." + tokenText(dot + 1, to);
       }
     }
-    const std::size_t bracket = findTopLevel(from, to, "[");
-    if (bracket < to) return "index:" + tokenText(from, bracket);
-    if (topParen < to) {
-      const std::size_t dot = findTopLevel(from, topParen, ".");
-      if (dot < topParen) return "method-call:" + tokenText(dot + 1, topParen);
-      const std::string callee = tokenText(from, topParen);
-      if (isIdent(callee)) return "call:" + callee;
+    const std::size_t bracket = findLastTopLevel(from, to, "[");
+    if (bracket < to && findMatching(bracket, to, "[", "]") + 1 == to) {
+      return "index:" + tokenText(from, bracket);
     }
-    const std::size_t dot = findTopLevel(from, to, ".");
+    const std::size_t dot = findLastTopLevel(from, to, ".");
     if (dot < to) return "field:" + tokenText(from, to);
     const std::string text = tokenText(from, to);
     if (isIdent(text)) return "name:" + text;
@@ -5581,22 +5720,105 @@ std::vector<std::string> patternBindingNames(const std::string &patternText) {
 
 class SyntaxSpineParser {
 public:
-  explicit SyntaxSpineParser(std::vector<SyntaxToken> tokens, std::string moduleName)
-      : tokens_(std::move(tokens)), moduleName_(std::move(moduleName)) {}
+  explicit SyntaxSpineParser(std::vector<SyntaxToken> tokens,
+                             std::string moduleName,
+                             std::string sourcePath = "")
+      : tokens_(std::move(tokens)),
+        moduleName_(std::move(moduleName)),
+        sourcePath_(std::move(sourcePath)) {}
 
   std::vector<SyntaxSpineNode> parseFile() {
+    ensureTypedModuleDeclaration();
+    const std::size_t end = tokens_.empty() ? 0 : tokens_.size() - 1;
+    typedFileSourceId_ = appendTypedSource(
+        zeno::stage0::SourceKind::File,
+        moduleName_.empty() ? "root" : moduleName_, 0, end, "file",
+        moduleName_.empty() ? "root" : moduleName_);
     nodes_.push_back(SyntaxSpineNode{"file", moduleName_, moduleName_, "kind=file", 1});
     while (!eof()) parseItem("");
+    for (const auto &node : expressionGraph_.nodes) {
+      if (node.kind != zeno::stage0::ExpressionKind::Unknown) continue;
+      reportIssue("expression syntax was not fully parsed: " + node.fact,
+                  node.origin.line,
+                  node.origin.column);
+    }
     return nodes_;
+  }
+
+  const zeno::stage0::ExpressionGraph &expressionGraph() const {
+    return expressionGraph_;
+  }
+
+  const zeno::stage0::SourceGraph &sourceGraph() const {
+    return sourceGraph_;
+  }
+
+  const zeno::stage0::StatementGraph &statementGraph() const {
+    return statementGraph_;
+  }
+
+  const zeno::stage0::DeclarationGraph &declarationGraph() const {
+    return declarationGraph_;
+  }
+
+  const zeno::stage0::TypeGraph &typeGraph() const {
+    return typeGraph_;
+  }
+
+  const zeno::stage0::PatternGraph &patternGraph() const {
+    return patternGraph_;
+  }
+
+  const std::vector<SyntaxParseIssue> &issues() const {
+    return issues_;
   }
 
 private:
   std::vector<SyntaxToken> tokens_;
   std::string moduleName_;
+  std::string sourcePath_;
   std::vector<SyntaxSpineNode> nodes_;
+  zeno::stage0::SourceGraph sourceGraph_;
+  zeno::stage0::ExpressionGraph expressionGraph_;
+  zeno::stage0::StatementGraph statementGraph_;
+  zeno::stage0::DeclarationGraph declarationGraph_;
+  zeno::stage0::TypeGraph typeGraph_;
+  zeno::stage0::PatternGraph patternGraph_;
+  std::vector<SyntaxParseIssue> issues_;
+  std::set<std::string> typedExpressionNodeIds_;
+  std::set<std::string> typedExpressionTopologyIds_;
+  std::set<std::string> typedExpressionBodyNodeIds_;
+  std::set<std::string> typedStatementNodeIds_;
+  std::set<std::string> typedStatementBodyNodeIds_;
+  std::map<std::string, std::size_t> typedStatementBodyIndexes_;
+  std::map<std::string, std::size_t> typedDeclarationByIdentity_;
+  std::map<std::string, std::vector<std::size_t>>
+      typedDeclarationsByLogicalName_;
+  std::map<std::string, std::size_t> typedDeclarationChildIndexes_;
+  std::map<std::string, std::size_t> typedDeclarationTypeRoleIndexes_;
+  std::map<std::string, std::deque<zeno::stage0::PatternId>>
+      typedAvailableStatementPatterns_;
+  std::map<std::string, std::deque<std::size_t>>
+      typedWaitingPatternStatements_;
+  std::map<std::string, std::deque<zeno::stage0::TypeId>>
+      typedAvailableStatementTypes_;
+  std::map<std::string, std::deque<std::size_t>>
+      typedWaitingTypeStatements_;
+  std::size_t typedDeclarationCounter_ = 0;
+  std::size_t typedDeclarationEventCounter_ = 0;
+  std::size_t typedTypeCounter_ = 0;
+  std::size_t typedPatternCounter_ = 0;
+  std::size_t typedSourceCounter_ = 0;
+  std::map<std::string, std::size_t> typedSourceChildIndexes_;
+  std::map<std::string, std::string> typedSourceOwners_;
+  std::optional<zeno::stage0::SourceId> typedFileSourceId_;
   std::vector<std::string> pendingAttributes_;
   std::string pendingLayout_;
   std::string activeFunctionBodyId_;
+  std::string activeStatementBodyId_;
+  zeno::stage0::StatementBodyKind activeStatementBodyKind_ =
+      zeno::stage0::StatementBodyKind::Unknown;
+  std::string activeStatementBodyRole_;
   std::size_t current_ = 0;
 
   struct TopLevelOperator {
@@ -5637,15 +5859,18 @@ private:
     std::size_t end = detail.size();
     static const std::vector<std::string> keys{
         "kind", "owner", "visibility", "async", "trusted", "abi", "attrs", "layout",
-        "signature", "generic", "params", "return", "parents", "marker", "payload",
+        "signature", "generic", "params", "return", "parents", "marker", "payload", "interface",
         "attr", "role", "component", "index", "text", "parent", "blockId", "parentBlockId",
         "functionBodyId", "parentFunctionBodyId", "closureId", "parentClosureId",
         "asyncBodyId", "parentAsyncBodyId", "trustBodyId", "parentTrustBodyId", "stmtId",
-        "exprId", "parentExprId", "childExprId", "exprKind", "fact", "constraint", "mode",
+        "statementBodyKind", "statementBodyRole", "thenBodyId", "elseBodyId", "loopBodyId",
+        "matchBodyId", "armBodyId", "blockBodyId", "guardExprId",
+        "patternReferenceRole", "typeReferenceRole",
+        "exprId", "parentExprId", "childNodeId", "childKind", "bodyNodeId", "exprKind", "fact", "constraint", "mode",
         "name", "pattern", "subject", "literalKind", "codepoint", "type", "value", "expr",
         "target", "op", "scrutinee", "condition", "path", "item", "iterable", "iterableExpr",
         "iterableMode", "field", "endLine", "variant", "segment", "side", "baseExpr", "base",
-        "receiverExpr", "receiver", "callee", "targetType", "left", "right", "operand",
+        "receiverExpr", "receiver", "callee", "calleeExpr", "targetType", "left", "right", "operand",
         "method", "guard", "guardOp", "guardLeft", "guardRight", "capture", "form", "body",
         "returnType", "capability", "futureCandidate", "constructor", "control", "sourceExpr"};
     for (const auto &candidate : keys) {
@@ -5695,12 +5920,978 @@ private:
     return detail;
   }
 
+  zeno::stage0::AstOrigin typedOrigin(int lineNo) const {
+    return {sourcePath_, moduleName_, moduleName_.empty() ? "root" : moduleName_,
+            lineNo, 1};
+  }
+
+  zeno::stage0::SourceId appendTypedSource(
+      zeno::stage0::SourceKind kind,
+      const std::string &owner,
+      std::size_t begin,
+      std::size_t end,
+      std::string role = {},
+      std::string name = {},
+      std::size_t index = 0,
+      std::optional<zeno::stage0::SourceId> parent = std::nullopt,
+      zeno::stage0::SourceAccessMode accessMode =
+          zeno::stage0::SourceAccessMode::Read,
+      zeno::stage0::SourceValueKind valueKind =
+          zeno::stage0::SourceValueKind::None,
+      std::optional<zeno::stage0::ExpressionId> expression = std::nullopt,
+      std::optional<zeno::stage0::StatementId> statement = std::nullopt,
+      std::optional<zeno::stage0::StatementBodyId> body = std::nullopt,
+      std::optional<zeno::stage0::DeclarationId> declaration = std::nullopt,
+      std::optional<zeno::stage0::TypeId> type = std::nullopt,
+      std::optional<zeno::stage0::PatternId> pattern = std::nullopt) {
+    const int line = begin < tokens_.size() ? tokens_[begin].line : 1;
+    const int column = begin < tokens_.size() ? tokens_[begin].column : 1;
+    const zeno::stage0::SourceId id{
+        "src" + std::to_string(typedSourceCounter_++)};
+    zeno::stage0::appendSourceGraph(
+        sourceGraph_,
+        zeno::stage0::SourceNode{
+            {sourcePath_, moduleName_, owner, line, column},
+            id,
+            kind,
+            index,
+            std::move(role),
+            std::move(name),
+            join(begin, end),
+            accessMode,
+            valueKind,
+            std::move(expression),
+            std::move(statement),
+            std::move(body),
+            std::move(declaration),
+            std::move(type),
+            std::move(pattern)});
+    typedSourceOwners_[id.value] = owner;
+    if (parent && typedSourceOwners_[parent->value] == owner) {
+      const std::string edgeRole(
+          zeno::stage0::legacySourceKind(kind));
+      const std::string edgeKey = parent->value + "|" + edgeRole;
+      zeno::stage0::appendSourceGraph(
+          sourceGraph_,
+          zeno::stage0::SourceEdge{
+              {sourcePath_, moduleName_, owner, line, column},
+              *parent,
+              id,
+              edgeRole,
+              typedSourceChildIndexes_[edgeKey]++});
+    }
+    return id;
+  }
+
+  void ensureTypedModuleDeclaration() {
+    const std::string module = moduleName_.empty() ? "root" : moduleName_;
+    if (typedDeclarationIndex(module)) return;
+    const std::size_t index = declarationGraph_.nodes.size();
+    zeno::stage0::appendDeclarationGraph(
+        declarationGraph_,
+        zeno::stage0::DeclarationNode{
+            typedOrigin(1),
+            {"d" + std::to_string(typedDeclarationCounter_++)},
+            zeno::stage0::DeclarationKind::Module,
+            module,
+            {},
+            {}});
+    typedDeclarationByIdentity_["module|" + module] = index;
+    typedDeclarationsByLogicalName_[module].push_back(index);
+  }
+
+  std::optional<std::size_t>
+  typedDeclarationIndex(const std::string &name) const {
+    const auto found = typedDeclarationsByLogicalName_.find(name);
+    if (found == typedDeclarationsByLogicalName_.end() ||
+        found->second.empty()) {
+      return std::nullopt;
+    }
+    return found->second.back();
+  }
+
+  std::size_t ensureTypedDeclaration(const std::string &identity,
+                                     const std::string &logicalName,
+                                     const std::string &sourceName,
+                                     zeno::stage0::DeclarationKind kind,
+                                     const std::string &parentName,
+                                     const std::string &role,
+                                     int lineNo) {
+    const auto identityEntry = typedDeclarationByIdentity_.find(identity);
+    if (identityEntry != typedDeclarationByIdentity_.end()) {
+      const auto existing = identityEntry->second;
+      auto &node = declarationGraph_.nodes[existing];
+      if (node.kind == zeno::stage0::DeclarationKind::Unknown) node.kind = kind;
+      return existing;
+    }
+
+    const std::string module = moduleName_.empty() ? "root" : moduleName_;
+    auto parent = typedDeclarationIndex(parentName.empty() ? module : parentName);
+    if (!parent) parent = typedDeclarationIndex(module);
+    const std::size_t nodeIndex = declarationGraph_.nodes.size();
+    const zeno::stage0::DeclarationId id{
+        "d" + std::to_string(typedDeclarationCounter_++)};
+    zeno::stage0::appendDeclarationGraph(
+        declarationGraph_,
+        zeno::stage0::DeclarationNode{
+            typedOrigin(lineNo), id, kind, sourceName, {}, {}});
+    typedDeclarationByIdentity_[identity] = nodeIndex;
+    typedDeclarationsByLogicalName_[logicalName].push_back(nodeIndex);
+
+    if (parent) {
+      const auto &parentId = declarationGraph_.nodes[*parent].id;
+      zeno::stage0::appendDeclarationGraph(
+          declarationGraph_,
+          zeno::stage0::DeclarationEdge{
+              typedOrigin(lineNo), parentId, id, role,
+              typedDeclarationChildIndexes_[parentId.value]++});
+    }
+    return nodeIndex;
+  }
+
+  void appendTypedDeclarationTypeRelation(
+      std::size_t declarationIndex,
+      zeno::stage0::TypeId type,
+      const std::string &role,
+      int lineNo) {
+    if (role.empty()) return;
+    const auto &declaration = declarationGraph_.nodes[declarationIndex];
+    const std::string indexKey = declaration.id.value + "|" + role;
+    zeno::stage0::appendDeclarationGraph(
+        declarationGraph_,
+        zeno::stage0::DeclarationTypeEdge{
+            typedOrigin(lineNo), declaration.id, std::move(type), role,
+            typedDeclarationTypeRoleIndexes_[indexKey]++});
+  }
+
+  std::size_t ensureTypedVariantParent(const std::string &logicalName,
+                                       const std::string &sourceName,
+                                       const std::string &parentName,
+                                       int lineNo) {
+    if (const auto existing = typedDeclarationIndex(logicalName)) {
+      if (declarationGraph_.nodes[*existing].kind ==
+          zeno::stage0::DeclarationKind::EnumVariant) {
+        return *existing;
+      }
+    }
+    return ensureTypedDeclaration(
+        "variant-parent|" + parentName + "|" + logicalName + "|" +
+            std::to_string(lineNo),
+        logicalName, sourceName, zeno::stage0::DeclarationKind::EnumVariant,
+        parentName, "variant", lineNo);
+  }
+
+  void appendTypedDeclaration(const std::string &syntaxKind,
+                              const std::string &owner,
+                              const std::string &name,
+                              const std::string &detail,
+                              int lineNo) {
+    ensureTypedModuleDeclaration();
+    if (syntaxKind == "module") {
+      if (!name.empty() && !typedDeclarationIndex(name)) {
+        typedDeclarationsByLogicalName_[name].push_back(0);
+      }
+      return;
+    }
+
+    std::string declarationKind;
+    std::string lookupName = name;
+    std::string sourceName = name;
+    std::string parentName = owner;
+    std::string edgeRole = "member";
+    if (syntaxKind == "import") {
+      declarationKind = "import";
+    } else if (syntaxKind == "item") {
+      declarationKind = localDetailValue(detail, "kind").value_or("");
+      const auto parent = typedDeclarationIndex(owner);
+      if (declarationKind == "fn" && parent) {
+        const auto parentKind = declarationGraph_.nodes[*parent].kind;
+        if (parentKind == zeno::stage0::DeclarationKind::Interface) {
+          declarationKind = "interface-method";
+        } else if (parentKind == zeno::stage0::DeclarationKind::Impl) {
+          declarationKind = "impl-method";
+        }
+      } else if ((declarationKind == "const" || declarationKind == "static") &&
+                 parent && declarationGraph_.nodes[*parent].kind ==
+                               zeno::stage0::DeclarationKind::Impl) {
+        declarationKind = "impl-const";
+      } else if (declarationKind == "destroy") {
+        lookupName = owner + ".destroy";
+        sourceName = "destroy";
+      }
+    } else if (syntaxKind == "field") {
+      const auto parent = typedDeclarationIndex(owner);
+      declarationKind =
+          parent && declarationGraph_.nodes[*parent].kind ==
+                        zeno::stage0::DeclarationKind::Interface
+              ? "interface-field"
+              : "struct-field";
+      sourceName = localDetailValue(detail, "field").value_or(name);
+    } else if (syntaxKind == "variant") {
+      declarationKind = "enum-variant";
+      sourceName = localDetailValue(detail, "variant").value_or(name);
+      edgeRole = "variant";
+    } else if (syntaxKind == "variant-payload") {
+      declarationKind = "enum-variant-payload";
+      const std::string variant =
+          localDetailValue(detail, "variant").value_or("");
+      parentName = owner + "." + variant;
+      ensureTypedVariantParent(parentName, variant, owner, lineNo);
+      sourceName = localDetailValue(detail, "index").value_or(name);
+      edgeRole = "payload";
+    } else if (syntaxKind == "variant-field") {
+      declarationKind = "enum-variant-field";
+      const std::string variant =
+          localDetailValue(detail, "variant").value_or("");
+      parentName = owner + "." + variant;
+      ensureTypedVariantParent(parentName, variant, owner, lineNo);
+      sourceName = localDetailValue(detail, "field").value_or(name);
+      edgeRole = "field";
+    } else if (syntaxKind == "param") {
+      const std::string paramKind =
+          localDetailValue(detail, "kind").value_or("value");
+      declarationKind = paramKind == "receiver" ? "receiver-parameter"
+                                                 : "value-parameter";
+      sourceName = localDetailValue(detail, "name").value_or("");
+      lookupName = owner + "." + sourceName;
+      edgeRole = "parameter";
+    } else if (syntaxKind == "generic-param") {
+      const std::string paramKind =
+          localDetailValue(detail, "kind").value_or("type");
+      declarationKind = paramKind == "const" ? "const-generic-parameter"
+                                               : "type-generic-parameter";
+      sourceName = localDetailValue(detail, "name").value_or("");
+      lookupName = owner + "." + sourceName;
+      edgeRole = "generic-parameter";
+    } else {
+      return;
+    }
+    const auto kind =
+        zeno::stage0::classifyDeclarationKind(declarationKind);
+    if (kind == zeno::stage0::DeclarationKind::Unknown) return;
+    if (lookupName.empty()) return;
+    if (kind == zeno::stage0::DeclarationKind::EnumVariant) {
+      if (const auto existing = typedDeclarationIndex(lookupName)) {
+        if (declarationGraph_.nodes[*existing].kind == kind &&
+            declarationGraph_.nodes[*existing].origin.line == lineNo) {
+          return;
+        }
+      }
+    }
+    const std::string identity =
+        owner + "|" + std::to_string(static_cast<int>(kind)) + "|" +
+        lookupName + "|" + std::to_string(lineNo) + "|" +
+        std::to_string(typedDeclarationEventCounter_++);
+    const std::size_t declarationIndex = ensureTypedDeclaration(
+        identity, lookupName, sourceName, kind, parentName, edgeRole, lineNo);
+    const bool functionLike =
+        kind == zeno::stage0::DeclarationKind::Function ||
+        kind == zeno::stage0::DeclarationKind::Extern ||
+        kind == zeno::stage0::DeclarationKind::InterfaceMethod ||
+        kind == zeno::stage0::DeclarationKind::ImplMethod;
+    if (functionLike &&
+        localDetailValue(detail, "return").value_or("").empty() &&
+        !declarationGraph_.nodes[declarationIndex].declaredType.has_value()) {
+      declarationGraph_.nodes[declarationIndex].declaredType =
+          appendTypedTypeText("Unit", lineNo);
+      appendTypedDeclarationTypeRelation(
+          declarationIndex,
+          *declarationGraph_.nodes[declarationIndex].declaredType, "return",
+          lineNo);
+    }
+  }
+
+  zeno::stage0::TypeId appendTypedTypeText(const std::string &rawText,
+                                            int lineNo) {
+    const std::string text = trim(rawText);
+    const zeno::stage0::TypeId id{
+        "t" + std::to_string(typedTypeCounter_++)};
+    zeno::stage0::TypeNode node;
+    node.origin = typedOrigin(lineNo);
+    node.id = id;
+
+    if (text == "Self") {
+      node.kind = zeno::stage0::TypeKind::Self;
+    } else if (text == "Unit" || text == "()") {
+      node.kind = zeno::stage0::TypeKind::Unit;
+    } else if (startsWith(text, "mut ")) {
+      node.kind = zeno::stage0::TypeKind::Reference;
+      node.mutableReference = true;
+    } else if (text.size() >= 2 && text.front() == '(' && text.back() == ')') {
+      node.kind = zeno::stage0::TypeKind::Tuple;
+    } else if (text.size() >= 2 && text.front() == '[' && text.back() == ']') {
+      node.kind = zeno::stage0::TypeKind::Array;
+      const std::string content = trim(text.substr(1, text.size() - 2));
+      const std::size_t separator = findTopLevelChar(content, ';');
+      std::size_t length = 0;
+      if (separator != std::string::npos) {
+        try {
+          length = static_cast<std::size_t>(
+              std::stoull(trim(content.substr(separator + 1))));
+        } catch (...) {
+          length = 0;
+        }
+      }
+      node.arrayLength = length;
+    } else {
+      node.kind = zeno::stage0::TypeKind::Path;
+      const std::size_t genericOpen = findTopLevelChar(text, '<');
+      node.name = trim(text.substr(0, genericOpen));
+      if (node.name.empty()) node.name = text;
+    }
+    zeno::stage0::appendTypeGraph(typeGraph_, std::move(node));
+
+    const auto appendChild = [&](const std::string &childText,
+                                 const std::string &role,
+                                 std::size_t index) {
+      const auto child = appendTypedTypeText(childText, lineNo);
+      zeno::stage0::appendTypeGraph(
+          typeGraph_,
+          zeno::stage0::TypeEdge{typedOrigin(lineNo), id, child, role, index});
+    };
+
+    if (startsWith(text, "mut ")) {
+      appendChild(trim(text.substr(4)), "referent", 0);
+    } else if (text.size() >= 2 && text.front() == '(' && text.back() == ')' &&
+               text != "()") {
+      const auto elements = splitArguments(text.substr(1, text.size() - 2));
+      for (std::size_t i = 0; i < elements.size(); ++i) {
+        if (!trim(elements[i]).empty()) appendChild(elements[i], "element", i);
+      }
+    } else if (text.size() >= 2 && text.front() == '[' && text.back() == ']') {
+      const std::string content = trim(text.substr(1, text.size() - 2));
+      const std::size_t separator = findTopLevelChar(content, ';');
+      const std::string element = trim(content.substr(0, separator));
+      if (!element.empty()) appendChild(element, "element", 0);
+    } else {
+      const std::size_t genericOpen = findTopLevelChar(text, '<');
+      if (genericOpen != std::string::npos && text.back() == '>') {
+        const auto arguments = splitArguments(
+            text.substr(genericOpen + 1, text.size() - genericOpen - 2));
+        std::size_t typeIndex = 0;
+        for (const auto &argument : arguments) {
+          const std::string candidate = trim(argument);
+          if (candidate.empty() ||
+              std::regex_match(
+                  candidate,
+                  std::regex(R"([0-9]+|true|false|'.*'|".*")"))) {
+            continue;
+          }
+          appendChild(candidate, "argument", typeIndex++);
+        }
+      }
+    }
+    return id;
+  }
+
+  static std::string typedStatementReferenceKey(const std::string &owner,
+                                                const std::string &role,
+                                                int lineNo) {
+    return owner + "|" + role + "|" + std::to_string(lineNo);
+  }
+
+  static std::vector<std::string>
+  typedStatementReferenceRoleAliases(const std::string &role) {
+    static const std::array<std::string_view, 5> prefixes{
+        "block-body-", "closure-body-", "async-body-", "trust-body-",
+        "function-body-"};
+    std::vector<std::string> aliases{role};
+    for (const std::string_view prefix : prefixes) {
+      if (startsWith(role, prefix)) {
+        aliases.push_back(role.substr(prefix.size()));
+      } else {
+        aliases.push_back(std::string(prefix) + role);
+      }
+    }
+    return aliases;
+  }
+
+  void offerTypedStatementType(const std::string &owner,
+                               const std::string &role,
+                               int lineNo,
+                               zeno::stage0::TypeId type) {
+    for (const auto &candidate : typedStatementReferenceRoleAliases(role)) {
+      const std::string key =
+          typedStatementReferenceKey(owner, candidate, lineNo);
+      auto &waiting = typedWaitingTypeStatements_[key];
+      if (!waiting.empty()) {
+        statementGraph_.nodes[waiting.front()].typeId = type;
+        waiting.pop_front();
+        return;
+      }
+    }
+    const std::string key = typedStatementReferenceKey(owner, role, lineNo);
+    typedAvailableStatementTypes_[key].push_back(std::move(type));
+  }
+
+  void requestTypedStatementType(const std::string &owner,
+                                 const std::string &role,
+                                 int lineNo,
+                                 std::size_t statementIndex) {
+    for (const auto &candidate : typedStatementReferenceRoleAliases(role)) {
+      const std::string key =
+          typedStatementReferenceKey(owner, candidate, lineNo);
+      auto &available = typedAvailableStatementTypes_[key];
+      if (!available.empty()) {
+        statementGraph_.nodes[statementIndex].typeId = available.front();
+        available.pop_front();
+        return;
+      }
+    }
+    const std::string key = typedStatementReferenceKey(owner, role, lineNo);
+    typedWaitingTypeStatements_[key].push_back(statementIndex);
+  }
+
+  void appendTypedType(const std::string &syntaxKind,
+                       const std::string &owner,
+                       const std::string &detail,
+                       int lineNo) {
+    if (syntaxKind == "generic-param" &&
+        localDetailValue(detail, "kind").value_or("") == "type") {
+      const std::string name = localDetailValue(detail, "name").value_or("");
+      const zeno::stage0::TypeId id{
+          "t" + std::to_string(typedTypeCounter_++)};
+      zeno::stage0::appendTypeGraph(
+          typeGraph_,
+          zeno::stage0::TypeNode{
+              typedOrigin(lineNo),
+              id,
+              zeno::stage0::TypeKind::Generic,
+              name,
+              {},
+              false});
+      if (const auto declaration = typedDeclarationIndex(owner + "." + name)) {
+        declarationGraph_.nodes[*declaration].declaredType = id;
+        appendTypedDeclarationTypeRelation(*declaration, id,
+                                           "generic-parameter", lineNo);
+      }
+      return;
+    }
+    if (syntaxKind == "param") {
+      const std::string name = localDetailValue(detail, "name").value_or("");
+      const std::string text = localDetailValue(detail, "type").value_or("");
+      if (name.empty() || text.empty() || text == "inferred" ||
+          localDetailValue(detail, "kind").value_or("") != "receiver") {
+        return;
+      }
+      const auto root = appendTypedTypeText(text, lineNo);
+      if (const auto declaration = typedDeclarationIndex(owner + "." + name)) {
+        declarationGraph_.nodes[*declaration].declaredType = root;
+        appendTypedDeclarationTypeRelation(*declaration, root, "param", lineNo);
+      }
+      return;
+    }
+    if (syntaxKind != "type") return;
+    const std::string text = localDetailValue(detail, "text").value_or("");
+    if (text.empty()) return;
+    const auto root = appendTypedTypeText(text, lineNo);
+    const std::string role = localDetailValue(detail, "role").value_or("");
+    static const std::set<std::string> statementTypeRoles{
+        "local", "block-body-local", "closure-body-local",
+        "async-body-local", "trust-body-local"};
+    if (statementTypeRoles.contains(role)) {
+      offerTypedStatementType(owner, role, lineNo, root);
+      return;
+    }
+    if (role == "generic-bound") {
+      const auto declaration = typedDeclarationIndex(owner);
+      if (declaration == std::nullopt) return;
+      auto &node = declarationGraph_.nodes[*declaration];
+      if (node.declaredType.has_value()) {
+        zeno::stage0::appendTypeGraph(
+            typeGraph_,
+            zeno::stage0::TypeEdge{
+                typedOrigin(lineNo), *node.declaredType, root, "bound", 0});
+      } else {
+        node.declaredType = root;
+      }
+      appendTypedDeclarationTypeRelation(*declaration, root, role, lineNo);
+      return;
+    }
+    static const std::set<std::string> declarationTypeRoles{
+        "decl", "alias-target", "return", "impl-interface", "impl-target",
+        "impl-for", "interface-parent", "field", "variant-payload",
+        "variant-field", "param", "generic-const"};
+    const auto declaration = typedDeclarationIndex(owner);
+    if (!declaration) return;
+    auto &node = declarationGraph_.nodes[*declaration];
+    if (!declarationTypeRoles.contains(role)) return;
+    appendTypedDeclarationTypeRelation(*declaration, root, role, lineNo);
+    if (role == "impl-for") {
+      node.declaredType = root;
+      return;
+    }
+    if (role == "impl-interface" || role == "interface-parent") return;
+    if (!node.declaredType.has_value()) node.declaredType = root;
+  }
+
+  zeno::stage0::PatternId appendTypedPatternText(const std::string &rawText,
+                                                  int lineNo) {
+    const std::string text = stripPatternAccessMode(trim(rawText));
+    const zeno::stage0::PatternId id{
+        "p" + std::to_string(typedPatternCounter_++)};
+    zeno::stage0::PatternNode node;
+    node.origin = typedOrigin(lineNo);
+    node.id = id;
+    const std::string kind = syntaxPatternKind(text);
+    if (kind == "discard") {
+      node.kind = zeno::stage0::PatternKind::Wildcard;
+    } else if (kind == "literal") {
+      node.kind = zeno::stage0::PatternKind::Literal;
+      node.literal = text;
+    } else if (kind == "tuple") {
+      node.kind = zeno::stage0::PatternKind::Tuple;
+    } else if (kind == "struct") {
+      node.kind = zeno::stage0::PatternKind::Struct;
+      node.name = trim(text.substr(0, text.find('{')));
+    } else if (kind == "enum" || kind == "path") {
+      node.kind = zeno::stage0::PatternKind::Variant;
+      const std::size_t open = text.find('(');
+      node.name = trim(text.substr(0, open));
+    } else if (kind == "range-closed" || kind == "range-half-open") {
+      node.kind = zeno::stage0::PatternKind::Range;
+      const std::string op = kind == "range-closed" ? "..=" : "..";
+      const std::size_t split = text.find(op);
+      node.literal = trim(text.substr(0, split));
+      node.rangeEnd = trim(text.substr(split + op.size()));
+      if (node.literal.empty()) node.literal = "_";
+      if (node.rangeEnd.empty()) node.rangeEnd = "_";
+      node.inclusiveRange = kind == "range-closed";
+    } else if (kind == "or") {
+      node.kind = zeno::stage0::PatternKind::Or;
+    } else {
+      node.kind = zeno::stage0::PatternKind::Binding;
+      node.name = text;
+    }
+    zeno::stage0::appendPatternGraph(patternGraph_, std::move(node));
+
+    const auto appendChild = [&](const std::string &childText,
+                                 const std::string &role,
+                                 std::size_t index) {
+      const auto child = appendTypedPatternText(childText, lineNo);
+      zeno::stage0::appendPatternGraph(
+          patternGraph_,
+          zeno::stage0::PatternEdge{
+              typedOrigin(lineNo), id, child, role, index});
+    };
+    if (kind == "or") {
+      const auto alternatives = splitTopLevelAlternatives(text);
+      for (std::size_t i = 0; i < alternatives.size(); ++i) {
+        appendChild(alternatives[i], "alternative", i);
+      }
+    } else if (kind == "tuple") {
+      const auto elements = splitArguments(text.substr(1, text.size() - 2));
+      for (std::size_t i = 0; i < elements.size(); ++i) {
+        if (!trim(elements[i]).empty()) appendChild(elements[i], "element", i);
+      }
+    } else if (kind == "struct") {
+      const std::size_t open = text.find('{');
+      const std::size_t close = text.rfind('}');
+      if (open != std::string::npos && close > open) {
+        const auto fields = splitArguments(text.substr(open + 1, close - open - 1));
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+          const std::size_t colon = findTopLevelChar(fields[i], ':');
+          const std::string child = trim(
+              colon == std::string::npos ? fields[i] : fields[i].substr(colon + 1));
+          if (!child.empty()) appendChild(child, "field", i);
+        }
+      }
+    } else if (kind == "enum") {
+      const std::size_t open = text.find('(');
+      const std::size_t close = text.rfind(')');
+      if (open != std::string::npos && close > open) {
+        const auto payload = splitArguments(text.substr(open + 1, close - open - 1));
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+          if (!trim(payload[i]).empty()) appendChild(payload[i], "payload", i);
+        }
+      }
+    }
+    return id;
+  }
+
+  void offerTypedStatementPattern(const std::string &owner,
+                                  const std::string &role,
+                                  int lineNo,
+                                  zeno::stage0::PatternId pattern) {
+    for (const auto &candidate : typedStatementReferenceRoleAliases(role)) {
+      const std::string key =
+          typedStatementReferenceKey(owner, candidate, lineNo);
+      auto &waiting = typedWaitingPatternStatements_[key];
+      if (!waiting.empty()) {
+        statementGraph_.nodes[waiting.front()].patternId = pattern;
+        waiting.pop_front();
+        return;
+      }
+    }
+    const std::string key = typedStatementReferenceKey(owner, role, lineNo);
+    typedAvailableStatementPatterns_[key].push_back(std::move(pattern));
+  }
+
+  void requestTypedStatementPattern(const std::string &owner,
+                                    const std::string &role,
+                                    int lineNo,
+                                    std::size_t statementIndex) {
+    for (const auto &candidate : typedStatementReferenceRoleAliases(role)) {
+      const std::string key =
+          typedStatementReferenceKey(owner, candidate, lineNo);
+      auto &available = typedAvailableStatementPatterns_[key];
+      if (!available.empty()) {
+        statementGraph_.nodes[statementIndex].patternId = available.front();
+        available.pop_front();
+        return;
+      }
+    }
+    const std::string key = typedStatementReferenceKey(owner, role, lineNo);
+    typedWaitingPatternStatements_[key].push_back(statementIndex);
+  }
+
+  static std::string statementPatternRole(const std::string &kind) {
+    if (kind == "val" || kind == "var" || kind == "const") return kind;
+    if (kind == "for") return "for-binding";
+    if (kind == "if-pattern") return "if-condition";
+    if (kind == "while-pattern") return "while-condition";
+    if (kind == "match-arm") return "match-arm";
+    return "";
+  }
+
+  static std::string statementExpressionRole(const std::string &kind) {
+    if (kind == "val" || kind == "var" || kind == "const") {
+      return "initializer";
+    }
+    if (kind == "if" || kind == "while") return "condition";
+    if (kind == "if-pattern" || kind == "while-pattern" ||
+        kind == "match") {
+      return "scrutinee";
+    }
+    if (kind == "for") return "iterable";
+    if (kind == "match-arm") return "value";
+    if (kind == "return" || kind == "break") return "value";
+    if (kind == "try") return "operand";
+    return "expression";
+  }
+
+  static std::string statementReferencePrefix(const std::string &syntaxKind) {
+    if (syntaxKind == "block-body-stmt") return "block-body-";
+    if (syntaxKind == "closure-body-stmt") return "closure-body-";
+    if (syntaxKind == "async-body-stmt") return "async-body-";
+    if (syntaxKind == "trust-body-stmt") return "trust-body-";
+    return "";
+  }
+
+  void appendTypedPattern(const std::string &syntaxKind,
+                          const std::string &owner,
+                          const std::string &detail,
+                          int lineNo) {
+    if (syntaxKind != "pattern") return;
+    const std::string text = localDetailValue(detail, "text").value_or("");
+    if (text.empty()) return;
+    const auto root = appendTypedPatternText(text, lineNo);
+    const std::string role = localDetailValue(detail, "role").value_or("");
+    if (!role.empty()) offerTypedStatementPattern(owner, role, lineNo, root);
+  }
+
+  void appendTypedStatementBody(const std::string &owner,
+                                const std::string &bodyId,
+                                zeno::stage0::StatementBodyKind bodyKind,
+                                const std::string &role,
+                                int lineNo) {
+    if (bodyId.empty()) return;
+    const std::string scopedId = owner + "|" + bodyId;
+    if (!typedStatementBodyNodeIds_.insert(scopedId).second) return;
+    zeno::stage0::appendStatementGraph(
+        statementGraph_,
+        zeno::stage0::StatementBodyNode{
+            {sourcePath_, moduleName_, owner, lineNo, 1},
+            {bodyId},
+            bodyKind,
+            role});
+  }
+
+  void appendTypedStatement(const std::string &syntaxKind,
+                            const std::string &owner,
+                            const std::string &detail,
+                            int lineNo) {
+    if (syntaxKind == "function-body") {
+      appendTypedStatementBody(
+          owner,
+          localDetailValue(detail, "bodyId").value_or(""),
+          zeno::stage0::StatementBodyKind::Function,
+          "body",
+          lineNo);
+      return;
+    }
+
+    std::string parentField;
+    zeno::stage0::StatementBodyKind bodyKind =
+        zeno::stage0::StatementBodyKind::Unknown;
+    std::string bodyRole;
+    if (syntaxKind == "function-body-stmt") {
+      parentField = "parentFunctionBodyId";
+      bodyKind = zeno::stage0::StatementBodyKind::Function;
+      bodyRole = "body";
+    } else if (syntaxKind == "block-body-stmt") {
+      parentField = "parentBlockId";
+      const bool isControlBody =
+          localDetailValue(detail, "statementBodyKind").value_or("") ==
+          "control";
+      bodyKind = isControlBody ? zeno::stage0::StatementBodyKind::Control
+                               : zeno::stage0::StatementBodyKind::Block;
+      bodyRole = isControlBody
+                     ? localDetailValue(detail, "statementBodyRole")
+                           .value_or("control")
+                     : "block";
+    } else if (syntaxKind == "closure-body-stmt") {
+      parentField = "parentClosureId";
+      bodyKind = zeno::stage0::StatementBodyKind::Closure;
+      bodyRole = "closure";
+    } else if (syntaxKind == "async-body-stmt") {
+      parentField = "parentAsyncBodyId";
+      bodyKind = zeno::stage0::StatementBodyKind::Async;
+      bodyRole = "async";
+    } else if (syntaxKind == "trust-body-stmt") {
+      parentField = "parentTrustBodyId";
+      bodyKind = zeno::stage0::StatementBodyKind::Trust;
+      bodyRole = "trust";
+    } else {
+      return;
+    }
+
+    const std::string bodyId =
+        localDetailValue(detail, parentField).value_or("");
+    const std::string statementId =
+        localDetailValue(detail, "stmtId").value_or("");
+    if (bodyId.empty() || statementId.empty()) return;
+    appendTypedStatementBody(owner, bodyId, bodyKind, bodyRole, lineNo);
+
+    const std::string scopedStatementId = owner + "|" + statementId;
+    if (!typedStatementNodeIds_.insert(scopedStatementId).second) return;
+    const std::string scopedBodyId = owner + "|" + bodyId;
+    const std::size_t statementIndex = typedStatementBodyIndexes_[scopedBodyId]++;
+    const std::string kind = localDetailValue(detail, "kind").value_or("unknown");
+    const std::string expressionId =
+        localDetailValue(detail, "exprId").value_or("");
+    std::string subject = localDetailValue(detail, "subject").value_or("");
+    if (subject.empty()) subject = localDetailValue(detail, "name").value_or("");
+    if (subject.empty()) subject = localDetailValue(detail, "target").value_or("");
+    if (subject.empty()) subject = localDetailValue(detail, "pattern").value_or("");
+    if (subject.empty()) subject = localDetailValue(detail, "item").value_or("");
+    const std::size_t typedStatementIndex = statementGraph_.nodes.size();
+    zeno::stage0::appendStatementGraph(
+        statementGraph_,
+        zeno::stage0::StatementNode{
+            {sourcePath_, moduleName_, owner, lineNo, 1},
+            {statementId},
+            zeno::stage0::classifyStatementKind(kind),
+            statementIndex,
+            expressionId.empty()
+                ? std::optional<zeno::stage0::ExpressionId>{}
+                : std::optional<zeno::stage0::ExpressionId>{
+                      zeno::stage0::ExpressionId{expressionId}},
+            subject,
+            localDetailValue(detail, "type").value_or(""),
+            localDetailValue(detail, "pattern").value_or(""),
+            localDetailValue(detail, "target").value_or(""),
+            localDetailValue(detail, "op").value_or(""),
+            {},
+            {}});
+    if (!expressionId.empty()) {
+      zeno::stage0::appendStatementGraph(
+          statementGraph_,
+          zeno::stage0::StatementExpressionEdge{
+              {sourcePath_, moduleName_, owner, lineNo, 1},
+              {statementId},
+              {expressionId},
+              statementExpressionRole(kind),
+              0});
+    }
+    struct ChildBodyField {
+      std::string_view field;
+      std::string_view role;
+      zeno::stage0::StatementBodyKind kind;
+    };
+    const std::array<ChildBodyField, 6>
+        controlBodies{{
+            {"thenBodyId", "then", zeno::stage0::StatementBodyKind::Control},
+            {"elseBodyId", "else", zeno::stage0::StatementBodyKind::Control},
+            {"loopBodyId", "body", zeno::stage0::StatementBodyKind::Control},
+            {"matchBodyId", "match", zeno::stage0::StatementBodyKind::Control},
+            {"armBodyId", "arm", zeno::stage0::StatementBodyKind::Control},
+            {"blockBodyId", "block", zeno::stage0::StatementBodyKind::Block},
+        }};
+    std::map<std::string, std::size_t> bodyRoleIndexes;
+    for (const auto &[field, role, childKind] : controlBodies) {
+      const std::string childBodyId =
+          localDetailValue(detail, std::string(field)).value_or("");
+      if (childBodyId.empty()) continue;
+      appendTypedStatementBody(owner,
+                               childBodyId,
+                               childKind,
+                               std::string(role),
+                               lineNo);
+      zeno::stage0::appendStatementGraph(
+          statementGraph_,
+          zeno::stage0::StatementBodyEdge{
+              {sourcePath_, moduleName_, owner, lineNo, 1},
+              {statementId},
+              {childBodyId},
+              std::string(role),
+              bodyRoleIndexes[std::string(role)]++});
+    }
+    const std::string guardExpressionId =
+        localDetailValue(detail, "guardExprId").value_or("");
+    if (!guardExpressionId.empty()) {
+      zeno::stage0::appendStatementGraph(
+          statementGraph_,
+          zeno::stage0::StatementExpressionEdge{
+              {sourcePath_, moduleName_, owner, lineNo, 1},
+              {statementId},
+              {guardExpressionId},
+              "guard",
+              0});
+    }
+    if (localDetailValue(detail, "type").has_value()) {
+      requestTypedStatementType(
+          owner, statementReferencePrefix(syntaxKind) + "local", lineNo,
+          typedStatementIndex);
+    }
+    const std::string patternRole = statementPatternRole(kind);
+    if (!patternRole.empty()) {
+      requestTypedStatementPattern(owner,
+                                   statementReferencePrefix(syntaxKind) +
+                                       patternRole,
+                                   lineNo,
+                                   typedStatementIndex);
+    }
+    zeno::stage0::appendStatementGraph(
+        statementGraph_,
+        zeno::stage0::StatementEdge{
+            {sourcePath_, moduleName_, owner, lineNo, 1},
+            {bodyId},
+            {statementId},
+            "statement"});
+  }
+
+  enum class SyntaxKindCoverage { TypedSource };
+
+  static constexpr std::array<std::pair<std::string_view, SyntaxKindCoverage>,
+                              77>
+      syntaxKindCoverageTable{{
+          {"access-expr", SyntaxKindCoverage::TypedSource},
+          {"arg", SyntaxKindCoverage::TypedSource},
+          {"assignment-expr", SyntaxKindCoverage::TypedSource},
+          {"async-body-stmt", SyntaxKindCoverage::TypedSource},
+          {"async-expr", SyntaxKindCoverage::TypedSource},
+          {"attribute", SyntaxKindCoverage::TypedSource},
+          {"attribute-arg", SyntaxKindCoverage::TypedSource},
+          {"await-expr", SyntaxKindCoverage::TypedSource},
+          {"binary-expr", SyntaxKindCoverage::TypedSource},
+          {"block", SyntaxKindCoverage::TypedSource},
+          {"block-arg", SyntaxKindCoverage::TypedSource},
+          {"block-body-stmt", SyntaxKindCoverage::TypedSource},
+          {"block-expr", SyntaxKindCoverage::TypedSource},
+          {"call", SyntaxKindCoverage::TypedSource},
+          {"cast-expr", SyntaxKindCoverage::TypedSource},
+          {"closure-body-stmt", SyntaxKindCoverage::TypedSource},
+          {"closure-expr", SyntaxKindCoverage::TypedSource},
+          {"closure-param", SyntaxKindCoverage::TypedSource},
+          {"compare-expr", SyntaxKindCoverage::TypedSource},
+          {"condition", SyntaxKindCoverage::TypedSource},
+          {"control-body-expr", SyntaxKindCoverage::TypedSource},
+          {"expr-body-node", SyntaxKindCoverage::TypedSource},
+          {"expr-edge", SyntaxKindCoverage::TypedSource},
+          {"expr-node", SyntaxKindCoverage::TypedSource},
+          {"field", SyntaxKindCoverage::TypedSource},
+          {"field-access", SyntaxKindCoverage::TypedSource},
+          {"field-init", SyntaxKindCoverage::TypedSource},
+          {"file", SyntaxKindCoverage::TypedSource},
+          {"for-expr", SyntaxKindCoverage::TypedSource},
+          {"function-body", SyntaxKindCoverage::TypedSource},
+          {"function-body-stmt", SyntaxKindCoverage::TypedSource},
+          {"generic-arg", SyntaxKindCoverage::TypedSource},
+          {"generic-param", SyntaxKindCoverage::TypedSource},
+          {"if-expr", SyntaxKindCoverage::TypedSource},
+          {"import", SyntaxKindCoverage::TypedSource},
+          {"import-item", SyntaxKindCoverage::TypedSource},
+          {"import-path", SyntaxKindCoverage::TypedSource},
+          {"index-access", SyntaxKindCoverage::TypedSource},
+          {"indirect-call", SyntaxKindCoverage::TypedSource},
+          {"interface-parent", SyntaxKindCoverage::TypedSource},
+          {"item", SyntaxKindCoverage::TypedSource},
+          {"literal-expr", SyntaxKindCoverage::TypedSource},
+          {"match-arm-expr", SyntaxKindCoverage::TypedSource},
+          {"match-expr", SyntaxKindCoverage::TypedSource},
+          {"method-call", SyntaxKindCoverage::TypedSource},
+          {"module", SyntaxKindCoverage::TypedSource},
+          {"name-expr", SyntaxKindCoverage::TypedSource},
+          {"param", SyntaxKindCoverage::TypedSource},
+          {"paren-expr", SyntaxKindCoverage::TypedSource},
+          {"path-segment", SyntaxKindCoverage::TypedSource},
+          {"pattern", SyntaxKindCoverage::TypedSource},
+          {"pattern-alt", SyntaxKindCoverage::TypedSource},
+          {"pattern-atom", SyntaxKindCoverage::TypedSource},
+          {"pattern-bound", SyntaxKindCoverage::TypedSource},
+          {"pattern-condition", SyntaxKindCoverage::TypedSource},
+          {"pattern-element", SyntaxKindCoverage::TypedSource},
+          {"pattern-field", SyntaxKindCoverage::TypedSource},
+          {"prefix-expr", SyntaxKindCoverage::TypedSource},
+          {"range-expr", SyntaxKindCoverage::TypedSource},
+          {"return-expr", SyntaxKindCoverage::TypedSource},
+          {"stmt", SyntaxKindCoverage::TypedSource},
+          {"struct-literal", SyntaxKindCoverage::TypedSource},
+          {"trust-body-stmt", SyntaxKindCoverage::TypedSource},
+          {"trust-expr", SyntaxKindCoverage::TypedSource},
+          {"try-expr", SyntaxKindCoverage::TypedSource},
+          {"tuple-element", SyntaxKindCoverage::TypedSource},
+          {"tuple-expr", SyntaxKindCoverage::TypedSource},
+          {"type", SyntaxKindCoverage::TypedSource},
+          {"type-component", SyntaxKindCoverage::TypedSource},
+          {"type-static-call", SyntaxKindCoverage::TypedSource},
+          {"unit-expr", SyntaxKindCoverage::TypedSource},
+          {"variant", SyntaxKindCoverage::TypedSource},
+          {"variant-field", SyntaxKindCoverage::TypedSource},
+          {"variant-literal", SyntaxKindCoverage::TypedSource},
+          {"variant-payload", SyntaxKindCoverage::TypedSource},
+          {"variant-value", SyntaxKindCoverage::TypedSource},
+          {"while-expr", SyntaxKindCoverage::TypedSource},
+      }};
+
+  static std::optional<SyntaxKindCoverage>
+  syntaxKindCoverage(std::string_view kind) {
+    const auto found = std::find_if(
+        syntaxKindCoverageTable.begin(), syntaxKindCoverageTable.end(),
+        [&](const auto &entry) { return entry.first == kind; });
+    if (found == syntaxKindCoverageTable.end()) return std::nullopt;
+    return found->second;
+  }
+
   void add(const std::string &kind,
            const std::string &owner,
            const std::string &name,
            const std::string &detail,
            int lineNo) {
-    nodes_.push_back(SyntaxSpineNode{kind, owner, name, kind == "stmt" ? enrichStatementDetail(detail) : detail, lineNo});
+    if (!syntaxKindCoverage(kind)) {
+      reportIssue("unclassified syntax kind '" + kind + "'", lineNo, 1);
+    }
+    const std::string normalizedDetail =
+        kind == "stmt" ? enrichStatementDetail(detail) : detail;
+    nodes_.push_back(
+        SyntaxSpineNode{kind, owner, name, normalizedDetail, lineNo});
+    appendTypedDeclaration(kind, owner, name, normalizedDetail, lineNo);
+    appendTypedType(kind, owner, normalizedDetail, lineNo);
+    appendTypedPattern(kind, owner, normalizedDetail, lineNo);
+    appendTypedStatement(kind, owner, normalizedDetail, lineNo);
+  }
+
+  void reportIssue(std::string message, int line, int column) {
+    const auto duplicate = std::find_if(
+        issues_.begin(), issues_.end(), [&](const SyntaxParseIssue &issue) {
+          return issue.line == line && issue.column == column &&
+                 issue.message == message;
+        });
+    if (duplicate == issues_.end()) {
+      issues_.push_back(
+          SyntaxParseIssue{"E0004", std::move(message), line, column});
+    }
   }
 
   static bool isItemKeyword(const std::string &text) {
@@ -5737,6 +6928,10 @@ private:
 
   std::string exprAstId(std::size_t begin, std::size_t end) const {
     return "e" + std::to_string(begin) + "_" + std::to_string(end);
+  }
+
+  std::string exprBodyAstId(std::size_t begin, std::size_t end) const {
+    return "eb" + std::to_string(begin) + "_" + std::to_string(end);
   }
 
   std::string blockAstId(std::size_t begin, std::size_t end) const {
@@ -5777,6 +6972,7 @@ private:
 
   std::string exprAstKind(const std::string &fact) const {
     if (startsWith(fact, "binary:")) return "binary";
+    if (startsWith(fact, "assignment:")) return "assignment";
     if (startsWith(fact, "compare:")) return "compare";
     if (startsWith(fact, "name:")) return "name";
     if (startsWith(fact, "int-literal:")) return "literal-int";
@@ -5784,7 +6980,7 @@ private:
     if (startsWith(fact, "bool-literal:")) return "literal-bool";
     if (fact == "char-literal") return "literal-char";
     if (fact == "string-literal") return "literal-string";
-    if (startsWith(fact, "call:")) return "call";
+    if (startsWith(fact, "call:") || fact == "call-expr") return "call";
     if (startsWith(fact, "method-call:")) return "method-call";
     if (startsWith(fact, "type-static-call:")) return "type-static-call";
     if (startsWith(fact, "variant-value:")) return "variant-value";
@@ -5806,18 +7002,552 @@ private:
     return fact.empty() ? "unknown" : fact;
   }
 
+  zeno::stage0::ExpressionKind typedExpressionKind(std::size_t begin,
+                                                    std::size_t end) const {
+    using zeno::stage0::ExpressionKind;
+    while (begin < end && tokens_[begin].text == ";") ++begin;
+    while (end > begin && tokens_[end - 1].text == ";") --end;
+    if (begin >= end) return ExpressionKind::Unit;
+
+    const auto startsUpper = [](const std::string &text) {
+      return !text.empty() &&
+             std::isupper(static_cast<unsigned char>(text.front()));
+    };
+    const auto isClosure = [&](std::size_t from, std::size_t to) {
+      std::size_t cursor = from;
+      if (cursor < to && tokens_[cursor].text == "move") ++cursor;
+      if (cursor >= to || tokens_[cursor].text != "(") return false;
+      const std::size_t close = findMatchingToken(cursor, to, "(", ")");
+      if (close + 1 >= to) return false;
+      const std::string &after = tokens_[close + 1].text;
+      return after == "=>" || after == "->" || after == "{";
+    };
+
+    const std::string &first = tokens_[begin].text;
+    if (first == "(" && begin + 1 < end && tokens_[begin + 1].text == ")" &&
+        begin + 2 == end) {
+      return ExpressionKind::Unit;
+    }
+    if (first == "{" && tokens_[end - 1].text == "}") {
+      return ExpressionKind::Block;
+    }
+    if (first == "async") return ExpressionKind::AsyncBlock;
+    if (first == "trust") return ExpressionKind::TrustBlock;
+    if (first == "return") return ExpressionKind::Return;
+    if (first == "if") return ExpressionKind::If;
+    if (first == "while") return ExpressionKind::While;
+    if (first == "for") return ExpressionKind::For;
+    if (isClosure(begin, end)) return ExpressionKind::Closure;
+    if (first == "match") return ExpressionKind::Match;
+
+    if (end == begin + 1) {
+      if (first == "true" || first == "false") {
+        return ExpressionKind::LiteralBool;
+      }
+      if (first.size() >= 2 && first.front() == '"' && first.back() == '"') {
+        return ExpressionKind::LiteralString;
+      }
+      if (first.size() >= 3 && first.front() == '\'' && first.back() == '\'') {
+        return ExpressionKind::LiteralChar;
+      }
+      if (isFloatLiteralText(first)) return ExpressionKind::LiteralFloat;
+      if (isIntegerLiteralText(first)) return ExpressionKind::LiteralInt;
+      if (isIdentifierLike(first)) return ExpressionKind::Name;
+    }
+
+    if (isFullyParenthesizedExpression(begin, end)) {
+      const std::size_t close = findMatchingToken(begin, end, "(", ")");
+      return findTopLevelToken(begin + 1, close, ",") < close
+                 ? ExpressionKind::Tuple
+                 : ExpressionKind::Paren;
+    }
+
+    const std::size_t completeCallParen =
+        findTopLevelToken(begin, end, "(");
+    if (completeCallParen < end) {
+      const std::size_t dot =
+          findTopLevelToken(begin, completeCallParen, ".");
+      const std::size_t close =
+          findMatchingToken(completeCallParen, end, "(", ")");
+      if (dot < completeCallParen && startsUpper(first) && close + 1 == end) {
+        return ExpressionKind::TypeStaticCall;
+      }
+    }
+
+    const std::size_t completeBrace = findTopLevelToken(begin, end, "{");
+    if (completeBrace < end) {
+      const std::size_t close =
+          findMatchingToken(completeBrace, end, "{", "}");
+      const std::size_t dot = findTopLevelToken(begin, completeBrace, ".");
+      if (close + 1 == end && dot < completeBrace && startsUpper(first) &&
+          startsUpper(join(dot + 1, completeBrace))) {
+        return ExpressionKind::VariantLiteral;
+      }
+      if (close + 1 == end && startsUpper(first)) {
+        return ExpressionKind::StructLiteral;
+      }
+    }
+
+    if (findTopLevelAssignmentOperator(begin, end)) {
+      return ExpressionKind::Assignment;
+    }
+    for (const auto &operators : {
+             std::vector<std::string>{"..=", ".."},
+             std::vector<std::string>{"||"},
+             std::vector<std::string>{"&&"},
+             std::vector<std::string>{"|"},
+             std::vector<std::string>{"^"},
+             std::vector<std::string>{"&"},
+             std::vector<std::string>{"==", "!="},
+             std::vector<std::string>{">=", "<=", ">", "<"},
+             std::vector<std::string>{"<<", ">>"},
+             std::vector<std::string>{"+", "-"},
+             std::vector<std::string>{"*", "/", "%"}}) {
+      const auto found = findLastTopLevelOperator(begin, end, operators);
+      if (!found || found->begin <= begin || found->end >= end) continue;
+      if (found->text == "..=" || found->text == "..") {
+        return ExpressionKind::Range;
+      }
+      if (found->text == "==" || found->text == "!=" ||
+          found->text == ">=" || found->text == "<=" ||
+          found->text == ">" || found->text == "<") {
+        return ExpressionKind::Compare;
+      }
+      return ExpressionKind::Binary;
+    }
+
+    const std::size_t asToken = findLastTopLevelToken(begin, end, "as");
+    if (asToken > begin && asToken + 1 < end) return ExpressionKind::Cast;
+    if (first == "await") return ExpressionKind::Await;
+    if (first == "!" || first == "-") return ExpressionKind::Prefix;
+    if (first == "move") return ExpressionKind::Move;
+    if (first == "mut") return ExpressionKind::Mut;
+    if (first == "try") return ExpressionKind::Try;
+
+    const std::size_t topBrace = findTopLevelToken(begin, end, "{");
+    if (topBrace < end) {
+      const std::size_t dot = findTopLevelToken(begin, topBrace, ".");
+      if (dot < topBrace && startsUpper(first) &&
+          startsUpper(join(dot + 1, topBrace))) {
+        return ExpressionKind::VariantLiteral;
+      }
+      if (startsUpper(first)) return ExpressionKind::StructLiteral;
+    }
+
+    const std::size_t topParen = findTopLevelToken(begin, end, "(");
+    const std::size_t callParen = findLastTopLevelToken(begin, end, "(");
+    if (callParen < end &&
+        findMatchingToken(callParen, end, "(", ")") + 1 == end) {
+      const std::size_t dot = findLastTopLevelToken(begin, callParen, ".");
+      const bool typeStaticCall =
+          callParen == topParen && dot < callParen && startsUpper(first);
+      if (dot < callParen) {
+        return typeStaticCall ? ExpressionKind::TypeStaticCall
+                              : ExpressionKind::MethodCall;
+      }
+      return ExpressionKind::Call;
+    }
+
+    if (end >= begin + 3) {
+      const std::size_t dot = findLastTopLevelToken(begin, end, ".");
+      if (dot < end && dot + 2 == end && startsUpper(first) &&
+          startsUpper(join(dot + 1, end))) {
+        return ExpressionKind::VariantValue;
+      }
+    }
+    const std::size_t bracket = findLastTopLevelToken(begin, end, "[");
+    if (bracket < end &&
+        findMatchingToken(bracket, end, "[", "]") + 1 == end) {
+      return ExpressionKind::Index;
+    }
+    if (findLastTopLevelToken(begin, end, ".") < end) {
+      return ExpressionKind::Field;
+    }
+    if (isIdentifierLike(join(begin, end))) return ExpressionKind::Name;
+    return ExpressionKind::Unknown;
+  }
+
+  void emitExprAstEdgeToNode(const std::string &owner,
+                             const std::string &parentExprId,
+                             const std::string &role,
+                             const std::string &childNodeId,
+                             const std::string &childKind,
+                             int lineNo) {
+    if (parentExprId.empty() || childNodeId.empty()) return;
+    add("expr-edge",
+        owner,
+        owner + "." + parentExprId + "." + role,
+        "parentExprId=" + parentExprId + " childNodeId=" + childNodeId +
+            " childKind=" + childKind + " role=" + role,
+        lineNo);
+    zeno::stage0::ExpressionChild child =
+        childKind == "body"
+            ? zeno::stage0::ExpressionChild{zeno::stage0::ExpressionBodyId{childNodeId}}
+            : zeno::stage0::ExpressionChild{zeno::stage0::ExpressionId{childNodeId}};
+    zeno::stage0::appendExpressionGraph(
+        expressionGraph_,
+        zeno::stage0::ExpressionEdge{
+            {sourcePath_, moduleName_, owner, lineNo, 1},
+            {parentExprId},
+            std::move(child),
+            role});
+  }
+
   void emitExprAstEdge(const std::string &owner,
                        const std::string &parentExprId,
                        const std::string &role,
                        std::size_t childBegin,
                        std::size_t childEnd,
                        int lineNo) {
-    if (parentExprId.empty() || childBegin >= childEnd) return;
-    add("expr-edge",
+    if (childBegin >= childEnd) return;
+    emitExprAstEdgeToNode(owner,
+                          parentExprId,
+                          role,
+                          exprAstId(childBegin, childEnd),
+                          "expr",
+                          childBegin < tokens_.size() ? tokens_[childBegin].line : lineNo);
+  }
+
+  bool emitTypedSourceTopology(
+      const std::string &owner,
+      std::size_t begin,
+      std::size_t end,
+      int lineNo,
+      zeno::stage0::ExpressionKind kind,
+      const std::string &exprId) {
+    using zeno::stage0::ExpressionKind;
+    const auto emitChild = [&](const std::string &role,
+                               std::size_t childBegin,
+                               std::size_t childEnd) {
+      if (childBegin >= childEnd) return;
+      emitExprAstEdge(owner, exprId, role, childBegin, childEnd, lineNo);
+      emitExpression(owner,
+                     childBegin,
+                     childEnd,
+                     childBegin < tokens_.size() ? tokens_[childBegin].line
+                                                 : lineNo);
+    };
+    const auto emitArguments = [&](std::size_t open, std::size_t close) {
+      std::size_t index = 0;
+      for (const auto &[argBeginRaw, argEnd] :
+           splitTopLevel(open + 1, close, ",")) {
+        if (argBeginRaw >= argEnd) continue;
+        const std::size_t argBegin =
+            argumentExpressionBegin(argBeginRaw, argEnd);
+        emitChild("arg" + std::to_string(index++), argBegin, argEnd);
+      }
+    };
+
+    const auto emitBody = [&](const std::string &role,
+                              std::size_t open,
+                              std::size_t close) {
+      if (open >= end || close >= end || close < open) return;
+      emitExprAstBodyEdge(owner, exprId, role, open + 1, close, lineNo);
+    };
+
+    if (kind == ExpressionKind::Block ||
+        kind == ExpressionKind::AsyncBlock ||
+        kind == ExpressionKind::TrustBlock) {
+      const std::size_t open =
+          kind == ExpressionKind::Block && begin < end &&
+                  tokens_[begin].text == "{"
+              ? begin
+              : findTopLevelToken(begin, end, "{");
+      const std::size_t close =
+          open < end ? findMatchingToken(open, end, "{", "}") : end;
+      emitBody("body", open, close);
+      return true;
+    }
+
+    if (kind == ExpressionKind::Closure) {
+      std::size_t cursor = begin;
+      if (cursor < end && tokens_[cursor].text == "move") ++cursor;
+      if (cursor >= end || tokens_[cursor].text != "(") return true;
+      const std::size_t close = findMatchingToken(cursor, end, "(", ")");
+      if (close >= end) return true;
+      std::size_t after = close + 1;
+      if (after < end && tokens_[after].text == "->") {
+        const std::size_t fatArrow = findTopLevelToken(after + 1, end, "=>");
+        const std::size_t bodyOpen = findTopLevelToken(after + 1, end, "{");
+        if (fatArrow < end && (bodyOpen >= end || fatArrow < bodyOpen)) {
+          emitChild("body", fatArrow + 1, end);
+        } else if (bodyOpen < end) {
+          emitBody("body", bodyOpen,
+                   findMatchingToken(bodyOpen, end, "{", "}"));
+        }
+      } else if (after < end && tokens_[after].text == "=>") {
+        emitChild("body", after + 1, end);
+      } else {
+        const std::size_t bodyOpen =
+            after < end && tokens_[after].text == "{"
+                ? after
+                : findTopLevelToken(after, end, "{");
+        emitBody("body", bodyOpen,
+                 bodyOpen < end
+                     ? findMatchingToken(bodyOpen, end, "{", "}")
+                     : end);
+      }
+      return true;
+    }
+
+    if (kind == ExpressionKind::If || kind == ExpressionKind::While) {
+      if (begin + 1 >= end || tokens_[begin + 1].text != "(") return true;
+      const std::size_t conditionEnd =
+          findMatchingToken(begin + 1, end, "(", ")");
+      if (conditionEnd >= end) return true;
+      const std::size_t conditionBegin = begin + 2;
+      const std::size_t isToken =
+          findTopLevelToken(conditionBegin, conditionEnd, "is");
+      if (isToken < conditionEnd) {
+        emitChild("scrutinee", conditionBegin, isToken);
+      } else {
+        emitChild("condition", conditionBegin, conditionEnd);
+      }
+
+      const std::size_t bodyOpen =
+          conditionEnd + 1 < end && tokens_[conditionEnd + 1].text == "{"
+              ? conditionEnd + 1
+              : findTopLevelToken(conditionEnd + 1, end, "{");
+      const std::size_t bodyClose =
+          bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
+      emitBody(kind == ExpressionKind::If ? "then" : "body", bodyOpen,
+               bodyClose);
+      if (kind == ExpressionKind::If && bodyClose + 1 < end &&
+          tokens_[bodyClose + 1].text == "else") {
+        const std::size_t elseBegin = bodyClose + 2;
+        if (elseBegin < end && tokens_[elseBegin].text == "if") {
+          emitChild("else", elseBegin, end);
+        } else {
+          const std::size_t elseOpen =
+              elseBegin < end && tokens_[elseBegin].text == "{"
+                  ? elseBegin
+                  : findTopLevelToken(elseBegin, end, "{");
+          emitBody("else", elseOpen,
+                   elseOpen < end
+                       ? findMatchingToken(elseOpen, end, "{", "}")
+                       : end);
+        }
+      }
+      return true;
+    }
+
+    if (kind == ExpressionKind::For) {
+      if (begin + 1 >= end || tokens_[begin + 1].text != "(") return true;
+      const std::size_t headerClose =
+          findMatchingToken(begin + 1, end, "(", ")");
+      if (headerClose >= end) return true;
+      std::size_t itemBegin = begin + 2;
+      if (itemBegin < headerClose &&
+          (tokens_[itemBegin].text == "move" ||
+           tokens_[itemBegin].text == "mut")) {
+        ++itemBegin;
+      }
+      const std::size_t inToken =
+          findTopLevelToken(itemBegin, headerClose, "in");
+      if (inToken < headerClose) {
+        emitChild("iterable", inToken + 1, headerClose);
+      }
+      const std::size_t bodyOpen =
+          headerClose + 1 < end && tokens_[headerClose + 1].text == "{"
+              ? headerClose + 1
+              : findTopLevelToken(headerClose + 1, end, "{");
+      emitBody("body", bodyOpen,
+               bodyOpen < end
+                   ? findMatchingToken(bodyOpen, end, "{", "}")
+                   : end);
+      return true;
+    }
+
+    if (kind == ExpressionKind::Match) {
+      std::size_t scrutineeBegin = begin + 1;
+      if (scrutineeBegin < end &&
+          (tokens_[scrutineeBegin].text == "move" ||
+           tokens_[scrutineeBegin].text == "mut")) {
+        ++scrutineeBegin;
+      }
+      const std::size_t bodyOpen =
+          findTopLevelToken(scrutineeBegin, end, "{");
+      emitChild("scrutinee", scrutineeBegin,
+                bodyOpen < end ? bodyOpen : end);
+      const std::size_t bodyClose =
+          bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
+      if (bodyOpen >= end || bodyClose >= end) return true;
+
+      std::size_t index = 0;
+      std::size_t cursor = bodyOpen + 1;
+      while (cursor < bodyClose) {
+        while (cursor < bodyClose && tokens_[cursor].text == ",") ++cursor;
+        if (cursor >= bodyClose) break;
+        const std::size_t arrow =
+            findTopLevelToken(cursor, bodyClose, "=>");
+        if (arrow >= bodyClose) break;
+        const std::size_t guardToken =
+            findTopLevelToken(cursor, arrow, "if");
+        if (guardToken < arrow) {
+          emitChild("guard" + std::to_string(index), guardToken + 1, arrow);
+        }
+        const std::size_t armBegin = arrow + 1;
+        std::size_t armEnd = bodyClose;
+        if (armBegin < bodyClose && tokens_[armBegin].text == "{") {
+          const std::size_t close =
+              findMatchingToken(armBegin, bodyClose, "{", "}");
+          if (close >= bodyClose) break;
+          armEnd = close + 1;
+        } else {
+          armEnd = collectMatchExpressionArmEnd(armBegin, bodyClose);
+        }
+        emitChild("arm" + std::to_string(index), armBegin, armEnd);
+        ++index;
+        cursor = armEnd;
+        if (cursor < bodyClose && tokens_[cursor].text == ",") ++cursor;
+      }
+      return true;
+    }
+
+    if (kind == ExpressionKind::Call ||
+        kind == ExpressionKind::MethodCall ||
+        kind == ExpressionKind::TypeStaticCall) {
+      const std::size_t open = findLastTopLevelToken(begin, end, "(");
+      const std::size_t close =
+          open < end ? findMatchingToken(open, end, "(", ")") : end;
+      if (open >= end || close >= end || close + 1 != end) return true;
+      if (kind == ExpressionKind::Call) {
+        emitChild("callee", begin, open);
+      } else if (kind == ExpressionKind::MethodCall) {
+        const std::size_t dot = findLastTopLevelToken(begin, open, ".");
+        if (dot > begin && dot < open) emitChild("receiver", begin, dot);
+      }
+      emitArguments(open, close);
+      return true;
+    }
+
+    if (kind == ExpressionKind::Field) {
+      const std::size_t dot = findLastTopLevelToken(begin, end, ".");
+      if (dot > begin && dot + 1 < end) emitChild("base", begin, dot);
+      return true;
+    }
+    if (kind == ExpressionKind::Index) {
+      const std::size_t open = findLastTopLevelToken(begin, end, "[");
+      const std::size_t close =
+          open < end ? findMatchingToken(open, end, "[", "]") : end;
+      if (open > begin && close < end && close + 1 == end) {
+        emitChild("base", begin, open);
+        emitChild("index", open + 1, close);
+      }
+      return true;
+    }
+    if (kind == ExpressionKind::Tuple) {
+      const std::size_t close =
+          begin < end && tokens_[begin].text == "("
+              ? findMatchingToken(begin, end, "(", ")")
+              : end;
+      if (close < end && close + 1 == end) {
+        std::size_t index = 0;
+        for (const auto &[elementBegin, elementEnd] :
+             splitTopLevel(begin + 1, close, ",")) {
+          if (elementBegin >= elementEnd) continue;
+          emitChild("element" + std::to_string(index++),
+                    elementBegin,
+                    elementEnd);
+        }
+      }
+      return true;
+    }
+    if (kind == ExpressionKind::StructLiteral ||
+        kind == ExpressionKind::VariantLiteral) {
+      const std::size_t open = findTopLevelToken(begin, end, "{");
+      const std::size_t close =
+          open < end ? findMatchingToken(open, end, "{", "}") : end;
+      if (open < end && close < end && close + 1 == end) {
+        std::size_t index = 0;
+        for (const auto &[fieldBegin, fieldEnd] :
+             splitTopLevel(open + 1, close, ",")) {
+          if (fieldBegin >= fieldEnd) continue;
+          const std::size_t colon =
+              findTopLevelToken(fieldBegin, fieldEnd, ":");
+          if (colon >= fieldEnd || colon + 1 >= fieldEnd) continue;
+          const std::string fieldName = join(fieldBegin, colon);
+          const std::string role =
+              isIdentifierLike(fieldName)
+                  ? "field:" + fieldName
+                  : "field" + std::to_string(index);
+          emitChild(role, colon + 1, fieldEnd);
+          ++index;
+        }
+      }
+      return true;
+    }
+    return kind == ExpressionKind::VariantValue;
+  }
+
+  void appendTypedExprAstNode(const std::string &owner,
+                              std::size_t begin,
+                              int lineNo,
+                              const std::string &exprId,
+                              zeno::stage0::ExpressionKind kind,
+                              const std::string &fact) {
+    if (!typedExpressionNodeIds_.insert(owner + "|" + exprId).second) return;
+    const int nodeLine = begin < tokens_.size() ? tokens_[begin].line : lineNo;
+    const int nodeColumn = begin < tokens_.size() ? tokens_[begin].column : 1;
+    zeno::stage0::appendExpressionGraph(
+        expressionGraph_,
+        zeno::stage0::ExpressionNode{
+            {sourcePath_, moduleName_, owner, nodeLine, nodeColumn},
+            {exprId},
+            kind,
+            fact});
+  }
+
+  void emitExprAstNodeOnly(const std::string &owner,
+                           std::size_t begin,
+                           std::size_t end,
+                           int lineNo) {
+    if (begin >= end) return;
+    const std::string fact = exprFact(begin, end);
+    const std::string exprId = exprAstId(begin, end);
+    add("expr-node",
         owner,
-        owner + "." + parentExprId + "." + role,
-        "parentExprId=" + parentExprId + " childExprId=" + exprAstId(childBegin, childEnd) + " role=" + role,
-        childBegin < tokens_.size() ? tokens_[childBegin].line : lineNo);
+        owner + "." + exprId,
+        "exprId=" + exprId + " exprKind=" + exprAstKind(fact) + " fact=" + fact,
+        begin < tokens_.size() ? tokens_[begin].line : lineNo);
+    appendTypedExprAstNode(owner,
+                           begin,
+                           lineNo,
+                           exprId,
+                           typedExpressionKind(begin, end),
+                           fact);
+  }
+
+  void emitExprAstBodyEdge(const std::string &owner,
+                           const std::string &parentExprId,
+                           const std::string &role,
+                           std::size_t bodyBegin,
+                           std::size_t bodyEnd,
+                           int lineNo) {
+    if (parentExprId.empty() || bodyBegin > bodyEnd) return;
+    const std::string bodyNodeId = exprBodyAstId(bodyBegin, bodyEnd);
+    add("expr-body-node",
+        owner,
+        owner + "." + bodyNodeId,
+        "bodyNodeId=" + bodyNodeId + " parentExprId=" + parentExprId + " role=" + role,
+        bodyBegin < tokens_.size() ? tokens_[bodyBegin].line : lineNo);
+    const int bodyLine = bodyBegin < tokens_.size() ? tokens_[bodyBegin].line : lineNo;
+    const int bodyColumn = bodyBegin < tokens_.size() ? tokens_[bodyBegin].column : 1;
+    if (typedExpressionBodyNodeIds_.insert(owner + "|" + bodyNodeId).second) {
+      zeno::stage0::appendExpressionGraph(
+          expressionGraph_,
+          zeno::stage0::ExpressionBodyNode{
+              {sourcePath_, moduleName_, owner, bodyLine, bodyColumn},
+              {bodyNodeId},
+              {parentExprId},
+              role});
+    }
+    emitExprAstEdgeToNode(owner,
+                          parentExprId,
+                          role,
+                          bodyNodeId,
+                          "body",
+                          bodyBegin < tokens_.size() ? tokens_[bodyBegin].line : lineNo);
   }
 
   void emitMatchArmExprAstEdges(const std::string &owner,
@@ -5861,17 +7591,25 @@ private:
     const std::size_t begin = current_;
     advance();
     const std::string attributeName = eof() ? "" : advance().text;
+    std::optional<std::pair<std::size_t, std::size_t>> argumentRange;
     if (check("(")) {
       const std::size_t argsOpen = current_;
       const std::size_t argsClose = findMatchingToken(argsOpen, tokens_.size(), "(", ")");
       if (argsClose < tokens_.size()) {
-        emitAttributeArgs(attributeName, argsOpen + 1, argsClose, line);
+        argumentRange = std::make_pair(argsOpen + 1, argsClose);
         current_ = argsClose + 1;
       } else {
         skipBalanced("(", ")");
       }
     }
     const std::string text = join(begin, current_);
+    const auto attributeSource = appendTypedSource(
+        zeno::stage0::SourceKind::Attribute, moduleName_, begin, current_,
+        "attribute", attributeName, 0, typedFileSourceId_);
+    if (argumentRange) {
+      emitAttributeArgs(attributeName, argumentRange->first,
+                        argumentRange->second, line, attributeSource);
+    }
     add("attribute", moduleName_, text, "kind=attribute", line);
     pendingAttributes_.push_back(text);
     if (contains(text, "@layout(C)")) {
@@ -5886,7 +7624,8 @@ private:
   void emitAttributeArgs(const std::string &attributeName,
                          std::size_t begin,
                          std::size_t end,
-                         int lineNo) {
+                         int lineNo,
+                         const zeno::stage0::SourceId &attributeSource) {
     auto attributeValue = [&](std::size_t valueBegin, std::size_t valueEnd) {
       std::string value = join(valueBegin, valueEnd);
       if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
@@ -5905,6 +7644,13 @@ private:
       } else {
         detail += " kind=positional value=" + valueText;
       }
+      appendTypedSource(
+          zeno::stage0::SourceKind::AttributeArgument, moduleName_, argBegin,
+          argEnd, "argument",
+          colon < argEnd ? join(argBegin, colon) : std::string{}, index,
+          attributeSource, zeno::stage0::SourceAccessMode::Read,
+          colon < argEnd ? zeno::stage0::SourceValueKind::Named
+                         : zeno::stage0::SourceValueKind::Positional);
       add("attribute-arg", moduleName_, attributeName + "." + std::to_string(index), detail,
           argBegin < tokens_.size() ? tokens_[argBegin].line : lineNo);
       ++index;
@@ -5984,6 +7730,17 @@ private:
     }
   }
 
+  void skipUnexpectedItem() {
+    const std::size_t begin = current_;
+    collectUntilTopLevel({";", "{"}, false);
+    if (match(";")) return;
+    if (check("{")) {
+      skipBalanced("{", "}");
+      return;
+    }
+    if (current_ == begin && !eof()) advance();
+  }
+
   int currentLine() const {
     return eof() ? (tokens_.empty() ? 1 : tokens_.back().line) : peek().line;
   }
@@ -5998,6 +7755,14 @@ private:
       const int line = advance().line;
       const std::size_t begin = current_;
       const std::size_t end = collectUntilTopLevel({";"}, true);
+      if (begin >= end) {
+        reportIssue("expected module path", line,
+                    begin < tokens_.size() ? tokens_[begin].column : 1);
+      }
+      if (end >= tokens_.size() || tokens_[end].text != ";") {
+        reportIssue("expected ';' after module declaration", currentLine(),
+                    eof() ? 1 : peek().column);
+      }
       add("module", moduleName_, join(begin, end), "kind=module", line);
       emitPathSegments(moduleName_, "module", begin, end, line);
       return;
@@ -6006,6 +7771,14 @@ private:
       const int line = advance().line;
       const std::size_t begin = current_;
       const std::size_t end = collectUntilTopLevel({";"}, true);
+      if (begin >= end) {
+        reportIssue("expected import path", line,
+                    begin < tokens_.size() ? tokens_[begin].column : 1);
+      }
+      if (end >= tokens_.size() || tokens_[end].text != ";") {
+        reportIssue("expected ';' after import declaration", currentLine(),
+                    eof() ? 1 : peek().column);
+      }
       const std::string text = join(begin, end);
       add("import", moduleName_, text, "kind=import", line);
       emitImportParts(begin, end, line);
@@ -6039,12 +7812,20 @@ private:
       advance();
       return;
     }
-    advance();
+    const SyntaxToken unexpected = peek();
+    reportIssue("unexpected top-level token '" + unexpected.text + "'",
+                unexpected.line,
+                unexpected.column);
+    skipUnexpectedItem();
   }
 
   void parseSimpleItem(const std::string &kind, const std::string &visibility, const std::string &owner) {
     const int line = tokens_[current_ - 1].line;
     const std::string name = consumeIdentifier();
+    if (name.empty()) {
+      reportIssue("expected identifier after '" + kind + "'", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
     const std::size_t detailBegin = current_;
     collectUntilTopLevel({";", "{"}, false);
     const std::string qualified = owner.empty() || name.empty() ? name : owner + "." + name;
@@ -6052,6 +7833,11 @@ private:
     if (!visibility.empty()) detail += " visibility=" + visibility;
     appendPendingAttributes(detail);
     if (detailBegin < current_) detail += " signature=" + join(detailBegin, current_);
+    const std::size_t genericEnd = findLeadingGenericEnd(detailBegin, current_);
+    if (kind == "type" && detailBegin < current_ && tokens_[detailBegin].text == "<" &&
+        genericEnd > detailBegin && genericEnd <= current_ && tokens_[genericEnd - 1].text == ">") {
+      detail += " generic=" + join(detailBegin, genericEnd);
+    }
     const std::size_t equals = findTopLevelToken(detailBegin, current_, "=");
     const std::size_t colon = findTopLevelToken(detailBegin, current_, ":");
     if ((kind == "const" || kind == "static") && colon < current_) {
@@ -6064,14 +7850,19 @@ private:
     }
     add("item", owner.empty() ? moduleName_ : owner, qualified, detail, line);
     clearPendingAttributes();
+    if (kind == "type") emitGenericParams(qualified, detailBegin, current_, line);
     if ((kind == "const" || kind == "static") && colon < current_) {
       emitType(qualified.empty() ? owner : qualified, "decl", colon + 1, equals < current_ ? equals : current_, line);
       if (equals < current_ && equals + 1 < current_) emitExpression(qualified.empty() ? owner : qualified, equals + 1, current_, line);
     } else if (kind == "type" && equals < current_) {
       emitType(qualified.empty() ? owner : qualified, "alias-target", equals + 1, current_, line);
     }
-    if (match("{")) parseBlock(qualified.empty() ? owner : qualified, line, true, "body");
-    else match(";");
+    if (match("{")) {
+      parseBlock(qualified.empty() ? owner : qualified, line, true, "body");
+    } else if (!match(";")) {
+      reportIssue("expected ';' or body after " + kind + " declaration",
+                  currentLine(), eof() ? 1 : peek().column);
+    }
   }
 
   void parseExtern(bool trusted) {
@@ -6080,6 +7871,10 @@ private:
     if (!eof() && peek().text.size() >= 2 && peek().text.front() == '"') abi = advance().text;
     if (match("fn")) {
       const std::string name = consumeIdentifier();
+      if (name.empty()) {
+        reportIssue("expected identifier after 'extern fn'", currentLine(),
+                    eof() ? 1 : peek().column);
+      }
       const std::size_t signatureBegin = current_;
       collectUntilTopLevel({";", "{"}, false);
       std::string detail = "kind=extern";
@@ -6091,10 +7886,16 @@ private:
       add("item", moduleName_, name, detail, line);
       clearPendingAttributes();
       emitSignatureNodes(name, signatureBegin, current_, line);
-      if (match("{")) parseBlock(name, line, true, "body");
-      else match(";");
+      if (match("{")) {
+        parseBlock(name, line, true, "body");
+      } else if (!match(";")) {
+        reportIssue("expected ';' or body after extern function declaration",
+                    currentLine(), eof() ? 1 : peek().column);
+      }
       return;
     }
+    reportIssue("expected 'fn' after 'extern'", currentLine(),
+                eof() ? 1 : peek().column);
     collectUntilTopLevel({";"}, true);
   }
 
@@ -6103,6 +7904,10 @@ private:
                      bool async) {
     const int line = advance().line;
     const std::string name = consumeIdentifier();
+    if (name.empty()) {
+      reportIssue("expected function name", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
     const std::string qualified = enclosingOwner.empty() ? name : enclosingOwner + "." + name;
     const std::size_t signatureBegin = current_;
     collectUntilTopLevel({";", "{"}, false);
@@ -6114,15 +7919,34 @@ private:
     appendFunctionSignatureDetail(detail, signatureBegin, current_);
     add("item", enclosingOwner.empty() ? moduleName_ : enclosingOwner, qualified, detail, line);
     clearPendingAttributes();
+    std::size_t signatureCursor = signatureBegin;
+    const std::size_t leadingGenericEnd =
+        findLeadingGenericEnd(signatureCursor, current_);
+    if (signatureCursor < current_ && tokens_[signatureCursor].text == "<" &&
+        leadingGenericEnd <= current_) {
+      signatureCursor = leadingGenericEnd;
+    }
+    if (findTopLevelToken(signatureCursor, current_, "(") >= current_) {
+      reportIssue("expected parameter list after function name", line,
+                  tokens_[current_ > 0 ? current_ - 1 : 0].column);
+    }
     emitSignatureNodes(qualified, signatureBegin, current_, line);
-    if (match("{")) parseBlock(qualified, line, true, "body");
-    else match(";");
+    if (match("{")) {
+      parseBlock(qualified, line, true, "body");
+    } else if (!match(";")) {
+      reportIssue("expected ';' or function body", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
   }
 
   void parseAggregate(const std::string &visibility) {
     const std::string kind = advance().text;
     const int line = tokens_[current_ - 1].line;
     const std::string name = consumeIdentifier();
+    if (name.empty()) {
+      reportIssue("expected identifier after '" + kind + "'", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
     const std::size_t signatureBegin = current_;
     collectUntilTopLevel({";", "{"}, false);
     std::string detail = "kind=" + kind;
@@ -6134,30 +7958,47 @@ private:
     clearPendingAttributes();
     emitGenericParams(name, signatureBegin, current_, line);
     if (kind == "interface") emitInterfaceParents(name, signatureBegin, current_, line);
-    if (match("{")) parseAggregateBlock(name, kind, line, true);
-    else match(";");
+    if (match("{")) {
+      parseAggregateBlock(name, kind, line, true);
+    } else if (!match(";")) {
+      reportIssue("expected ';' or body after " + kind + " declaration",
+                  currentLine(), eof() ? 1 : peek().column);
+    }
   }
 
   void parseImpl(bool trusted) {
     const int line = advance().line;
     const std::size_t begin = current_;
     collectUntilTopLevel({";", "{"}, false);
-    const std::string name = join(begin, current_);
+    const std::size_t genericEnd = findLeadingGenericEnd(begin, current_);
+    const bool hasGenericBinder = begin < current_ && tokens_[begin].text == "<" && genericEnd > begin &&
+                                  genericEnd <= current_ && tokens_[genericEnd - 1].text == ">";
+    const std::size_t targetBegin = hasGenericBinder ? genericEnd : begin;
+    const std::string name = join(targetBegin, current_);
+    if (name.empty()) {
+      reportIssue("expected impl target", line,
+                  begin < tokens_.size() ? tokens_[begin].column : 1);
+    }
     std::string detail = "kind=impl";
     if (trusted) detail += " trusted=true";
     appendPendingAttributes(detail);
     appendImplSignatureDetail(detail, begin, current_);
     add("item", moduleName_, name, detail, line);
     clearPendingAttributes();
-    const std::size_t forToken = findTopLevelToken(begin, current_, "for");
+    if (hasGenericBinder) emitGenericParams(name, begin, genericEnd, line);
+    const std::size_t forToken = findTopLevelToken(targetBegin, current_, "for");
     if (forToken < current_) {
-      emitType(name, "impl-interface", begin, forToken, line);
+      emitType(name, "impl-interface", targetBegin, forToken, line);
       emitType(name, "impl-for", forToken + 1, current_, line);
     } else {
-      emitType(name, "impl-target", begin, current_, line);
+      emitType(name, "impl-target", targetBegin, current_, line);
     }
-    if (match("{")) parseImplBlock(name, line, true);
-    else match(";");
+    if (match("{")) {
+      parseImplBlock(name, line, true);
+    } else if (!match(";")) {
+      reportIssue("expected ';' or impl body", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
   }
 
   void parseDestroy(const std::string &owner) {
@@ -6166,8 +8007,12 @@ private:
     appendPendingAttributes(detail);
     add("item", owner.empty() ? moduleName_ : owner, owner, detail, line);
     clearPendingAttributes();
-    if (match("{")) parseBlock(owner, line, true, "body");
-    else match(";");
+    if (match("{")) {
+      parseBlock(owner, line, true, "body");
+    } else if (!match(";")) {
+      reportIssue("expected ';' or destroy body", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
   }
 
   void appendPendingAttributes(std::string &detail) {
@@ -6237,8 +8082,17 @@ private:
 
   void appendImplSignatureDetail(std::string &detail, std::size_t begin, std::size_t end) const {
     const std::size_t genericEnd = findLeadingGenericEnd(begin, end);
+    std::size_t targetBegin = begin;
     if (begin < end && begin < tokens_.size() && tokens_[begin].text == "<" && genericEnd <= end) {
       detail += " generic=" + join(begin, genericEnd);
+      targetBegin = genericEnd;
+    }
+    const std::size_t forToken = findTopLevelToken(targetBegin, end, "for");
+    if (forToken < end) {
+      detail += " interface=" + join(targetBegin, forToken);
+      detail += " target=" + join(forToken + 1, end);
+    } else if (targetBegin < end) {
+      detail += " target=" + join(targetBegin, end);
     }
   }
 
@@ -6255,6 +8109,9 @@ private:
     if (itemOpen < end && itemOpen > begin && tokens_[itemOpen - 1].text == ".") pathEnd = itemOpen - 1;
     const std::string path = join(begin, pathEnd);
     if (path.empty()) return;
+    const auto pathSource = appendTypedSource(
+        zeno::stage0::SourceKind::ImportPath, moduleName_, begin, pathEnd,
+        "import", path, 0, typedFileSourceId_);
     add("import-path", moduleName_, path, "path=" + path, lineNo);
     emitPathSegments(moduleName_, "import", begin, pathEnd, lineNo);
     if (itemOpen >= end) return;
@@ -6263,6 +8120,8 @@ private:
     for (const auto &[itemBegin, itemEnd] : splitTopLevel(itemOpen + 1, itemClose, ",")) {
       const std::string item = join(itemBegin, itemEnd);
       if (item.empty()) continue;
+      appendTypedSource(zeno::stage0::SourceKind::ImportItem, moduleName_,
+                        itemBegin, itemEnd, "item", item, 0, pathSource);
       add("import-item", moduleName_, path + "." + item, "path=" + path + " item=" + item, tokens_[itemBegin].line);
     }
   }
@@ -6272,6 +8131,13 @@ private:
                            int lineNo,
                            bool alreadyConsumedOpen) {
     if (!alreadyConsumedOpen && !match("{")) return;
+    const std::size_t blockOpen = current_ == 0 ? 0 : current_ - 1;
+    const std::size_t blockClose =
+        findMatchingToken(blockOpen, tokens_.size(), "{", "}");
+    appendTypedSource(zeno::stage0::SourceKind::Block, owner, blockOpen,
+                      blockClose < tokens_.size() ? blockClose + 1
+                                                  : current_,
+                      aggregateKind, owner, 0, typedFileSourceId_);
     add("block", owner, owner, "kind=" + aggregateKind + " role=" + aggregateKind, lineNo);
     while (!eof() && !check("}")) {
       while (check("@")) skipAttribute();
@@ -6288,6 +8154,10 @@ private:
       if (memberBegin < memberEnd) {
         if (aggregateKind == "struct") {
           const std::size_t colon = findTopLevelToken(memberBegin, memberEnd, ":");
+          if (colon >= memberEnd) {
+            reportIssue("expected ':' in struct field", memberLine,
+                        tokens_[memberBegin].column);
+          }
           const std::string fieldName = colon < memberEnd ? join(memberBegin, colon) : join(memberBegin, memberEnd);
           std::string detail = "kind=struct-field field=" + fieldName;
           if (!visibility.empty()) detail += " visibility=" + visibility;
@@ -6296,6 +8166,10 @@ private:
           if (colon < memberEnd) emitType(owner + "." + fieldName, "field", colon + 1, memberEnd, memberLine);
         } else if (aggregateKind == "enum") {
           const std::string variantName = tokens_[memberBegin].text;
+          if (!isIdentifierLike(variantName)) {
+            reportIssue("expected enum variant name", memberLine,
+                        tokens_[memberBegin].column);
+          }
           std::string variantDetail = "kind=enum-variant variant=" + variantName + " text=" + join(memberBegin, memberEnd);
           const std::size_t paren = findTopLevelToken(memberBegin, memberEnd, "(");
           if (paren < memberEnd) {
@@ -6311,7 +8185,10 @@ private:
                     "index=" + std::to_string(payloadIndex) + " variant=" + variantName + " type=" + payloadType,
                     payloadBegin < tokens_.size() ? tokens_[payloadBegin].line : memberLine);
               }
-              emitType(owner + "." + variantName, "variant-payload", payloadBegin, payloadEnd, memberLine);
+              emitType(owner + "." + variantName + "." +
+                           std::to_string(payloadIndex),
+                       "variant-payload", payloadBegin, payloadEnd,
+                       memberLine);
               ++payloadIndex;
             }
           }
@@ -6342,15 +8219,28 @@ private:
             }
           }
           add("variant", owner, owner + "." + variantName, variantDetail, memberLine);
+        } else {
+          reportIssue("expected function declaration in interface body",
+                      memberLine, tokens_[memberBegin].column);
         }
       }
       if (check(",") || check(";")) advance();
     }
-    match("}");
+    if (!match("}")) {
+      reportIssue("expected '}' to close " + aggregateKind + " body",
+                  currentLine(), eof() ? 1 : peek().column);
+    }
   }
 
   void parseImplBlock(const std::string &owner, int lineNo, bool alreadyConsumedOpen) {
     if (!alreadyConsumedOpen && !match("{")) return;
+    const std::size_t blockOpen = current_ == 0 ? 0 : current_ - 1;
+    const std::size_t blockClose =
+        findMatchingToken(blockOpen, tokens_.size(), "{", "}");
+    appendTypedSource(zeno::stage0::SourceKind::Block, owner, blockOpen,
+                      blockClose < tokens_.size() ? blockClose + 1
+                                                  : current_,
+                      "impl", owner, 0, typedFileSourceId_);
     add("block", owner, owner, "kind=impl role=impl", lineNo);
     while (!eof() && !check("}")) {
       while (check("@")) skipAttribute();
@@ -6367,50 +8257,124 @@ private:
       } else if (check("extern")) {
         parseExtern(trusted);
       } else {
+        const SyntaxToken unexpected = peek();
+        reportIssue("unexpected token '" + unexpected.text +
+                        "' in impl body",
+                    unexpected.line,
+                    unexpected.column);
         collectUntilTopLevel({";", "}"}, false);
         if (check(";")) advance();
         if (check("}")) break;
       }
     }
-    match("}");
+    if (!match("}")) {
+      reportIssue("expected '}' to close impl body", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
   }
 
-  void parseBlock(const std::string &owner,
-                  int lineNo,
-                  bool alreadyConsumedOpen,
-                  const std::string &role = "body") {
-    if (!alreadyConsumedOpen && !match("{")) return;
+  std::string parseBlock(const std::string &owner,
+                         int lineNo,
+                         bool alreadyConsumedOpen,
+                         const std::string &role = "body") {
+    if (!alreadyConsumedOpen && !match("{")) return "";
     const std::string previousFunctionBodyId = activeFunctionBodyId_;
+    const std::string previousStatementBodyId = activeStatementBodyId_;
+    const auto previousStatementBodyKind = activeStatementBodyKind_;
+    const std::string previousStatementBodyRole = activeStatementBodyRole_;
     std::string detail = "kind=body";
     if (!role.empty()) detail += " role=" + role;
-    std::string functionBodyId;
+    std::string statementBodyId;
+    zeno::stage0::StatementBodyKind statementBodyKind =
+        zeno::stage0::StatementBodyKind::Unknown;
     if (current_ > 0 && tokens_[current_ - 1].text == "{") {
       const std::size_t close = findMatchingToken(current_ - 1, tokens_.size(), "{", "}");
       if (close < tokens_.size()) {
         detail += " endLine=" + std::to_string(tokens_[close].line);
-        if (role == "body") functionBodyId = functionBodyAstId(current_ - 1, close + 1);
+        if (role == "body") {
+          statementBodyId = functionBodyAstId(current_ - 1, close + 1);
+          statementBodyKind = zeno::stage0::StatementBodyKind::Function;
+        } else {
+          statementBodyId = blockAstId(current_ - 1, close + 1);
+          statementBodyKind = role == "block"
+                                  ? zeno::stage0::StatementBodyKind::Block
+                                  : zeno::stage0::StatementBodyKind::Control;
+        }
       }
     }
+    const std::size_t blockOpen = current_ == 0 ? 0 : current_ - 1;
+    const std::size_t blockClose =
+        findMatchingToken(blockOpen, tokens_.size(), "{", "}");
+    appendTypedSource(
+        zeno::stage0::SourceKind::Block, owner, blockOpen,
+        blockClose < tokens_.size() ? blockClose + 1 : current_, role, owner,
+        0, typedFileSourceId_, zeno::stage0::SourceAccessMode::Read,
+        zeno::stage0::SourceValueKind::None, std::nullopt, std::nullopt,
+        statementBodyId.empty()
+            ? std::optional<zeno::stage0::StatementBodyId>{}
+            : std::optional<zeno::stage0::StatementBodyId>{
+                  zeno::stage0::StatementBodyId{statementBodyId}});
     add("block", owner, owner, detail, lineNo);
-    if (role == "body" && !functionBodyId.empty()) {
-      activeFunctionBodyId_ = functionBodyId;
+    appendTypedStatementBody(
+        owner, statementBodyId, statementBodyKind, role, lineNo);
+    activeStatementBodyId_ = statementBodyId;
+    activeStatementBodyKind_ = statementBodyKind;
+    activeStatementBodyRole_ = role;
+    if (role == "body" && !statementBodyId.empty()) {
+      activeFunctionBodyId_ = statementBodyId;
       add("function-body",
           owner,
-          owner + "." + functionBodyId,
-          "bodyId=" + functionBodyId,
+          owner + "." + statementBodyId,
+          "bodyId=" + statementBodyId,
           lineNo);
     } else {
       activeFunctionBodyId_.clear();
     }
     while (!eof() && !check("}")) {
-      if (isItemKeyword(peek().text) && (peek().text != "const" && peek().text != "static")) {
+      const bool startsBlockExpression =
+          (check("trust") || check("async")) && check("{", 1);
+      if (!startsBlockExpression && isItemKeyword(peek().text) &&
+          (peek().text != "const" && peek().text != "static")) {
         parseItem(owner);
       } else {
         parseStatement(owner);
       }
     }
-    match("}");
+    if (!match("}")) {
+      reportIssue("expected '}' to close block", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
     activeFunctionBodyId_ = previousFunctionBodyId;
+    activeStatementBodyId_ = previousStatementBodyId;
+    activeStatementBodyKind_ = previousStatementBodyKind;
+    activeStatementBodyRole_ = previousStatementBodyRole;
+    return statementBodyId;
+  }
+
+  std::size_t genericAngleClose(std::size_t openIndex, std::size_t end) const {
+    if (openIndex >= end || openIndex >= tokens_.size() || tokens_[openIndex].text != "<" || openIndex == 0) {
+      return end;
+    }
+    const std::string &before = tokens_[openIndex - 1].text;
+    if (!isIdentifierLike(before) && before != ">" && before != "]" && before != ")") return end;
+    int depth = 0;
+    for (std::size_t i = openIndex; i < end && i < tokens_.size(); ++i) {
+      if (tokens_[i].text == "<") {
+        ++depth;
+      } else if (tokens_[i].text == ">") {
+        --depth;
+        if (depth != 0) continue;
+        if (i + 1 >= end) return i;
+        static const std::set<std::string> validAfter{
+            ".", "::", "(", ")", "[", "]", "{", "}", ",", ";", "=", "->", "=>", "as"};
+        return validAfter.count(tokens_[i + 1].text) ? i : end;
+      }
+    }
+    return end;
+  }
+
+  bool isGenericAngleOpen(std::size_t index, std::size_t end) const {
+    return genericAngleClose(index, end) < end;
   }
 
   std::size_t findTopLevelToken(std::size_t begin, std::size_t end, const std::string &needle) const {
@@ -6427,7 +8391,7 @@ private:
       else if (text == "}" && braceDepth > 0) --braceDepth;
       else if (text == "[") ++bracketDepth;
       else if (text == "]" && bracketDepth > 0) --bracketDepth;
-      else if (text == "<") ++angleDepth;
+      else if (text == "<" && (angleDepth > 0 || isGenericAngleOpen(i, end))) ++angleDepth;
       else if (text == ">" && angleDepth > 0) --angleDepth;
     }
     return end;
@@ -6448,7 +8412,7 @@ private:
       else if (text == "}" && braceDepth > 0) --braceDepth;
       else if (text == "[") ++bracketDepth;
       else if (text == "]" && bracketDepth > 0) --bracketDepth;
-      else if (text == "<") ++angleDepth;
+      else if (text == "<" && (angleDepth > 0 || isGenericAngleOpen(i, end))) ++angleDepth;
       else if (text == ">" && angleDepth > 0) --angleDepth;
     }
     return found;
@@ -6476,7 +8440,7 @@ private:
       else if (text == "}" && braceDepth > 0) --braceDepth;
       else if (text == "[") ++bracketDepth;
       else if (text == "]" && bracketDepth > 0) --bracketDepth;
-      else if (text == "<") ++angleDepth;
+      else if (text == "<" && (angleDepth > 0 || isGenericAngleOpen(i, end))) ++angleDepth;
       else if (text == ">" && angleDepth > 0) --angleDepth;
     }
     if (partBegin < end) ranges.push_back({partBegin, end});
@@ -6502,7 +8466,8 @@ private:
     };
     for (std::size_t i = begin; i < end && i < tokens_.size(); ++i) {
       const std::string &text = tokens_[i].text;
-      if (parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 && angleDepth == 0) {
+      const bool genericOpen = text == "<" && isGenericAngleOpen(i, end);
+      if (parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 && angleDepth == 0 && !genericOpen) {
         for (const auto &op : operators) {
           if (tokenMatches(i, op)) found = TopLevelOperator{i, operatorEnd(i, op), op};
         }
@@ -6513,7 +8478,7 @@ private:
       else if (text == "}" && braceDepth > 0) --braceDepth;
       else if (text == "[") ++bracketDepth;
       else if (text == "]" && bracketDepth > 0) --bracketDepth;
-      else if (text == "<") ++angleDepth;
+      else if (text == "<" && (angleDepth > 0 || genericOpen)) ++angleDepth;
       else if (text == ">" && angleDepth > 0) --angleDepth;
     }
     return found;
@@ -6523,13 +8488,28 @@ private:
                                                                  std::size_t end) const {
     static const std::vector<std::string> assignmentOps{
         "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="};
-    std::optional<TopLevelOperator> best;
-    for (const auto &op : assignmentOps) {
-      auto found = findLastTopLevelOperator(begin, end, {op});
-      if (!found || found->begin <= begin || found->end >= end) continue;
-      if (!best || found->begin < best->begin) best = *found;
+    int parenDepth = 0;
+    int braceDepth = 0;
+    int bracketDepth = 0;
+    int angleDepth = 0;
+    for (std::size_t i = begin; i < end && i < tokens_.size(); ++i) {
+      const std::string &text = tokens_[i].text;
+      const bool genericOpen = text == "<" && isGenericAngleOpen(i, end);
+      if (parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 && angleDepth == 0 && !genericOpen) {
+        for (const auto &op : assignmentOps) {
+          if (text == op && i > begin && i + 1 < end) return TopLevelOperator{i, i + 1, op};
+        }
+      }
+      if (text == "(") ++parenDepth;
+      else if (text == ")" && parenDepth > 0) --parenDepth;
+      else if (text == "{") ++braceDepth;
+      else if (text == "}" && braceDepth > 0) --braceDepth;
+      else if (text == "[") ++bracketDepth;
+      else if (text == "]" && bracketDepth > 0) --bracketDepth;
+      else if (text == "<" && (angleDepth > 0 || genericOpen)) ++angleDepth;
+      else if (text == ">" && angleDepth > 0) --angleDepth;
     }
-    return best;
+    return std::nullopt;
   }
 
   bool isFullyParenthesizedExpression(std::size_t begin, std::size_t end) const {
@@ -6567,6 +8547,9 @@ private:
     for (const auto &[segmentBegin, segmentEnd] : splitTopLevel(begin, pathEnd, ".")) {
       const std::string segment = join(segmentBegin, segmentEnd);
       if (segment.empty()) continue;
+      appendTypedSource(zeno::stage0::SourceKind::PathSegment, owner,
+                        segmentBegin, segmentEnd, role, segment, index,
+                        typedFileSourceId_);
       add("path-segment",
           owner,
           owner,
@@ -6587,6 +8570,11 @@ private:
     for (const auto &[parentBegin, parentEnd] : splitTopLevel(colon + 1, end, ",")) {
       const std::string parent = join(parentBegin, parentEnd);
       if (parent.empty()) continue;
+      appendTypedSource(zeno::stage0::SourceKind::InterfaceParent, owner,
+                        parentBegin, parentEnd, "interface-parent", parent,
+                        parentIndex, typedFileSourceId_,
+                        zeno::stage0::SourceAccessMode::Read,
+                        zeno::stage0::SourceValueKind::Type);
       add("interface-parent",
           owner,
           owner + "." + parent,
@@ -6608,6 +8596,11 @@ private:
     if (tokens_[begin].text == "mut" && begin + 1 < end) {
       const std::string text = join(begin + 1, end);
       if (!text.empty()) {
+        appendTypedSource(zeno::stage0::SourceKind::TypeComponent, owner,
+                          begin + 1, end, "access-target", text, 0,
+                          typedFileSourceId_,
+                          zeno::stage0::SourceAccessMode::Mut,
+                          zeno::stage0::SourceValueKind::Type);
         add("type-component",
             owner,
             owner,
@@ -6625,6 +8618,11 @@ private:
         for (const auto &[elementBegin, elementEnd] : splitTopLevel(begin + 1, close, ",")) {
           const std::string text = join(elementBegin, elementEnd);
           if (text.empty()) continue;
+          appendTypedSource(zeno::stage0::SourceKind::TypeComponent, owner,
+                            elementBegin, elementEnd, "tuple-element", text,
+                            index, typedFileSourceId_,
+                            zeno::stage0::SourceAccessMode::Read,
+                            zeno::stage0::SourceValueKind::Type);
           add("type-component",
               owner,
               owner,
@@ -6647,6 +8645,12 @@ private:
         const std::string text = join(argBegin, argEnd);
         if (text.empty()) continue;
         const bool isReturn = index + 1 == args.size();
+        appendTypedSource(zeno::stage0::SourceKind::TypeComponent, owner,
+                          argBegin, argEnd,
+                          isReturn ? "fn-return" : "fn-param", text, index,
+                          typedFileSourceId_,
+                          zeno::stage0::SourceAccessMode::Read,
+                          zeno::stage0::SourceValueKind::Type);
         add("type-component",
             owner,
             owner,
@@ -6687,6 +8691,16 @@ private:
     for (const auto &[argBegin, argEnd] : splitTopLevel(genericOpen + 1, genericClose, ",")) {
       const std::string text = join(argBegin, argEnd);
       if (text.empty()) continue;
+      const auto expressionKind = typedExpressionKind(argBegin, argEnd);
+      const bool expressionArgument =
+          expressionKind != zeno::stage0::ExpressionKind::Unknown &&
+          expressionKind != zeno::stage0::ExpressionKind::Name;
+      appendTypedSource(
+          zeno::stage0::SourceKind::GenericArgument, owner, argBegin, argEnd,
+          role, text, index, typedFileSourceId_,
+          zeno::stage0::SourceAccessMode::Read,
+          expressionArgument ? zeno::stage0::SourceValueKind::Expression
+                             : zeno::stage0::SourceValueKind::Type);
       add("generic-arg",
           owner,
           owner,
@@ -6724,6 +8738,14 @@ private:
       for (const auto &[altBegin, altEnd] : alternatives) {
         const std::string altText = join(altBegin, altEnd);
         if (!altText.empty()) {
+          appendTypedSource(zeno::stage0::SourceKind::PatternAlternative,
+                            owner, altBegin, altEnd, role, altText, index,
+                            typedFileSourceId_,
+                            zeno::stage0::SourceAccessMode::Read,
+                            zeno::stage0::SourceValueKind::None,
+                            std::nullopt, std::nullopt, std::nullopt,
+                            std::nullopt, std::nullopt,
+                            std::optional<zeno::stage0::PatternId>{});
           add("pattern-alt",
               owner,
               owner,
@@ -6749,6 +8771,9 @@ private:
           const std::string fieldName = colon < fieldEnd ? join(fieldBegin, colon) : fieldText;
           const std::size_t patternBegin = colon < fieldEnd ? colon + 1 : fieldBegin;
           const std::string patternText = join(patternBegin, fieldEnd);
+          appendTypedSource(zeno::stage0::SourceKind::PatternField, owner,
+                            fieldBegin, fieldEnd, role, fieldName, index,
+                            typedFileSourceId_);
           add("pattern-field",
               owner,
               owner,
@@ -6770,6 +8795,9 @@ private:
         for (const auto &[elementBegin, elementEnd] : splitTopLevel(paren + 1, close, ",")) {
           const std::string elementText = join(elementBegin, elementEnd);
           if (elementText.empty()) continue;
+          appendTypedSource(zeno::stage0::SourceKind::PatternElement, owner,
+                            elementBegin, elementEnd, role, elementText,
+                            index, typedFileSourceId_);
           add("pattern-element",
               owner,
               owner,
@@ -6793,11 +8821,17 @@ private:
       const std::string lower = join(begin, rangeOp);
       const std::string upper = join(rangeOp + 1, end);
       if (!lower.empty()) {
+        appendTypedSource(zeno::stage0::SourceKind::PatternBound, owner,
+                          begin, rangeOp, "lower", lower, 0,
+                          typedFileSourceId_);
         add("pattern-bound", owner, owner,
             "role=" + role + " side=lower op=" + op + " text=" + lower + " parent=" + parent,
             begin < tokens_.size() ? tokens_[begin].line : lineNo);
       }
       if (!upper.empty()) {
+        appendTypedSource(zeno::stage0::SourceKind::PatternBound, owner,
+                          rangeOp + 1, end, "upper", upper, 1,
+                          typedFileSourceId_);
         add("pattern-bound", owner, owner,
             "role=" + role + " side=upper op=" + op + " text=" + upper + " parent=" + parent,
             rangeOp + 1 < tokens_.size() ? tokens_[rangeOp + 1].line : lineNo);
@@ -6805,6 +8839,8 @@ private:
     }
 
     const std::string kind = syntaxPatternKind(text);
+    appendTypedSource(zeno::stage0::SourceKind::PatternAtom, owner, begin, end,
+                      role, text, 0, typedFileSourceId_);
     add("pattern-atom",
         owner,
         owner,
@@ -6832,16 +8868,20 @@ private:
         if (!paramName.empty()) detail += " name=" + paramName;
         if (colon < paramEnd) {
           detail += " type=" + join(colon + 1, paramEnd);
-          emitType(owner, "generic-const", colon + 1, paramEnd, tokens_[paramBegin].line);
         }
       } else {
         if (colon < paramEnd) {
           detail += " constraint=" + join(colon + 1, paramEnd);
-          emitType(owner, "generic-bound", colon + 1, paramEnd, tokens_[paramBegin].line);
         }
         if (!paramName.empty()) detail += " name=" + paramName;
       }
       add("generic-param", owner, owner, detail, tokens_[paramBegin].line);
+      const std::string parameterOwner = owner + "." + paramName;
+      if (colon < paramEnd) {
+        emitType(parameterOwner,
+                 constParam ? "generic-const" : "generic-bound", colon + 1,
+                 paramEnd, tokens_[paramBegin].line);
+      }
     }
   }
 
@@ -6909,9 +8949,24 @@ private:
           "kind=value mode=" + mode + " name=" + name +
               " index=" + std::to_string(index) + " type=" + type,
           tokens_[paramBegin].line);
-      if (colon < paramEnd) emitType(owner, "param", colon + 1, paramEnd, tokens_[paramBegin].line);
+      if (colon < paramEnd) {
+        emitType(owner + "." + name, "param", colon + 1, paramEnd,
+                 tokens_[paramBegin].line);
+      }
       ++index;
     }
+  }
+
+  std::size_t argumentExpressionBegin(std::size_t argBeginRaw, std::size_t argEnd) const {
+    if (argBeginRaw >= argEnd || (tokens_[argBeginRaw].text != "mut" && tokens_[argBeginRaw].text != "move")) {
+      return argBeginRaw;
+    }
+    const std::size_t argBegin = argBeginRaw + 1;
+    if (tokens_[argBeginRaw].text == "move" && argBegin < argEnd && tokens_[argBegin].text == "(") {
+      const std::size_t close = findMatchingToken(argBegin, argEnd, "(", ")");
+      if (close < argEnd && isClosureParamList(argBegin, close, argBeginRaw, argEnd)) return argBeginRaw;
+    }
+    return argBegin;
   }
 
   void emitArguments(const std::string &owner,
@@ -6924,12 +8979,7 @@ private:
       std::size_t argBegin = argBeginRaw;
       std::string mode = "read";
       if (tokens_[argBegin].text == "mut" || tokens_[argBegin].text == "move") mode = tokens_[argBegin++].text;
-      bool modePrefixesClosure = false;
-      if (mode == "move" && argBegin < argEnd && tokens_[argBegin].text == "(") {
-        const std::size_t close = findMatchingToken(argBegin, argEnd, "(", ")");
-        modePrefixesClosure = close < argEnd && isClosureParamList(argBegin, close, argBeginRaw, argEnd);
-      }
-      const std::size_t exprBegin = modePrefixesClosure ? argBeginRaw : argBegin;
+      const std::size_t exprBegin = argumentExpressionBegin(argBeginRaw, argEnd);
       const std::string expr = exprFact(exprBegin, argEnd);
       add("arg",
           owner,
@@ -6973,10 +9023,60 @@ private:
       const std::string pattern = join(paramBegin, patternEnd);
       std::string detail = "pattern=" + pattern;
       if (colon < paramEnd) detail += " type=" + join(colon + 1, paramEnd);
+      appendTypedSource(
+          zeno::stage0::SourceKind::ClosureParameter, owner, paramBegin,
+          paramEnd, "parameter", pattern, 0, typedFileSourceId_,
+          zeno::stage0::SourceAccessMode::Read,
+          colon < paramEnd ? zeno::stage0::SourceValueKind::Type
+                           : zeno::stage0::SourceValueKind::None);
       add("closure-param", owner, owner, detail, tokens_[paramBegin].line);
       emitPattern(owner, "closure-param", paramBegin, patternEnd, tokens_[paramBegin].line);
       if (colon < paramEnd) emitType(owner, "closure-param", colon + 1, paramEnd, tokens_[paramBegin].line);
     }
+  }
+
+  std::optional<std::pair<std::size_t, std::size_t>>
+  controlStatementSubjectRange(std::size_t begin, std::size_t end) const {
+    if (begin >= end) return std::nullopt;
+    const std::string &kind = tokens_[begin].text;
+    if (kind == "if" || kind == "while") {
+      if (begin + 1 >= end || tokens_[begin + 1].text != "(") {
+        return std::nullopt;
+      }
+      const std::size_t close =
+          findMatchingToken(begin + 1, end, "(", ")");
+      if (close >= end || begin + 2 >= close) return std::nullopt;
+      const std::size_t isToken =
+          findTopLevelToken(begin + 2, close, "is");
+      return std::make_pair(begin + 2,
+                            isToken < close ? isToken : close);
+    }
+    if (kind == "for") {
+      if (begin + 1 >= end || tokens_[begin + 1].text != "(") {
+        return std::nullopt;
+      }
+      const std::size_t close =
+          findMatchingToken(begin + 1, end, "(", ")");
+      const std::size_t inToken =
+          close < end ? findTopLevelToken(begin + 2, close, "in") : close;
+      if (close >= end || inToken >= close || inToken + 1 >= close) {
+        return std::nullopt;
+      }
+      return std::make_pair(inToken + 1, close);
+    }
+    if (kind == "match") {
+      std::size_t subjectBegin = begin + 1;
+      if (subjectBegin < end &&
+          (tokens_[subjectBegin].text == "move" ||
+           tokens_[subjectBegin].text == "mut")) {
+        ++subjectBegin;
+      }
+      const std::size_t block =
+          findTopLevelToken(subjectBegin, end, "{");
+      if (subjectBegin >= block || block > end) return std::nullopt;
+      return std::make_pair(subjectBegin, block);
+    }
+    return std::nullopt;
   }
 
   void emitClosureBodyStatementRange(const std::string &owner,
@@ -6990,10 +9090,16 @@ private:
     const std::string stmtId = closureStmtAstId(begin, end);
     const std::string syntaxName = parentClosureId.empty() ? owner : owner + "." + stmtId;
     const auto withClosureBodyIds = [&](std::string detail) {
+      std::string trailingExprId;
+      const std::size_t exprIdPos = detail.rfind(" exprId=");
+      if (!startsWith(detail, "kind=assign") && exprIdPos != std::string::npos) {
+        trailingExprId = detail.substr(exprIdPos);
+        detail.erase(exprIdPos);
+      }
       if (!parentClosureId.empty()) {
         detail += " parentClosureId=" + parentClosureId + " stmtId=" + stmtId;
       }
-      return detail;
+      return detail + trailingExprId;
     };
     if (tokens_[begin].text == "val" || tokens_[begin].text == "var" || tokens_[begin].text == "const") {
       const std::string mode = tokens_[begin].text;
@@ -7007,7 +9113,10 @@ private:
       if (!name.empty()) detail += " name=" + name;
       if (pattern != name) detail += " pattern=" + pattern;
       if (colon < patternEnd) detail += " type=" + join(colon + 1, patternEnd);
-      if (equals < end && equals + 1 < end) detail += " expr=" + exprFact(equals + 1, end);
+      if (equals < end && equals + 1 < end) {
+        detail += " expr=" + exprFact(equals + 1, end) +
+                  " exprId=" + exprAstId(equals + 1, end);
+      }
       add("closure-body-stmt", owner, syntaxName, withClosureBodyIds(detail), line);
       emitPattern(owner, "closure-body-" + mode, patternBegin, colon < patternEnd ? colon : patternEnd, line);
       if (colon < patternEnd) emitType(owner, "closure-body-local", colon + 1, patternEnd, line);
@@ -7017,21 +9126,28 @@ private:
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("closure-body-stmt", owner, syntaxName, withClosureBodyIds("kind=return expr=" + expr), line);
+      add("closure-body-stmt", owner, syntaxName,
+          withClosureBodyIds("kind=return expr=" + expr +
+                             (exprBegin < end ? " exprId=" + exprAstId(exprBegin, end) : "")), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
     }
     if (tokens_[begin].text == "try") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("closure-body-stmt", owner, syntaxName, withClosureBodyIds("kind=try expr=" + expr), line);
+      add("closure-body-stmt", owner, syntaxName,
+          withClosureBodyIds("kind=try expr=" + expr +
+                             (exprBegin < end ? " exprId=" + exprAstId(exprBegin, end) : "")), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
     }
     if (tokens_[begin].text == "break") {
       const std::size_t exprBegin = begin + 1;
       std::string detail = "kind=break";
-      if (exprBegin < end) detail += " expr=" + exprFact(exprBegin, end);
+      if (exprBegin < end) {
+        detail += " expr=" + exprFact(exprBegin, end) +
+                  " exprId=" + exprAstId(exprBegin, end);
+      }
       add("closure-body-stmt", owner, syntaxName, withClosureBodyIds(detail), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
@@ -7043,8 +9159,14 @@ private:
     if (tokens_[begin].text == "if" || tokens_[begin].text == "while" ||
         tokens_[begin].text == "for" || tokens_[begin].text == "match") {
       const std::string kind = tokens_[begin].text;
+      const auto subject = controlStatementSubjectRange(begin, end);
+      const std::size_t subjectBegin = subject ? subject->first : begin;
+      const std::size_t subjectEnd = subject ? subject->second : end;
       add("closure-body-stmt", owner, syntaxName,
-          withClosureBodyIds("kind=" + kind + " expr=" + exprFact(begin, end)), line);
+          withClosureBodyIds("kind=" + kind +
+                             " expr=" + exprFact(subjectBegin, subjectEnd) +
+                             " exprId=" +
+                             exprAstId(subjectBegin, subjectEnd)), line);
       emitExpression(owner, begin, end, line);
       return;
     }
@@ -7053,12 +9175,15 @@ private:
       const std::string expr = assignment->end < end ? exprFact(assignment->end, end) : "unit";
       const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
       add("closure-body-stmt", owner, syntaxName,
-          withClosureBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr + " sourceExpr=" + sourceExpr),
+          withClosureBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr +
+                             " sourceExpr=" + sourceExpr + " exprId=" + exprAstId(begin, end)),
           line);
-      if (assignment->end < end) emitExpression(owner, assignment->end, end, line);
+      emitExpression(owner, begin, end, line);
       return;
     }
-    add("closure-body-stmt", owner, syntaxName, withClosureBodyIds("kind=expr expr=" + exprFact(begin, end)), line);
+    add("closure-body-stmt", owner, syntaxName,
+        withClosureBodyIds("kind=expr expr=" + exprFact(begin, end) +
+                           " exprId=" + exprAstId(begin, end)), line);
     emitExpression(owner, begin, end, line);
   }
 
@@ -7082,10 +9207,16 @@ private:
     const std::string stmtId = asyncBodyStmtAstId(begin, end);
     const std::string syntaxName = parentAsyncBodyId.empty() ? owner : owner + "." + stmtId;
     const auto withAsyncBodyIds = [&](std::string detail) {
+      std::string trailingExprId;
+      const std::size_t exprIdPos = detail.rfind(" exprId=");
+      if (!startsWith(detail, "kind=assign") && exprIdPos != std::string::npos) {
+        trailingExprId = detail.substr(exprIdPos);
+        detail.erase(exprIdPos);
+      }
       if (!parentAsyncBodyId.empty()) {
         detail += " parentAsyncBodyId=" + parentAsyncBodyId + " stmtId=" + stmtId;
       }
-      return detail;
+      return detail + trailingExprId;
     };
     if (tokens_[begin].text == "val" || tokens_[begin].text == "var" || tokens_[begin].text == "const") {
       const std::string mode = tokens_[begin].text;
@@ -7099,7 +9230,10 @@ private:
       if (!name.empty()) detail += " name=" + name;
       if (pattern != name) detail += " pattern=" + pattern;
       if (colon < patternEnd) detail += " type=" + join(colon + 1, patternEnd);
-      if (equals < end && equals + 1 < end) detail += " expr=" + exprFact(equals + 1, end);
+      if (equals < end && equals + 1 < end) {
+        detail += " expr=" + exprFact(equals + 1, end) +
+                  " exprId=" + exprAstId(equals + 1, end);
+      }
       add("async-body-stmt", owner, syntaxName, withAsyncBodyIds(detail), line);
       emitPattern(owner, "async-body-" + mode, patternBegin, colon < patternEnd ? colon : patternEnd, line);
       if (colon < patternEnd) emitType(owner, "async-body-local", colon + 1, patternEnd, line);
@@ -7109,21 +9243,28 @@ private:
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("async-body-stmt", owner, syntaxName, withAsyncBodyIds("kind=return expr=" + expr), line);
+      add("async-body-stmt", owner, syntaxName,
+          withAsyncBodyIds("kind=return expr=" + expr +
+                           (exprBegin < end ? " exprId=" + exprAstId(exprBegin, end) : "")), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
     }
     if (tokens_[begin].text == "try") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("async-body-stmt", owner, syntaxName, withAsyncBodyIds("kind=try expr=" + expr), line);
+      add("async-body-stmt", owner, syntaxName,
+          withAsyncBodyIds("kind=try expr=" + expr +
+                           (exprBegin < end ? " exprId=" + exprAstId(exprBegin, end) : "")), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
     }
     if (tokens_[begin].text == "break") {
       const std::size_t exprBegin = begin + 1;
       std::string detail = "kind=break";
-      if (exprBegin < end) detail += " expr=" + exprFact(exprBegin, end);
+      if (exprBegin < end) {
+        detail += " expr=" + exprFact(exprBegin, end) +
+                  " exprId=" + exprAstId(exprBegin, end);
+      }
       add("async-body-stmt", owner, syntaxName, withAsyncBodyIds(detail), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
@@ -7135,8 +9276,14 @@ private:
     if (tokens_[begin].text == "if" || tokens_[begin].text == "while" ||
         tokens_[begin].text == "for" || tokens_[begin].text == "match") {
       const std::string kind = tokens_[begin].text;
+      const auto subject = controlStatementSubjectRange(begin, end);
+      const std::size_t subjectBegin = subject ? subject->first : begin;
+      const std::size_t subjectEnd = subject ? subject->second : end;
       add("async-body-stmt", owner, syntaxName,
-          withAsyncBodyIds("kind=" + kind + " expr=" + exprFact(begin, end)), line);
+          withAsyncBodyIds("kind=" + kind +
+                           " expr=" + exprFact(subjectBegin, subjectEnd) +
+                           " exprId=" +
+                           exprAstId(subjectBegin, subjectEnd)), line);
       emitExpression(owner, begin, end, line);
       return;
     }
@@ -7145,12 +9292,15 @@ private:
       const std::string expr = assignment->end < end ? exprFact(assignment->end, end) : "unit";
       const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
       add("async-body-stmt", owner, syntaxName,
-          withAsyncBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr + " sourceExpr=" + sourceExpr),
+          withAsyncBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr +
+                           " sourceExpr=" + sourceExpr + " exprId=" + exprAstId(begin, end)),
           line);
-      if (assignment->end < end) emitExpression(owner, assignment->end, end, line);
+      emitExpression(owner, begin, end, line);
       return;
     }
-    add("async-body-stmt", owner, syntaxName, withAsyncBodyIds("kind=expr expr=" + exprFact(begin, end)), line);
+    add("async-body-stmt", owner, syntaxName,
+        withAsyncBodyIds("kind=expr expr=" + exprFact(begin, end) +
+                         " exprId=" + exprAstId(begin, end)), line);
     emitExpression(owner, begin, end, line);
   }
 
@@ -7173,10 +9323,16 @@ private:
     const int line = tokens_[begin].line;
     const std::string stmtId = blockStmtAstId(begin, end);
     auto withBlockFields = [&](std::string detail) {
+      std::string trailingExprId;
+      const std::size_t exprIdPos = detail.rfind(" exprId=");
+      if (!startsWith(detail, "kind=assign") && exprIdPos != std::string::npos) {
+        trailingExprId = detail.substr(exprIdPos);
+        detail.erase(exprIdPos);
+      }
       if (!parentBlockId.empty()) {
         detail += " parentBlockId=" + parentBlockId + " stmtId=" + stmtId;
       }
-      return detail;
+      return detail + trailingExprId;
     };
     if (tokens_[begin].text == "val" || tokens_[begin].text == "var" || tokens_[begin].text == "const") {
       const std::string mode = tokens_[begin].text;
@@ -7190,7 +9346,10 @@ private:
       if (!name.empty()) detail += " name=" + name;
       if (pattern != name) detail += " pattern=" + pattern;
       if (colon < patternEnd) detail += " type=" + join(colon + 1, patternEnd);
-      if (equals < end && equals + 1 < end) detail += " expr=" + exprFact(equals + 1, end);
+      if (equals < end && equals + 1 < end) {
+        detail += " expr=" + exprFact(equals + 1, end) +
+                  " exprId=" + exprAstId(equals + 1, end);
+      }
       add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields(detail), line);
       emitPattern(owner, "block-body-" + mode, patternBegin, colon < patternEnd ? colon : patternEnd, line);
       if (colon < patternEnd) emitType(owner, "block-body-local", colon + 1, patternEnd, line);
@@ -7200,21 +9359,28 @@ private:
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields("kind=return expr=" + expr), line);
+      add("block-body-stmt", owner, owner + "." + stmtId,
+          withBlockFields("kind=return expr=" + expr +
+                          (exprBegin < end ? " exprId=" + exprAstId(exprBegin, end) : "")), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
     }
     if (tokens_[begin].text == "try") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields("kind=try expr=" + expr), line);
+      add("block-body-stmt", owner, owner + "." + stmtId,
+          withBlockFields("kind=try expr=" + expr +
+                          (exprBegin < end ? " exprId=" + exprAstId(exprBegin, end) : "")), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
     }
     if (tokens_[begin].text == "break") {
       const std::size_t exprBegin = begin + 1;
       std::string detail = "kind=break";
-      if (exprBegin < end) detail += " expr=" + exprFact(exprBegin, end);
+      if (exprBegin < end) {
+        detail += " expr=" + exprFact(exprBegin, end) +
+                  " exprId=" + exprAstId(exprBegin, end);
+      }
       add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields(detail), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
@@ -7226,8 +9392,14 @@ private:
     if (tokens_[begin].text == "if" || tokens_[begin].text == "while" ||
         tokens_[begin].text == "for" || tokens_[begin].text == "match") {
       const std::string kind = tokens_[begin].text;
+      const auto subject = controlStatementSubjectRange(begin, end);
+      const std::size_t subjectBegin = subject ? subject->first : begin;
+      const std::size_t subjectEnd = subject ? subject->second : end;
       add("block-body-stmt", owner, owner + "." + stmtId,
-          withBlockFields("kind=" + kind + " expr=" + exprFact(begin, end)), line);
+          withBlockFields("kind=" + kind +
+                          " expr=" + exprFact(subjectBegin, subjectEnd) +
+                          " exprId=" +
+                          exprAstId(subjectBegin, subjectEnd)), line);
       emitExpression(owner, begin, end, line);
       return;
     }
@@ -7236,12 +9408,15 @@ private:
       const std::string expr = assignment->end < end ? exprFact(assignment->end, end) : "unit";
       const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
       add("block-body-stmt", owner, owner + "." + stmtId,
-          withBlockFields("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr + " sourceExpr=" + sourceExpr),
+          withBlockFields("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr +
+                          " sourceExpr=" + sourceExpr + " exprId=" + exprAstId(begin, end)),
           line);
-      if (assignment->end < end) emitExpression(owner, assignment->end, end, line);
+      emitExpression(owner, begin, end, line);
       return;
     }
-    add("block-body-stmt", owner, owner + "." + stmtId, withBlockFields("kind=expr expr=" + exprFact(begin, end)), line);
+    add("block-body-stmt", owner, owner + "." + stmtId,
+        withBlockFields("kind=expr expr=" + exprFact(begin, end) +
+                        " exprId=" + exprAstId(begin, end)), line);
     emitExpression(owner, begin, end, line);
   }
 
@@ -7265,10 +9440,16 @@ private:
     const std::string stmtId = trustBodyStmtAstId(begin, end);
     const std::string syntaxName = parentTrustBodyId.empty() ? owner : owner + "." + stmtId;
     const auto withTrustBodyIds = [&](std::string detail) {
+      std::string trailingExprId;
+      const std::size_t exprIdPos = detail.rfind(" exprId=");
+      if (!startsWith(detail, "kind=assign") && exprIdPos != std::string::npos) {
+        trailingExprId = detail.substr(exprIdPos);
+        detail.erase(exprIdPos);
+      }
       if (!parentTrustBodyId.empty()) {
         detail += " parentTrustBodyId=" + parentTrustBodyId + " stmtId=" + stmtId;
       }
-      return detail;
+      return detail + trailingExprId;
     };
     if (tokens_[begin].text == "val" || tokens_[begin].text == "var" || tokens_[begin].text == "const") {
       const std::string mode = tokens_[begin].text;
@@ -7282,7 +9463,10 @@ private:
       if (!name.empty()) detail += " name=" + name;
       if (pattern != name) detail += " pattern=" + pattern;
       if (colon < patternEnd) detail += " type=" + join(colon + 1, patternEnd);
-      if (equals < end && equals + 1 < end) detail += " expr=" + exprFact(equals + 1, end);
+      if (equals < end && equals + 1 < end) {
+        detail += " expr=" + exprFact(equals + 1, end) +
+                  " exprId=" + exprAstId(equals + 1, end);
+      }
       add("trust-body-stmt", owner, syntaxName, withTrustBodyIds(detail), line);
       emitPattern(owner, "trust-body-" + mode, patternBegin, colon < patternEnd ? colon : patternEnd, line);
       if (colon < patternEnd) emitType(owner, "trust-body-local", colon + 1, patternEnd, line);
@@ -7292,21 +9476,28 @@ private:
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("trust-body-stmt", owner, syntaxName, withTrustBodyIds("kind=return expr=" + expr), line);
+      add("trust-body-stmt", owner, syntaxName,
+          withTrustBodyIds("kind=return expr=" + expr +
+                           (exprBegin < end ? " exprId=" + exprAstId(exprBegin, end) : "")), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
     }
     if (tokens_[begin].text == "try") {
       const std::size_t exprBegin = begin + 1;
       const std::string expr = exprBegin < end ? exprFact(exprBegin, end) : "unit";
-      add("trust-body-stmt", owner, syntaxName, withTrustBodyIds("kind=try expr=" + expr), line);
+      add("trust-body-stmt", owner, syntaxName,
+          withTrustBodyIds("kind=try expr=" + expr +
+                           (exprBegin < end ? " exprId=" + exprAstId(exprBegin, end) : "")), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
     }
     if (tokens_[begin].text == "break") {
       const std::size_t exprBegin = begin + 1;
       std::string detail = "kind=break";
-      if (exprBegin < end) detail += " expr=" + exprFact(exprBegin, end);
+      if (exprBegin < end) {
+        detail += " expr=" + exprFact(exprBegin, end) +
+                  " exprId=" + exprAstId(exprBegin, end);
+      }
       add("trust-body-stmt", owner, syntaxName, withTrustBodyIds(detail), line);
       if (exprBegin < end) emitExpression(owner, exprBegin, end, line);
       return;
@@ -7318,8 +9509,14 @@ private:
     if (tokens_[begin].text == "if" || tokens_[begin].text == "while" ||
         tokens_[begin].text == "for" || tokens_[begin].text == "match") {
       const std::string kind = tokens_[begin].text;
+      const auto subject = controlStatementSubjectRange(begin, end);
+      const std::size_t subjectBegin = subject ? subject->first : begin;
+      const std::size_t subjectEnd = subject ? subject->second : end;
       add("trust-body-stmt", owner, syntaxName,
-          withTrustBodyIds("kind=" + kind + " expr=" + exprFact(begin, end)), line);
+          withTrustBodyIds("kind=" + kind +
+                           " expr=" + exprFact(subjectBegin, subjectEnd) +
+                           " exprId=" +
+                           exprAstId(subjectBegin, subjectEnd)), line);
       emitExpression(owner, begin, end, line);
       return;
     }
@@ -7328,12 +9525,15 @@ private:
       const std::string expr = assignment->end < end ? exprFact(assignment->end, end) : "unit";
       const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
       add("trust-body-stmt", owner, syntaxName,
-          withTrustBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr + " sourceExpr=" + sourceExpr),
+          withTrustBodyIds("kind=assign target=" + target + " op=" + assignment->text + " expr=" + expr +
+                           " sourceExpr=" + sourceExpr + " exprId=" + exprAstId(begin, end)),
           line);
-      if (assignment->end < end) emitExpression(owner, assignment->end, end, line);
+      emitExpression(owner, begin, end, line);
       return;
     }
-    add("trust-body-stmt", owner, syntaxName, withTrustBodyIds("kind=expr expr=" + exprFact(begin, end)), line);
+    add("trust-body-stmt", owner, syntaxName,
+        withTrustBodyIds("kind=expr expr=" + exprFact(begin, end) +
+                         " exprId=" + exprAstId(begin, end)), line);
     emitExpression(owner, begin, end, line);
   }
 
@@ -7496,7 +9696,7 @@ private:
                        std::size_t begin,
                        std::size_t end,
                        int lineNo) {
-    const std::size_t bracket = findTopLevelToken(begin, end, "[");
+    const std::size_t bracket = findLastTopLevelToken(begin, end, "[");
     if (bracket >= end) return;
     const std::size_t close = findMatchingToken(bracket, end, "[", "]");
     if (close >= end) return;
@@ -7507,6 +9707,7 @@ private:
         owner,
         "base=" + base + " index=" + exprFact(bracket + 1, close),
         lineNo);
+    emitExpression(owner, begin, bracket, lineNo);
     emitExpression(owner, bracket + 1, close, tokens_[bracket].line);
   }
 
@@ -7600,12 +9801,7 @@ private:
       std::size_t argBegin = argBeginRaw;
       std::string mode = "read";
       if (tokens_[argBegin].text == "mut" || tokens_[argBegin].text == "move") mode = tokens_[argBegin++].text;
-      bool modePrefixesClosure = false;
-      if (mode == "move" && argBegin < argEnd && tokens_[argBegin].text == "(") {
-        const std::size_t close = findMatchingToken(argBegin, argEnd, "(", ")");
-        modePrefixesClosure = close < argEnd && isClosureParamList(argBegin, close, argBeginRaw, argEnd);
-      }
-      const std::size_t exprBegin = modePrefixesClosure ? argBeginRaw : argBegin;
+      const std::size_t exprBegin = argumentExpressionBegin(argBeginRaw, argEnd);
       args.push_back(CallArgumentFact{exprFact(exprBegin, argEnd), join(exprBegin, argEnd), mode});
     }
     detail = "argCount=" + std::to_string(args.size());
@@ -7640,6 +9836,26 @@ private:
     if (close < end) emitArguments(owner, paren + 1, close, tokens_[paren].line);
   }
 
+  void emitIndirectCall(const std::string &owner,
+                        std::size_t begin,
+                        std::size_t end,
+                        int lineNo,
+                        const std::string &fact) {
+    if (fact != "call-expr") return;
+    const std::size_t paren = findLastTopLevelToken(begin, end, "(");
+    if (paren <= begin || paren >= end) return;
+    const std::size_t close = findMatchingToken(paren, end, "(", ")");
+    if (close >= end || close + 1 != end) return;
+    const std::string calleeExpr = exprFact(begin, paren);
+    add("indirect-call",
+        owner,
+        owner + "." + exprAstId(begin, end),
+        "calleeExpr=" + calleeExpr + " " + callArgumentDetail(paren + 1, close),
+        lineNo);
+    emitExpression(owner, begin, paren, lineNo);
+    emitArguments(owner, paren + 1, close, tokens_[paren].line);
+  }
+
   void emitTypeStaticCall(const std::string &owner,
                           std::size_t begin,
                           std::size_t end,
@@ -7668,7 +9884,19 @@ private:
                               std::size_t end,
                               int lineNo,
                               const std::string &fact) {
-    if (startsWith(fact, "binary:")) {
+    if (startsWith(fact, "assignment:")) {
+      const std::string op = fact.substr(11);
+      const auto found = findTopLevelAssignmentOperator(begin, end);
+      if (!found || found->text != op) return;
+      add("assignment-expr",
+          owner,
+          owner + "." + exprAstId(begin, end),
+          "op=" + op + " target=" + exprFact(begin, found->begin) +
+              " value=" + exprFact(found->end, end),
+          lineNo);
+      emitExpression(owner, begin, found->begin, lineNo);
+      emitExpression(owner, found->end, end, lineNo);
+    } else if (startsWith(fact, "binary:")) {
       const std::string op = fact.substr(7);
       const auto found = findLastTopLevelOperator(begin, end, {op});
       if (!found || found->begin <= begin || found->end >= end) return;
@@ -7700,7 +9928,7 @@ private:
           lineNo);
       emitExpression(owner, begin + 1, end, lineNo);
     } else if (startsWith(fact, "cast:")) {
-      const std::size_t asToken = findTopLevelToken(begin, end, "as");
+      const std::size_t asToken = findLastTopLevelToken(begin, end, "as");
       if (asToken <= begin || asToken >= end) return;
       add("cast-expr",
           owner,
@@ -7772,7 +10000,13 @@ private:
       const std::size_t exprBegin = begin < end && tokens_[begin].text == mode ? begin + 1 : begin;
       const std::string operand = fact.substr(mode.size() + 1);
       add("access-expr", owner, owner, "mode=" + mode + " operand=" + operand, lineNo);
-      if (exprBegin < end && !startsWith(operand, "method-call:")) emitExpression(owner, exprBegin, end, lineNo);
+      if (exprBegin < end) {
+        if (startsWith(operand, "method-call:")) {
+          emitExprAstNodeOnly(owner, exprBegin, end, lineNo);
+        } else {
+          emitExpression(owner, exprBegin, end, lineNo);
+        }
+      }
     } else if (fact == "async-block") {
       const bool moveCapture = begin + 1 < end && tokens_[begin].text == "async" && tokens_[begin + 1].text == "move";
       const std::size_t blockBegin = findTopLevelToken(begin, end, "{");
@@ -7848,6 +10082,15 @@ private:
             "kind=pattern scrutinee=" + scrutinee +
                 " pattern=" + pattern + " mode=" + mode,
             lineNo);
+        appendTypedSource(
+            zeno::stage0::SourceKind::PatternCondition, owner,
+            conditionBegin, conditionEnd,
+            kind == "if-expr" ? "if" : "while", pattern, 0,
+            typedFileSourceId_,
+            mode == "move" ? zeno::stage0::SourceAccessMode::Move
+                           : mode == "mut"
+                                 ? zeno::stage0::SourceAccessMode::Mut
+                                 : zeno::stage0::SourceAccessMode::Read);
         add("pattern-condition",
             owner,
             owner,
@@ -8054,7 +10297,7 @@ private:
                                        : findTopLevelToken(begin, end, "{");
       const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
       if (bodyOpen < end && bodyClose < end && bodyOpen + 1 < bodyClose) {
-        emitExprAstEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
+        emitExprAstBodyEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
       }
       return;
     }
@@ -8080,7 +10323,7 @@ private:
       const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
       if (bodyOpen < end && bodyClose < end) {
         const std::size_t bodyBegin = bodyOpen + 1;
-        if (bodyBegin < bodyClose) emitExprAstEdge(owner, exprId, fact == "if-expr" ? "then" : "body", bodyBegin, bodyClose, lineNo);
+        if (bodyBegin < bodyClose) emitExprAstBodyEdge(owner, exprId, fact == "if-expr" ? "then" : "body", bodyBegin, bodyClose, lineNo);
         if (fact == "if-expr" && bodyClose + 1 < end && tokens_[bodyClose + 1].text == "else") {
           const std::size_t elseBegin = bodyClose + 2;
           if (elseBegin < end && tokens_[elseBegin].text == "if") {
@@ -8091,7 +10334,7 @@ private:
                                              : findTopLevelToken(elseBegin, end, "{");
             const std::size_t elseClose = elseOpen < end ? findMatchingToken(elseOpen, end, "{", "}") : end;
             if (elseOpen < end && elseClose < end && elseOpen + 1 < elseClose) {
-              emitExprAstEdge(owner, exprId, "else", elseOpen + 1, elseClose, lineNo);
+              emitExprAstBodyEdge(owner, exprId, "else", elseOpen + 1, elseClose, lineNo);
             }
           }
         }
@@ -8112,7 +10355,7 @@ private:
                                        : findTopLevelToken(headerClose + 1, end, "{");
       const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
       if (bodyOpen < end && bodyClose < end && bodyOpen + 1 < bodyClose) {
-        emitExprAstEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
+        emitExprAstBodyEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
       }
       return;
     }
@@ -8131,7 +10374,7 @@ private:
         } else if (bodyOpen < end) {
           const std::size_t bodyClose = findMatchingToken(bodyOpen, end, "{", "}");
           if (bodyClose < end && bodyOpen + 1 < bodyClose) {
-            emitExprAstEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
+            emitExprAstBodyEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
           }
         }
       } else if (after < end && tokens_[after].text == "=>" && after + 1 < end) {
@@ -8142,8 +10385,17 @@ private:
                                          : findTopLevelToken(after, end, "{");
         const std::size_t bodyClose = bodyOpen < end ? findMatchingToken(bodyOpen, end, "{", "}") : end;
         if (bodyOpen < end && bodyClose < end && bodyOpen + 1 < bodyClose) {
-          emitExprAstEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
+          emitExprAstBodyEdge(owner, exprId, "body", bodyOpen + 1, bodyClose, lineNo);
         }
+      }
+      return;
+    }
+    if (startsWith(fact, "assignment:")) {
+      const std::string op = fact.substr(11);
+      const auto found = findTopLevelAssignmentOperator(begin, end);
+      if (found && found->text == op) {
+        emitExprAstEdge(owner, exprId, "target", begin, found->begin, lineNo);
+        emitExprAstEdge(owner, exprId, "value", found->end, end, lineNo);
       }
       return;
     }
@@ -8165,7 +10417,7 @@ private:
       return;
     }
     if (startsWith(fact, "cast:")) {
-      const std::size_t asToken = findTopLevelToken(begin, end, "as");
+      const std::size_t asToken = findLastTopLevelToken(begin, end, "as");
       if (asToken > begin && asToken < end) emitExprAstEdge(owner, exprId, "value", begin, asToken, lineNo);
       return;
     }
@@ -8200,22 +10452,27 @@ private:
       const std::size_t close = paren < end ? findMatchingToken(paren, end, "(", ")") : end;
       if (paren < end && close < end) {
         std::size_t index = 0;
-        for (const auto &[argBegin, argEnd] : splitTopLevel(paren + 1, close, ",")) {
+        for (const auto &[argBeginRaw, argEnd] : splitTopLevel(paren + 1, close, ",")) {
+          const std::size_t argBegin = argumentExpressionBegin(argBeginRaw, argEnd);
           emitExprAstEdge(owner, exprId, "arg" + std::to_string(index++), argBegin, argEnd, lineNo);
         }
       }
       return;
     }
-    if ((startsWith(fact, "call:") || startsWith(fact, "type-static-call:")) && !startsWith(fact, "method-call:")) {
+    if ((startsWith(fact, "call:") || fact == "call-expr" || startsWith(fact, "type-static-call:")) &&
+        !startsWith(fact, "method-call:")) {
       const std::size_t calleeBegin = skipExpressionPrefixes(begin, end);
-      const std::size_t paren = findTopLevelToken(calleeBegin, end, "(");
+      const std::size_t paren = fact == "call-expr"
+                                    ? findLastTopLevelToken(calleeBegin, end, "(")
+                                    : findTopLevelToken(calleeBegin, end, "(");
       const std::size_t close = paren < end ? findMatchingToken(paren, end, "(", ")") : end;
       if (paren < end && close < end) {
-        if (startsWith(fact, "call:") && calleeBegin < paren) {
+        if ((startsWith(fact, "call:") || fact == "call-expr") && calleeBegin < paren) {
           emitExprAstEdge(owner, exprId, "callee", calleeBegin, paren, lineNo);
         }
         std::size_t index = 0;
-        for (const auto &[argBegin, argEnd] : splitTopLevel(paren + 1, close, ",")) {
+        for (const auto &[argBeginRaw, argEnd] : splitTopLevel(paren + 1, close, ",")) {
+          const std::size_t argBegin = argumentExpressionBegin(argBeginRaw, argEnd);
           emitExprAstEdge(owner, exprId, "arg" + std::to_string(index++), argBegin, argEnd, lineNo);
         }
       }
@@ -8246,7 +10503,7 @@ private:
       return;
     }
     if (startsWith(fact, "index:")) {
-      const std::size_t bracket = findTopLevelToken(begin, end, "[");
+      const std::size_t bracket = findLastTopLevelToken(begin, end, "[");
       if (bracket > begin && bracket < end) {
         emitExprAstEdge(owner, exprId, "base", begin, bracket, lineNo);
         const std::size_t close = findMatchingToken(bracket, end, "[", "]");
@@ -8259,12 +10516,51 @@ private:
     if (begin >= end) return;
     const std::string fact = exprFact(begin, end);
     const std::string exprId = exprAstId(begin, end);
+    if (!typedExpressionTopologyIds_.insert(owner + "|" + exprId).second) {
+      return;
+    }
+    const zeno::stage0::ExpressionKind kind =
+        typedExpressionKind(begin, end);
     add("expr-node",
         owner,
         owner + "." + exprId,
         "exprId=" + exprId + " exprKind=" + exprAstKind(fact) + " fact=" + fact,
         lineNo);
-    emitExprAstEdges(owner, begin, end, lineNo, fact, exprId);
+    appendTypedExprAstNode(owner,
+                           begin,
+                           lineNo,
+                           exprId,
+                           kind,
+                           fact);
+    if (kind == zeno::stage0::ExpressionKind::Cast) {
+      appendTypedSource(
+          zeno::stage0::SourceKind::CastExpression, owner, begin, end, "cast",
+          {}, 0, typedFileSourceId_, zeno::stage0::SourceAccessMode::Read,
+          zeno::stage0::SourceValueKind::Expression,
+          zeno::stage0::ExpressionId{exprId});
+    } else if (kind == zeno::stage0::ExpressionKind::Return) {
+      appendTypedSource(
+          zeno::stage0::SourceKind::ReturnExpression, owner, begin, end,
+          "return", {}, 0, typedFileSourceId_,
+          zeno::stage0::SourceAccessMode::Read,
+          zeno::stage0::SourceValueKind::Expression,
+          zeno::stage0::ExpressionId{exprId});
+    } else if (kind == zeno::stage0::ExpressionKind::Move ||
+               kind == zeno::stage0::ExpressionKind::Mut) {
+      appendTypedSource(
+          zeno::stage0::SourceKind::AccessExpression, owner, begin, end,
+          "operand", {}, 0, typedFileSourceId_,
+          kind == zeno::stage0::ExpressionKind::Move
+              ? zeno::stage0::SourceAccessMode::Move
+              : zeno::stage0::SourceAccessMode::Mut,
+          zeno::stage0::SourceValueKind::Expression,
+          zeno::stage0::ExpressionId{exprId});
+    }
+    const bool typedSourceTopology = emitTypedSourceTopology(
+        owner, begin, end, lineNo, kind, exprId);
+    if (!typedSourceTopology) {
+      emitExprAstEdges(owner, begin, end, lineNo, fact, exprId);
+    }
     if (fact != "tuple" && fact != "unit" && isFullyParenthesizedExpression(begin, end)) {
       add("paren-expr", owner, owner, "expr=" + fact, lineNo);
       emitExpression(owner, begin + 1, end - 1, lineNo);
@@ -8277,6 +10573,7 @@ private:
     emitTypeStaticCall(owner, begin, end, lineNo, fact);
     emitMethodCall(owner, begin, end, lineNo, fact);
     emitDirectCall(owner, begin, end, lineNo, fact);
+    emitIndirectCall(owner, begin, end, lineNo, fact);
     if (startsWith(fact, "variant-literal:")) emitVariantLiteral(owner, begin, end, lineNo, fact);
     if (startsWith(fact, "variant-value:")) emitVariantValue(owner, lineNo, fact);
     if (startsWith(fact, "struct-literal:")) {
@@ -8330,6 +10627,8 @@ private:
     while (end > begin && tokens_[end - 1].text == ";") --end;
     if (begin >= end) return;
     const int line = tokens_[begin].line;
+    appendTypedSource(zeno::stage0::SourceKind::Statement, owner, begin, end,
+                      "statement", {}, 0, typedFileSourceId_);
     if (tokens_[begin].text == "return") {
       const std::size_t exprBegin = begin + 1;
       add("stmt", owner, owner, "kind=return expr=" + (exprBegin < end ? exprFact(exprBegin, end) : "unit"), line);
@@ -8369,9 +10668,10 @@ private:
       const std::string sourceExpr = assignment->end < end ? join(assignment->end, end) : "";
       add("stmt", owner, owner,
           "kind=assign target=" + join(begin, assignment->begin) + " op=" + assignment->text +
-              " expr=" + exprFact(assignment->end, end) + " sourceExpr=" + sourceExpr,
+              " expr=" + exprFact(assignment->end, end) + " sourceExpr=" + sourceExpr +
+              " exprId=" + exprAstId(begin, end),
           line);
-      emitExpression(owner, assignment->end, end, line);
+      emitExpression(owner, begin, end, line);
       return;
     }
     add("stmt", owner, owner, "kind=expr expr=" + exprFact(begin, end), line);
@@ -8400,24 +10700,66 @@ private:
                                  std::size_t end,
                                  const std::string &detail,
                                  int line) {
-    if (activeFunctionBodyId_.empty() || begin >= end) return;
-    const std::string stmtId = functionBodyStmtAstId(begin, end);
-    add("function-body-stmt",
+    if (activeStatementBodyId_.empty() || begin >= end) return;
+    const bool isFunctionBody =
+        activeStatementBodyKind_ == zeno::stage0::StatementBodyKind::Function;
+    const std::string stmtId = isFunctionBody
+                                   ? functionBodyStmtAstId(begin, end)
+                                   : blockStmtAstId(begin, end);
+    std::string bodyDetail = detail;
+    std::string trailingExprId;
+    if (!startsWith(detail, "kind=assign")) {
+      const std::size_t exprIdPos = detail.rfind(" exprId=");
+      if (exprIdPos != std::string::npos) {
+        trailingExprId = detail.substr(exprIdPos + 1);
+        bodyDetail.erase(exprIdPos);
+      }
+    }
+    std::string parentDetail =
+        isFunctionBody
+            ? " parentFunctionBodyId=" + activeStatementBodyId_
+            : " parentBlockId=" + activeStatementBodyId_;
+    if (activeStatementBodyKind_ ==
+        zeno::stage0::StatementBodyKind::Control) {
+      parentDetail += " statementBodyKind=control statementBodyRole=" +
+                      activeStatementBodyRole_;
+    }
+    add(isFunctionBody ? "function-body-stmt" : "block-body-stmt",
         owner,
         owner + "." + stmtId,
-        detail + " parentFunctionBodyId=" + activeFunctionBodyId_ + " stmtId=" + stmtId,
+        bodyDetail + parentDetail + " stmtId=" + stmtId +
+            (trailingExprId.empty() ? "" : " " + trailingExprId),
         line);
   }
 
   void parseStatement(const std::string &owner) {
+    const std::size_t begin = current_;
+    parseStatementImpl(owner);
+    if (begin < current_) {
+      appendTypedSource(zeno::stage0::SourceKind::Statement, owner, begin,
+                        current_, "statement", {}, 0,
+                        typedFileSourceId_);
+    }
+  }
+
+  void parseStatementImpl(const std::string &owner) {
     if (check(";")) {
       advance();
       return;
     }
     if (check("{")) {
+      const std::size_t stmtBegin = current_;
       const int line = currentLine();
+      const std::size_t close =
+          findMatchingToken(current_, tokens_.size(), "{", "}");
+      std::string detail = "kind=block";
+      if (close < tokens_.size()) {
+        detail += " blockBodyId=" + blockAstId(current_, close + 1);
+      }
+      add("stmt", owner, owner, detail, line);
       match("{");
       parseBlock(owner, line, true, "block");
+      emitFunctionBodyStatement(owner, stmtBegin, current_, detail, line);
       return;
     }
     if (check("return")) {
@@ -8430,7 +10772,8 @@ private:
       const std::size_t begin = current_;
       const std::size_t end = collectUntilTopLevel({";"}, true);
       const std::string expr = exprFact(begin, end);
-      const std::string detail = "kind=return expr=" + expr;
+      std::string detail = "kind=return expr=" + expr;
+      if (begin < end) detail += " exprId=" + exprAstId(begin, end);
       add("stmt", owner, owner, detail, line);
       emitFunctionBodyStatement(owner, stmtBegin, end, detail, line);
       emitExpression(owner, begin, end, line);
@@ -8468,7 +10811,8 @@ private:
       const std::size_t begin = current_;
       const std::size_t end = collectUntilTopLevel({";"}, true);
       const std::string expr = exprFact(begin, end);
-      const std::string detail = "kind=try expr=" + expr;
+      const std::string exprId = exprAstId(begin, end);
+      const std::string detail = "kind=try expr=" + expr + " exprId=" + exprId;
       add("stmt", owner, owner, detail, line);
       emitFunctionBodyStatement(owner, stmtBegin, end, detail, line);
       emitExpression(owner, begin, end, line);
@@ -8480,9 +10824,12 @@ private:
       const std::size_t begin = current_;
       const std::size_t end = collectUntilTopLevel({";"}, true);
       std::string detail = "kind=break";
-      if (begin < end) detail += " expr=" + exprFact(begin, end);
+      if (begin < end) {
+        detail += " expr=" + exprFact(begin, end) + " exprId=" + exprAstId(begin, end);
+      }
       add("stmt", owner, owner, detail, line);
       emitFunctionBodyStatement(owner, stmtBegin, end, detail, line);
+      emitExpression(owner, begin, end, line);
       return;
     }
     if (check("continue")) {
@@ -8504,15 +10851,22 @@ private:
     const std::size_t scrutineeBegin = current_;
     const std::size_t scrutineeEnd = collectUntilTopLevel({"{"}, false);
     const std::string returnExpr = mode == "read" ? "match" : "match:" + mode;
-    add("stmt", owner, owner, "kind=return expr=" + returnExpr, returnLine);
+    const std::string matchExprId = exprAstId(matchBegin, scrutineeEnd);
+    const std::string returnDetail =
+        "kind=return expr=" + returnExpr + " exprId=" + matchExprId;
+    add("stmt", owner, owner, returnDetail, returnLine);
     add("stmt", owner, owner,
         "kind=match scrutinee=" + exprFact(scrutineeBegin, scrutineeEnd) + " mode=" + mode,
         matchLine);
-    const std::string matchExprId = exprAstId(matchBegin, scrutineeEnd);
     emitExpression(owner, matchBegin, scrutineeEnd, matchLine);
-    if (match("{")) parseMatchBlock(owner, matchLine, true, true, matchExprId);
+    if (match("{")) {
+      parseMatchBlock(owner, matchLine, true, true, matchExprId);
+    } else {
+      reportIssue("expected block after match scrutinee", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
     match(";");
-    emitFunctionBodyStatement(owner, stmtBegin, current_, "kind=return expr=" + returnExpr, returnLine);
+    emitFunctionBodyStatement(owner, stmtBegin, current_, returnDetail, returnLine);
   }
 
   void parseLocalBinding(const std::string &owner, const std::string &mode) {
@@ -8531,7 +10885,9 @@ private:
     if (!localName.empty()) detail += " name=" + localName;
     if (pattern != localName) detail += " pattern=" + pattern;
     if (colon < equals) detail += " type=" + join(colon + 1, equals);
-    if (hasEquals && exprBegin < exprEnd) detail += " expr=" + exprFact(exprBegin, exprEnd);
+    if (hasEquals && exprBegin < exprEnd) {
+      detail += " expr=" + exprFact(exprBegin, exprEnd) + " exprId=" + exprAstId(exprBegin, exprEnd);
+    }
     add("stmt", owner, owner, detail, line);
     emitFunctionBodyStatement(owner, stmtBegin, exprEnd, detail, line);
     emitPattern(owner, mode, patternBegin, colon < equals ? colon : equals, line);
@@ -8549,12 +10905,15 @@ private:
     const std::size_t isToken = findTopLevelToken(begin, end, "is");
     if (isToken >= end) {
       const std::string condition = exprFact(begin, end);
+      const std::string expressionId = exprAstId(begin, end);
       add("condition",
           owner,
           owner,
           "control=" + statementKind + " kind=expr expr=" + condition + " sourceExpr=" + sourceExpr,
           line);
-      const std::string detail = "kind=" + statementKind + " condition=" + condition;
+      const std::string detail = "kind=" + statementKind +
+                                 " condition=" + condition +
+                                 " exprId=" + expressionId;
       add("stmt", owner, owner, detail, line);
       emitExpression(owner, begin, end, line);
       return detail;
@@ -8566,6 +10925,7 @@ private:
       ++patternBegin;
     }
     const std::string scrutinee = exprFact(begin, isToken);
+    const std::string expressionId = exprAstId(begin, isToken);
     const std::string pattern = join(patternBegin, end);
     add("condition",
         owner,
@@ -8576,8 +10936,16 @@ private:
         line);
     add("stmt", owner, owner,
         "kind=" + statementKind + "-pattern scrutinee=" + scrutinee +
-            " pattern=" + pattern + " mode=" + mode,
+            " pattern=" + pattern + " mode=" + mode +
+            " exprId=" + expressionId,
         line);
+    appendTypedSource(
+        zeno::stage0::SourceKind::PatternCondition, owner, begin, end,
+        statementKind, pattern, 0, typedFileSourceId_,
+        mode == "move" ? zeno::stage0::SourceAccessMode::Move
+                       : mode == "mut"
+                             ? zeno::stage0::SourceAccessMode::Mut
+                             : zeno::stage0::SourceAccessMode::Read);
     add("pattern-condition",
         owner,
         owner,
@@ -8587,7 +10955,8 @@ private:
     emitPattern(owner, statementKind + "-condition", patternBegin, end, line);
     emitExpression(owner, begin, isToken, line);
     return "kind=" + statementKind + "-pattern scrutinee=" + scrutinee +
-           " pattern=" + pattern + " mode=" + mode;
+           " pattern=" + pattern + " mode=" + mode +
+           " exprId=" + expressionId;
   }
 
   void parseIf(const std::string &owner) {
@@ -8595,14 +10964,22 @@ private:
     const int line = advance().line;
     auto condition = collectRequiredParenContents();
     if (!condition) {
+      reportIssue("expected parenthesized if condition", line,
+                  eof() ? 1 : peek().column);
       skipInvalidControlStatement();
       return;
     }
     auto [conditionBegin, conditionEnd] = *condition;
-    const std::string detail = parsePatternCondition(owner, "if", conditionBegin, conditionEnd, line);
+    std::string detail =
+        parsePatternCondition(owner, "if", conditionBegin, conditionEnd, line);
     if (check("{")) {
       match("{");
-      parseBlock(owner, line, true, "if-then");
+      const std::string thenBodyId =
+          parseBlock(owner, line, true, "if-then");
+      if (!thenBodyId.empty()) detail += " thenBodyId=" + thenBodyId;
+    } else {
+      reportIssue("expected block after if condition", currentLine(),
+                  eof() ? 1 : peek().column);
     }
     if (match("else")) {
       const int elseLine = tokens_[current_ - 1].line;
@@ -8611,7 +10988,12 @@ private:
       else if (check("{")) {
         const int blockLine = currentLine();
         match("{");
-        parseBlock(owner, blockLine, true, "if-else");
+        const std::string elseBodyId =
+            parseBlock(owner, blockLine, true, "if-else");
+        if (!elseBodyId.empty()) detail += " elseBodyId=" + elseBodyId;
+      } else {
+        reportIssue("expected 'if' or block after 'else'", currentLine(),
+                    eof() ? 1 : peek().column);
       }
     }
     emitFunctionBodyStatement(owner, stmtBegin, current_, detail, line);
@@ -8622,14 +11004,22 @@ private:
     const int line = advance().line;
     auto condition = collectRequiredParenContents();
     if (!condition) {
+      reportIssue("expected parenthesized while condition", line,
+                  eof() ? 1 : peek().column);
       skipInvalidControlStatement();
       return;
     }
     auto [conditionBegin, conditionEnd] = *condition;
-    const std::string detail = parsePatternCondition(owner, "while", conditionBegin, conditionEnd, line);
+    std::string detail =
+        parsePatternCondition(owner, "while", conditionBegin, conditionEnd, line);
     if (check("{")) {
       match("{");
-      parseBlock(owner, line, true, "while-body");
+      const std::string loopBodyId =
+          parseBlock(owner, line, true, "while-body");
+      if (!loopBodyId.empty()) detail += " loopBodyId=" + loopBodyId;
+    } else {
+      reportIssue("expected block after while condition", currentLine(),
+                  eof() ? 1 : peek().column);
     }
     emitFunctionBodyStatement(owner, stmtBegin, current_, detail, line);
   }
@@ -8639,6 +11029,8 @@ private:
     const int line = advance().line;
     auto header = collectRequiredParenContents();
     if (!header) {
+      reportIssue("expected parenthesized for header", line,
+                  eof() ? 1 : peek().column);
       skipInvalidControlStatement();
       return;
     }
@@ -8650,6 +11042,11 @@ private:
     }
     const std::size_t itemBegin = headerBegin;
     const std::size_t inToken = findTopLevelToken(headerBegin, headerEnd, "in");
+    if (inToken >= headerEnd) {
+      reportIssue("expected 'in' in for header", line,
+                  headerBegin < tokens_.size() ? tokens_[headerBegin].column
+                                               : 1);
+    }
     const std::string item = join(itemBegin, inToken);
     emitPattern(owner, "for-binding", itemBegin, inToken, line);
     std::string detail = "kind=for item=" + item + " mode=" + mode;
@@ -8664,6 +11061,7 @@ private:
         iterable = trim(iterableExpr.substr(4));
       }
       detail += " iterable=" + iterable + " iterableExpr=" + iterableExpr + " iterableMode=" + iterableMode;
+      detail += " exprId=" + exprAstId(iterableBegin, iterableEnd);
       add("stmt", owner, owner, detail, line);
       emitExpression(owner, iterableBegin, iterableEnd, line);
     } else {
@@ -8671,7 +11069,12 @@ private:
     }
     if (check("{")) {
       match("{");
-      parseBlock(owner, line, true, "for-body");
+      const std::string loopBodyId =
+          parseBlock(owner, line, true, "for-body");
+      if (!loopBodyId.empty()) detail += " loopBodyId=" + loopBodyId;
+    } else {
+      reportIssue("expected block after for header", currentLine(),
+                  eof() ? 1 : peek().column);
     }
     emitFunctionBodyStatement(owner, stmtBegin, current_, detail, line);
   }
@@ -8684,18 +11087,53 @@ private:
     const std::size_t scrutineeBegin = current_;
     const std::size_t scrutineeEnd = collectUntilTopLevel({"{"}, false);
     const std::string scrutinee = exprFact(scrutineeBegin, scrutineeEnd);
-    add("stmt", owner, owner, "kind=match scrutinee=" + scrutinee + " mode=" + mode, line);
+    std::string detail =
+        "kind=match scrutinee=" + scrutinee + " mode=" + mode +
+        " exprId=" + exprAstId(scrutineeBegin, scrutineeEnd);
+    add("stmt", owner, owner, detail, line);
     emitExpression(owner, scrutineeBegin, scrutineeEnd, line);
-    if (match("{")) parseMatchBlock(owner, line, true);
-    emitFunctionBodyStatement(owner, stmtBegin, current_, "kind=match scrutinee=" + scrutinee + " mode=" + mode, line);
+    if (match("{")) {
+      const std::string matchBodyId = parseMatchBlock(owner, line, true);
+      if (!matchBodyId.empty()) detail += " matchBodyId=" + matchBodyId;
+    } else {
+      reportIssue("expected block after match scrutinee", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
+    emitFunctionBodyStatement(owner, stmtBegin, current_, detail, line);
   }
 
-  void parseMatchBlock(const std::string &owner,
-                       int lineNo,
-                       bool alreadyConsumedOpen,
-                       bool emitExpressionArms = false,
-                       const std::string &parentMatchExprId = "") {
-    if (!alreadyConsumedOpen && !match("{")) return;
+  std::string parseMatchBlock(const std::string &owner,
+                              int lineNo,
+                              bool alreadyConsumedOpen,
+                              bool emitExpressionArms = false,
+                              const std::string &parentMatchExprId = "") {
+    if (!alreadyConsumedOpen && !match("{")) return "";
+    std::string matchBodyId;
+    if (current_ > 0 && tokens_[current_ - 1].text == "{") {
+      const std::size_t close =
+          findMatchingToken(current_ - 1, tokens_.size(), "{", "}");
+      if (close < tokens_.size()) {
+        matchBodyId = blockAstId(current_ - 1, close + 1);
+      }
+    }
+    appendTypedStatementBody(owner,
+                             matchBodyId,
+                             zeno::stage0::StatementBodyKind::Control,
+                             "match",
+                             lineNo);
+    const std::size_t matchOpen = current_ == 0 ? 0 : current_ - 1;
+    const std::size_t matchClose =
+        findMatchingToken(matchOpen, tokens_.size(), "{", "}");
+    appendTypedSource(
+        zeno::stage0::SourceKind::Block, owner, matchOpen,
+        matchClose < tokens_.size() ? matchClose + 1 : current_, "match",
+        owner, 0, typedFileSourceId_,
+        zeno::stage0::SourceAccessMode::Read,
+        zeno::stage0::SourceValueKind::None, std::nullopt, std::nullopt,
+        matchBodyId.empty()
+            ? std::optional<zeno::stage0::StatementBodyId>{}
+            : std::optional<zeno::stage0::StatementBodyId>{
+                  zeno::stage0::StatementBodyId{matchBodyId}});
     add("block", owner, owner, "kind=match role=match", lineNo);
     std::size_t expressionArmIndex = 0;
     while (!eof() && !check("}")) {
@@ -8706,7 +11144,13 @@ private:
       const int line = currentLine();
       const std::size_t patternBegin = current_;
       const std::size_t arrow = collectUntilTopLevel({"=>", "}"}, false);
-      if (!match("=>")) break;
+      if (!match("=>")) {
+        reportIssue("expected '=>' after match pattern", line,
+                    patternBegin < tokens_.size()
+                        ? tokens_[patternBegin].column
+                        : 1);
+        break;
+      }
       const std::size_t guardToken = findTopLevelToken(patternBegin, arrow, "if");
       const std::string pattern = join(patternBegin, guardToken < arrow ? guardToken : arrow);
       std::string detail = "kind=match-arm pattern=" + pattern;
@@ -8719,7 +11163,8 @@ private:
         const std::size_t guardBegin = guardToken + 1;
         const std::size_t guardEnd = arrow;
         const std::string guard = exprFact(guardBegin, guardEnd);
-        detail += " guard=" + guard;
+        detail += " guard=" + guard +
+                  " guardExprId=" + exprAstId(guardBegin, guardEnd);
         expressionArmGuard = guard;
         if (startsWith(guard, "compare:")) {
           const std::string op = guard.substr(8);
@@ -8742,10 +11187,17 @@ private:
         emitExpression(owner, guardBegin, guardEnd, tokens_[guardToken].line);
       }
       if (check("{")) {
-        add("stmt", owner, owner, detail + " expr=block", line);
+        const std::size_t blockBegin = current_;
+        const std::size_t blockClose =
+            findMatchingToken(blockBegin, tokens_.size(), "{", "}");
+        const std::string armBodyId =
+            blockClose < tokens_.size()
+                ? blockAstId(blockBegin, blockClose + 1)
+                : std::string{};
+        std::string armDetail = detail + " expr=block";
+        if (!armBodyId.empty()) armDetail += " armBodyId=" + armBodyId;
+        add("stmt", owner, owner, armDetail, line);
         if (!parentMatchExprId.empty()) {
-          const std::size_t blockBegin = current_;
-          const std::size_t blockClose = findMatchingToken(blockBegin, tokens_.size(), "{", "}");
           if (blockClose < tokens_.size()) {
             emitExprAstEdge(owner,
                             parentMatchExprId,
@@ -8765,12 +11217,39 @@ private:
         }
         match("{");
         parseBlock(owner, line, true, "match-arm-body");
+        if (!matchBodyId.empty()) {
+          const std::size_t statementEnd =
+              blockClose < tokens_.size() ? blockClose + 1 : current_;
+          const std::string statementId =
+              blockStmtAstId(patternBegin, statementEnd);
+          add("block-body-stmt",
+              owner,
+              owner + "." + statementId,
+              armDetail + " parentBlockId=" + matchBodyId +
+                  " statementBodyKind=control statementBodyRole=match" +
+                  " stmtId=" + statementId,
+              line);
+        }
       } else {
         const std::size_t exprBegin = current_;
         const std::size_t exprEnd = collectUntilTopLevel({",", ";"}, true);
         const std::string expr = exprFact(exprBegin, exprEnd);
         detail += " expr=" + expr;
+        if (exprBegin < exprEnd) {
+          detail += " exprId=" + exprAstId(exprBegin, exprEnd);
+        }
         add("stmt", owner, owner, detail, line);
+        if (!matchBodyId.empty()) {
+          const std::string statementId =
+              blockStmtAstId(patternBegin, exprEnd);
+          add("block-body-stmt",
+              owner,
+              owner + "." + statementId,
+              detail + " parentBlockId=" + matchBodyId +
+                  " statementBodyKind=control statementBodyRole=match" +
+                  " stmtId=" + statementId,
+              line);
+        }
         if (!parentMatchExprId.empty()) {
           emitExprAstEdge(owner,
                           parentMatchExprId,
@@ -8790,31 +11269,55 @@ private:
         emitExpression(owner, exprBegin, exprEnd, line);
       }
     }
-    match("}");
+    if (!match("}")) {
+      reportIssue("expected '}' to close match body", currentLine(),
+                  eof() ? 1 : peek().column);
+    }
+    return matchBodyId;
   }
 
   void parseExpressionOrAssignment(const std::string &owner) {
     const int line = currentLine();
     const std::size_t begin = current_;
-    const std::size_t end = collectUntilTopLevel({";"}, true);
+    const std::size_t end = collectUntilTopLevel({";", "}"}, false);
+    if (check(";")) advance();
     if (begin >= end) return;
     if (auto assignment = findTopLevelAssignmentOperator(begin, end)) {
       const std::string detail =
           "kind=assign target=" + join(begin, assignment->begin) + " op=" + assignment->text +
-          " expr=" + exprFact(assignment->end, end) + " sourceExpr=" + join(assignment->end, end);
+          " expr=" + exprFact(assignment->end, end) + " sourceExpr=" + join(assignment->end, end) +
+          " exprId=" + exprAstId(begin, end);
       add("stmt", owner, owner, detail, line);
       emitFunctionBodyStatement(owner, begin, end, detail, line);
       emitFieldAccess(owner, begin, assignment->begin, line, "write");
-      emitExpression(owner, assignment->end, end, line);
+      emitExpression(owner, begin, end, line);
       return;
     }
     const std::string expr = exprFact(begin, end);
-    const std::string detail = "kind=expr expr=" + expr;
+    const std::string detail = "kind=expr expr=" + expr +
+                               " exprId=" + exprAstId(begin, end);
     add("stmt", owner, owner, detail, line);
     emitFunctionBodyStatement(owner, begin, end, detail, line);
     emitExpression(owner, begin, end, line);
+    if (expr == "trust-block") emitTrustBlockStatements(owner, begin, end);
   }
 };
+
+SyntaxParseResult parseSyntaxSpine(const SourceText &source,
+                                   const std::string &moduleName,
+                                   const std::string &sourcePath = "") {
+  SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName, sourcePath);
+  SyntaxParseResult result;
+  result.nodes = parser.parseFile();
+  result.sources = parser.sourceGraph();
+  result.expressions = parser.expressionGraph();
+  result.statements = parser.statementGraph();
+  result.declarations = parser.declarationGraph();
+  result.types = parser.typeGraph();
+  result.patterns = parser.patternGraph();
+  result.issues = parser.issues();
+  return result;
+}
 
 std::string legacySyntaxText(std::string text) {
   text = trim(text);
@@ -8853,9 +11356,9 @@ std::optional<std::string> syntaxDetailValue(const std::string &detail, const st
   static const std::vector<std::string> keys{
       "kind", "owner", "visibility", "async", "trusted", "abi", "attrs", "layout",
       "signature", "generic", "params", "return", "parents", "marker", "payload",
-      "attr", "role", "component", "index", "text", "parent", "blockId", "parentBlockId", "functionBodyId", "parentFunctionBodyId", "closureId", "parentClosureId", "asyncBodyId", "parentAsyncBodyId", "trustBodyId", "parentTrustBodyId", "stmtId", "exprId", "parentExprId", "childExprId", "exprKind", "fact", "constraint", "mode", "name", "pattern", "subject", "literalKind", "codepoint",
-      "type", "value", "expr", "target", "op", "scrutinee", "condition", "path", "item", "iterable", "iterableExpr", "iterableMode", "field", "endLine",
-      "variant", "segment", "side", "baseExpr", "base", "receiverExpr", "receiver", "callee", "argCount",
+      "attr", "role", "component", "index", "text", "parent", "blockId", "parentBlockId", "functionBodyId", "parentFunctionBodyId", "closureId", "parentClosureId", "asyncBodyId", "parentAsyncBodyId", "trustBodyId", "parentTrustBodyId", "stmtId", "statementBodyKind", "statementBodyRole", "thenBodyId", "elseBodyId", "loopBodyId", "matchBodyId", "armBodyId", "blockBodyId", "guardExprId", "patternReferenceRole", "typeReferenceRole", "exprId", "parentExprId", "childNodeId", "childKind", "bodyNodeId", "exprKind", "fact", "constraint", "mode", "name", "pattern", "subject", "literalKind", "codepoint",
+      "type", "value", "expr", "interface", "target", "op", "scrutinee", "condition", "path", "item", "iterable", "iterableExpr", "iterableMode", "field", "endLine",
+      "variant", "segment", "side", "baseExpr", "base", "receiverExpr", "receiver", "callee", "calleeExpr", "argCount",
       "arg0", "arg0Source", "arg0Mode", "arg1", "arg1Source", "arg1Mode",
       "arg2", "arg2Source", "arg2Mode", "arg3", "arg3Source", "arg3Mode",
       "arg4", "arg4Source", "arg4Mode",
@@ -9673,10 +12176,28 @@ std::vector<SemanticSyntaxMatchUse> semanticSyntaxMatchUses(const SourceText &so
   return uses;
 }
 
-std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
-                                            const std::string &packageName,
-                                            const std::vector<fs::path> &sourceFiles) {
+struct ParsedPackageAst {
+  std::vector<ParsedAstNode> compatibilityNodes;
+  zeno::stage0::SourceGraph sources;
+  zeno::stage0::ExpressionGraph expressions;
+  zeno::stage0::StatementGraph statements;
+  zeno::stage0::DeclarationGraph declarations;
+  zeno::stage0::TypeGraph types;
+  zeno::stage0::PatternGraph patterns;
+  std::vector<SyntaxParseIssue> issues;
+};
+
+ParsedPackageAst parsePackageAst(const fs::path &packageRoot,
+                                 const std::string &packageName,
+                                 const std::vector<fs::path> &sourceFiles) {
   std::vector<ParsedAstNode> nodes;
+  zeno::stage0::SourceGraph sources;
+  zeno::stage0::ExpressionGraph expressions;
+  zeno::stage0::StatementGraph statements;
+  zeno::stage0::DeclarationGraph declarations;
+  zeno::stage0::TypeGraph types;
+  zeno::stage0::PatternGraph patterns;
+  std::vector<SyntaxParseIssue> issues;
   auto addNode = [&](const fs::path &file,
                      const std::string &moduleName,
                      const std::string &kind,
@@ -9727,8 +12248,16 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
     if (file.extension() != ".zn") continue;
     const SourceText source = loadSource(file);
     const std::string moduleName = explicitModulePath(source.text).value_or(modulePathForSource(packageRoot, file, packageName));
-    SyntaxSpineParser parser(lexSyntaxSpine(source), moduleName);
-    const auto syntaxNodes = parser.parseFile();
+    const auto parsed =
+        parseSyntaxSpine(source, moduleName, file.generic_string());
+    const auto &syntaxNodes = parsed.nodes;
+    zeno::stage0::appendSourceGraph(sources, parsed.sources);
+    zeno::stage0::appendExpressionGraph(expressions, parsed.expressions);
+    zeno::stage0::appendStatementGraph(statements, parsed.statements);
+    zeno::stage0::appendDeclarationGraph(declarations, parsed.declarations);
+    zeno::stage0::appendTypeGraph(types, parsed.types);
+    zeno::stage0::appendPatternGraph(patterns, parsed.patterns);
+    issues.insert(issues.end(), parsed.issues.begin(), parsed.issues.end());
     std::set<std::string> interfaceNames;
     std::map<std::string, std::string> aggregateVisibility;
     std::map<std::string, std::map<std::string, std::vector<std::string>>> typeFacts;
@@ -10114,52 +12643,6 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 "",
                 {{"functionBodyId", functionBodyId}});
-      } else if (syntax.kind == "expr-node") {
-        const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
-        const std::string exprKind = syntaxDetailValue(syntax.detail, "exprKind").value_or("unknown");
-        const std::string fact = syntaxDetailValue(syntax.detail, "fact").value_or("");
-        const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
-        addNode(file,
-                module,
-                "ast.expr-node",
-                owner + "." + exprId,
-                "",
-                syntax.lineNo,
-                {},
-                exprKind,
-                fact,
-                "",
-                "Auto",
-                false,
-                "",
-                fact,
-                "",
-                "",
-                "",
-                {{"exprId", exprId}, {"exprKind", exprKind}, {"fact", fact}});
-      } else if (syntax.kind == "expr-edge") {
-        const std::string parentExprId = syntaxDetailValue(syntax.detail, "parentExprId").value_or("");
-        const std::string childExprId = syntaxDetailValue(syntax.detail, "childExprId").value_or("");
-        const std::string role = syntaxDetailValue(syntax.detail, "role").value_or("child");
-        const std::string owner = legacySyntaxText(syntax.owner.empty() ? module : syntax.owner);
-        addNode(file,
-                module,
-                "ast.expr-edge",
-                owner + "." + parentExprId + "." + role,
-                role,
-                syntax.lineNo,
-                {},
-                parentExprId,
-                childExprId,
-                "",
-                "Auto",
-                false,
-                "",
-                "",
-                "",
-                "",
-                "",
-                {{"parentExprId", parentExprId}, {"childExprId", childExprId}, {"role", role}});
       } else if (syntax.kind == "field") {
         std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
         const auto typeIt = typeFacts.find(legacySyntaxText(syntax.name));
@@ -10388,6 +12871,26 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 "",
                 {{"callee", callee}});
+      } else if (syntax.kind == "indirect-call") {
+        const std::string calleeExpr = syntaxDetailValue(syntax.detail, "calleeExpr").value_or("");
+        addNode(file,
+                module,
+                "expr.indirect-call",
+                syntax.name,
+                "",
+                syntax.lineNo,
+                {},
+                "",
+                calleeExpr,
+                "",
+                "Auto",
+                false,
+                "",
+                "call-expr",
+                "",
+                "",
+                "",
+                {{"calleeExpr", calleeExpr}});
       } else if (syntax.kind == "type-static-call") {
         const std::string targetType = syntaxDetailValue(syntax.detail, "targetType").value_or("");
         const std::string method = syntaxDetailValue(syntax.detail, "method").value_or("");
@@ -10453,6 +12956,28 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 "",
                 {{"enum", enumName}, {"variant", variantName}, {"constructor", constructor}});
+      } else if (syntax.kind == "assignment-expr") {
+        const std::string op = syntaxDetailValue(syntax.detail, "op").value_or("=");
+        const std::string target = syntaxDetailValue(syntax.detail, "target").value_or("");
+        const std::string value = syntaxDetailValue(syntax.detail, "value").value_or("");
+        addNode(file,
+                module,
+                "expr.assignment",
+                syntax.name,
+                "",
+                syntax.lineNo,
+                {},
+                op,
+                target,
+                value,
+                "Auto",
+                false,
+                "",
+                "assignment:" + op,
+                "",
+                "",
+                "",
+                {{"op", op}, {"target", target}, {"value", value}});
       } else if (syntax.kind == "binary-expr" || syntax.kind == "compare-expr" || syntax.kind == "range-expr") {
         const std::string op = syntaxDetailValue(syntax.detail, "op").value_or("");
         const std::string left = syntaxDetailValue(syntax.detail, "left").value_or("");
@@ -10631,6 +13156,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
         const std::string parentBlockId = syntaxDetailValue(syntax.detail, "parentBlockId").value_or("");
         const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
+        const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
         addNode(file,
                 module,
                 "expr.block-body-stmt",
@@ -10655,6 +13181,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"name", name},
                  {"pattern", pattern},
                  {"type", type},
+                 {"exprId", stmtKind == "assign" ? exprId : ""},
                  {"parentBlockId", parentBlockId},
                  {"stmtId", stmtId}});
         if (!parentBlockId.empty() && !stmtId.empty()) {
@@ -10695,6 +13222,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string iterableMode = syntaxDetailValue(syntax.detail, "iterableMode").value_or("");
         const std::string parentFunctionBodyId = syntaxDetailValue(syntax.detail, "parentFunctionBodyId").value_or("");
         const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
+        const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
         addNode(file,
                 module,
                 "expr.function-body-stmt",
@@ -10726,6 +13254,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"iterable", iterable},
                  {"iterableExpr", iterableExpr},
                  {"iterableMode", iterableMode},
+                 {"exprId", stmtKind == "expr" ? "" : exprId},
                  {"parentFunctionBodyId", parentFunctionBodyId},
                  {"stmtId", stmtId}});
         if (!parentFunctionBodyId.empty() && !stmtId.empty()) {
@@ -10823,6 +13352,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
         const std::string parentAsyncBodyId = syntaxDetailValue(syntax.detail, "parentAsyncBodyId").value_or("");
         const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
+        const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
         addNode(file,
                 module,
                 "expr.async-body-stmt",
@@ -10847,6 +13377,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"name", name},
                  {"pattern", pattern},
                  {"type", type},
+                 {"exprId", stmtKind == "assign" ? exprId : ""},
                  {"parentAsyncBodyId", parentAsyncBodyId},
                  {"stmtId", stmtId}});
         if (!parentAsyncBodyId.empty() && !stmtId.empty()) {
@@ -10925,6 +13456,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
         const std::string parentTrustBodyId = syntaxDetailValue(syntax.detail, "parentTrustBodyId").value_or("");
         const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
+        const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
         addNode(file,
                 module,
                 "expr.trust-body-stmt",
@@ -10949,6 +13481,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"name", name},
                  {"pattern", pattern},
                  {"type", type},
+                 {"exprId", stmtKind == "assign" ? exprId : ""},
                  {"parentTrustBodyId", parentTrustBodyId},
                  {"stmtId", stmtId}});
         if (!parentTrustBodyId.empty() && !stmtId.empty()) {
@@ -11014,6 +13547,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         const std::string type = syntaxDetailValue(syntax.detail, "type").value_or("");
         const std::string parentClosureId = syntaxDetailValue(syntax.detail, "parentClosureId").value_or("");
         const std::string stmtId = syntaxDetailValue(syntax.detail, "stmtId").value_or("");
+        const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
         addNode(file,
                 module,
                 "expr.closure-body-stmt",
@@ -11038,6 +13572,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                  {"name", name},
                  {"pattern", pattern},
                  {"type", type},
+                 {"exprId", stmtKind == "assign" ? exprId : ""},
                  {"parentClosureId", parentClosureId},
                  {"stmtId", stmtId}});
         if (!parentClosureId.empty() && !stmtId.empty()) {
@@ -11487,7 +14022,10 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         } else if (itemKind == "impl") {
           std::string generic = detailGeneric;
           if (startsWith(signature, "<")) generic = parseSyntaxSignatureParts(signature + "()").generic;
-          addNode(file, module, "decl.impl", syntax.name, "", syntax.lineNo, attrs, generic, "", "", layout, trusted, "", "", "", "", "", {{"kind", itemKind}, {"generic", generic}, {"layout", layout}});
+          const std::string interfaceType = syntaxDetailValue(syntax.detail, "interface").value_or("");
+          const std::string targetType = syntaxDetailValue(syntax.detail, "target").value_or(syntax.name);
+          addNode(file, module, "decl.impl", syntax.name, "", syntax.lineNo, attrs, generic, "", "", layout, trusted, "", "", "", "", "",
+                  {{"kind", itemKind}, {"generic", generic}, {"interface", interfaceType}, {"target", targetType}, {"layout", layout}});
         } else if (itemKind == "const" || itemKind == "static") {
           const bool member = !topLevel;
           const std::string kind = member ? "decl.impl-const" : "decl." + itemKind;
@@ -11527,6 +14065,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
         } else if (stmtExpr.empty() && stmtKind == "match") {
           stmtExpr = syntaxDetailValue(syntax.detail, "scrutinee").value_or("");
         }
+        const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
         addNode(file,
                 module,
                 "stmt.order",
@@ -11562,7 +14101,12 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                 "",
                 "",
                 "",
-                {{"stmtId", "s" + ordinal}, {"index", ordinal}, {"kind", stmtKind}, {"subject", stmtSubject}, {"expr", stmtExpr}});
+                {{"stmtId", "s" + ordinal},
+                 {"index", ordinal},
+                 {"kind", stmtKind},
+                 {"subject", stmtSubject},
+                 {"expr", stmtExpr},
+                 {"exprId", exprId}});
         const std::string controlBodyRole = enclosingControlBodyRole(owner, syntax.lineNo, stmtKind);
         if (!controlBodyRole.empty()) {
           const std::string expr = stmtExpr.empty() ? "unit" : stmtExpr;
@@ -11662,7 +14206,11 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                     "",
                     "",
                     "",
-                    {{"name", syntaxLocalNameFromPattern(rawName)}, {"pattern", pattern}, {"expr", expr}, {"type", type}, {"mode", stmtKind}});
+                    {{"name", syntaxLocalNameFromPattern(rawName)},
+                     {"pattern", pattern},
+                     {"expr", expr},
+                     {"type", type},
+                     {"mode", stmtKind}});
           }
         } else if (stmtKind == "const") {
           const std::string rawName = syntaxDetailValue(syntax.detail, "name").value_or("");
@@ -11686,11 +14234,16 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                   "",
                   "",
                   "",
-                  {{"name", syntaxLocalNameFromPattern(rawName)}, {"pattern", pattern}, {"expr", expr}, {"type", type}, {"mode", "const"}});
+                  {{"name", syntaxLocalNameFromPattern(rawName)},
+                   {"pattern", pattern},
+                   {"expr", expr},
+                   {"type", type},
+                   {"mode", "const"}});
         } else if (stmtKind == "assign") {
           const std::string op = syntaxDetailValue(syntax.detail, "op").value_or("=");
           const std::string target = syntaxDetailValue(syntax.detail, "target").value_or("");
           const std::string expr = syntaxDetailValue(syntax.detail, "expr").value_or("");
+          const std::string exprId = syntaxDetailValue(syntax.detail, "exprId").value_or("");
           addNode(file,
                   module,
                   "stmt.assign",
@@ -11708,25 +14261,7 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
                   "",
                   "",
                   "",
-                  {{"target", target}, {"op", op}, {"expr", expr}});
-          addNode(file,
-                  module,
-                  "expr.assign",
-                  owner + ".assign." + std::to_string(syntax.lineNo),
-                  op,
-                  syntax.lineNo,
-                  {},
-                  target,
-                  expr,
-                  "",
-                  "Auto",
-                  false,
-                  "",
-                  expr,
-                  "",
-                  "",
-                  "",
-                  {{"target", target}, {"op", op}, {"expr", expr}});
+                  {{"target", target}, {"op", op}, {"expr", expr}, {"exprId", exprId}});
         } else if (stmtKind == "if" || stmtKind == "while") {
           const std::string condition = syntaxDetailValue(syntax.detail, "condition").value_or("");
           addNode(file,
@@ -11882,7 +14417,16 @@ std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
       }
     }
   }
-  return nodes;
+  return ParsedPackageAst{
+      std::move(nodes), std::move(sources), std::move(expressions),
+      std::move(statements), std::move(declarations), std::move(types),
+      std::move(patterns), std::move(issues)};
+}
+
+std::vector<ParsedAstNode> parseTopLevelAst(const fs::path &packageRoot,
+                                            const std::string &packageName,
+                                            const std::vector<fs::path> &sourceFiles) {
+  return parsePackageAst(packageRoot, packageName, sourceFiles).compatibilityNodes;
 }
 
 struct ModuleSymbol {
@@ -12495,6 +15039,21 @@ std::vector<Diagnostic> checkFile(const fs::path &path) {
     return manifestDiagnostics(source);
   }
   auto diagnostics = lexicalAndSyntaxDiagnostics(source);
+  const std::string moduleName =
+      explicitModulePath(source.text).value_or(path.stem().string());
+  const auto parsed = parseSyntaxSpine(source, moduleName, path.generic_string());
+  for (const auto &issue : parsed.issues) {
+    const bool alreadyReported =
+        std::any_of(diagnostics.begin(), diagnostics.end(),
+                    [&](const Diagnostic &diagnostic) {
+                      return diagnostic.span.line == issue.line &&
+                             diagnostic.span.column == issue.column;
+                    });
+    if (alreadyReported) continue;
+    diagnostics.push_back(
+        makeDiagnostic(source, issue.code, issue.message, issue.line,
+                       issue.column));
+  }
   auto semanticDiagnostics = sourceSemanticDiagnostics(source);
   diagnostics.insert(diagnostics.end(), semanticDiagnostics.begin(), semanticDiagnostics.end());
   return diagnostics;
@@ -12647,7 +15206,9 @@ int commandVersion() {
   std::cout << "zeno-stage0 0.1.0\n"
             << "llvm " << ZENO_LLVM_VERSION << "\n"
             << "clang " << ZENO_NATIVE_CLANG << "\n"
+            << "clang++ " << ZENO_NATIVE_CLANGXX << "\n"
             << "ar " << ZENO_NATIVE_AR << "\n"
+            << "nm " << ZENO_NATIVE_NM << "\n"
             << "host " << hostTriple() << "\n"
 #ifdef NDEBUG
             << "build release\n";
@@ -12970,6 +15531,35 @@ struct BuildSummary {
   std::set<std::string> costInputs;
 };
 
+constexpr std::string_view kNativeAllocatorRoundTripBuiltin =
+    "__zeno_native_allocator_round_trip";
+
+enum class CheckedRuntimeNeed {
+  Allocator,
+};
+
+std::optional<CheckedRuntimeNeed>
+checkedRuntimeNeed(const zeno::stage0::ExpressionNode &expression,
+                   const zeno::stage0::ExpressionGraph &graph) {
+  if (expression.kind != zeno::stage0::ExpressionKind::Call) return std::nullopt;
+  const std::string expected = "call:" + std::string(kNativeAllocatorRoundTripBuiltin);
+  if (expression.fact != expected) return std::nullopt;
+  const bool hasArgument = std::any_of(
+      graph.edges.begin(), graph.edges.end(), [&](const auto &edge) {
+        return edge.parent == expression.id && startsWith(edge.role, "arg");
+      });
+  return hasArgument ? std::nullopt
+                     : std::optional<CheckedRuntimeNeed>{CheckedRuntimeNeed::Allocator};
+}
+
+std::string_view runtimeNeedName(CheckedRuntimeNeed need) {
+  switch (need) {
+  case CheckedRuntimeNeed::Allocator:
+    return "allocator";
+  }
+  return "unknown";
+}
+
 std::string joinedSet(const std::set<std::string> &values) {
   std::string out = "[";
   bool first = true;
@@ -13147,13 +15737,14 @@ struct TopLevelDeclaration {
 
 std::vector<fs::path> buildSourceFiles(const BuildPackage &package);
 
-std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
+std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package,
+                                              const ParsedPackageAst &parsedAst) {
   std::set<std::string> nodes;
   auto nodeFieldFact = [](const ParsedAstNode &node, const std::string &key, const std::string &fallback) {
     const auto found = node.fields.find(key);
     return found == node.fields.end() || found->second.empty() ? fallback : found->second;
   };
-  for (const auto &node : parseTopLevelAst(package.root, package.name, buildSourceFiles(package))) {
+  for (const auto &node : parsedAst.compatibilityNodes) {
     const std::string module = node.moduleName.empty() ? "root" : node.moduleName;
     std::string fact = node.kind + " " + node.name +
                        " module=" + module +
@@ -13232,6 +15823,11 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
       if (!type.empty()) fact += " type=" + type;
     } else if (node.kind == "decl.variant" && !nodeFieldFact(node, "payload", node.params).empty()) {
       fact += " payload=" + nodeFieldFact(node, "payload", node.params);
+    } else if (node.kind == "decl.impl") {
+      const std::string interfaceType = nodeFieldFact(node, "interface", "");
+      const std::string targetType = nodeFieldFact(node, "target", "");
+      if (!interfaceType.empty()) fact += " interface=" + interfaceType;
+      if (!targetType.empty()) fact += " target=" + targetType;
     } else if (node.kind == "decl.type" && !nodeFieldFact(node, "target", node.params).empty()) {
       fact += " target=" + nodeFieldFact(node, "target", node.params);
     } else if (node.kind == "decl.interface" && !nodeFieldFact(node, "parents", node.params).empty()) {
@@ -13375,20 +15971,6 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
       if (!mode.empty()) fact += " mode=" + mode;
       if (!expr.empty()) fact += " expr=" + expr;
       if (node.kind == "arg.block" && !futureCandidate.empty()) fact += " futureCandidate=" + futureCandidate;
-    } else if (node.kind == "ast.expr-node") {
-      const std::string exprId = nodeFieldFact(node, "exprId", "");
-      const std::string exprKind = nodeFieldFact(node, "exprKind", "");
-      const std::string nodeFact = nodeFieldFact(node, "fact", "");
-      if (!exprId.empty()) fact += " exprId=" + exprId;
-      if (!exprKind.empty()) fact += " exprKind=" + exprKind;
-      if (!nodeFact.empty()) fact += " fact=" + nodeFact;
-    } else if (node.kind == "ast.expr-edge") {
-      const std::string parentExprId = nodeFieldFact(node, "parentExprId", "");
-      const std::string childExprId = nodeFieldFact(node, "childExprId", "");
-      const std::string role = nodeFieldFact(node, "role", "");
-      if (!parentExprId.empty()) fact += " parentExprId=" + parentExprId;
-      if (!childExprId.empty()) fact += " childExprId=" + childExprId;
-      if (!role.empty()) fact += " role=" + role;
     } else if (node.kind == "ast.function-body-edge") {
       const std::string parentFunctionBodyId = nodeFieldFact(node, "parentFunctionBodyId", "");
       const std::string stmtId = nodeFieldFact(node, "stmtId", "");
@@ -13435,6 +16017,13 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
       if (!kind.empty()) fact += " kind=" + kind;
       if (!subject.empty()) fact += " subject=" + subject;
       if (!expr.empty()) fact += " expr=" + expr;
+    } else if (node.kind == "expr.assignment") {
+      const std::string op = nodeFieldFact(node, "op", "");
+      const std::string target = nodeFieldFact(node, "target", "");
+      const std::string value = nodeFieldFact(node, "value", "");
+      if (!op.empty()) fact += " op=" + op;
+      if (!target.empty()) fact += " target=" + target;
+      if (!value.empty()) fact += " value=" + value;
     } else if (node.kind == "expr.binary" || node.kind == "expr.compare" || node.kind == "expr.range") {
       const std::string op = nodeFieldFact(node, "op", "");
       const std::string left = nodeFieldFact(node, "left", "");
@@ -13465,6 +16054,9 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
     } else if (node.kind == "expr.call") {
       const std::string callee = nodeFieldFact(node, "callee", "");
       if (!callee.empty()) fact += " callee=" + callee;
+    } else if (node.kind == "expr.indirect-call") {
+      const std::string calleeExpr = nodeFieldFact(node, "calleeExpr", "");
+      if (!calleeExpr.empty()) fact += " calleeExpr=" + calleeExpr;
     } else if (node.kind == "expr.type-static-call") {
       const std::string targetType = nodeFieldFact(node, "targetType", "");
       const std::string method = nodeFieldFact(node, "method", "");
@@ -13820,13 +16412,6 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
       if (!expr.empty()) fact += " expr=" + expr;
       if (!scrutinee.empty()) fact += " scrutinee=" + scrutinee;
       if (!pattern.empty()) fact += " pattern=" + pattern;
-    } else if (node.kind == "expr.assign") {
-      const std::string target = nodeFieldFact(node, "target", "");
-      const std::string op = nodeFieldFact(node, "op", "");
-      const std::string expr = nodeFieldFact(node, "expr", "");
-      if (!target.empty()) fact += " target=" + target;
-      if (!op.empty()) fact += " op=" + op;
-      if (!expr.empty()) fact += " expr=" + expr;
     } else if (node.kind == "stmt.order") {
       const std::string index = nodeFieldFact(node, "index", "");
       const std::string kind = nodeFieldFact(node, "kind", "");
@@ -13871,6 +16456,8 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
       }
       if (node.kind == "stmt.assign" && !op.empty()) {
         fact += " op=" + op;
+        const std::string exprId = nodeFieldFact(node, "exprId", "");
+        if (!exprId.empty()) fact += " exprId=" + exprId;
       }
       if (node.kind == "stmt.return") {
         if (!expected.empty()) fact += " expected=" + expected;
@@ -13907,6 +16494,39 @@ std::set<std::string> collectTopLevelAstNodes(const BuildPackage &package) {
     }
     nodes.insert(fact);
   }
+  const auto expressionSpan = [&](const zeno::stage0::AstOrigin &origin) {
+    return sourceRelativePathForMetadata(package, fs::path(origin.file)) + ":" +
+           std::to_string(origin.line) + ":1";
+  };
+  for (const auto &node : parsedAst.expressions.nodes) {
+    const std::string module = node.origin.module.empty() ? "root" : node.origin.module;
+    const std::string exprKind = zeno::stage0::legacyExpressionKind(node);
+    nodes.insert("ast.expr-node " + node.origin.owner + "." + node.id.value +
+                 " module=" + module + " span=" + expressionSpan(node.origin) +
+                 " exprId=" + node.id.value + " exprKind=" + exprKind +
+                 " fact=" + node.fact + " exprIdFact=" + node.id.value +
+                 " exprKindFact=" + exprKind + " factFact=" + node.fact);
+  }
+  for (const auto &body : parsedAst.expressions.bodyNodes) {
+    const std::string module = body.origin.module.empty() ? "root" : body.origin.module;
+    nodes.insert("ast.expr-body-node " + body.origin.owner + "." + body.id.value +
+                 " module=" + module + " span=" + expressionSpan(body.origin) +
+                 " bodyNodeId=" + body.id.value + " parentExprId=" + body.parent.value +
+                 " role=" + body.role + " bodyNodeIdFact=" + body.id.value +
+                 " parentExprIdFact=" + body.parent.value + " roleFact=" + body.role);
+  }
+  for (const auto &edge : parsedAst.expressions.edges) {
+    const std::string module = edge.origin.module.empty() ? "root" : edge.origin.module;
+    const std::string childId = std::visit(
+        [](const auto &child) { return child.value; }, edge.child);
+    const std::string childKind(zeno::stage0::legacyChildKind(edge.child));
+    nodes.insert("ast.expr-edge " + edge.origin.owner + "." + edge.parent.value + "." + edge.role +
+                 " module=" + module + " span=" + expressionSpan(edge.origin) +
+                 " parentExprId=" + edge.parent.value + " childNodeId=" + childId +
+                 " childKind=" + childKind + " role=" + edge.role +
+                 " childKindFact=" + childKind + " childNodeIdFact=" + childId +
+                 " parentExprIdFact=" + edge.parent.value + " roleFact=" + edge.role);
+  }
   return nodes;
 }
 
@@ -13937,8 +16557,9 @@ std::set<std::string> collectSyntaxSpineAstFacts(const BuildPackage &package,
 }
 
 void collectPipelineFactsFromAst(const BuildPackage &package,
-                                 const std::vector<ParsedAstNode> &ast,
+                                 const ParsedPackageAst &parsedAst,
                                  BuildSummary &summary) {
+  const auto &ast = parsedAst.compatibilityNodes;
   std::set<std::string> interfaceNames;
   std::set<std::string> destroyTypes;
   std::map<std::string, std::string> functionReturnTypes;
@@ -13969,6 +16590,296 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string functionName = marker == std::string::npos ? node.name : node.name.substr(0, marker);
       stmtOrderNodes[functionName].push_back(node);
     }
+  }
+  const auto sourceGraphVerification = zeno::stage0::verifySourceGraph(
+      parsedAst.sources, parsedAst.expressions, parsedAst.statements,
+      parsedAst.declarations, parsedAst.types, parsedAst.patterns);
+  const std::string sourceGraphResult =
+      sourceGraphVerification.accepted() ? "accepted" : "rejected";
+  const std::string sourceGraphCounts =
+      "package=" + package.name +
+      " sourceNodes=" +
+      std::to_string(sourceGraphVerification.sourceNodes) +
+      " edges=" + std::to_string(sourceGraphVerification.edges) +
+      " danglingParents=" +
+      std::to_string(sourceGraphVerification.danglingParents) +
+      " danglingChildren=" +
+      std::to_string(sourceGraphVerification.danglingChildren) +
+      " nodeIdCollisions=" +
+      std::to_string(sourceGraphVerification.nodeIdCollisions) +
+      " duplicateIndexes=" +
+      std::to_string(sourceGraphVerification.duplicateChildIndexes) +
+      " danglingExpressions=" +
+      std::to_string(sourceGraphVerification.danglingExpressions) +
+      " danglingStatements=" +
+      std::to_string(sourceGraphVerification.danglingStatements) +
+      " danglingBodies=" +
+      std::to_string(sourceGraphVerification.danglingBodies) +
+      " danglingDeclarations=" +
+      std::to_string(sourceGraphVerification.danglingDeclarations) +
+      " danglingTypes=" +
+      std::to_string(sourceGraphVerification.danglingTypes) +
+      " danglingPatterns=" +
+      std::to_string(sourceGraphVerification.danglingPatterns) +
+      " result=" + sourceGraphResult;
+  summary.hirNodes.insert("hir.ast-source-graph " + sourceGraphCounts);
+  summary.mirNodes.insert("mir.verifier-ast-source-graph " +
+                          sourceGraphCounts);
+  summary.llvmNodes.insert(
+      "llvm.ast-source-graph-preview " + sourceGraphCounts +
+      " source=mir.verifier-ast-source-graph");
+  if (!sourceGraphVerification.accepted()) {
+    throw std::runtime_error(
+        "invalid AST source graph for package " + package.name +
+        ": danglingParents=" +
+        std::to_string(sourceGraphVerification.danglingParents) +
+        " danglingChildren=" +
+        std::to_string(sourceGraphVerification.danglingChildren) +
+        " nodeIdCollisions=" +
+        std::to_string(sourceGraphVerification.nodeIdCollisions) +
+        " duplicateIndexes=" +
+        std::to_string(sourceGraphVerification.duplicateChildIndexes) +
+        " danglingReferences=" +
+        std::to_string(sourceGraphVerification.danglingExpressions +
+                       sourceGraphVerification.danglingStatements +
+                       sourceGraphVerification.danglingBodies +
+                       sourceGraphVerification.danglingDeclarations +
+                       sourceGraphVerification.danglingTypes +
+                       sourceGraphVerification.danglingPatterns));
+  }
+  const auto typedAstGraphVerification = zeno::stage0::verifyTypedAstGraphs(
+      parsedAst.declarations, parsedAst.types, parsedAst.patterns,
+      parsedAst.statements, parsedAst.expressions);
+  const auto graphResult = [](bool accepted) {
+    return accepted ? std::string("accepted") : std::string("rejected");
+  };
+  const auto &declarationVerification = typedAstGraphVerification.declarations;
+  const std::string declarationGraphCounts =
+      "package=" + package.name +
+      " declNodes=" +
+      std::to_string(declarationVerification.declarationNodes) +
+      " edges=" + std::to_string(declarationVerification.edges) +
+      " typeEdges=" +
+      std::to_string(parsedAst.declarations.typeEdges.size()) +
+      " danglingParents=" +
+      std::to_string(declarationVerification.danglingParents) +
+      " danglingChildren=" +
+      std::to_string(declarationVerification.danglingChildren) +
+      " nodeIdCollisions=" +
+      std::to_string(declarationVerification.nodeIdCollisions) +
+      " duplicateIndexes=" +
+      std::to_string(declarationVerification.duplicateChildIndexes) +
+      " malformed=" +
+      std::to_string(declarationVerification.malformedNodes) +
+      " danglingTypes=" +
+      std::to_string(typedAstGraphVerification.danglingDeclarationTypes) +
+      " danglingPatterns=" +
+      std::to_string(typedAstGraphVerification.danglingDeclarationPatterns) +
+      " danglingTypeEdges=" +
+      std::to_string(typedAstGraphVerification.danglingDeclarationTypeEdges) +
+      " duplicateTypeIndexes=" +
+      std::to_string(
+          typedAstGraphVerification.duplicateDeclarationTypeRoleIndexes) +
+      " result=" + graphResult(
+          declarationVerification.accepted() &&
+          typedAstGraphVerification.danglingDeclarationTypes == 0 &&
+          typedAstGraphVerification.danglingDeclarationPatterns == 0 &&
+          typedAstGraphVerification.danglingDeclarationTypeEdges == 0 &&
+          typedAstGraphVerification.duplicateDeclarationTypeRoleIndexes == 0);
+  summary.hirNodes.insert("hir.ast-declaration-graph " +
+                          declarationGraphCounts);
+  summary.mirNodes.insert("mir.verifier-ast-declaration-graph " +
+                          declarationGraphCounts);
+  summary.llvmNodes.insert(
+      "llvm.ast-declaration-graph-preview " + declarationGraphCounts +
+      " source=mir.verifier-ast-declaration-graph");
+
+  const auto &typeVerification = typedAstGraphVerification.types;
+  const std::string typeGraphCounts =
+      "package=" + package.name +
+      " typeNodes=" + std::to_string(typeVerification.typeNodes) +
+      " edges=" + std::to_string(typeVerification.edges) +
+      " danglingParents=" +
+      std::to_string(typeVerification.danglingParents) +
+      " danglingChildren=" +
+      std::to_string(typeVerification.danglingChildren) +
+      " nodeIdCollisions=" +
+      std::to_string(typeVerification.nodeIdCollisions) +
+      " duplicateIndexes=" +
+      std::to_string(typeVerification.duplicateChildIndexes) +
+      " malformed=" + std::to_string(typeVerification.malformedNodes) +
+      " result=" + graphResult(typeVerification.accepted());
+  summary.hirNodes.insert("hir.ast-type-graph " + typeGraphCounts);
+  summary.mirNodes.insert("mir.verifier-ast-type-graph " + typeGraphCounts);
+  summary.llvmNodes.insert(
+      "llvm.ast-type-graph-preview " + typeGraphCounts +
+      " source=mir.verifier-ast-type-graph");
+
+  const auto &patternVerification = typedAstGraphVerification.patterns;
+  const std::string patternGraphCounts =
+      "package=" + package.name +
+      " patternNodes=" +
+      std::to_string(patternVerification.patternNodes) +
+      " edges=" + std::to_string(patternVerification.edges) +
+      " danglingParents=" +
+      std::to_string(patternVerification.danglingParents) +
+      " danglingChildren=" +
+      std::to_string(patternVerification.danglingChildren) +
+      " nodeIdCollisions=" +
+      std::to_string(patternVerification.nodeIdCollisions) +
+      " duplicateIndexes=" +
+      std::to_string(patternVerification.duplicateChildIndexes) +
+      " malformed=" + std::to_string(patternVerification.malformedNodes) +
+      " result=" + graphResult(patternVerification.accepted());
+  summary.hirNodes.insert("hir.ast-pattern-graph " + patternGraphCounts);
+  summary.mirNodes.insert("mir.verifier-ast-pattern-graph " +
+                          patternGraphCounts);
+  summary.llvmNodes.insert(
+      "llvm.ast-pattern-graph-preview " + patternGraphCounts +
+      " source=mir.verifier-ast-pattern-graph");
+
+  if (!typedAstGraphVerification.accepted()) {
+    throw std::runtime_error(
+        "invalid typed AST declaration/type/pattern graphs for package " +
+        package.name + ": declarationMalformed=" +
+        std::to_string(declarationVerification.malformedNodes) +
+        " typeMalformed=" + std::to_string(typeVerification.malformedNodes) +
+        " patternMalformed=" +
+        std::to_string(patternVerification.malformedNodes) +
+        " danglingDeclarationTypes=" +
+        std::to_string(typedAstGraphVerification.danglingDeclarationTypes) +
+        " danglingDeclarationPatterns=" +
+        std::to_string(typedAstGraphVerification.danglingDeclarationPatterns) +
+        " danglingStatementTypes=" +
+        std::to_string(typedAstGraphVerification.danglingStatementTypes) +
+        " danglingStatementPatterns=" +
+        std::to_string(typedAstGraphVerification.danglingStatementPatterns) +
+        " danglingDeclarationTypeEdges=" +
+        std::to_string(
+            typedAstGraphVerification.danglingDeclarationTypeEdges) +
+        " danglingStatementExpressions=" +
+        std::to_string(typedAstGraphVerification.danglingStatementExpressions) +
+        " danglingStatementBodies=" +
+        std::to_string(typedAstGraphVerification.danglingStatementBodies));
+  }
+  const auto &statementGraphVerification = typedAstGraphVerification.statements;
+  const std::string statementGraphResult =
+      statementGraphVerification.accepted() &&
+              typedAstGraphVerification.danglingStatementTypes == 0 &&
+              typedAstGraphVerification.danglingStatementPatterns == 0 &&
+              typedAstGraphVerification.danglingStatementExpressions == 0 &&
+              typedAstGraphVerification.danglingStatementBodies == 0 &&
+              typedAstGraphVerification
+                      .duplicateStatementExpressionRoleIndexes == 0 &&
+              typedAstGraphVerification.duplicateStatementBodyRoleIndexes == 0
+          ? "accepted"
+          : "rejected";
+  const std::string statementGraphCounts =
+      "package=" + package.name +
+      " stmtNodes=" +
+      std::to_string(statementGraphVerification.statementNodes) +
+      " bodyNodes=" + std::to_string(statementGraphVerification.bodyNodes) +
+      " edges=" + std::to_string(statementGraphVerification.edges) +
+      " expressionEdges=" +
+      std::to_string(parsedAst.statements.expressionEdges.size()) +
+      " bodyEdges=" + std::to_string(parsedAst.statements.bodyEdges.size()) +
+      " danglingParents=" +
+      std::to_string(statementGraphVerification.danglingParents) +
+      " danglingChildren=" +
+      std::to_string(statementGraphVerification.danglingChildren) +
+      " nodeIdCollisions=" +
+      std::to_string(statementGraphVerification.nodeIdCollisions) +
+      " duplicateIndexes=" +
+      std::to_string(statementGraphVerification.duplicateStatementIndexes) +
+      " danglingTypes=" +
+      std::to_string(typedAstGraphVerification.danglingStatementTypes) +
+      " danglingPatterns=" +
+      std::to_string(typedAstGraphVerification.danglingStatementPatterns) +
+      " danglingExpressions=" +
+      std::to_string(typedAstGraphVerification.danglingStatementExpressions) +
+      " danglingBodies=" +
+      std::to_string(typedAstGraphVerification.danglingStatementBodies) +
+      " duplicateExpressionIndexes=" +
+      std::to_string(
+          typedAstGraphVerification.duplicateStatementExpressionRoleIndexes) +
+      " duplicateBodyIndexes=" +
+      std::to_string(
+          typedAstGraphVerification.duplicateStatementBodyRoleIndexes) +
+      " result=" + statementGraphResult;
+  summary.hirNodes.insert("hir.ast-statement-graph " + statementGraphCounts);
+  summary.mirNodes.insert("mir.verifier-ast-statement-graph " +
+                          statementGraphCounts);
+  summary.llvmNodes.insert(
+      "llvm.ast-statement-graph-preview " + statementGraphCounts +
+      " source=mir.verifier-ast-statement-graph");
+  if (statementGraphResult != "accepted") {
+    throw std::runtime_error("invalid AST statement graph for package " +
+                             package.name + ": danglingParents=" +
+                             std::to_string(
+                                 statementGraphVerification.danglingParents) +
+                             " danglingChildren=" +
+                             std::to_string(
+                                 statementGraphVerification.danglingChildren) +
+                             " nodeIdCollisions=" +
+                             std::to_string(
+                                 statementGraphVerification.nodeIdCollisions) +
+                             " duplicateIndexes=" +
+                             std::to_string(statementGraphVerification
+                                                .duplicateStatementIndexes) +
+                             " danglingTypes=" +
+                             std::to_string(
+                                 typedAstGraphVerification.danglingStatementTypes) +
+                             " danglingPatterns=" +
+                             std::to_string(
+                                 typedAstGraphVerification.danglingStatementPatterns) +
+                             " danglingExpressions=" +
+                             std::to_string(typedAstGraphVerification
+                                                .danglingStatementExpressions) +
+                             " danglingBodies=" +
+                             std::to_string(
+                                 typedAstGraphVerification.danglingStatementBodies));
+  }
+  const auto &expressionGraphVerification =
+      typedAstGraphVerification.expressions;
+  const std::string expressionGraphResult =
+      expressionGraphVerification.topologyAccepted() ? "accepted" : "rejected";
+  const std::string expressionGraphCounts =
+      "package=" + package.name +
+      " exprNodes=" + std::to_string(expressionGraphVerification.expressionNodes) +
+      " bodyNodes=" + std::to_string(expressionGraphVerification.bodyNodes) +
+      " edges=" + std::to_string(expressionGraphVerification.edges) +
+      " danglingParents=" + std::to_string(expressionGraphVerification.danglingParents) +
+      " danglingChildren=" + std::to_string(expressionGraphVerification.danglingChildren) +
+      " nodeIdCollisions=" + std::to_string(expressionGraphVerification.nodeIdCollisions) +
+      " result=" + expressionGraphResult;
+  summary.hirNodes.insert("hir.ast-expression-graph " + expressionGraphCounts);
+  summary.mirNodes.insert("mir.verifier-ast-expression-graph " + expressionGraphCounts);
+  summary.llvmNodes.insert("llvm.ast-expression-graph-preview " + expressionGraphCounts +
+                           " source=mir.verifier-ast-expression-graph");
+  if (expressionGraphResult != "accepted") {
+    throw std::runtime_error("invalid AST expression graph for package " + package.name +
+                             ": danglingParents=" +
+                             std::to_string(expressionGraphVerification.danglingParents) +
+                             " danglingChildren=" +
+                             std::to_string(expressionGraphVerification.danglingChildren) +
+                             " nodeIdCollisions=" +
+                             std::to_string(expressionGraphVerification.nodeIdCollisions));
+  }
+  const std::size_t malformedAssignmentNodes =
+      expressionGraphVerification.malformedAssignments;
+  const std::string assignmentShapeResult = malformedAssignmentNodes == 0 ? "accepted" : "rejected";
+  const std::string assignmentShapeCounts =
+      "package=" + package.name +
+      " assignments=" + std::to_string(expressionGraphVerification.assignments) +
+      " malformed=" + std::to_string(malformedAssignmentNodes) +
+      " result=" + assignmentShapeResult;
+  summary.hirNodes.insert("hir.ast-assignment-shape " + assignmentShapeCounts);
+  summary.mirNodes.insert("mir.verifier-ast-assignment-shape " + assignmentShapeCounts);
+  summary.llvmNodes.insert("llvm.ast-assignment-shape-preview " + assignmentShapeCounts +
+                           " source=mir.verifier-ast-assignment-shape");
+  if (assignmentShapeResult != "accepted") {
+    throw std::runtime_error("invalid AST assignment shape for package " + package.name +
+                             ": malformed=" + std::to_string(malformedAssignmentNodes));
   }
   auto numericText = [](const std::string &text, std::size_t fallback) {
     if (text.empty()) return fallback;
@@ -14090,10 +17001,6 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::size_t marker = node.name.find(".condition.");
       if (marker != std::string::npos) return node.name.substr(0, marker);
     }
-    if (node.kind == "expr.assign") {
-      const std::size_t marker = node.name.find(".assign.");
-      if (marker != std::string::npos) return node.name.substr(0, marker);
-    }
     if (node.kind == "expr.variant-literal") {
       const std::size_t dot = node.name.find('.');
       if (dot != std::string::npos) return node.name.substr(0, dot);
@@ -14106,8 +17013,9 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
         node.kind == "expr.field-init" || node.kind == "expr.struct-literal" ||
         node.kind == "expr.index-access" || node.kind == "expr.tuple" || node.kind == "expr.tuple-element" ||
         node.kind == "expr.field-access" || node.kind == "expr.method-call" ||
-        node.kind == "expr.call" || node.kind == "expr.type-static-call" || node.kind == "expr.variant-literal" || node.kind == "expr.variant-value" ||
-        node.kind == "expr.binary" || node.kind == "expr.compare" || node.kind == "expr.prefix" ||
+        node.kind == "expr.call" || node.kind == "expr.indirect-call" || node.kind == "expr.type-static-call" ||
+        node.kind == "expr.variant-literal" || node.kind == "expr.variant-value" ||
+        node.kind == "expr.assignment" || node.kind == "expr.binary" || node.kind == "expr.compare" || node.kind == "expr.prefix" ||
         node.kind == "expr.cast" || node.kind == "expr.range" || node.kind == "expr.closure" ||
         node.kind == "expr.closure-body-stmt" || node.kind == "expr.async-body-stmt" ||
         node.kind == "expr.block-body-stmt" ||
@@ -14115,7 +17023,6 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
         node.kind == "expr.trust-body-stmt" ||
         node.kind == "expr.match-arm" || node.kind == "expr.control-body" ||
         node.kind == "expr.pattern-condition" || node.kind == "expr.condition" ||
-        node.kind == "expr.assign" ||
         startsWith(node.kind, "block.") ||
         node.kind == "expr.name" || node.kind == "expr.literal" || node.kind == "expr.unit" ||
         node.kind == "expr.paren" || node.kind == "expr.block" ||
@@ -14534,11 +17441,18 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       return std::tuple<std::string, std::string, std::string, std::string>{
           "access", root, typeKind, owner};
     }
-    const auto genericIt = genericParamOrder.find(owner);
-    if (genericIt != genericParamOrder.end() &&
-        std::find(genericIt->second.begin(), genericIt->second.end(), root) != genericIt->second.end()) {
-      return std::tuple<std::string, std::string, std::string, std::string>{
-          "generic", "%" + root, "generic-param", owner};
+    std::string genericOwner = owner;
+    while (!genericOwner.empty()) {
+      const auto genericIt = genericParamOrder.find(genericOwner);
+      if (genericIt != genericParamOrder.end() &&
+          std::find(genericIt->second.begin(), genericIt->second.end(), root) !=
+              genericIt->second.end()) {
+        return std::tuple<std::string, std::string, std::string, std::string>{
+            "generic", "%" + root, "generic-param", genericOwner};
+      }
+      const std::size_t parent = genericOwner.rfind('.');
+      if (parent == std::string::npos) break;
+      genericOwner.erase(parent);
     }
     if (packageSymbolKinds.count(root)) {
       return std::tuple<std::string, std::string, std::string, std::string>{
@@ -15531,6 +18445,223 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
     }
   };
 
+  const auto typedExpressionSpan = [&](const zeno::stage0::AstOrigin &origin) {
+    return sourceRelativePathForMetadata(package, fs::path(origin.file)) + ":" +
+           std::to_string(origin.line) + ":1";
+  };
+  for (const auto &declaration : parsedAst.declarations.nodes) {
+    const std::string kind(
+        zeno::stage0::legacyDeclarationKind(declaration.kind));
+    const std::string declaredType = declaration.declaredType.has_value()
+                                         ? declaration.declaredType->value
+                                         : "none";
+    const std::string pattern = declaration.pattern.has_value()
+                                    ? declaration.pattern->value
+                                    : "none";
+    const std::string detail =
+        declaration.origin.owner + " id=" + declaration.id.value +
+        " kind=" + kind + " name=" + declaration.name +
+        " declaredType=" + declaredType + " pattern=" + pattern;
+    summary.hirNodes.insert("hir.typed-decl-node " + detail + " span=" +
+                            typedExpressionSpan(declaration.origin));
+    summary.mirNodes.insert("mir.typed-decl-node " + detail);
+    summary.llvmNodes.insert("llvm.typed-decl-node-preview @" + detail +
+                             " source=mir.typed-decl-node");
+  }
+  for (const auto &edge : parsedAst.declarations.edges) {
+    const std::string detail =
+        edge.origin.owner + " parent=" + edge.parent.value +
+        " child=" + edge.child.value + " role=" + edge.role +
+        " index=" + std::to_string(edge.index);
+    summary.hirNodes.insert("hir.typed-decl-edge " + detail + " span=" +
+                            typedExpressionSpan(edge.origin));
+    summary.mirNodes.insert("mir.typed-decl-edge " + detail);
+    summary.llvmNodes.insert("llvm.typed-decl-edge-preview @" + detail +
+                             " source=mir.typed-decl-edge");
+  }
+  for (const auto &edge : parsedAst.declarations.typeEdges) {
+    const std::string detail =
+        edge.origin.owner + " parent=" + edge.parent.value +
+        " child=" + edge.child.value + " role=" + edge.role +
+        " index=" + std::to_string(edge.index);
+    summary.hirNodes.insert("hir.typed-decl-type-edge " + detail + " span=" +
+                            typedExpressionSpan(edge.origin));
+    summary.mirNodes.insert("mir.typed-decl-type-edge " + detail);
+    summary.llvmNodes.insert(
+        "llvm.typed-decl-type-edge-preview @" + detail +
+        " source=mir.typed-decl-type-edge");
+  }
+  for (const auto &type : parsedAst.types.nodes) {
+    const std::string kind(zeno::stage0::legacyTypeKind(type.kind));
+    const std::string arrayLength = type.arrayLength.has_value()
+                                        ? std::to_string(*type.arrayLength)
+                                        : "none";
+    const std::string detail =
+        type.origin.owner + " id=" + type.id.value + " kind=" + kind +
+        " name=" + (type.name.empty() ? "none" : type.name) +
+        " arrayLength=" + arrayLength +
+        " mutable=" + (type.mutableReference ? "true" : "false");
+    summary.hirNodes.insert("hir.typed-type-node " + detail + " span=" +
+                            typedExpressionSpan(type.origin));
+    summary.mirNodes.insert("mir.typed-type-node " + detail);
+    summary.llvmNodes.insert("llvm.typed-type-node-preview @" + detail +
+                             " source=mir.typed-type-node");
+  }
+  for (const auto &edge : parsedAst.types.edges) {
+    const std::string detail =
+        edge.origin.owner + " parent=" + edge.parent.value +
+        " child=" + edge.child.value + " role=" + edge.role +
+        " index=" + std::to_string(edge.index);
+    summary.hirNodes.insert("hir.typed-type-edge " + detail + " span=" +
+                            typedExpressionSpan(edge.origin));
+    summary.mirNodes.insert("mir.typed-type-edge " + detail);
+    summary.llvmNodes.insert("llvm.typed-type-edge-preview @" + detail +
+                             " source=mir.typed-type-edge");
+  }
+  for (const auto &pattern : parsedAst.patterns.nodes) {
+    const std::string kind(
+        zeno::stage0::legacyPatternKind(pattern.kind));
+    const std::string detail =
+        pattern.origin.owner + " id=" + pattern.id.value +
+        " kind=" + kind +
+        " name=" + (pattern.name.empty() ? "none" : pattern.name) +
+        " literal=" +
+        (pattern.literal.empty() ? "none" : pattern.literal) +
+        " rangeEnd=" +
+        (pattern.rangeEnd.empty() ? "none" : pattern.rangeEnd) +
+        " inclusive=" + (pattern.inclusiveRange ? "true" : "false");
+    summary.hirNodes.insert("hir.typed-pattern-node " + detail + " span=" +
+                            typedExpressionSpan(pattern.origin));
+    summary.mirNodes.insert("mir.typed-pattern-node " + detail);
+    summary.llvmNodes.insert("llvm.typed-pattern-node-preview @" + detail +
+                             " source=mir.typed-pattern-node");
+  }
+  for (const auto &edge : parsedAst.patterns.edges) {
+    const std::string detail =
+        edge.origin.owner + " parent=" + edge.parent.value +
+        " child=" + edge.child.value + " role=" + edge.role +
+        " index=" + std::to_string(edge.index);
+    summary.hirNodes.insert("hir.typed-pattern-edge " + detail + " span=" +
+                            typedExpressionSpan(edge.origin));
+    summary.mirNodes.insert("mir.typed-pattern-edge " + detail);
+    summary.llvmNodes.insert("llvm.typed-pattern-edge-preview @" + detail +
+                             " source=mir.typed-pattern-edge");
+  }
+  for (const auto &body : parsedAst.statements.bodyNodes) {
+    const std::string bodyKind(
+        zeno::stage0::legacyStatementBodyKind(body.kind));
+    const std::string span = typedExpressionSpan(body.origin);
+    summary.hirNodes.insert(
+        "hir.typed-stmt-body " + body.origin.owner + " id=" + body.id.value +
+        " kind=" + bodyKind + " role=" + body.role + " span=" + span);
+    summary.mirNodes.insert(
+        "mir.typed-stmt-body " + body.origin.owner + " id=" + body.id.value +
+        " kind=" + bodyKind + " role=" + body.role);
+    summary.llvmNodes.insert(
+        "llvm.typed-stmt-body-preview @" + body.origin.owner +
+        " id=" + body.id.value + " kind=" + bodyKind +
+        " role=" + body.role + " source=mir.typed-stmt-body");
+  }
+  for (const auto &statement : parsedAst.statements.nodes) {
+    const std::string statementKind(
+        zeno::stage0::legacyStatementKind(statement.kind));
+    const std::string expressionId =
+        statement.expression ? statement.expression->value : "none";
+    const std::string subject =
+        statement.subject.empty() ? "none" : statement.subject;
+    const std::string typeId =
+        statement.typeId ? statement.typeId->value : "none";
+    const std::string patternId =
+        statement.patternId ? statement.patternId->value : "none";
+    const std::string span = typedExpressionSpan(statement.origin);
+    const std::string detail =
+        statement.origin.owner + " id=" + statement.id.value +
+        " index=" + std::to_string(statement.index) +
+        " kind=" + statementKind + " subject=" + subject +
+        " exprId=" + expressionId + " typeId=" + typeId +
+        " patternId=" + patternId;
+    summary.hirNodes.insert("hir.typed-stmt-node " + detail +
+                            " span=" + span);
+    summary.mirNodes.insert("mir.typed-stmt-node " + detail);
+    summary.llvmNodes.insert("llvm.typed-stmt-node-preview @" + detail +
+                             " source=mir.typed-stmt-node");
+  }
+  for (const auto &edge : parsedAst.statements.edges) {
+    const std::string span = typedExpressionSpan(edge.origin);
+    const std::string detail =
+        edge.origin.owner + " parent=" + edge.parent.value +
+        " child=" + edge.child.value + " role=" + edge.role;
+    summary.hirNodes.insert("hir.typed-stmt-edge " + detail +
+                            " span=" + span);
+    summary.mirNodes.insert("mir.typed-stmt-edge " + detail);
+    summary.llvmNodes.insert("llvm.typed-stmt-edge-preview @" + detail +
+                             " source=mir.typed-stmt-edge");
+  }
+  for (const auto &edge : parsedAst.statements.expressionEdges) {
+    const std::string span = typedExpressionSpan(edge.origin);
+    const std::string detail =
+        edge.origin.owner + " parent=" + edge.parent.value +
+        " child=" + edge.child.value + " role=" + edge.role +
+        " index=" + std::to_string(edge.index);
+    summary.hirNodes.insert("hir.typed-stmt-expr-edge " + detail +
+                            " span=" + span);
+    summary.mirNodes.insert("mir.typed-stmt-expr-edge " + detail);
+    summary.llvmNodes.insert(
+        "llvm.typed-stmt-expr-edge-preview @" + detail +
+        " source=mir.typed-stmt-expr-edge");
+  }
+  for (const auto &edge : parsedAst.statements.bodyEdges) {
+    const std::string span = typedExpressionSpan(edge.origin);
+    const std::string detail =
+        edge.origin.owner + " parent=" + edge.parent.value +
+        " child=" + edge.child.value + " role=" + edge.role +
+        " index=" + std::to_string(edge.index);
+    summary.hirNodes.insert("hir.typed-stmt-body-edge " + detail +
+                            " span=" + span);
+    summary.mirNodes.insert("mir.typed-stmt-body-edge " + detail);
+    summary.llvmNodes.insert(
+        "llvm.typed-stmt-body-edge-preview @" + detail +
+        " source=mir.typed-stmt-body-edge");
+  }
+  for (const auto &node : parsedAst.expressions.nodes) {
+    const std::string exprKind = zeno::stage0::legacyExpressionKind(node);
+    const std::string span = typedExpressionSpan(node.origin);
+    summary.hirNodes.insert("hir.expr-node " + node.origin.owner + " id=" + node.id.value +
+                            " kind=" + exprKind + " fact=" + node.fact + " span=" + span);
+    summary.mirNodes.insert("mir.expr-node " + node.origin.owner + " id=" + node.id.value +
+                            " kind=" + exprKind + " fact=" + node.fact);
+    summary.llvmNodes.insert("llvm.expr-node-preview @" + node.origin.owner +
+                             " id=" + node.id.value + " kind=" + exprKind +
+                             " fact=" + node.fact + " source=mir.expr-node");
+  }
+  for (const auto &body : parsedAst.expressions.bodyNodes) {
+    const std::string span = typedExpressionSpan(body.origin);
+    summary.hirNodes.insert("hir.expr-body-node " + body.origin.owner + " id=" + body.id.value +
+                            " parent=" + body.parent.value + " role=" + body.role +
+                            " span=" + span);
+    summary.mirNodes.insert("mir.expr-body-node " + body.origin.owner + " id=" + body.id.value +
+                            " parent=" + body.parent.value + " role=" + body.role);
+    summary.llvmNodes.insert("llvm.expr-body-node-preview @" + body.origin.owner +
+                             " id=" + body.id.value + " parent=" + body.parent.value +
+                             " role=" + body.role + " source=mir.expr-body-node");
+  }
+  for (const auto &edge : parsedAst.expressions.edges) {
+    const std::string childId = std::visit(
+        [](const auto &child) { return child.value; }, edge.child);
+    const std::string childKind(zeno::stage0::legacyChildKind(edge.child));
+    const std::string span = typedExpressionSpan(edge.origin);
+    summary.hirNodes.insert("hir.expr-edge " + edge.origin.owner + " parent=" + edge.parent.value +
+                            " child=" + childId + " childKind=" + childKind +
+                            " role=" + edge.role + " span=" + span);
+    summary.mirNodes.insert("mir.expr-edge " + edge.origin.owner + " parent=" + edge.parent.value +
+                            " child=" + childId + " childKind=" + childKind +
+                            " role=" + edge.role);
+    summary.llvmNodes.insert("llvm.expr-edge-preview @" + edge.origin.owner +
+                             " parent=" + edge.parent.value + " child=" + childId +
+                             " childKind=" + childKind + " role=" + edge.role +
+                             " source=mir.expr-edge");
+  }
+
   for (std::size_t astIndex = 0; astIndex < ast.size(); ++astIndex) {
     const auto &node = ast[astIndex];
     const std::string module = node.moduleName.empty() ? "root" : node.moduleName;
@@ -15605,24 +18736,6 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       summary.hirNodes.insert("hir.attribute-arg " + node.name + " attr=" + attr + " kind=" + argKind + " name=" + name + " value=" + value + " span=" + span);
       summary.mirNodes.insert("mir.attribute-arg " + node.name + " attr=" + attr + " kind=" + argKind + " name=" + name + " value=" + value);
       summary.llvmNodes.insert("llvm.attribute-preview " + node.name + " attr=" + attr + " kind=" + argKind + " name=" + name + " value=" + value);
-    } else if (node.kind == "ast.expr-node") {
-      const std::size_t exprMarker = node.name.find(".e");
-      const std::string functionName = exprMarker == std::string::npos ? functionNameForNode(node) : node.name.substr(0, exprMarker);
-      const std::string exprId = nodeFieldFact(node, "exprId", localNameForNode(node));
-      const std::string exprKind = nodeFieldFact(node, "exprKind", "unknown");
-      const std::string fact = nodeFieldFact(node, "fact", "unit");
-      summary.hirNodes.insert("hir.expr-node " + functionName + " id=" + exprId + " kind=" + exprKind + " fact=" + fact + " span=" + span);
-      summary.mirNodes.insert("mir.expr-node " + functionName + " id=" + exprId + " kind=" + exprKind + " fact=" + fact);
-      summary.llvmNodes.insert("llvm.expr-node-preview @" + functionName + " id=" + exprId + " kind=" + exprKind + " fact=" + fact + " source=mir.expr-node");
-    } else if (node.kind == "ast.expr-edge") {
-      const std::size_t exprMarker = node.name.find(".e");
-      const std::string functionName = exprMarker == std::string::npos ? functionNameForNode(node) : node.name.substr(0, exprMarker);
-      const std::string parentExprId = nodeFieldFact(node, "parentExprId", "unknown");
-      const std::string childExprId = nodeFieldFact(node, "childExprId", "unknown");
-      const std::string role = nodeFieldFact(node, "role", "child");
-      summary.hirNodes.insert("hir.expr-edge " + functionName + " parent=" + parentExprId + " child=" + childExprId + " role=" + role + " span=" + span);
-      summary.mirNodes.insert("mir.expr-edge " + functionName + " parent=" + parentExprId + " child=" + childExprId + " role=" + role);
-      summary.llvmNodes.insert("llvm.expr-edge-preview @" + functionName + " parent=" + parentExprId + " child=" + childExprId + " role=" + role + " source=mir.expr-edge");
     } else if (node.kind == "ast.function-body-edge") {
       const std::string functionName = functionBodyOwnerName(node);
       const std::string parentFunctionBodyId = nodeFieldFact(node, "parentFunctionBodyId", "unknown");
@@ -15798,9 +18911,17 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
     } else if (node.kind == "decl.impl") {
       const std::string trust = node.trusted ? " trusted=true" : "";
-      summary.hirNodes.insert("hir.impl-detail " + node.name + " module=" + module + " span=" + span + trust);
-      summary.mirNodes.insert("mir.impl " + node.name + trust);
-      summary.llvmNodes.insert("llvm.impl-preview " + node.name + trust);
+      const std::string generic = nodeFieldFact(node, "generic", "");
+      const std::string interfaceType = nodeFieldFact(node, "interface", "");
+      const std::string targetType = nodeFieldFact(node, "target", node.name);
+      const std::string structure =
+          (generic.empty() ? "" : " generic=" + generic) +
+          (interfaceType.empty() ? "" : " interface=" + interfaceType) +
+          (targetType.empty() ? "" : " target=" + targetType);
+      summary.hirNodes.insert("hir.impl-detail " + node.name + " module=" + module + " span=" + span +
+                              structure + trust);
+      summary.mirNodes.insert("mir.impl " + node.name + structure + trust);
+      summary.llvmNodes.insert("llvm.impl-preview " + node.name + structure + trust);
     } else if (node.kind == "decl.field") {
       const std::string type = nodeFieldFact(node, "type", node.returnType.empty() ? "inferred" : node.returnType);
       const std::string visibility = node.visibility.empty() ? "package" : declarationVisibility(node.visibility);
@@ -16003,6 +19124,13 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
         }
       }
       summary.llvmNodes.insert("llvm.method-call-preview @" + functionName + " receiver=" + receiver + " method=" + method + " mode=" + mode);
+    } else if (node.kind == "expr.indirect-call") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string calleeExpr = nodeFieldFact(node, "calleeExpr", "unknown");
+      summary.hirNodes.insert("hir.indirect-call " + functionName + " calleeExpr=" + calleeExpr + " span=" + span);
+      summary.mirNodes.insert("mir.call-indirect " + functionName + " calleeExpr=" + calleeExpr);
+      summary.llvmNodes.insert("llvm.indirect-call-preview @" + functionName +
+                               " calleeExpr=" + calleeExpr + " source=mir.call-indirect");
     } else if (node.kind == "expr.call") {
       const std::string functionName = functionNameForNode(node);
       const std::string callee = nodeFieldFact(node, "callee", localNameForNode(node));
@@ -16108,6 +19236,17 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
                                " enum=" + enumName +
                                " variant=" + variantName +
                                " constructor=" + constructor);
+    } else if (node.kind == "expr.assignment") {
+      const std::string functionName = functionNameForNode(node);
+      const std::string op = nodeFieldFact(node, "op", "=");
+      const std::string target = nodeFieldFact(node, "target", "unknown");
+      const std::string value = nodeFieldFact(node, "value", "unit");
+      summary.hirNodes.insert("hir.assignment " + functionName + " op=" + op +
+                              " target=" + target + " value=" + value + " span=" + span);
+      summary.mirNodes.insert("mir.assignment " + functionName + " op=" + op +
+                              " target=" + target + " value=" + value);
+      summary.llvmNodes.insert("llvm.assignment-preview @" + functionName + " op=" + op +
+                               " target=" + target + " value=" + value + " source=mir.assignment");
     } else if (node.kind == "expr.binary" || node.kind == "expr.compare" || node.kind == "expr.range") {
       const std::string functionName = functionNameForNode(node);
       const std::string exprKind = node.kind.substr(5);
@@ -16196,6 +19335,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string iterable = nodeFieldFact(node, "iterable", "");
       const std::string iterableExpr = nodeFieldFact(node, "iterableExpr", "");
       const std::string iterableMode = nodeFieldFact(node, "iterableMode", "");
+      const std::string exprId = nodeFieldFact(node, "exprId", "");
       std::string type = nodeFieldFact(node, "type", "");
       std::string detail = "kind=" + stmtKind;
       if (!target.empty()) detail += " target=" + target;
@@ -16214,8 +19354,12 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       if (!iterable.empty()) detail += " iterable=" + iterable;
       if (!iterableExpr.empty()) detail += " iterableExpr=" + iterableExpr;
       if (!iterableMode.empty()) detail += " iterableMode=" + iterableMode;
+      const bool inlineExprId = stmtKind == "assign" && !exprId.empty();
+      if (inlineExprId) detail += " exprId=" + exprId;
       if (!expr.empty()) detail += " expr=" + expr;
-      summary.hirNodes.insert("hir.function-body-stmt " + functionName + " " + detail + " span=" + span);
+      const std::string exprIdDetail = exprId.empty() || inlineExprId ? "" : " exprId=" + exprId;
+      summary.hirNodes.insert("hir.function-body-stmt " + functionName + " " + detail +
+                              " span=" + span + exprIdDetail);
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string localName = name.empty() ? pattern : name;
         const bool mutableLocal = stmtKind == "var";
@@ -16232,8 +19376,8 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
       if (!condition.empty()) emitMirExpressionFacts(functionName, nodeExpressionFact(node, condition), span);
       if (expr != "unit") emitMirExpressionFacts(functionName, nodeExpressionFact(node, expr), span);
-      summary.mirNodes.insert("mir.function-body-stmt " + functionName + " " + detail);
-      summary.llvmNodes.insert("llvm.function-body-stmt-preview @" + functionName + " " + detail);
+      summary.mirNodes.insert("mir.function-body-stmt " + functionName + " " + detail + exprIdDetail);
+      summary.llvmNodes.insert("llvm.function-body-stmt-preview @" + functionName + " " + detail + exprIdDetail);
     } else if (node.kind == "expr.block-body-stmt") {
       const std::string functionName = functionNameForNode(node);
       const std::string stmtKind = nodeFieldFact(node, "kind", "expr");
@@ -16244,6 +19388,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string pattern = nodeFieldFact(node, "pattern", name);
       const std::string parentBlockId = nodeFieldFact(node, "parentBlockId", "");
       const std::string stmtId = nodeFieldFact(node, "stmtId", "");
+      const std::string exprId = nodeFieldFact(node, "exprId", "");
       std::string type = nodeFieldFact(node, "type", "");
       std::string detail = "kind=" + stmtKind;
       if (!target.empty()) detail += " target=" + target;
@@ -16258,6 +19403,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       if (!expr.empty()) detail += " expr=" + expr;
       if (!parentBlockId.empty()) detail += " parentBlockId=" + parentBlockId;
       if (!stmtId.empty()) detail += " stmtId=" + stmtId;
+      if (!exprId.empty()) detail += " exprId=" + exprId;
       summary.hirNodes.insert("hir.block-body-stmt " + functionName + " " + detail + " span=" + span);
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string localName = name.empty() ? pattern : name;
@@ -16284,6 +19430,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string condition = nodeFieldFact(node, "condition", "");
       const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
+      const std::string exprId = nodeFieldFact(node, "exprId", "");
       const std::string name = nodeFieldFact(node, "name", "");
       const std::string pattern = nodeFieldFact(node, "pattern", name);
       std::string type = nodeFieldFact(node, "type", "");
@@ -16299,6 +19446,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") detail += " type=" + type;
       if (!condition.empty()) detail += " condition=" + condition;
       if (!expr.empty()) detail += " expr=" + expr;
+      if (!exprId.empty()) detail += " exprId=" + exprId;
       summary.hirNodes.insert("hir.control-body-stmt " + functionName + " " + detail + " span=" + span);
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string localName = name.empty() ? pattern : name;
@@ -16351,6 +19499,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string expr = nodeFieldFact(node, "expr", "unit");
       const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
+      const std::string exprId = nodeFieldFact(node, "exprId", "");
       const std::string name = nodeFieldFact(node, "name", "");
       const std::string pattern = nodeFieldFact(node, "pattern", name);
       std::string type = nodeFieldFact(node, "type", "");
@@ -16365,6 +19514,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") detail += " type=" + type;
       if (!expr.empty()) detail += " expr=" + expr;
+      if (!exprId.empty()) detail += " exprId=" + exprId;
       summary.hirNodes.insert("hir.async-body-stmt " + functionName + " " + detail + " span=" + span);
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string localName = name.empty() ? pattern : name;
@@ -16422,6 +19572,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string expr = nodeFieldFact(node, "expr", "unit");
       const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
+      const std::string exprId = nodeFieldFact(node, "exprId", "");
       const std::string name = nodeFieldFact(node, "name", "");
       const std::string pattern = nodeFieldFact(node, "pattern", name);
       std::string type = nodeFieldFact(node, "type", "");
@@ -16436,6 +19587,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       }
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") detail += " type=" + type;
       if (!expr.empty()) detail += " expr=" + expr;
+      if (!exprId.empty()) detail += " exprId=" + exprId;
       summary.hirNodes.insert("hir.trust-body-stmt " + functionName + " " + detail + " span=" + span);
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const std::string localName = name.empty() ? pattern : name;
@@ -16479,6 +19631,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string expr = nodeFieldFact(node, "expr", "unit");
       const std::string target = nodeFieldFact(node, "target", "");
       const std::string assignOp = nodeFieldFact(node, "op", "");
+      const std::string exprId = nodeFieldFact(node, "exprId", "");
       const std::string localName = nodeFieldFact(node, "name", localNameForNode(node));
       std::string type = nodeFieldFact(node, "type", "inferred");
       if (type == "inferred") {
@@ -16491,6 +19644,7 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
         detail += " name=" + localName + " type=" + type;
       }
       detail += " expr=" + expr;
+      if (!exprId.empty()) detail += " exprId=" + exprId;
       summary.hirNodes.insert("hir.closure-body-stmt " + functionName + " " + detail + " span=" + span);
       if (stmtKind == "val" || stmtKind == "var" || stmtKind == "const") {
         const bool isMutable = stmtKind == "var";
@@ -16946,34 +20100,16 @@ void collectPipelineFactsFromAst(const BuildPackage &package,
       const std::string localName = nodeFieldFact(node, "target", localNameForNode(node));
       const std::string assignOp = nodeFieldFact(node, "op", "=");
       const std::string value = nodeFieldFact(node, "expr", "unit");
+      const std::string exprId = nodeFieldFact(node, "exprId", "unknown");
       const std::string expr = nodeExpressionFact(node, value);
-      summary.hirNodes.insert("hir.assign " + node.name + " expr=" + value + " span=" + span + " op=" + assignOp);
+      summary.hirNodes.insert("hir.assign " + node.name + " expr=" + value + " span=" + span + " op=" + assignOp +
+                              " exprId=" + exprId);
       emitMirExpressionFacts(functionName, expr, span);
       summary.mirNodes.insert("mir.assign " + functionName + " bb=" + cfgBlockForLine(functionName, node.lineNo) +
-                              " place=%" + localName + " rvalue=" + value + " op=" + assignOp);
+                              " place=%" + localName + " rvalue=" + value + " op=" + assignOp + " exprId=" + exprId);
       summary.mirNodes.insert("mir.store " + functionName + " place=%" + localName + " value=" + value + " op=" + assignOp);
       summary.llvmNodes.insert("llvm.store @" + functionName + " place=%" + localName + " value=" + value + " op=" + assignOp + " source=mir.store");
       emitCallPreview(expr, functionName);
-    } else if (node.kind == "expr.assign") {
-      const std::string functionName = functionNameForNode(node);
-      const std::string target = nodeFieldFact(node, "target", "unknown");
-      const std::string assignOp = nodeFieldFact(node, "op", "=");
-      const std::string value = nodeFieldFact(node, "expr", "unit");
-      summary.hirNodes.insert("hir.assign-expr " + functionName +
-                              " target=" + target +
-                              " op=" + assignOp +
-                              " expr=" + value +
-                              " span=" + span);
-      emitMirExpressionFacts(functionName, value, span);
-      summary.mirNodes.insert("mir.assign-expr " + functionName +
-                              " target=" + target +
-                              " op=" + assignOp +
-                              " rvalue=" + value);
-      summary.llvmNodes.insert("llvm.assign-detail-preview @" + functionName +
-                               " target=" + target +
-                               " op=" + assignOp +
-                               " value=" + value);
-      emitCallPreview(value, functionName);
     } else if (node.kind == "stmt.pattern-val" || node.kind == "stmt.pattern-var") {
       const std::string functionName = functionNameForNode(node);
       const std::string pattern = nodeFieldFact(node, "pattern", localNameForNode(node));
@@ -17323,13 +20459,282 @@ void collectSourceManagerAndDeclarationFacts(const BuildPackage &package,
   }
 }
 
+std::string parsedAstField(const ParsedAstNode &node, const std::string &key) {
+  const auto found = node.fields.find(key);
+  return found == node.fields.end() ? std::string() : found->second;
+}
+
+std::optional<std::vector<std::string>> structuredI32ParameterNames(const std::string &params) {
+  std::vector<std::string> names;
+  for (const auto &rawParam : splitArguments(params)) {
+    const std::string param = trim(rawParam);
+    if (param.empty()) continue;
+    const std::size_t colon = param.rfind(':');
+    if (colon == std::string::npos || normalizeSignatureType(param.substr(colon + 1)) != "I32") {
+      return std::nullopt;
+    }
+    std::string name = trim(param.substr(0, colon));
+    if (startsWith(name, "move ")) name = trim(name.substr(5));
+    if (startsWith(name, "mut ")) name = trim(name.substr(4));
+    if (!std::regex_match(name, std::regex(R"([A-Za-z_][A-Za-z0-9_]*)"))) {
+      return std::nullopt;
+    }
+    names.push_back(std::move(name));
+  }
+  return names;
+}
+
+std::vector<zeno::stage0::MirFunctionInput>
+structuredMirFunctionInputs(const ParsedPackageAst &ast) {
+  using ScopedStatementId =
+      std::tuple<std::string, std::string, std::string, std::string>;
+  const auto scopedStatementId = [](const zeno::stage0::AstOrigin &origin,
+                                    const std::string &id) {
+    return ScopedStatementId{origin.file, origin.module, origin.owner, id};
+  };
+  std::map<ScopedStatementId, const zeno::stage0::StatementNode *>
+      statementsById;
+  for (const auto &statement : ast.statements.nodes) {
+    statementsById[scopedStatementId(statement.origin, statement.id.value)] =
+        &statement;
+  }
+
+  std::map<std::string, std::vector<const zeno::stage0::StatementNode *>>
+      bodyStatements;
+  for (const auto &body : ast.statements.bodyNodes) {
+    if (body.kind != zeno::stage0::StatementBodyKind::Function) continue;
+    for (const auto &edge : ast.statements.edges) {
+      if (edge.origin.file != body.origin.file ||
+          edge.origin.module != body.origin.module ||
+          edge.origin.owner != body.origin.owner ||
+          edge.parent != body.id) {
+        continue;
+      }
+      const auto statement = statementsById.find(
+          scopedStatementId(edge.origin, edge.child.value));
+      if (statement != statementsById.end()) {
+        bodyStatements[body.origin.owner].push_back(statement->second);
+      }
+    }
+  }
+  for (auto &[owner, statements] : bodyStatements) {
+    static_cast<void>(owner);
+    std::sort(statements.begin(), statements.end(),
+              [](const auto *left, const auto *right) {
+                return left->index < right->index;
+              });
+  }
+
+  using ScopedExpressionId =
+      std::tuple<std::string, std::string, std::string, std::string>;
+  const auto scopedExpressionId = [](const zeno::stage0::AstOrigin &origin,
+                                     const std::string &id) {
+    return ScopedExpressionId{origin.file, origin.module, origin.owner, id};
+  };
+  std::map<ScopedExpressionId,
+           std::vector<const zeno::stage0::ExpressionEdge *>>
+      expressionEdges;
+  for (const auto &edge : ast.expressions.edges) {
+    expressionEdges[scopedExpressionId(edge.origin, edge.parent.value)]
+        .push_back(&edge);
+  }
+  const auto assignmentValue = [&](const zeno::stage0::StatementNode &statement)
+      -> std::optional<zeno::stage0::ExpressionId> {
+    if (!statement.expression) return std::nullopt;
+    const auto found = expressionEdges.find(
+        scopedExpressionId(statement.origin, statement.expression->value));
+    if (found == expressionEdges.end()) return std::nullopt;
+    const zeno::stage0::ExpressionEdge *selected = nullptr;
+    for (const auto *edge : found->second) {
+      if (edge->role != "value") continue;
+      if (selected != nullptr) return std::nullopt;
+      selected = edge;
+    }
+    if (selected == nullptr) return std::nullopt;
+    const auto *value = std::get_if<zeno::stage0::ExpressionId>(&selected->child);
+    if (value == nullptr) return std::nullopt;
+    return *value;
+  };
+  const auto compoundOperator = [](const std::string &operation)
+      -> std::optional<zeno::stage0::MirBinaryOperator> {
+    if (operation == "+=") return zeno::stage0::MirBinaryOperator::Add;
+    if (operation == "-=") return zeno::stage0::MirBinaryOperator::Subtract;
+    if (operation == "*=") return zeno::stage0::MirBinaryOperator::Multiply;
+    if (operation == "/=") return zeno::stage0::MirBinaryOperator::SignedDivide;
+    return std::nullopt;
+  };
+
+  std::vector<zeno::stage0::MirFunctionInput> inputs;
+  for (const auto &node : ast.compatibilityNodes) {
+    if (node.kind != "decl.fn" || contains(node.name, ".") || contains(node.name, " for ")) continue;
+    if (!parsedAstField(node, "generic").empty()) continue;
+    const std::string returnType = normalizeSignatureType(parsedAstField(node, "return"));
+    if (returnType != "I32") continue;
+    const auto params = structuredI32ParameterNames(parsedAstField(node, "params"));
+    if (!params) continue;
+    const auto statements = bodyStatements.find(node.name);
+    if (statements == bodyStatements.end() || statements->second.empty()) continue;
+    const zeno::stage0::StatementNode &returnStatement =
+        *statements->second.back();
+    if (returnStatement.kind != zeno::stage0::StatementKind::Return ||
+        !returnStatement.expression) continue;
+
+    bool supported = true;
+    std::vector<zeno::stage0::MirBodyStatementInput> body;
+    for (std::size_t index = 0; index + 1 < statements->second.size(); ++index) {
+      const zeno::stage0::StatementNode &statement = *statements->second[index];
+      if (statement.kind == zeno::stage0::StatementKind::Val ||
+          statement.kind == zeno::stage0::StatementKind::Var ||
+          statement.kind == zeno::stage0::StatementKind::Const) {
+        if (!statement.expression || statement.subject.empty() ||
+            (!statement.type.empty() &&
+             normalizeSignatureType(statement.type) != "I32")) {
+          supported = false;
+          break;
+        }
+        body.push_back(zeno::stage0::MirLocalBindingInput{
+            statement.subject,
+            *statement.expression,
+            statement.kind == zeno::stage0::StatementKind::Var});
+        continue;
+      }
+      if (statement.kind == zeno::stage0::StatementKind::Assignment) {
+        const auto value = assignmentValue(statement);
+        const std::string target =
+            statement.target.empty() ? statement.subject : statement.target;
+        if (!value || target.empty()) {
+          supported = false;
+          break;
+        }
+        if (statement.operation == "=") {
+          body.push_back(zeno::stage0::MirAssignmentInput{target, *value});
+        } else if (const auto operation = compoundOperator(statement.operation)) {
+          body.push_back(zeno::stage0::MirCompoundAssignmentInput{
+              target, *operation, *value});
+        } else {
+          supported = false;
+          break;
+        }
+        continue;
+      }
+      if (statement.kind == zeno::stage0::StatementKind::Expr &&
+          statement.expression) {
+        body.push_back(
+            zeno::stage0::MirEvaluateInput{*statement.expression});
+        continue;
+      }
+      supported = false;
+      break;
+    }
+    if (!supported) continue;
+    inputs.push_back(zeno::stage0::MirFunctionInput{
+        node.name, *params, returnType, *returnStatement.expression,
+        std::move(body)});
+  }
+  return inputs;
+}
+
+std::string structuredMirOperandText(const zeno::stage0::MirOperand &operand) {
+  return std::visit(
+      [](const auto &value) -> std::string {
+        using Value = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<Value, zeno::stage0::MirI32Constant>) {
+          return std::to_string(value.value);
+        } else if constexpr (std::is_same_v<Value, zeno::stage0::MirParameter>) {
+          return "%" + value.name;
+        } else if constexpr (std::is_same_v<Value,
+                                            zeno::stage0::MirTemporary>) {
+          return "%t" + std::to_string(value.index);
+        } else {
+          return "%" + value.name + "#" + std::to_string(value.index);
+        }
+      },
+      operand);
+}
+
+std::string structuredMirBinaryOp(zeno::stage0::MirBinaryOperator op) {
+  switch (op) {
+  case zeno::stage0::MirBinaryOperator::Add: return "add";
+  case zeno::stage0::MirBinaryOperator::Subtract: return "sub";
+  case zeno::stage0::MirBinaryOperator::Multiply: return "mul";
+  case zeno::stage0::MirBinaryOperator::SignedDivide: return "sdiv";
+  }
+  return "unknown";
+}
+
+void collectStructuredMirFacts(const zeno::stage0::MirModule &module, BuildSummary &summary) {
+  for (const auto &function : module.functions) {
+    summary.mirNodes.insert("mir.structured-function " + function.name +
+                            " return=I32 params=" + std::to_string(function.parameters.size()) +
+                            " blocks=" + std::to_string(function.blocks.size()));
+    for (std::size_t blockIndex = 0; blockIndex < function.blocks.size(); ++blockIndex) {
+      const auto &block = function.blocks[blockIndex];
+      for (const auto &statement : block.statements) {
+        const std::string prefix = "mir.structured-rvalue " + function.name +
+                                   " bb=" + std::to_string(blockIndex) +
+                                   " temp=%t" + std::to_string(statement.destination.index);
+        std::visit(
+            [&](const auto &value) {
+              using Value = std::decay_t<decltype(value)>;
+              if constexpr (std::is_same_v<Value, zeno::stage0::MirUse>) {
+                summary.mirNodes.insert(prefix + " kind=use value=" +
+                                        structuredMirOperandText(value.operand));
+              } else if constexpr (std::is_same_v<Value, zeno::stage0::MirBinary>) {
+                summary.mirNodes.insert(prefix + " kind=binary op=" +
+                                        structuredMirBinaryOp(value.operation) +
+                                        " left=" + structuredMirOperandText(value.left) +
+                                        " right=" + structuredMirOperandText(value.right));
+              } else {
+                std::string args = "[";
+                for (std::size_t index = 0; index < value.arguments.size(); ++index) {
+                  if (index != 0) args += ",";
+                  args += structuredMirOperandText(value.arguments[index]);
+                }
+                args += "]";
+                summary.mirNodes.insert(prefix + " kind=call callee=" + value.function +
+                                        " args=" + args);
+              }
+            },
+            statement.value);
+      }
+      const auto &terminator = std::get<zeno::stage0::MirReturn>(block.terminator);
+      summary.mirNodes.insert("mir.structured-terminator " + function.name +
+                              " bb=" + std::to_string(blockIndex) +
+                              " kind=return value=" + structuredMirOperandText(terminator.value));
+    }
+  }
+  for (const auto &line : zeno::stage0::renderStructuredMir(module)) {
+    summary.mirNodes.insert("mir.structured-debug " + line);
+  }
+}
+
 BuildSummary summarizeBuildPackage(const BuildPackage &package) {
   BuildSummary summary;
   std::vector<fs::path> sourceFiles = buildSourceFiles(package);
-  const auto ast = parseTopLevelAst(package.root, package.name, sourceFiles);
-  summary.astNodes = collectTopLevelAstNodes(package);
+  const auto ast = parsePackageAst(package.root, package.name, sourceFiles);
+  summary.astNodes = collectTopLevelAstNodes(package, ast);
   for (const auto &fact : collectSyntaxSpineAstFacts(package, sourceFiles)) summary.astNodes.insert(fact);
   collectPipelineFactsFromAst(package, ast, summary);
+  for (const auto &expression : ast.expressions.nodes) {
+    const auto need = checkedRuntimeNeed(expression, ast.expressions);
+    if (!need) continue;
+    const std::string name(runtimeNeedName(*need));
+    const std::string span = sourceRelativePathForMetadata(package, expression.origin.file) +
+                             ":" + std::to_string(expression.origin.line) + ":" +
+                             std::to_string(expression.origin.column);
+    summary.runtimeNeeds.insert(name);
+    summary.hirNodes.insert("hir.runtime-builtin " + expression.origin.owner +
+                            " callee=" + std::string(kNativeAllocatorRoundTripBuiltin) +
+                            " need=" + name + " span=" + span);
+    summary.mirNodes.insert("mir.checked-runtime-need " + expression.origin.owner +
+                            " need=" + name + " result=accepted source=typed-call");
+    summary.llvmNodes.insert("llvm.runtime-call-preview @" + expression.origin.owner +
+                             " need=" + name +
+                             " symbols=zeno_stage0_allocator_allocate,zeno_stage0_allocator_deallocate");
+  }
+  const auto structuredMir =
+      zeno::stage0::lowerStructuredMir(ast.expressions, structuredMirFunctionInputs(ast));
+  collectStructuredMirFacts(structuredMir.module, summary);
   const auto topLevelDeclarations = collectTopLevelDeclarations(package);
   collectSourceManagerAndDeclarationFacts(package, sourceFiles, topLevelDeclarations, summary);
   const std::regex structPattern(R"(^\s*(pub\s+|private\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)(<[^>]+>)?)");
@@ -17867,6 +21272,142 @@ int runShellCommandExitCode(const std::string &command, const fs::path &logPath)
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
   return -1;
+}
+
+struct Stage0RuntimeArtifact {
+  fs::path archive;
+  std::vector<std::string> objectNames;
+  std::vector<std::string> linkFlags;
+};
+
+bool buildStage0RuntimeArtifact(const BuildPackage &package,
+                                const std::set<std::string> &linkRuntimeNeeds,
+                                const std::string &target,
+                                const std::string &profile,
+                                const fs::path &outRoot,
+                                Stage0RuntimeArtifact &artifact,
+                                std::string &failure) {
+  std::set<std::string> sourceNames;
+  const bool hosted = profile == "hosted";
+  const bool needsAllocator = linkRuntimeNeeds.count("allocator") != 0;
+  const bool needsCollections = linkRuntimeNeeds.count("collections") != 0;
+  const bool needsThread = linkRuntimeNeeds.count("thread") != 0;
+  const bool needsTask = linkRuntimeNeeds.count("task-runtime") != 0 ||
+                         linkRuntimeNeeds.count("task-group") != 0;
+
+  if ((needsAllocator || needsCollections) && !hosted) {
+    failure = "allocator and collections runtime sources require the hosted profile";
+    return false;
+  }
+  if (needsAllocator || needsCollections) sourceNames.insert("allocator.cpp");
+  if (needsCollections) sourceNames.insert("collections.cpp");
+  if (needsThread) {
+    if (!hosted) {
+      failure = "thread runtime source requires the hosted profile";
+      return false;
+    }
+    sourceNames.insert("thread.cpp");
+    artifact.linkFlags.push_back("-pthread");
+  }
+  if (needsTask) {
+    if (!hosted) {
+      failure = "task and sync runtime sources require the hosted profile";
+      return false;
+    }
+    sourceNames.insert("task.cpp");
+    sourceNames.insert("sync.cpp");
+    if (std::find(artifact.linkFlags.begin(), artifact.linkFlags.end(),
+                  "-pthread") == artifact.linkFlags.end()) {
+      artifact.linkFlags.push_back("-pthread");
+    }
+  }
+
+  auto selectFailureBackend = [&](const std::string &kind,
+                                  const std::string &strategy) {
+    if (strategy == "abort") {
+      if (!hosted) {
+        failure = kind + " abort runtime source requires the hosted profile";
+        return false;
+      }
+      sourceNames.insert("failure_abort.cpp");
+      return true;
+    }
+    if (strategy == "trap") {
+      sourceNames.insert("failure_trap.cpp");
+      return true;
+    }
+    if (strategy == "handler") return true;
+    failure = kind + " strategy " + strategy +
+              " has no stage0 native runtime backend";
+    return false;
+  };
+
+  if (linkRuntimeNeeds.count("panic") != 0) {
+    const std::string strategy = package.panicStrategy.empty()
+                                     ? defaultStrategyForProfile(profile)
+                                     : package.panicStrategy;
+    if (!selectFailureBackend("panic", strategy)) return false;
+  }
+  if (linkRuntimeNeeds.count("oom") != 0) {
+    const std::string strategy = package.oomStrategy.empty()
+                                     ? defaultStrategyForProfile(profile)
+                                     : package.oomStrategy;
+    if (!selectFailureBackend("oom", strategy)) return false;
+  }
+
+  if (sourceNames.empty()) {
+    std::error_code removeError;
+    fs::remove(outRoot / "lib" / "libzeno-stage0-runtime.a", removeError);
+    return true;
+  }
+
+  const fs::path runtimeSourceRoot = fs::path(ZENO_STAGE0_RUNTIME_SOURCE_DIR);
+  const fs::path objectRoot = outRoot / "runtime" / "obj";
+  fs::create_directories(objectRoot);
+  const std::array<std::string, 7> sourceOrder{
+      "allocator.cpp", "collections.cpp", "thread.cpp", "task.cpp",
+      "sync.cpp",
+      "failure_abort.cpp", "failure_trap.cpp"};
+  std::vector<fs::path> objects;
+  for (const auto &sourceName : sourceOrder) {
+    if (sourceNames.count(sourceName) == 0) continue;
+    const fs::path source = runtimeSourceRoot / sourceName;
+    if (!fs::is_regular_file(source)) {
+      failure = "missing stage0 runtime source " + source.string();
+      return false;
+    }
+    const std::string stem = fs::path(sourceName).stem().string();
+    const fs::path object = objectRoot / (stem + ".o");
+    const fs::path log = objectRoot / (stem + ".clang.log");
+    std::string command = shellQuote(ZENO_NATIVE_CLANGXX) +
+                          " -target " + shellQuote(target) +
+                          " -std=c++20 -I" + shellQuote(runtimeSourceRoot.string());
+    if (sourceName != "thread.cpp") command += " -fno-exceptions -fno-rtti";
+    if (sourceName == "failure_trap.cpp" && !hosted) command += " -ffreestanding";
+    command += " -c " + shellQuote(source.string()) +
+               " -o " + shellQuote(object.string());
+    if (!runShellCommand(command, log)) {
+      failure = "stage0 runtime compilation failed for " + sourceName +
+                "\n" + readFile(log);
+      return false;
+    }
+    objects.push_back(object);
+    artifact.objectNames.push_back(object.filename().string());
+  }
+
+  artifact.archive = outRoot / "lib" / "libzeno-stage0-runtime.a";
+  fs::create_directories(artifact.archive.parent_path());
+  std::error_code removeError;
+  fs::remove(artifact.archive, removeError);
+  std::string archiveCommand = shellQuote(ZENO_NATIVE_AR) + " rcsD " +
+                               shellQuote(artifact.archive.string());
+  for (const auto &object : objects) archiveCommand += " " + shellQuote(object.string());
+  const fs::path archiveLog = outRoot / "lib" / "zeno-stage0-runtime.ar.log";
+  if (!runShellCommand(archiveCommand, archiveLog)) {
+    failure = "stage0 runtime archive generation failed\n" + readFile(archiveLog);
+    return false;
+  }
+  return true;
 }
 
 struct NativeI32Expr {
@@ -19631,7 +23172,18 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       }
     }
   }
-  const auto astNodes = parseTopLevelAst(package.root, package.name, buildSourceFiles(package));
+  const auto parsedNativeAst =
+      parsePackageAst(package.root, package.name, buildSourceFiles(package));
+  const auto &astNodes = parsedNativeAst.compatibilityNodes;
+  std::set<std::string> allocatorRoundTripOwners;
+  for (const auto &expression : parsedNativeAst.expressions.nodes) {
+    if (checkedRuntimeNeed(expression, parsedNativeAst.expressions) ==
+        CheckedRuntimeNeed::Allocator) {
+      allocatorRoundTripOwners.insert(expression.origin.owner);
+    }
+  }
+  const auto structuredMir = zeno::stage0::lowerStructuredMir(
+      parsedNativeAst.expressions, structuredMirFunctionInputs(parsedNativeAst));
   for (const auto &node : astNodes) {
     if (node.kind == "decl.field") {
       const std::size_t dot = node.name.find('.');
@@ -20989,34 +24541,76 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     return dot == std::string::npos ? node.name : node.name.substr(dot + 1);
   };
   std::map<std::string, std::vector<ParsedAstNode>> nativeAstNodesByFunction;
-  std::map<std::string, std::vector<ParsedAstNode>> nativeAstArgsByFunctionLine;
   for (const auto &node : astNodes) {
     if (startsWith(node.kind, "stmt.") || startsWith(node.kind, "expr.") || node.kind == "arg" || node.kind == "arg.block") {
       const std::string functionName = nativeAstFunctionName(node);
       nativeAstNodesByFunction[functionName].push_back(node);
-      if (node.kind == "arg" || node.kind == "arg.block") {
-        nativeAstArgsByFunctionLine[functionName + ":" + std::to_string(node.lineNo)].push_back(node);
-      }
     }
   }
   std::map<std::string, std::size_t> nativeAstExprNodeCursors;
-  std::map<std::string, std::size_t> nativeAstArgCursors;
+  std::map<std::string, std::vector<const zeno::stage0::ExpressionNode *>> nativeTypedExprNodes;
+  std::map<std::string, const zeno::stage0::ExpressionNode *> nativeTypedExprNodesById;
+  std::map<std::string, std::vector<const zeno::stage0::ExpressionEdge *>> nativeTypedExprEdges;
+  for (const auto &node : parsedNativeAst.expressions.nodes) {
+    const std::string lookupKey = node.origin.owner + ":" + std::to_string(node.origin.line) + ":" + node.fact;
+    nativeTypedExprNodes[lookupKey].push_back(&node);
+    nativeTypedExprNodesById[node.origin.owner + ":" + node.id.value] = &node;
+  }
+  for (const auto &edge : parsedNativeAst.expressions.edges) {
+    nativeTypedExprEdges[edge.origin.owner + ":" + edge.parent.value].push_back(&edge);
+  }
+  auto nativeTypedCallArguments = [&](const std::string &functionName,
+                                      int lineNo,
+                                      const std::string &fact)
+      -> std::optional<std::vector<const zeno::stage0::ExpressionNode *>> {
+    const std::string lookupKey = functionName + ":" + std::to_string(lineNo) + ":" + fact;
+    const auto nodesIt = nativeTypedExprNodes.find(lookupKey);
+    if (nodesIt == nativeTypedExprNodes.end()) return std::nullopt;
+    const std::string cursorKey = lookupKey + ":typed-call";
+    std::size_t &cursor = nativeAstExprNodeCursors[cursorKey];
+    if (cursor >= nodesIt->second.size()) return std::nullopt;
+    const auto *callNode = nodesIt->second[cursor++];
+    const auto edgesIt = nativeTypedExprEdges.find(functionName + ":" + callNode->id.value);
+    std::vector<std::pair<std::size_t, const zeno::stage0::ExpressionNode *>> indexedArguments;
+    if (edgesIt != nativeTypedExprEdges.end()) {
+      for (const auto *edge : edgesIt->second) {
+        if (!startsWith(edge->role, "arg")) continue;
+        const auto *childId = std::get_if<zeno::stage0::ExpressionId>(&edge->child);
+        if (childId == nullptr) return std::nullopt;
+        const auto childIt = nativeTypedExprNodesById.find(functionName + ":" + childId->value);
+        if (childIt == nativeTypedExprNodesById.end()) return std::nullopt;
+        const std::string indexText = edge->role.substr(3);
+        if (indexText.empty() ||
+            !std::all_of(indexText.begin(), indexText.end(), [](const char ch) {
+              return std::isdigit(static_cast<unsigned char>(ch));
+            })) {
+          return std::nullopt;
+        }
+        indexedArguments.emplace_back(static_cast<std::size_t>(std::stoull(indexText)), childIt->second);
+      }
+    }
+    std::stable_sort(indexedArguments.begin(), indexedArguments.end(), [](const auto &lhs, const auto &rhs) {
+      return lhs.first < rhs.first;
+    });
+    std::vector<const zeno::stage0::ExpressionNode *> arguments;
+    for (std::size_t index = 0; index < indexedArguments.size(); ++index) {
+      if (indexedArguments[index].first != index) return std::nullopt;
+      arguments.push_back(indexedArguments[index].second);
+    }
+    return arguments;
+  };
   int nativeAstExprDepth = 0;
   struct NativeAstExprCursorScope {
     int &depth;
     std::map<std::string, std::size_t> &nodeCursors;
-    std::map<std::string, std::size_t> &argCursors;
     bool topLevel;
     NativeAstExprCursorScope(int &depthRef,
-                             std::map<std::string, std::size_t> &nodeCursorRef,
-                             std::map<std::string, std::size_t> &argCursorRef)
+                             std::map<std::string, std::size_t> &nodeCursorRef)
         : depth(depthRef),
           nodeCursors(nodeCursorRef),
-          argCursors(argCursorRef),
           topLevel(depthRef == 0) {
       if (topLevel) {
         nodeCursors.clear();
-        argCursors.clear();
       }
       ++depth;
     }
@@ -21026,7 +24620,7 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
                                  const std::string &functionName,
                                  int lineNo,
                                  const std::string &fact) -> std::optional<std::string> {
-    NativeAstExprCursorScope cursorScope(nativeAstExprDepth, nativeAstExprNodeCursors, nativeAstArgCursors);
+    NativeAstExprCursorScope cursorScope(nativeAstExprDepth, nativeAstExprNodeCursors);
     const std::string expr = trim(fact);
     if (startsWith(expr, "int-literal:")) return expr.substr(12);
     if (startsWith(expr, "float-literal:")) return expr.substr(14);
@@ -21055,23 +24649,17 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     if (startsWith(expr, "call:")) {
       const std::string callee = expr.substr(5);
       std::vector<std::string> args;
-      const auto argsIt = nativeAstArgsByFunctionLine.find(functionName + ":" + std::to_string(lineNo));
-      if (argsIt != nativeAstArgsByFunctionLine.end()) {
-        const auto signature = candidateFunctionParamTypes.find(callee);
-        const std::size_t expectedArgCount = signature == candidateFunctionParamTypes.end()
-                                                 ? argsIt->second.size()
-                                                 : signature->second.size();
-        const std::string argCursorKey = functionName + ":" + std::to_string(lineNo) + ":arg";
-        std::size_t &argCursor = nativeAstArgCursors[argCursorKey];
-        for (std::size_t consumed = 0; consumed < expectedArgCount && argCursor < argsIt->second.size(); ++consumed) {
-          const auto &arg = argsIt->second[argCursor++];
-          const std::string argFact = astField(arg, "expr");
-          if (argFact.empty()) return std::nullopt;
-          auto loweredArg = self(self, functionName, arg.lineNo, argFact);
-          if (!loweredArg) return std::nullopt;
-          args.push_back(*loweredArg);
-        }
-        if (args.size() != expectedArgCount) return std::nullopt;
+      const auto signature = candidateFunctionParamTypes.find(callee);
+      const auto typedArguments = nativeTypedCallArguments(functionName, lineNo, expr);
+      if (!typedArguments) return std::nullopt;
+      const std::size_t expectedArgCount = signature == candidateFunctionParamTypes.end()
+                                               ? typedArguments->size()
+                                               : signature->second.size();
+      if (typedArguments->size() != expectedArgCount) return std::nullopt;
+      for (const auto *argument : *typedArguments) {
+        auto loweredArg = self(self, functionName, argument->origin.line, argument->fact);
+        if (!loweredArg) return std::nullopt;
+        args.push_back(*loweredArg);
       }
       std::string source = callee + "(";
       for (std::size_t i = 0; i < args.size(); ++i) {
@@ -21108,32 +24696,26 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     if (startsWith(expr, "type-static-call:")) {
       const std::string targetAndMethod = expr.substr(17);
       std::vector<std::string> args;
-      const auto argsIt = nativeAstArgsByFunctionLine.find(functionName + ":" + std::to_string(lineNo));
-      if (argsIt != nativeAstArgsByFunctionLine.end()) {
-        std::size_t expectedArgCount = argsIt->second.size();
-        const std::size_t dot = targetAndMethod.rfind('.');
-        if (dot != std::string::npos) {
-          const std::string typeName = normalizeSignatureType(targetAndMethod.substr(0, dot));
-          const std::string variantName = targetAndMethod.substr(dot + 1);
-          const auto enumIt = nativePayloadEnums.find(typeName);
-          if (enumIt != nativePayloadEnums.end()) {
-            const auto payloadIt = enumIt->second.variantPayloads.find(variantName);
-            expectedArgCount = payloadIt == enumIt->second.variantPayloads.end()
-                                   ? 0
-                                   : payloadIt->second.payloadTypes.size();
-          }
+      const auto typedArguments = nativeTypedCallArguments(functionName, lineNo, expr);
+      if (!typedArguments) return std::nullopt;
+      std::size_t expectedArgCount = typedArguments->size();
+      const std::size_t dot = targetAndMethod.rfind('.');
+      if (dot != std::string::npos) {
+        const std::string typeName = normalizeSignatureType(targetAndMethod.substr(0, dot));
+        const std::string variantName = targetAndMethod.substr(dot + 1);
+        const auto enumIt = nativePayloadEnums.find(typeName);
+        if (enumIt != nativePayloadEnums.end()) {
+          const auto payloadIt = enumIt->second.variantPayloads.find(variantName);
+          expectedArgCount = payloadIt == enumIt->second.variantPayloads.end()
+                                 ? 0
+                                 : payloadIt->second.payloadTypes.size();
         }
-        const std::string argCursorKey = functionName + ":" + std::to_string(lineNo) + ":arg";
-        std::size_t &argCursor = nativeAstArgCursors[argCursorKey];
-        for (std::size_t consumed = 0; consumed < expectedArgCount && argCursor < argsIt->second.size(); ++consumed) {
-          const auto &arg = argsIt->second[argCursor++];
-          const std::string argFact = astField(arg, "expr");
-          if (argFact.empty()) return std::nullopt;
-          auto loweredArg = self(self, functionName, arg.lineNo, argFact);
-          if (!loweredArg) return std::nullopt;
-          args.push_back(*loweredArg);
-        }
-        if (args.size() != expectedArgCount) return std::nullopt;
+      }
+      if (typedArguments->size() != expectedArgCount) return std::nullopt;
+      for (const auto *argument : *typedArguments) {
+        auto loweredArg = self(self, functionName, argument->origin.line, argument->fact);
+        if (!loweredArg) return std::nullopt;
+        args.push_back(*loweredArg);
       }
       std::string source = targetAndMethod + "(";
       for (std::size_t i = 0; i < args.size(); ++i) {
@@ -21159,23 +24741,17 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
       if (!isPathDependencyCallReceiver(receiver)) return std::nullopt;
 
       std::vector<std::string> args;
-      const auto argsIt = nativeAstArgsByFunctionLine.find(functionName + ":" + std::to_string(lineNo));
-      if (argsIt != nativeAstArgsByFunctionLine.end()) {
-        const auto signature = candidateFunctionParamTypes.find(method);
-        const std::size_t expectedArgCount = signature == candidateFunctionParamTypes.end()
-                                                 ? argsIt->second.size()
-                                                 : signature->second.size();
-        const std::string argCursorKey = functionName + ":" + std::to_string(lineNo) + ":arg";
-        std::size_t &argCursor = nativeAstArgCursors[argCursorKey];
-        for (std::size_t consumed = 0; consumed < expectedArgCount && argCursor < argsIt->second.size(); ++consumed) {
-          const auto &arg = argsIt->second[argCursor++];
-          const std::string argFact = astField(arg, "expr");
-          if (argFact.empty()) return std::nullopt;
-          auto loweredArg = self(self, functionName, arg.lineNo, argFact);
-          if (!loweredArg) return std::nullopt;
-          args.push_back(*loweredArg);
-        }
-        if (args.size() != expectedArgCount) return std::nullopt;
+      const auto typedArguments = nativeTypedCallArguments(functionName, lineNo, expr);
+      if (!typedArguments) return std::nullopt;
+      const auto signature = candidateFunctionParamTypes.find(method);
+      const std::size_t expectedArgCount = signature == candidateFunctionParamTypes.end()
+                                               ? typedArguments->size()
+                                               : signature->second.size();
+      if (typedArguments->size() != expectedArgCount) return std::nullopt;
+      for (const auto *argument : *typedArguments) {
+        auto loweredArg = self(self, functionName, argument->origin.line, argument->fact);
+        if (!loweredArg) return std::nullopt;
+        args.push_back(*loweredArg);
       }
       std::string source = method + "(";
       for (std::size_t i = 0; i < args.size(); ++i) {
@@ -23589,36 +27165,6 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
                                             decl.name,
                                             returnStmt.lineNo,
                                             returnExprFact);
-    auto manualTypeStaticSource = [&]() -> std::optional<std::string> {
-      if (!startsWith(returnExprFact, "type-static-call:")) return std::nullopt;
-      std::string constructor;
-      for (const auto &node : nodesIt->second) {
-        if (node.lineNo != returnStmt.lineNo || node.kind != "expr.type-static-call") continue;
-        const std::string target = astField(node, "targetType");
-        const std::string method = astField(node, "method");
-        if (target.empty() || method.empty()) return std::nullopt;
-        constructor = target + "." + method;
-        break;
-      }
-      if (constructor.empty()) return std::nullopt;
-      std::vector<std::string> args;
-      const auto argsIt = nativeAstArgsByFunctionLine.find(decl.name + ":" + std::to_string(returnStmt.lineNo));
-      if (argsIt != nativeAstArgsByFunctionLine.end()) {
-        for (const auto &arg : argsIt->second) {
-          const std::string argFact = astField(arg, "expr");
-          auto argSource = nativeAstExprSource(nativeAstExprSource, decl.name, arg.lineNo, argFact);
-          if (!argSource) return std::nullopt;
-          args.push_back(*argSource);
-        }
-      }
-      std::string source = constructor + "(";
-      for (std::size_t i = 0; i < args.size(); ++i) {
-        if (i != 0) source += ", ";
-        source += args[i];
-      }
-      source += ")";
-      return source;
-    };
     auto lowerReturnSource = [&](const std::string &source) -> std::optional<NativeI32StructExpr> {
       int candidateTempId = tempId;
       auto lowered = lowerNativePayloadEnumConstructor(source,
@@ -23637,10 +27183,6 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     };
     std::optional<NativeI32StructExpr> loweredReturn;
     if (returnSource) loweredReturn = lowerReturnSource(*returnSource);
-    if (!loweredReturn) {
-      auto manualSource = manualTypeStaticSource();
-      if (manualSource) loweredReturn = lowerReturnSource(*manualSource);
-    }
     if (!loweredReturn) return std::nullopt;
     body += loweredReturn->code;
     body += "  ret " + nativeLlvmTypeRef(returnType) + " " + loweredReturn->value + "\n";
@@ -24762,6 +28304,31 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     return "\ndefine i32 @" + decl.name + "(" + llvmParams + ") {\nentry:\n" + body + "}\n";
   };
   for (const auto &node : astNodes) {
+    if (node.kind == "decl.fn" &&
+        allocatorRoundTripOwners.count(node.name) != 0 &&
+        normalizeSignatureType(astField(node, "return")) == "I32" &&
+        trim(astField(node, "params")).empty()) {
+      out["zeno_stage0_allocator_allocate"] =
+          "\ndeclare ptr @zeno_stage0_allocator_allocate(i64, i64)\n";
+      out["zeno_stage0_allocator_deallocate"] =
+          "\ndeclare void @zeno_stage0_allocator_deallocate(ptr, i64, i64)\n";
+      out[node.name] =
+          "\ndefine i32 @" + node.name + "() {\n"
+          "entry:\n"
+          "  %allocation = call ptr @zeno_stage0_allocator_allocate(i64 64, i64 16)\n"
+          "  %allocation_failed = icmp eq ptr %allocation, null\n"
+          "  br i1 %allocation_failed, label %failed, label %allocated\n"
+          "allocated:\n"
+          "  call void @zeno_stage0_allocator_deallocate(ptr %allocation, i64 64, i64 16)\n"
+          "  ret i32 0\n"
+          "failed:\n"
+          "  ret i32 86\n"
+          "}\n";
+      if (astBodySources) {
+        astBodySources->insert(node.name + ":typed-runtime-builtin");
+      }
+      continue;
+    }
     const bool nativeAppPackage = package.name == "nativeApp";
     const bool nativePathDependencyPackage = !packageInfo.dependencies.empty();
     const bool nativeIfElsePackage = package.name == "nativeIfElseApp";
@@ -25022,6 +28589,24 @@ std::map<std::string, std::string> nativeI32FunctionIrDefinitions(const BuildPac
     if (auto body = nativeAstStraightLineBody(node)) {
       out[node.name] = *body;
       if (astBodySources) astBodySources->insert(node.name + ":ast-expr-straight-line");
+    }
+  }
+  const std::string entryName = entryFunctionName(package);
+  const bool hasStructuredEntry = structuredMir.module.findFunction(entryName) != nullptr;
+  const bool suppliesMissingFunction = std::any_of(
+      structuredMir.module.functions.begin(),
+      structuredMir.module.functions.end(),
+      [&](const zeno::stage0::MirFunction &function) { return !out.count(function.name); });
+  if (hasStructuredEntry && suppliesMissingFunction) {
+    for (const auto &function : structuredMir.module.functions) {
+      out[function.name] = zeno::stage0::renderStructuredLlvmFunction(function);
+      if (astBodySources) {
+        for (auto it = astBodySources->begin(); it != astBodySources->end();) {
+          if (startsWith(*it, function.name + ":")) it = astBodySources->erase(it);
+          else ++it;
+        }
+        astBodySources->insert(function.name + ":structured-mir");
+      }
     }
   }
   bool changed = true;
@@ -25362,6 +28947,69 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
       }
     }
   }
+  Stage0RuntimeArtifact runtimeArtifact;
+  if (canLinkNativeExecutable) {
+    std::string runtimeFailure;
+    if (!buildStage0RuntimeArtifact(package,
+                                    linkRuntime,
+                                    target,
+                                    profile,
+                                    outRoot,
+                                    runtimeArtifact,
+                                    runtimeFailure)) {
+      std::cerr << "zeno build: " << runtimeFailure << "\n";
+      return 1;
+    }
+  }
+  const std::string runtimeArchiveArtifact = runtimeArtifact.archive.empty()
+                                                 ? ""
+                                                 : fs::relative(runtimeArtifact.archive, outRoot).string();
+  zeno::stage0::IncrementalCacheKey objectCacheKey;
+  objectCacheKey.sourceFingerprint = sourceHash;
+  objectCacheKey.manifestFingerprint = fileFingerprint(package.manifest);
+  objectCacheKey.targetTriple = target;
+  objectCacheKey.profile = profile;
+  objectCacheKey.compilerIdentity =
+      std::string("zeno-stage0 0.1.0;llvm=") + ZENO_LLVM_VERSION;
+  objectCacheKey.abiFingerprint = buildHash;
+  for (const auto &dependency : dependencyPackages) {
+    objectCacheKey.dependencies.push_back(
+        zeno::stage0::IncrementalCacheDependency{
+            dependency,
+            "fnv1a64:" + hex64(fnv1a64(dependency))});
+  }
+  zeno::stage0::IncrementalCache objectCache(
+      fs::current_path() / "target" / ".zeno-cache");
+  zeno::stage0::IncrementalCacheLookup objectCacheLookup =
+      objectCache.lookup(objectCacheKey);
+  bool objectCacheHit = objectCacheLookup.hit() &&
+                        !objectCacheLookup.entry->artifact.empty();
+  std::string objectCacheStatus;
+  switch (objectCacheLookup.status) {
+  case zeno::stage0::IncrementalCacheLookupStatus::Hit:
+    objectCacheStatus = objectCacheHit ? "hit" : "empty-entry-rebuilt";
+    break;
+  case zeno::stage0::IncrementalCacheLookupStatus::Miss:
+    objectCacheStatus = "miss";
+    break;
+  case zeno::stage0::IncrementalCacheLookupStatus::Corrupt:
+    objectCacheStatus = "corrupt-rebuilt";
+    break;
+  case zeno::stage0::IncrementalCacheLookupStatus::InvalidKey:
+    objectCacheStatus = "invalid-key-bypassed";
+    break;
+  case zeno::stage0::IncrementalCacheLookupStatus::IoError:
+    objectCacheStatus = "io-error-bypassed";
+    break;
+  }
+  if (objectCacheLookup.status ==
+          zeno::stage0::IncrementalCacheLookupStatus::Corrupt ||
+      (objectCacheLookup.status ==
+           zeno::stage0::IncrementalCacheLookupStatus::Hit &&
+       !objectCacheHit)) {
+    std::string ignoredCacheEraseError;
+    (void)objectCache.erase(objectCacheKey, &ignoredCacheEraseError);
+  }
   std::ostringstream meta;
   meta << "package = \"" << package.name << "\"\n"
        << "version = \"" << package.version << "\"\n"
@@ -25392,14 +29040,23 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
        << "lockFingerprint = \"" << lockHash << "\"\n"
        << "lockRoot = \"" << lockRoot << "\"\n"
        << "buildFingerprint = \"" << buildHash << "\"\n"
+       << "incrementalObjectCacheKey = \""
+       << zeno::stage0::IncrementalCache::fingerprint(objectCacheKey)
+       << "\"\n"
+       << "incrementalObjectCacheStatus = \"" << objectCacheStatus << "\"\n"
        << "builtinCore = \"stage0-declarations\"\n"
        << "builtinPackages = " << joinedSet(builtinFacts) << "\n"
        << "builtinPublicApi = " << joinedSet(builtinApiFacts) << "\n"
-       << "artifactFormat = \"stage0-preview\"\n"
+       << "artifactFormat = \"llvm-native\"\n"
        << "archiveFormat = \"" << (package.kind == "library" ? "ar-native-object" : "none") << "\"\n"
        << "archiveMember = \"" << (package.kind == "library" ? package.name + ".o" : "") << "\"\n"
        << "executableFormat = \"" << (canLinkNativeExecutable ? "native-host-executable" : "none") << "\"\n"
        << "objectFormat = \"native-object\"\n"
+       << "runtimeCompiler = \"" << (runtimeArtifact.objectNames.empty() ? "" : ZENO_NATIVE_CLANGXX) << "\"\n"
+       << "runtimeArchiveTool = \"" << (runtimeArtifact.archive.empty() ? "" : ZENO_NATIVE_AR) << "\"\n"
+       << "runtimeArchive = \"" << runtimeArchiveArtifact << "\"\n"
+       << "runtimeObjects = " << joinedVector(runtimeArtifact.objectNames) << "\n"
+       << "runtimeLinkFlags = " << joinedVector(runtimeArtifact.linkFlags) << "\n"
        << "linkedLibraries = " << joinedSet(linkedLibraryFacts) << "\n"
        << "linkedLibraryOrder = " << joinedVector(linkedLibraryOrderFacts) << "\n"
        << "mirArtifact = \"mir/" << package.name << ".mir\"\n"
@@ -25521,12 +29178,29 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
 
   const fs::path objectPath = outRoot / "obj" / (package.name + ".o");
   const fs::path clangLog = outRoot / "obj" / (package.name + ".clang.log");
-  const std::string compileCommand = shellQuote(ZENO_NATIVE_CLANG) + " -target " + shellQuote(target) +
-                                     " -c " + shellQuote((outRoot / "ir" / (package.name + ".ll")).string()) +
-                                     " -o " + shellQuote(objectPath.string());
-  if (!runShellCommand(compileCommand, clangLog)) {
-    std::cerr << "zeno build: native object generation failed\n" << readFile(clangLog);
-    return 1;
+  if (objectCacheHit) {
+    const auto &artifact = objectCacheLookup.entry->artifact;
+    writeFile(objectPath,
+              std::string(reinterpret_cast<const char *>(artifact.data()),
+                          artifact.size()));
+    writeFile(clangLog, "incremental object cache hit\n");
+  } else {
+    const std::string compileCommand = shellQuote(ZENO_NATIVE_CLANG) + " -target " + shellQuote(target) +
+                                       " -c " + shellQuote((outRoot / "ir" / (package.name + ".ll")).string()) +
+                                       " -o " + shellQuote(objectPath.string());
+    if (!runShellCommand(compileCommand, clangLog)) {
+      std::cerr << "zeno build: native object generation failed\n" << readFile(clangLog);
+      return 1;
+    }
+    const std::string objectBytes = readFile(objectPath);
+    zeno::stage0::IncrementalCacheEntry cacheEntry;
+    cacheEntry.artifact.assign(objectBytes.begin(), objectBytes.end());
+    const auto storeResult = objectCache.store(objectCacheKey,
+                                                std::move(cacheEntry));
+    if (!storeResult.accepted()) {
+      std::cerr << "zeno build: warning: incremental object cache store failed: "
+                << storeResult.message << "\n";
+    }
   }
 
   if (package.kind == "library") {
@@ -25543,16 +29217,19 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
     }
   } else if (canLinkNativeExecutable) {
     const fs::path executable = outRoot / "bin" / package.name;
-    const std::string linkCommand = shellQuote(ZENO_NATIVE_CLANG) + " -target " + shellQuote(target) +
-                                    " " + shellQuote(objectPath.string()) +
-                                    [&]() {
-                                      std::string archives;
-                                      for (const auto &archive : linkedLibraryArchives) {
-                                        archives += " " + shellQuote(archive.string());
-                                      }
-                                      return archives;
-                                    }() +
-                                    " -o " + shellQuote(executable.string());
+    std::string linkCommand = shellQuote(runtimeArtifact.archive.empty()
+                                             ? ZENO_NATIVE_CLANG
+                                             : ZENO_NATIVE_CLANGXX) +
+                              " -target " + shellQuote(target) +
+                              " " + shellQuote(objectPath.string());
+    for (const auto &archive : linkedLibraryArchives) {
+      linkCommand += " " + shellQuote(archive.string());
+    }
+    if (!runtimeArtifact.archive.empty()) {
+      linkCommand += " " + shellQuote(runtimeArtifact.archive.string());
+    }
+    for (const auto &flag : runtimeArtifact.linkFlags) linkCommand += " " + flag;
+    linkCommand += " -o " + shellQuote(executable.string());
     if (!runShellCommand(linkCommand, outRoot / "bin" / (package.name + ".clang.log"))) {
       std::cerr << "zeno build: native executable link failed\n" << readFile(outRoot / "bin" / (package.name + ".clang.log"));
       return 1;
@@ -26164,7 +29841,7 @@ bool verifyBuildArtifact(const TestCase &test, const Options &options, std::stri
   const std::string meta = readFile(metaPath);
   if (!contains(meta, "package = \"" + package.name + "\"") ||
       !contains(meta, "kind = \"" + package.kind + "\"") ||
-      !contains(meta, "artifactFormat = \"stage0-preview\"")) {
+      !contains(meta, "artifactFormat = \"llvm-native\"")) {
     failure = ".zmeta is missing package, kind, or artifact format facts";
     return false;
   }
@@ -26199,6 +29876,29 @@ bool verifyBuildArtifact(const TestCase &test, const Options &options, std::stri
   for (const auto &forbiddenFact : test.metadata.objectForbid) {
     if (contains(objectBytes, forbiddenFact)) {
       failure = "native object contains forbidden bytes: " + forbiddenFact;
+      return false;
+    }
+  }
+  if (test.metadata.objectCacheReuse) {
+    if (commandBuild(buildOptions, nullptr) != 0) {
+      failure = "second zeno build failed for object-cache reuse check";
+      return false;
+    }
+    const std::string rebuiltMeta = readFile(metaPath);
+    if (!contains(rebuiltMeta,
+                  "incrementalObjectCacheStatus = \"hit\"")) {
+      failure = "second build did not report an incremental object cache hit";
+      return false;
+    }
+    if (readFile(objectPath) != objectBytes) {
+      failure = "incremental object cache changed the restored native object";
+      return false;
+    }
+    const fs::path clangLog =
+        outRoot / "obj" / (package.name + ".clang.log");
+    if (!fs::is_regular_file(clangLog) ||
+        !contains(readFile(clangLog), "incremental object cache hit")) {
+      failure = "second build did not restore the object from the cache";
       return false;
     }
   }
@@ -26276,6 +29976,30 @@ bool verifyBuildArtifact(const TestCase &test, const Options &options, std::stri
     if (!hasNativeObjectMagic(executableBytes) || startsWith(executableBytes, "#!/bin/sh\n")) {
       failure = "application artifact is not a native executable";
       return false;
+    }
+    if (!test.metadata.nmContains.empty() || !test.metadata.nmForbid.empty()) {
+      const fs::path nmLog = outRoot / "bin" / (package.name + ".nm.log");
+      const std::string nmCommand = shellQuote(ZENO_NATIVE_NM) +
+                                    " --defined-only " + shellQuote(executable.string());
+      if (!runShellCommand(nmCommand, nmLog)) {
+        failure = "llvm-nm failed for application artifact: " + readFile(nmLog);
+        return false;
+      }
+      const std::string symbols = readFile(nmLog);
+      for (const auto &expectedSymbol : test.metadata.nmContains) {
+        if (!contains(symbols, expectedSymbol)) {
+          failure = "application symbol table is missing expected definition: " +
+                    expectedSymbol;
+          return false;
+        }
+      }
+      for (const auto &forbiddenSymbol : test.metadata.nmForbid) {
+        if (contains(symbols, forbiddenSymbol)) {
+          failure = "application symbol table contains forbidden definition: " +
+                    forbiddenSymbol;
+          return false;
+        }
+      }
     }
     if (!test.metadata.runExitCode.empty()) {
       int expectedExitCode = 0;

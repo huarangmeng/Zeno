@@ -1,0 +1,237 @@
+#include "../src/incremental_cache.h"
+
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace {
+
+using namespace zeno::stage0;
+
+class TestFailure : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
+void expect(bool condition, std::string_view message) {
+  if (!condition)
+    throw TestFailure(std::string(message));
+}
+
+class TemporaryDirectory {
+public:
+  TemporaryDirectory() {
+    static std::atomic<std::uint64_t> sequence{0};
+    path = std::filesystem::temp_directory_path() /
+           ("zeno-incremental-cache-test-" + std::to_string(::getpid()) + "-" +
+            std::to_string(sequence.fetch_add(1)));
+    std::filesystem::create_directories(path);
+  }
+
+  ~TemporaryDirectory() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path, ignored);
+  }
+
+  std::filesystem::path path;
+};
+
+IncrementalCacheKey key() {
+  return {
+      "sha256:source-v1",
+      "sha256:manifest-v1",
+      "aarch64-unknown-zeno",
+      "hosted",
+      "zeno-stage0 0.1.0+test",
+      "sha256:abi-v1",
+      {{"alloc", "sha256:alloc-v1"}, {"std", "sha256:std-v1"}},
+  };
+}
+
+IncrementalCacheEntry entry() {
+  IncrementalCacheEntry value;
+  const std::string artifact("\0ZENO\xffOBJECT", 12);
+  value.artifact.assign(artifact.begin(), artifact.end());
+  value.diagnostics = {
+      {"app", "src/z.zn", 40, 2, "E0200", "error", "type-check",
+       "later diagnostic", {"second note"}},
+      {"app", "src/a.zn", 4, 1, "E0100", "error", "resolve",
+       "first diagnostic", {"first note", "another note"}},
+  };
+  return value;
+}
+
+void testPersistentReopenAndDiagnosticReplay() {
+  TemporaryDirectory directory;
+  const auto cacheKey = key();
+  const auto cacheEntry = entry();
+  std::string fingerprint;
+  {
+    IncrementalCache cache(directory.path);
+    const auto stored = cache.store(cacheKey, cacheEntry);
+    expect(stored.status == IncrementalCacheStoreStatus::Stored,
+           "first store should commit a cache object");
+    fingerprint = stored.fingerprint;
+  }
+
+  IncrementalCache reopened(directory.path);
+  const auto hit = reopened.lookup(cacheKey);
+  expect(hit.hit(), "a new cache instance should hit the disk object");
+  expect(hit.fingerprint == fingerprint,
+         "reopened lookup should use the same content address");
+  expect(hit.entry->artifact == cacheEntry.artifact,
+         "binary artifact should survive reopening exactly");
+  expect(hit.entry->diagnostics.size() == 2 &&
+             hit.entry->diagnostics[0].file == "src/a.zn" &&
+             hit.entry->diagnostics[1].file == "src/z.zn",
+         "diagnostics should replay in canonical source order");
+  expect(hit.entry->diagnostics[0].notes == cacheEntry.diagnostics[1].notes,
+         "structured diagnostic notes should replay exactly");
+
+  auto reordered = cacheKey;
+  std::reverse(reordered.dependencies.begin(), reordered.dependencies.end());
+  expect(IncrementalCache::fingerprint(reordered) == fingerprint,
+         "dependency insertion order must not affect the key");
+  expect(reopened.lookup(reordered).hit(),
+         "a reordered dependency set should hit the same object");
+}
+
+void testEverySingleInputInvalidates() {
+  TemporaryDirectory directory;
+  IncrementalCache cache(directory.path);
+  const auto original = key();
+  expect(cache.store(original, entry()).accepted(),
+         "baseline object should be stored");
+
+  std::vector<IncrementalCacheKey> changed;
+  changed.push_back(original);
+  changed.back().sourceFingerprint = "sha256:source-v2";
+  changed.push_back(original);
+  changed.back().manifestFingerprint = "sha256:manifest-v2";
+  changed.push_back(original);
+  changed.back().targetTriple = "x86_64-unknown-zeno";
+  changed.push_back(original);
+  changed.back().profile = "freestanding";
+  changed.push_back(original);
+  changed.back().compilerIdentity = "zeno-stage0 0.2.0+test";
+  changed.push_back(original);
+  changed.back().abiFingerprint = "sha256:abi-v2";
+  changed.push_back(original);
+  changed.back().dependencies[0].fingerprint = "sha256:alloc-v2";
+
+  for (const auto &candidate : changed) {
+    const auto miss = cache.lookup(candidate);
+    expect(miss.status == IncrementalCacheLookupStatus::Miss,
+           "changing one structured input must invalidate the cache key");
+    expect(miss.fingerprint != IncrementalCache::fingerprint(original),
+           "an invalidated key must have a distinct content address");
+  }
+  expect(cache.lookup(original).hit(),
+         "invalidated lookups must not evict the original object");
+}
+
+void testCorruptionDetectionAndRepair() {
+  TemporaryDirectory directory;
+  IncrementalCache cache(directory.path);
+  const auto cacheKey = key();
+  expect(cache.store(cacheKey, entry()).accepted(),
+         "object should exist before corruption");
+  const auto path = cache.objectPath(cacheKey);
+
+  {
+    std::fstream object(path, std::ios::in | std::ios::out | std::ios::binary);
+    expect(static_cast<bool>(object), "cache object should be writable in test");
+    object.seekp(24);
+    char byte = 0;
+    object.read(&byte, 1);
+    object.seekp(24);
+    byte ^= 0x5a;
+    object.write(&byte, 1);
+  }
+  const auto corrupt = cache.lookup(cacheKey);
+  expect(corrupt.status == IncrementalCacheLookupStatus::Corrupt,
+         "checksum mismatch must be reported as corruption");
+  expect(!corrupt.entry.has_value(),
+         "corrupt data must never be returned as a cache hit");
+
+  expect(cache.store(cacheKey, entry()).status ==
+             IncrementalCacheStoreStatus::Stored,
+         "storing over a corrupt object should atomically repair it");
+  expect(cache.lookup(cacheKey).hit(), "repaired object should be readable");
+
+  std::filesystem::resize_file(path, 10);
+  expect(cache.lookup(cacheKey).status ==
+             IncrementalCacheLookupStatus::Corrupt,
+         "a truncated object must be reported as corruption");
+}
+
+void testConcurrentProcessWriters() {
+  TemporaryDirectory directory;
+  const auto cacheKey = key();
+  constexpr int processCount = 8;
+  std::vector<pid_t> children;
+  children.reserve(processCount);
+  for (int index = 0; index < processCount; ++index) {
+    const pid_t child = ::fork();
+    expect(child >= 0, "fork should succeed for concurrency test");
+    if (child == 0) {
+      IncrementalCache cache(directory.path);
+      const auto stored = cache.store(cacheKey, entry());
+      ::_exit(stored.accepted() ? 0 : 1);
+    }
+    children.push_back(child);
+  }
+  for (const auto child : children) {
+    int status = 0;
+    expect(::waitpid(child, &status, 0) == child,
+           "concurrent writer should be reaped");
+    expect(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+           "every concurrent writer should observe a committed object");
+  }
+
+  IncrementalCache reopened(directory.path);
+  const auto hit = reopened.lookup(cacheKey);
+  expect(hit.hit() && *hit.entry == [&] {
+           auto expected = entry();
+           std::stable_sort(expected.diagnostics.begin(),
+                            expected.diagnostics.end(),
+                            [](const auto &left, const auto &right) {
+                              return left.file < right.file;
+                            });
+           return expected;
+         }(),
+         "concurrent writers must leave one complete deterministic object");
+
+  const auto objectName = reopened.objectPath(cacheKey).filename().string();
+  for (const auto &item :
+       std::filesystem::directory_iterator(reopened.objectPath(cacheKey).parent_path())) {
+    expect(item.path().filename() == objectName,
+           "atomic writers must not leave temporary files behind");
+  }
+}
+
+} // namespace
+
+int main() {
+  try {
+    testPersistentReopenAndDiagnosticReplay();
+    testEverySingleInputInvalidates();
+    testCorruptionDetectionAndRepair();
+    testConcurrentProcessWriters();
+    std::cout << "incremental_cache_test: PASS\n";
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << "incremental_cache_test: FAIL: " << error.what() << '\n';
+    return 1;
+  }
+}
