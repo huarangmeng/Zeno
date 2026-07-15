@@ -29814,8 +29814,27 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
         startsWith(targetArchitecture, "thumb");
     zeno::stage0::cbridge::CBridgeOptions bridgeOptions;
     bridgeOptions.pointerBitWidth = thirtyTwoBitTarget ? 32 : 64;
+    auto bridgeModule = packageSemanticResult->monomorphization->module;
+    if (package.kind == "library") {
+      std::set<std::string> publicFunctions;
+      for (const auto &node : semanticSourceAst.compatibilityNodes) {
+        if (node.kind == "decl.fn" &&
+            (node.visibility == "pub" || node.visibility == "pub ")) {
+          publicFunctions.insert(node.name);
+        }
+      }
+      for (auto &function : bridgeModule.hir.functions) {
+        const auto separator = function.name.rfind("::");
+        const std::string leaf =
+            separator == std::string::npos
+                ? function.name
+                : function.name.substr(separator + 2);
+        if (publicFunctions.contains(leaf))
+          function.abi = zeno::stage0::semantic::HirAbi::C;
+      }
+    }
     packageCBridge = zeno::stage0::cbridge::generateCBridgeThunks(
-        packageSemanticResult->monomorphization->module, bridgeOptions);
+        bridgeModule, bridgeOptions);
     if (!packageCBridge->accepted()) {
       for (const auto &diagnostic : packageCBridge->diagnostics) {
         std::cerr << "zeno build: " << diagnostic.message;
@@ -29999,7 +30018,7 @@ int commandBuild(const Options &options, std::ostream *statusOut = &std::cout) {
       std::string("zeno-stage0 0.1.0;llvm=") + ZENO_LLVM_VERSION +
       ";backend=" +
       (usesPackageSemanticDriver
-           ? "package-semantic-driver-v4-c-bridge"
+           ? "package-semantic-driver-v5-public-library-c-bridge"
            : (verifiedSemanticLlvm ? "structured-semantic-v1"
                                    : "legacy-native-v1"));
   objectCacheKey.abiFingerprint = buildHash;
