@@ -1,6 +1,6 @@
-# Zeno v0.2 语言规范
+# Zeno v0.3 语言规范
 
-Zeno 以函数为独立检查单元。给定参数、返回类型、契约和直接使用的声明摘要，编译器可以检查函数体。运行时按需链接，无强制 GC、全局执行器、异常错误流或模块初始化代码。
+Zeno 以函数为独立检查单元。给定参数、返回类型及其来源、契约和直接使用的声明摘要，编译器可以检查函数体。运行时按需链接，无强制 GC、全局执行器、异常错误流或模块初始化代码。
 
 ## 1. 文件和代码风格
 
@@ -12,10 +12,10 @@ fun main() {
 }
 ```
 
-- 文件扩展名为 `.zn`，UTF-8 编码，四空格缩进，换行结束语句。包名、模块名、目录、函数、参数、字段、变量和常量用小驼峰（lowerCamelCase），如 `cryptoCore`、`removePrefix`、`lightTheme`。源码文件名、类型、接口、枚举成员和注解用大驼峰（UpperCamelCase），如 `RemovePrefix.zn`、`ButtonState`、`Hovered`、`@NoAlloc`。缩写作为单词处理，如 `readU16Le`。外部 ABI 符号保留原拼写。
-- 文件路径决定模块。默认文件私有，`pkg` 允许包内导入，`pub` 允许对外导入。每个源码依赖有明确 `use`，基础类型及固定预导入项见 [标准库](STDLIB.md)。
-- 文档注释描述意图，注解每行一个写在整个声明上方，签名给出输入和输出。普通函数可省略注解。实现、声明和调用只有一套访问标记。
-- 普通函数名在同一作用域唯一。返回类型只做结果检查。类型推断限于函数内，参数和非 Unit 返回类型必须显式给出。省略返回类型表示 `Unit`。详见 [语法](GRAMMAR.md) 和 [模块](MODULES.md)。
+- 文件扩展名为 `.zn`，UTF-8 编码，四空格缩进，换行结束语句。包名、模块名、目录、源码文件名、函数、参数、字段、变量和常量用小驼峰（lowerCamelCase），如 `cryptoCore`、`removePrefix.zn`、`lightTheme`。类型、接口、枚举成员和注解用大驼峰（UpperCamelCase），如 `ButtonState`、`Hovered`、`@NoAlloc`。缩写作为单词处理，如 `readU16Le`。外部 ABI 符号保留原拼写。
+- 文件名去掉扩展名即模块名。默认文件私有，`pkg` 允许包内导入，`pub` 允许对外导入。每个源码依赖有明确 `use`，基础类型及固定预导入项见 [标准库](STDLIB.md)。
+- 文档注释描述意图，注解写在整个声明上方，可一行一个，也可同行并列。签名给出输入、输出和返回来源。普通函数可省略注解。
+- 普通函数名在同一作用域唯一。类型推断限于函数内，参数和非 Unit 返回类型必须显式给出。省略返回类型表示 `Unit`。详见 [语法](GRAMMAR.md) 和 [模块](MODULES.md)。
 
 ## 2. 值、绑定和数值
 
@@ -31,27 +31,27 @@ pub fun translate(mut point: Point, offset: Point) {
 }
 ```
 
-`let` 初始化后不能改写，`var` 可以改写。延迟初始化需要显式类型和逐路径证明。`const` 保存编译期值，`static` 具有地址身份且初值可静态物化。只有标有 `@Const` 的函数或指定内建操作可以在必需的编译期上下文中求值，见 [编译期规则](COMPTIME.md)。
+`let` 绑定深不可变：初始化后不能改写，也不能对它或它的任何部分取 `mut` 访问。`var` 可以改写和取 `mut` 访问。延迟初始化需要显式类型和逐路径证明。`const` 保存编译期值，`static` 具有地址身份且初值可静态物化。只有 `const fun` 或指定内建操作可以在必需的编译期上下文中求值，见 [编译期规则](COMPTIME.md)。
 
 基础类型包括 `Bool`、`Char`、`I8/I16/I32/I64/ISize`、`U8/U16/U32/U64/USize`、`F32/F64`、`Unit`、`Never`。`Char` 表示 Unicode 标量值。`Never` 表示没有正常返回路径。无上下文的整数和浮点字面量分别默认为 `I32` 和 `F64`。有上下文的字面量须在范围内，变量不做隐式数值转换。
 
-普通整数加减乘按位宽回绕，除零、有符号最小值除以负一和非法移位须检查。必需常量求值中确定的溢出或非法操作报错。`as` 只允许无损转换，窄化使用 `U8.fromChecked(n)`、`U8.truncate(n)` 或 `U8.saturate(n)` 明确策略。
+整数 `+`、`-`、`*`、一元负号、除法、取余和移位默认检查：溢出、除零、有符号最小值除以负一和非法移位进入 panic，Dev 与 Release 行为一致。需要按位宽回绕时写 `+%`、`-%`、`*%`（及对应的 `+%=` 等），饱和运算用 `saturatingAdd` 等方法，带结果检查用 `checkedAdd` 等返回 `Option` 的方法。必需常量求值中确定的溢出报错。`@NoPanic` 函数里的普通算术须能按 [事实系统](CONTRACTS.md) 证明不溢出，否则改用回绕或显式检查的形式。`as` 只允许无损转换，窄化使用 `U8.fromChecked(n)`、`U8.truncate(n)` 或 `U8.saturate(n)` 明确策略。
 
-结构体和枚举默认拥有值。`copy` 要求所有组成部分可按值复制且没有自定义销毁。深拷贝用 `clone()`。`..base` 作为聚合初始化的首项填充未给出的字段，显式项按书写顺序求值。消费具名非 Copy 基值写 `..move base`，只允许可安全拆分的类型，未取出的资源按原销毁规则清理。
+结构体和枚举默认拥有值。`copy` 要求所有组成部分可按值复制且没有自定义销毁，`mut ref T` 和 `MutSlice<T>` 不可复制。深拷贝用 `clone()`。`..base` 作为聚合初始化的首项填充未给出的字段，显式项按书写顺序求值。消费具名非 Copy 基值写 `..move base`，只允许可安全拆分的类型，未取出的资源按原销毁规则清理。临时值活到所在语句结束。
 
-## 3. 访问和所有权
+## 3. 访问、所有权和视图
 
 ```zeno
 pub struct Packet {
+    pub header: U32
     pub bytes: Buffer
 }
 
 pub fun wrap(move bytes: Buffer) -> Packet {
-    return Packet { bytes: move bytes }
+    return Packet { header: 0, bytes: move bytes }
 }
 
-@From(packet)
-pub fun payload(packet: Packet) -> Bytes {
+pub fun payload(packet: Packet) -> Bytes from packet.bytes {
     return packet.bytes.view()
 }
 ```
@@ -59,14 +59,19 @@ pub fun payload(packet: Packet) -> Bytes {
 | 声明 | 调用 | 含义 |
 | --- | --- | --- |
 | `value: T` | `inspect(value)` | 临时只读，非 Copy 资源仍由调用者拥有 |
-| `mut value: T` | `edit(mut value)` | 临时唯一可写，调用者保留所有权 |
+| `mut value: T` | `edit(mut value)` | 临时唯一可写，调用者保留所有权，等价于 `value: mut ref T` |
 | `move value: T` | `save(move value)` | 所有权交付，被消费的非 Copy 位置失效 |
 
-消费临时值和复制 Copy 值可省略标记。消费具名非 Copy 值时，绑定、赋值、参数、返回、字段、枚举载荷和闭包捕获都要显式 `move`。新构造的临时值可直接交付。`mut self` 和 `move self` 对应 `mut receiver.method()` 和 `move receiver.method()`。具体的最后使用点、重新初始化、RAII、视图、`@From` 与信任边界见 [安全规范](SAFETY.md)。
+调用处的 `mut` 和 `move` 只能作用于位置表达式（变量、字段、下标及其投影），不能作用于调用结果。消费临时值、把临时值交给 `mut` 参数和复制 Copy 值可省略标记，临时值活到所在语句结束。消费具名非 Copy 值时，绑定、赋值、参数、返回、字段、枚举载荷和闭包捕获都要显式 `move`。新构造的临时值可直接交付。
+
+方法接收者的访问方式由方法签名决定：`self` 和 `mut self` 在调用处不标记，`writer.write(data)` 按签名取得只读或唯一可写访问；`move self` 的调用写作 `(move handle).join()`，使消费在源码中可见。对 `let` 绑定调用 `mut self` 方法是错误。
+
+类型分为**可逸出类型**和**视图类型**。`Text`、`Slice<T>`、`MutSlice<T>`、`ref T`、`mut ref T`、借用的 `dyn I`、借用捕获的闭包、`view struct` 以及实参中含视图的泛型实例都是视图。视图只能放进视图：可以作为局部值、参数、返回值、`view struct` 字段和视图泛型的元素，不能进入可逸出类型的字段、`static`、独立线程或独立任务。可逸出类型自动满足标记约束 `Escapable`。返回视图的函数用 `from` 声明来源，未写时按签名取默认来源。来源的继承与借用、默认规则和验证步骤见 [安全规范](SAFETY.md)。
 
 ## 4. 控制流、错误和清理
 
 ```zeno
+@Derive(Eq)
 pub copy enum ParseError {
     Empty
     InvalidDigit
@@ -74,7 +79,7 @@ pub copy enum ParseError {
 
 pub fun digit(byte: U8) -> Result<U8, ParseError> {
     if byte < 48 || byte > 57 {
-        return Err(ParseError.InvalidDigit)
+        return Err(.InvalidDigit)
     }
     return Ok(byte - 48)
 }
@@ -86,39 +91,56 @@ pub fun firstDigit(data: Bytes) -> Result<U8, ParseError> {
 }
 ```
 
-- `if` 和 `while` 的条件必须是 Bool。`for item in items` 只读遍历，`for mut item in mut items` 取得不重叠的可写访问，`for move item in move items` 消费容器。`0..n` 左闭右开，`0..=n` 包含右端点。
-- `match` 按顺序匹配且必须穷尽。默认只读绑定，`match move value` 显式消费，所有可达分支须产生相容类型。`if value is Pattern` 和 `while value is Pattern` 的绑定仅在匹配成功的分支有效。
-- 后缀 `?` 对临时 `Result<T, E>` 取成功载荷或提前返回 `Err`，对 `Option<T>` 取值或提前返回 `None`。操作数只求值一次。若消费一个命名的非 Copy 结果，写 `(move response)?`。错误类型不同要先显式 `mapErr`，跨容器使用 `okOr` 等 API。
+- `if` 和 `while` 的条件必须是 Bool。`for pattern in items` 只读遍历，`for mut item in mut items` 取得不重叠的可写访问，`for move item in move items` 消费容器。`for` 的绑定可以是不可反驳模式，如 `for (key, value) in map.entries()`。`0..n` 左闭右开，`0..=n` 包含右端点。`loop` 无条件循环，可用 `break value` 产生值。循环可以带标签 `'outer: for ...`，`break 'outer` 和 `continue 'outer` 指定目标。
+- `match` 按顺序匹配且必须穷尽。分支可带守卫 `pattern if condition => ...`，守卫不参与穷尽判断。默认只读绑定，`match move value` 显式消费，所有可达分支须产生相容类型。`if value is Pattern` 和 `while value is Pattern` 的绑定仅在匹配成功的分支有效。
+- 预期类型已知时，枚举成员可以写短名 `.Normal`，包括表达式、模式和 `Table` 键。`Some`、`None`、`Ok`、`Err` 是预导入名，无需前缀。
+- 作为值的块（`if`、`match` 分支和闭包体）以最后一个不带后续语句的表达式为值。函数体必须用 `return` 返回非 Unit 值。闭包里的 `return` 只从该闭包返回。
+- 后缀 `?` 对临时 `Result<T, E>` 取成功载荷或提前返回 `Err`，对 `Option<T>` 取值或提前返回 `None`。操作数只求值一次。若消费一个命名的非 Copy 结果，写 `(move response)?`。错误类型不同时，若函数的错误类型 `F` 实现 `ErrorFrom<E>`，`?` 调用 `F.fromError` 转换；否则报错并建议 `mapErr`。跨容器使用 `okOr` 等 API。
 - `return`、失败传播、`break`、`continue` 逐作用域清理已初始化且未转移的值。`panic`、OOM 和可恢复失败分开处理，终止进程的策略不承诺运行清理。见 [Manifest](MANIFEST.md)。
 
 ## 5. 接口、泛型和调用
 
 ```zeno
 pub interface Writer {
-    @IO
+    @May(IO)
     fun write(mut self, data: Bytes) -> Result<USize, WriteError>
 }
 
+@Derive(Eq)
 pub copy enum WriteError {
     Closed
 }
 
 pub fun send<W: Writer>(mut out: W, data: Bytes) -> Result<USize, WriteError> {
-    return mut out.write(data)
+    return out.write(data)
 }
 
 pub fun relay(mut out: dyn Writer, data: Bytes) -> Result<USize, WriteError> {
-    return mut out.write(data)
+    return out.write(data)
 }
 ```
 
-`interface` 定义约束。`impl Writer for File` 声明实现，`impl File` 声明固有方法。`Self` 指当前具体类型。实现遵守接口每个方法的访问、效果和来源承诺。接口名只用于约束、组合、实现或显式 `dyn`。静态返回使用具体类型或签名中有名的类型参数。
+`interface` 定义约束，可以包含带默认实现的方法和关联类型 `type Item`。`impl Writer for File` 声明实现，`impl File` 声明固有方法。`Self` 指当前具体类型，`Self.Item` 与 `T.Item` 引用关联类型。实现遵守接口每个方法的访问、效果、来源和契约承诺。接口名只用于约束、组合、实现或显式 `dyn`。
 
-- `W: Writer` 要求静态派发。多处复用 `W` 表示同一类型。泛型定义只使用约束授予的能力。多个能力可写作 `F: OnceFn<T> + Send`，也可组合成命名接口。`const N: USize` 表示常量参数。
-- `dyn Writer` 是非拥有接口视图，通常为数据地址与接口表地址。`Box<dyn Writer>` 独占拥有，`Shared<dyn Writer>` 引用计数共享。转换为借用接口不分配。动态方法只允许 `self` 或 `mut self`、固定 ABI、无方法泛型、接收者之外不依赖具体 `Self`。
-- 闭包用 `|x| x + 1` 或 `move |x| { ... }`。默认按实际使用借用，移动捕获显式。`Fn`、`MutFn`、`OnceFn` 分别表示可读、可写和消费调用能力。非逃逸闭包不分配，逃逸须有明确的拥有者。并发调用另受 [并发规则](CONCURRENCY.md) 约束。
+- `W: Writer` 要求静态派发。多处复用 `W` 表示同一类型。泛型定义只使用约束授予的能力。多个约束写作 `F: OnceFn<fun() -> T> + Send`，效果约束 `NoAlloc`、`NoPanic`、`NoBlock`、`Pure` 也可作为约束出现。`const N: USize` 表示常量参数。类型参数可带默认值，如 `Vec<T, A: Allocator = GlobalAllocator>`。表达式中显式类型实参写作 `sizeOf::<T>()` 或 `Vec::<U8>.withCapacity(16)`。
+- `dyn Writer` 是非拥有接口视图，通常为数据地址与接口表地址。实参传给 `dyn` 参数时隐式转换，不分配。`Box<dyn Writer>` 独占拥有，`Shared<dyn Writer>` 引用计数共享。动态方法只允许 `self` 或 `mut self`、固定 ABI、无方法泛型、接收者之外不依赖具体 `Self`。
+- 函数类型写作 `fun(T, mut U, move V) -> R`，参数访问方式属于类型。函数类型的返回值不能引用其参数，除非写出 `from`。`Fn<S>`、`MutFn<S>`、`OnceFn<S>` 以函数类型 `S` 为参数，分别表示闭包环境可被只读、可写或消费地调用，如 `F: MutFn<fun(mut T) -> R>`。
+- 闭包写作 `|x| x + 1` 或 `|mut x: T| [move work, bias] { ... }`。参数可带 `mut` 或 `move`。可选的捕获列表逐个指定变量：`move name` 移动捕获，`name` 借用捕获。未列出的捕获按实际使用借用。借用捕获的闭包是视图。非逃逸闭包不分配，逃逸须有明确的拥有者。并发调用另受 [并发规则](CONCURRENCY.md) 约束。
+- 运算符对应固定接口：`==`、`!=` 对应 `Eq`，`<`、`<=`、`>`、`>=` 对应 `Ord`，`+`、`-`、`*`、`/`、`%` 和一元 `-` 对应 `Add`、`Sub`、`Mul`、`Div`、`Rem`、`Neg`。位运算和回绕运算只用于内建整数，下标只用于内建容器。`@Derive(Eq, Ord, Hash, Clone, Debug)` 由编译器为结构体和枚举生成对应实现，只支持这一组固定接口，不提供通用宏。
 
-## 6. 可验证的行为
+## 6. 字符串插值
+
+```zeno
+use std.io
+
+fun report(name: Text, count: USize) {
+    io.println("{name}: {count} items")
+}
+```
+
+字符串字面量中的 `{expr}` 是编译期检查的插值，`{{` 和 `}}` 表示字面花括号。插值表达式只能是路径、字段访问或无参方法调用，类型须实现 `Format`。`{value:debug}` 改用 `Debug`。含插值的字面量的类型是实现 `Format` 的匿名视图，来源为各插值操作数。它按顺序写入 `FormatSink`，自身不分配。需要拥有的文本时显式调用 `String.fromFormat(value)`。
+
+## 7. 可验证的行为
 
 ```zeno
 @Pure
@@ -135,14 +157,15 @@ pub fun clamp(value: I32, min: I32, max: I32) -> I32 {
 }
 
 example clamp {
-    clamp(-1, 0, 10) == 0
-    clamp(5, 0, 10) == 5
-    clamp(12, 0, 10) == 10
+    expect clamp(-1, 0, 10) == 0
+    expect clamp(5, 0, 10) == 5
+    let high = clamp(12, 0, 10)
+    expect high == 10
 }
 ```
 
-`example` 在测试中执行。`???` 和 `??name` 表达尚待实现的表达式，只允许开发工具保留为未完成状态。注解语义、契约检查成本、局部上下文、效果摘要和 API 差异规则见 [契约与工具](CONTRACTS.md)。
+`example` 在测试中执行，块内可以写普通语句，`expect` 行是断言。`hole` 和 `hole(name)` 表达尚待实现的表达式，只允许开发工具保留为未完成状态。效果、注解语义、契约检查成本、事实系统、局部上下文和 API 摘要见 [契约与工具](CONTRACTS.md)。
 
-## 7. 原生边界
+## 8. 原生边界
 
-自动布局按目标决定，协议与 C 互操作使用显式 [布局](LAYOUT.md)。`@Export` 和 `@Abi` 控制 [外部 ABI](FFI.md)。裸指针、外部调用、硬件访问和内联汇编要求经授权的 `trust` 边界。仅使用可达能力，没有隐式模块初始化、反射注册、后台线程或无条件运行时依赖。
+自动布局按目标决定，协议与 C 互操作使用显式 [布局](LAYOUT.md)。`@Export` 和 `@Abi` 控制 [外部 ABI](FFI.md)。裸指针、外部调用、硬件访问和内联汇编要求经授权的 `trust` 边界。内部可变性只能通过编译器认识的 `Interior<T>` 实现。仅使用可达能力，没有隐式模块初始化、反射注册、后台线程或无条件运行时依赖。

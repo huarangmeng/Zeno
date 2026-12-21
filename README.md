@@ -1,25 +1,23 @@
 # Zeno
 
-Zeno 是一门面向原生程序的系统语言。**v0.2 设计已冻结，源码前端待实现。** 一个函数的声明、直接依赖和可执行示例，构成人和 AI 实现它所需的基本上下文。
+Zeno 是一门面向原生程序的系统语言。**v0.3 设计已冻结，源码前端待实现。** 一个函数的声明、直接依赖和可执行示例，构成人和 AI 实现它所需的基本上下文。
 
 ```zeno
-@Pure
-@NoAlloc
-@From(text)
-pub fun removePrefix(text: Text, prefix: Text) -> Text {
+@Pure @NoAlloc
+pub fun removePrefix(text: Text, prefix: Text) -> Text from text {
     if text.startsWith(prefix) {
-        return text.drop(prefix.len)
+        return text.dropFirst(prefix.len())
     }
     return text
 }
 
 example removePrefix {
-    removePrefix("Hello Zeno", "Hello ") == "Zeno"
-    removePrefix("Zeno", "Hello ") == "Zeno"
+    expect removePrefix("Hello Zeno", "Hello ") == "Zeno"
+    expect removePrefix("Zeno", "Hello ") == "Zeno"
 }
 ```
 
-`@From(text)` 将返回视图的有效期绑定到第一个参数的底层存储。前缀可以先失效。编译器必须验证每条返回路径，调用者只需读取声明。
+`from text` 写在签名里，表示返回的视图只引用 `text` 的底层存储，`prefix` 可以先失效。不写 `from` 时，来源只按签名取默认值，不读函数体。编译器验证每条返回路径，`startsWith` 的后置条件证明 `dropFirst` 不越界，调用者只需读取声明。
 
 ## 阅读顺序
 

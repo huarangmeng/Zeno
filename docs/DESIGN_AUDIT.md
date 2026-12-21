@@ -1,4 +1,4 @@
-# Zeno v0.2 设计冻结
+# Zeno v0.3 设计冻结
 
 本文件是当前设计决策入口。规范规定合格实现应具备的行为，[自举路线](BOOTSTRAP.md) 单独记录可运行组件。冻结适用于源码、库声明、生成绑定、诊断和测试。
 
@@ -6,21 +6,37 @@
 
 | 问题 | 冻结决定 | 验证位置 |
 | --- | --- | --- |
-| 名字来自哪里 | 文件定义模块，默认文件私有，`pkg` 和 `pub` 分级，跨文件显式 `use`。普通函数不重载 | [模块规则](MODULES.md) |
-| 谁能写、谁接管资源 | 默认只读，写入用 `mut`，消费具名非 Copy 拥有者用 `move`，包括返回和聚合初始化 | [安全规则](SAFETY.md) |
-| 返回视图依赖谁 | `@From(text)` 或 `@From(a, b)` 标注所有允许来源。实现逐路径验证，调用点代入实际存储 | [来源证明](SAFETY.md) |
-| 可以失败吗 | `Result`、`Option`、后缀 `?` 和穷尽 `match`，失败走正常清理边 | [语言规范](SPEC.md) |
-| 有什么副作用 | 默认推导。注解在声明上方，区分行为声明、硬约束和优化提示。组合注解只展开静态约束 | [契约](CONTRACTS.md) |
-| 是否产生专门代码 | 命名泛型静态派发，`dyn` 明示接口表，借用与堆所有权分离。`@Const` 限定编译期调用 | [性能](PERFORMANCE.md) · [求值](COMPTIME.md) |
-| 如何让 AI 接手 | 类型化占位符携带局部事实，`example` 表达可执行期望，结构化诊断和 API 差异报告可复核 | [工具协议](CONTRACTS.md) |
+| 名字来自哪里 | 文件名即模块名，默认文件私有，`pkg` 和 `pub` 分级，跨文件显式 `use`。普通函数不重载 | [模块规则](MODULES.md) |
+| 谁能写、谁接管资源 | 默认只读，写入用 `mut`，消费具名非 Copy 拥有者用 `move`。接收者访问由方法签名决定，消费接收者写 `(move x).f()`。`let` 深不可变，内部可变性只能经 `Interior<T>` | [安全规则](SAFETY.md) |
+| 返回视图依赖谁 | 类型分为可逸出与视图，视图只能放进视图。来源写在签名里 `-> Text from text`，未写时只按签名取默认来源。视图参数继承来源，拥有者参数被借用 | [来源证明](SAFETY.md) |
+| 可以失败吗 | `Result`、`Option`、后缀 `?`（可经 `ErrorFrom` 转换）和穷尽 `match`，失败走正常清理边。整数溢出默认检查 | [语言规范](SPEC.md) |
+| 有什么副作用 | 函数效果默认推导，泛型效果在实例化处透明结算。接口方法采用封闭世界，用 `@May` 放宽。函数注解只表示禁止。公开效果写入提交的 `Zeno.api` | [契约](CONTRACTS.md) |
+| 编译器能证明什么 | 规范化的可判定事实系统决定程序是否被接受。库用 `@Requires` / `@Ensures` 写出事实 | [事实系统](CONTRACTS.md) |
+| 是否产生专门代码 | 命名泛型静态派发，`dyn` 明示接口表，借用与堆所有权分离，分配器是容器的类型参数。`const fun` 限定编译期调用 | [性能](PERFORMANCE.md) · [求值](COMPTIME.md) |
+| 如何异步 | `Future<T>` 轮询模型，后缀 `.await`，不引入地址固定，丢弃即取消 | [并发](CONCURRENCY.md) |
+| 如何让 AI 接手 | 类型化占位符 `hole(name)` 携带局部事实，`example` 以 `expect` 表达可执行期望，结构化诊断和 API 差异报告可复核 | [工具协议](CONTRACTS.md) |
 | 一处修改影响哪里 | 接口摘要和函数体分开失效，按实际读取建立依赖，检查不生成机器码，共享缓存有硬预算 | [编译模型](COMPILATION.md) |
 
 ## 语法和 API 的唯一入口
 
-- [语法](GRAMMAR.md) 定义 `fun`、`let`、`var`、`copy`、`use`、`dyn`、换行、注解和表达式。源码标识符区分大小写。包、目录、模块、函数和其他值使用小驼峰，源码文件名、类型、枚举成员与注解使用大驼峰。
-- [核心库](STDLIB.md) 定义 `Text` / `String`、`Bytes` / `Buffer`、`Slice<T>` / `Vec<T>`、`Array<T, N>` 和穷尽 `Table<K, V>`。主题系统是普通用户代码，见 [Theme.zn](../examples/Theme.zn)。
+- [语法](GRAMMAR.md) 定义 `fun`、`let`、`var`、`copy`、`view struct`、`ref`、函数类型、`from`、`use`、`dyn`、换行、注解、闭包捕获列表和表达式。源码标识符区分大小写。包、目录、源码文件、模块、函数和其他值使用小驼峰，类型、枚举成员与注解使用大驼峰。
+- [核心库](STDLIB.md) 定义 `Text` / `String`、`Bytes` / `MutBytes` / `Buffer`、`Slice<T>` / `MutSlice<T>` / `Vec<T, A>`、`ref T` / `mut ref T`、`Array<T, N>` 和穷尽 `Table<K, V>`。主题系统是普通用户代码，见 [theme.zn](../examples/theme.zn)。
 - [运行时安全](SAFETY.md)、[并发](CONCURRENCY.md) 与 [ABI](FFI.md) 共同约束后端。任何注解、优化等级和缓存命中都不能放宽这些条件。
 - [测试计划](TESTING.md) 区分可运行测试和待前端接入的规格。时间和空间指标是验收目标，不能当成实测结果。
+
+## v0.3 相对 v0.2 的变化
+
+| 领域 | 变化 |
+| --- | --- |
+| 借用 | 新增 `ref T`、`mut ref T`、`MutSlice<T>`、`view struct` 和视图泛型；容器提供 `get`/`getMut`/`viewMut` 与借用键查找；分配器区域并入视图规则 |
+| 来源 | `@From` 注解改为签名中的 `from`，可写字段路径；默认来源只看签名 |
+| 效果 | 删除函数上的 `@IO`；新增 `@May`、`@Total`、效果约束和透明泛型效果；接口方法采用封闭世界；新增 `Zeno.api` |
+| 内部可变性 | 新增 `Interior<T>` 与 `State` 效果 |
+| 函数类型 | 新增 `fun(mut T) -> R`，`Fn`/`MutFn`/`OnceFn` 以函数类型为参数，闭包参数可带访问方式，闭包有显式捕获列表 |
+| 语法 | 接收者不标 `mut`，消费接收者写 `(move x).f()`；表达式中用 turbofish；`const fun`；注解可同行；`loop`、标签、守卫、`for` 解构、元组 `.0`、补全复合赋值、前导点续行；枚举短名 `.Member`；`hole(name)`；`example` 中的语句与 `expect` |
+| 语义 | 整数默认检查，`+%` 等显式回绕；块的值；规范化事实系统与更强的契约语言；类型可在自身实现内拆开自己 |
+| 库 | 运算符接口与 `@Derive`；字符串插值与 `Format`；`ErrorFrom`；`Iterator` 与关联类型；`Future`、`Poll`；`len()` 改为方法，`drop` 改名 `dropFirst` |
+| 文件 | 源码文件名改为小驼峰，与模块名一致 |
 
 ## 修改冻结项的条件
 

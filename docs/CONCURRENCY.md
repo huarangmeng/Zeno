@@ -2,27 +2,48 @@
 
 ## 跨线程的值
 
-`Send` 允许所有权跨线程转移，`Sync` 允许并发只读访问。同一容器按其内容和分配器能力决定。`Shared<T>` 跨线程使用要求 `T` 同时满足两者。裸地址、线程局部资源、局部区域和包含短期视图的闭包不能自动得到跨线程能力。人工承诺须经 `trust impl` 和清单的 `threadSafety` 审计。
+`Send` 允许所有权跨线程转移，`Sync` 允许并发只读访问。只有可逸出类型能交给独立线程或独立任务，视图只能交给证明在其来源有效期内收尾的作用域任务。容器按其内容和分配器决定能力，`ThreadLocalAllocator` 分配的容器不是 `Send`。`Shared<T>` 跨线程使用要求 `T` 同时满足两者。裸地址、线程局部资源和含 `Interior<T>` 的类型不能自动得到跨线程能力，人工承诺须经 `trust impl` 和清单的 `threadSafety` 审计。
 
 ```zeno
 use std.thread.{Thread, ThreadError}
 
 pub fun count(move data: Buffer) -> Result<USize, ThreadError> {
-    let worker = Thread.spawn(move || data.len)?
-    return move worker.join()
+    let worker = Thread.spawn(|| [move data] { data.len() })?
+    return (move worker).join()
 }
 ```
 
-独立线程消费工作闭包，返回值也要能跨线程。启动失败时被接收的工作项仍要销毁一次。线程句柄独占一次收尾权，`join` 等待完成并交付结果。正常收尾使工作线程的写入对等待方可见。系统等待失败后仍持有的原生句柄由包装层处理。不可静默遗失线程或二次释放。
+独立线程消费工作闭包，闭包和返回值都必须满足 `Escapable + Send`。启动失败时被接收的工作项仍要销毁一次。线程句柄独占一次收尾权，`join` 等待完成并交付结果。正常收尾使工作线程的写入对等待方可见。系统等待失败后仍持有的原生句柄由包装层处理。不可静默遗失线程或二次释放。
 
 ## 共享写入
 
-- `Mutex<T>.withLock` 获取锁后在受限作用域内将内部值唯一交给回调。结果不能持有受保护值的视图。正常返回和传播失败都要释放锁。禁止持锁挂起。
-- `Atomic<U64>` 初始接口提供顺序一致的 `load`、`store` 和 `fetchAdd`。读改写操作返回更新前的值。同步操作可经共享接收者执行，包装类型内部负责同步，不能据此把外部只读绑定当成可写位置。
-- 同步操作计入效果。`@Pure` 禁止可观察同步。可能等待的锁、`join`、`blockOn` 和隐式同步收尾均无法满足 `@NoBlock`。
+- `Mutex<T>.withLock` 获取锁后把内部值以唯一可写方式交给 `OnceFn<fun(mut T) -> R>` 回调。函数类型的结果不能引用参数，因此 `R` 不能持有受保护值的视图。正常返回和传播失败都要释放锁。禁止持锁挂起。
+- `Atomic<U64>` 初始接口提供顺序一致的 `load`、`store` 和 `fetchAdd`。读改写操作返回更新前的值。这些操作经只读接收者执行，内部状态由 `Interior<T>` 承载，见 [内部可变性](SAFETY.md)。
+- 同步操作计入 `Sync` 效果，经只读接收者修改内部状态计入 `State`。`@Pure` 禁止两者。可能等待的锁、`join`、`blockOn` 和隐式同步收尾计入 `Block`，无法满足 `@NoBlock`。
 
-## 任务与取消
+## Future 与 async
 
-运行时由应用显式创建，按需链接。任务组拥有尚未交付的任务。`cancel` 只发出请求，工作项在取消点观察请求，退出时执行正常清理。任务完成与取消竞争只允许交付一次终态，未提取的结果只销毁一次。独立任务显式 `detach` 后仍由运行时负责收尾。组退出时先请求取消、再等待。不得释放仍被任务引用的存储。
+```zeno
+pub interface Future<T> {
+    fun poll(mut self, cx: mut ref Context) -> Poll<T>
+}
 
-`async fun` 的返回类型描述完成值，调用产生惰性状态机。`await` 只能出现在异步体内。挂起点保存存活值、初始化状态和下一状态，不隐式启动线程或装箱。独立任务不能借用调用栈，作用域任务必须证明所有退出路径都在借用结束前收尾。跨线程恢复要求所有跨挂起点的活跃值满足 `Send`。不能证明安全的唯一访问不得跨挂起点。状态机尚未接入时必须给出明确的功能诊断。
+pub enum Poll<T> {
+    Ready(T)
+    Pending
+}
+```
+
+`Future` 和 `Poll` 由 `core.future` 提供。`poll` 返回 `Pending` 前必须登记 `cx` 中的唤醒器，完成后不得再被推进。约束写作 `F: Future<T>`。
+
+- `async fun f(...) -> T` 的调用不执行函数体，而是返回一个实现 `Future<T>` 的匿名状态机类型。返回来源按普通函数规则：借用了参数的 future 是视图，默认来源是全部借用参数，可以用 `from` 收窄。`async fun` 的效果由函数体推导，在 `poll` 时发生。
+- `.await` 是后缀运算，只能出现在 async 函数体内：`let n = stream.read(move buffer).await`。它与 `?` 自左向右结合，`fetch().await?` 先等待再传播失败。
+- 挂起点保存存活值、初始化状态和下一状态，不隐式启动线程或装箱。状态机可以自由移动，因此**不引入地址固定**：async 函数体不能在 `.await` 两侧持有指向自身局部变量的视图（E0507）。需要跨挂起点使用的缓冲区通过所有权传递，IO API 采用完成式签名，如 `read(mut self, move buffer: Buffer) -> (Result<USize, IoError>, Buffer)`，操作结束后把缓冲区交还调用者。
+- 丢弃一个未完成的 future 即在其当前挂起点取消：状态机按普通作用域规则清理已初始化的值，不再继续执行。`destroy` 不能挂起，需要异步收尾的资源提供显式的 `async fun close(move self)`。
+- 跨线程推进的 future 要求自身可逸出，并且所有跨挂起点的存活值满足 `Send`。不能证明安全的唯一访问不得跨挂起点。
+
+## 运行时、任务与取消
+
+运行时由应用显式创建，按需链接，内部状态由 `Interior<T>` 承载，因此 `spawn` 和 `blockOn` 经只读接收者调用。`runtime.spawn(future)` 接收满足 `Escapable + Send` 的 future，返回 `Task<T>`。`Task<T>` 本身实现 `Future<Result<T, TaskError>>`，可以在 async 函数中 `.await`，也可以在同步代码中 `runtime.blockOn(task)`。`spawnBlocking` 把 `OnceFn` 放到阻塞线程池执行。
+
+任务组拥有尚未交付的任务。`cancel` 只发出请求，任务在下一个挂起点观察请求，以普通 future 取消的方式清理退出。任务完成与取消竞争只允许交付一次终态，未提取的结果只销毁一次。丢弃 `Task<T>` 句柄等同于请求取消，运行时负责收尾。独立任务显式 `detach` 后仍由运行时负责收尾。组退出时先请求取消、再等待。`TaskGroup<T>` 是借用运行时的视图，`spawn` 接收的 future 无需 `Escapable`：按 [视图接收者规则](SAFETY.md)，任务组吸收每个 future 的来源，因而不能活得比这些来源更久，退出时又必须等待全部任务，作用域任务由此成立。不得释放仍被任务引用的存储。状态机降低尚未接入时必须给出明确的功能诊断（E9001）。

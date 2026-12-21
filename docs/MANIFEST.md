@@ -38,7 +38,7 @@ dependencyTrust = false
 
 ## 包和目标
 
-- `package.name` 必填，使用合法的小驼峰标识符，例如 `name = "cryptoCore"`。`kind` 取 `application` 或 `library`，默认应用。只有应用可以指定 `entry`，默认为 `main.main`，对应 `src/Main.zn` 中的 `main` 函数。`version` 对本地未发布包可省略。依赖、工作区与锁文件见 [包管理](PACKAGE.md)。
+- `package.name` 必填，使用合法的小驼峰标识符，例如 `name = "cryptoCore"`。`kind` 取 `application` 或 `library`，默认应用。只有应用可以指定 `entry`，默认为 `main.main`，对应 `src/main.zn` 中的 `main` 函数。`version` 对本地未发布包可省略。依赖、工作区与锁文件见 [包管理](PACKAGE.md)。
 - 普通构建需要确定目标 `triple` 和 `profile`。库可以从消费方继承目标，独立宿主构建可默认本机。显式不受支持的目标须报错。`cpu` 和 `features` 影响代码生成与缓存键。目标能力配置与 Dev、Release 优化模式相互独立。
 
 | profile | 能力 | 默认分配 | 失败处理 |
