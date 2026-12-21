@@ -190,10 +190,11 @@ compiler/stage1/
 以下 5 类文件属于**全局公共契约**，任何工作流不得在业务 PR 中顺手修改；确需调整时必须单独提小型契约 PR，并获得所有下游工作流 Owner 批准：
 
 1. `runtime/stage0/zeno_stage0_runtime.h`、`collections.h`、`sync.h`、`host_os.h`（运行时 C ABI）；
-2. `lib/zeno/{core,alloc,std}/src/*.zn` 公开签名（标准库 API）；
-3. `docs/GRAMMAR.md`、`docs/COMPILATION.md` 与 [CLI_CONTRACT.md](CLI_CONTRACT.md) 中的错误码、命令行参数与诊断 JSON Schema v1；
-4. `tests/spec/` 的标记格式与差分测试脚本协议；
-5. `compiler/stage1/src/{ast,hir,mir}.zn` 核心 IR 数据结构定义（M2 冻结给 WS-6/7/8 共用）。
+2. `compiler/stage0/src/frontend_bridge.h`（Stage 0 前端 → 降级/语义 → CLI 桥接契约）；
+3. `lib/zeno/{core,alloc,std}/src/*.zn` 公开签名（标准库 API）；
+4. `docs/GRAMMAR.md`、`docs/COMPILATION.md` 与 [CLI_CONTRACT.md](CLI_CONTRACT.md) 中的错误码、命令行参数与诊断 JSON Schema v1；
+5. `tests/spec/` 的标记格式与差分测试脚本协议；
+6. `compiler/stage1/src/{ast,hir,mir}.zn` 核心 IR 数据结构定义（M2 冻结给 WS-6/7/8 共用）。
 
 ### 7.2 分支、PR 与代码评审纪律
 
