@@ -154,7 +154,7 @@ compiler/stage1/
     parse.zn                # 递归下降语法分析器与错误恢复
     toml.zn                 # 子集 TOML 解析（供 Zeno.toml / Zeno.lock）
     manifest.zn             # 清单校验与目标/授权检查
-    pkg.zn                  # 工作区、包图、模块解析与 Zeno.lock 读写
+    package.zn              # 工作区、包图、模块解析与 Zeno.lock 读写
     hir.zn                  # 名称绑定、可见性、impl 索引与默认 from 补全
     typeCheck.zn            # 类型检查、泛型约束、自动投影与 dyn 校验
     borrowCheck.zn          # 三层视图、借用返回、来源传播、初始化与清理边验证
