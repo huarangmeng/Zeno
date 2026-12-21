@@ -11,9 +11,7 @@
 
 namespace zeno::stage0::semantic {
 
-// LoweringContext deliberately has no API accepting ExpressionNode::fact or
-// any other opaque semantic string. A producer must decode syntax into the
-// typed HIR payloads before inserting a node.
+// Decode syntax into structured HIR payloads before inserting a node.
 class LoweringContext {
 public:
   explicit LoweringContext(HirModule &module) : module_(module) {}

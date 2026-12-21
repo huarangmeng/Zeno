@@ -1070,7 +1070,7 @@ private:
               [&](const HirImportDeclaration &value) {
                 if (value.path.segments.empty())
                   diagnose(TypeCheckDiagnosticCode::UnresolvedSymbol,
-                           declaration.span, "import path is empty",
+                           declaration.span, "use path is empty",
                            declaration.id);
               }},
           declaration.payload);
@@ -1346,14 +1346,7 @@ private:
                   checkPattern(value.pattern, expected, context);
               },
               [&](const HirExpressionStatement &value) {
-                const auto type = checkExpression(value.expression, context);
-                if (!value.hasSemicolon && type) {
-                  const auto unit = primitiveType(HirPrimitiveKind::Unit);
-                  if (unit)
-                    expect(*type, *unit, statement.span,
-                           "non-tail expression statement must produce Unit",
-                           value.expression);
-                }
+                checkExpression(value.expression, context);
               }},
           statement.payload);
     }

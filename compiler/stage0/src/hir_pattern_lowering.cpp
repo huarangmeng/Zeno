@@ -696,7 +696,7 @@ private:
 
       std::optional<StatementBodyId> body;
       switch (statement.kind) {
-      case StatementKind::Val:
+      case StatementKind::Let:
       case StatementKind::Var:
       case StatementKind::Const:
         if (pattern.refutability == HirPatternRefutability::Refutable) {

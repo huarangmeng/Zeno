@@ -108,6 +108,7 @@ enum class PackageCtfeDiagnosticCode : std::uint8_t {
   InvalidRequest,
   DuplicateRequest,
   InvalidFunctionPolicy,
+  MissingConstAnnotation,
   MissingFunction,
   NonMonomorphizedFunction,
   ForbiddenRuntimeIo,

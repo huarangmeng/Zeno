@@ -29,7 +29,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 SourceSpan span(std::uint32_t begin = 0, std::uint32_t end = 8) {
-  return {"package_ctfe_test.zn",
+  return {"PackageCtfeTest.zn",
           {begin, 1, begin + 1},
           {end, 1, end + 1}};
 }
@@ -87,7 +87,7 @@ void addHirFunction(SemanticIrModule &module, std::uint32_t id,
       {HirBodyId{id}, span(), {}, std::nullopt});
   module.hir.functions.push_back(
       {HirFunctionId{id}, span(), std::move(name), {}, {}, result,
-       HirBodyId{id}, HirAbi::Zeno, false, false});
+       HirBodyId{id}, HirAbi::Zeno, false, false, true});
 }
 
 MirFunction constantFunction(std::uint32_t id, std::string name,
@@ -315,6 +315,14 @@ void expectForbidden(SemanticIrModule module, PackageCtfePlan plan,
 }
 
 void testForbiddenEffects() {
+  for (const auto index : {3, 1}) {
+    auto module = fixture();
+    module.hir.functions[index].isConst = false;
+    PackageCtfePlan plan;
+    plan.values = {request("unmarked", HirFunctionId{3})};
+    expectForbidden(module, plan, PackageCtfeDiagnosticCode::MissingConstAnnotation,
+                    "both entry and nested callee require @Const");
+  }
   {
     auto module = fixture();
     PackageCtfePlan plan;

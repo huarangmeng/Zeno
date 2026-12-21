@@ -60,7 +60,7 @@ struct PackageTypeMaterializationResult {
 };
 
 // Materializes production TypeIds from structured typed-AST payloads only.
-// Legacy fact/source text and compatibility role strings on expression and
+// Source text and untyped role strings on expression and
 // pattern edges are deliberately outside this contract.
 [[nodiscard]] PackageTypeMaterializationResult
 materializePackageTypes(const DeclarationGraph &declarations,

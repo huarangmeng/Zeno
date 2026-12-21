@@ -80,7 +80,7 @@ struct PackageSemanticInput {
 
 // Control statements are consumed only through typed graph relations. `if` and
 // `while` require condition expression edges plus then/else/body edges. A
-// propagating `try` requires operand, condition, value[0], value[1], a success
+// propagating `?` requires operand, condition, value[0], value[1], a success
 // PatternId, and a then body. `for` and `match` consume ControlGraph relations;
 // no compatibility fact or source-text fallback participates in lowering.
 [[nodiscard]] PackageSemanticInput

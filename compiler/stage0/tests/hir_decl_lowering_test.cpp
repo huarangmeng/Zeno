@@ -24,11 +24,11 @@ void expect(bool condition, std::string_view message) {
 }
 
 AstOrigin origin(std::string owner = "pkg") {
-  return {"hir_decl_lowering_test.zn", "pkg", std::move(owner), 1, 1};
+  return {"HirDeclLoweringTest.zn", "pkg", std::move(owner), 1, 1};
 }
 
 SourceSpan moduleSpan() {
-  return {"hir_decl_lowering_test.zn", {0, 1, 1}, {64, 1, 65}};
+  return {"HirDeclLoweringTest.zn", {0, 1, 1}, {64, 1, 65}};
 }
 
 bool validDiagnosticSpan(const SourceSpan &span) {
@@ -92,7 +92,7 @@ HirDeclPackageContext packageContext() {
   package.packageName = "pkg";
   package.modulePath = SymbolPath{{"pkg"}};
   package.moduleSpan = moduleSpan();
-  package.sources.emplace("hir_decl_lowering_test.zn", std::string(4096, 'x'));
+  package.sources.emplace("HirDeclLoweringTest.zn", std::string(4096, 'x'));
   return package;
 }
 
@@ -220,7 +220,6 @@ CompleteFixture completeFixture() {
 
   fixture.package.declarations["d_import"].importPath =
       SymbolPath{{"core", "fmt"}};
-  fixture.package.declarations["d_import"].importAlias = "format";
   fixture.package.declarations["d_const"].visibility = HirVisibility::Public;
   fixture.package.declarations["d_const"].initializer =
       HirConstInitializerInput{HirConstValue{std::int64_t{42}}};
@@ -230,7 +229,7 @@ CompleteFixture completeFixture() {
   fixture.package.declarations["d_struct"].visibility = HirVisibility::Public;
   fixture.package.declarations["d_struct"].layout = {HirLayoutKind::C,
                                                      std::nullopt};
-  fixture.package.declarations["d_struct"].attributes = {"repr", "copy"};
+  fixture.package.declarations["d_struct"].attributes = {"Layout"};
   fixture.package.declarations["d_extern"].trusted = true;
   fixture.package.declarations["d_extern"].isExtern = true;
   fixture.package.declarations["d_extern"].variadic = true;
@@ -294,9 +293,12 @@ void testCompleteLowering() {
              result.verification.representedDeclarations == 24,
          "all DeclarationKind values used by typed AST should be represented");
 
+  expect(lowered(result, "d_function").semantics.visibility == HirVisibility::Private,
+         "unmarked functions must be file-private");
   const auto &structure = lowered(result, "d_struct");
   expect(structure.semantics.visibility == HirVisibility::Public &&
              structure.semantics.layout.kind == HirLayoutKind::C &&
+             structure.semantics.attributes == std::vector<std::string>{"Layout"} &&
              structure.hirDeclaration.has_value(),
          "visibility, layout, attributes, and core struct id should survive");
   const auto &structPayload = std::get<HirStructDeclaration>(
@@ -357,10 +359,32 @@ void testCompleteLowering() {
   expect(result.symbols.find(DeclarationId{"d_impl"}) != nullptr,
          "source declaration lookup should remain available");
   const auto imported =
-      result.symbols.resolve("format", SymbolPath{{"pkg"}});
+      result.symbols.resolve("fmt", SymbolPath{{"pkg"}});
   expect(imported.kind == HirSymbolResolutionKind::Found &&
              imported.symbol->kind == DeclarationKind::Import,
-         "an import alias should be its local resolver symbol");
+         "a use declaration should bind the final path segment");
+}
+
+void testExplicitBridgeExport() {
+  auto fixture = completeFixture();
+  auto &function = fixture.package.declarations["d_function"];
+  function.abi = HirAbi::BridgeC;
+  function.visibility = HirVisibility::Public;
+  const auto lower = [&] {
+    return lowerHirDeclarations(fixture.declarations, fixture.types,
+                                fixture.patterns, fixture.package);
+  };
+  expect(hasDiagnostic(lower(), HirDeclDiagnosticCode::InvalidMetadata),
+         "a bridge requires an explicit export name");
+  function.exportedSymbol = "runApp";
+  const auto result = lower();
+  const auto id = lowered(result, "d_function").hirFunction;
+  expect(result.accepted() && id &&
+             result.module.functions[id->value].exportedSymbol == "runApp",
+         "public bridge exports must retain their external name");
+  function.visibility = HirVisibility::Private;
+  expect(hasDiagnostic(lower(), HirDeclDiagnosticCode::InvalidMetadata),
+         "a file-private function cannot publish a bridge");
 }
 
 void testStructuredDiagnosticsAndPlaceholders() {
@@ -369,13 +393,13 @@ void testStructuredDiagnosticsAndPlaceholders() {
   declarations.nodes = {
       declaration("module", DeclarationKind::Module, "pkg"),
       declaration("unknown", DeclarationKind::Unknown, "future"),
-      declaration("import", DeclarationKind::Import, "missing"),
+      declaration("use", DeclarationKind::Import, "missing"),
       declaration("extern", DeclarationKind::Extern, "host", TypeId{"unit"}),
       declaration("packed", DeclarationKind::Struct, "Packed"),
   };
   declarations.edges = {
       declarationEdge("module", "unknown", "item", 0),
-      declarationEdge("module", "import", "item", 1),
+      declarationEdge("module", "use", "item", 1),
       declarationEdge("module", "extern", "item", 2),
       declarationEdge("module", "packed", "item", 3),
       declarationEdge("packed", "extern", "field", 0),
@@ -443,6 +467,7 @@ void testDuplicateSymbolsAndVerifier() {
 int main() {
   try {
     testCompleteLowering();
+    testExplicitBridgeExport();
     testStructuredDiagnosticsAndPlaceholders();
     testDuplicateSymbolsAndVerifier();
     std::cout << "hir declaration lowering tests passed\n";

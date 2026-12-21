@@ -108,7 +108,6 @@ struct HirExpressionLoweringResult {
 
 // StatementGraph is intentionally part of the boundary: callers can lower a
 // graph root directly or select one of a statement's typed expression edges.
-// No callback receives ExpressionNode::fact.
 [[nodiscard]] HirExpressionLoweringResult lowerHirExpression(
     const ExpressionGraph &expressions, const StatementGraph &statements,
     const ExpressionId &root, LoweringContext &context,

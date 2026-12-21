@@ -79,7 +79,7 @@ std::string typeBaseSpelling(RuntimeCType type) {
     return "zeno_stage0_thread_entry";
   case Type::CollectionAllocator:
     return "zeno_stage0_collection_allocator";
-  case Type::Vector:
+  case Type::Vec:
     return "zeno_stage0_vector";
   case Type::StringBuffer:
     return "zeno_stage0_string_buffer";
@@ -135,8 +135,8 @@ std::string ownerSpelling(Owner owner) {
     return "oom";
   case Owner::Allocator:
     return "Allocator";
-  case Owner::Vector:
-    return "Vector";
+  case Owner::Vec:
+    return "Vec";
   case Owner::String:
     return "String";
   case Owner::Map:
@@ -150,7 +150,7 @@ std::string ownerSpelling(Owner owner) {
   case Owner::Mutex:
     return "Mutex";
   case Owner::AtomicU64:
-    return "AtomicU64";
+    return "Atomic";
   case Owner::Task:
     return "Task";
   }
@@ -389,22 +389,22 @@ std::vector<RuntimeSymbolContract> defaultRuntimeSymbolContracts() {
                  {p(object)}, pure, collections));
   };
 
-  add(contract(Owner::Vector, Op::Init, "zeno_stage0_vector_init",
+  add(contract(Owner::Vec, Op::Init, "zeno_stage0_vector_init",
                v(Type::I32),
-               {p(Type::Vector), v(Type::USize), v(Type::USize),
+               {p(Type::Vec), v(Type::USize), v(Type::USize),
                 cp(Type::CollectionAllocator)},
                pure, collections));
-  add(contract(Owner::Vector, Op::InitDefault,
+  add(contract(Owner::Vec, Op::InitDefault,
                "zeno_stage0_vector_init_default", v(Type::I32),
-               {p(Type::Vector), v(Type::USize), v(Type::USize)}, pure,
+               {p(Type::Vec), v(Type::USize), v(Type::USize)}, pure,
                collections));
-  addSequence(Owner::Vector, "zeno_stage0_vector", Type::Vector);
-  add(contract(Owner::Vector, Op::Push, "zeno_stage0_vector_push",
-               v(Type::I32), {p(Type::Vector), cp(Type::OpaqueVoid)}, allocating,
+  addSequence(Owner::Vec, "zeno_stage0_vector", Type::Vec);
+  add(contract(Owner::Vec, Op::Push, "zeno_stage0_vector_push",
+               v(Type::I32), {p(Type::Vec), cp(Type::OpaqueVoid)}, allocating,
                collections));
-  add(contract(Owner::Vector, Op::CloneBytes,
+  add(contract(Owner::Vec, Op::CloneBytes,
                "zeno_stage0_vector_clone_bytes", v(Type::I32),
-               {cp(Type::Vector), p(Type::Vector),
+               {cp(Type::Vec), p(Type::Vec),
                 cp(Type::CollectionAllocator)},
                allocating, collections));
 

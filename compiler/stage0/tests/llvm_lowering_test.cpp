@@ -30,7 +30,7 @@ void expect(bool condition, std::string_view message) {
     throw TestFailure(std::string(message));
 }
 
-SourceSpan span() { return {"llvm_lowering_test.zn", {0, 1, 1}, {8, 1, 9}}; }
+SourceSpan span() { return {"LlvmLoweringTest.zn", {0, 1, 1}, {8, 1, 9}}; }
 
 HirLiteral i32(std::int64_t value) {
   return {span(), HirTypeId{0}, HirConstValue{value}};
@@ -464,6 +464,25 @@ void writeFile(const fs::path &path, std::string_view contents) {
     throw TestFailure("failed to write " + path.string());
 }
 
+void testExplicitExportNames() {
+  auto module = makeExecutableModule();
+  auto &function = module.hir.functions.front();
+  function.abi = HirAbi::C;
+  function.exportedSymbol = "doubleValue";
+  const auto direct = lowerSemanticMirToLlvmIr(module);
+  expect(direct.accepted() &&
+             direct.ir.find("define i32 @doubleValue(") != std::string::npos &&
+             direct.ir.find("call i32 @doubleValue(") != std::string::npos,
+         "direct exports and their calls must use the same external symbol");
+
+  function.abi = HirAbi::BridgeC;
+  const auto bridged = lowerSemanticMirToLlvmIr(module);
+  expect(bridged.accepted() &&
+             bridged.ir.find("define i32 @twice(") != std::string::npos &&
+             bridged.ir.find("@doubleValue(") == std::string::npos,
+         "only the generated wrapper publishes a bridge export");
+}
+
 void testVerifiedLoweringAndMachineCode() {
   const SemanticIrModule module = makeExecutableModule();
   const auto verification = verifySemanticIr(module);
@@ -634,6 +653,7 @@ void testRejectedAndUnsupportedInputsProduceNoIr() {
 
 int main() {
   try {
+    testExplicitExportNames();
     testVerifiedLoweringAndMachineCode();
     testEnumTagPayloadObjectLinkAndRun();
     testRejectedAndUnsupportedInputsProduceNoIr();

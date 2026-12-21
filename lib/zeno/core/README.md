@@ -1,7 +1,3 @@
-# Zeno core builtin package
+# core
 
-Stage0 treats this directory as the reserved `core` declaration package.
-The `.zn` files record the first builtin signatures, layout facts, runtime
-requirements, and intrinsic boundaries used by compiler metadata and cache
-fingerprints. Full library implementations can replace declaration-only items
-incrementally.
+[核心声明](src) 包含值与视图、结果类型、分配器接口、布局查询和外部类型。无堆及宿主依赖。签名和预导入规则见 [标准库](../../../docs/STDLIB.md)。

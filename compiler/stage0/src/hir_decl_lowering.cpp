@@ -364,7 +364,7 @@ private:
                                 DeclarationKind child,
                                 std::string_view role) const {
     if (parent == DeclarationKind::Module)
-      return role == "item" || role == "member" || role == "import";
+      return role == "item" || role == "member" || role == "use";
     if (child == DeclarationKind::EnumVariant)
       return parent == DeclarationKind::Enum && role == "variant";
     if (isVariantFieldKind(child))
@@ -600,16 +600,24 @@ private:
         !isFunctionKind(node.kind))
       diagnoseDeclaration(HirDeclDiagnosticCode::InvalidMetadata, node,
                           "function metadata is attached to a non-function declaration");
+    if (semantics.abi == HirAbi::BridgeC && !semantics.exportedSymbol)
+      diagnoseDeclaration(HirDeclDiagnosticCode::InvalidMetadata, node,
+                          "@Abi(BridgeC) requires @Export");
+    if (semantics.exportedSymbol &&
+        (node.kind != DeclarationKind::Function || semantics.isExtern ||
+         semantics.isAsync || semantics.visibility != HirVisibility::Public ||
+         semantics.exportedSymbol->empty() || semantics.abi == HirAbi::Zeno))
+      diagnoseDeclaration(HirDeclDiagnosticCode::InvalidMetadata, node,
+                          "@Export requires a public function with an external ABI");
     if (node.kind == DeclarationKind::Extern && !semantics.isExtern)
       diagnoseDeclaration(HirDeclDiagnosticCode::InvalidMetadata, node,
                           "extern declaration is missing extern metadata");
     if (node.kind == DeclarationKind::Import && !semantics.importPath)
       diagnoseDeclaration(HirDeclDiagnosticCode::InvalidMetadata, node,
-                          "import declaration has no import path");
-    if (node.kind != DeclarationKind::Import &&
-        (semantics.importPath || semantics.importAlias))
+                          "use declaration has no path");
+    if (node.kind != DeclarationKind::Import && semantics.importPath)
       diagnoseDeclaration(HirDeclDiagnosticCode::InvalidMetadata, node,
-                          "import metadata is attached to a non-import declaration");
+                          "use path is attached to another declaration kind");
     std::unordered_set<std::string> attributes;
     for (const auto &attribute : semantics.attributes) {
       if (attribute.empty() || !attributes.insert(attribute).second)
@@ -642,15 +650,7 @@ private:
         path = declarationPaths_[found->second];
       }
     }
-    std::string segment = localName(node.name);
-    if (node.kind == DeclarationKind::Import) {
-      const auto metadata = package_.declarations.find(node.id.value);
-      if (metadata != package_.declarations.end() &&
-          metadata->second.importAlias &&
-          !metadata->second.importAlias->empty())
-        segment = *metadata->second.importAlias;
-    }
-    path.segments.push_back(std::move(segment));
+    path.segments.push_back(localName(node.name));
     visiting[nodeIndex] = false;
     return path;
   }
@@ -723,7 +723,7 @@ private:
           static_cast<std::uint32_t>(result_.module.declarations.size())};
       result_.module.declarations.push_back(
           {id, result_.declarations[index].span, hirName(index),
-           HirImportDeclaration{SymbolPath{{"<pending>"}}, std::nullopt}});
+           HirImportDeclaration{SymbolPath{{"<pending>"}}}});
       result_.declarationIds.emplace(node.id.value, id);
       result_.declarations[index].hirDeclaration = id;
       auto &symbols = HirDeclLoweringAccess::symbols(result_.symbols);
@@ -1315,6 +1315,10 @@ private:
     function.parameters = parameters(index);
     function.returnType = returnType.value_or(HirTypeId{});
     function.abi = result_.declarations[index].semantics.abi;
+    function.exportedSymbol = result_.declarations[index].semantics.exportedSymbol;
+    const auto &attributes = result_.declarations[index].semantics.attributes;
+    function.isConst =
+        std::find(attributes.begin(), attributes.end(), "Const") != attributes.end();
     function.isAsync = result_.declarations[index].semantics.isAsync;
     function.isExtern = node.kind == DeclarationKind::Extern ||
                         result_.declarations[index].semantics.isExtern;
@@ -1377,7 +1381,7 @@ private:
       case DeclarationKind::Import: {
         const auto &semantics = result_.declarations[index].semantics;
         target.payload = HirImportDeclaration{
-            semantics.importPath.value_or(SymbolPath{}), semantics.importAlias};
+            semantics.importPath.value_or(SymbolPath{})};
         break;
       }
       case DeclarationKind::Const:

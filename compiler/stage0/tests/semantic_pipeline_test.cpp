@@ -23,12 +23,12 @@ void expect(bool condition, std::string_view message) {
 }
 
 AstOrigin origin(std::string owner = "main", int line = 1) {
-  return {"semantic_pipeline_test.zn", "pipeline", std::move(owner), line, 1};
+  return {"SemanticPipelineTest.zn", "pipeline", std::move(owner), line, 1};
 }
 
 SourceSpan span(std::uint32_t begin = 0, std::uint32_t end = 4) {
   return {
-      "semantic_pipeline_test.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
+      "SemanticPipelineTest.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
 }
 
 struct Fixture {
@@ -73,12 +73,11 @@ Fixture fixture() {
   };
 
   value.expressions.nodes = {
-      {origin("main", 1), ExpressionId{"e_callee"}, ExpressionKind::Name, {}},
+      {origin("main", 1), ExpressionId{"e_callee"}, ExpressionKind::Name},
       {origin("main", 2),
        ExpressionId{"e_arg"},
-       ExpressionKind::LiteralInt,
-       {}},
-      {origin("main", 3), ExpressionId{"e_call"}, ExpressionKind::Call, {}},
+       ExpressionKind::LiteralInt},
+      {origin("main", 3), ExpressionId{"e_call"}, ExpressionKind::Call},
   };
   value.expressions.edges = {
       {origin("main", 3), ExpressionId{"e_call"}, ExpressionId{"e_callee"},
@@ -116,7 +115,7 @@ Fixture fixture() {
   value.package.packageName = "pipeline";
   value.package.modulePath = SymbolPath{{"pipeline"}};
   value.package.moduleSpan = span(0, 128);
-  value.package.sources.emplace("semantic_pipeline_test.zn",
+  value.package.sources.emplace("SemanticPipelineTest.zn",
                                 std::string(512, 'x'));
   value.package.patternTypes.emplace("p_any", TypeId{"t_i32"});
   value.package.declarations["d_callee"].isExtern = true;
@@ -175,7 +174,7 @@ SemanticPipelineOptions optionsWithControl() {
     const auto body = request.context.addBody(
         {HirBodyId{},
          span(),
-         {{span(), HirExpressionStatement{callExpression, true}}},
+         {{span(), HirExpressionStatement{callExpression}}},
          std::nullopt});
     request.hir.functions.at(mainFunction.value).body = body;
 

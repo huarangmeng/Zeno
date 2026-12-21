@@ -1,7 +1,3 @@
-# Zeno std builtin package
+# std
 
-Stage0 treats this directory as the reserved hosted `std` declaration package.
-It records thread, task, sync, and atomic signatures plus their independent
-runtime requirements. Its Zeno source surface is declaration-only; stage0
-native builds provide concrete thread/runtime objects while task and sync
-implementations remain incomplete.
+[宿主库声明](src) 提供 IO、线程、同步和显式任务运行时。具体操作能否使用取决于 [目标配置](../../../docs/MANIFEST.md) 和 [并发约束](../../../docs/CONCURRENCY.md)。

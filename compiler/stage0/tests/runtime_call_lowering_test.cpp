@@ -33,7 +33,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 SourceSpan span() {
-  return {"runtime_call_lowering_test.zn", {0, 1, 1}, {8, 1, 9}};
+  return {"RuntimeCallLoweringTest.zn", {0, 1, 1}, {8, 1, 9}};
 }
 
 RuntimeSemanticId id(RuntimeSemanticOwner owner,
@@ -153,7 +153,7 @@ void testRepresentativeOwnersProduceVerifiedDirectCalls() {
       id(RuntimeSemanticOwner::Panic, RuntimeSemanticOperation::Trap),
       id(RuntimeSemanticOwner::Oom, RuntimeSemanticOperation::Trap),
       id(RuntimeSemanticOwner::Allocator, RuntimeSemanticOperation::Deallocate),
-      id(RuntimeSemanticOwner::Vector, RuntimeSemanticOperation::Drop),
+      id(RuntimeSemanticOwner::Vec, RuntimeSemanticOperation::Drop),
       id(RuntimeSemanticOwner::String, RuntimeSemanticOperation::Drop),
       id(RuntimeSemanticOwner::Map, RuntimeSemanticOperation::Drop),
       id(RuntimeSemanticOwner::Set, RuntimeSemanticOperation::Drop),
@@ -195,13 +195,13 @@ void testEffectsAndRuntimeNeedsPropagate() {
   const auto registry = createDefaultRuntimeSymbolRegistry();
   const auto &reserve = contract(
       registry,
-      id(RuntimeSemanticOwner::Vector, RuntimeSemanticOperation::TryReserve));
+      id(RuntimeSemanticOwner::Vec, RuntimeSemanticOperation::TryReserve));
   auto input = fixture(reserve);
   RuntimeCallLoweringOptions options;
   options.lowerDefaultAllocatorFailure = false;
   const auto result = lowerRuntimeCalls(input.module, {input.site}, registry,
                                         options);
-  expect(result.accepted(), "Vector.tryReserve must lower");
+  expect(result.accepted(), "Vec.tryReserve must lower");
   const auto &effects = result.module->mir.functions.front().facts.effects;
   expect(effects.contains(Effect::ForeignCall) &&
              effects.contains(Effect::Allocates) &&

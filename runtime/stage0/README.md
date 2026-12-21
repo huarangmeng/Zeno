@@ -10,7 +10,7 @@ allocation.
 Include `zeno_stage0_runtime.h`. The ABI version is
 `ZENO_STAGE0_RUNTIME_ABI_VERSION == 1`.
 
-The stable exported symbol names are:
+The following entry points form the allocation, failure and thread boundary.
 
 | Runtime need | Stable symbol |
 | --- | --- |
@@ -25,7 +25,7 @@ The stable exported symbol names are:
 | hosted thread join | `zeno_stage0_thread_join` |
 | hosted thread detach | `zeno_stage0_thread_detach` |
 
-`collections.h` adds ABI v1 entry points for byte-level owning Vector and
+`collections.h` adds ABI v1 entry points for byte-level owning Vec and
 String storage, open-addressed Map/Set storage, and Box storage. These shims
 use one allocation per collection buffer/table, accept explicit allocator
 callbacks, and return `ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY` from recoverable
@@ -78,7 +78,7 @@ it in the callback, and arrange result transfer separately before join.
 
 ## Standalone smoke test
 
-Run:
+Run the standalone checks from the repository root.
 
 ```sh
 sh runtime/stage0/tests/run_smoke.sh
@@ -98,10 +98,10 @@ archive contains the collection storage implementation. The freestanding
 target contains only the trap backend and is compiled with freestanding,
 no-exception, and no-RTTI flags.
 
-Driver integration must select runtime objects by recorded runtime need:
+Driver integration selects runtime objects by recorded runtime need.
 
-- always select exactly one reachable panic entry and one OOM entry for the
-  profile; freestanding can link only `failure_trap.cpp`;
+- select only the reachable panic and OOM entries for the profile.
+  Freestanding can link only `failure_trap.cpp`;
 - add `allocator.cpp` only for `runtimeNeeds=allocator` on hosted profiles;
 - add `thread.cpp` only for `runtimeNeeds=thread`, then link
   `Threads::Threads` (or the platform equivalent of `-pthread`);

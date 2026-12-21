@@ -726,7 +726,7 @@ SemanticIrVerification verifySemanticIr(const SemanticIrModule &module) {
               if (value.path.segments.empty())
                 result.issues.push_back({SemanticIrIssueCode::InvalidPayload,
                                          declaration.span,
-                                         "import path is empty"});
+                                         "use path is empty"});
             }},
         declaration.payload);
   }
@@ -1530,8 +1530,8 @@ void appendDeclarationPayload(std::ostringstream &out,
             out << ") target="; appendId(out, value.target); out << ')';
           },
           [&](const HirImportDeclaration &value) {
-            out << "(import "; appendPath(out, value.path); out << " alias=";
-            if (value.alias) appendEscaped(out, *value.alias); else out << "none";
+            out << "(use ";
+            appendPath(out, value.path);
             out << ')';
           }},
       payload);
@@ -1679,7 +1679,7 @@ std::string serializeSemanticIr(const SemanticIrModule &module) {
               },
               [&](const HirExpressionStatement &value) {
                 out << "(expression-statement "; appendId(out, value.expression);
-                out << " semicolon=" << value.hasSemicolon << ')';
+                out << ')';
               }},
           statement.payload);
       out << ')';
@@ -1702,7 +1702,12 @@ std::string serializeSemanticIr(const SemanticIrModule &module) {
     out << ") return="; appendId(out, function->returnType); out << " body=";
     if (function->body) appendId(out, *function->body); else out << "none";
     out << " abi=" << static_cast<unsigned>(function->abi) << " async=" << function->isAsync
-        << " extern=" << function->isExtern << ')';
+        << " extern=" << function->isExtern << " const=" << function->isConst;
+    if (function->exportedSymbol) {
+      out << " export=";
+      appendEscaped(out, *function->exportedSymbol);
+    }
+    out << ')';
   }
   out << ")\n  (declarations";
   for (const auto *declaration : sortedById(module.hir.declarations, [](const auto &node) { return node.id; })) {

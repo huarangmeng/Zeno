@@ -945,9 +945,7 @@ public:
       return result_;
 
     std::ostringstream source;
-    source << "module " << options_.moduleName << ";\n\n"
-           << "// Generated from Clang AST JSON. C ABI helper types are "
-              "provided by core.ffi.\n";
+    source << "use core.ffi.{CArray, CConstPointer, CPointer}\n\n";
     for (std::size_t i = 0; i < declarations.size(); ++i) {
       if (i != 0)
         source << '\n';
@@ -1024,7 +1022,7 @@ private:
     if (!emittedAggregates.insert("struct:" + name).second)
       return;
     std::ostringstream declaration;
-    declaration << "@layout(C)\npub struct " << name << " {\n";
+    declaration << "@Layout(C)\npub struct " << name << " {\n";
     const auto *fields = children(node);
     if (fields != nullptr) {
       for (const auto &field : *fields) {
@@ -1079,7 +1077,7 @@ private:
       }
     }
     std::ostringstream declaration;
-    declaration << "pub type " << name << " = " << underlying << ";\n";
+    declaration << "pub type " << name << " = " << underlying << "\n";
     std::string next = "0";
     const auto *constants = children(node);
     if (constants != nullptr) {
@@ -1088,7 +1086,7 @@ private:
           continue;
         const auto value = constantValue(constant).value_or(next);
         declaration << "pub const " << constant.text("name") << ": " << name
-                    << " = " << value << ";\n";
+                    << " = " << value << "\n";
         next = incrementDecimal(value);
       }
     }
@@ -1110,7 +1108,7 @@ private:
     if (underlying == "struct " + name || underlying == "enum " + name)
       return;
     output.push_back("pub type " + name + " = " + mapper.map(underlying) +
-                     ";\n");
+                     "\n");
   }
 
   void emitFunction(const Json &node, const CBindgenSourceLocation &location,
@@ -1141,7 +1139,7 @@ private:
     }
     const auto functionType = mapper.function(typeText(node, aliases_));
     std::ostringstream declaration;
-    declaration << "trust extern \"C\" fn " << name << '(';
+    declaration << "pub trust extern \"C\" fun " << name << '(';
     std::size_t parameterIndex = 0;
     const auto *items = children(node);
     if (items != nullptr) {
@@ -1172,7 +1170,7 @@ private:
     declaration << ')';
     if (functionType.returnType != "Unit")
       declaration << " -> " << functionType.returnType;
-    declaration << ";\n";
+    declaration << "\n";
     output.push_back(declaration.str());
   }
 

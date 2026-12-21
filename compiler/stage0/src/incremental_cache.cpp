@@ -26,8 +26,8 @@ using Bytes = std::vector<std::uint8_t>;
 
 constexpr std::array<std::uint8_t, 8> kMagic{'Z', 'E', 'N', 'O', 'I', 'C',
                                              '0', '1'};
-constexpr std::uint32_t kKeyFormatVersion = 1;
-constexpr std::uint32_t kEntryFormatVersion = 2;
+constexpr std::uint32_t kKeyFormatVersion = 2;
+constexpr std::uint32_t kEntryFormatVersion = 3;
 constexpr std::uint64_t kMaximumObjectSize = 1024ULL * 1024ULL * 1024ULL;
 
 class Sha256 {
@@ -203,13 +203,16 @@ sortedDependencies(const IncrementalCacheKey &key) {
 }
 
 bool validateKey(const IncrementalCacheKey &key, std::string &message) {
-  const std::array<std::pair<std::string_view, const std::string *>, 6> fields{{
+  const std::array<std::pair<std::string_view, const std::string *>, 9> fields{{
       {"source fingerprint", &key.sourceFingerprint},
       {"manifest fingerprint", &key.manifestFingerprint},
       {"target triple", &key.targetTriple},
       {"profile", &key.profile},
       {"compiler identity", &key.compilerIdentity},
       {"ABI fingerprint", &key.abiFingerprint},
+      {"trust fingerprint", &key.trustFingerprint},
+      {"lock fingerprint", &key.lockFingerprint},
+      {"build mode", &key.buildMode},
   }};
   for (const auto &[name, value] : fields) {
     if (value->empty()) {
@@ -249,6 +252,12 @@ Bytes canonicalKey(const IncrementalCacheKey &key) {
   appendString(output, key.compilerIdentity);
   appendString(output, "abi");
   appendString(output, key.abiFingerprint);
+  appendString(output, "trust");
+  appendString(output, key.trustFingerprint);
+  appendString(output, "lock");
+  appendString(output, key.lockFingerprint);
+  appendString(output, "mode");
+  appendString(output, key.buildMode);
   const auto dependencies = sortedDependencies(key);
   appendU64(output, dependencies.size());
   for (const auto &dependency : dependencies) {
@@ -274,8 +283,7 @@ Bytes encodeObject(const Bytes &key, const IncrementalCacheEntry &entry) {
   Bytes output(kMagic.begin(), kMagic.end());
   appendU32(output, kEntryFormatVersion);
   appendBytes(output, key);
-  appendString(output, entry.semanticMir);
-  appendString(output, entry.llvmIr);
+  appendString(output, entry.interfaceSummary);
   appendBytes(output, entry.artifact);
   appendU64(output, entry.diagnostics.size());
   for (const auto &diagnostic : entry.diagnostics) {
@@ -394,12 +402,8 @@ DecodeStatus decodeObject(std::span<const std::uint8_t> object,
     message = "cache object key does not match its address";
     return DecodeStatus::Corrupt;
   }
-  if (!decoder.string(entry.semanticMir)) {
-    message = "cache semantic MIR is truncated";
-    return DecodeStatus::Corrupt;
-  }
-  if (!decoder.string(entry.llvmIr)) {
-    message = "cache LLVM IR is truncated";
+  if (!decoder.string(entry.interfaceSummary)) {
+    message = "cache interface summary is truncated";
     return DecodeStatus::Corrupt;
   }
   if (!decoder.bytes(entry.artifact)) {

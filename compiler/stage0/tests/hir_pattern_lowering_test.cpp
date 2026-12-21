@@ -27,11 +27,11 @@ void expect(bool condition, std::string_view message) {
 }
 
 AstOrigin origin(std::string owner = "patterns") {
-  return {"hir_pattern_lowering_test.zn", "test", std::move(owner), 1, 1};
+  return {"HirPatternLoweringTest.zn", "test", std::move(owner), 1, 1};
 }
 
 SourceSpan span(std::uint32_t offset = 0) {
-  return {"hir_pattern_lowering_test.zn",
+  return {"HirPatternLoweringTest.zn",
           {offset, 1, offset + 1},
           {offset + 1, 1, offset + 2}};
 }
@@ -395,7 +395,7 @@ void testStatementPatternScopes() {
       body("loop", "body"),     body("match", "match"), body("arm-body", "arm"),
   };
   statements.nodes = {
-      statement("local-stmt", StatementKind::Val, 0, PatternId{"local"}),
+      statement("local-stmt", StatementKind::Let, 0, PatternId{"local"}),
       statement("if-stmt", StatementKind::IfPattern, 1, PatternId{"if"}),
       statement("while-stmt", StatementKind::WhilePattern, 2,
                 PatternId{"while"}),
@@ -460,7 +460,7 @@ void testStatementPatternScopes() {
   StatementGraph refutableStatements;
   refutableStatements.bodyNodes = {body("root", "function")};
   refutableStatements.nodes = {
-      statement("bad-local", StatementKind::Val, 0, PatternId{"literal"})};
+      statement("bad-local", StatementKind::Let, 0, PatternId{"literal"})};
   refutableStatements.edges = {contains("root", "bad-local")};
   HirModule refutableModule;
   addSemanticHeaders(refutableModule);

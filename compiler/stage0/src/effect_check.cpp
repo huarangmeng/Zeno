@@ -108,7 +108,7 @@ EffectDiagnostic violation(const Node &node, EffectKind effect,
   diagnostic.function = node.function.name;
   diagnostic.location = node.function.location;
   diagnostic.callPath = std::move(path);
-  diagnostic.message = std::string(panic ? "@noPanic" : "@noAlloc") +
+  diagnostic.message = std::string(panic ? "@NoPanic" : "@NoAlloc") +
                        " function reaches " +
                        (panic ? "a may-panic operation: "
                               : "a may-allocate operation: ") +

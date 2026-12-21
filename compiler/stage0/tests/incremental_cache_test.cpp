@@ -54,24 +54,24 @@ IncrementalCacheKey key() {
       "sha256:manifest-v1",
       "aarch64-unknown-zeno",
       "hosted",
-      "zeno-stage0 0.1.0+test",
+      "zeno-stage0 0.2.0+test",
       "sha256:abi-v1",
+      "sha256:trust-v1",
+      "sha256:lock-v1",
+      "dev",
       {{"alloc", "sha256:alloc-v1"}, {"std", "sha256:std-v1"}},
   };
 }
 
 IncrementalCacheEntry entry() {
   IncrementalCacheEntry value;
-  value.semanticMir =
-      "semantic-ir verified\nmodule app\nfn main() -> I32 { return %0; }\n";
-  value.llvmIr =
-      "; ModuleID = 'app'\ndefine i32 @main() { ret i32 0 }\n";
+  value.interfaceSummary = "app.main() -> I32";
   const std::string artifact("\0ZENO\xffOBJECT", 12);
   value.artifact.assign(artifact.begin(), artifact.end());
   value.diagnostics = {
-      {"app", "src/z.zn", 40, 2, "E0200", "error", "type-check",
+      {"app", "src/Z.zn", 40, 2, "E0201", "error", "type-check",
        "later diagnostic", {"second note"}},
-      {"app", "src/a.zn", 4, 1, "E0100", "error", "resolve",
+      {"app", "src/A.zn", 4, 1, "E0102", "error", "resolve",
        "first diagnostic", {"first note", "another note"}},
   };
   return value;
@@ -97,13 +97,11 @@ void testPersistentReopenAndDiagnosticReplay() {
          "reopened lookup should use the same content address");
   expect(hit.entry->artifact == cacheEntry.artifact,
          "binary artifact should survive reopening exactly");
-  expect(hit.entry->semanticMir == cacheEntry.semanticMir,
-         "semantic MIR should survive reopening byte-for-byte");
-  expect(hit.entry->llvmIr == cacheEntry.llvmIr,
-         "LLVM IR should survive reopening byte-for-byte");
+  expect(hit.entry->interfaceSummary == cacheEntry.interfaceSummary,
+         "the compact interface summary should survive reopening");
   expect(hit.entry->diagnostics.size() == 2 &&
-             hit.entry->diagnostics[0].file == "src/a.zn" &&
-             hit.entry->diagnostics[1].file == "src/z.zn",
+             hit.entry->diagnostics[0].file == "src/A.zn" &&
+             hit.entry->diagnostics[1].file == "src/Z.zn",
          "diagnostics should replay in canonical source order");
   expect(hit.entry->diagnostics[0].notes == cacheEntry.diagnostics[1].notes,
          "structured diagnostic notes should replay exactly");
@@ -161,6 +159,12 @@ void testEverySingleInputInvalidates() {
   expect(cache.store(original, entry()).accepted(),
          "baseline object should be stored");
 
+  auto incomplete = original;
+  incomplete.trustFingerprint.clear();
+  expect(cache.lookup(incomplete).status == IncrementalCacheLookupStatus::InvalidKey &&
+             cache.store(incomplete, entry()).status == IncrementalCacheStoreStatus::InvalidKey,
+         "a missing trust policy must prevent cache reads and writes");
+
   std::vector<IncrementalCacheKey> changed;
   changed.push_back(original);
   changed.back().sourceFingerprint = "sha256:source-v2";
@@ -171,9 +175,15 @@ void testEverySingleInputInvalidates() {
   changed.push_back(original);
   changed.back().profile = "freestanding";
   changed.push_back(original);
-  changed.back().compilerIdentity = "zeno-stage0 0.2.0+test";
+  changed.back().compilerIdentity = "zeno-stage0 0.2.0+other";
   changed.push_back(original);
   changed.back().abiFingerprint = "sha256:abi-v2";
+  changed.push_back(original);
+  changed.back().trustFingerprint = "sha256:trust-v2";
+  changed.push_back(original);
+  changed.back().lockFingerprint = "sha256:lock-v2";
+  changed.push_back(original);
+  changed.back().buildMode = "release";
   changed.push_back(original);
   changed.back().dependencies[0].fingerprint = "sha256:alloc-v2";
 

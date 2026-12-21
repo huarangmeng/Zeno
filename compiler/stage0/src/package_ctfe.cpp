@@ -196,7 +196,7 @@ private:
       if (policy->second.contains(PackageCtfeRuntimeCapability::Task))
         return PackageCtfeDiagnosticCode::ForbiddenTask;
     }
-    if (hir.isExtern || hir.abi == HirAbi::C)
+    if (hir.isExtern || hir.abi != HirAbi::Zeno)
       return PackageCtfeDiagnosticCode::ForbiddenFfi;
     if (hir.isAsync)
       return PackageCtfeDiagnosticCode::ForbiddenTask;
@@ -285,6 +285,12 @@ private:
                  "package CTFE cannot execute " +
                      std::string(forbiddenName(*forbidden)) +
                      " in function '" + hir->name + "'",
+                 std::move(current.path));
+        return false;
+      }
+      if (!hir->isConst) {
+        diagnose(PackageCtfeDiagnosticCode::MissingConstAnnotation, request.id,
+                 hir->span, "CTFE requires @Const on '" + hir->name + "'",
                  std::move(current.path));
         return false;
       }

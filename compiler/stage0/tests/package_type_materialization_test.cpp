@@ -23,7 +23,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 AstOrigin origin(std::string owner = "main", int line = 1) {
-  return {"package_type_materialization_test.zn", "types", std::move(owner),
+  return {"PackageTypeMaterializationTest.zn", "types", std::move(owner),
           line, 1};
 }
 
@@ -53,7 +53,6 @@ ExpressionNode expression(std::string id, ExpressionKind kind,
   node.origin = origin(std::move(owner));
   node.id = ExpressionId{std::move(id)};
   node.kind = kind;
-  node.fact = "invalid legacy fact must never be read";
   return node;
 }
 
@@ -66,7 +65,7 @@ ExpressionEdge expressionEdge(std::string parent, std::string child,
   edge.origin = origin(std::move(owner));
   edge.parent = ExpressionId{std::move(parent)};
   edge.child = ExpressionId{std::move(child)};
-  edge.role = "wrong legacy role";
+  edge.role = "wrong untyped role";
   edge.childRole = {role, index,
                     name ? std::optional<AstName>{AstName{*name}}
                          : std::nullopt};
@@ -91,7 +90,7 @@ PatternEdge patternEdge(std::string parent, std::string child,
   edge.origin = origin();
   edge.parent = PatternId{std::move(parent)};
   edge.child = PatternId{std::move(child)};
-  edge.role = "wrong legacy role";
+  edge.role = "wrong untyped role";
   edge.index = index.value_or(0);
   edge.childRole = {role, index,
                     name ? std::optional<AstName>{AstName{*name}}
@@ -341,7 +340,7 @@ void testProductionMaterialization() {
   StatementNode resultBinding;
   resultBinding.origin = origin();
   resultBinding.id = StatementId{"s_result"};
-  resultBinding.kind = StatementKind::Val;
+  resultBinding.kind = StatementKind::Let;
   resultBinding.expression = ExpressionId{"call"};
   resultBinding.patternId = PatternId{"p_result"};
   StatementNode arrayBinding;
@@ -382,10 +381,10 @@ void testProductionMaterialization() {
 
   expect(typeName(result, findStatement(result, "s_result").origin,
                   findStatement(result, "s_result").typeId) == "I64",
-         "unannotated val must infer the direct call result");
+         "unannotated let must infer the direct call result");
   expect(typeName(result, findPattern(result, "p_result").origin,
                   findPattern(result, "p_result").type) == "I64",
-         "val binding pattern must receive the inferred type");
+         "let binding pattern must receive the inferred type");
   expect(typeName(result, findExpression(result, "point").origin,
                   findExpression(result, "point").type) == "Point",
          "struct literal must resolve its nominal type");
@@ -447,16 +446,6 @@ void testScopedIdsAndFactIndependence() {
           first.canonicalizations.front().source.id.value == "never_b" &&
           first.canonicalizations.front().canonical.id.value == "never_a",
       "equivalent primitive TypeIds canonicalize within, not across, scopes");
-
-  expressions.nodes[0].fact = "bool-literal: compatibility trap";
-  expressions.nodes[1].fact = "int-literal: compatibility trap";
-  const auto second = materializePackageTypes({}, types, {}, expressions, {});
-  expect(second.accepted() &&
-             typeName(second, findExpression(second, "same", "left").origin,
-                      findExpression(second, "same", "left").type) == "I32" &&
-             typeName(second, findExpression(second, "same", "right").origin,
-                      findExpression(second, "same", "right").type) == "Bool",
-         "legacy facts must not affect structured type materialization");
 }
 
 void testStableFailClosed() {
@@ -472,7 +461,7 @@ void testStableFailClosed() {
   StatementNode statement;
   statement.origin = origin();
   statement.id = StatementId{"s_missing"};
-  statement.kind = StatementKind::Val;
+  statement.kind = StatementKind::Let;
   statement.expression = ExpressionId{"unknown"};
   statement.patternId = PatternId{"p_missing"};
   statements.nodes.push_back(statement);

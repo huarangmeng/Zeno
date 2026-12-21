@@ -470,10 +470,10 @@ struct HirContinueExpression {
   auto operator<=>(const HirContinueExpression &) const = default;
 };
 
-// `try` evaluates `source` exactly once, then evaluates `isSuccess`. The
+// `?` evaluates `source` exactly once, then evaluates `isSuccess`. The
 // selected branch alone evaluates its projected `value` and binds it to the
 // branch pattern. A projected Owned value must use AccessMode::Move; Copy
-// values may use Read or Move. Branch bodies produce the try expression type.
+// values may use Read or Move. Both branches must agree on the result type.
 struct HirTryBranch {
   HirPatternId pattern;
   HirExpressionId value;
@@ -540,7 +540,6 @@ struct HirLetStatement {
 
 struct HirExpressionStatement {
   HirExpressionId expression;
-  bool hasSemicolon = false;
   auto operator<=>(const HirExpressionStatement &) const = default;
 };
 
@@ -581,7 +580,7 @@ struct HirParameter {
   auto operator<=>(const HirParameter &) const = default;
 };
 
-enum class HirAbi : std::uint8_t { Zeno, C };
+enum class HirAbi : std::uint8_t { Zeno, C, BridgeC };
 
 struct HirFunction {
   HirFunctionId id;
@@ -594,6 +593,8 @@ struct HirFunction {
   HirAbi abi = HirAbi::Zeno;
   bool isAsync = false;
   bool isExtern = false;
+  bool isConst = false;
+  std::optional<std::string> exportedSymbol;
 
   auto operator<=>(const HirFunction &) const = default;
 };
@@ -645,7 +646,6 @@ struct HirTypeAliasDeclaration {
 
 struct HirImportDeclaration {
   SymbolPath path;
-  std::optional<std::string> alias;
   auto operator<=>(const HirImportDeclaration &) const = default;
 };
 

@@ -87,7 +87,7 @@ void writeFile(const fs::path &path, std::string_view contents) {
 CBridgeType scalar(CBridgeScalar type) { return CBridgeType::scalarType(type); }
 
 zeno::stage0::semantic::SourceSpan semanticSpan() {
-  return {"c_bridge_test.zn", {0, 1, 1}, {1, 1, 2}};
+  return {"CBridgeTest.zn", {0, 1, 1}, {1, 1, 2}};
 }
 
 zeno::stage0::semantic::SemanticIrModule semanticBridgeModule() {
@@ -113,11 +113,11 @@ zeno::stage0::semantic::SemanticIrModule semanticBridgeModule() {
                     {HirTypeGenericArgument{HirTypeId{1}}}}},
   };
   module.hir.declarations = {
-      {HirDeclarationId{0}, span, "ArraySlice$mono$u8",
+      {HirDeclarationId{0}, span, "Slice$mono$u8",
        HirStructDeclaration{
            {},
            {{span, "data", HirTypeId{8}, 0}, {span, "len", HirTypeId{0}, 1}}}},
-      {HirDeclarationId{1}, span, "StringSlice", HirStructDeclaration{}},
+      {HirDeclarationId{1}, span, "Text", HirStructDeclaration{}},
       {HirDeclarationId{2}, span, "Option$mono$u8",
        HirEnumDeclaration{
            {},
@@ -163,9 +163,11 @@ zeno::stage0::semantic::SemanticIrModule semanticBridgeModule() {
         parameter(2, HirTypeId{4})},
        HirTypeId{6},
        HirBodyId{0},
-       HirAbi::C,
+       HirAbi::BridgeC,
        false,
-       false},
+       false,
+       false,
+       "process_bytes"},
       {HirFunctionId{1},
        span,
        "zeno::find_byte",
@@ -173,9 +175,11 @@ zeno::stage0::semantic::SemanticIrModule semanticBridgeModule() {
        {parameter(0, HirTypeId{3})},
        HirTypeId{5},
        HirBodyId{1},
-       HirAbi::C,
+       HirAbi::BridgeC,
        false,
-       false},
+       false,
+       false,
+       "find_byte"},
       {HirFunctionId{2},
        span,
        "zeno::scalar_mix",
@@ -183,9 +187,11 @@ zeno::stage0::semantic::SemanticIrModule semanticBridgeModule() {
        {parameter(0, HirTypeId{0})},
        HirTypeId{0},
        HirBodyId{2},
-       HirAbi::C,
+       HirAbi::BridgeC,
        false,
-       false},
+       false,
+       false,
+       "scalar_mix"},
       {HirFunctionId{3},
        span,
        "main",
@@ -278,8 +284,8 @@ void testLoweringShape() {
   signature.exportedSymbol = "process_bytes";
   signature.parameters = {
       {"seed", scalar(CBridgeScalar::I32)},
-      {"bytes", CBridgeType::arraySlice(scalar(CBridgeScalar::U8), true)},
-      {"name", CBridgeType::stringSlice()},
+      {"bytes", CBridgeType::slice(scalar(CBridgeScalar::U8), true)},
+      {"name", CBridgeType::text()},
   };
   signature.result = CBridgeType::result(scalar(CBridgeScalar::I32),
                                          scalar(CBridgeScalar::U8));
@@ -309,7 +315,7 @@ void testLoweringShape() {
   option.implementationSymbol = "zeno_find";
   option.exportedSymbol = "find_byte";
   option.parameters = {
-      {"bytes", CBridgeType::arraySlice(scalar(CBridgeScalar::U8))},
+      {"bytes", CBridgeType::slice(scalar(CBridgeScalar::U8))},
   };
   option.result = CBridgeType::option(scalar(CBridgeScalar::U8));
   const auto optionIr = generateCBridgeThunk(option);
@@ -346,7 +352,7 @@ void testSemanticModuleSelectionAndFailClosedLowering() {
   expectContains(lowered.llvmIr,
                  "define void @process_bytes(i32 %arg0, ptr %arg1.ptr, i64 "
                  "%arg1.len, ptr %arg2.ptr, i64 %arg2.len, ptr %out_result)",
-                 "semantic ArraySlice, StringSlice, and Result should lower");
+                 "semantic Slice, Text, and Result should lower");
   expectContains(lowered.llvmIr,
                  "call { i1, i32, i8 } @\"zeno::process_bytes\"",
                  "merged thunk should call the qualified semantic symbol");
@@ -382,6 +388,19 @@ void testSemanticModuleSelectionAndFailClosedLowering() {
                  CBridgeDiagnosticCode::UnsupportedTarget,
          "module bridge must reject invalid targets even when no thunk is "
          "needed");
+
+  auto renamed = module;
+  renamed.hir.functions[1].exportedSymbol = "zeno_first";
+  const auto explicitName = generateCBridgeThunks(renamed);
+  expect(explicitName.accepted() &&
+             explicitName.llvmIr.find("define void @zeno_first(") != std::string::npos &&
+             explicitName.llvmIr.find("define void @find_byte(") == std::string::npos,
+         "a bridge must use its explicit export name");
+  renamed.hir.functions[1].exportedSymbol.reset();
+  const auto missing = generateCBridgeThunks(renamed);
+  expect(!missing.accepted() && missing.llvmIr.empty() &&
+             missing.diagnostics.front().code == CBridgeDiagnosticCode::InvalidExportedSymbol,
+         "missing export names must fail without guessing from function names");
 
   auto unsupported = module;
   unsupported.hir.functions[0].parameters[0].type = HirTypeId{7};

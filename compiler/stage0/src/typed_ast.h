@@ -224,7 +224,7 @@ enum class StatementKind {
   Unknown,
   Expr,
   Return,
-  Val,
+  Let,
   Var,
   Const,
   Assignment,
@@ -337,7 +337,6 @@ struct ExpressionNode {
   AstOrigin origin;
   ExpressionId id;
   ExpressionKind kind = ExpressionKind::Unknown;
-  std::string fact;
   std::optional<AstLiteral> literal;
   std::optional<ExpressionOperator> operation;
   std::optional<AstName> name;
@@ -720,23 +719,6 @@ struct TypedAstGraphVerification {
 [[nodiscard]] bool accepted(const ControlGraphVerification &verification);
 [[nodiscard]] bool accepted(const SourceGraphVerification &verification);
 [[nodiscard]] bool accepted(const TypedAstGraphVerification &verification);
-[[nodiscard]] ExpressionKind classifyExpressionFact(std::string_view fact);
-[[nodiscard]] std::string_view legacyExpressionKind(ExpressionKind kind);
-[[nodiscard]] std::string legacyExpressionKind(const ExpressionNode &node);
-[[nodiscard]] std::string_view legacyChildKind(const ExpressionChild &child);
-[[nodiscard]] StatementKind classifyStatementKind(std::string_view kind);
-[[nodiscard]] std::string_view legacyStatementKind(StatementKind kind);
-[[nodiscard]] StatementBodyKind
-classifyStatementBodyKind(std::string_view kind);
-[[nodiscard]] std::string_view
-legacyStatementBodyKind(StatementBodyKind kind);
-[[nodiscard]] DeclarationKind classifyDeclarationKind(std::string_view kind);
-[[nodiscard]] std::string_view legacyDeclarationKind(DeclarationKind kind);
-[[nodiscard]] TypeKind classifyTypeKind(std::string_view kind);
-[[nodiscard]] std::string_view legacyTypeKind(TypeKind kind);
-[[nodiscard]] PatternKind classifyPatternKind(std::string_view kind);
-[[nodiscard]] std::string_view legacyPatternKind(PatternKind kind);
-[[nodiscard]] std::string_view legacySourceKind(SourceKind kind);
 [[nodiscard]] std::string_view
 expressionOperatorName(ExpressionOperator operation);
 [[nodiscard]] std::string_view childRoleName(AstChildRoleKind role);

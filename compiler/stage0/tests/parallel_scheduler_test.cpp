@@ -68,19 +68,19 @@ void testDependencyDagRunsConcurrentlyAndDeterministically() {
                      return ParallelTaskResult{};
                    }});
   tasks.push_back(root(utilDone, "util",
-                       {"z-package", "z.zn", 9, "E0009", "warning", "z"}));
+                       {"z-package", "Z.zn", 9, "E0009", "warning", "z"}));
   tasks.push_back({"library", {"core"}, [&] {
                      expect(coreDone.load(),
                             "library must run after core completes");
                      libraryDone.store(true);
                      return ParallelTaskResult{
                          true,
-                         {{"a-package", "b.zn", 8, "E0002", "warning", "b"},
-                          {"a-package", "a.zn", 8, "E0002", "warning", "a"},
-                          {"a-package", "a.zn", 3, "E0003", "warning", "c"}}};
+                         {{"a-package", "B.zn", 8, "E0002", "warning", "b"},
+                          {"a-package", "A.zn", 8, "E0002", "warning", "a"},
+                          {"a-package", "A.zn", 3, "E0003", "warning", "c"}}};
                    }});
   tasks.push_back(root(coreDone, "core",
-                       {"a-package", "a.zn", 3, "E0001", "warning", "d"}));
+                       {"a-package", "A.zn", 3, "E0001", "warning", "d"}));
 
   const auto result = scheduleParallel(tasks, {.workerCount = 2});
   expect(result.succeeded(), "valid DAG should succeed");
@@ -96,8 +96,8 @@ void testDependencyDagRunsConcurrentlyAndDeterministically() {
          "all task diagnostics should be preserved");
   expect(result.diagnostics[0].code == "E0001" &&
              result.diagnostics[1].code == "E0003" &&
-             result.diagnostics[2].file == "a.zn" &&
-             result.diagnostics[3].file == "b.zn" &&
+             result.diagnostics[2].file == "A.zn" &&
+             result.diagnostics[3].file == "B.zn" &&
              result.diagnostics[4].package == "z-package",
          "diagnostics must sort by package/file/offset/code");
 }
@@ -113,8 +113,8 @@ void testFailureStopsDispatchAndReclaimsStartedTasks() {
                        std::this_thread::yield();
                      return ParallelTaskResult{
                          false,
-                         {{"failure", "z.zn", 20, "E2000", "error", "late"},
-                          {"failure", "a.zn", 2, "E1000", "error", "first"}}};
+                         {{"failure", "Z.zn", 20, "E2000", "error", "late"},
+                          {"failure", "A.zn", 2, "E1000", "error", "first"}}};
                    }});
   tasks.push_back({"b-slow", {}, [&] {
                      slowStarted.store(true);
@@ -147,7 +147,7 @@ void testFailureStopsDispatchAndReclaimsStartedTasks() {
              std::vector<std::string>({"c-never", "d-dependent"}),
          "unissued tasks should be reported deterministically");
   expect(result.diagnostics.size() == 2 &&
-             result.diagnostics.front().file == "a.zn",
+             result.diagnostics.front().file == "A.zn",
          "failure diagnostics should use stable source order");
 }
 

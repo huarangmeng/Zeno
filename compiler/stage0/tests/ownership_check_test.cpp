@@ -22,7 +22,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 SourceSpan span(std::uint32_t begin = 0, std::uint32_t end = 1) {
-  return {"ownership_check_test.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
+  return {"OwnershipCheckTest.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
 }
 
 MirPlace place(MirLocalId local, AccessMode access = AccessMode::Read) {

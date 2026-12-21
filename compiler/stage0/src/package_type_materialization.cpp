@@ -710,7 +710,7 @@ private:
   bool materializeStatements() {
     bool changed = false;
     for (auto &statement : result_.statements.nodes) {
-      if (statement.kind != StatementKind::Val &&
+      if (statement.kind != StatementKind::Let &&
           statement.kind != StatementKind::Var &&
           statement.kind != StatementKind::Const &&
           statement.kind != StatementKind::Try)
@@ -1461,7 +1461,7 @@ private:
 
   void diagnoseUnresolved() {
     for (const auto &statement : result_.statements.nodes) {
-      if ((statement.kind == StatementKind::Val ||
+      if ((statement.kind == StatementKind::Let ||
            statement.kind == StatementKind::Var ||
            statement.kind == StatementKind::Const) &&
           !statement.typeId) {

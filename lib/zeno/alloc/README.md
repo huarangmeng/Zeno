@@ -1,6 +1,3 @@
-# Zeno alloc builtin package
+# alloc
 
-Stage0 treats this directory as the reserved `alloc` declaration package.
-It records owning collection, string, box, and shared-owner signatures plus
-allocator runtime requirements. Its Zeno source surface is declaration-only;
-stage0 native builds provide concrete allocator and collection runtime objects.
+[拥有容器](src) 提供明确的分配和释放边界，显式分配器构造使用 `In` 后缀。访问和区域规则见 [安全规范](../../../docs/SAFETY.md)。

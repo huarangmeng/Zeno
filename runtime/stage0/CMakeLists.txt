@@ -57,4 +57,11 @@ if(BUILD_TESTING)
     zeno-stage0-runtime-hosted
   )
   add_test(NAME zeno-stage0-task-sync COMMAND zeno-stage0-task-sync-smoke)
+
+  # The smoke tests exercise runtime calls inside assert(), including setup.
+  foreach(test_target IN ITEMS zeno-stage0-runtime-smoke
+                               zeno-stage0-collections-smoke
+                               zeno-stage0-task-sync-smoke)
+    target_compile_options(${test_target} PRIVATE -UNDEBUG)
+  endforeach()
 endif()

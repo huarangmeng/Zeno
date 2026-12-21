@@ -377,14 +377,20 @@ private:
 
   bool forbidden(const MirFunction &function, const SourceSpan &span) {
     const auto *hir = findHirFunction(function.hirFunction);
-    if ((hir && (hir->isExtern || hir->isAsync)) ||
+    if (!hir || !hir->isConst) {
+      fail(CtfeDiagnosticCode::ForbiddenCall, span,
+           "CTFE requires @Const on '" + function.name + "'");
+      return true;
+    }
+    if (hir->isExtern || hir->isAsync || hir->abi != HirAbi::Zeno ||
+        function.facts.effects.contains(Effect::Allocates) ||
         function.facts.trust != TrustLevel::Safe ||
         function.facts.effects.contains(Effect::ForeignCall) ||
         function.facts.effects.contains(Effect::UnsafeMemory) ||
         function.facts.effects.contains(Effect::MayBlock) ||
         function.facts.effects.contains(Effect::Async)) {
       fail(CtfeDiagnosticCode::ForbiddenCall, span,
-           "CTFE cannot execute extern, async, blocking, trust, or unsafe "
+           "CTFE cannot execute extern, allocating, async, blocking, trust, or unsafe "
            "function '" +
                function.name + "'");
       return true;

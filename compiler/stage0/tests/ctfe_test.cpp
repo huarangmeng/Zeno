@@ -33,7 +33,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 SourceSpan span(std::uint32_t begin = 0, std::uint32_t end = 8) {
-  return {"ctfe_test.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
+  return {"CtfeTest.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
 }
 
 HirLiteral literal(HirTypeId type, HirConstValue value) {
@@ -98,7 +98,7 @@ void addHirFunction(SemanticIrModule &module, std::uint32_t id,
                     bool isExtern = false) {
   module.hir.functions.push_back(
       {HirFunctionId{id}, span(), std::move(name), {}, {}, result,
-       std::nullopt, HirAbi::Zeno, false, isExtern});
+       std::nullopt, HirAbi::Zeno, false, isExtern, !isExtern});
 }
 
 SemanticIrModule fixture() {
@@ -435,6 +435,12 @@ void testDeterministicFailureDiagnostics() {
   expectDiagnostic(evaluateCtfe(module, HirFunctionId{12}),
                    CtfeDiagnosticCode::ForbiddenCall,
                    "trust/extern execution should be forbidden in CTFE");
+
+  auto unmarked = fixture();
+  unmarked.hir.functions[8].isConst = false;
+  expectDiagnostic(evaluateCtfe(unmarked, HirFunctionId{9}),
+                   CtfeDiagnosticCode::ForbiddenCall,
+                   "an unmarked nested callee cannot execute during CTFE");
 
   CtfeOptions fuel;
   fuel.stepLimit = 12;

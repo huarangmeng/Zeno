@@ -30,14 +30,14 @@ enum class CBridgeScalar : std::uint8_t {
 enum class CBridgeTypeKind : std::uint8_t {
   Unit,
   Scalar,
-  ArraySlice,
-  StringSlice,
+  Slice,
+  Text,
   Option,
   Result,
   Unsupported,
 };
 
-// A structured bridge type. `arguments` contains the ArraySlice element,
+// A structured bridge type. `arguments` contains the Slice element,
 // Option payload, or Result ok/error payloads. It is never populated by
 // parsing source text.
 struct CBridgeType {
@@ -49,9 +49,9 @@ struct CBridgeType {
 
   [[nodiscard]] static CBridgeType unit();
   [[nodiscard]] static CBridgeType scalarType(CBridgeScalar scalar);
-  [[nodiscard]] static CBridgeType arraySlice(CBridgeType element,
+  [[nodiscard]] static CBridgeType slice(CBridgeType element,
                                               bool mutableAccess = false);
-  [[nodiscard]] static CBridgeType stringSlice();
+  [[nodiscard]] static CBridgeType text();
   [[nodiscard]] static CBridgeType option(CBridgeType payload);
   [[nodiscard]] static CBridgeType result(CBridgeType ok, CBridgeType error);
   [[nodiscard]] static CBridgeType unsupported(std::string name);
@@ -117,7 +117,7 @@ struct CBridgeThunkResult {
 
 // C ABI lowering:
 // - C-compatible scalar parameters and returns stay scalar.
-// - ArraySlice<T> and StringSlice parameters expand to `(ptr, usize len)`.
+// - Slice<T> and Text parameters expand to `(ptr, usize len)`.
 // - Option<T> returns through `ptr out`, whose pointee is `{ i8 tag, T }`.
 // - Result<T, E> returns through `ptr out`, whose pointee is
 //   `{ i8 tag, T ok, E error }`.
@@ -136,7 +136,7 @@ struct CBridgeModuleResult {
   [[nodiscard]] bool accepted() const { return diagnostics.empty(); }
 };
 
-// Selects defined, monomorphic HirAbi::C functions from a verified,
+// Selects defined, monomorphic HirAbi::BridgeC functions from a verified,
 // monomorphized semantic module and lowers their structured HIR signatures.
 // Scalar-only definitions whose LLVM symbol is already their C export need no
 // thunk. Any unsupported export rejects the complete module bridge so callers

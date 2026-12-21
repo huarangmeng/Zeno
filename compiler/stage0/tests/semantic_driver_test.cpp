@@ -24,10 +24,10 @@ void expect(bool condition, std::string_view message) {
 }
 
 AstOrigin origin(std::string owner = "main") {
-  return {"semantic_driver_test.zn", "driver", std::move(owner), 1, 1};
+  return {"SemanticDriverTest.zn", "driver", std::move(owner), 1, 1};
 }
 
-SourceSpan span() { return {"semantic_driver_test.zn", {0, 1, 1}, {8, 1, 9}}; }
+SourceSpan span() { return {"SemanticDriverTest.zn", {0, 1, 1}, {8, 1, 9}}; }
 
 struct Fixture {
   DeclarationGraph declarations;
@@ -55,7 +55,7 @@ Fixture fixture() {
       {origin(), TypeId{"t_i32"}, TypeKind::Path, "I32", std::nullopt, false},
   };
   value.expressions.nodes = {
-      {origin(), ExpressionId{"e_value"}, ExpressionKind::LiteralInt, {}},
+      {origin(), ExpressionId{"e_value"}, ExpressionKind::LiteralInt},
   };
   StatementNode statement;
   statement.origin = origin();
@@ -68,7 +68,7 @@ Fixture fixture() {
   value.package.packageName = "driver";
   value.package.modulePath = SymbolPath{{"driver"}};
   value.package.moduleSpan = span();
-  value.package.sources.emplace("semantic_driver_test.zn",
+  value.package.sources.emplace("SemanticDriverTest.zn",
                                 std::string(64, 'x'));
   value.package.declarations["d_main"].abi = HirAbi::C;
   return value;
@@ -298,6 +298,7 @@ SemanticDriverResult run(bool invalidLiteral = false,
 
 SemanticDriverResult runCtfe(HirFunctionId function) {
   auto value = fixture();
+  value.package.declarations["d_main"].attributes = {"Const"};
   value.package.declarations["d_main"].abi = HirAbi::Zeno;
   SemanticDriverOptions options;
   options.semanticPipeline = pipelineOptions(false);
@@ -336,7 +337,7 @@ EffectFunction effectFunction(std::string name, EffectFacts direct = {},
   function.name = std::move(name);
   function.directEffects = direct;
   function.requirements = requirements;
-  function.location = {"effects.zn", 12};
+  function.location = {"Effects.zn", 12};
   return function;
 }
 
@@ -410,12 +411,12 @@ Fixture multiFunctionFixture() {
       {origin("add"), PatternId{"p_x"}, PatternKind::Binding, "x"},
   };
   value.expressions.nodes = {
-      {origin("add"), ExpressionId{"e_x"}, ExpressionKind::Name, {}},
-      {origin("add"), ExpressionId{"e_one"}, ExpressionKind::LiteralInt, {}},
-      {origin("add"), ExpressionId{"e_sum"}, ExpressionKind::Binary, {}},
-      {origin("main"), ExpressionId{"e_callee"}, ExpressionKind::Name, {}},
-      {origin("main"), ExpressionId{"e_arg"}, ExpressionKind::LiteralInt, {}},
-      {origin("main"), ExpressionId{"e_call"}, ExpressionKind::Call, {}},
+      {origin("add"), ExpressionId{"e_x"}, ExpressionKind::Name},
+      {origin("add"), ExpressionId{"e_one"}, ExpressionKind::LiteralInt},
+      {origin("add"), ExpressionId{"e_sum"}, ExpressionKind::Binary},
+      {origin("main"), ExpressionId{"e_callee"}, ExpressionKind::Name},
+      {origin("main"), ExpressionId{"e_arg"}, ExpressionKind::LiteralInt},
+      {origin("main"), ExpressionId{"e_call"}, ExpressionKind::Call},
   };
   value.expressions.edges = {
       {origin("add"), ExpressionId{"e_sum"}, ExpressionId{"e_x"}, "left"},
@@ -443,7 +444,7 @@ Fixture multiFunctionFixture() {
   value.package.packageName = "driver";
   value.package.modulePath = SymbolPath{{"driver"}};
   value.package.moduleSpan = span();
-  value.package.sources.emplace("semantic_driver_test.zn",
+  value.package.sources.emplace("SemanticDriverTest.zn",
                                 std::string(128, 'x'));
   value.package.patternTypes.emplace("p_x", TypeId{"t_i32"});
   value.package.declarations["d_main"].abi = HirAbi::C;
@@ -696,13 +697,13 @@ void testTransitiveEffectViolationStopsBeforeMirAndLlvm() {
       effectFunction("helper"),
       effectFunction("leaf", {.mayPanic = true}),
   };
-  graph.calls = {{"main", "helper", {"effects.zn", 20}},
-                 {"helper", "leaf", {"effects.zn", 30}}};
+  graph.calls = {{"main", "helper", {"Effects.zn", 20}},
+                 {"helper", "leaf", {"Effects.zn", 30}}};
   bool mirRan = false;
   const auto result = runWithEffects(std::move(graph), mirRan);
 
   expect(result.failedStage == SemanticDriverStage::EffectCheck,
-         "transitive @noPanic violation should fail the effect gate");
+         "transitive @NoPanic violation should fail the effect gate");
   expect(result.effectCheck && result.effectCheck->diagnostics.size() == 1 &&
              result.effectCheck->diagnostics.front().callPath ==
                  std::vector<std::string>({"main", "helper", "leaf"}),
@@ -726,9 +727,9 @@ void testRecursiveSccPropagatesAllocationEffect() {
       effectFunction("left"),
       effectFunction("right", {.mayAllocate = true}),
   };
-  graph.calls = {{"main", "left", {"effects.zn", 20}},
-                 {"left", "right", {"effects.zn", 30}},
-                 {"right", "left", {"effects.zn", 40}}};
+  graph.calls = {{"main", "left", {"Effects.zn", 20}},
+                 {"left", "right", {"Effects.zn", 30}},
+                 {"right", "left", {"Effects.zn", 40}}};
   bool mirRan = false;
   const auto result = runWithEffects(std::move(graph), mirRan);
 
@@ -747,7 +748,7 @@ void testRecursiveSccPropagatesAllocationEffect() {
 void testUnknownAndPureExternalsUseConservativePolicy() {
   EffectCheckInput unknown;
   unknown.functions = {effectFunction("main", {}, {.noPanic = true})};
-  unknown.calls = {{"main", "foreign", {"effects.zn", 20}}};
+  unknown.calls = {{"main", "foreign", {"Effects.zn", 20}}};
   bool unknownMirRan = false;
   const auto rejected = runWithEffects(std::move(unknown), unknownMirRan);
   expect(rejected.failedStage == SemanticDriverStage::EffectCheck &&
@@ -765,7 +766,7 @@ void testUnknownAndPureExternalsUseConservativePolicy() {
   external.kind = EffectFunctionKind::External;
   external.externalSummary = ExternalEffectSummary::ProvenNoEffect;
   pure.functions.push_back(std::move(external));
-  pure.calls = {{"main", "foreign", {"effects.zn", 20}}};
+  pure.calls = {{"main", "foreign", {"Effects.zn", 20}}};
   bool pureMirRan = false;
   const auto accepted = runWithEffects(std::move(pure), pureMirRan);
   expect(accepted.accepted() && accepted.effectCheck &&
@@ -835,7 +836,7 @@ void testRuntimeFamiliesReachOwnershipMonoAndLlvm() {
     bool needsCollections;
   };
   const std::vector<Representative> representatives{
-      {runtime::RuntimeSemanticOwner::Vector,
+      {runtime::RuntimeSemanticOwner::Vec,
        runtime::RuntimeSemanticOperation::Drop, runtime::RuntimeNeed::Allocator,
        true},
       {runtime::RuntimeSemanticOwner::Thread,

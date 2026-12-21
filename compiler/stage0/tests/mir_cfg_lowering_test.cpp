@@ -22,7 +22,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 SourceSpan span(std::uint32_t begin = 0, std::uint32_t end = 8) {
-  return {"mir_cfg_lowering_test.zn",
+  return {"MirCfgLoweringTest.zn",
           {begin, 1, begin + 1},
           {end, 1, end + 1}};
 }
@@ -93,8 +93,8 @@ HirModule fixture() {
       {HirBodyId{0}, span(),
        {{span(), HirLetStatement{HirPatternId{1}, i32,
                                  HirExpressionId{3}}},
-        {span(), HirExpressionStatement{HirExpressionId{5}, true}},
-        {span(), HirExpressionStatement{HirExpressionId{9}, true}}},
+        {span(), HirExpressionStatement{HirExpressionId{5}}},
+        {span(), HirExpressionStatement{HirExpressionId{9}}}},
        HirExpressionId{6}},
       {HirBodyId{1}, span(), {}, HirExpressionId{7}},
       {HirBodyId{2}, span(), {}, HirExpressionId{1}},
@@ -172,18 +172,18 @@ HirModule loopFixture() {
   };
   module.bodies = {
       {HirBodyId{0}, span(0, 100),
-       {{span(60, 62), HirExpressionStatement{HirExpressionId{6}, true}},
-        {span(70, 72), HirExpressionStatement{HirExpressionId{7}, true}}},
+       {{span(60, 62), HirExpressionStatement{HirExpressionId{6}}},
+        {span(70, 72), HirExpressionStatement{HirExpressionId{7}}}},
        std::nullopt},
       {HirBodyId{1}, span(61, 69),
-       {{span(50, 52), HirExpressionStatement{HirExpressionId{5}, true}},
-        {span(40, 42), HirExpressionStatement{HirExpressionId{4}, true}}},
+       {{span(50, 52), HirExpressionStatement{HirExpressionId{5}}},
+        {span(40, 42), HirExpressionStatement{HirExpressionId{4}}}},
        std::nullopt},
       {HirBodyId{2}, span(51, 59),
-       {{span(30, 32), HirExpressionStatement{HirExpressionId{3}, true}}},
+       {{span(30, 32), HirExpressionStatement{HirExpressionId{3}}}},
        std::nullopt},
       {HirBodyId{3}, span(71, 79),
-       {{span(40, 42), HirExpressionStatement{HirExpressionId{4}, true}}},
+       {{span(40, 42), HirExpressionStatement{HirExpressionId{4}}}},
        std::nullopt},
   };
   module.functions = {
@@ -432,7 +432,7 @@ void testWhileForBreakContinueCfg() {
 void testLoopFailureClosing() {
   auto module = loopFixture();
   module.bodies[0].statements = {
-      {span(40, 42), HirExpressionStatement{HirExpressionId{4}, true}}};
+      {span(40, 42), HirExpressionStatement{HirExpressionId{4}}}};
   const auto outsideBreak = lowerMirCfg(module, HirFunctionId{0});
   expect(!outsideBreak.accepted() &&
              hasDiagnostic(outsideBreak, MirCfgDiagnosticCode::OutsideLoop),
@@ -464,18 +464,18 @@ void testTryHandledSuccessAndErrorCfg() {
   const auto lowered =
       lowerMirCfg(module, HirFunctionId{0}, tryOptions());
   if (!lowered.accepted()) {
-    std::string message = "handled try CFG lowering failed:";
+    std::string message = "handled fallible branch CFG lowering failed:";
     for (const auto &diagnostic : lowered.diagnostics)
       message += "\n- " + diagnostic.message;
     throw TestFailure(message);
   }
   const auto &mir = *lowered.function;
   expect(terminatorCount<MirSwitchIntTerminator>(mir) == 1,
-         "try should branch once on its Bool success discriminator");
+         "fallible branch should branch once on its Bool success discriminator");
   expect(terminatorCount<MirGotoTerminator>(mir) == 2,
          "handled success and error bodies should both join");
   expect(terminatorCount<MirReturnTerminator>(mir) == 1,
-         "handled try should return through the ordinary function exit");
+         "handled fallible branch should return through the ordinary function exit");
 
   bool sawValue = false;
   bool sawError = false;
@@ -484,7 +484,7 @@ void testTryHandledSuccessAndErrorCfg() {
     sawError = sawError || local.name == "error";
   }
   expect(sawValue && sawError,
-         "try success and error projections should create typed bindings");
+         "fallible branch success and error projections should create typed bindings");
 
   SemanticIrModule semantic;
   semantic.hir = std::move(module);
@@ -492,7 +492,7 @@ void testTryHandledSuccessAndErrorCfg() {
   semantic.mir.path = semantic.hir.path;
   semantic.mir.functions.push_back(mir);
   expect(verifySemanticIr(semantic).accepted(),
-         "handled try CFG should satisfy semantic MIR verification");
+         "handled fallible branch CFG should satisfy semantic MIR verification");
 }
 
 void testTryPropagationAndCallCleanup() {
@@ -506,14 +506,14 @@ void testTryPropagationAndCallCleanup() {
   const auto lowered =
       lowerMirCfg(module, HirFunctionId{0}, tryOptions());
   if (!lowered.accepted()) {
-    std::string message = "propagating try CFG lowering failed:";
+    std::string message = "propagating fallible branch CFG lowering failed:";
     for (const auto &diagnostic : lowered.diagnostics)
       message += "\n- " + diagnostic.message;
     throw TestFailure(message);
   }
   const auto &mir = *lowered.function;
   expect(terminatorCount<MirCallTerminator>(mir) == 1,
-         "try source call should remain a real MIR call terminator");
+         "fallible branch source call should remain a real MIR call terminator");
   expect(terminatorCount<MirReturnTerminator>(mir) == 2,
          "success and propagated error should have distinct returns");
 
@@ -537,7 +537,7 @@ void testTryPropagationAndCallCleanup() {
     }
   }
   expect(sawCallCleanup,
-         "a fallible call inside try should retain its unwind cleanup edge");
+         "a fallible call inside fallible branch should retain its unwind cleanup edge");
   expect(sawPropagation,
          "error propagation should write the return place then use an "
          "ordinary return block");
@@ -548,7 +548,7 @@ void testTryPropagationAndCallCleanup() {
   semantic.mir.path = semantic.hir.path;
   semantic.mir.functions.push_back(mir);
   expect(verifySemanticIr(semantic).accepted(),
-         "propagating try CFG should satisfy semantic MIR verification");
+         "propagating fallible branch CFG should satisfy semantic MIR verification");
 }
 
 void testTryNestedInLoop() {
@@ -575,27 +575,27 @@ void testTryNestedInLoop() {
       AccessMode::Read, span(74, 80)));
   module.bodies[0] =
       {HirBodyId{0}, span(0, 100),
-       {{span(74, 81), HirExpressionStatement{HirExpressionId{9}, true}}},
+       {{span(74, 81), HirExpressionStatement{HirExpressionId{9}}}},
        std::nullopt};
   module.bodies[1].tail = HirExpressionId{7};
   module.bodies[2].tail = HirExpressionId{8};
   module.bodies.push_back(
       {HirBodyId{3}, span(81, 90),
-       {{span(32, 40), HirExpressionStatement{HirExpressionId{6}, true}}},
+       {{span(32, 40), HirExpressionStatement{HirExpressionId{6}}}},
        std::nullopt});
   module.functions[0].returnType = unit;
 
   const auto lowered =
       lowerMirCfg(module, HirFunctionId{0}, tryOptions());
   if (!lowered.accepted()) {
-    std::string message = "nested loop/try CFG lowering failed:";
+    std::string message = "nested loop/fallible branch CFG lowering failed:";
     for (const auto &diagnostic : lowered.diagnostics)
       message += "\n- " + diagnostic.message;
     throw TestFailure(message);
   }
   const auto &mir = *lowered.function;
   expect(terminatorCount<MirSwitchIntTerminator>(mir) == 2,
-         "nested while/try should emit one switch for each construct");
+         "nested while/fallible branch should emit one switch for each construct");
 
   std::optional<MirBasicBlockId> breakTarget;
   std::optional<MirBasicBlockId> continueTarget;
@@ -614,10 +614,10 @@ void testTryNestedInLoop() {
       continueTarget = go->target.target;
   }
   expect(breakTarget && continueTarget && *breakTarget != *continueTarget,
-         "try branches should preserve distinct loop break/continue targets");
+         "fallible branch branches should preserve distinct loop break/continue targets");
   expect(std::find(switchBlocks.begin(), switchBlocks.end(),
                    *continueTarget) != switchBlocks.end(),
-         "continue from a try branch should return to the while condition");
+         "continue from a fallible branch branch should return to the while condition");
 }
 
 void testTryFailureClosingAndOwnershipContract() {
@@ -630,7 +630,7 @@ void testTryFailureClosingAndOwnershipContract() {
   expect(!invalidDiscriminator.accepted() &&
              hasDiagnostic(invalidDiscriminator,
                            MirCfgDiagnosticCode::InvalidTryContract),
-         "non-Bool and duplicate try contract expressions should fail closed");
+         "non-Bool and duplicate fallible branch contract expressions should fail closed");
 
   module = tryFixture();
   module.patterns[0].type = HirTypeId{1};
@@ -639,7 +639,7 @@ void testTryFailureClosingAndOwnershipContract() {
   expect(!mismatchedPattern.accepted() &&
              hasDiagnostic(mismatchedPattern,
                            MirCfgDiagnosticCode::InvalidTryContract),
-         "try projected value and pattern types must match");
+         "fallible branch projected value and pattern types must match");
 
   module = tryFixture();
   module.expressions[0].access = AccessMode::Move;
@@ -650,7 +650,7 @@ void testTryFailureClosingAndOwnershipContract() {
   expect(!copiedOwnedProjection.accepted() &&
              hasDiagnostic(copiedOwnedProjection,
                            MirCfgDiagnosticCode::InvalidOwnershipContract),
-         "Owned try projections must move into branch bindings");
+         "Owned fallible branch projections must move into branch bindings");
 
   module = tryFixture();
   std::get<HirTryExpression>(
@@ -661,7 +661,7 @@ void testTryFailureClosingAndOwnershipContract() {
   expect(!danglingBody.accepted() &&
              hasDiagnostic(danglingBody,
                            MirCfgDiagnosticCode::InvalidTryContract),
-         "dangling try branch bodies should fail closed");
+         "dangling fallible branch branch bodies should fail closed");
 
   module = tryFixture(true);
   module.expressions[3].type = HirTypeId{1};

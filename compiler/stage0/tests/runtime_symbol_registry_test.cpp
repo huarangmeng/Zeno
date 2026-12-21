@@ -70,11 +70,11 @@ bool hasNeed(const RuntimeSymbolContract &contract, RuntimeNeed need) {
                    need) != contract.runtimeNeeds.end();
 }
 
-void testCompleteMvpCoverage() {
+void testRuntimeSymbolCoverage() {
   const auto registry = createDefaultRuntimeSymbolRegistry();
   expect(registry.accepted(), "default registry must validate");
   expect(registry.contracts().size() == 66,
-         "registry must cover all 66 requested MVP runtime symbols");
+         "registry must cover all 66 registered runtime symbols");
 
   std::map<RuntimeSemanticOwner, std::size_t> counts;
   std::set<std::string> symbols;
@@ -93,7 +93,7 @@ void testCompleteMvpCoverage() {
       {RuntimeSemanticOwner::Panic, 2},
       {RuntimeSemanticOwner::Oom, 2},
       {RuntimeSemanticOwner::Allocator, 4},
-      {RuntimeSemanticOwner::Vector, 7},
+      {RuntimeSemanticOwner::Vec, 7},
       {RuntimeSemanticOwner::String, 7},
       {RuntimeSemanticOwner::Map, 9},
       {RuntimeSemanticOwner::Set, 9},
@@ -178,7 +178,7 @@ void testAbiShapesAndLookupPaths() {
       "zeno_stage0_vector_push", RuntimeProfile::Hosted);
   expect(bySymbol.accepted() &&
              bySymbol.contract->semanticId ==
-                 id(RuntimeSemanticOwner::Vector,
+                 id(RuntimeSemanticOwner::Vec,
                     RuntimeSemanticOperation::Push),
          "symbol lookup must return the same structured semantic contract");
 }
@@ -233,7 +233,7 @@ void testEffectsAndRuntimeNeeds() {
 
   const auto &reserve = required(
       registry,
-      id(RuntimeSemanticOwner::Vector, RuntimeSemanticOperation::TryReserve));
+      id(RuntimeSemanticOwner::Vec, RuntimeSemanticOperation::TryReserve));
   expect(!reserve.effects.mayPanic && reserve.effects.mayAllocate &&
              hasNeed(reserve, RuntimeNeed::Allocator) &&
              hasNeed(reserve, RuntimeNeed::Collections),
@@ -356,7 +356,7 @@ void testUnknownQueriesFailClosed() {
 
 int main() {
   try {
-    testCompleteMvpCoverage();
+    testRuntimeSymbolCoverage();
     testAbiShapesAndLookupPaths();
     testProfileGating();
     testEffectsAndRuntimeNeeds();

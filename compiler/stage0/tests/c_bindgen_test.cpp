@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 #ifndef ZENO_LLVM_CLANG
-#define ZENO_LLVM_CLANG "/opt/homebrew/Cellar/llvm@21/21.1.8/bin/clang"
+#define ZENO_LLVM_CLANG "clang"
 #endif
 
 namespace {
@@ -29,7 +29,6 @@ void expect(bool condition, std::string_view message) {
 CBindgenOptions options() {
   CBindgenOptions result;
   result.clangPath = ZENO_LLVM_CLANG;
-  result.moduleName = "fixture.raw";
   result.targetTriple = "aarch64-apple-darwin";
   return result;
 }
@@ -76,16 +75,15 @@ void install_callback(Callback callback);
   expect(second.source == first.source,
          "temporary paths and Clang AST ids must not affect output");
 
-  const std::string expected = R"ZN(module fixture.raw;
+  const std::string expected = R"ZN(use core.ffi.{CArray, CConstPointer, CPointer}
 
-// Generated from Clang AST JSON. C ABI helper types are provided by core.ffi.
-pub type Count = U32;
+pub type Count = U32
 
-pub type Samples = CArray<I32, 4>;
+pub type Samples = CArray<I32, 4>
 
-pub type Callback = CPointer<Fn<I32, CConstPointer<I8>, I32>>;
+pub type Callback = CPointer<Fn<I32, CConstPointer<I8>, I32>>
 
-@layout(C)
+@Layout(C)
 pub struct Packet {
     pub tag: I8,
     pub length: U16,
@@ -94,22 +92,22 @@ pub struct Packet {
     pub callback: Callback,
 }
 
-pub type Mode = I32;
-pub const MODE_COLD: Mode = -2;
-pub const MODE_WARM: Mode = -1;
-pub const MODE_HOT: Mode = 9;
+pub type Mode = I32
+pub const MODE_COLD: Mode = -2
+pub const MODE_WARM: Mode = -1
+pub const MODE_HOT: Mode = 9
 
-@layout(C)
+@Layout(C)
 pub struct Point {
     pub x: I32,
     pub y: I32,
 }
 
-trust extern "C" fn scale(value: F32, factor: F64) -> F32;
+pub trust extern "C" fun scale(value: F32, factor: F64) -> F32
 
-trust extern "C" fn process_packet(packet: CConstPointer<Packet>, count: Count, counts: CPointer<Count>, output: CPointer<I32>) -> I64;
+pub trust extern "C" fun process_packet(packet: CConstPointer<Packet>, count: Count, counts: CPointer<Count>, output: CPointer<I32>) -> I64
 
-trust extern "C" fn install_callback(callback: Callback);
+pub trust extern "C" fun install_callback(callback: Callback)
 )ZN";
   expect(first.source == expected,
          "bindings must preserve ABI names and canonical type mappings");
@@ -132,9 +130,9 @@ void testFileInputAndClangArguments() {
   std::filesystem::remove(header);
   std::filesystem::remove(directory);
   expect(result.succeeded(), "file input and -D arguments must reach Clang");
-  expect(result.source.find("pub type Value = U64;") != std::string::npos &&
+  expect(result.source.find("pub type Value = U64") != std::string::npos &&
              result.source.find(
-                 "trust extern \"C\" fn configured(value: Value) -> Value;") !=
+                 "pub trust extern \"C\" fun configured(value: Value) -> Value") !=
                  std::string::npos,
          "typedef ABI names must be retained in function signatures");
 }

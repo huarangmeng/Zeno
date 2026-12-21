@@ -24,7 +24,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 SourceSpan span(std::uint32_t begin = 0, std::uint32_t end = 8) {
-  return {"semantic_ir_test.zn", {begin, 1, begin + 1},
+  return {"SemanticIrTest.zn", {begin, 1, begin + 1},
           {end, 1, end + 1}};
 }
 
@@ -87,7 +87,7 @@ SemanticIrModule makeModule() {
 
   module.hir.bodies = {
       {HirBodyId{0}, span(),
-       {{span(), HirExpressionStatement{HirExpressionId{2}, true}}},
+       {{span(), HirExpressionStatement{HirExpressionId{2}}}},
        HirExpressionId{3}},
   };
 
@@ -253,6 +253,10 @@ void testDeterministicSerialization() {
 
   const std::string first = serializeSemanticIr(ordered);
   const std::string second = serializeSemanticIr(shuffled);
+  auto annotated = ordered;
+  annotated.hir.functions.front().isConst = true;
+  expect(serializeSemanticIr(annotated) != first,
+         "the @Const contract must participate in serialized function identity");
   expect(first == second,
          "serializer must ignore physical ordering of ID-addressed arenas");
   expect(first.find("(switch-int") != std::string::npos,
@@ -297,10 +301,10 @@ void testVerifierRejectsBrokenContracts() {
 void testTypedAstLoweringContext() {
   HirModule module;
   LoweringContext context(module);
-  context.registerSource("input.zn", "fn main() {\n  42\n}\n");
-  const AstOrigin origin{"input.zn", "input", "main", 2, 3};
+  context.registerSource("Input.zn", "fun main() {\n  42\n}\n");
+  const AstOrigin origin{"Input.zn", "input", "main", 2, 3};
   const SourceSpan literalSpan = context.spanFor(origin, 2);
-  expect(literalSpan.begin.offset == 14 && literalSpan.end.offset == 16,
+  expect(literalSpan.begin.offset == 15 && literalSpan.end.offset == 17,
          "lowering context should derive complete byte offsets");
   expect(literalSpan.begin.line == 2 && literalSpan.end.column == 5,
          "lowering context should preserve complete line/column endpoints");
@@ -320,7 +324,7 @@ void testTypedAstLoweringContext() {
   bool rejectedOpaqueSource = false;
   try {
     (void)context.spanFor(
-        AstOrigin{"unregistered.zn", "input", "main", 1, 1}, 1);
+        AstOrigin{"Unregistered.zn", "input", "main", 1, 1}, 1);
   } catch (const std::invalid_argument &) {
     rejectedOpaqueSource = true;
   }

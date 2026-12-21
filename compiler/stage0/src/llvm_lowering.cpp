@@ -71,6 +71,13 @@ std::string llvmName(std::string_view name) {
   return out.str();
 }
 
+std::string functionName(const HirFunction &function) {
+  // A bridge publishes its own wrapper and calls the internal symbol.
+  if (function.abi == HirAbi::C && function.exportedSymbol)
+    return llvmName(*function.exportedSymbol);
+  return llvmName(function.name);
+}
+
 std::string blockName(MirBasicBlockId id) {
   return "bb" + std::to_string(id.value);
 }
@@ -515,7 +522,7 @@ private:
   std::string functionSignature(const HirFunction &function, bool withNames) {
     std::ostringstream out;
     out << llvmType(function.returnType, function.span, true) << ' '
-        << llvmName(function.name) << '(';
+        << functionName(function) << '(';
     for (std::size_t index = 0; index < function.parameters.size(); ++index) {
       if (index != 0)
         out << ", ";
@@ -523,9 +530,6 @@ private:
                       function.parameters[index].span);
       if (withNames)
         out << " %arg" << index;
-    }
-    if (function.abi == HirAbi::C && function.parameters.empty()) {
-      // An empty C prototype is already represented by ().
     }
     out << ')';
     return out.str();
@@ -901,7 +905,7 @@ private:
                          span,
                          "generic function operand reached LLVM before "
                          "monomorphization");
-              return Value{{}, "ptr", llvmName(function->name)};
+              return Value{{}, "ptr", functionName(*function)};
             }},
         operand);
   }
@@ -1403,7 +1407,7 @@ private:
         diagnose(LlvmLoweringDiagnosticCode::InvalidFunctionInterface, span,
                  "direct call target has neither a MIR body nor an extern "
                  "declaration");
-      return {llvmName(function->name), nullptr, function};
+      return {functionName(*function), nullptr, function};
     }
     Value value = lowerOperand(operand, span);
     const auto *node = typeNode(value.type, span);

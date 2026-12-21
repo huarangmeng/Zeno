@@ -87,12 +87,12 @@ std::string typeName(const CBridgeType &type) {
     return "Unit";
   case CBridgeTypeKind::Scalar:
     return scalarName(type.scalar);
-  case CBridgeTypeKind::ArraySlice:
-    return std::string(type.mutableAccess ? "mut ArraySlice<" : "ArraySlice<") +
+  case CBridgeTypeKind::Slice:
+    return std::string(type.mutableAccess ? "mut Slice<" : "Slice<") +
            (type.arguments.empty() ? "?" : typeName(type.arguments.front())) +
            ">";
-  case CBridgeTypeKind::StringSlice:
-    return "StringSlice";
+  case CBridgeTypeKind::Text:
+    return "Text";
   case CBridgeTypeKind::Option:
     return "Option<" +
            (type.arguments.empty() ? std::string("?")
@@ -152,8 +152,8 @@ std::string valueLlvmType(const CBridgeType &type,
                           const CBridgeOptions &options) {
   if (type.kind == CBridgeTypeKind::Scalar)
     return scalarLlvmType(type.scalar, options);
-  if (type.kind == CBridgeTypeKind::ArraySlice ||
-      type.kind == CBridgeTypeKind::StringSlice)
+  if (type.kind == CBridgeTypeKind::Slice ||
+      type.kind == CBridgeTypeKind::Text)
     return "{ ptr, " + sizeType(options) + " }";
   if (type.kind == CBridgeTypeKind::Unit)
     return "void";
@@ -162,9 +162,9 @@ std::string valueLlvmType(const CBridgeType &type,
 
 bool isBridgeValue(const CBridgeType &type) {
   if (type.kind == CBridgeTypeKind::Scalar ||
-      type.kind == CBridgeTypeKind::StringSlice)
+      type.kind == CBridgeTypeKind::Text)
     return true;
-  return type.kind == CBridgeTypeKind::ArraySlice &&
+  return type.kind == CBridgeTypeKind::Slice &&
          type.arguments.size() == 1 &&
          type.arguments.front().kind == CBridgeTypeKind::Scalar;
 }
@@ -173,9 +173,9 @@ bool validShape(const CBridgeType &type) {
   switch (type.kind) {
   case CBridgeTypeKind::Unit:
   case CBridgeTypeKind::Scalar:
-  case CBridgeTypeKind::StringSlice:
+  case CBridgeTypeKind::Text:
     return !type.mutableAccess && type.arguments.empty();
-  case CBridgeTypeKind::ArraySlice:
+  case CBridgeTypeKind::Slice:
     return type.arguments.size() == 1 && validShape(type.arguments.front());
   case CBridgeTypeKind::Option:
     return !type.mutableAccess && type.arguments.size() == 1 &&
@@ -312,17 +312,17 @@ CBridgeType CBridgeType::scalarType(CBridgeScalar scalar) {
   return result;
 }
 
-CBridgeType CBridgeType::arraySlice(CBridgeType element, bool mutableAccess) {
+CBridgeType CBridgeType::slice(CBridgeType element, bool mutableAccess) {
   CBridgeType result;
-  result.kind = CBridgeTypeKind::ArraySlice;
+  result.kind = CBridgeTypeKind::Slice;
   result.mutableAccess = mutableAccess;
   result.arguments.push_back(std::move(element));
   return result;
 }
 
-CBridgeType CBridgeType::stringSlice() {
+CBridgeType CBridgeType::text() {
   CBridgeType result;
-  result.kind = CBridgeTypeKind::StringSlice;
+  result.kind = CBridgeTypeKind::Text;
   return result;
 }
 
@@ -611,7 +611,7 @@ private:
       auto element = lower(slice->element);
       if (!element)
         return std::nullopt;
-      return CBridgeType::arraySlice(std::move(*element));
+      return CBridgeType::slice(std::move(*element));
     }
     if (const auto *reference = std::get_if<HirReferenceType>(&type.payload)) {
       const HirType *referent = findType(module_, reference->referent);
@@ -627,7 +627,7 @@ private:
           reference->access == semantic::AccessMode::BorrowMutable ||
           reference->access == semantic::AccessMode::ReadWrite ||
           reference->access == semantic::AccessMode::Write;
-      return CBridgeType::arraySlice(std::move(*element), mutableAccess);
+      return CBridgeType::slice(std::move(*element), mutableAccess);
     }
     if (const auto *named = std::get_if<HirNamedType>(&type.payload))
       return lowerNamed(*named);
@@ -660,12 +660,14 @@ private:
       return arguments.size() <= 1 ? std::optional(CBridgeType::scalarType(
                                          CBridgeScalar::RawPointer))
                                    : std::nullopt;
-    if (name == "StringSlice" && arguments.empty())
-      return CBridgeType::stringSlice();
-    if (name == "ArraySlice" && arguments.size() == 1) {
+    if (name == "Bytes" && arguments.empty())
+      return CBridgeType::slice(CBridgeType::scalarType(CBridgeScalar::U8));
+    if (name == "Text" && arguments.empty())
+      return CBridgeType::text();
+    if (name == "Slice" && arguments.size() == 1) {
       auto element = lower(arguments.front());
       return element
-                 ? std::optional(CBridgeType::arraySlice(std::move(*element)))
+                 ? std::optional(CBridgeType::slice(std::move(*element)))
                  : std::nullopt;
     }
     if (name == "Option" && arguments.size() == 1) {
@@ -693,7 +695,7 @@ private:
       return lowerMonomorphicOption(*declaration);
     if (name == "Result")
       return lowerMonomorphicResult(*declaration);
-    if (name == "ArraySlice")
+    if (name == "Slice")
       return lowerMonomorphicSlice(*declaration);
     return std::nullopt;
   }
@@ -772,7 +774,7 @@ private:
         arguments.size() != 1)
       return std::nullopt;
     auto element = lower(arguments.front());
-    return element ? std::optional(CBridgeType::arraySlice(std::move(*element)))
+    return element ? std::optional(CBridgeType::slice(std::move(*element)))
                    : std::nullopt;
   }
 
@@ -807,7 +809,7 @@ generateCBridgeThunks(const semantic::SemanticIrModule &module,
   SemanticTypeLowerer types(module);
   std::vector<const semantic::HirFunction *> functions;
   for (const auto &function : module.hir.functions) {
-    if (function.abi == semantic::HirAbi::C && !function.isExtern)
+    if (function.abi == semantic::HirAbi::BridgeC && !function.isExtern)
       functions.push_back(&function);
   }
   std::sort(functions.begin(), functions.end(),
@@ -842,7 +844,13 @@ generateCBridgeThunks(const semantic::SemanticIrModule &module,
 
     CBridgeSignature signature;
     signature.implementationSymbol = function->name;
-    signature.exportedSymbol = leafName(function->name);
+    if (!function->exportedSymbol || !isIdentifier(*function->exportedSymbol)) {
+      appendModuleDiagnostic(
+          result, CBridgeDiagnosticCode::InvalidExportedSymbol, subject,
+          "CB0001: @Abi(BridgeC) requires a valid @Export symbol");
+      continue;
+    }
+    signature.exportedSymbol = *function->exportedSymbol;
     bool supported = true;
     for (std::size_t index = 0; index < function->parameters.size(); ++index) {
       auto type = types.lower(function->parameters[index].type);
@@ -855,7 +863,7 @@ generateCBridgeThunks(const semantic::SemanticIrModule &module,
         supported = false;
         continue;
       }
-      if (type->kind == CBridgeTypeKind::ArraySlice) {
+      if (type->kind == CBridgeTypeKind::Slice) {
         const auto access = function->parameters[index].access;
         type->mutableAccess = access == semantic::AccessMode::BorrowMutable ||
                               access == semantic::AccessMode::ReadWrite ||

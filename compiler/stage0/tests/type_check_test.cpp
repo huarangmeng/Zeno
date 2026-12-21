@@ -25,12 +25,12 @@ void expect(bool condition, std::string_view message) {
 }
 
 SourceSpan span(std::uint32_t offset = 0) {
-  return {"type_check_test.zn", {offset, 1, offset + 1},
+  return {"TypeCheckTest.zn", {offset, 1, offset + 1},
           {offset + 1, 1, offset + 2}};
 }
 
 AstOrigin origin(std::string owner = "test") {
-  return {"type_check_test.zn", "test", std::move(owner), 1, 1};
+  return {"TypeCheckTest.zn", "test", std::move(owner), 1, 1};
 }
 
 HirType type(std::uint32_t id, HirTypePayload payload) {
@@ -63,8 +63,7 @@ struct Fixture {
 void addTypedExpression(Fixture &fixture, std::string id, ExpressionKind kind,
                         std::uint32_t hir) {
   fixture.expressions.nodes.push_back(
-      {origin(), ExpressionId{id}, kind,
-       "compatibility-string:must-never-be-consulted"});
+      {origin(), ExpressionId{id}, kind});
   fixture.bindings.expressions.emplace(std::move(id), HirExpressionId{hir});
 }
 
@@ -72,7 +71,7 @@ void addTypedType(Fixture &fixture, std::string id, TypeKind kind,
                   std::uint32_t hir) {
   fixture.types.nodes.push_back(
       {origin(), TypeId{id}, kind,
-       "legacy-name-that-is-not-semantic", std::nullopt, false});
+       "unused-name-that-is-not-semantic", std::nullopt, false});
   fixture.bindings.types.emplace(std::move(id), HirTypeId{hir});
 }
 
@@ -335,12 +334,12 @@ static_assert(allExpressionKinds.size() ==
 static_assert(allTypeKinds.size() ==
               static_cast<std::size_t>(TypeKind::Unit) + 1);
 
-void testExhaustiveTypedKindDiagnosticsWithoutLegacyFacts() {
+void testExhaustiveTypedKindDiagnostics() {
   ExpressionGraph expressions;
   for (std::size_t index = 0; index < allExpressionKinds.size(); ++index)
     expressions.nodes.push_back(
         {origin(), ExpressionId{"e" + std::to_string(index)},
-         allExpressionKinds[index], "fact:pretends-to-be-supported"});
+         allExpressionKinds[index]});
   TypeGraph types;
   for (std::size_t index = 0; index < allTypeKinds.size(); ++index)
     types.nodes.push_back({origin(), TypeId{"t" + std::to_string(index)},
@@ -377,6 +376,6 @@ int main() {
   run("generic and binding diagnostics", testGenericAndBindingDiagnostics,
       failures);
   run("exhaustive typed kind diagnostics",
-      testExhaustiveTypedKindDiagnosticsWithoutLegacyFacts, failures);
+      testExhaustiveTypedKindDiagnostics, failures);
   return failures == 0 ? 0 : 1;
 }

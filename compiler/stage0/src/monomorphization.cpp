@@ -158,7 +158,7 @@ public:
                      "[" + type(value.referent) + "]";
             },
             [&](const HirFunctionType &value) {
-              std::string result = value.variadic ? "fnv[" : "fn[";
+              std::string result = value.variadic ? "variadic[" : "fun[";
               for (const auto parameter : value.parameters)
                 result += type(parameter) + ";";
               return result + "]->" + type(value.result);
@@ -208,7 +208,7 @@ std::string functionKey(const SemanticIrModule &module, HirFunctionId function,
                         const std::optional<MonomorphizationMethodOwner>
                             &methodOwner = std::nullopt) {
   Canonicalizer canonical(module);
-  std::string result = "fn:";
+  std::string result = "fun:";
   for (const auto &segment : module.hir.path.segments)
     result += escape(segment) + "/";
   const auto *node = findFunction(module, function);

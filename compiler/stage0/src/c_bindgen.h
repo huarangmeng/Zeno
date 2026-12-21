@@ -37,7 +37,6 @@ struct CBindgenDiagnostic {
 
 struct CBindgenOptions {
   std::string clangPath;
-  std::string moduleName = "bindings.raw";
   std::string targetTriple;
   std::string languageStandard = "c17";
   std::vector<std::filesystem::path> includePaths;

@@ -29,13 +29,12 @@ void expect(bool condition, std::string_view message) {
 }
 
 AstOrigin origin(std::string owner) {
-  return AstOrigin{"typed_ast_test.zn", "test", std::move(owner), 1, 1};
+  return AstOrigin{"TypedAstTest.zn", "test", std::move(owner), 1, 1};
 }
 
 ExpressionNode expression(std::string owner, std::string id,
-                          ExpressionKind kind, std::string fact) {
-  return {origin(std::move(owner)), ExpressionId{std::move(id)}, kind,
-          std::move(fact)};
+                          ExpressionKind kind) {
+  return {origin(std::move(owner)), ExpressionId{std::move(id)}, kind};
 }
 
 ExpressionBodyNode body(std::string owner, std::string id,
@@ -168,286 +167,18 @@ SourceEdge sourceEdge(std::string owner, std::string parent,
           SourceId{std::move(child)}, std::move(role), index};
 }
 
-struct ExpressionKindCase {
-  std::string_view fact;
-  ExpressionKind kind;
-  std::string_view legacy;
-};
-
-constexpr std::array expressionKindCases{
-    ExpressionKindCase{"not-a-known-fact", ExpressionKind::Unknown,
-                       "unknown"},
-    ExpressionKindCase{"assignment:=", ExpressionKind::Assignment,
-                       "assignment"},
-    ExpressionKindCase{"binary:+", ExpressionKind::Binary, "binary"},
-    ExpressionKindCase{"compare:==", ExpressionKind::Compare, "compare"},
-    ExpressionKindCase{"name:value", ExpressionKind::Name, "name"},
-    ExpressionKindCase{"int-literal:42", ExpressionKind::LiteralInt,
-                       "literal-int"},
-    ExpressionKindCase{"float-literal:1.5", ExpressionKind::LiteralFloat,
-                       "literal-float"},
-    ExpressionKindCase{"bool-literal:true", ExpressionKind::LiteralBool,
-                       "literal-bool"},
-    ExpressionKindCase{"char-literal", ExpressionKind::LiteralChar,
-                       "literal-char"},
-    ExpressionKindCase{"string-literal", ExpressionKind::LiteralString,
-                       "literal-string"},
-    ExpressionKindCase{"call:run", ExpressionKind::Call, "call"},
-    ExpressionKindCase{"method-call:push", ExpressionKind::MethodCall,
-                       "method-call"},
-    ExpressionKindCase{"type-static-call:new", ExpressionKind::TypeStaticCall,
-                       "type-static-call"},
-    ExpressionKindCase{"variant-value:Some", ExpressionKind::VariantValue,
-                       "variant-value"},
-    ExpressionKindCase{"variant-literal:None", ExpressionKind::VariantLiteral,
-                       "variant-literal"},
-    ExpressionKindCase{"field:length", ExpressionKind::Field, "field-access"},
-    ExpressionKindCase{"index:0", ExpressionKind::Index, "index"},
-    ExpressionKindCase{"tuple", ExpressionKind::Tuple, "tuple"},
-    ExpressionKindCase{"unit", ExpressionKind::Unit, "unit"},
-    ExpressionKindCase{"paren", ExpressionKind::Paren, "paren"},
-    ExpressionKindCase{"block", ExpressionKind::Block, "block"},
-    ExpressionKindCase{"closure:move", ExpressionKind::Closure, "closure"},
-    ExpressionKindCase{"async-block", ExpressionKind::AsyncBlock,
-                       "async-block"},
-    ExpressionKindCase{"trust-block", ExpressionKind::TrustBlock,
-                       "trust-block"},
-    ExpressionKindCase{"await:future", ExpressionKind::Await, "await"},
-    ExpressionKindCase{"try:result", ExpressionKind::Try, "try"},
-    ExpressionKindCase{"return-expr:value", ExpressionKind::Return, "return"},
-    ExpressionKindCase{"range:closed", ExpressionKind::Range, "range"},
-    ExpressionKindCase{"cast:I64", ExpressionKind::Cast, "cast"},
-    ExpressionKindCase{"prefix:-", ExpressionKind::Prefix, "prefix"},
-    ExpressionKindCase{"move:value", ExpressionKind::Move, "access-move"},
-    ExpressionKindCase{"mut:value", ExpressionKind::Mut, "access-mut"},
-    ExpressionKindCase{"if-expr", ExpressionKind::If, "if-expr"},
-    ExpressionKindCase{"while-expr", ExpressionKind::While, "while-expr"},
-    ExpressionKindCase{"for-expr", ExpressionKind::For, "for-expr"},
-    ExpressionKindCase{"match:move", ExpressionKind::Match, "match"},
-    ExpressionKindCase{"struct-literal:Point", ExpressionKind::StructLiteral,
-                       "struct-literal"},
-};
-
-static_assert(expressionKindCases.size() ==
-              static_cast<std::size_t>(ExpressionKind::StructLiteral) + 1);
-
-struct StatementKindCase {
-  std::string_view text;
-  StatementKind kind;
-  std::string_view legacy;
-};
-
-constexpr std::array statementKindCases{
-    StatementKindCase{"future-statement", StatementKind::Unknown, "unknown"},
-    StatementKindCase{"expr", StatementKind::Expr, "expr"},
-    StatementKindCase{"return", StatementKind::Return, "return"},
-    StatementKindCase{"val", StatementKind::Val, "val"},
-    StatementKindCase{"var", StatementKind::Var, "var"},
-    StatementKindCase{"const", StatementKind::Const, "const"},
-    StatementKindCase{"assign", StatementKind::Assignment, "assign"},
-    StatementKindCase{"if", StatementKind::If, "if"},
-    StatementKindCase{"if-pattern", StatementKind::IfPattern, "if-pattern"},
-    StatementKindCase{"else", StatementKind::Else, "else"},
-    StatementKindCase{"while", StatementKind::While, "while"},
-    StatementKindCase{"while-pattern", StatementKind::WhilePattern,
-                      "while-pattern"},
-    StatementKindCase{"for", StatementKind::For, "for"},
-    StatementKindCase{"match", StatementKind::Match, "match"},
-    StatementKindCase{"match-arm", StatementKind::MatchArm, "match-arm"},
-    StatementKindCase{"try", StatementKind::Try, "try"},
-    StatementKindCase{"break", StatementKind::Break, "break"},
-    StatementKindCase{"continue", StatementKind::Continue, "continue"},
-    StatementKindCase{"block", StatementKind::Block, "block"},
-};
-
-static_assert(statementKindCases.size() ==
-              static_cast<std::size_t>(StatementKind::Block) + 1);
-
-struct StatementBodyKindCase {
-  std::string_view text;
-  StatementBodyKind kind;
-  std::string_view legacy;
-};
-
-constexpr std::array statementBodyKindCases{
-    StatementBodyKindCase{"future-body", StatementBodyKind::Unknown,
-                          "unknown"},
-    StatementBodyKindCase{"function-body", StatementBodyKind::Function,
-                          "function"},
-    StatementBodyKindCase{"block-body", StatementBodyKind::Block, "block"},
-    StatementBodyKindCase{"closure-body", StatementBodyKind::Closure,
-                          "closure"},
-    StatementBodyKindCase{"async-body", StatementBodyKind::Async, "async"},
-    StatementBodyKindCase{"trust-body", StatementBodyKind::Trust, "trust"},
-    StatementBodyKindCase{"control-body", StatementBodyKind::Control,
-                          "control"},
-};
-
-static_assert(statementBodyKindCases.size() ==
-              static_cast<std::size_t>(StatementBodyKind::Control) + 1);
-
-template <typename Kind> struct TypedKindCase {
-  std::string_view text;
-  Kind kind;
-  std::string_view legacy;
-};
-
-constexpr std::array declarationKindCases{
-    TypedKindCase{"future", DeclarationKind::Unknown, "unknown"},
-    TypedKindCase{"module", DeclarationKind::Module, "module"},
-    TypedKindCase{"import", DeclarationKind::Import, "import"},
-    TypedKindCase{"const", DeclarationKind::Const, "const"},
-    TypedKindCase{"static", DeclarationKind::Static, "static"},
-    TypedKindCase{"enum", DeclarationKind::Enum, "enum"},
-    TypedKindCase{"struct", DeclarationKind::Struct, "struct"},
-    TypedKindCase{"interface", DeclarationKind::Interface, "interface"},
-    TypedKindCase{"impl", DeclarationKind::Impl, "impl"},
-    TypedKindCase{"function", DeclarationKind::Function, "function"},
-    TypedKindCase{"type-alias", DeclarationKind::TypeAlias, "type-alias"},
-    TypedKindCase{"extern", DeclarationKind::Extern, "extern"},
-    TypedKindCase{"enum-variant", DeclarationKind::EnumVariant,
-                  "enum-variant"},
-    TypedKindCase{"enum-variant-payload", DeclarationKind::EnumVariantPayload,
-                  "enum-variant-payload"},
-    TypedKindCase{"enum-variant-field", DeclarationKind::EnumVariantField,
-                  "enum-variant-field"},
-    TypedKindCase{"struct-field", DeclarationKind::StructField,
-                  "struct-field"},
-    TypedKindCase{"interface-field", DeclarationKind::InterfaceField,
-                  "interface-field"},
-    TypedKindCase{"interface-method", DeclarationKind::InterfaceMethod,
-                  "interface-method"},
-    TypedKindCase{"impl-method", DeclarationKind::ImplMethod, "impl-method"},
-    TypedKindCase{"impl-const", DeclarationKind::ImplConst, "impl-const"},
-    TypedKindCase{"destroy", DeclarationKind::Destroy, "destroy"},
-    TypedKindCase{"value-parameter", DeclarationKind::ValueParameter,
-                  "value-parameter"},
-    TypedKindCase{"receiver-parameter", DeclarationKind::ReceiverParameter,
-                  "receiver-parameter"},
-    TypedKindCase{"type-generic-parameter",
-                  DeclarationKind::TypeGenericParameter,
-                  "type-generic-parameter"},
-    TypedKindCase{"const-generic-parameter",
-                  DeclarationKind::ConstGenericParameter,
-                  "const-generic-parameter"},
-};
-
-constexpr std::array typeKindCases{
-    TypedKindCase{"future", TypeKind::Unknown, "unknown"},
-    TypedKindCase{"path", TypeKind::Path, "path"},
-    TypedKindCase{"generic", TypeKind::Generic, "generic"},
-    TypedKindCase{"tuple", TypeKind::Tuple, "tuple"},
-    TypedKindCase{"array", TypeKind::Array, "array"},
-    TypedKindCase{"reference", TypeKind::Reference, "reference"},
-    TypedKindCase{"self", TypeKind::Self, "self"},
-    TypedKindCase{"unit", TypeKind::Unit, "unit"},
-};
-
-constexpr std::array patternKindCases{
-    TypedKindCase{"future", PatternKind::Unknown, "unknown"},
-    TypedKindCase{"wildcard", PatternKind::Wildcard, "wildcard"},
-    TypedKindCase{"binding", PatternKind::Binding, "binding"},
-    TypedKindCase{"literal", PatternKind::Literal, "literal"},
-    TypedKindCase{"tuple", PatternKind::Tuple, "tuple"},
-    TypedKindCase{"struct", PatternKind::Struct, "struct"},
-    TypedKindCase{"variant", PatternKind::Variant, "variant"},
-    TypedKindCase{"range", PatternKind::Range, "range"},
-    TypedKindCase{"or", PatternKind::Or, "or"},
-};
-
-static_assert(declarationKindCases.size() ==
-              static_cast<std::size_t>(DeclarationKind::ConstGenericParameter) +
-                  1);
-static_assert(typeKindCases.size() ==
-              static_cast<std::size_t>(TypeKind::Unit) + 1);
-static_assert(patternKindCases.size() ==
-              static_cast<std::size_t>(PatternKind::Or) + 1);
-
-void testExpressionKindClassificationAndLegacyNames() {
-  for (const auto &test : expressionKindCases) {
-    const auto classified = classifyExpressionFact(test.fact);
-    if (classified != test.kind) {
-      throw TestFailure("classification mismatch for fact '" +
-                        std::string(test.fact) + "'");
-    }
-    if (legacyExpressionKind(test.kind) != test.legacy) {
-      throw TestFailure("legacy name mismatch for fact '" +
-                        std::string(test.fact) + "'");
-    }
-  }
-
-  expect(classifyExpressionFact("call-expr") == ExpressionKind::Call,
-         "call-expr alias should classify as a call");
-  expect(classifyExpressionFact("closure") == ExpressionKind::Closure,
-         "bare closure alias should classify as a closure");
-  expect(classifyExpressionFact("match") == ExpressionKind::Match,
-         "bare match alias should classify as a match");
-}
-
-void testLegacyNodePreservesDetailedFacts() {
-  const auto match = expression("owner", "match", ExpressionKind::Match,
-                                "match:move");
-  expect(classifyExpressionFact(match.fact) == ExpressionKind::Match,
-         "match:move must not classify as an access move");
-  expect(legacyExpressionKind(match) == "match:move",
-         "match detail should survive legacy conversion");
-
-  const auto unknown = expression("owner", "unknown", ExpressionKind::Unknown,
-                                  "future-expression:detail");
-  expect(legacyExpressionKind(unknown) == "future-expression:detail",
-         "unknown node facts should survive legacy conversion");
-
-  const auto move =
-      expression("owner", "move", ExpressionKind::Move, "move:value");
-  expect(legacyExpressionKind(move) == "access-move",
-         "ordinary move nodes should retain their legacy kind");
-}
-
-void testExplicitExpressionKindsOverrideCompatibilityFacts() {
-  struct ExplicitKindCase {
-    ExpressionKind kind;
-    std::string_view legacy;
-  };
-  constexpr std::array cases{
-      ExplicitKindCase{ExpressionKind::Name, "name"},
-      ExplicitKindCase{ExpressionKind::LiteralInt, "literal-int"},
-      ExplicitKindCase{ExpressionKind::Unit, "unit"},
-      ExplicitKindCase{ExpressionKind::Paren, "paren"},
-      ExplicitKindCase{ExpressionKind::Await, "await"},
-      ExplicitKindCase{ExpressionKind::Try, "try"},
-      ExplicitKindCase{ExpressionKind::Prefix, "prefix"},
-      ExplicitKindCase{ExpressionKind::Binary, "binary"},
-      ExplicitKindCase{ExpressionKind::Compare, "compare"},
-      ExplicitKindCase{ExpressionKind::Range, "range"},
-      ExplicitKindCase{ExpressionKind::Assignment, "assignment"},
-  };
-
-  for (std::size_t index = 0; index < cases.size(); ++index) {
-    const auto node = expression("owner",
-                                 "e" + std::to_string(index) + "_" +
-                                     std::to_string(index + 1),
-                                 cases[index].kind,
-                                 "future-expression:compatibility-only");
-    expect(legacyExpressionKind(node) == cases[index].legacy,
-           "an explicit expression kind must not be inferred from its fact");
-  }
-}
-
 void testStructuredSemanticPayloads() {
   ExpressionNode literal = expression(
-      "payload", "literal", ExpressionKind::LiteralInt,
-      "fact-is-deliberately-not-semantic");
+      "payload", "literal", ExpressionKind::LiteralInt);
   literal.literal = AstLiteral{std::int64_t{42}, "I32"};
   literal.type = TypeId{"i32"};
 
   ExpressionNode operation = expression(
-      "payload", "compare", ExpressionKind::Compare,
-      "binary:+ would describe the wrong operator");
+      "payload", "compare", ExpressionKind::Compare);
   operation.operation = ExpressionOperator::Equal;
 
   ExpressionNode name = expression(
-      "payload", "name", ExpressionKind::Name,
-      "name:also_not_the_structured_name");
+      "payload", "name", ExpressionKind::Name);
   name.name = AstName{"answer"};
   name.path = AstPath{true,
                       {AstName{"core"}, AstName{"option"}, AstName{"Some"}}};
@@ -458,7 +189,7 @@ void testStructuredSemanticPayloads() {
   appendExpressionGraph(expressions, operation);
   appendExpressionGraph(expressions, name);
   auto argument = expressionEdge("payload", "compare", "literal",
-                                 "legacy-role-is-not-consumed");
+                                 "unused-role-is-not-consumed");
   argument.childRole = AstChildRole{AstChildRoleKind::Argument, 2,
                                     AstName{"value"}};
   appendExpressionGraph(expressions, argument);
@@ -473,7 +204,7 @@ void testStructuredSemanticPayloads() {
                  std::optional{ExpressionOperator::Equal} &&
              expressionOperatorName(*expressions.nodes[1].operation) ==
                  "equal",
-         "operators must be represented independently from compatibility facts");
+         "comparison operators must retain their structured identity");
   expect(expressions.nodes[2].name ==
                  std::optional<AstName>{AstName{"answer"}} &&
              expressions.nodes[2].path->absolute &&
@@ -490,7 +221,7 @@ void testStructuredSemanticPayloads() {
 
   TypeGraph types;
   TypeNode pathType =
-      typeNode("payload", "option", TypeKind::Path, "legacy::text");
+      typeNode("payload", "option", TypeKind::Path, "unresolved::text");
   pathType.path = AstPath{false,
                           {AstName{"std"}, AstName{"option"}, AstName{"Option"}}};
   pathType.resolvedType = TypeId{"option-decl"};
@@ -498,7 +229,7 @@ void testStructuredSemanticPayloads() {
   appendTypeGraph(types,
                   typeNode("payload", "argument", TypeKind::Path, "I32"));
   auto typeArgument =
-      typeEdge("payload", "option", "argument", "legacy-argument", 0);
+      typeEdge("payload", "option", "argument", "unused-argument", 0);
   typeArgument.childRole =
       AstChildRole{AstChildRoleKind::TypeArgument, 0, std::nullopt};
   appendTypeGraph(types, typeArgument);
@@ -521,11 +252,11 @@ void testStructuredSemanticPayloads() {
   appendPatternGraph(patterns, range);
 
   PatternNode variant = patternNode("payload", "variant", PatternKind::Variant,
-                                    "legacy.variant");
+                                    "unresolved.variant");
   variant.binding = AstName{"payload"};
   variant.path = AstPath{false, {AstName{"Maybe"}, AstName{"Some"}}};
   appendPatternGraph(patterns, variant);
-  auto field = patternEdge("payload", "variant", "range", "legacy-field", 0);
+  auto field = patternEdge("payload", "variant", "range", "unused-field", 0);
   field.childRole =
       AstChildRole{AstChildRoleKind::Field, 0, AstName{"value"}};
   appendPatternGraph(patterns, field);
@@ -624,37 +355,26 @@ void testStructuredPayloadEnumNamesAreComplete() {
 }
 
 void testTypedProjectionKindsAndTopology() {
-  constexpr std::string_view compatibilityOnly =
-      "future-expression:compatibility-only";
   struct ProjectionCase {
     std::string_view id;
     ExpressionKind kind;
-    std::string_view legacy;
   };
   constexpr std::array projectionCases{
-      ProjectionCase{"direct", ExpressionKind::Call, "call"},
-      ProjectionCase{"indirect", ExpressionKind::Call, "call"},
-      ProjectionCase{"method", ExpressionKind::MethodCall, "method-call"},
-      ProjectionCase{"static", ExpressionKind::TypeStaticCall,
-                     "type-static-call"},
-      ProjectionCase{"field", ExpressionKind::Field, "field-access"},
-      ProjectionCase{"index", ExpressionKind::Index, "index"},
-      ProjectionCase{"tuple", ExpressionKind::Tuple, "tuple"},
-      ProjectionCase{"struct", ExpressionKind::StructLiteral,
-                     "struct-literal"},
-      ProjectionCase{"variant-literal", ExpressionKind::VariantLiteral,
-                     "variant-literal"},
-      ProjectionCase{"variant-value", ExpressionKind::VariantValue,
-                     "variant-value"},
+      ProjectionCase{"direct", ExpressionKind::Call},
+      ProjectionCase{"indirect", ExpressionKind::Call},
+      ProjectionCase{"method", ExpressionKind::MethodCall},
+      ProjectionCase{"static", ExpressionKind::TypeStaticCall},
+      ProjectionCase{"field", ExpressionKind::Field},
+      ProjectionCase{"index", ExpressionKind::Index},
+      ProjectionCase{"tuple", ExpressionKind::Tuple},
+      ProjectionCase{"struct", ExpressionKind::StructLiteral},
+      ProjectionCase{"variant-literal", ExpressionKind::VariantLiteral},
+      ProjectionCase{"variant-value", ExpressionKind::VariantValue},
   };
 
   ExpressionGraph graph;
   for (const auto &test : projectionCases) {
-    const auto node = expression("projection", std::string(test.id), test.kind,
-                                 std::string(compatibilityOnly));
-    expect(legacyExpressionKind(node) == test.legacy,
-           "projection kind must be explicit when its compatibility fact "
-           "disagrees");
+    const auto node = expression("projection", std::string(test.id), test.kind);
     appendExpressionGraph(graph, node);
   }
 
@@ -669,8 +389,7 @@ void testTypedProjectionKindsAndTopology() {
   for (const std::string_view id : childIds) {
     appendExpressionGraph(
         graph,
-        expression("projection", std::string(id), ExpressionKind::Name,
-                   std::string(compatibilityOnly)));
+        expression("projection", std::string(id), ExpressionKind::Name));
   }
 
   const auto addEdge = [&](std::string parent, std::string child,
@@ -747,37 +466,30 @@ void testTypedProjectionKindsAndTopology() {
 }
 
 void testTypedControlAndBodySourceTopology() {
-  constexpr std::string_view compatibilityOnly =
-      "future-expression:compatibility-only";
   struct KindCase {
     std::string_view id;
     ExpressionKind kind;
-    std::string_view legacy;
   };
   constexpr std::array kindCases{
-      KindCase{"block", ExpressionKind::Block, "block"},
-      KindCase{"async", ExpressionKind::AsyncBlock, "async-block"},
-      KindCase{"trust", ExpressionKind::TrustBlock, "trust-block"},
-      KindCase{"closure-block", ExpressionKind::Closure, "closure"},
-      KindCase{"closure-expr", ExpressionKind::Closure, "closure"},
-      KindCase{"if", ExpressionKind::If, "if-expr"},
-      KindCase{"while", ExpressionKind::While, "while-expr"},
-      KindCase{"for", ExpressionKind::For, "for-expr"},
-      KindCase{"match", ExpressionKind::Match, "match"},
-      KindCase{"block-arg", ExpressionKind::Block, "block"},
+      KindCase{"block", ExpressionKind::Block},
+      KindCase{"async", ExpressionKind::AsyncBlock},
+      KindCase{"trust", ExpressionKind::TrustBlock},
+      KindCase{"closure-block", ExpressionKind::Closure},
+      KindCase{"closure-expr", ExpressionKind::Closure},
+      KindCase{"if", ExpressionKind::If},
+      KindCase{"while", ExpressionKind::While},
+      KindCase{"for", ExpressionKind::For},
+      KindCase{"match", ExpressionKind::Match},
+      KindCase{"block-arg", ExpressionKind::Block},
   };
 
   ExpressionGraph graph;
   for (const auto &test : kindCases) {
-    const auto node = expression("control", std::string(test.id), test.kind,
-                                 std::string(compatibilityOnly));
-    expect(legacyExpressionKind(node) == test.legacy,
-           "control/body kind must come from the typed source node");
+    const auto node = expression("control", std::string(test.id), test.kind);
     appendExpressionGraph(graph, node);
   }
   appendExpressionGraph(
-      graph, expression("control", "call", ExpressionKind::Call,
-                        std::string(compatibilityOnly)));
+      graph, expression("control", "call", ExpressionKind::Call));
 
   constexpr std::array expressionChildren{
       "closure-value", "condition", "pattern-value", "iterable",
@@ -786,8 +498,7 @@ void testTypedControlAndBodySourceTopology() {
   for (const std::string_view id : expressionChildren) {
     appendExpressionGraph(
         graph,
-        expression("control", std::string(id), ExpressionKind::Name,
-                   std::string(compatibilityOnly)));
+        expression("control", std::string(id), ExpressionKind::Name));
   }
 
   const auto addExpressionEdge = [&](std::string parent, std::string child,
@@ -885,12 +596,12 @@ void testTypedControlAndBodySourceTopology() {
 void testAppendIndividualGraphElements() {
   ExpressionGraph graph;
   appendExpressionGraph(
-      graph, expression("owner", "match", ExpressionKind::Match, "match:move"));
+      graph, expression("owner", "match", ExpressionKind::Match));
   appendExpressionGraph(graph, body("owner", "body", "match", "arm"));
   appendExpressionGraph(graph, bodyEdge("owner", "match", "body", "body"));
 
   expect(graph.nodes.size() == 1 && graph.nodes.front().id.value == "match" &&
-             graph.nodes.front().fact == "match:move",
+             graph.nodes.front().kind == ExpressionKind::Match,
          "appending an expression should preserve its fields");
   expect(graph.bodyNodes.size() == 1 &&
              graph.bodyNodes.front().id.value == "body" &&
@@ -907,13 +618,11 @@ void testAppendIndividualGraphElements() {
 void testAppendGraphByCopyAndMove() {
   ExpressionGraph destination;
   appendExpressionGraph(destination,
-                        expression("owner", "seed", ExpressionKind::Unit,
-                                   "unit"));
+                        expression("owner", "seed", ExpressionKind::Unit));
 
   ExpressionGraph copied;
   appendExpressionGraph(copied,
-                        expression("owner", "copy", ExpressionKind::Name,
-                                   "name:copy"));
+                        expression("owner", "copy", ExpressionKind::Name));
   appendExpressionGraph(copied, body("owner", "copy-body", "copy", "body"));
   appendExpressionGraph(
       copied, expressionEdge("owner", "copy", "copy", "self-test"));
@@ -932,7 +641,7 @@ void testAppendGraphByCopyAndMove() {
 
   ExpressionGraph moved;
   appendExpressionGraph(
-      moved, expression("owner", "moved", ExpressionKind::Match, "match:move"));
+      moved, expression("owner", "moved", ExpressionKind::Match));
   appendExpressionGraph(moved,
                         body("owner", "moved-body", "moved", "body"));
   appendExpressionGraph(
@@ -941,7 +650,7 @@ void testAppendGraphByCopyAndMove() {
   appendExpressionGraph(destination, std::move(moved));
   expect(destination.nodes.size() == 3 &&
              destination.nodes.back().id.value == "moved" &&
-             destination.nodes.back().fact == "match:move" &&
+             destination.nodes.back().kind == ExpressionKind::Match &&
              destination.bodyNodes.back().id.value == "moved-body" &&
              std::get<ExpressionBodyId>(destination.edges.back().child).value ==
                  "moved-body",
@@ -951,9 +660,9 @@ void testAppendGraphByCopyAndMove() {
 void testOwnerScopedIdsDoNotCollide() {
   ExpressionGraph graph;
   appendExpressionGraph(
-      graph, expression("first", "shared", ExpressionKind::Unit, "unit"));
+      graph, expression("first", "shared", ExpressionKind::Unit));
   appendExpressionGraph(
-      graph, expression("second", "shared", ExpressionKind::Unit, "unit"));
+      graph, expression("second", "shared", ExpressionKind::Unit));
   appendExpressionGraph(graph, body("first", "body", "shared", "body"));
   appendExpressionGraph(graph, body("second", "body", "shared", "body"));
 
@@ -970,17 +679,17 @@ void testSameOwnerNodeIdCollisions() {
   ExpressionGraph duplicateExpressions;
   appendExpressionGraph(
       duplicateExpressions,
-      expression("owner", "duplicate", ExpressionKind::Unit, "unit"));
+      expression("owner", "duplicate", ExpressionKind::Unit));
   appendExpressionGraph(
       duplicateExpressions,
-      expression("owner", "duplicate", ExpressionKind::Unit, "unit"));
+      expression("owner", "duplicate", ExpressionKind::Unit));
   expect(verifyExpressionGraph(duplicateExpressions).nodeIdCollisions == 1,
          "duplicate expression IDs in one owner should collide");
 
   ExpressionGraph duplicateBodies;
   appendExpressionGraph(
       duplicateBodies,
-      expression("owner", "parent", ExpressionKind::Block, "block"));
+      expression("owner", "parent", ExpressionKind::Block));
   appendExpressionGraph(duplicateBodies,
                         body("owner", "duplicate", "parent", "first"));
   appendExpressionGraph(duplicateBodies,
@@ -991,7 +700,7 @@ void testSameOwnerNodeIdCollisions() {
   ExpressionGraph expressionBodyCollision;
   appendExpressionGraph(
       expressionBodyCollision,
-      expression("owner", "shared", ExpressionKind::Block, "block"));
+      expression("owner", "shared", ExpressionKind::Block));
   appendExpressionGraph(expressionBodyCollision,
                         body("owner", "shared", "shared", "body"));
   const auto verification = verifyExpressionGraph(expressionBodyCollision);
@@ -1004,7 +713,7 @@ void testSameOwnerNodeIdCollisions() {
 void testDanglingParentsAndChildren() {
   ExpressionGraph graph;
   appendExpressionGraph(
-      graph, expression("owner", "root", ExpressionKind::Block, "block"));
+      graph, expression("owner", "root", ExpressionKind::Block));
   appendExpressionGraph(graph,
                         body("owner", "orphan-body", "missing", "body"));
   appendExpressionGraph(
@@ -1026,14 +735,11 @@ void testDanglingParentsAndChildren() {
 ExpressionGraph assignmentGraph(bool includeValue, bool duplicateTarget) {
   ExpressionGraph graph;
   appendExpressionGraph(
-      graph, expression("owner", "assign", ExpressionKind::Assignment,
-                        "assignment:="));
+      graph, expression("owner", "assign", ExpressionKind::Assignment));
   appendExpressionGraph(
-      graph, expression("owner", "target", ExpressionKind::Name,
-                        "name:target"));
+      graph, expression("owner", "target", ExpressionKind::Name));
   appendExpressionGraph(
-      graph, expression("owner", "value", ExpressionKind::LiteralInt,
-                        "int-literal:1"));
+      graph, expression("owner", "value", ExpressionKind::LiteralInt));
   appendExpressionGraph(
       graph, expressionEdge("owner", "assign", "target", "target"));
   if (duplicateTarget) {
@@ -1067,59 +773,6 @@ void testAssignmentShapes() {
   expect(duplicate.topologyAccepted() &&
              !duplicate.assignmentShapesAccepted() && !duplicate.accepted(),
          "a duplicate assignment edge should fail only shape verification");
-}
-
-void testStatementKindClassification() {
-  for (const auto &test : statementKindCases) {
-    if (classifyStatementKind(test.text) != test.kind) {
-      throw TestFailure("statement classification mismatch for '" +
-                        std::string(test.text) + "'");
-    }
-    if (legacyStatementKind(test.kind) != test.legacy) {
-      throw TestFailure("legacy statement name mismatch for '" +
-                        std::string(test.text) + "'");
-    }
-
-    const std::string prefixed = "stmt." + std::string(test.text);
-    if (classifyStatementKind(prefixed) != test.kind) {
-      throw TestFailure("prefixed statement classification mismatch for '" +
-                        prefixed + "'");
-    }
-  }
-
-  expect(classifyStatementKind("assignment") == StatementKind::Assignment &&
-             classifyStatementKind("stmt.assignment") ==
-                 StatementKind::Assignment,
-         "assignment aliases should classify as assignment statements");
-  expect(classifyStatementKind("stmt.pattern-val") == StatementKind::Val &&
-             classifyStatementKind("stmt.pattern-var") == StatementKind::Var,
-         "destructuring binding nodes should retain binding kinds");
-}
-
-void testStatementBodyKindClassification() {
-  for (const auto &test : statementBodyKindCases) {
-    if (classifyStatementBodyKind(test.text) != test.kind) {
-      throw TestFailure("statement body classification mismatch for '" +
-                        std::string(test.text) + "'");
-    }
-    if (legacyStatementBodyKind(test.kind) != test.legacy) {
-      throw TestFailure("legacy statement body name mismatch for '" +
-                        std::string(test.text) + "'");
-    }
-
-    const std::string prefixed = "ast." + std::string(test.text);
-    if (classifyStatementBodyKind(prefixed) != test.kind) {
-      throw TestFailure(
-          "prefixed statement body classification mismatch for '" + prefixed +
-          "'");
-    }
-  }
-
-  expect(classifyStatementBodyKind("function") ==
-                 StatementBodyKind::Function &&
-             classifyStatementBodyKind("control") ==
-                 StatementBodyKind::Control,
-         "bare statement body names should classify");
 }
 
 void testAppendIndividualStatementGraphElements() {
@@ -1319,7 +972,7 @@ void testStatementIndexesAreScopedToBody() {
 
   StatementGraph duplicate;
   appendStatementGraph(
-      duplicate, statement("owner", "left", StatementKind::Val, 4));
+      duplicate, statement("owner", "left", StatementKind::Let, 4));
   appendStatementGraph(
       duplicate, statement("owner", "right", StatementKind::Var, 4));
   appendStatementGraph(
@@ -1337,56 +990,6 @@ void testStatementIndexesAreScopedToBody() {
              !duplicateVerification.statementIndexesAccepted() &&
              !duplicateVerification.accepted(),
          "duplicate indexes should fail only statement index verification");
-}
-
-void testDeclarationTypeAndPatternClassification() {
-  for (const auto &test : declarationKindCases) {
-    expect(classifyDeclarationKind(test.text) == test.kind,
-           "declaration kind classification should cover V0.1 declarations");
-    expect(legacyDeclarationKind(test.kind) == test.legacy,
-           "declaration legacy kind should be stable");
-    expect(classifyDeclarationKind("decl." + std::string(test.text)) ==
-               test.kind,
-           "prefixed declaration kinds should classify");
-  }
-  expect(classifyDeclarationKind("fn") == DeclarationKind::Function &&
-             classifyDeclarationKind("type") == DeclarationKind::TypeAlias &&
-             classifyDeclarationKind("extern-block") ==
-                 DeclarationKind::Extern &&
-             classifyDeclarationKind("variant") ==
-                 DeclarationKind::EnumVariant &&
-             classifyDeclarationKind("variant-payload") ==
-                 DeclarationKind::EnumVariantPayload &&
-             classifyDeclarationKind("variant-field") ==
-                 DeclarationKind::EnumVariantField &&
-             classifyDeclarationKind("param") ==
-                 DeclarationKind::ValueParameter &&
-             classifyDeclarationKind("receiver") ==
-                 DeclarationKind::ReceiverParameter &&
-             classifyDeclarationKind("generic-param") ==
-                 DeclarationKind::TypeGenericParameter,
-         "declaration grammar aliases should classify");
-
-  for (const auto &test : typeKindCases) {
-    expect(classifyTypeKind(test.text) == test.kind,
-           "type kind classification should cover V0.1 types");
-    expect(legacyTypeKind(test.kind) == test.legacy,
-           "type legacy kind should be stable");
-    expect(classifyTypeKind("type." + std::string(test.text)) == test.kind,
-           "prefixed type kinds should classify");
-  }
-  expect(classifyTypeKind("ref") == TypeKind::Reference,
-         "ref should classify as a reference type");
-
-  for (const auto &test : patternKindCases) {
-    expect(classifyPatternKind(test.text) == test.kind,
-           "pattern kind classification should cover V0.1 patterns");
-    expect(legacyPatternKind(test.kind) == test.legacy,
-           "pattern legacy kind should be stable");
-    expect(classifyPatternKind("pattern." + std::string(test.text)) ==
-               test.kind,
-           "prefixed pattern kinds should classify");
-  }
 }
 
 TypeGraph completeTypeGraph(std::string ownerName) {
@@ -1451,7 +1054,7 @@ DeclarationGraph completeDeclarationGraph(std::string ownerName) {
   DeclarationGraph graph;
   appendDeclarationGraph(graph, declaration(ownerName, "module",
                                              DeclarationKind::Module, "sample"));
-  appendDeclarationGraph(graph, declaration(ownerName, "import",
+  appendDeclarationGraph(graph, declaration(ownerName, "use",
                                              DeclarationKind::Import,
                                              "core::prelude"));
   appendDeclarationGraph(
@@ -1528,7 +1131,7 @@ DeclarationGraph completeDeclarationGraph(std::string ownerName) {
                          TypeId{"path"}));
 
   constexpr std::array<std::string_view, 10> children{
-      "import", "const", "static", "enum", "struct",
+      "use", "const", "static", "enum", "struct",
       "interface", "impl", "function", "alias", "extern"};
   for (std::size_t index = 0; index < children.size(); ++index) {
     appendDeclarationGraph(
@@ -1580,7 +1183,7 @@ void testCompleteDeclarationTypeAndPatternGraphs() {
   StatementGraph statements;
   appendStatementGraph(
       statements,
-      statement("owner", "typed-binding", StatementKind::Val, 0,
+      statement("owner", "typed-binding", StatementKind::Let, 0,
                 std::nullopt, "value", "I32", "value"));
   statements.nodes.back().typeId = TypeId{"path"};
   statements.nodes.back().patternId = PatternId{"binding"};
@@ -1610,13 +1213,13 @@ void testCompleteDeclarationTypeAndPatternGraphs() {
   }
   expect(verification.declarations.declarationNodes == 24 &&
              verification.declarations.edges == 23,
-         "complete declaration graph should cover every V0.1 declaration and "
+         "complete declaration graph should cover each supported declaration and "
          "nested declaration entity");
   expect(verification.types.typeNodes == 7 && verification.types.edges == 5,
-         "complete type graph should cover every V0.1 type shape");
+         "complete type graph should cover each supported type shape");
   expect(verification.patterns.patternNodes == 8 &&
              verification.patterns.edges == 6,
-         "complete pattern graph should cover every V0.1 pattern shape");
+         "complete pattern graph should cover each supported pattern shape");
   expect(verification.statements.statementNodes == 1 &&
              verification.danglingStatementTypes == 0 &&
              verification.danglingStatementPatterns == 0,
@@ -1793,7 +1396,7 @@ void testTypedGraphCrossReferences() {
   StatementGraph statements;
   appendStatementGraph(
       statements,
-      statement("owner", "binding", StatementKind::Val, 0, std::nullopt,
+      statement("owner", "binding", StatementKind::Let, 0, std::nullopt,
                 "value", "Missing", "Missing(value)"));
   statements.nodes.back().typeId = TypeId{"missing-statement-type"};
   statements.nodes.back().patternId = PatternId{"missing-statement-pattern"};
@@ -1860,8 +1463,7 @@ void testTypedGraphStrongRelations() {
         index == 0 ? "condition" : "expression-" + std::to_string(index);
     appendExpressionGraph(
         expressions,
-        expression("owner", expressionId, ExpressionKind::Name,
-                   "name:value"));
+        expression("owner", expressionId, ExpressionKind::Name));
     appendStatementGraph(
         statements,
         statementExpressionEdge("owner", "control", expressionId,
@@ -1893,13 +1495,6 @@ void testTypedGraphStrongRelations() {
              verification.accepted(),
          "all declaration type and statement control relations should verify");
 
-  const auto compatibility =
-      verifyTypedAstGraphs(declarations, types, PatternGraph{}, statements);
-  expect(compatibility.danglingStatementExpressions == 0 &&
-             compatibility.accepted(),
-         "the legacy verifier overload should remain usable without an "
-         "expression graph");
-
   DeclarationGraph invalidDeclarations;
   appendDeclarationGraph(
       invalidDeclarations,
@@ -1925,7 +1520,7 @@ void testTypedGraphStrongRelations() {
   appendStatementGraph(
       invalidStatements,
       statement("owner", "statement", StatementKind::If, 0,
-                ExpressionId{"missing-legacy"}));
+                ExpressionId{"missing-source"}));
   appendStatementGraph(
       invalidStatements,
       statementBody("owner", "body", StatementBodyKind::Control, "then"));
@@ -1961,7 +1556,7 @@ void testTypedGraphStrongRelations() {
   ExpressionGraph invalidExpressions;
   appendExpressionGraph(
       invalidExpressions,
-      expression("owner", "expression", ExpressionKind::Name, "name:value"));
+      expression("owner", "expression", ExpressionKind::Name));
   const auto invalid = verifyTypedAstGraphs(
       invalidDeclarations, invalidTypes, PatternGraph{}, invalidStatements,
       invalidExpressions);
@@ -1978,21 +1573,20 @@ void testTypedGraphStrongRelations() {
 
 void testForAndMatchControlRelations() {
   ExpressionGraph expressions;
-  for (const auto &[id, kind, fact] :
-       std::array<std::tuple<std::string_view, ExpressionKind,
-                             std::string_view>, 9>{
-           {{"for-expression", ExpressionKind::For, "for-expr"},
-            {"iterable", ExpressionKind::Name, "name:items"},
-            {"match-expression", ExpressionKind::Match, "match"},
-            {"scrutinee", ExpressionKind::Name, "name:value"},
-            {"guard", ExpressionKind::Compare, "compare:>"},
-            {"arm-body-0", ExpressionKind::LiteralInt, "int-literal:1"},
-            {"arm-body-1", ExpressionKind::LiteralInt, "int-literal:0"},
-            {"statement-scrutinee", ExpressionKind::Name, "name:state"},
-            {"statement-arm-body", ExpressionKind::Name, "name:result"}}}) {
+  for (const auto &[id, kind] :
+       std::array<std::pair<std::string_view, ExpressionKind>, 9>{
+           {{"for-expression", ExpressionKind::For},
+            {"iterable", ExpressionKind::Name},
+            {"match-expression", ExpressionKind::Match},
+            {"scrutinee", ExpressionKind::Name},
+            {"guard", ExpressionKind::Compare},
+            {"arm-body-0", ExpressionKind::LiteralInt},
+            {"arm-body-1", ExpressionKind::LiteralInt},
+            {"statement-scrutinee", ExpressionKind::Name},
+            {"statement-arm-body", ExpressionKind::Name}}}) {
     appendExpressionGraph(
         expressions,
-        expression("owner", std::string(id), kind, std::string(fact)));
+        expression("owner", std::string(id), kind));
   }
   appendExpressionGraph(
       expressions,
@@ -2103,13 +1697,13 @@ void testControlRelationVerifierFailures() {
   ExpressionGraph expressions;
   appendExpressionGraph(
       expressions,
-      expression("owner", "for", ExpressionKind::For, "for-expr"));
+      expression("owner", "for", ExpressionKind::For));
   appendExpressionGraph(
       expressions,
-      expression("owner", "match", ExpressionKind::Match, "match"));
+      expression("owner", "match", ExpressionKind::Match));
   appendExpressionGraph(
       expressions,
-      expression("owner", "present", ExpressionKind::Name, "name:value"));
+      expression("owner", "present", ExpressionKind::Name));
   PatternGraph patterns;
   appendPatternGraph(
       patterns,
@@ -2188,13 +1782,9 @@ void testTypedSourceGraphCoverageAndTopology() {
   for (std::size_t index = 0; index < sourceKinds.size(); ++index) {
     const std::string id = "source-" + std::to_string(index);
     appendSourceGraph(
-        graph, sourceNode("owner", id, sourceKinds[index], index,
-                          std::string(legacySourceKind(sourceKinds[index])),
-                          id, "token span"));
+        graph, sourceNode("owner", id, sourceKinds[index], index, id, id, "token span"));
     appendSourceGraph(
-        graph, sourceEdge("owner", "file", id,
-                          std::string(legacySourceKind(sourceKinds[index])),
-                          0));
+        graph, sourceEdge("owner", "file", id, id, 0));
   }
 
   const auto complete = verifySourceGraph(graph);
@@ -2217,7 +1807,7 @@ void testTypedSourceGraphCoverageAndTopology() {
       moved, sourceEdge("owner", "missing-parent", "missing-child",
                         "invalid", 0));
   appendSourceGraph(
-      moved, sourceEdge("owner", "file", "source-0", "access-expr", 0));
+      moved, sourceEdge("owner", "file", "source-0", "source-0", 0));
   const auto invalid = verifySourceGraph(moved);
   expect(invalid.nodeIdCollisions == 1 && invalid.danglingParents == 1 &&
              invalid.danglingChildren == 1 &&
@@ -2238,7 +1828,7 @@ void testTypedSourceGraphCoverageAndTopology() {
   ExpressionGraph expressions;
   appendExpressionGraph(
       expressions,
-      expression("owner", "expression", ExpressionKind::Name, "name:value"));
+      expression("owner", "expression", ExpressionKind::Name));
   StatementGraph statements;
   appendStatementGraph(
       statements,
@@ -2281,12 +1871,6 @@ void testTypedSourceGraphCoverageAndTopology() {
 
 int main() {
   const std::vector<std::pair<std::string_view, std::function<void()>>> tests = {
-      {"expression kind classification and legacy names",
-       testExpressionKindClassificationAndLegacyNames},
-      {"legacy node detailed fact preservation",
-       testLegacyNodePreservesDetailedFacts},
-      {"explicit expression kinds override compatibility facts",
-       testExplicitExpressionKindsOverrideCompatibilityFacts},
       {"structured semantic payloads", testStructuredSemanticPayloads},
       {"structured payload enum names",
        testStructuredPayloadEnumNamesAreComplete},
@@ -2300,9 +1884,6 @@ int main() {
       {"same-owner ID collisions", testSameOwnerNodeIdCollisions},
       {"dangling parents and children", testDanglingParentsAndChildren},
       {"assignment shapes", testAssignmentShapes},
-      {"statement kind classification", testStatementKindClassification},
-      {"statement body kind classification",
-       testStatementBodyKindClassification},
       {"append individual statement graph elements",
        testAppendIndividualStatementGraphElements},
       {"append statement graph by copy and move",
@@ -2311,8 +1892,6 @@ int main() {
       {"statement node ID collisions", testStatementNodeIdCollisions},
       {"statement dangling edges", testStatementDanglingEdges},
       {"statement indexes", testStatementIndexesAreScopedToBody},
-      {"declaration/type/pattern classification",
-       testDeclarationTypeAndPatternClassification},
       {"complete declaration/type/pattern graphs",
        testCompleteDeclarationTypeAndPatternGraphs},
       {"typed graph append copy and move", testTypedGraphAppendCopyAndMove},

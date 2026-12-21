@@ -24,7 +24,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 SourceSpan span(std::uint32_t begin = 0, std::uint32_t end = 8) {
-  return {"monomorphization_test.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
+  return {"MonomorphizationTest.zn", {begin, 1, begin + 1}, {end, 1, end + 1}};
 }
 
 HirGenericParameter typeParameter(std::string name) {

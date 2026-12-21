@@ -22,6 +22,9 @@ struct IncrementalCacheKey {
   std::string profile;
   std::string compilerIdentity;
   std::string abiFingerprint;
+  std::string trustFingerprint;
+  std::string lockFingerprint;
+  std::string buildMode;
   std::vector<IncrementalCacheDependency> dependencies;
 
   bool operator==(const IncrementalCacheKey &) const = default;
@@ -42,8 +45,7 @@ struct IncrementalCacheDiagnostic {
 };
 
 struct IncrementalCacheEntry {
-  std::string semanticMir;
-  std::string llvmIr;
+  std::string interfaceSummary;
   std::vector<std::uint8_t> artifact;
   std::vector<IncrementalCacheDiagnostic> diagnostics;
 

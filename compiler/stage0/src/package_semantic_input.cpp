@@ -81,7 +81,7 @@ using RuntimeOperation = runtime::RuntimeSemanticOperation;
 std::optional<RuntimeOwner> runtimeOwner(std::string_view name) {
   static constexpr std::pair<std::string_view, RuntimeOwner> owners[] = {
       {"Allocator", RuntimeOwner::Allocator},
-      {"Vector", RuntimeOwner::Vector},
+      {"Vec", RuntimeOwner::Vec},
       {"String", RuntimeOwner::String},
       {"Map", RuntimeOwner::Map},
       {"Set", RuntimeOwner::Set},
@@ -89,7 +89,6 @@ std::optional<RuntimeOwner> runtimeOwner(std::string_view name) {
       {"Thread", RuntimeOwner::Thread},
       {"Mutex", RuntimeOwner::Mutex},
       {"Atomic", RuntimeOwner::AtomicU64},
-      {"AtomicU64", RuntimeOwner::AtomicU64},
       {"Task", RuntimeOwner::Task},
   };
   const auto found = std::find_if(std::begin(owners), std::end(owners),
@@ -109,13 +108,13 @@ std::optional<RuntimeOperation> runtimeOperation(RuntimeOwner owner,
       {RuntimeOwner::Allocator, "reallocate", RuntimeOperation::Reallocate},
       {RuntimeOwner::Allocator, "defaultAllocator",
        RuntimeOperation::DefaultAllocator},
-      {RuntimeOwner::Vector, "init", RuntimeOperation::Init},
-      {RuntimeOwner::Vector, "initDefault", RuntimeOperation::InitDefault},
-      {RuntimeOwner::Vector, "reserve", RuntimeOperation::Reserve},
-      {RuntimeOwner::Vector, "tryReserve", RuntimeOperation::TryReserve},
-      {RuntimeOwner::Vector, "push", RuntimeOperation::Push},
-      {RuntimeOwner::Vector, "cloneBytes", RuntimeOperation::CloneBytes},
-      {RuntimeOwner::Vector, "drop", RuntimeOperation::Drop},
+      {RuntimeOwner::Vec, "init", RuntimeOperation::Init},
+      {RuntimeOwner::Vec, "initDefault", RuntimeOperation::InitDefault},
+      {RuntimeOwner::Vec, "reserve", RuntimeOperation::Reserve},
+      {RuntimeOwner::Vec, "tryReserve", RuntimeOperation::TryReserve},
+      {RuntimeOwner::Vec, "push", RuntimeOperation::Push},
+      {RuntimeOwner::Vec, "cloneBytes", RuntimeOperation::CloneBytes},
+      {RuntimeOwner::Vec, "drop", RuntimeOperation::Drop},
       {RuntimeOwner::String, "init", RuntimeOperation::Init},
       {RuntimeOwner::String, "initDefault", RuntimeOperation::InitDefault},
       {RuntimeOwner::String, "reserve", RuntimeOperation::Reserve},
@@ -573,7 +572,7 @@ bool materializeControlFunction(
     for (const auto &statement : items->second) {
       const auto statementSpan = spanFor(statement.origin, state.sourceText);
       switch (statement.kind) {
-      case StatementKind::Val:
+      case StatementKind::Let:
       case StatementKind::Var: {
         const auto initializer = statement.expression
                                      ? mappedExpression(*statement.expression)
@@ -583,7 +582,7 @@ bool materializeControlFunction(
                               : mappings.patterns.end();
         if (!initializer || !statement.pattern ||
             pattern == mappings.patterns.end()) {
-          reject(statement, "val/var ids did not map into control HIR");
+          reject(statement, "let/var ids did not map into control HIR");
           continue;
         }
         std::optional<HirTypeId> annotation;
@@ -591,7 +590,7 @@ bool materializeControlFunction(
           const auto type = mappings.types.find(statement.type->value);
           if (type == mappings.types.end()) {
             reject(statement,
-                   "val/var annotation did not map into control HIR");
+                   "let/var annotation did not map into control HIR");
             continue;
           }
           annotation = type->second;
@@ -612,7 +611,7 @@ bool materializeControlFunction(
           continue;
         }
         body.statements.push_back(
-            {statementSpan, HirExpressionStatement{*value, true}});
+            {statementSpan, HirExpressionStatement{*value}});
         break;
       }
       case StatementKind::Return: {
@@ -651,7 +650,7 @@ bool materializeControlFunction(
                 elseEdge ? std::optional{bodies.at(elseEdge->child.value)}
                          : std::nullopt});
         body.statements.push_back(
-            {statementSpan, HirExpressionStatement{expression, true}});
+            {statementSpan, HirExpressionStatement{expression}});
         break;
       }
       case StatementKind::While: {
@@ -674,7 +673,7 @@ bool materializeControlFunction(
                 HirWhileExpression{*condition,
                                    bodies.at(loopEdge->child.value)}});
         body.statements.push_back(
-            {statementSpan, HirExpressionStatement{expression, true}});
+            {statementSpan, HirExpressionStatement{expression}});
         break;
       }
       case StatementKind::Break:
@@ -717,7 +716,7 @@ bool materializeControlFunction(
         if (!source || !condition || !success || !error || !successBody ||
             !statement.pattern || pattern == mappings.patterns.end() ||
             !state.unitType || !bodies.contains(successBody->child.value)) {
-          reject(statement, "try ids did not map into control HIR");
+          reject(statement, "fallible branch ids did not map into control HIR");
           continue;
         }
         const auto expression = addExpression(
@@ -730,7 +729,7 @@ bool materializeControlFunction(
                                  bodies.at(successBody->child.value)},
                     HirTryPropagation{*error}}});
         body.statements.push_back(
-            {statementSpan, HirExpressionStatement{expression, true}});
+            {statementSpan, HirExpressionStatement{expression}});
         break;
       }
       case StatementKind::Match: {
@@ -763,7 +762,7 @@ bool materializeControlFunction(
             statementSpan, *state.unitType,
             HirMatchExpression{*source, std::move(hirArms)});
         body.statements.push_back(
-            {statementSpan, HirExpressionStatement{expression, true}});
+            {statementSpan, HirExpressionStatement{expression}});
         break;
       }
       case StatementKind::MatchArm:
@@ -1113,7 +1112,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
     }
     const auto &node = statement->second;
     std::string_view role = "value";
-    if (node.kind == StatementKind::Val || node.kind == StatementKind::Var)
+    if (node.kind == StatementKind::Let || node.kind == StatementKind::Var)
       role = "initializer";
     state->bodyItems[edge.parent.value].push_back(
         {node.id, node.origin, node.kind, node.index,
@@ -1239,7 +1238,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
       if (items == state->bodyItems.end())
         continue;
       for (const auto &statement : items->second) {
-        if (statement.kind != StatementKind::Val &&
+        if (statement.kind != StatementKind::Let &&
             statement.kind != StatementKind::Var &&
             statement.kind != StatementKind::Try)
           continue;
@@ -1247,8 +1246,8 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
           diagnose(result, PackageSemanticDiagnosticCode::MissingPayload,
                    statement.id.value, statement.origin,
                    statement.kind == StatementKind::Try
-                       ? "try statement requires a typed success PatternId"
-                       : "val/var statement requires a typed PatternId");
+                       ? "propagation node requires a typed success PatternId"
+                       : "let/var statement requires a typed PatternId");
           continue;
         }
         const auto pattern = state->patternNodes.find(statement.pattern->value);
@@ -1257,8 +1256,8 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
           diagnose(result, PackageSemanticDiagnosticCode::DanglingBinding,
                    statement.id.value, statement.origin,
                    statement.kind == StatementKind::Try
-                       ? "try PatternId must reference a binding pattern"
-                       : "val/var PatternId must reference a binding pattern");
+                       ? "fallible branch PatternId must reference a binding pattern"
+                       : "let/var PatternId must reference a binding pattern");
           continue;
         }
         const std::string name = pattern->second.binding
@@ -1285,8 +1284,8 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
               result, PackageSemanticDiagnosticCode::MissingPayload,
               statement.id.value, statement.origin,
               statement.kind == StatementKind::Try
-                  ? "try statement requires a success projection expression"
-                  : "val/var statement requires one initializer expression");
+                  ? "propagation node requires a success projection expression"
+                  : "let/var statement requires one initializer expression");
           continue;
         }
         const auto expression = state->expressionNodes.find(initializer->value);
@@ -1296,8 +1295,8 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
               result, PackageSemanticDiagnosticCode::MissingPayload,
               statement.id.value, statement.origin,
               statement.kind == StatementKind::Try
-                  ? "try success projection requires a structured result TypeId"
-                  : "val/var initializer requires a structured result TypeId");
+                  ? "fallible branch success projection requires a structured result TypeId"
+                  : "let/var initializer requires a structured result TypeId");
           continue;
         }
         result.package.patternTypes.emplace(statement.pattern->value,
@@ -1635,7 +1634,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
         continue;
       }
       switch (statement.kind) {
-      case StatementKind::Val:
+      case StatementKind::Let:
       case StatementKind::Var:
       case StatementKind::Assignment:
       case StatementKind::Expr:
@@ -1681,7 +1680,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
           diagnose(result,
                    PackageSemanticDiagnosticCode::InvalidControlContract,
                    statement.id.value, statement.origin,
-                   "try propagation requires PatternId, operand, condition, "
+                   "error propagation requires PatternId, operand, condition, "
                    "value[0], value[1], and then body typed edges; handled "
                    "error branches require a second PatternId and fail closed");
         break;
@@ -1901,7 +1900,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
           const SourceSpan statementSpan =
               spanFor(statement.origin, state->sourceText);
           switch (statement.kind) {
-          case StatementKind::Val:
+          case StatementKind::Let:
           case StatementKind::Var: {
             const auto initializer =
                 statement.expression ? mappedExpression(*statement.expression)
@@ -1913,7 +1912,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
             if (!initializer || !statement.pattern ||
                 pattern == mappings.patterns.end()) {
               reject(statement,
-                     "val/var initializer or pattern has no typed HIR binding");
+                     "let/var initializer or pattern has no typed HIR binding");
               continue;
             }
             std::optional<HirTypeId> annotation;
@@ -1921,7 +1920,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
               const auto type = mappings.types.find(statement.type->value);
               if (type == mappings.types.end()) {
                 reject(statement,
-                       "val/var annotation has no typed HIR binding");
+                       "let/var annotation has no typed HIR binding");
                 continue;
               }
               annotation = type->second;
@@ -1946,10 +1945,10 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
               if (mappedTarget)
                 body.statements.push_back(
                     {statementSpan,
-                     HirExpressionStatement{*mappedTarget, true}});
+                     HirExpressionStatement{*mappedTarget}});
             }
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{*value, true}});
+                {statementSpan, HirExpressionStatement{*value}});
             break;
           }
           case StatementKind::Expr: {
@@ -1962,7 +1961,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
               continue;
             }
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{*value, true}});
+                {statementSpan, HirExpressionStatement{*value}});
             break;
           }
           case StatementKind::Return: {
@@ -2000,7 +1999,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
                     elseEdge ? std::optional{bodies.at(elseEdge->child.value)}
                              : std::nullopt});
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{control, true}});
+                {statementSpan, HirExpressionStatement{control}});
             break;
           }
           case StatementKind::While: {
@@ -2022,7 +2021,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
                 HirIfExpression{*condition, bodies.at(loopEdge->child.value),
                                 std::nullopt});
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{control, true}});
+                {statementSpan, HirExpressionStatement{control}});
             break;
           }
           case StatementKind::Break:
@@ -2069,21 +2068,21 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
                 !bodies.contains(successBody->child.value)) {
               reject(
                   statement,
-                  "try typed expression/body/pattern ids did not map to HIR");
+                  "fallible branch typed expression/body/pattern ids did not map to HIR");
               continue;
             }
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{*source, true}});
+                {statementSpan, HirExpressionStatement{*source}});
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{*success, true}});
+                {statementSpan, HirExpressionStatement{*success}});
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{*error, true}});
+                {statementSpan, HirExpressionStatement{*error}});
             const auto control = addExpression(
                 statementSpan, *state->unitType,
                 HirIfExpression{*condition, bodies.at(successBody->child.value),
                                 std::nullopt});
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{control, true}});
+                {statementSpan, HirExpressionStatement{control}});
             break;
           }
           case StatementKind::Match: {
@@ -2116,7 +2115,7 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
                 statementSpan, *state->unitType,
                 HirMatchExpression{*source, std::move(hirArms)});
             body.statements.push_back(
-                {statementSpan, HirExpressionStatement{control, true}});
+                {statementSpan, HirExpressionStatement{control}});
             break;
           }
           case StatementKind::MatchArm:

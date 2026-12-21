@@ -29,18 +29,17 @@ void expect(bool condition, std::string_view message) {
 }
 
 AstOrigin origin(std::string owner = "lowering") {
-  return {"hir_expr_lowering_test.zn", "test", std::move(owner), 1, 1};
+  return {"HirExprLoweringTest.zn", "test", std::move(owner), 1, 1};
 }
 
 SourceSpan span(std::uint32_t offset = 0) {
-  return {"hir_expr_lowering_test.zn", {offset, 1, offset + 1},
+  return {"HirExprLoweringTest.zn", {offset, 1, offset + 1},
           {offset + 1, 1, offset + 2}};
 }
 
 void addNode(ExpressionGraph &graph, std::string id, ExpressionKind kind) {
   graph.nodes.push_back(
-      {origin(), ExpressionId{std::move(id)}, kind,
-       "compatibility:must-never-be-read"});
+      {origin(), ExpressionId{std::move(id)}, kind});
 }
 
 void addEdge(ExpressionGraph &graph, std::string parent, std::string child,

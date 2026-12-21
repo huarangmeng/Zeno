@@ -26,7 +26,7 @@ EffectFunction definition(std::string name, EffectFacts effects = {},
                           std::uint64_t offset = 0) {
   return {std::move(name), EffectFunctionKind::Definition, effects,
           requirements, ExternalEffectSummary::Unknown,
-          {"effect_check_test.zn", offset}};
+          {"EffectCheckTest.zn", offset}};
 }
 
 EffectFunction external(std::string name, ExternalEffectSummary summary,

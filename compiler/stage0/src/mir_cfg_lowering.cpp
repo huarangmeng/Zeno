@@ -794,7 +794,7 @@ private:
     const auto *body = module_.find(bodyId);
     if (body == nullptr) {
       diagnose(MirCfgDiagnosticCode::InvalidTryContract, expression.span,
-               std::string("try ") + std::string(branchName) +
+               std::string("fallible branch ") + std::string(branchName) +
                    " body is dangling",
                expression.id);
       return nullptr;
@@ -802,7 +802,7 @@ private:
     if (!body->tail) {
       if (!isUnitType(expression.type)) {
         diagnose(MirCfgDiagnosticCode::InvalidTryContract, body->span,
-                 std::string("try ") + std::string(branchName) +
+                 std::string("fallible branch ") + std::string(branchName) +
                      " body without a tail requires Unit result type",
                  expression.id);
         return nullptr;
@@ -812,15 +812,15 @@ private:
     const auto *tail = module_.find(*body->tail);
     if (tail == nullptr) {
       diagnose(MirCfgDiagnosticCode::InvalidTryContract, body->span,
-               std::string("try ") + std::string(branchName) +
+               std::string("fallible branch ") + std::string(branchName) +
                    " body tail is dangling",
                expression.id);
       return nullptr;
     }
     if (tail->type != expression.type && !isNeverType(tail->type)) {
       diagnose(MirCfgDiagnosticCode::InvalidTryContract, tail->span,
-               std::string("try ") + std::string(branchName) +
-                   " body result type does not match the try expression",
+               std::string("fallible branch ") + std::string(branchName) +
+                   " body result type does not match the fallible branch expression",
                expression.id);
       return nullptr;
     }
@@ -835,7 +835,7 @@ private:
     const auto *value = module_.find(valueId);
     if (pattern == nullptr || value == nullptr) {
       diagnose(MirCfgDiagnosticCode::InvalidTryContract, expression.span,
-               std::string("try ") + std::string(branchName) +
+               std::string("fallible branch ") + std::string(branchName) +
                    " binding contains a dangling pattern or value",
                expression.id, patternId);
       return false;
@@ -844,7 +844,7 @@ private:
       const auto *binding = std::get_if<HirBindingPattern>(&pattern->payload);
       if (binding == nullptr || binding->subpattern) {
         diagnose(MirCfgDiagnosticCode::InvalidTryContract, pattern->span,
-                 std::string("try ") + std::string(branchName) +
+                 std::string("fallible branch ") + std::string(branchName) +
                      " requires a wildcard or plain binding pattern",
                  expression.id, patternId);
         return false;
@@ -852,7 +852,7 @@ private:
     }
     if (pattern->type != value->type) {
       diagnose(MirCfgDiagnosticCode::InvalidTryContract, value->span,
-               std::string("try ") + std::string(branchName) +
+               std::string("fallible branch ") + std::string(branchName) +
                    " projected value type does not match its pattern",
                expression.id, patternId);
       return false;
@@ -860,7 +860,7 @@ private:
     if (ownership(value->type) == OwnershipKind::Owned &&
         value->access != AccessMode::Move) {
       diagnose(MirCfgDiagnosticCode::InvalidOwnershipContract, value->span,
-               std::string("try ") + std::string(branchName) +
+               std::string("fallible branch ") + std::string(branchName) +
                    " Owned projection must be moved into its binding",
                expression.id, patternId);
       return false;
@@ -928,21 +928,21 @@ private:
     bool valid = successBody != nullptr;
     if (source == nullptr || discriminant == nullptr) {
       diagnose(MirCfgDiagnosticCode::InvalidTryContract, expression.span,
-               "try source or success discriminator is dangling",
+               "fallible branch source or success discriminator is dangling",
                expression.id);
       valid = false;
     }
     if (discriminant != nullptr && !isBoolType(discriminant->type)) {
       diagnose(MirCfgDiagnosticCode::InvalidTryContract,
                discriminant->span,
-               "try success discriminator requires Bool type",
+               "fallible branch success discriminator requires Bool type",
                expression.id);
       valid = false;
     }
     if (source != nullptr && ownership(source->type) == OwnershipKind::Owned &&
         source->access != AccessMode::Move) {
       diagnose(MirCfgDiagnosticCode::InvalidOwnershipContract, source->span,
-               "try consumes an Owned source and therefore requires Move "
+               "fallible branch consumes an Owned source and therefore requires Move "
                "access",
                expression.id);
       valid = false;
@@ -965,14 +965,14 @@ private:
               if (projected == nullptr) {
                 diagnose(MirCfgDiagnosticCode::InvalidTryContract,
                          expression.span,
-                         "try propagation value is dangling", expression.id);
+                         "error propagation value is dangling", expression.id);
                 valid = false;
                 return;
               }
               if (projected->type != hirFunction_.returnType) {
                 diagnose(MirCfgDiagnosticCode::InvalidTryContract,
                          projected->span,
-                         "try propagation value type does not match the "
+                         "error propagation value type does not match the "
                          "function return type",
                          expression.id);
                 valid = false;
@@ -981,7 +981,7 @@ private:
                   projected->access != AccessMode::Move) {
                 diagnose(MirCfgDiagnosticCode::InvalidOwnershipContract,
                          projected->span,
-                         "try propagation of an Owned error requires Move "
+                         "error propagation of an Owned error requires Move "
                          "access",
                          expression.id);
                 valid = false;
@@ -996,7 +996,7 @@ private:
     if (!contractExpressions.insert(errorValue.value).second ||
         contractExpressions.size() != 4) {
       diagnose(MirCfgDiagnosticCode::InvalidTryContract, expression.span,
-               "try source, discriminator, success value, and error value "
+               "fallible branch source, discriminator, success value, and error value "
                "must be distinct expressions",
                expression.id);
       valid = false;

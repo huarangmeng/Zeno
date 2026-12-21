@@ -74,7 +74,7 @@ using HirGenericArgumentInput =
 // Information which is deliberately absent from typed_ast.h is supplied here,
 // keyed by typed source ids. Lowering never consults parser compatibility data.
 struct HirDeclarationInput {
-  HirVisibility visibility = HirVisibility::Package;
+  HirVisibility visibility = HirVisibility::Private;
   HirLayout layout;
   std::vector<std::string> attributes;
   bool trusted = false;
@@ -83,10 +83,10 @@ struct HirDeclarationInput {
   bool variadic = false;
   bool mutableStatic = false;
   HirAbi abi = HirAbi::Zeno;
+  std::optional<std::string> exportedSymbol;
   AccessMode parameterAccess = AccessMode::Read;
   HirBindingMode bindingMode = HirBindingMode::Value;
   std::optional<SymbolPath> importPath;
-  std::optional<std::string> importAlias;
   std::optional<HirConstInitializerInput> initializer;
   std::optional<std::uint32_t> enumDiscriminant;
 };

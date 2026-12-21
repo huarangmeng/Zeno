@@ -23,7 +23,7 @@ void expect(bool condition, std::string_view message) {
 }
 
 AstOrigin origin(std::string owner, int line = 1) {
-  return {"package_semantic_input_test.zn", "production", std::move(owner),
+  return {"PackageSemanticInputTest.zn", "production", std::move(owner),
           line, 1};
 }
 
@@ -33,7 +33,6 @@ ExpressionNode expression(std::string id, std::string owner,
   node.origin = origin(std::move(owner));
   node.id = ExpressionId{std::move(id)};
   node.kind = kind;
-  node.fact = "deliberately-invalid-compatibility-fact";
   node.type = std::move(type);
   return node;
 }
@@ -205,20 +204,20 @@ Fixture fixture() {
   bumpReturn.kind = StatementKind::Return;
   bumpReturn.index = 2;
   bumpReturn.expression = ExpressionId{"e_y_return"};
-  StatementNode val;
-  val.origin = origin("d_main", 6);
-  val.id = StatementId{"s_val"};
-  val.kind = StatementKind::Val;
-  val.index = 0;
-  val.expression = ExpressionId{"e_call"};
-  val.patternId = PatternId{"p_answer"};
+  StatementNode let;
+  let.origin = origin("d_main", 6);
+  let.id = StatementId{"s_let"};
+  let.kind = StatementKind::Let;
+  let.index = 0;
+  let.expression = ExpressionId{"e_call"};
+  let.patternId = PatternId{"p_answer"};
   StatementNode mainReturn;
   mainReturn.origin = origin("d_main", 7);
   mainReturn.id = StatementId{"s_main_return"};
   mainReturn.kind = StatementKind::Return;
   mainReturn.index = 1;
   mainReturn.expression = ExpressionId{"e_answer"};
-  value.statements.nodes = {var, assignment, bumpReturn, val, mainReturn};
+  value.statements.nodes = {var, assignment, bumpReturn, let, mainReturn};
   value.statements.edges = {
       {origin("d_bump"), StatementBodyId{"body_bump"}, StatementId{"s_var"},
        "statement"},
@@ -226,7 +225,7 @@ Fixture fixture() {
        "statement"},
       {origin("d_bump"), StatementBodyId{"body_bump"},
        StatementId{"s_bump_return"}, "statement"},
-      {origin("d_main"), StatementBodyId{"body_main"}, StatementId{"s_val"},
+      {origin("d_main"), StatementBodyId{"body_main"}, StatementId{"s_let"},
        "statement"},
       {origin("d_main"), StatementBodyId{"body_main"},
        StatementId{"s_main_return"}, "statement"},
@@ -234,7 +233,7 @@ Fixture fixture() {
   for (const auto &statement : value.statements.nodes) {
     value.statements.expressionEdges.push_back(
         {statement.origin, statement.id, *statement.expression,
-         statement.kind == StatementKind::Val ||
+         statement.kind == StatementKind::Let ||
                  statement.kind == StatementKind::Var
              ? "initializer"
              : "value",
@@ -243,7 +242,7 @@ Fixture fixture() {
 
   value.configuration.packageName = "production";
   value.configuration.modulePath = SymbolPath{{"production"}};
-  value.configuration.sources.emplace("package_semantic_input_test.zn",
+  value.configuration.sources.emplace("PackageSemanticInputTest.zn",
                                       std::string(512, 'x'));
   value.configuration.functionBodies = {
       {DeclarationId{"d_bump"}, StatementBodyId{"body_bump"}},
@@ -404,7 +403,7 @@ Fixture runtimeFixture(std::string ownerName, std::string operationName,
   };
   value.configuration.packageName = "production";
   value.configuration.modulePath = SymbolPath{{"production"}};
-  value.configuration.sources.emplace("package_semantic_input_test.zn",
+  value.configuration.sources.emplace("PackageSemanticInputTest.zn",
                                       std::string(512, 'x'));
   value.configuration.functionBodies = {
       {DeclarationId{"d_main"}, StatementBodyId{"body_main"}},
@@ -720,7 +719,7 @@ void testProductionGraphsReachVerifiedLlvm() {
           ++storageLive;
   }
   expect(userLocals == 2 && storageLive == 2,
-         "var and val should each materialize real semantic MIR storage");
+         "var and let should each materialize real semantic MIR storage");
   const auto &ir = result->llvmLowering->ir;
   expect(ir.find("define i32 @\"production::bump\"(i32 %arg0)") !=
              std::string::npos,
@@ -777,18 +776,18 @@ void testTryPropagationRetainsCallCleanup() {
       value.declarations, value.types, value.patterns, value.expressions,
       value.statements, std::move(value.configuration));
   for (const auto &diagnostic : input.diagnostics)
-    std::cerr << "try builder: " << diagnostic.nodeId << ": "
+    std::cerr << "fallible branch builder: " << diagnostic.nodeId << ": "
               << diagnostic.message << '\n';
-  expect(input.accepted(), "complete typed try contract should build input");
+  expect(input.accepted(), "complete typed fallible branch contract should build input");
   const auto result = input.run();
   expect(result.has_value() && result->semanticPipeline.has_value(),
-         "try input should reach semantic CFG lowering");
+         "fallible branch input should reach semantic CFG lowering");
   if (!result->semanticPipeline->accepted())
     printFailure(*result);
   expect(result->semanticPipeline->accepted(),
-         "try CFG should pass semantic pipeline verification");
+         "fallible branch CFG should pass semantic pipeline verification");
   expect(verifySemanticIr(result->semanticPipeline->module).accepted(),
-         "try CFG must pass the standalone semantic IR verifier");
+         "fallible branch CFG must pass the standalone semantic IR verifier");
 
   bool sawCleanup = false;
   bool sawTrySwitch = false;
@@ -807,9 +806,9 @@ void testTryPropagationRetainsCallCleanup() {
     }
   }
   expect(sawCleanup,
-         "try source call must retain a typed MIR unwind cleanup edge");
+         "fallible branch source call must retain a typed MIR unwind cleanup edge");
   expect(sawTrySwitch,
-         "try success discriminator must remain a real MIR switch");
+         "fallible branch success discriminator must remain a real MIR switch");
 }
 
 void testOrderedMatchRelationsReachMirCfg() {
@@ -927,8 +926,8 @@ void testVectorThreadAndTaskRuntimeSites() {
     runtime::RuntimeSemanticOperation semanticOperation;
   };
   const std::vector<Case> cases{
-      {"Vector", "drop", TypeId{"t_unit"},
-       runtime::RuntimeSemanticOwner::Vector,
+      {"Vec", "drop", TypeId{"t_unit"},
+       runtime::RuntimeSemanticOwner::Vec,
        runtime::RuntimeSemanticOperation::Drop},
       {"Thread", "join", TypeId{"t_i32"},
        runtime::RuntimeSemanticOwner::Thread,
@@ -971,7 +970,7 @@ void testVectorThreadAndTaskRuntimeSites() {
 }
 
 void testRuntimeProfileAndResolutionFailClosed() {
-  auto profile = runtimeFixture("Vector", "drop", TypeId{"t_unit"},
+  auto profile = runtimeFixture("Vec", "drop", TypeId{"t_unit"},
                                 {TypeId{"t_owner_ptr"}},
                                 TypeId{"t_owner_ptr"});
   auto profileInput = buildPackageSemanticInput(
@@ -987,7 +986,7 @@ void testRuntimeProfileAndResolutionFailClosed() {
              !profileResult->runtimeCallLowering->accepted(),
          "runtime profile rejection must stop at runtime lowering");
 
-  auto unknown = runtimeFixture("Vector", "mystery", TypeId{"t_unit"},
+  auto unknown = runtimeFixture("Vec", "mystery", TypeId{"t_unit"},
                                 {TypeId{"t_owner_ptr"}},
                                 TypeId{"t_owner_ptr"});
   auto unknownInput = buildPackageSemanticInput(
