@@ -5,6 +5,7 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -228,6 +229,10 @@ pub fun parseU64Radix(text: Text, radix: U32) -> Result<U64, ParseIntError>
 pub fun parseUSize(text: Text) -> Result<USize, ParseIntError>
 pub fun parseF64(text: Text) -> Result<F64, ParseFloatError>
 pub struct Table<K, V> {}
+pub const builtinAnswer: U8 = 42
+pub fun builtinDouble(x: U8) -> U8 {
+    return x +% x
+}
 )ZENO";
 
 HirBuiltinTypeRole builtinRoleForName(const std::string &name) {
@@ -681,7 +686,283 @@ int main(int argc, char **argv) {
     process(path, true);
   for (const auto &path : failFiles)
     process(path, false);
+
+  auto runSynthetic = [&](const std::string &name, const std::string &source,
+                          const std::function<bool(const HirModule &,
+                                                   const MirModule &)> &check) {
+    PackageBuild build =
+        buildPackage("synthetic_" + name + ".zn", source);
+    if (!build.syntaxAccepted) {
+      std::cerr << "FAIL synthetic/" << name << ": " << build.error << '\n';
+      ++failures;
+      return;
+    }
+    FrontendCompileOptions options;
+    options.checkOnly = true;
+    const FrontendCompileResult result =
+        lowerResolvedPackage(build.package, options);
+    bool ok = true;
+    for (const auto &diagnostic : result.diagnostics) {
+      if (diagnostic.severity != "error")
+        continue;
+      ok = false;
+      std::cerr << "FAIL synthetic/" << name << " produced diagnostic: "
+                << diagnosticText(diagnostic) << '\n';
+    }
+    if (ok && result.modules.empty()) {
+      ok = false;
+      std::cerr << "FAIL synthetic/" << name << " produced no module\n";
+    }
+    if (ok && !check(result.modules[0].hir, result.modules[0].mir)) {
+      ok = false;
+      std::cerr << "FAIL synthetic/" << name << " invariant check failed\n";
+    }
+    if (ok)
+      ++passed;
+    else
+      ++failures;
+  };
+
+  auto hasFunction = [](const HirModule &hir, std::string_view prefix) {
+    for (const auto &fn : hir.functions)
+      if (fn.name.rfind(prefix, 0) == 0)
+        return true;
+    return false;
+  };
+
+  runSynthetic("patternAndEnumAggregate", R"ZENO(
+fun choose(o: Option<U8>, fallback: U8) -> U8 {
+    if o is Some(value) {
+        return value
+    }
+    return fallback
+}
+
+fun pack(x: U8) -> Option<U8> {
+    return Some(x)
+}
+)ZENO",
+               [&](const HirModule &hir, const MirModule &mir) {
+                 bool hasPayloadHelper = false;
+                 bool hasEnumAggregate = false;
+                 for (const auto &fn : hir.functions)
+                   if (fn.name.find("__zeno_payload_") != std::string::npos)
+                     hasPayloadHelper = true;
+                 for (const auto &fn : mir.functions)
+                   for (const auto &block : fn.blocks)
+                     for (const auto &statement : block.statements)
+                       if (const auto *assign =
+                               std::get_if<MirAssignStatement>(
+                                   &statement.payload)) {
+                         if (const auto *aggregate =
+                                 std::get_if<MirAggregateRvalue>(
+                                     &assign->value)) {
+                           if (aggregate->kind ==
+                               MirAggregateKind::EnumVariant)
+                             hasEnumAggregate = true;
+                         }
+                       }
+                 return hasPayloadHelper && hasEnumAggregate;
+               });
+
+  runSynthetic("tupleEqualityAndSliceLoop", R"ZENO(
+fun same(a: (U8, U8), b: (U8, U8)) -> Bool {
+    return a == b
+}
+
+fun total(xs: Slice<U8>) -> U8 {
+    var sum: U8 = 0
+    for item in xs {
+        sum = sum +% item
+    }
+    return sum
+}
+)ZENO",
+               [&](const HirModule &hir, const MirModule &mir) {
+                 (void)mir;
+                 if (hasFunction(hir, "__zeno_compare_") ||
+                     hasFunction(hir, "__zeno_for_"))
+                   return false;
+                 bool hasTupleGet = false;
+                 bool hasLenHelper = false;
+                 bool hasIndex = false;
+                 bool hasFor = false;
+                 for (const auto &fn : hir.functions) {
+                   if (fn.name.find("__zeno_tuple_get_") != std::string::npos)
+                     hasTupleGet = true;
+                   if (fn.name.find("__zeno_len_") != std::string::npos)
+                     hasLenHelper = true;
+                 }
+                 for (const auto &expr : hir.expressions) {
+                   if (std::holds_alternative<HirIndexExpression>(
+                           expr.payload))
+                     hasIndex = true;
+                   if (const auto *control =
+                           std::get_if<HirControlExpression>(&expr.payload);
+                       control != nullptr &&
+                       std::holds_alternative<HirForExpression>(
+                           control->control))
+                     hasFor = true;
+                 }
+                 return hasTupleGet && hasLenHelper && hasIndex && hasFor;
+               });
+
+  runSynthetic("moveParameterDropFlag", R"ZENO(
+struct NonCopy {
+    value: U8
+}
+
+struct Holder {
+    item: NonCopy
+}
+
+fun wrap(move x: NonCopy) -> Holder {
+    return Holder { item: move x }
+}
+)ZENO",
+               [&](const HirModule &, const MirModule &) { return true; });
+
+  runSynthetic("builtinBodyAndConstMaterialization", R"ZENO(
+fun answer() -> U8 {
+    return builtinAnswer
+}
+
+fun doubled(value: U8) -> U8 {
+    return builtinDouble(value)
+}
+
+fun forward() -> LaterBox {
+    return LaterBox { value: 1 }
+}
+
+struct LaterBox {
+    value: U8
+}
+
+enum LaterKind {
+    First
+    Second
+}
+
+fun chooseKind() -> U8 {
+    let kind: LaterKind = .First
+    let boxed = forward()
+    return boxed.value + answer()
+}
+)ZENO",
+               [&](const HirModule &hir, const MirModule &mir) {
+                 (void)mir;
+                 bool inlinedBuiltin = false;
+                 bool materializedConst = false;
+                 for (const auto &fn : hir.functions) {
+                   if (fn.name.find("builtinDouble") != std::string::npos &&
+                       !fn.isExtern && fn.body.has_value())
+                     inlinedBuiltin = true;
+                 }
+                 for (const auto &decl : hir.declarations) {
+                   if (decl.name.find("builtinAnswer") != std::string::npos &&
+                       std::holds_alternative<HirConstDeclaration>(
+                           decl.payload))
+                     materializedConst = true;
+                 }
+                 return inlinedBuiltin && materializedConst;
+               });
+
+  runSynthetic("tableLiteralAndIndex", R"ZENO(
+copy enum Btn {
+    A
+    B
+}
+
+copy struct Style {
+    n: U8
+}
+
+const base: Style = Style { n: 1 }
+
+const palette: Table<Btn, Style> = Table {
+    .A: base,
+    .B: Style { ..base, n: 2 },
+}
+
+fun pick(table: Table<Btn, Style>, key: Btn) -> U8 {
+    return table[key].n
+}
+
+fun readPalette() -> U8 {
+    return palette[.A].n
+}
+)ZENO",
+               [&](const HirModule &hir, const MirModule &mir) {
+                 (void)mir;
+                 bool hasKeyConversion = false;
+                 bool hasArrayType = false;
+                 for (const auto &fn : hir.functions)
+                   if (fn.name.find("__zeno_enum_to_u64_") != std::string::npos)
+                     hasKeyConversion = true;
+                 for (const auto &type : hir.types)
+                   if (const auto *array =
+                           std::get_if<HirArrayType>(&type.payload);
+                       array != nullptr && array->length == 2)
+                     hasArrayType = true;
+                 return hasKeyConversion && hasArrayType;
+               });
+
+  runSynthetic("closureInferenceAndCapture", R"ZENO(
+fun apply(f: fun(I32) -> I32) -> I32 {
+    return f(1)
+}
+
+fun closureDemo() -> I32 {
+    let bias: I32 = 7
+    return apply(|x| x + bias)
+}
+)ZENO",
+               [&](const HirModule &hir, const MirModule &mir) {
+                 (void)mir;
+                 return hasFunction(hir, "__zeno_lambda_");
+               });
+
+  runSynthetic("dynInterfaceDispatch", R"ZENO(
+pub interface Writer {
+    fun write(mut self, value: U8) -> U8
+}
+
+pub struct Counter {
+    count: U8
+}
+
+impl Writer for Counter {
+    fun write(mut self, value: U8) -> U8 {
+        self.count = self.count +% value
+        return self.count
+    }
+}
+
+fun relay(mut writer: dyn Writer, value: U8) -> U8 {
+    return writer.write(value)
+}
+
+fun dynDemo() -> U8 {
+    var counter = Counter { count: 0 }
+    return relay(mut counter, 3)
+}
+)ZENO",
+               [&](const HirModule &hir, const MirModule &mir) {
+                 (void)mir;
+                 bool sawDynDeclaration = false;
+                 bool sawDynWrap = false;
+                 for (const auto &decl : hir.declarations)
+                   if (decl.name.rfind("dyn Writer", 0) == 0)
+                     sawDynDeclaration = true;
+                 for (const auto &fn : hir.functions)
+                   if (fn.name.find("__zeno_dyn_wrap_") == 0)
+                     sawDynWrap = true;
+                 return sawDynDeclaration && sawDynWrap;
+               });
+
   std::cout << "source_lowering_test: " << passed << " passed, " << failures
-            << " failed, " << (passFiles.size() + failFiles.size()) << " total\n";
+            << " failed, " << (passFiles.size() + failFiles.size() + 7)
+            << " total\n";
   return failures == 0 ? 0 : 1;
 }

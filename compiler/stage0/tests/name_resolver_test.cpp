@@ -823,6 +823,99 @@ fun main() -> I32 {
          "package entry main should resolve");
 }
 
+void testCrossModuleConstAndForwardTypeResolution() {
+  TemporaryDirectory directory;
+  const fs::path app = directory.path / "app";
+  const fs::path platform = directory.path / "platform";
+  writeFile(app / "Zeno.toml", R"(
+[package]
+name = "app"
+
+[dependencies]
+platform = { path = "../platform" }
+)");
+  writeFile(platform / "Zeno.toml", R"(
+[package]
+name = "platform"
+kind = "library"
+)");
+  writeFile(platform / "src" / "types.zn", R"(pub const defaultKind: Kind = Kind.Alpha
+
+pub enum Kind {
+    Alpha
+    Beta
+}
+
+pub struct BoxedLater {
+    pub kind: Kind
+}
+
+pub fun defaultBoxed() -> BoxedLater {
+    return BoxedLater { kind: defaultKind }
+}
+)");
+  writeFile(app / "src" / "main.zn", R"(use platform.types.{Kind, BoxedLater, defaultKind, defaultBoxed}
+
+fun probe() -> BoxedLater {
+    let kind: Kind = defaultKind
+    return defaultBoxed()
+}
+
+fun main() -> I32 {
+    return 0
+}
+)");
+  PackageCheckOptions options;
+  options.checkLock = false;
+  const PackageCheckResult checked = checkPackage(app, options);
+  expect(checked.accepted(), "cross-module const fixture should be accepted");
+
+  SourceCompileRequest request = makePackageRequest(app);
+  request.packageGraph = *checked.graph;
+  const ResolvePackageResult result = loadAndResolvePackage(request);
+  expectAccepted(result, "cross-module const resolution");
+  expect(result.package.has_value(), "cross-module const fixture resolves");
+  const ResolvedPackage &package = *result.package;
+  verifyResolvedInvariants(package);
+
+  const auto rootModule = findModuleId(package, "app.main");
+  const auto platformModule = findModuleId(package, "platform.types");
+  expect(rootModule.has_value() && platformModule.has_value(),
+         "root and dependency modules should load");
+
+  auto scopeContains = [&](std::uint32_t moduleId,
+                           const std::string &name) {
+    for (const auto &binding : package.moduleScopes[moduleId])
+      if (binding.localName == name)
+        return true;
+    return false;
+  };
+  for (const char *name : {"Kind", "BoxedLater", "defaultKind",
+                           "defaultBoxed"}) {
+    expect(scopeContains(*rootModule, name),
+           std::string("root scope should bind imported name ") + name);
+  }
+
+  bool sawConst = false;
+  bool sawForwardEnum = false;
+  bool sawForwardStruct = false;
+  for (const auto &symbol : package.symbols) {
+    if (symbol.moduleId != *platformModule)
+      continue;
+    if (symbol.name == "defaultKind" &&
+        symbol.kind == ResolvedSymbolKind::Constant)
+      sawConst = true;
+    if (symbol.name == "Kind" && symbol.kind == ResolvedSymbolKind::Enum)
+      sawForwardEnum = true;
+    if (symbol.name == "BoxedLater" &&
+        symbol.kind == ResolvedSymbolKind::Record)
+      sawForwardStruct = true;
+  }
+  expect(sawConst, "cross-module pub const should resolve");
+  expect(sawForwardEnum && sawForwardStruct,
+         "forward-declared enum/struct types should resolve in module scope");
+}
+
 } // namespace
 
 int main() {
@@ -838,6 +931,7 @@ int main() {
     testNestedModulePathsAndGroupImports();
     testCaseMismatchAndEnumShorthandDiagnostics();
     testPackageGraphLoadingAndImplIndex();
+    testCrossModuleConstAndForwardTypeResolution();
     std::cout << "name resolver tests passed\n";
     return 0;
   } catch (const TestFailure &failure) {

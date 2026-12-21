@@ -27,6 +27,11 @@ struct BuilderValue {
   MirOperand operand;
   HirTypeId type;
   std::optional<MirPlace> place;
+  // Zero-field aggregate constructors (such as Option::None) are applied
+  // directly to their final destination when possible. Materializing them in a
+  // temporary would make the ownership checker treat the temporary local as a
+  // view source.
+  std::optional<MirRvalue> deferred;
 };
 
 class MirBuilder {
@@ -118,6 +123,7 @@ public:
       gotoBlock(result_.span, MirBasicBlockId{2}, MirEdgeKind::Normal);
     }
 
+    prepareSafeOwnedLocals();
     finalizeChains();
     output.function = std::move(result_);
     return output;
@@ -143,6 +149,26 @@ private:
       if (const auto *primitive =
               std::get_if<HirPrimitiveType>(&type.payload);
           primitive != nullptr && primitive->kind == HirPrimitiveKind::Bool)
+        return type.id;
+    }
+    return HirTypeId{};
+  }
+
+  HirTypeId u32Type() const {
+    for (const auto &type : module_.types) {
+      if (const auto *primitive =
+              std::get_if<HirPrimitiveType>(&type.payload);
+          primitive != nullptr && primitive->kind == HirPrimitiveKind::U32)
+        return type.id;
+    }
+    return HirTypeId{};
+  }
+
+  HirTypeId u64Type() const {
+    for (const auto &type : module_.types) {
+      if (const auto *primitive =
+              std::get_if<HirPrimitiveType>(&type.payload);
+          primitive != nullptr && primitive->kind == HirPrimitiveKind::U64)
         return type.id;
     }
     return HirTypeId{};
@@ -305,6 +331,20 @@ private:
     return place;
   }
 
+  AccessMode transferAccess(const BuilderValue &value, HirTypeId type,
+                            AccessMode access, const SourceSpan &span) {
+    if (access == AccessMode::Read && value.place &&
+        value.place->projections.empty() && !isCopyType(type)) {
+      const MirLocal *entry = local(value.place->local);
+      if (entry != nullptr && entry->kind == MirLocalKind::Temporary)
+        access = AccessMode::Move;
+    }
+    if (access == AccessMode::Move && value.place &&
+        value.place->projections.empty())
+      clearFlagBeforeMove(value.place->local, span);
+    return access;
+  }
+
   MirOperand operandFor(const BuilderValue &value, AccessMode access) const {
     if (value.place) {
       MirPlace place = *value.place;
@@ -349,6 +389,19 @@ private:
     return value;
   }
 
+  BuilderValue materializeDeferred(BuilderValue value,
+                                   const SourceSpan &span) {
+    if (!value.deferred)
+      return value;
+    const MirLocalId temp = getOrCreateTemp(value.type, span);
+    assignPlace(rootPlace(temp, span, AccessMode::Write),
+                std::move(*value.deferred), span, true);
+    value.place = rootPlace(temp, span, AccessMode::Read);
+    value.operand = MirCopyOperand{*value.place};
+    value.deferred.reset();
+    return value;
+  }
+
   void setDropFlag(MirLocalId localId, bool flagValue,
                    const SourceSpan &span) {
     const MirLocal *entry = local(localId);
@@ -383,8 +436,14 @@ private:
     (void)type;
   }
 
-  void assignReturn(const BuilderValue &value) {
+  void assignReturn(BuilderValue value) {
     const SourceSpan span = result_.span;
+    if (value.deferred) {
+      emit(span, MirAssignStatement{
+                    rootPlace(returnLocal(), span, AccessMode::Write),
+                    std::move(*value.deferred)});
+      return;
+    }
     if (value.place) {
       const AccessMode access =
           value.place->access == AccessMode::Move ? AccessMode::Move
@@ -466,6 +525,8 @@ private:
               auto operand = lowerExpr(value.operand);
               if (!operand)
                 return std::nullopt;
+              *operand = materializeDeferred(std::move(*operand),
+                                             expression->span);
               if (value.operation == HirUnaryOperator::Dereference) {
                 if (!operand->place)
                   return std::nullopt;
@@ -498,6 +559,8 @@ private:
               auto right = lowerExpr(value.right);
               if (!left || !right)
                 return std::nullopt;
+              *left = materializeDeferred(std::move(*left), expression->span);
+              *right = materializeDeferred(std::move(*right), expression->span);
               const MirOperand leftOperand =
                   operandFor(*left, AccessMode::Read);
               const MirOperand rightOperand =
@@ -527,6 +590,17 @@ private:
               auto assigned = lowerExpr(value.value);
               if (!assigned)
                 return std::nullopt;
+              if (assigned->deferred &&
+                  value.operation == HirAssignmentOperator::Assign) {
+                assignPlace(destination, std::move(*assigned->deferred),
+                            expression->span, true);
+                BuilderValue result = unitValue(expression->span);
+                exprCache_[id.value] = result;
+                return result;
+              }
+              if (assigned->deferred)
+                *assigned = materializeDeferred(std::move(*assigned),
+                                                expression->span);
               if (value.operation == HirAssignmentOperator::Assign) {
                 MirOperand operand =
                     operandFor(*assigned, assigned->place &&
@@ -565,11 +639,11 @@ private:
                 case HirAssignmentOperator::ShiftRight:
                   op = HirBinaryOperator::ShiftRight; break;
                 case HirAssignmentOperator::AddWrapping:
-                  op = HirBinaryOperator::Add; break;
+                  op = HirBinaryOperator::AddWrapping; break;
                 case HirAssignmentOperator::SubtractWrapping:
-                  op = HirBinaryOperator::Subtract; break;
+                  op = HirBinaryOperator::SubtractWrapping; break;
                 case HirAssignmentOperator::MultiplyWrapping:
-                  op = HirBinaryOperator::Multiply; break;
+                  op = HirBinaryOperator::MultiplyWrapping; break;
                 case HirAssignmentOperator::Assign: break;
                 }
                 MirPlace readPlace = destination;
@@ -593,6 +667,7 @@ private:
               auto base = lowerExpr(value.base);
               if (!base)
                 return std::nullopt;
+              *base = materializeDeferred(std::move(*base), expression->span);
               if (!base->place) {
                 const MirLocalId temp = getOrCreateTemp(
                     base->type, expression->span);
@@ -618,6 +693,7 @@ private:
               auto base = lowerExpr(value.base);
               if (!base)
                 return std::nullopt;
+              *base = materializeDeferred(std::move(*base), expression->span);
               if (!base->place) {
                 const MirLocalId temp =
                     getOrCreateTemp(base->type, expression->span);
@@ -672,6 +748,8 @@ private:
                 auto lowered = lowerExpr(element);
                 if (!lowered)
                   return std::nullopt;
+                *lowered =
+                    materializeDeferred(std::move(*lowered), expression->span);
                 fields.push_back(operandFor(*lowered, AccessMode::Read));
               }
               const MirLocalId temp =
@@ -689,7 +767,11 @@ private:
             [&](const HirBorrowExpression &value)
                 -> std::optional<BuilderValue> {
               auto borrowed = lowerExpr(value.value);
-              if (!borrowed || !borrowed->place)
+              if (!borrowed)
+                return std::nullopt;
+              *borrowed =
+                  materializeDeferred(std::move(*borrowed), expression->span);
+              if (!borrowed->place)
                 return std::nullopt;
               const MirLocalId temp =
                   getOrCreateTemp(expression->type, expression->span);
@@ -707,6 +789,8 @@ private:
               auto operand = lowerExpr(value.value);
               if (!operand)
                 return std::nullopt;
+              *operand = materializeDeferred(std::move(*operand),
+                                             expression->span);
               const MirLocalId temp =
                   getOrCreateTemp(expression->type, expression->span);
               assignPlace(rootPlace(temp, expression->span,
@@ -764,6 +848,8 @@ private:
               auto operand = lowerExpr(value.value);
               if (!operand)
                 return std::nullopt;
+              *operand = materializeDeferred(std::move(*operand),
+                                             expression->span);
               emit(expression->span,
                    MirSuspendStatement{MirSuspendKind::Await});
               const MirLocalId temp =
@@ -836,10 +922,12 @@ private:
         auto lowered = lowerExpr(argument);
         if (!lowered)
           return std::nullopt;
-        const AccessMode access =
+        *lowered = materializeDeferred(std::move(*lowered), span);
+        AccessMode access =
             lowered->place && lowered->place->access == AccessMode::Move
                 ? AccessMode::Move
                 : AccessMode::Read;
+        access = transferAccess(*lowered, lowered->type, access, span);
         fields.push_back(operandFor(*lowered, access));
       }
       const MirLocalId temp =
@@ -881,6 +969,7 @@ private:
           auto lowered = lowerExpr(call.arguments.front());
           if (!lowered)
             return std::nullopt;
+          *lowered = materializeDeferred(std::move(*lowered), span);
           condition = operandFor(*lowered, AccessMode::Read);
           if (std::holds_alternative<MirCopyOperand>(condition) &&
               lowered->place &&
@@ -978,12 +1067,365 @@ private:
           exprCache_[expression.id.value] = result;
           return result;
         }
-        if (calleeName.rfind("__zeno_ctor_", 0) == 0 &&
-            call.arguments.empty()) {
+        if ((calleeName.rfind("__zeno_ctor_Option_", 0) == 0 ||
+             calleeName.rfind("__zeno_ctor_Result_", 0) == 0)) {
+          const std::string prefix = calleeName.rfind("__zeno_ctor_Option_", 0) == 0
+                                         ? "__zeno_ctor_Option_"
+                                         : "__zeno_ctor_Result_";
+          std::uint32_t variantIndex = 0;
+          const std::size_t start = prefix.size();
+          std::size_t end = start;
+          while (end < calleeName.size() && calleeName[end] >= '0' &&
+                 calleeName[end] <= '9')
+            ++end;
+          if (end > start)
+            variantIndex = static_cast<std::uint32_t>(
+                std::stoul(calleeName.substr(start, end - start)));
+          std::vector<MirOperand> fields;
+          for (const auto argument : call.arguments) {
+            auto lowered = lowerExpr(argument);
+            if (!lowered)
+              return std::nullopt;
+            *lowered = materializeDeferred(std::move(*lowered), span);
+            AccessMode access =
+                lowered->place && lowered->place->access == AccessMode::Move
+                    ? AccessMode::Move
+                    : AccessMode::Read;
+            access = transferAccess(*lowered, lowered->type, access, span);
+            fields.push_back(operandFor(*lowered, access));
+          }
+          MirAggregateRvalue aggregate;
+          aggregate.kind = MirAggregateKind::EnumVariant;
+          if (const auto *typeNode = module_.find(expression.type)) {
+            if (const auto *named =
+                    std::get_if<HirNamedType>(&typeNode->payload)) {
+              aggregate.declaration = named->declaration;
+              aggregate.genericArguments = call.genericArguments;
+            }
+          }
+          aggregate.fields = std::move(fields);
+          aggregate.enumVariant =
+              MirEnumVariantIdentity{variantIndex, variantIndex};
+          if (aggregate.fields.empty()) {
+            BuilderValue result;
+            result.type = expression.type;
+            result.deferred = MirRvalue{std::move(aggregate)};
+            exprCache_[expression.id.value] = result;
+            return result;
+          }
+          const MirLocalId temp = getOrCreateTemp(expression.type, span);
+          assignPlace(rootPlace(temp, span, AccessMode::Write),
+                      std::move(aggregate), span, true);
+          BuilderValue result = tempValue(temp, expression.type, span);
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_string_truncate_", 0) == 0 &&
+            call.arguments.size() == 2) {
+          auto receiver = lowerExpr(call.arguments[0]);
+          auto newLen = lowerExpr(call.arguments[1]);
+          if (!receiver || !newLen)
+            return std::nullopt;
+          *receiver = materializeDeferred(std::move(*receiver), span);
+          *newLen = materializeDeferred(std::move(*newLen), span);
+          if (!receiver->place)
+            return std::nullopt;
+          MirPlace lengthPlace = *receiver->place;
+          lengthPlace.span = span;
+          const auto *lenExpr = module_.find(call.arguments[1]);
+          lengthPlace.projections.push_back(MirFieldProjection{
+              1, lenExpr != nullptr ? lenExpr->type : newLen->type});
+          lengthPlace.access = AccessMode::Write;
+          assignPlace(lengthPlace, MirUseRvalue{operandFor(*newLen,
+                                                            AccessMode::Read)},
+                      span, true);
+          BuilderValue result = unitValue(span);
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_dyn_wrap_", 0) == 0 &&
+            call.arguments.size() == 1) {
+          auto lowered = lowerExpr(call.arguments.front());
+          if (!lowered)
+            return std::nullopt;
+          BuilderValue result = *lowered;
+          result.type = expression.type;
+          if (result.place) {
+            MirPlace place = *result.place;
+            place.access = AccessMode::Read;
+            result.place = place;
+            result.operand = MirCopyOperand{place};
+          }
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_enum_to_u64_", 0) == 0 &&
+            call.arguments.size() == 1) {
+          auto base = lowerExpr(call.arguments.front());
+          if (!base)
+            return std::nullopt;
+          *base = materializeDeferred(std::move(*base), span);
+          if (!base->place)
+            return std::nullopt;
+          const HirTypeId discType = u32Type();
+          const HirTypeId wideType = u64Type();
+          const MirLocalId discTemp = getOrCreateTemp(discType, span);
+          assignPlace(rootPlace(discTemp, span, AccessMode::Write),
+                      MirDiscriminantRvalue{*base->place}, span, true);
+          const MirLocalId wideTemp = getOrCreateTemp(wideType, span);
+          assignPlace(rootPlace(wideTemp, span, AccessMode::Write),
+                      MirCastRvalue{
+                          MirCopyOperand{rootPlace(discTemp, span,
+                                                   AccessMode::Read)},
+                          wideType},
+                      span, true);
+          BuilderValue result = tempValue(wideTemp, wideType, span);
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_prim_cast_", 0) == 0 &&
+            call.arguments.size() == 1) {
+          auto operand = lowerExpr(call.arguments.front());
+          if (!operand)
+            return std::nullopt;
+          *operand = materializeDeferred(std::move(*operand), span);
+          const MirLocalId temp = getOrCreateTemp(expression.type, span);
+          assignPlace(rootPlace(temp, span, AccessMode::Write),
+                      MirCastRvalue{operandFor(*operand, AccessMode::Read),
+                                    expression.type},
+                      span, true);
+          BuilderValue result = tempValue(temp, expression.type, span);
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_text_byte_at_", 0) == 0 &&
+            call.arguments.size() == 2) {
+          auto base = lowerExpr(call.arguments[0]);
+          auto index = lowerExpr(call.arguments[1]);
+          if (!base || !index)
+            return std::nullopt;
+          *base = materializeDeferred(std::move(*base), span);
+          *index = materializeDeferred(std::move(*index), span);
+          if (!base->place)
+            return std::nullopt;
+          MirLocalId indexLocal{};
+          if (index->place && index->place->projections.empty()) {
+            indexLocal = index->place->local;
+          } else {
+            indexLocal = getOrCreateTemp(index->type, span);
+            assignOperand(indexLocal, index->type,
+                          operandFor(*index, AccessMode::Read), span);
+          }
+          MirPlace place = *base->place;
+          place.span = span;
+          place.projections.push_back(MirIndexProjection{indexLocal});
+          place.access = AccessMode::Read;
           BuilderValue result;
           result.type = expression.type;
-          result.operand =
-              MirConstantOperand{dummyLiteral(expression.type, span)};
+          result.place = place;
+          result.operand = MirCopyOperand{place};
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_is_variant_", 0) == 0 &&
+            !call.arguments.empty()) {
+          const std::string prefix = "__zeno_is_variant_";
+          std::size_t cursor = prefix.size();
+          const std::size_t start = cursor;
+          while (cursor < calleeName.size() && calleeName[cursor] >= '0' &&
+                 calleeName[cursor] <= '9')
+            ++cursor;
+          std::uint32_t variantIndex = 0;
+          if (cursor > start)
+            variantIndex = static_cast<std::uint32_t>(
+                std::stoul(calleeName.substr(start, cursor - start)));
+          auto base = lowerExpr(call.arguments.front());
+          if (!base)
+            return std::nullopt;
+          *base = materializeDeferred(std::move(*base), span);
+          if (!base->place)
+            return std::nullopt;
+          HirDeclarationId declaration{};
+          if (const auto *node = module_.find(base->type)) {
+            if (const auto *named =
+                    std::get_if<HirNamedType>(&node->payload))
+              declaration = named->declaration;
+          }
+          const bool tagged =
+              declaration.valid() &&
+              context_.enumKinds.contains(declaration.value) &&
+              context_.enumKinds.at(declaration.value) !=
+                  MirEnumTemplateKind::Other;
+          if (tagged) {
+            const MirLocalId tagTemp = getOrCreateTemp(boolType(), span);
+            assignPlace(rootPlace(tagTemp, span, AccessMode::Write),
+                        MirDiscriminantRvalue{*base->place}, span, true);
+            if (variantIndex == 0) {
+              BuilderValue result =
+                  tempValue(tagTemp, boolType(), span);
+              exprCache_[expression.id.value] = result;
+              return result;
+            }
+            const MirLocalId inverted = getOrCreateTemp(boolType(), span);
+            assignPlace(
+                rootPlace(inverted, span, AccessMode::Write),
+                MirUnaryRvalue{
+                    HirUnaryOperator::LogicalNot,
+                    MirCopyOperand{
+                        rootPlace(tagTemp, span, AccessMode::Read)}},
+                span, true);
+            BuilderValue result =
+                tempValue(inverted, boolType(), span);
+            exprCache_[expression.id.value] = result;
+            return result;
+          }
+          const HirTypeId discType = u32Type();
+          const MirLocalId discTemp = getOrCreateTemp(discType, span);
+          assignPlace(rootPlace(discTemp, span, AccessMode::Write),
+                      MirDiscriminantRvalue{*base->place}, span, true);
+          const MirLocalId boolTemp = getOrCreateTemp(boolType(), span);
+          HirLiteral variantLiteral{span, discType,
+                                    std::uint64_t{variantIndex}};
+          assignPlace(
+              rootPlace(boolTemp, span, AccessMode::Write),
+              MirBinaryRvalue{
+                  HirBinaryOperator::Equal,
+                  MirCopyOperand{
+                      rootPlace(discTemp, span, AccessMode::Read)},
+                  MirConstantOperand{std::move(variantLiteral)}},
+              span, true);
+          BuilderValue result = tempValue(boolTemp, boolType(), span);
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_payload_", 0) == 0 &&
+            !call.arguments.empty()) {
+          const std::string prefix = "__zeno_payload_";
+          std::size_t cursor = prefix.size();
+          auto readNumber = [&]() -> std::uint32_t {
+            const std::size_t start = cursor;
+            while (cursor < calleeName.size() && calleeName[cursor] >= '0' &&
+                   calleeName[cursor] <= '9')
+              ++cursor;
+            if (cursor == start)
+              return 0;
+            return static_cast<std::uint32_t>(std::stoul(
+                calleeName.substr(start, cursor - start)));
+          };
+          const std::uint32_t variantIndex = readNumber();
+          if (cursor < calleeName.size() && calleeName[cursor] == '_')
+            ++cursor;
+          const std::uint32_t fieldIndex = readNumber();
+          auto base = lowerExpr(call.arguments.front());
+          if (!base)
+            return std::nullopt;
+          *base = materializeDeferred(std::move(*base), span);
+          if (!base->place)
+            return std::nullopt;
+          HirDeclarationId enumDecl{};
+          if (const auto *node = module_.find(base->type)) {
+            if (const auto *named =
+                    std::get_if<HirNamedType>(&node->payload))
+              enumDecl = named->declaration;
+          }
+          MirPlace place = *base->place;
+          place.span = span;
+          place.projections.push_back(
+              MirDowncastProjection{enumDecl, variantIndex});
+          place.projections.push_back(
+              MirFieldProjection{fieldIndex, expression.type});
+          place.access = AccessMode::Read;
+          BuilderValue result;
+          result.type = expression.type;
+          result.place = place;
+          result.operand = MirCopyOperand{place};
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_tuple_extract_", 0) == 0 &&
+            !call.arguments.empty()) {
+          const std::string prefix = "__zeno_tuple_extract_";
+          std::size_t cursor = prefix.size();
+          const std::size_t start = cursor;
+          while (cursor < calleeName.size() && calleeName[cursor] >= '0' &&
+                 calleeName[cursor] <= '9')
+            ++cursor;
+          std::uint32_t index = 0;
+          if (cursor > start)
+            index = static_cast<std::uint32_t>(
+                std::stoul(calleeName.substr(start, cursor - start)));
+          auto base = lowerExpr(call.arguments.front());
+          if (!base)
+            return std::nullopt;
+          *base = materializeDeferred(std::move(*base), span);
+          if (!base->place)
+            return std::nullopt;
+          MirPlace place = *base->place;
+          place.span = span;
+          place.projections.push_back(
+              MirFieldProjection{index, expression.type});
+          place.access = AccessMode::Read;
+          BuilderValue result;
+          result.type = expression.type;
+          result.place = place;
+          result.operand = MirCopyOperand{place};
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_len_", 0) == 0 &&
+            !call.arguments.empty()) {
+          auto container = lowerExpr(call.arguments.front());
+          if (!container)
+            return std::nullopt;
+          *container = materializeDeferred(std::move(*container), span);
+          if (!container->place)
+            return std::nullopt;
+          const MirLocalId temp = getOrCreateTemp(expression.type, span);
+          assignPlace(rootPlace(temp, span, AccessMode::Write),
+                      MirLenRvalue{*container->place}, span, true);
+          BuilderValue result = tempValue(temp, expression.type, span);
+          exprCache_[expression.id.value] = result;
+          return result;
+        }
+        if (calleeName.rfind("__zeno_tuple_get_", 0) == 0 &&
+            !call.arguments.empty()) {
+          const std::string prefix = "__zeno_tuple_get_";
+          std::size_t cursor = prefix.size();
+          bool owned = false;
+          if (cursor < calleeName.size() &&
+              (calleeName[cursor] == 'o' || calleeName[cursor] == 'b')) {
+            owned = calleeName[cursor] == 'o';
+            ++cursor;
+          }
+          std::size_t indexStart = cursor;
+          while (cursor < calleeName.size() &&
+                 calleeName[cursor] >= '0' && calleeName[cursor] <= '9')
+            ++cursor;
+          std::uint32_t index = 0;
+          if (cursor > indexStart)
+            index = static_cast<std::uint32_t>(
+                std::stoul(calleeName.substr(indexStart, cursor - indexStart)));
+          auto base = lowerExpr(call.arguments.front());
+          if (!base)
+            return std::nullopt;
+          *base = materializeDeferred(std::move(*base), span);
+          if (!base->place) {
+            const MirLocalId temp =
+                getOrCreateTemp(base->type, span);
+            assignOperand(temp, base->type,
+                          operandFor(*base, AccessMode::Read), span);
+            base = tempValue(temp, base->type, span);
+          }
+          MirPlace place = *base->place;
+          place.span = span;
+          place.projections.push_back(
+              MirFieldProjection{index, expression.type});
+          const bool moved = owned && !isCopyType(expression.type);
+          place.access = moved ? AccessMode::Move : AccessMode::Read;
+          BuilderValue result;
+          result.type = expression.type;
+          result.place = place;
+          result.operand = operandFor(result, place.access);
           exprCache_[expression.id.value] = result;
           return result;
         }
@@ -993,7 +1435,12 @@ private:
             auto lowered = lowerExpr(argument);
             if (!lowered)
               return std::nullopt;
-            fields.push_back(operandFor(*lowered, AccessMode::Read));
+            AccessMode access =
+                lowered->place && lowered->place->access == AccessMode::Move
+                    ? AccessMode::Move
+                    : AccessMode::Read;
+            access = transferAccess(*lowered, lowered->type, access, span);
+            fields.push_back(operandFor(*lowered, access));
           }
           const MirLocalId temp =
               getOrCreateTemp(expression.type, span);
@@ -1014,6 +1461,7 @@ private:
       auto calleeValue = lowerExpr(indirect->callee);
       if (!calleeValue)
         return std::nullopt;
+      *calleeValue = materializeDeferred(std::move(*calleeValue), span);
       calleeOperand = operandFor(*calleeValue, AccessMode::Read);
       if (const auto *calleeExpr = module_.find(indirect->callee)) {
         if (const auto *node = module_.find(calleeExpr->type)) {
@@ -1039,6 +1487,7 @@ private:
       auto lowered = lowerExpr(call.arguments[i]);
       if (!lowered)
         return std::nullopt;
+      *lowered = materializeDeferred(std::move(*lowered), span);
       AccessMode access = AccessMode::Read;
       if (i < parameterAccesses.size()) {
         access = parameterAccesses[i];
@@ -1048,6 +1497,11 @@ private:
           access = AccessMode::Move;
       } else if (lowered->place) {
         access = lowered->place->access;
+      }
+      if (access == AccessMode::Read) {
+        const HirTypeId transferType =
+            i < parameterTypes.size() ? parameterTypes[i] : lowered->type;
+        access = transferAccess(*lowered, transferType, access, span);
       }
       if (access == AccessMode::Move &&
           (viewKindOf(lowered->type) != HirViewKind::None ||
@@ -1246,6 +1700,15 @@ private:
     const auto *pattern = module_.find(patternId);
     if (pattern == nullptr)
       return;
+    if (source.deferred && !std::holds_alternative<HirBindingPattern>(
+                               pattern->payload)) {
+      BuilderValue materialized =
+          materializeDeferred(source, span);
+      bindPattern(patternId, materialized, span, mutableBinding,
+                  sourceExpression, downcastEnum, downcastVariant,
+                  projectedSource);
+      return;
+    }
     std::visit(
         Overloaded{
             [&](const HirWildcardPattern &) {},
@@ -1260,7 +1723,8 @@ private:
                 ownershipOverride = OwnershipKind::MutableBorrow;
                 viewOverride = HirViewKind::Exclusive;
               } else if (borrowMode == HirReturnMode::SharedBorrow &&
-                         viewKindOf(pattern->type) == HirViewKind::None) {
+                         viewKindOf(pattern->type) == HirViewKind::None &&
+                         !isCopyType(pattern->type)) {
                 ownershipOverride = OwnershipKind::SharedBorrow;
                 viewOverride = HirViewKind::Shared;
               }
@@ -1270,6 +1734,15 @@ private:
               emit(span, MirStorageLiveStatement{localId});
               MirPlace destination =
                   rootPlace(localId, span, AccessMode::Write);
+              const bool syntheticBinding =
+                  binding.name.rfind("__", 0) == 0;
+              if (source.deferred) {
+                assignPlace(destination, *source.deferred, span, true);
+                if (!syntheticBinding)
+                  createViewLoan(*binding.local, pattern->type,
+                                 sourceExpression, span);
+                return;
+              }
               MirRvalue rvalue;
               const std::optional<MirPlace> sourcePlace =
                   projectedSource ? projectedSource : source.place;
@@ -1313,9 +1786,12 @@ private:
                 }
               }
               // Register a borrow loan for view / borrow-return bindings when
-              // the source storage is writable.
-              createViewLoan(*binding.local, pattern->type, sourceExpression,
-                             span);
+              // the source storage is writable. Compiler-generated comparison
+              // and pattern bindings are materialized snapshots, not user
+              // borrow declarations.
+              if (!syntheticBinding)
+                createViewLoan(*binding.local, pattern->type, sourceExpression,
+                               span);
             },
             [&](const HirTuplePattern &tuple) {
               const auto *typeNode = module_.find(pattern->type);
@@ -1491,6 +1967,9 @@ private:
       return;
     const HirViewKind view = viewKindOf(type);
     const HirReturnMode returnMode = callee->returnMode;
+    if (view == HirViewKind::None && isCopyType(type) &&
+        returnMode == HirReturnMode::SharedBorrow)
+      return;
     const bool borrowed = returnMode != HirReturnMode::Owned ||
                           callee->hasExplicitFrom ||
                           hirFunctionReturnsView(module_, *callee);
@@ -1562,6 +2041,8 @@ private:
     auto condition = lowerExpr(value.condition);
     if (!condition)
       return std::nullopt;
+    *condition =
+        materializeDeferred(std::move(*condition), expression.span);
     const MirOperand discriminant =
         operandFor(*condition, AccessMode::Read);
 
@@ -1751,6 +2232,8 @@ private:
     auto scrutinee = lowerExpr(value.scrutinee);
     if (!scrutinee)
       return std::nullopt;
+    *scrutinee =
+        materializeDeferred(std::move(*scrutinee), expression.span);
     const bool needsValue = expression.type != unitType();
     MirLocalId destination{};
     if (needsValue)
@@ -1770,6 +2253,7 @@ private:
         auto guard = lowerExpr(*arm.guard);
         if (!guard)
           return std::nullopt;
+        *guard = materializeDeferred(std::move(*guard), arm.span);
         const MirBasicBlockId bodyBlock = addBlock(arm.span, false);
         terminate(arm.span,
                   MirSwitchIntTerminator{
@@ -1792,8 +2276,10 @@ private:
             assignOperand(destination, expression.type,
                           operandFor(*tail, AccessMode::Read), arm.span);
         }
-        if (!current_)
+        if (!current_) {
+          decision = nextDecision;
           continue;
+        }
         if (needsValue)
           assignOperand(destination, expression.type,
                         MirConstantOperand{
@@ -1801,6 +2287,9 @@ private:
                         arm.span);
         gotoBlock(arm.span, join, MirEdgeKind::Normal);
         reachesJoin = true;
+      } else if (!current_) {
+        decision = nextDecision;
+        continue;
       }
       decision = nextDecision;
     }
@@ -1882,6 +2371,8 @@ private:
                   lowerExpr(control.iterator.initialize);
               if (!initialized)
                 return std::nullopt;
+              *initialized = materializeDeferred(
+                  std::move(*initialized), expression.span);
               const auto *iteratorPattern =
                   module_.find(control.iterator.iteratorPattern);
               if (iteratorPattern == nullptr)
@@ -1911,6 +2402,8 @@ private:
               auto hasNext = lowerExpr(control.iterator.hasNext);
               if (!hasNext)
                 return std::nullopt;
+              *hasNext =
+                  materializeDeferred(std::move(*hasNext), expression.span);
               terminate(expression.span,
                         MirSwitchIntTerminator{
                             operandFor(*hasNext, AccessMode::Read),
@@ -1920,6 +2413,7 @@ private:
               current_ = bodyBlock;
               loopStack_.push_back({exitBlock, conditionBlock});
               if (auto next = lowerExpr(control.iterator.next)) {
+                *next = materializeDeferred(std::move(*next), expression.span);
                 bindPattern(control.itemPattern, *next, expression.span, true,
                             control.iterator.next);
               }
@@ -1948,6 +2442,8 @@ private:
               auto source = lowerExpr(control.source);
               if (!source)
                 return std::nullopt;
+              *source =
+                  materializeDeferred(std::move(*source), expression.span);
               if (!source->place) {
                 const MirLocalId temp =
                     getOrCreateTemp(source->type, expression.span);
@@ -2000,12 +2496,10 @@ private:
                 destination =
                     getOrCreateTemp(expression.type, expression.span);
 
-              // Success branch.
+              // Success branch. The synthetic `__try_source` binding is not
+              // referenced by the lowered body; the success value is produced
+              // through `success.body`'s tail projection.
               current_ = successBlock;
-              BuilderValue sourceValue = *source;
-              bindPattern(control.success.pattern, sourceValue,
-                          expression.span, false, control.source,
-                          enumDecl, 0U, sourcePlace);
               if (const auto *body = module_.find(control.success.body)) {
                 lowerBodyTo(*body,
                             needsValue
@@ -2070,6 +2564,70 @@ private:
               return std::nullopt;
             }},
         value.control);
+  }
+
+  bool typeNeedsSafeZero(HirTypeId type) const {
+    const auto *node = module_.find(type);
+    if (node == nullptr)
+      return false;
+    const auto *named = std::get_if<HirNamedType>(&node->payload);
+    if (named == nullptr)
+      return false;
+    const auto *declaration = module_.find(named->declaration);
+    if (declaration == nullptr)
+      return false;
+    const auto *structure =
+        std::get_if<HirStructDeclaration>(&declaration->payload);
+    if (structure == nullptr)
+      return false;
+    switch (structure->builtinRole) {
+    case HirBuiltinTypeRole::String:
+    case HirBuiltinTypeRole::Vec:
+    case HirBuiltinTypeRole::Buffer:
+    case HirBuiltinTypeRole::Map:
+    case HirBuiltinTypeRole::Box:
+    case HirBuiltinTypeRole::Shared:
+    case HirBuiltinTypeRole::Mutex:
+    case HirBuiltinTypeRole::MutexGuard:
+      return true;
+    default:
+      break;
+    }
+    return declaration->name.rfind("ThreadHandle$", 0) == 0 ||
+           declaration->name.rfind("ArenaAllocator$", 0) == 0;
+  }
+
+  void prepareSafeOwnedLocals() {
+    const SourceSpan span = result_.span;
+    const std::size_t initialCount = result_.locals.size();
+    std::vector<MirStatement> prefix;
+    for (std::size_t i = 1; i < initialCount; ++i) {
+      const MirLocal copy = result_.locals[i];
+      if (copy.ownership != OwnershipKind::Owned ||
+          copy.kind == MirLocalKind::Return ||
+          copy.kind == MirLocalKind::Parameter)
+        continue;
+      if (!typeNeedsSafeZero(copy.type))
+        continue;
+      MirAggregateRvalue aggregate;
+      aggregate.kind = MirAggregateKind::Struct;
+      const auto *node = module_.find(copy.type);
+      if (const auto *named =
+              node == nullptr ? nullptr
+                              : std::get_if<HirNamedType>(&node->payload))
+        aggregate.declaration = named->declaration;
+      prefix.push_back(
+          {span, MirAssignStatement{rootPlace(copy.id, span, AccessMode::Write),
+                                    std::move(aggregate)}});
+      if (copy.dropFlag)
+        prefix.push_back(
+            {span, MirSetDropFlagStatement{*copy.dropFlag, true}});
+    }
+    if (!prefix.empty() && !result_.blocks.empty()) {
+      auto &entry = result_.blocks[0].statements;
+      prefix.insert(prefix.end(), entry.begin(), entry.end());
+      entry = std::move(prefix);
+    }
   }
 
   void finalizeChains() {

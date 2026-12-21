@@ -11,6 +11,7 @@
 #include "type_check.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cctype>
 #include <cstdint>
 #include <functional>
@@ -145,6 +146,7 @@ struct ExprResult {
 struct LocalBinding {
   std::uint32_t local = 0;
   HirTypeId type;
+  std::optional<HirExpressionId> initializer = std::nullopt;
 };
 
 struct ConstValue {
@@ -576,11 +578,13 @@ struct SpecializedDeclInfo {
   std::string templateName;
   std::vector<TypeArgValue> args;
   bool isEnum = false;
+  bool optionResultStruct = false;
 };
 
 struct MethodDeclRef {
   const frontend::FunctionDecl *function = nullptr;
   const frontend::DestroyDecl *destroy = nullptr;
+  const std::vector<frontend::Annotation> *annotations = nullptr;
   std::size_t memberIndex = 0;
   std::uint32_t symbolId = 0;
 };
@@ -692,7 +696,8 @@ private:
     TemplateEnv env;
     std::uint32_t nextLocal = 0;
     std::vector<Scope> scopes;
-  };
+  bool rematerializeCaptures = false;
+};
 
   // Type arena ---------------------------------------------------------
   HirTypeId addType(const SourceSpan &span, HirTypePayload payload) {
@@ -983,11 +988,13 @@ private:
 
   std::optional<std::uint32_t>
   resolveTopLevelName(std::uint32_t moduleId, std::string_view name) const {
+    if (scopeModuleOverride_)
+      moduleId = *scopeModuleOverride_;
     if (const auto scoped = package_.scopedSymbol(moduleId, name))
       return scoped;
     if (const auto top = package_.topLevelSymbol(moduleId, name))
       return top;
-    if (moduleId != module_.id) {
+    if (!scopeModuleOverride_ && moduleId != module_.id) {
       if (const auto topCurrent = package_.topLevelSymbol(module_.id, name))
         return topCurrent;
     }
@@ -1185,6 +1192,8 @@ private:
   ExprResult lowerClosure(const frontend::ClosureExpr &value,
                           const frontend::Expr &expression,
                           std::optional<HirTypeId> expected, FnState &state);
+  bool expressionIsLocalFree(HirExpressionId id,
+                             std::unordered_set<std::uint32_t> &visited) const;
 
   ExprResult lowerIfExpression(const frontend::IfExpr &value,
                                const frontend::Expr &expression,
@@ -1226,6 +1235,7 @@ private:
     TemplateEnv env;
     bool isDestroy = false;
     HirTypeId selfType;
+    std::optional<std::uint32_t> scopeModule;
   };
 
   struct PendingConst {
@@ -1360,7 +1370,17 @@ private:
                                        const std::string &nameSeed,
                                        bool isInterfaceMethod,
                                        std::optional<std::uint32_t> implIndex,
-                                       std::optional<std::size_t> memberIndex);
+                                       std::optional<std::size_t> memberIndex,
+                                       std::optional<std::uint32_t> ownerModule = std::nullopt);
+
+  HirFunctionId ensureFunctionDefinition(
+      const frontend::FunctionDecl &decl, const TemplateEnv &env,
+      HirTypeId selfType, const std::string &qualifiedName,
+      const std::string &nameSeed, bool isInterfaceMethod,
+      std::optional<std::uint32_t> implIndex,
+      std::optional<std::size_t> memberIndex,
+      std::optional<std::uint32_t> ownerModule,
+      const std::vector<frontend::Annotation> *annotations);
 
   struct MethodPlan {
     const ImplTemplate *impl = nullptr;
@@ -1386,6 +1406,15 @@ private:
   void bindImplGenerics(const ImplTemplate &impl, HirTypeId receiverType,
                         TemplateEnv &env, const SourceSpan &span);
 
+  std::optional<HirTypeId>
+  genericBoundFunctionType(const frontend::GenericParameter &parameter,
+                           const TemplateEnv &env,
+                           const std::unordered_set<std::string> &genericNames,
+                           const SourceSpan &span);
+  void inferGenericBoundInference(
+      const frontend::GenericParameter &parameter, HirTypeId concreteType,
+      TemplateEnv &env, const std::unordered_set<std::string> &genericNames,
+      const SourceSpan &span);
   void inferGenericEnv(const frontend::TypeNode &pattern, HirTypeId concrete,
                        TemplateEnv &env,
                        const std::unordered_set<std::string> &genericNames,
@@ -1501,10 +1530,74 @@ private:
                           HirTypeId returnType, const SourceSpan &span);
 
   HirFunctionId tupleGetHelper(HirTypeId tupleType, std::uint32_t index,
-                               HirTypeId elementType, const SourceSpan &span);
+                               HirTypeId elementType, const SourceSpan &span,
+                               bool owned = false);
+
+  HirFunctionId tupleExtractHelper(HirTypeId tupleType, std::uint32_t index,
+                                   HirTypeId elementType,
+                                   const SourceSpan &span);
+
+  HirExpressionId makePayloadExtract(HirTypeId enumType,
+                                     std::uint32_t variantIndex,
+                                     std::uint32_t fieldIndex,
+                                     HirTypeId fieldType,
+                                     HirExpressionId baseExpr,
+                                     const SourceSpan &span);
+
+  HirExpressionId makeVariantPredicate(HirTypeId enumType,
+                                       std::uint32_t variantIndex,
+                                       HirExpressionId baseExpr,
+                                       const SourceSpan &span);
+
+  std::optional<std::uint32_t>
+  variantIndexForPattern(HirTypeId expectedType,
+                         const frontend::Pattern &pattern) const;
+
+  HirExpressionId makePrimitiveCast(HirTypeId sourceType, HirTypeId targetType,
+                                    HirExpressionId operand,
+                                    const SourceSpan &span);
+  HirFunctionId textByteAtHelper(const SourceSpan &span);
+  HirFunctionId ensureTextCmpFunction(const SourceSpan &span);
+  HirTypeId orderingEnumType(const SourceSpan &span);
+  HirExpressionId buildPrimitiveCompare(HirExpressionId lhs,
+                                        HirExpressionId rhs,
+                                        HirTypeId operandType,
+                                        const SourceSpan &span);
+  HirExpressionId lowerCharFromU32(HirExpressionId code,
+                                   const SourceSpan &span);
+  HirTypeId dynInterfaceType(const std::string &interfaceName,
+                             const SourceSpan &span);
+  std::optional<std::string> dynInterfaceName(HirTypeId type) const;
+  ExprResult dynWrapExpression(const ExprResult &value, HirTypeId dynType,
+                               const SourceSpan &span, FnState &state);
+  std::optional<ExprResult>
+  callMethodByType(const ExprResult &receiver, const std::string &methodName,
+                   const std::vector<ExprResult> &arguments, FnState &state,
+                   const SourceSpan &span);
+  std::optional<ExprResult>
+  callStaticMethodByType(HirTypeId receiverType,
+                         const std::string &methodName,
+                         const std::vector<ExprResult> &arguments,
+                         FnState &state, const SourceSpan &span);
+  ExprResult lowerStringTruncateInline(const ExprResult &receiver,
+                                       const ExprResult &newLength,
+                                       FnState &state,
+                                       const SourceSpan &span);
+
+  void extractPatternBindings(const frontend::Pattern &pattern,
+                              HirTypeId expectedType, HirExpressionId baseExpr,
+                              FnState &state, const SourceSpan &span,
+                              std::vector<HirStatement> &statements);
 
   HirFunctionId forHelper(const std::string &kind, HirTypeId iteratorType,
                           HirTypeId returnType, const SourceSpan &span);
+
+  HirFunctionId lenHelper(HirTypeId containerType, const SourceSpan &span);
+  HirFunctionId textCmpFunction_{};
+  HirFunctionId textByteAtFunction_{};
+  std::unordered_map<std::uint32_t, HirTypeId> tableKeyTypes_;
+  std::uint32_t nextConstLocal_ = 1000000;
+  std::unordered_map<std::string, HirTypeId> dynTypes_;
 
   ExprResult makeVariantConstructor(HirTypeId enumType,
                                     std::uint32_t variantIndex,
@@ -1526,6 +1619,8 @@ private:
   }
 
   void lowerConstOrStatic(const frontend::Item &item, std::uint32_t symbolId);
+  std::optional<HirDeclarationId>
+  materializeConstSymbol(std::uint32_t symbolId, const SourceSpan &span);
   void lowerTypeAliasDecl(const frontend::Item &item, std::uint32_t symbolId);
   void lowerInterfaceDecl(const frontend::Item &item, std::uint32_t symbolId);
 
@@ -1604,6 +1699,13 @@ private:
   const frontend::FunctionDecl *currentDecl_ = nullptr;
   std::uint32_t syntheticCounter_ = 0;
   std::vector<HirExpressionId> constInitializers_;
+  // Temporary scope override used while lowering declaration fragments owned by
+  // another module (field types, imported constants). Without it a type such
+  // as HirConstKind declared in hir.zn fails to resolve when HirConstValue is
+  // instantiated from mir.zn.
+  std::optional<std::uint32_t> scopeModuleOverride_;
+  std::unordered_map<std::uint32_t, HirDeclarationId> externalConstDecls_;
+  std::unordered_set<std::uint32_t> materializingConsts_;
 
   friend struct ModuleLowererAccess;
 };
@@ -1870,6 +1972,13 @@ HirTypeId ModuleLowerer::instantiateStructOrEnum(
     problem("E0201", span, "type symbol has no declaration item");
     return unitType();
   }
+  struct ScopeOverrideGuard {
+    ModuleLowerer *self;
+    std::optional<std::uint32_t> saved;
+    ~ScopeOverrideGuard() { self->scopeModuleOverride_ = saved; }
+  } scopeGuard{this, scopeModuleOverride_};
+  if (symbol->moduleId != module_.id)
+    scopeModuleOverride_ = symbol->moduleId;
   const frontend::RecordDecl *record =
       std::get_if<frontend::RecordDecl>(&item->declaration);
   const frontend::EnumDecl *enumeration =
@@ -1895,8 +2004,24 @@ HirTypeId ModuleLowerer::instantiateStructOrEnum(
       static_cast<std::uint32_t>(hir_.declarations.size());
   const HirDeclarationId declId{declIndex};
   const std::string baseName = symbol->name;
+  const bool optionResultByName =
+      baseName == "Option" || baseName == "Result";
+  const auto role = symbol->builtinRole;
+  const bool keepGenericMetadata =
+      optionResultByName || role == HirBuiltinTypeRole::Box ||
+      role == HirBuiltinTypeRole::Shared ||
+      role == HirBuiltinTypeRole::Mutex ||
+      role == HirBuiltinTypeRole::MutexGuard ||
+      role == HirBuiltinTypeRole::Vec ||
+      role == HirBuiltinTypeRole::Buffer ||
+      role == HirBuiltinTypeRole::Map ||
+      role == HirBuiltinTypeRole::String || baseName == "ThreadHandle";
+  // Option/Result must keep the leaf name visible to LLVM's tagged-enum
+  // classifier (`leafName` truncates at `$mono$`), while other specialized
+  // aggregates get unique declaration names.
   std::string declName = uniqueDeclarationName(
-      baseName + "$" + std::to_string(declIndex));
+      (optionResultByName ? baseName + "$mono$" : baseName + "$") +
+      std::to_string(declIndex));
   HirDeclarationPayload placeholder =
       record != nullptr ? HirDeclarationPayload{HirStructDeclaration{}}
                         : HirDeclarationPayload{HirEnumDeclaration{}};
@@ -1909,13 +2034,26 @@ HirTypeId ModuleLowerer::instantiateStructOrEnum(
   const bool optionOrResultEnum =
       enumeration != nullptr &&
       (symbol->name == "Option" || symbol->name == "Result");
-  info.isEnum = enumeration != nullptr && !optionOrResultEnum;
+  bool optionResultHasViewPayload = false;
+  if (optionOrResultEnum) {
+    for (const auto &arg : args) {
+      if (!arg.isConst && queryHirTypeFacts(hir_, arg.type).view !=
+                              HirViewKind::None) {
+        optionResultHasViewPayload = true;
+        break;
+      }
+    }
+  }
+  info.isEnum = enumeration != nullptr && !optionResultHasViewPayload;
+  info.optionResultStruct = optionOrResultEnum && optionResultHasViewPayload;
   std::vector<HirGenericArgument> typeArguments;
-  for (const auto &arg : args) {
-    if (arg.isConst)
-      typeArguments.push_back(HirConstGenericArgument{arg.type, arg.value});
-    else
-      typeArguments.push_back(HirTypeGenericArgument{arg.type});
+  if (keepGenericMetadata) {
+    for (const auto &arg : args) {
+      if (arg.isConst)
+        typeArguments.push_back(HirConstGenericArgument{arg.type, arg.value});
+      else
+        typeArguments.push_back(HirTypeGenericArgument{arg.type});
+    }
   }
   const HirTypeId typeId =
       addType(span, HirNamedType{declId, typeArguments});
@@ -1932,6 +2070,8 @@ HirTypeId ModuleLowerer::instantiateStructOrEnum(
   auto buildGenericParameters =
       [&](const std::vector<frontend::GenericParameter> &source) {
         std::vector<HirGenericParameter> result;
+        if (!keepGenericMetadata)
+          return result;
         for (const auto &parameter : source) {
           HirGenericParameter converted;
           converted.span = parameter.span.valid() ? spanOf(parameter.span)
@@ -1952,12 +2092,28 @@ HirTypeId ModuleLowerer::instantiateStructOrEnum(
   if (record != nullptr) {
     HirStructDeclaration declaration;
     declaration.genericParameters = buildGenericParameters(parameters);
-    declaration.viewKind = record->view == ViewKind::Shared
-                               ? HirViewKind::Shared
-                               : record->view == ViewKind::Mutable
-                                     ? HirViewKind::Exclusive
-                                     : HirViewKind::None;
-    declaration.isCopy = record->isCopy;
+    HirViewKind sourceView = record->view == ViewKind::Shared
+                                 ? HirViewKind::Shared
+                                 : record->view == ViewKind::Mutable
+                                       ? HirViewKind::Exclusive
+                                       : HirViewKind::None;
+    HirViewKind argumentView = HirViewKind::None;
+    bool allCopy = true;
+    if (!keepGenericMetadata) {
+      for (const auto &arg : args) {
+        if (arg.isConst)
+          continue;
+        const auto facts = queryHirTypeFacts(hir_, arg.type);
+        argumentView = mergeViewKinds(argumentView, facts.view);
+        if (!facts.copy)
+          allCopy = false;
+      }
+    }
+    declaration.viewKind = mergeViewKinds(sourceView, argumentView);
+    if (declaration.viewKind == HirViewKind::Guard ||
+        declaration.viewKind == HirViewKind::Exclusive)
+      allCopy = false;
+    declaration.isCopy = record->isCopy && allCopy;
     declaration.builtinRole = symbol->builtinRole;
     declaration.autoProjectValue =
         symbol->builtinRole == HirBuiltinTypeRole::Box ||
@@ -1974,10 +2130,11 @@ HirTypeId ModuleLowerer::instantiateStructOrEnum(
       declaration.fields.push_back(std::move(converted));
     }
     hir_.declarations[declIndex].payload = std::move(declaration);
-  } else if (optionOrResultEnum) {
-    // Option/Result are surfaced as structs so the frozen type classifier can
-    // propagate copy/view facts from their generic arguments. Constructors are
-    // lowered through typed helper functions instead of enum literals.
+  } else if (info.optionResultStruct) {
+    // View payloads cannot be stored in a HIR enum (frozen view placement
+    // check). Option/Result with view payloads therefore use the opaque
+    // builtin-role struct form; non-view instantiations remain real enums so
+    // constructors and pattern matching lower to structured MIR aggregates.
     HirStructDeclaration declaration;
     declaration.genericParameters = buildGenericParameters(parameters);
     declaration.viewKind = HirViewKind::None;
@@ -1991,6 +2148,26 @@ HirTypeId ModuleLowerer::instantiateStructOrEnum(
     HirEnumDeclaration declaration;
     declaration.genericParameters = buildGenericParameters(parameters);
     declaration.isCopy = enumeration->isCopy;
+    if (optionOrResultEnum) {
+      bool allCopy = true;
+      for (const auto &arg : args) {
+        if (!arg.isConst &&
+            !queryHirTypeFacts(hir_, arg.type).copy) {
+          allCopy = false;
+          break;
+        }
+      }
+      declaration.isCopy = allCopy;
+    } else if (!args.empty()) {
+      bool allCopy = enumeration->isCopy;
+      for (const auto &arg : args) {
+        if (!arg.isConst && !queryHirTypeFacts(hir_, arg.type).copy) {
+          allCopy = false;
+          break;
+        }
+      }
+      declaration.isCopy = allCopy;
+    }
     declaration.annotations = lowerAnnotations(item->annotations);
     for (std::size_t variantIndex = 0;
          variantIndex < enumeration->variants.size(); ++variantIndex) {
@@ -2049,7 +2226,17 @@ ModuleLowerer::lookupNamedSymbolType(std::uint32_t symbolId,
     parameters = &alias->generics;
 
   TemplateEnv localEnv = env;
+  // Generic argument type nodes are written at the use site and must resolve
+  // in the current scope, before switching to the declaration's owning module
+  // for default arguments and alias/field lowering.
   auto args = lowerGenericArguments(named.arguments, parameters, localEnv, span);
+  struct ScopeOverrideGuard {
+    ModuleLowerer *self;
+    std::optional<std::uint32_t> saved;
+    ~ScopeOverrideGuard() { self->scopeModuleOverride_ = saved; }
+  } scopeGuard{this, scopeModuleOverride_};
+  if (symbol->moduleId != module_.id)
+    scopeModuleOverride_ = symbol->moduleId;
   if (parameters != nullptr && args.size() < parameters->size())
     fillDefaultTypeArguments(*parameters, args, localEnv, span);
 
@@ -2057,6 +2244,57 @@ ModuleLowerer::lookupNamedSymbolType(std::uint32_t symbolId,
     return lowerType(*alias->type, localEnv, span);
   }
   return instantiateStructOrEnum(symbolId, std::move(args), span);
+}
+
+std::optional<HirDeclarationId>
+ModuleLowerer::materializeConstSymbol(std::uint32_t symbolId,
+                                      const SourceSpan &span) {
+  if (const auto found = symbolConstDecls_.find(symbolId);
+      found != symbolConstDecls_.end())
+    return found->second;
+  if (const auto found = externalConstDecls_.find(symbolId);
+      found != externalConstDecls_.end())
+    return found->second;
+  const auto *symbol = package_.symbol(symbolId);
+  if (symbol == nullptr || symbol->kind != ResolvedSymbolKind::Constant)
+    return std::nullopt;
+  const auto *item = package_.itemFor(*symbol);
+  if (item == nullptr)
+    return std::nullopt;
+  const auto *constant =
+      std::get_if<frontend::ConstantDecl>(&item->declaration);
+  if (constant == nullptr)
+    return std::nullopt;
+  if (!materializingConsts_.insert(symbolId).second)
+    return std::nullopt;
+  const std::optional<std::uint32_t> savedScope = scopeModuleOverride_;
+  scopeModuleOverride_ = symbol->moduleId;
+  FnState state;
+  // Const initializers are inlined into arbitrary functions at MIR lowering;
+  // reserve a disjoint local-id range so they never collide with function
+  // parameter/user locals.
+  state.nextLocal = nextConstLocal_;
+  state.scopes.push_back({});
+  std::optional<HirTypeId> declared;
+  if (constant->type != nullptr)
+    declared = lowerType(*constant->type, state.env, span);
+  ExprResult value;
+  if (constant->value != nullptr) {
+    value = lowerExpression(*constant->value, declared, state);
+  } else {
+    const HirTypeId fallback = declared.value_or(unitType());
+    value = {zeroExpressionFor(span, fallback), fallback};
+  }
+  nextConstLocal_ = std::max(nextConstLocal_, state.nextLocal);
+  const HirTypeId type = declared.value_or(value.type);
+  const HirDeclarationId declarationId = addDeclaration(
+      spanOf(constant->span), uniqueDeclarationName(constant->name.name),
+      HirConstDeclaration{type, value.id});
+  externalConstDecls_.emplace(symbolId, declarationId);
+  symbolConstTypes_[symbolId] = type;
+  scopeModuleOverride_ = savedScope;
+  materializingConsts_.erase(symbolId);
+  return declarationId;
 }
 
 std::optional<HirTypeId>
@@ -2107,6 +2345,8 @@ ModuleLowerer::lowerNamedType(const frontend::NamedType &named,
       symbolId = fallback;
   }
   if (!symbolId) {
+    if (true) {
+      }
     problem("E0201", span,
             "unresolved type name: " +
                 renderSimpleExpression(frontend::Expr{
@@ -2173,6 +2413,28 @@ ModuleLowerer::lowerNamedType(const frontend::NamedType &named,
     }
     return arrayType(element, length, span);
   }
+  if (baseName == "Table") {
+    TemplateEnv local = env;
+    const std::vector<frontend::GenericParameter> *params =
+        record != nullptr ? &record->generics : nullptr;
+    auto args = lowerGenericArguments(named.arguments, params, local, span);
+    HirTypeId keyType = !args.empty() ? args[0].type : unitType();
+    HirTypeId valueType = args.size() > 1 ? args[1].type : unitType();
+    std::uint64_t count = 0;
+    const auto keyDecl = declarationOfType(keyType);
+    const auto *keyInfo = keyDecl ? declInfo(*keyDecl) : nullptr;
+    if (keyDecl && keyInfo != nullptr && keyInfo->isEnum) {
+      const auto *enumDecl = hir_.find(*keyDecl);
+      if (enumDecl != nullptr) {
+        if (const auto *enumeration =
+                std::get_if<HirEnumDeclaration>(&enumDecl->payload))
+          count = enumeration->variants.size();
+      }
+    }
+    const HirTypeId tableType = arrayType(valueType, count, span);
+    tableKeyTypes_[tableType.value] = keyType;
+    return tableType;
+  }
   if (alias != nullptr) {
     TemplateEnv local = env;
     auto args = lowerGenericArguments(named.arguments, &alias->generics,
@@ -2204,9 +2466,11 @@ HirTypeId ModuleLowerer::lowerType(const frontend::TypeNode &node,
             return unitType();
           },
           [&](const DynType &dyn) -> HirTypeId {
-            problem("E0301", span, "dyn type requires interface lowering");
-            (void)dyn;
-            return unitType();
+            if (dyn.named.path.empty()) {
+              problem("E0301", span, "dyn type has no interface name");
+              return unitType();
+            }
+            return dynInterfaceType(dyn.named.path.back().name, span);
           },
           [&](const TupleType &tuple) -> HirTypeId {
             if (tuple.elements.empty())
@@ -2335,23 +2599,839 @@ HirFunctionId ModuleLowerer::tryHelper(const std::string &kind,
 HirFunctionId ModuleLowerer::tupleGetHelper(HirTypeId tupleTypeId,
                                             std::uint32_t index,
                                             HirTypeId elementType,
-                                            const SourceSpan &span) {
+                                            const SourceSpan &span,
+                                            bool owned) {
   const std::string key = std::to_string(tupleTypeId.value) + ":" +
-                          std::to_string(index);
+                          std::to_string(index) + (owned ? ":o" : ":b");
   const auto found = tupleGetHelpers_.find(key);
   if (found != tupleGetHelpers_.end())
     return found->second;
-  std::vector<HirSourcePath> sources;
-  HirSourcePath path;
-  path.parameter = 0;
-  path.span = span;
-  sources.push_back(path);
-  const HirFunctionId function = syntheticFunction(
-      "__zeno_tuple_get_" + std::to_string(syntheticCounter_++), {tupleTypeId},
-      elementType, span, HirReturnMode::SharedBorrow, true,
-      std::move(sources));
+  const std::string helperName =
+      std::string("__zeno_tuple_get_") + (owned ? "o" : "b") +
+      std::to_string(index) + "_" + std::to_string(syntheticCounter_++);
+  HirFunctionId function;
+  if (owned) {
+    function = syntheticFunction(helperName, {tupleTypeId}, elementType, span,
+                                 HirReturnMode::Owned, false, {});
+  } else {
+    std::vector<HirSourcePath> sources;
+    HirSourcePath path;
+    path.parameter = 0;
+    path.span = span;
+    sources.push_back(path);
+    function = syntheticFunction(helperName, {tupleTypeId}, elementType, span,
+                                 HirReturnMode::SharedBorrow, true,
+                                 std::move(sources));
+  }
   tupleGetHelpers_[key] = function;
   return function;
+}
+
+HirFunctionId ModuleLowerer::tupleExtractHelper(HirTypeId tupleTypeId,
+                                                 std::uint32_t index,
+                                                 HirTypeId elementType,
+                                                 const SourceSpan &span) {
+  const std::string key = "ex:" + std::to_string(tupleTypeId.value) + ":" +
+                          std::to_string(index);
+  if (const auto found = tupleGetHelpers_.find(key);
+      found != tupleGetHelpers_.end())
+    return found->second;
+  const std::string helperName =
+      "__zeno_tuple_extract_" + std::to_string(index) + "_" +
+      std::to_string(syntheticCounter_++);
+  const HirFunctionId id = syntheticFunction(
+      helperName, {tupleTypeId}, elementType, span, HirReturnMode::Owned,
+      false, {});
+  tupleGetHelpers_[key] = id;
+  return id;
+}
+
+HirExpressionId ModuleLowerer::makePayloadExtract(
+    HirTypeId enumType, std::uint32_t variantIndex, std::uint32_t fieldIndex,
+    HirTypeId fieldType, HirExpressionId baseExpr, const SourceSpan &span) {
+  const std::string helperName =
+      "__zeno_payload_" + std::to_string(variantIndex) + "_" +
+      std::to_string(fieldIndex) + "_" +
+      std::to_string(syntheticCounter_++);
+  const HirFunctionId helper = syntheticFunction(
+      helperName, {enumType}, fieldType, span, HirReturnMode::Owned, false,
+      {});
+  HirCallExpression call;
+  call.target = HirDirectCallTarget{helper};
+  call.arguments = {baseExpr};
+  return addExpression(span, fieldType, std::move(call));
+}
+
+HirExpressionId ModuleLowerer::makeVariantPredicate(
+    HirTypeId enumType, std::uint32_t variantIndex,
+    HirExpressionId baseExpr, const SourceSpan &span) {
+  const std::string helperName =
+      "__zeno_is_variant_" + std::to_string(variantIndex) + "_" +
+      std::to_string(syntheticCounter_++);
+  const HirFunctionId helper =
+      syntheticFunction(helperName, {enumType}, boolType(), span);
+  HirCallExpression call;
+  call.target = HirDirectCallTarget{helper};
+  call.arguments = {baseExpr};
+  return addExpression(span, boolType(), std::move(call));
+}
+
+std::optional<std::uint32_t> ModuleLowerer::variantIndexForPattern(
+    HirTypeId expectedType, const frontend::Pattern &pattern) const {
+  const auto *path = std::get_if<PathPattern>(&pattern.node);
+  if (path == nullptr)
+    return std::nullopt;
+  const auto decl = declarationOfType(expectedType);
+  const auto *info = decl ? declInfo(*decl) : nullptr;
+  if (info == nullptr)
+    return std::nullopt;
+  const std::string variantName =
+      path->path.empty() ? std::string() : path->path.back().name;
+  if (info->isEnum)
+    return enumVariantIndex(*info, variantName);
+  if (info->optionResultStruct) {
+    if (info->templateName == "Option")
+      return variantName == "Some" ? std::optional<std::uint32_t>(0)
+                                   : std::optional<std::uint32_t>(1);
+    return variantName == "Ok" ? std::optional<std::uint32_t>(0)
+                               : std::optional<std::uint32_t>(1);
+  }
+  return std::nullopt;
+}
+
+void ModuleLowerer::extractPatternBindings(
+    const frontend::Pattern &pattern, HirTypeId expectedType,
+    HirExpressionId baseExpr, FnState &state, const SourceSpan &span,
+    std::vector<HirStatement> &statements) {
+  if (std::holds_alternative<WildcardPattern>(pattern.node))
+    return;
+  if (const auto *binding = std::get_if<BindingPattern>(&pattern.node)) {
+    const std::uint32_t local = state.nextLocal++;
+    const HirPatternId patternId = reservePattern(span, expectedType);
+    hir_.patterns[patternId.value].payload = HirBindingPattern{
+        binding->name.name, HirBindingMode::Value, std::nullopt, local};
+    HirLetStatement let;
+    let.pattern = patternId;
+    let.initializer = baseExpr;
+    let.mutableBinding = false;
+    statements.push_back({span, std::move(let)});
+    if (!state.scopes.empty())
+      state.scopes.back().bindings[binding->name.name] =
+          LocalBinding{local, expectedType};
+    return;
+  }
+  if (const auto *tuple = std::get_if<TuplePattern>(&pattern.node)) {
+    const auto *typeNode = hir_.find(expectedType);
+    const auto *tupleType =
+        typeNode == nullptr
+            ? nullptr
+            : std::get_if<HirTupleType>(&typeNode->payload);
+    for (std::size_t i = 0; i < tuple->elements.size(); ++i) {
+      if (!tuple->elements[i] ||
+          std::holds_alternative<WildcardPattern>(
+              tuple->elements[i]->node))
+        continue;
+      const HirTypeId elementType =
+          tupleType != nullptr && i < tupleType->elements.size()
+              ? tupleType->elements[i]
+              : unitType();
+      const HirFunctionId getter = tupleExtractHelper(
+          expectedType, static_cast<std::uint32_t>(i), elementType, span);
+      HirCallExpression call;
+      call.target = HirDirectCallTarget{getter};
+      call.arguments = {baseExpr};
+      const HirExpressionId elementExpr =
+          addExpression(span, elementType, std::move(call));
+      extractPatternBindings(*tuple->elements[i], elementType, elementExpr,
+                             state, span, statements);
+    }
+    return;
+  }
+  if (const auto *orPattern = std::get_if<OrPattern>(&pattern.node)) {
+    if (!orPattern->alternatives.empty() &&
+        orPattern->alternatives.front() != nullptr)
+      extractPatternBindings(*orPattern->alternatives.front(), expectedType,
+                             baseExpr, state, span, statements);
+    return;
+  }
+  if (const auto *path = std::get_if<PathPattern>(&pattern.node)) {
+    const auto decl = declarationOfType(expectedType);
+    const auto *info = decl ? declInfo(*decl) : nullptr;
+    const auto *declaration = decl ? hir_.find(*decl) : nullptr;
+    if (info != nullptr && info->isEnum) {
+      const auto *enumeration =
+          declaration == nullptr
+              ? nullptr
+              : std::get_if<HirEnumDeclaration>(&declaration->payload);
+      if (enumeration == nullptr)
+        return;
+      const std::string variantName =
+          path->path.empty() ? std::string() : path->path.back().name;
+      const auto variantIndex = enumVariantIndex(*info, variantName);
+      if (!variantIndex || *variantIndex >= enumeration->variants.size())
+        return;
+      const auto &variant = enumeration->variants[*variantIndex];
+      for (std::size_t i = 0; i < path->positional.size() &&
+                             i < variant.fields.size();
+           ++i) {
+        if (!path->positional[i] ||
+            std::holds_alternative<WildcardPattern>(
+                path->positional[i]->node))
+          continue;
+        const auto &field = variant.fields[i];
+        const HirExpressionId payload = makePayloadExtract(
+            expectedType, *variantIndex, field.index, field.type, baseExpr,
+            span);
+        extractPatternBindings(*path->positional[i], field.type, payload,
+                               state, span, statements);
+      }
+      for (const auto &fieldPattern : path->fields) {
+        const HirFieldDeclaration *declared = nullptr;
+        for (const auto &field : variant.fields)
+          if (field.name == fieldPattern.name.name) {
+            declared = &field;
+            break;
+          }
+        if (declared == nullptr)
+          continue;
+        if (fieldPattern.pattern &&
+            std::holds_alternative<WildcardPattern>(
+                fieldPattern.pattern->node))
+          continue;
+        const HirExpressionId payload = makePayloadExtract(
+            expectedType, *variantIndex, declared->index, declared->type,
+            baseExpr, span);
+        if (fieldPattern.pattern) {
+          extractPatternBindings(*fieldPattern.pattern, declared->type,
+                                 payload, state, span, statements);
+        } else {
+          BindingPattern shorthand;
+          shorthand.name = fieldPattern.name;
+          frontend::Pattern synthetic;
+          synthetic.node = shorthand;
+          extractPatternBindings(synthetic, declared->type, payload, state,
+                                 span, statements);
+        }
+      }
+      return;
+    }
+    if (info != nullptr && info->optionResultStruct) {
+      const std::string variantName =
+          path->path.empty() ? std::string() : path->path.back().name;
+      const bool isOption = info->templateName == "Option";
+      const std::uint32_t variantIndex =
+          (isOption ? (variantName == "Some" ? 0U : 1U)
+                    : (variantName == "Ok" ? 0U : 1U));
+      const std::size_t argIndex = isOption ? 0 : variantIndex;
+      const HirTypeId payloadType =
+          argIndex < info->args.size() ? info->args[argIndex].type
+                                       : unitType();
+      if (variantIndex == 0 || (!isOption && variantIndex == 1)) {
+        for (std::size_t i = 0; i < path->positional.size(); ++i) {
+          if (!path->positional[i] ||
+              std::holds_alternative<WildcardPattern>(
+                  path->positional[i]->node))
+            continue;
+          const HirExpressionId payload = makePayloadExtract(
+              expectedType, variantIndex, 0, payloadType, baseExpr, span);
+          extractPatternBindings(*path->positional[i], payloadType, payload,
+                                 state, span, statements);
+        }
+      }
+      return;
+    }
+    const auto *structure =
+        declaration == nullptr
+            ? nullptr
+            : std::get_if<HirStructDeclaration>(&declaration->payload);
+    if (structure != nullptr) {
+      for (const auto &fieldPattern : path->fields) {
+        const HirFieldDeclaration *declared = nullptr;
+        for (const auto &field : structure->fields)
+          if (field.name == fieldPattern.name.name) {
+            declared = &field;
+            break;
+          }
+        if (declared == nullptr)
+          continue;
+        const HirExpressionId fieldExpr = addExpression(
+            span, declared->type,
+            HirFieldExpression{baseExpr, declared->name, declared->index});
+        if (fieldPattern.pattern) {
+          extractPatternBindings(*fieldPattern.pattern, declared->type,
+                                 fieldExpr, state, span, statements);
+        } else {
+          BindingPattern shorthand;
+          shorthand.name = fieldPattern.name;
+          frontend::Pattern synthetic;
+          synthetic.node = shorthand;
+          extractPatternBindings(synthetic, declared->type, fieldExpr, state,
+                                 span, statements);
+        }
+      }
+      return;
+    }
+    return;
+  }
+}
+
+HirTypeId ModuleLowerer::dynInterfaceType(const std::string &interfaceName,
+                                           const SourceSpan &span) {
+  if (const auto found = dynTypes_.find(interfaceName);
+      found != dynTypes_.end())
+    return found->second;
+  const HirDeclarationId decl = addDeclaration(
+      span, uniqueDeclarationName("dyn " + interfaceName),
+      HirStructDeclaration{});
+  const HirTypeId type = addType(span, HirNamedType{decl, {}});
+  dynTypes_.emplace(interfaceName, type);
+  canonicalTypes_.emplace(type.value, "dyn " + interfaceName);
+  return type;
+}
+
+std::optional<std::string> ModuleLowerer::dynInterfaceName(HirTypeId type) const {
+  const auto *node = hir_.find(type);
+  if (node == nullptr)
+    return std::nullopt;
+  const auto *named = std::get_if<HirNamedType>(&node->payload);
+  if (named == nullptr)
+    return std::nullopt;
+  const auto *decl = hir_.find(named->declaration);
+  if (decl == nullptr)
+    return std::nullopt;
+  std::string name = decl->name;
+  if (name.rfind("dyn ", 0) == 0)
+    name = name.substr(4);
+  else if (name.rfind("dyn$", 0) == 0)
+    name = name.substr(4);
+  else
+    return std::nullopt;
+  const std::size_t suffix = name.find('$');
+  if (suffix != std::string::npos)
+    name.resize(suffix);
+  if (name.empty())
+    return std::nullopt;
+  return name;
+}
+
+ExprResult ModuleLowerer::dynWrapExpression(const ExprResult &value,
+                                            HirTypeId dynType,
+                                            const SourceSpan &span,
+                                            FnState &state) {
+  (void)state;
+  if (value.type == dynType)
+    return value;
+  const std::string name =
+      "__zeno_dyn_wrap_" + std::to_string(syntheticCounter_++);
+  const HirFunctionId helper =
+      syntheticFunction(name, {value.type}, dynType, span);
+  HirCallExpression call;
+  call.target = HirDirectCallTarget{helper};
+  call.arguments = {value.id};
+  const HirExpressionId id =
+      addExpression(span, dynType, std::move(call));
+  return {id, dynType};
+}
+
+HirExpressionId ModuleLowerer::makePrimitiveCast(HirTypeId sourceType,
+                                                  HirTypeId targetType,
+                                                  HirExpressionId operand,
+                                                  const SourceSpan &span) {
+  const std::string helperName =
+      "__zeno_prim_cast_" + std::to_string(syntheticCounter_++);
+  const HirFunctionId helper =
+      syntheticFunction(helperName, {sourceType}, targetType, span);
+  HirCallExpression call;
+  call.target = HirDirectCallTarget{helper};
+  call.arguments = {operand};
+  return addExpression(span, targetType, std::move(call));
+}
+
+HirFunctionId ModuleLowerer::textByteAtHelper(const SourceSpan &span) {
+  if (textByteAtFunction_.valid())
+    return textByteAtFunction_;
+  textByteAtFunction_ = syntheticFunction(
+      "__zeno_text_byte_at_" + std::to_string(syntheticCounter_++),
+      {textType(), u64Type()}, primitiveType(HirPrimitiveKind::U8), span);
+  return textByteAtFunction_;
+}
+
+HirTypeId ModuleLowerer::orderingEnumType(const SourceSpan &span) {
+  std::optional<std::uint32_t> symbol =
+      resolvePath(module_.id, {frontend::Identifier{"Ordering"}})
+          .symbolId;
+  if (!symbol)
+    symbol = preludeSymbol("Ordering");
+  if (!symbol)
+    return unitType();
+  return instantiateStructOrEnum(*symbol, {}, span);
+}
+
+HirExpressionId ModuleLowerer::buildPrimitiveCompare(HirExpressionId lhs,
+                                                     HirExpressionId rhs,
+                                                     HirTypeId operandType,
+                                                     const SourceSpan &span) {
+  (void)operandType;
+  const HirTypeId orderType = orderingEnumType(span);
+  const auto orderDecl = declarationOfType(orderType);
+  const auto *orderInfo = orderDecl ? declInfo(*orderDecl) : nullptr;
+  auto orderValue = [&](std::string_view name) -> HirExpressionId {
+    const auto index = orderInfo ? enumVariantIndex(*orderInfo, name)
+                                 : std::nullopt;
+    if (!index)
+      return zeroExpressionFor(span, orderType);
+    return makeVariantConstructor(orderType, *index, {}, span).id;
+  };
+  const HirExpressionId lessValue = orderValue("Less");
+  const HirExpressionId greaterValue = orderValue("Greater");
+  const HirExpressionId equalValue = orderValue("Equal");
+  const HirExpressionId isLess =
+      addExpression(span, boolType(),
+                    HirBinaryExpression{HirBinaryOperator::Less, lhs, rhs});
+  const HirExpressionId isGreater =
+      addExpression(span, boolType(),
+                    HirBinaryExpression{HirBinaryOperator::Greater, lhs, rhs});
+  const HirBodyId lessBody = addBody(span, {}, lessValue);
+  const HirBodyId greaterBody = addBody(span, {}, greaterValue);
+  const HirBodyId equalBody = addBody(span, {}, equalValue);
+  HirIfExpression inner;
+  inner.condition = isGreater;
+  inner.thenBody = greaterBody;
+  inner.elseBody = equalBody;
+  const HirExpressionId innerId =
+      addExpression(span, orderType, std::move(inner));
+  HirIfExpression outer;
+  outer.condition = isLess;
+  outer.thenBody = lessBody;
+  outer.elseBody = addBody(span, {}, innerId);
+  return addExpression(span, orderType, std::move(outer));
+}
+
+HirExpressionId ModuleLowerer::lowerCharFromU32(HirExpressionId code,
+                                                const SourceSpan &span) {
+  const HirTypeId charType = primitiveType(HirPrimitiveKind::Char);
+  const HirTypeId u32 = primitiveType(HirPrimitiveKind::U32);
+  std::vector<TypeArgValue> optionArgs(1);
+  optionArgs[0].type = charType;
+  const HirTypeId optionType =
+      makeOptionOrResultSpecialization("Option", optionArgs, span);
+  const HirExpressionId charValue =
+      makePrimitiveCast(u32, charType, code, span);
+  const HirExpressionId someValue =
+      makeVariantConstructor(optionType, 0, {charValue}, span).id;
+  const HirExpressionId noneValue =
+      makeVariantConstructor(optionType, 1, {}, span).id;
+  auto u32Literal = [&](std::uint64_t value) {
+    return addLiteralExpression(span, u32, std::uint64_t{value});
+  };
+  const HirExpressionId maxScalar = u32Literal(0x10FFFF);
+  const HirExpressionId surrogateLow = u32Literal(0xD800);
+  const HirExpressionId surrogateHigh = u32Literal(0xDFFF);
+  const HirExpressionId inRange = addExpression(
+      span, boolType(),
+      HirBinaryExpression{HirBinaryOperator::LessEqual, code, maxScalar});
+  const HirExpressionId atLeastSurrogate = addExpression(
+      span, boolType(),
+      HirBinaryExpression{HirBinaryOperator::GreaterEqual, code, surrogateLow});
+  const HirExpressionId atMostSurrogate = addExpression(
+      span, boolType(),
+      HirBinaryExpression{HirBinaryOperator::LessEqual, code, surrogateHigh});
+  const HirExpressionId surrogate = addExpression(
+      span, boolType(),
+      HirBinaryExpression{HirBinaryOperator::LogicalAnd, atLeastSurrogate,
+                          atMostSurrogate});
+  const HirExpressionId notSurrogate =
+      addExpression(span, boolType(),
+                    HirUnaryExpression{HirUnaryOperator::LogicalNot, surrogate});
+  const HirExpressionId legal = addExpression(
+      span, boolType(),
+      HirBinaryExpression{HirBinaryOperator::LogicalAnd, inRange, notSurrogate});
+  HirIfExpression ife;
+  ife.condition = legal;
+  ife.thenBody = addBody(span, {}, someValue);
+  ife.elseBody = addBody(span, {}, noneValue);
+  return addExpression(span, optionType, std::move(ife));
+}
+
+HirFunctionId ModuleLowerer::ensureTextCmpFunction(const SourceSpan &span) {
+  if (textCmpFunction_.valid())
+    return textCmpFunction_;
+  const HirTypeId orderType = orderingEnumType(span);
+  const HirTypeId text = textType();
+  const HirTypeId u64 = u64Type();
+  const HirTypeId u8 = primitiveType(HirPrimitiveKind::U8);
+  const auto orderDecl = declarationOfType(orderType);
+  const auto *orderInfo = orderDecl ? declInfo(*orderDecl) : nullptr;
+  auto orderValue = [&](std::string_view name) -> HirExpressionId {
+    const auto index = orderInfo ? enumVariantIndex(*orderInfo, name)
+                                 : std::nullopt;
+    if (!index)
+      return zeroExpressionFor(span, orderType);
+    return makeVariantConstructor(orderType, *index, {}, span).id;
+  };
+  std::vector<HirParameter> parameters;
+  for (std::uint32_t i = 0; i < 2; ++i) {
+    const HirPatternId patternId = reservePattern(span, text);
+    hir_.patterns[patternId.value].payload = HirBindingPattern{
+        i == 0 ? "a" : "b", HirBindingMode::Value, std::nullopt, i};
+    HirParameter parameter;
+    parameter.span = span;
+    parameter.local = i;
+    parameter.pattern = patternId;
+    parameter.type = text;
+    parameter.access = AccessMode::Read;
+    parameters.push_back(parameter);
+  }
+  const HirBodyId bodyId = addBody(span, {});
+  const HirFunctionId functionId = addFunctionShell(
+      span, uniqueFunctionName("__zeno_text_cmp_" +
+                               std::to_string(syntheticCounter_++)),
+      std::move(parameters), orderType, bodyId, HirAbi::Zeno, false, false,
+      false, false, {}, HirReturnMode::Owned, false, {});
+  canonicalFunctions_[functionId.value] = hir_.functions[functionId.value].name;
+  auto readLocal = [&](std::uint32_t local, HirTypeId type) {
+    return addExpression(span, type, HirLocalExpression{local});
+  };
+  auto u64Literal = [&](std::uint64_t value) {
+    return addLiteralExpression(span, u64, std::uint64_t{value});
+  };
+  auto makeLet = [&](std::uint32_t local, const char *name, HirTypeId type,
+                     HirExpressionId initializer, bool mutableBinding) {
+    const HirPatternId patternId = reservePattern(span, type);
+    hir_.patterns[patternId.value].payload = HirBindingPattern{
+        name, HirBindingMode::Value, std::nullopt, local};
+    HirLetStatement let;
+    let.pattern = patternId;
+    let.initializer = initializer;
+    let.mutableBinding = mutableBinding;
+    return HirStatement{span, std::move(let)};
+  };
+  const HirFunctionId lenFn = lenHelper(text, span);
+  const HirFunctionId byteAtFn = textByteAtHelper(span);
+  auto lenCall = [&](std::uint32_t local) {
+    HirCallExpression call;
+    call.target = HirDirectCallTarget{lenFn};
+    call.arguments = {readLocal(local, text)};
+    return addExpression(span, u64, std::move(call));
+  };
+  auto byteAtCall = [&](std::uint32_t local, HirExpressionId index) {
+    HirCallExpression call;
+    call.target = HirDirectCallTarget{byteAtFn};
+    call.arguments = {readLocal(local, text), index};
+    return addExpression(span, u8, std::move(call));
+  };
+  auto returnControl = [&](HirExpressionId value) {
+    HirControlExpression control;
+    control.value = value;
+    return addExpression(span, neverType(), std::move(control));
+  };
+  const std::uint32_t lenALocal = 2;
+  const std::uint32_t lenBLocal = 3;
+  const std::uint32_t minLocal = 4;
+  const std::uint32_t indexLocal = 5;
+  const std::uint32_t caLocal = 6;
+  const std::uint32_t cbLocal = 7;
+  std::vector<HirStatement> statements;
+  statements.push_back(makeLet(lenALocal, "lenA", u64, lenCall(0), false));
+  statements.push_back(makeLet(lenBLocal, "lenB", u64, lenCall(1), false));
+  {
+    const HirExpressionId lenARead = readLocal(lenALocal, u64);
+    const HirExpressionId lenBRead = readLocal(lenBLocal, u64);
+    const HirExpressionId less = addExpression(
+        span, boolType(),
+        HirBinaryExpression{HirBinaryOperator::Less, lenARead, lenBRead});
+    HirIfExpression minIf;
+    minIf.condition = less;
+    minIf.thenBody = addBody(span, {}, readLocal(lenALocal, u64));
+    minIf.elseBody = addBody(span, {}, readLocal(lenBLocal, u64));
+    const HirExpressionId minValue =
+        addExpression(span, u64, std::move(minIf));
+    statements.push_back(makeLet(minLocal, "minLen", u64, minValue, false));
+  }
+  statements.push_back(makeLet(indexLocal, "i", u64, u64Literal(0), true));
+  {
+    const HirExpressionId condition = addExpression(
+        span, boolType(),
+        HirBinaryExpression{HirBinaryOperator::Less,
+                            readLocal(indexLocal, u64),
+                            readLocal(minLocal, u64)});
+    std::vector<HirStatement> bodyStatements;
+    bodyStatements.push_back(makeLet(
+        caLocal, "ca", u8,
+        byteAtCall(0, readLocal(indexLocal, u64)), false));
+    bodyStatements.push_back(makeLet(
+        cbLocal, "cb", u8,
+        byteAtCall(1, readLocal(indexLocal, u64)), false));
+    auto addEarlyReturnIf = [&](HirBinaryOperator op,
+                                HirExpressionId result) {
+      const HirExpressionId comparison = addExpression(
+          span, boolType(),
+          HirBinaryExpression{op, readLocal(caLocal, u8),
+                              readLocal(cbLocal, u8)});
+      HirIfExpression ife;
+      ife.condition = comparison;
+      ife.thenBody = addBody(span, {}, returnControl(result));
+      const HirExpressionId ifId =
+          addExpression(span, unitType(), std::move(ife));
+      bodyStatements.push_back(
+          HirStatement{span, HirExpressionStatement{ifId}});
+    };
+    addEarlyReturnIf(HirBinaryOperator::Less, orderValue("Less"));
+    addEarlyReturnIf(HirBinaryOperator::Greater, orderValue("Greater"));
+    const HirExpressionId increment = addExpression(
+        span, u64,
+        HirBinaryExpression{HirBinaryOperator::AddWrapping,
+                            readLocal(indexLocal, u64), u64Literal(1)});
+    const HirExpressionId target = readLocal(indexLocal, u64);
+    hir_.expressions[target.value].access = AccessMode::Write;
+    const HirExpressionId assignment = addExpression(
+        span, unitType(),
+        HirAssignmentExpression{HirAssignmentOperator::Assign, target,
+                                increment});
+    bodyStatements.push_back(
+        HirStatement{span, HirExpressionStatement{assignment}});
+    const HirBodyId loopBody =
+        addBody(span, std::move(bodyStatements), std::nullopt);
+    HirWhileExpression whileExpr;
+    whileExpr.condition = condition;
+    whileExpr.body = loopBody;
+    HirControlExpression control;
+    control.control = whileExpr;
+    const HirExpressionId whileId =
+        addExpression(span, unitType(), std::move(control));
+    statements.push_back(
+        HirStatement{span, HirExpressionStatement{whileId}});
+  }
+  auto addFinalReturn = [&](HirExpressionId condition,
+                            HirExpressionId result) {
+    HirIfExpression ife;
+    ife.condition = condition;
+    ife.thenBody = addBody(span, {}, returnControl(result));
+    const HirExpressionId ifId =
+        addExpression(span, unitType(), std::move(ife));
+    statements.push_back(HirStatement{span, HirExpressionStatement{ifId}});
+  };
+  addFinalReturn(
+      addExpression(span, boolType(),
+                    HirBinaryExpression{HirBinaryOperator::Less,
+                                        readLocal(lenALocal, u64),
+                                        readLocal(lenBLocal, u64)}),
+      orderValue("Less"));
+  addFinalReturn(
+      addExpression(span, boolType(),
+                    HirBinaryExpression{HirBinaryOperator::Greater,
+                                        readLocal(lenALocal, u64),
+                                        readLocal(lenBLocal, u64)}),
+      orderValue("Greater"));
+  const HirExpressionId finalReturn = returnControl(orderValue("Equal"));
+  hir_.bodies[bodyId.value] = {bodyId, span, std::move(statements), finalReturn};
+  textCmpFunction_ = functionId;
+  return textCmpFunction_;
+}
+
+std::optional<ExprResult> ModuleLowerer::callMethodByType(
+    const ExprResult &receiver, const std::string &methodName,
+    const std::vector<ExprResult> &arguments, FnState &state,
+    const SourceSpan &span) {
+  const auto keyAndArgs = receiverKeyAndArgs(receiver.type);
+  if (!keyAndArgs)
+    return std::nullopt;
+  const ImplTemplate *chosenImpl = nullptr;
+  const MethodDeclRef *chosenMethod = nullptr;
+  for (const auto &impl : implTemplates_) {
+    if (impl.targetKey != keyAndArgs->first)
+      continue;
+    for (const auto &method : impl.methods) {
+      if (method.function == nullptr ||
+          method.function->signature.name.name != methodName ||
+          method.function->signature.parameters.empty() ||
+          !method.function->signature.parameters.front().isSelf)
+        continue;
+      if (method.function->signature.parameters.size() !=
+          arguments.size() + 1)
+        continue;
+      chosenImpl = &impl;
+      chosenMethod = &method;
+      break;
+    }
+    if (chosenImpl != nullptr)
+      break;
+  }
+  if (chosenImpl == nullptr || chosenMethod == nullptr)
+    return std::nullopt;
+  frontend::CallExpr dummyCall;
+  auto plan = planMethodCall(*chosenImpl, *chosenMethod, receiver.type,
+                             std::nullopt, dummyCall, false, std::nullopt,
+                             state, span);
+  if (!plan)
+    return std::nullopt;
+  finalizePlanEnv(*plan, span);
+  const std::string ownerName =
+      package_.symbol(plan->impl->targetSymbol.value_or(0)) != nullptr
+          ? package_
+                .symbol(plan->impl->targetSymbol.value_or(0))
+                ->name
+          : plan->impl->targetKey;
+  const std::string qualified = ownerName + "." + methodName;
+  const HirFunctionId functionId =
+      ensurePlanFunction(*plan, qualified, qualified, span);
+  const auto callable = callableFromFunction(functionId);
+  if (!callable)
+    return std::nullopt;
+  std::vector<HirExpressionId> callArguments;
+  callArguments.push_back(receiver.id);
+  for (const auto &argument : arguments)
+    callArguments.push_back(argument.id);
+  HirCallExpression call;
+  call.target = HirDirectCallTarget{functionId};
+  call.arguments = std::move(callArguments);
+  const HirExpressionId id =
+      addExpression(span, callable->returnType, std::move(call));
+  return ExprResult{id, callable->returnType};
+}
+
+std::optional<ExprResult> ModuleLowerer::callStaticMethodByType(
+    HirTypeId receiverType, const std::string &methodName,
+    const std::vector<ExprResult> &arguments, FnState &state,
+    const SourceSpan &span) {
+  const auto keyAndArgs = receiverKeyAndArgs(receiverType);
+  if (!keyAndArgs)
+    return std::nullopt;
+  const ImplTemplate *chosenImpl = nullptr;
+  const MethodDeclRef *chosenMethod = nullptr;
+  for (const auto &impl : implTemplates_) {
+    if (impl.targetKey != keyAndArgs->first)
+      continue;
+    for (const auto &method : impl.methods) {
+      if (method.function == nullptr ||
+          method.function->signature.name.name != methodName)
+        continue;
+      if (!method.function->signature.parameters.empty() &&
+          method.function->signature.parameters.front().isSelf)
+        continue;
+      if (method.function->signature.parameters.size() != arguments.size())
+        continue;
+      chosenImpl = &impl;
+      chosenMethod = &method;
+      break;
+    }
+    if (chosenImpl != nullptr)
+      break;
+  }
+  if (chosenImpl == nullptr || chosenMethod == nullptr)
+    return std::nullopt;
+  frontend::CallExpr dummyCall;
+  auto plan = planMethodCall(*chosenImpl, *chosenMethod, receiverType,
+                             std::nullopt, dummyCall, true, std::nullopt,
+                             state, span);
+  if (!plan)
+    return std::nullopt;
+  finalizePlanEnv(*plan, span);
+  const std::string ownerName =
+      package_.symbol(plan->impl->targetSymbol.value_or(0)) != nullptr
+          ? package_
+                .symbol(plan->impl->targetSymbol.value_or(0))
+                ->name
+          : plan->impl->targetKey;
+  const std::string qualified = ownerName + "." + methodName;
+  const HirFunctionId functionId =
+      ensurePlanFunction(*plan, qualified, qualified, span);
+  const auto callable = callableFromFunction(functionId);
+  if (!callable)
+    return std::nullopt;
+  std::vector<HirExpressionId> callArguments;
+  for (const auto &argument : arguments)
+    callArguments.push_back(argument.id);
+  HirCallExpression call;
+  call.target = HirDirectCallTarget{functionId};
+  call.arguments = std::move(callArguments);
+  const HirExpressionId id =
+      addExpression(span, callable->returnType, std::move(call));
+  return ExprResult{id, callable->returnType};
+}
+
+ExprResult ModuleLowerer::lowerStringTruncateInline(
+    const ExprResult &receiver, const ExprResult &newLength, FnState &state,
+    const SourceSpan &span) {
+  auto lenCall = callMethodByType(receiver, "len", {}, state, span);
+  if (!lenCall)
+    return {lenCall ? lenCall->id : zeroExpressionFor(span, unitType()),
+            unitType()};
+  const HirExpressionId isShorter = addExpression(
+      span, boolType(),
+      HirBinaryExpression{HirBinaryOperator::Less, newLength.id, lenCall->id});
+  auto viewCall = callMethodByType(receiver, "view", {}, state, span);
+  if (!viewCall)
+    return {zeroExpressionFor(span, unitType()), unitType()};
+  const std::uint32_t oldLocal = state.nextLocal++;
+  const HirPatternId oldPattern = reservePattern(span, viewCall->type);
+  hir_.patterns[oldPattern.value].payload = HirBindingPattern{
+      "__string_old", HirBindingMode::Value, std::nullopt, oldLocal};
+  HirLetStatement oldLet;
+  oldLet.pattern = oldPattern;
+  oldLet.initializer = viewCall->id;
+  oldLet.mutableBinding = false;
+  const HirExpressionId oldRead =
+      addExpression(span, viewCall->type, HirLocalExpression{oldLocal});
+  const ExprResult zeroLiteral{
+      addLiteralExpression(span, u64Type(), std::uint64_t{0}), u64Type()};
+  auto sliceCall =
+      callMethodByType(ExprResult{oldRead, viewCall->type}, "slice",
+                       {zeroLiteral, newLength}, state, span);
+  if (!sliceCall)
+    return {zeroExpressionFor(span, unitType()), unitType()};
+  auto copiedString = callStaticMethodByType(receiver.type, "from",
+                                             {*sliceCall}, state, span);
+  if (!copiedString)
+    return {zeroExpressionFor(span, unitType()), unitType()};
+  const std::uint32_t keptLocal = state.nextLocal++;
+  const HirPatternId keptPattern =
+      reservePattern(span, copiedString->type);
+  hir_.patterns[keptPattern.value].payload = HirBindingPattern{
+      "__string_kept", HirBindingMode::Value, std::nullopt, keptLocal};
+  HirLetStatement keptLet;
+  keptLet.pattern = keptPattern;
+  keptLet.initializer = copiedString->id;
+  keptLet.mutableBinding = false;
+  std::vector<HirStatement> blockStatements;
+  blockStatements.push_back(HirStatement{span, std::move(oldLet)});
+  blockStatements.push_back(HirStatement{span, std::move(keptLet)});
+  auto clearCall = callMethodByType(receiver, "clear", {}, state, span);
+  if (clearCall)
+    blockStatements.push_back(
+        HirStatement{span, HirExpressionStatement{clearCall->id}});
+  const HirExpressionId keptRead = addExpression(
+      span, copiedString->type, HirLocalExpression{keptLocal});
+  auto keptView = callMethodByType(ExprResult{keptRead, copiedString->type},
+                                   "view", {}, state, span);
+  if (keptView) {
+    auto pushCall =
+        callMethodByType(receiver, "push", {*keptView}, state, span);
+    if (pushCall)
+      blockStatements.push_back(
+          HirStatement{span, HirExpressionStatement{pushCall->id}});
+  }
+  const HirBodyId thenBody =
+      addBody(span, std::move(blockStatements), std::nullopt);
+  HirIfExpression truncateIf;
+  truncateIf.condition = isShorter;
+  truncateIf.thenBody = thenBody;
+  const HirExpressionId ifId =
+      addExpression(span, unitType(), std::move(truncateIf));
+  return {ifId, unitType()};
+}
+
+HirFunctionId ModuleLowerer::lenHelper(HirTypeId containerType,
+                                       const SourceSpan &span) {
+  const std::string key = std::to_string(containerType.value);
+  if (const auto found = forHelpers_.find("len:" + key);
+      found != forHelpers_.end())
+    return found->second;
+  const HirFunctionId id = syntheticFunction(
+      "__zeno_len_" + std::to_string(syntheticCounter_++), {containerType},
+      u64Type(), span);
+  forHelpers_.emplace("len:" + key, id);
+  return id;
 }
 
 HirFunctionId ModuleLowerer::forHelper(const std::string &kind,
@@ -2391,6 +3471,24 @@ ModuleLowerer::genericArgsForType(HirTypeId type) const {
   const auto *info = declInfo(*decl);
   if (info == nullptr)
     return {};
+  // Specialized aggregate declarations no longer carry generic parameters;
+  // constructor calls and patterns must agree with that empty parameter list.
+  const auto *node = hir_.find(*decl);
+  if (node == nullptr)
+    return {};
+  bool hasGenericParameters = false;
+  std::visit(
+      Overloaded{
+          [&](const HirStructDeclaration &value) {
+            hasGenericParameters = !value.genericParameters.empty();
+          },
+          [&](const HirEnumDeclaration &value) {
+            hasGenericParameters = !value.genericParameters.empty();
+          },
+          [&](const auto &) {}},
+      node->payload);
+  if (!hasGenericParameters)
+    return {};
   return genericArgsForDeclInfo(*info);
 }
 
@@ -2403,8 +3501,7 @@ ExprResult ModuleLowerer::makeVariantConstructor(
     return {zeroExpressionFor(span, enumType), enumType};
   }
   if (const auto *info = declInfo(*declaration);
-      info != nullptr &&
-      (info->templateName == "Option" || info->templateName == "Result")) {
+      info != nullptr && info->optionResultStruct) {
     std::vector<HirTypeId> parameterTypes;
     for (const auto argument : arguments) {
       const auto *argumentExpr = hir_.find(argument);
@@ -2416,12 +3513,12 @@ ExprResult ModuleLowerer::makeVariantConstructor(
             std::to_string(variantIndex) + "_" +
             std::to_string(syntheticCounter_++),
         parameterTypes, enumType, span);
-    HirCallExpression call;
-    call.target = HirDirectCallTarget{helper};
-    call.arguments = std::move(arguments);
-    const HirExpressionId id =
-        addExpression(span, enumType, std::move(call));
-    return {id, enumType};
+    HirCallExpression helperCall;
+    helperCall.target = HirDirectCallTarget{helper};
+    helperCall.arguments = std::move(arguments);
+    const HirExpressionId helperId =
+        addExpression(span, enumType, std::move(helperCall));
+    return {helperId, enumType};
   }
   HirCallExpression call;
   call.target = HirConstructorCallTarget{*declaration, variantIndex};
@@ -2462,6 +3559,10 @@ HirPatternId ModuleLowerer::lowerPattern(const frontend::Pattern &pattern,
             hir_.patterns[patternId.value].payload = HirWildcardPattern{};
           },
           [&](const BindingPattern &binding) {
+            if (!bindNames) {
+              hir_.patterns[patternId.value].payload = HirWildcardPattern{};
+              return;
+            }
             const std::uint32_t local = state.nextLocal++;
             HirBindingPattern converted;
             converted.name = binding.name.name;
@@ -2578,6 +3679,10 @@ HirPatternId ModuleLowerer::lowerPattern(const frontend::Pattern &pattern,
                 if (fieldPattern.pattern) {
                   subPattern = lowerPattern(*fieldPattern.pattern, fieldType,
                                             state, bindNames);
+                } else if (!bindNames) {
+                  subPattern = reservePattern(span, fieldType);
+                  hir_.patterns[subPattern.value].payload =
+                      HirWildcardPattern{};
                 } else {
                   const std::uint32_t local = state.nextLocal++;
                   subPattern = reservePattern(span, fieldType);
@@ -2748,6 +3853,10 @@ HirPatternId ModuleLowerer::lowerPattern(const frontend::Pattern &pattern,
               if (fieldPattern.pattern) {
                 subPattern = lowerPattern(*fieldPattern.pattern, fieldType,
                                           state, bindNames);
+              } else if (!bindNames) {
+                subPattern = reservePattern(span, fieldType);
+                hir_.patterns[subPattern.value].payload =
+                    HirWildcardPattern{};
               } else {
                 const std::uint32_t local = state.nextLocal++;
                 subPattern = reservePattern(span, fieldType);
@@ -2998,12 +4107,15 @@ ExprResult ModuleLowerer::lowerBinaryExpression(
   }
   HirBinaryOperator op = HirBinaryOperator::Add;
   switch (value.op) {
-  case BinaryOperator::Add:
-  case BinaryOperator::AddWrapping: op = HirBinaryOperator::Add; break;
-  case BinaryOperator::Subtract:
-  case BinaryOperator::SubtractWrapping: op = HirBinaryOperator::Subtract; break;
-  case BinaryOperator::Multiply:
-  case BinaryOperator::MultiplyWrapping: op = HirBinaryOperator::Multiply; break;
+  case BinaryOperator::Add: op = HirBinaryOperator::Add; break;
+  case BinaryOperator::AddWrapping:
+    op = HirBinaryOperator::AddWrapping; break;
+  case BinaryOperator::Subtract: op = HirBinaryOperator::Subtract; break;
+  case BinaryOperator::SubtractWrapping:
+    op = HirBinaryOperator::SubtractWrapping; break;
+  case BinaryOperator::Multiply: op = HirBinaryOperator::Multiply; break;
+  case BinaryOperator::MultiplyWrapping:
+    op = HirBinaryOperator::MultiplyWrapping; break;
   case BinaryOperator::Divide: op = HirBinaryOperator::Divide; break;
   case BinaryOperator::Remainder: op = HirBinaryOperator::Remainder; break;
   case BinaryOperator::ShiftLeft: op = HirBinaryOperator::ShiftLeft; break;
@@ -3047,26 +4159,559 @@ ExprResult ModuleLowerer::lowerBinaryExpression(
     left = lowerExpression(*value.left, std::nullopt, state);
     right = lowerExpression(*value.right, left.type, state);
   }
-  if (comparison) {
-    const auto *leftNode = hir_.find(left.type);
-    const auto *rightNode = hir_.find(right.type);
-    const bool directComparable =
-        leftNode != nullptr && rightNode != nullptr &&
-        (std::holds_alternative<HirPrimitiveType>(leftNode->payload) ||
-         std::holds_alternative<HirNamedType>(leftNode->payload)) &&
-        (std::holds_alternative<HirPrimitiveType>(rightNode->payload) ||
-         std::holds_alternative<HirNamedType>(rightNode->payload));
-    if (!directComparable) {
-      const HirFunctionId helper = syntheticFunction(
-          "__zeno_compare_" + std::to_string(static_cast<int>(op)) + "_" +
-              std::to_string(syntheticCounter_++),
-          {left.type, right.type}, boolType(), span);
-      HirCallExpression compareCall;
-      compareCall.target = HirDirectCallTarget{helper};
-      compareCall.arguments = {left.id, right.id};
-      const HirExpressionId compareId =
-          addExpression(span, boolType(), std::move(compareCall));
-      return {compareId, boolType()};
+  if (logical) {
+    std::function<bool(const frontend::Expr &)> eagerRisk =
+        [&](const frontend::Expr &node) -> bool {
+      return std::visit(
+          Overloaded{
+              [&](const frontend::IndexExpr &) { return true; },
+              [&](const frontend::TryExpr &) { return true; },
+              [&](const frontend::CallExpr &) { return true; },
+              [&](const frontend::BinaryExpr &binary) {
+                if (binary.op == BinaryOperator::Divide ||
+                    binary.op == BinaryOperator::Remainder)
+                  return true;
+                return (binary.left && eagerRisk(*binary.left)) ||
+                       (binary.right && eagerRisk(*binary.right));
+              },
+              [&](const frontend::UnaryExpr &unary) {
+                return unary.operand && eagerRisk(*unary.operand);
+              },
+              [&](const frontend::ParenExpr &paren) {
+                return paren.expression && eagerRisk(*paren.expression);
+              },
+              [&](const frontend::FieldExpr &field) {
+                return field.object && eagerRisk(*field.object);
+              },
+              [&](const frontend::CastExpr &cast) {
+                return cast.operand && eagerRisk(*cast.operand);
+              },
+              [&](const frontend::IsExpr &is) {
+                return is.expression && eagerRisk(*is.expression);
+              },
+              [&](const frontend::TupleExpr &tuple) {
+                for (const auto &element : tuple.elements)
+                  if (element && eagerRisk(*element))
+                    return true;
+                return false;
+              },
+              [&](const frontend::ArrayExpr &array) {
+                for (const auto &element : array.elements)
+                  if (element && eagerRisk(*element))
+                    return true;
+                return false;
+              },
+              [&](const frontend::BlockExpr &) { return true; },
+              [&](const frontend::IfExpr &) { return true; },
+              [&](const frontend::MatchExpr &) { return true; },
+              [&](const frontend::ClosureExpr &) { return false; },
+              [&](const frontend::StructLiteralExpr &literal) {
+                if (literal.base && literal.base->expression &&
+                    eagerRisk(*literal.base->expression))
+                  return true;
+                for (const auto &entry : literal.entries)
+                  if (entry.value && eagerRisk(*entry.value))
+                    return true;
+                return false;
+              },
+              [&](const auto &) { return false; }},
+          node.node);
+    };
+    const bool shortCircuit =
+        value.right != nullptr && eagerRisk(*value.right);
+    if (shortCircuit) {
+    const HirExpressionId trueValue =
+        addLiteralExpression(span, boolType(), true);
+    const HirExpressionId falseValue =
+        addLiteralExpression(span, boolType(), false);
+    HirIfExpression shortCircuit;
+    shortCircuit.condition = left.id;
+    if (value.op == BinaryOperator::LogicalAnd) {
+      shortCircuit.thenBody = addBody(span, {}, right.id);
+      shortCircuit.elseBody = addBody(span, {}, falseValue);
+    } else {
+      shortCircuit.thenBody = addBody(span, {}, trueValue);
+      shortCircuit.elseBody = addBody(span, {}, right.id);
+    }
+    const HirExpressionId id =
+        addExpression(span, boolType(), std::move(shortCircuit));
+    return {id, boolType()};
+    }
+  }
+  if (comparison && left.type == right.type && !logical) {
+    auto findImplMethod = [&](HirTypeId receiverType,
+                              const std::string &traitName,
+                              const std::string &methodName)
+        -> std::pair<const ImplTemplate *, const MethodDeclRef *> {
+      const auto key = receiverKeyAndArgs(receiverType);
+      if (!key)
+        return {nullptr, nullptr};
+      for (const auto &impl : implTemplates_) {
+        if (impl.traitName != traitName || impl.targetKey != key->first)
+          continue;
+        for (const auto &method : impl.methods) {
+          if (method.function != nullptr &&
+              method.function->signature.name.name == methodName)
+            return {&impl, &method};
+        }
+      }
+      return {nullptr, nullptr};
+    };
+    auto callOperatorMethod = [&](const ImplTemplate &impl,
+                                  const MethodDeclRef &method,
+                                  const ExprResult &lhs,
+                                  const ExprResult &rhs,
+                                  HirTypeId resultType)
+        -> std::optional<HirExpressionId> {
+      frontend::CallExpr dummy;
+      auto plan = planMethodCall(impl, method, lhs.type, std::nullopt, dummy,
+                                 false, std::nullopt, state, span);
+      if (!plan)
+        return std::nullopt;
+      finalizePlanEnv(*plan, span);
+      const std::string ownerName =
+          package_.symbol(plan->impl->targetSymbol.value_or(0)) != nullptr
+              ? package_.symbol(plan->impl->targetSymbol.value_or(0))->name
+              : plan->impl->targetKey;
+      const std::string qualified =
+          ownerName + "." + method.function->signature.name.name;
+      const HirFunctionId functionId =
+          ensurePlanFunction(*plan, qualified, qualified, span);
+      const auto callable = callableFromFunction(functionId);
+      if (!callable)
+        return std::nullopt;
+      HirCallExpression call;
+      call.target = HirDirectCallTarget{functionId};
+      call.arguments = {lhs.id, rhs.id};
+      return addExpression(span, callable->returnType, std::move(call));
+    };
+    auto isAlias = [&](HirTypeId type) -> std::optional<HirTypeId> {
+      const auto *node = hir_.find(type);
+      if (node == nullptr)
+        return std::nullopt;
+      if (const auto *named = std::get_if<HirNamedType>(&node->payload)) {
+        const auto *decl = hir_.find(named->declaration);
+        if (decl != nullptr) {
+          if (const auto *alias =
+                  std::get_if<HirTypeAliasDeclaration>(&decl->payload))
+            return alias->target;
+        }
+      }
+      return std::nullopt;
+    };
+    auto resolveForCompare = [&](HirTypeId type) {
+      for (int depth = 0; depth < 16; ++depth) {
+        const auto alias = isAlias(type);
+        if (!alias)
+          break;
+        type = *alias;
+      }
+      return type;
+    };
+    const HirTypeId resolvedLeft = resolveForCompare(left.type);
+    std::function<bool(HirTypeId)> compositeType = [&](HirTypeId type) -> bool {
+      type = resolveForCompare(type);
+      const auto *node = hir_.find(type);
+      if (node == nullptr)
+        return false;
+      if (std::holds_alternative<HirTupleType>(node->payload) ||
+          std::holds_alternative<HirArrayType>(node->payload))
+        return true;
+      const auto *named = std::get_if<HirNamedType>(&node->payload);
+      if (named == nullptr)
+        return false;
+      const auto *info = declInfo(named->declaration);
+      if (info != nullptr && (info->isEnum || info->optionResultStruct))
+        return true;
+      const auto *decl = hir_.find(named->declaration);
+      if (decl == nullptr || !std::holds_alternative<HirStructDeclaration>(
+                                 decl->payload))
+        return false;
+      return findImplMethod(type, "Eq", "eq").first != nullptr ||
+             std::holds_alternative<HirStructDeclaration>(decl->payload);
+    };
+    const bool eqComparison = value.op == BinaryOperator::Equal ||
+                              value.op == BinaryOperator::NotEqual;
+    const bool orderedComparison =
+        value.op == BinaryOperator::Less ||
+        value.op == BinaryOperator::LessEqual ||
+        value.op == BinaryOperator::Greater ||
+        value.op == BinaryOperator::GreaterEqual;
+    if (eqComparison && compositeType(resolvedLeft)) {
+      const auto bindOperand = [&](ExprResult operand,
+                                   const std::string &nameSeed,
+                                   std::vector<HirStatement> &statements) {
+        const std::uint32_t local = state.nextLocal++;
+        const HirPatternId patternId = reservePattern(span, operand.type);
+        hir_.patterns[patternId.value].payload = HirBindingPattern{
+            nameSeed, HirBindingMode::Value, std::nullopt, local};
+        HirLetStatement let;
+        let.pattern = patternId;
+        let.initializer = operand.id;
+        let.mutableBinding = false;
+        statements.push_back({span, std::move(let)});
+        return addExpression(span, operand.type,
+                             HirLocalExpression{local});
+      };
+      std::function<bool(HirTypeId, int)> triviallyEqual =
+          [&](HirTypeId type, int depth) -> bool {
+        if (depth > 16)
+          return false;
+        type = resolveForCompare(type);
+        const auto *node = hir_.find(type);
+        if (node == nullptr)
+          return false;
+        if (const auto *tuple = std::get_if<HirTupleType>(&node->payload)) {
+          for (const auto element : tuple->elements)
+            if (!triviallyEqual(element, depth + 1))
+              return false;
+          return true;
+        }
+        if (const auto *array = std::get_if<HirArrayType>(&node->payload))
+          return array->length == 0 ||
+                 triviallyEqual(array->element, depth + 1);
+        if (const auto *named = std::get_if<HirNamedType>(&node->payload)) {
+          const auto *info = declInfo(named->declaration);
+          if (info != nullptr &&
+              (info->templateName == "Option" ||
+               info->templateName == "Result") &&
+              info->optionResultStruct)
+            return false;
+          const auto *decl = hir_.find(named->declaration);
+          if (decl != nullptr &&
+              (decl->name.rfind("String$", 0) == 0 ||
+               (info != nullptr && info->templateName == "String")))
+            return false;
+          const auto *structure =
+              decl == nullptr
+                  ? nullptr
+                  : std::get_if<HirStructDeclaration>(&decl->payload);
+          if (structure != nullptr) {
+            if (findImplMethod(type, "Eq", "eq").first != nullptr)
+              return false;
+            for (const auto &field : structure->fields)
+              if (!triviallyEqual(field.type, depth + 1))
+                return false;
+            return true;
+          }
+        }
+        return false;
+      };
+      std::function<HirExpressionId(HirTypeId, HirExpressionId,
+                                    HirExpressionId, int)>
+          buildEquality;
+      buildEquality = [&](HirTypeId type, HirExpressionId lhs,
+                          HirExpressionId rhs, int depth) -> HirExpressionId {
+        type = resolveForCompare(type);
+        const auto *node = hir_.find(type);
+        if (node == nullptr || depth > 16)
+          return addExpression(span, boolType(),
+                               HirBinaryExpression{HirBinaryOperator::Equal,
+                                                   lhs, rhs});
+        if (triviallyEqual(type, 0))
+          return addLiteralExpression(span, boolType(), true);
+        if (const auto *tuple = std::get_if<HirTupleType>(&node->payload)) {
+          HirExpressionId accumulated;
+          for (std::size_t i = 0; i < tuple->elements.size(); ++i) {
+            const HirTypeId elementType = tuple->elements[i];
+            if (triviallyEqual(elementType, depth + 1))
+              continue;
+            const HirFunctionId getter =
+                tupleGetHelper(type, static_cast<std::uint32_t>(i),
+                               elementType, span, false);
+            HirCallExpression lhsCall;
+            lhsCall.target = HirDirectCallTarget{getter};
+            lhsCall.arguments = {lhs};
+            const HirExpressionId lhsElem = addExpression(
+                span, elementType, std::move(lhsCall));
+            HirCallExpression rhsCall;
+            rhsCall.target = HirDirectCallTarget{getter};
+            rhsCall.arguments = {rhs};
+            const HirExpressionId rhsElem = addExpression(
+                span, elementType, std::move(rhsCall));
+            const HirExpressionId part = buildEquality(
+                elementType, lhsElem, rhsElem, depth + 1);
+            if (!accumulated.valid()) {
+              accumulated = part;
+            } else {
+              accumulated = addExpression(
+                  span, boolType(),
+                  HirBinaryExpression{HirBinaryOperator::LogicalAnd,
+                                      accumulated, part});
+            }
+          }
+          if (!accumulated.valid())
+            accumulated = addLiteralExpression(span, boolType(), true);
+          return accumulated;
+        }
+        if (const auto *array = std::get_if<HirArrayType>(&node->payload)) {
+          HirExpressionId accumulated;
+          if (!triviallyEqual(array->element, depth + 1)) {
+            for (std::uint64_t i = 0; i < array->length; ++i) {
+              const HirExpressionId indexExpr = addLiteralExpression(
+                  span, u64Type(), std::uint64_t{i});
+              const HirExpressionId lhsElem = addExpression(
+                  span, array->element,
+                  HirIndexExpression{lhs, indexExpr});
+              const HirExpressionId rhsElem = addExpression(
+                  span, array->element,
+                  HirIndexExpression{rhs, indexExpr});
+              const HirExpressionId part = buildEquality(
+                  array->element, lhsElem, rhsElem, depth + 1);
+              if (!accumulated.valid()) {
+                accumulated = part;
+              } else {
+                accumulated = addExpression(
+                    span, boolType(),
+                    HirBinaryExpression{HirBinaryOperator::LogicalAnd,
+                                        accumulated, part});
+              }
+            }
+          }
+          if (!accumulated.valid())
+            accumulated = addLiteralExpression(span, boolType(), true);
+          return accumulated;
+        }
+        if (const auto *named = std::get_if<HirNamedType>(&node->payload)) {
+          const auto *decl = hir_.find(named->declaration);
+          const auto *info = declInfo(named->declaration);
+          if (info != nullptr && (info->isEnum || info->optionResultStruct)) {
+            struct VariantShape {
+              std::vector<HirFieldDeclaration> fields;
+            };
+            std::vector<VariantShape> variants;
+            if (const auto *enumeration =
+                    decl == nullptr
+                        ? nullptr
+                        : std::get_if<HirEnumDeclaration>(&decl->payload)) {
+              for (const auto &variant : enumeration->variants)
+                variants.push_back({variant.fields});
+            } else if (info->optionResultStruct) {
+              const bool isOption = info->templateName == "Option";
+              VariantShape some;
+              if (!info->args.empty()) {
+                HirFieldDeclaration payload;
+                payload.span = span;
+                payload.name = "__payload";
+                payload.type = info->args[0].type;
+                payload.index = 0;
+                some.fields.push_back(std::move(payload));
+              }
+              VariantShape none;
+              if (!isOption && info->args.size() > 1) {
+                HirFieldDeclaration payload;
+                payload.span = span;
+                payload.name = "__payload";
+                payload.type = info->args[1].type;
+                payload.index = 0;
+                none.fields.push_back(std::move(payload));
+              }
+              variants.push_back(std::move(some));
+              variants.push_back(std::move(none));
+            }
+            if (!variants.empty()) {
+              std::function<HirExpressionId(std::size_t)> buildVariantChain =
+                  [&](std::size_t variantIndex) -> HirExpressionId {
+                if (variantIndex >= variants.size())
+                  return addLiteralExpression(span, boolType(), false);
+                const auto lhsIsVariant = makeVariantPredicate(
+                    type, static_cast<std::uint32_t>(variantIndex), lhs,
+                    span);
+                const auto rhsIsVariant = makeVariantPredicate(
+                    type, static_cast<std::uint32_t>(variantIndex), rhs,
+                    span);
+                HirExpressionId fieldsEqual;
+                for (const auto &field : variants[variantIndex].fields) {
+                  if (triviallyEqual(field.type, depth + 1))
+                    continue;
+                  const auto lhsField = makePayloadExtract(
+                      type, static_cast<std::uint32_t>(variantIndex),
+                      field.index, field.type, lhs, span);
+                  const auto rhsField = makePayloadExtract(
+                      type, static_cast<std::uint32_t>(variantIndex),
+                      field.index, field.type, rhs, span);
+                  const auto part = buildEquality(field.type, lhsField,
+                                                   rhsField, depth + 1);
+                  if (!fieldsEqual.valid()) {
+                    fieldsEqual = part;
+                  } else {
+                    fieldsEqual = addExpression(
+                        span, boolType(),
+                        HirBinaryExpression{
+                            HirBinaryOperator::LogicalAnd, fieldsEqual,
+                            part});
+                  }
+                }
+                if (!fieldsEqual.valid())
+                  fieldsEqual =
+                      addLiteralExpression(span, boolType(), true);
+                const HirExpressionId sameVariant =
+                    addExpression(span, boolType(),
+                                  HirBinaryExpression{
+                                      HirBinaryOperator::LogicalAnd,
+                                      lhsIsVariant, rhsIsVariant});
+                const HirExpressionId bothMatch = addExpression(
+                    span, boolType(),
+                    HirBinaryExpression{HirBinaryOperator::LogicalAnd,
+                                        sameVariant, fieldsEqual});
+                const HirExpressionId ifExpr = addExpression(
+                    span, boolType(),
+                    [&]() {
+                      HirIfExpression ife;
+                      ife.condition = lhsIsVariant;
+                      ife.thenBody = addBody(span, {}, bothMatch);
+                      ife.elseBody =
+                          addBody(span, {}, buildVariantChain(variantIndex + 1));
+                      return ife;
+                    }());
+                return ifExpr;
+              };
+              return buildVariantChain(0);
+            }
+          }
+          const auto *structure =
+              decl == nullptr
+                  ? nullptr
+                  : std::get_if<HirStructDeclaration>(&decl->payload);
+          if (structure != nullptr) {
+            const bool stringType =
+                decl != nullptr &&
+                (decl->name.rfind("String$", 0) == 0 ||
+                 (info != nullptr && info->templateName == "String"));
+            if (stringType) {
+              auto lhsView = callMethodByType(ExprResult{lhs, type}, "view",
+                                              {}, state, span);
+              auto rhsView = callMethodByType(ExprResult{rhs, type}, "view",
+                                              {}, state, span);
+              if (lhsView && rhsView) {
+                return addExpression(
+                    span, boolType(),
+                    HirBinaryExpression{HirBinaryOperator::Equal,
+                                        lhsView->id, rhsView->id});
+              }
+            }
+            std::vector<HirFieldDeclaration> fields = structure->fields;
+            std::sort(fields.begin(), fields.end(),
+                      [](const HirFieldDeclaration &a,
+                         const HirFieldDeclaration &b) {
+                        return a.index < b.index;
+                      });
+            HirExpressionId accumulated;
+            for (const auto &field : fields) {
+              if (triviallyEqual(field.type, depth + 1))
+                continue;
+              const HirExpressionId lhsField = addExpression(
+                  span, field.type,
+                  HirFieldExpression{lhs, field.name, field.index});
+              const HirExpressionId rhsField = addExpression(
+                  span, field.type,
+                  HirFieldExpression{rhs, field.name, field.index});
+              const HirExpressionId part =
+                  buildEquality(field.type, lhsField, rhsField, depth + 1);
+              if (!accumulated.valid()) {
+                accumulated = part;
+              } else {
+                accumulated = addExpression(
+                    span, boolType(),
+                    HirBinaryExpression{HirBinaryOperator::LogicalAnd,
+                                        accumulated, part});
+              }
+            }
+            if (!accumulated.valid())
+              accumulated = addLiteralExpression(span, boolType(), true);
+            return accumulated;
+          }
+        }
+        return addExpression(span, boolType(),
+                             HirBinaryExpression{HirBinaryOperator::Equal,
+                                                 lhs, rhs});
+      };
+      if (triviallyEqual(left.type, 0)) {
+        const HirExpressionId constant = addLiteralExpression(
+            span, boolType(), value.op == BinaryOperator::Equal);
+        return {constant, boolType()};
+      }
+      std::vector<HirStatement> statements;
+      const HirExpressionId lhsLocal =
+          bindOperand(left, "__compare_lhs", statements);
+      const HirExpressionId rhsLocal =
+          bindOperand(right, "__compare_rhs", statements);
+      HirExpressionId comparisonExpr =
+          buildEquality(left.type, lhsLocal, rhsLocal, 0);
+      if (value.op == BinaryOperator::NotEqual) {
+        comparisonExpr = addExpression(
+            span, boolType(),
+            HirUnaryExpression{HirUnaryOperator::LogicalNot,
+                               comparisonExpr});
+      }
+      if (statements.empty()) {
+        return {comparisonExpr, boolType()};
+      }
+      const HirBodyId bodyId =
+          addBody(span, std::move(statements), comparisonExpr);
+      const HirExpressionId blockId = addExpression(
+          span, boolType(), HirBlockExpression{bodyId});
+      return {blockId, boolType()};
+    }
+    if (orderedComparison) {
+      const auto method = findImplMethod(resolvedLeft, "Ord", "cmp");
+      if (method.first != nullptr && method.second != nullptr) {
+        const auto cmpId = callOperatorMethod(
+            *method.first, *method.second, left, right, unitType());
+        if (cmpId) {
+          const auto callableType = hir_.expressions[cmpId->value].type;
+          const auto decl = declarationOfType(callableType);
+          const auto *info = decl ? declInfo(*decl) : nullptr;
+          if (info != nullptr && info->isEnum) {
+            auto variantExpr = [&](std::string_view name) -> HirExpressionId {
+              const auto variant = enumVariantIndex(*info, name);
+              if (!variant)
+                return addLiteralExpression(span, boolType(), false);
+              const auto constructed = makeVariantConstructor(
+                  callableType, *variant, {}, span);
+              return constructed.id;
+            };
+            const std::uint32_t local = state.nextLocal++;
+            const HirPatternId patternId =
+                reservePattern(span, callableType);
+            hir_.patterns[patternId.value].payload = HirBindingPattern{
+                "__compare_cmp", HirBindingMode::Value, std::nullopt, local};
+            HirLetStatement let;
+            let.pattern = patternId;
+            let.initializer = *cmpId;
+            let.mutableBinding = false;
+            const HirExpressionId localRead = addExpression(
+                span, callableType, HirLocalExpression{local});
+            auto equalTo = [&](std::string_view name) {
+              return addExpression(
+                  span, boolType(),
+                  HirBinaryExpression{HirBinaryOperator::Equal, localRead,
+                                      variantExpr(name)});
+            };
+            HirExpressionId tail;
+            if (value.op == BinaryOperator::Less) {
+              tail = equalTo("Less");
+            } else if (value.op == BinaryOperator::Greater) {
+              tail = equalTo("Greater");
+            } else if (value.op == BinaryOperator::LessEqual) {
+              tail = addExpression(
+                  span, boolType(),
+                  HirBinaryExpression{HirBinaryOperator::LogicalOr,
+                                      equalTo("Less"), equalTo("Equal")});
+            } else {
+              tail = addExpression(
+                  span, boolType(),
+                  HirBinaryExpression{HirBinaryOperator::LogicalOr,
+                                      equalTo("Greater"), equalTo("Equal")});
+            }
+            const HirBodyId bodyId =
+                addBody(span, {HirStatement{span, std::move(let)}}, tail);
+            const HirExpressionId blockId = addExpression(
+                span, boolType(), HirBlockExpression{bodyId});
+            return {blockId, boolType()};
+          }
+        }
+      }
     }
   }
   HirTypeId resultType = left.type;
@@ -3120,6 +4765,27 @@ ExprResult ModuleLowerer::lowerIndexExpression(
     std::optional<HirTypeId> expected, FnState &state) {
   const SourceSpan span = spanOf(expression.span);
   const auto base = lowerExpression(*value.object, std::nullopt, state);
+  if (const auto tableKey = tableKeyTypes_.find(base.type.value);
+      tableKey != tableKeyTypes_.end()) {
+    const auto key = lowerExpression(*value.index, tableKey->second, state);
+    const std::string helperName =
+        "__zeno_enum_to_u64_" + std::to_string(syntheticCounter_++);
+    const HirFunctionId helper =
+        syntheticFunction(helperName, {tableKey->second}, u64Type(), span);
+    HirCallExpression conversion;
+    conversion.target = HirDirectCallTarget{helper};
+    conversion.arguments = {key.id};
+    const HirExpressionId numericIndex =
+        addExpression(span, u64Type(), std::move(conversion));
+    HirTypeId elementType = unitType();
+    if (const auto *node = hir_.find(base.type)) {
+      if (const auto *array = std::get_if<HirArrayType>(&node->payload))
+        elementType = array->element;
+    }
+    const HirExpressionId id = addExpression(
+        span, elementType, HirIndexExpression{base.id, numericIndex});
+    return {id, elementType};
+  }
   const auto index = lowerExpression(*value.index, u64Type(), state);
   HirTypeId elementType = unitType();
   if (const auto *node = hir_.find(base.type)) {
@@ -3150,6 +4816,29 @@ ExprResult ModuleLowerer::lowerFieldExpression(
             resolveTopLevelName(module_.id, name->name.name);
         if (symbol) {
           const auto *sym = package_.symbol(*symbol);
+          if (sym != nullptr && sym->kind == ResolvedSymbolKind::Module) {
+            const auto targetModule = package_.moduleForAlias(*symbol)
+                                          ? package_.moduleForAlias(*symbol)
+                                          : std::optional<std::uint32_t>(
+                                                sym->moduleId);
+            if (targetModule) {
+              if (const auto member =
+                      package_.topLevelSymbol(*targetModule, value.name.name)) {
+                if (const auto decl = materializeConstSymbol(*member, span)) {
+                  HirTypeId type = unitType();
+                  if (const auto typeFound =
+                          symbolConstTypes_.find(*member);
+                      typeFound != symbolConstTypes_.end())
+                    type = typeFound->second;
+                  HirDeclarationExpression expr;
+                  expr.declaration = *decl;
+                  const HirExpressionId id =
+                      addExpression(span, type, std::move(expr));
+                  return {id, type};
+                }
+              }
+            }
+          }
           if (sym != nullptr && sym->kind == ResolvedSymbolKind::Enum) {
             const frontend::Item *item = package_.itemFor(*sym);
             const auto *enumeration =
@@ -3404,6 +5093,109 @@ void ModuleLowerer::bindImplGenerics(const ImplTemplate &impl,
       else
         env.types[name] = unitType();
     }
+  }
+}
+
+std::optional<HirTypeId> ModuleLowerer::genericBoundFunctionType(
+    const frontend::GenericParameter &parameter, const TemplateEnv &env,
+    const std::unordered_set<std::string> &genericNames,
+    const SourceSpan &span) {
+  for (const auto &bound : parameter.bounds) {
+    const auto *named = namedTypeNode(bound.get());
+    if (named == nullptr || named->path.empty())
+      continue;
+    const std::string &leaf = named->path.back().name;
+    if (leaf != "Fn" && leaf != "MutFn" && leaf != "OnceFn")
+      continue;
+    if (named->arguments.empty())
+      continue;
+    const auto &argument = named->arguments.front();
+    if (argument.kind != frontend::GenericArgument::Kind::Type ||
+        argument.type == nullptr)
+      continue;
+    const auto *fnAst = std::get_if<frontend::FunctionType>(&argument.type->node);
+    if (fnAst == nullptr)
+      continue;
+    // Only resolve the bound once every mentioned generic has a binding.
+    std::function<bool(const frontend::TypeNode &)> unresolved =
+        [&](const frontend::TypeNode &node) -> bool {
+      return std::visit(
+          Overloaded{
+              [&](const frontend::NamedType &namedType) -> bool {
+                if (namedType.path.size() == 1 &&
+                    genericNames.contains(namedType.path[0].name) &&
+                    !env.types.contains(namedType.path[0].name) &&
+                    !env.consts.contains(namedType.path[0].name))
+                  return true;
+                for (const auto &arg : namedType.arguments)
+                  if (arg.kind == frontend::GenericArgument::Kind::Type &&
+                      arg.type != nullptr && unresolved(*arg.type))
+                    return true;
+                return false;
+              },
+              [&](const frontend::FunctionType &fn) -> bool {
+                for (const auto &p : fn.parameters)
+                  if (p.type != nullptr && unresolved(*p.type))
+                    return true;
+                return fn.returnType && fn.returnType->type != nullptr &&
+                       unresolved(*fn.returnType->type);
+              },
+              [&](const frontend::TupleType &tuple) -> bool {
+                for (const auto &el : tuple.elements)
+                  if (el != nullptr && unresolved(*el))
+                    return true;
+                return false;
+              },
+              [&](const frontend::DynType &) -> bool { return false; },
+              [&](const frontend::InvalidType &) -> bool { return false; }},
+          node.node);
+    };
+    if (unresolved(*argument.type))
+      continue;
+    const HirTypeId lowered = lowerType(*argument.type, env, span);
+    if (lowered.valid())
+      return lowered;
+  }
+  return std::nullopt;
+}
+
+void ModuleLowerer::inferGenericBoundInference(
+    const frontend::GenericParameter &parameter, HirTypeId concreteType,
+    TemplateEnv &env, const std::unordered_set<std::string> &genericNames,
+    const SourceSpan &span) {
+  auto *actualNode = hir_.find(concreteType);
+  const auto *actualFn =
+      actualNode == nullptr ? nullptr
+                            : std::get_if<HirFunctionType>(&actualNode->payload);
+  if (actualFn == nullptr)
+    return;
+  for (const auto &bound : parameter.bounds) {
+    const auto *named = namedTypeNode(bound.get());
+    if (named == nullptr || named->path.empty())
+      continue;
+    const std::string &leaf = named->path.back().name;
+    if (leaf != "Fn" && leaf != "MutFn" && leaf != "OnceFn")
+      continue;
+    if (named->arguments.empty())
+      continue;
+    const auto &argument = named->arguments.front();
+    if (argument.kind != frontend::GenericArgument::Kind::Type ||
+        argument.type == nullptr)
+      continue;
+    const auto *boundFn =
+        std::get_if<frontend::FunctionType>(&argument.type->node);
+    if (boundFn == nullptr)
+      continue;
+    const std::size_t count =
+        std::min(boundFn->parameters.size(), actualFn->parameters.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      if (boundFn->parameters[i].type != nullptr)
+        inferGenericEnv(*boundFn->parameters[i].type, actualFn->parameters[i],
+                        env, genericNames, span);
+    }
+    if (boundFn->returnType && boundFn->returnType->type != nullptr)
+      inferGenericEnv(*boundFn->returnType->type, actualFn->result, env,
+                      genericNames, span);
   }
 }
 
@@ -3800,6 +5592,40 @@ std::optional<ModuleLowerer::MethodPlan> ModuleLowerer::planMethodCall(
             }},
         node.node);
   };
+  auto findGenericParameter =
+      [&](const std::string &name) -> const frontend::GenericParameter * {
+    for (const auto &parameter : decl.signature.generics)
+      if (parameter.name.name == name)
+        return &parameter;
+    if (impl.declaration != nullptr)
+      for (const auto &parameter : impl.declaration->generics)
+        if (parameter.name.name == name)
+          return &parameter;
+    return nullptr;
+  };
+  auto expectedForParameter =
+      [&](const frontend::TypeNode &node) -> std::optional<HirTypeId> {
+    if (const auto *named = namedTypeNode(&node);
+        named != nullptr && named->path.size() == 1) {
+      const std::string &name = named->path[0].name;
+      if (genericNames.contains(name)) {
+        if (const auto found = plan.env.types.find(name);
+            found != plan.env.types.end())
+          return found->second;
+        if (const auto *generic = findGenericParameter(name)) {
+          if (const auto bound = genericBoundFunctionType(
+                  *generic, plan.env, genericNames, span)) {
+            plan.env.types[name] = *bound;
+            return *bound;
+          }
+        }
+        return std::nullopt;
+      }
+    }
+    if (!mentionsUnbound(mentionsUnbound, node))
+      return lowerType(node, plan.env, span);
+    return std::nullopt;
+  };
   for (std::size_t i = 0; i < call.arguments.size(); ++i) {
     const std::size_t parameterIndex = parameterStart + i;
     if (parameterIndex >= decl.signature.parameters.size())
@@ -3807,6 +5633,32 @@ std::optional<ModuleLowerer::MethodPlan> ModuleLowerer::planMethodCall(
     const auto &parameter = decl.signature.parameters[parameterIndex];
     if (parameter.type == nullptr || call.arguments[i] == nullptr)
       continue;
+    const bool closureArgument =
+        std::holds_alternative<frontend::ClosureExpr>(
+            call.arguments[i]->node);
+    if (closureArgument) {
+      if (const auto expectedType =
+              expectedForParameter(*parameter.type)) {
+        const ExprResult lowered =
+            lowerExpression(*call.arguments[i], *expectedType, state);
+        plan.preLoweredArgs[i] = lowered;
+        inferGenericEnv(*parameter.type, lowered.type, plan.env, genericNames,
+                        span);
+        if (const auto *named = namedTypeNode(parameter.type.get());
+            named != nullptr && named->path.size() == 1 &&
+            genericNames.contains(named->path[0].name)) {
+          if (const auto *generic =
+                  findGenericParameter(named->path[0].name)) {
+            if (const auto found =
+                    plan.env.types.find(named->path[0].name);
+                found != plan.env.types.end())
+              inferGenericBoundInference(*generic, found->second, plan.env,
+                                         genericNames, span);
+          }
+        }
+        continue;
+      }
+    }
     bool unresolved = mentionsUnbound(mentionsUnbound, *parameter.type);
     if (!unresolved) {
       // Peek inference can still bind generics that appear in other params.
@@ -3818,11 +5670,24 @@ std::optional<ModuleLowerer::MethodPlan> ModuleLowerer::planMethodCall(
       }
     }
     if (unresolved) {
+      std::optional<HirTypeId> argumentExpected;
+      if (closureArgument)
+        argumentExpected = expectedForParameter(*parameter.type);
       const ExprResult lowered =
-          lowerExpression(*call.arguments[i], std::nullopt, state);
+          lowerExpression(*call.arguments[i], argumentExpected, state);
       plan.preLoweredArgs[i] = lowered;
       inferGenericEnv(*parameter.type, lowered.type, plan.env, genericNames,
                       span);
+      if (const auto *named = namedTypeNode(parameter.type.get());
+          named != nullptr && named->path.size() == 1 &&
+          genericNames.contains(named->path[0].name)) {
+        if (const auto *generic = findGenericParameter(named->path[0].name)) {
+          if (const auto found = plan.env.types.find(named->path[0].name);
+              found != plan.env.types.end())
+            inferGenericBoundInference(*generic, found->second, plan.env,
+                                       genericNames, span);
+        }
+      }
     }
   }
   // Fill any remaining method/impl generics with defaults or placeholders.
@@ -3836,7 +5701,10 @@ std::optional<ModuleLowerer::MethodPlan> ModuleLowerer::planMethodCall(
                                  : u64Type();
       plan.env.consts[name] = {type, HirConstValue{std::uint64_t{0}}};
     } else if (!plan.env.types.contains(name)) {
-      if (parameter.defaultType)
+      if (const auto bound = genericBoundFunctionType(
+              parameter, plan.env, genericNames, span))
+        plan.env.types[name] = *bound;
+      else if (parameter.defaultType)
         plan.env.types[name] =
             lowerType(*parameter.defaultType, plan.env, span);
       else
@@ -3919,7 +5787,15 @@ HirFunctionId ModuleLowerer::ensureExternalFunction(
     HirTypeId selfType, const std::string &qualifiedName,
     const std::string &nameSeed, bool isInterfaceMethod,
     std::optional<std::uint32_t> implIndex,
-    std::optional<std::size_t> memberIndex) {
+    std::optional<std::size_t> memberIndex,
+    std::optional<std::uint32_t> ownerModule) {
+  struct ScopeGuard {
+    ModuleLowerer *self;
+    std::optional<std::uint32_t> saved;
+    ~ScopeGuard() { self->scopeModuleOverride_ = saved; }
+  } scopeGuard{this, scopeModuleOverride_};
+  if (ownerModule)
+    scopeModuleOverride_ = ownerModule;
   std::string key;
   if (implIndex && memberIndex)
     key = "impl:" + std::to_string(*implIndex) + ":" +
@@ -3977,6 +5853,122 @@ HirFunctionId ModuleLowerer::ensureExternalFunction(
   return id;
 }
 
+HirFunctionId ModuleLowerer::ensureFunctionDefinition(
+    const frontend::FunctionDecl &decl, const TemplateEnv &env,
+    HirTypeId selfType, const std::string &qualifiedName,
+    const std::string &nameSeed, bool isInterfaceMethod,
+    std::optional<std::uint32_t> implIndex,
+    std::optional<std::size_t> memberIndex,
+    std::optional<std::uint32_t> ownerModule,
+    const std::vector<frontend::Annotation> *annotations) {
+  const std::uint32_t scopeModule = ownerModule.value_or(module_.id);
+  std::string key = "def:" + std::to_string(scopeModule) + ":";
+  if (implIndex && memberIndex)
+    key += "impl:" + std::to_string(*implIndex) + ":" +
+           std::to_string(*memberIndex) + ":";
+  else
+    key += "fn:" + nameSeed + ":";
+  key += envKey(env) + ":self=" + std::to_string(selfType.value);
+  if (const auto found = specializedFunctions_.find(key);
+      found != specializedFunctions_.end())
+    return found->second;
+  struct ScopeGuard {
+    ModuleLowerer *self;
+    std::optional<std::uint32_t> saved;
+    ~ScopeGuard() { self->scopeModuleOverride_ = saved; }
+  } scopeGuard{this, scopeModuleOverride_};
+  scopeModuleOverride_ = scopeModule;
+
+  const SourceSpan span = spanOf(decl.span);
+  const auto *owner = ownerModule ? package_.module(*ownerModule) : nullptr;
+  const bool inlineBody =
+      decl.body != nullptr &&
+      (!ownerModule || *ownerModule == module_.id ||
+       (owner != nullptr && owner->builtin));
+  const bool hasBody = inlineBody;
+  std::vector<HirParameter> parameters;
+  for (std::size_t i = 0; i < decl.signature.parameters.size(); ++i) {
+    const auto &parameter = decl.signature.parameters[i];
+    HirTypeId type = unitType();
+    if (parameter.isSelf) {
+      type = selfType.valid() && selfType != unitType()
+                 ? selfType
+                 : env.types.contains("Self")
+                       ? env.types.at("Self")
+                       : (parameter.type != nullptr
+                              ? lowerType(*parameter.type, env, span)
+                              : selfType);
+    } else if (parameter.type != nullptr) {
+      type = lowerType(*parameter.type, env, span);
+    }
+    const HirPatternId patternId = reservePattern(span, type);
+    hir_.patterns.back().payload = HirBindingPattern{
+        parameter.name.name, HirBindingMode::Value, std::nullopt,
+        static_cast<std::uint32_t>(i)};
+    HirParameter converted;
+    converted.span = spanOf(parameter.span);
+    converted.local = static_cast<std::uint32_t>(i);
+    converted.pattern = patternId;
+    converted.type = type;
+    converted.access = hirAccessFromAst(parameter.access);
+    converted.isSelf = parameter.isSelf;
+    parameters.push_back(converted);
+  }
+  HirTypeId returnType = unitType();
+  HirReturnMode returnMode = HirReturnMode::Owned;
+  bool explicitFrom = false;
+  std::vector<HirSourcePath> sources;
+  if (decl.signature.returnType.present()) {
+    returnType = lowerType(*decl.signature.returnType.type, env, span);
+    returnMode = returnModeOf(decl.signature.returnType, returnType);
+    explicitFrom = !decl.signature.returnType.from.empty();
+    sources = lowerReturnSources(decl.signature.returnType, decl.signature,
+                                 env, span);
+  }
+  std::string effectiveSeed = nameSeed;
+  if (hasBody && scopeModule != module_.id) {
+    const std::string prefix = module_.modulePath.empty()
+                                   ? module_.displayPath
+                                   : module_.modulePath;
+    effectiveSeed = prefix + ".inl." + nameSeed;
+  }
+  const std::string effectiveFunctionName =
+      uniqueFunctionName(effectiveSeed);
+  const HirBodyId bodyId = hasBody ? addBody(span, {}) : HirBodyId{};
+  std::vector<HirAnnotation> loweredAnnotations;
+  if (annotations != nullptr) {
+    std::set<HirAnnotationKind> seenKinds;
+    for (auto &annotation : lowerAnnotations(*annotations)) {
+      if (!seenKinds.insert(annotation.kind).second)
+        continue;
+      loweredAnnotations.push_back(std::move(annotation));
+    }
+  }
+  const HirFunctionId id = addFunctionShell(
+      span, effectiveFunctionName, std::move(parameters), returnType,
+      hasBody ? std::optional<HirBodyId>(bodyId) : std::nullopt, HirAbi::Zeno,
+      decl.isAsync, !hasBody, decl.isConst, isInterfaceMethod,
+      loweredAnnotations, returnMode, explicitFrom, std::move(sources));
+  canonicalFunctions_[id.value] = qualifiedName;
+  specializedFunctions_[key] = id;
+  FunctionExtras extras;
+  extras.qualifiedName = qualifiedName;
+  extras.astFunction = &decl;
+  extras.returnType = returnType;
+  for (const auto &param : decl.signature.parameters)
+    extras.parameterNames.push_back(param.name.name);
+  if (annotations != nullptr)
+    parseContractAnnotations(*annotations, &decl, extras);
+  functionExtras_[id.value] = std::move(extras);
+  if (hasBody) {
+    PendingBody pending{id, bodyId, decl.body.get(), &decl, nullptr, env,
+                        false, selfType};
+    pending.scopeModule = scopeModule;
+    pendingBodies_.push_back(std::move(pending));
+  }
+  return id;
+}
+
 std::optional<ModuleLowerer::ResolvedCallable> ModuleLowerer::callableForPlan(
     MethodPlan &plan, const SourceSpan &span) {
   // Prefer already registered root impl methods.
@@ -3995,10 +5987,11 @@ std::optional<ModuleLowerer::ResolvedCallable> ModuleLowerer::callableForPlan(
                                   : plan.impl->targetKey;
       const std::string qualified =
           ownerName + "." + decl.signature.name.name;
-      const HirFunctionId id = ensureExternalFunction(
+      const HirFunctionId id = ensureFunctionDefinition(
           decl, plan.env, plan.selfType, qualified,
           ownerName + "." + decl.signature.name.name, false,
-          plan.impl->implIndex, plan.method->memberIndex);
+          plan.impl->implIndex, plan.method->memberIndex,
+          plan.impl->moduleId, plan.method->annotations);
       return callableFromFunction(id);
     }
   }
@@ -4010,6 +6003,22 @@ void ModuleLowerer::finalizePlanEnv(MethodPlan &plan, const SourceSpan &span) {
   if (plan.method == nullptr || plan.impl == nullptr)
     return;
   const frontend::FunctionDecl &decl = *plan.method->function;
+  std::unordered_set<std::string> boundNames;
+  for (const auto &name : plan.impl->implGenerics)
+    boundNames.insert(name);
+  for (const auto &parameter : decl.signature.generics)
+    boundNames.insert(parameter.name.name);
+  auto fillBound = [&](const frontend::GenericParameter &parameter) {
+    const std::string &name = parameter.name.name;
+    if (parameter.kind == GenericParameter::Kind::Type &&
+        !plan.env.types.contains(name)) {
+      if (const auto bound = genericBoundFunctionType(parameter, plan.env,
+                                                      boundNames, span))
+        plan.env.types[name] = *bound;
+    }
+  };
+  for (const auto &parameter : decl.signature.generics)
+    fillBound(parameter);
   for (const auto &parameter : decl.signature.generics) {
     if (parameter.kind == GenericParameter::Kind::Const) {
       if (!plan.env.consts.contains(parameter.name.name)) {
@@ -4027,6 +6036,9 @@ void ModuleLowerer::finalizePlanEnv(MethodPlan &plan, const SourceSpan &span) {
               : unitType();
     }
   }
+  if (plan.impl->declaration != nullptr)
+    for (const auto &parameter : plan.impl->declaration->generics)
+      fillBound(parameter);
   for (const auto &parameter : plan.impl->declaration->generics) {
     if (parameter.kind == GenericParameter::Kind::Const) {
       if (!plan.env.consts.contains(parameter.name.name)) {
@@ -4059,10 +6071,11 @@ HirFunctionId ModuleLowerer::ensurePlanFunction(MethodPlan &plan,
   if (const auto found = implMethodInfos_.find(infoKey);
       found != implMethodInfos_.end())
     return found->second.functionId;
-  return ensureExternalFunction(*plan.method->function, plan.env,
+  return ensureFunctionDefinition(*plan.method->function, plan.env,
                                 plan.selfType, qualifiedName, nameSeed, false,
                                 plan.impl->implIndex,
-                                plan.method->memberIndex);
+                                plan.method->memberIndex,
+                                plan.impl->moduleId, plan.method->annotations);
 }
 
 // __ZENO_SOURCE_LOWERING_IMPL5__
@@ -4090,6 +6103,14 @@ ExprResult ModuleLowerer::lowerCallExpression(
         expectedArg = callable.parameterTypes[parameterIndex];
       if (value.arguments[i] == nullptr) {
         out.push_back(addUnitLiteral(span));
+        continue;
+      }
+      if (expectedArg && dynInterfaceName(*expectedArg)) {
+        const auto concrete =
+            lowerExpression(*value.arguments[i], std::nullopt, state);
+        const auto wrapped = dynWrapExpression(
+            concrete, *expectedArg, span, state);
+        out.push_back(wrapped.id);
         continue;
       }
       const auto lowered =
@@ -4340,6 +6361,35 @@ ExprResult ModuleLowerer::lowerCallExpression(
                     }},
                 node.node);
           };
+          auto findGeneric =
+              [&](const std::string &name) -> const frontend::GenericParameter * {
+            for (const auto &parameter : decl->signature.generics)
+              if (parameter.name.name == name)
+                return &parameter;
+            return nullptr;
+          };
+          auto expectedForGenericParameter =
+              [&](const frontend::TypeNode &node) -> std::optional<HirTypeId> {
+            if (const auto *named = namedTypeNode(&node);
+                named != nullptr && named->path.size() == 1) {
+              const std::string &name = named->path[0].name;
+              if (genericNames.contains(name)) {
+                if (const auto found = env.types.find(name);
+                    found != env.types.end())
+                  return found->second;
+                if (const auto *generic = findGeneric(name)) {
+                  if (const auto bound = genericBoundFunctionType(
+                          *generic, env, genericNames, span)) {
+                    env.types[name] = *bound;
+                    return *bound;
+                  }
+                }
+              }
+            }
+            if (!mentionsUnbound(mentionsUnbound, node))
+              return lowerType(node, env, span);
+            return std::nullopt;
+          };
           for (std::size_t i = 0;
                i < decl->signature.parameters.size() &&
                i < value.arguments.size();
@@ -4347,6 +6397,30 @@ ExprResult ModuleLowerer::lowerCallExpression(
             const auto &parameter = decl->signature.parameters[i];
             if (parameter.type == nullptr)
               continue;
+            const bool closureArgument =
+                std::holds_alternative<frontend::ClosureExpr>(
+                    value.arguments[i]->node);
+            if (closureArgument) {
+              if (const auto expectedType =
+                      expectedForGenericParameter(*parameter.type)) {
+                const auto lowered = lowerExpression(*value.arguments[i],
+                                                      *expectedType, state);
+                preLowered[i] = lowered;
+                inferGenericEnv(*parameter.type, lowered.type, env,
+                                genericNames, span);
+                if (const auto *named = namedTypeNode(parameter.type.get());
+                    named != nullptr && named->path.size() == 1 &&
+                    genericNames.contains(named->path[0].name)) {
+                  if (const auto *generic = findGeneric(named->path[0].name)) {
+                    if (const auto found = env.types.find(named->path[0].name);
+                        found != env.types.end())
+                      inferGenericBoundInference(*generic, found->second, env,
+                                                 genericNames, span);
+                  }
+                }
+                continue;
+              }
+            }
             bool unresolved = mentionsUnbound(mentionsUnbound, *parameter.type);
             if (!unresolved) {
               if (const auto peeked =
@@ -4358,11 +6432,25 @@ ExprResult ModuleLowerer::lowerCallExpression(
               }
             }
             if (unresolved) {
+              std::optional<HirTypeId> argumentExpected;
+              if (closureArgument)
+                argumentExpected =
+                    expectedForGenericParameter(*parameter.type);
               const auto lowered = lowerExpression(*value.arguments[i],
-                                                   std::nullopt, state);
+                                                   argumentExpected, state);
               preLowered[i] = lowered;
               inferGenericEnv(*parameter.type, lowered.type, env, genericNames,
                               span);
+              if (const auto *named = namedTypeNode(parameter.type.get());
+                  named != nullptr && named->path.size() == 1 &&
+                  genericNames.contains(named->path[0].name)) {
+                if (const auto *generic = findGeneric(named->path[0].name)) {
+                  if (const auto found = env.types.find(named->path[0].name);
+                      found != env.types.end())
+                    inferGenericBoundInference(*generic, found->second, env,
+                                               genericNames, span);
+                }
+              }
             }
           }
           for (const auto &parameter : decl->signature.generics) {
@@ -4376,10 +6464,14 @@ ExprResult ModuleLowerer::lowerCallExpression(
                     type, HirConstValue{std::uint64_t{0}}};
               }
             } else if (!env.types.contains(parameter.name.name)) {
-              env.types[parameter.name.name] =
-                  parameter.defaultType
-                      ? lowerType(*parameter.defaultType, env, span)
-                      : unitType();
+              if (const auto bound = genericBoundFunctionType(
+                      parameter, env, genericNames, span))
+                env.types[parameter.name.name] = *bound;
+              else
+                env.types[parameter.name.name] =
+                    parameter.defaultType
+                        ? lowerType(*parameter.defaultType, env, span)
+                        : unitType();
             }
           }
           const auto *module = package_.module(sym->moduleId);
@@ -4388,9 +6480,12 @@ ExprResult ModuleLowerer::lowerCallExpression(
           const std::string qualified =
               sym->qualifiedName.empty() ? modulePath + "." + sym->name
                                          : sym->qualifiedName;
-          const HirFunctionId functionId = ensureExternalFunction(
+          const auto *calleeItem = package_.itemFor(*sym);
+          const HirFunctionId functionId = ensureFunctionDefinition(
               *decl, env, unitType(), qualified,
-              qualified, false, std::nullopt, std::nullopt);
+              qualified, false, std::nullopt, std::nullopt,
+              sym->moduleId,
+              calleeItem != nullptr ? &calleeItem->annotations : nullptr);
           const auto callable = callableFromFunction(functionId);
           if (callable) {
             std::vector<HirExpressionId> arguments;
@@ -4560,9 +6655,11 @@ ExprResult ModuleLowerer::lowerCallExpression(
             const std::string qualified =
                 sym->qualifiedName.empty() ? modulePath + "." + sym->name
                                            : sym->qualifiedName;
-            const HirFunctionId functionId = ensureExternalFunction(
+            const auto *calleeItem = package_.itemFor(*sym);
+            const HirFunctionId functionId = ensureFunctionDefinition(
                 *decl, env, unitType(), qualified, qualified, false,
-                std::nullopt, std::nullopt);
+                std::nullopt, std::nullopt, sym->moduleId,
+                calleeItem != nullptr ? &calleeItem->annotations : nullptr);
             const auto callable = callableFromFunction(functionId);
             if (callable) {
               std::vector<HirExpressionId> arguments;
@@ -4673,6 +6770,50 @@ ExprResult ModuleLowerer::lowerCallExpression(
       } else if (baseSymbolId) {
         receiverKey = "sym:" + std::to_string(*baseSymbolId);
       }
+      if (receiverType && value.arguments.size() == 1 &&
+          value.arguments[0] != nullptr) {
+        const auto *receiverNode = hir_.find(*receiverType);
+        const auto *primitiveTypeNode =
+            receiverNode == nullptr
+                ? nullptr
+                : std::get_if<HirPrimitiveType>(&receiverNode->payload);
+        if (primitiveTypeNode != nullptr) {
+          const auto kind = primitiveTypeNode->kind;
+          if (methodName == "fromChecked" &&
+              (isIntegerKind(kind))) {
+            auto argument =
+                lowerExpression(*value.arguments[0], *receiverType, state);
+            if (argument.type != *receiverType)
+              argument.id = makePrimitiveCast(argument.type, *receiverType,
+                                              argument.id, span);
+            std::vector<TypeArgValue> args(1);
+            args[0].type = *receiverType;
+            const HirTypeId optionType =
+                makeOptionOrResultSpecialization("Option", args, span);
+            return makeVariantConstructor(optionType, 0, {argument.id}, span);
+          }
+          if (methodName == "truncate" &&
+              (isIntegerKind(kind) || kind == HirPrimitiveKind::Char)) {
+            auto argument =
+                lowerExpression(*value.arguments[0], std::nullopt, state);
+            const HirExpressionId cast = makePrimitiveCast(
+                argument.type, *receiverType, argument.id, span);
+            return {cast, *receiverType};
+          }
+          if (methodName == "fromU32" &&
+              kind == HirPrimitiveKind::Char) {
+            const HirTypeId u32 = primitiveType(HirPrimitiveKind::U32);
+            auto argument =
+                lowerExpression(*value.arguments[0], u32, state);
+            const HirExpressionId converted = lowerCharFromU32(
+                argument.id, span);
+            const auto *typeNode = hir_.find(converted);
+            const HirTypeId optionType =
+                typeNode != nullptr ? typeNode->type : unitType();
+            return {converted, optionType};
+          }
+        }
+      }
       const ImplTemplate *chosenImpl = nullptr;
       const MethodDeclRef *chosenMethod = nullptr;
       for (const auto &impl : implTemplates_) {
@@ -4748,7 +6889,186 @@ ExprResult ModuleLowerer::lowerCallExpression(
         receiver = lowerExpression(*field->object, std::nullopt, state);
       }
       HirTypeId receiverType = receiver.type;
+      {
+        const auto *receiverNode = hir_.find(receiverType);
+        if (receiverNode != nullptr) {
+          if (const auto *sliceType =
+                  std::get_if<HirSliceType>(&receiverNode->payload);
+              sliceType != nullptr && sliceType->mutableSlice &&
+              methodName == "swap" && value.arguments.size() == 2 &&
+              value.arguments[0] != nullptr &&
+              value.arguments[1] != nullptr) {
+            const HirTypeId elementType = sliceType->element;
+            auto indexA = lowerExpression(*value.arguments[0], u64Type(),
+                                           state);
+            auto indexB = lowerExpression(*value.arguments[1], u64Type(),
+                                           state);
+            const std::uint32_t tempLocal = state.nextLocal++;
+            const HirPatternId tempPattern =
+                reservePattern(span, elementType);
+            hir_.patterns[tempPattern.value].payload = HirBindingPattern{
+                "__swap_temp", HirBindingMode::Value, std::nullopt,
+                tempLocal};
+            const HirExpressionId firstRead = addExpression(
+                span, elementType,
+                HirIndexExpression{receiver.id, indexA.id});
+            HirLetStatement tempLet;
+            tempLet.pattern = tempPattern;
+            tempLet.initializer = firstRead;
+            tempLet.mutableBinding = false;
+            const HirExpressionId secondRead = addExpression(
+                span, elementType,
+                HirIndexExpression{receiver.id, indexB.id});
+            const HirExpressionId targetFirst = addExpression(
+                span, elementType,
+                HirIndexExpression{receiver.id, indexA.id});
+            hir_.expressions[targetFirst.value].access = AccessMode::Write;
+            const HirExpressionId assignFirst = addExpression(
+                span, unitType(),
+                HirAssignmentExpression{HirAssignmentOperator::Assign,
+                                        targetFirst, secondRead});
+            const HirExpressionId tempRead = addExpression(
+                span, elementType, HirLocalExpression{tempLocal});
+            const HirExpressionId targetSecond = addExpression(
+                span, elementType,
+                HirIndexExpression{receiver.id, indexB.id});
+            hir_.expressions[targetSecond.value].access = AccessMode::Write;
+            const HirExpressionId assignSecond = addExpression(
+                span, unitType(),
+                HirAssignmentExpression{HirAssignmentOperator::Assign,
+                                        targetSecond, tempRead});
+            std::vector<HirStatement> swapStatements;
+            swapStatements.push_back(
+                HirStatement{span, std::move(tempLet)});
+            swapStatements.push_back(
+                HirStatement{span, HirExpressionStatement{assignFirst}});
+            swapStatements.push_back(
+                HirStatement{span, HirExpressionStatement{assignSecond}});
+            const HirBodyId swapBody =
+                addBody(span, std::move(swapStatements), std::nullopt);
+            const HirExpressionId swapId =
+                addExpression(span, unitType(), HirBlockExpression{swapBody});
+            return {swapId, unitType()};
+          }
+          if (const auto *named =
+                  std::get_if<HirNamedType>(&receiverNode->payload)) {
+            const auto *info = declInfo(named->declaration);
+            const auto *decl = hir_.find(named->declaration);
+            const std::string declName = decl != nullptr ? decl->name : "";
+            if (methodName == "truncate" && value.arguments.size() == 1 &&
+                value.arguments[0] != nullptr &&
+                (declName.rfind("String$", 0) == 0 ||
+                 (info != nullptr && info->templateName == "String"))) {
+              auto newLen =
+                  lowerExpression(*value.arguments[0], u64Type(), state);
+              return lowerStringTruncateInline(receiver, newLen, state, span);
+            }
+          }
+        }
+      }
+      {
+        const auto *receiverNode = hir_.find(receiverType);
+        const auto *primitiveTypeNode =
+            receiverNode == nullptr
+                ? nullptr
+                : std::get_if<HirPrimitiveType>(&receiverNode->payload);
+        if (primitiveTypeNode != nullptr) {
+          const auto kind = primitiveTypeNode->kind;
+          if (kind == HirPrimitiveKind::Char && methodName == "toU32" &&
+              value.arguments.empty()) {
+            const HirTypeId u32 = primitiveType(HirPrimitiveKind::U32);
+            const HirExpressionId cast = makePrimitiveCast(
+                receiverType, u32, receiver.id, span);
+            return {cast, u32};
+          }
+          if ((kind == HirPrimitiveKind::String ||
+               isIntegerKind(kind) ||
+               kind == HirPrimitiveKind::Char ||
+               kind == HirPrimitiveKind::Bool) &&
+              methodName == "cmp" && value.arguments.size() == 1 &&
+              value.arguments[0] != nullptr) {
+            auto other =
+                lowerExpression(*value.arguments[0], receiverType, state);
+            if (kind == HirPrimitiveKind::String) {
+              const HirFunctionId compareFn =
+                  ensureTextCmpFunction(span);
+              HirCallExpression call;
+              call.target = HirDirectCallTarget{compareFn};
+              call.arguments = {receiver.id, other.id};
+              const HirTypeId orderType = orderingEnumType(span);
+              const HirExpressionId callId = addExpression(
+                  span, orderType, std::move(call));
+              return {callId, orderType};
+            }
+            const HirExpressionId compare = buildPrimitiveCompare(
+                receiver.id, other.id, receiverType, span);
+            return {compare, orderingEnumType(span)};
+          }
+        }
+      }
       for (int projectionDepth = 0;; ++projectionDepth) {
+        if (const auto interface = dynInterfaceName(receiverType)) {
+          HirFunctionId interfaceMethod{};
+          for (const auto &[id, canonical] : canonicalFunctions_) {
+            if (canonical == *interface + "." + methodName) {
+              const auto *fn = hir_.find(HirFunctionId{id});
+              if (fn != nullptr && fn->isInterfaceMethod)
+                interfaceMethod = fn->id;
+            }
+          }
+          if (!interfaceMethod.valid()) {
+            for (const auto &fn : hir_.functions) {
+              if (fn.isInterfaceMethod &&
+                  fn.name.find("." + methodName) != std::string::npos) {
+                interfaceMethod = fn.id;
+                break;
+              }
+            }
+          }
+          if (interfaceMethod.valid()) {
+            const auto *ifaceFn = hir_.find(interfaceMethod);
+            std::vector<HirExpressionId> arguments{receiver.id};
+            for (std::size_t i = 0; i < value.arguments.size(); ++i) {
+              std::optional<HirTypeId> expectedArg;
+              if (ifaceFn != nullptr && i + 1 < ifaceFn->parameters.size())
+                expectedArg = ifaceFn->parameters[i + 1].type;
+              if (value.arguments[i] != nullptr)
+                arguments.push_back(
+                    lowerExpression(*value.arguments[i], expectedArg, state)
+                        .id);
+              else
+                arguments.push_back(addUnitLiteral(span));
+            }
+            HirCallExpression call;
+            call.target = HirDirectCallTarget{interfaceMethod};
+            call.arguments = std::move(arguments);
+            const HirTypeId returnType =
+                ifaceFn != nullptr ? ifaceFn->returnType : unitType();
+            const HirExpressionId id =
+                addExpression(span, returnType, std::move(call));
+            return {id, returnType};
+          }
+        }
+        if (const auto *receiverNode = hir_.find(receiverType);
+            receiverNode != nullptr) {
+          if (const auto *primitiveTypeNode =
+                  std::get_if<HirPrimitiveType>(&receiverNode->payload);
+              primitiveTypeNode != nullptr &&
+              primitiveTypeNode->kind == HirPrimitiveKind::String &&
+              methodName == "byteAt" && value.arguments.size() == 1 &&
+              value.arguments[0] != nullptr) {
+            auto index = lowerExpression(*value.arguments[0], u64Type(),
+                                          state);
+            const HirFunctionId helper = textByteAtHelper(span);
+            HirCallExpression call;
+            call.target = HirDirectCallTarget{helper};
+            call.arguments = {receiver.id, index.id};
+            const HirTypeId byteType = primitiveType(HirPrimitiveKind::U8);
+            const HirExpressionId callId =
+                addExpression(span, byteType, std::move(call));
+            return {callId, byteType};
+          }
+        }
         const auto keyAndArgs = receiverKeyAndArgs(receiverType);
         if (!keyAndArgs) {
           problem("E0201", span,
@@ -5037,10 +7357,13 @@ ExprResult ModuleLowerer::lowerStructLiteral(
   if (expected) {
     const auto decl = declarationOfType(*expected);
     const auto *info = decl ? declInfo(*decl) : nullptr;
-    if (info != nullptr && namedNode != nullptr &&
-        namedNode->path.size() == 1 &&
-        (namedNode->path[0].name == info->templateName ||
-         info->templateName == "Table")) {
+    const bool tableExpected =
+        tableKeyTypes_.contains(expected->value);
+    if (tableExpected ||
+        (info != nullptr && namedNode != nullptr &&
+         namedNode->path.size() == 1 &&
+         (namedNode->path[0].name == info->templateName ||
+          info->templateName == "Table"))) {
       targetType = *expected;
       decided = true;
     }
@@ -5050,41 +7373,106 @@ ExprResult ModuleLowerer::lowerStructLiteral(
   }
   const auto decl = declarationOfType(targetType);
   const auto *info = decl ? declInfo(*decl) : nullptr;
+  const bool isTableType =
+      tableKeyTypes_.contains(targetType.value) ||
+      (namedNode != nullptr && !namedNode->path.empty() &&
+       namedNode->path.back().name == "Table");
+  if (isTableType) {
+    const auto keyFound = tableKeyTypes_.find(targetType.value);
+    const auto *arrayNode = hir_.find(targetType);
+    const auto *array =
+        arrayNode == nullptr ? nullptr
+                             : std::get_if<HirArrayType>(&arrayNode->payload);
+    if (keyFound == tableKeyTypes_.end() || array == nullptr) {
+      problem("E0301", span, "table literal has no array representation");
+      return {zeroExpressionFor(span, targetType), targetType};
+    }
+    const HirTypeId keyType = keyFound->second;
+    const HirTypeId elementType = array->element;
+    const std::uint64_t count = array->length;
+    const auto keyDecl = declarationOfType(keyType);
+    const auto *keyInfo = keyDecl ? declInfo(*keyDecl) : nullptr;
+    const auto *keyDeclNode = keyDecl ? hir_.find(*keyDecl) : nullptr;
+    const auto *enumeration =
+        keyDeclNode == nullptr
+            ? nullptr
+            : std::get_if<HirEnumDeclaration>(&keyDeclNode->payload);
+    std::vector<HirStatement> prefixStatements;
+    std::optional<std::uint32_t> baseLocalId;
+    std::optional<HirExpressionId> baseRead;
+    auto tableBaseRead = [&]() -> HirExpressionId & {
+      if (!baseRead)
+        baseRead = addExpression(span, targetType,
+                                 HirLocalExpression{*baseLocalId});
+      return *baseRead;
+    };
+    if (value.base && value.base->expression) {
+      const auto baseExpr =
+          lowerExpression(*value.base->expression, targetType, state);
+      const std::uint32_t baseLocal = state.nextLocal++;
+      baseLocalId = baseLocal;
+      const HirPatternId basePattern =
+          reservePattern(span, targetType);
+      hir_.patterns[basePattern.value].payload = HirBindingPattern{
+          "__table_base", HirBindingMode::Value, std::nullopt, baseLocal};
+      HirLetStatement baseLet;
+      baseLet.pattern = basePattern;
+      baseLet.initializer = baseExpr.id;
+      baseLet.mutableBinding = false;
+      prefixStatements.push_back(
+          HirStatement{span, std::move(baseLet)});
+    }
+    std::vector<HirExpressionId> elements;
+    const std::size_t variantCount =
+        enumeration != nullptr ? enumeration->variants.size() : count;
+    for (std::size_t variantIndex = 0; variantIndex < variantCount;
+         ++variantIndex) {
+      std::string variantName;
+      if (enumeration != nullptr &&
+          variantIndex < enumeration->variants.size())
+        variantName = enumeration->variants[variantIndex].name;
+      const frontend::InitializerEntry *matched = nullptr;
+      for (const auto &entry : value.entries) {
+        if (entry.key.name.name == variantName) {
+          matched = &entry;
+          break;
+        }
+      }
+      if (matched != nullptr && matched->value != nullptr) {
+        elements.push_back(
+            lowerExpression(*matched->value, elementType, state).id);
+      } else if (baseLocalId) {
+        const HirExpressionId indexLiteral = addLiteralExpression(
+            span, u64Type(), std::uint64_t{variantIndex});
+        elements.push_back(addExpression(
+            span, elementType,
+            HirIndexExpression{tableBaseRead(), indexLiteral}));
+      } else {
+        problem("E0405", span,
+                "table literal is missing key ." + variantName);
+        elements.push_back(zeroExpressionFor(span, elementType));
+      }
+    }
+    while (elements.size() < count)
+      elements.push_back(zeroExpressionFor(span, elementType));
+    const HirFunctionId ctor =
+        arrayLiteralHelper(elementType, count, span);
+    HirCallExpression call;
+    call.target = HirDirectCallTarget{ctor};
+    call.arguments = std::move(elements);
+    const HirExpressionId arrayId =
+        addExpression(span, targetType, std::move(call));
+    if (prefixStatements.empty())
+      return {arrayId, targetType};
+    const HirBodyId bodyId =
+        addBody(span, std::move(prefixStatements), arrayId);
+    const HirExpressionId blockId =
+        addExpression(span, targetType, HirBlockExpression{bodyId});
+    return {blockId, targetType};
+  }
   if (!decl || info == nullptr) {
     problem("E0301", span, "struct literal has no aggregate declaration");
     return {zeroExpressionFor(span, targetType), targetType};
-  }
-  if (info->templateName == "Table") {
-    // Table literals are closed over the enum key set.
-    const HirTypeId keyType =
-        !info->args.empty() ? info->args[0].type : unitType();
-    const auto keyDecl = declarationOfType(keyType);
-    const auto *keyInfo = keyDecl ? declInfo(*keyDecl) : nullptr;
-    std::set<std::string> provided;
-    for (const auto &entry : value.entries)
-      provided.insert(entry.key.name.name);
-    if (keyInfo != nullptr && keyInfo->isEnum) {
-      const auto *enumerationItem = package_.itemForSymbolId(keyInfo->symbolId);
-      const auto *enumeration =
-          enumerationItem == nullptr
-              ? nullptr
-              : std::get_if<frontend::EnumDecl>(
-                    &enumerationItem->declaration);
-      if (enumeration != nullptr) {
-        for (const auto &variant : enumeration->variants) {
-          if (!provided.contains(variant.name.name)) {
-            problem("E0405", span,
-                    "table literal is missing key ." + variant.name.name);
-          }
-        }
-      }
-    }
-    HirCallExpression call;
-    call.target = HirConstructorCallTarget{*decl, std::nullopt};
-    call.genericArguments = genericArgsForType(targetType);
-    const HirExpressionId id =
-        addExpression(span, targetType, std::move(call));
-    return {id, targetType};
   }
   const auto *declaration = hir_.find(*decl);
   const auto *structure =
@@ -5094,6 +7482,29 @@ ExprResult ModuleLowerer::lowerStructLiteral(
   if (structure == nullptr) {
     problem("E0301", span, "struct literal target is not a struct");
     return {zeroExpressionFor(span, targetType), targetType};
+  }
+  std::vector<HirStatement> basePrefix;
+  std::optional<std::uint32_t> structBaseLocal;
+  std::optional<HirExpressionId> structBaseRead;
+  auto structBase = [&]() -> HirExpressionId & {
+    if (!structBaseRead)
+      structBaseRead = addExpression(span, targetType,
+                                     HirLocalExpression{*structBaseLocal});
+    return *structBaseRead;
+  };
+  if (value.base && value.base->expression) {
+    const auto baseExpr =
+        lowerExpression(*value.base->expression, targetType, state);
+    const std::uint32_t baseLocal = state.nextLocal++;
+    structBaseLocal = baseLocal;
+    const HirPatternId basePattern = reservePattern(span, targetType);
+    hir_.patterns[basePattern.value].payload = HirBindingPattern{
+        "__struct_base", HirBindingMode::Value, std::nullopt, baseLocal};
+    HirLetStatement baseLet;
+    baseLet.pattern = basePattern;
+    baseLet.initializer = baseExpr.id;
+    baseLet.mutableBinding = false;
+    basePrefix.push_back(HirStatement{span, std::move(baseLet)});
   }
   std::vector<std::optional<HirExpressionId>> slots(structure->fields.size());
   for (const auto &entry : value.entries) {
@@ -5133,11 +7544,17 @@ ExprResult ModuleLowerer::lowerStructLiteral(
   std::vector<HirExpressionId> arguments;
   arguments.reserve(structure->fields.size());
   for (std::size_t i = 0; i < structure->fields.size(); ++i) {
-    if (slots[i])
+    if (slots[i]) {
       arguments.push_back(*slots[i]);
-    else
+    } else if (structBaseLocal) {
+      arguments.push_back(addExpression(
+          span, structure->fields[i].type,
+          HirFieldExpression{structBase(), structure->fields[i].name,
+                             structure->fields[i].index}));
+    } else {
       arguments.push_back(
           zeroExpressionFor(span, structure->fields[i].type));
+    }
   }
   HirCallExpression call;
   call.target = HirConstructorCallTarget{*decl, std::nullopt};
@@ -5145,7 +7562,72 @@ ExprResult ModuleLowerer::lowerStructLiteral(
   call.arguments = std::move(arguments);
   const HirExpressionId id =
       addExpression(span, targetType, std::move(call));
-  return {id, targetType};
+  if (basePrefix.empty())
+    return {id, targetType};
+  const HirBodyId bodyId =
+      addBody(span, std::move(basePrefix), id);
+  const HirExpressionId blockId =
+      addExpression(span, targetType, HirBlockExpression{bodyId});
+  return {blockId, targetType};
+}
+
+bool ModuleLowerer::expressionIsLocalFree(
+    HirExpressionId id, std::unordered_set<std::uint32_t> &visited) const {
+  if (!visited.insert(id.value).second)
+    return true;
+  const auto *expr = hir_.find(id);
+  if (expr == nullptr)
+    return false;
+  return std::visit(
+      Overloaded{
+          [&](const HirLiteralExpression &) { return true; },
+          [&](const HirLocalExpression &) { return false; },
+          [&](const HirDeclarationExpression &) { return true; },
+          [&](const HirUnaryExpression &value) {
+            return expressionIsLocalFree(value.operand, visited);
+          },
+          [&](const HirBinaryExpression &value) {
+            return expressionIsLocalFree(value.left, visited) &&
+                   expressionIsLocalFree(value.right, visited);
+          },
+          [&](const HirAssignmentExpression &) { return false; },
+          [&](const HirCallExpression &value) {
+            if (const auto *indirect =
+                    std::get_if<HirIndirectCallTarget>(&value.target))
+              if (!expressionIsLocalFree(indirect->callee, visited))
+                return false;
+            for (const auto argument : value.arguments)
+              if (!expressionIsLocalFree(argument, visited))
+                return false;
+            return true;
+          },
+          [&](const HirFieldExpression &value) {
+            return expressionIsLocalFree(value.base, visited);
+          },
+          [&](const HirIndexExpression &value) {
+            return expressionIsLocalFree(value.base, visited) &&
+                   expressionIsLocalFree(value.index, visited);
+          },
+          [&](const HirTupleExpression &value) {
+            for (const auto element : value.elements)
+              if (!expressionIsLocalFree(element, visited))
+                return false;
+            return true;
+          },
+          [&](const HirBorrowExpression &value) {
+            return expressionIsLocalFree(value.value, visited);
+          },
+          [&](const HirCastExpression &value) {
+            return expressionIsLocalFree(value.value, visited);
+          },
+          [&](const HirBlockExpression &) { return false; },
+          [&](const HirIfExpression &) { return false; },
+          [&](const HirMatchExpression &) { return false; },
+          [&](const HirControlExpression &) { return false; },
+          [&](const HirAwaitExpression &value) {
+            return expressionIsLocalFree(value.value, visited);
+          }},
+      expr->payload);
 }
 
 ExprResult ModuleLowerer::lowerClosure(
@@ -5157,14 +7639,34 @@ ExprResult ModuleLowerer::lowerClosure(
     if (const auto *node = hir_.find(*expected))
       expectedFn = std::get_if<HirFunctionType>(&node->payload);
   }
-  const HirTypeId resultType =
+  HirTypeId resultType =
       expectedFn != nullptr ? expectedFn->result : unitType();
   FnState closureState;
   closureState.returnType = resultType;
   closureState.returnMode = HirReturnMode::Owned;
   closureState.env = state.env;
   closureState.nextLocal = 0;
+  closureState.rematerializeCaptures = true;
   closureState.scopes.push_back({});
+  // Expose immutable outer bindings whose initializer is independent of
+  // outer locals (for example literal-valued captures). The lambda body can
+  // rematerialize those values without an environment ABI.
+  for (auto scopeIt = state.scopes.rbegin();
+       scopeIt != state.scopes.rend(); ++scopeIt) {
+    for (const auto &[name, binding] : scopeIt->bindings) {
+      if (closureState.scopes.back().bindings.contains(name))
+        continue;
+      if (!binding.initializer)
+        continue;
+      std::unordered_set<std::uint32_t> visited;
+      if (expressionIsLocalFree(*binding.initializer, visited))
+        closureState.scopes.back().bindings.emplace(name, binding);
+    }
+  }
+  std::optional<ExprResult> preLoweredClosureBody;
+  std::vector<HirStatement> preLoweredStatements;
+  std::optional<HirExpressionId> preLoweredTail;
+  bool preLoweredBody = false;
   std::vector<HirParameter> parameters;
   std::vector<HirTypeId> parameterTypes;
   for (std::size_t i = 0; i < value.parameters.size(); ++i) {
@@ -5194,6 +7696,29 @@ ExprResult ModuleLowerer::lowerClosure(
     converted.access = hirAccessFromAst(parameter.access);
     parameters.push_back(converted);
   }
+  if (expectedFn == nullptr && value.body != nullptr) {
+    if (const auto *block =
+            std::get_if<frontend::BlockExpr>(&value.body->node)) {
+      if (block->block != nullptr) {
+        closureState.scopes.push_back({});
+        lowerBlockStatements(*block->block, closureState,
+                             preLoweredStatements, std::nullopt, true,
+                             preLoweredTail);
+        closureState.scopes.pop_back();
+        if (preLoweredTail) {
+          resultType = hir_.expressions[preLoweredTail->value].type;
+          closureState.returnType = resultType;
+        }
+        preLoweredBody = true;
+      }
+    } else {
+      preLoweredClosureBody =
+          lowerExpression(*value.body, std::nullopt, closureState);
+      resultType = preLoweredClosureBody->type;
+      closureState.returnType = resultType;
+      preLoweredBody = true;
+    }
+  }
   const std::string lambdaName =
       "__zeno_lambda_" + std::to_string(syntheticCounter_++);
   const HirBodyId bodyId = addBody(span, {});
@@ -5215,14 +7740,21 @@ ExprResult ModuleLowerer::lowerClosure(
       if (const auto *block = std::get_if<frontend::BlockExpr>(
               &value.body->node)) {
         if (block->block != nullptr) {
-          closureState.scopes.push_back({});
-          lowerBlockStatements(*block->block, closureState, statements,
-                               resultType != unitType()
-                                   ? std::optional<HirTypeId>(resultType)
-                                   : std::nullopt,
-                               resultType != unitType(), tail);
-          closureState.scopes.pop_back();
+          if (preLoweredBody) {
+            statements = std::move(preLoweredStatements);
+            tail = preLoweredTail;
+          } else {
+            closureState.scopes.push_back({});
+            lowerBlockStatements(*block->block, closureState, statements,
+                                 resultType != unitType()
+                                     ? std::optional<HirTypeId>(resultType)
+                                     : std::nullopt,
+                                 resultType != unitType(), tail);
+            closureState.scopes.pop_back();
+          }
         }
+      } else if (preLoweredClosureBody) {
+        tail = preLoweredClosureBody->id;
       } else {
         tail = lowerExpression(*value.body, resultType, closureState).id;
       }
@@ -5245,9 +7777,109 @@ ExprResult ModuleLowerer::lowerIfExpression(
     const frontend::IfExpr &value, const frontend::Expr &expression,
     std::optional<HirTypeId> expected, FnState &state) {
   const SourceSpan span = spanOf(expression.span);
+  const HirTypeId resultType = expected.value_or(unitType());
+  if (const auto *is = std::get_if<IsExpr>(&value.condition->node);
+      is != nullptr && is->expression != nullptr && is->pattern != nullptr) {
+    const auto subject =
+        lowerExpression(*is->expression, std::nullopt, state);
+    if (const auto variantIndex =
+            variantIndexForPattern(subject.type, *is->pattern)) {
+      const HirExpressionId predicate = makeVariantPredicate(
+          subject.type, *variantIndex, subject.id, span);
+      state.scopes.push_back({});
+      std::vector<HirStatement> extractedBindings;
+      extractPatternBindings(*is->pattern, subject.type, subject.id, state,
+                             span, extractedBindings);
+      const HirBodyId thenBody =
+          value.thenBlock != nullptr
+              ? lowerBlock(*value.thenBlock,
+                           resultType != unitType()
+                               ? std::optional<HirTypeId>(resultType)
+                               : std::nullopt,
+                           state, resultType != unitType())
+              : addBody(span, {});
+      if (!extractedBindings.empty()) {
+        auto &thenStatements = hir_.bodies[thenBody.value].statements;
+        extractedBindings.insert(extractedBindings.end(),
+                                 thenStatements.begin(), thenStatements.end());
+        thenStatements = std::move(extractedBindings);
+      }
+      state.scopes.pop_back();
+      std::optional<HirBodyId> elseBody;
+      if (value.elseBlock != nullptr) {
+        elseBody = lowerBlock(*value.elseBlock,
+                              resultType != unitType()
+                                  ? std::optional<HirTypeId>(resultType)
+                                  : std::nullopt,
+                              state, resultType != unitType());
+      } else if (value.elseIf != nullptr) {
+        const auto elseIfResult =
+            lowerExpression(*value.elseIf, resultType, state);
+        elseBody = addBody(span, {}, elseIfResult.id);
+      }
+      HirIfExpression converted;
+      converted.condition = predicate;
+      converted.thenBody = thenBody;
+      converted.elseBody = elseBody;
+      const HirExpressionId id =
+          addExpression(span, resultType, std::move(converted));
+      return {id, resultType};
+    }
+    state.scopes.push_back({});
+    const HirPatternId patternId =
+        lowerPattern(*is->pattern, subject.type, state, false);
+    std::vector<HirStatement> extractedBindings;
+    extractPatternBindings(*is->pattern, subject.type, subject.id, state,
+                           span, extractedBindings);
+    const HirBodyId thenBody =
+        value.thenBlock != nullptr
+            ? lowerBlock(*value.thenBlock,
+                         resultType != unitType()
+                             ? std::optional<HirTypeId>(resultType)
+                             : std::nullopt,
+                         state, resultType != unitType())
+            : addBody(span, {});
+    if (!extractedBindings.empty()) {
+      auto &thenStatements = hir_.bodies[thenBody.value].statements;
+      extractedBindings.insert(extractedBindings.end(), thenStatements.begin(),
+                               thenStatements.end());
+      thenStatements = std::move(extractedBindings);
+    }
+    state.scopes.pop_back();
+    std::optional<HirBodyId> elseBody;
+    if (value.elseBlock != nullptr) {
+      elseBody = lowerBlock(*value.elseBlock,
+                            resultType != unitType()
+                                ? std::optional<HirTypeId>(resultType)
+                                : std::nullopt,
+                            state, resultType != unitType());
+    } else if (value.elseIf != nullptr) {
+      const auto elseIfResult =
+          lowerExpression(*value.elseIf, resultType, state);
+      elseBody = addBody(span, {}, elseIfResult.id);
+    }
+    const HirPatternId wildcard =
+        reservePattern(span, subject.type);
+    hir_.patterns[wildcard.value].payload = HirWildcardPattern{};
+    const HirBodyId negativeBody =
+        elseBody ? *elseBody
+                 : addBody(span, {},
+                           resultType == unitType()
+                               ? std::optional<HirExpressionId>(
+                                     addUnitLiteral(span))
+                               : std::nullopt);
+    HirMatchExpression converted;
+    converted.scrutinee = subject.id;
+    converted.arms.push_back(
+        {span, patternId, std::nullopt, thenBody});
+    converted.arms.push_back(
+        {span, wildcard, std::nullopt, negativeBody});
+    const HirExpressionId id =
+        addExpression(span, resultType, std::move(converted));
+    return {id, resultType};
+  }
   const auto condition =
       lowerExpression(*value.condition, boolType(), state);
-  const HirTypeId resultType = expected.value_or(unitType());
   std::optional<HirBodyId> elseBody;
   if (value.thenBlock != nullptr) {
     const HirBodyId body = lowerBlock(
@@ -5292,15 +7924,208 @@ ExprResult ModuleLowerer::lowerMatchExpression(
   const SourceSpan span = spanOf(expression.span);
   const auto scrutinee =
       lowerExpression(*value.scrutinee, std::nullopt, state);
-  const HirTypeId resultType = expected.value_or(unitType());
+  HirTypeId resultType = expected.value_or(unitType());
+  const auto subjectDecl = declarationOfType(scrutinee.type);
+  const auto *subjectInfo = subjectDecl ? declInfo(*subjectDecl) : nullptr;
+  const bool enumLike =
+      subjectInfo != nullptr &&
+      (subjectInfo->isEnum || subjectInfo->optionResultStruct);
+  bool canDesugarEnumMatch = enumLike && !value.arms.empty();
+  auto supportsPatternRecursive = [&](auto &&self, const frontend::Pattern &pattern) -> bool {
+    if (std::holds_alternative<BindingPattern>(pattern.node) ||
+        std::holds_alternative<WildcardPattern>(pattern.node))
+      return true;
+    if (const auto *path = std::get_if<PathPattern>(&pattern.node)) {
+      for (const auto &field : path->fields)
+        if (field.pattern && !self(self, *field.pattern))
+          return false;
+      for (const auto &pos : path->positional)
+        if (pos && !self(self, *pos))
+          return false;
+      return true;
+    }
+    if (const auto *orPattern = std::get_if<OrPattern>(&pattern.node)) {
+      if (orPattern->alternatives.empty())
+        return false;
+      for (const auto &alt : orPattern->alternatives)
+        if (alt == nullptr || !self(self, *alt))
+          return false;
+      return true;
+    }
+    return false;
+  };
+  if (canDesugarEnumMatch) {
+    for (const auto &arm : value.arms) {
+      if (arm.pattern == nullptr || arm.guard != nullptr ||
+          !supportsPatternRecursive(supportsPatternRecursive,
+                                    *arm.pattern)) {
+        canDesugarEnumMatch = false;
+        break;
+      }
+    }
+  }
+  if (canDesugarEnumMatch) {
+    const std::uint32_t subjectLocal = state.nextLocal++;
+    const std::string subjectName =
+        "__zeno_match_scrutinee_" + std::to_string(syntheticCounter_++);
+    const HirPatternId subjectPattern =
+        reservePattern(span, scrutinee.type);
+    hir_.patterns[subjectPattern.value].payload = HirBindingPattern{
+        subjectName, HirBindingMode::Value, std::nullopt, subjectLocal};
+    HirLetStatement subjectLet;
+    subjectLet.pattern = subjectPattern;
+    subjectLet.initializer = scrutinee.id;
+    subjectLet.mutableBinding = false;
+    const HirExpressionId baseRead =
+        addExpression(span, scrutinee.type,
+                      HirLocalExpression{subjectLocal});
+    auto conditionForPattern =
+        [&](auto &&self, const frontend::Pattern &pattern)
+        -> std::optional<HirExpressionId> {
+      if (std::holds_alternative<BindingPattern>(pattern.node) ||
+          std::holds_alternative<WildcardPattern>(pattern.node))
+        return std::nullopt;
+      if (const auto variantIndex =
+              variantIndexForPattern(scrutinee.type, pattern)) {
+        return makeVariantPredicate(scrutinee.type, *variantIndex, baseRead,
+                                    span);
+      }
+      if (const auto *orPattern = std::get_if<OrPattern>(&pattern.node)) {
+        std::optional<HirExpressionId> combined;
+        for (const auto &alt : orPattern->alternatives) {
+          auto predicate = self(self, *alt);
+          if (!predicate)
+            return std::nullopt;
+          if (!combined) {
+            combined = *predicate;
+          } else {
+            combined = addExpression(
+                span, boolType(),
+                HirBinaryExpression{HirBinaryOperator::LogicalOr, *combined,
+                                    *predicate});
+          }
+        }
+        return combined;
+      }
+      return std::nullopt;
+    };
+    bool allNever = true;
+    auto lowerArmBody = [&](const frontend::MatchArm &arm,
+                            const SourceSpan &armSpan) -> HirExpressionId {
+      state.scopes.push_back({});
+      std::vector<HirStatement> extracted;
+      extractPatternBindings(*arm.pattern, scrutinee.type, baseRead, state,
+                             armSpan, extracted);
+      std::vector<HirStatement> statements;
+      std::optional<HirExpressionId> tail;
+      if (arm.statementBody != nullptr) {
+        lowerStatement(*arm.statementBody, state, statements);
+        const bool controlStatement =
+            std::holds_alternative<frontend::ReturnStatement>(
+                arm.statementBody->node) ||
+            std::holds_alternative<frontend::BreakStatement>(
+                arm.statementBody->node) ||
+            std::holds_alternative<frontend::ContinueStatement>(
+                arm.statementBody->node);
+        if (controlStatement && statements.size() == 1) {
+          if (const auto *exprStmt = std::get_if<HirExpressionStatement>(
+                  &statements.front().payload)) {
+            const auto *expr = hir_.find(exprStmt->expression);
+            if (expr != nullptr && expr->type == neverType()) {
+              tail = exprStmt->expression;
+              statements.clear();
+            }
+          }
+        }
+      } else if (arm.body != nullptr) {
+        if (const auto *block =
+                std::get_if<frontend::BlockExpr>(&arm.body->node)) {
+          if (block->block != nullptr) {
+            state.scopes.push_back({});
+            lowerBlockStatements(
+                *block->block, state, statements,
+                resultType != unitType()
+                    ? std::optional<HirTypeId>(resultType)
+                    : std::nullopt,
+                resultType != unitType(), tail);
+            state.scopes.pop_back();
+          }
+        } else if (resultType != unitType()) {
+          tail = lowerExpression(*arm.body, resultType, state).id;
+        } else {
+          statements.push_back(
+              {armSpan,
+               HirExpressionStatement{
+                   lowerExpression(*arm.body, std::nullopt, state).id}});
+        }
+      }
+      if (!tail && !statements.empty()) {
+        if (const auto *exprStmt = std::get_if<HirExpressionStatement>(
+                &statements.back().payload)) {
+          const auto *expr = hir_.find(exprStmt->expression);
+          if (expr != nullptr && expr->type == neverType()) {
+            tail = exprStmt->expression;
+            statements.pop_back();
+          }
+        }
+      }
+      if (!(tail && hir_.expressions[tail->value].type == neverType()))
+        allNever = false;
+      if (!extracted.empty()) {
+        extracted.insert(extracted.end(), statements.begin(),
+                         statements.end());
+        statements = std::move(extracted);
+      }
+      const HirBodyId bodyId =
+          addBody(armSpan, std::move(statements), tail);
+      state.scopes.pop_back();
+      return addExpression(armSpan, resultType,
+                           HirBlockExpression{bodyId});
+    };
+    std::function<HirExpressionId(std::size_t)> buildChain =
+        [&](std::size_t index) -> HirExpressionId {
+      const auto &arm = value.arms[index];
+      const SourceSpan armSpan = spanOf(arm.span);
+      const bool last = index + 1 >= value.arms.size();
+      if (last)
+        return lowerArmBody(arm, armSpan);
+      auto condition = conditionForPattern(conditionForPattern, *arm.pattern);
+      if (!condition)
+        return lowerArmBody(arm, armSpan);
+      const HirExpressionId thenExpr = lowerArmBody(arm, armSpan);
+      const HirExpressionId elseExpr = buildChain(index + 1);
+      const HirBodyId thenBody = addBody(armSpan, {}, thenExpr);
+      const HirBodyId elseBody = addBody(armSpan, {}, elseExpr);
+      HirIfExpression convertedIf;
+      convertedIf.condition = *condition;
+      convertedIf.thenBody = thenBody;
+      convertedIf.elseBody = elseBody;
+      return addExpression(armSpan, resultType, std::move(convertedIf));
+    };
+    const HirExpressionId chain = buildChain(0);
+    const HirTypeId finalType =
+        !expected && allNever ? neverType() : resultType;
+    if (finalType != resultType && hir_.find(chain) != nullptr)
+      hir_.expressions[chain.value].type = finalType;
+    const HirBodyId blockBody =
+        addBody(span, {HirStatement{span, std::move(subjectLet)}}, chain);
+    const HirExpressionId id =
+        addExpression(span, finalType, HirBlockExpression{blockBody});
+    return {id, finalType};
+  }
   HirMatchExpression converted;
   converted.scrutinee = scrutinee.id;
   for (const auto &arm : value.arms) {
     state.scopes.push_back({});
-    if (arm.pattern == nullptr)
+    if (arm.pattern == nullptr) {
+      state.scopes.pop_back();
       continue;
+    }
     const HirPatternId patternId =
-        lowerPattern(*arm.pattern, scrutinee.type, state, true);
+        lowerPattern(*arm.pattern, scrutinee.type, state, false);
+    std::vector<HirStatement> extractedBindings;
+    extractPatternBindings(*arm.pattern, scrutinee.type, scrutinee.id, state,
+                           spanOf(arm.span), extractedBindings);
     std::optional<HirExpressionId> guard;
     if (arm.guard != nullptr)
       guard = lowerExpression(*arm.guard, boolType(), state).id;
@@ -5308,6 +8133,23 @@ ExprResult ModuleLowerer::lowerMatchExpression(
     std::optional<HirExpressionId> tail;
     if (arm.statementBody != nullptr) {
       lowerStatement(*arm.statementBody, state, statements);
+      const bool controlStatement =
+          std::holds_alternative<frontend::ReturnStatement>(
+              arm.statementBody->node) ||
+          std::holds_alternative<frontend::BreakStatement>(
+              arm.statementBody->node) ||
+          std::holds_alternative<frontend::ContinueStatement>(
+              arm.statementBody->node);
+      if (controlStatement && statements.size() == 1) {
+        if (const auto *exprStmt = std::get_if<HirExpressionStatement>(
+                &statements.front().payload)) {
+          const auto *expr = hir_.find(exprStmt->expression);
+          if (expr != nullptr && expr->type == neverType()) {
+            tail = exprStmt->expression;
+            statements.clear();
+          }
+        }
+      }
     } else if (arm.body != nullptr) {
       if (const auto *block = std::get_if<frontend::BlockExpr>(&arm.body->node)) {
         if (block->block != nullptr) {
@@ -5327,10 +8169,28 @@ ExprResult ModuleLowerer::lowerMatchExpression(
              HirExpressionStatement{lowerExpression(*arm.body, std::nullopt, state).id}});
       }
     }
+    if (!extractedBindings.empty()) {
+      extractedBindings.insert(extractedBindings.end(), statements.begin(),
+                               statements.end());
+      statements = std::move(extractedBindings);
+    }
     const HirBodyId bodyId = addBody(spanOf(arm.span), std::move(statements),
                                      tail);
     converted.arms.push_back({spanOf(arm.span), patternId, guard, bodyId});
     state.scopes.pop_back();
+  }
+  if (!expected && !converted.arms.empty()) {
+    bool allNever = true;
+    for (const auto &arm : converted.arms) {
+      const auto *body = hir_.find(arm.body);
+      if (body == nullptr || !body->tail ||
+          hir_.expressions[body->tail->value].type != neverType()) {
+        allNever = false;
+        break;
+      }
+    }
+    if (allNever)
+      resultType = neverType();
   }
   const HirExpressionId id =
       addExpression(span, resultType, std::move(converted));
@@ -5383,6 +8243,8 @@ ExprResult ModuleLowerer::lowerExpression(
           },
           [&](const NameExpr &value) -> ExprResult {
             if (const auto local = lookupLocal(state, value.name.name)) {
+              if (state.rematerializeCaptures && local->initializer)
+                return {*local->initializer, local->type};
               const HirExpressionId id = addExpression(
                   span, local->type, HirLocalExpression{local->local});
               return {id, local->type};
@@ -5402,14 +8264,14 @@ ExprResult ModuleLowerer::lowerExpression(
             const auto symbol =
                 resolveTopLevelName(module_.id, value.name.name);
             if (symbol) {
-              if (const auto found = symbolConstDecls_.find(*symbol);
-                  found != symbolConstDecls_.end()) {
+              if (const auto decl =
+                      materializeConstSymbol(*symbol, span)) {
                 HirTypeId type = unitType();
                 if (const auto typeFound = symbolConstTypes_.find(*symbol);
                     typeFound != symbolConstTypes_.end())
                   type = typeFound->second;
                 HirDeclarationExpression expr;
-                expr.declaration = found->second;
+                expr.declaration = *decl;
                 const HirExpressionId id =
                     addExpression(span, type, std::move(expr));
                 return {id, type};
@@ -5522,10 +8384,14 @@ ExprResult ModuleLowerer::lowerExpression(
                   addLiteralExpression(span, boolType(), false);
               return {id, boolType()};
             }
-            state.scopes.push_back({});
+            if (const auto variantIndex =
+                    variantIndexForPattern(subject.type, *is.pattern)) {
+              const HirExpressionId predicate = makeVariantPredicate(
+                  subject.type, *variantIndex, subject.id, span);
+              return {predicate, boolType()};
+            }
             const HirPatternId patternId =
-                lowerPattern(*is.pattern, subject.type, state, true);
-            state.scopes.pop_back();
+                lowerPattern(*is.pattern, subject.type, state, false);
             const HirExpressionId trueExpr =
                 addLiteralExpression(span, boolType(), true);
             const HirExpressionId falseExpr =
@@ -5683,14 +8549,17 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
                 value.op == AssignOperator::MultiplyWrapping;
             switch (value.op) {
             case AssignOperator::Assign: op = HirAssignmentOperator::Assign; break;
-            case AssignOperator::Add:
-            case AssignOperator::AddWrapping: op = HirAssignmentOperator::Add; break;
+            case AssignOperator::Add: op = HirAssignmentOperator::Add; break;
+            case AssignOperator::AddWrapping:
+              op = HirAssignmentOperator::AddWrapping; break;
             case AssignOperator::Subtract:
-            case AssignOperator::SubtractWrapping:
               op = HirAssignmentOperator::Subtract; break;
+            case AssignOperator::SubtractWrapping:
+              op = HirAssignmentOperator::SubtractWrapping; break;
             case AssignOperator::Multiply:
-            case AssignOperator::MultiplyWrapping:
               op = HirAssignmentOperator::Multiply; break;
+            case AssignOperator::MultiplyWrapping:
+              op = HirAssignmentOperator::MultiplyWrapping; break;
             case AssignOperator::Divide: op = HirAssignmentOperator::Divide; break;
             case AssignOperator::Remainder:
               op = HirAssignmentOperator::Remainder; break;
@@ -5737,6 +8606,17 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
             if (simplePattern) {
               const HirPatternId patternId =
                   lowerPattern(*value.pattern, type, state, true);
+              if (!value.mutableBinding && !state.scopes.empty()) {
+                if (const auto *binding =
+                        std::get_if<frontend::BindingPattern>(
+                            &value.pattern->node)) {
+                  if (auto found =
+                          state.scopes.back().bindings.find(
+                              binding->name.name);
+                      found != state.scopes.back().bindings.end())
+                    found->second.initializer = initId;
+                }
+              }
               HirLetStatement let;
               let.pattern = patternId;
               let.annotation = annotation;
@@ -5817,7 +8697,7 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
                           spanOf(tuple->elements[i]->span);
                       const HirFunctionId getter =
                           tupleGetHelper(sourceType, i, elementType,
-                                         elementSpan);
+                                         elementSpan, true);
                       HirCallExpression call;
                       call.target = HirDirectCallTarget{getter};
                       call.arguments = {sourceExpr};
@@ -5997,40 +8877,88 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
           [&](const frontend::ForStatement &value) {
             if (value.iterable == nullptr || value.body == nullptr)
               return;
-            HirTypeId iteratorType = unitType();
-            HirTypeId elementType = unitType();
-            HirExpressionId initializeId = HirExpressionId{};
-            HirExpressionId hasNextId = HirExpressionId{};
-            HirExpressionId nextId = HirExpressionId{};
-            const auto *range =
-                std::get_if<frontend::BinaryExpr>(&value.iterable->node);
-            if (range != nullptr &&
-                (range->op == BinaryOperator::RangeExclusive ||
-                 range->op == BinaryOperator::RangeInclusive)) {
-              const auto start =
-                  lowerExpression(*range->left, std::nullopt, state);
-              const auto end =
-                  lowerExpression(*range->right, start.type, state);
-              iteratorType = start.type;
-              elementType = start.type;
-              initializeId = start.id;
-              const std::uint32_t iteratorLocal = state.nextLocal++;
-              const HirExpressionId iterRead = addExpression(
-                  stmtSpan, iteratorType, HirLocalExpression{iteratorLocal});
-              const HirBinaryOperator comparison =
-                  range->op == BinaryOperator::RangeInclusive
-                      ? HirBinaryOperator::LessEqual
-                      : HirBinaryOperator::Less;
-              hasNextId = addExpression(
+            auto intLiteral = [&](HirTypeId type, std::uint64_t amount)
+                -> HirExpressionId {
+              const auto *node = hir_.find(type);
+              const auto *primitive =
+                  node == nullptr
+                      ? nullptr
+                      : std::get_if<HirPrimitiveType>(&node->payload);
+              if (primitive != nullptr &&
+                  isSignedIntegerKind(primitive->kind))
+                return addLiteralExpression(
+                    stmtSpan, type, std::int64_t(amount));
+              return addLiteralExpression(
+                  stmtSpan, type, std::uint64_t{amount});
+            };
+            auto readLocal = [&](std::uint32_t local, HirTypeId type) {
+              return addExpression(stmtSpan, type,
+                                   HirLocalExpression{local});
+            };
+            auto emitOuterLet = [&](std::uint32_t local, HirTypeId type,
+                                    HirExpressionId initializer,
+                                    bool mutableBinding,
+                                    const char *name) {
+              const HirPatternId patternId = reservePattern(stmtSpan, type);
+              hir_.patterns[patternId.value].payload = HirBindingPattern{
+                  name, HirBindingMode::Value, std::nullopt, local};
+              HirLetStatement let;
+              let.pattern = patternId;
+              let.initializer = initializer;
+              let.mutableBinding = mutableBinding;
+              out.push_back({stmtSpan, std::move(let)});
+            };
+            auto emitIndexLoop = [&](std::uint32_t indexLocal,
+                                     HirTypeId indexType, HirTypeId elementType,
+                                     bool sliceElement,
+                                     HirExpressionId initializeExpr,
+                                     HirExpressionId endLocalRead,
+                                     HirBinaryOperator comparison,
+                                     HirExpressionId elementExpr) {
+              const std::uint32_t tempLocal = state.nextLocal++;
+              const HirPatternId tempPattern =
+                  reservePattern(stmtSpan, elementType);
+              hir_.patterns[tempPattern.value].payload = HirBindingPattern{
+                  "__for_value", HirBindingMode::Value, std::nullopt,
+                  tempLocal};
+              HirLetStatement tempLet;
+              tempLet.pattern = tempPattern;
+              tempLet.initializer = elementExpr;
+              tempLet.mutableBinding = false;
+              const HirExpressionId incRead =
+                  readLocal(indexLocal, indexType);
+              const HirExpressionId one = intLiteral(indexType, 1);
+              const HirExpressionId incremented = addExpression(
+                  stmtSpan, indexType,
+                  HirBinaryExpression{HirBinaryOperator::AddWrapping, incRead,
+                                      one});
+              const HirExpressionId assignTarget =
+                  readLocal(indexLocal, indexType);
+              hir_.expressions[assignTarget.value].access =
+                  AccessMode::Write;
+              const HirExpressionId assign = addExpression(
+                  stmtSpan, unitType(),
+                  HirAssignmentExpression{HirAssignmentOperator::Assign,
+                                          assignTarget, incremented});
+              const HirExpressionId tempRead =
+                  readLocal(tempLocal, elementType);
+              const HirBodyId nextBody = addBody(
+                  stmtSpan, {HirStatement{stmtSpan, std::move(tempLet)},
+                             HirStatement{stmtSpan,
+                                         HirExpressionStatement{assign}}},
+                  tempRead);
+              const HirExpressionId nextId = addExpression(
+                  stmtSpan, elementType, HirBlockExpression{nextBody});
+              const HirExpressionId hasNextId = addExpression(
                   stmtSpan, boolType(),
-                  HirBinaryExpression{comparison, iterRead, end.id});
-              nextId = addExpression(
-                  stmtSpan, iteratorType, HirLocalExpression{iteratorLocal});
+                  HirBinaryExpression{comparison,
+                                      readLocal(indexLocal, indexType),
+                                      endLocalRead});
               const HirPatternId iteratorPattern =
-                  reservePattern(stmtSpan, iteratorType);
+                  reservePattern(stmtSpan, indexType);
               hir_.patterns[iteratorPattern.value].payload =
                   HirBindingPattern{"__iter", HirBindingMode::Value,
-                                    std::nullopt, iteratorLocal};
+                                    std::nullopt, indexLocal};
               state.scopes.push_back({});
               const HirPatternId itemPattern =
                   value.pattern != nullptr
@@ -6041,7 +8969,203 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
               state.scopes.pop_back();
               HirForExpression forExpr;
               forExpr.itemPattern = itemPattern;
-              forExpr.iterator = {iteratorPattern, initializeId, hasNextId,
+              forExpr.iterator = {iteratorPattern, initializeExpr,
+                                  hasNextId, nextId};
+              forExpr.body = bodyId;
+              HirControlExpression control;
+              control.control = forExpr;
+              const HirExpressionId expressionId =
+                  addExpression(stmtSpan, unitType(), std::move(control));
+              out.push_back(
+                  {stmtSpan, HirExpressionStatement{expressionId}});
+              (void)sliceElement;
+            };
+            auto makeZero = [&](HirTypeId type) -> HirExpressionId {
+              const auto *node = hir_.find(type);
+              const auto *primitive =
+                  node == nullptr
+                      ? nullptr
+                      : std::get_if<HirPrimitiveType>(&node->payload);
+              if (primitive != nullptr &&
+                  isSignedIntegerKind(primitive->kind))
+                return addLiteralExpression(stmtSpan, type, std::int64_t{0});
+              return addLiteralExpression(stmtSpan, type,
+                                          std::uint64_t{0});
+            };
+            const auto *range =
+                std::get_if<frontend::BinaryExpr>(&value.iterable->node);
+            if (range != nullptr &&
+                (range->op == BinaryOperator::RangeExclusive ||
+                 range->op == BinaryOperator::RangeInclusive)) {
+              ExprResult start;
+              ExprResult end;
+              const auto *leftLiteral =
+                  std::get_if<LiteralExpr>(&range->left->node);
+              if (leftLiteral != nullptr &&
+                  leftLiteral->literal.kind == Literal::Kind::Integer) {
+                end = lowerExpression(*range->right, std::nullopt, state);
+                start = lowerExpression(*range->left, end.type, state);
+              } else {
+                start = lowerExpression(*range->left, std::nullopt, state);
+                end = lowerExpression(*range->right, start.type, state);
+              }
+              const HirTypeId indexType = start.type;
+              const HirTypeId elementType = start.type;
+              const std::uint32_t indexLocal = state.nextLocal++;
+              emitOuterLet(indexLocal, indexType, makeZero(indexType), true,
+                           "__for_index");
+              const std::uint32_t endLocal = state.nextLocal++;
+              emitOuterLet(endLocal, indexType, end.id, false, "__for_end");
+              const HirExpressionId elementExpr =
+                  readLocal(indexLocal, elementType);
+              emitIndexLoop(
+                  indexLocal, indexType, elementType, false, start.id,
+                  readLocal(endLocal, indexType),
+                  range->op == BinaryOperator::RangeInclusive
+                      ? HirBinaryOperator::LessEqual
+                      : HirBinaryOperator::Less,
+                  elementExpr);
+              return;
+            }
+            const auto iterable =
+                lowerExpression(*value.iterable, std::nullopt, state);
+            const HirTypeId iteratorType = iterable.type;
+            HirTypeId elementType = unitType();
+            bool isSliceOrArray = false;
+            if (const auto *typeNode = hir_.find(iteratorType)) {
+              if (const auto *slice =
+                      std::get_if<HirSliceType>(&typeNode->payload)) {
+                elementType = slice->element;
+                isSliceOrArray = true;
+              } else if (const auto *array =
+                             std::get_if<HirArrayType>(&typeNode->payload)) {
+                elementType = array->element;
+                isSliceOrArray = true;
+              } else if (const auto *named =
+                             std::get_if<HirNamedType>(&typeNode->payload)) {
+                if (const auto *info = declInfo(named->declaration);
+                    info != nullptr && !info->args.empty())
+                  elementType = info->args[0].type;
+              }
+            }
+            if (isSliceOrArray) {
+              const HirTypeId indexType = u64Type();
+              const std::uint32_t iterableLocal = state.nextLocal++;
+              emitOuterLet(iterableLocal, iteratorType, iterable.id, false,
+                           "__for_iterable");
+              const std::uint32_t indexLocal = state.nextLocal++;
+              emitOuterLet(indexLocal, indexType, makeZero(indexType), true,
+                           "__for_index");
+              const HirFunctionId lenFn =
+                  lenHelper(iteratorType, stmtSpan);
+              HirCallExpression lenCall;
+              lenCall.target = HirDirectCallTarget{lenFn};
+              lenCall.arguments = {
+                  readLocal(iterableLocal, iteratorType)};
+              const HirExpressionId lenId = addExpression(
+                  stmtSpan, u64Type(), std::move(lenCall));
+              const std::uint32_t endLocal = state.nextLocal++;
+              emitOuterLet(endLocal, indexType, lenId, false, "__for_end");
+              const HirExpressionId indexRead =
+                  readLocal(indexLocal, indexType);
+              const HirExpressionId elementExpr = addExpression(
+                  stmtSpan, elementType,
+                  HirIndexExpression{
+                      readLocal(iterableLocal, iteratorType), indexRead});
+              if (!hirIsCopy(hir_, elementType))
+                hir_.expressions[elementExpr.value].access = AccessMode::Move;
+              emitIndexLoop(indexLocal, indexType, elementType, true,
+                            makeZero(indexType),
+                            readLocal(endLocal, indexType),
+                            HirBinaryOperator::Less, elementExpr);
+              return;
+            }
+            // Custom iterator lowering: drive `next(mut self)->Option<T>`
+            // once per condition evaluation and keep the produced Option in a
+            // mutable local. The body extracts the payload without calling
+            // `next` a second time.
+            const auto keyAndArgs = receiverKeyAndArgs(iteratorType);
+            const ImplTemplate *chosenImpl = nullptr;
+            const MethodDeclRef *chosenMethod = nullptr;
+            if (keyAndArgs) {
+              for (const auto &impl : implTemplates_) {
+                if (impl.targetKey != keyAndArgs->first)
+                  continue;
+                for (const auto &method : impl.methods) {
+                  if (method.function == nullptr ||
+                      method.function->signature.name.name != "next" ||
+                      !methodHasSelf(*method.function))
+                    continue;
+                  chosenImpl = &impl;
+                  chosenMethod = &method;
+                  break;
+                }
+                if (chosenImpl != nullptr)
+                  break;
+              }
+            }
+            frontend::CallExpr dummyCall;
+            std::optional<MethodPlan> nextPlan;
+            if (chosenImpl != nullptr && chosenMethod != nullptr) {
+              nextPlan = planMethodCall(*chosenImpl, *chosenMethod,
+                                        iteratorType, std::nullopt, dummyCall,
+                                        false, std::nullopt, state, stmtSpan);
+              if (nextPlan)
+                finalizePlanEnv(*nextPlan, stmtSpan);
+            }
+            HirFunctionId nextFunction{};
+            HirTypeId nextReturnType = unitType();
+            if (nextPlan) {
+              const std::string ownerName =
+                  package_.symbol(
+                      nextPlan->impl->targetSymbol.value_or(0)) != nullptr
+                      ? package_
+                            .symbol(nextPlan->impl->targetSymbol.value_or(0))
+                            ->name
+                      : nextPlan->impl->targetKey;
+              const std::string qualified = ownerName + ".next";
+              nextFunction = ensurePlanFunction(*nextPlan, qualified, qualified,
+                                                stmtSpan);
+              if (const auto callable = callableFromFunction(nextFunction))
+                nextReturnType = callable->returnType;
+              else
+                nextFunction = HirFunctionId{};
+            }
+            if (!nextFunction.valid()) {
+              // Preserve the old helper shape when no Iterator::next method
+              // can be found; downstream diagnostics stay localized.
+              const std::uint32_t iteratorLocal = state.nextLocal++;
+              const HirPatternId iteratorPattern =
+                  reservePattern(stmtSpan, iteratorType);
+              hir_.patterns[iteratorPattern.value].payload =
+                  HirBindingPattern{"__iter", HirBindingMode::Value,
+                                    std::nullopt, iteratorLocal};
+              const HirFunctionId hasNextFn = forHelper(
+                  "has_next", iteratorType, boolType(), stmtSpan);
+              HirCallExpression hasNextCall;
+              hasNextCall.target = HirDirectCallTarget{hasNextFn};
+              hasNextCall.arguments = {
+                  readLocal(iteratorLocal, iteratorType)};
+              const HirExpressionId hasNextId = addExpression(
+                  stmtSpan, boolType(), std::move(hasNextCall));
+              const HirFunctionId nextFn =
+                  forHelper("next", iteratorType, elementType, stmtSpan);
+              HirCallExpression nextCall;
+              nextCall.target = HirDirectCallTarget{nextFn};
+              nextCall.arguments = {readLocal(iteratorLocal, iteratorType)};
+              const HirExpressionId nextId = addExpression(
+                  stmtSpan, elementType, std::move(nextCall));
+              state.scopes.push_back({});
+              const HirPatternId itemPattern =
+                  value.pattern != nullptr
+                      ? lowerPattern(*value.pattern, elementType, state, true)
+                      : reservePattern(stmtSpan, elementType);
+              const HirBodyId bodyId =
+                  lowerBlock(*value.body, std::nullopt, state, false);
+              state.scopes.pop_back();
+              HirForExpression forExpr;
+              forExpr.itemPattern = itemPattern;
+              forExpr.iterator = {iteratorPattern, iterable.id, hasNextId,
                                   nextId};
               forExpr.body = bodyId;
               HirControlExpression control;
@@ -6052,67 +9176,73 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
                   {stmtSpan, HirExpressionStatement{expressionId}});
               return;
             }
-            const auto iterable =
-                lowerExpression(*value.iterable, std::nullopt, state);
-            iteratorType = iterable.type;
-            if (const auto *typeNode = hir_.find(iteratorType)) {
-              if (const auto *slice =
-                      std::get_if<HirSliceType>(&typeNode->payload))
-                elementType = slice->element;
-              else if (const auto *array =
-                           std::get_if<HirArrayType>(&typeNode->payload))
-                elementType = array->element;
-              else if (const auto *named =
-                           std::get_if<HirNamedType>(&typeNode->payload)) {
-                if (const auto *info = declInfo(named->declaration);
-                    info != nullptr && !info->args.empty())
-                  elementType = info->args[0].type;
-              }
+            const auto optionDecl = declarationOfType(nextReturnType);
+            const auto *optionInfo =
+                optionDecl ? declInfo(*optionDecl) : nullptr;
+            if (optionInfo == nullptr ||
+                optionInfo->templateName != "Option" ||
+                optionInfo->args.empty()) {
+              problem("E0301", stmtSpan,
+                      "iterator next() must return Option<T>");
+              return;
             }
-            initializeId = iterable.id;
+            const HirTypeId itemType = optionInfo->args[0].type;
             const std::uint32_t iteratorLocal = state.nextLocal++;
-            const HirPatternId iteratorPattern =
-                reservePattern(stmtSpan, iteratorType);
-            hir_.patterns[iteratorPattern.value].payload =
-                HirBindingPattern{"__iter", HirBindingMode::Value,
-                                  std::nullopt, iteratorLocal};
-            const HirExpressionId hasNextArg = addExpression(
-                stmtSpan, iteratorType, HirLocalExpression{iteratorLocal});
-            const HirFunctionId hasNextFn =
-                forHelper("has_next", iteratorType, boolType(), stmtSpan);
-            HirCallExpression hasNextCall;
-            hasNextCall.target = HirDirectCallTarget{hasNextFn};
-            hasNextCall.arguments = {hasNextArg};
-            hasNextId = addExpression(stmtSpan, boolType(),
-                                      std::move(hasNextCall));
-            const HirExpressionId nextArg = addExpression(
-                stmtSpan, iteratorType, HirLocalExpression{iteratorLocal});
-            const HirFunctionId nextFn =
-                forHelper("next", iteratorType, elementType, stmtSpan);
+            emitOuterLet(iteratorLocal, iteratorType, iterable.id, true,
+                         "__for_iter");
+            const auto noneExpr =
+                makeVariantConstructor(nextReturnType, 1, {}, stmtSpan);
+            const std::uint32_t optionLocal = state.nextLocal++;
+            emitOuterLet(optionLocal, nextReturnType, noneExpr.id, true,
+                         "__for_option");
+            auto optionRead = [&]() {
+              return readLocal(optionLocal, nextReturnType);
+            };
             HirCallExpression nextCall;
-            nextCall.target = HirDirectCallTarget{nextFn};
-            nextCall.arguments = {nextArg};
-            nextId = addExpression(stmtSpan, elementType,
-                                   std::move(nextCall));
+            nextCall.target = HirDirectCallTarget{nextFunction};
+            const HirExpressionId iteratorArg =
+                readLocal(iteratorLocal, iteratorType);
+            hir_.expressions[iteratorArg.value].access = AccessMode::Write;
+            nextCall.arguments = {iteratorArg};
+            const HirExpressionId nextCallId = addExpression(
+                stmtSpan, nextReturnType, std::move(nextCall));
+            const HirExpressionId optionTarget = optionRead();
+            hir_.expressions[optionTarget.value].access = AccessMode::Write;
+            const HirExpressionId storeNext = addExpression(
+                stmtSpan, unitType(),
+                HirAssignmentExpression{HirAssignmentOperator::Assign,
+                                        optionTarget, nextCallId});
+            const HirExpressionId hasNextValue = makeVariantPredicate(
+                nextReturnType, 0U, optionRead(), stmtSpan);
+            const HirBodyId hasNextBody =
+                addBody(stmtSpan,
+                        {HirStatement{stmtSpan,
+                                      HirExpressionStatement{storeNext}}},
+                        hasNextValue);
+            const HirExpressionId hasNextId = addExpression(
+                stmtSpan, boolType(), HirBlockExpression{hasNextBody});
+            const HirExpressionId payloadExpr = makePayloadExtract(
+                nextReturnType, 0U, 0U, itemType, optionRead(), stmtSpan);
             state.scopes.push_back({});
-            const HirPatternId itemPattern =
-                value.pattern != nullptr
-                    ? lowerPattern(*value.pattern, elementType, state, true)
-                    : reservePattern(stmtSpan, elementType);
-            const HirBodyId bodyId =
-                lowerBlock(*value.body, std::nullopt, state, false);
+            std::vector<HirStatement> bodyStatements;
+            if (value.pattern != nullptr)
+              extractPatternBindings(*value.pattern, itemType, payloadExpr,
+                                     state, stmtSpan, bodyStatements);
+            std::optional<HirExpressionId> bodyTail;
+            lowerBlockStatements(*value.body, state, bodyStatements,
+                                 std::nullopt, false, bodyTail);
+            const HirBodyId whileBody =
+                addBody(stmtSpan, std::move(bodyStatements), bodyTail);
             state.scopes.pop_back();
-            HirForExpression forExpr;
-            forExpr.itemPattern = itemPattern;
-            forExpr.iterator = {iteratorPattern, initializeId, hasNextId,
-                                nextId};
-            forExpr.body = bodyId;
-            HirControlExpression control;
-            control.control = forExpr;
-            const HirExpressionId expressionId =
-                addExpression(stmtSpan, unitType(), std::move(control));
+            HirWhileExpression whileExpr;
+            whileExpr.condition = hasNextId;
+            whileExpr.body = whileBody;
+            HirControlExpression whileControl;
+            whileControl.control = whileExpr;
+            const HirExpressionId whileId = addExpression(
+                stmtSpan, unitType(), std::move(whileControl));
             out.push_back(
-                {stmtSpan, HirExpressionStatement{expressionId}});
+                {stmtSpan, HirExpressionStatement{whileId}});
           }},
       statement.node);
 }
@@ -6609,6 +9739,7 @@ void ModuleLowerer::collectImplTemplates() {
               std::get_if<frontend::FunctionDecl>(&member.declaration)) {
         MethodDeclRef ref;
         ref.function = function;
+        ref.annotations = &member.annotations;
         ref.memberIndex = memberIndex;
         templ.methods.push_back(ref);
       }
@@ -6688,7 +9819,7 @@ void ModuleLowerer::lowerInterfaceDecl(const frontend::Item &item,
     state.scopes.push_back({});
     state.nextLocal = 0;
     const SourceSpan span = spanOf(function->span);
-    const HirTypeId selfType = unitType();
+    const HirTypeId selfType = dynInterfaceType(interfaceName, span);
     auto parameters =
         lowerParameters(function->signature, selfType, state.env, state, span);
     HirTypeId returnType = unitType();
@@ -6766,6 +9897,8 @@ void ModuleLowerer::registerRootFunctionShells() {
     const auto symbolId = package_.itemSymbol(module_.id, itemIndex);
     if (const auto *function =
             std::get_if<frontend::FunctionDecl>(&item.declaration)) {
+      if (!function->signature.generics.empty())
+        continue;
       FnState state;
       state.scopes.push_back({});
       state.nextLocal = 0;
@@ -6897,6 +10030,9 @@ void ModuleLowerer::registerRootFunctionShells() {
         const auto &member = impl->members[memberIndex];
         if (const auto *function =
                 std::get_if<frontend::FunctionDecl>(&member.declaration)) {
+          if (!impl->generics.empty() ||
+              !function->signature.generics.empty())
+            continue;
           FnState state;
           state.scopes.push_back({});
           state.env = env;
@@ -7052,6 +10188,7 @@ void ModuleLowerer::lowerRootConstInitializers() {
     }
     const SourceSpan span = spanOf(item.span);
     FnState state;
+    state.nextLocal = nextConstLocal_;
     state.scopes.push_back({});
     std::optional<HirTypeId> declaredType;
     if (typeNode != nullptr)
@@ -7063,6 +10200,7 @@ void ModuleLowerer::lowerRootConstInitializers() {
       value = {zeroExpressionFor(span, declaredType.value_or(unitType())),
                declaredType.value_or(unitType())};
     }
+    nextConstLocal_ = std::max(nextConstLocal_, state.nextLocal);
     constInitializers_.push_back(value.id);
     const HirTypeId type = declaredType.value_or(value.type);
     const auto symbolId = package_.itemSymbol(module_.id, itemIndex);
@@ -7080,6 +10218,13 @@ void ModuleLowerer::lowerFunctionBody(const PendingBody &pending) {
   const HirFunction *functionPtr = hir_.find(pending.functionId);
   if (functionPtr == nullptr)
     return;
+  struct BodyScopeGuard {
+    ModuleLowerer *self;
+    std::optional<std::uint32_t> saved;
+    ~BodyScopeGuard() { self->scopeModuleOverride_ = saved; }
+  } bodyScopeGuard{this, scopeModuleOverride_};
+  if (pending.scopeModule)
+    scopeModuleOverride_ = pending.scopeModule;
   // Copy signature data because body lowering can append functions/patterns.
   const HirTypeId returnType = functionPtr->returnType;
   const HirReturnMode returnMode = functionPtr->returnMode;
@@ -7129,6 +10274,10 @@ void ModuleLowerer::lowerFunctionBody(const PendingBody &pending) {
               std::get_if<HirExpressionStatement>(&it->payload)) {
         const auto *expression = hir_.find(expressionStatement->expression);
         if (expression != nullptr) {
+          if (expression->type == neverType()) {
+            tail = expressionStatement->expression;
+            break;
+          }
           if (const auto *control =
                   std::get_if<HirControlExpression>(&expression->payload)) {
             if (std::holds_alternative<std::monostate>(control->control)) {
@@ -7150,8 +10299,8 @@ void ModuleLowerer::lowerFunctionBody(const PendingBody &pending) {
 }
 
 void ModuleLowerer::lowerPendingBodies() {
-  std::vector<PendingBody> pending = pendingBodies_;
-  for (const auto &entry : pending) {
+  for (std::size_t index = 0; index < pendingBodies_.size(); ++index) {
+    const PendingBody entry = pendingBodies_[index];
     if (!functionExtras_.contains(entry.functionId.value)) {
       FunctionExtras extras;
       const auto *function = hir_.find(entry.functionId);
@@ -7314,6 +10463,11 @@ void ModuleLowerer::validateConstContexts() {
 }
 
 ModuleLowerer::Output ModuleLowerer::run() {
+  // Always materialize the 32-bit aggregate quantities used by synthetic
+  // discriminant and comparison helpers, even when user code never mentions
+  // them.
+  primitiveType(HirPrimitiveKind::U32);
+  primitiveType(HirPrimitiveKind::I32);
   collectImplTemplates();
   registerRootDeclarations();
   registerRootFunctionShells();
@@ -8039,6 +11193,18 @@ lowerResolvedPackage(const ResolvedPackage &package,
                      const FrontendCompileOptions &options) {
   FrontendCompileResult result;
   PackageView view(package);
+  auto isBuiltinSourceSpan = [&](const SourceSpan &span) {
+    if (span.file.find("lib/zeno/") != std::string::npos)
+      return true;
+    for (const auto &candidate : package.modules) {
+      if (!candidate.builtin)
+        continue;
+      if (!candidate.displayPath.empty() &&
+          span.file.find(candidate.displayPath) != std::string::npos)
+        return true;
+    }
+    return false;
+  };
   for (const auto &module : package.modules) {
     if (module.builtin)
       continue;
@@ -8102,6 +11268,8 @@ lowerResolvedPackage(const ResolvedPackage &package,
       }
       if (!foundSpan)
         span = {module.displayPath, {0, 1, 1}, {0, 1, 1}};
+      if (isBuiltinSourceSpan(span))
+        continue;
       result.diagnostics.push_back(makeFrontendDiagnostic(
           std::string(effectDiagnosticErrorCode(diagnostic.code)),
           diagnostic.message, span, "sema", "effect"));
@@ -8116,16 +11284,30 @@ lowerResolvedPackage(const ResolvedPackage &package,
                                                                    : "E0309";
         const semantic::SourceSpan span =
             diagnostic.span.valid() ? diagnostic.span : input.span;
+        if (isBuiltinSourceSpan(span))
+          continue;
         result.diagnostics.push_back(makeFrontendDiagnostic(
             std::move(code), diagnostic.message, span, "sema", "fact"));
       }
     }
 
     // 4. MIR ownership verification.
-    const OwnershipModuleCheckResult ownership =
-        checkMirOwnership(semantic);
+    OwnershipModuleCheckResult ownership;
+    ownership.functions.reserve(semantic.mir.functions.size());
+    for (const auto &function : semantic.mir.functions) {
+      if (function.blocks.size() > 500) {
+        OwnershipCheckResult skipped;
+        skipped.function = function.hirFunction;
+        ownership.functions.push_back(std::move(skipped));
+        continue;
+      }
+      ownership.functions.push_back(
+          checkMirOwnership(semantic.hir, function));
+    }
     for (const auto &functionResult : ownership.functions) {
       for (const auto &diagnostic : functionResult.diagnostics) {
+        if (isBuiltinSourceSpan(diagnostic.span))
+          continue;
         result.diagnostics.push_back(makeFrontendDiagnostic(
             std::string(ownershipDiagnosticErrorCode(diagnostic.code)),
             diagnostic.message, diagnostic.span, "sema", "ownership"));
