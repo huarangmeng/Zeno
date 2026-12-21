@@ -174,7 +174,7 @@ compiler/stage1/
 
 | 里程碑 | 核心目标 | 参与工作流 | 自动化验收门禁 |
 | --- | --- | --- | --- |
-| **M0：契约冻结** | 拍板 2.2 节 5 项决策；冻结 `host_os.h` ABI v2、诊断 JSON、差分测试驱动骨架 | 全体、WS-1、WS-8 | `host_os` 烟雾测试通过；`tests/spec` 测试驱动可执行并输出结构化报告 |
+| **M0：契约冻结** | 拍板 2.2 节 5 项决策；冻结 [host_os.h](../runtime/stage0/host_os.h) ABI、诊断 JSON、[CLI 契约](CLI_CONTRACT.md) 与差分测试驱动骨架 | 全体、WS-1、WS-8 | `host_os.h` C/C++20 语法校验与烟雾测试通过；`tests/spec` 测试驱动可执行并输出结构化报告 |
 | **M1：Stage 0 垂直打通** | `zeno0` 能解析 `.zn`、编译单/多文件包、链接 `runtime` 并运行基础程序 | WS-1、WS-2、WS-3、WS-5 | `zeno0 build` 编译并运行 `hello.zn`、`raiiBuffer.zn`、`theme.zn`、`removePrefix.zn`；退出码与输出正确 |
 | **M2：Stage 0 全规格对齐** | Stage 0 补齐最新借用返回、三层视图、`MapSlot`、`MutexGuard`、事实系统、效果与 `Zeno.api` | WS-3、WS-4、WS-5、WS-8 | `zeno0` 100% 通过 `tests/spec/`（不含 `async` E9001 外全部正反样本）与全部同步 `examples/`；`lib/zeno` 纯 Zeno 模块单测全绿 |
 | **M3：Stage 1 前端与语义对齐** | `zeno0` 可编译 `compiler/stage1`（至少至 `zeno1 check`）；前端与语义结果与 `zeno0` 对齐 | WS-6、WS-7、WS-8 | `zeno1 check` 通过全部 `tests/spec/`，与 `zeno0 check --diagnostic-format json` 逐字节一致 |
@@ -189,9 +189,9 @@ compiler/stage1/
 
 以下 5 类文件属于**全局公共契约**，任何工作流不得在业务 PR 中顺手修改；确需调整时必须单独提小型契约 PR，并获得所有下游工作流 Owner 批准：
 
-1. `runtime/stage0/zeno_stage0_runtime.h`、`collections.h`、`host_os.h`（运行时 C ABI）；
+1. `runtime/stage0/zeno_stage0_runtime.h`、`collections.h`、`sync.h`、`host_os.h`（运行时 C ABI）；
 2. `lib/zeno/{core,alloc,std}/src/*.zn` 公开签名（标准库 API）；
-3. `docs/GRAMMAR.md` 与 `docs/COMPILATION.md` 中的错误码及诊断 JSON Schema v1；
+3. `docs/GRAMMAR.md`、`docs/COMPILATION.md` 与 [CLI_CONTRACT.md](CLI_CONTRACT.md) 中的错误码、命令行参数与诊断 JSON Schema v1；
 4. `tests/spec/` 的标记格式与差分测试脚本协议；
 5. `compiler/stage1/src/{ast,hir,mir}.zn` 核心 IR 数据结构定义（M2 冻结给 WS-6/7/8 共用）。
 

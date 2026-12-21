@@ -29,7 +29,7 @@ example removePrefix {
 | API 设计 | [核心库与主题示例](docs/STDLIB.md) · [并发](docs/CONCURRENCY.md) |
 | 工程组织 | [模块](docs/MODULES.md) · [Manifest](docs/MANIFEST.md) · [包与锁文件](docs/PACKAGE.md) |
 | 编译时间、磁盘和运行成本 | [增量编译与缓存](docs/COMPILATION.md) · [编译期求值](docs/COMPTIME.md) · [性能验收](docs/PERFORMANCE.md) |
-| 原生实现 | [IR](docs/IR.md) · [布局](docs/LAYOUT.md) · [外部 ABI](docs/FFI.md) · [自举路线](docs/BOOTSTRAP.md) · [多人自举协作方案](docs/SELF_HOSTING.md) |
+| 原生实现 | [IR](docs/IR.md) · [布局](docs/LAYOUT.md) · [外部 ABI](docs/FFI.md) · [自举路线](docs/BOOTSTRAP.md) · [多人自举协作方案](docs/SELF_HOSTING.md) · [CLI 契约](docs/CLI_CONTRACT.md) |
 
 ## 当前能运行什么
 

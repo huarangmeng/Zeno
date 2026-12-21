@@ -31,6 +31,16 @@ use one allocation per collection buffer/table, accept explicit allocator
 callbacks, and return `ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY` from recoverable
 reserve operations instead of invoking the OOM policy.
 
+`host_os.h` freezes the hosted OS C ABI (`ZENO_STAGE0_HOST_OS_ABI_VERSION == 1`)
+for synchronous console/file IO (`zeno_stage0_io_*`), filesystem operations
+(`zeno_stage0_fs_*`), process argv/environment (`zeno_stage0_env_*`), child
+process execution (`zeno_stage0_proc_*`), and monotonic/wall clocks
+(`zeno_stage0_time_*`). Owned byte results use `zeno_stage0_host_buffer` and
+are freed with `zeno_stage0_host_buffer_free`. All stage0 C++ shims are
+transitional bootstrap scaffolds and are scheduled for retirement in Milestone
+M5 once `lib/zeno` implements the runtime directly in pure Zeno against OS C
+libraries.
+
 `zeno_stage0_bytes`, `zeno_stage0_source_location`,
 `zeno_stage0_panic_info`, and `zeno_stage0_oom_info` are borrowed POD views.
 They never allocate and are only valid for the duration of the failure entry
