@@ -1,0 +1,356 @@
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+class TestFailure : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
+void expect(bool condition, std::string_view message) {
+  if (!condition)
+    throw TestFailure(std::string(message));
+}
+
+struct CommandResult {
+  int exitCode = -1;
+  std::string output;
+  std::string error;
+};
+
+CommandResult runProcess(const std::vector<std::string> &arguments) {
+  static std::atomic<std::uint64_t> sequence{0};
+  const fs::path base = fs::temp_directory_path() /
+                        ("zeno-cli-spec-test-" +
+                         std::to_string(::getpid()) + "-" +
+                         std::to_string(sequence.fetch_add(1)));
+  const fs::path outputPath = base.string() + ".out";
+  const fs::path errorPath = base.string() + ".err";
+  const int outputFd =
+      ::open(outputPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  const int errorFd =
+      ::open(errorPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (outputFd < 0 || errorFd < 0)
+    throw TestFailure("cannot create process capture files");
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    ::dup2(outputFd, STDOUT_FILENO);
+    ::dup2(errorFd, STDERR_FILENO);
+    ::close(outputFd);
+    ::close(errorFd);
+    std::vector<char *> argv;
+    argv.reserve(arguments.size() + 1);
+    for (const auto &argument : arguments)
+      argv.push_back(const_cast<char *>(argument.c_str()));
+    argv.push_back(nullptr);
+    ::execv(argv.front(), argv.data());
+    ::_exit(127);
+  }
+  ::close(outputFd);
+  ::close(errorFd);
+  if (pid < 0)
+    throw TestFailure("cannot fork process");
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  CommandResult result;
+  if (WIFEXITED(status))
+    result.exitCode = WEXITSTATUS(status);
+  {
+    std::ifstream input(outputPath, std::ios::binary);
+    result.output.assign(std::istreambuf_iterator<char>(input),
+                         std::istreambuf_iterator<char>());
+  }
+  {
+    std::ifstream input(errorPath, std::ios::binary);
+    result.error.assign(std::istreambuf_iterator<char>(input),
+                        std::istreambuf_iterator<char>());
+  }
+  std::error_code ignored;
+  fs::remove(outputPath, ignored);
+  fs::remove(errorPath, ignored);
+  return result;
+}
+
+std::string readFile(const fs::path &path) {
+  std::ifstream input(path, std::ios::binary);
+  expect(static_cast<bool>(input), "fixture file should be readable");
+  return {std::istreambuf_iterator<char>(input),
+          std::istreambuf_iterator<char>()};
+}
+
+struct Marker {
+  std::string file;
+  std::uint32_t line = 0;
+  std::optional<std::string> code;
+};
+
+std::vector<Marker> markersFor(const fs::path &path) {
+  std::vector<Marker> markers;
+  std::istringstream input(readFile(path));
+  std::string line;
+  std::uint32_t lineNumber = 0;
+  while (std::getline(input, line)) {
+    ++lineNumber;
+    const std::size_t marker = line.find("# expected-error");
+    if (marker == std::string::npos)
+      continue;
+    Marker entry;
+    entry.file = path.filename().string();
+    entry.line = lineNumber;
+    std::size_t cursor = marker + std::strlen("# expected-error");
+    if (cursor < line.size() && line[cursor] == '[') {
+      const std::size_t close = line.find(']', cursor + 1);
+      if (close != std::string::npos)
+        entry.code = line.substr(cursor + 1, close - cursor - 1);
+    }
+    markers.push_back(std::move(entry));
+  }
+  return markers;
+}
+
+bool extractString(const std::string &line, std::string_view key,
+                   std::string &out) {
+  const std::string needle = "\"" + std::string(key) + "\":\"";
+  const std::size_t start = line.find(needle);
+  if (start == std::string::npos)
+    return false;
+  std::string value;
+  for (std::size_t index = start + needle.size(); index < line.size();
+       ++index) {
+    const char current = line[index];
+    if (current == '\\' && index + 1 < line.size()) {
+      const char escaped = line[++index];
+      switch (escaped) {
+      case 'n':
+        value.push_back('\n');
+        break;
+      case 't':
+        value.push_back('\t');
+        break;
+      case 'r':
+        value.push_back('\r');
+        break;
+      default:
+        value.push_back(escaped);
+        break;
+      }
+      continue;
+    }
+    if (current == '"') {
+      out = std::move(value);
+      return true;
+    }
+    value.push_back(current);
+  }
+  return false;
+}
+
+std::optional<std::uint32_t> extractUnsigned(const std::string &line,
+                                             std::string_view key) {
+  const std::string needle = "\"" + std::string(key) + "\":";
+  const std::size_t start = line.find(needle);
+  if (start == std::string::npos)
+    return std::nullopt;
+  std::size_t index = start + needle.size();
+  if (index >= line.size() || !std::isdigit(static_cast<unsigned char>(
+                                  line[index])))
+    return std::nullopt;
+  std::uint32_t value = 0;
+  while (index < line.size() &&
+         std::isdigit(static_cast<unsigned char>(line[index]))) {
+    value = value * 10 + static_cast<std::uint32_t>(line[index] - '0');
+    ++index;
+  }
+  return value;
+}
+
+struct DiagnosticRecord {
+  std::string code;
+  std::string file;
+  std::string severity;
+  std::uint32_t startLine = 0;
+};
+
+std::vector<DiagnosticRecord> parseJsonLines(const std::string &output) {
+  std::vector<DiagnosticRecord> diagnostics;
+  std::istringstream input(output);
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.empty())
+      continue;
+    expect(line.front() == '{' && line.back() == '}',
+           "diagnostic output must be one JSON object per line");
+    expect(line.find("\"schemaVersion\":1") != std::string::npos,
+           "diagnostic JSON must declare schemaVersion 1");
+    DiagnosticRecord record;
+    expect(extractString(line, "code", record.code),
+           "diagnostic JSON must contain a code");
+    expect(extractString(line, "file", record.file),
+           "diagnostic JSON must contain a primary span file");
+    expect(extractString(line, "severity", record.severity),
+           "diagnostic JSON must contain a severity");
+    const auto lineNumber = extractUnsigned(line, "startLine");
+    expect(lineNumber.has_value(),
+           "diagnostic JSON must contain a startLine");
+    record.startLine = *lineNumber;
+    diagnostics.push_back(std::move(record));
+  }
+  return diagnostics;
+}
+
+void expectMarkerMatch(const std::vector<DiagnosticRecord> &diagnostics,
+                       const Marker &marker, const std::string &context) {
+  for (const auto &diagnostic : diagnostics) {
+    if (fs::path(diagnostic.file).filename() != marker.file)
+      continue;
+    if (diagnostic.startLine != marker.line)
+      continue;
+    if (diagnostic.severity != "error")
+      continue;
+    if (marker.code.has_value() && diagnostic.code != *marker.code)
+      continue;
+    return;
+  }
+  throw TestFailure(context + " missing diagnostic for " + marker.file + ":" +
+                    std::to_string(marker.line) +
+                    (marker.code ? " [" + *marker.code + "]" : ""));
+}
+
+std::vector<fs::path> sortedEntries(const fs::path &directory) {
+  std::vector<fs::path> entries;
+  for (const auto &entry : fs::directory_iterator(directory))
+    entries.push_back(entry.path());
+  std::sort(entries.begin(), entries.end(),
+            [](const auto &left, const auto &right) {
+              return left.filename().generic_string() <
+                     right.filename().generic_string();
+            });
+  return entries;
+}
+
+void verifyManifestPass(const std::string &zeno, const fs::path &root) {
+  for (const auto &path : sortedEntries(root / "tests/spec/manifest-pass")) {
+    if (path.extension() != ".toml")
+      continue;
+    const CommandResult result =
+        runProcess({zeno, "manifest-check", path.string(),
+                    "--diagnostic-format", "json"});
+    expect(result.exitCode == 0,
+           "manifest-pass should exit 0: " + path.string() + " stderr=" +
+               result.error);
+    expect(result.output.empty(),
+           "manifest-pass should emit zero JSON diagnostics: " +
+               path.string());
+  }
+}
+
+void verifyManifestFail(const std::string &zeno, const fs::path &root) {
+  for (const auto &path : sortedEntries(root / "tests/spec/manifest-fail")) {
+    if (path.extension() != ".toml")
+      continue;
+    const CommandResult result =
+        runProcess({zeno, "manifest-check", path.string(),
+                    "--diagnostic-format", "json"});
+    expect(result.exitCode == 1,
+           "manifest-fail should exit 1: " + path.string() + " stderr=" +
+               result.error);
+    const auto diagnostics = parseJsonLines(result.output);
+    for (const auto &marker : markersFor(path))
+      expectMarkerMatch(diagnostics, marker, path.filename().string());
+  }
+}
+
+void verifyPackageFail(const std::string &zeno, const fs::path &root) {
+  for (const auto &caseDirectory :
+       sortedEntries(root / "tests/spec/package-fail")) {
+    if (!fs::is_directory(caseDirectory))
+      continue;
+    const CommandResult result =
+        runProcess({zeno, "package-check", caseDirectory.string(),
+                    "--diagnostic-format", "json"});
+    expect(result.exitCode == 1,
+           "package-fail should exit 1: " + caseDirectory.string() +
+               " stderr=" + result.error);
+    const auto diagnostics = parseJsonLines(result.output);
+    std::vector<Marker> markers;
+    for (const char *name : {"Zeno.toml", "Zeno.lock"}) {
+      const fs::path markerFile = caseDirectory / name;
+      if (!fs::is_regular_file(markerFile))
+        continue;
+      const auto fileMarkers = markersFor(markerFile);
+      markers.insert(markers.end(), fileMarkers.begin(), fileMarkers.end());
+    }
+    expect(!markers.empty(),
+           "package-fail fixture should declare expected errors");
+    for (const auto &marker : markers)
+      expectMarkerMatch(diagnostics, marker, caseDirectory.filename().string());
+  }
+}
+
+void verifyUsageAndTextDiagnostics(const std::string &zeno,
+                                   const fs::path &root) {
+  expect(runProcess({zeno}).exitCode == 2,
+         "missing command should exit with usage code 2");
+  expect(runProcess({zeno, "unknown-command"}).exitCode == 2,
+         "unknown command should exit with usage code 2");
+  expect(runProcess({zeno, "manifest-check"}).exitCode == 2,
+         "manifest-check without a path should exit with usage code 2");
+
+  const CommandResult text = runProcess(
+      {zeno, "manifest-check",
+       (root / "tests/spec/manifest-fail/UnknownField.toml").string()});
+  expect(text.exitCode == 1 && text.output.empty() &&
+             text.error.find("error[E1001]") != std::string::npos &&
+             text.error.find(":18:") != std::string::npos,
+         "text diagnostics should be written to stderr with location");
+
+  const CommandResult json =
+      runProcess({zeno, "manifest-check",
+                  (root / "tests/spec/manifest-fail/UnknownField.toml").string(),
+                  "--diagnostic-format", "json"});
+  expect(json.exitCode == 1 && json.error.empty() &&
+             json.output.find("\"code\":\"E1001\"") != std::string::npos,
+         "JSON diagnostics should be written to stdout only");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    expect(argc == 3,
+           "usage: zeno-cli-spec-test <zeno-binary> <repository-root>");
+    const std::string zeno = argv[1];
+    const fs::path root = argv[2];
+    verifyManifestPass(zeno, root);
+    verifyManifestFail(zeno, root);
+    verifyPackageFail(zeno, root);
+    verifyUsageAndTextDiagnostics(zeno, root);
+  } catch (const TestFailure &failure) {
+    std::cerr << "cli spec test failed: " << failure.what() << '\n';
+    return 1;
+  }
+  return 0;
+}

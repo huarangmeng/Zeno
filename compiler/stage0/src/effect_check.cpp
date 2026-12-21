@@ -1,6 +1,7 @@
 #include "effect_check.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <map>
 #include <optional>
@@ -12,15 +13,124 @@
 
 namespace zeno::stage0::semantic {
 
+std::string_view effectKindName(EffectKind effect) {
+  switch (effect) {
+  case EffectKind::MayPanic:
+    return "Panic";
+  case EffectKind::MayAllocate:
+    return "Alloc";
+  case EffectKind::MayIo:
+    return "IO";
+  case EffectKind::MayBlock:
+    return "Block";
+  case EffectKind::MaySync:
+    return "Sync";
+  case EffectKind::MayState:
+    return "State";
+  }
+  return "Unknown";
+}
+
+std::string_view effectDiagnosticErrorCode(EffectDiagnosticCode code) {
+  switch (code) {
+  case EffectDiagnosticCode::NoAllocViolation:
+    return "E0305";
+  case EffectDiagnosticCode::NoPanicViolation:
+    return "E0306";
+  case EffectDiagnosticCode::PureViolation:
+    return "E0307";
+  case EffectDiagnosticCode::NoBlockViolation:
+    return "E0308";
+  case EffectDiagnosticCode::TotalViolation:
+    return "E0309";
+  case EffectDiagnosticCode::InterfaceEffectViolation:
+    return "E0313";
+  case EffectDiagnosticCode::InvalidMayTarget:
+    return "E0310";
+  default:
+    return "E0203";
+  }
+}
+
+std::optional<EffectKind> parseEffectKind(std::string_view name) {
+  if (name == "Panic")
+    return EffectKind::MayPanic;
+  if (name == "Alloc")
+    return EffectKind::MayAllocate;
+  if (name == "IO" || name == "Io")
+    return EffectKind::MayIo;
+  if (name == "Block")
+    return EffectKind::MayBlock;
+  if (name == "Sync")
+    return EffectKind::MaySync;
+  if (name == "State")
+    return EffectKind::MayState;
+  return std::nullopt;
+}
+
+constexpr std::array kAllEffects{
+    EffectKind::MayPanic, EffectKind::MayAllocate, EffectKind::MayIo,
+    EffectKind::MayBlock, EffectKind::MaySync,    EffectKind::MayState};
+
 bool EffectFacts::contains(EffectKind effect) const {
-  return effect == EffectKind::MayPanic ? mayPanic : mayAllocate;
+  switch (effect) {
+  case EffectKind::MayPanic:
+    return mayPanic;
+  case EffectKind::MayAllocate:
+    return mayAllocate;
+  case EffectKind::MayIo:
+    return mayIo;
+  case EffectKind::MayBlock:
+    return mayBlock;
+  case EffectKind::MaySync:
+    return maySync;
+  case EffectKind::MayState:
+    return mayState;
+  }
+  return false;
 }
 
 void EffectFacts::add(EffectKind effect) {
-  if (effect == EffectKind::MayPanic)
+  switch (effect) {
+  case EffectKind::MayPanic:
     mayPanic = true;
-  else
+    return;
+  case EffectKind::MayAllocate:
     mayAllocate = true;
+    return;
+  case EffectKind::MayIo:
+    mayIo = true;
+    return;
+  case EffectKind::MayBlock:
+    mayBlock = true;
+    return;
+  case EffectKind::MaySync:
+    maySync = true;
+    return;
+  case EffectKind::MayState:
+    mayState = true;
+    return;
+  }
+}
+
+bool EffectFacts::empty() const {
+  for (const auto effect : kAllEffects)
+    if (contains(effect))
+      return false;
+  return true;
+}
+
+bool EffectFacts::isSubsetOf(const EffectFacts &allowed) const {
+  for (const auto effect : kAllEffects)
+    if (contains(effect) && !allowed.contains(effect))
+      return false;
+  return true;
+}
+
+void EffectFacts::merge(const EffectFacts &other) {
+  for (const auto effect : kAllEffects)
+    if (other.contains(effect))
+      add(effect);
 }
 
 namespace {
@@ -33,24 +143,47 @@ struct Node {
   std::uint32_t component = 0;
 };
 
+EffectFacts allEffects() {
+  EffectFacts result;
+  for (const auto effect : kAllEffects)
+    result.add(effect);
+  return result;
+}
+
+EffectFacts allowedInterfaceEffects(const EffectFunction &function) {
+  EffectFacts allowed =
+      function.mayBound ? *function.mayBound : EffectFacts{};
+  // Interface methods allow Panic unless @NoPanic prohibits it. @May(...) only
+  // widens non-panic effects.
+  if (!function.requirements.noPanic)
+    allowed.mayPanic = true;
+  else if (function.mayBound && function.mayBound->mayPanic)
+    allowed.mayPanic = true;
+  return allowed;
+}
+
 EffectFacts directEffects(const EffectFunction &function) {
   if (function.kind == EffectFunctionKind::Definition)
     return function.directEffects;
 
+  if (function.kind == EffectFunctionKind::InterfaceMethod)
+    return allowedInterfaceEffects(function);
+
   switch (function.externalSummary) {
   case ExternalEffectSummary::Unknown:
-    return {true, true};
+    return allEffects();
   case ExternalEffectSummary::ProvenNoEffect:
     return {};
   case ExternalEffectSummary::DeclaredEffects:
+    if (function.mayBound)
+      return *function.mayBound;
     return function.directEffects;
   }
-  return {true, true};
+  return allEffects();
 }
 
 void merge(EffectFacts &destination, const EffectFacts &source) {
-  destination.mayPanic = destination.mayPanic || source.mayPanic;
-  destination.mayAllocate = destination.mayAllocate || source.mayAllocate;
+  destination.merge(source);
 }
 
 std::string pathText(const std::vector<std::string> &path) {
@@ -98,21 +231,17 @@ std::vector<std::string> witnessPath(const std::vector<Node> &nodes,
   return {reversed.rbegin(), reversed.rend()};
 }
 
-EffectDiagnostic violation(const Node &node, EffectKind effect,
-                           std::vector<std::string> path) {
-  const bool panic = effect == EffectKind::MayPanic;
+EffectDiagnostic makeDiagnostic(EffectDiagnosticCode code, EffectKind effect,
+                                const Node &node,
+                                std::vector<std::string> path,
+                                std::string message) {
   EffectDiagnostic diagnostic;
-  diagnostic.code = panic ? EffectDiagnosticCode::NoPanicViolation
-                          : EffectDiagnosticCode::NoAllocViolation;
+  diagnostic.code = code;
   diagnostic.effect = effect;
   diagnostic.function = node.function.name;
   diagnostic.location = node.function.location;
   diagnostic.callPath = std::move(path);
-  diagnostic.message = std::string(panic ? "@NoPanic" : "@NoAlloc") +
-                       " function reaches " +
-                       (panic ? "a may-panic operation: "
-                              : "a may-allocate operation: ") +
-                       pathText(diagnostic.callPath);
+  diagnostic.message = std::move(message);
   return diagnostic;
 }
 
@@ -133,6 +262,32 @@ EffectCheckResult checkEffects(const EffectCheckInput &input) {
            function.location,
            {function.name},
            "duplicate function in effect graph: " + function.name});
+    }
+  }
+
+  // @May is only meaningful on interface methods and externals. A normal
+  // function's effects are always inferred; writing @May there is E0310.
+  for (const auto &[name, function] : uniqueFunctions) {
+    if (!function.mayBound)
+      continue;
+    if (function.kind == EffectFunctionKind::Definition) {
+      result.diagnostics.push_back(
+          {EffectDiagnosticCode::InvalidMayTarget,
+           EffectKind::MayPanic,
+           function.name,
+           function.location,
+           {function.name},
+           "@May is only allowed on interface methods and external functions: " +
+               name});
+    } else if (function.requirements.noPanic &&
+               function.mayBound->mayPanic) {
+      result.diagnostics.push_back(
+          {EffectDiagnosticCode::InvalidMayTarget,
+           EffectKind::MayPanic,
+           function.name,
+           function.location,
+           {function.name},
+           "@May(Panic) conflicts with @NoPanic on " + name});
     }
   }
 
@@ -268,16 +423,119 @@ EffectCheckResult checkEffects(const EffectCheckInput &input) {
     const auto &node = nodes[index];
     result.functions.push_back(
         {node.function.name, node.transitive, node.component});
-    if (node.function.kind != EffectFunctionKind::Definition)
+    if (node.function.kind != EffectFunctionKind::Definition &&
+        node.function.kind != EffectFunctionKind::InterfaceMethod)
       continue;
-    if (node.function.requirements.noPanic && node.transitive.mayPanic)
+    // An unannotated external is not a definition and cannot satisfy a hard
+    // requirement; requirements on definitions/interfaces are checked here.
+    const auto &requirements = node.function.requirements;
+    const auto emit = [&](EffectDiagnosticCode code, EffectKind effect) {
+      auto path = witnessPath(nodes, index, effect);
+      std::string requirementName;
+      switch (code) {
+      case EffectDiagnosticCode::NoPanicViolation: requirementName = "@NoPanic"; break;
+      case EffectDiagnosticCode::NoAllocViolation: requirementName = "@NoAlloc"; break;
+      case EffectDiagnosticCode::NoBlockViolation: requirementName = "@NoBlock"; break;
+      case EffectDiagnosticCode::PureViolation: requirementName = "@Pure"; break;
+      case EffectDiagnosticCode::TotalViolation: requirementName = "@Total"; break;
+      default: requirementName = "effect"; break;
+      }
+      auto message = requirementName + " function " + node.function.name +
+                     " reaches " + std::string(effectKindName(effect)) +
+                     " via " + pathText(path);
+      result.diagnostics.push_back(makeDiagnostic(code, effect, node,
+                                                  std::move(path),
+                                                  std::move(message)));
+    };
+
+    if (requirements.noPanic && node.transitive.mayPanic)
+      emit(EffectDiagnosticCode::NoPanicViolation, EffectKind::MayPanic);
+    if (requirements.noAlloc && node.transitive.mayAllocate)
+      emit(EffectDiagnosticCode::NoAllocViolation, EffectKind::MayAllocate);
+    if (requirements.noBlock && node.transitive.mayBlock)
+      emit(EffectDiagnosticCode::NoBlockViolation, EffectKind::MayBlock);
+    if (requirements.pure) {
+      if (node.transitive.mayIo)
+        emit(EffectDiagnosticCode::PureViolation, EffectKind::MayIo);
+      if (node.transitive.mayState)
+        emit(EffectDiagnosticCode::PureViolation, EffectKind::MayState);
+      if (node.transitive.maySync)
+        emit(EffectDiagnosticCode::PureViolation, EffectKind::MaySync);
+    }
+    if (requirements.total) {
+      const auto &component = components[node.component];
+      const bool recursive =
+          component.size() > 1 ||
+          std::find(node.callees.begin(), node.callees.end(), index) !=
+              node.callees.end();
+      if (recursive) {
+        result.diagnostics.push_back(
+            {EffectDiagnosticCode::TotalViolation, EffectKind::MayPanic,
+             node.function.name, node.function.location,
+             {node.function.name, node.function.name},
+             "@Total function participates in a recursive call cycle: " +
+                 node.function.name});
+      } else {
+        for (const auto callee : node.callees) {
+          const auto &calleeFunction = nodes[callee].function;
+          if (calleeFunction.kind == EffectFunctionKind::Definition &&
+              !calleeFunction.requirements.total) {
+            result.diagnostics.push_back(
+                {EffectDiagnosticCode::TotalViolation, EffectKind::MayPanic,
+                 node.function.name, node.function.location,
+                 {node.function.name, calleeFunction.name},
+                 "@Total function calls non-@Total function " +
+                     calleeFunction.name});
+          }
+        }
+      }
+    }
+  }
+
+  // Interface implementations cannot exceed the interface allowance.
+  for (const auto &edge : input.implementations) {
+    const auto implementation = nodeByName.find(edge.implementation);
+    const auto interfaceMethod = nodeByName.find(edge.interfaceMethod);
+    if (implementation == nodeByName.end() ||
+        interfaceMethod == nodeByName.end()) {
       result.diagnostics.push_back(
-          violation(node, EffectKind::MayPanic,
-                    witnessPath(nodes, index, EffectKind::MayPanic)));
-    if (node.function.requirements.noAlloc && node.transitive.mayAllocate)
+          {EffectDiagnosticCode::UnknownImplementation,
+           EffectKind::MayPanic,
+           edge.implementation,
+           edge.location,
+           {edge.implementation, edge.interfaceMethod},
+           "implementation edge references an unknown function"});
+      continue;
+    }
+    const auto &allowedNode = nodes[interfaceMethod->second];
+    if (allowedNode.function.kind != EffectFunctionKind::InterfaceMethod) {
       result.diagnostics.push_back(
-          violation(node, EffectKind::MayAllocate,
-                    witnessPath(nodes, index, EffectKind::MayAllocate)));
+          {EffectDiagnosticCode::UnknownImplementation,
+           EffectKind::MayPanic,
+           edge.implementation,
+           edge.location,
+           {edge.implementation, edge.interfaceMethod},
+           "implementation target is not an interface method: " +
+               edge.interfaceMethod});
+      continue;
+    }
+    const auto &allowed = allowedNode.transitive;
+    const auto &implementationNode = nodes[implementation->second];
+    for (const auto effect : kAllEffects) {
+      if (!implementationNode.transitive.contains(effect) ||
+          allowed.contains(effect))
+        continue;
+      auto diagnostic =
+          makeDiagnostic(EffectDiagnosticCode::InterfaceEffectViolation,
+                         effect, implementationNode,
+                         witnessPath(nodes, implementation->second, effect),
+                         std::string("implementation ") +
+                             implementationNode.function.name +
+                             " reaches " + std::string(effectKindName(effect)) +
+                             " outside interface method " +
+                             allowedNode.function.name + " upper bound");
+      result.diagnostics.push_back(std::move(diagnostic));
+    }
   }
 
   std::sort(result.diagnostics.begin(), result.diagnostics.end(),
@@ -288,6 +546,10 @@ EffectCheckResult checkEffects(const EffectCheckInput &input) {
                      std::tie(right.location.file, right.location.offset,
                               right.function, right.code, right.callPath,
                               right.message);
+            });
+  std::sort(result.functions.begin(), result.functions.end(),
+            [](const auto &left, const auto &right) {
+              return left.function < right.function;
             });
   return result;
 }

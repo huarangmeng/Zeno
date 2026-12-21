@@ -597,7 +597,8 @@ bool materializeControlFunction(
         }
         body.statements.push_back(
             {statementSpan,
-             HirLetStatement{pattern->second, annotation, *initializer}});
+             HirLetStatement{pattern->second, annotation, *initializer,
+                             statement.kind == StatementKind::Var}});
         break;
       }
       case StatementKind::Assignment:
@@ -1927,7 +1928,8 @@ buildPackageSemanticInput(const DeclarationGraph &declarations,
             }
             body.statements.push_back(
                 {statementSpan,
-                 HirLetStatement{pattern->second, annotation, *initializer}});
+                 HirLetStatement{pattern->second, annotation, *initializer,
+                                 statement.kind == StatementKind::Var}});
             break;
           }
           case StatementKind::Assignment: {

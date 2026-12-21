@@ -202,7 +202,7 @@ SemanticIrModule makeModule() {
 }
 
 void testContractShapeAndValidModule() {
-  static_assert(std::variant_size_v<HirExpressionPayload> == 16);
+  static_assert(std::variant_size_v<HirExpressionPayload> == 17);
   static_assert(std::variant_size_v<HirPatternPayload> == 8);
   static_assert(std::variant_size_v<MirProjection> == 5);
   static_assert(std::variant_size_v<MirOperand> == 4);

@@ -33,7 +33,7 @@ example removePrefix {
 
 ## 当前能运行什么
 
-CMake 构建 `zeno-stage0-core` 静态库、运行时及组件测试。需要 C++20、CMake 3.25+ 和 Threads。运行全部测试还需要 Clang 21，可通过 `-DZENO_LLVM_CLANG=/path/to/clang` 选择。
+CMake 构建 `zeno-stage0-core` 静态库、`zeno` 驱动、运行时及组件测试。需要 C++20、CMake 3.25+ 和 Threads。运行全部测试还需要 Clang 21，可通过 `-DZENO_LLVM_CLANG=/path/to/clang` 选择。
 
 ```sh
 cmake -S . -B build
@@ -41,4 +41,15 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-当前没有可执行的 `zeno` 驱动。文档中的语言命令是接口规范。`lib/zeno` 是内建声明，`examples` 和 `tests/spec` 是新前端的输入样本，CTest 不会编译它们。
+`zeno` 当前可执行 `manifest-check` 与 `package-check`（`Zeno.toml`/`Zeno.lock` 校验、本地工作区与包图解析）；`check`/`build`/`test`/`api` 已接入入口、包图加载与后端 LLVM/clang 链接调用框架，源码前端尚未接入。`lib/zeno` 是内建声明，`examples` 和 `tests/spec` 是新前端的输入样本。
+
+跨代规格与示例看板可直接运行：
+
+```sh
+python3 scripts/run_spec_tests.py --compiler build/zeno
+python3 scripts/run_spec_tests.py --compiler build/zeno \
+  --category manifest-pass --category manifest-fail --category package-fail
+scripts/verify_bootstrap.sh --zeno0 build/zeno
+```
+
+`lib/zeno` 的 SHA-256、`Char`/数值解析、Text 检索与 `MutSlice.sort`、`PathBuf` 等无 OS 依赖逻辑已用纯 Zeno 实现，对应 `tests/spec/compile-pass/stdlib*.zn` 会在前端接入后随统一驱动一起验收。

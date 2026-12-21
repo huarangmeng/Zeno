@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace zeno::stage0::semantic {
@@ -33,7 +34,16 @@ enum class OwnershipDiagnosticCode : std::uint8_t {
   InvalidControlFlowEdge,
   InvalidCleanupEdge,
   MissingCleanupEdge,
+  // v0.3 view, guard barrier and suspend-point diagnostics.
+  GuardAcrossSuspend,
+  LocalViewAcrossSuspend,
+  InvalidSuspendPoint,
+  GuardViewEscape,
+  LocalViewEscape,
 };
+
+[[nodiscard]] std::string_view
+ownershipDiagnosticErrorCode(OwnershipDiagnosticCode code);
 
 enum class OwnershipDiagnosticSeverity : std::uint8_t { Error };
 
@@ -90,6 +100,7 @@ struct OwnershipLoanState {
   AccessMode access = AccessMode::BorrowShared;
   MirBasicBlockId issuedAt;
   std::uint32_t statementIndex = 0;
+  bool guardBarrier = false;
 
   auto operator<=>(const OwnershipLoanState &) const = default;
 };

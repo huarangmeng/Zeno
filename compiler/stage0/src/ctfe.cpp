@@ -658,6 +658,11 @@ private:
               slot->second.state = SlotState::Uninitialized;
               slot->second.value.reset();
               return true;
+            },
+            [&](const MirSuspendStatement &) {
+              fail(CtfeDiagnosticCode::UnsupportedOperation, statement.span,
+                   "CTFE cannot evaluate an async suspension point");
+              return false;
             }},
         statement.payload);
   }

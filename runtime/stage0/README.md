@@ -36,9 +36,10 @@ for synchronous console/file IO (`zeno_stage0_io_*`), filesystem operations
 (`zeno_stage0_fs_*`), process argv/environment (`zeno_stage0_env_*`), child
 process execution (`zeno_stage0_proc_*`), and monotonic/wall clocks
 (`zeno_stage0_time_*`). Owned byte results use `zeno_stage0_host_buffer` and
-are freed with `zeno_stage0_host_buffer_free`. All stage0 C++ shims are
-transitional bootstrap scaffolds and are scheduled for retirement in Milestone
-M5 once `lib/zeno` implements the runtime directly in pure Zeno against OS C
+are freed with `zeno_stage0_host_buffer_free`. `host_os.cpp` implements this
+ABI on POSIX hosts (macOS and Linux). All stage0 C++ shims are transitional
+bootstrap scaffolds and are scheduled for retirement in Milestone M5 once
+`lib/zeno` implements the runtime directly in pure Zeno against OS C
 libraries.
 
 `zeno_stage0_bytes`, `zeno_stage0_source_location`,
@@ -86,6 +87,43 @@ The callback and context are borrowed by the new thread. Generated Zeno glue
 must move a heap-owned closure environment into the context, invoke and destroy
 it in the callback, and arrange result transfer separately before join.
 
+### Host OS contract
+
+- Text inputs (paths, program, arguments, environment keys/values, working
+  directory) are strict UTF-8 without embedded NUL; violations return
+  `INVALID_UTF8` or `INVALID_ARGUMENT`, and empty paths are invalid arguments.
+  OS strings copied into buffers or permission-checked (`read_dir` names,
+  `canonicalize`, `current_dir`, argv, environment values) are validated as
+  UTF-8. Every owned buffer is zeroed on error and on `host_buffer_free`; an
+  empty successful result still has a one-byte allocation.
+- `io_file_open` opens an existing file read-only; `io_file_create` creates or
+  truncates it write-only. `io_file_read` performs one POSIX read (zero at
+  EOF). Console and file writes retry short writes and `EINTR` until the whole
+  input is written. `io_file_flush` calls `fsync` on writable handles.
+- `fs_write_atomic` writes and `fsync`s a uniquely named sibling temporary
+  file in the target directory, then renames over the target; the temporary
+  file is unlinked on any failure. `fs_metadata` and `fs_exists` use `lstat`
+  so symlinks report `SYMLINK` and broken symlinks still exist.
+  `fs_read_dir` excludes `.` and `..`, populates each child path, classifies
+  entries with `lstat`, and sorts deterministically by UTF-8 byte order of
+  `entry.name`. `fs_remove_dir_all` unlinks symlinks without following them.
+- `env_init` borrows process argv; `env_argv_at` returns borrowed UTF-8 views.
+  `env_get_var` reports `found = 0` when absent and `INVALID_UTF8` for a
+  non-UTF-8 value. `proc_run` requires matching `abi_version` and zero reserved
+  fields, passes `argv[0] = program` followed by `args`, searches `PATH` for
+  slash-free programs (honoring a `PATH` override), inherits the parent
+  environment with last-wins overrides, and drains stdout/stderr concurrently
+  when capturing. Spawn errno maps `ENOENT`/`ENOTDIR` to `NOT_FOUND`,
+  `EACCES`/`EPERM` to `PERMISSION_DENIED`, and other failures to
+  `SPAWN_FAILED`; `waitpid` failure maps to `WAIT_FAILED`. Signal termination
+  sets `has_signal` and `signal_number` with `exit_code = 0`.
+- Time reads `CLOCK_MONOTONIC` nanoseconds and `CLOCK_REALTIME` seconds.
+- Errno mapping shared by the POSIX shim: `ENOENT -> NOT_FOUND`,
+  `EACCES`/`EPERM -> PERMISSION_DENIED`, `EEXIST`/`ENOTEMPTY -> ALREADY_EXISTS`,
+  `EILSEQ -> INVALID_UTF8`, `EINTR -> INTERRUPTED`, `EBADF -> CLOSED`,
+  `ENOMEM -> OUT_OF_MEMORY`, `EINVAL -> INVALID_ARGUMENT`, everything else to
+  `SYSTEM_ERROR`.
+
 ## Standalone smoke test
 
 Run the standalone checks from the repository root.
@@ -95,18 +133,19 @@ sh runtime/stage0/tests/run_smoke.sh
 ```
 
 The script uses `${CXX:-clang++}`, builds only under a temporary directory,
-checks the stable symbols with `nm`, compiles the trap backend with
+checks the stable symbols with `nm` (including all `io`/`fs`/`env`/`process`/
+`time` entries), compiles the trap backend with
 `-ffreestanding -fno-exceptions -fno-rtti`, and runs allocator, thread, abort,
-and trap tests. It leaves no build product in the repository.
+trap, and host OS tests. It leaves no build product in the repository.
 
 ## CMake and LLVM integration
 
 The top-level build now produces `zeno-stage0-runtime-hosted` and
 `zeno-stage0-runtime-freestanding` static libraries and runs the hosted smoke
-tests for allocator/failure/thread and collections through CTest. The hosted
-archive contains the collection storage implementation. The freestanding
-target contains only the trap backend and is compiled with freestanding,
-no-exception, and no-RTTI flags.
+tests for allocator/failure/thread, collections, sync/task, and host OS through
+CTest. The hosted archive contains the collection storage and POSIX `host_os`
+implementations. The freestanding target contains only the trap backend and is
+compiled with freestanding, no-exception, and no-RTTI flags.
 
 Driver integration selects runtime objects by recorded runtime need.
 
@@ -115,7 +154,9 @@ Driver integration selects runtime objects by recorded runtime need.
 - add `allocator.cpp` only for `runtimeNeeds=allocator` on hosted profiles;
 - add `thread.cpp` only for `runtimeNeeds=thread`, then link
   `Threads::Threads` (or the platform equivalent of `-pthread`);
-- add `failure_abort.cpp` only for hosted abort strategy.
+- add `failure_abort.cpp` only for hosted abort strategy;
+- add `host_os.cpp` (together with `allocator.cpp`) for hosted programs that
+  use `std.io`/`std.fs`/`std.env`/`std.process`/`std.time`.
 
 LLVM lowering should declare the names in the table verbatim with external C
 linkage and the target's C ABI. On the initial 64-bit targets, `size_t` lowers

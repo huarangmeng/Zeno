@@ -36,19 +36,6 @@ enum class OwnershipKind : std::uint8_t {
   Raw,
 };
 
-struct MirLocal {
-  MirLocalId id;
-  SourceSpan span;
-  std::string name;
-  HirTypeId type;
-  MirLocalKind kind = MirLocalKind::Temporary;
-  OwnershipKind ownership = OwnershipKind::Copy;
-  bool mutableStorage = false;
-  std::optional<MirDropFlagId> dropFlag;
-
-  auto operator<=>(const MirLocal &) const = default;
-};
-
 struct MirDerefProjection {
   auto operator<=>(const MirDerefProjection &) const = default;
 };
@@ -81,6 +68,16 @@ using MirProjection =
     std::variant<MirDerefProjection, MirFieldProjection, MirIndexProjection,
                  MirConstantIndexProjection, MirDowncastProjection>;
 
+struct MirSourcePlace {
+  MirLocalId local;
+  std::vector<MirProjection> projections;
+  // Guard views are source barriers: derived views lock the guard itself and
+  // never penetrate to the underlying Mutex storage.
+  bool guardBarrier = false;
+
+  auto operator<=>(const MirSourcePlace &) const = default;
+};
+
 struct MirPlace {
   SourceSpan span;
   MirLocalId local;
@@ -88,6 +85,24 @@ struct MirPlace {
   AccessMode access = AccessMode::Read;
 
   auto operator<=>(const MirPlace &) const = default;
+};
+
+struct MirLocal {
+  MirLocalId id;
+  SourceSpan span;
+  std::string name;
+  HirTypeId type;
+  MirLocalKind kind = MirLocalKind::Temporary;
+  OwnershipKind ownership = OwnershipKind::Copy;
+  bool mutableStorage = false;
+  std::optional<MirDropFlagId> dropFlag;
+  // v0.3 view/borrow classification for flow-sensitive checks.
+  HirViewKind viewKind = HirViewKind::None;
+  std::vector<MirSourcePlace> viewSources;
+  bool borrowPosition = false;
+  bool guardConsumed = false;
+
+  auto operator<=>(const MirLocal &) const = default;
 };
 
 struct MirCopyOperand {
@@ -210,10 +225,19 @@ struct MirDeinitStatement {
   auto operator<=>(const MirDeinitStatement &) const = default;
 };
 
+enum class MirSuspendKind : std::uint8_t { Await };
+
+// Explicit suspension point. Async state machines cannot move a live guard
+// view or a view/borrow into a local across this statement (E0507).
+struct MirSuspendStatement {
+  MirSuspendKind kind = MirSuspendKind::Await;
+  auto operator<=>(const MirSuspendStatement &) const = default;
+};
+
 using MirStatementPayload =
     std::variant<MirAssignStatement, MirStorageLiveStatement,
                  MirStorageDeadStatement, MirSetDropFlagStatement,
-                 MirDeinitStatement>;
+                 MirDeinitStatement, MirSuspendStatement>;
 
 struct MirStatement {
   SourceSpan span;
@@ -340,6 +364,7 @@ struct MirLoanFact {
   AccessMode access = AccessMode::BorrowShared;
   MirBasicBlockId issuedAt;
   MirBasicBlockId expiresAt;
+  bool guardBarrier = false;
   auto operator<=>(const MirLoanFact &) const = default;
 };
 
@@ -393,6 +418,7 @@ struct MirFunction {
   std::vector<MirBasicBlock> blocks;
   MirBasicBlockId entry;
   MirFunctionFacts facts;
+  bool isAsync = false;
 
   [[nodiscard]] const MirLocal *find(MirLocalId id) const;
   [[nodiscard]] const MirDropFlag *find(MirDropFlagId id) const;

@@ -1,0 +1,1156 @@
+#!/usr/bin/env python3
+"""跨代统一规格测试驱动（Stage 0 / Stage 1 / Stage 2 共用）。
+
+按 docs/CLI_CONTRACT.md 的退出码、JSON Lines 诊断协议与 tests/spec 标记格式，
+通过 `--compiler <path>` 驱动任意一代 `zeno` 驱动执行：
+
+  - tests/spec/compile-pass/*.zn          zeno test   --diagnostic-format json
+  - tests/spec/compile-fail/*.zn          zeno check  --diagnostic-format json
+  - tests/spec/manifest-pass/*.toml       zeno manifest-check
+  - tests/spec/manifest-fail/*.toml       zeno manifest-check
+  - tests/spec/package-pass/<case>/       zeno package-check
+  - tests/spec/package-fail/<case>/       zeno package-check
+  - tests/spec/codegen-* / incremental-*  专用入口未接入时显式标记为 skip
+  - examples/*.zn                         zeno test（hello.zn 额外 build + 运行核对）
+
+脚本只依赖 Python 3 标准库。默认从仓库根解析测试路径，也可用
+--spec-root / --examples-root 指向临时夹具以测试驱动本身。
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Optional, Sequence
+
+ROOT = Path(__file__).resolve().parent.parent
+
+EXPECTED_ERROR_RE = re.compile(r"expected-error(?:\[(E\d{4})\])?")
+DIAGNOSTIC_COMMAND_KINDS = {
+    "test",
+    "check",
+    "manifest-check",
+    "package-check",
+}
+NON_ERROR_SEVERITIES = {"warning", "note", "info", "hint"}
+
+# (分类目录名, 形态, 处理方式)
+SPEC_CATEGORIES: tuple[tuple[str, str, str], ...] = (
+    ("compile-pass", "zn-file", "pass"),
+    ("compile-fail", "zn-file", "fail"),
+    ("manifest-pass", "toml-file", "pass"),
+    ("manifest-fail", "toml-file", "fail"),
+    ("package-pass", "package-dir", "pass"),
+    ("package-fail", "package-dir", "fail"),
+    ("codegen-pass", "case-dir", "pending"),
+    ("codegen-fail", "case-dir", "pending"),
+    ("incremental-pass", "case-dir", "pending"),
+    ("incremental-fail", "case-dir", "pending"),
+)
+
+
+@dataclass(frozen=True)
+class ExpectedMarker:
+    file: Path
+    line: int
+    code: Optional[str]
+    text: str
+
+
+@dataclass
+class CommandRecord:
+    kind: str
+    argv: list[str]
+    returncode: Optional[int]
+    timed_out: bool
+    error: Optional[str]
+    stdout_sha256: str
+    stderr_tail: str
+    duration_ms: int
+    diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    protocol_errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CaseSpec:
+    category: str
+    name: str
+    path: Path
+    mode: str  # pass / fail / pending
+    shape: str
+    skip_reason: Optional[str] = None
+
+
+@dataclass
+class CaseResult:
+    category: str
+    name: str
+    path: str
+    status: str  # pass / fail / skip
+    reasons: list[str] = field(default_factory=list)
+    commands: list[CommandRecord] = field(default_factory=list)
+
+
+@dataclass
+class ProcessResult:
+    argv: list[str]
+    returncode: Optional[int]
+    stdout: bytes = b""
+    stderr: bytes = b""
+    timed_out: bool = False
+    error: Optional[str] = None
+    duration_ms: int = 0
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def decode_tail(data: bytes, limit: int = 4000) -> str:
+    text = data.decode("utf-8", errors="replace").strip()
+    if len(text) <= limit:
+        return text
+    return "...(truncated)...\n" + text[-limit:]
+
+
+def read_source(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return path.read_text(encoding="utf-8", errors="replace")
+
+
+def display_path(path: Path, root: Path = ROOT) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def compiler_arg(path: Path, root: Path = ROOT) -> str:
+    """尽量使用仓库相对路径，保证不同代编译器看到的逻辑路径一致。"""
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def resolve_executable(spec: str) -> tuple[Optional[str], Optional[str]]:
+    if not spec:
+        return None, "--compiler 不能为空"
+    candidate = Path(spec)
+    if candidate.exists():
+        if not candidate.is_file():
+            return None, f"编译器路径不是文件: {spec}"
+        resolved = str(candidate.resolve())
+        if not os.access(resolved, os.X_OK):
+            return None, f"编译器不可执行: {spec}"
+        return resolved, None
+    has_sep = os.sep in spec or (os.altsep is not None and os.altsep in spec)
+    if not has_sep:
+        found = shutil.which(spec)
+        if found:
+            return found, None
+    return None, f"找不到编译器: {spec}"
+
+
+def run_command(
+    argv: Sequence[str],
+    cwd: Path,
+    timeout: float,
+) -> ProcessResult:
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            list(argv),
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        elapsed = int((time.monotonic() - started) * 1000)
+        return ProcessResult(
+            argv=list(argv),
+            returncode=completed.returncode,
+            stdout=completed.stdout or b"",
+            stderr=completed.stderr or b"",
+            duration_ms=elapsed,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = int((time.monotonic() - started) * 1000)
+        return ProcessResult(
+            argv=list(argv),
+            returncode=None,
+            stdout=exc.stdout or b"",
+            stderr=exc.stderr or b"",
+            timed_out=True,
+            error=f"超时（{timeout:g}s）",
+            duration_ms=elapsed,
+        )
+    except OSError as exc:
+        elapsed = int((time.monotonic() - started) * 1000)
+        return ProcessResult(
+            argv=list(argv),
+            returncode=None,
+            timed_out=False,
+            error=f"无法执行命令: {exc}",
+            duration_ms=elapsed,
+        )
+
+
+def parse_diagnostics(raw: bytes) -> tuple[list[dict[str, Any]], list[str]]:
+    diagnostics: list[dict[str, Any]] = []
+    protocol_errors: list[str] = []
+    text = raw.decode("utf-8", errors="replace")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            value = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            protocol_errors.append(
+                f"stdout 第 {lineno} 行不是合法 JSON 诊断: {exc.msg}: {stripped[:160]}"
+            )
+            continue
+        if not isinstance(value, dict):
+            protocol_errors.append(
+                f"stdout 第 {lineno} 行不是 JSON 对象: {stripped[:160]}"
+            )
+            continue
+        version = value.get("schemaVersion")
+        if version is not None and version != 1:
+            protocol_errors.append(
+                f"stdout 第 {lineno} 行 schemaVersion={version!r}，期望 1"
+            )
+        diagnostics.append(value)
+    return diagnostics, protocol_errors
+
+
+def diagnostic_span(diag: dict[str, Any]) -> tuple[Optional[str], Optional[int]]:
+    span = diag.get("primarySpan")
+    if not isinstance(span, dict):
+        span = {}
+    raw_file = span.get("file", diag.get("file"))
+    raw_line = span.get("startLine", diag.get("line"))
+    file_value: Optional[str]
+    if raw_file is None:
+        file_value = None
+    else:
+        file_value = str(raw_file)
+    line_value: Optional[int]
+    try:
+        line_value = int(raw_line) if raw_line is not None else None
+    except (TypeError, ValueError):
+        line_value = None
+    return file_value, line_value
+
+
+def is_error_diagnostic(diag: dict[str, Any]) -> bool:
+    severity = str(diag.get("severity", "error")).lower()
+    return severity not in NON_ERROR_SEVERITIES
+
+
+def is_staged_diagnostic(diag: dict[str, Any]) -> bool:
+    return bool(diag.get("isStaged", False)) or bool(diag.get("feature"))
+
+
+def diagnostic_summary(diag: dict[str, Any]) -> str:
+    file_value, line_value = diagnostic_span(diag)
+    code = diag.get("code", "<no-code>")
+    message = diag.get("message", "")
+    location = file_value or "<unknown-file>"
+    if line_value is not None:
+        location += f":{line_value}"
+    if message:
+        return f"{code} at {location}: {message}"
+    return f"{code} at {location}"
+
+
+def paths_equivalent(
+    diag_file: Optional[str],
+    expected: Path,
+    root: Path,
+) -> bool:
+    # 契约要求配置错误指向清单；某些最小 driver 可能省略 file，
+    # 单文件检查时按目标文件匹配，避免误报协议细节。
+    if not diag_file:
+        return True
+    raw = str(diag_file).strip()
+    if not raw:
+        return True
+    normalized = raw.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    expected_abs = os.path.realpath(str(expected))
+    try:
+        expected_rel = expected.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        expected_rel = None
+
+    if normalized == expected_abs or normalized == str(expected):
+        return True
+    if expected_rel is not None and normalized == expected_rel:
+        return True
+
+    if os.path.isabs(normalized) or re.match(r"^[A-Za-z]:/", normalized):
+        if os.path.realpath(normalized) == expected_abs:
+            return True
+    else:
+        bases = [root, Path.cwd(), expected.parent]
+        try:
+            bases.append(Path.cwd())
+        except OSError:
+            pass
+        for base in bases:
+            try:
+                candidate = os.path.realpath(str((base / normalized).resolve()))
+            except OSError:
+                candidate = os.path.realpath(str(base / normalized))
+            if candidate == expected_abs:
+                return True
+
+    forms = {normalized}
+    if expected_rel is not None:
+        forms.add(expected_rel)
+    forms.add(str(expected))
+    forms.add(expected_abs)
+    for form in forms:
+        form_norm = form.replace("\\", "/")
+        if normalized == form_norm:
+            return True
+        if form_norm.endswith("/" + normalized):
+            return True
+        if normalized.endswith("/" + form_norm):
+            return True
+    # 许多编译器把清单/源码的 primarySpan.file 写成 basename；
+    # 若诊断给出了具体目录，则前面必须已通过绝对/相对/后缀路径校验。
+    if "/" not in normalized and normalized == expected.name:
+        return True
+    return False
+
+
+def extract_markers_from_text(path: Path, text: str) -> list[ExpectedMarker]:
+    markers: list[ExpectedMarker] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for match in EXPECTED_ERROR_RE.finditer(line):
+            markers.append(
+                ExpectedMarker(
+                    file=path,
+                    line=lineno,
+                    code=match.group(1),
+                    text=line.strip(),
+                )
+            )
+    return markers
+
+
+def extract_markers(path: Path, shape: str) -> list[ExpectedMarker]:
+    if shape == "package-dir":
+        markers: list[ExpectedMarker] = []
+        files = sorted(
+            (p for p in path.rglob("*") if p.is_file()),
+            key=lambda p: p.relative_to(path).as_posix(),
+        )
+        for file_path in files:
+            try:
+                text = read_source(file_path)
+            except OSError:
+                continue
+            markers.extend(extract_markers_from_text(file_path, text))
+        return markers
+    return extract_markers_from_text(path, read_source(path))
+
+
+def match_markers(
+    markers: Sequence[ExpectedMarker],
+    diagnostics: Sequence[dict[str, Any]],
+    root: Path,
+    *,
+    reject_staged: bool = False,
+) -> list[ExpectedMarker]:
+    error_diags = [
+        d
+        for d in diagnostics
+        if is_error_diagnostic(d)
+        and not (reject_staged and is_staged_diagnostic(d))
+    ]
+    used = [False] * len(error_diags)
+    unmatched: list[ExpectedMarker] = []
+    # 带错误码的标记优先匹配，避免同行无码标记吃掉唯一诊断。
+    indexed = list(enumerate(markers))
+    indexed.sort(key=lambda item: (item[1].code is None, item[1].line, item[0]))
+    for _, marker in indexed:
+        matched = False
+        for idx, diag in enumerate(error_diags):
+            if used[idx]:
+                continue
+            file_value, line_value = diagnostic_span(diag)
+            if line_value != marker.line:
+                continue
+            if marker.code is not None and str(diag.get("code", "")) != marker.code:
+                continue
+            if not paths_equivalent(file_value, marker.file, root):
+                continue
+            used[idx] = True
+            matched = True
+            break
+        if not matched:
+            unmatched.append(marker)
+    return unmatched
+
+
+def marker_label(marker: ExpectedMarker, root: Path) -> str:
+    code = f" {marker.code}" if marker.code else ""
+    return f"{display_path(marker.file, root)}:{marker.line}{code}"
+
+
+def make_command_record(
+    kind: str,
+    result: ProcessResult,
+    parse_json: bool,
+) -> CommandRecord:
+    if parse_json:
+        diagnostics, protocol_errors = parse_diagnostics(result.stdout)
+    else:
+        diagnostics, protocol_errors = [], []
+    return CommandRecord(
+        kind=kind,
+        argv=result.argv,
+        returncode=result.returncode,
+        timed_out=result.timed_out,
+        error=result.error,
+        stdout_sha256=sha256_hex(result.stdout),
+        stderr_tail=decode_tail(result.stderr),
+        duration_ms=result.duration_ms,
+        diagnostics=diagnostics,
+        protocol_errors=protocol_errors,
+    )
+
+
+def invocation_error(record: CommandRecord) -> Optional[str]:
+    if record.error:
+        return record.error
+    if record.timed_out:
+        return "命令超时"
+    if record.returncode is None:
+        return "命令未正常退出"
+    return None
+
+
+def check_protocol(record: CommandRecord, reasons: list[str]) -> None:
+    for message in record.protocol_errors:
+        reasons.append(f"{record.kind}: {message}")
+
+
+def check_zero_errors(record: CommandRecord, reasons: list[str]) -> None:
+    errors = [d for d in record.diagnostics if is_error_diagnostic(d)]
+    if errors:
+        shown = "; ".join(diagnostic_summary(d) for d in errors[:4])
+        if len(errors) > 4:
+            shown += f"; ...(+{len(errors) - 4})"
+        reasons.append(f"{record.kind}: 出现 {len(errors)} 条 error 诊断: {shown}")
+
+
+def run_diag_command(
+    compiler: str,
+    subcommand: str,
+    target: Path,
+    timeout: float,
+    root: Path,
+    *,
+    parse_json: bool = True,
+) -> CommandRecord:
+    argv = [
+        compiler,
+        subcommand,
+        compiler_arg(target, root),
+        "--diagnostic-format",
+        "json",
+    ]
+    result = run_command(argv, root, timeout)
+    return make_command_record(subcommand, result, parse_json)
+
+
+def check_command_success(
+    record: CommandRecord,
+    reasons: list[str],
+    *,
+    expected_exit: int = 0,
+    check_json: bool = True,
+) -> None:
+    err = invocation_error(record)
+    if err is not None:
+        reasons.append(f"{record.kind}: {err}")
+        return
+    if record.returncode != expected_exit:
+        suffix = f"; stderr: {record.stderr_tail}" if record.stderr_tail else ""
+        reasons.append(
+            f"{record.kind}: 退出码 {record.returncode}，期望 {expected_exit}{suffix}"
+        )
+    if check_json:
+        check_protocol(record, reasons)
+        if expected_exit == 0:
+            check_zero_errors(record, reasons)
+
+
+def check_fail_command(
+    record: CommandRecord,
+    markers: Sequence[ExpectedMarker],
+    root: Path,
+    reasons: list[str],
+    *,
+    reject_staged: bool = False,
+) -> None:
+    err = invocation_error(record)
+    if err is not None:
+        reasons.append(f"{record.kind}: {err}")
+        return
+    if record.returncode != 1:
+        suffix = f"; stderr: {record.stderr_tail}" if record.stderr_tail else ""
+        reasons.append(
+            f"{record.kind}: 退出码 {record.returncode}，期望 1（源码/清单/包检查失败）{suffix}"
+        )
+    check_protocol(record, reasons)
+    if not markers:
+        reasons.append(f"{record.kind}: 夹具中没有 expected-error 标记")
+        return
+    unmatched = match_markers(
+        markers, record.diagnostics, root, reject_staged=reject_staged
+    )
+    if unmatched:
+        details = ", ".join(marker_label(m, root) for m in unmatched[:6])
+        if len(unmatched) > 6:
+            details += f", ...(+{len(unmatched) - 6})"
+        reasons.append(f"{record.kind}: 缺少同行同码 error 诊断: {details}")
+        errors = [d for d in record.diagnostics if is_error_diagnostic(d)]
+        staged = [d for d in errors if is_staged_diagnostic(d)]
+        if reject_staged and staged:
+            reasons.append(
+                f"{record.kind}: 不允许用 staged/未实现诊断通过 compile-fail: "
+                + "; ".join(diagnostic_summary(d) for d in staged[:3])
+            )
+        if errors:
+            got = "; ".join(diagnostic_summary(d) for d in errors[:4])
+            reasons.append(f"{record.kind}: 实际诊断: {got}")
+        else:
+            reasons.append(f"{record.kind}: 未产生任何 error 诊断")
+
+
+def hello_expected_stdout(path: Path) -> bytes:
+    """从 hello.zn 提取 println 字面量；解析失败时回退到契约固定文本。"""
+    source = read_source(path)
+    match = re.search(r'io\.println\("((?:[^"\\]|\\.)*)"\)', source)
+    if match:
+        raw = match.group(1)
+        try:
+            value = ast.literal_eval('"' + raw + '"')
+            if isinstance(value, str):
+                return (value + "\n").encode("utf-8")
+        except (SyntaxError, ValueError):
+            pass
+    return b"Hello, Zeno!\n"
+
+
+def run_example_case(
+    compiler: str,
+    case: CaseSpec,
+    timeout: float,
+    root: Path,
+) -> CaseResult:
+    reasons: list[str] = []
+    commands: list[CommandRecord] = []
+
+    test_argv = [compiler, "test", compiler_arg(case.path, root)]
+    test_result = run_command(test_argv, root, timeout)
+    test_record = make_command_record("test", test_result, parse_json=False)
+    commands.append(test_record)
+    err = invocation_error(test_record)
+    if err is not None:
+        reasons.append(f"test: {err}")
+    elif test_record.returncode != 0:
+        suffix = (
+            f"; stderr: {test_record.stderr_tail}" if test_record.stderr_tail else ""
+        )
+        reasons.append(f"test: 退出码 {test_record.returncode}，期望 0{suffix}")
+
+    if case.path.name == "hello.zn":
+        expected = hello_expected_stdout(case.path)
+        run_outputs: dict[str, bytes] = {}
+        with tempfile.TemporaryDirectory(prefix="zeno-spec-hello-") as temp_dir:
+            temp_root = Path(temp_dir)
+            target_rel = compiler_arg(case.path, root)
+            for mode, release in (("dev", False), ("release", True)):
+                output_path = temp_root / f"hello-{mode}"
+                build_argv = [compiler, "build", target_rel]
+                if release:
+                    build_argv.append("--release")
+                build_argv.extend(["--emit", "bin", "-o", str(output_path)])
+                build_result = run_command(build_argv, root, timeout)
+                build_record = make_command_record(
+                    f"build-{mode}", build_result, parse_json=False
+                )
+                commands.append(build_record)
+                build_err = invocation_error(build_record)
+                if build_err is not None:
+                    reasons.append(f"build-{mode}: {build_err}")
+                    continue
+                if build_record.returncode != 0:
+                    suffix = (
+                        f"; stderr: {build_record.stderr_tail}"
+                        if build_record.stderr_tail
+                        else ""
+                    )
+                    reasons.append(
+                        f"build-{mode}: 退出码 {build_record.returncode}，期望 0{suffix}"
+                    )
+                    continue
+                if not output_path.is_file():
+                    reasons.append(f"build-{mode}: 未生成产物 {output_path}")
+                    continue
+                if not os.access(str(output_path), os.X_OK):
+                    reasons.append(f"build-{mode}: 产物不可执行 {output_path}")
+                    continue
+                run_result = run_command([str(output_path)], temp_root, timeout)
+                run_record = make_command_record(
+                    f"run-{mode}", run_result, parse_json=False
+                )
+                commands.append(run_record)
+                run_err = invocation_error(run_record)
+                if run_err is not None:
+                    reasons.append(f"run-{mode}: {run_err}")
+                    continue
+                if run_record.returncode != 0:
+                    reasons.append(
+                        f"run-{mode}: 退出码 {run_record.returncode}，期望 0; stderr: {run_record.stderr_tail}"
+                    )
+                run_outputs[mode] = run_result.stdout
+                if run_result.stdout != expected:
+                    reasons.append(
+                        "run-{}: stdout={!r}，期望 {!r}".format(
+                            mode,
+                            run_result.stdout.decode("utf-8", errors="replace"),
+                            expected.decode("utf-8", errors="replace"),
+                        )
+                    )
+        if "dev" in run_outputs and "release" in run_outputs:
+            if run_outputs["dev"] != run_outputs["release"]:
+                reasons.append("hello.zn: Dev 与 Release 的运行输出不一致")
+
+    return CaseResult(
+        category=case.category,
+        name=case.name,
+        path=display_path(case.path, root),
+        status="pass" if not reasons else "fail",
+        reasons=reasons,
+        commands=commands,
+    )
+
+
+def execute_case(
+    compiler: str,
+    case: CaseSpec,
+    timeout: float,
+    root: Path,
+) -> CaseResult:
+    if case.skip_reason is not None:
+        return CaseResult(
+            category=case.category,
+            name=case.name,
+            path=display_path(case.path, root),
+            status="skip",
+            reasons=[case.skip_reason],
+        )
+
+    if case.category == "examples":
+        return run_example_case(compiler, case, timeout, root)
+
+    reasons: list[str] = []
+    commands: list[CommandRecord] = []
+    markers: list[ExpectedMarker] = []
+
+    if case.mode == "fail":
+        markers = extract_markers(case.path, case.shape)
+
+    if case.category in ("compile-pass", "compile-fail"):
+        subcommand = "test" if case.category == "compile-pass" else "check"
+        record = run_diag_command(
+            compiler, subcommand, case.path, timeout, root, parse_json=True
+        )
+        commands.append(record)
+        if case.mode == "pass":
+            check_command_success(record, reasons, expected_exit=0, check_json=True)
+        else:
+            check_fail_command(
+                record,
+                markers,
+                root,
+                reasons,
+                reject_staged=(case.category == "compile-fail"),
+            )
+    elif case.category in ("manifest-pass", "manifest-fail"):
+        record = run_diag_command(
+            compiler, "manifest-check", case.path, timeout, root, parse_json=True
+        )
+        commands.append(record)
+        if case.mode == "pass":
+            check_command_success(record, reasons, expected_exit=0, check_json=True)
+        else:
+            check_fail_command(record, markers, root, reasons)
+    elif case.category in ("package-pass", "package-fail"):
+        record = run_diag_command(
+            compiler, "package-check", case.path, timeout, root, parse_json=True
+        )
+        commands.append(record)
+        if case.mode == "pass":
+            check_command_success(record, reasons, expected_exit=0, check_json=True)
+        else:
+            check_fail_command(record, markers, root, reasons)
+    else:
+        reasons.append(f"未知测试类别: {case.category}")
+
+    return CaseResult(
+        category=case.category,
+        name=case.name,
+        path=display_path(case.path, root),
+        status="pass" if not reasons else "fail",
+        reasons=reasons,
+        commands=commands,
+    )
+
+
+def discover_cases(
+    spec_root: Path,
+    examples_root: Path,
+    include_examples: bool,
+    filters: Sequence[str],
+    excludes: Sequence[str],
+    categories: Sequence[str] = (),
+) -> list[CaseSpec]:
+    cases: list[CaseSpec] = []
+    for category, shape, mode in SPEC_CATEGORIES:
+        category_dir = spec_root / category
+        if not category_dir.is_dir():
+            continue
+        if mode == "pending":
+            pending_reason = (
+                "专用检查入口尚未接入（M2–M4）；TOML 期望断言待 "
+                f"{category} 专用子命令接入后验收"
+            )
+            for entry in sorted(category_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_file() and entry.suffix == ".toml":
+                    cases.append(
+                        CaseSpec(
+                            category=category,
+                            name=entry.name,
+                            path=entry,
+                            mode="pending",
+                            shape="toml-file",
+                            skip_reason=pending_reason,
+                        )
+                    )
+                    continue
+                if not entry.is_dir():
+                    continue
+                toml_files = sorted(entry.glob("*.toml"))
+                if not toml_files:
+                    continue
+                cases.append(
+                    CaseSpec(
+                        category=category,
+                        name=entry.name,
+                        path=entry,
+                        mode="pending",
+                        shape="case-dir",
+                        skip_reason=pending_reason,
+                    )
+                )
+            continue
+        if shape in ("zn-file", "toml-file"):
+            pattern = "*.zn" if shape == "zn-file" else "*.toml"
+            for file_path in sorted(category_dir.glob(pattern), key=lambda p: p.name):
+                cases.append(
+                    CaseSpec(
+                        category=category,
+                        name=file_path.name,
+                        path=file_path,
+                        mode=mode,
+                        shape=shape,
+                    )
+                )
+        elif shape == "package-dir":
+            for entry in sorted(category_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_dir():
+                    continue
+                if not (
+                    (entry / "Zeno.toml").exists() or (entry / "Zeno.lock").exists()
+                ):
+                    continue
+                cases.append(
+                    CaseSpec(
+                        category=category,
+                        name=entry.name,
+                        path=entry,
+                        mode=mode,
+                        shape=shape,
+                    )
+                )
+    if include_examples and examples_root.is_dir():
+        for file_path in sorted(examples_root.glob("*.zn"), key=lambda p: p.name):
+            cases.append(
+                CaseSpec(
+                    category="examples",
+                    name=file_path.name,
+                    path=file_path,
+                    mode="pass",
+                    shape="example",
+                )
+            )
+
+    filtered: list[CaseSpec] = []
+    allowed_categories = {item.lower() for item in categories}
+    for case in cases:
+        if allowed_categories and case.category.lower() not in allowed_categories:
+            continue
+        label = f"{case.category}/{case.name}"
+        haystack = label.lower()
+        rel = display_path(case.path)
+        if any(term.lower() not in haystack and term.lower() not in rel.lower() for term in filters):
+            continue
+        if any(term.lower() in haystack or term.lower() in rel.lower() for term in excludes):
+            continue
+        filtered.append(case)
+    return filtered
+
+
+def run_suite(
+    compiler: str,
+    cases: Sequence[CaseSpec],
+    timeout: float,
+    root: Path,
+) -> list[CaseResult]:
+    results: list[CaseResult] = []
+    for case in cases:
+        results.append(execute_case(compiler, case, timeout, root))
+    return results
+
+
+def diagnostic_command_sequence(result: CaseResult) -> list[tuple[str, Optional[int], str]]:
+    seq: list[tuple[str, Optional[int], str]] = []
+    for command in result.commands:
+        if command.kind in DIAGNOSTIC_COMMAND_KINDS:
+            seq.append((command.kind, command.returncode, command.stdout_sha256))
+    return seq
+
+
+def compare_suites(
+    baseline: Sequence[CaseResult],
+    candidate: Sequence[CaseResult],
+) -> list[str]:
+    baseline_map = {(c.category, c.name, c.path): c for c in baseline}
+    candidate_map = {(c.category, c.name, c.path): c for c in candidate}
+    mismatches: list[str] = []
+    for key in sorted(set(baseline_map) | set(candidate_map)):
+        label = f"{key[0]}/{key[1]}"
+        if key not in baseline_map:
+            mismatches.append(f"{label}: 仅后一个编译器发现了该用例")
+            continue
+        if key not in candidate_map:
+            mismatches.append(f"{label}: 后一个编译器缺少该用例")
+            continue
+        left = baseline_map[key]
+        right = candidate_map[key]
+        if left.status != right.status:
+            mismatches.append(
+                f"{label}: 状态不一致（{left.status} != {right.status}）"
+            )
+        if not left.path.startswith("tests/spec/"):
+            continue
+        left_seq = diagnostic_command_sequence(left)
+        right_seq = diagnostic_command_sequence(right)
+        if left_seq != right_seq:
+            mismatches.append(
+                f"{label}: JSON 诊断输出或退出码不一致（{left_seq} != {right_seq}）"
+            )
+    return mismatches
+
+
+def category_stats(results: Sequence[CaseResult]) -> list[dict[str, Any]]:
+    order: list[str] = []
+    stats: dict[str, dict[str, Any]] = {}
+    for result in results:
+        if result.category not in stats:
+            stats[result.category] = {
+                "category": result.category,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "total": 0,
+            }
+            order.append(result.category)
+        entry = stats[result.category]
+        entry["total"] += 1
+        if result.status == "pass":
+            entry["passed"] += 1
+        elif result.status == "fail":
+            entry["failed"] += 1
+        else:
+            entry["skipped"] += 1
+    return [stats[name] for name in order]
+
+
+def build_report(
+    compiler_display: str,
+    results: Sequence[CaseResult],
+    diff_compiler: Optional[str],
+    diff_mismatches: Sequence[str],
+) -> dict[str, Any]:
+    categories = category_stats(results)
+    totals = {
+        "passed": sum(item["passed"] for item in categories),
+        "failed": sum(item["failed"] for item in categories),
+        "skipped": sum(item["skipped"] for item in categories),
+        "total": sum(item["total"] for item in categories),
+    }
+    runnable = totals["passed"] + totals["failed"]
+    totals["runnable"] = runnable
+    totals["passRate"] = (
+        round(totals["passed"] / runnable, 6) if runnable else None
+    )
+    return {
+        "schemaVersion": 1,
+        "tool": "zeno-run-spec-tests",
+        "compiler": compiler_display,
+        "diffCompiler": diff_compiler,
+        "categories": categories,
+        "totals": totals,
+        "cases": [asdict(result) for result in results],
+        "diffMismatches": list(diff_mismatches),
+    }
+
+
+def display_name(result: CaseResult) -> str:
+    return f"{result.category}/{result.name}"
+
+
+def print_dashboard(report: dict[str, Any], results: Sequence[CaseResult]) -> None:
+    failures = [r for r in results if r.status == "fail"]
+    if failures:
+        print("失败详情：")
+        for result in failures:
+            print(f"  FAIL {display_name(result)} ({result.path})")
+            for reason in result.reasons:
+                for line in reason.splitlines() or [""]:
+                    print(f"    - {line}")
+        print()
+
+    if report.get("diffMismatches"):
+        print("跨代差分不一致：")
+        for mismatch in report["diffMismatches"]:
+            print(f"  - {mismatch}")
+        print()
+
+    print("Zeno 规格与示例测试看板")
+    print(f"compiler: {report['compiler']}")
+    if report.get("diffCompiler"):
+        print(f"diff compiler: {report['diffCompiler']}")
+    header = f"{'Category':<24} {'Pass':>5} {'Fail':>5} {'Skip':>5} {'Total':>6} {'Rate':>8}"
+    print(header)
+    print("-" * len(header))
+    for item in report["categories"]:
+        runnable = item["passed"] + item["failed"]
+        rate = f"{item['passed'] * 100.0 / runnable:.1f}%" if runnable else "-"
+        print(
+            f"{item['category']:<24} {item['passed']:>5} {item['failed']:>5} "
+            f"{item['skipped']:>5} {item['total']:>6} {rate:>8}"
+        )
+    print("-" * len(header))
+    totals = report["totals"]
+    overall_rate = (
+        f"{totals['passRate'] * 100.0:.1f}%"
+        if totals["passRate"] is not None
+        else "-"
+    )
+    print(
+        f"{'TOTAL':<24} {totals['passed']:>5} {totals['failed']:>5} "
+        f"{totals['skipped']:>5} {totals['total']:>6} {overall_rate:>8}"
+    )
+    if totals["skipped"]:
+        print(
+            f"通过率按已执行用例计算：{totals['passed']}/{totals['runnable']} "
+            f"= {overall_rate}（另有 {totals['skipped']} 项待 M2–M4 接入）"
+        )
+    else:
+        print(
+            f"通过率：{totals['passed']}/{totals['runnable']} = {overall_rate}"
+        )
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "跨代统一 Zeno 规格测试驱动：按 CLI_CONTRACT 运行 tests/spec 与 examples，"
+            "支持 manifest-*/package-* 直接验收并输出去重后的通过率看板。"
+        )
+    )
+    parser.add_argument(
+        "--compiler",
+        required=True,
+        help="编译器可执行文件路径（zeno0 / zeno1 / zeno2 或任意一代驱动）",
+    )
+    parser.add_argument(
+        "--spec-root",
+        default=str(ROOT / "tests" / "spec"),
+        help="tests/spec 根目录（默认仓库内 tests/spec，便于夹具自测）",
+    )
+    parser.add_argument(
+        "--examples-root",
+        default=str(ROOT / "examples"),
+        help="examples 根目录（默认仓库内 examples）",
+    )
+    parser.add_argument(
+        "--no-examples",
+        action="store_true",
+        help="不运行 examples/*.zn",
+    )
+    parser.add_argument(
+        "--filter",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="只运行路径/类别包含 TEXT 的用例，可重复指定（AND 关系）",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="跳过路径/类别包含 TEXT 的用例，可重复指定",
+    )
+    parser.add_argument(
+        "--category",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help=(
+            "只运行指定类别（compile-pass/compile-fail/manifest-pass/manifest-fail/"
+            "package-fail/codegen-*/incremental-*/examples），可重复指定"
+        ),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="单条命令超时秒数（默认 120）",
+    )
+    parser.add_argument(
+        "--report",
+        metavar="PATH",
+        help="将结构化 JSON 报告写入 PATH（供 verify_bootstrap.sh/CI 看板消费）",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="stdout 输出 JSON 报告而不是文本看板",
+    )
+    parser.add_argument(
+        "--diff-compiler",
+        metavar="PATH",
+        help="额外运行另一个编译器，并逐用例比较测试/检查 JSON 诊断字节（跨代差分）",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="不输出文本看板（默认仍输出；与 --json/--report 配合使用）",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.timeout <= 0:
+        print("错误: --timeout 必须大于 0", file=sys.stderr)
+        return 2
+
+    compiler_exe, error = resolve_executable(args.compiler)
+    if error is not None or compiler_exe is None:
+        print(f"参数错误: {error}", file=sys.stderr)
+        return 2
+
+    diff_exe: Optional[str] = None
+    if args.diff_compiler:
+        diff_exe, diff_error = resolve_executable(args.diff_compiler)
+        if diff_error is not None or diff_exe is None:
+            print(f"参数错误: {diff_error}", file=sys.stderr)
+            return 2
+
+    spec_root = Path(args.spec_root)
+    if not spec_root.is_absolute():
+        spec_root = (Path.cwd() / spec_root).resolve()
+    examples_root = Path(args.examples_root)
+    if not examples_root.is_absolute():
+        examples_root = (Path.cwd() / examples_root).resolve()
+
+    cases = discover_cases(
+        spec_root=spec_root,
+        examples_root=examples_root,
+        include_examples=not args.no_examples,
+        filters=args.filter,
+        excludes=args.exclude,
+        categories=args.category,
+    )
+    if not cases:
+        print("错误: 没有发现可运行的规格/示例用例（检查 --spec-root/--examples-root/--filter）", file=sys.stderr)
+        return 2
+
+    results = run_suite(compiler_exe, cases, args.timeout, ROOT)
+
+    diff_mismatches: list[str] = []
+    if diff_exe is not None:
+        diff_results = run_suite(diff_exe, cases, args.timeout, ROOT)
+        diff_mismatches = compare_suites(results, diff_results)
+
+    report = build_report(
+        compiler_display=args.compiler,
+        results=results,
+        diff_compiler=args.diff_compiler,
+        diff_mismatches=diff_mismatches,
+    )
+
+    if args.report:
+        report_path = Path(args.report)
+        try:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"错误: 无法写入报告 {report_path}: {exc}", file=sys.stderr)
+            return 2
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif not args.quiet:
+        print_dashboard(report, results)
+
+    failed = report["totals"]["failed"]
+    if failed or diff_mismatches:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

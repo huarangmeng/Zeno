@@ -1166,6 +1166,59 @@ private:
             [&](HirReturnExpression &value) {
               if (value.value)
                 value.value = cloneExpression(*value.value, context);
+              std::visit(
+                  Overloaded{
+                      [&](std::monostate &) {},
+                      [&](HirWhileExpression &control) {
+                        control.condition =
+                            cloneExpression(control.condition, context);
+                        control.body = cloneBody(control.body, context);
+                      },
+                      [&](HirForExpression &control) {
+                        control.itemPattern =
+                            clonePattern(control.itemPattern, context);
+                        control.iterator.iteratorPattern =
+                            clonePattern(control.iterator.iteratorPattern,
+                                         context);
+                        control.iterator.initialize =
+                            cloneExpression(control.iterator.initialize, context);
+                        control.iterator.hasNext =
+                            cloneExpression(control.iterator.hasNext, context);
+                        control.iterator.next =
+                            cloneExpression(control.iterator.next, context);
+                        control.body = cloneBody(control.body, context);
+                      },
+                      [&](HirTryExpression &control) {
+                        control.source =
+                            cloneExpression(control.source, context);
+                        control.isSuccess =
+                            cloneExpression(control.isSuccess, context);
+                        control.success.pattern =
+                            clonePattern(control.success.pattern, context);
+                        control.success.value =
+                            cloneExpression(control.success.value, context);
+                        control.success.body =
+                            cloneBody(control.success.body, context);
+                        std::visit(
+                            Overloaded{
+                                [&](HirTryBranch &branch) {
+                                  branch.pattern =
+                                      clonePattern(branch.pattern, context);
+                                  branch.value =
+                                      cloneExpression(branch.value, context);
+                                  branch.body = cloneBody(branch.body, context);
+                                },
+                                [&](HirTryPropagation &propagation) {
+                                  propagation.value = cloneExpression(
+                                      propagation.value, context);
+                                }},
+                            control.error);
+                      },
+                      [&](const auto &) {}},
+                  value.control);
+            },
+            [&](HirAwaitExpression &value) {
+              value.value = cloneExpression(value.value, context);
             }},
         clone.payload);
     result_.module.hir.expressions.push_back(std::move(clone));
@@ -1299,7 +1352,8 @@ private:
                               [](MirSetDropFlagStatement &) {},
                               [&](MirDeinitStatement &value) {
                                 substitutePlace(value.place, context);
-                              }},
+                              },
+                              [](MirSuspendStatement &) {}},
                    statement.payload);
       }
       std::visit(Overloaded{[](MirGotoTerminator &) {},

@@ -2,11 +2,13 @@
 
 ## 今天能执行的检查
 
-按 [自举路线](BOOTSTRAP.md) 配置构建并运行 CTest。编译器组件共 23 项，运行时 3 项。前者从结构化节点或原生接口开始，后者检查宿主分配和失败路径、集合、同步与任务。测试目标在 Release 下也要执行断言中的检查。通过这些检查只能证明已接入组件符合对应测试。
+按 [自举路线](BOOTSTRAP.md) 配置构建并运行 CTest。编译器与 CLI 测试共 28 项（含词法/语法前端、清单与包图、借用/视图/效果/事实系统、HIR/MIR/LLVM 与 CLI 规格测试），运行时 4 项（宿主分配和失败路径、集合、同步与任务、宿主 OS ABI）。测试目标在 Release 下也要执行断言中的检查。通过这些检查只能证明已接入组件符合对应测试。
 
 ## 源码前端的验收输入
 
-[tests/spec](../tests/spec) 下的目录描述预期行为。当前没有执行这些文件的源码驱动。每个独立 `.zn` 文件在隔离模块中检查，默认 hosted，`compile-pass` 应通过检查和文件中的 `example`。`compile-fail` 必须在标记行报告 `expected-error[E....]`，不能靠其他错误、崩溃或未实现诊断通过。机器诊断按 [编译协议](COMPILATION.md) 校验。
+[tests/spec](../tests/spec) 下的目录描述预期行为。统一跨代驱动位于 [scripts/run_spec_tests.py](../scripts/run_spec_tests.py)，以 `--compiler <path>` 运行全部 `tests/spec` 与 `examples` 并输出通过率看板；在完整源码前端接入前，可先用 `--category manifest-pass --category manifest-fail --category package-fail` 验收包与清单。三代不动点构建与逐代诊断差分由 [scripts/verify_bootstrap.sh](../scripts/verify_bootstrap.sh) 执行。
+
+每个独立 `.zn` 文件在隔离模块中检查，默认 hosted，`compile-pass` 应通过检查和文件中的 `example`。`compile-fail` 必须在标记行报告 `expected-error[E....]`，不能靠其他错误、崩溃或未实现诊断通过。机器诊断按 [编译协议](COMPILATION.md) 校验。
 
 | 类别 | 关键断言 |
 | --- | --- |

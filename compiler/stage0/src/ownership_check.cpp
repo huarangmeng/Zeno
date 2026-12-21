@@ -1,5 +1,7 @@
 #include "ownership_check.h"
 
+#include "hir_semantics.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <deque>
@@ -10,6 +12,38 @@
 #include <variant>
 
 namespace zeno::stage0::semantic {
+
+std::string_view ownershipDiagnosticErrorCode(OwnershipDiagnosticCode code) {
+  switch (code) {
+  case OwnershipDiagnosticCode::UseAfterMove:
+    return "E0401";
+  case OwnershipDiagnosticCode::UseOfUninitialized:
+  case OwnershipDiagnosticCode::UseOfPossiblyUninitialized:
+  case OwnershipDiagnosticCode::BorrowOfUninitialized:
+  case OwnershipDiagnosticCode::DropOfUninitialized:
+    return "E0404";
+  case OwnershipDiagnosticCode::OwnedValueNotDropped:
+  case OwnershipDiagnosticCode::ReturnValueNotInitialized:
+    return "E0405";
+  case OwnershipDiagnosticCode::GuardAcrossSuspend:
+  case OwnershipDiagnosticCode::LocalViewAcrossSuspend:
+  case OwnershipDiagnosticCode::InvalidSuspendPoint:
+    return "E0507";
+  case OwnershipDiagnosticCode::GuardViewEscape:
+  case OwnershipDiagnosticCode::LocalViewEscape:
+    return "E0502";
+  case OwnershipDiagnosticCode::ReadWhileMutablyBorrowed:
+  case OwnershipDiagnosticCode::WriteWhileBorrowed:
+  case OwnershipDiagnosticCode::MoveWhileBorrowed:
+  case OwnershipDiagnosticCode::ConflictingBorrow:
+  case OwnershipDiagnosticCode::StorageDeadWhileBorrowed:
+  case OwnershipDiagnosticCode::DropWhileBorrowed:
+    return "E0501";
+  default:
+    return "E0406";
+  }
+}
+
 namespace {
 
 template <class... Ts> struct Overloaded : Ts... {
@@ -30,6 +64,7 @@ struct LoanKey {
   AccessMode access = AccessMode::BorrowShared;
   MirBasicBlockId issuedAt;
   std::uint32_t statementIndex = 0;
+  bool guardBarrier = false;
 
   auto operator<=>(const LoanKey &) const = default;
 };
@@ -46,6 +81,8 @@ struct State {
   std::vector<std::uint8_t> places;
   std::vector<std::uint8_t> dropFlags;
   std::set<LoanKey> loans;
+  // Flow-sensitive provenance of view/borrow values held in locals.
+  std::map<MirLocalId, std::set<MirSourcePlace>> viewTaints;
 
   auto operator<=>(const State &) const = default;
 };
@@ -115,6 +152,8 @@ State joinStates(const State &left, const State &right) {
   for (std::size_t index = 0; index < joined.dropFlags.size(); ++index)
     joined.dropFlags[index] |= right.dropFlags[index];
   joined.loans.insert(right.loans.begin(), right.loans.end());
+  for (const auto &[local, sources] : right.viewTaints)
+    joined.viewTaints[local].insert(sources.begin(), sources.end());
   return joined;
 }
 
@@ -240,6 +279,45 @@ private:
   std::map<PlaceKey, std::size_t> placeIndexes_;
   std::vector<OwnershipDiagnostic> diagnostics_;
 
+  HirViewKind viewKindOf(MirLocalId id) const {
+    const auto found = locals_.find(id);
+    if (found == locals_.end())
+      return HirViewKind::None;
+    if (found->second->viewKind != HirViewKind::None)
+      return found->second->viewKind;
+    if (hir_.find(found->second->type) == nullptr)
+      return HirViewKind::None;
+    return queryHirTypeFacts(hir_, found->second->type).view;
+  }
+
+  MirSourcePlace sourcePlaceFor(const MirPlace &place) const {
+    return {place.local, place.projections,
+            viewKindOf(place.local) == HirViewKind::Guard};
+  }
+
+  std::set<MirSourcePlace> taintsOfPlace(const MirPlace &place,
+                                         const State &state) const {
+    if (const auto found = state.viewTaints.find(place.local);
+        found != state.viewTaints.end() && !found->second.empty())
+      return found->second;
+    return {sourcePlaceFor(place)};
+  }
+
+  bool isLocalAvailable(const State &state, MirLocalId local) const {
+    const auto found = placeIndexes_.find(PlaceKey{local, {}});
+    if (found == placeIndexes_.end())
+      return false;
+    return hasAvailableAlternative(state.places[found->second]);
+  }
+
+  void setTaints(State &state, MirLocalId local,
+                 std::set<MirSourcePlace> taints) const {
+    if (taints.empty())
+      state.viewTaints.erase(local);
+    else
+      state.viewTaints[local] = std::move(taints);
+  }
+
   void addPlace(const MirPlace &place) {
     PlaceKey key{place.local, {}};
     placeSpans_.try_emplace(key, place.span);
@@ -298,7 +376,8 @@ private:
                               [](const MirSetDropFlagStatement &) {},
                               [&](const MirDeinitStatement &deinit) {
                                 addPlace(deinit.place);
-                              }},
+                              },
+                              [](const MirSuspendStatement &) {}},
                    statement.payload);
       }
       std::visit(Overloaded{[](const MirGotoTerminator &) {},
@@ -526,19 +605,55 @@ private:
                operand);
   }
 
-  std::optional<LoanKey> processRvalue(const MirRvalue &rvalue,
-                                       const MirPlace &destination,
-                                       const Location &location, State &state) {
-    std::optional<LoanKey> issuedLoan;
+  std::set<MirSourcePlace> operandTaints(const MirOperand &operand,
+                                         const State &state,
+                                         bool includeOwnerStorage = false) const {
+    const auto placeTaints = [&](const MirPlace &place) {
+      if (const auto found = state.viewTaints.find(place.local);
+          found != state.viewTaints.end() && !found->second.empty())
+        return found->second;
+      if (includeOwnerStorage)
+        return std::set<MirSourcePlace>{sourcePlaceFor(place)};
+      return std::set<MirSourcePlace>{};
+    };
+    return std::visit(
+        Overloaded{
+            [&](const MirCopyOperand &copy) { return placeTaints(copy.place); },
+            [&](const MirMoveOperand &move) { return placeTaints(move.place); },
+            [&](const MirConstantOperand &) { return std::set<MirSourcePlace>{}; },
+            [&](const MirFunctionOperand &) { return std::set<MirSourcePlace>{}; }},
+        operand);
+  }
+
+  struct RvalueOutcome {
+    std::optional<LoanKey> loan;
+    std::set<MirSourcePlace> taints;
+  };
+
+  RvalueOutcome processRvalue(const MirRvalue &rvalue,
+                              const MirPlace &destination,
+                              const Location &location, State &state) {
+    RvalueOutcome outcome;
+    const bool destinationHoldsView =
+        viewKindOf(destination.local) != HirViewKind::None;
     std::visit(
         Overloaded{
             [&](const MirUseRvalue &use) {
+              outcome.taints =
+                  operandTaints(use.operand, state, destinationHoldsView);
               processOperand(use.operand, location, state);
             },
             [&](const MirUnaryRvalue &unary) {
+              outcome.taints = operandTaints(unary.operand, state,
+                                             destinationHoldsView);
               processOperand(unary.operand, location, state);
             },
             [&](const MirBinaryRvalue &binary) {
+              outcome.taints = operandTaints(binary.left, state,
+                                             destinationHoldsView);
+              const auto rightTaints = operandTaints(
+                  binary.right, state, destinationHoldsView);
+              outcome.taints.insert(rightTaints.begin(), rightTaints.end());
               processOperand(binary.left, location, state);
               processOperand(binary.right, location, state);
             },
@@ -546,8 +661,30 @@ private:
               const bool available = requireAvailable(
                   borrow.place, location, state,
                   OwnershipDiagnosticCode::BorrowOfUninitialized);
-              const PlaceKey borrowed = keyFor(borrow.place);
+              const bool guardBarrier =
+                  viewKindOf(borrow.place.local) == HirViewKind::Guard;
+              outcome.taints = taintsOfPlace(borrow.place, state);
+              if (guardBarrier) {
+                std::set<MirSourcePlace> barrierTaints;
+                for (const auto &taint : outcome.taints) {
+                  auto adjusted = taint;
+                  adjusted.guardBarrier = true;
+                  barrierTaints.insert(std::move(adjusted));
+                }
+                outcome.taints = std::move(barrierTaints);
+              }
               const bool shared = borrow.access == AccessMode::BorrowShared;
+              // Shared view parameters inherit their underlying source and do
+              // not lock the receiver/variable; exclusive views reborrow.
+              const auto borrowedLocal = locals_.find(borrow.place.local);
+              const bool sharedViewInherited =
+                  borrowedLocal != locals_.end() &&
+                  borrowedLocal->second->kind == MirLocalKind::Parameter &&
+                  viewKindOf(borrow.place.local) == HirViewKind::Shared &&
+                  shared;
+              PlaceKey borrowed = keyFor(borrow.place);
+              if (guardBarrier)
+                borrowed = PlaceKey{borrow.place.local, {}};
               if (available) {
                 if (const auto *loan =
                         conflictingLoan(state, borrowed, shared)) {
@@ -558,19 +695,27 @@ private:
                                 std::nullopt, std::nullopt, borrow.place);
                 }
               }
-              if (destination.projections.empty() &&
+              if (!sharedViewInherited && destination.projections.empty() &&
                   (borrow.access == AccessMode::BorrowShared ||
                    borrow.access == AccessMode::BorrowMutable)) {
-                issuedLoan = LoanKey{destination.local, borrowed, borrow.access,
-                                     location.block,
-                                     location.statementIndex.value_or(0)};
+                outcome.loan =
+                    LoanKey{destination.local, borrowed, borrow.access,
+                            location.block,
+                            location.statementIndex.value_or(0),
+                            guardBarrier};
               }
             },
             [&](const MirAggregateRvalue &aggregate) {
-              for (const auto &field : aggregate.fields)
+              for (const auto &field : aggregate.fields) {
+                const auto fieldTaints =
+                    operandTaints(field, state, destinationHoldsView);
+                outcome.taints.insert(fieldTaints.begin(), fieldTaints.end());
                 processOperand(field, location, state);
+              }
             },
             [&](const MirCastRvalue &cast) {
+              outcome.taints = operandTaints(cast.operand, state,
+                                             destinationHoldsView);
               processOperand(cast.operand, location, state);
             },
             [&](const MirLenRvalue &len) {
@@ -580,7 +725,7 @@ private:
               readPlace(discriminant.place, location, state);
             }},
         rvalue);
-    return issuedLoan;
+    return outcome;
   }
 
   void diagnoseBorrowedStorageEnd(const PlaceKey &place,
@@ -621,6 +766,58 @@ private:
     }
   }
 
+  void checkSuspendPoint(const SourceSpan &span, const Location &location,
+                         const State &state) {
+    static_cast<void>(span);
+    if (!function_.isAsync) {
+      addDiagnostic(OwnershipDiagnosticCode::InvalidSuspendPoint, location,
+                    "await suspension point is only valid in an async function");
+    }
+    for (const auto &local : function_.locals) {
+      if (viewKindOf(local.id) == HirViewKind::Guard &&
+          isLocalAvailable(state, local.id)) {
+        addDiagnostic(OwnershipDiagnosticCode::GuardAcrossSuspend, location,
+                      "guard view cannot remain live across await",
+                      local.id);
+      }
+    }
+    for (const auto &loan : state.loans) {
+      if (loan.guardBarrier) {
+        addDiagnostic(OwnershipDiagnosticCode::GuardAcrossSuspend, location,
+                      "view derived from a guard cannot cross await",
+                      loan.borrower, loan.borrowed.local);
+        continue;
+      }
+      const auto borrowedLocal = locals_.find(loan.borrowed.local);
+      if (borrowedLocal != locals_.end() &&
+          borrowedLocal->second->kind != MirLocalKind::Parameter) {
+        addDiagnostic(OwnershipDiagnosticCode::LocalViewAcrossSuspend,
+                      location,
+                      "borrow of a local variable cannot cross await",
+                      loan.borrower, loan.borrowed.local);
+      }
+    }
+    for (const auto &[local, taints] : state.viewTaints) {
+      if (!isLocalAvailable(state, local))
+        continue;
+      for (const auto &source : taints) {
+        const auto sourceLocal = locals_.find(source.local);
+        if (sourceLocal == locals_.end())
+          continue;
+        if (source.guardBarrier) {
+          addDiagnostic(OwnershipDiagnosticCode::GuardAcrossSuspend, location,
+                        "view derived from a guard cannot cross await", local,
+                        source.local);
+        } else if (sourceLocal->second->kind != MirLocalKind::Parameter) {
+          addDiagnostic(OwnershipDiagnosticCode::LocalViewAcrossSuspend,
+                        location,
+                        "view of a local variable cannot cross await", local,
+                        source.local);
+        }
+      }
+    }
+  }
+
   void processStatement(const MirStatement &statement,
                         std::uint32_t statementIndex,
                         const MirBasicBlock &block, State &state) {
@@ -628,16 +825,20 @@ private:
     std::visit(
         Overloaded{
             [&](const MirAssignStatement &assign) {
-              auto loan = processRvalue(assign.value, assign.destination,
-                                        location, state);
+              auto outcome = processRvalue(assign.value, assign.destination,
+                                           location, state);
               writePlace(assign.destination, location, state);
-              if (loan)
-                state.loans.insert(std::move(*loan));
+              if (assign.destination.projections.empty())
+                setTaints(state, assign.destination.local,
+                          std::move(outcome.taints));
+              if (outcome.loan)
+                state.loans.insert(std::move(*outcome.loan));
             },
             [&](const MirStorageLiveStatement &storageLive) {
               if (!knownLocal(storageLive.local, location))
                 return;
               killBorrowerLoans(state, storageLive.local);
+              setTaints(state, storageLive.local, {});
               markSubtree(state, PlaceKey{storageLive.local, {}},
                           kUninitialized);
             },
@@ -650,6 +851,7 @@ private:
                   OwnershipDiagnosticCode::StorageDeadWhileBorrowed);
               checkOwnedReleased(storageDead.local, location, state);
               markSubtree(state, root, kUninitialized);
+              setTaints(state, storageDead.local, {});
               killBorrowerLoans(state, storageDead.local);
               std::erase_if(state.loans, [&](const LoanKey &loan) {
                 return placesMayAlias(loan.borrowed, root);
@@ -690,6 +892,11 @@ private:
                   OwnershipDiagnosticCode::WriteWhileBorrowed);
               markSubtree(state, key, kUninitialized);
               markAncestorsPartial(state, key, false);
+              if (key.projections.empty())
+                setTaints(state, key.local, {});
+            },
+            [&](const MirSuspendStatement &) {
+              checkSuspendPoint(statement.span, location, state);
             }},
         statement.payload);
   }
@@ -834,6 +1041,27 @@ private:
               local.id, std::nullopt, local.dropFlag, std::nullopt,
               diagnosticPlace(root));
         }
+        if (const auto tainted = state.viewTaints.find(local.id);
+            tainted != state.viewTaints.end()) {
+          for (const auto &source : tainted->second) {
+            const auto sourceLocal = locals_.find(source.local);
+            if (sourceLocal == locals_.end())
+              continue;
+            if (sourceLocal->second->kind == MirLocalKind::Parameter)
+              continue;
+            const bool guard =
+                source.guardBarrier ||
+                viewKindOf(source.local) == HirViewKind::Guard;
+            addDiagnostic(
+                guard ? OwnershipDiagnosticCode::GuardViewEscape
+                      : OwnershipDiagnosticCode::LocalViewEscape,
+                location,
+                guard ? "view derived from a guard escapes its cleanup scope"
+                      : "view of a local variable escapes through return",
+                local.id, source.local, std::nullopt, std::nullopt,
+                diagnosticPlace(root));
+          }
+        }
       }
       checkOwnedReleased(local.id, location, state);
     }
@@ -857,15 +1085,57 @@ private:
             },
             [&](const MirCallTerminator &call) {
               processOperand(call.callee, location, state);
-              for (const auto &argument : call.arguments)
+              std::set<MirSourcePlace> argumentTaints;
+              for (const auto &argument : call.arguments) {
+                const auto taints = operandTaints(argument, state, true);
+                argumentTaints.insert(taints.begin(), taints.end());
+                const auto *copy = std::get_if<MirCopyOperand>(&argument);
+                if (copy != nullptr &&
+                    (copy->place.access == AccessMode::Write ||
+                     copy->place.access == AccessMode::ReadWrite)) {
+                  writePlace(copy->place, location, state);
+                  continue;
+                }
+                const auto *move = std::get_if<MirMoveOperand>(&argument);
+                if (move != nullptr &&
+                    (move->place.access == AccessMode::Write ||
+                     move->place.access == AccessMode::ReadWrite)) {
+                  movePlace(move->place, location, state);
+                  continue;
+                }
                 processOperand(argument, location, state);
+              }
               if (call.cleanup)
                 transfers.emplace_back(*call.cleanup, state);
               else
                 requireCleanupIfLive(location, state);
               State normal = state;
-              if (call.destination)
+              if (call.destination) {
                 writePlace(*call.destination, location, normal);
+                if (call.destination->projections.empty()) {
+                  const auto destinationLocal =
+                      locals_.find(call.destination->local);
+                  const auto destinationView =
+                      viewKindOf(call.destination->local);
+                  std::set<MirSourcePlace> taints;
+                  if (destinationView == HirViewKind::Guard) {
+                    taints.insert(MirSourcePlace{
+                        call.destination->local, {}, true});
+                  } else if (destinationView != HirViewKind::None) {
+                    taints = argumentTaints;
+                    if (taints.empty() && destinationLocal != locals_.end())
+                      for (const auto &source :
+                           destinationLocal->second->viewSources)
+                        taints.insert(source);
+                  } else if (destinationLocal != locals_.end()) {
+                    for (const auto &source :
+                         destinationLocal->second->viewSources)
+                      taints.insert(source);
+                  }
+                  setTaints(normal, call.destination->local,
+                            std::move(taints));
+                }
+              }
               transfers.emplace_back(call.next, std::move(normal));
             },
             [&](const MirReturnTerminator &) { checkReturn(location, state); },
@@ -973,7 +1243,8 @@ private:
     }
     for (const auto &loan : state.loans) {
       loanStates.push_back({loan.borrower, diagnosticPlace(loan.borrowed),
-                            loan.access, loan.issuedAt, loan.statementIndex});
+                            loan.access, loan.issuedAt, loan.statementIndex,
+                            loan.guardBarrier});
     }
   }
 

@@ -35,6 +35,37 @@ EffectFunction external(std::string name, ExternalEffectSummary summary,
           {"extern.h", 0}};
 }
 
+EffectFunction interfaceMethod(std::string name,
+                               std::optional<EffectFacts> may = std::nullopt,
+                               EffectRequirements requirements = {},
+                               std::uint64_t offset = 0) {
+  return {std::move(name), EffectFunctionKind::InterfaceMethod, {}, requirements,
+          ExternalEffectSummary::Unknown, {"EffectCheckTest.zn", offset}, may};
+}
+
+EffectFunction mayExternal(std::string name, EffectFacts bound) {
+  return {std::move(name), EffectFunctionKind::External, {}, {},
+          ExternalEffectSummary::DeclaredEffects, {"extern.h", 0}, bound};
+}
+
+bool hasDiagnostic(const EffectCheckResult &result,
+                   EffectDiagnosticCode code,
+                   std::string_view function = {}) {
+  return std::any_of(result.diagnostics.begin(), result.diagnostics.end(),
+                     [&](const auto &diagnostic) {
+                       return diagnostic.code == code &&
+                              (function.empty() ||
+                               diagnostic.function == function);
+                     });
+}
+
+std::size_t diagnosticCount(const EffectCheckResult &result,
+                            EffectDiagnosticCode code) {
+  return static_cast<std::size_t>(std::count_if(
+      result.diagnostics.begin(), result.diagnostics.end(),
+      [&](const auto &diagnostic) { return diagnostic.code == code; }));
+}
+
 const EffectFunctionSummary &summary(const EffectCheckResult &result,
                                      std::string_view function) {
   const auto found =
@@ -134,6 +165,153 @@ void testStableDiagnosticsAndLexicalShortestPaths() {
          "equal-length witnesses should choose the lexical call path");
 }
 
+void testFullEffectKindsAndRequirements() {
+  const auto result = checkEffects(
+      {{definition("io_leaf", {.mayIo = true}, {}, 1),
+        definition("block_leaf", {.mayBlock = true}, {}, 2),
+        definition("state_leaf", {.mayState = true}, {}, 3),
+        definition("sync_leaf", {.maySync = true}, {}, 4),
+        definition("pure_root", {}, {.pure = true}, 10),
+        definition("blocked_root", {}, {.noBlock = true}, 20),
+        definition("alloc_only", {}, {.noAlloc = true}, 30),
+        definition("sync_root", {}, {.pure = true}, 40)},
+       {{"pure_root", "io_leaf", {}},
+        {"pure_root", "state_leaf", {}},
+        {"blocked_root", "block_leaf", {}},
+        {"alloc_only", "state_leaf", {}},
+        {"sync_root", "sync_leaf", {}}}});
+
+  expect(diagnosticCount(result, EffectDiagnosticCode::PureViolation) == 3,
+         "pure must reject IO, State and Sync effects with witnesses");
+  expect(hasDiagnostic(result, EffectDiagnosticCode::PureViolation,
+                       "pure_root") &&
+             hasDiagnostic(result, EffectDiagnosticCode::PureViolation,
+                           "sync_root"),
+         "pure violations must retain the constrained function");
+  expect(hasDiagnostic(result, EffectDiagnosticCode::NoBlockViolation,
+                       "blocked_root"),
+         "@NoBlock must reject transitive blocking calls");
+  expect(!hasDiagnostic(result, EffectDiagnosticCode::NoAllocViolation,
+                        "alloc_only"),
+         "State without Alloc must satisfy @NoAlloc");
+  const auto &pure = summary(result, "pure_root").transitiveEffects;
+  expect(pure.mayIo && pure.mayState && !pure.mayAllocate,
+         "full effect facts must propagate IO and State independently");
+  expect(effectKindName(EffectKind::MayIo) == "IO" &&
+             parseEffectKind("Block") == EffectKind::MayBlock &&
+             !parseEffectKind("Unknown").has_value(),
+         "effect names must round-trip deterministically");
+  expect(effectDiagnosticErrorCode(EffectDiagnosticCode::NoAllocViolation) ==
+                 "E0305" &&
+             effectDiagnosticErrorCode(
+                 EffectDiagnosticCode::NoPanicViolation) == "E0306" &&
+             effectDiagnosticErrorCode(EffectDiagnosticCode::PureViolation) ==
+                 "E0307" &&
+             effectDiagnosticErrorCode(
+                 EffectDiagnosticCode::NoBlockViolation) == "E0308" &&
+             effectDiagnosticErrorCode(
+                 EffectDiagnosticCode::InterfaceEffectViolation) == "E0313" &&
+             effectDiagnosticErrorCode(EffectDiagnosticCode::InvalidMayTarget) ==
+                 "E0310",
+         "effect diagnostics must map to frozen error codes");
+}
+
+void testMayClosedWorldAndInterfaceImplementations() {
+  EffectFacts ioBound{.mayIo = true};
+  const auto result = checkEffects(
+      {{interfaceMethod("Logger.log", std::nullopt, {}, 10),
+        interfaceMethod("Writer.write", ioBound, {}, 20),
+        definition("relay", {}, {.pure = true}, 30),
+        definition("sender", {}, {.noAlloc = true}, 40),
+        definition("Console.log", {.mayIo = true}, {}, 50),
+        definition("File.write", {.mayIo = true}, {}, 60),
+        definition("Bad.write", {.mayAllocate = true}, {}, 70)},
+       {{"relay", "Logger.log", {}},
+        {"sender", "Writer.write", {}}},
+      {{"Console.log", "Logger.log", {}},
+       {"File.write", "Writer.write", {}},
+       {"Bad.write", "Writer.write", {}}}});
+
+  const auto &logger = summary(result, "Logger.log").transitiveEffects;
+  expect(logger.mayPanic && !logger.mayIo && !logger.mayAllocate,
+         "unannotated interface method allows Panic only");
+  const auto &writer = summary(result, "Writer.write").transitiveEffects;
+  expect(writer.mayIo && writer.mayPanic && !writer.mayAllocate,
+         "@May(IO) widens only the non-panic closed-world bound");
+  expect(!hasDiagnostic(result, EffectDiagnosticCode::PureViolation, "relay") &&
+             !hasDiagnostic(result, EffectDiagnosticCode::NoAllocViolation,
+                            "sender"),
+         "dyn calls must use the interface upper bound, not implementation bodies");
+  expect(hasDiagnostic(result,
+                       EffectDiagnosticCode::InterfaceEffectViolation,
+                       "Console.log"),
+         "implementation must not exceed the unannotated interface allowance");
+  expect(!hasDiagnostic(result,
+                        EffectDiagnosticCode::InterfaceEffectViolation,
+                        "File.write"),
+         "implementation within @May(IO) must be accepted");
+  expect(hasDiagnostic(result,
+                       EffectDiagnosticCode::InterfaceEffectViolation,
+                       "Bad.write"),
+         "implementation must not add effects outside @May(IO)");
+}
+
+void testMayTargetAndExternalPromises() {
+  EffectFacts ioBound{.mayIo = true};
+  EffectFacts panicBound{.mayPanic = true};
+  EffectCheckInput input;
+  input.functions = {
+      definition("ordinary", {}, {}, 1),
+      interfaceMethod("NoPanic.method", panicBound, {.noPanic = true}, 2),
+      mayExternal("trusted_io", ioBound),
+      definition("caller_noalloc", {}, {.noAlloc = true}, 10),
+      definition("caller_pure", {}, {.pure = true}, 20),
+      definition("caller_nopanic", {}, {.noPanic = true}, 30),
+  };
+  input.functions[0].mayBound = EffectFacts{};
+  input.calls = {
+      {"caller_noalloc", "trusted_io", {}},
+      {"caller_pure", "trusted_io", {}},
+      {"caller_nopanic", "trusted_io", {}},
+  };
+  const auto result = checkEffects(input);
+
+  expect(hasDiagnostic(result, EffectDiagnosticCode::InvalidMayTarget,
+                       "ordinary"),
+         "@May on an ordinary function must be diagnosed as E0310");
+  expect(hasDiagnostic(result, EffectDiagnosticCode::InvalidMayTarget,
+                       "NoPanic.method"),
+         "@May(Panic) must conflict with @NoPanic");
+  expect(!hasDiagnostic(result, EffectDiagnosticCode::NoAllocViolation,
+                        "caller_noalloc"),
+         "external @May(IO) promise must satisfy @NoAlloc");
+  expect(hasDiagnostic(result, EffectDiagnosticCode::PureViolation,
+                       "caller_pure"),
+         "@Pure must still reject promised IO effect");
+  expect(!hasDiagnostic(result, EffectDiagnosticCode::NoPanicViolation,
+                        "caller_nopanic"),
+         "external @May() without Panic must satisfy @NoPanic");
+}
+
+void testTotalConstraint() {
+  EffectCheckResult result = checkEffects(
+      {{definition("recursive", {}, {.total = true}, 1),
+        definition("plain", {}, {}, 2),
+        definition("caller", {}, {.total = true}, 3)},
+       {{"recursive", "recursive", {}}, {"caller", "plain", {}}}});
+  expect(hasDiagnostic(result, EffectDiagnosticCode::TotalViolation,
+                       "recursive") &&
+             hasDiagnostic(result, EffectDiagnosticCode::TotalViolation,
+                           "caller"),
+         "@Total must reject recursion and non-total callees");
+
+  result = checkEffects(
+      {{definition("leaf", {}, {.total = true}, 1),
+        definition("root", {}, {.total = true}, 2)},
+       {{"root", "leaf", {}}}});
+  expect(result.accepted(), "non-recursive @Total call chain should pass");
+}
+
 } // namespace
 
 int main() {
@@ -142,6 +320,10 @@ int main() {
     testRecursiveSccPropagation();
     testUnknownAndProvenPureExternals();
     testStableDiagnosticsAndLexicalShortestPaths();
+    testFullEffectKindsAndRequirements();
+    testMayClosedWorldAndInterfaceImplementations();
+    testMayTargetAndExternalPromises();
+    testTotalConstraint();
     std::cout << "effect_check_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

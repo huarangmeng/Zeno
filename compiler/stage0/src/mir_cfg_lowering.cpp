@@ -15,7 +15,7 @@ template <typename... Ts> struct Overloaded : Ts... {
 };
 template <typename... Ts> Overloaded(Ts...) -> Overloaded<Ts...>;
 
-static_assert(std::variant_size_v<HirExpressionPayload> == 16,
+static_assert(std::variant_size_v<HirExpressionPayload> == 17,
               "update CFG lowering for the new HIR expression variant");
 static_assert(std::variant_size_v<HirStatementPayload> == 2,
               "update CFG lowering for the new HIR statement variant");
@@ -525,6 +525,15 @@ private:
             [&](const HirControlExpression &value)
                 -> std::optional<MirBasicBlockId> {
               return lowerControl(*expression, value, current);
+            },
+            [&](const HirAwaitExpression &value)
+                -> std::optional<MirBasicBlockId> {
+              auto flow = lowerExpression(value.value, current);
+              if (!flow)
+                return std::nullopt;
+              emit(*flow, expression->span,
+                   MirSuspendStatement{MirSuspendKind::Await});
+              return flow;
             }},
         expression->payload);
   }

@@ -144,9 +144,9 @@ Fixture fixture() {
       expression("e_x_initializer", "d_bump", ExpressionKind::Name, i32);
   xInitializer.name = AstName{"x"};
   auto yTarget = expression("e_y_target", "d_bump", ExpressionKind::Name, i32);
-  yTarget.name = AstName{"x"};
+  yTarget.name = AstName{"y"};
   auto yRead = expression("e_y_read", "d_bump", ExpressionKind::Name, i32);
-  yRead.name = AstName{"x"};
+  yRead.name = AstName{"y"};
   auto one = expression("e_one", "d_bump", ExpressionKind::LiteralInt, i32);
   one.literal = AstLiteral{std::int64_t{1}, ""};
   auto sum = expression("e_sum", "d_bump", ExpressionKind::Binary, i32);
@@ -155,7 +155,7 @@ Fixture fixture() {
       expression("e_assign", "d_bump", ExpressionKind::Assignment, unit);
   assign.operation = ExpressionOperator::Assign;
   auto yReturn = expression("e_y_return", "d_bump", ExpressionKind::Name, i32);
-  yReturn.name = AstName{"x"};
+  yReturn.name = AstName{"y"};
 
   auto callee = expression("e_callee", "d_main", ExpressionKind::Name, i32);
   callee.name = AstName{"bump"};

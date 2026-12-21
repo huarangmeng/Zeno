@@ -36,6 +36,99 @@ enum class AccessMode : std::uint8_t {
   BorrowMutable,
 };
 
+// v0.3 classifies every type as either escapable or one of three view layers.
+// Shared views copy their provenance; exclusive views are unique and never
+// copy; guard views own lexical cleanup and act as source barriers.
+enum class HirViewKind : std::uint8_t {
+  None,
+  Shared,
+  Exclusive,
+  Guard,
+};
+
+[[nodiscard]] bool isViewKind(HirViewKind kind);
+[[nodiscard]] HirViewKind mergeViewKinds(HirViewKind left, HirViewKind right);
+
+// Top-level return position mode. Single-value borrow returns exist only in the
+// function's top-level return slot and always carry explicit `from` sources.
+enum class HirReturnMode : std::uint8_t {
+  Owned,
+  SharedBorrow,
+  MutableBorrow,
+};
+
+// Structured identities for prelude/builtin types. The checker never guesses
+// behavior from declaration spelling; producers mark builtin declarations
+// explicitly. MapSlot/hasSlot facts, Box/Shared/MutexGuard projection and the
+// guard barrier all key off this identity.
+enum class HirBuiltinTypeRole : std::uint8_t {
+  None,
+  Text,
+  String,
+  Slice,
+  MutSlice,
+  Map,
+  MapSlot,
+  Box,
+  Shared,
+  Mutex,
+  MutexGuard,
+  Vec,
+  Buffer,
+  Option,
+  Result,
+  TaskGroup,
+};
+
+enum class HirAnnotationKind : std::uint8_t {
+  Pure,
+  NoAlloc,
+  NoBlock,
+  NoPanic,
+  Total,
+  May,
+  Requires,
+  Ensures,
+  Derive,
+  Inline,
+  Cold,
+  Layout,
+  Export,
+  Abi,
+  Deprecated,
+  Unknown,
+};
+
+struct HirAnnotation {
+  HirAnnotationKind kind = HirAnnotationKind::Unknown;
+  SourceSpan span;
+  // Effect names for @May, trait names for @Derive, or contract text. Unknown
+  // annotations keep their original name in `name`.
+  std::string name;
+  std::vector<std::string> arguments;
+
+  auto operator<=>(const HirAnnotation &) const = default;
+};
+
+struct HirSourceSegment {
+  std::string name;
+  std::uint32_t declarationIndex = 0;
+
+  auto operator<=>(const HirSourceSegment &) const = default;
+};
+
+// A `from` source path resolves to a function parameter (or `self`) plus an
+// optional visible field path. `parameter` indexes HirFunction::parameters or a
+// function type parameter; `self` marks the receiver source.
+struct HirSourcePath {
+  std::optional<std::uint32_t> parameter;
+  bool self = false;
+  std::vector<HirSourceSegment> fields;
+  SourceSpan span;
+
+  auto operator<=>(const HirSourcePath &) const = default;
+};
+
 template <typename Tag> struct SemanticId {
   static constexpr std::uint32_t invalidValue =
       std::numeric_limits<std::uint32_t>::max();
@@ -145,6 +238,7 @@ struct HirArrayType {
 
 struct HirSliceType {
   HirTypeId element;
+  bool mutableSlice = false;
   auto operator<=>(const HirSliceType &) const = default;
 };
 
@@ -158,6 +252,10 @@ struct HirFunctionType {
   std::vector<HirTypeId> parameters;
   HirTypeId result;
   bool variadic = false;
+  // Function type results cannot reference arguments unless `from` is written.
+  HirReturnMode returnMode = HirReturnMode::Owned;
+  bool hasExplicitFrom = false;
+  std::vector<HirSourcePath> returnSources;
   auto operator<=>(const HirFunctionType &) const = default;
 };
 
@@ -507,10 +605,19 @@ using HirControlKind =
 struct HirControlExpression {
   std::optional<HirExpressionId> value;
   HirControlKind control;
+  // `return mut place` marks a mutable borrow return path.
+  bool mutableBorrowReturn = false;
   auto operator<=>(const HirControlExpression &) const = default;
 };
 
 using HirReturnExpression = HirControlExpression;
+
+// Prefix `await`. Only valid inside async functions; a guard view or a view
+// borrowing a local variable cannot remain live across this suspension point.
+struct HirAwaitExpression {
+  HirExpressionId value;
+  auto operator<=>(const HirAwaitExpression &) const = default;
+};
 
 using HirExpressionPayload =
     std::variant<HirLiteralExpression, HirLocalExpression,
@@ -519,7 +626,7 @@ using HirExpressionPayload =
                  HirCallExpression, HirFieldExpression, HirIndexExpression,
                  HirTupleExpression, HirBorrowExpression, HirCastExpression,
                  HirBlockExpression, HirIfExpression, HirMatchExpression,
-                 HirControlExpression>;
+                 HirControlExpression, HirAwaitExpression>;
 
 struct HirExpression {
   HirExpressionId id;
@@ -535,6 +642,8 @@ struct HirLetStatement {
   HirPatternId pattern;
   std::optional<HirTypeId> annotation;
   HirExpressionId initializer;
+  // false = `let` (deeply immutable), true = `var` (writable).
+  bool mutableBinding = false;
   auto operator<=>(const HirLetStatement &) const = default;
 };
 
@@ -577,6 +686,7 @@ struct HirParameter {
   HirPatternId pattern;
   HirTypeId type;
   AccessMode access = AccessMode::Read;
+  bool isSelf = false;
   auto operator<=>(const HirParameter &) const = default;
 };
 
@@ -595,6 +705,11 @@ struct HirFunction {
   bool isExtern = false;
   bool isConst = false;
   std::optional<std::string> exportedSymbol;
+  HirReturnMode returnMode = HirReturnMode::Owned;
+  bool hasExplicitFrom = false;
+  std::vector<HirSourcePath> returnSources;
+  bool isInterfaceMethod = false;
+  std::vector<HirAnnotation> annotations;
 
   auto operator<=>(const HirFunction &) const = default;
 };
@@ -615,6 +730,11 @@ struct HirFieldDeclaration {
 struct HirStructDeclaration {
   std::vector<HirGenericParameter> genericParameters;
   std::vector<HirFieldDeclaration> fields;
+  HirViewKind viewKind = HirViewKind::None;
+  bool isCopy = false;
+  HirBuiltinTypeRole builtinRole = HirBuiltinTypeRole::None;
+  bool autoProjectValue = false;
+  std::vector<HirAnnotation> annotations;
   auto operator<=>(const HirStructDeclaration &) const = default;
 };
 
@@ -629,6 +749,8 @@ struct HirEnumVariantDeclaration {
 struct HirEnumDeclaration {
   std::vector<HirGenericParameter> genericParameters;
   std::vector<HirEnumVariantDeclaration> variants;
+  bool isCopy = false;
+  std::vector<HirAnnotation> annotations;
   auto operator<=>(const HirEnumDeclaration &) const = default;
 };
 

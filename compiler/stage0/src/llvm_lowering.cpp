@@ -1381,6 +1381,12 @@ private:
                      // Deinitialization changes MIR ownership state, but emits
                      // no machine operation until drop glue exists.
                      (void)lowerPlace(deinit.place);
+                   },
+                   [&](const MirSuspendStatement &) {
+                     diagnose(LlvmLoweringDiagnosticCode::UnsupportedOperation,
+                              statement.span,
+                              "async suspension state machines are lowered "
+                              "after bootstrap (E9001)");
                    }},
         statement.payload);
   }

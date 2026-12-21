@@ -3,6 +3,7 @@ add_library(zeno-stage0-runtime-hosted STATIC
   collections.cpp
   failure_abort.cpp
   failure_trap.cpp
+  host_os.cpp
   sync.cpp
   task.cpp
   thread.cpp
@@ -58,10 +59,20 @@ if(BUILD_TESTING)
   )
   add_test(NAME zeno-stage0-task-sync COMMAND zeno-stage0-task-sync-smoke)
 
+  add_executable(zeno-stage0-host-os-smoke
+    tests/host_os_smoke.cpp
+  )
+  target_compile_features(zeno-stage0-host-os-smoke PRIVATE cxx_std_20)
+  target_link_libraries(zeno-stage0-host-os-smoke PRIVATE
+    zeno-stage0-runtime-hosted
+  )
+  add_test(NAME zeno-stage0-host-os COMMAND zeno-stage0-host-os-smoke)
+
   # The smoke tests exercise runtime calls inside assert(), including setup.
   foreach(test_target IN ITEMS zeno-stage0-runtime-smoke
                                zeno-stage0-collections-smoke
-                               zeno-stage0-task-sync-smoke)
+                               zeno-stage0-task-sync-smoke
+                               zeno-stage0-host-os-smoke)
     target_compile_options(${test_target} PRIVATE -UNDEBUG)
   endforeach()
 endif()

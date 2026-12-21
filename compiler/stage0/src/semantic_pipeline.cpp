@@ -84,7 +84,8 @@ bool isControlHirExpression(const HirExpression &expression) {
   return std::holds_alternative<HirBlockExpression>(expression.payload) ||
          std::holds_alternative<HirIfExpression>(expression.payload) ||
          std::holds_alternative<HirMatchExpression>(expression.payload) ||
-         std::holds_alternative<HirReturnExpression>(expression.payload);
+         std::holds_alternative<HirReturnExpression>(expression.payload) ||
+         std::holds_alternative<HirAwaitExpression>(expression.payload);
 }
 
 template <typename Node, typename Id>

@@ -80,10 +80,22 @@ driverCode(EffectDiagnosticCode code) {
     return SemanticDriverDiagnosticCode::EffectNoPanicViolation;
   case EffectDiagnosticCode::NoAllocViolation:
     return SemanticDriverDiagnosticCode::EffectNoAllocViolation;
+  case EffectDiagnosticCode::NoBlockViolation:
+    return SemanticDriverDiagnosticCode::EffectNoBlockViolation;
+  case EffectDiagnosticCode::PureViolation:
+    return SemanticDriverDiagnosticCode::EffectPureViolation;
+  case EffectDiagnosticCode::TotalViolation:
+    return SemanticDriverDiagnosticCode::EffectTotalViolation;
+  case EffectDiagnosticCode::InterfaceEffectViolation:
+    return SemanticDriverDiagnosticCode::EffectInterfaceEffectViolation;
+  case EffectDiagnosticCode::InvalidMayTarget:
+    return SemanticDriverDiagnosticCode::EffectInvalidMayTarget;
   case EffectDiagnosticCode::DuplicateFunction:
     return SemanticDriverDiagnosticCode::EffectDuplicateFunction;
   case EffectDiagnosticCode::UnknownCaller:
     return SemanticDriverDiagnosticCode::EffectUnknownCaller;
+  case EffectDiagnosticCode::UnknownImplementation:
+    return SemanticDriverDiagnosticCode::EffectUnknownImplementation;
   }
   return SemanticDriverDiagnosticCode::EffectUnknownCaller;
 }

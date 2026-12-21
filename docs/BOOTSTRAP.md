@@ -14,13 +14,12 @@ ctest --test-dir build --output-on-failure
 
 | 目标 | 可运行范围 |
 | --- | --- |
-| `zeno-stage0-core` | 结构化 AST 图、类型与部分语义检查、HIR、MIR、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、LLVM 降低 |
-| `zeno-stage0-runtime-hosted` | 原生分配、集合存储、终止、线程、同步、任务原语（待补齐宿主 OS ABI v2：`io`/`fs`/`env`/`process`/`time`） |
+| `zeno-stage0-core` | `.zn` 源码词法/语法前端、`Zeno.toml`/`Zeno.lock` 清单与包图、结构化 AST 图、类型/借用/效果/差分约束事实检查、HIR、MIR、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、LLVM 降低 |
+| `zeno` | 命令行驱动：已可运行 `manifest-check`、`package-check` 与后端 LLVM/`clang` 链接框架；`check`/`build`/`test`/`api` 尚待接入前端到 HIR 桥接 |
+| `zeno-stage0-runtime-hosted` | 原生分配、集合存储、终止、线程、同步、任务原语与宿主 OS ABI v2（POSIX `io`/`fs`/`env`/`process`/`time`） |
 | `zeno-stage0-runtime-freestanding` | 独立 trap 入口 |
 
-当前没有读取 `.zn` 的前端、包驱动、`zeno` 可执行文件或自举编译器。组件测试手工构造结构化输入。效果检查覆盖分配和 panic 的部分传播，CTFE 检查编译期可调用标记，缓存验证键、摘要、产物和基础诊断。完整来源证明、其他契约、缓存预算、源码工具和端到端性能仍待实现。内建声明及 [规格样本](../tests/spec) 不参与 CTest。
-
-现有组件按 v0.2 的结构化输入编写：编译期可调用性以内部 `Const` 标记表示，对应 v0.3 的 `const fun`；整数检查运算、效果上界 `@May`、三层视图分类、借用返回模式 `-> [mut] T from`、`MapSlot`、默认来源、`Interior<T>`、`MutexGuard<T>`、函数类型和前缀 `await` 尚未接入。源码前端接入时按最新规范降低到这些节点，并补齐缺失的语义。
+`zeno-stage0-core` 已补齐 `.zn` 前端、清单/包图与最新借用/视图/效果/事实检查组件，`scripts/run_spec_tests.py` 与 `scripts/verify_bootstrap.sh` 跨代测试与不动点脚本已就位；但 `zeno` 驱动中的源码前端到 HIR/后端桥接与自举编译器（`compiler/stage1/`）仍待 M1–M4 接通。内建库中的纯 Zeno 算法（`Sha256`、`Char`/数值解析、`Text`/`MutSlice`、`PathBuf`）已就绪，待 M1 接通后随统一驱动验收。
 
 ## 自举范围与延后边界
 

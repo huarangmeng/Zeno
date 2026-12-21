@@ -991,10 +991,81 @@ SemanticIrVerification verifySemanticIr(const SemanticIrModule &module) {
                           "match arm body is dangling");
               }
             },
-            [&](const HirReturnExpression &value) {
+            [&](const HirControlExpression &value) {
               if (value.value)
                 requireId(result, expressionIds, *value.value,
                           expression.span, "return value is dangling");
+              std::visit(
+                  Overloaded{
+                      [&](std::monostate) {},
+                      [&](const HirWhileExpression &control) {
+                        requireId(result, expressionIds, control.condition,
+                                  expression.span,
+                                  "while condition is dangling");
+                        requireId(result, bodyIds, control.body,
+                                  expression.span, "while body is dangling");
+                      },
+                      [&](const HirForExpression &control) {
+                        requireId(result, patternIds, control.itemPattern,
+                                  expression.span,
+                                  "for item pattern is dangling");
+                        requireId(result, patternIds,
+                                  control.iterator.iteratorPattern,
+                                  expression.span,
+                                  "for iterator pattern is dangling");
+                        requireId(result, expressionIds,
+                                  control.iterator.initialize, expression.span,
+                                  "for initializer is dangling");
+                        requireId(result, expressionIds,
+                                  control.iterator.hasNext, expression.span,
+                                  "for hasNext is dangling");
+                        requireId(result, expressionIds, control.iterator.next,
+                                  expression.span, "for next is dangling");
+                        requireId(result, bodyIds, control.body,
+                                  expression.span, "for body is dangling");
+                      },
+                      [&](const HirTryExpression &control) {
+                        requireId(result, expressionIds, control.source,
+                                  expression.span,
+                                  "try source is dangling");
+                        requireId(result, expressionIds, control.isSuccess,
+                                  expression.span,
+                                  "try condition is dangling");
+                        requireId(result, patternIds,
+                                  control.success.pattern, expression.span,
+                                  "try success pattern is dangling");
+                        requireId(result, expressionIds,
+                                  control.success.value, expression.span,
+                                  "try success value is dangling");
+                        requireId(result, bodyIds, control.success.body,
+                                  expression.span,
+                                  "try success body is dangling");
+                        std::visit(
+                            Overloaded{
+                                [&](const HirTryBranch &branch) {
+                                  requireId(result, patternIds, branch.pattern,
+                                            expression.span,
+                                            "try error pattern is dangling");
+                                  requireId(result, expressionIds,
+                                            branch.value, expression.span,
+                                            "try error value is dangling");
+                                  requireId(result, bodyIds, branch.body,
+                                            expression.span,
+                                            "try error body is dangling");
+                                },
+                                [&](const HirTryPropagation &propagation) {
+                                  requireId(result, expressionIds,
+                                            propagation.value, expression.span,
+                                            "try propagation value is dangling");
+                                }},
+                            control.error);
+                      },
+                      [&](const auto &) {}},
+                  value.control);
+            },
+            [&](const HirAwaitExpression &value) {
+              requireId(result, expressionIds, value.value, expression.span,
+                        "await operand is dangling");
             }},
         expression.payload);
   }
@@ -1045,6 +1116,25 @@ SemanticIrVerification verifySemanticIr(const SemanticIrModule &module) {
         result.issues.push_back({SemanticIrIssueCode::InvalidPayload,
                                  parameter.span,
                                  "duplicate parameter local"});
+    }
+    if (function.returnMode == HirReturnMode::MutableBorrow &&
+        !function.hasExplicitFrom)
+      result.issues.push_back(
+          {SemanticIrIssueCode::InvalidPayload, function.span,
+           "mutable borrow return requires explicit from sources"});
+    for (const auto &source : function.returnSources) {
+      if (source.span.file.empty() && !source.span.valid())
+        result.issues.push_back(
+            {SemanticIrIssueCode::InvalidPayload, function.span,
+             "return source path has an incomplete span"});
+      if (!source.self && !source.parameter)
+        result.issues.push_back(
+            {SemanticIrIssueCode::InvalidPayload, function.span,
+             "return source path requires a parameter or self root"});
+      if (source.parameter && *source.parameter >= function.parameters.size())
+        result.issues.push_back(
+            {SemanticIrIssueCode::InvalidPayload, function.span,
+             "return source parameter index is out of range"});
     }
     if (function.body)
       requireId(result, bodyIds, *function.body, function.span,
@@ -1156,7 +1246,8 @@ SemanticIrVerification verifySemanticIr(const SemanticIrModule &module) {
                 },
                 [&](const MirDeinitStatement &value) {
                   verifyPlace(result, value.place, localIds, hir);
-                }},
+                },
+                [&](const MirSuspendStatement &) {}},
             statement.payload);
       }
       requireSpan(result, block.terminator.span,
@@ -1312,7 +1403,8 @@ void appendTypePayload(std::ostringstream &out, const HirTypePayload &payload) {
             out << ' ' << value.length << ')';
           },
           [&](const HirSliceType &value) {
-            out << "(slice "; appendId(out, value.element); out << ')';
+            out << "(slice "; appendId(out, value.element);
+            out << " mut=" << value.mutableSlice << ')';
           },
           [&](const HirReferenceType &value) {
             out << "(reference " << static_cast<unsigned>(value.access) << ' ';
@@ -1324,7 +1416,19 @@ void appendTypePayload(std::ostringstream &out, const HirTypePayload &payload) {
               out << ' '; appendId(out, parameter);
             }
             out << ") result="; appendId(out, value.result);
-            out << " variadic=" << value.variadic << ')';
+            out << " variadic=" << value.variadic
+                << " return-mode=" << static_cast<unsigned>(value.returnMode)
+                << " explicit-from=" << value.hasExplicitFrom
+                << " (from";
+            for (const auto &source : value.returnSources) {
+              out << " (source";
+              if (source.self) out << " self";
+              if (source.parameter) out << " parameter=" << *source.parameter;
+              for (const auto &segment : source.fields)
+                out << " field=" << segment.declarationIndex << ':' << segment.name;
+              out << ')';
+            }
+            out << "))";
           },
           [&](const HirInferredType &value) {
             out << "(inferred " << value.variable << ')';
@@ -1479,10 +1583,38 @@ void appendExpressionPayload(std::ostringstream &out,
             }
             out << "))";
           },
-          [&](const HirReturnExpression &value) {
-            out << "(return ";
+          [&](const HirControlExpression &value) {
+            out << "(control ";
+            std::visit(
+                Overloaded{
+                    [&](const std::monostate &) { out << "return"; },
+                    [&](const HirWhileExpression &control) {
+                      out << "(while condition="; appendId(out, control.condition);
+                      out << " body="; appendId(out, control.body); out << ')';
+                    },
+                    [&](const HirForExpression &control) {
+                      out << "(for item="; appendId(out, control.itemPattern);
+                      out << " iterator="; appendId(out, control.iterator.iteratorPattern);
+                      out << " init="; appendId(out, control.iterator.initialize);
+                      out << " has-next="; appendId(out, control.iterator.hasNext);
+                      out << " next="; appendId(out, control.iterator.next);
+                      out << " body="; appendId(out, control.body); out << ')';
+                    },
+                    [&](const HirTryExpression &control) {
+                      out << "(try source="; appendId(out, control.source);
+                      out << " condition="; appendId(out, control.isSuccess);
+                      out << " success-body="; appendId(out, control.success.body);
+                      out << ')';
+                    },
+                    [&](const HirBreakExpression &) { out << "break"; },
+                    [&](const HirContinueExpression &) { out << "continue"; }},
+                value.control);
+            out << " value=";
             if (value.value) appendId(out, *value.value); else out << "none";
-            out << ')';
+            out << " mutable-borrow=" << value.mutableBorrowReturn << ')';
+          },
+          [&](const HirAwaitExpression &value) {
+            out << "(await "; appendId(out, value.value); out << ')';
           }},
       payload);
 }
@@ -1506,7 +1638,10 @@ void appendDeclarationPayload(std::ostringstream &out,
             for (const auto &parameter : value.genericParameters) { out << ' '; appendGenericParameter(out, parameter); }
             out << ") (fields";
             for (const auto &field : value.fields) { out << ' '; appendFieldDeclaration(out, field); }
-            out << "))";
+            out << ") view=" << static_cast<unsigned>(value.viewKind)
+                << " copy=" << value.isCopy
+                << " role=" << static_cast<unsigned>(value.builtinRole)
+                << " auto-project=" << value.autoProjectValue << ')';
           },
           [&](const HirEnumDeclaration &value) {
             out << "(enum (generic-parameters";
@@ -1518,7 +1653,7 @@ void appendDeclarationPayload(std::ostringstream &out,
               for (const auto &field : variant.fields) { out << ' '; appendFieldDeclaration(out, field); }
               out << "))";
             }
-            out << "))";
+            out << ") copy=" << value.isCopy << ')';
           },
           [&](const HirConstDeclaration &value) {
             out << "(const type="; appendId(out, value.type); out << " initializer=";
@@ -1588,7 +1723,10 @@ void appendStatement(std::ostringstream &out, const MirStatement &statement) {
           [&](const MirSetDropFlagStatement &value) {
             out << "(set-drop-flag "; appendId(out, value.flag); out << ' ' << value.value << ')';
           },
-          [&](const MirDeinitStatement &value) { out << "(deinit "; appendPlace(out, value.place); out << ')'; }},
+          [&](const MirDeinitStatement &value) { out << "(deinit "; appendPlace(out, value.place); out << ')'; },
+          [&](const MirSuspendStatement &value) {
+            out << "(suspend " << static_cast<unsigned>(value.kind) << ')';
+          }},
       statement.payload);
   out << ')';
 }
@@ -1702,10 +1840,32 @@ std::string serializeSemanticIr(const SemanticIrModule &module) {
     out << ") return="; appendId(out, function->returnType); out << " body=";
     if (function->body) appendId(out, *function->body); else out << "none";
     out << " abi=" << static_cast<unsigned>(function->abi) << " async=" << function->isAsync
-        << " extern=" << function->isExtern << " const=" << function->isConst;
+        << " extern=" << function->isExtern << " const=" << function->isConst
+        << " return-mode=" << static_cast<unsigned>(function->returnMode)
+        << " explicit-from=" << function->hasExplicitFrom
+        << " interface-method=" << function->isInterfaceMethod;
     if (function->exportedSymbol) {
       out << " export=";
       appendEscaped(out, *function->exportedSymbol);
+    }
+    out << " (from";
+    for (const auto &source : function->returnSources) {
+      out << " (source";
+      if (source.self) out << " self";
+      if (source.parameter) out << " parameter=" << *source.parameter;
+      for (const auto &segment : source.fields)
+        out << " field=" << segment.declarationIndex << ':' << segment.name;
+      out << ')';
+    }
+    out << ") (annotations";
+    for (const auto &annotation : function->annotations) {
+      out << " (annotation " << static_cast<unsigned>(annotation.kind) << ' ';
+      appendEscaped(out, annotation.name);
+      for (const auto &argument : annotation.arguments) {
+        out << ' ';
+        appendEscaped(out, argument);
+      }
+      out << ')';
     }
     out << ')';
   }

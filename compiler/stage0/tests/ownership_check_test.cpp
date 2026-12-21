@@ -367,6 +367,224 @@ void testDropFlagsAndCleanupEdges() {
          "drop flag join must correlate moved/clear and initialized/set paths");
 }
 
+MirLocal viewLocal(std::uint32_t id, std::string name, MirLocalKind kind,
+                   OwnershipKind ownership, HirViewKind view,
+                   bool borrowPosition = false,
+                   std::optional<MirDropFlagId> dropFlag = std::nullopt) {
+  auto value = local(id, std::move(name), kind, ownership, dropFlag);
+  value.viewKind = view;
+  value.borrowPosition = borrowPosition;
+  return value;
+}
+
+void testGuardBarrierAndEscape() {
+  const auto guardEscape = function(
+      "guard_escape",
+      {local(0, "return", MirLocalKind::Return),
+       local(1, "mutex", MirLocalKind::Parameter),
+       viewLocal(2, "guard", MirLocalKind::User, OwnershipKind::MutableBorrow,
+                 HirViewKind::Guard),
+       viewLocal(3, "view", MirLocalKind::User, OwnershipKind::SharedBorrow,
+                 HirViewKind::Shared, true)},
+      {},
+      {block(0,
+             {assign(place(MirLocalId{2}), constant()),
+              borrow(MirLocalId{3}, MirLocalId{2}, AccessMode::BorrowShared),
+              assign(place(MirLocalId{0}), copy(place(MirLocalId{3})))},
+             MirReturnTerminator{})});
+  const auto escapeResult = checkMirOwnership(hir(), guardEscape);
+  expect(hasDiagnostic(escapeResult, OwnershipDiagnosticCode::GuardViewEscape,
+                       MirLocalId{0}),
+         "view derived from MutexGuard must not escape through return (E0502)");
+  expect(!hasDiagnostic(escapeResult,
+                        OwnershipDiagnosticCode::LocalViewEscape),
+         "guard escape must not be reported as an ordinary local escape");
+
+  const auto guardLifetime = function(
+      "guard_lifetime",
+      {local(0, "return", MirLocalKind::Return),
+       local(1, "mutex", MirLocalKind::Parameter),
+       viewLocal(2, "guard", MirLocalKind::User, OwnershipKind::MutableBorrow,
+                 HirViewKind::Guard),
+       viewLocal(3, "view", MirLocalKind::User, OwnershipKind::SharedBorrow,
+                 HirViewKind::Shared, true)},
+      {},
+      {block(0,
+             {assign(place(MirLocalId{2}), constant()),
+              borrow(MirLocalId{3}, MirLocalId{2}, AccessMode::BorrowShared),
+              {span(), MirStorageDeadStatement{MirLocalId{2}}},
+              assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  const auto lifetimeResult = checkMirOwnership(hir(), guardLifetime);
+  expect(hasDiagnostic(lifetimeResult,
+                       OwnershipDiagnosticCode::StorageDeadWhileBorrowed,
+                       MirLocalId{2}),
+         "guard storage cannot end while a derived view is alive");
+}
+
+void testSuspendPointGuardsAndLocalViews() {
+  auto holdGuard = function(
+      "hold_guard",
+      {local(0, "return", MirLocalKind::Return),
+       viewLocal(1, "guard", MirLocalKind::User, OwnershipKind::MutableBorrow,
+                 HirViewKind::Guard)},
+      {},
+      {block(0,
+             {assign(place(MirLocalId{1}), constant()),
+              {span(), MirSuspendStatement{MirSuspendKind::Await}},
+              assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  holdGuard.isAsync = true;
+  const auto holdResult = checkMirOwnership(hir(), holdGuard);
+  expect(hasDiagnostic(holdResult, OwnershipDiagnosticCode::GuardAcrossSuspend,
+                       MirLocalId{1}),
+         "MutexGuard held across await must be rejected (E0507)");
+
+  auto consumedGuard = function(
+      "consumed_guard",
+      {local(0, "return", MirLocalKind::Return),
+       viewLocal(1, "guard", MirLocalKind::User, OwnershipKind::MutableBorrow,
+                 HirViewKind::Guard),
+       local(2, "consumed", MirLocalKind::Temporary)},
+      {},
+      {block(0,
+             {assign(place(MirLocalId{1}), constant()),
+              assign(place(MirLocalId{2}), move(place(MirLocalId{1}))),
+              {span(), MirSuspendStatement{MirSuspendKind::Await}},
+              assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  consumedGuard.isAsync = true;
+  expect(checkMirOwnership(hir(), consumedGuard).accepted(),
+         "guard moved before await must be accepted");
+
+  auto localBorrow = function(
+      "local_borrow",
+      {local(0, "return", MirLocalKind::Return),
+       local(1, "local", MirLocalKind::User, OwnershipKind::Owned),
+       viewLocal(2, "view", MirLocalKind::User, OwnershipKind::SharedBorrow,
+                 HirViewKind::Shared, true)},
+      {},
+      {block(0,
+             {assign(place(MirLocalId{1}), constant()),
+              borrow(MirLocalId{2}, MirLocalId{1}, AccessMode::BorrowShared),
+              {span(), MirSuspendStatement{MirSuspendKind::Await}},
+              assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  localBorrow.isAsync = true;
+  expect(hasDiagnostic(checkMirOwnership(hir(), localBorrow),
+                       OwnershipDiagnosticCode::LocalViewAcrossSuspend,
+                       MirLocalId{2}),
+         "view of a function-local variable across await is E0507");
+
+  auto paramBorrow = function(
+      "param_borrow",
+      {local(0, "return", MirLocalKind::Return),
+       local(1, "input", MirLocalKind::Parameter),
+       viewLocal(2, "view", MirLocalKind::User, OwnershipKind::SharedBorrow,
+                 HirViewKind::Shared, true)},
+      {},
+      {block(0,
+             {borrow(MirLocalId{2}, MirLocalId{1}, AccessMode::BorrowShared),
+              {span(), MirSuspendStatement{MirSuspendKind::Await}},
+              assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  paramBorrow.isAsync = true;
+  expect(checkMirOwnership(hir(), paramBorrow).accepted(),
+         "borrow of a parameter may cross await");
+
+  const auto syncSuspend = function(
+      "sync_suspend",
+      {local(0, "return", MirLocalKind::Return)},
+      {},
+      {block(0,
+             {{span(), MirSuspendStatement{MirSuspendKind::Await}},
+              assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  expect(hasDiagnostic(checkMirOwnership(hir(), syncSuspend),
+                       OwnershipDiagnosticCode::InvalidSuspendPoint),
+         "await in a synchronous MIR function is invalid");
+}
+
+void testViewEscapeAndInvalidation() {
+  const auto localEscape = function(
+      "local_escape",
+      {local(0, "return", MirLocalKind::Return),
+       local(1, "temporary", MirLocalKind::User, OwnershipKind::Owned),
+       viewLocal(2, "view", MirLocalKind::User, OwnershipKind::SharedBorrow,
+                 HirViewKind::Shared, true)},
+      {},
+      {block(0,
+             {assign(place(MirLocalId{1}), constant()),
+              borrow(MirLocalId{2}, MirLocalId{1}, AccessMode::BorrowShared),
+              assign(place(MirLocalId{0}), copy(place(MirLocalId{2})))},
+             MirReturnTerminator{})});
+  expect(hasDiagnostic(checkMirOwnership(hir(), localEscape),
+                       OwnershipDiagnosticCode::LocalViewEscape,
+                       MirLocalId{0}),
+         "view of a local temporary cannot escape through return");
+
+  const auto activeView = function(
+      "active_view",
+      {local(0, "return", MirLocalKind::Return),
+       local(1, "data", MirLocalKind::Parameter),
+       viewLocal(2, "bytes", MirLocalKind::User, OwnershipKind::SharedBorrow,
+                 HirViewKind::Shared, true)},
+      {},
+      {block(0,
+             {borrow(MirLocalId{2}, MirLocalId{1}, AccessMode::BorrowShared)},
+             MirCallTerminator{
+                 MirFunctionOperand{HirFunctionId{1}, {}},
+                 {MirCopyOperand{place(MirLocalId{1}, AccessMode::ReadWrite)}},
+                 std::nullopt, normal(1), std::nullopt}),
+       block(1, {assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  const auto invalidation = checkMirOwnership(hir(), activeView);
+  expect(hasDiagnostic(invalidation, OwnershipDiagnosticCode::WriteWhileBorrowed,
+                       MirLocalId{1}),
+         "mutating storage under an active view must be rejected (E0501)");
+  expect(ownershipDiagnosticErrorCode(
+             OwnershipDiagnosticCode::WriteWhileBorrowed) == "E0501",
+         "access conflicts map to E0501");
+}
+
+void testViewAliasAndInheritance() {
+  const auto exclusiveAlias = function(
+      "exclusive_alias",
+      {local(0, "return", MirLocalKind::Return),
+       viewLocal(1, "slice", MirLocalKind::Parameter,
+                 OwnershipKind::MutableBorrow, HirViewKind::Exclusive),
+       viewLocal(2, "first", MirLocalKind::User, OwnershipKind::MutableBorrow,
+                 HirViewKind::Exclusive),
+       viewLocal(3, "second", MirLocalKind::User, OwnershipKind::MutableBorrow,
+                 HirViewKind::Exclusive)},
+      {},
+      {block(0,
+             {borrow(MirLocalId{2}, MirLocalId{1}, AccessMode::BorrowMutable),
+              borrow(MirLocalId{3}, MirLocalId{1}, AccessMode::BorrowMutable),
+              assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  expect(hasDiagnostic(checkMirOwnership(hir(), exclusiveAlias),
+                       OwnershipDiagnosticCode::ConflictingBorrow,
+                       MirLocalId{1}),
+         "two exclusive reborrows of a MutSlice must conflict");
+
+  const auto sharedInherit = function(
+      "shared_inherit",
+      {local(0, "return", MirLocalKind::Return),
+       viewLocal(1, "lexer", MirLocalKind::Parameter,
+                 OwnershipKind::SharedBorrow, HirViewKind::Shared),
+       viewLocal(2, "token", MirLocalKind::User, OwnershipKind::SharedBorrow,
+                 HirViewKind::Shared, true)},
+      {},
+      {block(0,
+             {borrow(MirLocalId{2}, MirLocalId{1}, AccessMode::BorrowShared),
+              assign(place(MirLocalId{1}, AccessMode::Write), constant()),
+              assign(place(MirLocalId{0}), constant())},
+             MirReturnTerminator{})});
+  expect(checkMirOwnership(hir(), sharedInherit).accepted(),
+         "shared view source inheritance must not lock the receiver");
+}
+
 void testModuleEntryPoint() {
   SemanticIrModule module;
   module.hir = hir();
@@ -383,6 +601,10 @@ int main() {
     testBranchJoinInitialization();
     testPartialInitializationAndMovePaths();
     testLoansAndBorrowConflicts();
+    testGuardBarrierAndEscape();
+    testSuspendPointGuardsAndLocalViews();
+    testViewEscapeAndInvalidation();
+    testViewAliasAndInheritance();
     testDropFlagsAndCleanupEdges();
     testModuleEntryPoint();
   } catch (const std::exception &error) {

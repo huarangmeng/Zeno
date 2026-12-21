@@ -33,7 +33,31 @@ enum class TypeCheckDiagnosticCode : std::uint8_t {
   UnsupportedTypeKind,
   UnsupportedHir,
   InternalInvariant,
+  // v0.3 view, source and contract diagnostics.
+  InvalidViewPlacement,
+  ExclusiveViewInSharedView,
+  ViewInEscapableField,
+  InvalidFromSource,
+  MissingFrom,
+  ReturnSourceOutOfBounds,
+  LocalViewEscape,
+  GuardViewEscape,
+  InvalidReturnMode,
+  InvalidBorrowBinding,
+  MissingWritableAccess,
+  MissingMove,
+  InvalidAwait,
+  GuardAcrossSuspend,
+  LocalViewAcrossSuspend,
+  InvalidAnnotation,
+  MisplacedMay,
+  DuplicateAnnotation,
+  ConflictingAnnotation,
 };
+
+// Stable spec error code (E....) associated with a type-check diagnostic.
+[[nodiscard]] std::string_view
+typeCheckDiagnosticErrorCode(TypeCheckDiagnosticCode code);
 
 struct TypeCheckDiagnostic {
   TypeCheckDiagnosticCode code = TypeCheckDiagnosticCode::InternalInvariant;

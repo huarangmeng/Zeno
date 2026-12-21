@@ -1,14 +1,93 @@
 #include "type_check.h"
 
+#include "effect_check.h"
+#include "hir_semantics.h"
+
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
 
 namespace zeno::stage0::semantic {
+
+std::string_view typeCheckDiagnosticErrorCode(TypeCheckDiagnosticCode code) {
+  switch (code) {
+  case TypeCheckDiagnosticCode::InvalidGraph:
+  case TypeCheckDiagnosticCode::UnsupportedExpressionKind:
+  case TypeCheckDiagnosticCode::UnsupportedTypeKind:
+  case TypeCheckDiagnosticCode::UnsupportedHir:
+  case TypeCheckDiagnosticCode::InternalInvariant:
+    return "E0301";
+  case TypeCheckDiagnosticCode::DuplicateSymbol:
+    return "E0203";
+  case TypeCheckDiagnosticCode::UnresolvedSymbol:
+    return "E0201";
+  case TypeCheckDiagnosticCode::DanglingReference:
+    return "E0201";
+  case TypeCheckDiagnosticCode::TypeMismatch:
+    return "E0301";
+  case TypeCheckDiagnosticCode::CannotInfer:
+    return "E0301";
+  case TypeCheckDiagnosticCode::InvalidOperand:
+    return "E0304";
+  case TypeCheckDiagnosticCode::InvalidCall:
+    return "E0301";
+  case TypeCheckDiagnosticCode::ArityMismatch:
+    return "E0301";
+  case TypeCheckDiagnosticCode::InvalidGenericArgument:
+    return "E0301";
+  case TypeCheckDiagnosticCode::InvalidMember:
+    return "E0201";
+  case TypeCheckDiagnosticCode::InvalidLiteral:
+    return "E0301";
+  case TypeCheckDiagnosticCode::InvalidReturn:
+    return "E0301";
+  case TypeCheckDiagnosticCode::InvalidViewPlacement:
+    return "E0503";
+  case TypeCheckDiagnosticCode::ExclusiveViewInSharedView:
+    return "E0502";
+  case TypeCheckDiagnosticCode::ViewInEscapableField:
+    return "E0503";
+  case TypeCheckDiagnosticCode::InvalidFromSource:
+    return "E0506";
+  case TypeCheckDiagnosticCode::MissingFrom:
+    return "E0506";
+  case TypeCheckDiagnosticCode::ReturnSourceOutOfBounds:
+    return "E0505";
+  case TypeCheckDiagnosticCode::LocalViewEscape:
+    return "E0502";
+  case TypeCheckDiagnosticCode::GuardViewEscape:
+    return "E0502";
+  case TypeCheckDiagnosticCode::InvalidReturnMode:
+    return "E0506";
+  case TypeCheckDiagnosticCode::InvalidBorrowBinding:
+    return "E0504";
+  case TypeCheckDiagnosticCode::MissingWritableAccess:
+    return "E0504";
+  case TypeCheckDiagnosticCode::MissingMove:
+    return "E0402";
+  case TypeCheckDiagnosticCode::InvalidAwait:
+    return "E0507";
+  case TypeCheckDiagnosticCode::GuardAcrossSuspend:
+    return "E0507";
+  case TypeCheckDiagnosticCode::LocalViewAcrossSuspend:
+    return "E0507";
+  case TypeCheckDiagnosticCode::InvalidAnnotation:
+    return "E0310";
+  case TypeCheckDiagnosticCode::MisplacedMay:
+    return "E0310";
+  case TypeCheckDiagnosticCode::DuplicateAnnotation:
+    return "E0310";
+  case TypeCheckDiagnosticCode::ConflictingAnnotation:
+    return "E0310";
+  }
+  return "E0301";
+}
 
 struct TypeCheckAccess {
   static std::vector<TypeCheckSymbol> &symbols(TypeCheckSymbolTable &table) {
@@ -400,15 +479,15 @@ bool supportsTypedExpression(ExpressionKind kind) {
   case ExpressionKind::If:
   case ExpressionKind::Match:
   case ExpressionKind::StructLiteral:
+  case ExpressionKind::Await:
+  case ExpressionKind::Try:
+  case ExpressionKind::While:
+  case ExpressionKind::For:
     return true;
   case ExpressionKind::Unknown:
   case ExpressionKind::Closure:
   case ExpressionKind::AsyncBlock:
   case ExpressionKind::TrustBlock:
-  case ExpressionKind::Await:
-  case ExpressionKind::Try:
-  case ExpressionKind::While:
-  case ExpressionKind::For:
     return false;
   }
   return false;
@@ -464,14 +543,16 @@ bool typedExpressionMatches(ExpressionKind kind,
     return std::holds_alternative<HirIfExpression>(payload);
   case ExpressionKind::Match:
     return std::holds_alternative<HirMatchExpression>(payload);
+  case ExpressionKind::Await:
+    return std::holds_alternative<HirAwaitExpression>(payload);
+  case ExpressionKind::Try:
+  case ExpressionKind::While:
+  case ExpressionKind::For:
+    return std::holds_alternative<HirControlExpression>(payload);
   case ExpressionKind::Unknown:
   case ExpressionKind::Closure:
   case ExpressionKind::AsyncBlock:
   case ExpressionKind::TrustBlock:
-  case ExpressionKind::Await:
-  case ExpressionKind::Try:
-  case ExpressionKind::While:
-  case ExpressionKind::For:
     return false;
   }
   return false;
@@ -524,10 +605,86 @@ public:
   }
 
 private:
-  struct Context {
-    std::unordered_map<std::uint32_t, HirTypeId> locals;
-    std::optional<HirTypeId> returnType;
+  enum class BindingKind : std::uint8_t {
+    Parameter,
+    Let,
+    Var,
+    LetBorrow,
+    VarBorrow,
   };
+
+  enum class SourceRootKind : std::uint8_t { Parameter, Local, Static, Barrier };
+
+  struct SourceAtom {
+    SourceRootKind root = SourceRootKind::Parameter;
+    std::uint32_t index = 0;
+    std::vector<HirSourceSegment> fields;
+    bool barrier = false;
+
+    auto operator<=>(const SourceAtom &) const = default;
+  };
+
+  using SourceSet = std::vector<SourceAtom>;
+
+  struct LocalInfo {
+    HirTypeId type;
+    BindingKind binding = BindingKind::Let;
+    HirViewKind view = HirViewKind::None;
+    bool mutableAccess = false;
+    bool borrowPosition = false;
+    SourceSet sources;
+    bool declared = false;
+  };
+
+  struct Context {
+    std::unordered_map<std::uint32_t, LocalInfo> locals;
+    std::optional<HirTypeId> returnType;
+    const HirFunction *function = nullptr;
+    HirReturnMode returnMode = HirReturnMode::Owned;
+    bool explicitFrom = false;
+    SourceSet allowedReturnSources;
+    bool inAsync = false;
+  };
+
+  static void normalizeSources(SourceSet &sources) {
+    std::sort(sources.begin(), sources.end());
+    sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+  }
+
+  static void mergeSources(SourceSet &destination, const SourceSet &source) {
+    destination.insert(destination.end(), source.begin(), source.end());
+    normalizeSources(destination);
+  }
+
+  static SourceSet appendSourceFields(const SourceSet &sources,
+                                      const std::vector<HirSourceSegment> &fields) {
+    SourceSet result = sources;
+    for (auto &atom : result) {
+      if (atom.root == SourceRootKind::Static)
+        continue;
+      atom.fields.insert(atom.fields.end(), fields.begin(), fields.end());
+    }
+    normalizeSources(result);
+    return result;
+  }
+
+  static bool isPrefixFields(const std::vector<HirSourceSegment> &prefix,
+                             const std::vector<HirSourceSegment> &fields) {
+    if (prefix.size() > fields.size())
+      return false;
+    return std::equal(prefix.begin(), prefix.end(), fields.begin());
+  }
+
+  const SourceSet &sourcesOf(HirExpressionId id) const {
+    static const SourceSet empty;
+    const auto found = expressionSources_.find(id.value);
+    return found == expressionSources_.end() ? empty : found->second;
+  }
+
+  void recordSources(HirExpressionId id, SourceSet sources) {
+    normalizeSources(sources);
+    expressionSources_[id.value] = std::move(sources);
+  }
 
   void diagnose(TypeCheckDiagnosticCode code, const SourceSpan &span,
                 std::string message,
@@ -1019,6 +1176,200 @@ private:
     static_cast<void>(span);
   }
 
+  static std::optional<HirAnnotationKind>
+  annotationKind(const HirAnnotation &annotation) {
+    if (annotation.kind != HirAnnotationKind::Unknown)
+      return annotation.kind;
+    const auto &name = annotation.name;
+    if (name == "Pure") return HirAnnotationKind::Pure;
+    if (name == "NoAlloc") return HirAnnotationKind::NoAlloc;
+    if (name == "NoBlock") return HirAnnotationKind::NoBlock;
+    if (name == "NoPanic") return HirAnnotationKind::NoPanic;
+    if (name == "Total") return HirAnnotationKind::Total;
+    if (name == "May") return HirAnnotationKind::May;
+    if (name == "Requires") return HirAnnotationKind::Requires;
+    if (name == "Ensures") return HirAnnotationKind::Ensures;
+    if (name == "Derive") return HirAnnotationKind::Derive;
+    if (name == "Inline") return HirAnnotationKind::Inline;
+    if (name == "Cold") return HirAnnotationKind::Cold;
+    if (name == "Layout") return HirAnnotationKind::Layout;
+    if (name == "Export") return HirAnnotationKind::Export;
+    if (name == "Abi") return HirAnnotationKind::Abi;
+    if (name == "Deprecated") return HirAnnotationKind::Deprecated;
+    return std::nullopt;
+  }
+
+  enum class AnnotationTarget : std::uint8_t {
+    Function,
+    InterfaceMethod,
+    ExternFunction,
+    Struct,
+    Enum,
+  };
+
+  void validateAnnotations(const std::vector<HirAnnotation> &annotations,
+                           AnnotationTarget target, const SourceSpan &ownerSpan,
+                           std::optional<HirDeclarationId> declaration) {
+    std::set<HirAnnotationKind> seen;
+    bool noPanic = false;
+    bool pure = false;
+    std::optional<EffectFacts> may;
+    for (const auto &annotation : annotations) {
+      const SourceSpan &span =
+          annotation.span.valid() ? annotation.span : ownerSpan;
+      const auto kind = annotationKind(annotation);
+      if (!kind) {
+        diagnose(TypeCheckDiagnosticCode::InvalidAnnotation, span,
+                 "unknown annotation: " +
+                     (annotation.name.empty() ? std::string("<unnamed>")
+                                              : annotation.name),
+                 declaration);
+        continue;
+      }
+      if (!seen.insert(*kind).second) {
+        diagnose(TypeCheckDiagnosticCode::DuplicateAnnotation, span,
+                 "duplicate annotation: " + annotation.name, declaration);
+        continue;
+      }
+      const bool functionTarget =
+          target == AnnotationTarget::Function ||
+          target == AnnotationTarget::InterfaceMethod ||
+          target == AnnotationTarget::ExternFunction;
+      switch (*kind) {
+      case HirAnnotationKind::May:
+        if (target != AnnotationTarget::InterfaceMethod &&
+            target != AnnotationTarget::ExternFunction) {
+          diagnose(TypeCheckDiagnosticCode::MisplacedMay, span,
+                   "@May is only allowed on interface methods and external "
+                   "functions",
+                   declaration);
+          continue;
+        }
+        {
+          EffectFacts bound;
+          std::set<EffectKind> effectNames;
+          for (const auto &argument : annotation.arguments) {
+            const auto effect = parseEffectKind(argument);
+            if (!effect) {
+              diagnose(TypeCheckDiagnosticCode::InvalidAnnotation, span,
+                       "unknown effect in @May: " + argument, declaration);
+              continue;
+            }
+            if (!effectNames.insert(*effect).second) {
+              diagnose(TypeCheckDiagnosticCode::InvalidAnnotation, span,
+                       "duplicate effect in @May: " + argument, declaration);
+              continue;
+            }
+            bound.add(*effect);
+          }
+          may = bound;
+        }
+        break;
+      case HirAnnotationKind::Derive:
+        if (target != AnnotationTarget::Struct &&
+            target != AnnotationTarget::Enum) {
+          diagnose(TypeCheckDiagnosticCode::InvalidAnnotation, span,
+                   "@Derive is only allowed on structs and enums", declaration);
+        }
+        break;
+      case HirAnnotationKind::Pure:
+      case HirAnnotationKind::NoAlloc:
+      case HirAnnotationKind::NoBlock:
+      case HirAnnotationKind::NoPanic:
+      case HirAnnotationKind::Total:
+      case HirAnnotationKind::Inline:
+      case HirAnnotationKind::Cold:
+      case HirAnnotationKind::Export:
+      case HirAnnotationKind::Abi:
+      case HirAnnotationKind::Deprecated:
+        if (!functionTarget) {
+          diagnose(TypeCheckDiagnosticCode::InvalidAnnotation, span,
+                   "annotation is only allowed on functions", declaration);
+        }
+        if (*kind == HirAnnotationKind::Pure)
+          pure = true;
+        if (*kind == HirAnnotationKind::NoPanic)
+          noPanic = true;
+        break;
+      case HirAnnotationKind::Requires:
+      case HirAnnotationKind::Ensures:
+        if (!functionTarget) {
+          diagnose(TypeCheckDiagnosticCode::InvalidAnnotation, span,
+                   "contract annotations require a function", declaration);
+        }
+        break;
+      case HirAnnotationKind::Layout:
+        if (!functionTarget && target != AnnotationTarget::Struct &&
+            target != AnnotationTarget::Enum) {
+          diagnose(TypeCheckDiagnosticCode::InvalidAnnotation, span,
+                   "layout annotation target is invalid", declaration);
+        }
+        break;
+      case HirAnnotationKind::Unknown:
+        diagnose(TypeCheckDiagnosticCode::InvalidAnnotation, span,
+                 "unknown annotation", declaration);
+        break;
+      }
+    }
+    if (noPanic && may && may->mayPanic) {
+      const SourceSpan &span = ownerSpan;
+      diagnose(TypeCheckDiagnosticCode::ConflictingAnnotation, span,
+               "@May(Panic) conflicts with @NoPanic", declaration);
+    }
+    if (pure && may && (may->mayIo || may->mayState || may->maySync)) {
+      diagnose(TypeCheckDiagnosticCode::ConflictingAnnotation, ownerSpan,
+               "@Pure conflicts with @May(IO/State/Sync)", declaration);
+    }
+  }
+
+  void validateStructViewPlacement(const SourceSpan &span,
+                                   const HirStructDeclaration &structure,
+                                   std::optional<HirDeclarationId> declaration) {
+    if (structure.viewKind == HirViewKind::Shared) {
+      for (const auto &field : structure.fields) {
+        const auto facts = queryHirTypeFacts(module_, field.type);
+        if (facts.view == HirViewKind::Exclusive ||
+            facts.view == HirViewKind::Guard) {
+          diagnose(TypeCheckDiagnosticCode::ExclusiveViewInSharedView,
+                   field.span,
+                   "view struct cannot contain exclusive or guard view fields; "
+                   "use mut view struct",
+                   declaration, field.type);
+        } else if (structure.isCopy && !facts.copy) {
+          diagnose(TypeCheckDiagnosticCode::InvalidViewPlacement, field.span,
+                   "copy view struct requires copyable fields", declaration,
+                   field.type);
+        }
+      }
+    } else if (structure.viewKind == HirViewKind::None) {
+      for (const auto &field : structure.fields) {
+        if (hirTypeContainsView(module_, field.type))
+          diagnose(TypeCheckDiagnosticCode::ViewInEscapableField, field.span,
+                   "view field cannot appear in an escapable struct; declare "
+                   "the struct as view struct",
+                   declaration, field.type);
+      }
+    } else if (structure.viewKind == HirViewKind::Exclusive) {
+      if (structure.isCopy)
+        diagnose(TypeCheckDiagnosticCode::InvalidViewPlacement, span,
+                 "mut view struct cannot be copy", declaration);
+    } else if (structure.viewKind == HirViewKind::Guard &&
+               structure.isCopy) {
+      diagnose(TypeCheckDiagnosticCode::InvalidViewPlacement, span,
+               "guard view cannot be copy", declaration);
+    }
+  }
+
+  void validateEnumViewPlacement(const HirEnumDeclaration &enumeration,
+                                 std::optional<HirDeclarationId> declaration) {
+    for (const auto &variant : enumeration.variants)
+      for (const auto &field : variant.fields)
+        if (hirTypeContainsView(module_, field.type))
+          diagnose(TypeCheckDiagnosticCode::ViewInEscapableField, field.span,
+                   "view field cannot appear in an enum payload", declaration,
+                   field.type);
+  }
+
   void validateDeclarations() {
     for (const auto &declaration : module_.declarations) {
       std::visit(
@@ -1036,6 +1387,10 @@ private:
                                           declaration.span);
                 validateFields(value.fields, declaration.span,
                                declaration.name);
+                validateStructViewPlacement(declaration.span, value,
+                                            declaration.id);
+                validateAnnotations(value.annotations, AnnotationTarget::Struct,
+                                    declaration.span, declaration.id);
               },
               [&](const HirEnumDeclaration &value) {
                 validateGenericParameters(value.genericParameters,
@@ -1050,6 +1405,9 @@ private:
                              declaration.id);
                   validateFields(variant.fields, variant.span, variant.name);
                 }
+                validateEnumViewPlacement(value, declaration.id);
+                validateAnnotations(value.annotations, AnnotationTarget::Enum,
+                                    declaration.span, declaration.id);
               },
               [&](const HirConstDeclaration &value) {
                 requireType(value.type, declaration.span,
@@ -1078,9 +1436,12 @@ private:
   }
 
   void validatePatterns() {
-    Context context;
-    for (const auto &pattern : module_.patterns)
+    // Patterns are keyed by per-function local slots, so detached validation
+    // must not merge local namespaces across unrelated patterns.
+    for (const auto &pattern : module_.patterns) {
+      Context context;
       checkPattern(pattern.id, pattern.type, context);
+    }
   }
 
   bool checkPattern(HirPatternId id, HirTypeId expected, Context &context) {
@@ -1095,11 +1456,16 @@ private:
     if (const auto *binding =
             std::get_if<HirBindingPattern>(&pattern->payload);
         binding != nullptr && binding->local) {
-      const auto [found, inserted] =
-          context.locals.emplace(*binding->local, pattern->type);
-      if (!inserted)
-        expect(found->second, pattern->type, pattern->span,
+      auto found = context.locals.find(*binding->local);
+      if (found == context.locals.end()) {
+        LocalInfo info;
+        info.type = pattern->type;
+        info.view = hirViewKind(module_, pattern->type);
+        context.locals.emplace(*binding->local, info);
+      } else {
+        expect(found->second.type, pattern->type, pattern->span,
                "binding local type does not match an existing local");
+      }
     }
     if (!checkedPatterns_.insert(id.value).second)
       return true;
@@ -1282,6 +1648,869 @@ private:
     return expectNamed(type, declaration, span, arguments);
   }
 
+  std::optional<std::uint32_t>
+  selfParameterIndex(const HirFunction &function) const {
+    for (std::uint32_t index = 0; index < function.parameters.size(); ++index)
+      if (function.parameters[index].isSelf)
+        return index;
+    return std::nullopt;
+  }
+
+  std::optional<std::uint32_t>
+  sourceRootIndex(const HirFunction &function,
+                  const HirSourcePath &path) const {
+    if (path.self)
+      return selfParameterIndex(function);
+    return path.parameter;
+  }
+
+  static std::string sourceDescription(const HirSourcePath &path) {
+    std::string text = path.self ? "self" : "parameter";
+    if (!path.self && path.parameter)
+      text += "#" + std::to_string(*path.parameter);
+    for (const auto &segment : path.fields)
+      text += "." + segment.name;
+    return text;
+  }
+
+  void validateReturnSources(const HirFunction &function, Context &context) {
+    const bool returnsView = hirFunctionReturnsView(module_, function);
+    if (function.returnMode != HirReturnMode::Owned &&
+        !function.hasExplicitFrom) {
+      diagnose(TypeCheckDiagnosticCode::MissingFrom, function.span,
+               "borrow return mode requires explicit from sources");
+    }
+    SourceSet allowed;
+    if (function.hasExplicitFrom) {
+      std::set<std::tuple<std::uint32_t, std::vector<std::uint32_t>>> seen;
+      bool hasMutableSource = false;
+      for (const auto &source : function.returnSources) {
+        const auto root = sourceRootIndex(function, source);
+        if (!root) {
+          diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                   source.span.valid() ? source.span : function.span,
+                   "from source has no parameter or self root");
+          continue;
+        }
+        if (source.self && source.parameter &&
+            *source.parameter != *root) {
+          diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                   source.span.valid() ? source.span : function.span,
+                   "from source self and parameter roots disagree");
+          continue;
+        }
+        if (*root >= function.parameters.size()) {
+          diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                   source.span.valid() ? source.span : function.span,
+                   "from source parameter index is out of range");
+          continue;
+        }
+        const auto &parameter = function.parameters[*root];
+        const auto parameterFacts =
+            queryHirTypeFacts(module_, parameter.type);
+        if (parameterFacts.scalar) {
+          diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                   source.span.valid() ? source.span : function.span,
+                   "scalar parameter cannot be a from source: " +
+                       sourceDescription(source));
+          continue;
+        }
+        if (parameter.access == AccessMode::Move) {
+          if (parameterFacts.view == HirViewKind::None) {
+            diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                     source.span.valid() ? source.span : function.span,
+                     "move owner parameter cannot be a from source: " +
+                         sourceDescription(source));
+            continue;
+          }
+          if (parameterFacts.view == HirViewKind::Guard) {
+            diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                     source.span.valid() ? source.span : function.span,
+                     "move guard view cannot be a from source: " +
+                         sourceDescription(source));
+            continue;
+          }
+        }
+        bool fieldsValid = true;
+        HirTypeId currentType = parameter.type;
+        std::vector<std::uint32_t> fieldIndexes;
+        for (const auto &segment : source.fields) {
+          const auto *typeNode =
+              index_.find(unifier_.resolve(currentType));
+          const auto *named =
+              typeNode == nullptr
+                  ? nullptr
+                  : std::get_if<HirNamedType>(&typeNode->payload);
+          const auto *declaration =
+              named == nullptr ? nullptr : index_.find(named->declaration);
+          const auto *structure =
+              declaration == nullptr
+                  ? nullptr
+                  : std::get_if<HirStructDeclaration>(&declaration->payload);
+          if (structure == nullptr) {
+            diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                     source.span.valid() ? source.span : function.span,
+                     "from field path requires a struct type: " +
+                         sourceDescription(source));
+            fieldsValid = false;
+            break;
+          }
+          const auto found = std::find_if(
+              structure->fields.begin(), structure->fields.end(),
+              [&](const HirFieldDeclaration &field) {
+                return field.name == segment.name &&
+                       field.index == segment.declarationIndex;
+              });
+          if (found == structure->fields.end()) {
+            diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                     source.span.valid() ? source.span : function.span,
+                     "from field path is not visible or does not exist: " +
+                         sourceDescription(source));
+            fieldsValid = false;
+            break;
+          }
+          fieldIndexes.push_back(found->index);
+          currentType = found->type;
+        }
+        if (!fieldsValid)
+          continue;
+        if (!seen.emplace(*root, fieldIndexes).second) {
+          diagnose(TypeCheckDiagnosticCode::InvalidFromSource,
+                   source.span.valid() ? source.span : function.span,
+                   "duplicate from source: " + sourceDescription(source));
+          continue;
+        }
+        if (parameter.access == AccessMode::Write ||
+            parameter.access == AccessMode::ReadWrite ||
+            (parameter.access == AccessMode::Move &&
+             parameterFacts.view == HirViewKind::Exclusive) ||
+            (parameterFacts.view == HirViewKind::Exclusive &&
+             parameter.access != AccessMode::Read))
+          hasMutableSource = true;
+        SourceAtom atom;
+        atom.root = SourceRootKind::Parameter;
+        atom.index = *root;
+        atom.fields = source.fields;
+        atom.barrier = parameterFacts.view == HirViewKind::Guard;
+        allowed.push_back(std::move(atom));
+      }
+      if (function.returnMode == HirReturnMode::MutableBorrow &&
+          !hasMutableSource) {
+        diagnose(TypeCheckDiagnosticCode::InvalidFromSource, function.span,
+                 "mutable borrow return requires at least one mutable source "
+                 "or writable view source");
+      }
+    } else if (function.returnMode == HirReturnMode::Owned) {
+      for (const auto &source :
+           defaultHirReturnSources(module_, function)) {
+        const auto root = sourceRootIndex(function, source);
+        if (!root || *root >= function.parameters.size())
+          continue;
+        const auto facts =
+            queryHirTypeFacts(module_, function.parameters[*root].type);
+        SourceAtom atom;
+        atom.root = SourceRootKind::Parameter;
+        atom.index = *root;
+        atom.fields = source.fields;
+        atom.barrier = facts.view == HirViewKind::Guard;
+        allowed.push_back(std::move(atom));
+      }
+    }
+    static_cast<void>(returnsView);
+    normalizeSources(allowed);
+    context.allowedReturnSources = std::move(allowed);
+  }
+
+  void validateFunctionAnnotations(const HirFunction &function) {
+    AnnotationTarget target = AnnotationTarget::Function;
+    if (function.isInterfaceMethod)
+      target = AnnotationTarget::InterfaceMethod;
+    else if (function.isExtern)
+      target = AnnotationTarget::ExternFunction;
+    validateAnnotations(function.annotations, target, function.span,
+                        std::nullopt);
+  }
+
+  void analyzePositions(const HirFunction &function) {
+    localDeclPositions_.clear();
+    localLastUsePositions_.clear();
+    localConsumedPositions_.clear();
+    awaitPositions_.clear();
+    if (!function.body)
+      return;
+    std::uint64_t counter = 0;
+    std::unordered_set<std::uint32_t> activeExpressions;
+    std::unordered_set<std::uint32_t> activeBodies;
+
+    std::function<void(HirPatternId, std::uint64_t)> declarePattern;
+    std::function<void(HirBodyId)> visitBody;
+    std::function<void(HirExpressionId)> visitExpression;
+
+    declarePattern = [&](HirPatternId patternId, std::uint64_t position) {
+      const auto *pattern = index_.find(patternId);
+      if (pattern == nullptr)
+        return;
+      if (const auto *binding =
+              std::get_if<HirBindingPattern>(&pattern->payload)) {
+        if (binding->local)
+          localDeclPositions_.try_emplace(*binding->local, position);
+        if (binding->subpattern)
+          declarePattern(*binding->subpattern, position);
+        return;
+      }
+      if (const auto *tuple =
+              std::get_if<HirTuplePattern>(&pattern->payload)) {
+        for (const auto element : tuple->elements)
+          declarePattern(element, position);
+        return;
+      }
+      if (const auto *structure =
+              std::get_if<HirStructPattern>(&pattern->payload)) {
+        for (const auto &field : structure->fields)
+          declarePattern(field.pattern, position);
+        return;
+      }
+      if (const auto *variant =
+              std::get_if<HirVariantPattern>(&pattern->payload)) {
+        for (const auto element : variant->positional)
+          declarePattern(element, position);
+        for (const auto &field : variant->fields)
+          declarePattern(field.pattern, position);
+        return;
+      }
+      if (const auto *alternatives =
+              std::get_if<HirOrPattern>(&pattern->payload)) {
+        for (const auto alternative : alternatives->alternatives)
+          declarePattern(alternative, position);
+      }
+    };
+
+    visitBody = [&](HirBodyId bodyId) {
+      if (!activeBodies.insert(bodyId.value).second)
+        return;
+      const auto *body = index_.find(bodyId);
+      if (body != nullptr) {
+        for (const auto &statement : body->statements) {
+          if (const auto *let =
+                  std::get_if<HirLetStatement>(&statement.payload)) {
+            visitExpression(let->initializer);
+            const std::uint64_t position = ++counter;
+            declarePattern(let->pattern, position);
+          } else if (const auto *expressionStatement =
+                         std::get_if<HirExpressionStatement>(
+                             &statement.payload)) {
+            visitExpression(expressionStatement->expression);
+          }
+        }
+        if (body->tail)
+          visitExpression(*body->tail);
+      }
+      activeBodies.erase(bodyId.value);
+    };
+
+    visitExpression = [&](HirExpressionId expressionId) {
+      if (!activeExpressions.insert(expressionId.value).second)
+        return;
+      const auto *expression = index_.find(expressionId);
+      if (expression != nullptr) {
+        const std::uint64_t position = ++counter;
+        std::visit(
+            Overloaded{
+                [&](const HirLocalExpression &value) {
+                  localLastUsePositions_[value.local] = position;
+                  if (expression->access == AccessMode::Move)
+                    localConsumedPositions_[value.local] = position;
+                },
+                [&](const HirLiteralExpression &) {},
+                [&](const HirDeclarationExpression &) {},
+                [&](const HirUnaryExpression &value) {
+                  visitExpression(value.operand);
+                },
+                [&](const HirBinaryExpression &value) {
+                  visitExpression(value.left);
+                  visitExpression(value.right);
+                },
+                [&](const HirAssignmentExpression &value) {
+                  visitExpression(value.target);
+                  visitExpression(value.value);
+                },
+                [&](const HirCallExpression &value) {
+                  if (const auto *indirect =
+                          std::get_if<HirIndirectCallTarget>(&value.target))
+                    visitExpression(indirect->callee);
+                  for (const auto argument : value.arguments)
+                    visitExpression(argument);
+                },
+                [&](const HirFieldExpression &value) {
+                  visitExpression(value.base);
+                },
+                [&](const HirIndexExpression &value) {
+                  visitExpression(value.base);
+                  visitExpression(value.index);
+                },
+                [&](const HirTupleExpression &value) {
+                  for (const auto element : value.elements)
+                    visitExpression(element);
+                },
+                [&](const HirBorrowExpression &value) {
+                  visitExpression(value.value);
+                },
+                [&](const HirCastExpression &value) {
+                  visitExpression(value.value);
+                },
+                [&](const HirBlockExpression &value) {
+                  visitBody(value.body);
+                },
+                [&](const HirIfExpression &value) {
+                  visitExpression(value.condition);
+                  visitBody(value.thenBody);
+                  if (value.elseBody)
+                    visitBody(*value.elseBody);
+                },
+                [&](const HirMatchExpression &value) {
+                  visitExpression(value.scrutinee);
+                  for (const auto &arm : value.arms) {
+                    declarePattern(arm.pattern, ++counter);
+                    if (arm.guard)
+                      visitExpression(*arm.guard);
+                    visitBody(arm.body);
+                  }
+                },
+                [&](const HirControlExpression &value) {
+                  if (value.value)
+                    visitExpression(*value.value);
+                  std::visit(
+                      Overloaded{
+                          [&](const std::monostate &) {},
+                          [&](const HirWhileExpression &control) {
+                            visitExpression(control.condition);
+                            visitBody(control.body);
+                          },
+                          [&](const HirForExpression &control) {
+                            visitExpression(control.iterator.initialize);
+                            declarePattern(
+                                control.iterator.iteratorPattern, ++counter);
+                            visitExpression(control.iterator.hasNext);
+                            visitExpression(control.iterator.next);
+                            declarePattern(control.itemPattern, ++counter);
+                            visitBody(control.body);
+                          },
+                          [&](const HirTryExpression &control) {
+                            visitExpression(control.source);
+                            visitExpression(control.isSuccess);
+                            declarePattern(control.success.pattern, ++counter);
+                            visitExpression(control.success.value);
+                            visitBody(control.success.body);
+                            std::visit(
+                                Overloaded{
+                                    [&](const HirTryBranch &branch) {
+                                      declarePattern(branch.pattern, ++counter);
+                                      visitExpression(branch.value);
+                                      visitBody(branch.body);
+                                    },
+                                    [&](const HirTryPropagation &propagation) {
+                                      visitExpression(propagation.value);
+                                    }},
+                                control.error);
+                          },
+                          [&](const auto &) {}},
+                      value.control);
+                },
+                [&](const HirAwaitExpression &value) {
+                  awaitPositions_[expressionId.value] = position;
+                  visitExpression(value.value);
+                }},
+            expression->payload);
+      }
+      activeExpressions.erase(expressionId.value);
+    };
+
+    visitBody(*function.body);
+  }
+
+  std::vector<std::uint32_t> patternLocalIds(HirPatternId id) const {
+    std::vector<std::uint32_t> result;
+    std::unordered_set<std::uint32_t> visited;
+    std::function<void(HirPatternId)> collect = [&](HirPatternId patternId) {
+      if (!visited.insert(patternId.value).second)
+        return;
+      const auto *pattern = index_.find(patternId);
+      if (pattern == nullptr)
+        return;
+      if (const auto *binding =
+              std::get_if<HirBindingPattern>(&pattern->payload)) {
+        if (binding->local)
+          result.push_back(*binding->local);
+        if (binding->subpattern)
+          collect(*binding->subpattern);
+        return;
+      }
+      if (const auto *tuple =
+              std::get_if<HirTuplePattern>(&pattern->payload)) {
+        for (const auto element : tuple->elements)
+          collect(element);
+        return;
+      }
+      if (const auto *structure =
+              std::get_if<HirStructPattern>(&pattern->payload)) {
+        for (const auto &field : structure->fields)
+          collect(field.pattern);
+        return;
+      }
+      if (const auto *variant =
+              std::get_if<HirVariantPattern>(&pattern->payload)) {
+        for (const auto element : variant->positional)
+          collect(element);
+        for (const auto &field : variant->fields)
+          collect(field.pattern);
+        return;
+      }
+      if (const auto *alternatives =
+              std::get_if<HirOrPattern>(&pattern->payload))
+        for (const auto alternative : alternatives->alternatives)
+          collect(alternative);
+    };
+    collect(id);
+    return result;
+  }
+
+  std::optional<std::uint32_t>
+  rootLocalOf(HirExpressionId id) const {
+    const auto *expression = index_.find(id);
+    while (expression != nullptr) {
+      if (const auto *local =
+              std::get_if<HirLocalExpression>(&expression->payload))
+        return local->local;
+      if (const auto *field =
+              std::get_if<HirFieldExpression>(&expression->payload)) {
+        expression = index_.find(field->base);
+        continue;
+      }
+      if (const auto *index =
+              std::get_if<HirIndexExpression>(&expression->payload)) {
+        expression = index_.find(index->base);
+        continue;
+      }
+      if (const auto *borrow =
+              std::get_if<HirBorrowExpression>(&expression->payload)) {
+        expression = index_.find(borrow->value);
+        continue;
+      }
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  bool placeAlwaysReadOnly(HirExpressionId id, const Context &context) const {
+    const auto root = rootLocalOf(id);
+    if (!root)
+      return false;
+    const auto found = context.locals.find(*root);
+    if (found == context.locals.end())
+      return false;
+    const auto *node = index_.find(unifier_.resolve(found->second.type));
+    const auto *named =
+        node == nullptr ? nullptr
+                        : std::get_if<HirNamedType>(&node->payload);
+    if (named == nullptr)
+      return false;
+    const auto *declaration = index_.find(named->declaration);
+    if (declaration == nullptr)
+      return false;
+    const auto role = hirBuiltinRoleOfDeclaration(*declaration);
+    bool readOnly = false;
+    if (auto projected =
+            hirProjectedValueType(module_, found->second.type, &readOnly);
+        projected && readOnly)
+      return true;
+    return role == HirBuiltinTypeRole::Shared;
+  }
+
+  bool requireWritablePlace(HirExpressionId id, const SourceSpan &span,
+                            const Context &context,
+                            std::string_view message) {
+    const auto root = rootLocalOf(id);
+    if (!root)
+      return true;
+    if (placeAlwaysReadOnly(id, context)) {
+      diagnose(TypeCheckDiagnosticCode::MissingWritableAccess, span,
+               std::string(message));
+      return false;
+    }
+    const auto found = context.locals.find(*root);
+    if (found == context.locals.end())
+      return true;
+    const auto &info = found->second;
+    if (info.binding == BindingKind::Let ||
+        info.binding == BindingKind::LetBorrow || !info.mutableAccess) {
+      diagnose(TypeCheckDiagnosticCode::MissingWritableAccess, span,
+               std::string(message));
+      return false;
+    }
+    return true;
+  }
+
+  void requireMoveForNamedValue(HirExpressionId id, HirTypeId type,
+                                const SourceSpan &span,
+                                std::string_view contextLabel) {
+    const auto *expression = index_.find(id);
+    if (expression == nullptr || !rootLocalOf(id))
+      return;
+    const auto facts = queryHirTypeFacts(module_, type);
+    if (facts.copy || facts.scalar)
+      return;
+    if (expression->access == AccessMode::Move)
+      return;
+    diagnose(TypeCheckDiagnosticCode::MissingMove, span,
+             "named non-Copy value requires explicit move in " +
+                 std::string(contextLabel),
+             std::nullopt, type, id);
+  }
+
+  void checkAwaitHazards(const HirExpression &expression, Context &context) {
+    const auto positionFound = awaitPositions_.find(expression.id.value);
+    const std::uint64_t position =
+        positionFound == awaitPositions_.end()
+            ? std::numeric_limits<std::uint64_t>::max()
+            : positionFound->second;
+    for (const auto &[local, info] : context.locals) {
+      const auto consumed = localConsumedPositions_.find(local);
+      const bool consumedBefore =
+          consumed != localConsumedPositions_.end() &&
+          consumed->second <= position;
+      if (info.view == HirViewKind::Guard) {
+        if (consumedBefore)
+          continue;
+        const bool parameter =
+            info.binding == BindingKind::Parameter;
+        const auto declared = localDeclPositions_.find(local);
+        if (!parameter &&
+            (declared == localDeclPositions_.end() ||
+             declared->second >= position))
+          continue;
+        diagnose(TypeCheckDiagnosticCode::GuardAcrossSuspend,
+                 expression.span,
+                 "MutexGuard and other guard views cannot be held across await");
+        continue;
+      }
+      if (info.binding == BindingKind::Parameter || info.view == HirViewKind::None)
+        continue;
+      if (!info.borrowPosition &&
+          std::none_of(info.sources.begin(), info.sources.end(),
+                       [](const SourceAtom &atom) {
+                         return atom.root == SourceRootKind::Local ||
+                                atom.root == SourceRootKind::Barrier;
+                       }))
+        continue;
+      const auto declared = localDeclPositions_.find(local);
+      if (declared == localDeclPositions_.end() ||
+          declared->second >= position)
+        continue;
+      const auto lastUse = localLastUsePositions_.find(local);
+      if (lastUse != localLastUsePositions_.end() &&
+          lastUse->second > position)
+        diagnose(TypeCheckDiagnosticCode::LocalViewAcrossSuspend,
+                 expression.span,
+                 "view borrowing a local variable cannot be held across await");
+    }
+  }
+
+  void validateReturnExpression(HirExpressionId id, HirTypeId valueType,
+                                const SourceSpan &span, Context &context,
+                                bool mutableReturn) {
+    if (context.function == nullptr)
+      return;
+    const auto &function = *context.function;
+    const bool returnsView = hirFunctionReturnsView(module_, function);
+    const bool borrowedPosition =
+        function.returnMode != HirReturnMode::Owned ||
+        (function.hasExplicitFrom && !returnsView);
+    if (function.returnMode == HirReturnMode::MutableBorrow) {
+      if (!mutableReturn) {
+        diagnose(TypeCheckDiagnosticCode::InvalidReturnMode, span,
+                 "mutable borrow return requires `return mut place`", {}, {},
+                 id);
+      }
+      if (!requireWritablePlace(id, span, context,
+                                "mutable borrow return requires a writable place"))
+        return;
+    } else if (mutableReturn) {
+      diagnose(TypeCheckDiagnosticCode::InvalidReturnMode, span,
+               "`return mut` requires a mutable borrow return mode", {}, {},
+               id);
+    }
+    if (!borrowedPosition)
+      requireMoveForNamedValue(id, valueType, span, "return");
+    const bool needsSourceCheck =
+        returnsView || function.returnMode != HirReturnMode::Owned ||
+        function.hasExplicitFrom;
+    if (!needsSourceCheck)
+      return;
+    const auto facts = queryHirTypeFacts(module_, valueType);
+    if (function.returnMode == HirReturnMode::SharedBorrow &&
+        facts.copy && facts.view == HirViewKind::None)
+      return;
+    for (const auto &atom : sourcesOf(id)) {
+      if (atom.root == SourceRootKind::Static)
+        continue;
+      if (atom.root == SourceRootKind::Local ||
+          atom.root == SourceRootKind::Barrier) {
+        diagnose(atom.barrier ? TypeCheckDiagnosticCode::GuardViewEscape
+                              : TypeCheckDiagnosticCode::LocalViewEscape,
+                 span,
+                 atom.barrier
+                     ? "view derived from a guard cannot escape its lexical "
+                       "cleanup scope"
+                     : "view of a local or temporary cannot escape the "
+                       "function",
+                 {}, valueType, id);
+        continue;
+      }
+      if (atom.index >= function.parameters.size()) {
+        diagnose(TypeCheckDiagnosticCode::ReturnSourceOutOfBounds, span,
+                 "returned source refers to a missing parameter", {},
+                 valueType, id);
+        continue;
+      }
+      const auto &parameter = function.parameters[atom.index];
+      const auto paramFacts = queryHirTypeFacts(module_, parameter.type);
+      if (parameter.access == AccessMode::Move &&
+          (paramFacts.view == HirViewKind::None ||
+           paramFacts.view == HirViewKind::Guard)) {
+        diagnose(TypeCheckDiagnosticCode::ReturnSourceOutOfBounds, span,
+                 "returned source uses a move owner or move guard parameter",
+                 {}, valueType, id);
+        continue;
+      }
+      bool covered = false;
+      for (const auto &allowed : context.allowedReturnSources) {
+        if (allowed.root != SourceRootKind::Parameter ||
+            allowed.index != atom.index || allowed.barrier != atom.barrier)
+          continue;
+        if (isPrefixFields(allowed.fields, atom.fields)) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered)
+        diagnose(TypeCheckDiagnosticCode::ReturnSourceOutOfBounds, span,
+                 "returned source exceeds declared or default from sources",
+                 {}, valueType, id);
+    }
+  }
+
+  SourceSet computeExpressionSources(const HirExpression &expression,
+                                     Context &context) {
+    return std::visit(
+        Overloaded{
+            [&](const HirLiteralExpression &) -> SourceSet {
+              if (hirTypeContainsView(module_, expression.type))
+                return {SourceAtom{SourceRootKind::Static, 0, {}, false}};
+              return {};
+            },
+            [&](const HirLocalExpression &value) -> SourceSet {
+              const auto found = context.locals.find(value.local);
+              if (found == context.locals.end())
+                return {};
+              if (!found->second.sources.empty())
+                return found->second.sources;
+              const auto facts = queryHirTypeFacts(module_, expression.type);
+              if (!facts.scalar && facts.view == HirViewKind::None)
+                return {SourceAtom{SourceRootKind::Local, value.local, {}, false}};
+              return {};
+            },
+            [&](const HirDeclarationExpression &) -> SourceSet { return {}; },
+            [&](const HirUnaryExpression &value) -> SourceSet {
+              if (hirTypeContainsView(module_, expression.type))
+                return sourcesOf(value.operand);
+              return {};
+            },
+            [&](const HirBinaryExpression &value) -> SourceSet {
+              if (!hirTypeContainsView(module_, expression.type))
+                return {};
+              SourceSet result = sourcesOf(value.left);
+              mergeSources(result, sourcesOf(value.right));
+              return result;
+            },
+            [&](const HirAssignmentExpression &) -> SourceSet { return {}; },
+            [&](const HirCallExpression &value) -> SourceSet {
+              const auto resultFacts =
+                  queryHirTypeFacts(module_, expression.type);
+              if (std::holds_alternative<HirConstructorCallTarget>(
+                      value.target)) {
+                SourceSet result;
+                if (resultFacts.view != HirViewKind::None)
+                  for (const auto argument : value.arguments)
+                    mergeSources(result, sourcesOf(argument));
+                return result;
+              }
+              if (std::holds_alternative<HirBuiltinCallTarget>(value.target))
+                return {};
+              if (const auto *direct =
+                      std::get_if<HirDirectCallTarget>(&value.target)) {
+                const auto *callee = index_.find(direct->function);
+                if (callee == nullptr)
+                  return {};
+                HirReturnMode mode = callee->returnMode;
+                if (mode == HirReturnMode::Owned && callee->hasExplicitFrom &&
+                    !hirFunctionReturnsView(module_, *callee))
+                  mode = HirReturnMode::SharedBorrow;
+                callBorrowModes_[expression.id.value] = mode;
+                if (resultFacts.view == HirViewKind::Guard)
+                  return {SourceAtom{SourceRootKind::Barrier,
+                                     expression.id.value, {}, true}};
+                if (mode == HirReturnMode::SharedBorrow && resultFacts.copy &&
+                    resultFacts.view == HirViewKind::None)
+                  return {};
+                const bool borrowed =
+                    mode != HirReturnMode::Owned || callee->hasExplicitFrom ||
+                    hirFunctionReturnsView(module_, *callee);
+                if (!borrowed)
+                  return {};
+                SourceSet result;
+                for (const auto &path :
+                     effectiveHirReturnSources(module_, *callee)) {
+                  const auto root = sourceRootIndex(*callee, path);
+                  if (!root || *root >= value.arguments.size())
+                    continue;
+                  SourceSet argumentSources =
+                      sourcesOf(value.arguments[*root]);
+                  if (!path.fields.empty())
+                    argumentSources =
+                        appendSourceFields(argumentSources, path.fields);
+                  mergeSources(result, argumentSources);
+                }
+                return result;
+              }
+              const auto *indirect =
+                  std::get_if<HirIndirectCallTarget>(&value.target);
+              if (indirect == nullptr)
+                return {};
+              const auto calleeType = sourcesOf(indirect->callee);
+              static_cast<void>(calleeType);
+              HirReturnMode mode = HirReturnMode::Owned;
+              const SourceSet resultSources = [&]() -> SourceSet {
+                const auto *calleeExpression =
+                    index_.find(indirect->callee);
+                if (calleeExpression == nullptr)
+                  return {};
+                const auto *typeNode =
+                    index_.find(unifier_.resolve(calleeExpression->type));
+                const auto *functionType =
+                    typeNode == nullptr
+                        ? nullptr
+                        : std::get_if<HirFunctionType>(&typeNode->payload);
+                if (functionType == nullptr)
+                  return {};
+                mode = functionType->returnMode;
+                if (mode == HirReturnMode::Owned &&
+                    functionType->hasExplicitFrom &&
+                    !hirTypeContainsView(module_, functionType->result))
+                  mode = HirReturnMode::SharedBorrow;
+                if (resultFacts.view == HirViewKind::Guard)
+                  return {SourceAtom{SourceRootKind::Barrier,
+                                     expression.id.value, {}, true}};
+                if (mode == HirReturnMode::SharedBorrow && resultFacts.copy &&
+                    resultFacts.view == HirViewKind::None)
+                  return {};
+                if (mode == HirReturnMode::Owned &&
+                    !functionType->hasExplicitFrom &&
+                    !hirTypeContainsView(module_, functionType->result))
+                  return {};
+                SourceSet result;
+                for (const auto &path : functionType->returnSources) {
+                  if (!path.parameter || *path.parameter >= value.arguments.size())
+                    continue;
+                  SourceSet argumentSources =
+                      sourcesOf(value.arguments[*path.parameter]);
+                  if (!path.fields.empty())
+                    argumentSources =
+                        appendSourceFields(argumentSources, path.fields);
+                  mergeSources(result, argumentSources);
+                }
+                return result;
+              }();
+              callBorrowModes_[expression.id.value] = mode;
+              return resultSources;
+            },
+            [&](const HirFieldExpression &value) -> SourceSet {
+              SourceSet result = sourcesOf(value.base);
+              if (result.empty())
+                return {};
+              if (hirTypeContainsView(module_, expression.type) ||
+                  !queryHirTypeFacts(module_, expression.type).scalar) {
+                // Fields of owners remain derivable source paths so a later
+                // `.view()` records `from packet.bytes`.
+              }
+              for (auto &atom : result) {
+                if (atom.root == SourceRootKind::Static)
+                  continue;
+                atom.fields.push_back(
+                    HirSourceSegment{value.name, value.declarationIndex});
+              }
+              normalizeSources(result);
+              return result;
+            },
+            [&](const HirIndexExpression &value) -> SourceSet {
+              if (hirTypeContainsView(module_, expression.type))
+                return sourcesOf(value.base);
+              return {};
+            },
+            [&](const HirTupleExpression &value) -> SourceSet {
+              SourceSet result;
+              if (hirTypeContainsView(module_, expression.type))
+                for (const auto element : value.elements)
+                  mergeSources(result, sourcesOf(element));
+              return result;
+            },
+            [&](const HirBorrowExpression &value) -> SourceSet {
+              return sourcesOf(value.value);
+            },
+            [&](const HirCastExpression &value) -> SourceSet {
+              if (hirTypeContainsView(module_, expression.type))
+                return sourcesOf(value.value);
+              return {};
+            },
+            [&](const HirBlockExpression &value) -> SourceSet {
+              const auto found = bodySources_.find(value.body.value);
+              return found == bodySources_.end() ? SourceSet{}
+                                                 : found->second;
+            },
+            [&](const HirIfExpression &value) -> SourceSet {
+              if (!hirTypeContainsView(module_, expression.type))
+                return {};
+              SourceSet result;
+              if (const auto thenFound = bodySources_.find(value.thenBody.value);
+                  thenFound != bodySources_.end())
+                mergeSources(result, thenFound->second);
+              if (value.elseBody) {
+                if (const auto elseFound =
+                        bodySources_.find(value.elseBody->value);
+                    elseFound != bodySources_.end())
+                  mergeSources(result, elseFound->second);
+              }
+              return result;
+            },
+            [&](const HirMatchExpression &value) -> SourceSet {
+              if (!hirTypeContainsView(module_, expression.type))
+                return {};
+              SourceSet result;
+              for (const auto &arm : value.arms) {
+                if (const auto found = bodySources_.find(arm.body.value);
+                    found != bodySources_.end())
+                  mergeSources(result, found->second);
+              }
+              return result;
+            },
+            [&](const HirControlExpression &) -> SourceSet { return {}; },
+            [&](const HirAwaitExpression &value) -> SourceSet {
+              if (hirTypeContainsView(module_, expression.type))
+                return sourcesOf(value.value);
+              return {};
+            }},
+        expression.payload);
+  }
+
   void validateFunctions() {
     std::unordered_set<std::uint32_t> functionIds;
     for (const auto &function : module_.functions) {
@@ -1293,12 +2522,35 @@ private:
       validateGenericParameters(function.genericParameters, function.span);
       requireType(function.returnType, function.span,
                   "function return type is dangling");
+      validateFunctionAnnotations(function);
       Context context;
       context.returnType = function.returnType;
-      for (const auto &parameter : function.parameters) {
+      context.function = &function;
+      context.returnMode = function.returnMode;
+      context.explicitFrom = function.hasExplicitFrom;
+      context.inAsync = function.isAsync;
+      validateReturnSources(function, context);
+      analyzePositions(function);
+      for (std::uint32_t index = 0; index < function.parameters.size();
+           ++index) {
+        const auto &parameter = function.parameters[index];
         requireType(parameter.type, parameter.span,
                     "function parameter type is dangling");
-        if (!context.locals.emplace(parameter.local, parameter.type).second)
+        const auto facts = queryHirTypeFacts(module_, parameter.type);
+        LocalInfo info;
+        info.type = parameter.type;
+        info.binding = BindingKind::Parameter;
+        info.view = facts.view;
+        info.mutableAccess = parameter.access != AccessMode::Read;
+        info.declared = true;
+        if (!facts.scalar) {
+          SourceAtom atom;
+          atom.root = SourceRootKind::Parameter;
+          atom.index = index;
+          atom.barrier = facts.view == HirViewKind::Guard;
+          info.sources.push_back(std::move(atom));
+        }
+        if (!context.locals.emplace(parameter.local, std::move(info)).second)
           diagnose(TypeCheckDiagnosticCode::DuplicateSymbol, parameter.span,
                    "function local id is duplicated");
         checkPattern(parameter.pattern, parameter.type, context);
@@ -1314,6 +2566,14 @@ private:
         if (actual)
           expect(*actual, function.returnType, function.span,
                  "function body type does not match return type");
+        const auto *body = index_.find(*function.body);
+        if (body != nullptr && body->tail && actual) {
+          const auto *tail = index_.find(*body->tail);
+          if (tail != nullptr &&
+              !std::holds_alternative<HirControlExpression>(tail->payload))
+            validateReturnExpression(*body->tail, *actual, body->span, context,
+                                     false);
+        }
       }
     }
   }
@@ -1342,16 +2602,93 @@ private:
                            value.initializer);
                   expected = *value.annotation;
                 }
-                if (expected.valid())
-                  checkPattern(value.pattern, expected, context);
+                if (!expected.valid())
+                  return;
+                checkPattern(value.pattern, expected, context);
+                const auto facts = queryHirTypeFacts(module_, expected);
+                const SourceSet initSources = sourcesOf(value.initializer);
+                HirReturnMode borrowMode = HirReturnMode::Owned;
+                if (const auto found =
+                        callBorrowModes_.find(value.initializer.value);
+                    found != callBorrowModes_.end())
+                  borrowMode = found->second;
+                for (const auto localId : patternLocalIds(value.pattern)) {
+                  auto &info = context.locals[localId];
+                  info.type = expected;
+                  info.view = facts.view;
+                  info.declared = true;
+                  info.borrowPosition = false;
+                  info.sources.clear();
+                  if (borrowMode == HirReturnMode::MutableBorrow) {
+                    if (!value.mutableBinding)
+                      diagnose(TypeCheckDiagnosticCode::InvalidBorrowBinding,
+                               statement.span,
+                               "let binding cannot receive a mutable borrow "
+                               "return; use var");
+                    info.binding = BindingKind::VarBorrow;
+                    info.mutableAccess = true;
+                    info.borrowPosition = true;
+                    info.sources = initSources;
+                    continue;
+                  }
+                  if (borrowMode == HirReturnMode::SharedBorrow &&
+                      facts.view == HirViewKind::None) {
+                    if (facts.copy) {
+                      info.binding =
+                          value.mutableBinding ? BindingKind::Var
+                                               : BindingKind::Let;
+                      info.mutableAccess = value.mutableBinding;
+                    } else {
+                      if (value.mutableBinding)
+                        diagnose(TypeCheckDiagnosticCode::InvalidBorrowBinding,
+                                 statement.span,
+                                 "var binding cannot receive a non-Copy"
+                                 " shared borrow return; use let");
+                      info.binding = BindingKind::LetBorrow;
+                      info.mutableAccess = false;
+                      info.borrowPosition = true;
+                      info.sources = initSources;
+                    }
+                    continue;
+                  }
+                  if (facts.view == HirViewKind::Guard) {
+                    info.binding = value.mutableBinding ? BindingKind::Var
+                                                        : BindingKind::Let;
+                    info.mutableAccess = value.mutableBinding;
+                    info.sources.push_back(SourceAtom{
+                        SourceRootKind::Local, localId, {}, true});
+                    continue;
+                  }
+                  if (facts.view != HirViewKind::None) {
+                    info.binding = value.mutableBinding ? BindingKind::Var
+                                                        : BindingKind::Let;
+                    info.mutableAccess = value.mutableBinding;
+                    info.sources = initSources;
+                    continue;
+                  }
+                  info.binding = value.mutableBinding ? BindingKind::Var
+                                                      : BindingKind::Let;
+                  info.mutableAccess = value.mutableBinding;
+                  if (!facts.scalar)
+                    info.sources.push_back(SourceAtom{
+                        SourceRootKind::Local, localId, {}, false});
+                }
+                if (borrowMode == HirReturnMode::Owned)
+                  requireMoveForNamedValue(value.initializer, expected,
+                                           statement.span, "let binding");
               },
               [&](const HirExpressionStatement &value) {
                 checkExpression(value.expression, context);
               }},
           statement.payload);
     }
-    if (body->tail)
-      return checkExpression(*body->tail, context);
+    if (body->tail) {
+      const auto type = checkExpression(*body->tail, context);
+      if (type)
+        bodySources_[id.value] = sourcesOf(*body->tail);
+      return type;
+    }
+    bodySources_[id.value] = {};
     if (const auto unit = primitiveType(HirPrimitiveKind::Unit))
       return unit;
     diagnose(TypeCheckDiagnosticCode::CannotInfer, body->span,
@@ -1394,7 +2731,13 @@ private:
                          std::nullopt, expression->type, expression->id);
                 return std::optional<HirTypeId>{};
               }
-              return std::optional<HirTypeId>(found->second);
+              if (found->second.borrowPosition &&
+                  expression->access == AccessMode::Move) {
+                diagnose(TypeCheckDiagnosticCode::MissingMove, expression->span,
+                         "borrow positions cannot be moved", std::nullopt,
+                         expression->type, expression->id);
+              }
+              return std::optional<HirTypeId>(found->second.type);
             },
             [&](const HirDeclarationExpression &value) {
               return declarationExpressionType(value, *expression);
@@ -1435,12 +2778,17 @@ private:
             [&](const HirMatchExpression &value) {
               return checkMatch(value, *expression, context);
             },
-            [&](const HirReturnExpression &value) {
-              return checkReturn(value, *expression, context);
+            [&](const HirControlExpression &value) {
+              return checkControl(value, *expression, context);
+            },
+            [&](const HirAwaitExpression &value) {
+              return checkAwait(value, *expression, context);
             }},
         expression->payload);
     checkingExpressions_.erase(id.value);
     if (computed) {
+      recordSources(expression->id,
+                    computeExpressionSources(*expression, context));
       expect(*computed, expression->type, expression->span,
              "computed expression type does not match stored HIR type",
              expression->id);
@@ -1654,9 +3002,23 @@ private:
     if (target && assigned)
       expect(*assigned, *target, expression.span,
              "assigned value does not match target type", expression.id);
+    const auto root = rootLocalOf(value.target);
+    if (root) {
+      const auto found = context.locals.find(*root);
+      if (found != context.locals.end() &&
+          found->second.binding == BindingKind::LetBorrow) {
+        diagnose(TypeCheckDiagnosticCode::MissingWritableAccess,
+                 expression.span,
+                 "read-only borrow position cannot be assigned", std::nullopt,
+                 target.value_or(HirTypeId{}), value.target);
+      } else if (!requireWritablePlace(value.target, expression.span, context,
+                                       "assignment target is not writable")) {
+        // Diagnostic already emitted with the spec code.
+      }
+    }
     const auto *targetExpression = index_.find(value.target);
     if (targetExpression != nullptr &&
-        targetExpression->access == AccessMode::Read)
+        targetExpression->access == AccessMode::Read && !root)
       diagnose(TypeCheckDiagnosticCode::InvalidOperand, expression.span,
                "assignment target is not writable", std::nullopt,
                targetExpression->type, value.target);
@@ -1669,7 +3031,8 @@ private:
 
   bool checkArguments(const std::vector<HirExpressionId> &arguments,
                       const std::vector<HirTypeId> &parameters, bool variadic,
-                      const SourceSpan &span, Context &context) {
+                      const SourceSpan &span, Context &context,
+                      const std::vector<AccessMode> *accesses = nullptr) {
     if ((!variadic && arguments.size() != parameters.size()) ||
         (variadic && arguments.size() < parameters.size())) {
       diagnose(TypeCheckDiagnosticCode::ArityMismatch, span,
@@ -1679,6 +3042,16 @@ private:
     bool accepted = true;
     for (std::size_t i = 0; i < arguments.size(); ++i) {
       const auto actual = checkExpression(arguments[i], context);
+      if (accesses != nullptr && i < accesses->size()) {
+        const auto access = (*accesses)[i];
+        if (access == AccessMode::Write || access == AccessMode::ReadWrite)
+          accepted &= requireWritablePlace(
+              arguments[i], span, context,
+              "argument requires mutable access; binding is immutable");
+        else if (access == AccessMode::Move && actual)
+          requireMoveForNamedValue(arguments[i], *actual, span,
+                                   "move argument");
+      }
       if (i < parameters.size() && actual)
         accepted &= expect(*actual, parameters[i], span,
                            "call argument type does not match parameter",
@@ -1704,10 +3077,13 @@ private:
                                        value.genericArguments, expression.span,
                                        function->name);
               std::vector<HirTypeId> parameters;
-              for (const auto &parameter : function->parameters)
+              std::vector<AccessMode> accesses;
+              for (const auto &parameter : function->parameters) {
                 parameters.push_back(parameter.type);
+                accesses.push_back(parameter.access);
+              }
               checkArguments(value.arguments, parameters, false,
-                             expression.span, context);
+                             expression.span, context, &accesses);
               return function->returnType;
             },
             [&](const HirIndirectCallTarget &target)
@@ -1763,6 +3139,12 @@ private:
               if (target.enumVariantIndex) {
                 diagnose(TypeCheckDiagnosticCode::InvalidCall, expression.span,
                          "struct constructor carries an enum variant identity",
+                         id);
+                return std::nullopt;
+              }
+              if (structure.builtinRole == HirBuiltinTypeRole::MapSlot) {
+                diagnose(TypeCheckDiagnosticCode::InvalidCall, expression.span,
+                         "MapSlot is opaque and cannot be constructed directly",
                          id);
                 return std::nullopt;
               }
@@ -1890,12 +3272,44 @@ private:
           return field.name == value.name &&
                  field.index == value.declarationIndex;
         });
-    if (found == structure->fields.end()) {
-      diagnose(TypeCheckDiagnosticCode::InvalidMember, expression.span,
-               "struct field name/index does not exist", declaration->id);
-      return std::nullopt;
+    if (found != structure->fields.end())
+      return found->type;
+
+    bool alwaysReadOnly = false;
+    if (auto projected =
+            hirProjectedValueType(module_, baseType, &alwaysReadOnly)) {
+      if (value.name == "value")
+        return *projected;
+      HirTypeId innerType = unifier_.resolve(*projected);
+      const auto *innerNode = index_.find(innerType);
+      const auto *innerNamed =
+          innerNode == nullptr ? nullptr
+                               : std::get_if<HirNamedType>(&innerNode->payload);
+      const auto *innerDeclaration =
+          innerNamed == nullptr ? nullptr : index_.find(innerNamed->declaration);
+      const auto *innerStructure =
+          innerDeclaration == nullptr
+              ? nullptr
+              : std::get_if<HirStructDeclaration>(&innerDeclaration->payload);
+      if (innerStructure != nullptr) {
+        const auto innerFound = std::find_if(
+            innerStructure->fields.begin(), innerStructure->fields.end(),
+            [&](const HirFieldDeclaration &field) {
+              return field.name == value.name &&
+                     field.index == value.declarationIndex;
+            });
+        if (innerFound == innerStructure->fields.end()) {
+          diagnose(TypeCheckDiagnosticCode::InvalidMember, expression.span,
+                   "projected struct field name/index does not exist",
+                   innerDeclaration->id);
+          return std::nullopt;
+        }
+        return innerFound->type;
+      }
     }
-    return found->type;
+    diagnose(TypeCheckDiagnosticCode::InvalidMember, expression.span,
+             "struct field name/index does not exist", declaration->id);
+    return std::nullopt;
   }
 
   std::optional<HirTypeId> checkIndex(const HirIndexExpression &value,
@@ -2058,6 +3472,102 @@ private:
     return result;
   }
 
+  std::optional<HirTypeId> checkControl(const HirControlExpression &value,
+                                        const HirExpression &expression,
+                                        Context &context) {
+    return std::visit(
+        Overloaded{
+            [&](const std::monostate &) -> std::optional<HirTypeId> {
+              return checkReturn(value, expression, context);
+            },
+            [&](const HirWhileExpression &control)
+                -> std::optional<HirTypeId> {
+              const auto condition =
+                  checkExpression(control.condition, context);
+              if (const auto boolean = primitiveType(HirPrimitiveKind::Bool);
+                  boolean && condition)
+                expect(*condition, *boolean, expression.span,
+                       "while condition must be Bool", control.condition);
+              checkBody(control.body, context);
+              return primitiveType(HirPrimitiveKind::Unit);
+            },
+            [&](const HirForExpression &control)
+                -> std::optional<HirTypeId> {
+              const auto initialized =
+                  checkExpression(control.iterator.initialize, context);
+              if (initialized)
+                checkPattern(control.iterator.iteratorPattern, *initialized,
+                             context);
+              const auto hasNext =
+                  checkExpression(control.iterator.hasNext, context);
+              if (const auto boolean = primitiveType(HirPrimitiveKind::Bool);
+                  boolean && hasNext)
+                expect(*hasNext, *boolean, expression.span,
+                       "for iterator hasNext must be Bool",
+                       control.iterator.hasNext);
+              const auto next = checkExpression(control.iterator.next, context);
+              if (next)
+                checkPattern(control.itemPattern, *next, context);
+              checkBody(control.body, context);
+              return primitiveType(HirPrimitiveKind::Unit);
+            },
+            [&](const HirTryExpression &control)
+                -> std::optional<HirTypeId> {
+              const auto source = checkExpression(control.source, context);
+              const auto isSuccess =
+                  checkExpression(control.isSuccess, context);
+              if (const auto boolean = primitiveType(HirPrimitiveKind::Bool);
+                  boolean && isSuccess)
+                expect(*isSuccess, *boolean, expression.span,
+                       "try condition must be Bool", control.isSuccess);
+              if (source) {
+                checkPattern(control.success.pattern, *source, context);
+              }
+              checkExpression(control.success.value, context);
+              checkBody(control.success.body, context);
+              std::visit(
+                  Overloaded{
+                      [&](const HirTryBranch &branch) {
+                        if (source)
+                          checkPattern(branch.pattern, *source, context);
+                        checkExpression(branch.value, context);
+                        checkBody(branch.body, context);
+                      },
+                      [&](const HirTryPropagation &propagation) {
+                        checkExpression(propagation.value, context);
+                      }},
+                  control.error);
+              return expression.type;
+            },
+            [&](const HirBreakExpression &) -> std::optional<HirTypeId> {
+              if (value.value)
+                diagnose(TypeCheckDiagnosticCode::InvalidOperand,
+                         expression.span, "break does not carry a value here");
+              return primitiveType(HirPrimitiveKind::Never);
+            },
+            [&](const HirContinueExpression &) -> std::optional<HirTypeId> {
+              if (value.value)
+                diagnose(TypeCheckDiagnosticCode::InvalidOperand,
+                         expression.span, "continue cannot carry a value");
+              return primitiveType(HirPrimitiveKind::Never);
+            }},
+        value.control);
+  }
+
+  std::optional<HirTypeId> checkAwait(const HirAwaitExpression &value,
+                                      const HirExpression &expression,
+                                      Context &context) {
+    checkExpression(value.value, context);
+    if (!context.inAsync || context.function == nullptr ||
+        !context.function->isAsync) {
+      diagnose(TypeCheckDiagnosticCode::InvalidAwait, expression.span,
+               "await is only allowed inside an async function");
+    } else {
+      checkAwaitHazards(expression, context);
+    }
+    return expression.type;
+  }
+
   std::optional<HirTypeId> checkReturn(const HirReturnExpression &value,
                                        const HirExpression &expression,
                                        Context &context) {
@@ -2069,10 +3579,16 @@ private:
     }
     if (value.value) {
       const auto returned = checkExpression(*value.value, context);
-      if (returned)
+      if (returned) {
         expect(*returned, *context.returnType, expression.span,
                "returned value does not match function return type",
                *value.value);
+        validateReturnExpression(*value.value, *returned, expression.span,
+                                 context, value.mutableBorrowReturn);
+      }
+    } else if (value.mutableBorrowReturn) {
+      diagnose(TypeCheckDiagnosticCode::InvalidReturnMode, expression.span,
+               "`return mut` requires a place expression");
     } else if (const auto unit = primitiveType(HirPrimitiveKind::Unit)) {
       expect(*unit, *context.returnType, expression.span,
              "empty return requires Unit function return type", expression.id);
@@ -2114,6 +3630,14 @@ private:
   std::unordered_set<std::uint32_t> checkedBodies_;
   std::unordered_set<std::uint32_t> checkedExpressions_;
   std::unordered_set<std::uint32_t> checkingExpressions_;
+  std::unordered_map<std::uint32_t, SourceSet> expressionSources_;
+  std::unordered_map<std::uint32_t, SourceSet> bodySources_;
+  std::unordered_map<std::uint32_t, HirReturnMode> callBorrowModes_;
+  // Per-function lexical positions used for suspend-point hazard checks.
+  std::unordered_map<std::uint32_t, std::uint64_t> localDeclPositions_;
+  std::unordered_map<std::uint32_t, std::uint64_t> localLastUsePositions_;
+  std::unordered_map<std::uint32_t, std::uint64_t> localConsumedPositions_;
+  std::unordered_map<std::uint32_t, std::uint64_t> awaitPositions_;
 };
 
 } // namespace
