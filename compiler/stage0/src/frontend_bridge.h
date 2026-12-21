@@ -6,9 +6,9 @@
 //   - Agent 3: runtime_symbol_registry / llvm_lowering -> lowers SemanticIrModule
 //   - Agent 4: api_summary / cli_main         -> drives check / build / test / api
 //
-// Wave 2 agents must NOT modify this header. Direct frontend::SourceFile ->
-// ResolvedPackage -> semantic::HirModule -> semantic::MirModule lowering
-// intentionally bypasses the legacy v0.2 typed_ast.h fixture graph.
+// Wave 2 agents must NOT modify this header. All frontends lower directly via
+// frontend::SourceFile -> ResolvedPackage -> semantic::HirModule ->
+// semantic::MirModule.
 
 #include "hir.h"
 #include "manifest.h"

@@ -1,4 +1,3 @@
-#include "../src/lowering_context.h"
 #include "../src/mir.h"
 
 #include <algorithm>
@@ -298,40 +297,6 @@ void testVerifierRejectsBrokenContracts() {
          "verifier should reject duplicate switch values");
 }
 
-void testTypedAstLoweringContext() {
-  HirModule module;
-  LoweringContext context(module);
-  context.registerSource("Input.zn", "fun main() {\n  42\n}\n");
-  const AstOrigin origin{"Input.zn", "input", "main", 2, 3};
-  const SourceSpan literalSpan = context.spanFor(origin, 2);
-  expect(literalSpan.begin.offset == 15 && literalSpan.end.offset == 17,
-         "lowering context should derive complete byte offsets");
-  expect(literalSpan.begin.line == 2 && literalSpan.end.column == 5,
-         "lowering context should preserve complete line/column endpoints");
-
-  const auto type = context.addType(
-      {HirTypeId{}, literalSpan, HirPrimitiveType{HirPrimitiveKind::I32}});
-  const auto expression = context.addExpression(
-      {HirExpressionId{}, literalSpan, type, AccessMode::Read,
-       HirLiteralExpression{{literalSpan, type, HirConstValue{std::int64_t{42}}}}});
-  context.bind(TypeId{"typed.type.0"}, type);
-  context.bind(ExpressionId{"typed.expr.0"}, expression);
-  expect(context.lookup(TypeId{"typed.type.0"}) == type,
-         "typed AST type id should map to HIR type id");
-  expect(context.lookup(ExpressionId{"typed.expr.0"}) == expression,
-         "typed AST expression id should map to HIR expression id");
-
-  bool rejectedOpaqueSource = false;
-  try {
-    (void)context.spanFor(
-        AstOrigin{"Unregistered.zn", "input", "main", 1, 1}, 1);
-  } catch (const std::invalid_argument &) {
-    rejectedOpaqueSource = true;
-  }
-  expect(rejectedOpaqueSource,
-         "lowering context must require source text for complete spans");
-}
-
 } // namespace
 
 int main() {
@@ -339,7 +304,6 @@ int main() {
     testContractShapeAndValidModule();
     testDeterministicSerialization();
     testVerifierRejectsBrokenContracts();
-    testTypedAstLoweringContext();
   } catch (const std::exception &error) {
     std::cerr << "semantic_ir_test: FAIL: " << error.what() << '\n';
     return 1;

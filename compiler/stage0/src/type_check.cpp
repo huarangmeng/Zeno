@@ -17,9 +17,6 @@ namespace zeno::stage0::semantic {
 
 std::string_view typeCheckDiagnosticErrorCode(TypeCheckDiagnosticCode code) {
   switch (code) {
-  case TypeCheckDiagnosticCode::InvalidGraph:
-  case TypeCheckDiagnosticCode::UnsupportedExpressionKind:
-  case TypeCheckDiagnosticCode::UnsupportedTypeKind:
   case TypeCheckDiagnosticCode::UnsupportedHir:
   case TypeCheckDiagnosticCode::InternalInvariant:
     return "E0301";
@@ -448,152 +445,12 @@ bool isNumeric(HirPrimitiveKind kind) {
          kind == HirPrimitiveKind::F64;
 }
 
-bool supportsTypedExpression(ExpressionKind kind) {
-  switch (kind) {
-  case ExpressionKind::Assignment:
-  case ExpressionKind::Binary:
-  case ExpressionKind::Compare:
-  case ExpressionKind::Name:
-  case ExpressionKind::LiteralInt:
-  case ExpressionKind::LiteralFloat:
-  case ExpressionKind::LiteralBool:
-  case ExpressionKind::LiteralChar:
-  case ExpressionKind::LiteralString:
-  case ExpressionKind::Call:
-  case ExpressionKind::MethodCall:
-  case ExpressionKind::TypeStaticCall:
-  case ExpressionKind::VariantValue:
-  case ExpressionKind::VariantLiteral:
-  case ExpressionKind::Field:
-  case ExpressionKind::Index:
-  case ExpressionKind::Tuple:
-  case ExpressionKind::Unit:
-  case ExpressionKind::Paren:
-  case ExpressionKind::Block:
-  case ExpressionKind::Return:
-  case ExpressionKind::Range:
-  case ExpressionKind::Cast:
-  case ExpressionKind::Prefix:
-  case ExpressionKind::Move:
-  case ExpressionKind::Mut:
-  case ExpressionKind::If:
-  case ExpressionKind::Match:
-  case ExpressionKind::StructLiteral:
-  case ExpressionKind::Await:
-  case ExpressionKind::Try:
-  case ExpressionKind::While:
-  case ExpressionKind::For:
-    return true;
-  case ExpressionKind::Unknown:
-  case ExpressionKind::Closure:
-  case ExpressionKind::AsyncBlock:
-  case ExpressionKind::TrustBlock:
-    return false;
-  }
-  return false;
-}
-
-bool typedExpressionMatches(ExpressionKind kind,
-                            const HirExpressionPayload &payload) {
-  switch (kind) {
-  case ExpressionKind::Assignment:
-    return std::holds_alternative<HirAssignmentExpression>(payload);
-  case ExpressionKind::Binary:
-  case ExpressionKind::Compare:
-    return std::holds_alternative<HirBinaryExpression>(payload);
-  case ExpressionKind::Name:
-    return std::holds_alternative<HirLocalExpression>(payload) ||
-           std::holds_alternative<HirDeclarationExpression>(payload);
-  case ExpressionKind::LiteralInt:
-  case ExpressionKind::LiteralFloat:
-  case ExpressionKind::LiteralBool:
-  case ExpressionKind::LiteralChar:
-  case ExpressionKind::LiteralString:
-    return std::holds_alternative<HirLiteralExpression>(payload);
-  case ExpressionKind::Call:
-  case ExpressionKind::MethodCall:
-  case ExpressionKind::TypeStaticCall:
-  case ExpressionKind::VariantValue:
-  case ExpressionKind::VariantLiteral:
-  case ExpressionKind::Range:
-  case ExpressionKind::StructLiteral:
-    return std::holds_alternative<HirCallExpression>(payload);
-  case ExpressionKind::Field:
-    return std::holds_alternative<HirFieldExpression>(payload);
-  case ExpressionKind::Index:
-    return std::holds_alternative<HirIndexExpression>(payload);
-  case ExpressionKind::Tuple:
-    return std::holds_alternative<HirTupleExpression>(payload);
-  case ExpressionKind::Unit:
-    return std::holds_alternative<HirLiteralExpression>(payload);
-  case ExpressionKind::Paren:
-  case ExpressionKind::Move:
-    return true;
-  case ExpressionKind::Block:
-    return std::holds_alternative<HirBlockExpression>(payload);
-  case ExpressionKind::Return:
-    return std::holds_alternative<HirReturnExpression>(payload);
-  case ExpressionKind::Cast:
-    return std::holds_alternative<HirCastExpression>(payload);
-  case ExpressionKind::Prefix:
-    return std::holds_alternative<HirUnaryExpression>(payload);
-  case ExpressionKind::Mut:
-    return std::holds_alternative<HirBorrowExpression>(payload);
-  case ExpressionKind::If:
-    return std::holds_alternative<HirIfExpression>(payload);
-  case ExpressionKind::Match:
-    return std::holds_alternative<HirMatchExpression>(payload);
-  case ExpressionKind::Await:
-    return std::holds_alternative<HirAwaitExpression>(payload);
-  case ExpressionKind::Try:
-  case ExpressionKind::While:
-  case ExpressionKind::For:
-    return std::holds_alternative<HirControlExpression>(payload);
-  case ExpressionKind::Unknown:
-  case ExpressionKind::Closure:
-  case ExpressionKind::AsyncBlock:
-  case ExpressionKind::TrustBlock:
-    return false;
-  }
-  return false;
-}
-
-bool typedTypeMatches(TypeKind kind, const HirTypePayload &payload) {
-  switch (kind) {
-  case TypeKind::Unknown:
-    return false;
-  case TypeKind::Path:
-    return std::holds_alternative<HirPrimitiveType>(payload) ||
-           std::holds_alternative<HirNamedType>(payload);
-  case TypeKind::Generic:
-    return std::holds_alternative<HirInferredType>(payload);
-  case TypeKind::Tuple:
-    return std::holds_alternative<HirTupleType>(payload);
-  case TypeKind::Array:
-    return std::holds_alternative<HirArrayType>(payload);
-  case TypeKind::Reference:
-    return std::holds_alternative<HirReferenceType>(payload);
-  case TypeKind::Self:
-    return std::holds_alternative<HirNamedType>(payload);
-  case TypeKind::Unit:
-    return std::holds_alternative<HirPrimitiveType>(payload) &&
-           std::get<HirPrimitiveType>(payload).kind == HirPrimitiveKind::Unit;
-  }
-  return false;
-}
-
 class Checker {
 public:
-  Checker(const DeclarationGraph *declarations, const TypeGraph *types,
-          const ExpressionGraph *expressions, const StatementGraph *statements,
-          const HirModule &module, const TypeCheckBindings &bindings,
-          TypeCheckOptions options)
-      : declarations_(declarations), types_(types), expressions_(expressions),
-        statements_(statements), module_(module), bindings_(bindings),
-        options_(options), index_(module), unifier_(module, {}) {}
+  explicit Checker(const HirModule &module)
+      : module_(module), index_(module), unifier_(module, {}) {}
 
   TypeCheckResult run() {
-    validateTypedGraphs();
     buildSymbols();
     validateHirTypes();
     validateDeclarations();
@@ -692,27 +549,8 @@ private:
                 std::optional<HirTypeId> type = std::nullopt,
                 std::optional<HirExpressionId> expression = std::nullopt) {
     result_.diagnostics.push_back(
-        {code, TypeCheckDiagnosticSeverity::Error, span, std::nullopt,
-         std::nullopt, std::nullopt, std::nullopt, declaration, type,
+        {code, TypeCheckDiagnosticSeverity::Error, span, declaration, type,
          expression, std::move(message)});
-  }
-
-  void diagnoseTyped(TypeCheckDiagnosticCode code, const AstOrigin &origin,
-                     std::string message,
-                     std::optional<DeclarationId> declaration = std::nullopt,
-                     std::optional<TypeId> type = std::nullopt,
-                     std::optional<ExpressionId> expression = std::nullopt,
-                     std::optional<StatementId> statement = std::nullopt) {
-    SourceSpan span{origin.file,
-                    {0, static_cast<std::uint32_t>(std::max(origin.line, 1)),
-                     static_cast<std::uint32_t>(std::max(origin.column, 1))},
-                    {0, static_cast<std::uint32_t>(std::max(origin.line, 1)),
-                     static_cast<std::uint32_t>(std::max(origin.column, 1))}};
-    result_.diagnostics.push_back(
-        {code, TypeCheckDiagnosticSeverity::Error, std::move(span),
-         std::move(declaration), std::move(type), std::move(expression),
-         std::move(statement), std::nullopt, std::nullopt, std::nullopt,
-         std::move(message)});
   }
 
   bool expect(HirTypeId actual, HirTypeId expected, const SourceSpan &span,
@@ -741,183 +579,6 @@ private:
         return type.id;
     }
     return std::nullopt;
-  }
-
-  void validateTypedGraphs() {
-    if (declarations_ != nullptr)
-      validateDeclarationGraph();
-    if (types_ != nullptr)
-      validateTypeGraph();
-    if (expressions_ != nullptr)
-      validateExpressionGraph();
-    if (statements_ != nullptr)
-      validateStatementGraph();
-  }
-
-  template <typename Node>
-  std::unordered_set<std::string> typedIds(const std::vector<Node> &nodes,
-                                           std::string_view label) {
-    std::unordered_set<std::string> result;
-    for (const auto &node : nodes) {
-      if (node.id.value.empty() || !result.insert(node.id.value).second)
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, node.origin,
-                      std::string(label) + " id is empty or duplicated");
-    }
-    return result;
-  }
-
-  void validateDeclarationGraph() {
-    const auto ids = typedIds(declarations_->nodes, "declaration");
-    std::unordered_set<std::string> typeIds;
-    if (types_ != nullptr)
-      for (const auto &type : types_->nodes)
-        typeIds.insert(type.id.value);
-    for (const auto &edge : declarations_->edges)
-      if (!ids.contains(edge.parent.value) || !ids.contains(edge.child.value))
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, edge.origin,
-                      "declaration edge is dangling");
-    for (const auto &edge : declarations_->typeEdges)
-      if (!ids.contains(edge.parent.value) ||
-          !typeIds.contains(edge.child.value))
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, edge.origin,
-                      "declaration type edge is dangling");
-    for (const auto &node : declarations_->nodes) {
-      if (node.declaredType && !typeIds.contains(node.declaredType->value))
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, node.origin,
-                      "declaration's structured type id is dangling", node.id,
-                      *node.declaredType);
-      const auto found = bindings_.declarations.find(node.id.value);
-      if (found == bindings_.declarations.end()) {
-        if (options_.requireCompleteBindings)
-          diagnoseTyped(TypeCheckDiagnosticCode::DanglingReference, node.origin,
-                        "declaration has no explicit HIR binding", node.id);
-      } else if (index_.find(found->second) == nullptr) {
-        diagnoseTyped(TypeCheckDiagnosticCode::DanglingReference, node.origin,
-                      "declaration binding points to missing HIR declaration",
-                      node.id);
-      }
-    }
-  }
-
-  void validateTypeGraph() {
-    const auto ids = typedIds(types_->nodes, "type");
-    for (const auto &edge : types_->edges)
-      if (!ids.contains(edge.parent.value) || !ids.contains(edge.child.value))
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, edge.origin,
-                      "type edge is dangling");
-    for (const auto &node : types_->nodes) {
-      if (node.kind == TypeKind::Unknown &&
-          options_.diagnoseUnsupportedTypedKinds)
-        diagnoseTyped(TypeCheckDiagnosticCode::UnsupportedTypeKind, node.origin,
-                      "unknown typed TypeKind is unsupported", std::nullopt,
-                      node.id);
-      const auto found = bindings_.types.find(node.id.value);
-      if (found == bindings_.types.end()) {
-        if (options_.requireCompleteBindings)
-          diagnoseTyped(TypeCheckDiagnosticCode::DanglingReference, node.origin,
-                        "type has no explicit HIR binding", std::nullopt,
-                        node.id);
-        continue;
-      }
-      const auto *hir = index_.find(found->second);
-      if (hir == nullptr) {
-        diagnoseTyped(TypeCheckDiagnosticCode::DanglingReference, node.origin,
-                      "type binding points to missing HIR type", std::nullopt,
-                      node.id);
-      } else if (!typedTypeMatches(node.kind, hir->payload)) {
-        diagnoseTyped(node.kind == TypeKind::Unknown
-                          ? TypeCheckDiagnosticCode::UnsupportedTypeKind
-                          : TypeCheckDiagnosticCode::TypeMismatch,
-                      node.origin,
-                      "typed TypeKind does not match bound HIR type payload",
-                      std::nullopt, node.id);
-      }
-    }
-  }
-
-  void validateExpressionGraph() {
-    const auto ids = typedIds(expressions_->nodes, "expression");
-    std::unordered_set<std::string> bodyIds;
-    for (const auto &body : expressions_->bodyNodes) {
-      if (body.id.value.empty() || !bodyIds.insert(body.id.value).second)
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, body.origin,
-                      "expression body id is empty or duplicated");
-      if (!ids.contains(body.parent.value))
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, body.origin,
-                      "expression body parent is dangling");
-    }
-    for (const auto &edge : expressions_->edges) {
-      if (!ids.contains(edge.parent.value)) {
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, edge.origin,
-                      "expression edge parent is dangling");
-        continue;
-      }
-      const bool childExists = std::visit(
-          Overloaded{[&](const ExpressionId &id) {
-                       return ids.contains(id.value);
-                     },
-                     [&](const ExpressionBodyId &id) {
-                       return bodyIds.contains(id.value);
-                     }},
-          edge.child);
-      if (!childExists)
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, edge.origin,
-                      "expression edge child is dangling");
-    }
-    for (const auto &node : expressions_->nodes) {
-      if (!supportsTypedExpression(node.kind) &&
-          options_.diagnoseUnsupportedTypedKinds)
-        diagnoseTyped(TypeCheckDiagnosticCode::UnsupportedExpressionKind,
-                      node.origin,
-                      "typed ExpressionKind is not represented by semantic HIR",
-                      std::nullopt, std::nullopt, node.id);
-      const auto found = bindings_.expressions.find(node.id.value);
-      if (found == bindings_.expressions.end()) {
-        if (options_.requireCompleteBindings)
-          diagnoseTyped(TypeCheckDiagnosticCode::DanglingReference, node.origin,
-                        "expression has no explicit HIR binding", std::nullopt,
-                        std::nullopt, node.id);
-        continue;
-      }
-      const auto *hir = index_.find(found->second);
-      if (hir == nullptr) {
-        diagnoseTyped(TypeCheckDiagnosticCode::DanglingReference, node.origin,
-                      "expression binding points to missing HIR expression",
-                      std::nullopt, std::nullopt, node.id);
-      } else if (supportsTypedExpression(node.kind) &&
-                 !typedExpressionMatches(node.kind, hir->payload)) {
-        diagnoseTyped(TypeCheckDiagnosticCode::TypeMismatch, node.origin,
-                      "typed ExpressionKind does not match bound HIR payload",
-                      std::nullopt, std::nullopt, node.id);
-      }
-    }
-  }
-
-  void validateStatementGraph() {
-    const auto ids = typedIds(statements_->nodes, "statement");
-    std::unordered_set<std::string> bodyIds;
-    for (const auto &body : statements_->bodyNodes)
-      if (body.id.value.empty() || !bodyIds.insert(body.id.value).second)
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, body.origin,
-                      "statement body id is empty or duplicated");
-    for (const auto &edge : statements_->edges)
-      if (!bodyIds.contains(edge.parent.value) ||
-          !ids.contains(edge.child.value))
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, edge.origin,
-                      "statement edge is dangling");
-    for (const auto &edge : statements_->expressionEdges)
-      if (!ids.contains(edge.parent.value) || expressions_ == nullptr ||
-          std::none_of(expressions_->nodes.begin(), expressions_->nodes.end(),
-                       [&](const ExpressionNode &node) {
-                         return node.id == edge.child;
-                       }))
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, edge.origin,
-                      "statement expression edge is dangling");
-    for (const auto &edge : statements_->bodyEdges)
-      if (!ids.contains(edge.parent.value) ||
-          !bodyIds.contains(edge.child.value))
-        diagnoseTyped(TypeCheckDiagnosticCode::InvalidGraph, edge.origin,
-                      "statement body edge is dangling");
   }
 
   void buildSymbols() {
@@ -3616,13 +3277,7 @@ private:
     }
   }
 
-  const DeclarationGraph *declarations_;
-  const TypeGraph *types_;
-  const ExpressionGraph *expressions_;
-  const StatementGraph *statements_;
   const HirModule &module_;
-  const TypeCheckBindings &bindings_;
-  TypeCheckOptions options_;
   ModuleIndex index_;
   Unifier unifier_;
   TypeCheckResult result_;
@@ -3642,23 +3297,10 @@ private:
 
 } // namespace
 
-TypeCheckResult checkTypes(const DeclarationGraph &declarations,
-                           const TypeGraph &types,
-                           const ExpressionGraph &expressions,
-                           const StatementGraph &statements,
-                           const HirModule &module,
-                           const TypeCheckBindings &bindings,
-                           const TypeCheckOptions &options) {
-  return Checker(&declarations, &types, &expressions, &statements, module,
-                 bindings, options)
-      .run();
-}
-
 TypeCheckResult checkTypes(const HirModule &module,
                            const TypeCheckOptions &options) {
-  const TypeCheckBindings bindings;
-  return Checker(nullptr, nullptr, nullptr, nullptr, module, bindings, options)
-      .run();
+  (void)options;
+  return Checker(module).run();
 }
 
 

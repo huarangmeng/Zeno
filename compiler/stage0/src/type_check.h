@@ -1,14 +1,12 @@
 #pragma once
 
 #include "hir.h"
-#include "typed_ast.h"
 
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace zeno::stage0::semantic {
@@ -16,7 +14,6 @@ namespace zeno::stage0::semantic {
 enum class TypeCheckDiagnosticSeverity : std::uint8_t { Warning, Error };
 
 enum class TypeCheckDiagnosticCode : std::uint8_t {
-  InvalidGraph,
   DuplicateSymbol,
   UnresolvedSymbol,
   DanglingReference,
@@ -29,8 +26,6 @@ enum class TypeCheckDiagnosticCode : std::uint8_t {
   InvalidMember,
   InvalidLiteral,
   InvalidReturn,
-  UnsupportedExpressionKind,
-  UnsupportedTypeKind,
   UnsupportedHir,
   InternalInvariant,
   // v0.3 view, source and contract diagnostics.
@@ -63,10 +58,6 @@ struct TypeCheckDiagnostic {
   TypeCheckDiagnosticCode code = TypeCheckDiagnosticCode::InternalInvariant;
   TypeCheckDiagnosticSeverity severity = TypeCheckDiagnosticSeverity::Error;
   SourceSpan span;
-  std::optional<DeclarationId> declaration;
-  std::optional<TypeId> type;
-  std::optional<ExpressionId> expression;
-  std::optional<StatementId> statement;
   std::optional<HirDeclarationId> hirDeclaration;
   std::optional<HirTypeId> hirType;
   std::optional<HirExpressionId> hirExpression;
@@ -101,18 +92,7 @@ private:
   std::vector<TypeCheckSymbol> symbols_;
 };
 
-// All source-to-HIR associations are explicit. The checker never derives
-// semantic data from compatibility strings on typed AST nodes.
-struct TypeCheckBindings {
-  std::unordered_map<std::string, HirDeclarationId> declarations;
-  std::unordered_map<std::string, HirTypeId> types;
-  std::unordered_map<std::string, HirExpressionId> expressions;
-};
-
-struct TypeCheckOptions {
-  bool requireCompleteBindings = false;
-  bool diagnoseUnsupportedTypedKinds = true;
-};
+struct TypeCheckOptions {};
 
 struct TypeUnificationResult {
   bool compatible = false;
@@ -136,12 +116,6 @@ struct TypeCheckResult {
 
   [[nodiscard]] bool accepted() const;
 };
-
-[[nodiscard]] TypeCheckResult checkTypes(
-    const DeclarationGraph &declarations, const TypeGraph &types,
-    const ExpressionGraph &expressions, const StatementGraph &statements,
-    const HirModule &module, const TypeCheckBindings &bindings = {},
-    const TypeCheckOptions &options = {});
 
 [[nodiscard]] TypeCheckResult
 checkTypes(const HirModule &module, const TypeCheckOptions &options = {});

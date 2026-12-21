@@ -6,9 +6,6 @@ add_library(zeno-stage0-core STATIC
   src/ctfe.cpp
   src/effect_check.cpp
   src/fact_check.cpp
-  src/hir_decl_lowering.cpp
-  src/hir_expr_lowering.cpp
-  src/hir_pattern_lowering.cpp
   src/hir_semantics.cpp
   src/incremental_cache.cpp
   src/lexer.cpp
@@ -21,17 +18,12 @@ add_library(zeno-stage0-core STATIC
   src/ownership_check.cpp
   src/package_ctfe.cpp
   src/package_graph.cpp
-  src/package_semantic_input.cpp
-  src/package_type_materialization.cpp
   src/parallel_scheduler.cpp
   src/runtime_symbol_registry.cpp
   src/runtime_call_lowering.cpp
-  src/semantic_driver.cpp
   src/semantic_ir.cpp
-  src/semantic_pipeline.cpp
   src/source_ast.cpp
   src/type_check.cpp
-  src/typed_ast.cpp
 )
 target_compile_features(zeno-stage0-core PUBLIC cxx_std_20)
 target_link_libraries(zeno-stage0-core PUBLIC Threads::Threads)
@@ -61,10 +53,8 @@ if(BUILD_TESTING)
   endfunction()
 
   foreach(component IN ITEMS
-      typed_ast semantic_ir hir_expr_lowering hir_decl_lowering hir_pattern_lowering
-      mir_cfg_lowering semantic_pipeline ownership_check ctfe type_check
-      llvm_lowering incremental_cache monomorphization semantic_driver
-      package_semantic_input package_type_materialization package_ctfe
+      semantic_ir mir_cfg_lowering ownership_check ctfe type_check
+      llvm_lowering incremental_cache monomorphization package_ctfe
       parallel_scheduler effect_check fact_check c_bindgen c_bridge
       runtime_symbol_registry runtime_call_lowering manifest package_graph
       frontend)

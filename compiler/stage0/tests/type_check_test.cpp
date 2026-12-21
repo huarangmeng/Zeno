@@ -2,7 +2,6 @@
 #include "../src/hir_semantics.h"
 
 #include <algorithm>
-#include <array>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -30,10 +29,6 @@ SourceSpan span(std::uint32_t offset = 0) {
           {offset + 1, 1, offset + 2}};
 }
 
-AstOrigin origin(std::string owner = "test") {
-  return {"TypeCheckTest.zn", "test", std::move(owner), 1, 1};
-}
-
 HirType type(std::uint32_t id, HirTypePayload payload) {
   return {HirTypeId{id}, span(id), std::move(payload)};
 }
@@ -52,35 +47,11 @@ HirPattern bindingPattern(std::uint32_t id, std::uint32_t typeId,
                             std::nullopt}};
 }
 
-struct Fixture {
-  DeclarationGraph declarations;
-  TypeGraph types;
-  ExpressionGraph expressions;
-  StatementGraph statements;
+HirModule validModule() {
   HirModule module;
-  TypeCheckBindings bindings;
-};
-
-void addTypedExpression(Fixture &fixture, std::string id, ExpressionKind kind,
-                        std::uint32_t hir) {
-  fixture.expressions.nodes.push_back(
-      {origin(), ExpressionId{id}, kind});
-  fixture.bindings.expressions.emplace(std::move(id), HirExpressionId{hir});
-}
-
-void addTypedType(Fixture &fixture, std::string id, TypeKind kind,
-                  std::uint32_t hir) {
-  fixture.types.nodes.push_back(
-      {origin(), TypeId{id}, kind,
-       "unused-name-that-is-not-semantic", std::nullopt, false});
-  fixture.bindings.types.emplace(std::move(id), HirTypeId{hir});
-}
-
-Fixture validFixture() {
-  Fixture fixture;
-  fixture.module.span = span();
-  fixture.module.path = SymbolPath{{"test"}};
-  fixture.module.types = {
+  module.span = span();
+  module.path = SymbolPath{{"test"}};
+  module.types = {
       type(0, HirPrimitiveType{HirPrimitiveKind::Unit}),
       type(1, HirPrimitiveType{HirPrimitiveKind::Bool}),
       type(2, HirPrimitiveType{HirPrimitiveKind::I32}),
@@ -96,8 +67,8 @@ Fixture validFixture() {
                             {HirTypeGenericArgument{HirTypeId{2}}}}),
   };
 
-  fixture.module.patterns = {bindingPattern(0, 2, "value")};
-  fixture.module.declarations = {
+  module.patterns = {bindingPattern(0, 2, "value")};
+  module.declarations = {
       {HirDeclarationId{0}, span(50), "Point",
        HirStructDeclaration{{}, {{span(51), "x", HirTypeId{2}, 0}}}},
       {HirDeclarationId{1}, span(52), "identity",
@@ -114,7 +85,7 @@ Fixture validFixture() {
            {{span(59), "value", HirTypeId{2}, 0}}}},
   };
 
-  fixture.module.expressions = {
+  module.expressions = {
       expression(0, 2, HirLocalExpression{0}),
       expression(1, 2,
                  HirLiteralExpression{{span(61), HirTypeId{2},
@@ -142,11 +113,11 @@ Fixture validFixture() {
                      {HirTypeGenericArgument{HirTypeId{2}}},
                      {HirExpressionId{1}}}),
   };
-  fixture.module.bodies = {
+  module.bodies = {
       {HirBodyId{0}, span(70), {}, HirExpressionId{0}},
       {HirBodyId{1}, span(71), {}, HirExpressionId{5}},
   };
-  fixture.module.functions = {
+  module.functions = {
       {HirFunctionId{0}, span(80), "identity",
        {{span(83), "T", HirGenericParameterKind::Type, std::nullopt}},
        {{span(81), 0, HirPatternId{0}, HirTypeId{2}, AccessMode::Read}},
@@ -154,45 +125,7 @@ Fixture validFixture() {
       {HirFunctionId{1}, span(82), "main", {}, {}, HirTypeId{2}, HirBodyId{1},
        HirAbi::Zeno, false, false},
   };
-
-  fixture.declarations.nodes = {
-      {origin(), DeclarationId{"d.point"}, DeclarationKind::Struct, "Point",
-       std::nullopt, std::nullopt},
-      {origin(), DeclarationId{"d.identity"}, DeclarationKind::Function,
-       "identity", std::nullopt, std::nullopt},
-      {origin(), DeclarationId{"d.main"}, DeclarationKind::Function, "main",
-       std::nullopt, std::nullopt},
-      {origin(), DeclarationId{"d.maybe"}, DeclarationKind::Enum, "Maybe",
-       std::nullopt, std::nullopt},
-      {origin(), DeclarationId{"d.box"}, DeclarationKind::Struct, "Box",
-       std::nullopt, std::nullopt},
-  };
-  fixture.bindings.declarations = {
-      {"d.point", HirDeclarationId{0}},
-      {"d.identity", HirDeclarationId{1}},
-      {"d.main", HirDeclarationId{2}},
-      {"d.maybe", HirDeclarationId{3}},
-      {"d.box", HirDeclarationId{4}},
-  };
-  addTypedType(fixture, "t.unit", TypeKind::Unit, 0);
-  addTypedType(fixture, "t.bool", TypeKind::Path, 1);
-  addTypedType(fixture, "t.i32", TypeKind::Path, 2);
-  addTypedType(fixture, "t.string", TypeKind::Path, 3);
-  addTypedType(fixture, "t.tuple", TypeKind::Tuple, 5);
-  addTypedType(fixture, "t.array", TypeKind::Array, 6);
-  addTypedType(fixture, "t.ref", TypeKind::Reference, 7);
-  addTypedType(fixture, "t.point", TypeKind::Path, 9);
-  addTypedType(fixture, "t.maybe", TypeKind::Path, 10);
-  addTypedType(fixture, "t.box-i32", TypeKind::Path, 11);
-  addTypedExpression(fixture, "e.local", ExpressionKind::Name, 0);
-  addTypedExpression(fixture, "e.literal", ExpressionKind::LiteralInt, 1);
-  addTypedExpression(fixture, "e.call", ExpressionKind::Call, 2);
-  addTypedExpression(fixture, "e.point", ExpressionKind::StructLiteral, 3);
-  addTypedExpression(fixture, "e.field", ExpressionKind::Field, 4);
-  addTypedExpression(fixture, "e.add", ExpressionKind::Binary, 5);
-  addTypedExpression(fixture, "e.some", ExpressionKind::VariantLiteral, 6);
-  addTypedExpression(fixture, "e.box", ExpressionKind::StructLiteral, 7);
-  return fixture;
+  return module;
 }
 
 bool hasDiagnostic(const TypeCheckResult &result, TypeCheckDiagnosticCode code) {
@@ -202,25 +135,14 @@ bool hasDiagnostic(const TypeCheckResult &result, TypeCheckDiagnosticCode code) 
                      });
 }
 
-std::size_t diagnosticCount(const TypeCheckResult &result,
-                            TypeCheckDiagnosticCode code) {
-  return static_cast<std::size_t>(std::count_if(
-      result.diagnostics.begin(), result.diagnostics.end(),
-      [&](const TypeCheckDiagnostic &diagnostic) {
-        return diagnostic.code == code;
-      }));
-}
-
 void testValidProgramAndSymbols() {
-  auto fixture = validFixture();
-  const auto result =
-      checkTypes(fixture.declarations, fixture.types, fixture.expressions,
-                 fixture.statements, fixture.module, fixture.bindings);
+  const auto module = validModule();
+  const auto result = checkTypes(module);
   if (!result.accepted())
     for (const auto &diagnostic : result.diagnostics)
       std::cerr << static_cast<int>(diagnostic.code) << ": "
                 << diagnostic.message << '\n';
-  expect(result.accepted(), "well-typed HIR and typed graphs should pass");
+  expect(result.accepted(), "well-typed HIR module should pass");
   expect(result.diagnostics.empty(), "valid program should be diagnostic-free");
   expect(result.symbols.resolve("Point") != nullptr,
          "declaration symbol should be resolvable");
@@ -257,105 +179,44 @@ void testStructuralUnificationAndInference() {
 }
 
 void testCallAndReturnDiagnostics() {
-  auto callFixture = validFixture();
-  callFixture.module.expressions[1] =
+  auto callModule = validModule();
+  callModule.expressions[1] =
       expression(1, 1,
                  HirLiteralExpression{{span(90), HirTypeId{1},
                                        HirConstValue{true}}});
-  auto result = checkTypes(callFixture.declarations, callFixture.types,
-                           callFixture.expressions, callFixture.statements,
-                           callFixture.module, callFixture.bindings);
+  auto result = checkTypes(callModule);
   expect(!result.accepted() &&
              hasDiagnostic(result, TypeCheckDiagnosticCode::TypeMismatch),
          "wrong call argument should produce a type mismatch");
 
-  auto returnFixture = validFixture();
-  returnFixture.module.functions[1].returnType = HirTypeId{1};
-  result = checkTypes(returnFixture.declarations, returnFixture.types,
-                      returnFixture.expressions, returnFixture.statements,
-                      returnFixture.module, returnFixture.bindings);
+  auto returnModule = validModule();
+  returnModule.functions[1].returnType = HirTypeId{1};
+  result = checkTypes(returnModule);
   expect(!result.accepted() &&
              hasDiagnostic(result, TypeCheckDiagnosticCode::TypeMismatch),
          "wrong function return type should be diagnosed");
 }
 
-void testGenericAndBindingDiagnostics() {
-  auto fixture = validFixture();
-  auto &point = std::get<HirStructDeclaration>(
-      fixture.module.declarations[0].payload);
+void testGenericAndSymbolDiagnostics() {
+  auto module = validModule();
+  auto &point =
+      std::get<HirStructDeclaration>(module.declarations[0].payload);
   point.genericParameters.push_back(
       {span(100), "T", HirGenericParameterKind::Type, std::nullopt});
-  auto result = checkTypes(fixture.declarations, fixture.types,
-                           fixture.expressions, fixture.statements,
-                           fixture.module, fixture.bindings);
+  auto result = checkTypes(module);
   expect(!result.accepted() &&
              hasDiagnostic(result,
                            TypeCheckDiagnosticCode::InvalidGenericArgument),
          "missing struct generic argument should be diagnosed");
 
-  fixture = validFixture();
-  fixture.bindings.types["t.array"] = HirTypeId{2};
-  result = checkTypes(fixture.declarations, fixture.types, fixture.expressions,
-                      fixture.statements, fixture.module, fixture.bindings);
+  auto duplicate = validModule();
+  duplicate.declarations.push_back(
+      {HirDeclarationId{5}, span(101), "Point",
+       HirStructDeclaration{{}, {{span(102), "y", HirTypeId{2}, 0}}}});
+  result = checkTypes(duplicate);
   expect(!result.accepted() &&
-             hasDiagnostic(result, TypeCheckDiagnosticCode::TypeMismatch),
-         "typed TypeKind/HIR payload mismatch should be diagnosed");
-}
-
-constexpr std::array allExpressionKinds{
-    ExpressionKind::Unknown,       ExpressionKind::Assignment,
-    ExpressionKind::Binary,        ExpressionKind::Compare,
-    ExpressionKind::Name,          ExpressionKind::LiteralInt,
-    ExpressionKind::LiteralFloat,  ExpressionKind::LiteralBool,
-    ExpressionKind::LiteralChar,   ExpressionKind::LiteralString,
-    ExpressionKind::Call,          ExpressionKind::MethodCall,
-    ExpressionKind::TypeStaticCall, ExpressionKind::VariantValue,
-    ExpressionKind::VariantLiteral, ExpressionKind::Field,
-    ExpressionKind::Index,         ExpressionKind::Tuple,
-    ExpressionKind::Unit,          ExpressionKind::Paren,
-    ExpressionKind::Block,         ExpressionKind::Closure,
-    ExpressionKind::AsyncBlock,    ExpressionKind::TrustBlock,
-    ExpressionKind::Await,         ExpressionKind::Try,
-    ExpressionKind::Return,        ExpressionKind::Range,
-    ExpressionKind::Cast,          ExpressionKind::Prefix,
-    ExpressionKind::Move,          ExpressionKind::Mut,
-    ExpressionKind::If,            ExpressionKind::While,
-    ExpressionKind::For,           ExpressionKind::Match,
-    ExpressionKind::StructLiteral,
-};
-
-constexpr std::array allTypeKinds{
-    TypeKind::Unknown, TypeKind::Path,      TypeKind::Generic,
-    TypeKind::Tuple,   TypeKind::Array,     TypeKind::Reference,
-    TypeKind::Self,    TypeKind::Unit,
-};
-
-static_assert(allExpressionKinds.size() ==
-              static_cast<std::size_t>(ExpressionKind::StructLiteral) + 1);
-static_assert(allTypeKinds.size() ==
-              static_cast<std::size_t>(TypeKind::Unit) + 1);
-
-void testExhaustiveTypedKindDiagnostics() {
-  ExpressionGraph expressions;
-  for (std::size_t index = 0; index < allExpressionKinds.size(); ++index)
-    expressions.nodes.push_back(
-        {origin(), ExpressionId{"e" + std::to_string(index)},
-         allExpressionKinds[index]});
-  TypeGraph types;
-  for (std::size_t index = 0; index < allTypeKinds.size(); ++index)
-    types.nodes.push_back({origin(), TypeId{"t" + std::to_string(index)},
-                           allTypeKinds[index], "I32", std::nullopt, false});
-  HirModule module;
-  module.span = span();
-  const auto result = checkTypes({}, types, expressions, {}, module);
-  // Await, Try, While and For now have semantic HIR representations; closure,
-  // async block, trust block and unknown remain explicitly unsupported.
-  expect(diagnosticCount(
-             result, TypeCheckDiagnosticCode::UnsupportedExpressionKind) == 4,
-         "every unsupported ExpressionKind should produce an explicit diagnostic");
-  expect(diagnosticCount(result,
-                         TypeCheckDiagnosticCode::UnsupportedTypeKind) == 1,
-         "unknown TypeKind should produce an explicit diagnostic");
+             hasDiagnostic(result, TypeCheckDiagnosticCode::DuplicateSymbol),
+         "duplicate HIR declaration symbol should be diagnosed");
 }
 
 struct MiniModule {
@@ -1358,10 +1219,8 @@ int main() {
   run("structural unification and inference",
       testStructuralUnificationAndInference, failures);
   run("call and return diagnostics", testCallAndReturnDiagnostics, failures);
-  run("generic and binding diagnostics", testGenericAndBindingDiagnostics,
+  run("generic and symbol diagnostics", testGenericAndSymbolDiagnostics,
       failures);
-  run("exhaustive typed kind diagnostics",
-      testExhaustiveTypedKindDiagnostics, failures);
   run("three-layer view placement", testThreeLayerViewPlacement, failures);
   run("borrow return sources", testBorrowReturnSources, failures);
   run("borrow binding and projection", testBorrowBindingAndProjection,

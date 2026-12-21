@@ -14,7 +14,7 @@ ctest --test-dir build --output-on-failure
 
 | 目标 | 可运行范围 |
 | --- | --- |
-| `zeno-stage0-core` | `.zn` 源码词法/语法前端、`Zeno.toml`/`Zeno.lock` 清单与包图、结构化 AST 图、类型/借用/效果/差分约束事实检查、HIR、MIR、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、LLVM 降低 |
+| `zeno-stage0-core` | `.zn` 源码词法/语法前端、`Zeno.toml`/`Zeno.lock` 清单与包图、类型/借用/效果/差分约束事实检查、HIR、MIR、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、LLVM 降低 |
 | `zeno` | 命令行驱动：已可运行 `manifest-check`、`package-check` 与后端 LLVM/`clang` 链接框架；`check`/`build`/`test`/`api` 尚待接入前端到 HIR 桥接 |
 | `zeno-stage0-runtime-hosted` | 原生分配、集合存储、终止、线程、同步、任务原语与宿主 OS ABI v2（POSIX `io`/`fs`/`env`/`process`/`time`） |
 | `zeno-stage0-runtime-freestanding` | 独立 trap 入口 |
