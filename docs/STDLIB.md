@@ -11,17 +11,17 @@
 | 元素 | `Slice<T>` | `MutSlice<T>` | `Vec<T, A>` | `Array<T, N>` |
 | 字节 | `Bytes` 即 `Slice<U8>` | `MutBytes` 即 `MutSlice<U8>` | `Buffer` 即 `Vec<U8>` | `Array<U8, N>` |
 | UTF-8 | `Text` | 不提供 | `String` | 只读字符串字面量提供静态存储 |
-| 单个值 | `ref T` | `mut ref T` | `Box<T>` | 值本身 |
-| 状态到值 | `table[.State]` | `table[.State] = v`（可写位置） | `Map<K, V>` 用于开放键集 | `Table<K, V>` 用于封闭键集 |
+| 单个值 | `-> T from ...`（借用返回） | `-> mut T from ...`（可写借用返回） | `Box<T>` / `Shared<T>` | 值本身 |
+| 状态到值 | `table[.State]` | `table[.State] = v`（可写位置） | `Map<K, V>`（`find` + `at`/`atMut`） | `Table<K, V>` 用于封闭键集 |
 
-- `len()` 和 `capacity()` 是方法，都标有 `@Pure @NoPanic @Total`，可以出现在契约和事实中。切片长度用元素计，文本长度用字节计，类型均为 `USize`。`view()` 与 `viewMut()` 借用已有存储。`Text.dropFirst(n)` 从字节偏移开始取后缀，`Text.slice(start, end)` 取字节区间，二者的 `@Requires` 要求不越界且落在字符边界。`startsWith(prefix)` 的 `@Ensures` 给出这两项事实。
-- `get(i)` 返回 `Option<ref T>`，`getMut(i)` 返回 `Option<mut ref T>`，对任意元素类型可用。索引默认借用，越界 panic。`Bytes.readU16Le(i)` 与 `readU16Be(i)` 的前置条件是 `i + 2 <= self.len()`，能证明时不做运行期检查，不要求自然对齐。`Array` 字面量从预期元素类型和元素数获得类型。
-- 拥有容器默认唯一，扩容会失效所有指向该存储的视图。`pop`、`removeAt` 和 `replaceAt` 转交所有权。`Map.insert` 消费键和值并交回被替换的值。`Map<K, V>` 的查找接受任何实现 `KeyView<K>` 的类型，`Map<String, V>` 可以直接用 `Text` 查找，不需要为查找分配。查找不能移出存放的非 Copy 元素。`clone` 只在元素可复制或实现 `Clone` 时可用。
+- `len()` 和 `capacity()` 是方法，都标有 `@Pure @NoPanic @Total`，可以出现在契约和事实中。切片长度用元素计，文本长度用字节计，类型均为 `USize`。`view()` 与 `viewMut()` 借用已有存储，`MutSlice.splitAt(move self, mid)` 消费并拆分为两段互不重叠的可写切片。`Text.dropFirst(n)` 从字节偏移开始取后缀，`Text.slice(start, end)` 取字节区间，二者的 `@Requires` 要求不越界且落在字符边界。`startsWith(prefix)` 的 `@Ensures` 给出这两项事实。
+- `Vec`、`Slice`、`MutSlice` 对 `T: Copy` 提供 `get(i) -> Option<T>`，对任意元素类型提供 `@Requires(i < self.len())` 的 `at(i) -> T from self`、`atMut(i) -> mut T from self` 及下标 `a[i]`（越界 panic，经事实系统证明时消除检查）。`Bytes.readU16Le(i)` 与 `readU16Be(i)` 的前置条件是 `i + 2 <= self.len()`，能证明时不做运行期检查，不要求自然对齐。`Array` 字面量从预期元素类型和元素数获得类型。
+- 拥有容器默认唯一，扩容会失效所有指向该存储的视图与借用。`pop`、`removeAt` 和 `replaceAt` 转交所有权。`Map.insert` 消费键和值并交回被替换的值。`Map<K, V>` 的查找接受任何实现 `KeyView<K>` 的类型，`Map<String, V>` 可以直接用 `Text` 查找，不需要为查找分配：对 `V: Copy` 提供便捷 `get(key) -> Option<V>`；对任意 `V` 提供两步接口 `find(key) -> Option<MapSlot>`（保证 `hasSlot(slot)`）配 `at(slot) -> V from self`、`atMut(slot) -> mut V from self`、`keyAt(slot) -> K from self`，一次哈希即可原地读写且可在 `@NoPanic` 下静态证明。`Map` 不提供键下标 `map[key]`。`clone` 只在元素可复制或实现 `Clone` 时可用。
 - 容器的分配器是类型参数，默认为 `GlobalAllocator`。`In` 形式的构造器按值接收分配器句柄并保存在容器中。默认分配关闭时须使用显式形式。容量乘法和增长检查溢出。`tryReserve` 失败保留原内容并返回 `AllocError`，普通分配失败按 [清单](MANIFEST.md) 处置。区域分配器的句柄是视图，见 [安全](SAFETY.md)。
-- `Box` 独占一个对象，`Shared` 显式克隆共享。原子计数的最后一次释放只销毁一次对象。共享不隐含可写。
+- `Box` 独占一个对象，`Shared` 显式克隆共享。原子计数的最后一次释放只销毁一次对象。共享不隐含可写。`Box<T>`、`Shared<T>` 与 `MutexGuard<T>` 支持字段和方法自动投影到内部 `.value`（`Box` 和 `MutexGuard` 按 `let`/`var` 决定只读或可写，`Shared` 始终只读），整体赋值与显式区分使用 `.value`；`Box.intoInner`、`Shared.strongCount` 与 `MutexGuard.unlock` 为关联函数以避免遮蔽内部方法，`Shared.clone()` 优先于投影。
 - `Format` 把值写入 `FormatSink`，字符串插值按顺序调用它；`Debug` 用于 `{value:debug}`。`String.fromFormat(value)` 把任何 `Format` 值收集为拥有的文本。`Format.format` 以泛型参数接收 `FormatSink`，效果按实际写入目标透明结算。基础类型、`Text` 和 `String` 实现 `Format`，`@Derive(Debug)` 生成 `Debug`。
 - `ErrorFrom<E>` 声明 `fun fromError(move error: E) -> Self`，供 `?` 转换错误类型。
-- `Iterator` 声明关联类型 `type Item` 与 `fun next(mut self) -> Option<Self.Item>`，`for` 可以遍历任何迭代器。视图类型的迭代器按继承规则返回元素，不锁住迭代器本身。
+- `Iterator` 声明关联类型 `type Item` 与 `fun next(mut self) -> Option<Self.Item>`，用于按值迭代（范围、视图切片、`Map.slots()` 与消费迭代）。内建容器同时支持 `for item in items`、`for mut item in mut items`、`for (k, v) in map`、`for (k, mut v) in mut map` 位置遍历。共享视图类型的迭代器按继承规则返回元素，不锁住迭代器本身。
 
 ## 主题 API
 
@@ -41,4 +41,4 @@ fun pressedColor() -> U32 {
 
 ## 内建声明约定
 
-内建包由发行清单固定身份。无函数体的声明、空的不透明类型和能力实现由编译器或运行时提供，不能通过用户包名伪造。无函数体声明的效果摘要随发行包提供，与普通函数的推导结果同等使用。基础类型的 `Eq`、`Ord`、`Hash`、`Format`、`Debug` 和运算符接口实现由编译器提供。元组和 `Array` 在全部成分满足时自动实现 `Eq`、`Ord`、`Hash`。`Option<ref T>.copied()` 在 `T: Copy` 时取出值的副本。`Option<T>`、`Result<T, E>` 和 `Array<T, N>` 的复制能力和视图性分别由全部载荷或元素决定。`Slice` 和 `Text` 的复制保留来源，`MutSlice` 和 `mut ref T` 不可复制。`Fn<S>`、`MutFn<S>`、`OnceFn<S>` 的参数是函数类型，如 `OnceFn<fun() -> T>`。闭包是否可跨线程单独验证。
+内建包由发行清单固定身份。无函数体的声明、空的不透明类型和能力实现由编译器或运行时提供，不能通过用户包名伪造。无函数体声明的效果摘要随发行包提供，与普通函数的推导结果同等使用。基础类型的 `Eq`、`Ord`、`Hash`、`Format`、`Debug` 和运算符接口实现由编译器提供。元组和 `Array` 在全部成分满足时自动实现 `Eq`、`Ord`、`Hash`。`Option<T>`、`Result<T, E>` 和 `Array<T, N>` 的复制能力和视图性分别由全部载荷或元素决定。`Slice` 和 `Text` 的复制保留来源，`MutSlice`、`mut view struct` 和守卫视图不可复制。`Fn<S>`、`MutFn<S>`、`OnceFn<S>` 的参数是函数类型，如 `OnceFn<fun() -> T>`。闭包是否可跨线程单独验证。

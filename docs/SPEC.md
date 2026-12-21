@@ -37,7 +37,7 @@ pub fun translate(mut point: Point, offset: Point) {
 
 整数 `+`、`-`、`*`、一元负号、除法、取余和移位默认检查：溢出、除零、有符号最小值除以负一和非法移位进入 panic，Dev 与 Release 行为一致。需要按位宽回绕时写 `+%`、`-%`、`*%`（及对应的 `+%=` 等），饱和运算用 `saturatingAdd` 等方法，带结果检查用 `checkedAdd` 等返回 `Option` 的方法。必需常量求值中确定的溢出报错。`@NoPanic` 函数里的普通算术须能按 [事实系统](CONTRACTS.md) 证明不溢出，否则改用回绕或显式检查的形式。`as` 只允许无损转换，窄化使用 `U8.fromChecked(n)`、`U8.truncate(n)` 或 `U8.saturate(n)` 明确策略。
 
-结构体和枚举默认拥有值。`copy` 要求所有组成部分可按值复制且没有自定义销毁，`mut ref T` 和 `MutSlice<T>` 不可复制。深拷贝用 `clone()`。`..base` 作为聚合初始化的首项填充未给出的字段，显式项按书写顺序求值。消费具名非 Copy 基值写 `..move base`，只允许可安全拆分的类型，未取出的资源按原销毁规则清理。临时值活到所在语句结束。
+结构体和枚举默认拥有值。`copy` 要求所有组成部分可按值复制且没有自定义销毁，`MutSlice<T>`、`mut view struct` 和带自定义销毁的视图不可复制。深拷贝用 `clone()`。`..base` 作为聚合初始化的首项填充未给出的字段，显式项按书写顺序求值。消费具名非 Copy 基值写 `..move base`，只允许可安全拆分的类型，未取出的资源按原销毁规则清理。临时值活到所在语句结束。
 
 ## 3. 访问、所有权和视图
 
@@ -59,14 +59,16 @@ pub fun payload(packet: Packet) -> Bytes from packet.bytes {
 | 声明 | 调用 | 含义 |
 | --- | --- | --- |
 | `value: T` | `inspect(value)` | 临时只读，非 Copy 资源仍由调用者拥有 |
-| `mut value: T` | `edit(mut value)` | 临时唯一可写，调用者保留所有权，等价于 `value: mut ref T` |
+| `mut value: T` | `edit(mut value)` | 临时唯一可写，调用者保留所有权 |
 | `move value: T` | `save(move value)` | 所有权交付，被消费的非 Copy 位置失效 |
 
 调用处的 `mut` 和 `move` 只能作用于位置表达式（变量、字段、下标及其投影），不能作用于调用结果。消费临时值、把临时值交给 `mut` 参数和复制 Copy 值可省略标记，临时值活到所在语句结束。消费具名非 Copy 值时，绑定、赋值、参数、返回、字段、枚举载荷和闭包捕获都要显式 `move`。新构造的临时值可直接交付。
 
 方法接收者的访问方式由方法签名决定：`self` 和 `mut self` 在调用处不标记，`writer.write(data)` 按签名取得只读或唯一可写访问；`move self` 的调用写作 `(move handle).join()`，使消费在源码中可见。对 `let` 绑定调用 `mut self` 方法是错误。
 
-类型分为**可逸出类型**和**视图类型**。`Text`、`Slice<T>`、`MutSlice<T>`、`ref T`、`mut ref T`、借用的 `dyn I`、借用捕获的闭包、`view struct` 以及实参中含视图的泛型实例都是视图。视图只能放进视图：可以作为局部值、参数、返回值、`view struct` 字段和视图泛型的元素，不能进入可逸出类型的字段、`static`、独立线程或独立任务。可逸出类型自动满足标记约束 `Escapable`。返回视图的函数用 `from` 声明来源，未写时按签名取默认来源。来源的继承与借用、默认规则和验证步骤见 [安全规范](SAFETY.md)。
+类型分为**可逸出类型**和**视图类型**。`Text`、`Slice<T>`、`MutSlice<T>`、借用捕获的闭包、`view struct`、`mut view struct`、内建守卫视图（如 `MutexGuard<T>`、`TaskGroup<T>`）以及实参中含视图的泛型实例都是视图。视图只能放进视图：可以作为局部值、参数、返回值、视图结构体字段和视图泛型的元素，不能进入可逸出类型的字段、`static`、独立线程或独立任务。可逸出类型自动满足标记约束 `Escapable`。返回视图的函数用 `from` 声明来源，未写时按签名取默认来源。
+
+不引入单值借用类型。函数与方法可在顶层返回位通过显式 `from` 直接返回借用位置：`-> T from ...` 返回只读借用位置，`-> mut T from ...` 返回唯一可写借用位置（仅允许顶层返回位，不能放入 `Option`、`Vec` 或结构体字段）。接收 `-> T from ...` 时，`let` 绑定对非 `Copy` 类型为只读借用位置（对 `Copy` 类型按值复制并立即解除借用）；接收 `-> mut T from ...` 时，`var` 绑定为唯一可写借用位置（与 `mut` 参数语义一致，`x = newVal` 原地覆写目标槽位，不可改绑或消费）。内建单值容器 `Box<T>`、`Shared<T>`、`MutexGuard<T>` 的字段与方法自动投影到内部 `.value`，整体赋值与显式区分使用 `.value`。来源的继承、重借用、守卫屏障、默认规则和验证步骤见 [安全规范](SAFETY.md)。
 
 ## 4. 控制流、错误和清理
 
@@ -91,7 +93,7 @@ pub fun firstDigit(data: Bytes) -> Result<U8, ParseError> {
 }
 ```
 
-- `if` 和 `while` 的条件必须是 Bool。`for pattern in items` 只读遍历，`for mut item in mut items` 取得不重叠的可写访问，`for move item in move items` 消费容器。`for` 的绑定可以是不可反驳模式，如 `for (key, value) in map.entries()`。`0..n` 左闭右开，`0..=n` 包含右端点。`loop` 无条件循环，可用 `break value` 产生值。循环可以带标签 `'outer: for ...`，`break 'outer` 和 `continue 'outer` 指定目标。
+- `if` 和 `while` 的条件必须是 Bool。`for pattern in items` 只读遍历，`for mut item in mut items` 取得不重叠的可写访问，`for move item in move items` 消费容器。内建容器支持直接位置或消费遍历，如 `for (key, value) in map`、`for (key, mut value) in mut map`。`0..n` 左闭右开，`0..=n` 包含右端点。`loop` 无条件循环，可用 `break value` 产生值。循环可以带标签 `'outer: for ...`，`break 'outer` 和 `continue 'outer` 指定目标。
 - `match` 按顺序匹配且必须穷尽。分支可带守卫 `pattern if condition => ...`，守卫不参与穷尽判断。默认只读绑定，`match move value` 显式消费，所有可达分支须产生相容类型。`if value is Pattern` 和 `while value is Pattern` 的绑定仅在匹配成功的分支有效。
 - 预期类型已知时，枚举成员可以写短名 `.Normal`，包括表达式、模式和 `Table` 键。`Some`、`None`、`Ok`、`Err` 是预导入名，无需前缀。
 - 作为值的块（`if`、`match` 分支和闭包体）以最后一个不带后续语句的表达式为值。函数体必须用 `return` 返回非 Unit 值。闭包里的 `return` 只从该闭包返回。
@@ -123,7 +125,7 @@ pub fun relay(mut out: dyn Writer, data: Bytes) -> Result<USize, WriteError> {
 `interface` 定义约束，可以包含带默认实现的方法和关联类型 `type Item`。`impl Writer for File` 声明实现，`impl File` 声明固有方法。`Self` 指当前具体类型，`Self.Item` 与 `T.Item` 引用关联类型。实现遵守接口每个方法的访问、效果、来源和契约承诺。接口名只用于约束、组合、实现或显式 `dyn`。
 
 - `W: Writer` 要求静态派发。多处复用 `W` 表示同一类型。泛型定义只使用约束授予的能力。多个约束写作 `F: OnceFn<fun() -> T> + Send`，效果约束 `NoAlloc`、`NoPanic`、`NoBlock`、`Pure` 也可作为约束出现。`const N: USize` 表示常量参数。类型参数可带默认值，如 `Vec<T, A: Allocator = GlobalAllocator>`。表达式中显式类型实参写作 `sizeOf::<T>()` 或 `Vec::<U8>.withCapacity(16)`。
-- `dyn Writer` 是非拥有接口视图，通常为数据地址与接口表地址。实参传给 `dyn` 参数时隐式转换，不分配。`Box<dyn Writer>` 独占拥有，`Shared<dyn Writer>` 引用计数共享。动态方法只允许 `self` 或 `mut self`、固定 ABI、无方法泛型、接收者之外不依赖具体 `Self`。
+- `dyn Writer` 是不定长接口类型，不作为独立按值变量或一般视图类型使用，仅允许出现在借用参数（`writer: dyn Writer`、`mut writer: dyn Writer`）、借用返回位（`-> [mut] dyn Writer from ...`）以及堆拥有者 `Box<dyn Writer>`、`Shared<dyn Writer>` 中。实参传给 `dyn` 参数时隐式转换，不分配。`Box<dyn Writer>` 和 `Shared<dyn Writer>` 装箱时要求具体类型满足 `Escapable`，因此自身可逸出。动态方法只允许 `self` 或 `mut self`、固定 ABI、无方法泛型、接收者之外不依赖具体 `Self`。
 - 函数类型写作 `fun(T, mut U, move V) -> R`，参数访问方式属于类型。函数类型的返回值不能引用其参数，除非写出 `from`。`Fn<S>`、`MutFn<S>`、`OnceFn<S>` 以函数类型 `S` 为参数，分别表示闭包环境可被只读、可写或消费地调用，如 `F: MutFn<fun(mut T) -> R>`。
 - 闭包写作 `|x| x + 1` 或 `|mut x: T| [move work, bias] { ... }`。参数可带 `mut` 或 `move`。可选的捕获列表逐个指定变量：`move name` 移动捕获，`name` 借用捕获。未列出的捕获按实际使用借用。借用捕获的闭包是视图。非逃逸闭包不分配，逃逸须有明确的拥有者。并发调用另受 [并发规则](CONCURRENCY.md) 约束。
 - 运算符对应固定接口：`==`、`!=` 对应 `Eq`，`<`、`<=`、`>`、`>=` 对应 `Ord`，`+`、`-`、`*`、`/`、`%` 和一元 `-` 对应 `Add`、`Sub`、`Mul`、`Div`、`Rem`、`Neg`。位运算和回绕运算只用于内建整数，下标只用于内建容器。`@Derive(Eq, Ord, Hash, Clone, Debug)` 由编译器为结构体和枚举生成对应实现，只支持这一组固定接口，不提供通用宏。

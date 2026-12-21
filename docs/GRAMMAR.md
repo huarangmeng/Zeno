@@ -14,9 +14,9 @@ path      = ident ("." ident)* ;
 
 单独的 `_` 是丢弃模式。标识符区分大小写。[命名规则](SPEC.md) 是语法的一部分：类型、接口、枚举成员和注解以大写字母开头，其余名字以小写字母开头，外部符号的原始拼写只出现在字符串和 `trust extern` 声明中。十六进制与二进制以 `0x` 和 `0b` 开头，数字之间可用下划线。数值可附小写类型后缀。字符串使用双引号，字符使用单引号，支持转义。字符串中的 `{expr}` 是插值，`{{` 与 `}}` 表示字面花括号。`'` 后紧跟标识符且不以 `'` 闭合时是循环标签。`//` 至行末，`///` 为文档注释，`/* ... */` 为块注释。
 
-保留关键字为 `fun`、`let`、`var`、`const`、`static`、`struct`、`enum`、`interface`、`impl`、`type`、`use`、`pub`、`pkg`、`copy`、`dyn`、`ref`、`mut`、`move`、`self`、`Self`、`if`、`else`、`match`、`while`、`for`、`in`、`loop`、`break`、`continue`、`return`、`is`、`as`、`trust`、`extern`、`async`、`destroy`、`example`、`annotation`、`hole`。`from`、`view`、`await`、`expect` 是上下文关键字：`from` 只在返回类型之后，`view` 只在 `struct` 之前，`await` 只在 `.` 之后，`expect` 只在 `example` 块的语句开头。因此 `String.from(text)` 仍是普通方法调用。
+保留关键字为 `fun`、`let`、`var`、`const`、`static`、`struct`、`enum`、`interface`、`impl`、`type`、`use`、`pub`、`pkg`、`copy`、`dyn`、`mut`、`move`、`self`、`Self`、`if`、`else`、`match`、`while`、`for`、`in`、`loop`、`break`、`continue`、`return`、`is`、`as`、`trust`、`extern`、`async`、`await`、`destroy`、`example`、`annotation`、`hole`。`from`、`view`、`expect` 是上下文关键字：`from` 只在返回类型之后，`view` 只在 `struct` 之前，`expect` 只在 `example` 块的语句开头。因此 `String.from(text)` 仍是普通方法调用。
 
-以换行或右花括号结束语句，文件尾也可结束声明。圆括号、方括号和类型参数列表内允许换行。二元运算符、逗号、点或返回箭头之后允许续行。下一行以 `.` 加小写开头的名字（或 `.await`、`.0`）开头时，接续上一行的后缀链；以 `.` 加大写名字开头的行是枚举短名，开始新的语句或分支。语句之间不写分号。结构体字段、枚举成员和匹配分支可用换行或逗号分隔，初始化项用逗号分隔。注解行只含注解，可并列多个，绑定到紧随的声明。
+以换行或右花括号结束语句，文件尾也可结束声明。圆括号、方括号和类型参数列表内允许换行。二元运算符、逗号、点或返回箭头之后允许续行。下一行以 `.` 加小写开头的名字（或 `.0`）开头时，接续上一行的后缀链；以 `.` 加大写名字开头的行是枚举短名，开始新的语句或分支。语句之间不写分号。结构体字段、枚举成员和匹配分支可用换行或逗号分隔，初始化项用逗号分隔。注解行只含注解，可并列多个，绑定到紧随的声明。
 
 ## 2. 声明和类型
 
@@ -31,7 +31,7 @@ visibility  = "pub" | "pkg" ;
 annotation  = "@" ident ("(" list(expression) ")")? ;
 composition = "annotation" ident "{" annotation+ "}" ;
 signature   = "fun" ident generics? "(" list(param)? ")" returnType? ;
-returnType  = "->" type ("from" list(sourcePath))? ;
+returnType  = "->" "mut"? type ("from" list(sourcePath))? ;
 sourcePath  = ("self" | ident) ("." ident)* ;
 function    = ("const" | "async")? signature block ;
 foreign     = "trust" "extern" string signature ;
@@ -40,12 +40,12 @@ access      = "mut" | "move" ;
 generics    = "<" list(generic) ">" ;
 generic     = ident (":" bounds)? ("=" type)? | "const" ident ":" type ;
 bounds      = namedType ("+" namedType)* ;
-type        = namedType | "dyn" namedType | "ref" type | "mut" "ref" type
+type        = namedType | "dyn" namedType
             | "(" list(type)? ")" | functionType ;
 functionType = "fun" "(" list(access? (ident ":")? type)? ")" returnType? ;
 namedType   = path ("<" list(argument) ">")? ;
 argument    = type | literal | "{" expression "}" ;
-record      = "copy"? "view"? "struct" ident generics? "{" field* "}" ;
+record      = ("copy"? "view"? | "mut" "view") "struct" ident generics? "{" field* "}" ;
 field       = visibility? ident ":" type ;
 enumeration = "copy"? "enum" ident generics? "{" variant* "}" ;
 variant     = ident ("(" list(type) ")" | "{" field* "}")? ;
@@ -61,7 +61,7 @@ staticItem  = "static" ident ":" type "=" expression ;
 example     = "example" ident block ;
 ```
 
-`self` 只能为首参，`destroy` 仅用于固有实现。接口方法可以给出默认函数体，外部声明不带函数体。编译器发行包中的内建声明还允许顶层函数及实现方法只给签名。`impl` 自身无可见性前缀。多个泛型约束用 `+` 表示同时满足，效果约束（`NoAlloc`、`NoPanic`、`NoBlock`、`Pure`）可以出现在约束位置。类型实参位置的标识符按声明的类型或常量形参解析。路径来自文件或显式导入。`from` 后的字段路径必须从参数或 `self` 开始，且对调用方可见。参数 `mut x: T` 与 `x: mut ref T` 是同一类型，签名摘要按后者规范化。
+`self` 只能为首参，`destroy` 仅用于固有实现。接口方法可以给出默认函数体，外部声明不带函数体。编译器发行包中的内建声明还允许顶层函数及实现方法只给签名。`impl` 自身无可见性前缀。多个泛型约束用 `+` 表示同时满足，效果约束（`NoAlloc`、`NoPanic`、`NoBlock`、`Pure`）可以出现在约束位置。类型实参位置的标识符按声明的类型或常量形参解析。路径来自文件或显式导入。`from` 后的字段路径必须从参数或 `self` 开始，且对调用方可见。返回位 `-> mut type` 必须带有 `from`，且只允许出现在顶层返回位。`mut view struct` 声明允许包含独占视图字段的结构体，不可与 `copy` 同时使用。
 
 ## 3. 控制流和表达式
 
@@ -80,10 +80,11 @@ patternAtom = "_" | literal ((".." | "..=") literal)? | "(" list(pattern) ")"
             | ("." ident | path) ("(" list(pattern) ")" | "{" list(fieldPattern) "}")? ;
 fieldPattern = ident (":" pattern)? ;
 expression  = prefix (binaryOp prefix)* ;
-prefix      = ("!" | "-" | "~")* operand ;
+prefix      = ("!" | "-" | "~") prefix | "await" awaitTarget "?"* | operand ;
+awaitTarget = postfix ;
 operand     = access place | postfix ;
 place       = (ident | "self") ("." (ident | integer) | "[" expression "]")* ;
-postfix     = atom (call | "." ident | "." integer | "." "await" | "[" expression "]"
+postfix     = atom (call | "." ident | "." integer | "[" expression "]"
             | "?" | "as" type)* ;
 call        = "(" list(expression)? ")" ;
 atom        = literal | path turbofish? | hole | "(" list(expression)? ")"
@@ -107,6 +108,6 @@ captureList = "[" list("move"? ident) "]" ;
 - `mut` 和 `move` 前缀只接受位置表达式，之后不能直接跟调用。需要对消费后的值调用方法或求 `?` 时加括号，如 `(move handle).join()`、`(move response)?`。方法接收者的访问方式由签名决定，调用处不标记 `self` 和 `mut self`。
 - 闭包参数之后的 `[` 仅当其匹配的 `]` 后紧跟 `{` 时才开始捕获列表，此时闭包体必须是块。`||` 在闭包起始位置表示空参数列表。
 - 尖括号只在类型位置打开类型实参列表。表达式中的显式类型实参必须写 turbofish `::<...>`，如 `sizeOf::<T>()`、`Vec::<U8>.withCapacity(16)`。嵌套泛型的连续右尖括号逐层关闭。
-- 优先级从高到低依次为后缀、前缀、乘除余（`* / % *%`）、加减（`+ - +% -%`）、移位、按位与、异或、按位或、范围、关系、相等、逻辑与、逻辑或。比较和范围不可链式结合，其他二元运算左结合。逻辑运算短路。赋值只能作为语句。
+- 优先级从高到低依次为后缀、前缀（`!`、`-`、`~`、`await`）、乘除余（`* / % *%`）、加减（`+ - +% -%`）、移位、按位与、异或、按位或、范围、关系、相等、逻辑与、逻辑或。`await` 为前缀运算，优先级低于后缀链（`.`、`()`、`[]`）且与一元前缀同级右结合；紧跟在 `await` 操作数最末尾的连续 `?` 绑定在 `await` 外层（因此 `await fetch(url)?` 等价于 `(await fetch(url))?`，`await conn?.read(move buf)?` 中前一个 `?` 作用于 `conn`，末尾 `?` 作用于 `await` 结果），在 `await` 结果上继续链式调用同步方法需加括号如 `(await fetch(url)?).len()`。比较和范围不可链式结合，其他二元运算左结合。逻辑运算短路。赋值只能作为语句。
 - 契约表达式另有蕴含 `==>`，优先级最低且右结合；`old(expr)` 只出现在 `@Ensures` 中。两者都不能出现在普通代码里。
 - 源码位置使用 UTF-8 字节，错误恢复不能吞掉后续完整声明或为缺失表达式伪造已验证值。
