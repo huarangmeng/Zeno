@@ -2604,6 +2604,9 @@ private:
       [[fallthrough]];
     case HirBinaryOperator::Subtract:
     case HirBinaryOperator::Multiply:
+    case HirBinaryOperator::AddWrapping:
+    case HirBinaryOperator::SubtractWrapping:
+    case HirBinaryOperator::MultiplyWrapping:
     case HirBinaryOperator::Divide:
     case HirBinaryOperator::Remainder:
       if (kind == nullptr || !isNumeric(kind->kind))

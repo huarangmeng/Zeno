@@ -1219,14 +1219,21 @@ private:
       return CtfeValue{type, left ^ right};
 
     __int128 result = 0;
+    const bool wrapping =
+        operation == HirBinaryOperator::AddWrapping ||
+        operation == HirBinaryOperator::SubtractWrapping ||
+        operation == HirBinaryOperator::MultiplyWrapping;
     switch (operation) {
     case HirBinaryOperator::Add:
+    case HirBinaryOperator::AddWrapping:
       result = static_cast<__int128>(left) + right;
       break;
     case HirBinaryOperator::Subtract:
+    case HirBinaryOperator::SubtractWrapping:
       result = static_cast<__int128>(left) - right;
       break;
     case HirBinaryOperator::Multiply:
+    case HirBinaryOperator::MultiplyWrapping:
       result = static_cast<__int128>(left) * right;
       break;
     case HirBinaryOperator::Divide:
@@ -1239,6 +1246,19 @@ private:
       fail(CtfeDiagnosticCode::UnsupportedOperation, span,
            "unsupported signed integer CTFE operation");
       return std::nullopt;
+    }
+    if (wrapping) {
+      const unsigned __int128 raw = static_cast<unsigned __int128>(result);
+      const unsigned __int128 mask =
+          info.bits == 64
+              ? ~static_cast<unsigned __int128>(0)
+              : ((static_cast<unsigned __int128>(1) << info.bits) - 1);
+      const unsigned __int128 low = raw & mask;
+      const unsigned __int128 signBit =
+          static_cast<unsigned __int128>(1) << (info.bits - 1);
+      const unsigned __int128 extended =
+          (low & signBit) ? (low | ~mask) : low;
+      return CtfeValue{type, static_cast<std::int64_t>(extended)};
     }
     if (result < signedMinimum(info.bits) ||
         result > signedMaximum(info.bits)) {
@@ -1289,8 +1309,15 @@ private:
       return CtfeValue{type, left ^ right};
 
     unsigned __int128 result = 0;
+    const bool wrapping =
+        operation == HirBinaryOperator::AddWrapping ||
+        operation == HirBinaryOperator::SubtractWrapping ||
+        operation == HirBinaryOperator::MultiplyWrapping;
     switch (operation) {
     case HirBinaryOperator::Add:
+      result = static_cast<unsigned __int128>(left) + right;
+      break;
+    case HirBinaryOperator::AddWrapping:
       result = static_cast<unsigned __int128>(left) + right;
       break;
     case HirBinaryOperator::Subtract:
@@ -1301,7 +1328,15 @@ private:
       }
       result = left - right;
       break;
+    case HirBinaryOperator::SubtractWrapping:
+      result = (static_cast<unsigned __int128>(left) +
+                (static_cast<unsigned __int128>(1) << info.bits)) -
+               right;
+      break;
     case HirBinaryOperator::Multiply:
+      result = static_cast<unsigned __int128>(left) * right;
+      break;
+    case HirBinaryOperator::MultiplyWrapping:
       result = static_cast<unsigned __int128>(left) * right;
       break;
     case HirBinaryOperator::Divide:
@@ -1314,6 +1349,12 @@ private:
       fail(CtfeDiagnosticCode::UnsupportedOperation, span,
            "unsupported unsigned integer CTFE operation");
       return std::nullopt;
+    }
+    if (wrapping) {
+      const unsigned __int128 mask =
+          info.bits == 64 ? ~static_cast<unsigned __int128>(0)
+                          : ((static_cast<unsigned __int128>(1) << info.bits) - 1);
+      return CtfeValue{type, static_cast<std::uint64_t>(result & mask)};
     }
     if (result > unsignedMaximum(info.bits)) {
       fail(CtfeDiagnosticCode::Overflow, span,

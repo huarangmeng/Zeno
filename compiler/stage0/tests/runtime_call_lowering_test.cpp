@@ -279,6 +279,142 @@ void testAllocatorFailureBranchesToOomAndLlvmCompiles() {
   fs::remove(objectPath);
 }
 
+void testHostOsRuntimeCallLowering() {
+  const auto registry = createDefaultRuntimeSymbolRegistry();
+  const auto &writeStdout = contract(
+      registry,
+      id(RuntimeSemanticOwner::HostOs, RuntimeSemanticOperation::IoWriteStdout));
+
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "host_os_call"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  constexpr HirTypeId unit{0};
+  constexpr HirTypeId i32{1};
+  constexpr HirTypeId u64{2};
+  constexpr HirTypeId text{3};
+  constexpr HirTypeId u64Ref{4};
+  module.hir.types = {
+      {unit, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {u64, span(), HirPrimitiveType{HirPrimitiveKind::U64}},
+      {text, span(), HirNamedType{HirDeclarationId{0}, {}}},
+      {u64Ref, span(),
+       HirReferenceType{u64, AccessMode::BorrowMutable}},
+  };
+  module.hir.declarations = {
+      {HirDeclarationId{0}, span(), "Text",
+       HirStructDeclaration{{}, {}, HirViewKind::None, true,
+                            HirBuiltinTypeRole::Text}},
+  };
+  module.hir.patterns = {
+      {HirPatternId{0}, span(), text, HirWildcardPattern{}},
+      {HirPatternId{1}, span(), u64Ref, HirWildcardPattern{}},
+  };
+  module.hir.bodies = {{HirBodyId{0}, span(), {}, std::nullopt}};
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "main", {}, {}, i32, HirBodyId{0},
+       HirAbi::C, false, false},
+  };
+  MirFunction main;
+  main.hirFunction = HirFunctionId{0};
+  main.span = span();
+  main.name = "main";
+  main.entry = MirBasicBlockId{0};
+  main.locals = {
+      {MirLocalId{0}, span(), "return", i32, MirLocalKind::Return,
+       OwnershipKind::Copy, true, std::nullopt},
+      {MirLocalId{1}, span(), "text", text, MirLocalKind::User,
+       OwnershipKind::Copy, true, std::nullopt},
+      {MirLocalId{2}, span(), "written", u64, MirLocalKind::User,
+       OwnershipKind::Copy, true, std::nullopt},
+      {MirLocalId{3}, span(), "written_ref", u64Ref, MirLocalKind::User,
+       OwnershipKind::Copy, true, std::nullopt},
+      {MirLocalId{4}, span(), "status", i32, MirLocalKind::Temporary,
+       OwnershipKind::Copy, true, std::nullopt},
+  };
+  const auto place = [&](MirLocalId local, AccessMode access) {
+    return MirPlace{span(), local, {}, access};
+  };
+  const auto i32Literal = [&](std::int64_t value) {
+    return MirConstantOperand{
+        HirLiteral{span(), i32, HirConstValue{value}}};
+  };
+  main.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {{span(),
+         MirAssignStatement{
+             place(MirLocalId{1}, AccessMode::Write),
+             MirUseRvalue{MirConstantOperand{HirLiteral{
+                 span(), text,
+                 HirConstValue{std::string("host os\n")}}}}}},
+        {span(),
+         MirAssignStatement{
+             place(MirLocalId{3}, AccessMode::Write),
+             MirBorrowRvalue{AccessMode::BorrowMutable,
+                             place(MirLocalId{2}, AccessMode::BorrowMutable)}}}},
+       {span(),
+        MirCallTerminator{
+            MirFunctionOperand{HirFunctionId{0}, {}},
+            {MirCopyOperand{place(MirLocalId{1}, AccessMode::Read)},
+             MirCopyOperand{place(MirLocalId{3}, AccessMode::Read)}},
+            place(MirLocalId{4}, AccessMode::Write),
+            MirEdge{MirBasicBlockId{1}, MirEdgeKind::Normal}, std::nullopt}}},
+      {MirBasicBlockId{1},
+       span(),
+       false,
+       {{span(),
+         MirAssignStatement{place(MirLocalId{0}, AccessMode::Write),
+                            MirUseRvalue{i32Literal(0)}}}},
+       {span(), MirReturnTerminator{}}},
+  };
+  module.mir = {span(), module.hir.path, {std::move(main)}};
+  const RuntimeCallSite site{HirFunctionId{0}, MirBasicBlockId{0},
+                             writeStdout.semanticId, writeStdout.abi};
+  RuntimeCallLoweringOptions options;
+  options.lowerDefaultAllocatorFailure = false;
+  const auto lowered =
+      lowerRuntimeCalls(module, {site}, registry, options);
+  if (!lowered.accepted()) {
+    std::string message = "HostOs call failed lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.calls.size() == 1 &&
+             lowered.calls[0].symbol == "zeno_stage0_io_write_stdout" &&
+             hasNeed(lowered, RuntimeNeed::HostOs) &&
+             lowered.module->mir.functions.front().facts.effects.contains(
+                 Effect::ForeignCall),
+         "HostOs runtime calls must resolve, propagate HostOs, and mark foreign "
+         "effects");
+  const auto llvm = lowerSemanticMirToLlvmIr(*lowered.module);
+  expect(llvm.accepted() &&
+             llvm.ir.find("declare i32 @zeno_stage0_io_write_stdout({ ptr, "
+                          "i64 }, ptr)") != std::string::npos,
+         "HostOs runtime call must lower to the C ABI declaration");
+  const fs::path base = fs::temp_directory_path() /
+                        ("zeno-host-os-call-" + std::to_string(getpid()));
+  const fs::path irPath = base.string() + ".ll";
+  const fs::path objectPath = base.string() + ".o";
+  {
+    std::ofstream output(irPath);
+    output << llvm.ir;
+  }
+  const std::string command =
+      quote(fs::path(ZENO_LLVM_CLANG)) + " -x ir -c " + quote(irPath) +
+      " -o " + quote(objectPath);
+  const int status = std::system(command.c_str());
+  expect(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+             fs::exists(objectPath) && fs::file_size(objectPath) > 0,
+         "HostOs runtime call IR must compile with LLVM 21 Clang");
+  fs::remove(irPath);
+  fs::remove(objectPath);
+}
+
 void testAbiProfileAndUnknownCallsFailClosed() {
   const auto registry = createDefaultRuntimeSymbolRegistry();
   const auto &panicAbort = contract(
@@ -333,6 +469,7 @@ int main() {
     testRepresentativeOwnersProduceVerifiedDirectCalls();
     testEffectsAndRuntimeNeedsPropagate();
     testAllocatorFailureBranchesToOomAndLlvmCompiles();
+    testHostOsRuntimeCallLowering();
     testAbiProfileAndUnknownCallsFailClosed();
     std::cout << "runtime_call_lowering_test: PASS\n";
     return 0;

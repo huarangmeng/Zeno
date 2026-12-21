@@ -874,6 +874,9 @@ void testRepositoryCorpus() {
   parseCorpusDirectory(examplesDir, fileCount, itemCount);
   parseCorpusDirectory(passDir, fileCount, itemCount);
   const std::size_t requiredPassFiles = fileCount;
+  // Stage 1 纯 Zeno 前端在 M1 接通前先纳入语法回归语料。
+  const std::filesystem::path stage1Dir = root / "compiler" / "stage1" / "src";
+  parseCorpusDirectory(stage1Dir, fileCount, itemCount);
   // Compile-fail samples are semantically rejected but syntactically valid.
   parseCorpusDirectory(failDir, fileCount, itemCount);
   expect(requiredPassFiles >= 40,

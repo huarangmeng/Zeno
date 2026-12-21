@@ -311,6 +311,11 @@ enum class HirBinaryOperator : std::uint8_t {
   LessEqual,
   Greater,
   GreaterEqual,
+  // Explicit wrapping arithmetic (`+%`, `-%`, `*%`) shares the expression
+  // shape of the checked operators and skips overflow traps during lowering.
+  AddWrapping,
+  SubtractWrapping,
+  MultiplyWrapping,
 };
 
 enum class HirAssignmentOperator : std::uint8_t {
@@ -325,6 +330,9 @@ enum class HirAssignmentOperator : std::uint8_t {
   BitXor,
   ShiftLeft,
   ShiftRight,
+  AddWrapping,
+  SubtractWrapping,
+  MultiplyWrapping,
 };
 
 struct HirWildcardPattern {

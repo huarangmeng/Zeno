@@ -1,5 +1,6 @@
 #include "../src/runtime_symbol_registry.h"
 #include "../../../runtime/stage0/collections.h"
+#include "../../../runtime/stage0/host_os.h"
 #include "../../../runtime/stage0/sync.h"
 #include "../../../runtime/stage0/task.h"
 #include "../../../runtime/stage0/zeno_stage0_runtime.h"
@@ -73,8 +74,8 @@ bool hasNeed(const RuntimeSymbolContract &contract, RuntimeNeed need) {
 void testRuntimeSymbolCoverage() {
   const auto registry = createDefaultRuntimeSymbolRegistry();
   expect(registry.accepted(), "default registry must validate");
-  expect(registry.contracts().size() == 66,
-         "registry must cover all 66 registered runtime symbols");
+  expect(registry.contracts().size() == 97,
+         "registry must cover all 97 registered runtime symbols (66 v1 + 31 HostOs v2)");
 
   std::map<RuntimeSemanticOwner, std::size_t> counts;
   std::set<std::string> symbols;
@@ -102,9 +103,115 @@ void testRuntimeSymbolCoverage() {
       {RuntimeSemanticOwner::Mutex, 5},
       {RuntimeSemanticOwner::AtomicU64, 7},
       {RuntimeSemanticOwner::Task, 7},
+      {RuntimeSemanticOwner::HostOs, 31},
   };
   expect(counts == expected,
          "coverage must remain concentrated across every requested owner");
+}
+
+void testHostOsSymbolsAndAbi() {
+  const auto registry = createDefaultRuntimeSymbolRegistry();
+  const std::array hostOsSymbols{
+      "zeno_stage0_host_buffer_free",
+      "zeno_stage0_io_write_stdout",
+      "zeno_stage0_io_write_stderr",
+      "zeno_stage0_io_file_open",
+      "zeno_stage0_io_file_create",
+      "zeno_stage0_io_file_read",
+      "zeno_stage0_io_file_write",
+      "zeno_stage0_io_file_flush",
+      "zeno_stage0_io_file_close",
+      "zeno_stage0_fs_read_all",
+      "zeno_stage0_fs_write_all",
+      "zeno_stage0_fs_write_atomic",
+      "zeno_stage0_fs_create_dir_all",
+      "zeno_stage0_fs_remove_file",
+      "zeno_stage0_fs_remove_dir_all",
+      "zeno_stage0_fs_rename",
+      "zeno_stage0_fs_exists",
+      "zeno_stage0_fs_metadata",
+      "zeno_stage0_fs_canonicalize",
+      "zeno_stage0_fs_read_dir",
+      "zeno_stage0_fs_dir_list_free",
+      "zeno_stage0_env_init",
+      "zeno_stage0_env_argc",
+      "zeno_stage0_env_argv_at",
+      "zeno_stage0_env_get_var",
+      "zeno_stage0_env_current_dir",
+      "zeno_stage0_proc_exit",
+      "zeno_stage0_proc_run",
+      "zeno_stage0_proc_result_free",
+      "zeno_stage0_time_monotonic_nanos",
+      "zeno_stage0_time_wall_unix_secs",
+  };
+  for (const std::string_view symbol : hostOsSymbols) {
+    const auto found = registry.lookupSymbol(symbol, RuntimeProfile::Hosted);
+    expect(found.accepted(), "host OS symbol must be registered: " +
+                                 std::string(symbol));
+    expect(found.contract->semanticId.owner ==
+               RuntimeSemanticOwner::HostOs,
+           "host OS symbol must use the HostOs owner");
+    expect(hasNeed(*found.contract, RuntimeNeed::HostOs),
+           "host OS symbol must report RuntimeNeed::HostOs");
+    expect(found.contract->profiles.size() == 1 &&
+               found.contract->profiles.front() == RuntimeProfile::Hosted,
+           "host OS symbols must be hosted-only");
+    expect(found.contract->effects.mayPanic == false,
+           "host OS status returns are recoverable, not panics");
+    const auto freestanding =
+        registry.lookupSymbol(symbol, RuntimeProfile::Freestanding);
+    expect(!freestanding.accepted() &&
+               freestanding.diagnostics.size() == 1 &&
+               freestanding.diagnostics.front().code ==
+                   RuntimeRegistryDiagnosticCode::ProfileUnavailable,
+           "host OS symbols must remain unavailable in freestanding");
+  }
+
+  const auto &writeStdout = *registry
+                                 .lookupSymbol("zeno_stage0_io_write_stdout",
+                                               RuntimeProfile::Hosted)
+                                 .contract;
+  expect(writeStdout.abi.parameters.size() == 2 &&
+             cAbiSpelling(writeStdout.abi.parameters[0]) ==
+                 "zeno_stage0_bytes" &&
+             cAbiSpelling(writeStdout.abi.parameters[1]) == "size_t *" &&
+             llvmAbiSpelling(writeStdout.abi.parameters[0]) ==
+                 "{ ptr, i64 }" &&
+             llvmAbiSpelling(writeStdout.abi.parameters[1]) == "ptr",
+         "io_write_stdout must preserve bytes value plus written out pointer");
+
+  const auto &argc = *registry
+                          .lookupSymbol("zeno_stage0_env_argc",
+                                        RuntimeProfile::Hosted)
+                          .contract;
+  expect(argc.abi.parameters.empty() &&
+             llvmAbiSpelling(argc.abi.result, 64) == "i64" &&
+             llvmAbiSpelling(argc.abi.result, 32) == "i32",
+         "env_argc must return target-sized size_t");
+
+  const auto &procExit = *registry
+                              .lookupSymbol("zeno_stage0_proc_exit",
+                                            RuntimeProfile::Hosted)
+                              .contract;
+  expect(procExit.abi.noReturn &&
+             cAbiSpelling(procExit.abi.parameters[0]) == "int32_t",
+         "proc_exit must be a non-returning i32 entry");
+
+  const auto &envInit = *registry
+                             .lookupSymbol("zeno_stage0_env_init",
+                                           RuntimeProfile::Hosted)
+                             .contract;
+  expect(envInit.abi.parameters.size() == 2 &&
+             cAbiSpelling(envInit.abi.parameters[0]) == "int32_t" &&
+             llvmAbiSpelling(envInit.abi.parameters[1]) == "ptr",
+         "env_init must accept argc and argv pointer");
+
+  expect(hasNeed(*registry
+                      .lookupSymbol("zeno_stage0_fs_read_all",
+                                    RuntimeProfile::Hosted)
+                      .contract,
+                 RuntimeNeed::HostOs),
+         "filesystem read must propagate HostOs need");
 }
 
 void testAbiShapesAndLookupPaths() {
@@ -357,6 +464,7 @@ void testUnknownQueriesFailClosed() {
 int main() {
   try {
     testRuntimeSymbolCoverage();
+    testHostOsSymbolsAndAbi();
     testAbiShapesAndLookupPaths();
     testProfileGating();
     testEffectsAndRuntimeNeeds();

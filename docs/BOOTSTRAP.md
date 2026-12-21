@@ -14,12 +14,12 @@ ctest --test-dir build --output-on-failure
 
 | 目标 | 可运行范围 |
 | --- | --- |
-| `zeno-stage0-core` | `.zn` 源码词法/语法前端、`Zeno.toml`/`Zeno.lock` 清单与包图、类型/借用/效果/差分约束事实检查、HIR、MIR、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、LLVM 降低 |
-| `zeno` | 命令行驱动：已可运行 `manifest-check`、`package-check` 与后端 LLVM/`clang` 链接框架；`check`/`build`/`test`/`api` 尚待接入前端到 HIR 桥接 |
+| `zeno-stage0-core` | `.zn` 源码词法/语法前端、`Zeno.toml`/`Zeno.lock`/`Zeno.api`、模块加载与名称解析、源码到 HIR/MIR 降低、类型/借用/效果/差分约束事实检查、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、Runtime ABI v2 符号注册与 LLVM 降低 |
+| `zeno` | 命令行驱动：已全线接通 `check`/`build`/`test`/`api`/`manifest-check`/`package-check`（`examples/hello.zn`、`examples/removePrefix.zn` 等已可原生编译链接运行） |
 | `zeno-stage0-runtime-hosted` | 原生分配、集合存储、终止、线程、同步、任务原语与宿主 OS ABI v2（POSIX `io`/`fs`/`env`/`process`/`time`） |
 | `zeno-stage0-runtime-freestanding` | 独立 trap 入口 |
 
-`zeno-stage0-core` 已补齐 `.zn` 前端、清单/包图与最新借用/视图/效果/事实检查组件，`scripts/run_spec_tests.py` 与 `scripts/verify_bootstrap.sh` 跨代测试与不动点脚本已就位；但 `zeno` 驱动中的源码前端到 HIR/后端桥接与自举编译器（`compiler/stage1/`）仍待 M1–M4 接通。内建库中的纯 Zeno 算法（`Sha256`、`Char`/数值解析、`Text`/`MutSlice`、`PathBuf`）已就绪，待 M1 接通后随统一驱动验收。
+`zeno-stage0-core` 与 `zeno` CLI 已打通源码前端 → 模块解析 → HIR/MIR 降低 → 语义/借用/效果/事实/所有权门禁 → LLVM IR 发射 → `clang` 链接完整主干；`compiler/stage1/` 纯 Zeno 自举编译器前端（`diag`/`ast`/`lex`/`parse`/`toml`/`manifest`/`pkg`）已落盘并通过 Stage 0 语法回归与 `package-check`。第三波将补齐内建标准库函数体代码生成、泛型/闭包/`mut` 参数 ABI 与 Stage 1 中后端，推进至全部 `tests/spec` 与 `examples` 通过并启动 M2–M4 三代不动点验收。
 
 ## 自举范围与延后边界
 

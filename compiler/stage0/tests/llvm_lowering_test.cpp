@@ -633,20 +633,930 @@ void testRejectedAndUnsupportedInputsProduceNoIr() {
                      }),
          "call cleanup should report a structured unwind diagnostic");
 
-  auto stringLocal = makeExecutableModule();
-  stringLocal.hir.types.push_back(
-      {HirTypeId{20}, span(), HirPrimitiveType{HirPrimitiveKind::String}});
-  stringLocal.mir.functions[1].locals.push_back(
-      local(22, "text", HirTypeId{20}));
-  const auto unsupportedString = lowerSemanticMirToLlvmIr(stringLocal);
-  expect(!unsupportedString.accepted() && unsupportedString.ir.empty() &&
-             std::any_of(unsupportedString.diagnostics.begin(),
-                         unsupportedString.diagnostics.end(),
+  auto inferredLocal = makeExecutableModule();
+  inferredLocal.hir.types.push_back(
+      {HirTypeId{20}, span(), HirInferredType{77}});
+  inferredLocal.mir.functions[1].locals.push_back(
+      local(22, "inferred", HirTypeId{20}));
+  const auto unsupportedInferred = lowerSemanticMirToLlvmIr(inferredLocal);
+  expect(!unsupportedInferred.accepted() && unsupportedInferred.ir.empty() &&
+             std::any_of(unsupportedInferred.diagnostics.begin(),
+                         unsupportedInferred.diagnostics.end(),
                          [](const auto &diagnostic) {
                            return diagnostic.code ==
                                   LlvmLoweringDiagnosticCode::UnsupportedType;
                          }),
-         "String ABI limits should be reported as a structured diagnostic");
+         "unresolved inferred types should be reported as a structured "
+         "diagnostic");
+}
+
+fs::path findRuntimeLibrary(const fs::path &directory) {
+  std::vector<fs::path> candidates;
+#ifdef ZENO_STAGE0_RUNTIME_LIB
+  candidates.emplace_back(ZENO_STAGE0_RUNTIME_LIB);
+#endif
+  if (const char *configured = std::getenv("ZENO_STAGE0_RUNTIME_LIB"))
+    candidates.emplace_back(configured);
+  fs::path current = fs::current_path();
+  for (int depth = 0; depth < 6; ++depth) {
+    candidates.emplace_back(current /
+                             "runtime/stage0/libzeno-stage0-runtime-hosted.a");
+    candidates.emplace_back(current / "libzeno-stage0-runtime-hosted.a");
+    candidates.emplace_back(current / "build/runtime/stage0/"
+                                      "libzeno-stage0-runtime-hosted.a");
+    if (!current.has_parent_path() || current.parent_path() == current)
+      break;
+    current = current.parent_path();
+  }
+  (void)directory;
+  for (const auto &candidate : candidates) {
+    if (fs::exists(candidate) && fs::file_size(candidate) > 0)
+      return candidate;
+  }
+  throw TestFailure(
+      "libzeno-stage0-runtime-hosted.a was not found; set "
+      "ZENO_STAGE0_RUNTIME_LIB");
+}
+
+std::string readFile(const fs::path &path) {
+  std::ifstream input(path);
+  return std::string((std::istreambuf_iterator<char>(input)),
+                     std::istreambuf_iterator<char>());
+}
+
+int compileAndLink(const fs::path &directory, std::string_view irText,
+                   const fs::path &clang, const fs::path &executable,
+                   bool linkRuntime, fs::path *runtimeLibrary = nullptr) {
+  const fs::path ir = directory / (executable.filename().string() + ".ll");
+  const fs::path object =
+      directory / (executable.filename().string() + ".o");
+  const fs::path log = directory / (executable.filename().string() + ".log");
+  writeFile(ir, irText);
+  const std::string compile = shellQuote(clang) + " -x ir -c " +
+                              shellQuote(ir) + " -o " + shellQuote(object) +
+                              " > " + shellQuote(log) + " 2>&1";
+  if (std::system(compile.c_str()) != 0)
+    throw TestFailure("clang failed to compile IR:\n" + readFile(log));
+  std::string link = shellQuote(clang) + " " + shellQuote(object);
+  if (linkRuntime) {
+    const fs::path library =
+        runtimeLibrary != nullptr ? *runtimeLibrary
+                                  : findRuntimeLibrary(directory);
+    link += " " + shellQuote(library);
+#if defined(__APPLE__)
+    link += " -lc++";
+#else
+    link += " -lstdc++";
+#endif
+  }
+  link += " -o " + shellQuote(executable) + " >> " + shellQuote(log) +
+          " 2>&1";
+  if (std::system(link.c_str()) != 0)
+    throw TestFailure("clang failed to link IR:\n" + readFile(log));
+  return 0;
+}
+
+SemanticIrModule makeHelloModule() {
+  constexpr HirTypeId unit{0};
+  constexpr HirTypeId i32{1};
+  constexpr HirTypeId u64{2};
+  constexpr HirTypeId u8{3};
+  constexpr HirTypeId text{4};
+  constexpr HirTypeId u64Ref{5};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "hello"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {unit, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {u64, span(), HirPrimitiveType{HirPrimitiveKind::U64}},
+      {u8, span(), HirPrimitiveType{HirPrimitiveKind::U8}},
+      {text, span(), HirNamedType{HirDeclarationId{0}, {}}},
+      {u64Ref, span(),
+       HirReferenceType{u64, AccessMode::BorrowMutable}},
+  };
+  module.hir.declarations = {
+      {HirDeclarationId{0}, span(), "Text",
+       HirStructDeclaration{{}, {}, HirViewKind::None, true,
+                            HirBuiltinTypeRole::Text}},
+  };
+  module.hir.patterns = {
+      {HirPatternId{0}, span(), text, HirWildcardPattern{}},
+      {HirPatternId{1}, span(), u64Ref, HirWildcardPattern{}},
+  };
+  module.hir.bodies = {{HirBodyId{0}, span(), {}, std::nullopt}};
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "main", {}, {}, unit, HirBodyId{0},
+       HirAbi::Zeno, false, false},
+      {HirFunctionId{1}, span(), "zeno_stage0_io_write_stdout", {},
+       {{span(), 0, HirPatternId{0}, text, AccessMode::Read},
+        {span(), 1, HirPatternId{1}, u64Ref, AccessMode::Read}},
+       i32, std::nullopt, HirAbi::C, false, true},
+  };
+  MirFunction main;
+  main.hirFunction = HirFunctionId{0};
+  main.span = span();
+  main.name = "main";
+  main.entry = MirBasicBlockId{0};
+  main.locals = {
+      local(0, "return", unit, MirLocalKind::Return),
+      local(1, "text", text),
+      local(2, "written", u64),
+      local(3, "written_ref", u64Ref),
+      local(4, "status", i32, MirLocalKind::Temporary),
+  };
+  main.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {assign(MirLocalId{1},
+               MirUseRvalue{MirConstantOperand{
+                   {span(), text,
+                    HirConstValue{std::string("Hello, Zeno!\n")}}}}),
+        assign(MirLocalId{3},
+               MirBorrowRvalue{AccessMode::BorrowMutable,
+                               place(MirLocalId{2}, AccessMode::BorrowMutable)})},
+       terminator(MirCallTerminator{
+           MirFunctionOperand{HirFunctionId{1}, {}},
+           {copy(MirLocalId{1}), copy(MirLocalId{3})},
+           place(MirLocalId{4}, AccessMode::Write),
+           MirEdge{MirBasicBlockId{1}, MirEdgeKind::Normal}, std::nullopt})},
+      {MirBasicBlockId{1}, span(), false, {},
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions.push_back(std::move(main));
+  return module;
+}
+
+void testHelloEquivalentLinksRuntimeAndRuns() {
+  const SemanticIrModule module = makeHelloModule();
+  expect(verifySemanticIr(module).accepted(),
+         "hello-equivalent MIR must verify");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  if (!lowered.accepted()) {
+    std::string message = "hello MIR failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("define void @zeno.main()") != std::string::npos &&
+             lowered.ir.find("define i32 @main(i32 %argc, ptr %argv)") !=
+                 std::string::npos &&
+             lowered.ir.find("call void @zeno_stage0_env_init(i32 %argc, ptr "
+                             "%argv)") != std::string::npos,
+         "Zeno main must get a native argc/argv wrapper calling env_init");
+  expect(lowered.ir.find("call i32 @zeno_stage0_io_write_stdout") !=
+             std::string::npos &&
+             lowered.ir.find("private unnamed_addr constant [14 x i8] "
+                             "c\"Hello, Zeno!\\0A\\00\"") !=
+                 std::string::npos,
+         "string constants and host IO calls must lower to concrete LLVM IR");
+
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-hello-" + std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path executable = directory / "hello";
+  const fs::path stdoutPath = directory / "stdout.txt";
+  const fs::path stderrPath = directory / "stderr.txt";
+  compileAndLink(directory, lowered.ir, clang, executable, true);
+  const std::string command = shellQuote(executable) + " > " +
+                              shellQuote(stdoutPath) + " 2> " +
+                              shellQuote(stderrPath);
+  const int status = std::system(command.c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         "linked hello binary must exit with code 0; stderr=" +
+             readFile(stderrPath));
+  expect(readFile(stdoutPath) == "Hello, Zeno!\n",
+         "linked hello binary must write the real stdout payload");
+  fs::remove_all(directory);
+}
+
+SemanticIrModule makeWrappingModule() {
+  constexpr HirTypeId unit{0};
+  constexpr HirTypeId i32{1};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "wrapping"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {unit, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+  };
+  module.hir.bodies = {{HirBodyId{0}, span(), {}, std::nullopt}};
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "main", {}, {}, i32, HirBodyId{0},
+       HirAbi::C, false, false},
+  };
+  MirFunction main;
+  main.hirFunction = HirFunctionId{0};
+  main.span = span();
+  main.name = "main";
+  main.entry = MirBasicBlockId{0};
+  main.locals = {
+      local(0, "return", i32, MirLocalKind::Return),
+      local(1, "value", i32),
+  };
+  const auto wrapLiteral = [&](std::int64_t value) {
+    return MirConstantOperand{
+        {span(), i32, HirConstValue{std::int64_t{value}}}};
+  };
+  main.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {
+           assign(MirLocalId{1},
+                  MirUseRvalue{wrapLiteral(250)}),
+           assign(MirLocalId{1},
+                  MirBinaryRvalue{HirBinaryOperator::AddWrapping,
+                                  copy(MirLocalId{1}), wrapLiteral(10)}),
+           assign(MirLocalId{1},
+                  MirBinaryRvalue{HirBinaryOperator::SubtractWrapping,
+                                  copy(MirLocalId{1}), wrapLiteral(255)}),
+           assign(MirLocalId{1},
+                  MirBinaryRvalue{HirBinaryOperator::MultiplyWrapping,
+                                  copy(MirLocalId{1}), wrapLiteral(60)}),
+           assign(MirLocalId{0}, MirUseRvalue{copy(MirLocalId{1})}),
+       },
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions.push_back(std::move(main));
+  return module;
+}
+
+void testCheckedAndWrappingArithmetic() {
+  const auto checked = lowerSemanticMirToLlvmIr(makeExecutableModule());
+  expect(checked.accepted() &&
+             checked.ir.find("@llvm.smul.with.overflow.i32") !=
+                 std::string::npos &&
+             checked.ir.find("@llvm.sadd.with.overflow.i32") !=
+                 std::string::npos &&
+             checked.ir.find("@llvm.trap") != std::string::npos,
+         "default integer arithmetic must lower to overflow checks with traps");
+
+  const SemanticIrModule module = makeWrappingModule();
+  expect(verifySemanticIr(module).accepted(),
+         "wrapping arithmetic MIR must verify");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  expect(lowered.accepted() &&
+             lowered.ir.find("with.overflow") == std::string::npos &&
+             lowered.ir.find("add i32") != std::string::npos &&
+             lowered.ir.find("sub i32") != std::string::npos &&
+             lowered.ir.find("mul i32") != std::string::npos,
+         "wrapping arithmetic must lower to plain LLVM add/sub/mul");
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-wrap-" + std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path executable = directory / "wrap";
+  compileAndLink(directory, lowered.ir, clang, executable, false);
+  const int status = std::system(shellQuote(executable).c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 44,
+         "wrapping arithmetic must produce (250+%10-%255)*%60 == 300");
+  fs::remove_all(directory);
+}
+
+SemanticIrModule makeStringSliceModule() {
+  constexpr HirTypeId unit{0};
+  constexpr HirTypeId i32{1};
+  constexpr HirTypeId u64{2};
+  constexpr HirTypeId u8{3};
+  constexpr HirTypeId text{4};
+  constexpr HirTypeId sliceType{5};
+  constexpr HirTypeId mutSliceType{6};
+  constexpr HirTypeId bytesAlias{7};
+  constexpr HirTypeId declText{0};
+  constexpr HirTypeId declSlice{1};
+  constexpr HirTypeId declMutSlice{2};
+  constexpr HirTypeId declBytes{3};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "string_slice"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {unit, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {u64, span(), HirPrimitiveType{HirPrimitiveKind::U64}},
+      {u8, span(), HirPrimitiveType{HirPrimitiveKind::U8}},
+      {text, span(), HirNamedType{HirDeclarationId{0}, {}}},
+      {sliceType, span(),
+       HirNamedType{HirDeclarationId{1},
+                    {HirTypeGenericArgument{HirTypeId{3}}}}},
+      {mutSliceType, span(),
+       HirNamedType{HirDeclarationId{2},
+                    {HirTypeGenericArgument{HirTypeId{3}}}}},
+      {bytesAlias, span(), HirNamedType{HirDeclarationId{3}, {}}},
+  };
+  module.hir.declarations = {
+      {HirDeclarationId{0}, span(), "Text",
+       HirStructDeclaration{{}, {}, HirViewKind::None, true,
+                            HirBuiltinTypeRole::Text}},
+      {HirDeclarationId{1}, span(), "Slice",
+       HirStructDeclaration{
+           {{span(), "T", HirGenericParameterKind::Type, std::nullopt}},
+           {}, HirViewKind::None, true, HirBuiltinTypeRole::Slice}},
+      {HirDeclarationId{2}, span(), "MutSlice",
+       HirStructDeclaration{
+           {{span(), "T", HirGenericParameterKind::Type, std::nullopt}},
+           {}, HirViewKind::None, false, HirBuiltinTypeRole::MutSlice}},
+      {HirDeclarationId{3}, span(), "Bytes",
+       HirTypeAliasDeclaration{{}, sliceType}},
+  };
+  module.hir.patterns = {
+      {HirPatternId{0}, span(), sliceType, HirWildcardPattern{}},
+      {HirPatternId{1}, span(), mutSliceType, HirWildcardPattern{}},
+      {HirPatternId{2}, span(), bytesAlias, HirWildcardPattern{}},
+  };
+  module.hir.bodies = {
+      {HirBodyId{0}, span(), {}, std::nullopt},
+      {HirBodyId{1}, span(), {}, std::nullopt},
+      {HirBodyId{2}, span(), {}, std::nullopt},
+      {HirBodyId{3}, span(), {}, std::nullopt},
+  };
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "sliceLen", {},
+       {{span(), 0, HirPatternId{0}, sliceType, AccessMode::Read}},
+       u64, HirBodyId{0}, HirAbi::Zeno, false, false},
+      {HirFunctionId{1}, span(), "mutSliceLen", {},
+       {{span(), 0, HirPatternId{1}, mutSliceType, AccessMode::Read}},
+       u64, HirBodyId{1}, HirAbi::Zeno, false, false},
+      {HirFunctionId{2}, span(), "main", {}, {}, i32, HirBodyId{2},
+       HirAbi::C, false, false},
+      {HirFunctionId{3}, span(), "bytesLen", {},
+       {{span(), 0, HirPatternId{2}, bytesAlias, AccessMode::Read}},
+       u64, HirBodyId{3}, HirAbi::Zeno, false, false},
+  };
+
+  MirFunction sliceLen;
+  sliceLen.hirFunction = HirFunctionId{0};
+  sliceLen.span = span();
+  sliceLen.name = "sliceLen";
+  sliceLen.entry = MirBasicBlockId{0};
+  sliceLen.locals = {
+      local(0, "return", u64, MirLocalKind::Return),
+      local(1, "slice", sliceType, MirLocalKind::Parameter),
+  };
+  sliceLen.blocks = {
+      {MirBasicBlockId{0}, span(), false,
+       {assign(MirLocalId{0},
+               MirLenRvalue{place(MirLocalId{1})})},
+       terminator(MirReturnTerminator{})},
+  };
+  MirFunction mutSliceLen;
+  mutSliceLen.hirFunction = HirFunctionId{1};
+  mutSliceLen.span = span();
+  mutSliceLen.name = "mutSliceLen";
+  mutSliceLen.entry = MirBasicBlockId{0};
+  mutSliceLen.locals = {
+      local(0, "return", u64, MirLocalKind::Return),
+      local(1, "slice", mutSliceType, MirLocalKind::Parameter),
+  };
+  mutSliceLen.blocks = {
+      {MirBasicBlockId{0}, span(), false,
+       {assign(MirLocalId{0},
+               MirLenRvalue{place(MirLocalId{1})})},
+       terminator(MirReturnTerminator{})},
+  };
+  MirFunction bytesLen;
+  bytesLen.hirFunction = HirFunctionId{3};
+  bytesLen.span = span();
+  bytesLen.name = "bytesLen";
+  bytesLen.entry = MirBasicBlockId{0};
+  bytesLen.locals = {
+      local(0, "return", u64, MirLocalKind::Return),
+      local(1, "bytes", bytesAlias, MirLocalKind::Parameter),
+  };
+  bytesLen.blocks = {
+      {MirBasicBlockId{0}, span(), false,
+       {assign(MirLocalId{0},
+               MirLenRvalue{place(MirLocalId{1})})},
+       terminator(MirReturnTerminator{})},
+  };
+  MirFunction main;
+  main.hirFunction = HirFunctionId{2};
+  main.span = span();
+  main.name = "main";
+  main.entry = MirBasicBlockId{0};
+  main.locals = {
+      local(0, "return", i32, MirLocalKind::Return),
+      local(1, "text", text),
+      local(2, "length", u64),
+      local(3, "index", u64),
+      local(4, "byte", u8),
+  };
+  main.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {
+           assign(MirLocalId{1},
+                  MirUseRvalue{MirConstantOperand{
+                      {span(), text, HirConstValue{std::string("Zeno")}}}}),
+           assign(MirLocalId{3},
+                  MirUseRvalue{MirConstantOperand{
+                      {span(), u64, HirConstValue{std::uint64_t{1}}}}}),
+           assign(MirLocalId{4},
+                  MirUseRvalue{copy(MirLocalId{1}, {MirIndexProjection{
+                                                        MirLocalId{3}}})}),
+           assign(MirLocalId{2},
+                  MirLenRvalue{place(MirLocalId{1})}),
+           assign(MirLocalId{0},
+                  MirCastRvalue{copy(MirLocalId{2}), i32}),
+       },
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions = {std::move(sliceLen), std::move(mutSliceLen),
+                          std::move(bytesLen), std::move(main)};
+  return module;
+}
+
+void testTextAndSliceLowering() {
+  const SemanticIrModule module = makeStringSliceModule();
+  expect(verifySemanticIr(module).accepted(),
+         "Text/Slice lowering MIR must verify");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  if (!lowered.accepted()) {
+    std::string message = "Text/Slice MIR failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("define i64 @sliceLen({ ptr, i64 } %arg0)") !=
+             std::string::npos &&
+             lowered.ir.find("define i64 @mutSliceLen({ ptr, i64 } %arg0)") !=
+                 std::string::npos &&
+             lowered.ir.find("define i64 @bytesLen({ ptr, i64 } %arg0)") !=
+                 std::string::npos &&
+             lowered.ir.find("icmp uge i64") != std::string::npos &&
+             lowered.ir.find("getelementptr inbounds i8, ptr") !=
+                 std::string::npos,
+         "Text/Slice/MutSlice must lower to ptr+length pairs with checked "
+         "indexing");
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-slice-" + std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path executable = directory / "slice";
+  compileAndLink(directory, lowered.ir, clang, executable, false);
+  const int status = std::system(shellQuote(executable).c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 4,
+         "string constant length must lower to runtime value 4");
+  fs::remove_all(directory);
+}
+
+SemanticIrModule makeOptionResultModule() {
+  constexpr HirTypeId i32{0};
+  constexpr HirTypeId i8{1};
+  constexpr HirTypeId optionType{2};
+  constexpr HirTypeId resultType{3};
+  constexpr HirDeclarationId optionDecl{0};
+  constexpr HirDeclarationId resultDecl{1};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "option_result"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {i8, span(), HirPrimitiveType{HirPrimitiveKind::I8}},
+      {optionType, span(),
+       HirNamedType{optionDecl, {HirTypeGenericArgument{i32}}}},
+      {resultType, span(),
+       HirNamedType{resultDecl,
+                    {HirTypeGenericArgument{i32},
+                     HirTypeGenericArgument{i8}}}},
+  };
+  module.hir.declarations = {
+      {optionDecl, span(), "Option",
+       HirEnumDeclaration{
+           {{span(), "T", HirGenericParameterKind::Type, std::nullopt}},
+           {{span(), "Some", 0, {{span(), "value", i32, 0}}},
+            {span(), "None", 1, {}}}}},
+      {resultDecl, span(), "Result",
+       HirEnumDeclaration{
+           {{span(), "T", HirGenericParameterKind::Type, std::nullopt},
+            {span(), "E", HirGenericParameterKind::Type, std::nullopt}},
+           {{span(), "Ok", 0, {{span(), "value", i32, 0}}},
+            {span(), "Err", 1, {{span(), "error", i8, 0}}}}}},
+  };
+  module.hir.bodies = {{HirBodyId{0}, span(), {}, std::nullopt}};
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "main", {}, {}, i32, HirBodyId{0},
+       HirAbi::C, false, false},
+  };
+  MirFunction main;
+  main.hirFunction = HirFunctionId{0};
+  main.span = span();
+  main.name = "main";
+  main.entry = MirBasicBlockId{0};
+  main.locals = {
+      local(0, "return", i32, MirLocalKind::Return),
+      local(1, "some", optionType),
+      local(2, "none", optionType),
+      local(3, "ok", resultType),
+      local(4, "err", resultType),
+      local(5, "some_tag", i32),
+      local(6, "none_tag", i32),
+      local(7, "ok_tag", i32),
+      local(8, "err_tag", i32),
+      local(9, "some_payload", i32),
+      local(10, "ok_payload", i32),
+      local(11, "err_payload", i8),
+      local(12, "err_wide", i32),
+  };
+  main.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {
+           assign(MirLocalId{1},
+                  MirAggregateRvalue{
+                      MirAggregateKind::EnumVariant,
+                      optionDecl,
+                      {},
+                      {MirConstantOperand{
+                          {span(), i32, HirConstValue{std::int64_t{35}}}}},
+                      MirEnumVariantIdentity{0, 0}}),
+           assign(MirLocalId{2},
+                  MirAggregateRvalue{MirAggregateKind::EnumVariant, optionDecl,
+                                     {}, {}, MirEnumVariantIdentity{1, 1}}),
+           assign(MirLocalId{3},
+                  MirAggregateRvalue{
+                      MirAggregateKind::EnumVariant,
+                      resultDecl,
+                      {},
+                      {MirConstantOperand{
+                          {span(), i32, HirConstValue{std::int64_t{7}}}}},
+                      MirEnumVariantIdentity{0, 0}}),
+           assign(MirLocalId{4},
+                  MirAggregateRvalue{
+                      MirAggregateKind::EnumVariant,
+                      resultDecl,
+                      {},
+                      {MirConstantOperand{
+                          {span(), i8, HirConstValue{std::int64_t{2}}}}},
+                      MirEnumVariantIdentity{1, 1}}),
+           assign(MirLocalId{5},
+                  MirDiscriminantRvalue{place(MirLocalId{1})}),
+           assign(MirLocalId{6},
+                  MirDiscriminantRvalue{place(MirLocalId{2})}),
+           assign(MirLocalId{7},
+                  MirDiscriminantRvalue{place(MirLocalId{3})}),
+           assign(MirLocalId{8},
+                  MirDiscriminantRvalue{place(MirLocalId{4})}),
+           assign(MirLocalId{9},
+                  MirUseRvalue{copy(
+                      MirLocalId{1},
+                      {MirDowncastProjection{optionDecl, 0},
+                       MirFieldProjection{0, i32}})}),
+           assign(MirLocalId{10},
+                  MirUseRvalue{copy(
+                      MirLocalId{3},
+                      {MirDowncastProjection{resultDecl, 0},
+                       MirFieldProjection{0, i32}})}),
+           assign(MirLocalId{11},
+                  MirUseRvalue{copy(
+                      MirLocalId{4},
+                      {MirDowncastProjection{resultDecl, 1},
+                       MirFieldProjection{0, i8}})}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{5}), copy(MirLocalId{6})}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{0}), copy(MirLocalId{7})}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{0}), copy(MirLocalId{8})}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{0}), copy(MirLocalId{9})}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{0}), copy(MirLocalId{10})}),
+           assign(MirLocalId{12},
+                  MirCastRvalue{copy(MirLocalId{11}), i32}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{0}),
+                                  copy(MirLocalId{12})}),
+       },
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions.push_back(std::move(main));
+  return module;
+}
+
+void testTaggedOptionResultLowering() {
+  const SemanticIrModule module = makeOptionResultModule();
+  expect(verifySemanticIr(module).accepted(),
+         "Option/Result MIR must verify");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  if (!lowered.accepted()) {
+    std::string message = "Option/Result MIR failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("%type.2 = type { i1, i32 }") != std::string::npos &&
+             lowered.ir.find("%type.3 = type { i1, i32, i8 }") !=
+                 std::string::npos &&
+             lowered.ir.find("store i1 1") != std::string::npos &&
+             lowered.ir.find("store i1 0") != std::string::npos,
+         "Option/Result must use canonical i1-tagged union layouts");
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-tagged-" + std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path executable = directory / "tagged";
+  compileAndLink(directory, lowered.ir, clang, executable, false);
+  const int status = std::system(shellQuote(executable).c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 46,
+         "tagged Option/Result tags and payloads must compute 46");
+  fs::remove_all(directory);
+}
+
+SemanticIrModule makeBorrowReturnModule() {
+  constexpr HirTypeId unit{0};
+  constexpr HirTypeId i32{1};
+  constexpr HirTypeId i32Ref{2};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "borrow_return"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {unit, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {i32Ref, span(),
+       HirReferenceType{i32, AccessMode::BorrowShared}},
+  };
+  module.hir.patterns = {
+      {HirPatternId{0}, span(), i32Ref, HirWildcardPattern{}},
+  };
+  module.hir.bodies = {{HirBodyId{0}, span(), {}, std::nullopt}};
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "borrow", {},
+       {{span(), 0, HirPatternId{0}, i32Ref, AccessMode::Read}},
+       i32, HirBodyId{0}, HirAbi::Zeno, false, false, false, std::nullopt,
+       HirReturnMode::SharedBorrow, false, {}},
+  };
+  MirFunction borrow;
+  borrow.hirFunction = HirFunctionId{0};
+  borrow.span = span();
+  borrow.name = "borrow";
+  borrow.entry = MirBasicBlockId{0};
+  borrow.locals = {
+      local(0, "return", i32, MirLocalKind::Return),
+      local(1, "reference", i32Ref, MirLocalKind::Parameter),
+  };
+  borrow.blocks = {
+      {MirBasicBlockId{0}, span(), false,
+       {assign(MirLocalId{0},
+               MirBorrowRvalue{
+                   AccessMode::BorrowShared,
+                   place(MirLocalId{1}, AccessMode::Read,
+                         {MirDerefProjection{}})})},
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions.push_back(std::move(borrow));
+  return module;
+}
+
+void testBorrowReturnLowersToPointer() {
+  const SemanticIrModule module = makeBorrowReturnModule();
+  expect(verifySemanticIr(module).accepted(),
+         "borrow return MIR must verify");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  if (!lowered.accepted()) {
+    std::string message = "borrow return MIR failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("define ptr @borrow(ptr %arg0)") != std::string::npos &&
+             lowered.ir.find("ret ptr") != std::string::npos,
+         "shared/mutable borrow returns must lower to ptr ABI results");
+}
+
+SemanticIrModule makeWrapperModule() {
+  constexpr HirTypeId unit{0};
+  constexpr HirTypeId i32{1};
+  constexpr HirTypeId payloadType{2};
+  constexpr HirTypeId boxType{3};
+  constexpr HirTypeId sharedType{4};
+  constexpr HirTypeId guardType{5};
+  constexpr HirDeclarationId payloadDecl{0};
+  constexpr HirDeclarationId boxDecl{1};
+  constexpr HirDeclarationId sharedDecl{2};
+  constexpr HirDeclarationId guardDecl{3};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "wrappers"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {unit, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {payloadType, span(), HirNamedType{payloadDecl, {}}},
+      {boxType, span(),
+       HirNamedType{boxDecl, {HirTypeGenericArgument{payloadType}}}},
+      {sharedType, span(),
+       HirNamedType{sharedDecl, {HirTypeGenericArgument{payloadType}}}},
+      {guardType, span(),
+       HirNamedType{guardDecl, {HirTypeGenericArgument{payloadType}}}},
+  };
+  module.hir.declarations = {
+      {payloadDecl, span(), "Payload",
+       HirStructDeclaration{{}, {{span(), "value", i32, 0}}}},
+      {boxDecl, span(), "Box",
+       HirStructDeclaration{
+           {{span(), "T", HirGenericParameterKind::Type, std::nullopt}},
+           {}, HirViewKind::None, false, HirBuiltinTypeRole::Box}},
+      {sharedDecl, span(), "Shared",
+       HirStructDeclaration{
+           {{span(), "T", HirGenericParameterKind::Type, std::nullopt}},
+           {}, HirViewKind::None, false, HirBuiltinTypeRole::Shared}},
+      {guardDecl, span(), "MutexGuard",
+       HirStructDeclaration{
+           {{span(), "T", HirGenericParameterKind::Type, std::nullopt}},
+           {}, HirViewKind::None, false,
+           HirBuiltinTypeRole::MutexGuard}},
+  };
+  module.hir.bodies = {{HirBodyId{0}, span(), {}, std::nullopt}};
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "main", {}, {}, i32, HirBodyId{0},
+       HirAbi::C, false, false},
+  };
+  MirFunction main;
+  main.hirFunction = HirFunctionId{0};
+  main.span = span();
+  main.name = "main";
+  main.entry = MirBasicBlockId{0};
+  main.locals = {
+      local(0, "return", i32, MirLocalKind::Return),
+      local(1, "payload", payloadType),
+      local(2, "boxed", boxType),
+      local(3, "shared", sharedType),
+      local(4, "guard", guardType),
+      local(5, "value", i32),
+  };
+  const std::vector<MirProjection> wrapperValue{
+      MirFieldProjection{0, payloadType},
+      MirFieldProjection{0, i32}};
+  main.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {
+           assign(MirLocalId{1},
+                  MirAggregateRvalue{
+                      MirAggregateKind::Struct,
+                      payloadDecl,
+                      {},
+                      {MirConstantOperand{
+                          {span(), i32, HirConstValue{std::int64_t{42}}}}}}),
+           assign(MirLocalId{2},
+                  MirAggregateRvalue{MirAggregateKind::Struct, boxDecl, {},
+                                     {copy(MirLocalId{1})}}),
+           assign(MirLocalId{5}, MirUseRvalue{copy(MirLocalId{2},
+                                                   wrapperValue)}),
+           assign(MirLocalId{0}, MirUseRvalue{copy(MirLocalId{5})}),
+           assign(MirLocalId{3},
+                  MirAggregateRvalue{MirAggregateKind::Struct, sharedDecl,
+                                     {}, {copy(MirLocalId{1})}}),
+           assign(MirLocalId{5},
+                  MirUseRvalue{copy(MirLocalId{3}, wrapperValue)}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{0}), copy(MirLocalId{5})}),
+           assign(MirLocalId{4},
+                  MirAggregateRvalue{MirAggregateKind::Struct, guardDecl, {},
+                                     {copy(MirLocalId{1})}}),
+           assign(MirLocalId{5},
+                  MirUseRvalue{copy(MirLocalId{4}, wrapperValue)}),
+           assign(MirLocalId{0},
+                  MirBinaryRvalue{HirBinaryOperator::Add,
+                                  copy(MirLocalId{0}), copy(MirLocalId{5})}),
+       },
+       terminator(MirDropTerminator{
+           place(MirLocalId{2}, AccessMode::Move), std::nullopt,
+           MirEdge{MirBasicBlockId{1}, MirEdgeKind::Normal}, std::nullopt})},
+      {MirBasicBlockId{1},
+       span(),
+       false,
+       {},
+       terminator(MirDropTerminator{
+           place(MirLocalId{3}, AccessMode::Move), std::nullopt,
+           MirEdge{MirBasicBlockId{2}, MirEdgeKind::Normal}, std::nullopt})},
+      {MirBasicBlockId{2},
+       span(),
+       false,
+       {},
+       terminator(MirDropTerminator{
+           place(MirLocalId{4}, AccessMode::Move), std::nullopt,
+           MirEdge{MirBasicBlockId{3}, MirEdgeKind::Normal}, std::nullopt})},
+      {MirBasicBlockId{3}, span(), false, {},
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions.push_back(std::move(main));
+  return module;
+}
+
+void testBoxSharedMutexGuardLowering() {
+  const SemanticIrModule module = makeWrapperModule();
+  expect(verifySemanticIr(module).accepted(),
+         "wrapper MIR must verify");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  if (!lowered.accepted()) {
+    std::string message = "wrapper MIR failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("@zeno_stage0_box_init_copy_default") !=
+             std::string::npos &&
+             lowered.ir.find("@zeno_stage0_box_drop") != std::string::npos &&
+             lowered.ir.find("atomicrmw sub ptr") != std::string::npos &&
+             lowered.ir.find("@zeno_stage0_allocator_deallocate") !=
+                 std::string::npos &&
+             lowered.ir.find("@zeno_stage0_mutex_unlock") !=
+                 std::string::npos,
+         "Box/Shared/MutexGuard must lower construction, projection, and drop "
+         "cleanup");
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-wrapobj-" +
+       std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path executable = directory / "wrappers";
+  compileAndLink(directory, lowered.ir, clang, executable, true);
+  const int status = std::system(shellQuote(executable).c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 126,
+         "Box/Shared/MutexGuard projection must compute 42*3 == 126");
+  fs::remove_all(directory);
+}
+
+void testExpectFailureTrap() {
+  constexpr HirTypeId unit{0};
+  constexpr HirTypeId i32{1};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "expect"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {unit, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {i32, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+  };
+  module.hir.bodies = {{HirBodyId{0}, span(), {}, std::nullopt}};
+  module.hir.functions = {
+      {HirFunctionId{0}, span(), "main", {}, {}, i32, HirBodyId{0},
+       HirAbi::C, false, false},
+  };
+  MirFunction main;
+  main.hirFunction = HirFunctionId{0};
+  main.span = span();
+  main.name = "main";
+  main.entry = MirBasicBlockId{0};
+  main.facts.effects.add(Effect::MayPanic);
+  main.locals = {local(0, "return", i32, MirLocalKind::Return)};
+  main.blocks = {
+      {MirBasicBlockId{0}, span(), false, {},
+       terminator(MirPanicTerminator{"expect failed", std::nullopt})},
+  };
+  module.mir.functions.push_back(std::move(main));
+  expect(verifySemanticIr(module).accepted(),
+         "panic terminator MIR must verify with MayPanic");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  expect(lowered.accepted() &&
+             lowered.ir.find("call void @llvm.trap()") != std::string::npos &&
+             lowered.ir.find("unreachable") != std::string::npos,
+         "expect/panic failure must lower to a trap and unreachable");
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-trap-" + std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path object = directory / "trap.o";
+  writeFile(directory / "trap.ll", lowered.ir);
+  const std::string compile = shellQuote(clang) + " -x ir -c " +
+                              shellQuote(directory / "trap.ll") + " -o " +
+                              shellQuote(object);
+  expect(std::system(compile.c_str()) == 0 &&
+             fs::exists(object) && fs::file_size(object) > 0,
+         "trap lowering must compile to a real object");
+  fs::remove_all(directory);
 }
 
 } // namespace
@@ -657,6 +1567,13 @@ int main() {
     testVerifiedLoweringAndMachineCode();
     testEnumTagPayloadObjectLinkAndRun();
     testRejectedAndUnsupportedInputsProduceNoIr();
+    testHelloEquivalentLinksRuntimeAndRuns();
+    testCheckedAndWrappingArithmetic();
+    testTextAndSliceLowering();
+    testTaggedOptionResultLowering();
+    testBorrowReturnLowersToPointer();
+    testBoxSharedMutexGuardLowering();
+    testExpectFailureTrap();
   } catch (const std::exception &error) {
     std::cerr << "llvm_lowering_test: FAIL: " << error.what() << '\n';
     return 1;

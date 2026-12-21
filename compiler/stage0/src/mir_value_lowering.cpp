@@ -525,6 +525,12 @@ private:
       return HirBinaryOperator::ShiftLeft;
     case HirAssignmentOperator::ShiftRight:
       return HirBinaryOperator::ShiftRight;
+    case HirAssignmentOperator::AddWrapping:
+      return HirBinaryOperator::AddWrapping;
+    case HirAssignmentOperator::SubtractWrapping:
+      return HirBinaryOperator::SubtractWrapping;
+    case HirAssignmentOperator::MultiplyWrapping:
+      return HirBinaryOperator::MultiplyWrapping;
     }
     return std::nullopt;
   }

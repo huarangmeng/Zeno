@@ -37,10 +37,21 @@ struct LlvmLoweringResult {
   }
 };
 
+struct LlvmLoweringOptions {
+  // Stage 0 hosted/freestanding binaries use panic = abort; unwind cleanup
+  // edges validated by MIR ownership checking are ignored during abort-mode
+  // codegen instead of diagnosing UnsupportedUnwind.
+  bool abortOnPanic = false;
+};
+
 // This is the generating entry point. It re-runs verifySemanticIr and never
 // returns partial IR when verification or lowering fails.
 [[nodiscard]] LlvmLoweringResult
 lowerSemanticMirToLlvmIr(const SemanticIrModule &module);
+
+[[nodiscard]] LlvmLoweringResult
+lowerSemanticMirToLlvmIr(const SemanticIrModule &module,
+                         const LlvmLoweringOptions &options);
 
 // Convenience spelling for callers that treat MIR lowering as a pipeline
 // stage. It has the same verified-only contract as the entry point above.

@@ -318,6 +318,10 @@ void verifyUsageAndTextDiagnostics(const std::string &zeno,
          "unknown command should exit with usage code 2");
   expect(runProcess({zeno, "manifest-check"}).exitCode == 2,
          "manifest-check without a path should exit with usage code 2");
+  expect(runProcess({zeno, "test"}).exitCode == 2,
+         "test without a path should exit with usage code 2");
+  expect(runProcess({zeno, "api", "--update", "--check"}).exitCode == 2,
+         "api --update --check should exit with usage code 2");
 
   const CommandResult text = runProcess(
       {zeno, "manifest-check",

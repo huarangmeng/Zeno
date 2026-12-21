@@ -636,11 +636,20 @@ private:
     RvalueOutcome outcome;
     const bool destinationHoldsView =
         viewKindOf(destination.local) != HirViewKind::None;
+    const auto destinationLocalIt = locals_.find(destination.local);
+    const bool destinationIsPlainCopy =
+        !destinationHoldsView && destinationLocalIt != locals_.end() &&
+        destinationLocalIt->second->ownership == OwnershipKind::Copy;
     std::visit(
         Overloaded{
             [&](const MirUseRvalue &use) {
-              outcome.taints =
-                  operandTaints(use.operand, state, destinationHoldsView);
+              const auto *copyOp = std::get_if<MirCopyOperand>(&use.operand);
+              const bool copyingScalarField =
+                  destinationIsPlainCopy && copyOp != nullptr &&
+                  !copyOp->place.projections.empty();
+              if (!copyingScalarField)
+                outcome.taints =
+                    operandTaints(use.operand, state, destinationHoldsView);
               processOperand(use.operand, location, state);
             },
             [&](const MirUnaryRvalue &unary) {
@@ -1118,19 +1127,33 @@ private:
                   const auto destinationView =
                       viewKindOf(call.destination->local);
                   std::set<MirSourcePlace> taints;
+                  const auto expandSource = [&](const MirSourcePlace &source) {
+                    if (const auto found = state.viewTaints.find(source.local);
+                        found != state.viewTaints.end() &&
+                        !found->second.empty()) {
+                      taints.insert(found->second.begin(), found->second.end());
+                    } else {
+                      taints.insert(source);
+                    }
+                  };
                   if (destinationView == HirViewKind::Guard) {
                     taints.insert(MirSourcePlace{
                         call.destination->local, {}, true});
                   } else if (destinationView != HirViewKind::None) {
-                    taints = argumentTaints;
-                    if (taints.empty() && destinationLocal != locals_.end())
+                    if (destinationLocal != locals_.end() &&
+                        !destinationLocal->second->viewSources.empty()) {
                       for (const auto &source :
                            destinationLocal->second->viewSources)
-                        taints.insert(source);
-                  } else if (destinationLocal != locals_.end()) {
+                        expandSource(source);
+                    } else {
+                      taints = argumentTaints;
+                    }
+                  } else if (destinationLocal != locals_.end() &&
+                             destinationLocal->second->ownership !=
+                                 OwnershipKind::Copy) {
                     for (const auto &source :
                          destinationLocal->second->viewSources)
-                      taints.insert(source);
+                      expandSource(source);
                   }
                   setTaints(normal, call.destination->local,
                             std::move(taints));

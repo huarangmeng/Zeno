@@ -23,6 +23,7 @@ enum class RuntimeNeed : std::uint8_t {
   Thread,
   Sync,
   Task,
+  HostOs,
 };
 
 enum class RuntimeSemanticOwner : std::uint8_t {
@@ -38,6 +39,7 @@ enum class RuntimeSemanticOwner : std::uint8_t {
   Mutex,
   AtomicU64,
   Task,
+  HostOs,
 };
 
 enum class RuntimeSemanticOperation : std::uint8_t {
@@ -78,6 +80,37 @@ enum class RuntimeSemanticOperation : std::uint8_t {
   CancellationPoint,
   InitCopy,
   InitCopyDefault,
+  HostBufferFree,
+  IoWriteStdout,
+  IoWriteStderr,
+  IoFileOpen,
+  IoFileCreate,
+  IoFileRead,
+  IoFileWrite,
+  IoFileFlush,
+  IoFileClose,
+  FsReadAll,
+  FsWriteAll,
+  FsWriteAtomic,
+  FsCreateDirAll,
+  FsRemoveFile,
+  FsRemoveDirAll,
+  FsRename,
+  FsExists,
+  FsMetadata,
+  FsCanonicalize,
+  FsReadDir,
+  FsDirListFree,
+  EnvInit,
+  EnvArgc,
+  EnvArgvAt,
+  EnvGetVar,
+  EnvCurrentDir,
+  ProcExit,
+  ProcRun,
+  ProcResultFree,
+  TimeMonotonicNanos,
+  TimeWallUnixSecs,
 };
 
 struct RuntimeSemanticId {
@@ -112,6 +145,16 @@ enum class RuntimeCType : std::uint8_t {
   TaskResult,
   Mutex,
   AtomicU64,
+  Bytes,
+  HostBuffer,
+  File,
+  FileMetadata,
+  DirEntry,
+  DirList,
+  ProcEnvEntry,
+  ProcCommand,
+  ProcResult,
+  CChar,
 };
 
 // `pointerDepth` preserves the C shape even though every pointer lowers to

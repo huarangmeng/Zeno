@@ -103,6 +103,26 @@ std::string typeBaseSpelling(RuntimeCType type) {
     return "zeno_stage0_mutex";
   case Type::AtomicU64:
     return "zeno_stage0_atomic_u64";
+  case Type::Bytes:
+    return "zeno_stage0_bytes";
+  case Type::HostBuffer:
+    return "zeno_stage0_host_buffer";
+  case Type::File:
+    return "zeno_stage0_file";
+  case Type::FileMetadata:
+    return "zeno_stage0_file_metadata";
+  case Type::DirEntry:
+    return "zeno_stage0_dir_entry";
+  case Type::DirList:
+    return "zeno_stage0_dir_list";
+  case Type::ProcEnvEntry:
+    return "zeno_stage0_proc_env_entry";
+  case Type::ProcCommand:
+    return "zeno_stage0_proc_command";
+  case Type::ProcResult:
+    return "zeno_stage0_proc_result";
+  case Type::CChar:
+    return "char";
   }
   return "<unknown-c-type>";
 }
@@ -119,12 +139,12 @@ bool validProfile(RuntimeProfile profile) {
 
 bool validSemanticId(RuntimeSemanticId semanticId) {
   return semanticId.owner >= Owner::Panic &&
-         semanticId.owner <= Owner::Task && semanticId.operation >= Op::Abort &&
-         semanticId.operation <= Op::InitCopyDefault;
+         semanticId.owner <= Owner::HostOs && semanticId.operation >= Op::Abort &&
+         semanticId.operation <= Op::TimeWallUnixSecs;
 }
 
 bool validNeed(RuntimeNeed need) {
-  return need >= RuntimeNeed::Panic && need <= RuntimeNeed::Task;
+  return need >= RuntimeNeed::Panic && need <= RuntimeNeed::HostOs;
 }
 
 std::string ownerSpelling(Owner owner) {
@@ -153,6 +173,8 @@ std::string ownerSpelling(Owner owner) {
     return "Atomic";
   case Owner::Task:
     return "Task";
+  case Owner::HostOs:
+    return "HostOs";
   }
   return "<unknown-owner:" +
          std::to_string(static_cast<unsigned>(owner)) + ">";
@@ -234,6 +256,68 @@ std::string operationSpelling(Op operation) {
     return "initCopy";
   case Op::InitCopyDefault:
     return "initCopyDefault";
+  case Op::HostBufferFree:
+    return "hostBufferFree";
+  case Op::IoWriteStdout:
+    return "ioWriteStdout";
+  case Op::IoWriteStderr:
+    return "ioWriteStderr";
+  case Op::IoFileOpen:
+    return "ioFileOpen";
+  case Op::IoFileCreate:
+    return "ioFileCreate";
+  case Op::IoFileRead:
+    return "ioFileRead";
+  case Op::IoFileWrite:
+    return "ioFileWrite";
+  case Op::IoFileFlush:
+    return "ioFileFlush";
+  case Op::IoFileClose:
+    return "ioFileClose";
+  case Op::FsReadAll:
+    return "fsReadAll";
+  case Op::FsWriteAll:
+    return "fsWriteAll";
+  case Op::FsWriteAtomic:
+    return "fsWriteAtomic";
+  case Op::FsCreateDirAll:
+    return "fsCreateDirAll";
+  case Op::FsRemoveFile:
+    return "fsRemoveFile";
+  case Op::FsRemoveDirAll:
+    return "fsRemoveDirAll";
+  case Op::FsRename:
+    return "fsRename";
+  case Op::FsExists:
+    return "fsExists";
+  case Op::FsMetadata:
+    return "fsMetadata";
+  case Op::FsCanonicalize:
+    return "fsCanonicalize";
+  case Op::FsReadDir:
+    return "fsReadDir";
+  case Op::FsDirListFree:
+    return "fsDirListFree";
+  case Op::EnvInit:
+    return "envInit";
+  case Op::EnvArgc:
+    return "envArgc";
+  case Op::EnvArgvAt:
+    return "envArgvAt";
+  case Op::EnvGetVar:
+    return "envGetVar";
+  case Op::EnvCurrentDir:
+    return "envCurrentDir";
+  case Op::ProcExit:
+    return "procExit";
+  case Op::ProcRun:
+    return "procRun";
+  case Op::ProcResultFree:
+    return "procResultFree";
+  case Op::TimeMonotonicNanos:
+    return "timeMonotonicNanos";
+  case Op::TimeWallUnixSecs:
+    return "timeWallUnixSecs";
   }
   return "<unknown-operation:" +
          std::to_string(static_cast<unsigned>(operation)) + ">";
@@ -300,6 +384,10 @@ std::string llvmAbiSpelling(const RuntimeAbiType &type,
   case Type::USize:
     return pointerBitWidth == 32 ? "i32" :
            pointerBitWidth == 64 ? "i64" : "<unsupported-usize>";
+  case Type::Bytes:
+    return pointerBitWidth == 32 ? "{ ptr, i32 }" :
+           pointerBitWidth == 64 ? "{ ptr, i64 }"
+                                 : "<unsupported-usize>";
   default:
     return "<invalid-by-value-runtime-type>";
   }
@@ -573,6 +661,105 @@ std::vector<RuntimeSymbolContract> defaultRuntimeSymbolContracts() {
   add(contract(Owner::Task, Op::CancellationPoint,
                "zeno_stage0_task_cancellation_point", v(Type::I32), {}, pure,
                {RuntimeNeed::Task}));
+
+  const std::initializer_list<RuntimeNeed> hostOs{RuntimeNeed::HostOs};
+
+  // Runtime ABI v2: Host OS boundary from runtime/stage0/host_os.h.
+  add(contract(Owner::HostOs, Op::HostBufferFree,
+               "zeno_stage0_host_buffer_free", v(Type::Void),
+               {p(Type::HostBuffer)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::IoWriteStdout,
+               "zeno_stage0_io_write_stdout", v(Type::I32),
+               {v(Type::Bytes), p(Type::USize)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::IoWriteStderr,
+               "zeno_stage0_io_write_stderr", v(Type::I32),
+               {v(Type::Bytes), p(Type::USize)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::IoFileOpen, "zeno_stage0_io_file_open",
+               v(Type::I32), {v(Type::Bytes), pp(Type::File)}, allocating,
+               hostOs));
+  add(contract(Owner::HostOs, Op::IoFileCreate,
+               "zeno_stage0_io_file_create", v(Type::I32),
+               {v(Type::Bytes), pp(Type::File)}, allocating, hostOs));
+  add(contract(Owner::HostOs, Op::IoFileRead, "zeno_stage0_io_file_read",
+               v(Type::I32),
+               {p(Type::File), p(Type::U8), v(Type::USize), p(Type::USize)},
+               pure, hostOs));
+  add(contract(Owner::HostOs, Op::IoFileWrite, "zeno_stage0_io_file_write",
+               v(Type::I32),
+               {p(Type::File), v(Type::Bytes), p(Type::USize)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::IoFileFlush, "zeno_stage0_io_file_flush",
+               v(Type::I32), {p(Type::File)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::IoFileClose, "zeno_stage0_io_file_close",
+               v(Type::I32), {p(Type::File)}, pure, hostOs));
+
+  add(contract(Owner::HostOs, Op::FsReadAll, "zeno_stage0_fs_read_all",
+               v(Type::I32), {v(Type::Bytes), p(Type::HostBuffer)},
+               allocating, hostOs));
+  add(contract(Owner::HostOs, Op::FsWriteAll, "zeno_stage0_fs_write_all",
+               v(Type::I32), {v(Type::Bytes), v(Type::Bytes)}, pure,
+               hostOs));
+  add(contract(Owner::HostOs, Op::FsWriteAtomic,
+               "zeno_stage0_fs_write_atomic", v(Type::I32),
+               {v(Type::Bytes), v(Type::Bytes)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::FsCreateDirAll,
+               "zeno_stage0_fs_create_dir_all", v(Type::I32),
+               {v(Type::Bytes)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::FsRemoveFile,
+               "zeno_stage0_fs_remove_file", v(Type::I32), {v(Type::Bytes)},
+               pure, hostOs));
+  add(contract(Owner::HostOs, Op::FsRemoveDirAll,
+               "zeno_stage0_fs_remove_dir_all", v(Type::I32),
+               {v(Type::Bytes)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::FsRename, "zeno_stage0_fs_rename",
+               v(Type::I32), {v(Type::Bytes), v(Type::Bytes)}, pure,
+               hostOs));
+  add(contract(Owner::HostOs, Op::FsExists, "zeno_stage0_fs_exists",
+               v(Type::I32), {v(Type::Bytes), p(Type::I32)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::FsMetadata, "zeno_stage0_fs_metadata",
+               v(Type::I32), {v(Type::Bytes), p(Type::FileMetadata)}, pure,
+               hostOs));
+  add(contract(Owner::HostOs, Op::FsCanonicalize,
+               "zeno_stage0_fs_canonicalize", v(Type::I32),
+               {v(Type::Bytes), p(Type::HostBuffer)}, allocating, hostOs));
+  add(contract(Owner::HostOs, Op::FsReadDir, "zeno_stage0_fs_read_dir",
+               v(Type::I32), {v(Type::Bytes), p(Type::DirList)}, allocating,
+               hostOs));
+  add(contract(Owner::HostOs, Op::FsDirListFree,
+               "zeno_stage0_fs_dir_list_free", v(Type::Void),
+               {p(Type::DirList)}, pure, hostOs));
+
+  add(contract(Owner::HostOs, Op::EnvInit, "zeno_stage0_env_init",
+               v(Type::Void),
+               {v(Type::I32), pointer(Type::CChar, true, 2)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::EnvArgc, "zeno_stage0_env_argc",
+               v(Type::USize), {}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::EnvArgvAt, "zeno_stage0_env_argv_at",
+               v(Type::I32), {v(Type::USize), p(Type::Bytes)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::EnvGetVar, "zeno_stage0_env_get_var",
+               v(Type::I32),
+               {v(Type::Bytes), p(Type::HostBuffer), p(Type::I32)},
+               allocating, hostOs));
+  add(contract(Owner::HostOs, Op::EnvCurrentDir,
+               "zeno_stage0_env_current_dir", v(Type::I32),
+               {p(Type::HostBuffer)}, allocating, hostOs));
+
+  add(contract(Owner::HostOs, Op::ProcExit, "zeno_stage0_proc_exit",
+               v(Type::Void), {v(Type::I32)}, pure, hostOs, hostedOnly(),
+               true));
+  add(contract(Owner::HostOs, Op::ProcRun, "zeno_stage0_proc_run",
+               v(Type::I32),
+               {cp(Type::ProcCommand), p(Type::ProcResult)}, allocating,
+               hostOs));
+  add(contract(Owner::HostOs, Op::ProcResultFree,
+               "zeno_stage0_proc_result_free", v(Type::Void),
+               {p(Type::ProcResult)}, pure, hostOs));
+
+  add(contract(Owner::HostOs, Op::TimeMonotonicNanos,
+               "zeno_stage0_time_monotonic_nanos", v(Type::I32),
+               {p(Type::U64)}, pure, hostOs));
+  add(contract(Owner::HostOs, Op::TimeWallUnixSecs,
+               "zeno_stage0_time_wall_unix_secs", v(Type::I32),
+               {p(Type::U64)}, pure, hostOs));
 
   return out;
 }

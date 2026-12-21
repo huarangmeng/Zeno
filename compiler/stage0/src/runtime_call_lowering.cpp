@@ -182,6 +182,46 @@ private:
            type == RuntimeCType::TaskEntry;
   }
 
+  bool matchesByteViewAbi(HirTypeId id) const {
+    std::set<std::uint32_t> seen;
+    while (id.valid() && seen.insert(id.value).second) {
+      const auto *node = type(id);
+      if (node == nullptr)
+        return false;
+      if (std::holds_alternative<HirSliceType>(node->payload))
+        return true;
+      if (const auto *primitive =
+              std::get_if<HirPrimitiveType>(&node->payload)) {
+        return primitive->kind == HirPrimitiveKind::String;
+      }
+      const auto *named = std::get_if<HirNamedType>(&node->payload);
+      if (named == nullptr)
+        return false;
+      const auto *declaration = module_.hir.find(named->declaration);
+      if (declaration == nullptr)
+        return false;
+      if (const auto *alias =
+              std::get_if<HirTypeAliasDeclaration>(&declaration->payload)) {
+        id = alias->target;
+        continue;
+      }
+      const auto *structure =
+          std::get_if<HirStructDeclaration>(&declaration->payload);
+      if (structure == nullptr)
+        return false;
+      if (structure->builtinRole == HirBuiltinTypeRole::Text ||
+          structure->builtinRole == HirBuiltinTypeRole::Slice ||
+          structure->builtinRole == HirBuiltinTypeRole::MutSlice)
+        return true;
+      // Bridge and builtin declarations may retain a plain name without role
+      // metadata in imported modules.
+      return declaration->name == "Text" || declaration->name == "Bytes" ||
+             declaration->name == "MutBytes" ||
+             declaration->name == "zeno_stage0_bytes";
+    }
+    return false;
+  }
+
   bool matchesAbi(HirTypeId id, const RuntimeAbiType &abi) const {
     const auto *node = type(id);
     if (node == nullptr)
@@ -189,12 +229,18 @@ private:
     if (abi.pointerDepth > 0 || isCallback(abi.type))
       return std::holds_alternative<HirReferenceType>(node->payload) ||
              std::holds_alternative<HirFunctionType>(node->payload);
+    if (abi.type == RuntimeCType::Bytes)
+      return matchesByteViewAbi(id);
+    if (abi.type == RuntimeCType::Void)
+      return std::holds_alternative<HirPrimitiveType>(node->payload) &&
+             std::get<HirPrimitiveType>(node->payload).kind ==
+                 HirPrimitiveKind::Unit;
+    if (abi.type == RuntimeCType::CChar)
+      return false;
     const auto *primitive = std::get_if<HirPrimitiveType>(&node->payload);
     if (primitive == nullptr)
       return false;
     switch (abi.type) {
-    case RuntimeCType::Void:
-      return primitive->kind == HirPrimitiveKind::Unit;
     case RuntimeCType::U8:
       return primitive->kind == HirPrimitiveKind::U8;
     case RuntimeCType::I32:
