@@ -15,17 +15,19 @@ ctest --test-dir build --output-on-failure
 | 目标 | 可运行范围 |
 | --- | --- |
 | `zeno-stage0-core` | `.zn` 源码词法/语法前端、`Zeno.toml`/`Zeno.lock`/`Zeno.api`、模块加载与名称解析、源码到 HIR/MIR 降低、类型/借用/效果/差分约束事实检查、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、Runtime ABI v2 符号注册与 LLVM 降低 |
-| `zeno` | 命令行驱动：已全线接通 `check`/`build`/`test`/`api`/`manifest-check`/`package-check`/`layout-check`/`incremental-check` 与增量缓存，全量 `tests/spec` 与 `examples` 83/83（100%）通过 |
-| `zeno-stage0-runtime-hosted` | 原生分配、集合存储、终止、线程、同步、任务原语与宿主 OS ABI v2（POSIX `io`/`fs`/`env`/`process`/`time`） |
+| `zeno` | 命令行驱动：已全线接通 `check`/`build`/`test`/`api`/`manifest-check`/`package-check`/`layout-check`/`incremental-check` 与增量缓存，全量 `tests/spec` 与 `examples` 84/84（100%）通过 |
+| `zeno-stage0-runtime-hosted` | Stage 0 引导期 C++20 宿主运行时（保留供冷启动参考；运行时主体已由纯 Zeno `runtime/zeno` 接管） |
 | `zeno-stage0-runtime-freestanding` | 独立 trap 入口 |
+| `runtime/zeno` (`zenoRuntime`) | **纯 Zeno 宿主运行时**（14 个 `.zn` 模块、9,649 行、106 个 `@Export` C ABI 符号），经 `trust extern "C"` 直调 OS 系统库，零 C++ 源码、零 `libc++` 依赖 |
 
-`zeno-stage0-core` 与 `zeno` CLI 已通过全部单元/运行时测试与 83/83（100%）规格与示例测试（0 Fail、0 Skip）；`compiler/stage1/` 纯 Zeno 自举编译器已按分层无环子模块完成重构（14 个顶层模块 + `parse/`、`resolve/`、`sema/`、`lowerMir/`、`llvm/`、`cli/` 6 个子模块目录，共 55 个 `.zn` 文件、45,466 行），并已完整达成**三代自举不动点验收**：
+`zeno-stage0-core` 与 `zeno` CLI 已通过全部单元/运行时测试；`compiler/stage1/` 纯 Zeno 自举编译器（14 个顶层模块 + `parse/`、`resolve/`、`sema/`、`lowerMir/`、`llvm/`、`cli/` 6 个子模块目录，共 56 个 `.zn` 文件、46,204 行）与 `runtime/zeno/` 纯 Zeno 运行时（14 个 `.zn` 文件、9,649 行）已完整达成 **M5 零 C++ 双不动点完全自举验收**：
 
-- `zeno0`（C++20）→ `zeno1`：`zeno1 check compiler/stage1` 0 错误，`tests/spec` + `examples` **83/83（100%）** 通过；
-- `zeno1` → `stage2.ll` + `zeno2`：`stage2.ll`（553,574 行）通过 LLVM 22 `llvm-as` 校验，`zeno2 check compiler/stage1` 0 错误，`tests/spec` + `examples` **83/83（100%）** 通过；
-- `zeno2` → `stage3.ll` + `zeno3`：**`stage2.ll` 与 `stage3.ll` 字节级完全一致**（SHA-256 相同），`zeno3` 可独立编译并运行 `examples/hello.zn`。
+- **零 C++ 纯 Zeno 产物**：`zeno2` 与 `zeno3` 仅链接系统 `libSystem.B.dylib`（零 `libc++`、零 C++ 运行时源码）；
+- **运行时自举不动点**：`zeno1` 与 `zeno2` 编译 `runtime/zeno` 产出的 `zenoRuntime.ll` 与 `zenoRuntime2.ll`（85,413 行）**字节级完全一致**（SHA-256 相同），产出静态库 `libzeno-runtime2.a` 通过全部 4/4 官方运行时烟雾测试（`smoke`、`collections_smoke`、`task_sync_smoke`、`host_os_smoke`，含 panic/OOM 回溯与 trap 模式）；
+- **编译器三代不动点**：`zeno1` → `stage2.ll` + `zeno2`，`zeno2` → `stage3.ll` + `zeno3`，**`stage2.ll` 与 `stage3.ll`（570,814 行）字节级完全一致**（SHA-256 相同），且 49/49 JSON 诊断在三代间字节一致；
+- **全量规格与示例回归**：零 C++ 的 `zeno2` 与 `zeno3` 链接纯 Zeno `libzeno-runtime2.a` 运行全量 `tests/spec` + `examples`，均达到 **84/84（100%）** 通过（0 Fail、0 Skip）。
 
-下一阶段（M5）将用纯 Zeno 重写宿主运行时（`std.sys` 经 `trust extern "C"` 直调目标 OS 系统库），退役 `runtime/stage0/*.cpp` 并复验三代不动点。
+`compiler/stage0/` 与 `runtime/stage0/` 目前作为冷启动参考目录保留，后续可按需归档或移除。
 
 ## 自举范围与延后边界
 

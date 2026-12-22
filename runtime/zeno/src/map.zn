@@ -1,0 +1,2059 @@
+//! 纯 Zeno 实现的 Stage 0 开放寻址哈希表与哈希集合 ABI。
+
+use core.ffi.{CFunction, CConstPointer, CPointer}
+use core.mem.{sizeOf}
+use core.raw.{
+    addressOfMut, constPtrAddr, constPtrFromAddr, isNull, isNullConst, nullConstPtr, nullPtr,
+    ptrAddr, ptrAsConst, ptrCast, ptrCopyOverlapping, ptrFromAddr, ptrRead, ptrWrite,
+    ptrWriteBytes,
+}
+
+const statusOk: I32 = 0
+const statusInvalid: I32 = 1
+const statusOutOfMemory: I32 = 2
+const statusOverflow: I32 = 3
+const minimumTableCapacity: USize = 8
+const stateEmpty: U8 = 0
+const stateOccupied: U8 = 1
+const stateTombstone: U8 = 2
+
+/// 集合分配器回调表，与 C ABI 布局一致。
+@Layout(C)
+pub copy struct CollectionAllocator {
+    pub context: CPointer<U8>
+    pub allocate: CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>
+    pub deallocate: CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>
+}
+
+/// 开放寻址哈希表存储，与 C ABI 布局一致。
+@Layout(C)
+pub copy struct HashMap {
+    pub allocation: CPointer<U8>
+    pub states: CPointer<U8>
+    pub hashes: CPointer<U64>
+    pub keys: CPointer<U8>
+    pub values: CPointer<U8>
+    pub length: USize
+    pub tombstones: USize
+    pub capacity: USize
+    pub keySize: USize
+    pub keyAlignment: USize
+    pub valueSize: USize
+    pub valueAlignment: USize
+    pub allocationSize: USize
+    pub allocationAlignment: USize
+    pub hashContext: CPointer<U8>
+    pub hash: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>
+    pub equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>
+    pub allocator: CollectionAllocator
+}
+
+/// 开放寻址哈希集合存储，与 C ABI 布局一致。
+@Layout(C)
+pub copy struct HashSet {
+    pub allocation: CPointer<U8>
+    pub states: CPointer<U8>
+    pub hashes: CPointer<U64>
+    pub keys: CPointer<U8>
+    pub length: USize
+    pub tombstones: USize
+    pub capacity: USize
+    pub keySize: USize
+    pub keyAlignment: USize
+    pub allocationSize: USize
+    pub allocationAlignment: USize
+    pub hashContext: CPointer<U8>
+    pub hash: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>
+    pub equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>
+    pub allocator: CollectionAllocator
+}
+
+copy struct UsizeResult {
+    ok: Bool
+    value: USize
+}
+
+copy struct PointResult {
+    inside: Bool
+    offset: USize
+}
+
+copy struct CapacityResult {
+    ok: Bool
+    capacity: USize
+}
+
+copy struct TableLayout {
+    ok: Bool
+    hashesOffset: USize
+    keysOffset: USize
+    valuesOffset: USize
+    keyStride: USize
+    valueStride: USize
+    totalSize: USize
+    alignment: USize
+}
+
+copy struct ProbeResult {
+    index: USize
+    found: Bool
+}
+
+copy struct MapInitResult {
+    status: I32
+    map: HashMap
+}
+
+copy struct SetInitResult {
+    status: I32
+    set: HashSet
+}
+
+copy struct MapStorageResult {
+    status: I32
+    map: HashMap
+}
+
+copy struct SetStorageResult {
+    status: I32
+    set: HashSet
+}
+
+interface HashInvoker {
+    fun invokeHash(self, key: CConstPointer<U8>, keySize: USize) -> U64
+}
+
+interface EqualInvoker {
+    fun invokeEqual(self, left: CConstPointer<U8>, right: CConstPointer<U8>, keySize: USize) -> I32
+}
+
+interface AllocateInvoker {
+    fun invokeAllocate(self, size: USize, alignment: USize) -> CPointer<U8>
+}
+
+interface DeallocateInvoker {
+    fun invokeDeallocate(self, pointer: CPointer<U8>, size: USize, alignment: USize)
+}
+
+// 通过接口动态派发构造一次性调用槽，使 C 回调按 (context, 参数...) 约定被调用。
+@Layout(C)
+copy struct CallbackSlot {
+    callback: CPointer<U8>
+}
+
+@Layout(C)
+copy struct CallbackPair {
+    data: CPointer<U8>
+    vtable: CPointer<U8>
+}
+
+@Export("zeno_stage0_allocator_allocate")
+@Abi(C)
+trust extern "C" fun stage0AllocatorAllocate(size: USize, alignment: USize) -> CPointer<U8>
+
+@Export("zeno_stage0_allocator_deallocate")
+@Abi(C)
+trust extern "C" fun stage0AllocatorDeallocate(pointer: CPointer<U8>, size: USize, alignment: USize)
+
+@Export("zeno_stage0_allocator_reallocate")
+@Abi(C)
+trust extern "C" fun stage0AllocatorReallocate(
+    pointer: CPointer<U8>,
+    oldSize: USize,
+    oldAlignment: USize,
+    newSize: USize,
+    newAlignment: USize,
+) -> CPointer<U8>
+
+@Abi(C)
+fun mapDefaultAllocate(context: CPointer<U8>, size: USize, alignment: USize) -> CPointer<U8> {
+    let _ = context
+    trust {
+        return stage0AllocatorAllocate(size, alignment)
+    }
+}
+
+@Abi(C)
+fun mapDefaultDeallocate(context: CPointer<U8>, pointer: CPointer<U8>, size: USize, alignment: USize) {
+    let _ = context
+    trust {
+        stage0AllocatorDeallocate(pointer, size, alignment)
+    }
+}
+
+fun callHash(
+    callback: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+    context: CPointer<U8>,
+    key: CConstPointer<U8>,
+    keySize: USize,
+) -> U64 {
+    trust {
+        var slot = CallbackSlot { callback: callback as CPointer<U8> }
+        let vtable = ptrCast::<CallbackSlot, U8>(addressOfMut(slot))
+        let pair = CallbackPair { data: context, vtable: vtable }
+        let invoker = pair as dyn HashInvoker
+        return invoker.invokeHash(key, keySize)
+    }
+}
+
+fun callEqual(
+    callback: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+    context: CPointer<U8>,
+    left: CConstPointer<U8>,
+    right: CConstPointer<U8>,
+    keySize: USize,
+) -> I32 {
+    trust {
+        var slot = CallbackSlot { callback: callback as CPointer<U8> }
+        let vtable = ptrCast::<CallbackSlot, U8>(addressOfMut(slot))
+        let pair = CallbackPair { data: context, vtable: vtable }
+        let invoker = pair as dyn EqualInvoker
+        return invoker.invokeEqual(left, right, keySize)
+    }
+}
+
+fun callAllocate(
+    callback: CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+    context: CPointer<U8>,
+    size: USize,
+    alignment: USize,
+) -> CPointer<U8> {
+    trust {
+        var slot = CallbackSlot { callback: callback as CPointer<U8> }
+        let vtable = ptrCast::<CallbackSlot, U8>(addressOfMut(slot))
+        let pair = CallbackPair { data: context, vtable: vtable }
+        let invoker = pair as dyn AllocateInvoker
+        return invoker.invokeAllocate(size, alignment)
+    }
+}
+
+fun callDeallocate(
+    callback: CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    context: CPointer<U8>,
+    pointer: CPointer<U8>,
+    size: USize,
+    alignment: USize,
+) {
+    trust {
+        var slot = CallbackSlot { callback: callback as CPointer<U8> }
+        let vtable = ptrCast::<CallbackSlot, U8>(addressOfMut(slot))
+        let pair = CallbackPair { data: context, vtable: vtable }
+        let invoker = pair as dyn DeallocateInvoker
+        invoker.invokeDeallocate(pointer, size, alignment)
+    }
+}
+
+fun maxUsize() -> USize {
+    return 0 -% 1
+}
+
+fun maxOf(left: USize, right: USize) -> USize {
+    if left >= right {
+        return left
+    }
+    return right
+}
+
+fun checkedAdd(left: USize, right: USize) -> UsizeResult {
+    let maximum = maxUsize()
+    if left > maximum - right {
+        return UsizeResult { ok: false, value: 0 }
+    }
+    return UsizeResult { ok: true, value: left + right }
+}
+
+fun checkedMultiply(left: USize, right: USize) -> UsizeResult {
+    if left == 0 {
+        return UsizeResult { ok: true, value: 0 }
+    }
+    let maximum = maxUsize()
+    if right > maximum / left {
+        return UsizeResult { ok: false, value: 0 }
+    }
+    return UsizeResult { ok: true, value: left * right }
+}
+
+fun checkedAlignUp(value: USize, alignment: USize) -> UsizeResult {
+    if alignment == 0 {
+        return UsizeResult { ok: false, value: 0 }
+    }
+    let mask = alignment - 1
+    let sum = checkedAdd(value, mask)
+    if !sum.ok {
+        return UsizeResult { ok: false, value: 0 }
+    }
+    return UsizeResult { ok: true, value: sum.value & (~mask) }
+}
+
+fun isPowerOfTwo(value: USize) -> Bool {
+    if value == 0 {
+        return false
+    }
+    return (value & (value - 1)) == 0
+}
+
+fun pointerIsAligned(pointer: CPointer<U8>, alignment: USize) -> Bool {
+    if isNull(pointer) || alignment == 0 {
+        return false
+    }
+    return ptrAddr(pointer) % alignment == 0
+}
+
+fun pointsIntoAllocation(
+    pointer: CConstPointer<U8>,
+    allocation: CPointer<U8>,
+    allocationSize: USize,
+    byteCount: USize,
+) -> PointResult {
+    if isNullConst(pointer) || isNull(allocation) || byteCount > allocationSize {
+        return PointResult { inside: false, offset: 0 }
+    }
+    let pointerAddress = constPtrAddr(pointer)
+    let allocationAddress = ptrAddr(allocation)
+    if pointerAddress < allocationAddress {
+        return PointResult { inside: false, offset: 0 }
+    }
+    let difference = pointerAddress - allocationAddress
+    if difference > allocationSize - byteCount {
+        return PointResult { inside: false, offset: 0 }
+    }
+    return PointResult { inside: true, offset: difference }
+}
+
+fun pointerStartsInAllocation(
+    pointer: CConstPointer<U8>,
+    allocation: CPointer<U8>,
+    allocationSize: USize,
+) -> Bool {
+    let result = pointsIntoAllocation(pointer, allocation, allocationSize, 0)
+    return result.inside
+}
+
+fun argumentAliasesAllocation(
+    pointer: CConstPointer<U8>,
+    size: USize,
+    allocation: CPointer<U8>,
+    allocationSize: USize,
+) -> Bool {
+    if size == 0 {
+        return false
+    }
+    let result = pointsIntoAllocation(pointer, allocation, allocationSize, size)
+    return result.inside
+}
+
+fun emptyCollectionAllocator() -> CollectionAllocator {
+    return CollectionAllocator {
+        context: nullPtr::<U8>(),
+        allocate: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+        deallocate: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    }
+}
+
+fun defaultCollectionAllocator() -> CollectionAllocator {
+    return CollectionAllocator {
+        context: nullPtr::<U8>(),
+        allocate: mapDefaultAllocate as CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+        deallocate: mapDefaultDeallocate as CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    }
+}
+
+fun emptyHashMap() -> HashMap {
+    return HashMap {
+        allocation: nullPtr::<U8>(),
+        states: nullPtr::<U8>(),
+        hashes: nullConstPtr::<U64>() as CPointer<U64>,
+        keys: nullPtr::<U8>(),
+        values: nullPtr::<U8>(),
+        length: 0,
+        tombstones: 0,
+        capacity: 0,
+        keySize: 0,
+        keyAlignment: 0,
+        valueSize: 0,
+        valueAlignment: 0,
+        allocationSize: 0,
+        allocationAlignment: 0,
+        hashContext: nullPtr::<U8>(),
+        hash: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+        equal: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+        allocator: emptyCollectionAllocator(),
+    }
+}
+
+fun emptyHashSet() -> HashSet {
+    return HashSet {
+        allocation: nullPtr::<U8>(),
+        states: nullPtr::<U8>(),
+        hashes: nullConstPtr::<U64>() as CPointer<U64>,
+        keys: nullPtr::<U8>(),
+        length: 0,
+        tombstones: 0,
+        capacity: 0,
+        keySize: 0,
+        keyAlignment: 0,
+        allocationSize: 0,
+        allocationAlignment: 0,
+        hashContext: nullPtr::<U8>(),
+        hash: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+        equal: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+        allocator: emptyCollectionAllocator(),
+    }
+}
+
+fun allocatorIsValid(allocator: CollectionAllocator) -> Bool {
+    let allocateAddress = ptrAddr(allocator.allocate as CPointer<U8>)
+    let deallocateAddress = ptrAddr(allocator.deallocate as CPointer<U8>)
+    return allocateAddress != 0 && deallocateAddress != 0
+}
+
+fun readAllocator(pointer: CConstPointer<CollectionAllocator>) -> CollectionAllocator {
+    trust {
+        return ptrRead::<CollectionAllocator>(pointer)
+    }
+}
+
+fun readHashMap(pointer: CPointer<HashMap>) -> HashMap {
+    trust {
+        return ptrRead::<HashMap>(ptrAsConst(pointer))
+    }
+}
+
+fun readHashMapConst(pointer: CConstPointer<HashMap>) -> HashMap {
+    trust {
+        return ptrRead::<HashMap>(pointer)
+    }
+}
+
+fun writeHashMap(pointer: CPointer<HashMap>, value: HashMap) {
+    trust {
+        ptrWrite::<HashMap>(pointer, value)
+    }
+}
+
+fun zeroMapMemory(pointer: CPointer<HashMap>) {
+    trust {
+        ptrWriteBytes(ptrCast::<HashMap, U8>(pointer), 0, sizeOf::<HashMap>())
+    }
+}
+
+fun readHashSet(pointer: CPointer<HashSet>) -> HashSet {
+    trust {
+        return ptrRead::<HashSet>(ptrAsConst(pointer))
+    }
+}
+
+fun readHashSetConst(pointer: CConstPointer<HashSet>) -> HashSet {
+    trust {
+        return ptrRead::<HashSet>(pointer)
+    }
+}
+
+fun writeHashSet(pointer: CPointer<HashSet>, value: HashSet) {
+    trust {
+        ptrWrite::<HashSet>(pointer, value)
+    }
+}
+
+fun zeroSetMemory(pointer: CPointer<HashSet>) {
+    trust {
+        ptrWriteBytes(ptrCast::<HashSet, U8>(pointer), 0, sizeOf::<HashSet>())
+    }
+}
+
+fun copyBytes(destination: CPointer<U8>, source: CConstPointer<U8>, count: USize) {
+    if count == 0 {
+        return
+    }
+    trust {
+        ptrCopyOverlapping::<U8>(source, destination, count)
+    }
+}
+
+fun setBytes(destination: CPointer<U8>, value: U8, count: USize) {
+    if count == 0 {
+        return
+    }
+    trust {
+        ptrWriteBytes(destination, value, count)
+    }
+}
+
+fun bytePointer(base: CPointer<U8>, offset: USize) -> CPointer<U8> {
+    return ptrFromAddr::<U8>(ptrAddr(base) + offset)
+}
+
+fun hashPointer(base: CPointer<U64>, index: USize) -> CPointer<U64> {
+    return ptrFromAddr::<U64>(ptrAddr(base) + index * 8)
+}
+
+fun readState(states: CPointer<U8>, index: USize) -> U8 {
+    trust {
+        return ptrRead::<U8>(ptrAsConst(bytePointer(states, index)))
+    }
+}
+
+fun writeState(states: CPointer<U8>, index: USize, value: U8) {
+    trust {
+        ptrWrite::<U8>(bytePointer(states, index), value)
+    }
+}
+
+fun readHashAt(hashes: CPointer<U64>, index: USize) -> U64 {
+    trust {
+        return ptrRead::<U64>(ptrAsConst(hashPointer(hashes, index)))
+    }
+}
+
+fun writeHashAt(hashes: CPointer<U64>, index: USize, value: U64) {
+    trust {
+        ptrWrite::<U64>(hashPointer(hashes, index), value)
+    }
+}
+
+fun writeI32(pointer: CPointer<I32>, value: I32) {
+    trust {
+        ptrWrite::<I32>(pointer, value)
+    }
+}
+
+fun writeConstPointer(pointer: CPointer<CConstPointer<U8>>, value: CConstPointer<U8>) {
+    trust {
+        ptrWrite::<CConstPointer<U8>>(pointer, value)
+    }
+}
+
+fun tableKeyAt(
+    keys: CPointer<U8>,
+    keySize: USize,
+    keyAlignment: USize,
+    index: USize,
+) -> CPointer<U8> {
+    let strideResult = checkedAlignUp(keySize, keyAlignment)
+    var stride: USize = 0
+    if strideResult.ok {
+        stride = strideResult.value
+    }
+    return bytePointer(keys, index * stride)
+}
+
+fun tableValueAt(
+    values: CPointer<U8>,
+    valueSize: USize,
+    valueAlignment: USize,
+    index: USize,
+) -> CPointer<U8> {
+    let strideResult = checkedAlignUp(valueSize, valueAlignment)
+    var stride: USize = 0
+    if strideResult.ok {
+        stride = strideResult.value
+    }
+    return bytePointer(values, index * stride)
+}
+
+fun calculateTableLayout(
+    capacity: USize,
+    keySize: USize,
+    keyAlignment: USize,
+    valueSize: USize,
+    valueAlignment: USize,
+) -> TableLayout {
+    var layout = TableLayout {
+        ok: false,
+        hashesOffset: 0,
+        keysOffset: 0,
+        valuesOffset: 0,
+        keyStride: 0,
+        valueStride: 0,
+        totalSize: 0,
+        alignment: 0,
+    }
+    let hashesOffsetResult = checkedAlignUp(capacity, 8)
+    if !hashesOffsetResult.ok {
+        return layout
+    }
+    let hashesSizeResult = checkedMultiply(capacity, 8)
+    if !hashesSizeResult.ok {
+        return layout
+    }
+    let cursorAfterHashes = checkedAdd(hashesOffsetResult.value, hashesSizeResult.value)
+    if !cursorAfterHashes.ok {
+        return layout
+    }
+    let keysOffsetResult = checkedAlignUp(cursorAfterHashes.value, keyAlignment)
+    if !keysOffsetResult.ok {
+        return layout
+    }
+    let keyStrideResult = checkedAlignUp(keySize, keyAlignment)
+    if !keyStrideResult.ok {
+        return layout
+    }
+    let keysSizeResult = checkedMultiply(capacity, keyStrideResult.value)
+    if !keysSizeResult.ok {
+        return layout
+    }
+    let cursorAfterKeys = checkedAdd(keysOffsetResult.value, keysSizeResult.value)
+    if !cursorAfterKeys.ok {
+        return layout
+    }
+    let valuesOffsetResult = checkedAlignUp(cursorAfterKeys.value, valueAlignment)
+    if !valuesOffsetResult.ok {
+        return layout
+    }
+    let valueStrideResult = checkedAlignUp(valueSize, valueAlignment)
+    if !valueStrideResult.ok {
+        return layout
+    }
+    let valuesSizeResult = checkedMultiply(capacity, valueStrideResult.value)
+    if !valuesSizeResult.ok {
+        return layout
+    }
+    let totalSizeResult = checkedAdd(valuesOffsetResult.value, valuesSizeResult.value)
+    if !totalSizeResult.ok {
+        return layout
+    }
+    var alignment: USize = 8
+    alignment = maxOf(alignment, keyAlignment)
+    alignment = maxOf(alignment, valueAlignment)
+    return TableLayout {
+        ok: true,
+        hashesOffset: hashesOffsetResult.value,
+        keysOffset: keysOffsetResult.value,
+        valuesOffset: valuesOffsetResult.value,
+        keyStride: keyStrideResult.value,
+        valueStride: valueStrideResult.value,
+        totalSize: totalSizeResult.value,
+        alignment: alignment,
+    }
+}
+
+fun tableLoadLimit(capacity: USize) -> USize {
+    return capacity - capacity / 4
+}
+
+fun capacityForEntries(entries: USize) -> CapacityResult {
+    if entries == 0 {
+        return CapacityResult { ok: true, capacity: 0 }
+    }
+    var capacity: USize = minimumTableCapacity
+    while tableLoadLimit(capacity) < entries {
+        let maximum = maxUsize()
+        if capacity > maximum / 2 {
+            return CapacityResult { ok: false, capacity: 0 }
+        }
+        capacity = capacity * 2
+    }
+    return CapacityResult { ok: true, capacity: capacity }
+}
+
+fun mixHash(value: U64) -> U64 {
+    var mixed = value
+    mixed = mixed ^ (mixed >> 30)
+    mixed = mixed *% 0xbf58476d1ce4e5b9
+    mixed = mixed ^ (mixed >> 27)
+    mixed = mixed *% 0x94d049bb133111eb
+    return mixed ^ (mixed >> 31)
+}
+
+fun mapIsValid(map: HashMap) -> Bool {
+    if !allocatorIsValid(map.allocator) {
+        return false
+    }
+    if !isPowerOfTwo(map.keyAlignment) {
+        return false
+    }
+    if !isPowerOfTwo(map.valueAlignment) {
+        return false
+    }
+    let hashAddress = ptrAddr(map.hash as CPointer<U8>)
+    if hashAddress == 0 {
+        return false
+    }
+    let equalAddress = ptrAddr(map.equal as CPointer<U8>)
+    if equalAddress == 0 {
+        return false
+    }
+    if map.length > map.capacity {
+        return false
+    }
+    if map.tombstones > map.capacity - map.length {
+        return false
+    }
+    if map.capacity == 0 {
+        return isNull(map.allocation) && isNull(map.states) && isNull(map.hashes) &&
+            isNull(map.keys) && isNull(map.values) && map.allocationSize == 0 &&
+            map.allocationAlignment == 0
+    }
+    if map.capacity < minimumTableCapacity {
+        return false
+    }
+    if !isPowerOfTwo(map.capacity) {
+        return false
+    }
+    let layoutResult = calculateTableLayout(
+        map.capacity,
+        map.keySize,
+        map.keyAlignment,
+        map.valueSize,
+        map.valueAlignment,
+    )
+    if !layoutResult.ok {
+        return false
+    }
+    if map.allocationSize != layoutResult.totalSize {
+        return false
+    }
+    if map.allocationAlignment != layoutResult.alignment {
+        return false
+    }
+    if !pointerIsAligned(map.allocation, layoutResult.alignment) {
+        return false
+    }
+    let allocationAddress = ptrAddr(map.allocation)
+    if ptrAddr(map.states) != allocationAddress {
+        return false
+    }
+    if ptrAddr(map.hashes) != allocationAddress + layoutResult.hashesOffset {
+        return false
+    }
+    if ptrAddr(map.keys) != allocationAddress + layoutResult.keysOffset {
+        return false
+    }
+    if ptrAddr(map.values) != allocationAddress + layoutResult.valuesOffset {
+        return false
+    }
+    return true
+}
+
+fun setIsValid(set: HashSet) -> Bool {
+    if !allocatorIsValid(set.allocator) {
+        return false
+    }
+    if !isPowerOfTwo(set.keyAlignment) {
+        return false
+    }
+    let hashAddress = ptrAddr(set.hash as CPointer<U8>)
+    if hashAddress == 0 {
+        return false
+    }
+    let equalAddress = ptrAddr(set.equal as CPointer<U8>)
+    if equalAddress == 0 {
+        return false
+    }
+    if set.length > set.capacity {
+        return false
+    }
+    if set.tombstones > set.capacity - set.length {
+        return false
+    }
+    if set.capacity == 0 {
+        return isNull(set.allocation) && isNull(set.states) && isNull(set.hashes) &&
+            isNull(set.keys) && set.allocationSize == 0 && set.allocationAlignment == 0
+    }
+    if set.capacity < minimumTableCapacity {
+        return false
+    }
+    if !isPowerOfTwo(set.capacity) {
+        return false
+    }
+    let layoutResult = calculateTableLayout(
+        set.capacity,
+        set.keySize,
+        set.keyAlignment,
+        0,
+        1,
+    )
+    if !layoutResult.ok {
+        return false
+    }
+    if set.allocationSize != layoutResult.totalSize {
+        return false
+    }
+    if set.allocationAlignment != layoutResult.alignment {
+        return false
+    }
+    if !pointerIsAligned(set.allocation, layoutResult.alignment) {
+        return false
+    }
+    let allocationAddress = ptrAddr(set.allocation)
+    if ptrAddr(set.states) != allocationAddress {
+        return false
+    }
+    if ptrAddr(set.hashes) != allocationAddress + layoutResult.hashesOffset {
+        return false
+    }
+    if ptrAddr(set.keys) != allocationAddress + layoutResult.keysOffset {
+        return false
+    }
+    return true
+}
+
+fun probeTable(
+    capacity: USize,
+    states: CPointer<U8>,
+    hashes: CPointer<U64>,
+    keys: CPointer<U8>,
+    keySize: USize,
+    keyAlignment: USize,
+    hashContext: CPointer<U8>,
+    equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+    key: CConstPointer<U8>,
+    hash: U64,
+) -> ProbeResult {
+    let mask = capacity - 1
+    let mixed = mixHash(hash)
+    var index = (mixed as USize) & mask
+    var firstTombstone = capacity
+    var visited: USize = 0
+    while visited < capacity {
+        let state = readState(states, index)
+        if state == stateEmpty {
+            var chosen = index
+            if firstTombstone != capacity {
+                chosen = firstTombstone
+            }
+            return ProbeResult { index: chosen, found: false }
+        }
+        if state == stateTombstone {
+            if firstTombstone == capacity {
+                firstTombstone = index
+            }
+        } else {
+            if readHashAt(hashes, index) == hash {
+                let storedKey = ptrAsConst(tableKeyAt(keys, keySize, keyAlignment, index))
+                if callEqual(equal, hashContext, storedKey, key, keySize) != 0 {
+                    return ProbeResult { index: index, found: true }
+                }
+            }
+        }
+        index = (index + 1) & mask
+        visited = visited + 1
+    }
+    return ProbeResult { index: firstTombstone, found: false }
+}
+
+fun rawMapInsert(
+    mut map: HashMap,
+    key: CConstPointer<U8>,
+    value: CConstPointer<U8>,
+    hash: U64,
+) {
+    let position = probeTable(
+        map.capacity,
+        map.states,
+        map.hashes,
+        map.keys,
+        map.keySize,
+        map.keyAlignment,
+        map.hashContext,
+        map.equal,
+        key,
+        hash,
+    )
+    let reusedTombstone = readState(map.states, position.index) == stateTombstone
+    writeState(map.states, position.index, stateOccupied)
+    writeHashAt(map.hashes, position.index, hash)
+    copyBytes(
+        tableKeyAt(map.keys, map.keySize, map.keyAlignment, position.index),
+        key,
+        map.keySize,
+    )
+    copyBytes(
+        tableValueAt(map.values, map.valueSize, map.valueAlignment, position.index),
+        value,
+        map.valueSize,
+    )
+    map.length = map.length + 1
+    if reusedTombstone {
+        map.tombstones = map.tombstones - 1
+    }
+}
+
+fun rawSetInsert(mut set: HashSet, key: CConstPointer<U8>, hash: U64) {
+    let position = probeTable(
+        set.capacity,
+        set.states,
+        set.hashes,
+        set.keys,
+        set.keySize,
+        set.keyAlignment,
+        set.hashContext,
+        set.equal,
+        key,
+        hash,
+    )
+    let reusedTombstone = readState(set.states, position.index) == stateTombstone
+    writeState(set.states, position.index, stateOccupied)
+    writeHashAt(set.hashes, position.index, hash)
+    copyBytes(
+        tableKeyAt(set.keys, set.keySize, set.keyAlignment, position.index),
+        key,
+        set.keySize,
+    )
+    set.length = set.length + 1
+    if reusedTombstone {
+        set.tombstones = set.tombstones - 1
+    }
+}
+
+fun allocateMapStorage(model: HashMap, capacity: USize) -> MapStorageResult {
+    let layoutResult = calculateTableLayout(
+        capacity,
+        model.keySize,
+        model.keyAlignment,
+        model.valueSize,
+        model.valueAlignment,
+    )
+    if !layoutResult.ok {
+        return MapStorageResult { status: statusOverflow, map: emptyHashMap() }
+    }
+    let allocation = callAllocate(
+        model.allocator.allocate,
+        model.allocator.context,
+        layoutResult.totalSize,
+        layoutResult.alignment,
+    )
+    if isNull(allocation) {
+        return MapStorageResult { status: statusOutOfMemory, map: emptyHashMap() }
+    }
+    if !pointerIsAligned(allocation, layoutResult.alignment) {
+        callDeallocate(
+            model.allocator.deallocate,
+            model.allocator.context,
+            allocation,
+            layoutResult.totalSize,
+            layoutResult.alignment,
+        )
+        return MapStorageResult { status: statusInvalid, map: emptyHashMap() }
+    }
+    var out = model
+    out.allocation = allocation
+    out.states = allocation
+    let allocationAddress = ptrAddr(allocation)
+    out.hashes = ptrFromAddr::<U64>(allocationAddress + layoutResult.hashesOffset)
+    out.keys = ptrFromAddr::<U8>(allocationAddress + layoutResult.keysOffset)
+    out.values = ptrFromAddr::<U8>(allocationAddress + layoutResult.valuesOffset)
+    out.length = 0
+    out.tombstones = 0
+    out.capacity = capacity
+    out.allocationSize = layoutResult.totalSize
+    out.allocationAlignment = layoutResult.alignment
+    setBytes(out.states, stateEmpty, capacity)
+    return MapStorageResult { status: statusOk, map: out }
+}
+
+fun allocateSetStorage(model: HashSet, capacity: USize) -> SetStorageResult {
+    let layoutResult = calculateTableLayout(
+        capacity,
+        model.keySize,
+        model.keyAlignment,
+        0,
+        1,
+    )
+    if !layoutResult.ok {
+        return SetStorageResult { status: statusOverflow, set: emptyHashSet() }
+    }
+    let allocation = callAllocate(
+        model.allocator.allocate,
+        model.allocator.context,
+        layoutResult.totalSize,
+        layoutResult.alignment,
+    )
+    if isNull(allocation) {
+        return SetStorageResult { status: statusOutOfMemory, set: emptyHashSet() }
+    }
+    if !pointerIsAligned(allocation, layoutResult.alignment) {
+        callDeallocate(
+            model.allocator.deallocate,
+            model.allocator.context,
+            allocation,
+            layoutResult.totalSize,
+            layoutResult.alignment,
+        )
+        return SetStorageResult { status: statusInvalid, set: emptyHashSet() }
+    }
+    var out = model
+    out.allocation = allocation
+    out.states = allocation
+    let allocationAddress = ptrAddr(allocation)
+    out.hashes = ptrFromAddr::<U64>(allocationAddress + layoutResult.hashesOffset)
+    out.keys = ptrFromAddr::<U8>(allocationAddress + layoutResult.keysOffset)
+    out.length = 0
+    out.tombstones = 0
+    out.capacity = capacity
+    out.allocationSize = layoutResult.totalSize
+    out.allocationAlignment = layoutResult.alignment
+    setBytes(out.states, stateEmpty, capacity)
+    return SetStorageResult { status: statusOk, set: out }
+}
+
+fun rehashMap(mut map: HashMap, capacity: USize) -> I32 {
+    let allocated = allocateMapStorage(map, capacity)
+    if allocated.status != statusOk {
+        return allocated.status
+    }
+    var replacement = allocated.map
+    var index: USize = 0
+    while index < map.capacity {
+        if readState(map.states, index) == stateOccupied {
+            let oldKey = tableKeyAt(map.keys, map.keySize, map.keyAlignment, index)
+            let oldValue = tableValueAt(map.values, map.valueSize, map.valueAlignment, index)
+            let oldHash = readHashAt(map.hashes, index)
+            rawMapInsert(replacement, ptrAsConst(oldKey), ptrAsConst(oldValue), oldHash)
+        }
+        index = index + 1
+    }
+    if !isNull(map.allocation) {
+        callDeallocate(
+            map.allocator.deallocate,
+            map.allocator.context,
+            map.allocation,
+            map.allocationSize,
+            map.allocationAlignment,
+        )
+    }
+    map = replacement
+    return statusOk
+}
+
+fun rehashSet(mut set: HashSet, capacity: USize) -> I32 {
+    let allocated = allocateSetStorage(set, capacity)
+    if allocated.status != statusOk {
+        return allocated.status
+    }
+    var replacement = allocated.set
+    var index: USize = 0
+    while index < set.capacity {
+        if readState(set.states, index) == stateOccupied {
+            let oldKey = tableKeyAt(set.keys, set.keySize, set.keyAlignment, index)
+            let oldHash = readHashAt(set.hashes, index)
+            rawSetInsert(replacement, ptrAsConst(oldKey), oldHash)
+        }
+        index = index + 1
+    }
+    if !isNull(set.allocation) {
+        callDeallocate(
+            set.allocator.deallocate,
+            set.allocator.context,
+            set.allocation,
+            set.allocationSize,
+            set.allocationAlignment,
+        )
+    }
+    set = replacement
+    return statusOk
+}
+
+fun ensureMapInsertCapacity(mut map: HashMap) -> I32 {
+    let desiredResult = checkedAdd(map.length, 1)
+    if !desiredResult.ok {
+        return statusOverflow
+    }
+    let desired = desiredResult.value
+    if map.capacity == 0 || desired > tableLoadLimit(map.capacity) {
+        let capacityResult = capacityForEntries(desired)
+        if !capacityResult.ok {
+            return statusOverflow
+        }
+        return rehashMap(map, capacityResult.capacity)
+    }
+    let occupiedOrDeadResult = checkedAdd(map.length, map.tombstones)
+    var occupiedOrDead: USize = 0
+    if occupiedOrDeadResult.ok {
+        occupiedOrDead = occupiedOrDeadResult.value
+    }
+    if occupiedOrDead >= tableLoadLimit(map.capacity) {
+        return rehashMap(map, map.capacity)
+    }
+    return statusOk
+}
+
+fun ensureSetInsertCapacity(mut set: HashSet) -> I32 {
+    let desiredResult = checkedAdd(set.length, 1)
+    if !desiredResult.ok {
+        return statusOverflow
+    }
+    let desired = desiredResult.value
+    if set.capacity == 0 || desired > tableLoadLimit(set.capacity) {
+        let capacityResult = capacityForEntries(desired)
+        if !capacityResult.ok {
+            return statusOverflow
+        }
+        return rehashSet(set, capacityResult.capacity)
+    }
+    let occupiedOrDeadResult = checkedAdd(set.length, set.tombstones)
+    var occupiedOrDead: USize = 0
+    if occupiedOrDeadResult.ok {
+        occupiedOrDead = occupiedOrDeadResult.value
+    }
+    if occupiedOrDead >= tableLoadLimit(set.capacity) {
+        return rehashSet(set, set.capacity)
+    }
+    return statusOk
+}
+
+fun initHashMapValue(
+    keySize: USize,
+    keyAlignment: USize,
+    valueSize: USize,
+    valueAlignment: USize,
+    hash: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+    equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+    hashContext: CPointer<U8>,
+    allocator: CollectionAllocator,
+) -> MapInitResult {
+    if !allocatorIsValid(allocator) {
+        return MapInitResult { status: statusInvalid, map: emptyHashMap() }
+    }
+    if !isPowerOfTwo(keyAlignment) || !isPowerOfTwo(valueAlignment) {
+        return MapInitResult { status: statusInvalid, map: emptyHashMap() }
+    }
+    let hashAddress = ptrAddr(hash as CPointer<U8>)
+    if hashAddress == 0 {
+        return MapInitResult { status: statusInvalid, map: emptyHashMap() }
+    }
+    let equalAddress = ptrAddr(equal as CPointer<U8>)
+    if equalAddress == 0 {
+        return MapInitResult { status: statusInvalid, map: emptyHashMap() }
+    }
+    var map = emptyHashMap()
+    map.keySize = keySize
+    map.keyAlignment = keyAlignment
+    map.valueSize = valueSize
+    map.valueAlignment = valueAlignment
+    map.hashContext = hashContext
+    map.hash = hash
+    map.equal = equal
+    map.allocator = allocator
+    return MapInitResult { status: statusOk, map: map }
+}
+
+fun initHashSetValue(
+    keySize: USize,
+    keyAlignment: USize,
+    hash: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+    equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+    hashContext: CPointer<U8>,
+    allocator: CollectionAllocator,
+) -> SetInitResult {
+    if !allocatorIsValid(allocator) {
+        return SetInitResult { status: statusInvalid, set: emptyHashSet() }
+    }
+    if !isPowerOfTwo(keyAlignment) {
+        return SetInitResult { status: statusInvalid, set: emptyHashSet() }
+    }
+    let hashAddress = ptrAddr(hash as CPointer<U8>)
+    if hashAddress == 0 {
+        return SetInitResult { status: statusInvalid, set: emptyHashSet() }
+    }
+    let equalAddress = ptrAddr(equal as CPointer<U8>)
+    if equalAddress == 0 {
+        return SetInitResult { status: statusInvalid, set: emptyHashSet() }
+    }
+    var set = emptyHashSet()
+    set.keySize = keySize
+    set.keyAlignment = keyAlignment
+    set.hashContext = hashContext
+    set.hash = hash
+    set.equal = equal
+    set.allocator = allocator
+    return SetInitResult { status: statusOk, set: set }
+}
+
+fun mapReserveValue(mut map: HashMap, minimumEntries: USize) -> I32 {
+    if !mapIsValid(map) {
+        return statusInvalid
+    }
+    if map.capacity != 0 && minimumEntries <= tableLoadLimit(map.capacity) {
+        if minimumEntries > map.length &&
+            map.tombstones > tableLoadLimit(map.capacity) - minimumEntries {
+            return rehashMap(map, map.capacity)
+        }
+        return statusOk
+    }
+    let capacityResult = capacityForEntries(minimumEntries)
+    if !capacityResult.ok {
+        return statusOverflow
+    }
+    if capacityResult.capacity == 0 {
+        return statusOk
+    }
+    return rehashMap(map, capacityResult.capacity)
+}
+
+fun setReserveValue(mut set: HashSet, minimumEntries: USize) -> I32 {
+    if !setIsValid(set) {
+        return statusInvalid
+    }
+    if set.capacity != 0 && minimumEntries <= tableLoadLimit(set.capacity) {
+        if minimumEntries > set.length &&
+            set.tombstones > tableLoadLimit(set.capacity) - minimumEntries {
+            return rehashSet(set, set.capacity)
+        }
+        return statusOk
+    }
+    let capacityResult = capacityForEntries(minimumEntries)
+    if !capacityResult.ok {
+        return statusOverflow
+    }
+    if capacityResult.capacity == 0 {
+        return statusOk
+    }
+    return rehashSet(set, capacityResult.capacity)
+}
+
+fun dropHashMapInternal(mut map: HashMap) {
+    if !isNull(map.allocation) && allocatorIsValid(map.allocator) {
+        callDeallocate(
+            map.allocator.deallocate,
+            map.allocator.context,
+            map.allocation,
+            map.allocationSize,
+            map.allocationAlignment,
+        )
+    }
+    map = emptyHashMap()
+}
+
+fun dropHashSetInternal(mut set: HashSet) {
+    if !isNull(set.allocation) && allocatorIsValid(set.allocator) {
+        callDeallocate(
+            set.allocator.deallocate,
+            set.allocator.context,
+            set.allocation,
+            set.allocationSize,
+            set.allocationAlignment,
+        )
+    }
+    set = emptyHashSet()
+}
+
+@Export("zeno_stage0_hash_map_init")
+@Abi(C)
+pub fun hashMapInit(
+    outMap: CPointer<HashMap>,
+    keySize: USize,
+    keyAlignment: USize,
+    valueSize: USize,
+    valueAlignment: USize,
+    hash: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+    equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+    hashContext: CPointer<U8>,
+    allocator: CConstPointer<CollectionAllocator>,
+) -> I32 {
+    if isNull(outMap) {
+        return statusInvalid
+    }
+    zeroMapMemory(outMap)
+    if isNullConst(allocator) {
+        return statusInvalid
+    }
+    let initialized = initHashMapValue(
+        keySize,
+        keyAlignment,
+        valueSize,
+        valueAlignment,
+        hash,
+        equal,
+        hashContext,
+        readAllocator(allocator),
+    )
+    if initialized.status != statusOk {
+        return initialized.status
+    }
+    writeHashMap(outMap, initialized.map)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_map_init_default")
+@Abi(C)
+pub fun hashMapInitDefault(
+    outMap: CPointer<HashMap>,
+    keySize: USize,
+    keyAlignment: USize,
+    valueSize: USize,
+    valueAlignment: USize,
+    hash: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+    equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+    hashContext: CPointer<U8>,
+) -> I32 {
+    if isNull(outMap) {
+        return statusInvalid
+    }
+    zeroMapMemory(outMap)
+    let initialized = initHashMapValue(
+        keySize,
+        keyAlignment,
+        valueSize,
+        valueAlignment,
+        hash,
+        equal,
+        hashContext,
+        defaultCollectionAllocator(),
+    )
+    if initialized.status != statusOk {
+        return initialized.status
+    }
+    writeHashMap(outMap, initialized.map)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_map_reserve")
+@Abi(C)
+pub fun hashMapReserve(mapPtr: CPointer<HashMap>, minimumEntries: USize) -> I32 {
+    if isNull(mapPtr) {
+        return statusInvalid
+    }
+    var map = readHashMap(mapPtr)
+    let status = mapReserveValue(map, minimumEntries)
+    if status == statusOk {
+        writeHashMap(mapPtr, map)
+    }
+    return status
+}
+
+@Export("zeno_stage0_hash_map_try_reserve")
+@Abi(C)
+pub fun hashMapTryReserve(mapPtr: CPointer<HashMap>, additional: USize) -> I32 {
+    if isNull(mapPtr) {
+        return statusInvalid
+    }
+    var map = readHashMap(mapPtr)
+    if !mapIsValid(map) {
+        return statusInvalid
+    }
+    let minimumResult = checkedAdd(map.length, additional)
+    if !minimumResult.ok {
+        return statusOverflow
+    }
+    let status = mapReserveValue(map, minimumResult.value)
+    if status == statusOk {
+        writeHashMap(mapPtr, map)
+    }
+    return status
+}
+
+@Export("zeno_stage0_hash_map_lookup")
+@Abi(C)
+pub fun hashMapLookup(
+    mapPtr: CConstPointer<HashMap>,
+    key: CConstPointer<U8>,
+    outValue: CPointer<CConstPointer<U8>>,
+    outFound: CPointer<I32>,
+) -> I32 {
+    if isNullConst(mapPtr) {
+        return statusInvalid
+    }
+    let map = readHashMapConst(mapPtr)
+    if !mapIsValid(map) {
+        return statusInvalid
+    }
+    if isNull(outFound) {
+        return statusInvalid
+    }
+    if map.keySize != 0 && isNullConst(key) {
+        return statusInvalid
+    }
+    writeI32(outFound, 0)
+    if !isNull(outValue) {
+        writeConstPointer(outValue, nullConstPtr::<U8>())
+    }
+    if map.capacity == 0 {
+        return statusOk
+    }
+    let hash = callHash(map.hash, map.hashContext, key, map.keySize)
+    let position = probeTable(
+        map.capacity,
+        map.states,
+        map.hashes,
+        map.keys,
+        map.keySize,
+        map.keyAlignment,
+        map.hashContext,
+        map.equal,
+        key,
+        hash,
+    )
+    if position.found {
+        writeI32(outFound, 1)
+        if !isNull(outValue) {
+            let storedValue = tableValueAt(map.values, map.valueSize, map.valueAlignment, position.index)
+            writeConstPointer(outValue, ptrAsConst(storedValue))
+        }
+    }
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_map_insert")
+@Abi(C)
+pub fun hashMapInsert(
+    mapPtr: CPointer<HashMap>,
+    key: CConstPointer<U8>,
+    value: CConstPointer<U8>,
+    outReplacedValue: CPointer<U8>,
+    outReplaced: CPointer<I32>,
+) -> I32 {
+    if isNull(mapPtr) {
+        return statusInvalid
+    }
+    var map = readHashMap(mapPtr)
+    if !mapIsValid(map) {
+        return statusInvalid
+    }
+    if isNull(outReplaced) {
+        return statusInvalid
+    }
+    if map.keySize != 0 && isNullConst(key) {
+        return statusInvalid
+    }
+    if map.valueSize != 0 && isNullConst(value) {
+        return statusInvalid
+    }
+    writeI32(outReplaced, 0)
+    let keyAliases = argumentAliasesAllocation(key, map.keySize, map.allocation, map.allocationSize)
+    let valueAliases = argumentAliasesAllocation(
+        value,
+        map.valueSize,
+        map.allocation,
+        map.allocationSize,
+    )
+    if !keyAliases && pointerStartsInAllocation(key, map.allocation, map.allocationSize) {
+        return statusInvalid
+    }
+    if !valueAliases && pointerStartsInAllocation(value, map.allocation, map.allocationSize) {
+        return statusInvalid
+    }
+    let hash = callHash(map.hash, map.hashContext, key, map.keySize)
+    if map.capacity != 0 {
+        let existing = probeTable(
+            map.capacity,
+            map.states,
+            map.hashes,
+            map.keys,
+            map.keySize,
+            map.keyAlignment,
+            map.hashContext,
+            map.equal,
+            key,
+            hash,
+        )
+        if existing.found {
+            let storedValue = tableValueAt(
+                map.values,
+                map.valueSize,
+                map.valueAlignment,
+                existing.index,
+            )
+            if !isNull(outReplacedValue) {
+                copyBytes(outReplacedValue, ptrAsConst(storedValue), map.valueSize)
+            }
+            copyBytes(storedValue, value, map.valueSize)
+            writeI32(outReplaced, 1)
+            return statusOk
+        }
+    }
+    var staging = nullPtr::<U8>()
+    var stagingSize: USize = 0
+    var stagingAlignment: USize = 1
+    var valueOffset: USize = 0
+    var insertKey = key
+    var insertValue = value
+    if keyAliases || valueAliases {
+        var keyBytes: USize = 0
+        if keyAliases {
+            keyBytes = map.keySize
+        }
+        var valueAlignmentForOffset: USize = 1
+        if valueAliases {
+            valueAlignmentForOffset = map.valueAlignment
+        }
+        let valueOffsetResult = checkedAlignUp(keyBytes, valueAlignmentForOffset)
+        if !valueOffsetResult.ok {
+            return statusOverflow
+        }
+        valueOffset = valueOffsetResult.value
+        var valueBytes: USize = 0
+        if valueAliases {
+            valueBytes = map.valueSize
+        }
+        let stagingSizeResult = checkedAdd(valueOffset, valueBytes)
+        if !stagingSizeResult.ok {
+            return statusOverflow
+        }
+        stagingSize = stagingSizeResult.value
+        var keyAlignmentForStaging: USize = 1
+        if keyAliases {
+            keyAlignmentForStaging = map.keyAlignment
+        }
+        stagingAlignment = maxOf(keyAlignmentForStaging, valueAlignmentForOffset)
+        staging = callAllocate(
+            map.allocator.allocate,
+            map.allocator.context,
+            stagingSize,
+            stagingAlignment,
+        )
+        if isNull(staging) {
+            return statusOutOfMemory
+        }
+        if !pointerIsAligned(staging, stagingAlignment) {
+            callDeallocate(
+                map.allocator.deallocate,
+                map.allocator.context,
+                staging,
+                stagingSize,
+                stagingAlignment,
+            )
+            return statusInvalid
+        }
+        if keyAliases {
+            copyBytes(staging, key, map.keySize)
+            insertKey = ptrAsConst(staging)
+        }
+        if valueAliases {
+            let stagedValue = bytePointer(staging, valueOffset)
+            copyBytes(stagedValue, value, map.valueSize)
+            insertValue = ptrAsConst(stagedValue)
+        }
+    }
+    let status = ensureMapInsertCapacity(map)
+    if status != statusOk {
+        if !isNull(staging) {
+            callDeallocate(
+                map.allocator.deallocate,
+                map.allocator.context,
+                staging,
+                stagingSize,
+                stagingAlignment,
+            )
+        }
+        return status
+    }
+    writeHashMap(mapPtr, map)
+    rawMapInsert(map, insertKey, insertValue, hash)
+    if !isNull(staging) {
+        callDeallocate(
+            map.allocator.deallocate,
+            map.allocator.context,
+            staging,
+            stagingSize,
+            stagingAlignment,
+        )
+    }
+    writeHashMap(mapPtr, map)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_map_remove")
+@Abi(C)
+pub fun hashMapRemove(
+    mapPtr: CPointer<HashMap>,
+    key: CConstPointer<U8>,
+    outKey: CPointer<U8>,
+    outValue: CPointer<U8>,
+    outRemoved: CPointer<I32>,
+) -> I32 {
+    if isNull(mapPtr) {
+        return statusInvalid
+    }
+    var map = readHashMap(mapPtr)
+    if !mapIsValid(map) {
+        return statusInvalid
+    }
+    if isNull(outRemoved) {
+        return statusInvalid
+    }
+    if map.keySize != 0 && isNullConst(key) {
+        return statusInvalid
+    }
+    writeI32(outRemoved, 0)
+    if map.capacity == 0 {
+        return statusOk
+    }
+    let hash = callHash(map.hash, map.hashContext, key, map.keySize)
+    let position = probeTable(
+        map.capacity,
+        map.states,
+        map.hashes,
+        map.keys,
+        map.keySize,
+        map.keyAlignment,
+        map.hashContext,
+        map.equal,
+        key,
+        hash,
+    )
+    if !position.found {
+        return statusOk
+    }
+    if !isNull(outKey) {
+        let storedKey = tableKeyAt(map.keys, map.keySize, map.keyAlignment, position.index)
+        copyBytes(outKey, ptrAsConst(storedKey), map.keySize)
+    }
+    if !isNull(outValue) {
+        let storedValue = tableValueAt(map.values, map.valueSize, map.valueAlignment, position.index)
+        copyBytes(outValue, ptrAsConst(storedValue), map.valueSize)
+    }
+    writeState(map.states, position.index, stateTombstone)
+    map.length = map.length - 1
+    map.tombstones = map.tombstones + 1
+    writeI32(outRemoved, 1)
+    writeHashMap(mapPtr, map)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_map_clone_bytes")
+@Abi(C)
+pub fun hashMapCloneBytes(
+    sourcePtr: CConstPointer<HashMap>,
+    outClone: CPointer<HashMap>,
+    allocator: CConstPointer<CollectionAllocator>,
+) -> I32 {
+    if isNullConst(sourcePtr) || isNull(outClone) {
+        return statusInvalid
+    }
+    if constPtrAddr(sourcePtr) == ptrAddr(outClone) {
+        return statusInvalid
+    }
+    if isNullConst(allocator) {
+        return statusInvalid
+    }
+    let source = readHashMapConst(sourcePtr)
+    if !mapIsValid(source) {
+        return statusInvalid
+    }
+    let alloc = readAllocator(allocator)
+    if !allocatorIsValid(alloc) {
+        return statusInvalid
+    }
+    let initialized = initHashMapValue(
+        source.keySize,
+        source.keyAlignment,
+        source.valueSize,
+        source.valueAlignment,
+        source.hash,
+        source.equal,
+        source.hashContext,
+        alloc,
+    )
+    var clone = initialized.map
+    var status = initialized.status
+    if status == statusOk {
+        status = mapReserveValue(clone, source.length)
+    }
+    if status != statusOk {
+        dropHashMapInternal(clone)
+        zeroMapMemory(outClone)
+        return status
+    }
+    var index: USize = 0
+    while index < source.capacity {
+        if readState(source.states, index) == stateOccupied {
+            let sourceKey = tableKeyAt(source.keys, source.keySize, source.keyAlignment, index)
+            let sourceValue = tableValueAt(
+                source.values,
+                source.valueSize,
+                source.valueAlignment,
+                index,
+            )
+            rawMapInsert(
+                clone,
+                ptrAsConst(sourceKey),
+                ptrAsConst(sourceValue),
+                readHashAt(source.hashes, index),
+            )
+        }
+        index = index + 1
+    }
+    writeHashMap(outClone, clone)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_map_drop")
+@Abi(C)
+pub fun hashMapDrop(mapPtr: CPointer<HashMap>) {
+    if isNull(mapPtr) {
+        return
+    }
+    let map = readHashMap(mapPtr)
+    if !isNull(map.allocation) && allocatorIsValid(map.allocator) {
+        callDeallocate(
+            map.allocator.deallocate,
+            map.allocator.context,
+            map.allocation,
+            map.allocationSize,
+            map.allocationAlignment,
+        )
+    }
+    zeroMapMemory(mapPtr)
+}
+
+@Export("zeno_stage0_hash_set_init")
+@Abi(C)
+pub fun hashSetInit(
+    outSet: CPointer<HashSet>,
+    keySize: USize,
+    keyAlignment: USize,
+    hash: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+    equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+    hashContext: CPointer<U8>,
+    allocator: CConstPointer<CollectionAllocator>,
+) -> I32 {
+    if isNull(outSet) {
+        return statusInvalid
+    }
+    zeroSetMemory(outSet)
+    if isNullConst(allocator) {
+        return statusInvalid
+    }
+    let initialized = initHashSetValue(
+        keySize,
+        keyAlignment,
+        hash,
+        equal,
+        hashContext,
+        readAllocator(allocator),
+    )
+    if initialized.status != statusOk {
+        return initialized.status
+    }
+    writeHashSet(outSet, initialized.set)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_set_init_default")
+@Abi(C)
+pub fun hashSetInitDefault(
+    outSet: CPointer<HashSet>,
+    keySize: USize,
+    keyAlignment: USize,
+    hash: CFunction<fun(CPointer<U8>, CConstPointer<U8>, USize) -> U64>,
+    equal: CFunction<fun(CPointer<U8>, CConstPointer<U8>, CConstPointer<U8>, USize) -> I32>,
+    hashContext: CPointer<U8>,
+) -> I32 {
+    if isNull(outSet) {
+        return statusInvalid
+    }
+    zeroSetMemory(outSet)
+    let initialized = initHashSetValue(
+        keySize,
+        keyAlignment,
+        hash,
+        equal,
+        hashContext,
+        defaultCollectionAllocator(),
+    )
+    if initialized.status != statusOk {
+        return initialized.status
+    }
+    writeHashSet(outSet, initialized.set)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_set_reserve")
+@Abi(C)
+pub fun hashSetReserve(setPtr: CPointer<HashSet>, minimumEntries: USize) -> I32 {
+    if isNull(setPtr) {
+        return statusInvalid
+    }
+    var set = readHashSet(setPtr)
+    let status = setReserveValue(set, minimumEntries)
+    if status == statusOk {
+        writeHashSet(setPtr, set)
+    }
+    return status
+}
+
+@Export("zeno_stage0_hash_set_try_reserve")
+@Abi(C)
+pub fun hashSetTryReserve(setPtr: CPointer<HashSet>, additional: USize) -> I32 {
+    if isNull(setPtr) {
+        return statusInvalid
+    }
+    var set = readHashSet(setPtr)
+    if !setIsValid(set) {
+        return statusInvalid
+    }
+    let minimumResult = checkedAdd(set.length, additional)
+    if !minimumResult.ok {
+        return statusOverflow
+    }
+    let status = setReserveValue(set, minimumResult.value)
+    if status == statusOk {
+        writeHashSet(setPtr, set)
+    }
+    return status
+}
+
+@Export("zeno_stage0_hash_set_lookup")
+@Abi(C)
+pub fun hashSetLookup(
+    setPtr: CConstPointer<HashSet>,
+    key: CConstPointer<U8>,
+    outStoredKey: CPointer<CConstPointer<U8>>,
+    outFound: CPointer<I32>,
+) -> I32 {
+    if isNullConst(setPtr) {
+        return statusInvalid
+    }
+    let set = readHashSetConst(setPtr)
+    if !setIsValid(set) {
+        return statusInvalid
+    }
+    if isNull(outFound) {
+        return statusInvalid
+    }
+    if set.keySize != 0 && isNullConst(key) {
+        return statusInvalid
+    }
+    writeI32(outFound, 0)
+    if !isNull(outStoredKey) {
+        writeConstPointer(outStoredKey, nullConstPtr::<U8>())
+    }
+    if set.capacity == 0 {
+        return statusOk
+    }
+    let hash = callHash(set.hash, set.hashContext, key, set.keySize)
+    let position = probeTable(
+        set.capacity,
+        set.states,
+        set.hashes,
+        set.keys,
+        set.keySize,
+        set.keyAlignment,
+        set.hashContext,
+        set.equal,
+        key,
+        hash,
+    )
+    if position.found {
+        writeI32(outFound, 1)
+        if !isNull(outStoredKey) {
+            let storedKey = tableKeyAt(set.keys, set.keySize, set.keyAlignment, position.index)
+            writeConstPointer(outStoredKey, ptrAsConst(storedKey))
+        }
+    }
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_set_insert")
+@Abi(C)
+pub fun hashSetInsert(
+    setPtr: CPointer<HashSet>,
+    key: CConstPointer<U8>,
+    outInserted: CPointer<I32>,
+) -> I32 {
+    if isNull(setPtr) {
+        return statusInvalid
+    }
+    var set = readHashSet(setPtr)
+    if !setIsValid(set) {
+        return statusInvalid
+    }
+    if isNull(outInserted) {
+        return statusInvalid
+    }
+    if set.keySize != 0 && isNullConst(key) {
+        return statusInvalid
+    }
+    writeI32(outInserted, 0)
+    let keyAliases = argumentAliasesAllocation(key, set.keySize, set.allocation, set.allocationSize)
+    if !keyAliases && pointerStartsInAllocation(key, set.allocation, set.allocationSize) {
+        return statusInvalid
+    }
+    let hash = callHash(set.hash, set.hashContext, key, set.keySize)
+    if set.capacity != 0 {
+        let existing = probeTable(
+            set.capacity,
+            set.states,
+            set.hashes,
+            set.keys,
+            set.keySize,
+            set.keyAlignment,
+            set.hashContext,
+            set.equal,
+            key,
+            hash,
+        )
+        if existing.found {
+            return statusOk
+        }
+    }
+    var staging = nullPtr::<U8>()
+    var insertKey = key
+    if keyAliases {
+        staging = callAllocate(
+            set.allocator.allocate,
+            set.allocator.context,
+            set.keySize,
+            set.keyAlignment,
+        )
+        if isNull(staging) {
+            return statusOutOfMemory
+        }
+        if !pointerIsAligned(staging, set.keyAlignment) {
+            callDeallocate(
+                set.allocator.deallocate,
+                set.allocator.context,
+                staging,
+                set.keySize,
+                set.keyAlignment,
+            )
+            return statusInvalid
+        }
+        copyBytes(staging, key, set.keySize)
+        insertKey = ptrAsConst(staging)
+    }
+    let status = ensureSetInsertCapacity(set)
+    if status != statusOk {
+        if !isNull(staging) {
+            callDeallocate(
+                set.allocator.deallocate,
+                set.allocator.context,
+                staging,
+                set.keySize,
+                set.keyAlignment,
+            )
+        }
+        return status
+    }
+    writeHashSet(setPtr, set)
+    rawSetInsert(set, insertKey, hash)
+    if !isNull(staging) {
+        callDeallocate(
+            set.allocator.deallocate,
+            set.allocator.context,
+            staging,
+            set.keySize,
+            set.keyAlignment,
+        )
+    }
+    writeI32(outInserted, 1)
+    writeHashSet(setPtr, set)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_set_remove")
+@Abi(C)
+pub fun hashSetRemove(
+    setPtr: CPointer<HashSet>,
+    key: CConstPointer<U8>,
+    outKey: CPointer<U8>,
+    outRemoved: CPointer<I32>,
+) -> I32 {
+    if isNull(setPtr) {
+        return statusInvalid
+    }
+    var set = readHashSet(setPtr)
+    if !setIsValid(set) {
+        return statusInvalid
+    }
+    if isNull(outRemoved) {
+        return statusInvalid
+    }
+    if set.keySize != 0 && isNullConst(key) {
+        return statusInvalid
+    }
+    writeI32(outRemoved, 0)
+    if set.capacity == 0 {
+        return statusOk
+    }
+    let hash = callHash(set.hash, set.hashContext, key, set.keySize)
+    let position = probeTable(
+        set.capacity,
+        set.states,
+        set.hashes,
+        set.keys,
+        set.keySize,
+        set.keyAlignment,
+        set.hashContext,
+        set.equal,
+        key,
+        hash,
+    )
+    if !position.found {
+        return statusOk
+    }
+    if !isNull(outKey) {
+        let storedKey = tableKeyAt(set.keys, set.keySize, set.keyAlignment, position.index)
+        copyBytes(outKey, ptrAsConst(storedKey), set.keySize)
+    }
+    writeState(set.states, position.index, stateTombstone)
+    set.length = set.length - 1
+    set.tombstones = set.tombstones + 1
+    writeI32(outRemoved, 1)
+    writeHashSet(setPtr, set)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_set_clone_bytes")
+@Abi(C)
+pub fun hashSetCloneBytes(
+    sourcePtr: CConstPointer<HashSet>,
+    outClone: CPointer<HashSet>,
+    allocator: CConstPointer<CollectionAllocator>,
+) -> I32 {
+    if isNullConst(sourcePtr) || isNull(outClone) {
+        return statusInvalid
+    }
+    if constPtrAddr(sourcePtr) == ptrAddr(outClone) {
+        return statusInvalid
+    }
+    if isNullConst(allocator) {
+        return statusInvalid
+    }
+    let source = readHashSetConst(sourcePtr)
+    if !setIsValid(source) {
+        return statusInvalid
+    }
+    let alloc = readAllocator(allocator)
+    if !allocatorIsValid(alloc) {
+        return statusInvalid
+    }
+    let initialized = initHashSetValue(
+        source.keySize,
+        source.keyAlignment,
+        source.hash,
+        source.equal,
+        source.hashContext,
+        alloc,
+    )
+    var clone = initialized.set
+    var status = initialized.status
+    if status == statusOk {
+        status = setReserveValue(clone, source.length)
+    }
+    if status != statusOk {
+        dropHashSetInternal(clone)
+        zeroSetMemory(outClone)
+        return status
+    }
+    var index: USize = 0
+    while index < source.capacity {
+        if readState(source.states, index) == stateOccupied {
+            let sourceKey = tableKeyAt(source.keys, source.keySize, source.keyAlignment, index)
+            rawSetInsert(clone, ptrAsConst(sourceKey), readHashAt(source.hashes, index))
+        }
+        index = index + 1
+    }
+    writeHashSet(outClone, clone)
+    return statusOk
+}
+
+@Export("zeno_stage0_hash_set_drop")
+@Abi(C)
+pub fun hashSetDrop(setPtr: CPointer<HashSet>) {
+    if isNull(setPtr) {
+        return
+    }
+    let set = readHashSet(setPtr)
+    if !isNull(set.allocation) && allocatorIsValid(set.allocator) {
+        callDeallocate(
+            set.allocator.deallocate,
+            set.allocator.context,
+            set.allocation,
+            set.allocationSize,
+            set.allocationAlignment,
+        )
+    }
+    zeroSetMemory(setPtr)
+}
