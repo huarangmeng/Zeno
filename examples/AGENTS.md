@@ -21,8 +21,7 @@
 
 - 运行全部示例回归：
   ```sh
-  ZENO_RUNTIME_LIB=out/bootstrap/libzeno-runtime2.a \
-    python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno2 --category examples
+  python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category examples
   ```
 - 修改 `hello.zn` 中的 `io.println("...")` 字面量时注意：`run_spec_tests.py::hello_expected_stdout` 会正则提取该字符串作为 Dev/Release 二进制运行的期望 stdout。
 - 保持示例文件名严格为小驼峰（`.zn`），单文件可在无 `Zeno.toml` 情况下直接执行 `zeno test examples/<name>.zn`。

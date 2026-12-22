@@ -38,13 +38,11 @@
 
 ```sh
 # 运行全量规格 + 示例（84/84）
-ZENO_RUNTIME_LIB=out/bootstrap/libzeno-runtime2.a \
-  python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno2
+python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 
 # 按分类与关键词过滤运行
-ZENO_RUNTIME_LIB=out/bootstrap/libzeno-runtime2.a \
-  python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno2 --category compile-fail --filter view
+python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category compile-fail --filter view
 
 # 运行运行时 106 符号校验 + 4/4 C++ ABI 烟雾测试
-tests/runtime/run_smoke.sh out/bootstrap/libzeno-runtime2.a
+tests/runtime/run_smoke.sh out/bootstrap/libzeno-runtime.a
 ```

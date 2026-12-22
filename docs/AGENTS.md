@@ -1,6 +1,6 @@
 # `docs/` AI 指南（语言规范、冻结设计与工程契约索引）
 
-`docs/` 存放 Zeno v0.3 的 20 篇权威规范与工程文档。**遇到语义分歧或设计边界问题时，先按任务类型定位对应文档，避免凭猜测改代码。**
+`docs/` 存放 Zeno v0.3 的 18 篇权威规范与工程文档。**遇到语义分歧或设计边界问题时，先按任务类型定位对应文档，避免凭猜测改代码。**
 
 ## 按任务类型快速查表
 
@@ -20,16 +20,7 @@
 | HIR/MIR 边界与验证、类型布局 `@Layout`、`CachePadded` | [IR.md](IR.md) · [LAYOUT.md](LAYOUT.md) |
 | `trust extern "C"`、`@Export`、`@Abi(C|BridgeC)` 与 C 边界 | [FFI.md](FFI.md) |
 | CLI 子命令、退出码、JSON Lines 流与 `run_spec_tests.py` 契约 | [CLI_CONTRACT.md](CLI_CONTRACT.md) |
-| 自举架构、双不动点验收与 staged 延后特性边界（`E9001`–`E9003`） | [BOOTSTRAP.md](BOOTSTRAP.md) · [SELF_HOSTING.md](SELF_HOSTING.md) |
 | 测试分类与性能验收目标 | [TESTING.md](TESTING.md) · [PERFORMANCE.md](PERFORMANCE.md) |
-
-## 阅读历史文档时的路径校准提示
-
-部分演进期记录（如 `BOOTSTRAP.md` 底部旧阶段列表、`SELF_HOSTING.md`、`CLI_CONTRACT.md` 第 5 节、`TESTING.md`）仍保留自举迁移前的历史路径和旧计数，当前仓库实际布局以根目录 `AGENTS.md` 与 `README.md` 为准：
-- 原 `compiler/stage1/` → 已转正为 `compiler/`；
-- 原 `runtime/zeno/` → 已转正为 `runtime/`（导出 `runtime.<mod>.<name>` 106 符号）；
-- 原 C++ Stage 0 (`compiler/` + `runtime/stage0/`) → 已封存至 `archive/stage0/`；
-- 当前规格 + 示例总数为 **84 项**（74 `tests/spec` + 10 `examples`）。
 
 ## 修改冻结规范的强制同步清单（见 `DESIGN_AUDIT.md`）
 

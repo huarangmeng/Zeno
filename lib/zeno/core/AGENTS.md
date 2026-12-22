@@ -25,4 +25,4 @@
 1. **`freestanding` 铁律**：严禁引入堆分配、`alloc` 或 `std` 依赖。
 2. **`core.raw` 改动**：`src/raw.zn` 的所有函数均在 `compiler/src/llvm/shimsRaw.zn` 与 `compiler/src/llvm/terminators.zn` 中直接降级为 LLVM 指令，增删函数必须同步后端，且注意不要破坏 `runtime/` 对这些原语的调用。
 3. **契约驱动优化与安全**：`slice.zn` 中 `len()`、`startsWith`、`dropFirst`、`at`/`atMut` 的 `@Requires`/`@Ensures` 被 `compiler/src/sema/effects.zn` 直接用于证明不越界与 `@NoPanic`。
-4. **快速测试**：`python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno2 --filter stdlib`（覆盖 `stdlibCharParse`、`stdlibSha256`、`stdlibSliceText`）。
+4. **快速测试**：`out/bootstrap/zeno test lib/zeno/core` 或 `python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --filter stdlib`（覆盖 `stdlibCharParse`、`stdlibSha256`、`stdlibSliceText`）。

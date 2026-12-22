@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
-# Zeno 零 C++ 日常快速验证脚本（单趟 Dev/Release 构建 + 定向测试，永不触发 C++ stage0 冷启动）。
+# Zeno 日常快速自验证脚本（单趟构建 + 编译器自查/自测 + 定向测试，不触发 archive/stage0 冷启动）。
+#
+# 默认（不带 --test / --spec）执行 L1 编译器自验证闭环：
+#   1. 本地种子单趟构建 compiler -> out/dev/zeno
+#   2. 新 out/dev/zeno 反向 check compiler（自查自身源码）
+#   3. 新 out/dev/zeno test compiler（执行编译器全部内置单元测试）
 #
 # 用法：
 #   scripts/dev_verify.sh [选项]
 #
 # 示例：
-#   scripts/dev_verify.sh --check-only                      # 仅用种子快速 check compiler
-#   scripts/dev_verify.sh --test lib/zeno/alloc             # 编译 out/dev/zeno 并测试标准库包
-#   scripts/dev_verify.sh --test path/to/pkg --filter foo   # 按过滤条件定向跑包测试
-#   scripts/dev_verify.sh --spec --category compile-pass    # 编译 out/dev/zeno 并跑指定分类 spec
-#   scripts/dev_verify.sh --with-runtime                    # 顺带重编纯 Zeno 运行时并跑 4/4 烟雾测试
+#   scripts/dev_verify.sh                                   # L1：单趟构建 + 反向 check + 编译器全量自测
+#   scripts/dev_verify.sh --check-only                      # L0：仅用种子快速 check compiler
+#   scripts/dev_verify.sh --self-build                      # L1+：额外让 out/dev/zeno 发射自身 LLVM IR 验 codegen
+#   scripts/dev_verify.sh --test lib/zeno/alloc             # 构建并定向运行指定包测试
+#   scripts/dev_verify.sh --test compiler --filter resolve  # 按过滤条件定向跑测试
+#   scripts/dev_verify.sh --spec --category compile-pass    # 构建并跑指定分类 spec
+#   scripts/dev_verify.sh --with-runtime                    # 重编纯 Zeno 运行时并跑 4/4 烟雾测试
 
 set -euo pipefail
 
@@ -27,6 +34,10 @@ OUT_RT="out/dev/libzeno-runtime.a"
 RELEASE_MODE=0
 CHECK_ONLY=0
 WITH_RUNTIME=0
+SELF_CHECK=0
+SELF_TEST=0
+SELF_BUILD=0
+NO_SELF=0
 RUN_SPEC=0
 TEST_FILTER=""
 SPEC_NO_EXAMPLES=0
@@ -53,11 +64,15 @@ usage() {
 用法: scripts/dev_verify.sh [选项]
 
 选项:
-  --seed PATH          已有零 C++ 种子编译器（默认依次探测 ZENO_SEED、out/bootstrap/zeno2、
+  --seed PATH          已有种子编译器（默认依次探测 ZENO_SEED、out/bootstrap/zeno、
                        ~/.zeno/bootstrap/zeno、out/release/zeno）
-  --seed-runtime PATH  种子链接用纯 Zeno 运行时静态库（未指定时自动探测）
-  --check-only         只用种子执行 `check compiler`，不生成二进制
+  --seed-runtime PATH  种子链接用运行时静态库（未指定时自动探测 libzeno-runtime.a）
+  --check-only         L0：只用种子执行 `check compiler`，不生成二进制
   --release            以 --release (-O2) 构建 out/dev/zeno（默认 -O0 更快）
+  --self-check         强制执行新编译器反向 `check compiler`（无 --test/--spec 时默认开启）
+  --self-test          强制执行新编译器 `test compiler`（无 --test/--spec 时默认开启）
+  --self-build         让新编译器自编译发射一次 `out/dev/self.ll`，快速验证 codegen 路径
+  --no-self            只构建 out/dev/zeno，不运行反向自查与编译器自测
   --with-runtime       同步重编纯 Zeno 运行时到 out/dev/libzeno-runtime.a 并跑 4/4 烟雾测试
   --test PATH          构建后用新编译器运行 `zeno test PATH`（可重复指定多个目标）
   --filter PATTERN     透传给 `--test` 与 `--spec` 的过滤关键字
@@ -98,6 +113,22 @@ while [[ $# -gt 0 ]]; do
             ;;
         --release)
             RELEASE_MODE=1
+            shift
+            ;;
+        --self-check)
+            SELF_CHECK=1
+            shift
+            ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
+        --self-build)
+            SELF_BUILD=1
+            shift
+            ;;
+        --no-self)
+            NO_SELF=1
             shift
             ;;
         --with-runtime)
@@ -164,7 +195,7 @@ done
 
 if [[ -z "$SEED_BIN" ]]; then
     for candidate in \
-        "$ROOT/out/bootstrap/zeno2" \
+        "$ROOT/out/bootstrap/zeno" \
         "$HOME/.zeno/bootstrap/zeno" \
         "$ROOT/out/release/zeno"; do
         if [[ -x "$candidate" ]]; then
@@ -175,7 +206,7 @@ if [[ -z "$SEED_BIN" ]]; then
 fi
 
 if [[ -z "$SEED_BIN" || ! -x "$SEED_BIN" ]]; then
-    echo "错误: 未找到可用的零 C++ 种子编译器（本脚本不触发 C++ stage0 冷启动）。" >&2
+    echo "错误: 未找到可用的种子编译器（本脚本不触发 archive/stage0 冷启动）。" >&2
     echo "请先一次性构建并固化种子：" >&2
     echo "  scripts/verify_bootstrap.sh --install-seed" >&2
     exit 2
@@ -184,10 +215,8 @@ fi
 if [[ -z "$SEED_RUNTIME" ]]; then
     SEED_DIR="$(cd "$(dirname "$SEED_BIN")" && pwd)"
     for rt_candidate in \
-        "$SEED_DIR/libzeno-runtime2.a" \
         "$SEED_DIR/libzeno-runtime.a" \
-        "$SEED_DIR/libzeno-runtime1.a" \
-        "$ROOT/out/bootstrap/libzeno-runtime2.a" \
+        "$ROOT/out/bootstrap/libzeno-runtime.a" \
         "$HOME/.zeno/bootstrap/libzeno-runtime.a"; do
         if [[ -f "$rt_candidate" ]]; then
             SEED_RUNTIME="$rt_candidate"
@@ -201,12 +230,17 @@ if [[ -z "$SEED_RUNTIME" || ! -f "$SEED_RUNTIME" ]]; then
     exit 2
 fi
 
-echo "Zeno 零 C++ 快速验证"
+if [[ "$NO_SELF" -eq 0 && "${#TEST_TARGETS[@]}" -eq 0 && "$RUN_SPEC" -eq 0 && "$SELF_CHECK" -eq 0 && "$SELF_TEST" -eq 0 && "$SELF_BUILD" -eq 0 ]]; then
+    SELF_CHECK=1
+    SELF_TEST=1
+fi
+
+echo "Zeno 快速自验证"
 echo "  seed:    $SEED_BIN"
 echo "  runtime: $SEED_RUNTIME"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
-    echo "==> check $COMPILER_ARG"
+    echo "==> [L0] check $COMPILER_ARG"
     (cd "$ROOT" && "$SEED_BIN" check "$COMPILER_ARG")
     echo "PASS: check $COMPILER_ARG 通过"
     exit 0
@@ -217,7 +251,7 @@ if [[ "$RELEASE_MODE" -eq 1 ]]; then
     BUILD_ARGS+=("--release")
 fi
 
-echo "==> 单趟构建 $COMPILER_ARG -> $OUT_BIN"
+echo "==> [L1] 单趟构建 $COMPILER_ARG -> $OUT_BIN"
 (cd "$ROOT" && ZENO_RUNTIME_LIB="$SEED_RUNTIME" "$SEED_BIN" "${BUILD_ARGS[@]}")
 
 ACTIVE_RT="$SEED_RUNTIME"
@@ -233,6 +267,26 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     )
     ACTIVE_RT="$ROOT/$OUT_RT"
     bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT"
+fi
+
+if [[ "$SELF_CHECK" -eq 1 ]]; then
+    echo "==> [自验证] 新编译器反向 check $COMPILER_ARG"
+    (cd "$ROOT" && "$ROOT/$OUT_BIN" check "$COMPILER_ARG")
+fi
+
+if [[ "$SELF_TEST" -eq 1 ]]; then
+    echo "==> [自验证] 运行编译器内置单元测试 (zeno test $COMPILER_ARG)"
+    SELF_TEST_ARGS=("test" "$COMPILER_ARG")
+    if [[ -n "$TEST_FILTER" ]]; then
+        SELF_TEST_ARGS+=("--filter" "$TEST_FILTER")
+    fi
+    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" "${SELF_TEST_ARGS[@]}")
+fi
+
+if [[ "$SELF_BUILD" -eq 1 ]]; then
+    SELF_LL="out/dev/self.ll"
+    echo "==> [自验证] 新编译器自编译发射 LLVM IR -> $SELF_LL"
+    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL")
 fi
 
 if [[ "${#TEST_TARGETS[@]}" -gt 0 ]]; then
@@ -261,4 +315,4 @@ if [[ "$RUN_SPEC" -eq 1 ]]; then
     (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$PYTHON_BIN" "${SPEC_ARGS[@]}")
 fi
 
-echo "PASS: 零 C++ 快速验证完成 ($OUT_BIN)"
+echo "PASS: 快速自验证完成 ($OUT_BIN)"

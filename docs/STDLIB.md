@@ -23,11 +23,11 @@
 - `ErrorFrom<E>` 声明 `fun fromError(move error: E) -> Self`，供 `?` 转换错误类型。
 - `Iterator` 声明关联类型 `type Item` 与 `fun next(mut self) -> Option<Self.Item>`，用于按值迭代（范围、视图切片、`Map.slots()` 与消费迭代）。内建容器同时支持 `for item in items`、`for mut item in mut items`、`for (k, v) in map`、`for (k, mut v) in mut map` 位置遍历。共享视图类型的迭代器按继承规则返回元素，不锁住迭代器本身。
 
-## 自举必需的标准库能力
+## 标准库核心能力分层
 
-为支撑用 Zeno 实现自举编译器（词法/语法分析、语义与借用检查、TOML/JSON 处理、确定性摘要、LLVM IR 发射、调用链接器与运行测试），内建库提供以下最小完备能力集合（声明见 [lib/zeno](../lib/zeno)）：
+内建库提供覆盖词法/语法分析、TOML/JSON 处理、确定性摘要、文件与进程操作以及线程并发的最小完备能力集合（声明见 [lib/zeno](../lib/zeno)）：
 
-| 层级 | 模块 | 自举必需能力 | 典型用途 |
+| 层级 | 模块 | 核心能力 | 典型用途 |
 | --- | --- | --- | --- |
 | `core` | `mem` | `sizeOf`/`alignOf`/`offsetOf`、`swap`、`replace`、`Interior<T>` | 在不留空洞的前提下移出字段、底层布局计算 |
 | `core` | `slice` / `char` | `Text` UTF-8 校验与检索（`fromUtf8`/`find`/`trim`/`lines`/`split`/`chars`/`byteAt`）、`Char` ASCII 分类与编码、`parseI64`/`parseU64`/`parseU64Radix`/`parseF64`、`Slice.splitAt`、`MutSlice.sort`/`sortBy`/`copyFromSlice`、`Bytes` 16/32/64 位整型读取 | 词法分析、字面量解析、确定性诊断排序、二进制缓存解码 |
@@ -38,9 +38,9 @@
 | `std` | `fs` / `path` | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`、`createDirAll`/`rename`/`removeFile`/`exists`/`metadata`/`canonicalize`/`readDir`（稳定字典序）、`PathBuf` | 源码与清单加载、模块路径规范化、`Zeno.lock`/`Zeno.api`/缓存原子发布 |
 | `std` | `env` / `process` | `env.args`/`var`/`currentDir`、`process.exit`、`Command`（`arg`/`args`/`env`/`currentDir`/`status`/`output`） | CLI 参数解析、环境变量配置、调用 `clang`/链接器与执行示例测试 |
 | `std` | `time` | `Duration`、`Instant`、`SystemTime` | `--timings` 阶段计时、共享缓存 14 天过期淘汰 |
-| `std` | `thread` / `sync` | `Thread.spawn`/`join`、`Mutex`/`MutexGuard`、`Atomic<U64>` | Stage 1 多线程并行编译与共享缓存并发保护 |
+| `std` | `thread` / `sync` | `Thread.spawn`/`join`、`Mutex`/`MutexGuard`、`Atomic<U64>` | 多线程并行编译与共享缓存并发保护 |
 
-自举编译器使用同步 IO + 显式线程并行，不依赖 `std.task` 的异步状态机降低（异步降低可独立在自举后接入，见 [自举路线](BOOTSTRAP.md) 与 [多人自举协作方案](SELF_HOSTING.md)）。
+编译器当前使用同步 IO + 显式线程并行，`std.task` 的异步状态机降级按 [CLI 契约](CLI_CONTRACT.md) 以 `E9001` 显式门控。
 
 ## 主题 API
 

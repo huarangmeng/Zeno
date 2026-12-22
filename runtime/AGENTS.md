@@ -38,14 +38,15 @@
 ## 3. 构建与验证命令
 
 ```sh
-# 1. 编译纯 Zeno 运行时为静态库并校验不动点 IR
-out/bootstrap/zeno2 build runtime --release --emit llvm-ir -o out/dev/runtime.ll
-out/bootstrap/zeno2 build runtime --release --emit obj -o out/dev/runtime.o
-rm -f out/dev/libzeno-runtime.a && ar rcs out/dev/libzeno-runtime.a out/dev/runtime.o
+# 1. 快速重编纯 Zeno 运行时并跑 106 符号门禁 + 4/4 烟雾测试
+scripts/dev_verify.sh --with-runtime --no-self
 
-# 2. 运行 106 符号门禁 + 4/4 C++ ABI 烟雾测试（smoke / collections / task_sync / host_os）
+# 2. 手动单独编译纯 Zeno 运行时为静态库并校验
+out/bootstrap/zeno build runtime --release --emit llvm-ir -o out/dev/runtime.ll
+out/bootstrap/zeno build runtime --release --emit obj -o out/dev/runtime.o
+rm -f out/dev/libzeno-runtime.a && ar rcs out/dev/libzeno-runtime.a out/dev/runtime.o
 tests/runtime/run_smoke.sh out/dev/libzeno-runtime.a
 
-# 3. 完整双不动点验证（runtime1.ll == runtime2.ll 且 compiler2.ll == compiler3.ll 且零 libc++）
-scripts/verify_bootstrap.sh --seed out/bootstrap/zeno2 --seed-runtime out/bootstrap/libzeno-runtime2.a
+# 3. 完整纯 Zeno 双不动点验证（产出 out/bootstrap/zeno 与 out/bootstrap/libzeno-runtime.a）
+scripts/verify_bootstrap.sh
 ```

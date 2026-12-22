@@ -1,6 +1,6 @@
-# Zeno CLI 与跨代测试契约（Stage 0 / Stage 1 冻结接口）
+# Zeno CLI 与测试契约
 
-本文是 `zeno0`（C++20 Stage 0）与 `zeno1`/`zeno2`（Zeno Stage 1）共同遵守的命令行、诊断流、退出码及规格测试协议。所有工作流（尤其是 WS-3、WS-5、WS-6、WS-8）以本文为唯一边界，确保任何一代编译器可无缝替换并通过同一套差分测试驱动验收。
+本文定义 `zeno` 编译器的命令行接口、诊断流、退出码及规格测试协议，作为工具链与测试驱动的唯一边界。
 
 ---
 
@@ -39,7 +39,7 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 ```
 
 - 默认 `--emit bin`（生成可执行文件或库产物）；
-- `--emit llvm-ir` 输出确定性文本 `.ll`（三代不动点门禁 `zeno2 == zeno3` 直接比对 `.ll` 的 SHA-256）；
+- `--emit llvm-ir` 输出确定性文本 `.ll`（双不动点门禁直接比对 `.ll` 的 SHA-256）；
 - Dev 默认使用 LLVM 低延迟配置（`-O0`）；`--release` 启用优化（`-O2`）；
 - 编译器可通过 `--clang` 或环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径。
 
@@ -59,7 +59,7 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--affec
 
 ### 2.4 `zeno manifest-check` 与 `zeno package-check`
 
-专用于解耦验收 [tests/spec/manifest-*](../tests/spec) 与 [tests/spec/package-fail](../tests/spec/package-fail)，使 WS-3 在源码前端完成前即可独立闭环：
+用于直接校验 [tests/spec/manifest-*](../tests/spec) 与 [tests/spec/package-fail](../tests/spec/package-fail)：
 
 ```sh
 zeno manifest-check <path/to/Manifest.toml> [--diagnostic-format text|json]
@@ -89,13 +89,13 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
   - 每条诊断为单行 JSON 对象（JSON Lines），按 [COMPILATION.md](COMPILATION.md#L41-L65) 的 `schemaVersion: 1` 格式输出到 **`stdout`**；
   - 严格按 `(package, file, primarySpan.startByte, code)` 稳定排序；
   - 零诊断时 `stdout` 为空且退出码为 `0`；
-  - `zeno0`、`zeno1`、`zeno2` 对同一输入在相同逻辑路径映射下产生的 JSON Lines 必须**逐字节一致**。
+  - 相同输入在相同逻辑路径映射下产生的 JSON Lines 必须确定性且逐字节一致。
 
 ---
 
-## 4. `tests/spec/` 样例格式与差分测试驱动契约
+## 4. `tests/spec/` 样例格式与规格测试驱动契约
 
-统一测试驱动 `scripts/run_spec_tests.py`（或等价脚本）以 `--compiler <path>` 驱动任意一代编译器，按目录分类验收：
+统一测试驱动 `scripts/run_spec_tests.py` 以 `--compiler <path>` 驱动 `zeno` 按目录分类验收：
 
 | 目录 | 调用方式 | 期望行为 |
 | --- | --- | --- |
@@ -104,26 +104,13 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 | `tests/spec/manifest-pass/*.toml` | `zeno manifest-check <file.toml> --diagnostic-format json` | 退出码 `0`、零错误诊断 |
 | `tests/spec/manifest-fail/*.toml` | `zeno manifest-check <file.toml> --diagnostic-format json` | 退出码 `1`；每个含 `# expected-error[E....]` 的行必须匹配同行同错误码的 JSON 诊断 |
 | `tests/spec/package-fail/<case>/` | `zeno package-check <case-dir> --diagnostic-format json` | 退出码 `1`；匹配目录内 `Zeno.toml` 或 `Zeno.lock` 中 `# expected-error[E....]` 标记的错误码与行号 |
-| `tests/spec/codegen-*`、`incremental-*` | 专用检查入口（M2–M4 接入） | 校验 TOML 内 `[expect.layout]`、`[expect.mir]`、`[expect]` 断言 |
+| `tests/spec/codegen-*`、`incremental-*` | `zeno layout-check --format json` / `zeno incremental-check --format json` | 校验 TOML 内 `[expect.layout]`、`[expect.mir]`、`[expect]` 断言 |
 | `examples/*.zn` | `zeno test <file.zn>`（`hello.zn` 额外执行 `zeno build` 并运行二进制核对 stdout） | 退出码 `0`、Dev 与 Release 行为一致 |
 
 ---
 
-## 5. 三代不动点验证脚本契约（`scripts/verify_bootstrap.sh`）
+## 5. 验证脚本契约（`scripts/dev_verify.sh` 与 `scripts/verify_bootstrap.sh`）
 
-M4 起作为 CI 硬门禁执行：
-
-```sh
-# 1. zeno0 -> zeno1
-zeno0 build compiler/stage1 --release -o out/bootstrap/zeno1
-# 2. zeno1 -> zeno2（同时发射确定性 .ll）
-out/bootstrap/zeno1 build compiler/stage1 --release --emit llvm-ir -o out/bootstrap/stage2.ll
-out/bootstrap/zeno1 build compiler/stage1 --release -o out/bootstrap/zeno2
-# 3. zeno2 -> zeno3（同时发射确定性 .ll）
-out/bootstrap/zeno2 build compiler/stage1 --release --emit llvm-ir -o out/bootstrap/stage3.ll
-out/bootstrap/zeno2 build compiler/stage1 --release -o out/bootstrap/zeno3
-# 4. 不动点门禁：stage2.ll 与 stage3.ll 必须字节级完全一致
-cmp out/bootstrap/stage2.ll out/bootstrap/stage3.ll
-```
-
-此外分别用 `zeno0`、`zeno1`、`zeno2` 运行 `tests/spec/`，确认三代 JSON 诊断输出完全一致。
+- 日常快速自验证：`scripts/dev_verify.sh` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）。
+- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、`tests/runtime/run_smoke.sh`（106 符号 + 4/4 烟雾测试）、`zeno test compiler` 与全量 `tests/spec` + `examples`（84/84，且前后两代 JSON 诊断逐字节一致），通过后发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
+- 当前仍以显式诊断门控的延后特性：`async`/`await` 状态机降级（`E9001`）、远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）。

@@ -1,12 +1,14 @@
 # 测试与准入
 
-## 今天能执行的检查
+## 当前测试矩阵
 
-按 [自举路线](BOOTSTRAP.md) 配置构建并运行 CTest。编译器与 CLI 测试共 23 项（含词法/语法前端、清单与包图、模块加载与名称解析、源码降级与语义门禁、`Zeno.api` 摘要、借用/视图/效果/事实系统、HIR/MIR/LLVM 与 CLI 规格测试），运行时 4 项（宿主分配和失败路径、集合、同步与任务、宿主 OS ABI）。测试目标在 Release 下也要执行断言中的检查。通过这些检查只能证明已接入组件符合对应测试。
+- **日常快速自验证**（[dev_verify.sh](../scripts/dev_verify.sh)）：单趟构建 `out/dev/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部 46 项内置 `example` 单元测试）。
+- **运行时 ABI 烟雾测试**（[tests/runtime/run_smoke.sh](../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出 106 个 `runtime.<mod>.<name>` 符号，并编译运行 4 套烟雾测试（分配器与 panic/OOM、容器、同步与任务、宿主 OS）。
+- **规格与示例测试**（[scripts/run_spec_tests.py](../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../tests/spec)（74 项）与 [examples](../examples)（10 项），合计 84/84（100%）。
+- **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试。
+- **双不动点门禁**（[verify_bootstrap.sh](../scripts/verify_bootstrap.sh)）：复验运行时与编译器双不动点、零 C++ 动态库依赖、运行时 4/4 测试、编译器自测及全量 84/84 规格与示例回归，并发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
 
-## 源码前端的验收输入
-
-[tests/spec](../tests/spec) 下的目录描述预期行为。统一跨代驱动位于 [scripts/run_spec_tests.py](../scripts/run_spec_tests.py)，以 `--compiler <path>` 运行全部 `tests/spec` 与 `examples`（当前 83 项，`zeno0`、`zeno1`、`zeno2` 均已达到 83/83 = 100.0%）并输出通过率看板；在完整源码前端接入前，可先用 `--category manifest-pass --category manifest-fail --category package-fail` 验收包与清单。三代不动点构建与逐代诊断差分由 [scripts/verify_bootstrap.sh](../scripts/verify_bootstrap.sh) 执行。
+## 规格测试分类
 
 每个独立 `.zn` 文件在隔离模块中检查，默认 hosted，`compile-pass` 应通过检查和文件中的 `example`。`compile-fail` 必须在标记行报告 `expected-error[E....]`，不能靠其他错误、崩溃或未实现诊断通过。机器诊断按 [编译协议](COMPILATION.md) 校验。
 

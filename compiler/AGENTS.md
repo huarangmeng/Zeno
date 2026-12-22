@@ -96,18 +96,15 @@ main.zn (CLI 分发)
 ## 5. 快速验证命令
 
 ```sh
-# 用已有零 C++ 编译器编译新版编译器（单次快速迭代）
-ZENO_RUNTIME_LIB=out/bootstrap/libzeno-runtime2.a \
-  out/bootstrap/zeno2 build compiler --release -o out/dev/zeno-next
+# L1：日常单趟自验证（构建 out/dev/zeno + 反向 check compiler + 46/46 编译器自测）
+scripts/dev_verify.sh
+scripts/dev_verify.sh --self-build            # 额外验证新编译器自发射 LLVM IR
+scripts/dev_verify.sh --spec --category compile-fail --filter <keyword>
 
 # 查看并语法校验生成的 LLVM IR
-out/dev/zeno-next build path/to/case.zn --emit llvm-ir -o out/dev/case.ll
+out/dev/zeno build path/to/case.zn --emit llvm-ir -o out/dev/case.ll
 /opt/homebrew/opt/llvm@22/bin/clang -x ir -fsyntax-only out/dev/case.ll
 
-# 按分类/关键词快速回归
-ZENO_RUNTIME_LIB=out/bootstrap/libzeno-runtime2.a \
-  python3 scripts/run_spec_tests.py --compiler out/dev/zeno-next --category compile-fail --filter <keyword>
-
-# 完整双不动点 + 全量 84/84 验收
-scripts/verify_bootstrap.sh --seed out/bootstrap/zeno2 --seed-runtime out/bootstrap/libzeno-runtime2.a
+# L2：完整双不动点 + 编译器自测 + 全量 84/84 验收（产出 out/bootstrap/zeno）
+scripts/verify_bootstrap.sh
 ```

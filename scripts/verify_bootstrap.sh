@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Zeno 零 C++ 双不动点自举验证门禁（M5 完全自举）。
 #
-# 默认链路：
+# 默认链路（中间各代产物收拢在 out/bootstrap/stages/）：
 #   seed (或从 archive/stage0 冷启动构建 zeno0)
-#     -> zeno1
-#     -> runtime1.ll + libzeno-runtime1.a  (纯 Zeno 运行时)
-#     -> compiler2.ll + zeno2              (零 C++ 编译器)
-#     -> runtime2.ll + libzeno-runtime2.a  (纯 Zeno 运行时复编)
-#     -> compiler3.ll + zeno3              (零 C++ 编译器复编)
+#     -> stages/zeno1
+#     -> stages/runtime1.ll + stages/libzeno-runtime1.a  (纯 Zeno 运行时)
+#     -> stages/compiler2.ll + stages/zeno2              (零 C++ 编译器)
+#     -> stages/runtime2.ll + stages/libzeno-runtime2.a  (纯 Zeno 运行时复编)
+#     -> stages/compiler3.ll + stages/zeno3              (零 C++ 编译器复编)
 #   门禁断言：
 #     1. runtime1.ll == runtime2.ll   (运行时字节级不动点)
 #     2. compiler2.ll == compiler3.ll (编译器字节级不动点)
 #     3. zeno2 / zeno3 零 libc++ / libstdc++ 依赖
 #     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（106/106 runtime.<mod>.<name> 符号）
-#     5. zeno2 / zeno3 均通过全量 tests/spec + examples 且 JSON 诊断字节一致
+#     5. zeno test compiler 编译器自身全部单元测试通过
+#     6. zeno2 / zeno3 均通过全量 tests/spec + examples 且 JSON 诊断字节一致
+#   最终发布无后缀产物：
+#     out/bootstrap/zeno
+#     out/bootstrap/libzeno-runtime.a
 #
 # 用法：
 #   scripts/verify_bootstrap.sh [--seed PATH] [--seed-runtime PATH] [--from-stage0]
@@ -59,8 +63,8 @@ usage() {
   --compiler DIR       Zeno 编译器源码包目录（默认 compiler）
   --runtime DIR        Zeno 运行时源码包目录（默认 runtime）
   --out DIR            自举产物与测试报告输出目录（默认 out/bootstrap）
-  --skip-spec          只执行双不动点、零 C++ 校验与运行时测试，跳过 tests/spec 回归
-  --install-seed       验收通过后将零 C++ zeno2 与 libzeno-runtime2.a 安装到 ~/.zeno/bootstrap/
+  --skip-spec          只执行双不动点、零 C++ 校验、运行时测试与编译器自测，跳过 tests/spec 回归
+  --install-seed       验收通过后将无后缀 zeno 与 libzeno-runtime.a 安装到 ~/.zeno/bootstrap/
   -h, --help           显示本帮助
 
 退出码: 0 通过；1 构建/不动点/测试失败；2 参数或前置条件缺失。
@@ -202,13 +206,14 @@ if [[ "$OUT_ARG" = /* ]]; then
 else
     OUT_PATH="$ROOT/$OUT_ARG"
 fi
-mkdir -p "$OUT_PATH"
+STAGES_PATH="$OUT_PATH/stages"
+mkdir -p "$OUT_PATH" "$STAGES_PATH"
 
 if [[ "$FORCE_STAGE0" -eq 0 && -z "$SEED_BIN" ]]; then
     for candidate in \
         "$HOME/.zeno/bootstrap/zeno" \
-        "$ROOT/out/release/zeno" \
-        "$ROOT/out/bootstrap/zeno2"; do
+        "$ROOT/out/bootstrap/zeno" \
+        "$ROOT/out/release/zeno"; do
         if [[ -x "$candidate" ]]; then
             SEED_BIN="$candidate"
             break
@@ -221,7 +226,7 @@ if [[ "$FORCE_STAGE0" -eq 1 || -z "$SEED_BIN" ]]; then
         echo "错误: 未提供 --seed 且 archive/stage0 目录不完整" >&2
         exit 2
     fi
-    STAGE0_BUILD="$OUT_PATH/stage0-build"
+    STAGE0_BUILD="$STAGES_PATH/stage0-build"
     echo "==> 未指定种子编译器，正在从 archive/stage0 冷启动构建初始种子"
     if command -v cmake >/dev/null 2>&1; then
         cmake -S "$ROOT/archive/stage0" -B "$STAGE0_BUILD" \
@@ -265,7 +270,6 @@ if [[ -z "$SEED_RUNTIME" ]]; then
     SEED_DIR="$(dirname "$SEED_ABS")"
     for rt_candidate in \
         "$SEED_DIR/libzeno-runtime.a" \
-        "$SEED_DIR/libzeno-runtime2.a" \
         "$SEED_DIR/../lib/libzeno-runtime.a" \
         "$SEED_DIR/../runtime/libzeno-stage0-runtime-hosted.a"; do
         if [[ -f "$rt_candidate" ]]; then
@@ -275,17 +279,19 @@ if [[ -z "$SEED_RUNTIME" ]]; then
     done
 fi
 
-ZENO1_BIN="$OUT_PATH/zeno1"
-ZENO2_BIN="$OUT_PATH/zeno2"
-ZENO3_BIN="$OUT_PATH/zeno3"
-RT1_LL="$OUT_PATH/runtime1.ll"
-RT2_LL="$OUT_PATH/runtime2.ll"
-RT1_OBJ="$OUT_PATH/runtime1.o"
-RT2_OBJ="$OUT_PATH/runtime2.o"
-RT1_LIB="$OUT_PATH/libzeno-runtime1.a"
-RT2_LIB="$OUT_PATH/libzeno-runtime2.a"
-COMP2_LL="$OUT_PATH/compiler2.ll"
-COMP3_LL="$OUT_PATH/compiler3.ll"
+ZENO1_BIN="$STAGES_PATH/zeno1"
+ZENO2_BIN="$STAGES_PATH/zeno2"
+ZENO3_BIN="$STAGES_PATH/zeno3"
+RT1_LL="$STAGES_PATH/runtime1.ll"
+RT2_LL="$STAGES_PATH/runtime2.ll"
+RT1_OBJ="$STAGES_PATH/runtime1.o"
+RT2_OBJ="$STAGES_PATH/runtime2.o"
+RT1_LIB="$STAGES_PATH/libzeno-runtime1.a"
+RT2_LIB="$STAGES_PATH/libzeno-runtime2.a"
+COMP2_LL="$STAGES_PATH/compiler2.ll"
+COMP3_LL="$STAGES_PATH/compiler3.ll"
+FINAL_BIN="$OUT_PATH/zeno"
+FINAL_RT="$OUT_PATH/libzeno-runtime.a"
 
 echo "Zeno 零 C++ 双不动点自举验证"
 echo "  repo:         $ROOT"
@@ -372,29 +378,44 @@ check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
 
 bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB"
 
+echo "==> 运行编译器自身单元测试 (zeno test $COMPILER_ARG)"
+(cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" test "$COMPILER_ARG")
+
+publish_final_artifacts() {
+    cp "$ZENO2_BIN" "$FINAL_BIN.tmp"
+    chmod +x "$FINAL_BIN.tmp"
+    mv "$FINAL_BIN.tmp" "$FINAL_BIN"
+    cp "$RT2_LIB" "$FINAL_RT.tmp"
+    mv "$FINAL_RT.tmp" "$FINAL_RT"
+    echo "PASS: 已发布成品产物:"
+    echo "  $FINAL_BIN"
+    echo "  $FINAL_RT"
+}
+
 install_bootstrap_seed() {
     if [[ "$INSTALL_SEED" -eq 0 ]]; then
         return 0
     fi
     local seed_dir="$HOME/.zeno/bootstrap"
     mkdir -p "$seed_dir"
-    cp "$ZENO2_BIN" "$seed_dir/zeno.tmp"
+    cp "$FINAL_BIN" "$seed_dir/zeno.tmp"
     chmod +x "$seed_dir/zeno.tmp"
     mv "$seed_dir/zeno.tmp" "$seed_dir/zeno"
-    cp "$RT2_LIB" "$seed_dir/libzeno-runtime.a.tmp"
+    cp "$FINAL_RT" "$seed_dir/libzeno-runtime.a.tmp"
     mv "$seed_dir/libzeno-runtime.a.tmp" "$seed_dir/libzeno-runtime.a"
-    echo "PASS: 已固化零 C++ 种子到 $seed_dir/zeno 与 $seed_dir/libzeno-runtime.a"
+    echo "PASS: 已固化种子到 $seed_dir/zeno 与 $seed_dir/libzeno-runtime.a"
 }
 
 if [[ "$SKIP_SPEC" -eq 1 ]]; then
     echo "==> 已按 --skip-spec 跳过 tests/spec 与 examples 回归"
+    publish_final_artifacts
     install_bootstrap_seed
-    echo "PASS: 零 C++ 双不动点与运行时测试门禁全部通过"
+    echo "PASS: 零 C++ 双不动点、运行时测试与编译器自测门禁全部通过"
     exit 0
 fi
 
 SPEC_DRIVER="$SCRIPT_DIR/run_spec_tests.py"
-REPORT_DIR="$OUT_PATH/spec-reports"
+REPORT_DIR="$STAGES_PATH/spec-reports"
 mkdir -p "$REPORT_DIR"
 
 for pair in "zeno2:$ZENO2_BIN" "zeno3:$ZENO3_BIN"; do
@@ -449,5 +470,6 @@ if mismatches:
 print(f"PASS: zeno2 与 zeno3 在 {len(left)} 个 tests/spec 用例上 JSON 诊断字节级完全一致")
 PY
 
+publish_final_artifacts
 install_bootstrap_seed
-echo "PASS: Zeno 零 C++ 双不动点自举、4/4 运行时测试与全量规格验收全部通过！"
+echo "PASS: Zeno 零 C++ 双不动点自举、4/4 运行时测试、编译器自测与全量规格验收全部通过！"
