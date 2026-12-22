@@ -171,13 +171,13 @@ semantic::HirBuiltinTypeRole builtinRoleFor(const std::string &modulePath,
       {{"core.slice", "Text"}, Role::Text},
       {{"core.slice", "Slice"}, Role::Slice},
       {{"core.slice", "MutSlice"}, Role::MutSlice},
-      {{"alloc.collections", "String"}, Role::String},
-      {{"alloc.collections", "Vec"}, Role::Vec},
-      {{"alloc.collections", "Buffer"}, Role::Buffer},
-      {{"alloc.collections", "Map"}, Role::Map},
-      {{"alloc.collections", "MapSlot"}, Role::MapSlot},
+      {{"alloc.string", "String"}, Role::String},
+      {{"alloc.vec", "Vec"}, Role::Vec},
+      {{"alloc.vec", "Buffer"}, Role::Buffer},
+      {{"alloc.map", "Map"}, Role::Map},
+      {{"alloc.map", "MapSlot"}, Role::MapSlot},
       {{"alloc.box", "Box"}, Role::Box},
-      {{"alloc.box", "Shared"}, Role::Shared},
+      {{"alloc.shared", "Shared"}, Role::Shared},
       {{"std.sync", "Mutex"}, Role::Mutex},
       {{"std.sync", "MutexGuard"}, Role::MutexGuard},
       {{"core.option", "Option"}, Role::Option},
@@ -868,10 +868,11 @@ private:
       addTop(name, "core.slice", name);
     addTop("panic", "core.panic", "panic");
 
-    for (const char *name : {"String", "Vec", "Buffer"})
-      addTop(name, "alloc.collections", name);
-    for (const char *name : {"Box", "Shared"})
-      addTop(name, "alloc.box", name);
+    addTop("String", "alloc.string", "String");
+    for (const char *name : {"Vec", "Buffer"})
+      addTop(name, "alloc.vec", name);
+    addTop("Box", "alloc.box", "Box");
+    addTop("Shared", "alloc.shared", "Shared");
   }
 
   void buildSymbols() {

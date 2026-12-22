@@ -651,7 +651,8 @@ void testStdlibBridgesLinkAndRun() {
   const fs::path dataDirectory = directory / "data";
   const std::string dataPath = dataDirectory.generic_string();
   std::ostringstream source;
-  source << "use alloc.collections.{String, Vec}\n"
+  source << "use alloc.string.String\n"
+            "use alloc.vec.Vec\n"
             "use core.mem.replace\n"
             "use std.fs\n"
             "use std.process.Command\n"

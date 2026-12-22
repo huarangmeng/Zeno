@@ -1,13 +1,36 @@
-//! 确定性跨平台内容摘要，用于 `Zeno.lock`、缓存键与产物复现校验。
-//! SHA-256 以纯 Zeno 实现，无分配、无宿主依赖；流式与一次性输入共用同一压缩路径。
+//! Cryptographic SHA-256 hashing (FIPS 180-4) with zero heap allocation.
+//!
+//! ```zeno
+//! use core.hash.Sha256
+//!
+//! // One-shot digest
+//! let d1 = Sha256.digest("abc".asBytes())
+//!
+//! // Streaming digest
+//! var hasher = Sha256.new()
+//! hasher.updateText("ab")
+//! hasher.update("c".asBytes())
+//! let d2 = (move hasher).finish()
+//! ```
 
 use core.format.{FormatError, FormatSink}
 
+// 512-byte ASCII table mapping byte `b` (0..=255) to lowercase hex at `[b*2 .. b*2+2)`.
+const hexBytePairs: Text = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+
+/// Fixed 32-byte (256-bit) digest in big-endian byte order.
+///
+/// Formats as 64 lowercase hexadecimal ASCII characters via [Format].
 @Derive(Eq, Ord, Hash, Debug)
 pub copy struct Digest32 {
+    /// Raw 32-byte digest.
     pub bytes: Array<U8, 32>
 }
 
+/// Streaming FIPS 180-4 SHA-256 hasher.
+///
+/// Call [Sha256.update] or [Sha256.updateText] any number of times, then consume the
+/// hasher with [Sha256.finish] to obtain a [Digest32].
 pub struct Sha256 {
     state: Array<U32, 8>
     buffer: Array<U8, 64>
@@ -15,8 +38,20 @@ pub struct Sha256 {
     totalBits: U64
 }
 
+copy struct Sha256Vars {
+    a: U32
+    b: U32
+    c: U32
+    d: U32
+    e: U32
+    f: U32
+    g: U32
+    h: U32
+}
+
 impl Sha256 {
-    @Pure @NoAlloc @NoPanic
+    /// Creates a new [Sha256] hasher initialized with the standard FIPS 180-4 IV.
+    @Pure @NoAlloc @NoPanic @Total
     pub fun new() -> Sha256 {
         return Sha256 {
             state: [
@@ -44,34 +79,99 @@ impl Sha256 {
         }
     }
 
+    /// Absorbs `data` into the hasher state. Complexity: O(n) time, O(1) space.
     @NoAlloc @NoPanic
     pub fun update(mut self, data: Bytes) {
-        for i in 0..data.len() {
-            self.pushByte(data[i])
-            self.totalBits = self.totalBits +% 8
+        let dataLen = data.len()
+        if dataLen == 0 {
+            return
+        }
+        self.totalBits = self.totalBits +% ((dataLen as U64) << 3)
+        var offset: USize = 0
+
+        if self.bufferLen > 0 {
+            let need = self.buffer.len() -% self.bufferLen
+            var take = dataLen
+            if take > need {
+                take = need
+            }
+            var copied: USize = 0
+            while copied < take {
+                let dst = self.bufferLen +% copied
+                if dst < self.buffer.len() && offset + copied < dataLen {
+                    self.buffer[dst] = data[offset + copied]
+                }
+                copied += 1
+            }
+            self.bufferLen = self.bufferLen +% take
+            offset += take
+            if self.bufferLen == 64 {
+                self.compressBuffer()
+                self.bufferLen = 0
+            }
+        }
+
+        while offset + 64 <= dataLen {
+            self.compressSliceBlock(data, offset)
+            offset += 64
+        }
+
+        var tailIdx: USize = 0
+        while offset < dataLen {
+            if tailIdx < self.buffer.len() {
+                self.buffer[tailIdx] = data[offset]
+            }
+            tailIdx += 1
+            offset += 1
+        }
+        if tailIdx > 0 {
+            self.bufferLen = tailIdx
         }
     }
 
+    /// Absorbs the UTF-8 bytes of `text` into the hasher state.
     @NoAlloc @NoPanic
     pub fun updateText(mut self, text: Text) {
         self.update(text.asBytes())
     }
 
+    /// Finalizes padding and consumes the hasher to return the resulting [Digest32].
     @NoAlloc @NoPanic
     pub fun finish(move self) -> Digest32 {
         let bitLen = self.totalBits
-        self.pushByte(0x80)
-        while self.bufferLen != 56 {
-            self.pushByte(0)
+        if self.bufferLen < self.buffer.len() {
+            self.buffer[self.bufferLen] = 0x80
         }
-        self.pushByte(U8.truncate(bitLen >> 56))
-        self.pushByte(U8.truncate(bitLen >> 48))
-        self.pushByte(U8.truncate(bitLen >> 40))
-        self.pushByte(U8.truncate(bitLen >> 32))
-        self.pushByte(U8.truncate(bitLen >> 24))
-        self.pushByte(U8.truncate(bitLen >> 16))
-        self.pushByte(U8.truncate(bitLen >> 8))
-        self.pushByte(U8.truncate(bitLen))
+        var pos = self.bufferLen +% 1
+
+        if pos > 56 {
+            while pos < 64 {
+                if pos < self.buffer.len() {
+                    self.buffer[pos] = 0
+                }
+                pos += 1
+            }
+            self.compressBuffer()
+            pos = 0
+        }
+
+        while pos < 56 {
+            if pos < self.buffer.len() {
+                self.buffer[pos] = 0
+            }
+            pos += 1
+        }
+
+        self.buffer[56] = U8.truncate(bitLen >> 56)
+        self.buffer[57] = U8.truncate(bitLen >> 48)
+        self.buffer[58] = U8.truncate(bitLen >> 40)
+        self.buffer[59] = U8.truncate(bitLen >> 32)
+        self.buffer[60] = U8.truncate(bitLen >> 24)
+        self.buffer[61] = U8.truncate(bitLen >> 16)
+        self.buffer[62] = U8.truncate(bitLen >> 8)
+        self.buffer[63] = U8.truncate(bitLen)
+        self.compressBuffer()
+
         return Digest32 {
             bytes: [
                 U8.truncate(self.state[0] >> 24),
@@ -110,6 +210,7 @@ impl Sha256 {
         }
     }
 
+    /// Computes the SHA-256 digest of `data` in one call. Complexity: O(n) time, O(1) space.
     @Pure @NoAlloc @NoPanic
     pub fun digest(data: Bytes) -> Digest32 {
         var hasher = Sha256.new()
@@ -117,23 +218,9 @@ impl Sha256 {
         return (move hasher).finish()
     }
 
-    @NoAlloc @NoPanic
-    fun pushByte(mut self, value: U8) {
-        for i in 0..self.buffer.len() {
-            if i == self.bufferLen {
-                self.buffer[i] = value
-            }
-        }
-        self.bufferLen = self.bufferLen +% 1
-        if self.bufferLen == self.buffer.len() {
-            self.compress()
-            self.bufferLen = 0
-        }
-    }
-
-    @NoAlloc @NoPanic
-    fun compress(mut self) {
-        var w: Array<U32, 64> = [
+    @NoAlloc @NoPanic @Total
+    fun compressBuffer(mut self) {
+        var w: Array<U32, 16> = [
             ((self.buffer[0] as U32) << 24) | ((self.buffer[1] as U32) << 16) | ((self.buffer[2] as U32) << 8) | (self.buffer[3] as U32),
             ((self.buffer[4] as U32) << 24) | ((self.buffer[5] as U32) << 16) | ((self.buffer[6] as U32) << 8) | (self.buffer[7] as U32),
             ((self.buffer[8] as U32) << 24) | ((self.buffer[9] as U32) << 16) | ((self.buffer[10] as U32) << 8) | (self.buffer[11] as U32),
@@ -150,114 +237,193 @@ impl Sha256 {
             ((self.buffer[52] as U32) << 24) | ((self.buffer[53] as U32) << 16) | ((self.buffer[54] as U32) << 8) | (self.buffer[55] as U32),
             ((self.buffer[56] as U32) << 24) | ((self.buffer[57] as U32) << 16) | ((self.buffer[58] as U32) << 8) | (self.buffer[59] as U32),
             ((self.buffer[60] as U32) << 24) | ((self.buffer[61] as U32) << 16) | ((self.buffer[62] as U32) << 8) | (self.buffer[63] as U32),
-            0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0,
         ]
-        for i in 16..w.len() {
-            let x = w[i - 15]
-            let y = w[i - 2]
-            let s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
-            let s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10)
-            w[i] = w[i - 16] +% s0 +% w[i - 7] +% s1
+        self.compressWords(mut w)
+    }
+
+    @NoAlloc @NoPanic @Total
+    @Requires(offset + 64 <= data.len())
+    fun compressSliceBlock(mut self, data: Bytes, offset: USize) {
+        var w: Array<U32, 16> = [
+            data.readU32Be(offset),
+            data.readU32Be(offset + 4),
+            data.readU32Be(offset + 8),
+            data.readU32Be(offset + 12),
+            data.readU32Be(offset + 16),
+            data.readU32Be(offset + 20),
+            data.readU32Be(offset + 24),
+            data.readU32Be(offset + 28),
+            data.readU32Be(offset + 32),
+            data.readU32Be(offset + 36),
+            data.readU32Be(offset + 40),
+            data.readU32Be(offset + 44),
+            data.readU32Be(offset + 48),
+            data.readU32Be(offset + 52),
+            data.readU32Be(offset + 56),
+            data.readU32Be(offset + 60),
+        ]
+        self.compressWords(mut w)
+    }
+
+    @NoAlloc @NoPanic @Total
+    fun compressWords(mut self, mut w: Array<U32, 16>) {
+        var v = Sha256Vars {
+            a: self.state[0],
+            b: self.state[1],
+            c: self.state[2],
+            d: self.state[3],
+            e: self.state[4],
+            f: self.state[5],
+            g: self.state[6],
+            h: self.state[7],
         }
 
-        let k: Array<U32, 64> = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
-            0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-            0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
-            0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-            0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
-            0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
-            0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-            0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-        ]
+        // Rounds 0..15.
+        sha256Step(mut v, w[0], 0x428a2f98)
+        sha256Step(mut v, w[1], 0x71374491)
+        sha256Step(mut v, w[2], 0xb5c0fbcf)
+        sha256Step(mut v, w[3], 0xe9b5dba5)
+        sha256Step(mut v, w[4], 0x3956c25b)
+        sha256Step(mut v, w[5], 0x59f111f1)
+        sha256Step(mut v, w[6], 0x923f82a4)
+        sha256Step(mut v, w[7], 0xab1c5ed5)
+        sha256Step(mut v, w[8], 0xd807aa98)
+        sha256Step(mut v, w[9], 0x12835b01)
+        sha256Step(mut v, w[10], 0x243185be)
+        sha256Step(mut v, w[11], 0x550c7dc3)
+        sha256Step(mut v, w[12], 0x72be5d74)
+        sha256Step(mut v, w[13], 0x80deb1fe)
+        sha256Step(mut v, w[14], 0x9bdc06a7)
+        sha256Step(mut v, w[15], 0xc19bf174)
 
-        var a: U32 = self.state[0]
-        var b: U32 = self.state[1]
-        var c: U32 = self.state[2]
-        var d: U32 = self.state[3]
-        var e: U32 = self.state[4]
-        var f: U32 = self.state[5]
-        var g: U32 = self.state[6]
-        var h: U32 = self.state[7]
+        // Rounds 16..31.
+        expandSchedule(mut w)
+        sha256Step(mut v, w[0], 0xe49b69c1)
+        sha256Step(mut v, w[1], 0xefbe4786)
+        sha256Step(mut v, w[2], 0x0fc19dc6)
+        sha256Step(mut v, w[3], 0x240ca1cc)
+        sha256Step(mut v, w[4], 0x2de92c6f)
+        sha256Step(mut v, w[5], 0x4a7484aa)
+        sha256Step(mut v, w[6], 0x5cb0a9dc)
+        sha256Step(mut v, w[7], 0x76f988da)
+        sha256Step(mut v, w[8], 0x983e5152)
+        sha256Step(mut v, w[9], 0xa831c66d)
+        sha256Step(mut v, w[10], 0xb00327c8)
+        sha256Step(mut v, w[11], 0xbf597fc7)
+        sha256Step(mut v, w[12], 0xc6e00bf3)
+        sha256Step(mut v, w[13], 0xd5a79147)
+        sha256Step(mut v, w[14], 0x06ca6351)
+        sha256Step(mut v, w[15], 0x14292967)
 
-        for i in 0..k.len() {
-            let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
-            let ch = (e & f) ^ ((~e) & g)
-            let temp1 = h +% s1 +% ch +% k[i] +% w[i]
-            let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
-            let maj = (a & b) ^ (a & c) ^ (b & c)
-            let temp2 = s0 +% maj
-            h = g
-            g = f
-            f = e
-            e = d +% temp1
-            d = c
-            c = b
-            b = a
-            a = temp1 +% temp2
-        }
+        // Rounds 32..47.
+        expandSchedule(mut w)
+        sha256Step(mut v, w[0], 0x27b70a85)
+        sha256Step(mut v, w[1], 0x2e1b2138)
+        sha256Step(mut v, w[2], 0x4d2c6dfc)
+        sha256Step(mut v, w[3], 0x53380d13)
+        sha256Step(mut v, w[4], 0x650a7354)
+        sha256Step(mut v, w[5], 0x766a0abb)
+        sha256Step(mut v, w[6], 0x81c2c92e)
+        sha256Step(mut v, w[7], 0x92722c85)
+        sha256Step(mut v, w[8], 0xa2bfe8a1)
+        sha256Step(mut v, w[9], 0xa81a664b)
+        sha256Step(mut v, w[10], 0xc24b8b70)
+        sha256Step(mut v, w[11], 0xc76c51a3)
+        sha256Step(mut v, w[12], 0xd192e819)
+        sha256Step(mut v, w[13], 0xd6990624)
+        sha256Step(mut v, w[14], 0xf40e3585)
+        sha256Step(mut v, w[15], 0x106aa070)
 
-        self.state[0] = self.state[0] +% a
-        self.state[1] = self.state[1] +% b
-        self.state[2] = self.state[2] +% c
-        self.state[3] = self.state[3] +% d
-        self.state[4] = self.state[4] +% e
-        self.state[5] = self.state[5] +% f
-        self.state[6] = self.state[6] +% g
-        self.state[7] = self.state[7] +% h
+        // Rounds 48..63.
+        expandSchedule(mut w)
+        sha256Step(mut v, w[0], 0x19a4c116)
+        sha256Step(mut v, w[1], 0x1e376c08)
+        sha256Step(mut v, w[2], 0x2748774c)
+        sha256Step(mut v, w[3], 0x34b0bcb5)
+        sha256Step(mut v, w[4], 0x391c0cb3)
+        sha256Step(mut v, w[5], 0x4ed8aa4a)
+        sha256Step(mut v, w[6], 0x5b9cca4f)
+        sha256Step(mut v, w[7], 0x682e6ff3)
+        sha256Step(mut v, w[8], 0x748f82ee)
+        sha256Step(mut v, w[9], 0x78a5636f)
+        sha256Step(mut v, w[10], 0x84c87814)
+        sha256Step(mut v, w[11], 0x8cc70208)
+        sha256Step(mut v, w[12], 0x90befffa)
+        sha256Step(mut v, w[13], 0xa4506ceb)
+        sha256Step(mut v, w[14], 0xbef9a3f7)
+        sha256Step(mut v, w[15], 0xc67178f2)
+
+        self.state[0] = self.state[0] +% v.a
+        self.state[1] = self.state[1] +% v.b
+        self.state[2] = self.state[2] +% v.c
+        self.state[3] = self.state[3] +% v.d
+        self.state[4] = self.state[4] +% v.e
+        self.state[5] = self.state[5] +% v.f
+        self.state[6] = self.state[6] +% v.g
+        self.state[7] = self.state[7] +% v.h
     }
 }
 
-@Pure @NoAlloc @NoPanic
+@Pure @NoAlloc @NoPanic @Total @Inline
 @Requires(bits > 0 && bits < 32)
 fun rotr(value: U32, bits: U32) -> U32 {
     return (value >> bits) | (value << (32 - bits))
 }
 
-@Pure @NoAlloc @NoPanic @Total
-fun digestHexDigit(value: U8) -> Text {
-    match value {
-        0 => return "0"
-        1 => return "1"
-        2 => return "2"
-        3 => return "3"
-        4 => return "4"
-        5 => return "5"
-        6 => return "6"
-        7 => return "7"
-        8 => return "8"
-        9 => return "9"
-        10 => return "a"
-        11 => return "b"
-        12 => return "c"
-        13 => return "d"
-        14 => return "e"
-        15 => return "f"
-        _ => return "?"
-    }
+@Pure @NoAlloc @NoPanic @Total @Inline
+fun sigma0(x: U32) -> U32 {
+    return rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
+}
+
+@Pure @NoAlloc @NoPanic @Total @Inline
+fun sigma1(x: U32) -> U32 {
+    return rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
+}
+
+@NoAlloc @NoPanic @Total @Inline
+fun expandSchedule(mut w: Array<U32, 16>) {
+    w[0] = w[0] +% sigma0(w[1]) +% w[9] +% sigma1(w[14])
+    w[1] = w[1] +% sigma0(w[2]) +% w[10] +% sigma1(w[15])
+    w[2] = w[2] +% sigma0(w[3]) +% w[11] +% sigma1(w[0])
+    w[3] = w[3] +% sigma0(w[4]) +% w[12] +% sigma1(w[1])
+    w[4] = w[4] +% sigma0(w[5]) +% w[13] +% sigma1(w[2])
+    w[5] = w[5] +% sigma0(w[6]) +% w[14] +% sigma1(w[3])
+    w[6] = w[6] +% sigma0(w[7]) +% w[15] +% sigma1(w[4])
+    w[7] = w[7] +% sigma0(w[8]) +% w[0] +% sigma1(w[5])
+    w[8] = w[8] +% sigma0(w[9]) +% w[1] +% sigma1(w[6])
+    w[9] = w[9] +% sigma0(w[10]) +% w[2] +% sigma1(w[7])
+    w[10] = w[10] +% sigma0(w[11]) +% w[3] +% sigma1(w[8])
+    w[11] = w[11] +% sigma0(w[12]) +% w[4] +% sigma1(w[9])
+    w[12] = w[12] +% sigma0(w[13]) +% w[5] +% sigma1(w[10])
+    w[13] = w[13] +% sigma0(w[14]) +% w[6] +% sigma1(w[11])
+    w[14] = w[14] +% sigma0(w[15]) +% w[7] +% sigma1(w[12])
+    w[15] = w[15] +% sigma0(w[0]) +% w[8] +% sigma1(w[13])
+}
+
+@NoAlloc @NoPanic @Total @Inline
+fun sha256Step(mut v: Sha256Vars, word: U32, k: U32) {
+    let s1 = rotr(v.e, 6) ^ rotr(v.e, 11) ^ rotr(v.e, 25)
+    let ch = (v.e & v.f) ^ ((~v.e) & v.g)
+    let temp1 = v.h +% s1 +% ch +% k +% word
+    let s0 = rotr(v.a, 2) ^ rotr(v.a, 13) ^ rotr(v.a, 22)
+    let maj = (v.a & v.b) ^ (v.a & v.c) ^ (v.b & v.c)
+    let temp2 = s0 +% maj
+    v.h = v.g
+    v.g = v.f
+    v.f = v.e
+    v.e = v.d +% temp1
+    v.d = v.c
+    v.c = v.b
+    v.b = v.a
+    v.a = temp1 +% temp2
 }
 
 impl Format for Digest32 {
+    /// Writes the digest as 64 lowercase hexadecimal ASCII characters.
     fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
         for i in 0..self.bytes.len() {
-            let value = self.bytes[i]
-            let high = value >> 4
-            let low = value & 0x0F
-            sink.writeText(digestHexDigit(high))?
-            sink.writeText(digestHexDigit(low))?
+            let offset = (self.bytes[i] as USize) << 1
+            sink.writeText(hexBytePairs.slice(offset, offset + 2))?
         }
         return Ok(())
     }

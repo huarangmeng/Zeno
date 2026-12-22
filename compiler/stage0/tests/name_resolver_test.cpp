@@ -265,10 +265,18 @@ void testBuiltinLibraryResolution() {
            "core.hash should load");
     expect(findModuleId(package, "core.traits").has_value(),
            "core.traits should load");
-    expect(findModuleId(package, "alloc.collections").has_value(),
-           "alloc.collections should load");
+    expect(findModuleId(package, "alloc.vec").has_value(),
+           "alloc.vec should load");
+    expect(findModuleId(package, "alloc.string").has_value(),
+           "alloc.string should load");
+    expect(findModuleId(package, "alloc.map").has_value(),
+           "alloc.map should load");
+    expect(findModuleId(package, "alloc.set").has_value(),
+           "alloc.set should load");
     expect(findModuleId(package, "alloc.box").has_value(),
            "alloc.box should load");
+    expect(findModuleId(package, "alloc.shared").has_value(),
+           "alloc.shared should load");
     expect(findModuleId(package, "std.path").has_value(),
            "std.path should load");
     expect(findModuleId(package, "std.fs").has_value(),

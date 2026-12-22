@@ -2004,7 +2004,9 @@ void testSourceContainerAndOsRuntimeShims() {
   fs::create_directories(directory);
   const fs::path sourcePath = directory / "containers.zn";
   writeFile(sourcePath,
-            R"(use alloc.collections.{Map, Buffer, String}
+            R"(use alloc.map.Map
+use alloc.string.String
+use alloc.vec.Buffer
 use std.fs
 use std.io
 
@@ -2073,7 +2075,8 @@ fun main() -> I32 {
 std::string bridgeSourceProgram(const fs::path &dataDirectory) {
   const std::string dataPath = dataDirectory.generic_string();
   std::ostringstream source;
-  source << "use alloc.collections.{String, Vec}\n"
+  source << "use alloc.string.String\n"
+            "use alloc.vec.Vec\n"
             "use core.mem.replace\n"
             "use std.fs\n"
             "use std.io\n"

@@ -54,7 +54,7 @@
 | --- | --- | --- | --- |
 | **P0（M1 前必齐）** | `core.mem` / `core.option` / `core.result` / `core.traits` / `core.format` | `swap`/`replace`/`sizeOf`/`alignOf`/`offsetOf`、`Option`/`Result` 组合子、`Eq`/`Ord`/`Hash`/`Format`/`Debug` | 编译器原语 + 纯 Zeno |
 | **P0（M1 前必齐）** | `core.slice` / `core.char` | `Text` UTF-8 校验/切片/查找/按行切分、`Char` ASCII 分类、`parseI64`/`parseU64`/`parseU64Radix`/`parseF64`、`Slice`/`MutSlice`、`Bytes` 端序读取 | 纯 Zeno（编译期/运行时无宿主依赖） |
-| **P0（M1 前必齐）** | `alloc.collections` / `alloc.box` | `Vec`（`at`/`atMut`/`get`/`sort`/`sortBy`/`append`）、`Buffer`、`String`（`pushChar`/`pushFormat`/`fromUtf8`）、`Map`（`MapSlot`/`find`/`at`/`atMut`/`keyAt`/`slots`/`get`）、`Set`、`Box`/`Shared` | 纯 Zeno 封装 + `runtime/stage0/collections.h` |
+| **P0（M1 前必齐）** | `alloc.vec` / `alloc.string` / `alloc.map` / `alloc.set` / `alloc.box` / `alloc.shared` | `Vec`（`at`/`atMut`/`get`/`sort`/`sortBy`/`append`）、`Buffer`、`String`（`pushChar`/`pushFormat`/`fromUtf8`）、`Map`（`MapSlot`/`find`/`at`/`atMut`/`keyAt`/`slots`/`get`）、`Set`、`Box`/`Shared` | 纯 Zeno 封装 + `runtime/stage0/collections.h` |
 | **P0（M1 前必齐）** | `std.io` / `std.fs` / `std.path` / `std.env` / `std.process` | `print`/`println`/`eprint`/`eprintln`、同步 `File`、`readToString`/`writeAtomic`/`createDirAll`/`readDir`（稳定字典序）、`PathBuf`、`args`/`var`/`currentDir`、`exit`/`Command` | `PathBuf` 纯 Zeno；OS 原语走 Runtime ABI v2 |
 | **P1（M2–M3 补齐）** | `core.hash` / `std.time` / `std.thread` / `std.sync` | `Sha256`/`Digest32`、`Instant`/`Duration`/`SystemTime`、`Thread`、`Mutex`/`MutexGuard`/`Atomic` | `Sha256` 纯 Zeno；其余走 Runtime ABI v1/v2 |
 | **Post-Bootstrap** | `std.task` / `core.future` 异步状态机 | `async`/`await` 状态机降级与任务调度 | 自举完成后独立接入 |
