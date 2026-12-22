@@ -1,0 +1,1057 @@
+// ============================================================================
+// Stage 1 Parser - File, Use & Top-Level Item Declarations
+// ============================================================================
+
+use zenoStage1.ast.{
+    AssociatedType, AstArena, CompositionDecl, ConstantDecl, DestroyDecl, DocComment, EnumDecl,
+    EnumVariant, EnumVariantKind, ExampleDecl, ForeignDecl, FunctionDecl, GenericParameter,
+    Identifier, ImplDecl, ImplMember, ImplMemberKind, ImplTypeAlias, InterfaceDecl,
+    InterfaceMember, InterfaceMemberKind, ItemId, NodeId, RecordDecl, SourceFile, StaticDecl,
+    StructField, TypeAliasDecl, TypeId, UseDecl, ViewKind, Visibility, emptyIdentifier, noBlock,
+    noItem, noType,
+}
+use zenoStage1.diag.{Position, Span}
+use zenoStage1.lex.TokenKind
+use zenoStage1.parse.cursor.{Parser, RecordOrEnum, finishItem, missingMessage}
+
+impl Parser {
+    pub fun parseFile(mut self, mut arena: AstArena) -> SourceFile {
+        self.skipNewlines()
+        let moduleDocs = self.parseModuleDocComments()
+        self.skipNewlines()
+        var uses = Vec::<UseDecl>.withCapacity(2)
+        while self.at(TokenKind.KwUse) || self.at(TokenKind.ModuleDocComment) ||
+            (self.at(TokenKind.DocComment) && self.nextNonDocTokenIs(TokenKind.KwUse)) {
+            if self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                continue
+            }
+            if self.at(TokenKind.DocComment) {
+                let misplaced = self.parseDocComments()
+                let span = self.docBlockSpan(misplaced)
+                self.diagnose(
+                    .SyntaxNotAllowed,
+                    span,
+                    "doc comment '///' cannot attach to 'use' declaration; use '//!' for module documentation",
+                )
+                self.skipNewlines()
+                continue
+            }
+            let useDecl = self.parseUseDecl()
+            uses.push(move useDecl)
+            if self.at(TokenKind.Newline) {
+                self.skipNewlines()
+            } else if self.at(TokenKind.EndOfFile) {
+                break
+            } else if self.at(TokenKind.Semicolon) {
+                self.diagnoseHere(.SyntaxNotAllowed, "statements and declarations are separated by newlines, not ';'")
+                self.advance()
+                self.skipNewlines()
+            } else {
+                let full = missingMessage("expected newline after use declaration", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+            }
+        }
+
+        var items = Vec::<ItemId>.withCapacity(16)
+        while !self.at(TokenKind.EndOfFile) {
+            self.skipNewlines()
+            if self.at(TokenKind.EndOfFile) {
+                break
+            }
+            if self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                continue
+            }
+            let before = self.pos
+            let diagBefore = self.lex.diagnostics.len()
+            let item = self.parseItem(mut arena)
+            if item != noItem {
+                items.push(item)
+            }
+            if self.at(TokenKind.Newline) {
+                self.skipNewlines()
+            } else if self.at(TokenKind.EndOfFile) {
+                break
+            } else if self.at(TokenKind.Semicolon) {
+                self.diagnoseHere(.SyntaxNotAllowed, "statements and declarations are separated by newlines, not ';'")
+                self.advance()
+                self.skipNewlines()
+            } else {
+                if self.lex.diagnostics.len() == diagBefore {
+                    let full = missingMessage("expected newline after declaration", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                if !self.canStartItem() {
+                    self.synchronizeItem()
+                }
+            }
+            if self.pos == before {
+                if !self.at(TokenKind.EndOfFile) {
+                    self.advance()
+                } else {
+                    break
+                }
+            }
+        }
+
+        let end = self.lex.tokens.at(self.lex.tokens.len() - 1).span.end
+        return SourceFile {
+            file: self.file,
+            docs: move moduleDocs,
+            uses: move uses,
+            items: move items,
+            span: Span {
+                file: self.file,
+                begin: Position { byte: 0, line: 1, column: 1 },
+                end: end,
+            },
+        }
+    }
+
+    pub fun parseStandaloneExpression(mut self, mut arena: AstArena) -> NodeId {
+        self.skipNewlines()
+        let expression = self.parseExpression(false, mut arena)
+        self.skipNewlines()
+        if !self.at(TokenKind.EndOfFile) {
+            let full = missingMessage("unexpected token in interpolation expression", self.kind())
+            self.diagnoseHere(.SyntaxNotAllowed, full.view())
+        }
+        return expression
+    }
+
+    pub fun parseUseDecl(mut self) -> UseDecl {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwUse, "expected 'use'")
+        var decl = UseDecl {
+            path: Vec::<Identifier>.withCapacity(4),
+            hasGroup: false,
+            group: Vec::<Identifier>.withCapacity(4),
+            span: self.spanFrom(begin),
+        }
+        let firstKind = self.kind()
+        if firstKind != TokenKind.Identifier && firstKind != TokenKind.KwSelfType && firstKind != TokenKind.KwVar {
+            let full = missingMessage("expected module path after 'use'", firstKind)
+            self.diagnoseHere(.MissingSymbol, full.view())
+            decl.span = self.spanFrom(begin)
+            return move decl
+        }
+        decl.path.push(self.pathSegment())
+        while self.at(TokenKind.Dot) {
+            if self.kindAt(1) == TokenKind.LBrace {
+                self.advance()
+                decl.hasGroup = true
+                self.advance()
+                self.skipNewlines()
+                while !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) {
+                    self.skipNewlines()
+                    if self.at(TokenKind.RBrace) {
+                        break
+                    }
+                    let itemKind = self.kind()
+                    if itemKind == TokenKind.Identifier || itemKind == TokenKind.KwSelfType || itemKind == TokenKind.KwVar {
+                        decl.group.push(self.pathSegment())
+                    } else {
+                        let full = missingMessage("expected imported name", itemKind)
+                        self.diagnoseHere(.MissingSymbol, full.view())
+                        if !self.at(TokenKind.Comma) {
+                            break
+                        }
+                    }
+                    self.skipNewlines()
+                    if self.matchKind(TokenKind.Comma) {
+                        self.skipNewlines()
+                        continue
+                    }
+                    break
+                }
+                if decl.group.len() == 0 {
+                    self.diagnoseHere(.MissingSymbol, "expected at least one imported name")
+                }
+                self.expect(TokenKind.RBrace, "expected '}}' to close use group")
+                break
+            }
+            self.advance()
+            self.skipNewlines()
+            let segmentKind = self.kind()
+            if segmentKind == TokenKind.Identifier || segmentKind == TokenKind.KwSelfType || segmentKind == TokenKind.KwVar {
+                decl.path.push(self.pathSegment())
+            } else {
+                let full = missingMessage("expected path segment after '.'", segmentKind)
+                self.diagnoseHere(.MissingSymbol, full.view())
+                break
+            }
+        }
+        decl.span = self.spanFrom(begin)
+        return move decl
+    }
+
+    pub fun parseFunctionDecl(mut self, visibility: Visibility, isConst: Bool, isAsync: Bool, mut arena: AstArena) -> FunctionDecl {
+        let begin = self.beginAt(0)
+        if isConst {
+            self.expect(TokenKind.KwConst, "expected 'const'")
+        }
+        if isAsync {
+            self.expect(TokenKind.KwAsync, "expected 'async'")
+        }
+        let signature = self.parseFunctionSignature(mut arena)
+        var hasBody = false
+        var body = noBlock
+        if self.at(TokenKind.LBrace) {
+            body = self.parseBlock(mut arena)
+            hasBody = true
+        } else if !self.atStatementEnd() {
+            let full = missingMessage("expected function body or newline after signature", self.kind())
+            self.diagnoseHere(.MissingSymbol, full.view())
+        }
+        return FunctionDecl {
+            visibility: visibility,
+            isConst: isConst,
+            isAsync: isAsync,
+            signature: move signature,
+            hasBody: hasBody,
+            body: body,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseRecordOrEnum(mut self, visibility: Visibility, begin: Position, mut arena: AstArena) -> RecordOrEnum {
+        var isCopy = false
+        if self.matchKind(TokenKind.KwCopy) {
+            isCopy = true
+        }
+        var view = ViewKind.None
+        if self.atContextual("view") {
+            self.advance()
+            view = .Shared
+        } else if self.at(TokenKind.KwMut) {
+            self.advance()
+            if self.atContextual("view") {
+                self.advance()
+                view = .Mutable
+            } else {
+                let full = missingMessage("expected 'view' after 'mut'", self.kind())
+                self.diagnoseHere(.SyntaxNotAllowed, full.view())
+                self.synchronizeItem()
+                return RecordOrEnum {
+                    valid: false,
+                    isRecord: true,
+                    record: RecordDecl {
+                        visibility: visibility,
+                        isCopy: false,
+                        view: .None,
+                        name: emptyIdentifier(self.spanFrom(begin)),
+                        generics: Vec::<GenericParameter>.withCapacity(0),
+                        fields: Vec::<StructField>.withCapacity(0),
+                        span: self.spanFrom(begin),
+                    },
+                    enumeration: EnumDecl {
+                        visibility: visibility,
+                        isCopy: false,
+                        name: emptyIdentifier(self.spanFrom(begin)),
+                        generics: Vec::<GenericParameter>.withCapacity(0),
+                        variants: Vec::<EnumVariant>.withCapacity(0),
+                        span: self.spanFrom(begin),
+                    },
+                }
+            }
+        }
+        if self.at(TokenKind.KwStruct) {
+            if isCopy && view == ViewKind.Mutable {
+                self.diagnoseHere(.SyntaxNotAllowed, "'copy' cannot be combined with 'mut view'")
+            }
+            let record = self.parseRecordDecl(visibility, isCopy, view, begin, mut arena)
+            return RecordOrEnum {
+                valid: true,
+                isRecord: true,
+                record: move record,
+                enumeration: EnumDecl {
+                    visibility: visibility,
+                    isCopy: false,
+                    name: emptyIdentifier(self.spanFrom(begin)),
+                    generics: Vec::<GenericParameter>.withCapacity(0),
+                    variants: Vec::<EnumVariant>.withCapacity(0),
+                    span: self.spanFrom(begin),
+                },
+            }
+        }
+        if self.at(TokenKind.KwEnum) {
+            if view != ViewKind.None {
+                self.diagnoseHere(.SyntaxNotAllowed, "'view' applies only to struct declarations")
+            }
+            let enumeration = self.parseEnumDecl(visibility, isCopy, begin, mut arena)
+            return RecordOrEnum {
+                valid: true,
+                isRecord: false,
+                record: RecordDecl {
+                    visibility: visibility,
+                    isCopy: false,
+                    view: .None,
+                    name: emptyIdentifier(self.spanFrom(begin)),
+                    generics: Vec::<GenericParameter>.withCapacity(0),
+                    fields: Vec::<StructField>.withCapacity(0),
+                    span: self.spanFrom(begin),
+                },
+                enumeration: move enumeration,
+            }
+        }
+        let full = missingMessage("expected 'struct' or 'enum' after modifiers", self.kind())
+        self.diagnoseHere(.SyntaxNotAllowed, full.view())
+        self.synchronizeItem()
+        return RecordOrEnum {
+            valid: false,
+            isRecord: true,
+            record: RecordDecl {
+                visibility: visibility,
+                isCopy: false,
+                view: .None,
+                name: emptyIdentifier(self.spanFrom(begin)),
+                generics: Vec::<GenericParameter>.withCapacity(0),
+                fields: Vec::<StructField>.withCapacity(0),
+                span: self.spanFrom(begin),
+            },
+            enumeration: EnumDecl {
+                visibility: visibility,
+                isCopy: false,
+                name: emptyIdentifier(self.spanFrom(begin)),
+                generics: Vec::<GenericParameter>.withCapacity(0),
+                variants: Vec::<EnumVariant>.withCapacity(0),
+                span: self.spanFrom(begin),
+            },
+        }
+    }
+
+    pub fun parseRecordDecl(mut self, visibility: Visibility, isCopy: Bool, view: ViewKind, begin: Position, mut arena: AstArena) -> RecordDecl {
+        self.expect(TokenKind.KwStruct, "expected 'struct'")
+        let name = self.expectIdentifier("expected struct name")
+        let generics = self.parseGenericParameters(mut arena)
+        self.expect(TokenKind.LBrace, "expected '{{' in struct declaration")
+        self.skipNewlines()
+        let fields = self.parseStructFieldsBody(mut arena)
+        self.expect(TokenKind.RBrace, "expected '}}' to close struct declaration")
+        return RecordDecl {
+            visibility: visibility,
+            isCopy: isCopy,
+            view: view,
+            name: move name,
+            generics: move generics,
+            fields: move fields,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseEnumDecl(mut self, visibility: Visibility, isCopy: Bool, begin: Position, mut arena: AstArena) -> EnumDecl {
+        self.expect(TokenKind.KwEnum, "expected 'enum'")
+        let name = self.expectIdentifier("expected enum name")
+        let generics = self.parseGenericParameters(mut arena)
+        self.expect(TokenKind.LBrace, "expected '{{' in enum declaration")
+        self.skipNewlines()
+        var variants = Vec::<EnumVariant>.withCapacity(4)
+        while !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) {
+            self.skipNewlines()
+            if self.at(TokenKind.RBrace) {
+                break
+            }
+            if self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                continue
+            }
+            let before = self.pos
+            let variantBegin = self.beginAt(0)
+            var variantDocs = self.parseDocComments()
+            self.skipNewlines()
+            while self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                if self.at(TokenKind.DocComment) {
+                    var moreDocs = self.parseDocComments()
+                    variantDocs.append(move moreDocs)
+                    self.skipNewlines()
+                }
+            }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                if variantDocs.len() > 0 {
+                    let full = missingMessage("expected enum variant after doc comments", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                break
+            }
+            let variantName = self.expectIdentifier("expected enum variant name")
+            var payloadKind = EnumVariantKind.None
+            var positional = Vec::<TypeId>.withCapacity(2)
+            var variantFields = Vec::<StructField>.withCapacity(2)
+            if self.at(TokenKind.LParen) {
+                self.advance()
+                self.skipNewlines()
+                payloadKind = .Positional
+                if !self.at(TokenKind.RParen) {
+                    while true {
+                        self.skipNewlines()
+                        if self.at(TokenKind.RParen) {
+                            break
+                        }
+                        positional.push(self.parseType(mut arena))
+                        self.skipNewlines()
+                        if self.matchKind(TokenKind.Comma) {
+                            self.skipNewlines()
+                            continue
+                        }
+                        break
+                    }
+                }
+                self.skipNewlines()
+                self.expect(TokenKind.RParen, "expected ')' to close enum variant payload")
+            } else if self.at(TokenKind.LBrace) {
+                self.advance()
+                self.skipNewlines()
+                payloadKind = .NamedFields
+                variantFields = self.parseStructFieldsBody(mut arena)
+                self.expect(TokenKind.RBrace, "expected '}}' to close enum variant fields")
+            }
+            variants.push(EnumVariant {
+                docs: move variantDocs,
+                name: move variantName,
+                payloadKind: payloadKind,
+                positional: move positional,
+                fields: move variantFields,
+                span: self.spanFrom(variantBegin),
+            })
+            var separated = false
+            while self.at(TokenKind.Newline) || self.at(TokenKind.Comma) {
+                self.advance()
+                separated = true
+            }
+            if !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) && !separated {
+                let full = missingMessage("expected newline or ',' between enum variants", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+                if self.pos == before {
+                    self.advance()
+                }
+            }
+        }
+        self.expect(TokenKind.RBrace, "expected '}}' to close enum declaration")
+        return EnumDecl {
+            visibility: visibility,
+            isCopy: isCopy,
+            name: move name,
+            generics: move generics,
+            variants: move variants,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseStructFieldsBody(mut self, mut arena: AstArena) -> Vec<StructField> {
+        var fields = Vec::<StructField>.withCapacity(4)
+        self.skipNewlines()
+        while !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) {
+            self.skipNewlines()
+            if self.at(TokenKind.RBrace) {
+                break
+            }
+            if self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                continue
+            }
+            let before = self.pos
+            let fieldBegin = self.beginAt(0)
+            var fieldDocs = self.parseDocComments()
+            self.skipNewlines()
+            while self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                if self.at(TokenKind.DocComment) {
+                    var moreDocs = self.parseDocComments()
+                    fieldDocs.append(move moreDocs)
+                    self.skipNewlines()
+                }
+            }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                if fieldDocs.len() > 0 {
+                    let full = missingMessage("expected field after doc comments", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                break
+            }
+            let visibility = self.parseVisibility()
+            let name = self.expectIdentifier("expected field name")
+            self.expect(TokenKind.Colon, "expected ':' after field name")
+            self.skipNewlines()
+            let typeId = self.parseType(mut arena)
+            fields.push(StructField {
+                docs: move fieldDocs,
+                visibility: visibility,
+                name: move name,
+                typeId: typeId,
+                span: self.spanFrom(fieldBegin),
+            })
+            var separated = false
+            while self.at(TokenKind.Newline) || self.at(TokenKind.Comma) {
+                self.advance()
+                separated = true
+            }
+            if !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) && !separated {
+                let full = missingMessage("expected newline or ',' between fields", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+                if self.pos == before {
+                    self.advance()
+                }
+            }
+        }
+        return move fields
+    }
+
+    pub fun parseInterfaceDecl(mut self, visibility: Visibility, mut arena: AstArena) -> InterfaceDecl {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwInterface, "expected 'interface'")
+        let name = self.expectIdentifier("expected interface name")
+        let generics = self.parseGenericParameters(mut arena)
+        var supertraits = Vec::<TypeId>.withCapacity(2)
+        if self.matchKind(TokenKind.Colon) {
+            self.skipNewlines()
+            while true {
+                self.skipNewlines()
+                supertraits.push(self.parseNamedType(mut arena))
+                self.skipNewlines()
+                if self.matchKind(TokenKind.Comma) {
+                    self.skipNewlines()
+                    if self.at(TokenKind.LBrace) {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+        }
+        self.expect(TokenKind.LBrace, "expected '{{' in interface declaration")
+        self.skipNewlines()
+        var members = Vec::<InterfaceMember>.withCapacity(4)
+        while !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) {
+            self.skipNewlines()
+            if self.at(TokenKind.RBrace) {
+                break
+            }
+            if self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                continue
+            }
+            let before = self.pos
+            let diagBefore = self.lex.diagnostics.len()
+            let memberBegin = self.beginAt(0)
+            var memberDocs = self.parseDocComments()
+            self.skipNewlines()
+            while self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                if self.at(TokenKind.DocComment) {
+                    var moreDocs = self.parseDocComments()
+                    memberDocs.append(move moreDocs)
+                    self.skipNewlines()
+                }
+            }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                if memberDocs.len() > 0 {
+                    let full = missingMessage("expected interface member after doc comments", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                break
+            }
+            var annotations = self.parseAnnotations(false, mut arena)
+            self.skipNewlines()
+            while self.at(TokenKind.DocComment) || self.at(TokenKind.ModuleDocComment) {
+                if self.at(TokenKind.ModuleDocComment) {
+                    self.consumeMisplacedModuleDocs()
+                } else {
+                    var misplaced = self.parseDocComments()
+                    let span = self.docBlockSpan(misplaced)
+                    self.diagnose(.SyntaxNotAllowed, span, "doc comment '///' must precede annotations")
+                    memberDocs.append(move misplaced)
+                    self.skipNewlines()
+                }
+                if self.at(TokenKind.At) {
+                    var moreAnnotations = self.parseAnnotations(false, mut arena)
+                    annotations.append(move moreAnnotations)
+                    self.skipNewlines()
+                }
+            }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                if annotations.len() > 0 {
+                    let full = missingMessage("expected interface member after annotations", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                break
+            }
+            var memberKind: InterfaceMemberKind = .AssociatedType(AssociatedType {
+                name: emptyIdentifier(self.spanFrom(memberBegin)),
+                bounds: Vec::<TypeId>.withCapacity(0),
+                span: self.spanFrom(memberBegin),
+            })
+            if self.at(TokenKind.KwType) {
+                let typeBegin = self.beginAt(0)
+                self.advance()
+                let associatedName = self.expectIdentifier("expected associated type name")
+                var bounds = Vec::<TypeId>.withCapacity(0)
+                if self.matchKind(TokenKind.Colon) {
+                    self.skipNewlines()
+                    bounds = self.parseBounds(mut arena)
+                }
+                memberKind = .AssociatedType(AssociatedType {
+                    name: move associatedName,
+                    bounds: move bounds,
+                    span: self.spanFrom(typeBegin),
+                })
+            } else {
+                var isConst = false
+                var isAsync = false
+                if self.at(TokenKind.KwConst) && self.kindAt(1) == TokenKind.KwFun {
+                    isConst = true
+                } else if self.at(TokenKind.KwAsync) && self.kindAt(1) == TokenKind.KwFun {
+                    isAsync = true
+                }
+                let function = self.parseFunctionDecl(Visibility.Private, isConst, isAsync, mut arena)
+                memberKind = .Function(move function)
+            }
+            members.push(InterfaceMember {
+                docs: move memberDocs,
+                annotations: move annotations,
+                kind: move memberKind,
+                span: self.spanFrom(memberBegin),
+            })
+            if self.at(TokenKind.Newline) {
+                self.skipNewlines()
+            } else if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                // done
+            } else {
+                if self.lex.diagnostics.len() == diagBefore {
+                    let full = missingMessage("expected newline after interface member", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                if self.pos == before && !self.at(TokenKind.EndOfFile) {
+                    self.advance()
+                }
+            }
+        }
+        self.expect(TokenKind.RBrace, "expected '}}' to close interface declaration")
+        return InterfaceDecl {
+            visibility: visibility,
+            name: move name,
+            generics: move generics,
+            supertraits: move supertraits,
+            members: move members,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseImplDecl(mut self, isTrust: Bool, begin: Position, mut arena: AstArena) -> ImplDecl {
+        if isTrust {
+            self.expect(TokenKind.KwTrust, "expected 'trust'")
+        }
+        self.expect(TokenKind.KwImpl, "expected 'impl'")
+        let generics = self.parseGenericParameters(mut arena)
+        let firstType = self.parseNamedType(mut arena)
+        var hasTrait = false
+        var traitType = noType
+        var targetType = firstType
+        if self.matchKind(TokenKind.KwFor) {
+            hasTrait = true
+            traitType = firstType
+            targetType = self.parseNamedType(mut arena)
+        }
+        self.expect(TokenKind.LBrace, "expected '{{' in implementation declaration")
+        self.skipNewlines()
+        var members = Vec::<ImplMember>.withCapacity(4)
+        while !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) {
+            self.skipNewlines()
+            if self.at(TokenKind.RBrace) {
+                break
+            }
+            if self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                continue
+            }
+            let before = self.pos
+            let diagBefore = self.lex.diagnostics.len()
+            let memberBegin = self.beginAt(0)
+            var memberDocs = self.parseDocComments()
+            self.skipNewlines()
+            while self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+                if self.at(TokenKind.DocComment) {
+                    var moreDocs = self.parseDocComments()
+                    memberDocs.append(move moreDocs)
+                    self.skipNewlines()
+                }
+            }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                if memberDocs.len() > 0 {
+                    let full = missingMessage("expected implementation member after doc comments", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                break
+            }
+            var annotations = self.parseAnnotations(false, mut arena)
+            self.skipNewlines()
+            while self.at(TokenKind.DocComment) || self.at(TokenKind.ModuleDocComment) {
+                if self.at(TokenKind.ModuleDocComment) {
+                    self.consumeMisplacedModuleDocs()
+                } else {
+                    var misplaced = self.parseDocComments()
+                    let span = self.docBlockSpan(misplaced)
+                    self.diagnose(.SyntaxNotAllowed, span, "doc comment '///' must precede annotations")
+                    memberDocs.append(move misplaced)
+                    self.skipNewlines()
+                }
+                if self.at(TokenKind.At) {
+                    var moreAnnotations = self.parseAnnotations(false, mut arena)
+                    annotations.append(move moreAnnotations)
+                    self.skipNewlines()
+                }
+            }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                if annotations.len() > 0 {
+                    let full = missingMessage("expected implementation member after annotations", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                break
+            }
+            let memberVisibility = self.parseVisibility()
+            var memberKind: ImplMemberKind = .TypeAlias(ImplTypeAlias {
+                name: emptyIdentifier(self.spanFrom(memberBegin)),
+                typeId: noType,
+                span: self.spanFrom(memberBegin),
+            })
+            var parsed = false
+            if self.at(TokenKind.KwConst) && self.kindAt(1) == TokenKind.KwFun {
+                let function = self.parseFunctionDecl(memberVisibility, true, false, mut arena)
+                memberKind = .Function(move function)
+                parsed = true
+            } else if self.at(TokenKind.KwAsync) && self.kindAt(1) == TokenKind.KwFun {
+                let function = self.parseFunctionDecl(memberVisibility, false, true, mut arena)
+                memberKind = .Function(move function)
+                parsed = true
+            } else if self.at(TokenKind.KwFun) {
+                let function = self.parseFunctionDecl(memberVisibility, false, false, mut arena)
+                memberKind = .Function(move function)
+                parsed = true
+            } else if self.at(TokenKind.KwConst) {
+                let constant = self.parseConstantDecl(memberVisibility, mut arena)
+                memberKind = .Constant(move constant)
+                parsed = true
+            } else if self.at(TokenKind.KwType) {
+                let aliasBegin = self.beginAt(0)
+                self.advance()
+                let aliasName = self.expectIdentifier("expected associated type name")
+                self.expect(TokenKind.Equal, "expected '=' in associated type definition")
+                self.skipNewlines()
+                let typeId = self.parseType(mut arena)
+                memberKind = .TypeAlias(ImplTypeAlias {
+                    name: move aliasName,
+                    typeId: typeId,
+                    span: self.spanFrom(aliasBegin),
+                })
+                parsed = true
+            } else if self.at(TokenKind.KwDestroy) {
+                let destroyBegin = self.beginAt(0)
+                self.advance()
+                let body = self.parseBlock(mut arena)
+                memberKind = .Destroy(DestroyDecl {
+                    body: body,
+                    span: self.spanFrom(destroyBegin),
+                })
+                parsed = true
+            }
+            if !parsed {
+                let full = missingMessage("expected implementation member", self.kind())
+                self.diagnoseHere(.SyntaxNotAllowed, full.view())
+                self.synchronizeStatement()
+                if self.pos == before && !self.at(TokenKind.EndOfFile) {
+                    self.advance()
+                }
+                continue
+            }
+            members.push(ImplMember {
+                docs: move memberDocs,
+                annotations: move annotations,
+                kind: move memberKind,
+                span: self.spanFrom(memberBegin),
+            })
+            if self.at(TokenKind.Newline) {
+                self.skipNewlines()
+            } else if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                // done
+            } else {
+                if self.lex.diagnostics.len() == diagBefore {
+                    let full = missingMessage("expected newline after implementation member", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                }
+                if self.pos == before && !self.at(TokenKind.EndOfFile) {
+                    self.advance()
+                }
+            }
+        }
+        self.expect(TokenKind.RBrace, "expected '}}' to close implementation declaration")
+        return ImplDecl {
+            isTrust: isTrust,
+            generics: move generics,
+            hasTrait: hasTrait,
+            traitType: traitType,
+            targetType: targetType,
+            members: move members,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseTypeAliasDecl(mut self, visibility: Visibility, mut arena: AstArena) -> TypeAliasDecl {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwType, "expected 'type'")
+        let name = self.expectIdentifier("expected type alias name")
+        let generics = self.parseGenericParameters(mut arena)
+        self.expect(TokenKind.Equal, "expected '=' in type alias declaration")
+        self.skipNewlines()
+        let typeId = self.parseType(mut arena)
+        return TypeAliasDecl {
+            visibility: visibility,
+            name: move name,
+            generics: move generics,
+            typeId: typeId,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseConstantDecl(mut self, visibility: Visibility, mut arena: AstArena) -> ConstantDecl {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwConst, "expected 'const'")
+        let name = self.expectIdentifier("expected constant name")
+        var hasType = false
+        var typeId = noType
+        if self.matchKind(TokenKind.Colon) {
+            self.skipNewlines()
+            typeId = self.parseType(mut arena)
+            hasType = true
+        }
+        self.expect(TokenKind.Equal, "expected '=' in constant declaration")
+        self.skipNewlines()
+        let value = self.parseExpression(false, mut arena)
+        return ConstantDecl {
+            visibility: visibility,
+            name: move name,
+            hasType: hasType,
+            typeId: typeId,
+            value: value,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseStaticDecl(mut self, visibility: Visibility, mut arena: AstArena) -> StaticDecl {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwStatic, "expected 'static'")
+        let name = self.expectIdentifier("expected static item name")
+        self.expect(TokenKind.Colon, "expected ':' after static item name")
+        self.skipNewlines()
+        let typeId = self.parseType(mut arena)
+        self.expect(TokenKind.Equal, "expected '=' in static declaration")
+        self.skipNewlines()
+        let value = self.parseExpression(false, mut arena)
+        return StaticDecl {
+            visibility: visibility,
+            name: move name,
+            typeId: typeId,
+            value: value,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseForeignDecl(mut self, visibility: Visibility, begin: Position, mut arena: AstArena) -> ForeignDecl {
+        self.expect(TokenKind.KwExtern, "expected 'extern'")
+        var symbol = String.empty()
+        if self.at(TokenKind.StringLiteral) {
+            symbol = self.decodedStringLiteralAt(0)
+            self.advance()
+        } else {
+            let full = missingMessage("expected external symbol string after 'extern'", self.kind())
+            self.diagnoseHere(.MissingSymbol, full.view())
+        }
+        let signature = self.parseFunctionSignature(mut arena)
+        return ForeignDecl {
+            visibility: visibility,
+            symbol: move symbol,
+            signature: move signature,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseCompositionDecl(mut self, mut arena: AstArena) -> CompositionDecl {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwAnnotation, "expected 'annotation'")
+        let name = self.expectIdentifier("expected annotation name")
+        self.expect(TokenKind.LBrace, "expected '{{' in annotation declaration")
+        self.skipNewlines()
+        let annotations = self.parseAnnotations(false, mut arena)
+        self.skipNewlines()
+        if annotations.len() == 0 {
+            self.diagnoseHere(.MissingSymbol, "expected at least one annotation in composition declaration")
+        }
+        self.expect(TokenKind.RBrace, "expected '}}' to close annotation declaration")
+        return CompositionDecl {
+            name: move name,
+            annotations: move annotations,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseExampleDecl(mut self, mut arena: AstArena) -> ExampleDecl {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwExample, "expected 'example'")
+        let name = self.expectIdentifier("expected example name")
+        self.exampleDepth += 1
+        let body = self.parseBlock(mut arena)
+        self.exampleDepth -= 1
+        return ExampleDecl {
+            name: move name,
+            body: body,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseItem(mut self, mut arena: AstArena) -> ItemId {
+        let itemBegin = self.beginAt(0)
+        var itemDocs = self.parseDocComments()
+        self.skipNewlines()
+        while self.at(TokenKind.ModuleDocComment) {
+            self.consumeMisplacedModuleDocs()
+            if self.at(TokenKind.DocComment) {
+                var moreDocs = self.parseDocComments()
+                itemDocs.append(move moreDocs)
+                self.skipNewlines()
+            }
+        }
+        if self.at(TokenKind.EndOfFile) || self.at(TokenKind.RBrace) {
+            if itemDocs.len() > 0 {
+                let full = missingMessage("expected declaration after doc comments", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+            }
+            return noItem
+        }
+        var annotations = self.parseAnnotations(true, mut arena)
+        self.skipNewlines()
+        while self.at(TokenKind.DocComment) || self.at(TokenKind.ModuleDocComment) {
+            if self.at(TokenKind.ModuleDocComment) {
+                self.consumeMisplacedModuleDocs()
+            } else {
+                var misplaced = self.parseDocComments()
+                let span = self.docBlockSpan(misplaced)
+                self.diagnose(.SyntaxNotAllowed, span, "doc comment '///' must precede annotations")
+                itemDocs.append(move misplaced)
+                self.skipNewlines()
+            }
+            if self.at(TokenKind.At) {
+                var moreAnnotations = self.parseAnnotations(true, mut arena)
+                annotations.append(move moreAnnotations)
+                self.skipNewlines()
+            }
+        }
+        if self.at(TokenKind.EndOfFile) || self.at(TokenKind.RBrace) {
+            if annotations.len() > 0 {
+                let full = missingMessage("expected declaration after annotations", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+            }
+            return noItem
+        }
+        let declBegin = self.beginAt(0)
+        let visibility = self.parseVisibility()
+        if self.startsRecordOrEnum() {
+            var parsed = self.parseRecordOrEnum(visibility, declBegin, mut arena)
+            if !parsed.valid {
+                return noItem
+            }
+            if parsed.isRecord {
+                let span = self.spanFrom(itemBegin)
+                return finishItem(mut arena, move itemDocs, move annotations, .Record(move parsed.record), span)
+            }
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .Enum(move parsed.enumeration), span)
+        }
+        let kind = self.kind()
+        if kind == TokenKind.KwFun {
+            let function = self.parseFunctionDecl(visibility, false, false, mut arena)
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .Function(move function), span)
+        }
+        if kind == TokenKind.KwAsync {
+            if self.kindAt(1) == TokenKind.KwFun {
+                let function = self.parseFunctionDecl(visibility, false, true, mut arena)
+                let span = self.spanFrom(itemBegin)
+                return finishItem(mut arena, move itemDocs, move annotations, .Function(move function), span)
+            }
+            let full = missingMessage("expected 'fun' after 'async'", self.kindAt(1))
+            self.diagnoseHere(.SyntaxNotAllowed, full.view())
+            self.synchronizeItem()
+            return noItem
+        }
+        if kind == TokenKind.KwConst {
+            if self.kindAt(1) == TokenKind.KwFun {
+                let function = self.parseFunctionDecl(visibility, true, false, mut arena)
+                let span = self.spanFrom(itemBegin)
+                return finishItem(mut arena, move itemDocs, move annotations, .Function(move function), span)
+            }
+            let constant = self.parseConstantDecl(visibility, mut arena)
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .Constant(move constant), span)
+        }
+        if kind == TokenKind.KwInterface {
+            let declaration = self.parseInterfaceDecl(visibility, mut arena)
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .Interface(move declaration), span)
+        }
+        if kind == TokenKind.KwImpl {
+            if visibility != Visibility.Private {
+                self.diagnoseHere(.SyntaxNotAllowed, "implementation declarations do not take visibility")
+            }
+            let declaration = self.parseImplDecl(false, declBegin, mut arena)
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .Impl(move declaration), span)
+        }
+        if kind == TokenKind.KwTrust {
+            let trustBegin = self.beginAt(0)
+            let next = self.kindAt(1)
+            if next == TokenKind.KwImpl {
+                if visibility != Visibility.Private {
+                    self.diagnoseHere(.SyntaxNotAllowed, "implementation declarations do not take visibility")
+                }
+                let declaration = self.parseImplDecl(true, trustBegin, mut arena)
+                let span = self.spanFrom(itemBegin)
+                return finishItem(mut arena, move itemDocs, move annotations, .Impl(move declaration), span)
+            }
+            if next == TokenKind.KwExtern {
+                self.advance()
+                let declaration = self.parseForeignDecl(visibility, trustBegin, mut arena)
+                let span = self.spanFrom(itemBegin)
+                return finishItem(mut arena, move itemDocs, move annotations, .Foreign(move declaration), span)
+            }
+            let full = missingMessage("expected 'impl' or 'extern' after 'trust'", next)
+            self.diagnoseHere(.SyntaxNotAllowed, full.view())
+            self.synchronizeItem()
+            return noItem
+        }
+        if kind == TokenKind.KwType {
+            let declaration = self.parseTypeAliasDecl(visibility, mut arena)
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .TypeAlias(move declaration), span)
+        }
+        if kind == TokenKind.KwStatic {
+            let declaration = self.parseStaticDecl(visibility, mut arena)
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .Static(move declaration), span)
+        }
+        if kind == TokenKind.KwAnnotation {
+            let declaration = self.parseCompositionDecl(mut arena)
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .Composition(move declaration), span)
+        }
+        if kind == TokenKind.KwExample {
+            let declaration = self.parseExampleDecl(mut arena)
+            let span = self.spanFrom(itemBegin)
+            return finishItem(mut arena, move itemDocs, move annotations, .Example(move declaration), span)
+        }
+        let full = missingMessage("expected declaration", kind)
+        self.diagnoseHere(.SyntaxNotAllowed, full.view())
+        self.synchronizeItem()
+        return noItem
+    }
+}

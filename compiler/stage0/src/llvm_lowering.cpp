@@ -1,4 +1,5 @@
 #include "llvm_lowering.h"
+#include "hir_semantics.h"
 
 #include <algorithm>
 #include <bit>
@@ -191,8 +192,10 @@ private:
   // Parameter locals that are received through a caller-owned pointer instead
   // of a by-value alloca.  Maps MIR local id -> incoming LLVM argument name.
   std::map<std::uint32_t, std::string> indirectParameterLocals_;
-  // Mutable-borrow locals whose storage is an SSA pointer into a caller place.
-  std::map<std::uint32_t, std::string> borrowedAliasPointers_;
+  // Non-view SharedBorrow / MutableBorrow locals backed by `alloca ptr` slots
+  // storing the address of the borrowed place.
+  std::set<std::uint32_t> borrowAliasLocals_;
+  std::optional<std::uint32_t> pendingAliasBindingLocal_;
   std::set<std::string> emittedShimHelpers_;
   std::map<std::string, std::vector<const HirFunction *>> interfaceMethodGroups_;
   std::map<std::pair<std::string, std::string>, const HirFunction *>
@@ -932,23 +935,10 @@ private:
             }
             if (const auto *enumeration =
                     std::get_if<HirEnumDeclaration>(&declaration->payload)) {
-              std::uint64_t maxSize = 0;
-              std::uint64_t maxAlign = 4;
-              for (const auto &variant : enumeration->variants) {
-                std::uint64_t offset = 0;
-                std::uint64_t alignment = 1;
-                for (const auto &field : variant.fields) {
-                  const auto [size, align] =
-                      typeSizeAlign(field.type, span, active);
-                  alignment = std::max(alignment, align);
-                  offset = alignUp(offset, align) + size;
-                }
-                maxSize = std::max(maxSize, offset);
-                maxAlign = std::max(maxAlign, alignment);
-              }
-              const std::uint64_t size =
-                  alignUp(4 + alignUp(maxSize, maxAlign), maxAlign);
-              return finish({size, maxAlign});
+              const auto payloadWords = enumPayloadWords(*enumeration, span);
+              if (payloadWords == 0)
+                return finish({4, 4});
+              return finish({16 + payloadWords * 16, 16});
             }
             return finish({8, 8});
           } else {
@@ -963,6 +953,21 @@ private:
                                                          const SourceSpan &span) {
     std::set<std::uint32_t> active;
     return typeSizeAlign(id, span, active);
+  }
+
+  static std::string llvmSizeOfExpr(const std::string &type) {
+    if (type.empty() || type == "void" || type == "{}" || type == "i8" ||
+        type == "i1")
+      return "1";
+    return "ptrtoint (ptr getelementptr (" + type + ", ptr null, i32 1) to i64)";
+  }
+
+  static std::string llvmAlignOfExpr(const std::string &type) {
+    if (type.empty() || type == "void" || type == "{}" || type == "i8" ||
+        type == "i1")
+      return "1";
+    return "ptrtoint (ptr getelementptr ({ i1, " + type +
+           " }, ptr null, i32 0, i32 1) to i64)";
   }
 
   const HirType *typeNode(HirTypeId id, const SourceSpan &span) {
@@ -2064,12 +2069,8 @@ private:
         array != nullptr ? array->element : sliceElementType(receiverTypeId);
     if (!elementType.valid())
       return false;
-    const auto [elementSize, elementAlign] =
-        typeSizeAlign(elementType, function.span);
-    (void)elementAlign;
     const std::string elementLlvm = llvmType(elementType, function.span);
-    const std::string elementSizeValue =
-        std::to_string(std::max<std::uint64_t>(1, elementSize));
+    const std::string elementSizeValue = llvmSizeOfExpr(elementLlvm);
     const std::string receiverLlvm = parameterLlvmType(function, 0);
     std::ostringstream out;
     int next = 0;
@@ -2109,8 +2110,6 @@ private:
         } else if (array->length == 0) {
           out << "  ret { ptr, i64 } zeroinitializer\n}\n\n";
         } else {
-          const auto [size, align] =
-              typeSizeAlign(function.parameters[0].type, function.span);
           ensureDeclaration(
               "@zeno_stage0_allocator_allocate",
               "declare ptr @zeno_stage0_allocator_allocate(i64, i64)");
@@ -2119,8 +2118,8 @@ private:
           const std::string r1 = tmp();
           out << "  " << buf
               << " = call ptr @zeno_stage0_allocator_allocate(i64 "
-              << std::max<std::uint64_t>(1, size) << ", i64 "
-              << std::max<std::uint64_t>(1, align) << ")\n"
+              << llvmSizeOfExpr(arrLlvm) << ", i64 "
+              << llvmAlignOfExpr(arrLlvm) << ")\n"
               << "  store " << arrLlvm << " %arg0, ptr " << buf << "\n"
               << "  " << r0
               << " = insertvalue { ptr, i64 } zeroinitializer, ptr " << buf
@@ -2241,10 +2240,8 @@ private:
         }
       } else {
         const std::string eq = tmp();
-        const std::string flag = tmp();
         out << "  " << eq << " = icmp eq i64 " << length
-            << ", 0\n  " << flag << " = xor i1 " << eq << ", true\n"
-            << "  ret i1 " << flag << "\n}\n\n";
+            << ", 0\n  ret i1 " << eq << "\n}\n\n";
       }
       functions_ << out.str();
       return true;
@@ -2603,10 +2600,8 @@ private:
         }
       } else {
         const std::string zero = tmp();
-        const std::string flag = tmp();
         out << "  " << zero << " = icmp eq i64 " << length << ", 0\n"
-            << "  " << flag << " = xor i1 " << zero << ", true\n"
-            << "  ret i1 " << flag << "\n}\n\n";
+            << "  ret i1 " << zero << "\n}\n\n";
       }
       functions_ << out.str();
       return true;
@@ -3004,13 +2999,9 @@ private:
     const HirTypeId elementType = typeArgs.empty() ? HirTypeId{} : typeArgs[0];
     if (!elementType.valid())
       return false;
-    const auto [elementSize, elementAlign] =
-        typeSizeAlign(elementType, function.span);
     const std::string elementLlvm = llvmType(elementType, function.span);
-    const std::string elementAlignValue =
-        std::to_string(std::max<std::uint64_t>(1, elementAlign));
-    const std::string elementSizeValue =
-        std::to_string(std::max<std::uint64_t>(1, elementSize));
+    const std::string elementAlignValue = llvmAlignOfExpr(elementLlvm);
+    const std::string elementSizeValue = llvmSizeOfExpr(elementLlvm);
     std::ostringstream out;
     int next = 0;
     const auto tmp = [&]() { return "%z" + std::to_string(next++); };
@@ -3058,10 +3049,8 @@ private:
       }
       if (method == "isEmpty") {
         const std::string isZero = tmp();
-        const std::string flag = tmp();
         out << "  " << isZero << " = icmp eq i64 " << length << ", 0\n"
-            << "  " << flag << " = xor i1 " << isZero << ", true\n"
-            << "  ret i1 " << flag << "\n}\n\n";
+            << "  ret i1 " << isZero << "\n}\n\n";
       } else {
         const std::string resultType =
             llvmType(function.returnType, function.span, true);
@@ -3489,7 +3478,7 @@ private:
           << ", i64 " << off1 << "\n"
           << "  " << slot2 << " = getelementptr inbounds i8, ptr " << data
           << ", i64 " << off2 << "\n"
-          << "  " << temp << " = alloca [" << elementSizeValue << " x i8]\n"
+          << "  " << temp << " = alloca " << elementLlvm << "\n"
           << "  call void @llvm.memcpy.p0.p0.i64(ptr " << temp << ", ptr "
           << slot1 << ", i64 " << elementSizeValue << ", i1 false)\n"
           << "  call void @llvm.memcpy.p0.p0.i64(ptr " << slot1 << ", ptr "
@@ -3628,7 +3617,12 @@ private:
             << "  %blPtr = getelementptr inbounds i8, ptr %b, i64 8\n"
             << "  %bl = load i64, ptr %blPtr\n"
             << "  %lenEq = icmp eq i64 %al, %bl\n"
-            << "  br i1 %lenEq, label %cmp, label %false\n"
+            << "  br i1 %lenEq, label %check_zero, label %false\n"
+            << "check_zero:\n"
+            << "  %isZero = icmp eq i64 %al, 0\n"
+            << "  br i1 %isZero, label %true, label %cmp\n"
+            << "true:\n"
+            << "  ret i32 1\n"
             << "cmp:\n"
             << "  %c = call i32 @memcmp(ptr %ad, ptr %bd, i64 %al)\n"
             << "  %eq = icmp eq i32 %c, 0\n"
@@ -3671,18 +3665,14 @@ private:
       return false;
     const HirTypeId keyType = typeArgs[0];
     const HirTypeId valueType = typeArgs[1];
-    const auto [keySize, keyAlign] = typeSizeAlign(keyType, function.span);
-    const auto [valueSize, valueAlign] = typeSizeAlign(valueType, function.span);
+    const std::string keyLlvmType = llvmType(keyType, function.span);
+    const std::string valueLlvmType = llvmType(valueType, function.span);
     const bool textKey = isSliceLikeType(keyType, function.span) ||
                          isStringBufferType(keyType);
-    const std::string keySizeValue =
-        std::to_string(std::max<std::uint64_t>(1, keySize));
-    const std::string keyAlignValue =
-        std::to_string(std::max<std::uint64_t>(1, keyAlign));
-    const std::string valueSizeValue =
-        std::to_string(std::max<std::uint64_t>(1, valueSize));
-    const std::string valueAlignValue =
-        std::to_string(std::max<std::uint64_t>(1, valueAlign));
+    const std::string keySizeValue = llvmSizeOfExpr(keyLlvmType);
+    const std::string keyAlignValue = llvmAlignOfExpr(keyLlvmType);
+    const std::string valueSizeValue = llvmSizeOfExpr(valueLlvmType);
+    const std::string valueAlignValue = llvmAlignOfExpr(valueLlvmType);
     std::ostringstream out;
     int next = 0;
     const auto tmp = [&]() { return "%z" + std::to_string(next++); };
@@ -3733,10 +3723,8 @@ private:
         out << "  ret i64 " << length << "\n}\n\n";
       } else {
         const std::string eq = tmp();
-        const std::string flag = tmp();
         out << "  " << eq << " = icmp eq i64 " << length
-            << ", 0\n  " << flag << " = xor i1 " << eq << ", true\n"
-            << "  ret i1 " << flag << "\n}\n\n";
+            << ", 0\n  ret i1 " << eq << "\n}\n\n";
       }
       functions_ << out.str();
       return true;
@@ -3984,7 +3972,6 @@ private:
       const std::string innerLlvm = llvmType(*inner, function.span);
       const std::string boxLlvm =
           llvmType(function.returnType, function.span);
-      const auto [size, alignment] = typeSizeAlign(*inner, function.span);
       ensureDeclaration(
           "@zeno_stage0_box_init_copy_default",
           "declare i32 @zeno_stage0_box_init_copy_default(ptr, ptr, i64, i64)");
@@ -3997,8 +3984,8 @@ private:
           << "  store " << boxLlvm << " zeroinitializer, ptr " << box << "\n"
           << "  %zbox = call i32 @zeno_stage0_box_init_copy_default(ptr " << box
           << ", ptr " << value << ", i64 "
-          << std::max<std::uint64_t>(1, size) << ", i64 "
-          << std::max<std::uint64_t>(1, alignment) << ")\n"
+          << llvmSizeOfExpr(innerLlvm) << ", i64 "
+          << llvmAlignOfExpr(innerLlvm) << ")\n"
           << "  " << loaded << " = load " << boxLlvm << ", ptr " << box
           << "\n  ret " << boxLlvm << ' ' << loaded << "\n}\n\n";
       functions_ << out.str();
@@ -4011,12 +3998,7 @@ private:
         return false;
       const std::string innerLlvm = llvmType(*inner, function.span);
       if (returnRole == HirBuiltinTypeRole::Shared) {
-        const auto [size, alignment] = typeSizeAlign(*inner, function.span);
-        const std::uint64_t blockAlignment =
-            std::max<std::uint64_t>(8, alignment);
-        const std::uint64_t valueOffset = alignUp(8, alignment);
-        const std::uint64_t blockSize =
-            alignUp(valueOffset + size, blockAlignment);
+        const std::string blockLlvm = "{ i64, " + innerLlvm + " }";
         ensureDeclaration(
             "@zeno_stage0_allocator_allocate",
             "declare ptr @zeno_stage0_allocator_allocate(i64, i64)");
@@ -4024,8 +4006,9 @@ private:
         const std::string valuePtr = tmp();
         const std::string first = tmp();
         out << "  " << block
-            << " = call ptr @zeno_stage0_allocator_allocate(i64 " << blockSize
-            << ", i64 " << blockAlignment << ")\n"
+            << " = call ptr @zeno_stage0_allocator_allocate(i64 "
+            << llvmSizeOfExpr(blockLlvm) << ", i64 "
+            << llvmAlignOfExpr(blockLlvm) << ")\n"
             << "  store i64 1, ptr " << block << "\n  " << valuePtr
             << " = getelementptr inbounds { i64, " << innerLlvm << " }, ptr "
             << block << ", i32 0, i32 1\n  store " << innerLlvm
@@ -4338,15 +4321,11 @@ private:
       const std::string resultLlvm = unitResult
                                         ? std::string("void")
                                         : llvmType(resultTypeId, function.span);
-      const auto [resultSize, resultAlign] =
-          resultTypeId.valid()
-              ? typeSizeAlign(resultTypeId, function.span)
-              : std::pair<std::uint64_t, std::uint64_t>{0, 1};
-      const std::uint64_t blockAlignment =
-          std::max<std::uint64_t>(8, resultAlign);
-      const std::uint64_t resultOffset = alignUp(8, resultAlign);
-      const std::uint64_t blockSize =
-          alignUp(resultOffset + resultSize, blockAlignment);
+      const std::string blockLlvm =
+          unitResult ? std::string("{ ptr }")
+                     : ("{ ptr, " + resultLlvm + " }");
+      const std::string blockSize = llvmSizeOfExpr(blockLlvm);
+      const std::string blockAlignment = llvmAlignOfExpr(blockLlvm);
       const std::string trampoline = llvmName(
           ".zeno.thread.trampoline." + std::to_string(function.id.value));
       if (emittedShimHelpers_.insert(trampoline).second) {
@@ -4385,11 +4364,12 @@ private:
       out << "  " << ctx
           << " = call ptr @zeno_stage0_allocator_allocate(i64 " << blockSize
           << ", i64 " << blockAlignment << ")\n  store ptr %arg0, ptr " << ctx
-          << "\n  " << resultSlot << " = getelementptr inbounds i8, ptr " << ctx
-          << ", i64 " << resultOffset << "\n";
+          << "\n";
       if (!unitResult)
-        out << "  store " << resultLlvm << " zeroinitializer, ptr " << resultSlot
-            << "\n";
+        out << "  " << resultSlot << " = getelementptr inbounds " << blockLlvm
+            << ", ptr " << ctx << ", i32 0, i32 1\n"
+            << "  store " << resultLlvm << " zeroinitializer, ptr "
+            << resultSlot << "\n";
       out << "  " << threadSlot << " = alloca ptr\n  store ptr null, ptr "
           << threadSlot << "\n  " << status
           << " = call i32 @zeno_stage0_thread_spawn(ptr " << trampoline
@@ -4427,15 +4407,11 @@ private:
           !resultTypeId.valid() || isUnit(resultTypeId, function.span);
       const std::string resultValLlvm =
           unitResult ? std::string() : llvmType(resultTypeId, function.span);
-      const auto [resultSize, resultAlign] =
-          resultTypeId.valid()
-              ? typeSizeAlign(resultTypeId, function.span)
-              : std::pair<std::uint64_t, std::uint64_t>{0, 1};
-      const std::uint64_t blockAlignment =
-          std::max<std::uint64_t>(8, resultAlign);
-      const std::uint64_t resultOffset = alignUp(8, resultAlign);
-      const std::uint64_t blockSize =
-          alignUp(resultOffset + resultSize, blockAlignment);
+      const std::string blockLlvm =
+          unitResult ? std::string("{ ptr }")
+                     : ("{ ptr, " + resultValLlvm + " }");
+      const std::string blockSize = llvmSizeOfExpr(blockLlvm);
+      const std::string blockAlignment = llvmAlignOfExpr(blockLlvm);
       const auto payloads =
           taggedPayloadTypes(function.returnType, TaggedEnumKind::Result);
       if (!payloads.first || !payloads.second)
@@ -4471,8 +4447,8 @@ private:
       const std::string r1 = tmp();
       if (!unitResult) {
         out << "  " << valueSlot
-            << " = getelementptr inbounds i8, ptr " << ctx << ", i64 "
-            << resultOffset << "\n  " << value << " = load " << resultValLlvm
+            << " = getelementptr inbounds " << blockLlvm << ", ptr " << ctx
+            << ", i32 0, i32 1\n  " << value << " = load " << resultValLlvm
             << ", ptr " << valueSlot << "\n";
       }
       out << "  call void @zeno_stage0_allocator_deallocate(ptr " << ctx
@@ -4827,8 +4803,6 @@ private:
       if (vecArgs.empty())
         return false;
       const HirTypeId entryType = vecArgs[0];
-      const auto [entrySize, entryAlign] =
-          typeSizeAlign(entryType, function.span);
       const std::string resultLlvm =
           llvmType(function.returnType, function.span);
       const std::string vecLlvm = llvmType(*payloads.first, function.span);
@@ -4888,8 +4862,8 @@ private:
           << ", label %zos_rd_ok, label %zos_rd_err\nzos_rd_ok:\n  " << vec
           << " = alloca " << vecLlvm << "\n  %zos_rdinit = call i32 "
              "@zeno_stage0_vector_init_default(ptr "
-          << vec << ", i64 " << std::max<std::uint64_t>(1, entrySize)
-          << ", i64 " << std::max<std::uint64_t>(1, entryAlign) << ")\n";
+          << vec << ", i64 " << llvmSizeOfExpr(entryLlvm)
+          << ", i64 " << llvmAlignOfExpr(entryLlvm) << ")\n";
       const std::string entries = tmp();
       const std::string count = tmp();
       out << "  " << entries << " = load ptr, ptr " << list << "\n  " << count
@@ -4986,8 +4960,6 @@ private:
       if (typeArgs.empty())
         return false;
       const HirTypeId elementType = typeArgs[0];
-      const auto [elementSize, elementAlign] =
-          typeSizeAlign(elementType, function.span);
       const std::string stringLlvm = llvmType(elementType, function.span);
       ensureDeclaration("@zeno_stage0_env_argc",
                         "declare i64 @zeno_stage0_env_argc()");
@@ -5009,8 +4981,8 @@ private:
       out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << vec << " = alloca " << kVectorLlvm << "\n"
           << "  %zos_vinit = call i32 @zeno_stage0_vector_init_default(ptr "
-          << vec << ", i64 " << std::max<std::uint64_t>(1, elementSize)
-          << ", i64 " << std::max<std::uint64_t>(1, elementAlign) << ")\n  "
+          << vec << ", i64 " << llvmSizeOfExpr(stringLlvm)
+          << ", i64 " << llvmAlignOfExpr(stringLlvm) << ")\n  "
           << argc << " = call i64 @zeno_stage0_env_argc()\n  br label "
              "%zos_args_loop\nzos_args_loop:\n";
       const std::string index = tmp();
@@ -6072,14 +6044,12 @@ private:
         if (arr->length == 0) {
           functions_ << "  ret { ptr, i64 } zeroinitializer\n}\n\n";
         } else {
-          const auto [size, align] =
-              typeSizeAlign(function.parameters[0].type, function.span);
           ensureDeclaration(
               "@zeno_stage0_allocator_allocate",
               "declare ptr @zeno_stage0_allocator_allocate(i64, i64)");
           functions_ << "  %buf = call ptr @zeno_stage0_allocator_allocate(i64 "
-                     << std::max<std::uint64_t>(1, size) << ", i64 "
-                     << std::max<std::uint64_t>(1, align) << ")\n"
+                     << llvmSizeOfExpr(arrLlvm) << ", i64 "
+                     << llvmAlignOfExpr(arrLlvm) << ")\n"
                      << "  store " << arrLlvm << " %arg0, ptr %buf\n"
                      << "  %r0 = insertvalue { ptr, i64 } zeroinitializer, ptr "
                         "%buf, 0\n"
@@ -6319,6 +6289,20 @@ private:
     return "%local." + std::to_string(id.value);
   }
 
+  bool isBorrowAliasLocal(const MirLocal &local, const SourceSpan &span) {
+    if (local.kind == MirLocalKind::Parameter ||
+        local.kind == MirLocalKind::Return)
+      return false;
+    if (local.ownership != OwnershipKind::SharedBorrow &&
+        local.ownership != OwnershipKind::MutableBorrow)
+      return false;
+    if (isNever(local.type, span) || isUnit(local.type, span))
+      return false;
+    if (hirViewKind(module_.hir, local.type) != HirViewKind::None)
+      return false;
+    return llvmType(local.type, span) != "ptr";
+  }
+
   PlaceValue lowerPlace(const MirPlace &place) {
     const auto *base = local(place.local, place.span);
     if (base == nullptr)
@@ -6327,9 +6311,12 @@ private:
     if (borrowReturnLocal_ && place.local == *borrowReturnLocal_)
       baseLlvmType = "ptr";
     std::string basePointer = localPointerName(place.local);
-    if (const auto alias = borrowedAliasPointers_.find(place.local.value);
-        alias != borrowedAliasPointers_.end())
-      basePointer = alias->second;
+    if (borrowAliasLocals_.contains(place.local.value)) {
+      const std::string aliasPointer = temporary();
+      *body_ << "  " << aliasPointer << " = load ptr, ptr " << basePointer
+             << "\n";
+      basePointer = aliasPointer;
+    }
     PlaceValue result{base->type, baseLlvmType, basePointer};
     for (const auto &projection : place.projections) {
       std::visit(
@@ -6781,6 +6768,29 @@ private:
            std::holds_alternative<HirSliceType>(rightNode->payload);
   }
 
+  void poisonTransferredOperand(const MirOperand &operand) {
+    const auto *copy = std::get_if<MirCopyOperand>(&operand);
+    if (copy == nullptr)
+      return;
+    const MirPlace &sourcePlace = copy->place;
+    if (placeHasDeref(sourcePlace))
+      return;
+    const auto *sourceLocal = currentFunction_->find(sourcePlace.local);
+    const bool sourceIsOwnedLocal =
+        sourceLocal != nullptr &&
+        sourceLocal->ownership == OwnershipKind::Owned &&
+        sourceLocal->kind != MirLocalKind::Parameter &&
+        !indirectParameterLocals_.contains(sourcePlace.local.value) &&
+        !borrowAliasLocals_.contains(sourcePlace.local.value);
+    if (!sourceIsOwnedLocal)
+      return;
+    const PlaceValue source = lowerPlace(sourcePlace);
+    if (isMoveOnlyStorageType(source.type)) {
+      *body_ << "  store " << source.llvmType << " zeroinitializer, ptr "
+             << source.pointer << "\n";
+    }
+  }
+
   Value lowerOperand(const MirOperand &operand, const SourceSpan &span) {
     return std::visit(
         Overloaded{
@@ -6797,9 +6807,19 @@ private:
               *body_ << "  " << loaded << " = load " << place.llvmType
                      << ", ptr " << place.pointer << "\n";
               // Owned runtime buffers have no copy constructor in MIR yet;
-              // poison the moved-from storage so cleanup cannot double free it.
+              // poison the moved-from storage only when this function owns the
+              // local slot so cleanup cannot double free it without corrupting
+              // borrowed/caller storage.
+              const auto *sourceLocal =
+                  currentFunction_->find(value.place.local);
+              const bool sourceIsOwnedLocal =
+                  sourceLocal != nullptr &&
+                  sourceLocal->ownership == OwnershipKind::Owned &&
+                  sourceLocal->kind != MirLocalKind::Parameter &&
+                  !indirectParameterLocals_.contains(value.place.local.value) &&
+                  !borrowAliasLocals_.contains(value.place.local.value);
               if (isMoveOnlyStorageType(place.type) &&
-                  !placeHasDeref(value.place))
+                  !placeHasDeref(value.place) && sourceIsOwnedLocal)
                 *body_ << "  store " << place.llvmType
                        << " zeroinitializer, ptr " << place.pointer << "\n";
               return Value{place.type, place.llvmType, loaded};
@@ -7000,8 +7020,6 @@ private:
     if (const auto *array = std::get_if<HirArrayType>(&node->payload)) {
       if (array->length == 0)
         return std::string("true");
-      const auto [size, align] = typeSizeAlign(resolvedType, span);
-      (void)align;
       ensureDeclaration("@memcmp", "declare i32 @memcmp(ptr, ptr, i64)");
       const std::string aL = temporary();
       const std::string aR = temporary();
@@ -7014,7 +7032,7 @@ private:
              << "  store " << right.llvmType << ' ' << right.expression
              << ", ptr " << aR << "\n"
              << "  " << cmp << " = call i32 @memcmp(ptr " << aL << ", ptr "
-             << aR << ", i64 " << size << ")\n"
+             << aR << ", i64 " << llvmSizeOfExpr(left.llvmType) << ")\n"
              << "  " << eq << " = icmp eq i32 " << cmp << ", 0\n";
       return eq;
     }
@@ -7104,8 +7122,6 @@ private:
                  << "  " << eq << " = icmp eq i32 " << tL << ", " << tR << "\n";
           return eq;
         }
-        const auto [size, align] = typeSizeAlign(resolvedType, span);
-        (void)align;
         ensureDeclaration("@memcmp", "declare i32 @memcmp(ptr, ptr, i64)");
         const std::string aL = temporary();
         const std::string aR = temporary();
@@ -7118,7 +7134,7 @@ private:
                << "  store " << right.llvmType << ' ' << right.expression
                << ", ptr " << aR << "\n"
                << "  " << cmp << " = call i32 @memcmp(ptr " << aL << ", ptr "
-               << aR << ", i64 " << size << ")\n"
+               << aR << ", i64 " << llvmSizeOfExpr(left.llvmType) << ")\n"
                << "  " << eq << " = icmp eq i32 " << cmp << ", 0\n";
         return eq;
       }
@@ -7471,6 +7487,7 @@ private:
                << tagPointer << "\n";
         if (!aggregate.fields.empty() && payload) {
           Value field = lowerOperand(aggregate.fields.front(), span);
+          poisonTransferredOperand(aggregate.fields.front());
           if (!typesCompatible(field.type, *payload, span))
             diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
                      "tagged enum payload type disagrees with variant layout");
@@ -7544,6 +7561,7 @@ private:
                index < std::min(fields.size(), aggregate.fields.size());
                ++index) {
             Value field = lowerOperand(aggregate.fields[index], span);
+            poisonTransferredOperand(aggregate.fields[index]);
             if (field.type != fields[index].type)
               diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
                        "enum payload field type disagrees with variant layout");
@@ -7588,6 +7606,7 @@ private:
         diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
                  "wrapper aggregate expects one inner value operand");
       Value value = lowerOperand(aggregate.fields.front(), span);
+      poisonTransferredOperand(aggregate.fields.front());
       if (!typesCompatible(value.type, *inner, span))
         diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
                  "wrapper aggregate payload disagrees with inner type");
@@ -7599,7 +7618,6 @@ private:
         ensureDeclaration(
             "@zeno_stage0_box_init_copy_default",
             "declare i32 @zeno_stage0_box_init_copy_default(ptr, ptr, i64, i64)");
-        const auto [size, alignment] = typeSizeAlign(*inner, span);
         const std::string boxStorage = temporary();
         *body_ << "  " << boxStorage << " = alloca " << aggregateType << "\n";
         *body_ << "  store " << aggregateType << " zeroinitializer, ptr "
@@ -7607,8 +7625,9 @@ private:
         const std::string status = temporary();
         *body_ << "  " << status
                << " = call i32 @zeno_stage0_box_init_copy_default(ptr "
-               << boxStorage << ", ptr " << valueStorage << ", i64 " << size
-               << ", i64 " << alignment << ")\n";
+               << boxStorage << ", ptr " << valueStorage << ", i64 "
+               << llvmSizeOfExpr(innerLlvm) << ", i64 "
+               << llvmAlignOfExpr(innerLlvm) << ")\n";
         const std::string loaded = temporary();
         *body_ << "  " << loaded << " = load " << aggregateType << ", ptr "
                << boxStorage << "\n";
@@ -7618,15 +7637,12 @@ private:
         ensureDeclaration(
             "@zeno_stage0_allocator_allocate",
             "declare ptr @zeno_stage0_allocator_allocate(i64, i64)");
-        const auto [size, alignment] = typeSizeAlign(*inner, span);
-        const std::uint64_t blockAlignment = std::max<std::uint64_t>(8, alignment);
-        const std::uint64_t valueOffset = alignUp(8, alignment);
-        const std::uint64_t blockSize =
-            alignUp(valueOffset + size, blockAlignment);
+        const std::string blockLlvm = "{ i64, " + innerLlvm + " }";
         const std::string block = temporary();
         *body_ << "  " << block
                << " = call ptr @zeno_stage0_allocator_allocate(i64 "
-               << blockSize << ", i64 " << blockAlignment << ")\n";
+               << llvmSizeOfExpr(blockLlvm) << ", i64 "
+               << llvmAlignOfExpr(blockLlvm) << ")\n";
         *body_ << "  store i64 1, ptr " << block << "\n";
         const std::string valuePointer = temporary();
         *body_ << "  " << valuePointer << " = getelementptr inbounds { i64, "
@@ -7726,6 +7742,7 @@ private:
     std::string expression = "zeroinitializer";
     for (std::size_t index = 0; index < aggregate.fields.size(); ++index) {
       Value field = lowerOperand(aggregate.fields[index], span);
+      poisonTransferredOperand(aggregate.fields[index]);
       const HirTypeId expected =
           expectedFields && index < expectedFields->size()
               ? (*expectedFields)[index]
@@ -7879,6 +7896,8 @@ private:
   }
 
   void lowerStatement(const MirStatement &statement) {
+    const auto pendingAlias = pendingAliasBindingLocal_;
+    pendingAliasBindingLocal_.reset();
     std::visit(
         Overloaded{[&](const MirAssignStatement &assign) {
                      const auto *destinationLocal =
@@ -7914,36 +7933,49 @@ private:
                      }
                      const bool nonPtrBorrowDestination =
                          destinationLocal != nullptr &&
-                         (destinationLocal->ownership ==
-                              OwnershipKind::MutableBorrow ||
-                          destinationLocal->ownership ==
-                              OwnershipKind::SharedBorrow) &&
+                         borrowAliasLocals_.contains(
+                             assign.destination.local.value) &&
+                         assign.destination.projections.empty();
+                     if (destinationLocal != nullptr &&
                          assign.destination.projections.empty() &&
-                         llvmType(destinationLocal->type, statement.span) !=
-                             "ptr";
+                         std::holds_alternative<MirBorrowRvalue>(
+                             assign.value) &&
+                         (nonPtrBorrowDestination ||
+                          (hirViewKind(module_.hir, destinationLocal->type) !=
+                               HirViewKind::None &&
+                           llvmType(destinationLocal->type, statement.span) !=
+                               "ptr"))) {
+                       // Borrow-return / view loan provenance marker; the
+                       // actual value or alias pointer is stored separately.
+                       return;
+                     }
                      if (nonPtrBorrowDestination) {
-                       if (std::holds_alternative<MirBorrowRvalue>(
-                               assign.value)) {
-                         // Borrow-return provenance marker; the actual
-                         // storage pointer was recorded by the call or by the
-                         // alias assignment above.
-                         return;
-                       }
                        if (const auto *use =
                                std::get_if<MirUseRvalue>(&assign.value)) {
                          const MirPlace *sourcePlace = nullptr;
+                         bool isMoveOperand = false;
                          if (const auto *copy =
-                                 std::get_if<MirCopyOperand>(&use->operand))
+                                 std::get_if<MirCopyOperand>(&use->operand)) {
                            sourcePlace = &copy->place;
-                         else if (const auto *move =
-                                      std::get_if<MirMoveOperand>(&use->operand))
+                         } else if (const auto *move =
+                                        std::get_if<MirMoveOperand>(
+                                            &use->operand)) {
                            sourcePlace = &move->place;
-                         if (sourcePlace != nullptr &&
-                             sourcePlace->projections.empty() &&
-                             borrowedAliasPointers_.contains(
-                                 sourcePlace->local.value)) {
-                           borrowedAliasPointers_[assign.destination.local.value] =
-                               borrowedAliasPointers_[sourcePlace->local.value];
+                           isMoveOperand = true;
+                         }
+                         const bool shouldBindAlias =
+                             sourcePlace != nullptr &&
+                             (destinationLocal->ownership ==
+                                  OwnershipKind::SharedBorrow ||
+                              pendingAlias == assign.destination.local.value ||
+                              (!isMoveOperand &&
+                               borrowAliasLocals_.contains(
+                                   sourcePlace->local.value)));
+                         if (shouldBindAlias) {
+                           const auto src = lowerPlace(*sourcePlace);
+                           *body_ << "  store ptr " << src.pointer
+                                  << ", ptr %local."
+                                  << assign.destination.local.value << "\n";
                            return;
                          }
                        }
@@ -7961,8 +7993,9 @@ private:
                      *body_ << "  store " << destination.llvmType << ' '
                             << value.expression << ", ptr "
                             << destination.pointer << "\n";
-                     // A container value copied from one storage slot to
-                     // another transfers the single runtime buffer owner.
+                     // A container value copied from an owned local/temp slot
+                     // to another storage slot transfers the single runtime
+                     // buffer owner; never poison borrowed/parameter slots.
                      if (isMoveOnlyStorageType(destination.type)) {
                        const MirOperand *sourceOperand = nullptr;
                        if (const auto *use =
@@ -7978,13 +8011,23 @@ private:
                                           sourceOperand))
                            sourcePlace = &move->place;
                        }
-                       if (sourcePlace != nullptr &&
+                       const auto *sourceLocal =
+                           sourcePlace == nullptr
+                               ? nullptr
+                               : currentFunction_->find(sourcePlace->local);
+                       const bool sourceIsOwnedLocal =
+                           sourceLocal != nullptr &&
+                           sourceLocal->ownership == OwnershipKind::Owned &&
+                           sourceLocal->kind != MirLocalKind::Parameter &&
+                           !indirectParameterLocals_.contains(
+                               sourcePlace->local.value) &&
+                           !borrowAliasLocals_.contains(
+                               sourcePlace->local.value);
+                       if (sourcePlace != nullptr && sourceIsOwnedLocal &&
                            !placeHasDeref(*sourcePlace) &&
                            !(sourcePlace->local == assign.destination.local &&
                              sourcePlace->projections ==
-                                 assign.destination.projections) &&
-                           !indirectParameterLocals_.contains(
-                               sourcePlace->local.value)) {
+                                 assign.destination.projections)) {
                          const PlaceValue source = lowerPlace(*sourcePlace);
                          if (source.llvmType == destination.llvmType)
                            *body_ << "  store " << source.llvmType
@@ -7993,7 +8036,10 @@ private:
                        }
                      }
                    },
-                   [](const MirStorageLiveStatement &) {},
+                   [&](const MirStorageLiveStatement &live) {
+                     if (borrowAliasLocals_.contains(live.local.value))
+                       pendingAliasBindingLocal_ = live.local.value;
+                   },
                    [](const MirStorageDeadStatement &) {},
                    [&](const MirSetDropFlagStatement &flag) {
                      *body_ << "  store i1 " << (flag.value ? "true" : "false")
@@ -8247,27 +8293,38 @@ private:
       *body_ << ", " << argument.llvmType << ' ' << argument.expression;
     *body_ << ")\n";
     if (call.destination) {
-      const auto destination = lowerPlace(*call.destination);
-      if (returnsVoid) {
-        if (!isUnit(destination.type, span))
-          diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
-                   "void call has a non-Unit destination");
-        *body_ << "  store {} zeroinitializer, ptr " << destination.pointer
-               << "\n";
+      const auto *destinationLocal =
+          currentFunction_->find(call.destination->local);
+      const bool aliasDestination =
+          borrowReturn && !returnsVoid && destinationLocal != nullptr &&
+          borrowAliasLocals_.contains(destinationLocal->id.value) &&
+          call.destination->projections.empty();
+      if (aliasDestination) {
+        *body_ << "  store ptr " << result << ", ptr %local."
+               << destinationLocal->id.value << "\n";
       } else {
-        if (!typesCompatible(destination.type, interfaceMethod.returnType,
-                             span))
-          diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
-                   "call destination type disagrees with return type");
-        if (borrowReturn && destination.llvmType != "ptr") {
-          const std::string value = temporary();
-          *body_ << "  " << value << " = load " << destination.llvmType
-                 << ", ptr " << result << "\n";
-          *body_ << "  store " << destination.llvmType << ' ' << value
-                 << ", ptr " << destination.pointer << "\n";
+        const auto destination = lowerPlace(*call.destination);
+        if (returnsVoid) {
+          if (!isUnit(destination.type, span))
+            diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                     "void call has a non-Unit destination");
+          *body_ << "  store {} zeroinitializer, ptr " << destination.pointer
+                 << "\n";
         } else {
-          *body_ << "  store " << resultType << ' ' << result << ", ptr "
-                 << destination.pointer << "\n";
+          if (!typesCompatible(destination.type, interfaceMethod.returnType,
+                               span))
+            diagnose(LlvmLoweringDiagnosticCode::TypeMismatch, span,
+                     "call destination type disagrees with return type");
+          if (borrowReturn && destination.llvmType != "ptr") {
+            const std::string value = temporary();
+            *body_ << "  " << value << " = load " << destination.llvmType
+                   << ", ptr " << result << "\n";
+            *body_ << "  store " << destination.llvmType << ' ' << value
+                   << ", ptr " << destination.pointer << "\n";
+          } else {
+            *body_ << "  store " << resultType << ' ' << result << ", ptr "
+                   << destination.pointer << "\n";
+          }
         }
       }
     } else if (!returnsVoid) {
@@ -8351,6 +8408,10 @@ private:
             span));
       } else {
         arguments.push_back(lowerOperand(call.arguments[index], span));
+        if (callee.directFunction != nullptr &&
+            index < callee.directFunction->parameters.size() &&
+            callee.directFunction->parameters[index].access == AccessMode::Move)
+          poisonTransferredOperand(call.arguments[index]);
       }
     }
     for (std::size_t index = 0;
@@ -8396,12 +8457,11 @@ private:
           isNever(destinationLocal->type, span);
       const bool aliasDestination =
           borrowReturn && !returnsVoid && destinationLocal != nullptr &&
-          (destinationLocal->ownership == OwnershipKind::MutableBorrow ||
-           destinationLocal->ownership == OwnershipKind::SharedBorrow) &&
-          call.destination->projections.empty() &&
-          llvmType(destinationLocal->type, span) != "ptr";
+          borrowAliasLocals_.contains(destinationLocal->id.value) &&
+          call.destination->projections.empty();
       if (aliasDestination)
-        borrowedAliasPointers_[destinationLocal->id.value] = result;
+        *body_ << "  store ptr " << result << ", ptr %local."
+               << destinationLocal->id.value << "\n";
       if (!((returnsVoid && neverDestination) || aliasDestination)) {
         const auto destination = lowerPlace(*call.destination);
         if (returnsVoid) {
@@ -8551,14 +8611,11 @@ private:
                     "declare void @zeno_stage0_allocator_deallocate(ptr, i64, "
                     "i64)");
                 const auto inner = wrapperInnerType(place.type);
-                const auto [size, alignment] =
-                    inner ? typeSizeAlign(*inner, terminator.span)
-                          : std::pair<std::uint64_t, std::uint64_t>{0, 1};
-                const std::uint64_t blockAlignment =
-                    std::max<std::uint64_t>(8, alignment);
-                const std::uint64_t valueOffset = alignUp(8, alignment);
-                const std::uint64_t blockSize =
-                    alignUp(valueOffset + size, blockAlignment);
+                const std::string blockLlvm =
+                    inner ? ("{ i64, " + llvmType(*inner, terminator.span) + " }")
+                          : std::string("{ i64 }");
+                const std::string blockSize = llvmSizeOfExpr(blockLlvm);
+                const std::string blockAlignment = llvmAlignOfExpr(blockLlvm);
                 const std::string block = temporary();
                 const std::string isNull = temporary();
                 const std::string old = temporary();
@@ -8774,7 +8831,8 @@ private:
     failureCounter_ = 0;
     pendingFailures_.clear();
     borrowReturnLocal_.reset();
-    borrowedAliasPointers_.clear();
+    borrowAliasLocals_.clear();
+    pendingAliasBindingLocal_.reset();
     for (const auto &local : function.locals) {
       if (local.kind == MirLocalKind::Return &&
           currentHirFunction_->returnMode != HirReturnMode::Owned)
@@ -8818,12 +8876,18 @@ private:
       if (local.kind == MirLocalKind::Parameter &&
           indirectParameterLocals_.contains(local.id.value))
         continue;
+      const bool aliasLocal = isBorrowAliasLocal(local, local.span);
+      if (aliasLocal)
+        borrowAliasLocals_.insert(local.id.value);
       const std::string allocationType =
-          borrowReturnLocal_ && local.id == *borrowReturnLocal_
+          (borrowReturnLocal_ && local.id == *borrowReturnLocal_) || aliasLocal
               ? std::string("ptr")
               : llvmType(local.type, local.span);
       functionBody << "  %local." << local.id.value << " = alloca "
                    << allocationType << "\n";
+      if (aliasLocal)
+        functionBody << "  store ptr null, ptr %local." << local.id.value
+                     << "\n";
     }
     for (const auto &flag : function.dropFlags)
       functionBody << "  %dropflag." << flag.id.value << " = alloca i1\n"
@@ -8849,6 +8913,7 @@ private:
     functionBody << "  br label %" << blockName(function.entry) << "\n\n";
 
     for (const auto &block : function.blocks) {
+      pendingAliasBindingLocal_.reset();
       functionBody << blockName(block.id) << ":\n";
       for (const auto &statement : block.statements)
         lowerStatement(statement);
@@ -8866,7 +8931,8 @@ private:
     functions_ << functionBody.str();
     body_ = nullptr;
     borrowReturnLocal_.reset();
-    borrowedAliasPointers_.clear();
+    borrowAliasLocals_.clear();
+    pendingAliasBindingLocal_.reset();
     indirectParameterLocals_.clear();
     currentFunction_ = nullptr;
     currentHirFunction_ = nullptr;

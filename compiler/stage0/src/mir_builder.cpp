@@ -336,7 +336,8 @@ private:
     if (access == AccessMode::Read && value.place &&
         value.place->projections.empty() && !isCopyType(type)) {
       const MirLocal *entry = local(value.place->local);
-      if (entry != nullptr && entry->kind == MirLocalKind::Temporary)
+      if (entry != nullptr && entry->kind == MirLocalKind::Temporary &&
+          entry->ownership == OwnershipKind::Owned)
         access = AccessMode::Move;
     }
     if (access == AccessMode::Move && value.place)
@@ -1732,6 +1733,8 @@ private:
     const auto *expression = module_.find(id);
     if (expression == nullptr)
       return HirReturnMode::Owned;
+    if (expression->access == AccessMode::Move)
+      return HirReturnMode::Owned;
     if (const auto *call =
             std::get_if<HirCallExpression>(&expression->payload)) {
       if (const auto *direct =
@@ -1743,6 +1746,30 @@ private:
             return HirReturnMode::SharedBorrow;
         }
       }
+      return HirReturnMode::Owned;
+    }
+    if (const auto *localExpr =
+            std::get_if<HirLocalExpression>(&expression->payload)) {
+      if (ownedMatchScrutinees_.contains(localExpr->local))
+        return HirReturnMode::Owned;
+      return HirReturnMode::SharedBorrow;
+    }
+    if (const auto *field =
+            std::get_if<HirFieldExpression>(&expression->payload)) {
+      return borrowModeOfExpression(field->base);
+    }
+    if (const auto *index =
+            std::get_if<HirIndexExpression>(&expression->payload)) {
+      return borrowModeOfExpression(index->base);
+    }
+    if (const auto *unary =
+            std::get_if<HirUnaryExpression>(&expression->payload)) {
+      if (unary->operation == HirUnaryOperator::Dereference) {
+        const HirReturnMode baseMode = borrowModeOfExpression(unary->operand);
+        return baseMode != HirReturnMode::Owned ? baseMode
+                                                : HirReturnMode::SharedBorrow;
+      }
+      return HirReturnMode::Owned;
     }
     if (const auto *tryExpr =
             std::get_if<HirControlExpression>(&expression->payload)) {
@@ -1778,9 +1805,14 @@ private:
                 return;
               const HirReturnMode borrowMode =
                   borrowModeOfExpression(sourceExpression);
+              if (binding.name.rfind("__zeno_match_scrutinee_", 0) == 0 &&
+                  borrowMode == HirReturnMode::Owned) {
+                ownedMatchScrutinees_.insert(*binding.local);
+              }
               std::optional<OwnershipKind> ownershipOverride;
               std::optional<HirViewKind> viewOverride;
-              if (borrowMode == HirReturnMode::MutableBorrow) {
+              if (borrowMode == HirReturnMode::MutableBorrow &&
+                  viewKindOf(pattern->type) == HirViewKind::None) {
                 ownershipOverride = OwnershipKind::MutableBorrow;
                 viewOverride = HirViewKind::Exclusive;
               } else if (borrowMode == HirReturnMode::SharedBorrow &&
@@ -2823,6 +2855,7 @@ private:
   std::vector<LoopEntry> loopStack_;
   std::vector<std::vector<MirLocalId>> borrowScopes_;
   std::unordered_set<std::uint32_t> partiallyMovedLocals_;
+  std::unordered_set<std::uint32_t> ownedMatchScrutinees_;
 };
 
 } // namespace

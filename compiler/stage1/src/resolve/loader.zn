@@ -1,0 +1,777 @@
+// ============================================================================
+// Stage 1 Resolve - Package Graph & Source Module Loader
+// ============================================================================
+
+use core.traits.Ordering
+use std.fs.{FileKind, readDir, readToString}
+use std.path.PathBuf
+use zenoStage1.diag.{
+    Diagnostic, ErrorCode, FileTable, Position, Span, hasErrorDiagnostic, makeError,
+}
+use zenoStage1.hir.{LoadedModule, ResolveRequest, ScopeBinding}
+use zenoStage1.manifest.{Manifest, PackageKind, parseManifestFile, zeroSpan}
+use zenoStage1.package.{
+    PackageCheckOptions, PackageGraph, checkPackage, normalizePathText, pathJoin,
+}
+use zenoStage1.parse.parseSource
+use zenoStage1.resolve.types.{
+    ModuleEntry, PackageAlias, PackageInfo, UseEntry, cloneManifest, fileStemName,
+    lowerAsciiText, pathIsDirectory, pathIsFile, quotedMessage,
+}
+
+pub fun infallibleSpan() -> Span {
+    return Span {
+        file: 0,
+        begin: Position { byte: 0, line: 1, column: 1 },
+        end: Position { byte: 0, line: 1, column: 1 },
+    }
+}
+pub fun pushDiagnostic(
+    mut diagnostics: Vec<Diagnostic>,
+    code: ErrorCode,
+    message: Text,
+    stage: Text,
+    category: Text,
+    span: Span,
+    packageName: Text,
+) {
+    var diagnostic = makeError(code, message, stage, category, span)
+    if packageName.len() > 0 {
+        diagnostic.setPackageIfEmpty(packageName)
+    }
+    diagnostics.push(move diagnostic)
+}
+pub fun inputDirectory(inputPath: Text) -> String {
+    let normalized = PathBuf.from(inputPath).normalize()
+    match normalized.parent() {
+        Some(parent) => return String.from(parent.asText())
+        None => return String.from(".")
+    }
+    return String.from(".")
+}
+pub fun prepareSingleFileManifest(base: Manifest, request: ResolveRequest) -> Manifest {
+    var manifest = cloneManifest(base)
+    var packageName = String.from(manifest.package.name.view())
+    if packageName.len() == 0 {
+        var stem = String.from(fileStemName(request.inputPath.view()).view())
+        if stem.len() == 0 {
+            stem = String.from("app")
+        }
+        if !isLegalIdentifierText(stem.view()) {
+            stem = String.from("app")
+        }
+        packageName = move stem
+    }
+    if !manifest.hasPackageSection {
+        manifest.hasPackageSection = true
+    }
+    if manifest.package.name.len() == 0 {
+        manifest.package.name = String.from(packageName.view())
+        manifest.package.hasName = true
+    }
+    if manifest.package.kind == PackageKind.Library {
+        manifest.package.kind = .Application
+    }
+    if manifest.package.entry.len() == 0 {
+        manifest.package.entry = String.from("main.main")
+    }
+    return move manifest
+}
+pub fun isLegalIdentifierText(value: Text) -> Bool {
+    if value.len() == 0 {
+        return false
+    }
+    let first = value.byteAt(0)
+    if first < 97 || first > 122 {
+        return false
+    }
+    for i in 1..value.len() {
+        let byte = value.byteAt(i)
+        let alpha = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        let digit = byte >= 48 && byte <= 57
+        if !alpha && !digit {
+            return false
+        }
+    }
+    return true
+}
+pub fun loadBuiltinPackage(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut packages: Vec<PackageInfo>,
+    mut modules: Vec<ModuleEntry>,
+    builtinRoot: Text,
+    name: Text,
+) -> Bool {
+    let directory = pathJoin(builtinRoot, name)
+    let sourceDir = pathJoin(directory.view(), "src")
+    if !pathIsDirectory(sourceDir.view()) {
+        return false
+    }
+    let packageIndex = packages.len()
+    var info = PackageInfo {
+        name: String.from(name),
+        rootDir: String.from(directory.view()),
+        builtin: true,
+        isRoot: false,
+        aliases: Vec::<PackageAlias>.withCapacity(4),
+    }
+    info.aliases.push(PackageAlias {
+        alias: String.from(name),
+        target: String.from(name),
+    })
+    packages.push(move info)
+    loadPackageModules(
+        mut files,
+        mut diagnostics,
+        mut modules,
+        packageIndex,
+        name,
+        directory.view(),
+        true,
+    )
+    return true
+}
+pub fun loadPackageModules(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut modules: Vec<ModuleEntry>,
+    packageIndex: USize,
+    packageName: Text,
+    rootDir: Text,
+    builtin: Bool,
+) {
+    let sourceDir = pathJoin(rootDir, "src")
+    if !pathIsDirectory(sourceDir.view()) {
+        let message = quotedMessage("package '", packageName, "' does not contain a src directory")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            packageName,
+        )
+        return
+    }
+    var relatives = Vec::<String>.withCapacity(16)
+    collectSourceFiles(sourceDir.view(), "", mut relatives)
+    sortStrings(mut relatives)
+    for i in 0..relatives.len() {
+        let relative = relatives.at(i)
+        let fullPath = pathJoin(sourceDir.view(), relative.view())
+        var display = String.withCapacity(32)
+        if builtin {
+            display.push("lib/zeno/")
+            display.push(packageName)
+            display.push("/src/")
+        } else {
+            display.push("src/")
+        }
+        display.push(relative.view())
+        let modulePath = computeModulePath(packageName, relative.view())
+        if modulePath.len() == 0 {
+            continue
+        }
+        match findModuleByPath(modules, modulePath.view()) {
+            Some(_) => {
+                let message = quotedMessage("duplicate module '", modulePath.view(), "'")
+                pushDiagnostic(
+                    mut diagnostics,
+                    .DuplicateDeclaration,
+                    message.view(),
+                    "module",
+                    "name",
+                    zeroSpan(files.add(display.view())),
+                    packageName,
+                )
+                continue
+            }
+            None => {}
+        }
+        match findModuleByPathLower(modules, modulePath.view()) {
+            Some(existingIndex) => {
+                let existingPath = String.from(modules.at(existingIndex).module.modulePath.view())
+                let message = quotedMessage(
+                    "module '",
+                    modulePath.view(),
+                    "' differs only by case from module '",
+                )
+                var full = String.from(message.view())
+                full.push(existingPath.view())
+                full.push("'")
+                pushDiagnostic(
+                    mut diagnostics,
+                    .DuplicateDeclaration,
+                    full.view(),
+                    "module",
+                    "name",
+                    zeroSpan(files.add(display.view())),
+                    packageName,
+                )
+                continue
+            }
+            None => {}
+        }
+        loadSourceFile(
+            mut files,
+            mut diagnostics,
+            mut modules,
+            packageIndex,
+            packageName,
+            modulePath.view(),
+            fullPath.view(),
+            display.view(),
+            builtin,
+        )
+    }
+}
+pub fun collectSourceFiles(baseDir: Text, relative: Text, mut out: Vec<String>) {
+    var directory = String.from(baseDir)
+    if relative.len() > 0 {
+        directory = pathJoin(baseDir, relative)
+    }
+    match readDir(directory.view()) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                let entry = entries.at(i)
+                let entryName = String.from(entry.name.view())
+                var nextRelative = String.from(entryName.view())
+                if relative.len() > 0 {
+                    var joined = String.from(relative)
+                    joined.pushChar('/')
+                    joined.push(entryName.view())
+                    nextRelative = move joined
+                }
+                if entry.kind == FileKind.Directory {
+                    collectSourceFiles(baseDir, nextRelative.view(), mut out)
+                } else if entry.kind == FileKind.File && entryName.view().endsWith(".zn") {
+                    out.push(move nextRelative)
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+pub fun sortStrings(mut values: Vec<String>) {
+    var i: USize = 1
+    while i < values.len() {
+        var j = i
+        while j > 0 {
+            if values.at(j - 1).view().cmp(values.at(j).view()) != Ordering.Greater {
+                break
+            }
+            values.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+pub fun computeModulePath(packageName: Text, relative: Text) -> String {
+    if relative.len() < 4 || !relative.endsWith(".zn") {
+        return String.empty()
+    }
+    let stem = relative.slice(0, relative.len() - 3)
+    var modulePath = String.withCapacity(packageName.len() + stem.len() + 4)
+    modulePath.push(packageName)
+    for part in stem.split("/") {
+        if part.len() == 0 {
+            continue
+        }
+        modulePath.pushChar('.')
+        modulePath.push(part)
+    }
+    return move modulePath
+}
+pub fun findModuleByPath(modules: Vec<ModuleEntry>, path: Text) -> Option<USize> {
+    for i in 0..modules.len() {
+        if modules.at(i).module.modulePath.view() == path {
+            return Some(i)
+        }
+    }
+    return None
+}
+pub fun findModuleByPathLower(modules: Vec<ModuleEntry>, path: Text) -> Option<USize> {
+    let lower = lowerAsciiText(path)
+    for i in 0..modules.len() {
+        if lowerAsciiText(modules.at(i).module.modulePath.view()).view() == lower.view() {
+            return Some(i)
+        }
+    }
+    return None
+}
+pub fun findPackageByName(packages: Vec<PackageInfo>, name: Text) -> Option<USize> {
+    for i in 0..packages.len() {
+        if packages.at(i).name.view() == name {
+            return Some(i)
+        }
+    }
+    return None
+}
+pub fun resolvePackageAlias(packages: Vec<PackageInfo>, packageIndex: USize, alias: Text) -> String {
+    if packageIndex < packages.len() {
+        let info = packages.at(packageIndex)
+        for i in 0..info.aliases.len() {
+            if info.aliases.at(i).alias.view() == alias {
+                return String.from(info.aliases.at(i).target.view())
+            }
+        }
+    }
+    if findPackageByName(packages, alias).isSome() {
+        return String.from(alias)
+    }
+    return String.empty()
+}
+pub fun loadSingleFileModule(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut modules: Vec<ModuleEntry>,
+    packageIndex: USize,
+    packageName: Text,
+    inputPath: Text,
+) {
+    if !inputPath.endsWith(".zn") {
+        let message = quotedMessage(
+            "single-file input must have the .zn extension: '",
+            inputPath,
+            "'",
+        )
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            packageName,
+        )
+        return
+    }
+    if !pathIsFile(inputPath) {
+        let message = quotedMessage("cannot read source file '", inputPath, "'")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            packageName,
+        )
+        return
+    }
+    var stem = String.from(fileStemName(inputPath).view())
+    var modulePath = String.from(packageName)
+    if stem.len() > 0 {
+        modulePath.pushChar('.')
+        modulePath.push(stem.view())
+    }
+    loadSourceFile(
+        mut files,
+        mut diagnostics,
+        mut modules,
+        packageIndex,
+        packageName,
+        modulePath.view(),
+        inputPath,
+        inputPath,
+        false,
+    )
+}
+pub fun loadSourceFile(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut modules: Vec<ModuleEntry>,
+    packageIndex: USize,
+    packageName: Text,
+    modulePath: Text,
+    filePath: Text,
+    displayPath: Text,
+    builtin: Bool,
+) {
+    let fileId = files.add(displayPath)
+    match readToString(filePath) {
+        Ok(text) => {
+            var parsed = parseSource(fileId, text.view())
+            for i in 0..parsed.diagnostics.len() {
+                var diagnostic = parsed.diagnostics.atMut(i)
+                diagnostic.setPackageIfEmpty(packageName)
+            }
+            diagnostics.append(move parsed.diagnostics)
+            let moduleId = modules.len()
+            modules.push(ModuleEntry {
+                module: LoadedModule {
+                    id: moduleId,
+                    fileId: fileId,
+                    packageName: String.from(packageName),
+                    modulePath: String.from(modulePath),
+                    filePath: String.from(filePath),
+                    displayPath: String.from(displayPath),
+                    builtin: builtin,
+                    ast: move parsed.file,
+                    arena: move parsed.arena,
+                    importedModules: Vec::<USize>.withCapacity(2),
+                },
+                packageIndex: packageIndex,
+                uses: Vec::<UseEntry>.withCapacity(4),
+                localBindings: Vec::<ScopeBinding>.withCapacity(8),
+            })
+        }
+        Err(_) => {
+            let message = quotedMessage("cannot read source file '", filePath, "'")
+            pushDiagnostic(
+                mut diagnostics,
+                .UnresolvedModule,
+                message.view(),
+                "module",
+                "module",
+                zeroSpan(fileId),
+                packageName,
+            )
+        }
+    }
+}
+pub fun loadFromDirectory(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut packages: Vec<PackageInfo>,
+    mut modules: Vec<ModuleEntry>,
+    request: ResolveRequest,
+    mut rootManifest: Manifest,
+    mut rootPackage: String,
+) -> Bool {
+    let rootDir = normalizePathText(request.inputPath.view())
+    if !pathIsDirectory(rootDir.view()) {
+        let message = quotedMessage("cannot find package root at '", request.inputPath.view(), "'")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        return false
+    }
+    let manifestPath = pathJoin(rootDir.view(), "Zeno.toml")
+    var manifestAvailable = request.hasManifest
+    if !manifestAvailable {
+        if pathIsFile(manifestPath.view()) {
+            var parsedManifest = parseManifestFile(0, manifestPath.view())
+            if parsedManifest.diagnostics.len() > 0 {
+                diagnostics.append(move parsedManifest.diagnostics)
+            }
+            if parsedManifest.hasManifest {
+                rootManifest = cloneManifest(parsedManifest.manifest)
+                manifestAvailable = true
+            }
+        }
+    }
+    if !manifestAvailable {
+        if request.manifest.hasPackageSection && request.manifest.package.name.len() > 0 {
+            rootManifest = cloneManifest(request.manifest)
+            manifestAvailable = true
+        }
+    }
+    if !manifestAvailable {
+        let message = quotedMessage("cannot find package root at '", request.inputPath.view(), "'")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        return false
+    }
+    rootPackage = String.from(rootManifest.package.name.view())
+    if rootPackage.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .PackageIdentityMismatch,
+            "package manifest requires package.name",
+            "package",
+            "package",
+            infallibleSpan(),
+            "",
+        )
+        return false
+    }
+
+    var options = PackageCheckOptions {
+        frozen: false,
+        checkLock: false,
+        hasManifestPath: false,
+        manifestPath: String.empty(),
+    }
+    var checked = checkPackage(request.inputPath.view(), options)
+    if checked.diagnostics.len() > 0 {
+        diagnostics.append(move checked.diagnostics)
+    }
+    if checked.hasGraph && checked.graph.packages.len() > 0 {
+        var graphRootPackage = String.from(rootPackage.view())
+        if checked.graph.rootPackage.len() > 0 {
+            graphRootPackage = String.from(checked.graph.rootPackage.view())
+            rootPackage = String.from(checked.graph.rootPackage.view())
+        }
+        return loadPackagesFromGraph(
+            mut files,
+            mut diagnostics,
+            mut packages,
+            mut modules,
+            checked.graph,
+            rootManifest,
+            rootPackage.view(),
+        )
+    }
+    if hasErrorDiagnostic(diagnostics) {
+        return false
+    }
+    // Manifest-only fallback: synthesize a single root package node.
+    var rootPkg = PackageInfo {
+        name: String.from(rootPackage.view()),
+        rootDir: String.from(rootDir.view()),
+        builtin: false,
+        isRoot: true,
+        aliases: Vec::<PackageAlias>.withCapacity(8),
+    }
+    rootPkg.aliases.push(PackageAlias {
+        alias: String.from(rootPackage.view()),
+        target: String.from(rootPackage.view()),
+    })
+    for i in 0..rootManifest.dependencies.len() {
+        let dep = rootManifest.dependencies.at(i)
+        rootPkg.aliases.push(PackageAlias {
+            alias: String.from(dep.key.view()),
+            target: String.from(dep.key.view()),
+        })
+    }
+    let rootPkgIndex = packages.len()
+    packages.push(move rootPkg)
+    loadPackageModules(
+        mut files,
+        mut diagnostics,
+        mut modules,
+        rootPkgIndex,
+        rootPackage.view(),
+        rootDir.view(),
+        false,
+    )
+    return true
+}
+pub fun loadFromPackageGraph(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut packages: Vec<PackageInfo>,
+    mut modules: Vec<ModuleEntry>,
+    graph: PackageGraph,
+    hasManifest: Bool,
+    requestManifest: Manifest,
+    mut rootManifest: Manifest,
+    mut rootPackage: String,
+) -> Bool {
+    var resolvedRootPackage = String.from(graph.rootPackage.view())
+    if resolvedRootPackage.len() == 0 && graph.packages.len() > 0 {
+        resolvedRootPackage = String.from(graph.packages.at(0).name.view())
+    }
+    if hasManifest && requestManifest.hasPackageSection && requestManifest.package.name.len() > 0 {
+        rootManifest = cloneManifest(requestManifest)
+        resolvedRootPackage = String.from(requestManifest.package.name.view())
+    } else {
+        let rootDirectory = findGraphRootDirectory(graph, resolvedRootPackage.view())
+        if rootDirectory.len() > 0 {
+            let manifestPath = pathJoin(rootDirectory.view(), "Zeno.toml")
+            if pathIsFile(manifestPath.view()) {
+                var parsed = parseManifestFile(0, manifestPath.view())
+                if parsed.hasManifest {
+                    rootManifest = cloneManifest(parsed.manifest)
+                }
+                if parsed.diagnostics.len() > 0 {
+                    diagnostics.append(move parsed.diagnostics)
+                }
+            }
+        }
+    }
+    rootPackage = String.from(resolvedRootPackage.view())
+    if rootPackage.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            "package graph contains no packages",
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        return false
+    }
+    return loadPackagesFromGraph(
+        mut files,
+        mut diagnostics,
+        mut packages,
+        mut modules,
+        graph,
+        rootManifest,
+        rootPackage.view(),
+    )
+}
+pub fun findGraphRootDirectory(graph: PackageGraph, rootName: Text) -> String {
+    for i in 0..graph.packages.len() {
+        let node = graph.packages.at(i)
+        if node.name.view() == rootName {
+            return String.from(node.root.view())
+        }
+    }
+    if graph.packages.len() > 0 {
+        return String.from(graph.packages.at(0).root.view())
+    }
+    return String.from(graph.root.view())
+}
+pub fun loadPackagesFromGraph(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut packages: Vec<PackageInfo>,
+    mut modules: Vec<ModuleEntry>,
+    graph: PackageGraph,
+    rootManifest: Manifest,
+    rootPackageName: Text,
+) -> Bool {
+    if graph.packages.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            "package graph contains no packages",
+            "module",
+            "module",
+            infallibleSpan(),
+            rootPackageName,
+        )
+        return false
+    }
+    var rootIndex: USize = 0
+    for i in 0..graph.packages.len() {
+        if graph.packages.at(i).name.view() == rootPackageName {
+            rootIndex = i
+            break
+        }
+    }
+    var visited = Vec::<U8>.withCapacity(graph.packages.len())
+    for i in 0..graph.packages.len() {
+        visited.push(0)
+    }
+    var dependencyOrder = Vec::<USize>.withCapacity(graph.packages.len())
+    visitGraphNode(graph, rootIndex, mut visited, mut dependencyOrder)
+    var extraOrder = Vec::<USize>.withCapacity(graph.packages.len())
+    for i in 0..graph.packages.len() {
+        if visited.at(i) == 0 {
+            visitGraphNode(graph, i, mut visited, mut extraOrder)
+        }
+    }
+    var loadOrder = Vec::<USize>.withCapacity(graph.packages.len())
+    for i in 0..dependencyOrder.len() {
+        let idx = dependencyOrder.at(i)
+        if idx != rootIndex {
+            loadOrder.push(idx)
+        }
+    }
+    for i in 0..extraOrder.len() {
+        let idx = extraOrder.at(i)
+        if idx != rootIndex {
+            loadOrder.push(idx)
+        }
+    }
+    loadOrder.push(rootIndex)
+
+    for orderIndex in 0..loadOrder.len() {
+        let nodeIndex = loadOrder.at(orderIndex)
+        let node = graph.packages.at(nodeIndex)
+        let nodeName = String.from(node.name.view())
+        let nodeRoot = String.from(node.root.view())
+        let isRootNode = nodeIndex == rootIndex
+        match findPackageByName(packages, nodeName.view()) {
+            Some(existingIndex) => {
+                if packages.at(existingIndex).builtin {
+                    let sameRoot = normalizePathText(packages.at(existingIndex).rootDir.view()) ==
+                        normalizePathText(nodeRoot.view())
+                    if sameRoot {
+                        if isRootNode {
+                            var existing = packages.atMut(existingIndex)
+                            existing.isRoot = true
+                            existing.rootDir = String.from(nodeRoot.view())
+                        }
+                        continue
+                    }
+                }
+                let message = quotedMessage("duplicate package identity '", nodeName.view(), "'")
+                pushDiagnostic(
+                    mut diagnostics,
+                    .DuplicateDeclaration,
+                    message.view(),
+                    "package",
+                    "name",
+                    node.manifestSpan,
+                    nodeName.view(),
+                )
+                continue
+            }
+            None => {}
+        }
+        let packageIndex = packages.len()
+        var info = PackageInfo {
+            name: String.from(nodeName.view()),
+            rootDir: String.from(nodeRoot.view()),
+            builtin: false,
+            isRoot: isRootNode,
+            aliases: Vec::<PackageAlias>.withCapacity(8),
+        }
+        info.aliases.push(PackageAlias {
+            alias: String.from(nodeName.view()),
+            target: String.from(nodeName.view()),
+        })
+        for e in 0..node.edges.len() {
+            let edge = node.edges.at(e)
+            info.aliases.push(PackageAlias {
+                alias: String.from(edge.key.view()),
+                target: String.from(edge.packageName.view()),
+            })
+        }
+        packages.push(move info)
+        loadPackageModules(
+            mut files,
+            mut diagnostics,
+            mut modules,
+            packageIndex,
+            nodeName.view(),
+            nodeRoot.view(),
+            false,
+        )
+    }
+    return true
+}
+pub fun visitGraphNode(
+    graph: PackageGraph,
+    nodeIndex: USize,
+    mut visited: Vec<U8>,
+    mut order: Vec<USize>,
+) {
+    if nodeIndex >= graph.packages.len() {
+        return
+    }
+    if visited.at(nodeIndex) != 0 {
+        return
+    }
+    let _ = visited.replaceAt(nodeIndex, 1)
+    let node = graph.packages.at(nodeIndex)
+    let edgeCount = node.edges.len()
+    for i in 0..edgeCount {
+        let edge = node.edges.at(i)
+        if edge.hasTarget && edge.target < graph.packages.len() && edge.target != nodeIndex {
+            visitGraphNode(graph, edge.target, mut visited, mut order)
+        }
+    }
+    order.push(nodeIndex)
+}

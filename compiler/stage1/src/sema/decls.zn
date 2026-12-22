@@ -1,0 +1,1549 @@
+// ============================================================================
+// Stage 1 Sema - Pass 1-2 Declaration & Impl Registration
+// ============================================================================
+
+use zenoStage1.ast.{
+    AccessMode, Annotation, AstArena, BlockId, ConstantDecl, DestroyDecl, EnumDecl, EnumVariant,
+    ExampleDecl, ForeignDecl, FunctionDecl, FunctionSignature, GenericParameter, Identifier,
+    ImplDecl, InterfaceDecl, Parameter, RecordDecl, TypeAliasDecl, ViewKind, Visibility,
+    emptyReturnType, noBlock, noType,
+}
+use zenoStage1.diag.Span
+use zenoStage1.hir.{
+    HirAbi, HirAccessMode, HirAnnotation, HirBody, HirBuiltinTypeRole, HirDecl, HirDeclId,
+    HirDeclKind, HirEffectBits, HirExampleEntry, HirFieldDecl, HirFnId, HirFunction, HirGenericArg,
+    HirGenericParam, HirGenericParamKind, HirImplRecord, HirLocalInfo, HirParam, HirReturnMode,
+    HirSourcePath, HirStmt, HirTrustLevel, HirTypeId, HirVariantDecl, HirViewKind, ModuleId,
+    ResolvedPackage, ResolvedSymbol, ResolvedSymbolKind, SymbolId, effectNone, emptyHirPattern,
+    noHirBody, noHirDecl, noHirExpr, noHirFn, noHirPattern, noHirType, noModule, noSymbol,
+}
+use zenoStage1.manifest.zeroSpan
+use zenoStage1.sema.annotations.{
+    validateAggregateLayout, validateAnnotationsList, validateLayoutAnnotation,
+}
+use zenoStage1.sema.state.{
+    FnMeta, MemberDeclInfo, MethodInfo, PendingBody, PendingConst, SemaState, TypeSubst,
+    cloneHirAccessModes, cloneHirAnnotations, cloneHirGenericParams, cloneSourcePaths,
+    cloneStringArray, cloneTypeIds, makeExampleLlvmSymbol, makeLlvmSymbol, semaError,
+}
+use zenoStage1.sema.symbols.{
+    cloneTypeSubst, findMemberSymbolAtItem, findTopLevelSymbolAtItem, lowerAnnotationList,
+    lowerGenericParams, lowerReturnSources, lowerTypeNode, returnModeFor,
+}
+use zenoStage1.sema.types.{
+    freshInferredType, makeNamedType, typeContainsView, typeIsCopy, typeRecordName,
+    typeViewKind, unitHirTypeId,
+}
+
+fun newDeclForSymbol(symbol: ResolvedSymbol, span: Span, kind: HirDeclKind) -> HirDecl {
+    let role = symbol.builtinRole
+    var autoProject = false
+    if role == HirBuiltinTypeRole.Box || role == HirBuiltinTypeRole.Shared ||
+        role == HirBuiltinTypeRole.MutexGuard {
+        autoProject = true
+    }
+    return HirDecl {
+        id: noHirDecl,
+        span: span,
+        moduleId: noModule,
+        symbolId: symbol.id,
+        name: String.from(symbol.name.view()),
+        qualifiedName: String.from(symbol.qualifiedName.view()),
+        visibility: symbol.visibility,
+        kind: kind,
+        fnId: noHirFn,
+        genericParams: Vec::<HirGenericParam>.withCapacity(genericsCapacityForRole(role)),
+        fields: Vec::<HirFieldDecl>.withCapacity(0),
+        variants: Vec::<HirVariantDecl>.withCapacity(0),
+        interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        viewKind: .None,
+        isCopy: false,
+        builtinRole: role,
+        autoProjectValue: autoProject,
+        layoutKind: .Auto,
+        alignBytes: 0,
+        hasDestroyFn: false,
+        destroyFnId: noHirFn,
+        targetType: noHirType,
+        initExpr: noHirExpr,
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+    }
+}
+fun genericsCapacityForRole(role: HirBuiltinTypeRole) -> USize {
+    if role == HirBuiltinTypeRole.Option || role == HirBuiltinTypeRole.Result {
+        return 2
+    }
+    if role == HirBuiltinTypeRole.Text || role == HirBuiltinTypeRole.MapSlot {
+        return 0
+    }
+    return 2
+}
+fun pushDecl(mut state: SemaState, moduleId: ModuleId, itemIndex: USize, move decl: HirDecl) -> HirDeclId {
+    var stored = move decl
+    stored.moduleId = moduleId
+    let id = state.hir.addDecl(move stored)
+    state.declModule.push(moduleId)
+    state.declItem.push(itemIndex)
+    return id
+}
+pub fun createTypeShellForItem(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+) {
+    let itemId = package.modules.at(moduleId).ast.items.at(itemIndex)
+    let item = arena.item(itemId)
+    match item.declaration {
+        .Record(record) => {
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Record)
+            if symbolId == noSymbol {
+                return
+            }
+            let symbol = package.symbols.at(symbolId)
+            let declId = pushDecl(
+                mut state,
+                moduleId,
+                itemIndex,
+                newDeclForSymbol(symbol, record.span, .Struct),
+            )
+            state.symbolDecls.atMut(symbolId) = declId
+        }
+        .Enum(enumeration) => {
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Enum)
+            if symbolId == noSymbol {
+                return
+            }
+            let symbol = package.symbols.at(symbolId)
+            let declId = pushDecl(
+                mut state,
+                moduleId,
+                itemIndex,
+                newDeclForSymbol(symbol, enumeration.span, .Enum),
+            )
+            state.symbolDecls.atMut(symbolId) = declId
+        }
+        .Interface(interfaceDecl) => {
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Interface)
+            if symbolId == noSymbol {
+                return
+            }
+            let symbol = package.symbols.at(symbolId)
+            let declId = pushDecl(
+                mut state,
+                moduleId,
+                itemIndex,
+                newDeclForSymbol(symbol, interfaceDecl.span, .Interface),
+            )
+            state.symbolDecls.atMut(symbolId) = declId
+        }
+        .TypeAlias(alias) => {
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .TypeAlias)
+            if symbolId == noSymbol {
+                return
+            }
+            let symbol = package.symbols.at(symbolId)
+            let declId = pushDecl(
+                mut state,
+                moduleId,
+                itemIndex,
+                newDeclForSymbol(symbol, alias.span, .TypeAlias),
+            )
+            state.symbolDecls.atMut(symbolId) = declId
+        }
+        _ => {}
+    }
+}
+fun genericNamesFromParams(params: Vec<HirGenericParam>) -> Vec<String> {
+    var names = Vec::<String>.withCapacity(params.len())
+    for i in 0..params.len() {
+        names.push(String.from(params.at(i).name.view()))
+    }
+    return move names
+}
+pub fun fillRecordDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    record: RecordDecl,
+    annotationsAst: Vec<Annotation>,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Record)
+    if symbolId == noSymbol {
+        return
+    }
+    let declId = state.symbolDecls.at(symbolId)
+    if declId == noHirDecl {
+        return
+    }
+    let annotations = lowerAnnotationList(package, moduleId, annotationsAst, arena)
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        record.generics,
+        Vec::<TypeSubst>.withCapacity(0),
+        noHirType,
+    )
+    validateAnnotationsList(mut state, annotations, 3, record.span)
+    let layout = validateLayoutAnnotation(mut state, annotations, 3, record.span)
+    var fields = Vec::<HirFieldDecl>.withCapacity(record.fields.len())
+    var viewKind = HirViewKind.None
+    if record.view == ViewKind.Shared {
+        viewKind = .Shared
+    } else if record.view == ViewKind.Mutable {
+        viewKind = .Exclusive
+    }
+    var fieldIndex: USize = 0
+    while fieldIndex < record.fields.len() {
+        let field = record.fields.at(fieldIndex)
+        let fieldType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            field.typeId,
+            loweredGenerics.subst,
+            noHirType,
+        )
+        fields.push(HirFieldDecl {
+            span: field.span,
+            name: String.from(field.name.name.view()),
+            typeId: fieldType,
+            index: fieldIndex,
+            visibility: field.visibility,
+        })
+        let view = typeViewKind(state, fieldType)
+        if viewKind == HirViewKind.None && view != HirViewKind.None {
+            semaError(
+                mut state,
+                .ViewInEscapableField,
+                "view field cannot appear in an escapable struct; declare the struct as view struct",
+                "view",
+                field.span,
+            )
+        } else if viewKind == HirViewKind.Shared &&
+            (view == HirViewKind.Exclusive || view == HirViewKind.Guard) {
+            semaError(
+                mut state,
+                .ViewInEscapableField,
+                "view struct cannot contain exclusive or guard view fields; use mut view struct",
+                "view",
+                field.span,
+            )
+        } else if viewKind == HirViewKind.Shared && record.isCopy && !typeIsCopy(state, fieldType) {
+            semaError(
+                mut state,
+                .ViewInEscapableField,
+                "copy view struct requires copyable fields",
+                "view",
+                field.span,
+            )
+        }
+        fieldIndex += 1
+    }
+    if viewKind == HirViewKind.Exclusive && record.isCopy {
+        semaError(
+            mut state,
+            .ViewInEscapableField,
+            "mut view struct cannot be copy",
+            "view",
+            record.span,
+        )
+    }
+    validateAggregateLayout(mut state, layout, fields.len(), record.span)
+    var decl = state.hir.decls.atMut(declId)
+    decl.genericParams = move loweredGenerics.params
+    decl.fields = move fields
+    decl.viewKind = viewKind
+    decl.isCopy = record.isCopy
+    decl.layoutKind = layout.kind
+    decl.alignBytes = layout.alignBytes
+    decl.annotations = move annotations
+}
+pub fun fillEnumDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    enumeration: EnumDecl,
+    annotationsAst: Vec<Annotation>,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Enum)
+    if symbolId == noSymbol {
+        return
+    }
+    let declId = state.symbolDecls.at(symbolId)
+    if declId == noHirDecl {
+        return
+    }
+    let annotations = lowerAnnotationList(package, moduleId, annotationsAst, arena)
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        enumeration.generics,
+        Vec::<TypeSubst>.withCapacity(0),
+        noHirType,
+    )
+    validateAnnotationsList(mut state, annotations, 4, enumeration.span)
+    let layout = validateLayoutAnnotation(mut state, annotations, 4, enumeration.span)
+    var variants = Vec::<HirVariantDecl>.withCapacity(enumeration.variants.len())
+    var variantIndex: USize = 0
+    while variantIndex < enumeration.variants.len() {
+        let variant = enumeration.variants.at(variantIndex)
+        var fields = Vec::<HirFieldDecl>.withCapacity(variant.fields.len() + variant.positional.len())
+        var fieldIndex: USize = 0
+        while fieldIndex < variant.positional.len() {
+            let positionalType = lowerTypeNode(
+                mut state,
+                package,
+                arena,
+                variant.positional.at(fieldIndex),
+                loweredGenerics.subst,
+                noHirType,
+            )
+            var fieldName = String.from("")
+            fieldName.pushFormat(fieldIndex)
+            fields.push(HirFieldDecl {
+                span: variant.span,
+                name: move fieldName,
+                typeId: positionalType,
+                index: fieldIndex,
+                visibility: .Public,
+            })
+            if typeContainsView(state, positionalType) {
+                semaError(
+                    mut state,
+                    .ViewInEscapableField,
+                    "view field cannot appear in an enum payload",
+                    "view",
+                    variant.span,
+                )
+            }
+            fieldIndex += 1
+        }
+        var namedIndex: USize = 0
+        while namedIndex < variant.fields.len() {
+            let field = variant.fields.at(namedIndex)
+            let fieldType = lowerTypeNode(
+                mut state,
+                package,
+                arena,
+                field.typeId,
+                loweredGenerics.subst,
+                noHirType,
+            )
+            fields.push(HirFieldDecl {
+                span: field.span,
+                name: String.from(field.name.name.view()),
+                typeId: fieldType,
+                index: fields.len(),
+                visibility: field.visibility,
+            })
+            if typeContainsView(state, fieldType) {
+                semaError(
+                    mut state,
+                    .ViewInEscapableField,
+                    "view field cannot appear in an enum payload",
+                    "view",
+                    field.span,
+                )
+            }
+            namedIndex += 1
+        }
+        variants.push(HirVariantDecl {
+            span: variant.span,
+            name: String.from(variant.name.name.view()),
+            discriminant: U32.truncate(variantIndex),
+            fields: move fields,
+        })
+        let variantSymbol = findMemberSymbolAtItem(
+            package,
+            moduleId,
+            itemIndex,
+            variantIndex,
+            .EnumVariant,
+        )
+        if variantSymbol != noSymbol {
+            state.symbolVariantParent.atMut(variantSymbol) = declId
+            state.symbolVariantIndex.atMut(variantSymbol) = variantIndex
+            state.symbolDecls.atMut(variantSymbol) = declId
+        }
+        variantIndex += 1
+    }
+    validateAggregateLayout(mut state, layout, variants.len(), enumeration.span)
+    var decl = state.hir.decls.atMut(declId)
+    decl.genericParams = move loweredGenerics.params
+    decl.variants = move variants
+    decl.isCopy = enumeration.isCopy
+    decl.layoutKind = layout.kind
+    decl.alignBytes = layout.alignBytes
+    decl.annotations = move annotations
+}
+pub fun fillTypeAliasDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    alias: TypeAliasDecl,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .TypeAlias)
+    if symbolId == noSymbol {
+        return
+    }
+    let declId = state.symbolDecls.at(symbolId)
+    if declId == noHirDecl {
+        return
+    }
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        alias.generics,
+        Vec::<TypeSubst>.withCapacity(0),
+        noHirType,
+    )
+    let target = lowerTypeNode(
+        mut state,
+        package,
+        arena,
+        alias.typeId,
+        loweredGenerics.subst,
+        noHirType,
+    )
+    var decl = state.hir.decls.atMut(declId)
+    decl.genericParams = move loweredGenerics.params
+    decl.targetType = target
+    let symbol = package.symbols.at(symbolId)
+    if symbol.builtinRole == HirBuiltinTypeRole.Buffer {
+        decl.builtinRole = .Buffer
+    }
+}
+pub fun cloneLocalInfo(local: HirLocalInfo) -> HirLocalInfo {
+    return HirLocalInfo {
+        id: local.id,
+        name: String.from(local.name.view()),
+        typeId: local.typeId,
+        isMutable: local.isMutable,
+        isParam: local.isParam,
+        isSelf: local.isSelf,
+        access: local.access,
+        viewKind: local.viewKind,
+        span: local.span,
+    }
+}
+fun genericArgsFromParams(params: Vec<HirGenericParam>) -> Vec<HirGenericArg> {
+    var args = Vec::<HirGenericArg>.withCapacity(params.len())
+    for i in 0..params.len() {
+        let parameter = params.at(i)
+        if parameter.kind == HirGenericParamKind.Const {
+            args.push(HirGenericArg {
+                kind: .ConstInt,
+                typeId: parameter.typeId,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        } else {
+            args.push(HirGenericArg {
+                kind: .Type,
+                typeId: parameter.typeId,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+    }
+    return move args
+}
+fun qualifiedFunctionName(
+    state: SemaState,
+    functionName: Text,
+    ownerDecl: HirDeclId,
+    interfaceDecl: HirDeclId,
+) -> String {
+    var out = String.withCapacity(64)
+    out.push(state.currentModulePath.view())
+    out.pushChar('.')
+    if ownerDecl != noHirDecl && ownerDecl < state.hir.decls.len() {
+        out.push(state.hir.decls.at(ownerDecl).name.view())
+        out.pushChar('.')
+    }
+    if interfaceDecl != noHirDecl && interfaceDecl < state.hir.decls.len() {
+        out.push(state.hir.decls.at(interfaceDecl).name.view())
+        out.pushChar('.')
+    }
+    out.push(functionName)
+    return move out
+}
+pub fun renderSignatureText(
+    state: SemaState,
+    name: Text,
+    paramTypes: Vec<HirTypeId>,
+    returnType: HirTypeId,
+) -> String {
+    var out = String.withCapacity(64)
+    out.push(name)
+    out.pushChar('(')
+    for i in 0..paramTypes.len() {
+        if i != 0 {
+            out.push(", ")
+        }
+        out.push(typeRecordName(state, paramTypes.at(i)).view())
+    }
+    out.push(") -> ")
+    out.push(typeRecordName(state, returnType).view())
+    return move out
+}
+fun createFunctionShell(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    arena: AstArena,
+    signature: FunctionSignature,
+    fnSpan: Span,
+    isConst: Bool,
+    isAsync: Bool,
+    hasBodyFlag: Bool,
+    bodyBlock: BlockId,
+    symbolId: SymbolId,
+    ownerDecl: HirDeclId,
+    interfaceDecl: HirDeclId,
+    isMethod: Bool,
+    isInterfaceMethod: Bool,
+    isDestroy: Bool,
+    isExample: Bool,
+    receiverTypeArg: HirTypeId,
+    receiverAccessArg: HirAccessMode,
+    trustLevel: HirTrustLevel,
+    inheritedSubst: Vec<TypeSubst>,
+    annotations: Vec<HirAnnotation>,
+    abiOverride: HirAbi,
+    forceExternFlag: Bool,
+    exportedSymbolText: Text,
+    exampleDisplayName: Text,
+    visibilityOverride: Visibility,
+    astItemIndex: USize,
+    astMemberIndex: USize,
+) -> HirFnId {
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        signature.generics,
+        inheritedSubst,
+        receiverTypeArg,
+    )
+    var subst = cloneTypeSubst(loweredGenerics.subst)
+    if receiverTypeArg != noHirType {
+        subst.push(TypeSubst {
+            name: String.from("Self"),
+            typeId: receiverTypeArg,
+        })
+    }
+    var params = Vec::<HirParam>.withCapacity(signature.parameters.len())
+    var paramLocals = Vec::<HirLocalInfo>.withCapacity(signature.parameters.len())
+    var paramNames = Vec::<String>.withCapacity(signature.parameters.len())
+    var paramTypes = Vec::<HirTypeId>.withCapacity(signature.parameters.len())
+    var paramAccesses = Vec::<HirAccessMode>.withCapacity(signature.parameters.len())
+    var localCounter: USize = 0
+    for i in 0..signature.parameters.len() {
+        let parameter = signature.parameters.at(i)
+        var access = HirAccessMode.Read
+        if parameter.hasAccess {
+            if parameter.access == AccessMode.Move {
+                access = .Move
+            } else if parameter.access == AccessMode.Mut {
+                access = .ReadWrite
+            } else {
+                access = .Read
+            }
+        } else if parameter.isSelf && receiverAccessArg != HirAccessMode.Read {
+            access = receiverAccessArg
+        }
+        var paramType = noHirType
+        if parameter.hasType && parameter.typeId != noType {
+            paramType = lowerTypeNode(
+                mut state,
+                package,
+                arena,
+                parameter.typeId,
+                subst,
+                receiverTypeArg,
+            )
+        } else if parameter.isSelf && receiverTypeArg != noHirType {
+            paramType = receiverTypeArg
+        } else {
+            paramType = unitHirTypeId(mut state, parameter.span)
+        }
+        var parameterName = String.empty()
+        if parameter.name.name.len() > 0 {
+            parameterName = String.from(parameter.name.name.view())
+        } else if parameter.isSelf {
+            parameterName = String.from("self")
+        } else {
+            parameterName.push("arg")
+            parameterName.pushFormat(i)
+        }
+        let isMutableBinding = access == HirAccessMode.ReadWrite || access == HirAccessMode.Move
+        let localInfo = HirLocalInfo {
+            id: localCounter,
+            name: String.from(parameterName.view()),
+            typeId: paramType,
+            isMutable: isMutableBinding,
+            isParam: true,
+            isSelf: parameter.isSelf,
+            access: access,
+            viewKind: typeViewKind(state, paramType),
+            span: parameter.span,
+        }
+        var pattern = emptyHirPattern(noHirPattern, parameter.span, paramType, .Binding)
+        pattern.name = String.from(parameterName.view())
+        pattern.isMutable = isMutableBinding
+        pattern.localId = localCounter
+        let patternId = state.hir.addPattern(move pattern)
+        params.push(HirParam {
+            span: parameter.span,
+            localId: localCounter,
+            name: String.from(parameterName.view()),
+            pattern: patternId,
+            typeId: paramType,
+            access: access,
+            isSelf: parameter.isSelf,
+        })
+        paramLocals.push(move localInfo)
+        paramNames.push(String.from(parameterName.view()))
+        paramTypes.push(paramType)
+        paramAccesses.push(access)
+        localCounter += 1
+    }
+    var returnType = unitHirTypeId(mut state, fnSpan)
+    if signature.hasReturnType && signature.returnType.hasType {
+        returnType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            signature.returnType.typeId,
+            subst,
+            receiverTypeArg,
+        )
+    }
+    var returnMode = HirReturnMode.Owned
+    var hasExplicitFrom = false
+    var returnSources = Vec::<HirSourcePath>.withCapacity(0)
+    if signature.hasReturnType {
+        returnMode = returnModeFor(state, signature.returnType, returnType)
+        hasExplicitFrom = signature.returnType.from.len() > 0
+        returnSources = lowerReturnSources(
+            mut state,
+            arena,
+            signature.returnType,
+            paramNames,
+            paramTypes,
+        )
+    }
+    var annotationTarget: U8 = 0
+    if isInterfaceMethod {
+        annotationTarget = 1
+    } else if abiOverride == HirAbi.C || forceExternFlag || !(hasBodyFlag && bodyBlock != noBlock) {
+        annotationTarget = 2
+    }
+    validateAnnotationsList(mut state, annotations, annotationTarget, fnSpan)
+    let ignoredLayout = validateLayoutAnnotation(mut state, annotations, annotationTarget, fnSpan)
+    let functionName = String.from(signature.name.name.view())
+    let qualifiedName = qualifiedFunctionName(
+        state,
+        functionName.view(),
+        ownerDecl,
+        interfaceDecl,
+    )
+    var llvmSymbol = String.empty()
+    if isExample {
+        llvmSymbol = makeExampleLlvmSymbol(mut state, exampleDisplayName)
+    } else {
+        llvmSymbol = makeLlvmSymbol(mut state, qualifiedName.view())
+    }
+    var hasBody = hasBodyFlag && bodyBlock != noBlock
+    var bodyId = noHirBody
+    if hasBody {
+        bodyId = state.hir.addBody(HirBody {
+            id: noHirBody,
+            span: fnSpan,
+            statements: Vec::<HirStmt>.withCapacity(8),
+            hasTail: false,
+            tailExpr: noHirExpr,
+        })
+    }
+    var visibility = visibilityOverride
+    if symbolId != noSymbol && symbolId < package.symbols.len() {
+        visibility = package.symbols.at(symbolId).visibility
+    }
+    let fnId = state.hir.addFunction(HirFunction {
+        id: noHirFn,
+        span: fnSpan,
+        moduleId: moduleId,
+        symbolId: symbolId,
+        name: move functionName,
+        qualifiedName: move qualifiedName,
+        llvmSymbol: move llvmSymbol,
+        visibility: visibility,
+        genericParams: move loweredGenerics.params,
+        params: move params,
+        locals: move paramLocals,
+        returnType: returnType,
+        hasBody: hasBody,
+        bodyId: bodyId,
+        abi: abiOverride,
+        trustLevel: trustLevel,
+        effects: effectNone,
+        isAsync: isAsync,
+        isExtern: forceExternFlag || !hasBody,
+        isConst: isConst,
+        isMethod: isMethod,
+        isInterfaceMethod: isInterfaceMethod,
+        isExample: isExample,
+        isDestroy: isDestroy,
+        hasExportedSymbol: exportedSymbolText.len() > 0,
+        exportedSymbol: String.from(exportedSymbolText),
+        returnMode: returnMode,
+        hasExplicitFrom: hasExplicitFrom,
+        returnSources: move returnSources,
+        annotations: cloneHirAnnotations(annotations),
+        receiverDeclId: ownerDecl,
+        closureCaptureCount: 0,
+    })
+    let metaQualified = String.from(state.hir.functions.at(fnId).qualifiedName.view())
+    let metaName = String.from(state.hir.functions.at(fnId).name.view())
+    let metaGenerics = cloneHirGenericParams(state.hir.functions.at(fnId).genericParams)
+    let metaReturnSources = cloneSourcePaths(state.hir.functions.at(fnId).returnSources)
+    let metaAnnotations = cloneHirAnnotations(state.hir.functions.at(fnId).annotations)
+    var receiverAccess = HirAccessMode.Read
+    if paramAccesses.len() > 0 {
+        receiverAccess = paramAccesses.at(0)
+    }
+    state.fnMetas.push(FnMeta {
+        fnId: fnId,
+        symbolId: symbolId,
+        moduleId: moduleId,
+        modulePath: String.from(state.currentModulePath.view()),
+        packageName: String.from(state.currentPackageName.view()),
+        name: move metaName,
+        qualifiedName: move metaQualified,
+        isExtern: forceExternFlag || !hasBody,
+        isMethod: isMethod,
+        isInterfaceMethod: isInterfaceMethod,
+        isDestroy: isDestroy,
+        isExample: isExample,
+        isConst: isConst,
+        isAsync: isAsync,
+        abi: abiOverride,
+        genericParams: move metaGenerics,
+        paramTypes: cloneTypeIds(paramTypes),
+        paramNames: cloneStringArray(paramNames),
+        paramAccess: cloneHirAccessModes(paramAccesses),
+        returnType: returnType,
+        returnMode: returnMode,
+        hasExplicitFrom: hasExplicitFrom,
+        returnSources: move metaReturnSources,
+        effects: effectNone,
+        directEffects: effectNone,
+        trustLevel: trustLevel,
+        annotations: move metaAnnotations,
+        span: fnSpan,
+        ownerDecl: ownerDecl,
+        interfaceDecl: interfaceDecl,
+        receiverType: receiverTypeArg,
+        receiverAccess: receiverAccess,
+        hasBody: hasBody,
+        bodyId: bodyId,
+        astBlockId: bodyBlock,
+        astItemIndex: astItemIndex,
+        astMemberIndex: astMemberIndex,
+        calls: Vec::<HirFnId>.withCapacity(4),
+        callSpans: Vec::<Span>.withCapacity(4),
+        externalCalls: Vec::<String>.withCapacity(2),
+        directEffectSpans: Vec::<Span>.withCapacity(2),
+        directEffectBits: Vec::<HirEffectBits>.withCapacity(2),
+        contractChecked: false,
+    })
+    if symbolId != noSymbol && symbolId < state.symbolFns.len() {
+        state.symbolFns.atMut(symbolId) = fnId
+    }
+    if isMethod || isInterfaceMethod {
+        var signatureParams = cloneTypeIds(paramTypes)
+        if paramNames.len() > 0 && paramNames.at(0).view() == "self" && paramTypes.len() > 0 {
+            // Keep receiver as first parameter for arity checks.
+        }
+        state.methods.push(MethodInfo {
+            ownerDecl: ownerDecl,
+            interfaceDecl: interfaceDecl,
+            name: String.from(signature.name.name.view()),
+            fnId: fnId,
+            symbolId: symbolId,
+            receiverType: receiverTypeArg,
+            receiverAccess: receiverAccess,
+            isInterfaceMethod: isInterfaceMethod,
+            genericParams: cloneHirGenericParams(state.hir.functions.at(fnId).genericParams),
+            paramTypes: move signatureParams,
+            returnType: returnType,
+            returnMode: returnMode,
+            hasExplicitFrom: hasExplicitFrom,
+            span: fnSpan,
+            signatureText: renderSignatureText(
+                state,
+                signature.name.name.view(),
+                cloneTypeIds(paramTypes),
+                returnType,
+            ),
+        })
+    }
+    if hasBody {
+        state.pendingBodies.push(PendingBody {
+            fnId: fnId,
+            moduleId: moduleId,
+            blockId: bodyBlock,
+            isExample: isExample,
+        })
+    }
+    return fnId
+}
+fun addFunctionDeclForSymbol(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    symbolId: SymbolId,
+    fnId: HirFnId,
+    span: Span,
+    annotations: Vec<HirAnnotation>,
+) {
+    if symbolId == noSymbol {
+        return
+    }
+    let symbol = package.symbols.at(symbolId)
+    var decl = newDeclForSymbol(symbol, span, .Function)
+    decl.fnId = fnId
+    decl.annotations = cloneHirAnnotations(annotations)
+    let declId = pushDecl(mut state, moduleId, itemIndex, move decl)
+    state.symbolDecls.atMut(symbolId) = declId
+}
+pub fun registerTopFunction(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    function: FunctionDecl,
+    annotationsAst: Vec<Annotation>,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Function)
+    if symbolId == noSymbol {
+        return
+    }
+    let annotations = lowerAnnotationList(package, moduleId, annotationsAst, arena)
+    let fnId = createFunctionShell(
+        mut state,
+        package,
+        moduleId,
+        arena,
+        function.signature,
+        function.span,
+        function.isConst,
+        function.isAsync,
+        function.hasBody,
+        function.body,
+        symbolId,
+        noHirDecl,
+        noHirDecl,
+        false,
+        false,
+        false,
+        false,
+        noHirType,
+        .Read,
+        .Safe,
+        Vec::<TypeSubst>.withCapacity(0),
+        annotations,
+        .Zeno,
+        false,
+        "",
+        "",
+        .Public,
+        itemIndex,
+        0,
+    )
+    addFunctionDeclForSymbol(
+        mut state,
+        package,
+        moduleId,
+        itemIndex,
+        symbolId,
+        fnId,
+        function.span,
+        cloneHirAnnotations(state.hir.functions.at(fnId).annotations),
+    )
+}
+pub fun registerForeignDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    foreign: ForeignDecl,
+    annotationsAst: Vec<Annotation>,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Function)
+    if symbolId == noSymbol {
+        return
+    }
+    let annotations = lowerAnnotationList(package, moduleId, annotationsAst, arena)
+    let fnId = createFunctionShell(
+        mut state,
+        package,
+        moduleId,
+        arena,
+        foreign.signature,
+        foreign.span,
+        false,
+        false,
+        false,
+        noBlock,
+        symbolId,
+        noHirDecl,
+        noHirDecl,
+        false,
+        false,
+        false,
+        false,
+        noHirType,
+        .Read,
+        .Trusted,
+        Vec::<TypeSubst>.withCapacity(0),
+        annotations,
+        .C,
+        true,
+        foreign.symbol.view(),
+        "",
+        .Public,
+        itemIndex,
+        0,
+    )
+    addFunctionDeclForSymbol(
+        mut state,
+        package,
+        moduleId,
+        itemIndex,
+        symbolId,
+        fnId,
+        foreign.span,
+        cloneHirAnnotations(state.hir.functions.at(fnId).annotations),
+    )
+}
+pub fun fillInterfaceDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    interfaceDecl: InterfaceDecl,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Interface)
+    if symbolId == noSymbol {
+        return
+    }
+    let declId = state.symbolDecls.at(symbolId)
+    if declId == noHirDecl {
+        return
+    }
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        interfaceDecl.generics,
+        Vec::<TypeSubst>.withCapacity(0),
+        noHirType,
+    )
+    let selfType = makeNamedType(
+        mut state,
+        declId,
+        genericArgsFromParams(loweredGenerics.params),
+        interfaceDecl.span,
+    )
+    var methodIds = Vec::<HirFnId>.withCapacity(interfaceDecl.members.len())
+    var memberIndex: USize = 0
+    while memberIndex < interfaceDecl.members.len() {
+        let member = interfaceDecl.members.at(memberIndex)
+        match member.kind {
+            .Function(function) => {
+                let memberSymbol = findMemberSymbolAtItem(
+                    package,
+                    moduleId,
+                    itemIndex,
+                    memberIndex,
+                    .Method,
+                )
+                let annotations = lowerAnnotationList(package, moduleId, member.annotations, arena)
+                let fnId = createFunctionShell(
+                    mut state,
+                    package,
+                    moduleId,
+                    arena,
+                    function.signature,
+                    function.span,
+                    function.isConst,
+                    function.isAsync,
+                    function.hasBody,
+                    function.body,
+                    memberSymbol,
+                    declId,
+                    declId,
+                    true,
+                    true,
+                    false,
+                    false,
+                    selfType,
+                    .Read,
+                    .Safe,
+                    loweredGenerics.subst,
+                    annotations,
+                    .Zeno,
+                    !function.hasBody,
+                    "",
+                    "",
+                    .Public,
+                    itemIndex,
+                    memberIndex,
+                )
+                methodIds.push(fnId)
+                addFunctionDeclForSymbol(
+                    mut state,
+                    package,
+                    moduleId,
+                    itemIndex,
+                    memberSymbol,
+                    fnId,
+                    function.span,
+                    cloneHirAnnotations(state.hir.functions.at(fnId).annotations),
+                )
+            }
+            .AssociatedType(_) => {}
+        }
+        memberIndex += 1
+    }
+    var decl = state.hir.decls.atMut(declId)
+    decl.genericParams = move loweredGenerics.params
+    decl.interfaceMethods = move methodIds
+}
+fun findResolvedImplIndex(package: ResolvedPackage, moduleId: ModuleId, itemIndex: USize) -> USize {
+    for i in 0..package.impls.len() {
+        let entry = package.impls.at(i)
+        if entry.moduleId == moduleId && entry.itemIndex == itemIndex {
+            return i
+        }
+    }
+    return noModule
+}
+fun createDestroyFunctionShell(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    arena: AstArena,
+    destroyDecl: DestroyDecl,
+    targetDecl: HirDeclId,
+    targetType: HirTypeId,
+    trustLevel: HirTrustLevel,
+) -> HirFnId {
+    var targetName = String.from("Type")
+    if targetDecl != noHirDecl && targetDecl < state.hir.decls.len() {
+        targetName = String.from(state.hir.decls.at(targetDecl).name.view())
+    }
+    var pattern = emptyHirPattern(noHirPattern, destroyDecl.span, targetType, .Binding)
+    pattern.name = String.from("self")
+    pattern.isMutable = true
+    pattern.localId = 0
+    let patternId = state.hir.addPattern(move pattern)
+    let selfParam = HirParam {
+        span: destroyDecl.span,
+        localId: 0,
+        name: String.from("self"),
+        pattern: patternId,
+        typeId: targetType,
+        access: .Move,
+        isSelf: true,
+    }
+    let localSelf = HirLocalInfo {
+        id: 0,
+        name: String.from("self"),
+        typeId: targetType,
+        isMutable: true,
+        isParam: true,
+        isSelf: true,
+        access: .Move,
+        viewKind: typeViewKind(state, targetType),
+        span: destroyDecl.span,
+    }
+    var unit = unitHirTypeId(mut state, destroyDecl.span)
+    let bodyId = state.hir.addBody(HirBody {
+        id: noHirBody,
+        span: destroyDecl.span,
+        statements: Vec::<HirStmt>.withCapacity(4),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    })
+    var qualified = String.from(state.currentModulePath.view())
+    qualified.pushChar('.')
+    qualified.push(targetName.view())
+    qualified.push(".destroy")
+    let llvmSymbol = makeLlvmSymbol(mut state, qualified.view())
+    var annotations = Vec::<HirAnnotation>.withCapacity(2)
+    var noPanic = HirAnnotation {
+        kind: .NoPanic,
+        span: destroyDecl.span,
+        name: String.from("NoPanic"),
+        arguments: Vec::<String>.withCapacity(0),
+    }
+    annotations.push(move noPanic)
+    var noAlloc = HirAnnotation {
+        kind: .NoAlloc,
+        span: destroyDecl.span,
+        name: String.from("NoAlloc"),
+        arguments: Vec::<String>.withCapacity(0),
+    }
+    annotations.push(move noAlloc)
+    var params = Vec::<HirParam>.withCapacity(1)
+    params.push(move selfParam)
+    var paramLocals = Vec::<HirLocalInfo>.withCapacity(1)
+    paramLocals.push(move localSelf)
+    let fnId = state.hir.addFunction(HirFunction {
+        id: noHirFn,
+        span: destroyDecl.span,
+        moduleId: moduleId,
+        symbolId: noSymbol,
+        name: String.from("destroy"),
+        qualifiedName: move qualified,
+        llvmSymbol: move llvmSymbol,
+        visibility: .Private,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: move params,
+        locals: move paramLocals,
+        returnType: unit,
+        hasBody: true,
+        bodyId: bodyId,
+        abi: .Zeno,
+        trustLevel: trustLevel,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: true,
+        isInterfaceMethod: false,
+        isExample: false,
+        isDestroy: true,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: cloneHirAnnotations(annotations),
+        receiverDeclId: targetDecl,
+        closureCaptureCount: 0,
+    })
+    let qualifiedCopy = String.from(state.hir.functions.at(fnId).qualifiedName.view())
+    state.fnMetas.push(FnMeta {
+        fnId: fnId,
+        symbolId: noSymbol,
+        moduleId: moduleId,
+        modulePath: String.from(state.currentModulePath.view()),
+        packageName: String.from(state.currentPackageName.view()),
+        name: String.from("destroy"),
+        qualifiedName: move qualifiedCopy,
+        isExtern: false,
+        isMethod: true,
+        isInterfaceMethod: false,
+        isDestroy: true,
+        isExample: false,
+        isConst: false,
+        isAsync: false,
+        abi: .Zeno,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        paramTypes: Vec::<HirTypeId>.withCapacity(1),
+        paramNames: Vec::<String>.withCapacity(1),
+        paramAccess: Vec::<HirAccessMode>.withCapacity(1),
+        returnType: unit,
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        effects: effectNone,
+        directEffects: effectNone,
+        trustLevel: trustLevel,
+        annotations: cloneHirAnnotations(annotations),
+        span: destroyDecl.span,
+        ownerDecl: targetDecl,
+        interfaceDecl: noHirDecl,
+        receiverType: targetType,
+        receiverAccess: .Move,
+        hasBody: true,
+        bodyId: bodyId,
+        astBlockId: destroyDecl.body,
+        astItemIndex: 0,
+        astMemberIndex: 0,
+        calls: Vec::<HirFnId>.withCapacity(2),
+        callSpans: Vec::<Span>.withCapacity(2),
+        externalCalls: Vec::<String>.withCapacity(1),
+        directEffectSpans: Vec::<Span>.withCapacity(1),
+        directEffectBits: Vec::<HirEffectBits>.withCapacity(1),
+        contractChecked: false,
+    })
+    state.pendingBodies.push(PendingBody {
+        fnId: fnId,
+        moduleId: moduleId,
+        blockId: destroyDecl.body,
+        isExample: false,
+    })
+    return fnId
+}
+pub fun registerImplDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    implementation: ImplDecl,
+) {
+    let implIndex = findResolvedImplIndex(package, moduleId, itemIndex)
+    if implIndex == noModule {
+        return
+    }
+    let resolvedImpl = package.impls.at(implIndex)
+    var targetDecl = noHirDecl
+    if resolvedImpl.targetSymbol != noSymbol && resolvedImpl.targetSymbol < state.symbolDecls.len() {
+        targetDecl = state.symbolDecls.at(resolvedImpl.targetSymbol)
+    }
+    var interfaceDecl = noHirDecl
+    if resolvedImpl.hasInterface && resolvedImpl.interfaceSymbol != noSymbol &&
+        resolvedImpl.interfaceSymbol < state.symbolDecls.len() {
+        interfaceDecl = state.symbolDecls.at(resolvedImpl.interfaceSymbol)
+    }
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        implementation.generics,
+        Vec::<TypeSubst>.withCapacity(0),
+        noHirType,
+    )
+    var targetType = noHirType
+    if implementation.targetType != noType {
+        targetType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            implementation.targetType,
+            loweredGenerics.subst,
+            noHirType,
+        )
+    }
+    var trustLevel = HirTrustLevel.Safe
+    if resolvedImpl.trusted {
+        trustLevel = .Trusted
+    }
+    var targetName = String.from(resolvedImpl.targetName.view())
+    if targetName.len() == 0 {
+        targetName = String.from("impl")
+    }
+    var implMethods = Vec::<HirFnId>.withCapacity(resolvedImpl.methods.len())
+    var hasDestroy = false
+    var destroyFn = noHirFn
+    var memberIndex: USize = 0
+    while memberIndex < implementation.members.len() {
+        let member = implementation.members.at(memberIndex)
+        match member.kind {
+            .Function(function) => {
+                let memberSymbol = findMemberSymbolAtItem(
+                    package,
+                    moduleId,
+                    itemIndex,
+                    memberIndex,
+                    .Method,
+                )
+                let annotations = lowerAnnotationList(package, moduleId, member.annotations, arena)
+                let fnId = createFunctionShell(
+                    mut state,
+                    package,
+                    moduleId,
+                    arena,
+                    function.signature,
+                    function.span,
+                    function.isConst,
+                    function.isAsync,
+                    function.hasBody,
+                    function.body,
+                    memberSymbol,
+                    targetDecl,
+                    interfaceDecl,
+                    true,
+                    false,
+                    false,
+                    false,
+                    targetType,
+                    .Read,
+                    trustLevel,
+                    loweredGenerics.subst,
+                    annotations,
+                    .Zeno,
+                    !function.hasBody,
+                    "",
+                    "",
+                    .Public,
+                    itemIndex,
+                    memberIndex,
+                )
+                implMethods.push(fnId)
+                addFunctionDeclForSymbol(
+                    mut state,
+                    package,
+                    moduleId,
+                    itemIndex,
+                    memberSymbol,
+                    fnId,
+                    function.span,
+                    cloneHirAnnotations(state.hir.functions.at(fnId).annotations),
+                )
+            }
+            .Constant(constant) => {
+                let memberSymbol = findMemberSymbolAtItem(
+                    package,
+                    moduleId,
+                    itemIndex,
+                    memberIndex,
+                    .Constant,
+                )
+                let constantType = if constant.hasType && constant.typeId != noType {
+                    lowerTypeNode(
+                        mut state,
+                        package,
+                        arena,
+                        constant.typeId,
+                        loweredGenerics.subst,
+                        noHirType,
+                    )
+                } else {
+                    freshInferredType(mut state, constant.span)
+                }
+                var constantName = String.from(constant.name.name.view())
+                if memberSymbol != noSymbol {
+                    let symbol = package.symbols.at(memberSymbol)
+                    var decl = newDeclForSymbol(symbol, constant.span, .Const)
+                    decl.targetType = constantType
+                    let declId = pushDecl(mut state, moduleId, itemIndex, move decl)
+                    state.symbolDecls.atMut(memberSymbol) = declId
+                    state.memberDecls.push(MemberDeclInfo {
+                        ownerDecl: targetDecl,
+                        name: String.from(symbol.name.view()),
+                        declId: declId,
+                        symbolId: memberSymbol,
+                    })
+                    state.pendingConsts.push(PendingConst {
+                        declId: declId,
+                        moduleId: moduleId,
+                        exprNode: constant.value,
+                        declaredType: constantType,
+                        isStatic: false,
+                    })
+                }
+            }
+            .TypeAlias(alias) => {
+                let memberSymbol = findMemberSymbolAtItem(
+                    package,
+                    moduleId,
+                    itemIndex,
+                    memberIndex,
+                    .AssociatedType,
+                )
+                if memberSymbol != noSymbol {
+                    let aliasType = lowerTypeNode(
+                        mut state,
+                        package,
+                        arena,
+                        alias.typeId,
+                        loweredGenerics.subst,
+                        noHirType,
+                    )
+                    state.symbolTypes.atMut(memberSymbol) = aliasType
+                }
+            }
+            .Destroy(destroyDecl) => {
+                if !hasDestroy {
+                    hasDestroy = true
+                    destroyFn = createDestroyFunctionShell(
+                        mut state,
+                        package,
+                        moduleId,
+                        arena,
+                        destroyDecl,
+                        targetDecl,
+                        targetType,
+                        trustLevel,
+                    )
+                }
+            }
+        }
+        memberIndex += 1
+    }
+    let implRecordIndex = state.hir.addImpl(HirImplRecord {
+        hasInterface: interfaceDecl != noHirDecl,
+        interfaceDecl: interfaceDecl,
+        targetDecl: targetDecl,
+        targetName: String.from(targetName.view()),
+        methods: move implMethods,
+        hasDestroy: hasDestroy,
+        destroyFn: destroyFn,
+    })
+    if hasDestroy && targetDecl != noHirDecl && targetDecl < state.hir.decls.len() {
+        var decl = state.hir.decls.atMut(targetDecl)
+        decl.hasDestroyFn = true
+        decl.destroyFnId = destroyFn
+    }
+}
+pub fun registerConstantDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    constant: ConstantDecl,
+    annotationsAst: Vec<Annotation>,
+    isStatic: Bool,
+) {
+    let symbolKind = if isStatic { ResolvedSymbolKind.Static } else { ResolvedSymbolKind.Constant }
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, symbolKind)
+    if symbolId == noSymbol {
+        return
+    }
+    let symbol = package.symbols.at(symbolId)
+    var declaredType = noHirType
+    if isStatic {
+        declaredType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            constant.typeId,
+            Vec::<TypeSubst>.withCapacity(0),
+            noHirType,
+        )
+    } else if constant.hasType && constant.typeId != noType {
+        declaredType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            constant.typeId,
+            Vec::<TypeSubst>.withCapacity(0),
+            noHirType,
+        )
+    } else {
+        declaredType = freshInferredType(mut state, constant.span)
+    }
+    let annotations = lowerAnnotationList(package, moduleId, annotationsAst, arena)
+    validateAnnotationsList(mut state, annotations, 5, constant.span)
+    var declKind = HirDeclKind.Const
+    if isStatic {
+        declKind = .Static
+    }
+    var decl = newDeclForSymbol(symbol, constant.span, declKind)
+    decl.targetType = declaredType
+    decl.annotations = move annotations
+    let declId = pushDecl(mut state, moduleId, itemIndex, move decl)
+    state.symbolDecls.atMut(symbolId) = declId
+    state.pendingConsts.push(PendingConst {
+        declId: declId,
+        moduleId: moduleId,
+        exprNode: constant.value,
+        declaredType: declaredType,
+        isStatic: isStatic,
+    })
+}
+pub fun registerExampleDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    arena: AstArena,
+    exampleDecl: ExampleDecl,
+) {
+    var signature = FunctionSignature {
+        name: Identifier {
+            name: String.from(exampleDecl.name.name.view()),
+            span: exampleDecl.name.span,
+        },
+        generics: Vec::<GenericParameter>.withCapacity(0),
+        parameters: Vec::<Parameter>.withCapacity(0),
+        hasReturnType: false,
+        returnType: emptyReturnType(exampleDecl.span),
+        span: exampleDecl.span,
+    }
+    let fnId = createFunctionShell(
+        mut state,
+        package,
+        moduleId,
+        arena,
+        signature,
+        exampleDecl.span,
+        false,
+        false,
+        true,
+        exampleDecl.body,
+        noSymbol,
+        noHirDecl,
+        noHirDecl,
+        false,
+        false,
+        false,
+        true,
+        noHirType,
+        .Read,
+        .Safe,
+        Vec::<TypeSubst>.withCapacity(0),
+        Vec::<HirAnnotation>.withCapacity(0),
+        .Zeno,
+        false,
+        "",
+        exampleDecl.name.name.view(),
+        .Private,
+        0,
+        0,
+    )
+    if state.buildTestHarness {
+        let fn = state.hir.functions.at(fnId)
+        state.examples.push(HirExampleEntry {
+            name: String.from(exampleDecl.name.name.view()),
+            modulePath: String.from(state.currentModulePath.view()),
+            llvmSymbol: String.from(fn.llvmSymbol.view()),
+            fnId: fnId,
+            span: exampleDecl.span,
+        })
+    }
+}
+pub fun createSyntheticPrimitiveDecls(mut state: SemaState, package: ResolvedPackage) {
+    for i in 0..package.symbols.len() {
+        let symbol = package.symbols.at(i)
+        if symbol.qualifiedName.view().startsWith("builtin.") &&
+            (symbol.kind == ResolvedSymbolKind.Record || symbol.kind == ResolvedSymbolKind.Interface) &&
+            state.symbolDecls.at(symbol.id) == noHirDecl {
+            var declKind = HirDeclKind.Struct
+            if symbol.kind == ResolvedSymbolKind.Interface {
+                declKind = .Interface
+            }
+            var decl = newDeclForSymbol(symbol, zeroSpan(0), declKind)
+            decl.moduleId = symbol.moduleId
+            if declKind == HirDeclKind.Struct {
+                decl.isCopy = true
+            }
+            let declId = pushDecl(mut state, symbol.moduleId, 0, move decl)
+            state.symbolDecls.atMut(symbol.id) = declId
+        }
+    }
+}

@@ -15,11 +15,17 @@ ctest --test-dir build --output-on-failure
 | 目标 | 可运行范围 |
 | --- | --- |
 | `zeno-stage0-core` | `.zn` 源码词法/语法前端、`Zeno.toml`/`Zeno.lock`/`Zeno.api`、模块加载与名称解析、源码到 HIR/MIR 降低、类型/借用/效果/差分约束事实检查、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、Runtime ABI v2 符号注册与 LLVM 降低 |
-| `zeno` | 命令行驱动：已全线接通 `check`/`build`/`test`/`api`/`manifest-check`/`package-check`/`layout-check`/`incremental-check` 与增量缓存，全量 `tests/spec` 与 `examples` 82/82（100%）通过 |
+| `zeno` | 命令行驱动：已全线接通 `check`/`build`/`test`/`api`/`manifest-check`/`package-check`/`layout-check`/`incremental-check` 与增量缓存，全量 `tests/spec` 与 `examples` 83/83（100%）通过 |
 | `zeno-stage0-runtime-hosted` | 原生分配、集合存储、终止、线程、同步、任务原语与宿主 OS ABI v2（POSIX `io`/`fs`/`env`/`process`/`time`） |
 | `zeno-stage0-runtime-freestanding` | 独立 trap 入口 |
 
-`zeno-stage0-core` 与 `zeno` CLI 已全线通过 27 项单元/运行时测试与 82/82 全量规格和示例测试（0 Fail、0 Skip）；`compiler/stage1/` 纯 Zeno 自举编译器全部 14 个模块（`diag`/`ast`/`lex`/`parse`/`toml`/`manifest`/`package`/`hir`/`mir`/`resolve`/`sema`/`lower_mir`/`emit_llvm`/`main`，共 37,514 行）已完整落盘，通过 `zeno check compiler/stage1`（0 错误）与全模块 LLVM IR 发射（14/14 模块通过 Clang 22 编译为目标文件）。下一阶段（第四波）将补齐多模块目标文件链接、跨模块函数符号限定与剩余 13 个标准库运行时桥接，产出首个原生可执行 `zeno1` 并启动 `zeno2 == zeno3` 三代不动点验收。
+`zeno-stage0-core` 与 `zeno` CLI 已通过全部单元/运行时测试与 83/83（100%）规格与示例测试（0 Fail、0 Skip）；`compiler/stage1/` 纯 Zeno 自举编译器已按分层无环子模块完成重构（14 个顶层模块 + `parse/`、`resolve/`、`sema/`、`lower_mir/`、`llvm/`、`cli/` 6 个子模块目录，共 55 个 `.zn` 文件、45,433 行），并已完整达成**三代自举不动点验收**：
+
+- `zeno0`（C++20）→ `zeno1`：`zeno1 check compiler/stage1` 0 错误，`tests/spec` + `examples` **83/83（100%）** 通过；
+- `zeno1` → `stage2.ll` + `zeno2`：`stage2.ll`（553,184 行）通过 LLVM 22 `llvm-as` 校验，`zeno2 check compiler/stage1` 0 错误，`tests/spec` + `examples` **83/83（100%）** 通过；
+- `zeno2` → `stage3.ll` + `zeno3`：**`stage2.ll` 与 `stage3.ll` 字节级完全一致**（SHA-256 相同），`zeno3` 可独立编译并运行 `examples/hello.zn`。
+
+下一阶段（M5）将用纯 Zeno 重写宿主运行时（`std.sys` 经 `trust extern "C"` 直调目标 OS 系统库），退役 `runtime/stage0/*.cpp` 并复验三代不动点。
 
 ## 自举范围与延后边界
 

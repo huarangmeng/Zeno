@@ -1,0 +1,1280 @@
+// ============================================================================
+// Stage 1 Resolve - Name & Visibility Verification (E0201 / E0202)
+// ============================================================================
+
+use zenoStage1.ast.{
+    AssociatedType, AstArena, BlockId, ClosureExpr, EnumDecl, FieldExpr, FunctionDecl,
+    GenericArgument, GenericArgumentKind, GenericParameter, Identifier, ImplDecl, InterfaceDecl,
+    Item, NamedType, NodeId, PathPattern, PatternId, RecordDecl, SourceFile, StmtId,
+    StructLiteralExpr, TypeAliasDecl, TypeId, Visibility, noBlock, noNode, noPattern, noStmt,
+    noType,
+}
+use zenoStage1.diag.{Diagnostic, Span, makeError}
+use zenoStage1.hir.{ResolvedSymbolKind, noModule, noSymbol}
+use zenoStage1.resolve.imports.containsStringValue
+use zenoStage1.resolve.loader.pushDiagnostic
+use zenoStage1.resolve.symbols.{
+    findEnumVariantSymbol, findLocalBinding, findScopeBindingIn, visibilityRank,
+}
+use zenoStage1.resolve.types.{
+    ExprRef, ExprRefKind, ModuleEntry, NameState, ResolveTables, unknownExprRef,
+}
+
+pub struct NamedSpan {
+    pub name: String
+    pub span: Span
+}
+pub fun ncIsPrimitiveName(name: Text) -> Bool {
+    return name == "Bool" || name == "Char" || name == "I8" || name == "I16" ||
+        name == "I32" || name == "I64" || name == "ISize" || name == "U8" ||
+        name == "U16" || name == "U32" || name == "U64" || name == "USize" ||
+        name == "F32" || name == "F64" || name == "Unit" || name == "Never"
+}
+pub fun ncIsEffectConstraintName(name: Text) -> Bool {
+    return name == "NoAlloc" || name == "NoPanic" || name == "NoBlock" || name == "Pure"
+}
+pub fun ncIsTypeSymbolKind(kind: ResolvedSymbolKind) -> Bool {
+    return kind == ResolvedSymbolKind.Record || kind == ResolvedSymbolKind.Enum ||
+        kind == ResolvedSymbolKind.TypeAlias || kind == ResolvedSymbolKind.Interface
+}
+pub fun ncHasLocalName(state: NameState, name: Text) -> Bool {
+    var i = state.scopes.len()
+    while i > 0 {
+        i -= 1
+        if containsStringValue(state.scopes.at(i), name) {
+            return true
+        }
+    }
+    return false
+}
+pub fun ncPushScope(mut state: NameState) {
+    state.scopes.push(Vec::<String>.withCapacity(4))
+}
+pub fun ncPopScope(mut state: NameState) {
+    if state.scopes.len() > 0 {
+        let removed = state.scopes.pop()
+    }
+}
+pub fun ncAddLocalName(mut state: NameState, name: Text) {
+    if name.len() == 0 {
+        return
+    }
+    if state.scopes.len() == 0 {
+        ncPushScope(mut state)
+    }
+    var scope = state.scopes.atMut(state.scopes.len() - 1)
+    scope.push(String.from(name))
+}
+pub fun ncHasGenericParam(state: NameState, name: Text) -> Bool {
+    return containsStringValue(state.genericParams, name)
+}
+pub fun ncReportUndefined(
+    mut diagnostics: Vec<Diagnostic>,
+    state: NameState,
+    message: Text,
+    span: Span,
+) {
+    pushDiagnostic(
+        mut diagnostics,
+        .UndefinedName,
+        message,
+        "frontend",
+        "name",
+        span,
+        state.packageName.view(),
+    )
+}
+pub fun ncReportInaccessible(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    state: NameState,
+    symbolId: USize,
+    span: Span,
+) {
+    if symbolId >= tables.symbols.len() {
+        return
+    }
+    let symbol = tables.symbols.at(symbolId)
+    let nameText = String.from(symbol.name.view())
+    var message = String.from("name '")
+    message.push(nameText.view())
+    if symbol.visibility == Visibility.Private {
+        message.push("' is private")
+    } else if symbol.visibility == Visibility.Package {
+        message.push("' has package visibility and is not accessible from package '")
+        message.push(state.packageName.view())
+        message.push("'")
+    } else {
+        message.push("' is not visible")
+    }
+    var diagnostic = makeError(.InvisibleName, message.view(), "frontend", "name", span)
+    diagnostic.setPackageIfEmpty(state.packageName.view())
+    diagnostic.addLabel(symbol.span, "declared here")
+    if symbol.visibility == Visibility.Private {
+        diagnostic.addHelp("declare it 'pkg' for package visibility or 'pub' for external use")
+    }
+    diagnostics.push(move diagnostic)
+}
+pub fun ncSymbolAccessible(
+    tables: ResolveTables,
+    state: NameState,
+    symbolId: USize,
+) -> Bool {
+    if symbolId >= tables.symbols.len() {
+        return false
+    }
+    let symbol = tables.symbols.at(symbolId)
+    if symbol.kind == ResolvedSymbolKind.Module {
+        return true
+    }
+    if symbol.moduleId == state.moduleId {
+        return true
+    }
+    if symbol.packageName.view() == state.packageName.view() {
+        return symbol.visibility != Visibility.Private
+    }
+    return symbol.visibility == Visibility.Public
+}
+pub fun ncEnumShortSymbol(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    state: NameState,
+    name: Identifier,
+) -> Option<USize> {
+    var inaccessible = noSymbol
+    for i in 0..tables.variants.len() {
+        let entry = tables.variants.at(i)
+        if entry.name.view() == name.name.view() {
+            if ncSymbolAccessible(tables, state, entry.symbolId) {
+                return Some(entry.symbolId)
+            }
+            if inaccessible == noSymbol {
+                inaccessible = entry.symbolId
+            }
+        }
+    }
+    if inaccessible != noSymbol {
+        ncReportInaccessible(tables, mut diagnostics, state, inaccessible, name.span)
+        return None
+    }
+    var message = String.from("unknown enum variant '.")
+    message.push(name.name.view())
+    message.push("'")
+    ncReportUndefined(mut diagnostics, state, message.view(), name.span)
+    return None
+}
+pub fun ncNameRef(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    identifier: Identifier,
+) -> ExprRef {
+    let nameText = identifier.name.view()
+    if ncHasLocalName(state, nameText) {
+        return ExprRef { kind: .Local, symbolId: noSymbol, moduleId: noModule }
+    }
+    if nameText == "Self" {
+        return ExprRef { kind: .SelfType, symbolId: noSymbol, moduleId: noModule }
+    }
+    if ncHasGenericParam(state, nameText) {
+        return ExprRef { kind: .GenericParam, symbolId: noSymbol, moduleId: noModule }
+    }
+    if ncIsPrimitiveName(nameText) {
+        return ExprRef { kind: .PrimitiveType, symbolId: noSymbol, moduleId: noModule }
+    }
+    match findScopeBindingIn(tables, state.moduleId, nameText) {
+        Some(symbolId) => {
+            let symbol = tables.symbols.at(symbolId)
+            if symbol.kind == ResolvedSymbolKind.Module {
+                return ExprRef {
+                    kind: .ModuleRef,
+                    symbolId: symbolId,
+                    moduleId: symbol.moduleId,
+                }
+            }
+            return ExprRef {
+                kind: .SymbolRef,
+                symbolId: symbolId,
+                moduleId: symbol.moduleId,
+            }
+        }
+        None => {
+            var message = String.from("unresolved name '")
+            message.push(nameText)
+            message.push("'")
+            ncReportUndefined(mut diagnostics, state, message.view(), identifier.span)
+            return unknownExprRef()
+        }
+    }
+    return unknownExprRef()
+}
+pub fun ncFindMemberSymbol(tables: ResolveTables, ownerSymbol: USize, name: Text) -> Option<USize> {
+    for i in 0..tables.members.len() {
+        let entry = tables.members.at(i)
+        if entry.owner == ownerSymbol && entry.name.view() == name {
+            return Some(entry.symbolId)
+        }
+    }
+    return None
+}
+pub fun ncFieldExpr(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    field: FieldExpr,
+    objectId: NodeId,
+) -> ExprRef {
+    let objectRef = ncExpr(tables, mut diagnostics, mut state, arena, objectId)
+    if field.tupleIndex {
+        return unknownExprRef()
+    }
+    let fieldName = field.name.name.view()
+    if objectRef.kind == ExprRefKind.ModuleRef {
+        let moduleSymbol = tables.symbols.at(objectRef.symbolId)
+        let targetModule = moduleSymbol.moduleId
+        let modulePath = String.from(moduleSymbol.qualifiedName.view())
+        match findLocalBinding(tables.localBindings.at(targetModule), fieldName) {
+            Some(symbolId) => {
+                if !isSymbolAccessibleForState(tables, state, symbolId) {
+                    ncReportInaccessible(tables, mut diagnostics, state, symbolId, field.name.span)
+                    return unknownExprRef()
+                }
+                return ExprRef {
+                    kind: .SymbolRef,
+                    symbolId: symbolId,
+                    moduleId: tables.symbols.at(symbolId).moduleId,
+                }
+            }
+            None => {
+                var message = String.from("module '")
+                message.push(modulePath.view())
+                message.push("' has no member '")
+                message.push(fieldName)
+                message.push("'")
+                ncReportUndefined(mut diagnostics, state, message.view(), field.name.span)
+                return unknownExprRef()
+            }
+        }
+    }
+    if objectRef.kind != ExprRefKind.SymbolRef {
+        return unknownExprRef()
+    }
+    let symbol = tables.symbols.at(objectRef.symbolId)
+    let kind = symbol.kind
+    let symbolName = String.from(symbol.name.view())
+    if kind == ResolvedSymbolKind.Enum {
+        match findEnumVariantSymbol(tables, symbol.id, fieldName) {
+            Some(variantSymbol) => {
+                return ExprRef {
+                    kind: .SymbolRef,
+                    symbolId: variantSymbol,
+                    moduleId: tables.symbols.at(variantSymbol).moduleId,
+                }
+            }
+            None => {}
+        }
+        match ncFindMemberSymbol(tables, symbol.id, fieldName) {
+            Some(memberSymbol) => {
+                return ExprRef {
+                    kind: .SymbolRef,
+                    symbolId: memberSymbol,
+                    moduleId: tables.symbols.at(memberSymbol).moduleId,
+                }
+            }
+            None => {}
+        }
+        var message = String.from("enum '")
+        message.push(symbolName.view())
+        message.push("' has no member '")
+        message.push(fieldName)
+        message.push("'")
+        ncReportUndefined(mut diagnostics, state, message.view(), field.name.span)
+        return unknownExprRef()
+    }
+    if kind == ResolvedSymbolKind.Record || kind == ResolvedSymbolKind.Interface {
+        match ncFindMemberSymbol(tables, symbol.id, fieldName) {
+            Some(memberSymbol) => {
+                return ExprRef {
+                    kind: .SymbolRef,
+                    symbolId: memberSymbol,
+                    moduleId: tables.symbols.at(memberSymbol).moduleId,
+                }
+            }
+            None => {}
+        }
+        var message = String.from("type '")
+        if kind == ResolvedSymbolKind.Interface {
+            message = String.from("interface '")
+        }
+        message.push(symbolName.view())
+        message.push("' has no associated member '")
+        message.push(fieldName)
+        message.push("'")
+        ncReportUndefined(mut diagnostics, state, message.view(), field.name.span)
+        return unknownExprRef()
+    }
+    return unknownExprRef()
+}
+pub fun isSymbolAccessibleForState(
+    tables: ResolveTables,
+    state: NameState,
+    symbolId: USize,
+) -> Bool {
+    return ncSymbolAccessible(tables, state, symbolId)
+}
+pub fun ncExpr(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    exprId: NodeId,
+) -> ExprRef {
+    if exprId == noNode {
+        return unknownExprRef()
+    }
+    let expression = arena.exprs.at(exprId)
+    match expression.kind {
+        .Invalid => return unknownExprRef()
+        .Literal(_) => return unknownExprRef()
+        .StringLiteral(literal) => {
+            for i in 0..literal.parts.len() {
+                let part = literal.parts.at(i)
+                if part.interpolation && part.expression != noNode {
+                    ncExpr(tables, mut diagnostics, mut state, arena, part.expression)
+                }
+            }
+            return unknownExprRef()
+        }
+        .Name(name) => {
+            return ncNameRef(tables, mut diagnostics, mut state, arena, name)
+        }
+        .EnumShort(name) => {
+            match ncEnumShortSymbol(tables, mut diagnostics, state, name) {
+                Some(symbolId) => {
+                    return ExprRef {
+                        kind: .SymbolRef,
+                        symbolId: symbolId,
+                        moduleId: tables.symbols.at(symbolId).moduleId,
+                    }
+                }
+                None => return unknownExprRef()
+            }
+        }
+        .Hole(_) => return unknownExprRef()
+        .Tuple(list) => {
+            for i in 0..list.items.len() {
+                ncExpr(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+            return unknownExprRef()
+        }
+        .Paren(operand) => {
+            return ncExpr(tables, mut diagnostics, mut state, arena, operand.operand)
+        }
+        .Array(list) => {
+            for i in 0..list.items.len() {
+                ncExpr(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+            return unknownExprRef()
+        }
+        .Call(call) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, call.callee)
+            for i in 0..call.arguments.len() {
+                ncExpr(tables, mut diagnostics, mut state, arena, call.arguments.at(i))
+            }
+            return unknownExprRef()
+        }
+        .Field(field) => {
+            return ncFieldExpr(
+                tables,
+                mut diagnostics,
+                mut state,
+                arena,
+                field,
+                field.object,
+            )
+        }
+        .Index(index) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, index.object)
+            ncExpr(tables, mut diagnostics, mut state, arena, index.index)
+            return unknownExprRef()
+        }
+        .Try(operand) => {
+            return ncExpr(tables, mut diagnostics, mut state, arena, operand.operand)
+        }
+        .Cast(cast) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, cast.operand)
+            ncTypeNode(tables, mut diagnostics, mut state, arena, cast.typeId)
+            return unknownExprRef()
+        }
+        .Unary(unary) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, unary.operand)
+            return unknownExprRef()
+        }
+        .Binary(binary) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, binary.left)
+            ncExpr(tables, mut diagnostics, mut state, arena, binary.right)
+            return unknownExprRef()
+        }
+        .Is(isExpr) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, isExpr.expression)
+            ncPattern(tables, mut diagnostics, mut state, arena, isExpr.pattern)
+            return unknownExprRef()
+        }
+        .Await(operand) => {
+            return ncExpr(tables, mut diagnostics, mut state, arena, operand.operand)
+        }
+        .Access(access) => {
+            return ncExpr(tables, mut diagnostics, mut state, arena, access.place)
+        }
+        .GenericArgs(generic) => {
+            let baseRef = ncExpr(tables, mut diagnostics, mut state, arena, generic.base)
+            ncGenericArguments(tables, mut diagnostics, mut state, arena, generic.arguments)
+            return move baseRef
+        }
+        .Closure(closure) => {
+            ncClosure(tables, mut diagnostics, mut state, arena, closure)
+            return unknownExprRef()
+        }
+        .StructLiteral(literal) => {
+            ncStructLiteral(tables, mut diagnostics, mut state, arena, literal)
+            return unknownExprRef()
+        }
+        .If(ifExpr) => {
+            ncPushScope(mut state)
+            ncExpr(tables, mut diagnostics, mut state, arena, ifExpr.condition)
+            if ifExpr.thenBlock != noBlock {
+                ncBlock(tables, mut diagnostics, mut state, arena, ifExpr.thenBlock)
+            }
+            if ifExpr.hasElseIf && ifExpr.elseIf != noNode {
+                ncExpr(tables, mut diagnostics, mut state, arena, ifExpr.elseIf)
+            }
+            if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
+                ncBlock(tables, mut diagnostics, mut state, arena, ifExpr.elseBlock)
+            }
+            ncPopScope(mut state)
+            return unknownExprRef()
+        }
+        .Match(matchExpr) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, matchExpr.scrutinee)
+            for i in 0..matchExpr.arms.len() {
+                let arm = matchExpr.arms.at(i)
+                ncPushScope(mut state)
+                ncPattern(tables, mut diagnostics, mut state, arena, arm.pattern)
+                if arm.hasGuard && arm.guard != noNode {
+                    ncExpr(tables, mut diagnostics, mut state, arena, arm.guard)
+                }
+                if arm.hasStatementBody && arm.statementBody != noStmt {
+                    ncStatement(tables, mut diagnostics, mut state, arena, arm.statementBody)
+                } else if arm.body != noNode {
+                    ncExpr(tables, mut diagnostics, mut state, arena, arm.body)
+                }
+                ncPopScope(mut state)
+            }
+            return unknownExprRef()
+        }
+        .Loop(loopExpr) => {
+            ncBlock(tables, mut diagnostics, mut state, arena, loopExpr.body)
+            return unknownExprRef()
+        }
+        .TrustBlock(blockRef) => {
+            ncBlock(tables, mut diagnostics, mut state, arena, blockRef.block)
+            return unknownExprRef()
+        }
+        .Block(blockRef) => {
+            ncBlock(tables, mut diagnostics, mut state, arena, blockRef.block)
+            return unknownExprRef()
+        }
+    }
+    return unknownExprRef()
+}
+pub fun ncGenericArguments(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    arguments: Vec<GenericArgument>,
+) {
+    for i in 0..arguments.len() {
+        let argument = arguments.at(i)
+        if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, argument.typeId)
+        } else if argument.kind == GenericArgumentKind.ConstExpression && argument.expression != noNode {
+            ncExpr(tables, mut diagnostics, mut state, arena, argument.expression)
+        }
+    }
+}
+pub fun ncClosure(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    closure: ClosureExpr,
+) {
+    for i in 0..closure.captures.len() {
+        let capture = closure.captures.at(i)
+        let captureName = capture.name.name.view()
+        if !ncHasLocalName(state, captureName) &&
+            findScopeBindingIn(tables, state.moduleId, captureName).isNone() &&
+            !ncHasGenericParam(state, captureName) {
+            var message = String.from("unresolved closure capture '")
+            message.push(captureName)
+            message.push("'")
+            ncReportUndefined(mut diagnostics, state, message.view(), capture.name.span)
+        }
+    }
+    ncPushScope(mut state)
+    for i in 0..closure.parameters.len() {
+        let parameter = closure.parameters.at(i)
+        if parameter.hasType && parameter.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.typeId)
+        }
+        ncAddLocalName(mut state, parameter.name.name.view())
+    }
+    ncExpr(tables, mut diagnostics, mut state, arena, closure.body)
+    ncPopScope(mut state)
+}
+pub fun ncStructLiteral(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    literal: StructLiteralExpr,
+) {
+    ncTypeNode(tables, mut diagnostics, mut state, arena, literal.typeId)
+    if literal.hasBase && literal.base.expression != noNode {
+        ncExpr(tables, mut diagnostics, mut state, arena, literal.base.expression)
+    }
+    for i in 0..literal.entries.len() {
+        let entry = literal.entries.at(i)
+        if entry.key.relative {
+            let ignored = ncEnumShortSymbol(tables, mut diagnostics, state, entry.key.name)
+        } else if entry.shorthand {
+            let ignored = ncNameRef(tables, mut diagnostics, mut state, arena, entry.key.name)
+        }
+        if entry.hasValue && entry.value != noNode {
+            ncExpr(tables, mut diagnostics, mut state, arena, entry.value)
+        }
+    }
+}
+pub fun ncPattern(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    patternId: PatternId,
+) {
+    if patternId == noPattern {
+        return
+    }
+    let pattern = arena.pattern(patternId)
+    match pattern.kind {
+        .Invalid => {}
+        .Wildcard => {}
+        .Binding(name) => {
+            ncAddLocalName(mut state, name.name.view())
+        }
+        .Literal(_) => {}
+        .Range(_) => {}
+        .Tuple(list) => {
+            for i in 0..list.items.len() {
+                ncPattern(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+        }
+        .Or(list) => {
+            for i in 0..list.items.len() {
+                ncPattern(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+        }
+        .Path(pathPattern) => {
+            ncPathPattern(tables, mut diagnostics, mut state, arena, pathPattern)
+        }
+    }
+}
+pub fun ncPathPattern(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    pathPattern: PathPattern,
+) {
+    if pathPattern.path.len() > 0 {
+        let first = pathPattern.path.at(0)
+        if pathPattern.relative {
+            let ignored = ncEnumShortSymbol(tables, mut diagnostics, state, first)
+        } else if first.name.view() == "Self" {
+            // `Self.Variant` pattern is accepted without qualification checks.
+        } else if pathPattern.path.len() == 1 {
+            if !ncHasLocalName(state, first.name.view()) &&
+                findScopeBindingIn(tables, state.moduleId, first.name.view()).isNone() &&
+                !ncHasGenericParam(state, first.name.view()) {
+                var message = String.from("unresolved pattern name '")
+                message.push(first.name.view())
+                message.push("'")
+                ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+            }
+        } else {
+            match findScopeBindingIn(tables, state.moduleId, first.name.view()) {
+                Some(symbolId) => {
+                    let symbol = tables.symbols.at(symbolId)
+                    let second = pathPattern.path.at(1)
+                    if symbol.kind == ResolvedSymbolKind.Module {
+                        match findLocalBinding(tables.localBindings.at(symbol.moduleId), second.name.view()) {
+                            Some(targetSymbol) => {
+                                if !ncSymbolAccessible(tables, state, targetSymbol) {
+                                    ncReportInaccessible(
+                                        tables,
+                                        mut diagnostics,
+                                        state,
+                                        targetSymbol,
+                                        second.span,
+                                    )
+                                }
+                            }
+                            None => {
+                                var message = String.from("module '")
+                                message.push(symbol.qualifiedName.view())
+                                message.push("' has no name '")
+                                message.push(second.name.view())
+                                message.push("'")
+                                ncReportUndefined(mut diagnostics, state, message.view(), second.span)
+                            }
+                        }
+                    } else if symbol.kind == ResolvedSymbolKind.Enum {
+                        if findEnumVariantSymbol(tables, symbol.id, second.name.view()).isNone() {
+                            var message = String.from("enum '")
+                            message.push(symbol.name.view())
+                            message.push("' has no variant '")
+                            message.push(second.name.view())
+                            message.push("'")
+                            ncReportUndefined(mut diagnostics, state, message.view(), second.span)
+                        }
+                    }
+                }
+                None => {
+                    if !ncHasGenericParam(state, first.name.view()) {
+                        var message = String.from("unresolved pattern name '")
+                        message.push(first.name.view())
+                        message.push("'")
+                        ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..pathPattern.positional.len() {
+        ncPattern(tables, mut diagnostics, mut state, arena, pathPattern.positional.at(i))
+    }
+    for i in 0..pathPattern.fields.len() {
+        let field = pathPattern.fields.at(i)
+        if field.hasPattern && field.pattern != noPattern {
+            ncPattern(tables, mut diagnostics, mut state, arena, field.pattern)
+        } else {
+            ncAddLocalName(mut state, field.name.name.view())
+        }
+    }
+}
+pub fun ncStatement(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    statementId: StmtId,
+) {
+    if statementId == noStmt {
+        return
+    }
+    let statement = arena.statement(statementId)
+    match statement.kind {
+        .Invalid => {}
+        .Expression(operand) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, operand.operand)
+        }
+        .Assignment(assignment) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, assignment.target)
+            ncExpr(tables, mut diagnostics, mut state, arena, assignment.value)
+        }
+        .Binding(binding) => {
+            if binding.hasType && binding.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, binding.typeId)
+            }
+            if binding.hasInitializer && binding.initializer != noNode {
+                ncExpr(tables, mut diagnostics, mut state, arena, binding.initializer)
+            }
+            if binding.pattern != noPattern {
+                ncPattern(tables, mut diagnostics, mut state, arena, binding.pattern)
+            }
+        }
+        .Constant(constant) => {
+            if constant.hasType && constant.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, constant.typeId)
+            }
+            ncExpr(tables, mut diagnostics, mut state, arena, constant.value)
+            ncAddLocalName(mut state, constant.name.name.view())
+        }
+        .Return(returnStatement) => {
+            if returnStatement.hasValue && returnStatement.value != noNode {
+                ncExpr(tables, mut diagnostics, mut state, arena, returnStatement.value)
+            }
+        }
+        .Break(breakStatement) => {
+            if breakStatement.hasValue && breakStatement.value != noNode {
+                ncExpr(tables, mut diagnostics, mut state, arena, breakStatement.value)
+            }
+        }
+        .Continue(_) => {}
+        .Expect(expectStatement) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, expectStatement.expression)
+        }
+        .While(whileStatement) => {
+            ncPushScope(mut state)
+            ncExpr(tables, mut diagnostics, mut state, arena, whileStatement.condition)
+            ncBlock(tables, mut diagnostics, mut state, arena, whileStatement.body)
+            ncPopScope(mut state)
+        }
+        .For(forStatement) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, forStatement.iterable)
+            ncPushScope(mut state)
+            ncPattern(tables, mut diagnostics, mut state, arena, forStatement.pattern)
+            ncBlock(tables, mut diagnostics, mut state, arena, forStatement.body)
+            ncPopScope(mut state)
+        }
+    }
+}
+pub fun ncBlock(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    blockId: BlockId,
+) {
+    if blockId == noBlock {
+        return
+    }
+    ncPushScope(mut state)
+    let block = arena.block(blockId)
+    for i in 0..block.statements.len() {
+        ncStatement(tables, mut diagnostics, mut state, arena, block.statements.at(i))
+    }
+    ncPopScope(mut state)
+}
+pub fun ncTypeNode(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    typeId: TypeId,
+) {
+    if typeId == noType {
+        return
+    }
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Invalid => {}
+        .Named(named) => {
+            ncNamedType(tables, mut diagnostics, mut state, arena, named)
+        }
+        .Dyn(named) => {
+            ncNamedType(tables, mut diagnostics, mut state, arena, named)
+        }
+        .Tuple(list) => {
+            for i in 0..list.items.len() {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+        }
+        .Function(functionType) => {
+            for i in 0..functionType.parameters.len() {
+                let parameter = functionType.parameters.at(i)
+                if parameter.typeId != noType {
+                    ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.typeId)
+                }
+            }
+            if functionType.hasReturnType && functionType.returnType.hasType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, functionType.returnType.typeId)
+            }
+        }
+    }
+}
+pub fun ncNamedType(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    named: NamedType,
+) {
+    if named.path.len() > 0 {
+        let first = named.path.at(0)
+        let firstName = first.name.view()
+        let acceptedSpecial = firstName == "Self" || firstName == "self" ||
+            ncIsGenericParamName(state, firstName) || ncIsEffectConstraintName(firstName) ||
+            ncIsPrimitiveName(firstName)
+        if !acceptedSpecial {
+            match findScopeBindingIn(tables, state.moduleId, firstName) {
+                Some(symbolId) => {
+                    let symbol = tables.symbols.at(symbolId)
+                    if symbol.kind == ResolvedSymbolKind.Module {
+                        if named.path.len() < 2 {
+                            var message = String.from("module '")
+                            message.push(firstName)
+                            message.push("' cannot be used as a type")
+                            ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+                        } else {
+                            let second = named.path.at(1)
+                            match findLocalBinding(tables.localBindings.at(symbol.moduleId), second.name.view()) {
+                                Some(targetSymbol) => {
+                                    if !ncSymbolAccessible(tables, state, targetSymbol) {
+                                        ncReportInaccessible(
+                                            tables,
+                                            mut diagnostics,
+                                            state,
+                                            targetSymbol,
+                                            second.span,
+                                        )
+                                    } else if !ncIsTypeSymbolKind(tables.symbols.at(targetSymbol).kind) {
+                                        var message = String.from("'")
+                                        message.push(second.name.view())
+                                        message.push("' is not a type")
+                                        ncReportUndefined(mut diagnostics, state, message.view(), second.span)
+                                    }
+                                }
+                                None => {
+                                    var message = String.from("module '")
+                                    message.push(symbol.qualifiedName.view())
+                                    message.push("' has no name '")
+                                    message.push(second.name.view())
+                                    message.push("'")
+                                    ncReportUndefined(mut diagnostics, state, message.view(), second.span)
+                                }
+                            }
+                        }
+                    } else {
+                        let typeProjection = named.path.len() > 1 &&
+                            symbol.kind == ResolvedSymbolKind.Interface
+                        if !ncIsTypeSymbolKind(symbol.kind) && !typeProjection {
+                            var message = String.from("'")
+                            message.push(firstName)
+                            message.push("' is not a type")
+                            ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+                        }
+                    }
+                }
+                None => {
+                    var message = String.from("unresolved type or name '")
+                    message.push(firstName)
+                    message.push("'")
+                    ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+                }
+            }
+        }
+    }
+    for i in 0..named.arguments.len() {
+        let argument = named.arguments.at(i)
+        if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, argument.typeId)
+        } else if argument.kind == GenericArgumentKind.ConstExpression && argument.expression != noNode {
+            ncExpr(tables, mut diagnostics, mut state, arena, argument.expression)
+        }
+    }
+}
+pub fun ncIsGenericParamName(state: NameState, name: Text) -> Bool {
+    return ncHasGenericParam(state, name)
+}
+pub fun ncAppendGenericParams(
+    mut state: NameState,
+    generics: Vec<GenericParameter>,
+) {
+    for i in 0..generics.len() {
+        let parameter = generics.at(i)
+        state.genericParams.push(String.from(parameter.name.name.view()))
+    }
+}
+pub fun ncGenericParameterHeader(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    generics: Vec<GenericParameter>,
+) {
+    for i in 0..generics.len() {
+        let parameter = generics.at(i)
+        for b in 0..parameter.bounds.len() {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.bounds.at(b))
+        }
+        if parameter.hasDefaultType && parameter.defaultType != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.defaultType)
+        }
+        if parameter.hasConstType && parameter.constType != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.constType)
+        }
+    }
+}
+pub fun ncFunctionDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    function: FunctionDecl,
+    exposure: Visibility,
+    checkLeak: Bool,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, function.signature.generics)
+    ncGenericParameterHeader(
+        tables,
+        mut diagnostics,
+        mut state,
+        arena,
+        function.signature.generics,
+    )
+    for i in 0..function.signature.parameters.len() {
+        let parameter = function.signature.parameters.at(i)
+        if parameter.hasType && parameter.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.typeId)
+        }
+    }
+    if function.signature.hasReturnType && function.signature.returnType.hasType {
+        ncTypeNode(
+            tables,
+            mut diagnostics,
+            mut state,
+            arena,
+            function.signature.returnType.typeId,
+        )
+    }
+    if function.hasBody && function.body != noBlock {
+        ncPushScope(mut state)
+        for i in 0..function.signature.parameters.len() {
+            let parameter = function.signature.parameters.at(i)
+            if parameter.isSelf {
+                ncAddLocalName(mut state, "self")
+            }
+            if parameter.name.name.len() > 0 {
+                ncAddLocalName(mut state, parameter.name.name.view())
+            }
+        }
+        ncBlock(tables, mut diagnostics, mut state, arena, function.body)
+        ncPopScope(mut state)
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+pub fun ncRecordDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    record: RecordDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, record.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, record.generics)
+    var seen = Vec::<NamedSpan>.withCapacity(record.fields.len())
+    for i in 0..record.fields.len() {
+        let field = record.fields.at(i)
+        if visibilityRank(field.visibility) > visibilityRank(record.visibility) {
+            var message = String.from("field '")
+            message.push(field.name.name.view())
+            message.push("' visibility exceeds its struct visibility")
+            var diagnostic = makeError(.InvisibleName, message.view(), "frontend", "name", field.name.span)
+            diagnostic.setPackageIfEmpty(state.packageName.view())
+            diagnostic.addLabel(record.name.span, "struct declared here")
+            diagnostics.push(move diagnostic)
+        }
+        var duplicateIndex: USize = noModule
+        for s in 0..seen.len() {
+            if seen.at(s).name.view() == field.name.name.view() {
+                duplicateIndex = s
+                break
+            }
+        }
+        if duplicateIndex != noModule {
+            var message = String.from("duplicate field '")
+            message.push(field.name.name.view())
+            message.push("' in struct '")
+            message.push(record.name.name.view())
+            message.push("'")
+            var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", field.name.span)
+            diagnostic.setPackageIfEmpty(state.packageName.view())
+            diagnostic.addLabel(seen.at(duplicateIndex).span, "previous field here")
+            diagnostics.push(move diagnostic)
+        } else {
+            seen.push(NamedSpan {
+                name: String.from(field.name.name.view()),
+                span: field.name.span,
+            })
+        }
+        if field.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, field.typeId)
+        }
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+pub fun ncEnumDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    enumeration: EnumDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, enumeration.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, enumeration.generics)
+    for v in 0..enumeration.variants.len() {
+        let variant = enumeration.variants.at(v)
+        for p in 0..variant.positional.len() {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, variant.positional.at(p))
+        }
+        var seen = Vec::<NamedSpan>.withCapacity(variant.fields.len())
+        for f in 0..variant.fields.len() {
+            let field = variant.fields.at(f)
+            if visibilityRank(field.visibility) > visibilityRank(enumeration.visibility) {
+                var message = String.from("field '")
+                message.push(field.name.name.view())
+                message.push("' visibility exceeds its enum visibility")
+                var diagnostic = makeError(.InvisibleName, message.view(), "frontend", "name", field.name.span)
+                diagnostic.setPackageIfEmpty(state.packageName.view())
+                diagnostic.addLabel(enumeration.name.span, "enum declared here")
+                diagnostics.push(move diagnostic)
+            }
+            var duplicateIndex: USize = noModule
+            for s in 0..seen.len() {
+                if seen.at(s).name.view() == field.name.name.view() {
+                    duplicateIndex = s
+                    break
+                }
+            }
+            if duplicateIndex != noModule {
+                var message = String.from("duplicate field '")
+                message.push(field.name.name.view())
+                message.push("' in enum variant '")
+                message.push(variant.name.name.view())
+                message.push("'")
+                var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", field.name.span)
+                diagnostic.setPackageIfEmpty(state.packageName.view())
+                diagnostic.addLabel(seen.at(duplicateIndex).span, "previous field here")
+                diagnostics.push(move diagnostic)
+            } else {
+                seen.push(NamedSpan {
+                    name: String.from(field.name.name.view()),
+                    span: field.name.span,
+                })
+            }
+            if field.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, field.typeId)
+            }
+        }
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+pub fun ncInterfaceDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    interfaceDecl: InterfaceDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, interfaceDecl.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, interfaceDecl.generics)
+    for i in 0..interfaceDecl.supertraits.len() {
+        ncTypeNode(tables, mut diagnostics, mut state, arena, interfaceDecl.supertraits.at(i))
+    }
+    for i in 0..interfaceDecl.members.len() {
+        let member = interfaceDecl.members.at(i)
+        match member.kind {
+            .AssociatedType(associated) => {
+                for b in 0..associated.bounds.len() {
+                    ncTypeNode(tables, mut diagnostics, mut state, arena, associated.bounds.at(b))
+                }
+            }
+            .Function(function) => {
+                ncFunctionDecl(
+                    tables,
+                    mut diagnostics,
+                    mut state,
+                    arena,
+                    function,
+                    interfaceDecl.visibility,
+                    true,
+                )
+            }
+        }
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+pub fun ncTypeAliasDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    alias: TypeAliasDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, alias.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, alias.generics)
+    ncTypeNode(tables, mut diagnostics, mut state, arena, alias.typeId)
+    state.genericParams.truncate(savedGenericCount)
+}
+pub fun ncImplDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    implementation: ImplDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, implementation.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, implementation.generics)
+    if implementation.hasTrait && implementation.traitType != noType {
+        ncTypeNode(tables, mut diagnostics, mut state, arena, implementation.traitType)
+    }
+    if implementation.targetType != noType {
+        ncTypeNode(tables, mut diagnostics, mut state, arena, implementation.targetType)
+    }
+    for i in 0..implementation.members.len() {
+        let member = implementation.members.at(i)
+        match member.kind {
+            .Function(function) => {
+                ncFunctionDecl(
+                    tables,
+                    mut diagnostics,
+                    mut state,
+                    arena,
+                    function,
+                    function.visibility,
+                    false,
+                )
+            }
+            .Constant(constant) => {
+                if constant.hasType && constant.typeId != noType {
+                    ncTypeNode(tables, mut diagnostics, mut state, arena, constant.typeId)
+                }
+                ncExpr(tables, mut diagnostics, mut state, arena, constant.value)
+            }
+            .TypeAlias(alias) => {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, alias.typeId)
+            }
+            .Destroy(destroyDecl) => {
+                ncPushScope(mut state)
+                ncAddLocalName(mut state, "self")
+                ncBlock(tables, mut diagnostics, mut state, arena, destroyDecl.body)
+                ncPopScope(mut state)
+            }
+        }
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+pub fun ncItem(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    item: Item,
+) {
+    match item.declaration {
+        .Function(function) => {
+            ncFunctionDecl(
+                tables,
+                mut diagnostics,
+                mut state,
+                arena,
+                function,
+                function.visibility,
+                true,
+            )
+        }
+        .Record(record) => {
+            ncRecordDecl(tables, mut diagnostics, mut state, arena, record)
+        }
+        .Enum(enumeration) => {
+            ncEnumDecl(tables, mut diagnostics, mut state, arena, enumeration)
+        }
+        .Interface(interfaceDecl) => {
+            ncInterfaceDecl(tables, mut diagnostics, mut state, arena, interfaceDecl)
+        }
+        .Impl(implementation) => {
+            ncImplDecl(tables, mut diagnostics, mut state, arena, implementation)
+        }
+        .TypeAlias(alias) => {
+            ncTypeAliasDecl(tables, mut diagnostics, mut state, arena, alias)
+        }
+        .Constant(constant) => {
+            if constant.hasType && constant.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, constant.typeId)
+            }
+            ncExpr(tables, mut diagnostics, mut state, arena, constant.value)
+        }
+        .Static(staticDecl) => {
+            if staticDecl.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, staticDecl.typeId)
+            }
+            ncExpr(tables, mut diagnostics, mut state, arena, staticDecl.value)
+        }
+        .Foreign(foreign) => {
+            let savedGenericCount = state.genericParams.len()
+            ncAppendGenericParams(mut state, foreign.signature.generics)
+            ncGenericParameterHeader(
+                tables,
+                mut diagnostics,
+                mut state,
+                arena,
+                foreign.signature.generics,
+            )
+            for i in 0..foreign.signature.parameters.len() {
+                let parameter = foreign.signature.parameters.at(i)
+                if parameter.hasType && parameter.typeId != noType {
+                    ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.typeId)
+                }
+            }
+            if foreign.signature.hasReturnType && foreign.signature.returnType.hasType {
+                ncTypeNode(
+                    tables,
+                    mut diagnostics,
+                    mut state,
+                    arena,
+                    foreign.signature.returnType.typeId,
+                )
+            }
+            state.genericParams.truncate(savedGenericCount)
+        }
+        .Composition(_) => {}
+        .Example(exampleDecl) => {
+            ncPushScope(mut state)
+            ncBlock(tables, mut diagnostics, mut state, arena, exampleDecl.body)
+            ncPopScope(mut state)
+        }
+    }
+}
+pub fun ncModule(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    source: SourceFile,
+) {
+    for i in 0..source.items.len() {
+        let itemId = source.items.at(i)
+        let item = arena.item(itemId)
+        ncItem(tables, mut diagnostics, mut state, arena, item)
+    }
+}
+pub fun validateAllModules(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    var moduleId: USize = 0
+    while moduleId < modules.len() {
+        var state = NameState {
+            moduleId: moduleId,
+            modulePath: String.from(modules.at(moduleId).module.modulePath.view()),
+            packageName: String.from(modules.at(moduleId).module.packageName.view()),
+            genericParams: Vec::<String>.withCapacity(4),
+            scopes: Vec::<Vec<String>>.withCapacity(4),
+        }
+        let arena = modules.at(moduleId).module.arena
+        let source = modules.at(moduleId).module.ast
+        ncModule(tables, mut diagnostics, mut state, arena, source)
+        moduleId += 1
+    }
+}

@@ -1,0 +1,303 @@
+// ============================================================================
+// Stage 1 LLVM Emitter - Function Emission & Native Main Wrapper
+// ============================================================================
+
+use zenoStage1.hir.{noHirFn, noHirType}
+use zenoStage1.llvm.state.{EmittedFunctionState, LlvmEmitter, llvmGlobalRef, noParamIndex}
+use zenoStage1.mir.{
+    MirBlockId, MirFnId, MirFunction, MirLocalId, MirLocalKind, noMirBlock, noMirFn, noMirLocal,
+}
+
+impl LlvmEmitter {
+    pub fun findReturnLocal(self, mirFn: MirFunction) -> MirLocalId {
+        for i in 0..mirFn.locals.len() {
+            if mirFn.locals.at(i).kind == MirLocalKind.Return {
+                return mirFn.locals.at(i).id
+            }
+        }
+        if mirFn.locals.len() > 0 {
+            return mirFn.locals.at(0).id
+        }
+        return noMirLocal
+    }
+
+    pub fun emitAllFunctions(mut self) {
+        for i in 0..self.mir.functions.len() {
+            let mirFn = self.mir.functions.at(i)
+            if mirFn.isExtern {
+                continue
+            }
+            if mirFn.hirFn != noHirFn && (self.hirFnIsGenericTemplate(mirFn.hirFn) ||
+                self.hir.function(mirFn.hirFn).isInterfaceMethod) {
+                continue
+            }
+            self.emitFunction(i)
+        }
+    }
+
+    pub fun emitFunction(mut self, mirFnId: MirFnId) {
+        let mirFn = self.mir.function(mirFnId)
+        let span = mirFn.span
+        let symbol = self.functionSymbolOfMir(mirFnId)
+        let symbolRef = llvmGlobalRef(symbol.view())
+        let returnLocal = self.findReturnLocal(mirFn)
+        var returnType = noHirType
+        if returnLocal != noMirLocal {
+            returnType = mirFn.local(returnLocal).typeId
+        }
+        var returnsPtr = false
+        if mirFn.hirFn != noHirFn && self.hirReturnsPointer(mirFn.hirFn) {
+            returnsPtr = true
+        }
+        var retText = self.returnTypeString(returnType)
+        if returnsPtr {
+            retText = String.from("ptr")
+        }
+
+        self.state = EmittedFunctionState {
+            mirFnId: mirFnId,
+            hirFnId: mirFn.hirFn,
+            returnLocal: returnLocal,
+            returnType: returnType,
+            currentBlock: mirFn.entryBlock,
+            paramIndices: Vec::<USize>.withCapacity(mirFn.locals.len()),
+            returnsPtr: returnsPtr,
+        }
+        for i in 0..mirFn.locals.len() {
+            self.state.paramIndices.push(noParamIndex)
+        }
+        var nextParam: USize = 0
+        for i in 0..mirFn.locals.len() {
+            if mirFn.locals.at(i).kind == MirLocalKind.Parameter {
+                self.state.paramIndices.replaceAt(i, nextParam)
+                nextParam += 1
+            }
+        }
+        self.tempCounter = 0
+        self.splitCounter = 0
+
+        var header = String.withCapacity(64)
+        header.push("define ")
+        header.push(retText.view())
+        header.push(" ")
+        header.push(symbolRef.view())
+        header.push("(")
+        var paramIndex: USize = 0
+        for i in 0..mirFn.locals.len() {
+            let local = mirFn.locals.at(i)
+            if local.kind == MirLocalKind.Parameter {
+                if paramIndex != 0 {
+                    header.push(", ")
+                }
+                if local.passByPtr {
+                    header.push("ptr ")
+                } else {
+                    let ty = self.typeString(local.typeId)
+                    header.push(ty.view())
+                    header.push(" ")
+                }
+                header.push("%arg")
+                header.pushFormat(paramIndex)
+                paramIndex += 1
+            }
+        }
+        header.push(") {{\n")
+        self.functionOut.push(header.view())
+
+        // Entry block and prologue allocas
+        let entryId = mirFn.entryBlock
+        if entryId == noMirBlock || entryId >= mirFn.blocks.len() {
+            self.functionOut.push("  ret void\n}}\n\n")
+            return
+        }
+        self.functionOut.push("bb")
+        self.functionOut.pushFormat(entryId)
+        self.functionOut.push(":\n")
+
+        for i in 0..mirFn.locals.len() {
+            let local = mirFn.locals.at(i)
+            if local.kind == MirLocalKind.Parameter && local.passByPtr {
+                continue
+            }
+            if local.borrowPosition {
+                var line = String.from("  %local.")
+                line.pushFormat(local.id)
+                line.push(" = alloca ptr, align 8")
+                self.emitLine(line.view())
+                continue
+            }
+            let ty = self.typeString(local.typeId)
+            var line = String.from("  %local.")
+            line.pushFormat(local.id)
+            line.push(" = alloca ")
+            line.push(ty.view())
+            line.push(", align ")
+            line.pushFormat(self.typeAlign(local.typeId))
+            self.emitLine(line.view())
+        }
+        for i in 0..mirFn.dropFlags.len() {
+            let flag = mirFn.dropFlags.at(i)
+            var line = String.from("  %drop.")
+            line.pushFormat(flag.id)
+            line.push(" = alloca i1, align 1")
+            self.emitLine(line.view())
+        }
+        for i in 0..mirFn.dropFlags.len() {
+            let flag = mirFn.dropFlags.at(i)
+            var line = String.from("  store i1 ")
+            if flag.initiallySet {
+                line.push("true")
+            } else {
+                line.push("false")
+            }
+            line.push(", ptr %drop.")
+            line.pushFormat(flag.id)
+            self.emitLine(line.view())
+        }
+        var argIndex: USize = 0
+        for i in 0..mirFn.locals.len() {
+            let local = mirFn.locals.at(i)
+            if local.kind == MirLocalKind.Parameter {
+                if !local.passByPtr {
+                    let ty = self.typeString(local.typeId)
+                    var line = String.from("  store ")
+                    line.push(ty.view())
+                    line.push(" %arg")
+                    line.pushFormat(argIndex)
+                    line.push(", ptr %local.")
+                    line.pushFormat(local.id)
+                    self.emitLine(line.view())
+                }
+                argIndex += 1
+            }
+        }
+        if mirFn.hirFn != noHirFn && mirFn.hirFn < self.hir.functions.len() {
+            let capCount = self.hir.function(mirFn.hirFn).closureCaptureCount
+            let paramCount = self.hir.function(mirFn.hirFn).params.len()
+            if capCount > 0 {
+                var envTy = String.from("{{ ptr")
+                for c in 0..capCount {
+                    let mirCapLocal = paramCount + 1 + c
+                    if mirCapLocal < mirFn.locals.len() {
+                        let capTypeId = mirFn.locals.at(mirCapLocal).typeId
+                        envTy.push(", ")
+                        envTy.push(self.typeString(capTypeId).view())
+                    }
+                }
+                envTy.push(" }}")
+                for c in 0..capCount {
+                    let mirCapLocal = paramCount + 1 + c
+                    if mirCapLocal < mirFn.locals.len() {
+                        let capTypeId = mirFn.locals.at(mirCapLocal).typeId
+                        let capTy = self.typeString(capTypeId)
+                        let capAlign = self.typeAlign(capTypeId)
+                        let capPtr = self.newValue()
+                        let capVal = self.newValue()
+                        var gLine = String.from("  ")
+                        gLine.push(capPtr.view())
+                        gLine.push(" = getelementptr inbounds ")
+                        gLine.push(envTy.view())
+                        gLine.push(", ptr %arg0, i32 0, i32 ")
+                        gLine.pushFormat(c + 1)
+                        self.emitLine(gLine.view())
+                        var lLine = String.from("  ")
+                        lLine.push(capVal.view())
+                        lLine.push(" = load ")
+                        lLine.push(capTy.view())
+                        lLine.push(", ptr ")
+                        lLine.push(capPtr.view())
+                        lLine.push(", align ")
+                        lLine.pushFormat(capAlign)
+                        self.emitLine(lLine.view())
+                        var sLine = String.from("  store ")
+                        sLine.push(capTy.view())
+                        sLine.push(" ")
+                        sLine.push(capVal.view())
+                        sLine.push(", ptr %local.")
+                        sLine.pushFormat(mirCapLocal)
+                        sLine.push(", align ")
+                        sLine.pushFormat(capAlign)
+                        self.emitLine(sLine.view())
+                    }
+                }
+            }
+        }
+
+        self.emitBlockBody(mirFnId, entryId, true)
+        for b in 0..mirFn.blocks.len() {
+            if b == entryId {
+                continue
+            }
+            self.emitBlockBody(mirFnId, b, false)
+        }
+        self.functionOut.push("}}\n\n")
+        let _ = span
+    }
+
+    pub fun emitBlockBody(mut self, mirFnId: MirFnId, blockId: MirBlockId, entryAlreadyOpened: Bool) {
+        let mirFn = self.mir.function(mirFnId)
+        if blockId >= mirFn.blocks.len() {
+            return
+        }
+        let block = mirFn.blocks.at(blockId)
+        self.state.currentBlock = blockId
+        if !entryAlreadyOpened {
+            self.functionOut.push("bb")
+            self.functionOut.pushFormat(blockId)
+            self.functionOut.push(":\n")
+        }
+        for s in 0..block.statements.len() {
+            self.emitStatement(block.statements.at(s))
+        }
+        self.emitTerminator(block.terminator, blockId)
+        self.functionOut.push("\n")
+    }
+
+    pub fun emitNativeMainWrapper(mut self) {
+        if !self.mir.hasEntryFn || self.mir.entryFn == noMirFn || self.mir.entryFn >= self.mir.functions.len() {
+            return
+        }
+        let entryId = self.mir.entryFn
+        let symbol = self.functionSymbolOfMir(entryId)
+        let ref = llvmGlobalRef(symbol.view())
+        let returnLocal = self.findReturnLocal(self.mir.functions.at(entryId))
+        var returnType = noHirType
+        if returnLocal != noMirLocal {
+            returnType = self.mir.functions.at(entryId).local(returnLocal).typeId
+        }
+        var retText = self.returnTypeString(returnType)
+        if self.mirReturnsPtr(entryId) {
+            retText = String.from("void")
+        }
+        self.functionOut.push("define i32 @main(i32 %argc, ptr %argv) {{\n")
+        self.functionOut.push("entry:\n")
+        self.functionOut.push("  call void @zeno_stage0_env_init(i32 %argc, ptr %argv)\n")
+        if retText.view() == "void" {
+            self.functionOut.push("  call void ")
+            self.functionOut.push(ref.view())
+            self.functionOut.push("()\n")
+            self.functionOut.push("  ret i32 0\n")
+        } else {
+            self.functionOut.push("  %zeno.result = call ")
+            self.functionOut.push(retText.view())
+            self.functionOut.push(" ")
+            self.functionOut.push(ref.view())
+            self.functionOut.push("()\n")
+            if retText.view() == "i32" {
+                self.functionOut.push("  ret i32 %zeno.result\n")
+            } else if retText.view() == "i1" {
+                self.functionOut.push("  %zeno.exit = zext i1 %zeno.result to i32\n  ret i32 %zeno.exit\n")
+            } else if retText.view() == "i8" || retText.view() == "i16" {
+                self.functionOut.push("  %zeno.exit = zext ")
+                self.functionOut.push(retText.view())
+                self.functionOut.push(" %zeno.result to i32\n")
+                self.functionOut.push("  ret i32 %zeno.exit\n")
+            } else if retText.view() == "i64" {
+                self.functionOut.push("  %zeno.exit = trunc i64 %zeno.result to i32\n  ret i32 %zeno.exit\n")
+            } else {
+                self.functionOut.push("  ret i32 0\n")
+            }
+        }
+        self.functionOut.push("}}\n\n")
+    }
+}

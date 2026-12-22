@@ -1,0 +1,936 @@
+// ============================================================================
+// Stage 1 Parser - Pratt Expression, Closure & Literal Parser
+// ============================================================================
+
+use zenoStage1.ast.{
+    AccessExpr, AccessMode, AstArena, BaseInitializer, BinaryExpr, Block, BlockRef, CallExpr,
+    Capture, CastExpr, ClosureExpr, ClosureParameter, ExprList, ExprOperand, FieldExpr,
+    GenericArgsExpr, HoleExpr, Identifier, IfExpr, IndexExpr, InitializerEntry, InitializerKey,
+    IsExpr, Literal, LoopExpr, MatchArm, MatchExpr, NodeId, StringLiteralExpr, StringPartAst,
+    StructLiteralExpr, TypeId, UnaryExpr, UnaryOperator, emptyIdentifier, noBlock, noNode,
+    noStmt, noType,
+}
+use zenoStage1.diag.{Position, Span}
+use zenoStage1.lex.{TokenKind, lexFragment}
+use zenoStage1.parse.cursor.{
+    Parser, addExprNode, addInvalidExpr, addTypeNode, binaryOpInfo, exprSpan,
+    isLiteralTokenKind, isNamedTypeExpr, missingMessage, namedTypeFromExpr,
+}
+
+impl Parser {
+    pub fun parseExpression(mut self, stopAtBrace: Bool, mut arena: AstArena) -> NodeId {
+        return self.parseBinaryExpression(1, stopAtBrace, mut arena)
+    }
+
+    pub fun parseBinaryExpression(mut self, minPrecedence: I32, stopAtBrace: Bool, mut arena: AstArena) -> NodeId {
+        var left = self.parsePrefix(stopAtBrace, mut arena)
+        var leftIsNonChainable = false
+        while true {
+            if self.at(TokenKind.Newline) {
+                var look: USize = 0
+                while self.kindAt(look) == TokenKind.Newline {
+                    look += 1
+                }
+                let lookKind = self.kindAt(look)
+                let lookInfo = binaryOpInfo(lookKind)
+                if lookKind != TokenKind.Minus && lookInfo.valid && lookInfo.precedence >= minPrecedence {
+                    self.skipNewlines()
+                    continue
+                }
+                break
+            }
+            if self.at(TokenKind.KwIs) {
+                if 5 < minPrecedence {
+                    break
+                }
+                let begin = exprSpan(arena, left).begin
+                self.advance()
+                self.skipNewlines()
+                let patternId = self.parsePattern(!stopAtBrace, mut arena)
+                left = addExprNode(mut arena, self.spanFrom(begin), .Is(IsExpr {
+                    expression: left,
+                    pattern: patternId,
+                }))
+                leftIsNonChainable = false
+                continue
+            }
+            let info = binaryOpInfo(self.kind())
+            if !info.valid {
+                break
+            }
+            if info.precedence < minPrecedence {
+                break
+            }
+            if info.nonChainable && leftIsNonChainable {
+                self.diagnoseHere(.SyntaxNotAllowed, "comparison and range operators cannot be chained")
+            }
+            let begin = exprSpan(arena, left).begin
+            self.advance()
+            self.skipNewlines()
+            var rightMin = info.precedence + 1
+            if info.rightAssociative {
+                rightMin = info.precedence
+            }
+            let right = self.parseBinaryExpression(rightMin, stopAtBrace, mut arena)
+            left = addExprNode(mut arena, self.spanFrom(begin), .Binary(BinaryExpr {
+                op: info.op,
+                left: left,
+                right: right,
+            }))
+            leftIsNonChainable = info.nonChainable
+        }
+        return left
+    }
+
+    pub fun parsePrefix(mut self, stopAtBrace: Bool, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        let kind = self.kind()
+        if kind == TokenKind.Bang || kind == TokenKind.Minus || kind == TokenKind.Tilde {
+            var op = UnaryOperator.LogicalNot
+            if kind == TokenKind.Minus {
+                op = .Negate
+            } else if kind == TokenKind.Tilde {
+                op = .BitwiseNot
+            }
+            self.advance()
+            let operand = self.parsePrefix(stopAtBrace, mut arena)
+            return addExprNode(mut arena, self.spanFrom(begin), .Unary(UnaryExpr {
+                op: op,
+                operand: operand,
+            }))
+        }
+        if kind == TokenKind.KwAwait {
+            return self.parseAwait(stopAtBrace, mut arena)
+        }
+        if kind == TokenKind.KwMut || kind == TokenKind.KwMove {
+            var access = AccessMode.Mut
+            if kind == TokenKind.KwMove {
+                access = .Move
+            }
+            self.advance()
+            let place = self.parseAccessPlace(mut arena)
+            return addExprNode(mut arena, self.spanFrom(begin), .Access(AccessExpr {
+                access: access,
+                place: place,
+            }))
+        }
+        return self.parsePostfix(stopAtBrace, false, mut arena)
+    }
+
+    pub fun parseAwait(mut self, stopAtBrace: Bool, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwAwait, "expected 'await'")
+        self.skipNewlines()
+        let target = self.parsePostfix(stopAtBrace, true, mut arena)
+        var result = addExprNode(mut arena, self.spanFrom(begin), .Await(ExprOperand {
+            operand: target,
+        }))
+        while self.at(TokenKind.Question) {
+            self.advance()
+            result = addExprNode(mut arena, self.spanFrom(begin), .Try(ExprOperand {
+                operand: result,
+            }))
+        }
+        return result
+    }
+
+    pub fun parsePostfix(mut self, stopAtBrace: Bool, awaitOperand: Bool, mut arena: AstArena) -> NodeId {
+        var expression = self.parseAtom(stopAtBrace, mut arena)
+        while true {
+            if self.at(TokenKind.Newline) {
+                if self.continuesPostfixAfterNewline() {
+                    self.skipNewlines()
+                    continue
+                }
+                break
+            }
+            if self.at(TokenKind.Dot) {
+                let begin = exprSpan(arena, expression).begin
+                self.advance()
+                self.skipNewlines()
+                let memberKind = self.kind()
+                if memberKind == TokenKind.Identifier || memberKind == TokenKind.KwVar {
+                    let name = Identifier { name: self.tokenTextOwned(0), span: self.spanAt(0) }
+                    self.advance()
+                    expression = addExprNode(mut arena, self.spanFrom(begin), .Field(FieldExpr {
+                        object: expression,
+                        name: move name,
+                        tupleIndex: false,
+                        tupleIndexValue: 0,
+                    }))
+                } else if memberKind == TokenKind.IntegerLiteral {
+                    let value = self.lex.tokens.at(self.safeIndex(0)).integerValue
+                    let name = emptyIdentifier(self.spanAt(0))
+                    self.advance()
+                    expression = addExprNode(mut arena, self.spanFrom(begin), .Field(FieldExpr {
+                        object: expression,
+                        name: move name,
+                        tupleIndex: true,
+                        tupleIndexValue: value,
+                    }))
+                } else {
+                    let full = missingMessage("expected member name after '.'", memberKind)
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                    return expression
+                }
+                continue
+            }
+            if self.at(TokenKind.LParen) {
+                let begin = exprSpan(arena, expression).begin
+                self.advance()
+                self.skipNewlines()
+                var arguments = Vec::<NodeId>.withCapacity(4)
+                if !self.at(TokenKind.RParen) {
+                    while true {
+                        self.skipNewlines()
+                        if self.at(TokenKind.RParen) {
+                            break
+                        }
+                        arguments.push(self.parseExpression(false, mut arena))
+                        self.skipNewlines()
+                        if self.matchKind(TokenKind.Comma) {
+                            self.skipNewlines()
+                            continue
+                        }
+                        break
+                    }
+                }
+                self.skipNewlines()
+                self.expect(TokenKind.RParen, "expected ')' to close call arguments")
+                expression = addExprNode(mut arena, self.spanFrom(begin), .Call(CallExpr {
+                    callee: expression,
+                    arguments: move arguments,
+                }))
+                continue
+            }
+            if self.at(TokenKind.LBracket) {
+                let begin = exprSpan(arena, expression).begin
+                self.advance()
+                self.skipNewlines()
+                let index = self.parseExpression(false, mut arena)
+                self.skipNewlines()
+                self.expect(TokenKind.RBracket, "expected ']' to close index expression")
+                expression = addExprNode(mut arena, self.spanFrom(begin), .Index(IndexExpr {
+                    object: expression,
+                    index: index,
+                }))
+                continue
+            }
+            if self.at(TokenKind.ColonColon) {
+                let begin = exprSpan(arena, expression).begin
+                self.advance()
+                if !self.at(TokenKind.Less) {
+                    let full = missingMessage("expected '<' after '::' for explicit type arguments", self.kind())
+                    self.diagnoseHere(.MissingSymbol, full.view())
+                    return expression
+                }
+                let arguments = self.parseGenericArgumentsAfterLess(mut arena)
+                expression = addExprNode(mut arena, self.spanFrom(begin), .GenericArgs(GenericArgsExpr {
+                    base: expression,
+                    arguments: move arguments,
+                }))
+                continue
+            }
+            if self.at(TokenKind.KwAs) {
+                let begin = exprSpan(arena, expression).begin
+                self.advance()
+                self.skipNewlines()
+                let typeId = self.parseType(mut arena)
+                expression = addExprNode(mut arena, self.spanFrom(begin), .Cast(CastExpr {
+                    operand: expression,
+                    typeId: typeId,
+                }))
+                continue
+            }
+            if self.at(TokenKind.Question) {
+                if awaitOperand {
+                    let next = self.kindAt(1)
+                    if next != TokenKind.Dot && next != TokenKind.LBracket && next != TokenKind.LParen &&
+                        next != TokenKind.ColonColon && next != TokenKind.KwAs {
+                        break
+                    }
+                }
+                let begin = exprSpan(arena, expression).begin
+                self.advance()
+                expression = addExprNode(mut arena, self.spanFrom(begin), .Try(ExprOperand {
+                    operand: expression,
+                }))
+                continue
+            }
+            if self.at(TokenKind.Less) && !stopAtBrace && isNamedTypeExpr(arena, expression) &&
+                self.hasStructLiteralAngleArguments() {
+                let begin = exprSpan(arena, expression).begin
+                let arguments = self.parseGenericArgumentsAfterLess(mut arena)
+                expression = addExprNode(mut arena, self.spanFrom(begin), .GenericArgs(GenericArgsExpr {
+                    base: expression,
+                    arguments: move arguments,
+                }))
+                continue
+            }
+            if self.at(TokenKind.LBrace) && !stopAtBrace && isNamedTypeExpr(arena, expression) {
+                let begin = exprSpan(arena, expression).begin
+                let named = namedTypeFromExpr(arena, expression)
+                let typeSpan = exprSpan(arena, expression)
+                let typeId = addTypeNode(mut arena, typeSpan, .Named(move named))
+                expression = self.parseStructLiteralExpr(typeId, begin, mut arena)
+                continue
+            }
+            break
+        }
+        return expression
+    }
+
+    pub fun parseAtom(mut self, stopAtBrace: Bool, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        let kind = self.kind()
+        if isLiteralTokenKind(kind) {
+            if kind == TokenKind.StringLiteral {
+                let tokenIndex = self.pos
+                self.advance()
+                return self.parseStringLiteralToken(tokenIndex, mut arena)
+            }
+            let literal = self.literalFromTokenAt(0)
+            let span = self.spanAt(0)
+            self.advance()
+            return addExprNode(mut arena, span, .Literal(move literal))
+        }
+        if kind == TokenKind.LParen {
+            return self.parseParenOrTupleExpr(mut arena)
+        }
+        if kind == TokenKind.LBracket {
+            return self.parseArrayExpr(mut arena)
+        }
+        if kind == TokenKind.Dot {
+            self.advance()
+            let name = self.expectIdentifier("expected variant name after '.'")
+            return addExprNode(mut arena, self.spanFrom(begin), .EnumShort(move name))
+        }
+        if kind == TokenKind.KwHole {
+            return self.parseHoleExpr(mut arena)
+        }
+        if kind == TokenKind.Identifier {
+            let name = Identifier { name: self.tokenTextOwned(0), span: self.spanAt(0) }
+            self.advance()
+            return addExprNode(mut arena, self.spanFrom(begin), .Name(move name))
+        }
+        if kind == TokenKind.KwSelf {
+            let span = self.spanAt(0)
+            self.advance()
+            return addExprNode(mut arena, self.spanFrom(begin), .Name(Identifier {
+                name: String.from("self"),
+                span: span,
+            }))
+        }
+        if kind == TokenKind.KwSelfType {
+            let span = self.spanAt(0)
+            self.advance()
+            return addExprNode(mut arena, self.spanFrom(begin), .Name(Identifier {
+                name: String.from("Self"),
+                span: span,
+            }))
+        }
+        if kind == TokenKind.Pipe || kind == TokenKind.PipePipe {
+            return self.parseClosureExpr(mut arena)
+        }
+        if kind == TokenKind.KwTrust {
+            return self.parseTrustBlockExpr(mut arena)
+        }
+        if kind == TokenKind.KwIf {
+            return self.parseIfExpr(mut arena)
+        }
+        if kind == TokenKind.KwMatch {
+            return self.parseMatchExpr(mut arena)
+        }
+        if kind == TokenKind.KwLoop {
+            return self.parseLoopExpr(false, emptyIdentifier(self.spanFrom(begin)), mut arena)
+        }
+        if kind == TokenKind.Label {
+            let label = Identifier { name: self.tokenTextOwned(0), span: self.spanAt(0) }
+            self.advance()
+            self.expect(TokenKind.Colon, "expected ':' after loop label")
+            if !self.at(TokenKind.KwLoop) {
+                let full = missingMessage("expected 'loop' after label in expression", self.kind())
+                self.diagnoseHere(.SyntaxNotAllowed, full.view())
+                return addInvalidExpr(mut arena, self.spanFrom(begin))
+            }
+            return self.parseLoopExpr(true, move label, mut arena)
+        }
+        let full = missingMessage("expected expression", kind)
+        self.diagnoseHere(.SyntaxNotAllowed, full.view())
+        return addInvalidExpr(mut arena, self.spanAt(0))
+    }
+
+    pub fun parseParenOrTupleExpr(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.LParen, "expected '('")
+        self.skipNewlines()
+        if self.matchKind(TokenKind.RParen) {
+            return addExprNode(mut arena, self.spanFrom(begin), .Tuple(ExprList {
+                items: Vec::<NodeId>.withCapacity(0),
+            }))
+        }
+        var elements = Vec::<NodeId>.withCapacity(2)
+        elements.push(self.parseExpression(false, mut arena))
+        self.skipNewlines()
+        var isTuple = false
+        while self.matchKind(TokenKind.Comma) {
+            isTuple = true
+            self.skipNewlines()
+            if self.at(TokenKind.RParen) {
+                break
+            }
+            elements.push(self.parseExpression(false, mut arena))
+            self.skipNewlines()
+        }
+        self.expect(TokenKind.RParen, "expected ')' to close parenthesized expression")
+        if !isTuple && elements.len() == 1 {
+            return addExprNode(mut arena, self.spanFrom(begin), .Paren(ExprOperand {
+                operand: elements.at(0),
+            }))
+        }
+        return addExprNode(mut arena, self.spanFrom(begin), .Tuple(ExprList {
+            items: move elements,
+        }))
+    }
+
+    pub fun parseArrayExpr(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.LBracket, "expected '['")
+        self.skipNewlines()
+        var elements = Vec::<NodeId>.withCapacity(4)
+        if !self.at(TokenKind.RBracket) {
+            while true {
+                self.skipNewlines()
+                if self.at(TokenKind.RBracket) {
+                    break
+                }
+                elements.push(self.parseExpression(false, mut arena))
+                self.skipNewlines()
+                if self.matchKind(TokenKind.Comma) {
+                    self.skipNewlines()
+                    continue
+                }
+                break
+            }
+        }
+        self.skipNewlines()
+        self.expect(TokenKind.RBracket, "expected ']' to close array literal")
+        return addExprNode(mut arena, self.spanFrom(begin), .Array(ExprList {
+            items: move elements,
+        }))
+    }
+
+    pub fun parseClosureParameter(mut self, mut arena: AstArena) -> ClosureParameter {
+        let begin = self.beginAt(0)
+        var hasAccess = false
+        var access = AccessMode.Read
+        if self.matchKind(TokenKind.KwMut) {
+            hasAccess = true
+            access = .Mut
+        } else if self.matchKind(TokenKind.KwMove) {
+            hasAccess = true
+            access = .Move
+        }
+        let name = self.expectIdentifier("expected closure parameter name")
+        var hasType = false
+        var typeId = noType
+        if self.matchKind(TokenKind.Colon) {
+            self.skipNewlines()
+            typeId = self.parseType(mut arena)
+            hasType = true
+        }
+        return ClosureParameter {
+            hasAccess: hasAccess,
+            access: access,
+            name: move name,
+            hasType: hasType,
+            typeId: typeId,
+            span: self.spanFrom(begin),
+        }
+    }
+
+    pub fun parseClosureExpr(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        var parameters = Vec::<ClosureParameter>.withCapacity(2)
+        if !self.matchKind(TokenKind.PipePipe) {
+            self.expect(TokenKind.Pipe, "expected '|'")
+            self.skipNewlines()
+            if !self.at(TokenKind.Pipe) {
+                while true {
+                    self.skipNewlines()
+                    if self.at(TokenKind.Pipe) {
+                        break
+                    }
+                    parameters.push(self.parseClosureParameter(mut arena))
+                    self.skipNewlines()
+                    if self.matchKind(TokenKind.Comma) {
+                        self.skipNewlines()
+                        continue
+                    }
+                    break
+                }
+            }
+            self.skipNewlines()
+            self.expect(TokenKind.Pipe, "expected '|' to close closure parameters")
+        }
+        var hasCaptureList = false
+        var captures = Vec::<Capture>.withCapacity(2)
+        if self.at(TokenKind.LBracket) && self.isCaptureListStart() {
+            hasCaptureList = true
+            self.advance()
+            self.skipNewlines()
+            if !self.at(TokenKind.RBracket) {
+                while true {
+                    self.skipNewlines()
+                    if self.at(TokenKind.RBracket) {
+                        break
+                    }
+                    var moveCapture = false
+                    if self.matchKind(TokenKind.KwMove) {
+                        moveCapture = true
+                    }
+                    let captureName = self.expectIdentifier("expected capture name")
+                    self.skipNewlines()
+                    captures.push(Capture {
+                        moveCapture: moveCapture,
+                        name: move captureName,
+                    })
+                    if self.matchKind(TokenKind.Comma) {
+                        self.skipNewlines()
+                        continue
+                    }
+                    break
+                }
+            }
+            self.skipNewlines()
+            self.expect(TokenKind.RBracket, "expected ']' to close closure capture list")
+            if !self.at(TokenKind.LBrace) {
+                let full = missingMessage("closure with capture list must have a block body", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+            }
+        }
+        var body = noNode
+        if self.at(TokenKind.LBrace) {
+            body = self.parseBlockExpr(mut arena)
+        } else if hasCaptureList {
+            body = addInvalidExpr(mut arena, self.spanAt(0))
+        } else {
+            body = self.parseExpression(false, mut arena)
+        }
+        return addExprNode(mut arena, self.spanFrom(begin), .Closure(ClosureExpr {
+            parameters: move parameters,
+            hasCaptureList: hasCaptureList,
+            captures: move captures,
+            body: body,
+        }))
+    }
+
+    pub fun parseStringLiteralToken(mut self, tokenIndex: USize, mut arena: AstArena) -> NodeId {
+        let partCount = self.lex.tokens.at(tokenIndex).parts.len()
+        let tokenSpan = self.lex.tokens.at(tokenIndex).span
+        var parts = Vec::<StringPartAst>.withCapacity(partCount)
+        var hasInterpolation = false
+        for i in 0..partCount {
+            let interpolation = self.lex.tokens.at(tokenIndex).parts.at(i).interpolation
+            let textCopy = String.from(self.lex.tokens.at(tokenIndex).parts.at(i).text.view())
+            let formatCopy = String.from(self.lex.tokens.at(tokenIndex).parts.at(i).format.view())
+            let partSpan = self.lex.tokens.at(tokenIndex).parts.at(i).span
+            var expressionId = noNode
+            if interpolation {
+                hasInterpolation = true
+                expressionId = self.parseInterpolationExpression(textCopy.view(), partSpan, mut arena)
+            }
+            parts.push(StringPartAst {
+                interpolation: interpolation,
+                text: move textCopy,
+                format: move formatCopy,
+                expression: expressionId,
+                span: partSpan,
+            })
+        }
+        return addExprNode(mut arena, tokenSpan, .StringLiteral(StringLiteralExpr {
+            parts: move parts,
+            hasInterpolation: hasInterpolation,
+        }))
+    }
+
+    pub fun parseInterpolationExpression(mut self, raw: Text, partSpan: Span, mut arena: AstArena) -> NodeId {
+        var subLexed = lexFragment(self.file, raw, partSpan.begin)
+        var subParser = Parser.fromLex(self.file, move subLexed)
+        let expression = subParser.parseStandaloneExpression(mut arena)
+        let subDiagnostics = subParser.takeDiagnostics()
+        self.lex.diagnostics.append(move subDiagnostics)
+        return expression
+    }
+
+    pub fun parseHoleExpr(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwHole, "expected 'hole'")
+        var hasName = false
+        var name = emptyIdentifier(self.spanFrom(begin))
+        if self.matchKind(TokenKind.LParen) {
+            self.skipNewlines()
+            if self.at(TokenKind.Identifier) {
+                name = Identifier { name: self.tokenTextOwned(0), span: self.spanAt(0) }
+                hasName = true
+                self.advance()
+            } else {
+                let full = missingMessage("expected hole name", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+            }
+            self.skipNewlines()
+            self.expect(TokenKind.RParen, "expected ')' after hole name")
+        }
+        return addExprNode(mut arena, self.spanFrom(begin), .Hole(HoleExpr {
+            hasName: hasName,
+            name: move name,
+        }))
+    }
+
+    pub fun parseIfExpr(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwIf, "expected 'if'")
+        let condition = self.parseExpression(true, mut arena)
+        let thenBlock = self.parseBlock(mut arena)
+        if self.at(TokenKind.Newline) {
+            var look: USize = 0
+            while self.kindAt(look) == TokenKind.Newline {
+                look += 1
+            }
+            if self.kindAt(look) == TokenKind.KwElse {
+                self.skipNewlines()
+            }
+        }
+        var hasElseBlock = false
+        var elseBlock = noBlock
+        var hasElseIf = false
+        var elseIf = noNode
+        if self.matchKind(TokenKind.KwElse) {
+            if self.at(TokenKind.KwIf) {
+                hasElseIf = true
+                elseIf = self.parseIfExpr(mut arena)
+            } else if self.at(TokenKind.LBrace) {
+                hasElseBlock = true
+                elseBlock = self.parseBlock(mut arena)
+            } else {
+                let full = missingMessage("expected block or 'if' after 'else'", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+            }
+        }
+        return addExprNode(mut arena, self.spanFrom(begin), .If(IfExpr {
+            condition: condition,
+            thenBlock: thenBlock,
+            hasElseBlock: hasElseBlock,
+            elseBlock: elseBlock,
+            hasElseIf: hasElseIf,
+            elseIf: elseIf,
+        }))
+    }
+
+    pub fun parseMatchExpr(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwMatch, "expected 'match'")
+        var hasAccess = false
+        var access = AccessMode.Read
+        if self.matchKind(TokenKind.KwMut) {
+            hasAccess = true
+            access = .Mut
+        } else if self.matchKind(TokenKind.KwMove) {
+            hasAccess = true
+            access = .Move
+        }
+        let scrutinee = self.parseExpression(true, mut arena)
+        var arms = Vec::<MatchArm>.withCapacity(4)
+        if !self.at(TokenKind.LBrace) {
+            let full = missingMessage("expected '{{' after match scrutinee", self.kind())
+            self.diagnoseHere(.MissingSymbol, full.view())
+            return addExprNode(mut arena, self.spanFrom(begin), .Match(MatchExpr {
+                hasAccess: hasAccess,
+                access: access,
+                scrutinee: scrutinee,
+                arms: move arms,
+            }))
+        }
+        self.advance()
+        self.skipNewlines()
+        while !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) {
+            self.skipNewlines()
+            if self.at(TokenKind.RBrace) {
+                break
+            }
+            let before = self.pos
+            let diagBefore = self.lex.diagnostics.len()
+            let armBegin = self.beginAt(0)
+            let patternId = self.parsePattern(true, mut arena)
+            var hasGuard = false
+            var guard = noNode
+            if self.matchKind(TokenKind.KwIf) {
+                self.skipNewlines()
+                guard = self.parseExpression(false, mut arena)
+                hasGuard = true
+            }
+            self.expect(TokenKind.FatArrow, "expected '=>' in match arm")
+            self.skipNewlines()
+            var body = noNode
+            var hasStatementBody = false
+            var statementBody = noStmt
+            let bodyKind = self.kind()
+            if bodyKind == TokenKind.KwReturn || bodyKind == TokenKind.KwBreak || bodyKind == TokenKind.KwContinue {
+                statementBody = self.parseStatement(mut arena)
+                hasStatementBody = true
+            } else if bodyKind == TokenKind.LBrace {
+                body = self.parseBlockExpr(mut arena)
+            } else {
+                body = self.parseExpression(false, mut arena)
+            }
+            arms.push(MatchArm {
+                pattern: patternId,
+                hasGuard: hasGuard,
+                guard: guard,
+                body: body,
+                hasStatementBody: hasStatementBody,
+                statementBody: statementBody,
+                span: self.spanFrom(armBegin),
+            })
+            if self.matchKind(TokenKind.Comma) {
+                self.skipNewlines()
+                continue
+            }
+            if self.at(TokenKind.Newline) {
+                self.skipNewlines()
+                continue
+            }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                break
+            }
+            if self.lex.diagnostics.len() == diagBefore {
+                let full = missingMessage("expected newline or ',' after match arm", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+            }
+            if self.pos == before && !self.at(TokenKind.EndOfFile) {
+                self.advance()
+            }
+        }
+        if arms.len() == 0 {
+            self.diagnoseHere(.MissingSymbol, "expected at least one match arm")
+        }
+        self.expect(TokenKind.RBrace, "expected '}}' to close match expression")
+        return addExprNode(mut arena, self.spanFrom(begin), .Match(MatchExpr {
+            hasAccess: hasAccess,
+            access: access,
+            scrutinee: scrutinee,
+            arms: move arms,
+        }))
+    }
+
+    pub fun parseLoopExpr(mut self, hasLabel: Bool, move label: Identifier, mut arena: AstArena) -> NodeId {
+        var begin = self.beginAt(0)
+        if hasLabel {
+            begin = label.span.begin
+        }
+        self.expect(TokenKind.KwLoop, "expected 'loop'")
+        let body = self.parseBlock(mut arena)
+        return addExprNode(mut arena, self.spanFrom(begin), .Loop(LoopExpr {
+            hasLabel: hasLabel,
+            label: move label,
+            body: body,
+        }))
+    }
+
+    pub fun parseTrustBlockExpr(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        self.expect(TokenKind.KwTrust, "expected 'trust'")
+        if !self.at(TokenKind.LBrace) {
+            let full = missingMessage("expected '{{' after 'trust'", self.kind())
+            self.diagnoseHere(.MissingSymbol, full.view())
+            return addInvalidExpr(mut arena, self.spanFrom(begin))
+        }
+        let body = self.parseBlock(mut arena)
+        return addExprNode(mut arena, self.spanFrom(begin), .TrustBlock(BlockRef {
+            block: body,
+        }))
+    }
+
+    pub fun parseBlockExpr(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        let blockId = self.parseBlock(mut arena)
+        return addExprNode(mut arena, self.spanFrom(begin), .Block(BlockRef {
+            block: blockId,
+        }))
+    }
+
+    pub fun parseStructLiteralExpr(mut self, typeId: TypeId, begin: Position, mut arena: AstArena) -> NodeId {
+        self.expect(TokenKind.LBrace, "expected '{{' in struct literal")
+        self.skipNewlines()
+        var hasBase = false
+        var base = BaseInitializer {
+            hasAccess: false,
+            access: AccessMode.Read,
+            expression: noNode,
+            span: self.spanFrom(begin),
+        }
+        if self.at(TokenKind.DotDot) {
+            let baseBegin = self.beginAt(0)
+            self.advance()
+            self.skipNewlines()
+            var baseHasAccess = false
+            var baseAccess = AccessMode.Read
+            if self.matchKind(TokenKind.KwMut) {
+                baseHasAccess = true
+                baseAccess = .Mut
+            } else if self.matchKind(TokenKind.KwMove) {
+                baseHasAccess = true
+                baseAccess = .Move
+            }
+            let baseExpression = self.parseExpression(false, mut arena)
+            base = BaseInitializer {
+                hasAccess: baseHasAccess,
+                access: baseAccess,
+                expression: baseExpression,
+                span: self.spanFrom(baseBegin),
+            }
+            hasBase = true
+            self.skipNewlines()
+            if self.matchKind(TokenKind.Comma) {
+                self.skipNewlines()
+            }
+        }
+        var entries = Vec::<InitializerEntry>.withCapacity(4)
+        while !self.at(TokenKind.RBrace) && !self.at(TokenKind.EndOfFile) {
+            self.skipNewlines()
+            if self.at(TokenKind.RBrace) {
+                break
+            }
+            let before = self.pos
+            let diagBefore = self.lex.diagnostics.len()
+            let entryBegin = self.beginAt(0)
+            var relative = false
+            var keyName = emptyIdentifier(self.spanFrom(entryBegin))
+            if self.at(TokenKind.Dot) {
+                self.advance()
+                relative = true
+                keyName = self.expectIdentifier("expected key name after '.'")
+            } else if self.at(TokenKind.Identifier) {
+                keyName = Identifier { name: self.tokenTextOwned(0), span: self.spanAt(0) }
+                self.advance()
+            } else {
+                let full = missingMessage("expected initializer entry", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+                break
+            }
+            var hasValue = false
+            var value = noNode
+            var shorthand = false
+            if self.matchKind(TokenKind.Colon) {
+                self.skipNewlines()
+                value = self.parseExpression(false, mut arena)
+                hasValue = true
+            } else {
+                shorthand = true
+            }
+            entries.push(InitializerEntry {
+                key: InitializerKey { relative: relative, name: move keyName },
+                hasValue: hasValue,
+                value: value,
+                shorthand: shorthand,
+                span: self.spanFrom(entryBegin),
+            })
+            if self.matchKind(TokenKind.Comma) {
+                self.skipNewlines()
+                continue
+            }
+            if self.at(TokenKind.Newline) {
+                self.skipNewlines()
+                if self.at(TokenKind.RBrace) {
+                    break
+                }
+            }
+            if self.at(TokenKind.RBrace) || self.at(TokenKind.EndOfFile) {
+                break
+            }
+            if self.lex.diagnostics.len() == diagBefore {
+                let full = missingMessage("expected ',' between initializer entries", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+            }
+            if self.pos == before && !self.at(TokenKind.EndOfFile) {
+                self.advance()
+            }
+        }
+        self.expect(TokenKind.RBrace, "expected '}}' to close struct literal")
+        return addExprNode(mut arena, self.spanFrom(begin), .StructLiteral(StructLiteralExpr {
+            typeId: typeId,
+            hasBase: hasBase,
+            base: move base,
+            entries: move entries,
+        }))
+    }
+
+    pub fun parseAccessPlace(mut self, mut arena: AstArena) -> NodeId {
+        let begin = self.beginAt(0)
+        var expression = noNode
+        if self.at(TokenKind.KwSelf) {
+            let span = self.spanAt(0)
+            self.advance()
+            expression = addExprNode(mut arena, span, .Name(Identifier {
+                name: String.from("self"),
+                span: span,
+            }))
+        } else if self.at(TokenKind.Identifier) {
+            let name = Identifier { name: self.tokenTextOwned(0), span: self.spanAt(0) }
+            self.advance()
+            expression = addExprNode(mut arena, self.spanFrom(begin), .Name(move name))
+        } else {
+            let full = missingMessage("expected place expression after access modifier", self.kind())
+            self.diagnoseHere(.SyntaxNotAllowed, full.view())
+            return addInvalidExpr(mut arena, self.spanAt(0))
+        }
+        while true {
+            if self.at(TokenKind.Dot) {
+                let exprBegin = exprSpan(arena, expression).begin
+                self.advance()
+                self.skipNewlines()
+                if self.at(TokenKind.Identifier) {
+                    let name = Identifier { name: self.tokenTextOwned(0), span: self.spanAt(0) }
+                    self.advance()
+                    expression = addExprNode(mut arena, self.spanFrom(exprBegin), .Field(FieldExpr {
+                        object: expression,
+                        name: move name,
+                        tupleIndex: false,
+                        tupleIndexValue: 0,
+                    }))
+                    continue
+                }
+                if self.at(TokenKind.IntegerLiteral) {
+                    let value = self.lex.tokens.at(self.safeIndex(0)).integerValue
+                    let name = emptyIdentifier(self.spanAt(0))
+                    self.advance()
+                    expression = addExprNode(mut arena, self.spanFrom(exprBegin), .Field(FieldExpr {
+                        object: expression,
+                        name: move name,
+                        tupleIndex: true,
+                        tupleIndexValue: value,
+                    }))
+                    continue
+                }
+                let full = missingMessage("expected field name after '.' in place expression", self.kind())
+                self.diagnoseHere(.MissingSymbol, full.view())
+                break
+            }
+            if self.at(TokenKind.LBracket) {
+                let exprBegin = exprSpan(arena, expression).begin
+                self.advance()
+                self.skipNewlines()
+                let index = self.parseExpression(false, mut arena)
+                self.skipNewlines()
+                self.expect(TokenKind.RBracket, "expected ']' to close index in place expression")
+                expression = addExprNode(mut arena, self.spanFrom(exprBegin), .Index(IndexExpr {
+                    object: expression,
+                    index: index,
+                }))
+                continue
+            }
+            break
+        }
+        return expression
+    }
+}

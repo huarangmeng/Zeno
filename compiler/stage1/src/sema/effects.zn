@@ -1,0 +1,941 @@
+// ============================================================================
+// Stage 1 Sema - Pass 4 Effect Propagation & Contract Verification
+// ============================================================================
+
+use zenoStage1.ast.{
+    Annotation, AssignOperator, AstArena, BinaryOperator, BlockId, Literal, NodeId, StmtId,
+    UnaryOperator, noBlock, noNode, noStmt,
+}
+use zenoStage1.diag.Span
+use zenoStage1.hir.{
+    HirAbi, HirEffectBits, ResolvedPackage, addEffect, effectAllocates, effectAsync,
+    effectForeignCall, effectMayBlock, effectMayPanic, effectReadsMemory, effectWritesMemory,
+    hasEffect, noHirDecl,
+}
+use zenoStage1.sema.state.{
+    FnMeta, SemaState, effectBitsFromBound, externalEffectsForName, mayBoundBits,
+    mergeEffectBits, semaError,
+}
+use zenoStage1.sema.symbols.{hasAnnotationKind, setCurrentModule}
+
+fun effectViolationSpan(
+    state: SemaState,
+    meta: FnMeta,
+    forbiddenBits: HirEffectBits,
+) -> Span {
+    let directCount = meta.directEffectBits.len()
+    for i in 0..directCount {
+        if i < meta.directEffectSpans.len() && (meta.directEffectBits.at(i) & forbiddenBits) != 0 {
+            return meta.directEffectSpans.at(i)
+        }
+    }
+    let callCount = meta.calls.len()
+    for c in 0..callCount {
+        let calleeId = meta.calls.at(c)
+        if c < meta.callSpans.len() && calleeId < state.fnMetas.len() {
+            if (state.fnMetas.at(calleeId).effects & forbiddenBits) != 0 {
+                return meta.callSpans.at(c)
+            }
+        }
+    }
+    return meta.span
+}
+pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage) {
+    let fnCount = state.fnMetas.len()
+    // Initialize base effects for every function.
+    for fnId in 0..fnCount {
+        let meta = state.fnMetas.at(fnId)
+        var effects = meta.directEffects
+        if meta.isInterfaceMethod {
+            let bound = mayBoundBits(meta.annotations)
+            var allowed = effectBitsFromBound(bound)
+            if !hasAnnotationKind(meta.annotations, .NoPanic) || bound.mayPanic {
+                allowed = addEffect(allowed, effectMayPanic)
+            }
+            effects = allowed
+        } else if meta.isExtern {
+            if meta.abi == HirAbi.C {
+                effects = effectAllocates | effectMayPanic | effectMayBlock |
+                    effectReadsMemory | effectWritesMemory | effectForeignCall
+            } else {
+                let extName = String.from(meta.qualifiedName.view())
+                effects = mergeEffectBits(
+                    effects,
+                    externalEffectsForName(state, extName.view()),
+                )
+                if hasAnnotationKind(meta.annotations, .May) {
+                    effects = mergeEffectBits(
+                        effects,
+                        effectBitsFromBound(mayBoundBits(meta.annotations)),
+                    )
+                }
+                if !hasAnnotationKind(meta.annotations, .NoPanic) &&
+                    !hasAnnotationKind(meta.annotations, .Requires) {
+                    effects = addEffect(effects, effectMayPanic)
+                }
+            }
+        }
+        var metaMut = state.fnMetas.atMut(fnId)
+        metaMut.effects = effects
+    }
+    // Monotone fixed-point propagation along call edges.
+    var iteration: USize = 0
+    var changed = true
+    while changed && iteration < fnCount + 2 {
+        changed = false
+        var fnId: USize = 0
+        while fnId < fnCount {
+            var merged = state.fnMetas.at(fnId).effects
+            let callCount = state.fnMetas.at(fnId).calls.len()
+            var c: USize = 0
+            while c < callCount {
+                let calleeId = state.fnMetas.at(fnId).calls.at(c)
+                if calleeId < fnCount {
+                    let calleeEffects = state.fnMetas.at(calleeId).effects
+                    let next = merged | calleeEffects
+                    if next != merged {
+                        merged = next
+                    }
+                }
+                c += 1
+            }
+            if merged != state.fnMetas.at(fnId).effects {
+                var metaMut = state.fnMetas.atMut(fnId)
+                metaMut.effects = merged
+                changed = true
+            }
+            fnId += 1
+        }
+        iteration += 1
+    }
+    // Check declared requirements (skip builtin stdlib modules, matching Stage 0).
+    var fnId: USize = 0
+    while fnId < fnCount {
+        let meta = state.fnMetas.at(fnId)
+        let isBuiltinModule = meta.moduleId < package.modules.len() &&
+            package.modules.at(meta.moduleId).builtin
+        if !isBuiltinModule && !meta.isInterfaceMethod && !meta.isExtern &&
+            (hasAnnotationKind(meta.annotations, .NoAlloc) ||
+                hasAnnotationKind(meta.annotations, .NoPanic) ||
+                hasAnnotationKind(meta.annotations, .NoBlock) ||
+                hasAnnotationKind(meta.annotations, .Pure) ||
+                hasAnnotationKind(meta.annotations, .Total)) {
+            let effects = meta.effects
+            if hasAnnotationKind(meta.annotations, .NoAlloc) &&
+                hasEffect(effects, effectAllocates) {
+                var message = String.from("@NoAlloc function ")
+                message.push(meta.name.view())
+                message.push(" reaches Alloc effect")
+                let siteSpan = effectViolationSpan(state, meta, effectAllocates)
+                semaError(mut state, .NoAllocViolation, message.view(), "effect", siteSpan)
+            }
+            if hasAnnotationKind(meta.annotations, .NoPanic) &&
+                hasEffect(effects, effectMayPanic) {
+                var message = String.from("@NoPanic function ")
+                message.push(meta.name.view())
+                message.push(" reaches Panic effect")
+                let siteSpan = effectViolationSpan(state, meta, effectMayPanic)
+                semaError(mut state, .NoPanicViolation, message.view(), "effect", siteSpan)
+            }
+            if hasAnnotationKind(meta.annotations, .NoBlock) &&
+                hasEffect(effects, effectMayBlock) {
+                var message = String.from("@NoBlock function ")
+                message.push(meta.name.view())
+                message.push(" reaches Block effect")
+                let siteSpan = effectViolationSpan(state, meta, effectMayBlock)
+                semaError(mut state, .NoBlockViolation, message.view(), "effect", siteSpan)
+            }
+            let pureForbidden = effectAllocates | effectWritesMemory | effectMayBlock |
+                effectAsync | effectForeignCall
+            if hasAnnotationKind(meta.annotations, .Pure) &&
+                (effects & pureForbidden) != 0 {
+                var message = String.from("@Pure function ")
+                message.push(meta.name.view())
+                message.push(" reaches forbidden effect")
+                let siteSpan = effectViolationSpan(state, meta, pureForbidden)
+                semaError(mut state, .PureViolation, message.view(), "effect", siteSpan)
+            }
+            if hasAnnotationKind(meta.annotations, .Total) {
+                var recursive = false
+                var callsNonTotal = false
+                for c in 0..meta.calls.len() {
+                    let calleeId = meta.calls.at(c)
+                    if calleeId == fnId {
+                        recursive = true
+                    } else if calleeId < state.fnMetas.len() {
+                        let callee = state.fnMetas.at(calleeId)
+                        if !callee.isExtern && !callee.isInterfaceMethod &&
+                            !hasAnnotationKind(callee.annotations, .Total) {
+                            callsNonTotal = true
+                        }
+                    }
+                }
+                if recursive || callsNonTotal {
+                    var message = String.from("@Total violation in function ")
+                    message.push(meta.name.view())
+                    semaError(
+                        mut state,
+                        .EffectBoundExceeded,
+                        message.view(),
+                        "effect",
+                        meta.span,
+                    )
+                }
+            }
+        }
+        fnId += 1
+    }
+    // Implementation effects must stay within their interface method allowance.
+    for implIndex in 0..state.hir.impls.len() {
+        let record = state.hir.impls.at(implIndex)
+        if !record.hasInterface || record.interfaceDecl == noHirDecl {
+            continue
+        }
+        for m in 0..record.methods.len() {
+            let implFnId = record.methods.at(m)
+            if implFnId >= state.fnMetas.len() {
+                continue
+            }
+            let implMeta = state.fnMetas.at(implFnId)
+            if implMeta.moduleId < package.modules.len() &&
+                package.modules.at(implMeta.moduleId).builtin {
+                continue
+            }
+            let implName = String.from(implMeta.name.view())
+            for i in 0..state.methods.len() {
+                let interfaceMethod = state.methods.at(i)
+                if interfaceMethod.isInterfaceMethod &&
+                    interfaceMethod.ownerDecl == record.interfaceDecl &&
+                    interfaceMethod.name.view() == implName.view() {
+                    let allowedFnId = interfaceMethod.fnId
+                    if allowedFnId < state.fnMetas.len() {
+                        let allowed = state.fnMetas.at(allowedFnId).effects
+                        let actual = implMeta.effects
+                        if (actual & ~allowed) != 0 {
+                            var message = String.from("implementation ")
+                            message.push(implName.view())
+                            message.push(" exceeds interface method effect upper bound")
+                            let siteSpan = effectViolationSpan(state, implMeta, actual & ~allowed)
+                            semaError(
+                                mut state,
+                                .EffectBoundExceeded,
+                                message.view(),
+                                "effect",
+                                siteSpan,
+                            )
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+pub struct ContractFact {
+    pub lhs: String
+    pub op: U8
+    pub rhs: String
+}
+struct ContractPath {
+    conditions: Vec<ContractFact>
+    postFacts: Vec<ContractFact>
+    returnTerm: String
+    hasReturnTerm: Bool
+}
+fun contractTermText(arena: AstArena, nodeId: NodeId) -> String {
+    if nodeId == noNode {
+        return String.empty()
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Name(name) => return String.from(name.name.view())
+        .Literal(literal) => return String.from(literal.raw.view())
+        .Field(field) => {
+            var out = String.from(contractTermText(arena, field.object).view())
+            out.pushChar('.')
+            out.push(field.name.name.view())
+            return move out
+        }
+        .Call(call) => {
+            var out = String.from(contractTermText(arena, call.callee).view())
+            out.pushChar('(')
+            for i in 0..call.arguments.len() {
+                if i != 0 {
+                    out.pushChar(',')
+                }
+                out.push(contractTermText(arena, call.arguments.at(i)).view())
+            }
+            out.pushChar(')')
+            return move out
+        }
+        .Paren(operand) => return contractTermText(arena, operand.operand)
+        .Unary(unary) => {
+            var out = String.from(unaryPrefix(unary.op).view())
+            out.push(contractTermText(arena, unary.operand).view())
+            return move out
+        }
+        .Binary(binary) => {
+            var out = String.from(contractTermText(arena, binary.left).view())
+            out.push(contractTermBinaryOp(binary.op).view())
+            out.push(contractTermText(arena, binary.right).view())
+            return move out
+        }
+        _ => return String.empty()
+    }
+    return String.empty()
+}
+fun unaryPrefix(op: UnaryOperator) -> String {
+    if op == UnaryOperator.Negate {
+        return String.from("-")
+    }
+    if op == UnaryOperator.BitwiseNot {
+        return String.from("~")
+    }
+    return String.from("!")
+}
+fun contractTermBinaryOp(op: BinaryOperator) -> String {
+    if op == BinaryOperator.Add {
+        return String.from("+")
+    }
+    if op == BinaryOperator.Subtract {
+        return String.from("-")
+    }
+    if op == BinaryOperator.Multiply {
+        return String.from("*")
+    }
+    if op == BinaryOperator.Divide {
+        return String.from("/")
+    }
+    if op == BinaryOperator.Remainder {
+        return String.from("%")
+    }
+    return String.from("?")
+}
+fun parseConditionFacts(
+    arena: AstArena,
+    nodeId: NodeId,
+    mut facts: Vec<ContractFact>,
+) {
+    if nodeId == noNode {
+        return
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Paren(operand) => {
+            parseConditionFacts(arena, operand.operand, mut facts)
+        }
+        .Binary(binary) => {
+            if binary.op == BinaryOperator.LogicalAnd {
+                parseConditionFacts(arena, binary.left, mut facts)
+                parseConditionFacts(arena, binary.right, mut facts)
+            } else if binary.op == BinaryOperator.Implication {
+                // Implication contracts are accepted conservatively.
+            } else if binary.op == BinaryOperator.Equal || binary.op == BinaryOperator.NotEqual ||
+                binary.op == BinaryOperator.Less || binary.op == BinaryOperator.LessEqual ||
+                binary.op == BinaryOperator.Greater || binary.op == BinaryOperator.GreaterEqual {
+                var opCode: U8 = 0
+                if binary.op == BinaryOperator.Equal {
+                    opCode = 0
+                } else if binary.op == BinaryOperator.NotEqual {
+                    opCode = 1
+                } else if binary.op == BinaryOperator.Less {
+                    opCode = 2
+                } else if binary.op == BinaryOperator.LessEqual {
+                    opCode = 3
+                } else if binary.op == BinaryOperator.Greater {
+                    opCode = 4
+                } else {
+                    opCode = 5
+                }
+                let lhsText = contractTermText(arena, binary.left)
+                let rhsText = contractTermText(arena, binary.right)
+                if lhsText.len() > 0 && rhsText.len() > 0 {
+                    facts.push(ContractFact {
+                        lhs: move lhsText,
+                        op: opCode,
+                        rhs: move rhsText,
+                    })
+                }
+            }
+        }
+        .Call(call) => {
+            let callee = arena.exprs.at(call.callee)
+            match callee.kind {
+        .Field(field) => {
+                    if field.name.name.view() == "hasSlot" {
+                        var predicate = String.from("hasSlot(")
+                        predicate.push(contractTermText(arena, field.object).view())
+                        for i in 0..call.arguments.len() {
+                            predicate.pushChar(',')
+                            predicate.push(contractTermText(arena, call.arguments.at(i)).view())
+                        }
+                        predicate.pushChar(')')
+                        facts.push(ContractFact {
+                            lhs: move predicate,
+                            op: 0,
+                            rhs: String.from("true"),
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+fun complementOp(op: U8) -> U8 {
+    if op == 0 {
+        return 1
+    }
+    if op == 1 {
+        return 0
+    }
+    if op == 2 {
+        return 5
+    }
+    if op == 5 {
+        return 2
+    }
+    if op == 3 {
+        return 4
+    }
+    if op == 4 {
+        return 3
+    }
+    return op
+}
+pub fun factsContradict(facts: Vec<ContractFact>) -> Bool {
+    for i in 0..facts.len() {
+        for j in 0..facts.len() {
+            let left = facts.at(i)
+            let right = facts.at(j)
+            if left.lhs.view() == right.lhs.view() && left.rhs.view() == right.rhs.view() &&
+                left.op != right.op && complementOp(left.op) == right.op {
+                return true
+            }
+        }
+    }
+    return false
+}
+struct NormalizedFact {
+    lhs: String
+    op: U8
+    rhs: String
+}
+fun normalizeFact(fact: ContractFact) -> NormalizedFact {
+    var op = fact.op
+    var lhs = String.from(fact.lhs.view())
+    var rhs = String.from(fact.rhs.view())
+    if op == 4 {
+        op = 2
+        let temp = String.from(lhs.view())
+        lhs = move rhs
+        rhs = move temp
+    } else if op == 5 {
+        op = 3
+        let temp = String.from(lhs.view())
+        lhs = move rhs
+        rhs = move temp
+    }
+    return NormalizedFact {
+        lhs: move lhs,
+        op: op,
+        rhs: move rhs,
+    }
+}
+fun normalizedFactEquals(left: NormalizedFact, right: NormalizedFact) -> Bool {
+    if left.lhs.view() != right.lhs.view() || left.rhs.view() != right.rhs.view() {
+        return false
+    }
+    if left.op == right.op {
+        return true
+    }
+    if (left.op == 0 && right.op == 0) {
+        return true
+    }
+    return false
+}
+pub fun factEntailed(assumptions: Vec<ContractFact>, goal: ContractFact) -> Bool {
+    let goalNorm = normalizeFact(goal)
+    if goalNorm.lhs.view() == goalNorm.rhs.view() {
+        return goalNorm.op == 0 || goalNorm.op == 3
+    }
+    for i in 0..assumptions.len() {
+        let assumptionNorm = normalizeFact(assumptions.at(i))
+        if normalizedFactEquals(assumptionNorm, goalNorm) {
+            return true
+        }
+    }
+    // Simple constant bound propagation for x <= const / x >= const.
+    var lowerBound: I64 = -9223372036854775807
+    var upperBound: I64 = 9223372036854775807
+    var hasLower = false
+    var hasUpper = false
+    for i in 0..assumptions.len() {
+        let norm = normalizeFact(assumptions.at(i))
+        if norm.lhs.view() == goalNorm.lhs.view() {
+            match parseI64Text(norm.rhs.view()) {
+                Some(number) => {
+                    if norm.op == 0 {
+                        if !hasLower || number > lowerBound {
+                            lowerBound = number
+                            hasLower = true
+                        }
+                        if !hasUpper || number < upperBound {
+                            upperBound = number
+                            hasUpper = true
+                        }
+                    } else if norm.op == 3 {
+                        if !hasUpper || number < upperBound {
+                            upperBound = number
+                            hasUpper = true
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if norm.rhs.view() == goalNorm.lhs.view() {
+            match parseI64Text(norm.lhs.view()) {
+                Some(number) => {
+                    if norm.op == 0 {
+                        if !hasLower || number > lowerBound {
+                            lowerBound = number
+                            hasLower = true
+                        }
+                        if !hasUpper || number < upperBound {
+                            upperBound = number
+                            hasUpper = true
+                        }
+                    } else if norm.op == 3 {
+                        if !hasLower || number > lowerBound {
+                            lowerBound = number
+                            hasLower = true
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    match parseI64Text(goalNorm.rhs.view()) {
+        Some(target) => {
+            if goalNorm.op == 3 && hasUpper && upperBound <= target {
+                return true
+            }
+            if goalNorm.op == 0 && hasLower && hasUpper && lowerBound == target && upperBound == target {
+                return true
+            }
+        }
+        None => {}
+    }
+    return false
+}
+pub fun parseI64Text(text: Text) -> Option<I64> {
+    if text.len() == 0 {
+        return None
+    }
+    var index: USize = 0
+    var negative = false
+    if text.byteAt(0) == 45 {
+        negative = true
+        index = 1
+    }
+    if index >= text.len() {
+        return None
+    }
+    var value: I64 = 0
+    while index < text.len() {
+        let byte = text.byteAt(index)
+        if byte < 48 || byte > 57 {
+            return None
+        }
+        value = value * 10 + (byte - 48) as I64
+        index += 1
+    }
+    if negative {
+        return Some(-value)
+    }
+    return Some(value)
+}
+fun replaceTokenInText(text: Text, token: Text, replacement: Text) -> String {
+    if token.len() == 0 || replacement.len() == 0 {
+        return String.from(text)
+    }
+    var out = String.withCapacity(text.len() + replacement.len())
+    var i: USize = 0
+    while i < text.len() {
+        if i + token.len() <= text.len() && text.slice(i, i + token.len()) == token {
+            let beforeOk = i == 0 || !isIdentByte(text.byteAt(i - 1))
+            let afterIndex = i + token.len()
+            let afterOk = afterIndex >= text.len() || !isIdentByte(text.byteAt(afterIndex))
+            if beforeOk && afterOk {
+                out.push(replacement)
+                i += token.len()
+                continue
+            }
+        }
+        let byte = text.byteAt(i)
+        out.pushChar(Char.fromU32(byte as U32).unwrapOr('?'))
+        i += 1
+    }
+    return move out
+}
+fun isIdentByte(byte: U8) -> Bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) || byte == 95
+}
+fun substituteResultFact(fact: ContractFact, returnTerm: Text) -> ContractFact {
+    var goal = ContractFact {
+        lhs: replaceTokenInText(fact.lhs.view(), "result", returnTerm),
+        op: fact.op,
+        rhs: replaceTokenInText(fact.rhs.view(), "result", returnTerm),
+    }
+    return move goal
+}
+fun negateConditionFacts(facts: Vec<ContractFact>) -> Vec<ContractFact> {
+    var result = Vec::<ContractFact>.withCapacity(facts.len())
+    for i in 0..facts.len() {
+        let fact = facts.at(i)
+        result.push(ContractFact {
+            lhs: String.from(fact.lhs.view()),
+            op: complementOp(fact.op),
+            rhs: String.from(fact.rhs.view()),
+        })
+    }
+    return move result
+}
+fun appendFacts(mut target: Vec<ContractFact>, source: Vec<ContractFact>) {
+    for i in 0..source.len() {
+        let fact = source.at(i)
+        target.push(ContractFact {
+            lhs: String.from(fact.lhs.view()),
+            op: fact.op,
+            rhs: String.from(fact.rhs.view()),
+        })
+    }
+}
+fun walkContractStatement(
+    arena: AstArena,
+    statementId: StmtId,
+    mut conditions: Vec<ContractFact>,
+    mut postFacts: Vec<ContractFact>,
+    mut paths: Vec<ContractPath>,
+) -> Bool {
+    if statementId == noStmt {
+        return true
+    }
+    let statement = arena.statement(statementId)
+    match statement.kind {
+        .Return(returnStatement) => {
+            var path = ContractPath {
+                conditions: Vec::<ContractFact>.withCapacity(conditions.len()),
+                postFacts: Vec::<ContractFact>.withCapacity(postFacts.len()),
+                returnTerm: String.empty(),
+                hasReturnTerm: false,
+            }
+            appendFacts(mut path.conditions, conditions)
+            appendFacts(mut path.postFacts, postFacts)
+            if returnStatement.hasValue && returnStatement.value != noNode {
+                path.returnTerm = contractTermText(arena, returnStatement.value)
+                if path.returnTerm.len() > 0 {
+                    path.hasReturnTerm = true
+                }
+            }
+            paths.push(move path)
+            return false
+        }
+        .Assignment(assignment) => {
+            let targetText = contractTermText(arena, assignment.target)
+            let valueText = contractTermText(arena, assignment.value)
+            if targetText.len() > 0 && valueText.len() > 0 {
+                if assignment.op == AssignOperator.Assign {
+                    postFacts.push(ContractFact {
+                        lhs: String.from(targetText.view()),
+                        op: 0,
+                        rhs: String.from(valueText.view()),
+                    })
+                } else if assignment.op == AssignOperator.Add ||
+                    assignment.op == AssignOperator.AddWrapping {
+                    var rhs = String.from("old(")
+                    rhs.push(targetText.view())
+                    rhs.push(")+")
+                    rhs.push(valueText.view())
+                    postFacts.push(ContractFact {
+                        lhs: String.from(targetText.view()),
+                        op: 0,
+                        rhs: move rhs,
+                    })
+                } else if assignment.op == AssignOperator.Subtract ||
+                    assignment.op == AssignOperator.SubtractWrapping {
+                    var rhs = String.from("old(")
+                    rhs.push(targetText.view())
+                    rhs.push(")-")
+                    rhs.push(valueText.view())
+                    postFacts.push(ContractFact {
+                        lhs: String.from(targetText.view()),
+                        op: 0,
+                        rhs: move rhs,
+                    })
+                }
+            }
+            return true
+        }
+        .Expression(operand) => {
+            let expression = arena.exprs.at(operand.operand)
+            match expression.kind {
+                .If(ifExpr) => {
+                    var branchFacts = Vec::<ContractFact>.withCapacity(4)
+                    parseConditionFacts(arena, ifExpr.condition, mut branchFacts)
+                    var thenConditions = Vec::<ContractFact>.withCapacity(conditions.len() + branchFacts.len())
+                    appendFacts(mut thenConditions, conditions)
+                    appendFacts(mut thenConditions, branchFacts)
+                    var thenPost = Vec::<ContractFact>.withCapacity(postFacts.len())
+                    appendFacts(mut thenPost, postFacts)
+                    if ifExpr.thenBlock != noBlock {
+                        walkContractBlock(
+                            arena,
+                            ifExpr.thenBlock,
+                            mut thenConditions,
+                            mut thenPost,
+                            false,
+                            mut paths,
+                        )
+                    }
+                    var negatedFacts = negateConditionFacts(branchFacts)
+                    var elseConditions = Vec::<ContractFact>.withCapacity(conditions.len() + negatedFacts.len())
+                    appendFacts(mut elseConditions, conditions)
+                    appendFacts(mut elseConditions, negatedFacts)
+                    if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
+                        var elsePost = Vec::<ContractFact>.withCapacity(postFacts.len())
+                        appendFacts(mut elsePost, postFacts)
+                        walkContractBlock(
+                            arena,
+                            ifExpr.elseBlock,
+                            mut elseConditions,
+                            mut elsePost,
+                            false,
+                            mut paths,
+                        )
+                    }
+                    conditions = move elseConditions
+                    return true
+                }
+                _ => {}
+            }
+            return true
+        }
+        _ => return true
+    }
+    return true
+}
+fun walkContractBlock(
+    arena: AstArena,
+    blockId: BlockId,
+    mut conditions: Vec<ContractFact>,
+    mut postFacts: Vec<ContractFact>,
+    recordFallthrough: Bool,
+    mut paths: Vec<ContractPath>,
+) {
+    if blockId == noBlock {
+        return
+    }
+    let block = arena.block(blockId)
+    var continues = true
+    for i in 0..block.statements.len() {
+        if !continues {
+            break
+        }
+        let statementId = block.statements.at(i)
+        let next = walkContractStatement(
+            arena,
+            statementId,
+            mut conditions,
+            mut postFacts,
+            mut paths,
+        )
+        if !next {
+            continues = false
+            break
+        }
+        if i + 1 < block.statements.len() {
+            continue
+        }
+    }
+    if recordFallthrough && continues {
+        var path = ContractPath {
+            conditions: Vec::<ContractFact>.withCapacity(conditions.len()),
+            postFacts: Vec::<ContractFact>.withCapacity(postFacts.len()),
+            returnTerm: String.empty(),
+            hasReturnTerm: false,
+        }
+        appendFacts(mut path.conditions, conditions)
+        appendFacts(mut path.postFacts, postFacts)
+        paths.push(move path)
+    }
+}
+fun checkFunctionContractFromAnnotations(
+    mut state: SemaState,
+    arena: AstArena,
+    meta: FnMeta,
+    annotations: Vec<Annotation>,
+    bodyBlock: BlockId,
+) {
+    if !meta.hasBody || bodyBlock == noBlock {
+        return
+    }
+    var requiresFacts = Vec::<ContractFact>.withCapacity(4)
+    var ensuresFacts = Vec::<ContractFact>.withCapacity(4)
+    var requiresSpan = meta.span
+    var ensuresSpan = meta.span
+    var hasRequires = false
+    var hasEnsures = false
+    var hasEnsuresImplication = false
+    for i in 0..annotations.len() {
+        let annItem = annotations.at(i)
+        let annName = annItem.name.name.view()
+        if annName == "Requires" {
+            hasRequires = true
+            requiresSpan = annItem.span
+            for a in 0..annItem.arguments.len() {
+                parseConditionFacts(arena, annItem.arguments.at(a), mut requiresFacts)
+            }
+        } else if annName == "Ensures" {
+            hasEnsures = true
+            ensuresSpan = annItem.span
+            for a in 0..annItem.arguments.len() {
+                let argExpr = arena.exprs.at(annItem.arguments.at(a))
+                match argExpr.kind {
+                    .Binary(binary) => {
+                        if binary.op == BinaryOperator.Implication {
+                            hasEnsuresImplication = true
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                parseConditionFacts(arena, annItem.arguments.at(a), mut ensuresFacts)
+            }
+        }
+    }
+    if !hasRequires && !hasEnsures {
+        return
+    }
+    if factsContradict(requiresFacts) {
+        semaError(
+            mut state,
+            .ContractViolation,
+            "contradictory @Requires preconditions",
+            "contract",
+            requiresSpan,
+        )
+    }
+    if !hasEnsures || ensuresFacts.len() == 0 {
+        if hasEnsuresImplication {
+            // Implication-only contracts are accepted conservatively.
+        }
+        return
+    }
+    var paths = Vec::<ContractPath>.withCapacity(4)
+    var initialConditions = Vec::<ContractFact>.withCapacity(0)
+    var initialPost = Vec::<ContractFact>.withCapacity(0)
+    walkContractBlock(
+        arena,
+        bodyBlock,
+        mut initialConditions,
+        mut initialPost,
+        true,
+        mut paths,
+    )
+    if paths.len() == 0 {
+        return
+    }
+    for p in 0..paths.len() {
+        let path = paths.at(p)
+        var assumptions = Vec::<ContractFact>.withCapacity(
+            requiresFacts.len() + path.conditions.len() + path.postFacts.len(),
+        )
+        appendFacts(mut assumptions, requiresFacts)
+        appendFacts(mut assumptions, path.conditions)
+        appendFacts(mut assumptions, path.postFacts)
+        for f in 0..ensuresFacts.len() {
+            let origGoal = ensuresFacts.at(f)
+            var goal = ContractFact {
+                lhs: String.from(origGoal.lhs.view()),
+                op: origGoal.op,
+                rhs: String.from(origGoal.rhs.view()),
+            }
+            if goal.lhs.view() == "result" || goal.rhs.view() == "result" ||
+                goal.lhs.view().contains("result") || goal.rhs.view().contains("result") {
+                if path.hasReturnTerm {
+                    goal = substituteResultFact(goal, path.returnTerm.view())
+                }
+            }
+            if !factEntailed(assumptions, goal) {
+                var message = String.from("unproven @Ensures contract in function ")
+                message.push(meta.name.view())
+                semaError(
+                    mut state,
+                    .ContractViolation,
+                    message.view(),
+                    "contract",
+                    ensuresSpan,
+                )
+                break
+            }
+        }
+    }
+}
+pub fun checkContracts(mut state: SemaState, package: ResolvedPackage) {
+    var fnId: USize = 0
+    while fnId < state.fnMetas.len() {
+        let meta = state.fnMetas.at(fnId)
+        if meta.hasBody && !meta.isExample && !meta.isDestroy {
+            let moduleId = meta.moduleId
+            if moduleId < package.modules.len() && meta.astItemIndex < package.modules.at(moduleId).ast.items.len() {
+                setCurrentModule(mut state, package, moduleId)
+                let arena = package.modules.at(moduleId).arena
+                let itemId = package.modules.at(moduleId).ast.items.at(meta.astItemIndex)
+                let item = arena.item(itemId)
+                match item.declaration {
+                    .Function(function) => {
+                        checkFunctionContractFromAnnotations(
+                            mut state,
+                            arena,
+                            meta,
+                            item.annotations,
+                            function.body,
+                        )
+                    }
+                    .Impl(implementation) => {
+                        if meta.astMemberIndex < implementation.members.len() {
+                            let member = implementation.members.at(meta.astMemberIndex)
+                            checkFunctionContractFromAnnotations(
+                                mut state,
+                                arena,
+                                meta,
+                                member.annotations,
+                                meta.astBlockId,
+                            )
+                        }
+                    }
+                    .Interface(interfaceDecl) => {
+                        if meta.astMemberIndex < interfaceDecl.members.len() {
+                            let member = interfaceDecl.members.at(meta.astMemberIndex)
+                            checkFunctionContractFromAnnotations(
+                                mut state,
+                                arena,
+                                meta,
+                                member.annotations,
+                                meta.astBlockId,
+                            )
+                        }
+                    }
+                    .Foreign(_) => {}
+                    _ => {}
+                }
+            }
+        }
+        fnId += 1
+    }
+}
