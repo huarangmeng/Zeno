@@ -8,13 +8,12 @@
 #include <limits>
 #include <type_traits>
 
-static_assert(ZENO_STAGE0_COLLECTIONS_ABI_VERSION == 1u);
-static_assert(std::is_standard_layout_v<zeno_stage0_collection_allocator>);
-static_assert(std::is_standard_layout_v<zeno_stage0_vector>);
-static_assert(std::is_standard_layout_v<zeno_stage0_string_buffer>);
-static_assert(std::is_standard_layout_v<zeno_stage0_box>);
-static_assert(std::is_trivially_copyable_v<zeno_stage0_vector>);
-static_assert(std::is_trivially_copyable_v<zeno_stage0_box>);
+static_assert(ZENO_RUNTIME_COLLECTIONS_ABI_VERSION == 1u);
+static_assert(std::is_standard_layout_v<zeno_runtime_collection_allocator>);
+static_assert(std::is_standard_layout_v<zeno_runtime_vector>);
+static_assert(std::is_standard_layout_v<zeno_runtime_box>);
+static_assert(std::is_trivially_copyable_v<zeno_runtime_vector>);
+static_assert(std::is_trivially_copyable_v<zeno_runtime_box>);
 
 namespace {
 
@@ -53,7 +52,7 @@ void *trackingAllocate(void *opaque, size_t size, size_t alignment) noexcept {
     }
     base_size += alignment;
   }
-  void *base = zeno_stage0_allocator_allocate(base_size, alignment);
+  void *base = zeno_runtime_allocator_allocate(base_size, alignment);
   if (base == nullptr) {
     return nullptr;
   }
@@ -79,7 +78,7 @@ void trackingDeallocate(void *opaque,
     if (record.pointer == pointer) {
       assert(record.size == size);
       assert(record.alignment == alignment);
-      zeno_stage0_allocator_deallocate(record.base, record.base_size,
+      zeno_runtime_allocator_deallocate(record.base, record.base_size,
                                        alignment);
       record = AllocationRecord{};
       ++tracking->deallocation_calls;
@@ -90,9 +89,9 @@ void trackingDeallocate(void *opaque,
   assert(false && "deallocation of an unknown pointer");
 }
 
-zeno_stage0_collection_allocator allocatorFor(
+zeno_runtime_collection_allocator allocatorFor(
     TrackingAllocator *tracking) noexcept {
-  return zeno_stage0_collection_allocator{
+  return zeno_runtime_collection_allocator{
       tracking, trackingAllocate, trackingDeallocate};
 }
 
@@ -104,91 +103,86 @@ void assertZeroed(const void *object, size_t size) {
 }
 
 void testAllocatorContractAndInvalidArguments() {
-  zeno_stage0_collection_allocator defaults{};
-  zeno_stage0_collection_allocator_default(&defaults);
+  zeno_runtime_collection_allocator defaults{};
+  zeno_runtime_collection_allocator_default(&defaults);
   assert(defaults.allocate != nullptr);
   assert(defaults.deallocate != nullptr);
-  zeno_stage0_collection_allocator_default(nullptr);
+  zeno_runtime_collection_allocator_default(nullptr);
 
-  const zeno_stage0_collection_allocator invalid{};
-  zeno_stage0_vector vector{};
-  assert(zeno_stage0_vector_init(nullptr, 1, 1, &defaults) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-  assert(zeno_stage0_vector_init(&vector, 1, 3, &defaults) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
+  const zeno_runtime_collection_allocator invalid{};
+  zeno_runtime_vector vector{};
+  assert(zeno_runtime_vector_init(nullptr, 1, 1, &defaults) ==
+         ZENO_RUNTIME_COLLECTION_INVALID_ARGUMENT);
+  assert(zeno_runtime_vector_init(&vector, 1, 3, &defaults) ==
+         ZENO_RUNTIME_COLLECTION_INVALID_ARGUMENT);
   assertZeroed(&vector, sizeof(vector));
-  assert(zeno_stage0_vector_init(&vector, 1, 1, &invalid) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
+  assert(zeno_runtime_vector_init(&vector, 1, 1, &invalid) ==
+         ZENO_RUNTIME_COLLECTION_INVALID_ARGUMENT);
 
-  zeno_stage0_box box{};
+  zeno_runtime_box box{};
   uint64_t value = 7;
-  assert(zeno_stage0_box_init_copy(&box, &value, sizeof(value), 0,
+  assert(zeno_runtime_box_init_copy(&box, &value, sizeof(value), 0,
                                    &defaults) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-  assert(zeno_stage0_box_init_copy(&box, nullptr, sizeof(value), 8,
+         ZENO_RUNTIME_COLLECTION_INVALID_ARGUMENT);
+  assert(zeno_runtime_box_init_copy(&box, nullptr, sizeof(value), 8,
                                    &defaults) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
+         ZENO_RUNTIME_COLLECTION_INVALID_ARGUMENT);
 }
 
 void testDefaultEntryPoints() {
-  zeno_stage0_vector vector{};
-  assert(zeno_stage0_vector_init_default(&vector, sizeof(uint32_t),
+  zeno_runtime_vector vector{};
+  assert(zeno_runtime_vector_init_default(&vector, sizeof(uint32_t),
                                          alignof(uint32_t)) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  zeno_stage0_vector_drop(&vector);
-
-  zeno_stage0_string_buffer string{};
-  assert(zeno_stage0_string_buffer_init_default(&string) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  zeno_stage0_string_buffer_drop(&string);
+         ZENO_RUNTIME_COLLECTION_OK);
+  zeno_runtime_vector_drop(&vector);
 
   const uint32_t value = 42;
-  zeno_stage0_box box{};
-  assert(zeno_stage0_box_init_copy_default(
+  zeno_runtime_box box{};
+  assert(zeno_runtime_box_init_copy_default(
              &box, &value, sizeof(value), alignof(uint32_t)) ==
-         ZENO_STAGE0_COLLECTION_OK);
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(*static_cast<const uint32_t *>(box.data) == value);
-  zeno_stage0_box_drop(&box);
+  zeno_runtime_box_drop(&box);
 }
 
 void testVector() {
   TrackingAllocator tracking{};
   const auto allocator = allocatorFor(&tracking);
-  zeno_stage0_vector vector{};
-  assert(zeno_stage0_vector_init(&vector, sizeof(uint64_t), 64, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(zeno_stage0_vector_reserve(&vector, 8) ==
-         ZENO_STAGE0_COLLECTION_OK);
+  zeno_runtime_vector vector{};
+  assert(zeno_runtime_vector_init(&vector, sizeof(uint64_t), 64, &allocator) ==
+         ZENO_RUNTIME_COLLECTION_OK);
+  assert(zeno_runtime_vector_reserve(&vector, 8) ==
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(vector.capacity == 8);
   assert(reinterpret_cast<uintptr_t>(vector.data) % 64 == 0);
   for (uint64_t value = 10; value < 18; ++value) {
-    assert(zeno_stage0_vector_push(&vector, &value) ==
-           ZENO_STAGE0_COLLECTION_OK);
+    assert(zeno_runtime_vector_push(&vector, &value) ==
+           ZENO_RUNTIME_COLLECTION_OK);
   }
 
   const auto *old_data = vector.data;
   const void *aliased_element = vector.data + 3 * sizeof(uint64_t);
-  assert(zeno_stage0_vector_push(&vector, aliased_element) ==
-         ZENO_STAGE0_COLLECTION_OK);
+  assert(zeno_runtime_vector_push(&vector, aliased_element) ==
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(vector.data != old_data);
   assert(vector.length == 9);
   assert(reinterpret_cast<const uint64_t *>(vector.data)[8] == 13);
 
   const size_t calls_before_reserve = tracking.allocation_calls;
-  assert(zeno_stage0_vector_try_reserve(&vector, 20) ==
-         ZENO_STAGE0_COLLECTION_OK);
+  assert(zeno_runtime_vector_try_reserve(&vector, 20) ==
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(tracking.allocation_calls == calls_before_reserve + 1);
   const size_t calls_after_reserve = tracking.allocation_calls;
   while (vector.length < 29) {
     const uint64_t value = vector.length;
-    assert(zeno_stage0_vector_push(&vector, &value) ==
-           ZENO_STAGE0_COLLECTION_OK);
+    assert(zeno_runtime_vector_push(&vector, &value) ==
+           ZENO_RUNTIME_COLLECTION_OK);
   }
   assert(tracking.allocation_calls == calls_after_reserve);
 
-  zeno_stage0_vector clone{};
-  assert(zeno_stage0_vector_clone_bytes(&vector, &clone, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
+  zeno_runtime_vector clone{};
+  assert(zeno_runtime_vector_clone_bytes(&vector, &clone, &allocator) ==
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(clone.data != vector.data);
   assert(clone.length == vector.length);
   assert(std::memcmp(clone.data, vector.data,
@@ -199,110 +193,53 @@ void testVector() {
   uint8_t *stable_data = vector.data;
   const size_t stable_capacity = vector.capacity;
   tracking.fail_at_call = tracking.allocation_calls;
-  assert(zeno_stage0_vector_reserve(&vector, stable_capacity + 1000) ==
-         ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY);
+  assert(zeno_runtime_vector_reserve(&vector, stable_capacity + 1000) ==
+         ZENO_RUNTIME_COLLECTION_OUT_OF_MEMORY);
   assert(vector.data == stable_data);
   assert(vector.capacity == stable_capacity);
 
   const size_t unused_offset = vector.length * vector.element_size;
   assert(unused_offset < vector.allocation_size);
   const size_t stable_length = vector.length;
-  assert(zeno_stage0_vector_push(&vector, vector.data + unused_offset) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
+  assert(zeno_runtime_vector_push(&vector, vector.data + unused_offset) ==
+         ZENO_RUNTIME_COLLECTION_INVALID_ARGUMENT);
   assert(vector.length == stable_length);
 
-  zeno_stage0_vector overflow{};
-  assert(zeno_stage0_vector_init(&overflow, 2, 1, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(zeno_stage0_vector_reserve(
+  zeno_runtime_vector overflow{};
+  assert(zeno_runtime_vector_init(&overflow, 2, 1, &allocator) ==
+         ZENO_RUNTIME_COLLECTION_OK);
+  assert(zeno_runtime_vector_reserve(
              &overflow, std::numeric_limits<size_t>::max()) ==
-         ZENO_STAGE0_COLLECTION_OVERFLOW);
+         ZENO_RUNTIME_COLLECTION_OVERFLOW);
 
-  zeno_stage0_vector zero_sized{};
-  assert(zeno_stage0_vector_init(&zero_sized, 0, 32, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(zeno_stage0_vector_push(&zero_sized, nullptr) ==
-         ZENO_STAGE0_COLLECTION_OK);
+  zeno_runtime_vector zero_sized{};
+  assert(zeno_runtime_vector_init(&zero_sized, 0, 32, &allocator) ==
+         ZENO_RUNTIME_COLLECTION_OK);
+  assert(zeno_runtime_vector_push(&zero_sized, nullptr) ==
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(zero_sized.length == 1 && zero_sized.data == nullptr);
   zero_sized.length = std::numeric_limits<size_t>::max();
   zero_sized.capacity = std::numeric_limits<size_t>::max();
-  assert(zeno_stage0_vector_try_reserve(&zero_sized, 1) ==
-         ZENO_STAGE0_COLLECTION_OVERFLOW);
+  assert(zeno_runtime_vector_try_reserve(&zero_sized, 1) ==
+         ZENO_RUNTIME_COLLECTION_OVERFLOW);
 
-  zeno_stage0_vector_drop(&zero_sized);
-  zeno_stage0_vector_drop(&overflow);
-  zeno_stage0_vector_drop(&clone);
-  zeno_stage0_vector_drop(&vector);
-  zeno_stage0_vector_drop(&vector);
+  zeno_runtime_vector_drop(&zero_sized);
+  zeno_runtime_vector_drop(&overflow);
+  zeno_runtime_vector_drop(&clone);
+  zeno_runtime_vector_drop(&vector);
+  zeno_runtime_vector_drop(&vector);
   assertZeroed(&vector, sizeof(vector));
   assert(tracking.live_allocations == 0);
 
   TrackingAllocator misaligned{};
   auto bad_allocator = allocatorFor(&misaligned);
-  assert(zeno_stage0_vector_init(&vector, 8, 64, &bad_allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
+  assert(zeno_runtime_vector_init(&vector, 8, 64, &bad_allocator) ==
+         ZENO_RUNTIME_COLLECTION_OK);
   misaligned.misalign_next = true;
-  assert(zeno_stage0_vector_reserve(&vector, 1) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
+  assert(zeno_runtime_vector_reserve(&vector, 1) ==
+         ZENO_RUNTIME_COLLECTION_INVALID_ARGUMENT);
   assert(vector.data == nullptr && misaligned.live_allocations == 0);
-  zeno_stage0_vector_drop(&vector);
-}
-
-void testStringBuffer() {
-  TrackingAllocator tracking{};
-  const auto allocator = allocatorFor(&tracking);
-  zeno_stage0_string_buffer string{};
-  assert(zeno_stage0_string_buffer_init(&string, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  const uint8_t initial[] = {'a', 0, 'b', 'c', 'd', 'e', 'f', 'g'};
-  assert(zeno_stage0_string_buffer_push(&string, initial, sizeof(initial)) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(string.length == sizeof(initial));
-  const uint8_t *old_data = string.data;
-  assert(zeno_stage0_string_buffer_push(&string, string.data, string.length) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(string.data != old_data);
-  assert(string.length == 2 * sizeof(initial));
-  assert(std::memcmp(string.data, initial, sizeof(initial)) == 0);
-  assert(std::memcmp(string.data + sizeof(initial), initial,
-                     sizeof(initial)) == 0);
-  assert(zeno_stage0_string_buffer_push(&string, nullptr, 0) ==
-         ZENO_STAGE0_COLLECTION_OK);
-
-  zeno_stage0_string_buffer clone{};
-  assert(zeno_stage0_string_buffer_clone_bytes(&string, &clone, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(clone.data != string.data);
-  assert(clone.length == string.length);
-  assert(std::memcmp(clone.data, string.data, string.length) == 0);
-
-  uint8_t *stable_data = string.data;
-  const size_t stable_capacity = string.capacity;
-  tracking.fail_at_call = tracking.allocation_calls;
-  assert(zeno_stage0_string_buffer_reserve(&string, stable_capacity + 100) ==
-         ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY);
-  assert(string.data == stable_data && string.capacity == stable_capacity);
-
-  assert(string.length < string.capacity);
-  assert(zeno_stage0_string_buffer_push(&string, string.data + string.length,
-                                        1) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-
-  uint8_t sentinel = 0;
-  zeno_stage0_string_buffer overflow{};
-  overflow.data = &sentinel;
-  overflow.length = std::numeric_limits<size_t>::max();
-  overflow.capacity = std::numeric_limits<size_t>::max();
-  overflow.allocation_size = std::numeric_limits<size_t>::max();
-  overflow.allocator = allocator;
-  assert(zeno_stage0_string_buffer_try_reserve(&overflow, 1) ==
-         ZENO_STAGE0_COLLECTION_OVERFLOW);
-  overflow = zeno_stage0_string_buffer{};
-
-  zeno_stage0_string_buffer_drop(&clone);
-  zeno_stage0_string_buffer_drop(&string);
-  zeno_stage0_string_buffer_drop(&string);
-  assert(tracking.live_allocations == 0);
+  zeno_runtime_vector_drop(&vector);
 }
 
 void testBox() {
@@ -313,43 +250,43 @@ void testBox() {
     uint64_t second;
   } value{11, 22};
 
-  zeno_stage0_box box{};
-  assert(zeno_stage0_box_init_copy(&box, &value, sizeof(value), 128,
+  zeno_runtime_box box{};
+  assert(zeno_runtime_box_init_copy(&box, &value, sizeof(value), 128,
                                    &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(reinterpret_cast<uintptr_t>(box.data) % 128 == 0);
   assert(std::memcmp(box.data, &value, sizeof(value)) == 0);
 
-  zeno_stage0_box clone{};
-  assert(zeno_stage0_box_clone_bytes(&box, &clone, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
+  zeno_runtime_box clone{};
+  assert(zeno_runtime_box_clone_bytes(&box, &clone, &allocator) ==
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(clone.data != box.data);
   assert(std::memcmp(clone.data, box.data, sizeof(value)) == 0);
 
-  zeno_stage0_box failed{};
+  zeno_runtime_box failed{};
   tracking.fail_at_call = tracking.allocation_calls;
-  assert(zeno_stage0_box_clone_bytes(&box, &failed, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY);
+  assert(zeno_runtime_box_clone_bytes(&box, &failed, &allocator) ==
+         ZENO_RUNTIME_COLLECTION_OUT_OF_MEMORY);
   assertZeroed(&failed, sizeof(failed));
   tracking.fail_at_call = kNeverFail;
 
-  zeno_stage0_box empty{};
-  assert(zeno_stage0_box_init_copy(&empty, nullptr, 0, 16, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
+  zeno_runtime_box empty{};
+  assert(zeno_runtime_box_init_copy(&empty, nullptr, 0, 16, &allocator) ==
+         ZENO_RUNTIME_COLLECTION_OK);
   assert(empty.data == nullptr && empty.size == 0);
 
-  zeno_stage0_box_drop(&empty);
-  zeno_stage0_box_drop(&clone);
-  zeno_stage0_box_drop(&box);
-  zeno_stage0_box_drop(&box);
+  zeno_runtime_box_drop(&empty);
+  zeno_runtime_box_drop(&clone);
+  zeno_runtime_box_drop(&box);
+  zeno_runtime_box_drop(&box);
   assert(tracking.live_allocations == 0);
 
   TrackingAllocator misaligned{};
   auto bad_allocator = allocatorFor(&misaligned);
   misaligned.misalign_next = true;
-  assert(zeno_stage0_box_init_copy(&box, &value, sizeof(value), 64,
+  assert(zeno_runtime_box_init_copy(&box, &value, sizeof(value), 64,
                                    &bad_allocator) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
+         ZENO_RUNTIME_COLLECTION_INVALID_ARGUMENT);
   assertZeroed(&box, sizeof(box));
   assert(misaligned.live_allocations == 0);
 }
@@ -360,8 +297,7 @@ int main() {
   testAllocatorContractAndInvalidArguments();
   testDefaultEntryPoints();
   testVector();
-  testStringBuffer();
   testBox();
-  std::puts("stage0 collections smoke test passed");
+  std::puts("zeno runtime collections smoke test passed");
   return 0;
 }

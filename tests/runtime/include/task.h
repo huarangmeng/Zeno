@@ -1,7 +1,7 @@
-#ifndef ZENO_STAGE0_TASK_H
-#define ZENO_STAGE0_TASK_H
+#ifndef ZENO_RUNTIME_TASK_H
+#define ZENO_RUNTIME_TASK_H
 
-#include "zeno_stage0_runtime.h"
+#include "zeno_runtime.h"
 
 #include <stdint.h>
 
@@ -9,29 +9,29 @@
 extern "C" {
 #endif
 
-typedef struct zeno_stage0_task zeno_stage0_task;
+typedef struct zeno_runtime_task zeno_runtime_task;
 
 #ifdef __cplusplus
-typedef int32_t (*zeno_stage0_task_entry)(void *context) noexcept;
+typedef int32_t (*zeno_runtime_task_entry)(void *context) noexcept;
 #else
-typedef int32_t (*zeno_stage0_task_entry)(void *context);
+typedef int32_t (*zeno_runtime_task_entry)(void *context);
 #endif
 
-enum zeno_stage0_task_status {
-  ZENO_STAGE0_TASK_OK = 0,
-  ZENO_STAGE0_TASK_INVALID_ARGUMENT = 1,
-  ZENO_STAGE0_TASK_RESOURCE_UNAVAILABLE = 2,
-  ZENO_STAGE0_TASK_TIMEOUT = 3,
-  ZENO_STAGE0_TASK_NOT_JOINABLE = 4,
-  ZENO_STAGE0_TASK_SELF_JOIN = 5,
-  ZENO_STAGE0_TASK_SYSTEM_ERROR = 6,
-  ZENO_STAGE0_TASK_CANCELLED = 7
+enum zeno_runtime_task_status {
+  ZENO_RUNTIME_TASK_OK = 0,
+  ZENO_RUNTIME_TASK_INVALID_ARGUMENT = 1,
+  ZENO_RUNTIME_TASK_RESOURCE_UNAVAILABLE = 2,
+  ZENO_RUNTIME_TASK_TIMEOUT = 3,
+  ZENO_RUNTIME_TASK_NOT_JOINABLE = 4,
+  ZENO_RUNTIME_TASK_SELF_JOIN = 5,
+  ZENO_RUNTIME_TASK_SYSTEM_ERROR = 6,
+  ZENO_RUNTIME_TASK_CANCELLED = 7
 };
 
-typedef struct zeno_stage0_task_result {
+typedef struct zeno_runtime_task_result {
   int32_t status;
   int32_t value;
-} zeno_stage0_task_result;
+} zeno_runtime_task_result;
 
 /*
  * A successful spawn returns one owning handle. A successful join or detach
@@ -41,34 +41,34 @@ typedef struct zeno_stage0_task_result {
  *
  * Control operations on the same handle must not be called concurrently.
  */
-ZENO_STAGE0_API int32_t
-zeno_stage0_task_spawn(zeno_stage0_task_entry entry,
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_spawn(zeno_runtime_task_entry entry,
                        void *context,
-                       zeno_stage0_task **out_task) ZENO_STAGE0_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.spawn");
+                       zeno_runtime_task **out_task) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.spawn");
 
-ZENO_STAGE0_API int32_t
-zeno_stage0_task_join(zeno_stage0_task *task,
-                      zeno_stage0_task_result *out_result)
-    ZENO_STAGE0_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.join");
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_join(zeno_runtime_task *task,
+                      zeno_runtime_task_result *out_result)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.join");
 
-ZENO_STAGE0_API int32_t
-zeno_stage0_task_join_timeout(zeno_stage0_task *task,
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_join_timeout(zeno_runtime_task *task,
                               uint64_t timeout_milliseconds,
-                              zeno_stage0_task_result *out_result)
-    ZENO_STAGE0_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.joinTimeout");
+                              zeno_runtime_task_result *out_result)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.joinTimeout");
 
-ZENO_STAGE0_API int32_t
-zeno_stage0_task_cancel(zeno_stage0_task *task) ZENO_STAGE0_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancel");
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_cancel(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancel");
 
-ZENO_STAGE0_API int32_t
-zeno_stage0_task_detach(zeno_stage0_task *task) ZENO_STAGE0_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.detach");
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_detach(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.detach");
 
 /* These functions describe the task executing on the calling thread. */
-ZENO_STAGE0_API int32_t
-zeno_stage0_task_cancel_requested(void) ZENO_STAGE0_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelRequested");
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_cancel_requested(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelRequested");
 
-ZENO_STAGE0_API int32_t
-zeno_stage0_task_cancellation_point(void) ZENO_STAGE0_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancellationPoint");
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_cancellation_point(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancellationPoint");
 
 #ifdef __cplusplus
 }

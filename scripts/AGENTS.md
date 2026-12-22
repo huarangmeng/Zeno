@@ -2,11 +2,11 @@
 
 `scripts/` 包含全仓的自动化构建与验收脚本，均零外部第三方依赖（仅需 Bash、`clang`/`clang++`、`ar`、`nm` 与 Python 3 标准库）。
 
-## 1. `verify_bootstrap.sh`（L2/L3：双不动点自举门禁）
+## 1. `verify_bootstrap.sh`（双不动点自举门禁）
 
 中间各代产物收拢在 `out/bootstrap/stages/`，执行 6 步自举链路并强制检验 6 项门禁，验收通过后原子发布无后缀成品 **`out/bootstrap/zeno`** 与 **`out/bootstrap/libzeno-runtime.a`**：
 ```text
-[1/6] seed (或 archive/stage0 冷启动) ──▶ stages/zeno1
+[1/6] seed (纯 Zeno 预置种子) ──▶ stages/zeno1
 [2/6] stages/zeno1 ──▶ stages/runtime1.ll + stages/libzeno-runtime1.a
 [3/6] stages/zeno1 + libzeno-runtime1.a ──▶ stages/compiler2.ll + stages/zeno2 (零 C++)
 [4/6] stages/zeno2 ──▶ stages/runtime2.ll + stages/libzeno-runtime2.a
@@ -15,23 +15,22 @@
       1) cmp runtime1.ll runtime2.ll              (运行时字节级不动点)
       2) cmp compiler2.ll compiler3.ll            (编译器字节级不动点)
       3) otool -L / ldd 无 libc++ / libstdc++     (零 C++ 依赖)
-      4) tests/runtime/run_smoke.sh (88 符号 + 4/4 运行时烟雾测试)
+      4) tests/runtime/run_smoke.sh (81 符号 + 4/4 运行时烟雾测试)
       5) zeno test compiler (编译器自身 46 项白盒单元测试)
       6) zeno2 与 zeno3 均通过 89/89 spec+package-tests+examples 且 tests/spec JSON 诊断字节一致
       ──▶ 发布无后缀产物：out/bootstrap/zeno + out/bootstrap/libzeno-runtime.a
 ```
 
 常用参数与自动探测规则：
-- `--from-stage0`：忽略本地种子，从 `archive/stage0/` 冷启动构建 `zeno0`（有 `cmake` 走 CMake，无 `cmake` 自动回退为 `clang++` 并行编译）。
-- `--seed PATH` / `--seed-runtime PATH`：指定已有种子编译器和运行时静态库；未指定时按顺序探测 `$ZENO_SEED`/`$ZENO0` → `~/.zeno/bootstrap/zeno` → `out/bootstrap/zeno` → `out/release/zeno`，均不存在则自动从 `archive/stage0/` 冷启动。
+- `--seed PATH` / `--seed-runtime PATH`：指定已有纯 Zeno 种子编译器和运行时静态库；未指定时按顺序探测 `$ZENO_SEED` → `~/.zeno/bootstrap/zeno` → `out/bootstrap/zeno` → `out/release/zeno`，均不存在则报错退出（退出码 2）。
 - `--skip-spec`：只验双不动点、零 C++ 链接、运行时测试与编译器自测，跳过 89 项规格、包级测试与示例回归。
-- `--install-seed`：验收通过后将无后缀 `zeno` 与 `libzeno-runtime.a` 固化到 `~/.zeno/bootstrap/`，避免清空 `out/` 后再次触发冷启动。
+- `--install-seed`：验收通过后将无后缀 `zeno` 与 `libzeno-runtime.a` 固化到 `~/.zeno/bootstrap/`，用于刷新本地种子，确保清空 `out/` 后仍可复用。
 - `--out DIR`：产物目录（默认 `out/bootstrap`）；`--compiler DIR` / `--runtime DIR` 可覆盖源码包目录。
 - `ZENO_LLVM_CLANG`：未设时自动优先选择 `/opt/homebrew/opt/llvm@22/bin/clang` → `/usr/local/opt/llvm@22/bin/clang` → `clang-22` → `clang`。
 
 ## 2. `dev_verify.sh`（L0/L1：日常快速自验证）
 
-日常改编译器/标准库/运行时使用，直接复用本地种子（`out/bootstrap/zeno` → `~/.zeno/bootstrap/zeno` → `out/release/zeno`）做单趟 `-O0` 构建与自验证，不触发 `archive/stage0` 冷启动：
+日常改编译器/标准库/运行时使用，直接复用本地种子（`out/bootstrap/zeno` → `~/.zeno/bootstrap/zeno` → `out/release/zeno`）做单趟 `-O0` 构建与自验证，不触发完整自举重建：
 
 ```sh
 # L0：仅用种子快速 check compiler

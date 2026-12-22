@@ -11,12 +11,12 @@
 
 namespace {
 
-zeno_stage0_bytes byteView(const std::string &text) noexcept {
-  return zeno_stage0_bytes{
+zeno_runtime_bytes byteView(const std::string &text) noexcept {
+  return zeno_runtime_bytes{
       reinterpret_cast<const uint8_t *>(text.data()), text.size()};
 }
 
-std::string textOf(const zeno_stage0_host_buffer &buffer) {
+std::string textOf(const zeno_runtime_host_buffer &buffer) {
   if (buffer.data == nullptr || buffer.length == 0) {
     return std::string();
   }
@@ -36,145 +36,145 @@ std::string joinPath(const std::string &base, const std::string &name) {
 }
 
 std::string tempRoot() {
-  zeno_stage0_host_buffer value{};
+  zeno_runtime_host_buffer value{};
   int32_t found = 0;
-  assert(zeno_stage0_env_get_var(byteView("TEMP"), &value, &found) ==
-         ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_env_get_var(byteView("TEMP"), &value, &found) ==
+         ZENO_RUNTIME_HOST_OK);
   if (found == 0) {
-    assert(zeno_stage0_env_get_var(byteView("TMP"), &value, &found) ==
-           ZENO_STAGE0_HOST_OK);
+    assert(zeno_runtime_env_get_var(byteView("TMP"), &value, &found) ==
+           ZENO_RUNTIME_HOST_OK);
   }
   if (found == 0) {
     return "C:/Windows/Temp";
   }
   std::string base = textOf(value);
-  zeno_stage0_host_buffer_free(&value);
+  zeno_runtime_host_buffer_free(&value);
   return base;
 }
 
 void testFilesystem(const std::string &root) {
-  assert(zeno_stage0_fs_create_dir_all(byteView(root)) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_fs_create_dir_all(byteView(root)) == ZENO_RUNTIME_HOST_OK);
   const std::string nested = joinPath(root, "nested/dir");
-  assert(zeno_stage0_fs_create_dir_all(byteView(nested)) ==
-         ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_fs_create_dir_all(byteView(nested)) ==
+         ZENO_RUNTIME_HOST_OK);
 
   const std::string filePath = joinPath(nested, "data.txt");
-  assert(zeno_stage0_fs_write_all(byteView(filePath), byteView("hello")) ==
-         ZENO_STAGE0_HOST_OK);
-  zeno_stage0_host_buffer buffer{};
-  assert(zeno_stage0_fs_read_all(byteView(filePath), &buffer) ==
-         ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_fs_write_all(byteView(filePath), byteView("hello")) ==
+         ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_host_buffer buffer{};
+  assert(zeno_runtime_fs_read_all(byteView(filePath), &buffer) ==
+         ZENO_RUNTIME_HOST_OK);
   assert(textOf(buffer) == "hello");
-  zeno_stage0_host_buffer_free(&buffer);
+  zeno_runtime_host_buffer_free(&buffer);
   assert(buffer.data == nullptr && buffer.length == 0);
 
   int32_t found = 0;
-  assert(zeno_stage0_fs_exists(byteView(filePath), &found) ==
-         ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_fs_exists(byteView(filePath), &found) ==
+         ZENO_RUNTIME_HOST_OK);
   assert(found == 1);
-  assert(zeno_stage0_fs_exists(byteView(joinPath(root, "missing")), &found) ==
-         ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_fs_exists(byteView(joinPath(root, "missing")), &found) ==
+         ZENO_RUNTIME_HOST_OK);
   assert(found == 0);
 
-  zeno_stage0_file_metadata metadata{};
-  assert(zeno_stage0_fs_metadata(byteView(filePath), &metadata) ==
-         ZENO_STAGE0_HOST_OK);
-  assert(metadata.kind == ZENO_STAGE0_FILE_KIND_FILE);
+  zeno_runtime_file_metadata metadata{};
+  assert(zeno_runtime_fs_metadata(byteView(filePath), &metadata) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(metadata.kind == ZENO_RUNTIME_FILE_KIND_FILE);
   assert(metadata.size == 5);
 
   const std::string renamedPath = joinPath(nested, "renamed.txt");
-  assert(zeno_stage0_fs_rename(byteView(filePath), byteView(renamedPath)) ==
-         ZENO_STAGE0_HOST_OK);
-  assert(zeno_stage0_fs_write_atomic(byteView(renamedPath),
+  assert(zeno_runtime_fs_rename(byteView(filePath), byteView(renamedPath)) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_fs_write_atomic(byteView(renamedPath),
                                      byteView("version 2")) ==
-         ZENO_STAGE0_HOST_OK);
-  assert(zeno_stage0_fs_read_all(byteView(renamedPath), &buffer) ==
-         ZENO_STAGE0_HOST_OK);
+         ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_fs_read_all(byteView(renamedPath), &buffer) ==
+         ZENO_RUNTIME_HOST_OK);
   assert(textOf(buffer) == "version 2");
-  zeno_stage0_host_buffer_free(&buffer);
+  zeno_runtime_host_buffer_free(&buffer);
 
   const std::string canonicalInput = joinPath(nested, "renamed.txt");
-  zeno_stage0_host_buffer canonical{};
-  assert(zeno_stage0_fs_canonicalize(byteView(canonicalInput), &canonical) ==
-         ZENO_STAGE0_HOST_OK);
+  zeno_runtime_host_buffer canonical{};
+  assert(zeno_runtime_fs_canonicalize(byteView(canonicalInput), &canonical) ==
+         ZENO_RUNTIME_HOST_OK);
   assert(canonical.data != nullptr && canonical.length > 0);
-  zeno_stage0_host_buffer_free(&canonical);
+  zeno_runtime_host_buffer_free(&canonical);
 
   for (int index = 0; index < 6; ++index) {
     char name[32];
     assert(std::snprintf(name, sizeof(name), "entry-%02d.txt", index) > 0);
-    assert(zeno_stage0_fs_write_all(byteView(joinPath(nested, name)),
-                                    byteView("x")) == ZENO_STAGE0_HOST_OK);
+    assert(zeno_runtime_fs_write_all(byteView(joinPath(nested, name)),
+                                    byteView("x")) == ZENO_RUNTIME_HOST_OK);
   }
-  zeno_stage0_dir_list list{};
-  assert(zeno_stage0_fs_read_dir(byteView(nested), &list) ==
-         ZENO_STAGE0_HOST_OK);
+  zeno_runtime_dir_list list{};
+  assert(zeno_runtime_fs_read_dir(byteView(nested), &list) ==
+         ZENO_RUNTIME_HOST_OK);
   assert(list.count == 7);
   for (size_t index = 0; index < list.count; ++index) {
     assert(list.entries[index].name.data != nullptr);
     assert(list.entries[index].path.data != nullptr);
   }
-  zeno_stage0_fs_dir_list_free(&list);
+  zeno_runtime_fs_dir_list_free(&list);
   assert(list.entries == nullptr && list.count == 0);
 
-  zeno_stage0_file *file = nullptr;
-  assert(zeno_stage0_io_file_create(byteView(joinPath(root, "stream.txt")),
-                                    &file) == ZENO_STAGE0_HOST_OK);
+  zeno_runtime_file *file = nullptr;
+  assert(zeno_runtime_io_file_create(byteView(joinPath(root, "stream.txt")),
+                                    &file) == ZENO_RUNTIME_HOST_OK);
   size_t written = 0;
-  assert(zeno_stage0_io_file_write(file, byteView("streamed"), &written) ==
-         ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_io_file_write(file, byteView("streamed"), &written) ==
+         ZENO_RUNTIME_HOST_OK);
   assert(written == 8);
-  assert(zeno_stage0_io_file_flush(file) == ZENO_STAGE0_HOST_OK);
-  assert(zeno_stage0_io_file_close(file) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_io_file_flush(file) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_close(file) == ZENO_RUNTIME_HOST_OK);
   file = nullptr;
-  assert(zeno_stage0_io_file_open(byteView(joinPath(root, "stream.txt")),
-                                  &file) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_io_file_open(byteView(joinPath(root, "stream.txt")),
+                                  &file) == ZENO_RUNTIME_HOST_OK);
   uint8_t scratch[32]{};
   size_t readCount = 0;
-  assert(zeno_stage0_io_file_read(file, scratch, sizeof(scratch), &readCount) ==
-         ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_io_file_read(file, scratch, sizeof(scratch), &readCount) ==
+         ZENO_RUNTIME_HOST_OK);
   assert(readCount == 8);
   assert(std::memcmp(scratch, "streamed", 8) == 0);
-  assert(zeno_stage0_io_file_close(file) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_io_file_close(file) == ZENO_RUNTIME_HOST_OK);
 }
 
 void testEnvironmentAndDirectory(const std::string &root) {
   assert(::SetEnvironmentVariableA("ZENO_WIN_HOST_SMOKE", "value-1") != 0);
-  zeno_stage0_host_buffer value{};
+  zeno_runtime_host_buffer value{};
   int32_t found = 0;
-  assert(zeno_stage0_env_get_var(byteView("ZENO_WIN_HOST_SMOKE"), &value,
-                                 &found) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_env_get_var(byteView("ZENO_WIN_HOST_SMOKE"), &value,
+                                 &found) == ZENO_RUNTIME_HOST_OK);
   assert(found == 1);
   assert(textOf(value) == "value-1");
-  zeno_stage0_host_buffer_free(&value);
+  zeno_runtime_host_buffer_free(&value);
 
-  assert(zeno_stage0_env_get_var(byteView("ZENO_WIN_HOST_SMOKE_MISSING"),
-                                 &value, &found) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_env_get_var(byteView("ZENO_WIN_HOST_SMOKE_MISSING"),
+                                 &value, &found) == ZENO_RUNTIME_HOST_OK);
   assert(found == 0);
 
-  zeno_stage0_host_buffer original{};
-  assert(zeno_stage0_env_current_dir(&original) == ZENO_STAGE0_HOST_OK);
+  zeno_runtime_host_buffer original{};
+  assert(zeno_runtime_env_current_dir(&original) == ZENO_RUNTIME_HOST_OK);
   assert(original.data != nullptr && original.length > 0);
   std::string originalText = textOf(original);
-  zeno_stage0_host_buffer_free(&original);
+  zeno_runtime_host_buffer_free(&original);
   assert(::SetCurrentDirectoryA(root.c_str()) != 0);
-  zeno_stage0_host_buffer current{};
-  assert(zeno_stage0_env_current_dir(&current) == ZENO_STAGE0_HOST_OK);
+  zeno_runtime_host_buffer current{};
+  assert(zeno_runtime_env_current_dir(&current) == ZENO_RUNTIME_HOST_OK);
   assert(textOf(current).size() > 0);
-  zeno_stage0_host_buffer_free(&current);
+  zeno_runtime_host_buffer_free(&current);
   assert(::SetCurrentDirectoryA(originalText.c_str()) != 0);
   assert(::SetEnvironmentVariableA("ZENO_WIN_HOST_SMOKE", nullptr) != 0);
 }
 
 void testProcess(const std::string &root) {
-  assert(zeno_stage0_fs_write_all(byteView(joinPath(root, "marker.txt")),
-                                  byteView("marker")) == ZENO_STAGE0_HOST_OK);
-  zeno_stage0_proc_env_entry overrideEntry{
+  assert(zeno_runtime_fs_write_all(byteView(joinPath(root, "marker.txt")),
+                                  byteView("marker")) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_proc_env_entry overrideEntry{
       byteView("ZENO_WIN_CHILD_VALUE"), byteView("child-ok")};
-  zeno_stage0_proc_command command{};
-  command.abi_version = ZENO_STAGE0_HOST_OS_ABI_VERSION;
+  zeno_runtime_proc_command command{};
+  command.abi_version = ZENO_RUNTIME_HOST_OS_ABI_VERSION;
   command.program = byteView("cmd.exe");
-  zeno_stage0_bytes args[4] = {
+  zeno_runtime_bytes args[4] = {
       byteView("/c"),
       byteView("echo %ZENO_WIN_CHILD_VALUE% & type marker.txt"),
       byteView(""),
@@ -186,34 +186,34 @@ void testProcess(const std::string &root) {
   command.env_overrides = &overrideEntry;
   command.env_override_count = 1;
   command.capture_output = 1;
-  zeno_stage0_proc_result result{};
-  assert(zeno_stage0_proc_run(&command, &result) == ZENO_STAGE0_HOST_OK);
+  zeno_runtime_proc_result result{};
+  assert(zeno_runtime_proc_run(&command, &result) == ZENO_RUNTIME_HOST_OK);
   assert(result.exit_code == 0);
   assert(result.has_signal == 0);
   const std::string stdoutText = textOf(result.stdout_bytes);
   assert(contains(stdoutText, "child-ok"));
   assert(contains(stdoutText, "marker"));
-  zeno_stage0_proc_result_free(&result);
+  zeno_runtime_proc_result_free(&result);
   assert(result.stdout_bytes.data == nullptr);
 
-  zeno_stage0_proc_command missing{};
-  missing.abi_version = ZENO_STAGE0_HOST_OS_ABI_VERSION;
+  zeno_runtime_proc_command missing{};
+  missing.abi_version = ZENO_RUNTIME_HOST_OS_ABI_VERSION;
   missing.program = byteView("zeno-definitely-missing-binary");
-  zeno_stage0_proc_result missingResult{};
-  assert(zeno_stage0_proc_run(&missing, &missingResult) ==
-         ZENO_STAGE0_HOST_NOT_FOUND);
-  zeno_stage0_proc_result_free(&missingResult);
+  zeno_runtime_proc_result missingResult{};
+  assert(zeno_runtime_proc_run(&missing, &missingResult) ==
+         ZENO_RUNTIME_HOST_NOT_FOUND);
+  zeno_runtime_proc_result_free(&missingResult);
 }
 
 void testTime() {
   uint64_t nanos = 0;
-  assert(zeno_stage0_time_monotonic_nanos(&nanos) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_time_monotonic_nanos(&nanos) == ZENO_RUNTIME_HOST_OK);
   assert(nanos > 0);
   uint64_t first = nanos;
-  assert(zeno_stage0_time_monotonic_nanos(&nanos) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_time_monotonic_nanos(&nanos) == ZENO_RUNTIME_HOST_OK);
   assert(nanos >= first);
   uint64_t seconds = 0;
-  assert(zeno_stage0_time_wall_unix_secs(&seconds) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_time_wall_unix_secs(&seconds) == ZENO_RUNTIME_HOST_OK);
   assert(seconds > 1600000000);
 }
 
@@ -230,10 +230,10 @@ int main() {
   testEnvironmentAndDirectory(root);
   testProcess(root);
   testTime();
-  assert(zeno_stage0_fs_remove_dir_all(byteView(root)) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_fs_remove_dir_all(byteView(root)) == ZENO_RUNTIME_HOST_OK);
   int32_t exists = 0;
-  assert(zeno_stage0_fs_exists(byteView(root), &exists) == ZENO_STAGE0_HOST_OK);
+  assert(zeno_runtime_fs_exists(byteView(root), &exists) == ZENO_RUNTIME_HOST_OK);
   assert(exists == 0);
-  std::puts("stage0 host_os windows smoke test passed");
+  std::puts("zeno runtime host_os windows smoke test passed");
   return 0;
 }

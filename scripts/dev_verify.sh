@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zeno 日常快速自验证脚本（单趟构建 + 编译器自查/自测 + 定向测试，不触发 archive/stage0 冷启动）。
+# Zeno 日常快速自验证脚本（单趟构建 + 编译器自查/自测 + 定向测试，不触发完整自举重建）。
 #
 # 默认（不带 --test / --spec）执行 L1 编译器自验证闭环：
 #   1. 本地种子单趟构建 compiler -> out/dev/zeno
@@ -206,7 +206,7 @@ if [[ -z "$SEED_BIN" ]]; then
 fi
 
 if [[ -z "$SEED_BIN" || ! -x "$SEED_BIN" ]]; then
-    echo "错误: 未找到可用的种子编译器（本脚本不触发 archive/stage0 冷启动）。" >&2
+    echo "错误: 未找到可用的种子编译器（本脚本不触发完整自举重建）。" >&2
     echo "请先一次性构建并固化种子：" >&2
     echo "  scripts/verify_bootstrap.sh --install-seed" >&2
     exit 2

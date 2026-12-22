@@ -38,7 +38,7 @@ main.zn (CLI 分发)
 ### 2.2 内部阶段目录速查（`src/<stage>/`）
 
 - **`src/cli/`**（4 文件）：
-  - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、`resolveClangPath`（`--clang` → `ZENO_LLVM_CLANG` → `clang`）、`resolveRuntimeLibrary`（`ZENO_RUNTIME_LIB` → `ZENO_STAGE0_RUNTIME_LIB` → `ZENO_STAGE0_RUNTIME_HOSTED`）、`runToolchain`（仅当 `runtimePath` 含 `"stage0"` 时加 `-lc++`，纯 Zeno 链接绝不加 `-lc++`）。
+  - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、`resolveClangPath`（`--clang` → `ZENO_LLVM_CLANG` → `clang`）、`resolveRuntimeLibrary`（`ZENO_RUNTIME_LIB` → 可执行文件同目录/`../lib`/`out/{bootstrap,release,dev}` 自动探测）、`runToolchain`（纯 Zeno 链接，绝不加 `-lc++`）。
   - `tomlHelpers.zn`：三引号 TOML 预处理、`expected-error` 标记提取与 JSON 组装。
   - `layoutCmd.zn` / `incrementalCmd.zn`：实现 `layout-check` 与 `incremental-check` 结构化检查命令（输出 `schemaVersion: 1` JSON）。
 
@@ -65,7 +65,7 @@ main.zn (CLI 分发)
   - **关键标记**：`MirLocal.borrowPosition` 与 `MirLocal.passByPtr` 由本阶段设置并由 `llvm/` 消费。
 
 - **`src/llvm/`**（11 文件，门面 `emitLlvm.zn`）：
-  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `stringBufferLlvm` / `vectorLlvm` / `boxLlvm` / `commandStateLlvm`；标准库 `Map`/`Set` 为纯 Zeno 实现，无对应结构体常量或运行时 shim）、`layout.zn`（类型字符串与尺寸/对齐）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
+  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `vectorLlvm` / `boxLlvm` / `commandStateLlvm`；标准库 `String`/`Map`/`Set` 为纯 Zeno 实现，无对应结构体常量或运行时模块）、`layout.zn`（类型字符串与尺寸/对齐）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim；`buildStringShim` 仅保留 `String.pushFormat` 基础类型格式化桥）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
 
 ## 3. 诊断错误码速查（权威定义见 `src/diag.zn`）
 
@@ -87,11 +87,10 @@ main.zn (CLI 分发)
 ## 4. 架构不变量与高频避坑点
 
 1. **扁平 Arena 重分配安全**：向 `Vec` 扩容前必须先拷贝读取出的字段值，切勿跨 `addExpr`/`addPattern`/`push` 保持对旧槽位的借用（参见 `sema/mono.zn`）。
-2. **硬编码结构体布局四方同步**：`llvm/state.zn` 中的集合/宿主 LLVM 结构体常量必须与 `runtime/src/*.zn` 的 `@Layout(C)` 字段顺序及 `tests/runtime/include/*.h` 逐字段一致；所有运行时符号均为 `runtime.<mod>.<name>`（绝不出现 `zeno_stage0_*`）。
+2. **硬编码结构体布局四方同步**：`llvm/state.zn` 中的集合/宿主 LLVM 结构体常量必须与 `runtime/src/*.zn` 的 `@Layout(C)` 字段顺序及 `tests/runtime/include/*.h` 逐字段一致；所有运行时符号均为 `runtime.<mod>.<name>`。
 3. **绝对确定性（双不动点）**：所有模块遍历、符号/API 输出、临时寄存器与诊断排序必须确定性；禁止依赖哈希顺序或绝对路径；LLVM IR 使用 opaque pointers（`ptr`）。
 4. **字符串字面量双大括号**：在 `.zn` 中拼写 LLVM IR 或 JSON 时，字面 `{` / `}` 必须双写为 `{{` / `}}`。
-5. **冷启动兼容提醒**：在 `compiler/` 自身源码中使用新语法或新标准库方法前，须确认 `archive/stage0/`（`zeno0`）也能编译它，否则 `--from-stage0` 会断裂。
-6. **CLI 退出码契约**：`0` 成功、`1` 检查/构建/测试失败、`2` CLI 参数错误、`3` ICE（见 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md)）。
+5. **CLI 退出码契约**：`0` 成功、`1` 检查/构建/测试失败、`2` CLI 参数错误、`3` ICE（见 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md)）。
 
 ## 5. 快速验证命令
 
@@ -105,6 +104,6 @@ scripts/dev_verify.sh --spec --category compile-fail --filter <keyword>
 out/dev/zeno build path/to/case.zn --emit llvm-ir -o out/dev/case.ll
 /opt/homebrew/opt/llvm@22/bin/clang -x ir -fsyntax-only out/dev/case.ll
 
-# L2：完整双不动点 + 编译器自测 + 全量 84/84 验收（产出 out/bootstrap/zeno）
+# L2：完整双不动点 + 编译器自测 + 全量 89/89 验收（产出 out/bootstrap/zeno）
 scripts/verify_bootstrap.sh
 ```

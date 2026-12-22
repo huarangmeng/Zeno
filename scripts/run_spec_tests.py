@@ -1284,7 +1284,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--compiler",
         required=True,
-        help="编译器可执行文件路径（zeno0 / zeno1 / zeno2 或任意一代驱动）",
+        help="编译器可执行文件路径（zeno1 / zeno2 或任意一代驱动）",
     )
     parser.add_argument(
         "--spec-root",

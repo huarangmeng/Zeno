@@ -2,7 +2,7 @@
 # Zeno 零 C++ 双不动点自举验证门禁（M5 完全自举）。
 #
 # 默认链路（中间各代产物收拢在 out/bootstrap/stages/）：
-#   seed (或从 archive/stage0 冷启动构建 zeno0)
+#   seed (纯 Zeno 预置种子)
 #     -> stages/zeno1
 #     -> stages/runtime1.ll + stages/libzeno-runtime1.a  (纯 Zeno 运行时)
 #     -> stages/compiler2.ll + stages/zeno2              (零 C++ 编译器)
@@ -12,7 +12,7 @@
 #     1. runtime1.ll == runtime2.ll   (运行时字节级不动点)
 #     2. compiler2.ll == compiler3.ll (编译器字节级不动点)
 #     3. zeno2 / zeno3 零 libc++ / libstdc++ 依赖
-#     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（88/88 runtime.<mod>.<name> 符号）
+#     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（81/81 runtime.<mod>.<name> 符号）
 #     5. zeno test compiler 编译器自身全部单元测试通过
 #     6. zeno2 / zeno3 均通过全量 tests/spec + package-tests + examples 且 JSON 诊断字节一致
 #   最终发布无后缀产物：
@@ -20,7 +20,7 @@
 #     out/bootstrap/libzeno-runtime.a
 #
 # 用法：
-#   scripts/verify_bootstrap.sh [--seed PATH] [--seed-runtime PATH] [--from-stage0]
+#   scripts/verify_bootstrap.sh [--seed PATH] [--seed-runtime PATH]
 #                               [--compiler DIR] [--runtime DIR] [--out DIR] [--skip-spec]
 
 set -euo pipefail
@@ -30,9 +30,8 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-SEED_BIN="${ZENO_SEED:-${ZENO0:-}}"
+SEED_BIN="${ZENO_SEED:-}"
 SEED_RUNTIME="${ZENO_SEED_RUNTIME:-}"
-FORCE_STAGE0=0
 INSTALL_SEED=0
 COMPILER_ARG="compiler"
 RUNTIME_ARG="runtime"
@@ -57,9 +56,8 @@ usage() {
 用法: scripts/verify_bootstrap.sh [选项]
 
 选项:
-  --seed PATH          已有种子编译器路径（兼容 --zeno0 / ZENO_SEED / ZENO0）
+  --seed PATH          已有纯 Zeno 种子编译器路径（兼容 ZENO_SEED 环境变量）
   --seed-runtime PATH  种子编译器链接用运行时静态库（若未指定则自动探测）
-  --from-stage0        忽略本地种子，直接从 archive/stage0 冷启动构建初始编译器
   --compiler DIR       Zeno 编译器源码包目录（默认 compiler）
   --runtime DIR        Zeno 运行时源码包目录（默认 runtime）
   --out DIR            自举产物与测试报告输出目录（默认 out/bootstrap）
@@ -127,12 +125,12 @@ check_zero_cpp_linkage() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --seed|--zeno0)
+        --seed)
             [[ $# -ge 2 ]] || { echo "错误: $1 需要路径参数" >&2; exit 2; }
             SEED_BIN="$2"
             shift 2
             ;;
-        --seed=*|--zeno0=*)
+        --seed=*)
             SEED_BIN="${1#*=}"
             shift
             ;;
@@ -143,10 +141,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --seed-runtime=*)
             SEED_RUNTIME="${1#*=}"
-            shift
-            ;;
-        --from-stage0)
-            FORCE_STAGE0=1
             shift
             ;;
         --compiler|--stage1)
@@ -209,7 +203,7 @@ fi
 STAGES_PATH="$OUT_PATH/stages"
 mkdir -p "$OUT_PATH" "$STAGES_PATH"
 
-if [[ "$FORCE_STAGE0" -eq 0 && -z "$SEED_BIN" ]]; then
+if [[ -z "$SEED_BIN" ]]; then
     for candidate in \
         "$HOME/.zeno/bootstrap/zeno" \
         "$ROOT/out/bootstrap/zeno" \
@@ -221,43 +215,10 @@ if [[ "$FORCE_STAGE0" -eq 0 && -z "$SEED_BIN" ]]; then
     done
 fi
 
-if [[ "$FORCE_STAGE0" -eq 1 || -z "$SEED_BIN" ]]; then
-    if [[ ! -d "$ROOT/archive/stage0/compiler" || ! -d "$ROOT/archive/stage0/runtime" ]]; then
-        echo "错误: 未提供 --seed 且 archive/stage0 目录不完整" >&2
-        exit 2
-    fi
-    STAGE0_BUILD="$STAGES_PATH/stage0-build"
-    echo "==> 未指定种子编译器，正在从 archive/stage0 冷启动构建初始种子"
-    if command -v cmake >/dev/null 2>&1; then
-        cmake -S "$ROOT/archive/stage0" -B "$STAGE0_BUILD" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF \
-            -DZENO_LLVM_CLANG="$CLANG_BIN"
-        cmake --build "$STAGE0_BUILD" --parallel --target zeno zeno-stage0-runtime-hosted
-        SEED_BIN="$STAGE0_BUILD/compiler/zeno"
-        SEED_RUNTIME="$STAGE0_BUILD/runtime/libzeno-stage0-runtime-hosted.a"
-    else
-        CXX_BIN="${CXX:-clang++}"
-        JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-        mkdir -p "$STAGE0_BUILD/rt_obj" "$STAGE0_BUILD/comp_obj" "$STAGE0_BUILD/runtime" "$STAGE0_BUILD/compiler"
-        echo "    (未检测到 cmake，直接使用 $CXX_BIN 并行构建冷启动种子)"
-        printf '%s\n' \
-            allocator.cpp collections.cpp failure_abort.cpp failure_trap.cpp \
-            host_os.cpp sync.cpp task.cpp thread.cpp \
-        | xargs -P "$JOBS" -I{} sh -c \
-            '"$1" -std=c++20 -O2 -pthread -I"$2/archive/stage0/runtime" -c "$2/archive/stage0/runtime/$3" -o "$4/rt_obj/$3.o"' \
-            _ "$CXX_BIN" "$ROOT" {} "$STAGE0_BUILD"
-        rm -f "$STAGE0_BUILD/runtime/libzeno-stage0-runtime-hosted.a"
-        ar rcs "$STAGE0_BUILD/runtime/libzeno-stage0-runtime-hosted.a" "$STAGE0_BUILD"/rt_obj/*.o
-
-        (cd "$ROOT/archive/stage0/compiler/src" && printf '%s\n' *.cpp) \
-        | xargs -P "$JOBS" -I{} sh -c \
-            '"$1" -std=c++20 -O2 -pthread -DZENO_SOURCE_DIR="\"$2\"" -DZENO_LLVM_CLANG="\"$3\"" -c "$2/archive/stage0/compiler/src/$4" -o "$5/comp_obj/$4.o"' \
-            _ "$CXX_BIN" "$ROOT" "$CLANG_BIN" {} "$STAGE0_BUILD"
-        "$CXX_BIN" -std=c++20 -O2 -pthread "$STAGE0_BUILD"/comp_obj/*.o -o "$STAGE0_BUILD/compiler/zeno"
-        SEED_BIN="$STAGE0_BUILD/compiler/zeno"
-        SEED_RUNTIME="$STAGE0_BUILD/runtime/libzeno-stage0-runtime-hosted.a"
-    fi
+if [[ -z "$SEED_BIN" ]]; then
+    echo "错误: 未找到可用的纯 Zeno 种子编译器。" >&2
+    echo "请通过 --seed PATH 或 ZENO_SEED 指定已有种子，或将种子安装到 ~/.zeno/bootstrap/。" >&2
+    exit 2
 fi
 
 SEED_ABS="$(resolve_exec_path "$SEED_BIN" || true)"
@@ -270,8 +231,7 @@ if [[ -z "$SEED_RUNTIME" ]]; then
     SEED_DIR="$(dirname "$SEED_ABS")"
     for rt_candidate in \
         "$SEED_DIR/libzeno-runtime.a" \
-        "$SEED_DIR/../lib/libzeno-runtime.a" \
-        "$SEED_DIR/../runtime/libzeno-stage0-runtime-hosted.a"; do
+        "$SEED_DIR/../lib/libzeno-runtime.a"; do
         if [[ -f "$rt_candidate" ]]; then
             SEED_RUNTIME="$rt_candidate"
             break
@@ -306,7 +266,7 @@ echo "==> [1/6] seed 编译 $COMPILER_ARG -> zeno1"
 (
     cd "$ROOT"
     if [[ -n "$SEED_RUNTIME" ]]; then
-        ZENO_RUNTIME_LIB="$SEED_RUNTIME" ZENO_STAGE0_RUNTIME_LIB="$SEED_RUNTIME" \
+        ZENO_RUNTIME_LIB="$SEED_RUNTIME" \
             "$SEED_ABS" build "$COMPILER_ARG" --release -o "$ZENO1_BIN"
     else
         "$SEED_ABS" build "$COMPILER_ARG" --release -o "$ZENO1_BIN"

@@ -22,8 +22,8 @@ ulimit -c 0 2>/dev/null || true
 echo "==> 检查纯 Zeno 运行时符号导出 (runtime.<mod>.<name>)"
 SYMBOLS="$(nm -g --defined-only "$RUNTIME_LIB" | awk '{print $NF}' | sed 's/^_//' | sort -u)"
 
-if printf '%s\n' "$SYMBOLS" | grep -q '^zeno_stage0_'; then
-    echo "错误: 运行时静态库中仍残留 zeno_stage0_* 符号" >&2
+if printf '%s\n' "$SYMBOLS" | grep -q '^zeno_'; then
+    echo "错误: 运行时静态库中残留 zeno_* 旧符号" >&2
     exit 1
 fi
 
@@ -46,13 +46,6 @@ for symbol in \
     runtime.vec.drop \
     runtime.vec.push \
     runtime.vec.cloneBytes \
-    runtime.string.init \
-    runtime.string.initDefault \
-    runtime.string.reserve \
-    runtime.string.tryReserve \
-    runtime.string.drop \
-    runtime.string.push \
-    runtime.string.cloneBytes \
     runtime.box.initCopy \
     runtime.box.initCopyDefault \
     runtime.box.drop \
@@ -122,7 +115,7 @@ do
         exit 1
     fi
 done
-echo "PASS: 88/88 纯 Zeno 运行时符号校验通过"
+echo "PASS: 81/81 纯 Zeno 运行时符号校验通过"
 
 IS_WINDOWS=0
 case "$(uname -s)" in

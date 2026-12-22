@@ -36,11 +36,10 @@ example removePrefix {
 | 目录 | 说明 |
 | --- | --- |
 | `compiler/` | 编译器源码（包名 `zeno`，63 个 `.zn` 文件），直出文本 LLVM IR 并调用 `clang` 链接 |
-| `runtime/` | 宿主运行时（包名 `runtime`，29 个 `.zn` 文件，含 `sys/` 适配层，导出 88 个 `runtime.<mod>.<name>` 符号） |
+| `runtime/` | 宿主运行时（包名 `runtime`，28 个 `.zn` 文件，含 `sys/` 适配层，导出 81 个 `runtime.<mod>.<name>` 符号） |
 | `lib/zeno/` | 内建标准库（`core` / `alloc` / `std`） |
 | `tests/` | `tests/spec/` 规格测试集与 `tests/runtime/` 运行时 ABI 烟雾测试；各包同级 `tests/` 存放包级黑盒测试 |
 | `examples/` | 可执行语言示例 |
-| `archive/stage0/` | 封存的冷启动种子（仅用于全新无二进制环境冷启动） |
 
 ## 构建与验证
 
@@ -53,8 +52,11 @@ scripts/dev_verify.sh
 # 完整双不动点与全量回归验证（产出 out/bootstrap/zeno 与 out/bootstrap/libzeno-runtime.a）
 scripts/verify_bootstrap.sh
 
-# 全新无本地种子环境时从 archive/stage0/ 冷启动并固化种子
-scripts/verify_bootstrap.sh --from-stage0 --install-seed
+# 验收通过后把当前成品刷新为本地种子（~/.zeno/bootstrap/）
+scripts/verify_bootstrap.sh --install-seed
+
+# 全新环境无本地种子时，显式指定已有纯 Zeno 种子与运行时静态库
+scripts/verify_bootstrap.sh --seed /path/to/zeno --seed-runtime /path/to/libzeno-runtime.a --install-seed
 
 # 单独运行全量规格、包级测试与示例看板（89/89 = 100%）
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
