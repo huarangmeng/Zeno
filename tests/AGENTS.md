@@ -7,7 +7,7 @@
 包级测试现已迁移至与 `src/` 同级的 `tests/` 目录，由 `zeno test <pkg>` 作为独立黑盒测试包 `tests` 自动发现（仅可访问目标包 `pub` 接口）：
 - `lib/zeno/core/tests/`：`charParse.zn`、`sha256.zn`、`textSlice.zn`、`sliceSort.zn`（原 `tests/spec/compile-pass/stdlib*.zn` 拆分迁入）。
 - `lib/zeno/alloc/tests/`：`vec.zn`、`string.zn`、`map.zn`。
-- `lib/zeno/std/tests/`：`pathBuf.zn`、`timeProcess.zn`。
+- `lib/zeno/std/tests/`：`pathBuf.zn`、`timeProcess.zn`、`buffered.zn`。
 - `runtime/tests/`：`hostRuntime.zn`（分配器对齐/realloc 与宿主时间黑盒测试）。
 - `compiler/`：保留 `src/` 内的 46 项白盒 `example` 单测；新增跨模块黑盒测试可置于 `compiler/tests/`。
 

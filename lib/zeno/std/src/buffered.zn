@@ -1,0 +1,688 @@
+//! Buffered byte-stream adapters, in-memory cursors, and generic stream copying.
+//!
+//! [BufReader] and [BufWriter] amortize syscalls by batching reads and writes through
+//! fixed-capacity buffers. [ByteCursor] is a growable in-memory read/write cursor
+//! implementing [Reader], [Writer], and [FormatSink], so protocol parsers and
+//! serializers can be tested without touching files or sockets.
+//!
+//! ```zeno
+//! use std.buffered.{BufReader, BufWriter, ByteCursor, copyAll}
+//! use std.io.{Reader, Writer}
+//! ```
+
+use core.format.{FormatError, FormatSink}
+use core.raw.{
+    constPtrAdd, mutSliceAsPtr, mutSliceFromRawParts, ptrAdd, ptrAsConst, ptrCopyNonOverlapping,
+    ptrCopyOverlapping, ptrRead, sliceAsPtr, sliceFromRawParts, textFromRawParts,
+}
+use std.io.{IoError, Reader, Writer}
+
+/// Default buffer size used by [BufReader.new] and [BufWriter.new] (8 KiB).
+const defaultBufferCapacity: USize = 8192
+const maxUsize: USize = 18446744073709551615
+
+/// Validates that `bytes` is well-formed UTF-8 without allocating.
+fun isValidUtf8(bytes: Bytes) -> Bool {
+    let length = bytes.len()
+    let base = sliceAsPtr(bytes)
+    var index: USize = 0
+    while index < length {
+        let first = ptrRead::<U8>(constPtrAdd(base, index))
+        if first < 0x80 {
+            index +%= 1
+            continue
+        }
+        if first >= 0xC2 && first <= 0xDF {
+            if length -% index < 2 {
+                return false
+            }
+            let second = ptrRead::<U8>(constPtrAdd(base, index +% 1))
+            if (second & 0xC0) != 0x80 {
+                return false
+            }
+            index +%= 2
+            continue
+        }
+        if first >= 0xE0 && first <= 0xEF {
+            if length -% index < 3 {
+                return false
+            }
+            let second = ptrRead::<U8>(constPtrAdd(base, index +% 1))
+            let third = ptrRead::<U8>(constPtrAdd(base, index +% 2))
+            if first == 0xE0 && second < 0xA0 {
+                return false
+            }
+            if first == 0xED && second >= 0xA0 {
+                return false
+            }
+            if (second & 0xC0) != 0x80 || (third & 0xC0) != 0x80 {
+                return false
+            }
+            index +%= 3
+            continue
+        }
+        if first >= 0xF0 && first <= 0xF4 {
+            if length -% index < 4 {
+                return false
+            }
+            let second = ptrRead::<U8>(constPtrAdd(base, index +% 1))
+            let third = ptrRead::<U8>(constPtrAdd(base, index +% 2))
+            let fourth = ptrRead::<U8>(constPtrAdd(base, index +% 3))
+            if first == 0xF0 && second < 0x90 {
+                return false
+            }
+            if first == 0xF4 && second >= 0x90 {
+                return false
+            }
+            if (second & 0xC0) != 0x80 || (third & 0xC0) != 0x80 ||
+                (fourth & 0xC0) != 0x80 {
+                return false
+            }
+            index +%= 4
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+/// Buffered reader adapter that batches reads from `R` through an internal buffer.
+pub struct BufReader<R: Reader> {
+    inner: R
+    buf: Buffer
+    pos: USize
+    filled: USize
+}
+
+impl<R: Reader> BufReader<R> {
+    /// Wraps `reader` with an 8 KiB read buffer.
+    pub fun new(move reader: R) -> BufReader<R> {
+        return BufReader.withCapacity(move reader, defaultBufferCapacity)
+    }
+
+    /// Wraps `reader` with a buffer of at least `capacity` bytes.
+    ///
+    /// Zero capacity is clamped to one byte.
+    pub fun withCapacity(move reader: R, capacity: USize) -> BufReader<R> {
+        var bufferCapacity = capacity
+        if bufferCapacity == 0 {
+            bufferCapacity = 1
+        }
+        return BufReader {
+            inner: move reader,
+            buf: Buffer.withCapacity(bufferCapacity),
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    /// Returns the number of unread bytes currently buffered in memory.
+    pub fun buffered(self) -> USize {
+        if self.pos < self.filled {
+            return self.filled - self.pos
+        }
+        return 0
+    }
+
+    /// Returns a zero-copy view of the unread buffered bytes, refilling from the inner
+    /// reader only when the buffer is empty.
+    ///
+    /// An empty result means the inner reader reached EOF.
+    pub fun fillBuf(mut self) -> Result<Bytes, IoError> from self {
+        if self.pos < self.filled {
+            let unreadPtr = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
+            return Ok(sliceFromRawParts(unreadPtr, self.filled - self.pos))
+        }
+        self.pos = 0
+        self.filled = 0
+        let capacity = self.buf.capacity()
+        while true {
+            let targetPtr = mutSliceAsPtr(self.buf.viewMut())
+            var target = mutSliceFromRawParts(targetPtr, capacity)
+            match self.inner.read(target) {
+                Ok(count) => {
+                    if count > capacity {
+                        return Err(.Other)
+                    }
+                    self.filled = count
+                    return Ok(sliceFromRawParts(sliceAsPtr(self.buf.view()), count))
+                }
+                Err(.Interrupted) => continue
+                Err(error) => return Err(error),
+            }
+        }
+        return Err(.Other)
+    }
+
+    /// Discards up to `amount` unread buffered bytes (clamped to [BufReader.buffered]).
+    pub fun consume(mut self, amount: USize) {
+        let available = self.buffered()
+        if amount >= available {
+            self.pos = self.filled
+            return
+        }
+        self.pos += amount
+    }
+
+    /// Reads exactly `out.len()` bytes into `out`.
+    ///
+    /// Returns `IoError.UnexpectedEof` if the stream ends first (any prefix already
+    /// copied into `out` remains modified).
+    pub fun readExact(mut self, mut out: MutBytes) -> Result<Unit, IoError> {
+        let total = out.len()
+        var written: USize = 0
+        while written < total {
+            if self.pos >= self.filled {
+                let filledView = self.fillBuf()?
+                if filledView.len() == 0 {
+                    return Err(.UnexpectedEof)
+                }
+            }
+            let available = self.filled - self.pos
+            var count = total - written
+            if count > available {
+                count = available
+            }
+            let sourcePtr = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
+            let targetPtr = ptrAdd(mutSliceAsPtr(out), written)
+            ptrCopyNonOverlapping::<U8>(sourcePtr, targetPtr, count)
+            self.pos += count
+            written += count
+        }
+        return Ok(())
+    }
+
+    /// Reads bytes up to and including the next `\n` (or up to EOF) and appends them
+    /// to `out` as UTF-8.
+    ///
+    /// Returns `Ok(true)` when at least one byte was appended, or `Ok(false)` when the
+    /// stream was already at EOF. `maxBytes` limits the number of bytes consumed by this
+    /// call (including a trailing `\n`): exceeding it returns `IoError.LineTooLong`.
+    /// Invalid UTF-8 returns `IoError.InvalidUtf8`. On any error `out` is left unchanged;
+    /// bytes already read from the underlying stream are not pushed back. A `\r` before
+    /// `\n` is preserved; callers can strip it when parsing CRLF protocols.
+    pub fun readLine(mut self, mut out: String, maxBytes: USize) -> Result<Bool, IoError> {
+        if self.pos >= self.filled {
+            let initialView = self.fillBuf()?
+            if initialView.len() == 0 {
+                return Ok(false)
+            }
+        }
+        let available = self.filled - self.pos
+        let base = sliceAsPtr(self.buf.view())
+        let startPtr = constPtrAdd(base, self.pos)
+        var index: USize = 0
+        while index < available {
+            if ptrRead::<U8>(constPtrAdd(startPtr, index)) == 10 {
+                let lineLength = index +% 1
+                if lineLength > maxBytes {
+                    return Err(.LineTooLong)
+                }
+                let line = sliceFromRawParts(startPtr, lineLength)
+                if !isValidUtf8(line) {
+                    return Err(.InvalidUtf8)
+                }
+                out.push(textFromRawParts(startPtr, lineLength))
+                self.pos += lineLength
+                return Ok(true)
+            }
+            index +%= 1
+        }
+        if available > maxBytes {
+            return Err(.LineTooLong)
+        }
+
+        // The line does not fit in the current buffer: accumulate it across refills.
+        var collected = ByteCursor.withCapacity(available)
+        let initialChunk = sliceFromRawParts(startPtr, available)
+        let _ = collected.write(initialChunk)?
+        var collectedLength = available
+        self.pos = self.filled
+        while true {
+            let nextView = self.fillBuf()?
+            if nextView.len() == 0 {
+                let bytes = collected.asBytes()
+                if !isValidUtf8(bytes) {
+                    return Err(.InvalidUtf8)
+                }
+                out.push(textFromRawParts(sliceAsPtr(bytes), bytes.len()))
+                return Ok(true)
+            }
+            let chunkLength = self.filled - self.pos
+            let chunkPtr = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
+            var scan: USize = 0
+            while scan < chunkLength {
+                if ptrRead::<U8>(constPtrAdd(chunkPtr, scan)) == 10 {
+                    let partLength = scan +% 1
+                    if collectedLength > maxBytes || partLength > maxBytes - collectedLength {
+                        return Err(.LineTooLong)
+                    }
+                    let part = sliceFromRawParts(chunkPtr, partLength)
+                    let _ = collected.write(part)?
+                    collectedLength += partLength
+                    self.pos += partLength
+                    let all = collected.asBytes()
+                    if !isValidUtf8(all) {
+                        return Err(.InvalidUtf8)
+                    }
+                    out.push(textFromRawParts(sliceAsPtr(all), all.len()))
+                    return Ok(true)
+                }
+                scan +%= 1
+            }
+            if collectedLength > maxBytes || chunkLength > maxBytes - collectedLength {
+                return Err(.LineTooLong)
+            }
+            let chunk = sliceFromRawParts(chunkPtr, chunkLength)
+            let _ = collected.write(chunk)?
+            collectedLength += chunkLength
+            self.pos += chunkLength
+        }
+        return Ok(false)
+    }
+
+    /// Consumes the reader and returns the wrapped reader; unread buffered bytes are discarded.
+    pub fun intoInner(move self) -> R {
+        return move self.inner
+    }
+}
+
+impl<R: Reader> Reader for BufReader<R> {
+    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+        let outputLength = buf.len()
+        if outputLength == 0 {
+            return Ok(0)
+        }
+        if self.pos >= self.filled {
+            if outputLength >= self.buf.capacity() {
+                while true {
+                    match self.inner.read(buf) {
+                        Ok(count) => {
+                            if count > outputLength {
+                                return Err(.Other)
+                            }
+                            return Ok(count)
+                        }
+                        Err(.Interrupted) => continue
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            let filledView = self.fillBuf()?
+            if filledView.len() == 0 {
+                return Ok(0)
+            }
+        }
+        let available = self.filled - self.pos
+        var count = outputLength
+        if count > available {
+            count = available
+        }
+        let sourcePtr = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
+        let targetPtr = mutSliceAsPtr(buf)
+        ptrCopyNonOverlapping::<U8>(sourcePtr, targetPtr, count)
+        self.pos += count
+        return Ok(count)
+    }
+}
+
+/// Buffered writer adapter that batches writes to `W` through an internal buffer.
+pub struct BufWriter<W: Writer> {
+    inner: W
+    buf: Buffer
+    len: USize
+}
+
+impl<W: Writer> BufWriter<W> {
+    /// Wraps `writer` with an 8 KiB write buffer.
+    pub fun new(move writer: W) -> BufWriter<W> {
+        return BufWriter.withCapacity(move writer, defaultBufferCapacity)
+    }
+
+    /// Wraps `writer` with a buffer of at least `capacity` bytes.
+    ///
+    /// Zero capacity is clamped to one byte.
+    pub fun withCapacity(move writer: W, capacity: USize) -> BufWriter<W> {
+        var bufferCapacity = capacity
+        if bufferCapacity == 0 {
+            bufferCapacity = 1
+        }
+        return BufWriter {
+            inner: move writer,
+            buf: Buffer.withCapacity(bufferCapacity),
+            len: 0,
+        }
+    }
+
+    /// Returns the number of bytes waiting in the internal buffer.
+    pub fun buffered(self) -> USize {
+        return self.len
+    }
+
+    fun appendBuffered(mut self, data: Bytes) {
+        let length = data.len()
+        if length == 0 {
+            return
+        }
+        let targetPtr = ptrAdd(mutSliceAsPtr(self.buf.viewMut()), self.len)
+        ptrCopyNonOverlapping::<U8>(sliceAsPtr(data), targetPtr, length)
+        self.len += length
+    }
+
+    fun retainFrom(mut self, offset: USize) {
+        if offset == 0 {
+            return
+        }
+        if offset >= self.len {
+            self.len = 0
+            return
+        }
+        let remaining = self.len - offset
+        let sourcePtr = constPtrAdd(sliceAsPtr(self.buf.view()), offset)
+        let targetPtr = mutSliceAsPtr(self.buf.viewMut())
+        ptrCopyOverlapping::<U8>(sourcePtr, targetPtr, remaining)
+        self.len = remaining
+    }
+
+    fun flushBuffered(mut self) -> Result<Unit, IoError> {
+        var written: USize = 0
+        while written < self.len {
+            let pendingPtr = constPtrAdd(sliceAsPtr(self.buf.view()), written)
+            let pending = sliceFromRawParts(pendingPtr, self.len - written)
+            match self.inner.write(pending) {
+                Ok(count) => {
+                    if count == 0 || count > pending.len() {
+                        self.retainFrom(written)
+                        return Err(.Other)
+                    }
+                    written += count
+                }
+                Err(.Interrupted) => continue
+                Err(error) => {
+                    self.retainFrom(written)
+                    return Err(error)
+                }
+            }
+        }
+        self.len = 0
+        return Ok(())
+    }
+
+    fun writeDirect(mut self, data: Bytes) -> Result<Unit, IoError> {
+        let total = data.len()
+        var written: USize = 0
+        while written < total {
+            let chunkPtr = constPtrAdd(sliceAsPtr(data), written)
+            let chunk = sliceFromRawParts(chunkPtr, total - written)
+            match self.inner.write(chunk) {
+                Ok(count) => {
+                    if count == 0 || count > chunk.len() {
+                        return Err(.Other)
+                    }
+                    written += count
+                }
+                Err(.Interrupted) => continue
+                Err(error) => return Err(error),
+            }
+        }
+        return Ok(())
+    }
+
+    /// Writes all bytes of `data`, flushing the buffer first when needed.
+    ///
+    /// Large writes (at least the buffer capacity) bypass the buffer after draining it.
+    pub fun writeAll(mut self, data: Bytes) -> Result<Unit, IoError> {
+        let length = data.len()
+        if length == 0 {
+            return Ok(())
+        }
+        let capacity = self.buf.capacity()
+        if self.len <= capacity && length <= capacity - self.len {
+            self.appendBuffered(data)
+            return Ok(())
+        }
+        self.flushBuffered()?
+        if length >= capacity {
+            return self.writeDirect(data)
+        }
+        self.appendBuffered(data)
+        return Ok(())
+    }
+
+    /// Flushes buffered bytes and returns the wrapped writer.
+    pub fun intoInner(move self) -> Result<W, IoError> {
+        self.flushBuffered()?
+        return Ok(move self.inner)
+    }
+}
+
+impl<W: Writer> Writer for BufWriter<W> {
+    fun write(mut self, data: Bytes) -> Result<USize, IoError> {
+        self.writeAll(data)?
+        return Ok(data.len())
+    }
+
+    fun flush(mut self) -> Result<Unit, IoError> {
+        self.flushBuffered()?
+        return self.inner.flush()
+    }
+}
+
+/// Growable in-memory read/write cursor over bytes.
+///
+/// Reads consume bytes from the current position; writes overwrite bytes at the current
+/// position and extend the cursor when reaching the end. Implements [Reader] and
+/// [Writer] as well as [FormatSink] for zero-I/O protocol and serializer tests.
+pub struct ByteCursor {
+    data: Buffer
+    len: USize
+    pos: USize
+}
+
+impl ByteCursor {
+    /// Creates an empty cursor without allocating.
+    pub fun empty() -> ByteCursor {
+        return ByteCursor { data: Buffer.empty(), len: 0, pos: 0 }
+    }
+
+    /// Creates an empty cursor with at least `capacity` bytes reserved.
+    pub fun withCapacity(capacity: USize) -> ByteCursor {
+        return ByteCursor { data: Buffer.withCapacity(capacity), len: 0, pos: 0 }
+    }
+
+    /// Creates a cursor initialized with a copy of `data`, positioned at offset `0`.
+    pub fun fromBytes(data: Bytes) -> ByteCursor {
+        let length = data.len()
+        if length == 0 {
+            return ByteCursor.empty()
+        }
+        var buffer = Buffer.withCapacity(length)
+        let targetPtr = mutSliceAsPtr(buffer.viewMut())
+        ptrCopyNonOverlapping::<U8>(sliceAsPtr(data), targetPtr, length)
+        return ByteCursor { data: move buffer, len: length, pos: 0 }
+    }
+
+    /// Returns the number of valid bytes written to the cursor.
+    pub fun len(self) -> USize {
+        return self.len
+    }
+
+    /// Returns the current read/write position.
+    pub fun position(self) -> USize {
+        return self.pos
+    }
+
+    /// Returns the number of bytes between the current position and [ByteCursor.len].
+    pub fun remaining(self) -> USize {
+        if self.pos < self.len {
+            return self.len - self.pos
+        }
+        return 0
+    }
+
+    /// Returns a read-only view over all bytes written so far.
+    pub fun asBytes(self) -> Bytes from self {
+        if self.len == 0 {
+            return "".asBytes()
+        }
+        return sliceFromRawParts(sliceAsPtr(self.data.view()), self.len)
+    }
+
+    /// Writes all bytes of `data` at the current position, extending the cursor if needed.
+    pub fun writeAll(mut self, data: Bytes) -> Result<Unit, IoError> {
+        let _ = self.writeAtCursor(data)?
+        return Ok(())
+    }
+
+    /// Moves the current position to `position`, clamped to [ByteCursor.len].
+    pub fun setPosition(mut self, position: USize) {
+        if position > self.len {
+            self.pos = self.len
+            return
+        }
+        self.pos = position
+    }
+
+    /// Rewinds the current position to offset `0` without discarding bytes.
+    pub fun reset(mut self) {
+        self.pos = 0
+    }
+
+    /// Discards all bytes and resets the position to offset `0`, keeping capacity.
+    pub fun clear(mut self) {
+        self.len = 0
+        self.pos = 0
+    }
+
+    fun ensureCapacity(mut self, needed: USize) {
+        let current = self.data.capacity()
+        if needed <= current {
+            return
+        }
+        var nextCapacity = current
+        if nextCapacity < 16 {
+            nextCapacity = 16
+        }
+        while nextCapacity < needed {
+            let doubled = nextCapacity *% 2
+            if doubled <= nextCapacity {
+                nextCapacity = needed
+                break
+            }
+            nextCapacity = doubled
+        }
+        var next = Buffer.withCapacity(nextCapacity)
+        if self.len > 0 {
+            let sourcePtr = sliceAsPtr(self.data.view())
+            let targetPtr = mutSliceAsPtr(next.viewMut())
+            ptrCopyNonOverlapping::<U8>(sourcePtr, targetPtr, self.len)
+        }
+        self.data = move next
+    }
+
+    fun writeAtCursor(mut self, data: Bytes) -> Result<USize, IoError> {
+        let length = data.len()
+        if length == 0 {
+            return Ok(0)
+        }
+        if self.pos > maxUsize - length {
+            return Err(.InvalidInput)
+        }
+        let end = self.pos + length
+        var targetLength = self.len
+        if end > targetLength {
+            targetLength = end
+        }
+        self.ensureCapacity(targetLength)
+        let targetPtr = ptrAdd(mutSliceAsPtr(self.data.viewMut()), self.pos)
+        ptrCopyOverlapping::<U8>(sliceAsPtr(data), targetPtr, length)
+        self.len = targetLength
+        self.pos = end
+        return Ok(length)
+    }
+}
+
+impl Reader for ByteCursor {
+    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+        let outputLength = buf.len()
+        if outputLength == 0 {
+            return Ok(0)
+        }
+        if self.pos >= self.len {
+            return Ok(0)
+        }
+        var count = self.len - self.pos
+        if count > outputLength {
+            count = outputLength
+        }
+        let sourcePtr = constPtrAdd(sliceAsPtr(self.data.view()), self.pos)
+        let targetPtr = mutSliceAsPtr(buf)
+        ptrCopyNonOverlapping::<U8>(sourcePtr, targetPtr, count)
+        self.pos += count
+        return Ok(count)
+    }
+}
+
+impl Writer for ByteCursor {
+    fun write(mut self, data: Bytes) -> Result<USize, IoError> {
+        return self.writeAtCursor(data)
+    }
+
+    fun flush(mut self) -> Result<Unit, IoError> {
+        return Ok(())
+    }
+}
+
+impl FormatSink for ByteCursor {
+    fun writeText(mut self, text: Text) -> Result<Unit, FormatError> {
+        match self.writeAtCursor(text.asBytes()) {
+            Ok(_) => return Ok(())
+            Err(_) => return Err(.SinkFailed)
+        }
+    }
+}
+
+/// Copies all bytes from `src` to `dst` until `src` reaches EOF, returning the total
+/// number of bytes copied. Does not flush `dst`.
+pub fun copyAll<R: Reader, W: Writer>(mut src: R, mut dst: W) -> Result<U64, IoError> {
+    var scratch = Buffer.withCapacity(defaultBufferCapacity)
+    let scratchPtr = mutSliceAsPtr(scratch.viewMut())
+    let scratchReadPtr = ptrAsConst(scratchPtr)
+    var total: U64 = 0
+    while true {
+        var slot = mutSliceFromRawParts(scratchPtr, defaultBufferCapacity)
+        var readCount: USize = 0
+        while true {
+            match src.read(slot) {
+                Ok(count) => {
+                    readCount = count
+                    break
+                }
+                Err(.Interrupted) => continue
+                Err(error) => return Err(error),
+            }
+        }
+        if readCount == 0 {
+            break
+        }
+        if readCount > defaultBufferCapacity {
+            return Err(.Other)
+        }
+        var written: USize = 0
+        while written < readCount {
+            let pending = sliceFromRawParts(constPtrAdd(scratchReadPtr, written), readCount - written)
+            match dst.write(pending) {
+                Ok(count) => {
+                    if count == 0 || count > pending.len() {
+                        return Err(.Other)
+                    }
+                    written += count
+                }
+                Err(.Interrupted) => continue
+                Err(error) => return Err(error),
+            }
+        }
+        total += readCount as U64
+    }
+    return Ok(total)
+}

@@ -1,12 +1,12 @@
 # `lib/zeno/` AI 指南（内建标准库 `core` / `alloc` / `std`）
 
-`lib/zeno/` 存放编译器自动发现并加载的 3 个内建标准库包（`compiler/src/resolve/types.zn::discoverBuiltinRoot` 自动向上搜索 `lib/zeno/{core,alloc,std}`）。共 29 个 `.zn` 文件，采用三层能力隔离设计：
+`lib/zeno/` 存放编译器自动发现并加载的 3 个内建标准库包（`compiler/src/resolve/types.zn::discoverBuiltinRoot` 自动向上搜索 `lib/zeno/{core,alloc,std}`）。共 30 个 `.zn` 文件，采用三层能力隔离设计：
 
 | 包 | 目标 Profile | 依赖 | 文件数 | 角色 | 子指南 |
 | --- | --- | --- | --- | --- | --- |
 | `core` | `freestanding` | 无堆、无 OS | 13 | 原语接口、视图切片、字符解析、SHA-256、内存/裸指针原语 | [core/AGENTS.md](core/AGENTS.md) |
 | `alloc` | `freestanding` | `core`（显式分配器） | 6 | 拥有型容器（`Vec`/`String`/`Map`/`Set`/`Box`/`Shared`） | [alloc/AGENTS.md](alloc/AGENTS.md) |
-| `std` | `hosted` | `core` + `alloc` + OS | 10 | 宿主 IO、文件系统、路径、进程、环境、时间、线程、同步、任务 | [std/AGENTS.md](std/AGENTS.md) |
+| `std` | `hosted` | `core` + `alloc` + OS | 11 | 宿主 IO、缓冲流与内存游标、文件系统、路径、进程、环境、时间、线程、同步、任务 | [std/AGENTS.md](std/AGENTS.md) |
 
 ## 1. 纯 Zeno 实现 vs 编译器/运行时降级声明
 
@@ -15,7 +15,7 @@
 - **纯 Zeno 实现（直接改 `.zn` 即可生效）**：
   - `core`: `char.zn`（大部分）、`hash.zn`（`Sha256` 完整实现）、`option.zn`、`result.zn`、`slice.zn`（部分文本/切片方法）
   - `alloc`: `vec.zn`（少量辅助方法）
-  - `std`: `path.zn`（`PathBuf` 完整纯词法实现）、`time.zn` / `process.zn`（部分方法）
+  - `std`: `path.zn`（`PathBuf` 完整纯词法实现）、`buffered.zn`（缓冲读写、内存游标与流复制）、`time.zn` / `process.zn`（部分方法）
 - **无函数体的内建声明（编译器识别身份并在后端生成 shim 或调用 `runtime/`）**：
   - `core/src/raw.zn`（42 个原语）、`core/src/mem.zn` → 由 `compiler/src/llvm/shimsRaw.zn` 降级
   - `alloc/src/{vec,string,map,set,box,shared}.zn` → 由 `compiler/src/llvm/shimsCollections.zn` + `shimsHost.zn` 降级至 `runtime/src/{vec,string,map,box,alloc}.zn`
