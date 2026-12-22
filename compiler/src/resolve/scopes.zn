@@ -1,0 +1,466 @@
+// ============================================================================
+// Stage 1 Resolve - Module Scope Assembly & Entrypoint Indexing
+// ============================================================================
+
+use zeno.ast.Item
+use zeno.diag.{Diagnostic, FileTable, Span, makeError}
+use zeno.hir.{
+    LoadedModule, ModuleId, ModuleScope, ResolvedPackage, ResolvedSymbolKind, ScopeBinding,
+    noSymbol,
+}
+use zeno.manifest.{Manifest, PackageKind}
+use zeno.resolve.imports.containsStringValue
+use zeno.resolve.loader.{findModuleByPath, pushDiagnostic}
+use zeno.resolve.symbols.{findLocalBinding, isSymbolAccessible, reportAccessError}
+use zeno.resolve.types.{
+    ModuleEntry, ResolveTables, UseResolutionKind, dropDotSuffix, lastDotSegment,
+}
+
+pub struct BindingState {
+    pub name: String
+    pub symbolId: USize
+    pub viaPrelude: Bool
+    pub origin: U8
+    pub span: Span
+}
+pub fun findBindingStateIndex(bindings: Vec<BindingState>, name: Text) -> Option<USize> {
+    for i in 0..bindings.len() {
+        if bindings.at(i).name.view() == name {
+            return Some(i)
+        }
+    }
+    return None
+}
+pub fun addImportBindingValue(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut bindings: Vec<BindingState>,
+    mut importedOrder: Vec<String>,
+    moduleId: USize,
+    modulePath: Text,
+    packageName: Text,
+    localName: Text,
+    symbolId: USize,
+    span: Span,
+) {
+    match findLocalBinding(tables.localBindings.at(moduleId), localName) {
+        Some(localSymbol) => {
+            if localSymbol != symbolId {
+                let localSpan = tables.symbols.at(localSymbol).span
+                var message = String.from("import '")
+                message.push(localName)
+                message.push("' conflicts with a declaration in this module")
+                var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", span)
+                diagnostic.setPackageIfEmpty(packageName)
+                diagnostic.addLabel(localSpan, "declared here")
+                diagnostics.push(move diagnostic)
+            }
+        }
+        None => {}
+    }
+    match findBindingStateIndex(bindings, localName) {
+        Some(index) => {
+            let existingOrigin = bindings.at(index).origin
+            let existingSymbol = bindings.at(index).symbolId
+            let existingSpan = bindings.at(index).span
+            if existingOrigin == 0 {
+                var state = bindings.atMut(index)
+                state.symbolId = symbolId
+                state.viaPrelude = false
+                state.origin = 1
+                state.span = span
+                importedOrder.push(String.from(localName))
+            } else if existingSymbol != symbolId {
+                var message = String.from("duplicate import binding '")
+                message.push(localName)
+                message.push("'")
+                var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", span)
+                diagnostic.setPackageIfEmpty(packageName)
+                diagnostic.addLabel(existingSpan, "previous import here")
+                diagnostics.push(move diagnostic)
+            }
+        }
+        None => {
+            bindings.push(BindingState {
+                name: String.from(localName),
+                symbolId: symbolId,
+                viaPrelude: false,
+                origin: 1,
+                span: span,
+            })
+            importedOrder.push(String.from(localName))
+        }
+    }
+}
+pub fun importItemFromModule(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut bindings: Vec<BindingState>,
+    mut importedOrder: Vec<String>,
+    moduleId: USize,
+    modulePath: Text,
+    packageName: Text,
+    targetModule: USize,
+    importedName: Text,
+    importedSpan: Span,
+) {
+    match findLocalBinding(tables.localBindings.at(targetModule), importedName) {
+        Some(symbolId) => {
+            if !isSymbolAccessible(tables.symbols, modules, symbolId, moduleId) {
+                reportAccessError(
+                    tables,
+                    modules,
+                    symbolId,
+                    moduleId,
+                    importedSpan,
+                    mut diagnostics,
+                )
+            }
+            addImportBindingValue(
+                tables,
+                modules,
+                mut diagnostics,
+                mut bindings,
+                mut importedOrder,
+                moduleId,
+                modulePath,
+                packageName,
+                importedName,
+                symbolId,
+                importedSpan,
+            )
+        }
+        None => {
+            let targetPath = String.from(modules.at(targetModule).module.modulePath.view())
+            var message = String.from("name '")
+            message.push(importedName)
+            message.push("' is not defined in module '")
+            message.push(targetPath.view())
+            message.push("'")
+            pushDiagnostic(
+                mut diagnostics,
+                .UndefinedName,
+                message.view(),
+                "frontend",
+                "name",
+                importedSpan,
+                packageName,
+            )
+        }
+    }
+}
+pub fun buildModuleScopes(
+    mut tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    let moduleCount = modules.len()
+    var moduleId: USize = 0
+    while moduleId < moduleCount {
+        let modulePath = String.from(modules.at(moduleId).module.modulePath.view())
+        let packageName = String.from(modules.at(moduleId).module.packageName.view())
+        var bindings = Vec::<BindingState>.withCapacity(tables.prelude.len() + 8)
+        for i in 0..tables.prelude.len() {
+            let preludeEntry = tables.prelude.at(i)
+            bindings.push(BindingState {
+                name: String.from(preludeEntry.name.view()),
+                symbolId: preludeEntry.symbolId,
+                viaPrelude: true,
+                origin: 0,
+                span: tables.symbols.at(preludeEntry.symbolId).span,
+            })
+        }
+        var importedOrder = Vec::<String>.withCapacity(4)
+        let useCount = modules.at(moduleId).module.ast.uses.len()
+        var useIndex: USize = 0
+        while useIndex < useCount {
+            let useEntry = modules.at(moduleId).uses.at(useIndex)
+            if useEntry.kind != UseResolutionKind.Unresolved && useEntry.targetModule < moduleCount {
+                let targetModule = useEntry.targetModule
+                let decl = modules.at(moduleId).module.ast.uses.at(useIndex)
+                if useEntry.kind == UseResolutionKind.Module {
+                    if decl.path.len() > 0 {
+                        let lastIdentifier = decl.path.at(decl.path.len() - 1)
+                        let moduleSymbol = tables.moduleSymbols.at(targetModule)
+                        addImportBindingValue(
+                            tables,
+                            modules,
+                            mut diagnostics,
+                            mut bindings,
+                            mut importedOrder,
+                            moduleId,
+                            modulePath.view(),
+                            packageName.view(),
+                            lastIdentifier.name.view(),
+                            moduleSymbol,
+                            lastIdentifier.span,
+                        )
+                    }
+                } else if useEntry.kind == UseResolutionKind.Item {
+                    if decl.path.len() > 0 {
+                        let lastIdentifier = decl.path.at(decl.path.len() - 1)
+                        importItemFromModule(
+                            tables,
+                            modules,
+                            mut diagnostics,
+                            mut bindings,
+                            mut importedOrder,
+                            moduleId,
+                            modulePath.view(),
+                            packageName.view(),
+                            targetModule,
+                            lastIdentifier.name.view(),
+                            lastIdentifier.span,
+                        )
+                    }
+                } else if useEntry.kind == UseResolutionKind.Group {
+                    var g: USize = 0
+                    while g < decl.group.len() {
+                        let groupName = decl.group.at(g)
+                        importItemFromModule(
+                            tables,
+                            modules,
+                            mut diagnostics,
+                            mut bindings,
+                            mut importedOrder,
+                            moduleId,
+                            modulePath.view(),
+                            packageName.view(),
+                            targetModule,
+                            groupName.name.view(),
+                            groupName.span,
+                        )
+                        g += 1
+                    }
+                }
+            }
+            useIndex += 1
+        }
+        let localCount = tables.localBindings.at(moduleId).len()
+        var li: USize = 0
+        while li < localCount {
+            let localBinding = tables.localBindings.at(moduleId).at(li)
+            let localName = String.from(localBinding.localName.view())
+            let localSymbol = localBinding.symbolId
+            let localSpan = tables.symbols.at(localSymbol).span
+            match findBindingStateIndex(bindings, localName.view()) {
+                Some(index) => {
+                    var state = bindings.atMut(index)
+                    state.symbolId = localSymbol
+                    state.viaPrelude = false
+                    state.origin = 2
+                    state.span = localSpan
+                }
+                None => {
+                    bindings.push(BindingState {
+                        name: String.from(localName.view()),
+                        symbolId: localSymbol,
+                        viaPrelude: false,
+                        origin: 2,
+                        span: localSpan,
+                    })
+                }
+            }
+            li += 1
+        }
+
+        var output = Vec::<ScopeBinding>.withCapacity(bindings.len())
+        var emitted = Vec::<String>.withCapacity(bindings.len())
+        for i in 0..tables.prelude.len() {
+            let preludeName = tables.prelude.at(i).name.view()
+            match findBindingStateIndex(bindings, preludeName) {
+                Some(index) => {
+                    let state = bindings.at(index)
+                    if state.origin == 0 && !containsStringValue(emitted, state.name.view()) {
+                        emitted.push(String.from(state.name.view()))
+                        output.push(ScopeBinding {
+                            localName: String.from(state.name.view()),
+                            symbolId: state.symbolId,
+                            viaPrelude: true,
+                        })
+                    }
+                }
+                None => {}
+            }
+        }
+        for i in 0..importedOrder.len() {
+            let importedName = importedOrder.at(i)
+            match findBindingStateIndex(bindings, importedName.view()) {
+                Some(index) => {
+                    let state = bindings.at(index)
+                    if state.origin == 1 && !containsStringValue(emitted, state.name.view()) {
+                        emitted.push(String.from(state.name.view()))
+                        output.push(ScopeBinding {
+                            localName: String.from(state.name.view()),
+                            symbolId: state.symbolId,
+                            viaPrelude: false,
+                        })
+                    }
+                }
+                None => {}
+            }
+        }
+        for i in 0..tables.localBindings.at(moduleId).len() {
+            let localName = tables.localBindings.at(moduleId).at(i).localName.view()
+            match findBindingStateIndex(bindings, localName) {
+                Some(index) => {
+                    let state = bindings.at(index)
+                    if state.origin == 2 && !containsStringValue(emitted, state.name.view()) {
+                        emitted.push(String.from(state.name.view()))
+                        output.push(ScopeBinding {
+                            localName: String.from(state.name.view()),
+                            symbolId: state.symbolId,
+                            viaPrelude: false,
+                        })
+                    }
+                }
+                None => {}
+            }
+        }
+        tables.moduleScopes.push(ModuleScope {
+            moduleId: moduleId,
+            bindings: move output,
+        })
+        moduleId += 1
+    }
+}
+pub struct EntryInfo {
+    pub hasEntry: Bool
+    pub entrySymbol: USize
+    pub exampleModules: Vec<ModuleId>
+}
+pub fun hasExampleDeclaration(modules: Vec<ModuleEntry>, moduleId: USize) -> Bool {
+    let itemCount = modules.at(moduleId).module.ast.items.len()
+    var i: USize = 0
+    while i < itemCount {
+        let itemId = modules.at(moduleId).module.ast.items.at(i)
+        let item = modules.at(moduleId).module.arena.item(itemId)
+        match item.declaration {
+            .Example(_) => return true
+            _ => {}
+        }
+        i += 1
+    }
+    return false
+}
+pub fun tryEntrySymbol(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    modulePath: Text,
+    functionName: Text,
+) -> USize {
+    match findModuleByPath(modules, modulePath) {
+        Some(moduleId) => {
+            match findLocalBinding(tables.localBindings.at(moduleId), functionName) {
+                Some(symbolId) => {
+                    if tables.symbols.at(symbolId).kind == ResolvedSymbolKind.Function {
+                        return symbolId
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return noSymbol
+}
+pub fun findEntryAndExamples(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    rootManifest: Manifest,
+    rootPackage: Text,
+    singleFile: Bool,
+) -> EntryInfo {
+    var exampleModules = Vec::<ModuleId>.withCapacity(4)
+    for i in 0..modules.len() {
+        if hasExampleDeclaration(modules, i) {
+            exampleModules.push(i)
+        }
+    }
+    if rootManifest.package.kind != PackageKind.Application {
+        return EntryInfo {
+            hasEntry: false,
+            entrySymbol: noSymbol,
+            exampleModules: move exampleModules,
+        }
+    }
+    var entryText = rootManifest.package.entry.view()
+    if entryText.len() == 0 {
+        entryText = "main.main"
+    }
+    let functionName = lastDotSegment(entryText)
+    let modulePart = dropDotSuffix(entryText)
+    if modulePart.len() > 0 {
+        var qualifiedModule = String.from(rootPackage)
+        qualifiedModule.pushChar('.')
+        qualifiedModule.push(modulePart.view())
+        let firstTry = tryEntrySymbol(tables, modules, qualifiedModule.view(), functionName.view())
+        if firstTry != noSymbol {
+            return EntryInfo {
+                hasEntry: true,
+                entrySymbol: firstTry,
+                exampleModules: move exampleModules,
+            }
+        }
+        let secondTry = tryEntrySymbol(tables, modules, modulePart.view(), functionName.view())
+        if secondTry != noSymbol {
+            return EntryInfo {
+                hasEntry: true,
+                entrySymbol: secondTry,
+                exampleModules: move exampleModules,
+            }
+        }
+    }
+    if singleFile {
+        for i in 0..modules.len() {
+            if modules.at(i).module.packageName.view() != rootPackage {
+                continue
+            }
+            match findLocalBinding(tables.localBindings.at(i), functionName.view()) {
+                Some(symbolId) => {
+                    if tables.symbols.at(symbolId).kind == ResolvedSymbolKind.Function {
+                        return EntryInfo {
+                            hasEntry: true,
+                            entrySymbol: symbolId,
+                            exampleModules: move exampleModules,
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    return EntryInfo {
+        hasEntry: false,
+        entrySymbol: noSymbol,
+        exampleModules: move exampleModules,
+    }
+}
+pub fun assemblePackage(
+    move tables: ResolveTables,
+    move files: FileTable,
+    mut modules: Vec<ModuleEntry>,
+    rootPackage: Text,
+    move rootManifest: Manifest,
+    move entryInfo: EntryInfo,
+) -> ResolvedPackage {
+    var loadedModules = Vec::<LoadedModule>.withCapacity(modules.len())
+    while modules.len() > 0 {
+        let entry = modules.removeAt(0)
+        loadedModules.push(move entry.module)
+    }
+    return ResolvedPackage {
+        rootPackage: String.from(rootPackage),
+        rootManifest: move rootManifest,
+        files: move files,
+        modules: move loadedModules,
+        symbols: move tables.symbols,
+        impls: move tables.impls,
+        moduleScopes: move tables.moduleScopes,
+        hasEntryFunction: entryInfo.hasEntry,
+        entryFunctionSymbol: entryInfo.entrySymbol,
+        exampleModules: move entryInfo.exampleModules,
+    }
+}

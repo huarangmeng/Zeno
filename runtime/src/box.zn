@@ -1,0 +1,333 @@
+//! 纯 Zeno 实现的 Stage 0 Box 底层存储 ABI。
+
+use core.ffi.{CFunction, CConstPointer, CPointer}
+use core.mem.{sizeOf}
+use core.raw.{
+    addressOfMut, constPtrAddr, isNull, isNullConst, nullConstPtr, nullPtr, ptrAddr, ptrAsConst,
+    ptrCast, ptrCopyOverlapping, ptrRead, ptrWrite, ptrWriteBytes,
+}
+
+const statusOk: I32 = 0
+const statusInvalid: I32 = 1
+const statusOutOfMemory: I32 = 2
+
+/// 集合分配器回调表，与 C ABI 布局一致。
+@Layout(C)
+pub copy struct CollectionAllocator {
+    pub context: CPointer<U8>
+    pub allocate: CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>
+    pub deallocate: CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>
+}
+
+/// Box 存储布局，与 C ABI 布局一致。
+@Layout(C)
+pub copy struct BoxStorage {
+    pub data: CPointer<U8>
+    pub size: USize
+    pub alignment: USize
+    pub allocator: CollectionAllocator
+}
+
+interface AllocateInvoker {
+    fun invokeAllocate(self, size: USize, alignment: USize) -> CPointer<U8>
+}
+
+interface DeallocateInvoker {
+    fun invokeDeallocate(self, pointer: CPointer<U8>, size: USize, alignment: USize)
+}
+
+// 通过接口动态派发构造一次性调用槽，使 C 回调按 (context, 参数...) 约定被调用。
+@Layout(C)
+copy struct CallbackSlot {
+    callback: CPointer<U8>
+}
+
+@Layout(C)
+copy struct CallbackPair {
+    data: CPointer<U8>
+    vtable: CPointer<U8>
+}
+
+@Export("runtime.alloc.allocate")
+@Abi(C)
+trust extern "C" fun runtimeAllocatorAllocate(size: USize, alignment: USize) -> CPointer<U8>
+
+@Export("runtime.alloc.deallocate")
+@Abi(C)
+trust extern "C" fun runtimeAllocatorDeallocate(pointer: CPointer<U8>, size: USize, alignment: USize)
+
+@Export("runtime.alloc.reallocate")
+@Abi(C)
+trust extern "C" fun runtimeAllocatorReallocate(
+    pointer: CPointer<U8>,
+    oldSize: USize,
+    oldAlignment: USize,
+    newSize: USize,
+    newAlignment: USize,
+) -> CPointer<U8>
+
+@Abi(C)
+fun boxDefaultAllocate(context: CPointer<U8>, size: USize, alignment: USize) -> CPointer<U8> {
+    let _ = context
+    trust {
+        return runtimeAllocatorAllocate(size, alignment)
+    }
+}
+
+@Abi(C)
+fun boxDefaultDeallocate(context: CPointer<U8>, pointer: CPointer<U8>, size: USize, alignment: USize) {
+    let _ = context
+    trust {
+        runtimeAllocatorDeallocate(pointer, size, alignment)
+    }
+}
+
+fun callAllocate(
+    callback: CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+    context: CPointer<U8>,
+    size: USize,
+    alignment: USize,
+) -> CPointer<U8> {
+    trust {
+        var slot = CallbackSlot { callback: callback as CPointer<U8> }
+        let vtable = ptrCast::<CallbackSlot, U8>(addressOfMut(slot))
+        let pair = CallbackPair { data: context, vtable: vtable }
+        let invoker = pair as dyn AllocateInvoker
+        return invoker.invokeAllocate(size, alignment)
+    }
+}
+
+fun callDeallocate(
+    callback: CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    context: CPointer<U8>,
+    pointer: CPointer<U8>,
+    size: USize,
+    alignment: USize,
+) {
+    trust {
+        var slot = CallbackSlot { callback: callback as CPointer<U8> }
+        let vtable = ptrCast::<CallbackSlot, U8>(addressOfMut(slot))
+        let pair = CallbackPair { data: context, vtable: vtable }
+        let invoker = pair as dyn DeallocateInvoker
+        invoker.invokeDeallocate(pointer, size, alignment)
+    }
+}
+
+fun isPowerOfTwo(value: USize) -> Bool {
+    if value == 0 {
+        return false
+    }
+    return (value & (value - 1)) == 0
+}
+
+fun pointerIsAligned(pointer: CPointer<U8>, alignment: USize) -> Bool {
+    if isNull(pointer) || alignment == 0 {
+        return false
+    }
+    return ptrAddr(pointer) % alignment == 0
+}
+
+fun emptyCollectionAllocator() -> CollectionAllocator {
+    return CollectionAllocator {
+        context: nullPtr::<U8>(),
+        allocate: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+        deallocate: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    }
+}
+
+fun emptyBox() -> BoxStorage {
+    return BoxStorage {
+        data: nullPtr::<U8>(),
+        size: 0,
+        alignment: 0,
+        allocator: emptyCollectionAllocator(),
+    }
+}
+
+fun defaultCollectionAllocator() -> CollectionAllocator {
+    return CollectionAllocator {
+        context: nullPtr::<U8>(),
+        allocate: boxDefaultAllocate as CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+        deallocate: boxDefaultDeallocate as CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    }
+}
+
+fun allocatorIsValid(allocator: CollectionAllocator) -> Bool {
+    let allocateAddress = ptrAddr(allocator.allocate as CPointer<U8>)
+    let deallocateAddress = ptrAddr(allocator.deallocate as CPointer<U8>)
+    return allocateAddress != 0 && deallocateAddress != 0
+}
+
+fun readAllocator(pointer: CConstPointer<CollectionAllocator>) -> CollectionAllocator {
+    trust {
+        return ptrRead::<CollectionAllocator>(pointer)
+    }
+}
+
+fun readBox(pointer: CPointer<BoxStorage>) -> BoxStorage {
+    trust {
+        return ptrRead::<BoxStorage>(ptrAsConst(pointer))
+    }
+}
+
+fun readBoxConst(pointer: CConstPointer<BoxStorage>) -> BoxStorage {
+    trust {
+        return ptrRead::<BoxStorage>(pointer)
+    }
+}
+
+fun writeBox(pointer: CPointer<BoxStorage>, value: BoxStorage) {
+    trust {
+        ptrWrite::<BoxStorage>(pointer, value)
+    }
+}
+
+fun zeroBoxMemory(pointer: CPointer<BoxStorage>) {
+    trust {
+        ptrWriteBytes(ptrCast::<BoxStorage, U8>(pointer), 0, sizeOf::<BoxStorage>())
+    }
+}
+
+fun copyBytes(destination: CPointer<U8>, source: CConstPointer<U8>, count: USize) {
+    if count == 0 {
+        return
+    }
+    trust {
+        ptrCopyOverlapping::<U8>(source, destination, count)
+    }
+}
+
+fun boxIsValid(box: BoxStorage) -> Bool {
+    if !allocatorIsValid(box.allocator) {
+        return false
+    }
+    if !isPowerOfTwo(box.alignment) {
+        return false
+    }
+    if box.size == 0 {
+        return isNull(box.data)
+    }
+    return pointerIsAligned(box.data, box.alignment)
+}
+
+fun boxInitCopyInternal(
+    outBox: CPointer<BoxStorage>,
+    value: CConstPointer<U8>,
+    size: USize,
+    alignment: USize,
+    allocator: CollectionAllocator,
+) -> I32 {
+    zeroBoxMemory(outBox)
+    if !allocatorIsValid(allocator) || !isPowerOfTwo(alignment) {
+        return statusInvalid
+    }
+    if size != 0 && isNullConst(value) {
+        return statusInvalid
+    }
+    var box = emptyBox()
+    box.size = size
+    box.alignment = alignment
+    box.allocator = allocator
+    if size == 0 {
+        writeBox(outBox, box)
+        return statusOk
+    }
+    let buffer = callAllocate(allocator.allocate, allocator.context, size, alignment)
+    if isNull(buffer) {
+        return statusOutOfMemory
+    }
+    if !pointerIsAligned(buffer, alignment) {
+        callDeallocate(allocator.deallocate, allocator.context, buffer, size, alignment)
+        return statusInvalid
+    }
+    copyBytes(buffer, value, size)
+    box.data = buffer
+    writeBox(outBox, box)
+    return statusOk
+}
+
+@Export("runtime.box.initCopy")
+@Abi(C)
+pub fun boxInitCopy(
+    outBox: CPointer<BoxStorage>,
+    value: CConstPointer<U8>,
+    size: USize,
+    alignment: USize,
+    allocator: CConstPointer<CollectionAllocator>,
+) -> I32 {
+    if isNull(outBox) {
+        return statusInvalid
+    }
+    zeroBoxMemory(outBox)
+    if isNullConst(allocator) {
+        return statusInvalid
+    }
+    return boxInitCopyInternal(outBox, value, size, alignment, readAllocator(allocator))
+}
+
+@Export("runtime.box.initCopyDefault")
+@Abi(C)
+pub fun boxInitCopyDefault(
+    outBox: CPointer<BoxStorage>,
+    value: CConstPointer<U8>,
+    size: USize,
+    alignment: USize,
+) -> I32 {
+    if isNull(outBox) {
+        return statusInvalid
+    }
+    zeroBoxMemory(outBox)
+    return boxInitCopyInternal(outBox, value, size, alignment, defaultCollectionAllocator())
+}
+
+@Export("runtime.box.cloneBytes")
+@Abi(C)
+pub fun boxCloneBytes(
+    sourcePtr: CConstPointer<BoxStorage>,
+    outClone: CPointer<BoxStorage>,
+    allocator: CConstPointer<CollectionAllocator>,
+) -> I32 {
+    if isNullConst(sourcePtr) || isNull(outClone) {
+        return statusInvalid
+    }
+    if constPtrAddr(sourcePtr) == ptrAddr(outClone) {
+        return statusInvalid
+    }
+    if isNullConst(allocator) {
+        return statusInvalid
+    }
+    let source = readBoxConst(sourcePtr)
+    if !boxIsValid(source) {
+        return statusInvalid
+    }
+    let alloc = readAllocator(allocator)
+    if !allocatorIsValid(alloc) {
+        return statusInvalid
+    }
+    return boxInitCopyInternal(
+        outClone,
+        ptrAsConst(source.data),
+        source.size,
+        source.alignment,
+        alloc,
+    )
+}
+
+@Export("runtime.box.drop")
+@Abi(C)
+pub fun boxDrop(box: CPointer<BoxStorage>) {
+    if isNull(box) {
+        return
+    }
+    let value = readBox(box)
+    if !isNull(value.data) && allocatorIsValid(value.allocator) {
+        callDeallocate(
+            value.allocator.deallocate,
+            value.allocator.context,
+            value.data,
+            value.size,
+            value.alignment,
+        )
+    }
+    zeroBoxMemory(box)
+}

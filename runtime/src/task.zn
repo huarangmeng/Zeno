@@ -1,0 +1,531 @@
+//! 纯 Zeno 实现的任务运行时：任务句柄、完成通知、协作取消与结果交付。
+//!
+//! 目标任务由宿主 pthread 直接执行，独立观察者线程负责 join 任务线程并发布
+//! 完成结果；任务结构按 8 字节槽位布局，前 64 字节为互斥量、其后 64 字节为
+//! 条件变量，以兼容 macOS 与 Linux 的 pthread 结构尺寸。
+
+use core.ffi.CPointer
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicFetchSubU64, atomicLoadU64, atomicStoreU64,
+    isNull, nullPtr, ptrAddr, ptrAsConst, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
+    ptrWriteBytes,
+}
+
+const taskOk: I32 = 0
+const taskInvalidArgument: I32 = 1
+const taskResourceUnavailable: I32 = 2
+const taskTimeout: I32 = 3
+const taskNotJoinable: I32 = 4
+const taskSelfJoin: I32 = 5
+const taskSystemError: I32 = 6
+const taskCancelled: I32 = 7
+
+const maxTimeSeconds: U64 = 9223372036854775807
+const maxSlotIndex: U64 = 18446744073709551615
+const taskCondOffset: ISize = 64
+const taskRefsOffset: ISize = 128
+const taskCancelOffset: ISize = 136
+const taskCompletedOffset: ISize = 144
+const taskResultStatusOffset: ISize = 152
+const taskResultValueOffset: ISize = 156
+const taskThreadIdOffset: ISize = 160
+const taskSlotOffset: ISize = 168
+const taskAllocSize: USize = 192
+const registryTableOffset: USize = 64
+const registrySlotCount: U64 = 1024
+const registryMemorySize: USize = 8256
+
+static registryPointer: U64 = 0
+
+@Layout(C)
+pub copy struct TaskResult {
+    pub status: I32
+    pub value: I32
+}
+
+@Layout(C)
+pub copy struct Timespec {
+    pub seconds: U64
+    pub nanoseconds: U64
+}
+
+@Export("malloc")
+trust extern "C" fun cMalloc(size: USize) -> CPointer<U8>
+
+@Export("free")
+trust extern "C" fun cFree(pointer: CPointer<U8>)
+
+@Export("clock_gettime")
+trust extern "C" fun clockGettime(clockId: I32, outTime: CPointer<Timespec>) -> I32
+
+@Export("pthread_mutex_init")
+trust extern "C" fun pthreadMutexInit(mutex: CPointer<U8>, attributes: CPointer<U8>) -> I32
+
+@Export("pthread_mutex_destroy")
+trust extern "C" fun pthreadMutexDestroy(mutex: CPointer<U8>) -> I32
+
+@Export("pthread_mutex_lock")
+trust extern "C" fun pthreadMutexLock(mutex: CPointer<U8>) -> I32
+
+@Export("pthread_mutex_unlock")
+trust extern "C" fun pthreadMutexUnlock(mutex: CPointer<U8>) -> I32
+
+@Export("pthread_cond_init")
+trust extern "C" fun pthreadCondInit(cond: CPointer<U8>, attributes: CPointer<U8>) -> I32
+
+@Export("pthread_cond_destroy")
+trust extern "C" fun pthreadCondDestroy(cond: CPointer<U8>) -> I32
+
+@Export("pthread_cond_wait")
+trust extern "C" fun pthreadCondWait(cond: CPointer<U8>, mutex: CPointer<U8>) -> I32
+
+@Export("pthread_cond_timedwait")
+trust extern "C" fun pthreadCondTimedwait(
+    cond: CPointer<U8>,
+    mutex: CPointer<U8>,
+    deadline: CPointer<Timespec>,
+) -> I32
+
+@Export("pthread_cond_broadcast")
+trust extern "C" fun pthreadCondBroadcast(cond: CPointer<U8>) -> I32
+
+@Export("pthread_create")
+trust extern "C" fun pthreadCreate(
+    thread: CPointer<U64>,
+    attr: CPointer<U8>,
+    startRoutine: fun(context: CPointer<U8>) -> I32,
+    arg: CPointer<U8>,
+) -> I32
+
+@Export("pthread_join")
+trust extern "C" fun pthreadJoin(thread: U64, retval: CPointer<CPointer<U8>>) -> I32
+
+@Export("pthread_detach")
+trust extern "C" fun pthreadDetach(thread: U64) -> I32
+
+@Export("pthread_self")
+trust extern "C" fun pthreadSelf() -> U64
+
+fun isTimeoutError(error: I32) -> Bool {
+    // macOS ETIMEDOUT = 60，Linux ETIMEDOUT = 110。
+    return error == 60 || error == 110
+}
+
+fun taskResourceStatus(error: I32) -> I32 {
+    // ENOMEM 在两个平台均为 12；EAGAIN 在 macOS 为 35、Linux 为 11。
+    if error == 12 || error == 11 || error == 35 {
+        return taskResourceUnavailable
+    }
+    return taskSystemError
+}
+
+fun taskSpawnError(error: I32) -> I32 {
+    if error == 11 || error == 35 {
+        return taskResourceUnavailable
+    }
+    return taskSystemError
+}
+
+fun taskFieldU64(task: CPointer<U8>, offset: ISize) -> CPointer<U64> {
+    return ptrCast::<U8, U64>(ptrByteAdd(task, offset))
+}
+
+fun taskCondPointer(task: CPointer<U8>) -> CPointer<U8> {
+    return ptrByteAdd(task, taskCondOffset)
+}
+
+fun taskResultStatusPointer(task: CPointer<U8>) -> CPointer<I32> {
+    return ptrCast::<U8, I32>(ptrByteAdd(task, taskResultStatusOffset))
+}
+
+fun taskResultValuePointer(task: CPointer<U8>) -> CPointer<I32> {
+    return ptrCast::<U8, I32>(ptrByteAdd(task, taskResultValueOffset))
+}
+
+fun registryTableSlotPointer(registry: CPointer<U8>, index: USize) -> CPointer<U64> {
+    let byteOffset = registryTableOffset + index * 8
+    return ptrCast::<U8, U64>(ptrByteAdd(registry, byteOffset as ISize))
+}
+
+fun deadlineAfter(milliseconds: U64) -> Timespec {
+    return trust {
+        var deadline = Timespec { seconds: 0, nanoseconds: 0 }
+        let clockResult = clockGettime(0, addressOfMut(deadline))
+        let seconds = milliseconds / 1000
+        let nanoseconds = (milliseconds % 1000) * 1000000
+        if seconds > maxTimeSeconds - deadline.seconds {
+            deadline.seconds = maxTimeSeconds
+            deadline.nanoseconds = 999999999
+            return deadline
+        }
+        deadline.seconds += seconds
+        deadline.nanoseconds += nanoseconds
+        if deadline.nanoseconds >= 1000000000 {
+            deadline.seconds += 1
+            deadline.nanoseconds -= 1000000000
+        }
+        return deadline
+    }
+}
+
+fun ensureRegistry() -> CPointer<U8> {
+    return trust {
+        let cacheSlot = addressOfMut(registryPointer)
+        let existing = atomicLoadU64(ptrAsConst(cacheSlot))
+        if existing != 0 {
+            return ptrFromAddr::<U8>(existing as USize)
+        }
+        let storage = cMalloc(registryMemorySize)
+        if isNull(storage) {
+            return nullPtr::<U8>()
+        }
+        ptrWriteBytes(storage, 0, registryMemorySize)
+        let initError = pthreadMutexInit(storage, nullPtr::<U8>())
+        if initError != 0 {
+            cFree(storage)
+            return nullPtr::<U8>()
+        }
+        let address = ptrAddr(storage) as U64
+        let exchange = atomicCompareExchangeU64(cacheSlot, 0, address)
+        if exchange.0 {
+            return storage
+        }
+        let destroyStorage = pthreadMutexDestroy(storage)
+        cFree(storage)
+        return ptrFromAddr::<U8>(exchange.1 as USize)
+    }
+}
+
+fun registerTaskInRegistry(task: CPointer<U8>) -> U64 {
+    return trust {
+        let registry = ensureRegistry()
+        if isNull(registry) {
+            return maxSlotIndex
+        }
+        let lockError = pthreadMutexLock(registry)
+        if lockError != 0 {
+            return maxSlotIndex
+        }
+        var selected = maxSlotIndex
+        var index: U64 = 0
+        while index < registrySlotCount {
+            let slot = registryTableSlotPointer(registry, index as USize)
+            if ptrReadMut(slot) == 0 {
+                ptrWrite(slot, ptrAddr(task) as U64)
+                selected = index
+                break
+            }
+            index += 1
+        }
+        let unlockError = pthreadMutexUnlock(registry)
+        return selected
+    }
+}
+
+fun unregisterTaskFromRegistry(task: CPointer<U8>) {
+    trust {
+        let registry = ensureRegistry()
+        if isNull(registry) {
+            return
+        }
+        let lockError = pthreadMutexLock(registry)
+        if lockError != 0 {
+            return
+        }
+        let slotIndex = ptrReadMut(taskFieldU64(task, taskSlotOffset))
+        if slotIndex < registrySlotCount {
+            let slot = registryTableSlotPointer(registry, slotIndex as USize)
+            ptrWrite(slot, 0)
+        }
+        let unlockError = pthreadMutexUnlock(registry)
+    }
+}
+
+fun releaseTask(task: CPointer<U8>) {
+    trust {
+        let refsPointer = taskFieldU64(task, taskRefsOffset)
+        let previous = atomicFetchSubU64(refsPointer, 1)
+        if previous != 1 {
+            return
+        }
+        let destroyCond = pthreadCondDestroy(taskCondPointer(task))
+        let destroyMutex = pthreadMutexDestroy(task)
+        cFree(task)
+    }
+}
+
+fun waitForCompletion(
+    task: CPointer<U8>,
+    hasDeadline: Bool,
+    deadlinePointer: CPointer<Timespec>,
+) -> I32 {
+    return trust {
+        let lockError = pthreadMutexLock(task)
+        if lockError != 0 {
+            return taskSystemError
+        }
+        let completedPointer = taskFieldU64(task, taskCompletedOffset)
+        while ptrReadMut(completedPointer) == 0 {
+            var error: I32 = 0
+            if hasDeadline {
+                error = pthreadCondTimedwait(taskCondPointer(task), task, deadlinePointer)
+            } else {
+                error = pthreadCondWait(taskCondPointer(task), task)
+            }
+            let completedNow = ptrReadMut(completedPointer) != 0
+            if isTimeoutError(error) && !completedNow {
+                let unlockError = pthreadMutexUnlock(task)
+                return taskTimeout
+            }
+            if error != 0 {
+                let unlockError = pthreadMutexUnlock(task)
+                return taskSystemError
+            }
+        }
+        let unlockError = pthreadMutexUnlock(task)
+        return taskOk
+    }
+}
+
+fun joinCompleted(task: CPointer<U8>, outResult: CPointer<TaskResult>) -> I32 {
+    if !isNull(outResult) {
+        let status = ptrReadMut(taskResultStatusPointer(task))
+        let value = ptrReadMut(taskResultValuePointer(task))
+        ptrWrite(outResult, TaskResult { status: status, value: value })
+    }
+    releaseTask(task)
+    return taskOk
+}
+
+fun taskRunner(context: CPointer<U8>) -> I32 {
+    return trust {
+        let task = context
+        let selfId = pthreadSelf()
+        let detachResult = pthreadDetach(selfId)
+        let threadId = atomicLoadU64(ptrAsConst(taskFieldU64(task, taskThreadIdOffset)))
+        var returnPointer: CPointer<U8> = nullPtr::<U8>()
+        let joinError = pthreadJoin(threadId, addressOfMut(returnPointer))
+        let rawBits = ptrAddr(returnPointer) as U64
+        let value = I32.truncate(rawBits)
+        let lockError = pthreadMutexLock(task)
+        let cancelPointer = taskFieldU64(task, taskCancelOffset)
+        let cancelValue = atomicLoadU64(ptrAsConst(cancelPointer))
+        var status: I32 = taskOk
+        if cancelValue != 0 {
+            status = taskCancelled
+        }
+        ptrWrite(taskResultStatusPointer(task), status)
+        ptrWrite(taskResultValuePointer(task), value)
+        ptrWrite(taskFieldU64(task, taskCompletedOffset), 1)
+        let broadcastResult = pthreadCondBroadcast(taskCondPointer(task))
+        let unlockError = pthreadMutexUnlock(task)
+        unregisterTaskFromRegistry(task)
+        releaseTask(task)
+        return 0
+    }
+}
+
+@Export("runtime.task.spawn")
+@Abi(C)
+pub fun taskSpawn(
+    entry: fun(context: CPointer<U8>) -> I32,
+    context: CPointer<U8>,
+    outTask: CPointer<CPointer<U8>>,
+) -> I32 {
+    return trust {
+        if isNull(outTask) {
+            return taskInvalidArgument
+        }
+        ptrWrite(outTask, nullPtr::<U8>())
+        let entryPointer = entry as CPointer<U8>
+        if isNull(entryPointer) {
+            return taskInvalidArgument
+        }
+        let task = cMalloc(taskAllocSize)
+        if isNull(task) {
+            return taskResourceUnavailable
+        }
+        ptrWriteBytes(task, 0, taskAllocSize)
+        let mutexInitError = pthreadMutexInit(task, nullPtr::<U8>())
+        if mutexInitError != 0 {
+            cFree(task)
+            return taskResourceStatus(mutexInitError)
+        }
+        let condPointer = taskCondPointer(task)
+        let condInitError = pthreadCondInit(condPointer, nullPtr::<U8>())
+        if condInitError != 0 {
+            let destroyMutex = pthreadMutexDestroy(task)
+            cFree(task)
+            return taskResourceStatus(condInitError)
+        }
+        ptrWrite(taskFieldU64(task, taskRefsOffset), 2)
+        ptrWrite(taskFieldU64(task, taskCancelOffset), 0)
+        ptrWrite(taskFieldU64(task, taskCompletedOffset), 0)
+        ptrWrite(taskResultStatusPointer(task), 0)
+        ptrWrite(taskResultValuePointer(task), 0)
+        ptrWrite(taskFieldU64(task, taskThreadIdOffset), 0)
+        ptrWrite(taskFieldU64(task, taskSlotOffset), 0)
+        let slotValue = registerTaskInRegistry(task)
+        if slotValue == maxSlotIndex {
+            let destroyCond = pthreadCondDestroy(condPointer)
+            let destroyMutex = pthreadMutexDestroy(task)
+            cFree(task)
+            return taskResourceUnavailable
+        }
+        ptrWrite(taskFieldU64(task, taskSlotOffset), slotValue)
+        let threadSlot = taskFieldU64(task, taskThreadIdOffset)
+        let createError = pthreadCreate(threadSlot, nullPtr::<U8>(), entry, context)
+        if createError != 0 {
+            unregisterTaskFromRegistry(task)
+            let destroyCond = pthreadCondDestroy(condPointer)
+            let destroyMutex = pthreadMutexDestroy(task)
+            cFree(task)
+            return taskSpawnError(createError)
+        }
+        var watcherThread: U64 = 0
+        let watcherError = pthreadCreate(
+            addressOfMut(watcherThread),
+            nullPtr::<U8>(),
+            taskRunner,
+            task,
+        )
+        if watcherError != 0 {
+            let threadId = atomicLoadU64(ptrAsConst(threadSlot))
+            let detachResult = pthreadDetach(threadId)
+            unregisterTaskFromRegistry(task)
+            let destroyCond = pthreadCondDestroy(condPointer)
+            let destroyMutex = pthreadMutexDestroy(task)
+            cFree(task)
+            return taskSpawnError(watcherError)
+        }
+        ptrWrite(outTask, task)
+        return taskOk
+    }
+}
+
+fun selfJoinCheck(task: CPointer<U8>) -> Bool {
+    return trust {
+        let selfId = pthreadSelf()
+        let threadId = atomicLoadU64(ptrAsConst(taskFieldU64(task, taskThreadIdOffset)))
+        if threadId == 0 || threadId != selfId {
+            return false
+        }
+        let completed = ptrReadMut(taskFieldU64(task, taskCompletedOffset))
+        if completed != 0 {
+            return false
+        }
+        return true
+    }
+}
+
+@Export("runtime.task.join")
+@Abi(C)
+pub fun taskJoin(task: CPointer<U8>, outResult: CPointer<TaskResult>) -> I32 {
+    return trust {
+        if isNull(task) {
+            return taskInvalidArgument
+        }
+        if selfJoinCheck(task) {
+            return taskSelfJoin
+        }
+        let status = waitForCompletion(task, false, nullPtr::<Timespec>())
+        if status == taskOk {
+            return joinCompleted(task, outResult)
+        }
+        return status
+    }
+}
+
+@Export("runtime.task.joinTimeout")
+@Abi(C)
+pub fun taskJoinTimeout(
+    task: CPointer<U8>,
+    timeoutMilliseconds: U64,
+    outResult: CPointer<TaskResult>,
+) -> I32 {
+    return trust {
+        if isNull(task) {
+            return taskInvalidArgument
+        }
+        if selfJoinCheck(task) {
+            return taskSelfJoin
+        }
+        var deadline = deadlineAfter(timeoutMilliseconds)
+        let status = waitForCompletion(task, true, addressOfMut(deadline))
+        if status == taskOk {
+            return joinCompleted(task, outResult)
+        }
+        return status
+    }
+}
+
+@Export("runtime.task.cancel")
+@Abi(C)
+pub fun taskCancel(task: CPointer<U8>) -> I32 {
+    return trust {
+        if isNull(task) {
+            return taskInvalidArgument
+        }
+        atomicStoreU64(taskFieldU64(task, taskCancelOffset), 1)
+        return taskOk
+    }
+}
+
+@Export("runtime.task.detach")
+@Abi(C)
+pub fun taskDetach(task: CPointer<U8>) -> I32 {
+    return trust {
+        if isNull(task) {
+            return taskInvalidArgument
+        }
+        releaseTask(task)
+        return taskOk
+    }
+}
+
+@Export("runtime.task.cancelRequested")
+@Abi(C)
+pub fun taskCancelRequested() -> I32 {
+    return trust {
+        let registry = ensureRegistry()
+        if isNull(registry) {
+            return 0
+        }
+        let lockError = pthreadMutexLock(registry)
+        if lockError != 0 {
+            return 0
+        }
+        let selfId = pthreadSelf()
+        var result: I32 = 0
+        var index: U64 = 0
+        while index < registrySlotCount {
+            let slot = registryTableSlotPointer(registry, index as USize)
+            let stored = ptrReadMut(slot)
+            if stored != 0 {
+                let task = ptrFromAddr::<U8>(stored as USize)
+                let threadId = atomicLoadU64(ptrAsConst(taskFieldU64(task, taskThreadIdOffset)))
+                if threadId != 0 && threadId == selfId {
+                    let cancelValue = atomicLoadU64(
+                        ptrAsConst(taskFieldU64(task, taskCancelOffset)),
+                    )
+                    if cancelValue != 0 {
+                        result = 1
+                    }
+                    break
+                }
+            }
+            index += 1
+        }
+        let unlockError = pthreadMutexUnlock(registry)
+        return result
+    }
+}
+
+@Export("runtime.task.cancellationPoint")
+@Abi(C)
+pub fun taskCancellationPoint() -> I32 {
+    if taskCancelRequested() != 0 {
+        return taskCancelled
+    }
+    return taskOk
+}

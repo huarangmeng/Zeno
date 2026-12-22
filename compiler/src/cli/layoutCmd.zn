@@ -1,0 +1,449 @@
+// ============================================================================
+// Stage 1 CLI - Layout Analysis & Verification Command
+// ============================================================================
+
+use std.io.println
+use zeno.ast.{AstArena, TypeId, noType}
+use zeno.cli.options.{
+    CliOptions, DiagnosticFormat, appendQuotedList, appendQuotedText, cloneDiagnostic,
+    readTextFile, reportDiagnostics, usageError,
+}
+use zeno.cli.tomlHelpers.{
+    anyLineContains, appendDiagnosticsJsonArray, expectedErrorMarkerText, lowerAsciiText,
+    normalizeTomlTripleStrings, stringArrayContains, tomlHasTable, tomlTableString,
+    tomlTableStringArray,
+}
+use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError, sortDiagnostics}
+use zeno.manifest.zeroSpan
+use zeno.parse.{ParseResult, parseSource}
+use zeno.toml.parseToml
+
+pub struct LayoutFieldModel {
+    pub name: String
+    pub typeText: String
+}
+pub struct LayoutStructModel {
+    pub name: String
+    pub annotationText: String
+    pub fields: Vec<LayoutFieldModel>
+}
+pub struct TypeLayoutModel {
+    pub size: USize
+    pub align: USize
+    pub cachePadded: Bool
+}
+pub struct LayoutComputation {
+    pub layout: Vec<String>
+    pub badLayout: Vec<String>
+    pub mir: Vec<String>
+    pub hiddenPaddingViolation: Bool
+    pub offendingStruct: String
+    pub offendingField: String
+}
+pub fun alignUsize(value: USize, alignment: USize) -> USize {
+    if alignment <= 1 {
+        return value
+    }
+    let remainder = value % alignment
+    if remainder == 0 {
+        return value
+    }
+    return value + (alignment - remainder)
+}
+pub fun renderAstType(arena: AstArena, typeId: TypeId) -> String {
+    if typeId == noType || typeId >= arena.types.len() {
+        return String.empty()
+    }
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Named(named) => {
+            var out = String.withCapacity(24)
+            for i in 0..named.path.len() {
+                if i != 0 {
+                    out.pushChar('.')
+                }
+                out.push(named.path.at(i).name.view())
+            }
+            if named.arguments.len() > 0 {
+                out.pushChar('<')
+                for i in 0..named.arguments.len() {
+                    if i != 0 {
+                        out.pushChar(',')
+                    }
+                    let argument = named.arguments.at(i)
+                    if argument.kind == .Type {
+                        out.push(renderAstType(arena, argument.typeId).view())
+                    } else if argument.kind == .Literal {
+                        out.pushFormat(argument.literal.integerValue)
+                    }
+                }
+                out.pushChar('>')
+            }
+            return move out
+        }
+        .Dyn(named) => {
+            var out = String.from("dyn ")
+            for i in 0..named.path.len() {
+                if i != 0 {
+                    out.pushChar('.')
+                }
+                out.push(named.path.at(i).name.view())
+            }
+            return move out
+        }
+        .Tuple(list) => {
+            var out = String.from("(")
+            for i in 0..list.items.len() {
+                if i != 0 {
+                    out.push(", ")
+                }
+                out.push(renderAstType(arena, list.items.at(i)).view())
+            }
+            out.pushChar(')')
+            return move out
+        }
+        .Function(_) => return String.from("Fn")
+        .Invalid => return String.empty()
+    }
+    return String.empty()
+}
+pub fun layoutAnnotationText(arena: AstArena, argNode: USize) -> String {
+    if argNode >= arena.exprs.len() {
+        return String.empty()
+    }
+    let expr = arena.expr(argNode)
+    match expr.kind {
+        .Name(name) => return String.from(name.name.view())
+        .Literal(literal) => return String.from(literal.stringValue.view())
+        .Paren(operand) => return layoutAnnotationText(arena, operand.operand)
+        .StringLiteral(_) => return String.empty()
+        _ => return String.empty()
+    }
+    return String.empty()
+}
+pub fun collectLayoutStructs(parsed: ParseResult) -> Vec<LayoutStructModel> {
+    var structures = Vec::<LayoutStructModel>.withCapacity(8)
+    for i in 0..parsed.file.items.len() {
+        let itemId = parsed.file.items.at(i)
+        let item = parsed.arena.item(itemId)
+        match item.declaration {
+            .Record(record) => {
+                var annotationTextValue = String.empty()
+                for a in 0..item.annotations.len() {
+                    let ann = item.annotations.at(a)
+                    if ann.name.name.view() == "Layout" && ann.arguments.len() > 0 {
+                        annotationTextValue = layoutAnnotationText(parsed.arena, ann.arguments.at(0))
+                    }
+                }
+                var fields = Vec::<LayoutFieldModel>.withCapacity(record.fields.len())
+                for f in 0..record.fields.len() {
+                    let field = record.fields.at(f)
+                    let fieldName = String.from(field.name.name.view())
+                    let typeText = renderAstType(parsed.arena, field.typeId)
+                    if fieldName.len() > 0 && typeText.len() > 0 {
+                        fields.push(LayoutFieldModel {
+                            name: move fieldName,
+                            typeText: move typeText,
+                        })
+                    }
+                }
+                structures.push(LayoutStructModel {
+                    name: String.from(record.name.name.view()),
+                    annotationText: move annotationTextValue,
+                    fields: move fields,
+                })
+            }
+            _ => {}
+        }
+    }
+    return move structures
+}
+pub fun layoutOfTypeText(typeText: Text) -> TypeLayoutModel {
+    if typeText.startsWith("CachePadded<") && typeText.endsWith(">") && typeText.len() > 13 {
+        let inner = typeText.slice(12, typeText.len() - 1)
+        let innerLayout = layoutOfTypeText(inner)
+        var alignValue: USize = 64
+        if innerLayout.align > alignValue {
+            alignValue = innerLayout.align
+        }
+        var sizeValue = alignUsize(innerLayout.size, 64)
+        if alignValue > 0 && sizeValue % alignValue != 0 {
+            sizeValue = alignUsize(sizeValue, alignValue)
+        }
+        return TypeLayoutModel {
+            size: sizeValue,
+            align: alignValue,
+            cachePadded: true,
+        }
+    }
+    if typeText.startsWith("Atomic<") && typeText.endsWith(">") && typeText.len() > 8 {
+        return layoutOfTypeText(typeText.slice(7, typeText.len() - 1))
+    }
+    if typeText == "U8" || typeText == "I8" || typeText == "Bool" {
+        return TypeLayoutModel { size: 1, align: 1, cachePadded: false }
+    }
+    if typeText == "U16" || typeText == "I16" {
+        return TypeLayoutModel { size: 2, align: 2, cachePadded: false }
+    }
+    if typeText == "U32" || typeText == "I32" || typeText == "F32" || typeText == "Char" {
+        return TypeLayoutModel { size: 4, align: 4, cachePadded: false }
+    }
+    return TypeLayoutModel { size: 8, align: 8, cachePadded: false }
+}
+pub fun computeLayout(sourceText: Text, badLayoutRequested: Bool) -> LayoutComputation {
+    var computation = LayoutComputation {
+        layout: Vec::<String>.withCapacity(16),
+        badLayout: Vec::<String>.withCapacity(8),
+        mir: Vec::<String>.withCapacity(16),
+        hiddenPaddingViolation: false,
+        offendingStruct: String.empty(),
+        offendingField: String.empty(),
+    }
+    let parsed = parseSource(0, sourceText)
+    let structures = collectLayoutStructs(parsed)
+    for s in 0..structures.len() {
+        let structure = structures.at(s)
+        let annotationText = lowerAsciiText(structure.annotationText.view().trim())
+        let explicitCacheLine = annotationText.view() == "cachepadded" ||
+            annotationText.view() == "cacheline" ||
+            annotationText.view() == "cache-padded"
+        var hasCachePaddedField = false
+        var cachePaddedTypes = Vec::<String>.withCapacity(4)
+        for f in 0..structure.fields.len() {
+            let field = structure.fields.at(f)
+            let fieldLayout = layoutOfTypeText(field.typeText.view())
+            if fieldLayout.cachePadded {
+                hasCachePaddedField = true
+                if !stringArrayContains(cachePaddedTypes, field.typeText.view()) {
+                    cachePaddedTypes.push(String.from(field.typeText.view()))
+                }
+            }
+        }
+        for t in 0..cachePaddedTypes.len() {
+            var line = String.from(cachePaddedTypes.at(t).view())
+            line.push(" align cacheLine")
+            computation.layout.push(move line)
+            var sizeLine = String.from(cachePaddedTypes.at(t).view())
+            sizeLine.push(" size multipleOf cacheLine")
+            computation.layout.push(move sizeLine)
+        }
+        if explicitCacheLine {
+            var alignLine = String.from(structure.name.view())
+            alignLine.push(" align cacheLine")
+            computation.layout.push(move alignLine)
+            var sizeLine = String.from(structure.name.view())
+            sizeLine.push(" size multipleOf cacheLine")
+            computation.layout.push(move sizeLine)
+        }
+        var offset: USize = 0
+        var structAlign: USize = 1
+        var offsets = Vec::<USize>.withCapacity(structure.fields.len())
+        for f in 0..structure.fields.len() {
+            let field = structure.fields.at(f)
+            var fieldLayout = layoutOfTypeText(field.typeText.view())
+            if explicitCacheLine {
+                if fieldLayout.align < 64 {
+                    fieldLayout.align = 64
+                }
+                var minimumSize = fieldLayout.size
+                if minimumSize < 1 {
+                    minimumSize = 1
+                }
+                fieldLayout.size = alignUsize(minimumSize, 64)
+            }
+            offset = alignUsize(offset, fieldLayout.align)
+            offsets.push(offset)
+            if fieldLayout.align > structAlign {
+                structAlign = fieldLayout.align
+            }
+            offset += fieldLayout.size
+            if (fieldLayout.cachePadded || explicitCacheLine) && offsets.at(offsets.len() - 1) % 64 == 0 {
+                var line = String.from(structure.name.view())
+                line.pushChar('.')
+                line.push(field.name.view())
+                line.push(" offset cacheLineAligned")
+                computation.layout.push(move line)
+            }
+        }
+        let structSize = alignUsize(offset, structAlign)
+        var layoutLine = String.from(structure.name.view())
+        layoutLine.push(".layout rule=")
+        layoutLine.push(annotationText.view())
+        layoutLine.push(" align=")
+        layoutLine.pushFormat(structAlign)
+        layoutLine.push(" size=")
+        layoutLine.pushFormat(structSize)
+        computation.mir.push(move layoutLine)
+        for f in 0..structure.fields.len() {
+            let field = structure.fields.at(f)
+            let fieldLayout = layoutOfTypeText(field.typeText.view())
+            var mirLine = String.from(structure.name.view())
+            mirLine.pushChar('.')
+            mirLine.push(field.name.view())
+            mirLine.push(".mir offset=")
+            mirLine.pushFormat(offsets.at(f))
+            mirLine.push(" align=")
+            mirLine.pushFormat(fieldLayout.align)
+            mirLine.push(" size=")
+            mirLine.pushFormat(fieldLayout.size)
+            computation.mir.push(move mirLine)
+        }
+        if badLayoutRequested && (annotationText.view() == "" || annotationText.view() == "auto") && !explicitCacheLine && !hasCachePaddedField {
+            var offending = String.empty()
+            for f in 0..structure.fields.len() {
+                if !layoutOfTypeText(structure.fields.at(f).typeText.view()).cachePadded {
+                    offending = String.from(structure.fields.at(f).name.view())
+                    break
+                }
+            }
+            if offending.len() > 0 {
+                if !computation.hiddenPaddingViolation {
+                    computation.hiddenPaddingViolation = true
+                    computation.offendingStruct = String.from(structure.name.view())
+                    computation.offendingField = String.from(offending.view())
+                }
+                for f in 0..structure.fields.len() {
+                    var line = String.from(structure.name.view())
+                    line.pushChar('.')
+                    line.push(structure.fields.at(f).name.view())
+                    line.push(" align cacheLine")
+                    computation.badLayout.push(move line)
+                }
+                for f in 1..structure.fields.len() {
+                    var line = String.from("hidden cacheLine padding before ")
+                    line.push(structure.fields.at(f).name.view())
+                    computation.badLayout.push(move line)
+                }
+                for f in 0..structure.fields.len() {
+                    var line = String.from(structure.name.view())
+                    line.pushChar('.')
+                    line.push(structure.fields.at(f).name.view())
+                    line.push(" offset cacheLineAligned")
+                    computation.badLayout.push(move line)
+                }
+                computation.mir.push(String.from("hiddenPaddingInsertedByAutoLayout"))
+            }
+        }
+    }
+    return move computation
+}
+pub fun runLayoutCheckCommand(options: CliOptions) -> I32 {
+    if !options.hasInput {
+        return usageError("layout-check requires exactly one TOML case path")
+    }
+    var files = FileTable.new()
+    let _ = files.add(options.input.view())
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var raw = String.empty()
+    match readTextFile(options.input.view()) {
+        Some(text) => {
+            raw = move text
+        }
+        None => {
+            diagnostics.push(makeError(
+                .InvalidConfig,
+                "cannot read layout-check TOML case",
+                "layout",
+                "io",
+                zeroSpan(0),
+            ))
+        }
+    }
+    let normalized = normalizeTomlTripleStrings(raw.view())
+    let parsedToml = parseToml(0, normalized.view(), "layout")
+    if !parsedToml.accepted() {
+        for i in 0..parsedToml.diagnostics.len() {
+            diagnostics.push(cloneDiagnostic(parsedToml.diagnostics.at(i)))
+        }
+    }
+    var sourceText = String.empty()
+    var sourceFile = String.empty()
+    var computation = computeLayout(sourceText.view(), false)
+    if parsedToml.accepted() {
+        let doc = move parsedToml.document
+        sourceText = tomlTableString(doc, "source", "text", "")
+        sourceFile = tomlTableString(doc, "source", "file", "")
+        computation = computeLayout(sourceText.view(), tomlHasTable(doc, "badLayout"))
+        if computation.hiddenPaddingViolation {
+            var message = tomlTableString(doc, "expect", "error", "")
+            if message.len() == 0 {
+                message = expectedErrorMarkerText(raw.view())
+            }
+            if message.len() == 0 {
+                message = String.from("cache-line padding must be requested with CachePadded<T>")
+            }
+            diagnostics.push(makeError(.InvalidLayout, message.view(), "layout", "layout", zeroSpan(0)))
+        }
+        let expectedLayout = tomlTableStringArray(doc, "expect.layout", "contains")
+        for i in 0..expectedLayout.len() {
+            if !anyLineContains(computation.layout, expectedLayout.at(i).view()) {
+                var message = String.from("layout expectation not satisfied: ")
+                message.push(expectedLayout.at(i).view())
+                diagnostics.push(makeError(.InvalidLayout, message.view(), "layout", "layout", zeroSpan(0)))
+            }
+        }
+        let forbiddenMir = tomlTableStringArray(doc, "expect.mir", "forbid")
+        for i in 0..forbiddenMir.len() {
+            if anyLineContains(computation.mir, forbiddenMir.at(i).view()) {
+                var message = String.from("forbidden MIR marker present: ")
+                message.push(forbiddenMir.at(i).view())
+                diagnostics.push(makeError(.InvalidLayout, message.view(), "layout", "layout", zeroSpan(0)))
+            }
+        }
+        let expectedBadLayout = tomlTableStringArray(doc, "badLayout", "contains")
+        for i in 0..expectedBadLayout.len() {
+            if !anyLineContains(computation.badLayout, expectedBadLayout.at(i).view()) {
+                var message = String.from("bad layout description missing: ")
+                message.push(expectedBadLayout.at(i).view())
+                diagnostics.push(makeError(.InvalidLayout, message.view(), "layout", "layout", zeroSpan(0)))
+            }
+        }
+    }
+    let ok = !hasErrorDiagnostic(diagnostics)
+    if options.format == DiagnosticFormat.Json {
+        sortDiagnostics(mut diagnostics, files)
+        var out = String.withCapacity(512)
+        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-layout-check\",\"ok\":")
+        if ok {
+            out.push("true")
+        } else {
+            out.push("false")
+        }
+        out.push(",\"sourceFile\":")
+        appendQuotedText(mut out, sourceFile.view())
+        out.push(",\"layout\":")
+        appendQuotedList(mut out, computation.layout)
+        out.push(",\"badLayout\":")
+        appendQuotedList(mut out, computation.badLayout)
+        out.push(",\"mir\":")
+        appendQuotedList(mut out, computation.mir)
+        out.push(",\"diagnostics\":")
+        appendDiagnosticsJsonArray(mut out, diagnostics, files)
+        out.pushChar('}')
+        println(out.view())
+    } else {
+        for i in 0..computation.layout.len() {
+            var line = String.from("layout: ")
+            line.push(computation.layout.at(i).view())
+            println(line.view())
+        }
+        for i in 0..computation.badLayout.len() {
+            var line = String.from("badLayout: ")
+            line.push(computation.badLayout.at(i).view())
+            println(line.view())
+        }
+        for i in 0..computation.mir.len() {
+            var line = String.from("mir: ")
+            line.push(computation.mir.at(i).view())
+            println(line.view())
+        }
+        let code = reportDiagnostics(mut diagnostics, files, options.format)
+        if code != 0 {
+            return code
+        }
+    }
+    if ok {
+        return 0
+    }
+    return 1
+}

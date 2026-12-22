@@ -1,0 +1,1161 @@
+// ============================================================================
+// Stage 1 Sema - BodyContext, Borrow/NLL Checker & Pattern Lowering
+// ============================================================================
+
+use zeno.ast.{
+    AstArena, EnumVariant, Literal, LiteralKind, NodeId, PathPattern, PatternId, noNode,
+    noPattern,
+}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAccessMode, HirConstValue, HirDeclId, HirEffectBits, HirFnId, HirGenericArg,
+    HirGenericArgKind, HirGenericParamKind, HirLocalId, HirLocalInfo, HirPatternField,
+    HirPatternId, HirPrimitiveKind, HirTrustLevel, HirTypeId, HirTypeKind, HirViewKind,
+    ResolvedPackage, ResolvedSymbolKind, SymbolId, addEffect, effectNone, emptyHirConstValue,
+    emptyHirPattern, noHirDecl, noHirLocal, noHirPattern, noHirType, noModule, noSymbol,
+}
+use zeno.sema.decls.cloneLocalInfo
+use zeno.sema.state.{
+    BodyContext, FnMeta, InferBinding, LocalBinding, ReturnPathRecord, SemaState, TypeSubst,
+    cloneHirGenericParams, cloneSourcePaths, cloneStringArray, cloneTypeIds,
+    containsStringValue, zeroHirSpan,
+}
+use zeno.sema.symbols.{
+    findFieldInDecl, findVariantSymbolByName, moduleTopLevelSymbolByName, scopeLookupSymbol,
+}
+use zeno.sema.types.{
+    errorHirTypeId, freshInferredType, makeNamedType, primitiveHirTypeId, primitiveOfType,
+    substituteType, tupleHirTypeId, typeKindOf, typeViewKind, unifyHirTypes,
+}
+
+pub struct LocalRef {
+    pub scopeIndex: USize
+    pub bindingIndex: USize
+}
+fun copyLocalBinding(binding: LocalBinding) -> LocalBinding {
+    return LocalBinding {
+        name: String.from(binding.name.view()),
+        localId: binding.localId,
+        typeId: binding.typeId,
+        isMutable: binding.isMutable,
+        isParam: binding.isParam,
+        isSelf: binding.isSelf,
+        paramIndex: binding.paramIndex,
+        access: binding.access,
+        viewKind: binding.viewKind,
+        guardSourced: binding.guardSourced,
+        localOwnedSource: binding.localOwnedSource,
+        borrowParamIndex: binding.borrowParamIndex,
+        borrowLocal: binding.borrowLocal,
+        borrowFieldPath: cloneStringArray(binding.borrowFieldPath),
+        moved: binding.moved,
+        initialized: binding.initialized,
+        span: binding.span,
+    }
+}
+pub fun ctxPushScope(mut ctx: BodyContext) {
+    ctx.scopes.push(Vec::<LocalBinding>.withCapacity(8))
+}
+pub fun ctxPopScope(mut ctx: BodyContext) {
+    if ctx.scopes.len() > 0 {
+        let removed = ctx.scopes.pop()
+    }
+}
+pub fun ctxFindLocal(ctx: BodyContext, name: Text) -> Option<LocalRef> {
+    var s = ctx.scopes.len()
+    while s > 0 {
+        s -= 1
+        let scope = ctx.scopes.at(s)
+        var b = scope.len()
+        while b > 0 {
+            b -= 1
+            if scope.at(b).name.view() == name {
+                return Some(LocalRef {
+                    scopeIndex: s,
+                    bindingIndex: b,
+                })
+            }
+        }
+    }
+    return None
+}
+pub fun ctxGetLocal(ctx: BodyContext, ref: LocalRef) -> LocalBinding {
+    return copyLocalBinding(ctx.scopes.at(ref.scopeIndex).at(ref.bindingIndex))
+}
+pub fun ctxAddLocalBinding(mut ctx: BodyContext, move binding: LocalBinding) {
+    if ctx.scopes.len() == 0 {
+        ctxPushScope(mut ctx)
+    }
+    var scope = ctx.scopes.atMut(ctx.scopes.len() - 1)
+    scope.push(move binding)
+}
+pub fun ctxMarkMoved(mut ctx: BodyContext, name: Text) {
+    match ctxFindLocal(ctx, name) {
+        Some(ref) => {
+            var scope = ctx.scopes.atMut(ref.scopeIndex)
+            var binding = scope.atMut(ref.bindingIndex)
+            binding.moved = true
+        }
+        None => {}
+    }
+}
+pub fun ctxAllocateLocal(
+    mut state: SemaState,
+    mut ctx: BodyContext,
+    name: Text,
+    typeId: HirTypeId,
+    isMutable: Bool,
+    isParam: Bool,
+    isSelf: Bool,
+    access: HirAccessMode,
+    viewKind: HirViewKind,
+    span: Span,
+) -> HirLocalId {
+    let id = ctx.nextLocal
+    ctx.nextLocal += 1
+    ctx.locals.push(HirLocalInfo {
+        id: id,
+        name: String.from(name),
+        typeId: typeId,
+        isMutable: isMutable,
+        isParam: isParam,
+        isSelf: isSelf,
+        access: access,
+        viewKind: viewKind,
+        span: span,
+    })
+    return id
+}
+pub fun makeBodyContext(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    meta: FnMeta,
+    blockSpan: Span,
+) -> BodyContext {
+    var subst = Vec::<TypeSubst>.withCapacity(meta.genericParams.len() + 1)
+    for i in 0..meta.genericParams.len() {
+        subst.push(TypeSubst {
+            name: String.from(meta.genericParams.at(i).name.view()),
+            typeId: meta.genericParams.at(i).typeId,
+        })
+    }
+    if meta.receiverType != noHirType {
+        subst.push(TypeSubst {
+            name: String.from("Self"),
+            typeId: meta.receiverType,
+        })
+    }
+    var locals = Vec::<HirLocalInfo>.withCapacity(8)
+    let fn = state.hir.functions.at(meta.fnId)
+    for i in 0..fn.locals.len() {
+        locals.push(cloneLocalInfo(fn.locals.at(i)))
+    }
+    var ctx = BodyContext {
+        fnId: meta.fnId,
+        returnType: meta.returnType,
+        returnMode: meta.returnMode,
+        hasExplicitFrom: meta.hasExplicitFrom,
+        isAsync: meta.isAsync,
+        isTrusted: meta.trustLevel == HirTrustLevel.Trusted,
+        genericParams: cloneHirGenericParams(meta.genericParams),
+        subst: move subst,
+        scopes: Vec::<Vec<LocalBinding>>.withCapacity(4),
+        locals: move locals,
+        nextLocal: fn.locals.len(),
+        selfType: meta.receiverType,
+        selfDecl: meta.ownerDecl,
+        loopBreakTypes: Vec::<HirTypeId>.withCapacity(2),
+        trustDepth: 0,
+        paramNames: cloneStringArray(meta.paramNames),
+        paramTypes: cloneTypeIds(meta.paramTypes),
+        returnSources: cloneSourcePaths(meta.returnSources),
+        calls: Vec::<HirFnId>.withCapacity(8),
+        callSpans: Vec::<Span>.withCapacity(8),
+        externalCalls: Vec::<String>.withCapacity(2),
+        directEffects: effectNone,
+        directEffectSpans: Vec::<Span>.withCapacity(4),
+        directEffectBits: Vec::<HirEffectBits>.withCapacity(4),
+        hasSlotFacts: Vec::<String>.withCapacity(4),
+        returnPaths: Vec::<ReturnPathRecord>.withCapacity(4),
+        bodyEndByte: blockSpan.end.byte,
+    }
+    ctxPushScope(mut ctx)
+    var paramIndex: USize = 0
+    while paramIndex < fn.params.len() {
+        let parameter = fn.params.at(paramIndex)
+        var bindingView = selfTypeOrBindingType(state, parameter.typeId)
+        var paramBinding = LocalBinding {
+            name: String.from(parameter.name.view()),
+            localId: parameter.localId,
+            typeId: parameter.typeId,
+            isMutable: parameter.access == HirAccessMode.ReadWrite ||
+                parameter.access == HirAccessMode.Move,
+            isParam: true,
+            isSelf: parameter.isSelf,
+            paramIndex: paramIndex,
+            access: parameter.access,
+            viewKind: typeViewKind(state, parameter.typeId),
+            guardSourced: false,
+            localOwnedSource: false,
+            borrowParamIndex: paramIndex,
+            borrowLocal: parameter.localId,
+            borrowFieldPath: Vec::<String>.withCapacity(0),
+            moved: false,
+            initialized: true,
+            span: parameter.span,
+        }
+        ctxAddLocalBinding(mut ctx, move paramBinding)
+        paramIndex += 1
+    }
+    return move ctx
+}
+fun selfTypeOrBindingType(state: SemaState, typeId: HirTypeId) -> HirTypeId {
+    return typeId
+}
+pub fun finishBodyContext(
+    mut state: SemaState,
+    move ctx: BodyContext,
+) {
+    let fnId = ctx.fnId
+    var fn = state.hir.functionMut(fnId)
+    fn.locals = move ctx.locals
+    var metaIndex = fnId
+    if metaIndex < state.fnMetas.len() {
+        var meta = state.fnMetas.atMut(metaIndex)
+        meta.calls = move ctx.calls
+        meta.callSpans = move ctx.callSpans
+        meta.externalCalls = move ctx.externalCalls
+        meta.directEffects = ctx.directEffects
+        meta.directEffectSpans = move ctx.directEffectSpans
+        meta.directEffectBits = move ctx.directEffectBits
+    }
+}
+pub fun ctxAddDirectEffect(mut ctx: BodyContext, bits: HirEffectBits, span: Span) {
+    ctx.directEffects = addEffect(ctx.directEffects, bits)
+    ctx.directEffectBits.push(bits)
+    ctx.directEffectSpans.push(span)
+}
+pub fun ctxClearMovedById(mut ctx: BodyContext, localId: HirLocalId) {
+    for s in 0..ctx.scopes.len() {
+        var scope = ctx.scopes.atMut(s)
+        for b in 0..scope.len() {
+            if scope.at(b).localId == localId {
+                var binding = scope.atMut(b)
+                binding.moved = false
+            }
+        }
+    }
+}
+pub fun ctxSnapshotMoved(ctx: BodyContext) -> Vec<Bool> {
+    var result = Vec::<Bool>.withCapacity(16)
+    for s in 0..ctx.scopes.len() {
+        let scope = ctx.scopes.at(s)
+        for b in 0..scope.len() {
+            result.push(scope.at(b).moved)
+        }
+    }
+    return move result
+}
+pub fun ctxRestoreMoved(mut ctx: BodyContext, snapshot: Vec<Bool>) {
+    var idx: USize = 0
+    for s in 0..ctx.scopes.len() {
+        var scope = ctx.scopes.atMut(s)
+        for b in 0..scope.len() {
+            if idx < snapshot.len() {
+                var binding = scope.atMut(b)
+                binding.moved = snapshot.at(idx)
+            }
+            idx += 1
+        }
+    }
+}
+pub fun ctxMergeMovedOr(mut ctx: BodyContext, other: Vec<Bool>) {
+    var idx: USize = 0
+    for s in 0..ctx.scopes.len() {
+        var scope = ctx.scopes.atMut(s)
+        for b in 0..scope.len() {
+            if idx < other.len() && other.at(idx) {
+                var binding = scope.atMut(b)
+                binding.moved = true
+            }
+            idx += 1
+        }
+    }
+}
+fun literalDefaultType(mut state: SemaState, literal: Literal, span: Span) -> HirTypeId {
+    if literal.kind == LiteralKind.Float {
+        return primitiveHirTypeId(mut state, .F64, span)
+    }
+    if literal.kind == LiteralKind.Boolean {
+        return primitiveHirTypeId(mut state, .Bool, span)
+    }
+    if literal.kind == LiteralKind.Character {
+        return primitiveHirTypeId(mut state, .Char, span)
+    }
+    if literal.kind == LiteralKind.String {
+        return primitiveHirTypeId(mut state, .Text, span)
+    }
+    if literal.suffix.view() == "u8" {
+        return primitiveHirTypeId(mut state, .U8, span)
+    }
+    if literal.suffix.view() == "u16" {
+        return primitiveHirTypeId(mut state, .U16, span)
+    }
+    if literal.suffix.view() == "u32" {
+        return primitiveHirTypeId(mut state, .U32, span)
+    }
+    if literal.suffix.view() == "u64" {
+        return primitiveHirTypeId(mut state, .U64, span)
+    }
+    if literal.suffix.view() == "usize" {
+        return primitiveHirTypeId(mut state, .USize, span)
+    }
+    if literal.suffix.view() == "i64" {
+        return primitiveHirTypeId(mut state, .I64, span)
+    }
+    if literal.suffix.view() == "i32" {
+        return primitiveHirTypeId(mut state, .I32, span)
+    }
+    if literal.suffix.view() == "f32" {
+        return primitiveHirTypeId(mut state, .F32, span)
+    }
+    if literal.suffix.view() == "f64" {
+        return primitiveHirTypeId(mut state, .F64, span)
+    }
+    return primitiveHirTypeId(mut state, .I32, span)
+}
+pub fun literalConstForExpected(
+    mut state: SemaState,
+    literal: Literal,
+    expectedType: HirTypeId,
+    span: Span,
+) -> LiteralAndType {
+    var literalType = expectedType
+    if literalType == noHirType || literalType >= state.hir.types.len() ||
+        typeKindOf(state, literalType) == HirTypeKind.Inferred ||
+        typeKindOf(state, literalType) == HirTypeKind.Error {
+        literalType = literalDefaultType(mut state, literal, span)
+    }
+    var constant = emptyHirConstValue()
+    if literal.kind == LiteralKind.Boolean {
+        constant.kind = .Bool
+        constant.boolValue = literal.boolValue
+    } else if literal.kind == LiteralKind.Float {
+        constant.kind = .Float
+        constant.floatValue = literal.floatValue
+    } else if literal.kind == LiteralKind.Character {
+        constant.kind = .Char
+        constant.charValue = literal.charValue
+    } else if literal.kind == LiteralKind.String {
+        constant.kind = .String
+        constant.stringValue = String.from(literal.stringValue.view())
+    } else {
+        let primitive = primitiveOfType(state, literalType)
+        var unsigned = false
+        match primitive {
+            Some(kind) => {
+                if kind == HirPrimitiveKind.U8 || kind == HirPrimitiveKind.U16 ||
+                    kind == HirPrimitiveKind.U32 || kind == HirPrimitiveKind.U64 ||
+                    kind == HirPrimitiveKind.U128 || kind == HirPrimitiveKind.USize {
+                    unsigned = true
+                }
+            }
+            None => {}
+        }
+        if unsigned {
+            constant.kind = .UInt
+            constant.uintValue = literal.integerValue
+        } else {
+            constant.kind = .Int
+            constant.intValue = literal.integerValue as I64
+        }
+    }
+    constant.typeId = literalType
+    return LiteralAndType {
+        value: move constant,
+        typeId: literalType,
+    }
+}
+pub struct LiteralAndType {
+    pub value: HirConstValue
+    pub typeId: HirTypeId
+}
+pub fun declInstantiationBindings(
+    state: SemaState,
+    declId: HirDeclId,
+    expectedType: HirTypeId,
+) -> Vec<InferBinding> {
+    var bindings = Vec::<InferBinding>.withCapacity(4)
+    if declId == noHirDecl || declId >= state.hir.decls.len() || expectedType == noHirType ||
+        expectedType >= state.hir.types.len() {
+        return move bindings
+    }
+    let decl = state.hir.decls.at(declId)
+    let expected = state.hir.types.at(expectedType)
+    if expected.kind != HirTypeKind.Named || expected.declId != declId {
+        return move bindings
+    }
+    var typeIndex: USize = 0
+    for g in 0..decl.genericParams.len() {
+        let parameter = decl.genericParams.at(g)
+        if parameter.kind != HirGenericParamKind.Type {
+            continue
+        }
+        if parameter.typeId == noHirType || parameter.typeId >= state.hir.types.len() {
+            continue
+        }
+        let placeholder = state.hir.types.at(parameter.typeId)
+        if placeholder.kind != HirTypeKind.Inferred {
+            continue
+        }
+        if typeIndex < expected.genericArgs.len() {
+            let arg = expected.genericArgs.at(typeIndex)
+            if arg.kind == HirGenericArgKind.Type && arg.typeId != noHirType {
+                bindings.push(InferBinding {
+                    inferVar: placeholder.inferVar,
+                    typeId: arg.typeId,
+                })
+            }
+        }
+        typeIndex += 1
+    }
+    return move bindings
+}
+pub fun enumVariantType(
+    mut state: SemaState,
+    declId: HirDeclId,
+    expectedType: HirTypeId,
+    span: Span,
+) -> HirTypeId {
+    if expectedType != noHirType && expectedType < state.hir.types.len() {
+        let expected = state.hir.types.at(expectedType)
+        if expected.kind == HirTypeKind.Named && expected.declId == declId {
+            return expectedType
+        }
+        if expected.kind == HirTypeKind.Inferred {
+            var args = Vec::<HirGenericArg>.withCapacity(2)
+            if declId < state.hir.decls.len() {
+                let decl = state.hir.decls.at(declId)
+                for g in 0..decl.genericParams.len() {
+                    if decl.genericParams.at(g).kind == HirGenericParamKind.Type {
+                        args.push(HirGenericArg {
+                            kind: .Type,
+                            typeId: freshInferredType(mut state, span),
+                            intValue: 0,
+                            boolValue: false,
+                            stringValue: String.empty(),
+                        })
+                    } else {
+                        args.push(HirGenericArg {
+                            kind: .ConstInt,
+                            typeId: decl.genericParams.at(g).typeId,
+                            intValue: 0,
+                            boolValue: false,
+                            stringValue: String.empty(),
+                        })
+                    }
+                }
+            }
+            let made = makeNamedType(mut state, declId, args, span)
+            var bindings = Vec::<InferBinding>.withCapacity(2)
+            unifyHirTypes(mut state, expectedType, made, mut bindings)
+            return made
+        }
+    }
+    var args = Vec::<HirGenericArg>.withCapacity(2)
+    if declId < state.hir.decls.len() {
+        let decl = state.hir.decls.at(declId)
+        for g in 0..decl.genericParams.len() {
+            if decl.genericParams.at(g).kind == HirGenericParamKind.Type {
+                args.push(HirGenericArg {
+                    kind: .Type,
+                    typeId: freshInferredType(mut state, span),
+                    intValue: 0,
+                    boolValue: false,
+                    stringValue: String.empty(),
+                })
+            } else {
+                args.push(HirGenericArg {
+                    kind: .ConstInt,
+                    typeId: decl.genericParams.at(g).typeId,
+                    intValue: 0,
+                    boolValue: false,
+                    stringValue: String.empty(),
+                })
+            }
+        }
+    }
+    return makeNamedType(mut state, declId, args, span)
+}
+pub fun lowerPattern(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    patternId: PatternId,
+    expectedType: HirTypeId,
+    mutableBinding: Bool,
+) -> HirPatternId {
+    if patternId == noPattern {
+        var pattern = emptyHirPattern(noHirPattern, zeroHirSpan(), expectedType, .Wildcard)
+        return state.hir.addPattern(move pattern)
+    }
+    let astPattern = arena.pattern(patternId)
+    let span = astPattern.span
+    match astPattern.kind {
+        .Invalid => {
+            var pattern = emptyHirPattern(noHirPattern, span, expectedType, .Wildcard)
+            return state.hir.addPattern(move pattern)
+        }
+        .Wildcard => {
+            var pattern = emptyHirPattern(noHirPattern, span, expectedType, .Wildcard)
+            return state.hir.addPattern(move pattern)
+        }
+        .Binding(identifier) => {
+            let nameText = String.from(identifier.name.view())
+            if nameText.view() == "_" {
+                var pattern = emptyHirPattern(noHirPattern, span, expectedType, .Wildcard)
+                return state.hir.addPattern(move pattern)
+            }
+            let localId = ctxAllocateLocal(
+                mut state,
+                mut ctx,
+                nameText.view(),
+                expectedType,
+                mutableBinding,
+                false,
+                false,
+                .Read,
+                typeViewKind(state, expectedType),
+                span,
+            )
+            var binding = LocalBinding {
+                name: String.from(nameText.view()),
+                localId: localId,
+                typeId: expectedType,
+                isMutable: mutableBinding,
+                isParam: false,
+                isSelf: false,
+                paramIndex: noModule,
+                access: .Read,
+                viewKind: typeViewKind(state, expectedType),
+                guardSourced: false,
+                localOwnedSource: false,
+                borrowParamIndex: noModule,
+                borrowLocal: noHirLocal,
+                borrowFieldPath: Vec::<String>.withCapacity(0),
+                moved: false,
+                initialized: true,
+                span: span,
+            }
+            ctxAddLocalBinding(mut ctx, move binding)
+            var pattern = emptyHirPattern(noHirPattern, span, expectedType, .Binding)
+            pattern.name = move nameText
+            pattern.isMutable = mutableBinding
+            pattern.localId = localId
+            return state.hir.addPattern(move pattern)
+        }
+        .Literal(literal) => {
+            let converted = literalConstForExpected(mut state, literal, expectedType, span)
+            var pattern = emptyHirPattern(noHirPattern, span, converted.typeId, .Literal)
+            pattern.literal = move converted.value
+            return state.hir.addPattern(move pattern)
+        }
+        .Range(rangePattern) => {
+            let lower = literalConstForExpected(mut state, rangePattern.lower, expectedType, span)
+            let upper = literalConstForExpected(mut state, rangePattern.upper, expectedType, span)
+            var pattern = emptyHirPattern(noHirPattern, span, expectedType, .Range)
+            pattern.literal = move lower.value
+            pattern.upperLiteral = move upper.value
+            pattern.inclusive = rangePattern.inclusive
+            return state.hir.addPattern(move pattern)
+        }
+        .Tuple(list) => {
+            var elements = Vec::<HirPatternId>.withCapacity(list.items.len())
+            let expectedTy = if expectedType != noHirType && expectedType < state.hir.types.len() {
+                state.hir.types.at(expectedType)
+            } else {
+                state.hir.types.at(errorHirTypeId(mut state, span))
+            }
+            for i in 0..list.items.len() {
+                var elementType = freshInferredType(mut state, span)
+                if expectedTy.kind == HirTypeKind.Tuple && i < expectedTy.elements.len() {
+                    elementType = expectedTy.elements.at(i)
+                }
+                elements.push(lowerPattern(
+                    mut state,
+                    package,
+                    arena,
+                    mut ctx,
+                    list.items.at(i),
+                    elementType,
+                    mutableBinding,
+                ))
+            }
+            var patternType = expectedType
+            if patternType == noHirType || typeKindOf(state, patternType) != HirTypeKind.Tuple {
+                patternType = tupleHirTypeId(mut state, cloneTypeIds(expectedTy.elements), span)
+            }
+            var pattern = emptyHirPattern(noHirPattern, span, patternType, .Tuple)
+            pattern.elements = move elements
+            return state.hir.addPattern(move pattern)
+        }
+        .Or(list) => {
+            var alternatives = Vec::<HirPatternId>.withCapacity(list.items.len())
+            for i in 0..list.items.len() {
+                alternatives.push(lowerPattern(
+                    mut state,
+                    package,
+                    arena,
+                    mut ctx,
+                    list.items.at(i),
+                    expectedType,
+                    mutableBinding,
+                ))
+            }
+            var pattern = emptyHirPattern(noHirPattern, span, expectedType, .Or)
+            pattern.elements = move alternatives
+            return state.hir.addPattern(move pattern)
+        }
+        .Path(pathPattern) => {
+            return lowerPathPattern(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                pathPattern,
+                expectedType,
+                mutableBinding,
+            )
+        }
+    }
+    var fallback = emptyHirPattern(noHirPattern, span, expectedType, .Wildcard)
+    return state.hir.addPattern(move fallback)
+}
+fun lowerPathPattern(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    pathPattern: PathPattern,
+    expectedType: HirTypeId,
+    mutableBinding: Bool,
+) -> HirPatternId {
+    var span = zeroHirSpan()
+    if pathPattern.path.len() > 0 {
+        span = pathPattern.path.at(0).span
+    }
+    var variantSymbol = noSymbol
+    var structDecl = noHirDecl
+    if pathPattern.relative && pathPattern.path.len() > 0 {
+        let variantName = pathPattern.path.at(0).name.view()
+        if expectedType != noHirType && expectedType < state.hir.types.len() {
+            let expectedTy = state.hir.types.at(expectedType)
+            if expectedTy.kind == HirTypeKind.Named && expectedTy.declId < state.hir.decls.len() {
+                let expectedDecl = state.hir.decls.at(expectedTy.declId)
+                if expectedDecl.symbolId != noSymbol {
+                    variantSymbol = findVariantInEnumSymbol(
+                        package,
+                        expectedDecl.symbolId,
+                        variantName,
+                    )
+                }
+            }
+        }
+        if variantSymbol == noSymbol {
+            variantSymbol = findVariantSymbolByName(package, variantName)
+        }
+    } else if pathPattern.path.len() == 1 {
+        let nameText = pathPattern.path.at(0).name.view()
+        variantSymbol = findVariantSymbolByName(package, nameText)
+        if variantSymbol == noSymbol {
+            match scopeLookupSymbol(package, state.currentModuleId, nameText) {
+                Some(symbolId) => {
+                    if package.symbols.at(symbolId).kind == ResolvedSymbolKind.Record {
+                        structDecl = state.symbolDecls.at(symbolId)
+                    } else if package.symbols.at(symbolId).kind == ResolvedSymbolKind.EnumVariant {
+                        variantSymbol = symbolId
+                    }
+                }
+                None => {}
+            }
+        }
+    } else if pathPattern.path.len() >= 2 {
+        let last = pathPattern.path.at(pathPattern.path.len() - 1).name.view()
+        let enumOrModule = pathPattern.path.at(0).name.view()
+        if enumOrModule == "Self" {
+            variantSymbol = findVariantSymbolByName(package, last)
+        } else {
+            match scopeLookupSymbol(package, state.currentModuleId, enumOrModule) {
+                Some(firstSymbol) => {
+                    let symbol = package.symbols.at(firstSymbol)
+                    if symbol.kind == ResolvedSymbolKind.Module {
+                        let secondName = pathPattern.path.at(1).name.view()
+                        if pathPattern.path.len() >= 3 {
+                            let targetEnum = moduleTopLevelSymbolByName(
+                                package,
+                                symbol.moduleId,
+                                secondName,
+                            )
+                            if targetEnum != noSymbol {
+                                variantSymbol = findVariantInEnumSymbol(package, targetEnum, last)
+                            }
+                        } else {
+                            let target = moduleTopLevelSymbolByName(
+                                package,
+                                symbol.moduleId,
+                                last,
+                            )
+                            if target != noSymbol &&
+                                package.symbols.at(target).kind == ResolvedSymbolKind.EnumVariant {
+                                variantSymbol = target
+                            }
+                        }
+                    } else if symbol.kind == ResolvedSymbolKind.Enum && pathPattern.path.len() == 2 {
+                        variantSymbol = findVariantInEnumSymbol(package, firstSymbol, last)
+                    }
+                }
+                None => {
+                    variantSymbol = findVariantSymbolByName(package, last)
+                }
+            }
+        }
+    }
+    if variantSymbol != noSymbol {
+        let declId = state.symbolVariantParent.at(variantSymbol)
+        let variantIndex = state.symbolVariantIndex.at(variantSymbol)
+        if declId != noHirDecl && declId < state.hir.decls.len() {
+            let enumType = enumVariantType(mut state, declId, expectedType, span)
+            let bindings = declInstantiationBindings(state, declId, enumType)
+            let decl = state.hir.decls.at(declId)
+            var elements = Vec::<HirPatternId>.withCapacity(pathPattern.positional.len())
+            var fields = Vec::<HirPatternField>.withCapacity(pathPattern.fields.len())
+            var fieldListIndex: USize = 0
+            if variantIndex < decl.variants.len() {
+                let variantDecl = decl.variants.at(variantIndex)
+                for i in 0..pathPattern.positional.len() {
+                    var fieldType = noHirType
+                    if i < variantDecl.fields.len() {
+                        fieldType = substituteType(
+                            mut state,
+                            variantDecl.fields.at(i).typeId,
+                            bindings,
+                        )
+                    }
+                    elements.push(lowerPattern(
+                        mut state,
+                        package,
+                        arena,
+                        mut ctx,
+                        pathPattern.positional.at(i),
+                        fieldType,
+                        mutableBinding,
+                    ))
+                }
+                // positional subpatterns consume leading positional fields
+                for f in 0..pathPattern.fields.len() {
+                    let fieldPattern = pathPattern.fields.at(f)
+                    var fieldIndex = noModule
+                    var fieldType = noHirType
+                    for k in 0..variantDecl.fields.len() {
+                        if variantDecl.fields.at(k).name.view() == fieldPattern.name.name.view() {
+                            fieldIndex = k
+                            fieldType = substituteType(
+                                mut state,
+                                variantDecl.fields.at(k).typeId,
+                                bindings,
+                            )
+                            break
+                        }
+                    }
+                    if fieldIndex == noModule && f < variantDecl.fields.len() {
+                        fieldIndex = f
+                        fieldType = substituteType(
+                            mut state,
+                            variantDecl.fields.at(f).typeId,
+                            bindings,
+                        )
+                    }
+                    var subPattern = noHirPattern
+                    if fieldPattern.hasPattern && fieldPattern.pattern != noPattern {
+                        subPattern = lowerPattern(
+                            mut state,
+                            package,
+                            arena,
+                            mut ctx,
+                            fieldPattern.pattern,
+                            fieldType,
+                            mutableBinding,
+                        )
+                    } else {
+                        let localId = ctxAllocateLocal(
+                            mut state,
+                            mut ctx,
+                            fieldPattern.name.name.view(),
+                            fieldType,
+                            mutableBinding,
+                            false,
+                            false,
+                            .Read,
+                            typeViewKind(state, fieldType),
+                            fieldPattern.span,
+                        )
+                        var binding = LocalBinding {
+                            name: String.from(fieldPattern.name.name.view()),
+                            localId: localId,
+                            typeId: fieldType,
+                            isMutable: mutableBinding,
+                            isParam: false,
+                            isSelf: false,
+                            paramIndex: noModule,
+                            access: .Read,
+                            viewKind: typeViewKind(state, fieldType),
+                            guardSourced: false,
+                            localOwnedSource: false,
+                            borrowParamIndex: noModule,
+                            borrowLocal: noHirLocal,
+                            borrowFieldPath: Vec::<String>.withCapacity(0),
+                            moved: false,
+                            initialized: true,
+                            span: fieldPattern.span,
+                        }
+                        ctxAddLocalBinding(mut ctx, move binding)
+                        var sub = emptyHirPattern(noHirPattern, fieldPattern.span, fieldType, .Binding)
+                        sub.name = String.from(fieldPattern.name.name.view())
+                        sub.isMutable = mutableBinding
+                        sub.localId = localId
+                        subPattern = state.hir.addPattern(move sub)
+                    }
+                    fields.push(HirPatternField {
+                        span: fieldPattern.span,
+                        name: String.from(fieldPattern.name.name.view()),
+                        fieldIndex: fieldIndex,
+                        pattern: subPattern,
+                        shorthand: !fieldPattern.hasPattern,
+                    })
+                }
+            }
+            var pattern = emptyHirPattern(noHirPattern, span, enumType, .Variant)
+            pattern.declId = declId
+            pattern.variantIndex = variantIndex
+            pattern.elements = move elements
+            pattern.fields = move fields
+            return state.hir.addPattern(move pattern)
+        }
+    }
+    if structDecl != noHirDecl && structDecl < state.hir.decls.len() {
+        let structType = if expectedType != noHirType && typeKindOf(state, expectedType) == HirTypeKind.Named {
+            expectedType
+        } else {
+            var args = Vec::<HirGenericArg>.withCapacity(2)
+            let decl = state.hir.decls.at(structDecl)
+            for g in 0..decl.genericParams.len() {
+                if decl.genericParams.at(g).kind == HirGenericParamKind.Type {
+                    args.push(HirGenericArg {
+                        kind: .Type,
+                        typeId: freshInferredType(mut state, span),
+                        intValue: 0,
+                        boolValue: false,
+                        stringValue: String.empty(),
+                    })
+                }
+            }
+            makeNamedType(mut state, structDecl, args, span)
+        }
+        let bindings = declInstantiationBindings(state, structDecl, structType)
+        var fields = Vec::<HirPatternField>.withCapacity(pathPattern.fields.len())
+        for f in 0..pathPattern.fields.len() {
+            let fieldPattern = pathPattern.fields.at(f)
+            let lookup = findFieldInDecl(state, structDecl, fieldPattern.name.name.view())
+            var fieldType = noHirType
+            if lookup.found {
+                fieldType = substituteType(mut state, lookup.typeId, bindings)
+            }
+            var subPattern = noHirPattern
+            if fieldPattern.hasPattern && fieldPattern.pattern != noPattern {
+                subPattern = lowerPattern(
+                    mut state,
+                    package,
+                    arena,
+                    mut ctx,
+                    fieldPattern.pattern,
+                    fieldType,
+                    mutableBinding,
+                )
+            } else {
+                let localId = ctxAllocateLocal(
+                    mut state,
+                    mut ctx,
+                    fieldPattern.name.name.view(),
+                    fieldType,
+                    mutableBinding,
+                    false,
+                    false,
+                    .Read,
+                    typeViewKind(state, fieldType),
+                    fieldPattern.span,
+                )
+                var binding = LocalBinding {
+                    name: String.from(fieldPattern.name.name.view()),
+                    localId: localId,
+                    typeId: fieldType,
+                    isMutable: mutableBinding,
+                    isParam: false,
+                    isSelf: false,
+                    paramIndex: noModule,
+                    access: .Read,
+                    viewKind: typeViewKind(state, fieldType),
+                    guardSourced: false,
+                    localOwnedSource: false,
+                    borrowParamIndex: noModule,
+                    borrowLocal: noHirLocal,
+                    borrowFieldPath: Vec::<String>.withCapacity(0),
+                    moved: false,
+                    initialized: true,
+                    span: fieldPattern.span,
+                }
+                ctxAddLocalBinding(mut ctx, move binding)
+                var sub = emptyHirPattern(noHirPattern, fieldPattern.span, fieldType, .Binding)
+                sub.name = String.from(fieldPattern.name.name.view())
+                sub.isMutable = mutableBinding
+                sub.localId = localId
+                subPattern = state.hir.addPattern(move sub)
+            }
+            fields.push(HirPatternField {
+                span: fieldPattern.span,
+                name: String.from(fieldPattern.name.name.view()),
+                fieldIndex: lookup.index,
+                pattern: subPattern,
+                shorthand: !fieldPattern.hasPattern,
+            })
+        }
+        var pattern = emptyHirPattern(noHirPattern, span, structType, .Struct)
+        pattern.declId = structDecl
+        pattern.fields = move fields
+        return state.hir.addPattern(move pattern)
+    }
+    var fallback = emptyHirPattern(noHirPattern, span, expectedType, .Wildcard)
+    return state.hir.addPattern(move fallback)
+}
+pub fun findVariantInEnumSymbol(package: ResolvedPackage, enumSymbol: SymbolId, name: Text) -> SymbolId {
+    if enumSymbol == noSymbol || enumSymbol >= package.symbols.len() {
+        return noSymbol
+    }
+    let enumResolved = package.symbols.at(enumSymbol)
+    for i in 0..package.symbols.len() {
+        let candidate = package.symbols.at(i)
+        if candidate.kind == ResolvedSymbolKind.EnumVariant &&
+            candidate.moduleId == enumResolved.moduleId &&
+            candidate.itemIndex == enumResolved.itemIndex &&
+            candidate.name.view() == name {
+            return candidate.id
+        }
+    }
+    return noSymbol
+}
+pub fun isBoolType(state: SemaState, typeId: HirTypeId) -> Bool {
+    match primitiveOfType(state, typeId) {
+        Some(primitive) => return primitive == HirPrimitiveKind.Bool
+        None => return false
+    }
+    return false
+}
+pub fun primitiveRank(kind: HirPrimitiveKind) -> I32 {
+    match kind {
+        .Bool => return 1
+        .Char => return 2
+        .I8 => return 8
+        .U8 => return 8
+        .I16 => return 16
+        .U16 => return 16
+        .I32 => return 32
+        .U32 => return 32
+        .I64 => return 64
+        .U64 => return 64
+        .I128 => return 128
+        .U128 => return 128
+        .ISize => return 64
+        .USize => return 64
+        .F32 => return 32
+        .F64 => return 64
+        _ => return 0
+    }
+}
+pub fun isNarrowingPrimitiveCast(
+    state: SemaState,
+    sourceType: HirTypeId,
+    sourceKind: HirPrimitiveKind,
+    targetKind: HirPrimitiveKind,
+) -> Bool {
+    let sourceRank = primitiveRank(sourceKind)
+    let targetRank = primitiveRank(targetKind)
+    if targetKind == HirPrimitiveKind.F32 || targetKind == HirPrimitiveKind.F64 {
+        let sourceIsFloat = sourceKind == HirPrimitiveKind.F32 || sourceKind == HirPrimitiveKind.F64
+        if !sourceIsFloat {
+            return true
+        }
+        if sourceKind == HirPrimitiveKind.F64 && targetKind == HirPrimitiveKind.F32 {
+            return true
+        }
+        return false
+    }
+    if sourceKind == HirPrimitiveKind.F32 || sourceKind == HirPrimitiveKind.F64 {
+        return true
+    }
+    return targetRank < sourceRank
+}
+pub fun ctxFindLocalById(ctx: BodyContext, localId: HirLocalId) -> Option<LocalRef> {
+    for s in 0..ctx.scopes.len() {
+        let scope = ctx.scopes.at(s)
+        for b in 0..scope.len() {
+            if scope.at(b).localId == localId {
+                return Some(LocalRef {
+                    scopeIndex: s,
+                    bindingIndex: b,
+                })
+            }
+        }
+    }
+    return None
+}
+fun hasLaterNameUse(
+    arena: AstArena,
+    name: Text,
+    afterSpan: Span,
+    bodyEndByte: USize,
+) -> Bool {
+    for i in 0..arena.exprs.len() {
+        let expr = arena.exprs.at(i)
+        if expr.span.file != afterSpan.file {
+            continue
+        }
+        if expr.span.begin.byte <= afterSpan.end.byte {
+            continue
+        }
+        if bodyEndByte > 0 && expr.span.begin.byte > bodyEndByte {
+            continue
+        }
+        match expr.kind {
+            .Name(ident) => {
+                if ident.name.view() == name {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+fun fieldPathsOverlap(left: Vec<String>, right: Vec<String>) -> Bool {
+    if left.len() == 0 || right.len() == 0 {
+        return true
+    }
+    let minLen = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    }
+    for i in 0..minLen {
+        if left.at(i).view() != right.at(i).view() {
+            return false
+        }
+    }
+    return true
+}
+pub fun activeViewConflict(
+    arena: AstArena,
+    ctx: BodyContext,
+    rootLocal: HirLocalId,
+    mutatedFieldPath: Vec<String>,
+    atSpan: Span,
+) -> Bool {
+    var exclusiveParent = noHirLocal
+    match ctxFindLocalById(ctx, rootLocal) {
+        Some(ref) => {
+            let rootBinding = ctxGetLocal(ctx, ref)
+            if rootBinding.viewKind == HirViewKind.Exclusive && rootBinding.borrowLocal != noHirLocal {
+                exclusiveParent = rootBinding.borrowLocal
+            }
+        }
+        None => {}
+    }
+    for s in 0..ctx.scopes.len() {
+        let scope = ctx.scopes.at(s)
+        for b in 0..scope.len() {
+            let binding = scope.at(b)
+            if binding.moved || binding.localId == rootLocal || binding.viewKind == HirViewKind.None {
+                continue
+            }
+            let sameRoot = binding.borrowLocal == rootLocal ||
+                (exclusiveParent != noHirLocal && binding.borrowLocal == exclusiveParent)
+            if sameRoot && fieldPathsOverlap(binding.borrowFieldPath, mutatedFieldPath) {
+                if hasLaterNameUse(arena, binding.name.view(), atSpan, ctx.bodyEndByte) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+pub fun isUnitType(state: SemaState, typeId: HirTypeId) -> Bool {
+    match primitiveOfType(state, typeId) {
+        Some(primitive) => return primitive == HirPrimitiveKind.Unit
+        None => return false
+    }
+    return false
+}
+pub fun isNeverType(state: SemaState, typeId: HirTypeId) -> Bool {
+    match primitiveOfType(state, typeId) {
+        Some(primitive) => return primitive == HirPrimitiveKind.Never
+        None => return false
+    }
+    return false
+}
+fun isHexDigitChar(ch: Char) -> Bool {
+    let code = ch.toU32()
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) ||
+        (code >= 97 && code <= 102)
+}
+pub fun parseSlotFactReceiver(arena: AstArena, nodeId: NodeId) -> String {
+    if nodeId == noNode {
+        return String.empty()
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Try(operand) => return parseSlotFactReceiver(arena, operand.operand)
+        .Call(call) => {
+            let callee = arena.exprs.at(call.callee)
+            match callee.kind {
+        .Field(field) => {
+                    if field.name.name.view() == "find" {
+                        let object = arena.exprs.at(field.object)
+                        match object.kind {
+                            .Name(name) => return String.from(name.name.view())
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return String.empty()
+}
+pub fun ctxAddHasSlotFact(mut ctx: BodyContext, receiverName: Text, slotName: Text) {
+    if receiverName.len() == 0 || slotName.len() == 0 {
+        return
+    }
+    var fact = String.from(receiverName)
+    fact.pushChar(':')
+    fact.push(slotName)
+    if !containsStringValue(ctx.hasSlotFacts, fact.view()) {
+        ctx.hasSlotFacts.push(move fact)
+    }
+}
+pub fun ctxHasSlotFact(ctx: BodyContext, receiverName: Text, slotName: Text) -> Bool {
+    var fact = String.from(receiverName)
+    fact.pushChar(':')
+    fact.push(slotName)
+    return containsStringValue(ctx.hasSlotFacts, fact.view())
+}

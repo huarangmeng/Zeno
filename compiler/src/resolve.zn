@@ -1,0 +1,342 @@
+// ============================================================================
+// Stage 1 Resolve - Pipeline Facade (resolvePackage)
+// ============================================================================
+
+use zeno.ast.{AstArena, DocComment, ItemId, SourceFile, UseDecl}
+use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic, sortDiagnostics}
+use zeno.hir.{
+    HirBuiltinTypeRole, LoadedModule, ModuleScope, ResolveRequest, ResolveResult, ResolvedImpl,
+    ResolvedPackage, ResolvedSymbol, ScopeBinding,
+}
+use zeno.manifest.zeroSpan
+use zeno.package.pathJoin
+use zeno.resolve.imports.{
+    computeTopologicalOrder, detectAndReportCycles, reorderModules, resolveAllUses,
+}
+use zeno.resolve.loader.{
+    computeModulePath, findModuleByPath, infallibleSpan, inputDirectory, isLegalIdentifierText,
+    loadBuiltinPackage, loadFromDirectory, loadFromPackageGraph, loadSingleFileModule,
+    prepareSingleFileManifest, pushDiagnostic,
+}
+use zeno.resolve.scopes.{assemblePackage, buildModuleScopes, findEntryAndExamples}
+use zeno.resolve.symbols.{
+    buildSymbolTable, builtinRoleFor, resolveImplementationTargets, visibilityRank,
+}
+use zeno.resolve.types.{
+    ImplementationExtra, MemberEntry, ModuleEntry, PackageAlias, PackageInfo, PreludeEntry,
+    ResolveTables, SyntheticEntry, UseEntry, VariantEntry, cloneManifest, discoverBuiltinRoot,
+    dropDotSuffix, fileStemName, joinDotSegments, lastDotSegment, lowerAsciiText,
+    parentDirectory, pathIsDirectory, quotedMessage, textContainsAt,
+}
+use zeno.resolve.verify.{ncIsPrimitiveName, validateAllModules}
+
+pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
+    var tables = ResolveTables {
+        symbols: Vec::<ResolvedSymbol>.withCapacity(64),
+        impls: Vec::<ResolvedImpl>.withCapacity(16),
+        implExtras: Vec::<ImplementationExtra>.withCapacity(16),
+        moduleSymbols: Vec::<USize>.withCapacity(16),
+        localBindings: Vec::<Vec<ScopeBinding>>.withCapacity(16),
+        members: Vec::<MemberEntry>.withCapacity(64),
+        variants: Vec::<VariantEntry>.withCapacity(32),
+        synthetic: Vec::<SyntheticEntry>.withCapacity(32),
+        prelude: Vec::<PreludeEntry>.withCapacity(64),
+        moduleScopes: Vec::<ModuleScope>.withCapacity(16),
+    }
+    var diagnostics = Vec::<Diagnostic>.withCapacity(8)
+    var files = FileTable.new()
+    var packages = Vec::<PackageInfo>.withCapacity(8)
+    var modules = Vec::<ModuleEntry>.withCapacity(16)
+
+    var rootManifest = cloneManifest(request.manifest)
+    var rootPackage = String.from(rootManifest.package.name.view())
+    let singleFile = request.singleFile
+
+    let builtinRoot = discoverBuiltinRoot(request)
+    if builtinRoot.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            "cannot locate built-in library 'lib/zeno'",
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        var failed = ResolveResult {
+            hasPackage: false,
+            package: ResolvedPackage.empty(),
+            diagnostics: move diagnostics,
+        }
+        return move failed
+    }
+    if !pathIsDirectory(builtinRoot.view()) {
+        let message = quotedMessage("built-in library root '", builtinRoot.view(), "' does not exist")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        var failed = ResolveResult {
+            hasPackage: false,
+            package: ResolvedPackage.empty(),
+            diagnostics: move diagnostics,
+        }
+        return move failed
+    }
+
+    var builtinCount: USize = 0
+    if loadBuiltinPackage(
+        mut files,
+        mut diagnostics,
+        mut packages,
+        mut modules,
+        builtinRoot.view(),
+        "core",
+    ) {
+        builtinCount += 1
+    }
+    if loadBuiltinPackage(
+        mut files,
+        mut diagnostics,
+        mut packages,
+        mut modules,
+        builtinRoot.view(),
+        "alloc",
+    ) {
+        builtinCount += 1
+    }
+    if loadBuiltinPackage(
+        mut files,
+        mut diagnostics,
+        mut packages,
+        mut modules,
+        builtinRoot.view(),
+        "std",
+    ) {
+        builtinCount += 1
+    }
+    if builtinCount == 0 {
+        let message = quotedMessage(
+            "built-in library root '",
+            builtinRoot.view(),
+            "' does not contain core/alloc/std",
+        )
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        var failed = ResolveResult {
+            hasPackage: false,
+            package: ResolvedPackage.empty(),
+            diagnostics: move diagnostics,
+        }
+        return move failed
+    }
+
+    if singleFile {
+        rootManifest = prepareSingleFileManifest(rootManifest, request)
+        rootPackage = String.from(rootManifest.package.name.view())
+        var rootPkg = PackageInfo {
+            name: String.from(rootPackage.view()),
+            rootDir: String.from(inputDirectory(request.inputPath.view()).view()),
+            builtin: false,
+            isRoot: true,
+            aliases: Vec::<PackageAlias>.withCapacity(4),
+        }
+        rootPkg.aliases.push(PackageAlias {
+            alias: String.from(rootPackage.view()),
+            target: String.from(rootPackage.view()),
+        })
+        let rootPkgIndex = packages.len()
+        packages.push(move rootPkg)
+        loadSingleFileModule(
+            mut files,
+            mut diagnostics,
+            mut modules,
+            rootPkgIndex,
+            rootPackage.view(),
+            request.inputPath.view(),
+        )
+    } else {
+        var rootLoaded = false
+        if request.hasPackageGraph && request.packageGraph.packages.len() > 0 {
+            rootLoaded = loadFromPackageGraph(
+                mut files,
+                mut diagnostics,
+                mut packages,
+                mut modules,
+                request.packageGraph,
+                request.hasManifest,
+                request.manifest,
+                mut rootManifest,
+                mut rootPackage,
+            )
+        }
+        if !rootLoaded {
+            rootLoaded = loadFromDirectory(
+                mut files,
+                mut diagnostics,
+                mut packages,
+                mut modules,
+                request,
+                mut rootManifest,
+                mut rootPackage,
+            )
+        }
+        if !rootLoaded {
+            var failed = ResolveResult {
+                hasPackage: false,
+                package: ResolvedPackage.empty(),
+                diagnostics: Vec::<Diagnostic>.withCapacity(0),
+            }
+            sortDiagnostics(mut diagnostics, files)
+            failed = ResolveResult {
+                hasPackage: false,
+                package: ResolvedPackage.empty(),
+                diagnostics: move diagnostics,
+            }
+            return move failed
+        }
+    }
+
+    if modules.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            "no source modules were loaded",
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        var failed = ResolveResult {
+            hasPackage: false,
+            package: ResolvedPackage.empty(),
+            diagnostics: move diagnostics,
+        }
+        return move failed
+    }
+
+    // Resolve every `use` declaration and build the module dependency graph.
+    resolveAllUses(mut modules, packages, mut diagnostics)
+    detectAndReportCycles(modules, mut diagnostics)
+    let topoOrder = computeTopologicalOrder(modules)
+    reorderModules(mut modules, topoOrder)
+
+    // Symbol tables, module scopes, implementations and declaration checks.
+    buildSymbolTable(mut tables, modules, mut diagnostics)
+    buildModuleScopes(mut tables, modules, mut diagnostics)
+    resolveImplementationTargets(mut tables, modules, mut diagnostics)
+    validateAllModules(tables, modules, mut diagnostics)
+
+    let entryInfo = findEntryAndExamples(tables, modules, rootManifest, rootPackage.view(), singleFile)
+    sortDiagnostics(mut diagnostics, files)
+    let hasErrors = hasErrorDiagnostic(diagnostics)
+    let acceptedPackage = !hasErrors || request.allowIncomplete
+    var finalPackage = assemblePackage(
+        move tables,
+        move files,
+        mut modules,
+        rootPackage.view(),
+        move rootManifest,
+        move entryInfo,
+    )
+    var result = ResolveResult {
+        hasPackage: acceptedPackage,
+        package: move finalPackage,
+        diagnostics: move diagnostics,
+    }
+    return move result
+}
+example resolveHelpers {
+    expect quotedMessage("[", "name", "]").view() == "[name]"
+    var parts = Vec::<String>.withCapacity(2)
+    parts.push(String.from("app"))
+    parts.push(String.from("main"))
+    expect joinDotSegments(parts).view() == "app.main"
+    expect lastDotSegment("main.main").view() == "main"
+    expect dropDotSuffix("main.main").view() == "main"
+    expect isLegalIdentifierText("zenoCompiler")
+    expect !isLegalIdentifierText("Upper")
+    expect lowerAsciiText("Core.Slice").view() == "core.slice"
+    expect computeModulePath("app", "ui/theme.zn").view() == "app.ui.theme"
+}
+example resolveTextAndPaths {
+    expect textContainsAt("hello", 1, "ell")
+    expect !textContainsAt("hello", 3, "ell")
+    expect parentDirectory("a/b/c.zn").unwrapOr(String.from("none")).view() == "a/b"
+    expect fileStemName("dir/lexer.zn").view() == "lexer"
+    expect pathJoin("lib/zeno", "core").view() == "lib/zeno/core"
+    expect pathIsDirectory("lib/zeno")
+}
+example resolveSymbolRoles {
+    expect builtinRoleFor("core.slice", "Text") == HirBuiltinTypeRole.Text
+    expect builtinRoleFor("alloc.vec", "Vec") == HirBuiltinTypeRole.Vec
+    expect builtinRoleFor("alloc.string", "String") == HirBuiltinTypeRole.String
+    expect builtinRoleFor("alloc.map", "Map") == HirBuiltinTypeRole.Map
+    expect builtinRoleFor("alloc.shared", "Shared") == HirBuiltinTypeRole.Shared
+    expect builtinRoleFor("std.sync", "MutexGuard") == HirBuiltinTypeRole.MutexGuard
+    expect builtinRoleFor("std.other", "Text") == HirBuiltinTypeRole.None
+    expect visibilityRank(.Private) < visibilityRank(.Package)
+    expect visibilityRank(.Package) < visibilityRank(.Public)
+    expect ncIsPrimitiveName("USize")
+    expect !ncIsPrimitiveName("String")
+}
+example resolveModuleLookup {
+    var modules = Vec::<ModuleEntry>.withCapacity(2)
+    modules.push(makeTestModule(0, "app", "app.main"))
+    modules.push(makeTestModule(1, "app", "app.ui"))
+    match findModuleByPath(modules, "app.ui") {
+        Some(index) => {
+            expect index == 1
+        }
+        None => {
+            expect false
+        }
+    }
+    match findModuleByPath(modules, "app.missing") {
+        Some(_) => {
+            expect false
+        }
+        None => {
+            expect true
+        }
+    }
+    let order = computeTopologicalOrder(modules)
+    expect order.len() == 2
+}
+fun makeTestModule(id: USize, packageName: Text, modulePath: Text) -> ModuleEntry {
+    return ModuleEntry {
+        module: LoadedModule {
+            id: id,
+            fileId: 0,
+            packageName: String.from(packageName),
+            modulePath: String.from(modulePath),
+            filePath: String.from("src/test.zn"),
+            displayPath: String.from("src/test.zn"),
+            builtin: false,
+            ast: SourceFile {
+                file: 0,
+                docs: Vec::<DocComment>.withCapacity(0),
+                uses: Vec::<UseDecl>.withCapacity(0),
+                items: Vec::<ItemId>.withCapacity(0),
+                span: zeroSpan(0),
+            },
+            arena: AstArena.new(),
+            importedModules: Vec::<USize>.withCapacity(0),
+        },
+        packageIndex: 0,
+        uses: Vec::<UseEntry>.withCapacity(0),
+        localBindings: Vec::<ScopeBinding>.withCapacity(0),
+    }
+}

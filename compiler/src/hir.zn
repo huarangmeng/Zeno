@@ -1,0 +1,1121 @@
+// ============================================================================
+// FROZEN WAVE 3 CONTRACT: Stage 1 Name Resolution & HIR Arena
+// ----------------------------------------------------------------------------
+// This file is the frozen integration contract between:
+//   - Agent 4 (resolve.zn, sema.zn): produces ResolvedPackage & SemaResult
+//   - Agent 5 (lowerMir.zn, emitLlvm.zn, main.zn): consumes HirModule & SemaResult
+//
+// Wave 3 parallel agents MUST NOT modify this file.
+// All tables are flat index-ordered Vec arenas so Stage 1 emits deterministic
+// IR without hash-map iteration nondeterminism (required for M3 zeno2 == zeno3).
+//
+// Contract entry points owned by Agent 4:
+//   - resolve.zn:
+//       pub fun resolvePackage(request: ResolveRequest) -> ResolveResult
+//   - sema.zn:
+//       pub fun checkAndLowerPackage(package: ResolvedPackage, options: SemaOptions) -> SemaResult
+// ============================================================================
+
+use zeno.diag.{Diagnostic, ErrorCode, FileId, FileTable, Position, Span, hasErrorDiagnostic}
+use zeno.ast.{
+    AstArena, SourceFile, Visibility,
+}
+use zeno.manifest.{Manifest, TargetProfile, defaultManifest, zeroSpan}
+use zeno.package.{PackageGraph, defaultPackageGraph}
+
+/// 扁平 Arena 索引句柄。所有跨节点引用仅存连续索引，避免递归所有权与哈希顺序依赖。
+pub type ModuleId = USize
+pub type SymbolId = USize
+pub type ImplId = USize
+pub type HirTypeId = USize
+pub type HirDeclId = USize
+pub type HirFnId = USize
+pub type HirBodyId = USize
+pub type HirExprId = USize
+pub type HirPatternId = USize
+pub type HirLocalId = USize
+
+pub const noModule: ModuleId = 18446744073709551615
+pub const noSymbol: SymbolId = 18446744073709551615
+pub const noImpl: ImplId = 18446744073709551615
+pub const noHirType: HirTypeId = 18446744073709551615
+pub const noHirDecl: HirDeclId = 18446744073709551615
+pub const noHirFn: HirFnId = 18446744073709551615
+pub const noHirBody: HirBodyId = 18446744073709551615
+pub const noHirExpr: HirExprId = 18446744073709551615
+pub const noHirPattern: HirPatternId = 18446744073709551615
+pub const noHirLocal: HirLocalId = 18446744073709551615
+
+// ============================================================================
+// Part 1: 效果位掩码、视图分类、访问模式与内建角色
+// ============================================================================
+
+/// 效果集合位掩码，避免动态集合与哈希顺序依赖。
+pub type HirEffectBits = U32
+
+pub const effectNone: HirEffectBits = 0
+pub const effectReadsMemory: HirEffectBits = 1
+pub const effectWritesMemory: HirEffectBits = 2
+pub const effectAllocates: HirEffectBits = 4
+pub const effectMayPanic: HirEffectBits = 8
+pub const effectMayBlock: HirEffectBits = 16
+pub const effectAsync: HirEffectBits = 32
+pub const effectForeignCall: HirEffectBits = 64
+pub const effectUnsafeMemory: HirEffectBits = 128
+
+pub fun hasEffect(bits: HirEffectBits, flag: HirEffectBits) -> Bool {
+    return (bits & flag) == flag
+}
+
+pub fun addEffect(bits: HirEffectBits, flag: HirEffectBits) -> HirEffectBits {
+    return bits | flag
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirAccessMode {
+    Read
+    Write
+    ReadWrite
+    Move
+    BorrowShared
+    BorrowMutable
+}
+
+/// Zeno v0.3 三层视图模型：非视图、共享视图、独占可变视图、守卫视图（来源屏障）。
+@Derive(Eq, Debug)
+pub copy enum HirViewKind {
+    None
+    Shared
+    Exclusive
+    Guard
+}
+
+pub fun isHirViewKind(kind: HirViewKind) -> Bool {
+    return kind != HirViewKind.None
+}
+
+pub fun mergeHirViewKinds(left: HirViewKind, right: HirViewKind) -> HirViewKind {
+    if left == HirViewKind.Guard || right == HirViewKind.Guard {
+        return .Guard
+    }
+    if left == HirViewKind.Exclusive || right == HirViewKind.Exclusive {
+        return .Exclusive
+    }
+    if left == HirViewKind.Shared || right == HirViewKind.Shared {
+        return .Shared
+    }
+    return .None
+}
+
+/// 顶层返回位置借用模式（单值借用仅出现在函数返回位置且必须带显式或默认 from）。
+@Derive(Eq, Debug)
+pub copy enum HirReturnMode {
+    Owned
+    SharedBorrow
+    MutableBorrow
+}
+
+/// 内建/标准库类型的结构化身份，语义检查与后端下降依据该角色而不是拼写猜测。
+@Derive(Eq, Debug)
+pub copy enum HirBuiltinTypeRole {
+    None
+    Text
+    String
+    Slice
+    MutSlice
+    Map
+    MapSlot
+    Box
+    Shared
+    Mutex
+    MutexGuard
+    Vec
+    Buffer
+    Option
+    Result
+    TaskGroup
+    Table
+    ArenaAllocator
+    Thread
+    File
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirAbi {
+    Zeno
+    C
+    BridgeC
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirTrustLevel {
+    Safe
+    Trusted
+    Unsafe
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirLayoutKind {
+    Auto
+    C
+    Packed
+    Transparent
+    CachePadded
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirAnnotationKind {
+    Pure
+    NoAlloc
+    NoBlock
+    NoPanic
+    Total
+    May
+    Requires
+    Ensures
+    Derive
+    Inline
+    Cold
+    Layout
+    Export
+    Abi
+    Deprecated
+    Unknown
+}
+
+pub struct HirAnnotation {
+    pub kind: HirAnnotationKind
+    pub span: Span
+    pub name: String
+    pub arguments: Vec<String>
+}
+
+pub struct HirSourceSegment {
+    pub name: String
+    pub fieldIndex: USize
+}
+
+pub struct HirSourcePath {
+    pub hasParameter: Bool
+    pub parameterIndex: USize
+    pub isSelf: Bool
+    pub fields: Vec<HirSourceSegment>
+    pub span: Span
+}
+
+// ============================================================================
+// Part 2: 模块加载与名称解析契约（resolve.zn -> sema.zn）
+// ============================================================================
+
+pub struct ResolveRequest {
+    pub singleFile: Bool
+    pub inputPath: String
+    pub builtinLibRoot: String
+    pub programPath: String
+    pub hasManifest: Bool
+    pub manifest: Manifest
+    pub hasPackageGraph: Bool
+    pub packageGraph: PackageGraph
+    pub includeExamples: Bool
+    pub allowIncomplete: Bool
+}
+
+pub fun defaultResolveRequest(inputPath: Text, singleFile: Bool) -> ResolveRequest {
+    return ResolveRequest {
+        singleFile: singleFile,
+        inputPath: String.from(inputPath),
+        builtinLibRoot: String.empty(),
+        programPath: String.empty(),
+        hasManifest: false,
+        manifest: defaultManifest(0),
+        hasPackageGraph: false,
+        packageGraph: defaultPackageGraph(""),
+        includeExamples: false,
+        allowIncomplete: false,
+    }
+}
+
+pub struct LoadedModule {
+    pub id: ModuleId
+    pub fileId: FileId
+    pub packageName: String
+    pub modulePath: String
+    pub filePath: String
+    pub displayPath: String
+    pub builtin: Bool
+    pub ast: SourceFile
+    pub arena: AstArena
+    pub importedModules: Vec<ModuleId>
+}
+
+@Derive(Eq, Debug)
+pub copy enum ResolvedSymbolKind {
+    Module
+    Function
+    Record
+    Enum
+    EnumVariant
+    Interface
+    TypeAlias
+    Constant
+    Static
+    Method
+    AssociatedType
+    Composition
+}
+
+pub struct ResolvedSymbol {
+    pub id: SymbolId
+    pub kind: ResolvedSymbolKind
+    pub moduleId: ModuleId
+    pub itemIndex: USize
+    pub hasMemberIndex: Bool
+    pub memberIndex: USize
+    pub packageName: String
+    pub qualifiedName: String
+    pub name: String
+    pub visibility: Visibility
+    pub builtinRole: HirBuiltinTypeRole
+    pub span: Span
+}
+
+pub struct ResolvedImpl {
+    pub id: ImplId
+    pub moduleId: ModuleId
+    pub itemIndex: USize
+    pub hasInterface: Bool
+    pub interfaceSymbol: SymbolId
+    pub targetSymbol: SymbolId
+    pub targetName: String
+    pub trusted: Bool
+    pub methods: Vec<SymbolId>
+    pub associatedTypes: Vec<SymbolId>
+    pub hasDestroy: Bool
+}
+
+pub struct ScopeBinding {
+    pub localName: String
+    pub symbolId: SymbolId
+    pub viaPrelude: Bool
+}
+
+pub struct ModuleScope {
+    pub moduleId: ModuleId
+    pub bindings: Vec<ScopeBinding>
+}
+
+pub struct ResolvedPackage {
+    pub rootPackage: String
+    pub rootManifest: Manifest
+    pub files: FileTable
+    /// 按拓扑序排列（builtins -> dependencies -> root modules）。
+    pub modules: Vec<LoadedModule>
+    /// 按 SymbolId 连续索引。
+    pub symbols: Vec<ResolvedSymbol>
+    /// 按 ImplId 连续索引。
+    pub impls: Vec<ResolvedImpl>
+    /// 按 ModuleId 连续索引，每模块保存可见绑定（prelude + use + local）。
+    pub moduleScopes: Vec<ModuleScope>
+    pub hasEntryFunction: Bool
+    pub entryFunctionSymbol: SymbolId
+    pub exampleModules: Vec<ModuleId>
+}
+
+impl ResolvedPackage {
+    pub fun empty() -> ResolvedPackage {
+        return ResolvedPackage {
+            rootPackage: String.empty(),
+            rootManifest: defaultManifest(0),
+            files: FileTable.new(),
+            modules: Vec::<LoadedModule>.withCapacity(8),
+            symbols: Vec::<ResolvedSymbol>.withCapacity(32),
+            impls: Vec::<ResolvedImpl>.withCapacity(16),
+            moduleScopes: Vec::<ModuleScope>.withCapacity(8),
+            hasEntryFunction: false,
+            entryFunctionSymbol: noSymbol,
+            exampleModules: Vec::<ModuleId>.withCapacity(4),
+        }
+    }
+
+    pub fun moduleCount(self) -> USize {
+        return self.modules.len()
+    }
+
+    pub fun symbolCount(self) -> USize {
+        return self.symbols.len()
+    }
+}
+
+pub struct ResolveResult {
+    pub hasPackage: Bool
+    pub package: ResolvedPackage
+    pub diagnostics: Vec<Diagnostic>
+}
+
+impl ResolveResult {
+    pub fun accepted(self) -> Bool {
+        return self.hasPackage && !hasErrorDiagnostic(self.diagnostics)
+    }
+}
+
+// ============================================================================
+// Part 3: HIR 类型、常量、模式、表达式、语句与声明（sema.zn -> lowerMir.zn）
+// ============================================================================
+
+@Derive(Eq, Debug)
+pub copy enum HirPrimitiveKind {
+    Unit
+    Bool
+    Char
+    I8
+    I16
+    I32
+    I64
+    I128
+    ISize
+    U8
+    U16
+    U32
+    U64
+    U128
+    USize
+    F32
+    F64
+    Text
+    String
+    Never
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirConstKind {
+    Unit
+    Bool
+    Int
+    UInt
+    Float
+    Char
+    String
+}
+
+pub struct HirConstValue {
+    pub kind: HirConstKind
+    pub boolValue: Bool
+    pub intValue: I64
+    pub uintValue: U64
+    pub floatValue: F64
+    pub charValue: U32
+    pub stringValue: String
+    pub typeId: HirTypeId
+}
+
+pub fun emptyHirConstValue() -> HirConstValue {
+    return HirConstValue {
+        kind: .Unit,
+        boolValue: false,
+        intValue: 0,
+        uintValue: 0,
+        floatValue: 0.0,
+        charValue: 0,
+        stringValue: String.empty(),
+        typeId: noHirType,
+    }
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirGenericParamKind {
+    Type
+    Const
+}
+
+pub struct HirGenericParam {
+    pub span: Span
+    pub name: String
+    pub kind: HirGenericParamKind
+    pub hasType: Bool
+    pub typeId: HirTypeId
+    pub bounds: Vec<String>
+    pub fnSignatureType: HirTypeId
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirGenericArgKind {
+    Type
+    ConstInt
+    ConstBool
+    ConstString
+}
+
+pub struct HirGenericArg {
+    pub kind: HirGenericArgKind
+    pub typeId: HirTypeId
+    pub intValue: I64
+    pub boolValue: Bool
+    pub stringValue: String
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirTypeKind {
+    Primitive
+    Named
+    Tuple
+    Array
+    Slice
+    MutSlice
+    DynInterface
+    Function
+    Pointer
+    Inferred
+    Error
+}
+
+pub struct HirType {
+    pub id: HirTypeId
+    pub span: Span
+    pub kind: HirTypeKind
+    pub primitive: HirPrimitiveKind
+    pub declId: HirDeclId
+    pub genericArgs: Vec<HirGenericArg>
+    pub elements: Vec<HirTypeId>
+    pub innerType: HirTypeId
+    pub arrayLength: U64
+    pub isMutable: Bool
+    pub returnMode: HirReturnMode
+    pub hasExplicitFrom: Bool
+    pub returnSources: Vec<HirSourcePath>
+    pub viewKind: HirViewKind
+    pub isCopy: Bool
+    pub inferVar: USize
+}
+
+pub fun makePrimitiveHirType(id: HirTypeId, span: Span, primitive: HirPrimitiveKind, isCopy: Bool, viewKind: HirViewKind) -> HirType {
+    return HirType {
+        id: id,
+        span: span,
+        kind: .Primitive,
+        primitive: primitive,
+        declId: noHirDecl,
+        genericArgs: Vec::<HirGenericArg>.withCapacity(0),
+        elements: Vec::<HirTypeId>.withCapacity(0),
+        innerType: noHirType,
+        arrayLength: 0,
+        isMutable: false,
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        viewKind: viewKind,
+        isCopy: isCopy,
+        inferVar: 0,
+    }
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirUnaryOp {
+    Negate
+    LogicalNot
+    BitwiseNot
+    Dereference
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirBinaryOp {
+    Add
+    Subtract
+    Multiply
+    Divide
+    Remainder
+    AddWrapping
+    SubtractWrapping
+    MultiplyWrapping
+    LogicalAnd
+    LogicalOr
+    BitAnd
+    BitOr
+    BitXor
+    ShiftLeft
+    ShiftRight
+    Equal
+    NotEqual
+    Less
+    LessEqual
+    Greater
+    GreaterEqual
+    RangeExclusive
+    RangeInclusive
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirAssignOp {
+    Assign
+    Add
+    Subtract
+    Multiply
+    Divide
+    Remainder
+    AddWrapping
+    SubtractWrapping
+    MultiplyWrapping
+    BitAnd
+    BitOr
+    BitXor
+    ShiftLeft
+    ShiftRight
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirPatternKind {
+    Wildcard
+    Binding
+    Literal
+    Tuple
+    Struct
+    Variant
+    Range
+    Or
+}
+
+pub struct HirPatternField {
+    pub span: Span
+    pub name: String
+    pub fieldIndex: USize
+    pub pattern: HirPatternId
+    pub shorthand: Bool
+}
+
+pub struct HirPattern {
+    pub id: HirPatternId
+    pub span: Span
+    pub typeId: HirTypeId
+    pub kind: HirPatternKind
+    pub name: String
+    pub isMutable: Bool
+    pub localId: HirLocalId
+    pub subpattern: HirPatternId
+    pub literal: HirConstValue
+    pub upperLiteral: HirConstValue
+    pub inclusive: Bool
+    pub declId: HirDeclId
+    pub variantIndex: USize
+    pub hasRest: Bool
+    pub restIndex: USize
+    pub elements: Vec<HirPatternId>
+    pub fields: Vec<HirPatternField>
+}
+
+pub fun emptyHirPattern(id: HirPatternId, span: Span, typeId: HirTypeId, kind: HirPatternKind) -> HirPattern {
+    return HirPattern {
+        id: id,
+        span: span,
+        typeId: typeId,
+        kind: kind,
+        name: String.empty(),
+        isMutable: false,
+        localId: noHirLocal,
+        subpattern: noHirPattern,
+        literal: emptyHirConstValue(),
+        upperLiteral: emptyHirConstValue(),
+        inclusive: false,
+        declId: noHirDecl,
+        variantIndex: 0,
+        hasRest: false,
+        restIndex: 0,
+        elements: Vec::<HirPatternId>.withCapacity(0),
+        fields: Vec::<HirPatternField>.withCapacity(0),
+    }
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirBuiltinOp {
+    None
+    SizeOf
+    AlignOf
+    Panic
+    Expect
+    Assert
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirCallKind {
+    Direct
+    Indirect
+    Method
+    DynamicDispatch
+    StructCtor
+    EnumVariantCtor
+    Builtin
+    Closure
+}
+
+pub struct HirMatchArm {
+    pub span: Span
+    pub pattern: HirPatternId
+    pub hasGuard: Bool
+    pub guardExpr: HirExprId
+    pub body: HirBodyId
+}
+
+pub struct HirCapture {
+    pub localId: HirLocalId
+    pub access: HirAccessMode
+    pub typeId: HirTypeId
+    pub name: String
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirExprKind {
+    Literal
+    Local
+    GlobalConst
+    StaticRef
+    FuncRef
+    Unary
+    Binary
+    Assign
+    Call
+    Field
+    Index
+    Tuple
+    Array
+    StructInit
+    EnumInit
+    Closure
+    Cast
+    Borrow
+    Block
+    If
+    Match
+    Loop
+    While
+    For
+    Break
+    Continue
+    Return
+    Try
+    Await
+    IsPattern
+    StringInterp
+    TableInit
+    Error
+}
+
+pub struct HirExpr {
+    pub id: HirExprId
+    pub span: Span
+    pub typeId: HirTypeId
+    pub access: HirAccessMode
+    pub kind: HirExprKind
+    pub literal: HirConstValue
+    pub localId: HirLocalId
+    pub declId: HirDeclId
+    pub fnId: HirFnId
+    pub callKind: HirCallKind
+    pub builtinOp: HirBuiltinOp
+    pub unaryOp: HirUnaryOp
+    pub binaryOp: HirBinaryOp
+    pub assignOp: HirAssignOp
+    pub lhs: HirExprId
+    pub rhs: HirExprId
+    pub third: HirExprId
+    pub bodyId: HirBodyId
+    pub elseBodyId: HirBodyId
+    pub patternId: HirPatternId
+    pub name: String
+    pub indexValue: USize
+    pub mutableFlag: Bool
+    pub args: Vec<HirExprId>
+    pub genericArgs: Vec<HirGenericArg>
+    pub arms: Vec<HirMatchArm>
+    pub captures: Vec<HirCapture>
+    pub targetType: HirTypeId
+}
+
+pub fun emptyHirExpr(id: HirExprId, span: Span, typeId: HirTypeId, kind: HirExprKind) -> HirExpr {
+    return HirExpr {
+        id: id,
+        span: span,
+        typeId: typeId,
+        access: .Read,
+        kind: kind,
+        literal: emptyHirConstValue(),
+        localId: noHirLocal,
+        declId: noHirDecl,
+        fnId: noHirFn,
+        callKind: .Direct,
+        builtinOp: .None,
+        unaryOp: .Negate,
+        binaryOp: .Add,
+        assignOp: .Assign,
+        lhs: noHirExpr,
+        rhs: noHirExpr,
+        third: noHirExpr,
+        bodyId: noHirBody,
+        elseBodyId: noHirBody,
+        patternId: noHirPattern,
+        name: String.empty(),
+        indexValue: 0,
+        mutableFlag: false,
+        args: Vec::<HirExprId>.withCapacity(0),
+        genericArgs: Vec::<HirGenericArg>.withCapacity(0),
+        arms: Vec::<HirMatchArm>.withCapacity(0),
+        captures: Vec::<HirCapture>.withCapacity(0),
+        targetType: noHirType,
+    }
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirStmtKind {
+    Let
+    Expr
+    Const
+}
+
+pub struct HirStmt {
+    pub span: Span
+    pub kind: HirStmtKind
+    pub pattern: HirPatternId
+    pub hasTypeAnnotation: Bool
+    pub typeId: HirTypeId
+    pub expr: HirExprId
+    pub isMutable: Bool
+}
+
+pub struct HirBody {
+    pub id: HirBodyId
+    pub span: Span
+    pub statements: Vec<HirStmt>
+    pub hasTail: Bool
+    pub tailExpr: HirExprId
+}
+
+pub struct HirLocalInfo {
+    pub id: HirLocalId
+    pub name: String
+    pub typeId: HirTypeId
+    pub isMutable: Bool
+    pub isParam: Bool
+    pub isSelf: Bool
+    pub access: HirAccessMode
+    pub viewKind: HirViewKind
+    pub span: Span
+}
+
+pub struct HirParam {
+    pub span: Span
+    pub localId: HirLocalId
+    pub name: String
+    pub pattern: HirPatternId
+    pub typeId: HirTypeId
+    pub access: HirAccessMode
+    pub isSelf: Bool
+}
+
+pub struct HirFunction {
+    pub id: HirFnId
+    pub span: Span
+    pub moduleId: ModuleId
+    pub symbolId: SymbolId
+    pub name: String
+    pub qualifiedName: String
+    pub llvmSymbol: String
+    pub visibility: Visibility
+    pub genericParams: Vec<HirGenericParam>
+    pub params: Vec<HirParam>
+    pub locals: Vec<HirLocalInfo>
+    pub returnType: HirTypeId
+    pub hasBody: Bool
+    pub bodyId: HirBodyId
+    pub abi: HirAbi
+    pub trustLevel: HirTrustLevel
+    pub effects: HirEffectBits
+    pub isAsync: Bool
+    pub isExtern: Bool
+    pub isConst: Bool
+    pub isMethod: Bool
+    pub isInterfaceMethod: Bool
+    pub isExample: Bool
+    pub isDestroy: Bool
+    pub hasExportedSymbol: Bool
+    pub exportedSymbol: String
+    pub returnMode: HirReturnMode
+    pub hasExplicitFrom: Bool
+    pub returnSources: Vec<HirSourcePath>
+    pub annotations: Vec<HirAnnotation>
+    pub receiverDeclId: HirDeclId
+    pub closureCaptureCount: USize
+}
+
+pub struct HirFieldDecl {
+    pub span: Span
+    pub name: String
+    pub typeId: HirTypeId
+    pub index: USize
+    pub visibility: Visibility
+}
+
+pub struct HirVariantDecl {
+    pub span: Span
+    pub name: String
+    pub discriminant: U32
+    pub fields: Vec<HirFieldDecl>
+}
+
+@Derive(Eq, Debug)
+pub copy enum HirDeclKind {
+    Function
+    Struct
+    Enum
+    Interface
+    Const
+    Static
+    TypeAlias
+}
+
+pub struct HirDecl {
+    pub id: HirDeclId
+    pub span: Span
+    pub moduleId: ModuleId
+    pub symbolId: SymbolId
+    pub name: String
+    pub qualifiedName: String
+    pub visibility: Visibility
+    pub kind: HirDeclKind
+    pub fnId: HirFnId
+    pub genericParams: Vec<HirGenericParam>
+    pub fields: Vec<HirFieldDecl>
+    pub variants: Vec<HirVariantDecl>
+    pub interfaceMethods: Vec<HirFnId>
+    pub viewKind: HirViewKind
+    pub isCopy: Bool
+    pub builtinRole: HirBuiltinTypeRole
+    pub autoProjectValue: Bool
+    pub layoutKind: HirLayoutKind
+    pub alignBytes: USize
+    pub hasDestroyFn: Bool
+    pub destroyFnId: HirFnId
+    pub targetType: HirTypeId
+    pub initExpr: HirExprId
+    pub annotations: Vec<HirAnnotation>
+}
+
+pub struct HirImplRecord {
+    pub hasInterface: Bool
+    pub interfaceDecl: HirDeclId
+    pub targetDecl: HirDeclId
+    pub targetName: String
+    pub methods: Vec<HirFnId>
+    pub hasDestroy: Bool
+    pub destroyFn: HirFnId
+}
+
+// ============================================================================
+// Part 4: 公共 API 摘要、示例入口与 HirModule 扁平 Arena
+// ============================================================================
+
+pub struct HirExampleEntry {
+    pub name: String
+    pub modulePath: String
+    pub llvmSymbol: String
+    pub fnId: HirFnId
+    pub span: Span
+}
+
+pub struct PublicApiItem {
+    pub symbol: String
+    pub kind: String
+    pub signature: String
+    pub effects: Vec<String>
+    pub contracts: Vec<String>
+    pub viewKind: String
+    pub span: Span
+}
+
+pub struct PublicApiSummary {
+    pub packageName: String
+    /// 按 symbol 字典序确定性排列。
+    pub items: Vec<PublicApiItem>
+}
+
+pub fun emptyPublicApiSummary(packageName: Text) -> PublicApiSummary {
+    return PublicApiSummary {
+        packageName: String.from(packageName),
+        items: Vec::<PublicApiItem>.withCapacity(0),
+    }
+}
+
+/// 单个包编译单元对应的扁平 HIR Arena（所有节点按追加顺序连续编号）。
+pub struct HirModule {
+    pub packageName: String
+    pub modulePath: String
+    pub span: Span
+    pub decls: Vec<HirDecl>
+    pub types: Vec<HirType>
+    pub patterns: Vec<HirPattern>
+    pub exprs: Vec<HirExpr>
+    pub bodies: Vec<HirBody>
+    pub functions: Vec<HirFunction>
+    pub impls: Vec<HirImplRecord>
+    pub hasEntryFn: Bool
+    pub entryFnId: HirFnId
+}
+
+impl HirModule {
+    pub fun new(packageName: Text, modulePath: Text, span: Span) -> HirModule {
+        return HirModule {
+            packageName: String.from(packageName),
+            modulePath: String.from(modulePath),
+            span: span,
+            decls: Vec::<HirDecl>.withCapacity(32),
+            types: Vec::<HirType>.withCapacity(64),
+            patterns: Vec::<HirPattern>.withCapacity(32),
+            exprs: Vec::<HirExpr>.withCapacity(128),
+            bodies: Vec::<HirBody>.withCapacity(32),
+            functions: Vec::<HirFunction>.withCapacity(32),
+            impls: Vec::<HirImplRecord>.withCapacity(16),
+            hasEntryFn: false,
+            entryFnId: noHirFn,
+        }
+    }
+
+    pub fun addDecl(mut self, move decl: HirDecl) -> HirDeclId {
+        let id = self.decls.len()
+        var stored = move decl
+        stored.id = id
+        self.decls.push(move stored)
+        return id
+    }
+
+    pub fun addType(mut self, move ty: HirType) -> HirTypeId {
+        let id = self.types.len()
+        var stored = move ty
+        stored.id = id
+        self.types.push(move stored)
+        return id
+    }
+
+    pub fun addPattern(mut self, move pattern: HirPattern) -> HirPatternId {
+        let id = self.patterns.len()
+        var stored = move pattern
+        stored.id = id
+        self.patterns.push(move stored)
+        return id
+    }
+
+    pub fun addExpr(mut self, move expr: HirExpr) -> HirExprId {
+        let id = self.exprs.len()
+        var stored = move expr
+        stored.id = id
+        self.exprs.push(move stored)
+        return id
+    }
+
+    pub fun addBody(mut self, move body: HirBody) -> HirBodyId {
+        let id = self.bodies.len()
+        var stored = move body
+        stored.id = id
+        self.bodies.push(move stored)
+        return id
+    }
+
+    pub fun addFunction(mut self, move func: HirFunction) -> HirFnId {
+        let id = self.functions.len()
+        var stored = move func
+        stored.id = id
+        self.functions.push(move stored)
+        return id
+    }
+
+    pub fun addImpl(mut self, move record: HirImplRecord) -> USize {
+        let id = self.impls.len()
+        self.impls.push(move record)
+        return id
+    }
+
+    pub fun decl(self, id: HirDeclId) -> HirDecl from self {
+        return self.decls.at(id)
+    }
+
+    pub fun declMut(mut self, id: HirDeclId) -> mut HirDecl from self {
+        var item = self.decls.atMut(id)
+        return mut item
+    }
+
+    pub fun typeAt(self, id: HirTypeId) -> HirType from self {
+        return self.types.at(id)
+    }
+
+    pub fun pattern(self, id: HirPatternId) -> HirPattern from self {
+        return self.patterns.at(id)
+    }
+
+    pub fun expr(self, id: HirExprId) -> HirExpr from self {
+        return self.exprs.at(id)
+    }
+
+    pub fun exprMut(mut self, id: HirExprId) -> mut HirExpr from self {
+        var item = self.exprs.atMut(id)
+        return mut item
+    }
+
+    pub fun body(self, id: HirBodyId) -> HirBody from self {
+        return self.bodies.at(id)
+    }
+
+    pub fun function(self, id: HirFnId) -> HirFunction from self {
+        return self.functions.at(id)
+    }
+
+    pub fun functionMut(mut self, id: HirFnId) -> mut HirFunction from self {
+        var item = self.functions.atMut(id)
+        return mut item
+    }
+}
+
+pub struct SemaOptions {
+    pub checkOnly: Bool
+    pub buildTestHarness: Bool
+    pub collectPublicApi: Bool
+    pub profile: TargetProfile
+}
+
+pub fun defaultSemaOptions() -> SemaOptions {
+    return SemaOptions {
+        checkOnly: false,
+        buildTestHarness: false,
+        collectPublicApi: false,
+        profile: .Hosted,
+    }
+}
+
+pub struct SemaResult {
+    pub module: HirModule
+    pub hasPublicApi: Bool
+    pub publicApi: PublicApiSummary
+    pub examples: Vec<HirExampleEntry>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+impl SemaResult {
+    pub fun accepted(self) -> Bool {
+        return !hasErrorDiagnostic(self.diagnostics)
+    }
+}
+
+example hirArenaRoundTrip {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    let i32Ty = hir.addType(makePrimitiveHirType(noHirType, span, .I32, true, .None))
+    expect i32Ty == 0
+    expect hir.typeAt(i32Ty).primitive == .I32
+    expect hir.typeAt(i32Ty).isCopy
+
+    var litExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Literal)
+    litExpr.literal.kind = .Int
+    litExpr.literal.intValue = 42
+    let exprId = hir.addExpr(move litExpr)
+    expect exprId == 0
+    expect hir.expr(exprId).literal.intValue == 42
+
+    let combined = mergeHirViewKinds(.Shared, .Guard)
+    expect combined == .Guard
+    expect isHirViewKind(combined)
+    expect hasEffect(addEffect(effectNone, effectAllocates), effectAllocates)
+}

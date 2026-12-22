@@ -1,0 +1,463 @@
+// ============================================================================
+// Stage 1 CLI - Options, Zeno.api Formatter & Toolchain Helpers
+// ============================================================================
+
+use std.env
+use core.traits.Ordering
+use std.fs.{createDirAll, readToString, writeText}
+use std.io.{eprintln, println}
+use std.path.PathBuf
+use std.process.Command
+use zeno.diag.{
+    Diagnostic, DiagnosticLabel, FileTable, diagnosticToJson, diagnosticToText,
+    hasErrorDiagnostic, hexDigit, makeError, sortDiagnostics,
+}
+use zeno.hir.PublicApiSummary
+use zeno.manifest.{TargetProfile, zeroSpan}
+
+@Derive(Eq, Debug)
+pub copy enum DiagnosticFormat {
+    Text
+    Json
+}
+pub fun appendQuotedText(mut out: String, value: Text) {
+    out.pushChar('"')
+    for ch in value.chars() {
+        let code = ch.toU32()
+        if code == 34 {
+            out.push("\\\"")
+        } else if code == 92 {
+            out.push("\\\\")
+        } else if code == 8 {
+            out.push("\\b")
+        } else if code == 12 {
+            out.push("\\f")
+        } else if code == 10 {
+            out.push("\\n")
+        } else if code == 13 {
+            out.push("\\r")
+        } else if code == 9 {
+            out.push("\\t")
+        } else if code < 32 || code == 127 {
+            out.push("\\u00")
+            out.pushChar(hexDigit((code >> 4) & 15))
+            out.pushChar(hexDigit(code & 15))
+        } else {
+            out.pushChar(ch)
+        }
+    }
+    out.pushChar('"')
+}
+pub fun appendQuotedList(mut out: String, values: Vec<String>) {
+    out.pushChar('[')
+    for i in 0..values.len() {
+        if i != 0 {
+            out.push(", ")
+        }
+        appendQuotedText(mut out, values.at(i).view())
+    }
+    out.pushChar(']')
+}
+pub fun compareTextLists(left: Vec<String>, right: Vec<String>) -> I32 {
+    let leftLen = left.len()
+    let rightLen = right.len()
+    var limit = leftLen
+    if rightLen < limit {
+        limit = rightLen
+    }
+    for i in 0..limit {
+        let order = left.at(i).view().cmp(right.at(i).view())
+        if order == Ordering.Less {
+            return -1
+        }
+        if order == Ordering.Greater {
+            return 1
+        }
+    }
+    if leftLen < rightLen {
+        return -1
+    }
+    if leftLen > rightLen {
+        return 1
+    }
+    return 0
+}
+pub fun compareApiItems(summary: PublicApiSummary, leftIndex: USize, rightIndex: USize) -> I32 {
+    let left = summary.items.at(leftIndex)
+    let right = summary.items.at(rightIndex)
+    let symbolOrder = left.symbol.view().cmp(right.symbol.view())
+    if symbolOrder != Ordering.Equal {
+        if symbolOrder == Ordering.Less {
+            return -1
+        }
+        return 1
+    }
+    let kindOrder = left.kind.view().cmp(right.kind.view())
+    if kindOrder != Ordering.Equal {
+        if kindOrder == Ordering.Less {
+            return -1
+        }
+        return 1
+    }
+    let signatureOrder = left.signature.view().cmp(right.signature.view())
+    if signatureOrder != Ordering.Equal {
+        if signatureOrder == Ordering.Less {
+            return -1
+        }
+        return 1
+    }
+    let effectsOrder = compareTextLists(left.effects, right.effects)
+    if effectsOrder != 0 {
+        return effectsOrder
+    }
+    let contractsOrder = compareTextLists(left.contracts, right.contracts)
+    if contractsOrder != 0 {
+        return contractsOrder
+    }
+    let viewOrder = left.viewKind.view().cmp(right.viewKind.view())
+    if viewOrder != Ordering.Equal {
+        if viewOrder == Ordering.Less {
+            return -1
+        }
+        return 1
+    }
+    return 0
+}
+pub fun formatPublicApi(summary: PublicApiSummary) -> String {
+    let count = summary.items.len()
+    var order = Vec::<USize>.withCapacity(count)
+    for i in 0..count {
+        order.push(i)
+    }
+    // Stable insertion sort over indices (matches std::stable_sort tuple order).
+    var i: USize = 1
+    while i < count {
+        var j = i
+        while j > 0 {
+            if compareApiItems(summary, order.at(j), order.at(j - 1)) != -1 {
+                break
+            }
+            order.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+
+    var out = String.withCapacity(256 + count * 128)
+    out.push("zeno-api 1\n")
+    out.push("package ")
+    appendQuotedText(mut out, summary.packageName.view())
+    out.pushChar('\n')
+    for k in 0..order.len() {
+        let item = summary.items.at(order.at(k))
+        out.pushChar('\n')
+        out.push("item ")
+        appendQuotedText(mut out, item.symbol.view())
+        out.push(" ")
+        out.pushChar('{')
+        out.pushChar('\n')
+        out.push("  kind ")
+        appendQuotedText(mut out, item.kind.view())
+        out.pushChar('\n')
+        out.push("  signature ")
+        appendQuotedText(mut out, item.signature.view())
+        out.pushChar('\n')
+        out.push("  view ")
+        appendQuotedText(mut out, item.viewKind.view())
+        out.pushChar('\n')
+        out.push("  effects ")
+        appendQuotedList(mut out, item.effects)
+        out.pushChar('\n')
+        out.push("  contracts ")
+        appendQuotedList(mut out, item.contracts)
+        out.pushChar('\n')
+        out.pushChar('}')
+        out.pushChar('\n')
+    }
+    return move out
+}
+pub struct CliOptions {
+    pub input: String
+    pub hasInput: Bool
+    pub format: DiagnosticFormat
+    pub release: Bool
+    pub emitKind: String
+    pub output: String
+    pub hasOutput: Bool
+    pub update: Bool
+    pub checkApi: Bool
+    pub frozen: Bool
+    pub manifestPath: String
+    pub hasManifest: Bool
+    pub clangPath: String
+    pub hasClang: Bool
+}
+pub fun defaultCliOptions() -> CliOptions {
+    return CliOptions {
+        input: String.empty(),
+        hasInput: false,
+        format: .Text,
+        release: false,
+        emitKind: String.from("bin"),
+        output: String.empty(),
+        hasOutput: false,
+        update: false,
+        checkApi: false,
+        frozen: false,
+        manifestPath: String.empty(),
+        hasManifest: false,
+        clangPath: String.empty(),
+        hasClang: false,
+    }
+}
+pub fun printUsage() {
+    eprintln("usage: zeno <command> [options]")
+    eprintln("commands:")
+    eprintln("  --version")
+    eprintln("  manifest-check <path> [--format json|text]")
+    eprintln("  package-check <path> [--format json|text] [--frozen]")
+    eprintln("  check <path> [--manifest <path>] [--changed] [--cache-dir <dir>] [--diagnostic-format json|text]")
+    eprintln("  build <path> [--release] [--emit bin|llvm-ir|obj] [-o <out>] [--clang <path>] [--manifest <path>] [--changed] [--cache-dir <dir>] [--format json|text]")
+    eprintln("  test <path> [--manifest <path>] [--affected] [--changed] [--cache-dir <dir>] [--format json|text]")
+    eprintln("  api <path> [--update] [--check] [--format json|text]")
+    eprintln("  layout-check <case.toml> [--format json]")
+    eprintln("  incremental-check <case.toml> [--format json]")
+}
+pub fun usageError(message: Text) -> I32 {
+    eprintln("error: ")
+    eprintln(message)
+    printUsage()
+    return 2
+}
+pub fun parseFormatValue(value: Text) -> Option<DiagnosticFormat> {
+    if value == "text" {
+        return Some(.Text)
+    }
+    if value == "json" {
+        return Some(.Json)
+    }
+    return None
+}
+pub fun cloneFileTable(source: FileTable) -> FileTable {
+    var out = FileTable.new()
+    for i in 0..source.len() {
+        let _ = out.add(source.path(i))
+    }
+    return move out
+}
+pub fun cloneDiagnostic(source: Diagnostic) -> Diagnostic {
+    var labels = Vec::<DiagnosticLabel>.withCapacity(source.labels.len())
+    for i in 0..source.labels.len() {
+        let label = source.labels.at(i)
+        labels.push(DiagnosticLabel {
+            span: label.span,
+            message: String.from(label.message.view()),
+        })
+    }
+    var notes = Vec::<String>.withCapacity(source.notes.len())
+    for i in 0..source.notes.len() {
+        notes.push(String.from(source.notes.at(i).view()))
+    }
+    var help = Vec::<String>.withCapacity(source.help.len())
+    for i in 0..source.help.len() {
+        help.push(String.from(source.help.at(i).view()))
+    }
+    return Diagnostic {
+        severity: source.severity,
+        code: source.code,
+        message: String.from(source.message.view()),
+        stage: String.from(source.stage.view()),
+        category: String.from(source.category.view()),
+        primarySpan: source.primarySpan,
+        labels: move labels,
+        notes: move notes,
+        help: move help,
+        isStaged: source.isStaged,
+        feature: String.from(source.feature.view()),
+        package: String.from(source.package.view()),
+    }
+}
+pub fun appendDiagnostics(mut target: Vec<Diagnostic>, source: Vec<Diagnostic>) {
+    for i in 0..source.len() {
+        target.push(cloneDiagnostic(source.at(i)))
+    }
+}
+pub fun reportDiagnostics(mut diagnostics: Vec<Diagnostic>, files: FileTable, format: DiagnosticFormat) -> I32 {
+    sortDiagnostics(mut diagnostics, files)
+    let hasErrors = hasErrorDiagnostic(diagnostics)
+    if format == DiagnosticFormat.Json {
+        for i in 0..diagnostics.len() {
+            let line = diagnosticToJson(diagnostics.at(i), files)
+            println(line.view())
+        }
+    } else {
+        for i in 0..diagnostics.len() {
+            let line = diagnosticToText(diagnostics.at(i), files)
+            eprintln(line.view())
+        }
+    }
+    if hasErrors {
+        return 1
+    }
+    return 0
+}
+pub fun resolveClangPath(options: CliOptions) -> String {
+    if options.hasClang && options.clangPath.len() > 0 {
+        return String.from(options.clangPath.view())
+    }
+    match env.var("ZENO_LLVM_CLANG") {
+        Some(value) => {
+            if value.len() > 0 {
+                return move value
+            }
+        }
+        None => {}
+    }
+    return String.from("clang")
+}
+pub fun resolveRuntimeLibrary(profile: TargetProfile) -> String {
+    let _ = profile
+    match env.var("ZENO_RUNTIME_LIB") {
+        Some(value) => {
+            if value.len() > 0 {
+                return move value
+            }
+        }
+        None => {}
+    }
+    match env.var("ZENO_STAGE0_RUNTIME_LIB") {
+        Some(value) => {
+            if value.len() > 0 {
+                return move value
+            }
+        }
+        None => {}
+    }
+    match env.var("ZENO_STAGE0_RUNTIME_HOSTED") {
+        Some(value) => {
+            if value.len() > 0 {
+                return move value
+            }
+        }
+        None => {}
+    }
+    return String.empty()
+}
+pub fun makeToolchainDiagnostic(message: Text) -> Diagnostic {
+    return makeError(.CodegenVerificationFailed, message, "codegen", "toolchain", zeroSpan(0))
+}
+pub fun runToolchain(
+    clangPath: Text,
+    irPath: Text,
+    outputPath: Text,
+    objectOnly: Bool,
+    release: Bool,
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    mut diagnostics: Vec<Diagnostic>,
+) -> Bool {
+    var command = Command.new(clangPath)
+    command.arg("-x")
+    command.arg("ir")
+    command.arg(irPath)
+    command.arg("-x")
+    command.arg("none")
+    if objectOnly {
+        command.arg("-c")
+    }
+    if release {
+        command.arg("-O2")
+    } else {
+        command.arg("-O0")
+    }
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(triple)
+        command.arg(targetArg.view())
+    }
+    command.arg("-o")
+    command.arg(outputPath)
+    if !objectOnly {
+        if runtimePath.len() > 0 {
+            command.arg(runtimePath)
+            if profile == TargetProfile.Hosted && runtimePath.contains("stage0") {
+                command.arg("-lc++")
+            }
+        }
+        if profile == TargetProfile.Hosted {
+            command.arg("-pthread")
+        }
+    }
+    match command.output() {
+        Ok(result) => {
+            if result.status.code == 0 && result.status.signal.isNone() {
+                return true
+            }
+            var message = String.from("clang invocation failed with exit code ")
+            message.pushFormat(result.status.code)
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            return false
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("clang invocation failed: could not start process"))
+            return false
+        }
+    }
+    return false
+}
+pub fun defaultOutputPath(packageName: Text, release: Bool, emitKind: Text) -> String {
+    var out = String.from("out/")
+    if release {
+        out.push("release/")
+    } else {
+        out.push("dev/")
+    }
+    out.push(packageName)
+    if emitKind == "llvm-ir" {
+        out.push(".ll")
+    } else if emitKind == "obj" {
+        out.push(".o")
+    }
+    return move out
+}
+pub fun ensureParentDirectory(path: Text) {
+    let pathBuf = PathBuf.from(path)
+    match pathBuf.parent() {
+        Some(parent) => {
+            let parentText = parent.asText()
+            if parentText.len() > 0 && parentText != "." {
+                match createDirAll(parentText) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+        }
+        None => {}
+    }
+}
+pub fun readTextFile(path: Text) -> Option<String> {
+    match readToString(path) {
+        Ok(text) => return Some(move text)
+        Err(_) => return None
+    }
+    return None
+}
+pub fun writeOutputText(path: Text, text: Text, files: FileTable, format: DiagnosticFormat, mut diagnostics: Vec<Diagnostic>) -> I32 {
+    ensureParentDirectory(path)
+    match writeText(path, text) {
+        Ok(_) => {
+            if format == DiagnosticFormat.Text {
+                println(path)
+            }
+            return reportDiagnostics(mut diagnostics, files, format)
+        }
+        Err(_) => {
+            var message = String.from("cannot write output file '")
+            message.push(path)
+            message.push("'")
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            return reportDiagnostics(mut diagnostics, files, format)
+        }
+    }
+}

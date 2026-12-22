@@ -1,0 +1,295 @@
+// ============================================================================
+// Stage 1 MIR Lowering - Function Driver & Example Test Harness
+// ============================================================================
+
+use core.mem.replace
+use zeno.diag.Span
+use zeno.hir.{HirAccessMode, HirFnId, noHirBody, noHirFn, noHirLocal, noHirType}
+use zeno.lowerMir.context.MirLowerContext
+use zeno.mir.{
+    MirFunction, MirLocalKind, MirOwnershipKind, fnOperand, makeMirLocal, noMirBlock,
+    noMirLocal, normalEdge, returnTerminator,
+}
+
+impl MirLowerContext {
+    pub fun predeclareLocals(mut self, hirFnId: HirFnId) {
+        let count = self.hir.function(hirFnId).locals.len()
+        let paramDeclCount = self.hir.function(hirFnId).params.len()
+        let captureDeclCount = self.hir.function(hirFnId).closureCaptureCount
+        self.hirToMirLocal.clear()
+        for i in 0..count {
+            self.hirToMirLocal.push(noMirLocal)
+        }
+        var index: USize = 0
+        while index < count {
+            let info = self.hir.function(hirFnId).locals.at(index)
+            let localSpan = info.span
+            let localHirId = info.id
+            let localName = String.from(info.name.view())
+            let localType = info.typeId
+            let localMutable = info.isMutable
+            let localIsParam = info.isParam
+            let localIsSelf = info.isSelf
+            let localAccess = info.access
+            let localView = info.viewKind
+            var kind: MirLocalKind = .User
+            var ownership: MirOwnershipKind = .Owned
+            var mutableStorage = localMutable
+            var passByPtr = false
+            if localIsParam || localIsSelf {
+                kind = .Parameter
+                if localAccess == HirAccessMode.Move {
+                    ownership = .Owned
+                    mutableStorage = true
+                } else if localAccess == HirAccessMode.BorrowMutable ||
+                    localAccess == HirAccessMode.Write ||
+                    localAccess == HirAccessMode.ReadWrite {
+                    ownership = .MutableBorrow
+                    mutableStorage = true
+                    passByPtr = true
+                } else if localAccess == HirAccessMode.BorrowShared {
+                    ownership = .SharedBorrow
+                } else {
+                    if self.isCopyType(localType) {
+                        ownership = .Copy
+                    } else {
+                        ownership = .SharedBorrow
+                    }
+                }
+            } else {
+                if self.isCopyType(localType) {
+                    ownership = .Copy
+                } else if captureDeclCount > 0 && index >= paramDeclCount &&
+                    index < paramDeclCount + captureDeclCount {
+                    ownership = .SharedBorrow
+                } else {
+                    ownership = .Owned
+                }
+            }
+            var ml = makeMirLocal(
+                noMirLocal,
+                localSpan,
+                localName.view(),
+                localType,
+                kind,
+                ownership,
+                mutableStorage,
+            )
+            ml.passByPtr = passByPtr
+            ml.viewKind = localView
+            let mirLocalId = self.currentFn.addLocal(move ml)
+            if self.needsDropType(localType) && ownership == MirOwnershipKind.Owned {
+                let initiallySet = kind == MirLocalKind.Parameter
+                let _ = self.addDropFlagFor(localSpan, mirLocalId, initiallySet)
+            }
+            if localHirId < self.hirToMirLocal.len() {
+                self.hirToMirLocal.replaceAt(localHirId, mirLocalId)
+            }
+            if kind == MirLocalKind.Parameter {
+                self.liveLocals.push(mirLocalId)
+            }
+            index += 1
+        }
+        // Ensure every HirParam has a mapped MirLocal even if its local id was
+        // not included in HirFunction.locals.
+        let paramCount = self.hir.function(hirFnId).params.len()
+        var pIndex: USize = 0
+        while pIndex < paramCount {
+            let pSpan = self.hir.function(hirFnId).params.at(pIndex).span
+            let pLocal = self.hir.function(hirFnId).params.at(pIndex).localId
+            let pName = String.from(self.hir.function(hirFnId).params.at(pIndex).name.view())
+            let pType = self.hir.function(hirFnId).params.at(pIndex).typeId
+            let pAccess = self.hir.function(hirFnId).params.at(pIndex).access
+            let pIsSelf = self.hir.function(hirFnId).params.at(pIndex).isSelf
+            if pLocal != noHirLocal {
+                while self.hirToMirLocal.len() <= pLocal {
+                    self.hirToMirLocal.push(noMirLocal)
+                }
+                if self.hirToMirLocal.at(pLocal) == noMirLocal {
+                    var pOwnership: MirOwnershipKind = .Owned
+                    var pMutable = true
+                    var pByPtr = false
+                    if pAccess == HirAccessMode.Move {
+                        pOwnership = .Owned
+                    } else if pAccess == HirAccessMode.BorrowMutable ||
+                        pAccess == HirAccessMode.Write ||
+                        pAccess == HirAccessMode.ReadWrite {
+                        pOwnership = .MutableBorrow
+                        pByPtr = true
+                    } else if pAccess == HirAccessMode.BorrowShared {
+                        pOwnership = .SharedBorrow
+                    } else {
+                        if self.isCopyType(pType) {
+                            pOwnership = .Copy
+                        } else {
+                            pOwnership = .SharedBorrow
+                        }
+                    }
+                    var pLocalInfo = makeMirLocal(
+                        noMirLocal,
+                        pSpan,
+                        pName.view(),
+                        pType,
+                        .Parameter,
+                        pOwnership,
+                        pMutable,
+                    )
+                    pLocalInfo.passByPtr = pByPtr
+                    let newId = self.currentFn.addLocal(move pLocalInfo)
+                    if self.needsDropType(pType) && pOwnership == MirOwnershipKind.Owned {
+                        let _ = self.addDropFlagFor(pSpan, newId, true)
+                    }
+                    self.hirToMirLocal.replaceAt(pLocal, newId)
+                    self.liveLocals.push(newId)
+                }
+            }
+            let _ = pIsSelf
+            pIndex += 1
+        }
+    }
+
+    pub fun finishCurrentFunction(mut self, hirFnId: HirFnId, span: Span) {
+        let placeholder = MirFunction.new(noHirFn, span, "", "")
+        let finished = replace(mut self.currentFn, move placeholder)
+        let mirId = self.module.addFunction(move finished)
+        if hirFnId < self.hirToMirFn.len() {
+            self.hirToMirFn.replaceAt(hirFnId, mirId)
+        }
+    }
+
+    pub fun lowerOneFunction(mut self, hirFnId: HirFnId) {
+        let fnSpan = self.hir.function(hirFnId).span
+        let fnName = String.from(self.hir.function(hirFnId).name.view())
+        var symbolName = String.from(self.hir.function(hirFnId).llvmSymbol.view())
+        if symbolName.len() == 0 {
+            symbolName = String.from(self.hir.function(hirFnId).qualifiedName.view())
+        }
+        if symbolName.len() == 0 {
+            symbolName = String.from(fnName.view())
+        }
+        let isExtern = self.hir.function(hirFnId).isExtern
+        let hasBody = self.hir.function(hirFnId).hasBody
+        let isAsync = self.hir.function(hirFnId).isAsync
+        let effects = self.hir.function(hirFnId).effects
+        let trustLevel = self.hir.function(hirFnId).trustLevel
+        let returnType = self.hir.function(hirFnId).returnType
+        var fnItem = MirFunction.new(hirFnId, fnSpan, fnName.view(), symbolName.view())
+        fnItem.isExtern = isExtern || !hasBody
+        fnItem.isAsync = isAsync
+        fnItem.effects = effects
+        fnItem.trustLevel = trustLevel
+        self.currentFn = move fnItem
+        self.currentHirFn = hirFnId
+        self.currentBlock = noMirBlock
+        self.currentTerminated = false
+        self.liveLocals.clear()
+        self.scopeStarts.clear()
+        self.loops.clear()
+        self.tempCounter = 0
+
+        if isExtern || !hasBody {
+            self.currentFn.isExtern = true
+            self.finishCurrentFunction(hirFnId, fnSpan)
+            return
+        }
+
+        self.returnType = returnType
+        let returnCopy = self.isCopyType(returnType)
+        var returnOwnership: MirOwnershipKind = .Owned
+        if returnCopy {
+            returnOwnership = .Copy
+        }
+        var retLocalInfo = makeMirLocal(
+            noMirLocal,
+            fnSpan,
+            "_0",
+            returnType,
+            .Return,
+            returnOwnership,
+            true,
+        )
+        if self.calleeReturnsPointer(hirFnId) {
+            retLocalInfo.borrowPosition = true
+        }
+        let retLocal = self.currentFn.addLocal(move retLocalInfo)
+        self.returnLocal = retLocal
+
+        self.predeclareLocals(hirFnId)
+        self.pushScope()
+
+        let entry = self.currentFn.addBlock(fnSpan, false)
+        self.enterBlock(entry)
+
+        let bodyId = self.hir.function(hirFnId).bodyId
+        if bodyId != noHirBody && bodyId < self.hir.bodies.len() {
+            self.pushScope()
+            self.lowerBodyInto(bodyId, self.returnLocal)
+            self.popScopeNormal(fnSpan)
+        } else {
+            if !self.currentTerminated {
+                let operand = self.defaultConstOperand(fnSpan, returnType)
+                self.emitAssignOperand(fnSpan, self.returnLocal, move operand)
+            }
+        }
+        if !self.currentTerminated {
+            self.emitDropsAndReturn(fnSpan)
+        }
+        self.popScopeNormal(fnSpan)
+        self.finishCurrentFunction(hirFnId, fnSpan)
+    }
+
+    pub fun synthesizeTestHarness(mut self) {
+        let span = self.module.span
+        var fnItem = MirFunction.new(noHirFn, span, "main", "zeno.test.harness")
+        var retType = self.i32TypeId()
+        if retType == noHirType {
+            retType = self.usizeTypeId()
+        }
+        let retLocal = fnItem.addLocal(makeMirLocal(
+            noMirLocal,
+            span,
+            "_0",
+            retType,
+            .Return,
+            .Copy,
+            true,
+        ))
+        let entry = fnItem.addBlock(span, false)
+        fnItem.entryBlock = entry
+        self.currentFn = move fnItem
+        self.currentBlock = entry
+        self.currentTerminated = false
+        self.liveLocals.clear()
+        self.scopeStarts.clear()
+        self.loops.clear()
+        self.tempCounter = 0
+        self.returnLocal = retLocal
+        self.returnType = retType
+
+        let fnCount = self.hir.functions.len()
+        for i in 0..fnCount {
+            if self.hir.functions.at(i).isExample {
+                let exampleFn = self.hir.functions.at(i).id
+                let callSpan = self.hir.functions.at(i).span
+                let nextBlock = self.currentFn.addBlock(callSpan, false)
+                var term = returnTerminator(callSpan)
+                term.kind = .Call
+                term.callee = fnOperand(callSpan, exampleFn)
+                term.hasDestination = false
+                term.next = normalEdge(nextBlock)
+                self.terminateCurrent(callSpan, move term)
+                self.enterBlock(nextBlock)
+            }
+        }
+        if !self.currentTerminated {
+            let zero = self.defaultConstOperand(span, retType)
+            self.emitAssignOperand(span, self.returnLocal, move zero)
+            self.terminateCurrent(span, returnTerminator(span))
+        }
+        let placeholder = MirFunction.new(noHirFn, span, "", "")
+        let finished = replace(mut self.currentFn, move placeholder)
+        let mirId = self.module.addFunction(move finished)
+        self.module.hasEntryFn = true
+        self.module.entryFn = mirId
+    }
+}

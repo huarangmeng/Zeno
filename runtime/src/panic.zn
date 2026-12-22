@@ -1,0 +1,257 @@
+//! 纯 Zeno 实现的 Stage 0 panic 与 OOM 失败处理 C ABI。
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, constPtrAddr, constPtrFromAddr, isNullConst, ptrAdd, ptrAsConst, ptrCast,
+    ptrRead, ptrReadMut, textAsPtr, trapNow,
+}
+
+const runtimeAbiVersion: U32 = 1
+
+@Layout(C)
+pub copy struct RuntimeBytes {
+    pub data: CConstPointer<U8>
+    pub length: USize
+}
+
+@Layout(C)
+pub copy struct SourceLocation {
+    pub file: RuntimeBytes
+    pub function: RuntimeBytes
+    pub line: U32
+    pub column: U32
+}
+
+@Layout(C)
+pub copy struct MemoryLayout {
+    pub size: USize
+    pub alignment: USize
+}
+
+@Layout(C)
+pub copy struct PanicInfo {
+    pub abiVersion: U32
+    pub reserved: U32
+    pub message: RuntimeBytes
+    pub location: SourceLocation
+}
+
+@Layout(C)
+pub copy struct OomInfo {
+    pub abiVersion: U32
+    pub reserved: U32
+    pub layout: MemoryLayout
+    pub location: SourceLocation
+}
+
+@Export("write")
+pub trust extern "C" fun cWrite(fd: I32, data: CConstPointer<U8>, count: USize) -> ISize
+
+@Export("abort")
+pub trust extern "C" fun cAbort() -> Never
+
+@Export("backtrace")
+pub trust extern "C" fun cBacktrace(buffer: CPointer<USize>, size: I32) -> I32
+
+fun writeAll(data: CConstPointer<U8>, length: USize) {
+    if isNullConst::<U8>(data) {
+        return
+    }
+    var pointer = data
+    var remaining = length
+    while remaining != 0 {
+        let written: ISize = trust { cWrite(2, pointer, remaining) }
+        if written > 0 {
+            let pointerAddress: USize = trust { constPtrAddr::<U8>(pointer) }
+            let advance: USize = written as USize
+            pointer = trust { constPtrFromAddr::<U8>(pointerAddress +% advance) }
+            remaining = remaining -% advance
+        } else {
+            return
+        }
+    }
+}
+
+fun writeText(text: Text) {
+    trust {
+        let pointer = textAsPtr(text)
+        let length = text.len()
+        writeAll(pointer, length)
+    }
+}
+
+fun writeBytes(bytes: RuntimeBytes) {
+    writeAll(bytes.data, bytes.length)
+}
+
+fun writeSingleByte(value: U8) {
+    var cell: U8 = value
+    trust {
+        let pointer = ptrAsConst::<U8>(addressOfMut::<U8>(mut cell))
+        writeAll(pointer, 1)
+    }
+}
+
+fun writeUnsigned(value: USize) {
+    var divisor: USize = 1
+    while divisor <= value / 10 {
+        divisor = divisor *% 10
+    }
+    var remaining = value
+    while divisor != 0 {
+        let digit = remaining / divisor
+        writeSingleByte(U8.truncate(48 +% digit))
+        remaining = remaining % divisor
+        if divisor == 1 {
+            divisor = 0
+        } else {
+            divisor = divisor / 10
+        }
+    }
+}
+
+fun hexDigit(value: USize) -> U8 {
+    let digit = value % 16
+    if digit < 10 {
+        return U8.truncate(48 +% digit)
+    }
+    return U8.truncate(87 +% digit)
+}
+
+fun writeHex(value: USize) {
+    writeText("0x")
+    var divisor: USize = 1
+    while divisor <= value / 16 {
+        divisor = divisor *% 16
+    }
+    var remaining = value
+    while divisor != 0 {
+        let digit = remaining / divisor
+        writeSingleByte(hexDigit(digit))
+        remaining = remaining % divisor
+        if divisor == 1 {
+            divisor = 0
+        } else {
+            divisor = divisor / 16
+        }
+    }
+}
+
+fun writeLocation(location: SourceLocation) {
+    writeText("  at ")
+    if !isNullConst::<U8>(location.file.data) && location.file.length != 0 {
+        writeBytes(location.file)
+    } else {
+        writeText("<unknown>")
+    }
+    if location.line != 0 {
+        writeText(":")
+        writeUnsigned(location.line as USize)
+        if location.column != 0 {
+            writeText(":")
+            writeUnsigned(location.column as USize)
+        }
+    }
+    if !isNullConst::<U8>(location.function.data) && location.function.length != 0 {
+        writeText(" in ")
+        writeBytes(location.function)
+    }
+    writeText("\n")
+}
+
+fun writeAbiVersion(actual: U32) {
+    writeText("  PanicInfo ABI: ")
+    writeUnsigned(actual as USize)
+    if actual != runtimeAbiVersion {
+        writeText(" (expected ")
+        writeUnsigned(runtimeAbiVersion as USize)
+        writeText(")")
+    }
+    writeText("\n")
+}
+
+fun writeStackFrames() {
+    writeText("stack frames:\n")
+    var frames: Array<USize, 32> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let basePtr = ptrCast::<Array<USize, 32>, USize>(addressOfMut::<Array<USize, 32>>(mut frames))
+    let count: I32 = trust { cBacktrace(basePtr, 32) }
+    if count <= 0 {
+        writeText("  <unavailable>\n")
+        return
+    }
+    var i: USize = 0
+    let limit: USize = count as USize
+    while i < limit && i < 32 {
+        let addr: USize = ptrReadMut::<USize>(ptrAdd::<USize>(basePtr, i))
+        writeText("  frame #")
+        writeUnsigned(i)
+        writeText(" ")
+        writeHex(addr)
+        writeText("\n")
+        i += 1
+    }
+}
+
+fun abortProcess() -> Never {
+    trust { cAbort() }
+    return trust { trapNow() }
+}
+
+@Export("runtime.panic.abort")
+@Abi(C)
+pub fun runtimePanicAbort(info: CConstPointer<PanicInfo>) -> Never {
+    writeText("zeno panic: ")
+    if isNullConst::<PanicInfo>(info) {
+        writeText("<no message>")
+    } else {
+        let payload: PanicInfo = trust { ptrRead::<PanicInfo>(info) }
+        if isNullConst::<U8>(payload.message.data) {
+            writeText("<no message>")
+        } else {
+            writeBytes(payload.message)
+        }
+    }
+    writeText("\n")
+    if !isNullConst::<PanicInfo>(info) {
+        let payload: PanicInfo = trust { ptrRead::<PanicInfo>(info) }
+        writeAbiVersion(payload.abiVersion)
+        writeLocation(payload.location)
+    }
+    writeStackFrames()
+    return abortProcess()
+}
+
+@Export("runtime.panic.trap")
+@Abi(C)
+pub fun runtimePanicTrap(info: CConstPointer<PanicInfo>) -> Never {
+    return trust { trapNow() }
+}
+
+@Export("runtime.panic.oomAbort")
+@Abi(C)
+pub fun runtimeOomAbort(info: CConstPointer<OomInfo>) -> Never {
+    writeText("zeno out of memory")
+    if !isNullConst::<OomInfo>(info) {
+        let payload: OomInfo = trust { ptrRead::<OomInfo>(info) }
+        writeText(": size=")
+        writeUnsigned(payload.layout.size)
+        writeText(" alignment=")
+        writeUnsigned(payload.layout.alignment)
+    }
+    writeText("\n")
+    if !isNullConst::<OomInfo>(info) {
+        let payload: OomInfo = trust { ptrRead::<OomInfo>(info) }
+        writeLocation(payload.location)
+    }
+    writeStackFrames()
+    return abortProcess()
+}
+
+@Export("runtime.panic.oomTrap")
+@Abi(C)
+pub fun runtimeOomTrap(info: CConstPointer<OomInfo>) -> Never {
+    return trust { trapNow() }
+}

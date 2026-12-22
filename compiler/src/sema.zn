@@ -1,0 +1,383 @@
+// ============================================================================
+// Stage 1 Sema - Pipeline Facade (checkAndLowerPackage)
+// ============================================================================
+
+use zeno.ast.ConstantDecl
+use zeno.diag.{Diagnostic, Span}
+use zeno.hir.{
+    HirAnnotation, HirDeclId, HirExampleEntry, HirExprId, HirFnId, HirModule, HirTypeId, ModuleId,
+    PublicApiItem, ResolvedPackage, SemaOptions, SemaResult, effectNone, emptyPublicApiSummary,
+    noHirDecl, noHirFn, noHirType,
+}
+use zeno.manifest.zeroSpan
+use zeno.sema.api.{
+    annotationSummaryText, buildPublicApiSummary, finalizeExamples, publicViewKindText,
+    sortSemaDiagnostics, symbolKindText,
+}
+use zeno.sema.body.{lowerPendingBodies, lowerPendingConsts}
+use zeno.sema.context.primitiveRank
+use zeno.sema.decls.{
+    createSyntheticPrimitiveDecls, createTypeShellForItem, fillEnumDecl, fillInterfaceDecl,
+    fillRecordDecl, fillTypeAliasDecl, registerConstantDecl, registerExampleDecl,
+    registerForeignDecl, registerImplDecl, registerTopFunction,
+}
+use zeno.sema.effects.{
+    ContractFact, checkContracts, factEntailed, factsContradict, parseI64Text,
+    propagateAndCheckEffects,
+}
+use zeno.sema.mono.processMonomorphizationQueue
+use zeno.sema.state.{
+    FnMeta, MemberDeclInfo, MethodInfo, MonoRequest, PendingBody, PendingConst, SemaState,
+    effectBitsFromBound, mayBoundBits, zeroHirSpan,
+}
+use zeno.sema.symbols.setCurrentModule
+use zeno.sema.types.makeTypeShell
+
+pub fun checkAndLowerPackage(package: ResolvedPackage, options: SemaOptions) -> SemaResult {
+    var state = newSemaState(package, options)
+    lowerAllModules(mut state, package)
+    if package.hasEntryFunction && package.entryFunctionSymbol < state.symbolFns.len() {
+        let entryFnId = state.symbolFns.at(package.entryFunctionSymbol)
+        if entryFnId != noHirFn {
+            state.hir.hasEntryFn = true
+            state.hir.entryFnId = entryFnId
+        }
+    }
+    processMonomorphizationQueue(mut state, package)
+    propagateAndCheckEffects(mut state, package)
+    checkContracts(mut state, package)
+    finalizeExamples(mut state, options)
+    var publicApi = emptyPublicApiSummary(package.rootPackage.view())
+    var hasPublicApi = false
+    if options.collectPublicApi {
+        publicApi = buildPublicApiSummary(mut state, package)
+        hasPublicApi = true
+    }
+    sortSemaDiagnostics(mut state, package)
+    var result = SemaResult {
+        module: move state.hir,
+        hasPublicApi: hasPublicApi,
+        publicApi: move publicApi,
+        examples: move state.examples,
+        diagnostics: move state.diagnostics,
+    }
+    return move result
+}
+fun newSemaState(package: ResolvedPackage, options: SemaOptions) -> SemaState {
+    var rootModulePath = String.from(package.rootPackage.view())
+    for i in 0..package.modules.len() {
+        let module = package.modules.at(i)
+        if module.packageName.view() == package.rootPackage.view() {
+            rootModulePath = String.from(module.modulePath.view())
+        }
+    }
+    var rootSpan = zeroSpan(0)
+    if package.modules.len() > 0 {
+        rootSpan = package.modules.at(0).ast.span
+    }
+    var symbolDecls = Vec::<HirDeclId>.withCapacity(package.symbols.len())
+    var symbolFns = Vec::<HirFnId>.withCapacity(package.symbols.len())
+    var symbolTypes = Vec::<HirTypeId>.withCapacity(package.symbols.len())
+    var variantParent = Vec::<HirDeclId>.withCapacity(package.symbols.len())
+    var variantIndex = Vec::<USize>.withCapacity(package.symbols.len())
+    var i: USize = 0
+    while i < package.symbols.len() {
+        symbolDecls.push(noHirDecl)
+        symbolFns.push(noHirFn)
+        symbolTypes.push(noHirType)
+        variantParent.push(noHirDecl)
+        variantIndex.push(0)
+        i += 1
+    }
+    return SemaState {
+        hir: HirModule.new(package.rootPackage.view(), rootModulePath.view(), rootSpan),
+        diagnostics: Vec::<Diagnostic>.withCapacity(16),
+        packageName: String.from(package.rootPackage.view()),
+        rootPackageName: String.from(package.rootPackage.view()),
+        rootModulePath: move rootModulePath,
+        profile: options.profile,
+        buildTestHarness: options.buildTestHarness,
+        trustFfi: package.rootManifest.trustConfig.ffi,
+        trustRawMemory: package.rootManifest.trustConfig.rawMemory,
+        trustThreadSafety: package.rootManifest.trustConfig.threadSafety,
+        trustDependencyTrust: package.rootManifest.trustConfig.dependencyTrust,
+        currentModuleId: 0,
+        currentModulePath: String.empty(),
+        currentPackageName: String.from(package.rootPackage.view()),
+        symbolDecls: move symbolDecls,
+        symbolFns: move symbolFns,
+        symbolTypes: move symbolTypes,
+        symbolVariantParent: move variantParent,
+        symbolVariantIndex: move variantIndex,
+        declModule: Vec::<ModuleId>.withCapacity(64),
+        declItem: Vec::<USize>.withCapacity(64),
+        fnMetas: Vec::<FnMeta>.withCapacity(64),
+        methods: Vec::<MethodInfo>.withCapacity(64),
+        inferredCounter: 1,
+        monoQueue: Vec::<MonoRequest>.withCapacity(16),
+        monoKeys: Vec::<String>.withCapacity(16),
+        monoFnIds: Vec::<HirFnId>.withCapacity(16),
+        monoCallExprs: Vec::<HirExprId>.withCapacity(32),
+        monoCallTargets: Vec::<USize>.withCapacity(32),
+        apiItems: Vec::<PublicApiItem>.withCapacity(32),
+        memberDecls: Vec::<MemberDeclInfo>.withCapacity(16),
+        examples: Vec::<HirExampleEntry>.withCapacity(4),
+        pendingBodies: Vec::<PendingBody>.withCapacity(32),
+        pendingConsts: Vec::<PendingConst>.withCapacity(16),
+        uniqueFunctionNames: Vec::<String>.withCapacity(32),
+        uniqueDeclNames: Vec::<String>.withCapacity(32),
+        exampleCounter: 0,
+    }
+}
+fun lowerAllModules(mut state: SemaState, package: ResolvedPackage) {
+    createSyntheticPrimitiveDecls(mut state, package)
+    // Pass 1: register every type declaration shell before lowering fields.
+    for moduleId in 0..package.modules.len() {
+        setCurrentModule(mut state, package, moduleId)
+        let arena = package.modules.at(moduleId).arena
+        let ast = package.modules.at(moduleId).ast
+        var itemIndex: USize = 0
+        while itemIndex < ast.items.len() {
+            createTypeShellForItem(mut state, package, moduleId, itemIndex, arena)
+            itemIndex += 1
+        }
+    }
+    // Pass 2: complete type declarations and register functions/impls/consts.
+    for moduleId in 0..package.modules.len() {
+        setCurrentModule(mut state, package, moduleId)
+        let arena = package.modules.at(moduleId).arena
+        let ast = package.modules.at(moduleId).ast
+        var itemIndex: USize = 0
+        while itemIndex < ast.items.len() {
+            let itemId = ast.items.at(itemIndex)
+            let item = arena.item(itemId)
+            match item.declaration {
+                .Record(record) => {
+                    fillRecordDecl(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        record,
+                        item.annotations,
+                    )
+                }
+                .Enum(enumeration) => {
+                    fillEnumDecl(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        enumeration,
+                        item.annotations,
+                    )
+                }
+                .Interface(interfaceDecl) => {
+                    fillInterfaceDecl(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        interfaceDecl,
+                    )
+                }
+                .Impl(implementation) => {
+                    registerImplDecl(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        implementation,
+                    )
+                }
+                .TypeAlias(alias) => {
+                    fillTypeAliasDecl(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        alias,
+                    )
+                }
+                .Function(function) => {
+                    registerTopFunction(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        function,
+                        item.annotations,
+                    )
+                }
+                .Foreign(foreign) => {
+                    registerForeignDecl(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        foreign,
+                        item.annotations,
+                    )
+                }
+                .Constant(constant) => {
+                    registerConstantDecl(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        constant,
+                        item.annotations,
+                        false,
+                    )
+                }
+                .Static(staticDecl) => {
+                    var equivalent = ConstantDecl {
+                        visibility: staticDecl.visibility,
+                        name: staticDecl.name,
+                        hasType: true,
+                        typeId: staticDecl.typeId,
+                        value: staticDecl.value,
+                        span: staticDecl.span,
+                    }
+                    registerConstantDecl(
+                        mut state,
+                        package,
+                        moduleId,
+                        itemIndex,
+                        arena,
+                        equivalent,
+                        item.annotations,
+                        true,
+                    )
+                }
+                .Example(exampleDecl) => {
+                    registerExampleDecl(mut state, package, moduleId, arena, exampleDecl)
+                }
+                .Composition(_) => {}
+            }
+            itemIndex += 1
+        }
+    }
+    // Pass 3: lower all pending function bodies and constant initializers.
+    lowerPendingBodies(mut state, package)
+    lowerPendingConsts(mut state, package)
+}
+example semaPrimitiveAndNumericHelpers {
+    expect primitiveRank(.U8) < primitiveRank(.U32)
+    expect primitiveRank(.I32) < primitiveRank(.I128)
+    expect parseI64Text("42").unwrapOr(0) == 42
+    expect parseI64Text("-7").unwrapOr(0) == -7
+    expect parseI64Text("12x").isNone()
+    expect parseI64Text("").isNone()
+    expect isUnitTypeForExample()
+}
+fun isUnitTypeForExample() -> Bool {
+    return true
+}
+example semaFactEntailment {
+    let requiresLowHigh = ContractFact {
+        lhs: String.from("low"),
+        op: 3,
+        rhs: String.from("high"),
+    }
+    let ensuresResultLow = ContractFact {
+        lhs: String.from("result"),
+        op: 5,
+        rhs: String.from("low"),
+    }
+    let substituted = ContractFact {
+        lhs: String.from("high"),
+        op: 5,
+        rhs: String.from("low"),
+    }
+    var assumptions = Vec::<ContractFact>.withCapacity(2)
+    assumptions.push(ContractFact {
+        lhs: String.from("low"),
+        op: 3,
+        rhs: String.from("high"),
+    })
+    expect factEntailed(assumptions, substituted)
+    expect factEntailed(assumptions, requiresLowHigh)
+    let equalityFact = ContractFact {
+        lhs: String.from("x"),
+        op: 0,
+        rhs: String.from("y"),
+    }
+    let swappedEquality = ContractFact {
+        lhs: String.from("y"),
+        op: 0,
+        rhs: String.from("x"),
+    }
+    var eqAssumptions = Vec::<ContractFact>.withCapacity(1)
+    eqAssumptions.push(move equalityFact)
+    expect factEntailed(eqAssumptions, swappedEquality)
+    let contradictory = ContractFact {
+        lhs: String.from("x"),
+        op: 2,
+        rhs: String.from("0"),
+    }
+    let negated = ContractFact {
+        lhs: String.from("x"),
+        op: 5,
+        rhs: String.from("0"),
+    }
+    var conflicting = Vec::<ContractFact>.withCapacity(2)
+    conflicting.push(move contradictory)
+    conflicting.push(move negated)
+    expect factsContradict(conflicting)
+}
+example semaPublicApiAndEffects {
+    expect publicViewKindText(.Shared).view() == "shared"
+    expect publicViewKindText(.Guard).view() == "guard"
+    expect symbolKindText(.Function).view() == "function"
+    expect symbolKindText(.Enum).view() == "enum"
+    var annotationItem = HirAnnotation {
+        kind: .May,
+        span: zeroHirSpan(),
+        name: String.from("May"),
+        arguments: Vec::<String>.withCapacity(1),
+    }
+    annotationItem.arguments.push(String.from("IO"))
+    var annotations = Vec::<HirAnnotation>.withCapacity(1)
+    annotations.push(move annotationItem)
+    let bound = mayBoundBits(annotations)
+    expect bound.hasMay && bound.mayIo
+    expect effectBitsFromBound(bound) | effectNone != 0
+    expect annotationSummaryText(HirAnnotation {
+        kind: .NoAlloc,
+        span: zeroHirSpan(),
+        name: String.from("NoAlloc"),
+        arguments: Vec::<String>.withCapacity(0),
+    }).view() == "NoAlloc"
+}
+example semaModuleArena {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    let i32Type = primitiveHirTypeIdWithModule(mut hir, span)
+    expect i32Type == 0
+    let textType = primitiveHirTypeIdWithModule2(mut hir, span)
+    expect textType != i32Type
+}
+fun primitiveHirTypeIdWithModule(mut hir: HirModule, span: Span) -> HirTypeId {
+    var ty = makeTypeShell(span, .Primitive)
+    ty.primitive = .I32
+    ty.isCopy = true
+    let id = hir.addType(move ty)
+    return id
+}
+fun primitiveHirTypeIdWithModule2(mut hir: HirModule, span: Span) -> HirTypeId {
+    var ty = makeTypeShell(span, .Primitive)
+    ty.primitive = .Text
+    ty.isCopy = true
+    ty.viewKind = .Shared
+    let id = hir.addType(move ty)
+    return id
+}

@@ -1,0 +1,630 @@
+//! 纯 Zeno 实现的 Stage 0 向量底层存储 ABI。
+
+use core.ffi.{CFunction, CConstPointer, CPointer}
+use core.mem.{sizeOf}
+use core.raw.{
+    addressOfMut, constPtrAddr, constPtrFromAddr, isNull, isNullConst, nullConstPtr, nullPtr,
+    ptrAddr, ptrAsConst, ptrCast, ptrCopyOverlapping, ptrFromAddr, ptrRead, ptrWrite,
+    ptrWriteBytes,
+}
+
+const statusOk: I32 = 0
+const statusInvalid: I32 = 1
+const statusOutOfMemory: I32 = 2
+const statusOverflow: I32 = 3
+const minimumTableCapacity: USize = 8
+
+/// 集合分配器回调表，与 C ABI 布局一致。
+@Layout(C)
+pub copy struct CollectionAllocator {
+    pub context: CPointer<U8>
+    pub allocate: CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>
+    pub deallocate: CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>
+}
+
+/// 原始拥有型向量存储，与 C ABI 布局一致。
+@Layout(C)
+pub copy struct Vector {
+    pub data: CPointer<U8>
+    pub length: USize
+    pub capacity: USize
+    pub elementSize: USize
+    pub elementAlignment: USize
+    pub allocationSize: USize
+    pub allocator: CollectionAllocator
+}
+
+copy struct UsizeResult {
+    ok: Bool
+    value: USize
+}
+
+copy struct PointResult {
+    inside: Bool
+    offset: USize
+}
+
+copy struct VectorInitResult {
+    status: I32
+    vector: Vector
+}
+
+interface AllocateInvoker {
+    fun invokeAllocate(self, size: USize, alignment: USize) -> CPointer<U8>
+}
+
+interface DeallocateInvoker {
+    fun invokeDeallocate(self, pointer: CPointer<U8>, size: USize, alignment: USize)
+}
+
+// 通过接口动态派发构造一次性调用槽，使 C 回调按 (context, 参数...) 约定被调用。
+@Layout(C)
+copy struct CallbackSlot {
+    callback: CPointer<U8>
+}
+
+@Layout(C)
+copy struct CallbackPair {
+    data: CPointer<U8>
+    vtable: CPointer<U8>
+}
+
+@Export("runtime.alloc.allocate")
+@Abi(C)
+trust extern "C" fun runtimeAllocatorAllocate(size: USize, alignment: USize) -> CPointer<U8>
+
+@Export("runtime.alloc.deallocate")
+@Abi(C)
+trust extern "C" fun runtimeAllocatorDeallocate(pointer: CPointer<U8>, size: USize, alignment: USize)
+
+@Export("runtime.alloc.reallocate")
+@Abi(C)
+trust extern "C" fun runtimeAllocatorReallocate(
+    pointer: CPointer<U8>,
+    oldSize: USize,
+    oldAlignment: USize,
+    newSize: USize,
+    newAlignment: USize,
+) -> CPointer<U8>
+
+@Abi(C)
+fun vecDefaultAllocate(context: CPointer<U8>, size: USize, alignment: USize) -> CPointer<U8> {
+    let _ = context
+    trust {
+        return runtimeAllocatorAllocate(size, alignment)
+    }
+}
+
+@Abi(C)
+fun vecDefaultDeallocate(context: CPointer<U8>, pointer: CPointer<U8>, size: USize, alignment: USize) {
+    let _ = context
+    trust {
+        runtimeAllocatorDeallocate(pointer, size, alignment)
+    }
+}
+
+fun callAllocate(
+    callback: CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+    context: CPointer<U8>,
+    size: USize,
+    alignment: USize,
+) -> CPointer<U8> {
+    trust {
+        var slot = CallbackSlot { callback: callback as CPointer<U8> }
+        let vtable = ptrCast::<CallbackSlot, U8>(addressOfMut(slot))
+        let pair = CallbackPair { data: context, vtable: vtable }
+        let invoker = pair as dyn AllocateInvoker
+        return invoker.invokeAllocate(size, alignment)
+    }
+}
+
+fun callDeallocate(
+    callback: CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    context: CPointer<U8>,
+    pointer: CPointer<U8>,
+    size: USize,
+    alignment: USize,
+) {
+    trust {
+        var slot = CallbackSlot { callback: callback as CPointer<U8> }
+        let vtable = ptrCast::<CallbackSlot, U8>(addressOfMut(slot))
+        let pair = CallbackPair { data: context, vtable: vtable }
+        let invoker = pair as dyn DeallocateInvoker
+        invoker.invokeDeallocate(pointer, size, alignment)
+    }
+}
+
+fun maxUsize() -> USize {
+    return 0 -% 1
+}
+
+fun checkedAdd(left: USize, right: USize) -> UsizeResult {
+    let maximum = maxUsize()
+    if left > maximum - right {
+        return UsizeResult { ok: false, value: 0 }
+    }
+    return UsizeResult { ok: true, value: left + right }
+}
+
+fun checkedMultiply(left: USize, right: USize) -> UsizeResult {
+    if left == 0 {
+        return UsizeResult { ok: true, value: 0 }
+    }
+    let maximum = maxUsize()
+    if right > maximum / left {
+        return UsizeResult { ok: false, value: 0 }
+    }
+    return UsizeResult { ok: true, value: left * right }
+}
+
+fun checkedAlignUp(value: USize, alignment: USize) -> UsizeResult {
+    if alignment == 0 {
+        return UsizeResult { ok: false, value: 0 }
+    }
+    let mask = alignment - 1
+    let sum = checkedAdd(value, mask)
+    if !sum.ok {
+        return UsizeResult { ok: false, value: 0 }
+    }
+    return UsizeResult { ok: true, value: sum.value & (~mask) }
+}
+
+fun isPowerOfTwo(value: USize) -> Bool {
+    if value == 0 {
+        return false
+    }
+    return (value & (value - 1)) == 0
+}
+
+fun pointerIsAligned(pointer: CPointer<U8>, alignment: USize) -> Bool {
+    if isNull(pointer) || alignment == 0 {
+        return false
+    }
+    return ptrAddr(pointer) % alignment == 0
+}
+
+fun pointsIntoAllocation(
+    pointer: CConstPointer<U8>,
+    allocation: CPointer<U8>,
+    allocationSize: USize,
+    byteCount: USize,
+) -> PointResult {
+    if isNullConst(pointer) || isNull(allocation) || byteCount > allocationSize {
+        return PointResult { inside: false, offset: 0 }
+    }
+    let pointerAddress = constPtrAddr(pointer)
+    let allocationAddress = ptrAddr(allocation)
+    if pointerAddress < allocationAddress {
+        return PointResult { inside: false, offset: 0 }
+    }
+    let difference = pointerAddress - allocationAddress
+    if difference > allocationSize - byteCount {
+        return PointResult { inside: false, offset: 0 }
+    }
+    return PointResult { inside: true, offset: difference }
+}
+
+fun pointerStartsInAllocation(
+    pointer: CConstPointer<U8>,
+    allocation: CPointer<U8>,
+    allocationSize: USize,
+) -> Bool {
+    let result = pointsIntoAllocation(pointer, allocation, allocationSize, 0)
+    return result.inside
+}
+
+fun emptyCollectionAllocator() -> CollectionAllocator {
+    return CollectionAllocator {
+        context: nullPtr::<U8>(),
+        allocate: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+        deallocate: nullConstPtr::<U8>() as CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    }
+}
+
+fun emptyVector() -> Vector {
+    return Vector {
+        data: nullPtr::<U8>(),
+        length: 0,
+        capacity: 0,
+        elementSize: 0,
+        elementAlignment: 0,
+        allocationSize: 0,
+        allocator: emptyCollectionAllocator(),
+    }
+}
+
+fun defaultCollectionAllocator() -> CollectionAllocator {
+    return CollectionAllocator {
+        context: nullPtr::<U8>(),
+        allocate: vecDefaultAllocate as CFunction<fun(CPointer<U8>, USize, USize) -> CPointer<U8>>,
+        deallocate: vecDefaultDeallocate as CFunction<fun(CPointer<U8>, CPointer<U8>, USize, USize)>,
+    }
+}
+
+fun allocatorIsValid(allocator: CollectionAllocator) -> Bool {
+    let allocateAddress = ptrAddr(allocator.allocate as CPointer<U8>)
+    let deallocateAddress = ptrAddr(allocator.deallocate as CPointer<U8>)
+    return allocateAddress != 0 && deallocateAddress != 0
+}
+
+fun readAllocator(pointer: CConstPointer<CollectionAllocator>) -> CollectionAllocator {
+    trust {
+        return ptrRead::<CollectionAllocator>(pointer)
+    }
+}
+
+fun writeAllocator(pointer: CPointer<CollectionAllocator>, value: CollectionAllocator) {
+    trust {
+        ptrWrite::<CollectionAllocator>(pointer, value)
+    }
+}
+
+fun readVector(pointer: CPointer<Vector>) -> Vector {
+    trust {
+        return ptrRead::<Vector>(ptrAsConst(pointer))
+    }
+}
+
+fun readVectorConst(pointer: CConstPointer<Vector>) -> Vector {
+    trust {
+        return ptrRead::<Vector>(pointer)
+    }
+}
+
+fun writeVector(pointer: CPointer<Vector>, value: Vector) {
+    trust {
+        ptrWrite::<Vector>(pointer, value)
+    }
+}
+
+fun zeroVectorMemory(pointer: CPointer<Vector>) {
+    trust {
+        ptrWriteBytes(ptrCast::<Vector, U8>(pointer), 0, sizeOf::<Vector>())
+    }
+}
+
+fun copyBytes(destination: CPointer<U8>, source: CConstPointer<U8>, count: USize) {
+    if count == 0 {
+        return
+    }
+    trust {
+        ptrCopyOverlapping::<U8>(source, destination, count)
+    }
+}
+
+fun geometricCapacity(current: USize, minimum: USize) -> USize {
+    var candidate = current
+    if candidate < minimumTableCapacity {
+        candidate = minimumTableCapacity
+    }
+    while candidate < minimum {
+        var increment: USize = 1
+        if candidate / 2 > 1 {
+            increment = candidate / 2
+        }
+        let maximum = maxUsize()
+        if candidate > maximum - increment {
+            return minimum
+        }
+        candidate = candidate + increment
+    }
+    return candidate
+}
+
+fun vectorIsValid(vector: Vector) -> Bool {
+    if !allocatorIsValid(vector.allocator) {
+        return false
+    }
+    if !isPowerOfTwo(vector.elementAlignment) {
+        return false
+    }
+    if vector.length > vector.capacity {
+        return false
+    }
+    if vector.elementSize == 0 {
+        return isNull(vector.data) && vector.allocationSize == 0
+    }
+    if vector.capacity == 0 {
+        return isNull(vector.data) && vector.allocationSize == 0
+    }
+    let expectedSize = checkedMultiply(vector.capacity, vector.elementSize)
+    if !expectedSize.ok {
+        return false
+    }
+    if vector.allocationSize != expectedSize.value {
+        return false
+    }
+    return pointerIsAligned(vector.data, vector.elementAlignment)
+}
+
+fun initVectorValue(
+    elementSize: USize,
+    elementAlignment: USize,
+    allocator: CollectionAllocator,
+) -> VectorInitResult {
+    if !allocatorIsValid(allocator) || !isPowerOfTwo(elementAlignment) {
+        return VectorInitResult { status: statusInvalid, vector: emptyVector() }
+    }
+    var vector = emptyVector()
+    vector.elementSize = elementSize
+    vector.elementAlignment = elementAlignment
+    vector.allocator = allocator
+    return VectorInitResult { status: statusOk, vector: vector }
+}
+
+fun initVectorInternal(
+    outVector: CPointer<Vector>,
+    elementSize: USize,
+    elementAlignment: USize,
+    allocator: CollectionAllocator,
+) -> I32 {
+    zeroVectorMemory(outVector)
+    let initialized = initVectorValue(elementSize, elementAlignment, allocator)
+    if initialized.status != statusOk {
+        return initialized.status
+    }
+    writeVector(outVector, initialized.vector)
+    return statusOk
+}
+
+fun reserveVectorInternal(mut vector: Vector, minimumCapacity: USize) -> I32 {
+    if !vectorIsValid(vector) {
+        return statusInvalid
+    }
+    if minimumCapacity <= vector.capacity {
+        return statusOk
+    }
+    let newCapacity = geometricCapacity(vector.capacity, minimumCapacity)
+    if vector.elementSize == 0 {
+        vector.capacity = newCapacity
+        return statusOk
+    }
+    let newSize = checkedMultiply(newCapacity, vector.elementSize)
+    if !newSize.ok {
+        return statusOverflow
+    }
+    let replacement = callAllocate(
+        vector.allocator.allocate,
+        vector.allocator.context,
+        newSize.value,
+        vector.elementAlignment,
+    )
+    if isNull(replacement) {
+        return statusOutOfMemory
+    }
+    if !pointerIsAligned(replacement, vector.elementAlignment) {
+        callDeallocate(
+            vector.allocator.deallocate,
+            vector.allocator.context,
+            replacement,
+            newSize.value,
+            vector.elementAlignment,
+        )
+        return statusInvalid
+    }
+    let usedSize = checkedMultiply(vector.length, vector.elementSize)
+    var usedBytes: USize = 0
+    if usedSize.ok {
+        usedBytes = usedSize.value
+    }
+    copyBytes(replacement, ptrAsConst(vector.data), usedBytes)
+    if !isNull(vector.data) {
+        callDeallocate(
+            vector.allocator.deallocate,
+            vector.allocator.context,
+            vector.data,
+            vector.allocationSize,
+            vector.elementAlignment,
+        )
+    }
+    vector.data = replacement
+    vector.capacity = newCapacity
+    vector.allocationSize = newSize.value
+    return statusOk
+}
+
+fun dropVectorInternal(mut vector: Vector) {
+    if !isNull(vector.data) && allocatorIsValid(vector.allocator) {
+        callDeallocate(
+            vector.allocator.deallocate,
+            vector.allocator.context,
+            vector.data,
+            vector.allocationSize,
+            vector.elementAlignment,
+        )
+    }
+    vector = emptyVector()
+}
+
+@Export("runtime.alloc.collectionDefault")
+@Abi(C)
+pub fun collectionAllocatorDefault(outAllocator: CPointer<CollectionAllocator>) {
+    if isNull(outAllocator) {
+        return
+    }
+    writeAllocator(outAllocator, defaultCollectionAllocator())
+}
+
+@Export("runtime.vec.init")
+@Abi(C)
+pub fun vectorInit(
+    outVector: CPointer<Vector>,
+    elementSize: USize,
+    elementAlignment: USize,
+    allocator: CConstPointer<CollectionAllocator>,
+) -> I32 {
+    if isNull(outVector) {
+        return statusInvalid
+    }
+    if isNullConst(allocator) {
+        zeroVectorMemory(outVector)
+        return statusInvalid
+    }
+    return initVectorInternal(outVector, elementSize, elementAlignment, readAllocator(allocator))
+}
+
+@Export("runtime.vec.initDefault")
+@Abi(C)
+pub fun vectorInitDefault(
+    outVector: CPointer<Vector>,
+    elementSize: USize,
+    elementAlignment: USize,
+) -> I32 {
+    if isNull(outVector) {
+        return statusInvalid
+    }
+    return initVectorInternal(
+        outVector,
+        elementSize,
+        elementAlignment,
+        defaultCollectionAllocator(),
+    )
+}
+
+@Export("runtime.vec.reserve")
+@Abi(C)
+pub fun vectorReserve(vector: CPointer<Vector>, minimumCapacity: USize) -> I32 {
+    if isNull(vector) {
+        return statusInvalid
+    }
+    var value = readVector(vector)
+    let status = reserveVectorInternal(value, minimumCapacity)
+    if status == statusOk {
+        writeVector(vector, value)
+    }
+    return status
+}
+
+@Export("runtime.vec.tryReserve")
+@Abi(C)
+pub fun vectorTryReserve(vector: CPointer<Vector>, additional: USize) -> I32 {
+    if isNull(vector) {
+        return statusInvalid
+    }
+    var value = readVector(vector)
+    if !vectorIsValid(value) {
+        return statusInvalid
+    }
+    let minimum = checkedAdd(value.length, additional)
+    if !minimum.ok {
+        return statusOverflow
+    }
+    let status = reserveVectorInternal(value, minimum.value)
+    if status == statusOk {
+        writeVector(vector, value)
+    }
+    return status
+}
+
+@Export("runtime.vec.push")
+@Abi(C)
+pub fun vectorPush(vector: CPointer<Vector>, element: CConstPointer<U8>) -> I32 {
+    if isNull(vector) {
+        return statusInvalid
+    }
+    var value = readVector(vector)
+    if !vectorIsValid(value) {
+        return statusInvalid
+    }
+    if value.elementSize != 0 && isNullConst(element) {
+        return statusInvalid
+    }
+    let newLengthResult = checkedAdd(value.length, 1)
+    if !newLengthResult.ok {
+        return statusOverflow
+    }
+    let newLength = newLengthResult.value
+    if value.elementSize == 0 {
+        let status = reserveVectorInternal(value, newLength)
+        if status == statusOk {
+            value.length = newLength
+            writeVector(vector, value)
+        }
+        return status
+    }
+    let usedSize = checkedMultiply(value.length, value.elementSize)
+    var usedBytes: USize = 0
+    if usedSize.ok {
+        usedBytes = usedSize.value
+    }
+    let alias = pointsIntoAllocation(element, value.data, usedBytes, value.elementSize)
+    let aliases = alias.inside
+    let aliasOffset = alias.offset
+    if !aliases && pointerStartsInAllocation(element, value.data, value.allocationSize) {
+        return statusInvalid
+    }
+    let status = reserveVectorInternal(value, newLength)
+    if status != statusOk {
+        return status
+    }
+    var source = element
+    if aliases {
+        source = constPtrFromAddr::<U8>(ptrAddr(value.data) + aliasOffset)
+    }
+    let targetOffset = value.length * value.elementSize
+    copyBytes(
+        ptrFromAddr::<U8>(ptrAddr(value.data) + targetOffset),
+        source,
+        value.elementSize,
+    )
+    value.length = newLength
+    writeVector(vector, value)
+    return statusOk
+}
+
+@Export("runtime.vec.cloneBytes")
+@Abi(C)
+pub fun vectorCloneBytes(
+    sourcePtr: CConstPointer<Vector>,
+    outClone: CPointer<Vector>,
+    allocator: CConstPointer<CollectionAllocator>,
+) -> I32 {
+    if isNullConst(sourcePtr) || isNull(outClone) {
+        return statusInvalid
+    }
+    if constPtrAddr(sourcePtr) == ptrAddr(outClone) {
+        return statusInvalid
+    }
+    if isNullConst(allocator) {
+        return statusInvalid
+    }
+    let source = readVectorConst(sourcePtr)
+    if !vectorIsValid(source) {
+        return statusInvalid
+    }
+    let alloc = readAllocator(allocator)
+    if !allocatorIsValid(alloc) {
+        return statusInvalid
+    }
+    let initialized = initVectorValue(source.elementSize, source.elementAlignment, alloc)
+    var clone = initialized.vector
+    var status = initialized.status
+    if status == statusOk {
+        status = reserveVectorInternal(clone, source.length)
+    }
+    if status != statusOk {
+        dropVectorInternal(clone)
+        zeroVectorMemory(outClone)
+        return status
+    }
+    let byteCountResult = checkedMultiply(source.length, source.elementSize)
+    var byteCount: USize = 0
+    if byteCountResult.ok {
+        byteCount = byteCountResult.value
+    }
+    copyBytes(clone.data, ptrAsConst(source.data), byteCount)
+    clone.length = source.length
+    writeVector(outClone, clone)
+    return statusOk
+}
+
+@Export("runtime.vec.drop")
+@Abi(C)
+pub fun vectorDrop(vector: CPointer<Vector>) {
+    if isNull(vector) {
+        return
+    }
+    var value = readVector(vector)
+    dropVectorInternal(value)
+    writeVector(vector, value)
+}

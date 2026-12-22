@@ -1,0 +1,996 @@
+// ============================================================================
+// Stage 1 LLVM Emitter - Terminator, Call & Drop Emission
+// ============================================================================
+
+use zeno.hir.{
+    HirAccessMode, HirDeclKind, HirTypeId, HirTypeKind, noHirDecl, noHirFn, noHirType,
+}
+use zeno.llvm.state.{
+    LlvmEmitter, clonePlace, isFloatPrimitive, isSignedPrimitive, llvmGlobalRef, projectFieldPlace,
+}
+use zeno.mir.{
+    MirBlockId, MirEdge, MirOperand, MirOperandKind, MirPlace, MirTerminator, noMirBlock,
+    noMirLocal,
+}
+
+impl LlvmEmitter {
+    pub fun blockTarget(edge: MirEdge) -> String {
+        var out = String.from("bb")
+        out.pushFormat(edge.target)
+        return move out
+    }
+
+    pub fun emitTerminator(mut self, term: MirTerminator, blockId: MirBlockId) {
+        match term.kind {
+            .Goto => {
+                if term.next.target == noMirBlock || term.next.target >= self.mir.function(self.state.mirFnId).blocks.len() {
+                    self.emitLine("  unreachable")
+                } else {
+                    var line = String.from("  br label %bb")
+                    line.pushFormat(term.next.target)
+                    self.emitLine(line.view())
+                }
+            }
+            .SwitchInt => {
+                self.emitSwitchTerminator(term)
+            }
+            .Call => {
+                self.emitCallTerminator(term, false)
+            }
+            .IndirectCall => {
+                self.emitCallTerminator(term, true)
+            }
+            .DynamicCall => {
+                self.emitDynamicCallTerminator(term)
+            }
+            .Return => {
+                self.emitReturnTerminator()
+            }
+            .Drop => {
+                self.emitDropTerminator(term, blockId)
+            }
+            .Panic => {
+                if self.options.abortOnPanic {
+                    self.emitLine("  call void @runtime.panic.abort(ptr @zeno.panic.info)")
+                } else {
+                    self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
+                    self.emitLine("  call void @llvm.trap()")
+                }
+                self.emitLine("  unreachable")
+            }
+            .Unreachable => {
+                self.emitLine("  unreachable")
+            }
+        }
+    }
+
+    pub fun emitSwitchTerminator(mut self, term: MirTerminator) {
+        let discType = self.operandTypeId(term.discriminant, noHirType)
+        let discToken = self.emitOperandValue(term.discriminant, discType)
+        let ty = self.typeString(discType)
+        var otherwiseLabel = String.from("bb")
+        if term.otherwise.target == noMirBlock {
+            otherwiseLabel.push("0")
+        } else {
+            otherwiseLabel.pushFormat(term.otherwise.target)
+        }
+        if term.targets.len() == 0 {
+            var line = String.from("  br label %")
+            line.push(otherwiseLabel.view())
+            self.emitLine(line.view())
+            return
+        }
+        var line = String.from("  switch ")
+        line.push(ty.view())
+        line.push(" ")
+        line.push(discToken.view())
+        line.push(", label %")
+        line.push(otherwiseLabel.view())
+        line.push(" [ ")
+        for i in 0..term.targets.len() {
+            if i != 0 {
+                line.push(" ")
+            }
+            let target = term.targets.at(i)
+            line.push(ty.view())
+            line.push(" ")
+            if ty.view() == "i1" {
+                if target.value != 0 {
+                    line.push("1")
+                } else {
+                    line.push("0")
+                }
+            } else {
+                line.push(self.scalarToValueString(target.value).view())
+            }
+            line.push(", label %bb")
+            line.pushFormat(target.target.target)
+        }
+        line.push(" ]")
+        self.emitLine(line.view())
+    }
+
+    pub fun emitCallTerminator(mut self, term: MirTerminator, indirect: Bool) {
+        var returnType = noHirType
+        if term.hasDestination && term.destination.local != noMirLocal {
+            returnType = self.localType(term.destination.local)
+        }
+        var returnsPtr = false
+        var callText = String.from("")
+        if !indirect && term.callee.kind == MirOperandKind.Function {
+            let hasHirFn = term.callee.fnId != noHirFn && term.callee.fnId < self.hir.functions.len()
+            if hasHirFn && term.args.len() >= 1 {
+                let inlineCallee = self.hir.function(term.callee.fnId)
+                let inlineQn = String.from(inlineCallee.qualifiedName.view())
+                let inlineLeaf = self.leafNameOf(inlineCallee)
+                if inlineQn.view().startsWith("core.mem.Interior.") &&
+                    inlineLeaf.view() == "asPointer" && term.args.len() == 1 {
+                    let cellPtr = self.emitInteriorOrAtomicPtr(term.args.at(0))
+                    if term.hasDestination && term.destination.local != noMirLocal {
+                        let destType = self.placeType(term.destination)
+                        self.emitStoreValue(term.destination, destType, cellPtr.view())
+                    }
+                    if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+                        var brLine = String.from("  br label %bb")
+                        brLine.pushFormat(term.next.target)
+                        self.emitLine(brLine.view())
+                    }
+                    return
+                }
+                if inlineQn.view().startsWith("std.sync.Atomic.") {
+                    if inlineLeaf.view() == "load" && term.args.len() == 1 {
+                        let atomPtr = self.emitInteriorOrAtomicPtr(term.args.at(0))
+                        let valTok = self.newValue()
+                        var al = String.from("  ")
+                        al.push(valTok.view())
+                        al.push(" = load atomic i64, ptr ")
+                        al.push(atomPtr.view())
+                        al.push(" seq_cst, align 8")
+                        self.emitLine(al.view())
+                        if term.hasDestination && term.destination.local != noMirLocal {
+                            let destType = self.placeType(term.destination)
+                            self.emitStoreValue(term.destination, destType, valTok.view())
+                        }
+                        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+                            var brLine = String.from("  br label %bb")
+                            brLine.pushFormat(term.next.target)
+                            self.emitLine(brLine.view())
+                        }
+                        return
+                    }
+                    if inlineLeaf.view() == "store" && term.args.len() == 2 {
+                        let atomPtr = self.emitInteriorOrAtomicPtr(term.args.at(0))
+                        let valType = self.operandTypeId(term.args.at(1), noHirType)
+                        let valTok = self.emitOperandValue(term.args.at(1), valType)
+                        var al = String.from("  store atomic i64 ")
+                        al.push(valTok.view())
+                        al.push(", ptr ")
+                        al.push(atomPtr.view())
+                        al.push(" seq_cst, align 8")
+                        self.emitLine(al.view())
+                        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+                            var brLine = String.from("  br label %bb")
+                            brLine.pushFormat(term.next.target)
+                            self.emitLine(brLine.view())
+                        }
+                        return
+                    }
+                    if inlineLeaf.view() == "fetchAdd" && term.args.len() == 2 {
+                        let atomPtr = self.emitInteriorOrAtomicPtr(term.args.at(0))
+                        let deltaType = self.operandTypeId(term.args.at(1), noHirType)
+                        let deltaTok = self.emitOperandValue(term.args.at(1), deltaType)
+                        let oldTok = self.newValue()
+                        var al = String.from("  ")
+                        al.push(oldTok.view())
+                        al.push(" = atomicrmw add ptr ")
+                        al.push(atomPtr.view())
+                        al.push(", i64 ")
+                        al.push(deltaTok.view())
+                        al.push(" seq_cst, align 8")
+                        self.emitLine(al.view())
+                        if term.hasDestination && term.destination.local != noMirLocal {
+                            let destType = self.placeType(term.destination)
+                            self.emitStoreValue(term.destination, destType, oldTok.view())
+                        }
+                        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+                            var brLine = String.from("  br label %bb")
+                            brLine.pushFormat(term.next.target)
+                            self.emitLine(brLine.view())
+                        }
+                        return
+                    }
+                }
+            }
+            if hasHirFn && term.args.len() == 1 {
+                let calleeFunc = self.hir.function(term.callee.fnId)
+                let qnCopy = String.from(calleeFunc.qualifiedName.view())
+                let leafCopy = self.leafNameOf(calleeFunc)
+                if qnCopy.view().startsWith("std.sync.Mutex.") && leafCopy.view() == "lock" {
+                    let arg0Type = self.resolveAliasType(self.operandTypeId(term.args.at(0), noHirType))
+                    let arg0Role = self.typeRoleOf(arg0Type)
+                    var mutexPtr = String.empty()
+                    var mutexType = arg0Type
+                    if arg0Role == .Shared {
+                        let shVal = self.emitOperandValue(term.args.at(0), arg0Type)
+                        let blk = self.newValue()
+                        let mp = self.newValue()
+                        var sl = String.from("  ")
+                        sl.push(blk.view())
+                        sl.push(" = extractvalue {{ ptr }} ")
+                        sl.push(shVal.view())
+                        sl.push(", 0\n  ")
+                        sl.push(mp.view())
+                        sl.push(" = getelementptr inbounds i8, ptr ")
+                        sl.push(blk.view())
+                        sl.push(", i64 8")
+                        self.emitLine(sl.view())
+                        mutexPtr = move mp
+                        mutexType = self.containerElementType(arg0Type)
+                    } else {
+                        mutexPtr = self.emitPassByPtrArgument(term.args.at(0))
+                    }
+                    let mh = self.newValue()
+                    let lk = self.newValue()
+                    let dp = self.newValue()
+                    let g0 = self.newValue()
+                    let g1 = self.newValue()
+                    let innerT = self.containerElementType(mutexType)
+                    var payloadOff: USize = 8
+                    if innerT != noHirType {
+                        let ia = self.typeAlign(innerT)
+                        if ia > 8 {
+                            payloadOff = ia
+                        }
+                    }
+                    var ml = String.withCapacity(256)
+                    ml.push("  ")
+                    ml.push(mh.view())
+                    ml.push(" = load ptr, ptr ")
+                    ml.push(mutexPtr.view())
+                    ml.push("\n  ")
+                    ml.push(lk.view())
+                    ml.push(" = call i32 @runtime.sync.mutexLock(ptr ")
+                    ml.push(mh.view())
+                    ml.push(")\n  ")
+                    ml.push(dp.view())
+                    ml.push(" = getelementptr inbounds i8, ptr ")
+                    ml.push(mutexPtr.view())
+                    ml.push(", i64 ")
+                    ml.pushFormat(payloadOff)
+                    ml.push("\n  ")
+                    ml.push(g0.view())
+                    ml.push(" = insertvalue {{ ptr, ptr }} zeroinitializer, ptr ")
+                    ml.push(mh.view())
+                    ml.push(", 0\n  ")
+                    ml.push(g1.view())
+                    ml.push(" = insertvalue {{ ptr, ptr }} ")
+                    ml.push(g0.view())
+                    ml.push(", ptr ")
+                    ml.push(dp.view())
+                    ml.push(", 1")
+                    self.emitLine(ml.view())
+                    if term.hasDestination && term.destination.local != noMirLocal {
+                        let destType = self.placeType(term.destination)
+                        self.emitStoreValue(term.destination, destType, g1.view())
+                    }
+                    if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+                        var brLine = String.from("  br label %bb")
+                        brLine.pushFormat(term.next.target)
+                        self.emitLine(brLine.view())
+                    }
+                    return
+                }
+                let arg0Type = self.resolveAliasType(self.operandTypeId(term.args.at(0), noHirType))
+                if arg0Type != noHirType && arg0Type < self.hir.types.len() &&
+                    self.hir.typeAt(arg0Type).kind == HirTypeKind.Array {
+                    let arrLen = self.hir.typeAt(arg0Type).arrayLength
+                    let arrLeaf = self.leafNameOf(calleeFunc)
+                    if arrLeaf.view() == "len" {
+                        if term.hasDestination && term.destination.local != noMirLocal {
+                            let destType = self.placeType(term.destination)
+                            var lenStr = String.withCapacity(16)
+                            lenStr.pushFormat(arrLen)
+                            self.emitStoreValue(term.destination, destType, lenStr.view())
+                        }
+                        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+                            var brLine = String.from("  br label %bb")
+                            brLine.pushFormat(term.next.target)
+                            self.emitLine(brLine.view())
+                        }
+                        return
+                    }
+                    if arrLeaf.view() == "view" || arrLeaf.view() == "viewMut" {
+                        if term.hasDestination && term.destination.local != noMirLocal {
+                            let arrPtr = self.emitPassByPtrArgument(term.args.at(0))
+                            let v0 = self.newValue()
+                            var l0 = String.from("  ")
+                            l0.push(v0.view())
+                            l0.push(" = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
+                            l0.push(arrPtr.view())
+                            l0.push(", 0")
+                            self.emitLine(l0.view())
+                            let v1 = self.newValue()
+                            var l1 = String.from("  ")
+                            l1.push(v1.view())
+                            l1.push(" = insertvalue {{ ptr, i64 }} ")
+                            l1.push(v0.view())
+                            l1.push(", i64 ")
+                            l1.pushFormat(arrLen)
+                            l1.push(", 1")
+                            self.emitLine(l1.view())
+                            let destType = self.placeType(term.destination)
+                            self.emitStoreValue(term.destination, destType, v1.view())
+                        }
+                        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+                            var brLine = String.from("  br label %bb")
+                            brLine.pushFormat(term.next.target)
+                            self.emitLine(brLine.view())
+                        }
+                        return
+                    }
+                }
+            }
+            if hasHirFn && self.hir.function(term.callee.fnId).isInterfaceMethod && term.args.len() >= 1 {
+                let calleeFunc = self.hir.function(term.callee.fnId)
+                let mName = String.from(calleeFunc.name.view())
+                let arg0Type = self.operandTypeId(term.args.at(0), noHirType)
+                let arg0Ty = self.typeString(arg0Type)
+                var handled = false
+                if arg0Ty.view() == "{{ ptr, i64 }}" {
+                    if (mName.view() == "eq" || mName.view() == "ne") && term.args.len() == 2 {
+                        let aTok = self.emitOperandValue(term.args.at(0), arg0Type)
+                        let bTok = self.emitOperandValue(term.args.at(1), arg0Type)
+                        let eqVal = self.newValue()
+                        var cLine = String.from("  ")
+                        cLine.push(eqVal.view())
+                        cLine.push(" = call i1 @.zeno.text.eq({{ ptr, i64 }} ")
+                        cLine.push(aTok.view())
+                        cLine.push(", {{ ptr, i64 }} ")
+                        cLine.push(bTok.view())
+                        cLine.push(")")
+                        self.emitLine(cLine.view())
+                        var outVal = move eqVal
+                        if mName.view() == "ne" {
+                            let neVal = self.newValue()
+                            var xLine = String.from("  ")
+                            xLine.push(neVal.view())
+                            xLine.push(" = xor i1 ")
+                            xLine.push(outVal.view())
+                            xLine.push(", true")
+                            self.emitLine(xLine.view())
+                            outVal = move neVal
+                        }
+                        if term.hasDestination && term.destination.local != noMirLocal {
+                            let destType = self.placeType(term.destination)
+                            self.emitStoreValue(term.destination, destType, outVal.view())
+                        }
+                        handled = true
+                    } else if mName.view() == "cmp" && term.args.len() == 2 {
+                        let aTok = self.emitOperandValue(term.args.at(0), arg0Type)
+                        let bTok = self.emitOperandValue(term.args.at(1), arg0Type)
+                        let tagVal = self.newValue()
+                        var cLine = String.from("  ")
+                        cLine.push(tagVal.view())
+                        cLine.push(" = call i64 @.zeno.text.cmp({{ ptr, i64 }} ")
+                        cLine.push(aTok.view())
+                        cLine.push(", {{ ptr, i64 }} ")
+                        cLine.push(bTok.view())
+                        cLine.push(")")
+                        self.emitLine(cLine.view())
+                        if term.hasDestination && term.destination.local != noMirLocal {
+                            let destType = self.placeType(term.destination)
+                            let destTy = self.typeString(destType)
+                            let ordVal = self.newValue()
+                            var iLine = String.from("  ")
+                            iLine.push(ordVal.view())
+                            iLine.push(" = insertvalue ")
+                            iLine.push(destTy.view())
+                            iLine.push(" zeroinitializer, i64 ")
+                            iLine.push(tagVal.view())
+                            iLine.push(", 0")
+                            self.emitLine(iLine.view())
+                            self.emitStoreValue(term.destination, destType, ordVal.view())
+                        }
+                        handled = true
+                    } else if mName.view() == "hash" && term.args.len() == 1 {
+                        let aTok = self.emitOperandValue(term.args.at(0), arg0Type)
+                        let hVal = self.newValue()
+                        var cLine = String.from("  ")
+                        cLine.push(hVal.view())
+                        cLine.push(" = call i64 @.zeno.text.hash({{ ptr, i64 }} ")
+                        cLine.push(aTok.view())
+                        cLine.push(")")
+                        self.emitLine(cLine.view())
+                        if term.hasDestination && term.destination.local != noMirLocal {
+                            let destType = self.placeType(term.destination)
+                            self.emitStoreValue(term.destination, destType, hVal.view())
+                        }
+                        handled = true
+                    }
+                }
+                if !handled && mName.view() == "cmp" && term.args.len() == 2 &&
+                    arg0Type != noHirType && arg0Type < self.hir.types.len() &&
+                    self.hir.typeAt(arg0Type).kind == HirTypeKind.Primitive {
+                    let prim = self.hir.typeAt(arg0Type).primitive
+                    let aTok = self.emitOperandValue(term.args.at(0), arg0Type)
+                    let bTok = self.emitOperandValue(term.args.at(1), arg0Type)
+                    let ltOp = if isFloatPrimitive(prim) {
+                        "fcmp olt "
+                    } else if isSignedPrimitive(prim) {
+                        "icmp slt "
+                    } else {
+                        "icmp ult "
+                    }
+                    let gtOp = if isFloatPrimitive(prim) {
+                        "fcmp ogt "
+                    } else if isSignedPrimitive(prim) {
+                        "icmp sgt "
+                    } else {
+                        "icmp ugt "
+                    }
+                    let isLt = self.newValue()
+                    let isGt = self.newValue()
+                    let gtOrEq = self.newValue()
+                    let tagVal = self.newValue()
+                    var c1 = String.from("  ")
+                    c1.push(isLt.view())
+                    c1.push(" = ")
+                    c1.push(ltOp)
+                    c1.push(arg0Ty.view())
+                    c1.push(" ")
+                    c1.push(aTok.view())
+                    c1.push(", ")
+                    c1.push(bTok.view())
+                    self.emitLine(c1.view())
+                    var c2 = String.from("  ")
+                    c2.push(isGt.view())
+                    c2.push(" = ")
+                    c2.push(gtOp)
+                    c2.push(arg0Ty.view())
+                    c2.push(" ")
+                    c2.push(aTok.view())
+                    c2.push(", ")
+                    c2.push(bTok.view())
+                    self.emitLine(c2.view())
+                    var c3 = String.from("  ")
+                    c3.push(gtOrEq.view())
+                    c3.push(" = select i1 ")
+                    c3.push(isGt.view())
+                    c3.push(", i64 2, i64 1")
+                    self.emitLine(c3.view())
+                    var c4 = String.from("  ")
+                    c4.push(tagVal.view())
+                    c4.push(" = select i1 ")
+                    c4.push(isLt.view())
+                    c4.push(", i64 0, i64 ")
+                    c4.push(gtOrEq.view())
+                    self.emitLine(c4.view())
+                    if term.hasDestination && term.destination.local != noMirLocal {
+                        let destType = self.placeType(term.destination)
+                        let destTy = self.typeString(destType)
+                        let ordVal = self.newValue()
+                        var iLine = String.from("  ")
+                        iLine.push(ordVal.view())
+                        iLine.push(" = insertvalue ")
+                        iLine.push(destTy.view())
+                        iLine.push(" zeroinitializer, i64 ")
+                        iLine.push(tagVal.view())
+                        iLine.push(", 0")
+                        self.emitLine(iLine.view())
+                        self.emitStoreValue(term.destination, destType, ordVal.view())
+                    }
+                    handled = true
+                }
+                if !handled && (mName.view() == "format" || mName.view() == "debug") {
+                    if term.hasDestination && term.destination.local != noMirLocal {
+                        let destType = self.placeType(term.destination)
+                        self.emitStoreValue(term.destination, destType, "zeroinitializer")
+                    }
+                    handled = true
+                }
+                if handled {
+                    if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+                        var brLine = String.from("  br label %bb")
+                        brLine.pushFormat(term.next.target)
+                        self.emitLine(brLine.view())
+                    }
+                    return
+                }
+            }
+            let symbol = self.functionSymbolOfHir(term.callee.fnId)
+            let ref = llvmGlobalRef(symbol.view())
+            var paramTypes = Vec::<HirTypeId>.withCapacity(term.args.len())
+            var paramPassByPtr = Vec::<Bool>.withCapacity(term.args.len())
+            if hasHirFn {
+                let func = self.hir.function(term.callee.fnId)
+                returnType = func.returnType
+                if self.hirReturnsPointer(term.callee.fnId) {
+                    returnsPtr = true
+                }
+                for i in 0..term.args.len() {
+                    if i < func.params.len() {
+                        let param = func.params.at(i)
+                        paramTypes.push(param.typeId)
+                        let passPtr = param.access == HirAccessMode.BorrowMutable ||
+                            param.access == HirAccessMode.Write ||
+                            param.access == HirAccessMode.ReadWrite
+                        paramPassByPtr.push(passPtr)
+                    } else {
+                        paramTypes.push(noHirType)
+                        paramPassByPtr.push(false)
+                    }
+                }
+            } else {
+                for i in 0..term.args.len() {
+                    paramTypes.push(noHirType)
+                    paramPassByPtr.push(false)
+                }
+            }
+            var argText = String.withCapacity(64)
+            for i in 0..term.args.len() {
+                if i != 0 {
+                    argText.push(", ")
+                }
+                let arg = term.args.at(i)
+                let argType = paramTypes.at(i)
+                if paramPassByPtr.at(i) {
+                    let argResolved = self.resolveAliasType(argType)
+                    let actualType = self.resolveAliasType(self.operandTypeId(arg, argType))
+                    if argResolved != noHirType && argResolved < self.hir.types.len() &&
+                        self.hir.typeAt(argResolved).kind == HirTypeKind.DynInterface &&
+                        (actualType == noHirType || actualType >= self.hir.types.len() ||
+                         self.hir.typeAt(actualType).kind != HirTypeKind.DynInterface) {
+                        let dataPtr = self.emitPassByPtrArgument(arg)
+                        let ifaceDecl = self.hir.typeAt(argResolved).declId
+                        let targetDecl = if actualType != noHirType && actualType < self.hir.types.len() { self.hir.typeAt(actualType).declId } else { noHirDecl }
+                        var vtableIdx: USize = 0
+                        var foundVt = false
+                        for iv in 0..self.hir.impls.len() {
+                            let rec = self.hir.impls.at(iv)
+                            if rec.hasInterface && rec.interfaceDecl == ifaceDecl && rec.targetDecl == targetDecl {
+                                vtableIdx = iv
+                                foundVt = true
+                                break
+                            }
+                        }
+                        let dynSlot = self.newValue()
+                        let f0 = self.newValue()
+                        let f1 = self.newValue()
+                        var dl = String.withCapacity(192)
+                        dl.push("  ")
+                        dl.push(dynSlot.view())
+                        dl.push(" = alloca {{ ptr, ptr }}\n  ")
+                        dl.push(f0.view())
+                        dl.push(" = insertvalue {{ ptr, ptr }} zeroinitializer, ptr ")
+                        dl.push(dataPtr.view())
+                        dl.push(", 0\n  ")
+                        dl.push(f1.view())
+                        dl.push(" = insertvalue {{ ptr, ptr }} ")
+                        dl.push(f0.view())
+                        if foundVt {
+                            dl.push(", ptr @zeno.vtable.")
+                            dl.pushFormat(vtableIdx)
+                        } else {
+                            dl.push(", ptr null")
+                        }
+                        dl.push(", 1\n  store {{ ptr, ptr }} ")
+                        dl.push(f1.view())
+                        dl.push(", ptr ")
+                        dl.push(dynSlot.view())
+                        self.emitLine(dl.view())
+                        argText.push("ptr ")
+                        argText.push(dynSlot.view())
+                    } else {
+                        argText.push("ptr ")
+                        argText.push(self.emitPassByPtrArgument(arg).view())
+                    }
+                } else if argType != noHirType {
+                    let actualType = self.operandTypeId(arg, argType)
+                    let token = self.emitOperandValue(arg, actualType)
+                    let casted = self.emitCastValue(token.view(), actualType, argType)
+                    argText.push(self.typeString(argType).view())
+                    argText.push(" ")
+                    argText.push(casted.view())
+                } else {
+                    let inferred = self.operandTypeId(arg, noHirType)
+                    let token = self.emitOperandValue(arg, inferred)
+                    argText.push(self.typeString(inferred).view())
+                    argText.push(" ")
+                    argText.push(token.view())
+                }
+            }
+            var retText = self.returnTypeString(returnType)
+            if returnsPtr {
+                retText = String.from("ptr")
+            }
+            callText = String.from("call ")
+            callText.push(retText.view())
+            callText.push(" ")
+            callText.push(ref.view())
+            callText.push("(")
+            callText.push(argText.view())
+            callText.push(")")
+        } else {
+            let calleeToken = self.emitOperandValue(term.callee, noHirType)
+            let fnPtr = self.newValue()
+            var loadFn = String.from("  ")
+            loadFn.push(fnPtr.view())
+            loadFn.push(" = load ptr, ptr ")
+            loadFn.push(calleeToken.view())
+            self.emitLine(loadFn.view())
+            var argText = String.from("ptr ")
+            argText.push(calleeToken.view())
+            for i in 0..term.args.len() {
+                argText.push(", ")
+                let arg = term.args.at(i)
+                let argType = self.operandTypeId(arg, noHirType)
+                let token = self.emitOperandValue(arg, argType)
+                argText.push(self.typeString(argType).view())
+                argText.push(" ")
+                argText.push(token.view())
+            }
+            let retText = self.returnTypeString(returnType)
+            callText = String.from("call ")
+            callText.push(retText.view())
+            callText.push(" ")
+            callText.push(fnPtr.view())
+            callText.push("(")
+            callText.push(argText.view())
+            callText.push(")")
+        }
+        let retText = self.returnTypeString(returnType)
+        if returnsPtr {
+            let resultTemp = self.newValue()
+            var line = String.from("  ")
+            line.push(resultTemp.view())
+            line.push(" = ")
+            line.push(callText.view())
+            self.emitLine(line.view())
+            if term.hasDestination && term.destination.local != noMirLocal {
+                if term.destination.projections.len() == 0 && self.localIsPointer(term.destination.local) {
+                    var storeLine = String.from("  store ptr ")
+                    storeLine.push(resultTemp.view())
+                    storeLine.push(", ptr %local.")
+                    storeLine.pushFormat(term.destination.local)
+                    self.emitLine(storeLine.view())
+                } else {
+                    let destPtr = self.emitPlacePointer(term.destination)
+                    var storeLine = String.from("  store ptr ")
+                    storeLine.push(resultTemp.view())
+                    storeLine.push(", ptr ")
+                    storeLine.push(destPtr.view())
+                    self.emitLine(storeLine.view())
+                }
+            }
+        } else if retText.view() == "void" {
+            var line = String.from("  ")
+            line.push(callText.view())
+            self.emitLine(line.view())
+        } else {
+            let resultTemp = self.newValue()
+            var line = String.from("  ")
+            line.push(resultTemp.view())
+            line.push(" = ")
+            line.push(callText.view())
+            self.emitLine(line.view())
+            if term.hasDestination && term.destination.local != noMirLocal {
+                let destType = self.placeType(term.destination)
+                let casted = self.emitCastValue(resultTemp.view(), returnType, destType)
+                self.emitStoreValue(term.destination, destType, casted.view())
+            }
+        }
+        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+            var line = String.from("  br label %bb")
+            line.pushFormat(term.next.target)
+            self.emitLine(line.view())
+        }
+    }
+
+    pub fun emitInteriorOrAtomicPtr(mut self, arg: MirOperand) -> String {
+        let argType = self.resolveAliasType(self.operandTypeId(arg, noHirType))
+        if self.typeRoleOf(argType) == .Shared {
+            let shVal = self.emitOperandValue(arg, argType)
+            let blk = self.newValue()
+            let pay = self.newValue()
+            var sl = String.from("  ")
+            sl.push(blk.view())
+            sl.push(" = extractvalue {{ ptr }} ")
+            sl.push(shVal.view())
+            sl.push(", 0\n  ")
+            sl.push(pay.view())
+            sl.push(" = getelementptr inbounds i8, ptr ")
+            sl.push(blk.view())
+            sl.push(", i64 8")
+            self.emitLine(sl.view())
+            return move pay
+        }
+        return self.emitPassByPtrArgument(arg)
+    }
+
+    pub fun emitPassByPtrArgument(mut self, arg: MirOperand) -> String {
+        if arg.kind == MirOperandKind.Copy || arg.kind == MirOperandKind.Move {
+            return self.emitPlacePointer(clonePlace(arg.place))
+        }
+        let valueType = self.operandTypeId(arg, noHirType)
+        let valueToken = self.emitOperandValue(arg, valueType)
+        let slot = self.newValue()
+        let ty = self.typeString(valueType)
+        var line = String.from("  ")
+        line.push(slot.view())
+        line.push(" = alloca ")
+        line.push(ty.view())
+        self.emitLine(line.view())
+        var storeLine = String.from("  store ")
+        storeLine.push(ty.view())
+        storeLine.push(" ")
+        storeLine.push(valueToken.view())
+        storeLine.push(", ptr ")
+        storeLine.push(slot.view())
+        self.emitLine(storeLine.view())
+        return move slot
+    }
+
+    pub fun emitDynamicCallTerminator(mut self, term: MirTerminator) {
+        let fatToken = self.emitOperandValue(term.callee, noHirType)
+        let dataToken = self.newValue()
+        var dataLine = String.from("  ")
+        dataLine.push(dataToken.view())
+        dataLine.push(" = extractvalue {{ ptr, ptr }} ")
+        dataLine.push(fatToken.view())
+        dataLine.push(", 0")
+        self.emitLine(dataLine.view())
+        let vtableToken = self.newValue()
+        var vtableLine = String.from("  ")
+        vtableLine.push(vtableToken.view())
+        vtableLine.push(" = extractvalue {{ ptr, ptr }} ")
+        vtableLine.push(fatToken.view())
+        vtableLine.push(", 1")
+        self.emitLine(vtableLine.view())
+        let slotPtr = self.newValue()
+        var slotLine = String.from("  ")
+        slotLine.push(slotPtr.view())
+        slotLine.push(" = getelementptr inbounds ptr, ptr ")
+        slotLine.push(vtableToken.view())
+        slotLine.push(", i64 ")
+        slotLine.pushFormat(term.vtableSlot)
+        self.emitLine(slotLine.view())
+        let methodToken = self.newValue()
+        var methodLine = String.from("  ")
+        methodLine.push(methodToken.view())
+        methodLine.push(" = load ptr, ptr ")
+        methodLine.push(slotPtr.view())
+        self.emitLine(methodLine.view())
+        var returnType = noHirType
+        if term.hasDestination && term.destination.local != noMirLocal {
+            returnType = self.localType(term.destination.local)
+        }
+        var argText = String.from("ptr ")
+        argText.push(dataToken.view())
+        for i in 0..term.args.len() {
+            argText.push(", ")
+            let arg = term.args.at(i)
+            let argType = self.operandTypeId(arg, noHirType)
+            let token = self.emitOperandValue(arg, argType)
+            argText.push(self.typeString(argType).view())
+            argText.push(" ")
+            argText.push(token.view())
+        }
+        let retText = self.returnTypeString(returnType)
+        if retText.view() == "void" {
+            var line = String.from("  call void ")
+            line.push(methodToken.view())
+            line.push("(")
+            line.push(argText.view())
+            line.push(")")
+            self.emitLine(line.view())
+        } else {
+            let resultTemp = self.newValue()
+            var line = String.from("  ")
+            line.push(resultTemp.view())
+            line.push(" = call ")
+            line.push(retText.view())
+            line.push(" ")
+            line.push(methodToken.view())
+            line.push("(")
+            line.push(argText.view())
+            line.push(")")
+            self.emitLine(line.view())
+            if term.hasDestination && term.destination.local != noMirLocal {
+                let destType = self.placeType(term.destination)
+                let casted = self.emitCastValue(resultTemp.view(), returnType, destType)
+                self.emitStoreValue(term.destination, destType, casted.view())
+            }
+        }
+        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+            var line = String.from("  br label %bb")
+            line.pushFormat(term.next.target)
+            self.emitLine(line.view())
+        }
+    }
+
+    pub fun emitReturnTerminator(mut self) {
+        let retType = self.state.returnType
+        var retText = self.returnTypeString(retType)
+        if self.state.returnsPtr {
+            let retLocal = self.state.returnLocal
+            if retLocal == noMirLocal {
+                self.emitLine("  ret ptr null")
+                return
+            }
+            let value = self.newValue()
+            var loadLine = String.from("  ")
+            loadLine.push(value.view())
+            loadLine.push(" = load ptr, ptr %local.")
+            loadLine.pushFormat(retLocal)
+            self.emitLine(loadLine.view())
+            var line = String.from("  ret ptr ")
+            line.push(value.view())
+            self.emitLine(line.view())
+            return
+        }
+        if retText.view() == "void" {
+            self.emitLine("  ret void")
+            return
+        }
+        let retLocal = self.state.returnLocal
+        if retLocal == noMirLocal {
+            var zeroLine = String.from("  ret ")
+            zeroLine.push(retText.view())
+            zeroLine.push(" zeroinitializer")
+            self.emitLine(zeroLine.view())
+            return
+        }
+        let value = self.emitLoadLocal(retLocal)
+        var line = String.from("  ret ")
+        line.push(retText.view())
+        line.push(" ")
+        line.push(value.view())
+        self.emitLine(line.view())
+    }
+
+    pub fun emitDropTerminator(mut self, term: MirTerminator, blockId: MirBlockId) {
+        let nextTarget = term.next.target
+        if !term.hasDropFlag {
+            self.emitDropPlace(term.dropPlace, 0)
+            if nextTarget != noMirBlock && nextTarget < self.mir.function(self.state.mirFnId).blocks.len() {
+                var line = String.from("  br label %bb")
+                line.pushFormat(nextTarget)
+                self.emitLine(line.view())
+            } else {
+                self.emitLine("  unreachable")
+            }
+            return
+        }
+        let flagTemp = self.newValue()
+        var loadLine = String.from("  ")
+        loadLine.push(flagTemp.view())
+        loadLine.push(" = load i1, ptr %drop.")
+        loadLine.pushFormat(term.dropFlag)
+        self.emitLine(loadLine.view())
+        var dropLabel = String.from("bb")
+        dropLabel.pushFormat(blockId)
+        dropLabel.push(".drop")
+        var nextLabel = String.from("bb")
+        if nextTarget == noMirBlock {
+            nextLabel.push("0")
+        } else {
+            nextLabel.pushFormat(nextTarget)
+        }
+        var branchLine = String.from("  br i1 ")
+        branchLine.push(flagTemp.view())
+        branchLine.push(", label %")
+        branchLine.push(dropLabel.view())
+        branchLine.push(", label %")
+        branchLine.push(nextLabel.view())
+        self.emitLine(branchLine.view())
+        self.functionOut.push(dropLabel.view())
+        self.functionOut.push(":\n")
+        self.emitDropPlace(term.dropPlace, 0)
+        var tailLine = String.from("  br label %")
+        tailLine.push(nextLabel.view())
+        self.emitLine(tailLine.view())
+    }
+
+    pub fun emitDropPlace(mut self, place: MirPlace, depth: USize) {
+        if depth > 4 || place.local == noMirLocal {
+            return
+        }
+        if place.projections.len() == 0 && self.localIsPointer(place.local) {
+            return
+        }
+        let placeTypeId = self.placeType(place)
+        if placeTypeId == noHirType || placeTypeId >= self.hir.types.len() {
+            return
+        }
+        let ty = self.hir.typeAt(placeTypeId)
+        if ty.kind == HirTypeKind.Primitive {
+            if ty.primitive != .String {
+                return
+            }
+            let ptrToken = self.emitPlacePointer(place)
+            var line = String.from("  call void @runtime.string.drop(ptr ")
+            line.push(ptrToken.view())
+            line.push(")")
+            self.emitLine(line.view())
+            return
+        }
+        if ty.kind == HirTypeKind.Named {
+            let declId = ty.declId
+            if declId == noHirDecl || declId >= self.hir.decls.len() {
+                return
+            }
+            let decl = self.hir.decl(declId)
+            if decl.hasDestroyFn && decl.destroyFnId != noHirFn {
+                let symbol = self.functionSymbolOfHir(decl.destroyFnId)
+                let ref = llvmGlobalRef(symbol.view())
+                let ptrToken = self.emitPlacePointer(place)
+                var line = String.from("  call void ")
+                line.push(ref.view())
+                line.push("(ptr ")
+                line.push(ptrToken.view())
+                line.push(")")
+                self.emitLine(line.view())
+                return
+            }
+            match decl.builtinRole {
+                .Box => {
+                    self.emitRuntimeDrop("runtime.box.drop", place)
+                }
+                .Shared => {}
+                .Vec | .Buffer => {
+                    self.emitRuntimeDrop("runtime.vec.drop", place)
+                }
+                .String => {
+                    self.emitRuntimeDrop("runtime.string.drop", place)
+                }
+                .Map => {
+                    self.emitRuntimeDrop("runtime.map.drop", place)
+                }
+                .File => {
+                    let ptrToken = self.emitPlacePointer(place)
+                    var line = String.from("  call i32 @runtime.io.fileClose(ptr ")
+                    line.push(ptrToken.view())
+                    line.push(")")
+                    self.emitLine(line.view())
+                }
+                .Slice | .MutSlice => {}
+                .Text => {}
+                .MapSlot | .Mutex | .MutexGuard | .TaskGroup | .ArenaAllocator | .Thread => {}
+                .Option | .Result => {}
+                .None | .Table => {}
+            }
+            if decl.kind == HirDeclKind.Struct && decl.fields.len() > 0 && !decl.hasDestroyFn {
+                for f in 0..decl.fields.len() {
+                    let fieldType = decl.fields.at(f).typeId
+                    if !self.typeMayOwn(fieldType) {
+                        continue
+                    }
+                    let fieldPlace = projectFieldPlace(place, f, fieldType)
+                    self.emitDropPlace(fieldPlace, depth + 1)
+                }
+            }
+            return
+        }
+    }
+
+    pub fun typeMayOwn(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return false
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.isCopy {
+            return false
+        }
+        return true
+    }
+
+    pub fun emitRuntimeDrop(mut self, symbol: Text, place: MirPlace) {
+        let ptrToken = self.emitPlacePointer(place)
+        var line = String.from("  call void @")
+        line.push(symbol)
+        line.push("(ptr ")
+        line.push(ptrToken.view())
+        line.push(")")
+        self.emitLine(line.view())
+    }
+}

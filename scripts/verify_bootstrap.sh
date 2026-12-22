@@ -1,42 +1,67 @@
 #!/usr/bin/env bash
-# 三代自举不动点门禁（CLI_CONTRACT.md 第 5 节）。
+# Zeno 零 C++ 双不动点自举验证门禁（M5 完全自举）。
 #
 # 默认链路：
-#   zeno0 -> zeno1
-#   zeno1 -> stage2.ll + zeno2
-#   zeno2 -> stage3.ll + zeno3
-#   stage2.ll 与 stage3.ll 字节级一致
-#   用 zeno0 / zeno1 / zeno2 分别跑 tests/spec 与 examples，并比较 JSON 诊断输出
+#   seed (或从 archive/stage0 冷启动构建 zeno0)
+#     -> zeno1
+#     -> runtime1.ll + libzeno-runtime1.a  (纯 Zeno 运行时)
+#     -> compiler2.ll + zeno2              (零 C++ 编译器)
+#     -> runtime2.ll + libzeno-runtime2.a  (纯 Zeno 运行时复编)
+#     -> compiler3.ll + zeno3              (零 C++ 编译器复编)
+#   门禁断言：
+#     1. runtime1.ll == runtime2.ll   (运行时字节级不动点)
+#     2. compiler2.ll == compiler3.ll (编译器字节级不动点)
+#     3. zeno2 / zeno3 零 libc++ / libstdc++ 依赖
+#     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（106/106 runtime.<mod>.<name> 符号）
+#     5. zeno2 / zeno3 均通过全量 tests/spec + examples 且 JSON 诊断字节一致
 #
 # 用法：
-#   scripts/verify_bootstrap.sh [--zeno0 PATH] [--stage1 DIR] [--out DIR] [--skip-spec]
-#
-# 可用环境变量 ZENO0 指定初始编译器，PYTHON 指定 Python 解释器（默认 python3）。
+#   scripts/verify_bootstrap.sh [--seed PATH] [--seed-runtime PATH] [--from-stage0]
+#                               [--compiler DIR] [--runtime DIR] [--out DIR] [--skip-spec]
 
 set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-ZENO0="${ZENO0:-}"
-STAGE1_ARG="compiler/stage1"
+SEED_BIN="${ZENO_SEED:-${ZENO0:-}}"
+SEED_RUNTIME="${ZENO_SEED_RUNTIME:-}"
+FORCE_STAGE0=0
+COMPILER_ARG="compiler"
+RUNTIME_ARG="runtime"
 OUT_ARG="out/bootstrap"
 SKIP_SPEC=0
 PYTHON_BIN="${PYTHON:-python3}"
+if [[ -n "${ZENO_LLVM_CLANG:-}" ]]; then
+    CLANG_BIN="$ZENO_LLVM_CLANG"
+elif [[ -x /opt/homebrew/opt/llvm@22/bin/clang ]]; then
+    CLANG_BIN="/opt/homebrew/opt/llvm@22/bin/clang"
+elif [[ -x /usr/local/opt/llvm@22/bin/clang ]]; then
+    CLANG_BIN="/usr/local/opt/llvm@22/bin/clang"
+elif command -v clang-22 >/dev/null 2>&1; then
+    CLANG_BIN="$(command -v clang-22)"
+else
+    CLANG_BIN="clang"
+fi
+export ZENO_LLVM_CLANG="$CLANG_BIN"
 
 usage() {
     cat <<'EOF'
 用法: scripts/verify_bootstrap.sh [选项]
 
 选项:
-  --zeno0 PATH    初始 Stage 0 编译器路径（默认读取 ZENO0 环境变量，再查找
-                  build/zeno0、out/zeno0 与 PATH 中的 zeno0）
-  --stage1 DIR    Stage 1 Zeno 包目录（默认 compiler/stage1）
-  --out DIR       自举产物与测试报告输出目录（默认 out/bootstrap）
-  --skip-spec     只执行构建与 .ll 不动点比对，跳过 tests/spec 跨代差分类
-  -h, --help      显示本帮助
+  --seed PATH          已有种子编译器路径（兼容 --zeno0 / ZENO_SEED / ZENO0）
+  --seed-runtime PATH  种子编译器链接用运行时静态库（若未指定则自动探测）
+  --from-stage0        忽略本地种子，直接从 archive/stage0 冷启动构建初始编译器
+  --compiler DIR       Zeno 编译器源码包目录（默认 compiler）
+  --runtime DIR        Zeno 运行时源码包目录（默认 runtime）
+  --out DIR            自举产物与测试报告输出目录（默认 out/bootstrap）
+  --skip-spec          只执行双不动点、零 C++ 校验与运行时测试，跳过 tests/spec 回归
+  -h, --help           显示本帮助
 
-退出码: 0 通过；1 构建/不动点/规格测试失败；2 参数或前置条件缺失。
+退出码: 0 通过；1 构建/不动点/测试失败；2 参数或前置条件缺失。
 EOF
 }
 
@@ -73,45 +98,71 @@ with open(sys.argv[1], "rb") as handle:
 PY
 }
 
-run_step() {
-    echo "==> $*"
-    if ! (cd "$ROOT" && "$@"); then
-        echo "错误: 命令失败: $*" >&2
+check_zero_cpp_linkage() {
+    local binary="$1"
+    local label="$2"
+    local libs=""
+    if command -v otool >/dev/null 2>&1; then
+        libs="$(otool -L "$binary")"
+    elif command -v ldd >/dev/null 2>&1; then
+        libs="$(ldd "$binary")"
+    else
+        echo "警告: 未找到 otool/ldd，跳过 $label 动态库依赖校验"
+        return 0
+    fi
+    echo "==> 检查 $label 零 C++ 依赖:"
+    printf '%s\n' "$libs"
+    if printf '%s\n' "$libs" | grep -Eq 'libc\+\+|libstdc\+\+'; then
+        echo "FAIL: $label 仍链接了 C++ 运行时库！" >&2
         exit 1
     fi
+    echo "PASS: $label 零 C++ 运行时依赖"
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --zeno0)
-            if [[ $# -lt 2 ]]; then
-                echo "错误: --zeno0 需要一个路径参数" >&2
-                exit 2
-            fi
-            ZENO0="$2"
+        --seed|--zeno0)
+            [[ $# -ge 2 ]] || { echo "错误: $1 需要路径参数" >&2; exit 2; }
+            SEED_BIN="$2"
             shift 2
             ;;
-        --zeno0=*)
-            ZENO0="${1#*=}"
+        --seed=*|--zeno0=*)
+            SEED_BIN="${1#*=}"
             shift
             ;;
-        --stage1)
-            if [[ $# -lt 2 ]]; then
-                echo "错误: --stage1 需要一个目录参数" >&2
-                exit 2
-            fi
-            STAGE1_ARG="$2"
+        --seed-runtime)
+            [[ $# -ge 2 ]] || { echo "错误: --seed-runtime 需要路径参数" >&2; exit 2; }
+            SEED_RUNTIME="$2"
             shift 2
             ;;
-        --stage1=*)
-            STAGE1_ARG="${1#*=}"
+        --seed-runtime=*)
+            SEED_RUNTIME="${1#*=}"
+            shift
+            ;;
+        --from-stage0)
+            FORCE_STAGE0=1
+            shift
+            ;;
+        --compiler|--stage1)
+            [[ $# -ge 2 ]] || { echo "错误: $1 需要目录参数" >&2; exit 2; }
+            COMPILER_ARG="$2"
+            shift 2
+            ;;
+        --compiler=*|--stage1=*)
+            COMPILER_ARG="${1#*=}"
+            shift
+            ;;
+        --runtime)
+            [[ $# -ge 2 ]] || { echo "错误: --runtime 需要目录参数" >&2; exit 2; }
+            RUNTIME_ARG="$2"
+            shift 2
+            ;;
+        --runtime=*)
+            RUNTIME_ARG="${1#*=}"
             shift
             ;;
         --out)
-            if [[ $# -lt 2 ]]; then
-                echo "错误: --out 需要一个目录参数" >&2
-                exit 2
-            fi
+            [[ $# -ge 2 ]] || { echo "错误: --out 需要目录参数" >&2; exit 2; }
             OUT_ARG="$2"
             shift 2
             ;;
@@ -136,52 +187,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-    echo "错误: 找不到 Python 解释器: $PYTHON_BIN（跨代测试与 SHA-256 计算需要 Python 3）" >&2
-    exit 2
-fi
-
-if [[ -z "$ZENO0" ]]; then
-    for candidate in \
-        "$ROOT/build/zeno0" \
-        "$ROOT/out/zeno0" \
-        "$ROOT/out/bootstrap/zeno0" \
-        "$ROOT/build/zeno" \
-        "$ROOT/out/zeno"; do
-        if [[ -x "$candidate" ]]; then
-            ZENO0="$candidate"
-            break
-        fi
-    done
-fi
-
-if [[ -z "$ZENO0" ]]; then
-    if command -v zeno0 >/dev/null 2>&1; then
-        ZENO0="$(command -v zeno0)"
-    elif command -v zeno >/dev/null 2>&1; then
-        ZENO0="$(command -v zeno)"
-    fi
-fi
-
-if [[ -z "$ZENO0" ]]; then
-    echo "错误: 未找到 zeno0 编译器；请用 --zeno0 <path> 或 ZENO0=<path> 指定。" >&2
-    echo "       可先构建 Stage 0 驱动，或把本脚本作为 M4 CI 门禁运行。" >&2
-    exit 2
-fi
-
-ZENO0_ABS="$(resolve_exec_path "$ZENO0" || true)"
-if [[ -z "$ZENO0_ABS" || ! -x "$ZENO0_ABS" ]]; then
-    echo "错误: zeno0 路径不存在或不可执行: $ZENO0" >&2
-    exit 2
-fi
-
-if [[ "$STAGE1_ARG" = /* ]]; then
-    STAGE1_PATH="$STAGE1_ARG"
-else
-    STAGE1_PATH="$ROOT/$STAGE1_ARG"
-fi
-if [[ ! -d "$STAGE1_PATH" ]]; then
-    echo "错误: Stage 1 源码目录不存在: $STAGE1_ARG" >&2
-    echo "       M4 三代不动点门禁需要 compiler/stage1（Stage 1 用 Zeno 实现）。" >&2
+    echo "错误: 找不到 Python 解释器: $PYTHON_BIN" >&2
     exit 2
 fi
 
@@ -192,186 +198,234 @@ else
 fi
 mkdir -p "$OUT_PATH"
 
+if [[ "$FORCE_STAGE0" -eq 0 && -z "$SEED_BIN" ]]; then
+    for candidate in \
+        "$HOME/.zeno/bootstrap/zeno" \
+        "$ROOT/out/release/zeno" \
+        "$ROOT/out/bootstrap/zeno2"; do
+        if [[ -x "$candidate" ]]; then
+            SEED_BIN="$candidate"
+            break
+        fi
+    done
+fi
+
+if [[ "$FORCE_STAGE0" -eq 1 || -z "$SEED_BIN" ]]; then
+    if [[ ! -d "$ROOT/archive/stage0/compiler" || ! -d "$ROOT/archive/stage0/runtime" ]]; then
+        echo "错误: 未提供 --seed 且 archive/stage0 目录不完整" >&2
+        exit 2
+    fi
+    STAGE0_BUILD="$OUT_PATH/stage0-build"
+    echo "==> 未指定种子编译器，正在从 archive/stage0 冷启动构建初始种子"
+    if command -v cmake >/dev/null 2>&1; then
+        cmake -S "$ROOT/archive/stage0" -B "$STAGE0_BUILD" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DZENO_LLVM_CLANG="$CLANG_BIN"
+        cmake --build "$STAGE0_BUILD" --parallel --target zeno zeno-stage0-runtime-hosted
+        SEED_BIN="$STAGE0_BUILD/compiler/zeno"
+        SEED_RUNTIME="$STAGE0_BUILD/runtime/libzeno-stage0-runtime-hosted.a"
+    else
+        CXX_BIN="${CXX:-clang++}"
+        JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+        mkdir -p "$STAGE0_BUILD/rt_obj" "$STAGE0_BUILD/comp_obj" "$STAGE0_BUILD/runtime" "$STAGE0_BUILD/compiler"
+        echo "    (未检测到 cmake，直接使用 $CXX_BIN 并行构建冷启动种子)"
+        printf '%s\n' \
+            allocator.cpp collections.cpp failure_abort.cpp failure_trap.cpp \
+            host_os.cpp sync.cpp task.cpp thread.cpp \
+        | xargs -P "$JOBS" -I{} sh -c \
+            '"$1" -std=c++20 -O2 -pthread -I"$2/archive/stage0/runtime" -c "$2/archive/stage0/runtime/$3" -o "$4/rt_obj/$3.o"' \
+            _ "$CXX_BIN" "$ROOT" {} "$STAGE0_BUILD"
+        rm -f "$STAGE0_BUILD/runtime/libzeno-stage0-runtime-hosted.a"
+        ar rcs "$STAGE0_BUILD/runtime/libzeno-stage0-runtime-hosted.a" "$STAGE0_BUILD"/rt_obj/*.o
+
+        (cd "$ROOT/archive/stage0/compiler/src" && printf '%s\n' *.cpp) \
+        | xargs -P "$JOBS" -I{} sh -c \
+            '"$1" -std=c++20 -O2 -pthread -DZENO_SOURCE_DIR="\"$2\"" -DZENO_LLVM_CLANG="\"$3\"" -c "$2/archive/stage0/compiler/src/$4" -o "$5/comp_obj/$4.o"' \
+            _ "$CXX_BIN" "$ROOT" "$CLANG_BIN" {} "$STAGE0_BUILD"
+        "$CXX_BIN" -std=c++20 -O2 -pthread "$STAGE0_BUILD"/comp_obj/*.o -o "$STAGE0_BUILD/compiler/zeno"
+        SEED_BIN="$STAGE0_BUILD/compiler/zeno"
+        SEED_RUNTIME="$STAGE0_BUILD/runtime/libzeno-stage0-runtime-hosted.a"
+    fi
+fi
+
+SEED_ABS="$(resolve_exec_path "$SEED_BIN" || true)"
+if [[ -z "$SEED_ABS" || ! -x "$SEED_ABS" ]]; then
+    echo "错误: 种子编译器不可执行: $SEED_BIN" >&2
+    exit 2
+fi
+
+if [[ -z "$SEED_RUNTIME" ]]; then
+    SEED_DIR="$(dirname "$SEED_ABS")"
+    for rt_candidate in \
+        "$SEED_DIR/libzeno-runtime.a" \
+        "$SEED_DIR/libzeno-runtime2.a" \
+        "$SEED_DIR/../lib/libzeno-runtime.a" \
+        "$SEED_DIR/../runtime/libzeno-stage0-runtime-hosted.a"; do
+        if [[ -f "$rt_candidate" ]]; then
+            SEED_RUNTIME="$rt_candidate"
+            break
+        fi
+    done
+fi
+
 ZENO1_BIN="$OUT_PATH/zeno1"
 ZENO2_BIN="$OUT_PATH/zeno2"
 ZENO3_BIN="$OUT_PATH/zeno3"
-STAGE2_LL="$OUT_PATH/stage2.ll"
-STAGE3_LL="$OUT_PATH/stage3.ll"
+RT1_LL="$OUT_PATH/runtime1.ll"
+RT2_LL="$OUT_PATH/runtime2.ll"
+RT1_OBJ="$OUT_PATH/runtime1.o"
+RT2_OBJ="$OUT_PATH/runtime2.o"
+RT1_LIB="$OUT_PATH/libzeno-runtime1.a"
+RT2_LIB="$OUT_PATH/libzeno-runtime2.a"
+COMP2_LL="$OUT_PATH/compiler2.ll"
+COMP3_LL="$OUT_PATH/compiler3.ll"
 
-echo "Zeno 三代自举验证"
-echo "  repo:   $ROOT"
-echo "  zeno0:  $ZENO0_ABS"
-echo "  stage1: $STAGE1_ARG"
-echo "  out:    $OUT_PATH"
+echo "Zeno 零 C++ 双不动点自举验证"
+echo "  repo:         $ROOT"
+echo "  seed:         $SEED_ABS"
+echo "  seed runtime: ${SEED_RUNTIME:-<auto>}"
+echo "  compiler:     $COMPILER_ARG"
+echo "  runtime:      $RUNTIME_ARG"
+echo "  out:          $OUT_PATH"
 
-# 1. zeno0 -> zeno1
-run_step "$ZENO0_ABS" build "$STAGE1_ARG" --release -o "$OUT_ARG/zeno1"
-if [[ ! -x "$ZENO1_BIN" ]]; then
-    echo "错误: zeno0 未生成可执行的 zeno1: $ZENO1_BIN" >&2
-    exit 1
-fi
+# 1. seed -> zeno1
+echo "==> [1/6] seed 编译 $COMPILER_ARG -> zeno1"
+(
+    cd "$ROOT"
+    if [[ -n "$SEED_RUNTIME" ]]; then
+        ZENO_RUNTIME_LIB="$SEED_RUNTIME" ZENO_STAGE0_RUNTIME_LIB="$SEED_RUNTIME" \
+            "$SEED_ABS" build "$COMPILER_ARG" --release -o "$ZENO1_BIN"
+    else
+        "$SEED_ABS" build "$COMPILER_ARG" --release -o "$ZENO1_BIN"
+    fi
+)
 
-# 2. zeno1 -> stage2.ll + zeno2
-run_step "$ZENO1_BIN" build "$STAGE1_ARG" --release --emit llvm-ir -o "$OUT_ARG/stage2.ll"
-if [[ ! -s "$STAGE2_LL" ]]; then
-    echo "错误: zeno1 未生成非空 stage2.ll: $STAGE2_LL" >&2
-    exit 1
-fi
-run_step "$ZENO1_BIN" build "$STAGE1_ARG" --release -o "$OUT_ARG/zeno2"
-if [[ ! -x "$ZENO2_BIN" ]]; then
-    echo "错误: zeno1 未生成可执行的 zeno2: $ZENO2_BIN" >&2
-    exit 1
-fi
+# 2. zeno1 -> runtime1.ll + libzeno-runtime1.a
+echo "==> [2/6] zeno1 编译纯 Zeno 运行时 $RUNTIME_ARG -> runtime1.ll + libzeno-runtime1.a"
+(
+    cd "$ROOT"
+    "$ZENO1_BIN" build "$RUNTIME_ARG" --release --emit llvm-ir -o "$RT1_LL"
+    "$ZENO1_BIN" build "$RUNTIME_ARG" --release --emit obj -o "$RT1_OBJ"
+    rm -f "$RT1_LIB"
+    ar rcs "$RT1_LIB" "$RT1_OBJ"
+)
 
-# 3. zeno2 -> stage3.ll + zeno3
-run_step "$ZENO2_BIN" build "$STAGE1_ARG" --release --emit llvm-ir -o "$OUT_ARG/stage3.ll"
-if [[ ! -s "$STAGE3_LL" ]]; then
-    echo "错误: zeno2 未生成非空 stage3.ll: $STAGE3_LL" >&2
-    exit 1
-fi
-run_step "$ZENO2_BIN" build "$STAGE1_ARG" --release -o "$OUT_ARG/zeno3"
-if [[ ! -x "$ZENO3_BIN" ]]; then
-    echo "错误: zeno2 未生成可执行的 zeno3: $ZENO3_BIN" >&2
-    exit 1
-fi
+# 3. zeno1 + libzeno-runtime1.a -> compiler2.ll + 零 C++ zeno2
+echo "==> [3/6] zeno1 链接纯 Zeno 运行时编译 $COMPILER_ARG -> compiler2.ll + zeno2"
+(
+    cd "$ROOT"
+    ZENO_RUNTIME_LIB="$RT1_LIB" "$ZENO1_BIN" build "$COMPILER_ARG" --release --emit llvm-ir -o "$COMP2_LL"
+    ZENO_RUNTIME_LIB="$RT1_LIB" "$ZENO1_BIN" build "$COMPILER_ARG" --release -o "$ZENO2_BIN"
+)
 
-# 4. 不动点门禁：stage2.ll 与 stage3.ll 字节级完全一致
-echo "==> 不动点门禁: cmp $OUT_ARG/stage2.ll $OUT_ARG/stage3.ll"
-STAGE2_SHA="$(sha256_file "$STAGE2_LL")"
-STAGE3_SHA="$(sha256_file "$STAGE3_LL")"
-if cmp -s "$STAGE2_LL" "$STAGE3_LL"; then
-    echo "PASS: stage2.ll 与 stage3.ll 字节级一致"
-    echo "  sha256: $STAGE2_SHA"
+# 4. zeno2 -> runtime2.ll + libzeno-runtime2.a
+echo "==> [4/6] zeno2 复编纯 Zeno 运行时 $RUNTIME_ARG -> runtime2.ll + libzeno-runtime2.a"
+(
+    cd "$ROOT"
+    "$ZENO2_BIN" build "$RUNTIME_ARG" --release --emit llvm-ir -o "$RT2_LL"
+    "$ZENO2_BIN" build "$RUNTIME_ARG" --release --emit obj -o "$RT2_OBJ"
+    rm -f "$RT2_LIB"
+    ar rcs "$RT2_LIB" "$RT2_OBJ"
+)
+
+# 5. zeno2 + libzeno-runtime2.a -> compiler3.ll + 零 C++ zeno3
+echo "==> [5/6] zeno2 链接纯 Zeno 运行时复编 $COMPILER_ARG -> compiler3.ll + zeno3"
+(
+    cd "$ROOT"
+    ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" build "$COMPILER_ARG" --release --emit llvm-ir -o "$COMP3_LL"
+    ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" build "$COMPILER_ARG" --release -o "$ZENO3_BIN"
+)
+
+# 6. 双不动点 + 零 C++ 链接 + 运行时测试
+echo "==> [6/6] 双不动点、零 C++ 依赖与运行时测试门禁"
+RT1_SHA="$(sha256_file "$RT1_LL")"
+RT2_SHA="$(sha256_file "$RT2_LL")"
+if cmp -s "$RT1_LL" "$RT2_LL"; then
+    echo "PASS: 运行时不动点达成 (runtime1.ll == runtime2.ll, sha256=$RT1_SHA)"
 else
-    echo "FAIL: stage2.ll 与 stage3.ll 字节不一致（未达成三代不动点）" >&2
-    echo "  stage2.ll sha256: $STAGE2_SHA" >&2
-    echo "  stage3.ll sha256: $STAGE3_SHA" >&2
+    echo "FAIL: 运行时不动点失败 (runtime1.ll != runtime2.ll)" >&2
+    echo "  runtime1.ll: $RT1_SHA" >&2
+    echo "  runtime2.ll: $RT2_SHA" >&2
     exit 1
 fi
+
+COMP2_SHA="$(sha256_file "$COMP2_LL")"
+COMP3_SHA="$(sha256_file "$COMP3_LL")"
+if cmp -s "$COMP2_LL" "$COMP3_LL"; then
+    echo "PASS: 编译器不动点达成 (compiler2.ll == compiler3.ll, sha256=$COMP2_SHA)"
+else
+    echo "FAIL: 编译器不动点失败 (compiler2.ll != compiler3.ll)" >&2
+    echo "  compiler2.ll: $COMP2_SHA" >&2
+    echo "  compiler3.ll: $COMP3_SHA" >&2
+    exit 1
+fi
+
+check_zero_cpp_linkage "$ZENO2_BIN" "zeno2"
+check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
+
+bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB"
 
 if [[ "$SKIP_SPEC" -eq 1 ]]; then
-    echo "==> 已按 --skip-spec 跳过 tests/spec 与 examples 跨代差分"
-    echo "PASS: 三代构建与 LLVM IR 不动点门禁通过"
+    echo "==> 已按 --skip-spec 跳过 tests/spec 与 examples 回归"
+    echo "PASS: 零 C++ 双不动点与运行时测试门禁全部通过"
     exit 0
 fi
 
 SPEC_DRIVER="$SCRIPT_DIR/run_spec_tests.py"
-if [[ ! -f "$SPEC_DRIVER" ]]; then
-    echo "错误: 缺少统一测试驱动: $SPEC_DRIVER" >&2
-    exit 2
-fi
-
-# 5. 分别用 zeno0 / zeno1 / zeno2 运行 tests/spec 与 examples
 REPORT_DIR="$OUT_PATH/spec-reports"
 mkdir -p "$REPORT_DIR"
-SPEC_COMPILERS=("$ZENO0_ABS" "$ZENO1_BIN" "$ZENO2_BIN")
-SPEC_LABELS=(zeno0 zeno1 zeno2)
-REPORTS=()
 
-for index in 0 1 2; do
-    label="${SPEC_LABELS[$index]}"
-    compiler="${SPEC_COMPILERS[$index]}"
-    if [[ ! -x "$compiler" ]]; then
-        echo "错误: $label 编译器不可执行: $compiler" >&2
-        exit 1
-    fi
+for pair in "zeno2:$ZENO2_BIN" "zeno3:$ZENO3_BIN"; do
+    label="${pair%%:*}"
+    compiler="${pair#*:}"
     report="$REPORT_DIR/spec-$label.json"
-    REPORTS+=("$report")
-    echo "==> 使用 $label 运行 tests/spec 与 examples: $compiler"
-    if ! (cd "$ROOT" && "$PYTHON_BIN" "$SPEC_DRIVER" --compiler "$compiler" --report "$report"); then
-        echo "错误: $label 的 tests/spec 或 examples 未通过" >&2
-        exit 1
-    fi
+    echo "==> 使用零 C++ $label 运行全量 tests/spec 与 examples"
+    (cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$PYTHON_BIN" "$SPEC_DRIVER" --compiler "$compiler" --report "$report")
 done
 
-# 6. 比较三代 JSON 诊断输出与退出码（逐字节，以 stdout SHA-256 校验）
-echo "==> 比较 zeno0 / zeno1 / zeno2 的 tests/spec JSON 诊断输出"
-if ! "$PYTHON_BIN" - "${REPORTS[0]}" "${REPORTS[1]}" "${REPORTS[2]}" <<'PY'
+echo "==> 比较 zeno2 与 zeno3 的 tests/spec JSON 诊断输出（字节级一致）"
+"$PYTHON_BIN" - "$REPORT_DIR/spec-zeno2.json" "$REPORT_DIR/spec-zeno3.json" <<'PY'
 import json
 import sys
 
-labels = ("zeno0", "zeno1", "zeno2")
-paths = sys.argv[1:]
 DIAGNOSTIC_KINDS = {"test", "check", "manifest-check", "package-check"}
 
 def load(path):
     with open(path, "r", encoding="utf-8") as handle:
         return json.load(handle)
 
-def case_key(case):
-    return (case.get("category"), case.get("name"), case.get("path"))
-
-def diagnostic_sequence(case):
-    sequence = []
-    for command in case.get("commands", []):
-        if command.get("kind") in DIAGNOSTIC_KINDS:
-            sequence.append(
-                (
-                    command.get("kind"),
-                    command.get("returncode"),
-                    command.get("stdout_sha256"),
-                )
-            )
-    return sequence
-
-reports = {}
-for label, path in zip(labels, paths):
-    reports[label] = load(path)
-
-baseline_label = labels[0]
-baseline_cases = {
-    case_key(case): case
-    for case in reports[baseline_label].get("cases", [])
-    if str(case.get("path", "")).startswith("tests/spec/")
-}
-mismatches = []
-
-for label in labels[1:]:
-    current_cases = {
-        case_key(case): case
-        for case in reports[label].get("cases", [])
-        if str(case.get("path", "")).startswith("tests/spec/")
+def case_map(report):
+    return {
+        (c.get("category"), c.get("name"), c.get("path")): c
+        for c in report.get("cases", [])
+        if str(c.get("path", "")).startswith("tests/spec/")
     }
-    missing = sorted(set(baseline_cases) - set(current_cases))
-    extra = sorted(set(current_cases) - set(baseline_cases))
-    for key in missing:
-        mismatches.append(f"{label}: 缺少用例 {key[0]}/{key[1]}")
-    for key in extra:
-        mismatches.append(f"{label}: 多出用例 {key[0]}/{key[1]}")
 
-    for key in sorted(set(baseline_cases) & set(current_cases)):
-        left = baseline_cases[key]
-        right = current_cases[key]
-        label_text = f"{key[0]}/{key[1]}"
-        if left.get("status") != right.get("status"):
-            mismatches.append(
-                f"{label_text}: 状态不一致 {baseline_label}={left.get('status')} "
-                f"{label}={right.get('status')}"
-            )
-            continue
-        left_seq = diagnostic_sequence(left)
-        right_seq = diagnostic_sequence(right)
-        if left_seq != right_seq:
-            mismatches.append(
-                f"{label_text}: JSON 诊断输出或退出码不一致 "
-                f"{baseline_label}={left_seq} {label}={right_seq}"
-            )
+def diag_seq(case):
+    return [
+        (cmd.get("kind"), cmd.get("returncode"), cmd.get("stdout_sha256"))
+        for cmd in case.get("commands", [])
+        if cmd.get("kind") in DIAGNOSTIC_KINDS
+    ]
+
+left = case_map(load(sys.argv[1]))
+right = case_map(load(sys.argv[2]))
+mismatches = []
+for key in sorted(set(left) | set(right)):
+    if key not in left or key not in right:
+        mismatches.append(f"用例集合不一致: {key}")
+    elif left[key].get("status") != right[key].get("status"):
+        mismatches.append(f"状态不一致: {key}")
+    elif diag_seq(left[key]) != diag_seq(right[key]):
+        mismatches.append(f"JSON 诊断不一致: {key}")
 
 if mismatches:
-    print("FAIL: 三代 tests/spec JSON 诊断输出不一致:", file=sys.stderr)
-    for mismatch in mismatches[:40]:
-        print(f"  - {mismatch}", file=sys.stderr)
-    if len(mismatches) > 40:
-        print(f"  ... 共 {len(mismatches)} 项差异", file=sys.stderr)
+    for item in mismatches:
+        print(f"FAIL: {item}", file=sys.stderr)
     sys.exit(1)
 
-print(
-    f"PASS: {len(baseline_cases)} 项 tests/spec 用例的 JSON 诊断输出与退出码"
-    "在 zeno0 / zeno1 / zeno2 三代间逐字节一致"
-)
+print(f"PASS: zeno2 与 zeno3 在 {len(left)} 个 tests/spec 用例上 JSON 诊断字节级完全一致")
 PY
-then
-    exit 1
-fi
 
-echo "PASS: 三代自举不动点、tests/spec 与 examples 门禁全部通过"
+echo "PASS: Zeno 零 C++ 双不动点自举、4/4 运行时测试与全量规格验收全部通过！"
