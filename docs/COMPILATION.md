@@ -73,3 +73,9 @@
 - `--timings` 把各阶段纳秒数写到 stderr。`--explain-rebuild` 报告命中或重建原因。二者不改变诊断 JSON。重复构建默认启用校验，`--changed` 与此行为兼容。
 - 公开函数摘要记录参数访问、返回来源、泛型、ABI 和已推导的效果，MIR 与摘要读取同一个函数效果字段。已有项目需审阅 `zeno api --update` 产生的摘要差异。
 - 运行 `python3 scripts/test_build_pipeline.py --compiler out/dev/zeno` 检查真实 CLI 的失效与产物校验。文档上文中的函数级复用、配额和缓存管理命令属于设计目标，不能仅凭 TOML 模型用例推断已支持。
+
+### Dev 后端和验证
+
+`build` 与 `test` 共用 `cli/backend.zn`。测试入口仍用 Hosted、Abort 和原有过滤条件。所有函数均通过语义检查和 MIR 降级，再检查基本块后继、直接调用目标，标记 Interior 和 Atomic 操作。发射从程序或测试入口、导出、析构和虚表沿 MIR 函数操作数遍历，包含聚合中的闭包和函数指针。没有入口的库保留全部定义，仍按原顺序输出。
+
+Dev 可执行文件的 IR 达到 2 MiB 时，宿主驱动自动使用同目录的 `llvm-split`，按 LLVM 符号名分组，默认并发数为 CPU 数和 8 的较小值。`--jobs 1` 关闭分组，`--jobs 2..32` 强制指定组数。链接按组号排序。工具不支持分组或分组构建失败时，回退至原始 clang 命令。拆分会改变内部符号的可见性，因此分组对象仅用于本次可执行文件链接。Release、`--emit obj` 和 `--emit llvm-ir` 保持单模块。`--timings` 输出拆分、编译和链接耗时，`--explain-rebuild` 输出实际对象数与链接次数。

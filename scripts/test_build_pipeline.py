@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -81,6 +82,31 @@ def builds(zeno, root):
     assert len(log.read_text().splitlines()) == 5
 
 
+def backend_cases(zeno, root):
+    src = root / "reach.zn"
+    src.write_text('use std.io\nfun deadHelper() { io.println("dead") }\n'
+                   'fun liveHelper() { io.println("live") }\nfun main() { liveHelper() }\n')
+    ir = root / "reach.ll"
+    run([zeno, "build", src, "--emit", "llvm-ir", "-o", ir])
+    text = ir.read_text()
+    assert "deadHelper" not in text and "liveHelper" in text
+    for invalid in ("0", "33", "12345678901234567890", "x"):
+        run([zeno, "build", src, "--jobs", invalid], 2)
+    dest = root / "dev"
+    args = [zeno, "build", src, "--explain-rebuild", "--cache-dir", root / "parallel", "-o", dest]
+    serial = run([*args, "--jobs=1"])
+    assert "objects=1 links=1" in serial.stderr
+    assert run([dest]).stdout == "live\n"
+    parallel = run([*args, "--jobs", "2"])
+    clang = shutil.which(os.environ.get("ZENO_LLVM_CLANG", "clang"))
+    if clang and Path(clang).with_name("llvm-split").is_file():
+        assert "objects=2 links=1" in parallel.stderr, parallel
+    assert run([dest]).stdout == "live\n"
+    # Removing a definition must never suppress diagnostics from its body.
+    src.write_text(src.read_text().replace('io.println("dead")', 'unknownName()'))
+    assert run(args, 1).stderr
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, required=True)
@@ -90,6 +116,7 @@ def main():
         root = Path(temp)
         api_cases(zeno, root)
         builds(zeno, root)
+        backend_cases(zeno, root)
     print("PASS: public API, cache invalidation, output integrity and diagnostics")
 
 

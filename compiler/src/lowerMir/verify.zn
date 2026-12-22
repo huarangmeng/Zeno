@@ -1,0 +1,156 @@
+// Validate the complete CFG before pruning. Reachability is indexed by HIR
+// identity, while the work queue contains MIR ids (including the test harness).
+use zeno.diag.Span
+use zeno.hir.{HirFnId, HirFunction, noHirFn}
+use zeno.lowerMir.context.MirLowerContext
+use zeno.mir.{
+    MirBuiltin, MirFnId, MirOperand, MirOperandKind, MirTerminator, MirTerminatorKind,
+    noMirBlock, noMirFn,
+}
+
+fun builtinFor(func: HirFunction, arity: USize) -> MirBuiltin {
+    let name = func.qualifiedName.view()
+    var base = name
+    match name.find("$") {
+        Some(i) => { base = name.slice(0, i) }
+        None => {}
+    }
+    if base == "core.mem.Interior.asPointer" && arity == 1 {
+        return .InteriorPointer
+    }
+    if base == "std.sync.Atomic.load" && arity == 1 {
+        return .AtomicLoad
+    }
+    if base == "std.sync.Atomic.store" && arity == 2 {
+        return .AtomicStore
+    }
+    if base == "std.sync.Atomic.fetchAdd" && arity == 2 {
+        return .AtomicFetchAdd
+    }
+    return .None
+}
+
+fun validEdges(term: MirTerminator, count: USize) -> Bool {
+    if term.hasCleanup && term.cleanup.target >= count {
+        return false
+    }
+    if term.kind == MirTerminatorKind.SwitchInt {
+        if term.otherwise.target >= count {
+            return false
+        }
+        for i in 0..term.targets.len() {
+            if term.targets.at(i).target.target >= count {
+                return false
+            }
+        }
+    }
+    if term.kind == MirTerminatorKind.Goto || term.kind == MirTerminatorKind.Call ||
+        term.kind == MirTerminatorKind.DynamicCall || term.kind == MirTerminatorKind.IndirectCall {
+        return term.next.target < count
+    }
+    return term.next.target == noMirBlock || term.next.target < count
+}
+
+fun enqueue(
+    id: HirFnId, map: Vec<MirFnId>, mut live: Vec<Bool>, mut queue: Vec<MirFnId>,
+) {
+    if id < map.len() && map.at(id) != noMirFn && !live.at(id) {
+        live.replaceAt(id, true)
+        queue.push(map.at(id))
+    }
+}
+
+fun visit(
+    value: MirOperand, map: Vec<MirFnId>, mut live: Vec<Bool>, mut queue: Vec<MirFnId>,
+) {
+    if value.kind == MirOperandKind.Function {
+        enqueue(value.fnId, map, mut live, mut queue)
+    }
+}
+
+impl MirLowerContext {
+    pub fun verifyCalls(mut self) {
+        for i in 0..self.module.functions.len() {
+            let func = self.module.functions.at(i)
+            let count = func.blocks.len()
+            if !func.isExtern && func.entryBlock >= count {
+                self.pushError(.CodegenVerificationFailed, "invalid MIR entry block", "mir", func.span)
+                continue
+            }
+            for b in 0..count {
+                let term = func.blocks.at(b).terminator
+                if !validEdges(term, count) {
+                    self.pushError(.CodegenVerificationFailed, "invalid MIR successor", "mir", term.span)
+                }
+                if term.kind == MirTerminatorKind.Call {
+                    let id = term.callee.fnId
+                    if term.callee.kind != MirOperandKind.Function || id >= self.hirToMirFn.len() ||
+                        self.hirToMirFn.at(id) >= self.module.functions.len() {
+                        self.pushError(.CodegenVerificationFailed, "unresolved MIR call", "mir", term.span)
+                        continue
+                    }
+                    let builtin = builtinFor(self.hir.function(id), term.args.len())
+                    if builtin != MirBuiltin.None {
+                        self.module.functions.atMut(i).blocks.atMut(b).terminator.builtin = builtin
+                    }
+                }
+            }
+        }
+    }
+
+    pub fun markReachable(mut self) {
+        let map = self.hirToMirFn
+        var live = Vec::<Bool>.withCapacity(map.len())
+        var queue = Vec::<MirFnId>.withCapacity(map.len())
+        for i in 0..map.len() {
+            live.push(false)
+            let f = self.hir.function(i)
+            // Libraries without an entry retain their full definition set.
+            if !self.module.hasEntryFn || f.hasExportedSymbol || f.isDestroy {
+                enqueue(i, map, mut live, mut queue)
+            }
+        }
+        if self.module.hasEntryFn {
+            let entry = self.module.entryFn
+            let id = self.module.functions.at(entry).hirFn
+            if id == noHirFn {
+                queue.push(entry)
+            } else {
+                enqueue(id, map, mut live, mut queue)
+            }
+        }
+        // All emitted vtables are roots, including dynamic dispatch targets.
+        for i in 0..self.hir.impls.len() {
+            let record = self.hir.impls.at(i)
+            if record.hasInterface {
+                for m in 0..record.methods.len() {
+                    enqueue(record.methods.at(m), map, mut live, mut queue)
+                }
+            }
+        }
+        var cursor: USize = 0
+        while cursor < queue.len() {
+            let id = queue.at(cursor)
+            cursor += 1
+            let fn = self.module.functions.at(id)
+            for b in 0..fn.blocks.len() {
+                let block = fn.blocks.at(b)
+                let term = block.terminator
+                visit(term.callee, map, mut live, mut queue)
+                visit(term.discriminant, map, mut live, mut queue)
+                for a in 0..term.args.len() {
+                    visit(term.args.at(a), map, mut live, mut queue)
+                }
+                for j in 0..block.statements.len() {
+                    let value = block.statements.at(j).rvalue
+                    visit(value.operand, map, mut live, mut queue)
+                    visit(value.rhsOperand, map, mut live, mut queue)
+                    for f in 0..value.fields.len() {
+                        visit(value.fields.at(f), map, mut live, mut queue)
+                    }
+                }
+            }
+        }
+        self.module.reachable = move live
+    }
+}

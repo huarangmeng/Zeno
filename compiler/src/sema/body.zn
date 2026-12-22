@@ -20,6 +20,7 @@ use zeno.hir.{
     noHirPattern, noHirType, noModule, noSymbol,
 }
 use zeno.manifest.TargetProfile
+use zeno.sema.call.{checkCallArgument, checkCallGenerics, contributesToReturn}
 use zeno.sema.context.{
     activeViewConflict, ctxAddDirectEffect, ctxAddHasSlotFact, ctxAddLocalBinding,
     ctxAllocateLocal, ctxClearMovedById, ctxFindLocal, ctxFindLocalById, ctxGetLocal,
@@ -29,7 +30,7 @@ use zeno.sema.context.{
     makeBodyContext, parseSlotFactReceiver,
 }
 use zeno.sema.lookup.{
-    checkGenericBoundRequirements, checkSlotPrecondition,
+    checkSlotPrecondition,
     exprResultFromType, findErrorFromFnId, findMethodInGenericBounds, findMethodIndexByOwner,
     hasErrorFromImpl,
     isExplicitMoveArg, isLocalNameArg, isUntypedIntLiteralNode, iteratorElementType,
@@ -50,7 +51,7 @@ use zeno.sema.symbols.{
 }
 use zeno.sema.types.{
     arrayHirTypeId, boolHirTypeId, declOfNamedType, declRoleOf, declViewKindOf, errorHirTypeId,
-    freshInferredType, functionHirTypeId, lookupInferBinding, makeNamedType, pointerHirTypeId,
+    freshInferredType, functionHirTypeId, makeNamedType, pointerHirTypeId,
     primitiveHirTypeId, primitiveOfType, projectedInnerType, setInferBinding, substituteType,
     tupleHirTypeId, typeContainsView, typeGenericTypeArgs, typeIsCopy, typeIsInferred, typeKindOf,
     typeRecordName, typeViewKind, typesCompatible, unifyHirTypes, unitHirTypeId, usizeHirTypeId,
@@ -2290,79 +2291,11 @@ fun lowerDirectFunctionCall(
             expectedArg = expectedFnArgType(mut state, meta, rawParamType, bindings)
         }
         let argResult = lowerExpr(mut state, package, arena, mut ctx, argNode, expectedArg)
-        if rawParamType != noHirType {
-            var unifyBindings = cloneInferBindings(bindings)
-            if !unifyHirTypes(mut state, rawParamType, argResult.typeId, mut unifyBindings) {
-                semaError(
-                    mut state,
-                    .TypeMismatch,
-                    "call argument type does not match parameter",
-                    "type",
-                    argResult.span,
-                )
-            } else {
-                bindings = move unifyBindings
-            }
-        }
-        if paramAccess == HirAccessMode.Move && !typeIsCopy(state, argResult.typeId) {
-            if isLocalNameArg(arena, ctx, argNode) && !isExplicitMoveArg(arena, argNode) {
-                semaError(
-                    mut state,
-                    .MissingMove,
-                    "non-copy argument must be moved explicitly with 'move'",
-                    "ownership",
-                    argResult.span,
-                )
-            }
-        }
-        if paramAccess == HirAccessMode.ReadWrite {
-            if argResult.placeLocal != noHirLocal {
-                match ctxFindLocalById(ctx, argResult.placeLocal) {
-                    Some(ref) => {
-                        let binding = ctxGetLocal(ctx, ref)
-                        if !binding.isMutable {
-                            var message = String.from("mutable parameter requires a mutable binding '")
-                            message.push(binding.name.view())
-                            message.push("'")
-                            semaError(
-                                mut state,
-                                .MissingMutableAccess,
-                                message.view(),
-                                "view",
-                                argResult.span,
-                            )
-                        }
-                        if activeViewConflict(
-                            arena,
-                            ctx,
-                            binding.localId,
-                            argResult.borrowFieldPath,
-                            argResult.span,
-                        ) {
-                            semaError(
-                                mut state,
-                                .AccessConflict,
-                                "mutable borrow conflicts with an active view",
-                                "view",
-                                argResult.span,
-                            )
-                        }
-                    }
-                    None => {}
-                }
-            }
-        }
-        var argContributesToReturn = !meta.hasExplicitFrom
-        if meta.hasExplicitFrom {
-            for s in 0..meta.returnSources.len() {
-                let srcPath = meta.returnSources.at(s)
-                if srcPath.hasParameter && srcPath.parameterIndex == i {
-                    argContributesToReturn = true
-                    break
-                }
-            }
-        }
-        if argContributesToReturn {
+        checkCallArgument(
+            mut state, arena, ctx, argNode, argResult, rawParamType, paramAccess, mut bindings,
+            "call argument type does not match parameter",
+        )
+        if contributesToReturn(meta, i) {
             if argResult.hasBorrowSource && !hasBorrowSource {
                 borrowLocal = argResult.borrowLocal
                 borrowParamIndex = argResult.borrowParamIndex
@@ -2379,39 +2312,9 @@ fun lowerDirectFunctionCall(
         argIds.push(argResult.exprId)
     }
     let returnType = substituteType(mut state, meta.returnType, bindings)
-    var genericArgs = Vec::<HirGenericArg>.withCapacity(meta.genericParams.len())
-    var genericArgTypes = Vec::<HirTypeId>.withCapacity(meta.genericParams.len())
-    for i in 0..meta.genericParams.len() {
-        var concreteType = errorHirTypeId(mut state, span)
-        let placeholderType = meta.genericParams.at(i).typeId
-        if typeIsInferred(state, placeholderType) {
-            let placeholder = state.hir.types.at(placeholderType)
-            match lookupInferBinding(bindings, placeholder.inferVar) {
-                Some(bound) => {
-                    concreteType = bound
-                }
-                None => {}
-            }
-        }
-        if i < explicitTypes.len() {
-            concreteType = explicitTypes.at(i)
-        }
-        genericArgTypes.push(concreteType)
-        genericArgs.push(HirGenericArg {
-            kind: .Type,
-            typeId: concreteType,
-            intValue: 0,
-            boolValue: false,
-            stringValue: String.empty(),
-        })
-    }
-    checkGenericBoundRequirements(
-        mut state,
-        package,
-        meta.genericParams,
-        genericArgTypes,
-        span,
-    )
+    let inferred = checkCallGenerics(mut state, package, meta, bindings, explicitTypes, span)
+    let genericArgs = move inferred.args
+    let genericArgTypes = move inferred.types
     var monoIdx = noModule
     if meta.genericParams.len() > 0 {
         monoIdx = enqueueMonoRequest(
@@ -2662,96 +2565,30 @@ fun lowerMethodCallWithInfo(
             expectedArg = expectedFnArgType(mut state, meta, rawParamType, bindings)
         }
         let argResult = lowerExpr(mut state, package, arena, mut ctx, argNode, expectedArg)
-        if rawParamType != noHirType {
-            var unifyBindings = cloneInferBindings(bindings)
-            if !unifyHirTypes(mut state, rawParamType, argResult.typeId, mut unifyBindings) {
-                semaError(
-                    mut state,
-                    .TypeMismatch,
-                    "method argument type does not match parameter",
-                    "type",
-                    argResult.span,
-                )
-            } else {
-                bindings = move unifyBindings
+        checkCallArgument(
+            mut state, arena, ctx, argNode, argResult, rawParamType, paramAccess, mut bindings,
+            "method argument type does not match parameter",
+        )
+        if contributesToReturn(meta, paramIndex) {
+            if argResult.hasBorrowSource && !argHasBorrowSource {
+                argBorrowLocal = argResult.borrowLocal
+                argBorrowParamIndex = argResult.borrowParamIndex
+                argBorrowFieldPath = cloneStringArray(argResult.borrowFieldPath)
+                argHasBorrowSource = true
             }
-        }
-        if paramAccess == HirAccessMode.Move && !typeIsCopy(state, argResult.typeId) {
-            if isLocalNameArg(arena, ctx, argNode) && !isExplicitMoveArg(arena, argNode) {
-                semaError(
-                    mut state,
-                    .MissingMove,
-                    "non-copy argument must be moved explicitly with 'move'",
-                    "ownership",
-                    argResult.span,
-                )
+            if argResult.localOwnedSource {
+                argLocalOwnedSource = true
             }
-        }
-        if paramAccess == HirAccessMode.ReadWrite && argResult.placeLocal != noHirLocal {
-            match ctxFindLocalById(ctx, argResult.placeLocal) {
-                Some(ref) => {
-                    let binding = ctxGetLocal(ctx, ref)
-                    if !binding.isMutable {
-                        semaError(
-                            mut state,
-                            .MissingMutableAccess,
-                            "mutable parameter requires a mutable binding",
-                            "view",
-                            argResult.span,
-                        )
-                    }
-                }
-                None => {}
+            if argResult.guardSourced {
+                argGuardSourced = true
             }
-        }
-        if argResult.hasBorrowSource && !argHasBorrowSource {
-            argBorrowLocal = argResult.borrowLocal
-            argBorrowParamIndex = argResult.borrowParamIndex
-            argBorrowFieldPath = cloneStringArray(argResult.borrowFieldPath)
-            argHasBorrowSource = true
-        }
-        if argResult.localOwnedSource {
-            argLocalOwnedSource = true
-        }
-        if argResult.guardSourced {
-            argGuardSourced = true
         }
         argIds.push(argResult.exprId)
     }
     let returnType = substituteType(mut state, meta.returnType, bindings)
-    var genericArgs = Vec::<HirGenericArg>.withCapacity(meta.genericParams.len())
-    var genericArgTypes = Vec::<HirTypeId>.withCapacity(meta.genericParams.len())
-    for i in 0..meta.genericParams.len() {
-        var concreteType = errorHirTypeId(mut state, span)
-        let placeholderType = meta.genericParams.at(i).typeId
-        if typeIsInferred(state, placeholderType) {
-            let placeholder = state.hir.types.at(placeholderType)
-            match lookupInferBinding(bindings, placeholder.inferVar) {
-                Some(bound) => {
-                    concreteType = bound
-                }
-                None => {}
-            }
-        }
-        if i < explicitTypes.len() {
-            concreteType = explicitTypes.at(i)
-        }
-        genericArgTypes.push(concreteType)
-        genericArgs.push(HirGenericArg {
-            kind: .Type,
-            typeId: concreteType,
-            intValue: 0,
-            boolValue: false,
-            stringValue: String.empty(),
-        })
-    }
-    checkGenericBoundRequirements(
-        mut state,
-        package,
-        meta.genericParams,
-        genericArgTypes,
-        span,
-    )
+    let inferred = checkCallGenerics(mut state, package, meta, bindings, explicitTypes, span)
+    let genericArgs = move inferred.args
+    let genericArgTypes = move inferred.types
     var ownerHasGenerics = false
     if mi.ownerDecl != noHirDecl && mi.ownerDecl < state.hir.decls.len() {
         ownerHasGenerics = state.hir.decls.at(mi.ownerDecl).genericParams.len() > 0
@@ -2805,7 +2642,7 @@ fun lowerMethodCallWithInfo(
             result.placeLocal = receiverResult.placeLocal
         }
     }
-    if hasReceiver && !receiverBorrowConflicted &&
+    if hasReceiver && contributesToReturn(meta, 0) && !receiverBorrowConflicted &&
         (typeContainsView(state, returnType) || meta.returnMode != HirReturnMode.Owned) {
         if typeKindOf(state, receiverResult.typeId) == HirTypeKind.DynInterface {
             // Dynamic dispatch returns an owned temporary unless the method returns a borrow with 'from self'.
@@ -2839,9 +2676,9 @@ fun lowerMethodCallWithInfo(
             result.guardSourced = true
         }
     }
-    if !hasReceiver && (typeContainsView(state, returnType) || meta.returnMode != HirReturnMode.Owned) {
+    if (!hasReceiver || meta.hasExplicitFrom) && (typeContainsView(state, returnType) || meta.returnMode != HirReturnMode.Owned) {
         result.returnMode = meta.returnMode
-        if argHasBorrowSource {
+        if argHasBorrowSource && !result.hasBorrowSource {
             result.borrowLocal = argBorrowLocal
             result.borrowParamIndex = argBorrowParamIndex
             result.borrowFieldPath = move argBorrowFieldPath

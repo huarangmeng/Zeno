@@ -10,7 +10,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import time
 import tempfile
 
 
@@ -88,9 +90,60 @@ def receipt(action, cache, compiler, clang, runtime, target, mode, output, *sour
     return ""
 
 
+def codegen(jobs, clang, *args):
+    """Partition only final Dev executables. Never export split objects as a library."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    count = int(jobs) or min(8, os.cpu_count() or 1)
+    split = Path(shutil.which(clang) or clang).absolute().with_name("llvm-split")
+
+    def single():
+        subprocess.run([clang, *args], check=True)
+        return "zeno toolchain objects=1 links=1"
+
+    if (count == 1 or not split.is_file() or args[:2] != ("-x", "ir")
+            or args[3:5] != ("-x", "none") or "-c" in args or "-O0" not in args):
+        return single()
+    # The CLI supplies exactly one IR input followed by target options, -o and libraries.
+    output = args.index("-o", 5)
+    flags = args[5:output]
+    try:
+        with tempfile.TemporaryDirectory(dir=Path(args[output + 1]).parent) as tmp:
+            prefix = str(Path(tmp) / "part")
+            begin = time.monotonic_ns()
+            subprocess.run([split, "-j", str(count), args[2], "-o", prefix],
+                           check=True, stderr=subprocess.PIPE)
+            divided = time.monotonic_ns()
+
+            def compile_group(index):
+                source = prefix + str(index)
+                obj = source + ".o"
+                subprocess.run([clang, "-x", "ir", source, *flags, "-c", "-o", obj],
+                               check=True, stderr=subprocess.PIPE)
+                return obj
+
+            with ThreadPoolExecutor(count) as pool:
+                # map preserves partition order even if jobs finish out of order.
+                objects = list(pool.map(compile_group, range(count)))
+            compiled = time.monotonic_ns()
+            subprocess.run([clang, *objects, *args[5:]], check=True, stderr=subprocess.PIPE)
+            linked = time.monotonic_ns()
+            return (f"zeno toolchain objects={count} links=1 split_ns={divided - begin} "
+                    f"compile_ns={compiled - divided} link_ns={linked - compiled}")
+    except (OSError, subprocess.CalledProcessError):
+        # Unsupported split tool, target, visibility or memory budget. The original
+        # invocation is authoritative and supplies the actual toolchain diagnostic.
+        return single()
+
+
 if __name__ == "__main__":
     try:
-        sys.stdout.write(receipt(*sys.argv[1:]))
+        if sys.argv[1] == "codegen":
+            sys.stdout.write(codegen(*sys.argv[2:]))
+        else:
+            sys.stdout.write(receipt(*sys.argv[1:]))
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
     except (OSError, ValueError):
         # Unavailable tool, unreadable input or unwritable cache: fail open.
         sys.exit(1)
