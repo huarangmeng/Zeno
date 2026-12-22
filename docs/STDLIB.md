@@ -35,7 +35,7 @@
 | `core` | `option` / `result` / `format` | `okOr`/`map`/`andThen`/`unwrapOr`/`ok`/`err`、`FormatSink`/`Format`/`Debug` | 错误传播、零中间分配输出 JSON 诊断与 LLVM IR |
 | `alloc` | `vec` / `string` / `map` / `set` / `box` / `shared` | `Vec`（`at`/`atMut`/`get`/`append`/`sort`/`sortBy`/`clear`/`truncate`）、`Buffer`（`writeU16Le`/`writeU32Le`/`writeU64Le`）、`String`（`withCapacity`/`pushChar`/`pushFormat`/`fromUtf8`/`intoBytes`）、`Map`（`find`/`at`/`atMut`/`keyAt`/`slots`/`swapValues`/`get`）、`Set`、`Box`/`Shared` | AST/HIR/MIR 符号表、IR 文本拼装、二进制缓存序列化 |
 | `std` | `io` | 同步 `print`/`println`/`eprint`/`eprintln`、`Reader`/`Writer`、同步 `File`、`IoError`（含 `UnexpectedEof`/`LineTooLong`） | 向 `stderr` 输出诊断、向 `stdout` 输出 JSON 协议、文件流读写 |
-| `std` | `buffered` | 纯 Zeno `BufReader`（`fillBuf` 零拷贝、`consume`、`readExact`、带 `maxBytes` 上限的 UTF-8 `readLine`、`intoInner`）、`BufWriter`（批量写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存读写游标）、`copyAll` | 批量读写降低系统调用、网络协议解析与序列化的零 IO 单测 |
+| `std` | `buffered` | 纯 Zeno `BufReader`（`fillBuf` 零拷贝、`consume`、`readExact`、带 `maxBytes` 上限的 UTF-8 `readLine`、`intoInner`）、`BufWriter`（批量写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存读写游标）、`copy` | 批量读写降低系统调用、网络协议解析与序列化的零 IO 单测 |
 | `std` | `fs` / `path` | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`、`createDirAll`/`rename`/`removeFile`/`exists`/`metadata`/`canonicalize`/`readDir`（稳定字典序）、`PathBuf` | 源码与清单加载、模块路径规范化、`Zeno.lock`/`Zeno.api`/缓存原子发布 |
 | `std` | `env` / `process` | `env.args`/`var`/`currentDir`、`process.exit`、`Command`（`arg`/`args`/`env`/`currentDir`/`status`/`output`） | CLI 参数解析、环境变量配置、调用 `clang`/链接器与执行示例测试 |
 | `std` | `time` | `Duration`、`Instant`、`SystemTime` | `--timings` 阶段计时、共享缓存 14 天过期淘汰 |

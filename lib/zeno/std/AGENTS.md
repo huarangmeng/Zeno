@@ -7,7 +7,7 @@
 | 文件 | 实现形态 | 核心导出与后端映射 |
 | --- | --- | --- |
 | `src/path.zn` | **纯 Zeno**（~355 行，23 个实现） | `PathBuf`（纯词法 `/` 路径拼接、规范化、父目录与扩展名操作，不访问文件系统） |
-| `src/buffered.zn` | **纯 Zeno**（~680 行，零运行时改动） | `BufReader<R: Reader>`（`fillBuf` 零拷贝、`consume`、`readExact`、带上限的 `readLine`、`intoInner`）、`BufWriter<W: Writer>`（缓冲写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存游标）、`copyAll` |
+| `src/buffered.zn` | **纯 Zeno**（~680 行，零运行时改动） | `BufReader<R: Reader>`（`fillBuf` 零拷贝、`consume`、`readExact`、带上限的 `readLine`、`intoInner`）、`BufWriter<W: Writer>`（缓冲写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存游标）、`copy` |
 | `src/io.zn` | 纯声明 | `Reader`/`Writer`、`print`/`println`/`eprint`/`eprintln`、`File`/`Stdin`/`IoError`（含 `UnexpectedEof`、`LineTooLong`） → `llvm/shimsHost.zn::buildIoShim` → `runtime/src/io.zn` |
 | `src/fs.zn` | 纯声明 | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`/`createDirAll`/`readDir`（稳定字典序）/`metadata`/`canonicalize`/`DirEntry` → `buildFsShim` → `runtime/src/fs.zn` |
 | `src/env.zn` | 纯声明 | `args`/`var`/`currentDir` → `buildEnvShim` → `runtime/src/env.zn` |

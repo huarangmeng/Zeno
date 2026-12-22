@@ -133,7 +133,6 @@ TokenKind keywordKind(std::string_view word) {
       {"use", TokenKind::KwUse},
       {"pub", TokenKind::KwPub},
       {"pkg", TokenKind::KwPkg},
-      {"copy", TokenKind::KwCopy},
       {"dyn", TokenKind::KwDyn},
       {"mut", TokenKind::KwMut},
       {"move", TokenKind::KwMove},

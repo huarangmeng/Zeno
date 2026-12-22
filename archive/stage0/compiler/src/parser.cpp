@@ -636,7 +636,6 @@ bool Parser::canStartItem() const {
   case TokenKind::KwAsync:
   case TokenKind::KwStruct:
   case TokenKind::KwEnum:
-  case TokenKind::KwCopy:
   case TokenKind::KwMut:
   case TokenKind::KwInterface:
   case TokenKind::KwImpl:
@@ -648,20 +647,19 @@ bool Parser::canStartItem() const {
   case TokenKind::At:
     return true;
   default:
-    return atContextual("view");
+    return atContextual("view") || atContextual("copy");
   }
 }
 
 bool Parser::startsRecordOrEnum() const {
-  if (at(TokenKind::KwStruct) || at(TokenKind::KwEnum) ||
-      at(TokenKind::KwCopy)) {
+  if (at(TokenKind::KwStruct) || at(TokenKind::KwEnum)) {
     return true;
   }
   if (at(TokenKind::KwMut) && tok(1).kind == TokenKind::Identifier &&
       tok(1).text == "view") {
     return true;
   }
-  return atContextual("view");
+  return atContextual("view") || atContextual("copy");
 }
 
 void Parser::synchronizeItem() {
@@ -1507,7 +1505,7 @@ std::optional<std::variant<RecordDecl, EnumDecl>>
 Parser::parseRecordOrEnum(Visibility visibility, SourcePosition begin) {
   bool isCopy = false;
   ViewKind view = ViewKind::None;
-  if (match(TokenKind::KwCopy))
+  if (matchContextual("copy"))
     isCopy = true;
   if (atContextual("view")) {
     advance();
