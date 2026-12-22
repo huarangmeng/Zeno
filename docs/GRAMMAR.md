@@ -6,6 +6,8 @@
 
 ```ebnf
 ident     = [A-Za-z_][A-Za-z0-9_]* ;
+keyword   = 除 self、Self 外的保留关键字 ;
+memberName = ident | keyword ;
 label     = "'" ident ;
 integer   = decimal | hex | binary ;
 literal   = integer | float | string | char | "true" | "false" ;
@@ -15,6 +17,8 @@ path      = ident ("." ident)* ;
 单独的 `_` 是丢弃模式。标识符区分大小写。[命名规则](SPEC.md) 是语法的一部分：类型、接口、枚举成员和注解以大写字母开头，其余名字以小写字母开头，外部符号的原始拼写只出现在字符串和 `trust extern` 声明中。十六进制与二进制以 `0x` 和 `0b` 开头，数字之间可用下划线。数值可附小写类型后缀。字符串使用双引号，字符使用单引号，支持转义。字符串中的 `{expr}` 是插值，`{{` 与 `}}` 表示字面花括号。`'` 后紧跟标识符且不以 `'` 闭合时是循环标签。`//`（含四个及以上 `/`）至行末为普通行注释，`///`（后不紧跟 `/`）至行末为声明文档注释，`//!` 至行末为模块文档注释，`/* ... */` 为可嵌套块注释（其中的换行仍计入行尾）。文档注释去掉三字节前缀及至多一个前导 ASCII 空格后保存为文本行。
 
 保留关键字为 `fun`、`let`、`var`、`const`、`static`、`struct`、`enum`、`interface`、`impl`、`type`、`use`、`pub`、`pkg`、`dyn`、`mut`、`move`、`self`、`Self`、`if`、`else`、`match`、`while`、`for`、`in`、`loop`、`break`、`continue`、`return`、`is`、`as`、`trust`、`extern`、`async`、`await`、`destroy`、`example`、`annotation`、`hole`。`from`、`view`、`expect`、`copy` 是上下文关键字：`from` 只在返回类型之后，`view` 只在 `struct` 之前，`expect` 只在 `example` 块的语句开头，`copy` 只在 `struct` 或 `enum` 声明前作为修饰符。因此 `String.from(text)` 仍是普通方法调用，`fun copy(...)` 与 `std.buffered.copy` 也合法。
+
+除 `self` 与 `Self` 外，保留关键字可作为 `fun` 声明名和 `.` 后的成员名（方法、关联函数、字段或模块成员访问），例如 `fun match(...)`、`value.match(...)`、`Type.match(...)`、`env.var(...)`。变量、参数、类型、模块路径、字段名和模式绑定等普通标识符位置仍不能使用保留关键字；裸写 `match(...)` 仍按关键字表达式解析，关键字函数名须通过成员访问调用。
 
 以换行或右花括号结束语句，文件尾也可结束声明。圆括号、方括号和类型参数列表内允许换行。二元运算符、逗号、点或返回箭头之后允许续行。下一行以 `.` 加小写开头的名字（或 `.0`）开头时，接续上一行的后缀链；以 `.` 加大写名字开头的行是枚举短名，开始新的语句或分支。语句之间不写分号。结构体字段、枚举成员和匹配分支可用换行或逗号分隔，初始化项用逗号分隔。注解行只含注解，可并列多个，绑定到紧随的声明。
 
@@ -32,7 +36,7 @@ annotationLine = annotation+ NEWLINE ;
 visibility  = "pub" | "pkg" ;
 annotation  = "@" ident ("(" list(expression) ")")? ;
 composition = "annotation" ident "{" annotation+ "}" ;
-signature   = "fun" ident generics? "(" list(param)? ")" returnType? ;
+signature   = "fun" memberName generics? "(" list(param)? ")" returnType? ;
 returnType  = "->" "mut"? type ("from" list(sourcePath))? ;
 sourcePath  = ("self" | ident) ("." ident)* ;
 function    = ("const" | "async")? signature block ;
@@ -85,8 +89,8 @@ expression  = prefix (binaryOp prefix)* ;
 prefix      = ("!" | "-" | "~") prefix | "await" awaitTarget "?"* | operand ;
 awaitTarget = postfix ;
 operand     = access place | postfix ;
-place       = (ident | "self") ("." (ident | integer) | "[" expression "]")* ;
-postfix     = atom (call | "." ident | "." integer | "[" expression "]"
+place       = (ident | "self") ("." (memberName | integer) | "[" expression "]")* ;
+postfix     = atom (call | "." memberName | "." integer | "[" expression "]"
             | "?" | "as" type)* ;
 call        = "(" list(expression)? ")" ;
 atom        = literal | path turbofish? | hole | "(" list(expression)? ")"

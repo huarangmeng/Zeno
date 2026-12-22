@@ -17,14 +17,14 @@
       3) otool -L / ldd 无 libc++ / libstdc++     (零 C++ 依赖)
       4) tests/runtime/run_smoke.sh (88 符号 + 4/4 运行时烟雾测试)
       5) zeno test compiler (编译器自身 46 项白盒单元测试)
-      6) zeno2 与 zeno3 均通过 87/87 spec+package-tests+examples 且 tests/spec JSON 诊断字节一致
+      6) zeno2 与 zeno3 均通过 89/89 spec+package-tests+examples 且 tests/spec JSON 诊断字节一致
       ──▶ 发布无后缀产物：out/bootstrap/zeno + out/bootstrap/libzeno-runtime.a
 ```
 
 常用参数与自动探测规则：
 - `--from-stage0`：忽略本地种子，从 `archive/stage0/` 冷启动构建 `zeno0`（有 `cmake` 走 CMake，无 `cmake` 自动回退为 `clang++` 并行编译）。
 - `--seed PATH` / `--seed-runtime PATH`：指定已有种子编译器和运行时静态库；未指定时按顺序探测 `$ZENO_SEED`/`$ZENO0` → `~/.zeno/bootstrap/zeno` → `out/bootstrap/zeno` → `out/release/zeno`，均不存在则自动从 `archive/stage0/` 冷启动。
-- `--skip-spec`：只验双不动点、零 C++ 链接、运行时测试与编译器自测，跳过 87 项规格、包级测试与示例回归。
+- `--skip-spec`：只验双不动点、零 C++ 链接、运行时测试与编译器自测，跳过 89 项规格、包级测试与示例回归。
 - `--install-seed`：验收通过后将无后缀 `zeno` 与 `libzeno-runtime.a` 固化到 `~/.zeno/bootstrap/`，避免清空 `out/` 后再次触发冷启动。
 - `--out DIR`：产物目录（默认 `out/bootstrap`）；`--compiler DIR` / `--runtime DIR` 可覆盖源码包目录。
 - `ZENO_LLVM_CLANG`：未设时自动优先选择 `/opt/homebrew/opt/llvm@22/bin/clang` → `/usr/local/opt/llvm@22/bin/clang` → `clang-22` → `clang`。
@@ -54,7 +54,7 @@ scripts/dev_verify.sh --with-runtime
 
 ## 3. `run_spec_tests.py`（跨代统一规格测试驱动）
 
-按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（72 项）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（10 项）。
+按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（74 项）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（10 项）。
 
 常用参数：
 ```sh

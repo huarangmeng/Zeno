@@ -1,7 +1,7 @@
 # `tests/` AI 指南（规格测试集与运行时 ABI 烟雾测试）
 
 `tests/` 包含两套互相独立但均被自举门禁强制执行的验收测试：
-1. `tests/spec/`：语言语义、诊断、清单、包图、布局与增量编译规格测试（共 **72 项**，配合 `package-tests` 5 项与 `examples/` 10 项合计 **87 项**，由 `scripts/run_spec_tests.py` 驱动）。
+1. `tests/spec/`：语言语义、诊断、清单、包图、布局与增量编译规格测试（共 **74 项**，配合 `package-tests` 5 项与 `examples/` 10 项合计 **89 项**，由 `scripts/run_spec_tests.py` 驱动）。
 2. `tests/runtime/`：纯 Zeno 运行时静态库（`libzeno-runtime*.a`）的 **88 符号导出门禁**与 **4 套 C++20 ABI 烟雾测试**（由 `tests/runtime/run_smoke.sh` 驱动）。
 
 包级测试现已迁移至与 `src/` 同级的 `tests/` 目录，由 `zeno test <pkg>` 作为独立黑盒测试包 `tests` 自动发现（仅可访问目标包 `pub` 接口）：
@@ -15,8 +15,8 @@
 
 | 目录 | 数量 | 调用子命令 | 判定规则与标记语法 |
 | --- | --- | --- | --- |
-| `spec/compile-pass/*.zn` | 13 | `zeno test --diagnostic-format json` | 退出码 `0`、零 error 诊断、所有 `example` 中 `expect` 通过 |
-| `spec/compile-fail/*.zn` | 22 | `zeno check --diagnostic-format json` | 退出码 `1`；每个 `// expected-error[E....]` 必须匹配**同文件、同行、同错误码**的 JSON 诊断，且**禁止**用 staged 诊断（`E9001`–`E9003`）通过 |
+| `spec/compile-pass/*.zn` | 14 | `zeno test --diagnostic-format json` | 退出码 `0`、零 error 诊断、所有 `example` 中 `expect` 通过 |
+| `spec/compile-fail/*.zn` | 23 | `zeno check --diagnostic-format json` | 退出码 `1`；每个 `// expected-error[E....]` 必须匹配**同文件、同行、同错误码**的 JSON 诊断，且**禁止**用 staged 诊断（`E9001`–`E9003`）通过 |
 | `spec/manifest-pass/*.toml` | 3 | `zeno manifest-check --diagnostic-format json` | 退出码 `0`、零 error 诊断 |
 | `spec/manifest-fail/*.toml` | 19 | `zeno manifest-check --diagnostic-format json` | 退出码 `1`；匹配 `# expected-error[E....]` 或 `# expected-error: ...` 同行诊断 |
 | `spec/package-fail/<case>/` | 6 | `zeno package-check --diagnostic-format json` | 退出码 `1`；扫描目录内 `Zeno.toml`/`Zeno.lock` 的 `# expected-error[...]` 标记（离线测试，不访问网络） |
@@ -46,7 +46,7 @@
 ## 3. 常用运行命令
 
 ```sh
-# 运行全量规格 + 包级测试 + 示例（87/87）
+# 运行全量规格 + 包级测试 + 示例（89/89）
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 
 # 只运行包级测试或按分类与关键词过滤

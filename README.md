@@ -56,6 +56,6 @@ scripts/verify_bootstrap.sh
 # 全新无本地种子环境时从 archive/stage0/ 冷启动并固化种子
 scripts/verify_bootstrap.sh --from-stage0 --install-seed
 
-# 单独运行全量规格、包级测试与示例看板（87/87 = 100%）
+# 单独运行全量规格、包级测试与示例看板（89/89 = 100%）
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 ```
