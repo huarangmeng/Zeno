@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -35,9 +36,11 @@ def api_cases(zeno, root):
         src.write_text(before + "\n")
         run([zeno, "api", pkg, "--update"])
         run([zeno, "check", pkg])
+        run([zeno, "check", pkg, "--changed"])
         src.write_text(after + "\n")
         changed = run([zeno, "check", pkg, "--format", "json"], 1)
         assert "E0312" in changed.stdout, changed
+        assert run([zeno, "check", pkg, "--changed", "--format", "json"], 1).stdout == changed.stdout
         run([zeno, "api", pkg, "--update"])
         assert fragment in (pkg / "Zeno.api").read_text()
         run([zeno, "check", pkg])
@@ -88,6 +91,9 @@ def backend_cases(zeno, root):
                    'fun liveHelper() { io.println("live") }\nfun main() { liveHelper() }\n')
     ir = root / "reach.ll"
     run([zeno, "build", src, "--emit", "llvm-ir", "-o", ir])
+    failure = run([zeno, "build", src, "--emit", "llvm-ir", "--format", "json",
+                   "-o", ir / "unwritable.ll"], 1)
+    assert json.loads(failure.stdout)["code"] == "E0902"
     text = ir.read_text()
     assert "deadHelper" not in text and "liveHelper" in text
     for invalid in ("0", "33", "12345678901234567890", "x"):
@@ -107,6 +113,98 @@ def backend_cases(zeno, root):
     assert run(args, 1).stderr
 
 
+def object_cache(zeno, root):
+    clang = shutil.which(os.environ.get("ZENO_LLVM_CLANG", "clang"))
+    if not clang or not Path(clang).with_name("llvm-split").is_file():
+        print("SKIP: object cache needs llvm-split adjacent to clang")
+        return
+    src = root / "local.zn"
+    dest = root / "grouped"
+    cache = root / "group cache"
+    args = [zeno, "build", src, "--jobs", "4", "--cache-dir", cache, "--explain-rebuild",
+            "--timings", "--format", "json", "-o", dest]
+    src.write_text('use std.io\nfun local() -> I32 { return 1 }\n'
+                   'fun main() { if local() == 1 { io.println("yes") } }\n')
+    first = run(args)
+    assert "objects=4 links=1 reused=0" in first.stderr, first
+    assert run([dest]).stdout == "yes\n"
+    assert "objects=0 links=0" in run(args).stderr
+    src.write_text(src.read_text().replace("return 1", "return 2"))
+    edit = run(args)
+    assert "objects=1 links=1 reused=3" in edit.stderr, edit
+    assert not run([dest]).stdout
+    dest.unlink()
+    link = run(args)
+    assert "objects=0 links=1" in link.stderr and "timing sema" not in link.stderr, link
+    assert not run([dest]).stdout
+    # Corrupt one of the objects common to both versions.
+    plans = [json.loads(p.read_bytes())["objects"] for p in (cache / "links-v1").iterdir()]
+    common = set(plans[0]).intersection(*plans[1:])
+    (cache / "objects-v1" / common.pop()).write_bytes(b"truncated")
+    dest.unlink()
+    repaired = run(args)
+    assert "objects=1 links=1 reused=3" in repaired.stderr, repaired
+    assert not run([dest]).stdout
+
+
+def function_cache(zeno, root):
+    src = root / "effects.zn"
+    cache = root / "check cache"
+    base = [zeno, "check", src, "--format", "json", "--cache-dir", cache]
+    args = [*base, "--changed", "--explain-rebuild"]
+    # The reused bridge must retain its edge to leaf, even on a second hit.
+    before = ("fun leaf(x: I32) -> I32 { return x }\n"
+              "fun bridge(x: I32) -> I32 { return leaf(x) }\n"
+              "@NoPanic\nfun guarded(x: I32) -> I32 { return bridge(x) }\n"
+              "fun main() { let _ = guarded(7) }\n")
+    src.write_text(before)
+    assert "reused=0" in run(args).stderr
+    assert "reused=3" in run(args).stderr
+    src.write_text(before.replace("return x }", "return (x) }"))
+    assert "reused=2" in run(args).stderr
+    src.write_text(before.replace("return x }", "return x + 1 }"))
+    changed = run(args, 1)
+    assert "reused=2" in changed.stderr and "E0306" in changed.stdout, changed
+    assert changed.stdout == run(base, 1).stdout
+    src.write_text(before.replace("return x }", 'return "bad" }'))
+    broken = run(args, 1)
+    assert broken.stdout == run(base, 1).stdout
+    src.write_text(before.replace("leaf(x: I32)", "leaf(x: Bool)"))
+    signature = run(args, 1)
+    assert "reused=0" in signature.stderr and signature.stdout == run(base, 1).stdout
+    src.write_text(before)
+    for entry in (cache / "checks-v1").iterdir():
+        entry.write_bytes(b"bad data")
+    assert "reused=0" in run(args).stderr
+    # A newly failing recursive group must reach the annotated caller.
+    cycle = before.replace("return x }", "if x == 0 { return x }\n    return bridge(x) }")
+    src.write_text(cycle)
+    run(args)
+    src.write_text(cycle.replace("return x }", "return x + 1 }"))
+    recursive = run(args, 1)
+    assert "E0306" in recursive.stdout and recursive.stdout == run(base, 1).stdout
+
+    # Generic instantiation must still run. Changes to constants, layouts and
+    # the name environment invalidate all recorded bodies.
+    template = ("const ceiling: I32 = 3\n"
+                "struct Pair { x: I32 }\n"
+                "fun identity<T>(x: T) -> T { return x }\n"
+                "fun wrap(x: I32) -> I32 { return identity(x) }\n"
+                "fun get() -> I32 { return ceiling }\n"
+                "fun main() { let _ = wrap(get()) }\n")
+    src.write_text(template)
+    run(args)
+    assert "reused=2" in run(args).stderr
+    for text in (template.replace("= 3", "= 4"), template.replace("Pair { x: I32", "Pair { x: I64"),
+                 template + "fun newCandidate() -> I32 { return 1 }\n"):
+        src.write_text(text)
+        assert "reused=0" in run(args).stderr
+    src.write_text(template.replace("return ceiling", "return missing()"))
+    assert run(args, 1).stdout == run(base, 1).stdout
+    src.write_text(src.read_text() + "fun missing() -> I32 { return ceiling }\n")
+    assert "reused=0" in run(args).stderr
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, required=True)
@@ -117,7 +215,9 @@ def main():
         api_cases(zeno, root)
         builds(zeno, root)
         backend_cases(zeno, root)
-    print("PASS: public API, cache invalidation, output integrity and diagnostics")
+        object_cache(zeno, root)
+        function_cache(zeno, root)
+    print("PASS: public API, reachability, object and body reuse, invalidation and diagnostics")
 
 
 if __name__ == "__main__":

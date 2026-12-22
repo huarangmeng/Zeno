@@ -104,6 +104,71 @@ def receipt(action, cache, compiler, clang, runtime, target, mode, output, *sour
     return ""
 
 
+def check_facts(cache, compiler, action, ranges, facts, count, *inputs):
+    """Hash declarations and unhandled code in full. Mask only AST body spans."""
+    count = int(count)
+    if not 0 < count <= len(inputs):
+        return ""
+    modules = inputs[-count:]
+    extra = inputs[:-count]
+    paths = set(modules)
+    context = [(s, digest(Path(s)) if Path(s).is_file() else None)
+               for s in extra if s not in paths]
+    identity = tool_identity(compiler, "", "", "", "check-v1")
+    by_module = [[] for _ in modules]
+    for row in ranges.splitlines():
+        fn, module, start, end = map(int, row.split(","))
+        if not 0 <= module < count:
+            return ""
+        by_module[module].append((start, end, str(fn)))
+
+    bodies = {}
+    for path, spans in zip(modules, by_module):
+        data = Path(path).read_bytes()
+        offset = 0
+        parts = []
+        for start, end, fn in sorted(spans):
+            if not offset <= start < end <= len(data) or fn in bodies:
+                return ""
+            # The compiler, not a lexer or regex in the driver, supplies the exact
+            # range. Never mask a declaration if span conventions change.
+            if data[start:start + 1] != b"{" or data[end - 1:end] != b"}":
+                return ""
+            parts.extend([hashlib.sha256(data[offset:start]).hexdigest(), fn])
+            bodies[fn] = hashlib.sha256(data[start:end]).hexdigest()
+            offset = end
+        context.append((path, parts, hashlib.sha256(data[offset:]).hexdigest()))
+
+    key = fingerprint([str(Path.cwd()), identity, context])
+    path = Path(cache) / "checks-v1" / key
+    request = fingerprint([key, bodies])
+    if action == "probe":
+        try:
+            data = json.loads(path.read_bytes())
+            if (not isinstance(data, dict) or not isinstance(data.get("rows"), dict)
+                    or data.get("digest") != fingerprint([key, data["rows"]])):
+                return request
+            rows = []
+            for fn, body in bodies.items():
+                row = data["rows"].get(fn)
+                if not isinstance(row, list) or len(row) < 2 or row[0] != body:
+                    continue
+                if all(type(n) is int and 0 <= n < 2**32 for n in row[1:]):
+                    rows.append(",".join([fn, *map(str, row[1:])]))
+            return request + "\n".join(rows)
+        except (OSError, ValueError, RecursionError):
+            return request
+    if action == request:
+        rows = {}
+        for row in facts.splitlines():
+            fn, *values = row.split(",")
+            if fn in bodies:
+                rows[fn] = [bodies[fn], *map(int, values)]
+        data = dict(rows=rows, digest=fingerprint([key, rows]))
+        atomic_write(path, json.dumps(data).encode())
+    return ""
+
+
 def restore_object(cache, key, obj):
     # Authenticate both the partition key and payload before exposing any bytes
     # to the linker. Materialize under a private temporary directory for this run.
@@ -220,7 +285,9 @@ def codegen(cache_dir, compiler, request, jobs, clang, *args):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] == "codegen":
+        if sys.argv[1] == "check":
+            sys.stdout.write(check_facts(*sys.argv[2:]))
+        elif sys.argv[1] == "codegen":
             sys.stdout.write(codegen(*sys.argv[2:]))
         else:
             sys.stdout.write(receipt(*sys.argv[1:]))
