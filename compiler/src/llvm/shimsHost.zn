@@ -3,16 +3,18 @@
 // ============================================================================
 
 use zeno.hir.{HirAbi, HirFunction, noHirType}
-use zeno.llvm.state.{LlvmEmitter, commandStateLlvm, vectorLlvm}
+use zeno.llvm.state.{LlvmEmitter, boxLlvm, commandStateLlvm, llvmGlobalRef, vectorLlvm}
 
 impl LlvmEmitter {
     pub fun emitBuiltinShims(mut self) {
+        self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
+        self.functionOut.push("define internal void @.zeno.require.status.ok(i32 %status) {{\nentry:\n  %ok = icmp eq i32 %status, 0\n  br i1 %ok, label %done, label %fail\nfail:\n  call void @llvm.trap()\n  unreachable\ndone:\n  ret void\n}}\n\n")
         for i in 0..self.hir.functions.len() {
             let func = self.hir.functions.at(i)
             if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
                 continue
             }
-            if (!func.isExtern && func.hasBody) || func.isInterfaceMethod ||
+            if (!func.isExtern && func.hasBody && !self.usesPrimitiveFormatShim(func)) || func.isInterfaceMethod ||
                 func.abi == HirAbi.C || self.hirFnIsGenericTemplate(func.id) {
                 continue
             }
@@ -540,6 +542,12 @@ impl LlvmEmitter {
     pub fun buildMiscHostShim(mut self, func: HirFunction, symbol: Text) -> String {
         let qn = func.qualifiedName.view()
         let method = self.leafNameOf(func)
+        if qn == "std.sync.hostOnceCall" {
+            var out = self.shimSignature(func, false)
+            out.push("  %status = call i32 @runtime.sync.onceCall(ptr %arg0, ptr @.zeno.once.invoke, ptr %arg1)\n  ret i32 %status\n}}\n\n")
+            out.push("define internal void @.zeno.once.invoke(ptr %initialize) {{\nentry:\n  call void %initialize()\n  ret void\n}}\n\n")
+            return move out
+        }
         if qn.startsWith("core.mem.") && method.view() == "replace" {
             let valTy = self.typeString(func.returnType)
             var out = String.withCapacity(256)
@@ -568,50 +576,133 @@ impl LlvmEmitter {
             out.push(" %va, ptr %arg1\n  ret void\n}}\n\n")
             return move out
         }
-        if qn.startsWith("std.os.") && method.view() == "closeBestEffort" {
-            var out = String.withCapacity(128)
-            out.push(self.shimSignature(func, false).view())
-            out.push("  ret void\n}}\n\n")
+        if qn.startsWith("alloc.box.Box.") && method.view() == "new" && func.params.len() == 1 {
+            let inner = func.params.at(0).typeId
+            let elem = self.typeString(inner)
+            let alignment = self.typeAlign(inner)
+            var size = self.typeSize(inner)
+            var out = self.shimSignature(func, false)
+            if size == 0 {
+                size = 1
+                out.push("  %value = alloca i8\n  store i8 0, ptr %value\n")
+            } else {
+                out.push("  %value = alloca ")
+                out.push(elem.view())
+                out.push("\n  store ")
+                out.push(elem.view())
+                out.push(" %arg0, ptr %value\n")
+            }
+            out.push("  %box = alloca ")
+            out.push(boxLlvm)
+            out.push("\n  %status = call i32 @runtime.box.initCopyDefault(ptr %box, ptr %value, i64 ")
+            out.pushFormat(size)
+            out.push(", i64 ")
+            out.pushFormat(alignment)
+            out.push(")\n  call void @.zeno.require.status.ok(i32 %status)\n  %result = load ")
+            out.push(boxLlvm)
+            out.push(", ptr %box\n  ret ")
+            out.push(boxLlvm)
+            out.push(" %result\n}}\n\n")
             return move out
         }
-        if qn.startsWith("std.os.") && method.view() == "closeChecked" {
-            var out = String.withCapacity(160)
-            out.push(self.shimSignature(func, false).view())
-            let retTy = self.returnTypeString(func.returnType)
-            out.push("  ret ")
-            out.push(retTy.view())
-            out.push(" zeroinitializer\n}}\n\n")
+        if qn.startsWith("alloc.box.Box.") && method.view() == "intoInner" && func.params.len() == 1 {
+            let ret = self.returnTypeString(func.returnType)
+            var out = self.shimSignature(func, false)
+            out.push("  %box = alloca ")
+            out.push(boxLlvm)
+            out.push("\n  store ")
+            out.push(boxLlvm)
+            out.push(" %arg0, ptr %box\n")
+            if ret.view() != "void" {
+                out.push("  %data = extractvalue ")
+                out.push(boxLlvm)
+                out.push(" %arg0, 0\n  %result = load ")
+                out.push(ret.view())
+                out.push(", ptr %data\n")
+            }
+            out.push("  call void @runtime.box.drop(ptr %box)\n")
+            if ret.view() == "void" {
+                out.push("  ret void\n}}\n\n")
+            } else {
+                out.push("  ret ")
+                out.push(ret.view())
+                out.push(" %result\n}}\n\n")
+            }
             return move out
         }
         if qn.startsWith("std.sync.Mutex.") && method.view() == "new" && func.params.len() > 0 {
-            let retTy = self.typeString(func.returnType)
+            let inner = func.params.at(0).typeId
             let argTy = self.shimArgType(func, 0)
-            var out = String.withCapacity(320)
-            out.push(self.shimSignature(func, false).view())
-            out.push("  %mp = alloca ptr\n  store ptr null, ptr %mp\n  %cr = call i32 @runtime.sync.mutexCreate(ptr %mp)\n  %mh = load ptr, ptr %mp\n  %m0 = insertvalue ")
-            out.push(retTy.view())
-            out.push(" zeroinitializer, ptr %mh, 0\n  %m1 = insertvalue ")
-            out.push(retTy.view())
-            out.push(" %m0, ")
-            out.push(argTy.view())
-            out.push(" %arg0, 1\n  ret ")
-            out.push(retTy.view())
-            out.push(" %m1\n}}\n\n")
+            var out = self.shimSignature(func, false)
+            out.push("  %mp = alloca ptr\n  store ptr null, ptr %mp\n  %cr = call i32 @runtime.sync.mutexCreate(ptr %mp)\n  call void @.zeno.require.status.ok(i32 %cr)\n  %mh = load ptr, ptr %mp\n  %payload = call ptr @runtime.alloc.allocate(i64 ")
+            out.pushFormat(self.payloadAllocationSize(inner))
+            out.push(", i64 ")
+            out.pushFormat(self.typeAlign(inner))
+            out.push(")\n  %missing = icmp eq ptr %payload, null\n  br i1 %missing, label %oom, label %init\noom:\n  call void @llvm.trap()\n  unreachable\ninit:\n")
+            if self.typeSize(inner) != 0 {
+                out.push("  store ")
+                out.push(argTy.view())
+                out.push(" %arg0, ptr %payload\n")
+            }
+            out.push("  %m0 = insertvalue {{ ptr, ptr }} zeroinitializer, ptr %mh, 0\n  %m1 = insertvalue {{ ptr, ptr }} %m0, ptr %payload, 1\n  ret {{ ptr, ptr }} %m1\n}}\n\n")
             return move out
         }
-        if qn.startsWith("alloc.shared.Shared.") && method.view() == "new" && func.params.len() > 0 {
+        if qn.startsWith("std.sync.Mutex.") && method.view() == "tryLock" && func.params.len() == 1 {
+            let guardType = self.variantFieldTypeConcrete(func.returnType, 0, 0)
+            let retTy = self.typeString(func.returnType)
+            let ref = llvmGlobalRef(self.functionSymbolOfHir(func.id).view())
+            var out = String.from("define internal ")
+            out.push(retTy.view())
+            out.push(" ")
+            out.push(ref.view())
+            out.push("(ptr %mutex) {{\nentry:\n")
+            out.push("  %handle = load ptr, ptr %mutex\n  %status = call i32 @runtime.sync.mutexTryLock(ptr %handle)\n  %busy = icmp eq i32 %status, 3\n  br i1 %busy, label %unavailable, label %acquired\nunavailable:\n")
+            self.appendConstructEnum(mut out, func.returnType, 1, noHirType, "", "none")
+            out.push("acquired:\n  call void @.zeno.require.status.ok(i32 %status)\n  %slot = getelementptr inbounds {{ ptr, ptr }}, ptr %mutex, i32 0, i32 1\n  %value = load ptr, ptr %slot\n  %g0 = insertvalue {{ ptr, ptr }} zeroinitializer, ptr %handle, 0\n  %g1 = insertvalue {{ ptr, ptr }} %g0, ptr %value, 1\n")
+            self.appendConstructEnum(mut out, func.returnType, 0, guardType, "%g1", "some")
+            out.push("}}\n\n")
+            return move out
+        }
+        if qn.startsWith("std.sync.MutexGuard.") && method.view() == "unlock" && func.params.len() == 1 {
+            var out = self.shimSignature(func, false)
+            out.push("  %handle = extractvalue {{ ptr, ptr }} %arg0, 0\n  %status = call i32 @runtime.sync.mutexUnlock(ptr %handle)\n  ret void\n}}\n\n")
+            return move out
+        }
+        if qn.startsWith("std.sync.MutexGuard.") && method.view() == "nativeMutex" && func.params.len() == 1 {
+            var out = self.shimSignature(func, false)
+            out.push("  %handle = extractvalue {{ ptr, ptr }} %arg0, 0\n  ret ptr %handle\n}}\n\n")
+            return move out
+        }
+        if qn.startsWith("alloc.shared.Shared.") && method.view() == "new" && func.params.len() == 1 {
             let argType = func.params.at(0).typeId
             let argTy = self.shimArgType(func, 0)
-            let valSize = self.typeSize(argType)
-            let totalSize: USize = valSize +% 8
+            let offset = self.heapPayloadOffset(argType)
+            let totalSize = self.typeSize(argType) + offset
             var out = String.withCapacity(320)
             out.push(self.shimSignature(func, false).view())
             out.push("  %blk = call ptr @runtime.alloc.allocate(i64 ")
             out.pushFormat(totalSize)
-            out.push(", i64 8)\n  store i64 1, ptr %blk\n  %pay = getelementptr inbounds i8, ptr %blk, i64 8\n  store ")
+            out.push(", i64 ")
+            out.pushFormat(offset)
+            out.push(")\n  %null = icmp eq ptr %blk, null\n  br i1 %null, label %oom, label %init\noom:\n  call void @llvm.trap()\n  unreachable\ninit:\n  store i64 1, ptr %blk\n  %pay = getelementptr inbounds i8, ptr %blk, i64 ")
+            out.pushFormat(offset)
+            out.push("\n  store ")
             out.push(argTy.view())
             out.push(" %arg0, ptr %pay\n  %s = insertvalue {{ ptr }} zeroinitializer, ptr %blk, 0\n  ret {{ ptr }} %s\n}}\n\n")
             return move out
+        }
+        if qn.startsWith("alloc.shared.Shared.") && func.params.len() == 1 &&
+            self.typeRoleOf(func.params.at(0).typeId) == .Shared {
+            if method.view() == "strongCount" {
+                var out = self.shimSignature(func, false)
+                out.push("  %blk = extractvalue {{ ptr }} %arg0, 0\n  %count = load atomic i64, ptr %blk seq_cst, align 8\n  ret i64 %count\n}}\n\n")
+                return move out
+            }
+            if method.view() == "retain" && self.typeRoleOf(func.returnType) == .Shared {
+                var out = self.shimSignature(func, false)
+                out.push("  %blk = extractvalue {{ ptr }} %arg0, 0\n  br label %retry\nretry:\n  %count = load atomic i64, ptr %blk seq_cst, align 8\n  %full = icmp eq i64 %count, -1\n  br i1 %full, label %overflow, label %increment\noverflow:\n  call void @llvm.trap()\n  unreachable\nincrement:\n  %next = add i64 %count, 1\n  %update = cmpxchg ptr %blk, i64 %count, i64 %next seq_cst seq_cst, align 8\n  %changed = extractvalue {{ i64, i1 }} %update, 1\n  br i1 %changed, label %done, label %retry\ndone:\n  ret {{ ptr }} %arg0\n}}\n\n")
+                return move out
+            }
         }
         if qn.startsWith("std.io.Stdin.") || (qn.startsWith("std.io.") && method.view() == "stdin") {
             var out = String.withCapacity(192)

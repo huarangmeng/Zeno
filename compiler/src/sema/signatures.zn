@@ -1,0 +1,596 @@
+// ============================================================================
+// Semantic analysis: canonical signature and effect rendering.
+// ============================================================================
+
+use core.traits.Ordering
+use zeno.ast.Visibility
+use zeno.hir.{
+    HirAbi, HirAccessMode, HirAnnotation, HirAnnotationKind, HirBinaryOp, HirCallKind,
+    HirConstValue, HirDecl, HirDeclKind, HirEffectBits, HirExprId, HirFunction, HirGenericParam,
+    HirGenericParamKind, HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, HirUnaryOp,
+    effectAllocates, effectAsync, effectForeignCall, effectMayBlock, effectMayPanic,
+    effectReadsMemory, effectUnsafeMemory, effectWritesMemory, hasEffect, noHirExpr, noHirType
+}
+use zeno.sema.state.SemaState
+use zeno.sema.types.{typeContainsView, typeRecordName}
+
+pub fun inferredEffects(bits: HirEffectBits, mut effects: Vec<String>) {
+    if hasEffect(bits, effectAllocates) { effects.push(String.from("Alloc")) }
+    if hasEffect(bits, effectMayPanic) { effects.push(String.from("Panic")) }
+    if hasEffect(bits, effectMayBlock) { effects.push(String.from("Block")) }
+    if hasEffect(bits, effectReadsMemory) { effects.push(String.from("ReadsMemory")) }
+    if hasEffect(bits, effectWritesMemory) { effects.push(String.from("WritesMemory")) }
+    if hasEffect(bits, effectAsync) { effects.push(String.from("Async")) }
+    if hasEffect(bits, effectForeignCall) { effects.push(String.from("ForeignCall")) }
+    if hasEffect(bits, effectUnsafeMemory) { effects.push(String.from("UnsafeMemory")) }
+}
+pub fun appendType(mut out: String, state: SemaState, id: HirTypeId, generics: Vec<HirGenericParam>) {
+    if id >= state.hir.types.len() {
+        out.push("?")
+        return
+    }
+    let ty = state.hir.types.at(id)
+    for i in 0..generics.len() {
+        if id == generics.at(i).typeId && ty.kind == HirTypeKind.Inferred {
+            out.push(generics.at(i).name.view())
+            return
+        }
+    }
+    if ty.kind == HirTypeKind.DynInterface { out.push("dyn ") }
+    if ty.declId < state.hir.decls.len() {
+        out.push(state.hir.decls.at(ty.declId).qualifiedName.view())
+    } else {
+        out.push(typeRecordName(state, id).view())
+    }
+    if ty.genericArgs.len() > 0 {
+        out.push("<")
+        for i in 0..ty.genericArgs.len() {
+            if i > 0 { out.push(", ") }
+            let arg = ty.genericArgs.at(i)
+            match arg.kind {
+                .Type => appendType(mut out, state, arg.typeId, generics)
+                .ConstInt => out.pushFormat(arg.intValue)
+                .ConstBool => out.push(if arg.boolValue { "true" } else { "false" })
+                .ConstString => {
+                    out.pushFormat(arg.stringValue.len())
+                    out.push("#")
+                    out.push(arg.stringValue.view())
+                }
+            }
+        }
+        out.push(">")
+    }
+    if ty.elements.len() > 0 {
+        out.push("(")
+        for i in 0..ty.elements.len() {
+            if i > 0 { out.push(", ") }
+            appendType(mut out, state, ty.elements.at(i), generics)
+        }
+        out.push(")")
+    }
+    if ty.innerType != noHirType {
+        out.push("<")
+        if ty.isMutable { out.push("mut ") }
+        appendType(mut out, state, ty.innerType, generics)
+        if ty.kind == HirTypeKind.Array {
+            out.push(", ")
+            out.pushFormat(ty.arrayLength)
+        }
+        out.push(">")
+    }
+}
+fun appendGenerics(mut out: String, state: SemaState, generics: Vec<HirGenericParam>) {
+    if generics.len() == 0 { return }
+    out.push("<")
+    for i in 0..generics.len() {
+        if i > 0 { out.push(", ") }
+        let param = generics.at(i)
+        if param.kind == HirGenericParamKind.Const {
+            out.push("const ")
+            out.push(param.name.view())
+            if param.hasType && param.typeId != noHirType {
+                out.push(": ")
+                appendType(mut out, state, param.typeId, generics)
+            }
+            continue
+        }
+        out.push(param.name.view())
+        for j in 0..param.bounds.len() {
+            out.push(if j == 0 { ": " } else { " + " })
+            out.push(param.bounds.at(j).view())
+        }
+        if param.hasDefault && param.defaultType != noHirType {
+            out.push(" = ")
+            appendType(mut out, state, param.defaultType, generics)
+        }
+    }
+    out.push(">")
+}
+fun appendSources(mut out: String, state: SemaState, func: HirFunction) {
+    if !func.hasExplicitFrom && !typeContainsView(state, func.returnType) { return }
+    var paths = Vec::<String>.withCapacity(func.params.len())
+    for i in 0..func.params.len() {
+        let param = func.params.at(i)
+        if func.hasExplicitFrom {
+            for j in 0..func.returnSources.len() {
+                let source = func.returnSources.at(j)
+                if !source.hasParameter || source.parameterIndex != i { continue }
+                var path = String.from(param.name.view())
+                for f in 0..source.fields.len() {
+                    path.push(".")
+                    path.push(source.fields.at(f).name.view())
+                }
+                paths.push(move path)
+            }
+        } else if param.isSelf && param.access != HirAccessMode.Move {
+            paths.push(String.from("self"))
+            break
+        } else if param.typeId < state.hir.types.len() {
+            let ty = state.hir.types.at(param.typeId)
+            if param.access == HirAccessMode.Move && !typeContainsView(state, param.typeId) { continue }
+            if ty.kind != HirTypeKind.Primitive || ty.primitive != HirPrimitiveKind.Text {
+                paths.push(String.from(param.name.view()))
+            }
+        }
+    }
+    // Treat the declared union as a set, including projected field paths.
+    for i in 1..paths.len() {
+        var j = i
+        while j > 0 && paths.at(j - 1).view().cmp(paths.at(j).view()) == Ordering.Greater {
+            paths.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    for i in 0..paths.len() {
+        if i > 0 && paths.at(i).view() == paths.at(i - 1).view() { continue }
+        out.push(if i == 0 { " from " } else { ", " })
+        out.push(paths.at(i).view())
+    }
+}
+pub fun functionSignature(state: SemaState, func: HirFunction) -> String {
+    var out = String.empty()
+    if func.abi == HirAbi.C { out.push("C ") }
+    if func.abi == HirAbi.BridgeC { out.push("BridgeC ") }
+    if func.hasExportedSymbol {
+        out.push(func.exportedSymbol.view())
+        out.push(" ")
+    }
+    if func.isConst { out.push("const ") }
+    if func.isAsync { out.push("async ") }
+    out.push(func.name.view())
+    appendGenerics(mut out, state, func.genericParams)
+    out.push("(")
+    for i in 0..func.params.len() {
+        if i > 0 { out.push(", ") }
+        let param = func.params.at(i)
+        match param.access {
+            .Move => out.push("move ")
+            .ReadWrite => out.push("mut ")
+            .Write => out.push("write ")
+            .BorrowMutable => out.push("borrow mut ")
+            .BorrowShared => out.push("borrow ")
+            .Read => {}
+        }
+        out.push(param.name.view())
+        out.push(": ")
+        appendType(mut out, state, param.typeId, func.genericParams)
+    }
+    out.push(") -> ")
+    if func.returnMode == HirReturnMode.MutableBorrow { out.push("mut ") }
+    appendType(mut out, state, func.returnType, func.genericParams)
+    appendSources(mut out, state, func)
+    appendSignatureAnnotations(mut out, func.annotations, func.exportedSymbol.len() > 0)
+    return move out
+}
+fun annotationIsInEffectList(kind: HirAnnotationKind) -> Bool {
+    return kind == HirAnnotationKind.Pure || kind == HirAnnotationKind.NoAlloc ||
+        kind == HirAnnotationKind.NoBlock || kind == HirAnnotationKind.NoPanic ||
+        kind == HirAnnotationKind.Total || kind == HirAnnotationKind.May
+}
+fun annotationIsContract(kind: HirAnnotationKind) -> Bool {
+    return kind == HirAnnotationKind.Requires || kind == HirAnnotationKind.Ensures
+}
+fun canonicalAnnotationText(annItem: HirAnnotation) -> String {
+    var out = String.from(annItem.name.view())
+    if annItem.arguments.len() > 0 {
+        out.pushChar('(')
+        for i in 0..annItem.arguments.len() {
+            if i != 0 { out.pushChar(',') }
+            out.push(annItem.arguments.at(i).view())
+        }
+        out.pushChar(')')
+    }
+    return move out
+}
+fun appendSignatureAnnotations(mut out: String, annotations: Vec<HirAnnotation>, skipExport: Bool) {
+    var texts = Vec::<String>.withCapacity(annotations.len())
+    for i in 0..annotations.len() {
+        let annItem = annotations.at(i)
+        let kind = annItem.kind
+        if annotationIsInEffectList(kind) || annotationIsContract(kind) ||
+            kind == HirAnnotationKind.Layout ||
+            (skipExport && kind == HirAnnotationKind.Export) {
+            continue
+        }
+        texts.push(canonicalAnnotationText(annItem))
+    }
+    for i in 1..texts.len() {
+        var j = i
+        while j > 0 && texts.at(j - 1).view().cmp(texts.at(j).view()) == Ordering.Greater {
+            texts.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    for i in 0..texts.len() {
+        out.push(" @")
+        out.push(texts.at(i).view())
+    }
+}
+fun appendLiteral(mut out: String, value: HirConstValue) {
+    match value.kind {
+        .Unit => out.push("()")
+        .Bool => out.push(if value.boolValue { "true" } else { "false" })
+        .Int => out.pushFormat(value.intValue)
+        .UInt => out.pushFormat(value.uintValue)
+        .Float => out.pushFormat(value.floatValue)
+        .Char => {
+            out.pushChar('\'')
+            out.pushFormat(value.charValue)
+            out.pushChar('\'')
+        }
+        .String => {
+            out.pushChar('"')
+            for i in 0..value.stringValue.len() {
+                let byte = value.stringValue.view().byteAt(i)
+                if byte == 34 {
+                    out.push("\\\"")
+                } else if byte == 92 {
+                    out.push("\\\\")
+                } else if byte == 10 {
+                    out.push("\\n")
+                } else if byte == 13 {
+                    out.push("\\r")
+                } else if byte == 9 {
+                    out.push("\\t")
+                } else if byte < 32 || byte == 127 {
+                    out.push("\\x")
+                    out.pushFormat(byte)
+                } else {
+                    out.pushChar(Char.fromU32(byte as U32).unwrapOr('?'))
+                }
+            }
+            out.pushChar('"')
+        }
+    }
+}
+fun binaryOpText(op: HirBinaryOp) -> String {
+    match op {
+        .Add => return String.from("+")
+        .Subtract => return String.from("-")
+        .Multiply => return String.from("*")
+        .Divide => return String.from("/")
+        .Remainder => return String.from("%")
+        .AddWrapping => return String.from("+%")
+        .SubtractWrapping => return String.from("-%")
+        .MultiplyWrapping => return String.from("*%")
+        .LogicalAnd => return String.from("&&")
+        .LogicalOr => return String.from("||")
+        .BitAnd => return String.from("&")
+        .BitOr => return String.from("|")
+        .BitXor => return String.from("^")
+        .ShiftLeft => return String.from("<<")
+        .ShiftRight => return String.from(">>")
+        .Equal => return String.from("==")
+        .NotEqual => return String.from("!=")
+        .Less => return String.from("<")
+        .LessEqual => return String.from("<=")
+        .Greater => return String.from(">")
+        .GreaterEqual => return String.from(">=")
+        .RangeExclusive => return String.from("..")
+        .RangeInclusive => return String.from("..=")
+    }
+    return String.from("?")
+}
+fun unaryOpText(op: HirUnaryOp) -> String {
+    match op {
+        .Negate => return String.from("-")
+        .LogicalNot => return String.from("!")
+        .BitwiseNot => return String.from("~")
+        .Dereference => return String.from("*")
+    }
+    return String.from("?")
+}
+fun appendExprList(mut out: String, state: SemaState, args: Vec<HirExprId>, depth: USize) {
+    for i in 0..args.len() {
+        if i != 0 { out.push(", ") }
+        out.push(exprSummary(state, args.at(i), depth + 1).view())
+    }
+}
+fun exprSummary(state: SemaState, exprId: HirExprId, depth: USize) -> String {
+    if exprId >= state.hir.exprs.len() || depth > 12 {
+        return String.from("?")
+    }
+    let expr = state.hir.exprs.at(exprId)
+    var out = String.empty()
+    match expr.kind {
+        .Literal => appendLiteral(mut out, expr.literal)
+        .GlobalConst => {
+            if expr.declId < state.hir.decls.len() {
+                let decl = state.hir.decls.at(expr.declId)
+                if decl.initExpr != noHirExpr && decl.initExpr != exprId {
+                    out.push(exprSummary(state, decl.initExpr, depth + 1).view())
+                    return move out
+                }
+                out.push(decl.qualifiedName.view())
+                return move out
+            }
+            out.push("const#")
+            out.pushFormat(expr.declId)
+        }
+        .StaticRef => {
+            if expr.declId < state.hir.decls.len() {
+                out.push("static ")
+                out.push(state.hir.decls.at(expr.declId).qualifiedName.view())
+            } else {
+                out.push("static#")
+                out.pushFormat(expr.declId)
+            }
+        }
+        .FuncRef => {
+            if expr.fnId < state.hir.functions.len() {
+                out.push("fn ")
+                out.push(state.hir.functions.at(expr.fnId).qualifiedName.view())
+            } else if expr.name.len() > 0 {
+                out.push("fn ")
+                out.push(expr.name.view())
+            } else {
+                out.push("fn#")
+                out.pushFormat(expr.fnId)
+            }
+        }
+        .Local => {
+            if expr.name.len() > 0 {
+                out.push(expr.name.view())
+            } else {
+                out.push("local#")
+                out.pushFormat(expr.localId)
+            }
+        }
+        .Unary => {
+            out.push(unaryOpText(expr.unaryOp).view())
+            out.push("(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .Binary => {
+            out.push("(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(" ")
+            out.push(binaryOpText(expr.binaryOp).view())
+            out.push(" ")
+            out.push(exprSummary(state, expr.rhs, depth + 1).view())
+            out.push(")")
+        }
+        .Assign => {
+            out.push("(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(" = ")
+            out.push(exprSummary(state, expr.rhs, depth + 1).view())
+            out.push(")")
+        }
+        .Call => {
+            if expr.callKind == HirCallKind.Builtin {
+                out.push("@builtin")
+            } else if expr.name.len() > 0 {
+                out.push(expr.name.view())
+            } else if expr.fnId < state.hir.functions.len() {
+                out.push(state.hir.functions.at(expr.fnId).qualifiedName.view())
+            } else {
+                out.push("call")
+            }
+            out.push("(")
+            appendExprList(mut out, state, expr.args, depth)
+            out.push(")")
+        }
+        .Field => {
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(".")
+            out.push(expr.name.view())
+        }
+        .Index => {
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push("[")
+            out.push(exprSummary(state, expr.rhs, depth + 1).view())
+            out.push("]")
+        }
+        .Tuple => {
+            out.push("(")
+            appendExprList(mut out, state, expr.args, depth)
+            out.push(")")
+        }
+        .Array => {
+            out.push("[")
+            appendExprList(mut out, state, expr.args, depth)
+            out.push("]")
+        }
+        .StructInit => {
+            out.push("struct ")
+            out.push(expr.name.view())
+            out.push("{{")
+            appendExprList(mut out, state, expr.args, depth)
+            out.push("}}")
+        }
+        .EnumInit => {
+            out.push("enum ")
+            out.push(expr.name.view())
+            out.push("(")
+            appendExprList(mut out, state, expr.args, depth)
+            out.push(")")
+        }
+        .Cast => {
+            out.push("cast(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(" as ")
+            appendType(mut out, state, expr.targetType, Vec::<HirGenericParam>.withCapacity(0))
+            out.push(")")
+        }
+        .Borrow => {
+            out.push("borrow(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .StringInterp => {
+            out.push("interp(")
+            appendExprList(mut out, state, expr.args, depth)
+            out.push(")")
+        }
+        .Closure => {
+            out.push("closure#")
+            out.pushFormat(expr.id)
+        }
+        .TableInit => {
+            out.push("table(")
+            appendExprList(mut out, state, expr.args, depth)
+            out.push(")")
+        }
+        .Block => {
+            out.push("block#")
+            out.pushFormat(expr.bodyId)
+            out.push("(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .If => {
+            out.push("if(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .Match => {
+            out.push("match#")
+            out.pushFormat(expr.id)
+        }
+        .Loop => {
+            out.push("loop#")
+            out.pushFormat(expr.bodyId)
+        }
+        .While => {
+            out.push("while(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .For => {
+            out.push("for(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .Break => {
+            out.push("break(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .Continue => out.push("continue")
+        .Return => {
+            out.push("return(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .Try => {
+            out.push("try(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .Await => {
+            out.push("await(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .IsPattern => {
+            out.push("is(")
+            out.push(exprSummary(state, expr.lhs, depth + 1).view())
+            out.push(")")
+        }
+        .Error => out.push("<error>")
+    }
+    return move out
+}
+pub fun declarationSignature(state: SemaState, decl: HirDecl) -> String {
+    var out = String.from(decl.name.view())
+    appendGenerics(mut out, state, decl.genericParams)
+    if decl.kind == HirDeclKind.Interface && decl.supertraits.len() > 0 {
+        var superNames = Vec::<String>.withCapacity(decl.supertraits.len())
+        for i in 0..decl.supertraits.len() {
+            let superId = decl.supertraits.at(i)
+            if superId < state.hir.decls.len() {
+                superNames.push(String.from(state.hir.decls.at(superId).qualifiedName.view()))
+            }
+        }
+        for i in 1..superNames.len() {
+            var j = i
+            while j > 0 && superNames.at(j - 1).view().cmp(superNames.at(j).view()) == Ordering.Greater {
+                superNames.swap(j - 1, j)
+                j -= 1
+            }
+        }
+        out.push(" : ")
+        for i in 0..superNames.len() {
+            if i != 0 { out.push(", ") }
+            out.push(superNames.at(i).view())
+        }
+    }
+    match decl.layoutKind {
+        .Auto => {}
+        .C => out.push(" @Layout(C)")
+        .Packed => out.push(" @Layout(Packed)")
+        .Transparent => out.push(" @Layout(Transparent)")
+        .CachePadded => out.push(" @Layout(CachePadded)")
+    }
+    if decl.alignBytes > 0 {
+        out.push(" align=")
+        out.pushFormat(decl.alignBytes)
+    }
+    if decl.isCopy { out.push(" copy") }
+    if decl.hasDestroyFn { out.push(" destroy") }
+    if decl.targetType != noHirType {
+        out.push(" = ")
+        appendType(mut out, state, decl.targetType, decl.genericParams)
+    }
+    if decl.kind == HirDeclKind.Const || decl.kind == HirDeclKind.Static {
+        if decl.initExpr != noHirExpr {
+            out.push(" := ")
+            out.push(exprSummary(state, decl.initExpr, 0).view())
+        }
+    }
+    for i in 0..decl.fields.len() {
+        let field = decl.fields.at(i)
+        out.push(" ")
+        if field.visibility == Visibility.Public {
+            out.push("pub ")
+        } else if field.visibility == Visibility.Package {
+            out.push("pkg ")
+        }
+        out.push(field.name.view())
+        out.push(": ")
+        appendType(mut out, state, field.typeId, decl.genericParams)
+    }
+    for i in 0..decl.variants.len() {
+        let variant = decl.variants.at(i)
+        out.push(" | ")
+        out.push(variant.name.view())
+        out.push("=")
+        out.pushFormat(variant.discriminant)
+        for j in 0..variant.fields.len() {
+            let field = variant.fields.at(j)
+            out.push(" ")
+            if field.visibility == Visibility.Public {
+                out.push("pub ")
+            } else if field.visibility == Visibility.Package {
+                out.push("pkg ")
+            }
+            out.push(field.name.view())
+            out.push(": ")
+            appendType(mut out, state, field.typeId, decl.genericParams)
+        }
+    }
+    appendSignatureAnnotations(mut out, decl.annotations, false)
+    return move out
+}

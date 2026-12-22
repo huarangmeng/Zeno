@@ -1,0 +1,214 @@
+// ============================================================================
+// Semantic analysis: type substitution and generic member materialization.
+// ============================================================================
+
+use zeno.hir.{
+    HirGenericArg, HirGenericArgKind, HirGenericParamKind, HirType, HirTypeId, HirTypeKind,
+    HirViewKind, mergeHirViewKinds, noHirDecl, noHirType
+}
+use zeno.sema.state.{InferBinding, SemaState, TypeSubst}
+use zeno.sema.support.{cloneHirGenericArgValue, cloneSourcePaths}
+use zeno.sema.typeInfer.{lookupInferBinding, setInferBinding}
+use zeno.sema.types.{
+    internHirType, makeNamedType, makeTypeShell, typeIsCopy, typeIsInferred, typeViewKind
+}
+
+pub fun ownerTypeBindings(state: SemaState, ownerTypeId: HirTypeId) -> Vec<InferBinding> {
+    var bindings = Vec::<InferBinding>.withCapacity(4)
+    if ownerTypeId == noHirType || ownerTypeId >= state.hir.types.len() {
+        return move bindings
+    }
+    let owner = state.hir.types.at(ownerTypeId)
+    if owner.kind != HirTypeKind.Named || owner.declId == noHirDecl ||
+        owner.declId >= state.hir.decls.len() {
+        return move bindings
+    }
+    let decl = state.hir.decls.at(owner.declId)
+    var argIndex: USize = 0
+    for g in 0..decl.genericParams.len() {
+        let parameter = decl.genericParams.at(g)
+        if parameter.kind != HirGenericParamKind.Type {
+            continue
+        }
+        while argIndex < owner.genericArgs.len() &&
+            owner.genericArgs.at(argIndex).kind != HirGenericArgKind.Type {
+            argIndex += 1
+        }
+        if argIndex < owner.genericArgs.len() && parameter.typeId != noHirType &&
+            typeIsInferred(state, parameter.typeId) {
+            let placeholder = state.hir.types.at(parameter.typeId)
+            let argumentType = owner.genericArgs.at(argIndex).typeId
+            if argumentType != noHirType {
+                setInferBinding(mut bindings, placeholder.inferVar, argumentType)
+            }
+        }
+        argIndex += 1
+    }
+    return move bindings
+}
+pub fun substituteOwnerMemberType(
+    mut state: SemaState,
+    ownerTypeId: HirTypeId,
+    memberTypeId: HirTypeId,
+) -> HirTypeId {
+    if ownerTypeId == noHirType || ownerTypeId >= state.hir.types.len() || memberTypeId == noHirType {
+        return memberTypeId
+    }
+    let bindings = ownerTypeBindings(state, ownerTypeId)
+    if bindings.len() == 0 {
+        return memberTypeId
+    }
+    return substituteType(mut state, memberTypeId, bindings)
+}
+pub fun materializeGenericMemberTypes(mut state: SemaState) {
+    var typeIndex: USize = 0
+    while typeIndex < state.hir.types.len() {
+        let ty = state.hir.types.at(typeIndex)
+        if ty.kind == HirTypeKind.Named && ty.declId != noHirDecl &&
+            ty.declId < state.hir.decls.len() && ty.genericArgs.len() > 0 {
+            let decl = state.hir.decls.at(ty.declId)
+            if decl.genericParams.len() > 0 {
+                let bindings = ownerTypeBindings(state, typeIndex)
+                if bindings.len() > 0 {
+                    for f in 0..decl.fields.len() {
+                        let memberType = decl.fields.at(f).typeId
+                        let concrete = substituteType(mut state, memberType, bindings)
+                        if concrete != memberType {
+                            state.hir.addTypeMember(typeIndex, memberType, concrete)
+                        }
+                    }
+                    for v in 0..decl.variants.len() {
+                        let variant = decl.variants.at(v)
+                        for f in 0..variant.fields.len() {
+                            let memberType = variant.fields.at(f).typeId
+                            let concrete = substituteType(mut state, memberType, bindings)
+                            if concrete != memberType {
+                                state.hir.addTypeMember(typeIndex, memberType, concrete)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        typeIndex += 1
+    }
+}
+pub fun substituteType(
+    mut state: SemaState,
+    typeId: HirTypeId,
+    bindings: Vec<InferBinding>,
+) -> HirTypeId {
+    if typeId == noHirType || typeId >= state.hir.types.len() {
+        return typeId
+    }
+    let kind = state.hir.types.at(typeId).kind
+    if kind == HirTypeKind.Inferred {
+        let inferVar = state.hir.types.at(typeId).inferVar
+        match lookupInferBinding(bindings, inferVar) {
+            Some(bound) => return bound
+            None => return typeId
+        }
+    }
+    var changed = false
+    let genericArgCount = state.hir.types.at(typeId).genericArgs.len()
+    var newArgs = Vec::<HirGenericArg>.withCapacity(genericArgCount)
+    for i in 0..genericArgCount {
+        let argKind = state.hir.types.at(typeId).genericArgs.at(i).kind
+        let origArgType = state.hir.types.at(typeId).genericArgs.at(i).typeId
+        var copied = cloneHirGenericArgValue(state.hir.types.at(typeId).genericArgs.at(i))
+        if argKind == HirGenericArgKind.Type && origArgType != noHirType {
+            let substituted = substituteType(mut state, origArgType, bindings)
+            if substituted != origArgType {
+                changed = true
+                copied.typeId = substituted
+            }
+        }
+        newArgs.push(move copied)
+    }
+    let elementCount = state.hir.types.at(typeId).elements.len()
+    var newElements = Vec::<HirTypeId>.withCapacity(elementCount)
+    for i in 0..elementCount {
+        let origElem = state.hir.types.at(typeId).elements.at(i)
+        let substituted = substituteType(mut state, origElem, bindings)
+        if substituted != origElem {
+            changed = true
+        }
+        newElements.push(substituted)
+    }
+    let origInner = state.hir.types.at(typeId).innerType
+    var newInner = origInner
+    if origInner != noHirType {
+        newInner = substituteType(mut state, origInner, bindings)
+        if newInner != origInner {
+            changed = true
+        }
+    }
+    if !changed {
+        return typeId
+    }
+    let span = state.hir.types.at(typeId).span
+    let declId = state.hir.types.at(typeId).declId
+    if kind == HirTypeKind.Named {
+        return makeNamedType(mut state, declId, newArgs, span)
+    }
+    var rebuilt = makeTypeShell(span, kind)
+    rebuilt.primitive = state.hir.types.at(typeId).primitive
+    rebuilt.declId = declId
+    rebuilt.genericArgs = move newArgs
+    rebuilt.elements = move newElements
+    rebuilt.innerType = newInner
+    rebuilt.arrayLength = state.hir.types.at(typeId).arrayLength
+    rebuilt.isMutable = state.hir.types.at(typeId).isMutable
+    rebuilt.returnMode = state.hir.types.at(typeId).returnMode
+    rebuilt.hasExplicitFrom = state.hir.types.at(typeId).hasExplicitFrom
+    rebuilt.returnSources = cloneSourcePaths(state.hir.types.at(typeId).returnSources)
+    rebuilt.viewKind = state.hir.types.at(typeId).viewKind
+    rebuilt.isCopy = state.hir.types.at(typeId).isCopy
+    rebuilt.inferVar = state.hir.types.at(typeId).inferVar
+    if kind == HirTypeKind.Tuple || kind == HirTypeKind.Array ||
+        kind == HirTypeKind.Slice || kind == HirTypeKind.MutSlice {
+        rebuildTypeFacts(mut state, mut rebuilt)
+    }
+    return internHirType(mut state, move rebuilt)
+}
+fun rebuildTypeFacts(mut state: SemaState, mut ty: HirType) {
+    if ty.kind == HirTypeKind.Tuple {
+        var copyFlag = true
+        var viewKind = HirViewKind.None
+        for i in 0..ty.elements.len() {
+            if !typeIsCopy(state, ty.elements.at(i)) {
+                copyFlag = false
+            }
+            viewKind = mergeHirViewKinds(viewKind, typeViewKind(state, ty.elements.at(i)))
+        }
+        ty.isCopy = copyFlag
+        ty.viewKind = viewKind
+    } else if ty.kind == HirTypeKind.Array {
+        ty.isCopy = typeIsCopy(state, ty.innerType)
+        ty.viewKind = typeViewKind(state, ty.innerType)
+    } else if ty.kind == HirTypeKind.Slice {
+        ty.isCopy = true
+        ty.viewKind = .Shared
+    } else if ty.kind == HirTypeKind.MutSlice {
+        ty.isCopy = false
+        ty.viewKind = .Exclusive
+    }
+}
+pub fun lookupTypeSubst(subst: Vec<TypeSubst>, name: Text) -> Option<HirTypeId> {
+    for i in 0..subst.len() {
+        if subst.at(i).name.view() == name {
+            return Some(subst.at(i).typeId)
+        }
+    }
+    return None
+}
+pub fun cloneTypeSubst(subst: Vec<TypeSubst>) -> Vec<TypeSubst> {
+    var result = Vec::<TypeSubst>.withCapacity(subst.len())
+    for i in 0..subst.len() {
+        result.push(TypeSubst {
+            name: String.from(subst.at(i).name.view()),
+            typeId: subst.at(i).typeId,
+        })
+    }
+    return move result
+}

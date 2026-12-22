@@ -1,34 +1,35 @@
 # `compiler/` AI 指南（纯 Zeno 自举编译器 `zeno`）
 
-`compiler/` 是正式的纯 Zeno 编译器包（`Zeno.toml`：`name = "zeno"`, `kind = "application"`, `profile = "hosted"`, 全 `[trust]` 均为 `false` —— 编译器本体不使用 `trust`/`extern "C"`）。共 56 个 `.zn` 文件（14 个顶层文件 + 6 个内部阶段目录），前端到后端全部采用扁平 Arena 索引结构，直出确定性文本 LLVM IR（`.ll`）并调用外部 `clang` 编译链接。
+`compiler/` 是正式的纯 Zeno 编译器包（`Zeno.toml`：`name = "zeno"`, `kind = "application"`, `profile = "hosted"`, 全 `[trust]` 均为 `false` —— 编译器本体不使用 `trust`/`extern "C"`）。前端到后端全部采用扁平 Arena 索引结构，直出确定性文本 LLVM IR（`.ll`）并调用外部 `clang` 编译链接。
 
 ## 1. 编译流水线总览
 
 ```text
-main.zn (CLI 分发)
+main.zn (CLI 解析与分发)
   ├─ manifest-check ──▶ toml.zn ──▶ manifest.zn
-  ├─ package-check  ──▶ toml.zn ──▶ manifest.zn ──▶ package.zn (Zeno.lock / 依赖图)
+  ├─ package-check  ──▶ toml.zn ──▶ manifest.zn ──▶ driver/dependencyGraph.zn (Zeno.lock / 依赖图)
   ├─ layout-check / incremental-check ──▶ cli/{layoutCmd,incrementalCmd}.zn
-  └─ check / api / test / build
+  └─ check / api / test / build ──▶ session/run.zn (Compilation Session)
+       ├─ session/snapshot.zn (不可变输入快照：清单/锁文件/包图)
+       ├─ driver/queryCache.zn + cli/checkState.zn (局部复查查询缓存)
        1. lex.zn + parse.zn (+ parse/*)         ──▶ ast.zn (AstArena / SourceFile)
        2. resolve.zn (+ resolve/*)              ──▶ hir.zn (ResolvedPackage)
        3. sema.zn (+ sema/*)                    ──▶ hir.zn (HirModule + PublicApiSummary)
        4. lowerMir.zn (+ lowerMir/*)            ──▶ mir.zn (MirModule)
-       5. emitLlvm.zn (+ llvm/*)                ──▶ 文本 .ll (内建 shim + runtime.* 声明)
-       6. cli/options.zn::runToolchain          ──▶ clang -x ir + ZENO_RUNTIME_LIB
+       5. session/emit.zn + emitLlvm.zn (+ llvm/*) + backend/layoutAbi.zn ──▶ 文本 .ll
+       6. backend/link.zn + driver/buildState.zn ──▶ clang -x ir + ZENO_RUNTIME_LIB
 ```
 
-## 2. 源码地图（顶层 + 6 个内部阶段）
+## 2. 源码地图
 
 ### 2.1 顶层文件（`src/`）
 
 | 文件 | 职责 | 关键导出 |
 | --- | --- | --- |
-| `main.zn` | CLI 入口与子命令分发（`check`/`build`/`test`/`api`/`manifest-check`/`package-check`/`layout-check`/`incremental-check`） | `main` |
+| `main.zn` | CLI 参数解析与子命令分发（`check`/`build`/`test`/`api`/`manifest-check`/`package-check`/`layout-check`/`incremental-check`） | `main` |
 | `diag.zn` | `FileTable`、`Span`、`Diagnostic`、`ErrorCode`（`E0001`–`E9003`）、文本/JSON Lines 渲染与稳定排序 | `makeError`, `sortDiagnostics`, `diagnosticToJson` |
-| `toml.zn` | 独立零依赖 TOML 解析器（供 `manifest`/`package`/`cli` 共用） | `parseToml`, `TomlDocument` |
+| `toml.zn` | 独立零依赖 TOML 解析器（供 `manifest`/`dependencyGraph`/`cli` 共用） | `parseToml`, `TomlDocument` |
 | `manifest.zn` | `Zeno.toml` 校验（target triple/profile、分配器、panic/oom、`[trust]`） | `parseManifestFile`, `Manifest` |
-| `package.zn` | 本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验（远程依赖报 `E9002`） | `checkPackage`, `parseLockfileText` |
 | `lex.zn` | UTF-8 词法分析器（字节/行/列位置、字符串插值切分、`//!`/`///` 文档注释） | `lexSource`, `TokenKind` |
 | `ast.zn` | 扁平 `AstArena` 与所有 AST 节点/类型/模式/语句/声明定义 | `AstArena`, `SourceFile`, `NodeId` |
 | `hir.zn` | 跨阶段契约：`ResolvedPackage`、`HirModule`、效果位掩码、`PublicApiSummary` | `HirModule`, `ResolvedPackage`, `SemaResult` |
@@ -37,35 +38,37 @@ main.zn (CLI 分发)
 
 ### 2.2 内部阶段目录速查（`src/<stage>/`）
 
-- **`src/cli/`**（4 文件）：
-  - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、`resolveClangPath`（`--clang` → `ZENO_LLVM_CLANG` → `clang`）、`resolveRuntimeLibrary`（`ZENO_RUNTIME_LIB` → 可执行文件同目录/`../lib`/`out/{bootstrap,release,dev}` 自动探测）、`runToolchain`（纯 Zeno 链接，绝不加 `-lc++`）。
+- **`src/session/`**：`snapshot.zn`（不可变输入快照：清单/锁文件/依赖图）、`run.zn`（`check`/`build`/`test`/`api` 会话编排与 `parseUsizeDigits`）、`emit.zn`（`compileProduct`：MIR → LLVM 发射 → 工具链）。
+- **`src/driver/`**：`dependencyGraph.zn`（原 `package.zn`，本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`queryCache.zn`（`check --changed` 的 `bodyRanges`/probe/publish/事实恢复与编码）、`buildState.zn`（阶段计时 `elapsed`、`explain`、缓存/驱动路径与产物接收校验）。
+- **`src/backend/`**：`reachability.zn`（入口/导出/析构/虚表 + MIR 操作数可达性）、`layoutAbi.zn`（原 `llvm/layout.zn`，类型尺寸/对齐/ABI 布局）、`link.zn`（`runToolchain`、目标参数与运行时库解析，绝不加 `-lc++`）、`codegenUnits.zn`（Dev 分组决策）。
+- **`src/cli/`**：
+  - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、默认输出路径与文件读写辅助。
+  - `checkState.zn`：遮罩流程编排（转发 `driver/queryCache.zn` 协议）。
   - `tomlHelpers.zn`：三引号 TOML 预处理、`expected-error` 标记提取与 JSON 组装。
   - `layoutCmd.zn` / `incrementalCmd.zn`：实现 `layout-check` 与 `incremental-check` 结构化检查命令（输出 `schemaVersion: 1` JSON）。
 
-- **`src/parse/`**（5 文件，门面 `parse.zn`）：
+- **`src/parse/`**（门面 `parse.zn`）：
   - `cursor.zn`（`Parser` 状态、优先级表、Arena 写入与错误恢复）、`items.zn`（文件/`use`/顶层项）、`stmts.zn`（块/语句/模式）、`expr.zn`（Pratt 表达式/`await`/闭包/插值/`hole`/`match`/`loop`）、`types.zn`（类型/泛型/注解/`-> [mut] T from`）。
   - **关键规则**：`//!` 只能位于文件顶部；`///` 必须写在 `@Annotation` 之前且不能挂在 `use`/块内/文件尾。
 
-- **`src/resolve/`**（6 文件，门面 `resolve.zn`）：
-  - 执行序：`types.zn::discoverBuiltinRoot`（向上最多 16 层找 `lib/zeno/{core,alloc,std}`）→ `loader.zn`（仅收集 `.zn`、校验小驼峰与大小写冲突；`zeno test <dir>` 时额外递归发现同级 `tests/**/*.zn` 作为独立黑盒测试包 `tests`）→ `imports.zn`（`use` 解析、环检测 `E0103`、拓扑排序）→ `symbols.zn`（全局符号表、`builtinRoleFor`、Prelude、`impl` 目标）→ `scopes.zn`（模块作用域、入口 `main.main` 与 `example`）→ `verify.zn`（`E0201`/`E0202` 名称与可见性）。
+- **`src/resolve/`**（门面 `resolve.zn`）：
+  - 执行序：`types.zn::discoverBuiltinRoot`（向上最多 16 层找 `lib/zeno/{core,alloc,std}`）→ `loader.zn`（仅收集 `.zn`、校验小驼峰与大小写冲突；`zeno test <dir>` 时额外递归发现同级 `tests/**/*.zn` 作为独立黑盒测试包 `tests`）→ `declIndex.zn`（模块无关声明计划 `collectItemPlans`）→ `imports.zn`（`use` 解析、环检测 `E0103`、拓扑排序）→ `symbols.zn`（全局符号表、`builtinRoleFor`、Prelude、`impl` 目标）→ `scopes.zn`（模块作用域、入口 `main.main` 与 `example`）→ `verify.zn`（`E0201`/`E0202` 名称与可见性）。
 
-- **`src/sema/`**（11 文件，门面 `sema.zn`，体量最大 ~14.4k 行）：
-  - **6-Pass 流水线**：
-    1. `decls.zn`：合成原语与全模块类型壳（防前向引用）；
-    2. `decls.zn` + `annotations.zn`：补全结构体/枚举/接口/实现/函数/常量，校验注解与 `@Layout`；
-    3. `body.zn`（4,972 行）+ `context.zn` + `lookup.zn`：函数体与常量降级、类型推导统一、所有权 move、借用/视图/NLL、`from` 来源路径、`MapSlot` 事实与 `trust`；
-    4. `mono.zn`：工作队列驱动的泛型单态化与重分配安全 HIR 克隆；
-    5. `effects.zn`：调用图单调不动点效果传播（跳过 `builtin` 模块检查）、接口 `@May` 封闭世界检查、线性合同事实蕴含/冲突证明；
-    6. `api.zn`：`PublicApiSummary`、`example` 收尾与诊断排序。
-  - 辅助文件：`state.zn`（`SemaState`/`BodyContext`/`FnMeta`/效果掩码）、`types.zn`（类型驻留/替换/合一/自动投影）、`symbols.zn`（符号与 AST 类型降级、`@Export` 提取）。
-  - **`body.zn` 快速跳转**：表达式与枚举（`lowerEnumVariantValue` / `lowerExpr` / `lowerNameExpr` / `lowerFieldValueExpr` / `lowerBinaryExpr`）→ 传播/异步/访问（`lowerTryExpr` / `lowerAwaitExpr` / `lowerAccessExpr`）→ 闭包与字面量（`lowerClosureExpr` / `lowerStructLiteralExpr` / `lowerTableLiteralExpr`）→ 调用链（`lowerBuiltinFunctionCall` / `lowerDirectFunctionCall` / `lowerMethodCallWithInfo` / `lowerIndirectCall` / `lowerCallWithCalleeAndGenerics`）→ 控制流与语句（`lowerIfExpr` / `lowerMatchExpr` / `lowerLoopExpr` / `lowerBlockExpr` / `lowerStatementInto`）→ 入口（`lowerPendingBodies` / `lowerPendingConsts`）。
+- **`src/sema/`**（门面 `sema.zn`，依赖图无环，按层收敛）：
+  - **状态与基础**：`state.zn`（`SemaState`/`BodyContext`/`FnMeta`/`MethodInfo`/`EffectBound` 等结构）、`support.zn`（诊断、克隆、llvm 符号命名、效果位与模块切换辅助）。
+  - **类型层**：`types.zn`（类型驻留/构造/查询与基础类型判断）、`typeOps.zn`（类型替换与泛型成员物化）、`typeInfer.zn`（推导绑定/合一/兼容性）、`typeBounds.zn`（泛型约束与结构化类型模式）、`literals.zn`（字面量降级与数值等级/窄化判断）。
+  - **符号与声明辅助**：`symbols.zn`（符号/字段/命名空间查找）、`astTypes.zn`（AST 类型与泛型参数降级、HIR 常量/表达式构造）、`annotations.zn`（注解降级/查询/渲染）、`declChecks.zn`（注解与 `@Layout` 声明校验）、`provenance.zn`（返回来源与 `from`/`returnMode`）。
+  - **声明阶段**：`declTypes.zn`（原语合成、类型壳、结构体/枚举/类型别名填充）、`declMembers.zn`（函数/接口方法/`impl`/外部函数/常量/`example` 注册）、`decls.zn`（`newSemaState` 与两趟声明扫描编排）。
+  - **函数体与检查**：`expr.zn`（唯一递归 AST→HIR 表达式/语句降级核心，保留全部 `lower*` 入口）、`locals.zn`（作用域、局部绑定与 `BodyContext`）、`ownership.zn`（move 状态快照与局部 place 命名）、`borrow.zn`（视图冲突/NLL）、`method.zn`（方法/接口层次解析、错误转换与迭代元素类型）、`call.zn`（调用参数/泛型检查、move 实参与调用效果记录）、`effectBounds.zn`（`hasSlot` 前后置事实）、`builtins.zn`（内建调用名识别与结果封装）、`patterns.zn`（模式降级）。
+  - **单态化与收尾**：`instances.zn`（泛型实例绑定、枚举变体类型与单态实例创建）、`cloneHir.zn`（重分配安全 HIR 克隆）、`mono.zn`（单态化工作队列）、`effects.zn`（调用图效果不动点与接口 `@May` 上界）、`contractFacts.zn`（线性合同事实规范化/蕴含/冲突证明）、`contracts.zn`（合同语句遍历与 `@Requires`/`@Ensures` 检查）、`signatures.zn`（规范签名与效果文本）、`canonicalSummary.zn`（`PublicApiSummary` 构造）、`finalize.zn`（`completePackage`、`example` 收尾与诊断排序）。
+  - **重要约束**：跨阶段契约仍由 `sema.zn` 只导出 `checkAndLowerPackage`/`prepareDeclarations`/`finishPackage`；`expr.zn` 之外模块不得调用递归降级函数，新增依赖须保持上述分层方向无环。
 
-- **`src/lowerMir/`**（5 文件，门面 `lowerMir.zn`）：
-  - `context.zn`（`MirLowerContext`、Drop 作用域栈、CFG 原语）、`driver.zn`（单函数降级与 `zeno test` 入口 `synthesizeTestHarness`）、`control.zn`（`let`/控制流/3 种 `for` 形态/`?` 与退出清理边）、`expr.zn`（运算/短路/调用/聚合）、`places.zn`（`MirPlace` 自动投影、操作数与模式匹配）。
+- **`src/lowerMir/`**（门面 `lowerMir.zn`）：
+  - `context.zn`（`MirLowerContext`、Drop 作用域栈、CFG 原语）、`driver.zn`（单函数降级与 `zeno test` 入口 `synthesizeTestHarness`）、`control.zn`（`let`/控制流/3 种 `for` 形态/`?` 与退出清理边）、`expr.zn`（运算/短路/调用/聚合）、`places.zn`（`MirPlace` 自动投影、操作数与模式匹配）、`verify.zn`（CFG/调用边验证；可达性在 `backend/reachability.zn`）。
   - **关键标记**：`MirLocal.borrowPosition` 与 `MirLocal.passByPtr` 由本阶段设置并由 `llvm/` 消费。
 
-- **`src/llvm/`**（11 文件，门面 `emitLlvm.zn`）：
-  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `vectorLlvm` / `boxLlvm` / `commandStateLlvm`；标准库 `String`/`Map`/`Set` 为纯 Zeno 实现，无对应结构体常量或运行时模块）、`layout.zn`（类型字符串与尺寸/对齐）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim；`buildStringShim` 仅保留 `String.pushFormat` 基础类型格式化桥）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
+- **`src/llvm/`**（门面 `emitLlvm.zn`）：
+  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `vectorLlvm` / `boxLlvm` / `commandStateLlvm`；标准库 `String`/`Map`/`Set` 为纯 Zeno 实现，无对应结构体常量或运行时模块）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim；`buildStringShim` 仅保留 `String.pushFormat` 基础类型格式化桥）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
 
 ## 3. 诊断错误码速查（权威定义见 `src/diag.zn`）
 

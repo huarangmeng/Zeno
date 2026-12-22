@@ -1,0 +1,295 @@
+// ============================================================================
+// Semantic analysis: local scopes, bindings, and body contexts.
+// ============================================================================
+
+use zeno.diag.Span
+use zeno.hir.{
+    HirAccessMode, HirEffectBits, HirFnId, HirGenericArgKind, HirGenericParam, HirGenericParamKind,
+    HirLocalId, HirLocalInfo, HirSourcePath, HirTrustLevel, HirTypeId, HirTypeKind, HirViewKind,
+    ResolvedPackage, addEffect, effectNone, noHirDecl, noHirFn, noHirType
+}
+use zeno.sema.state.{BodyContext, FnMeta, LocalBinding, ReturnPathRecord, SemaState, TypeSubst}
+use zeno.sema.support.{cloneHirGenericParams, cloneSourcePaths, cloneStringArray, cloneTypeIds}
+use zeno.sema.types.typeViewKind
+
+pub fun cloneLocalInfo(local: HirLocalInfo) -> HirLocalInfo {
+    return HirLocalInfo {
+        id: local.id,
+        name: String.from(local.name.view()),
+        typeId: local.typeId,
+        isMutable: local.isMutable,
+        isParam: local.isParam,
+        isSelf: local.isSelf,
+        access: local.access,
+        viewKind: local.viewKind,
+        span: local.span,
+    }
+}
+pub struct LocalRef {
+    pub scopeIndex: USize
+    pub bindingIndex: USize
+}
+fun copyLocalBinding(binding: LocalBinding) -> LocalBinding {
+    return LocalBinding {
+        name: String.from(binding.name.view()),
+        localId: binding.localId,
+        typeId: binding.typeId,
+        isMutable: binding.isMutable,
+        isParam: binding.isParam,
+        isSelf: binding.isSelf,
+        paramIndex: binding.paramIndex,
+        access: binding.access,
+        viewKind: binding.viewKind,
+        guardSourced: binding.guardSourced,
+        localOwnedSource: binding.localOwnedSource,
+        borrowParamIndex: binding.borrowParamIndex,
+        borrowLocal: binding.borrowLocal,
+        borrowFieldPath: cloneStringArray(binding.borrowFieldPath),
+        moved: binding.moved,
+        initialized: binding.initialized,
+        span: binding.span,
+    }
+}
+pub fun ctxPushScope(mut ctx: BodyContext) {
+    ctx.scopes.push(Vec::<LocalBinding>.withCapacity(8))
+}
+pub fun ctxPopScope(mut ctx: BodyContext) {
+    if ctx.scopes.len() > 0 {
+        let removed = ctx.scopes.pop()
+    }
+}
+pub fun ctxFindLocal(ctx: BodyContext, name: Text) -> Option<LocalRef> {
+    var s = ctx.scopes.len()
+    while s > 0 {
+        s -= 1
+        let scope = ctx.scopes.at(s)
+        var b = scope.len()
+        while b > 0 {
+            b -= 1
+            if scope.at(b).name.view() == name {
+                return Some(LocalRef {
+                    scopeIndex: s,
+                    bindingIndex: b,
+                })
+            }
+        }
+    }
+    return None
+}
+pub fun ctxGetLocal(ctx: BodyContext, ref: LocalRef) -> LocalBinding {
+    return copyLocalBinding(ctx.scopes.at(ref.scopeIndex).at(ref.bindingIndex))
+}
+pub fun ctxAddLocalBinding(mut ctx: BodyContext, move binding: LocalBinding) {
+    if ctx.scopes.len() == 0 {
+        ctxPushScope(mut ctx)
+    }
+    var scope = ctx.scopes.atMut(ctx.scopes.len() - 1)
+    scope.push(move binding)
+}
+pub fun ctxAllocateLocal(
+    mut state: SemaState,
+    mut ctx: BodyContext,
+    name: Text,
+    typeId: HirTypeId,
+    isMutable: Bool,
+    isParam: Bool,
+    isSelf: Bool,
+    access: HirAccessMode,
+    viewKind: HirViewKind,
+    span: Span,
+) -> HirLocalId {
+    let id = ctx.nextLocal
+    ctx.nextLocal += 1
+    ctx.locals.push(HirLocalInfo {
+        id: id,
+        name: String.from(name),
+        typeId: typeId,
+        isMutable: isMutable,
+        isParam: isParam,
+        isSelf: isSelf,
+        access: access,
+        viewKind: viewKind,
+        span: span,
+    })
+    return id
+}
+fun typeSubstContainsName(subst: Vec<TypeSubst>, name: Text) -> Bool {
+    for i in 0..subst.len() {
+        if subst.at(i).name.view() == name {
+            return true
+        }
+    }
+    return false
+}
+pub fun makeBodyContext(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    meta: FnMeta,
+    blockSpan: Span,
+) -> BodyContext {
+    var subst = Vec::<TypeSubst>.withCapacity(meta.genericParams.len() + 1)
+    for i in 0..meta.genericParams.len() {
+        subst.push(TypeSubst {
+            name: String.from(meta.genericParams.at(i).name.view()),
+            typeId: meta.genericParams.at(i).typeId,
+        })
+    }
+    if meta.receiverType != noHirType {
+        subst.push(TypeSubst {
+            name: String.from("Self"),
+            typeId: meta.receiverType,
+        })
+        if meta.receiverType < state.hir.types.len() {
+            let receiverTy = state.hir.types.at(meta.receiverType)
+            if receiverTy.kind == HirTypeKind.Named && receiverTy.declId != noHirDecl &&
+                receiverTy.declId < state.hir.decls.len() {
+                let ownerDecl = state.hir.decls.at(receiverTy.declId)
+                var argIndex: USize = 0
+                for g in 0..ownerDecl.genericParams.len() {
+                    let parameter = ownerDecl.genericParams.at(g)
+                    if parameter.kind != HirGenericParamKind.Type {
+                        continue
+                    }
+                    while argIndex < receiverTy.genericArgs.len() &&
+                        receiverTy.genericArgs.at(argIndex).kind != HirGenericArgKind.Type {
+                        argIndex += 1
+                    }
+                    if argIndex < receiverTy.genericArgs.len() &&
+                        !typeSubstContainsName(subst, parameter.name.view()) {
+                        subst.push(TypeSubst {
+                            name: String.from(parameter.name.view()),
+                            typeId: receiverTy.genericArgs.at(argIndex).typeId,
+                        })
+                    }
+                    argIndex += 1
+                }
+            }
+        }
+    }
+    var locals = Vec::<HirLocalInfo>.withCapacity(8)
+    let fn = state.hir.functions.at(meta.fnId)
+    for i in 0..fn.locals.len() {
+        locals.push(cloneLocalInfo(fn.locals.at(i)))
+    }
+    var ctx = BodyContext {
+        fnId: meta.fnId,
+        returnType: meta.returnType,
+        returnMode: meta.returnMode,
+        hasExplicitFrom: meta.hasExplicitFrom,
+        isAsync: meta.isAsync,
+        isTrusted: meta.trustLevel == HirTrustLevel.Trusted,
+        genericParams: cloneHirGenericParams(meta.genericParams),
+        subst: move subst,
+        scopes: Vec::<Vec<LocalBinding>>.withCapacity(4),
+        locals: move locals,
+        nextLocal: fn.locals.len(),
+        selfType: meta.receiverType,
+        selfDecl: meta.ownerDecl,
+        loopBreakTypes: Vec::<HirTypeId>.withCapacity(2),
+        trustDepth: 0,
+        paramNames: cloneStringArray(meta.paramNames),
+        paramTypes: cloneTypeIds(meta.paramTypes),
+        returnSources: cloneSourcePaths(meta.returnSources),
+        calls: Vec::<HirFnId>.withCapacity(8),
+        callSpans: Vec::<Span>.withCapacity(8),
+        externalCalls: Vec::<String>.withCapacity(2),
+        directEffects: effectNone,
+        directEffectSpans: Vec::<Span>.withCapacity(4),
+        directEffectBits: Vec::<HirEffectBits>.withCapacity(4),
+        hasSlotFacts: Vec::<String>.withCapacity(4),
+        returnPaths: Vec::<ReturnPathRecord>.withCapacity(4),
+        bodyEndByte: blockSpan.end.byte,
+    }
+    ctxPushScope(mut ctx)
+    var paramIndex: USize = 0
+    while paramIndex < fn.params.len() {
+        let parameter = fn.params.at(paramIndex)
+        var bindingView = selfTypeOrBindingType(state, parameter.typeId)
+        var paramBinding = LocalBinding {
+            name: String.from(parameter.name.view()),
+            localId: parameter.localId,
+            typeId: parameter.typeId,
+            isMutable: parameter.access == HirAccessMode.ReadWrite ||
+                parameter.access == HirAccessMode.Move,
+            isParam: true,
+            isSelf: parameter.isSelf,
+            paramIndex: paramIndex,
+            access: parameter.access,
+            viewKind: typeViewKind(state, parameter.typeId),
+            guardSourced: false,
+            localOwnedSource: false,
+            borrowParamIndex: paramIndex,
+            borrowLocal: parameter.localId,
+            borrowFieldPath: Vec::<String>.withCapacity(0),
+            moved: false,
+            initialized: true,
+            span: parameter.span,
+        }
+        ctxAddLocalBinding(mut ctx, move paramBinding)
+        paramIndex += 1
+    }
+    return move ctx
+}
+fun selfTypeOrBindingType(state: SemaState, typeId: HirTypeId) -> HirTypeId {
+    return typeId
+}
+pub fun finishBodyContext(
+    mut state: SemaState,
+    move ctx: BodyContext,
+) {
+    let fnId = ctx.fnId
+    var fn = state.hir.functionMut(fnId)
+    fn.locals = move ctx.locals
+    var metaIndex = fnId
+    if metaIndex < state.fnMetas.len() {
+        var meta = state.fnMetas.atMut(metaIndex)
+        meta.calls = move ctx.calls
+        meta.callSpans = move ctx.callSpans
+        meta.externalCalls = move ctx.externalCalls
+        meta.directEffects = ctx.directEffects
+        meta.directEffectSpans = move ctx.directEffectSpans
+        meta.directEffectBits = move ctx.directEffectBits
+    }
+}
+pub fun ctxAddDirectEffect(mut ctx: BodyContext, bits: HirEffectBits, span: Span) {
+    ctx.directEffects = addEffect(ctx.directEffects, bits)
+    ctx.directEffectBits.push(bits)
+    ctx.directEffectSpans.push(span)
+}
+pub fun makeEmptyConstContext(
+    mut state: SemaState,
+    declaredType: HirTypeId,
+    span: Span,
+) -> BodyContext {
+    var ctx = BodyContext {
+        fnId: noHirFn,
+        returnType: declaredType,
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        isAsync: false,
+        isTrusted: false,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        subst: Vec::<TypeSubst>.withCapacity(0),
+        scopes: Vec::<Vec<LocalBinding>>.withCapacity(1),
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        nextLocal: 0,
+        selfType: noHirType,
+        selfDecl: noHirDecl,
+        loopBreakTypes: Vec::<HirTypeId>.withCapacity(0),
+        trustDepth: 0,
+        paramNames: Vec::<String>.withCapacity(0),
+        paramTypes: Vec::<HirTypeId>.withCapacity(0),
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        calls: Vec::<HirFnId>.withCapacity(2),
+        callSpans: Vec::<Span>.withCapacity(2),
+        externalCalls: Vec::<String>.withCapacity(0),
+        directEffects: effectNone,
+        directEffectSpans: Vec::<Span>.withCapacity(2),
+        directEffectBits: Vec::<HirEffectBits>.withCapacity(2),
+        hasSlotFacts: Vec::<String>.withCapacity(0),
+        returnPaths: Vec::<ReturnPathRecord>.withCapacity(0),
+        bodyEndByte: 0,
+    }
+    ctxPushScope(mut ctx)
+    return move ctx
+}

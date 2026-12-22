@@ -1,6 +1,6 @@
 # `lib/zeno/` AI 指南（内建标准库 `core` / `alloc` / `std`）
 
-`lib/zeno/` 存放编译器自动发现并加载的 3 个内建标准库包（`compiler/src/resolve/types.zn::discoverBuiltinRoot` 自动向上搜索 `lib/zeno/{core,alloc,std}`）。共 30 个 `.zn` 文件，采用三层能力隔离设计：
+`lib/zeno/` 存放编译器自动发现并加载的 3 个内建标准库包（`compiler/src/resolve/types.zn::discoverBuiltinRoot` 自动向上搜索 `lib/zeno/{core,alloc,std}`）。采用三层能力隔离设计：
 
 | 包 | 目标 Profile | 依赖 | 文件数 | 角色 | 子指南 |
 | --- | --- | --- | --- | --- | --- |

@@ -47,6 +47,46 @@ def api_cases(zeno, root):
     src.write_text(after + "\n@NoPanic\nfun caller(x: I32) -> I32 { return compute(x) }\n")
     assert "E0306" in run([zeno, "check", pkg, "--format", "json"], 1).stdout
 
+    # Public summary must record constant values, supertraits, generic defaults
+    # and const parameter types, declaration annotations, and impl selection.
+    base_source = (
+        "pub const LIMIT: I32 = 7\n"
+        "pub interface Base {}\n"
+        "pub interface Extra {}\n"
+        "pub interface Derived: Base {}\n"
+        "pub struct Pair<T = I32> { pub value: T }\n"
+        "pub struct Buf<const N: I32> { value: I32 }\n"
+        "pub interface Marker {}\n"
+        "pub struct Local { pub value: I32 }\n"
+        "impl Marker for Local {}\n"
+        "pub fun old() -> I32 { return 1 }\n"
+    )
+    src.write_text(base_source)
+    run([zeno, "api", pkg, "--update"])
+    run([zeno, "check", pkg])
+    api_text = (pkg / "Zeno.api").read_text()
+    assert 'signature "LIMIT = I32 := 7"' in api_text, api_text
+    assert "Derived : probe.sample.Base" in api_text, api_text
+    assert "Pair<T = I32>" in api_text, api_text
+    assert "Buf<const N: I32>" in api_text, api_text
+    assert "impl probe.sample.Marker for probe.sample.Local" in api_text, api_text
+    for variant in (
+        base_source.replace("LIMIT: I32 = 7", "LIMIT: I32 = 8"),
+        base_source.replace("Derived: Base", "Derived: Base, Extra"),
+        base_source.replace("Pair<T = I32>", "Pair<T = I64>"),
+        base_source.replace("Buf<const N: I32>", "Buf<const N: I64>"),
+        base_source.replace("{ value: I32 }", "{ value: I64 }"),
+        base_source.replace("impl Marker for Local {}\n", ""),
+        base_source.replace("pub fun old()", "@Deprecated(\"use new\")\npub fun old()"),
+    ):
+        src.write_text(variant)
+        changed_api = run([zeno, "check", pkg, "--format", "json"], 1)
+        assert "E0312" in changed_api.stdout, variant
+        # --changed uses the body query cache and must still report the API change.
+        assert run([zeno, "check", pkg, "--changed", "--format", "json"], 1).stdout == changed_api.stdout
+    src.write_text(base_source)
+    run([zeno, "check", pkg])
+
 
 def builds(zeno, root):
     src = root / "app.zn"
@@ -63,26 +103,55 @@ def builds(zeno, root):
     src.write_text('use std.io\nfun main() { io.println("one") }\n')
     first = run(args, env=env)
     assert "timing llvm" in first.stderr and not first.stdout, first
+    assert "zeno rebuild: receipt-missing" in first.stderr, first
+    for stage in ("resolve", "cache", "sema", "mir", "llvm", "toolchain"):
+        assert f"timing {stage}" in first.stderr, first
     hit = run(args, env=env)
     assert "objects=0 links=0" in hit.stderr and not hit.stdout, hit
+    assert "timing sema" not in hit.stderr and "timing toolchain" not in hit.stderr, hit
     assert len(log.read_text().splitlines()) == 1
     assert run([dest]).stdout == "one\n"
+    # Re-writing identical bytes must still reuse: only content matters, not mtimes.
+    src.write_text('use std.io\nfun main() { io.println("one") }\n')
+    assert "objects=0 links=0" in run(args, env=env).stderr
+    assert len(log.read_text().splitlines()) == 1
     src.write_text(src.read_text().replace("one", "two"))
-    run(args, env=env)
+    rebuild = run(args, env=env)
+    assert "zeno rebuild: input-changed|" in rebuild.stderr, rebuild
     assert run([dest]).stdout == "two\n"
     dest.write_bytes(b"bad product")
-    run(args, env=env)
+    damaged = run(args, env=env)
+    assert "zeno rebuild: output-modified" in damaged.stderr, damaged
     assert run([dest]).stdout == "two\n"
     dest.unlink()
-    run(args, env=env)
+    missing = run(args, env=env)
+    assert "zeno rebuild: output-missing" in missing.stderr, missing
     assert run([dest]).stdout == "two\n"
     next((cache / "receipts-v1").iterdir()).write_bytes(b"bad receipt")
-    run(args, env=env)
+    corrupt = run(args, env=env)
+    assert "zeno rebuild: receipt-corrupt" in corrupt.stderr, corrupt
     assert len(log.read_text().splitlines()) == 5
     assert run([dest]).stdout == "two\n"
+    # The same reuse path covers non-executable emit products.
+    ir = root / "app.ll"
+    ir_args = [zeno, "build", src, "--emit", "llvm-ir", "--cache-dir", cache,
+               "--timings", "--explain-rebuild", "--format", "json", "-o", ir]
+    run(ir_args, env=env)
+    ir_hit = run(ir_args, env=env)
+    assert "objects=0 links=0" in ir_hit.stderr and not ir_hit.stdout, ir_hit
+    assert ir.read_text()
+    obj = root / "app.o"
+    obj_args = [zeno, "build", src, "--emit", "obj", "--cache-dir", cache,
+                "--explain-rebuild", "--format", "json", "--clang", script, "-o", obj]
+    run(obj_args, env=env)
+    calls_after_obj = len(log.read_text().splitlines())
+    obj_hit = run(obj_args, env=env)
+    assert "objects=0 links=0" in obj_hit.stderr, obj_hit
+    assert len(log.read_text().splitlines()) == calls_after_obj
+    assert obj.is_file() and obj.stat().st_size > 0
     src.write_text("fun main(\n")
     assert run(args, expected=1, env=env).stdout
-    assert len(log.read_text().splitlines()) == 5
+    assert len(log.read_text().splitlines()) == calls_after_obj
 
 
 def backend_cases(zeno, root):
@@ -136,6 +205,10 @@ def object_cache(zeno, root):
     dest.unlink()
     link = run(args)
     assert "objects=0 links=1" in link.stderr and "timing sema" not in link.stderr, link
+    assert not run([dest]).stdout
+    dest.write_bytes(b"damaged grouped product")
+    relinked = run(args)
+    assert "objects=0 links=1" in relinked.stderr and "timing sema" not in relinked.stderr, relinked
     assert not run([dest]).stdout
     # Corrupt one of the objects common to both versions.
     plans = [json.loads(p.read_bytes())["objects"] for p in (cache / "links-v1").iterdir()]

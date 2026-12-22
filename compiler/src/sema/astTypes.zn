@@ -1,0 +1,905 @@
+// ============================================================================
+// Semantic analysis: AST type/generic lowering and HIR value builders.
+// ============================================================================
+
+use zeno.ast.{
+    AstArena, GenericArgument, GenericArgumentKind, GenericParameter, GenericParameterKind,
+    Literal, LiteralKind, NamedType, NodeId, TypeId, UnaryOperator, noNode, noType
+}
+use zeno.diag.Span
+use zeno.hir.{
+    HirConstValue, HirExprId, HirExprKind, HirFnId, HirGenericArg, HirGenericArgKind,
+    HirGenericParam, HirGenericParamKind, HirPrimitiveKind, HirTypeId, ModuleId, ResolvedPackage,
+    ResolvedSymbol, ResolvedSymbolKind, SymbolId, emptyHirConstValue, emptyHirExpr, noHirDecl,
+    noHirExpr, noHirType, noSymbol
+}
+use zeno.sema.state.{BodyContext, ExprResult, SemaState, TypeSubst}
+use zeno.sema.support.{makeEmptyExprResult, semaError, zeroHirSpan}
+use zeno.sema.symbols.{moduleTopLevelSymbolByName, scopeLookupSymbol}
+use zeno.sema.typeOps.{cloneTypeSubst, lookupTypeSubst}
+use zeno.sema.types.{
+    arrayHirTypeId, dynHirTypeId, errorHirTypeId, freshInferredType, functionHirTypeId,
+    makeNamedType, primitiveHirTypeId, tupleHirTypeId, typeIsCopy, typeViewKind, unitHirTypeId,
+    usizeHirTypeId
+}
+
+fun makeIntConstValue(value: I64, typeId: HirTypeId) -> HirConstValue {
+    var constant = emptyHirConstValue()
+    constant.kind = .Int
+    constant.intValue = value
+    constant.uintValue = value as U64
+    constant.typeId = typeId
+    return move constant
+}
+fun makeUIntConstValue(value: U64, typeId: HirTypeId) -> HirConstValue {
+    var constant = emptyHirConstValue()
+    constant.kind = .UInt
+    constant.uintValue = value
+    constant.typeId = typeId
+    return move constant
+}
+fun makeFloatConstValue(value: F64, typeId: HirTypeId) -> HirConstValue {
+    var constant = emptyHirConstValue()
+    constant.kind = .Float
+    constant.floatValue = value
+    constant.typeId = typeId
+    return move constant
+}
+fun makeBoolConstValue(value: Bool, typeId: HirTypeId) -> HirConstValue {
+    var constant = emptyHirConstValue()
+    constant.kind = .Bool
+    constant.boolValue = value
+    constant.typeId = typeId
+    return move constant
+}
+fun makeCharConstValue(value: U32, typeId: HirTypeId) -> HirConstValue {
+    var constant = emptyHirConstValue()
+    constant.kind = .Char
+    constant.charValue = value
+    constant.typeId = typeId
+    return move constant
+}
+pub fun makeStringConstValue(value: Text, typeId: HirTypeId) -> HirConstValue {
+    var constant = emptyHirConstValue()
+    constant.kind = .String
+    constant.stringValue = String.from(value)
+    constant.typeId = typeId
+    return move constant
+}
+pub fun addHirExpr(
+    mut state: SemaState,
+    span: Span,
+    typeId: HirTypeId,
+    move kind: HirExprKind,
+) -> HirExprId {
+    var expression = emptyHirExpr(noHirExpr, span, typeId, move kind)
+    let id = state.hir.addExpr(move expression)
+    return id
+}
+pub fun errorExprResult(
+    mut state: SemaState,
+    span: Span,
+) -> ExprResult {
+    let typeId = errorHirTypeId(mut state, span)
+    let exprId = addHirExpr(mut state, span, typeId, .Error)
+    var result = makeEmptyExprResult()
+    result.exprId = exprId
+    result.typeId = typeId
+    result.span = span
+    result.isCopy = true
+    return move result
+}
+pub struct GenericLowered {
+    pub params: Vec<HirGenericParam>
+    pub subst: Vec<TypeSubst>
+}
+pub fun primitiveKindForSourceName(name: Text) -> Option<HirPrimitiveKind> {
+    if name == "Unit" {
+        return Some(HirPrimitiveKind.Unit)
+    }
+    if name == "Bool" {
+        return Some(HirPrimitiveKind.Bool)
+    }
+    if name == "Char" {
+        return Some(HirPrimitiveKind.Char)
+    }
+    if name == "I8" {
+        return Some(HirPrimitiveKind.I8)
+    }
+    if name == "I16" {
+        return Some(HirPrimitiveKind.I16)
+    }
+    if name == "I32" {
+        return Some(HirPrimitiveKind.I32)
+    }
+    if name == "I64" {
+        return Some(HirPrimitiveKind.I64)
+    }
+    if name == "I128" {
+        return Some(HirPrimitiveKind.I128)
+    }
+    if name == "ISize" {
+        return Some(HirPrimitiveKind.ISize)
+    }
+    if name == "U8" {
+        return Some(HirPrimitiveKind.U8)
+    }
+    if name == "U16" {
+        return Some(HirPrimitiveKind.U16)
+    }
+    if name == "U32" {
+        return Some(HirPrimitiveKind.U32)
+    }
+    if name == "U64" {
+        return Some(HirPrimitiveKind.U64)
+    }
+    if name == "U128" {
+        return Some(HirPrimitiveKind.U128)
+    }
+    if name == "USize" {
+        return Some(HirPrimitiveKind.USize)
+    }
+    if name == "F32" {
+        return Some(HirPrimitiveKind.F32)
+    }
+    if name == "F64" {
+        return Some(HirPrimitiveKind.F64)
+    }
+    if name == "Never" {
+        return Some(HirPrimitiveKind.Never)
+    }
+    return None
+}
+fun typeBoundName(arena: AstArena, typeId: TypeId) -> String {
+    if typeId == noType {
+        return String.empty()
+    }
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Named(named) => {
+            if named.path.len() > 0 {
+                return String.from(named.path.at(named.path.len() - 1).name.view())
+            }
+        }
+        .Dyn(named) => {
+            if named.path.len() > 0 {
+                return String.from(named.path.at(named.path.len() - 1).name.view())
+            }
+        }
+        .Tuple(_) => return String.from("Tuple")
+        .Function(_) => return String.from("Fn")
+        .Invalid => return String.empty()
+    }
+    return String.empty()
+}
+pub fun lowerGenericParams(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    generics: Vec<GenericParameter>,
+    inheritedSubst: Vec<TypeSubst>,
+    selfType: HirTypeId,
+) -> GenericLowered {
+    var params = Vec::<HirGenericParam>.withCapacity(generics.len())
+    var subst = cloneTypeSubst(inheritedSubst)
+    for i in 0..generics.len() {
+        let parameter = generics.at(i)
+        let nameText = String.from(parameter.name.name.view())
+        var kind = HirGenericParamKind.Type
+        if parameter.kind == GenericParameterKind.Const {
+            kind = .Const
+        }
+        var bounds = Vec::<String>.withCapacity(parameter.bounds.len())
+        var fnSigType = noHirType
+        for b in 0..parameter.bounds.len() {
+            let boundTypeId = parameter.bounds.at(b)
+            let boundName = typeBoundName(arena, boundTypeId)
+            if boundName.len() > 0 {
+                if fnSigType == noHirType && (boundName.view() == "Fn" ||
+                    boundName.view() == "MutFn" || boundName.view() == "OnceFn") &&
+                    boundTypeId != noType && boundTypeId < arena.types.len() {
+                    let boundNode = arena.typeNode(boundTypeId)
+                    match boundNode.kind {
+                        .Named(named) => {
+                            if named.arguments.len() == 1 &&
+                                named.arguments.at(0).kind == GenericArgumentKind.Type {
+                                fnSigType = lowerTypeNode(
+                                    mut state,
+                                    package,
+                                    arena,
+                                    named.arguments.at(0).typeId,
+                                    subst,
+                                    selfType,
+                                )
+                            }
+                        }
+                        .Function(_) => {
+                            fnSigType = lowerTypeNode(
+                                mut state,
+                                package,
+                                arena,
+                                boundTypeId,
+                                subst,
+                                selfType,
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+                bounds.push(move boundName)
+            }
+        }
+        var placeholder = noHirType
+        if kind == HirGenericParamKind.Type {
+            placeholder = freshInferredType(mut state, parameter.span)
+        } else {
+            if parameter.hasConstType && parameter.constType != noType {
+                placeholder = lowerTypeNode(
+                    mut state,
+                    package,
+                    arena,
+                    parameter.constType,
+                    subst,
+                    selfType,
+                )
+            } else {
+                placeholder = usizeHirTypeId(mut state, parameter.span)
+            }
+        }
+        var hasDefault = false
+        var defaultType = noHirType
+        if parameter.hasDefaultType && parameter.defaultType != noType {
+            defaultType = lowerTypeNode(
+                mut state,
+                package,
+                arena,
+                parameter.defaultType,
+                cloneTypeSubst(subst),
+                selfType,
+            )
+            hasDefault = defaultType != noHirType
+        }
+        params.push(HirGenericParam {
+            span: parameter.span,
+            name: String.from(nameText.view()),
+            kind: kind,
+            hasType: true,
+            typeId: placeholder,
+            hasDefault: hasDefault,
+            defaultType: defaultType,
+            bounds: move bounds,
+            fnSignatureType: fnSigType,
+        })
+        subst.push(TypeSubst {
+            name: move nameText,
+            typeId: placeholder,
+        })
+    }
+    return GenericLowered {
+        params: move params,
+        subst: move subst,
+    }
+}
+fun lowerLiteralConstArg(
+    arena: AstArena,
+    literal: Literal,
+    expectedType: HirTypeId,
+) -> HirGenericArg {
+    var argument = HirGenericArg {
+        kind: .ConstInt,
+        typeId: expectedType,
+        intValue: 0,
+        boolValue: false,
+        stringValue: String.empty(),
+    }
+    if literal.kind == LiteralKind.Integer {
+        argument.kind = .ConstInt
+        argument.intValue = literal.integerValue as I64
+    } else if literal.kind == LiteralKind.Boolean {
+        argument.kind = .ConstBool
+        argument.boolValue = literal.boolValue
+    } else if literal.kind == LiteralKind.Character {
+        argument.kind = .ConstInt
+        argument.intValue = literal.charValue as I64
+    } else if literal.kind == LiteralKind.String {
+        argument.kind = .ConstString
+        argument.stringValue = String.from(literal.stringValue.view())
+    }
+    return move argument
+}
+fun lowerConstArgumentExpression(
+    mut state: SemaState,
+    arena: AstArena,
+    nodeId: NodeId,
+    expectedType: HirTypeId,
+) -> HirGenericArg {
+    var value: I64 = 0
+    if nodeId != noNode {
+        let expression = arena.exprs.at(nodeId)
+        match expression.kind {
+            .Literal(literal) => {
+                if literal.kind == LiteralKind.Integer {
+                    value = literal.integerValue as I64
+                } else if literal.kind == LiteralKind.Character {
+                    value = literal.charValue as I64
+                }
+            }
+            .Unary(unary) => {
+                if unary.op == UnaryOperator.Negate {
+                    let inner = arena.exprs.at(unary.operand)
+                    match inner.kind {
+                        .Literal(literal) => {
+                            if literal.kind == LiteralKind.Integer {
+                                value = -(literal.integerValue as I64)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return HirGenericArg {
+        kind: .ConstInt,
+        typeId: expectedType,
+        intValue: value,
+        boolValue: false,
+        stringValue: String.empty(),
+    }
+}
+fun findTypeSymbolForNamedType(
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    named: NamedType,
+) -> SymbolId {
+    if named.path.len() == 0 {
+        return noSymbol
+    }
+    let firstName = named.path.at(0).name.view()
+    match scopeLookupSymbol(package, moduleId, firstName) {
+        Some(firstSymbol) => {
+            let symbol = package.symbols.at(firstSymbol)
+            if named.path.len() >= 2 && symbol.kind == ResolvedSymbolKind.Module {
+                let second = named.path.at(1).name.view()
+                return moduleTopLevelSymbolByName(package, symbol.moduleId, second)
+            }
+            return firstSymbol
+        }
+        None => return noSymbol
+    }
+    return noSymbol
+}
+fun appendDefaultGenericArgs(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    symbol: ResolvedSymbol,
+    mut args: Vec<HirGenericArg>,
+    outerSubst: Vec<TypeSubst>,
+    selfType: HirTypeId,
+    depth: USize,
+) {
+    let savedModule = state.currentModuleId
+    state.currentModuleId = symbol.moduleId
+    let arena = package.modules.at(symbol.moduleId).arena
+    let itemId = package.modules.at(symbol.moduleId).ast.items.at(symbol.itemIndex)
+    let item = arena.item(itemId)
+    match item.declaration {
+        .Record(record) => {
+            fillGenericArgsFromParams(
+                mut state,
+                package,
+                arena,
+                record.generics,
+                mut args,
+                outerSubst,
+                selfType,
+                depth,
+            )
+        }
+        .Enum(enumeration) => {
+            fillGenericArgsFromParams(
+                mut state,
+                package,
+                arena,
+                enumeration.generics,
+                mut args,
+                outerSubst,
+                selfType,
+                depth,
+            )
+        }
+        .Interface(interfaceDecl) => {
+            fillGenericArgsFromParams(
+                mut state,
+                package,
+                arena,
+                interfaceDecl.generics,
+                mut args,
+                outerSubst,
+                selfType,
+                depth,
+            )
+        }
+        _ => {}
+    }
+    state.currentModuleId = savedModule
+}
+fun fillGenericArgsFromParams(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    generics: Vec<GenericParameter>,
+    mut args: Vec<HirGenericArg>,
+    outerSubst: Vec<TypeSubst>,
+    selfType: HirTypeId,
+    depth: USize,
+) {
+    var index = args.len()
+    while index < generics.len() {
+        let parameter = generics.at(index)
+        if parameter.kind == GenericParameterKind.Const {
+            var constType = usizeHirTypeId(mut state, parameter.span)
+            if parameter.hasConstType && parameter.constType != noType {
+                constType = lowerTypeNodeDepth(
+                    mut state,
+                    package,
+                    arena,
+                    parameter.constType,
+                    outerSubst,
+                    selfType,
+                    depth + 1,
+                )
+            }
+            args.push(HirGenericArg {
+                kind: .ConstInt,
+                typeId: constType,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        } else {
+            var defaultType = noHirType
+            if parameter.hasDefaultType && parameter.defaultType != noType {
+                defaultType = lowerTypeNodeDepth(
+                    mut state,
+                    package,
+                    arena,
+                    parameter.defaultType,
+                    outerSubst,
+                    selfType,
+                    depth + 1,
+                )
+            } else {
+                defaultType = errorHirTypeId(mut state, parameter.span)
+            }
+            args.push(HirGenericArg {
+                kind: .Type,
+                typeId: defaultType,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+        index += 1
+    }
+}
+pub fun lowerNamedTypeNode(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    named: NamedType,
+    span: Span,
+    subst: Vec<TypeSubst>,
+    selfType: HirTypeId,
+    depth: USize,
+) -> HirTypeId {
+    if named.path.len() == 0 {
+        return errorHirTypeId(mut state, span)
+    }
+    let firstName = named.path.at(0).name.view()
+    if named.path.len() == 1 {
+        match lookupTypeSubst(subst, firstName) {
+            Some(substituted) => return substituted
+            None => {}
+        }
+    }
+    if firstName == "Self" {
+        if selfType != noHirType {
+            return selfType
+        }
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "'Self' is not available in this context",
+            "type",
+            span,
+        )
+        return errorHirTypeId(mut state, span)
+    }
+    match primitiveKindForSourceName(firstName) {
+        Some(primitive) => {
+            return primitiveHirTypeId(mut state, primitive, span)
+        }
+        None => {}
+    }
+    if firstName == "Text" {
+        match scopeLookupSymbol(package, state.currentModuleId, "Text") {
+            Some(symbolId) => {
+                let declId = state.symbolDecls.at(symbolId)
+                if declId != noHirDecl {
+                    return makeNamedType(
+                        mut state,
+                        declId,
+                        Vec::<HirGenericArg>.withCapacity(0),
+                        span,
+                    )
+                }
+            }
+            None => {}
+        }
+        return primitiveHirTypeId(mut state, .Text, span)
+    }
+    let symbolId = findTypeSymbolForNamedType(package, state.currentModuleId, named)
+    if symbolId == noSymbol {
+        var message = String.from("unresolved type name '")
+        message.push(firstName)
+        message.push("'")
+        semaError(mut state, .UndefinedName, message.view(), "type", span)
+        return errorHirTypeId(mut state, span)
+    }
+    let symbol = package.symbols.at(symbolId)
+    if symbol.kind == ResolvedSymbolKind.TypeAlias {
+        if depth > 24 {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "recursive type alias expansion limit exceeded",
+                "type",
+                span,
+            )
+            return errorHirTypeId(mut state, span)
+        }
+        let aliasArena = package.modules.at(symbol.moduleId).arena
+        let aliasItemId = package.modules.at(symbol.moduleId).ast.items.at(symbol.itemIndex)
+        let aliasItem = aliasArena.item(aliasItemId)
+        match aliasItem.declaration {
+            .TypeAlias(alias) => {
+                var aliasArgs = Vec::<HirGenericArg>.withCapacity(named.arguments.len())
+                for i in 0..named.arguments.len() {
+                    let argument = named.arguments.at(i)
+                    if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+                        let argumentType = lowerTypeNodeDepth(
+                            mut state,
+                            package,
+                            arena,
+                            argument.typeId,
+                            subst,
+                            selfType,
+                            depth + 1,
+                        )
+                        aliasArgs.push(HirGenericArg {
+                            kind: .Type,
+                            typeId: argumentType,
+                            intValue: 0,
+                            boolValue: false,
+                            stringValue: String.empty(),
+                        })
+                    } else if argument.kind == GenericArgumentKind.Literal {
+                        aliasArgs.push(lowerLiteralConstArg(
+                            arena,
+                            argument.literal,
+                            noHirType,
+                        ))
+                    } else if argument.kind == GenericArgumentKind.ConstExpression {
+                        aliasArgs.push(lowerConstArgumentExpression(
+                            mut state,
+                            arena,
+                            argument.expression,
+                            noHirType,
+                        ))
+                    }
+                }
+                let savedAliasModule = state.currentModuleId
+                state.currentModuleId = symbol.moduleId
+                fillGenericArgsFromParams(
+                    mut state,
+                    package,
+                    aliasArena,
+                    alias.generics,
+                    mut aliasArgs,
+                    subst,
+                    selfType,
+                    depth + 1,
+                )
+                var aliasSubst = cloneTypeSubst(subst)
+                for i in 0..alias.generics.len() {
+                    if i < aliasArgs.len() {
+                        let genericName = alias.generics.at(i).name.name.view()
+                        var boundType = noHirType
+                        if aliasArgs.at(i).kind == HirGenericArgKind.Type {
+                            boundType = aliasArgs.at(i).typeId
+                        } else {
+                            boundType = aliasArgs.at(i).typeId
+                        }
+                        aliasSubst.push(TypeSubst {
+                            name: String.from(genericName),
+                            typeId: boundType,
+                        })
+                    }
+                }
+                let expanded = lowerTypeNodeDepth(
+                    mut state,
+                    package,
+                    aliasArena,
+                    alias.typeId,
+                    aliasSubst,
+                    selfType,
+                    depth + 1,
+                )
+                state.currentModuleId = savedAliasModule
+                return expanded
+            }
+            _ => {
+                return errorHirTypeId(mut state, span)
+            }
+        }
+    }
+    if symbol.kind != ResolvedSymbolKind.Record && symbol.kind != ResolvedSymbolKind.Enum &&
+        symbol.kind != ResolvedSymbolKind.Interface {
+        var message = String.from("'")
+        message.push(symbol.name.view())
+        message.push("' is not a type")
+        semaError(mut state, .TypeMismatch, message.view(), "type", span)
+        return errorHirTypeId(mut state, span)
+    }
+    let declId = state.symbolDecls.at(symbolId)
+    if declId == noHirDecl {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "type declaration was not registered",
+            "type",
+            span,
+        )
+        return errorHirTypeId(mut state, span)
+    }
+    var args = Vec::<HirGenericArg>.withCapacity(named.arguments.len())
+    for i in 0..named.arguments.len() {
+        let argument = named.arguments.at(i)
+        if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+            let argumentType = lowerTypeNodeDepth(
+                mut state,
+                package,
+                arena,
+                argument.typeId,
+                subst,
+                selfType,
+                depth + 1,
+            )
+            args.push(HirGenericArg {
+                kind: .Type,
+                typeId: argumentType,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        } else if argument.kind == GenericArgumentKind.Literal {
+            args.push(lowerLiteralConstArg(arena, argument.literal, noHirType))
+        } else if argument.kind == GenericArgumentKind.ConstExpression {
+            args.push(lowerConstArgumentExpression(
+                mut state,
+                arena,
+                argument.expression,
+                noHirType,
+            ))
+        }
+    }
+    appendDefaultGenericArgs(
+        mut state,
+        package,
+        symbol,
+        mut args,
+        subst,
+        selfType,
+        depth,
+    )
+    if symbol.name.view() == "Array" && args.len() >= 2 &&
+        args.at(0).kind == HirGenericArgKind.Type &&
+        args.at(1).kind == HirGenericArgKind.ConstInt {
+        var arrayLen: U64 = 0
+        if args.at(1).intValue > 0 {
+            arrayLen = args.at(1).intValue as U64
+        }
+        return arrayHirTypeId(mut state, args.at(0).typeId, arrayLen, span)
+    }
+    return makeNamedType(mut state, declId, args, span)
+}
+fun lowerTypeNodeDepth(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    typeId: TypeId,
+    subst: Vec<TypeSubst>,
+    selfType: HirTypeId,
+    depth: USize,
+) -> HirTypeId {
+    if typeId == noType {
+        return unitHirTypeId(mut state, zeroHirSpan())
+    }
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Invalid => return errorHirTypeId(mut state, node.span)
+        .Named(named) => {
+            return lowerNamedTypeNode(
+                mut state,
+                package,
+                arena,
+                named,
+                node.span,
+                subst,
+                selfType,
+                depth,
+            )
+        }
+        .Dyn(named) => {
+            let symbolId = findTypeSymbolForNamedType(package, state.currentModuleId, named)
+            if symbolId == noSymbol {
+                semaError(
+                    mut state,
+                    .UndefinedName,
+                    "unresolved dyn interface type",
+                    "type",
+                    node.span,
+                )
+                return errorHirTypeId(mut state, node.span)
+            }
+            let symbol = package.symbols.at(symbolId)
+            if symbol.kind != ResolvedSymbolKind.Interface {
+                semaError(
+                    mut state,
+                    .TypeMismatch,
+                    "dyn type must name an interface",
+                    "type",
+                    node.span,
+                )
+                return errorHirTypeId(mut state, node.span)
+            }
+            let interfaceDecl = state.symbolDecls.at(symbolId)
+            var args = Vec::<HirGenericArg>.withCapacity(named.arguments.len())
+            for i in 0..named.arguments.len() {
+                let argument = named.arguments.at(i)
+                if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+                    let lowered = lowerTypeNodeDepth(
+                        mut state,
+                        package,
+                        arena,
+                        argument.typeId,
+                        subst,
+                        selfType,
+                        depth + 1,
+                    )
+                    args.push(HirGenericArg {
+                        kind: .Type,
+                        typeId: lowered,
+                        intValue: 0,
+                        boolValue: false,
+                        stringValue: String.empty(),
+                    })
+                }
+            }
+            return dynHirTypeId(mut state, interfaceDecl, args, node.span)
+        }
+        .Tuple(list) => {
+            var elements = Vec::<HirTypeId>.withCapacity(list.items.len())
+            for i in 0..list.items.len() {
+                elements.push(lowerTypeNodeDepth(
+                    mut state,
+                    package,
+                    arena,
+                    list.items.at(i),
+                    subst,
+                    selfType,
+                    depth + 1,
+                ))
+            }
+            return tupleHirTypeId(mut state, elements, node.span)
+        }
+        .Function(functionType) => {
+            var params = Vec::<HirTypeId>.withCapacity(functionType.parameters.len())
+            for i in 0..functionType.parameters.len() {
+                let parameter = functionType.parameters.at(i)
+                if parameter.typeId != noType {
+                    params.push(lowerTypeNodeDepth(
+                        mut state,
+                        package,
+                        arena,
+                        parameter.typeId,
+                        subst,
+                        selfType,
+                        depth + 1,
+                    ))
+                } else {
+                    params.push(unitHirTypeId(mut state, parameter.span))
+                }
+            }
+            var returnType = unitHirTypeId(mut state, node.span)
+            if functionType.hasReturnType && functionType.returnType.hasType {
+                returnType = lowerTypeNodeDepth(
+                    mut state,
+                    package,
+                    arena,
+                    functionType.returnType.typeId,
+                    subst,
+                    selfType,
+                    depth + 1,
+                )
+            }
+            return functionHirTypeId(mut state, params, returnType, node.span)
+        }
+    }
+    return errorHirTypeId(mut state, node.span)
+}
+pub fun lowerTypeNode(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    typeId: TypeId,
+    subst: Vec<TypeSubst>,
+    selfType: HirTypeId,
+) -> HirTypeId {
+    return lowerTypeNodeDepth(mut state, package, arena, typeId, subst, selfType, 0)
+}
+pub fun exprResultFromType(
+    mut state: SemaState,
+    exprId: HirExprId,
+    typeId: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    var result = makeEmptyExprResult()
+    result.exprId = exprId
+    result.typeId = typeId
+    result.span = span
+    result.isCopy = typeIsCopy(state, typeId)
+    result.viewKind = typeViewKind(state, typeId)
+    return move result
+}
+pub fun lowerGenericArgumentTypeList(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    arguments: Vec<GenericArgument>,
+) -> Vec<HirTypeId> {
+    var result = Vec::<HirTypeId>.withCapacity(arguments.len())
+    for i in 0..arguments.len() {
+        let argument = arguments.at(i)
+        if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+            result.push(lowerTypeNode(
+                mut state,
+                package,
+                arena,
+                argument.typeId,
+                cloneTypeSubst(ctx.subst),
+                ctx.selfType,
+            ))
+        }
+    }
+    return move result
+}
+pub fun makeFunctionRefExpr(
+    mut state: SemaState,
+    fnId: HirFnId,
+    span: Span,
+) -> ExprResult {
+    let meta = state.fnMetas.at(fnId)
+    var paramTypes = Vec::<HirTypeId>.withCapacity(meta.paramTypes.len())
+    for i in 0..meta.paramTypes.len() {
+        paramTypes.push(meta.paramTypes.at(i))
+    }
+    let fnType = functionHirTypeId(mut state, paramTypes, meta.returnType, span)
+    var hirExpr = emptyHirExpr(noHirExpr, span, fnType, .FuncRef)
+    hirExpr.fnId = fnId
+    let id = state.hir.addExpr(move hirExpr)
+    return exprResultFromType(mut state, id, fnType, span)
+}

@@ -1,4 +1,4 @@
-//! Thread synchronization primitives: [Mutex], [MutexGuard], and [Atomic].
+//! Thread synchronization primitives: [Mutex], [MutexGuard], [Condvar], [Once], and [Atomic].
 //!
 //! ```zeno
 //! use std.sync.{Mutex, MutexGuard}
@@ -8,6 +8,10 @@
 //! guard.value += 1
 //! MutexGuard.unlock(move guard)
 //! ```
+
+use core.ffi.CPointer
+use core.raw.{nullPtr, ptrAddr}
+use std.time.Duration
 
 /// Mutual-exclusion lock protecting `T`.
 ///
@@ -40,9 +44,168 @@ impl<T> MutexGuard<T> {
     /// Releases the lock early by consuming `guard`.
     @May(Sync, State) @NoPanic @NoAlloc
     pub fun unlock(move guard: MutexGuard<T>)
+
+    fun nativeMutex(self) -> CPointer<U8>
 }
 
 trust impl<T: Send> Sync for Mutex<T> {}
+
+/// Errors reported by the host when creating or using a synchronization primitive.
+@Derive(Eq, Debug)
+pub copy enum SyncError {
+    /// The host could not allocate or create the primitive.
+    CreateFailed
+    /// The host reported an unexpected synchronization failure.
+    OperationFailed
+    /// The condition variable has already been used with another mutex.
+    WrongMutex
+}
+
+/// Condition variable permanently associated with the first mutex used to wait on it.
+pub struct Condvar {
+    handle: CPointer<U8>
+    binding: Shared<Atomic<U64>>
+}
+
+@Export("runtime.sync.condvarCreate")
+trust extern "C" fun hostCondvarCreate(mut handle: CPointer<U8>) -> I32
+
+@Export("runtime.sync.condvarDestroy")
+trust extern "C" fun hostCondvarDestroy(handle: CPointer<U8>) -> I32
+
+@Export("runtime.sync.condvarWait")
+@May(Sync, State, Block)
+trust extern "C" fun hostCondvarWait(handle: CPointer<U8>, mutex: CPointer<U8>) -> I32
+
+@Export("runtime.sync.condvarWaitTimeout")
+@May(Sync, State, Block)
+trust extern "C" fun hostCondvarWaitTimeout(handle: CPointer<U8>, mutex: CPointer<U8>, millis: U64) -> I32
+
+@Export("runtime.sync.condvarSignal")
+@May(Sync, State)
+trust extern "C" fun hostCondvarSignal(handle: CPointer<U8>) -> I32
+
+@Export("runtime.sync.condvarBroadcast")
+@May(Sync, State)
+trust extern "C" fun hostCondvarBroadcast(handle: CPointer<U8>) -> I32
+
+impl Condvar {
+    /// Creates a condition variable with no associated mutex.
+    pub fun new() -> Result<Condvar, SyncError> {
+        var handle = nullPtr::<U8>()
+        var status: I32 = 0
+        trust { status = hostCondvarCreate(mut handle) }
+        if status != 0 {
+            return Err(.CreateFailed)
+        }
+        return Ok(Condvar { handle: handle, binding: Shared.new(Atomic.new(0)) })
+    }
+
+    fun bind(self, mutex: CPointer<U8>) -> Bool {
+        let address = ptrAddr(mutex) as U64
+        let (bound, previous) = self.binding.compareExchange(0, address)
+        return bound || previous == address
+    }
+
+    /// Releases the guard's mutex while waiting, and reacquires it before returning.
+    /// A wakeup can be spurious; always check the protected predicate in a loop.
+    pub fun wait<T>(self, mut guard: MutexGuard<T>) -> Result<Unit, SyncError> {
+        let mutex = guard.nativeMutex()
+        if !self.bind(mutex) {
+            return Err(.WrongMutex)
+        }
+        var status: I32 = 0
+        trust { status = hostCondvarWait(self.handle, mutex) }
+        if status != 0 {
+            return Err(.OperationFailed)
+        }
+        return Ok(())
+    }
+
+    /// Like `wait`, with a timeout in whole milliseconds.
+    /// Returns `false` on timeout; the mutex is held again on return.
+    pub fun waitTimeout<T>(self, mut guard: MutexGuard<T>, timeout: Duration) -> Result<Bool, SyncError> {
+        let mutex = guard.nativeMutex()
+        if !self.bind(mutex) {
+            return Err(.WrongMutex)
+        }
+        var status: I32 = 0
+        trust { status = hostCondvarWaitTimeout(self.handle, mutex, timeout.asMillis()) }
+        match status {
+            0 => return Ok(true)
+            4 => return Ok(false)
+            _ => return Err(.OperationFailed)
+        }
+    }
+
+    /// Wakes one waiter, if any.
+    pub fun notifyOne(self) -> Result<Unit, SyncError> {
+        var status: I32 = 0
+        trust { status = hostCondvarSignal(self.handle) }
+        if status != 0 {
+            return Err(.OperationFailed)
+        }
+        return Ok(())
+    }
+
+    /// Wakes all current waiters.
+    pub fun notifyAll(self) -> Result<Unit, SyncError> {
+        var status: I32 = 0
+        trust { status = hostCondvarBroadcast(self.handle) }
+        if status != 0 {
+            return Err(.OperationFailed)
+        }
+        return Ok(())
+    }
+
+    destroy {
+        trust { let _ = hostCondvarDestroy(self.handle) }
+    }
+}
+
+trust impl Sync for Condvar {}
+
+/// A thread-safe gate for running an initializer once.
+pub struct Once {
+    handle: CPointer<U8>
+}
+
+@Export("runtime.sync.onceCreate")
+trust extern "C" fun hostOnceCreate(mut handle: CPointer<U8>) -> I32
+
+@Export("runtime.sync.onceDestroy")
+trust extern "C" fun hostOnceDestroy(handle: CPointer<U8>) -> I32
+
+@May(Sync, State, Block)
+fun hostOnceCall(handle: CPointer<U8>, initialize: fun() -> Unit) -> I32
+
+impl Once {
+    /// Creates a gate that has not run an initializer.
+    pub fun new() -> Result<Once, SyncError> {
+        var handle = nullPtr::<U8>()
+        var status: I32 = 0
+        trust { status = hostOnceCreate(mut handle) }
+        if status != 0 {
+            return Err(.CreateFailed)
+        }
+        return Ok(Once { handle: handle })
+    }
+
+    /// Runs the initializer once. Concurrent callers wait until it completes.
+    ///
+    /// The initializer must not call this method on the same gate.
+    pub fun call(self, initialize: fun() -> Unit) -> Result<Unit, SyncError> {
+        if hostOnceCall(self.handle, initialize) != 0 {
+            return Err(.OperationFailed)
+        }
+        return Ok(())
+    }
+    destroy {
+        trust { let _ = hostOnceDestroy(self.handle) }
+    }
+}
+
+trust impl Sync for Once {}
 
 impl Atomic<U64> {
     /// Creates a new atomic `U64` initialized to `value`.
@@ -60,6 +223,18 @@ impl Atomic<U64> {
     /// Atomically adds `delta` with 64-bit wrapping arithmetic and returns the previous value.
     @NoAlloc @NoPanic @Total
     pub fun fetchAdd(self, delta: U64) -> U64
+
+    /// Atomically subtracts `delta` with wrapping arithmetic and returns the previous value.
+    @NoAlloc @NoPanic @Total
+    pub fun fetchSub(self, delta: U64) -> U64
+
+    /// Atomically replaces the value and returns the previous value.
+    @NoAlloc @NoPanic @Total
+    pub fun exchange(self, value: U64) -> U64
+
+    /// Stores `desired` if the value equals `expected`; returns success and the observed value.
+    @NoAlloc @NoPanic @Total
+    pub fun compareExchange(self, expected: U64, desired: U64) -> (Bool, U64)
 }
 
 trust impl Sync for Atomic<U64> {}

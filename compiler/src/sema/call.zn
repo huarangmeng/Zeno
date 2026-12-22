@@ -1,14 +1,28 @@
-// Argument checks shared by direct calls and methods after receiver substitution.
+// ============================================================================
+// Semantic analysis: call checks, argument moves, generics, and effect recording.
+// ============================================================================
+
 use core.mem.replace
-use zeno.ast.{AstArena, NodeId}
+use zeno.ast.{AccessMode, AstArena, NodeId, noNode}
 use zeno.diag.Span
-use zeno.hir.{HirAccessMode, HirGenericArg, HirTypeId, ResolvedPackage, noHirLocal, noHirType}
-use zeno.sema.context.{activeViewConflict, ctxFindLocalById, ctxGetLocal}
-use zeno.sema.lookup.{checkGenericBoundRequirements, isExplicitMoveArg, isLocalNameArg}
-use zeno.sema.state.{
-    BodyContext, ExprResult, FnMeta, InferBinding, SemaState, cloneInferBindings, semaError,
+use zeno.hir.{
+    HirAbi, HirAccessMode, HirFnId, HirGenericArg, HirTypeId, HirTypeKind, ResolvedPackage,
+    addEffect, effectAllocates, effectForeignCall, effectMayBlock, effectMayPanic, effectNone,
+    effectReadsMemory, effectWritesMemory, noHirFn, noHirLocal, noHirType
 }
-use zeno.sema.types.{errorHirTypeId, lookupInferBinding, typeIsCopy, typeIsInferred, unifyHirTypes}
+use zeno.sema.annotations.hasAnnotationKind
+use zeno.sema.borrow.activeViewConflict
+use zeno.sema.locals.{ctxAddDirectEffect, ctxFindLocal, ctxGetLocal}
+use zeno.sema.ownership.ctxFindLocalById
+use zeno.sema.state.{BodyContext, ExprResult, FnMeta, InferBinding, SemaState}
+use zeno.sema.support.{
+    cloneInferBindings, effectBitsFromBound, externalEffectsForName, mayBoundBits, mergeEffectBits,
+    semaError
+}
+use zeno.sema.typeBounds.checkGenericBoundRequirements
+use zeno.sema.typeInfer.{lookupInferBinding, unifyHirTypes}
+use zeno.sema.typeOps.substituteType
+use zeno.sema.types.{errorHirTypeId, typeIsCopy, typeIsInferred, typeKindOf}
 
 pub fun contributesToReturn(meta: FnMeta, paramIndex: USize) -> Bool {
     if !meta.hasExplicitFrom {
@@ -22,7 +36,6 @@ pub fun contributesToReturn(meta: FnMeta, paramIndex: USize) -> Bool {
     }
     return false
 }
-
 pub fun checkCallArgument(
     mut state: SemaState, arena: AstArena, ctx: BodyContext, argNode: NodeId,
     argResult: ExprResult, rawParamType: HirTypeId, paramAccess: HirAccessMode,
@@ -91,12 +104,10 @@ pub fun checkCallArgument(
         }
     }
 }
-
 pub struct CallGenerics {
     pub args: Vec<HirGenericArg>
     pub types: Vec<HirTypeId>
 }
-
 pub fun checkCallGenerics(
     mut state: SemaState, package: ResolvedPackage, meta: FnMeta, bindings: Vec<InferBinding>,
     explicitTypes: Vec<HirTypeId>, span: Span,
@@ -135,4 +146,97 @@ pub fun checkCallGenerics(
         span,
     )
     return CallGenerics { args: move genericArgs, types: move genericArgTypes }
+}
+pub fun isExplicitMoveArg(arena: AstArena, nodeId: NodeId) -> Bool {
+    if nodeId == noNode {
+        return false
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Access(access) => return access.access == AccessMode.Move
+        .Paren(operand) => return isExplicitMoveArg(arena, operand.operand)
+        _ => return false
+    }
+    return false
+}
+pub fun isLocalNameArg(arena: AstArena, ctx: BodyContext, nodeId: NodeId) -> Bool {
+    if nodeId == noNode {
+        return false
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Name(name) => return ctxFindLocal(ctx, name.name.view()).isSome()
+        .Paren(operand) => return isLocalNameArg(arena, ctx, operand.operand)
+        _ => return false
+    }
+    return false
+}
+pub fun recordCallEffects(
+    mut state: SemaState,
+    mut ctx: BodyContext,
+    fnId: HirFnId,
+    span: Span,
+) {
+    if fnId == noHirFn || fnId >= state.fnMetas.len() {
+        return
+    }
+    let meta = state.fnMetas.at(fnId)
+    ctx.calls.push(fnId)
+    ctx.callSpans.push(span)
+    if meta.isExtern && meta.abi == HirAbi.C {
+        if hasAnnotationKind(meta.annotations, .May) {
+            var cEff = effectBitsFromBound(mayBoundBits(meta.annotations))
+            if hasAnnotationKind(meta.annotations, .NoAlloc) {
+                cEff = cEff & ~effectAllocates
+            }
+            if hasAnnotationKind(meta.annotations, .NoPanic) {
+                cEff = cEff & ~effectMayPanic
+            }
+            if hasAnnotationKind(meta.annotations, .NoBlock) {
+                cEff = cEff & ~effectMayBlock
+            }
+            if cEff != effectNone {
+                ctxAddDirectEffect(mut ctx, cEff, span)
+            }
+        } else {
+            ctxAddDirectEffect(
+                mut ctx,
+                effectAllocates | effectMayPanic | effectMayBlock | effectReadsMemory |
+                    effectWritesMemory | effectForeignCall,
+                span,
+            )
+        }
+    } else if meta.isExtern {
+        let nameText = String.from(meta.qualifiedName.view())
+        ctx.externalCalls.push(String.from(nameText.view()))
+        var extEff = externalEffectsForName(state, nameText.view())
+        if hasAnnotationKind(meta.annotations, .May) {
+            extEff = mergeEffectBits(extEff, effectBitsFromBound(mayBoundBits(meta.annotations)))
+        }
+        if extEff == effectNone && !hasAnnotationKind(meta.annotations, .NoPanic) &&
+            !hasAnnotationKind(meta.annotations, .Requires) {
+            // Unknown Zeno intrinsic conservatively allows panic unless @NoPanic or contract-verified.
+            extEff = addEffect(extEff, effectMayPanic)
+        }
+        if extEff != effectNone {
+            ctxAddDirectEffect(mut ctx, extEff, span)
+        }
+    }
+}
+pub fun expectedFnArgType(
+    mut state: SemaState,
+    meta: FnMeta,
+    rawParamType: HirTypeId,
+    bindings: Vec<InferBinding>,
+) -> HirTypeId {
+    let expected = substituteType(mut state, rawParamType, bindings)
+    if expected != noHirType && typeKindOf(state, expected) == HirTypeKind.Inferred {
+        for g in 0..meta.genericParams.len() {
+            let gp = meta.genericParams.at(g)
+            if gp.typeId == rawParamType && gp.fnSignatureType != noHirType {
+                return substituteType(mut state, gp.fnSignatureType, bindings)
+            }
+        }
+    }
+    return expected
 }

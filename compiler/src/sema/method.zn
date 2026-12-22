@@ -1,0 +1,466 @@
+// ============================================================================
+// Semantic analysis: method selection, interface hierarchy, and error conversion.
+// ============================================================================
+
+use zeno.diag.Span
+use zeno.hir.{
+    HirAnnotationKind, HirBuiltinTypeRole, HirDeclId, HirFnId, HirGenericParam, HirPrimitiveKind,
+    HirTypeId, HirTypeKind, ResolvedPackage, ResolvedSymbolKind, noHirDecl, noHirFn, noHirType,
+    noModule, noSymbol
+}
+use zeno.sema.state.SemaState
+use zeno.sema.support.methodBucket
+use zeno.sema.symbols.scopeLookupSymbol
+use zeno.sema.typeBounds.typePatternMatches
+use zeno.sema.types.{
+    declOfNamedType, freshInferredType, isTextLikeType, primitiveHirTypeId, primitiveOfType,
+    projectedInnerType, typeGenericTypeArgs
+}
+
+pub fun findMethodIndexByOwner(
+    state: SemaState,
+    ownerDecl: HirDeclId,
+    name: Text,
+    interfaceOnly: Bool,
+) -> Option<USize> {
+    var fallback = noModule
+    let candidates = state.methodBuckets.at(methodBucket(name))
+    for slot in 0..candidates.len() {
+        let i = candidates.at(slot)
+        let method = state.methods.at(i)
+        if method.name.view() != name {
+            continue
+        }
+        if interfaceOnly {
+            if method.isInterfaceMethod && method.ownerDecl == ownerDecl {
+                return Some(i)
+            }
+            continue
+        }
+        if method.ownerDecl != ownerDecl {
+            continue
+        }
+        if !method.isInterfaceMethod {
+            return Some(i)
+        }
+        if fallback == noModule {
+            fallback = i
+        }
+    }
+    if fallback != noModule {
+        return Some(fallback)
+    }
+    return None
+}
+fun primitiveDeclForType(
+    state: SemaState,
+    package: ResolvedPackage,
+    typeId: HirTypeId,
+) -> HirDeclId {
+    let primitiveMaybe = primitiveOfType(state, typeId)
+    match primitiveMaybe {
+        Some(primitive) => {
+            var nameText = String.from("Unit")
+            if primitive == HirPrimitiveKind.Bool {
+                nameText = String.from("Bool")
+            } else if primitive == HirPrimitiveKind.Char {
+                nameText = String.from("Char")
+            } else if primitive == HirPrimitiveKind.I8 {
+                nameText = String.from("I8")
+            } else if primitive == HirPrimitiveKind.I16 {
+                nameText = String.from("I16")
+            } else if primitive == HirPrimitiveKind.I32 {
+                nameText = String.from("I32")
+            } else if primitive == HirPrimitiveKind.I64 {
+                nameText = String.from("I64")
+            } else if primitive == HirPrimitiveKind.ISize {
+                nameText = String.from("ISize")
+            } else if primitive == HirPrimitiveKind.U8 {
+                nameText = String.from("U8")
+            } else if primitive == HirPrimitiveKind.U16 {
+                nameText = String.from("U16")
+            } else if primitive == HirPrimitiveKind.U32 {
+                nameText = String.from("U32")
+            } else if primitive == HirPrimitiveKind.U64 {
+                nameText = String.from("U64")
+            } else if primitive == HirPrimitiveKind.USize {
+                nameText = String.from("USize")
+            } else if primitive == HirPrimitiveKind.F32 {
+                nameText = String.from("F32")
+            } else if primitive == HirPrimitiveKind.F64 {
+                nameText = String.from("F64")
+            } else if primitive == HirPrimitiveKind.Text {
+                nameText = String.from("Text")
+            } else if primitive == HirPrimitiveKind.Never {
+                nameText = String.from("Never")
+            }
+            for i in 0..package.symbols.len() {
+                let symbol = package.symbols.at(i)
+                if symbol.name.view() == nameText.view() &&
+                    (symbol.qualifiedName.view().startsWith("builtin.") ||
+                        (primitive == HirPrimitiveKind.Text && symbol.kind == ResolvedSymbolKind.Record)) {
+                    return state.symbolDecls.at(symbol.id)
+                }
+            }
+        }
+        None => {}
+    }
+    return noHirDecl
+}
+pub fun methodOwnerDeclForType(
+    state: SemaState,
+    package: ResolvedPackage,
+    typeId: HirTypeId,
+) -> HirDeclId {
+    if typeId == noHirType || typeId >= state.hir.types.len() {
+        return noHirDecl
+    }
+    let ty = state.hir.types.at(typeId)
+    if ty.kind == HirTypeKind.Named || ty.kind == HirTypeKind.DynInterface {
+        return ty.declId
+    }
+    if ty.kind == HirTypeKind.Primitive {
+        return primitiveDeclForType(state, package, typeId)
+    }
+    if ty.kind == HirTypeKind.Slice || ty.kind == HirTypeKind.MutSlice || ty.kind == HirTypeKind.Array {
+        let containerName = if ty.kind == HirTypeKind.Slice {
+            String.from("Slice")
+        } else if ty.kind == HirTypeKind.MutSlice {
+            String.from("MutSlice")
+        } else {
+            String.from("Array")
+        }
+        for i in 0..package.symbols.len() {
+            let symbol = package.symbols.at(i)
+            if symbol.name.view() == containerName.view() &&
+                symbol.kind == ResolvedSymbolKind.Record {
+                return state.symbolDecls.at(symbol.id)
+            }
+        }
+    }
+    return noHirDecl
+}
+pub fun findInterfaceMethodInHierarchy(
+    state: SemaState,
+    interfaceDecl: HirDeclId,
+    name: Text,
+    depth: USize,
+) -> Option<USize> {
+    if depth > 8 || interfaceDecl == noHirDecl || interfaceDecl >= state.hir.decls.len() {
+        return None
+    }
+    match findMethodIndexByOwner(state, interfaceDecl, name, true) {
+        Some(index) => return Some(index)
+        None => {}
+    }
+    let decl = state.hir.decls.at(interfaceDecl)
+    for s in 0..decl.supertraits.len() {
+        match findInterfaceMethodInHierarchy(state, decl.supertraits.at(s), name, depth + 1) {
+            Some(index) => return Some(index)
+            None => {}
+        }
+    }
+    return None
+}
+pub fun findMethodInGenericBounds(
+    state: SemaState,
+    package: ResolvedPackage,
+    genericParams: Vec<HirGenericParam>,
+    receiverType: HirTypeId,
+    name: Text,
+) -> Option<USize> {
+    var matchedParam = false
+    for p in 0..genericParams.len() {
+        let param = genericParams.at(p)
+        if param.typeId == receiverType {
+            matchedParam = true
+            for b in 0..param.bounds.len() {
+                let boundName = param.bounds.at(b).view()
+                match scopeLookupSymbol(package, state.currentModuleId, boundName) {
+                    Some(scopedSymId) => {
+                        let scopedSym = package.symbols.at(scopedSymId)
+                        if scopedSym.kind == ResolvedSymbolKind.Interface {
+                            let ifaceDecl = state.symbolDecls.at(scopedSym.id)
+                            match findInterfaceMethodInHierarchy(state, ifaceDecl, name, 0) {
+                                Some(index) => return Some(index)
+                                None => {}
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                for s in 0..package.symbols.len() {
+                    let sym = package.symbols.at(s)
+                    if sym.kind == ResolvedSymbolKind.Interface && sym.name.view() == boundName {
+                        let ifaceDecl = state.symbolDecls.at(sym.id)
+                        match findInterfaceMethodInHierarchy(state, ifaceDecl, name, 0) {
+                            Some(index) => return Some(index)
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !matchedParam {
+        for p in 0..genericParams.len() {
+            let param = genericParams.at(p)
+            for b in 0..param.bounds.len() {
+                let boundName = param.bounds.at(b).view()
+                match scopeLookupSymbol(package, state.currentModuleId, boundName) {
+                    Some(scopedSymId) => {
+                        let scopedSym = package.symbols.at(scopedSymId)
+                        if scopedSym.kind == ResolvedSymbolKind.Interface {
+                            let ifaceDecl = state.symbolDecls.at(scopedSym.id)
+                            match findInterfaceMethodInHierarchy(state, ifaceDecl, name, 0) {
+                                Some(index) => return Some(index)
+                                None => {}
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                for s in 0..package.symbols.len() {
+                    let sym = package.symbols.at(s)
+                    if sym.kind == ResolvedSymbolKind.Interface && sym.name.view() == boundName {
+                        let ifaceDecl = state.symbolDecls.at(sym.id)
+                        match findInterfaceMethodInHierarchy(state, ifaceDecl, name, 0) {
+                            Some(index) => return Some(index)
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        let candidates = state.methodBuckets.at(methodBucket(name))
+        for slot in 0..candidates.len() {
+            let i = candidates.at(slot)
+            let method = state.methods.at(i)
+            if method.isInterfaceMethod && method.name.view() == name {
+                return Some(i)
+            }
+        }
+    }
+    return None
+}
+pub fun resolveMethodForType(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    receiverType: HirTypeId,
+    name: Text,
+) -> Option<USize> {
+    if receiverType == noHirType || receiverType >= state.hir.types.len() {
+        return None
+    }
+    let ty = state.hir.types.at(receiverType)
+    if ty.kind == HirTypeKind.DynInterface {
+        return findMethodIndexByOwner(state, ty.declId, name, true)
+    }
+    let ownerDecl = methodOwnerDeclForType(state, package, receiverType)
+    if ownerDecl != noHirDecl {
+        match findMethodIndexByOwner(state, ownerDecl, name, false) {
+            Some(index) => return Some(index)
+            None => {}
+        }
+        for i in 0..state.hir.impls.len() {
+            let record = state.hir.impls.at(i)
+            if record.targetDecl == ownerDecl && record.hasInterface && record.interfaceDecl != noHirDecl {
+                match findInterfaceMethodInHierarchy(state, record.interfaceDecl, name, 0) {
+                    Some(index) => return Some(index)
+                    None => {}
+                }
+            }
+        }
+        if ownerDecl < state.hir.decls.len() {
+            let ownerDeclInfo = state.hir.decls.at(ownerDecl)
+            for a in 0..ownerDeclInfo.annotations.len() {
+                let annItem = ownerDeclInfo.annotations.at(a)
+                if annItem.kind == HirAnnotationKind.Derive {
+                    for argIdx in 0..annItem.arguments.len() {
+                        let derivedName = annItem.arguments.at(argIdx).view()
+                        for s in 0..package.symbols.len() {
+                            let sym = package.symbols.at(s)
+                            if sym.kind == ResolvedSymbolKind.Interface && sym.name.view() == derivedName {
+                                let ifaceDecl = state.symbolDecls.at(sym.id)
+                                match findInterfaceMethodInHierarchy(state, ifaceDecl, name, 0) {
+                                    Some(index) => return Some(index)
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (ty.kind == HirTypeKind.Primitive || isTextLikeType(state, receiverType)) &&
+        (name == "format" || name == "debug" || name == "eq" || name == "cmp" || name == "hash") {
+        let candidates = state.methodBuckets.at(methodBucket(name))
+        for slot in 0..candidates.len() {
+            let i = candidates.at(slot)
+            let method = state.methods.at(i)
+            if method.isInterfaceMethod && method.name.view() == name {
+                return Some(i)
+            }
+        }
+    }
+    if ty.kind != HirTypeKind.Inferred && ty.kind != HirTypeKind.Error {
+        let candidates = state.methodBuckets.at(methodBucket(name))
+        for slot in 0..candidates.len() {
+            let i = candidates.at(slot)
+            let method = state.methods.at(i)
+            if method.isInterfaceMethod || method.name.view() != name || method.receiverType == noHirType {
+                continue
+            }
+            if method.ownerDecl != noHirDecl && method.ownerDecl == ownerDecl {
+                continue
+            }
+            if typePatternMatches(state, method.receiverType, receiverType, 0) {
+                return Some(i)
+            }
+        }
+    }
+    let projected = projectedInnerType(state, receiverType)
+    if projected != noHirType {
+        let projectedOwner = methodOwnerDeclForType(state, package, projected)
+        if projectedOwner != noHirDecl {
+            match findMethodIndexByOwner(state, projectedOwner, name, false) {
+                Some(index) => return Some(index)
+                None => {}
+            }
+            for i in 0..state.hir.impls.len() {
+                let record = state.hir.impls.at(i)
+                if record.targetDecl == projectedOwner && record.hasInterface && record.interfaceDecl != noHirDecl {
+                    match findInterfaceMethodInHierarchy(state, record.interfaceDecl, name, 0) {
+                        Some(index) => return Some(index)
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    return None
+}
+pub fun hasErrorFromImpl(
+    state: SemaState,
+    package: ResolvedPackage,
+    sourceType: HirTypeId,
+    targetType: HirTypeId,
+) -> Bool {
+    let sourceDecl = declOfNamedType(state, sourceType)
+    let targetDecl = declOfNamedType(state, targetType)
+    if sourceDecl == noHirDecl || targetDecl == noHirDecl {
+        return false
+    }
+    for i in 0..package.impls.len() {
+        let implEntry = package.impls.at(i)
+        if !implEntry.hasInterface {
+            continue
+        }
+        let ifaceName = package.symbols.at(implEntry.interfaceSymbol).name.view()
+        if ifaceName != "ErrorFrom" {
+            continue
+        }
+        if implEntry.targetSymbol != noSymbol {
+            let targetSymbolId = implEntry.targetSymbol
+            if state.symbolDecls.at(targetSymbolId) == targetDecl {
+                return true
+            }
+        }
+    }
+    return false
+}
+pub fun findErrorFromFnId(
+    state: SemaState,
+    package: ResolvedPackage,
+    sourceType: HirTypeId,
+    targetType: HirTypeId,
+) -> HirFnId {
+    let sourceDecl = declOfNamedType(state, sourceType)
+    let targetDecl = declOfNamedType(state, targetType)
+    if targetDecl == noHirDecl {
+        return noHirFn
+    }
+    var fallback = noHirFn
+    let candidates = state.methodBuckets.at(methodBucket("fromError"))
+    for slot in 0..candidates.len() {
+        let i = candidates.at(slot)
+        let m = state.methods.at(i)
+        if m.ownerDecl != targetDecl || m.name.view() != "fromError" {
+            continue
+        }
+        if m.interfaceDecl != noHirDecl && m.interfaceDecl < state.hir.decls.len() {
+            if state.hir.decls.at(m.interfaceDecl).name.view() != "ErrorFrom" {
+                continue
+            }
+        }
+        fallback = m.fnId
+        if sourceDecl != noHirDecl && m.paramTypes.len() > 0 {
+            if declOfNamedType(state, m.paramTypes.at(0)) == sourceDecl {
+                return m.fnId
+            }
+        }
+    }
+    return fallback
+}
+pub fun iteratorElementType(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    iterableType: HirTypeId,
+    span: Span,
+) -> HirTypeId {
+    if iterableType == noHirType || iterableType >= state.hir.types.len() {
+        return freshInferredType(mut state, span)
+    }
+    let ty = state.hir.types.at(iterableType)
+    if ty.kind == HirTypeKind.Primitive {
+        return iterableType
+    }
+    if ty.kind == HirTypeKind.Array || ty.kind == HirTypeKind.Slice ||
+        ty.kind == HirTypeKind.MutSlice {
+        return ty.innerType
+    }
+    if ty.kind == HirTypeKind.Named {
+        let decl = state.hir.decls.at(ty.declId)
+        let role = decl.builtinRole
+        if role == HirBuiltinTypeRole.Vec || role == HirBuiltinTypeRole.Buffer ||
+            role == HirBuiltinTypeRole.Slice || role == HirBuiltinTypeRole.MutSlice {
+            let args = typeGenericTypeArgs(state, iterableType)
+            if args.len() > 0 {
+                return args.at(0)
+            }
+        }
+        if decl.name.view() == "TextChars" {
+            return primitiveHirTypeId(mut state, .Char, span)
+        }
+        if decl.name.view() == "TextLines" || decl.name.view() == "TextSplit" {
+            return primitiveHirTypeId(mut state, .Text, span)
+        }
+        for i in 0..package.impls.len() {
+            let implEntry = package.impls.at(i)
+            if !implEntry.hasInterface {
+                continue
+            }
+            let ifaceName = package.symbols.at(implEntry.interfaceSymbol).name.view()
+            if ifaceName != "Iterator" {
+                continue
+            }
+            if implEntry.targetSymbol != noSymbol {
+                let targetDecl = state.symbolDecls.at(implEntry.targetSymbol)
+                if targetDecl == ty.declId {
+                    for a in 0..implEntry.associatedTypes.len() {
+                        let associatedSymbol = implEntry.associatedTypes.at(a)
+                        let associatedType = state.symbolTypes.at(associatedSymbol)
+                        if associatedType != noHirType {
+                            let symbol = package.symbols.at(associatedSymbol)
+                            if symbol.name.view() == "Item" {
+                                return associatedType
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return freshInferredType(mut state, span)
+}

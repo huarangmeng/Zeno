@@ -39,6 +39,7 @@ SELF_TEST=0
 SELF_BUILD=0
 NO_SELF=0
 RUN_SPEC=0
+RUN_PIPELINE=0
 TEST_FILTER=""
 SPEC_NO_EXAMPLES=0
 TEST_TARGETS=()
@@ -79,6 +80,8 @@ usage() {
   --spec               构建后运行 scripts/run_spec_tests.py
   --category NAME      配合 --spec 指定测试分类（可重复指定）
   --no-examples        配合 --spec 跳过 examples/
+  --pipeline           构建后运行真实增量/缓存/摘要端到端回归 test_build_pipeline.py
+  --no-pipeline        明确跳过端到端回归（--test/--spec 默认跳过）
   -o, --out PATH       输出编译器二进制路径（默认 out/dev/zeno）
   -h, --help           显示本帮助
 
@@ -159,6 +162,14 @@ while [[ $# -gt 0 ]]; do
             RUN_SPEC=1
             shift
             ;;
+        --pipeline)
+            RUN_PIPELINE=1
+            shift
+            ;;
+        --no-pipeline)
+            RUN_PIPELINE=0
+            shift
+            ;;
         --category)
             [[ $# -ge 2 ]] || { echo "错误: --category 需要分类名" >&2; exit 2; }
             SPEC_CATEGORIES+=("$2")
@@ -233,6 +244,7 @@ fi
 if [[ "$NO_SELF" -eq 0 && "${#TEST_TARGETS[@]}" -eq 0 && "$RUN_SPEC" -eq 0 && "$SELF_CHECK" -eq 0 && "$SELF_TEST" -eq 0 && "$SELF_BUILD" -eq 0 ]]; then
     SELF_CHECK=1
     SELF_TEST=1
+    RUN_PIPELINE=1
 fi
 
 echo "Zeno 快速自验证"
@@ -288,6 +300,12 @@ if [[ "$SELF_BUILD" -eq 1 ]]; then
     SELF_LL="out/dev/self.ll"
     echo "==> [自验证] 新编译器自编译发射 LLVM IR -> $SELF_LL"
     (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL")
+fi
+
+if [[ "$RUN_PIPELINE" -eq 1 ]]; then
+    echo "==> [自验证] 真实增量、构建复用与公开摘要端到端回归"
+    (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_LIB="$ACTIVE_RT" \
+        "$PYTHON_BIN" "$ROOT/scripts/test_build_pipeline.py" --compiler "$ROOT/$OUT_BIN")
 fi
 
 if [[ "${#TEST_TARGETS[@]}" -gt 0 ]]; then

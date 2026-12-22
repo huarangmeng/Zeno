@@ -2,37 +2,20 @@
 // Semantic-analysis facade: type/borrow checking and HIR lowering (checkAndLowerPackage).
 // ============================================================================
 
-use zeno.ast.ConstantDecl
-use zeno.diag.{Diagnostic, Span}
+use std.time.Instant
+use zeno.diag.Span
 use zeno.hir.{
-    HirAnnotation, HirDeclId, HirExampleEntry, HirExprId, HirFnId, HirModule, HirTypeId, ModuleId,
-    PublicApiItem, ResolvedPackage, SemaOptions, SemaResult, effectNone, emptyPublicApiSummary,
-    noHirDecl, noHirFn, noHirType,
+    HirAnnotation, HirModule, HirTypeId, ResolvedPackage, SemaOptions, SemaResult, effectNone,
 }
 use zeno.manifest.zeroSpan
-use zeno.sema.api.{
-    annotationSummaryText, buildPublicApiSummary, finalizeExamples, publicViewKindText,
-    sortSemaDiagnostics, symbolKindText,
-}
-use zeno.sema.body.{lowerPendingBodies, lowerPendingConsts}
-use zeno.sema.context.primitiveRank
-use zeno.sema.decls.{
-    createSyntheticPrimitiveDecls, createTypeShellForItem, fillEnumDecl, fillInterfaceDecl,
-    fillRecordDecl, fillTypeAliasDecl, registerConstantDecl, registerExampleDecl,
-    registerForeignDecl, registerImplDecl, registerTopFunction,
-}
-use zeno.sema.effects.{
-    ContractFact, checkContracts, factEntailed, factsContradict, parseI64Text,
-    propagateAndCheckEffects,
-}
-use zeno.sema.mono.processMonomorphizationQueue
-use zeno.sema.state.{
-    BodyReuse, newBuckets,
-    FnMeta, MemberDeclInfo, MethodInfo, MonoRequest, PendingBody, PendingConst, SemaState,
-    effectBitsFromBound, mayBoundBits, zeroHirSpan,
-}
-use zeno.sema.symbols.setCurrentModule
-use zeno.sema.types.{makeTypeShell, materializeGenericMemberTypes}
+use zeno.sema.canonicalSummary.{annotationSummaryText, publicViewKindText, symbolKindText}
+use zeno.sema.contractFacts.{ContractFact, factEntailed, factsContradict, parseI64Text}
+use zeno.sema.decls.{lowerAllModules, newSemaState}
+use zeno.sema.expr.{lowerPendingBodies, lowerPendingConsts}
+use zeno.sema.finalize.completePackage
+use zeno.sema.state.SemaState
+use zeno.sema.support.{effectBitsFromBound, mayBoundBits, zeroHirSpan}
+use zeno.sema.types.{makeTypeShell, primitiveRank}
 
 pub fun checkAndLowerPackage(package: ResolvedPackage, options: SemaOptions) -> SemaResult {
     var state = prepareDeclarations(package, options)
@@ -41,251 +24,15 @@ pub fun checkAndLowerPackage(package: ResolvedPackage, options: SemaOptions) -> 
 }
 
 pub fun prepareDeclarations(package: ResolvedPackage, options: SemaOptions) -> SemaState {
+    let start = Instant.now()
     var state = newSemaState(package, options)
     lowerAllModules(mut state, package)
+    state.timings.declNanos = start.elapsed().nanos
     return move state
 }
 
 pub fun finishPackage(move prepared: SemaState, package: ResolvedPackage, options: SemaOptions) -> SemaResult {
-    var state = move prepared
-    lowerPendingConsts(mut state, package)
-    if package.hasEntryFunction && package.entryFunctionSymbol < state.symbolFns.len() {
-        let entryFnId = state.symbolFns.at(package.entryFunctionSymbol)
-        if entryFnId != noHirFn {
-            state.hir.hasEntryFn = true
-            state.hir.entryFnId = entryFnId
-        }
-    }
-    processMonomorphizationQueue(mut state, package)
-    materializeGenericMemberTypes(mut state)
-    propagateAndCheckEffects(mut state, package)
-    checkContracts(mut state, package)
-    finalizeExamples(mut state, options)
-    var publicApi = emptyPublicApiSummary(package.rootPackage.view())
-    var hasPublicApi = false
-    if options.collectPublicApi {
-        publicApi = buildPublicApiSummary(mut state, package)
-        hasPublicApi = true
-    }
-    sortSemaDiagnostics(mut state, package)
-    var result = SemaResult {
-        module: move state.hir,
-        hasPublicApi: hasPublicApi,
-        publicApi: move publicApi,
-        examples: move state.examples,
-        diagnostics: move state.diagnostics,
-    }
-    return move result
-}
-fun newSemaState(package: ResolvedPackage, options: SemaOptions) -> SemaState {
-    var rootModulePath = String.from(package.rootPackage.view())
-    for i in 0..package.modules.len() {
-        let module = package.modules.at(i)
-        if module.packageName.view() == package.rootPackage.view() {
-            rootModulePath = String.from(module.modulePath.view())
-        }
-    }
-    var rootSpan = zeroSpan(0)
-    if package.modules.len() > 0 {
-        rootSpan = package.modules.at(0).ast.span
-    }
-    var symbolDecls = Vec::<HirDeclId>.withCapacity(package.symbols.len())
-    var symbolFns = Vec::<HirFnId>.withCapacity(package.symbols.len())
-    var symbolTypes = Vec::<HirTypeId>.withCapacity(package.symbols.len())
-    var variantParent = Vec::<HirDeclId>.withCapacity(package.symbols.len())
-    var variantIndex = Vec::<USize>.withCapacity(package.symbols.len())
-    var i: USize = 0
-    while i < package.symbols.len() {
-        symbolDecls.push(noHirDecl)
-        symbolFns.push(noHirFn)
-        symbolTypes.push(noHirType)
-        variantParent.push(noHirDecl)
-        variantIndex.push(0)
-        i += 1
-    }
-    return SemaState {
-        bodyReuse: Vec::<BodyReuse>.withCapacity(0),
-        typeBuckets: newBuckets(2048),
-        methodBuckets: newBuckets(256),
-        hir: HirModule.new(package.rootPackage.view(), rootModulePath.view(), rootSpan),
-        diagnostics: Vec::<Diagnostic>.withCapacity(16),
-        packageName: String.from(package.rootPackage.view()),
-        rootPackageName: String.from(package.rootPackage.view()),
-        rootModulePath: move rootModulePath,
-        profile: options.profile,
-        buildTestHarness: options.buildTestHarness,
-        trustFfi: package.rootManifest.trustConfig.ffi,
-        trustRawMemory: package.rootManifest.trustConfig.rawMemory,
-        trustThreadSafety: package.rootManifest.trustConfig.threadSafety,
-        trustDependencyTrust: package.rootManifest.trustConfig.dependencyTrust,
-        currentModuleId: 0,
-        currentModulePath: String.empty(),
-        currentPackageName: String.from(package.rootPackage.view()),
-        symbolDecls: move symbolDecls,
-        symbolFns: move symbolFns,
-        symbolTypes: move symbolTypes,
-        symbolVariantParent: move variantParent,
-        symbolVariantIndex: move variantIndex,
-        declModule: Vec::<ModuleId>.withCapacity(64),
-        declItem: Vec::<USize>.withCapacity(64),
-        fnMetas: Vec::<FnMeta>.withCapacity(64),
-        methods: Vec::<MethodInfo>.withCapacity(64),
-        inferredCounter: 1,
-        monoQueue: Vec::<MonoRequest>.withCapacity(16),
-        monoKeys: Vec::<String>.withCapacity(16),
-        monoFnIds: Vec::<HirFnId>.withCapacity(16),
-        monoCallExprs: Vec::<HirExprId>.withCapacity(32),
-        monoCallTargets: Vec::<USize>.withCapacity(32),
-        apiItems: Vec::<PublicApiItem>.withCapacity(32),
-        memberDecls: Vec::<MemberDeclInfo>.withCapacity(16),
-        examples: Vec::<HirExampleEntry>.withCapacity(4),
-        pendingBodies: Vec::<PendingBody>.withCapacity(32),
-        pendingConsts: Vec::<PendingConst>.withCapacity(16),
-        uniqueFunctionNames: Vec::<String>.withCapacity(32),
-        uniqueDeclNames: Vec::<String>.withCapacity(32),
-        exampleCounter: 0,
-    }
-}
-fun lowerAllModules(mut state: SemaState, package: ResolvedPackage) {
-    createSyntheticPrimitiveDecls(mut state, package)
-    // Pass 1: register every type declaration shell before lowering fields.
-    for moduleId in 0..package.modules.len() {
-        setCurrentModule(mut state, package, moduleId)
-        let arena = package.modules.at(moduleId).arena
-        let ast = package.modules.at(moduleId).ast
-        var itemIndex: USize = 0
-        while itemIndex < ast.items.len() {
-            createTypeShellForItem(mut state, package, moduleId, itemIndex, arena)
-            itemIndex += 1
-        }
-    }
-    // Pass 2: complete type declarations and register functions, impls, and constants.
-    for moduleId in 0..package.modules.len() {
-        setCurrentModule(mut state, package, moduleId)
-        let arena = package.modules.at(moduleId).arena
-        let ast = package.modules.at(moduleId).ast
-        var itemIndex: USize = 0
-        while itemIndex < ast.items.len() {
-            let itemId = ast.items.at(itemIndex)
-            let item = arena.item(itemId)
-            match item.declaration {
-                .Record(record) => {
-                    fillRecordDecl(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        record,
-                        item.annotations,
-                    )
-                }
-                .Enum(enumeration) => {
-                    fillEnumDecl(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        enumeration,
-                        item.annotations,
-                    )
-                }
-                .Interface(interfaceDecl) => {
-                    fillInterfaceDecl(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        interfaceDecl,
-                    )
-                }
-                .Impl(implementation) => {
-                    registerImplDecl(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        implementation,
-                    )
-                }
-                .TypeAlias(alias) => {
-                    fillTypeAliasDecl(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        alias,
-                    )
-                }
-                .Function(function) => {
-                    registerTopFunction(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        function,
-                        item.annotations,
-                    )
-                }
-                .Foreign(foreign) => {
-                    registerForeignDecl(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        foreign,
-                        item.annotations,
-                    )
-                }
-                .Constant(constant) => {
-                    registerConstantDecl(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        constant,
-                        item.annotations,
-                        false,
-                    )
-                }
-                .Static(staticDecl) => {
-                    var equivalent = ConstantDecl {
-                        visibility: staticDecl.visibility,
-                        name: staticDecl.name,
-                        hasType: true,
-                        typeId: staticDecl.typeId,
-                        value: staticDecl.value,
-                        span: staticDecl.span,
-                    }
-                    registerConstantDecl(
-                        mut state,
-                        package,
-                        moduleId,
-                        itemIndex,
-                        arena,
-                        equivalent,
-                        item.annotations,
-                        true,
-                    )
-                }
-                .Example(exampleDecl) => {
-                    let modEntry = package.modules.at(moduleId)
-                    if modEntry.isTest || modEntry.packageName.view() == package.rootPackage.view() {
-                        registerExampleDecl(mut state, package, moduleId, arena, exampleDecl)
-                    }
-                }
-                .Composition(_) => {}
-            }
-            itemIndex += 1
-        }
-    }
+    return completePackage(move prepared, package, options)
 }
 example semaPrimitiveAndNumericHelpers {
     expect primitiveRank(.U8) < primitiveRank(.U32)

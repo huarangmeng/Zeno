@@ -17,7 +17,8 @@
       3) otool -L / ldd 无 libc++ / libstdc++     (零 C++ 依赖)
       4) tests/runtime/run_smoke.sh (81 符号 + 4/4 运行时烟雾测试)
       5) zeno test compiler (编译器自身 46 项白盒单元测试)
-      6) zeno2 与 zeno3 均通过 89/89 spec+package-tests+examples 且 tests/spec JSON 诊断字节一致
+      6) test_build_pipeline.py（真实构建复用、产物校验、公开摘要 E0312、对象与函数体缓存）
+      7) zeno2 与 zeno3 均通过 89/89 spec+package-tests+examples 且 tests/spec JSON 诊断字节一致
       ──▶ 发布无后缀产物：out/bootstrap/zeno + out/bootstrap/libzeno-runtime.a
 ```
 
@@ -37,8 +38,10 @@
 scripts/dev_verify.sh --check-only
 
 # L1（默认）：单趟构建 out/dev/zeno + 新编译器反向 check compiler + 46/46 编译器自测
+#              并运行真实增量/构建复用/公开摘要端到端回归
 scripts/dev_verify.sh
 scripts/dev_verify.sh --self-build            # 额外让 out/dev/zeno 自编译发射 out/dev/self.ll
+scripts/dev_verify.sh --no-pipeline           # 定向测试时跳过端到端回归（--test/--spec 默认跳过）
 
 # 定向包/文件测试（支持 --filter）
 scripts/dev_verify.sh --test lib/zeno/alloc --test lib/zeno/core
@@ -69,3 +72,14 @@ python3 scripts/run_spec_tests.py \
 - `package-tests` 分类对每个包执行 `zeno test <pkg> --diagnostic-format json`，同时覆盖该包 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试。
 - `--diff-compiler` 会运行第二个编译器并逐用例比对 `tests/spec/` 的退出码与 JSON 诊断 stdout SHA-256。
 - 退出码：`0` 全部通过、`1` 存在失败或跨代差分不一致、`2` 参数错误或未发现用例。
+
+## 4. `perf_baseline.py`（可复现性能基线）
+
+纯标准库脚本，在固定临时目录中测量 `hello-check`、`hello-build-reuse`（完全同输入应命中）、`hello-build-rebuild`（交替改源强制重编）及可选 `compiler-check`。每次记录中位数、p95、最慢样本与 `--timings` 阶段纳秒数，输出 `schemaVersion: 1` JSON；`--baseline` 按中位数/p95/最慢超过 `--regression-percent`（默认 20%）判定回归。
+
+```sh
+ZENO_LLVM_CLANG=/opt/homebrew/opt/llvm@22/bin/clang \
+  python3 scripts/perf_baseline.py --compiler out/bootstrap/zeno \
+  --samples 30 --warmup 1 --include-compiler --output docs/perf-baseline.json
+python3 scripts/perf_baseline.py --compiler out/bootstrap/zeno --baseline docs/perf-baseline.json
+```

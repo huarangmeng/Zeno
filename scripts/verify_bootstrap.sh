@@ -202,6 +202,8 @@ else
 fi
 STAGES_PATH="$OUT_PATH/stages"
 mkdir -p "$OUT_PATH" "$STAGES_PATH"
+# The build and check caches require the optional host driver beside the compiler.
+cp "$SCRIPT_DIR/zeno_driver.py" "$STAGES_PATH/zeno_driver.py"
 
 if [[ -z "$SEED_BIN" ]]; then
     for candidate in \
@@ -340,6 +342,13 @@ bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB"
 
 echo "==> 运行编译器自身单元测试 (zeno test $COMPILER_ARG)"
 (cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" test "$COMPILER_ARG")
+
+echo "==> 运行真实增量、构建复用与公开摘要回归"
+(
+    cd "$ROOT"
+    ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_LIB="$RT2_LIB" \
+        "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$ZENO2_BIN"
+)
 
 publish_final_artifacts() {
     cp "$SCRIPT_DIR/zeno_driver.py" "$OUT_PATH/zeno_driver.py.tmp"

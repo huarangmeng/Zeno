@@ -1,5 +1,65 @@
 //! Process termination and synchronous child-process execution.
 
+use core.ffi.CConstPointer
+use core.raw.{addressOfMut, ptrAsConst, sliceAsPtr, textAsPtr}
+use std.fs.{HostBuffer, copyHostBuffer, emptyHostBuffer}
+
+@Layout(C)
+copy struct HostBytes {
+    data: CConstPointer<U8>
+    length: USize
+}
+
+@Layout(C)
+copy struct HostEnvEntry {
+    key: HostBytes
+    value: HostBytes
+}
+
+@Layout(C)
+copy struct HostCommand {
+    abiVersion: U32
+    reserved: U32
+    program: HostBytes
+    args: CConstPointer<HostBytes>
+    argCount: USize
+    currentDir: HostBytes
+    envOverrides: CConstPointer<HostEnvEntry>
+    envOverrideCount: USize
+    captureOutput: I32
+    reserved2: I32
+}
+
+@Layout(C)
+copy struct HostOutput {
+    exitCode: I32
+    hasSignal: I32
+    signalNumber: I32
+    reserved: I32
+    stdoutBytes: HostBuffer
+    stderrBytes: HostBuffer
+}
+
+@Export("runtime.proc.run")
+trust extern "C" fun hostRun(command: CConstPointer<HostCommand>, mut output: HostOutput) -> I32
+
+@Export("runtime.proc.resultFree")
+trust extern "C" fun hostResultFree(mut output: HostOutput)
+
+fun hostBytes(text: Text) -> HostBytes {
+    return HostBytes { data: textAsPtr(text), length: text.len() }
+}
+
+fun hostProcessError(status: I32) -> ProcessError {
+    match status {
+        2 => return .NotFound
+        3 => return .PermissionDenied
+        9 => return .SpawnFailed
+        10 => return .WaitFailed
+        _ => return .Other
+    }
+}
+
 /// Error returned when spawning or waiting on a child process fails.
 @Derive(Eq, Debug)
 pub copy enum ProcessError {
@@ -46,32 +106,122 @@ pub struct Output {
 }
 
 /// Immediately terminates the current process with `code` without running destructors.
-pub fun exit(code: I32) -> Never
+pub fun exit(code: I32) -> Never {
+    trust { hostExit(code) }
+    return panic("process exit returned unexpectedly")
+}
+
+@Export("runtime.proc.exit")
+trust extern "C" fun hostExit(code: I32)
 
 /// Builder for configuring and executing a synchronous child process.
 ///
 /// Inherits the parent environment with last-wins overrides from [Command.env].
-pub struct Command {}
+pub type Command = ProcessCommand
 
-impl Command {
+struct EnvEntry {
+    key: String
+    value: String
+}
+
+/// Owned command configuration backing the [Command] API.
+pub struct ProcessCommand {
+    program: String
+    arguments: Vec<String>
+    directory: String
+    overrides: Vec<EnvEntry>
+}
+
+impl ProcessCommand {
     /// Creates a new command for executable path or `PATH`-resolved name `program`.
-    pub fun new(program: Text) -> Command
+    pub fun new(program: Text) -> Command {
+        return ProcessCommand {
+            program: String.from(program),
+            arguments: Vec.empty(),
+            directory: String.empty(),
+            overrides: Vec.empty(),
+        }
+    }
 
     /// Appends a single argument to the command's argument list.
-    pub fun arg(mut self, value: Text)
+    pub fun arg(mut self, value: Text) {
+        self.arguments.push(String.from(value))
+    }
 
     /// Appends multiple arguments to the command's argument list in order.
-    pub fun args(mut self, values: Slice<Text>)
+    pub fun args(mut self, values: Slice<Text>) {
+        for i in 0..values.len() {
+            self.arg(values.at(i))
+        }
+    }
 
     /// Sets the working directory for the child process.
-    pub fun currentDir(mut self, dir: Text)
+    pub fun currentDir(mut self, dir: Text) {
+        self.directory = String.from(dir)
+    }
 
     /// Sets or overrides environment variable `key` to `value` for the child process.
-    pub fun env(mut self, key: Text, value: Text)
+    pub fun env(mut self, key: Text, value: Text) {
+        self.overrides.push(EnvEntry { key: String.from(key), value: String.from(value) })
+    }
 
     /// Runs the command inheriting standard streams and returns its [ExitStatus].
-    pub fun status(self) -> Result<ExitStatus, ProcessError>
+    pub fun status(self) -> Result<ExitStatus, ProcessError> {
+        let output = self.run(0)?
+        return Ok(output.status)
+    }
 
     /// Runs the command, captures stdout and stderr, and returns the combined [Output].
-    pub fun output(self) -> Result<Output, ProcessError>
+    pub fun output(self) -> Result<Output, ProcessError> {
+        return self.run(1)
+    }
+
+    fun run(self, capture: I32) -> Result<Output, ProcessError> {
+        var args = Vec::<HostBytes>.withCapacity(self.arguments.len())
+        for i in 0..self.arguments.len() {
+            args.push(hostBytes(self.arguments.at(i).view()))
+        }
+        var overrides = Vec::<HostEnvEntry>.withCapacity(self.overrides.len())
+        for i in 0..self.overrides.len() {
+            let entry = self.overrides.at(i)
+            overrides.push(HostEnvEntry {
+                key: hostBytes(entry.key.view()),
+                value: hostBytes(entry.value.view()),
+            })
+        }
+        var command = HostCommand {
+            abiVersion: 1,
+            reserved: 0,
+            program: hostBytes(self.program.view()),
+            args: sliceAsPtr(args.view()),
+            argCount: args.len(),
+            currentDir: hostBytes(self.directory.view()),
+            envOverrides: sliceAsPtr(overrides.view()),
+            envOverrideCount: overrides.len(),
+            captureOutput: capture,
+            reserved2: 0,
+        }
+        var result = HostOutput {
+            exitCode: 0, hasSignal: 0, signalNumber: 0, reserved: 0,
+            stdoutBytes: emptyHostBuffer(), stderrBytes: emptyHostBuffer(),
+        }
+        let pointer = ptrAsConst(addressOfMut(mut command))
+        var status: I32 = 0
+        trust { status = hostRun(pointer, mut result) }
+        if status != 0 {
+            trust { hostResultFree(mut result) }
+            return Err(hostProcessError(status))
+        }
+        var signal: Option<I32> = None
+        if result.hasSignal != 0 {
+            signal = Some(result.signalNumber)
+        }
+        let output = Output {
+            status: ExitStatus { code: result.exitCode, signal: signal },
+            stdout: copyHostBuffer(result.stdoutBytes),
+            stderr: copyHostBuffer(result.stderrBytes),
+        }
+        trust { hostResultFree(mut result) }
+        return Ok(move output)
+    }
 }

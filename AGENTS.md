@@ -6,9 +6,9 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 
 | 目录 | 角色 | 关键信息 | 模块指南 |
 | --- | --- | --- | --- |
-| `compiler/` | Zeno 编译器（包名 `zeno`） | 63 个 `.zn` 文件（~49k 行）；6 阶段流水线，直出文本 LLVM IR 并调用 `clang` | [compiler/AGENTS.md](compiler/AGENTS.md) |
-| `runtime/` | Zeno 宿主运行时（包名 `runtime`） | 28 个 `.zn` 文件（~10.5k 行，含 `sys/` 适配层）；导出 81 个 `runtime.<mod>.<name>` 符号 | [runtime/AGENTS.md](runtime/AGENTS.md) |
-| `lib/zeno/` | 内建标准库（`core` / `alloc` / `std`） | 3 个内建包、30 个 `.zn` 文件；混合纯 Zeno 实现与编译器/运行时降级声明 | [lib/zeno/AGENTS.md](lib/zeno/AGENTS.md) |
+| `compiler/` | Zeno 编译器（包名 `zeno`） | `session`/`driver`/`backend` 分层与 6 阶段流水线，直出文本 LLVM IR 并调用 `clang` | [compiler/AGENTS.md](compiler/AGENTS.md) |
+| `runtime/` | Zeno 宿主运行时（包名 `runtime`） | 含 `sys/` 平台适配层；导出 81 个 `runtime.<mod>.<name>` 符号 | [runtime/AGENTS.md](runtime/AGENTS.md) |
+| `lib/zeno/` | 内建标准库（`core` / `alloc` / `std`） | 混合纯 Zeno 实现与编译器/运行时降级声明 | [lib/zeno/AGENTS.md](lib/zeno/AGENTS.md) |
 | `tests/` | 规格测试集与运行时 ABI 烟雾测试 | `tests/spec/` 74 项（9 类）+ `tests/runtime/` 4 套 C++ 烟雾测试与 81 符号门禁；包级黑盒测试在各包同级 `tests/` | [tests/AGENTS.md](tests/AGENTS.md) |
 | `scripts/` | 构建、自验证与测试驱动脚本 | `dev_verify.sh`（日常快验）、`verify_bootstrap.sh`（双不动点门禁）、`run_spec_tests.py`（89 项规格+包级测试+示例看板） | [scripts/AGENTS.md](scripts/AGENTS.md) |
 | `examples/` | 可执行语言示例 | 10 个 `.zn` 示例；`run_spec_tests.py` 自动验收（`hello.zn` 额外校验 Dev/Release 二进制） | [examples/AGENTS.md](examples/AGENTS.md) |

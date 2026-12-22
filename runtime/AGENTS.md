@@ -1,6 +1,6 @@
 # `runtime/` AI 指南（纯 Zeno 宿主运行时 `runtime`）
 
-`runtime/` 是正式的纯 Zeno 宿主运行时库（`Zeno.toml`：`name = "runtime"`, `kind = "library"`, `profile = "hosted"`, `panic.strategy = "trap"`, `trust.ffi = true`, `trust.rawMemory = true`）。全量 28 个 `.zn` 文件（~10,463 行，含 `src/sys/` 平台适配层）通过 `core.raw` 与 `trust extern "C"` 直调 OS 系统库，导出 **81 个** `runtime.<mod>.<name>` C ABI 符号，**零 C++ 源码、零 `libc++`/`libstdc++` 依赖**。支持目标：`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu`、`x86_64-pc-windows-msvc`。
+`runtime/` 是正式的纯 Zeno 宿主运行时库（`Zeno.toml`：`name = "runtime"`, `kind = "library"`, `profile = "hosted"`, `panic.strategy = "trap"`, `trust.ffi = true`, `trust.rawMemory = true`）。含 `src/sys/` 平台适配层，通过 `core.raw` 与 `trust extern "C"` 直调 OS 系统库，导出 **81 个** `runtime.<mod>.<name>` C ABI 符号，**零 C++ 源码、零 `libc++`/`libstdc++` 依赖**。支持目标：`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu`、`x86_64-pc-windows-msvc`。
 
 ## 1. 分层：顶层宿主模块 + `sys/` 适配层
 

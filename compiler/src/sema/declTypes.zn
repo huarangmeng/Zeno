@@ -1,0 +1,457 @@
+// ============================================================================
+// Semantic analysis: type declaration shells and aggregate filling.
+// ============================================================================
+
+use zeno.ast.{Annotation, AstArena, EnumDecl, EnumVariant, RecordDecl, TypeAliasDecl, ViewKind}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAnnotation, HirBuiltinTypeRole, HirDecl, HirDeclId, HirDeclKind, HirFieldDecl, HirFnId,
+    HirGenericArg, HirGenericParam, HirGenericParamKind, HirVariantDecl, HirViewKind, ModuleId,
+    ResolvedPackage, ResolvedSymbol, ResolvedSymbolKind, noHirDecl, noHirExpr, noHirFn, noHirType,
+    noModule, noSymbol
+}
+use zeno.manifest.zeroSpan
+use zeno.sema.annotations.lowerAnnotationList
+use zeno.sema.astTypes.{lowerGenericParams, lowerTypeNode}
+use zeno.sema.declChecks.{
+    validateAggregateLayout, validateAnnotationsList, validateLayoutAnnotation
+}
+use zeno.sema.state.{SemaState, TypeSubst}
+use zeno.sema.support.semaError
+use zeno.sema.symbols.{findMemberSymbolAtItem, findTopLevelSymbolAtItem}
+use zeno.sema.types.{typeContainsView, typeIsCopy, typeViewKind}
+
+pub fun newDeclForSymbol(symbol: ResolvedSymbol, span: Span, kind: HirDeclKind) -> HirDecl {
+    let role = symbol.builtinRole
+    var autoProject = false
+    if role == HirBuiltinTypeRole.Box || role == HirBuiltinTypeRole.Shared ||
+        role == HirBuiltinTypeRole.MutexGuard {
+        autoProject = true
+    }
+    return HirDecl {
+        id: noHirDecl,
+        span: span,
+        moduleId: noModule,
+        symbolId: symbol.id,
+        name: String.from(symbol.name.view()),
+        qualifiedName: String.from(symbol.qualifiedName.view()),
+        visibility: symbol.visibility,
+        kind: kind,
+        fnId: noHirFn,
+        genericParams: Vec::<HirGenericParam>.withCapacity(genericsCapacityForRole(role)),
+        fields: Vec::<HirFieldDecl>.withCapacity(0),
+        variants: Vec::<HirVariantDecl>.withCapacity(0),
+        interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        supertraits: Vec::<HirDeclId>.withCapacity(0),
+        viewKind: .None,
+        isCopy: false,
+        builtinRole: role,
+        autoProjectValue: autoProject,
+        layoutKind: .Auto,
+        alignBytes: 0,
+        hasDestroyFn: false,
+        destroyFnId: noHirFn,
+        targetType: noHirType,
+        initExpr: noHirExpr,
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+    }
+}
+fun genericsCapacityForRole(role: HirBuiltinTypeRole) -> USize {
+    if role == HirBuiltinTypeRole.Option || role == HirBuiltinTypeRole.Result {
+        return 2
+    }
+    if role == HirBuiltinTypeRole.Text {
+        return 0
+    }
+    return 2
+}
+pub fun pushDecl(mut state: SemaState, moduleId: ModuleId, itemIndex: USize, move decl: HirDecl) -> HirDeclId {
+    var stored = move decl
+    stored.moduleId = moduleId
+    let id = state.hir.addDecl(move stored)
+    state.declModule.push(moduleId)
+    state.declItem.push(itemIndex)
+    return id
+}
+pub fun createTypeShellForItem(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+) {
+    let itemId = package.modules.at(moduleId).ast.items.at(itemIndex)
+    let item = arena.item(itemId)
+    match item.declaration {
+        .Record(record) => {
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Record)
+            if symbolId == noSymbol {
+                return
+            }
+            let symbol = package.symbols.at(symbolId)
+            let declId = pushDecl(
+                mut state,
+                moduleId,
+                itemIndex,
+                newDeclForSymbol(symbol, record.span, .Struct),
+            )
+            state.symbolDecls.atMut(symbolId) = declId
+        }
+        .Enum(enumeration) => {
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Enum)
+            if symbolId == noSymbol {
+                return
+            }
+            let symbol = package.symbols.at(symbolId)
+            let declId = pushDecl(
+                mut state,
+                moduleId,
+                itemIndex,
+                newDeclForSymbol(symbol, enumeration.span, .Enum),
+            )
+            state.symbolDecls.atMut(symbolId) = declId
+        }
+        .Interface(interfaceDecl) => {
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Interface)
+            if symbolId == noSymbol {
+                return
+            }
+            let symbol = package.symbols.at(symbolId)
+            let declId = pushDecl(
+                mut state,
+                moduleId,
+                itemIndex,
+                newDeclForSymbol(symbol, interfaceDecl.span, .Interface),
+            )
+            state.symbolDecls.atMut(symbolId) = declId
+        }
+        .TypeAlias(alias) => {
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .TypeAlias)
+            if symbolId == noSymbol {
+                return
+            }
+            let symbol = package.symbols.at(symbolId)
+            let declId = pushDecl(
+                mut state,
+                moduleId,
+                itemIndex,
+                newDeclForSymbol(symbol, alias.span, .TypeAlias),
+            )
+            state.symbolDecls.atMut(symbolId) = declId
+        }
+        _ => {}
+    }
+}
+fun genericNamesFromParams(params: Vec<HirGenericParam>) -> Vec<String> {
+    var names = Vec::<String>.withCapacity(params.len())
+    for i in 0..params.len() {
+        names.push(String.from(params.at(i).name.view()))
+    }
+    return move names
+}
+pub fun fillRecordDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    record: RecordDecl,
+    annotationsAst: Vec<Annotation>,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Record)
+    if symbolId == noSymbol {
+        return
+    }
+    let declId = state.symbolDecls.at(symbolId)
+    if declId == noHirDecl {
+        return
+    }
+    let annotations = lowerAnnotationList(package, moduleId, annotationsAst, arena)
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        record.generics,
+        Vec::<TypeSubst>.withCapacity(0),
+        noHirType,
+    )
+    validateAnnotationsList(mut state, annotations, 3, record.span)
+    let layout = validateLayoutAnnotation(mut state, annotations, 3, record.span)
+    var fields = Vec::<HirFieldDecl>.withCapacity(record.fields.len())
+    var viewKind = HirViewKind.None
+    if record.view == ViewKind.Shared {
+        viewKind = .Shared
+    } else if record.view == ViewKind.Mutable {
+        viewKind = .Exclusive
+    }
+    var fieldIndex: USize = 0
+    while fieldIndex < record.fields.len() {
+        let field = record.fields.at(fieldIndex)
+        let fieldType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            field.typeId,
+            loweredGenerics.subst,
+            noHirType,
+        )
+        fields.push(HirFieldDecl {
+            span: field.span,
+            name: String.from(field.name.name.view()),
+            typeId: fieldType,
+            index: fieldIndex,
+            visibility: field.visibility,
+        })
+        let view = typeViewKind(state, fieldType)
+        if viewKind == HirViewKind.None && view != HirViewKind.None {
+            semaError(
+                mut state,
+                .ViewInEscapableField,
+                "view field cannot appear in an escapable struct; declare the struct as view struct",
+                "type",
+                field.span,
+            )
+        } else if viewKind == HirViewKind.Shared &&
+            (view == HirViewKind.Exclusive || view == HirViewKind.Guard) {
+            semaError(
+                mut state,
+                .ViewInEscapableField,
+                "view struct cannot contain exclusive or guard view fields; use mut view struct",
+                "view",
+                field.span,
+            )
+        } else if viewKind == HirViewKind.Shared && record.isCopy && !typeIsCopy(state, fieldType) {
+            semaError(
+                mut state,
+                .ViewInEscapableField,
+                "copy view struct requires copyable fields",
+                "view",
+                field.span,
+            )
+        }
+        fieldIndex += 1
+    }
+    if viewKind == HirViewKind.Exclusive && record.isCopy {
+        semaError(
+            mut state,
+            .ViewInEscapableField,
+            "mut view struct cannot be copy",
+            "view",
+            record.span,
+        )
+    }
+    validateAggregateLayout(mut state, layout, fields.len(), record.span)
+    var decl = state.hir.decls.atMut(declId)
+    decl.genericParams = move loweredGenerics.params
+    decl.fields = move fields
+    decl.viewKind = viewKind
+    decl.isCopy = record.isCopy
+    decl.layoutKind = layout.kind
+    decl.alignBytes = layout.alignBytes
+    decl.annotations = move annotations
+}
+pub fun fillEnumDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    enumeration: EnumDecl,
+    annotationsAst: Vec<Annotation>,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .Enum)
+    if symbolId == noSymbol {
+        return
+    }
+    let declId = state.symbolDecls.at(symbolId)
+    if declId == noHirDecl {
+        return
+    }
+    let annotations = lowerAnnotationList(package, moduleId, annotationsAst, arena)
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        enumeration.generics,
+        Vec::<TypeSubst>.withCapacity(0),
+        noHirType,
+    )
+    validateAnnotationsList(mut state, annotations, 4, enumeration.span)
+    let layout = validateLayoutAnnotation(mut state, annotations, 4, enumeration.span)
+    var variants = Vec::<HirVariantDecl>.withCapacity(enumeration.variants.len())
+    var variantIndex: USize = 0
+    while variantIndex < enumeration.variants.len() {
+        let variant = enumeration.variants.at(variantIndex)
+        var fields = Vec::<HirFieldDecl>.withCapacity(variant.fields.len() + variant.positional.len())
+        var fieldIndex: USize = 0
+        while fieldIndex < variant.positional.len() {
+            let positionalType = lowerTypeNode(
+                mut state,
+                package,
+                arena,
+                variant.positional.at(fieldIndex),
+                loweredGenerics.subst,
+                noHirType,
+            )
+            var fieldName = String.from("")
+            fieldName.pushFormat(fieldIndex)
+            fields.push(HirFieldDecl {
+                span: variant.span,
+                name: move fieldName,
+                typeId: positionalType,
+                index: fieldIndex,
+                visibility: .Public,
+            })
+            if typeContainsView(state, positionalType) {
+                semaError(
+                    mut state,
+                    .ViewInEscapableField,
+                    "view field cannot appear in an enum payload",
+                    "view",
+                    variant.span,
+                )
+            }
+            fieldIndex += 1
+        }
+        var namedIndex: USize = 0
+        while namedIndex < variant.fields.len() {
+            let field = variant.fields.at(namedIndex)
+            let fieldType = lowerTypeNode(
+                mut state,
+                package,
+                arena,
+                field.typeId,
+                loweredGenerics.subst,
+                noHirType,
+            )
+            fields.push(HirFieldDecl {
+                span: field.span,
+                name: String.from(field.name.name.view()),
+                typeId: fieldType,
+                index: fields.len(),
+                visibility: field.visibility,
+            })
+            if typeContainsView(state, fieldType) {
+                semaError(
+                    mut state,
+                    .ViewInEscapableField,
+                    "view field cannot appear in an enum payload",
+                    "view",
+                    field.span,
+                )
+            }
+            namedIndex += 1
+        }
+        variants.push(HirVariantDecl {
+            span: variant.span,
+            name: String.from(variant.name.name.view()),
+            discriminant: U32.truncate(variantIndex),
+            fields: move fields,
+        })
+        let variantSymbol = findMemberSymbolAtItem(
+            package,
+            moduleId,
+            itemIndex,
+            variantIndex,
+            .EnumVariant,
+        )
+        if variantSymbol != noSymbol {
+            state.symbolVariantParent.atMut(variantSymbol) = declId
+            state.symbolVariantIndex.atMut(variantSymbol) = variantIndex
+            state.symbolDecls.atMut(variantSymbol) = declId
+        }
+        variantIndex += 1
+    }
+    validateAggregateLayout(mut state, layout, variants.len(), enumeration.span)
+    var decl = state.hir.decls.atMut(declId)
+    decl.genericParams = move loweredGenerics.params
+    decl.variants = move variants
+    decl.isCopy = enumeration.isCopy
+    decl.layoutKind = layout.kind
+    decl.alignBytes = layout.alignBytes
+    decl.annotations = move annotations
+}
+pub fun fillTypeAliasDecl(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    itemIndex: USize,
+    arena: AstArena,
+    alias: TypeAliasDecl,
+) {
+    let symbolId = findTopLevelSymbolAtItem(package, moduleId, itemIndex, .TypeAlias)
+    if symbolId == noSymbol {
+        return
+    }
+    let declId = state.symbolDecls.at(symbolId)
+    if declId == noHirDecl {
+        return
+    }
+    let loweredGenerics = lowerGenericParams(
+        mut state,
+        package,
+        arena,
+        alias.generics,
+        Vec::<TypeSubst>.withCapacity(0),
+        noHirType,
+    )
+    let target = lowerTypeNode(
+        mut state,
+        package,
+        arena,
+        alias.typeId,
+        loweredGenerics.subst,
+        noHirType,
+    )
+    var decl = state.hir.decls.atMut(declId)
+    decl.genericParams = move loweredGenerics.params
+    decl.targetType = target
+    let symbol = package.symbols.at(symbolId)
+    if symbol.builtinRole == HirBuiltinTypeRole.Buffer {
+        decl.builtinRole = .Buffer
+    }
+}
+pub fun genericArgsFromParams(params: Vec<HirGenericParam>) -> Vec<HirGenericArg> {
+    var args = Vec::<HirGenericArg>.withCapacity(params.len())
+    for i in 0..params.len() {
+        let parameter = params.at(i)
+        if parameter.kind == HirGenericParamKind.Const {
+            args.push(HirGenericArg {
+                kind: .ConstInt,
+                typeId: parameter.typeId,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        } else {
+            args.push(HirGenericArg {
+                kind: .Type,
+                typeId: parameter.typeId,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+    }
+    return move args
+}
+pub fun createSyntheticPrimitiveDecls(mut state: SemaState, package: ResolvedPackage) {
+    for i in 0..package.symbols.len() {
+        let symbol = package.symbols.at(i)
+        if symbol.qualifiedName.view().startsWith("builtin.") &&
+            (symbol.kind == ResolvedSymbolKind.Record || symbol.kind == ResolvedSymbolKind.Interface) &&
+            state.symbolDecls.at(symbol.id) == noHirDecl {
+            var declKind = HirDeclKind.Struct
+            if symbol.kind == ResolvedSymbolKind.Interface {
+                declKind = .Interface
+            }
+            var decl = newDeclForSymbol(symbol, zeroSpan(0), declKind)
+            decl.moduleId = symbol.moduleId
+            if declKind == HirDeclKind.Struct {
+                decl.isCopy = true
+            }
+            let declId = pushDecl(mut state, symbol.moduleId, 0, move decl)
+            state.symbolDecls.atMut(symbol.id) = declId
+        }
+    }
+}

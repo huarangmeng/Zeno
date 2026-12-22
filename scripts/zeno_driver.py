@@ -24,6 +24,19 @@ def digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def safe_digest(path):
+    try:
+        target = Path(path)
+        return digest(target) if target.is_file() else None
+    except OSError:
+        return None
+
+
+def safe_reason_text(text: str) -> str:
+    # The protocol is line based and uses '|' as a field separator.
+    return "".join(c if c not in "\r\n|" else "_" for c in text)
+
+
 def fingerprint(data) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
@@ -67,37 +80,135 @@ def tool_identity(compiler, clang, runtime, target, mode):
                         [(str(p), digest(p)) for p in tools]])
 
 
+def output_problem(dest: Path, mode: str, prior):
+    if dest.is_symlink():
+        return "output-symlink"
+    if not dest.exists():
+        return "output-missing"
+    if not dest.is_file():
+        return "output-unreadable"
+    if mode.endswith("bin") and not os.access(dest, os.X_OK):
+        return "output-not-executable"
+    try:
+        if prior is not None and prior.get("digest") != digest(dest):
+            return "output-modified"
+    except OSError:
+        return "output-unreadable"
+    return "receipt-mismatch"
+
+
+def input_change_reason(prior: dict, inputs, identity: str, target: str, mode: str,
+                        compiler: str, clang: str, runtime: str) -> str:
+    if prior.get("program_digest") != safe_digest(compiler):
+        return "compiler-changed"
+    if (prior.get("clang_path") != clang
+            or prior.get("clang_digest") != (safe_digest(clang) if clang else None)):
+        return "toolchain-changed"
+    if (prior.get("runtime_path") != runtime
+            or prior.get("runtime_digest") != (safe_digest(runtime) if runtime else None)):
+        return "runtime-changed"
+    if prior.get("target") != target:
+        return "target-changed"
+    if prior.get("mode") != mode:
+        return "mode-changed"
+    old_inputs = prior.get("inputs")
+    if isinstance(old_inputs, list):
+        try:
+            old_map = {str(item[0]): item[1] for item in old_inputs if isinstance(item, list) and len(item) == 2}
+            new_map = {str(k): v for k, v in inputs}
+            for path in sorted(set(old_map) | set(new_map)):
+                if path not in new_map:
+                    return "input-removed|" + safe_reason_text(path)
+                if path not in old_map:
+                    return "input-added|" + safe_reason_text(path)
+                if old_map[path] != new_map[path]:
+                    kind = "input-changed"
+                    if path.endswith("Zeno.toml"):
+                        kind = "manifest-changed"
+                    elif path.endswith("Zeno.lock"):
+                        kind = "lockfile-changed"
+                    return kind + "|" + safe_reason_text(path)
+        except (TypeError, ValueError):
+            pass
+    if prior.get("identity") != identity:
+        return "environment-changed"
+    return "request-changed"
+
+
 def receipt(action, cache, compiler, clang, runtime, target, mode, output, *sources):
     # A receipt only authenticates an existing output. Never copy executable
     # bytes from the cache or trust file times, and never cache failures.
+    # A miss reports the first concrete difference after the 64 byte token.
     dest = Path(output)
     key = fingerprint([str(Path.cwd()), output])
     path = Path(cache) / "receipts-v1" / key
     identity = tool_identity(compiler, clang, runtime, target, mode)
-    inputs = [(s, digest(Path(s)) if Path(s).is_file() else None) for s in sources]
+    inputs = []
+    seen = set()
+    for source in sources:
+        name = str(source)
+        if name in seen:
+            continue
+        seen.add(name)
+        inputs.append((name, digest(Path(name)) if Path(name).is_file() else None))
     request = fingerprint([key, identity, inputs])
     plan = Path(cache) / "links-v1" / request
     if action == "probe":
+        prior = None
+        reason = "receipt-missing"
         try:
             prior = json.loads(path.read_bytes())
-            if (isinstance(prior, dict) and prior.get("key") == request
-                    and dest.is_file() and not dest.is_symlink()
-                    and (not mode.endswith("bin") or os.access(dest, os.X_OK))
-                    and prior.get("digest") == digest(dest)):
-                return "hit"
-            if (isinstance(prior, dict) and prior.get("key") == request
-                    and mode.startswith("dev-") and mode.endswith("-bin")
-                    and not dest.exists() and not dest.is_symlink()
-                    and prior.get("plan") and prior["plan"] == digest(plan)):
-                if relink(Path(cache), plan, clang, target, dest, runtime):
-                    prior["digest"] = digest(dest)
-                    atomic_write(path, json.dumps(prior).encode())
-                    return "relinked"
-        except (OSError, ValueError, RecursionError, subprocess.CalledProcessError):
+            if not isinstance(prior, dict):
+                prior = None
+                reason = "receipt-corrupt"
+        except FileNotFoundError:
             pass
-        return request
+        except (OSError, ValueError, RecursionError):
+            prior = None
+            reason = "receipt-corrupt"
+        if prior is not None and prior.get("key") == request:
+            try:
+                if (dest.is_file() and not dest.is_symlink()
+                        and (not mode.endswith("bin") or os.access(dest, os.X_OK))
+                        and prior.get("digest") == digest(dest)):
+                    return "hit"
+            except OSError:
+                pass
+            can_relink = (mode.startswith("dev-") and mode.endswith("-bin")
+                          and not dest.is_symlink())
+            if can_relink and prior.get("plan") and prior["plan"] == safe_digest(plan):
+                try:
+                    if relink(Path(cache), plan, clang, target, dest, runtime):
+                        prior["digest"] = digest(dest)
+                        atomic_write(path, json.dumps(prior).encode())
+                        return "relinked"
+                    reason = "relink-failed"
+                except (OSError, ValueError, RecursionError, subprocess.CalledProcessError):
+                    reason = "relink-failed"
+            elif can_relink and not dest.exists():
+                reason = "output-missing|relink-unavailable"
+            else:
+                reason = output_problem(dest, mode, prior)
+        elif prior is None:
+            reason = "receipt-missing" if reason == "receipt-missing" else reason
+        else:
+            reason = input_change_reason(
+                prior, inputs, identity, target, mode, compiler, clang, runtime)
+        return request + "\n" + reason
     if action == request and dest.is_file() and not dest.is_symlink():
-        data = dict(key=request, digest=digest(dest))
+        data = dict(
+            key=request,
+            digest=digest(dest),
+            identity=identity,
+            inputs=[[name, value] for name, value in inputs],
+            target=target,
+            mode=mode,
+            program_digest=safe_digest(compiler),
+            clang_path=clang,
+            clang_digest=safe_digest(clang) if clang else None,
+            runtime_path=runtime,
+            runtime_digest=safe_digest(runtime) if runtime else None,
+        )
         if plan.is_file():
             data["plan"] = digest(plan)
         atomic_write(path, json.dumps(data).encode())

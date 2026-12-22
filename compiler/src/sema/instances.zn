@@ -1,0 +1,384 @@
+// ============================================================================
+// Semantic analysis: generic instantiation bindings and monomorphized instances.
+// ============================================================================
+
+use zeno.ast.noBlock
+use zeno.diag.Span
+use zeno.hir.{
+    HirBodyId, HirDeclId, HirEffectBits, HirExprId, HirFnId, HirFunction, HirGenericArg,
+    HirGenericArgKind, HirGenericParam, HirGenericParamKind, HirLocalInfo, HirParam, HirPatternId,
+    HirTypeId, HirTypeKind, noHirBody, noHirDecl, noHirFn, noHirType, noSymbol
+}
+use zeno.sema.cloneHir.{cloneBodyForMono, clonePatternForMono}
+use zeno.sema.state.{FnMeta, InferBinding, MonoRequest, SemaState}
+use zeno.sema.support.{
+    cloneHirAccessModes, cloneHirAnnotations, cloneSourcePaths, cloneStringArray, makeLlvmSymbol,
+    sanitizeSymbolPart
+}
+use zeno.sema.typeInfer.{setInferBinding, unifyHirTypes}
+use zeno.sema.typeOps.substituteType
+use zeno.sema.types.{freshInferredType, makeNamedType, typeGenericTypeArgs, typeIsInferred}
+
+pub fun declInstantiationBindings(
+    state: SemaState,
+    declId: HirDeclId,
+    expectedType: HirTypeId,
+) -> Vec<InferBinding> {
+    var bindings = Vec::<InferBinding>.withCapacity(4)
+    if declId == noHirDecl || declId >= state.hir.decls.len() || expectedType == noHirType ||
+        expectedType >= state.hir.types.len() {
+        return move bindings
+    }
+    let decl = state.hir.decls.at(declId)
+    let expected = state.hir.types.at(expectedType)
+    if expected.kind != HirTypeKind.Named || expected.declId != declId {
+        return move bindings
+    }
+    var typeIndex: USize = 0
+    for g in 0..decl.genericParams.len() {
+        let parameter = decl.genericParams.at(g)
+        if parameter.kind != HirGenericParamKind.Type {
+            continue
+        }
+        if parameter.typeId == noHirType || parameter.typeId >= state.hir.types.len() {
+            continue
+        }
+        let placeholder = state.hir.types.at(parameter.typeId)
+        if placeholder.kind != HirTypeKind.Inferred {
+            continue
+        }
+        if typeIndex < expected.genericArgs.len() {
+            let arg = expected.genericArgs.at(typeIndex)
+            if arg.kind == HirGenericArgKind.Type && arg.typeId != noHirType {
+                bindings.push(InferBinding {
+                    inferVar: placeholder.inferVar,
+                    typeId: arg.typeId,
+                })
+            }
+        }
+        typeIndex += 1
+    }
+    return move bindings
+}
+pub fun enumVariantType(
+    mut state: SemaState,
+    declId: HirDeclId,
+    expectedType: HirTypeId,
+    span: Span,
+) -> HirTypeId {
+    if expectedType != noHirType && expectedType < state.hir.types.len() {
+        let expected = state.hir.types.at(expectedType)
+        if expected.kind == HirTypeKind.Named && expected.declId == declId {
+            return expectedType
+        }
+        if expected.kind == HirTypeKind.Inferred {
+            var args = Vec::<HirGenericArg>.withCapacity(2)
+            if declId < state.hir.decls.len() {
+                let decl = state.hir.decls.at(declId)
+                for g in 0..decl.genericParams.len() {
+                    if decl.genericParams.at(g).kind == HirGenericParamKind.Type {
+                        args.push(HirGenericArg {
+                            kind: .Type,
+                            typeId: freshInferredType(mut state, span),
+                            intValue: 0,
+                            boolValue: false,
+                            stringValue: String.empty(),
+                        })
+                    } else {
+                        args.push(HirGenericArg {
+                            kind: .ConstInt,
+                            typeId: decl.genericParams.at(g).typeId,
+                            intValue: 0,
+                            boolValue: false,
+                            stringValue: String.empty(),
+                        })
+                    }
+                }
+            }
+            let made = makeNamedType(mut state, declId, args, span)
+            var bindings = Vec::<InferBinding>.withCapacity(2)
+            unifyHirTypes(mut state, expectedType, made, mut bindings)
+            return made
+        }
+    }
+    var args = Vec::<HirGenericArg>.withCapacity(2)
+    if declId < state.hir.decls.len() {
+        let decl = state.hir.decls.at(declId)
+        for g in 0..decl.genericParams.len() {
+            if decl.genericParams.at(g).kind == HirGenericParamKind.Type {
+                args.push(HirGenericArg {
+                    kind: .Type,
+                    typeId: freshInferredType(mut state, span),
+                    intValue: 0,
+                    boolValue: false,
+                    stringValue: String.empty(),
+                })
+            } else {
+                args.push(HirGenericArg {
+                    kind: .ConstInt,
+                    typeId: decl.genericParams.at(g).typeId,
+                    intValue: 0,
+                    boolValue: false,
+                    stringValue: String.empty(),
+                })
+            }
+        }
+    }
+    return makeNamedType(mut state, declId, args, span)
+}
+pub fun createMonomorphizedInstance(
+    mut state: SemaState,
+    request: MonoRequest,
+) -> HirFnId {
+    let baseFnId = request.fnId
+    if baseFnId >= state.fnMetas.len() || baseFnId >= state.hir.functions.len() {
+        return noHirFn
+    }
+    var bindings = Vec::<InferBinding>.withCapacity(8)
+    if request.ownerDecl != noHirDecl && request.ownerDecl < state.hir.decls.len() {
+        let ownerDecl = state.hir.decls.at(request.ownerDecl)
+        var typeIndex: USize = 0
+        for g in 0..ownerDecl.genericParams.len() {
+            let parameter = ownerDecl.genericParams.at(g)
+            if parameter.kind != HirGenericParamKind.Type {
+                continue
+            }
+            if typeIndex < request.ownerArgTypes.len() && typeIsInferred(state, parameter.typeId) {
+                let placeholder = state.hir.types.at(parameter.typeId)
+                setInferBinding(
+                    mut bindings,
+                    placeholder.inferVar,
+                    request.ownerArgTypes.at(typeIndex),
+                )
+            }
+            typeIndex += 1
+        }
+    }
+    let baseReceiverType = state.fnMetas.at(baseFnId).receiverType
+    if baseReceiverType != noHirType && request.receiverType != noHirType {
+        unifyHirTypes(mut state, baseReceiverType, request.receiverType, mut bindings)
+    }
+    if baseReceiverType != noHirType && request.ownerArgTypes.len() > 0 {
+        let recvArgTypes = typeGenericTypeArgs(state, baseReceiverType)
+        for r in 0..recvArgTypes.len() {
+            let recvArg = recvArgTypes.at(r)
+            if r < request.ownerArgTypes.len() && typeIsInferred(state, recvArg) {
+                let placeholder = state.hir.types.at(recvArg)
+                setInferBinding(mut bindings, placeholder.inferVar, request.ownerArgTypes.at(r))
+            }
+        }
+    }
+    let metaGenericCount = state.fnMetas.at(baseFnId).genericParams.len()
+    for i in 0..metaGenericCount {
+        let genTypeId = state.fnMetas.at(baseFnId).genericParams.at(i).typeId
+        if i < request.argTypes.len() && typeIsInferred(state, genTypeId) {
+            let placeholder = state.hir.types.at(genTypeId)
+            setInferBinding(mut bindings, placeholder.inferVar, request.argTypes.at(i))
+        }
+    }
+    let paramCount = state.hir.functions.at(baseFnId).params.len()
+    let localCount = state.hir.functions.at(baseFnId).locals.len()
+    var paramTypes = Vec::<HirTypeId>.withCapacity(paramCount)
+    var params = Vec::<HirParam>.withCapacity(paramCount)
+    var patternMap = Vec::<HirPatternId>.withCapacity(8)
+    var exprMap = Vec::<HirExprId>.withCapacity(32)
+    var bodyMap = Vec::<HirBodyId>.withCapacity(4)
+    for i in 0..paramCount {
+        let pSpan = state.hir.functions.at(baseFnId).params.at(i).span
+        let pLocalId = state.hir.functions.at(baseFnId).params.at(i).localId
+        let pName = String.from(state.hir.functions.at(baseFnId).params.at(i).name.view())
+        let pPattern = state.hir.functions.at(baseFnId).params.at(i).pattern
+        let pTypeId = state.hir.functions.at(baseFnId).params.at(i).typeId
+        let pAccess = state.hir.functions.at(baseFnId).params.at(i).access
+        let pIsSelf = state.hir.functions.at(baseFnId).params.at(i).isSelf
+        let newType = substituteType(mut state, pTypeId, bindings)
+        paramTypes.push(newType)
+        let newPattern = clonePatternForMono(
+            mut state,
+            pPattern,
+            bindings,
+            mut patternMap,
+        )
+        params.push(HirParam {
+            span: pSpan,
+            localId: pLocalId,
+            name: move pName,
+            pattern: newPattern,
+            typeId: newType,
+            access: pAccess,
+            isSelf: pIsSelf,
+        })
+    }
+    var locals = Vec::<HirLocalInfo>.withCapacity(localCount)
+    for i in 0..localCount {
+        let lId = state.hir.functions.at(baseFnId).locals.at(i).id
+        let lName = String.from(state.hir.functions.at(baseFnId).locals.at(i).name.view())
+        let lTypeId = state.hir.functions.at(baseFnId).locals.at(i).typeId
+        let lIsMutable = state.hir.functions.at(baseFnId).locals.at(i).isMutable
+        let lIsParam = state.hir.functions.at(baseFnId).locals.at(i).isParam
+        let lIsSelf = state.hir.functions.at(baseFnId).locals.at(i).isSelf
+        let lAccess = state.hir.functions.at(baseFnId).locals.at(i).access
+        let lViewKind = state.hir.functions.at(baseFnId).locals.at(i).viewKind
+        let lSpan = state.hir.functions.at(baseFnId).locals.at(i).span
+        let newLocalType = substituteType(mut state, lTypeId, bindings)
+        locals.push(HirLocalInfo {
+            id: lId,
+            name: move lName,
+            typeId: newLocalType,
+            isMutable: lIsMutable,
+            isParam: lIsParam,
+            isSelf: lIsSelf,
+            access: lAccess,
+            viewKind: lViewKind,
+            span: lSpan,
+        })
+    }
+    var newBodyId = noHirBody
+    let oldHasBody = state.hir.functions.at(baseFnId).hasBody
+    let oldBodyId = state.hir.functions.at(baseFnId).bodyId
+    if oldHasBody && oldBodyId != noHirBody {
+        newBodyId = cloneBodyForMono(
+            mut state,
+            oldBodyId,
+            bindings,
+            mut exprMap,
+            mut bodyMap,
+            mut patternMap,
+        )
+    }
+    let oldReturnType = state.hir.functions.at(baseFnId).returnType
+    let returnType = substituteType(mut state, oldReturnType, bindings)
+    var concreteName = String.from(state.fnMetas.at(baseFnId).name.view())
+    concreteName.push("$")
+    concreteName.push(sanitizeSymbolPart(request.key.view()).view())
+    var qualifiedName = String.from(state.fnMetas.at(baseFnId).qualifiedName.view())
+    qualifiedName.push("$")
+    qualifiedName.push(sanitizeSymbolPart(request.key.view()).view())
+    let llvmSymbol = makeLlvmSymbol(mut state, qualifiedName.view())
+    var returnSources = cloneSourcePaths(state.hir.functions.at(baseFnId).returnSources)
+    let fnAnnotations = cloneHirAnnotations(state.hir.functions.at(baseFnId).annotations)
+    let oldFnSpan = state.hir.functions.at(baseFnId).span
+    let oldFnModuleId = state.hir.functions.at(baseFnId).moduleId
+    let oldFnVisibility = state.hir.functions.at(baseFnId).visibility
+    let oldFnAbi = state.hir.functions.at(baseFnId).abi
+    let oldFnTrustLevel = state.hir.functions.at(baseFnId).trustLevel
+    let oldFnEffects = state.hir.functions.at(baseFnId).effects
+    let oldFnIsAsync = state.hir.functions.at(baseFnId).isAsync
+    let oldFnIsExtern = state.hir.functions.at(baseFnId).isExtern
+    let oldFnIsConst = state.hir.functions.at(baseFnId).isConst
+    let oldFnIsMethod = state.hir.functions.at(baseFnId).isMethod
+    let oldFnIsInterfaceMethod = state.hir.functions.at(baseFnId).isInterfaceMethod
+    let oldFnIsExample = state.hir.functions.at(baseFnId).isExample
+    let oldFnIsDestroy = state.hir.functions.at(baseFnId).isDestroy
+    let oldFnReturnMode = state.hir.functions.at(baseFnId).returnMode
+    let oldFnHasExplicitFrom = state.hir.functions.at(baseFnId).hasExplicitFrom
+    let oldFnReceiverDeclId = state.hir.functions.at(baseFnId).receiverDeclId
+    let oldFnClosureCaptures = state.hir.functions.at(baseFnId).closureCaptureCount
+    let newFnId = state.hir.addFunction(HirFunction {
+        id: noHirFn,
+        span: oldFnSpan,
+        moduleId: oldFnModuleId,
+        symbolId: noSymbol,
+        name: move concreteName,
+        qualifiedName: move qualifiedName,
+        llvmSymbol: move llvmSymbol,
+        visibility: oldFnVisibility,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: move params,
+        locals: move locals,
+        returnType: returnType,
+        hasBody: oldHasBody,
+        bodyId: newBodyId,
+        abi: oldFnAbi,
+        trustLevel: oldFnTrustLevel,
+        effects: oldFnEffects,
+        isAsync: oldFnIsAsync,
+        isExtern: oldFnIsExtern,
+        isConst: oldFnIsConst,
+        isMethod: oldFnIsMethod,
+        isInterfaceMethod: oldFnIsInterfaceMethod,
+        isExample: oldFnIsExample,
+        isDestroy: oldFnIsDestroy,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: oldFnReturnMode,
+        hasExplicitFrom: oldFnHasExplicitFrom,
+        returnSources: move returnSources,
+        annotations: move fnAnnotations,
+        receiverDeclId: oldFnReceiverDeclId,
+        closureCaptureCount: oldFnClosureCaptures,
+    })
+    let concreteQualified = String.from(state.hir.functions.at(newFnId).qualifiedName.view())
+    let concreteFnName = String.from(state.hir.functions.at(newFnId).name.view())
+    let metaReceiverType = substituteType(mut state, state.fnMetas.at(baseFnId).receiverType, bindings)
+    let metaModuleId = state.fnMetas.at(baseFnId).moduleId
+    let metaModulePath = String.from(state.fnMetas.at(baseFnId).modulePath.view())
+    let metaPackageName = String.from(state.fnMetas.at(baseFnId).packageName.view())
+    let metaIsExtern = state.fnMetas.at(baseFnId).isExtern
+    let metaIsMethod = state.fnMetas.at(baseFnId).isMethod
+    let metaIsInterfaceMethod = state.fnMetas.at(baseFnId).isInterfaceMethod
+    let metaIsDestroy = state.fnMetas.at(baseFnId).isDestroy
+    let metaIsConst = state.fnMetas.at(baseFnId).isConst
+    let metaIsAsync = state.fnMetas.at(baseFnId).isAsync
+    let metaAbi = state.fnMetas.at(baseFnId).abi
+    let metaParamNames = cloneStringArray(state.fnMetas.at(baseFnId).paramNames)
+    let metaParamAccess = cloneHirAccessModes(state.fnMetas.at(baseFnId).paramAccess)
+    let metaReturnMode = state.fnMetas.at(baseFnId).returnMode
+    let metaHasExplicitFrom = state.fnMetas.at(baseFnId).hasExplicitFrom
+    let metaReturnSources = cloneSourcePaths(state.fnMetas.at(baseFnId).returnSources)
+    let metaDirectEffects = state.fnMetas.at(baseFnId).directEffects
+    let metaTrustLevel = state.fnMetas.at(baseFnId).trustLevel
+    let metaAnnotations = cloneHirAnnotations(state.fnMetas.at(baseFnId).annotations)
+    let metaSpan = state.fnMetas.at(baseFnId).span
+    let metaOwnerDecl = state.fnMetas.at(baseFnId).ownerDecl
+    let metaInterfaceDecl = state.fnMetas.at(baseFnId).interfaceDecl
+    let metaReceiverAccess = state.fnMetas.at(baseFnId).receiverAccess
+    let metaHasBody = state.fnMetas.at(baseFnId).hasBody
+    let metaAstItemIndex = state.fnMetas.at(baseFnId).astItemIndex
+    let metaAstMemberIndex = state.fnMetas.at(baseFnId).astMemberIndex
+    state.fnMetas.push(FnMeta {
+        fnId: newFnId,
+        symbolId: noSymbol,
+        moduleId: metaModuleId,
+        modulePath: move metaModulePath,
+        packageName: move metaPackageName,
+        name: move concreteFnName,
+        qualifiedName: move concreteQualified,
+        isExtern: metaIsExtern,
+        isMethod: metaIsMethod,
+        isInterfaceMethod: metaIsInterfaceMethod,
+        isDestroy: metaIsDestroy,
+        isExample: false,
+        isConst: metaIsConst,
+        isAsync: metaIsAsync,
+        abi: metaAbi,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        paramTypes: move paramTypes,
+        paramNames: move metaParamNames,
+        paramAccess: move metaParamAccess,
+        returnType: returnType,
+        returnMode: metaReturnMode,
+        hasExplicitFrom: metaHasExplicitFrom,
+        returnSources: move metaReturnSources,
+        directEffects: metaDirectEffects,
+        trustLevel: metaTrustLevel,
+        annotations: move metaAnnotations,
+        span: metaSpan,
+        ownerDecl: metaOwnerDecl,
+        interfaceDecl: metaInterfaceDecl,
+        receiverType: metaReceiverType,
+        receiverAccess: metaReceiverAccess,
+        hasBody: metaHasBody,
+        bodyId: newBodyId,
+        astBlockId: noBlock,
+        astItemIndex: metaAstItemIndex,
+        astMemberIndex: metaAstMemberIndex,
+        calls: Vec::<HirFnId>.withCapacity(0),
+        callSpans: Vec::<Span>.withCapacity(0),
+        externalCalls: Vec::<String>.withCapacity(0),
+        directEffectSpans: Vec::<Span>.withCapacity(0),
+        directEffectBits: Vec::<HirEffectBits>.withCapacity(0),
+        contractChecked: true,
+    })
+    return newFnId
+}
