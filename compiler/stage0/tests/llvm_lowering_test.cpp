@@ -8,6 +8,7 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -507,9 +508,11 @@ void testVerifiedLoweringAndMachineCode() {
   expect(lowered.ir.find("insertvalue") != std::string::npos &&
              lowered.ir.find("getelementptr") != std::string::npos,
          "aggregate construction and field places should be real IR");
-  expect(lowered.ir.find("call i32 @twice") != std::string::npos,
+  expect(lowered.ir.find("call i32 @tests.llvm_lowering.twice") !=
+             std::string::npos,
          "direct MIR calls should lower to LLVM calls");
-  expect(lowered.ir.find("define void @never_path()") != std::string::npos,
+  expect(lowered.ir.find("define void @tests.llvm_lowering.never_path()") !=
+             std::string::npos,
          "Never results should lower to a non-returning void CFG");
   expect(lowered.ir.find("alloca i128") != std::string::npos &&
              lowered.ir.find("alloca float") != std::string::npos &&
@@ -1089,12 +1092,12 @@ void testTextAndSliceLowering() {
       message += "\n- " + diagnostic.message;
     throw TestFailure(message);
   }
-  expect(lowered.ir.find("define i64 @sliceLen({ ptr, i64 } %arg0)") !=
-             std::string::npos &&
-             lowered.ir.find("define i64 @mutSliceLen({ ptr, i64 } %arg0)") !=
-                 std::string::npos &&
-             lowered.ir.find("define i64 @bytesLen({ ptr, i64 } %arg0)") !=
-                 std::string::npos &&
+  expect(lowered.ir.find("define i64 @tests.string_slice.sliceLen({ ptr, i64 } "
+                         "%arg0)") != std::string::npos &&
+             lowered.ir.find("define i64 @tests.string_slice.mutSliceLen({ ptr, "
+                             "i64 } %arg0)") != std::string::npos &&
+             lowered.ir.find("define i64 @tests.string_slice.bytesLen({ ptr, "
+                             "i64 } %arg0)") != std::string::npos &&
              lowered.ir.find("icmp uge i64") != std::string::npos &&
              lowered.ir.find("getelementptr inbounds i8, ptr") !=
                  std::string::npos,
@@ -1344,7 +1347,8 @@ void testBorrowReturnLowersToPointer() {
       message += "\n- " + diagnostic.message;
     throw TestFailure(message);
   }
-  expect(lowered.ir.find("define ptr @borrow(ptr %arg0)") != std::string::npos &&
+  expect(lowered.ir.find("define ptr @tests.borrow_return.borrow(ptr %arg0)") !=
+                 std::string::npos &&
              lowered.ir.find("ret ptr") != std::string::npos,
          "shared/mutable borrow returns must lower to ptr ABI results");
 }
@@ -1685,10 +1689,12 @@ void testMutParameterPointerAbi() {
       message += "\n- " + diagnostic.message;
     throw TestFailure(message);
   }
-  expect(lowered.ir.find("define void @bump(ptr %arg0)") != std::string::npos &&
+  expect(lowered.ir.find("define void @tests.mut_pointer_abi.bump(ptr %arg0)") !=
+                 std::string::npos &&
              lowered.ir.find("store i32") != std::string::npos,
          "mut parameters must use a pointer ABI and store through it");
-  expect(lowered.ir.find("call void @bump(ptr %local.") != std::string::npos,
+  expect(lowered.ir.find("call void @tests.mut_pointer_abi.bump(ptr %local.") !=
+             std::string::npos,
          "mut call sites must pass the caller storage pointer");
   const fs::path directory =
       fs::temp_directory_path() /
@@ -2064,6 +2070,187 @@ fun main() -> I32 {
   fs::remove_all(directory);
 }
 
+std::string bridgeSourceProgram(const fs::path &dataDirectory) {
+  const std::string dataPath = dataDirectory.generic_string();
+  std::ostringstream source;
+  source << "use alloc.collections.{String, Vec}\n"
+            "use core.mem.replace\n"
+            "use std.fs\n"
+            "use std.io\n"
+            "use std.process.Command\n"
+            "\n"
+            "fun helper(value: U64) -> U64 {\n"
+            "    return value + 1\n"
+            "}\n"
+            "\n"
+            "fun main() -> I32 {\n"
+            "    var s = String.withCapacity(32)\n"
+            "    s.pushChar('A')\n"
+            "    s.pushChar('你')\n"
+            "    let u: U64 = helper(41)\n"
+            "    let i: I64 = -7\n"
+            "    let f: F64 = 3.5\n"
+            "    let t: Text = \"!\"\n"
+            "    let b: Bool = true\n"
+            "    let u32v: U32 = 9\n"
+            "    let i32v: I32 = -2\n"
+            "    let u8v: U8 = 3\n"
+            "    let st = String.from(\"S\")\n"
+            "    s.pushFormat(u)\n"
+            "    s.pushFormat(i)\n"
+            "    s.pushFormat(f)\n"
+            "    s.pushFormat(t)\n"
+            "    s.pushFormat(b)\n"
+            "    s.pushFormat(u32v)\n"
+            "    s.pushFormat(i32v)\n"
+            "    s.pushFormat(u8v)\n"
+            "    s.pushFormat(st)\n"
+            "    if s.len() != 21 {\n"
+            "        return 1\n"
+            "    }\n"
+            "    if s.view() != \"A你42-73.5!true9-23S\" {\n"
+            "        return 2\n"
+            "    }\n"
+            "    var a: Vec<U64> = Vec.withCapacity(4)\n"
+            "    a.push(1)\n"
+            "    a.push(2)\n"
+            "    a.push(3)\n"
+            "    var b2: Vec<U64> = Vec.withCapacity(2)\n"
+            "    b2.push(4)\n"
+            "    b2.push(5)\n"
+            "    a.append(move b2)\n"
+            "    if a.len() != 5 {\n"
+            "        return 3\n"
+            "    }\n"
+            "    let removed = a.removeAt(1)\n"
+            "    if removed != 2 || a.len() != 4 {\n"
+            "        return 4\n"
+            "    }\n"
+            "    let old = a.replaceAt(0, 9)\n"
+            "    if old != 1 || a.at(0) != 9 {\n"
+            "        return 5\n"
+            "    }\n"
+            "    a.swap(0, 3)\n"
+            "    if a.at(0) != 5 || a.at(3) != 9 {\n"
+            "        return 6\n"
+            "    }\n"
+            "    a.truncate(2)\n"
+            "    if a.len() != 2 {\n"
+            "        return 7\n"
+            "    }\n"
+            "    var x: I64 = 5\n"
+            "    let prev = replace(mut x, 9)\n"
+            "    if prev != 5 || x != 9 {\n"
+            "        return 8\n"
+            "    }\n"
+            "    let base = \""
+         << dataPath
+         << "\"\n"
+            "    match fs.createDirAll(base) {\n"
+            "        Ok(_) => {}\n"
+            "        Err(_) => return 9\n"
+            "    }\n"
+            "    let path = \""
+         << dataPath
+         << "/file.txt\"\n"
+            "    match fs.writeAtomic(path, \"hello\".asBytes()) {\n"
+            "        Ok(_) => {}\n"
+            "        Err(_) => return 10\n"
+            "    }\n"
+            "    match fs.readToString(path) {\n"
+            "        Ok(text) => {\n"
+            "            if text.view() != \"hello\" {\n"
+            "                return 11\n"
+            "            }\n"
+            "        }\n"
+            "        Err(_) => return 12\n"
+            "    }\n"
+            "    match fs.removeFile(path) {\n"
+            "        Ok(_) => {}\n"
+            "        Err(_) => return 13\n"
+            "    }\n"
+            "    var cmd = Command.new(\"/bin/echo\")\n"
+            "    cmd.arg(\"hello\")\n"
+            "    cmd.arg(\"world\")\n"
+            "    match cmd.output() {\n"
+            "        Ok(out) => {\n"
+            "            if out.status.code != 0 {\n"
+            "                return 14\n"
+            "            }\n"
+            "            if out.stdout.len() != 12 {\n"
+            "                return 15\n"
+            "            }\n"
+            "        }\n"
+            "        Err(_) => return 16\n"
+            "    }\n"
+            "    io.println(\"bridges ok\")\n"
+            "    return 0\n"
+            "}\n";
+  return source.str();
+}
+
+void testStdlibRuntimeBridgesLinkAndRun() {
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-bridges-" +
+       std::to_string(static_cast<long long>(getpid())));
+  fs::remove_all(directory);
+  fs::create_directories(directory);
+  const fs::path sourcePath = directory / "bridges.zn";
+  const fs::path dataDirectory = directory / "data";
+  writeFile(sourcePath, bridgeSourceProgram(dataDirectory));
+  const auto lowered = lowerSourceText(sourcePath);
+  if (!lowered.accepted()) {
+    std::string message = "stdlib bridge module failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("@Command.new(") != std::string::npos &&
+             lowered.ir.find("@Command.arg(") != std::string::npos &&
+             lowered.ir.find("@Command.output(") != std::string::npos &&
+             lowered.ir.find("@zeno_stage0_proc_run") != std::string::npos &&
+             lowered.ir.find("@zeno_stage0_proc_result_free") !=
+                 std::string::npos &&
+             lowered.ir.find("@String.pushChar(") != std::string::npos &&
+             lowered.ir.find("@String.pushFormat") != std::string::npos &&
+             lowered.ir.find("@zeno_stage0_string_buffer_push") !=
+                 std::string::npos &&
+             lowered.ir.find("@Vec.append(") != std::string::npos &&
+             lowered.ir.find("@Vec.removeAt(") != std::string::npos &&
+             lowered.ir.find("@Vec.replaceAt(") != std::string::npos &&
+             lowered.ir.find("@Vec.swap(") != std::string::npos &&
+             lowered.ir.find("@Vec.truncate(") != std::string::npos &&
+             lowered.ir.find("@core.mem.replace(") != std::string::npos &&
+             lowered.ir.find("@std.fs.createDirAll(") != std::string::npos &&
+             lowered.ir.find("@std.fs.writeAtomic(") != std::string::npos &&
+             lowered.ir.find("@std.fs.removeFile(") != std::string::npos &&
+             lowered.ir.find("@zeno_stage0_fs_create_dir_all") !=
+                 std::string::npos &&
+             lowered.ir.find("@zeno_stage0_fs_write_atomic") !=
+                 std::string::npos &&
+             lowered.ir.find("@zeno_stage0_fs_remove_file") !=
+                 std::string::npos,
+         "all 13 stdlib bridges must lower to real runtime C ABI calls");
+  expect(lowered.ir.find("define linkonce_odr") != std::string::npos &&
+             lowered.ir.find("define i64 @app.bridges.helper(") !=
+                 std::string::npos,
+         "stdlib shims must be linkonce_odr while top-level user functions "
+         "stay externally linked with module-qualified symbols");
+  const fs::path clang = findLlvm22Clang(directory);
+  const fs::path executable = directory / "bridges";
+  const fs::path stdoutPath = directory / "stdout.txt";
+  compileAndLink(directory, lowered.ir, clang, executable, true);
+  const std::string command = shellQuote(executable) + " > " +
+                              shellQuote(stdoutPath) + " 2>/dev/null";
+  const int status = std::system(command.c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         "linked stdlib bridge executable must exit with 0");
+  expect(readFile(stdoutPath) == "bridges ok\n",
+         "linked stdlib bridge executable must print real stdout");
+  fs::remove_all(directory);
+}
+
 } // namespace
 
 int main() {
@@ -2082,6 +2269,7 @@ int main() {
     testMutParameterPointerAbi();
     testDynInterfaceVtableDispatch();
     testSourceContainerAndOsRuntimeShims();
+    testStdlibRuntimeBridgesLinkAndRun();
   } catch (const std::exception &error) {
     std::cerr << "llvm_lowering_test: FAIL: " << error.what() << '\n';
     return 1;

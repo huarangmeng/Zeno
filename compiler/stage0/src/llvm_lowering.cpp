@@ -107,6 +107,9 @@ constexpr std::string_view kHashMapLlvm =
     "{ ptr, ptr, ptr, ptr, ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, "
     "ptr, ptr, ptr, { ptr, ptr, ptr } }";
 constexpr std::string_view kHostBufferLlvm = "{ ptr, i64, i64 }";
+constexpr std::string_view kCommandStateLlvm =
+    "{ { ptr, i64 }, { ptr, i64, i64, i64, i64, i64, { ptr, ptr, ptr } } }";
+constexpr std::string_view kCommandLlvm = "{ ptr }";
 
 std::string methodLeaf(std::string_view name) {
   const std::size_t dot = name.rfind('.');
@@ -196,13 +199,90 @@ private:
       implMethodLookup_;
   std::map<std::pair<std::string, std::string>, std::string> vtableSymbols_;
 
+  static bool isExportedFunction(const HirFunction &function) {
+    if (function.exportedSymbol)
+      return true;
+    return std::any_of(
+        function.annotations.begin(), function.annotations.end(),
+        [](const HirAnnotation &annotation) {
+          return annotation.kind == HirAnnotationKind::Export;
+        });
+  }
+
   std::string functionName(const HirFunction &function) {
     // A bridge publishes its own wrapper and calls the internal symbol.
     if (function.abi == HirAbi::C && function.exportedSymbol)
       return llvmName(*function.exportedSymbol);
     if (&function == zenoEntry_)
       return llvmName("zeno.main");
+    if (!function.isExtern && function.abi == HirAbi::Zeno &&
+        !isExportedFunction(function) &&
+        function.name.find('.') == std::string::npos &&
+        !function.name.starts_with("__zeno_")) {
+      std::string qualified;
+      for (const auto &segment : module_.hir.path.segments) {
+        if (segment.empty())
+          continue;
+        if (!qualified.empty())
+          qualified.push_back('.');
+        qualified += segment;
+      }
+      if (!qualified.empty())
+        return llvmName(qualified + "." + function.name);
+    }
     return llvmName(function.name);
+  }
+
+  bool shimNeedsInternalLinkage(const std::string &name) const {
+    if (name.starts_with("__zeno_") && !name.starts_with("__zeno_example_"))
+      return true;
+    const std::string base = normalizedBuiltinName(name);
+    if (base == "Vec.push" || base == "Vec.pop" || base == "Vec.get" ||
+        base == "Vec.at" || base == "Vec.atMut" || base == "Vec.empty" ||
+        base == "Vec.withCapacity" || base == "Vec.withCapacityIn" ||
+        base == "Vec.append" || base == "Vec.removeAt" ||
+        base == "Vec.replaceAt" || base == "Vec.swap" ||
+        base == "Vec.extendFromSlice" || base == "String.pushFormat" ||
+        base == "Slice.at" || base == "Slice.get" || base == "Slice.slice" ||
+        base == "Slice.dropFirst" || base == "Slice.startsWith" ||
+        base == "Text.dropFirst" || base == "Text.slice" ||
+        base == "Array.len" || base == "Array.view" ||
+        base == "core.mem.replace" || base == "std.fs.readDir" ||
+        base.starts_with("Map.") || base.starts_with("Set.") ||
+        base.starts_with("Box.") || base.starts_with("Shared.") ||
+        base.starts_with("Mutex") || base.starts_with("Arena") ||
+        base.starts_with("Thread") || base.starts_with("Task"))
+      return true;
+    return false;
+  }
+
+  std::string shimDefinitionPrefix(const HirFunction &function) const {
+    if (shimNeedsInternalLinkage(function.name))
+      return "define private ";
+    return "define linkonce_odr ";
+  }
+
+  bool isCommandDeclaration(const HirDeclaration *declaration) const {
+    if (declaration == nullptr)
+      return false;
+    if (declaration->name != "Command" &&
+        !declaration->name.starts_with("Command$"))
+      return false;
+    const auto *structure =
+        std::get_if<HirStructDeclaration>(&declaration->payload);
+    return structure != nullptr && structure->fields.empty() &&
+           structure->genericParameters.empty();
+  }
+
+  bool isCommandType(HirTypeId id) {
+    id = resolveAliasType(id);
+    const auto *type = module_.hir.find(id);
+    if (type == nullptr)
+      return false;
+    const auto *named = std::get_if<HirNamedType>(&type->payload);
+    if (named == nullptr)
+      return false;
+    return isCommandDeclaration(module_.hir.find(named->declaration));
   }
 
   std::string addStringConstant(std::string_view contents) {
@@ -782,6 +862,8 @@ private:
               return finish({16, 8});
             if (isDynInterfaceType(id))
               return finish({16, 8});
+            if (isCommandType(id))
+              return finish({8, 8});
             if (role == HirBuiltinTypeRole::String || isStringBufferType(id))
               return finish({56, 8});
             if (role == HirBuiltinTypeRole::Vec ||
@@ -1528,7 +1610,8 @@ private:
                      : llvmType(interfaceMethod.returnType, interfaceMethod.span,
                                 true);
     std::ostringstream out;
-    out << "define " << resultType << ' ' << symbol << "(ptr %arg0";
+    out << "define linkonce_odr " << resultType << ' ' << symbol
+        << "(ptr %arg0";
     for (std::size_t index = 1; index < interfaceMethod.parameters.size();
          ++index)
       out << ", " << parameterLlvmType(interfaceMethod, index) << " %arg"
@@ -1662,6 +1745,11 @@ private:
              !enumeration->genericParameters.empty()) ||
             !named->arguments.empty()) &&
            declarationHasUnmonomorphizedFields(structure, enumeration))) {
+        continue;
+      }
+      if (isCommandDeclaration(declaration)) {
+        typeDefinitions_ << "%type." << type.id.value << " = type "
+                         << kCommandLlvm << "\n";
         continue;
       }
       typeDefinitions_ << "%type." << type.id.value << " = type { ";
@@ -1811,7 +1899,7 @@ private:
     temporary_ = savedTemporary;
     failureCounter_ = savedFailure;
     std::ostringstream shim;
-    shim << "define " << functionSignature(function, true) << " {\nentry:\n"
+    shim << shimDefinitionPrefix(function) << functionSignature(function, true) << " {\nentry:\n"
          << body.str() << "  ret i1 " << result << "\n}\n\n";
     functions_ << shim.str();
     return true;
@@ -1829,7 +1917,8 @@ private:
       const auto tagged = taggedEnumKind(function.parameters[0].type);
       if (tagged == TaggedEnumKind::None)
         return false;
-      functions_ << "define i1 " << sym << "(" << paramType
+      functions_ << shimDefinitionPrefix(function) << "i1 " << sym << "("
+                 << paramType
                  << " %arg0) {\nentry:\n  %tag = extractvalue " << paramType
                  << " %arg0, 0\n  ret i1 %tag\n}\n\n";
       return true;
@@ -1855,11 +1944,13 @@ private:
         field = 1;
       }
       if (resultType == "void") {
-        functions_ << "define void " << sym << "(" << paramType
+        functions_ << shimDefinitionPrefix(function) << "void " << sym << "("
+                   << paramType
                    << " %arg0) {\nentry:\n  ret void\n}\n\n";
         return true;
       }
-      functions_ << "define " << resultType << ' ' << sym << "(" << paramType
+      functions_ << shimDefinitionPrefix(function) << resultType << ' ' << sym
+                 << "(" << paramType
                  << " %arg0) {\nentry:\n  %value = extractvalue " << paramType
                  << " %arg0, " << field << "\n  ret " << resultType
                  << " %value\n}\n\n";
@@ -1884,7 +1975,7 @@ private:
         option ? TaggedEnumKind::Option : TaggedEnumKind::Result;
     const auto payloads = taggedPayloadTypes(function.returnType, tagged);
     std::ostringstream shim;
-    shim << "define " << functionSignature(function, true) << " {\nentry:\n";
+    shim << shimDefinitionPrefix(function) << functionSignature(function, true) << " {\nentry:\n";
     const std::string result = temporary();
     if (option) {
       if (!present) {
@@ -1983,7 +2074,7 @@ private:
     std::ostringstream out;
     int next = 0;
     const auto tmp = [&]() { return "%z" + std::to_string(next++); };
-    out << "define " << functionSignature(function, true) << " {\nentry:\n";
+    out << shimDefinitionPrefix(function) << functionSignature(function, true) << " {\nentry:\n";
     if (array != nullptr) {
       if (method == "len") {
         const std::string resultType =
@@ -2327,6 +2418,86 @@ private:
     return result;
   }
 
+  std::optional<HirPrimitiveKind> primitiveKindOf(HirTypeId id) {
+    id = resolveAliasType(id);
+    const auto *node = module_.hir.find(id);
+    if (node == nullptr)
+      return std::nullopt;
+    if (const auto *primitive =
+            std::get_if<HirPrimitiveType>(&node->payload))
+      return primitive->kind;
+    return std::nullopt;
+  }
+
+  void ensureStringFormatHelpers() {
+    ensureDeclaration(
+        "@zeno_stage0_string_buffer_push",
+        "declare i32 @zeno_stage0_string_buffer_push(ptr, ptr, i64)");
+    if (emittedShimHelpers_.insert("@.zeno.fmt.push.u64").second) {
+      functions_ << "define private void @.zeno.fmt.push.u64(ptr %str, i64 "
+                    "%value) {\nentry:\n"
+                 << "  %buf = alloca [24 x i8]\n"
+                 << "  %end = getelementptr inbounds [24 x i8], ptr %buf, i32 "
+                    "0, i32 24\n"
+                 << "  br label %loop\n"
+                 << "loop:\n"
+                 << "  %pos = phi ptr [ %end, %entry ], [ %nextPos, %loop ]\n"
+                 << "  %cur = phi i64 [ %value, %entry ], [ %q, %loop ]\n"
+                 << "  %q = udiv i64 %cur, 10\n"
+                 << "  %r = urem i64 %cur, 10\n"
+                 << "  %digit = add i64 %r, 48\n"
+                 << "  %d8 = trunc i64 %digit to i8\n"
+                 << "  %nextPos = getelementptr inbounds i8, ptr %pos, i64 -1\n"
+                 << "  store i8 %d8, ptr %nextPos\n"
+                 << "  %done = icmp eq i64 %q, 0\n"
+                 << "  br i1 %done, label %finish, label %loop\n"
+                 << "finish:\n"
+                 << "  %endI = ptrtoint ptr %end to i64\n"
+                 << "  %startI = ptrtoint ptr %nextPos to i64\n"
+                 << "  %len = sub i64 %endI, %startI\n"
+                 << "  %push = call i32 "
+                    "@zeno_stage0_string_buffer_push(ptr %str, ptr %nextPos, "
+                    "i64 %len)\n"
+                 << "  ret void\n}\n\n";
+    }
+    if (emittedShimHelpers_.insert("@.zeno.fmt.push.i64").second) {
+      functions_ << "define private void @.zeno.fmt.push.i64(ptr %str, i64 "
+                    "%value) {\nentry:\n"
+                 << "  %neg = icmp slt i64 %value, 0\n"
+                 << "  %mag = sub i64 0, %value\n"
+                 << "  %chosen = select i1 %neg, i64 %mag, i64 %value\n"
+                 << "  br i1 %neg, label %minus, label %digits\n"
+                 << "minus:\n"
+                 << "  %sign = alloca i8\n"
+                 << "  store i8 45, ptr %sign\n"
+                 << "  %p = call i32 @zeno_stage0_string_buffer_push(ptr %str, "
+                    "ptr %sign, i64 1)\n"
+                 << "  br label %digits\n"
+                 << "digits:\n"
+                 << "  call void @.zeno.fmt.push.u64(ptr %str, i64 %chosen)\n"
+                 << "  ret void\n}\n\n";
+    }
+    if (emittedShimHelpers_.insert("@.zeno.fmt.push.f64").second) {
+      ensureDeclaration("@snprintf",
+                        "declare i32 @snprintf(ptr, i64, ptr, ...)");
+      const std::string format = addStringConstant("%.15g");
+      functions_ << "define private void @.zeno.fmt.push.f64(ptr %str, double "
+                    "%value) {\nentry:\n"
+                 << "  %buf = alloca [64 x i8]\n"
+                 << "  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, "
+                    "i64 64, ptr "
+                 << format << ", double %value)\n"
+                 << "  %neg = icmp slt i32 %n, 0\n"
+                 << "  %nz = select i1 %neg, i32 0, i32 %n\n"
+                 << "  %over = icmp ugt i32 %nz, 64\n"
+                 << "  %clamped = select i1 %over, i32 64, i32 %nz\n"
+                 << "  %len = zext i32 %clamped to i64\n"
+                 << "  %p = call i32 @zeno_stage0_string_buffer_push(ptr %str, "
+                    "ptr %buf, i64 %len)\n"
+                 << "  ret void\n}\n\n";
+    }
+  }
+
   bool emitStringShim(const HirFunction &function, const std::string &sym,
                       const std::string &name) {
     const std::string method = methodLeaf(name);
@@ -2345,7 +2516,7 @@ private:
     std::ostringstream out;
     int next = 0;
     const auto tmp = [&]() { return "%z" + std::to_string(next++); };
-    out << "define " << functionSignature(function, true) << " {\nentry:\n";
+    out << shimDefinitionPrefix(function) << functionSignature(function, true) << " {\nentry:\n";
     if (method == "empty" || method == "withCapacity" ||
         method == "withCapacityIn") {
       ensureDeclaration(
@@ -2495,6 +2666,275 @@ private:
       functions_ << out.str();
       return true;
     }
+    if (method == "pushChar") {
+      if (function.parameters.size() != 2 ||
+          parameterLlvmType(function, 0) != "ptr")
+        return false;
+      ensureDeclaration(
+          "@zeno_stage0_string_buffer_push",
+          "declare i32 @zeno_stage0_string_buffer_push(ptr, ptr, i64)");
+      const std::string paramType = parameterLlvmType(function, 1);
+      std::string cp = "%arg1";
+      if (paramType == "i64" || paramType == "i128") {
+        cp = tmp();
+        out << "  " << cp << " = trunc " << paramType << " %arg1 to i32\n";
+      } else if (paramType == "i8" || paramType == "i16" || paramType == "i1") {
+        cp = tmp();
+        out << "  " << cp << " = zext " << paramType << " %arg1 to i32\n";
+      } else if (paramType != "i32") {
+        return false;
+      }
+      const std::string buffer = tmp();
+      const std::string lt80 = tmp();
+      out << "  " << buffer << " = alloca [4 x i8]\n"
+          << "  " << lt80 << " = icmp ult i32 " << cp << ", 128\n"
+          << "  br i1 " << lt80
+          << ", label %zpc_one, label %zpc_check2\n"
+          << "zpc_one:\n";
+      {
+        const std::string b0 = tmp();
+        const std::string slot = tmp();
+        out << "  " << b0 << " = trunc i32 " << cp << " to i8\n"
+            << "  " << slot << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 0\n"
+            << "  store i8 " << b0 << ", ptr " << slot << "\n"
+            << "  %zpc_push1 = call i32 "
+               "@zeno_stage0_string_buffer_push(ptr %arg0, ptr "
+            << buffer << ", i64 1)\n"
+            << "  ret void\n";
+      }
+      const std::string lt800 = tmp();
+      out << "zpc_check2:\n"
+          << "  " << lt800 << " = icmp ult i32 " << cp << ", 2048\n"
+          << "  br i1 " << lt800
+          << ", label %zpc_two, label %zpc_check3\n"
+          << "zpc_two:\n";
+      {
+        const std::string c0 = tmp();
+        const std::string o0 = tmp();
+        const std::string b0 = tmp();
+        const std::string c1 = tmp();
+        const std::string o1 = tmp();
+        const std::string b1 = tmp();
+        const std::string s0 = tmp();
+        const std::string s1 = tmp();
+        out << "  " << c0 << " = lshr i32 " << cp << ", 6\n"
+            << "  " << o0 << " = or i32 " << c0 << ", 192\n"
+            << "  " << b0 << " = trunc i32 " << o0 << " to i8\n"
+            << "  " << c1 << " = and i32 " << cp << ", 63\n"
+            << "  " << o1 << " = or i32 " << c1 << ", 128\n"
+            << "  " << b1 << " = trunc i32 " << o1 << " to i8\n"
+            << "  " << s0 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 0\n"
+            << "  store i8 " << b0 << ", ptr " << s0 << "\n"
+            << "  " << s1 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 1\n"
+            << "  store i8 " << b1 << ", ptr " << s1 << "\n"
+            << "  %zpc_push2 = call i32 "
+               "@zeno_stage0_string_buffer_push(ptr %arg0, ptr "
+            << buffer << ", i64 2)\n"
+            << "  ret void\n";
+      }
+      const std::string lt10000 = tmp();
+      out << "zpc_check3:\n"
+          << "  " << lt10000 << " = icmp ult i32 " << cp << ", 65536\n"
+          << "  br i1 " << lt10000
+          << ", label %zpc_three, label %zpc_four\n"
+          << "zpc_three:\n";
+      {
+        const std::string c0 = tmp();
+        const std::string o0 = tmp();
+        const std::string b0 = tmp();
+        const std::string c1 = tmp();
+        const std::string o1 = tmp();
+        const std::string b1 = tmp();
+        const std::string c2 = tmp();
+        const std::string o2 = tmp();
+        const std::string b2 = tmp();
+        const std::string s0 = tmp();
+        const std::string s1 = tmp();
+        const std::string s2 = tmp();
+        out << "  " << c0 << " = lshr i32 " << cp << ", 12\n"
+            << "  " << o0 << " = or i32 " << c0 << ", 224\n"
+            << "  " << b0 << " = trunc i32 " << o0 << " to i8\n"
+            << "  " << c1 << " = lshr i32 " << cp << ", 6\n"
+            << "  " << c1 << "b = and i32 " << c1 << ", 63\n"
+            << "  " << o1 << " = or i32 " << c1 << "b, 128\n"
+            << "  " << b1 << " = trunc i32 " << o1 << " to i8\n"
+            << "  " << c2 << " = and i32 " << cp << ", 63\n"
+            << "  " << o2 << " = or i32 " << c2 << ", 128\n"
+            << "  " << b2 << " = trunc i32 " << o2 << " to i8\n"
+            << "  " << s0 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 0\n"
+            << "  store i8 " << b0 << ", ptr " << s0 << "\n"
+            << "  " << s1 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 1\n"
+            << "  store i8 " << b1 << ", ptr " << s1 << "\n"
+            << "  " << s2 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 2\n"
+            << "  store i8 " << b2 << ", ptr " << s2 << "\n"
+            << "  %zpc_push3 = call i32 "
+               "@zeno_stage0_string_buffer_push(ptr %arg0, ptr "
+            << buffer << ", i64 3)\n"
+            << "  ret void\n";
+      }
+      out << "zpc_four:\n";
+      {
+        const std::string c0 = tmp();
+        const std::string o0 = tmp();
+        const std::string b0 = tmp();
+        const std::string c1 = tmp();
+        const std::string m1 = tmp();
+        const std::string o1 = tmp();
+        const std::string b1 = tmp();
+        const std::string c2 = tmp();
+        const std::string m2 = tmp();
+        const std::string o2 = tmp();
+        const std::string b2 = tmp();
+        const std::string c3 = tmp();
+        const std::string o3 = tmp();
+        const std::string b3 = tmp();
+        const std::string s0 = tmp();
+        const std::string s1 = tmp();
+        const std::string s2 = tmp();
+        const std::string s3 = tmp();
+        out << "  " << c0 << " = lshr i32 " << cp << ", 18\n"
+            << "  " << o0 << " = or i32 " << c0 << ", 240\n"
+            << "  " << b0 << " = trunc i32 " << o0 << " to i8\n"
+            << "  " << c1 << " = lshr i32 " << cp << ", 12\n"
+            << "  " << m1 << " = and i32 " << c1 << ", 63\n"
+            << "  " << o1 << " = or i32 " << m1 << ", 128\n"
+            << "  " << b1 << " = trunc i32 " << o1 << " to i8\n"
+            << "  " << c2 << " = lshr i32 " << cp << ", 6\n"
+            << "  " << m2 << " = and i32 " << c2 << ", 63\n"
+            << "  " << o2 << " = or i32 " << m2 << ", 128\n"
+            << "  " << b2 << " = trunc i32 " << o2 << " to i8\n"
+            << "  " << c3 << " = and i32 " << cp << ", 63\n"
+            << "  " << o3 << " = or i32 " << c3 << ", 128\n"
+            << "  " << b3 << " = trunc i32 " << o3 << " to i8\n"
+            << "  " << s0 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 0\n"
+            << "  store i8 " << b0 << ", ptr " << s0 << "\n"
+            << "  " << s1 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 1\n"
+            << "  store i8 " << b1 << ", ptr " << s1 << "\n"
+            << "  " << s2 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 2\n"
+            << "  store i8 " << b2 << ", ptr " << s2 << "\n"
+            << "  " << s3 << " = getelementptr inbounds [4 x i8], ptr "
+            << buffer << ", i32 0, i32 3\n"
+            << "  store i8 " << b3 << ", ptr " << s3 << "\n"
+            << "  %zpc_push4 = call i32 "
+               "@zeno_stage0_string_buffer_push(ptr %arg0, ptr "
+            << buffer << ", i64 4)\n"
+            << "  ret void\n}\n\n";
+      }
+      functions_ << out.str();
+      return true;
+    }
+    if (method == "pushFormat") {
+      if (function.parameters.size() != 2 ||
+          parameterLlvmType(function, 0) != "ptr")
+        return false;
+      const HirTypeId valueType = function.parameters[1].type;
+      const std::string valueLlvm = parameterLlvmType(function, 1);
+      const auto kind = primitiveKindOf(valueType);
+      const bool stringValue = isStringBufferType(valueType);
+      const bool textValue = !stringValue && (isSliceLikeType(valueType, function.span) ||
+                                             (kind && *kind == HirPrimitiveKind::String));
+      ensureDeclaration(
+          "@zeno_stage0_string_buffer_push",
+          "declare i32 @zeno_stage0_string_buffer_push(ptr, ptr, i64)");
+      if (stringValue) {
+        if (valueLlvm != layout)
+          return false;
+        const std::string data = tmp();
+        const std::string length = tmp();
+        out << "  " << data << " = extractvalue " << layout << " %arg1, 0\n"
+            << "  " << length << " = extractvalue " << layout << " %arg1, 1\n"
+            << "  %zfmt_push = call i32 "
+               "@zeno_stage0_string_buffer_push(ptr %arg0, ptr "
+            << data << ", i64 " << length << ")\n"
+            << "  ret void\n}\n\n";
+      } else if (textValue) {
+        if (valueLlvm != "{ ptr, i64 }")
+          return false;
+        const std::string data = tmp();
+        const std::string length = tmp();
+        out << "  " << data << " = extractvalue { ptr, i64 } %arg1, 0\n"
+            << "  " << length << " = extractvalue { ptr, i64 } %arg1, 1\n"
+            << "  %zfmt_push = call i32 "
+               "@zeno_stage0_string_buffer_push(ptr %arg0, ptr "
+            << data << ", i64 " << length << ")\n"
+            << "  ret void\n}\n\n";
+      } else if (kind && *kind == HirPrimitiveKind::Bool) {
+        const std::string trueConst = addStringConstant("true");
+        const std::string falseConst = addStringConstant("false");
+        out << "  br i1 %arg1, label %zfmt_true, label %zfmt_false\n"
+            << "zfmt_true:\n"
+            << "  %zfmt_pt = call i32 "
+               "@zeno_stage0_string_buffer_push(ptr %arg0, ptr "
+            << trueConst << ", i64 4)\n"
+            << "  ret void\n"
+            << "zfmt_false:\n"
+            << "  %zfmt_pf = call i32 "
+               "@zeno_stage0_string_buffer_push(ptr %arg0, ptr "
+            << falseConst << ", i64 5)\n"
+            << "  ret void\n}\n\n";
+      } else if (kind && (*kind == HirPrimitiveKind::F64 ||
+                          *kind == HirPrimitiveKind::F32)) {
+        ensureStringFormatHelpers();
+        if (*kind == HirPrimitiveKind::F32) {
+          const std::string wide = tmp();
+          out << "  " << wide << " = fpext float %arg1 to double\n"
+              << "  call void @.zeno.fmt.push.f64(ptr %arg0, double " << wide
+              << ")\n  ret void\n}\n\n";
+        } else {
+          out << "  call void @.zeno.fmt.push.f64(ptr %arg0, double %arg1)\n"
+              << "  ret void\n}\n\n";
+        }
+      } else if (kind && (*kind == HirPrimitiveKind::I8 ||
+                          *kind == HirPrimitiveKind::I16 ||
+                          *kind == HirPrimitiveKind::I32 ||
+                          *kind == HirPrimitiveKind::I64 ||
+                          *kind == HirPrimitiveKind::I128 ||
+                          *kind == HirPrimitiveKind::U8 ||
+                          *kind == HirPrimitiveKind::U16 ||
+                          *kind == HirPrimitiveKind::U32 ||
+                          *kind == HirPrimitiveKind::U64 ||
+                          *kind == HirPrimitiveKind::U128 ||
+                          *kind == HirPrimitiveKind::Char)) {
+        ensureStringFormatHelpers();
+        const bool isSigned =
+            *kind == HirPrimitiveKind::I8 || *kind == HirPrimitiveKind::I16 ||
+            *kind == HirPrimitiveKind::I32 || *kind == HirPrimitiveKind::I64 ||
+            *kind == HirPrimitiveKind::I128;
+        std::string value = "%arg1";
+        if (valueLlvm == "i1") {
+          value = tmp();
+          out << "  " << value << " = zext i1 %arg1 to i64\n";
+        } else if (valueLlvm == "i8" || valueLlvm == "i16" ||
+                   valueLlvm == "i32") {
+          value = tmp();
+          out << "  " << value << " = "
+              << (isSigned ? "sext " : "zext ") << valueLlvm
+              << " %arg1 to i64\n";
+        } else if (valueLlvm == "i128") {
+          value = tmp();
+          out << "  " << value << " = trunc i128 %arg1 to i64\n";
+        } else if (valueLlvm != "i64") {
+          return false;
+        }
+        out << "  call void @" << (isSigned ? ".zeno.fmt.push.i64"
+                                           : ".zeno.fmt.push.u64")
+            << "(ptr %arg0, i64 " << value << ")\n"
+            << "  ret void\n}\n\n";
+      } else {
+        return false;
+      }
+      functions_ << out.str();
+      return true;
+    }
     if (method == "clear") {
       if (parameterLlvmType(function, 0) != "ptr")
         return false;
@@ -2574,7 +3014,7 @@ private:
     std::ostringstream out;
     int next = 0;
     const auto tmp = [&]() { return "%z" + std::to_string(next++); };
-    out << "define " << functionSignature(function, true) << " {\nentry:\n";
+    out << shimDefinitionPrefix(function) << functionSignature(function, true) << " {\nentry:\n";
     if (method == "empty" || method == "withCapacity" ||
         method == "withCapacityIn") {
       ensureDeclaration(
@@ -2823,6 +3263,265 @@ private:
       functions_ << out.str();
       return true;
     }
+    if (method == "append") {
+      if (function.parameters.size() != 2 || receiverType != "ptr")
+        return false;
+      if (parameterLlvmType(function, 1) != layout)
+        return false;
+      ensureDeclaration("@zeno_stage0_vector_reserve",
+                        "declare i32 @zeno_stage0_vector_reserve(ptr, i64)");
+      ensureDeclaration("@zeno_stage0_vector_drop",
+                        "declare void @zeno_stage0_vector_drop(ptr)");
+      ensureDeclaration(
+          "@llvm.memcpy.p0.p0.i64",
+          "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)");
+      const std::string otherSlot = tmp();
+      const std::string selfLenPtr = tmp();
+      const std::string selfLen = tmp();
+      const std::string otherData = tmp();
+      const std::string otherLen = tmp();
+      const std::string newLen = tmp();
+      out << "  " << otherSlot << " = alloca " << layout << "\n  store "
+          << layout << " %arg1, ptr " << otherSlot << "\n  " << selfLenPtr
+          << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 1\n"
+          << "  " << selfLen << " = load i64, ptr " << selfLenPtr << "\n"
+          << "  " << otherData << " = extractvalue " << layout
+          << " %arg1, 0\n"
+          << "  " << otherLen << " = extractvalue " << layout
+          << " %arg1, 1\n"
+          << "  " << newLen << " = add i64 " << selfLen << ", " << otherLen
+          << "\n"
+          << "  %zap_res = call i32 @zeno_stage0_vector_reserve(ptr %arg0, "
+             "i64 "
+          << newLen << ")\n"
+          << "  %zap_has = icmp ugt i64 " << otherLen << ", 0\n"
+          << "  br i1 %zap_has, label %zap_copy, label %zap_done\n"
+          << "zap_copy:\n";
+      const std::string selfDataPtr = tmp();
+      const std::string selfData = tmp();
+      const std::string selfOff = tmp();
+      const std::string dest = tmp();
+      const std::string bytes = tmp();
+      out << "  " << selfDataPtr << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 0\n"
+          << "  " << selfData << " = load ptr, ptr " << selfDataPtr << "\n"
+          << "  " << selfOff << " = mul i64 " << selfLen << ", "
+          << elementSizeValue << "\n"
+          << "  " << dest << " = getelementptr inbounds i8, ptr " << selfData
+          << ", i64 " << selfOff << "\n"
+          << "  " << bytes << " = mul i64 " << otherLen << ", "
+          << elementSizeValue << "\n"
+          << "  call void @llvm.memcpy.p0.p0.i64(ptr " << dest << ", ptr "
+          << otherData << ", i64 " << bytes << ", i1 false)\n"
+          << "  br label %zap_done\n"
+          << "zap_done:\n"
+          << "  store i64 " << newLen << ", ptr " << selfLenPtr
+          << "\n  call void @zeno_stage0_vector_drop(ptr " << otherSlot
+          << ")\n  ret void\n}\n\n";
+      functions_ << out.str();
+      return true;
+    }
+    if (method == "removeAt") {
+      if (function.parameters.size() != 2 || receiverType != "ptr")
+        return false;
+      ensureDeclaration("@llvm.trap", "declare void @llvm.trap()");
+      ensureDeclaration(
+          "@llvm.memmove.p0.p0.i64",
+          "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)");
+      const std::string lenPtr = tmp();
+      const std::string len = tmp();
+      const std::string index =
+          shimI64(out, next, "%arg1", parameterLlvmType(function, 1));
+      const std::string inBounds = tmp();
+      out << "  " << lenPtr << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 1\n"
+          << "  " << len << " = load i64, ptr " << lenPtr << "\n"
+          << "  " << inBounds << " = icmp ult i64 " << index << ", " << len
+          << "\n  br i1 " << inBounds
+          << ", label %zrem_ok, label %zrem_trap\n"
+          << "zrem_trap:\n  call void @llvm.trap()\n  unreachable\n"
+          << "zrem_ok:\n";
+      const std::string dataPtr = tmp();
+      const std::string data = tmp();
+      const std::string offset = tmp();
+      const std::string elemPtr = tmp();
+      out << "  " << dataPtr << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 0\n"
+          << "  " << data << " = load ptr, ptr " << dataPtr << "\n"
+          << "  " << offset << " = mul i64 " << index << ", "
+          << elementSizeValue << "\n"
+          << "  " << elemPtr << " = getelementptr inbounds i8, ptr " << data
+          << ", i64 " << offset << "\n";
+      const std::string resultType =
+          llvmType(function.returnType, function.span, true);
+      std::string oldValue;
+      if (resultType != "void") {
+        oldValue = tmp();
+        out << "  " << oldValue << " = load " << resultType << ", ptr "
+            << elemPtr << "\n";
+      }
+      const std::string remaining = tmp();
+      const std::string shiftCount = tmp();
+      const std::string shiftBytes = tmp();
+      const std::string srcPtr = tmp();
+      const std::string hasShift = tmp();
+      out << "  " << remaining << " = sub i64 " << len << ", " << index
+          << "\n"
+          << "  " << shiftCount << " = sub i64 " << remaining << ", 1\n"
+          << "  " << shiftBytes << " = mul i64 " << shiftCount << ", "
+          << elementSizeValue << "\n"
+          << "  " << srcPtr << " = getelementptr inbounds i8, ptr " << elemPtr
+          << ", i64 " << elementSizeValue << "\n"
+          << "  " << hasShift << " = icmp ugt i64 " << shiftCount
+          << ", 0\n  br i1 " << hasShift
+          << ", label %zrem_shift, label %zrem_after\n"
+          << "zrem_shift:\n"
+          << "  call void @llvm.memmove.p0.p0.i64(ptr " << elemPtr
+          << ", ptr " << srcPtr << ", i64 " << shiftBytes << ", i1 false)\n"
+          << "  br label %zrem_after\n"
+          << "zrem_after:\n";
+      const std::string newLen = tmp();
+      out << "  " << newLen << " = sub i64 " << len << ", 1\n"
+          << "  store i64 " << newLen << ", ptr " << lenPtr << "\n";
+      if (resultType == "void") {
+        out << "  ret void\n}\n\n";
+      } else {
+        out << "  ret " << resultType << ' ' << oldValue << "\n}\n\n";
+      }
+      functions_ << out.str();
+      return true;
+    }
+    if (method == "replaceAt") {
+      if (function.parameters.size() != 3 || receiverType != "ptr")
+        return false;
+      ensureDeclaration("@llvm.trap", "declare void @llvm.trap()");
+      const std::string lenPtr = tmp();
+      const std::string len = tmp();
+      const std::string index =
+          shimI64(out, next, "%arg1", parameterLlvmType(function, 1));
+      const std::string inBounds = tmp();
+      out << "  " << lenPtr << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 1\n"
+          << "  " << len << " = load i64, ptr " << lenPtr << "\n"
+          << "  " << inBounds << " = icmp ult i64 " << index << ", " << len
+          << "\n  br i1 " << inBounds
+          << ", label %zrep_ok, label %zrep_trap\n"
+          << "zrep_trap:\n  call void @llvm.trap()\n  unreachable\n"
+          << "zrep_ok:\n";
+      const std::string dataPtr = tmp();
+      const std::string data = tmp();
+      const std::string offset = tmp();
+      const std::string elemPtr = tmp();
+      const std::string valueType = parameterLlvmType(function, 2);
+      out << "  " << dataPtr << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 0\n"
+          << "  " << data << " = load ptr, ptr " << dataPtr << "\n"
+          << "  " << offset << " = mul i64 " << index << ", "
+          << elementSizeValue << "\n"
+          << "  " << elemPtr << " = getelementptr inbounds i8, ptr " << data
+          << ", i64 " << offset << "\n";
+      const std::string resultType =
+          llvmType(function.returnType, function.span, true);
+      std::string oldValue;
+      if (resultType != "void") {
+        oldValue = tmp();
+        out << "  " << oldValue << " = load " << resultType << ", ptr "
+            << elemPtr << "\n";
+      }
+      out << "  store " << valueType << " %arg2, ptr " << elemPtr << "\n";
+      if (resultType == "void") {
+        out << "  ret void\n}\n\n";
+      } else {
+        out << "  ret " << resultType << ' ' << oldValue << "\n}\n\n";
+      }
+      functions_ << out.str();
+      return true;
+    }
+    if (method == "swap") {
+      if (function.parameters.size() != 3 || receiverType != "ptr")
+        return false;
+      ensureDeclaration("@llvm.trap", "declare void @llvm.trap()");
+      ensureDeclaration(
+          "@llvm.memcpy.p0.p0.i64",
+          "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)");
+      const std::string lenPtr = tmp();
+      const std::string len = tmp();
+      const std::string first =
+          shimI64(out, next, "%arg1", parameterLlvmType(function, 1));
+      const std::string second =
+          shimI64(out, next, "%arg2", parameterLlvmType(function, 2));
+      const std::string inFirst = tmp();
+      const std::string inSecond = tmp();
+      const std::string inBoth = tmp();
+      const std::string same = tmp();
+      out << "  " << lenPtr << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 1\n"
+          << "  " << len << " = load i64, ptr " << lenPtr << "\n"
+          << "  " << inFirst << " = icmp ult i64 " << first << ", " << len
+          << "\n"
+          << "  " << inSecond << " = icmp ult i64 " << second << ", " << len
+          << "\n"
+          << "  " << inBoth << " = and i1 " << inFirst << ", " << inSecond
+          << "\n  br i1 " << inBoth
+          << ", label %zswap_ok, label %zswap_trap\n"
+          << "zswap_trap:\n  call void @llvm.trap()\n  unreachable\n"
+          << "zswap_ok:\n"
+          << "  " << same << " = icmp eq i64 " << first << ", " << second
+          << "\n  br i1 " << same
+          << ", label %zswap_done, label %zswap_do\n"
+          << "zswap_do:\n";
+      const std::string dataPtr = tmp();
+      const std::string data = tmp();
+      const std::string off1 = tmp();
+      const std::string off2 = tmp();
+      const std::string slot1 = tmp();
+      const std::string slot2 = tmp();
+      const std::string temp = tmp();
+      out << "  " << dataPtr << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 0\n"
+          << "  " << data << " = load ptr, ptr " << dataPtr << "\n"
+          << "  " << off1 << " = mul i64 " << first << ", " << elementSizeValue
+          << "\n"
+          << "  " << off2 << " = mul i64 " << second << ", "
+          << elementSizeValue << "\n"
+          << "  " << slot1 << " = getelementptr inbounds i8, ptr " << data
+          << ", i64 " << off1 << "\n"
+          << "  " << slot2 << " = getelementptr inbounds i8, ptr " << data
+          << ", i64 " << off2 << "\n"
+          << "  " << temp << " = alloca [" << elementSizeValue << " x i8]\n"
+          << "  call void @llvm.memcpy.p0.p0.i64(ptr " << temp << ", ptr "
+          << slot1 << ", i64 " << elementSizeValue << ", i1 false)\n"
+          << "  call void @llvm.memcpy.p0.p0.i64(ptr " << slot1 << ", ptr "
+          << slot2 << ", i64 " << elementSizeValue << ", i1 false)\n"
+          << "  call void @llvm.memcpy.p0.p0.i64(ptr " << slot2 << ", ptr "
+          << temp << ", i64 " << elementSizeValue << ", i1 false)\n"
+          << "  br label %zswap_done\n"
+          << "zswap_done:\n  ret void\n}\n\n";
+      functions_ << out.str();
+      return true;
+    }
+    if (method == "truncate") {
+      if (function.parameters.size() != 2 || receiverType != "ptr")
+        return false;
+      const std::string lenPtr = tmp();
+      const std::string len = tmp();
+      const std::string newLen =
+          shimI64(out, next, "%arg1", parameterLlvmType(function, 1));
+      const std::string smaller = tmp();
+      const std::string chosen = tmp();
+      out << "  " << lenPtr << " = getelementptr inbounds " << layout
+          << ", ptr %arg0, i32 0, i32 1\n"
+          << "  " << len << " = load i64, ptr " << lenPtr << "\n"
+          << "  " << smaller << " = icmp ult i64 " << newLen << ", " << len
+          << "\n"
+          << "  " << chosen << " = select i1 " << smaller << ", i64 " << newLen
+          << ", i64 " << len << "\n"
+          << "  store i64 " << chosen << ", ptr " << lenPtr
+          << "\n  ret void\n}\n\n";
+      functions_ << out.str();
+      return true;
+    }
     if (method == "reserve" || method == "tryReserve") {
       if (function.parameters.size() != 2 || receiverType != "ptr")
         return false;
@@ -2987,7 +3686,7 @@ private:
     std::ostringstream out;
     int next = 0;
     const auto tmp = [&]() { return "%z" + std::to_string(next++); };
-    out << "define " << functionSignature(function, true) << " {\nentry:\n";
+    out << shimDefinitionPrefix(function) << functionSignature(function, true) << " {\nentry:\n";
     if (staticMethod) {
       ensureDeclaration(
           "@zeno_stage0_hash_map_init_default",
@@ -3272,7 +3971,7 @@ private:
     std::ostringstream out;
     int next = 0;
     const auto tmp = [&]() { return "%z" + std::to_string(next++); };
-    out << "define " << functionSignature(function, true) << " {\nentry:\n";
+    out << shimDefinitionPrefix(function) << functionSignature(function, true) << " {\nentry:\n";
     const HirBuiltinTypeRole returnRole = builtinRoleOf(function.returnType);
     const HirBuiltinTypeRole receiverRole =
         function.parameters.empty()
@@ -3487,7 +4186,7 @@ private:
       ensureDeclaration(
           "@zeno_stage0_allocator_deallocate",
           "declare void @zeno_stage0_allocator_deallocate(ptr, i64, i64)");
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n";
       const std::string res = tmp();
       const std::string state = tmp();
@@ -3544,7 +4243,7 @@ private:
     if (function.parameters.empty() ||
         !isArenaAllocatorType(function.parameters[0].type))
       return false;
-    out << "define " << functionSignature(function, true) << " {\nentry:\n";
+    out << shimDefinitionPrefix(function) << functionSignature(function, true) << " {\nentry:\n";
     const std::string receiverLlvm = parameterLlvmType(function, 0);
     auto loadState = [&](std::string &state) -> bool {
       if (receiverLlvm == "{ ptr }") {
@@ -3675,7 +4374,7 @@ private:
           llvmType(*payloads.first, function.span);
       const std::string resultPackLlvm =
           llvmType(function.returnType, function.span);
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n";
       const std::string ctx = tmp();
       const std::string resultSlot = tmp();
@@ -3753,7 +4452,7 @@ private:
       const std::string receiverLlvm = parameterLlvmType(function, 0);
       if (receiverLlvm != "{ ptr, ptr }")
         return false;
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n";
       const std::string thread = tmp();
       const std::string ctx = tmp();
@@ -3881,7 +4580,7 @@ private:
       const std::string host = tmp();
       const std::string status = tmp();
       const std::string ok = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << res << " = alloca " << resultLlvm << "\n"
           << "  store " << resultLlvm << " zeroinitializer, ptr " << res
           << "\n  " << host << " = alloca { ptr, i64, i64 }\n"
@@ -3933,7 +4632,7 @@ private:
       return true;
     }
     if (matches("fs", "writeAll") || matches("fs", "writeText") ||
-        matches("fs", "writeBytes")) {
+        matches("fs", "writeBytes") || matches("fs", "writeAtomic")) {
       if (function.parameters.size() != 2 ||
           parameterLlvmType(function, 0) != "{ ptr, i64 }" ||
           parameterLlvmType(function, 1) != "{ ptr, i64 }")
@@ -3948,17 +4647,20 @@ private:
           llvmType(function.returnType, function.span);
       const std::string payloadLlvm = llvmType(*payloads.first, function.span);
       const std::string errorLlvm = llvmType(*payloads.second, function.span);
+      const bool atomic = matches("fs", "writeAtomic");
+      const std::string runtimeName =
+          atomic ? "zeno_stage0_fs_write_atomic" : "zeno_stage0_fs_write_all";
       ensureDeclaration(
-          "@zeno_stage0_fs_write_all",
-          "declare i32 @zeno_stage0_fs_write_all({ ptr, i64 }, { ptr, i64 })");
+          "@" + runtimeName,
+          "declare i32 @" + runtimeName + "({ ptr, i64 }, { ptr, i64 })");
       const std::string res = tmp();
       const std::string status = tmp();
       const std::string ok = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << res << " = alloca " << resultLlvm << "\n"
           << "  store " << resultLlvm << " zeroinitializer, ptr " << res
-          << "\n  " << status
-          << " = call i32 @zeno_stage0_fs_write_all({ ptr, i64 } %arg0, { ptr, "
+          << "\n  " << status << " = call i32 @" << runtimeName
+          << "({ ptr, i64 } %arg0, { ptr, "
              "i64 } %arg1)\n  "
           << ok << " = icmp eq i32 " << status << ", 0\n  br i1 " << ok
           << ", label %zos_write_ok, label %zos_write_err\nzos_write_ok:\n";
@@ -3982,6 +4684,55 @@ private:
       functions_ << out.str();
       return true;
     }
+    if (matches("fs", "createDirAll") || matches("fs", "removeFile")) {
+      if (function.parameters.size() != 1 ||
+          parameterLlvmType(function, 0) != "{ ptr, i64 }")
+        return false;
+      if (taggedEnumKind(function.returnType) != TaggedEnumKind::Result)
+        return false;
+      const auto payloads =
+          taggedPayloadTypes(function.returnType, TaggedEnumKind::Result);
+      if (!payloads.first || !payloads.second)
+        return false;
+      const std::string resultLlvm =
+          llvmType(function.returnType, function.span);
+      const std::string payloadLlvm = llvmType(*payloads.first, function.span);
+      const std::string errorLlvm = llvmType(*payloads.second, function.span);
+      const std::string runtimeName =
+          matches("fs", "createDirAll") ? "zeno_stage0_fs_create_dir_all"
+                                        : "zeno_stage0_fs_remove_file";
+      ensureDeclaration("@" + runtimeName,
+                        "declare i32 @" + runtimeName + "({ ptr, i64 })");
+      const std::string res = tmp();
+      const std::string status = tmp();
+      const std::string ok = tmp();
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
+          << " {\nentry:\n  " << res << " = alloca " << resultLlvm << "\n"
+          << "  store " << resultLlvm << " zeroinitializer, ptr " << res
+          << "\n  " << status << " = call i32 @" << runtimeName
+          << "({ ptr, i64 } %arg0)\n  " << ok << " = icmp eq i32 " << status
+          << ", 0\n  br i1 " << ok
+          << ", label %zos_fs_ok, label %zos_fs_err\nzos_fs_ok:\n";
+      const std::string tagPtr = tmp();
+      const std::string okPtr = tmp();
+      out << "  " << tagPtr << " = getelementptr inbounds " << resultLlvm
+          << ", ptr " << res << ", i32 0, i32 0\n  store i1 true, ptr "
+          << tagPtr << "\n  " << okPtr << " = getelementptr inbounds "
+          << resultLlvm << ", ptr " << res << ", i32 0, i32 1\n  store "
+          << payloadLlvm << " zeroinitializer, ptr " << okPtr
+          << "\n  br label %zos_fs_done\nzos_fs_err:\n";
+      const std::string errVal = errorValue(status, errorLlvm);
+      const std::string errPtr = tmp();
+      out << "  " << errPtr << " = getelementptr inbounds " << resultLlvm
+          << ", ptr " << res << ", i32 0, i32 2\n  store " << errorLlvm << ' '
+          << errVal << ", ptr " << errPtr
+          << "\n  br label %zos_fs_done\nzos_fs_done:\n";
+      const std::string loaded = tmp();
+      out << "  " << loaded << " = load " << resultLlvm << ", ptr " << res
+          << "\n  ret " << resultLlvm << ' ' << loaded << "\n}\n\n";
+      functions_ << out.str();
+      return true;
+    }
     if (matches("fs", "exists")) {
       if (function.parameters.size() != 1 ||
           parameterLlvmType(function, 0) != "{ ptr, i64 }")
@@ -3995,7 +4746,7 @@ private:
       const std::string statusOk = tmp();
       const std::string nonZero = tmp();
       const std::string both = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << flag << " = alloca i32\n  store i32 0, ptr "
           << flag << "\n  " << status
           << " = call i32 @zeno_stage0_fs_exists({ ptr, i64 } %arg0, ptr "
@@ -4029,7 +4780,7 @@ private:
       const std::string meta = tmp();
       const std::string status = tmp();
       const std::string ok = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << res << " = alloca " << resultLlvm << "\n"
           << "  store " << resultLlvm << " zeroinitializer, ptr " << res
           << "\n  " << meta
@@ -4125,7 +4876,7 @@ private:
       const std::string status = tmp();
       const std::string ok = tmp();
       const std::string vec = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << res << " = alloca " << resultLlvm << "\n"
           << "  store " << resultLlvm << " zeroinitializer, ptr " << res
           << "\n  " << list << " = alloca { ptr, i64 }\n"
@@ -4255,7 +5006,7 @@ private:
                         "declare i32 @zeno_stage0_vector_push(ptr, ptr)");
       const std::string vec = tmp();
       const std::string argc = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << vec << " = alloca " << kVectorLlvm << "\n"
           << "  %zos_vinit = call i32 @zeno_stage0_vector_init_default(ptr "
           << vec << ", i64 " << std::max<std::uint64_t>(1, elementSize)
@@ -4328,7 +5079,7 @@ private:
       const std::string foundValue = tmp();
       const std::string foundFlag = tmp();
       const std::string both = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << host
           << " = alloca { ptr, i64, i64 }\n  store { ptr, i64, i64 } "
              "zeroinitializer, ptr "
@@ -4399,7 +5150,7 @@ private:
       const std::string host = tmp();
       const std::string status = tmp();
       const std::string ok = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << res << " = alloca " << resultLlvm << "\n"
           << "  store " << resultLlvm << " zeroinitializer, ptr " << res
           << "\n  " << host
@@ -4451,6 +5202,436 @@ private:
       functions_ << out.str();
       return true;
     }
+    const bool commandNew =
+        name == "Command.new" || name.ends_with(".Command.new");
+    const bool commandArg =
+        name == "Command.arg" || name.ends_with(".Command.arg");
+    const bool commandOutput =
+        name == "Command.output" || name.ends_with(".Command.output");
+    if (commandNew) {
+      if (function.parameters.size() != 1 ||
+          parameterLlvmType(function, 0) != "{ ptr, i64 }" ||
+          !isCommandType(function.returnType))
+        return false;
+      const std::string resultLlvm =
+          llvmType(function.returnType, function.span);
+      ensureDeclaration(
+          "@zeno_stage0_allocator_allocate",
+          "declare ptr @zeno_stage0_allocator_allocate(i64, i64)");
+      ensureDeclaration("@zeno_stage0_vector_init_default",
+                        "declare i32 @zeno_stage0_vector_init_default(ptr, "
+                        "i64, i64)");
+      ensureDeclaration(
+          "@llvm.memcpy.p0.p0.i64",
+          "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)");
+      const std::string state = tmp();
+      const std::string data = tmp();
+      const std::string length = tmp();
+      const std::string isZero = tmp();
+      const std::string allocSize = tmp();
+      const std::string buffer = tmp();
+      const std::string hasBytes = tmp();
+      const std::string programField = tmp();
+      const std::string text0 = tmp();
+      const std::string text1 = tmp();
+      const std::string argsField = tmp();
+      const std::string result0 = tmp();
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
+          << " {\nentry:\n  " << state
+          << " = call ptr @zeno_stage0_allocator_allocate(i64 88, i64 8)\n  "
+             "store "
+          << kCommandStateLlvm << " zeroinitializer, ptr " << state << "\n  "
+          << data << " = extractvalue { ptr, i64 } %arg0, 0\n  " << length
+          << " = extractvalue { ptr, i64 } %arg0, 1\n  " << isZero
+          << " = icmp eq i64 " << length << ", 0\n  " << allocSize
+          << " = select i1 " << isZero << ", i64 1, i64 " << length << "\n  "
+          << buffer
+          << " = call ptr @zeno_stage0_allocator_allocate(i64 " << allocSize
+          << ", i64 1)\n  " << hasBytes << " = icmp ugt i64 " << length
+          << ", 0\n  br i1 " << hasBytes
+          << ", label %zcmd_new_copy, label %zcmd_new_nocopy\n"
+          << "zcmd_new_copy:\n"
+          << "  call void @llvm.memcpy.p0.p0.i64(ptr " << buffer << ", ptr "
+          << data << ", i64 " << length << ", i1 false)\n"
+          << "  br label %zcmd_new_nocopy\n"
+          << "zcmd_new_nocopy:\n"
+          << "  " << programField << " = getelementptr inbounds "
+          << kCommandStateLlvm << ", ptr " << state
+          << ", i32 0, i32 0\n  " << text0
+          << " = insertvalue { ptr, i64 } zeroinitializer, ptr " << buffer
+          << ", 0\n  " << text1 << " = insertvalue { ptr, i64 } " << text0
+          << ", i64 " << length << ", 1\n  store { ptr, i64 } " << text1
+          << ", ptr " << programField << "\n  " << argsField
+          << " = getelementptr inbounds " << kCommandStateLlvm << ", ptr "
+          << state << ", i32 0, i32 1\n  %zcmd_new_init = call i32 "
+             "@zeno_stage0_vector_init_default(ptr "
+          << argsField << ", i64 16, i64 8)\n  " << result0
+          << " = insertvalue " << resultLlvm << " zeroinitializer, ptr "
+          << state << ", 0\n  ret " << resultLlvm << ' ' << result0
+          << "\n}\n\n";
+      functions_ << out.str();
+      return true;
+    }
+    if (commandArg) {
+      if (function.parameters.size() != 2 ||
+          !isCommandType(function.parameters[0].type) ||
+          parameterLlvmType(function, 1) != "{ ptr, i64 }")
+        return false;
+      const std::string receiverType = parameterLlvmType(function, 0);
+      if (receiverType != "ptr" && receiverType != kCommandLlvm &&
+          !isCommandType(function.parameters[0].type))
+        return false;
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
+          << " {\nentry:\n";
+      std::string state;
+      if (receiverType == "ptr") {
+        const std::string slot = tmp();
+        state = tmp();
+        out << "  " << slot << " = getelementptr inbounds " << kCommandLlvm
+            << ", ptr %arg0, i32 0, i32 0\n  " << state
+            << " = load ptr, ptr " << slot << "\n";
+      } else {
+        state = tmp();
+        out << "  " << state << " = extractvalue " << receiverType
+            << " %arg0, 0\n";
+      }
+      ensureDeclaration(
+          "@zeno_stage0_allocator_allocate",
+          "declare ptr @zeno_stage0_allocator_allocate(i64, i64)");
+      ensureDeclaration("@zeno_stage0_vector_push",
+                        "declare i32 @zeno_stage0_vector_push(ptr, ptr)");
+      ensureDeclaration(
+          "@llvm.memcpy.p0.p0.i64",
+          "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)");
+      const std::string data = tmp();
+      const std::string length = tmp();
+      const std::string isZero = tmp();
+      const std::string allocSize = tmp();
+      const std::string buffer = tmp();
+      const std::string hasBytes = tmp();
+      const std::string argsField = tmp();
+      const std::string text0 = tmp();
+      const std::string text1 = tmp();
+      const std::string spill = tmp();
+      out << "  " << data << " = extractvalue { ptr, i64 } %arg1, 0\n  "
+          << length << " = extractvalue { ptr, i64 } %arg1, 1\n  " << isZero
+          << " = icmp eq i64 " << length << ", 0\n  " << allocSize
+          << " = select i1 " << isZero << ", i64 1, i64 " << length << "\n  "
+          << buffer
+          << " = call ptr @zeno_stage0_allocator_allocate(i64 " << allocSize
+          << ", i64 1)\n  " << hasBytes << " = icmp ugt i64 " << length
+          << ", 0\n  br i1 " << hasBytes
+          << ", label %zcmd_arg_copy, label %zcmd_arg_nocopy\n"
+          << "zcmd_arg_copy:\n"
+          << "  call void @llvm.memcpy.p0.p0.i64(ptr " << buffer << ", ptr "
+          << data << ", i64 " << length << ", i1 false)\n"
+          << "  br label %zcmd_arg_nocopy\n"
+          << "zcmd_arg_nocopy:\n  " << argsField
+          << " = getelementptr inbounds " << kCommandStateLlvm << ", ptr "
+          << state << ", i32 0, i32 1\n  " << spill << " = alloca { ptr, i64 "
+             "}\n  " << text0
+          << " = insertvalue { ptr, i64 } zeroinitializer, ptr " << buffer
+          << ", 0\n  " << text1 << " = insertvalue { ptr, i64 } " << text0
+          << ", i64 " << length << ", 1\n  store { ptr, i64 } " << text1
+          << ", ptr " << spill << "\n  %zcmd_arg_push = call i32 "
+             "@zeno_stage0_vector_push(ptr "
+          << argsField << ", ptr " << spill << ")\n  ret void\n}\n\n";
+      functions_ << out.str();
+      return true;
+    }
+    if (commandOutput) {
+      if (function.parameters.size() != 1 ||
+          !isCommandType(function.parameters[0].type))
+        return false;
+      if (taggedEnumKind(function.returnType) != TaggedEnumKind::Result)
+        return false;
+      const auto payloads =
+          taggedPayloadTypes(function.returnType, TaggedEnumKind::Result);
+      if (!payloads.first || !payloads.second)
+        return false;
+      const auto outputFields = structFieldTypes(*payloads.first);
+      if (outputFields.size() < 3)
+        return false;
+      const auto exitFields = structFieldTypes(outputFields[0]);
+      if (exitFields.size() < 2)
+        return false;
+      const std::string resultLlvm =
+          llvmType(function.returnType, function.span);
+      const std::string outputLlvm =
+          llvmType(*payloads.first, function.span);
+      const std::string errorLlvm = llvmType(*payloads.second, function.span);
+      const std::string exitLlvm = llvmType(outputFields[0], function.span);
+      const std::string optionLlvm = llvmType(exitFields[1], function.span);
+      constexpr std::string_view commandLayout =
+          "{ i32, i32, { ptr, i64 }, ptr, i64, { ptr, i64 }, ptr, i64, i32, "
+          "i32 }";
+      constexpr std::string_view procResultLayout =
+          "{ i32, i32, i32, i32, { ptr, i64, i64 }, { ptr, i64, i64 } }";
+      ensureDeclaration("@zeno_stage0_proc_run",
+                        "declare i32 @zeno_stage0_proc_run(ptr, ptr)");
+      ensureDeclaration("@zeno_stage0_proc_result_free",
+                        "declare void @zeno_stage0_proc_result_free(ptr)");
+      ensureDeclaration("@zeno_stage0_vector_init_default",
+                        "declare i32 @zeno_stage0_vector_init_default(ptr, "
+                        "i64, i64)");
+      ensureDeclaration("@zeno_stage0_vector_reserve",
+                        "declare i32 @zeno_stage0_vector_reserve(ptr, i64)");
+      ensureDeclaration("@zeno_stage0_vector_drop",
+                        "declare void @zeno_stage0_vector_drop(ptr)");
+      ensureDeclaration(
+          "@zeno_stage0_allocator_deallocate",
+          "declare void @zeno_stage0_allocator_deallocate(ptr, i64, i64)");
+      ensureDeclaration(
+          "@llvm.memcpy.p0.p0.i64",
+          "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)");
+      const std::string receiverType = parameterLlvmType(function, 0);
+      if (receiverType != "ptr" && receiverType != kCommandLlvm &&
+          !isCommandType(function.parameters[0].type))
+        return false;
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
+          << " {\nentry:\n";
+      std::string state;
+      if (receiverType == "ptr") {
+        const std::string slot = tmp();
+        state = tmp();
+        out << "  " << slot << " = getelementptr inbounds " << kCommandLlvm
+            << ", ptr %arg0, i32 0, i32 0\n  " << state
+            << " = load ptr, ptr " << slot << "\n";
+      } else {
+        state = tmp();
+        out << "  " << state << " = extractvalue " << receiverType
+            << " %arg0, 0\n";
+      }
+      const std::string res = tmp();
+      const std::string cmd = tmp();
+      const std::string resultC = tmp();
+      const std::string status = tmp();
+      const std::string ok = tmp();
+      const std::string programField = tmp();
+      const std::string stateProgram = tmp();
+      const std::string program = tmp();
+      const std::string argsField = tmp();
+      const std::string stateArgs = tmp();
+      const std::string argsData = tmp();
+      const std::string argsLenPtr = tmp();
+      const std::string argsLen = tmp();
+      const std::string captureField = tmp();
+      out << "  " << res << " = alloca " << resultLlvm << "\n"
+          << "  store " << resultLlvm << " zeroinitializer, ptr " << res
+          << "\n  " << cmd << " = alloca " << commandLayout << "\n  store "
+          << commandLayout << " zeroinitializer, ptr " << cmd
+          << "\n  %zcmd_abi = getelementptr inbounds " << commandLayout
+          << ", ptr " << cmd
+          << ", i32 0, i32 0\n  store i32 1, ptr %zcmd_abi\n  " << programField
+          << " = getelementptr inbounds " << commandLayout << ", ptr " << cmd
+          << ", i32 0, i32 2\n  " << stateProgram
+          << " = getelementptr inbounds " << kCommandStateLlvm << ", ptr "
+          << state << ", i32 0, i32 0\n  " << program << " = load { ptr, i64 }, "
+             "ptr "
+          << stateProgram << "\n  store { ptr, i64 } " << program << ", ptr "
+          << programField << "\n  " << argsField
+          << " = getelementptr inbounds " << commandLayout << ", ptr " << cmd
+          << ", i32 0, i32 3\n  " << stateArgs
+          << " = getelementptr inbounds " << kCommandStateLlvm << ", ptr "
+          << state << ", i32 0, i32 1\n  " << argsData
+          << " = load ptr, ptr " << stateArgs << "\n  " << argsLenPtr
+          << " = getelementptr inbounds " << kVectorLlvm << ", ptr " << stateArgs
+          << ", i32 0, i32 1\n  " << argsLen << " = load i64, ptr " << argsLenPtr
+          << "\n  store ptr " << argsData << ", ptr " << argsField << "\n  "
+             "%zcmd_argc = getelementptr inbounds "
+          << commandLayout << ", ptr " << cmd
+          << ", i32 0, i32 4\n  store i64 " << argsLen
+          << ", ptr %zcmd_argc\n  " << captureField
+          << " = getelementptr inbounds " << commandLayout << ", ptr " << cmd
+          << ", i32 0, i32 8\n  store i32 1, ptr " << captureField << "\n  "
+          << resultC << " = alloca " << procResultLayout << "\n  store "
+          << procResultLayout << " zeroinitializer, ptr " << resultC << "\n  "
+          << status << " = call i32 @zeno_stage0_proc_run(ptr " << cmd
+          << ", ptr " << resultC << ")\n  " << ok << " = icmp eq i32 " << status
+          << ", 0\n  br i1 " << ok
+          << ", label %zos_cmd_ok, label %zos_cmd_err\nzos_cmd_ok:\n";
+      const std::string outSlot = tmp();
+      out << "  " << outSlot << " = alloca " << outputLlvm << "\n  store "
+          << outputLlvm << " zeroinitializer, ptr " << outSlot << "\n";
+      const std::string statusField = tmp();
+      const std::string codePtr = tmp();
+      const std::string exitCode = tmp();
+      const std::string hasPtr = tmp();
+      const std::string hasSignal = tmp();
+      const std::string sigPtr = tmp();
+      const std::string signalNo = tmp();
+      const std::string hasBool = tmp();
+      const std::string opt0 = tmp();
+      const std::string opt1 = tmp();
+      const std::string optField = tmp();
+      out << "  " << statusField << " = getelementptr inbounds " << outputLlvm
+          << ", ptr " << outSlot << ", i32 0, i32 0\n  " << codePtr
+          << " = getelementptr inbounds " << procResultLayout << ", ptr "
+          << resultC << ", i32 0, i32 0\n  " << exitCode << " = load i32, ptr "
+          << codePtr << "\n  store i32 " << exitCode << ", ptr " << statusField
+          << "\n  " << hasPtr << " = getelementptr inbounds "
+          << procResultLayout << ", ptr " << resultC
+          << ", i32 0, i32 1\n  " << hasSignal << " = load i32, ptr " << hasPtr
+          << "\n  " << sigPtr << " = getelementptr inbounds "
+          << procResultLayout << ", ptr " << resultC
+          << ", i32 0, i32 2\n  " << signalNo << " = load i32, ptr " << sigPtr
+          << "\n  " << hasBool << " = icmp ne i32 " << hasSignal
+          << ", 0\n  " << opt0 << " = insertvalue " << optionLlvm
+          << " zeroinitializer, i1 " << hasBool << ", 0\n  " << opt1
+          << " = insertvalue " << optionLlvm << ' ' << opt0 << ", i32 "
+          << signalNo << ", 1\n  " << optField
+          << " = getelementptr inbounds " << exitLlvm << ", ptr " << statusField
+          << ", i32 0, i32 1\n  store " << optionLlvm << ' ' << opt1
+          << ", ptr " << optField << "\n";
+      const auto buildBuffer = [&](int resultFieldIndex,
+                                   const std::string &suffix) -> std::string {
+        const std::string host = tmp();
+        out << "  " << host << " = getelementptr inbounds " << procResultLayout
+            << ", ptr " << resultC << ", i32 0, i32 " << resultFieldIndex
+            << "\n";
+        const std::string data = tmp();
+        const std::string lenSlot = tmp();
+        const std::string length = tmp();
+        out << "  " << data << " = load ptr, ptr " << host << "\n  " << lenSlot
+            << " = getelementptr inbounds { ptr, i64, i64 }, ptr " << host
+            << ", i32 0, i32 1\n  " << length << " = load i64, ptr " << lenSlot
+            << "\n";
+        const std::string vec = tmp();
+        out << "  " << vec << " = alloca " << kVectorLlvm
+            << "\n  %zos_cpbinit_" << suffix
+            << " = call i32 @zeno_stage0_vector_init_default(ptr " << vec
+            << ", i64 1, i64 1)\n  %zos_cpbres_" << suffix
+            << " = call i32 @zeno_stage0_vector_reserve(ptr " << vec
+            << ", i64 " << length << ")\n";
+        const std::string hasBytes = tmp();
+        const std::string copyLabel = "zos_cpbcopy_" + suffix;
+        const std::string doneLabel = "zos_cpbdone_" + suffix;
+        out << "  " << hasBytes << " = icmp ugt i64 " << length
+            << ", 0\n  br i1 " << hasBytes << ", label %" << copyLabel
+            << ", label %" << doneLabel << "\n"
+            << copyLabel << ":\n";
+        const std::string destSlot = tmp();
+        const std::string dest = tmp();
+        out << "  " << destSlot << " = getelementptr inbounds " << kVectorLlvm
+            << ", ptr " << vec << ", i32 0, i32 0\n  " << dest
+            << " = load ptr, ptr " << destSlot
+            << "\n  call void @llvm.memcpy.p0.p0.i64(ptr " << dest
+            << ", ptr " << data << ", i64 " << length
+            << ", i1 false)\n  br label %" << doneLabel << "\n" << doneLabel
+            << ":\n";
+        const std::string vecLenSlot = tmp();
+        const std::string value = tmp();
+        out << "  " << vecLenSlot << " = getelementptr inbounds " << kVectorLlvm
+            << ", ptr " << vec << ", i32 0, i32 1\n  store i64 " << length
+            << ", ptr " << vecLenSlot << "\n  " << value << " = load "
+            << kVectorLlvm << ", ptr " << vec << "\n";
+        return value;
+      };
+      const std::string stdoutValue = buildBuffer(4, "out");
+      const std::string stderrValue = buildBuffer(5, "err");
+      const std::string stdoutField = tmp();
+      const std::string stderrField = tmp();
+      out << "  " << stdoutField << " = getelementptr inbounds " << outputLlvm
+          << ", ptr " << outSlot
+          << ", i32 0, i32 1\n  store " << kVectorLlvm << ' ' << stdoutValue
+          << ", ptr " << stdoutField << "\n  " << stderrField
+          << " = getelementptr inbounds " << outputLlvm << ", ptr " << outSlot
+          << ", i32 0, i32 2\n  store " << kVectorLlvm << ' ' << stderrValue
+          << ", ptr " << stderrField << "\n";
+      const std::string outputValue = tmp();
+      const std::string tagPtr = tmp();
+      const std::string okPtr = tmp();
+      out << "  " << outputValue << " = load " << outputLlvm << ", ptr "
+          << outSlot << "\n  " << tagPtr << " = getelementptr inbounds "
+          << resultLlvm << ", ptr " << res << ", i32 0, i32 0\n  store i1 true, "
+             "ptr "
+          << tagPtr << "\n  " << okPtr << " = getelementptr inbounds "
+          << resultLlvm << ", ptr " << res << ", i32 0, i32 1\n  store "
+          << outputLlvm << ' ' << outputValue << ", ptr " << okPtr
+          << "\n  br label %zos_cmd_done\nzos_cmd_err:\n";
+      std::string procCode = tmp();
+      out << "  " << procCode << " = add i32 0, 4\n";
+      const auto mapProc = [&](int from, int to) {
+        const std::string cmp = tmp();
+        const std::string sel = tmp();
+        out << "  " << cmp << " = icmp eq i32 " << status << ", " << from
+            << "\n  " << sel << " = select i1 " << cmp << ", i32 " << to
+            << ", i32 " << procCode << "\n";
+        procCode = sel;
+      };
+      mapProc(2, 0);
+      mapProc(3, 1);
+      mapProc(9, 2);
+      mapProc(10, 3);
+      std::string procError = procCode;
+      if (errorLlvm.starts_with("%type.")) {
+        procError = tmp();
+        out << "  " << procError << " = insertvalue " << errorLlvm
+            << " zeroinitializer, i32 " << procCode << ", 0\n";
+      }
+      const std::string errPtr = tmp();
+      out << "  " << errPtr << " = getelementptr inbounds " << resultLlvm
+          << ", ptr " << res << ", i32 0, i32 2\n  store " << errorLlvm << ' '
+          << procError << ", ptr " << errPtr
+          << "\n  br label %zos_cmd_done\nzos_cmd_done:\n"
+          << "  call void @zeno_stage0_proc_result_free(ptr " << resultC
+          << ")\n";
+      const std::string argsDataCleanup = tmp();
+      const std::string argsLenCleanup = tmp();
+      const std::string cleanIdx = tmp();
+      const std::string cleanCond = tmp();
+      const std::string cleanNext = tmp();
+      out << "  " << argsDataCleanup << " = load ptr, ptr " << stateArgs
+          << "\n  " << argsLenCleanup << " = load i64, ptr " << argsLenPtr
+          << "\n  br label %zos_cmd_clean_loop\n"
+          << "zos_cmd_clean_loop:\n  " << cleanIdx
+          << " = phi i64 [ 0, %zos_cmd_done ], [ " << cleanNext
+          << ", %zos_cmd_clean_body ]\n  " << cleanCond
+          << " = icmp ult i64 " << cleanIdx << ", " << argsLenCleanup
+          << "\n  br i1 " << cleanCond
+          << ", label %zos_cmd_clean_body, label %zos_cmd_clean_after\n"
+          << "zos_cmd_clean_body:\n";
+      const std::string elemPtr = tmp();
+      const std::string elemData = tmp();
+      const std::string elemLenPtr = tmp();
+      const std::string elemLen = tmp();
+      const std::string elemZero = tmp();
+      const std::string elemAllocSize = tmp();
+      out << "  " << elemPtr << " = getelementptr inbounds { ptr, i64 }, ptr "
+          << argsDataCleanup << ", i64 " << cleanIdx << "\n  " << elemData
+          << " = load ptr, ptr " << elemPtr << "\n  " << elemLenPtr
+          << " = getelementptr inbounds { ptr, i64 }, ptr " << elemPtr
+          << ", i32 0, i32 1\n  " << elemLen << " = load i64, ptr " << elemLenPtr
+          << "\n  " << elemZero << " = icmp eq i64 " << elemLen << ", 0\n  "
+          << elemAllocSize << " = select i1 " << elemZero << ", i64 1, i64 "
+          << elemLen << "\n  call void @zeno_stage0_allocator_deallocate(ptr "
+          << elemData << ", i64 " << elemAllocSize << ", i64 1)\n  " << cleanNext
+          << " = add i64 " << cleanIdx
+          << ", 1\n  br label %zos_cmd_clean_loop\n"
+          << "zos_cmd_clean_after:\n"
+          << "  call void @zeno_stage0_vector_drop(ptr " << stateArgs << ")\n";
+      const std::string progData = tmp();
+      const std::string progLenPtr = tmp();
+      const std::string progLen = tmp();
+      const std::string progZero = tmp();
+      const std::string progAllocSize = tmp();
+      out << "  " << progData << " = load ptr, ptr " << stateProgram << "\n  "
+          << progLenPtr << " = getelementptr inbounds { ptr, i64 }, ptr "
+          << stateProgram << ", i32 0, i32 1\n  " << progLen << " = load i64, "
+             "ptr "
+          << progLenPtr << "\n  " << progZero << " = icmp eq i64 " << progLen
+          << ", 0\n  " << progAllocSize << " = select i1 " << progZero
+          << ", i64 1, i64 " << progLen
+          << "\n  call void @zeno_stage0_allocator_deallocate(ptr " << progData
+          << ", i64 " << progAllocSize << ", i64 1)\n  call void "
+             "@zeno_stage0_allocator_deallocate(ptr "
+          << state << ", i64 88, i64 8)\n";
+      const std::string loaded = tmp();
+      out << "  " << loaded << " = load " << resultLlvm << ", ptr " << res
+          << "\n  ret " << resultLlvm << ' ' << loaded << "\n}\n\n";
+      functions_ << out.str();
+      return true;
+    }
     if (matches("process", "run")) {
       if (function.parameters.empty() ||
           parameterLlvmType(function, 0) != "{ ptr, i64 }")
@@ -4496,7 +5677,7 @@ private:
       const std::string resultC = tmp();
       const std::string status = tmp();
       const std::string ok = tmp();
-      out << "define " << functionSignature(function, true)
+      out << shimDefinitionPrefix(function) << functionSignature(function, true)
           << " {\nentry:\n  " << res << " = alloca " << resultLlvm << "\n"
           << "  store " << resultLlvm << " zeroinitializer, ptr " << res
           << "\n  " << cmd << " = alloca " << commandLayout
@@ -4699,7 +5880,7 @@ private:
       const std::string paramType = parameterLlvmType(function, 0);
       std::string code = "%arg0";
       std::ostringstream full;
-      full << "define " << functionSignature(function, true)
+      full << shimDefinitionPrefix(function) << functionSignature(function, true)
            << " {\nentry:\n";
       if (paramType == "i64") {
         code = tmp();
@@ -4718,6 +5899,32 @@ private:
     return false;
   }
 
+  bool emitMemShim(const HirFunction &function, const std::string &sym,
+                   const std::string &name) {
+    if (name != "core.mem.replace" && name != "mem.replace" &&
+        !name.ends_with(".mem.replace"))
+      return false;
+    if (function.parameters.size() != 2)
+      return false;
+    if (parameterLlvmType(function, 0) != "ptr")
+      return false;
+    const std::string valueType = parameterLlvmType(function, 1);
+    const std::string resultType =
+        llvmType(function.returnType, function.span, true);
+    std::ostringstream out;
+    out << shimDefinitionPrefix(function) << functionSignature(function, true)
+        << " {\nentry:\n";
+    if (resultType == "void") {
+      out << "  ret void\n}\n\n";
+    } else {
+      out << "  %old = load " << resultType << ", ptr %arg0\n"
+          << "  store " << valueType << " %arg1, ptr %arg0\n"
+          << "  ret " << resultType << " %old\n}\n\n";
+    }
+    functions_ << out.str();
+    return true;
+  }
+
   bool emitBuiltinExternalShim(const HirFunction &function) {
     const std::string rawName = function.name;
     const std::string name = normalizedBuiltinName(rawName);
@@ -4731,6 +5938,8 @@ private:
     if (name.starts_with("__zeno_ctor_"))
       return emitCtorHelperShim(function, sym, name);
     if (emitSliceShim(function, sym, name))
+      return true;
+    if (emitMemShim(function, sym, name))
       return true;
     if (emitStringShim(function, sym, name))
       return true;
@@ -7571,7 +8780,19 @@ private:
           currentHirFunction_->returnMode != HirReturnMode::Owned)
         borrowReturnLocal_ = local.id;
     }
-    functionBody << "define " << functionSignature(*currentHirFunction_, true)
+    const bool privateHelper =
+        currentHirFunction_->name.starts_with("__zeno_") &&
+        !currentHirFunction_->name.starts_with("__zeno_example_") &&
+        !isExportedFunction(*currentHirFunction_) &&
+        currentHirFunction_->abi == HirAbi::Zeno;
+    const bool linkonceHelper =
+        currentHirFunction_->name.find(".inl.") != std::string::npos ||
+        currentHirFunction_->name.find("$mono$") != std::string::npos;
+    functionBody << (privateHelper
+                         ? "define private "
+                         : (linkonceHelper ? "define linkonce_odr "
+                                           : "define "))
+                 << functionSignature(*currentHirFunction_, true)
                  << " {\nentry:\n";
     indirectParameterLocals_.clear();
     std::vector<const MirLocal *> parameters;

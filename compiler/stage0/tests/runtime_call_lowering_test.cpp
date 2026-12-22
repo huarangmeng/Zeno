@@ -1,11 +1,13 @@
 #include "../src/llvm_lowering.h"
 #include "../src/runtime_call_lowering.h"
+#include "../src/frontend_bridge.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -565,6 +567,221 @@ void testAbiProfileAndUnknownCallsFailClosed() {
          "ABI-incompatible MIR operand must fail closed");
 }
 
+fs::path findSourceRepositoryRoot() {
+  std::vector<fs::path> starts;
+  starts.push_back(fs::current_path());
+  const fs::path filePath = fs::absolute(fs::path(__FILE__));
+  if (!filePath.empty())
+    starts.push_back(
+        filePath.parent_path().parent_path().parent_path().parent_path());
+  for (const auto &start : starts) {
+    fs::path current = start;
+    for (int depth = 0; depth < 8; ++depth) {
+      if (fs::exists(current / "lib" / "zeno") &&
+          fs::is_directory(current / "lib" / "zeno"))
+        return current;
+      if (!current.has_parent_path() || current.parent_path() == current)
+        break;
+      current = current.parent_path();
+    }
+  }
+  throw TestFailure("could not locate repository root with lib/zeno");
+}
+
+std::string lowerSourceTextToIr(const fs::path &sourcePath) {
+  const fs::path root = findSourceRepositoryRoot();
+  zeno::stage0::SourceCompileRequest request;
+  request.singleFile = true;
+  request.inputPath = sourcePath;
+  request.builtinLibRoot = root / "lib" / "zeno";
+  zeno::stage0::Manifest manifest;
+  manifest.hasPackageSection = true;
+  manifest.file = sourcePath.generic_string();
+  manifest.package.name = "app";
+  manifest.package.hasName = true;
+  manifest.target.profile = zeno::stage0::TargetProfile::Hosted;
+  manifest.target.profileValid = true;
+  manifest.allocator.defaultEnabled = true;
+  manifest.allocator.symbol = "std.alloc.system";
+  manifest.allocator.hasSymbol = true;
+  manifest.panic.strategy = zeno::stage0::PanicStrategy::Abort;
+  manifest.panic.stack = zeno::stage0::PanicStack::Symbols;
+  manifest.oom.strategy = zeno::stage0::OomStrategy::Abort;
+  request.manifest = std::move(manifest);
+  auto resolved = zeno::stage0::loadAndResolvePackage(request);
+  if (!resolved.accepted()) {
+    std::string message = "source resolution rejected bridge test:";
+    for (const auto &diagnostic : resolved.diagnostics)
+      message += "\n- " + diagnostic.code + " " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  zeno::stage0::FrontendCompileOptions options;
+  options.buildTestHarness = false;
+  auto lowered = zeno::stage0::lowerResolvedPackage(*resolved.package, options);
+  if (zeno::stage0::hasErrorDiagnostic(lowered.diagnostics)) {
+    std::string message = "source lowering rejected bridge test:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.code + " " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  std::string combined;
+  for (const auto &module : lowered.modules) {
+    LlvmLoweringOptions llvmOptions;
+    llvmOptions.abortOnPanic = true;
+    auto ir = lowerSemanticMirToLlvmIr(module, llvmOptions);
+    if (!ir.accepted()) {
+      std::string message = "bridge LLVM lowering rejected:";
+      for (const auto &diagnostic : ir.diagnostics)
+        message += "\n- " + diagnostic.message;
+      throw TestFailure(message);
+    }
+    combined += ir.ir;
+  }
+  return combined;
+}
+
+void testStdlibBridgesLinkAndRun() {
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-runtime-bridges-" +
+       std::to_string(static_cast<long long>(getpid())));
+  fs::remove_all(directory);
+  fs::create_directories(directory);
+  const fs::path sourcePath = directory / "bridges.zn";
+  const fs::path dataDirectory = directory / "data";
+  const std::string dataPath = dataDirectory.generic_string();
+  std::ostringstream source;
+  source << "use alloc.collections.{String, Vec}\n"
+            "use core.mem.replace\n"
+            "use std.fs\n"
+            "use std.process.Command\n"
+            "fun main() -> I32 {\n"
+            "    var s = String.withCapacity(16)\n"
+            "    s.pushChar('你')\n"
+            "    let n: U64 = 42\n"
+            "    let neg: I64 = -7\n"
+            "    let f: F64 = 3.5\n"
+            "    let t: Text = \"!\"\n"
+            "    s.pushFormat(n)\n"
+            "    s.pushFormat(neg)\n"
+            "    s.pushFormat(f)\n"
+            "    s.pushFormat(t)\n"
+            "    if s.view() != \"你42-73.5!\" {\n"
+            "        return 1\n"
+            "    }\n"
+            "    var a: Vec<U64> = Vec.withCapacity(4)\n"
+            "    a.push(1)\n"
+            "    a.push(2)\n"
+            "    a.push(3)\n"
+            "    var b: Vec<U64> = Vec.withCapacity(2)\n"
+            "    b.push(4)\n"
+            "    b.push(5)\n"
+            "    a.append(move b)\n"
+            "    let removed = a.removeAt(1)\n"
+            "    let old = a.replaceAt(0, 9)\n"
+            "    a.swap(0, 3)\n"
+            "    a.truncate(2)\n"
+            "    if a.len() != 2 || removed != 2 || old != 1 || a.at(0) != 5 {\n"
+            "        return 2\n"
+            "    }\n"
+            "    var x: I64 = 5\n"
+            "    let prev = replace(mut x, 9)\n"
+            "    if prev != 5 || x != 9 {\n"
+            "        return 3\n"
+            "    }\n"
+            "    let base = \""
+         << dataPath
+         << "\"\n"
+            "    match fs.createDirAll(base) {\n"
+            "        Ok(_) => {}\n"
+            "        Err(_) => return 4\n"
+            "    }\n"
+            "    let path = \""
+         << dataPath
+         << "/atomic.txt\"\n"
+            "    match fs.writeAtomic(path, \"hello\".asBytes()) {\n"
+            "        Ok(_) => {}\n"
+            "        Err(_) => return 5\n"
+            "    }\n"
+            "    match fs.removeFile(path) {\n"
+            "        Ok(_) => {}\n"
+            "        Err(_) => return 6\n"
+            "    }\n"
+            "    var cmd = Command.new(\"/bin/echo\")\n"
+            "    cmd.arg(\"hello\")\n"
+            "    match cmd.output() {\n"
+            "        Ok(out) => {\n"
+            "            if out.status.code != 0 || out.stdout.len() != 6 {\n"
+            "                return 7\n"
+            "            }\n"
+            "        }\n"
+            "        Err(_) => return 8\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n";
+  {
+    std::ofstream output(sourcePath);
+    output << source.str();
+    if (!output)
+      throw TestFailure("failed to write bridge test source");
+  }
+  const std::string ir = lowerSourceTextToIr(sourcePath);
+  expect(ir.find("define linkonce_odr") != std::string::npos &&
+             ir.find("@Command.new(") != std::string::npos &&
+             ir.find("@zeno_stage0_proc_run") != std::string::npos &&
+             ir.find("@zeno_stage0_proc_result_free") != std::string::npos &&
+             ir.find("@String.pushChar(") != std::string::npos &&
+             ir.find("@String.pushFormat") != std::string::npos &&
+             ir.find("@zeno_stage0_string_buffer_push") != std::string::npos &&
+             ir.find("@Vec.append(") != std::string::npos &&
+             ir.find("@Vec.removeAt(") != std::string::npos &&
+             ir.find("@Vec.replaceAt(") != std::string::npos &&
+             ir.find("@Vec.swap(") != std::string::npos &&
+             ir.find("@Vec.truncate(") != std::string::npos &&
+             ir.find("@core.mem.replace(") != std::string::npos &&
+             ir.find("@std.fs.createDirAll(") != std::string::npos &&
+             ir.find("@std.fs.writeAtomic(") != std::string::npos &&
+             ir.find("@std.fs.removeFile(") != std::string::npos &&
+             ir.find("@zeno_stage0_fs_create_dir_all") != std::string::npos &&
+             ir.find("@zeno_stage0_fs_write_atomic") != std::string::npos &&
+             ir.find("@zeno_stage0_fs_remove_file") != std::string::npos,
+         "all stdlib bridges must lower through the runtime pipeline");
+  const fs::path irPath = directory / "bridges.ll";
+  const fs::path objectPath = directory / "bridges.o";
+  const fs::path executable = directory / "bridges";
+  const fs::path stdoutPath = directory / "stdout.txt";
+  {
+    std::ofstream output(irPath);
+    output << ir;
+  }
+  const std::string compile =
+      quote(fs::path(ZENO_LLVM_CLANG)) + " -x ir -c " + quote(irPath) +
+      " -o " + quote(objectPath);
+  const int compileStatus = std::system(compile.c_str());
+  expect(compileStatus != -1 && WIFEXITED(compileStatus) &&
+             WEXITSTATUS(compileStatus) == 0,
+         "LLVM 22 Clang must compile the bridge IR");
+  std::string link = quote(fs::path(ZENO_LLVM_CLANG)) + " " +
+                     quote(objectPath) + " " + quote(findRuntimeLibrary());
+#if defined(__APPLE__)
+  link += " -lc++";
+#else
+  link += " -lstdc++";
+#endif
+  link += " -o " + quote(executable);
+  const int linkStatus = std::system(link.c_str());
+  expect(linkStatus != -1 && WIFEXITED(linkStatus) &&
+             WEXITSTATUS(linkStatus) == 0,
+         "bridge IR object must link against the hosted runtime");
+  const std::string run =
+      quote(executable) + " > " + quote(stdoutPath) + " 2>/dev/null";
+  const int runStatus = std::system(run.c_str());
+  expect(runStatus != -1 && WIFEXITED(runStatus) &&
+             WEXITSTATUS(runStatus) == 0,
+         "linked bridge binary must exit with 0");
+  fs::remove_all(directory);
+}
+
 } // namespace
 
 int main() {
@@ -575,6 +792,7 @@ int main() {
     testHostOsRuntimeCallLowering();
     testContainerRuntimeContractsLowerToRealSymbols();
     testAbiProfileAndUnknownCallsFailClosed();
+    testStdlibBridgesLinkAndRun();
     std::cout << "runtime_call_lowering_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {
