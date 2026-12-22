@@ -174,6 +174,10 @@ std::string_view tokenKindName(TokenKind kind) {
     return "end of file";
   case TokenKind::Newline:
     return "newline";
+  case TokenKind::DocComment:
+    return "doc comment";
+  case TokenKind::ModuleDocComment:
+    return "module doc comment";
   case TokenKind::Identifier:
     return "identifier";
   case TokenKind::IntegerLiteral:
@@ -660,6 +664,27 @@ void Lexer::skipCharInInterpolation() {
     column_ = savedColumn;
     advanceByte();
   }
+}
+
+void Lexer::scanDocComment(TokenKind kind) {
+  const SourcePosition begin = position();
+  const std::size_t startPos = pos_;
+  advanceByte(); // '/'
+  advanceByte(); // '/'
+  advanceByte(); // '/' or '!'
+  while (pos_ < source_.size() && peek() != '\n' && peek() != '\r')
+    advanceByte();
+  const std::string_view rawView =
+      source_.substr(startPos, pos_ - startPos);
+  std::string_view textView = rawView.substr(3);
+  if (!textView.empty() && textView.front() == ' ')
+    textView.remove_prefix(1);
+  Token token;
+  token.kind = kind;
+  token.span = span(begin, position());
+  token.text = std::string(textView);
+  token.raw = std::string(rawView);
+  result_.tokens.push_back(std::move(token));
 }
 
 void Lexer::skipBlockComment() {
@@ -1247,6 +1272,14 @@ LexResult Lexer::lexAll() {
       continue;
     }
     if (c == '/' && peek(1) == '/') {
+      if (peek(2) == '!') {
+        scanDocComment(TokenKind::ModuleDocComment);
+        continue;
+      }
+      if (peek(2) == '/' && peek(3) != '/') {
+        scanDocComment(TokenKind::DocComment);
+        continue;
+      }
       while (pos_ < source_.size() && peek() != '\n' && peek() != '\r')
         advanceByte();
       continue;

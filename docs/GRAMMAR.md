@@ -12,7 +12,7 @@ literal   = integer | float | string | char | "true" | "false" ;
 path      = ident ("." ident)* ;
 ```
 
-单独的 `_` 是丢弃模式。标识符区分大小写。[命名规则](SPEC.md) 是语法的一部分：类型、接口、枚举成员和注解以大写字母开头，其余名字以小写字母开头，外部符号的原始拼写只出现在字符串和 `trust extern` 声明中。十六进制与二进制以 `0x` 和 `0b` 开头，数字之间可用下划线。数值可附小写类型后缀。字符串使用双引号，字符使用单引号，支持转义。字符串中的 `{expr}` 是插值，`{{` 与 `}}` 表示字面花括号。`'` 后紧跟标识符且不以 `'` 闭合时是循环标签。`//` 至行末，`///` 为文档注释，`/* ... */` 为块注释。
+单独的 `_` 是丢弃模式。标识符区分大小写。[命名规则](SPEC.md) 是语法的一部分：类型、接口、枚举成员和注解以大写字母开头，其余名字以小写字母开头，外部符号的原始拼写只出现在字符串和 `trust extern` 声明中。十六进制与二进制以 `0x` 和 `0b` 开头，数字之间可用下划线。数值可附小写类型后缀。字符串使用双引号，字符使用单引号，支持转义。字符串中的 `{expr}` 是插值，`{{` 与 `}}` 表示字面花括号。`'` 后紧跟标识符且不以 `'` 闭合时是循环标签。`//`（含四个及以上 `/`）至行末为普通行注释，`///`（后不紧跟 `/`）至行末为声明文档注释，`//!` 至行末为模块文档注释，`/* ... */` 为可嵌套块注释（其中的换行仍计入行尾）。文档注释去掉三字节前缀及至多一个前导 ASCII 空格后保存为文本行。
 
 保留关键字为 `fun`、`let`、`var`、`const`、`static`、`struct`、`enum`、`interface`、`impl`、`type`、`use`、`pub`、`pkg`、`copy`、`dyn`、`mut`、`move`、`self`、`Self`、`if`、`else`、`match`、`while`、`for`、`in`、`loop`、`break`、`continue`、`return`、`is`、`as`、`trust`、`extern`、`async`、`await`、`destroy`、`example`、`annotation`、`hole`。`from`、`view`、`expect` 是上下文关键字：`from` 只在返回类型之后，`view` 只在 `struct` 之前，`expect` 只在 `example` 块的语句开头。因此 `String.from(text)` 仍是普通方法调用。
 
@@ -21,11 +21,13 @@ path      = ident ("." ident)* ;
 ## 2. 声明和类型
 
 ```ebnf
-file        = useDecl* item* ;
+file        = moduleDocLine* useDecl* item* ;
+moduleDocLine = MODULE_DOC NEWLINE ;
+docLine     = DOC_COMMENT NEWLINE ;
 useDecl     = "use" path ("." "{" list(ident) "}")? ;
-item        = annotationLine* visibility? (function | record | enumeration | interface
+item        = docLine* annotationLine* visibility? (function | record | enumeration | interface
             | implementation | typeAlias | constant | staticItem | foreign | composition)
-            | example ;
+            | docLine* example ;
 annotationLine = annotation+ NEWLINE ;
 visibility  = "pub" | "pkg" ;
 annotation  = "@" ident ("(" list(expression) ")")? ;
@@ -46,22 +48,22 @@ functionType = "fun" "(" list(access? (ident ":")? type)? ")" returnType? ;
 namedType   = path ("<" list(argument) ">")? ;
 argument    = type | literal | "{" expression "}" ;
 record      = ("copy"? "view"? | "mut" "view") "struct" ident generics? "{" field* "}" ;
-field       = visibility? ident ":" type ;
+field       = docLine* visibility? ident ":" type ;
 enumeration = "copy"? "enum" ident generics? "{" variant* "}" ;
-variant     = ident ("(" list(type) ")" | "{" field* "}")? ;
+variant     = docLine* ident ("(" list(type) ")" | "{" field* "}")? ;
 interface   = "interface" ident generics? (":" list(namedType))?
-              "{" (associatedType | annotation* signature block?)* "}" ;
+              "{" (docLine* annotation* (associatedType | signature block?))* "}" ;
 associatedType = "type" ident (":" bounds)? ;
 implementation = "trust"? "impl" generics? namedType ("for" namedType)?
-                 "{" (annotation* visibility? (function | constant)
-                     | "type" ident "=" type | "destroy" block)* "}" ;
+                 "{" (docLine* annotation* visibility? (function | constant)
+                     | docLine* "type" ident "=" type | docLine* "destroy" block)* "}" ;
 typeAlias   = "type" ident generics? "=" type ;
 constant    = "const" ident (":" type)? "=" expression ;
 staticItem  = "static" ident ":" type "=" expression ;
 example     = "example" ident block ;
 ```
 
-`self` 只能为首参，`destroy` 仅用于固有实现。接口方法可以给出默认函数体，外部声明不带函数体。编译器发行包中的内建声明还允许顶层函数及实现方法只给签名。`impl` 自身无可见性前缀。多个泛型约束用 `+` 表示同时满足，效果约束（`NoAlloc`、`NoPanic`、`NoBlock`、`Pure`）可以出现在约束位置。类型实参位置的标识符按声明的类型或常量形参解析。路径来自文件或显式导入。`from` 后的字段路径必须从参数或 `self` 开始，且对调用方可见。返回位 `-> mut type` 必须带有 `from`，且只允许出现在顶层返回位。`mut view struct` 声明允许包含独占视图字段的结构体，不可与 `copy` 同时使用。
+`self` 只能为首参，`destroy` 仅用于固有实现。接口方法可以给出默认函数体，外部声明不带函数体。编译器发行包中的内建声明还允许顶层函数及实现方法只给签名。`impl` 自身无可见性前缀。`//!` 模块文档注释只能出现在文件顶部，位于所有 `use` 与顶层声明之前；`///` 声明文档注释绑定紧随其后的顶层声明、结构体字段、枚举成员、接口成员或实现成员，且必须位于 `@Annotation` 之前，不得附着于 `use` 声明、悬空在文件尾/右花括号前或出现在代码块内部。多个泛型约束用 `+` 表示同时满足，效果约束（`NoAlloc`、`NoPanic`、`NoBlock`、`Pure`）可以出现在约束位置。类型实参位置的标识符按声明的类型或常量形参解析。路径来自文件或显式导入。`from` 后的字段路径必须从参数或 `self` 开始，且对调用方可见。返回位 `-> mut type` 必须带有 `from`，且只允许出现在顶层返回位。`mut view struct` 声明允许包含独占视图字段的结构体，不可与 `copy` 同时使用。
 
 ## 3. 控制流和表达式
 

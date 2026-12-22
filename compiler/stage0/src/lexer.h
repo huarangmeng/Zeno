@@ -13,6 +13,8 @@ namespace zeno::stage0::frontend {
 enum class TokenKind : std::uint8_t {
   EndOfFile,
   Newline,
+  DocComment,
+  ModuleDocComment,
   Identifier,
   IntegerLiteral,
   FloatLiteral,
@@ -170,6 +172,7 @@ private:
   void scanString();
   void scanQuote();
   void scanOperator();
+  void scanDocComment(TokenKind kind);
   void skipBlockComment();
   [[nodiscard]] bool decodeEscape(char32_t &value);
   [[nodiscard]] bool consumeUtf8Codepoint(char32_t &value);

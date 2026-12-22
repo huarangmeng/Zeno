@@ -53,6 +53,13 @@ struct Identifier {
   auto operator<=>(const Identifier &) const = default;
 };
 
+struct DocComment {
+  std::string text;
+  SourceSpan span;
+
+  auto operator<=>(const DocComment &) const = default;
+};
+
 enum class Visibility : std::uint8_t { Private, Package, Public };
 enum class AccessMode : std::uint8_t { Read, Mut, Move };
 enum class ViewKind : std::uint8_t { None, Shared, Mutable };
@@ -495,6 +502,7 @@ struct FunctionDecl {
 };
 
 struct StructField {
+  std::vector<DocComment> docs;
   Visibility visibility = Visibility::Private;
   Identifier name;
   TypePtr type;
@@ -514,6 +522,7 @@ struct RecordDecl {
 struct EnumVariant {
   enum class PayloadKind : std::uint8_t { None, Positional, NamedFields };
 
+  std::vector<DocComment> docs;
   Identifier name;
   PayloadKind payloadKind = PayloadKind::None;
   std::vector<TypePtr> positional;
@@ -537,6 +546,7 @@ struct AssociatedType {
 };
 
 struct InterfaceMember {
+  std::vector<DocComment> docs;
   std::vector<Annotation> annotations;
   std::variant<AssociatedType, FunctionDecl> declaration;
   SourceSpan span;
@@ -571,6 +581,7 @@ struct ConstantDecl {
 };
 
 struct ImplMember {
+  std::vector<DocComment> docs;
   std::vector<Annotation> annotations;
   std::variant<FunctionDecl, ConstantDecl, ImplTypeAlias, DestroyDecl>
       declaration;
@@ -622,6 +633,7 @@ struct ExampleDecl {
 };
 
 struct Item {
+  std::vector<DocComment> docs;
   std::vector<Annotation> annotations;
   std::variant<FunctionDecl, RecordDecl, EnumDecl, InterfaceDecl, ImplDecl,
                TypeAliasDecl, ConstantDecl, StaticDecl, ForeignDecl,
@@ -639,6 +651,7 @@ struct UseDecl {
 
 struct SourceFile {
   std::string file;
+  std::vector<DocComment> docs;
   std::vector<UseDecl> uses;
   std::vector<Item> items;
   SourceSpan span;

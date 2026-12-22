@@ -663,6 +663,202 @@ fun trailing(x: Text) -> Text from x, {
          "trailing comma in from list");
 }
 
+void testDocComments() {
+  {
+    LexResult lexed = lexSource(
+        "doc.zn",
+        "//! 模块说明\n//!   indented\n/// 第一行\n///\n///noSpace\n//// banner\n// plain\n");
+    expect(lexed.diagnostics.empty(), "doc comments should lex cleanly");
+    std::vector<const Token *> docs;
+    for (const auto &token : lexed.tokens) {
+      if (token.kind == TokenKind::ModuleDocComment ||
+          token.kind == TokenKind::DocComment) {
+        docs.push_back(&token);
+      }
+    }
+    expect(docs.size() == 5,
+           "expected two module doc comments and three item doc comments");
+    expect(docs[0]->kind == TokenKind::ModuleDocComment &&
+               docs[0]->text == "模块说明" && docs[0]->raw == "//! 模块说明",
+           "module doc strips prefix and one space");
+    expect(docs[1]->kind == TokenKind::ModuleDocComment &&
+               docs[1]->text == "  indented",
+           "module doc preserves indentation after first space");
+    expect(docs[2]->kind == TokenKind::DocComment &&
+               docs[2]->text == "第一行",
+           "outer doc comment text");
+    expect(docs[3]->kind == TokenKind::DocComment && docs[3]->text.empty(),
+           "empty doc comment line");
+    expect(docs[4]->kind == TokenKind::DocComment &&
+               docs[4]->text == "noSpace",
+           "doc comment without space after ///");
+  }
+  {
+    ParseResult result = parseAccepted(R"(//! 模块总览
+//!
+//! 补充说明。
+
+use std.io
+
+//// 分隔线不是文档注释
+
+/// 结构体文档
+pub struct Boxed {
+    /// 字段文档
+    pub value: I32
+}
+
+/// 枚举文档
+pub copy enum Mode {
+    /// 变体文档
+    Fast
+    /// 带字段变体
+    Custom {
+        /// 变体字段文档
+        limit: USize
+    }
+}
+
+/// 接口文档
+pub interface Worker {
+    /// 关联类型文档
+    type Output
+
+    /// 方法文档
+    @May(IO)
+    fun run(self) -> Self.Output
+}
+
+/// 实现文档
+impl Boxed {
+    /// 实现方法文档
+    @Pure
+    pub fun get(self) -> I32 {
+        return self.value
+    }
+}
+
+/// 函数文档
+@Pure @NoAlloc
+pub fun answer() -> I32 {
+    return 42
+}
+)");
+    expect(result.file.docs.size() == 3, "three module doc lines");
+    expect(result.file.docs[0].text == "模块总览" &&
+               result.file.docs[1].text.empty() &&
+               result.file.docs[2].text == "补充说明。",
+           "module doc contents");
+    expect(result.file.items.size() == 5, "five documented items");
+
+    const auto &recordItem = result.file.items[0];
+    expect(recordItem.docs.size() == 1 && recordItem.docs[0].text == "结构体文档",
+           "record item doc");
+    const auto *record = std::get_if<RecordDecl>(&recordItem.declaration);
+    expect(record != nullptr && record->fields.size() == 1 &&
+               record->fields[0].docs.size() == 1 &&
+               record->fields[0].docs[0].text == "字段文档",
+           "struct field doc");
+
+    const auto &enumItem = result.file.items[1];
+    expect(enumItem.docs.size() == 1 && enumItem.docs[0].text == "枚举文档",
+           "enum item doc");
+    const auto *enumeration = std::get_if<EnumDecl>(&enumItem.declaration);
+    expect(enumeration != nullptr && enumeration->variants.size() == 2 &&
+               enumeration->variants[0].docs.size() == 1 &&
+               enumeration->variants[0].docs[0].text == "变体文档" &&
+               enumeration->variants[1].docs.size() == 1 &&
+               enumeration->variants[1].fields.size() == 1 &&
+               enumeration->variants[1].fields[0].docs.size() == 1 &&
+               enumeration->variants[1].fields[0].docs[0].text == "变体字段文档",
+           "enum variant and variant field docs");
+
+    const auto &interfaceItem = result.file.items[2];
+    const auto *iface = std::get_if<InterfaceDecl>(&interfaceItem.declaration);
+    expect(iface != nullptr && iface->members.size() == 2 &&
+               iface->members[0].docs.size() == 1 &&
+               iface->members[0].docs[0].text == "关联类型文档" &&
+               iface->members[1].docs.size() == 1 &&
+               iface->members[1].docs[0].text == "方法文档" &&
+               iface->members[1].annotations.size() == 1,
+           "interface member docs");
+
+    const auto &implItem = result.file.items[3];
+    const auto *implDecl = std::get_if<ImplDecl>(&implItem.declaration);
+    expect(implDecl != nullptr && implDecl->members.size() == 1 &&
+               implDecl->members[0].docs.size() == 1 &&
+               implDecl->members[0].docs[0].text == "实现方法文档" &&
+               implDecl->members[0].annotations.size() == 1,
+           "impl member docs");
+
+    const auto &fnItem = result.file.items[4];
+    expect(fnItem.docs.size() == 1 && fnItem.docs[0].text == "函数文档" &&
+               fnItem.annotations.size() == 2,
+           "annotated function doc");
+  }
+  {
+    ParseResult result = parseSource("bad_docs.zn", R"(/// doc on use
+use std.io
+//! late module doc
+
+@Pure
+/// doc after annotation
+fun f() -> I32 {
+    /// doc inside block
+    return 1
+}
+
+struct BadStruct {
+    x: I32
+    /// dangling field doc
+}
+
+/// dangling eof doc
+)");
+    expect(!result.accepted(), "misplaced doc comments must diagnose");
+    expect(result.file.uses.size() == 1, "recovery keeps use declaration");
+    expect(findFunction(result.file, "f") != nullptr,
+           "recovery keeps function after misplaced docs");
+    expect(findRecord(result.file, "BadStruct") != nullptr,
+           "recovery keeps struct with dangling field doc");
+    bool sawUseErr = false;
+    bool sawModuleErr = false;
+    bool sawOrderErr = false;
+    bool sawBlockErr = false;
+    bool sawFieldErr = false;
+    bool sawEofErr = false;
+    for (const auto &diag : result.diagnostics) {
+      if (diag.code == SyntaxDiagnosticCode::SyntaxNotAllowed &&
+          diag.message.find("cannot attach to 'use'") != std::string::npos)
+        sawUseErr = true;
+      if (diag.code == SyntaxDiagnosticCode::SyntaxNotAllowed &&
+          diag.message.find("only allowed at the top of a file") !=
+              std::string::npos)
+        sawModuleErr = true;
+      if (diag.code == SyntaxDiagnosticCode::SyntaxNotAllowed &&
+          diag.message.find("must precede annotations") != std::string::npos)
+        sawOrderErr = true;
+      if (diag.code == SyntaxDiagnosticCode::SyntaxNotAllowed &&
+          diag.message.find("not allowed inside a block") != std::string::npos)
+        sawBlockErr = true;
+      if (diag.code == SyntaxDiagnosticCode::MissingSymbol &&
+          diag.message.find("expected field after doc comments") !=
+              std::string::npos)
+        sawFieldErr = true;
+      if (diag.code == SyntaxDiagnosticCode::MissingSymbol &&
+          diag.message.find("expected declaration after doc comments") !=
+              std::string::npos)
+        sawEofErr = true;
+    }
+    expect(sawUseErr, "diagnose /// before use");
+    expect(sawModuleErr, "diagnose //! after use");
+    expect(sawOrderErr, "diagnose /// after annotation");
+    expect(sawBlockErr, "diagnose /// inside block");
+    expect(sawFieldErr, "diagnose dangling /// in struct");
+    expect(sawEofErr, "diagnose dangling /// at eof");
+  }
+}
+
 void testErrorRecovery() {
   {
     ParseResult result = parseSource("recover.zn", R"(
@@ -898,6 +1094,7 @@ int main() {
     testStructLiteralBaseAndClosures();
     testInterpolationExpressionAndCharCalls();
     testAdditionalGrammarProductions();
+    testDocComments();
     testErrorRecovery();
     testGoldenSnapshots();
     testRepositoryCorpus();

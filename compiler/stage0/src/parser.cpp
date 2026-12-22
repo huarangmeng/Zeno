@@ -323,6 +323,11 @@ private:
   TypePtr takeNamedTypeFromExpr(ExprPtr expr);
 
   // Declarations.
+  std::vector<DocComment> parseDocComments();
+  std::vector<DocComment> parseModuleDocComments();
+  SourceSpan docBlockSpan(const std::vector<DocComment> &docs) const;
+  bool nextNonDocTokenIs(TokenKind kind) const;
+  void consumeMisplacedModuleDocs();
   std::optional<Item> parseItem();
   void parseUseDecl(std::vector<UseDecl> &uses);
   std::vector<Annotation> parseAnnotations(bool requireNewline = true);
@@ -623,6 +628,7 @@ std::string Parser::decodedStringLiteral(const Token &token) {
 
 bool Parser::canStartItem() const {
   switch (tok().kind) {
+  case TokenKind::DocComment:
   case TokenKind::KwPub:
   case TokenKind::KwPkg:
   case TokenKind::KwFun:
@@ -828,10 +834,72 @@ TypePtr Parser::takeNamedTypeFromExpr(ExprPtr expr) {
   return nullptr;
 }
 
+std::vector<DocComment> Parser::parseDocComments() {
+  std::vector<DocComment> docs;
+  while (at(TokenKind::DocComment)) {
+    docs.push_back(DocComment{tok().text, tok().span});
+    advance();
+    if (at(TokenKind::Newline))
+      skipNewlines();
+  }
+  return docs;
+}
+
+std::vector<DocComment> Parser::parseModuleDocComments() {
+  std::vector<DocComment> docs;
+  while (at(TokenKind::ModuleDocComment)) {
+    docs.push_back(DocComment{tok().text, tok().span});
+    advance();
+    if (at(TokenKind::Newline))
+      skipNewlines();
+  }
+  return docs;
+}
+
+SourceSpan
+Parser::docBlockSpan(const std::vector<DocComment> &docs) const {
+  if (docs.empty())
+    return tok().span;
+  return SourceSpan{file_, docs.front().span.begin, docs.back().span.end};
+}
+
+bool Parser::nextNonDocTokenIs(TokenKind kind) const {
+  std::size_t index = 0;
+  while (tok(index).kind == TokenKind::DocComment ||
+         tok(index).kind == TokenKind::Newline) {
+    ++index;
+  }
+  return tok(index).kind == kind;
+}
+
+void Parser::consumeMisplacedModuleDocs() {
+  while (at(TokenKind::ModuleDocComment)) {
+    const auto misplaced = parseModuleDocComments();
+    diagnose(SyntaxDiagnosticCode::SyntaxNotAllowed, docBlockSpan(misplaced),
+             "module doc comment '//!' is only allowed at the top of a file");
+    skipNewlines();
+  }
+}
+
 ParseResult Parser::parseFile() {
   ParseResult result;
   skipNewlines();
-  while (at(TokenKind::KwUse)) {
+  result.file.docs = parseModuleDocComments();
+  skipNewlines();
+  while (at(TokenKind::KwUse) || at(TokenKind::ModuleDocComment) ||
+         (at(TokenKind::DocComment) && nextNonDocTokenIs(TokenKind::KwUse))) {
+    if (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      continue;
+    }
+    if (at(TokenKind::DocComment)) {
+      const auto misplaced = parseDocComments();
+      diagnose(SyntaxDiagnosticCode::SyntaxNotAllowed, docBlockSpan(misplaced),
+               "doc comment '///' cannot attach to 'use' declaration; use "
+               "'//!' for module documentation");
+      skipNewlines();
+      continue;
+    }
     parseUseDecl(result.file.uses);
     if (at(TokenKind::Newline)) {
       skipNewlines();
@@ -854,6 +922,10 @@ ParseResult Parser::parseFile() {
     skipNewlines();
     if (at(TokenKind::EndOfFile))
       break;
+    if (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      continue;
+    }
     const std::size_t before = pos_;
     const std::size_t diagBefore = diagnostics_.size();
     auto item = parseItem();
@@ -1507,9 +1579,32 @@ EnumDecl Parser::parseEnumDecl(Visibility visibility, bool isCopy,
     skipNewlines();
     if (at(TokenKind::RBrace))
       break;
+    if (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      continue;
+    }
     const std::size_t before = pos_;
     const SourcePosition variantBegin = currentBegin();
     EnumVariant variant;
+    variant.docs = parseDocComments();
+    skipNewlines();
+    while (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      if (at(TokenKind::DocComment)) {
+        auto moreDocs = parseDocComments();
+        for (auto &doc : moreDocs)
+          variant.docs.push_back(std::move(doc));
+        skipNewlines();
+      }
+    }
+    if (at(TokenKind::RBrace) || at(TokenKind::EndOfFile)) {
+      if (!variant.docs.empty()) {
+        diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
+                     "expected enum variant after doc comments, found " +
+                         std::string(tokenKindName(tok().kind)));
+      }
+      break;
+    }
     variant.name = expectIdentifier("expected enum variant name");
     if (at(TokenKind::LParen)) {
       advance();
@@ -1566,9 +1661,32 @@ std::vector<StructField> Parser::parseStructFieldsBody() {
     skipNewlines();
     if (at(TokenKind::RBrace))
       break;
+    if (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      continue;
+    }
     const std::size_t before = pos_;
     const SourcePosition fieldBegin = currentBegin();
     StructField field;
+    field.docs = parseDocComments();
+    skipNewlines();
+    while (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      if (at(TokenKind::DocComment)) {
+        auto moreDocs = parseDocComments();
+        for (auto &doc : moreDocs)
+          field.docs.push_back(std::move(doc));
+        skipNewlines();
+      }
+    }
+    if (at(TokenKind::RBrace) || at(TokenKind::EndOfFile)) {
+      if (!field.docs.empty()) {
+        diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
+                     "expected field after doc comments, found " +
+                         std::string(tokenKindName(tok().kind)));
+      }
+      break;
+    }
     field.visibility = parseVisibility();
     field.name = expectIdentifier("expected field name");
     expect(TokenKind::Colon, "expected ':' after field name");
@@ -1621,16 +1739,60 @@ InterfaceDecl Parser::parseInterfaceDecl(Visibility visibility) {
     skipNewlines();
     if (at(TokenKind::RBrace))
       break;
+    if (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      continue;
+    }
     const std::size_t before = pos_;
     const std::size_t diagBefore = diagnostics_.size();
     const SourcePosition memberBegin = currentBegin();
     InterfaceMember member;
+    member.docs = parseDocComments();
+    skipNewlines();
+    while (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      if (at(TokenKind::DocComment)) {
+        auto moreDocs = parseDocComments();
+        for (auto &doc : moreDocs)
+          member.docs.push_back(std::move(doc));
+        skipNewlines();
+      }
+    }
+    if (at(TokenKind::RBrace) || at(TokenKind::EndOfFile)) {
+      if (!member.docs.empty()) {
+        diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
+                     "expected interface member after doc comments, found " +
+                         std::string(tokenKindName(tok().kind)));
+      }
+      break;
+    }
     member.annotations = parseAnnotations(false);
     skipNewlines();
+    while (at(TokenKind::DocComment) || at(TokenKind::ModuleDocComment)) {
+      if (at(TokenKind::ModuleDocComment)) {
+        consumeMisplacedModuleDocs();
+      } else {
+        auto misplaced = parseDocComments();
+        diagnose(SyntaxDiagnosticCode::SyntaxNotAllowed,
+                 docBlockSpan(misplaced),
+                 "doc comment '///' must precede annotations");
+        for (auto &doc : misplaced)
+          member.docs.push_back(std::move(doc));
+        skipNewlines();
+      }
+      if (at(TokenKind::At)) {
+        auto moreAnnotations = parseAnnotations(false);
+        for (auto &ann : moreAnnotations)
+          member.annotations.push_back(std::move(ann));
+        skipNewlines();
+      }
+    }
     if (at(TokenKind::RBrace) || at(TokenKind::EndOfFile)) {
-      diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
-                   "expected interface member after annotations, found " +
-                       std::string(tokenKindName(tok().kind)));
+      if (!member.annotations.empty()) {
+        diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
+                     "expected interface member after annotations, found " +
+                         std::string(tokenKindName(tok().kind)));
+      }
       break;
     }
     if (at(TokenKind::KwType)) {
@@ -1698,12 +1860,55 @@ ImplDecl Parser::parseImplDecl(bool isTrust, SourcePosition begin) {
     skipNewlines();
     if (at(TokenKind::RBrace))
       break;
+    if (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      continue;
+    }
     const std::size_t before = pos_;
     const std::size_t diagBefore = diagnostics_.size();
     const SourcePosition memberBegin = currentBegin();
     ImplMember member;
+    member.docs = parseDocComments();
+    skipNewlines();
+    while (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      if (at(TokenKind::DocComment)) {
+        auto moreDocs = parseDocComments();
+        for (auto &doc : moreDocs)
+          member.docs.push_back(std::move(doc));
+        skipNewlines();
+      }
+    }
+    if (at(TokenKind::RBrace) || at(TokenKind::EndOfFile)) {
+      if (!member.docs.empty()) {
+        diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
+                     "expected implementation member after doc comments, "
+                     "found " +
+                         std::string(tokenKindName(tok().kind)));
+      }
+      break;
+    }
     member.annotations = parseAnnotations(false);
     skipNewlines();
+    while (at(TokenKind::DocComment) || at(TokenKind::ModuleDocComment)) {
+      if (at(TokenKind::ModuleDocComment)) {
+        consumeMisplacedModuleDocs();
+      } else {
+        auto misplaced = parseDocComments();
+        diagnose(SyntaxDiagnosticCode::SyntaxNotAllowed,
+                 docBlockSpan(misplaced),
+                 "doc comment '///' must precede annotations");
+        for (auto &doc : misplaced)
+          member.docs.push_back(std::move(doc));
+        skipNewlines();
+      }
+      if (at(TokenKind::At)) {
+        auto moreAnnotations = parseAnnotations(false);
+        for (auto &ann : moreAnnotations)
+          member.annotations.push_back(std::move(ann));
+        skipNewlines();
+      }
+    }
     if (at(TokenKind::RBrace) || at(TokenKind::EndOfFile)) {
       if (!member.annotations.empty()) {
         diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
@@ -1877,8 +2082,46 @@ ExampleDecl Parser::parseExampleDecl() {
 std::optional<Item> Parser::parseItem() {
   const SourcePosition itemBegin = currentBegin();
   Item item;
+  item.docs = parseDocComments();
+  skipNewlines();
+  while (at(TokenKind::ModuleDocComment)) {
+    consumeMisplacedModuleDocs();
+    if (at(TokenKind::DocComment)) {
+      auto moreDocs = parseDocComments();
+      for (auto &doc : moreDocs)
+        item.docs.push_back(std::move(doc));
+      skipNewlines();
+    }
+  }
+  if (at(TokenKind::EndOfFile) || at(TokenKind::RBrace)) {
+    if (!item.docs.empty()) {
+      diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
+                   "expected declaration after doc comments, found " +
+                       std::string(tokenKindName(tok().kind)));
+    }
+    return std::nullopt;
+  }
   item.annotations = parseAnnotations(true);
   skipNewlines();
+  while (at(TokenKind::DocComment) || at(TokenKind::ModuleDocComment)) {
+    if (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+    } else {
+      auto misplaced = parseDocComments();
+      diagnose(SyntaxDiagnosticCode::SyntaxNotAllowed,
+               docBlockSpan(misplaced),
+               "doc comment '///' must precede annotations");
+      for (auto &doc : misplaced)
+        item.docs.push_back(std::move(doc));
+      skipNewlines();
+    }
+    if (at(TokenKind::At)) {
+      auto moreAnnotations = parseAnnotations(true);
+      for (auto &ann : moreAnnotations)
+        item.annotations.push_back(std::move(ann));
+      skipNewlines();
+    }
+  }
   if (at(TokenKind::EndOfFile) || at(TokenKind::RBrace)) {
     if (!item.annotations.empty()) {
       diagnoseHere(SyntaxDiagnosticCode::MissingSymbol,
@@ -1996,6 +2239,17 @@ BlockPtr Parser::parseBlock() {
     skipNewlines();
     if (at(TokenKind::RBrace) || at(TokenKind::EndOfFile))
       break;
+    if (at(TokenKind::ModuleDocComment)) {
+      consumeMisplacedModuleDocs();
+      continue;
+    }
+    if (at(TokenKind::DocComment)) {
+      const auto misplaced = parseDocComments();
+      diagnose(SyntaxDiagnosticCode::SyntaxNotAllowed, docBlockSpan(misplaced),
+               "doc comment '///' is not allowed inside a block");
+      skipNewlines();
+      continue;
+    }
     const std::size_t before = pos_;
     const std::size_t diagBefore = diagnostics_.size();
     StmtPtr statement = parseStatement();

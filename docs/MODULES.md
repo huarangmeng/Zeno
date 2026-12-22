@@ -24,7 +24,7 @@ app/
 | `cryptoCore` | `src/keyStore/publicKey.zn` | `cryptoCore.keyStore.publicKey` |
 | `std` | `src/io.zn` | `std.io` |
 
-同包路径以本包名开头，外部路径以依赖键开头。`src/main.zn` 中的 `main` 是默认应用入口。库不需要入口，`src/lib.zn` 是约定文件。源码中不重复声明模块。
+同包路径以本包名开头，外部路径以依赖键开头。`src/main.zn` 中的 `main` 是默认应用入口。库不需要入口，`src/lib.zn` 是约定文件。源码中不重复声明模块，模块级文档使用文件顶部的 `//!` 注释编写。
 
 ```zeno
 use app.ui.theme.{ButtonState, ButtonStyle, Theme}

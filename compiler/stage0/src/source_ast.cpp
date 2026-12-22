@@ -267,6 +267,7 @@ class AstDumper {
 public:
   std::string run(const SourceFile &file) {
     line(0, "SourceFile");
+    docs(1, file.docs, "ModuleDoc");
     for (const auto &use : file.uses)
       useDecl(1, use);
     for (const auto &declaration : file.items)
@@ -292,6 +293,13 @@ private:
   void line(int indent, const std::string &text) {
     out_ << std::string(static_cast<std::size_t>(indent) * 2, ' ') << text
          << '\n';
+  }
+
+  void docs(int indent, const std::vector<DocComment> &items,
+            std::string_view labelName = "Doc") {
+    for (const auto &entry : items)
+      line(indent, std::string(labelName) + " \"" + escapeText(entry.text) +
+                       "\" " + spanText(entry.span));
   }
 
   void annotations(int indent, const std::vector<Annotation> &items) {
@@ -860,6 +868,7 @@ private:
       type(indent + 1, *trait, "super");
     for (const auto &member : decl.members) {
       line(indent + 1, "member " + spanText(member.span));
+      docs(indent + 2, member.docs);
       annotations(indent + 2, member.annotations);
       std::visit(
           Overloaded{
@@ -890,6 +899,7 @@ private:
       type(indent + 1, *decl.type, "type");
     for (const auto &member : decl.members) {
       line(indent + 1, "member " + spanText(member.span));
+      docs(indent + 2, member.docs);
       annotations(indent + 2, member.annotations);
       std::visit(
           Overloaded{
@@ -917,6 +927,7 @@ private:
 
   void item(int indent, const Item &entry) {
     line(indent, "Item " + spanText(entry.span));
+    docs(indent + 1, entry.docs);
     annotations(indent + 1, entry.annotations);
     std::visit(
         Overloaded{
@@ -937,6 +948,7 @@ private:
                                      visibilityText(field.visibility) +
                                      " name=" + field.name.name + " " +
                                      spanText(field.span));
+                docs(indent + 3, field.docs);
                 type(indent + 3, *field.type, "type");
               }
             },
@@ -953,6 +965,7 @@ private:
                                      " payload=" +
                                      variantPayloadText(variant.payloadKind) +
                                      " " + spanText(variant.span));
+                docs(indent + 3, variant.docs);
                 for (const auto &typeNode : variant.positional)
                   type(indent + 3, *typeNode, "type");
                 for (const auto &field : variant.fields) {
@@ -960,6 +973,7 @@ private:
                                        visibilityText(field.visibility) +
                                        " name=" + field.name.name + " " +
                                        spanText(field.span));
+                  docs(indent + 4, field.docs);
                   type(indent + 4, *field.type, "type");
                 }
               }
