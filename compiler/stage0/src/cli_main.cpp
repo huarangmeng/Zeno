@@ -681,10 +681,63 @@ std::string computeProjectApiFingerprint(const ProjectInput &project) {
   return incrementalCacheContentFingerprint("zeno-api-absent");
 }
 
+std::filesystem::path resolveProgramExecutable(const std::string &programPath) {
+  if (programPath.empty())
+    return {};
+  std::error_code error;
+  std::filesystem::path candidate(programPath);
+  if (candidate.has_parent_path() ||
+      std::filesystem::is_regular_file(candidate, error))
+    return candidate;
+  const char *path = std::getenv("PATH");
+  if (path != nullptr) {
+    std::string search(path);
+    std::size_t start = 0;
+    while (start <= search.size()) {
+      const std::size_t separator = search.find(':', start);
+      const std::size_t end =
+          separator == std::string::npos ? search.size() : separator;
+      if (end > start) {
+        const std::filesystem::path directory = search.substr(start, end - start);
+        const std::filesystem::path full = directory / candidate;
+        if (std::filesystem::is_regular_file(full, error))
+          return full;
+      }
+      if (separator == std::string::npos)
+        break;
+      start = separator + 1;
+    }
+  }
+  return {};
+}
+
+std::string computeCompilerBinaryIdentity(const std::string &programPath) {
+  const std::filesystem::path executable = resolveProgramExecutable(programPath);
+  if (!executable.empty()) {
+    struct stat info {};
+    if (::stat(executable.c_str(), &info) == 0) {
+      std::ostringstream identity;
+      identity << "zeno-stage0 0.3.0+"
+               << static_cast<long long>(info.st_size) << ':'
+               << static_cast<long long>(info.st_mtime);
+#if defined(__APPLE__)
+      const long nanoseconds = info.st_mtimespec.tv_nsec;
+#else
+      const long nanoseconds = info.st_mtim.tv_nsec;
+#endif
+      if (nanoseconds != 0)
+        identity << '.' << nanoseconds;
+      return identity.str();
+    }
+  }
+  return "zeno-stage0 0.3.0";
+}
+
 IncrementalCacheKey buildCliCacheKey(const ProjectInput &project,
                                      const std::string &command,
                                      bool release,
-                                     const std::string &emit) {
+                                     const std::string &emit,
+                                     const std::string &programPath) {
   IncrementalCacheKey key;
   key.sourceFingerprint = computeProjectSourceFingerprint(project);
   key.manifestFingerprint = computeProjectManifestFingerprint(project);
@@ -693,7 +746,7 @@ IncrementalCacheKey buildCliCacheKey(const ProjectInput &project,
                          : project.manifest.target.triple;
   key.profile =
       std::string(profileName(project.manifest.target.profile));
-  key.compilerIdentity = "zeno-stage0 0.3.0";
+  key.compilerIdentity = computeCompilerBinaryIdentity(programPath);
   key.abiFingerprint =
       computeProjectAbiFingerprint(project, key.targetTriple, key.profile);
   key.trustFingerprint = incrementalCacheContentFingerprint(
@@ -734,9 +787,10 @@ struct CliCacheContext {
 CliCacheContext prepareCliCache(
     const ProjectInput &project, const std::string &command, bool release,
     const std::string &emit,
-    const std::optional<std::filesystem::path> &explicitDirectory) {
+    const std::optional<std::filesystem::path> &explicitDirectory,
+    const std::string &programPath) {
   CliCacheContext context;
-  context.key = buildCliCacheKey(project, command, release, emit);
+  context.key = buildCliCacheKey(project, command, release, emit, programPath);
   context.cache.emplace(
       resolveProjectCacheDirectory(project, explicitDirectory));
   context.lookup = context.cache->lookup(context.key);
@@ -1033,11 +1087,648 @@ std::string synthesizeTestHarnessEntry(const std::string &ir,
   return wrapper;
 }
 
+std::string zeroPaddedModuleIndex(std::size_t value) {
+  std::string digits = std::to_string(value);
+  if (digits.size() < 2)
+    digits.insert(0, 2 - digits.size(), '0');
+  return digits;
+}
+
+bool parseLlvmGlobalTokenAt(std::string_view text, std::size_t at,
+                            std::string &token) {
+  if (at >= text.size() || text[at] != '@')
+    return false;
+  std::size_t end = at + 1;
+  if (end < text.size() && text[end] == '"') {
+    ++end;
+    while (end < text.size()) {
+      const char current = text[end];
+      if (current == '\\' && end + 1 < text.size()) {
+        end += 2;
+        continue;
+      }
+      ++end;
+      if (current == '"')
+        break;
+    }
+    if (end > text.size() || end == at + 2 || text[end - 1] != '"')
+      return false;
+  } else {
+    if (end >= text.size() ||
+        !isLlvmIdentifierStart(static_cast<unsigned char>(text[end])))
+      return false;
+    ++end;
+    while (end < text.size() &&
+           isLlvmIdentifierContinue(static_cast<unsigned char>(text[end])))
+      ++end;
+  }
+  token = std::string(text.substr(at, end - at));
+  return true;
+}
+
+bool firstLlvmGlobalToken(std::string_view line, std::string &token) {
+  for (std::size_t index = 0; index < line.size(); ++index) {
+    if (line[index] != '@')
+      continue;
+    if (parseLlvmGlobalTokenAt(line, index, token))
+      return true;
+  }
+  return false;
+}
+
+void collectDefinedLlvmSymbols(const std::string &ir,
+                               std::set<std::string> &symbols) {
+  std::size_t lineStart = 0;
+  while (lineStart <= ir.size()) {
+    const std::size_t lineEnd = ir.find('\n', lineStart);
+    const std::size_t end = lineEnd == std::string::npos ? ir.size() : lineEnd;
+    const std::string_view line(ir.data() + lineStart, end - lineStart);
+    if (line.starts_with("define ")) {
+      std::string symbol;
+      if (firstLlvmGlobalToken(line, symbol))
+        symbols.insert(std::move(symbol));
+    }
+    if (lineEnd == std::string::npos)
+      break;
+    lineStart = lineEnd + 1;
+  }
+}
+
+std::string renamedLlvmSymbol(const std::string &token,
+                              const std::string &suffix) {
+  if (token.size() >= 3 && token.starts_with("@\"") && token.back() == '"')
+    return token.substr(0, token.size() - 1) + suffix + "\"";
+  return token + suffix;
+}
+
+void renameLlvmSymbols(std::string &ir,
+                       const std::map<std::string, std::string> &renames) {
+  if (renames.empty())
+    return;
+  std::string out;
+  out.reserve(ir.size());
+  std::size_t index = 0;
+  while (index < ir.size()) {
+    const char current = ir[index];
+    if (current == ';') {
+      const std::size_t lineEnd = ir.find('\n', index);
+      if (lineEnd == std::string::npos) {
+        out.append(ir, index, std::string::npos);
+        break;
+      }
+      out.append(ir, index, lineEnd - index + 1);
+      index = lineEnd + 1;
+      continue;
+    }
+    if (current == '"') {
+      std::size_t end = index + 1;
+      while (end < ir.size()) {
+        if (ir[end] == '\\' && end + 1 < ir.size()) {
+          end += 2;
+          continue;
+        }
+        if (ir[end] == '"') {
+          ++end;
+          break;
+        }
+        ++end;
+      }
+      out.append(ir, index, end - index);
+      index = end;
+      continue;
+    }
+    if (current == '@') {
+      std::string token;
+      if (parseLlvmGlobalTokenAt(ir, index, token)) {
+        const auto found = renames.find(token);
+        if (found != renames.end())
+          out += found->second;
+        else
+          out += token;
+        index += token.size();
+        continue;
+      }
+    }
+    out.push_back(current);
+    ++index;
+  }
+  ir = std::move(out);
+}
+
+void deduplicateMultiModuleSymbols(std::vector<std::string> &moduleIrs) {
+  std::map<std::string, std::vector<std::size_t>> definitionModules;
+  for (std::size_t index = 0; index < moduleIrs.size(); ++index) {
+    std::set<std::string> symbols;
+    collectDefinedLlvmSymbols(moduleIrs[index], symbols);
+    for (const auto &symbol : symbols)
+      definitionModules[symbol].push_back(index);
+  }
+  for (std::size_t index = 0; index < moduleIrs.size(); ++index) {
+    std::map<std::string, std::string> renames;
+    for (const auto &[symbol, modules] : definitionModules) {
+      if (modules.size() <= 1 || modules.front() == index)
+        continue;
+      if (std::find(modules.begin(), modules.end(), index) == modules.end())
+        continue;
+      renames.emplace(symbol, renamedLlvmSymbol(
+                                  symbol, ".zeno.mod." +
+                                              zeroPaddedModuleIndex(index)));
+    }
+    renameLlvmSymbols(moduleIrs[index], renames);
+  }
+}
+
+std::string buildMultiModuleTestHarness(
+    const std::vector<std::string> &moduleIrs,
+    const BackendOptions &options) {
+  if (options.testEntrySymbols.empty())
+    return {};
+  for (const auto &ir : moduleIrs) {
+    if (hasLlvmFunctionDefinition(ir, "@main"))
+      return {};
+  }
+  std::ostringstream out;
+  out << "; Zeno synthesized multi-module test harness, LLVM 22 compatible\n"
+      << "source_filename = \"zeno-test-harness\"\n\n";
+  std::set<std::string> declared;
+  std::vector<std::string> calls;
+  for (const auto &symbol : options.testEntrySymbols) {
+    const std::string reference = llvmSymbolReference(symbol);
+    std::string returnType = "void";
+    for (const auto &ir : moduleIrs) {
+      if (hasLlvmFunctionDefinition(ir, reference)) {
+        returnType = llvmFunctionReturnType(ir, reference);
+        break;
+      }
+    }
+    if (declared.insert(reference).second)
+      out << "declare " << returnType << " " << reference << "()\n";
+    calls.push_back("  call " + returnType + " " + reference + "()\n");
+  }
+  out << "\ndefine i32 @main() {\nentry:\n";
+  for (const auto &call : calls)
+    out << call;
+  out << "  ret i32 0\n}\n";
+  return out.str();
+}
+
+bool isExecutableFile(const std::filesystem::path &path) {
+  std::error_code error;
+  return !path.empty() && std::filesystem::is_regular_file(path, error) &&
+         ::access(path.c_str(), X_OK) == 0;
+}
+
+std::string parseToolMajorVersion(const std::string &text) {
+  std::size_t position = text.find("version ");
+  if (position == std::string::npos)
+    return {};
+  position += std::strlen("version ");
+  while (position < text.size() &&
+         std::isspace(static_cast<unsigned char>(text[position])) != 0)
+    ++position;
+  std::string major;
+  while (position < text.size() &&
+         std::isdigit(static_cast<unsigned char>(text[position])) != 0)
+    major.push_back(text[position++]);
+  return major;
+}
+
+std::string toolMajorVersion(const std::filesystem::path &tool) {
+  ProcessResult result = runProcess({tool.string(), "--version"});
+  if (!result.started || result.exitCode != 0)
+    return {};
+  return parseToolMajorVersion(result.output);
+}
+
+std::filesystem::path resolveLlvmLink(const BackendOptions &options) {
+  const std::string clang = resolveClang(options);
+  std::string clangMajor;
+  std::vector<std::filesystem::path> candidates;
+  if (!clang.empty()) {
+    clangMajor = toolMajorVersion(clang);
+    const std::filesystem::path clangPath(clang);
+    candidates.push_back(clangPath.parent_path() / "llvm-link");
+    std::error_code error;
+    const std::filesystem::path canonical =
+        std::filesystem::weakly_canonical(clangPath, error);
+    if (!error && !canonical.empty() &&
+        canonical.parent_path() != clangPath.parent_path())
+      candidates.push_back(canonical.parent_path() / "llvm-link");
+  }
+  if (const char *path = std::getenv("PATH"); path != nullptr) {
+    std::string search(path);
+    std::size_t start = 0;
+    while (start <= search.size()) {
+      const std::size_t separator = search.find(':', start);
+      const std::size_t end =
+          separator == std::string::npos ? search.size() : separator;
+      if (end > start) {
+        const std::filesystem::path directory = search.substr(start, end - start);
+        if (!clangMajor.empty())
+          candidates.push_back(directory / ("llvm-link-" + clangMajor));
+        candidates.push_back(directory / "llvm-link");
+      }
+      if (separator == std::string::npos)
+        break;
+      start = separator + 1;
+    }
+  }
+  for (const auto &candidate : candidates) {
+    if (!isExecutableFile(candidate))
+      continue;
+    const std::string candidateMajor = toolMajorVersion(candidate);
+    if (!clangMajor.empty()) {
+      if (candidateMajor.empty() || candidateMajor != clangMajor)
+        continue;
+    }
+    return candidate;
+  }
+  return {};
+}
+
+bool parseLlvmTypeToken(std::string_view text, std::size_t at,
+                        std::string &token) {
+  if (at >= text.size() || text[at] != '%')
+    return false;
+  static constexpr std::string_view prefix = "%type.";
+  if (text.substr(at, prefix.size()) != prefix)
+    return false;
+  std::size_t end = at + prefix.size();
+  if (end >= text.size() ||
+      std::isdigit(static_cast<unsigned char>(text[end])) == 0)
+    return false;
+  while (end < text.size() &&
+         std::isdigit(static_cast<unsigned char>(text[end])) != 0)
+    ++end;
+  if (end < text.size() &&
+      isLlvmIdentifierContinue(static_cast<unsigned char>(text[end])))
+    return false;
+  token = std::string(text.substr(at, end - at));
+  return true;
+}
+
+bool isLlvmTypeDefinitionLine(std::string_view line) {
+  return line.starts_with("%type.") &&
+         line.find(" = type ") != std::string_view::npos;
+}
+
+bool parseLlvmTypeDefinitionLine(std::string_view line, std::string &name,
+                                 std::string &body) {
+  if (!isLlvmTypeDefinitionLine(line))
+    return false;
+  const std::size_t marker = line.find(" = type ");
+  name = std::string(line.substr(0, marker));
+  if (name.size() <= 6)
+    return false;
+  for (std::size_t index = 6; index < name.size(); ++index) {
+    if (std::isdigit(static_cast<unsigned char>(name[index])) == 0)
+      return false;
+  }
+  body = std::string(line.substr(marker + std::strlen(" = type ")));
+  return true;
+}
+
+struct ParsedLlvmTypeBody {
+  std::vector<std::string> segments;
+  std::vector<std::string> references;
+};
+
+ParsedLlvmTypeBody parseLlvmTypeBody(
+    const std::string &body, const std::set<std::string> &definedNames) {
+  ParsedLlvmTypeBody parsed;
+  std::string current;
+  std::size_t index = 0;
+  while (index < body.size()) {
+    if (body[index] == '%') {
+      std::string token;
+      if (parseLlvmTypeToken(body, index, token) &&
+          definedNames.contains(token)) {
+        const std::size_t length = token.size();
+        parsed.segments.push_back(std::move(current));
+        current.clear();
+        parsed.references.push_back(std::move(token));
+        index += length;
+        continue;
+      }
+    }
+    current.push_back(body[index]);
+    ++index;
+  }
+  parsed.segments.push_back(std::move(current));
+  return parsed;
+}
+
+void rewriteLlvmTypeTokens(std::string &ir,
+                           const std::map<std::string, std::string> &renames) {
+  if (renames.empty())
+    return;
+  std::string out;
+  out.reserve(ir.size());
+  std::size_t index = 0;
+  while (index < ir.size()) {
+    const char current = ir[index];
+    if (current == ';') {
+      const std::size_t lineEnd = ir.find('\n', index);
+      if (lineEnd == std::string::npos) {
+        out.append(ir, index, std::string::npos);
+        break;
+      }
+      out.append(ir, index, lineEnd - index + 1);
+      index = lineEnd + 1;
+      continue;
+    }
+    if (current == '"') {
+      std::size_t end = index + 1;
+      while (end < ir.size()) {
+        if (ir[end] == '\\' && end + 1 < ir.size()) {
+          end += 2;
+          continue;
+        }
+        if (ir[end] == '"') {
+          ++end;
+          break;
+        }
+        ++end;
+      }
+      out.append(ir, index, end - index);
+      index = end;
+      continue;
+    }
+    if (current == '%') {
+      std::string token;
+      if (parseLlvmTypeToken(ir, index, token)) {
+        const auto found = renames.find(token);
+        if (found != renames.end()) {
+          out += found->second;
+          index += token.size();
+          continue;
+        }
+      }
+    }
+    out.push_back(current);
+    ++index;
+  }
+  ir = std::move(out);
+}
+
+struct CanonicalTypeTable {
+  std::vector<std::string> definitions;
+  std::vector<std::map<std::string, std::string>> moduleNames;
+};
+
+CanonicalTypeTable canonicalizeMultiModuleTypes(
+    const std::vector<std::string> &moduleIrs) {
+  CanonicalTypeTable table;
+  table.moduleNames.resize(moduleIrs.size());
+  struct ModuleTypeEntry {
+    std::string name;
+    std::string body;
+  };
+  std::vector<std::vector<ModuleTypeEntry>> moduleTypes(moduleIrs.size());
+  for (std::size_t moduleIndex = 0; moduleIndex < moduleIrs.size();
+       ++moduleIndex) {
+    const std::string &ir = moduleIrs[moduleIndex];
+    std::size_t lineStart = 0;
+    while (lineStart <= ir.size()) {
+      const std::size_t lineEnd = ir.find('\n', lineStart);
+      const std::size_t end = lineEnd == std::string::npos ? ir.size() : lineEnd;
+      std::string name;
+      std::string body;
+      if (parseLlvmTypeDefinitionLine(
+              std::string_view(ir.data() + lineStart, end - lineStart), name,
+              body)) {
+        moduleTypes[moduleIndex].push_back(
+            {std::move(name), std::move(body)});
+      }
+      if (lineEnd == std::string::npos)
+        break;
+      lineStart = lineEnd + 1;
+    }
+  }
+  struct TypeNode {
+    std::size_t module = 0;
+    std::string localName;
+    ParsedLlvmTypeBody body;
+    std::size_t classId = 0;
+  };
+  std::vector<TypeNode> nodes;
+  std::vector<std::map<std::string, std::size_t>> moduleLocalNodes(
+      moduleIrs.size());
+  for (std::size_t moduleIndex = 0; moduleIndex < moduleIrs.size();
+       ++moduleIndex) {
+    std::set<std::string> definedNames;
+    for (const auto &entry : moduleTypes[moduleIndex])
+      definedNames.insert(entry.name);
+    for (const auto &entry : moduleTypes[moduleIndex]) {
+      TypeNode node;
+      node.module = moduleIndex;
+      node.localName = entry.name;
+      node.body = parseLlvmTypeBody(entry.body, definedNames);
+      const std::size_t nodeIndex = nodes.size();
+      moduleLocalNodes[moduleIndex][entry.name] = nodeIndex;
+      nodes.push_back(std::move(node));
+    }
+  }
+  if (nodes.empty())
+    return table;
+
+  std::map<std::string, std::size_t> initialClasses;
+  for (auto &node : nodes) {
+    std::string shape;
+    for (const auto &segment : node.body.segments) {
+      shape += segment;
+      shape += '\x1e';
+    }
+    const auto inserted =
+        initialClasses.emplace(shape, initialClasses.size());
+    node.classId = inserted.first->second;
+  }
+  for (std::size_t iteration = 0; iteration <= nodes.size(); ++iteration) {
+    std::map<std::string, std::size_t> refined;
+    std::vector<std::size_t> nextClasses(nodes.size(), 0);
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+      const TypeNode &node = nodes[index];
+      std::string signature;
+      for (std::size_t segment = 0; segment < node.body.segments.size();
+           ++segment) {
+        signature += node.body.segments[segment];
+        signature += '\x1e';
+        if (segment < node.body.references.size()) {
+          const auto local =
+              moduleLocalNodes[node.module].find(node.body.references[segment]);
+          if (local != moduleLocalNodes[node.module].end())
+            signature +=
+                '#' + std::to_string(nodes[local->second].classId) + '#';
+          else
+            signature += '?';
+          signature += '\x1f';
+        }
+      }
+      const auto inserted = refined.emplace(signature, refined.size());
+      nextClasses[index] = inserted.first->second;
+    }
+    bool stable = true;
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+      if (nodes[index].classId != nextClasses[index]) {
+        stable = false;
+        break;
+      }
+    }
+    for (std::size_t index = 0; index < nodes.size(); ++index)
+      nodes[index].classId = nextClasses[index];
+    if (stable)
+      break;
+  }
+
+  std::map<std::size_t, std::string> canonicalNames;
+  for (const auto &node : nodes) {
+    if (canonicalNames.contains(node.classId))
+      continue;
+    canonicalNames[node.classId] =
+        "%type.c" + std::to_string(canonicalNames.size());
+  }
+  std::set<std::size_t> emittedClasses;
+  for (const auto &node : nodes) {
+    if (!emittedClasses.insert(node.classId).second)
+      continue;
+    std::string body;
+    for (std::size_t segment = 0; segment < node.body.segments.size();
+         ++segment) {
+      body += node.body.segments[segment];
+      if (segment < node.body.references.size()) {
+        const auto local =
+            moduleLocalNodes[node.module].find(node.body.references[segment]);
+        if (local != moduleLocalNodes[node.module].end())
+          body += canonicalNames.at(nodes[local->second].classId);
+        else
+          body += node.body.references[segment];
+      }
+    }
+    table.definitions.push_back(canonicalNames.at(node.classId) + " = type " +
+                                body);
+  }
+  for (std::size_t moduleIndex = 0; moduleIndex < moduleIrs.size();
+       ++moduleIndex) {
+    for (const auto &entry : moduleTypes[moduleIndex]) {
+      const std::size_t nodeIndex = moduleLocalNodes[moduleIndex][entry.name];
+      table.moduleNames[moduleIndex][entry.name] =
+          canonicalNames.at(nodes[nodeIndex].classId);
+    }
+  }
+  return table;
+}
+
+std::string mergeMultiModuleIrText(const std::vector<std::string> &moduleIrs,
+                                   const std::string &harnessIr) {
+  std::vector<std::string> allIrs = moduleIrs;
+  if (!harnessIr.empty())
+    allIrs.push_back(harnessIr);
+  for (std::size_t moduleIndex = 0; moduleIndex < allIrs.size();
+       ++moduleIndex) {
+    std::map<std::string, std::string> renames;
+    const std::string &ir = allIrs[moduleIndex];
+    std::size_t lineStart = 0;
+    while (lineStart <= ir.size()) {
+      const std::size_t lineEnd = ir.find('\n', lineStart);
+      const std::size_t end = lineEnd == std::string::npos ? ir.size() : lineEnd;
+      const std::string_view line(ir.data() + lineStart, end - lineStart);
+      const bool privateDefinition = line.starts_with("define private ");
+      const bool privateGlobal =
+          line.starts_with("@") &&
+          line.find(" = private ") != std::string_view::npos;
+      if (privateDefinition || privateGlobal) {
+        std::string symbol;
+        if (firstLlvmGlobalToken(line, symbol)) {
+          renames.emplace(
+              symbol,
+              renamedLlvmSymbol(symbol, ".zeno.m" +
+                                            zeroPaddedModuleIndex(moduleIndex)));
+        }
+      }
+      if (lineEnd == std::string::npos)
+        break;
+      lineStart = lineEnd + 1;
+    }
+    renameLlvmSymbols(allIrs[moduleIndex], renames);
+  }
+
+  const CanonicalTypeTable types = canonicalizeMultiModuleTypes(allIrs);
+  std::set<std::string> definedSymbols;
+  for (std::size_t moduleIndex = 0; moduleIndex < allIrs.size();
+       ++moduleIndex) {
+    rewriteLlvmTypeTokens(allIrs[moduleIndex], types.moduleNames[moduleIndex]);
+    collectDefinedLlvmSymbols(allIrs[moduleIndex], definedSymbols);
+  }
+
+  std::map<std::string, std::string> declarations;
+  std::string targetLine;
+  std::ostringstream bodies;
+  for (std::size_t moduleIndex = 0; moduleIndex < allIrs.size();
+       ++moduleIndex) {
+    const std::string &ir = allIrs[moduleIndex];
+    std::size_t lineStart = 0;
+    while (lineStart <= ir.size()) {
+      const std::size_t lineEnd = ir.find('\n', lineStart);
+      const std::size_t end = lineEnd == std::string::npos ? ir.size() : lineEnd;
+      const std::string line = ir.substr(lineStart, end - lineStart);
+      if (lineEnd == std::string::npos)
+        lineStart = ir.size() + 1;
+      else
+        lineStart = lineEnd + 1;
+      if (line.empty())
+        continue;
+      if (line.starts_with("source_filename"))
+        continue;
+      if (line.starts_with("target ")) {
+        if (targetLine.empty())
+          targetLine = line;
+        continue;
+      }
+      if (line.starts_with("; Zeno verified semantic MIR") ||
+          line.starts_with("; Zeno synthesized multi-module test harness"))
+        continue;
+      if (isLlvmTypeDefinitionLine(line))
+        continue;
+      if (line.starts_with("declare ")) {
+        std::string symbol;
+        if (firstLlvmGlobalToken(line, symbol)) {
+          if (!definedSymbols.contains(symbol) &&
+              !declarations.contains(symbol))
+            declarations.emplace(std::move(symbol), line);
+        } else if (!declarations.contains(line)) {
+          declarations.emplace(line, line);
+        }
+        continue;
+      }
+      bodies << line << '\n';
+    }
+  }
+
+  std::ostringstream merged;
+  merged << "; Zeno merged multi-module LLVM IR, LLVM 22 compatible\n"
+         << "source_filename = \"zeno-semantic-mir\"\n\n";
+  if (!targetLine.empty())
+    merged << targetLine << '\n';
+  for (const auto &definition : types.definitions)
+    merged << definition << '\n';
+  if (!types.definitions.empty())
+    merged << '\n';
+  for (const auto &[symbol, line] : declarations) {
+    (void)symbol;
+    merged << line << '\n';
+  }
+  if (!declarations.empty())
+    merged << '\n';
+  merged << bodies.str();
+  return merged.str();
+}
+
 BackendResult runBackend(
     const std::vector<semantic::SemanticIrModule> &modules,
     const BackendOptions &options) {
   BackendResult result;
-  std::string combinedIr;
+  std::vector<std::string> moduleIrs;
+  moduleIrs.reserve(modules.size());
   for (const auto &module : modules) {
     semantic::LlvmLoweringOptions llvmOptions;
     llvmOptions.abortOnPanic = true;
@@ -1052,46 +1743,176 @@ BackendResult runBackend(
       result.exitCode = 1;
       return result;
     }
-    if (!combinedIr.empty())
-      combinedIr += '\n';
-    combinedIr += lowered.ir;
+    moduleIrs.push_back(std::move(lowered.ir));
   }
-  if (combinedIr.empty()) {
+  if (moduleIrs.empty()) {
     result.diagnostics.push_back(makeError(
         "E0902", "backend produced no LLVM IR", "codegen", "llvm",
         {"<input>", {0, 1, 1}, {0, 1, 1}}));
     result.exitCode = 1;
     return result;
   }
-  combinedIr += synthesizeTestHarnessEntry(combinedIr, options);
 
-  std::filesystem::path output = backendOutputPath(options);
-  std::error_code error;
-  if (output.has_parent_path())
-    std::filesystem::create_directories(output.parent_path(), error);
+  if (moduleIrs.size() == 1) {
+    std::string combinedIr = std::move(moduleIrs.front());
+    combinedIr += synthesizeTestHarnessEntry(combinedIr, options);
 
-  if (options.emit == EmitKind::LlvmIr) {
-    std::ofstream file(output, std::ios::binary | std::ios::trunc);
-    file << combinedIr;
-    if (!file) {
+    std::filesystem::path output = backendOutputPath(options);
+    std::error_code error;
+    if (output.has_parent_path())
+      std::filesystem::create_directories(output.parent_path(), error);
+
+    if (options.emit == EmitKind::LlvmIr) {
+      std::ofstream file(output, std::ios::binary | std::ios::trunc);
+      file << combinedIr;
+      if (!file) {
+        result.diagnostics.push_back(makeError(
+            "E0902", "cannot write LLVM IR to '" + output.string() + "'",
+            "codegen", "llvm",
+            {output.generic_string(), {0, 1, 1}, {0, 1, 1}}));
+        result.exitCode = 1;
+        return result;
+      }
+      result.artifacts.push_back(output);
+      return result;
+    }
+
+    static std::atomic<std::uint64_t> sequence{0};
+    const std::filesystem::path temporaryIr =
+        std::filesystem::temp_directory_path() /
+        ("zeno-cli-ir-" + std::to_string(::getpid()) + "-" +
+         std::to_string(sequence.fetch_add(1)) + ".ll");
+    {
+      std::ofstream file(temporaryIr, std::ios::binary | std::ios::trunc);
+      file << combinedIr;
+      if (!file) {
+        result.diagnostics.push_back(makeError(
+            "E0902", "cannot write temporary LLVM IR", "codegen", "llvm",
+            {"<temporary>", {0, 1, 1}, {0, 1, 1}}));
+        result.exitCode = 3;
+        return result;
+      }
+    }
+
+    const std::string clang = resolveClang(options);
+    if (clang.empty()) {
+      std::filesystem::remove(temporaryIr, error);
       result.diagnostics.push_back(makeError(
-          "E0902", "cannot write LLVM IR to '" + output.string() + "'",
-          "codegen", "llvm", {output.generic_string(), {0, 1, 1}, {0, 1, 1}}));
-      result.exitCode = 1;
+          "E0902",
+          "clang executable was not found; pass --clang or set ZENO_LLVM_CLANG",
+          "codegen", "toolchain", {"<clang>", {0, 1, 1}, {0, 1, 1}}));
+      result.exitCode = 3;
+      return result;
+    }
+
+    std::vector<std::string> arguments;
+    arguments.push_back(clang);
+    arguments.push_back("-x");
+    arguments.push_back("ir");
+    arguments.push_back(temporaryIr.string());
+    arguments.push_back("-x");
+    arguments.push_back("none");
+    if (options.emit == EmitKind::Object)
+      arguments.push_back("-c");
+    arguments.push_back(options.release ? "-O2" : "-O0");
+    if (!options.targetTriple.empty())
+      arguments.push_back("--target=" + options.targetTriple);
+    arguments.push_back("-o");
+    arguments.push_back(output.string());
+
+    if (options.emit == EmitKind::Bin) {
+      const bool hosted = options.profile == TargetProfile::Hosted;
+      const std::filesystem::path runtime = findRuntimeArchive(options, hosted);
+      if (!runtime.empty()) {
+        arguments.push_back(runtime.string());
+        if (hosted) {
+#if defined(__APPLE__)
+          arguments.push_back("-lc++");
+#else
+          arguments.push_back("-lstdc++");
+#endif
+        }
+      }
+      if (hosted)
+        arguments.push_back("-pthread");
+    }
+
+    const ProcessResult process = runProcess(arguments);
+    std::filesystem::remove(temporaryIr, error);
+    if (!process.started || process.exitCode != 0) {
+      Diagnostic diagnostic = makeError(
+          "E0902",
+          "clang invocation failed" +
+              (process.output.empty() ? std::string{}
+                                      : ": " + process.output),
+          "codegen", "toolchain",
+          {output.generic_string(), {0, 1, 1}, {0, 1, 1}});
+      diagnostic.help.push_back("verify --clang / ZENO_LLVM_CLANG points at "
+                                "LLVM 22 clang");
+      result.diagnostics.push_back(std::move(diagnostic));
+      result.exitCode = 3;
       return result;
     }
     result.artifacts.push_back(output);
     return result;
   }
 
-  static std::atomic<std::uint64_t> sequence{0};
-  const std::filesystem::path temporaryIr =
+  deduplicateMultiModuleSymbols(moduleIrs);
+
+  std::filesystem::path output = backendOutputPath(options);
+  std::error_code error;
+  if (output.has_parent_path())
+    std::filesystem::create_directories(output.parent_path(), error);
+
+  static std::atomic<std::uint64_t> multiSequence{0};
+  const std::filesystem::path temporaryDirectory =
       std::filesystem::temp_directory_path() /
-      ("zeno-cli-ir-" + std::to_string(::getpid()) + "-" +
-       std::to_string(sequence.fetch_add(1)) + ".ll");
-  {
-    std::ofstream file(temporaryIr, std::ios::binary | std::ios::trunc);
-    file << combinedIr;
+      ("zeno-cli-multi-" + std::to_string(::getpid()) + "-" +
+       std::to_string(multiSequence.fetch_add(1)));
+  error.clear();
+  std::filesystem::create_directories(temporaryDirectory, error);
+  if (error) {
+    result.diagnostics.push_back(makeError(
+        "E0902",
+        "cannot create temporary directory '" + temporaryDirectory.string() +
+            "'",
+        "codegen", "toolchain",
+        {temporaryDirectory.generic_string(), {0, 1, 1}, {0, 1, 1}}));
+    result.exitCode = 3;
+    return result;
+  }
+  struct TemporaryDirectoryCleanup {
+    std::filesystem::path path;
+    ~TemporaryDirectoryCleanup() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } cleanup{temporaryDirectory};
+
+  std::vector<std::filesystem::path> irPaths;
+  irPaths.reserve(moduleIrs.size());
+  for (std::size_t index = 0; index < moduleIrs.size(); ++index) {
+    const std::filesystem::path irPath =
+        temporaryDirectory /
+        ("mod_" + zeroPaddedModuleIndex(index) + ".ll");
+    std::ofstream file(irPath, std::ios::binary | std::ios::trunc);
+    file << moduleIrs[index];
+    if (!file) {
+      result.diagnostics.push_back(makeError(
+          "E0902", "cannot write temporary LLVM IR", "codegen", "llvm",
+          {"<temporary>", {0, 1, 1}, {0, 1, 1}}));
+      result.exitCode = 3;
+      return result;
+    }
+    irPaths.push_back(irPath);
+  }
+
+  const std::string harnessIr = buildMultiModuleTestHarness(moduleIrs, options);
+  std::filesystem::path harnessPath;
+  if (!harnessIr.empty()) {
+    harnessPath = temporaryDirectory / "harness.ll";
+    std::ofstream file(harnessPath, std::ios::binary | std::ios::trunc);
+    file << harnessIr;
     if (!file) {
       result.diagnostics.push_back(makeError(
           "E0902", "cannot write temporary LLVM IR", "codegen", "llvm",
@@ -1101,9 +1922,53 @@ BackendResult runBackend(
     }
   }
 
+  if (options.emit == EmitKind::LlvmIr) {
+    const std::filesystem::path llvmLink = resolveLlvmLink(options);
+    if (!llvmLink.empty()) {
+      std::vector<std::string> arguments;
+      arguments.push_back(llvmLink.string());
+      arguments.push_back("-S");
+      for (const auto &irPath : irPaths)
+        arguments.push_back(irPath.string());
+      if (!harnessPath.empty())
+        arguments.push_back(harnessPath.string());
+      arguments.push_back("-o");
+      arguments.push_back(output.string());
+      const ProcessResult process = runProcess(arguments);
+      if (!process.started || process.exitCode != 0) {
+        Diagnostic diagnostic = makeError(
+            "E0902",
+            "llvm-link invocation failed" +
+                (process.output.empty() ? std::string{}
+                                        : ": " + process.output),
+            "codegen", "toolchain",
+            {output.generic_string(), {0, 1, 1}, {0, 1, 1}});
+        diagnostic.help.push_back(
+            "verify llvm-link matches the configured LLVM 22 clang");
+        result.diagnostics.push_back(std::move(diagnostic));
+        result.exitCode = 3;
+        return result;
+      }
+      result.artifacts.push_back(output);
+      return result;
+    }
+    const std::string merged = mergeMultiModuleIrText(moduleIrs, harnessIr);
+    std::ofstream file(output, std::ios::binary | std::ios::trunc);
+    file << merged;
+    if (!file) {
+      result.diagnostics.push_back(makeError(
+          "E0902", "cannot write LLVM IR to '" + output.string() + "'",
+          "codegen", "llvm",
+          {output.generic_string(), {0, 1, 1}, {0, 1, 1}}));
+      result.exitCode = 1;
+      return result;
+    }
+    result.artifacts.push_back(output);
+    return result;
+  }
+
   const std::string clang = resolveClang(options);
   if (clang.empty()) {
-    std::filesystem::remove(temporaryIr, error);
     result.diagnostics.push_back(makeError(
         "E0902",
         "clang executable was not found; pass --clang or set ZENO_LLVM_CLANG",
@@ -1112,40 +1977,116 @@ BackendResult runBackend(
     return result;
   }
 
+  std::vector<std::filesystem::path> objectPaths;
+  objectPaths.reserve(irPaths.size() + (harnessPath.empty() ? 0 : 1));
+  auto compileModule = [&](const std::filesystem::path &irPath,
+                           const std::filesystem::path &objectPath) -> bool {
+    std::vector<std::string> arguments;
+    arguments.push_back(clang);
+    arguments.push_back("-c");
+    arguments.push_back("-x");
+    arguments.push_back("ir");
+    arguments.push_back(irPath.string());
+    arguments.push_back("-Wno-override-module");
+    arguments.push_back(options.release ? "-O2" : "-O0");
+    if (!options.targetTriple.empty())
+      arguments.push_back("--target=" + options.targetTriple);
+    arguments.push_back("-o");
+    arguments.push_back(objectPath.string());
+    const ProcessResult process = runProcess(arguments);
+    if (!process.started || process.exitCode != 0) {
+      Diagnostic diagnostic = makeError(
+          "E0902",
+          "clang invocation failed" +
+              (process.output.empty() ? std::string{}
+                                      : ": " + process.output),
+          "codegen", "toolchain",
+          {objectPath.generic_string(), {0, 1, 1}, {0, 1, 1}});
+      diagnostic.help.push_back("verify --clang / ZENO_LLVM_CLANG points at "
+                                "LLVM 22 clang");
+      result.diagnostics.push_back(std::move(diagnostic));
+      result.exitCode = 3;
+      return false;
+    }
+    return true;
+  };
+
+  for (std::size_t index = 0; index < irPaths.size(); ++index) {
+    const std::filesystem::path objectPath =
+        temporaryDirectory / ("mod_" + zeroPaddedModuleIndex(index) + ".o");
+    if (!compileModule(irPaths[index], objectPath))
+      return result;
+    objectPaths.push_back(objectPath);
+  }
+  if (!harnessPath.empty()) {
+    const std::filesystem::path harnessObject = temporaryDirectory / "harness.o";
+    if (!compileModule(harnessPath, harnessObject))
+      return result;
+    objectPaths.push_back(harnessObject);
+  }
+
+  if (options.emit == EmitKind::Object) {
+    if (objectPaths.size() == 1) {
+      std::vector<std::uint8_t> bytes;
+      if (!readFileBytes(objectPaths.front(), bytes) ||
+          !writeFileBytes(output, bytes)) {
+        result.diagnostics.push_back(makeError(
+            "E0902", "cannot write object file to '" + output.string() + "'",
+            "codegen", "llvm",
+            {output.generic_string(), {0, 1, 1}, {0, 1, 1}}));
+        result.exitCode = 3;
+        return result;
+      }
+      result.artifacts.push_back(output);
+      return result;
+    }
+    std::vector<std::string> arguments;
+    arguments.push_back(clang);
+    arguments.push_back("-r");
+    for (const auto &objectPath : objectPaths)
+      arguments.push_back(objectPath.string());
+    arguments.push_back("-o");
+    arguments.push_back(output.string());
+    const ProcessResult process = runProcess(arguments);
+    if (!process.started || process.exitCode != 0) {
+      Diagnostic diagnostic = makeError(
+          "E0902",
+          "clang -r invocation failed" +
+              (process.output.empty() ? std::string{}
+                                      : ": " + process.output),
+          "codegen", "toolchain",
+          {output.generic_string(), {0, 1, 1}, {0, 1, 1}});
+      result.diagnostics.push_back(std::move(diagnostic));
+      result.exitCode = 3;
+      return result;
+    }
+    result.artifacts.push_back(output);
+    return result;
+  }
+
   std::vector<std::string> arguments;
   arguments.push_back(clang);
-  arguments.push_back("-x");
-  arguments.push_back("ir");
-  arguments.push_back(temporaryIr.string());
-  arguments.push_back("-x");
-  arguments.push_back("none");
-  if (options.emit == EmitKind::Object)
-    arguments.push_back("-c");
-  arguments.push_back(options.release ? "-O2" : "-O0");
+  for (const auto &objectPath : objectPaths)
+    arguments.push_back(objectPath.string());
+  const bool hosted = options.profile == TargetProfile::Hosted;
+  const std::filesystem::path runtime = findRuntimeArchive(options, hosted);
+  if (!runtime.empty()) {
+    arguments.push_back(runtime.string());
+    if (hosted) {
+#if defined(__APPLE__)
+      arguments.push_back("-lc++");
+#else
+      arguments.push_back("-lstdc++");
+#endif
+    }
+  }
+  if (hosted)
+    arguments.push_back("-lpthread");
   if (!options.targetTriple.empty())
     arguments.push_back("--target=" + options.targetTriple);
   arguments.push_back("-o");
   arguments.push_back(output.string());
-
-  if (options.emit == EmitKind::Bin) {
-    const bool hosted = options.profile == TargetProfile::Hosted;
-    const std::filesystem::path runtime = findRuntimeArchive(options, hosted);
-    if (!runtime.empty()) {
-      arguments.push_back(runtime.string());
-      if (hosted) {
-#if defined(__APPLE__)
-        arguments.push_back("-lc++");
-#else
-        arguments.push_back("-lstdc++");
-#endif
-      }
-    }
-    if (hosted)
-      arguments.push_back("-pthread");
-  }
-
   const ProcessResult process = runProcess(arguments);
-  std::filesystem::remove(temporaryIr, error);
   if (!process.started || process.exitCode != 0) {
     Diagnostic diagnostic = makeError(
         "E0902",
@@ -2880,7 +3821,7 @@ int sourceCommand(const std::string &command, int argc, char **argv) {
   const std::string cacheEmit =
       command == "build" ? emit : (command == "test" ? "bin" : "check");
   CliCacheContext cache = prepareCliCache(project, command, release,
-                                          cacheEmit, cacheDir);
+                                          cacheEmit, cacheDir, argv[0]);
   if (cache.lookup.hit() && cache.lookup.entry.has_value()) {
     const IncrementalCacheEntry &cached = *cache.lookup.entry;
     if (command == "check")

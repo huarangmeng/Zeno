@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -585,6 +586,295 @@ void verifyCliCacheIntegration(const std::string &zeno, const fs::path &root) {
          "--cache-dir should persist cached objects under v1/objects");
 }
 
+std::string resolveTestClang() {
+  if (const char *configured = std::getenv("ZENO_LLVM_CLANG");
+      configured != nullptr && configured[0] != '\0') {
+    std::error_code error;
+    if (fs::is_regular_file(configured, error))
+      return configured;
+  }
+  std::error_code error;
+  for (const char *candidate : {"/opt/homebrew/opt/llvm@22/bin/clang",
+                                "/usr/local/opt/llvm@22/bin/clang",
+                                "/opt/homebrew/opt/llvm/bin/clang"}) {
+    if (fs::is_regular_file(candidate, error))
+      return candidate;
+  }
+  const char *path = std::getenv("PATH");
+  if (path != nullptr) {
+    std::string search(path);
+    std::size_t start = 0;
+    while (start <= search.size()) {
+      const std::size_t separator = search.find(':', start);
+      const std::size_t end =
+          separator == std::string::npos ? search.size() : separator;
+      if (end > start) {
+        const fs::path directory = search.substr(start, end - start);
+        for (const char *name : {"clang-22", "clang"}) {
+          const fs::path full = directory / name;
+          if (fs::is_regular_file(full, error))
+            return full.string();
+        }
+      }
+      if (separator == std::string::npos)
+        break;
+      start = separator + 1;
+    }
+  }
+  return {};
+}
+
+void writeFixtureFile(const fs::path &path, std::string_view content) {
+  if (path.has_parent_path())
+    fs::create_directories(path.parent_path());
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  output << content;
+  expect(static_cast<bool>(output),
+         "fixture file should be writable: " + path.string());
+}
+
+std::size_t countSourceFilenameHeaders(const std::string &text) {
+  std::size_t count = 0;
+  for (std::size_t position = text.find("source_filename");
+       position != std::string::npos;
+       position = text.find("source_filename", position + 1))
+    ++count;
+  return count;
+}
+
+std::size_t countCacheObjects(const fs::path &cacheDirectory) {
+  std::size_t count = 0;
+  const fs::path objects = cacheDirectory / "v1" / "objects";
+  std::error_code error;
+  if (!fs::is_directory(objects, error))
+    return 0;
+  for (const auto &entry : fs::recursive_directory_iterator(objects, error)) {
+    if (error)
+      break;
+    if (entry.is_regular_file(error) && entry.path().extension() == ".zic")
+      ++count;
+  }
+  return count;
+}
+
+void verifyMultiModuleBuild(const std::string &zeno, const fs::path &root) {
+  (void)root;
+  const std::string clang = resolveTestClang();
+  expect(!clang.empty(),
+         "clang 22 is required for multi-module build verification");
+
+  TemporaryDirectory temporary("zeno-cli-multi-");
+  const fs::path cacheDirectory = temporary.path / "cache";
+  const fs::path package = temporary.path / "multiPkg";
+  writeFixtureFile(package / "Zeno.toml",
+                   "[package]\n"
+                   "name = \"multiPkg\"\n"
+                   "version = \"0.1.0\"\n"
+                   "kind = \"application\"\n"
+                   "\n"
+                   "[dependencies]\n"
+                   "std = \"builtin\"\n");
+  writeFixtureFile(package / "src/lib.zn",
+                   "pub struct Counter {\n"
+                   "    value: I64\n"
+                   "}\n"
+                   "\n"
+                   "impl Counter {\n"
+                   "    pub fun make(start: I64) -> Counter {\n"
+                   "        return Counter { value: start }\n"
+                   "    }\n"
+                   "\n"
+                   "    pub fun add(self, amount: I64) -> I64 {\n"
+                   "        return self.value + amount\n"
+                   "    }\n"
+                   "}\n"
+                   "\n"
+                   "example counterExample {\n"
+                   "    expect Counter.make(2).add(3) == 5\n"
+                   "}\n");
+  writeFixtureFile(package / "src/main.zn",
+                   "use multiPkg.lib.Counter\n"
+                   "use std.io\n"
+                   "\n"
+                   "fun main() -> I32 {\n"
+                   "    let counter = Counter.make(20)\n"
+                   "    if counter.add(22) == 42 {\n"
+                   "        io.println(\"ok\")\n"
+                   "        return 0\n"
+                   "    }\n"
+                   "    return 1\n"
+                   "}\n"
+                   "\n"
+                   "example mainExample {\n"
+                   "    expect Counter.make(1).add(2) == 3\n"
+                   "}\n");
+
+  const fs::path llvmIr = temporary.path / "multi.ll";
+  const CommandResult irResult = runProcess(
+      {zeno, "build", package.string(), "--emit", "llvm-ir", "-o",
+       llvmIr.string(), "--cache-dir", cacheDirectory.string()});
+  expect(irResult.exitCode == 0,
+         "multi-module --emit llvm-ir should exit 0: " + irResult.error);
+  expect(fs::is_regular_file(llvmIr),
+         "multi-module --emit llvm-ir should write output");
+  const std::string irText = readFile(llvmIr);
+  expect(countSourceFilenameHeaders(irText) == 1,
+         "multi-module LLVM IR must contain exactly one source_filename");
+  const fs::path irCheckObject = temporary.path / "multi_ll_check.o";
+  const CommandResult irCheck = runProcess(
+      {clang, "-c", "-x", "ir", llvmIr.string(), "-Wno-override-module", "-O0",
+       "-o", irCheckObject.string()});
+  expect(irCheck.exitCode == 0,
+         "multi-module LLVM IR should pass clang validation: " +
+             irCheck.error);
+  expect(fs::is_regular_file(irCheckObject),
+         "clang validation should produce an object file");
+
+  const fs::path object = temporary.path / "multi.o";
+  const CommandResult objResult = runProcess(
+      {zeno, "build", package.string(), "--emit", "obj", "-o", object.string(),
+       "--cache-dir", cacheDirectory.string()});
+  expect(objResult.exitCode == 0,
+         "multi-module --emit obj should exit 0: " + objResult.error);
+  expect(fs::is_regular_file(object) && fs::file_size(object) > 0,
+         "multi-module --emit obj should write a non-empty object file");
+  {
+    std::ifstream input(object, std::ios::binary);
+    unsigned char magic[4] = {};
+    input.read(reinterpret_cast<char *>(magic), sizeof(magic));
+    const bool machO =
+        (magic[0] == 0xcf && magic[1] == 0xfa && magic[2] == 0xed &&
+         magic[3] == 0xfe) ||
+        (magic[0] == 0xfe && magic[1] == 0xed && magic[2] == 0xfa &&
+         magic[3] == 0xcf);
+    const bool elf = magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' &&
+                     magic[3] == 'F';
+    expect(machO || elf,
+           "multi-module --emit obj should produce a relocatable object");
+  }
+
+  const fs::path binary = temporary.path / "multi-bin";
+  const CommandResult binResult = runProcess(
+      {zeno, "build", package.string(), "--emit", "bin", "-o", binary.string(),
+       "--cache-dir", cacheDirectory.string()});
+  expect(binResult.exitCode == 0,
+         "multi-module --emit bin should exit 0: " + binResult.error);
+  const CommandResult runResult = runProcess({binary.string()});
+  expect(runResult.exitCode == 0 && runResult.output == "ok\n",
+         "multi-module binary should run and print ok: " + runResult.error +
+             " output=" + runResult.output);
+
+  const fs::path testPackage = temporary.path / "multiTest";
+  writeFixtureFile(testPackage / "Zeno.toml",
+                   "[package]\n"
+                   "name = \"multiTest\"\n"
+                   "version = \"0.1.0\"\n"
+                   "kind = \"library\"\n"
+                   "\n"
+                   "[dependencies]\n"
+                   "std = \"builtin\"\n");
+  writeFixtureFile(testPackage / "src/alpha.zn",
+                   "fun twice(value: I64) -> I64 {\n"
+                   "    return value + value\n"
+                   "}\n"
+                   "\n"
+                   "example alphaExample {\n"
+                   "    expect twice(2) == 4\n"
+                   "}\n");
+  writeFixtureFile(testPackage / "src/beta.zn",
+                   "fun triple(value: I64) -> I64 {\n"
+                   "    return value + value + value\n"
+                   "}\n"
+                   "\n"
+                   "example betaExample {\n"
+                   "    expect triple(2) == 6\n"
+                   "}\n");
+  const CommandResult testResult = runProcess(
+      {zeno, "test", testPackage.string(), "--cache-dir",
+       cacheDirectory.string()});
+  expect(testResult.exitCode == 0,
+         "multi-module zeno test should exit 0: " + testResult.error);
+
+  const fs::path fakeBin = temporary.path / "fakebin";
+  writeFixtureFile(fakeBin / "clang",
+                   "#!/bin/sh\nexec \"" + clang + "\" \"$@\"\n");
+  std::error_code permissionError;
+  fs::permissions(fakeBin / "clang",
+                  fs::perms::owner_all | fs::perms::group_read |
+                      fs::perms::others_read,
+                  fs::perm_options::replace, permissionError);
+  expect(!permissionError,
+         "fallback clang wrapper should be executable: " +
+             permissionError.message());
+  const std::string savedPath =
+      std::getenv("PATH") != nullptr ? std::getenv("PATH") : "";
+  ::setenv("PATH", fakeBin.c_str(), 1);
+  const fs::path fallbackIr = temporary.path / "multi_fallback.ll";
+  const CommandResult fallbackResult = runProcess(
+      {zeno, "build", package.string(), "--emit", "llvm-ir", "--clang",
+       (fakeBin / "clang").string(), "-o", fallbackIr.string(), "--cache-dir",
+       (temporary.path / "fallback-cache").string()});
+  ::setenv("PATH", savedPath.c_str(), 1);
+  expect(fallbackResult.exitCode == 0,
+         "multi-module llvm-ir fallback should exit 0: " +
+             fallbackResult.error);
+  expect(fs::is_regular_file(fallbackIr),
+         "multi-module fallback should write LLVM IR");
+  expect(countSourceFilenameHeaders(readFile(fallbackIr)) == 1,
+         "fallback LLVM IR must contain exactly one source_filename");
+  const fs::path fallbackCheck = temporary.path / "multi_fallback_check.o";
+  const CommandResult fallbackCompile = runProcess(
+      {clang, "-c", "-x", "ir", fallbackIr.string(), "-Wno-override-module",
+       "-O0", "-o", fallbackCheck.string()});
+  expect(fallbackCompile.exitCode == 0,
+         "fallback LLVM IR should pass clang validation: " +
+             fallbackCompile.error);
+}
+
+void verifyCompilerIdentityCacheInvalidation(const std::string &zeno,
+                                             const fs::path &root) {
+  TemporaryDirectory temporary("zeno-cli-identity-");
+  const fs::path binary = temporary.path / "zeno-copy";
+  std::error_code error;
+  fs::copy_file(zeno, binary, fs::copy_options::overwrite_existing, error);
+  expect(!error,
+         "should copy zeno binary for identity test: " + error.message());
+  fs::permissions(binary,
+                  fs::perms::owner_all | fs::perms::group_read |
+                      fs::perms::others_read,
+                  fs::perm_options::replace, error);
+  expect(!error, "copied zeno binary should be executable");
+
+  const fs::path cacheDirectory = temporary.path / "cache";
+  const fs::path source = root / "tests/spec/compile-fail/hole.zn";
+  const auto checkWithCopy = [&]() {
+    return runProcess({binary.string(), "check", source.string(), "--cache-dir",
+                       cacheDirectory.string(), "--diagnostic-format", "json"});
+  };
+  const CommandResult first = checkWithCopy();
+  expect(first.exitCode == 1 && !first.output.empty(),
+         "identity cache baseline should emit JSON diagnostics: " +
+             first.error);
+  const std::size_t firstObjects = countCacheObjects(cacheDirectory);
+  expect(firstObjects > 0,
+         "identity cache baseline should persist a cached object");
+  const CommandResult second = checkWithCopy();
+  expect(second.exitCode == first.exitCode && second.output == first.output,
+         "identical compiler binary should hit cache and replay diagnostics");
+  expect(countCacheObjects(cacheDirectory) == firstObjects,
+         "identical compiler binary runs must not create new cache objects");
+
+  const auto originalTime = fs::last_write_time(binary, error);
+  expect(!error, "should read copied binary timestamp");
+  fs::last_write_time(binary, originalTime + std::chrono::seconds(60), error);
+  expect(!error, "should update copied binary timestamp");
+  const CommandResult third = checkWithCopy();
+  expect(third.exitCode == first.exitCode && third.output == first.output,
+         "compiler identity change should still replay identical diagnostics");
+  expect(countCacheObjects(cacheDirectory) > firstObjects,
+         "compiler binary identity change must invalidate the old cache entry");
+}
+
 void verifyUsageAndTextDiagnostics(const std::string &zeno,
                                    const fs::path &root) {
   expect(runProcess({zeno}).exitCode == 2,
@@ -633,6 +923,8 @@ int main(int argc, char **argv) {
     verifyLayoutChecks(zeno, root);
     verifyIncrementalChecks(zeno, root);
     verifyCliCacheIntegration(zeno, root);
+    verifyMultiModuleBuild(zeno, root);
+    verifyCompilerIdentityCacheInvalidation(zeno, root);
     verifyUsageAndTextDiagnostics(zeno, root);
   } catch (const TestFailure &failure) {
     std::cerr << "cli spec test failed: " << failure.what() << '\n';
