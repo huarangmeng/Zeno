@@ -8940,7 +8940,9 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
                             ? nullptr
                             : std::get_if<HirTupleType>(&typeNode->payload);
                     for (std::size_t i = 0; i < tuple->elements.size(); ++i) {
-                      if (tuple->elements[i] == nullptr)
+                      if (tuple->elements[i] == nullptr ||
+                          std::holds_alternative<frontend::WildcardPattern>(
+                              tuple->elements[i]->node))
                         continue;
                       const HirTypeId elementType =
                           tupleType != nullptr &&
@@ -11497,9 +11499,12 @@ lowerResolvedPackage(const ResolvedPackage &package,
 
     // 1. Type checking.
     const TypeCheckResult typeResult = checkTypes(semantic.hir);
+    bool typeReportedMisplacedMay = false;
     for (const auto &diagnostic : typeResult.diagnostics) {
       if (diagnostic.severity != TypeCheckDiagnosticSeverity::Error)
         continue;
+      if (diagnostic.code == TypeCheckDiagnosticCode::MisplacedMay)
+        typeReportedMisplacedMay = true;
       result.diagnostics.push_back(makeFrontendDiagnostic(
           std::string(typeCheckDiagnosticErrorCode(diagnostic.code)),
           diagnostic.message, diagnostic.span, "sema", "type"));
@@ -11549,9 +11554,39 @@ lowerResolvedPackage(const ResolvedPackage &package,
         span = {module.displayPath, {0, 1, 1}, {0, 1, 1}};
       if (isBuiltinSourceSpan(span))
         continue;
+      if (diagnostic.code == EffectDiagnosticCode::InvalidMayTarget &&
+          typeReportedMisplacedMay)
+        continue;
+      std::string effectMessage = diagnostic.message;
+      auto shortFnName = [](const std::string &qualified) -> std::string {
+        const auto dot = qualified.rfind('.');
+        return dot == std::string::npos ? qualified : qualified.substr(dot + 1);
+      };
+      const std::string fnLeaf = shortFnName(diagnostic.function);
+      switch (diagnostic.code) {
+      case EffectDiagnosticCode::NoAllocViolation:
+        effectMessage = "@NoAlloc function " + fnLeaf + " reaches Alloc effect";
+        break;
+      case EffectDiagnosticCode::NoPanicViolation:
+        effectMessage = "@NoPanic function " + fnLeaf + " reaches Panic effect";
+        break;
+      case EffectDiagnosticCode::NoBlockViolation:
+        effectMessage = "@NoBlock function " + fnLeaf + " reaches Block effect";
+        break;
+      case EffectDiagnosticCode::PureViolation:
+        effectMessage =
+            "@Pure function " + fnLeaf + " reaches forbidden effect";
+        break;
+      case EffectDiagnosticCode::InterfaceEffectViolation:
+        effectMessage = "implementation " + fnLeaf +
+                        " exceeds interface method effect upper bound";
+        break;
+      default:
+        break;
+      }
       result.diagnostics.push_back(makeFrontendDiagnostic(
           std::string(effectDiagnosticErrorCode(diagnostic.code)),
-          diagnostic.message, span, "sema", "effect"));
+          std::move(effectMessage), span, "sema", "effect"));
     }
 
     // 3. Contract fact checking.
@@ -11613,6 +11648,51 @@ lowerResolvedPackage(const ResolvedPackage &package,
       result.publicApi = std::move(summary);
     }
   }
+
+  // Deduplicate multi-pass diagnostics that report the same error code on
+  // identical spans (preserving earlier pass priority) or on an enclosing span
+  // when a narrower diagnostic with the same code is already present.
+  std::vector<Diagnostic> dedupSameSpan;
+  dedupSameSpan.reserve(result.diagnostics.size());
+  for (const auto &candidate : result.diagnostics) {
+    bool duplicate = false;
+    for (const auto &existing : dedupSameSpan) {
+      if (existing.code == candidate.code &&
+          existing.primarySpan == candidate.primarySpan) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate)
+      dedupSameSpan.push_back(candidate);
+  }
+  std::vector<Diagnostic> filteredDiagnostics;
+  filteredDiagnostics.reserve(dedupSameSpan.size());
+  for (std::size_t i = 0; i < dedupSameSpan.size(); ++i) {
+    const auto &outer = dedupSameSpan[i];
+    bool shadowedByInner = false;
+    for (std::size_t j = 0; j < dedupSameSpan.size(); ++j) {
+      if (i == j)
+        continue;
+      const auto &inner = dedupSameSpan[j];
+      if (outer.code != inner.code ||
+          outer.primarySpan.file != inner.primarySpan.file)
+        continue;
+      const bool contains =
+          outer.primarySpan.begin.byte <= inner.primarySpan.begin.byte &&
+          outer.primarySpan.end.byte >= inner.primarySpan.end.byte;
+      const bool strictlyWider =
+          outer.primarySpan.begin.byte < inner.primarySpan.begin.byte ||
+          outer.primarySpan.end.byte > inner.primarySpan.end.byte;
+      if (contains && strictlyWider) {
+        shadowedByInner = true;
+        break;
+      }
+    }
+    if (!shadowedByInner)
+      filteredDiagnostics.push_back(outer);
+  }
+  result.diagnostics = std::move(filteredDiagnostics);
 
   std::stable_sort(
       result.diagnostics.begin(), result.diagnostics.end(),

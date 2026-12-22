@@ -587,7 +587,7 @@ PackageCheckResult checkPackage(const std::filesystem::path &packageRoot,
                 (dependency.source == DependencySource::Git ? "git"
                                                              : "registry") +
                 " dependency '" + dependency.key +
-                "' resolution is not implemented in stage0",
+                "' resolution is not implemented yet",
             "package", "dependency", dependency.span, ownerName);
         staged.isStaged = true;
         staged.feature = "remote-dependencies";

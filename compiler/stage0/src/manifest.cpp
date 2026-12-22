@@ -1199,7 +1199,7 @@ ManifestParseResult parseManifestText(std::string_view text, std::string file) {
             } else if (value == "unwind") {
               manifest.panic.strategy = PanicStrategy::Unwind;
               Diagnostic staged = makeError(
-                  "E9003", "panic unwind is not implemented in stage0",
+                  "E9003", "panic unwind is not implemented yet",
                   "manifest", "config", entry.span);
               staged.isStaged = true;
               staged.feature = "panic-unwind";

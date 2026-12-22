@@ -2477,7 +2477,7 @@ private:
     if (emittedShimHelpers_.insert("@.zeno.fmt.push.f64").second) {
       ensureDeclaration("@snprintf",
                         "declare i32 @snprintf(ptr, i64, ptr, ...)");
-      const std::string format = addStringConstant("%.15g");
+      const std::string format = addStringConstant("%.17g");
       functions_ << "define private void @.zeno.fmt.push.f64(ptr %str, double "
                     "%value) {\nentry:\n"
                  << "  %buf = alloca [64 x i8]\n"

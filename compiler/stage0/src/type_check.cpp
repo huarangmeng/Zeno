@@ -2263,8 +2263,14 @@ private:
                            value.initializer);
                   expected = *value.annotation;
                 }
-                if (!expected.valid())
-                  return;
+                if (!expected.valid()) {
+                  if (const auto *pat = index_.find(value.pattern);
+                      pat != nullptr && pat->type.valid()) {
+                    expected = pat->type;
+                  } else {
+                    return;
+                  }
+                }
                 checkPattern(value.pattern, expected, context);
                 const auto facts = queryHirTypeFacts(module_, expected);
                 const SourceSet initSources = sourcesOf(value.initializer);
