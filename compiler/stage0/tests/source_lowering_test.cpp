@@ -233,6 +233,9 @@ pub const builtinAnswer: U8 = 42
 pub fun builtinDouble(x: U8) -> U8 {
     return x +% x
 }
+pub fun builtinIdentity<T>(value: T) -> T {
+    return value
+}
 )ZENO";
 
 HirBuiltinTypeRole builtinRoleForName(const std::string &name) {
@@ -542,6 +545,237 @@ PackageBuild buildPackage(const std::string &displayPath,
   return build;
 }
 
+PackageBuild buildMultiModulePackage(
+    const std::vector<std::pair<std::string, std::string>> &moduleSources) {
+  PackageBuild build;
+  ParseResult builtinParsed = parseSource("<builtin>", kBuiltinStub);
+  if (!builtinParsed.accepted()) {
+    build.syntaxAccepted = false;
+    build.error = "builtin stub syntax diagnostics";
+    return build;
+  }
+  std::vector<ParseResult> parsedModules;
+  parsedModules.reserve(moduleSources.size());
+  for (const auto &[modulePath, source] : moduleSources) {
+    ParseResult parsed = parseSource(modulePath + ".zn", source);
+    if (!parsed.accepted()) {
+      build.syntaxAccepted = false;
+      build.error = "source syntax diagnostics in " + modulePath;
+      return build;
+    }
+    parsedModules.push_back(std::move(parsed));
+  }
+  auto &package = build.package;
+  package.rootPackage = "app";
+  const std::uint32_t builtinId =
+      static_cast<std::uint32_t>(moduleSources.size());
+  for (std::size_t index = 0; index < moduleSources.size(); ++index) {
+    LoadedModule module;
+    module.id = static_cast<std::uint32_t>(index);
+    const std::string &modulePath = moduleSources[index].first;
+    const auto dot = modulePath.find('.');
+    module.packageName =
+        dot == std::string::npos ? modulePath : modulePath.substr(0, dot);
+    module.modulePath = modulePath;
+    module.filePath = modulePath + ".zn";
+    module.displayPath = modulePath + ".zn";
+    module.ast = std::move(parsedModules[index].file);
+    package.modules.push_back(std::move(module));
+  }
+  LoadedModule builtinModule;
+  builtinModule.id = builtinId;
+  builtinModule.packageName = "builtin";
+  builtinModule.modulePath = "builtin";
+  builtinModule.filePath = "<builtin>";
+  builtinModule.displayPath = "<builtin>";
+  builtinModule.builtin = true;
+  builtinModule.ast = std::move(builtinParsed.file);
+  package.modules.push_back(std::move(builtinModule));
+
+  auto addSymbol = [&](ResolvedSymbolKind kind, std::uint32_t moduleId,
+                       std::size_t itemIndex, const std::string &name,
+                       const std::string &qualified, Visibility visibility,
+                       TextSpan span,
+                       HirBuiltinTypeRole role = HirBuiltinTypeRole::None) {
+    ResolvedSymbol symbol;
+    symbol.id = static_cast<std::uint32_t>(package.symbols.size());
+    symbol.kind = kind;
+    symbol.moduleId = moduleId;
+    symbol.itemIndex = itemIndex;
+    symbol.packageName = moduleId == builtinId
+                             ? "builtin"
+                             : package.modules[moduleId].packageName;
+    symbol.qualifiedName = qualified;
+    symbol.name = name;
+    symbol.visibility = visibility;
+    symbol.builtinRole = role;
+    symbol.span = span;
+    package.symbols.push_back(std::move(symbol));
+    return package.symbols.back().id;
+  };
+  auto spanOfAst = [](const frontend::SourceSpan &span) {
+    TextSpan result;
+    result.file = span.file;
+    result.begin = {span.begin.offset, span.begin.line, span.begin.column};
+    result.end = {span.end.offset, span.end.line, span.end.column};
+    return result;
+  };
+
+  const std::size_t moduleCount = moduleSources.size() + 1;
+  std::vector<std::unordered_map<std::string, std::uint32_t>> byModule(
+      moduleCount);
+  std::unordered_map<std::string, std::uint32_t> builtinByName;
+  for (std::uint32_t moduleId = 0; moduleId < moduleCount; ++moduleId) {
+    const auto &module = package.modules[moduleId];
+    const bool builtin = moduleId == builtinId;
+    for (std::size_t itemIndex = 0; itemIndex < module.ast.items.size();
+         ++itemIndex) {
+      const auto &item = module.ast.items[itemIndex];
+      const auto info = itemSymbolInfo(item);
+      if (!info)
+        continue;
+      const std::string qualified =
+          builtin ? "builtin." + info->second
+                  : module.modulePath + "." + info->second;
+      const auto id = addSymbol(
+          info->first, moduleId, itemIndex, info->second, qualified,
+          builtin ? Visibility::Public : itemVisibility(item),
+          spanOfAst(item.span),
+          builtin ? builtinRoleForName(info->second)
+                  : HirBuiltinTypeRole::None);
+      byModule[moduleId][info->second] = id;
+      if (builtin)
+        builtinByName[info->second] = id;
+    }
+  }
+  auto findSymbolByName = [&](std::uint32_t moduleId,
+                              const std::string &name) -> std::uint32_t {
+    if (const auto found = byModule[moduleId].find(name);
+        found != byModule[moduleId].end())
+      return found->second;
+    if (const auto found = builtinByName.find(name);
+        found != builtinByName.end())
+      return found->second;
+    return 0;
+  };
+
+  for (std::uint32_t moduleId = 0; moduleId < moduleCount; ++moduleId) {
+    const auto &ast = package.modules[moduleId].ast;
+    for (std::size_t itemIndex = 0; itemIndex < ast.items.size(); ++itemIndex) {
+      const auto &item = ast.items[itemIndex];
+      const auto *impl = std::get_if<ImplDecl>(&item.declaration);
+      if (impl == nullptr)
+        continue;
+      ResolvedImpl resolved;
+      resolved.moduleId = moduleId;
+      resolved.itemIndex = itemIndex;
+      resolved.trusted = impl->isTrust;
+      if (const auto *named = std::get_if<NamedType>(&impl->type->node)) {
+        if (!named->path.empty())
+          resolved.targetSymbol =
+              findSymbolByName(moduleId, named->path.back().name);
+      }
+      if (impl->trait != nullptr) {
+        if (const auto *named = std::get_if<NamedType>(&impl->trait->node)) {
+          if (!named->path.empty()) {
+            const auto symbol =
+                findSymbolByName(moduleId, named->path.back().name);
+            if (symbol != 0)
+              resolved.interfaceSymbol = symbol;
+          }
+        }
+      }
+      for (const auto &member : impl->members) {
+        if (std::holds_alternative<DestroyDecl>(member.declaration))
+          resolved.hasDestroy = true;
+      }
+      package.impls.push_back(std::move(resolved));
+    }
+  }
+
+  package.moduleScopes.resize(moduleCount);
+  for (std::uint32_t moduleId = 0; moduleId < moduleSources.size();
+       ++moduleId) {
+    for (const auto &[name, id] : builtinByName) {
+      ModuleScopeBinding binding;
+      binding.localName = name;
+      binding.symbolId = id;
+      binding.viaPrelude = true;
+      package.moduleScopes[moduleId].push_back(std::move(binding));
+    }
+  }
+  for (std::uint32_t moduleId = 0; moduleId < moduleSources.size();
+       ++moduleId) {
+    for (const auto &use : package.modules[moduleId].ast.uses) {
+      if (use.hasGroup) {
+        for (const auto &identifier : use.group) {
+          const auto found = builtinByName.find(identifier.name);
+          if (found == builtinByName.end())
+            continue;
+          ModuleScopeBinding binding;
+          binding.localName = identifier.name;
+          binding.symbolId = found->second;
+          package.moduleScopes[moduleId].push_back(std::move(binding));
+        }
+        continue;
+      }
+      if (use.path.empty())
+        continue;
+      const std::string &last = use.path.back().name;
+      if (!last.empty() && std::isupper(static_cast<unsigned char>(last[0]))) {
+        const auto found = builtinByName.find(last);
+        if (found != builtinByName.end()) {
+          ModuleScopeBinding binding;
+          binding.localName = last;
+          binding.symbolId = found->second;
+          package.moduleScopes[moduleId].push_back(std::move(binding));
+        }
+        continue;
+      }
+      std::string qualified;
+      for (const auto &segment : use.path)
+        qualified += (qualified.empty() ? "" : ".") + segment.name;
+      std::uint32_t targetModuleId = builtinId;
+      for (const auto &module : package.modules) {
+        if (module.id == builtinId)
+          continue;
+        if (module.modulePath == qualified) {
+          targetModuleId = module.id;
+          break;
+        }
+      }
+      const auto moduleSymbol =
+          addSymbol(ResolvedSymbolKind::Module, targetModuleId, 0, last,
+                    qualified, Visibility::Public, spanOfAst(use.span));
+      ModuleScopeBinding binding;
+      binding.localName = last;
+      binding.symbolId = moduleSymbol;
+      package.moduleScopes[moduleId].push_back(std::move(binding));
+    }
+  }
+  for (std::uint32_t moduleId = 0; moduleId < moduleSources.size();
+       ++moduleId) {
+    for (const auto &item : package.modules[moduleId].ast.items) {
+      if (std::holds_alternative<ExampleDecl>(item.declaration)) {
+        package.exampleModules.push_back(moduleId);
+        break;
+      }
+    }
+  }
+  for (std::uint32_t moduleId = 0; moduleId < moduleSources.size();
+       ++moduleId) {
+    if (package.modules[moduleId].modulePath != "app.main")
+      continue;
+    if (const auto found = byModule[moduleId].find("main");
+        found != byModule[moduleId].end())
+      package.entryFunctionSymbol = found->second;
+  }
+  package.rootManifest.hasPackageSection = true;
+  package.rootManifest.package.name = "app";
+  package.rootManifest.package.hasName = true;
+  return build;
+}
+
 struct ExpectedMarker {
   int line = 0;
   std::string code;
@@ -687,9 +921,11 @@ int main(int argc, char **argv) {
   for (const auto &path : failFiles)
     process(path, false);
 
+  int syntheticTests = 0;
   auto runSynthetic = [&](const std::string &name, const std::string &source,
                           const std::function<bool(const HirModule &,
                                                    const MirModule &)> &check) {
+    ++syntheticTests;
     PackageBuild build =
         buildPackage("synthetic_" + name + ".zn", source);
     if (!build.syntaxAccepted) {
@@ -961,8 +1197,129 @@ fun dynDemo() -> U8 {
                  return sawDynDeclaration && sawDynWrap;
                });
 
+  ++syntheticTests;
+  {
+    const std::string testName = "multiModuleCrossCallSymbols";
+    PackageBuild build = buildMultiModulePackage({
+        {"app.main", R"ZENO(
+use app.a
+use app.b
+
+fun main() -> U8 {
+    return a.fromA(1) +% b.fromB(2)
+}
+)ZENO"},
+        {"app.a", R"ZENO(
+fun privateHelper(value: U8) -> U8 {
+    return value +% 1
+}
+
+pub fun fromA(value: U8) -> U8 {
+    return privateHelper(value) +% builtinIdentity(value)
+}
+)ZENO"},
+        {"app.b", R"ZENO(
+fun privateHelper(value: U8) -> U8 {
+    return value +% 2
+}
+
+pub fun fromB(value: U8) -> U8 {
+    return privateHelper(value) +% builtinIdentity(value)
+}
+)ZENO"},
+    });
+    bool ok = true;
+    if (!build.syntaxAccepted) {
+      ok = false;
+      std::cerr << "FAIL synthetic/" << testName << ": " << build.error
+                << '\n';
+    }
+    if (ok) {
+      FrontendCompileOptions options;
+      options.checkOnly = true;
+      const FrontendCompileResult result =
+          lowerResolvedPackage(build.package, options);
+      for (const auto &diagnostic : result.diagnostics) {
+        if (diagnostic.severity != "error")
+          continue;
+        ok = false;
+        std::cerr << "FAIL synthetic/" << testName
+                  << " produced diagnostic: " << diagnosticText(diagnostic)
+                  << '\n';
+      }
+      if (ok && result.modules.size() != 3) {
+        ok = false;
+        std::cerr << "FAIL synthetic/" << testName
+                  << " expected 3 lowered modules\n";
+      }
+      if (ok) {
+        const auto &mainHir = result.modules[0].hir;
+        const auto &aHir = result.modules[1].hir;
+        const auto &bHir = result.modules[2].hir;
+        auto hasFunction = [](const HirModule &hir, const std::string &name,
+                              bool isExtern, bool hasBody) {
+          for (const auto &function : hir.functions) {
+            if (function.name != name)
+              continue;
+            if (function.isExtern != isExtern)
+              continue;
+            if (function.body.has_value() != hasBody)
+              continue;
+            return true;
+          }
+          return false;
+        };
+        const bool callerDeclaresA =
+            hasFunction(mainHir, "app.a.fromA", true, false);
+        const bool callerDeclaresB =
+            hasFunction(mainHir, "app.b.fromB", true, false);
+        const bool definesA = hasFunction(aHir, "app.a.fromA", false, true);
+        const bool definesB = hasFunction(bHir, "app.b.fromB", false, true);
+        const bool privateA =
+            hasFunction(aHir, "app.a.privateHelper", false, true);
+        const bool privateB =
+            hasFunction(bHir, "app.b.privateHelper", false, true);
+        auto findBuiltinCopy = [](const HirModule &hir) {
+          for (const auto &function : hir.functions)
+            if (!function.isExtern && function.body.has_value() &&
+                function.name.rfind("builtin.builtinIdentity$mono$", 0) == 0)
+              return function.name;
+          return std::string();
+        };
+        const std::string builtinCopyA = findBuiltinCopy(aHir);
+        const std::string builtinCopyB = findBuiltinCopy(bHir);
+        bool plainPrivateName = false;
+        for (const auto &function : aHir.functions)
+          if (function.name == "privateHelper")
+            plainPrivateName = true;
+        for (const auto &function : bHir.functions)
+          if (function.name == "privateHelper")
+            plainPrivateName = true;
+        if (!callerDeclaresA || !callerDeclaresB || !definesA || !definesB ||
+            !privateA || !privateB || plainPrivateName ||
+            builtinCopyA.empty() || builtinCopyA != builtinCopyB) {
+          ok = false;
+          std::cerr << "FAIL synthetic/" << testName
+                    << " symbol naming invariant failed"
+                    << " callerA=" << callerDeclaresA
+                    << " callerB=" << callerDeclaresB
+                    << " defineA=" << definesA << " defineB=" << definesB
+                    << " privateA=" << privateA << " privateB=" << privateB
+                    << " plainPrivate=" << plainPrivateName
+                    << " builtinCopyA=" << builtinCopyA
+                    << " builtinCopyB=" << builtinCopyB << '\n';
+        }
+      }
+    }
+    if (ok)
+      ++passed;
+    else
+      ++failures;
+  }
+
   std::cout << "source_lowering_test: " << passed << " passed, " << failures
-            << " failed, " << (passFiles.size() + failFiles.size() + 7)
+            << " failed, "
+            << (passFiles.size() + failFiles.size() + syntheticTests)
             << " total\n";
   return failures == 0 ? 0 : 1;
 }

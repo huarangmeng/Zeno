@@ -571,6 +571,22 @@ std::string argsKey(const std::vector<TypeArgValue> &args) {
   return key;
 }
 
+std::string stableShortHash(std::string_view value) {
+  std::uint64_t hash = 1469598103934665603ULL;
+  for (const unsigned char character : value) {
+    hash ^= character;
+    hash *= 1099511628211ULL;
+  }
+  static constexpr char kHexDigits[] = "0123456789abcdef";
+  std::string result(16, '0');
+  for (int index = 15; index >= 0; --index) {
+    result[static_cast<std::size_t>(index)] =
+        kHexDigits[static_cast<unsigned>(hash & 0xFULL)];
+    hash >>= 4;
+  }
+  return result;
+}
+
 std::string typeKey(HirTypeId id) { return std::to_string(id.value); }
 
 struct SpecializedDeclInfo {
@@ -1448,6 +1464,16 @@ private:
       key += name + "=k" + constValueKey(value.value) + ";";
     return key;
   }
+
+  std::string modulePathText() const;
+  std::string moduleLocalSymbolName(const std::string &base) const;
+  std::string canonicalTypeKey(HirTypeId type) const;
+  std::string canonicalTypeKeyRecursive(
+      HirTypeId type, std::unordered_set<std::uint32_t> &active) const;
+  std::string canonicalEnvKey(const TemplateEnv &env, bool includeSelf) const;
+  std::string specializationSuffix(const TemplateEnv &env) const;
+  std::string implMethodQualifiedName(const ImplTemplate &impl,
+                                      const std::string &methodName) const;
 
   const SpecializedDeclInfo *declInfo(HirDeclarationId id) const {
     const auto found = declInfos_.find(id.value);
@@ -2561,11 +2587,12 @@ HirFunctionId ModuleLowerer::syntheticFunction(
             : AccessMode::Read;
     parameters.push_back(parameter);
   }
+  const std::string localName = moduleLocalSymbolName(name);
   const HirFunctionId id = addFunctionShell(
-      span, uniqueFunctionName(name), std::move(parameters), returnType,
+      span, uniqueFunctionName(localName), std::move(parameters), returnType,
       std::nullopt, HirAbi::Zeno, false, true, false, false, {}, returnMode,
       hasExplicitFrom, std::move(sources));
-  canonicalFunctions_[id.value] = name;
+  canonicalFunctions_[id.value] = localName;
   return id;
 }
 
@@ -3084,8 +3111,9 @@ HirFunctionId ModuleLowerer::ensureTextCmpFunction(const SourceSpan &span) {
   }
   const HirBodyId bodyId = addBody(span, {});
   const HirFunctionId functionId = addFunctionShell(
-      span, uniqueFunctionName("__zeno_text_cmp_" +
-                               std::to_string(syntheticCounter_++)),
+      span,
+      uniqueFunctionName(moduleLocalSymbolName(
+          "__zeno_text_cmp_" + std::to_string(syntheticCounter_++))),
       std::move(parameters), orderType, bodyId, HirAbi::Zeno, false, false,
       false, false, {}, HirReturnMode::Owned, false, {});
   canonicalFunctions_[functionId.value] = hir_.functions[functionId.value].name;
@@ -3266,13 +3294,8 @@ std::optional<ExprResult> ModuleLowerer::callMethodByType(
   if (!plan)
     return std::nullopt;
   finalizePlanEnv(*plan, span);
-  const std::string ownerName =
-      package_.symbol(plan->impl->targetSymbol.value_or(0)) != nullptr
-          ? package_
-                .symbol(plan->impl->targetSymbol.value_or(0))
-                ->name
-          : plan->impl->targetKey;
-  const std::string qualified = ownerName + "." + methodName;
+  const std::string qualified =
+      implMethodQualifiedName(*plan->impl, methodName);
   const HirFunctionId functionId =
       ensurePlanFunction(*plan, qualified, qualified, span);
   const auto callable = callableFromFunction(functionId);
@@ -3333,13 +3356,8 @@ std::optional<ExprResult> ModuleLowerer::callStaticMethodByType(
   if (!plan)
     return std::nullopt;
   finalizePlanEnv(*plan, span);
-  const std::string ownerName =
-      package_.symbol(plan->impl->targetSymbol.value_or(0)) != nullptr
-          ? package_
-                .symbol(plan->impl->targetSymbol.value_or(0))
-                ->name
-          : plan->impl->targetKey;
-  const std::string qualified = ownerName + "." + methodName;
+  const std::string qualified =
+      implMethodQualifiedName(*plan->impl, methodName);
   const HirFunctionId functionId =
       ensurePlanFunction(*plan, qualified, qualified, span);
   const auto callable = callableFromFunction(functionId);
@@ -4275,12 +4293,8 @@ ExprResult ModuleLowerer::lowerBinaryExpression(
       if (!plan)
         return std::nullopt;
       finalizePlanEnv(*plan, span);
-      const std::string ownerName =
-          package_.symbol(plan->impl->targetSymbol.value_or(0)) != nullptr
-              ? package_.symbol(plan->impl->targetSymbol.value_or(0))->name
-              : plan->impl->targetKey;
-      const std::string qualified =
-          ownerName + "." + method.function->signature.name.name;
+      const std::string qualified = implMethodQualifiedName(
+          impl, method.function->signature.name.name);
       const HirFunctionId functionId =
           ensurePlanFunction(*plan, qualified, qualified, span);
       const auto callable = callableFromFunction(functionId);
@@ -5788,6 +5802,194 @@ std::optional<ModuleLowerer::MethodPlan> ModuleLowerer::planMethodCall(
   return plan;
 }
 
+std::string ModuleLowerer::modulePathText() const {
+  return module_.modulePath.empty() ? module_.displayPath : module_.modulePath;
+}
+
+std::string ModuleLowerer::moduleLocalSymbolName(const std::string &base) const {
+  const std::string path = modulePathText();
+  if (path.empty())
+    return base;
+  return base + "$m$" + stableShortHash(path);
+}
+
+std::string ModuleLowerer::canonicalTypeKey(HirTypeId type) const {
+  std::unordered_set<std::uint32_t> active;
+  return canonicalTypeKeyRecursive(type, active);
+}
+
+std::string ModuleLowerer::canonicalTypeKeyRecursive(
+    HirTypeId type, std::unordered_set<std::uint32_t> &active) const {
+  if (!type.valid())
+    return "invalid";
+  if (!active.insert(type.value).second)
+    return "cycle";
+  const auto *node = hir_.find(type);
+  std::string result;
+  if (node == nullptr) {
+    result = "dangling";
+  } else {
+    result = std::visit(
+        Overloaded{
+            [](const HirPrimitiveType &value) {
+              return "p" + std::string(primitiveName(value.kind));
+            },
+            [&](const HirNamedType &value) -> std::string {
+              if (const auto *info = declInfo(value.declaration)) {
+                const auto *symbol = package_.symbol(info->symbolId);
+                std::string out = "n";
+                if (symbol != nullptr)
+                  out += symbol->qualifiedName.empty() ? symbol->name
+                                                       : symbol->qualifiedName;
+                else
+                  out += info->templateName;
+                out += "<";
+                for (const auto &argument : info->args) {
+                  if (argument.isConst) {
+                    out += "k" + constValueKey(argument.value) + ":" +
+                           canonicalTypeKeyRecursive(argument.type, active) +
+                           ";";
+                  } else {
+                    out +=
+                        canonicalTypeKeyRecursive(argument.type, active) + ";";
+                  }
+                }
+                out += ">";
+                return out;
+              }
+              if (const auto found = canonicalTypes_.find(type.value);
+                  found != canonicalTypes_.end())
+                return "c" + found->second;
+              const auto *declaration = hir_.find(value.declaration);
+              std::string out =
+                  "d" + (declaration == nullptr ? std::string("?")
+                                                : declaration->name);
+              out += "<";
+              for (const auto &argument : value.arguments) {
+                if (const auto *typeArg =
+                        std::get_if<HirTypeGenericArgument>(&argument)) {
+                  out += canonicalTypeKeyRecursive(typeArg->type, active) + ";";
+                } else if (const auto *constArg =
+                               std::get_if<HirConstGenericArgument>(&argument)) {
+                  out += "k" + constValueKey(constArg->value) + ":" +
+                         canonicalTypeKeyRecursive(constArg->type, active) + ";";
+                } else if (const auto *life =
+                               std::get_if<HirLifetimeGenericArgument>(
+                                   &argument)) {
+                  out += "l" +
+                         std::to_string(static_cast<unsigned>(life->kind)) +
+                         ":" + std::to_string(life->binder) + ";";
+                }
+              }
+              out += ">";
+              return out;
+            },
+            [&](const HirTupleType &value) {
+              std::string out = "t(";
+              for (const auto element : value.elements)
+                out += canonicalTypeKeyRecursive(element, active) + ",";
+              return out + ")";
+            },
+            [&](const HirArrayType &value) {
+              return "a[" + canonicalTypeKeyRecursive(value.element, active) +
+                     ";" + std::to_string(value.length) + "]";
+            },
+            [&](const HirSliceType &value) {
+              return std::string(value.mutableSlice ? "ms[" : "s[") +
+                     canonicalTypeKeyRecursive(value.element, active) + "]";
+            },
+            [&](const HirReferenceType &value) {
+              return "r" +
+                     std::to_string(static_cast<unsigned>(value.access)) + "[" +
+                     canonicalTypeKeyRecursive(value.referent, active) + "]";
+            },
+            [&](const HirFunctionType &value) {
+              std::string out = value.variadic ? "vf(" : "f(";
+              for (const auto parameter : value.parameters)
+                out += canonicalTypeKeyRecursive(parameter, active) + ",";
+              out += ")->" + canonicalTypeKeyRecursive(value.result, active);
+              return out;
+            },
+            [](const HirInferredType &value) {
+              return "i" + std::to_string(value.variable);
+            }},
+        node->payload);
+  }
+  active.erase(type.value);
+  return result;
+}
+
+std::string ModuleLowerer::canonicalEnvKey(const TemplateEnv &env,
+                                           bool includeSelf) const {
+  std::string key;
+  for (const auto &[name, type] : env.types) {
+    if (!includeSelf && name == "Self")
+      continue;
+    key += name + "=" + canonicalTypeKey(type) + ";";
+  }
+  for (const auto &[name, value] : env.consts) {
+    key += name + "=k" + constValueKey(value.value) + ":" +
+           canonicalTypeKey(value.type) + ";";
+  }
+  return key;
+}
+
+std::string ModuleLowerer::specializationSuffix(const TemplateEnv &env) const {
+  const std::string key = canonicalEnvKey(env, false);
+  if (key.empty())
+    return {};
+  return "$mono$" + stableShortHash(key);
+}
+
+std::string ModuleLowerer::implMethodQualifiedName(
+    const ImplTemplate &impl, const std::string &methodName) const {
+  const auto *implModule = package_.module(impl.moduleId);
+  const bool implBuiltin = implModule != nullptr && implModule->builtin;
+  std::string owner;
+  bool targetBuiltin = false;
+  if (impl.targetSymbol) {
+    if (const auto *symbol = package_.symbol(*impl.targetSymbol)) {
+      const auto *targetModule = package_.module(symbol->moduleId);
+      targetBuiltin = targetModule != nullptr && targetModule->builtin;
+      if (targetBuiltin) {
+        owner = symbol->name;
+      } else {
+        owner = symbol->qualifiedName;
+        if (owner.empty()) {
+          const std::string targetPath =
+              targetModule == nullptr
+                  ? std::string()
+                  : (targetModule->modulePath.empty()
+                         ? targetModule->displayPath
+                         : targetModule->modulePath);
+          owner = targetPath.empty() ? symbol->name
+                                     : targetPath + "." + symbol->name;
+        }
+      }
+    }
+  }
+  if (owner.empty())
+    owner = impl.targetKey;
+  if (implBuiltin)
+    return owner + "." + methodName;
+  const std::string implPath =
+      implModule == nullptr
+          ? std::string()
+          : (implModule->modulePath.empty() ? implModule->displayPath
+                                            : implModule->modulePath);
+  if (impl.traitName.empty()) {
+    if ((targetBuiltin || impl.targetSymbol == std::nullopt) &&
+        !implPath.empty())
+      owner = implPath + "." + owner;
+    return owner + "." + methodName;
+  }
+  std::string qualified;
+  if (!implPath.empty())
+    qualified = implPath + ".";
+  qualified += impl.traitName + "." + owner + "." + methodName;
+  return qualified;
+}
+
 HirFunctionId ModuleLowerer::ensureExternalFunction(
     const frontend::FunctionDecl &decl, const TemplateEnv &env,
     HirTypeId selfType, const std::string &qualifiedName,
@@ -5931,12 +6133,24 @@ HirFunctionId ModuleLowerer::ensureFunctionDefinition(
     sources = lowerReturnSources(decl.signature.returnType, decl.signature,
                                  env, span);
   }
+  const bool builtinOwner = owner != nullptr && owner->builtin;
   std::string effectiveSeed = nameSeed;
-  if (hasBody && scopeModule != module_.id) {
-    const std::string prefix = module_.modulePath.empty()
-                                   ? module_.displayPath
-                                   : module_.modulePath;
-    effectiveSeed = prefix + ".inl." + nameSeed;
+  if (builtinOwner && hasBody && scopeModule != module_.id) {
+    // Shared inline copy of a builtin/std function body: use a deterministic
+    // name independent of the calling module so the LLVM backend can merge
+    // copies with linkonce_odr. The `$mono$` marker also lets the backend
+    // normalize the symbol back to its canonical leaf name.
+    const std::string key =
+        nameSeed + "|" + canonicalEnvKey(env, false);
+    effectiveSeed = nameSeed + "$mono$" + stableShortHash(key);
+  } else if (!builtinOwner) {
+    effectiveSeed = nameSeed + specializationSuffix(env);
+  } else if (!hasBody && functionNames_.contains(nameSeed)) {
+    // Additional specializations of a builtin/std declaration in the same
+    // module need deterministic distinct names.
+    const std::string key =
+        nameSeed + "|" + canonicalEnvKey(env, false);
+    effectiveSeed = nameSeed + "$mono$" + stableShortHash(key);
   }
   const std::string effectiveFunctionName =
       uniqueFunctionName(effectiveSeed);
@@ -5988,14 +6202,10 @@ std::optional<ModuleLowerer::ResolvedCallable> ModuleLowerer::callableForPlan(
     }
     if (plan.method->function != nullptr) {
       const frontend::FunctionDecl &decl = *plan.method->function;
-      std::string ownerName = plan.impl->targetSymbol
-                                  ? package_.symbol(*plan.impl->targetSymbol)->name
-                                  : plan.impl->targetKey;
       const std::string qualified =
-          ownerName + "." + decl.signature.name.name;
+          implMethodQualifiedName(*plan.impl, decl.signature.name.name);
       const HirFunctionId id = ensureFunctionDefinition(
-          decl, plan.env, plan.selfType, qualified,
-          ownerName + "." + decl.signature.name.name, false,
+          decl, plan.env, plan.selfType, qualified, qualified, false,
           plan.impl->implIndex, plan.method->memberIndex,
           plan.impl->moduleId, plan.method->annotations);
       return callableFromFunction(id);
@@ -6852,11 +7062,8 @@ ExprResult ModuleLowerer::lowerCallExpression(
         return {zeroExpressionFor(span, expected.value_or(unitType())),
                 expected.value_or(unitType())};
       finalizePlanEnv(*plan, span);
-      const std::string ownerName =
-          package_.symbol(plan->impl->targetSymbol.value_or(0)) != nullptr
-              ? package_.symbol(plan->impl->targetSymbol.value_or(0))->name
-              : plan->impl->targetKey;
-      const std::string qualified = ownerName + "." + methodName;
+      const std::string qualified =
+          implMethodQualifiedName(*plan->impl, methodName);
       const HirFunctionId functionId = ensurePlanFunction(
           *plan, qualified, qualified, span);
       const auto callable = callableFromFunction(functionId);
@@ -7110,11 +7317,8 @@ ExprResult ModuleLowerer::lowerCallExpression(
                     expected.value_or(unitType())};
           }
           finalizePlanEnv(*plan, span);
-          const std::string ownerName =
-              package_.symbol(plan->impl->targetSymbol.value_or(0)) != nullptr
-                  ? package_.symbol(plan->impl->targetSymbol.value_or(0))->name
-                  : plan->impl->targetKey;
-          const std::string qualified = ownerName + "." + methodName;
+          const std::string qualified =
+              implMethodQualifiedName(*plan->impl, methodName);
           const HirFunctionId functionId = ensurePlanFunction(
               *plan, qualified, qualified, span);
           const auto callable = callableFromFunction(functionId);
@@ -7731,8 +7935,8 @@ ExprResult ModuleLowerer::lowerClosure(
       preLoweredBody = true;
     }
   }
-  const std::string lambdaName =
-      "__zeno_lambda_" + std::to_string(syntheticCounter_++);
+  const std::string lambdaName = moduleLocalSymbolName(
+      "__zeno_lambda_" + std::to_string(syntheticCounter_++));
   const HirBodyId bodyId = addBody(span, {});
   const HirTypeId functionTypeId =
       functionType(parameterTypes, resultType, HirReturnMode::Owned, false, {},
@@ -9166,14 +9370,8 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
             HirFunctionId nextFunction{};
             HirTypeId nextReturnType = unitType();
             if (nextPlan) {
-              const std::string ownerName =
-                  package_.symbol(
-                      nextPlan->impl->targetSymbol.value_or(0)) != nullptr
-                      ? package_
-                            .symbol(nextPlan->impl->targetSymbol.value_or(0))
-                            ->name
-                      : nextPlan->impl->targetKey;
-              const std::string qualified = ownerName + ".next";
+              const std::string qualified =
+                  implMethodQualifiedName(*nextPlan->impl, "next");
               nextFunction = ensurePlanFunction(*nextPlan, qualified, qualified,
                                                 stmtSpan);
               if (const auto callable = callableFromFunction(nextFunction))
@@ -9885,8 +10083,12 @@ void ModuleLowerer::lowerInterfaceDecl(const frontend::Item &item,
                        ? lowerReturnSources(function->signature.returnType,
                                             function->signature, state.env, span)
                        : std::vector<HirSourcePath>{};
-    const std::string name = uniqueFunctionName(
-        interfaceName + "." + function->signature.name.name);
+    const std::string modulePath = modulePathText();
+    const std::string canonicalName =
+        interfaceName + "." + function->signature.name.name;
+    const std::string qualified =
+        modulePath.empty() ? canonicalName : modulePath + "." + canonicalName;
+    const std::string name = uniqueFunctionName(qualified);
     const HirBodyId bodyId = addBody(span, {});
     const bool hasBody = function->body != nullptr;
     const HirFunctionId functionId = addFunctionShell(
@@ -9894,12 +10096,11 @@ void ModuleLowerer::lowerInterfaceDecl(const frontend::Item &item,
         hasBody ? std::optional<HirBodyId>(bodyId) : std::nullopt,
         HirAbi::Zeno, function->isAsync, !hasBody, function->isConst, true,
         lowerAnnotations(member.annotations), mode, explicitFrom, sources);
-    canonicalFunctions_[functionId.value] =
-        interfaceName + "." + function->signature.name.name;
-    addDeclaration(span, uniqueDeclarationName(name),
+    canonicalFunctions_[functionId.value] = canonicalName;
+    addDeclaration(span, uniqueDeclarationName(qualified),
                    HirFunctionDeclaration{functionId});
     FunctionExtras extras;
-    extras.qualifiedName = canonicalFunctions_[functionId.value];
+    extras.qualifiedName = qualified;
     extras.astFunction = function;
     extras.returnType = returnType;
     parseContractAnnotations(member.annotations, function, extras);
@@ -9973,20 +10174,40 @@ void ModuleLowerer::registerRootFunctionShells() {
       const HirBodyId bodyId = addBody(span, {});
       const bool hasBody = function->body != nullptr;
       const std::string baseName = function->signature.name.name;
-      const std::string functionName = uniqueFunctionName(baseName);
+      const ResolvedSymbol *symbol =
+          symbolId ? package_.symbol(*symbolId) : nullptr;
+      const std::string qualified =
+          symbol != nullptr && !symbol->qualifiedName.empty()
+              ? symbol->qualifiedName
+              : (modulePath.empty() ? baseName
+                                    : modulePath + "." + baseName);
+      bool isExport = false;
+      for (const auto &annotation : item.annotations) {
+        if (annotationKindForName(annotation.name.name) ==
+            HirAnnotationKind::Export) {
+          isExport = true;
+          break;
+        }
+      }
+      const bool isEntry =
+          (symbolId && package_.raw().entryFunctionSymbol &&
+           *symbolId == *package_.raw().entryFunctionSymbol) ||
+          (baseName == "main" &&
+           !package_.raw().entryFunctionSymbol.has_value());
+      const std::string functionName =
+          uniqueFunctionName((isEntry || isExport) ? baseName : qualified);
       const HirFunctionId functionId = addFunctionShell(
           span, functionName, std::move(parameters), returnType,
           hasBody ? std::optional<HirBodyId>(bodyId) : std::nullopt,
           HirAbi::Zeno, function->isAsync, !hasBody, function->isConst, false,
           lowerAnnotations(item.annotations), mode, explicitFrom, sources);
-      canonicalFunctions_[functionId.value] =
-          modulePath.empty() ? baseName : modulePath + "." + baseName;
+      canonicalFunctions_[functionId.value] = qualified;
       addDeclaration(span, uniqueDeclarationName(baseName),
                      HirFunctionDeclaration{functionId});
       if (symbolId)
         symbolFunctions_[*symbolId] = functionId;
       FunctionExtras extras;
-      extras.qualifiedName = canonicalFunctions_[functionId.value];
+      extras.qualifiedName = qualified;
       extras.astFunction = function;
       extras.returnType = returnType;
       for (const auto &param : function->signature.parameters)
@@ -10070,11 +10291,6 @@ void ModuleLowerer::registerRootFunctionShells() {
       if (impl->type != nullptr)
         selfType = lowerType(*impl->type, env, itemSpan);
       env.types["Self"] = selfType;
-      std::string ownerName = "Type";
-      if (const auto *named = namedTypeNode(impl->type.get())) {
-        if (!named->path.empty())
-          ownerName = named->path.back().name;
-      }
       for (std::size_t memberIndex = 0; memberIndex < impl->members.size();
            ++memberIndex) {
         const auto &member = impl->members[memberIndex];
@@ -10102,8 +10318,8 @@ void ModuleLowerer::registerRootFunctionShells() {
                              ? lowerReturnSources(function->signature.returnType,
                                                   function->signature, env, span)
                              : std::vector<HirSourcePath>{};
-          const std::string qualified =
-              ownerName + "." + function->signature.name.name;
+          const std::string qualified = implMethodQualifiedName(
+              *templ, function->signature.name.name);
           const HirBodyId bodyId = addBody(span, {});
           const bool hasBody = function->body != nullptr;
           const HirFunctionId functionId = addFunctionShell(
@@ -10168,7 +10384,8 @@ void ModuleLowerer::registerRootFunctionShells() {
             noAlloc.span = span;
             annotations.push_back(noAlloc);
           }
-          const std::string qualified = ownerName + ".destroy";
+          const std::string qualified =
+              implMethodQualifiedName(*templ, "destroy");
           const HirBodyId bodyId = addBody(span, {});
           const HirFunctionId functionId = addFunctionShell(
               span, uniqueFunctionName(qualified), std::move(parameters),
@@ -10193,23 +10410,25 @@ void ModuleLowerer::registerRootFunctionShells() {
     if (const auto *example =
             std::get_if<frontend::ExampleDecl>(&item.declaration)) {
       const SourceSpan span = spanOf(example->span);
-      const std::string llvmName =
+      const std::string exampleBase =
           "__zeno_example_" + example->name.name;
+      const std::string llvmName =
+          modulePath.empty() ? exampleBase : modulePath + "." + exampleBase;
+      const std::string functionName = uniqueFunctionName(llvmName);
       const HirBodyId bodyId = addBody(span, {});
       const HirFunctionId functionId = addFunctionShell(
-          span, uniqueFunctionName(llvmName), {}, unitType(), bodyId,
+          span, functionName, {}, unitType(), bodyId,
           HirAbi::Zeno, false, false, false, false, {}, HirReturnMode::Owned,
           false, {});
-      canonicalFunctions_[functionId.value] =
-          modulePath + "." + example->name.name;
+      canonicalFunctions_[functionId.value] = functionName;
       FunctionExtras extras;
-      extras.qualifiedName = canonicalFunctions_[functionId.value];
+      extras.qualifiedName = functionName;
       extras.returnType = unitType();
       functionExtras_[functionId.value] = std::move(extras);
       examples_.push_back({example->name.name,
                            module_.modulePath.empty() ? module_.displayPath
                                                       : module_.modulePath,
-                           llvmName, functionId, toTextSpan(span)});
+                           functionName, functionId, toTextSpan(span)});
       pendingBodies_.push_back({functionId, bodyId, example->body.get(),
                                 nullptr, example, {}, false, unitType()});
     }
@@ -10584,7 +10803,11 @@ ModuleLowerer::Output ModuleLowerer::run() {
     for (const auto &candidate : hir_.functions) {
       if (!candidate.isInterfaceMethod)
         continue;
-      if (candidate.name != interfaceMethodName)
+      const auto canonical = canonicalFunctions_.find(candidate.id.value);
+      const std::string candidateName =
+          canonical == canonicalFunctions_.end() ? candidate.name
+                                                 : canonical->second;
+      if (candidateName != interfaceMethodName)
         continue;
       const auto *implementation = hir_.find(info.functionId);
       if (implementation == nullptr)
