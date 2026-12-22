@@ -12,11 +12,8 @@ static_assert(ZENO_STAGE0_COLLECTIONS_ABI_VERSION == 1u);
 static_assert(std::is_standard_layout_v<zeno_stage0_collection_allocator>);
 static_assert(std::is_standard_layout_v<zeno_stage0_vector>);
 static_assert(std::is_standard_layout_v<zeno_stage0_string_buffer>);
-static_assert(std::is_standard_layout_v<zeno_stage0_hash_map>);
-static_assert(std::is_standard_layout_v<zeno_stage0_hash_set>);
 static_assert(std::is_standard_layout_v<zeno_stage0_box>);
 static_assert(std::is_trivially_copyable_v<zeno_stage0_vector>);
-static_assert(std::is_trivially_copyable_v<zeno_stage0_hash_map>);
 static_assert(std::is_trivially_copyable_v<zeno_stage0_box>);
 
 namespace {
@@ -99,17 +96,6 @@ zeno_stage0_collection_allocator allocatorFor(
       tracking, trackingAllocate, trackingDeallocate};
 }
 
-uint64_t constantHash(void *, const void *, size_t) noexcept {
-  return 0;
-}
-
-int32_t byteEqual(void *,
-                  const void *left,
-                  const void *right,
-                  size_t size) noexcept {
-  return size == 0 || std::memcmp(left, right, size) == 0;
-}
-
 void assertZeroed(const void *object, size_t size) {
   const auto *bytes = static_cast<const uint8_t *>(object);
   for (size_t index = 0; index < size; ++index) {
@@ -134,20 +120,6 @@ void testAllocatorContractAndInvalidArguments() {
   assert(zeno_stage0_vector_init(&vector, 1, 1, &invalid) ==
          ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
 
-  zeno_stage0_hash_map map{};
-  assert(zeno_stage0_hash_map_init(&map, 8, 8, 8, 8, nullptr, byteEqual,
-                                   nullptr, &defaults) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-  assert(zeno_stage0_hash_map_init(&map, 8, 3, 8, 8, constantHash,
-                                   byteEqual, nullptr, &defaults) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-  assertZeroed(&map, sizeof(map));
-
-  zeno_stage0_hash_set set{};
-  assert(zeno_stage0_hash_set_init(&set, 8, 8, constantHash, nullptr, nullptr,
-                                   &defaults) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-
   zeno_stage0_box box{};
   uint64_t value = 7;
   assert(zeno_stage0_box_init_copy(&box, &value, sizeof(value), 0,
@@ -169,19 +141,6 @@ void testDefaultEntryPoints() {
   assert(zeno_stage0_string_buffer_init_default(&string) ==
          ZENO_STAGE0_COLLECTION_OK);
   zeno_stage0_string_buffer_drop(&string);
-
-  zeno_stage0_hash_map map{};
-  assert(zeno_stage0_hash_map_init_default(
-             &map, sizeof(uint64_t), alignof(uint64_t), sizeof(uint64_t),
-             alignof(uint64_t), constantHash, byteEqual, nullptr) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  zeno_stage0_hash_map_drop(&map);
-
-  zeno_stage0_hash_set set{};
-  assert(zeno_stage0_hash_set_init_default(
-             &set, sizeof(uint64_t), alignof(uint64_t), constantHash,
-             byteEqual, nullptr) == ZENO_STAGE0_COLLECTION_OK);
-  zeno_stage0_hash_set_drop(&set);
 
   const uint32_t value = 42;
   zeno_stage0_box box{};
@@ -346,305 +305,6 @@ void testStringBuffer() {
   assert(tracking.live_allocations == 0);
 }
 
-void insertMap(zeno_stage0_hash_map *map, uint64_t key, uint64_t value) {
-  int32_t replaced = -1;
-  assert(zeno_stage0_hash_map_insert(map, &key, &value, nullptr, &replaced) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(replaced == 0);
-}
-
-uint64_t lookupMap(const zeno_stage0_hash_map *map, uint64_t key) {
-  const void *value = nullptr;
-  int32_t found = -1;
-  assert(zeno_stage0_hash_map_lookup(map, &key, &value, &found) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(found == 1 && value != nullptr);
-  assert(reinterpret_cast<uintptr_t>(value) % map->value_alignment == 0);
-  return *static_cast<const uint64_t *>(value);
-}
-
-void testHashMapBehavior() {
-  TrackingAllocator tracking{};
-  const auto allocator = allocatorFor(&tracking);
-  zeno_stage0_hash_map map{};
-  assert(zeno_stage0_hash_map_init(&map, sizeof(uint64_t), 64,
-                                   sizeof(uint64_t), 32, constantHash,
-                                   byteEqual, nullptr, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(zeno_stage0_hash_map_reserve(&map, 6) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(map.capacity == 8);
-  assert(reinterpret_cast<uintptr_t>(map.keys) % 64 == 0);
-  assert(reinterpret_cast<uintptr_t>(map.values) % 32 == 0);
-  for (uint64_t key = 0; key < 6; ++key) {
-    insertMap(&map, key, 100 + key);
-  }
-  for (uint64_t key = 0; key < 6; ++key) {
-    assert(lookupMap(&map, key) == 100 + key);
-  }
-
-  uint64_t key = 2;
-  uint64_t replacement = 222;
-  uint64_t old_value = 0;
-  int32_t replaced = 0;
-  assert(zeno_stage0_hash_map_insert(&map, &key, &replacement, &old_value,
-                                     &replaced) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(replaced == 1 && old_value == 102 && lookupMap(&map, key) == 222);
-
-  uint64_t removed_key = 0;
-  uint64_t removed_value = 0;
-  int32_t removed = 0;
-  key = 1;
-  assert(zeno_stage0_hash_map_remove(&map, &key, &removed_key, &removed_value,
-                                     &removed) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(removed == 1 && removed_key == 1 && removed_value == 101);
-  assert(map.length == 5 && map.tombstones == 1);
-  insertMap(&map, 9, 109);
-  assert(map.length == 6 && map.tombstones == 0);
-
-  const void *aliased_value = nullptr;
-  int32_t found = 0;
-  key = 0;
-  assert(zeno_stage0_hash_map_lookup(&map, &key, &aliased_value, &found) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(found == 1);
-  uint8_t *stable_allocation = map.allocation;
-  const size_t stable_live = tracking.live_allocations;
-  tracking.fail_at_call = tracking.allocation_calls;
-  key = 20;
-  replaced = -1;
-  assert(zeno_stage0_hash_map_insert(&map, &key, aliased_value, nullptr,
-                                     &replaced) ==
-         ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY);
-  assert(map.allocation == stable_allocation && map.length == 6);
-
-  tracking.fail_at_call = tracking.allocation_calls + 1;
-  assert(zeno_stage0_hash_map_insert(&map, &key, aliased_value, nullptr,
-                                     &replaced) ==
-         ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY);
-  assert(map.allocation == stable_allocation && map.length == 6);
-  assert(tracking.live_allocations == stable_live);
-
-  tracking.fail_at_call = kNeverFail;
-  assert(zeno_stage0_hash_map_insert(&map, &key, aliased_value, nullptr,
-                                     &replaced) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(map.capacity == 16 && lookupMap(&map, 20) == 100);
-  const size_t length_before_invalid_alias = map.length;
-  key = 21;
-  assert(zeno_stage0_hash_map_insert(
-             &map, &key, map.allocation + map.allocation_size, nullptr,
-             &replaced) == ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-  assert(map.length == length_before_invalid_alias);
-
-  zeno_stage0_hash_map clone{};
-  assert(zeno_stage0_hash_map_clone_bytes(&map, &clone, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(clone.allocation != map.allocation);
-  assert(clone.length == map.length && clone.tombstones == 0);
-  assert(lookupMap(&clone, 20) == 100);
-  key = 20;
-  assert(zeno_stage0_hash_map_remove(&clone, &key, nullptr, nullptr,
-                                     &removed) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(removed == 1 && lookupMap(&map, 20) == 100);
-
-  zeno_stage0_hash_map failed_clone{};
-  tracking.fail_at_call = tracking.allocation_calls;
-  assert(zeno_stage0_hash_map_clone_bytes(&map, &failed_clone, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY);
-  assertZeroed(&failed_clone, sizeof(failed_clone));
-  tracking.fail_at_call = kNeverFail;
-
-  assert(zeno_stage0_hash_map_lookup(&map, &key, nullptr, nullptr) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-  assert(zeno_stage0_hash_map_insert(&map, &key, &replacement, nullptr,
-                                     nullptr) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-  stable_allocation = map.allocation;
-  assert(zeno_stage0_hash_map_reserve(
-             &map, std::numeric_limits<size_t>::max()) ==
-         ZENO_STAGE0_COLLECTION_OVERFLOW);
-  assert(map.allocation == stable_allocation);
-
-  zeno_stage0_hash_map overflow{};
-  assert(zeno_stage0_hash_map_init(&overflow,
-                                   std::numeric_limits<size_t>::max(), 1, 0,
-                                   1, constantHash, byteEqual, nullptr,
-                                   &allocator) == ZENO_STAGE0_COLLECTION_OK);
-  assert(zeno_stage0_hash_map_reserve(&overflow, 1) ==
-         ZENO_STAGE0_COLLECTION_OVERFLOW);
-
-  zeno_stage0_hash_map_drop(&overflow);
-  zeno_stage0_hash_map_drop(&clone);
-  zeno_stage0_hash_map_drop(&map);
-  zeno_stage0_hash_map_drop(&map);
-  assert(tracking.live_allocations == 0);
-}
-
-void testHashMapTombstoneReserve() {
-  TrackingAllocator tracking{};
-  const auto allocator = allocatorFor(&tracking);
-  zeno_stage0_hash_map map{};
-  assert(zeno_stage0_hash_map_init(&map, 8, 8, 8, 8, constantHash, byteEqual,
-                                   nullptr, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  for (uint64_t key = 0; key < 6; ++key) {
-    insertMap(&map, key, key + 1);
-  }
-  for (uint64_t key = 0; key < 2; ++key) {
-    int32_t removed = 0;
-    assert(zeno_stage0_hash_map_remove(&map, &key, nullptr, nullptr,
-                                       &removed) ==
-           ZENO_STAGE0_COLLECTION_OK);
-    assert(removed == 1);
-  }
-  assert(map.length == 4 && map.tombstones == 2 && map.capacity == 8);
-  assert(zeno_stage0_hash_map_try_reserve(&map, 2) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(map.capacity == 8 && map.tombstones == 0);
-  const size_t allocation_calls = tracking.allocation_calls;
-  tracking.fail_at_call = allocation_calls;
-  insertMap(&map, 10, 10);
-  insertMap(&map, 11, 11);
-  assert(tracking.allocation_calls == allocation_calls);
-  zeno_stage0_hash_map_drop(&map);
-  assert(tracking.live_allocations == 0);
-}
-
-void insertSet(zeno_stage0_hash_set *set, uint64_t key) {
-  int32_t inserted = -1;
-  assert(zeno_stage0_hash_set_insert(set, &key, &inserted) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(inserted == 1);
-}
-
-void testHashSet() {
-  TrackingAllocator tracking{};
-  const auto allocator = allocatorFor(&tracking);
-  zeno_stage0_hash_set set{};
-  assert(zeno_stage0_hash_set_init(&set, 8, 64, constantHash, byteEqual,
-                                   nullptr, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  for (uint64_t key = 10; key < 16; ++key) {
-    insertSet(&set, key);
-  }
-  int32_t inserted = -1;
-  uint64_t duplicate = 12;
-  assert(zeno_stage0_hash_set_insert(&set, &duplicate, &inserted) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(inserted == 0 && set.length == 6);
-
-  const void *stored_key = nullptr;
-  int32_t found = 0;
-  assert(zeno_stage0_hash_set_lookup(&set, &duplicate, &stored_key, &found) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(found == 1 && *static_cast<const uint64_t *>(stored_key) == 12);
-  assert(reinterpret_cast<uintptr_t>(stored_key) % 64 == 0);
-
-  uint64_t zero = 0;
-  uint8_t *stable_allocation = set.allocation;
-  tracking.fail_at_call = tracking.allocation_calls;
-  assert(zeno_stage0_hash_set_insert(&set, &zero, &inserted) ==
-         ZENO_STAGE0_COLLECTION_OUT_OF_MEMORY);
-  assert(set.allocation == stable_allocation && set.length == 6);
-  tracking.fail_at_call = kNeverFail;
-
-  // Hashes are zero, so these aliased bytes form a new key and force growth.
-  const void *aliased_key = set.hashes;
-  assert(zeno_stage0_hash_set_insert(&set, aliased_key, &inserted) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(inserted == 1 && set.capacity == 16);
-  assert(zeno_stage0_hash_set_lookup(&set, &zero, nullptr, &found) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(found == 1);
-  assert(zeno_stage0_hash_set_insert(
-             &set, set.allocation + set.allocation_size, &inserted) ==
-         ZENO_STAGE0_COLLECTION_INVALID_ARGUMENT);
-  assert(set.length == 7);
-
-  uint64_t removed_key = 99;
-  uint64_t key = 13;
-  int32_t removed = 0;
-  assert(zeno_stage0_hash_set_remove(&set, &key, &removed_key, &removed) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(removed == 1 && removed_key == 13 && set.tombstones == 1);
-
-  assert(zeno_stage0_hash_set_try_reserve(&set, 6) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(set.capacity == 16 && set.tombstones == 0);
-  const size_t calls_after_reserve = tracking.allocation_calls;
-  tracking.fail_at_call = calls_after_reserve;
-  for (uint64_t new_key = 20; new_key < 26; ++new_key) {
-    insertSet(&set, new_key);
-  }
-  assert(tracking.allocation_calls == calls_after_reserve);
-  tracking.fail_at_call = kNeverFail;
-
-  zeno_stage0_hash_set clone{};
-  assert(zeno_stage0_hash_set_clone_bytes(&set, &clone, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(clone.length == set.length && clone.tombstones == 0);
-  assert(zeno_stage0_hash_set_lookup(&clone, &zero, nullptr, &found) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(found == 1);
-  stable_allocation = set.allocation;
-  assert(zeno_stage0_hash_set_reserve(
-             &set, std::numeric_limits<size_t>::max()) ==
-         ZENO_STAGE0_COLLECTION_OVERFLOW);
-  assert(set.allocation == stable_allocation);
-
-  zeno_stage0_hash_set overflow{};
-  assert(zeno_stage0_hash_set_init(&overflow,
-                                   std::numeric_limits<size_t>::max(), 1,
-                                   constantHash, byteEqual, nullptr,
-                                   &allocator) == ZENO_STAGE0_COLLECTION_OK);
-  assert(zeno_stage0_hash_set_reserve(&overflow, 1) ==
-         ZENO_STAGE0_COLLECTION_OVERFLOW);
-
-  zeno_stage0_hash_set_drop(&overflow);
-  zeno_stage0_hash_set_drop(&clone);
-  zeno_stage0_hash_set_drop(&set);
-  zeno_stage0_hash_set_drop(&set);
-  assert(tracking.live_allocations == 0);
-}
-
-void testZeroSizedTables() {
-  TrackingAllocator tracking{};
-  const auto allocator = allocatorFor(&tracking);
-  zeno_stage0_hash_map map{};
-  assert(zeno_stage0_hash_map_init(&map, 0, 1, 0, 1, constantHash, byteEqual,
-                                   nullptr, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  int32_t replaced = -1;
-  assert(zeno_stage0_hash_map_insert(&map, nullptr, nullptr, nullptr,
-                                     &replaced) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(replaced == 0);
-  assert(zeno_stage0_hash_map_insert(&map, nullptr, nullptr, nullptr,
-                                     &replaced) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(replaced == 1 && map.length == 1);
-
-  zeno_stage0_hash_set set{};
-  assert(zeno_stage0_hash_set_init(&set, 0, 1, constantHash, byteEqual,
-                                   nullptr, &allocator) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  int32_t inserted = -1;
-  assert(zeno_stage0_hash_set_insert(&set, nullptr, &inserted) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(inserted == 1);
-  assert(zeno_stage0_hash_set_insert(&set, nullptr, &inserted) ==
-         ZENO_STAGE0_COLLECTION_OK);
-  assert(inserted == 0 && set.length == 1);
-
-  zeno_stage0_hash_set_drop(&set);
-  zeno_stage0_hash_map_drop(&map);
-  assert(tracking.live_allocations == 0);
-}
-
 void testBox() {
   TrackingAllocator tracking{};
   const auto allocator = allocatorFor(&tracking);
@@ -701,10 +361,6 @@ int main() {
   testDefaultEntryPoints();
   testVector();
   testStringBuffer();
-  testHashMapBehavior();
-  testHashMapTombstoneReserve();
-  testHashSet();
-  testZeroSizedTables();
   testBox();
   std::puts("stage0 collections smoke test passed");
   return 0;

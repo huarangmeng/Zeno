@@ -1,6 +1,6 @@
 # `runtime/` AI 指南（纯 Zeno 宿主运行时 `runtime`）
 
-`runtime/` 是正式的纯 Zeno 宿主运行时库（`Zeno.toml`：`name = "runtime"`, `kind = "library"`, `profile = "hosted"`, `panic.strategy = "trap"`, `trust.ffi = true`, `trust.rawMemory = true`）。全量 30 个 `.zn` 文件（~13,032 行，含 `src/sys/` 平台适配层）通过 `core.raw` 与 `trust extern "C"` 直调 OS 系统库，导出 **106 个** `runtime.<mod>.<name>` C ABI 符号，**零 C++ 源码、零 `libc++`/`libstdc++` 依赖**。支持目标：`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu`、`x86_64-pc-windows-msvc`。
+`runtime/` 是正式的纯 Zeno 宿主运行时库（`Zeno.toml`：`name = "runtime"`, `kind = "library"`, `profile = "hosted"`, `panic.strategy = "trap"`, `trust.ffi = true`, `trust.rawMemory = true`）。全量 29 个 `.zn` 文件（~10,983 行，含 `src/sys/` 平台适配层）通过 `core.raw` 与 `trust extern "C"` 直调 OS 系统库，导出 **88 个** `runtime.<mod>.<name>` C ABI 符号，**零 C++ 源码、零 `libc++`/`libstdc++` 依赖**。支持目标：`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu`、`x86_64-pc-windows-msvc`。
 
 ## 1. 分层：顶层宿主模块 + `sys/` 适配层
 
@@ -11,7 +11,7 @@
 | `src/alloc.zn` | 3 | `runtime.alloc.{allocate,deallocate,reallocate}`（对齐头包装，底层走 `sys.mem`） |
 | `src/panic.zn` | 4 | `runtime.panic.{abort,trap,oomAbort,oomTrap}`（零分配失败路径，底层走 `sys.panic`） |
 | `src/thread.zn` | 3 | `runtime.thread.{spawn,join,detach}`（不透明句柄，底层走 `sys.thread`） |
-| `src/vec.zn` / `src/string.zn` / `src/map.zn` / `src/box.zn` | 8 / 7 / 18 / 4 | 集合运行时；通过 `runtime.alloc.*` 与 `CallbackSlot` 调用 C 回调 |
+| `src/vec.zn` / `src/string.zn` / `src/box.zn` | 8 / 7 / 4 | 集合运行时（标准库 `Map`/`Set` 已为纯 Zeno 实现，不占用运行时符号）；通过 `runtime.alloc.*` 与 `CallbackSlot` 调用 C 回调 |
 | `src/sync.zn` | 21 | `runtime.sync.{mutex*,condvar*,once*,atomicU64*}`（底层走 `sys.sync`） |
 | `src/task.zn` | 7 | `runtime.task.{spawn,join,joinTimeout,cancel,detach,cancelRequested,cancellationPoint}` |
 | `src/io.zn` | 9 | `runtime.io.{bufferFree,writeStdout,writeStderr,fileOpen,fileCreate,fileRead,fileWrite,fileFlush,fileClose}` |
@@ -42,7 +42,7 @@
 ## 2. 关键实现模式与高危坑
 
 1. **禁止依赖高层容器/宿主库**：运行时本体只依赖 `core.ffi`、`core.mem`、`core.raw` 与 `trust extern "C"` 系统调用；`Zeno.toml` 设 `panic.strategy = "trap"`。
-2. **绝不残留 `zeno_stage0_*` 符号**：对外 C ABI 必须 `@Export("runtime.<mod>.<name>")` + `@Abi(C)`；`tests/runtime/run_smoke.sh` 严格检查 106 符号完整且无旧符号残留。
+2. **绝不残留 `zeno_stage0_*` 符号**：对外 C ABI 必须 `@Export("runtime.<mod>.<name>")` + `@Abi(C)`；`tests/runtime/run_smoke.sh` 严格检查 88 符号完整且无旧符号残留。
 3. **平台分支只用 `@Os(...)` 编译期选择**：`sys/` 内同一函数/结构体/常量可用 `@Os(Darwin)` / `@Os(Linux)` / `@Os(Windows)` 提供同名实现；编译器在名字解析前过滤不匹配声明，**禁止运行期 `uname`/`dlopen` 探测**，热路径直接调用 libc/Win32。跨模块导入只能按模块导入或导入全平台均存在的成员；平台专属 helper 需在调用方模块内声明或提供同签名桩（`sys/wide.zn` / `sys/cpath.zn`）。
 4. **回调调用约定**：Zeno 的 `fun` 值调用使用闭包槽约定，不能直接对 C 回调裸指针做 `fn(ctx)` 调用；统一通过 `sys/callback.zn` 的 `CallbackSlot`/`CallbackPair` 动态派发槽按 `(context, args...)` 调用 `CFunction` 风格的裸 C 回调（`sys/thread.zn`、`sys/sync.zn` once 均使用该模式）。
 5. **性能边界**：路径 API 在 `sys` 层使用 256B/260 字符栈缓冲快路径，超长才堆分配；POSIX 错误映射与 EINTR 重试、Windows `GetLastError` 映射、`readDir` 排序均在 `sys` 层一次完成；顶层模块不做重复的 C 字符串复制与平台探测。
@@ -59,7 +59,7 @@
 ## 3. 构建与验证命令
 
 ```sh
-# 1. 快速重编纯 Zeno 运行时并跑 106 符号门禁 + 4/4 烟雾测试
+# 1. 快速重编纯 Zeno 运行时并跑 88 符号门禁 + 4/4 烟雾测试
 scripts/dev_verify.sh --with-runtime --no-self
 
 # 2. 手动单独编译纯 Zeno 运行时为静态库并校验

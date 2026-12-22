@@ -2,11 +2,11 @@
 
 `tests/` 包含两套互相独立但均被自举门禁强制执行的验收测试：
 1. `tests/spec/`：语言语义、诊断、清单、包图、布局与增量编译规格测试（共 **72 项**，配合 `package-tests` 5 项与 `examples/` 10 项合计 **87 项**，由 `scripts/run_spec_tests.py` 驱动）。
-2. `tests/runtime/`：纯 Zeno 运行时静态库（`libzeno-runtime*.a`）的 **106 符号导出门禁**与 **4 套 C++20 ABI 烟雾测试**（由 `tests/runtime/run_smoke.sh` 驱动）。
+2. `tests/runtime/`：纯 Zeno 运行时静态库（`libzeno-runtime*.a`）的 **88 符号导出门禁**与 **4 套 C++20 ABI 烟雾测试**（由 `tests/runtime/run_smoke.sh` 驱动）。
 
 包级测试现已迁移至与 `src/` 同级的 `tests/` 目录，由 `zeno test <pkg>` 作为独立黑盒测试包 `tests` 自动发现（仅可访问目标包 `pub` 接口）：
 - `lib/zeno/core/tests/`：`charParse.zn`、`sha256.zn`、`textSlice.zn`、`sliceSort.zn`（原 `tests/spec/compile-pass/stdlib*.zn` 拆分迁入）。
-- `lib/zeno/alloc/tests/`：`vec.zn`、`string.zn`、`map.zn`。
+- `lib/zeno/alloc/tests/`：`vec.zn`、`string.zn`、`map.zn`、`set.zn`。
 - `lib/zeno/std/tests/`：`pathBuf.zn`、`timeProcess.zn`、`buffered.zn`。
 - `runtime/tests/`：`hostRuntime.zn`（分配器对齐/realloc 与宿主时间黑盒测试）。
 - `compiler/`：保留 `src/` 内的 46 项白盒 `example` 单测；新增跨模块黑盒测试可置于 `compiler/tests/`。
@@ -35,7 +35,7 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `runtime/run_smoke.sh` | 校验目标 `.a`：(1) `nm` 绝不含 `zeno_stage0_*`；(2) 完整导出 106/106 `runtime.<mod>.<name>`；(3) POSIX 用 `-UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread` 编译运行 4 套测试；Windows（MSYS2/MinGW）编译运行 `smoke`/`collections_smoke`/`task_sync_smoke`/`host_os_windows_smoke` |
+| `runtime/run_smoke.sh` | 校验目标 `.a`：(1) `nm` 绝不含 `zeno_stage0_*`；(2) 完整导出 88/88 `runtime.<mod>.<name>`；(3) POSIX 用 `-UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread` 编译运行 4 套测试；Windows（MSYS2/MinGW）编译运行 `smoke`/`collections_smoke`/`task_sync_smoke`/`host_os_windows_smoke` |
 | `runtime/include/*.h` | C ABI 头文件（`zeno_stage0_runtime.h`、`collections.h`、`sync.h`、`task.h`、`host_os.h`），通过 `ZENO_RUNTIME_ASM("runtime.<mod>.<name>")` 将历史 C 函数名重定向到纯 Zeno 真实链接符号 |
 | `runtime/smoke.cpp` | 分配器（含超对齐/realloc/零尺寸）、panic/OOM（含子进程 abort 与 trap 信号校验）与基础线程测试 |
 | `runtime/collections_smoke.cpp` | `Vec`/`String`/`Map`/`Set`/`Box` 底层字节存储、OOM 恢复与自定义分配器回调测试 |
@@ -54,6 +54,6 @@ python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category packa
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category compile-fail --filter view
 out/bootstrap/zeno test lib/zeno/core
 
-# 运行运行时 106 符号校验 + 4/4 C++ ABI 烟雾测试
+# 运行运行时 88 符号校验 + 4/4 C++ ABI 烟雾测试
 tests/runtime/run_smoke.sh out/bootstrap/libzeno-runtime.a
 ```

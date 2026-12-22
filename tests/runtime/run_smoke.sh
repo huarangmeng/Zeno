@@ -53,24 +53,6 @@ for symbol in \
     runtime.string.drop \
     runtime.string.push \
     runtime.string.cloneBytes \
-    runtime.map.init \
-    runtime.map.initDefault \
-    runtime.map.reserve \
-    runtime.map.tryReserve \
-    runtime.map.drop \
-    runtime.map.lookup \
-    runtime.map.insert \
-    runtime.map.remove \
-    runtime.map.cloneBytes \
-    runtime.set.init \
-    runtime.set.initDefault \
-    runtime.set.reserve \
-    runtime.set.tryReserve \
-    runtime.set.drop \
-    runtime.set.lookup \
-    runtime.set.insert \
-    runtime.set.remove \
-    runtime.set.cloneBytes \
     runtime.box.initCopy \
     runtime.box.initCopyDefault \
     runtime.box.drop \
@@ -140,7 +122,7 @@ do
         exit 1
     fi
 done
-echo "PASS: 106/106 纯 Zeno 运行时符号校验通过"
+echo "PASS: 88/88 纯 Zeno 运行时符号校验通过"
 
 IS_WINDOWS=0
 case "$(uname -s)" in
