@@ -1,0 +1,28 @@
+# `lib/zeno/core/` AI 指南（无堆无宿主核心库 `core`）
+
+`core`（`Zeno.toml`：`profile = "freestanding"`, `allocator.default = false`, `panic.strategy = "trap"`, `trust.threadSafety = true`）提供不依赖操作系统和堆分配的基础抽象、视图切片、纯算法与底层原语。
+
+## 模块清单一览（13 个 `.zn` 文件）
+
+| 文件 | 实现形态 | 核心导出与职责 |
+| --- | --- | --- |
+| `src/traits.zn` | 声明为主 | `Copy`/`Send`/`Sync`/`Escapable` 标记接口；`Eq`/`Ord`/`Ordering`/`Hash`/`Clone`/`Iterator`/`ErrorFrom`/运算符接口 |
+| `src/option.zn` | 纯 Zeno | `Option<T>`（Prelude，`?` 传播、`map`/`andThen`/`okOr`/`unwrapOr`） |
+| `src/result.zn` | 纯 Zeno | `Result<T, E>`（Prelude，`?` + `ErrorFrom` 转换、`ok`/`err`/`map`） |
+| `src/slice.zn` | 混合（38 实现 + 20 声明） | `Array<T, const N>`、`Table<K, V>`、`Slice<T>`、`MutSlice<T>`、`Text`、`Bytes`/`MutBytes`（UTF-8 校验、检索、切分、排序、字节端序读取） |
+| `src/char.zn` | 纯 Zeno（少量声明） | `Char` Unicode/ASCII 分类编码；零分配数值解析 `parseI64`/`parseU64`/`parseU64Radix`/`parseUSize`/`parseF64` |
+| `src/hash.zn` | 纯 Zeno | 零分配 FIPS 180-4 `Sha256` 与 `Digest32`（用于缓存键与锁文件指纹） |
+| `src/format.zn` | 纯声明 | `FormatSink`、`Format`（字符串插值 `{x}`）、`Debug`（`{x:debug}`） |
+| `src/alloc.zn` | 纯声明 | `Layout`/`AllocError`/`Allocation`、`Allocator` 接口、`GlobalAllocator`、`ArenaAllocator`/`ArenaRef` |
+| `src/mem.zn` | 纯声明（编译器降级） | `sizeOf`/`alignOf`/`offsetOf`、`swap`/`replace`、`CachePadded<T>`、`Interior<T>` |
+| `src/panic.zn` | 纯声明 | `panic`/`oom` 入口与 `PanicInfo`/`SourceLocation`/`StackFrame`/`StackFrames` |
+| `src/ffi.zn` | 纯声明 | `CPointer<T>`/`CConstPointer<T>`/`CFunction<S>`/`CArray<T, N>`/`CStr`/`CHandle<T>`/`CBuffer<T>`/`CErrorCode` |
+| `src/future.zn` | 纯声明 | 执行器无关异步轮询原语：`Future<T>`、`Poll<T>`、`Context`、`Waker` |
+| `src/raw.zn` | 纯声明（42 个编译器原语） | 供 `runtime/` 使用的裸指针算术/读写/拷贝、切片/文本原始构造、`addressOfMut`、`entryArgc`/`entryArgv`、`trapNow` 与 64 位原子原语 |
+
+## 修改注意点
+
+1. **`freestanding` 铁律**：严禁引入堆分配、`alloc` 或 `std` 依赖。
+2. **`core.raw` 改动**：`src/raw.zn` 的所有函数均在 `compiler/src/llvm/shimsRaw.zn` 与 `compiler/src/llvm/terminators.zn` 中直接降级为 LLVM 指令，增删函数必须同步后端，且注意不要破坏 `runtime/` 对这些原语的调用。
+3. **契约驱动优化与安全**：`slice.zn` 中 `len()`、`startsWith`、`dropFirst`、`at`/`atMut` 的 `@Requires`/`@Ensures` 被 `compiler/src/sema/effects.zn` 直接用于证明不越界与 `@NoPanic`。
+4. **快速测试**：`python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno2 --filter stdlib`（覆盖 `stdlibCharParse`、`stdlibSha256`、`stdlibSliceText`）。

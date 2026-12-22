@@ -48,10 +48,14 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 编译并执行 `example` 块中的 `expect` 断言：
 
 ```sh
-zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--affected] [--diagnostic-format text|json]
+zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--affected] [--diagnostic-format text|json]
 ```
 
-- 任一 `expect` 断言失败返回退出码 `1`，并定位失败文件与行号。
+- 传入单文件 `.zn` 时：执行该文件内的所有 `example` 块。
+- 传入包目录（或 `--manifest`）时：自动加载目标包 `src/` 中的 `example`（白盒单元测试），并递归发现与 `src/` 同级的 `tests/**/*.zn`（按独立黑盒测试包 `tests` 加载，仅可访问目标包 `pub` 接口，同目录内测试文件可通过 `use tests.<mod>` 复用辅助模块；`src/` 不能反向导入 `tests`）。不执行依赖包或无关内建包的 `example`。
+- 对 `freestanding` / 非 hosted 目标配置的库包（如 `lib/zeno/core`、`lib/zeno/alloc`），`zeno test` 自动以宿主 hosted + abort 模式构建并执行测试 harness，同时 `zeno check` / `zeno build` 仍严格遵守清单原目标配置。
+- `--filter <pattern>` 按 `<modulePath>.<exampleName>` 子串过滤待执行的测试；`--diagnostic-format text` 输出每个测试的执行结果与汇总，`--diagnostic-format json` 在全部通过时保持 stdout 为空。
+- 任一 `expect` 断言失败返回退出码 `1`，通过测试标记精确报告失败 `example` 的名称、源码文件与行号以及终止信号/退出码。
 
 ### 2.4 `zeno manifest-check` 与 `zeno package-check`
 

@@ -29,6 +29,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SEED_BIN="${ZENO_SEED:-${ZENO0:-}}"
 SEED_RUNTIME="${ZENO_SEED_RUNTIME:-}"
 FORCE_STAGE0=0
+INSTALL_SEED=0
 COMPILER_ARG="compiler"
 RUNTIME_ARG="runtime"
 OUT_ARG="out/bootstrap"
@@ -59,6 +60,7 @@ usage() {
   --runtime DIR        Zeno 运行时源码包目录（默认 runtime）
   --out DIR            自举产物与测试报告输出目录（默认 out/bootstrap）
   --skip-spec          只执行双不动点、零 C++ 校验与运行时测试，跳过 tests/spec 回归
+  --install-seed       验收通过后将零 C++ zeno2 与 libzeno-runtime2.a 安装到 ~/.zeno/bootstrap/
   -h, --help           显示本帮助
 
 退出码: 0 通过；1 构建/不动点/测试失败；2 参数或前置条件缺失。
@@ -172,6 +174,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-spec)
             SKIP_SPEC=1
+            shift
+            ;;
+        --install-seed)
+            INSTALL_SEED=1
             shift
             ;;
         -h|--help)
@@ -366,8 +372,23 @@ check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
 
 bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB"
 
+install_bootstrap_seed() {
+    if [[ "$INSTALL_SEED" -eq 0 ]]; then
+        return 0
+    fi
+    local seed_dir="$HOME/.zeno/bootstrap"
+    mkdir -p "$seed_dir"
+    cp "$ZENO2_BIN" "$seed_dir/zeno.tmp"
+    chmod +x "$seed_dir/zeno.tmp"
+    mv "$seed_dir/zeno.tmp" "$seed_dir/zeno"
+    cp "$RT2_LIB" "$seed_dir/libzeno-runtime.a.tmp"
+    mv "$seed_dir/libzeno-runtime.a.tmp" "$seed_dir/libzeno-runtime.a"
+    echo "PASS: 已固化零 C++ 种子到 $seed_dir/zeno 与 $seed_dir/libzeno-runtime.a"
+}
+
 if [[ "$SKIP_SPEC" -eq 1 ]]; then
     echo "==> 已按 --skip-spec 跳过 tests/spec 与 examples 回归"
+    install_bootstrap_seed
     echo "PASS: 零 C++ 双不动点与运行时测试门禁全部通过"
     exit 0
 fi
@@ -428,4 +449,5 @@ if mismatches:
 print(f"PASS: zeno2 与 zeno3 在 {len(left)} 个 tests/spec 用例上 JSON 诊断字节级完全一致")
 PY
 
+install_bootstrap_seed
 echo "PASS: Zeno 零 C++ 双不动点自举、4/4 运行时测试与全量规格验收全部通过！"
