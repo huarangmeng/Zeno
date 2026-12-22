@@ -38,7 +38,7 @@ example removePrefix {
 | `compiler/` | 编译器源码（包名 `zeno`，56 个 `.zn` 文件），直出文本 LLVM IR 并调用 `clang` 链接 |
 | `runtime/` | 宿主运行时（包名 `zenoRuntime`，14 个 `.zn` 文件，导出 106 个 `runtime.<mod>.<name>` 符号） |
 | `lib/zeno/` | 内建标准库（`core` / `alloc` / `std`） |
-| `tests/` | `tests/spec/` 规格测试集与 `tests/runtime/` 运行时 ABI 烟雾测试 |
+| `tests/` | `tests/spec/` 规格测试集与 `tests/runtime/` 运行时 ABI 烟雾测试；各包同级 `tests/` 存放包级黑盒测试 |
 | `examples/` | 可执行语言示例 |
 | `archive/stage0/` | 封存的冷启动种子（仅用于全新无二进制环境冷启动） |
 
@@ -56,6 +56,6 @@ scripts/verify_bootstrap.sh
 # 全新无本地种子环境时从 archive/stage0/ 冷启动并固化种子
 scripts/verify_bootstrap.sh --from-stage0 --install-seed
 
-# 单独运行全量规格与示例看板（84/84 = 100%）
+# 单独运行全量规格、包级测试与示例看板（84/84 = 100%）
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 ```

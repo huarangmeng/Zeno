@@ -18,3 +18,4 @@
 1. **分配器参数约定**：所有拥有型容器统一带泛型参数 `A: Allocator = GlobalAllocator`；带 `In` 后缀的构造器按值接收显式分配器实例；`tryReserve` 返回 `Result<..., AllocError>` 且失败时保持原内容不变。
 2. **视图失效与 `MapSlot` 契约**：扩容操作会使指向容器存储的视图与借用失效；`Map.find` 的 `@Ensures(result is Some(slot) ==> self.hasSlot(slot))` 与 `at`/`atMut` 的 `@Requires(self.hasSlot(slot))` 配合 `sema/context.zn` & `sema/lookup.zn` 的槽位事实系统，切勿轻易更改签名或注解格式。
 3. **新增容器方法**：若在 `alloc` 中新增无体方法，必须同步在 `compiler/src/llvm/shimsCollections.zn`（或 `shimsHost.zn`）添加对应 LLVM shim，否则生成 IR 时会产生未定义符号链接错误。
+4. **快速测试**：`out/bootstrap/zeno test lib/zeno/alloc`（覆盖同级 `tests/` 下的 `vec.zn`、`string.zn`、`map.zn`）或 `python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category package-tests --filter alloc`。

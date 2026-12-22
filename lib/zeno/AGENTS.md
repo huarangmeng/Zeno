@@ -32,4 +32,4 @@
 2. **新增需要编译器特殊感知的类型**：同步更新 `compiler/src/resolve/symbols.zn::builtinRoleFor`、`compiler/src/hir.zn::HirBuiltinTypeRole` 与 `compiler/src/llvm/layout.zn`。
 3. **契约与注解**：`lib/zeno/` 里的 `@Pure`/`@NoAlloc`/`@NoPanic`/`@Total`/`@Requires`/`@Ensures` 会直接被调用方的效果检查器与事实证明器消费（例如 `Text.startsWith` 的 `@Ensures` 证明 `Text.dropFirst` 不越界）。
 4. **文档注释风格**：`lib/zeno/` 统一采用英文 `//!` 模块文档与 `///` 声明文档（且 `///` 写在 `@Annotation` 之前）。
-5. **验收**：修改后可直接运行包级 `zeno test lib/zeno/{core,alloc,std}`（`freestanding` 库包会自动以 hosted + abort 模式运行测试 harness），并跑 `tests/spec/compile-pass/stdlib*.zn`（`run_spec_tests.py --filter stdlib`）与完整双不动点自举。
+5. **验收**：修改后可直接运行包级 `zeno test lib/zeno/{core,alloc,std}`（`freestanding` 库包会自动以 hosted + abort 模式运行测试 harness；包内 `src/` 的 `example` 为白盒单测，同级 `tests/**/*.zn` 为黑盒测试），并跑 `python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category package-tests` 与完整双不动点自举。

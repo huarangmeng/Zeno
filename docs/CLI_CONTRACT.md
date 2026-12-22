@@ -105,6 +105,7 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 | `tests/spec/manifest-fail/*.toml` | `zeno manifest-check <file.toml> --diagnostic-format json` | 退出码 `1`；每个含 `# expected-error[E....]` 的行必须匹配同行同错误码的 JSON 诊断 |
 | `tests/spec/package-fail/<case>/` | `zeno package-check <case-dir> --diagnostic-format json` | 退出码 `1`；匹配目录内 `Zeno.toml` 或 `Zeno.lock` 中 `# expected-error[E....]` 标记的错误码与行号 |
 | `tests/spec/codegen-*`、`incremental-*` | `zeno layout-check --format json` / `zeno incremental-check --format json` | 校验 TOML 内 `[expect.layout]`、`[expect.mir]`、`[expect]` 断言 |
+| `compiler/`、`runtime/`、`lib/zeno/{core,alloc,std}/` | `zeno test <pkg> --diagnostic-format json` | 五个包的 `package-tests` 分类：运行 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试，退出码 `0`、零错误诊断 |
 | `examples/*.zn` | `zeno test <file.zn>`（`hello.zn` 额外执行 `zeno build` 并运行二进制核对 stdout） | 退出码 `0`、Dev 与 Release 行为一致 |
 
 ---
@@ -112,5 +113,5 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 ## 5. 验证脚本契约（`scripts/dev_verify.sh` 与 `scripts/verify_bootstrap.sh`）
 
 - 日常快速自验证：`scripts/dev_verify.sh` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）。
-- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、`tests/runtime/run_smoke.sh`（106 符号 + 4/4 烟雾测试）、`zeno test compiler` 与全量 `tests/spec` + `examples`（84/84，且前后两代 JSON 诊断逐字节一致），通过后发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
+- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、`tests/runtime/run_smoke.sh`（106 符号 + 4/4 烟雾测试）、`zeno test compiler` 与全量 `tests/spec` + `package-tests` + `examples`（84/84，且前后两代 JSON 诊断逐字节一致），通过后发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
 - 当前仍以显式诊断门控的延后特性：`async`/`await` 状态机降级（`E9001`）、远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）。

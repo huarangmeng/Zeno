@@ -14,7 +14,7 @@
 #     3. zeno2 / zeno3 零 libc++ / libstdc++ 依赖
 #     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（106/106 runtime.<mod>.<name> 符号）
 #     5. zeno test compiler 编译器自身全部单元测试通过
-#     6. zeno2 / zeno3 均通过全量 tests/spec + examples 且 JSON 诊断字节一致
+#     6. zeno2 / zeno3 均通过全量 tests/spec + package-tests + examples 且 JSON 诊断字节一致
 #   最终发布无后缀产物：
 #     out/bootstrap/zeno
 #     out/bootstrap/libzeno-runtime.a
@@ -422,7 +422,7 @@ for pair in "zeno2:$ZENO2_BIN" "zeno3:$ZENO3_BIN"; do
     label="${pair%%:*}"
     compiler="${pair#*:}"
     report="$REPORT_DIR/spec-$label.json"
-    echo "==> 使用零 C++ $label 运行全量 tests/spec 与 examples"
+    echo "==> 使用零 C++ $label 运行全量 tests/spec、包级测试与 examples"
     (cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$PYTHON_BIN" "$SPEC_DRIVER" --compiler "$compiler" --report "$report")
 done
 

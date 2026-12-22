@@ -4,9 +4,9 @@
 
 - **日常快速自验证**（[dev_verify.sh](../scripts/dev_verify.sh)）：单趟构建 `out/dev/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部 46 项内置 `example` 单元测试）。
 - **运行时 ABI 烟雾测试**（[tests/runtime/run_smoke.sh](../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出 106 个 `runtime.<mod>.<name>` 符号，并编译运行 4 套烟雾测试（分配器与 panic/OOM、容器、同步与任务、宿主 OS）。
-- **规格与示例测试**（[scripts/run_spec_tests.py](../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../tests/spec)（74 项）与 [examples](../examples)（10 项），合计 84/84（100%）。
-- **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试。
-- **双不动点门禁**（[verify_bootstrap.sh](../scripts/verify_bootstrap.sh)）：复验运行时与编译器双不动点、零 C++ 动态库依赖、运行时 4/4 测试、编译器自测及全量 84/84 规格与示例回归，并发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
+- **规格与示例测试**（[scripts/run_spec_tests.py](../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../tests/spec)（69 项）、包级测试（5 项）与 [examples](../examples)（10 项），合计 84/84（100%）。
+- **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler` 当前以内置 46 项白盒 `example` 为主。
+- **双不动点门禁**（[verify_bootstrap.sh](../scripts/verify_bootstrap.sh)）：复验运行时与编译器双不动点、零 C++ 动态库依赖、运行时 4/4 测试、编译器自测及全量 84/84 规格、包级测试与示例回归，并发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
 
 ## 规格测试分类
 
@@ -20,6 +20,7 @@
 | `package-fail` | 独立清单和可选锁文件，验证相对路径、精确来源、权限和固定版本。以离线输入验证，不访问远端 |
 | `incremental-pass`、`incremental-fail` | 比较改动前后指纹、受影响闭包和诊断顺序。失败样本描述应被拒绝的缓存键或错误顺序 |
 | `codegen-pass`、`codegen-fail` | 从 TOML 的源码段生成布局与代码。负例要求验证器拒绝给出的错误布局，源码本身可以合法 |
+| `package-tests` | 对 `compiler`/`runtime`/`core`/`alloc`/`std` 五个包执行 `zeno test <pkg> --diagnostic-format json`，验证 `src/` 白盒 `example` 与同级 `tests/` 黑盒测试均通过 |
 
 ## 必须补齐的端到端检查
 

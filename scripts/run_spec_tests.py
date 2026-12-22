@@ -12,6 +12,7 @@
   - tests/spec/package-fail/<case>/       zeno package-check
   - tests/spec/codegen-*/<case>/*.toml     zeno layout-check --format json
   - tests/spec/incremental-*/<case>/*.toml zeno incremental-check --format json
+  - compiler/runtime/lib/zeno/*/tests/    zeno test <pkg> --diagnostic-format json
   - examples/*.zn                         zeno test（hello.zn 额外 build + 运行核对）
 
 脚本只依赖 Python 3 标准库。默认从仓库根解析测试路径，也可用
@@ -61,6 +62,15 @@ SPEC_CATEGORIES: tuple[tuple[str, str, str], ...] = (
     ("codegen-fail", "case-dir", "fail"),
     ("incremental-pass", "case-dir", "pass"),
     ("incremental-fail", "case-dir", "fail"),
+)
+
+# 包级测试：同时覆盖 src/ 白盒 example 与同级 tests/**/*.zn 黑盒测试。
+PACKAGE_TEST_PACKAGES: tuple[tuple[str, str], ...] = (
+    ("compiler", "compiler"),
+    ("runtime", "runtime"),
+    ("core", "lib/zeno/core"),
+    ("alloc", "lib/zeno/alloc"),
+    ("std", "lib/zeno/std"),
 )
 
 
@@ -963,6 +973,15 @@ def execute_case(
             check_command_success(record, reasons, expected_exit=0, check_json=True)
         else:
             check_fail_command(record, markers, root, reasons)
+    elif case.category == "package-tests":
+        record = run_diag_command(
+            compiler, "test", case.path, timeout, root, parse_json=True
+        )
+        commands.append(record)
+        if case.mode == "pass":
+            check_command_success(record, reasons, expected_exit=0, check_json=True)
+        else:
+            check_fail_command(record, markers, root, reasons)
     else:
         reasons.append(f"未知测试类别: {case.category}")
 
@@ -1044,6 +1063,21 @@ def discover_cases(
                         shape=shape,
                     )
                 )
+    default_spec_root = (ROOT / "tests" / "spec").resolve()
+    if spec_root.resolve() == default_spec_root:
+        for package_name, relative_root in PACKAGE_TEST_PACKAGES:
+            package_path = ROOT / relative_root
+            if not (package_path / "Zeno.toml").is_file():
+                continue
+            cases.append(
+                CaseSpec(
+                    category="package-tests",
+                    name=package_name,
+                    path=package_path,
+                    mode="pass",
+                    shape="package-dir",
+                )
+            )
     if include_examples and examples_root.is_dir():
         for file_path in sorted(examples_root.glob("*.zn"), key=lambda p: p.name):
             cases.append(
@@ -1283,7 +1317,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         metavar="NAME",
         help=(
             "只运行指定类别（compile-pass/compile-fail/manifest-pass/manifest-fail/"
-            "package-fail/codegen-*/incremental-*/examples），可重复指定"
+            "package-fail/codegen-*/incremental-*/package-tests/examples），可重复指定"
         ),
     )
     parser.add_argument(

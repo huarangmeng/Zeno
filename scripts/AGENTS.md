@@ -17,14 +17,14 @@
       3) otool -L / ldd 无 libc++ / libstdc++     (零 C++ 依赖)
       4) tests/runtime/run_smoke.sh (106 符号 + 4/4 运行时烟雾测试)
       5) zeno test compiler (编译器自身 46 项白盒单元测试)
-      6) zeno2 与 zeno3 均通过 84/84 spec+examples 且 tests/spec JSON 诊断字节一致
+      6) zeno2 与 zeno3 均通过 84/84 spec+package-tests+examples 且 tests/spec JSON 诊断字节一致
       ──▶ 发布无后缀产物：out/bootstrap/zeno + out/bootstrap/libzeno-runtime.a
 ```
 
 常用参数与自动探测规则：
 - `--from-stage0`：忽略本地种子，从 `archive/stage0/` 冷启动构建 `zeno0`（有 `cmake` 走 CMake，无 `cmake` 自动回退为 `clang++` 并行编译）。
 - `--seed PATH` / `--seed-runtime PATH`：指定已有种子编译器和运行时静态库；未指定时按顺序探测 `$ZENO_SEED`/`$ZENO0` → `~/.zeno/bootstrap/zeno` → `out/bootstrap/zeno` → `out/release/zeno`，均不存在则自动从 `archive/stage0/` 冷启动。
-- `--skip-spec`：只验双不动点、零 C++ 链接、运行时测试与编译器自测，跳过 84 项 spec 回归。
+- `--skip-spec`：只验双不动点、零 C++ 链接、运行时测试与编译器自测，跳过 84 项规格、包级测试与示例回归。
 - `--install-seed`：验收通过后将无后缀 `zeno` 与 `libzeno-runtime.a` 固化到 `~/.zeno/bootstrap/`，避免清空 `out/` 后再次触发冷启动。
 - `--out DIR`：产物目录（默认 `out/bootstrap`）；`--compiler DIR` / `--runtime DIR` 可覆盖源码包目录。
 - `ZENO_LLVM_CLANG`：未设时自动优先选择 `/opt/homebrew/opt/llvm@22/bin/clang` → `/usr/local/opt/llvm@22/bin/clang` → `clang-22` → `clang`。
@@ -45,8 +45,8 @@ scripts/dev_verify.sh --self-build            # 额外让 out/dev/zeno 自编译
 scripts/dev_verify.sh --test lib/zeno/alloc --test lib/zeno/core
 scripts/dev_verify.sh --test compiler --filter zeno.resolve
 
-# 指定分类规格测试
-scripts/dev_verify.sh --spec --category compile-pass --filter stdlib
+# 指定分类测试（package-tests 会依次运行 compiler/runtime/core/alloc/std 包级测试）
+scripts/dev_verify.sh --spec --category package-tests --filter core
 
 # 改了 runtime/ 时顺带重编纯 Zeno 运行时并跑 4/4 烟雾测试
 scripts/dev_verify.sh --with-runtime
@@ -54,18 +54,19 @@ scripts/dev_verify.sh --with-runtime
 
 ## 3. `run_spec_tests.py`（跨代统一规格测试驱动）
 
-按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（74 项）与 `examples/`（10 项）。
+按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（69 项）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（10 项）。
 
 常用参数：
 ```sh
 python3 scripts/run_spec_tests.py \
   --compiler out/bootstrap/zeno \
-  [--category compile-pass|compile-fail|manifest-pass|manifest-fail|package-fail|codegen-pass|codegen-fail|incremental-pass|incremental-fail|examples] \
+  [--category compile-pass|compile-fail|manifest-pass|manifest-fail|package-fail|codegen-pass|codegen-fail|incremental-pass|incremental-fail|package-tests|examples] \
   [--filter TEXT] [--exclude TEXT] [--no-examples] \
   [--diff-compiler out/bootstrap/stages/zeno3] [--report out/report.json] [--json] [--timeout 120]
 ```
 
 关键行为：
 - 若未设置环境变量 `ZENO_CACHE_DIR`，脚本自动创建并在退出时清理临时缓存目录，不会污染仓库。
+- `package-tests` 分类对每个包执行 `zeno test <pkg> --diagnostic-format json`，同时覆盖该包 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试。
 - `--diff-compiler` 会运行第二个编译器并逐用例比对 `tests/spec/` 的退出码与 JSON 诊断 stdout SHA-256。
 - 退出码：`0` 全部通过、`1` 存在失败或跨代差分不一致、`2` 参数错误或未发现用例。

@@ -47,6 +47,9 @@ out/bootstrap/zeno build runtime --release --emit obj -o out/dev/runtime.o
 rm -f out/dev/libzeno-runtime.a && ar rcs out/dev/libzeno-runtime.a out/dev/runtime.o
 tests/runtime/run_smoke.sh out/dev/libzeno-runtime.a
 
+# 2.5 运行 runtime 包级黑盒测试（tests/hostRuntime.zn）
+out/bootstrap/zeno test runtime
+
 # 3. 完整纯 Zeno 双不动点验证（产出 out/bootstrap/zeno 与 out/bootstrap/libzeno-runtime.a）
 scripts/verify_bootstrap.sh
 ```

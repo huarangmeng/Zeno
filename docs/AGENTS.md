@@ -27,5 +27,5 @@
 改变任何语言或工具链规则时，同步检查并更新：
 1. 对应的 `docs/*.md` 规范条目；
 2. `compiler/`（及受影响的 `runtime/` / `lib/zeno/`）实现；
-3. `tests/spec/` 正反用例与 `examples/` 对应示例；
+3. `tests/spec/` 正反用例、各包同级 `tests/` 黑盒测试与 `examples/` 对应示例；
 4. 若影响公开接口或增量失效条件，同步核对 `Zeno.api` 与 `incremental-*` 用例。
