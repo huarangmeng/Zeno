@@ -294,6 +294,19 @@ struct ModuleSink {
       // systems cannot silently alias differently cased module paths.
       std::vector<std::string> segments = splitSegments(
           package.name + "." + moduleSegment(relative));
+      bool invalidSegment = false;
+      for (std::size_t segIndex = 1; segIndex < segments.size(); ++segIndex) {
+        if (!isLegalLowerCamelIdentifier(segments[segIndex])) {
+          report("E0102",
+                 "module segment '" + segments[segIndex] +
+                     "' must be a legal lowerCamelCase identifier",
+                 display, package.name, "name");
+          invalidSegment = true;
+          break;
+        }
+      }
+      if (invalidSegment)
+        continue;
       for (std::size_t count = 1; count + 1 <= segments.size(); ++count) {
         const std::string prefix = joinSegments(segments, count);
         const std::string lower = lowerCopy(prefix);

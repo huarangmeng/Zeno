@@ -916,6 +916,44 @@ fun main() -> I32 {
          "forward-declared enum/struct types should resolve in module scope");
 }
 
+void testInvalidModuleSegmentNamingDiagnostics() {
+  TemporaryDirectory directory;
+  const fs::path app = directory.path / "app";
+  writeFile(app / "Zeno.toml", R"(
+[package]
+name = "app"
+)");
+  writeFile(app / "src" / "main.zn", R"(fun main() {
+}
+)");
+  writeFile(app / "src" / "bad_mod.zn", R"(pub fun f() -> I32 {
+    return 1
+}
+)");
+  writeFile(app / "src" / "bad_dir" / "ok.zn", R"(pub fun g() -> I32 {
+    return 2
+}
+)");
+  const ResolvePackageResult result =
+      loadAndResolvePackage(makePackageRequest(app));
+  expect(!result.accepted(),
+         "snake_case module filenames and directories must be rejected");
+  bool sawBadMod = false;
+  bool sawBadDir = false;
+  for (const auto &diagnostic : result.diagnostics) {
+    if (diagnostic.code == "E0102" &&
+        diagnostic.message.find("bad_mod") != std::string::npos) {
+      sawBadMod = true;
+    }
+    if (diagnostic.code == "E0102" &&
+        diagnostic.message.find("bad_dir") != std::string::npos) {
+      sawBadDir = true;
+    }
+  }
+  expect(sawBadMod, "bad_mod.zn should emit E0102 naming diagnostic");
+  expect(sawBadDir, "bad_dir/ok.zn should emit E0102 naming diagnostic");
+}
+
 } // namespace
 
 int main() {
@@ -932,6 +970,7 @@ int main() {
     testCaseMismatchAndEnumShorthandDiagnostics();
     testPackageGraphLoadingAndImplIndex();
     testCrossModuleConstAndForwardTypeResolution();
+    testInvalidModuleSegmentNamingDiagnostics();
     std::cout << "name resolver tests passed\n";
     return 0;
   } catch (const TestFailure &failure) {
