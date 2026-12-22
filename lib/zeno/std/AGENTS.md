@@ -13,10 +13,10 @@
 | `src/env.zn` | 纯声明 | `args`/`var`/`currentDir` → `buildEnvShim` → `runtime/src/env.zn` |
 | `src/process.zn` | 标准库实现 + C ABI | `Command` 拥有参数、工作目录与环境覆盖，通过 `runtime.proc.run` 执行；`exit` 调用 `runtime.proc.exit` |
 | `src/time.zn` | 标准库实现 + C ABI | `Duration` 在库内计算，`Instant` 和 `SystemTime` 分别调用运行时单调时钟和墙钟 |
-| `src/thread.zn` | 纯声明 | `Thread`、`ThreadHandle<T>`、`ThreadError` → `buildMiscHostShim` → `runtime/src/thread.zn` |
-| `src/sync.zn` | 纯声明 | `Mutex<T>` 和 `MutexGuard<T>` 连接宿主同步 ABI；守卫在作用域退出时解锁。`Atomic<U64>` 由后端生成顺序一致的原子指令。 |
+| `src/thread.zn` | 纯声明 | `Thread.spawn` / `ThreadHandle.join` 尚未接通泛型回调与运行时线程 ABI。 |
+| `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar`、`Once` 复用宿主同步 ABI；析构由后端生成。`Atomic<U64>` 降级为顺序一致的原子指令。 |
 | `src/task.zn` | 纯声明 | `Runtime`、`Task<T>`、`TaskGroup`、`isCancellationRequested` → `runtime/src/task.zn`（注：`async/await` 状态机降级当前为 staged `E9001`） |
-| `src/os.zn` | 纯声明 | 底层 OS `Handle`、`closeChecked`/`closeBestEffort` |
+| `src/os.zn` | 标准库实现 | `Handle.fromFile` 转移文件句柄所有权；`closeChecked` 和 `closeBestEffort` 均消费句柄。 |
 
 ## 修改注意点
 

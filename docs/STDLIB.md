@@ -39,7 +39,8 @@
 | `std` | `fs` / `path` | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`、`createDirAll`/`rename`/`removeFile`/`exists`/`metadata`/`canonicalize`/`readDir`（稳定字典序）、`PathBuf` | 源码与清单加载、模块路径规范化、`Zeno.lock`/`Zeno.api`/缓存原子发布 |
 | `std` | `env` / `process` | `env.args`/`var`/`currentDir`、`process.exit`、`Command`（`arg`/`args`/`env`/`currentDir`/`status`/`output`） | CLI 参数解析、环境变量配置、调用 `clang`/链接器与执行示例测试 |
 | `std` | `time` | `Duration`、`Instant`、`SystemTime` | `--timings` 阶段计时、共享缓存 14 天过期淘汰 |
-| `std` | `thread` / `sync` | `Thread.spawn`/`join`、`Mutex`/`MutexGuard`、`Atomic<U64>` | 多线程并行编译与共享缓存并发保护 |
+| `std` | `thread` / `sync` | `Mutex`/`MutexGuard`、`Condvar`、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`；泛型 `Thread.spawn`/`join` 仍为声明 | 同步与共享状态保护 |
+| `std` | `os` | `Handle.fromFile`、`closeChecked`、`closeBestEffort` | 转移文件句柄所有权；两种关闭方式都消费句柄 |
 
 编译器当前使用同步 IO + 显式线程并行，`std.task` 的异步状态机降级按 [CLI 契约](CLI_CONTRACT.md) 以 `E9001` 显式门控。
 
