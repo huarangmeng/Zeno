@@ -3279,6 +3279,12 @@ std::optional<ExprResult> ModuleLowerer::callMethodByType(
   if (!callable)
     return std::nullopt;
   std::vector<HirExpressionId> callArguments;
+  const auto *calleeFn = hir_.find(functionId);
+  if (calleeFn != nullptr && !calleeFn->parameters.empty() &&
+      calleeFn->parameters.front().access == AccessMode::Move &&
+      receiver.id.valid()) {
+    hir_.expressions[receiver.id.value].access = AccessMode::Move;
+  }
   callArguments.push_back(receiver.id);
   for (const auto &argument : arguments)
     callArguments.push_back(argument.id);
@@ -4344,7 +4350,7 @@ ExprResult ModuleLowerer::lowerBinaryExpression(
         const std::uint32_t local = state.nextLocal++;
         const HirPatternId patternId = reservePattern(span, operand.type);
         hir_.patterns[patternId.value].payload = HirBindingPattern{
-            nameSeed, HirBindingMode::Value, std::nullopt, local};
+            nameSeed, HirBindingMode::Ref, std::nullopt, local};
         HirLetStatement let;
         let.pattern = patternId;
         let.initializer = operand.id;
@@ -7116,6 +7122,12 @@ ExprResult ModuleLowerer::lowerCallExpression(
             return {zeroExpressionFor(span, expected.value_or(unitType())),
                     expected.value_or(unitType())};
           std::vector<HirExpressionId> arguments;
+          const auto *calleeFn = hir_.find(functionId);
+          if (calleeFn != nullptr && !calleeFn->parameters.empty() &&
+              calleeFn->parameters.front().access == AccessMode::Move &&
+              receiver.id.valid()) {
+            hir_.expressions[receiver.id.value].access = AccessMode::Move;
+          }
           arguments.push_back(receiver.id);
           lowerArgumentsFor(*callable, 1, plan->preLoweredArgs, arguments);
           return finishDirectCall(functionId, std::move(arguments));
@@ -7777,7 +7789,7 @@ ExprResult ModuleLowerer::lowerIfExpression(
     const frontend::IfExpr &value, const frontend::Expr &expression,
     std::optional<HirTypeId> expected, FnState &state) {
   const SourceSpan span = spanOf(expression.span);
-  const HirTypeId resultType = expected.value_or(unitType());
+  HirTypeId resultType = expected.value_or(unitType());
   if (const auto *is = std::get_if<IsExpr>(&value.condition->node);
       is != nullptr && is->expression != nullptr && is->pattern != nullptr) {
     const auto subject =
@@ -7882,11 +7894,23 @@ ExprResult ModuleLowerer::lowerIfExpression(
       lowerExpression(*value.condition, boolType(), state);
   std::optional<HirBodyId> elseBody;
   if (value.thenBlock != nullptr) {
+    const bool inferValue =
+        !expected.has_value() &&
+        (value.elseBlock != nullptr || value.elseIf != nullptr);
+    const bool wantsTail = resultType != unitType() || inferValue;
     const HirBodyId body = lowerBlock(
         *value.thenBlock,
         resultType != unitType() ? std::optional<HirTypeId>(resultType)
                                  : std::nullopt,
-        state, resultType != unitType());
+        state, wantsTail);
+    if (inferValue) {
+      const auto &thenNode = hir_.bodies[body.value];
+      if (thenNode.tail) {
+        const HirTypeId tailType = hir_.expressions[thenNode.tail->value].type;
+        if (tailType.valid() && tailType != neverType())
+          resultType = tailType;
+      }
+    }
     // lowerBlock already pushed and popped scope.
     elseBody.reset();
     if (value.elseBlock != nullptr) {
@@ -7894,12 +7918,29 @@ ExprResult ModuleLowerer::lowerIfExpression(
           *value.elseBlock,
           resultType != unitType() ? std::optional<HirTypeId>(resultType)
                                    : std::nullopt,
-          state, resultType != unitType());
+          state, resultType != unitType() || inferValue);
+      if (inferValue && resultType == unitType() && elseBody) {
+        const auto &elseNode = hir_.bodies[elseBody->value];
+        if (elseNode.tail) {
+          const HirTypeId tailType =
+              hir_.expressions[elseNode.tail->value].type;
+          if (tailType.valid() && tailType != neverType())
+            resultType = tailType;
+        }
+      }
     } else if (value.elseIf != nullptr) {
       state.scopes.push_back({});
+      const std::optional<HirTypeId> elseIfExpected =
+          resultType != unitType()
+              ? std::optional<HirTypeId>(resultType)
+              : (expected.has_value() ? expected : std::nullopt);
       const auto elseIfResult =
-          lowerExpression(*value.elseIf, resultType, state);
+          lowerExpression(*value.elseIf, elseIfExpected, state);
       state.scopes.pop_back();
+      if (inferValue && resultType == unitType() &&
+          elseIfResult.type.valid() && elseIfResult.type != neverType()) {
+        resultType = elseIfResult.type;
+      }
       elseBody = addBody(span, {}, elseIfResult.id);
     }
     HirIfExpression converted;
@@ -7968,10 +8009,15 @@ ExprResult ModuleLowerer::lowerMatchExpression(
     const std::uint32_t subjectLocal = state.nextLocal++;
     const std::string subjectName =
         "__zeno_match_scrutinee_" + std::to_string(syntheticCounter_++);
+    const bool movedScrutinee = value.access == frontend::AccessMode::Move;
+    if (movedScrutinee && scrutinee.id.valid())
+      hir_.expressions[scrutinee.id.value].access = AccessMode::Move;
     const HirPatternId subjectPattern =
         reservePattern(span, scrutinee.type);
     hir_.patterns[subjectPattern.value].payload = HirBindingPattern{
-        subjectName, HirBindingMode::Value, std::nullopt, subjectLocal};
+        subjectName,
+        movedScrutinee ? HirBindingMode::Value : HirBindingMode::Ref,
+        std::nullopt, subjectLocal};
     HirLetStatement subjectLet;
     subjectLet.pattern = subjectPattern;
     subjectLet.initializer = scrutinee.id;
@@ -8213,7 +8259,7 @@ ExprResult ModuleLowerer::lowerBlockExpression(
     const frontend::Block &block, const frontend::Expr &expression,
     std::optional<HirTypeId> expected, FnState &state) {
   const SourceSpan span = spanOf(expression.span);
-  const HirTypeId resultType = expected.value_or(unitType());
+  HirTypeId resultType = expected.value_or(unitType());
   const HirBodyId bodyId = lowerBlock(
       block,
       resultType != unitType() ? std::optional<HirTypeId>(resultType)
@@ -8530,8 +8576,12 @@ void ModuleLowerer::lowerStatement(const frontend::Statement &statement,
           [&](const frontend::ExpressionStatement &value) {
             if (value.expression == nullptr)
               return;
+            const std::optional<HirTypeId> expectedType =
+                std::holds_alternative<frontend::IfExpr>(value.expression->node)
+                    ? std::optional<HirTypeId>(unitType())
+                    : std::nullopt;
             const auto lowered =
-                lowerExpression(*value.expression, std::nullopt, state);
+                lowerExpression(*value.expression, expectedType, state);
             out.push_back({stmtSpan,
                            HirExpressionStatement{lowered.id}});
           },
@@ -10713,22 +10763,28 @@ std::vector<FactFunctionInput> ModuleLowerer::buildFactInputs() {
           std::vector<FactCondition> thenConditions = conditions;
           thenConditions.insert(thenConditions.end(), branchConditions.begin(),
                                 branchConditions.end());
+          bool thenFellThrough = true;
           if (ifExpr->thenBlock != nullptr) {
-            bool thenFellThrough = false;
+            thenFellThrough = false;
             walkBlock(*ifExpr->thenBlock, thenConditions, postFacts, false,
                       thenFellThrough);
           }
           std::vector<FactCondition> elseConditions = conditions;
-          std::vector<FactCondition> negated = branchConditions;
-          negateConditions(negated);
-          elseConditions.insert(elseConditions.end(), negated.begin(),
-                                negated.end());
+          if (branchConditions.size() == 1) {
+            std::vector<FactCondition> negated = branchConditions;
+            negateConditions(negated);
+            elseConditions.insert(elseConditions.end(), negated.begin(),
+                                  negated.end());
+          }
           if (ifExpr->elseBlock != nullptr) {
             bool elseFellThrough = false;
             walkBlock(*ifExpr->elseBlock, elseConditions, postFacts, false,
                       elseFellThrough);
           }
-          conditions = elseConditions;
+          if (!thenFellThrough && ifExpr->elseBlock == nullptr &&
+              ifExpr->elseIf == nullptr) {
+            conditions = elseConditions;
+          }
         }
       }
       return true;

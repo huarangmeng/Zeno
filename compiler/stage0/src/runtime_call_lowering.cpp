@@ -125,6 +125,65 @@ private:
 
   const HirType *type(HirTypeId id) const { return module_.hir.find(id); }
 
+  HirTypeId resolveAlias(HirTypeId id) const {
+    std::set<std::uint32_t> seen;
+    while (id.valid() && seen.insert(id.value).second) {
+      const auto *node = type(id);
+      if (node == nullptr)
+        break;
+      const auto *named = std::get_if<HirNamedType>(&node->payload);
+      if (named == nullptr)
+        break;
+      const auto *declaration = module_.hir.find(named->declaration);
+      if (declaration == nullptr)
+        break;
+      const auto *alias =
+          std::get_if<HirTypeAliasDeclaration>(&declaration->payload);
+      if (alias == nullptr)
+        break;
+      id = alias->target;
+    }
+    return id;
+  }
+
+  bool sameLoweringType(HirTypeId left, HirTypeId right) const {
+    if (left == right)
+      return true;
+    left = resolveAlias(left);
+    right = resolveAlias(right);
+    if (left == right)
+      return true;
+    const auto *leftNode = type(left);
+    const auto *rightNode = type(right);
+    if (leftNode == nullptr || rightNode == nullptr)
+      return false;
+    if (std::holds_alternative<HirReferenceType>(leftNode->payload) &&
+        std::holds_alternative<HirReferenceType>(rightNode->payload))
+      return true;
+    if (std::holds_alternative<HirFunctionType>(leftNode->payload) &&
+        std::holds_alternative<HirFunctionType>(rightNode->payload))
+      return true;
+    if (matchesByteViewAbi(left) && matchesByteViewAbi(right))
+      return true;
+    const auto *leftPrimitive =
+        std::get_if<HirPrimitiveType>(&leftNode->payload);
+    const auto *rightPrimitive =
+        std::get_if<HirPrimitiveType>(&rightNode->payload);
+    return leftPrimitive != nullptr && rightPrimitive != nullptr &&
+           leftPrimitive->kind == rightPrimitive->kind;
+  }
+
+  bool shapesCompatible(const CallShape &left, const CallShape &right) const {
+    if (!sameLoweringType(left.result, right.result) ||
+        left.parameters.size() != right.parameters.size())
+      return false;
+    for (std::size_t index = 0; index < left.parameters.size(); ++index) {
+      if (!sameLoweringType(left.parameters[index], right.parameters[index]))
+        return false;
+    }
+    return true;
+  }
+
   HirTypeId projectedType(const MirFunction &function,
                           const MirPlace &place) const {
     const auto local = std::find_if(
@@ -183,6 +242,7 @@ private:
   }
 
   bool matchesByteViewAbi(HirTypeId id) const {
+    id = resolveAlias(id);
     std::set<std::uint32_t> seen;
     while (id.valid() && seen.insert(id.value).second) {
       const auto *node = type(id);
@@ -223,6 +283,7 @@ private:
   }
 
   bool matchesAbi(HirTypeId id, const RuntimeAbiType &abi) const {
+    id = resolveAlias(id);
     const auto *node = type(id);
     if (node == nullptr)
       return false;
@@ -341,10 +402,25 @@ private:
       const auto actual = operandType(function, call.arguments[index],
                                       functionPointer);
       if (isCallback(contract.abi.parameters[index].type)) {
-        diagnose(RuntimeCallLoweringDiagnosticCode::UnsupportedCallbackAbi,
-                 span, subject,
-                 "runtime callback operands require typed function-pointer MIR support");
-        return false;
+        const bool directFunction =
+            std::holds_alternative<MirFunctionOperand>(call.arguments[index]);
+        if (!directFunction && !actual) {
+          diagnose(RuntimeCallLoweringDiagnosticCode::UnsupportedCallbackAbi,
+                   span, subject,
+                   "runtime callback operand has no typed function or pointer "
+                   "MIR form");
+          return false;
+        }
+        if (actual && !matchesAbi(*actual, contract.abi.parameters[index])) {
+          diagnose(RuntimeCallLoweringDiagnosticCode::OperandTypeMismatch,
+                   span, subject,
+                   "runtime callback operand " + std::to_string(index) +
+                       " disagrees with its ABI type");
+          return false;
+        }
+        shape.parameters.push_back(actual ? *actual
+                                          : findOrAddOpaquePointer(span));
+        continue;
       }
       if (functionPointer || !actual ||
           !matchesAbi(*actual, contract.abi.parameters[index])) {
@@ -385,10 +461,11 @@ private:
                                const SourceSpan &span) {
     const auto existing = externs_.find(contract.semanticId);
     if (existing != externs_.end()) {
-      if (existing->second.second != shape) {
+      if (!shapesCompatible(existing->second.second, shape)) {
         diagnose(RuntimeCallLoweringDiagnosticCode::InconsistentCallShape,
                  span, runtime::semanticIdSpelling(contract.semanticId),
-                 "one runtime semantic ID was used with incompatible HIR call shapes");
+                 "one runtime semantic ID was used with incompatible HIR call "
+                 "shapes");
         return {};
       }
       return existing->second.first;

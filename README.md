@@ -33,7 +33,7 @@ example removePrefix {
 
 ## 当前能运行什么
 
-CMake 构建 `zeno-stage0-core` 静态库、`zeno` 驱动、运行时及组件测试。需要 C++20、CMake 3.25+ 和 Threads。运行全部测试还需要 Clang 21，可通过 `-DZENO_LLVM_CLANG=/path/to/clang` 选择。
+CMake 构建 `zeno-stage0-core` 静态库、`zeno` 驱动、运行时及组件测试。需要 C++20、CMake 3.25+ 和 Threads。运行全部测试还需要 Clang 22，可通过 `-DZENO_LLVM_CLANG=/path/to/clang` 选择。
 
 ```sh
 cmake -S . -B build

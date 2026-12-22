@@ -42,7 +42,7 @@ struct CBindgenOptions {
   std::vector<std::filesystem::path> includePaths;
   std::vector<std::string> definitions;
   std::vector<std::string> clangArguments;
-  std::uint32_t requiredClangMajor = 21;
+  std::uint32_t requiredClangMajor = 22;
 };
 
 struct CBindgenResult {

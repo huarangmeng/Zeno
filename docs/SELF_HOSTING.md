@@ -38,7 +38,7 @@
 
 | # | 待确认问题 | 推荐默认方案 | 备选方案与取舍 |
 | --- | --- | --- | --- |
-| **D1** | **首版自举目标平台范围** | 锁定 POSIX 64-bit：`aarch64-apple-darwin`（macOS）与 `x86_64-unknown-linux-gnu`（Linux），Clang 21 | 同步支持 Windows MSVC 会把 `host_os` 进程/路径/文件原子替换工作量翻倍，建议放到 M5 后 |
+| **D1** | **首版自举目标平台范围** | 锁定 POSIX 64-bit：`aarch64-apple-darwin`（macOS）与 `x86_64-unknown-linux-gnu`（Linux），Clang 22 | 同步支持 Windows MSVC 会把 `host_os` 进程/路径/文件原子替换工作量翻倍，建议放到 M5 后 |
 | **D2** | **标准库实现语言划分** | 纯逻辑部分（`Sha256`、`Char`、数值解析、`Text` 检索、`MutSlice.sort`、`PathBuf`）全部用**纯 Zeno** 写在 `lib/zeno/`；仅 OS/分配/集合/同步底层经 `trust extern "C"` 调 `runtime/stage0` | 全部塞进 C++ 运行时会扩大 ABI 面积且失去用标准库压测编译器的收益 |
 | **D3** | **事实系统最小求解器实现** | 落地确定性**差分约束求解器**（线性不等式 $x - y \le c$ + 常量上下界 + 谓词同余表，无外部依赖） | 足以 100% 覆盖 `i < len()`、`index + 2 <= len()`、`startsWith`、`hasSlot(slot)` 和区间防溢出；无需引入重型 SMT |
 | **D4** | **Stage 1 首次自举的缓存范围** | M4 达标先要求确定性 `Zeno.api`/`Zeno.lock` 与包内单机增量检查；2 GiB 全局共享缓存淘汰放到 M5 | 避免缓存淘汰策略拖慢首次三代不动点达成 |

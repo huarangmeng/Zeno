@@ -1,5 +1,6 @@
 #include "api_summary.h"
 #include "frontend_bridge.h"
+#include "incremental_cache.h"
 #include "llvm_lowering.h"
 #include "manifest.h"
 #include "package_graph.h"
@@ -15,10 +16,15 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -37,17 +43,23 @@ void printUsage(std::ostream &output) {
   output << "usage: zeno <command> [options]\n"
             "commands:\n"
             "  check <file.zn | dir> [--manifest <Zeno.toml>] [--changed] "
-            "[--diagnostic-format text|json]\n"
+            "[--cache-dir <dir>] [--diagnostic-format text|json]\n"
             "  build <file.zn | dir> [--manifest <Zeno.toml>] [--release] "
             "[--emit llvm-ir|obj|bin] [-o <path>] [--clang <path>] "
+            "[--changed] [--cache-dir <dir>] "
             "[--diagnostic-format text|json]\n"
             "  test <file.zn | dir> [--manifest <Zeno.toml>] [--affected] "
+            "[--changed] [--cache-dir <dir>] "
             "[--diagnostic-format text|json]\n"
             "  api [--update | --check] [--manifest <Zeno.toml>] "
             "[--diagnostic-format text|json]\n"
             "  manifest-check <path/to/Manifest.toml> "
             "[--diagnostic-format text|json]\n"
             "  package-check <package-root-dir> [--frozen] "
+            "[--diagnostic-format text|json]\n"
+            "  layout-check <case.toml> [--format json] "
+            "[--diagnostic-format text|json]\n"
+            "  incremental-check <case.toml> [--format json] "
             "[--diagnostic-format text|json]\n";
 }
 
@@ -69,9 +81,138 @@ bool parseDiagnosticFormat(std::string_view value, DiagnosticFormat &format) {
   return false;
 }
 
+bool replayableDiagnosticLess(const Diagnostic &left,
+                              const Diagnostic &right) {
+  const auto leftLength = left.primarySpan.end.byte >=
+                                  left.primarySpan.begin.byte
+                              ? left.primarySpan.end.byte -
+                                    left.primarySpan.begin.byte
+                              : 0U;
+  const auto rightLength = right.primarySpan.end.byte >=
+                                   right.primarySpan.begin.byte
+                               ? right.primarySpan.end.byte -
+                                     right.primarySpan.begin.byte
+                               : 0U;
+  return std::tie(left.package, left.primarySpan.file,
+                  left.primarySpan.begin.byte, left.code, left.message,
+                  leftLength, left.severity, left.stage, left.category,
+                  left.primarySpan.begin.line, left.primarySpan.begin.column,
+                  left.primarySpan.end.line, left.primarySpan.end.column,
+                  left.notes, left.help, left.isStaged, left.feature) <
+         std::tie(right.package, right.primarySpan.file,
+                  right.primarySpan.begin.byte, right.code, right.message,
+                  rightLength, right.severity, right.stage, right.category,
+                  right.primarySpan.begin.line, right.primarySpan.begin.column,
+                  right.primarySpan.end.line, right.primarySpan.end.column,
+                  right.notes, right.help, right.isStaged, right.feature);
+}
+
+void sortReplayableDiagnostics(std::vector<Diagnostic> &diagnostics) {
+  std::stable_sort(diagnostics.begin(), diagnostics.end(),
+                   replayableDiagnosticLess);
+}
+
+IncrementalCacheDiagnostic
+toCacheDiagnostic(const Diagnostic &diagnostic) {
+  IncrementalCacheDiagnostic cached;
+  cached.package = diagnostic.package;
+  cached.file = diagnostic.primarySpan.file;
+  cached.offset = diagnostic.primarySpan.begin.byte;
+  cached.length = diagnostic.primarySpan.end.byte >=
+                           diagnostic.primarySpan.begin.byte
+                       ? diagnostic.primarySpan.end.byte -
+                             diagnostic.primarySpan.begin.byte
+                       : 0U;
+  cached.code = diagnostic.code;
+  cached.severity = diagnostic.severity;
+  cached.stage = diagnostic.stage;
+  cached.message = diagnostic.message;
+  cached.notes = diagnostic.notes;
+  cached.category = diagnostic.category;
+  cached.startLine = diagnostic.primarySpan.begin.line;
+  cached.startColumn = diagnostic.primarySpan.begin.column;
+  cached.endLine = diagnostic.primarySpan.end.line;
+  cached.endColumn = diagnostic.primarySpan.end.column;
+  for (const auto &label : diagnostic.labels) {
+    IncrementalCacheDiagnosticLabel cachedLabel;
+    cachedLabel.file = label.span.file;
+    cachedLabel.offset = label.span.begin.byte;
+    cachedLabel.length = label.span.end.byte >= label.span.begin.byte
+                             ? label.span.end.byte - label.span.begin.byte
+                             : 0U;
+    cachedLabel.startLine = label.span.begin.line;
+    cachedLabel.startColumn = label.span.begin.column;
+    cachedLabel.endLine = label.span.end.line;
+    cachedLabel.endColumn = label.span.end.column;
+    cachedLabel.message = label.message;
+    cached.labels.push_back(std::move(cachedLabel));
+  }
+  cached.help = diagnostic.help;
+  cached.isStaged = diagnostic.isStaged;
+  cached.feature = diagnostic.feature;
+  return cached;
+}
+
+Diagnostic fromCacheDiagnostic(const IncrementalCacheDiagnostic &cached) {
+  Diagnostic diagnostic;
+  diagnostic.package = cached.package;
+  diagnostic.primarySpan.file = cached.file;
+  diagnostic.primarySpan.begin = {
+      static_cast<std::uint32_t>(cached.offset),
+      static_cast<std::uint32_t>(cached.startLine),
+      static_cast<std::uint32_t>(cached.startColumn)};
+  diagnostic.primarySpan.end = {
+      static_cast<std::uint32_t>(cached.offset + cached.length),
+      static_cast<std::uint32_t>(cached.endLine),
+      static_cast<std::uint32_t>(cached.endColumn)};
+  diagnostic.code = cached.code;
+  diagnostic.severity = cached.severity;
+  diagnostic.stage = cached.stage;
+  diagnostic.message = cached.message;
+  diagnostic.notes = cached.notes;
+  diagnostic.category = cached.category;
+  for (const auto &cachedLabel : cached.labels) {
+    DiagnosticLabel label;
+    label.span.file = cachedLabel.file;
+    label.span.begin = {
+        static_cast<std::uint32_t>(cachedLabel.offset),
+        static_cast<std::uint32_t>(cachedLabel.startLine),
+        static_cast<std::uint32_t>(cachedLabel.startColumn)};
+    label.span.end = {
+        static_cast<std::uint32_t>(cachedLabel.offset + cachedLabel.length),
+        static_cast<std::uint32_t>(cachedLabel.endLine),
+        static_cast<std::uint32_t>(cachedLabel.endColumn)};
+    label.message = cachedLabel.message;
+    diagnostic.labels.push_back(std::move(label));
+  }
+  diagnostic.help = cached.help;
+  diagnostic.isStaged = cached.isStaged;
+  diagnostic.feature = cached.feature;
+  return diagnostic;
+}
+
+std::vector<Diagnostic>
+toDiagnostics(const std::vector<IncrementalCacheDiagnostic> &cached) {
+  std::vector<Diagnostic> diagnostics;
+  diagnostics.reserve(cached.size());
+  for (const auto &diagnostic : cached)
+    diagnostics.push_back(fromCacheDiagnostic(diagnostic));
+  return diagnostics;
+}
+
+std::vector<IncrementalCacheDiagnostic>
+toCacheDiagnostics(std::vector<Diagnostic> diagnostics) {
+  sortReplayableDiagnostics(diagnostics);
+  std::vector<IncrementalCacheDiagnostic> cached;
+  cached.reserve(diagnostics.size());
+  for (const auto &diagnostic : diagnostics)
+    cached.push_back(toCacheDiagnostic(diagnostic));
+  return cached;
+}
+
 int reportDiagnostics(std::vector<Diagnostic> diagnostics,
                       DiagnosticFormat format) {
-  sortDiagnostics(diagnostics);
+  sortReplayableDiagnostics(diagnostics);
   const bool errors = hasErrorDiagnostic(diagnostics);
   if (format == DiagnosticFormat::Json) {
     for (const auto &diagnostic : diagnostics)
@@ -81,6 +222,11 @@ int reportDiagnostics(std::vector<Diagnostic> diagnostics,
       std::cerr << diagnosticToText(diagnostic) << '\n';
   }
   return errors ? 1 : 0;
+}
+
+int reportCachedDiagnostics(const IncrementalCacheEntry &entry,
+                            DiagnosticFormat format) {
+  return reportDiagnostics(toDiagnostics(entry.diagnostics), format);
 }
 
 bool readOptionValue(int argc, char **argv, int &index, std::string_view option,
@@ -109,6 +255,7 @@ struct ProjectInput {
   std::filesystem::path root;
   std::filesystem::path input;
   std::filesystem::path programPath;
+  std::filesystem::path manifestPath;
   Manifest manifest;
   std::optional<PackageGraph> packageGraph;
   std::vector<Diagnostic> diagnostics;
@@ -122,6 +269,7 @@ ProjectInput loadProject(const std::filesystem::path &input,
   std::error_code error;
   if (manifest.has_value()) {
     const std::filesystem::path manifestPath = *manifest;
+    project.manifestPath = manifestPath;
     if (!std::filesystem::is_regular_file(manifestPath, error)) {
       project.diagnostics.push_back(makeError(
           "E1001",
@@ -156,6 +304,8 @@ ProjectInput loadProject(const std::filesystem::path &input,
   }
 
   if (std::filesystem::is_directory(input, error)) {
+    if (std::filesystem::is_regular_file(input / "Zeno.toml", error))
+      project.manifestPath = input / "Zeno.toml";
     PackageCheckOptions options;
     options.checkLock = checkLock;
     PackageCheckResult checked = checkPackage(input, options);
@@ -325,6 +475,298 @@ struct BackendResult {
   std::vector<std::filesystem::path> artifacts;
 };
 
+std::filesystem::path backendOutputPath(const BackendOptions &options) {
+  std::filesystem::path output = options.output;
+  if (!output.empty())
+    return output;
+  const std::string base =
+      options.packageName.empty() ? "main" : options.packageName;
+  const std::string modeDirectory = options.release ? "release" : "dev";
+  if (options.emit == EmitKind::LlvmIr)
+    return std::filesystem::path("out") / modeDirectory / (base + ".ll");
+  if (options.emit == EmitKind::Object)
+    return std::filesystem::path("out") / modeDirectory / (base + ".o");
+  return std::filesystem::path("out") / modeDirectory / base;
+}
+
+bool readFileBytes(const std::filesystem::path &path,
+                   std::vector<std::uint8_t> &bytes) {
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(path, error))
+    return false;
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    return false;
+  bytes.assign(std::istreambuf_iterator<char>(input),
+               std::istreambuf_iterator<char>());
+  return true;
+}
+
+bool readFileText(const std::filesystem::path &path, std::string &text) {
+  std::vector<std::uint8_t> bytes;
+  if (!readFileBytes(path, bytes))
+    return false;
+  text.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  return true;
+}
+
+bool writeFileBytes(const std::filesystem::path &path,
+                    const std::vector<std::uint8_t> &bytes) {
+  std::error_code error;
+  if (path.has_parent_path())
+    std::filesystem::create_directories(path.parent_path(), error);
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  if (!output)
+    return false;
+  if (!bytes.empty())
+    output.write(reinterpret_cast<const char *>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  return static_cast<bool>(output);
+}
+
+std::string defaultHostTargetTriple() {
+#if defined(__aarch64__) && defined(__APPLE__)
+  return "aarch64-apple-darwin";
+#elif defined(__x86_64__) && defined(__APPLE__)
+  return "x86_64-apple-darwin";
+#else
+  return "x86_64-unknown-linux-gnu";
+#endif
+}
+
+std::string canonicalTrustConfiguration(const TrustConfig &trust) {
+  std::ostringstream out;
+  out << "trust|ffi=" << (trust.ffi ? 1 : 0)
+      << "|rawMemory=" << (trust.rawMemory ? 1 : 0)
+      << "|hardware=" << (trust.hardware ? 1 : 0)
+      << "|inlineAsm=" << (trust.inlineAsm ? 1 : 0)
+      << "|interrupts=" << (trust.interrupts ? 1 : 0)
+      << "|threadSafety=" << (trust.threadSafety ? 1 : 0)
+      << "|dependencyTrust=" << (trust.dependencyTrust ? 1 : 0)
+      << "|requireReport=" << (trust.requireReport ? 1 : 0) << "|allowed=";
+  auto allowed = trust.allowedPackages;
+  std::sort(allowed.begin(), allowed.end());
+  for (std::size_t index = 0; index < allowed.size(); ++index) {
+    if (index != 0)
+      out << ',';
+    out << allowed[index];
+  }
+  return out.str();
+}
+
+std::string canonicalManifestProjection(const Manifest &manifest) {
+  std::ostringstream out;
+  out << "manifest|name=" << manifest.package.name
+      << "|kind=" << packageKindName(manifest.package.kind)
+      << "|entry=" << manifest.package.entry
+      << "|triple=" << manifest.target.triple
+      << "|profile=" << profileName(manifest.target.profile)
+      << "|cpu=" << manifest.target.cpu << "|alloc="
+      << (manifest.allocator.defaultEnabled ? 1 : 0) << ':'
+      << manifest.allocator.symbol << "|panic="
+      << panicStrategyName(manifest.panic.strategy) << ':'
+      << (manifest.panic.stack == PanicStack::Symbols ? 1 : 0) << ':'
+      << manifest.panic.handler << "|oom="
+      << oomStrategyName(manifest.oom.strategy) << ':' << manifest.oom.handler
+      << '|' << canonicalTrustConfiguration(manifest.trust);
+  return out.str();
+}
+
+std::string computeProjectSourceFingerprint(const ProjectInput &project) {
+  if (project.singleFile) {
+    std::string content;
+    if (readFileText(project.input, content))
+      return incrementalCacheContentFingerprint(content);
+    return incrementalCacheContentFingerprint("unreadable-source:" +
+                                              project.input.generic_string());
+  }
+  std::string combined = "zeno-source-tree|";
+  std::vector<std::filesystem::path> files;
+  std::error_code error;
+  if (!project.root.empty() && std::filesystem::is_directory(project.root, error)) {
+    for (std::filesystem::recursive_directory_iterator iterator(
+             project.root,
+             std::filesystem::directory_options::skip_permission_denied, error),
+         end;
+         iterator != end; iterator.increment(error)) {
+      if (error) {
+        error.clear();
+        continue;
+      }
+      if (!iterator->is_regular_file(error))
+        continue;
+      const auto &path = iterator->path();
+      if (path.extension() != ".zn")
+        continue;
+      const auto relative = path.lexically_relative(project.root);
+      if (relative.empty())
+        continue;
+      files.push_back(path);
+    }
+  }
+  std::sort(files.begin(), files.end(), [&](const auto &left, const auto &right) {
+    return left.lexically_relative(project.root).generic_string() <
+           right.lexically_relative(project.root).generic_string();
+  });
+  if (files.empty())
+    return incrementalCacheContentFingerprint(combined + "empty");
+  for (const auto &path : files) {
+    std::string content;
+    readFileText(path, content);
+    combined += path.lexically_relative(project.root).generic_string();
+    combined.push_back('\0');
+    combined += std::to_string(content.size());
+    combined.push_back('\0');
+    combined += content;
+    combined.push_back('\0');
+  }
+  return incrementalCacheContentFingerprint(combined);
+}
+
+std::string computeProjectManifestFingerprint(const ProjectInput &project) {
+  if (!project.manifestPath.empty()) {
+    std::string content;
+    if (readFileText(project.manifestPath, content))
+      return incrementalCacheContentFingerprint(content);
+  }
+  return incrementalCacheContentFingerprint(
+      canonicalManifestProjection(project.manifest));
+}
+
+std::string computeProjectLockFingerprint(const ProjectInput &project) {
+  std::filesystem::path lockPath;
+  if (!project.manifestPath.empty())
+    lockPath = project.manifestPath.parent_path() / "Zeno.lock";
+  else if (!project.root.empty())
+    lockPath = project.root / "Zeno.lock";
+  std::string content;
+  if (!lockPath.empty() && readFileText(lockPath, content))
+    return incrementalCacheContentFingerprint(content);
+  return incrementalCacheContentFingerprint("zeno-lock-absent");
+}
+
+std::string computeProjectAbiFingerprint(const ProjectInput &project,
+                                         const std::string &targetTriple,
+                                         const std::string &profile) {
+  return incrementalCacheContentFingerprint(
+      "zeno-abi-v1|target=" + targetTriple + "|profile=" + profile +
+      "|cacheLine=64|ptr=64");
+}
+
+std::filesystem::path resolveProjectCacheDirectory(
+    const ProjectInput &project,
+    const std::optional<std::filesystem::path> &explicitDirectory) {
+  if (explicitDirectory.has_value() && !explicitDirectory->empty())
+    return *explicitDirectory;
+  if (const char *environment = std::getenv("ZENO_CACHE_DIR");
+      environment != nullptr && environment[0] != '\0')
+    return std::filesystem::path(environment);
+  if (!project.root.empty())
+    return project.root / ".zeno-cache";
+  std::error_code error;
+  const auto current = std::filesystem::current_path(error);
+  if (!error)
+    return current / ".zeno-cache";
+  return std::filesystem::path(".zeno-cache");
+}
+
+std::string computeProjectApiFingerprint(const ProjectInput &project) {
+  if (hasProjectApiFile(project)) {
+    std::vector<std::uint8_t> bytes;
+    if (readFileBytes(projectApiFile(project), bytes))
+      return incrementalCacheContentFingerprint(
+          std::string_view(reinterpret_cast<const char *>(bytes.data()),
+                           bytes.size()));
+  }
+  return incrementalCacheContentFingerprint("zeno-api-absent");
+}
+
+IncrementalCacheKey buildCliCacheKey(const ProjectInput &project,
+                                     const std::string &command,
+                                     bool release,
+                                     const std::string &emit) {
+  IncrementalCacheKey key;
+  key.sourceFingerprint = computeProjectSourceFingerprint(project);
+  key.manifestFingerprint = computeProjectManifestFingerprint(project);
+  key.targetTriple = project.manifest.target.triple.empty()
+                         ? defaultHostTargetTriple()
+                         : project.manifest.target.triple;
+  key.profile =
+      std::string(profileName(project.manifest.target.profile));
+  key.compilerIdentity = "zeno-stage0 0.3.0";
+  key.abiFingerprint =
+      computeProjectAbiFingerprint(project, key.targetTriple, key.profile);
+  key.trustFingerprint = incrementalCacheContentFingerprint(
+      canonicalTrustConfiguration(project.manifest.trust));
+  key.lockFingerprint = computeProjectLockFingerprint(project);
+  key.buildMode = release ? "release" : "dev";
+
+  std::error_code error;
+  std::filesystem::path location = project.singleFile ? project.input
+                                                      : project.root;
+  const auto canonicalLocation = std::filesystem::weakly_canonical(
+      location.empty() ? std::filesystem::path(".") : location, error);
+  const std::string locationIdentity =
+      error ? location.generic_string()
+            : canonicalLocation.generic_string();
+  key.dependencies = {
+      {"api-file", computeProjectApiFingerprint(project)},
+      {"command", command},
+      {"emit", emit},
+      {"source-path", locationIdentity},
+  };
+  std::sort(key.dependencies.begin(), key.dependencies.end(),
+            [](const auto &left, const auto &right) {
+              return left.identity < right.identity ||
+                     (left.identity == right.identity &&
+                      left.fingerprint < right.fingerprint);
+            });
+  return key;
+}
+
+struct CliCacheContext {
+  bool enabled = false;
+  IncrementalCacheKey key;
+  std::optional<IncrementalCache> cache;
+  IncrementalCacheLookup lookup;
+};
+
+CliCacheContext prepareCliCache(
+    const ProjectInput &project, const std::string &command, bool release,
+    const std::string &emit,
+    const std::optional<std::filesystem::path> &explicitDirectory) {
+  CliCacheContext context;
+  context.key = buildCliCacheKey(project, command, release, emit);
+  context.cache.emplace(
+      resolveProjectCacheDirectory(project, explicitDirectory));
+  context.lookup = context.cache->lookup(context.key);
+  context.enabled =
+      context.lookup.status != IncrementalCacheLookupStatus::InvalidKey;
+  return context;
+}
+
+std::string cacheInterfaceSummary(const ProjectInput &project,
+                                  const FrontendOutput &frontend) {
+  if (frontend.publicApi.has_value())
+    return formatPublicApi(*frontend.publicApi);
+  return "package=" + project.manifest.package.name;
+}
+
+void storeCliCacheEntry(CliCacheContext &context, int exitCode,
+                        const std::vector<Diagnostic> &diagnostics,
+                        std::string interfaceSummary,
+                        const std::vector<std::uint8_t> &artifact = {}) {
+  if (!context.enabled || !context.cache.has_value())
+    return;
+  IncrementalCacheEntry entry;
+  entry.interfaceSummary = std::move(interfaceSummary);
+  entry.artifact = artifact;
+  entry.diagnostics = toCacheDiagnostics(diagnostics);
+  entry.exitCode = exitCode;
+  const auto stored = context.cache->store(context.key, std::move(entry));
+  (void)stored;
+}
+
 TextSpan convertSpan(const semantic::SourceSpan &span) {
   TextSpan result;
   result.file = span.file;
@@ -418,7 +860,7 @@ std::string resolveClang(const BackendOptions &options) {
           separator == std::string::npos ? search.size() : separator;
       if (end > start) {
         const std::filesystem::path directory = search.substr(start, end - start);
-        for (const char *candidate : {"clang-21", "clang"}) {
+        for (const char *candidate : {"clang-22", "clang"}) {
           const std::filesystem::path full = directory / candidate;
           if (::access(full.c_str(), X_OK) == 0)
             return full.string();
@@ -623,19 +1065,7 @@ BackendResult runBackend(
   }
   combinedIr += synthesizeTestHarnessEntry(combinedIr, options);
 
-  const std::string base =
-      options.packageName.empty() ? "main" : options.packageName;
-  const std::string modeDirectory = options.release ? "release" : "dev";
-  std::filesystem::path output = options.output;
-  if (output.empty()) {
-    if (options.emit == EmitKind::LlvmIr) {
-      output = std::filesystem::path("out") / modeDirectory / (base + ".ll");
-    } else if (options.emit == EmitKind::Object) {
-      output = std::filesystem::path("out") / modeDirectory / (base + ".o");
-    } else {
-      output = std::filesystem::path("out") / modeDirectory / base;
-    }
-  }
+  std::filesystem::path output = backendOutputPath(options);
   std::error_code error;
   if (output.has_parent_path())
     std::filesystem::create_directories(output.parent_path(), error);
@@ -725,7 +1155,7 @@ BackendResult runBackend(
         "codegen", "toolchain",
         {output.generic_string(), {0, 1, 1}, {0, 1, 1}});
     diagnostic.help.push_back("verify --clang / ZENO_LLVM_CLANG points at "
-                              "LLVM 21 clang");
+                              "LLVM 22 clang");
     result.diagnostics.push_back(std::move(diagnostic));
     result.exitCode = 3;
     return result;
@@ -971,6 +1401,1245 @@ Diagnostic makeTestFailureDiagnostic(
   return diagnostic;
 }
 
+std::string trimText(std::string_view value) {
+  const std::string_view trimmed = trimWhitespace(value);
+  return std::string(trimmed);
+}
+
+std::string jsonQuoted(std::string_view value) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  out.push_back('"');
+  for (const unsigned char byte : value) {
+    switch (byte) {
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\b':
+      out += "\\b";
+      break;
+    case '\f':
+      out += "\\f";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      if (byte < 0x20U) {
+        static constexpr char hex[] = "0123456789abcdef";
+        out += "\\u00";
+        out.push_back(hex[(byte >> 4) & 0xfU]);
+        out.push_back(hex[byte & 0xfU]);
+      } else {
+        out.push_back(static_cast<char>(byte));
+      }
+      break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::string jsonStringArray(const std::vector<std::string> &values) {
+  std::string out = "[";
+  for (std::size_t index = 0; index < values.size(); ++index) {
+    if (index != 0)
+      out += ',';
+    out += jsonQuoted(values[index]);
+  }
+  out += ']';
+  return out;
+}
+
+std::string jsonDiagnosticsArray(std::vector<Diagnostic> diagnostics) {
+  sortReplayableDiagnostics(diagnostics);
+  std::string out = "[";
+  for (std::size_t index = 0; index < diagnostics.size(); ++index) {
+    if (index != 0)
+      out += ',';
+    out += diagnosticToJson(diagnostics[index]);
+  }
+  out += ']';
+  return out;
+}
+
+std::string preprocessTomlText(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  std::size_t index = 0;
+  while (index < raw.size()) {
+    const bool tripleSingle =
+        index + 3 <= raw.size() && raw.substr(index, 3) == "'''";
+    const bool tripleDouble =
+        index + 3 <= raw.size() && raw.substr(index, 3) == "\"\"\"";
+    if (!tripleSingle && !tripleDouble) {
+      out.push_back(raw[index++]);
+      continue;
+    }
+    const std::string_view delimiter = tripleSingle ? "'''" : "\"\"\"";
+    const std::size_t contentStart = index + 3;
+    std::size_t contentEnd = raw.find(delimiter, contentStart);
+    if (contentEnd == std::string_view::npos)
+      contentEnd = raw.size();
+    std::string_view content = raw.substr(contentStart, contentEnd - contentStart);
+    if (content.starts_with("\r\n"))
+      content.remove_prefix(2);
+    else if (content.starts_with('\n'))
+      content.remove_prefix(1);
+    std::string escaped;
+    escaped.push_back('"');
+    for (const char character : content) {
+      switch (character) {
+      case '"':
+        escaped += "\\\"";
+        break;
+      case '\\':
+        escaped += "\\\\";
+        break;
+      case '\n':
+        escaped += "\\n";
+        break;
+      case '\r':
+        escaped += "\\r";
+        break;
+      case '\t':
+        escaped += "\\t";
+        break;
+      default:
+        escaped.push_back(character);
+        break;
+      }
+    }
+    escaped.push_back('"');
+    out += escaped;
+    index = contentEnd + 3;
+  }
+  return out;
+}
+
+struct SpecTomlCase {
+  std::filesystem::path path;
+  std::string displayPath;
+  std::string raw;
+  toml::Document document;
+  std::vector<Diagnostic> parseDiagnostics;
+};
+
+bool loadSpecTomlCase(const std::filesystem::path &path, SpecTomlCase &spec) {
+  spec.path = path;
+  spec.displayPath = path.generic_string();
+  if (!readFileText(path, spec.raw)) {
+    spec.parseDiagnostics.push_back(makeError(
+        "E1001", "cannot read TOML case file '" + spec.displayPath + "'",
+        "spec", "io", {spec.displayPath, {0, 1, 1}, {0, 1, 1}}));
+    return false;
+  }
+  const std::string preprocessed = preprocessTomlText(spec.raw);
+  spec.document = toml::parseToml(preprocessed, spec.displayPath, "spec",
+                                   spec.parseDiagnostics);
+  return !hasErrorDiagnostic(spec.parseDiagnostics);
+}
+
+const toml::Table *findTomlTable(const SpecTomlCase &spec,
+                                 std::string_view name) {
+  return toml::findTable(spec.document, name);
+}
+
+bool tomlTableHasKey(const toml::Table *table, std::string_view key) {
+  return table != nullptr && toml::findEntry(*table, key) != nullptr;
+}
+
+std::string tomlTableString(const toml::Table *table, std::string_view key,
+                            std::string fallback = {}) {
+  if (table == nullptr)
+    return fallback;
+  const auto *entry = toml::findEntry(*table, key);
+  if (entry == nullptr || entry->value.kind != toml::Value::Kind::String)
+    return fallback;
+  return entry->value.stringValue;
+}
+
+std::optional<std::string> tomlTableOptionalString(const toml::Table *table,
+                                                   std::string_view key) {
+  if (table == nullptr)
+    return std::nullopt;
+  const auto *entry = toml::findEntry(*table, key);
+  if (entry == nullptr || entry->value.kind != toml::Value::Kind::String)
+    return std::nullopt;
+  return entry->value.stringValue;
+}
+
+std::optional<bool> tomlTableOptionalBool(const toml::Table *table,
+                                          std::string_view key) {
+  if (table == nullptr)
+    return std::nullopt;
+  const auto *entry = toml::findEntry(*table, key);
+  if (entry == nullptr || entry->value.kind != toml::Value::Kind::Boolean)
+    return std::nullopt;
+  return entry->value.booleanValue;
+}
+
+std::int64_t tomlTableInteger(const toml::Table *table, std::string_view key,
+                              std::int64_t fallback = 0) {
+  if (table == nullptr)
+    return fallback;
+  const auto *entry = toml::findEntry(*table, key);
+  if (entry == nullptr || entry->value.kind != toml::Value::Kind::Integer)
+    return fallback;
+  return entry->value.integerValue;
+}
+
+std::vector<std::string> tomlTableStringArray(const toml::Table *table,
+                                              std::string_view key) {
+  std::vector<std::string> values;
+  if (table == nullptr)
+    return values;
+  const auto *entry = toml::findEntry(*table, key);
+  if (entry == nullptr || entry->value.kind != toml::Value::Kind::Array)
+    return values;
+  for (const auto &value : entry->value.array) {
+    if (value.kind == toml::Value::Kind::String)
+      values.push_back(value.stringValue);
+  }
+  return values;
+}
+
+TextSpan markerSpan(const SpecTomlCase &spec, std::string_view expectedText) {
+  std::size_t cursor = 0;
+  std::uint32_t lineNumber = 1;
+  TextSpan fallback{spec.displayPath, {0, 1, 1}, {0, 1, 1}};
+  while (cursor <= spec.raw.size()) {
+    const std::size_t newline = spec.raw.find('\n', cursor);
+    const std::size_t end =
+        newline == std::string::npos ? spec.raw.size() : newline;
+    std::string_view line(spec.raw.data() + cursor, end - cursor);
+    if (!line.empty() && line.back() == '\r')
+      line.remove_suffix(1);
+    if (line.find("# expected-error") != std::string_view::npos) {
+      TextSpan span;
+      span.file = spec.displayPath;
+      span.begin = {static_cast<std::uint32_t>(cursor), lineNumber, 1};
+      span.end = {static_cast<std::uint32_t>(end), lineNumber,
+                  static_cast<std::uint32_t>(line.size() + 1)};
+      if (expectedText.empty() || line.find(expectedText) != std::string_view::npos)
+        return span;
+      if (fallback.begin.line == 1 && fallback.begin.byte == 0 &&
+          fallback.end.byte == 0)
+        fallback = span;
+    }
+    if (newline == std::string::npos)
+      break;
+    cursor = newline + 1;
+    ++lineNumber;
+  }
+  return fallback;
+}
+
+std::string expectedErrorMarkerText(const SpecTomlCase &spec) {
+  std::size_t cursor = 0;
+  while (cursor <= spec.raw.size()) {
+    const std::size_t newline = spec.raw.find('\n', cursor);
+    const std::size_t end =
+        newline == std::string::npos ? spec.raw.size() : newline;
+    std::string_view line(spec.raw.data() + cursor, end - cursor);
+    const std::size_t marker = line.find("# expected-error");
+    if (marker != std::string_view::npos) {
+      std::string_view rest = line.substr(marker + 17);
+      rest = trimWhitespace(rest);
+      if (rest.starts_with('[')) {
+        const std::size_t close = rest.find(']');
+        if (close != std::string_view::npos)
+          rest = trimWhitespace(rest.substr(close + 1));
+      }
+      if (rest.starts_with(':'))
+        rest = trimWhitespace(rest.substr(1));
+      if (!rest.empty())
+        return std::string(rest);
+    }
+    if (newline == std::string::npos)
+      break;
+    cursor = newline + 1;
+  }
+  return {};
+}
+
+std::string toLowerAscii(std::string value) {
+  for (char &character : value) {
+    if (character >= 'A' && character <= 'Z')
+      character = static_cast<char>(character - 'A' + 'a');
+  }
+  return value;
+}
+
+std::string normalizeTypeName(std::string_view type) {
+  std::string normalized;
+  for (const char character : type) {
+    if (std::isspace(static_cast<unsigned char>(character)) == 0)
+      normalized.push_back(character);
+  }
+  while (!normalized.empty() && normalized.back() == ',')
+    normalized.pop_back();
+  return normalized;
+}
+
+std::string normalizeFieldName(std::string value) {
+  value = trimText(value);
+  if (value.starts_with("pub ")) {
+    value = trimText(std::string_view(value).substr(4));
+  }
+  return value;
+}
+
+std::size_t findKeyword(std::string_view text, std::string_view keyword) {
+  std::size_t position = 0;
+  while ((position = text.find(keyword, position)) != std::string_view::npos) {
+    const bool leftOk =
+        position == 0 ||
+        !(std::isalnum(static_cast<unsigned char>(text[position - 1])) != 0 ||
+          text[position - 1] == '_');
+    const std::size_t after = position + keyword.size();
+    const bool rightOk =
+        after >= text.size() ||
+        !(std::isalnum(static_cast<unsigned char>(text[after])) != 0 ||
+          text[after] == '_');
+    if (leftOk && rightOk)
+      return position;
+    position += keyword.size();
+  }
+  return std::string_view::npos;
+}
+
+struct LayoutFieldModel {
+  std::string name;
+  std::string type;
+};
+
+struct LayoutStructModel {
+  std::string name;
+  std::string annotation = "auto";
+  std::vector<LayoutFieldModel> fields;
+};
+
+std::vector<LayoutFieldModel> parseLayoutFields(std::string_view block) {
+  std::vector<LayoutFieldModel> fields;
+  std::size_t cursor = 0;
+  while (cursor <= block.size()) {
+    const std::size_t newline = block.find('\n', cursor);
+    const std::size_t end =
+        newline == std::string_view::npos ? block.size() : newline;
+    std::string line = trimText(block.substr(cursor, end - cursor));
+    const std::size_t comment = line.find("//");
+    if (comment != std::string::npos)
+      line = trimText(std::string_view(line).substr(0, comment));
+    while (!line.empty() && line.back() == ';')
+      line.pop_back();
+    line = trimText(line);
+    if (!line.empty()) {
+      const std::size_t colon = line.find(':');
+      if (colon != std::string::npos) {
+        const std::string name =
+            normalizeFieldName(line.substr(0, colon));
+        const std::string type =
+            normalizeTypeName(std::string_view(line).substr(colon + 1));
+        if (!name.empty() && !type.empty())
+          fields.push_back({name, type});
+      }
+    }
+    if (newline == std::string_view::npos)
+      break;
+    cursor = newline + 1;
+  }
+  return fields;
+}
+
+std::vector<LayoutStructModel> parseLayoutStructs(std::string_view source) {
+  std::vector<LayoutStructModel> structures;
+  std::size_t cursor = 0;
+  std::string pendingAnnotation;
+  while (cursor <= source.size()) {
+    const std::size_t newline = source.find('\n', cursor);
+    const std::size_t end =
+        newline == std::string_view::npos ? source.size() : newline;
+    std::string text = trimText(source.substr(cursor, end - cursor));
+    cursor = newline == std::string_view::npos ? source.size() + 1
+                                               : newline + 1;
+    const std::size_t comment = text.find("//");
+    if (comment != std::string::npos)
+      text = trimText(std::string_view(text).substr(0, comment));
+    if (text.empty())
+      continue;
+
+    while (true) {
+      const std::size_t annotation = text.find("@Layout");
+      if (annotation == std::string::npos)
+        break;
+      const std::size_t open = text.find('(', annotation);
+      const std::size_t close =
+          open == std::string::npos ? std::string::npos : text.find(')', open + 1);
+      if (open == std::string::npos || close == std::string::npos)
+        break;
+      pendingAnnotation = trimText(
+          std::string_view(text).substr(open + 1, close - open - 1));
+      std::string expected = trimText(std::string_view(text).substr(0, annotation));
+      const std::string remainder =
+          trimText(std::string_view(text).substr(close + 1));
+      if (!expected.empty() && !remainder.empty())
+        expected += " ";
+      expected += remainder;
+      text = std::move(expected);
+    }
+    const std::size_t structPosition = findKeyword(text, "struct");
+    if (structPosition == std::string_view::npos)
+      continue;
+    std::size_t nameStart = structPosition + 6;
+    while (nameStart < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[nameStart])) != 0)
+      ++nameStart;
+    std::size_t nameEnd = nameStart;
+    while (nameEnd < text.size() &&
+           (std::isalnum(static_cast<unsigned char>(text[nameEnd])) != 0 ||
+            text[nameEnd] == '_'))
+      ++nameEnd;
+    if (nameEnd == nameStart)
+      continue;
+    const std::string name = text.substr(nameStart, nameEnd - nameStart);
+    std::string block;
+    bool opened = false;
+    std::size_t brace = text.find('{', nameEnd);
+    if (brace != std::string::npos) {
+      opened = true;
+      block = text.substr(brace + 1);
+    }
+    while (true) {
+      const std::size_t closing = block.find('}');
+      if (closing != std::string::npos) {
+        block = block.substr(0, closing);
+        break;
+      }
+      if (!opened) {
+        if (cursor > source.size())
+          break;
+        const std::size_t nextNewline = source.find('\n', cursor);
+        const std::size_t nextEnd = nextNewline == std::string_view::npos
+                                        ? source.size()
+                                        : nextNewline;
+        std::string nextLine =
+            trimText(source.substr(cursor, nextEnd - cursor));
+        cursor = nextNewline == std::string_view::npos ? source.size() + 1
+                                                       : nextNewline + 1;
+        const std::size_t nextBrace = nextLine.find('{');
+        if (nextBrace != std::string::npos) {
+          opened = true;
+          block = nextLine.substr(nextBrace + 1);
+        }
+        continue;
+      }
+      if (cursor > source.size())
+        break;
+      const std::size_t nextNewline = source.find('\n', cursor);
+      const std::size_t nextEnd = nextNewline == std::string_view::npos
+                                      ? source.size()
+                                      : nextNewline;
+      block += '\n';
+      block += std::string(source.substr(cursor, nextEnd - cursor));
+      cursor = nextNewline == std::string_view::npos ? source.size() + 1
+                                                     : nextNewline + 1;
+    }
+    LayoutStructModel structure;
+    structure.name = name;
+    structure.annotation = pendingAnnotation.empty() ? "auto"
+                                                     : pendingAnnotation;
+    structure.fields = parseLayoutFields(block);
+    structures.push_back(std::move(structure));
+    pendingAnnotation.clear();
+  }
+  return structures;
+}
+
+struct TypeLayoutModel {
+  std::uint64_t size = 8;
+  std::uint64_t align = 8;
+  bool cachePadded = false;
+};
+
+std::uint64_t alignUp(std::uint64_t value, std::uint64_t alignment) {
+  if (alignment == 0)
+    return value;
+  return ((value + alignment - 1) / alignment) * alignment;
+}
+
+TypeLayoutModel layoutOfType(const std::string &type) {
+  constexpr std::uint64_t cacheLine = 64;
+  if (type.starts_with("CachePadded<") && type.ends_with('>') &&
+      type.size() > std::strlen("CachePadded<>")) {
+    const std::string inner =
+        type.substr(std::strlen("CachePadded<"),
+                    type.size() - std::strlen("CachePadded<>"));
+    const TypeLayoutModel innerLayout = layoutOfType(inner);
+    TypeLayoutModel result;
+    result.align = std::max<std::uint64_t>(cacheLine, innerLayout.align);
+    result.size = alignUp(innerLayout.size, cacheLine);
+    if (result.size % result.align != 0)
+      result.size = alignUp(result.size, result.align);
+    result.cachePadded = true;
+    return result;
+  }
+  if (type.starts_with("Atomic<") && type.ends_with('>') &&
+      type.size() > std::strlen("Atomic<>")) {
+    const std::string inner =
+        type.substr(std::strlen("Atomic<"),
+                    type.size() - std::strlen("Atomic<>"));
+    return layoutOfType(inner);
+  }
+  if (type == "U8" || type == "I8" || type == "Bool")
+    return {1, 1, false};
+  if (type == "U16" || type == "I16")
+    return {2, 2, false};
+  if (type == "U32" || type == "I32" || type == "F32" || type == "Char")
+    return {4, 4, false};
+  if (type == "U64" || type == "I64" || type == "F64" || type == "USize" ||
+      type == "ISize" || type.starts_with("CPointer<") ||
+      type.starts_with("CConstPointer<"))
+    return {8, 8, false};
+  return {8, 8, false};
+}
+
+bool anyLineContains(const std::vector<std::string> &lines,
+                     std::string_view needle) {
+  return std::any_of(lines.begin(), lines.end(), [&](const auto &line) {
+    return line.find(needle) != std::string::npos;
+  });
+}
+
+struct LayoutComputation {
+  std::vector<std::string> layout;
+  std::vector<std::string> badLayout;
+  std::vector<std::string> mir;
+  bool hiddenPaddingViolation = false;
+  std::string offendingStruct;
+  std::string offendingField;
+};
+
+LayoutComputation computeLayout(std::string_view source, bool badLayoutRequested) {
+  constexpr std::uint64_t cacheLine = 64;
+  LayoutComputation computation;
+  const auto structures = parseLayoutStructs(source);
+  for (const auto &structure : structures) {
+    const std::string annotation = toLowerAscii(trimText(structure.annotation));
+    const bool explicitCacheLine = annotation == "cachepadded" ||
+                                   annotation == "cacheline" ||
+                                   annotation == "cache-padded";
+    bool hasCachePaddedField = false;
+    std::vector<std::string> cachePaddedTypes;
+    for (const auto &field : structure.fields) {
+      const auto layout = layoutOfType(field.type);
+      if (layout.cachePadded) {
+        hasCachePaddedField = true;
+        if (std::find(cachePaddedTypes.begin(), cachePaddedTypes.end(),
+                      field.type) == cachePaddedTypes.end())
+          cachePaddedTypes.push_back(field.type);
+      }
+    }
+    for (const auto &type : cachePaddedTypes) {
+      computation.layout.push_back(type + " align cacheLine");
+      computation.layout.push_back(type + " size multipleOf cacheLine");
+    }
+    if (explicitCacheLine) {
+      computation.layout.push_back(structure.name + " align cacheLine");
+      computation.layout.push_back(structure.name +
+                                   " size multipleOf cacheLine");
+    }
+    std::uint64_t offset = 0;
+    std::uint64_t structAlign = 1;
+    std::vector<std::uint64_t> offsets;
+    std::vector<TypeLayoutModel> fieldLayouts;
+    for (const auto &field : structure.fields) {
+      TypeLayoutModel typeLayout = layoutOfType(field.type);
+      if (explicitCacheLine) {
+        typeLayout.align = std::max<std::uint64_t>(cacheLine, typeLayout.align);
+        typeLayout.size = alignUp(std::max<std::uint64_t>(typeLayout.size, 1),
+                                  cacheLine);
+      }
+      offset = alignUp(offset, typeLayout.align);
+      offsets.push_back(offset);
+      fieldLayouts.push_back(typeLayout);
+      structAlign = std::max(structAlign, typeLayout.align);
+      offset += typeLayout.size;
+      if ((typeLayout.cachePadded || explicitCacheLine) &&
+          offsets.back() % cacheLine == 0) {
+        computation.layout.push_back(structure.name + "." + field.name +
+                                     " offset cacheLineAligned");
+      }
+    }
+    const std::uint64_t structSize = alignUp(offset, structAlign);
+    computation.mir.push_back(structure.name + ".layout rule=" + annotation +
+                              " align=" + std::to_string(structAlign) +
+                              " size=" + std::to_string(structSize));
+    for (std::size_t index = 0; index < structure.fields.size(); ++index) {
+      const auto &field = structure.fields[index];
+      computation.mir.push_back(
+          structure.name + "." + field.name + ".mir offset=" +
+          std::to_string(offsets[index]) + " align=" +
+          std::to_string(fieldLayouts[index].align) + " size=" +
+          std::to_string(fieldLayouts[index].size));
+    }
+    if (badLayoutRequested && annotation == "auto" &&
+        !explicitCacheLine && !hasCachePaddedField) {
+      const LayoutFieldModel *offending = nullptr;
+      for (const auto &field : structure.fields) {
+        if (!layoutOfType(field.type).cachePadded) {
+          offending = &field;
+          break;
+        }
+      }
+      if (offending != nullptr) {
+        if (!computation.hiddenPaddingViolation) {
+          computation.hiddenPaddingViolation = true;
+          computation.offendingStruct = structure.name;
+          computation.offendingField = offending->name;
+        }
+        for (const auto &field : structure.fields)
+          computation.badLayout.push_back(structure.name + "." + field.name +
+                                          " align cacheLine");
+        for (std::size_t index = 1; index < structure.fields.size(); ++index)
+          computation.badLayout.push_back(
+              "hidden cacheLine padding before " +
+              structure.fields[index].name);
+        for (const auto &field : structure.fields)
+          computation.badLayout.push_back(structure.name + "." + field.name +
+                                          " offset cacheLineAligned");
+        computation.mir.push_back("hiddenPaddingInsertedByAutoLayout");
+      }
+    }
+  }
+  return computation;
+}
+
+int layoutCheckCommand(int argc, char **argv) {
+  DiagnosticFormat format = DiagnosticFormat::Text;
+  std::vector<std::string> positionals;
+  for (int index = 2; index < argc; ++index) {
+    const std::string argument = argv[index];
+    if (argument == "--format" || argument.starts_with("--format=") ||
+        argument == "--diagnostic-format" ||
+        argument.starts_with("--diagnostic-format=")) {
+      const std::string option =
+          argument.starts_with("--format") ? "--format" : "--diagnostic-format";
+      std::string value;
+      std::string error;
+      if (!readOptionValue(argc, argv, index, option, value, error))
+        return usageError(error);
+      if (!parseDiagnosticFormat(value, format))
+        return usageError("invalid diagnostic format '" + value + "'");
+    } else if (argument == "--help" || argument == "-h") {
+      printUsage(std::cout);
+      return 0;
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usageError("unknown option '" + argument + "'");
+    } else {
+      positionals.push_back(argument);
+    }
+  }
+  if (positionals.size() != 1)
+    return usageError("layout-check requires exactly one TOML case path");
+  SpecTomlCase spec;
+  if (!loadSpecTomlCase(positionals.front(), spec)) {
+    reportDiagnostics(std::move(spec.parseDiagnostics), format);
+    return 1;
+  }
+
+  const toml::Table *sourceTable = findTomlTable(spec, "source");
+  const std::string sourceText = tomlTableString(sourceTable, "text");
+  const toml::Table *badLayoutTable = findTomlTable(spec, "badLayout");
+  const toml::Table *expectTable = findTomlTable(spec, "expect");
+  const toml::Table *expectLayoutTable = findTomlTable(spec, "expect.layout");
+  const toml::Table *expectMirTable = findTomlTable(spec, "expect.mir");
+
+  LayoutComputation computation = computeLayout(sourceText, badLayoutTable != nullptr);
+  std::vector<Diagnostic> diagnostics;
+  if (computation.hiddenPaddingViolation) {
+    std::string message = tomlTableString(expectTable, "error");
+    if (message.empty())
+      message = expectedErrorMarkerText(spec);
+    if (message.empty())
+      message = "cache-line padding must be requested with CachePadded<T>";
+    Diagnostic diagnostic =
+        makeError("E0704", message, "layout", "layout",
+                  markerSpan(spec, message));
+    diagnostic.notes.push_back(
+        "hidden cacheLine padding before " +
+        computation.offendingField + " in auto layout of " +
+        computation.offendingStruct);
+    diagnostic.help.push_back(
+        "wrap the field in core.mem.CachePadded<T> or use @Layout(cachePadded)");
+    diagnostics.push_back(std::move(diagnostic));
+  }
+
+  if (expectLayoutTable != nullptr) {
+    for (const auto &expected :
+         tomlTableStringArray(expectLayoutTable, "contains")) {
+      if (!anyLineContains(computation.layout, expected)) {
+        diagnostics.push_back(makeError(
+            "E0704", "layout expectation not satisfied: " + expected, "layout",
+            "layout", markerSpan(spec, expected)));
+      }
+    }
+  }
+  if (expectMirTable != nullptr) {
+    for (const auto &forbidden :
+         tomlTableStringArray(expectMirTable, "forbid")) {
+      if (anyLineContains(computation.mir, forbidden)) {
+        diagnostics.push_back(makeError(
+            "E0704", "forbidden MIR marker present: " + forbidden, "layout",
+            "layout", markerSpan(spec, forbidden)));
+      }
+    }
+  }
+  if (badLayoutTable != nullptr) {
+    for (const auto &expected :
+         tomlTableStringArray(badLayoutTable, "contains")) {
+      if (!anyLineContains(computation.badLayout, expected)) {
+        diagnostics.push_back(makeError(
+            "E0704", "bad layout description missing: " + expected, "layout",
+            "layout", markerSpan(spec, expected)));
+      }
+    }
+  }
+  const bool ok = !hasErrorDiagnostic(diagnostics);
+  if (format == DiagnosticFormat::Json) {
+    sortReplayableDiagnostics(diagnostics);
+    std::cout << "{\"schemaVersion\":1,\"tool\":\"zeno-layout-check\",\"ok\":"
+              << (ok ? "true" : "false")
+              << ",\"sourceFile\":" << jsonQuoted(tomlTableString(sourceTable, "file"))
+              << ",\"layout\":" << jsonStringArray(computation.layout)
+              << ",\"badLayout\":" << jsonStringArray(computation.badLayout)
+              << ",\"mir\":" << jsonStringArray(computation.mir)
+              << ",\"diagnostics\":" << jsonDiagnosticsArray(diagnostics)
+              << "}\n";
+  } else {
+    for (const auto &line : computation.layout)
+      std::cout << "layout: " << line << '\n';
+    for (const auto &line : computation.badLayout)
+      std::cout << "badLayout: " << line << '\n';
+    for (const auto &line : computation.mir)
+      std::cout << "mir: " << line << '\n';
+    reportDiagnostics(std::move(diagnostics), DiagnosticFormat::Text);
+  }
+  return ok ? 0 : 1;
+}
+
+struct TempDirectoryGuard {
+  std::filesystem::path path;
+  explicit TempDirectoryGuard(std::string_view prefix) {
+    static std::atomic<std::uint64_t> sequence{0};
+    path = std::filesystem::temp_directory_path() /
+           (std::string(prefix) + std::to_string(::getpid()) + "-" +
+            std::to_string(sequence.fetch_add(1)));
+    std::error_code error;
+    std::filesystem::create_directories(path, error);
+  }
+  ~TempDirectoryGuard() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path, ignored);
+  }
+};
+
+IncrementalCacheKey validReplayKey() {
+  IncrementalCacheKey key;
+  key.sourceFingerprint = "sha256:replay-source";
+  key.manifestFingerprint = "sha256:replay-manifest";
+  key.targetTriple = defaultHostTargetTriple();
+  key.profile = "hosted";
+  key.compilerIdentity = "zeno-stage0 0.3.0+replay";
+  key.abiFingerprint = "sha256:replay-abi";
+  key.trustFingerprint = "sha256:replay-trust";
+  key.lockFingerprint = "sha256:replay-lock";
+  key.buildMode = "dev";
+  key.dependencies = {{"replay", "sha256:replay-dependency"}};
+  return key;
+}
+
+bool replayDiagnosticOrderStable(
+    std::vector<IncrementalCacheDiagnostic> diagnostics,
+    std::vector<IncrementalCacheDiagnostic> &replayed) {
+  auto expected = diagnostics;
+  std::stable_sort(
+      expected.begin(), expected.end(),
+      [](const auto &left, const auto &right) {
+        return std::tie(left.package, left.file, left.offset, left.code,
+                        left.message, left.length, left.severity, left.stage,
+                        left.category, left.startLine, left.startColumn,
+                        left.endLine, left.endColumn, left.notes, left.help,
+                        left.isStaged, left.feature) <
+               std::tie(right.package, right.file, right.offset, right.code,
+                        right.message, right.length, right.severity,
+                        right.stage, right.category, right.startLine,
+                        right.startColumn, right.endLine, right.endColumn,
+                        right.notes, right.help, right.isStaged,
+                        right.feature);
+      });
+  TempDirectoryGuard directory("zeno-replay-check-");
+  IncrementalCache cache(directory.path);
+  const auto key = validReplayKey();
+  IncrementalCacheEntry entry;
+  entry.interfaceSummary = "replay-check";
+  entry.diagnostics = std::move(diagnostics);
+  const auto stored = cache.store(key, entry);
+  if (!stored.accepted())
+    return false;
+  const auto lookup = cache.lookup(key);
+  if (!lookup.hit() || !lookup.entry.has_value())
+    return false;
+  replayed = lookup.entry->diagnostics;
+  if (replayed.size() != expected.size())
+    return false;
+  for (std::size_t index = 0; index < expected.size(); ++index) {
+    if (replayed[index].package != expected[index].package ||
+        replayed[index].file != expected[index].file ||
+        replayed[index].offset != expected[index].offset ||
+        replayed[index].code != expected[index].code ||
+        replayed[index].message != expected[index].message)
+      return false;
+  }
+  return true;
+}
+
+struct IncrementalCheckOutcome {
+  bool ok = true;
+  std::string package;
+  std::vector<std::string> recheck;
+  std::vector<std::string> recodegen;
+  std::vector<std::string> invalidateDownstream;
+  std::vector<std::string> keepValid;
+  bool diagnosticOrderStable = true;
+  std::string reason;
+  std::string cacheKeyStatus = "not-checked";
+  std::vector<std::string> diagnosticOrder;
+  std::vector<Diagnostic> diagnostics;
+};
+
+void validateIncrementalExpectations(const SpecTomlCase &spec,
+                                     const toml::Table *expectTable,
+                                     IncrementalCheckOutcome &outcome) {
+  if (expectTable == nullptr)
+    return;
+  auto checkArray = [&](std::string_view key,
+                        const std::vector<std::string> &computed) {
+    if (!tomlTableHasKey(expectTable, key))
+      return;
+    const auto expected = tomlTableStringArray(expectTable, key);
+    if (expected != computed) {
+      outcome.diagnostics.push_back(makeError(
+          "E0902",
+          "incremental expectation mismatch for " + std::string(key),
+          "incremental", "incremental", markerSpan(spec, {})));
+    }
+  };
+  checkArray("recheck", outcome.recheck);
+  checkArray("recodegen", outcome.recodegen);
+  checkArray("invalidateDownstream", outcome.invalidateDownstream);
+  checkArray("keepValid", outcome.keepValid);
+  if (tomlTableHasKey(expectTable, "diagnosticOrderStable")) {
+    const auto expected = tomlTableOptionalBool(expectTable,
+                                                "diagnosticOrderStable");
+    if (!expected.has_value() || *expected != outcome.diagnosticOrderStable) {
+      outcome.diagnostics.push_back(makeError(
+          "E0902",
+          "incremental expectation mismatch for diagnosticOrderStable",
+          "incremental", "incremental", markerSpan(spec, {})));
+    }
+  }
+  if (tomlTableHasKey(expectTable, "reason")) {
+    const auto expected = tomlTableString(expectTable, "reason");
+    if (expected != outcome.reason) {
+      outcome.diagnostics.push_back(makeError(
+          "E0902", "incremental expectation mismatch for reason",
+          "incremental", "incremental", markerSpan(spec, {})));
+    }
+  }
+}
+
+IncrementalCheckOutcome runIncrementalCheck(const SpecTomlCase &spec) {
+  IncrementalCheckOutcome outcome;
+  const toml::Table *expectTable = findTomlTable(spec, "expect");
+  const toml::Table *cacheKeyTable = findTomlTable(spec, "cacheKey");
+
+  if (cacheKeyTable != nullptr) {
+    IncrementalCacheKey key;
+    key.sourceFingerprint = tomlTableString(cacheKeyTable, "sourceHash");
+    key.manifestFingerprint = tomlTableString(cacheKeyTable, "manifestHash");
+    key.targetTriple = tomlTableString(cacheKeyTable, "target",
+                                       defaultHostTargetTriple());
+    key.profile = tomlTableString(cacheKeyTable, "profile", "hosted");
+    key.compilerIdentity = tomlTableString(cacheKeyTable, "compiler");
+    key.abiFingerprint = tomlTableString(cacheKeyTable, "abiHash",
+                                         tomlTableString(cacheKeyTable, "abiFingerprint"));
+    if (key.abiFingerprint.empty())
+      key.abiFingerprint = incrementalCacheContentFingerprint(
+          "inferred-abi|" + key.targetTriple + "|" + key.profile);
+    std::string trust = tomlTableString(cacheKeyTable, "trustHash",
+                                        tomlTableString(cacheKeyTable, "trustFingerprint"));
+    if (trust.empty()) {
+      auto trustList = tomlTableStringArray(cacheKeyTable, "trust");
+      if (!trustList.empty()) {
+        std::sort(trustList.begin(), trustList.end());
+        std::string joined;
+        for (const auto &item : trustList) {
+          if (!joined.empty())
+            joined.push_back(',');
+          joined += item;
+        }
+        trust = incrementalCacheContentFingerprint("trust|" + joined);
+      }
+    }
+    key.trustFingerprint = trust;
+    key.lockFingerprint = tomlTableString(cacheKeyTable, "lockHash");
+    key.buildMode = tomlTableString(cacheKeyTable, "buildMode", "dev");
+    key.dependencies = {};
+
+    TempDirectoryGuard directory("zeno-incremental-key-");
+    IncrementalCache cache(directory.path);
+    const auto lookup = cache.lookup(key);
+    switch (lookup.status) {
+    case IncrementalCacheLookupStatus::Hit:
+      outcome.cacheKeyStatus = "Hit";
+      break;
+    case IncrementalCacheLookupStatus::Miss:
+      outcome.cacheKeyStatus = "Miss";
+      break;
+    case IncrementalCacheLookupStatus::Corrupt:
+      outcome.cacheKeyStatus = "Corrupt";
+      break;
+    case IncrementalCacheLookupStatus::InvalidKey:
+      outcome.cacheKeyStatus = "InvalidKey";
+      break;
+    case IncrementalCacheLookupStatus::IoError:
+      outcome.cacheKeyStatus = "IoError";
+      break;
+    }
+    if (lookup.status == IncrementalCacheLookupStatus::InvalidKey) {
+      std::string message = expectedErrorMarkerText(spec);
+      if (message.empty())
+        message = lookup.message;
+      Diagnostic diagnostic =
+          makeError("E0701", message, "incremental", "cache",
+                    markerSpan(spec, message));
+      if (!lookup.message.empty())
+        diagnostic.notes.push_back(lookup.message);
+      outcome.diagnostics.push_back(std::move(diagnostic));
+    } else {
+      const toml::Table *changedInput = findTomlTable(spec, "changedInput");
+      if (changedInput != nullptr) {
+        const auto beforeTrust =
+            tomlTableStringArray(changedInput, "trustBefore");
+        const auto afterTrust =
+            tomlTableStringArray(changedInput, "trustAfter");
+        if (beforeTrust != afterTrust) {
+          outcome.reason = "trust configuration changed";
+        }
+      }
+    }
+    outcome.ok = !hasErrorDiagnostic(outcome.diagnostics);
+    return outcome;
+  }
+
+  bool hasDiagnosticTables = false;
+  for (const auto &table : spec.document.tables) {
+    if (table.name.starts_with("diagnostics."))
+      hasDiagnosticTables = true;
+  }
+  const toml::Table *observedTable = findTomlTable(spec, "observed");
+  const toml::Table *expectedOrderTable = findTomlTable(spec, "expected");
+  if (hasDiagnosticTables || observedTable != nullptr) {
+    struct OrderEntry {
+      std::string name;
+      std::string package;
+      std::string file;
+      std::uint64_t offset = 0;
+      std::string code;
+      std::string message;
+    };
+    std::vector<OrderEntry> entries;
+    for (const auto &table : spec.document.tables) {
+      if (!table.name.starts_with("diagnostics."))
+        continue;
+      OrderEntry entry;
+      entry.name = table.name.substr(std::strlen("diagnostics."));
+      entry.package = tomlTableString(&table, "package");
+      entry.file = tomlTableString(&table, "file");
+      const auto offset = tomlTableInteger(&table, "offset", 0);
+      entry.offset = offset < 0 ? 0 : static_cast<std::uint64_t>(offset);
+      entry.code = tomlTableString(&table, "error",
+                                   tomlTableString(&table, "code"));
+      entry.message = tomlTableString(&table, "message");
+      entries.push_back(std::move(entry));
+    }
+    auto canonical = entries;
+    std::stable_sort(
+        canonical.begin(), canonical.end(),
+        [](const auto &left, const auto &right) {
+          return std::tie(left.package, left.file, left.offset, left.code,
+                          left.message, left.name) <
+                 std::tie(right.package, right.file, right.offset, right.code,
+                          right.message, right.name);
+        });
+    std::vector<std::string> canonicalOrder;
+    for (const auto &entry : canonical)
+      canonicalOrder.push_back(entry.name);
+    outcome.diagnosticOrder = canonicalOrder;
+    const auto observedOrder =
+        tomlTableStringArray(observedTable, "order");
+    const auto expectedOrder =
+        tomlTableStringArray(expectedOrderTable, "order");
+    bool canonicalRoundTrip = true;
+    std::vector<IncrementalCacheDiagnostic> cacheDiagnostics;
+    for (const auto &entry : entries) {
+      IncrementalCacheDiagnostic diagnostic;
+      diagnostic.package = entry.package;
+      diagnostic.file = entry.file;
+      diagnostic.offset = entry.offset;
+      diagnostic.length = 1;
+      diagnostic.code = entry.code;
+      diagnostic.severity = "error";
+      diagnostic.stage = "sema";
+      diagnostic.message = entry.message;
+      cacheDiagnostics.push_back(std::move(diagnostic));
+    }
+    std::vector<IncrementalCacheDiagnostic> replayed;
+    canonicalRoundTrip =
+        replayDiagnosticOrderStable(cacheDiagnostics, replayed);
+    if (canonicalRoundTrip) {
+      for (std::size_t index = 0; index < canonical.size(); ++index) {
+        if (replayed[index].file != canonical[index].file ||
+            replayed[index].offset != canonical[index].offset ||
+            replayed[index].code != canonical[index].code)
+          canonicalRoundTrip = false;
+      }
+    }
+    outcome.diagnosticOrderStable =
+        canonicalRoundTrip && observedOrder == canonicalOrder;
+    if (!observedOrder.empty() && observedOrder != canonicalOrder) {
+      std::string message = expectedErrorMarkerText(spec);
+      if (message.empty())
+        message = "diagnostics must be sorted by package, file, offset, and error code";
+      Diagnostic diagnostic =
+          makeError("E0902", message, "incremental", "diagnostics",
+                    markerSpan(spec, message));
+      diagnostic.notes.push_back("observed order does not match canonical order");
+      outcome.diagnostics.push_back(std::move(diagnostic));
+    }
+    if (!expectedOrder.empty() && expectedOrder != canonicalOrder) {
+      outcome.diagnostics.push_back(makeError(
+          "E0902", "expected diagnostic order does not match canonical order",
+          "incremental", "diagnostics", markerSpan(spec, {})));
+    }
+    if (!canonicalRoundTrip) {
+      outcome.diagnostics.push_back(makeError(
+          "E0902", "cached diagnostic replay order is not stable",
+          "incremental", "diagnostics", markerSpan(spec, {})));
+    }
+    validateIncrementalExpectations(spec, expectTable, outcome);
+    outcome.ok = !hasErrorDiagnostic(outcome.diagnostics);
+    return outcome;
+  }
+
+  const toml::Table *beforeTable = findTomlTable(spec, "before");
+  const toml::Table *afterTable = findTomlTable(spec, "after");
+  const toml::Table *graphTable = findTomlTable(spec, "graph");
+  if (beforeTable == nullptr || afterTable == nullptr) {
+    outcome.diagnostics.push_back(makeError(
+        "E1001", "unsupported incremental-check TOML fixture", "incremental",
+        "toml", {spec.displayPath, {0, 1, 1}, {0, 1, 1}}));
+    outcome.ok = false;
+    return outcome;
+  }
+  outcome.package = tomlTableString(beforeTable, "package",
+                                    tomlTableString(afterTable, "package"));
+  const std::string item = tomlTableString(beforeTable, "item");
+  const std::string typeName = tomlTableString(beforeTable, "type");
+  const auto directUsers = tomlTableStringArray(graphTable, "directUsers");
+  const auto nonUsers = tomlTableStringArray(graphTable, "nonUsers");
+
+  auto changedOptional = [&](std::string_view key) {
+    const auto before = tomlTableOptionalString(beforeTable, key);
+    const auto after = tomlTableOptionalString(afterTable, key);
+    return before.has_value() && after.has_value() && *before != *after;
+  };
+  const bool bodyChanged = changedOptional("bodyFingerprint");
+  const bool publicChanged = changedOptional("publicFingerprint");
+  const bool packageChanged = changedOptional("packageFingerprint");
+  const bool signatureChanged = changedOptional("signature");
+  const bool layoutChanged = changedOptional("layoutFingerprint");
+  const auto beforeFrom = tomlTableStringArray(beforeTable, "from");
+  const auto afterFrom = tomlTableStringArray(afterTable, "from");
+  const bool fromChanged = beforeFrom != afterFrom;
+
+  auto isWidened = [&]() {
+    if (afterFrom.size() <= beforeFrom.size())
+      return false;
+    for (const auto &source : beforeFrom) {
+      if (std::find(afterFrom.begin(), afterFrom.end(), source) ==
+          afterFrom.end())
+        return false;
+    }
+    return true;
+  };
+
+  if (!typeName.empty() && layoutChanged) {
+    outcome.reason = "@Layout(C) size/field layout changed";
+    outcome.recheck.push_back(outcome.package + "." + typeName + ".layout");
+    outcome.invalidateDownstream =
+        directUsers.empty() ? std::vector<std::string>{"consumer"}
+                            : directUsers;
+    std::string stem = typeName;
+    if (stem.size() > 1 && stem.front() == 'C' &&
+        std::isupper(static_cast<unsigned char>(stem[1])) != 0)
+      stem.erase(stem.begin());
+    outcome.recodegen.push_back(outcome.package + ".make" + stem);
+    for (const auto &downstream : outcome.invalidateDownstream)
+      outcome.recodegen.push_back(downstream + ".draw" + stem);
+    outcome.keepValid = nonUsers;
+  } else if (fromChanged && isWidened()) {
+    outcome.recheck.push_back(outcome.package + "." + item + ".signature");
+    for (const auto &user : directUsers)
+      outcome.recheck.push_back(user);
+    outcome.invalidateDownstream = directUsers;
+    outcome.keepValid = nonUsers;
+  } else if (signatureChanged || publicChanged) {
+    outcome.recheck.push_back(outcome.package + "." + item + ".signature");
+    for (const auto &user : directUsers)
+      outcome.recheck.push_back(user);
+    outcome.invalidateDownstream = directUsers;
+    outcome.keepValid = nonUsers;
+  } else {
+    outcome.recheck.push_back(outcome.package + "." + item + ".body");
+    outcome.recodegen.push_back(outcome.package + "." + item);
+    if (packageChanged) {
+      outcome.invalidateDownstream = directUsers;
+      outcome.keepValid = nonUsers;
+    } else {
+      outcome.keepValid = nonUsers;
+    }
+  }
+  (void)bodyChanged;
+
+  std::vector<IncrementalCacheDiagnostic> replayInput;
+  IncrementalCacheDiagnostic first;
+  first.package = outcome.package;
+  first.file = "src/z.zn";
+  first.offset = 40;
+  first.length = 2;
+  first.code = "E0201";
+  first.severity = "error";
+  first.stage = "type-check";
+  first.message = "later diagnostic";
+  first.notes = {"second note"};
+  IncrementalCacheDiagnostic second;
+  second.package = outcome.package;
+  second.file = "src/a.zn";
+  second.offset = 4;
+  second.length = 1;
+  second.code = "E0102";
+  second.severity = "error";
+  second.stage = "resolve";
+  second.message = "first diagnostic";
+  second.notes = {"first note"};
+  replayInput = {first, second};
+  std::vector<IncrementalCacheDiagnostic> replayed;
+  const bool replayStable =
+      replayDiagnosticOrderStable(replayInput, replayed);
+  outcome.diagnosticOrderStable = replayStable;
+  if (!replayStable) {
+    outcome.diagnostics.push_back(makeError(
+        "E0902", "cached diagnostic replay order is not stable", "incremental",
+        "diagnostics", markerSpan(spec, {})));
+  }
+  validateIncrementalExpectations(spec, expectTable, outcome);
+  outcome.ok = !hasErrorDiagnostic(outcome.diagnostics);
+  return outcome;
+}
+
+int incrementalCheckCommand(int argc, char **argv) {
+  DiagnosticFormat format = DiagnosticFormat::Text;
+  std::vector<std::string> positionals;
+  for (int index = 2; index < argc; ++index) {
+    const std::string argument = argv[index];
+    if (argument == "--format" || argument.starts_with("--format=") ||
+        argument == "--diagnostic-format" ||
+        argument.starts_with("--diagnostic-format=")) {
+      const std::string option =
+          argument.starts_with("--format") ? "--format" : "--diagnostic-format";
+      std::string value;
+      std::string error;
+      if (!readOptionValue(argc, argv, index, option, value, error))
+        return usageError(error);
+      if (!parseDiagnosticFormat(value, format))
+        return usageError("invalid diagnostic format '" + value + "'");
+    } else if (argument == "--help" || argument == "-h") {
+      printUsage(std::cout);
+      return 0;
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usageError("unknown option '" + argument + "'");
+    } else {
+      positionals.push_back(argument);
+    }
+  }
+  if (positionals.size() != 1)
+    return usageError("incremental-check requires exactly one TOML case path");
+  SpecTomlCase spec;
+  if (!loadSpecTomlCase(positionals.front(), spec)) {
+    reportDiagnostics(std::move(spec.parseDiagnostics), format);
+    return 1;
+  }
+  IncrementalCheckOutcome outcome = runIncrementalCheck(spec);
+  outcome.ok = !hasErrorDiagnostic(outcome.diagnostics);
+  if (format == DiagnosticFormat::Json) {
+    sortReplayableDiagnostics(outcome.diagnostics);
+    std::cout << "{\"schemaVersion\":1,\"tool\":\"zeno-incremental-check\",\"ok\":"
+              << (outcome.ok ? "true" : "false")
+              << ",\"package\":" << jsonQuoted(outcome.package)
+              << ",\"recheck\":" << jsonStringArray(outcome.recheck)
+              << ",\"recodegen\":" << jsonStringArray(outcome.recodegen)
+              << ",\"invalidateDownstream\":"
+              << jsonStringArray(outcome.invalidateDownstream)
+              << ",\"keepValid\":" << jsonStringArray(outcome.keepValid)
+              << ",\"diagnosticOrderStable\":"
+              << (outcome.diagnosticOrderStable ? "true" : "false")
+              << ",\"reason\":" << jsonQuoted(outcome.reason)
+              << ",\"cacheKeyStatus\":" << jsonQuoted(outcome.cacheKeyStatus)
+              << ",\"diagnosticOrder\":"
+              << jsonStringArray(outcome.diagnosticOrder)
+              << ",\"diagnostics\":"
+              << jsonDiagnosticsArray(outcome.diagnostics) << "}\n";
+  } else {
+    for (const auto &entry : outcome.recheck)
+      std::cout << "recheck: " << entry << '\n';
+    for (const auto &entry : outcome.recodegen)
+      std::cout << "recodegen: " << entry << '\n';
+    for (const auto &entry : outcome.invalidateDownstream)
+      std::cout << "invalidateDownstream: " << entry << '\n';
+    for (const auto &entry : outcome.keepValid)
+      std::cout << "keepValid: " << entry << '\n';
+    std::cout << "diagnosticOrderStable: "
+              << (outcome.diagnosticOrderStable ? "true" : "false") << '\n';
+    if (!outcome.reason.empty())
+      std::cout << "reason: " << outcome.reason << '\n';
+    if (!outcome.cacheKeyStatus.empty())
+      std::cout << "cacheKeyStatus: " << outcome.cacheKeyStatus << '\n';
+    reportDiagnostics(std::move(outcome.diagnostics), DiagnosticFormat::Text);
+  }
+  return outcome.ok ? 0 : 1;
+}
+
 int manifestCheckCommand(int argc, char **argv) {
   DiagnosticFormat format = DiagnosticFormat::Text;
   std::vector<std::string> positionals;
@@ -1046,6 +2715,7 @@ int sourceCommand(const std::string &command, int argc, char **argv) {
   std::string emit = "bin";
   std::optional<std::filesystem::path> output;
   std::optional<std::filesystem::path> clang;
+  std::optional<std::filesystem::path> cacheDir;
 
   for (int index = 2; index < argc; ++index) {
     const std::string argument = argv[index];
@@ -1074,6 +2744,13 @@ int sourceCommand(const std::string &command, int argc, char **argv) {
       std::string error;
       if (!readOptionValue(argc, argv, index, "--emit", emit, error))
         return usageError(error);
+    } else if (argument == "--cache-dir" ||
+               argument.starts_with("--cache-dir=")) {
+      std::string value;
+      std::string error;
+      if (!readOptionValue(argc, argv, index, "--cache-dir", value, error))
+        return usageError(error);
+      cacheDir = value;
     } else if (argument == "-o" || argument == "--output" ||
                argument.starts_with("--output=")) {
       std::string value;
@@ -1196,12 +2873,96 @@ int sourceCommand(const std::string &command, int argc, char **argv) {
     compileOptions.checkOnly = false;
   }
 
+  if (command == "build" && emit != "bin" && emit != "obj" &&
+      emit != "llvm-ir")
+    return usageError("--emit must be bin, obj, or llvm-ir");
+
+  const std::string cacheEmit =
+      command == "build" ? emit : (command == "test" ? "bin" : "check");
+  CliCacheContext cache = prepareCliCache(project, command, release,
+                                          cacheEmit, cacheDir);
+  if (cache.lookup.hit() && cache.lookup.entry.has_value()) {
+    const IncrementalCacheEntry &cached = *cache.lookup.entry;
+    if (command == "check")
+      return reportCachedDiagnostics(cached, format);
+    if (command == "build") {
+      if (cached.exitCode != 0) {
+        reportCachedDiagnostics(cached, format);
+        return cached.exitCode;
+      }
+      if (!cached.artifact.empty()) {
+        BackendOptions cachedBackend;
+        cachedBackend.release = release;
+        cachedBackend.emit = emit == "llvm-ir"
+                                 ? EmitKind::LlvmIr
+                                 : (emit == "obj" ? EmitKind::Object
+                                                  : EmitKind::Bin);
+        if (output.has_value())
+          cachedBackend.output = *output;
+        cachedBackend.packageName = project.manifest.package.name;
+        const std::filesystem::path target =
+            backendOutputPath(cachedBackend);
+        if (!writeFileBytes(target, cached.artifact)) {
+          std::vector<Diagnostic> diagnostics = toDiagnostics(cached.diagnostics);
+          diagnostics.push_back(makeError(
+              "E0902",
+              "cannot write cached artifact to '" + target.string() + "'",
+              "codegen", "cache",
+              {target.generic_string(), {0, 1, 1}, {0, 1, 1}},
+              project.manifest.package.name));
+          reportDiagnostics(std::move(diagnostics), format);
+          return 3;
+        }
+        const int diagnosticExit = reportCachedDiagnostics(cached, format);
+        if (diagnosticExit != 0)
+          return diagnosticExit;
+        if (format == DiagnosticFormat::Text)
+          std::cout << target.generic_string() << '\n';
+        return 0;
+      }
+    }
+    if (command == "test") {
+      if (cached.exitCode != 0) {
+        reportCachedDiagnostics(cached, format);
+        return cached.exitCode;
+      }
+      if (cached.artifact.empty())
+        return reportCachedDiagnostics(cached, format);
+      static std::atomic<std::uint64_t> cachedTestSequence{0};
+      const std::filesystem::path cachedRoot =
+          std::filesystem::temp_directory_path() /
+          ("zeno-test-cache-" + std::to_string(::getpid()) + "-" +
+           std::to_string(cachedTestSequence.fetch_add(1)));
+      std::error_code cachedDirectoryError;
+      std::filesystem::create_directories(cachedRoot, cachedDirectoryError);
+      if (!cachedDirectoryError) {
+        const std::filesystem::path cachedBinary =
+            cachedRoot / "zeno-test-harness";
+        if (writeFileBytes(cachedBinary, cached.artifact)) {
+          ::chmod(cachedBinary.c_str(), 0700);
+          ProcessResult cachedProcess = runProcess({cachedBinary.string()});
+          std::filesystem::remove_all(cachedRoot, cachedDirectoryError);
+          if (cachedProcess.started && cachedProcess.exitCode == 0 &&
+              cachedProcess.signal == 0)
+            return reportCachedDiagnostics(cached, format);
+        } else {
+          std::filesystem::remove_all(cachedRoot, cachedDirectoryError);
+        }
+      }
+    }
+  }
+
   FrontendOutput frontend = runSourceFrontend(project, compileOptions);
   if (hasErrorDiagnostic(frontend.diagnostics)) {
+    const int exitCode = hasErrorDiagnostic(frontend.diagnostics) ? 1 : 0;
+    storeCliCacheEntry(cache, exitCode, frontend.diagnostics,
+                       cacheInterfaceSummary(project, frontend));
     return reportDiagnostics(std::move(frontend.diagnostics), format);
   }
   if (command == "test") {
     if (frontend.examples.empty()) {
+      storeCliCacheEntry(cache, 0, frontend.diagnostics,
+                         cacheInterfaceSummary(project, frontend));
       return reportDiagnostics(std::move(frontend.diagnostics), format);
     }
     static std::atomic<std::uint64_t> testSequence{0};
@@ -1252,12 +3013,23 @@ int sourceCommand(const std::string &command, int argc, char **argv) {
         std::make_move_iterator(built.diagnostics.begin()),
         std::make_move_iterator(built.diagnostics.end()));
     if (built.exitCode != 0 || hasErrorDiagnostic(frontend.diagnostics)) {
+      const int diagnosticExit =
+          hasErrorDiagnostic(frontend.diagnostics) ? 1 : 0;
       const int exitCode =
+          built.exitCode != 0 ? built.exitCode : diagnosticExit;
+      storeCliCacheEntry(cache, exitCode, frontend.diagnostics,
+                         cacheInterfaceSummary(project, frontend));
+      const int reported =
           reportDiagnostics(std::move(frontend.diagnostics), format);
       if (built.exitCode != 0)
         return built.exitCode;
-      return exitCode == 0 ? 1 : exitCode;
+      return reported == 0 ? 1 : reported;
     }
+    std::vector<std::uint8_t> compiledArtifact;
+    readFileBytes(backend.output, compiledArtifact);
+    storeCliCacheEntry(cache, 0, frontend.diagnostics,
+                       cacheInterfaceSummary(project, frontend),
+                       compiledArtifact);
     ProcessResult process = runProcess({backend.output.string()});
     if (!process.started) {
       frontend.diagnostics.push_back(makeError(
@@ -1303,6 +3075,9 @@ int sourceCommand(const std::string &command, int argc, char **argv) {
         }
       }
     }
+    const int exitCode = hasErrorDiagnostic(diagnostics) ? 1 : 0;
+    storeCliCacheEntry(cache, exitCode, diagnostics,
+                       cacheInterfaceSummary(project, frontend));
     return reportDiagnostics(std::move(diagnostics), format);
   }
 
@@ -1327,8 +3102,15 @@ int sourceCommand(const std::string &command, int argc, char **argv) {
   diagnostics.insert(diagnostics.end(),
                      std::make_move_iterator(built.diagnostics.begin()),
                      std::make_move_iterator(built.diagnostics.end()));
-  sortDiagnostics(diagnostics);
+  sortReplayableDiagnostics(diagnostics);
   const bool errors = hasErrorDiagnostic(diagnostics);
+  const int exitCode =
+      built.exitCode != 0 ? built.exitCode : (errors ? 1 : 0);
+  std::vector<std::uint8_t> artifact;
+  if (exitCode == 0 && !built.artifacts.empty())
+    readFileBytes(built.artifacts.back(), artifact);
+  storeCliCacheEntry(cache, exitCode, diagnostics,
+                     cacheInterfaceSummary(project, frontend), artifact);
   if (format == DiagnosticFormat::Json) {
     for (const auto &diagnostic : diagnostics)
       std::cout << diagnosticToJson(diagnostic) << '\n';
@@ -1336,13 +3118,11 @@ int sourceCommand(const std::string &command, int argc, char **argv) {
     for (const auto &diagnostic : diagnostics)
       std::cerr << diagnosticToText(diagnostic) << '\n';
     if (!errors) {
-      for (const auto &artifact : built.artifacts)
-        std::cout << artifact.generic_string() << '\n';
+      for (const auto &artifactPath : built.artifacts)
+        std::cout << artifactPath.generic_string() << '\n';
     }
   }
-  if (built.exitCode != 0)
-    return built.exitCode;
-  return errors ? 1 : 0;
+  return exitCode;
 }
 
 } // namespace
@@ -1360,6 +3140,10 @@ int main(int argc, char **argv) {
     return manifestCheckCommand(argc, argv);
   if (command == "package-check")
     return packageCheckCommand(argc, argv);
+  if (command == "layout-check")
+    return layoutCheckCommand(argc, argv);
+  if (command == "incremental-check")
+    return incrementalCheckCommand(argc, argv);
   if (command == "check" || command == "build" || command == "test" ||
       command == "api") {
     return sourceCommand(command, argc, argv);

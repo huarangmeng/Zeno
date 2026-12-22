@@ -1,4 +1,5 @@
 #include "../src/llvm_lowering.h"
+#include "../src/frontend_bridge.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -422,7 +423,7 @@ std::string shellQuote(const fs::path &path) {
   return result;
 }
 
-bool isLlvm21Clang(const fs::path &clang, const fs::path &directory) {
+bool isLlvm22Clang(const fs::path &clang, const fs::path &directory) {
   if (!fs::exists(clang))
     return false;
   const fs::path versionFile = directory / "clang-version.txt";
@@ -433,28 +434,28 @@ bool isLlvm21Clang(const fs::path &clang, const fs::path &directory) {
   std::ifstream input(versionFile);
   const std::string version((std::istreambuf_iterator<char>(input)),
                             std::istreambuf_iterator<char>());
-  return version.find("version 21.") != std::string::npos;
+  return version.find("version 22.") != std::string::npos;
 }
 
-fs::path findLlvm21Clang(const fs::path &directory) {
+fs::path findLlvm22Clang(const fs::path &directory) {
   std::vector<fs::path> candidates;
   if (const char *configured = std::getenv("ZENO_LLVM_CLANG"))
     candidates.emplace_back(configured);
   if (const char *tools = std::getenv("LLVM_TOOLS_BINARY_DIR"))
     candidates.emplace_back(fs::path(tools) / "clang");
-  candidates.emplace_back("/opt/homebrew/opt/llvm@21/bin/clang");
-  candidates.emplace_back("/usr/local/opt/llvm@21/bin/clang");
+  candidates.emplace_back("/opt/homebrew/opt/llvm@22/bin/clang");
+  candidates.emplace_back("/usr/local/opt/llvm@22/bin/clang");
 
-  const fs::path cellar = "/opt/homebrew/Cellar/llvm@21";
+  const fs::path cellar = "/opt/homebrew/Cellar/llvm@22";
   if (fs::exists(cellar)) {
     for (const auto &entry : fs::directory_iterator(cellar))
       candidates.emplace_back(entry.path() / "bin/clang");
   }
   for (const auto &candidate : candidates) {
-    if (isLlvm21Clang(candidate, directory))
+    if (isLlvm22Clang(candidate, directory))
       return candidate;
   }
-  throw TestFailure("LLVM 21 clang was not found in the environment");
+  throw TestFailure("LLVM 22 clang was not found in the environment");
 }
 
 void writeFile(const fs::path &path, std::string_view contents) {
@@ -522,7 +523,7 @@ void testVerifiedLoweringAndMachineCode() {
                              ("zeno-llvm-lowering-" +
                               std::to_string(static_cast<long long>(getpid())));
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path ir = directory / "module.ll";
   const fs::path object = directory / "module.o";
   const fs::path executable = directory / "module-test";
@@ -533,7 +534,7 @@ void testVerifiedLoweringAndMachineCode() {
                               shellQuote(ir) + " -o " + shellQuote(object) +
                               " > " + shellQuote(log) + " 2>&1";
   expect(std::system(compile.c_str()) == 0,
-         "LLVM 21 clang should compile generated IR into an object");
+         "LLVM 22 clang should compile generated IR into an object");
   expect(fs::exists(object) && fs::file_size(object) > 0,
          "LLVM lowering test should produce a non-empty object file");
 
@@ -541,7 +542,7 @@ void testVerifiedLoweringAndMachineCode() {
                            " -o " + shellQuote(executable) + " >> " +
                            shellQuote(log) + " 2>&1";
   expect(std::system(link.c_str()) == 0,
-         "LLVM 21 clang should link the generated object");
+         "LLVM 22 clang should link the generated object");
   const int status = std::system(shellQuote(executable).c_str());
   expect(WIFEXITED(status) && WEXITSTATUS(status) == 13,
          "generated machine code should exit with MIR-computed value 13");
@@ -577,7 +578,7 @@ void testEnumTagPayloadObjectLinkAndRun() {
       ("zeno-llvm-enum-lowering-" +
        std::to_string(static_cast<long long>(getpid())));
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path ir = directory / "enum.ll";
   const fs::path object = directory / "enum.o";
   const fs::path executable = directory / "enum-test";
@@ -588,14 +589,14 @@ void testEnumTagPayloadObjectLinkAndRun() {
                               shellQuote(ir) + " -o " + shellQuote(object) +
                               " > " + shellQuote(log) + " 2>&1";
   expect(std::system(compile.c_str()) == 0,
-         "LLVM 21 clang should compile enum IR into an object");
+         "LLVM 22 clang should compile enum IR into an object");
   expect(fs::exists(object) && fs::file_size(object) > 0,
          "enum lowering should produce a non-empty object file");
   const std::string link = shellQuote(clang) + " " + shellQuote(object) +
                            " -o " + shellQuote(executable) + " >> " +
                            shellQuote(log) + " 2>&1";
   expect(std::system(link.c_str()) == 0,
-         "LLVM 21 clang should link enum machine code");
+         "LLVM 22 clang should link enum machine code");
   const int status = std::system(shellQuote(executable).c_str());
   expect(WIFEXITED(status) && WEXITSTATUS(status) == 45,
          "enum machine code should return None tag + Some tag + payload");
@@ -818,7 +819,7 @@ void testHelloEquivalentLinksRuntimeAndRuns() {
       fs::temp_directory_path() /
       ("zeno-llvm-hello-" + std::to_string(static_cast<long long>(getpid())));
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path executable = directory / "hello";
   const fs::path stdoutPath = directory / "stdout.txt";
   const fs::path stderrPath = directory / "stderr.txt";
@@ -913,7 +914,7 @@ void testCheckedAndWrappingArithmetic() {
       fs::temp_directory_path() /
       ("zeno-llvm-wrap-" + std::to_string(static_cast<long long>(getpid())));
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path executable = directory / "wrap";
   compileAndLink(directory, lowered.ir, clang, executable, false);
   const int status = std::system(shellQuote(executable).c_str());
@@ -1103,7 +1104,7 @@ void testTextAndSliceLowering() {
       fs::temp_directory_path() /
       ("zeno-llvm-slice-" + std::to_string(static_cast<long long>(getpid())));
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path executable = directory / "slice";
   compileAndLink(directory, lowered.ir, clang, executable, false);
   const int status = std::system(shellQuote(executable).c_str());
@@ -1276,7 +1277,7 @@ void testTaggedOptionResultLowering() {
       fs::temp_directory_path() /
       ("zeno-llvm-tagged-" + std::to_string(static_cast<long long>(getpid())));
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path executable = directory / "tagged";
   compileAndLink(directory, lowered.ir, clang, executable, false);
   const int status = std::system(shellQuote(executable).c_str());
@@ -1498,7 +1499,7 @@ void testBoxSharedMutexGuardLowering() {
       ("zeno-llvm-wrapobj-" +
        std::to_string(static_cast<long long>(getpid())));
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path executable = directory / "wrappers";
   compileAndLink(directory, lowered.ir, clang, executable, true);
   const int status = std::system(shellQuote(executable).c_str());
@@ -1547,7 +1548,7 @@ void testExpectFailureTrap() {
       fs::temp_directory_path() /
       ("zeno-llvm-trap-" + std::to_string(static_cast<long long>(getpid())));
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path object = directory / "trap.o";
   writeFile(directory / "trap.ll", lowered.ir);
   const std::string compile = shellQuote(clang) + " -x ir -c " +
@@ -1556,6 +1557,510 @@ void testExpectFailureTrap() {
   expect(std::system(compile.c_str()) == 0 &&
              fs::exists(object) && fs::file_size(object) > 0,
          "trap lowering must compile to a real object");
+  fs::remove_all(directory);
+}
+
+SemanticIrModule makeMutPointerModule() {
+  constexpr HirTypeId i32Type{0};
+  constexpr HirTypeId unitType{1};
+  constexpr HirTypeId counterType{2};
+  constexpr HirDeclarationId counterDecl{0};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "mut_pointer_abi"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {i32Type, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {unitType, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {counterType, span(), HirNamedType{counterDecl, {}}},
+  };
+  module.hir.declarations = {
+      {counterDecl, span(), "Counter",
+       HirStructDeclaration{{}, {{span(), "value", i32Type, 0}}}},
+  };
+  module.hir.patterns = {
+      {HirPatternId{0}, span(), counterType, HirWildcardPattern{}},
+  };
+  module.hir.bodies = {
+      {HirBodyId{0}, span(), {}, std::nullopt},
+      {HirBodyId{1}, span(), {}, std::nullopt},
+  };
+  HirFunction bump;
+  bump.id = HirFunctionId{0};
+  bump.span = span();
+  bump.name = "bump";
+  bump.parameters = {{span(), 0, HirPatternId{0}, counterType, AccessMode::Write}};
+  bump.returnType = unitType;
+  bump.body = HirBodyId{0};
+  bump.abi = HirAbi::Zeno;
+  HirFunction mainFunction;
+  mainFunction.id = HirFunctionId{1};
+  mainFunction.span = span();
+  mainFunction.name = "main";
+  mainFunction.returnType = i32Type;
+  mainFunction.body = HirBodyId{1};
+  mainFunction.abi = HirAbi::C;
+  module.hir.functions = {std::move(bump), std::move(mainFunction)};
+
+  MirFunction bumpMir;
+  bumpMir.hirFunction = HirFunctionId{0};
+  bumpMir.span = span();
+  bumpMir.name = "bump";
+  bumpMir.entry = MirBasicBlockId{0};
+  bumpMir.locals = {
+      local(0, "return", unitType, MirLocalKind::Return),
+      {MirLocalId{1}, span(), "counter", counterType,
+       MirLocalKind::Parameter, OwnershipKind::MutableBorrow, true,
+       std::nullopt},
+  };
+  bumpMir.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {assign(MirLocalId{0},
+               MirUseRvalue{MirConstantOperand{
+                   HirLiteral{span(), unitType, HirUnitValue{}}}})},
+       terminator(MirReturnTerminator{})},
+  };
+  // Overwrite the statement list with the in-place field increment.
+  bumpMir.blocks.front().statements = {
+      assign(MirLocalId{1},
+             MirBinaryRvalue{HirBinaryOperator::Add,
+                             copy(MirLocalId{1}, {MirFieldProjection{0, i32Type}}),
+                             MirConstantOperand{
+                                 HirLiteral{span(), i32Type, std::int64_t{1}}}},
+             {MirFieldProjection{0, i32Type}}),
+      assign(MirLocalId{0},
+             MirUseRvalue{MirConstantOperand{
+                 HirLiteral{span(), unitType, HirUnitValue{}}}}),
+  };
+
+  MirFunction mainMir;
+  mainMir.hirFunction = HirFunctionId{1};
+  mainMir.span = span();
+  mainMir.name = "main";
+  mainMir.entry = MirBasicBlockId{0};
+  mainMir.locals = {
+      local(0, "return", i32Type, MirLocalKind::Return),
+      local(1, "counter", counterType, MirLocalKind::User),
+  };
+  const std::vector<MirProjection> valueField{
+      MirFieldProjection{0, i32Type}};
+  mainMir.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {assign(MirLocalId{1},
+               MirAggregateRvalue{
+                   MirAggregateKind::Struct,
+                   counterDecl,
+                   {},
+                   {MirConstantOperand{
+                       HirLiteral{span(), i32Type, std::int64_t{41}}}}})},
+       terminator(MirCallTerminator{
+           MirFunctionOperand{HirFunctionId{0}, {}},
+           {MirCopyOperand{place(MirLocalId{1}, AccessMode::Write)}},
+           std::nullopt,
+           MirEdge{MirBasicBlockId{1}, MirEdgeKind::Normal}, std::nullopt})},
+      {MirBasicBlockId{1},
+       span(),
+       false,
+       {assign(MirLocalId{0},
+               MirUseRvalue{copy(MirLocalId{1}, valueField)})},
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions = {std::move(bumpMir), std::move(mainMir)};
+  return module;
+}
+
+void testMutParameterPointerAbi() {
+  const SemanticIrModule module = makeMutPointerModule();
+  expect(verifySemanticIr(module).accepted(),
+         "mut parameter pointer ABI MIR must verify");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  if (!lowered.accepted()) {
+    std::string message = "mut parameter module failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("define void @bump(ptr %arg0)") != std::string::npos &&
+             lowered.ir.find("store i32") != std::string::npos,
+         "mut parameters must use a pointer ABI and store through it");
+  expect(lowered.ir.find("call void @bump(ptr %local.") != std::string::npos,
+         "mut call sites must pass the caller storage pointer");
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-mut-abi-" + std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm22Clang(directory);
+  const fs::path executable = directory / "mut";
+  compileAndLink(directory, lowered.ir, clang, executable, false);
+  const int status = std::system(shellQuote(executable).c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 42,
+         "mut parameter call must mutate caller storage in place (41 + 1)");
+  fs::remove_all(directory);
+}
+
+SemanticIrModule makeDynDispatchModule() {
+  constexpr HirTypeId i32Type{0};
+  constexpr HirTypeId unitType{1};
+  constexpr HirTypeId dynType{2};
+  constexpr HirTypeId counterType{3};
+  constexpr HirDeclarationId writerDecl{0};
+  constexpr HirDeclarationId counterDecl{1};
+  SemanticIrModule module;
+  module.hir.span = span();
+  module.hir.path = SymbolPath{{"tests", "dyn_dispatch"}};
+  module.mir.span = module.hir.span;
+  module.mir.path = module.hir.path;
+  module.hir.types = {
+      {i32Type, span(), HirPrimitiveType{HirPrimitiveKind::I32}},
+      {unitType, span(), HirPrimitiveType{HirPrimitiveKind::Unit}},
+      {dynType, span(), HirNamedType{writerDecl, {}}},
+      {counterType, span(), HirNamedType{counterDecl, {}}},
+  };
+  module.hir.declarations = {
+      {writerDecl, span(), "Writer", HirStructDeclaration{}},
+      {counterDecl, span(), "Counter",
+       HirStructDeclaration{{}, {{span(), "value", i32Type, 0}}}},
+  };
+  module.hir.patterns = {
+      {HirPatternId{0}, span(), counterType, HirWildcardPattern{}},
+      {HirPatternId{1}, span(), i32Type, HirWildcardPattern{}},
+      {HirPatternId{2}, span(), dynType, HirWildcardPattern{}},
+      {HirPatternId{3}, span(), i32Type, HirWildcardPattern{}},
+  };
+  module.hir.bodies = {
+      {HirBodyId{0}, span(), {}, std::nullopt},
+      {HirBodyId{1}, span(), {}, std::nullopt},
+      {HirBodyId{2}, span(), {}, std::nullopt},
+  };
+  auto parameter = [&](std::uint32_t localId, HirTypeId type,
+                       AccessMode access, bool isSelf,
+                       HirPatternId pattern) {
+    HirParameter parameter;
+    parameter.span = span();
+    parameter.local = localId;
+    parameter.pattern = pattern;
+    parameter.type = type;
+    parameter.access = access;
+    parameter.isSelf = isSelf;
+    return parameter;
+  };
+  HirFunction iface;
+  iface.id = HirFunctionId{0};
+  iface.span = span();
+  iface.name = "Writer.write";
+  iface.parameters = {parameter(0, dynType, AccessMode::Write, true,
+                                HirPatternId{2}),
+                      parameter(1, i32Type, AccessMode::Read, false,
+                                HirPatternId{3})};
+  iface.returnType = i32Type;
+  iface.abi = HirAbi::Zeno;
+  iface.isExtern = true;
+  iface.isInterfaceMethod = true;
+  HirFunction concrete;
+  concrete.id = HirFunctionId{1};
+  concrete.span = span();
+  concrete.name = "Counter.write";
+  concrete.parameters = {parameter(0, counterType, AccessMode::Write, true,
+                                   HirPatternId{0}),
+                         parameter(1, i32Type, AccessMode::Read, false,
+                                   HirPatternId{1})};
+  concrete.returnType = i32Type;
+  concrete.body = HirBodyId{0};
+  concrete.abi = HirAbi::Zeno;
+  HirFunction relay;
+  relay.id = HirFunctionId{2};
+  relay.span = span();
+  relay.name = "relay";
+  relay.parameters = {parameter(0, dynType, AccessMode::Write, false,
+                                HirPatternId{2}),
+                      parameter(1, i32Type, AccessMode::Read, false,
+                                HirPatternId{3})};
+  relay.returnType = i32Type;
+  relay.body = HirBodyId{1};
+  relay.abi = HirAbi::Zeno;
+  HirFunction mainFunction;
+  mainFunction.id = HirFunctionId{3};
+  mainFunction.span = span();
+  mainFunction.name = "main";
+  mainFunction.returnType = i32Type;
+  mainFunction.body = HirBodyId{2};
+  mainFunction.abi = HirAbi::C;
+  module.hir.functions = {std::move(iface), std::move(concrete),
+                          std::move(relay), std::move(mainFunction)};
+
+  MirFunction concreteMir;
+  concreteMir.hirFunction = HirFunctionId{1};
+  concreteMir.span = span();
+  concreteMir.name = "Counter.write";
+  concreteMir.entry = MirBasicBlockId{0};
+  concreteMir.locals = {
+      local(0, "return", i32Type, MirLocalKind::Return),
+      {MirLocalId{1}, span(), "self", counterType, MirLocalKind::Parameter,
+       OwnershipKind::MutableBorrow, true, std::nullopt},
+      local(2, "value", i32Type, MirLocalKind::Parameter),
+  };
+  const std::vector<MirProjection> counterField{
+      MirFieldProjection{0, i32Type}};
+  concreteMir.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {assign(MirLocalId{1},
+               MirBinaryRvalue{HirBinaryOperator::Add,
+                               copy(MirLocalId{1}, counterField),
+                               copy(MirLocalId{2})},
+               counterField),
+        assign(MirLocalId{0},
+               MirUseRvalue{copy(MirLocalId{1}, counterField)})},
+       terminator(MirReturnTerminator{})},
+  };
+
+  MirFunction relayMir;
+  relayMir.hirFunction = HirFunctionId{2};
+  relayMir.span = span();
+  relayMir.name = "relay";
+  relayMir.entry = MirBasicBlockId{0};
+  relayMir.locals = {
+      local(0, "return", i32Type, MirLocalKind::Return),
+      {MirLocalId{1}, span(), "writer", dynType, MirLocalKind::Parameter,
+       OwnershipKind::MutableBorrow, true, std::nullopt},
+      local(2, "value", i32Type, MirLocalKind::Parameter),
+      local(3, "result", i32Type, MirLocalKind::Temporary),
+  };
+  relayMir.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {},
+       terminator(MirCallTerminator{
+           MirFunctionOperand{HirFunctionId{0}, {}},
+           {MirCopyOperand{place(MirLocalId{1}, AccessMode::Write)},
+            MirCopyOperand{place(MirLocalId{2}, AccessMode::Read)}},
+           place(MirLocalId{3}, AccessMode::Write),
+           MirEdge{MirBasicBlockId{1}, MirEdgeKind::Normal}, std::nullopt})},
+      {MirBasicBlockId{1},
+       span(),
+       false,
+       {assign(MirLocalId{0}, MirUseRvalue{copy(MirLocalId{3})})},
+       terminator(MirReturnTerminator{})},
+  };
+
+  MirFunction mainMir;
+  mainMir.hirFunction = HirFunctionId{3};
+  mainMir.span = span();
+  mainMir.name = "main";
+  mainMir.entry = MirBasicBlockId{0};
+  mainMir.locals = {
+      local(0, "return", i32Type, MirLocalKind::Return),
+      local(1, "counter", counterType, MirLocalKind::User),
+      local(2, "result", i32Type, MirLocalKind::Temporary),
+  };
+  mainMir.blocks = {
+      {MirBasicBlockId{0},
+       span(),
+       false,
+       {assign(MirLocalId{1},
+               MirAggregateRvalue{
+                   MirAggregateKind::Struct,
+                   counterDecl,
+                   {},
+                   {MirConstantOperand{
+                       HirLiteral{span(), i32Type, std::int64_t{5}}}}})},
+       terminator(MirCallTerminator{
+           MirFunctionOperand{HirFunctionId{2}, {}},
+           {MirCopyOperand{place(MirLocalId{1}, AccessMode::Write)},
+            MirConstantOperand{
+                HirLiteral{span(), i32Type, std::int64_t{7}}}},
+           place(MirLocalId{2}, AccessMode::Write),
+           MirEdge{MirBasicBlockId{1}, MirEdgeKind::Normal}, std::nullopt})},
+      {MirBasicBlockId{1},
+       span(),
+       false,
+       {assign(MirLocalId{0}, MirUseRvalue{copy(MirLocalId{2})})},
+       terminator(MirReturnTerminator{})},
+  };
+  module.mir.functions = {std::move(concreteMir), std::move(relayMir),
+                          std::move(mainMir)};
+  return module;
+}
+
+void testDynInterfaceVtableDispatch() {
+  const SemanticIrModule module = makeDynDispatchModule();
+  expect(verifySemanticIr(module).accepted(),
+         "dyn dispatch MIR must verify");
+  const auto lowered = lowerSemanticMirToLlvmIr(module);
+  if (!lowered.accepted()) {
+    std::string message = "dyn dispatch module failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("@.zeno.vtable.Writer.Counter = private constant [1 x "
+                         "ptr] [ptr @Counter.write]") != std::string::npos,
+         "dyn interface must emit a deterministic constant vtable");
+  expect(lowered.ir.find("getelementptr inbounds ptr, ptr") !=
+                 std::string::npos &&
+             lowered.ir.find("load ptr, ptr") != std::string::npos,
+         "dyn dispatch must load the vtable slot through getelementptr");
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-dyn-" + std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path clang = findLlvm22Clang(directory);
+  const fs::path executable = directory / "dyn";
+  compileAndLink(directory, lowered.ir, clang, executable, false);
+  const int status = std::system(shellQuote(executable).c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 12,
+         "dyn vtable call must dispatch Counter.write(7) on count 5 -> 12");
+  fs::remove_all(directory);
+}
+
+fs::path findRepositoryRoot() {
+  std::vector<fs::path> starts;
+  if (const char *configured = std::getenv("ZENO_SOURCE_DIR"))
+    starts.emplace_back(configured);
+  starts.push_back(fs::current_path());
+  const fs::path filePath = fs::absolute(fs::path(__FILE__));
+  if (!filePath.empty())
+    starts.push_back(filePath.parent_path().parent_path().parent_path().parent_path());
+  for (const auto &start : starts) {
+    fs::path current = start;
+    for (int depth = 0; depth < 8; ++depth) {
+      if (fs::exists(current / "lib" / "zeno") &&
+          fs::is_directory(current / "lib" / "zeno"))
+        return current;
+      if (!current.has_parent_path() || current.parent_path() == current)
+        break;
+      current = current.parent_path();
+    }
+  }
+  throw TestFailure("could not locate repository root with lib/zeno");
+}
+
+LlvmLoweringResult lowerSourceText(const fs::path &sourcePath) {
+  const fs::path root = findRepositoryRoot();
+  zeno::stage0::SourceCompileRequest request;
+  request.singleFile = true;
+  request.inputPath = sourcePath;
+  request.builtinLibRoot = root / "lib" / "zeno";
+  zeno::stage0::Manifest manifest;
+  manifest.hasPackageSection = true;
+  manifest.file = sourcePath.generic_string();
+  manifest.package.name = "app";
+  manifest.package.hasName = true;
+  manifest.target.profile = zeno::stage0::TargetProfile::Hosted;
+  manifest.target.profileValid = true;
+  manifest.allocator.defaultEnabled = true;
+  manifest.allocator.symbol = "std.alloc.system";
+  manifest.allocator.hasSymbol = true;
+  manifest.panic.strategy = zeno::stage0::PanicStrategy::Abort;
+  manifest.panic.stack = zeno::stage0::PanicStack::Symbols;
+  manifest.oom.strategy = zeno::stage0::OomStrategy::Abort;
+  request.manifest = std::move(manifest);
+  auto resolved = zeno::stage0::loadAndResolvePackage(request);
+  if (!resolved.accepted()) {
+    std::string message = "source resolution rejected container test:";
+    for (const auto &diagnostic : resolved.diagnostics)
+      message += "\n- " + diagnostic.code + " " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  zeno::stage0::FrontendCompileOptions options;
+  options.buildTestHarness = false;
+  auto lowered = zeno::stage0::lowerResolvedPackage(*resolved.package, options);
+  if (!zeno::stage0::hasErrorDiagnostic(lowered.diagnostics)) {
+    LlvmLoweringResult combined;
+    for (const auto &module : lowered.modules) {
+      LlvmLoweringOptions llvmOptions;
+      llvmOptions.abortOnPanic = true;
+      auto ir = lowerSemanticMirToLlvmIr(module, llvmOptions);
+      if (!ir.accepted())
+        return ir;
+      combined.ir += ir.ir;
+    }
+    return combined;
+  }
+  std::string message = "source lowering rejected container test:";
+  for (const auto &diagnostic : lowered.diagnostics)
+    message += "\n- " + diagnostic.code + " " + diagnostic.message;
+  throw TestFailure(message);
+}
+
+void testSourceContainerAndOsRuntimeShims() {
+  const fs::path directory =
+      fs::temp_directory_path() /
+      ("zeno-llvm-containers-" +
+       std::to_string(static_cast<long long>(getpid())));
+  fs::create_directories(directory);
+  const fs::path sourcePath = directory / "containers.zn";
+  writeFile(sourcePath,
+            R"(use alloc.collections.{Map, Buffer, String}
+use std.fs
+use std.io
+
+fun main() -> I32 {
+    var buffer: Buffer = Buffer.withCapacity(4)
+    buffer.push(65)
+    buffer.push(66)
+    if buffer.len() != 2 {
+        return 1
+    }
+    var text = String.withCapacity(8)
+    text.push("ok")
+    if text.len() != 2 {
+        return 2
+    }
+    if text.view() != "ok" {
+        return 3
+    }
+    var map: Map<U64, U64> = Map.empty()
+    let inserted = map.insert(1, 10)
+    if map.len() != 1 {
+        return 4
+    }
+    let removed = map.remove(1)
+    if map.len() != 0 {
+        return 5
+    }
+    if !fs.exists(".") {
+        return 6
+    }
+    io.println("containers ok")
+    return 0
+}
+)");
+  const auto lowered = lowerSourceText(sourcePath);
+  if (!lowered.accepted()) {
+    std::string message = "container/OS shim module failed LLVM lowering:";
+    for (const auto &diagnostic : lowered.diagnostics)
+      message += "\n- " + diagnostic.message;
+    throw TestFailure(message);
+  }
+  expect(lowered.ir.find("@zeno_stage0_string_buffer_push") !=
+                 std::string::npos &&
+             lowered.ir.find("@zeno_stage0_vector_push") !=
+                 std::string::npos &&
+             lowered.ir.find("@zeno_stage0_hash_map_insert") !=
+                 std::string::npos &&
+             lowered.ir.find("@zeno_stage0_fs_exists") != std::string::npos &&
+             lowered.ir.find("@zeno_stage0_io_write_stdout") !=
+                 std::string::npos,
+         "container and host OS shims must lower to real runtime C calls");
+  const fs::path clang = findLlvm22Clang(directory);
+  const fs::path executable = directory / "containers";
+  const fs::path stdoutPath = directory / "stdout.txt";
+  compileAndLink(directory, lowered.ir, clang, executable, true);
+  const std::string command = shellQuote(executable) + " > " +
+                              shellQuote(stdoutPath) + " 2>/dev/null";
+  const int status = std::system(command.c_str());
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         "linked container/OS shim executable must exit with 0");
+  expect(readFile(stdoutPath) == "containers ok\n",
+         "linked container/OS shim executable must print real stdout");
   fs::remove_all(directory);
 }
 
@@ -1574,6 +2079,9 @@ int main() {
     testBorrowReturnLowersToPointer();
     testBoxSharedMutexGuardLowering();
     testExpectFailureTrap();
+    testMutParameterPointerAbi();
+    testDynInterfaceVtableDispatch();
+    testSourceContainerAndOsRuntimeShims();
   } catch (const std::exception &error) {
     std::cerr << "llvm_lowering_test: FAIL: " << error.what() << '\n';
     return 1;

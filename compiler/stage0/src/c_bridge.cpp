@@ -443,7 +443,7 @@ CBridgeThunkResult generateCBridgeThunk(const CBridgeSignature &signature,
   const std::string externalReturn = tagged ? "void" : internalReturn;
 
   std::ostringstream ir;
-  ir << "; Zeno structured C bridge thunk, LLVM 21 compatible\n";
+  ir << "; Zeno structured C bridge thunk, LLVM 22 compatible\n";
   if (options.emitImplementationDeclaration) {
     ir << "declare " << internalReturn << " "
        << llvmName(signature.implementationSymbol) << "("

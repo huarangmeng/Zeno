@@ -10,7 +10,8 @@
   - tests/spec/manifest-fail/*.toml       zeno manifest-check
   - tests/spec/package-pass/<case>/       zeno package-check
   - tests/spec/package-fail/<case>/       zeno package-check
-  - tests/spec/codegen-* / incremental-*  专用入口未接入时显式标记为 skip
+  - tests/spec/codegen-*/<case>/*.toml     zeno layout-check --format json
+  - tests/spec/incremental-*/<case>/*.toml zeno incremental-check --format json
   - examples/*.zn                         zeno test（hello.zn 额外 build + 运行核对）
 
 脚本只依赖 Python 3 标准库。默认从仓库根解析测试路径，也可用
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
@@ -42,6 +44,8 @@ DIAGNOSTIC_COMMAND_KINDS = {
     "check",
     "manifest-check",
     "package-check",
+    "layout-check",
+    "incremental-check",
 }
 NON_ERROR_SEVERITIES = {"warning", "note", "info", "hint"}
 
@@ -53,10 +57,10 @@ SPEC_CATEGORIES: tuple[tuple[str, str, str], ...] = (
     ("manifest-fail", "toml-file", "fail"),
     ("package-pass", "package-dir", "pass"),
     ("package-fail", "package-dir", "fail"),
-    ("codegen-pass", "case-dir", "pending"),
-    ("codegen-fail", "case-dir", "pending"),
-    ("incremental-pass", "case-dir", "pending"),
-    ("incremental-fail", "case-dir", "pending"),
+    ("codegen-pass", "case-dir", "pass"),
+    ("codegen-fail", "case-dir", "fail"),
+    ("incremental-pass", "case-dir", "pass"),
+    ("incremental-fail", "case-dir", "fail"),
 )
 
 
@@ -440,6 +444,240 @@ def make_command_record(
     )
 
 
+def make_structured_command_record(
+    kind: str,
+    result: ProcessResult,
+) -> tuple[CommandRecord, Optional[dict[str, Any]]]:
+    record = make_command_record(kind, result, parse_json=False)
+    text = result.stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        record.protocol_errors.append(f"{kind}: stdout 为空，期望 JSON 对象")
+        return record, None
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        record.protocol_errors.append(
+            f"{kind}: stdout 不是合法 JSON: {exc.msg}: {text[:160]}"
+        )
+        return record, None
+    if not isinstance(value, dict):
+        record.protocol_errors.append(f"{kind}: stdout 顶层不是 JSON 对象")
+        return record, None
+    version = value.get("schemaVersion")
+    if version != 1:
+        record.protocol_errors.append(
+            f"{kind}: schemaVersion={version!r}，期望 1"
+        )
+    raw_diagnostics = value.get("diagnostics", [])
+    if not isinstance(raw_diagnostics, list):
+        record.protocol_errors.append(f"{kind}: diagnostics 不是数组")
+        return record, value
+    diagnostics: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_diagnostics):
+        if not isinstance(item, dict):
+            record.protocol_errors.append(
+                f"{kind}: diagnostics[{index}] 不是 JSON 对象"
+            )
+            continue
+        diag_version = item.get("schemaVersion")
+        if diag_version is not None and diag_version != 1:
+            record.protocol_errors.append(
+                f"{kind}: diagnostics[{index}].schemaVersion={diag_version!r}，期望 1"
+            )
+        diagnostics.append(item)
+    record.diagnostics = diagnostics
+    return record, value
+
+
+def expected_error_texts(path: Path) -> list[str]:
+    texts: list[str] = []
+    for line in read_source(path).splitlines():
+        index = line.find("expected-error")
+        if index < 0:
+            continue
+        rest = line[index + len("expected-error") :].strip()
+        if rest.startswith("["):
+            close = rest.find("]")
+            if close >= 0:
+                rest = rest[close + 1 :].strip()
+        if rest.startswith(":"):
+            rest = rest[1:].strip()
+        if rest:
+            texts.append(rest)
+    return texts
+
+
+def check_structured_expectations(
+    category: str,
+    toml_path: Path,
+    toml_data: dict[str, Any],
+    result_obj: dict[str, Any],
+    record: CommandRecord,
+    reasons: list[str],
+) -> None:
+    diagnostics = record.diagnostics
+    error_diagnostics = [d for d in diagnostics if is_error_diagnostic(d)]
+    expect = toml_data.get("expect", {})
+    if category == "codegen-pass":
+        layout_lines = [str(line) for line in result_obj.get("layout", [])]
+        mir_lines = [str(line) for line in result_obj.get("mir", [])]
+        for needle in expect.get("layout", {}).get("contains", []):
+            if not any(str(needle) in line for line in layout_lines):
+                reasons.append(f"layout-check: 布局输出缺少 '{needle}'")
+        for forbidden in expect.get("mir", {}).get("forbid", []):
+            if any(str(forbidden) in line for line in mir_lines):
+                reasons.append(f"layout-check: MIR 摘要不应包含 '{forbidden}'")
+    elif category == "codegen-fail":
+        expected_error = expect.get("error")
+        if expected_error:
+            if not any(
+                str(expected_error) in str(d.get("message", ""))
+                for d in error_diagnostics
+            ):
+                reasons.append(
+                    f"layout-check: 缺少错误消息 '{expected_error}'"
+                )
+        layout_lines = [
+            str(line)
+            for line in list(result_obj.get("layout", []))
+            + list(result_obj.get("badLayout", []))
+        ]
+        for needle in toml_data.get("badLayout", {}).get("contains", []):
+            if not any(str(needle) in line for line in layout_lines):
+                reasons.append(f"layout-check: badLayout 输出缺少 '{needle}'")
+        for marker in expected_error_texts(toml_path):
+            if not any(
+                marker in str(d.get("message", "")) for d in error_diagnostics
+            ):
+                reasons.append(
+                    f"layout-check: JSON 诊断未匹配 expected-error '{marker}'"
+                )
+    elif category == "incremental-pass":
+        for key in ("recheck", "recodegen", "invalidateDownstream", "keepValid"):
+            if key not in expect:
+                continue
+            expected_values = [str(item) for item in expect.get(key, [])]
+            actual_values = [str(item) for item in result_obj.get(key, [])]
+            if actual_values != expected_values:
+                reasons.append(
+                    f"incremental-check: {key}={actual_values!r}，期望 {expected_values!r}"
+                )
+        if "diagnosticOrderStable" in expect:
+            expected_stable = bool(expect["diagnosticOrderStable"])
+            actual_stable = bool(result_obj.get("diagnosticOrderStable"))
+            if actual_stable != expected_stable:
+                reasons.append(
+                    "incremental-check: diagnosticOrderStable="
+                    f"{actual_stable!r}，期望 {expected_stable!r}"
+                )
+        if "reason" in expect:
+            expected_reason = str(expect["reason"])
+            actual_reason = str(result_obj.get("reason", ""))
+            if actual_reason != expected_reason:
+                reasons.append(
+                    f"incremental-check: reason={actual_reason!r}，期望 {expected_reason!r}"
+                )
+    elif category == "incremental-fail":
+        markers = expected_error_texts(toml_path)
+        if not markers and not error_diagnostics:
+            reasons.append("incremental-check: 未产生 error 诊断")
+        for marker in markers:
+            if not any(
+                marker in str(d.get("message", "")) for d in error_diagnostics
+            ):
+                reasons.append(
+                    f"incremental-check: JSON 诊断未匹配 expected-error '{marker}'"
+                )
+
+
+def run_structured_case(
+    compiler: str,
+    case: CaseSpec,
+    timeout: float,
+    root: Path,
+) -> CaseResult:
+    reasons: list[str] = []
+    commands: list[CommandRecord] = []
+    subcommand = (
+        "layout-check" if case.category.startswith("codegen") else "incremental-check"
+    )
+    if case.path.is_file():
+        toml_path = case.path
+    elif case.path.is_dir():
+        toml_files = sorted(case.path.glob("*.toml"))
+        if not toml_files:
+            return CaseResult(
+                category=case.category,
+                name=case.name,
+                path=display_path(case.path, root),
+                status="fail",
+                reasons=[f"{subcommand}: 目录内没有 .toml 用例文件"],
+            )
+        toml_path = toml_files[0]
+    else:
+        return CaseResult(
+            category=case.category,
+            name=case.name,
+            path=display_path(case.path, root),
+            status="fail",
+            reasons=[f"{subcommand}: 用例路径不存在"],
+        )
+
+    argv = [
+        compiler,
+        subcommand,
+        compiler_arg(toml_path, root),
+        "--format",
+        "json",
+    ]
+    result = run_command(argv, root, timeout)
+    record, parsed = make_structured_command_record(subcommand, result)
+    commands.append(record)
+
+    err = invocation_error(record)
+    if err is not None:
+        reasons.append(f"{subcommand}: {err}")
+    else:
+        expected_exit = 0 if case.mode == "pass" else 1
+        if record.returncode != expected_exit:
+            suffix = f"; stderr: {record.stderr_tail}" if record.stderr_tail else ""
+            reasons.append(
+                f"{subcommand}: 退出码 {record.returncode}，期望 {expected_exit}{suffix}"
+            )
+        check_protocol(record, reasons)
+        if parsed is None:
+            reasons.append(f"{subcommand}: 缺少结构化 JSON 结果")
+        else:
+            if case.mode == "pass":
+                check_zero_errors(record, reasons)
+            else:
+                errors = [d for d in record.diagnostics if is_error_diagnostic(d)]
+                if not errors:
+                    reasons.append(f"{subcommand}: 未产生 error 诊断")
+            try:
+                toml_data = tomllib.loads(read_source(toml_path))
+            except tomllib.TOMLDecodeError as exc:
+                reasons.append(f"{subcommand}: TOML 解析失败: {exc}")
+            else:
+                check_structured_expectations(
+                    case.category,
+                    toml_path,
+                    toml_data,
+                    parsed,
+                    record,
+                    reasons,
+                )
+
+    return CaseResult(
+        category=case.category,
+        name=case.name,
+        path=display_path(case.path, root),
+        status="pass" if not reasons else "fail",
+        reasons=reasons,
+        commands=commands,
+    )
+
+
 def invocation_error(record: CommandRecord) -> Optional[str]:
     if record.error:
         return record.error
@@ -676,6 +914,13 @@ def execute_case(
 
     if case.category == "examples":
         return run_example_case(compiler, case, timeout, root)
+    if case.category in (
+        "codegen-pass",
+        "codegen-fail",
+        "incremental-pass",
+        "incremental-fail",
+    ):
+        return run_structured_case(compiler, case, timeout, root)
 
     reasons: list[str] = []
     commands: list[CommandRecord] = []
@@ -744,40 +989,6 @@ def discover_cases(
         category_dir = spec_root / category
         if not category_dir.is_dir():
             continue
-        if mode == "pending":
-            pending_reason = (
-                "专用检查入口尚未接入（M2–M4）；TOML 期望断言待 "
-                f"{category} 专用子命令接入后验收"
-            )
-            for entry in sorted(category_dir.iterdir(), key=lambda p: p.name):
-                if entry.is_file() and entry.suffix == ".toml":
-                    cases.append(
-                        CaseSpec(
-                            category=category,
-                            name=entry.name,
-                            path=entry,
-                            mode="pending",
-                            shape="toml-file",
-                            skip_reason=pending_reason,
-                        )
-                    )
-                    continue
-                if not entry.is_dir():
-                    continue
-                toml_files = sorted(entry.glob("*.toml"))
-                if not toml_files:
-                    continue
-                cases.append(
-                    CaseSpec(
-                        category=category,
-                        name=entry.name,
-                        path=entry,
-                        mode="pending",
-                        shape="case-dir",
-                        skip_reason=pending_reason,
-                    )
-                )
-            continue
         if shape in ("zn-file", "toml-file"):
             pattern = "*.zn" if shape == "zn-file" else "*.toml"
             for file_path in sorted(category_dir.glob(pattern), key=lambda p: p.name):
@@ -788,6 +999,32 @@ def discover_cases(
                         path=file_path,
                         mode=mode,
                         shape=shape,
+                    )
+                )
+        elif shape == "case-dir":
+            for entry in sorted(category_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_file() and entry.suffix == ".toml":
+                    cases.append(
+                        CaseSpec(
+                            category=category,
+                            name=entry.name,
+                            path=entry,
+                            mode=mode,
+                            shape="toml-file",
+                        )
+                    )
+                    continue
+                if not entry.is_dir():
+                    continue
+                if not list(entry.glob("*.toml")):
+                    continue
+                cases.append(
+                    CaseSpec(
+                        category=category,
+                        name=entry.name,
+                        path=entry,
+                        mode=mode,
+                        shape="case-dir",
                     )
                 )
         elif shape == "package-dir":
@@ -1115,12 +1352,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("错误: 没有发现可运行的规格/示例用例（检查 --spec-root/--examples-root/--filter）", file=sys.stderr)
         return 2
 
-    results = run_suite(compiler_exe, cases, args.timeout, ROOT)
+    cache_temp: Optional[tempfile.TemporaryDirectory[str]] = None
+    previous_cache_dir = os.environ.get("ZENO_CACHE_DIR")
+    if previous_cache_dir is None:
+        cache_temp = tempfile.TemporaryDirectory(prefix="zeno-spec-cache-")
+        os.environ["ZENO_CACHE_DIR"] = cache_temp.name
+    try:
+        results = run_suite(compiler_exe, cases, args.timeout, ROOT)
 
-    diff_mismatches: list[str] = []
-    if diff_exe is not None:
-        diff_results = run_suite(diff_exe, cases, args.timeout, ROOT)
-        diff_mismatches = compare_suites(results, diff_results)
+        diff_mismatches: list[str] = []
+        if diff_exe is not None:
+            diff_results = run_suite(diff_exe, cases, args.timeout, ROOT)
+            diff_mismatches = compare_suites(results, diff_results)
+    finally:
+        if cache_temp is not None:
+            os.environ.pop("ZENO_CACHE_DIR", None)
+            cache_temp.cleanup()
+        elif previous_cache_dir is not None:
+            os.environ["ZENO_CACHE_DIR"] = previous_cache_dir
 
     report = build_report(
         compiler_display=args.compiler,

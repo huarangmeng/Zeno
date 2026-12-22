@@ -27,7 +27,7 @@ using Bytes = std::vector<std::uint8_t>;
 constexpr std::array<std::uint8_t, 8> kMagic{'Z', 'E', 'N', 'O', 'I', 'C',
                                              '0', '1'};
 constexpr std::uint32_t kKeyFormatVersion = 2;
-constexpr std::uint32_t kEntryFormatVersion = 3;
+constexpr std::uint32_t kEntryFormatVersion = 4;
 constexpr std::uint64_t kMaximumObjectSize = 1024ULL * 1024ULL * 1024ULL;
 
 class Sha256 {
@@ -271,11 +271,18 @@ void canonicalizeDiagnostics(IncrementalCacheEntry &entry) {
   std::stable_sort(entry.diagnostics.begin(), entry.diagnostics.end(),
                    [](const auto &left, const auto &right) {
                      return std::tie(left.package, left.file, left.offset,
-                                     left.length, left.code, left.severity,
-                                     left.stage, left.message, left.notes) <
+                                     left.code, left.message, left.length,
+                                     left.severity, left.stage, left.category,
+                                     left.startLine, left.startColumn,
+                                     left.endLine, left.endColumn, left.notes,
+                                     left.help, left.isStaged, left.feature) <
                             std::tie(right.package, right.file, right.offset,
-                                     right.length, right.code, right.severity,
-                                     right.stage, right.message, right.notes);
+                                     right.code, right.message, right.length,
+                                     right.severity, right.stage,
+                                     right.category, right.startLine,
+                                     right.startColumn, right.endLine,
+                                     right.endColumn, right.notes, right.help,
+                                     right.isStaged, right.feature);
                    });
 }
 
@@ -298,7 +305,29 @@ Bytes encodeObject(const Bytes &key, const IncrementalCacheEntry &entry) {
     appendU64(output, diagnostic.notes.size());
     for (const auto &note : diagnostic.notes)
       appendString(output, note);
+    appendString(output, diagnostic.category);
+    appendU64(output, diagnostic.startLine);
+    appendU64(output, diagnostic.startColumn);
+    appendU64(output, diagnostic.endLine);
+    appendU64(output, diagnostic.endColumn);
+    appendU64(output, diagnostic.labels.size());
+    for (const auto &label : diagnostic.labels) {
+      appendString(output, label.file);
+      appendU64(output, label.offset);
+      appendU64(output, label.length);
+      appendU64(output, label.startLine);
+      appendU64(output, label.startColumn);
+      appendU64(output, label.endLine);
+      appendU64(output, label.endColumn);
+      appendString(output, label.message);
+    }
+    appendU64(output, diagnostic.help.size());
+    for (const auto &help : diagnostic.help)
+      appendString(output, help);
+    appendU32(output, diagnostic.isStaged ? 1U : 0U);
+    appendString(output, diagnostic.feature);
   }
+  appendU32(output, static_cast<std::uint32_t>(entry.exitCode));
   const auto checksum = sha256(output);
   output.insert(output.end(), checksum.begin(), checksum.end());
   return output;
@@ -440,8 +469,58 @@ DecodeStatus decodeObject(std::span<const std::uint8_t> object,
       }
       diagnostic.notes.push_back(std::move(text));
     }
+    std::uint64_t labelCount = 0;
+    if (!decoder.string(diagnostic.category) ||
+        !decoder.u64(diagnostic.startLine) ||
+        !decoder.u64(diagnostic.startColumn) ||
+        !decoder.u64(diagnostic.endLine) ||
+        !decoder.u64(diagnostic.endColumn) ||
+        !decoder.u64(labelCount) || labelCount > decoder.remaining() / 8) {
+      message = "cache diagnostic metadata is truncated";
+      return DecodeStatus::Corrupt;
+    }
+    diagnostic.labels.reserve(static_cast<std::size_t>(labelCount));
+    for (std::uint64_t labelIndex = 0; labelIndex < labelCount; ++labelIndex) {
+      IncrementalCacheDiagnosticLabel label;
+      if (!decoder.string(label.file) || !decoder.u64(label.offset) ||
+          !decoder.u64(label.length) || !decoder.u64(label.startLine) ||
+          !decoder.u64(label.startColumn) || !decoder.u64(label.endLine) ||
+          !decoder.u64(label.endColumn) ||
+          !decoder.string(label.message)) {
+        message = "cache diagnostic label is truncated";
+        return DecodeStatus::Corrupt;
+      }
+      diagnostic.labels.push_back(std::move(label));
+    }
+    std::uint64_t helpCount = 0;
+    if (!decoder.u64(helpCount) || helpCount > decoder.remaining() / 8) {
+      message = "cache diagnostic help count is invalid";
+      return DecodeStatus::Corrupt;
+    }
+    diagnostic.help.reserve(static_cast<std::size_t>(helpCount));
+    for (std::uint64_t helpIndex = 0; helpIndex < helpCount; ++helpIndex) {
+      std::string text;
+      if (!decoder.string(text)) {
+        message = "cache diagnostic help is truncated";
+        return DecodeStatus::Corrupt;
+      }
+      diagnostic.help.push_back(std::move(text));
+    }
+    std::uint32_t staged = 0;
+    if (!decoder.u32(staged) || staged > 1 ||
+        !decoder.string(diagnostic.feature)) {
+      message = "cache diagnostic flags are truncated";
+      return DecodeStatus::Corrupt;
+    }
+    diagnostic.isStaged = staged != 0;
     entry.diagnostics.push_back(std::move(diagnostic));
   }
+  std::uint32_t exitCode = 0;
+  if (!decoder.u32(exitCode)) {
+    message = "cache entry exit code is truncated";
+    return DecodeStatus::Corrupt;
+  }
+  entry.exitCode = static_cast<std::int32_t>(exitCode);
   if (decoder.remaining() != 0) {
     message = "cache object contains trailing data";
     return DecodeStatus::Corrupt;
@@ -634,6 +713,12 @@ std::filesystem::path lockPathFor(const std::filesystem::path &root,
 }
 
 } // namespace
+
+std::string incrementalCacheContentFingerprint(std::string_view content) {
+  return "sha256:" +
+         hex(sha256({reinterpret_cast<const std::uint8_t *>(content.data()),
+                     content.size()}));
+}
 
 IncrementalCache::IncrementalCache(std::filesystem::path root)
     : root_(std::move(root)) {}

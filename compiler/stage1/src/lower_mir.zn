@@ -1,0 +1,2815 @@
+// ============================================================================
+// Stage 1 HIR -> MIR Lowering (pure Zeno)
+// ----------------------------------------------------------------------------
+// Lowers every non-extern HirFunction into a CFG MirFunction:
+//   - flat arena-indexed locals, drop flags and basic blocks
+//   - passByPtr marking for `mut self` / `mut x: T` parameters
+//   - control flow: if/else, while, loop, for (range/slice), match, break,
+//     continue, return, `?` propagation, short-circuit `&&` / `||`
+//   - expressions: literals, locals, constants, arithmetic/bitwise/compare,
+//     assignment and compound assignment, calls/methods/dynamic dispatch/
+//     closures/builtins (expect/panic/sizeOf/alignOf), field/index access,
+//     tuple/array/struct/enum initializers and casts
+//   - deterministic reverse-order Drop terminators on scope exit / early
+//     return using MirDropFlag to skip moved locals
+//   - optional synthesized test harness calling every `isExample` function in
+//     HIR index order
+//
+// All ordering is derived exclusively from Arena indices: no pointer values,
+// timestamps or hash-map iteration influence MIR output.
+// ============================================================================
+
+use core.mem.replace
+use zenoStage1.ast.Visibility
+use zenoStage1.diag.{
+    Diagnostic, ErrorCode, FileId, Position, Span, hasErrorDiagnostic, makeError,
+    makeStagedError,
+}
+use zenoStage1.hir.{
+    HirAbi, HirAccessMode, HirAnnotation, HirAssignOp, HirBinaryOp, HirBody, HirBodyId,
+    HirBuiltinOp, HirBuiltinTypeRole, HirCallKind, HirConstKind, HirConstValue, HirDeclId,
+    HirDeclKind, HirExprId, HirExprKind, HirFnId, HirFunction, HirGenericParam, HirLocalId,
+    HirLocalInfo, HirModule, HirParam, HirPatternId, HirPatternKind, HirPrimitiveKind,
+    HirReturnMode, HirSourcePath, HirStmt, HirStmtKind, HirTrustLevel, HirTypeId, HirTypeKind,
+    HirUnaryOp, HirViewKind, effectNone, emptyHirConstValue, emptyHirExpr, makePrimitiveHirType, noHirBody,
+    noHirDecl, noHirExpr, noHirFn, noHirLocal, noHirPattern, noHirType,
+}
+use zenoStage1.manifest.{PanicStrategy, TargetProfile, zeroSpan}
+use zenoStage1.mir.{
+    MirAggregateKind, MirBlockId, MirDropFlagId, MirFnId, MirFunction, MirLocalId,
+    MirLocalKind, MirLowerOptions, MirLowerResult, MirModule, MirOperand, MirOperandKind,
+    MirOwnershipKind, MirPlace, MirProjection, MirRvalue, MirStmt, MirSwitchTarget,
+    MirTerminator, assignStmt, constOperand, copyOperand, fieldProjection, fnOperand,
+    defaultMirLowerOptions, gotoTerminator, localPlace, makeMirLocal, moveOperand, normalEdge,
+    noMirBlock, noMirDropFlag, noMirFn, noMirLocal, returnTerminator, useRvalue,
+}
+
+// ============================================================================
+// Part 1: Lowering context and deterministic helper structures
+// ============================================================================
+
+struct MirLoopFrame {
+    breakBlock: MirBlockId
+    continueBlock: MirBlockId
+    resultLocal: MirLocalId
+    resultType: HirTypeId
+    localMark: USize
+}
+
+struct MirPatternBinding {
+    mirLocal: MirLocalId
+    source: MirPlace
+    typeId: HirTypeId
+}
+
+struct MirLowerContext {
+    hir: HirModule
+    options: MirLowerOptions
+    module: MirModule
+    diagnostics: Vec<Diagnostic>
+    currentFn: MirFunction
+    currentBlock: MirBlockId
+    currentTerminated: Bool
+    currentHirFn: HirFnId
+    returnLocal: MirLocalId
+    returnType: HirTypeId
+    hirToMirLocal: Vec<MirLocalId>
+    hirToMirFn: Vec<MirFnId>
+    liveLocals: Vec<MirLocalId>
+    scopeStarts: Vec<USize>
+    loops: Vec<MirLoopFrame>
+    tempCounter: USize
+}
+
+fun cloneProjectionAt(source: MirPlace, index: USize) -> MirProjection {
+    let item = source.projections.at(index)
+    return MirProjection {
+        kind: item.kind,
+        fieldIndex: item.fieldIndex,
+        typeId: item.typeId,
+        indexLocal: item.indexLocal,
+        constOffset: item.constOffset,
+        variantDecl: item.variantDecl,
+        variantIndex: item.variantIndex,
+    }
+}
+
+fun cloneMirPlace(source: MirPlace) -> MirPlace {
+    var projections = Vec::<MirProjection>.withCapacity(source.projections.len())
+    for i in 0..source.projections.len() {
+        projections.push(cloneProjectionAt(source, i))
+    }
+    return MirPlace {
+        span: source.span,
+        local: source.local,
+        projections: move projections,
+        access: source.access,
+    }
+}
+
+fun appendPlaceProjection(move base: MirPlace, move projection: MirProjection) -> MirPlace {
+    var out = move base
+    out.projections.push(move projection)
+    return move out
+}
+
+fun appendFieldProjection(move base: MirPlace, fieldIndex: USize, typeId: HirTypeId) -> MirPlace {
+    return appendPlaceProjection(move base, fieldProjection(fieldIndex, typeId))
+}
+
+fun baseRvalue(span: Span) -> MirRvalue {
+    return useRvalue(span, constOperand(span, emptyHirConstValue()))
+}
+
+fun makeNopStmt(span: Span) -> MirStmt {
+    return MirStmt {
+        span: span,
+        kind: .Nop,
+        destination: localPlace(span, noMirLocal, .Write),
+        rvalue: useRvalue(span, constOperand(span, emptyHirConstValue())),
+        local: noMirLocal,
+        dropFlag: noMirDropFlag,
+        flagValue: false,
+    }
+}
+
+fun assignOpToBinary(op: HirAssignOp) -> HirBinaryOp {
+    match op {
+        .Assign => return .Add
+        .Add => return .Add
+        .Subtract => return .Subtract
+        .Multiply => return .Multiply
+        .Divide => return .Divide
+        .Remainder => return .Remainder
+        .AddWrapping => return .AddWrapping
+        .SubtractWrapping => return .SubtractWrapping
+        .MultiplyWrapping => return .MultiplyWrapping
+        .BitAnd => return .BitAnd
+        .BitOr => return .BitOr
+        .BitXor => return .BitXor
+        .ShiftLeft => return .ShiftLeft
+        .ShiftRight => return .ShiftRight
+    }
+    return .Add
+}
+
+// ============================================================================
+// Part 2: Context state management
+// ============================================================================
+
+impl MirLowerContext {
+    fun pushError(mut self, code: ErrorCode, message: Text, category: Text, span: Span) {
+        let diagnostic = makeError(code, message, "mir", category, span)
+        self.diagnostics.push(move diagnostic)
+    }
+
+    fun pushStagedError(mut self, code: ErrorCode, message: Text, category: Text, span: Span, feature: Text) {
+        let diagnostic = makeStagedError(code, message, "mir", category, span, feature)
+        self.diagnostics.push(move diagnostic)
+    }
+
+    fun primitiveOf(self, typeId: HirTypeId) -> HirPrimitiveKind {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return .Unit
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind == HirTypeKind.Primitive {
+            return ty.primitive
+        }
+        return .Unit
+    }
+
+    fun isCopyType(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return true
+        }
+        return self.hir.typeAt(typeId).isCopy
+    }
+
+    fun needsDropType(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return false
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind == HirTypeKind.Primitive {
+            return ty.primitive == .String
+        }
+        if ty.kind == HirTypeKind.Slice || ty.kind == HirTypeKind.MutSlice {
+            return false
+        }
+        if ty.kind == HirTypeKind.Pointer || ty.kind == HirTypeKind.Function {
+            return false
+        }
+        if ty.kind == HirTypeKind.Inferred || ty.kind == HirTypeKind.Error {
+            return false
+        }
+        return !ty.isCopy
+    }
+
+    fun findPrimitiveTypeId(self, primitive: HirPrimitiveKind) -> HirTypeId {
+        for i in 0..self.hir.types.len() {
+            let ty = self.hir.types.at(i)
+            if ty.kind == HirTypeKind.Primitive && ty.primitive == primitive {
+                return ty.id
+            }
+        }
+        return noHirType
+    }
+
+    fun boolTypeId(self) -> HirTypeId {
+        return self.findPrimitiveTypeId(.Bool)
+    }
+
+    fun usizeTypeId(self) -> HirTypeId {
+        return self.findPrimitiveTypeId(.USize)
+    }
+
+    fun i32TypeId(self) -> HirTypeId {
+        return self.findPrimitiveTypeId(.I32)
+    }
+
+    fun nextTempName(mut self) -> String {
+        var name = String.from("_t")
+        name.pushFormat(self.tempCounter)
+        self.tempCounter += 1
+        return move name
+    }
+
+    fun addDropFlagFor(mut self, span: Span, local: MirLocalId, initiallySet: Bool) -> MirDropFlagId {
+        let flagId = self.currentFn.addDropFlag(span, local, initiallySet)
+        var stored = self.currentFn.localMut(local)
+        stored.hasDropFlag = true
+        stored.dropFlag = flagId
+        return flagId
+    }
+
+    fun newTemp(mut self, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let name = self.nextTempName()
+        let copyType = self.isCopyType(typeId)
+        var ownership: MirOwnershipKind = .Owned
+        if copyType {
+            ownership = .Copy
+        }
+        let local = makeMirLocal(
+            noMirLocal,
+            span,
+            name.view(),
+            typeId,
+            .Temporary,
+            ownership,
+            true,
+        )
+        let id = self.currentFn.addLocal(move local)
+        if self.needsDropType(typeId) {
+            let _ = self.addDropFlagFor(span, id, true)
+        }
+        self.liveLocals.push(id)
+        return id
+    }
+
+    fun lookupHirLocal(self, hirLocal: HirLocalId) -> MirLocalId {
+        if hirLocal == noHirLocal || hirLocal >= self.hirToMirLocal.len() {
+            return noMirLocal
+        }
+        return self.hirToMirLocal.at(hirLocal)
+    }
+
+    fun typeOfExpr(self, exprId: HirExprId) -> HirTypeId {
+        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+            return noHirType
+        }
+        return self.hir.expr(exprId).typeId
+    }
+
+    fun typeOfLocal(self, local: MirLocalId) -> HirTypeId {
+        if local == noMirLocal || local >= self.currentFn.locals.len() {
+            return noHirType
+        }
+        return self.currentFn.local(local).typeId
+    }
+
+    fun literalOf(self, exprId: HirExprId) -> HirConstValue {
+        var out = emptyHirConstValue()
+        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+            return move out
+        }
+        let expr = self.hir.expr(exprId)
+        out.kind = expr.literal.kind
+        out.boolValue = expr.literal.boolValue
+        out.intValue = expr.literal.intValue
+        out.uintValue = expr.literal.uintValue
+        out.floatValue = expr.literal.floatValue
+        out.charValue = expr.literal.charValue
+        out.stringValue = String.from(expr.literal.stringValue.view())
+        out.typeId = expr.typeId
+        return move out
+    }
+
+    fun patternLiteralOperand(self, span: Span, patternId: HirPatternId) -> MirOperand {
+        var value = emptyHirConstValue()
+        if patternId != noHirPattern && patternId < self.hir.patterns.len() {
+            let pattern = self.hir.pattern(patternId)
+            value.kind = pattern.literal.kind
+            value.boolValue = pattern.literal.boolValue
+            value.intValue = pattern.literal.intValue
+            value.uintValue = pattern.literal.uintValue
+            value.floatValue = pattern.literal.floatValue
+            value.charValue = pattern.literal.charValue
+            value.stringValue = String.from(pattern.literal.stringValue.view())
+            value.typeId = pattern.typeId
+        }
+        return constOperand(span, move value)
+    }
+
+    fun patternUpperLiteralOperand(self, span: Span, patternId: HirPatternId) -> MirOperand {
+        var value = emptyHirConstValue()
+        if patternId != noHirPattern && patternId < self.hir.patterns.len() {
+            let pattern = self.hir.pattern(patternId)
+            value.kind = pattern.upperLiteral.kind
+            value.boolValue = pattern.upperLiteral.boolValue
+            value.intValue = pattern.upperLiteral.intValue
+            value.uintValue = pattern.upperLiteral.uintValue
+            value.floatValue = pattern.upperLiteral.floatValue
+            value.charValue = pattern.upperLiteral.charValue
+            value.stringValue = String.from(pattern.upperLiteral.stringValue.view())
+            value.typeId = pattern.typeId
+        }
+        return constOperand(span, move value)
+    }
+
+    fun defaultConstOperand(self, span: Span, typeId: HirTypeId) -> MirOperand {
+        var value = emptyHirConstValue()
+        value.typeId = typeId
+        if typeId != noHirType && typeId < self.hir.types.len() {
+            let ty = self.hir.typeAt(typeId)
+            if ty.kind == HirTypeKind.Primitive {
+                match ty.primitive {
+                    .Unit => { value.kind = .Unit }
+                    .Bool => {
+                        value.kind = .Bool
+                        value.boolValue = false
+                    }
+                    .Char => {
+                        value.kind = .Char
+                        value.charValue = 0
+                    }
+                    .I8 | .I16 | .I32 | .I64 | .I128 | .ISize => {
+                        value.kind = .Int
+                        value.intValue = 0
+                    }
+                    .U8 | .U16 | .U32 | .U64 | .U128 | .USize => {
+                        value.kind = .UInt
+                        value.uintValue = 0
+                    }
+                    .F32 | .F64 => {
+                        value.kind = .Float
+                        value.floatValue = 0.0
+                    }
+                    .Text | .String => {
+                        value.kind = .String
+                        value.stringValue = String.empty()
+                    }
+                    .Never => {
+                        value.kind = .Unit
+                    }
+                }
+            } else {
+                value.kind = .Int
+                value.intValue = 0
+            }
+        }
+        return constOperand(span, move value)
+    }
+
+    // ------------------------------------------------------------------
+    // Block / statement / drop helpers
+    // ------------------------------------------------------------------
+
+    fun ensureOpen(mut self, span: Span) {
+        if !self.currentTerminated {
+            return
+        }
+        let blockId = self.currentFn.addBlock(span, false)
+        self.currentBlock = blockId
+        self.currentTerminated = false
+    }
+
+    fun pushStmt(mut self, span: Span, move stmt: MirStmt) {
+        self.ensureOpen(span)
+        let blockId = self.currentBlock
+        var block = self.currentFn.blockMut(blockId)
+        block.statements.push(move stmt)
+    }
+
+    fun terminateCurrent(mut self, span: Span, move term: MirTerminator) {
+        self.ensureOpen(span)
+        let blockId = self.currentBlock
+        var block = self.currentFn.blockMut(blockId)
+        block.terminator = move term
+        self.currentTerminated = true
+    }
+
+    fun terminateGoto(mut self, span: Span, target: MirBlockId) {
+        if self.currentTerminated {
+            return
+        }
+        self.terminateCurrent(span, gotoTerminator(span, target))
+    }
+
+    fun enterBlock(mut self, blockId: MirBlockId) {
+        self.currentBlock = blockId
+        self.currentTerminated = false
+    }
+
+    fun emitStorageLive(mut self, span: Span, local: MirLocalId) {
+        var stmt = makeNopStmt(span)
+        stmt.kind = .StorageLive
+        stmt.local = local
+        self.pushStmt(span, move stmt)
+    }
+
+    fun emitStorageDead(mut self, span: Span, local: MirLocalId) {
+        var stmt = makeNopStmt(span)
+        stmt.kind = .StorageDead
+        stmt.local = local
+        self.pushStmt(span, move stmt)
+    }
+
+    fun emitSetDropFlag(mut self, span: Span, local: MirLocalId, value: Bool) {
+        if local == noMirLocal || local >= self.currentFn.locals.len() {
+            return
+        }
+        let info = self.currentFn.local(local)
+        if !info.hasDropFlag {
+            return
+        }
+        let flagId = info.dropFlag
+        var stmt = makeNopStmt(span)
+        stmt.kind = .SetDropFlag
+        stmt.local = local
+        stmt.dropFlag = flagId
+        stmt.flagValue = value
+        self.pushStmt(span, move stmt)
+    }
+
+    fun markMoved(mut self, span: Span, local: MirLocalId) {
+        self.emitSetDropFlag(span, local, false)
+    }
+
+    fun emitAssign(mut self, span: Span, move destination: MirPlace, move rvalue: MirRvalue) {
+        let stmt = assignStmt(span, move destination, move rvalue)
+        self.pushStmt(span, move stmt)
+    }
+
+    fun emitAssignOperand(mut self, span: Span, local: MirLocalId, move operand: MirOperand) {
+        let rvalue = useRvalue(span, move operand)
+        self.emitAssign(span, localPlace(span, local, .Write), move rvalue)
+        self.emitSetDropFlag(span, local, true)
+    }
+
+    fun emitRvalueToTemp(mut self, span: Span, typeId: HirTypeId, move rvalue: MirRvalue) -> MirLocalId {
+        let temp = self.newTemp(span, typeId)
+        self.emitAssign(span, localPlace(span, temp, .Write), move rvalue)
+        return temp
+    }
+
+    fun emitBinaryOp(
+        mut self,
+        span: Span,
+        typeId: HirTypeId,
+        op: HirBinaryOp,
+        move left: MirOperand,
+        move right: MirOperand,
+    ) -> MirLocalId {
+        var rv = baseRvalue(span)
+        rv.kind = .Binary
+        rv.binaryOp = op
+        rv.operand = move left
+        rv.rhsOperand = move right
+        rv.targetType = typeId
+        return self.emitRvalueToTemp(span, typeId, move rv)
+    }
+
+    fun terminateSwitchBool(mut self, span: Span, move condition: MirOperand, trueBlock: MirBlockId, falseBlock: MirBlockId) {
+        var term = returnTerminator(span)
+        term.kind = .SwitchInt
+        term.discriminant = move condition
+        term.targets.push(MirSwitchTarget {
+            value: 1,
+            target: normalEdge(trueBlock),
+        })
+        term.otherwise = normalEdge(falseBlock)
+        self.terminateCurrent(span, move term)
+    }
+
+    fun terminateSwitchInt(mut self, span: Span, move discriminant: MirOperand, targetValue: I64, matchedBlock: MirBlockId, otherwiseBlock: MirBlockId) {
+        var term = returnTerminator(span)
+        term.kind = .SwitchInt
+        term.discriminant = move discriminant
+        term.targets.push(MirSwitchTarget {
+            value: targetValue,
+            target: normalEdge(matchedBlock),
+        })
+        term.otherwise = normalEdge(otherwiseBlock)
+        self.terminateCurrent(span, move term)
+    }
+
+    fun makeDropTerminator(self, span: Span, local: MirLocalId) -> MirTerminator {
+        var term = returnTerminator(span)
+        term.kind = .Drop
+        term.dropPlace = localPlace(span, local, .Move)
+        let info = self.currentFn.local(local)
+        if info.hasDropFlag {
+            term.hasDropFlag = true
+            term.dropFlag = info.dropFlag
+        }
+        return move term
+    }
+
+    fun collectDropsFrom(self, mark: USize) -> Vec<MirLocalId> {
+        var drops = Vec::<MirLocalId>.withCapacity(8)
+        var index = self.liveLocals.len()
+        while index > mark {
+            index -= 1
+            let local = self.liveLocals.at(index)
+            if self.currentFn.local(local).hasDropFlag {
+                drops.push(local)
+            }
+        }
+        return move drops
+    }
+
+    fun emitDropsAndGoto(mut self, span: Span, move drops: Vec<MirLocalId>, target: MirBlockId) {
+        if self.currentTerminated {
+            return
+        }
+        var index: USize = 0
+        while index < drops.len() {
+            let local = drops.at(index)
+            let nextBlock = self.currentFn.addBlock(span, false)
+            var term = self.makeDropTerminator(span, local)
+            term.next = normalEdge(nextBlock)
+            self.terminateCurrent(span, move term)
+            self.enterBlock(nextBlock)
+            index += 1
+        }
+        self.terminateGoto(span, target)
+    }
+
+    fun emitDropsAndReturn(mut self, span: Span) {
+        if self.currentTerminated {
+            return
+        }
+        let drops = self.collectDropsFrom(0)
+        self.liveLocals.clear()
+        var index: USize = 0
+        while index < drops.len() {
+            let local = drops.at(index)
+            let nextBlock = self.currentFn.addBlock(span, false)
+            var term = self.makeDropTerminator(span, local)
+            term.next = normalEdge(nextBlock)
+            self.terminateCurrent(span, move term)
+            self.enterBlock(nextBlock)
+            index += 1
+        }
+        if self.currentTerminated {
+            self.enterBlock(self.currentFn.addBlock(span, false))
+        }
+        self.terminateCurrent(span, returnTerminator(span))
+    }
+
+    fun pushScope(mut self) {
+        self.scopeStarts.push(self.liveLocals.len())
+    }
+
+    fun popScopeNormal(mut self, span: Span) {
+        if self.scopeStarts.len() == 0 {
+            return
+        }
+        var mark: USize = 0
+        match self.scopeStarts.pop() {
+            Some(value) => {
+                mark = value
+            }
+            None => {}
+        }
+        let drops = self.collectDropsFrom(mark)
+        if self.liveLocals.len() > mark {
+            self.liveLocals.truncate(mark)
+        }
+        if self.currentTerminated {
+            return
+        }
+        if drops.len() > 0 {
+            let cont = self.currentFn.addBlock(span, false)
+            self.emitDropsAndGoto(span, move drops, cont)
+            self.enterBlock(cont)
+        }
+    }
+
+    fun activateBinding(mut self, span: Span, local: MirLocalId) {
+        if local == noMirLocal {
+            return
+        }
+        self.liveLocals.push(local)
+        self.emitStorageLive(span, local)
+    }
+
+    // ------------------------------------------------------------------
+    // Operand / place helpers
+    // ------------------------------------------------------------------
+
+    fun operandForLocal(mut self, span: Span, local: MirLocalId, moveOut: Bool) -> MirOperand {
+        if moveOut {
+            self.markMoved(span, local)
+            return moveOperand(localPlace(span, local, .Move))
+        }
+        return copyOperand(localPlace(span, local, .Read))
+    }
+
+    fun readExprOperand(mut self, exprId: HirExprId) -> MirOperand {
+        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+            let span = self.currentFn.span
+            return self.defaultConstOperand(span, noHirType)
+        }
+        let span = self.hir.expr(exprId).span
+        let kind = self.hir.expr(exprId).kind
+        let access = self.hir.expr(exprId).access
+        let typeId = self.hir.expr(exprId).typeId
+        if kind == HirExprKind.Local {
+            let hirLocal = self.hir.expr(exprId).localId
+            let mirLocal = self.lookupHirLocal(hirLocal)
+            if mirLocal == noMirLocal {
+                self.pushError(.MirVerificationFailed, "local is not mapped during MIR lowering", "lower", span)
+                return self.defaultConstOperand(span, typeId)
+            }
+            return self.operandForLocal(span, mirLocal, access == HirAccessMode.Move)
+        }
+        if kind == HirExprKind.Literal {
+            let value = self.literalOf(exprId)
+            return constOperand(span, move value)
+        }
+        if kind == HirExprKind.FuncRef {
+            let fnId = self.hir.expr(exprId).fnId
+            return fnOperand(span, fnId)
+        }
+        let temp = self.lowerExpr(exprId)
+        if temp == noMirLocal {
+            return self.defaultConstOperand(span, typeId)
+        }
+        self.markMoved(span, temp)
+        return moveOperand(localPlace(span, temp, .Move))
+    }
+
+    fun loadPlaceToTemp(mut self, span: Span, move place: MirPlace, typeId: HirTypeId) -> MirLocalId {
+        let temp = self.newTemp(span, typeId)
+        let operand = copyOperand(move place)
+        let rvalue = useRvalue(span, move operand)
+        self.emitAssign(span, localPlace(span, temp, .Write), move rvalue)
+        return temp
+    }
+
+    fun lowerPlace(mut self, exprId: HirExprId) -> MirPlace {
+        let fallback = self.currentFn.span
+        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+            return localPlace(fallback, noMirLocal, .Write)
+        }
+        let span = self.hir.expr(exprId).span
+        let kind = self.hir.expr(exprId).kind
+        let typeId = self.hir.expr(exprId).typeId
+        let access = self.hir.expr(exprId).access
+        if kind == HirExprKind.Local {
+            let hirLocal = self.hir.expr(exprId).localId
+            let mirLocal = self.lookupHirLocal(hirLocal)
+            if mirLocal == noMirLocal {
+                self.pushError(.MirVerificationFailed, "local is not mapped during MIR lowering", "lower", span)
+                return localPlace(span, noMirLocal, .Write)
+            }
+            return localPlace(span, mirLocal, access)
+        }
+        if kind == HirExprKind.Field {
+            let baseExpr = self.hir.expr(exprId).lhs
+            let fieldIndex = self.hir.expr(exprId).indexValue
+            var base = self.lowerPlace(baseExpr)
+            let projected = appendFieldProjection(move base, fieldIndex, typeId)
+            var out = move projected
+            out.span = span
+            out.access = access
+            return move out
+        }
+        if kind == HirExprKind.Index {
+            let baseExpr = self.hir.expr(exprId).lhs
+            let indexExpr = self.hir.expr(exprId).rhs
+            let base = self.lowerPlace(baseExpr)
+            var projection = MirProjection {
+                kind: .Index,
+                fieldIndex: 0,
+                typeId: typeId,
+                indexLocal: noMirLocal,
+                constOffset: 0,
+                variantDecl: noHirDecl,
+                variantIndex: 0,
+            }
+            let indexKind = self.hir.expr(indexExpr).kind
+            if indexKind == HirExprKind.Literal {
+                let literal = self.literalOf(indexExpr)
+                if literal.kind == HirConstKind.UInt {
+                    projection.kind = .ConstantIndex
+                    projection.constOffset = literal.uintValue
+                } else {
+                    projection.kind = .ConstantIndex
+                    if literal.intValue >= 0 {
+                        projection.constOffset = literal.intValue as U64
+                    }
+                }
+            } else {
+                let indexLocal = self.lowerExpr(indexExpr)
+                projection.kind = .Index
+                projection.indexLocal = indexLocal
+            }
+            var out = appendPlaceProjection(move base, move projection)
+            out.span = span
+            out.access = access
+            return move out
+        }
+        if kind == HirExprKind.Unary && self.hir.expr(exprId).unaryOp == HirUnaryOp.Dereference {
+            let baseExpr = self.hir.expr(exprId).lhs
+            let base = self.lowerPlace(baseExpr)
+            let projection = MirProjection {
+                kind: .Deref,
+                fieldIndex: 0,
+                typeId: typeId,
+                indexLocal: noMirLocal,
+                constOffset: 0,
+                variantDecl: noHirDecl,
+                variantIndex: 0,
+            }
+            var out = appendPlaceProjection(move base, move projection)
+            out.span = span
+            out.access = access
+            return move out
+        }
+        let temp = self.lowerExpr(exprId)
+        return localPlace(span, temp, .Write)
+    }
+
+    // ------------------------------------------------------------------
+    // Function lowering
+    // ------------------------------------------------------------------
+
+    fun predeclareLocals(mut self, hirFnId: HirFnId) {
+        let count = self.hir.function(hirFnId).locals.len()
+        self.hirToMirLocal.clear()
+        for i in 0..count {
+            self.hirToMirLocal.push(noMirLocal)
+        }
+        var index: USize = 0
+        while index < count {
+            let info = self.hir.function(hirFnId).locals.at(index)
+            let localSpan = info.span
+            let localHirId = info.id
+            let localName = String.from(info.name.view())
+            let localType = info.typeId
+            let localMutable = info.isMutable
+            let localIsParam = info.isParam
+            let localIsSelf = info.isSelf
+            let localAccess = info.access
+            let localView = info.viewKind
+            var kind: MirLocalKind = .User
+            var ownership: MirOwnershipKind = .Owned
+            var mutableStorage = localMutable
+            var passByPtr = false
+            if localIsParam || localIsSelf {
+                kind = .Parameter
+                if localAccess == HirAccessMode.Move {
+                    ownership = .Owned
+                    mutableStorage = true
+                } else if localAccess == HirAccessMode.BorrowMutable ||
+                    localAccess == HirAccessMode.Write ||
+                    localAccess == HirAccessMode.ReadWrite {
+                    ownership = .MutableBorrow
+                    mutableStorage = true
+                    passByPtr = true
+                } else if localAccess == HirAccessMode.BorrowShared {
+                    ownership = .SharedBorrow
+                } else {
+                    if self.isCopyType(localType) {
+                        ownership = .Copy
+                    } else {
+                        ownership = .SharedBorrow
+                    }
+                }
+            } else {
+                if self.isCopyType(localType) {
+                    ownership = .Copy
+                } else {
+                    ownership = .Owned
+                }
+            }
+            var ml = makeMirLocal(
+                noMirLocal,
+                localSpan,
+                localName.view(),
+                localType,
+                kind,
+                ownership,
+                mutableStorage,
+            )
+            ml.passByPtr = passByPtr
+            ml.viewKind = localView
+            let mirLocalId = self.currentFn.addLocal(move ml)
+            if self.needsDropType(localType) && ownership == MirOwnershipKind.Owned {
+                let initiallySet = kind == MirLocalKind.Parameter
+                let _ = self.addDropFlagFor(localSpan, mirLocalId, initiallySet)
+            }
+            if localHirId < self.hirToMirLocal.len() {
+                self.hirToMirLocal.replaceAt(localHirId, mirLocalId)
+            }
+            if kind == MirLocalKind.Parameter {
+                self.liveLocals.push(mirLocalId)
+            }
+            index += 1
+        }
+        // Ensure every HirParam has a mapped MirLocal even if its local id was
+        // not included in HirFunction.locals.
+        let paramCount = self.hir.function(hirFnId).params.len()
+        var pIndex: USize = 0
+        while pIndex < paramCount {
+            let pSpan = self.hir.function(hirFnId).params.at(pIndex).span
+            let pLocal = self.hir.function(hirFnId).params.at(pIndex).localId
+            let pName = String.from(self.hir.function(hirFnId).params.at(pIndex).name.view())
+            let pType = self.hir.function(hirFnId).params.at(pIndex).typeId
+            let pAccess = self.hir.function(hirFnId).params.at(pIndex).access
+            let pIsSelf = self.hir.function(hirFnId).params.at(pIndex).isSelf
+            if pLocal != noHirLocal {
+                while self.hirToMirLocal.len() <= pLocal {
+                    self.hirToMirLocal.push(noMirLocal)
+                }
+                if self.hirToMirLocal.at(pLocal) == noMirLocal {
+                    var pOwnership: MirOwnershipKind = .Owned
+                    var pMutable = true
+                    var pByPtr = false
+                    if pAccess == HirAccessMode.Move {
+                        pOwnership = .Owned
+                    } else if pAccess == HirAccessMode.BorrowMutable ||
+                        pAccess == HirAccessMode.Write ||
+                        pAccess == HirAccessMode.ReadWrite {
+                        pOwnership = .MutableBorrow
+                        pByPtr = true
+                    } else if pAccess == HirAccessMode.BorrowShared {
+                        pOwnership = .SharedBorrow
+                    } else {
+                        if self.isCopyType(pType) {
+                            pOwnership = .Copy
+                        } else {
+                            pOwnership = .SharedBorrow
+                        }
+                    }
+                    var pLocalInfo = makeMirLocal(
+                        noMirLocal,
+                        pSpan,
+                        pName.view(),
+                        pType,
+                        .Parameter,
+                        pOwnership,
+                        pMutable,
+                    )
+                    pLocalInfo.passByPtr = pByPtr
+                    let newId = self.currentFn.addLocal(move pLocalInfo)
+                    if self.needsDropType(pType) && pOwnership == MirOwnershipKind.Owned {
+                        let _ = self.addDropFlagFor(pSpan, newId, true)
+                    }
+                    self.hirToMirLocal.replaceAt(pLocal, newId)
+                    self.liveLocals.push(newId)
+                }
+            }
+            let _ = pIsSelf
+            pIndex += 1
+        }
+    }
+
+    fun finishCurrentFunction(mut self, hirFnId: HirFnId, span: Span) {
+        let placeholder = MirFunction.new(noHirFn, span, "", "")
+        let finished = replace(mut self.currentFn, move placeholder)
+        let mirId = self.module.addFunction(move finished)
+        if hirFnId < self.hirToMirFn.len() {
+            self.hirToMirFn.replaceAt(hirFnId, mirId)
+        }
+    }
+
+    fun lowerOneFunction(mut self, hirFnId: HirFnId) {
+        let fnSpan = self.hir.function(hirFnId).span
+        let fnName = String.from(self.hir.function(hirFnId).name.view())
+        var symbolName = String.from(self.hir.function(hirFnId).llvmSymbol.view())
+        if symbolName.len() == 0 {
+            symbolName = String.from(self.hir.function(hirFnId).qualifiedName.view())
+        }
+        if symbolName.len() == 0 {
+            symbolName = String.from(fnName.view())
+        }
+        let isExtern = self.hir.function(hirFnId).isExtern
+        let hasBody = self.hir.function(hirFnId).hasBody
+        let isAsync = self.hir.function(hirFnId).isAsync
+        let effects = self.hir.function(hirFnId).effects
+        let trustLevel = self.hir.function(hirFnId).trustLevel
+        let returnType = self.hir.function(hirFnId).returnType
+        var fnItem = MirFunction.new(hirFnId, fnSpan, fnName.view(), symbolName.view())
+        fnItem.isExtern = isExtern || !hasBody
+        fnItem.isAsync = isAsync
+        fnItem.effects = effects
+        fnItem.trustLevel = trustLevel
+        self.currentFn = move fnItem
+        self.currentHirFn = hirFnId
+        self.currentBlock = noMirBlock
+        self.currentTerminated = false
+        self.liveLocals.clear()
+        self.scopeStarts.clear()
+        self.loops.clear()
+        self.tempCounter = 0
+
+        if isAsync {
+            self.pushStagedError(
+                .AsyncLoweringUnsupported,
+                "async function lowering is not implemented in stage1",
+                "async",
+                fnSpan,
+                "async-lowering",
+            )
+            self.currentFn.isExtern = true
+            self.finishCurrentFunction(hirFnId, fnSpan)
+            return
+        }
+        if isExtern || !hasBody {
+            self.currentFn.isExtern = true
+            self.finishCurrentFunction(hirFnId, fnSpan)
+            return
+        }
+
+        self.returnType = returnType
+        let returnCopy = self.isCopyType(returnType)
+        var returnOwnership: MirOwnershipKind = .Owned
+        if returnCopy {
+            returnOwnership = .Copy
+        }
+        let retLocal = self.currentFn.addLocal(makeMirLocal(
+            noMirLocal,
+            fnSpan,
+            "_0",
+            returnType,
+            .Return,
+            returnOwnership,
+            true,
+        ))
+        self.returnLocal = retLocal
+
+        self.predeclareLocals(hirFnId)
+        self.pushScope()
+
+        let entry = self.currentFn.addBlock(fnSpan, false)
+        self.enterBlock(entry)
+
+        let bodyId = self.hir.function(hirFnId).bodyId
+        if bodyId != noHirBody && bodyId < self.hir.bodies.len() {
+            self.pushScope()
+            self.lowerBodyInto(bodyId, self.returnLocal)
+            self.popScopeNormal(fnSpan)
+        } else {
+            if !self.currentTerminated {
+                let operand = self.defaultConstOperand(fnSpan, returnType)
+                self.emitAssignOperand(fnSpan, self.returnLocal, move operand)
+            }
+        }
+        if !self.currentTerminated {
+            self.emitDropsAndReturn(fnSpan)
+        }
+        self.popScopeNormal(fnSpan)
+        self.finishCurrentFunction(hirFnId, fnSpan)
+    }
+
+    fun synthesizeTestHarness(mut self) {
+        let span = self.module.span
+        var fnItem = MirFunction.new(noHirFn, span, "main", "zeno.test.harness")
+        let retType = self.usizeTypeId()
+        let retLocal = fnItem.addLocal(makeMirLocal(
+            noMirLocal,
+            span,
+            "_0",
+            noHirType,
+            .Return,
+            .Copy,
+            true,
+        ))
+        let entry = fnItem.addBlock(span, false)
+        fnItem.entryBlock = entry
+        self.currentFn = move fnItem
+        self.currentBlock = entry
+        self.currentTerminated = false
+        self.liveLocals.clear()
+        self.scopeStarts.clear()
+        self.loops.clear()
+        self.tempCounter = 0
+        self.returnLocal = retLocal
+        self.returnType = noHirType
+
+        let fnCount = self.hir.functions.len()
+        for i in 0..fnCount {
+            if self.hir.functions.at(i).isExample {
+                let exampleFn = self.hir.functions.at(i).id
+                let callSpan = self.hir.functions.at(i).span
+                let nextBlock = self.currentFn.addBlock(callSpan, false)
+                var term = returnTerminator(callSpan)
+                term.kind = .Call
+                term.callee = fnOperand(callSpan, exampleFn)
+                term.hasDestination = false
+                term.next = normalEdge(nextBlock)
+                self.terminateCurrent(callSpan, move term)
+                self.enterBlock(nextBlock)
+            }
+        }
+        if !self.currentTerminated {
+            let zero = self.defaultConstOperand(span, retType)
+            self.emitAssignOperand(span, self.returnLocal, move zero)
+            self.terminateCurrent(span, returnTerminator(span))
+        }
+        let placeholder = MirFunction.new(noHirFn, span, "", "")
+        let finished = replace(mut self.currentFn, move placeholder)
+        let mirId = self.module.addFunction(move finished)
+        self.module.hasEntryFn = true
+        self.module.entryFn = mirId
+    }
+
+    // ------------------------------------------------------------------
+    // Body and statement lowering
+    // ------------------------------------------------------------------
+
+    fun lowerBodyInto(mut self, bodyId: HirBodyId, destLocal: MirLocalId) {
+        if bodyId == noHirBody || bodyId >= self.hir.bodies.len() {
+            return
+        }
+        let stmtCount = self.hir.body(bodyId).statements.len()
+        var index: USize = 0
+        while index < stmtCount {
+            let span = self.hir.body(bodyId).statements.at(index).span
+            let stmtKind = self.hir.body(bodyId).statements.at(index).kind
+            let patternId = self.hir.body(bodyId).statements.at(index).pattern
+            let typeId = self.hir.body(bodyId).statements.at(index).typeId
+            let exprId = self.hir.body(bodyId).statements.at(index).expr
+            let isMutable = self.hir.body(bodyId).statements.at(index).isMutable
+            if stmtKind == HirStmtKind.Let || stmtKind == HirStmtKind.Const {
+                self.lowerLetStatement(span, patternId, exprId, typeId, isMutable)
+            } else if exprId != noHirExpr {
+                let _ = self.lowerExpr(exprId)
+            }
+            index += 1
+        }
+        let hasTail = self.hir.body(bodyId).hasTail
+        let tailExpr = self.hir.body(bodyId).tailExpr
+        if self.currentTerminated {
+            return
+        }
+        if hasTail && tailExpr != noHirExpr {
+            if destLocal != noMirLocal {
+                let operand = self.readExprOperand(tailExpr)
+                self.emitAssignOperand(self.hir.body(bodyId).span, destLocal, move operand)
+            } else {
+                let _ = self.lowerExpr(tailExpr)
+            }
+        } else if destLocal != noMirLocal {
+            let destType = self.typeOfLocal(destLocal)
+            let operand = self.defaultConstOperand(self.hir.body(bodyId).span, destType)
+            self.emitAssignOperand(self.hir.body(bodyId).span, destLocal, move operand)
+        }
+    }
+
+    fun lowerScopedBody(mut self, bodyId: HirBodyId, destLocal: MirLocalId) {
+        let span = self.hir.body(bodyId).span
+        self.pushScope()
+        self.lowerBodyInto(bodyId, destLocal)
+        self.popScopeNormal(span)
+    }
+
+    fun lowerLetStatement(mut self, span: Span, patternId: HirPatternId, exprId: HirExprId, typeId: HirTypeId, isMutable: Bool) {
+        let _ = isMutable
+        if patternId == noHirPattern || patternId >= self.hir.patterns.len() {
+            if exprId != noHirExpr {
+                let _ = self.lowerExpr(exprId)
+            }
+            return
+        }
+        let patternKind = self.hir.pattern(patternId).kind
+        let subPattern = self.hir.pattern(patternId).subpattern
+        if patternKind == HirPatternKind.Binding && subPattern == noHirPattern {
+            let hirLocal = self.hir.pattern(patternId).localId
+            let mirLocal = self.lookupHirLocal(hirLocal)
+            if mirLocal == noMirLocal {
+                self.pushError(.MirVerificationFailed, "let binding local is not mapped", "lower", span)
+                if exprId != noHirExpr {
+                    let _ = self.lowerExpr(exprId)
+                }
+                return
+            }
+            self.activateBinding(span, mirLocal)
+            if exprId != noHirExpr {
+                let operand = self.readExprOperand(exprId)
+                self.emitAssignOperand(span, mirLocal, move operand)
+            }
+            return
+        }
+        if exprId != noHirExpr {
+            let sourceLocal = self.lowerExpr(exprId)
+            let sourceType = self.typeOfExpr(exprId)
+            let basePlace = localPlace(span, sourceLocal, .Read)
+            self.lowerIrrefutablePattern(patternId, basePlace, sourceType)
+        } else {
+            self.lowerIrrefutablePattern(patternId, localPlace(span, noMirLocal, .Read), typeId)
+        }
+    }
+
+    fun lowerIrrefutablePattern(mut self, patternId: HirPatternId, basePlace: MirPlace, baseType: HirTypeId) {
+        if patternId == noHirPattern || patternId >= self.hir.patterns.len() {
+            return
+        }
+        let span = self.hir.pattern(patternId).span
+        let kind = self.hir.pattern(patternId).kind
+        if kind == HirPatternKind.Wildcard {
+            return
+        }
+        if kind == HirPatternKind.Binding {
+            let hirLocal = self.hir.pattern(patternId).localId
+            let mirLocal = self.lookupHirLocal(hirLocal)
+            if mirLocal != noMirLocal {
+                self.activateBinding(span, mirLocal)
+                let isCopy = self.isCopyType(baseType)
+                if isCopy {
+                    let operand = copyOperand(cloneMirPlace(basePlace))
+                    self.emitAssignOperand(span, mirLocal, move operand)
+                } else {
+                    let operand = moveOperand(cloneMirPlace(basePlace))
+                    self.emitAssignOperand(span, mirLocal, move operand)
+                    if basePlace.projections.len() == 0 && basePlace.local != noMirLocal {
+                        self.markMoved(span, basePlace.local)
+                    }
+                }
+            }
+            let subPattern = self.hir.pattern(patternId).subpattern
+            if subPattern != noHirPattern {
+                self.lowerIrrefutablePattern(subPattern, basePlace, baseType)
+            }
+            return
+        }
+        if kind == HirPatternKind.Or {
+            if self.hir.pattern(patternId).elements.len() > 0 {
+                let first = self.hir.pattern(patternId).elements.at(0)
+                self.lowerIrrefutablePattern(first, basePlace, baseType)
+            }
+            return
+        }
+        if kind == HirPatternKind.Variant {
+            let variantIndex = self.hir.pattern(patternId).variantIndex
+            let declId = self.hir.pattern(patternId).declId
+            var downcast = MirProjection {
+                kind: .Downcast,
+                fieldIndex: 0,
+                typeId: baseType,
+                indexLocal: noMirLocal,
+                constOffset: 0,
+                variantDecl: declId,
+                variantIndex: variantIndex as U32,
+            }
+            let payloadPlace = appendPlaceProjection(cloneMirPlace(basePlace), move downcast)
+            let elemCount = self.hir.pattern(patternId).elements.len()
+            var i: USize = 0
+            while i < elemCount {
+                let sub = self.hir.pattern(patternId).elements.at(i)
+                let subType = self.hir.pattern(sub).typeId
+                let fieldPlace = appendFieldProjection(cloneMirPlace(payloadPlace), i, subType)
+                self.lowerIrrefutablePattern(sub, fieldPlace, subType)
+                i += 1
+            }
+            let namedCount = self.hir.pattern(patternId).fields.len()
+            var k: USize = 0
+            while k < namedCount {
+                let fieldIndex = self.hir.pattern(patternId).fields.at(k).fieldIndex
+                let sub = self.hir.pattern(patternId).fields.at(k).pattern
+                let subType = self.hir.pattern(sub).typeId
+                let fieldPlace = appendFieldProjection(cloneMirPlace(payloadPlace), fieldIndex, subType)
+                self.lowerIrrefutablePattern(sub, fieldPlace, subType)
+                k += 1
+            }
+            return
+        }
+        if kind == HirPatternKind.Tuple {
+            let elemCount = self.hir.pattern(patternId).elements.len()
+            var i: USize = 0
+            while i < elemCount {
+                let sub = self.hir.pattern(patternId).elements.at(i)
+                let subType = self.hir.pattern(sub).typeId
+                let fieldPlace = appendFieldProjection(cloneMirPlace(basePlace), i, subType)
+                self.lowerIrrefutablePattern(sub, fieldPlace, subType)
+                i += 1
+            }
+            return
+        }
+        if kind == HirPatternKind.Struct {
+            let fieldCount = self.hir.pattern(patternId).fields.len()
+            var i: USize = 0
+            while i < fieldCount {
+                let fieldIndex = self.hir.pattern(patternId).fields.at(i).fieldIndex
+                let sub = self.hir.pattern(patternId).fields.at(i).pattern
+                let subType = self.hir.pattern(sub).typeId
+                let fieldPlace = appendFieldProjection(cloneMirPlace(basePlace), fieldIndex, subType)
+                self.lowerIrrefutablePattern(sub, fieldPlace, subType)
+                i += 1
+            }
+            return
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Expression lowering dispatch
+    // ------------------------------------------------------------------
+
+    fun lowerExpr(mut self, exprId: HirExprId) -> MirLocalId {
+        let fallback = self.currentFn.span
+        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+            self.pushError(.MirVerificationFailed, "missing HIR expression during MIR lowering", "lower", fallback)
+            return self.newTemp(fallback, noHirType)
+        }
+        let span = self.hir.expr(exprId).span
+        let typeId = self.hir.expr(exprId).typeId
+        let kind = self.hir.expr(exprId).kind
+        match kind {
+            .Literal => {
+                let temp = self.newTemp(span, typeId)
+                let value = self.literalOf(exprId)
+                let operand = constOperand(span, move value)
+                self.emitAssignOperand(span, temp, move operand)
+                return temp
+            }
+            .Local => {
+                let hirLocal = self.hir.expr(exprId).localId
+                let mirLocal = self.lookupHirLocal(hirLocal)
+                if mirLocal != noMirLocal {
+                    return mirLocal
+                }
+                let temp = self.newTemp(span, typeId)
+                let fallbackValue = self.defaultConstOperand(span, typeId)
+                self.emitAssignOperand(span, temp, move fallbackValue)
+                return temp
+            }
+            .GlobalConst | .StaticRef => {
+                return self.lowerDeclValue(span, typeId, exprId)
+            }
+            .FuncRef => {
+                let temp = self.newTemp(span, typeId)
+                let fnId = self.hir.expr(exprId).fnId
+                let operand = fnOperand(span, fnId)
+                let rvalue = useRvalue(span, move operand)
+                self.emitAssign(span, localPlace(span, temp, .Write), move rvalue)
+                return temp
+            }
+            .Unary => {
+                return self.lowerUnaryExpr(exprId, span, typeId)
+            }
+            .Binary => {
+                return self.lowerBinaryExpr(exprId, span, typeId)
+            }
+            .Assign => {
+                return self.lowerAssignExpr(exprId, span, typeId)
+            }
+            .Call => {
+                return self.lowerCallExpr(exprId, span, typeId)
+            }
+            .Field => {
+                return self.lowerFieldExpr(exprId, span, typeId)
+            }
+            .Index => {
+                return self.lowerIndexExpr(exprId, span, typeId)
+            }
+            .Tuple | .Array | .StructInit | .EnumInit | .TableInit | .Closure => {
+                return self.lowerAggregateExpr(exprId, span, typeId)
+            }
+            .Cast => {
+                let inner = self.hir.expr(exprId).lhs
+                let operand = self.readExprOperand(inner)
+                var rv = baseRvalue(span)
+                rv.kind = .Cast
+                rv.operand = move operand
+                rv.targetType = typeId
+                return self.emitRvalueToTemp(span, typeId, move rv)
+            }
+            .Borrow => {
+                let inner = self.hir.expr(exprId).lhs
+                let access = self.hir.expr(exprId).access
+                let target = self.lowerExpr(inner)
+                var rv = baseRvalue(span)
+                rv.kind = .Borrow
+                rv.borrowAccess = access
+                rv.place = localPlace(span, target, access)
+                rv.targetType = typeId
+                return self.emitRvalueToTemp(span, typeId, move rv)
+            }
+            .Block => {
+                let bodyId = self.hir.expr(exprId).bodyId
+                let result = self.newTemp(span, typeId)
+                self.lowerScopedBody(bodyId, result)
+                return result
+            }
+            .If => {
+                return self.lowerIfExpr(exprId, span, typeId)
+            }
+            .Match => {
+                return self.lowerMatchExpr(exprId, span, typeId)
+            }
+            .Loop => {
+                return self.lowerLoopExpr(exprId, span, typeId)
+            }
+            .While => {
+                return self.lowerWhileExpr(exprId, span, typeId)
+            }
+            .For => {
+                return self.lowerForExpr(exprId, span, typeId)
+            }
+            .Break => {
+                let valueExpr = self.hir.expr(exprId).lhs
+                self.lowerBreakExpr(span, valueExpr)
+                return noMirLocal
+            }
+            .Continue => {
+                self.lowerContinueExpr(span)
+                return noMirLocal
+            }
+            .Return => {
+                let valueExpr = self.hir.expr(exprId).lhs
+                self.lowerReturnExpr(span, valueExpr)
+                return noMirLocal
+            }
+            .Try => {
+                return self.lowerTryExpr(exprId, span, typeId)
+            }
+            .Await => {
+                self.pushStagedError(
+                    .AsyncLoweringUnsupported,
+                    "await lowering is not implemented in stage1",
+                    "async",
+                    span,
+                    "async-lowering",
+                )
+                let inner = self.hir.expr(exprId).lhs
+                if inner != noHirExpr {
+                    return self.lowerExpr(inner)
+                }
+                return self.newTemp(span, typeId)
+            }
+            .IsPattern => {
+                return self.lowerIsPatternExpr(exprId, span, typeId)
+            }
+            .StringInterp => {
+                let count = self.hir.expr(exprId).args.len()
+                for i in 0..count {
+                    let argExpr = self.hir.expr(exprId).args.at(i)
+                    let _ = self.lowerExpr(argExpr)
+                }
+                let temp = self.newTemp(span, typeId)
+                let emptyText = self.defaultConstOperand(span, typeId)
+                self.emitAssignOperand(span, temp, move emptyText)
+                return temp
+            }
+            .Error => {
+                let temp = self.newTemp(span, typeId)
+                let operand = self.defaultConstOperand(span, typeId)
+                self.emitAssignOperand(span, temp, move operand)
+                return temp
+            }
+        }
+        return self.newTemp(span, typeId)
+    }
+
+    fun lowerDeclValue(mut self, span: Span, typeId: HirTypeId, exprId: HirExprId) -> MirLocalId {
+        let declId = self.hir.expr(exprId).declId
+        if declId != noHirDecl && declId < self.hir.decls.len() {
+            let decl = self.hir.decl(declId)
+            if decl.kind == HirDeclKind.Const && decl.initExpr != noHirExpr && decl.initExpr != exprId {
+                let initId = decl.initExpr
+                let value = self.lowerExpr(initId)
+                if value != noMirLocal {
+                    return value
+                }
+            }
+        }
+        let temp = self.newTemp(span, typeId)
+        let operand = self.defaultConstOperand(span, typeId)
+        self.emitAssignOperand(span, temp, move operand)
+        return temp
+    }
+
+    fun lowerUnaryExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let operandExpr = self.hir.expr(exprId).lhs
+        let op = self.hir.expr(exprId).unaryOp
+        let operand = self.readExprOperand(operandExpr)
+        var rv = baseRvalue(span)
+        rv.kind = .Unary
+        rv.unaryOp = op
+        rv.operand = move operand
+        rv.targetType = typeId
+        return self.emitRvalueToTemp(span, typeId, move rv)
+    }
+
+    fun lowerBinaryExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let op = self.hir.expr(exprId).binaryOp
+        let leftExpr = self.hir.expr(exprId).lhs
+        let rightExpr = self.hir.expr(exprId).rhs
+        if op == HirBinaryOp.LogicalAnd || op == HirBinaryOp.LogicalOr {
+            return self.lowerShortCircuit(span, typeId, op == HirBinaryOp.LogicalOr, leftExpr, rightExpr)
+        }
+        let left = self.readExprOperand(leftExpr)
+        let right = self.readExprOperand(rightExpr)
+        return self.emitBinaryOp(span, typeId, op, move left, move right)
+    }
+
+    fun lowerShortCircuit(mut self, span: Span, typeId: HirTypeId, isOr: Bool, leftExpr: HirExprId, rightExpr: HirExprId) -> MirLocalId {
+        let result = self.newTemp(span, typeId)
+        let rightBlock = self.currentFn.addBlock(span, false)
+        let shortBlock = self.currentFn.addBlock(span, false)
+        let endBlock = self.currentFn.addBlock(span, false)
+        let left = self.readExprOperand(leftExpr)
+        var falseValue = emptyHirConstValue()
+        falseValue.kind = .Bool
+        falseValue.boolValue = false
+        var trueValue = emptyHirConstValue()
+        trueValue.kind = .Bool
+        trueValue.boolValue = true
+        if isOr {
+            self.terminateSwitchBool(span, move left, shortBlock, rightBlock)
+            self.enterBlock(shortBlock)
+            let shortOperand = constOperand(span, move trueValue)
+            self.emitAssignOperand(span, result, move shortOperand)
+            self.terminateGoto(span, endBlock)
+        } else {
+            self.terminateSwitchBool(span, move left, rightBlock, shortBlock)
+            self.enterBlock(shortBlock)
+            let shortOperand = constOperand(span, move falseValue)
+            self.emitAssignOperand(span, result, move shortOperand)
+            self.terminateGoto(span, endBlock)
+        }
+        self.enterBlock(rightBlock)
+        let right = self.readExprOperand(rightExpr)
+        self.emitAssignOperand(span, result, move right)
+        self.terminateGoto(span, endBlock)
+        self.enterBlock(endBlock)
+        return result
+    }
+
+    fun lowerAssignExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let lhsExpr = self.hir.expr(exprId).lhs
+        let rhsExpr = self.hir.expr(exprId).rhs
+        let op = self.hir.expr(exprId).assignOp
+        let place = self.lowerPlace(lhsExpr)
+        if op == HirAssignOp.Assign {
+            let operand = self.readExprOperand(rhsExpr)
+            let rvalue = useRvalue(span, move operand)
+            self.emitAssign(span, cloneMirPlace(place), move rvalue)
+            if place.local != noMirLocal {
+                self.emitSetDropFlag(span, place.local, true)
+            }
+            return self.newTemp(span, typeId)
+        }
+        let current = copyOperand(cloneMirPlace(place))
+        let rhs = self.readExprOperand(rhsExpr)
+        let binaryOp = assignOpToBinary(op)
+        let valueLocal = self.emitBinaryOp(span, typeId, binaryOp, move current, move rhs)
+        self.markMoved(span, valueLocal)
+        let resultOperand = moveOperand(localPlace(span, valueLocal, .Move))
+        let rvalue = useRvalue(span, move resultOperand)
+        self.emitAssign(span, cloneMirPlace(place), move rvalue)
+        if place.local != noMirLocal {
+            self.emitSetDropFlag(span, place.local, true)
+        }
+        let temp = self.newTemp(span, typeId)
+        let load = copyOperand(cloneMirPlace(place))
+        let loadRv = useRvalue(span, move load)
+        self.emitAssign(span, localPlace(span, temp, .Write), move loadRv)
+        return temp
+    }
+
+    fun lowerCallExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let callKind = self.hir.expr(exprId).callKind
+        let fnId = self.hir.expr(exprId).fnId
+        let builtinOp = self.hir.expr(exprId).builtinOp
+        let receiverExpr = self.hir.expr(exprId).lhs
+        let declId = self.hir.expr(exprId).declId
+        let variantIndex = self.hir.expr(exprId).indexValue
+        if callKind == HirCallKind.StructCtor || callKind == HirCallKind.EnumVariantCtor {
+            return self.lowerConstructorCall(span, typeId, callKind, declId, variantIndex, exprId)
+        }
+        if callKind == HirCallKind.Builtin {
+            return self.lowerBuiltinCall(span, typeId, builtinOp, exprId)
+        }
+        if callKind == HirCallKind.DynamicDispatch {
+            let result = self.newTemp(span, typeId)
+            let receiver = self.readExprOperand(receiverExpr)
+            let arguments = self.lowerCallArgs(exprId)
+            let nextBlock = self.currentFn.addBlock(span, false)
+            var term = returnTerminator(span)
+            term.kind = .DynamicCall
+            term.callee = move receiver
+            term.args = move arguments
+            term.vtableSlot = variantIndex
+            term.hasDestination = true
+            term.destination = localPlace(span, result, .Write)
+            term.next = normalEdge(nextBlock)
+            self.terminateCurrent(span, move term)
+            self.enterBlock(nextBlock)
+            self.emitSetDropFlag(span, result, true)
+            return result
+        }
+        if callKind == HirCallKind.Indirect || callKind == HirCallKind.Closure {
+            let result = self.newTemp(span, typeId)
+            var callee = self.defaultConstOperand(span, noHirType)
+            if receiverExpr != noHirExpr {
+                callee = self.readExprOperand(receiverExpr)
+            }
+            let arguments = self.lowerCallArgs(exprId)
+            let nextBlock = self.currentFn.addBlock(span, false)
+            var term = returnTerminator(span)
+            term.kind = .IndirectCall
+            term.callee = move callee
+            term.args = move arguments
+            term.hasDestination = true
+            term.destination = localPlace(span, result, .Write)
+            term.next = normalEdge(nextBlock)
+            self.terminateCurrent(span, move term)
+            self.enterBlock(nextBlock)
+            self.emitSetDropFlag(span, result, true)
+            return result
+        }
+        if fnId == noHirFn {
+            let result = self.newTemp(span, typeId)
+            let callee = self.readExprOperand(receiverExpr)
+            let arguments = self.lowerCallArgs(exprId)
+            let nextBlock = self.currentFn.addBlock(span, false)
+            var term = returnTerminator(span)
+            term.kind = .IndirectCall
+            term.callee = move callee
+            term.args = move arguments
+            term.hasDestination = true
+            term.destination = localPlace(span, result, .Write)
+            term.next = normalEdge(nextBlock)
+            self.terminateCurrent(span, move term)
+            self.enterBlock(nextBlock)
+            self.emitSetDropFlag(span, result, true)
+            return result
+        }
+        let result = self.newTemp(span, typeId)
+        var arguments = Vec::<MirOperand>.withCapacity(self.hir.expr(exprId).args.len() + 1)
+        if callKind == HirCallKind.Method && receiverExpr != noHirExpr {
+            arguments.push(self.readExprOperand(receiverExpr))
+        }
+        let loweredArgs = self.lowerCallArgs(exprId)
+        for i in 0..loweredArgs.len() {
+            arguments.push(moveOperandFrom(loweredArgs.at(i)))
+        }
+        let nextBlock = self.currentFn.addBlock(span, false)
+        var term = returnTerminator(span)
+        term.kind = .Call
+        term.callee = fnOperand(span, fnId)
+        term.args = move arguments
+        term.hasDestination = true
+        term.destination = localPlace(span, result, .Write)
+        term.next = normalEdge(nextBlock)
+        self.terminateCurrent(span, move term)
+        self.enterBlock(nextBlock)
+        self.emitSetDropFlag(span, result, true)
+        return result
+    }
+
+    fun lowerCallArgs(mut self, exprId: HirExprId) -> Vec<MirOperand> {
+        let count = self.hir.expr(exprId).args.len()
+        var operands = Vec::<MirOperand>.withCapacity(count)
+        var i: USize = 0
+        while i < count {
+            let argExpr = self.hir.expr(exprId).args.at(i)
+            operands.push(self.readExprOperand(argExpr))
+            i += 1
+        }
+        return move operands
+    }
+
+    fun lowerConstructorCall(mut self, span: Span, typeId: HirTypeId, callKind: HirCallKind, declId: HirDeclId, variantIndex: USize, exprId: HirExprId) -> MirLocalId {
+        let operands = self.lowerCallArgs(exprId)
+        var rv = baseRvalue(span)
+        rv.kind = .Aggregate
+        rv.aggregateKind = .Struct
+        if callKind == HirCallKind.EnumVariantCtor {
+            rv.aggregateKind = .EnumVariant
+            rv.variantIndex = variantIndex as U32
+            rv.discriminant = variantIndex as U32
+        }
+        rv.declId = declId
+        rv.fields = move operands
+        rv.targetType = typeId
+        return self.emitRvalueToTemp(span, typeId, move rv)
+    }
+
+    fun lowerBuiltinCall(mut self, span: Span, typeId: HirTypeId, builtinOp: HirBuiltinOp, exprId: HirExprId) -> MirLocalId {
+        if builtinOp == HirBuiltinOp.SizeOf || builtinOp == HirBuiltinOp.AlignOf {
+            var queriedType = self.hir.expr(exprId).targetType
+            if self.hir.expr(exprId).genericArgs.len() > 0 {
+                queriedType = self.hir.expr(exprId).genericArgs.at(0).typeId
+            }
+            var value = emptyHirConstValue()
+            value.kind = .Unit
+            value.typeId = queriedType
+            var rv = baseRvalue(span)
+            rv.kind = .Len
+            rv.operand = constOperand(span, move value)
+            if builtinOp == HirBuiltinOp.AlignOf {
+                rv.discriminant = 1
+            } else {
+                rv.discriminant = 0
+            }
+            rv.targetType = typeId
+            return self.emitRvalueToTemp(span, typeId, move rv)
+        }
+        if builtinOp == HirBuiltinOp.Panic {
+            let message = self.callMessageText(exprId, "panic")
+            let temp = self.newTemp(span, typeId)
+            var term = returnTerminator(span)
+            term.kind = .Panic
+            term.panicMessage = String.from(message.view())
+            self.terminateCurrent(span, move term)
+            return temp
+        }
+        if builtinOp == HirBuiltinOp.Expect || builtinOp == HirBuiltinOp.Assert {
+            let argCount = self.hir.expr(exprId).args.len()
+            let result = self.newTemp(span, typeId)
+            if argCount == 0 {
+                return result
+            }
+            let conditionExpr = self.hir.expr(exprId).args.at(0)
+            let condition = self.readExprOperand(conditionExpr)
+            let okBlock = self.currentFn.addBlock(span, false)
+            let failBlock = self.currentFn.addBlock(span, false)
+            self.terminateSwitchBool(span, move condition, okBlock, failBlock)
+            self.enterBlock(failBlock)
+            let message = self.callMessageText(exprId, "expect failed")
+            var term = returnTerminator(span)
+            term.kind = .Panic
+            term.panicMessage = String.from(message.view())
+            self.terminateCurrent(span, move term)
+            self.enterBlock(okBlock)
+            return result
+        }
+        let fnId = self.hir.expr(exprId).fnId
+        if fnId != noHirFn {
+            let result = self.newTemp(span, typeId)
+            let arguments = self.lowerCallArgs(exprId)
+            let nextBlock = self.currentFn.addBlock(span, false)
+            var term = returnTerminator(span)
+            term.kind = .Call
+            term.callee = fnOperand(span, fnId)
+            term.args = move arguments
+            term.hasDestination = true
+            term.destination = localPlace(span, result, .Write)
+            term.next = normalEdge(nextBlock)
+            self.terminateCurrent(span, move term)
+            self.enterBlock(nextBlock)
+            self.emitSetDropFlag(span, result, true)
+            return result
+        }
+        let result = self.newTemp(span, typeId)
+        let operand = self.defaultConstOperand(span, typeId)
+        self.emitAssignOperand(span, result, move operand)
+        return result
+    }
+
+    fun callMessageText(self, exprId: HirExprId, fallback: Text) -> String {
+        let count = self.hir.expr(exprId).args.len()
+        var start: USize = 0
+        let builtinOp = self.hir.expr(exprId).builtinOp
+        if builtinOp == HirBuiltinOp.Panic && count > 0 {
+            start = 0
+        } else if count > 1 {
+            start = 1
+        } else {
+            return String.from(fallback)
+        }
+        let messageExpr = self.hir.expr(exprId).args.at(start)
+        if self.hir.expr(messageExpr).kind == HirExprKind.Literal {
+            let literal = self.hir.expr(messageExpr).literal
+            if literal.kind == HirConstKind.String {
+                return String.from(literal.stringValue.view())
+            }
+        }
+        return String.from(fallback)
+    }
+
+    fun lowerFieldExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let baseExpr = self.hir.expr(exprId).lhs
+        let fieldIndex = self.hir.expr(exprId).indexValue
+        let baseLocal = self.lowerExpr(baseExpr)
+        let place = appendFieldProjection(localPlace(span, baseLocal, .Read), fieldIndex, typeId)
+        let temp = self.newTemp(span, typeId)
+        let operand = copyOperand(move place)
+        let rvalue = useRvalue(span, move operand)
+        self.emitAssign(span, localPlace(span, temp, .Write), move rvalue)
+        return temp
+    }
+
+    fun lowerIndexExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let baseExpr = self.hir.expr(exprId).lhs
+        let indexExpr = self.hir.expr(exprId).rhs
+        let baseLocal = self.lowerExpr(baseExpr)
+        var projection = MirProjection {
+            kind: .Index,
+            fieldIndex: 0,
+            typeId: typeId,
+            indexLocal: noMirLocal,
+            constOffset: 0,
+            variantDecl: noHirDecl,
+            variantIndex: 0,
+        }
+        if self.hir.expr(indexExpr).kind == HirExprKind.Literal {
+            let literal = self.literalOf(indexExpr)
+            projection.kind = .ConstantIndex
+            if literal.kind == HirConstKind.UInt {
+                projection.constOffset = literal.uintValue
+            } else if literal.intValue >= 0 {
+                projection.constOffset = literal.intValue as U64
+            }
+        } else {
+            let indexLocal = self.lowerExpr(indexExpr)
+            projection.kind = .Index
+            projection.indexLocal = indexLocal
+        }
+        let place = appendPlaceProjection(localPlace(span, baseLocal, .Read), move projection)
+        let temp = self.newTemp(span, typeId)
+        let operand = copyOperand(move place)
+        let rvalue = useRvalue(span, move operand)
+        self.emitAssign(span, localPlace(span, temp, .Write), move rvalue)
+        return temp
+    }
+
+    fun lowerAggregateExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let kind = self.hir.expr(exprId).kind
+        let declId = self.hir.expr(exprId).declId
+        let variantIndex = self.hir.expr(exprId).indexValue
+        var aggregateKind: MirAggregateKind = .Tuple
+        if kind == HirExprKind.Array {
+            aggregateKind = .Array
+        } else if kind == HirExprKind.StructInit || kind == HirExprKind.TableInit {
+            aggregateKind = .Struct
+        } else if kind == HirExprKind.EnumInit {
+            aggregateKind = .EnumVariant
+        } else if kind == HirExprKind.Closure {
+            aggregateKind = .Closure
+        }
+        var fields = Vec::<MirOperand>.withCapacity(0)
+        if kind == HirExprKind.Closure {
+            let captureCount = self.hir.expr(exprId).captures.len()
+            for i in 0..captureCount {
+                let captureLocal = self.hir.expr(exprId).captures.at(i).localId
+                let mirLocal = self.lookupHirLocal(captureLocal)
+                if mirLocal != noMirLocal {
+                    let access = self.hir.expr(exprId).captures.at(i).access
+                    fields.push(self.operandForLocal(span, mirLocal, access == HirAccessMode.Move))
+                }
+            }
+        } else {
+            fields = self.lowerCallArgs(exprId)
+        }
+        var rv = baseRvalue(span)
+        rv.kind = .Aggregate
+        rv.aggregateKind = aggregateKind
+        rv.declId = declId
+        rv.variantIndex = variantIndex as U32
+        rv.discriminant = variantIndex as U32
+        rv.fields = move fields
+        rv.targetType = typeId
+        return self.emitRvalueToTemp(span, typeId, move rv)
+    }
+
+    // ------------------------------------------------------------------
+    // Control flow lowering
+    // ------------------------------------------------------------------
+
+    fun lowerIfExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let conditionExpr = self.hir.expr(exprId).lhs
+        let thenBody = self.hir.expr(exprId).bodyId
+        let elseBody = self.hir.expr(exprId).elseBodyId
+        let result = self.newTemp(span, typeId)
+        let thenBlock = self.currentFn.addBlock(span, false)
+        let elseBlock = self.currentFn.addBlock(span, false)
+        let endBlock = self.currentFn.addBlock(span, false)
+        let condition = self.readExprOperand(conditionExpr)
+        self.terminateSwitchBool(span, move condition, thenBlock, elseBlock)
+        self.enterBlock(thenBlock)
+        self.lowerScopedBody(thenBody, result)
+        self.terminateGoto(span, endBlock)
+        self.enterBlock(elseBlock)
+        if elseBody != noHirBody && elseBody < self.hir.bodies.len() {
+            self.lowerScopedBody(elseBody, result)
+            self.terminateGoto(span, endBlock)
+        } else {
+            if !self.currentTerminated {
+                let operand = self.defaultConstOperand(span, typeId)
+                self.emitAssignOperand(span, result, move operand)
+                self.terminateGoto(span, endBlock)
+            }
+        }
+        self.enterBlock(endBlock)
+        return result
+    }
+
+    fun lowerMatchExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let scrutineeExpr = self.hir.expr(exprId).lhs
+        let armCount = self.hir.expr(exprId).arms.len()
+        let scrutineeOperand = self.readExprOperand(scrutineeExpr)
+        let scrutineeType = self.typeOfExpr(scrutineeExpr)
+        let scrutineeLocal = self.newTemp(span, scrutineeType)
+        self.emitAssignOperand(span, scrutineeLocal, move scrutineeOperand)
+        let result = self.newTemp(span, typeId)
+        let endBlock = self.currentFn.addBlock(span, false)
+        var armIndex: USize = 0
+        while armIndex < armCount {
+            let armSpan = self.hir.expr(exprId).arms.at(armIndex).span
+            let patternId = self.hir.expr(exprId).arms.at(armIndex).pattern
+            let hasGuard = self.hir.expr(exprId).arms.at(armIndex).hasGuard
+            let guardExpr = self.hir.expr(exprId).arms.at(armIndex).guardExpr
+            let bodyId = self.hir.expr(exprId).arms.at(armIndex).body
+            let bodyBlock = self.currentFn.addBlock(armSpan, false)
+            let nextArmBlock = self.currentFn.addBlock(armSpan, false)
+            var bindings = Vec::<MirPatternBinding>.withCapacity(4)
+            let basePlace = localPlace(armSpan, scrutineeLocal, .Read)
+            self.testPattern(armSpan, patternId, basePlace, scrutineeType, bodyBlock, nextArmBlock, mut bindings)
+            self.enterBlock(bodyBlock)
+            self.applyPatternBindings(armSpan, mut bindings)
+            if hasGuard && guardExpr != noHirExpr {
+                let guardOperand = self.readExprOperand(guardExpr)
+                let guardPassBlock = self.currentFn.addBlock(armSpan, false)
+                let guardFailBlock = self.currentFn.addBlock(armSpan, false)
+                self.terminateSwitchBool(armSpan, move guardOperand, guardPassBlock, guardFailBlock)
+                self.enterBlock(guardPassBlock)
+                self.lowerScopedBody(bodyId, result)
+                self.terminateGoto(armSpan, endBlock)
+                self.enterBlock(guardFailBlock)
+                self.terminateGoto(armSpan, nextArmBlock)
+            } else {
+                self.lowerScopedBody(bodyId, result)
+                self.terminateGoto(armSpan, endBlock)
+            }
+            self.enterBlock(nextArmBlock)
+            armIndex += 1
+        }
+        self.terminateGoto(span, endBlock)
+        self.enterBlock(endBlock)
+        return result
+    }
+
+    fun lowerLoopExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let bodyId = self.hir.expr(exprId).bodyId
+        let result = self.newTemp(span, typeId)
+        let initial = self.defaultConstOperand(span, typeId)
+        self.emitAssignOperand(span, result, move initial)
+        let bodyBlock = self.currentFn.addBlock(span, false)
+        let endBlock = self.currentFn.addBlock(span, false)
+        self.terminateGoto(span, bodyBlock)
+        let loopMark = self.liveLocals.len()
+        self.loops.push(MirLoopFrame {
+            breakBlock: endBlock,
+            continueBlock: bodyBlock,
+            resultLocal: result,
+            resultType: typeId,
+            localMark: loopMark,
+        })
+        self.enterBlock(bodyBlock)
+        self.pushScope()
+        self.lowerBodyInto(bodyId, noMirLocal)
+        self.popScopeNormal(span)
+        self.terminateGoto(span, bodyBlock)
+        let _ = self.loops.pop()
+        self.enterBlock(endBlock)
+        return result
+    }
+
+    fun lowerWhileExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let conditionExpr = self.hir.expr(exprId).lhs
+        let bodyId = self.hir.expr(exprId).bodyId
+        let result = self.newTemp(span, typeId)
+        let conditionBlock = self.currentFn.addBlock(span, false)
+        let bodyBlock = self.currentFn.addBlock(span, false)
+        let endBlock = self.currentFn.addBlock(span, false)
+        self.terminateGoto(span, conditionBlock)
+        self.enterBlock(conditionBlock)
+        let condition = self.readExprOperand(conditionExpr)
+        self.terminateSwitchBool(span, move condition, bodyBlock, endBlock)
+        let loopMark = self.liveLocals.len()
+        self.loops.push(MirLoopFrame {
+            breakBlock: endBlock,
+            continueBlock: conditionBlock,
+            resultLocal: result,
+            resultType: typeId,
+            localMark: loopMark,
+        })
+        self.enterBlock(bodyBlock)
+        self.pushScope()
+        self.lowerBodyInto(bodyId, noMirLocal)
+        self.popScopeNormal(span)
+        self.terminateGoto(span, conditionBlock)
+        let _ = self.loops.pop()
+        self.enterBlock(endBlock)
+        return result
+    }
+
+    fun lowerForExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let iterableExpr = self.hir.expr(exprId).lhs
+        let patternId = self.hir.expr(exprId).patternId
+        let bodyId = self.hir.expr(exprId).bodyId
+        let forOp = self.hir.expr(exprId).binaryOp
+        let rhsExpr = self.hir.expr(exprId).rhs
+        if (forOp == HirBinaryOp.RangeExclusive || forOp == HirBinaryOp.RangeInclusive) && rhsExpr != noHirExpr {
+            return self.lowerForRangeBounds(span, typeId, iterableExpr, rhsExpr, patternId, bodyId, forOp == HirBinaryOp.RangeInclusive)
+        }
+        let iterKind = self.hir.expr(iterableExpr).kind
+        if iterKind == HirExprKind.Binary {
+            let binaryOp = self.hir.expr(iterableExpr).binaryOp
+            if binaryOp == HirBinaryOp.RangeExclusive || binaryOp == HirBinaryOp.RangeInclusive {
+                return self.lowerForRange(span, typeId, iterableExpr, patternId, bodyId, binaryOp == HirBinaryOp.RangeInclusive)
+            }
+        }
+        return self.lowerForSlice(span, typeId, iterableExpr, patternId, bodyId)
+    }
+
+    fun lowerForRange(mut self, span: Span, typeId: HirTypeId, rangeExpr: HirExprId, patternId: HirPatternId, bodyId: HirBodyId, inclusive: Bool) -> MirLocalId {
+        let startExpr = self.hir.expr(rangeExpr).lhs
+        let endExpr = self.hir.expr(rangeExpr).rhs
+        return self.lowerForRangeBounds(span, typeId, startExpr, endExpr, patternId, bodyId, inclusive)
+    }
+
+    fun lowerForRangeBounds(mut self, span: Span, typeId: HirTypeId, startExpr: HirExprId, endExpr: HirExprId, patternId: HirPatternId, bodyId: HirBodyId, inclusive: Bool) -> MirLocalId {
+        let boundType = self.typeOfExpr(startExpr)
+        let result = self.newTemp(span, typeId)
+        let startOperand = self.readExprOperand(startExpr)
+        let indexLocal = self.newTemp(span, boundType)
+        self.emitAssignOperand(span, indexLocal, move startOperand)
+        let endOperand = self.readExprOperand(endExpr)
+        let endLocal = self.newTemp(span, boundType)
+        self.emitAssignOperand(span, endLocal, move endOperand)
+        let conditionBlock = self.currentFn.addBlock(span, false)
+        let bodyBlock = self.currentFn.addBlock(span, false)
+        let stepBlock = self.currentFn.addBlock(span, false)
+        let endBlock = self.currentFn.addBlock(span, false)
+        self.terminateGoto(span, conditionBlock)
+        self.enterBlock(conditionBlock)
+        let compareOp: HirBinaryOp = .Less
+        var compareOpValue = compareOp
+        if inclusive {
+            compareOpValue = .LessEqual
+        }
+        let left = copyOperand(localPlace(span, indexLocal, .Read))
+        let right = copyOperand(localPlace(span, endLocal, .Read))
+        let conditionLocal = self.emitBinaryOp(span, self.boolTypeId(), compareOpValue, move left, move right)
+        let conditionOperand = copyOperand(localPlace(span, conditionLocal, .Read))
+        self.terminateSwitchBool(span, move conditionOperand, bodyBlock, endBlock)
+        let loopMark = self.liveLocals.len()
+        self.loops.push(MirLoopFrame {
+            breakBlock: endBlock,
+            continueBlock: stepBlock,
+            resultLocal: result,
+            resultType: typeId,
+            localMark: loopMark,
+        })
+        self.enterBlock(bodyBlock)
+        self.pushScope()
+        let iterationLocal = self.newTemp(span, boundType)
+        let indexValue = copyOperand(localPlace(span, indexLocal, .Read))
+        self.emitAssignOperand(span, iterationLocal, move indexValue)
+        self.bindLoopPattern(span, patternId, iterationLocal, boundType)
+        self.lowerBodyInto(bodyId, noMirLocal)
+        self.popScopeNormal(span)
+        self.terminateGoto(span, stepBlock)
+        self.enterBlock(stepBlock)
+        var one = emptyHirConstValue()
+        one.kind = .Int
+        one.intValue = 1
+        one.typeId = boundType
+        let oneOperand = constOperand(span, move one)
+        let currentValue = copyOperand(localPlace(span, indexLocal, .Read))
+        let nextIndex = self.emitBinaryOp(span, boundType, .Add, move currentValue, move oneOperand)
+        self.markMoved(span, nextIndex)
+        let nextOperand = moveOperand(localPlace(span, nextIndex, .Move))
+        self.emitAssignOperand(span, indexLocal, move nextOperand)
+        self.terminateGoto(span, conditionBlock)
+        let _ = self.loops.pop()
+        self.enterBlock(endBlock)
+        return result
+    }
+
+    fun lowerForSlice(mut self, span: Span, typeId: HirTypeId, iterableExpr: HirExprId, patternId: HirPatternId, bodyId: HirBodyId) -> MirLocalId {
+        let result = self.newTemp(span, typeId)
+        let containerLocal = self.lowerExpr(iterableExpr)
+        let containerType = self.typeOfExpr(iterableExpr)
+        let indexType = self.usizeTypeId()
+        let lenLocal = self.newTemp(span, indexType)
+        let lenOperand = copyOperand(localPlace(span, containerLocal, .Read))
+        var lenRv = baseRvalue(span)
+        lenRv.kind = .Len
+        lenRv.operand = move lenOperand
+        lenRv.targetType = indexType
+        self.emitAssign(span, localPlace(span, lenLocal, .Write), move lenRv)
+        let indexLocal = self.newTemp(span, indexType)
+        var zero = emptyHirConstValue()
+        zero.kind = .UInt
+        zero.uintValue = 0
+        zero.typeId = indexType
+        let zeroOperand = constOperand(span, move zero)
+        self.emitAssignOperand(span, indexLocal, move zeroOperand)
+        let elementType = self.elementTypeOf(containerType)
+        let conditionBlock = self.currentFn.addBlock(span, false)
+        let bodyBlock = self.currentFn.addBlock(span, false)
+        let stepBlock = self.currentFn.addBlock(span, false)
+        let endBlock = self.currentFn.addBlock(span, false)
+        self.terminateGoto(span, conditionBlock)
+        self.enterBlock(conditionBlock)
+        let left = copyOperand(localPlace(span, indexLocal, .Read))
+        let right = copyOperand(localPlace(span, lenLocal, .Read))
+        let conditionLocal = self.emitBinaryOp(span, self.boolTypeId(), .Less, move left, move right)
+        let conditionOperand = copyOperand(localPlace(span, conditionLocal, .Read))
+        self.terminateSwitchBool(span, move conditionOperand, bodyBlock, endBlock)
+        let loopMark = self.liveLocals.len()
+        self.loops.push(MirLoopFrame {
+            breakBlock: endBlock,
+            continueBlock: stepBlock,
+            resultLocal: result,
+            resultType: typeId,
+            localMark: loopMark,
+        })
+        self.enterBlock(bodyBlock)
+        self.pushScope()
+        let iterationLocal = self.newTemp(span, elementType)
+        let projection = MirProjection {
+            kind: .Index,
+            fieldIndex: 0,
+            typeId: elementType,
+            indexLocal: indexLocal,
+            constOffset: 0,
+            variantDecl: noHirDecl,
+            variantIndex: 0,
+        }
+        let elementPlace = appendPlaceProjection(localPlace(span, containerLocal, .Read), move projection)
+        let elementOperand = copyOperand(move elementPlace)
+        self.emitAssignOperand(span, iterationLocal, move elementOperand)
+        self.bindLoopPattern(span, patternId, iterationLocal, elementType)
+        self.lowerBodyInto(bodyId, noMirLocal)
+        self.popScopeNormal(span)
+        self.terminateGoto(span, stepBlock)
+        self.enterBlock(stepBlock)
+        var one = emptyHirConstValue()
+        one.kind = .UInt
+        one.uintValue = 1
+        one.typeId = indexType
+        let oneOperand = constOperand(span, move one)
+        let currentValue = copyOperand(localPlace(span, indexLocal, .Read))
+        let nextIndex = self.emitBinaryOp(span, indexType, .Add, move currentValue, move oneOperand)
+        self.markMoved(span, nextIndex)
+        let nextOperand = moveOperand(localPlace(span, nextIndex, .Move))
+        self.emitAssignOperand(span, indexLocal, move nextOperand)
+        self.terminateGoto(span, conditionBlock)
+        let _ = self.loops.pop()
+        self.enterBlock(endBlock)
+        return result
+    }
+
+    fun elementTypeOf(self, containerType: HirTypeId) -> HirTypeId {
+        if containerType == noHirType || containerType >= self.hir.types.len() {
+            return noHirType
+        }
+        let ty = self.hir.typeAt(containerType)
+        if ty.innerType != noHirType {
+            return ty.innerType
+        }
+        if ty.elements.len() > 0 {
+            return ty.elements.at(0)
+        }
+        if ty.genericArgs.len() > 0 {
+            return ty.genericArgs.at(0).typeId
+        }
+        return noHirType
+    }
+
+    fun bindLoopPattern(mut self, span: Span, patternId: HirPatternId, sourceLocal: MirLocalId, sourceType: HirTypeId) {
+        if patternId == noHirPattern || patternId >= self.hir.patterns.len() {
+            return
+        }
+        let basePlace = localPlace(span, sourceLocal, .Read)
+        self.lowerIrrefutablePattern(patternId, basePlace, sourceType)
+    }
+
+    fun lowerBreakExpr(mut self, span: Span, valueExpr: HirExprId) {
+        if self.loops.len() == 0 {
+            self.pushError(.MirVerificationFailed, "break outside of loop", "lower", span)
+            return
+        }
+        let loopIndex = self.loops.len() - 1
+        let breakBlock = self.loops.at(loopIndex).breakBlock
+        let resultLocal = self.loops.at(loopIndex).resultLocal
+        let localMark = self.loops.at(loopIndex).localMark
+        if valueExpr != noHirExpr {
+            let operand = self.readExprOperand(valueExpr)
+            if !self.currentTerminated {
+                self.emitAssignOperand(span, resultLocal, move operand)
+            }
+        }
+        let drops = self.collectDropsFrom(localMark)
+        if self.liveLocals.len() > localMark {
+            self.liveLocals.truncate(localMark)
+        }
+        self.emitDropsAndGoto(span, move drops, breakBlock)
+    }
+
+    fun lowerContinueExpr(mut self, span: Span) {
+        if self.loops.len() == 0 {
+            self.pushError(.MirVerificationFailed, "continue outside of loop", "lower", span)
+            return
+        }
+        let loopIndex = self.loops.len() - 1
+        let continueBlock = self.loops.at(loopIndex).continueBlock
+        let localMark = self.loops.at(loopIndex).localMark
+        let drops = self.collectDropsFrom(localMark)
+        if self.liveLocals.len() > localMark {
+            self.liveLocals.truncate(localMark)
+        }
+        self.emitDropsAndGoto(span, move drops, continueBlock)
+    }
+
+    fun lowerReturnExpr(mut self, span: Span, valueExpr: HirExprId) {
+        if !self.currentTerminated {
+            if valueExpr != noHirExpr {
+                let operand = self.readExprOperand(valueExpr)
+                self.emitAssignOperand(span, self.returnLocal, move operand)
+            } else {
+                let operand = self.defaultConstOperand(span, self.returnType)
+                self.emitAssignOperand(span, self.returnLocal, move operand)
+            }
+        }
+        self.emitDropsAndReturn(span)
+    }
+
+    fun isOptionType(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return false
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind != HirTypeKind.Named {
+            return false
+        }
+        if ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
+            let decl = self.hir.decl(ty.declId)
+            if decl.builtinRole == HirBuiltinTypeRole.Option {
+                return true
+            }
+            if decl.name.view() == "Option" {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun isResultType(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return false
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind != HirTypeKind.Named {
+            return false
+        }
+        if ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
+            let decl = self.hir.decl(ty.declId)
+            if decl.builtinRole == HirBuiltinTypeRole.Result {
+                return true
+            }
+            if decl.name.view() == "Result" {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun declarationIdOfType(self, typeId: HirTypeId) -> HirDeclId {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return noHirDecl
+        }
+        return self.hir.typeAt(typeId).declId
+    }
+
+    fun lowerTryExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let innerExpr = self.hir.expr(exprId).lhs
+        let sourceLocal = self.lowerExpr(innerExpr)
+        let sourceType = self.typeOfExpr(innerExpr)
+        let result = self.newTemp(span, typeId)
+        let discType = self.i32TypeId()
+        let discLocal = self.newTemp(span, discType)
+        let discOperand = copyOperand(localPlace(span, sourceLocal, .Read))
+        var discRv = baseRvalue(span)
+        discRv.kind = .Discriminant
+        discRv.operand = move discOperand
+        discRv.targetType = discType
+        self.emitAssign(span, localPlace(span, discLocal, .Write), move discRv)
+        let okBlock = self.currentFn.addBlock(span, false)
+        let failBlock = self.currentFn.addBlock(span, false)
+        let discValue = copyOperand(localPlace(span, discLocal, .Read))
+        self.terminateSwitchInt(span, move discValue, 0, okBlock, failBlock)
+        self.enterBlock(failBlock)
+        let isOption = self.isOptionType(sourceType)
+        let isResult = self.isResultType(sourceType)
+        var fields = Vec::<MirOperand>.withCapacity(1)
+        if !isOption && isResult {
+            let payloadType = self.fieldTypeOf(sourceLocal, typeId)
+            let payloadPlace = appendFieldProjection(
+                localPlace(span, sourceLocal, .Read),
+                0,
+                payloadType,
+            )
+            fields.push(copyOperand(move payloadPlace))
+        }
+        let declId = self.declarationIdOfType(sourceType)
+        var failRv = baseRvalue(span)
+        failRv.kind = .Aggregate
+        failRv.aggregateKind = .EnumVariant
+        failRv.declId = declId
+        failRv.variantIndex = 1
+        failRv.discriminant = 1
+        failRv.fields = move fields
+        failRv.targetType = self.returnType
+        let failureLocal = self.emitRvalueToTemp(span, self.returnType, move failRv)
+        self.markMoved(span, failureLocal)
+        let failureOperand = moveOperand(localPlace(span, failureLocal, .Move))
+        self.emitAssignOperand(span, self.returnLocal, move failureOperand)
+        self.emitDropsAndReturn(span)
+        self.enterBlock(okBlock)
+        let successCopy = self.isCopyType(typeId)
+        let successPlace = appendFieldProjection(
+            localPlace(span, sourceLocal, if successCopy { .Read } else { .Move }),
+            0,
+            typeId,
+        )
+        if successCopy {
+            let successOperand = copyOperand(move successPlace)
+            self.emitAssignOperand(span, result, move successOperand)
+        } else {
+            let successOperand = moveOperand(move successPlace)
+            self.emitAssignOperand(span, result, move successOperand)
+            self.markMoved(span, sourceLocal)
+        }
+        return result
+    }
+
+    fun fieldTypeOf(self, baseLocal: MirLocalId, fallback: HirTypeId) -> HirTypeId {
+        let baseType = self.typeOfLocal(baseLocal)
+        if baseType != noHirType && baseType < self.hir.types.len() {
+            let ty = self.hir.typeAt(baseType)
+            if ty.genericArgs.len() > 1 {
+                return ty.genericArgs.at(1).typeId
+            }
+            if ty.genericArgs.len() > 0 {
+                return ty.genericArgs.at(0).typeId
+            }
+        }
+        return fallback
+    }
+
+    fun lowerIsPatternExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
+        let valueExpr = self.hir.expr(exprId).lhs
+        let patternId = self.hir.expr(exprId).patternId
+        let valueLocal = self.lowerExpr(valueExpr)
+        let valueType = self.typeOfExpr(valueExpr)
+        let result = self.newTemp(span, typeId)
+        let trueBlock = self.currentFn.addBlock(span, false)
+        let falseBlock = self.currentFn.addBlock(span, false)
+        let endBlock = self.currentFn.addBlock(span, false)
+        var bindings = Vec::<MirPatternBinding>.withCapacity(2)
+        let basePlace = localPlace(span, valueLocal, .Read)
+        self.testPattern(span, patternId, basePlace, valueType, trueBlock, falseBlock, mut bindings)
+        self.enterBlock(trueBlock)
+        self.applyPatternBindings(span, mut bindings)
+        var trueValue = emptyHirConstValue()
+        trueValue.kind = .Bool
+        trueValue.boolValue = true
+        let trueOperand = constOperand(span, move trueValue)
+        self.emitAssignOperand(span, result, move trueOperand)
+        self.terminateGoto(span, endBlock)
+        self.enterBlock(falseBlock)
+        var falseValue = emptyHirConstValue()
+        falseValue.kind = .Bool
+        falseValue.boolValue = false
+        let falseOperand = constOperand(span, move falseValue)
+        self.emitAssignOperand(span, result, move falseOperand)
+        self.terminateGoto(span, endBlock)
+        self.enterBlock(endBlock)
+        return result
+    }
+
+    // ------------------------------------------------------------------
+    // Pattern matching
+    // ------------------------------------------------------------------
+
+    fun variantDiscriminant(self, declId: HirDeclId, variantIndex: USize) -> I64 {
+        if declId != noHirDecl && declId < self.hir.decls.len() {
+            let decl = self.hir.decl(declId)
+            if variantIndex < decl.variants.len() {
+                return decl.variants.at(variantIndex).discriminant as I64
+            }
+        }
+        return variantIndex as I64
+    }
+
+    fun testPattern(mut self, span: Span, patternId: HirPatternId, basePlace: MirPlace, baseType: HirTypeId, successBlock: MirBlockId, failBlock: MirBlockId, mut bindings: Vec<MirPatternBinding>) {
+        if patternId == noHirPattern || patternId >= self.hir.patterns.len() {
+            self.terminateGoto(span, successBlock)
+            return
+        }
+        let kind = self.hir.pattern(patternId).kind
+        let subPattern = self.hir.pattern(patternId).subpattern
+        if kind == HirPatternKind.Wildcard {
+            self.terminateGoto(span, successBlock)
+            return
+        }
+        if kind == HirPatternKind.Binding {
+            let hirLocal = self.hir.pattern(patternId).localId
+            let mirLocal = self.lookupHirLocal(hirLocal)
+            bindings.push(MirPatternBinding {
+                mirLocal: mirLocal,
+                source: cloneMirPlace(basePlace),
+                typeId: baseType,
+            })
+            if subPattern != noHirPattern {
+                self.testPattern(span, subPattern, basePlace, baseType, successBlock, failBlock, mut bindings)
+            } else {
+                self.terminateGoto(span, successBlock)
+            }
+            return
+        }
+        if kind == HirPatternKind.Literal {
+            let valueOperand = copyOperand(cloneMirPlace(basePlace))
+            let literalOperand = self.patternLiteralOperand(span, patternId)
+            let condition = self.emitBinaryOp(span, self.boolTypeId(), .Equal, move valueOperand, move literalOperand)
+            let conditionOperand = copyOperand(localPlace(span, condition, .Read))
+            self.terminateSwitchBool(span, move conditionOperand, successBlock, failBlock)
+            return
+        }
+        if kind == HirPatternKind.Range {
+            let valueOperand = copyOperand(cloneMirPlace(basePlace))
+            let lowerOperand = self.patternLiteralOperand(span, patternId)
+            let upperOperand = self.patternUpperLiteralOperand(span, patternId)
+            let lowTest = self.emitBinaryOp(span, self.boolTypeId(), .GreaterEqual, move valueOperand, move lowerOperand)
+            let lowOperand = copyOperand(localPlace(span, lowTest, .Read))
+            let highOp: HirBinaryOp = .Less
+            var highOpValue = highOp
+            if self.hir.pattern(patternId).inclusive {
+                highOpValue = .LessEqual
+            }
+            let highValue = copyOperand(cloneMirPlace(basePlace))
+            let highTest = self.emitBinaryOp(span, self.boolTypeId(), highOpValue, move highValue, move upperOperand)
+            let highOperand = copyOperand(localPlace(span, highTest, .Read))
+            let combined = self.emitBinaryOp(span, self.boolTypeId(), .LogicalAnd, move lowOperand, move highOperand)
+            let conditionOperand = copyOperand(localPlace(span, combined, .Read))
+            self.terminateSwitchBool(span, move conditionOperand, successBlock, failBlock)
+            return
+        }
+        if kind == HirPatternKind.Or {
+            let altCount = self.hir.pattern(patternId).elements.len()
+            if altCount == 0 {
+                self.terminateGoto(span, failBlock)
+                return
+            }
+            var i: USize = 0
+            while i < altCount {
+                let alt = self.hir.pattern(patternId).elements.at(i)
+                if i + 1 < altCount {
+                    let altFail = self.currentFn.addBlock(span, false)
+                    self.testPattern(span, alt, cloneMirPlace(basePlace), baseType, successBlock, altFail, mut bindings)
+                    self.enterBlock(altFail)
+                } else {
+                    self.testPattern(span, alt, cloneMirPlace(basePlace), baseType, successBlock, failBlock, mut bindings)
+                }
+                i += 1
+            }
+            return
+        }
+        if kind == HirPatternKind.Variant {
+            let variantIndex = self.hir.pattern(patternId).variantIndex
+            let declId = self.hir.pattern(patternId).declId
+            let discType = self.i32TypeId()
+            let discLocal = self.newTemp(span, discType)
+            let discOperand = copyOperand(cloneMirPlace(basePlace))
+            var discRv = baseRvalue(span)
+            discRv.kind = .Discriminant
+            discRv.operand = move discOperand
+            discRv.targetType = discType
+            self.emitAssign(span, localPlace(span, discLocal, .Write), move discRv)
+            let payloadBlock = self.currentFn.addBlock(span, false)
+            let discValue = copyOperand(localPlace(span, discLocal, .Read))
+            self.terminateSwitchInt(span, move discValue, self.variantDiscriminant(declId, variantIndex), payloadBlock, failBlock)
+            self.enterBlock(payloadBlock)
+            let downcast = MirProjection {
+                kind: .Downcast,
+                fieldIndex: 0,
+                typeId: baseType,
+                indexLocal: noMirLocal,
+                constOffset: 0,
+                variantDecl: declId,
+                variantIndex: variantIndex as U32,
+            }
+            let payloadPlace = appendPlaceProjection(cloneMirPlace(basePlace), move downcast)
+            let elemCount = self.hir.pattern(patternId).elements.len()
+            let namedCount = self.hir.pattern(patternId).fields.len()
+            if elemCount == 0 && namedCount == 0 {
+                self.terminateGoto(span, successBlock)
+                return
+            }
+            var i: USize = 0
+            while i < elemCount {
+                let sub = self.hir.pattern(patternId).elements.at(i)
+                let subType = self.hir.pattern(sub).typeId
+                let fieldPlace = appendFieldProjection(cloneMirPlace(payloadPlace), i, subType)
+                let isLast = i + 1 == elemCount && namedCount == 0
+                if !isLast {
+                    let mid = self.currentFn.addBlock(span, false)
+                    self.testPattern(span, sub, fieldPlace, subType, mid, failBlock, mut bindings)
+                    self.enterBlock(mid)
+                } else {
+                    self.testPattern(span, sub, fieldPlace, subType, successBlock, failBlock, mut bindings)
+                }
+                i += 1
+            }
+            var k: USize = 0
+            while k < namedCount {
+                let fieldIndex = self.hir.pattern(patternId).fields.at(k).fieldIndex
+                let sub = self.hir.pattern(patternId).fields.at(k).pattern
+                let subType = self.hir.pattern(sub).typeId
+                let fieldPlace = appendFieldProjection(cloneMirPlace(payloadPlace), fieldIndex, subType)
+                let isLast = k + 1 == namedCount
+                if !isLast {
+                    let mid = self.currentFn.addBlock(span, false)
+                    self.testPattern(span, sub, fieldPlace, subType, mid, failBlock, mut bindings)
+                    self.enterBlock(mid)
+                } else {
+                    self.testPattern(span, sub, fieldPlace, subType, successBlock, failBlock, mut bindings)
+                }
+                k += 1
+            }
+            return
+        }
+        if kind == HirPatternKind.Tuple {
+            let elemCount = self.hir.pattern(patternId).elements.len()
+            if elemCount == 0 {
+                self.terminateGoto(span, successBlock)
+                return
+            }
+            var i: USize = 0
+            while i < elemCount {
+                let sub = self.hir.pattern(patternId).elements.at(i)
+                let subType = self.hir.pattern(sub).typeId
+                let fieldPlace = appendFieldProjection(cloneMirPlace(basePlace), i, subType)
+                if i + 1 < elemCount {
+                    let mid = self.currentFn.addBlock(span, false)
+                    self.testPattern(span, sub, fieldPlace, subType, mid, failBlock, mut bindings)
+                    self.enterBlock(mid)
+                } else {
+                    self.testPattern(span, sub, fieldPlace, subType, successBlock, failBlock, mut bindings)
+                }
+                i += 1
+            }
+            return
+        }
+        if kind == HirPatternKind.Struct {
+            let fieldCount = self.hir.pattern(patternId).fields.len()
+            if fieldCount == 0 {
+                self.terminateGoto(span, successBlock)
+                return
+            }
+            var i: USize = 0
+            while i < fieldCount {
+                let fieldIndex = self.hir.pattern(patternId).fields.at(i).fieldIndex
+                let sub = self.hir.pattern(patternId).fields.at(i).pattern
+                let subType = self.hir.pattern(sub).typeId
+                let fieldPlace = appendFieldProjection(cloneMirPlace(basePlace), fieldIndex, subType)
+                if i + 1 < fieldCount {
+                    let mid = self.currentFn.addBlock(span, false)
+                    self.testPattern(span, sub, fieldPlace, subType, mid, failBlock, mut bindings)
+                    self.enterBlock(mid)
+                } else {
+                    self.testPattern(span, sub, fieldPlace, subType, successBlock, failBlock, mut bindings)
+                }
+                i += 1
+            }
+            return
+        }
+        self.terminateGoto(span, failBlock)
+    }
+
+    fun applyPatternBindings(mut self, span: Span, mut bindings: Vec<MirPatternBinding>) {
+        var i: USize = 0
+        while i < bindings.len() {
+            let mirLocal = bindings.at(i).mirLocal
+            let typeId = bindings.at(i).typeId
+            let sourcePlace = cloneMirPlace(bindings.at(i).source)
+            if mirLocal != noMirLocal {
+                self.activateBinding(span, mirLocal)
+                if self.isCopyType(typeId) {
+                    let operand = copyOperand(move sourcePlace)
+                    self.emitAssignOperand(span, mirLocal, move operand)
+                } else {
+                    let sourceLocal = bindings.at(i).source.local
+                    let operand = moveOperand(move sourcePlace)
+                    self.emitAssignOperand(span, mirLocal, move operand)
+                    if sourceLocal != noMirLocal {
+                        self.markMoved(span, sourceLocal)
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+fun moveOperandFrom(source: MirOperand) -> MirOperand {
+    if source.kind == MirOperandKind.Constant {
+        return constOperand(source.place.span, cloneHirConst(source.constant))
+    }
+    if source.kind == MirOperandKind.Function {
+        return fnOperand(source.place.span, source.fnId)
+    }
+    if source.kind == MirOperandKind.Move {
+        return moveOperand(cloneMirPlace(source.place))
+    }
+    return copyOperand(cloneMirPlace(source.place))
+}
+
+fun cloneHirConst(source: HirConstValue) -> HirConstValue {
+    var out = emptyHirConstValue()
+    out.kind = source.kind
+    out.boolValue = source.boolValue
+    out.intValue = source.intValue
+    out.uintValue = source.uintValue
+    out.floatValue = source.floatValue
+    out.charValue = source.charValue
+    out.stringValue = String.from(source.stringValue.view())
+    out.typeId = source.typeId
+    return move out
+}
+
+// ============================================================================
+// Part 3: Public entry point
+// ============================================================================
+
+pub fun lowerHirToMir(hir: HirModule, options: MirLowerOptions) -> MirLowerResult {
+    let span = hir.span
+    let packageName = String.from(hir.packageName.view())
+    let module = MirModule.new(packageName.view(), span)
+    let diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    let fnCount = hir.functions.len()
+    var fnMap = Vec::<MirFnId>.withCapacity(fnCount)
+    for i in 0..fnCount {
+        fnMap.push(noMirFn)
+    }
+    let placeholder = MirFunction.new(noHirFn, span, "", "")
+    var ctx = MirLowerContext {
+        hir: move hir,
+        options: move options,
+        module: move module,
+        diagnostics: move diagnostics,
+        currentFn: move placeholder,
+        currentBlock: noMirBlock,
+        currentTerminated: false,
+        currentHirFn: noHirFn,
+        returnLocal: noMirLocal,
+        returnType: noHirType,
+        hirToMirLocal: Vec::<MirLocalId>.withCapacity(0),
+        hirToMirFn: move fnMap,
+        liveLocals: Vec::<MirLocalId>.withCapacity(16),
+        scopeStarts: Vec::<USize>.withCapacity(8),
+        loops: Vec::<MirLoopFrame>.withCapacity(4),
+        tempCounter: 0,
+    }
+
+    let totalFunctions = ctx.hir.functions.len()
+    var fnId: HirFnId = 0
+    while fnId < totalFunctions {
+        ctx.lowerOneFunction(fnId)
+        fnId += 1
+    }
+
+    if ctx.options.buildTestHarness {
+        ctx.synthesizeTestHarness()
+
+    } else if ctx.hir.hasEntryFn && ctx.hir.entryFnId < ctx.hirToMirFn.len() {
+        let entryMir = ctx.hirToMirFn.at(ctx.hir.entryFnId)
+        if entryMir != noMirFn {
+            ctx.module.hasEntryFn = true
+            ctx.module.entryFn = entryMir
+        }
+    }
+
+    return MirLowerResult {
+        module: move ctx.module,
+        diagnostics: move ctx.diagnostics,
+    }
+}
+
+// ============================================================================
+// Part 4: Examples
+// ============================================================================
+
+example lowerMirEndToEnd {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    let i32Ty = hir.addType(makePrimitiveHirType(noHirType, span, .I32, true, .None))
+    let boolTy = hir.addType(makePrimitiveHirType(noHirType, span, .Bool, true, .None))
+
+    // fn main() -> I32 { return 42 }
+    let localInfo = HirLocalInfo {
+        id: 0,
+        name: String.from("result"),
+        typeId: i32Ty,
+        isMutable: false,
+        isParam: false,
+        isSelf: false,
+        access: .Read,
+        viewKind: .None,
+        span: span,
+    }
+    var literalExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Literal)
+    literalExpr.literal.kind = .Int
+    literalExpr.literal.intValue = 42
+    literalExpr.literal.typeId = i32Ty
+    let literalId = hir.addExpr(move literalExpr)
+    var returnExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    returnExpr.lhs = literalId
+    let returnId = hir.addExpr(move returnExpr)
+    var returnStmt = HirStmt {
+        span: span,
+        kind: .Expr,
+        pattern: noHirPattern,
+        hasTypeAnnotation: false,
+        typeId: i32Ty,
+        expr: returnId,
+        isMutable: false,
+    }
+    var body = HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(1),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    }
+    body.statements.push(move returnStmt)
+    let bodyId = hir.addBody(move body)
+    var func = HirFunction {
+        id: noHirFn,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        name: String.from("main"),
+        qualifiedName: String.from("demo.main"),
+        llvmSymbol: String.from("demo.main"),
+        visibility: .Public,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: Vec::<HirParam>.withCapacity(0),
+        locals: Vec::<HirLocalInfo>.withCapacity(1),
+        returnType: i32Ty,
+        hasBody: true,
+        bodyId: bodyId,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: false,
+        isDestroy: false,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+    }
+    func.locals.push(move localInfo)
+    let mainFn = hir.addFunction(move func)
+    hir.hasEntryFn = true
+    hir.entryFnId = mainFn
+
+    let options = defaultMirLowerOptions()
+    let result = lowerHirToMir(move hir, options)
+    expect result.accepted()
+    expect result.module.functions.len() == 1
+    expect result.module.hasEntryFn
+    expect result.module.entryFn == 0
+    expect result.module.functions.at(0).entryBlock == 0
+    expect result.module.functions.at(0).blocks.len() >= 1
+    expect boolTy == 1
+}
+
+example lowerMirTestHarness {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.test", span)
+    let unitTy = hir.addType(makePrimitiveHirType(noHirType, span, .Unit, true, .None))
+    var firstBody = HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(0),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    }
+    let firstBodyId = hir.addBody(move firstBody)
+    var firstFn = HirFunction {
+        id: noHirFn,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        name: String.from("exampleOne"),
+        qualifiedName: String.from("demo.exampleOne"),
+        llvmSymbol: String.from("demo.exampleOne"),
+        visibility: .Private,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: Vec::<HirParam>.withCapacity(0),
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        returnType: unitTy,
+        hasBody: true,
+        bodyId: firstBodyId,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: true,
+        isDestroy: false,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+    }
+    let firstId = hir.addFunction(move firstFn)
+    var secondBody = HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(0),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    }
+    let secondBodyId = hir.addBody(move secondBody)
+    var secondFn = HirFunction {
+        id: noHirFn,
+        span: span,
+        moduleId: 0,
+        symbolId: 1,
+        name: String.from("exampleTwo"),
+        qualifiedName: String.from("demo.exampleTwo"),
+        llvmSymbol: String.from("demo.exampleTwo"),
+        visibility: .Private,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: Vec::<HirParam>.withCapacity(0),
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        returnType: unitTy,
+        hasBody: true,
+        bodyId: secondBodyId,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: true,
+        isDestroy: false,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+    }
+    let secondId = hir.addFunction(move secondFn)
+    var options = defaultMirLowerOptions()
+    options.buildTestHarness = true
+    let result = lowerHirToMir(move hir, options)
+    expect result.accepted()
+    expect result.module.functions.len() == 3
+    expect result.module.hasEntryFn
+    expect result.module.entryFn == 2
+    expect result.module.functions.at(2).blocks.len() == 3
+    expect firstId == 0
+    expect secondId == 1
+}

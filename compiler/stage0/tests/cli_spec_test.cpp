@@ -310,6 +310,281 @@ void verifyPackageFail(const std::string &zeno, const fs::path &root) {
   }
 }
 
+bool extractBool(const std::string &text, std::string_view key) {
+  const std::string trueNeedle = "\"" + std::string(key) + "\":true";
+  const std::string falseNeedle = "\"" + std::string(key) + "\":false";
+  if (text.find(trueNeedle) != std::string::npos)
+    return true;
+  expect(text.find(falseNeedle) != std::string::npos,
+         "JSON result must contain boolean field " + std::string(key));
+  return false;
+}
+
+std::vector<std::string> extractStringArray(const std::string &text,
+                                            std::string_view key) {
+  const std::string needle = "\"" + std::string(key) + "\":[";
+  const std::size_t start = text.find(needle);
+  expect(start != std::string::npos,
+         "JSON result must contain array field " + std::string(key));
+  std::vector<std::string> values;
+  std::size_t index = start + needle.size();
+  while (index < text.size()) {
+    while (index < text.size() &&
+           (text[index] == ' ' || text[index] == ','))
+      ++index;
+    if (index >= text.size())
+      break;
+    if (text[index] == ']')
+      return values;
+    expect(text[index] == '"',
+           "string array field " + std::string(key) + " must contain strings");
+    ++index;
+    std::string value;
+    while (index < text.size()) {
+      const char current = text[index++];
+      if (current == '\\' && index < text.size()) {
+        const char escaped = text[index++];
+        switch (escaped) {
+        case 'n':
+          value.push_back('\n');
+          break;
+        case 't':
+          value.push_back('\t');
+          break;
+        case 'r':
+          value.push_back('\r');
+          break;
+        default:
+          value.push_back(escaped);
+          break;
+        }
+        continue;
+      }
+      if (current == '"') {
+        values.push_back(std::move(value));
+        break;
+      }
+      value.push_back(current);
+    }
+  }
+  throw TestFailure("unterminated JSON string array: " + std::string(key));
+}
+
+bool arrayContainsSubstring(const std::vector<std::string> &values,
+                            std::string_view needle) {
+  return std::any_of(values.begin(), values.end(), [&](const auto &value) {
+    return value.find(needle) != std::string::npos;
+  });
+}
+
+class TemporaryDirectory {
+public:
+  explicit TemporaryDirectory(std::string_view prefix) {
+    static std::atomic<std::uint64_t> sequence{0};
+    path = fs::temp_directory_path() /
+           (std::string(prefix) + std::to_string(::getpid()) + "-" +
+            std::to_string(sequence.fetch_add(1)));
+    fs::create_directories(path);
+  }
+  ~TemporaryDirectory() {
+    std::error_code ignored;
+    fs::remove_all(path, ignored);
+  }
+  fs::path path;
+};
+
+std::vector<fs::path> caseTomlFiles(const fs::path &categoryDirectory) {
+  std::vector<fs::path> files;
+  for (const auto &entry : sortedEntries(categoryDirectory)) {
+    if (entry.extension() == ".toml") {
+      files.push_back(entry);
+      continue;
+    }
+    if (!fs::is_directory(entry))
+      continue;
+    for (const auto &toml : sortedEntries(entry)) {
+      if (toml.extension() == ".toml") {
+        files.push_back(toml);
+        break;
+      }
+    }
+  }
+  return files;
+}
+
+void verifyLayoutChecks(const std::string &zeno, const fs::path &root) {
+  for (const auto &toml :
+       caseTomlFiles(root / "tests/spec/codegen-pass")) {
+    const CommandResult result =
+        runProcess({zeno, "layout-check", toml.string(), "--format", "json"});
+    expect(result.exitCode == 0,
+           "codegen-pass layout-check should exit 0: " + toml.string() +
+               " stderr=" + result.error + " stdout=" + result.output);
+    expect(extractBool(result.output, "ok"),
+           "codegen-pass layout-check should report ok=true");
+    const auto layout = extractStringArray(result.output, "layout");
+    expect(arrayContainsSubstring(layout, "CachePadded<Atomic<U64>> align cacheLine") &&
+               arrayContainsSubstring(
+                   layout, "CachePadded<Atomic<U64>> size multipleOf cacheLine") &&
+               arrayContainsSubstring(layout,
+                                      "WorkerCounters.local offset cacheLineAligned") &&
+               arrayContainsSubstring(
+                   layout, "WorkerCounters.stolen offset cacheLineAligned"),
+           "CachePadded layout summary should declare cache-line alignment");
+    const auto mir = extractStringArray(result.output, "mir");
+    expect(!arrayContainsSubstring(mir, "hiddenPaddingInsertedByAutoLayout"),
+           "explicit CachePadded MIR must not report hidden auto padding");
+  }
+
+  for (const auto &toml :
+       caseTomlFiles(root / "tests/spec/codegen-fail")) {
+    const CommandResult result =
+        runProcess({zeno, "layout-check", toml.string(), "--format", "json"});
+    expect(result.exitCode == 1,
+           "codegen-fail layout-check should exit 1: " + toml.string() +
+               " stderr=" + result.error + " stdout=" + result.output);
+    expect(!extractBool(result.output, "ok"),
+           "codegen-fail layout-check should report ok=false");
+    expect(result.output.find("\"code\":\"E0704\"") != std::string::npos,
+           "hidden cache padding must report E0704");
+    expect(result.output.find(
+               "\"message\":\"cache-line padding must be requested with "
+               "CachePadded<T>\"") != std::string::npos,
+           "hidden cache padding diagnostic should explain CachePadded<T>");
+    const auto badLayout = extractStringArray(result.output, "badLayout");
+    expect(arrayContainsSubstring(badLayout, "local align cacheLine") &&
+               arrayContainsSubstring(badLayout,
+                                      "hidden cacheLine padding before stolen"),
+           "badLayout summary should describe hidden cache padding");
+  }
+
+  TemporaryDirectory temporary("zeno-layout-annotation-");
+  const fs::path explicitCase = temporary.path / "Explicit.toml";
+  {
+    std::ofstream output(explicitCase, std::ios::binary | std::ios::trunc);
+    output << "[source]\n"
+              "file = \"src/main.zn\"\n"
+              "text = '''\n"
+              "@Layout(cachePadded)\n"
+              "struct Counters {\n"
+              "    local: Atomic<U64>\n"
+              "    stolen: Atomic<U64>\n"
+              "}\n"
+              "'''\n"
+              "\n"
+              "[expect.layout]\n"
+              "contains = [\n"
+              "    \"Counters align cacheLine\",\n"
+              "    \"Counters.local offset cacheLineAligned\",\n"
+              "    \"Counters.stolen offset cacheLineAligned\",\n"
+              "]\n";
+    expect(static_cast<bool>(output), "should write explicit layout fixture");
+  }
+  const CommandResult explicitResult = runProcess(
+      {zeno, "layout-check", explicitCase.string(), "--format", "json"});
+  expect(explicitResult.exitCode == 0 &&
+             extractBool(explicitResult.output, "ok"),
+         "explicit @Layout(cachePadded) should align fields to cache lines: " +
+             explicitResult.output + explicitResult.error);
+}
+
+void verifyIncrementalChecks(const std::string &zeno, const fs::path &root) {
+  for (const auto &toml :
+       caseTomlFiles(root / "tests/spec/incremental-pass")) {
+    const CommandResult result = runProcess(
+        {zeno, "incremental-check", toml.string(), "--format", "json"});
+    expect(result.exitCode == 0,
+           "incremental-pass should exit 0: " + toml.string() +
+               " stderr=" + result.error + " stdout=" + result.output);
+    expect(extractBool(result.output, "ok"),
+           "incremental-pass should report ok=true: " + toml.string());
+    const std::string name = toml.parent_path().filename().string();
+    if (name == "layoutCAbiInvalidation") {
+      const auto recodegen = extractStringArray(result.output, "recodegen");
+      expect(arrayContainsSubstring(recodegen, "ffi.makePoint") &&
+                 arrayContainsSubstring(recodegen, "consumer.drawPoint"),
+             "layout ABI change should recodegen constructor and consumer");
+      std::string reason;
+      expect(extractString(result.output, "reason", reason) &&
+                 reason == "@Layout(C) size/field layout changed",
+             "layout ABI change should explain the layout invalidation reason");
+    }
+    if (name == "fromWidened") {
+      const auto recheck = extractStringArray(result.output, "recheck");
+      expect(recheck.size() == 2 && recheck[0] == "api.select.signature" &&
+                 recheck[1] == "app.render",
+             "widening from should recheck signature and direct users");
+    }
+  }
+
+  for (const auto &toml :
+       caseTomlFiles(root / "tests/spec/incremental-fail")) {
+    const CommandResult result = runProcess(
+        {zeno, "incremental-check", toml.string(), "--format", "json"});
+    expect(result.exitCode == 1,
+           "incremental-fail should exit 1: " + toml.string() +
+               " stderr=" + result.error + " stdout=" + result.output);
+    expect(!extractBool(result.output, "ok"),
+           "incremental-fail should report ok=false");
+    const std::string name = toml.parent_path().filename().string();
+    if (name == "cacheKeyMissingTrust") {
+      expect(result.output.find("\"cacheKeyStatus\":\"InvalidKey\"") !=
+                 std::string::npos,
+             "missing trust cache key must report InvalidKey");
+      expect(result.output.find("cache key is missing trust configuration") !=
+                 std::string::npos,
+             "missing trust failure should report the expected error");
+    }
+    if (name == "unstableDiagnosticOrder") {
+      expect(!extractBool(result.output, "diagnosticOrderStable"),
+             "unstable observed diagnostic order must fail stability");
+      expect(result.output.find(
+                 "diagnostics must be sorted by package, file, offset, and "
+                 "error code") != std::string::npos,
+             "unstable diagnostic order should report the expected error");
+    }
+  }
+}
+
+void verifyCliCacheIntegration(const std::string &zeno, const fs::path &root) {
+  TemporaryDirectory temporary("zeno-cli-cache-");
+  const fs::path cacheDirectory = temporary.path / "cache";
+  const fs::path source = root / "tests/spec/compile-fail/hole.zn";
+  const CommandResult first = runProcess(
+      {zeno, "check", source.string(), "--changed", "--cache-dir",
+       cacheDirectory.string(), "--diagnostic-format", "json"});
+  expect(first.exitCode == 1,
+         "compile-fail cache baseline should exit 1: " + first.output +
+             first.error);
+  expect(!first.output.empty(),
+         "compile-fail cache baseline should emit JSON diagnostics");
+  const CommandResult second = runProcess(
+      {zeno, "check", source.string(), "--changed", "--cache-dir",
+       cacheDirectory.string(), "--diagnostic-format", "json"});
+  expect(second.exitCode == first.exitCode,
+         "cache hit must preserve the diagnostic exit code");
+  expect(second.output == first.output,
+         "cache hit must replay byte-identical JSON diagnostics");
+  const CommandResult affected = runProcess(
+      {zeno, "check", source.string(), "--affected", "--cache-dir",
+       cacheDirectory.string(), "--diagnostic-format", "json"});
+  expect(affected.exitCode == first.exitCode &&
+             affected.output == first.output,
+         "--affected cache hit must replay identical diagnostics");
+  bool foundObject = false;
+  const fs::path objects = cacheDirectory / "v1" / "objects";
+  if (fs::is_directory(objects)) {
+    for (const auto &entry : fs::recursive_directory_iterator(objects)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".zic") {
+        foundObject = true;
+        break;
+      }
+    }
+  }
+  expect(foundObject,
+         "--cache-dir should persist cached objects under v1/objects");
+}
+
 void verifyUsageAndTextDiagnostics(const std::string &zeno,
                                    const fs::path &root) {
   expect(runProcess({zeno}).exitCode == 2,
@@ -322,6 +597,10 @@ void verifyUsageAndTextDiagnostics(const std::string &zeno,
          "test without a path should exit with usage code 2");
   expect(runProcess({zeno, "api", "--update", "--check"}).exitCode == 2,
          "api --update --check should exit with usage code 2");
+  expect(runProcess({zeno, "layout-check"}).exitCode == 2,
+         "layout-check without a path should exit with usage code 2");
+  expect(runProcess({zeno, "incremental-check"}).exitCode == 2,
+         "incremental-check without a path should exit with usage code 2");
 
   const CommandResult text = runProcess(
       {zeno, "manifest-check",
@@ -351,6 +630,9 @@ int main(int argc, char **argv) {
     verifyManifestPass(zeno, root);
     verifyManifestFail(zeno, root);
     verifyPackageFail(zeno, root);
+    verifyLayoutChecks(zeno, root);
+    verifyIncrementalChecks(zeno, root);
+    verifyCliCacheIntegration(zeno, root);
     verifyUsageAndTextDiagnostics(zeno, root);
   } catch (const TestFailure &failure) {
     std::cerr << "cli spec test failed: " << failure.what() << '\n';

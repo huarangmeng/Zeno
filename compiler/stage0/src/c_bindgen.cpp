@@ -852,7 +852,9 @@ std::optional<std::string> ownedTagId(const Json &node) {
   if (items == nullptr)
     return std::nullopt;
   for (const auto &item : *items) {
-    const auto *tag = item.get("ownedTagDecl");
+    if (!item.flag("isTagOwned"))
+      continue;
+    const auto *tag = item.get("decl");
     if (tag != nullptr && !tag->text("id").empty())
       return tag->text("id");
   }

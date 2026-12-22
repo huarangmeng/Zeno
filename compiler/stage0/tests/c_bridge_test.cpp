@@ -43,7 +43,7 @@ std::string shellQuote(const fs::path &path) {
   return result;
 }
 
-bool isLlvm21Clang(const fs::path &clang, const fs::path &directory) {
+bool isLlvm22Clang(const fs::path &clang, const fs::path &directory) {
   if (!fs::exists(clang))
     return false;
   const fs::path version = directory / "clang-version.txt";
@@ -54,27 +54,27 @@ bool isLlvm21Clang(const fs::path &clang, const fs::path &directory) {
   std::ifstream input(version);
   const std::string contents((std::istreambuf_iterator<char>(input)),
                              std::istreambuf_iterator<char>());
-  return contents.find("version 21.") != std::string::npos;
+  return contents.find("version 22.") != std::string::npos;
 }
 
-fs::path findLlvm21Clang(const fs::path &directory) {
+fs::path findLlvm22Clang(const fs::path &directory) {
   std::vector<fs::path> candidates;
   if (const char *configured = std::getenv("ZENO_LLVM_CLANG"))
     candidates.emplace_back(configured);
   if (const char *tools = std::getenv("LLVM_TOOLS_BINARY_DIR"))
     candidates.emplace_back(fs::path(tools) / "clang");
-  candidates.emplace_back("/opt/homebrew/opt/llvm@21/bin/clang");
-  candidates.emplace_back("/usr/local/opt/llvm@21/bin/clang");
-  const fs::path cellar = "/opt/homebrew/Cellar/llvm@21";
+  candidates.emplace_back("/opt/homebrew/opt/llvm@22/bin/clang");
+  candidates.emplace_back("/usr/local/opt/llvm@22/bin/clang");
+  const fs::path cellar = "/opt/homebrew/Cellar/llvm@22";
   if (fs::exists(cellar)) {
     for (const auto &entry : fs::directory_iterator(cellar))
       candidates.emplace_back(entry.path() / "bin/clang");
   }
   for (const auto &candidate : candidates) {
-    if (isLlvm21Clang(candidate, directory))
+    if (isLlvm22Clang(candidate, directory))
       return candidate;
   }
-  throw TestFailure("LLVM 21 clang was not found in the environment");
+  throw TestFailure("LLVM 22 clang was not found in the environment");
 }
 
 void writeFile(const fs::path &path, std::string_view contents) {
@@ -421,7 +421,7 @@ void testSemanticModuleSelectionAndFailClosedLowering() {
          "generic C ABI functions must fail before producing partial IR");
 }
 
-void testLlvm21ObjectAndNativeExecution() {
+void testLlvm22ObjectAndNativeExecution() {
   CBridgeSignature scalarSignature;
   scalarSignature.implementationSymbol = "zeno_scalar_abi";
   scalarSignature.exportedSymbol = "scalar_abi";
@@ -567,7 +567,7 @@ int main(void) {
       ("zeno-c-bridge-" + std::to_string(static_cast<long long>(getpid())));
   fs::remove_all(directory);
   fs::create_directories(directory);
-  const fs::path clang = findLlvm21Clang(directory);
+  const fs::path clang = findLlvm22Clang(directory);
   const fs::path bridgeIr = directory / "bridge.ll";
   const fs::path bridgeObject = directory / "bridge.o";
   const fs::path harnessC = directory / "harness.c";
@@ -582,14 +582,14 @@ int main(void) {
       shellQuote(clang) + " -x ir -c " + shellQuote(bridgeIr) + " -o " +
       shellQuote(bridgeObject) + " > " + shellQuote(log) + " 2>&1";
   expect(std::system(compileBridge.c_str()) == 0,
-         "LLVM 21 clang must verify and compile generated bridge IR");
+         "LLVM 22 clang must verify and compile generated bridge IR");
   expect(fs::exists(bridgeObject) && fs::file_size(bridgeObject) > 0,
          "bridge lowering must produce a real object file");
   const std::string compileHarness =
       shellQuote(clang) + " -std=c17 -c " + shellQuote(harnessC) + " -o " +
       shellQuote(harnessObject) + " >> " + shellQuote(log) + " 2>&1";
   expect(std::system(compileHarness.c_str()) == 0,
-         "LLVM 21 clang must compile the independent C ABI harness");
+         "LLVM 22 clang must compile the independent C ABI harness");
   expect(fs::exists(harnessObject) && fs::file_size(harnessObject) > 0,
          "C ABI harness must produce a separate real object file");
   const std::string link = shellQuote(clang) + " " + shellQuote(bridgeObject) +
@@ -597,7 +597,7 @@ int main(void) {
                            shellQuote(executable) + " >> " + shellQuote(log) +
                            " 2>&1";
   expect(std::system(link.c_str()) == 0,
-         "LLVM 21 clang must link the generated bridge object");
+         "LLVM 22 clang must link the generated bridge object");
   const int status = std::system(shellQuote(executable).c_str());
   expect(WIFEXITED(status) && WEXITSTATUS(status) == 0,
          "generated C bridge machine code should execute successfully");
@@ -611,7 +611,7 @@ int main() {
     testStructuredValidationAndStableDiagnostics();
     testLoweringShape();
     testSemanticModuleSelectionAndFailClosedLowering();
-    testLlvm21ObjectAndNativeExecution();
+    testLlvm22ObjectAndNativeExecution();
     std::cout << "c bridge tests passed\n";
     return 0;
   } catch (const std::exception &error) {

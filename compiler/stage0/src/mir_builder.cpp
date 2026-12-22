@@ -339,9 +339,8 @@ private:
       if (entry != nullptr && entry->kind == MirLocalKind::Temporary)
         access = AccessMode::Move;
     }
-    if (access == AccessMode::Move && value.place &&
-        value.place->projections.empty())
-      clearFlagBeforeMove(value.place->local, span);
+    if (access == AccessMode::Move && value.place)
+      recordMovePlace(*value.place, span);
     return access;
   }
 
@@ -421,6 +420,14 @@ private:
     emit(span, MirSetDropFlagStatement{*entry->dropFlag, false});
   }
 
+  void recordMovePlace(const MirPlace &place, const SourceSpan &span) {
+    if (place.projections.empty()) {
+      clearFlagBeforeMove(place.local, span);
+    } else {
+      partiallyMovedLocals_.insert(place.local.value);
+    }
+  }
+
   void assignPlace(const MirPlace &destination, MirRvalue rvalue,
                    const SourceSpan &span, bool initializeFlag = true) {
     emit(span, MirAssignStatement{destination, std::move(rvalue)});
@@ -449,7 +456,7 @@ private:
           value.place->access == AccessMode::Move ? AccessMode::Move
                                                   : AccessMode::Read;
       if (access == AccessMode::Move)
-        clearFlagBeforeMove(value.place->local, span);
+        recordMovePlace(*value.place, span);
       emit(span, MirAssignStatement{
                     rootPlace(returnLocal(), span, AccessMode::Write),
                     MirUseRvalue{operandFor(value, access)}});
@@ -610,9 +617,7 @@ private:
                                                : AccessMode::Read);
                 if (const auto *move =
                         std::get_if<MirMoveOperand>(&operand)) {
-                  if (move->place.projections.empty())
-                    clearFlagBeforeMove(move->place.local,
-                                        expression->span);
+                  recordMovePlace(move->place, expression->span);
                 }
                 assignPlace(destination, MirUseRvalue{operand},
                             expression->span, true);
@@ -1508,9 +1513,8 @@ private:
            isCopyType(lowered->type))) {
         access = AccessMode::Read;
       }
-      if (access == AccessMode::Move && lowered->place &&
-          lowered->place->projections.empty()) {
-        clearFlagBeforeMove(lowered->place->local, span);
+      if (access == AccessMode::Move && lowered->place) {
+        recordMovePlace(*lowered->place, span);
       }
       arguments.push_back(operandFor(*lowered, access));
     }
@@ -1556,6 +1560,15 @@ private:
         resultView = HirViewKind::Shared;
     }
 
+    // A shared `-> T from self` return on a Copy non-view type produces an
+    // independent copied value rather than a borrowed view of the receiver.
+    if (returnMode != HirReturnMode::MutableBorrow &&
+        viewKindOf(resultType) == HirViewKind::None && isCopyType(resultType)) {
+      borrowedResult = false;
+      returnMode = HirReturnMode::Owned;
+      resultView = HirViewKind::None;
+    }
+
     const OwnershipKind tempOwnership =
         borrowedResult
             ? (returnMode == HirReturnMode::MutableBorrow
@@ -1568,6 +1581,11 @@ private:
         resultType, span, tempOwnership,
         resultView != HirViewKind::None ? std::optional(resultView)
                                         : std::nullopt);
+    if (isBorrowOrViewLocal(temp) && !borrowScopes_.empty()) {
+      auto &scope = borrowScopes_.back();
+      if (std::find(scope.begin(), scope.end(), temp) == scope.end())
+        scope.push_back(temp);
+    }
 
     if (borrowedResult && canonicalFunctionIdValid(calleeFunction)) {
       const auto paths = effectiveHirReturnSources(module_, *calleeFunction);
@@ -1617,19 +1635,55 @@ private:
     return function != nullptr;
   }
 
+  bool isBorrowOrViewLocal(MirLocalId id) const {
+    const MirLocal *entry = local(id);
+    if (entry == nullptr)
+      return false;
+    return entry->ownership == OwnershipKind::SharedBorrow ||
+           entry->ownership == OwnershipKind::MutableBorrow ||
+           (entry->viewKind != HirViewKind::None &&
+            entry->ownership == OwnershipKind::Copy);
+  }
+
+  void expireBorrowLocals(const std::vector<MirLocalId> &locals,
+                          const SourceSpan &span) {
+    if (!current_)
+      return;
+    for (std::size_t i = locals.size(); i > 0; --i) {
+      emit(span, MirStorageDeadStatement{locals[i - 1]});
+    }
+  }
+
+  void expireBorrowScopesTo(std::size_t targetDepth, const SourceSpan &span) {
+    if (!current_)
+      return;
+    for (std::size_t depth = borrowScopes_.size(); depth > targetDepth; --depth) {
+      expireBorrowLocals(borrowScopes_[depth - 1], span);
+    }
+  }
+
   bool lowerBodyTo(const HirBody &body, std::optional<MirLocalId> destination,
                    HirTypeId valueType) {
+    borrowScopes_.emplace_back();
     for (const auto &statement : body.statements) {
-      if (!current_)
+      if (!current_) {
+        borrowScopes_.pop_back();
         return false;
+      }
       lowerStatement(statement);
     }
-    if (!current_)
+    if (!current_) {
+      borrowScopes_.pop_back();
       return false;
+    }
     if (body.tail) {
       auto value = lowerExpr(*body.tail);
-      if (!value)
+      if (!value) {
+        auto scope = std::move(borrowScopes_.back());
+        borrowScopes_.pop_back();
+        expireBorrowLocals(scope, body.span);
         return true;
+      }
       if (destination) {
         assignOperand(*destination, valueType,
                       operandFor(*value, AccessMode::Read), body.span);
@@ -1639,15 +1693,22 @@ private:
                     MirConstantOperand{dummyLiteral(unitType(), body.span)},
                     body.span);
     }
+    auto scope = std::move(borrowScopes_.back());
+    borrowScopes_.pop_back();
+    expireBorrowLocals(scope, body.span);
     return current_.has_value();
   }
 
   void lowerStatements(const HirBody &body) {
+    borrowScopes_.emplace_back();
     for (const auto &statement : body.statements) {
       if (!current_)
         break;
       lowerStatement(statement);
     }
+    auto scope = std::move(borrowScopes_.back());
+    borrowScopes_.pop_back();
+    expireBorrowLocals(scope, body.span);
   }
 
   void lowerStatement(const HirStatement &statement) {
@@ -1727,10 +1788,19 @@ private:
                          !isCopyType(pattern->type)) {
                 ownershipOverride = OwnershipKind::SharedBorrow;
                 viewOverride = HirViewKind::Shared;
+              } else if (binding.mode == HirBindingMode::Ref ||
+                         binding.mode == HirBindingMode::RefMut) {
+                ownershipOverride = OwnershipKind::Copy;
               }
               const MirLocalId localId = ensureHirLocal(
                   *binding.local, pattern->type, span, mutableBinding,
                   ownershipOverride, viewOverride);
+              if (isBorrowOrViewLocal(localId) && !borrowScopes_.empty()) {
+                auto &scope = borrowScopes_.back();
+                if (std::find(scope.begin(), scope.end(), localId) ==
+                    scope.end())
+                  scope.push_back(localId);
+              }
               emit(span, MirStorageLiveStatement{localId});
               MirPlace destination =
                   rootPlace(localId, span, AccessMode::Write);
@@ -1746,8 +1816,6 @@ private:
               MirRvalue rvalue;
               const std::optional<MirPlace> sourcePlace =
                   projectedSource ? projectedSource : source.place;
-              bool movedProjection = false;
-              MirLocalId movedProjectionRoot{};
               if (sourcePlace) {
                 MirPlace place = *sourcePlace;
                 place.span = span;
@@ -1760,12 +1828,8 @@ private:
                             source.place->access == AccessMode::Move
                         ? AccessMode::Move
                         : AccessMode::Read;
-                movedProjection =
-                    access == AccessMode::Move &&
-                    !place.projections.empty();
-                movedProjectionRoot = place.local;
                 if (access == AccessMode::Move)
-                  clearFlagBeforeMove(place.local, span);
+                  recordMovePlace(place, span);
                 place.access = access;
                 if (access == AccessMode::Move)
                   rvalue = MirUseRvalue{MirMoveOperand{place}};
@@ -1775,16 +1839,6 @@ private:
                 rvalue = MirUseRvalue{source.operand};
               }
               assignPlace(destination, std::move(rvalue), span, true);
-              if (movedProjection) {
-                const MirLocal *root = local(movedProjectionRoot);
-                if (root != nullptr &&
-                    root->ownership == OwnershipKind::Owned) {
-                  emit(span, MirDeinitStatement{rootPlace(
-                                movedProjectionRoot, span, AccessMode::Write)});
-                  if (root->dropFlag)
-                    emit(span, MirSetDropFlagStatement{*root->dropFlag, false});
-                }
-              }
               // Register a borrow loan for view / borrow-return bindings when
               // the source storage is writable. Compiler-generated comparison
               // and pattern bindings are materialized snapshots, not user
@@ -2026,14 +2080,20 @@ private:
   }
 
   void lowerLoopBody(const HirBody &body) {
+    borrowScopes_.emplace_back();
     for (const auto &statement : body.statements) {
-      if (!current_)
+      if (!current_) {
+        borrowScopes_.pop_back();
         return;
+      }
       lowerStatement(statement);
     }
     if (current_ && body.tail) {
       (void)lowerExpr(*body.tail);
     }
+    auto scope = std::move(borrowScopes_.back());
+    borrowScopes_.pop_back();
+    expireBorrowLocals(scope, body.span);
   }
 
   std::optional<BuilderValue> lowerIf(const HirExpression &expression,
@@ -2314,6 +2374,7 @@ private:
   struct LoopEntry {
     MirBasicBlockId breakTarget;
     MirBasicBlockId continueTarget;
+    std::size_t borrowScopeDepth = 0;
   };
 
   std::optional<BuilderValue> lowerControl(
@@ -2353,7 +2414,8 @@ private:
                               MirEdge{bodyBlock, MirEdgeKind::Normal}}},
                             MirEdge{exitBlock, MirEdgeKind::Normal}});
               current_ = bodyBlock;
-              loopStack_.push_back({exitBlock, conditionBlock});
+              loopStack_.push_back(
+                  {exitBlock, conditionBlock, borrowScopes_.size()});
               if (const auto *body = module_.find(control.body))
                 lowerLoopBody(*body);
               loopStack_.pop_back();
@@ -2411,7 +2473,8 @@ private:
                               MirEdge{bodyBlock, MirEdgeKind::Normal}}},
                             MirEdge{exitBlock, MirEdgeKind::Normal}});
               current_ = bodyBlock;
-              loopStack_.push_back({exitBlock, conditionBlock});
+              loopStack_.push_back(
+                  {exitBlock, conditionBlock, borrowScopes_.size()});
               if (auto next = lowerExpr(control.iterator.next)) {
                 *next = materializeDeferred(std::move(*next), expression.span);
                 bindPattern(control.itemPattern, *next, expression.span, true,
@@ -2428,13 +2491,19 @@ private:
               return result;
             },
             [&](const HirBreakExpression &) -> std::optional<BuilderValue> {
-              if (!loopStack_.empty())
+              if (!loopStack_.empty()) {
+                expireBorrowScopesTo(loopStack_.back().borrowScopeDepth,
+                                     expression.span);
                 gotoBlock(expression.span, loopStack_.back().breakTarget);
+              }
               return std::nullopt;
             },
             [&](const HirContinueExpression &) -> std::optional<BuilderValue> {
-              if (!loopStack_.empty())
+              if (!loopStack_.empty()) {
+                expireBorrowScopesTo(loopStack_.back().borrowScopeDepth,
+                                     expression.span);
                 gotoBlock(expression.span, loopStack_.back().continueTarget);
+              }
               return std::nullopt;
             },
             [&](const HirTryExpression &control)
@@ -2657,11 +2726,25 @@ private:
           exitBlock.statements.push_back(
               {span, MirStorageDeadStatement{entry.id}});
       }
+      std::vector<std::size_t> wholeDropLocals;
+      for (const std::size_t idx : ownedLocals) {
+        const auto &entry = result_.locals[idx];
+        if (partiallyMovedLocals_.contains(entry.id.value)) {
+          exitBlock.statements.push_back(
+              {span, MirDeinitStatement{
+                         rootPlace(entry.id, span, AccessMode::Write)}});
+          if (entry.dropFlag)
+            exitBlock.statements.push_back(
+                {span, MirSetDropFlagStatement{*entry.dropFlag, false}});
+        } else {
+          wholeDropLocals.push_back(idx);
+        }
+      }
       MirBasicBlockId current = MirBasicBlockId{2};
-      for (std::size_t i = 0; i < ownedLocals.size(); ++i) {
-        const auto &entry = result_.locals[ownedLocals[i]];
+      for (std::size_t i = 0; i < wholeDropLocals.size(); ++i) {
+        const auto &entry = result_.locals[wholeDropLocals[i]];
         MirBasicBlockId next = addBlock(span, false);
-        if (i + 1 == ownedLocals.size()) {
+        if (i + 1 == wholeDropLocals.size()) {
           result_.blocks[next.value].terminator = {
               span, MirReturnTerminator{}};
         }
@@ -2677,12 +2760,27 @@ private:
         result_.blocks[current.value].terminator = {span, std::move(drop)};
         current = next;
       }
-      if (ownedLocals.empty())
+      if (wholeDropLocals.empty())
         exitBlock.terminator = {span, MirReturnTerminator{}};
     }
-    // Cleanup chain starting at block 1. Cleanup blocks use deinit + flag
-    // clearing so that every outgoing edge can remain a Cleanup edge.
+    // Cleanup chain starting at block 1. Expire view/borrow loans before
+    // deinitializing owners, matching normal exit block 2.
     {
+      auto &cleanupEntry = result_.blocks[1];
+      cleanupEntry.span = span;
+      cleanupEntry.isCleanup = true;
+      cleanupEntry.statements.clear();
+      for (std::size_t i = result_.locals.size(); i > 1; --i) {
+        const auto &entry = result_.locals[i - 1];
+        const bool viewOrBorrow =
+            entry.ownership == OwnershipKind::SharedBorrow ||
+            entry.ownership == OwnershipKind::MutableBorrow ||
+            (entry.viewKind != HirViewKind::None &&
+             entry.ownership == OwnershipKind::Copy);
+        if (viewOrBorrow)
+          cleanupEntry.statements.push_back(
+              {span, MirStorageDeadStatement{entry.id}});
+      }
       MirBasicBlockId current = MirBasicBlockId{1};
       for (std::size_t i = 0; i < ownedLocals.size(); ++i) {
         const auto &entry = result_.locals[ownedLocals[i]];
@@ -2694,7 +2792,8 @@ private:
         auto &block = result_.blocks[current.value];
         block.span = span;
         block.isCleanup = true;
-        block.statements.clear();
+        if (current.value != 1)
+          block.statements.clear();
         block.statements.push_back(
             {span, MirDeinitStatement{
                        rootPlace(entry.id, span, AccessMode::Write)}});
@@ -2709,7 +2808,6 @@ private:
       if (ownedLocals.empty()) {
         result_.blocks[1].span = span;
         result_.blocks[1].isCleanup = true;
-        result_.blocks[1].statements.clear();
         result_.blocks[1].terminator = {span, MirUnreachableTerminator{}};
       }
     }
@@ -2723,6 +2821,8 @@ private:
   std::unordered_map<std::uint32_t, BuilderValue> exprCache_;
   std::optional<MirBasicBlockId> current_;
   std::vector<LoopEntry> loopStack_;
+  std::vector<std::vector<MirLocalId>> borrowScopes_;
+  std::unordered_set<std::uint32_t> partiallyMovedLocals_;
 };
 
 } // namespace

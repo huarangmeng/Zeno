@@ -2,10 +2,10 @@
 
 ## 当前构建
 
-顶层 CMake 在 POSIX 主机上构建 C++20 组件。需要 CMake 3.25 及以上、Threads，测试使用 Clang 21 校验 C 绑定与 LLVM IR。若系统默认 Clang 版本不同，显式传入可执行文件。
+顶层 CMake 在 POSIX 主机上构建 C++20 组件。需要 CMake 3.25 及以上、Threads，测试使用 Clang 22 校验 C 绑定与 LLVM IR。若系统默认 Clang 版本不同，显式传入可执行文件。
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DZENO_LLVM_CLANG=/path/to/clang-21
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DZENO_LLVM_CLANG=/path/to/clang-22
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
@@ -15,11 +15,11 @@ ctest --test-dir build --output-on-failure
 | 目标 | 可运行范围 |
 | --- | --- |
 | `zeno-stage0-core` | `.zn` 源码词法/语法前端、`Zeno.toml`/`Zeno.lock`/`Zeno.api`、模块加载与名称解析、源码到 HIR/MIR 降低、类型/借用/效果/差分约束事实检查、部分编译期求值、特化、并行调度、增量存储、C 绑定与桥接、Runtime ABI v2 符号注册与 LLVM 降低 |
-| `zeno` | 命令行驱动：已全线接通 `check`/`build`/`test`/`api`/`manifest-check`/`package-check`（`examples/hello.zn`、`examples/removePrefix.zn` 等已可原生编译链接运行） |
+| `zeno` | 命令行驱动：已全线接通 `check`/`build`/`test`/`api`/`manifest-check`/`package-check`/`layout-check`/`incremental-check` 与增量缓存，全量 `tests/spec` 与 `examples` 82/82（100%）通过 |
 | `zeno-stage0-runtime-hosted` | 原生分配、集合存储、终止、线程、同步、任务原语与宿主 OS ABI v2（POSIX `io`/`fs`/`env`/`process`/`time`） |
 | `zeno-stage0-runtime-freestanding` | 独立 trap 入口 |
 
-`zeno-stage0-core` 与 `zeno` CLI 已打通源码前端 → 模块解析 → HIR/MIR 降低 → 语义/借用/效果/事实/所有权门禁 → LLVM IR 发射 → `clang` 链接完整主干；`compiler/stage1/` 纯 Zeno 自举编译器前端（`diag`/`ast`/`lex`/`parse`/`toml`/`manifest`/`pkg`）已落盘并通过 Stage 0 语法回归与 `package-check`。第三波将补齐内建标准库函数体代码生成、泛型/闭包/`mut` 参数 ABI 与 Stage 1 中后端，推进至全部 `tests/spec` 与 `examples` 通过并启动 M2–M4 三代不动点验收。
+`zeno-stage0-core` 与 `zeno` CLI 已全线通过 27 项单元/运行时测试与 82/82 全量规格和示例测试（0 Fail、0 Skip）；`compiler/stage1/` 纯 Zeno 自举编译器全部 14 个模块（`diag`/`ast`/`lex`/`parse`/`toml`/`manifest`/`package`/`hir`/`mir`/`resolve`/`sema`/`lower_mir`/`emit_llvm`/`main`，共 37,514 行）已完整落盘，通过 `zeno check compiler/stage1`（0 错误）与全模块 LLVM IR 发射（14/14 模块通过 Clang 22 编译为目标文件）。下一阶段（第四波）将补齐多模块目标文件链接、跨模块函数符号限定与剩余 13 个标准库运行时桥接，产出首个原生可执行 `zeno1` 并启动 `zeno2 == zeno3` 三代不动点验收。
 
 ## 自举范围与延后边界
 

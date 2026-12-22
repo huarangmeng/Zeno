@@ -46,8 +46,15 @@ struct ModuleFixture {
   RuntimeCallSite site;
 };
 
+bool isCallbackAbi(RuntimeCType type) {
+  return type == RuntimeCType::ThreadEntry ||
+         type == RuntimeCType::HashFunction ||
+         type == RuntimeCType::KeyEqualFunction ||
+         type == RuntimeCType::TaskEntry;
+}
+
 HirTypeId abiType(const RuntimeAbiType &abi) {
-  if (abi.pointerDepth > 0)
+  if (abi.pointerDepth > 0 || isCallbackAbi(abi.type))
     return HirTypeId{6};
   switch (abi.type) {
   case RuntimeCType::Void:
@@ -69,7 +76,7 @@ HirTypeId abiType(const RuntimeAbiType &abi) {
 MirOperand constantFor(const RuntimeAbiType &abi) {
   const HirTypeId type = abiType(abi);
   HirConstValue value;
-  if (abi.pointerDepth > 0)
+  if (abi.pointerDepth > 0 || isCallbackAbi(abi.type))
     value = HirNullValue{};
   else if (abi.type == RuntimeCType::I32)
     value = std::int64_t{0};
@@ -274,9 +281,35 @@ void testAllocatorFailureBranchesToOomAndLlvmCompiles() {
   const int status = std::system(command.c_str());
   expect(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
              fs::exists(objectPath) && fs::file_size(objectPath) > 0,
-         "LLVM 21 Clang must compile lowered runtime calls to machine code");
+         "LLVM 22 Clang must compile lowered runtime calls to machine code");
   fs::remove(irPath);
   fs::remove(objectPath);
+}
+
+fs::path findRuntimeLibrary() {
+  std::vector<fs::path> candidates;
+  if (const char *configured = std::getenv("ZENO_STAGE0_RUNTIME_LIB"))
+    candidates.emplace_back(configured);
+  if (const char *hosted = std::getenv("ZENO_STAGE0_RUNTIME_HOSTED"))
+    candidates.emplace_back(hosted);
+  fs::path current = fs::current_path();
+  for (int depth = 0; depth < 6; ++depth) {
+    candidates.emplace_back(current / "runtime" / "stage0" /
+                             "libzeno-stage0-runtime-hosted.a");
+    candidates.emplace_back(current / "libzeno-stage0-runtime-hosted.a");
+    candidates.emplace_back(current / "build" / "runtime" / "stage0" /
+                             "libzeno-stage0-runtime-hosted.a");
+    if (!current.has_parent_path() || current.parent_path() == current)
+      break;
+    current = current.parent_path();
+  }
+  for (const auto &candidate : candidates) {
+    if (fs::exists(candidate) && fs::file_size(candidate) > 0)
+      return candidate;
+  }
+  throw TestFailure(
+      "libzeno-stage0-runtime-hosted.a was not found; set "
+      "ZENO_STAGE0_RUNTIME_LIB");
 }
 
 void testHostOsRuntimeCallLowering() {
@@ -410,9 +443,79 @@ void testHostOsRuntimeCallLowering() {
   const int status = std::system(command.c_str());
   expect(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
              fs::exists(objectPath) && fs::file_size(objectPath) > 0,
-         "HostOs runtime call IR must compile with LLVM 21 Clang");
+         "HostOs runtime call IR must compile with LLVM 22 Clang");
+  const fs::path executable = base.string() + "-hostos";
+  const fs::path stdoutPath = base.string() + ".stdout";
+  const fs::path stderrPath = base.string() + ".stderr";
+  const fs::path logPath = base.string() + ".link.log";
+  std::string link = quote(fs::path(ZENO_LLVM_CLANG)) + " " +
+                     quote(objectPath) + " " +
+                     quote(findRuntimeLibrary());
+#if defined(__APPLE__)
+  link += " -lc++";
+#else
+  link += " -lstdc++";
+#endif
+  link += " -o " + quote(executable) + " > " + quote(logPath) + " 2>&1";
+  expect(std::system(link.c_str()) == 0 &&
+             fs::exists(executable),
+         "HostOs runtime call object must link against the hosted runtime");
+  const std::string runCommand = quote(executable) + " > " +
+                                 quote(stdoutPath) + " 2> " +
+                                 quote(stderrPath);
+  const int runStatus = std::system(runCommand.c_str());
+  expect(runStatus != -1 && WIFEXITED(runStatus) &&
+             WEXITSTATUS(runStatus) == 0,
+         "linked HostOs runtime call binary must exit with status 0");
+  std::ifstream output(stdoutPath);
+  const std::string outputText((std::istreambuf_iterator<char>(output)),
+                               std::istreambuf_iterator<char>());
+  expect(outputText == "host os\n",
+         "linked HostOs runtime call must write real stdout bytes");
   fs::remove(irPath);
   fs::remove(objectPath);
+  fs::remove(executable);
+  fs::remove(stdoutPath);
+  fs::remove(stderrPath);
+  fs::remove(logPath);
+}
+
+void testContainerRuntimeContractsLowerToRealSymbols() {
+  const auto registry = createDefaultRuntimeSymbolRegistry();
+  const std::vector<RuntimeSemanticId> contracts{
+      id(RuntimeSemanticOwner::String, RuntimeSemanticOperation::InitDefault),
+      id(RuntimeSemanticOwner::String, RuntimeSemanticOperation::Push),
+      id(RuntimeSemanticOwner::String, RuntimeSemanticOperation::Drop),
+      id(RuntimeSemanticOwner::Vec, RuntimeSemanticOperation::InitDefault),
+      id(RuntimeSemanticOwner::Vec, RuntimeSemanticOperation::Push),
+      id(RuntimeSemanticOwner::Vec, RuntimeSemanticOperation::Drop),
+      id(RuntimeSemanticOwner::Map, RuntimeSemanticOperation::InitDefault),
+      id(RuntimeSemanticOwner::Map, RuntimeSemanticOperation::Insert),
+      id(RuntimeSemanticOwner::Map, RuntimeSemanticOperation::Lookup),
+      id(RuntimeSemanticOwner::Map, RuntimeSemanticOperation::Remove),
+      id(RuntimeSemanticOwner::Map, RuntimeSemanticOperation::Drop),
+  };
+  for (const auto semanticId : contracts) {
+    const auto &item = contract(registry, semanticId);
+    auto input = fixture(item);
+    RuntimeCallLoweringOptions options;
+    options.lowerDefaultAllocatorFailure = false;
+    const auto lowered = lowerRuntimeCalls(input.module, {input.site}, registry,
+                                           options);
+    expect(lowered.accepted(),
+           "container runtime contract must lower: " + item.symbol);
+    const auto llvm = lowerSemanticMirToLlvmIr(*lowered.module);
+    if (!llvm.accepted()) {
+      std::string message = "container runtime LLVM lowering failed:";
+      for (const auto &diagnostic : llvm.diagnostics)
+        message += "\n- " + diagnostic.message;
+      throw TestFailure(message);
+    }
+    expect(llvm.ir.find("call i32 @" + item.symbol) != std::string::npos ||
+               llvm.ir.find("call void @" + item.symbol) != std::string::npos,
+           "container runtime call must lower to the real runtime symbol " +
+               item.symbol);
+  }
 }
 
 void testAbiProfileAndUnknownCallsFailClosed() {
@@ -470,6 +573,7 @@ int main() {
     testEffectsAndRuntimeNeedsPropagate();
     testAllocatorFailureBranchesToOomAndLlvmCompiles();
     testHostOsRuntimeCallLowering();
+    testContainerRuntimeContractsLowerToRealSymbols();
     testAbiProfileAndUnknownCallsFailClosed();
     std::cout << "runtime_call_lowering_test: PASS\n";
     return 0;

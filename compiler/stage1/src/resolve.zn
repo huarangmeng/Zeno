@@ -1,0 +1,5344 @@
+// ============================================================================
+// Stage 1 Name Resolution & Module Loading (pure Zeno)
+// ----------------------------------------------------------------------------
+// Mirrors Stage 0 module_loader.cpp + name_resolver.cpp:
+//   - built-in library discovery (lib/zeno/{core,alloc,std}/src)
+//   - package / single-file module loading through parseSource
+//   - deterministic symbol / impl / scope tables (flat Vec, lexical order)
+//   - visibility, duplicate, cycle and unresolved-name diagnostics
+// Entry point:
+//   pub fun resolvePackage(request: ResolveRequest) -> ResolveResult
+// ============================================================================
+
+use core.traits.Ordering
+use std.env
+use std.fs.{FileKind, metadata, readDir, readToString}
+use std.path.PathBuf
+use zenoStage1.ast.{
+    AccessMode, Annotation, AssociatedType, AstArena, BindingStatement, BlockId, CallExpr,
+    ClosureExpr, ConstantDecl, ConstantStatement, EnumDecl, EnumVariant, ExampleDecl, Expr,
+    ExprKind, FieldExpr, FieldPattern, ForStatement, ForeignDecl, FunctionDecl,
+    GenericArgument, GenericArgumentKind, GenericParameter, Identifier, IfExpr, ImplDecl,
+    ImplMember, ImplMemberKind, InterfaceDecl, InterfaceMember, InterfaceMemberKind, Item,
+    ItemDecl, ItemId, MatchArm, MatchExpr, NamedType, NodeId, Pattern, PatternId, PatternKind,
+    PathPattern, RecordDecl, ReturnStatement, SourceFile, Statement, StatementKind, StaticDecl,
+    StructField, StructLiteralExpr, StmtId, TypeAliasDecl, TypeId, TypeKind, TypeNode, UseDecl,
+    Visibility, WhileStatement, noBlock, noNode, noPattern, noStmt, noType,
+}
+use zenoStage1.diag.{
+    Diagnostic, DiagnosticLabel, ErrorCode, FileId, FileTable, Position, Span,
+    hasErrorDiagnostic, makeError, sortDiagnostics,
+}
+use zenoStage1.hir.{
+    HirBuiltinTypeRole, HirDeclId, HirFnId, ImplId, LoadedModule, ModuleId, ModuleScope,
+    ResolvedImpl, ResolvedPackage, ResolvedSymbol, ResolvedSymbolKind, ResolveRequest,
+    ResolveResult, ScopeBinding, SymbolId, noImpl, noModule, noSymbol,
+}
+use zenoStage1.manifest.{
+    AllocatorConfig, DependencySource, DependencySpec, Manifest, OomConfig, PackageMeta,
+    PackageKind, PanicConfig, PanicStack, PanicStrategy, OomStrategy, TargetConfig,
+    TargetProfile, TrustConfig, WorkspaceMember, defaultManifest, parseManifestFile, zeroSpan,
+}
+use zenoStage1.package.{
+    PackageCheckOptions, PackageCheckResult, PackageEdge, PackageGraph, PackageNode,
+    checkPackage, defaultPackageGraph, pathJoin, normalizePathText,
+}
+use zenoStage1.parse.{ ParseResult, parseSource }
+
+const primitiveTypeUnset: U8 = 0
+
+// ============================================================================
+// Part 1: 通用文本、路径与 Manifest 克隆辅助
+// ============================================================================
+
+fun quotedMessage(prefix: Text, name: Text, suffix: Text) -> String {
+    var out = String.withCapacity(prefix.len() + name.len() + suffix.len())
+    out.push(prefix)
+    out.push(name)
+    out.push(suffix)
+    return move out
+}
+
+fun joinWithSeparator(left: Text, right: Text, separator: Text) -> String {
+    if left.len() == 0 {
+        return String.from(right)
+    }
+    if right.len() == 0 {
+        return String.from(left)
+    }
+    var out = String.withCapacity(left.len() + right.len() + separator.len())
+    out.push(left)
+    out.push(separator)
+    out.push(right)
+    return move out
+}
+
+fun joinDotSegments(segments: Vec<String>) -> String {
+    var out = String.withCapacity(32)
+    for i in 0..segments.len() {
+        if i != 0 {
+            out.pushChar('.')
+        }
+        out.push(segments.at(i).view())
+    }
+    return move out
+}
+
+fun lastDotSegment(text: Text) -> String {
+    var start: USize = 0
+    for i in 0..text.len() {
+        if text.byteAt(i) == 46 {
+            start = i + 1
+        }
+    }
+    return String.from(text.dropFirst(start))
+}
+
+fun dropDotSuffix(text: Text) -> String {
+    var dot: Option<USize> = None
+    for i in 0..text.len() {
+        if text.byteAt(i) == 46 {
+            dot = Some(i)
+        }
+    }
+    match dot {
+        Some(index) => return String.from(text.slice(0, index))
+        None => return String.empty()
+    }
+    return String.empty()
+}
+
+fun lowerAsciiText(text: Text) -> String {
+    var out = String.withCapacity(text.len())
+    for i in 0..text.len() {
+        let byte = text.byteAt(i)
+        if byte >= 65 && byte <= 90 {
+            out.pushChar(Char.fromU32((byte + 32) as U32).unwrapOr('?'))
+        } else {
+            out.pushChar(Char.fromU32(byte as U32).unwrapOr('?'))
+        }
+    }
+    return move out
+}
+
+fun textContainsAt(text: Text, at: USize, needle: Text) -> Bool {
+    if at + needle.len() > text.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if text.byteAt(at + i) != needle.byteAt(i) {
+            return false
+        }
+    }
+    return true
+}
+
+fun pathIsDirectory(path: Text) -> Bool {
+    match metadata(path) {
+        Ok(meta) => return meta.kind == FileKind.Directory
+        Err(_) => return false
+    }
+}
+
+fun pathIsFile(path: Text) -> Bool {
+    match metadata(path) {
+        Ok(meta) => return meta.kind == FileKind.File
+        Err(_) => return false
+    }
+}
+
+fun parentDirectory(path: Text) -> Option<String> {
+    let normalized = PathBuf.from(path).normalize()
+    match normalized.parent() {
+        Some(parent) => return Some(String.from(parent.asText()))
+        None => return None
+    }
+    return None
+}
+
+fun fileStemName(path: Text) -> String {
+    let normalized = PathBuf.from(path).normalize()
+    match normalized.fileStem() {
+        Some(stem) => return String.from(stem)
+        None => return String.empty()
+    }
+    return String.empty()
+}
+
+fun isBuiltinRootDirectory(root: Text) -> Bool {
+    return pathIsDirectory(pathJoin(root, "core").view()) &&
+        pathIsDirectory(pathJoin(root, "alloc").view()) &&
+        pathIsDirectory(pathJoin(root, "std").view())
+}
+
+fun discoverBuiltinRoot(request: ResolveRequest) -> String {
+    if request.builtinLibRoot.len() > 0 {
+        return String.from(request.builtinLibRoot.view())
+    }
+    var starts = Vec::<String>.withCapacity(6)
+    if request.programPath.len() > 0 {
+        let program = PathBuf.from(request.programPath.view()).normalize()
+        match program.parent() {
+            Some(parent) => starts.push(String.from(parent.asText()))
+            None => {}
+        }
+    }
+    if request.inputPath.len() > 0 {
+        let input = PathBuf.from(request.inputPath.view()).normalize()
+        if pathIsDirectory(input.asText()) {
+            starts.push(String.from(input.asText()))
+        } else {
+            match input.parent() {
+                Some(parent) => starts.push(String.from(parent.asText()))
+                None => {}
+            }
+        }
+    }
+    match env.currentDir() {
+        Ok(directory) => starts.push(String.from(directory.asText()))
+        Err(_) => {}
+    }
+    starts.push(String.from("."))
+    for si in 0..starts.len() {
+        var current = PathBuf.from(starts.at(si).view())
+        var depth: USize = 0
+        while depth < 16 {
+            let candidate = current.join("lib").join("zeno")
+            if isBuiltinRootDirectory(candidate.asText()) {
+                return String.from(candidate.asText())
+            }
+            match current.parent() {
+                Some(parent) => {
+                    let same = parent.asText() == current.asText()
+                    if same {
+                        break
+                    }
+                    current = move parent
+                }
+                None => break
+            }
+            depth += 1
+        }
+    }
+    return String.empty()
+}
+
+fun cloneStringVec(values: Vec<String>) -> Vec<String> {
+    var result = Vec::<String>.withCapacity(values.len())
+    for i in 0..values.len() {
+        result.push(String.from(values.at(i).view()))
+    }
+    return move result
+}
+
+fun cloneDependencySpec(spec: DependencySpec) -> DependencySpec {
+    return DependencySpec {
+        key: String.from(spec.key.view()),
+        source: spec.source,
+        path: String.from(spec.path.view()),
+        gitUrl: String.from(spec.gitUrl.view()),
+        rev: String.from(spec.rev.view()),
+        version: String.from(spec.version.view()),
+        registry: String.from(spec.registry.view()),
+        span: spec.span,
+    }
+}
+
+fun cloneManifest(original: Manifest) -> Manifest {
+    var dependencies = Vec::<DependencySpec>.withCapacity(original.dependencies.len())
+    for i in 0..original.dependencies.len() {
+        dependencies.push(cloneDependencySpec(original.dependencies.at(i)))
+    }
+    var members = Vec::<WorkspaceMember>.withCapacity(original.workspaceMembers.len())
+    for i in 0..original.workspaceMembers.len() {
+        let member = original.workspaceMembers.at(i)
+        members.push(WorkspaceMember {
+            pattern: String.from(member.pattern.view()),
+            span: member.span,
+        })
+    }
+    return Manifest {
+        hasPackageSection: original.hasPackageSection,
+        hasWorkspaceSection: original.hasWorkspaceSection,
+        package: PackageMeta {
+            name: String.from(original.package.name.view()),
+            hasName: original.package.hasName,
+            version: String.from(original.package.version.view()),
+            hasVersion: original.package.hasVersion,
+            kind: original.package.kind,
+            entry: String.from(original.package.entry.view()),
+            entrySpecified: original.package.entrySpecified,
+        },
+        dependencies: move dependencies,
+        workspaceMembers: move members,
+        target: TargetConfig {
+            triple: String.from(original.target.triple.view()),
+            tripleSpecified: original.target.tripleSpecified,
+            profile: original.target.profile,
+            profileSpecified: original.target.profileSpecified,
+            profileValid: original.target.profileValid,
+            cpu: String.from(original.target.cpu.view()),
+            features: cloneStringVec(original.target.features),
+        },
+        allocator: AllocatorConfig {
+            defaultEnabled: original.allocator.defaultEnabled,
+            defaultSpecified: original.allocator.defaultSpecified,
+            symbol: String.from(original.allocator.symbol.view()),
+            hasSymbol: original.allocator.hasSymbol,
+        },
+        panic: PanicConfig {
+            strategy: original.panic.strategy,
+            strategySpecified: original.panic.strategySpecified,
+            stack: original.panic.stack,
+            stackSpecified: original.panic.stackSpecified,
+            handler: String.from(original.panic.handler.view()),
+            hasHandler: original.panic.hasHandler,
+        },
+        oom: OomConfig {
+            strategy: original.oom.strategy,
+            strategySpecified: original.oom.strategySpecified,
+            handler: String.from(original.oom.handler.view()),
+            hasHandler: original.oom.hasHandler,
+        },
+        trustConfig: TrustConfig {
+            ffi: original.trustConfig.ffi,
+            rawMemory: original.trustConfig.rawMemory,
+            hardware: original.trustConfig.hardware,
+            inlineAsm: original.trustConfig.inlineAsm,
+            interrupts: original.trustConfig.interrupts,
+            threadSafety: original.trustConfig.threadSafety,
+            dependencyTrust: original.trustConfig.dependencyTrust,
+            requireReport: original.trustConfig.requireReport,
+            requireReportSpecified: original.trustConfig.requireReportSpecified,
+            allowedPackages: cloneStringVec(original.trustConfig.allowedPackages),
+            allowedPackagesSpecified: original.trustConfig.allowedPackagesSpecified,
+        },
+        file: original.file,
+    }
+}
+
+// ============================================================================
+// Part 2: 模块、包与轻量索引结构
+// ============================================================================
+
+struct PackageAlias {
+    alias: String
+    target: String
+}
+
+struct PackageInfo {
+    name: String
+    rootDir: String
+    builtin: Bool
+    isRoot: Bool
+    aliases: Vec<PackageAlias>
+}
+
+@Derive(Eq, Debug)
+copy enum UseResolutionKind {
+    Unresolved
+    Module
+    Item
+    Group
+}
+
+struct UseEntry {
+    kind: UseResolutionKind
+    targetModule: USize
+}
+
+struct ModuleEntry {
+    module: LoadedModule
+    packageIndex: USize
+    uses: Vec<UseEntry>
+    localBindings: Vec<ScopeBinding>
+}
+
+struct UseEdgeInfo {
+    target: USize
+    span: Span
+    fromModule: USize
+}
+
+struct ImplementationExtra {
+    constants: Vec<USize>
+}
+
+struct MemberEntry {
+    owner: USize
+    name: String
+    symbolId: USize
+}
+
+struct VariantEntry {
+    owner: USize
+    name: String
+    symbolId: USize
+}
+
+struct SyntheticEntry {
+    name: String
+    symbolId: USize
+}
+
+struct PreludeEntry {
+    name: String
+    symbolId: USize
+}
+
+struct ResolveTables {
+    symbols: Vec<ResolvedSymbol>
+    impls: Vec<ResolvedImpl>
+    implExtras: Vec<ImplementationExtra>
+    moduleSymbols: Vec<USize>
+    localBindings: Vec<Vec<ScopeBinding>>
+    members: Vec<MemberEntry>
+    variants: Vec<VariantEntry>
+    synthetic: Vec<SyntheticEntry>
+    prelude: Vec<PreludeEntry>
+    moduleScopes: Vec<ModuleScope>
+}
+
+struct ItemPlan {
+    itemIndex: USize
+    kind: U8
+    name: String
+    visibility: Visibility
+    span: Span
+    isTrust: Bool
+    hasInterface: Bool
+    traitTypeId: TypeId
+    targetTypeId: TypeId
+    hasDestroy: Bool
+    variants: Vec<PlanName>
+    members: Vec<PlanMember>
+}
+
+struct PlanName {
+    name: String
+    span: Span
+}
+
+struct PlanMember {
+    memberIndex: USize
+    kind: U8
+    name: String
+    visibility: Visibility
+    span: Span
+}
+
+struct NameState {
+    moduleId: USize
+    modulePath: String
+    packageName: String
+    genericParams: Vec<String>
+    scopes: Vec<Vec<String>>
+}
+
+@Derive(Eq, Debug)
+copy enum ExprRefKind {
+    Unknown
+    Local
+    ModuleRef
+    SymbolRef
+    PrimitiveType
+    GenericParam
+    SelfType
+}
+
+struct ExprRef {
+    kind: ExprRefKind
+    symbolId: USize
+    moduleId: USize
+}
+
+fun unknownExprRef() -> ExprRef {
+    return ExprRef { kind: .Unknown, symbolId: noSymbol, moduleId: noModule }
+}
+
+// ============================================================================
+// Part 3: 顶层入口
+// ============================================================================
+
+pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
+    var tables = ResolveTables {
+        symbols: Vec::<ResolvedSymbol>.withCapacity(64),
+        impls: Vec::<ResolvedImpl>.withCapacity(16),
+        implExtras: Vec::<ImplementationExtra>.withCapacity(16),
+        moduleSymbols: Vec::<USize>.withCapacity(16),
+        localBindings: Vec::<Vec<ScopeBinding>>.withCapacity(16),
+        members: Vec::<MemberEntry>.withCapacity(64),
+        variants: Vec::<VariantEntry>.withCapacity(32),
+        synthetic: Vec::<SyntheticEntry>.withCapacity(32),
+        prelude: Vec::<PreludeEntry>.withCapacity(64),
+        moduleScopes: Vec::<ModuleScope>.withCapacity(16),
+    }
+    var diagnostics = Vec::<Diagnostic>.withCapacity(8)
+    var files = FileTable.new()
+    var packages = Vec::<PackageInfo>.withCapacity(8)
+    var modules = Vec::<ModuleEntry>.withCapacity(16)
+
+    var rootManifest = cloneManifest(request.manifest)
+    var rootPackage = String.from(rootManifest.package.name.view())
+    let singleFile = request.singleFile
+
+    let builtinRoot = discoverBuiltinRoot(request)
+    if builtinRoot.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            "cannot locate built-in library 'lib/zeno'",
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        var failed = ResolveResult {
+            hasPackage: false,
+            package: ResolvedPackage.empty(),
+            diagnostics: move diagnostics,
+        }
+        return move failed
+    }
+    if !pathIsDirectory(builtinRoot.view()) {
+        let message = quotedMessage("built-in library root '", builtinRoot.view(), "' does not exist")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        var failed = ResolveResult {
+            hasPackage: false,
+            package: ResolvedPackage.empty(),
+            diagnostics: move diagnostics,
+        }
+        return move failed
+    }
+
+    var builtinCount: USize = 0
+    if loadBuiltinPackage(
+        mut files,
+        mut diagnostics,
+        mut packages,
+        mut modules,
+        builtinRoot.view(),
+        "core",
+    ) {
+        builtinCount += 1
+    }
+    if loadBuiltinPackage(
+        mut files,
+        mut diagnostics,
+        mut packages,
+        mut modules,
+        builtinRoot.view(),
+        "alloc",
+    ) {
+        builtinCount += 1
+    }
+    if loadBuiltinPackage(
+        mut files,
+        mut diagnostics,
+        mut packages,
+        mut modules,
+        builtinRoot.view(),
+        "std",
+    ) {
+        builtinCount += 1
+    }
+    if builtinCount == 0 {
+        let message = quotedMessage(
+            "built-in library root '",
+            builtinRoot.view(),
+            "' does not contain core/alloc/std",
+        )
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        var failed = ResolveResult {
+            hasPackage: false,
+            package: ResolvedPackage.empty(),
+            diagnostics: move diagnostics,
+        }
+        return move failed
+    }
+
+    if singleFile {
+        rootManifest = prepareSingleFileManifest(rootManifest, request)
+        rootPackage = String.from(rootManifest.package.name.view())
+        var rootPkg = PackageInfo {
+            name: String.from(rootPackage.view()),
+            rootDir: String.from(inputDirectory(request.inputPath.view()).view()),
+            builtin: false,
+            isRoot: true,
+            aliases: Vec::<PackageAlias>.withCapacity(4),
+        }
+        rootPkg.aliases.push(PackageAlias {
+            alias: String.from(rootPackage.view()),
+            target: String.from(rootPackage.view()),
+        })
+        let rootPkgIndex = packages.len()
+        packages.push(move rootPkg)
+        loadSingleFileModule(
+            mut files,
+            mut diagnostics,
+            mut modules,
+            rootPkgIndex,
+            rootPackage.view(),
+            request.inputPath.view(),
+        )
+    } else {
+        var rootLoaded = false
+        if request.hasPackageGraph && request.packageGraph.packages.len() > 0 {
+            rootLoaded = loadFromPackageGraph(
+                mut files,
+                mut diagnostics,
+                mut packages,
+                mut modules,
+                request.packageGraph,
+                request.hasManifest,
+                request.manifest,
+                mut rootManifest,
+                mut rootPackage,
+            )
+        }
+        if !rootLoaded {
+            rootLoaded = loadFromDirectory(
+                mut files,
+                mut diagnostics,
+                mut packages,
+                mut modules,
+                request,
+                mut rootManifest,
+                mut rootPackage,
+            )
+        }
+        if !rootLoaded {
+            var failed = ResolveResult {
+                hasPackage: false,
+                package: ResolvedPackage.empty(),
+                diagnostics: Vec::<Diagnostic>.withCapacity(0),
+            }
+            sortDiagnostics(mut diagnostics, files)
+            failed = ResolveResult {
+                hasPackage: false,
+                package: ResolvedPackage.empty(),
+                diagnostics: move diagnostics,
+            }
+            return move failed
+        }
+    }
+
+    if modules.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            "no source modules were loaded",
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        var failed = ResolveResult {
+            hasPackage: false,
+            package: ResolvedPackage.empty(),
+            diagnostics: move diagnostics,
+        }
+        return move failed
+    }
+
+    // Resolve every `use` declaration and build the module dependency graph.
+    resolveAllUses(mut modules, packages, mut diagnostics)
+    detectAndReportCycles(modules, mut diagnostics)
+    let topoOrder = computeTopologicalOrder(modules)
+    reorderModules(mut modules, topoOrder)
+
+    // Symbol tables, module scopes, implementations and declaration checks.
+    buildSymbolTable(mut tables, modules, mut diagnostics)
+    buildModuleScopes(mut tables, modules, mut diagnostics)
+    resolveImplementationTargets(mut tables, modules, mut diagnostics)
+    validateAllModules(tables, modules, mut diagnostics)
+
+    let entryInfo = findEntryAndExamples(tables, modules, rootManifest, rootPackage.view(), singleFile)
+    sortDiagnostics(mut diagnostics, files)
+    let hasErrors = hasErrorDiagnostic(diagnostics)
+    let acceptedPackage = !hasErrors || request.allowIncomplete
+    var finalPackage = assemblePackage(
+        move tables,
+        move files,
+        mut modules,
+        rootPackage.view(),
+        move rootManifest,
+        move entryInfo,
+    )
+    var result = ResolveResult {
+        hasPackage: acceptedPackage,
+        package: move finalPackage,
+        diagnostics: move diagnostics,
+    }
+    return move result
+}
+
+// ============================================================================
+// Part 4: 包与模块装载
+// ============================================================================
+
+fun infallibleSpan() -> Span {
+    return Span {
+        file: 0,
+        begin: Position { byte: 0, line: 1, column: 1 },
+        end: Position { byte: 0, line: 1, column: 1 },
+    }
+}
+
+fun pushDiagnostic(
+    mut diagnostics: Vec<Diagnostic>,
+    code: ErrorCode,
+    message: Text,
+    stage: Text,
+    category: Text,
+    span: Span,
+    packageName: Text,
+) {
+    var diagnostic = makeError(code, message, stage, category, span)
+    if packageName.len() > 0 {
+        diagnostic.setPackageIfEmpty(packageName)
+    }
+    diagnostics.push(move diagnostic)
+}
+
+fun inputDirectory(inputPath: Text) -> String {
+    let normalized = PathBuf.from(inputPath).normalize()
+    match normalized.parent() {
+        Some(parent) => return String.from(parent.asText())
+        None => return String.from(".")
+    }
+    return String.from(".")
+}
+
+fun prepareSingleFileManifest(base: Manifest, request: ResolveRequest) -> Manifest {
+    var manifest = cloneManifest(base)
+    var packageName = String.from(manifest.package.name.view())
+    if packageName.len() == 0 {
+        var stem = String.from(fileStemName(request.inputPath.view()).view())
+        if stem.len() == 0 {
+            stem = String.from("app")
+        }
+        if !isLegalIdentifierText(stem.view()) {
+            stem = String.from("app")
+        }
+        packageName = move stem
+    }
+    if !manifest.hasPackageSection {
+        manifest.hasPackageSection = true
+    }
+    if manifest.package.name.len() == 0 {
+        manifest.package.name = String.from(packageName.view())
+        manifest.package.hasName = true
+    }
+    if manifest.package.kind == PackageKind.Library {
+        manifest.package.kind = .Application
+    }
+    if manifest.package.entry.len() == 0 {
+        manifest.package.entry = String.from("main.main")
+    }
+    return move manifest
+}
+
+fun isLegalIdentifierText(value: Text) -> Bool {
+    if value.len() == 0 {
+        return false
+    }
+    let first = value.byteAt(0)
+    if first < 97 || first > 122 {
+        return false
+    }
+    for i in 1..value.len() {
+        let byte = value.byteAt(i)
+        let alpha = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        let digit = byte >= 48 && byte <= 57
+        if !alpha && !digit {
+            return false
+        }
+    }
+    return true
+}
+
+fun loadBuiltinPackage(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut packages: Vec<PackageInfo>,
+    mut modules: Vec<ModuleEntry>,
+    builtinRoot: Text,
+    name: Text,
+) -> Bool {
+    let directory = pathJoin(builtinRoot, name)
+    let sourceDir = pathJoin(directory.view(), "src")
+    if !pathIsDirectory(sourceDir.view()) {
+        return false
+    }
+    let packageIndex = packages.len()
+    var info = PackageInfo {
+        name: String.from(name),
+        rootDir: String.from(directory.view()),
+        builtin: true,
+        isRoot: false,
+        aliases: Vec::<PackageAlias>.withCapacity(4),
+    }
+    info.aliases.push(PackageAlias {
+        alias: String.from(name),
+        target: String.from(name),
+    })
+    packages.push(move info)
+    loadPackageModules(
+        mut files,
+        mut diagnostics,
+        mut modules,
+        packageIndex,
+        name,
+        directory.view(),
+        true,
+    )
+    return true
+}
+
+fun loadPackageModules(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut modules: Vec<ModuleEntry>,
+    packageIndex: USize,
+    packageName: Text,
+    rootDir: Text,
+    builtin: Bool,
+) {
+    let sourceDir = pathJoin(rootDir, "src")
+    if !pathIsDirectory(sourceDir.view()) {
+        let message = quotedMessage("package '", packageName, "' does not contain a src directory")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            packageName,
+        )
+        return
+    }
+    var relatives = Vec::<String>.withCapacity(16)
+    collectSourceFiles(sourceDir.view(), "", mut relatives)
+    sortStrings(mut relatives)
+    for i in 0..relatives.len() {
+        let relative = relatives.at(i)
+        let fullPath = pathJoin(sourceDir.view(), relative.view())
+        var display = String.withCapacity(32)
+        if builtin {
+            display.push("lib/zeno/")
+            display.push(packageName)
+            display.push("/src/")
+        } else {
+            display.push("src/")
+        }
+        display.push(relative.view())
+        let modulePath = computeModulePath(packageName, relative.view())
+        if modulePath.len() == 0 {
+            continue
+        }
+        match findModuleByPath(modules, modulePath.view()) {
+            Some(_) => {
+                let message = quotedMessage("duplicate module '", modulePath.view(), "'")
+                pushDiagnostic(
+                    mut diagnostics,
+                    .DuplicateDeclaration,
+                    message.view(),
+                    "module",
+                    "name",
+                    zeroSpan(files.add(display.view())),
+                    packageName,
+                )
+                continue
+            }
+            None => {}
+        }
+        match findModuleByPathLower(modules, modulePath.view()) {
+            Some(existingIndex) => {
+                let existingPath = String.from(modules.at(existingIndex).module.modulePath.view())
+                let message = quotedMessage(
+                    "module '",
+                    modulePath.view(),
+                    "' differs only by case from module '",
+                )
+                var full = String.from(message.view())
+                full.push(existingPath.view())
+                full.push("'")
+                pushDiagnostic(
+                    mut diagnostics,
+                    .DuplicateDeclaration,
+                    full.view(),
+                    "module",
+                    "name",
+                    zeroSpan(files.add(display.view())),
+                    packageName,
+                )
+                continue
+            }
+            None => {}
+        }
+        loadSourceFile(
+            mut files,
+            mut diagnostics,
+            mut modules,
+            packageIndex,
+            packageName,
+            modulePath.view(),
+            fullPath.view(),
+            display.view(),
+            builtin,
+        )
+    }
+}
+
+fun collectSourceFiles(baseDir: Text, relative: Text, mut out: Vec<String>) {
+    var directory = String.from(baseDir)
+    if relative.len() > 0 {
+        directory = pathJoin(baseDir, relative)
+    }
+    match readDir(directory.view()) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                let entry = entries.at(i)
+                let entryName = String.from(entry.name.view())
+                var nextRelative = String.from(entryName.view())
+                if relative.len() > 0 {
+                    var joined = String.from(relative)
+                    joined.pushChar('/')
+                    joined.push(entryName.view())
+                    nextRelative = move joined
+                }
+                if entry.kind == FileKind.Directory {
+                    collectSourceFiles(baseDir, nextRelative.view(), mut out)
+                } else if entry.kind == FileKind.File && entryName.view().endsWith(".zn") {
+                    out.push(move nextRelative)
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fun sortStrings(mut values: Vec<String>) {
+    var i: USize = 1
+    while i < values.len() {
+        var j = i
+        while j > 0 {
+            if values.at(j - 1).view().cmp(values.at(j).view()) != Ordering.Greater {
+                break
+            }
+            values.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun computeModulePath(packageName: Text, relative: Text) -> String {
+    if relative.len() < 4 || !relative.endsWith(".zn") {
+        return String.empty()
+    }
+    let stem = relative.dropFirst(relative.len() - 3)
+    var modulePath = String.withCapacity(packageName.len() + stem.len() + 4)
+    modulePath.push(packageName)
+    for part in stem.split("/") {
+        if part.len() == 0 {
+            continue
+        }
+        modulePath.pushChar('.')
+        modulePath.push(part)
+    }
+    return move modulePath
+}
+
+fun findModuleByPath(modules: Vec<ModuleEntry>, path: Text) -> Option<USize> {
+    for i in 0..modules.len() {
+        if modules.at(i).module.modulePath.view() == path {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun findModuleByPathLower(modules: Vec<ModuleEntry>, path: Text) -> Option<USize> {
+    let lower = lowerAsciiText(path)
+    for i in 0..modules.len() {
+        if lowerAsciiText(modules.at(i).module.modulePath.view()).view() == lower.view() {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun findPackageByName(packages: Vec<PackageInfo>, name: Text) -> Option<USize> {
+    for i in 0..packages.len() {
+        if packages.at(i).name.view() == name {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun resolvePackageAlias(packages: Vec<PackageInfo>, packageIndex: USize, alias: Text) -> String {
+    if packageIndex < packages.len() {
+        let info = packages.at(packageIndex)
+        for i in 0..info.aliases.len() {
+            if info.aliases.at(i).alias.view() == alias {
+                return String.from(info.aliases.at(i).target.view())
+            }
+        }
+    }
+    if findPackageByName(packages, alias).isSome() {
+        return String.from(alias)
+    }
+    return String.empty()
+}
+
+fun loadSingleFileModule(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut modules: Vec<ModuleEntry>,
+    packageIndex: USize,
+    packageName: Text,
+    inputPath: Text,
+) {
+    if !inputPath.endsWith(".zn") {
+        let message = quotedMessage(
+            "single-file input must have the .zn extension: '",
+            inputPath,
+            "'",
+        )
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            packageName,
+        )
+        return
+    }
+    if !pathIsFile(inputPath) {
+        let message = quotedMessage("cannot read source file '", inputPath, "'")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            packageName,
+        )
+        return
+    }
+    var stem = String.from(fileStemName(inputPath).view())
+    var modulePath = String.from(packageName)
+    if stem.len() > 0 {
+        modulePath.pushChar('.')
+        modulePath.push(stem.view())
+    }
+    loadSourceFile(
+        mut files,
+        mut diagnostics,
+        mut modules,
+        packageIndex,
+        packageName,
+        modulePath.view(),
+        inputPath,
+        inputPath,
+        false,
+    )
+}
+
+fun loadSourceFile(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut modules: Vec<ModuleEntry>,
+    packageIndex: USize,
+    packageName: Text,
+    modulePath: Text,
+    filePath: Text,
+    displayPath: Text,
+    builtin: Bool,
+) {
+    let fileId = files.add(displayPath)
+    match readToString(filePath) {
+        Ok(text) => {
+            var parsed = parseSource(fileId, text.view())
+            for i in 0..parsed.diagnostics.len() {
+                var diagnostic = parsed.diagnostics.atMut(i)
+                diagnostic.setPackageIfEmpty(packageName)
+            }
+            diagnostics.append(move parsed.diagnostics)
+            let moduleId = modules.len()
+            modules.push(ModuleEntry {
+                module: LoadedModule {
+                    id: moduleId,
+                    fileId: fileId,
+                    packageName: String.from(packageName),
+                    modulePath: String.from(modulePath),
+                    filePath: String.from(filePath),
+                    displayPath: String.from(displayPath),
+                    builtin: builtin,
+                    ast: move parsed.file,
+                    arena: move parsed.arena,
+                    importedModules: Vec::<USize>.withCapacity(2),
+                },
+                packageIndex: packageIndex,
+                uses: Vec::<UseEntry>.withCapacity(4),
+                localBindings: Vec::<ScopeBinding>.withCapacity(8),
+            })
+        }
+        Err(_) => {
+            let message = quotedMessage("cannot read source file '", filePath, "'")
+            pushDiagnostic(
+                mut diagnostics,
+                .UnresolvedModule,
+                message.view(),
+                "module",
+                "module",
+                zeroSpan(fileId),
+                packageName,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// Part 5: 包目录模式（parseManifestFile / checkPackage / PackageGraph）
+// ============================================================================
+
+fun loadFromDirectory(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut packages: Vec<PackageInfo>,
+    mut modules: Vec<ModuleEntry>,
+    request: ResolveRequest,
+    mut rootManifest: Manifest,
+    mut rootPackage: String,
+) -> Bool {
+    let rootDir = normalizePathText(request.inputPath.view())
+    if !pathIsDirectory(rootDir.view()) {
+        let message = quotedMessage("cannot find package root at '", request.inputPath.view(), "'")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        return false
+    }
+    let manifestPath = pathJoin(rootDir.view(), "Zeno.toml")
+    var manifestAvailable = request.hasManifest
+    if !manifestAvailable {
+        if pathIsFile(manifestPath.view()) {
+            var parsedManifest = parseManifestFile(0, manifestPath.view())
+            if parsedManifest.diagnostics.len() > 0 {
+                diagnostics.append(move parsedManifest.diagnostics)
+            }
+            if parsedManifest.hasManifest {
+                rootManifest = cloneManifest(parsedManifest.manifest)
+                manifestAvailable = true
+            }
+        }
+    }
+    if !manifestAvailable {
+        if request.manifest.hasPackageSection && request.manifest.package.name.len() > 0 {
+            rootManifest = cloneManifest(request.manifest)
+            manifestAvailable = true
+        }
+    }
+    if !manifestAvailable {
+        let message = quotedMessage("cannot find package root at '", request.inputPath.view(), "'")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        return false
+    }
+    rootPackage = String.from(rootManifest.package.name.view())
+    if rootPackage.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .PackageIdentityMismatch,
+            "package manifest requires package.name",
+            "package",
+            "package",
+            infallibleSpan(),
+            "",
+        )
+        return false
+    }
+
+    var options = PackageCheckOptions {
+        frozen: false,
+        checkLock: false,
+        hasManifestPath: false,
+        manifestPath: String.empty(),
+    }
+    var checked = checkPackage(request.inputPath.view(), options)
+    if checked.diagnostics.len() > 0 {
+        diagnostics.append(move checked.diagnostics)
+    }
+    if checked.hasGraph && checked.graph.packages.len() > 0 {
+        var graphRootPackage = String.from(rootPackage.view())
+        if checked.graph.rootPackage.len() > 0 {
+            graphRootPackage = String.from(checked.graph.rootPackage.view())
+            rootPackage = String.from(checked.graph.rootPackage.view())
+        }
+        return loadPackagesFromGraph(
+            mut files,
+            mut diagnostics,
+            mut packages,
+            mut modules,
+            checked.graph,
+            rootManifest,
+            rootPackage.view(),
+        )
+    }
+    if hasErrorDiagnostic(diagnostics) {
+        return false
+    }
+    // Manifest-only fallback: synthesize a single root package node.
+    var rootPkg = PackageInfo {
+        name: String.from(rootPackage.view()),
+        rootDir: String.from(rootDir.view()),
+        builtin: false,
+        isRoot: true,
+        aliases: Vec::<PackageAlias>.withCapacity(8),
+    }
+    rootPkg.aliases.push(PackageAlias {
+        alias: String.from(rootPackage.view()),
+        target: String.from(rootPackage.view()),
+    })
+    for i in 0..rootManifest.dependencies.len() {
+        let dep = rootManifest.dependencies.at(i)
+        rootPkg.aliases.push(PackageAlias {
+            alias: String.from(dep.key.view()),
+            target: String.from(dep.key.view()),
+        })
+    }
+    let rootPkgIndex = packages.len()
+    packages.push(move rootPkg)
+    loadPackageModules(
+        mut files,
+        mut diagnostics,
+        mut modules,
+        rootPkgIndex,
+        rootPackage.view(),
+        rootDir.view(),
+        false,
+    )
+    return true
+}
+
+fun loadFromPackageGraph(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut packages: Vec<PackageInfo>,
+    mut modules: Vec<ModuleEntry>,
+    graph: PackageGraph,
+    hasManifest: Bool,
+    requestManifest: Manifest,
+    mut rootManifest: Manifest,
+    mut rootPackage: String,
+) -> Bool {
+    var resolvedRootPackage = String.from(graph.rootPackage.view())
+    if resolvedRootPackage.len() == 0 && graph.packages.len() > 0 {
+        resolvedRootPackage = String.from(graph.packages.at(0).name.view())
+    }
+    if hasManifest && requestManifest.hasPackageSection && requestManifest.package.name.len() > 0 {
+        rootManifest = cloneManifest(requestManifest)
+        resolvedRootPackage = String.from(requestManifest.package.name.view())
+    } else {
+        let rootDirectory = findGraphRootDirectory(graph, resolvedRootPackage.view())
+        if rootDirectory.len() > 0 {
+            let manifestPath = pathJoin(rootDirectory.view(), "Zeno.toml")
+            if pathIsFile(manifestPath.view()) {
+                var parsed = parseManifestFile(0, manifestPath.view())
+                if parsed.hasManifest {
+                    rootManifest = cloneManifest(parsed.manifest)
+                }
+                if parsed.diagnostics.len() > 0 {
+                    diagnostics.append(move parsed.diagnostics)
+                }
+            }
+        }
+    }
+    rootPackage = String.from(resolvedRootPackage.view())
+    if rootPackage.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            "package graph contains no packages",
+            "module",
+            "module",
+            infallibleSpan(),
+            "",
+        )
+        return false
+    }
+    return loadPackagesFromGraph(
+        mut files,
+        mut diagnostics,
+        mut packages,
+        mut modules,
+        graph,
+        rootManifest,
+        rootPackage.view(),
+    )
+}
+
+fun findGraphRootDirectory(graph: PackageGraph, rootName: Text) -> String {
+    for i in 0..graph.packages.len() {
+        let node = graph.packages.at(i)
+        if node.name.view() == rootName {
+            return String.from(node.root.view())
+        }
+    }
+    if graph.packages.len() > 0 {
+        return String.from(graph.packages.at(0).root.view())
+    }
+    return String.from(graph.root.view())
+}
+
+fun loadPackagesFromGraph(
+    mut files: FileTable,
+    mut diagnostics: Vec<Diagnostic>,
+    mut packages: Vec<PackageInfo>,
+    mut modules: Vec<ModuleEntry>,
+    graph: PackageGraph,
+    rootManifest: Manifest,
+    rootPackageName: Text,
+) -> Bool {
+    if graph.packages.len() == 0 {
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            "package graph contains no packages",
+            "module",
+            "module",
+            infallibleSpan(),
+            rootPackageName,
+        )
+        return false
+    }
+    var rootIndex: USize = 0
+    for i in 0..graph.packages.len() {
+        if graph.packages.at(i).name.view() == rootPackageName {
+            rootIndex = i
+            break
+        }
+    }
+    var visited = Vec::<U8>.withCapacity(graph.packages.len())
+    for i in 0..graph.packages.len() {
+        visited.push(0)
+    }
+    var dependencyOrder = Vec::<USize>.withCapacity(graph.packages.len())
+    visitGraphNode(graph, rootIndex, mut visited, mut dependencyOrder)
+    var extraOrder = Vec::<USize>.withCapacity(graph.packages.len())
+    for i in 0..graph.packages.len() {
+        if visited.at(i) == 0 {
+            var wasVisited = visited.atMut(i)
+            wasVisited = 1
+            visitGraphNode(graph, i, mut visited, mut extraOrder)
+        }
+    }
+    var loadOrder = Vec::<USize>.withCapacity(graph.packages.len())
+    for i in 0..dependencyOrder.len() {
+        loadOrder.push(dependencyOrder.at(i))
+    }
+    for i in 0..extraOrder.len() {
+        loadOrder.push(extraOrder.at(i))
+    }
+    loadOrder.push(rootIndex)
+
+    for orderIndex in 0..loadOrder.len() {
+        let nodeIndex = loadOrder.at(orderIndex)
+        let node = graph.packages.at(nodeIndex)
+        let nodeName = String.from(node.name.view())
+        let nodeRoot = String.from(node.root.view())
+        let isRootNode = nodeIndex == rootIndex
+        match findPackageByName(packages, nodeName.view()) {
+            Some(existingIndex) => {
+                if packages.at(existingIndex).builtin {
+                    let sameRoot = normalizePathText(packages.at(existingIndex).rootDir.view()) ==
+                        normalizePathText(nodeRoot.view())
+                    if sameRoot {
+                        if isRootNode {
+                            var existing = packages.atMut(existingIndex)
+                            existing.isRoot = true
+                            existing.rootDir = String.from(nodeRoot.view())
+                        }
+                        continue
+                    }
+                }
+                let message = quotedMessage("duplicate package identity '", nodeName.view(), "'")
+                pushDiagnostic(
+                    mut diagnostics,
+                    .DuplicateDeclaration,
+                    message.view(),
+                    "package",
+                    "name",
+                    node.manifestSpan,
+                    nodeName.view(),
+                )
+                continue
+            }
+            None => {}
+        }
+        let packageIndex = packages.len()
+        var info = PackageInfo {
+            name: String.from(nodeName.view()),
+            rootDir: String.from(nodeRoot.view()),
+            builtin: false,
+            isRoot: isRootNode,
+            aliases: Vec::<PackageAlias>.withCapacity(8),
+        }
+        info.aliases.push(PackageAlias {
+            alias: String.from(nodeName.view()),
+            target: String.from(nodeName.view()),
+        })
+        for e in 0..node.edges.len() {
+            let edge = node.edges.at(e)
+            info.aliases.push(PackageAlias {
+                alias: String.from(edge.key.view()),
+                target: String.from(edge.packageName.view()),
+            })
+        }
+        packages.push(move info)
+        loadPackageModules(
+            mut files,
+            mut diagnostics,
+            mut modules,
+            packageIndex,
+            nodeName.view(),
+            nodeRoot.view(),
+            false,
+        )
+    }
+    return true
+}
+
+fun visitGraphNode(
+    graph: PackageGraph,
+    nodeIndex: USize,
+    mut visited: Vec<U8>,
+    mut order: Vec<USize>,
+) {
+    if nodeIndex >= graph.packages.len() {
+        return
+    }
+    if visited.at(nodeIndex) != 0 {
+        return
+    }
+    let _ = visited.replaceAt(nodeIndex, 1)
+    let node = graph.packages.at(nodeIndex)
+    let edgeCount = node.edges.len()
+    for i in 0..edgeCount {
+        let edge = node.edges.at(i)
+        if edge.hasTarget && edge.target < graph.packages.len() && edge.target != nodeIndex {
+            visitGraphNode(graph, edge.target, mut visited, mut order)
+        }
+    }
+    order.push(nodeIndex)
+}
+
+// ============================================================================
+// Part 6: use 解析、循环依赖与拓扑排序
+// ============================================================================
+
+fun resolveAllUses(
+    mut modules: Vec<ModuleEntry>,
+    packages: Vec<PackageInfo>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    var moduleId: USize = 0
+    while moduleId < modules.len() {
+        let useCount = modules.at(moduleId).module.ast.uses.len()
+        var entries = Vec::<UseEntry>.withCapacity(useCount)
+        var useIndex: USize = 0
+        while useIndex < useCount {
+            let entry = resolveOneUse(modules, packages, moduleId, useIndex, mut diagnostics)
+            entries.push(move entry)
+            useIndex += 1
+        }
+        var entry = modules.atMut(moduleId)
+        entry.uses = move entries
+        moduleId += 1
+    }
+}
+
+fun resolveOneUse(
+    modules: Vec<ModuleEntry>,
+    packages: Vec<PackageInfo>,
+    moduleId: USize,
+    useIndex: USize,
+    mut diagnostics: Vec<Diagnostic>,
+) -> UseEntry {
+    let decl = modules.at(moduleId).module.ast.uses.at(useIndex)
+    let packageName = modules.at(moduleId).module.packageName.view()
+    let unresolved = UseEntry {
+        kind: .Unresolved,
+        targetModule: noModule,
+    }
+    if decl.path.len() == 0 {
+        return move unresolved
+    }
+    var packageIndex: USize = 0
+    match findPackageByName(packages, packageName) {
+        Some(index) => {
+            packageIndex = index
+        }
+        None => {
+            packageIndex = noModule
+        }
+    }
+    let first = decl.path.at(0)
+    let aliasTarget = resolvePackageAlias(packages, packageIndex, first.name.view())
+    if aliasTarget.len() == 0 {
+        let message = quotedMessage("unknown package or dependency '", first.name.view(), "'")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "frontend",
+            "module",
+            first.span,
+            packageName,
+        )
+        return move unresolved
+    }
+    var segments = Vec::<String>.withCapacity(decl.path.len())
+    segments.push(move aliasTarget)
+    var segmentIndex: USize = 1
+    while segmentIndex < decl.path.len() {
+        segments.push(String.from(decl.path.at(segmentIndex).name.view()))
+        segmentIndex += 1
+    }
+
+    if decl.hasGroup {
+        if segments.len() < 2 {
+            pushDiagnostic(
+                mut diagnostics,
+                .UnresolvedModule,
+                "use group must name a module before '.{{'",
+                "frontend",
+                "module",
+                decl.span,
+                packageName,
+            )
+            return move unresolved
+        }
+        let modulePath = joinDotSegments(segments)
+        match findModuleByPath(modules, modulePath.view()) {
+            Some(target) => {
+                return UseEntry {
+                    kind: .Group,
+                    targetModule: target,
+                }
+            }
+            None => {
+                reportMissingUseModule(modules, moduleId, decl, modulePath.view(), mut diagnostics)
+                return move unresolved
+            }
+        }
+    }
+
+    if segments.len() < 2 {
+        let lastIdentifier = decl.path.at(decl.path.len() - 1)
+        let joined = joinDotSegments(segments)
+        let message = quotedMessage("use path '", joined.view(), "' does not name a module")
+        pushDiagnostic(
+            mut diagnostics,
+            .UnresolvedModule,
+            message.view(),
+            "frontend",
+            "module",
+            lastIdentifier.span,
+            packageName,
+        )
+        return move unresolved
+    }
+    let fullPath = joinDotSegments(segments)
+    match findModuleByPath(modules, fullPath.view()) {
+        Some(target) => {
+            return UseEntry {
+                kind: .Module,
+                targetModule: target,
+            }
+        }
+        None => {}
+    }
+    var prefixSegments = Vec::<String>.withCapacity(segments.len() - 1)
+    var prefixIndex: USize = 0
+    while prefixIndex + 1 < segments.len() {
+        prefixSegments.push(String.from(segments.at(prefixIndex).view()))
+        prefixIndex += 1
+    }
+    let prefixPath = joinDotSegments(prefixSegments)
+    match findModuleByPath(modules, prefixPath.view()) {
+        Some(target) => {
+            return UseEntry {
+                kind: .Item,
+                targetModule: target,
+            }
+        }
+        None => {}
+    }
+    match findModuleByPathLower(modules, prefixPath.view()) {
+        Some(_) => reportMissingUseModule(modules, moduleId, decl, prefixPath.view(), mut diagnostics)
+        None => reportMissingUseModule(modules, moduleId, decl, fullPath.view(), mut diagnostics)
+    }
+    return move unresolved
+}
+
+fun reportMissingUseModule(
+    modules: Vec<ModuleEntry>,
+    moduleId: USize,
+    decl: UseDecl,
+    candidate: Text,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    let packageName = String.from(modules.at(moduleId).module.packageName.view())
+    match findModuleByPathLower(modules, candidate) {
+        Some(index) => {
+            let actual = String.from(modules.at(index).module.modulePath.view())
+            if actual.view() != candidate {
+                var span = decl.span
+                var actualSegments = Vec::<String>.withCapacity(4)
+                for part in actual.view().split(".") {
+                    actualSegments.push(String.from(part))
+                }
+                var pathIndex: USize = 1
+                while pathIndex < decl.path.len() && pathIndex < actualSegments.len() {
+                    if decl.path.at(pathIndex).name.view() != actualSegments.at(pathIndex).view() {
+                        span = decl.path.at(pathIndex).span
+                        break
+                    }
+                    pathIndex += 1
+                }
+                let message = quotedMessage("module path '", candidate, "' does not match exact spelling '")
+                var full = String.from(message.view())
+                full.push(actual.view())
+                full.push("' (case mismatch)")
+                pushDiagnostic(
+                    mut diagnostics,
+                    .UnresolvedModule,
+                    full.view(),
+                    "frontend",
+                    "module",
+                    span,
+                    packageName.view(),
+                )
+                return
+            }
+        }
+        None => {}
+    }
+    let message = quotedMessage("module '", candidate, "' not found")
+    pushDiagnostic(
+        mut diagnostics,
+        .UnresolvedModule,
+        message.view(),
+        "frontend",
+        "module",
+        decl.span,
+        packageName.view(),
+    )
+}
+
+fun moduleUseEdges(modules: Vec<ModuleEntry>, moduleId: USize) -> Vec<UseEdgeInfo> {
+    var edges = Vec::<UseEdgeInfo>.withCapacity(4)
+    let useCount = modules.at(moduleId).uses.len()
+    var i: USize = 0
+    while i < useCount {
+        let entry = modules.at(moduleId).uses.at(i)
+        if entry.kind != UseResolutionKind.Unresolved && entry.targetModule != noModule {
+            let span = modules.at(moduleId).module.ast.uses.at(i).span
+            edges.push(UseEdgeInfo {
+                target: entry.targetModule,
+                span: span,
+                fromModule: moduleId,
+            })
+        }
+        i += 1
+    }
+    return move edges
+}
+
+fun findUsizeIndex(values: Vec<USize>, value: USize) -> Option<USize> {
+    for i in 0..values.len() {
+        if values.at(i) == value {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun containsUsize(values: Vec<USize>, value: USize) -> Bool {
+    for i in 0..values.len() {
+        if values.at(i) == value {
+            return true
+        }
+    }
+    return false
+}
+
+fun containsStringValue(values: Vec<String>, value: Text) -> Bool {
+    for i in 0..values.len() {
+        if values.at(i).view() == value {
+            return true
+        }
+    }
+    return false
+}
+
+fun shouldSwapDiagnosticLabels(labels: Vec<DiagnosticLabel>, leftIndex: USize, rightIndex: USize) -> Bool {
+    let left = labels.at(leftIndex)
+    let right = labels.at(rightIndex)
+    let fileCompare = compareOffsetValue(left.span.file, right.span.file)
+    if fileCompare == Ordering.Greater {
+        return true
+    }
+    if fileCompare == Ordering.Equal {
+        let byteCompare = compareOffsetValue(left.span.begin.byte, right.span.begin.byte)
+        if byteCompare == Ordering.Greater {
+            return true
+        }
+        if byteCompare == Ordering.Equal &&
+            left.message.view().cmp(right.message.view()) == Ordering.Greater {
+            return true
+        }
+    }
+    return false
+}
+
+fun sortDiagnosticLabels(mut labels: Vec<DiagnosticLabel>) {
+    var i: USize = 1
+    while i < labels.len() {
+        var j = i
+        while j > 0 {
+            if !shouldSwapDiagnosticLabels(labels, j - 1, j) {
+                break
+            }
+            labels.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun compareOffsetValue(left: USize, right: USize) -> Ordering {
+    if left < right {
+        return Ordering.Less
+    }
+    if left > right {
+        return Ordering.Greater
+    }
+    return Ordering.Equal
+}
+
+fun reportUseCycle(
+    modules: Vec<ModuleEntry>,
+    cycleNodes: Vec<USize>,
+    cycleEdges: Vec<UseEdgeInfo>,
+    mut reported: Vec<String>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    if cycleEdges.len() == 0 {
+        return
+    }
+    var sortedNodes = Vec::<USize>.withCapacity(cycleNodes.len())
+    for i in 0..cycleNodes.len() {
+        sortedNodes.push(cycleNodes.at(i))
+    }
+    var ni: USize = 1
+    while ni < sortedNodes.len() {
+        var nj = ni
+        while nj > 0 {
+            if sortedNodes.at(nj - 1) <= sortedNodes.at(nj) {
+                break
+            }
+            sortedNodes.swap(nj - 1, nj)
+            nj -= 1
+        }
+        ni += 1
+    }
+    var key = String.withCapacity(32)
+    for i in 0..sortedNodes.len() {
+        if i != 0 {
+            key.pushChar(',')
+        }
+        key.pushFormat(sortedNodes.at(i))
+    }
+    key.pushChar('|')
+    for i in 0..cycleEdges.len() {
+        key.pushFormat(cycleEdges.at(i).target)
+        key.pushChar(',')
+    }
+    if containsStringValue(reported, key.view()) {
+        return
+    }
+    reported.push(String.from(key.view()))
+
+    var chain = String.withCapacity(64)
+    for i in 0..cycleNodes.len() {
+        if chain.len() > 0 {
+            chain.push(" -> ")
+        }
+        chain.push(modules.at(cycleNodes.at(i)).module.modulePath.view())
+    }
+    if chain.len() > 0 {
+        chain.push(" -> ")
+    }
+    chain.push(modules.at(cycleEdges.at(cycleEdges.len() - 1).target).module.modulePath.view())
+    var message = String.from("module dependency cycle detected: ")
+    message.push(chain.view())
+
+    let firstFrom = cycleNodes.at(0)
+    let firstEdge = cycleEdges.at(0)
+    var diagnostic = makeError(
+        .InvalidDependencyGraph,
+        message.view(),
+        "frontend",
+        "module",
+        firstEdge.span,
+    )
+    diagnostic.setPackageIfEmpty(modules.at(firstFrom).module.packageName.view())
+    for i in 0..cycleEdges.len() {
+        let edge = cycleEdges.at(i)
+        var labelMessage = String.from("imports module '")
+        labelMessage.push(modules.at(edge.target).module.modulePath.view())
+        labelMessage.push("'")
+        diagnostic.addLabel(edge.span, labelMessage.view())
+    }
+    sortDiagnosticLabels(mut diagnostic.labels)
+    diagnostic.addNote(
+        "the file dependency graph must be acyclic; remove one of the imports or move shared declarations into a separate module",
+    )
+    diagnostics.push(move diagnostic)
+}
+
+fun dfsUseGraph(
+    modules: Vec<ModuleEntry>,
+    node: USize,
+    mut colors: Vec<U8>,
+    mut stackNodes: Vec<USize>,
+    mut stackEdges: Vec<UseEdgeInfo>,
+    mut reported: Vec<String>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    let _ = colors.replaceAt(node, 1)
+    stackNodes.push(node)
+    let edges = moduleUseEdges(modules, node)
+    var i: USize = 0
+    while i < edges.len() {
+        let edge = edges.at(i)
+        let target = edge.target
+        if target < modules.len() {
+            let targetColor = colors.at(target)
+            if targetColor == 1 {
+                match findUsizeIndex(stackNodes, target) {
+                    Some(startIndex) => {
+                        var cycleNodes = Vec::<USize>.withCapacity(stackNodes.len() - startIndex)
+                        var k = startIndex
+                        while k < stackNodes.len() {
+                            cycleNodes.push(stackNodes.at(k))
+                            k += 1
+                        }
+                        var cycleEdges = Vec::<UseEdgeInfo>.withCapacity(stackEdges.len() - startIndex + 1)
+                        k = startIndex
+                        while k < stackEdges.len() {
+                            cycleEdges.push(stackEdges.at(k))
+                            k += 1
+                        }
+                        cycleEdges.push(UseEdgeInfo {
+                            target: edge.target,
+                            span: edge.span,
+                            fromModule: edge.fromModule,
+                        })
+                        reportUseCycle(
+                            modules,
+                            cycleNodes,
+                            cycleEdges,
+                            mut reported,
+                            mut diagnostics,
+                        )
+                    }
+                    None => {}
+                }
+            } else if targetColor == 0 {
+                stackEdges.push(UseEdgeInfo {
+                    target: edge.target,
+                    span: edge.span,
+                    fromModule: edge.fromModule,
+                })
+                dfsUseGraph(
+                    modules,
+                    target,
+                    mut colors,
+                    mut stackNodes,
+                    mut stackEdges,
+                    mut reported,
+                    mut diagnostics,
+                )
+                let poppedEdge = stackEdges.pop()
+            }
+        }
+        i += 1
+    }
+    let poppedNode = stackNodes.pop()
+    let _ = colors.replaceAt(node, 2)
+}
+
+fun detectAndReportCycles(modules: Vec<ModuleEntry>, mut diagnostics: Vec<Diagnostic>) {
+    let count = modules.len()
+    var colors = Vec::<U8>.withCapacity(count)
+    for i in 0..count {
+        colors.push(0)
+    }
+    var stackNodes = Vec::<USize>.withCapacity(count)
+    var stackEdges = Vec::<UseEdgeInfo>.withCapacity(count)
+    var reported = Vec::<String>.withCapacity(4)
+    var node: USize = 0
+    while node < count {
+        if colors.at(node) == 0 {
+            dfsUseGraph(
+                modules,
+                node,
+                mut colors,
+                mut stackNodes,
+                mut stackEdges,
+                mut reported,
+                mut diagnostics,
+            )
+        }
+        node += 1
+    }
+}
+
+fun visitTopoNode(
+    modules: Vec<ModuleEntry>,
+    node: USize,
+    mut visited: Vec<U8>,
+    mut order: Vec<USize>,
+) {
+    if visited.at(node) != 0 {
+        return
+    }
+    let _ = visited.replaceAt(node, 1)
+    let edges = moduleUseEdges(modules, node)
+    for i in 0..edges.len() {
+        let target = edges.at(i).target
+        if target != node && target < modules.len() && visited.at(target) == 0 {
+            visitTopoNode(modules, target, mut visited, mut order)
+        }
+    }
+    order.push(node)
+}
+
+fun computeTopologicalOrder(modules: Vec<ModuleEntry>) -> Vec<USize> {
+    let count = modules.len()
+    var visited = Vec::<U8>.withCapacity(count)
+    for i in 0..count {
+        visited.push(0)
+    }
+    var order = Vec::<USize>.withCapacity(count)
+    var node: USize = 0
+    while node < count {
+        if visited.at(node) == 0 {
+            visitTopoNode(modules, node, mut visited, mut order)
+        }
+        node += 1
+    }
+    return move order
+}
+
+fun reorderModules(mut modules: Vec<ModuleEntry>, order: Vec<USize>) {
+    let count = modules.len()
+    if order.len() != count {
+        return
+    }
+    var rawToNew = Vec::<USize>.withCapacity(count)
+    for i in 0..count {
+        rawToNew.push(0)
+    }
+    for newId in 0..count {
+        let raw = order.at(newId)
+        var slot = rawToNew.atMut(raw)
+        slot = newId
+    }
+    var reversed = Vec::<ModuleEntry>.withCapacity(count)
+    while modules.len() > 0 {
+        let last = modules.len() - 1
+        reversed.push(modules.removeAt(last))
+    }
+    var reordered = Vec::<ModuleEntry>.withCapacity(count)
+    for newId in 0..count {
+        let raw = order.at(newId)
+        let position = count - 1 - raw
+        var entry = reversed.removeAt(position)
+        entry.module.id = newId
+        var imported = Vec::<USize>.withCapacity(entry.uses.len())
+        var u: USize = 0
+        while u < entry.uses.len() {
+            if entry.uses.at(u).kind != UseResolutionKind.Unresolved {
+                let rawTarget = entry.uses.at(u).targetModule
+                if rawTarget < count {
+                    let newTarget = rawToNew.at(rawTarget)
+                    if !containsUsize(imported, newTarget) {
+                        imported.push(newTarget)
+                    }
+                    var useEntry = entry.uses.atMut(u)
+                    useEntry.targetModule = newTarget
+                }
+            }
+            u += 1
+        }
+        entry.module.importedModules = move imported
+        reordered.push(move entry)
+    }
+    modules.append(move reordered)
+}
+
+// ============================================================================
+// Part 7: 符号表、枚举变体、接口成员与 impl 索引
+// ============================================================================
+
+fun collectItemPlans(ast: SourceFile, arena: AstArena) -> Vec<ItemPlan> {
+    var plans = Vec::<ItemPlan>.withCapacity(ast.items.len())
+    var itemIndex: USize = 0
+    while itemIndex < ast.items.len() {
+        let itemId = ast.items.at(itemIndex)
+        let item = arena.item(itemId)
+        var plan = ItemPlan {
+            itemIndex: itemIndex,
+            kind: 10,
+            name: String.empty(),
+            visibility: .Private,
+            span: item.span,
+            isTrust: false,
+            hasInterface: false,
+            traitTypeId: noType,
+            targetTypeId: noType,
+            hasDestroy: false,
+            variants: Vec::<PlanName>.withCapacity(0),
+            members: Vec::<PlanMember>.withCapacity(0),
+        }
+        match item.declaration {
+            .Function(function) => {
+                plan.kind = 0
+                plan.name = String.from(function.signature.name.name.view())
+                plan.visibility = function.visibility
+                plan.span = function.signature.name.span
+            }
+            .Record(record) => {
+                plan.kind = 1
+                plan.name = String.from(record.name.name.view())
+                plan.visibility = record.visibility
+                plan.span = record.name.span
+            }
+            .Enum(enumeration) => {
+                plan.kind = 2
+                plan.name = String.from(enumeration.name.name.view())
+                plan.visibility = enumeration.visibility
+                plan.span = enumeration.name.span
+                var variantIndex: USize = 0
+                while variantIndex < enumeration.variants.len() {
+                    let variant = enumeration.variants.at(variantIndex)
+                    plan.variants.push(PlanName {
+                        name: String.from(variant.name.name.view()),
+                        span: variant.name.span,
+                    })
+                    variantIndex += 1
+                }
+            }
+            .Interface(interfaceDecl) => {
+                plan.kind = 3
+                plan.name = String.from(interfaceDecl.name.name.view())
+                plan.visibility = interfaceDecl.visibility
+                plan.span = interfaceDecl.name.span
+                var memberIndex: USize = 0
+                while memberIndex < interfaceDecl.members.len() {
+                    let member = interfaceDecl.members.at(memberIndex)
+                    match member.kind {
+                        .AssociatedType(associated) => {
+                            plan.members.push(PlanMember {
+                                memberIndex: memberIndex,
+                                kind: 0,
+                                name: String.from(associated.name.name.view()),
+                                visibility: interfaceDecl.visibility,
+                                span: associated.name.span,
+                            })
+                        }
+                        .Function(function) => {
+                            plan.members.push(PlanMember {
+                                memberIndex: memberIndex,
+                                kind: 1,
+                                name: String.from(function.signature.name.name.view()),
+                                visibility: interfaceDecl.visibility,
+                                span: function.signature.name.span,
+                            })
+                        }
+                    }
+                    memberIndex += 1
+                }
+            }
+            .Impl(implementation) => {
+                plan.kind = 4
+                plan.isTrust = implementation.isTrust
+                plan.hasInterface = implementation.hasTrait
+                plan.traitTypeId = implementation.traitType
+                plan.targetTypeId = implementation.targetType
+                var memberIndex: USize = 0
+                while memberIndex < implementation.members.len() {
+                    let member = implementation.members.at(memberIndex)
+                    match member.kind {
+                        .Function(function) => {
+                            plan.members.push(PlanMember {
+                                memberIndex: memberIndex,
+                                kind: 1,
+                                name: String.from(function.signature.name.name.view()),
+                                visibility: function.visibility,
+                                span: function.signature.name.span,
+                            })
+                        }
+                        .Constant(constant) => {
+                            plan.members.push(PlanMember {
+                                memberIndex: memberIndex,
+                                kind: 2,
+                                name: String.from(constant.name.name.view()),
+                                visibility: constant.visibility,
+                                span: constant.name.span,
+                            })
+                        }
+                        .TypeAlias(alias) => {
+                            plan.members.push(PlanMember {
+                                memberIndex: memberIndex,
+                                kind: 3,
+                                name: String.from(alias.name.name.view()),
+                                visibility: .Private,
+                                span: alias.name.span,
+                            })
+                        }
+                        .Destroy(destroyDecl) => {
+                            plan.hasDestroy = true
+                            plan.members.push(PlanMember {
+                                memberIndex: memberIndex,
+                                kind: 4,
+                                name: String.from("destroy"),
+                                visibility: .Private,
+                                span: destroyDecl.span,
+                            })
+                        }
+                    }
+                    memberIndex += 1
+                }
+            }
+            .TypeAlias(alias) => {
+                plan.kind = 5
+                plan.name = String.from(alias.name.name.view())
+                plan.visibility = alias.visibility
+                plan.span = alias.name.span
+            }
+            .Constant(constant) => {
+                plan.kind = 6
+                plan.name = String.from(constant.name.name.view())
+                plan.visibility = constant.visibility
+                plan.span = constant.name.span
+            }
+            .Static(staticDecl) => {
+                plan.kind = 7
+                plan.name = String.from(staticDecl.name.name.view())
+                plan.visibility = staticDecl.visibility
+                plan.span = staticDecl.name.span
+            }
+            .Foreign(foreign) => {
+                plan.kind = 8
+                plan.name = String.from(foreign.signature.name.name.view())
+                plan.visibility = foreign.visibility
+                plan.span = foreign.signature.name.span
+            }
+            .Composition(composition) => {
+                plan.kind = 9
+                plan.name = String.from(composition.name.name.view())
+                plan.visibility = .Private
+                plan.span = composition.name.span
+            }
+            .Example(exampleDecl) => {
+                plan.kind = 10
+                plan.name = String.from(exampleDecl.name.name.view())
+                plan.visibility = .Private
+                plan.span = exampleDecl.span
+            }
+        }
+        plans.push(move plan)
+        itemIndex += 1
+    }
+    return move plans
+}
+
+fun builtinRoleFor(modulePath: Text, name: Text) -> HirBuiltinTypeRole {
+    if modulePath == "core.slice" {
+        if name == "Text" {
+            return .Text
+        }
+        if name == "Slice" {
+            return .Slice
+        }
+        if name == "MutSlice" {
+            return .MutSlice
+        }
+        if name == "Table" {
+            return .Table
+        }
+    }
+    if modulePath == "alloc.collections" {
+        if name == "String" {
+            return .String
+        }
+        if name == "Vec" {
+            return .Vec
+        }
+        if name == "Buffer" {
+            return .Buffer
+        }
+        if name == "Map" {
+            return .Map
+        }
+        if name == "MapSlot" {
+            return .MapSlot
+        }
+    }
+    if modulePath == "alloc.box" {
+        if name == "Box" {
+            return .Box
+        }
+        if name == "Shared" {
+            return .Shared
+        }
+    }
+    if modulePath == "std.sync" {
+        if name == "Mutex" {
+            return .Mutex
+        }
+        if name == "MutexGuard" {
+            return .MutexGuard
+        }
+    }
+    if modulePath == "core.option" && name == "Option" {
+        return .Option
+    }
+    if modulePath == "core.result" && name == "Result" {
+        return .Result
+    }
+    if modulePath == "std.task" && name == "TaskGroup" {
+        return .TaskGroup
+    }
+    if modulePath == "core.alloc" && name == "ArenaAllocator" {
+        return .ArenaAllocator
+    }
+    if modulePath == "std.thread" && name == "Thread" {
+        return .Thread
+    }
+    if modulePath == "std.io" && name == "File" {
+        return .File
+    }
+    return .None
+}
+
+fun findLocalBinding(bindings: Vec<ScopeBinding>, name: Text) -> Option<USize> {
+    for i in 0..bindings.len() {
+        if bindings.at(i).localName.view() == name {
+            return Some(bindings.at(i).symbolId)
+        }
+    }
+    return None
+}
+
+fun appendSymbol(mut tables: ResolveTables, move symbol: ResolvedSymbol) -> USize {
+    let id = tables.symbols.len()
+    var stored = move symbol
+    stored.id = id
+    tables.symbols.push(move stored)
+    return id
+}
+
+fun qualifiedNameText(modulePath: Text, name: Text) -> String {
+    var out = String.withCapacity(modulePath.len() + name.len() + 1)
+    out.push(modulePath)
+    out.pushChar('.')
+    out.push(name)
+    return move out
+}
+
+fun qualifiedMemberName(modulePath: Text, owner: Text, member: Text) -> String {
+    var out = String.withCapacity(modulePath.len() + owner.len() + member.len() + 2)
+    out.push(modulePath)
+    out.pushChar('.')
+    out.push(owner)
+    out.pushChar('.')
+    out.push(member)
+    return move out
+}
+
+fun createTopLevelSymbol(
+    mut tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    moduleId: USize,
+    modulePath: Text,
+    packageName: Text,
+    itemIndex: USize,
+    kind: ResolvedSymbolKind,
+    nameText: Text,
+    visibility: Visibility,
+    span: Span,
+    role: HirBuiltinTypeRole,
+) -> USize {
+    let symbolId = appendSymbol(
+        mut tables,
+        ResolvedSymbol {
+            id: 0,
+            kind: kind,
+            moduleId: moduleId,
+            itemIndex: itemIndex,
+            hasMemberIndex: false,
+            memberIndex: 0,
+            packageName: String.from(packageName),
+            qualifiedName: qualifiedNameText(modulePath, nameText),
+            name: String.from(nameText),
+            visibility: visibility,
+            builtinRole: role,
+            span: span,
+        },
+    )
+    match findLocalBinding(tables.localBindings.at(moduleId), nameText) {
+        Some(previous) => {
+            let previousSpan = tables.symbols.at(previous).span
+            var message = String.from("duplicate declaration '")
+            message.push(nameText)
+            message.push("' in module '")
+            message.push(modulePath)
+            message.push("'")
+            var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", span)
+            diagnostic.setPackageIfEmpty(packageName)
+            diagnostic.addLabel(previousSpan, "previous declaration here")
+            diagnostics.push(move diagnostic)
+        }
+        None => {
+            var bindings = tables.localBindings.atMut(moduleId)
+            bindings.push(ScopeBinding {
+                localName: String.from(nameText),
+                symbolId: symbolId,
+                viaPrelude: false,
+            })
+        }
+    }
+    return symbolId
+}
+
+fun createNestedSymbol(
+    mut tables: ResolveTables,
+    moduleId: USize,
+    itemIndex: USize,
+    memberIndex: USize,
+    kind: ResolvedSymbolKind,
+    qualifiedName: Text,
+    nameText: Text,
+    visibility: Visibility,
+    span: Span,
+    role: HirBuiltinTypeRole,
+) -> USize {
+    return appendSymbol(
+        mut tables,
+        ResolvedSymbol {
+            id: 0,
+            kind: kind,
+            moduleId: moduleId,
+            itemIndex: itemIndex,
+            hasMemberIndex: true,
+            memberIndex: memberIndex,
+            packageName: String.from(tables.symbols.at(tables.moduleSymbols.at(moduleId)).packageName.view()),
+            qualifiedName: String.from(qualifiedName),
+            name: String.from(nameText),
+            visibility: visibility,
+            builtinRole: role,
+            span: span,
+        },
+    )
+}
+
+fun buildSymbolTable(
+    mut tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    let count = modules.len()
+    for i in 0..count {
+        tables.localBindings.push(Vec::<ScopeBinding>.withCapacity(8))
+    }
+    for moduleId in 0..count {
+        let modulePath = String.from(modules.at(moduleId).module.modulePath.view())
+        let packageName = String.from(modules.at(moduleId).module.packageName.view())
+        let fileId = modules.at(moduleId).module.fileId
+        let symbolId = appendSymbol(
+            mut tables,
+            ResolvedSymbol {
+                id: 0,
+                kind: .Module,
+                moduleId: moduleId,
+                itemIndex: 0,
+                hasMemberIndex: false,
+                memberIndex: 0,
+                packageName: packageName,
+                qualifiedName: modulePath,
+                name: lastDotSegment(modules.at(moduleId).module.modulePath.view()),
+                visibility: .Public,
+                builtinRole: .None,
+                span: zeroSpan(fileId),
+            },
+        )
+        tables.moduleSymbols.push(symbolId)
+    }
+
+    var moduleId: USize = 0
+    while moduleId < count {
+        let modulePath = String.from(modules.at(moduleId).module.modulePath.view())
+        let packageName = String.from(modules.at(moduleId).module.packageName.view())
+        let plans = collectItemPlans(
+            modules.at(moduleId).module.ast,
+            modules.at(moduleId).module.arena,
+        )
+        var pi: USize = 0
+        while pi < plans.len() {
+            let plan = plans.at(pi)
+            let role = builtinRoleFor(modulePath.view(), plan.name.view())
+            if plan.kind == 0 {
+                createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .Function,
+                    plan.name.view(),
+                    plan.visibility,
+                    plan.span,
+                    .None,
+                )
+            } else if plan.kind == 1 {
+                createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .Record,
+                    plan.name.view(),
+                    plan.visibility,
+                    plan.span,
+                    role,
+                )
+            } else if plan.kind == 2 {
+                let enumSymbol = createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .Enum,
+                    plan.name.view(),
+                    plan.visibility,
+                    plan.span,
+                    role,
+                )
+                var vIndex: USize = 0
+                while vIndex < plan.variants.len() {
+                    let variant = plan.variants.at(vIndex)
+                    let variantQualified = qualifiedMemberName(
+                        modulePath.view(),
+                        plan.name.view(),
+                        variant.name.view(),
+                    )
+                    let variantSymbol = createNestedSymbol(
+                        mut tables,
+                        moduleId,
+                        plan.itemIndex,
+                        vIndex,
+                        .EnumVariant,
+                        variantQualified.view(),
+                        variant.name.view(),
+                        plan.visibility,
+                        variant.span,
+                        .None,
+                    )
+                    tables.variants.push(VariantEntry {
+                        owner: enumSymbol,
+                        name: String.from(variant.name.view()),
+                        symbolId: variantSymbol,
+                    })
+                    vIndex += 1
+                }
+            } else if plan.kind == 3 {
+                let interfaceSymbol = createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .Interface,
+                    plan.name.view(),
+                    plan.visibility,
+                    plan.span,
+                    .None,
+                )
+                var mIndex: USize = 0
+                while mIndex < plan.members.len() {
+                    let member = plan.members.at(mIndex)
+                    let memberQualified = qualifiedMemberName(
+                        modulePath.view(),
+                        plan.name.view(),
+                        member.name.view(),
+                    )
+                    var memberKind = ResolvedSymbolKind.Method
+                    if member.kind == 0 {
+                        memberKind = ResolvedSymbolKind.AssociatedType
+                    }
+                    let memberSymbol = createNestedSymbol(
+                        mut tables,
+                        moduleId,
+                        plan.itemIndex,
+                        member.memberIndex,
+                        memberKind,
+                        memberQualified.view(),
+                        member.name.view(),
+                        plan.visibility,
+                        member.span,
+                        .None,
+                    )
+                    tables.members.push(MemberEntry {
+                        owner: interfaceSymbol,
+                        name: String.from(member.name.view()),
+                        symbolId: memberSymbol,
+                    })
+                    mIndex += 1
+                }
+            } else if plan.kind == 4 {
+                let implIndex = tables.impls.len()
+                tables.impls.push(ResolvedImpl {
+                    id: implIndex,
+                    moduleId: moduleId,
+                    itemIndex: plan.itemIndex,
+                    hasInterface: false,
+                    interfaceSymbol: noSymbol,
+                    targetSymbol: noSymbol,
+                    targetName: String.empty(),
+                    trusted: plan.isTrust,
+                    methods: Vec::<USize>.withCapacity(4),
+                    associatedTypes: Vec::<USize>.withCapacity(2),
+                    hasDestroy: plan.hasDestroy,
+                })
+                tables.implExtras.push(ImplementationExtra {
+                    constants: Vec::<USize>.withCapacity(1),
+                })
+                var mIndex: USize = 0
+                while mIndex < plan.members.len() {
+                    let member = plan.members.at(mIndex)
+                    if member.kind == 1 {
+                        let methodSymbol = createNestedSymbol(
+                            mut tables,
+                            moduleId,
+                            plan.itemIndex,
+                            member.memberIndex,
+                            .Method,
+                            modulePath.view(),
+                            member.name.view(),
+                            member.visibility,
+                            member.span,
+                            .None,
+                        )
+                        var implEntry = tables.impls.atMut(implIndex)
+                        implEntry.methods.push(methodSymbol)
+                    } else if member.kind == 2 {
+                        let constantSymbol = createNestedSymbol(
+                            mut tables,
+                            moduleId,
+                            plan.itemIndex,
+                            member.memberIndex,
+                            .Constant,
+                            modulePath.view(),
+                            member.name.view(),
+                            member.visibility,
+                            member.span,
+                            .None,
+                        )
+                        var extra = tables.implExtras.atMut(implIndex)
+                        extra.constants.push(constantSymbol)
+                    } else if member.kind == 3 {
+                        let associatedSymbol = createNestedSymbol(
+                            mut tables,
+                            moduleId,
+                            plan.itemIndex,
+                            member.memberIndex,
+                            .AssociatedType,
+                            modulePath.view(),
+                            member.name.view(),
+                            .Private,
+                            member.span,
+                            .None,
+                        )
+                        var implEntry = tables.impls.atMut(implIndex)
+                        implEntry.associatedTypes.push(associatedSymbol)
+                    }
+                    mIndex += 1
+                }
+            } else if plan.kind == 5 {
+                createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .TypeAlias,
+                    plan.name.view(),
+                    plan.visibility,
+                    plan.span,
+                    role,
+                )
+            } else if plan.kind == 6 {
+                createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .Constant,
+                    plan.name.view(),
+                    plan.visibility,
+                    plan.span,
+                    .None,
+                )
+            } else if plan.kind == 7 {
+                createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .Static,
+                    plan.name.view(),
+                    plan.visibility,
+                    plan.span,
+                    .None,
+                )
+            } else if plan.kind == 8 {
+                createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .Function,
+                    plan.name.view(),
+                    plan.visibility,
+                    plan.span,
+                    .None,
+                )
+            } else if plan.kind == 9 {
+                createTopLevelSymbol(
+                    mut tables,
+                    mut diagnostics,
+                    moduleId,
+                    modulePath.view(),
+                    packageName.view(),
+                    plan.itemIndex,
+                    .Composition,
+                    plan.name.view(),
+                    .Private,
+                    plan.span,
+                    .None,
+                )
+            }
+            pi += 1
+        }
+        moduleId += 1
+    }
+
+    createSyntheticSymbols(mut tables, modules)
+    buildPreludeTable(mut tables, modules)
+}
+
+fun createSyntheticSymbols(mut tables: ResolveTables, modules: Vec<ModuleEntry>) {
+    var anchorModule: USize = 0
+    match findModuleByPath(modules, "core.traits") {
+        Some(index) => {
+            anchorModule = index
+        }
+        None => {
+            anchorModule = 0
+        }
+    }
+    var anchorPackage = String.from("core")
+    if anchorModule < modules.len() {
+        anchorPackage = String.from(modules.at(anchorModule).module.packageName.view())
+    }
+    var primitives = Vec::<String>.withCapacity(16)
+    primitives.push(String.from("Bool"))
+    primitives.push(String.from("Char"))
+    primitives.push(String.from("I8"))
+    primitives.push(String.from("I16"))
+    primitives.push(String.from("I32"))
+    primitives.push(String.from("I64"))
+    primitives.push(String.from("ISize"))
+    primitives.push(String.from("U8"))
+    primitives.push(String.from("U16"))
+    primitives.push(String.from("U32"))
+    primitives.push(String.from("U64"))
+    primitives.push(String.from("USize"))
+    primitives.push(String.from("F32"))
+    primitives.push(String.from("F64"))
+    primitives.push(String.from("Unit"))
+    primitives.push(String.from("Never"))
+    for i in 0..primitives.len() {
+        let name = primitives.at(i)
+        let symbolId = appendSymbol(
+            mut tables,
+            ResolvedSymbol {
+                id: 0,
+                kind: .Record,
+                moduleId: anchorModule,
+                itemIndex: 0,
+                hasMemberIndex: false,
+                memberIndex: 0,
+                packageName: String.from(anchorPackage.view()),
+                qualifiedName: qualifiedNameText("builtin", name.view()),
+                name: String.from(name.view()),
+                visibility: .Public,
+                builtinRole: .None,
+                span: zeroSpan(0),
+            },
+        )
+        tables.synthetic.push(SyntheticEntry {
+            name: String.from(name.view()),
+            symbolId: symbolId,
+        })
+    }
+    var functionNames = Vec::<String>.withCapacity(3)
+    functionNames.push(String.from("Fn"))
+    functionNames.push(String.from("MutFn"))
+    functionNames.push(String.from("OnceFn"))
+    for i in 0..functionNames.len() {
+        let name = functionNames.at(i)
+        let symbolId = appendSymbol(
+            mut tables,
+            ResolvedSymbol {
+                id: 0,
+                kind: .Interface,
+                moduleId: anchorModule,
+                itemIndex: 0,
+                hasMemberIndex: false,
+                memberIndex: 0,
+                packageName: String.from(anchorPackage.view()),
+                qualifiedName: qualifiedNameText("builtin", name.view()),
+                name: String.from(name.view()),
+                visibility: .Public,
+                builtinRole: .None,
+                span: zeroSpan(0),
+            },
+        )
+        tables.synthetic.push(SyntheticEntry {
+            name: String.from(name.view()),
+            symbolId: symbolId,
+        })
+    }
+}
+
+fun findTopLevelSymbol(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    modulePath: Text,
+    name: Text,
+) -> Option<USize> {
+    match findModuleByPath(modules, modulePath) {
+        Some(moduleId) => {
+            return findLocalBinding(tables.localBindings.at(moduleId), name)
+        }
+        None => return None
+    }
+    return None
+}
+
+fun findEnumVariantSymbol(tables: ResolveTables, enumSymbol: USize, name: Text) -> Option<USize> {
+    for i in 0..tables.variants.len() {
+        let entry = tables.variants.at(i)
+        if entry.owner == enumSymbol && entry.name.view() == name {
+            return Some(entry.symbolId)
+        }
+    }
+    return None
+}
+
+fun findSyntheticSymbol(tables: ResolveTables, name: Text) -> Option<USize> {
+    for i in 0..tables.synthetic.len() {
+        if tables.synthetic.at(i).name.view() == name {
+            return Some(tables.synthetic.at(i).symbolId)
+        }
+    }
+    return None
+}
+
+fun addPreludeBinding(mut tables: ResolveTables, name: Text, symbolMaybe: Option<USize>) {
+    match symbolMaybe {
+        Some(symbolId) => {
+            for i in 0..tables.prelude.len() {
+                if tables.prelude.at(i).name.view() == name {
+                    return
+                }
+            }
+            tables.prelude.push(PreludeEntry {
+                name: String.from(name),
+                symbolId: symbolId,
+            })
+        }
+        None => {}
+    }
+}
+
+fun buildPreludeTable(mut tables: ResolveTables, modules: Vec<ModuleEntry>) {
+    for i in 0..tables.synthetic.len() {
+        let entry = tables.synthetic.at(i)
+        addPreludeBinding(mut tables, entry.name.view(), Some(entry.symbolId))
+    }
+    var traitNames = Vec::<String>.withCapacity(10)
+    traitNames.push(String.from("Copy"))
+    traitNames.push(String.from("Send"))
+    traitNames.push(String.from("Sync"))
+    traitNames.push(String.from("Escapable"))
+    traitNames.push(String.from("Eq"))
+    traitNames.push(String.from("Ord"))
+    traitNames.push(String.from("Hash"))
+    traitNames.push(String.from("Clone"))
+    traitNames.push(String.from("Iterator"))
+    traitNames.push(String.from("ErrorFrom"))
+    for i in 0..traitNames.len() {
+        let name = traitNames.at(i)
+        addPreludeBinding(
+            mut tables,
+            name.view(),
+            findTopLevelSymbol(tables, modules, "core.traits", name.view()),
+        )
+    }
+    addPreludeBinding(
+        mut tables,
+        "Format",
+        findTopLevelSymbol(tables, modules, "core.format", "Format"),
+    )
+    addPreludeBinding(
+        mut tables,
+        "Option",
+        findTopLevelSymbol(tables, modules, "core.option", "Option"),
+    )
+    addPreludeBinding(
+        mut tables,
+        "Some",
+        findEnumVariantAfter(
+            tables,
+            modules,
+            "core.option",
+            "Option",
+            "Some",
+        ),
+    )
+    addPreludeBinding(
+        mut tables,
+        "None",
+        findEnumVariantAfter(
+            tables,
+            modules,
+            "core.option",
+            "Option",
+            "None",
+        ),
+    )
+    addPreludeBinding(
+        mut tables,
+        "Result",
+        findTopLevelSymbol(tables, modules, "core.result", "Result"),
+    )
+    addPreludeBinding(
+        mut tables,
+        "Ok",
+        findEnumVariantAfter(tables, modules, "core.result", "Result", "Ok"),
+    )
+    addPreludeBinding(
+        mut tables,
+        "Err",
+        findEnumVariantAfter(tables, modules, "core.result", "Result", "Err"),
+    )
+    var sliceNames = Vec::<String>.withCapacity(7)
+    sliceNames.push(String.from("Array"))
+    sliceNames.push(String.from("Table"))
+    sliceNames.push(String.from("Slice"))
+    sliceNames.push(String.from("MutSlice"))
+    sliceNames.push(String.from("Text"))
+    sliceNames.push(String.from("Bytes"))
+    sliceNames.push(String.from("MutBytes"))
+    for i in 0..sliceNames.len() {
+        let name = sliceNames.at(i)
+        addPreludeBinding(
+            mut tables,
+            name.view(),
+            findTopLevelSymbol(tables, modules, "core.slice", name.view()),
+        )
+    }
+    addPreludeBinding(
+        mut tables,
+        "panic",
+        findTopLevelSymbol(tables, modules, "core.panic", "panic"),
+    )
+    var collectionNames = Vec::<String>.withCapacity(3)
+    collectionNames.push(String.from("String"))
+    collectionNames.push(String.from("Vec"))
+    collectionNames.push(String.from("Buffer"))
+    for i in 0..collectionNames.len() {
+        let name = collectionNames.at(i)
+        addPreludeBinding(
+            mut tables,
+            name.view(),
+            findTopLevelSymbol(tables, modules, "alloc.collections", name.view()),
+        )
+    }
+    addPreludeBinding(
+        mut tables,
+        "Box",
+        findTopLevelSymbol(tables, modules, "alloc.box", "Box"),
+    )
+    addPreludeBinding(
+        mut tables,
+        "Shared",
+        findTopLevelSymbol(tables, modules, "alloc.box", "Shared"),
+    )
+}
+
+fun findEnumVariantAfter(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    modulePath: Text,
+    enumName: Text,
+    variantName: Text,
+) -> Option<USize> {
+    match findTopLevelSymbol(tables, modules, modulePath, enumName) {
+        Some(enumSymbol) => return findEnumVariantSymbol(tables, enumSymbol, variantName)
+        None => return None
+    }
+    return None
+}
+
+// ============================================================================
+// Part 8: impl 目标解析、可见性与成员归并
+// ============================================================================
+
+struct ImplTypeIds {
+    hasTrait: Bool
+    traitTypeId: TypeId
+    targetTypeId: TypeId
+}
+
+fun implTypeIds(modules: Vec<ModuleEntry>, moduleId: USize, itemIndex: USize) -> ImplTypeIds {
+    var ids = ImplTypeIds {
+        hasTrait: false,
+        traitTypeId: noType,
+        targetTypeId: noType,
+    }
+    let itemId = modules.at(moduleId).module.ast.items.at(itemIndex)
+    let item = modules.at(moduleId).module.arena.item(itemId)
+    match item.declaration {
+        .Impl(implementation) => {
+            ids.hasTrait = implementation.hasTrait
+            ids.traitTypeId = implementation.traitType
+            ids.targetTypeId = implementation.targetType
+        }
+        _ => {}
+    }
+    return move ids
+}
+
+fun visibilityRank(visibility: Visibility) -> U8 {
+    match visibility {
+        .Private => return 0
+        .Package => return 1
+        .Public => return 2
+    }
+    return 0
+}
+
+fun visibilityText(visibility: Visibility) -> Text {
+    match visibility {
+        .Private => return "private"
+        .Package => return "package"
+        .Public => return "public"
+    }
+    return "private"
+}
+
+fun isSymbolAccessible(
+    symbols: Vec<ResolvedSymbol>,
+    modules: Vec<ModuleEntry>,
+    symbolId: USize,
+    fromModule: USize,
+) -> Bool {
+    if symbolId >= symbols.len() {
+        return false
+    }
+    let symbol = symbols.at(symbolId)
+    if symbol.kind == ResolvedSymbolKind.Module {
+        return true
+    }
+    if symbol.moduleId == fromModule {
+        return true
+    }
+    let fromPackage = modules.at(fromModule).module.packageName.view()
+    if symbol.packageName.view() == fromPackage {
+        return symbol.visibility != Visibility.Private
+    }
+    return symbol.visibility == Visibility.Public
+}
+
+fun reportAccessError(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    symbolId: USize,
+    fromModule: USize,
+    span: Span,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    if symbolId >= tables.symbols.len() {
+        return
+    }
+    let symbol = tables.symbols.at(symbolId)
+    let symbolName = String.from(symbol.name.view())
+    let symbolModule = String.from(modules.at(symbol.moduleId).module.modulePath.view())
+    let fromPackage = String.from(modules.at(fromModule).module.packageName.view())
+    var message = String.from("name '")
+    message.push(symbolName.view())
+    if symbol.visibility == Visibility.Private {
+        message.push("' is private in module '")
+        message.push(symbolModule.view())
+        message.push("'")
+    } else if symbol.visibility == Visibility.Package {
+        message.push("' has package visibility and is not accessible from package '")
+        message.push(fromPackage.view())
+        message.push("'")
+    } else {
+        message.push("' is not visible")
+    }
+    var diagnostic = makeError(.InvisibleName, message.view(), "frontend", "name", span)
+    diagnostic.setPackageIfEmpty(fromPackage.view())
+    diagnostic.addLabel(symbol.span, "declared here")
+    if symbol.visibility == Visibility.Private {
+        diagnostic.addHelp("declare it 'pkg' for package visibility or 'pub' for external use")
+    }
+    diagnostics.push(move diagnostic)
+}
+
+fun findScopeBindingIn(tables: ResolveTables, moduleId: USize, name: Text) -> Option<USize> {
+    if moduleId < tables.moduleScopes.len() {
+        let bindings = tables.moduleScopes.at(moduleId).bindings
+        for i in 0..bindings.len() {
+            if bindings.at(i).localName.view() == name {
+                return Some(bindings.at(i).symbolId)
+            }
+        }
+    }
+    return None
+}
+
+fun resolveNamedPath(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    moduleId: USize,
+    named: NamedType,
+    mut diagnostics: Vec<Diagnostic>,
+    reportErrors: Bool,
+    reportAccess: Bool,
+) -> USize {
+    if named.path.len() == 0 {
+        return noSymbol
+    }
+    let first = named.path.at(0)
+    if first.name.view() == "Self" || first.name.view() == "self" {
+        return noSymbol
+    }
+    let firstSymbol = findScopeBindingIn(tables, moduleId, first.name.view())
+    if firstSymbol.isNone() {
+        if reportErrors {
+            let message = quotedMessage("unresolved type or name '", first.name.view(), "'")
+            pushDiagnostic(
+                mut diagnostics,
+                .UndefinedName,
+                message.view(),
+                "frontend",
+                "name",
+                first.span,
+                modules.at(moduleId).module.packageName.view(),
+            )
+        }
+        return noSymbol
+    }
+    var symbolId = firstSymbol.unwrapOr(noSymbol)
+    if symbolId == noSymbol {
+        return noSymbol
+    }
+    if named.path.len() >= 2 {
+        if tables.symbols.at(symbolId).kind == ResolvedSymbolKind.Module {
+            let targetModule = tables.symbols.at(symbolId).moduleId
+            let second = named.path.at(1)
+            match findLocalBinding(tables.localBindings.at(targetModule), second.name.view()) {
+                Some(targetSymbol) => {
+                    if !isSymbolAccessible(tables.symbols, modules, targetSymbol, moduleId) {
+                        if reportErrors && reportAccess {
+                            reportAccessError(
+                                tables,
+                                modules,
+                                targetSymbol,
+                                moduleId,
+                                second.span,
+                                mut diagnostics,
+                            )
+                        }
+                        return targetSymbol
+                    }
+                    return targetSymbol
+                }
+                None => {
+                    if reportErrors {
+                        let targetPath = String.from(tables.symbols.at(symbolId).qualifiedName.view())
+                        var message = String.from("module '")
+                        message.push(targetPath.view())
+                        message.push("' has no name '")
+                        message.push(second.name.view())
+                        message.push("'")
+                        pushDiagnostic(
+                            mut diagnostics,
+                            .UndefinedName,
+                            message.view(),
+                            "frontend",
+                            "name",
+                            second.span,
+                            modules.at(moduleId).module.packageName.view(),
+                        )
+                    }
+                    return noSymbol
+                }
+            }
+        } else if tables.symbols.at(symbolId).kind == ResolvedSymbolKind.Interface {
+            // `Interface.AssocType` type projections keep the interface symbol.
+            return symbolId
+        }
+    }
+    return symbolId
+}
+
+fun resolveTypeNodeToSymbol(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    moduleId: USize,
+    typeId: TypeId,
+    mut diagnostics: Vec<Diagnostic>,
+    reportErrors: Bool,
+) -> USize {
+    if typeId == noType {
+        return noSymbol
+    }
+    let arena = modules.at(moduleId).module.arena
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Named(named) => {
+            return resolveNamedPath(
+                tables,
+                modules,
+                moduleId,
+                named,
+                mut diagnostics,
+                reportErrors,
+                true,
+            )
+        }
+        .Dyn(named) => {
+            return resolveNamedPath(
+                tables,
+                modules,
+                moduleId,
+                named,
+                mut diagnostics,
+                reportErrors,
+                true,
+            )
+        }
+        _ => {}
+    }
+    return noSymbol
+}
+
+fun namedTypeLastSegment(modules: Vec<ModuleEntry>, moduleId: USize, typeId: TypeId) -> String {
+    if typeId == noType {
+        return String.empty()
+    }
+    let arena = modules.at(moduleId).module.arena
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Named(named) => {
+            if named.path.len() > 0 {
+                return String.from(named.path.at(named.path.len() - 1).name.view())
+            }
+            return String.empty()
+        }
+        .Dyn(named) => {
+            if named.path.len() > 0 {
+                return String.from(named.path.at(named.path.len() - 1).name.view())
+            }
+            return String.empty()
+        }
+        _ => return String.empty()
+    }
+    return String.empty()
+}
+
+fun updateImplMemberVisibility(
+    mut tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    symbolId: USize,
+    targetSymbol: USize,
+    interfaceSymbol: USize,
+    modulePath: Text,
+    packageName: Text,
+    targetName: Text,
+    interfaceName: Text,
+    qualifiedBase: Text,
+    memberLabel: Text,
+    span: Span,
+) {
+    if symbolId >= tables.symbols.len() {
+        return
+    }
+    let currentName = String.from(tables.symbols.at(symbolId).name.view())
+    var newVisibility = tables.symbols.at(symbolId).visibility
+    if interfaceSymbol != noSymbol {
+        newVisibility = tables.symbols.at(interfaceSymbol).visibility
+    } else if targetSymbol != noSymbol {
+        let targetVisibility = tables.symbols.at(targetSymbol).visibility
+        if visibilityRank(newVisibility) > visibilityRank(targetVisibility) {
+            var message = String.from(memberLabel)
+            message.push(" '")
+            message.push(currentName.view())
+            message.push("' visibility exceeds its target type visibility")
+            var diagnostic = makeError(.InvisibleName, message.view(), "frontend", "name", span)
+            diagnostic.setPackageIfEmpty(packageName)
+            diagnostic.addLabel(tables.symbols.at(targetSymbol).span, "target type declared here")
+            diagnostics.push(move diagnostic)
+        }
+    }
+    if targetSymbol != noSymbol {
+        let targetVisibility = tables.symbols.at(targetSymbol).visibility
+        if visibilityRank(newVisibility) > visibilityRank(targetVisibility) {
+            newVisibility = targetVisibility
+        }
+    }
+    var newQualified = String.from(modulePath)
+    newQualified.pushChar('.')
+    newQualified.push(targetName)
+    if interfaceName.len() > 0 {
+        newQualified.pushChar('.')
+        newQualified.push(interfaceName)
+    }
+    newQualified.pushChar('.')
+    newQualified.push(currentName.view())
+    var symbol = tables.symbols.atMut(symbolId)
+    symbol.visibility = newVisibility
+    symbol.qualifiedName = move newQualified
+    if targetSymbol != noSymbol {
+        tables.members.push(MemberEntry {
+            owner: targetSymbol,
+            name: String.from(currentName.view()),
+            symbolId: symbolId,
+        })
+    }
+}
+
+fun resolveImplementationTargets(
+    mut tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    let implCount = tables.impls.len()
+    var implIndex: USize = 0
+    while implIndex < implCount {
+        let moduleId = tables.impls.at(implIndex).moduleId
+        let itemIndex = tables.impls.at(implIndex).itemIndex
+        let modulePath = String.from(modules.at(moduleId).module.modulePath.view())
+        let packageName = String.from(modules.at(moduleId).module.packageName.view())
+        let itemId = modules.at(moduleId).module.ast.items.at(itemIndex)
+        let itemNode = modules.at(moduleId).module.arena.item(itemId)
+        let itemSpan = itemNode.span
+        let ids = implTypeIds(modules, moduleId, itemIndex)
+
+        var targetSymbol = noSymbol
+        if ids.targetTypeId != noType {
+            targetSymbol = resolveTypeNodeToSymbol(
+                tables,
+                modules,
+                moduleId,
+                ids.targetTypeId,
+                mut diagnostics,
+                true,
+            )
+        }
+        var interfaceSymbol = noSymbol
+        if ids.hasTrait && ids.traitTypeId != noType {
+            let traitSpan = modules.at(moduleId).module.arena.typeNode(ids.traitTypeId).span
+            let resolvedTrait = resolveTypeNodeToSymbol(
+                tables,
+                modules,
+                moduleId,
+                ids.traitTypeId,
+                mut diagnostics,
+                true,
+            )
+            if resolvedTrait != noSymbol {
+                let kind = tables.symbols.at(resolvedTrait).kind
+                if kind != ResolvedSymbolKind.Interface {
+                    let traitName = String.from(tables.symbols.at(resolvedTrait).name.view())
+                    var message = String.from("'")
+                    message.push(traitName.view())
+                    message.push("' is not an interface")
+                    var diagnostic = makeError(.UndefinedName, message.view(), "frontend", "name", traitSpan)
+                    diagnostic.setPackageIfEmpty(packageName.view())
+                    diagnostic.addLabel(tables.symbols.at(resolvedTrait).span, "declared here")
+                    diagnostics.push(move diagnostic)
+                } else if !isSymbolAccessible(tables.symbols, modules, resolvedTrait, moduleId) {
+                    reportAccessError(
+                        tables,
+                        modules,
+                        resolvedTrait,
+                        moduleId,
+                        traitSpan,
+                        mut diagnostics,
+                    )
+                } else {
+                    interfaceSymbol = resolvedTrait
+                }
+            }
+        }
+
+        var targetName = String.empty()
+        if targetSymbol != noSymbol {
+            targetName = String.from(tables.symbols.at(targetSymbol).name.view())
+        } else {
+            targetName = namedTypeLastSegment(modules, moduleId, ids.targetTypeId)
+            if targetName.len() == 0 {
+                targetName = String.from("impl")
+            }
+        }
+        var interfaceName = String.empty()
+        if interfaceSymbol != noSymbol {
+            interfaceName = String.from(tables.symbols.at(interfaceSymbol).name.view())
+        }
+
+        // Overlapping interface implementation detection.
+        if interfaceSymbol != noSymbol && targetSymbol != noSymbol {
+            var previousIndex: USize = 0
+            while previousIndex < implIndex {
+                let previous = tables.impls.at(previousIndex)
+                if previous.hasInterface &&
+                    previous.interfaceSymbol == interfaceSymbol &&
+                    previous.targetSymbol == targetSymbol {
+                    var message = String.from("overlapping implementation of interface '")
+                    message.push(interfaceName.view())
+                    message.push("' for type '")
+                    message.push(targetName.view())
+                    message.push("'")
+                    var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", itemSpan)
+                    diagnostic.setPackageIfEmpty(packageName.view())
+                    let prevModuleId = previous.moduleId
+                    let prevItemIndex = previous.itemIndex
+                    if prevModuleId < modules.len() &&
+                        prevItemIndex < modules.at(prevModuleId).module.ast.items.len() {
+                        let prevSpan = modules.at(prevModuleId).module.arena.item(
+                            modules.at(prevModuleId).module.ast.items.at(prevItemIndex),
+                        ).span
+                        diagnostic.addLabel(prevSpan, "previous implementation here")
+                    }
+                    diagnostics.push(move diagnostic)
+                    break
+                }
+                previousIndex += 1
+            }
+        }
+
+        var implRecord = tables.impls.atMut(implIndex)
+        implRecord.hasInterface = interfaceSymbol != noSymbol
+        implRecord.interfaceSymbol = interfaceSymbol
+        implRecord.targetSymbol = targetSymbol
+        implRecord.targetName = String.from(targetName.view())
+
+        let methodCount = tables.impls.at(implIndex).methods.len()
+        var mi: USize = 0
+        while mi < methodCount {
+            let methodSymbol = tables.impls.at(implIndex).methods.at(mi)
+            let methodSpan = tables.symbols.at(methodSymbol).span
+            updateImplMemberVisibility(
+                mut tables,
+                mut diagnostics,
+                methodSymbol,
+                targetSymbol,
+                interfaceSymbol,
+                modulePath.view(),
+                packageName.view(),
+                targetName.view(),
+                interfaceName.view(),
+                "",
+                "method",
+                methodSpan,
+            )
+            mi += 1
+        }
+
+        let constantCount = tables.implExtras.at(implIndex).constants.len()
+        var ci: USize = 0
+        while ci < constantCount {
+            let constantSymbol = tables.implExtras.at(implIndex).constants.at(ci)
+            let constantSpan = tables.symbols.at(constantSymbol).span
+            updateImplMemberVisibility(
+                mut tables,
+                mut diagnostics,
+                constantSymbol,
+                targetSymbol,
+                interfaceSymbol,
+                modulePath.view(),
+                packageName.view(),
+                targetName.view(),
+                interfaceName.view(),
+                "",
+                "constant",
+                constantSpan,
+            )
+            ci += 1
+        }
+
+        let associatedCount = tables.impls.at(implIndex).associatedTypes.len()
+        var ai: USize = 0
+        while ai < associatedCount {
+            let associatedSymbol = tables.impls.at(implIndex).associatedTypes.at(ai)
+            let associatedSpan = tables.symbols.at(associatedSymbol).span
+            updateImplMemberVisibility(
+                mut tables,
+                mut diagnostics,
+                associatedSymbol,
+                targetSymbol,
+                interfaceSymbol,
+                modulePath.view(),
+                packageName.view(),
+                targetName.view(),
+                interfaceName.view(),
+                "",
+                "associated type",
+                associatedSpan,
+            )
+            ai += 1
+        }
+        implIndex += 1
+    }
+}
+
+// ============================================================================
+// Part 9: 模块作用域构建（prelude + use 导入 + 本地声明）
+// ============================================================================
+
+struct BindingState {
+    name: String
+    symbolId: USize
+    viaPrelude: Bool
+    origin: U8
+    span: Span
+}
+
+fun findBindingStateIndex(bindings: Vec<BindingState>, name: Text) -> Option<USize> {
+    for i in 0..bindings.len() {
+        if bindings.at(i).name.view() == name {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun addImportBindingValue(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut bindings: Vec<BindingState>,
+    mut importedOrder: Vec<String>,
+    moduleId: USize,
+    modulePath: Text,
+    packageName: Text,
+    localName: Text,
+    symbolId: USize,
+    span: Span,
+) {
+    match findLocalBinding(tables.localBindings.at(moduleId), localName) {
+        Some(localSymbol) => {
+            if localSymbol != symbolId {
+                let localSpan = tables.symbols.at(localSymbol).span
+                var message = String.from("import '")
+                message.push(localName)
+                message.push("' conflicts with a declaration in this module")
+                var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", span)
+                diagnostic.setPackageIfEmpty(packageName)
+                diagnostic.addLabel(localSpan, "declared here")
+                diagnostics.push(move diagnostic)
+            }
+        }
+        None => {}
+    }
+    match findBindingStateIndex(bindings, localName) {
+        Some(index) => {
+            let existingOrigin = bindings.at(index).origin
+            let existingSymbol = bindings.at(index).symbolId
+            let existingSpan = bindings.at(index).span
+            if existingOrigin == 0 {
+                var state = bindings.atMut(index)
+                state.symbolId = symbolId
+                state.viaPrelude = false
+                state.origin = 1
+                state.span = span
+                importedOrder.push(String.from(localName))
+            } else if existingSymbol != symbolId {
+                var message = String.from("duplicate import binding '")
+                message.push(localName)
+                message.push("'")
+                var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", span)
+                diagnostic.setPackageIfEmpty(packageName)
+                diagnostic.addLabel(existingSpan, "previous import here")
+                diagnostics.push(move diagnostic)
+            }
+        }
+        None => {
+            bindings.push(BindingState {
+                name: String.from(localName),
+                symbolId: symbolId,
+                viaPrelude: false,
+                origin: 1,
+                span: span,
+            })
+            importedOrder.push(String.from(localName))
+        }
+    }
+}
+
+fun importItemFromModule(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut bindings: Vec<BindingState>,
+    mut importedOrder: Vec<String>,
+    moduleId: USize,
+    modulePath: Text,
+    packageName: Text,
+    targetModule: USize,
+    importedName: Text,
+    importedSpan: Span,
+) {
+    match findLocalBinding(tables.localBindings.at(targetModule), importedName) {
+        Some(symbolId) => {
+            if !isSymbolAccessible(tables.symbols, modules, symbolId, moduleId) {
+                reportAccessError(
+                    tables,
+                    modules,
+                    symbolId,
+                    moduleId,
+                    importedSpan,
+                    mut diagnostics,
+                )
+            }
+            addImportBindingValue(
+                tables,
+                modules,
+                mut diagnostics,
+                mut bindings,
+                mut importedOrder,
+                moduleId,
+                modulePath,
+                packageName,
+                importedName,
+                symbolId,
+                importedSpan,
+            )
+        }
+        None => {
+            let targetPath = String.from(modules.at(targetModule).module.modulePath.view())
+            var message = String.from("name '")
+            message.push(importedName)
+            message.push("' is not defined in module '")
+            message.push(targetPath.view())
+            message.push("'")
+            pushDiagnostic(
+                mut diagnostics,
+                .UndefinedName,
+                message.view(),
+                "frontend",
+                "name",
+                importedSpan,
+                packageName,
+            )
+        }
+    }
+}
+
+fun buildModuleScopes(
+    mut tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    let moduleCount = modules.len()
+    var moduleId: USize = 0
+    while moduleId < moduleCount {
+        let modulePath = String.from(modules.at(moduleId).module.modulePath.view())
+        let packageName = String.from(modules.at(moduleId).module.packageName.view())
+        var bindings = Vec::<BindingState>.withCapacity(tables.prelude.len() + 8)
+        for i in 0..tables.prelude.len() {
+            let preludeEntry = tables.prelude.at(i)
+            bindings.push(BindingState {
+                name: String.from(preludeEntry.name.view()),
+                symbolId: preludeEntry.symbolId,
+                viaPrelude: true,
+                origin: 0,
+                span: tables.symbols.at(preludeEntry.symbolId).span,
+            })
+        }
+        var importedOrder = Vec::<String>.withCapacity(4)
+        let useCount = modules.at(moduleId).module.ast.uses.len()
+        var useIndex: USize = 0
+        while useIndex < useCount {
+            let useEntry = modules.at(moduleId).uses.at(useIndex)
+            if useEntry.kind != UseResolutionKind.Unresolved && useEntry.targetModule < moduleCount {
+                let targetModule = useEntry.targetModule
+                let decl = modules.at(moduleId).module.ast.uses.at(useIndex)
+                if useEntry.kind == UseResolutionKind.Module {
+                    if decl.path.len() > 0 {
+                        let lastIdentifier = decl.path.at(decl.path.len() - 1)
+                        let moduleSymbol = tables.moduleSymbols.at(targetModule)
+                        addImportBindingValue(
+                            tables,
+                            modules,
+                            mut diagnostics,
+                            mut bindings,
+                            mut importedOrder,
+                            moduleId,
+                            modulePath.view(),
+                            packageName.view(),
+                            lastIdentifier.name.view(),
+                            moduleSymbol,
+                            lastIdentifier.span,
+                        )
+                    }
+                } else if useEntry.kind == UseResolutionKind.Item {
+                    if decl.path.len() > 0 {
+                        let lastIdentifier = decl.path.at(decl.path.len() - 1)
+                        importItemFromModule(
+                            tables,
+                            modules,
+                            mut diagnostics,
+                            mut bindings,
+                            mut importedOrder,
+                            moduleId,
+                            modulePath.view(),
+                            packageName.view(),
+                            targetModule,
+                            lastIdentifier.name.view(),
+                            lastIdentifier.span,
+                        )
+                    }
+                } else if useEntry.kind == UseResolutionKind.Group {
+                    var g: USize = 0
+                    while g < decl.group.len() {
+                        let groupName = decl.group.at(g)
+                        importItemFromModule(
+                            tables,
+                            modules,
+                            mut diagnostics,
+                            mut bindings,
+                            mut importedOrder,
+                            moduleId,
+                            modulePath.view(),
+                            packageName.view(),
+                            targetModule,
+                            groupName.name.view(),
+                            groupName.span,
+                        )
+                        g += 1
+                    }
+                }
+            }
+            useIndex += 1
+        }
+        let localCount = tables.localBindings.at(moduleId).len()
+        var li: USize = 0
+        while li < localCount {
+            let localBinding = tables.localBindings.at(moduleId).at(li)
+            let localName = String.from(localBinding.localName.view())
+            let localSymbol = localBinding.symbolId
+            let localSpan = tables.symbols.at(localSymbol).span
+            match findBindingStateIndex(bindings, localName.view()) {
+                Some(index) => {
+                    var state = bindings.atMut(index)
+                    state.symbolId = localSymbol
+                    state.viaPrelude = false
+                    state.origin = 2
+                    state.span = localSpan
+                }
+                None => {
+                    bindings.push(BindingState {
+                        name: String.from(localName.view()),
+                        symbolId: localSymbol,
+                        viaPrelude: false,
+                        origin: 2,
+                        span: localSpan,
+                    })
+                }
+            }
+            li += 1
+        }
+
+        var output = Vec::<ScopeBinding>.withCapacity(bindings.len())
+        var emitted = Vec::<String>.withCapacity(bindings.len())
+        for i in 0..tables.prelude.len() {
+            let preludeName = tables.prelude.at(i).name.view()
+            match findBindingStateIndex(bindings, preludeName) {
+                Some(index) => {
+                    let state = bindings.at(index)
+                    if state.origin == 0 && !containsStringValue(emitted, state.name.view()) {
+                        emitted.push(String.from(state.name.view()))
+                        output.push(ScopeBinding {
+                            localName: String.from(state.name.view()),
+                            symbolId: state.symbolId,
+                            viaPrelude: true,
+                        })
+                    }
+                }
+                None => {}
+            }
+        }
+        for i in 0..importedOrder.len() {
+            let importedName = importedOrder.at(i)
+            match findBindingStateIndex(bindings, importedName.view()) {
+                Some(index) => {
+                    let state = bindings.at(index)
+                    if state.origin == 1 && !containsStringValue(emitted, state.name.view()) {
+                        emitted.push(String.from(state.name.view()))
+                        output.push(ScopeBinding {
+                            localName: String.from(state.name.view()),
+                            symbolId: state.symbolId,
+                            viaPrelude: false,
+                        })
+                    }
+                }
+                None => {}
+            }
+        }
+        for i in 0..tables.localBindings.at(moduleId).len() {
+            let localName = tables.localBindings.at(moduleId).at(i).localName.view()
+            match findBindingStateIndex(bindings, localName) {
+                Some(index) => {
+                    let state = bindings.at(index)
+                    if state.origin == 2 && !containsStringValue(emitted, state.name.view()) {
+                        emitted.push(String.from(state.name.view()))
+                        output.push(ScopeBinding {
+                            localName: String.from(state.name.view()),
+                            symbolId: state.symbolId,
+                            viaPrelude: false,
+                        })
+                    }
+                }
+                None => {}
+            }
+        }
+        tables.moduleScopes.push(ModuleScope {
+            moduleId: moduleId,
+            bindings: move output,
+        })
+        moduleId += 1
+    }
+}
+
+// ============================================================================
+// Part 10: 入口函数与 example 模块索引、ResolvedPackage 装配
+// ============================================================================
+
+struct EntryInfo {
+    hasEntry: Bool
+    entrySymbol: USize
+    exampleModules: Vec<ModuleId>
+}
+
+fun hasExampleDeclaration(modules: Vec<ModuleEntry>, moduleId: USize) -> Bool {
+    let itemCount = modules.at(moduleId).module.ast.items.len()
+    var i: USize = 0
+    while i < itemCount {
+        let itemId = modules.at(moduleId).module.ast.items.at(i)
+        let item = modules.at(moduleId).module.arena.item(itemId)
+        match item.declaration {
+            .Example(_) => return true
+            _ => {}
+        }
+        i += 1
+    }
+    return false
+}
+
+fun tryEntrySymbol(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    modulePath: Text,
+    functionName: Text,
+) -> USize {
+    match findModuleByPath(modules, modulePath) {
+        Some(moduleId) => {
+            match findLocalBinding(tables.localBindings.at(moduleId), functionName) {
+                Some(symbolId) => {
+                    if tables.symbols.at(symbolId).kind == ResolvedSymbolKind.Function {
+                        return symbolId
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return noSymbol
+}
+
+fun findEntryAndExamples(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    rootManifest: Manifest,
+    rootPackage: Text,
+    singleFile: Bool,
+) -> EntryInfo {
+    var exampleModules = Vec::<ModuleId>.withCapacity(4)
+    for i in 0..modules.len() {
+        if hasExampleDeclaration(modules, i) {
+            exampleModules.push(i)
+        }
+    }
+    if rootManifest.package.kind != PackageKind.Application {
+        return EntryInfo {
+            hasEntry: false,
+            entrySymbol: noSymbol,
+            exampleModules: move exampleModules,
+        }
+    }
+    var entryText = rootManifest.package.entry.view()
+    if entryText.len() == 0 {
+        entryText = "main.main"
+    }
+    let functionName = lastDotSegment(entryText)
+    let modulePart = dropDotSuffix(entryText)
+    if modulePart.len() > 0 {
+        var qualifiedModule = String.from(rootPackage)
+        qualifiedModule.pushChar('.')
+        qualifiedModule.push(modulePart.view())
+        let firstTry = tryEntrySymbol(tables, modules, qualifiedModule.view(), functionName.view())
+        if firstTry != noSymbol {
+            return EntryInfo {
+                hasEntry: true,
+                entrySymbol: firstTry,
+                exampleModules: move exampleModules,
+            }
+        }
+        let secondTry = tryEntrySymbol(tables, modules, modulePart.view(), functionName.view())
+        if secondTry != noSymbol {
+            return EntryInfo {
+                hasEntry: true,
+                entrySymbol: secondTry,
+                exampleModules: move exampleModules,
+            }
+        }
+    }
+    if singleFile {
+        for i in 0..modules.len() {
+            if modules.at(i).module.packageName.view() != rootPackage {
+                continue
+            }
+            match findLocalBinding(tables.localBindings.at(i), functionName.view()) {
+                Some(symbolId) => {
+                    if tables.symbols.at(symbolId).kind == ResolvedSymbolKind.Function {
+                        return EntryInfo {
+                            hasEntry: true,
+                            entrySymbol: symbolId,
+                            exampleModules: move exampleModules,
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    return EntryInfo {
+        hasEntry: false,
+        entrySymbol: noSymbol,
+        exampleModules: move exampleModules,
+    }
+}
+
+fun assemblePackage(
+    move tables: ResolveTables,
+    move files: FileTable,
+    mut modules: Vec<ModuleEntry>,
+    rootPackage: Text,
+    move rootManifest: Manifest,
+    move entryInfo: EntryInfo,
+) -> ResolvedPackage {
+    var loadedModules = Vec::<LoadedModule>.withCapacity(modules.len())
+    while modules.len() > 0 {
+        let entry = modules.removeAt(0)
+        loadedModules.push(move entry.module)
+    }
+    return ResolvedPackage {
+        rootPackage: String.from(rootPackage),
+        rootManifest: move rootManifest,
+        files: move files,
+        modules: move loadedModules,
+        symbols: move tables.symbols,
+        impls: move tables.impls,
+        moduleScopes: move tables.moduleScopes,
+        hasEntryFunction: entryInfo.hasEntry,
+        entryFunctionSymbol: entryInfo.entrySymbol,
+        exampleModules: move entryInfo.exampleModules,
+    }
+}
+
+// ============================================================================
+// Part 11: 声明、表达式、模式与语句的名称解析校验（E0201 / E0202）
+// ============================================================================
+
+struct NamedSpan {
+    name: String
+    span: Span
+}
+
+fun ncIsPrimitiveName(name: Text) -> Bool {
+    return name == "Bool" || name == "Char" || name == "I8" || name == "I16" ||
+        name == "I32" || name == "I64" || name == "ISize" || name == "U8" ||
+        name == "U16" || name == "U32" || name == "U64" || name == "USize" ||
+        name == "F32" || name == "F64" || name == "Unit" || name == "Never"
+}
+
+fun ncIsEffectConstraintName(name: Text) -> Bool {
+    return name == "NoAlloc" || name == "NoPanic" || name == "NoBlock" || name == "Pure"
+}
+
+fun ncIsTypeSymbolKind(kind: ResolvedSymbolKind) -> Bool {
+    return kind == ResolvedSymbolKind.Record || kind == ResolvedSymbolKind.Enum ||
+        kind == ResolvedSymbolKind.TypeAlias || kind == ResolvedSymbolKind.Interface
+}
+
+fun ncHasLocalName(state: NameState, name: Text) -> Bool {
+    var i = state.scopes.len()
+    while i > 0 {
+        i -= 1
+        if containsStringValue(state.scopes.at(i), name) {
+            return true
+        }
+    }
+    return false
+}
+
+fun ncPushScope(mut state: NameState) {
+    state.scopes.push(Vec::<String>.withCapacity(4))
+}
+
+fun ncPopScope(mut state: NameState) {
+    if state.scopes.len() > 0 {
+        let removed = state.scopes.pop()
+    }
+}
+
+fun ncAddLocalName(mut state: NameState, name: Text) {
+    if name.len() == 0 {
+        return
+    }
+    if state.scopes.len() == 0 {
+        ncPushScope(mut state)
+    }
+    var scope = state.scopes.atMut(state.scopes.len() - 1)
+    scope.push(String.from(name))
+}
+
+fun ncHasGenericParam(state: NameState, name: Text) -> Bool {
+    return containsStringValue(state.genericParams, name)
+}
+
+fun ncReportUndefined(
+    mut diagnostics: Vec<Diagnostic>,
+    state: NameState,
+    message: Text,
+    span: Span,
+) {
+    pushDiagnostic(
+        mut diagnostics,
+        .UndefinedName,
+        message,
+        "frontend",
+        "name",
+        span,
+        state.packageName.view(),
+    )
+}
+
+fun ncReportInaccessible(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    state: NameState,
+    symbolId: USize,
+    span: Span,
+) {
+    if symbolId >= tables.symbols.len() {
+        return
+    }
+    let symbol = tables.symbols.at(symbolId)
+    let nameText = String.from(symbol.name.view())
+    var message = String.from("name '")
+    message.push(nameText.view())
+    if symbol.visibility == Visibility.Private {
+        message.push("' is private")
+    } else if symbol.visibility == Visibility.Package {
+        message.push("' has package visibility and is not accessible from package '")
+        message.push(state.packageName.view())
+        message.push("'")
+    } else {
+        message.push("' is not visible")
+    }
+    var diagnostic = makeError(.InvisibleName, message.view(), "frontend", "name", span)
+    diagnostic.setPackageIfEmpty(state.packageName.view())
+    diagnostic.addLabel(symbol.span, "declared here")
+    if symbol.visibility == Visibility.Private {
+        diagnostic.addHelp("declare it 'pkg' for package visibility or 'pub' for external use")
+    }
+    diagnostics.push(move diagnostic)
+}
+
+fun ncSymbolAccessible(
+    tables: ResolveTables,
+    state: NameState,
+    symbolId: USize,
+) -> Bool {
+    if symbolId >= tables.symbols.len() {
+        return false
+    }
+    let symbol = tables.symbols.at(symbolId)
+    if symbol.kind == ResolvedSymbolKind.Module {
+        return true
+    }
+    if symbol.moduleId == state.moduleId {
+        return true
+    }
+    if symbol.packageName.view() == state.packageName.view() {
+        return symbol.visibility != Visibility.Private
+    }
+    return symbol.visibility == Visibility.Public
+}
+
+fun ncEnumShortSymbol(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    state: NameState,
+    name: Identifier,
+) -> Option<USize> {
+    var inaccessible = noSymbol
+    for i in 0..tables.variants.len() {
+        let entry = tables.variants.at(i)
+        if entry.name.view() == name.name.view() {
+            if ncSymbolAccessible(tables, state, entry.symbolId) {
+                return Some(entry.symbolId)
+            }
+            if inaccessible == noSymbol {
+                inaccessible = entry.symbolId
+            }
+        }
+    }
+    if inaccessible != noSymbol {
+        ncReportInaccessible(tables, mut diagnostics, state, inaccessible, name.span)
+        return None
+    }
+    var message = String.from("unknown enum variant '.")
+    message.push(name.name.view())
+    message.push("'")
+    ncReportUndefined(mut diagnostics, state, message.view(), name.span)
+    return None
+}
+
+fun ncNameRef(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    identifier: Identifier,
+) -> ExprRef {
+    let nameText = identifier.name.view()
+    if ncHasLocalName(state, nameText) {
+        return ExprRef { kind: .Local, symbolId: noSymbol, moduleId: noModule }
+    }
+    if nameText == "Self" {
+        return ExprRef { kind: .SelfType, symbolId: noSymbol, moduleId: noModule }
+    }
+    if ncHasGenericParam(state, nameText) {
+        return ExprRef { kind: .GenericParam, symbolId: noSymbol, moduleId: noModule }
+    }
+    if ncIsPrimitiveName(nameText) {
+        return ExprRef { kind: .PrimitiveType, symbolId: noSymbol, moduleId: noModule }
+    }
+    match findScopeBindingIn(tables, state.moduleId, nameText) {
+        Some(symbolId) => {
+            let symbol = tables.symbols.at(symbolId)
+            if symbol.kind == ResolvedSymbolKind.Module {
+                return ExprRef {
+                    kind: .ModuleRef,
+                    symbolId: symbolId,
+                    moduleId: symbol.moduleId,
+                }
+            }
+            return ExprRef {
+                kind: .SymbolRef,
+                symbolId: symbolId,
+                moduleId: symbol.moduleId,
+            }
+        }
+        None => {
+            var message = String.from("unresolved name '")
+            message.push(nameText)
+            message.push("'")
+            ncReportUndefined(mut diagnostics, state, message.view(), identifier.span)
+            return unknownExprRef()
+        }
+    }
+    return unknownExprRef()
+}
+
+fun ncFindMemberSymbol(tables: ResolveTables, ownerSymbol: USize, name: Text) -> Option<USize> {
+    for i in 0..tables.members.len() {
+        let entry = tables.members.at(i)
+        if entry.owner == ownerSymbol && entry.name.view() == name {
+            return Some(entry.symbolId)
+        }
+    }
+    return None
+}
+
+fun ncFieldExpr(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    field: FieldExpr,
+    objectId: NodeId,
+) -> ExprRef {
+    let objectRef = ncExpr(tables, mut diagnostics, mut state, arena, objectId)
+    if field.tupleIndex {
+        return unknownExprRef()
+    }
+    let fieldName = field.name.name.view()
+    if objectRef.kind == ExprRefKind.ModuleRef {
+        let moduleSymbol = tables.symbols.at(objectRef.symbolId)
+        let targetModule = moduleSymbol.moduleId
+        let modulePath = String.from(moduleSymbol.qualifiedName.view())
+        match findLocalBinding(tables.localBindings.at(targetModule), fieldName) {
+            Some(symbolId) => {
+                if !isSymbolAccessibleForState(tables, state, symbolId) {
+                    ncReportInaccessible(tables, mut diagnostics, state, symbolId, field.name.span)
+                    return unknownExprRef()
+                }
+                return ExprRef {
+                    kind: .SymbolRef,
+                    symbolId: symbolId,
+                    moduleId: tables.symbols.at(symbolId).moduleId,
+                }
+            }
+            None => {
+                var message = String.from("module '")
+                message.push(modulePath.view())
+                message.push("' has no member '")
+                message.push(fieldName)
+                message.push("'")
+                ncReportUndefined(mut diagnostics, state, message.view(), field.name.span)
+                return unknownExprRef()
+            }
+        }
+    }
+    if objectRef.kind != ExprRefKind.SymbolRef {
+        return unknownExprRef()
+    }
+    let symbol = tables.symbols.at(objectRef.symbolId)
+    let kind = symbol.kind
+    let symbolName = String.from(symbol.name.view())
+    if kind == ResolvedSymbolKind.Enum {
+        match findEnumVariantSymbol(tables, symbol.id, fieldName) {
+            Some(variantSymbol) => {
+                return ExprRef {
+                    kind: .SymbolRef,
+                    symbolId: variantSymbol,
+                    moduleId: tables.symbols.at(variantSymbol).moduleId,
+                }
+            }
+            None => {}
+        }
+        match ncFindMemberSymbol(tables, symbol.id, fieldName) {
+            Some(memberSymbol) => {
+                return ExprRef {
+                    kind: .SymbolRef,
+                    symbolId: memberSymbol,
+                    moduleId: tables.symbols.at(memberSymbol).moduleId,
+                }
+            }
+            None => {}
+        }
+        var message = String.from("enum '")
+        message.push(symbolName.view())
+        message.push("' has no member '")
+        message.push(fieldName)
+        message.push("'")
+        ncReportUndefined(mut diagnostics, state, message.view(), field.name.span)
+        return unknownExprRef()
+    }
+    if kind == ResolvedSymbolKind.Record || kind == ResolvedSymbolKind.Interface {
+        match ncFindMemberSymbol(tables, symbol.id, fieldName) {
+            Some(memberSymbol) => {
+                return ExprRef {
+                    kind: .SymbolRef,
+                    symbolId: memberSymbol,
+                    moduleId: tables.symbols.at(memberSymbol).moduleId,
+                }
+            }
+            None => {}
+        }
+        var message = String.from("type '")
+        if kind == ResolvedSymbolKind.Interface {
+            message = String.from("interface '")
+        }
+        message.push(symbolName.view())
+        message.push("' has no associated member '")
+        message.push(fieldName)
+        message.push("'")
+        ncReportUndefined(mut diagnostics, state, message.view(), field.name.span)
+        return unknownExprRef()
+    }
+    return unknownExprRef()
+}
+
+fun isSymbolAccessibleForState(
+    tables: ResolveTables,
+    state: NameState,
+    symbolId: USize,
+) -> Bool {
+    return ncSymbolAccessible(tables, state, symbolId)
+}
+
+fun ncExpr(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    exprId: NodeId,
+) -> ExprRef {
+    if exprId == noNode {
+        return unknownExprRef()
+    }
+    let expression = arena.exprs.at(exprId)
+    match expression.kind {
+        .Invalid => return unknownExprRef()
+        .Literal(_) => return unknownExprRef()
+        .StringLiteral(literal) => {
+            for i in 0..literal.parts.len() {
+                let part = literal.parts.at(i)
+                if part.interpolation && part.expression != noNode {
+                    ncExpr(tables, mut diagnostics, mut state, arena, part.expression)
+                }
+            }
+            return unknownExprRef()
+        }
+        .Name(name) => {
+            return ncNameRef(tables, mut diagnostics, mut state, arena, name)
+        }
+        .EnumShort(name) => {
+            match ncEnumShortSymbol(tables, mut diagnostics, state, name) {
+                Some(symbolId) => {
+                    return ExprRef {
+                        kind: .SymbolRef,
+                        symbolId: symbolId,
+                        moduleId: tables.symbols.at(symbolId).moduleId,
+                    }
+                }
+                None => return unknownExprRef()
+            }
+        }
+        .Hole(_) => return unknownExprRef()
+        .Tuple(list) => {
+            for i in 0..list.items.len() {
+                ncExpr(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+            return unknownExprRef()
+        }
+        .Paren(operand) => {
+            return ncExpr(tables, mut diagnostics, mut state, arena, operand.operand)
+        }
+        .Array(list) => {
+            for i in 0..list.items.len() {
+                ncExpr(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+            return unknownExprRef()
+        }
+        .Call(call) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, call.callee)
+            for i in 0..call.arguments.len() {
+                ncExpr(tables, mut diagnostics, mut state, arena, call.arguments.at(i))
+            }
+            return unknownExprRef()
+        }
+        .Field(field) => {
+            return ncFieldExpr(
+                tables,
+                mut diagnostics,
+                mut state,
+                arena,
+                field,
+                field.object,
+            )
+        }
+        .Index(index) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, index.object)
+            ncExpr(tables, mut diagnostics, mut state, arena, index.index)
+            return unknownExprRef()
+        }
+        .Try(operand) => {
+            return ncExpr(tables, mut diagnostics, mut state, arena, operand.operand)
+        }
+        .Cast(cast) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, cast.operand)
+            ncTypeNode(tables, mut diagnostics, mut state, arena, cast.typeId)
+            return unknownExprRef()
+        }
+        .Unary(unary) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, unary.operand)
+            return unknownExprRef()
+        }
+        .Binary(binary) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, binary.left)
+            ncExpr(tables, mut diagnostics, mut state, arena, binary.right)
+            return unknownExprRef()
+        }
+        .Is(isExpr) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, isExpr.expression)
+            ncPattern(tables, mut diagnostics, mut state, arena, isExpr.pattern)
+            return unknownExprRef()
+        }
+        .Await(operand) => {
+            return ncExpr(tables, mut diagnostics, mut state, arena, operand.operand)
+        }
+        .Access(access) => {
+            return ncExpr(tables, mut diagnostics, mut state, arena, access.place)
+        }
+        .GenericArgs(generic) => {
+            let baseRef = ncExpr(tables, mut diagnostics, mut state, arena, generic.base)
+            ncGenericArguments(tables, mut diagnostics, mut state, arena, generic.arguments)
+            return move baseRef
+        }
+        .Closure(closure) => {
+            ncClosure(tables, mut diagnostics, mut state, arena, closure)
+            return unknownExprRef()
+        }
+        .StructLiteral(literal) => {
+            ncStructLiteral(tables, mut diagnostics, mut state, arena, literal)
+            return unknownExprRef()
+        }
+        .If(ifExpr) => {
+            ncPushScope(mut state)
+            ncExpr(tables, mut diagnostics, mut state, arena, ifExpr.condition)
+            if ifExpr.thenBlock != noBlock {
+                ncBlock(tables, mut diagnostics, mut state, arena, ifExpr.thenBlock)
+            }
+            if ifExpr.hasElseIf && ifExpr.elseIf != noNode {
+                ncExpr(tables, mut diagnostics, mut state, arena, ifExpr.elseIf)
+            }
+            if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
+                ncBlock(tables, mut diagnostics, mut state, arena, ifExpr.elseBlock)
+            }
+            ncPopScope(mut state)
+            return unknownExprRef()
+        }
+        .Match(matchExpr) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, matchExpr.scrutinee)
+            for i in 0..matchExpr.arms.len() {
+                let arm = matchExpr.arms.at(i)
+                ncPushScope(mut state)
+                ncPattern(tables, mut diagnostics, mut state, arena, arm.pattern)
+                if arm.hasGuard && arm.guard != noNode {
+                    ncExpr(tables, mut diagnostics, mut state, arena, arm.guard)
+                }
+                if arm.hasStatementBody && arm.statementBody != noStmt {
+                    ncStatement(tables, mut diagnostics, mut state, arena, arm.statementBody)
+                } else if arm.body != noNode {
+                    ncExpr(tables, mut diagnostics, mut state, arena, arm.body)
+                }
+                ncPopScope(mut state)
+            }
+            return unknownExprRef()
+        }
+        .Loop(loopExpr) => {
+            ncBlock(tables, mut diagnostics, mut state, arena, loopExpr.body)
+            return unknownExprRef()
+        }
+        .TrustBlock(blockRef) => {
+            ncBlock(tables, mut diagnostics, mut state, arena, blockRef.block)
+            return unknownExprRef()
+        }
+        .Block(blockRef) => {
+            ncBlock(tables, mut diagnostics, mut state, arena, blockRef.block)
+            return unknownExprRef()
+        }
+    }
+    return unknownExprRef()
+}
+
+fun ncGenericArguments(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    arguments: Vec<GenericArgument>,
+) {
+    for i in 0..arguments.len() {
+        let argument = arguments.at(i)
+        if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, argument.typeId)
+        } else if argument.kind == GenericArgumentKind.ConstExpression && argument.expression != noNode {
+            ncExpr(tables, mut diagnostics, mut state, arena, argument.expression)
+        }
+    }
+}
+
+fun ncClosure(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    closure: ClosureExpr,
+) {
+    for i in 0..closure.captures.len() {
+        let capture = closure.captures.at(i)
+        let captureName = capture.name.name.view()
+        if !ncHasLocalName(state, captureName) &&
+            findScopeBindingIn(tables, state.moduleId, captureName).isNone() &&
+            !ncHasGenericParam(state, captureName) {
+            var message = String.from("unresolved closure capture '")
+            message.push(captureName)
+            message.push("'")
+            ncReportUndefined(mut diagnostics, state, message.view(), capture.name.span)
+        }
+    }
+    ncPushScope(mut state)
+    for i in 0..closure.parameters.len() {
+        let parameter = closure.parameters.at(i)
+        if parameter.hasType && parameter.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.typeId)
+        }
+        ncAddLocalName(mut state, parameter.name.name.view())
+    }
+    ncExpr(tables, mut diagnostics, mut state, arena, closure.body)
+    ncPopScope(mut state)
+}
+
+fun ncStructLiteral(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    literal: StructLiteralExpr,
+) {
+    ncTypeNode(tables, mut diagnostics, mut state, arena, literal.typeId)
+    if literal.hasBase && literal.base.expression != noNode {
+        ncExpr(tables, mut diagnostics, mut state, arena, literal.base.expression)
+    }
+    for i in 0..literal.entries.len() {
+        let entry = literal.entries.at(i)
+        if entry.key.relative {
+            let ignored = ncEnumShortSymbol(tables, mut diagnostics, state, entry.key.name)
+        } else if entry.shorthand {
+            let ignored = ncNameRef(tables, mut diagnostics, mut state, arena, entry.key.name)
+        }
+        if entry.hasValue && entry.value != noNode {
+            ncExpr(tables, mut diagnostics, mut state, arena, entry.value)
+        }
+    }
+}
+
+fun ncPattern(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    patternId: PatternId,
+) {
+    if patternId == noPattern {
+        return
+    }
+    let pattern = arena.pattern(patternId)
+    match pattern.kind {
+        .Invalid => {}
+        .Wildcard => {}
+        .Binding(name) => {
+            ncAddLocalName(mut state, name.name.view())
+        }
+        .Literal(_) => {}
+        .Range(_) => {}
+        .Tuple(list) => {
+            for i in 0..list.items.len() {
+                ncPattern(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+        }
+        .Or(list) => {
+            for i in 0..list.items.len() {
+                ncPattern(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+        }
+        .Path(pathPattern) => {
+            ncPathPattern(tables, mut diagnostics, mut state, arena, pathPattern)
+        }
+    }
+}
+
+fun ncPathPattern(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    pathPattern: PathPattern,
+) {
+    if pathPattern.path.len() > 0 {
+        let first = pathPattern.path.at(0)
+        if pathPattern.relative {
+            let ignored = ncEnumShortSymbol(tables, mut diagnostics, state, first)
+        } else if first.name.view() == "Self" {
+            // `Self.Variant` pattern is accepted without qualification checks.
+        } else if pathPattern.path.len() == 1 {
+            if !ncHasLocalName(state, first.name.view()) &&
+                findScopeBindingIn(tables, state.moduleId, first.name.view()).isNone() &&
+                !ncHasGenericParam(state, first.name.view()) {
+                var message = String.from("unresolved pattern name '")
+                message.push(first.name.view())
+                message.push("'")
+                ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+            }
+        } else {
+            match findScopeBindingIn(tables, state.moduleId, first.name.view()) {
+                Some(symbolId) => {
+                    let symbol = tables.symbols.at(symbolId)
+                    let second = pathPattern.path.at(1)
+                    if symbol.kind == ResolvedSymbolKind.Module {
+                        match findLocalBinding(tables.localBindings.at(symbol.moduleId), second.name.view()) {
+                            Some(targetSymbol) => {
+                                if !ncSymbolAccessible(tables, state, targetSymbol) {
+                                    ncReportInaccessible(
+                                        tables,
+                                        mut diagnostics,
+                                        state,
+                                        targetSymbol,
+                                        second.span,
+                                    )
+                                }
+                            }
+                            None => {
+                                var message = String.from("module '")
+                                message.push(symbol.qualifiedName.view())
+                                message.push("' has no name '")
+                                message.push(second.name.view())
+                                message.push("'")
+                                ncReportUndefined(mut diagnostics, state, message.view(), second.span)
+                            }
+                        }
+                    } else if symbol.kind == ResolvedSymbolKind.Enum {
+                        if findEnumVariantSymbol(tables, symbol.id, second.name.view()).isNone() {
+                            var message = String.from("enum '")
+                            message.push(symbol.name.view())
+                            message.push("' has no variant '")
+                            message.push(second.name.view())
+                            message.push("'")
+                            ncReportUndefined(mut diagnostics, state, message.view(), second.span)
+                        }
+                    }
+                }
+                None => {
+                    if !ncHasGenericParam(state, first.name.view()) {
+                        var message = String.from("unresolved pattern name '")
+                        message.push(first.name.view())
+                        message.push("'")
+                        ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..pathPattern.positional.len() {
+        ncPattern(tables, mut diagnostics, mut state, arena, pathPattern.positional.at(i))
+    }
+    for i in 0..pathPattern.fields.len() {
+        let field = pathPattern.fields.at(i)
+        if field.hasPattern && field.pattern != noPattern {
+            ncPattern(tables, mut diagnostics, mut state, arena, field.pattern)
+        } else {
+            ncAddLocalName(mut state, field.name.name.view())
+        }
+    }
+}
+
+fun ncStatement(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    statementId: StmtId,
+) {
+    if statementId == noStmt {
+        return
+    }
+    let statement = arena.statement(statementId)
+    match statement.kind {
+        .Invalid => {}
+        .Expression(operand) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, operand.operand)
+        }
+        .Assignment(assignment) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, assignment.target)
+            ncExpr(tables, mut diagnostics, mut state, arena, assignment.value)
+        }
+        .Binding(binding) => {
+            if binding.hasType && binding.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, binding.typeId)
+            }
+            if binding.hasInitializer && binding.initializer != noNode {
+                ncExpr(tables, mut diagnostics, mut state, arena, binding.initializer)
+            }
+            if binding.pattern != noPattern {
+                ncPattern(tables, mut diagnostics, mut state, arena, binding.pattern)
+            }
+        }
+        .Constant(constant) => {
+            if constant.hasType && constant.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, constant.typeId)
+            }
+            ncExpr(tables, mut diagnostics, mut state, arena, constant.value)
+            ncAddLocalName(mut state, constant.name.name.view())
+        }
+        .Return(returnStatement) => {
+            if returnStatement.hasValue && returnStatement.value != noNode {
+                ncExpr(tables, mut diagnostics, mut state, arena, returnStatement.value)
+            }
+        }
+        .Break(breakStatement) => {
+            if breakStatement.hasValue && breakStatement.value != noNode {
+                ncExpr(tables, mut diagnostics, mut state, arena, breakStatement.value)
+            }
+        }
+        .Continue(_) => {}
+        .Expect(expectStatement) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, expectStatement.expression)
+        }
+        .While(whileStatement) => {
+            ncPushScope(mut state)
+            ncExpr(tables, mut diagnostics, mut state, arena, whileStatement.condition)
+            ncBlock(tables, mut diagnostics, mut state, arena, whileStatement.body)
+            ncPopScope(mut state)
+        }
+        .For(forStatement) => {
+            ncExpr(tables, mut diagnostics, mut state, arena, forStatement.iterable)
+            ncPushScope(mut state)
+            ncPattern(tables, mut diagnostics, mut state, arena, forStatement.pattern)
+            ncBlock(tables, mut diagnostics, mut state, arena, forStatement.body)
+            ncPopScope(mut state)
+        }
+    }
+}
+
+fun ncBlock(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    blockId: BlockId,
+) {
+    if blockId == noBlock {
+        return
+    }
+    ncPushScope(mut state)
+    let block = arena.block(blockId)
+    for i in 0..block.statements.len() {
+        ncStatement(tables, mut diagnostics, mut state, arena, block.statements.at(i))
+    }
+    ncPopScope(mut state)
+}
+
+// ============================================================================
+// Part 12: 类型节点与顶层声明校验
+// ============================================================================
+
+fun ncTypeNode(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    typeId: TypeId,
+) {
+    if typeId == noType {
+        return
+    }
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Invalid => {}
+        .Named(named) => {
+            ncNamedType(tables, mut diagnostics, mut state, arena, named)
+        }
+        .Dyn(named) => {
+            ncNamedType(tables, mut diagnostics, mut state, arena, named)
+        }
+        .Tuple(list) => {
+            for i in 0..list.items.len() {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, list.items.at(i))
+            }
+        }
+        .Function(functionType) => {
+            for i in 0..functionType.parameters.len() {
+                let parameter = functionType.parameters.at(i)
+                if parameter.typeId != noType {
+                    ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.typeId)
+                }
+            }
+            if functionType.hasReturnType && functionType.returnType.hasType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, functionType.returnType.typeId)
+            }
+        }
+    }
+}
+
+fun ncNamedType(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    named: NamedType,
+) {
+    if named.path.len() > 0 {
+        let first = named.path.at(0)
+        let firstName = first.name.view()
+        let acceptedSpecial = firstName == "Self" || firstName == "self" ||
+            ncIsGenericParamName(state, firstName) || ncIsEffectConstraintName(firstName) ||
+            ncIsPrimitiveName(firstName)
+        if !acceptedSpecial {
+            match findScopeBindingIn(tables, state.moduleId, firstName) {
+                Some(symbolId) => {
+                    let symbol = tables.symbols.at(symbolId)
+                    if symbol.kind == ResolvedSymbolKind.Module {
+                        if named.path.len() < 2 {
+                            var message = String.from("module '")
+                            message.push(firstName)
+                            message.push("' cannot be used as a type")
+                            ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+                        } else {
+                            let second = named.path.at(1)
+                            match findLocalBinding(tables.localBindings.at(symbol.moduleId), second.name.view()) {
+                                Some(targetSymbol) => {
+                                    if !ncSymbolAccessible(tables, state, targetSymbol) {
+                                        ncReportInaccessible(
+                                            tables,
+                                            mut diagnostics,
+                                            state,
+                                            targetSymbol,
+                                            second.span,
+                                        )
+                                    } else if !ncIsTypeSymbolKind(tables.symbols.at(targetSymbol).kind) {
+                                        var message = String.from("'")
+                                        message.push(second.name.view())
+                                        message.push("' is not a type")
+                                        ncReportUndefined(mut diagnostics, state, message.view(), second.span)
+                                    }
+                                }
+                                None => {
+                                    var message = String.from("module '")
+                                    message.push(symbol.qualifiedName.view())
+                                    message.push("' has no name '")
+                                    message.push(second.name.view())
+                                    message.push("'")
+                                    ncReportUndefined(mut diagnostics, state, message.view(), second.span)
+                                }
+                            }
+                        }
+                    } else {
+                        let typeProjection = named.path.len() > 1 &&
+                            symbol.kind == ResolvedSymbolKind.Interface
+                        if !ncIsTypeSymbolKind(symbol.kind) && !typeProjection {
+                            var message = String.from("'")
+                            message.push(firstName)
+                            message.push("' is not a type")
+                            ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+                        }
+                    }
+                }
+                None => {
+                    var message = String.from("unresolved type or name '")
+                    message.push(firstName)
+                    message.push("'")
+                    ncReportUndefined(mut diagnostics, state, message.view(), first.span)
+                }
+            }
+        }
+    }
+    for i in 0..named.arguments.len() {
+        let argument = named.arguments.at(i)
+        if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, argument.typeId)
+        } else if argument.kind == GenericArgumentKind.ConstExpression && argument.expression != noNode {
+            ncExpr(tables, mut diagnostics, mut state, arena, argument.expression)
+        }
+    }
+}
+
+fun ncIsGenericParamName(state: NameState, name: Text) -> Bool {
+    return ncHasGenericParam(state, name)
+}
+
+fun ncAppendGenericParams(
+    mut state: NameState,
+    generics: Vec<GenericParameter>,
+) {
+    for i in 0..generics.len() {
+        let parameter = generics.at(i)
+        state.genericParams.push(String.from(parameter.name.name.view()))
+    }
+}
+
+fun ncGenericParameterHeader(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    generics: Vec<GenericParameter>,
+) {
+    for i in 0..generics.len() {
+        let parameter = generics.at(i)
+        for b in 0..parameter.bounds.len() {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.bounds.at(b))
+        }
+        if parameter.hasDefaultType && parameter.defaultType != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.defaultType)
+        }
+        if parameter.hasConstType && parameter.constType != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.constType)
+        }
+    }
+}
+
+fun ncFunctionDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    function: FunctionDecl,
+    exposure: Visibility,
+    checkLeak: Bool,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, function.signature.generics)
+    ncGenericParameterHeader(
+        tables,
+        mut diagnostics,
+        mut state,
+        arena,
+        function.signature.generics,
+    )
+    for i in 0..function.signature.parameters.len() {
+        let parameter = function.signature.parameters.at(i)
+        if parameter.hasType && parameter.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.typeId)
+        }
+    }
+    if function.signature.hasReturnType && function.signature.returnType.hasType {
+        ncTypeNode(
+            tables,
+            mut diagnostics,
+            mut state,
+            arena,
+            function.signature.returnType.typeId,
+        )
+    }
+    if function.hasBody && function.body != noBlock {
+        ncPushScope(mut state)
+        for i in 0..function.signature.parameters.len() {
+            let parameter = function.signature.parameters.at(i)
+            if parameter.isSelf {
+                ncAddLocalName(mut state, "self")
+            }
+            if parameter.name.name.len() > 0 {
+                ncAddLocalName(mut state, parameter.name.name.view())
+            }
+        }
+        ncBlock(tables, mut diagnostics, mut state, arena, function.body)
+        ncPopScope(mut state)
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+
+fun ncRecordDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    record: RecordDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, record.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, record.generics)
+    var seen = Vec::<NamedSpan>.withCapacity(record.fields.len())
+    for i in 0..record.fields.len() {
+        let field = record.fields.at(i)
+        if visibilityRank(field.visibility) > visibilityRank(record.visibility) {
+            var message = String.from("field '")
+            message.push(field.name.name.view())
+            message.push("' visibility exceeds its struct visibility")
+            var diagnostic = makeError(.InvisibleName, message.view(), "frontend", "name", field.name.span)
+            diagnostic.setPackageIfEmpty(state.packageName.view())
+            diagnostic.addLabel(record.name.span, "struct declared here")
+            diagnostics.push(move diagnostic)
+        }
+        var duplicateIndex: USize = noModule
+        for s in 0..seen.len() {
+            if seen.at(s).name.view() == field.name.name.view() {
+                duplicateIndex = s
+                break
+            }
+        }
+        if duplicateIndex != noModule {
+            var message = String.from("duplicate field '")
+            message.push(field.name.name.view())
+            message.push("' in struct '")
+            message.push(record.name.name.view())
+            message.push("'")
+            var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", field.name.span)
+            diagnostic.setPackageIfEmpty(state.packageName.view())
+            diagnostic.addLabel(seen.at(duplicateIndex).span, "previous field here")
+            diagnostics.push(move diagnostic)
+        } else {
+            seen.push(NamedSpan {
+                name: String.from(field.name.name.view()),
+                span: field.name.span,
+            })
+        }
+        if field.typeId != noType {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, field.typeId)
+        }
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+
+fun ncEnumDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    enumeration: EnumDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, enumeration.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, enumeration.generics)
+    for v in 0..enumeration.variants.len() {
+        let variant = enumeration.variants.at(v)
+        for p in 0..variant.positional.len() {
+            ncTypeNode(tables, mut diagnostics, mut state, arena, variant.positional.at(p))
+        }
+        var seen = Vec::<NamedSpan>.withCapacity(variant.fields.len())
+        for f in 0..variant.fields.len() {
+            let field = variant.fields.at(f)
+            if visibilityRank(field.visibility) > visibilityRank(enumeration.visibility) {
+                var message = String.from("field '")
+                message.push(field.name.name.view())
+                message.push("' visibility exceeds its enum visibility")
+                var diagnostic = makeError(.InvisibleName, message.view(), "frontend", "name", field.name.span)
+                diagnostic.setPackageIfEmpty(state.packageName.view())
+                diagnostic.addLabel(enumeration.name.span, "enum declared here")
+                diagnostics.push(move diagnostic)
+            }
+            var duplicateIndex: USize = noModule
+            for s in 0..seen.len() {
+                if seen.at(s).name.view() == field.name.name.view() {
+                    duplicateIndex = s
+                    break
+                }
+            }
+            if duplicateIndex != noModule {
+                var message = String.from("duplicate field '")
+                message.push(field.name.name.view())
+                message.push("' in enum variant '")
+                message.push(variant.name.name.view())
+                message.push("'")
+                var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", field.name.span)
+                diagnostic.setPackageIfEmpty(state.packageName.view())
+                diagnostic.addLabel(seen.at(duplicateIndex).span, "previous field here")
+                diagnostics.push(move diagnostic)
+            } else {
+                seen.push(NamedSpan {
+                    name: String.from(field.name.name.view()),
+                    span: field.name.span,
+                })
+            }
+            if field.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, field.typeId)
+            }
+        }
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+
+fun ncInterfaceDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    interfaceDecl: InterfaceDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, interfaceDecl.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, interfaceDecl.generics)
+    for i in 0..interfaceDecl.supertraits.len() {
+        ncTypeNode(tables, mut diagnostics, mut state, arena, interfaceDecl.supertraits.at(i))
+    }
+    for i in 0..interfaceDecl.members.len() {
+        let member = interfaceDecl.members.at(i)
+        match member.kind {
+            .AssociatedType(associated) => {
+                for b in 0..associated.bounds.len() {
+                    ncTypeNode(tables, mut diagnostics, mut state, arena, associated.bounds.at(b))
+                }
+            }
+            .Function(function) => {
+                ncFunctionDecl(
+                    tables,
+                    mut diagnostics,
+                    mut state,
+                    arena,
+                    function,
+                    interfaceDecl.visibility,
+                    true,
+                )
+            }
+        }
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+
+fun ncTypeAliasDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    alias: TypeAliasDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, alias.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, alias.generics)
+    ncTypeNode(tables, mut diagnostics, mut state, arena, alias.typeId)
+    state.genericParams.truncate(savedGenericCount)
+}
+
+fun ncImplDecl(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    implementation: ImplDecl,
+) {
+    let savedGenericCount = state.genericParams.len()
+    ncAppendGenericParams(mut state, implementation.generics)
+    ncGenericParameterHeader(tables, mut diagnostics, mut state, arena, implementation.generics)
+    if implementation.hasTrait && implementation.traitType != noType {
+        ncTypeNode(tables, mut diagnostics, mut state, arena, implementation.traitType)
+    }
+    if implementation.targetType != noType {
+        ncTypeNode(tables, mut diagnostics, mut state, arena, implementation.targetType)
+    }
+    for i in 0..implementation.members.len() {
+        let member = implementation.members.at(i)
+        match member.kind {
+            .Function(function) => {
+                ncFunctionDecl(
+                    tables,
+                    mut diagnostics,
+                    mut state,
+                    arena,
+                    function,
+                    function.visibility,
+                    false,
+                )
+            }
+            .Constant(constant) => {
+                if constant.hasType && constant.typeId != noType {
+                    ncTypeNode(tables, mut diagnostics, mut state, arena, constant.typeId)
+                }
+                ncExpr(tables, mut diagnostics, mut state, arena, constant.value)
+            }
+            .TypeAlias(alias) => {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, alias.typeId)
+            }
+            .Destroy(destroyDecl) => {
+                ncPushScope(mut state)
+                ncAddLocalName(mut state, "self")
+                ncBlock(tables, mut diagnostics, mut state, arena, destroyDecl.body)
+                ncPopScope(mut state)
+            }
+        }
+    }
+    state.genericParams.truncate(savedGenericCount)
+}
+
+fun ncItem(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    item: Item,
+) {
+    match item.declaration {
+        .Function(function) => {
+            ncFunctionDecl(
+                tables,
+                mut diagnostics,
+                mut state,
+                arena,
+                function,
+                function.visibility,
+                true,
+            )
+        }
+        .Record(record) => {
+            ncRecordDecl(tables, mut diagnostics, mut state, arena, record)
+        }
+        .Enum(enumeration) => {
+            ncEnumDecl(tables, mut diagnostics, mut state, arena, enumeration)
+        }
+        .Interface(interfaceDecl) => {
+            ncInterfaceDecl(tables, mut diagnostics, mut state, arena, interfaceDecl)
+        }
+        .Impl(implementation) => {
+            ncImplDecl(tables, mut diagnostics, mut state, arena, implementation)
+        }
+        .TypeAlias(alias) => {
+            ncTypeAliasDecl(tables, mut diagnostics, mut state, arena, alias)
+        }
+        .Constant(constant) => {
+            if constant.hasType && constant.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, constant.typeId)
+            }
+            ncExpr(tables, mut diagnostics, mut state, arena, constant.value)
+        }
+        .Static(staticDecl) => {
+            if staticDecl.typeId != noType {
+                ncTypeNode(tables, mut diagnostics, mut state, arena, staticDecl.typeId)
+            }
+            ncExpr(tables, mut diagnostics, mut state, arena, staticDecl.value)
+        }
+        .Foreign(foreign) => {
+            let savedGenericCount = state.genericParams.len()
+            ncAppendGenericParams(mut state, foreign.signature.generics)
+            ncGenericParameterHeader(
+                tables,
+                mut diagnostics,
+                mut state,
+                arena,
+                foreign.signature.generics,
+            )
+            for i in 0..foreign.signature.parameters.len() {
+                let parameter = foreign.signature.parameters.at(i)
+                if parameter.hasType && parameter.typeId != noType {
+                    ncTypeNode(tables, mut diagnostics, mut state, arena, parameter.typeId)
+                }
+            }
+            if foreign.signature.hasReturnType && foreign.signature.returnType.hasType {
+                ncTypeNode(
+                    tables,
+                    mut diagnostics,
+                    mut state,
+                    arena,
+                    foreign.signature.returnType.typeId,
+                )
+            }
+            state.genericParams.truncate(savedGenericCount)
+        }
+        .Composition(_) => {}
+        .Example(exampleDecl) => {
+            ncPushScope(mut state)
+            ncBlock(tables, mut diagnostics, mut state, arena, exampleDecl.body)
+            ncPopScope(mut state)
+        }
+    }
+}
+
+fun ncModule(
+    tables: ResolveTables,
+    mut diagnostics: Vec<Diagnostic>,
+    mut state: NameState,
+    arena: AstArena,
+    source: SourceFile,
+) {
+    for i in 0..source.items.len() {
+        let itemId = source.items.at(i)
+        let item = arena.item(itemId)
+        ncItem(tables, mut diagnostics, mut state, arena, item)
+    }
+}
+
+fun validateAllModules(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    var moduleId: USize = 0
+    while moduleId < modules.len() {
+        var state = NameState {
+            moduleId: moduleId,
+            modulePath: String.from(modules.at(moduleId).module.modulePath.view()),
+            packageName: String.from(modules.at(moduleId).module.packageName.view()),
+            genericParams: Vec::<String>.withCapacity(4),
+            scopes: Vec::<Vec<String>>.withCapacity(4),
+        }
+        let arena = modules.at(moduleId).module.arena
+        let source = modules.at(moduleId).module.ast
+        ncModule(tables, mut diagnostics, mut state, arena, source)
+        moduleId += 1
+    }
+}
+
+// ============================================================================
+// Part 13: 自测 example（纯函数验证）
+// ============================================================================
+
+example resolveHelpers {
+    expect quotedMessage("[", "name", "]").view() == "[name]"
+    var parts = Vec::<String>.withCapacity(2)
+    parts.push(String.from("app"))
+    parts.push(String.from("main"))
+    expect joinDotSegments(parts).view() == "app.main"
+    expect lastDotSegment("main.main").view() == "main"
+    expect dropDotSuffix("main.main").view() == "main"
+    expect isLegalIdentifierText("zenoStage1")
+    expect !isLegalIdentifierText("Upper")
+    expect lowerAsciiText("Core.Slice").view() == "core.slice"
+    expect computeModulePath("app", "ui/theme.zn").view() == "app.ui.theme"
+}
+
+example resolveTextAndPaths {
+    expect textContainsAt("hello", 1, "ell")
+    expect !textContainsAt("hello", 3, "ell")
+    expect parentDirectory("a/b/c.zn").unwrapOr(String.from("none")).view() == "a/b"
+    expect fileStemName("dir/lexer.zn").view() == "lexer"
+    expect pathJoin("lib/zeno", "core").view() == "lib/zeno/core"
+    expect pathIsDirectory("lib/zeno")
+}
+
+example resolveSymbolRoles {
+    expect builtinRoleFor("core.slice", "Text") == HirBuiltinTypeRole.Text
+    expect builtinRoleFor("alloc.collections", "Vec") == HirBuiltinTypeRole.Vec
+    expect builtinRoleFor("std.sync", "MutexGuard") == HirBuiltinTypeRole.MutexGuard
+    expect builtinRoleFor("std.other", "Text") == HirBuiltinTypeRole.None
+    expect visibilityRank(.Private) < visibilityRank(.Package)
+    expect visibilityRank(.Package) < visibilityRank(.Public)
+    expect ncIsPrimitiveName("USize")
+    expect !ncIsPrimitiveName("String")
+}
+
+example resolveModuleLookup {
+    var modules = Vec::<ModuleEntry>.withCapacity(2)
+    modules.push(makeTestModule(0, "app", "app.main"))
+    modules.push(makeTestModule(1, "app", "app.ui"))
+    match findModuleByPath(modules, "app.ui") {
+        Some(index) => {
+            expect index == 1
+        }
+        None => {
+            expect false
+        }
+    }
+    match findModuleByPath(modules, "app.missing") {
+        Some(_) => {
+            expect false
+        }
+        None => {
+            expect true
+        }
+    }
+    let order = computeTopologicalOrder(modules)
+    expect order.len() == 2
+}
+
+fun makeTestModule(id: USize, packageName: Text, modulePath: Text) -> ModuleEntry {
+    return ModuleEntry {
+        module: LoadedModule {
+            id: id,
+            fileId: 0,
+            packageName: String.from(packageName),
+            modulePath: String.from(modulePath),
+            filePath: String.from("src/test.zn"),
+            displayPath: String.from("src/test.zn"),
+            builtin: false,
+            ast: SourceFile {
+                file: 0,
+                uses: Vec::<UseDecl>.withCapacity(0),
+                items: Vec::<ItemId>.withCapacity(0),
+                span: zeroSpan(0),
+            },
+            arena: AstArena.new(),
+            importedModules: Vec::<USize>.withCapacity(0),
+        },
+        packageIndex: 0,
+        uses: Vec::<UseEntry>.withCapacity(0),
+        localBindings: Vec::<ScopeBinding>.withCapacity(0),
+    }
+}

@@ -1,0 +1,3366 @@
+// ============================================================================
+// Stage 1 MIR -> Deterministic LLVM 22 Textual IR Emitter (pure Zeno)
+// ----------------------------------------------------------------------------
+// Produces byte-identical textual LLVM IR for identical HIR/MIR arenas:
+//   - module header with `target triple = "..."`
+//   - type definitions in HirType / HirDecl arena index order
+//   - global string constants `@.str.0`, `@.str.1`, ... in HIR arena order
+//   - external Runtime ABI v2 declarations (zeno_stage0_* groups for panic,
+//     allocator, vec, string, map, box, io, fs, env, proc)
+//   - interface vtable constants in HirImpl arena order
+//   - function definitions in MirFunction arena order with SSA temporaries
+//     `%t0`, `%t1`, ... and block labels `bb0`, `bb1`, ... in arena order
+//   - C `main(i32 %argc, ptr %argv)` wrapper initializing the environment
+//     and calling the Zeno entry point
+//
+// All traversal order derives from flat Vec arena indices; no pointer values,
+// timestamps or unordered maps influence the emitted text (M3 fixpoint).
+// ============================================================================
+
+use zenoStage1.ast.Visibility
+use zenoStage1.diag.{Diagnostic, ErrorCode, FileId, Position, Span, hasErrorDiagnostic, makeError}
+use zenoStage1.hir.{
+    HirAbi, HirAccessMode, HirAnnotation, HirBinaryOp, HirBody, HirBuiltinTypeRole,
+    HirConstKind, HirConstValue, HirDecl, HirDeclId, HirDeclKind, HirExprKind, HirFnId,
+    HirFunction, HirGenericParam, HirLayoutKind, HirLocalInfo, HirModule, HirParam,
+    HirPrimitiveKind, HirReturnMode, HirSourcePath, HirStmt, HirTypeId, HirTypeKind,
+    HirUnaryOp, effectNone, emptyHirConstValue, emptyHirExpr, makePrimitiveHirType, noHirBody, noHirDecl,
+    noHirExpr, noHirFn, noHirLocal, noHirPattern, noHirType,
+}
+use zenoStage1.manifest.{PanicStrategy, TargetProfile, zeroSpan}
+use zenoStage1.lower_mir.{lowerHirToMir}
+use zenoStage1.mir.{
+    LlvmEmitOptions, LlvmEmitResult, MirAggregateKind, MirBlockId, MirDropFlagId, MirEdge,
+    MirFnId, MirFunction, MirLocalId, MirLocalKind, MirLowerOptions, MirModule, MirOperand,
+    MirOperandKind, MirPlace, MirProjection, MirProjectionKind, MirRvalue, MirRvalueKind,
+    MirStmt, MirStmtKind, MirSwitchTarget, MirTerminator, MirTerminatorKind,
+    defaultLlvmEmitOptions, defaultMirLowerOptions, noMirBlock, noMirDropFlag, noMirFn,
+    noMirLocal,
+}
+
+const noStringIndex: USize = 18446744073709551615
+const noParamIndex: USize = 18446744073709551615
+
+struct EmittedFunctionState {
+    mirFnId: MirFnId
+    hirFnId: HirFnId
+    returnLocal: MirLocalId
+    returnType: HirTypeId
+    currentBlock: MirBlockId
+    paramIndices: Vec<USize>
+}
+
+struct LlvmEmitter {
+    hir: HirModule
+    mir: MirModule
+    options: LlvmEmitOptions
+    diagnostics: Vec<Diagnostic>
+    headerOut: String
+    functionOut: String
+    strings: Vec<String>
+    exprStringIndex: Vec<USize>
+    extraDecls: Vec<String>
+    declaredSymbols: Vec<String>
+    tempCounter: USize
+    splitCounter: USize
+    state: EmittedFunctionState
+}
+
+// ============================================================================
+// Part 1: Low-level text and LLVM naming helpers
+// ============================================================================
+
+fun hexUpperChar(value: U32) -> Char {
+    if value < 10 {
+        return Char.fromU32(48 + value).unwrapOr('0')
+    }
+    return Char.fromU32(55 + value).unwrapOr('A')
+}
+
+
+fun isLlvmSimpleChar(code: U32) -> Bool {
+    if code >= 48 && code <= 57 {
+        return true
+    }
+    if code >= 65 && code <= 90 {
+        return true
+    }
+    if code >= 97 && code <= 122 {
+        return true
+    }
+    return code == 95 || code == 46 || code == 45 || code == 36
+}
+
+fun llvmQuotedIdentifier(text: Text) -> String {
+    var out = String.withCapacity(text.len() + 4)
+    out.push("\"")
+    let bytes = text.asBytes()
+    for i in 0..bytes.len() {
+        let byte = bytes.at(i)
+        let code = byte as U32
+        if code == 34 || code == 92 || code < 32 || code >= 127 {
+            out.push("\\")
+            out.pushChar(hexUpperChar((code >> 4) & 15))
+            out.pushChar(hexUpperChar(code & 15))
+        } else {
+            out.pushChar(Char.fromU32(code).unwrapOr('?'))
+        }
+    }
+    out.push("\"")
+    return move out
+}
+
+fun llvmGlobalRef(symbol: Text) -> String {
+    var simple = symbol.len() > 0
+    if simple {
+        let first = symbol.asBytes().at(0) as U32
+        if first >= 48 && first <= 57 {
+            simple = false
+        }
+    }
+    if simple {
+        let bytes = symbol.asBytes()
+        for i in 0..bytes.len() {
+            if !isLlvmSimpleChar(bytes.at(i) as U32) {
+                simple = false
+                break
+            }
+        }
+    }
+    if simple {
+        var out = String.withCapacity(symbol.len() + 1)
+        out.push("@")
+        out.push(symbol)
+        return move out
+    }
+    var out = String.from("@")
+    out.push(llvmQuotedIdentifier(symbol).view())
+    return move out
+}
+
+fun alignUp(value: USize, alignment: USize) -> USize {
+    if alignment <= 1 {
+        return value
+    }
+    let remainder = value % alignment
+    if remainder == 0 {
+        return value
+    }
+    return value + (alignment - remainder)
+}
+
+fun intWidthOfPrimitive(primitive: HirPrimitiveKind) -> USize {
+    match primitive {
+        .Bool => return 1
+        .I8 | .U8 => return 8
+        .I16 | .U16 => return 16
+        .I32 | .U32 | .Char => return 32
+        .I64 | .U64 | .ISize | .USize => return 64
+        .I128 | .U128 => return 128
+        .F32 => return 32
+        .F64 => return 64
+        .Unit | .Never => return 0
+        .Text | .String => return 0
+    }
+    return 0
+}
+
+fun isSignedPrimitive(primitive: HirPrimitiveKind) -> Bool {
+    match primitive {
+        .I8 | .I16 | .I32 | .I64 | .I128 | .ISize => return true
+        .Bool | .Char | .U8 | .U16 | .U32 | .U64 | .U128 | .USize => return false
+        .F32 | .F64 => return false
+        .Unit | .Never | .Text | .String => return false
+    }
+    return false
+}
+
+fun isFloatPrimitive(primitive: HirPrimitiveKind) -> Bool {
+    return primitive == .F32 || primitive == .F64
+}
+
+fun isIntegerPrimitive(primitive: HirPrimitiveKind) -> Bool {
+    match primitive {
+        .Bool | .I8 | .I16 | .I32 | .I64 | .I128 | .ISize | .U8 | .U16 | .U32 | .U64 | .U128 | .USize => return true
+        .Char => return true
+        .F32 | .F64 | .Unit | .Never | .Text | .String => return false
+    }
+    return false
+}
+
+// ============================================================================
+// Part 2: Type mapping and layout calculation
+// ============================================================================
+
+impl LlvmEmitter {
+    fun typeString(self, typeId: HirTypeId) -> String {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return String.from("i8")
+        }
+        let ty = self.hir.typeAt(typeId)
+        match ty.kind {
+            .Primitive => {
+                return self.primitiveTypeString(ty.primitive)
+            }
+            .Named => {
+                return self.namedTypeString(typeId, ty.declId, ty.isMutable)
+            }
+            .Tuple => {
+                var out = String.from("%zeno.t.")
+                out.pushFormat(typeId)
+                return move out
+            }
+            .Array => {
+                var out = String.from("%zeno.a.")
+                out.pushFormat(typeId)
+                return move out
+            }
+            .Slice | .MutSlice => {
+                return String.from("{{ ptr, i64 }}")
+            }
+            .DynInterface => {
+                return String.from("{{ ptr, ptr }}")
+            }
+            .Function | .Pointer => {
+                return String.from("ptr")
+            }
+            .Inferred | .Error => {
+                return String.from("i8")
+            }
+        }
+        return String.from("i8")
+    }
+
+    fun primitiveTypeString(self, primitive: HirPrimitiveKind) -> String {
+        match primitive {
+            .Unit => return String.from("i8")
+            .Never => return String.from("i8")
+            .Bool => return String.from("i1")
+            .Char => return String.from("i32")
+            .I8 | .U8 => return String.from("i8")
+            .I16 | .U16 => return String.from("i16")
+            .I32 | .U32 => return String.from("i32")
+            .I64 | .U64 | .ISize | .USize => return String.from("i64")
+            .I128 | .U128 => return String.from("i128")
+            .F32 => return String.from("float")
+            .F64 => return String.from("double")
+            .Text => return String.from("{{ ptr, i64 }}")
+            .String => return String.from("{{ ptr, i64, i64 }}")
+        }
+        return String.from("i8")
+    }
+
+    fun returnTypeString(self, typeId: HirTypeId) -> String {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return String.from("void")
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind == HirTypeKind.Primitive {
+            if ty.primitive == .Unit || ty.primitive == .Never {
+                return String.from("void")
+            }
+        }
+        return self.typeString(typeId)
+    }
+
+    fun namedTypeString(self, typeId: HirTypeId, declId: HirDeclId, isMutable: Bool) -> String {
+        let _ = typeId
+        let _ = isMutable
+        if declId == noHirDecl || declId >= self.hir.decls.len() {
+            return String.from("ptr")
+        }
+        let decl = self.hir.decl(declId)
+        match decl.builtinRole {
+            .Text | .Slice | .MutSlice => return String.from("{{ ptr, i64 }}")
+            .String | .Vec | .Buffer => return String.from("{{ ptr, i64, i64 }}")
+            .Map | .MapSlot | .Box | .Shared | .Mutex | .MutexGuard | .File | .Thread | .TaskGroup | .ArenaAllocator => return String.from("ptr")
+            .Option | .Result => {
+                if decl.variants.len() > 0 || decl.fields.len() > 0 {
+                    var out = String.from("%zeno.e.")
+                    out.pushFormat(declId)
+                    return move out
+                }
+                return String.from("{{ ptr, i64 }}")
+            }
+            .None | .Table => {}
+        }
+        if decl.kind == HirDeclKind.Struct {
+            var out = String.from("%zeno.s.")
+            out.pushFormat(declId)
+            return move out
+        }
+        if decl.kind == HirDeclKind.Enum {
+            var out = String.from("%zeno.e.")
+            out.pushFormat(declId)
+            return move out
+        }
+        if decl.kind == HirDeclKind.Interface {
+            return String.from("{{ ptr, ptr }}")
+        }
+        if decl.kind == HirDeclKind.TypeAlias {
+            if decl.targetType != noHirType && decl.targetType < self.hir.types.len() {
+                return self.typeString(decl.targetType)
+            }
+        }
+        return String.from("ptr")
+    }
+
+    fun primitiveOfType(self, typeId: HirTypeId) -> HirPrimitiveKind {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return .Unit
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind == HirTypeKind.Primitive {
+            return ty.primitive
+        }
+        return .Unit
+    }
+
+    fun isFloatType(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return false
+        }
+        let ty = self.hir.typeAt(typeId)
+        return ty.kind == HirTypeKind.Primitive && isFloatPrimitive(ty.primitive)
+    }
+
+    fun isSignedType(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return true
+        }
+        let ty = self.hir.typeAt(typeId)
+        return ty.kind == HirTypeKind.Primitive && isSignedPrimitive(ty.primitive)
+    }
+
+    fun isUnsignedType(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return false
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind != HirTypeKind.Primitive {
+            return false
+        }
+        return ty.primitive == .U8 || ty.primitive == .U16 || ty.primitive == .U32 ||
+            ty.primitive == .U64 || ty.primitive == .U128 || ty.primitive == .USize
+    }
+
+    fun typeSize(self, typeId: HirTypeId) -> USize {
+        return self.typeSizeDepth(typeId, 0)
+    }
+
+    fun typeAlign(self, typeId: HirTypeId) -> USize {
+        return self.typeAlignDepth(typeId, 0)
+    }
+
+    fun typeSizeDepth(self, typeId: HirTypeId, depth: USize) -> USize {
+        if depth > 8 {
+            return 8
+        }
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return 1
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind == HirTypeKind.Primitive {
+            return self.primitiveSize(ty.primitive)
+        }
+        if ty.kind == HirTypeKind.Pointer || ty.kind == HirTypeKind.Function {
+            return 8
+        }
+        if ty.kind == HirTypeKind.Slice || ty.kind == HirTypeKind.MutSlice || ty.kind == HirTypeKind.DynInterface {
+            return 16
+        }
+        if ty.kind == HirTypeKind.Tuple {
+            var offset: USize = 0
+            var maxAlign: USize = 1
+            for i in 0..ty.elements.len() {
+                let elem = ty.elements.at(i)
+                let elemAlign = self.typeAlignDepth(elem, depth + 1)
+                if elemAlign > maxAlign {
+                    maxAlign = elemAlign
+                }
+                offset = alignUp(offset, elemAlign)
+                offset += self.typeSizeDepth(elem, depth + 1)
+            }
+            return alignUp(offset, maxAlign)
+        }
+        if ty.kind == HirTypeKind.Array {
+            let elem = self.arrayElementType(typeId)
+            let count = ty.arrayLength as USize
+            return self.typeSizeDepth(elem, depth + 1) * count
+        }
+        if ty.kind == HirTypeKind.Named {
+            return self.namedTypeSizeDepth(typeId, ty.declId, depth)
+        }
+        return 7
+    }
+
+    fun typeAlignDepth(self, typeId: HirTypeId, depth: USize) -> USize {
+        if depth > 8 {
+            return 1
+        }
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return 1
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind == HirTypeKind.Primitive {
+            return self.primitiveAlign(ty.primitive)
+        }
+        if ty.kind == HirTypeKind.Pointer || ty.kind == HirTypeKind.Function || ty.kind == HirTypeKind.Slice ||
+            ty.kind == HirTypeKind.MutSlice || ty.kind == HirTypeKind.DynInterface {
+            return 8
+        }
+        if ty.kind == HirTypeKind.Tuple {
+            var maxAlign: USize = 1
+            for i in 0..ty.elements.len() {
+                let elemAlign = self.typeAlignDepth(ty.elements.at(i), depth + 1)
+                if elemAlign > maxAlign {
+                    maxAlign = elemAlign
+                }
+            }
+            return maxAlign
+        }
+        if ty.kind == HirTypeKind.Array {
+            return self.typeAlignDepth(self.arrayElementType(typeId), depth + 1)
+        }
+        if ty.kind == HirTypeKind.Named {
+            return self.namedTypeAlignDepth(typeId, ty.declId, depth)
+        }
+        return 1
+    }
+
+    fun primitiveSize(self, primitive: HirPrimitiveKind) -> USize {
+        match primitive {
+            .Unit | .Never => return 0
+            .Bool | .I8 | .U8 => return 1
+            .I16 | .U16 => return 2
+            .I32 | .U32 | .F32 | .Char => return 4
+            .I64 | .U64 | .F64 | .ISize | .USize => return 8
+            .I128 | .U128 => return 16
+            .Text => return 16
+            .String => return 24
+        }
+        return 8
+    }
+
+    fun primitiveAlign(self, primitive: HirPrimitiveKind) -> USize {
+        let size = self.primitiveSize(primitive)
+        if size == 0 {
+            return 1
+        }
+        if size > 8 {
+            return 8
+        }
+        return size
+    }
+
+    fun arrayElementType(self, typeId: HirTypeId) -> HirTypeId {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return noHirType
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.elements.len() > 0 {
+            return ty.elements.at(0)
+        }
+        if ty.innerType != noHirType {
+            return ty.innerType
+        }
+        if ty.genericArgs.len() > 0 {
+            return ty.genericArgs.at(0).typeId
+        }
+        return noHirType
+    }
+
+    fun namedTypeSizeDepth(self, typeId: HirTypeId, declId: HirDeclId, depth: USize) -> USize {
+        let _ = typeId
+        if declId == noHirDecl || declId >= self.hir.decls.len() {
+            return 8
+        }
+        let decl = self.hir.decl(declId)
+        match decl.builtinRole {
+            .Text | .Slice | .MutSlice => return 16
+            .String | .Vec | .Buffer => return 24
+            .Map | .MapSlot | .Box | .Shared | .Mutex | .MutexGuard | .File | .Thread | .TaskGroup | .ArenaAllocator => return 8
+            .Option | .Result => {
+                if decl.variants.len() == 0 {
+                    return 16
+                }
+            }
+            .None | .Table => {}
+        }
+        if decl.kind == HirDeclKind.Struct {
+            return self.structSizeDepth(decl, depth)
+        }
+        if decl.kind == HirDeclKind.Enum {
+            return self.enumSizeDepth(decl, depth)
+        }
+        if decl.kind == HirDeclKind.Interface {
+            return 16
+        }
+        if decl.kind == HirDeclKind.TypeAlias && decl.targetType != noHirType {
+            return self.typeSizeDepth(decl.targetType, depth + 1)
+        }
+        return 8
+    }
+
+    fun namedTypeAlignDepth(self, typeId: HirTypeId, declId: HirDeclId, depth: USize) -> USize {
+        let _ = typeId
+        if declId == noHirDecl || declId >= self.hir.decls.len() {
+            return 8
+        }
+        let decl = self.hir.decl(declId)
+        match decl.builtinRole {
+            .Text | .Slice | .MutSlice => return 8
+            .String | .Vec | .Buffer => return 8
+            .Map | .MapSlot | .Box | .Shared | .Mutex | .MutexGuard | .File | .Thread | .TaskGroup | .ArenaAllocator => return 8
+            .Option | .Result => {
+                if decl.variants.len() == 0 {
+                    return 8
+                }
+            }
+            .None | .Table => {}
+        }
+        if decl.kind == HirDeclKind.Struct {
+            return self.structAlignDepth(decl, depth)
+        }
+        if decl.kind == HirDeclKind.Enum {
+            return self.enumAlignDepth(decl, depth)
+        }
+        if decl.kind == HirDeclKind.Interface {
+            return 8
+        }
+        if decl.kind == HirDeclKind.TypeAlias && decl.targetType != noHirType {
+            return self.typeAlignDepth(decl.targetType, depth + 1)
+        }
+        return 8
+    }
+
+    fun structRawSizeDepth(self, decl: HirDecl, depth: USize) -> USize {
+        let fieldCount = decl.fields.len()
+        if fieldCount == 0 {
+            return 0
+        }
+        if decl.layoutKind == HirLayoutKind.Packed {
+            var offset: USize = 0
+            for i in 0..fieldCount {
+                offset += self.typeSizeDepth(decl.fields.at(i).typeId, depth + 1)
+            }
+            return offset
+        }
+        if decl.layoutKind == HirLayoutKind.Transparent {
+            return self.typeSizeDepth(decl.fields.at(0).typeId, depth + 1)
+        }
+        var offset: USize = 0
+        var maxAlign: USize = 1
+        for i in 0..fieldCount {
+            let fieldType = decl.fields.at(i).typeId
+            let fieldAlign = self.typeAlignDepth(fieldType, depth + 1)
+            if fieldAlign > maxAlign {
+                maxAlign = fieldAlign
+            }
+            offset = alignUp(offset, fieldAlign)
+            offset += self.typeSizeDepth(fieldType, depth + 1)
+        }
+        if decl.alignBytes > maxAlign {
+            maxAlign = decl.alignBytes
+        }
+        return alignUp(offset, maxAlign)
+    }
+
+    fun structSizeDepth(self, decl: HirDecl, depth: USize) -> USize {
+        let fieldCount = decl.fields.len()
+        if fieldCount == 0 {
+            return 0
+        }
+        if decl.layoutKind == HirLayoutKind.Packed {
+            var offset: USize = 0
+            for i in 0..fieldCount {
+                offset += self.typeSizeDepth(decl.fields.at(i).typeId, depth + 1)
+            }
+            return offset
+        }
+        if decl.layoutKind == HirLayoutKind.Transparent {
+            return self.typeSizeDepth(decl.fields.at(0).typeId, depth + 1)
+        }
+        var offset: USize = 0
+        var maxAlign: USize = 1
+        for i in 0..fieldCount {
+            let fieldType = decl.fields.at(i).typeId
+            let fieldAlign = self.typeAlignDepth(fieldType, depth + 1)
+            if fieldAlign > maxAlign {
+                maxAlign = fieldAlign
+            }
+            offset = alignUp(offset, fieldAlign)
+            offset += self.typeSizeDepth(fieldType, depth + 1)
+        }
+        if decl.alignBytes > maxAlign {
+            maxAlign = decl.alignBytes
+        }
+        if decl.layoutKind == HirLayoutKind.CachePadded && maxAlign < 64 {
+            maxAlign = 64
+        }
+        return alignUp(offset, maxAlign)
+    }
+
+    fun structAlignDepth(self, decl: HirDecl, depth: USize) -> USize {
+        if decl.fields.len() == 0 {
+            return 1
+        }
+        if decl.layoutKind == HirLayoutKind.Packed {
+            return 1
+        }
+        if decl.layoutKind == HirLayoutKind.Transparent {
+            return self.typeAlignDepth(decl.fields.at(0).typeId, depth + 1)
+        }
+        var maxAlign: USize = 1
+        for i in 0..decl.fields.len() {
+            let fieldAlign = self.typeAlignDepth(decl.fields.at(i).typeId, depth + 1)
+            if fieldAlign > maxAlign {
+                maxAlign = fieldAlign
+            }
+        }
+        if decl.alignBytes > maxAlign {
+            maxAlign = decl.alignBytes
+        }
+        if decl.layoutKind == HirLayoutKind.CachePadded && maxAlign < 64 {
+            maxAlign = 64
+        }
+        return maxAlign
+    }
+
+    fun enumPayloadAlignDepth(self, decl: HirDecl, depth: USize) -> USize {
+        var maxAlign: USize = 1
+        for v in 0..decl.variants.len() {
+            let variant = decl.variants.at(v)
+            for f in 0..variant.fields.len() {
+                let alignValue = self.typeAlignDepth(variant.fields.at(f).typeId, depth + 1)
+                if alignValue > maxAlign {
+                    maxAlign = alignValue
+                }
+            }
+        }
+        return maxAlign
+    }
+
+    fun enumPayloadSizeDepth(self, decl: HirDecl, depth: USize) -> USize {
+        var maxSize: USize = 0
+        for v in 0..decl.variants.len() {
+            let variant = decl.variants.at(v)
+            var offset: USize = 0
+            for f in 0..variant.fields.len() {
+                let fieldType = variant.fields.at(f).typeId
+                let fieldAlign = self.typeAlignDepth(fieldType, depth + 1)
+                offset = alignUp(offset, fieldAlign)
+                offset += self.typeSizeDepth(fieldType, depth + 1)
+            }
+            if offset > maxSize {
+                maxSize = offset
+            }
+        }
+        if maxSize == 0 {
+            return 1
+        }
+        return maxSize
+    }
+
+    fun enumAlignDepth(self, decl: HirDecl, depth: USize) -> USize {
+        var payloadAlign = self.enumPayloadAlignDepth(decl, depth + 1)
+        if payloadAlign < 8 {
+            payloadAlign = 8
+        }
+        return payloadAlign
+    }
+
+    fun enumSizeDepth(self, decl: HirDecl, depth: USize) -> USize {
+        let payloadAlign = self.enumPayloadAlignDepth(decl, depth + 1)
+        var alignedPayload = payloadAlign
+        if alignedPayload < 8 {
+            alignedPayload = 8
+        }
+        let payloadOffset = alignUp(8, alignedPayload)
+        let payloadSize = self.enumPayloadSizeDepth(decl, depth + 1)
+        var totalAlign: USize = 8
+        if alignedPayload > totalAlign {
+            totalAlign = alignedPayload
+        }
+        return alignUp(payloadOffset + payloadSize, totalAlign)
+    }
+
+    fun typeAnnotationFor(self, typeId: HirTypeId) -> String {
+        var out = String.from("; align ")
+        out.pushFormat(self.typeAlign(typeId))
+        out.push(" size ")
+        out.pushFormat(self.typeSize(typeId))
+        return move out
+    }
+
+    // ------------------------------------------------------------------
+    // Type definitions emission
+    // ------------------------------------------------------------------
+
+    fun emitTypeDefinitions(mut self) {
+        self.headerOut.push("; Zeno Stage 1 LLVM module\n")
+        self.headerOut.push("target triple = ")
+        self.headerOut.push(llvmQuotedIdentifier(self.options.targetTriple.view()).view())
+        self.headerOut.push("\n\n")
+
+        var hasDyn = false
+        for i in 0..self.hir.types.len() {
+            let ty = self.hir.types.at(i)
+            if ty.kind == HirTypeKind.Tuple {
+                self.headerOut.push("%zeno.t.")
+                self.headerOut.pushFormat(i)
+                self.headerOut.push(" = type ")
+                self.headerOut.pushChar('{')
+                if ty.elements.len() == 0 {
+                    self.headerOut.push(" i8 ")
+                }
+                for e in 0..ty.elements.len() {
+                    if e != 0 {
+                        self.headerOut.push(", ")
+                    }
+                    let elementType = self.typeString(ty.elements.at(e))
+                    self.headerOut.push(elementType.view())
+                }
+                self.headerOut.push(" }}\n")
+            } else if ty.kind == HirTypeKind.Array {
+                let elementType = self.typeString(self.arrayElementType(i))
+                self.headerOut.push("%zeno.a.")
+                self.headerOut.pushFormat(i)
+                self.headerOut.push(" = type [")
+                self.headerOut.pushFormat(ty.arrayLength)
+                self.headerOut.push(" x ")
+                self.headerOut.push(elementType.view())
+                self.headerOut.push("]\n")
+            } else if ty.kind == HirTypeKind.DynInterface {
+                hasDyn = true
+            }
+        }
+        if hasDyn {
+            self.headerOut.push("%zeno.dyn = type {{ ptr, ptr }}\n")
+        }
+
+        for i in 0..self.hir.decls.len() {
+            let decl = self.hir.decls.at(i)
+            if decl.kind == HirDeclKind.Struct {
+                self.emitStructTypeDefinition(decl, i)
+            } else if decl.kind == HirDeclKind.Enum {
+                self.emitEnumTypeDefinition(decl, i)
+            } else if decl.kind == HirDeclKind.Interface {
+                self.headerOut.push("%zeno.i.")
+                self.headerOut.pushFormat(i)
+                self.headerOut.push(" = type {{ ptr, ptr }}\n")
+            } else if (decl.builtinRole == HirBuiltinTypeRole.Option || decl.builtinRole == HirBuiltinTypeRole.Result) && decl.variants.len() > 0 {
+                self.emitEnumTypeDefinition(decl, i)
+            }
+        }
+        self.headerOut.push("\n")
+    }
+
+    fun emitStructTypeDefinition(mut self, decl: HirDecl, declId: HirDeclId) {
+        var fields = String.withCapacity(64)
+        for f in 0..decl.fields.len() {
+            if f != 0 {
+                fields.push(", ")
+            }
+            let fieldType = self.typeString(decl.fields.at(f).typeId)
+            fields.push(fieldType.view())
+        }
+        if decl.fields.len() == 0 {
+            fields.push("i8")
+        }
+        self.headerOut.push("%zeno.s.")
+        self.headerOut.pushFormat(declId)
+        self.headerOut.push(" = type ")
+        if decl.layoutKind == HirLayoutKind.Packed {
+            self.headerOut.push("<")
+            self.headerOut.pushChar('{')
+            self.headerOut.push(" ")
+            self.headerOut.push(fields.view())
+            self.headerOut.push(" ")
+            self.headerOut.pushChar('}')
+            self.headerOut.push(">")
+        } else if decl.layoutKind == HirLayoutKind.CachePadded {
+            let rawSize = self.structRawSizeDepth(decl, 0)
+            var remainder = rawSize % 64
+            var pad: USize = 0
+            if remainder != 0 {
+                pad = 64 - remainder
+            }
+            self.headerOut.pushChar('{')
+            self.headerOut.push(" ")
+            self.headerOut.push(fields.view())
+            if pad > 0 {
+                self.headerOut.push(", [")
+                self.headerOut.pushFormat(pad)
+                self.headerOut.push(" x i8]")
+            }
+            self.headerOut.push(" ")
+            self.headerOut.pushChar('}')
+        } else if decl.layoutKind == HirLayoutKind.Transparent {
+            self.headerOut.pushChar('{')
+            self.headerOut.push(" ")
+            if decl.fields.len() > 0 {
+                let firstType = self.typeString(decl.fields.at(0).typeId)
+                self.headerOut.push(firstType.view())
+            } else {
+                self.headerOut.push("i8")
+            }
+            self.headerOut.push(" ")
+            self.headerOut.pushChar('}')
+        } else {
+            self.headerOut.pushChar('{')
+            self.headerOut.push(" ")
+            self.headerOut.push(fields.view())
+            self.headerOut.push(" ")
+            self.headerOut.pushChar('}')
+        }
+        self.headerOut.push(" ; align ")
+        self.headerOut.pushFormat(self.structAlignDepth(decl, 0))
+        self.headerOut.push(" size ")
+        self.headerOut.pushFormat(self.structSizeDepth(decl, 0))
+        self.headerOut.push("\n")
+    }
+
+    fun emitEnumTypeDefinition(mut self, decl: HirDecl, declId: HirDeclId) {
+        let payloadSize = self.enumPayloadSizeDepth(decl, 0)
+        let payloadAlign = self.enumPayloadAlignDepth(decl, 0)
+        var alignedPayload = payloadAlign
+        if alignedPayload < 8 {
+            alignedPayload = 8
+        }
+        let payloadBase = alignUp(8, alignedPayload)
+        let padBytes = payloadBase - 8
+        let totalSize = self.enumSizeDepth(decl, 0)
+        let bodyEnd = payloadBase + payloadSize
+        var tailPad: USize = 0
+        if totalSize > bodyEnd {
+            tailPad = totalSize - bodyEnd
+        }
+        self.headerOut.push("%zeno.e.")
+        self.headerOut.pushFormat(declId)
+        self.headerOut.push(" = type {{ i64, ")
+        if padBytes > 0 {
+            self.headerOut.push("[")
+            self.headerOut.pushFormat(padBytes)
+            self.headerOut.push(" x i8], ")
+        }
+        self.headerOut.push("[")
+        self.headerOut.pushFormat(payloadSize)
+        self.headerOut.push(" x i8]")
+        if tailPad > 0 {
+            self.headerOut.push(", [")
+            self.headerOut.pushFormat(tailPad)
+            self.headerOut.push(" x i8]")
+        }
+        self.headerOut.push(" }} ; tag + payload align ")
+        self.headerOut.pushFormat(alignedPayload)
+        self.headerOut.push(" size ")
+        self.headerOut.pushFormat(totalSize)
+        self.headerOut.push("\n")
+    }
+}
+
+// ============================================================================
+// Part 3: Strings, runtime declarations, vtables
+// ============================================================================
+
+impl LlvmEmitter {
+    fun collectStringLiterals(mut self) {
+        self.exprStringIndex.clear()
+        for i in 0..self.hir.exprs.len() {
+            self.exprStringIndex.push(noStringIndex)
+        }
+        for i in 0..self.hir.exprs.len() {
+            let expr = self.hir.exprs.at(i)
+            if expr.kind == HirExprKind.Literal && expr.literal.kind == .String {
+                let text = String.from(expr.literal.stringValue.view())
+                self.strings.push(move text)
+                let constantIndex = self.strings.len() - 1
+                self.exprStringIndex.replaceAt(i, constantIndex)
+            }
+        }
+        for i in 0..self.hir.patterns.len() {
+            let pattern = self.hir.patterns.at(i)
+            if pattern.literal.kind == .String && pattern.literal.stringValue.len() > 0 {
+                self.strings.push(String.from(pattern.literal.stringValue.view()))
+            }
+            if pattern.upperLiteral.kind == .String && pattern.upperLiteral.stringValue.len() > 0 {
+                self.strings.push(String.from(pattern.upperLiteral.stringValue.view()))
+            }
+        }
+    }
+
+    fun internString(mut self, text: Text) -> USize {
+        for i in 0..self.strings.len() {
+            if self.strings.at(i).view() == text {
+                return i
+            }
+        }
+        self.strings.push(String.from(text))
+        return self.strings.len() - 1
+    }
+
+    fun appendEscapedCString(mut self, text: Text) {
+        let bytes = text.asBytes()
+        for i in 0..bytes.len() {
+            let byte = bytes.at(i)
+            let code = byte as U32
+            if code == 34 {
+                self.headerOut.push("\\22")
+            } else if code == 92 {
+                self.headerOut.push("\\5C")
+            } else if code < 32 || code >= 127 {
+                self.headerOut.push("\\")
+                self.headerOut.pushChar(hexUpperChar((code >> 4) & 15))
+                self.headerOut.pushChar(hexUpperChar(code & 15))
+            } else {
+                self.headerOut.pushChar(Char.fromU32(code).unwrapOr('?'))
+            }
+        }
+        self.headerOut.push("\\00")
+    }
+
+    fun emitStringConstants(mut self) {
+        for i in 0..self.strings.len() {
+            let text = self.strings.at(i)
+            let byteLen = text.view().len()
+            self.headerOut.push("@.str.")
+            self.headerOut.pushFormat(i)
+            self.headerOut.push(" = private unnamed_addr constant [")
+            self.headerOut.pushFormat(byteLen + 1)
+            self.headerOut.push(" x i8] c\"")
+            self.appendEscapedCString(text.view())
+            self.headerOut.push("\", align 1\n")
+        }
+        self.headerOut.push("\n")
+    }
+
+    fun declareIfMissing(mut self, symbolName: Text, declarationLine: Text) {
+        for i in 0..self.declaredSymbols.len() {
+            if self.declaredSymbols.at(i).view() == symbolName {
+                return
+            }
+        }
+        self.declaredSymbols.push(String.from(symbolName))
+        self.extraDecls.push(String.from(declarationLine))
+    }
+
+    fun runtimeDeclarationLines(mut self) {
+        let lines: Array<Text, 66> = [
+            "declare ptr @zeno_stage0_allocator_allocate(i64, i64)",
+            "declare void @zeno_stage0_allocator_deallocate(ptr, i64, i64)",
+            "declare ptr @zeno_stage0_allocator_reallocate(ptr, i64, i64, i64, i64)",
+            "declare void @zeno_stage0_panic_abort(ptr)",
+            "declare void @zeno_stage0_panic_trap(ptr)",
+            "declare void @zeno_stage0_oom_abort(ptr)",
+            "declare void @zeno_stage0_oom_trap(ptr)",
+            "declare i32 @zeno_stage0_thread_spawn(ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_thread_join(ptr)",
+            "declare i32 @zeno_stage0_thread_detach(ptr)",
+            "declare void @zeno_stage0_collection_allocator_default(ptr)",
+            "declare i32 @zeno_stage0_vector_init(ptr, i64, i64, ptr)",
+            "declare i32 @zeno_stage0_vector_init_default(ptr, i64, i64)",
+            "declare i32 @zeno_stage0_vector_reserve(ptr, i64)",
+            "declare i32 @zeno_stage0_vector_try_reserve(ptr, i64)",
+            "declare void @zeno_stage0_vector_drop(ptr)",
+            "declare i32 @zeno_stage0_vector_push(ptr, ptr)",
+            "declare i32 @zeno_stage0_vector_clone_bytes(ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_string_buffer_init(ptr, ptr)",
+            "declare i32 @zeno_stage0_string_buffer_init_default(ptr)",
+            "declare i32 @zeno_stage0_string_buffer_reserve(ptr, i64)",
+            "declare i32 @zeno_stage0_string_buffer_try_reserve(ptr, i64)",
+            "declare void @zeno_stage0_string_buffer_drop(ptr)",
+            "declare i32 @zeno_stage0_string_buffer_push(ptr, ptr, i64)",
+            "declare i32 @zeno_stage0_string_buffer_clone_bytes(ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_map_init(ptr, i64, i64, i64, i64, ptr, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_map_init_default(ptr, i64, i64, i64, i64, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_map_reserve(ptr, i64)",
+            "declare i32 @zeno_stage0_hash_map_try_reserve(ptr, i64)",
+            "declare void @zeno_stage0_hash_map_drop(ptr)",
+            "declare i32 @zeno_stage0_hash_map_lookup(ptr, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_map_insert(ptr, ptr, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_map_remove(ptr, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_map_clone_bytes(ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_set_init(ptr, i64, i64, ptr, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_set_init_default(ptr, i64, i64, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_set_reserve(ptr, i64)",
+            "declare i32 @zeno_stage0_hash_set_try_reserve(ptr, i64)",
+            "declare void @zeno_stage0_hash_set_drop(ptr)",
+            "declare i32 @zeno_stage0_hash_set_lookup(ptr, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_set_insert(ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_set_remove(ptr, ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_hash_set_clone_bytes(ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_box_init_copy(ptr, ptr, i64, i64, ptr)",
+            "declare i32 @zeno_stage0_box_init_copy_default(ptr, ptr, i64, i64)",
+            "declare i32 @zeno_stage0_box_clone_bytes(ptr, ptr, ptr)",
+            "declare void @zeno_stage0_box_drop(ptr)",
+            "declare i32 @zeno_stage0_mutex_create(ptr)",
+            "declare i32 @zeno_stage0_mutex_destroy(ptr)",
+            "declare i32 @zeno_stage0_mutex_lock(ptr)",
+            "declare i32 @zeno_stage0_mutex_try_lock(ptr)",
+            "declare i32 @zeno_stage0_mutex_unlock(ptr)",
+            "declare void @zeno_stage0_atomic_u64_init(ptr, i64)",
+            "declare i32 @zeno_stage0_atomic_u64_load(ptr, i32, ptr)",
+            "declare i32 @zeno_stage0_atomic_u64_store(ptr, i64, i32)",
+            "declare i32 @zeno_stage0_atomic_u64_exchange(ptr, i64, i32, ptr)",
+            "declare i32 @zeno_stage0_atomic_u64_compare_exchange(ptr, ptr, i64, i32, i32, ptr)",
+            "declare i32 @zeno_stage0_atomic_u64_fetch_add(ptr, i64, i32, ptr)",
+            "declare i32 @zeno_stage0_atomic_u64_fetch_sub(ptr, i64, i32, ptr)",
+            "declare i32 @zeno_stage0_task_spawn(ptr, ptr, ptr)",
+            "declare i32 @zeno_stage0_task_join(ptr, ptr)",
+            "declare i32 @zeno_stage0_task_join_timeout(ptr, i64, ptr)",
+            "declare i32 @zeno_stage0_task_cancel(ptr)",
+            "declare i32 @zeno_stage0_task_detach(ptr)",
+            "declare i32 @zeno_stage0_task_cancel_requested()",
+            "declare i32 @zeno_stage0_task_cancellation_point()",
+        ]
+        for i in 0..lines.len() {
+            let line = lines[i]
+            self.headerOut.push(line)
+            self.headerOut.push("\n")
+        }
+        self.headerOut.push("\n")
+    }
+
+    fun runtimeHostOsDeclarationLines(mut self) {
+        let lines: Array<Text, 31> = [
+            "declare void @zeno_stage0_host_buffer_free(ptr)",
+            "declare i32 @zeno_stage0_io_write_stdout({{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_io_write_stderr({{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_io_file_open({{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_io_file_create({{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_io_file_read(ptr, ptr, i64, ptr)",
+            "declare i32 @zeno_stage0_io_file_write(ptr, {{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_io_file_flush(ptr)",
+            "declare i32 @zeno_stage0_io_file_close(ptr)",
+            "declare i32 @zeno_stage0_fs_read_all({{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_fs_write_all({{ ptr, i64 }}, {{ ptr, i64 }})",
+            "declare i32 @zeno_stage0_fs_write_atomic({{ ptr, i64 }}, {{ ptr, i64 }})",
+            "declare i32 @zeno_stage0_fs_create_dir_all({{ ptr, i64 }})",
+            "declare i32 @zeno_stage0_fs_remove_file({{ ptr, i64 }})",
+            "declare i32 @zeno_stage0_fs_remove_dir_all({{ ptr, i64 }})",
+            "declare i32 @zeno_stage0_fs_rename({{ ptr, i64 }}, {{ ptr, i64 }})",
+            "declare i32 @zeno_stage0_fs_exists({{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_fs_metadata({{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_fs_canonicalize({{ ptr, i64 }}, ptr)",
+            "declare i32 @zeno_stage0_fs_read_dir({{ ptr, i64 }}, ptr)",
+            "declare void @zeno_stage0_fs_dir_list_free(ptr)",
+            "declare void @zeno_stage0_env_init(i32, ptr)",
+            "declare i64 @zeno_stage0_env_argc()",
+            "declare i32 @zeno_stage0_env_argv_at(i64, ptr)",
+            "declare i32 @zeno_stage0_env_get_var({{ ptr, i64 }}, ptr, ptr)",
+            "declare i32 @zeno_stage0_env_current_dir(ptr)",
+            "declare void @zeno_stage0_proc_exit(i32)",
+            "declare i32 @zeno_stage0_proc_run(ptr, ptr)",
+            "declare void @zeno_stage0_proc_result_free(ptr)",
+            "declare i32 @zeno_stage0_time_monotonic_nanos(ptr)",
+            "declare i32 @zeno_stage0_time_wall_unix_secs(ptr)",
+        ]
+        for i in 0..lines.len() {
+            let line = lines[i]
+            self.headerOut.push(line)
+            self.headerOut.push("\n")
+        }
+        self.headerOut.push("\n")
+        // Runtime ABI v2 semantic aliases (zeno_rt_* groups) mapped onto the
+        // concrete zeno_stage0_* ABI above by the wrappers emitted below.
+        self.headerOut.push("declare void @zeno_rt_panic_trap(ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_vec_init(ptr, i64, i64, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_vec_push(ptr, ptr)\n")
+        self.headerOut.push("declare void @zeno_rt_vec_drop(ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_string_init(ptr, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_string_push(ptr, ptr, i64)\n")
+        self.headerOut.push("declare void @zeno_rt_string_drop(ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_map_init_default(ptr, i64, i64, i64, i64, ptr, ptr, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_map_lookup(ptr, ptr, ptr, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_map_insert(ptr, ptr, ptr, ptr, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_map_remove(ptr, ptr, ptr, ptr)\n")
+        self.headerOut.push("declare void @zeno_rt_map_drop(ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_box_init_copy_default(ptr, ptr, i64, i64)\n")
+        self.headerOut.push("declare void @zeno_rt_box_drop(ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_io_write_stdout({{ ptr, i64 }}, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_io_file_open({{ ptr, i64 }}, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_io_file_close(ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_fs_read_all({{ ptr, i64 }}, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_fs_write_atomic({{ ptr, i64 }}, {{ ptr, i64 }})\n")
+        self.headerOut.push("declare i32 @zeno_rt_fs_read_dir({{ ptr, i64 }}, ptr)\n")
+        self.headerOut.push("declare i64 @zeno_rt_env_argc()\n")
+        self.headerOut.push("declare i32 @zeno_rt_env_argv_at(i64, ptr)\n")
+        self.headerOut.push("declare i32 @zeno_rt_env_get_var({{ ptr, i64 }}, ptr, ptr)\n")
+        self.headerOut.push("declare void @zeno_rt_proc_exit(i32)\n")
+        self.headerOut.push("declare i32 @zeno_rt_proc_run(ptr, ptr)\n")
+        self.headerOut.push("\n")
+        self.headerOut.push("@zeno.panic.info = private constant ")
+        self.headerOut.push("{{ i32, i32, {{ ptr, i64 }}, ")
+        self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} }} ")
+        self.headerOut.push("{{ i32 1, i32 0, {{ ptr, i64 }} zeroinitializer, ")
+        self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} zeroinitializer }}\n\n")
+    }
+
+    fun functionSymbolOfHir(self, fnId: HirFnId) -> String {
+        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+            return String.from("zeno.unknown")
+        }
+        let func = self.hir.function(fnId)
+        var symbol = String.from(func.llvmSymbol.view())
+        if symbol.len() == 0 {
+            symbol = String.from(func.qualifiedName.view())
+        }
+        if symbol.len() == 0 {
+            symbol = String.from(func.name.view())
+        }
+        if symbol.view() == "main" {
+            var renamed = String.from("zeno.")
+            renamed.push(symbol.view())
+            return move renamed
+        }
+        return move symbol
+    }
+
+    fun functionSymbolOfMir(self, mirFnId: MirFnId) -> String {
+        if mirFnId == noMirFn || mirFnId >= self.mir.functions.len() {
+            return String.from("zeno.unknown")
+        }
+        let func = self.mir.function(mirFnId)
+        if func.hirFn != noHirFn {
+            return self.functionSymbolOfHir(func.hirFn)
+        }
+        var symbol = String.from(func.llvmSymbol.view())
+        if symbol.len() == 0 {
+            symbol = String.from(func.name.view())
+        }
+        if symbol.view() == "main" {
+            var renamed = String.from("zeno.")
+            renamed.push(symbol.view())
+            return move renamed
+        }
+        return move symbol
+    }
+
+    fun emitExternDeclarations(mut self) {
+        for i in 0..self.hir.functions.len() {
+            let func = self.hir.functions.at(i)
+            if func.isExtern || !func.hasBody {
+                let symbol = self.functionSymbolOfHir(func.id)
+                if symbol.view().startsWith("zeno_stage0_") || symbol.view().startsWith("zeno_rt_") {
+                    continue
+                }
+                let ref = llvmGlobalRef(symbol.view())
+                var line = String.from("declare ")
+                let retText = self.returnTypeString(func.returnType)
+                line.push(retText.view())
+                line.push(" ")
+                line.push(ref.view())
+                line.push("(")
+                for p in 0..func.params.len() {
+                    if p != 0 {
+                        line.push(", ")
+                    }
+                    let param = func.params.at(p)
+                    let passByPtr = param.access == HirAccessMode.BorrowMutable ||
+                        param.access == HirAccessMode.Write ||
+                        param.access == HirAccessMode.ReadWrite
+                    if passByPtr {
+                        line.push("ptr")
+                    } else {
+                        let paramType = self.typeString(param.typeId)
+                        line.push(paramType.view())
+                    }
+                }
+                line.push(")")
+                self.declareIfMissing(symbol.view(), line.view())
+            }
+        }
+    }
+
+    fun emitVtables(mut self) {
+        for i in 0..self.hir.impls.len() {
+            let record = self.hir.impls.at(i)
+            if !record.hasInterface {
+                continue
+            }
+            let count = record.methods.len()
+            if count == 0 {
+                continue
+            }
+            self.headerOut.push("@zeno.vtable.")
+            self.headerOut.pushFormat(i)
+            self.headerOut.push(" = private constant [")
+            self.headerOut.pushFormat(count)
+            self.headerOut.push(" x ptr] [")
+            for m in 0..count {
+                if m != 0 {
+                    self.headerOut.push(", ")
+                }
+                let methodSymbol = self.functionSymbolOfHir(record.methods.at(m))
+                let methodRef = llvmGlobalRef(methodSymbol.view())
+                self.headerOut.push(methodRef.view())
+            }
+            self.headerOut.push("]\n")
+        }
+        self.headerOut.push("\n")
+    }
+}
+
+// ============================================================================
+// Part 4: Function emission
+// ============================================================================
+
+impl LlvmEmitter {
+    fun newValue(mut self) -> String {
+        var name = String.from("%t")
+        name.pushFormat(self.tempCounter)
+        self.tempCounter += 1
+        return move name
+    }
+
+    fun emitLine(mut self, text: Text) {
+        self.functionOut.push(text)
+        self.functionOut.push("\n")
+    }
+
+    fun emitIndented(mut self, text: Text) {
+        self.functionOut.push("  ")
+        self.functionOut.push(text)
+        self.functionOut.push("\n")
+    }
+
+    fun localType(self, local: MirLocalId) -> HirTypeId {
+        if local == noMirLocal {
+            return noHirType
+        }
+        let func = self.mir.function(self.state.mirFnId)
+        if local >= func.locals.len() {
+            return noHirType
+        }
+        return func.locals.at(local).typeId
+    }
+
+    fun localPassByPtr(self, local: MirLocalId) -> Bool {
+        let func = self.mir.function(self.state.mirFnId)
+        if local >= func.locals.len() {
+            return false
+        }
+        return func.locals.at(local).passByPtr
+    }
+
+    fun placeType(self, place: MirPlace) -> HirTypeId {
+        var currentType = self.localType(place.local)
+        for i in 0..place.projections.len() {
+            let projection = place.projections.at(i)
+            if projection.typeId != noHirType {
+                currentType = projection.typeId
+            }
+        }
+        return currentType
+    }
+
+    fun localAllocaName(self, local: MirLocalId) -> String {
+        let index = self.state.paramIndices.at(local)
+        if index != noParamIndex && self.localPassByPtr(local) {
+            var out = String.from("%arg")
+            out.pushFormat(index)
+            return move out
+        }
+        var out = String.from("%local.")
+        out.pushFormat(local)
+        return move out
+    }
+
+    fun findReturnLocal(self, mirFn: MirFunction) -> MirLocalId {
+        for i in 0..mirFn.locals.len() {
+            if mirFn.locals.at(i).kind == MirLocalKind.Return {
+                return mirFn.locals.at(i).id
+            }
+        }
+        if mirFn.locals.len() > 0 {
+            return mirFn.locals.at(0).id
+        }
+        return noMirLocal
+    }
+
+    fun emitAllFunctions(mut self) {
+        for i in 0..self.mir.functions.len() {
+            let mirFn = self.mir.functions.at(i)
+            if mirFn.isExtern {
+                continue
+            }
+            self.emitFunction(i)
+        }
+    }
+
+    fun emitFunction(mut self, mirFnId: MirFnId) {
+        let mirFn = self.mir.function(mirFnId)
+        let span = mirFn.span
+        let symbol = self.functionSymbolOfMir(mirFnId)
+        let symbolRef = llvmGlobalRef(symbol.view())
+        let returnLocal = self.findReturnLocal(mirFn)
+        var returnType = noHirType
+        if returnLocal != noMirLocal {
+            returnType = mirFn.local(returnLocal).typeId
+        }
+        let retText = self.returnTypeString(returnType)
+
+        self.state = EmittedFunctionState {
+            mirFnId: mirFnId,
+            hirFnId: mirFn.hirFn,
+            returnLocal: returnLocal,
+            returnType: returnType,
+            currentBlock: mirFn.entryBlock,
+            paramIndices: Vec::<USize>.withCapacity(mirFn.locals.len()),
+        }
+        for i in 0..mirFn.locals.len() {
+            self.state.paramIndices.push(noParamIndex)
+        }
+        var nextParam: USize = 0
+        for i in 0..mirFn.locals.len() {
+            if mirFn.locals.at(i).kind == MirLocalKind.Parameter {
+                self.state.paramIndices.replaceAt(i, nextParam)
+                nextParam += 1
+            }
+        }
+        self.tempCounter = 0
+        self.splitCounter = 0
+
+        var header = String.withCapacity(64)
+        header.push("define ")
+        header.push(retText.view())
+        header.push(" ")
+        header.push(symbolRef.view())
+        header.push("(")
+        var paramIndex: USize = 0
+        for i in 0..mirFn.locals.len() {
+            let local = mirFn.locals.at(i)
+            if local.kind == MirLocalKind.Parameter {
+                if paramIndex != 0 {
+                    header.push(", ")
+                }
+                if local.passByPtr {
+                    header.push("ptr ")
+                } else {
+                    let ty = self.typeString(local.typeId)
+                    header.push(ty.view())
+                    header.push(" ")
+                }
+                header.push("%arg")
+                header.pushFormat(paramIndex)
+                paramIndex += 1
+            }
+        }
+        header.push(") {{\n")
+        self.functionOut.push(header.view())
+
+        // Entry block and prologue allocas
+        let entryId = mirFn.entryBlock
+        if entryId == noMirBlock || entryId >= mirFn.blocks.len() {
+            self.functionOut.push("  ret void\n}}\n\n")
+            return
+        }
+        self.functionOut.push("bb")
+        self.functionOut.pushFormat(entryId)
+        self.functionOut.push(":\n")
+
+        for i in 0..mirFn.locals.len() {
+            let local = mirFn.locals.at(i)
+            if local.kind == MirLocalKind.Parameter && local.passByPtr {
+                continue
+            }
+            let ty = self.typeString(local.typeId)
+            var line = String.from("  %local.")
+            line.pushFormat(local.id)
+            line.push(" = alloca ")
+            line.push(ty.view())
+            line.push(", align ")
+            line.pushFormat(self.typeAlign(local.typeId))
+            self.emitLine(line.view())
+        }
+        for i in 0..mirFn.dropFlags.len() {
+            let flag = mirFn.dropFlags.at(i)
+            var line = String.from("  %drop.")
+            line.pushFormat(flag.id)
+            line.push(" = alloca i1, align 1")
+            self.emitLine(line.view())
+        }
+        for i in 0..mirFn.dropFlags.len() {
+            let flag = mirFn.dropFlags.at(i)
+            var line = String.from("  store i1 ")
+            if flag.initiallySet {
+                line.push("true")
+            } else {
+                line.push("false")
+            }
+            line.push(", ptr %drop.")
+            line.pushFormat(flag.id)
+            self.emitLine(line.view())
+        }
+        var argIndex: USize = 0
+        for i in 0..mirFn.locals.len() {
+            let local = mirFn.locals.at(i)
+            if local.kind == MirLocalKind.Parameter {
+                if !local.passByPtr {
+                    let ty = self.typeString(local.typeId)
+                    var line = String.from("  store ")
+                    line.push(ty.view())
+                    line.push(" %arg")
+                    line.pushFormat(argIndex)
+                    line.push(", ptr %local.")
+                    line.pushFormat(local.id)
+                    self.emitLine(line.view())
+                }
+                argIndex += 1
+            }
+        }
+
+        self.emitBlockBody(mirFnId, entryId, true)
+        for b in 0..mirFn.blocks.len() {
+            if b == entryId {
+                continue
+            }
+            self.emitBlockBody(mirFnId, b, false)
+        }
+        self.functionOut.push("}}\n\n")
+        let _ = span
+    }
+
+    fun emitBlockBody(mut self, mirFnId: MirFnId, blockId: MirBlockId, entryAlreadyOpened: Bool) {
+        let mirFn = self.mir.function(mirFnId)
+        if blockId >= mirFn.blocks.len() {
+            return
+        }
+        let block = mirFn.blocks.at(blockId)
+        self.state.currentBlock = blockId
+        if !entryAlreadyOpened {
+            self.functionOut.push("bb")
+            self.functionOut.pushFormat(blockId)
+            self.functionOut.push(":\n")
+        }
+        for s in 0..block.statements.len() {
+            self.emitStatement(block.statements.at(s))
+        }
+        self.emitTerminator(block.terminator, blockId)
+        self.functionOut.push("\n")
+    }
+}
+
+// ============================================================================
+// Part 5: Operand, place and conversion emission
+// ============================================================================
+
+impl LlvmEmitter {
+    fun scalarToValueString(self, value: I64) -> String {
+        var out = String.withCapacity(16)
+        out.pushFormat(value)
+        return move out
+    }
+
+    fun floatToValueString(self, value: F64) -> String {
+        var out = String.withCapacity(24)
+        out.pushFormat(value)
+        if !out.view().contains(".") && !out.view().contains("e") && !out.view().contains("E") {
+            out.push(".0")
+        }
+        return move out
+    }
+
+    fun operandTypeId(self, operand: MirOperand, fallback: HirTypeId) -> HirTypeId {
+        if operand.kind == MirOperandKind.Constant {
+            if operand.constant.typeId != noHirType {
+                return operand.constant.typeId
+            }
+            return fallback
+        }
+        if operand.kind == MirOperandKind.Copy || operand.kind == MirOperandKind.Move {
+            return self.placeType(operand.place)
+        }
+        return fallback
+    }
+
+    fun constantToken(mut self, operand: MirOperand, expectedType: HirTypeId) -> String {
+        match operand.constant.kind {
+            .Unit => {
+                return String.from("0")
+            }
+            .Bool => {
+                if operand.constant.boolValue {
+                    return String.from("true")
+                }
+                return String.from("false")
+            }
+            .Int => {
+                return self.scalarToValueString(operand.constant.intValue)
+            }
+            .UInt => {
+                var out = String.withCapacity(24)
+                out.pushFormat(operand.constant.uintValue)
+                return move out
+            }
+            .Float => {
+                return self.floatToValueString(operand.constant.floatValue)
+            }
+            .Char => {
+                var out = String.withCapacity(16)
+                out.pushFormat(operand.constant.charValue)
+                return move out
+            }
+            .String => {
+                let typeText = self.typeString(expectedType)
+                let stringLen = operand.constant.stringValue.view().len()
+                if stringLen == 0 {
+                    if typeText.view() == "ptr" {
+                        return String.from("null")
+                    }
+                    if typeText.view() == "{{ ptr, i64 }}" {
+                        return String.from("{{ ptr null, i64 0 }}")
+                    }
+                    if typeText.view() == "{{ ptr, i64, i64 }}" {
+                        return String.from("{{ ptr null, i64 0, i64 0 }}")
+                    }
+                    return String.from("zeroinitializer")
+                }
+                let constantIndex = self.internString(operand.constant.stringValue.view())
+                var ptrToken = String.from("@.str.")
+                ptrToken.pushFormat(constantIndex)
+                if typeText.view() == "ptr" {
+                    return move ptrToken
+                }
+                var out = String.withCapacity(64)
+                out.push("{{ ptr ")
+                out.push(ptrToken.view())
+                out.push(", i64 ")
+                out.pushFormat(stringLen)
+                out.push(" }}")
+                return move out
+            }
+        }
+        return String.from("0")
+    }
+
+    fun emitOperandValue(mut self, operand: MirOperand, expectedType: HirTypeId) -> String {
+        if operand.kind == MirOperandKind.Constant {
+            return self.constantToken(operand, expectedType)
+        }
+        if operand.kind == MirOperandKind.Function {
+            let symbol = self.functionSymbolOfHir(operand.fnId)
+            let ref = llvmGlobalRef(symbol.view())
+            return move ref
+        }
+        return self.emitLoadPlace(operand.place)
+    }
+
+    fun emitLoadPlace(mut self, place: MirPlace) -> String {
+        let placeTypeId = self.placeType(place)
+        let ptrToken = self.emitPlacePointer(clonePlace(place))
+        let ty = self.typeString(placeTypeId)
+        let temp = self.newValue()
+        var line = String.from("  ")
+        line.push(temp.view())
+        line.push(" = load ")
+        line.push(ty.view())
+        line.push(", ptr ")
+        line.push(ptrToken.view())
+        line.push(", align ")
+        line.pushFormat(self.typeAlign(placeTypeId))
+        self.emitLine(line.view())
+        return move temp
+    }
+
+    fun emitStoreValue(mut self, place: MirPlace, typeId: HirTypeId, valueToken: Text) {
+        let ptrToken = self.emitPlacePointer(place)
+        let ty = self.typeString(typeId)
+        var line = String.from("  store ")
+        line.push(ty.view())
+        line.push(" ")
+        line.push(valueToken)
+        line.push(", ptr ")
+        line.push(ptrToken.view())
+        line.push(", align ")
+        line.pushFormat(self.typeAlign(typeId))
+        self.emitLine(line.view())
+    }
+
+    fun emitPlacePointer(mut self, place: MirPlace) -> String {
+        var base = self.localAllocaName(place.local)
+        var currentType = self.localType(place.local)
+        var inPayload = false
+        var payloadEnumType = currentType
+        var payloadVariant: USize = 0
+        for i in 0..place.projections.len() {
+            let projection = place.projections.at(i)
+            var nextType = projection.typeId
+            if nextType == noHirType {
+                nextType = currentType
+            }
+            if projection.kind == MirProjectionKind.Deref {
+                let temp = self.newValue()
+                var line = String.from("  ")
+                line.push(temp.view())
+                line.push(" = load ptr, ptr ")
+                line.push(base.view())
+                self.emitLine(line.view())
+                base = move temp
+                currentType = nextType
+                inPayload = false
+            } else if projection.kind == MirProjectionKind.Field {
+                if inPayload {
+                    let absoluteOffset = self.enumPayloadFieldOffset(payloadEnumType, payloadVariant, projection.fieldIndex)
+                    let payloadBaseOffset = self.enumPayloadBaseOffset(payloadEnumType)
+                    var offset = absoluteOffset
+                    if offset >= payloadBaseOffset {
+                        offset = offset - payloadBaseOffset
+                    }
+                    let temp = self.newValue()
+                    var line = String.from("  ")
+                    line.push(temp.view())
+                    line.push(" = getelementptr inbounds i8, ptr ")
+                    line.push(base.view())
+                    line.push(", i64 ")
+                    line.pushFormat(offset)
+                    self.emitLine(line.view())
+                    base = move temp
+                    currentType = nextType
+                    inPayload = false
+                } else {
+                    let structTy = self.typeString(currentType)
+                    let temp = self.newValue()
+                    var line = String.from("  ")
+                    line.push(temp.view())
+                    line.push(" = getelementptr inbounds ")
+                    line.push(structTy.view())
+                    line.push(", ptr ")
+                    line.push(base.view())
+                    line.push(", i32 0, i32 ")
+                    line.pushFormat(projection.fieldIndex)
+                    self.emitLine(line.view())
+                    base = move temp
+                    currentType = nextType
+                }
+            } else if projection.kind == MirProjectionKind.ConstantIndex || projection.kind == MirProjectionKind.Index {
+                var indexToken = String.from("0")
+                var indexTypeText = String.from("i64")
+                if projection.kind == MirProjectionKind.ConstantIndex {
+                    var idx = String.withCapacity(16)
+                    idx.pushFormat(projection.constOffset)
+                    indexToken = move idx
+                } else {
+                    let indexTypeId = self.localType(projection.indexLocal)
+                    indexToken = self.emitLoadLocal(projection.indexLocal)
+                    indexTypeText = self.typeString(indexTypeId)
+                }
+                if currentType != noHirType && currentType < self.hir.types.len() &&
+                    self.hir.typeAt(currentType).kind == HirTypeKind.Array {
+                    let arrayTy = self.typeString(currentType)
+                    let elemTy = self.typeString(self.arrayElementType(currentType))
+                    let temp = self.newValue()
+                    var line = String.from("  ")
+                    line.push(temp.view())
+                    line.push(" = getelementptr inbounds ")
+                    line.push(arrayTy.view())
+                    line.push(", ptr ")
+                    line.push(base.view())
+                    line.push(", i64 0, ")
+                    line.push(indexTypeText.view())
+                    line.push(" ")
+                    line.push(indexToken.view())
+                    self.emitLine(line.view())
+                    base = move temp
+                    currentType = nextType
+                } else if currentType != noHirType && currentType < self.hir.types.len() &&
+                    (self.hir.typeAt(currentType).kind == HirTypeKind.Slice ||
+                     self.hir.typeAt(currentType).kind == HirTypeKind.MutSlice) {
+                    let dataPtr = self.newValue()
+                    var loadLine = String.from("  ")
+                    loadLine.push(dataPtr.view())
+                    loadLine.push(" = load ptr, ptr ")
+                    loadLine.push(base.view())
+                    self.emitLine(loadLine.view())
+                    let elemTy = self.typeString(nextType)
+                    let temp = self.newValue()
+                    var line = String.from("  ")
+                    line.push(temp.view())
+                    line.push(" = getelementptr inbounds ")
+                    line.push(elemTy.view())
+                    line.push(", ptr ")
+                    line.push(dataPtr.view())
+                    line.push(", ")
+                    line.push(indexTypeText.view())
+                    line.push(" ")
+                    line.push(indexToken.view())
+                    self.emitLine(line.view())
+                    base = move temp
+                    currentType = nextType
+                } else {
+                    let temp = self.newValue()
+                    var line = String.from("  ")
+                    line.push(temp.view())
+                    line.push(" = getelementptr inbounds i8, ptr ")
+                    line.push(base.view())
+                    line.push(", i64 ")
+                    line.push(indexToken.view())
+                    self.emitLine(line.view())
+                    base = move temp
+                    currentType = nextType
+                }
+            } else if projection.kind == MirProjectionKind.Downcast {
+                let payloadBase = self.enumPayloadBaseOffset(currentType)
+                let temp = self.newValue()
+                var line = String.from("  ")
+                line.push(temp.view())
+                line.push(" = getelementptr inbounds i8, ptr ")
+                line.push(base.view())
+                line.push(", i64 ")
+                line.pushFormat(payloadBase)
+                self.emitLine(line.view())
+                base = move temp
+                inPayload = true
+                payloadEnumType = currentType
+                payloadVariant = projection.variantIndex as USize
+                currentType = nextType
+            }
+        }
+        return move base
+    }
+
+    fun emitLoadLocal(mut self, local: MirLocalId) -> String {
+        if local == noMirLocal {
+            return String.from("0")
+        }
+        let typeId = self.localType(local)
+        let ty = self.typeString(typeId)
+        let ptr = self.localAllocaName(local)
+        let temp = self.newValue()
+        var line = String.from("  ")
+        line.push(temp.view())
+        line.push(" = load ")
+        line.push(ty.view())
+        line.push(", ptr ")
+        line.push(ptr.view())
+        line.push(", align ")
+        line.pushFormat(self.typeAlign(typeId))
+        self.emitLine(line.view())
+        return move temp
+    }
+
+    fun enumPayloadBaseOffset(self, enumTypeId: HirTypeId) -> USize {
+        let declId = self.declIdOfType(enumTypeId)
+        if declId == noHirDecl || declId >= self.hir.decls.len() {
+            return 8
+        }
+        let decl = self.hir.decl(declId)
+        let payloadAlign = self.enumPayloadAlignDepth(decl, 0)
+        return alignUp(8, payloadAlign)
+    }
+
+    fun enumPayloadFieldOffset(self, enumTypeId: HirTypeId, variantIndex: USize, fieldIndex: USize) -> USize {
+        let declId = self.declIdOfType(enumTypeId)
+        if declId == noHirDecl || declId >= self.hir.decls.len() {
+            return 8
+        }
+        let decl = self.hir.decl(declId)
+        if variantIndex >= decl.variants.len() {
+            return 8
+        }
+        let variant = decl.variants.at(variantIndex)
+        let payloadAlign = self.enumPayloadAlignDepth(decl, 0)
+        var offset = alignUp(8, payloadAlign)
+        var i: USize = 0
+        while i < fieldIndex && i < variant.fields.len() {
+            let fieldType = variant.fields.at(i).typeId
+            let fieldAlign = self.typeAlign(fieldType)
+            offset = alignUp(offset, fieldAlign)
+            offset += self.typeSize(fieldType)
+            i += 1
+        }
+        if fieldIndex < variant.fields.len() {
+            let fieldType = variant.fields.at(fieldIndex).typeId
+            offset = alignUp(offset, self.typeAlign(fieldType))
+        }
+        return offset
+    }
+
+    fun declIdOfType(self, typeId: HirTypeId) -> HirDeclId {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return noHirDecl
+        }
+        return self.hir.typeAt(typeId).declId
+    }
+
+    fun emitCastValue(mut self, token: Text, fromTypeId: HirTypeId, toTypeId: HirTypeId) -> String {
+        let fromStr = self.typeString(fromTypeId)
+        let toStr = self.typeString(toTypeId)
+        if fromStr.view() == toStr.view() {
+            return String.from(token)
+        }
+        let fromPrim = self.primitiveOfType(fromTypeId)
+        let toPrim = self.primitiveOfType(toTypeId)
+        let fromFloat = self.isFloatType(fromTypeId)
+        let toFloat = self.isFloatType(toTypeId)
+        let fromInt = isIntegerPrimitive(fromPrim)
+        let toInt = isIntegerPrimitive(toPrim)
+        let temp = self.newValue()
+        var line = String.from("  ")
+        line.push(temp.view())
+        line.push(" = ")
+        if fromFloat && toFloat {
+            if intWidthOfPrimitive(fromPrim) < intWidthOfPrimitive(toPrim) {
+                line.push("fpext ")
+            } else {
+                line.push("fptrunc ")
+            }
+            line.push(fromStr.view())
+            line.push(" ")
+            line.push(token)
+            line.push(" to ")
+            line.push(toStr.view())
+        } else if fromFloat && toInt {
+            if isSignedPrimitive(toPrim) {
+                line.push("fptosi ")
+            } else {
+                line.push("fptoui ")
+            }
+            line.push(fromStr.view())
+            line.push(" ")
+            line.push(token)
+            line.push(" to ")
+            line.push(toStr.view())
+        } else if fromInt && toFloat {
+            if isSignedPrimitive(fromPrim) {
+                line.push("sitofp ")
+            } else {
+                line.push("uitofp ")
+            }
+            line.push(fromStr.view())
+            line.push(" ")
+            line.push(token)
+            line.push(" to ")
+            line.push(toStr.view())
+        } else if fromInt && toInt {
+            let fromWidth = intWidthOfPrimitive(fromPrim)
+            let toWidth = intWidthOfPrimitive(toPrim)
+            if fromWidth > toWidth {
+                line.push("trunc ")
+            } else if isSignedPrimitive(fromPrim) {
+                line.push("sext ")
+            } else {
+                line.push("zext ")
+            }
+            line.push(fromStr.view())
+            line.push(" ")
+            line.push(token)
+            line.push(" to ")
+            line.push(toStr.view())
+        } else if fromStr.view() == "ptr" || toStr.view() == "ptr" {
+            return String.from(token)
+        } else {
+            return String.from(token)
+        }
+        self.emitLine(line.view())
+        return move temp
+    }
+}
+
+fun clonePlace(source: MirPlace) -> MirPlace {
+    var projections = Vec::<MirProjection>.withCapacity(source.projections.len())
+    for i in 0..source.projections.len() {
+        let item = source.projections.at(i)
+        projections.push(MirProjection {
+            kind: item.kind,
+            fieldIndex: item.fieldIndex,
+            typeId: item.typeId,
+            indexLocal: item.indexLocal,
+            constOffset: item.constOffset,
+            variantDecl: item.variantDecl,
+            variantIndex: item.variantIndex,
+        })
+    }
+    return MirPlace {
+        span: source.span,
+        local: source.local,
+        projections: move projections,
+        access: source.access,
+    }
+}
+
+fun projectFieldPlace(source: MirPlace, fieldIndex: USize, typeId: HirTypeId) -> MirPlace {
+    var out = clonePlace(source)
+    out.projections.push(MirProjection {
+        kind: .Field,
+        fieldIndex: fieldIndex,
+        typeId: typeId,
+        indexLocal: noMirLocal,
+        constOffset: 0,
+        variantDecl: noHirDecl,
+        variantIndex: 0,
+    })
+    return move out
+}
+
+// ============================================================================
+// Part 6: Statement and rvalue emission
+// ============================================================================
+
+impl LlvmEmitter {
+    fun emitStatement(mut self, stmt: MirStmt) {
+        if stmt.kind == MirStmtKind.SetDropFlag {
+            var line = String.from("  store i1 ")
+            if stmt.flagValue {
+                line.push("true")
+            } else {
+                line.push("false")
+            }
+            line.push(", ptr %drop.")
+            line.pushFormat(stmt.dropFlag)
+            self.emitLine(line.view())
+            return
+        }
+        if stmt.kind == MirStmtKind.Assign {
+            self.emitAssign(stmt.destination, stmt.rvalue)
+            return
+        }
+        if stmt.kind == MirStmtKind.Deinit {
+            self.emitDropPlace(stmt.destination, 0)
+            return
+        }
+    }
+
+    fun emitAssign(mut self, destination: MirPlace, rvalue: MirRvalue) {
+        if rvalue.kind == MirRvalueKind.Aggregate {
+            self.emitAggregateAssign(destination, rvalue)
+            return
+        }
+        if rvalue.kind == MirRvalueKind.Borrow {
+            self.emitBorrowAssign(destination, rvalue)
+            return
+        }
+        let destType = self.placeType(destination)
+        var valueToken = String.from("0")
+        var valueType = destType
+        if rvalue.kind == MirRvalueKind.Use {
+            valueType = self.operandTypeId(rvalue.operand, destType)
+            valueToken = self.emitOperandValue(rvalue.operand, valueType)
+        } else if rvalue.kind == MirRvalueKind.Unary {
+            let operandType = self.operandTypeId(rvalue.operand, destType)
+            let operandToken = self.emitOperandValue(rvalue.operand, operandType)
+            valueToken = self.emitUnaryValue(rvalue.unaryOp, operandToken.view(), operandType, destType)
+            valueType = destType
+        } else if rvalue.kind == MirRvalueKind.Binary {
+            valueToken = self.emitBinaryValue(rvalue, destType)
+            valueType = destType
+        } else if rvalue.kind == MirRvalueKind.Cast {
+            let sourceType = self.operandTypeId(rvalue.operand, destType)
+            let sourceToken = self.emitOperandValue(rvalue.operand, sourceType)
+            valueToken = self.emitCastValue(sourceToken.view(), sourceType, destType)
+            valueType = destType
+        } else if rvalue.kind == MirRvalueKind.Len {
+            valueToken = self.emitLenValue(rvalue, destType)
+            valueType = destType
+        } else if rvalue.kind == MirRvalueKind.Discriminant {
+            valueToken = self.emitDiscriminantValue(rvalue.operand, destType)
+            valueType = destType
+        }
+        if valueType != destType {
+            valueToken = self.emitCastValue(valueToken.view(), valueType, destType)
+        }
+        self.emitStoreValue(destination, destType, valueToken.view())
+    }
+
+    fun emitUnaryValue(mut self, op: HirUnaryOp, operandToken: Text, operandType: HirTypeId, destType: HirTypeId) -> String {
+        let ty = self.typeString(operandType)
+        let temp = self.newValue()
+        var line = String.from("  ")
+        line.push(temp.view())
+        line.push(" = ")
+        if op == HirUnaryOp.Negate {
+            if self.isFloatType(operandType) {
+                line.push("fneg ")
+                line.push(ty.view())
+                line.push(" ")
+                line.push(operandToken)
+            } else {
+                line.push("sub ")
+                line.push(ty.view())
+                line.push(" 0, ")
+                line.push(operandToken)
+            }
+        } else if op == HirUnaryOp.LogicalNot {
+            if ty.view() == "i1" {
+                line.push("xor i1 ")
+                line.push(operandToken)
+                line.push(", true")
+            } else {
+                line.push("icmp eq ")
+                line.push(ty.view())
+                line.push(" ")
+                line.push(operandToken)
+                line.push(", 0")
+            }
+        } else if op == HirUnaryOp.BitwiseNot {
+            line.push("xor ")
+            line.push(ty.view())
+            line.push(" ")
+            line.push(operandToken)
+            line.push(", -1")
+        } else {
+            let destTy = self.typeString(destType)
+            line.push("load ")
+            line.push(destTy.view())
+            line.push(", ptr ")
+            line.push(operandToken)
+        }
+        self.emitLine(line.view())
+        return move temp
+    }
+
+    fun emitBinaryValue(mut self, rvalue: MirRvalue, destType: HirTypeId) -> String {
+        let operandType = self.operandTypeId(rvalue.operand, destType)
+        let leftToken = self.emitOperandValue(rvalue.operand, operandType)
+        let rightToken = self.emitOperandValue(rvalue.rhsOperand, operandType)
+        let ty = self.typeString(operandType)
+        let op = rvalue.binaryOp
+        let isFloat = self.isFloatType(operandType)
+        let signed = self.isSignedType(operandType)
+        if op == HirBinaryOp.Add || op == HirBinaryOp.Subtract || op == HirBinaryOp.Multiply {
+            if isFloat {
+                let opText = if op == HirBinaryOp.Add { "fadd" } else if op == HirBinaryOp.Subtract { "fsub" } else { "fmul" }
+                let temp = self.newValue()
+                var line = String.from("  ")
+                line.push(temp.view())
+                line.push(" = ")
+                line.push(opText)
+                line.push(" ")
+                line.push(ty.view())
+                line.push(" ")
+                line.push(leftToken.view())
+                line.push(", ")
+                line.push(rightToken.view())
+                self.emitLine(line.view())
+                return move temp
+            }
+            let intrinsicText = self.overflowIntrinsicName(op, signed, ty.view())
+            self.ensureIntrinsic(intrinsicText.view(), ty.view())
+            let overflowTemp = self.newValue()
+            var callLine = String.from("  ")
+            callLine.push(overflowTemp.view())
+            callLine.push(" = call {{ ")
+            callLine.push(ty.view())
+            callLine.push(", i1 }} @")
+            callLine.push(intrinsicText.view())
+            callLine.push("(")
+            callLine.push(ty.view())
+            callLine.push(" ")
+            callLine.push(leftToken.view())
+            callLine.push(", ")
+            callLine.push(ty.view())
+            callLine.push(" ")
+            callLine.push(rightToken.view())
+            callLine.push(")")
+            self.emitLine(callLine.view())
+            let resultTemp = self.newValue()
+            var extractLine = String.from("  ")
+            extractLine.push(resultTemp.view())
+            extractLine.push(" = extractvalue {{ ")
+            extractLine.push(ty.view())
+            extractLine.push(", i1 }} ")
+            extractLine.push(overflowTemp.view())
+            extractLine.push(", 0")
+            self.emitLine(extractLine.view())
+            let flagTemp = self.newValue()
+            var flagLine = String.from("  ")
+            flagLine.push(flagTemp.view())
+            flagLine.push(" = extractvalue {{ ")
+            flagLine.push(ty.view())
+            flagLine.push(", i1 }} ")
+            flagLine.push(overflowTemp.view())
+            flagLine.push(", 1")
+            self.emitLine(flagLine.view())
+            let split = self.splitCounter
+            self.splitCounter += 1
+            var panicLabel = String.from("bb")
+            panicLabel.pushFormat(self.state.currentBlock)
+            panicLabel.push(".ov")
+            panicLabel.pushFormat(split)
+            var okLabel = String.from("bb")
+            okLabel.pushFormat(self.state.currentBlock)
+            okLabel.push(".ok")
+            okLabel.pushFormat(split)
+            var branchLine = String.from("  br i1 ")
+            branchLine.push(flagTemp.view())
+            branchLine.push(", label %")
+            branchLine.push(panicLabel.view())
+            branchLine.push(", label %")
+            branchLine.push(okLabel.view())
+            self.emitLine(branchLine.view())
+            self.functionOut.push(panicLabel.view())
+            self.functionOut.push(":\n")
+            self.emitPanicCall()
+            self.functionOut.push("  unreachable\n")
+            self.functionOut.push(okLabel.view())
+            self.functionOut.push(":\n")
+            return move resultTemp
+        }
+        if op == HirBinaryOp.AddWrapping || op == HirBinaryOp.SubtractWrapping || op == HirBinaryOp.MultiplyWrapping {
+            var opText = "add"
+            if op == HirBinaryOp.SubtractWrapping {
+                opText = "sub"
+            } else if op == HirBinaryOp.MultiplyWrapping {
+                opText = "mul"
+            }
+            let temp = self.newValue()
+            var line = String.from("  ")
+            line.push(temp.view())
+            line.push(" = ")
+            line.push(opText)
+            line.push(" ")
+            line.push(ty.view())
+            line.push(" ")
+            line.push(leftToken.view())
+            line.push(", ")
+            line.push(rightToken.view())
+            self.emitLine(line.view())
+            return move temp
+        }
+        if op == HirBinaryOp.Divide || op == HirBinaryOp.Remainder {
+            if isFloat {
+                let opText = if op == HirBinaryOp.Divide { "fdiv" } else { "frem" }
+                let temp = self.newValue()
+                var line = String.from("  ")
+                line.push(temp.view())
+                line.push(" = ")
+                line.push(opText)
+                line.push(" ")
+                line.push(ty.view())
+                line.push(" ")
+                line.push(leftToken.view())
+                line.push(", ")
+                line.push(rightToken.view())
+                self.emitLine(line.view())
+                return move temp
+            }
+            var opText = "udiv"
+            if signed {
+                if op == HirBinaryOp.Divide {
+                    opText = "sdiv"
+                } else {
+                    opText = "srem"
+                }
+            } else if op == HirBinaryOp.Remainder {
+                opText = "urem"
+            }
+            let temp = self.newValue()
+            var line = String.from("  ")
+            line.push(temp.view())
+            line.push(" = ")
+            line.push(opText)
+            line.push(" ")
+            line.push(ty.view())
+            line.push(" ")
+            line.push(leftToken.view())
+            line.push(", ")
+            line.push(rightToken.view())
+            self.emitLine(line.view())
+            return move temp
+        }
+        if op == HirBinaryOp.LogicalAnd || op == HirBinaryOp.LogicalOr {
+            var opText = "and"
+            if op == HirBinaryOp.LogicalOr {
+                opText = "or"
+            }
+            let temp = self.newValue()
+            var line = String.from("  ")
+            line.push(temp.view())
+            line.push(" = ")
+            line.push(opText)
+            line.push(" ")
+            line.push(ty.view())
+            line.push(" ")
+            line.push(leftToken.view())
+            line.push(", ")
+            line.push(rightToken.view())
+            self.emitLine(line.view())
+            return move temp
+        }
+        if op == HirBinaryOp.BitAnd || op == HirBinaryOp.BitOr || op == HirBinaryOp.BitXor {
+            var opText = "and"
+            if op == HirBinaryOp.BitOr {
+                opText = "or"
+            } else if op == HirBinaryOp.BitXor {
+                opText = "xor"
+            }
+            let temp = self.newValue()
+            var line = String.from("  ")
+            line.push(temp.view())
+            line.push(" = ")
+            line.push(opText)
+            line.push(" ")
+            line.push(ty.view())
+            line.push(" ")
+            line.push(leftToken.view())
+            line.push(", ")
+            line.push(rightToken.view())
+            self.emitLine(line.view())
+            return move temp
+        }
+        if op == HirBinaryOp.ShiftLeft || op == HirBinaryOp.ShiftRight {
+            var opText = "shl"
+            if op == HirBinaryOp.ShiftRight {
+                if signed {
+                    opText = "ashr"
+                } else {
+                    opText = "lshr"
+                }
+            }
+            let temp = self.newValue()
+            var line = String.from("  ")
+            line.push(temp.view())
+            line.push(" = ")
+            line.push(opText)
+            line.push(" ")
+            line.push(ty.view())
+            line.push(" ")
+            line.push(leftToken.view())
+            line.push(", ")
+            line.push(rightToken.view())
+            self.emitLine(line.view())
+            return move temp
+        }
+        if op == HirBinaryOp.Equal || op == HirBinaryOp.NotEqual || op == HirBinaryOp.Less ||
+            op == HirBinaryOp.LessEqual || op == HirBinaryOp.Greater || op == HirBinaryOp.GreaterEqual {
+            var predicate = "eq"
+            if isFloat {
+                if op == HirBinaryOp.Equal {
+                    predicate = "oeq"
+                } else if op == HirBinaryOp.NotEqual {
+                    predicate = "une"
+                } else if op == HirBinaryOp.Less {
+                    predicate = "olt"
+                } else if op == HirBinaryOp.LessEqual {
+                    predicate = "ole"
+                } else if op == HirBinaryOp.Greater {
+                    predicate = "ogt"
+                } else {
+                    predicate = "oge"
+                }
+                let temp = self.newValue()
+                var line = String.from("  ")
+                line.push(temp.view())
+                line.push(" = fcmp ")
+                line.push(predicate)
+                line.push(" ")
+                line.push(ty.view())
+                line.push(" ")
+                line.push(leftToken.view())
+                line.push(", ")
+                line.push(rightToken.view())
+                self.emitLine(line.view())
+                return move temp
+            }
+            if op == HirBinaryOp.Equal {
+                predicate = "eq"
+            } else if op == HirBinaryOp.NotEqual {
+                predicate = "ne"
+            } else if op == HirBinaryOp.Less {
+                if signed {
+                    predicate = "slt"
+                } else {
+                    predicate = "ult"
+                }
+            } else if op == HirBinaryOp.LessEqual {
+                if signed {
+                    predicate = "sle"
+                } else {
+                    predicate = "ule"
+                }
+            } else if op == HirBinaryOp.Greater {
+                if signed {
+                    predicate = "sgt"
+                } else {
+                    predicate = "ugt"
+                }
+            } else {
+                if signed {
+                    predicate = "sge"
+                } else {
+                    predicate = "uge"
+                }
+            }
+            let temp = self.newValue()
+            var line = String.from("  ")
+            line.push(temp.view())
+            line.push(" = icmp ")
+            line.push(predicate)
+            line.push(" ")
+            line.push(ty.view())
+            line.push(" ")
+            line.push(leftToken.view())
+            line.push(", ")
+            line.push(rightToken.view())
+            self.emitLine(line.view())
+            return move temp
+        }
+        let temp = self.newValue()
+        var line = String.from("  ")
+        line.push(temp.view())
+        line.push(" = add ")
+        line.push(ty.view())
+        line.push(" ")
+        line.push(leftToken.view())
+        line.push(", ")
+        line.push(rightToken.view())
+        self.emitLine(line.view())
+        return move temp
+    }
+
+    fun overflowIntrinsicName(self, op: HirBinaryOp, signed: Bool, tyText: Text) -> String {
+        var name = String.from("llvm.")
+        if signed {
+            if op == HirBinaryOp.Add {
+                name.push("sadd")
+            } else if op == HirBinaryOp.Subtract {
+                name.push("ssub")
+            } else {
+                name.push("smul")
+            }
+        } else {
+            if op == HirBinaryOp.Add {
+                name.push("uadd")
+            } else if op == HirBinaryOp.Subtract {
+                name.push("usub")
+            } else {
+                name.push("umul")
+            }
+        }
+        name.push(".with.overflow.")
+        name.push(tyText)
+        return move name
+    }
+
+    fun ensureIntrinsic(mut self, intrinsicName: Text, tyText: Text) {
+        var line = String.from("declare {{ ")
+        line.push(tyText)
+        line.push(", i1 }} @")
+        line.push(intrinsicName)
+        line.push("(")
+        line.push(tyText)
+        line.push(", ")
+        line.push(tyText)
+        line.push(")")
+        self.declareIfMissing(intrinsicName, line.view())
+    }
+
+    fun emitPanicCall(mut self) {
+        self.emitLine("  call void @zeno_rt_panic_abort(ptr @zeno.panic.info)")
+    }
+
+    fun emitLenValue(mut self, rvalue: MirRvalue, destType: HirTypeId) -> String {
+        if rvalue.operand.kind == MirOperandKind.Constant && rvalue.operand.constant.typeId != noHirType &&
+            rvalue.operand.constant.kind == .Unit {
+            let queried = rvalue.operand.constant.typeId
+            var sizeValue = self.typeSize(queried)
+            if rvalue.discriminant == 1 {
+                sizeValue = self.typeAlign(queried)
+            }
+            var out = String.withCapacity(24)
+            out.pushFormat(sizeValue)
+            return move out
+        }
+        let operandType = self.operandTypeId(rvalue.operand, destType)
+        if operandType != noHirType && operandType < self.hir.types.len() &&
+            self.hir.typeAt(operandType).kind == HirTypeKind.Array {
+            let count = self.hir.typeAt(operandType).arrayLength
+            var out = String.withCapacity(24)
+            out.pushFormat(count)
+            return move out
+        }
+        let ptrToken = self.emitOperandPointer(rvalue.operand)
+        let temp = self.newValue()
+        var line = String.from("  ")
+        line.push(temp.view())
+        line.push(" = getelementptr inbounds i8, ptr ")
+        line.push(ptrToken.view())
+        line.push(", i64 8")
+        self.emitLine(line.view())
+        let lenTemp = self.newValue()
+        var lenLine = String.from("  ")
+        lenLine.push(lenTemp.view())
+        lenLine.push(" = load i64, ptr ")
+        lenLine.push(temp.view())
+        lenLine.push(", align 8")
+        self.emitLine(lenLine.view())
+        return move lenTemp
+    }
+
+    fun emitDiscriminantValue(mut self, operand: MirOperand, destType: HirTypeId) -> String {
+        let ptrToken = self.emitOperandPointer(operand)
+        let operandType = self.operandTypeId(operand, destType)
+        let enumTy = self.typeString(operandType)
+        let tagPtr = self.newValue()
+        var line = String.from("  ")
+        line.push(tagPtr.view())
+        line.push(" = getelementptr inbounds ")
+        line.push(enumTy.view())
+        line.push(", ptr ")
+        line.push(ptrToken.view())
+        line.push(", i32 0, i32 0")
+        self.emitLine(line.view())
+        let tagTemp = self.newValue()
+        var tagLine = String.from("  ")
+        tagLine.push(tagTemp.view())
+        tagLine.push(" = load i32, ptr ")
+        tagLine.push(tagPtr.view())
+        tagLine.push(", align 4")
+        self.emitLine(tagLine.view())
+        if self.typeString(destType).view() == "i32" {
+            return move tagTemp
+        }
+        let intType = self.findIntTypeId()
+        if intType == noHirType {
+            return move tagTemp
+        }
+        return self.emitCastValue(tagTemp.view(), intType, destType)
+    }
+
+    fun findIntTypeId(self) -> HirTypeId {
+        for i in 0..self.hir.types.len() {
+            let ty = self.hir.types.at(i)
+            if ty.kind == HirTypeKind.Primitive && ty.primitive == .I32 {
+                return ty.id
+            }
+        }
+        return noHirType
+    }
+
+    fun emitOperandPointer(mut self, operand: MirOperand) -> String {
+        if operand.kind == MirOperandKind.Copy || operand.kind == MirOperandKind.Move {
+            return self.emitPlacePointer(operand.place)
+        }
+        if operand.kind == MirOperandKind.Constant && operand.constant.kind == .String {
+            let index = self.internString(operand.constant.stringValue.view())
+            var token = String.from("@.str.")
+            token.pushFormat(index)
+            return move token
+        }
+        let token = self.emitOperandValue(operand, noHirType)
+        return move token
+    }
+
+    fun emitAggregateAssign(mut self, destination: MirPlace, rvalue: MirRvalue) {
+        let destType = self.placeType(destination)
+        let destPtr = self.emitPlacePointer(destination)
+        let kind = rvalue.aggregateKind
+        if kind == MirAggregateKind.DynFatPtr {
+            for i in 0..rvalue.fields.len() {
+                let fieldType = if i == 0 { self.ptrTypeId() } else { self.ptrTypeId() }
+                let fieldToken = self.emitOperandValue(rvalue.fields.at(i), fieldType)
+                let gep = self.newValue()
+                var line = String.from("  ")
+                line.push(gep.view())
+                line.push(" = getelementptr inbounds {{ ptr, ptr }}, ptr ")
+                line.push(destPtr.view())
+                line.push(", i32 0, i32 ")
+                line.pushFormat(i)
+                self.emitLine(line.view())
+                var storeLine = String.from("  store ptr ")
+                storeLine.push(fieldToken.view())
+                storeLine.push(", ptr ")
+                storeLine.push(gep.view())
+                self.emitLine(storeLine.view())
+            }
+            return
+        }
+        if kind == MirAggregateKind.EnumVariant {
+            let enumTy = self.typeString(destType)
+            let tagPtr = self.newValue()
+            var tagPtrLine = String.from("  ")
+            tagPtrLine.push(tagPtr.view())
+            tagPtrLine.push(" = getelementptr inbounds ")
+            tagPtrLine.push(enumTy.view())
+            tagPtrLine.push(", ptr ")
+            tagPtrLine.push(destPtr.view())
+            tagPtrLine.push(", i32 0, i32 0")
+            self.emitLine(tagPtrLine.view())
+            var tagStore = String.from("  store i32 ")
+            tagStore.pushFormat(rvalue.variantIndex)
+            tagStore.push(", ptr ")
+            tagStore.push(tagPtr.view())
+            self.emitLine(tagStore.view())
+            let declId = if rvalue.declId != noHirDecl { rvalue.declId } else { self.declIdOfType(destType) }
+            var fieldTypes = Vec::<HirTypeId>.withCapacity(rvalue.fields.len())
+            self.collectVariantFieldTypes(declId, rvalue.variantIndex as USize, rvalue.fields.len(), mut fieldTypes)
+            for i in 0..rvalue.fields.len() {
+                let fieldType = fieldTypes.at(i)
+                let fieldText = self.typeString(fieldType)
+                let fieldToken = self.emitOperandValue(rvalue.fields.at(i), fieldType)
+                let offset = self.enumPayloadFieldOffset(destType, rvalue.variantIndex as USize, i)
+                let payloadPtr = self.newValue()
+                var payloadLine = String.from("  ")
+                payloadLine.push(payloadPtr.view())
+                payloadLine.push(" = getelementptr inbounds i8, ptr ")
+                payloadLine.push(destPtr.view())
+                payloadLine.push(", i64 ")
+                payloadLine.pushFormat(offset)
+                self.emitLine(payloadLine.view())
+                var fieldStore = String.from("  store ")
+                fieldStore.push(fieldText.view())
+                fieldStore.push(" ")
+                fieldStore.push(fieldToken.view())
+                fieldStore.push(", ptr ")
+                fieldStore.push(payloadPtr.view())
+                fieldStore.push(", align ")
+                fieldStore.pushFormat(self.typeAlign(fieldType))
+                self.emitLine(fieldStore.view())
+            }
+            return
+        }
+        let aggregateTy = self.typeString(destType)
+        if kind == MirAggregateKind.Closure && aggregateTy.view() == "ptr" {
+            self.emitStoreValue(destination, destType, "null")
+            return
+        }
+        if kind == MirAggregateKind.Struct && rvalue.fields.len() > 0 {
+            let structDeclId = if rvalue.declId != noHirDecl { rvalue.declId } else { self.declIdOfType(destType) }
+            if structDeclId != noHirDecl && structDeclId < self.hir.decls.len() {
+                if self.hir.decls.at(structDeclId).fields.len() == 0 {
+                    self.emitStoreValue(destination, destType, "zeroinitializer")
+                    return
+                }
+            }
+        }
+        let fieldCount = rvalue.fields.len()
+        for i in 0..fieldCount {
+            let fieldType = self.aggregateFieldType(destType, kind, rvalue.declId, i)
+            let fieldToken = self.emitOperandValue(rvalue.fields.at(i), fieldType)
+            let gep = self.newValue()
+            var line = String.from("  ")
+            line.push(gep.view())
+            line.push(" = getelementptr inbounds ")
+            line.push(aggregateTy.view())
+            line.push(", ptr ")
+            line.push(destPtr.view())
+            line.push(", i32 0, i32 ")
+            line.pushFormat(i)
+            self.emitLine(line.view())
+            var storeLine = String.from("  store ")
+            let fieldText = self.typeString(fieldType)
+            storeLine.push(fieldText.view())
+            storeLine.push(" ")
+            storeLine.push(fieldToken.view())
+            storeLine.push(", ptr ")
+            storeLine.push(gep.view())
+            storeLine.push(", align ")
+            storeLine.pushFormat(self.typeAlign(fieldType))
+            self.emitLine(storeLine.view())
+        }
+    }
+
+    fun ptrTypeId(self) -> HirTypeId {
+        return noHirType
+    }
+
+    fun collectVariantFieldTypes(mut self, declId: HirDeclId, variantIndex: USize, count: USize, mut out: Vec<HirTypeId>) {
+        var got = false
+        if declId != noHirDecl && declId < self.hir.decls.len() {
+            let decl = self.hir.decl(declId)
+            if variantIndex < decl.variants.len() {
+                let variant = decl.variants.at(variantIndex)
+                for i in 0..count {
+                    if i < variant.fields.len() {
+                        out.push(variant.fields.at(i).typeId)
+                    } else {
+                        out.push(noHirType)
+                    }
+                }
+                got = true
+            }
+        }
+        if !got {
+            for i in 0..count {
+                out.push(noHirType)
+            }
+        }
+    }
+
+    fun aggregateFieldType(self, typeId: HirTypeId, kind: MirAggregateKind, declId: HirDeclId, index: USize) -> HirTypeId {
+        if kind == MirAggregateKind.Struct {
+            if declId != noHirDecl && declId < self.hir.decls.len() {
+                let decl = self.hir.decl(declId)
+                if index < decl.fields.len() {
+                    return decl.fields.at(index).typeId
+                }
+            }
+        }
+        if kind == MirAggregateKind.Tuple {
+            if typeId != noHirType && typeId < self.hir.types.len() {
+                let ty = self.hir.typeAt(typeId)
+                if index < ty.elements.len() {
+                    return ty.elements.at(index)
+                }
+                if ty.innerType != noHirType {
+                    return ty.innerType
+                }
+            }
+        }
+        if kind == MirAggregateKind.Array {
+            return self.arrayElementType(typeId)
+        }
+        return noHirType
+    }
+
+    fun emitBorrowAssign(mut self, destination: MirPlace, rvalue: MirRvalue) {
+        let destType = self.placeType(destination)
+        let ptrToken = self.emitPlacePointer(clonePlace(rvalue.place))
+        let destStr = self.typeString(destType)
+        if destStr.view() == "ptr" {
+            self.emitStoreValue(destination, destType, ptrToken.view())
+            return
+        }
+        if destStr.view() == "{{ ptr, i64 }}" {
+            let temp = self.newValue()
+            var line = String.from("  ")
+            line.push(temp.view())
+            line.push(" = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
+            line.push(ptrToken.view())
+            line.push(", 0")
+            self.emitLine(line.view())
+            let temp2 = self.newValue()
+            let sliceLength = self.sliceLengthOfPlace(rvalue.place)
+            var line2 = String.from("  ")
+            line2.push(temp2.view())
+            line2.push(" = insertvalue {{ ptr, i64 }} ")
+            line2.push(temp.view())
+            line2.push(", i64 ")
+            line2.pushFormat(sliceLength)
+            line2.push(", 1")
+            self.emitLine(line2.view())
+            self.emitStoreValue(destination, destType, temp2.view())
+            return
+        }
+        let value = self.emitLoadPlace(clonePlace(rvalue.place))
+        self.emitStoreValue(destination, destType, value.view())
+    }
+
+    fun sliceLengthOfPlace(self, place: MirPlace) -> USize {
+        let placeTypeId = self.placeType(place)
+        if placeTypeId != noHirType && placeTypeId < self.hir.types.len() {
+            let ty = self.hir.typeAt(placeTypeId)
+            if ty.kind == HirTypeKind.Array {
+                return ty.arrayLength as USize
+            }
+        }
+        return 0
+    }
+}
+
+// ============================================================================
+// Part 7: Terminator emission
+// ============================================================================
+
+impl LlvmEmitter {
+    fun blockTarget(edge: MirEdge) -> String {
+        var out = String.from("bb")
+        out.pushFormat(edge.target)
+        return move out
+    }
+
+    fun emitTerminator(mut self, term: MirTerminator, blockId: MirBlockId) {
+        match term.kind {
+            .Goto => {
+                if term.next.target == noMirBlock || term.next.target >= self.mir.function(self.state.mirFnId).blocks.len() {
+                    self.emitLine("  unreachable")
+                } else {
+                    var line = String.from("  br label %bb")
+                    line.pushFormat(term.next.target)
+                    self.emitLine(line.view())
+                }
+            }
+            .SwitchInt => {
+                self.emitSwitchTerminator(term)
+            }
+            .Call => {
+                self.emitCallTerminator(term, false)
+            }
+            .IndirectCall => {
+                self.emitCallTerminator(term, true)
+            }
+            .DynamicCall => {
+                self.emitDynamicCallTerminator(term)
+            }
+            .Return => {
+                self.emitReturnTerminator()
+            }
+            .Drop => {
+                self.emitDropTerminator(term, blockId)
+            }
+            .Panic => {
+                if self.options.abortOnPanic {
+                    self.emitLine("  call void @zeno_rt_panic_abort(ptr @zeno.panic.info)")
+                } else {
+                    self.emitLine("  call void @zeno_stage0_panic_trap(ptr @zeno.panic.info)")
+                }
+                self.emitLine("  unreachable")
+            }
+            .Unreachable => {
+                self.emitLine("  unreachable")
+            }
+        }
+    }
+
+    fun emitSwitchTerminator(mut self, term: MirTerminator) {
+        let discType = self.operandTypeId(term.discriminant, noHirType)
+        let discToken = self.emitOperandValue(term.discriminant, discType)
+        let ty = self.typeString(discType)
+        var otherwiseLabel = String.from("bb")
+        if term.otherwise.target == noMirBlock {
+            otherwiseLabel.push("0")
+        } else {
+            otherwiseLabel.pushFormat(term.otherwise.target)
+        }
+        if term.targets.len() == 0 {
+            var line = String.from("  br label %")
+            line.push(otherwiseLabel.view())
+            self.emitLine(line.view())
+            return
+        }
+        var line = String.from("  switch ")
+        line.push(ty.view())
+        line.push(" ")
+        line.push(discToken.view())
+        line.push(", label %")
+        line.push(otherwiseLabel.view())
+        line.push(" [ ")
+        for i in 0..term.targets.len() {
+            if i != 0 {
+                line.push(", ")
+            }
+            let target = term.targets.at(i)
+            line.push(ty.view())
+            line.push(" ")
+            if ty.view() == "i1" {
+                if target.value != 0 {
+                    line.push("1")
+                } else {
+                    line.push("0")
+                }
+            } else {
+                line.push(self.scalarToValueString(target.value).view())
+            }
+            line.push(", label %bb")
+            line.pushFormat(target.target.target)
+        }
+        line.push(" ]")
+        self.emitLine(line.view())
+    }
+
+    fun emitCallTerminator(mut self, term: MirTerminator, indirect: Bool) {
+        var returnType = noHirType
+        if term.hasDestination && term.destination.local != noMirLocal {
+            returnType = self.localType(term.destination.local)
+        }
+        var callText = String.from("")
+        if !indirect && term.callee.kind == MirOperandKind.Function {
+            let symbol = self.functionSymbolOfHir(term.callee.fnId)
+            let ref = llvmGlobalRef(symbol.view())
+            var paramTypes = Vec::<HirTypeId>.withCapacity(term.args.len())
+            var paramPassByPtr = Vec::<Bool>.withCapacity(term.args.len())
+            let hasHirFn = term.callee.fnId != noHirFn && term.callee.fnId < self.hir.functions.len()
+            if hasHirFn {
+                let func = self.hir.function(term.callee.fnId)
+                returnType = func.returnType
+                for i in 0..term.args.len() {
+                    if i < func.params.len() {
+                        let param = func.params.at(i)
+                        paramTypes.push(param.typeId)
+                        let passPtr = param.access == HirAccessMode.BorrowMutable ||
+                            param.access == HirAccessMode.Write ||
+                            param.access == HirAccessMode.ReadWrite
+                        paramPassByPtr.push(passPtr)
+                    } else {
+                        paramTypes.push(noHirType)
+                        paramPassByPtr.push(false)
+                    }
+                }
+            } else {
+                for i in 0..term.args.len() {
+                    paramTypes.push(noHirType)
+                    paramPassByPtr.push(false)
+                }
+            }
+            var argText = String.withCapacity(64)
+            for i in 0..term.args.len() {
+                if i != 0 {
+                    argText.push(", ")
+                }
+                let arg = term.args.at(i)
+                let argType = paramTypes.at(i)
+                if paramPassByPtr.at(i) {
+                    argText.push("ptr ")
+                    argText.push(self.emitPassByPtrArgument(arg).view())
+                } else if argType != noHirType {
+                    let token = self.emitOperandValue(arg, argType)
+                    argText.push(self.typeString(argType).view())
+                    argText.push(" ")
+                    argText.push(token.view())
+                } else {
+                    let inferred = self.operandTypeId(arg, noHirType)
+                    let token = self.emitOperandValue(arg, inferred)
+                    argText.push(self.typeString(inferred).view())
+                    argText.push(" ")
+                    argText.push(token.view())
+                }
+            }
+            let retText = self.returnTypeString(returnType)
+            callText = String.from("call ")
+            callText.push(retText.view())
+            callText.push(" ")
+            callText.push(ref.view())
+            callText.push("(")
+            callText.push(argText.view())
+            callText.push(")")
+        } else {
+            let calleeToken = self.emitOperandValue(term.callee, noHirType)
+            var argText = String.withCapacity(64)
+            for i in 0..term.args.len() {
+                if i != 0 {
+                    argText.push(", ")
+                }
+                let arg = term.args.at(i)
+                let argType = self.operandTypeId(arg, noHirType)
+                let token = self.emitOperandValue(arg, argType)
+                argText.push(self.typeString(argType).view())
+                argText.push(" ")
+                argText.push(token.view())
+            }
+            let retText = self.returnTypeString(returnType)
+            callText = String.from("call ")
+            callText.push(retText.view())
+            callText.push(" ")
+            callText.push(calleeToken.view())
+            callText.push("(")
+            callText.push(argText.view())
+            callText.push(")")
+        }
+        let retText = self.returnTypeString(returnType)
+        if retText.view() == "void" {
+            var line = String.from("  ")
+            line.push(callText.view())
+            self.emitLine(line.view())
+        } else {
+            let resultTemp = self.newValue()
+            var line = String.from("  ")
+            line.push(resultTemp.view())
+            line.push(" = ")
+            line.push(callText.view())
+            self.emitLine(line.view())
+            if term.hasDestination && term.destination.local != noMirLocal {
+                let destType = self.placeType(term.destination)
+                let casted = self.emitCastValue(resultTemp.view(), returnType, destType)
+                self.emitStoreValue(term.destination, destType, casted.view())
+            }
+        }
+        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+            var line = String.from("  br label %bb")
+            line.pushFormat(term.next.target)
+            self.emitLine(line.view())
+        }
+    }
+
+    fun emitPassByPtrArgument(mut self, arg: MirOperand) -> String {
+        if arg.kind == MirOperandKind.Copy || arg.kind == MirOperandKind.Move {
+            return self.emitPlacePointer(clonePlace(arg.place))
+        }
+        let valueType = self.operandTypeId(arg, noHirType)
+        let valueToken = self.emitOperandValue(arg, valueType)
+        let slot = self.newValue()
+        let ty = self.typeString(valueType)
+        var line = String.from("  ")
+        line.push(slot.view())
+        line.push(" = alloca ")
+        line.push(ty.view())
+        self.emitLine(line.view())
+        var storeLine = String.from("  store ")
+        storeLine.push(ty.view())
+        storeLine.push(" ")
+        storeLine.push(valueToken.view())
+        storeLine.push(", ptr ")
+        storeLine.push(slot.view())
+        self.emitLine(storeLine.view())
+        return move slot
+    }
+
+    fun emitDynamicCallTerminator(mut self, term: MirTerminator) {
+        let fatToken = self.emitOperandValue(term.callee, noHirType)
+        let dataToken = self.newValue()
+        var dataLine = String.from("  ")
+        dataLine.push(dataToken.view())
+        dataLine.push(" = extractvalue {{ ptr, ptr }} ")
+        dataLine.push(fatToken.view())
+        dataLine.push(", 0")
+        self.emitLine(dataLine.view())
+        let vtableToken = self.newValue()
+        var vtableLine = String.from("  ")
+        vtableLine.push(vtableToken.view())
+        vtableLine.push(" = extractvalue {{ ptr, ptr }} ")
+        vtableLine.push(fatToken.view())
+        vtableLine.push(", 1")
+        self.emitLine(vtableLine.view())
+        let slotPtr = self.newValue()
+        var slotLine = String.from("  ")
+        slotLine.push(slotPtr.view())
+        slotLine.push(" = getelementptr inbounds ptr, ptr ")
+        slotLine.push(vtableToken.view())
+        slotLine.push(", i64 ")
+        slotLine.pushFormat(term.vtableSlot)
+        self.emitLine(slotLine.view())
+        let methodToken = self.newValue()
+        var methodLine = String.from("  ")
+        methodLine.push(methodToken.view())
+        methodLine.push(" = load ptr, ptr ")
+        methodLine.push(slotPtr.view())
+        self.emitLine(methodLine.view())
+        var returnType = noHirType
+        if term.hasDestination && term.destination.local != noMirLocal {
+            returnType = self.localType(term.destination.local)
+        }
+        var argText = String.from("ptr ")
+        argText.push(dataToken.view())
+        for i in 0..term.args.len() {
+            argText.push(", ")
+            let arg = term.args.at(i)
+            let argType = self.operandTypeId(arg, noHirType)
+            let token = self.emitOperandValue(arg, argType)
+            argText.push(self.typeString(argType).view())
+            argText.push(" ")
+            argText.push(token.view())
+        }
+        let retText = self.returnTypeString(returnType)
+        if retText.view() == "void" {
+            var line = String.from("  call void ")
+            line.push(methodToken.view())
+            line.push("(")
+            line.push(argText.view())
+            line.push(")")
+            self.emitLine(line.view())
+        } else {
+            let resultTemp = self.newValue()
+            var line = String.from("  ")
+            line.push(resultTemp.view())
+            line.push(" = call ")
+            line.push(retText.view())
+            line.push(" ")
+            line.push(methodToken.view())
+            line.push("(")
+            line.push(argText.view())
+            line.push(")")
+            self.emitLine(line.view())
+            if term.hasDestination && term.destination.local != noMirLocal {
+                let destType = self.placeType(term.destination)
+                let casted = self.emitCastValue(resultTemp.view(), returnType, destType)
+                self.emitStoreValue(term.destination, destType, casted.view())
+            }
+        }
+        if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
+            var line = String.from("  br label %bb")
+            line.pushFormat(term.next.target)
+            self.emitLine(line.view())
+        }
+    }
+
+    fun emitReturnTerminator(mut self) {
+        let retType = self.state.returnType
+        let retText = self.returnTypeString(retType)
+        if retText.view() == "void" {
+            self.emitLine("  ret void")
+            return
+        }
+        let retLocal = self.state.returnLocal
+        if retLocal == noMirLocal {
+            var zeroLine = String.from("  ret ")
+            zeroLine.push(retText.view())
+            zeroLine.push(" zeroinitializer")
+            self.emitLine(zeroLine.view())
+            return
+        }
+        let value = self.emitLoadLocal(retLocal)
+        var line = String.from("  ret ")
+        line.push(retText.view())
+        line.push(" ")
+        line.push(value.view())
+        self.emitLine(line.view())
+    }
+
+    fun emitDropTerminator(mut self, term: MirTerminator, blockId: MirBlockId) {
+        let nextTarget = term.next.target
+        if !term.hasDropFlag {
+            self.emitDropPlace(term.dropPlace, 0)
+            if nextTarget != noMirBlock && nextTarget < self.mir.function(self.state.mirFnId).blocks.len() {
+                var line = String.from("  br label %bb")
+                line.pushFormat(nextTarget)
+                self.emitLine(line.view())
+            } else {
+                self.emitLine("  unreachable")
+            }
+            return
+        }
+        let flagTemp = self.newValue()
+        var loadLine = String.from("  ")
+        loadLine.push(flagTemp.view())
+        loadLine.push(" = load i1, ptr %drop.")
+        loadLine.pushFormat(term.dropFlag)
+        self.emitLine(loadLine.view())
+        var dropLabel = String.from("bb")
+        dropLabel.pushFormat(blockId)
+        dropLabel.push(".drop")
+        var nextLabel = String.from("bb")
+        if nextTarget == noMirBlock {
+            nextLabel.push("0")
+        } else {
+            nextLabel.pushFormat(nextTarget)
+        }
+        var branchLine = String.from("  br i1 ")
+        branchLine.push(flagTemp.view())
+        branchLine.push(", label %")
+        branchLine.push(dropLabel.view())
+        branchLine.push(", label %")
+        branchLine.push(nextLabel.view())
+        self.emitLine(branchLine.view())
+        self.functionOut.push(dropLabel.view())
+        self.functionOut.push(":\n")
+        self.emitDropPlace(term.dropPlace, 0)
+        var tailLine = String.from("  br label %")
+        tailLine.push(nextLabel.view())
+        self.emitLine(tailLine.view())
+    }
+
+    fun emitDropPlace(mut self, place: MirPlace, depth: USize) {
+        if depth > 4 || place.local == noMirLocal {
+            return
+        }
+        let placeTypeId = self.placeType(place)
+        if placeTypeId == noHirType || placeTypeId >= self.hir.types.len() {
+            return
+        }
+        let ty = self.hir.typeAt(placeTypeId)
+        if ty.kind == HirTypeKind.Primitive {
+            if ty.primitive != .String {
+                return
+            }
+            let ptrToken = self.emitPlacePointer(place)
+            var line = String.from("  call void @zeno_stage0_string_buffer_drop(ptr ")
+            line.push(ptrToken.view())
+            line.push(")")
+            self.emitLine(line.view())
+            return
+        }
+        if ty.kind == HirTypeKind.Named {
+            let declId = ty.declId
+            if declId == noHirDecl || declId >= self.hir.decls.len() {
+                return
+            }
+            let decl = self.hir.decl(declId)
+            if decl.hasDestroyFn && decl.destroyFnId != noHirFn {
+                let symbol = self.functionSymbolOfHir(decl.destroyFnId)
+                let ref = llvmGlobalRef(symbol.view())
+                let ptrToken = self.emitPlacePointer(place)
+                var line = String.from("  call void ")
+                line.push(ref.view())
+                line.push("(ptr ")
+                line.push(ptrToken.view())
+                line.push(")")
+                self.emitLine(line.view())
+                return
+            }
+            match decl.builtinRole {
+                .Box | .Shared => {
+                    self.emitRuntimeDrop("zeno_stage0_box_drop", place)
+                }
+                .Vec | .Buffer => {
+                    self.emitRuntimeDrop("zeno_stage0_vector_drop", place)
+                }
+                .String => {
+                    self.emitRuntimeDrop("zeno_stage0_string_buffer_drop", place)
+                }
+                .Map => {
+                    self.emitRuntimeDrop("zeno_stage0_hash_map_drop", place)
+                }
+                .File => {
+                    let ptrToken = self.emitPlacePointer(place)
+                    var line = String.from("  call i32 @zeno_stage0_io_file_close(ptr ")
+                    line.push(ptrToken.view())
+                    line.push(")")
+                    self.emitLine(line.view())
+                }
+                .Slice | .MutSlice => {}
+                .Text => {}
+                .MapSlot | .Mutex | .MutexGuard | .TaskGroup | .ArenaAllocator | .Thread => {}
+                .Option | .Result => {}
+                .None | .Table => {}
+            }
+            if decl.kind == HirDeclKind.Struct && decl.fields.len() > 0 && !decl.hasDestroyFn {
+                for f in 0..decl.fields.len() {
+                    let fieldType = decl.fields.at(f).typeId
+                    if !self.typeMayOwn(fieldType) {
+                        continue
+                    }
+                    let fieldPlace = projectFieldPlace(place, f, fieldType)
+                    self.emitDropPlace(fieldPlace, depth + 1)
+                }
+            }
+            return
+        }
+    }
+
+    fun typeMayOwn(self, typeId: HirTypeId) -> Bool {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return false
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.isCopy {
+            return false
+        }
+        return true
+    }
+
+    fun emitRuntimeDrop(mut self, symbol: Text, place: MirPlace) {
+        let ptrToken = self.emitPlacePointer(place)
+        var line = String.from("  call void @")
+        line.push(symbol)
+        line.push("(ptr ")
+        line.push(ptrToken.view())
+        line.push(")")
+        self.emitLine(line.view())
+    }
+}
+
+// ============================================================================
+// Part 8: Module assembly, main wrapper, and public entry point
+// ============================================================================
+
+impl LlvmEmitter {
+    fun emitRuntimeWrappers(mut self) {
+        self.functionOut.push("define void @zeno_rt_env_init(i32 %argc, ptr %argv) {{\n")
+        self.functionOut.push("entry:\n")
+        self.functionOut.push("  call void @zeno_stage0_env_init(i32 %argc, ptr %argv)\n")
+        self.functionOut.push("  ret void\n}}\n\n")
+        self.functionOut.push("define void @zeno_rt_panic_abort(ptr %info) {{\n")
+        self.functionOut.push("entry:\n")
+        self.functionOut.push("  call void @zeno_stage0_panic_abort(ptr %info)\n")
+        self.functionOut.push("  unreachable\n}}\n\n")
+    }
+
+    fun emitNativeMainWrapper(mut self) {
+        if !self.mir.hasEntryFn || self.mir.entryFn == noMirFn || self.mir.entryFn >= self.mir.functions.len() {
+            return
+        }
+        let entryId = self.mir.entryFn
+        let symbol = self.functionSymbolOfMir(entryId)
+        let ref = llvmGlobalRef(symbol.view())
+        let returnLocal = self.findReturnLocal(self.mir.functions.at(entryId))
+        var returnType = noHirType
+        if returnLocal != noMirLocal {
+            returnType = self.mir.functions.at(entryId).local(returnLocal).typeId
+        }
+        let retText = self.returnTypeString(returnType)
+        self.functionOut.push("define i32 @main(i32 %argc, ptr %argv) {{\n")
+        self.functionOut.push("entry:\n")
+        self.functionOut.push("  call void @zeno_rt_env_init(i32 %argc, ptr %argv)\n")
+        if retText.view() == "void" {
+            self.functionOut.push("  call void ")
+            self.functionOut.push(ref.view())
+            self.functionOut.push("()\n")
+            self.functionOut.push("  ret i32 0\n")
+        } else {
+            self.functionOut.push("  %zeno.result = call ")
+            self.functionOut.push(retText.view())
+            self.functionOut.push(" ")
+            self.functionOut.push(ref.view())
+            self.functionOut.push("()\n")
+            if retText.view() == "i32" {
+                self.functionOut.push("  ret i32 %zeno.result\n")
+            } else if retText.view() == "i1" {
+                self.functionOut.push("  %zeno.exit = zext i1 %zeno.result to i32\n  ret i32 %zeno.exit\n")
+            } else if retText.view() == "i8" || retText.view() == "i16" {
+                self.functionOut.push("  %zeno.exit = zext ")
+                self.functionOut.push(retText.view())
+                self.functionOut.push(" %zeno.result to i32\n")
+                self.functionOut.push("  ret i32 %zeno.exit\n")
+            } else if retText.view() == "i64" {
+                self.functionOut.push("  %zeno.exit = trunc i64 %zeno.result to i32\n  ret i32 %zeno.exit\n")
+            } else {
+                self.functionOut.push("  ret i32 0\n")
+            }
+        }
+        self.functionOut.push("}}\n\n")
+    }
+}
+
+pub fun emitLlvmIr(hir: HirModule, mir: MirModule, options: LlvmEmitOptions) -> LlvmEmitResult {
+    let span = mir.span
+    let header = String.withCapacity(4096)
+    let functionText = String.withCapacity(4096)
+    let diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    let placeholderState = EmittedFunctionState {
+        mirFnId: noMirFn,
+        hirFnId: noHirFn,
+        returnLocal: noMirLocal,
+        returnType: noHirType,
+        currentBlock: noMirBlock,
+        paramIndices: Vec::<USize>.withCapacity(0),
+    }
+    var emitter = LlvmEmitter {
+        hir: move hir,
+        mir: move mir,
+        options: move options,
+        diagnostics: move diagnostics,
+        headerOut: move header,
+        functionOut: move functionText,
+        strings: Vec::<String>.withCapacity(16),
+        exprStringIndex: Vec::<USize>.withCapacity(16),
+        extraDecls: Vec::<String>.withCapacity(8),
+        declaredSymbols: Vec::<String>.withCapacity(16),
+        tempCounter: 0,
+        splitCounter: 0,
+        state: move placeholderState,
+    }
+    emitter.collectStringLiterals()
+    emitter.emitTypeDefinitions()
+    emitter.emitStringConstants()
+    emitter.runtimeDeclarationLines()
+    emitter.runtimeHostOsDeclarationLines()
+    emitter.emitExternDeclarations()
+    emitter.emitVtables()
+    emitter.emitRuntimeWrappers()
+    emitter.emitAllFunctions()
+    emitter.emitNativeMainWrapper()
+
+    var ir = String.withCapacity(emitter.headerOut.len() + emitter.functionOut.len() + 256)
+    ir.push(emitter.headerOut.view())
+    for i in 0..emitter.extraDecls.len() {
+        ir.push(emitter.extraDecls.at(i).view())
+        ir.push("\n")
+    }
+    if emitter.extraDecls.len() > 0 {
+        ir.push("\n")
+    }
+    ir.push(emitter.functionOut.view())
+    let _ = span
+    return LlvmEmitResult {
+        ir: move ir,
+        diagnostics: move emitter.diagnostics,
+    }
+}
+
+// ============================================================================
+// Part 9: Examples
+// ============================================================================
+
+fun buildEmitDemoHir() -> HirModule {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    let i32Ty = hir.addType(makePrimitiveHirType(noHirType, span, .I32, true, .None))
+    let _ = hir.addType(makePrimitiveHirType(noHirType, span, .Bool, true, .None))
+    let textTy = hir.addType(makePrimitiveHirType(noHirType, span, .Text, true, .None))
+
+    var stringLit = emptyHirExpr(noHirExpr, span, textTy, .Literal)
+    stringLit.literal.kind = .String
+    stringLit.literal.stringValue = String.from("hello")
+    stringLit.literal.typeId = textTy
+    let _ = hir.addExpr(move stringLit)
+
+    var literal = emptyHirExpr(noHirExpr, span, i32Ty, .Literal)
+    literal.literal.kind = .Int
+    literal.literal.intValue = 7
+    literal.literal.typeId = i32Ty
+    let literalId = hir.addExpr(move literal)
+
+    var returnExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    returnExpr.lhs = literalId
+    let returnId = hir.addExpr(move returnExpr)
+
+    var returnStmt = HirStmt {
+        span: span,
+        kind: .Expr,
+        pattern: noHirPattern,
+        hasTypeAnnotation: false,
+        typeId: i32Ty,
+        expr: returnId,
+        isMutable: false,
+    }
+    var body = HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(1),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    }
+    body.statements.push(move returnStmt)
+    let bodyId = hir.addBody(move body)
+
+    var func = HirFunction {
+        id: noHirFn,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        name: String.from("main"),
+        qualifiedName: String.from("demo.main"),
+        llvmSymbol: String.from("demo.main"),
+        visibility: .Public,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: Vec::<HirParam>.withCapacity(0),
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        returnType: i32Ty,
+        hasBody: true,
+        bodyId: bodyId,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: false,
+        isDestroy: false,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+    }
+    let fnId = hir.addFunction(move func)
+    hir.hasEntryFn = true
+    hir.entryFnId = fnId
+    return move hir
+}
+
+fun emitDemoIrOnce() -> String {
+    let hirForMir = buildEmitDemoHir()
+    let lowerOptions = defaultMirLowerOptions()
+    let lowered = lowerHirToMir(move hirForMir, move lowerOptions)
+    if !lowered.accepted() {
+        return String.empty()
+    }
+    let hirForEmit = buildEmitDemoHir()
+    let emitOptions = defaultLlvmEmitOptions("aarch64-apple-darwin")
+    let emitted = emitLlvmIr(move hirForEmit, move lowered.module, move emitOptions)
+    if !emitted.accepted() {
+        return String.empty()
+    }
+    return move emitted.ir
+}
+
+example emitLlvmDeterministicModule {
+    let first = emitDemoIrOnce()
+    let second = emitDemoIrOnce()
+    expect first.len() > 0
+    expect first.view() == second.view()
+    let irText = first.view()
+    expect irText.startsWith("; Zeno Stage 1 LLVM module")
+    expect irText.contains("target triple = \"aarch64-apple-darwin\"")
+    expect irText.contains("define i32 @demo.main()")
+    expect irText.contains("define i32 @main(i32 %argc, ptr %argv)")
+    expect irText.contains("call void @zeno_rt_env_init(i32 %argc, ptr %argv)")
+    expect irText.contains("declare void @zeno_stage0_panic_abort(ptr)")
+    expect irText.contains("call i32 @demo.main()")
+    expect irText.contains("store i32 7, ptr %local.0")
+    expect irText.contains("@.str.0 = private unnamed_addr constant [6 x i8] c\"hello\\00\", align 1")
+}

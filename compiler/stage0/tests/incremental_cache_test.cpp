@@ -265,6 +265,111 @@ void testUnsupportedVersionIsMiss() {
          "replacement after version mismatch should be readable");
 }
 
+void testFullDiagnosticMetadataReplayOrder() {
+  TemporaryDirectory directory;
+  IncrementalCache cache(directory.path);
+  const auto cacheKey = key();
+  IncrementalCacheEntry original;
+  original.interfaceSummary = "package=app";
+  original.exitCode = 1;
+  IncrementalCacheDiagnostic later;
+  later.package = "b";
+  later.file = "src/b.zn";
+  later.offset = 10;
+  later.length = 3;
+  later.code = "E0201";
+  later.severity = "error";
+  later.stage = "sema";
+  later.message = "later diagnostic";
+  later.notes = {"second note"};
+  later.category = "resolve";
+  later.startLine = 4;
+  later.startColumn = 2;
+  later.endLine = 4;
+  later.endColumn = 5;
+  later.help = {"help later"};
+  later.isStaged = false;
+  IncrementalCacheDiagnostic first;
+  first.package = "a";
+  first.file = "src/a.zn";
+  first.offset = 4;
+  first.length = 1;
+  first.code = "E0102";
+  first.severity = "error";
+  first.stage = "resolve";
+  first.message = "first diagnostic";
+  first.category = "resolve";
+  first.startLine = 1;
+  first.startColumn = 3;
+  first.endLine = 1;
+  first.endColumn = 4;
+  first.isStaged = true;
+  first.feature = "diagnostic-order";
+  IncrementalCacheDiagnosticLabel label;
+  label.file = "src/a.zn";
+  label.offset = 0;
+  label.length = 2;
+  label.startLine = 1;
+  label.startColumn = 1;
+  label.endLine = 1;
+  label.endColumn = 3;
+  label.message = "label note";
+  first.labels.push_back(label);
+  IncrementalCacheDiagnostic sameOffsetEarlierCode;
+  sameOffsetEarlierCode.package = "a";
+  sameOffsetEarlierCode.file = "src/a.zn";
+  sameOffsetEarlierCode.offset = 4;
+  sameOffsetEarlierCode.length = 1;
+  sameOffsetEarlierCode.code = "E0101";
+  sameOffsetEarlierCode.severity = "error";
+  sameOffsetEarlierCode.stage = "resolve";
+  sameOffsetEarlierCode.message = "code ordering";
+  original.diagnostics = {later, first, sameOffsetEarlierCode};
+
+  const auto stored = cache.store(cacheKey, original);
+  expect(stored.accepted(), "metadata rich entry should store");
+  const auto hit = cache.lookup(cacheKey);
+  expect(hit.hit() && hit.entry.has_value(),
+         "metadata rich entry should hit after reopen");
+  expect(hit.entry->exitCode == 1, "entry exit code should round trip");
+  expect(hit.entry->diagnostics.size() == 3,
+         "all diagnostics should round trip");
+  expect(hit.entry->diagnostics[0].file == "src/a.zn" &&
+             hit.entry->diagnostics[0].offset == 4 &&
+             hit.entry->diagnostics[0].code == "E0101" &&
+             hit.entry->diagnostics[1].code == "E0102" &&
+             hit.entry->diagnostics[2].file == "src/b.zn",
+         "diagnostics should replay in package/file/offset/code order");
+  expect(hit.entry->diagnostics[1].category == "resolve" &&
+             hit.entry->diagnostics[1].startLine == 1 &&
+             hit.entry->diagnostics[1].startColumn == 3 &&
+             hit.entry->diagnostics[1].endColumn == 4 &&
+             hit.entry->diagnostics[1].isStaged &&
+             hit.entry->diagnostics[1].feature == "diagnostic-order" &&
+             hit.entry->diagnostics[1].labels.size() == 1 &&
+             hit.entry->diagnostics[1].labels[0].message == "label note",
+         "full diagnostic metadata should round trip exactly");
+
+  auto missingTrust = cacheKey;
+  missingTrust.trustFingerprint.clear();
+  const auto invalidLookup = cache.lookup(missingTrust);
+  expect(invalidLookup.status == IncrementalCacheLookupStatus::InvalidKey,
+         "missing trustFingerprint must return InvalidKey");
+  expect(invalidLookup.message.find("trust") != std::string::npos,
+         "missing trust rejection should mention trust");
+  expect(invalidLookup.fingerprint.empty(),
+         "invalid key should not produce a content address");
+  expect(cache.store(missingTrust, original).status ==
+             IncrementalCacheStoreStatus::InvalidKey,
+         "missing trustFingerprint must reject cache stores");
+
+  expect(incrementalCacheContentFingerprint("abc") ==
+             incrementalCacheContentFingerprint("abc") &&
+             incrementalCacheContentFingerprint("abc") !=
+                 incrementalCacheContentFingerprint("abd"),
+         "content fingerprints should be deterministic and content sensitive");
+}
+
 void testConcurrentProcessWriters() {
   TemporaryDirectory directory;
   const auto cacheKey = key();
@@ -319,6 +424,7 @@ int main() {
     testEverySingleInputInvalidates();
     testCorruptionDetectionAndRepair();
     testUnsupportedVersionIsMiss();
+    testFullDiagnosticMetadataReplayOrder();
     testConcurrentProcessWriters();
     std::cout << "incremental_cache_test: PASS\n";
     return 0;

@@ -49,8 +49,8 @@ if(BUILD_TESTING)
       list(APPEND zeno_llvm_hints "${llvm_dir}/../../../bin")
     endif()
   endforeach()
-  find_program(ZENO_LLVM_CLANG NAMES clang-21 clang
-    HINTS ${zeno_llvm_hints} /opt/homebrew/opt/llvm@21/bin /usr/local/opt/llvm@21/bin
+  find_program(ZENO_LLVM_CLANG NAMES clang-22 clang
+    HINTS ${zeno_llvm_hints} /opt/homebrew/opt/llvm@22/bin /usr/local/opt/llvm@22/bin
     REQUIRED)
   target_compile_definitions(zeno-stage0-core PRIVATE ZENO_LLVM_CLANG="${ZENO_LLVM_CLANG}")
   target_compile_definitions(zeno PRIVATE ZENO_LLVM_CLANG="${ZENO_LLVM_CLANG}")

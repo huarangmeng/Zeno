@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace zeno::stage0 {
@@ -30,6 +31,19 @@ struct IncrementalCacheKey {
   bool operator==(const IncrementalCacheKey &) const = default;
 };
 
+struct IncrementalCacheDiagnosticLabel {
+  std::string file;
+  std::uint64_t offset = 0;
+  std::uint64_t length = 0;
+  std::uint64_t startLine = 1;
+  std::uint64_t startColumn = 1;
+  std::uint64_t endLine = 1;
+  std::uint64_t endColumn = 1;
+  std::string message;
+
+  bool operator==(const IncrementalCacheDiagnosticLabel &) const = default;
+};
+
 struct IncrementalCacheDiagnostic {
   std::string package;
   std::string file;
@@ -40,6 +54,16 @@ struct IncrementalCacheDiagnostic {
   std::string stage;
   std::string message;
   std::vector<std::string> notes;
+  // Full diagnostic metadata so a cache hit replays byte-identical JSON Lines.
+  std::string category;
+  std::uint64_t startLine = 1;
+  std::uint64_t startColumn = 1;
+  std::uint64_t endLine = 1;
+  std::uint64_t endColumn = 1;
+  std::vector<IncrementalCacheDiagnosticLabel> labels;
+  std::vector<std::string> help;
+  bool isStaged = false;
+  std::string feature;
 
   bool operator==(const IncrementalCacheDiagnostic &) const = default;
 };
@@ -48,6 +72,7 @@ struct IncrementalCacheEntry {
   std::string interfaceSummary;
   std::vector<std::uint8_t> artifact;
   std::vector<IncrementalCacheDiagnostic> diagnostics;
+  std::int32_t exitCode = 0;
 
   bool operator==(const IncrementalCacheEntry &) const = default;
 };
@@ -111,5 +136,10 @@ public:
 private:
   std::filesystem::path root_;
 };
+
+// Deterministic "sha256:<hex>" content fingerprint used by drivers to build
+// cache keys and dependency fingerprints.
+[[nodiscard]] std::string
+incrementalCacheContentFingerprint(std::string_view content);
 
 } // namespace zeno::stage0

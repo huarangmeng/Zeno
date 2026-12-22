@@ -2334,7 +2334,15 @@ private:
                     info.sources.push_back(SourceAtom{
                         SourceRootKind::Local, localId, {}, false});
                 }
-                if (borrowMode == HirReturnMode::Owned)
+                bool refBinding = false;
+                if (const auto *pat = index_.find(value.pattern)) {
+                  if (const auto *bind =
+                          std::get_if<HirBindingPattern>(&pat->payload)) {
+                    refBinding = bind->mode == HirBindingMode::Ref ||
+                                 bind->mode == HirBindingMode::RefMut;
+                  }
+                }
+                if (borrowMode == HirReturnMode::Owned && !refBinding)
                   requireMoveForNamedValue(value.initializer, expected,
                                            statement.span, "let binding");
               },
@@ -2658,6 +2666,30 @@ private:
     return std::nullopt;
   }
 
+  bool isMutableBorrowTarget(HirExpressionId id) const {
+    HirExpressionId current = id;
+    while (current.valid()) {
+      if (const auto found = callBorrowModes_.find(current.value);
+          found != callBorrowModes_.end() &&
+          found->second == HirReturnMode::MutableBorrow) {
+        return true;
+      }
+      const auto *expr = index_.find(current);
+      if (expr == nullptr)
+        return false;
+      if (const auto *field = std::get_if<HirFieldExpression>(&expr->payload)) {
+        current = field->base;
+        continue;
+      }
+      if (const auto *index = std::get_if<HirIndexExpression>(&expr->payload)) {
+        current = index->base;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+
   std::optional<HirTypeId>
   checkAssignment(const HirAssignmentExpression &value,
                   const HirExpression &expression, Context &context) {
@@ -2682,7 +2714,8 @@ private:
     }
     const auto *targetExpression = index_.find(value.target);
     if (targetExpression != nullptr &&
-        targetExpression->access == AccessMode::Read && !root)
+        targetExpression->access == AccessMode::Read && !root &&
+        !isMutableBorrowTarget(value.target))
       diagnose(TypeCheckDiagnosticCode::InvalidOperand, expression.span,
                "assignment target is not writable", std::nullopt,
                targetExpression->type, value.target);
