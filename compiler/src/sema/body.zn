@@ -53,7 +53,8 @@ use zeno.sema.types.{
     arrayHirTypeId, boolHirTypeId, declOfNamedType, declRoleOf, declViewKindOf, errorHirTypeId,
     freshInferredType, functionHirTypeId, makeNamedType, pointerHirTypeId,
     primitiveHirTypeId, primitiveOfType, projectedInnerType, setInferBinding, substituteType,
-    tupleHirTypeId, typeContainsView, typeGenericTypeArgs, typeIsCopy, typeIsInferred, typeKindOf,
+    tupleHirTypeId, typeContainsInferred, typeContainsView, typeGenericTypeArgs, typeIsCopy,
+    typeIsInferred, typeKindOf,
     typeRecordName, typeViewKind, typesCompatible, unifyHirTypes, unitHirTypeId, usizeHirTypeId,
 }
 
@@ -861,7 +862,7 @@ fun lowerFieldValueExpr(
         semaError(mut state, .UnknownField, "invalid tuple field index", "type", span)
         return errorExprResult(mut state, span)
     }
-    let lookup = resolveFieldOnType(state, package, objectType, field.name.name.view())
+    let lookup = resolveFieldOnType(mut state, package, objectType, field.name.name.view())
     if !lookup.found {
         var message = String.from("type '")
         message.push(typeRecordName(state, objectType).view())
@@ -1753,7 +1754,7 @@ fun lowerStructLiteralExpr(
     expectedType: HirTypeId,
     span: Span,
 ) -> ExprResult {
-    let structTypeId = lowerTypeNode(
+    var structTypeId = lowerTypeNode(
         mut state,
         package,
         arena,
@@ -1771,6 +1772,18 @@ fun lowerStructLiteralExpr(
             span,
         )
         return errorExprResult(mut state, span)
+    }
+    if expectedType != noHirType && expectedType < state.hir.types.len() &&
+        declOfNamedType(state, expectedType) == declId {
+        let literalTypeNode = arena.typeNode(literal.typeId)
+        match literalTypeNode.kind {
+            .Named(named) => {
+                if named.arguments.len() == 0 {
+                    structTypeId = expectedType
+                }
+            }
+            _ => {}
+        }
     }
     let role = declRoleOf(state, declId)
     if role == HirBuiltinTypeRole.Table {
@@ -2478,16 +2491,18 @@ fun lowerMethodCallWithInfo(
     }
     var bindings = Vec::<InferBinding>.withCapacity(4)
     if hasReceiver {
-        var mutUnify = Vec::<InferBinding>.withCapacity(4)
-        if !unifyHirTypes(mut state, mi.receiverType, receiverResult.typeId, mut mutUnify) {
-            let projected = projectedInnerType(state, receiverResult.typeId)
-            if projected != noHirType {
-                var mutUnifyProjected = Vec::<InferBinding>.withCapacity(4)
-                unifyHirTypes(mut state, mi.receiverType, projected, mut mutUnifyProjected)
-                bindings = move mutUnifyProjected
+        if !mi.isInterfaceMethod {
+            var mutUnify = Vec::<InferBinding>.withCapacity(4)
+            if !unifyHirTypes(mut state, mi.receiverType, receiverResult.typeId, mut mutUnify) {
+                let projected = projectedInnerType(state, receiverResult.typeId)
+                if projected != noHirType {
+                    var mutUnifyProjected = Vec::<InferBinding>.withCapacity(4)
+                    unifyHirTypes(mut state, mi.receiverType, projected, mut mutUnifyProjected)
+                    bindings = move mutUnifyProjected
+                }
+            } else {
+                bindings = move mutUnify
             }
-        } else {
-            bindings = move mutUnify
         }
     } else {
         if explicitTypes.len() > 0 && meta.genericParams.len() == 0 && mi.receiverType != noHirType {
@@ -2526,7 +2541,19 @@ fun lowerMethodCallWithInfo(
     if hasReceiver && receiverResult.placeLocal != noHirLocal {
         receiverName = localPlaceName(ctx, receiverResult.placeLocal)
     }
-    checkSlotPrecondition(mut state, ctx, meta, receiverName.view(), span)
+    var checkArgNodes = Vec::<NodeId>.withCapacity(argNodes.len())
+    for ai in 0..argNodes.len() {
+        checkArgNodes.push(argNodes.at(ai))
+    }
+    checkSlotPrecondition(
+        mut state,
+        ctx,
+        meta,
+        receiverName.view(),
+        move checkArgNodes,
+        arena,
+        span,
+    )
     let expectedArgCount = if meta.paramTypes.len() >= paramOffset {
         meta.paramTypes.len() - paramOffset
     } else {
@@ -2585,7 +2612,21 @@ fun lowerMethodCallWithInfo(
         }
         argIds.push(argResult.exprId)
     }
-    let returnType = substituteType(mut state, meta.returnType, bindings)
+    var rawReturnType = meta.returnType
+    if hasReceiver && mi.isInterfaceMethod && rawReturnType != noHirType {
+        if rawReturnType == mi.receiverType {
+            rawReturnType = receiverResult.typeId
+        } else if rawReturnType < state.hir.types.len() &&
+            mi.receiverType != noHirType && mi.receiverType < state.hir.types.len() {
+            let rawRetTy = state.hir.types.at(rawReturnType)
+            let recvTy = state.hir.types.at(mi.receiverType)
+            if rawRetTy.kind == HirTypeKind.Named && recvTy.kind == HirTypeKind.Named &&
+                rawRetTy.declId == recvTy.declId {
+                rawReturnType = receiverResult.typeId
+            }
+        }
+    }
+    let returnType = substituteType(mut state, rawReturnType, bindings)
     let inferred = checkCallGenerics(mut state, package, meta, bindings, explicitTypes, span)
     let genericArgs = move inferred.args
     let genericArgTypes = move inferred.types
@@ -2593,8 +2634,21 @@ fun lowerMethodCallWithInfo(
     if mi.ownerDecl != noHirDecl && mi.ownerDecl < state.hir.decls.len() {
         ownerHasGenerics = state.hir.decls.at(mi.ownerDecl).genericParams.len() > 0
     }
+    var methodHasInferred = false
+    if meta.receiverType != noHirType && typeContainsInferred(state, meta.receiverType) {
+        methodHasInferred = true
+    }
+    if !methodHasInferred {
+        for i in 0..meta.paramTypes.len() {
+            if typeContainsInferred(state, meta.paramTypes.at(i)) {
+                methodHasInferred = true
+                break
+            }
+        }
+    }
     var monoIdx = noModule
-    if !isDynamic && (meta.genericParams.len() > 0 || mi.genericParams.len() > 0 || ownerHasGenerics) {
+    if !isDynamic && (meta.genericParams.len() > 0 || mi.genericParams.len() > 0 ||
+        ownerHasGenerics || methodHasInferred) {
         var concreteRecv = returnType
         if hasReceiver {
             concreteRecv = receiverResult.typeId
@@ -3481,7 +3535,7 @@ fun lowerMatchExpr(
     expectedType: HirTypeId,
     span: Span,
 ) -> ExprResult {
-    let scrutineeResult = lowerExpr(
+    var scrutineeResult = lowerExpr(
         mut state,
         package,
         arena,
@@ -3489,6 +3543,60 @@ fun lowerMatchExpr(
         matchExpr.scrutinee,
         noHirType,
     )
+    if matchExpr.hasAccess {
+        if matchExpr.access == AccessMode.Move {
+            var isWholeLocalName = false
+            match arena.exprs.at(matchExpr.scrutinee).kind {
+                .Name(_) => {
+                    isWholeLocalName = true
+                }
+                _ => {}
+            }
+            if isWholeLocalName && scrutineeResult.placeLocal != noHirLocal {
+                match ctxFindLocalById(ctx, scrutineeResult.placeLocal) {
+                    Some(ref) => {
+                        let binding = ctxGetLocal(ctx, ref)
+                        if !typeIsCopy(state, binding.typeId) && !binding.moved {
+                            ctxMarkMoved(mut ctx, binding.name.view())
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if scrutineeResult.exprId != noHirExpr {
+                var stored = state.hir.exprMut(scrutineeResult.exprId)
+                stored.access = .Move
+            }
+            scrutineeResult.access = .Move
+            scrutineeResult.mutablePlace = false
+        } else if matchExpr.access == AccessMode.Mut {
+            var mutablePlace = scrutineeResult.mutablePlace
+            if scrutineeResult.placeLocal != noHirLocal {
+                match ctxFindLocalById(ctx, scrutineeResult.placeLocal) {
+                    Some(ref) => {
+                        let binding = ctxGetLocal(ctx, ref)
+                        if !binding.isMutable {
+                            semaError(
+                                mut state,
+                                .MissingMutableAccess,
+                                "mutable match requires a mutable binding",
+                                "view",
+                                span,
+                            )
+                        }
+                        mutablePlace = binding.isMutable
+                    }
+                    None => {}
+                }
+            }
+            if scrutineeResult.exprId != noHirExpr {
+                var stored = state.hir.exprMut(scrutineeResult.exprId)
+                stored.access = .ReadWrite
+            }
+            scrutineeResult.access = .ReadWrite
+            scrutineeResult.mutablePlace = mutablePlace
+        }
+    }
     var arms = Vec::<HirMatchArm>.withCapacity(matchExpr.arms.len())
     var resultType = noHirType
     let beforeMatchMoved = ctxSnapshotMoved(ctx)

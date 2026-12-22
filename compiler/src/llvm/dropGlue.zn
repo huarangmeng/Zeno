@@ -1,0 +1,408 @@
+// ============================================================================
+// Type-directed LLVM drop glue for owning values (strings, vectors, enums,
+// generic structs, custom destroy, and containers). Emitted once per type.
+// ============================================================================
+
+use zeno.hir.{
+    HirAccessMode, HirDecl, HirDeclKind, HirPrimitiveKind, HirTypeId, HirTypeKind, noHirDecl,
+    noHirFn, noHirType,
+}
+use zeno.llvm.state.{LlvmEmitter, alignUp, llvmGlobalRef, vectorLlvm}
+
+impl LlvmEmitter {
+    pub fun dropGlueSymbol(self, typeId: HirTypeId) -> String {
+        var out = String.from(".zeno.drop.")
+        out.pushFormat(typeId)
+        return move out
+    }
+
+    pub fun typeNeedsDrop(self, typeId: HirTypeId) -> Bool {
+        return self.typeNeedsDropDepth(typeId, 0)
+    }
+
+    fun typeNeedsDropDepth(self, typeId: HirTypeId, depth: USize) -> Bool {
+        if depth > 16 || typeId == noHirType || typeId >= self.hir.types.len() {
+            return false
+        }
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || resolved >= self.hir.types.len() {
+            return false
+        }
+        let ty = self.hir.typeAt(resolved)
+        if ty.kind == HirTypeKind.Primitive {
+            return ty.primitive == HirPrimitiveKind.String
+        }
+        if ty.kind == HirTypeKind.Slice || ty.kind == HirTypeKind.MutSlice ||
+            ty.kind == HirTypeKind.Pointer || ty.kind == HirTypeKind.Function ||
+            ty.kind == HirTypeKind.DynInterface || ty.kind == HirTypeKind.Inferred ||
+            ty.kind == HirTypeKind.Error {
+            return false
+        }
+        if ty.kind == HirTypeKind.Tuple {
+            for i in 0..ty.elements.len() {
+                if self.typeNeedsDropDepth(ty.elements.at(i), depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+        if ty.kind == HirTypeKind.Array {
+            let elem = self.arrayElementType(resolved)
+            return self.typeNeedsDropDepth(elem, depth + 1)
+        }
+        if ty.kind == HirTypeKind.Named {
+            if ty.isCopy {
+                return false
+            }
+            let declId = ty.declId
+            if declId == noHirDecl || declId >= self.hir.decls.len() {
+                return false
+            }
+            let decl = self.hir.decl(declId)
+            if decl.hasDestroyFn && decl.destroyFnId != noHirFn {
+                return true
+            }
+            match decl.builtinRole {
+                .String => return true
+                .Vec | .Buffer => return true
+                .Box => return true
+                .Map => return true
+                .File => return true
+                .Option | .Result => {
+                    if decl.variants.len() == 0 {
+                        return false
+                    }
+                    return self.enumNeedsDrop(resolved, decl, depth)
+                }
+                .None | .Text | .Slice | .MutSlice | .MapSlot | .Shared | .Mutex |
+                .MutexGuard | .TaskGroup | .Table | .ArenaAllocator | .Thread => {}
+            }
+            if decl.kind == HirDeclKind.Struct {
+                for f in 0..decl.fields.len() {
+                    let concrete = self.fieldTypeConcrete(resolved, decl.fields.at(f).typeId)
+                    if self.typeNeedsDropDepth(concrete, depth + 1) {
+                        return true
+                    }
+                }
+                return false
+            }
+            if decl.kind == HirDeclKind.Enum {
+                return self.enumNeedsDrop(resolved, decl, depth)
+            }
+        }
+        return false
+    }
+
+    fun enumNeedsDrop(self, enumTypeId: HirTypeId, decl: HirDecl, depth: USize) -> Bool {
+        for v in 0..decl.variants.len() {
+            let variant = decl.variants.at(v)
+            for f in 0..variant.fields.len() {
+                let concrete = self.variantFieldTypeConcrete(enumTypeId, v, f)
+                if concrete != noHirType && self.typeNeedsDropDepth(concrete, depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    pub fun requestDropGlue(mut self, typeId: HirTypeId) {
+        if !self.typeNeedsDrop(typeId) {
+            return
+        }
+        for i in 0..self.dropGlueTypes.len() {
+            if self.dropGlueTypes.at(i) == typeId {
+                return
+            }
+        }
+        self.dropGlueTypes.push(typeId)
+    }
+
+    pub fun emitPendingDropGlues(mut self) {
+        var index: USize = 0
+        while index < self.dropGlueTypes.len() {
+            let typeId = self.dropGlueTypes.at(index)
+            self.emitDropGlueFunction(typeId)
+            index += 1
+        }
+    }
+
+    fun appendDropGlueCall(mut self, mut out: String, typeId: HirTypeId, ptrToken: Text) {
+        self.requestDropGlue(typeId)
+        out.push("  call void @")
+        out.push(self.dropGlueSymbol(typeId).view())
+        out.push("(ptr ")
+        out.push(ptrToken)
+        out.push(")\n")
+    }
+
+    fun emitDropGlueFunction(mut self, typeId: HirTypeId) {
+        let resolved = self.resolveAliasType(typeId)
+        var out = String.from("define internal void @")
+        out.push(self.dropGlueSymbol(typeId).view())
+        out.push("(ptr %p) {{\nentry:\n")
+        if resolved == noHirType || resolved >= self.hir.types.len() {
+            out.push("  ret void\n}}\n\n")
+            self.functionOut.push(out.view())
+            return
+        }
+        let ty = self.hir.typeAt(resolved)
+        if ty.kind == HirTypeKind.Primitive {
+            out.push("  call void @runtime.string.drop(ptr %p)\n  ret void\n}}\n\n")
+            self.functionOut.push(out.view())
+            return
+        }
+        if ty.kind == HirTypeKind.Tuple {
+            let tupleTy = self.typeString(resolved)
+            for i in 0..ty.elements.len() {
+                let index = ty.elements.len() - 1 - i
+                let elemType = ty.elements.at(index)
+                if !self.typeNeedsDrop(elemType) {
+                    continue
+                }
+                var gep = String.from("  %fp")
+                gep.pushFormat(index)
+                gep.push(" = getelementptr inbounds ")
+                gep.push(tupleTy.view())
+                gep.push(", ptr %p, i32 0, i32 ")
+                gep.pushFormat(index)
+                gep.push("\n")
+                out.push(gep.view())
+                var ptrToken = String.from("%fp")
+                ptrToken.pushFormat(index)
+                self.appendDropGlueCall(mut out, elemType, ptrToken.view())
+            }
+            out.push("  ret void\n}}\n\n")
+            self.functionOut.push(out.view())
+            return
+        }
+        if ty.kind == HirTypeKind.Array {
+            let elemType = self.arrayElementType(resolved)
+            let count = ty.arrayLength as USize
+            if count > 0 && self.typeNeedsDrop(elemType) {
+                let elemSize = self.typeSize(elemType)
+                out.push("  %cnt = alloca i64\n  store i64 ")
+                out.pushFormat(count)
+                out.push(", ptr %cnt\n  br label %arr_loop\narr_loop:\n")
+                out.push("  %c = load i64, ptr %cnt\n  %nz = icmp ugt i64 %c, 0\n  br i1 %nz, label %arr_body, label %arr_done\narr_body:\n")
+                out.push("  %c2 = load i64, ptr %cnt\n  %c3 = sub i64 %c2, 1\n  store i64 %c3, ptr %cnt\n")
+                out.push("  %off = mul i64 %c3, ")
+                out.pushFormat(elemSize)
+                out.push("\n  %ep = getelementptr inbounds i8, ptr %p, i64 %off\n")
+                self.appendDropGlueCall(mut out, elemType, "%ep")
+                out.push("  br label %arr_loop\narr_done:\n  ret void\n}}\n\n")
+                self.functionOut.push(out.view())
+                return
+            }
+            out.push("  ret void\n}}\n\n")
+            self.functionOut.push(out.view())
+            return
+        }
+        if ty.kind == HirTypeKind.Named {
+            let declId = ty.declId
+            if declId == noHirDecl || declId >= self.hir.decls.len() {
+                out.push("  ret void\n}}\n\n")
+                self.functionOut.push(out.view())
+                return
+            }
+            let decl = self.hir.decl(declId)
+            if decl.hasDestroyFn && decl.destroyFnId != noHirFn {
+                self.appendDestroyCall(mut out, resolved, decl)
+                out.push("  ret void\n}}\n\n")
+                self.functionOut.push(out.view())
+                return
+            }
+            match decl.builtinRole {
+                .String => {
+                    out.push("  call void @runtime.string.drop(ptr %p)\n  ret void\n}}\n\n")
+                    self.functionOut.push(out.view())
+                    return
+                }
+                .Vec | .Buffer => {
+                    let elemType = self.containerElementType(resolved)
+                    if elemType != noHirType && self.typeNeedsDrop(elemType) {
+                        out.push("  %vlp = getelementptr inbounds ")
+                        out.push(vectorLlvm)
+                        out.push(", ptr %p, i32 0, i32 1\n  %vlen = load i64, ptr %vlp\n")
+                        out.push("  %vdp = getelementptr inbounds ")
+                        out.push(vectorLlvm)
+                        out.push(", ptr %p, i32 0, i32 0\n  %vdata = load ptr, ptr %vdp\n")
+                        out.push("  %vesp = getelementptr inbounds ")
+                        out.push(vectorLlvm)
+                        out.push(", ptr %p, i32 0, i32 3\n  %ves = load i64, ptr %vesp\n")
+                        out.push("  %vcnt = alloca i64\n  store i64 %vlen, ptr %vcnt\n  br label %vec_loop\nvec_loop:\n")
+                        out.push("  %vc = load i64, ptr %vcnt\n  %vnz = icmp ugt i64 %vc, 0\n  br i1 %vnz, label %vec_body, label %vec_done\nvec_body:\n")
+                        out.push("  %vc2 = load i64, ptr %vcnt\n  %vc3 = sub i64 %vc2, 1\n  store i64 %vc3, ptr %vcnt\n")
+                        out.push("  %voff = mul i64 %vc3, %ves\n  %vep = getelementptr inbounds i8, ptr %vdata, i64 %voff\n")
+                        self.appendDropGlueCall(mut out, elemType, "%vep")
+                        out.push("  br label %vec_loop\nvec_done:\n")
+                    }
+                    out.push("  call void @runtime.vec.drop(ptr %p)\n  ret void\n}}\n\n")
+                    self.functionOut.push(out.view())
+                    return
+                }
+                .Box => {
+                    out.push("  call void @runtime.box.drop(ptr %p)\n  ret void\n}}\n\n")
+                    self.functionOut.push(out.view())
+                    return
+                }
+                .Map => {
+                    out.push("  call void @runtime.map.drop(ptr %p)\n  ret void\n}}\n\n")
+                    self.functionOut.push(out.view())
+                    return
+                }
+                .File => {
+                    out.push("  %fc = call i32 @runtime.io.fileClose(ptr %p)\n  ret void\n}}\n\n")
+                    self.functionOut.push(out.view())
+                    return
+                }
+                .Option | .Result => {
+                    if decl.variants.len() > 0 {
+                        self.appendEnumDropBody(mut out, resolved, decl)
+                    }
+                    out.push("  ret void\n}}\n\n")
+                    self.functionOut.push(out.view())
+                    return
+                }
+                .None | .Text | .Slice | .MutSlice | .MapSlot | .Shared | .Mutex |
+                .MutexGuard | .TaskGroup | .Table | .ArenaAllocator | .Thread => {}
+            }
+            if decl.kind == HirDeclKind.Struct {
+                let structTy = self.typeString(resolved)
+                let fieldCount = decl.fields.len()
+                for i in 0..fieldCount {
+                    let index = fieldCount - 1 - i
+                    let fieldType = self.fieldTypeConcrete(resolved, decl.fields.at(index).typeId)
+                    if !self.typeNeedsDrop(fieldType) {
+                        continue
+                    }
+                    var gep = String.from("  %fp")
+                    gep.pushFormat(index)
+                    gep.push(" = getelementptr inbounds ")
+                    gep.push(structTy.view())
+                    gep.push(", ptr %p, i32 0, i32 ")
+                    gep.pushFormat(index)
+                    gep.push("\n")
+                    out.push(gep.view())
+                    var ptrToken = String.from("%fp")
+                    ptrToken.pushFormat(index)
+                    self.appendDropGlueCall(mut out, fieldType, ptrToken.view())
+                }
+                out.push("  ret void\n}}\n\n")
+                self.functionOut.push(out.view())
+                return
+            }
+            if decl.kind == HirDeclKind.Enum {
+                self.appendEnumDropBody(mut out, resolved, decl)
+                out.push("  ret void\n}}\n\n")
+                self.functionOut.push(out.view())
+                return
+            }
+        }
+        out.push("  ret void\n}}\n\n")
+        self.functionOut.push(out.view())
+    }
+
+    fun appendDestroyCall(mut self, mut out: String, ownerTypeId: HirTypeId, decl: HirDecl) {
+        let symbol = self.functionSymbolOfHir(decl.destroyFnId)
+        let ref = llvmGlobalRef(symbol.view())
+        var passByPtr = false
+        if decl.destroyFnId < self.hir.functions.len() {
+            let destroyFn = self.hir.function(decl.destroyFnId)
+            if destroyFn.params.len() > 0 {
+                let access = destroyFn.params.at(0).access
+                passByPtr = access == HirAccessMode.BorrowMutable ||
+                    access == HirAccessMode.Write ||
+                    access == HirAccessMode.ReadWrite
+            }
+        }
+        if passByPtr {
+            out.push("  call void ")
+            out.push(ref.view())
+            out.push("(ptr %p)\n")
+            return
+        }
+        let tyText = self.typeString(ownerTypeId)
+        out.push("  %dval = load ")
+        out.push(tyText.view())
+        out.push(", ptr %p, align ")
+        out.pushFormat(self.typeAlign(ownerTypeId))
+        out.push("\n  call void ")
+        out.push(ref.view())
+        out.push("(")
+        out.push(tyText.view())
+        out.push(" %dval)\n")
+    }
+
+    fun appendEnumDropBody(mut self, mut out: String, enumTypeId: HirTypeId, decl: HirDecl) {
+        var hasDroppingVariant = false
+        for v in 0..decl.variants.len() {
+            let variant = decl.variants.at(v)
+            for f in 0..variant.fields.len() {
+                let fieldType = self.variantFieldTypeConcrete(enumTypeId, v, f)
+                if fieldType != noHirType && self.typeNeedsDrop(fieldType) {
+                    hasDroppingVariant = true
+                }
+            }
+        }
+        if !hasDroppingVariant {
+            return
+        }
+        out.push("  %tag = load i64, ptr %p\n  switch i64 %tag, label %enum_done [\n")
+        for v in 0..decl.variants.len() {
+            let variant = decl.variants.at(v)
+            var variantDrops = false
+            for f in 0..variant.fields.len() {
+                let fieldType = self.variantFieldTypeConcrete(enumTypeId, v, f)
+                if fieldType != noHirType && self.typeNeedsDrop(fieldType) {
+                    variantDrops = true
+                }
+            }
+            if variantDrops {
+                out.push("    i64 ")
+                out.pushFormat(v)
+                out.push(", label %enum_v")
+                out.pushFormat(v)
+                out.push("\n")
+            }
+        }
+        out.push("  ]\n")
+        for v in 0..decl.variants.len() {
+            let variant = decl.variants.at(v)
+            var variantDrops = false
+            for f in 0..variant.fields.len() {
+                let fieldType = self.variantFieldTypeConcrete(enumTypeId, v, f)
+                if fieldType != noHirType && self.typeNeedsDrop(fieldType) {
+                    variantDrops = true
+                }
+            }
+            if !variantDrops {
+                continue
+            }
+            out.push("enum_v")
+            out.pushFormat(v)
+            out.push(":\n")
+            for f in 0..variant.fields.len() {
+                let fieldType = self.variantFieldTypeConcrete(enumTypeId, v, f)
+                if fieldType == noHirType || !self.typeNeedsDrop(fieldType) {
+                    continue
+                }
+                let offset = self.enumPayloadFieldOffsetForType(enumTypeId, v, f)
+                out.push("  %ef")
+                out.pushFormat(v)
+                out.push("_")
+                out.pushFormat(f)
+                out.push(" = getelementptr inbounds i8, ptr %p, i64 ")
+                out.pushFormat(offset)
+                out.push("\n")
+                var ptrToken = String.from("%ef")
+                ptrToken.pushFormat(v)
+                ptrToken.pushChar('_')
+                ptrToken.pushFormat(f)
+                self.appendDropGlueCall(mut out, fieldType, ptrToken.view())
+            }
+            out.push("  br label %enum_done\n")
+        }
+        out.push("enum_done:\n")
+    }
+}

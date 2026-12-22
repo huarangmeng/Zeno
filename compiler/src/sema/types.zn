@@ -4,9 +4,9 @@
 
 use zeno.diag.Span
 use zeno.hir.{
-    HirBuiltinTypeRole, HirDeclId, HirGenericArg, HirGenericArgKind, HirPrimitiveKind,
-    HirSourcePath, HirType, HirTypeId, HirTypeKind, HirViewKind, mergeHirViewKinds, noHirDecl,
-    noHirType,
+    HirBuiltinTypeRole, HirDeclId, HirGenericArg, HirGenericArgKind, HirGenericParamKind,
+    HirPrimitiveKind, HirSourcePath, HirType, HirTypeId, HirTypeKind, HirViewKind,
+    mergeHirViewKinds, noHirDecl, noHirType,
 }
 use zeno.sema.state.{
     InferBinding, SemaState, cloneHirGenericArgValue, cloneSourcePaths, cloneTypeIds,
@@ -70,16 +70,31 @@ fun hirTypesEqual(left: HirType, right: HirType) -> Bool {
     }
     return hirTypeIdsEqual(left.elements, right.elements)
 }
-fun internHirType(mut state: SemaState, move ty: HirType) -> HirTypeId {
-    let count = state.hir.types.len()
-    var i: USize = 0
-    while i < count {
-        if hirTypesEqual(state.hir.types.at(i), ty) {
-            return i
-        }
-        i += 1
+fun typeBucket(ty: HirType, size: USize) -> USize {
+    var hash = ty.declId *% 31 +% ty.innerType
+    hash = hash *% 31 +% ty.inferVar
+    hash = hash *% 31 +% (ty.arrayLength as USize)
+    for i in 0..ty.genericArgs.len() {
+        hash = hash *% 31 +% ty.genericArgs.at(i).typeId
     }
-    return state.hir.addType(move ty)
+    for i in 0..ty.elements.len() {
+        hash = hash *% 31 +% ty.elements.at(i)
+    }
+    return hash % size
+}
+
+fun internHirType(mut state: SemaState, move ty: HirType) -> HirTypeId {
+    let key = typeBucket(ty, state.typeBuckets.len())
+    let candidates = state.typeBuckets.at(key)
+    for i in 0..candidates.len() {
+        let id = candidates.at(i)
+        if hirTypesEqual(state.hir.types.at(id), ty) {
+            return id
+        }
+    }
+    let id = state.hir.addType(move ty)
+    state.typeBuckets.atMut(key).push(id)
+    return id
 }
 pub fun makeTypeShell(span: Span, move kind: HirTypeKind) -> HirType {
     return HirType {
@@ -399,6 +414,142 @@ pub fun setInferBinding(mut bindings: Vec<InferBinding>, inferVar: USize, typeId
         inferVar: inferVar,
         typeId: typeId,
     })
+}
+pub fun typeContainsInferVar(
+    state: SemaState,
+    typeId: HirTypeId,
+    inferVar: USize,
+    depth: USize,
+) -> Bool {
+    if depth > 16 || typeId == noHirType || typeId >= state.hir.types.len() {
+        return false
+    }
+    let ty = state.hir.types.at(typeId)
+    if ty.kind == HirTypeKind.Inferred {
+        return ty.inferVar == inferVar
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == HirGenericArgKind.Type && arg.typeId != noHirType &&
+            typeContainsInferVar(state, arg.typeId, inferVar, depth + 1) {
+            return true
+        }
+    }
+    for i in 0..ty.elements.len() {
+        if typeContainsInferVar(state, ty.elements.at(i), inferVar, depth + 1) {
+            return true
+        }
+    }
+    if ty.innerType != noHirType &&
+        typeContainsInferVar(state, ty.innerType, inferVar, depth + 1) {
+        return true
+    }
+    return false
+}
+pub fun typeContainsInferred(state: SemaState, typeId: HirTypeId) -> Bool {
+    if typeId == noHirType || typeId >= state.hir.types.len() {
+        return false
+    }
+    let ty = state.hir.types.at(typeId)
+    if ty.kind == HirTypeKind.Inferred {
+        return true
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == HirGenericArgKind.Type && arg.typeId != noHirType &&
+            typeContainsInferred(state, arg.typeId) {
+            return true
+        }
+    }
+    for i in 0..ty.elements.len() {
+        if typeContainsInferred(state, ty.elements.at(i)) {
+            return true
+        }
+    }
+    if ty.innerType != noHirType && typeContainsInferred(state, ty.innerType) {
+        return true
+    }
+    return false
+}
+pub fun ownerTypeBindings(state: SemaState, ownerTypeId: HirTypeId) -> Vec<InferBinding> {
+    var bindings = Vec::<InferBinding>.withCapacity(4)
+    if ownerTypeId == noHirType || ownerTypeId >= state.hir.types.len() {
+        return move bindings
+    }
+    let owner = state.hir.types.at(ownerTypeId)
+    if owner.kind != HirTypeKind.Named || owner.declId == noHirDecl ||
+        owner.declId >= state.hir.decls.len() {
+        return move bindings
+    }
+    let decl = state.hir.decls.at(owner.declId)
+    var argIndex: USize = 0
+    for g in 0..decl.genericParams.len() {
+        let parameter = decl.genericParams.at(g)
+        if parameter.kind != HirGenericParamKind.Type {
+            continue
+        }
+        while argIndex < owner.genericArgs.len() &&
+            owner.genericArgs.at(argIndex).kind != HirGenericArgKind.Type {
+            argIndex += 1
+        }
+        if argIndex < owner.genericArgs.len() && parameter.typeId != noHirType &&
+            typeIsInferred(state, parameter.typeId) {
+            let placeholder = state.hir.types.at(parameter.typeId)
+            let argumentType = owner.genericArgs.at(argIndex).typeId
+            if argumentType != noHirType {
+                setInferBinding(mut bindings, placeholder.inferVar, argumentType)
+            }
+        }
+        argIndex += 1
+    }
+    return move bindings
+}
+pub fun substituteOwnerMemberType(
+    mut state: SemaState,
+    ownerTypeId: HirTypeId,
+    memberTypeId: HirTypeId,
+) -> HirTypeId {
+    if ownerTypeId == noHirType || ownerTypeId >= state.hir.types.len() || memberTypeId == noHirType {
+        return memberTypeId
+    }
+    let bindings = ownerTypeBindings(state, ownerTypeId)
+    if bindings.len() == 0 {
+        return memberTypeId
+    }
+    return substituteType(mut state, memberTypeId, bindings)
+}
+pub fun materializeGenericMemberTypes(mut state: SemaState) {
+    var typeIndex: USize = 0
+    while typeIndex < state.hir.types.len() {
+        let ty = state.hir.types.at(typeIndex)
+        if ty.kind == HirTypeKind.Named && ty.declId != noHirDecl &&
+            ty.declId < state.hir.decls.len() && ty.genericArgs.len() > 0 {
+            let decl = state.hir.decls.at(ty.declId)
+            if decl.genericParams.len() > 0 {
+                let bindings = ownerTypeBindings(state, typeIndex)
+                if bindings.len() > 0 {
+                    for f in 0..decl.fields.len() {
+                        let memberType = decl.fields.at(f).typeId
+                        let concrete = substituteType(mut state, memberType, bindings)
+                        if concrete != memberType {
+                            state.hir.addTypeMember(typeIndex, memberType, concrete)
+                        }
+                    }
+                    for v in 0..decl.variants.len() {
+                        let variant = decl.variants.at(v)
+                        for f in 0..variant.fields.len() {
+                            let memberType = variant.fields.at(f).typeId
+                            let concrete = substituteType(mut state, memberType, bindings)
+                            if concrete != memberType {
+                                state.hir.addTypeMember(typeIndex, memberType, concrete)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        typeIndex += 1
+    }
 }
 pub fun substituteType(
     mut state: SemaState,

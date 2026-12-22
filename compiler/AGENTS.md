@@ -65,7 +65,7 @@ main.zn (CLI 分发)
   - **关键标记**：`MirLocal.borrowPosition` 与 `MirLocal.passByPtr` 由本阶段设置并由 `llvm/` 消费。
 
 - **`src/llvm/`**（11 文件，门面 `emitLlvm.zn`）：
-  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `stringBufferLlvm` / `vectorLlvm` / `hashMapLlvm` / `boxLlvm` / `commandStateLlvm`）、`layout.zn`（类型字符串与尺寸/对齐）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
+  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `stringBufferLlvm` / `vectorLlvm` / `boxLlvm` / `commandStateLlvm`（`hashMapLlvm` 仅保留兼容旧运行时 ABI，标准库 `Map` 已为纯 Zeno 实现））、`layout.zn`（类型字符串与尺寸/对齐）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
 
 ## 3. 诊断错误码速查（权威定义见 `src/diag.zn`）
 

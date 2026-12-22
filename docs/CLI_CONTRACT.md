@@ -113,5 +113,5 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 ## 5. 验证脚本契约（`scripts/dev_verify.sh` 与 `scripts/verify_bootstrap.sh`）
 
 - 日常快速自验证：`scripts/dev_verify.sh` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）。
-- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、`tests/runtime/run_smoke.sh`（106 符号 + 4/4 烟雾测试）、`zeno test compiler` 与全量 `tests/spec` + `package-tests` + `examples`（84/84，且前后两代 JSON 诊断逐字节一致），通过后发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
+- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、`tests/runtime/run_smoke.sh`（106 符号 + 4/4 烟雾测试）、`zeno test compiler` 与全量 `tests/spec` + `package-tests` + `examples`（87/87，且前后两代 JSON 诊断逐字节一致），通过后发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
 - 当前仍以显式诊断门控的延后特性：`async`/`await` 状态机降级（`E9001`）、远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）。

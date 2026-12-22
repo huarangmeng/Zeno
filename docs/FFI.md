@@ -23,6 +23,10 @@ pub fun add(left: I32, right: I32) -> I32 {
 - 拒绝自动布局、未经约定的变体、资源拥有者、视图类型、借用返回模式、借用接口表、泛型参数、捕获闭包和异步状态机。资源跨界需约定不透明句柄、唯一释放函数、线程与错误规则。字符编码、空终止和长度须明确区分。
 - C 头文件生成器保留外部名字和来源，显式引入 `core.ffi` 类型，输出声明上方的布局注解和无函数体的外部函数。无法准确表达的位域、联合、调用约定或预处理结果必须诊断，不能按本机猜测布局。
 
+## 目标平台
+
+支持的目标三元组为 `aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu` 与 `x86_64-pc-windows-msvc`；默认宿主三元组由清单 `[target] triple` 或环境变量 `ZENO_HOST_TRIPLE` 指定。平台差异声明使用 `@Os(Darwin, Linux, Windows)`（见 [注解与契约](CONTRACTS.md)）在名字解析前过滤，不匹配目标的声明不会进入符号表或生成代码。Windows 目标遵循 Win64 C ABI 与 `.exe` 产物后缀，运行时直接调用 Win32 API。
+
 ## 显式桥接
 
 ```zeno

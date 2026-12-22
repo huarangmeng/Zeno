@@ -12,13 +12,15 @@ use zeno.hir.{
     noHirBody, noHirDecl, noHirExpr, noHirFn, noHirPattern, noHirType, noSymbol,
 }
 use zeno.sema.state.{
+    methodBucket,
     FnMeta, InferBinding, MonoRequest, SemaState, cloneHirAccessModes, cloneHirAnnotations,
     cloneHirGenericArgValue, cloneSourcePaths, cloneStringArray, cloneTypeIds, enqueueMonoRequest,
     makeLlvmSymbol, sanitizeSymbolPart,
 }
+use zeno.sema.lookup.typePatternMatches
 use zeno.sema.types.{
-    declOfNamedType, setInferBinding, substituteType, typeGenericTypeArgs, typeIsInferred,
-    unifyHirTypes,
+    declOfNamedType, lookupInferBinding, setInferBinding, substituteType, typeContainsInferred,
+    typeGenericTypeArgs, typeIsInferred, unifyHirTypes,
 }
 
 fun cloneConstValueForMono(
@@ -369,14 +371,72 @@ fun cloneExprForMono(
             if newLhs != noHirExpr && newLhs < state.hir.exprs.len() {
                 let recvType = state.hir.exprs.at(newLhs).typeId
                 let recvDecl = declOfNamedType(state, recvType)
+                let ifaceMethodName = String.from(state.fnMetas.at(oldFnId).name.view())
+                var foundConcrete = false
                 if recvDecl != noHirDecl {
-                    let ifaceMethodName = String.from(state.fnMetas.at(oldFnId).name.view())
-                    for mi in 0..state.methods.len() {
+                    let candidates = state.methodBuckets.at(methodBucket(ifaceMethodName.view()))
+                    for slot in 0..candidates.len() {
+                        let mi = candidates.at(slot)
                         let m = state.methods.at(mi)
                         if m.ownerDecl == recvDecl && !m.isInterfaceMethod &&
                             m.name.view() == ifaceMethodName.view() {
                             resolvedCallFnId = m.fnId
                             state.hir.exprMut(newId).fnId = m.fnId
+                            foundConcrete = true
+                            break
+                        }
+                    }
+                }
+                if !foundConcrete {
+                    let candidates = state.methodBuckets.at(methodBucket(ifaceMethodName.view()))
+                    for slot in 0..candidates.len() {
+                        let mi = candidates.at(slot)
+                        let m = state.methods.at(mi)
+                        if m.isInterfaceMethod || m.name.view() != ifaceMethodName.view() ||
+                            m.receiverType == noHirType {
+                            continue
+                        }
+                        if m.receiverType == recvType {
+                            resolvedCallFnId = m.fnId
+                            state.hir.exprMut(newId).fnId = m.fnId
+                            foundConcrete = true
+                            break
+                        }
+                    }
+                }
+                if !foundConcrete {
+                    let candidates = state.methodBuckets.at(methodBucket(ifaceMethodName.view()))
+                    for slot in 0..candidates.len() {
+                        let mi = candidates.at(slot)
+                        let m = state.methods.at(mi)
+                        if m.isInterfaceMethod || m.name.view() != ifaceMethodName.view() ||
+                            m.receiverType == noHirType {
+                            continue
+                        }
+                        if typeContainsInferred(state, m.receiverType) {
+                            continue
+                        }
+                        if typePatternMatches(state, m.receiverType, recvType, 0) {
+                            resolvedCallFnId = m.fnId
+                            state.hir.exprMut(newId).fnId = m.fnId
+                            foundConcrete = true
+                            break
+                        }
+                    }
+                }
+                if !foundConcrete {
+                    let candidates = state.methodBuckets.at(methodBucket(ifaceMethodName.view()))
+                    for slot in 0..candidates.len() {
+                        let mi = candidates.at(slot)
+                        let m = state.methods.at(mi)
+                        if m.isInterfaceMethod || m.name.view() != ifaceMethodName.view() ||
+                            m.receiverType == noHirType {
+                            continue
+                        }
+                        if typePatternMatches(state, m.receiverType, recvType, 0) {
+                            resolvedCallFnId = m.fnId
+                            state.hir.exprMut(newId).fnId = m.fnId
+                            foundConcrete = true
                             break
                         }
                     }
@@ -389,9 +449,13 @@ fun cloneExprForMono(
         if calleeOwnerDecl != noHirDecl && calleeOwnerDecl < state.hir.decls.len() {
             calleeOwnerHasGenerics = state.hir.decls.at(calleeOwnerDecl).genericParams.len() > 0
         }
-        if calleeMetaGenericCount > 0 || calleeOwnerHasGenerics {
-            var callGenTypes = Vec::<HirTypeId>.withCapacity(genericArgCount)
-            for i in 0..state.hir.exprs.at(newId).genericArgs.len() {
+        let calleeMeta = state.fnMetas.at(resolvedCallFnId)
+        let calleeHasInferred = (calleeMeta.receiverType != noHirType &&
+            typeContainsInferred(state, calleeMeta.receiverType))
+        if calleeMetaGenericCount > 0 || calleeOwnerHasGenerics || calleeHasInferred {
+            var callGenTypes = Vec::<HirTypeId>.withCapacity(calleeMetaGenericCount)
+            let oldGenericArgCount = state.hir.exprs.at(newId).genericArgs.len()
+            for i in 0..oldGenericArgCount {
                 if state.hir.exprs.at(newId).genericArgs.at(i).kind == HirGenericArgKind.Type {
                     callGenTypes.push(state.hir.exprs.at(newId).genericArgs.at(i).typeId)
                 }
@@ -402,6 +466,55 @@ fun cloneExprForMono(
                 callRecvType = state.hir.exprs.at(newLhs).typeId
             } else if calleeOwnerHasGenerics {
                 callRecvType = newTypeId
+            }
+            if calleeMetaGenericCount > 0 {
+                var bindings = Vec::<InferBinding>.withCapacity(4)
+                if newLhs != noHirExpr && newLhs < state.hir.exprs.len() &&
+                    calleeMeta.receiverType != noHirType {
+                    let recvTypeCopy = state.hir.exprs.at(newLhs).typeId
+                    unifyHirTypes(mut state, calleeMeta.receiverType, recvTypeCopy, mut bindings)
+                }
+                var paramOffset: USize = 0
+                if calleeMeta.paramNames.len() > 0 && calleeMeta.paramNames.at(0).view() == "self" {
+                    paramOffset = 1
+                }
+                let argCount = state.hir.exprs.at(newId).args.len()
+                for ai in 0..argCount {
+                    let pIndex = ai + paramOffset
+                    if pIndex >= calleeMeta.paramTypes.len() {
+                        continue
+                    }
+                    let argExprId = state.hir.exprs.at(newId).args.at(ai)
+                    if argExprId >= state.hir.exprs.len() {
+                        continue
+                    }
+                    let argTypeCopy = state.hir.exprs.at(argExprId).typeId
+                    unifyHirTypes(
+                        mut state,
+                        calleeMeta.paramTypes.at(pIndex),
+                        argTypeCopy,
+                        mut bindings,
+                    )
+                }
+                var inferredGenTypes = Vec::<HirTypeId>.withCapacity(calleeMetaGenericCount)
+                for g in 0..calleeMetaGenericCount {
+                    let placeholderType = calleeMeta.genericParams.at(g).typeId
+                    var concreteType = placeholderType
+                    if placeholderType != noHirType && typeIsInferred(state, placeholderType) &&
+                        placeholderType < state.hir.types.len() {
+                        let inferVar = state.hir.types.at(placeholderType).inferVar
+                        match lookupInferBinding(bindings, inferVar) {
+                            Some(bound) => {
+                                concreteType = bound
+                            }
+                            None => {}
+                        }
+                    } else if g < callGenTypes.len() {
+                        concreteType = callGenTypes.at(g)
+                    }
+                    inferredGenTypes.push(concreteType)
+                }
+                callGenTypes = move inferredGenTypes
             }
             var callOwnerArgs = typeGenericTypeArgs(state, callRecvType)
             if callOwnerArgs.len() == 0 && calleeOwnerHasGenerics && callGenTypes.len() > 0 {

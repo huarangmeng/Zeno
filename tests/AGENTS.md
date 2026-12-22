@@ -1,7 +1,7 @@
 # `tests/` AI 指南（规格测试集与运行时 ABI 烟雾测试）
 
 `tests/` 包含两套互相独立但均被自举门禁强制执行的验收测试：
-1. `tests/spec/`：语言语义、诊断、清单、包图、布局与增量编译规格测试（共 **69 项**，配合 `package-tests` 5 项与 `examples/` 10 项合计 **84 项**，由 `scripts/run_spec_tests.py` 驱动）。
+1. `tests/spec/`：语言语义、诊断、清单、包图、布局与增量编译规格测试（共 **72 项**，配合 `package-tests` 5 项与 `examples/` 10 项合计 **87 项**，由 `scripts/run_spec_tests.py` 驱动）。
 2. `tests/runtime/`：纯 Zeno 运行时静态库（`libzeno-runtime*.a`）的 **106 符号导出门禁**与 **4 套 C++20 ABI 烟雾测试**（由 `tests/runtime/run_smoke.sh` 驱动）。
 
 包级测试现已迁移至与 `src/` 同级的 `tests/` 目录，由 `zeno test <pkg>` 作为独立黑盒测试包 `tests` 自动发现（仅可访问目标包 `pub` 接口）：
@@ -15,8 +15,8 @@
 
 | 目录 | 数量 | 调用子命令 | 判定规则与标记语法 |
 | --- | --- | --- | --- |
-| `spec/compile-pass/*.zn` | 11 | `zeno test --diagnostic-format json` | 退出码 `0`、零 error 诊断、所有 `example` 中 `expect` 通过 |
-| `spec/compile-fail/*.zn` | 21 | `zeno check --diagnostic-format json` | 退出码 `1`；每个 `// expected-error[E....]` 必须匹配**同文件、同行、同错误码**的 JSON 诊断，且**禁止**用 staged 诊断（`E9001`–`E9003`）通过 |
+| `spec/compile-pass/*.zn` | 13 | `zeno test --diagnostic-format json` | 退出码 `0`、零 error 诊断、所有 `example` 中 `expect` 通过 |
+| `spec/compile-fail/*.zn` | 22 | `zeno check --diagnostic-format json` | 退出码 `1`；每个 `// expected-error[E....]` 必须匹配**同文件、同行、同错误码**的 JSON 诊断，且**禁止**用 staged 诊断（`E9001`–`E9003`）通过 |
 | `spec/manifest-pass/*.toml` | 3 | `zeno manifest-check --diagnostic-format json` | 退出码 `0`、零 error 诊断 |
 | `spec/manifest-fail/*.toml` | 19 | `zeno manifest-check --diagnostic-format json` | 退出码 `1`；匹配 `# expected-error[E....]` 或 `# expected-error: ...` 同行诊断 |
 | `spec/package-fail/<case>/` | 6 | `zeno package-check --diagnostic-format json` | 退出码 `1`；扫描目录内 `Zeno.toml`/`Zeno.lock` 的 `# expected-error[...]` 标记（离线测试，不访问网络） |
@@ -35,17 +35,18 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `runtime/run_smoke.sh` | 校验目标 `.a`：(1) `nm` 绝不含 `zeno_stage0_*`；(2) 完整导出 106/106 `runtime.<mod>.<name>`；(3) 用 `-UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread` 编译并运行 4 套测试 |
+| `runtime/run_smoke.sh` | 校验目标 `.a`：(1) `nm` 绝不含 `zeno_stage0_*`；(2) 完整导出 106/106 `runtime.<mod>.<name>`；(3) POSIX 用 `-UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread` 编译运行 4 套测试；Windows（MSYS2/MinGW）编译运行 `smoke`/`collections_smoke`/`task_sync_smoke`/`host_os_windows_smoke` |
 | `runtime/include/*.h` | C ABI 头文件（`zeno_stage0_runtime.h`、`collections.h`、`sync.h`、`task.h`、`host_os.h`），通过 `ZENO_RUNTIME_ASM("runtime.<mod>.<name>")` 将历史 C 函数名重定向到纯 Zeno 真实链接符号 |
 | `runtime/smoke.cpp` | 分配器（含超对齐/realloc/零尺寸）、panic/OOM（含子进程 abort 与 trap 信号校验）与基础线程测试 |
 | `runtime/collections_smoke.cpp` | `Vec`/`String`/`Map`/`Set`/`Box` 底层字节存储、OOM 恢复与自定义分配器回调测试 |
 | `runtime/task_sync_smoke.cpp` | `Mutex`/`Condvar`/`Once`/`AtomicU64` 与 `Task`（join/timeout/cancel/detach）并发测试 |
-| `runtime/host_os_smoke.cpp` | `io`/`fs`（含 `writeAtomic`、symlink `lstat`、`readDir` 字典序）/`env`/`proc`/`time` 宿主测试 |
+| `runtime/host_os_smoke.cpp` | POSIX 宿主测试：`io`/`fs`（含 `writeAtomic`、symlink `lstat`、`readDir` 字典序）/`env`/`proc`/`time` |
+| `runtime/host_os_windows_smoke.cpp` | Windows 宿主测试（Win32 实现）：`io`/`fs`/`env`/`proc`/`time` |
 
 ## 3. 常用运行命令
 
 ```sh
-# 运行全量规格 + 包级测试 + 示例（84/84）
+# 运行全量规格 + 包级测试 + 示例（87/87）
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 
 # 只运行包级测试或按分类与关键词过滤

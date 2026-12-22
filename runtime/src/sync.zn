@@ -1,358 +1,94 @@
-//! 纯 Zeno 实现的同步原语运行时：互斥量、条件变量、一次性执行与 64 位原子操作。
-//!
-//! 句柄布局保持与 C ABI 一致：互斥量与条件变量各按 64 字节对齐分配，
-//! 以同时覆盖 macOS（pthread_mutex_t 为 64 字节）与 Linux（为 40 字节）的
-//! pthread 实现；原子内存序参数保留头文件中的完整校验与错误码语义。
+//! 纯 Zeno 同步运行时：互斥量、条件变量、Once 与原子操作。
 
 use core.ffi.{CConstPointer, CPointer}
 use core.raw.{
-    addressOfMut, atomicCompareExchangeU64, atomicExchangeU64, atomicFetchAddU64,
-    atomicFetchSubU64, atomicLoadU64, atomicStoreU64, constPtrCast, isNull, isNullConst,
-    nullPtr, ptrAsConst, ptrByteAdd, ptrCast, ptrReadMut, ptrWrite, ptrWriteBytes,
+    atomicCompareExchangeU64, atomicExchangeU64, atomicFetchAddU64, atomicFetchSubU64,
+    atomicLoadU64, atomicStoreU64, constPtrCast, isNull, isNullConst, ptrCast, ptrReadMut,
+    ptrWrite,
 }
 
-const syncOk: I32 = 0
-const syncInvalidArgument: I32 = 1
-const syncResourceUnavailable: I32 = 2
-const syncBusy: I32 = 3
-const syncTimeout: I32 = 4
-const syncNotOwner: I32 = 5
-const syncSystemError: I32 = 6
-const syncInvalidMemoryOrder: I32 = 7
-
-const maxTimeSeconds: U64 = 9223372036854775807
-const mutexStorageSize: USize = 64
-const condvarStorageSize: USize = 64
-const onceStorageSize: USize = 160
-const condvarOffset: ISize = 64
-const onceStateOffset: ISize = 128
-
-static errorCheckKind: U64 = 0
+use runtime.sys.sync.{
+    broadcastCondvar, callOnce, createCondvar, createMutex, createOnce, deadlineAfter,
+    destroyCondvar, destroyMutex, destroyOnce, lockMutex, signalCondvar, syncInvalidArgument,
+    syncInvalidMemoryOrder, syncOk, syncTimeout, tryLockMutex, unlockMutex, waitCondvar,
+    waitCondvarUntil,
+}
 
 @Layout(C)
 pub copy struct AtomicU64 {
     pub value: U64
 }
 
-@Layout(C)
-pub copy struct Timespec {
-    pub seconds: U64
-    pub nanoseconds: U64
-}
-
-@Layout(C)
-copy struct MutexAttrStorage {
-    first: U64
-    second: U64
-}
-
-@Export("malloc")
-trust extern "C" fun cMalloc(size: USize) -> CPointer<U8>
-
-@Export("free")
-trust extern "C" fun cFree(pointer: CPointer<U8>)
-
-@Export("clock_gettime")
-trust extern "C" fun clockGettime(clockId: I32, outTime: CPointer<Timespec>) -> I32
-
-@Export("pthread_mutexattr_init")
-trust extern "C" fun pthreadMutexattrInit(attributes: CPointer<U8>) -> I32
-
-@Export("pthread_mutexattr_settype")
-trust extern "C" fun pthreadMutexattrSettype(attributes: CPointer<U8>, kind: I32) -> I32
-
-@Export("pthread_mutexattr_destroy")
-trust extern "C" fun pthreadMutexattrDestroy(attributes: CPointer<U8>) -> I32
-
-@Export("pthread_mutex_init")
-trust extern "C" fun pthreadMutexInit(mutex: CPointer<U8>, attributes: CPointer<U8>) -> I32
-
-@Export("pthread_mutex_destroy")
-trust extern "C" fun pthreadMutexDestroy(mutex: CPointer<U8>) -> I32
-
-@Export("pthread_mutex_lock")
-trust extern "C" fun pthreadMutexLock(mutex: CPointer<U8>) -> I32
-
-@Export("pthread_mutex_trylock")
-trust extern "C" fun pthreadMutexTrylock(mutex: CPointer<U8>) -> I32
-
-@Export("pthread_mutex_unlock")
-trust extern "C" fun pthreadMutexUnlock(mutex: CPointer<U8>) -> I32
-
-@Export("pthread_cond_init")
-trust extern "C" fun pthreadCondInit(cond: CPointer<U8>, attributes: CPointer<U8>) -> I32
-
-@Export("pthread_cond_destroy")
-trust extern "C" fun pthreadCondDestroy(cond: CPointer<U8>) -> I32
-
-@Export("pthread_cond_wait")
-trust extern "C" fun pthreadCondWait(cond: CPointer<U8>, mutex: CPointer<U8>) -> I32
-
-@Export("pthread_cond_timedwait")
-trust extern "C" fun pthreadCondTimedwait(
-    cond: CPointer<U8>,
-    mutex: CPointer<U8>,
-    deadline: CPointer<Timespec>,
-) -> I32
-
-@Export("pthread_cond_signal")
-trust extern "C" fun pthreadCondSignal(cond: CPointer<U8>) -> I32
-
-@Export("pthread_cond_broadcast")
-trust extern "C" fun pthreadCondBroadcast(cond: CPointer<U8>) -> I32
-
-@Export("pthread_create")
-trust extern "C" fun pthreadCreate(
-    thread: CPointer<U64>,
-    attr: CPointer<U8>,
-    startRoutine: fun(context: CPointer<U8>) -> Unit,
-    arg: CPointer<U8>,
-) -> I32
-
-@Export("pthread_join")
-trust extern "C" fun pthreadJoin(thread: U64, retval: CPointer<CPointer<U8>>) -> I32
-
-fun isTimeoutError(error: I32) -> Bool {
-    // macOS ETIMEDOUT = 60，Linux ETIMEDOUT = 110。
-    return error == 60 || error == 110
-}
-
-fun resourceStatus(error: I32) -> I32 {
-    // ENOMEM 在两个平台均为 12；EAGAIN 在 macOS 为 35、Linux 为 11。
-    if error == 12 || error == 11 || error == 35 {
-        return syncResourceUnavailable
-    }
-    return syncSystemError
-}
-
-fun mutexStatus(error: I32) -> I32 {
-    if error == 0 {
-        return syncOk
-    }
-    // EBUSY 在两个平台均为 16；EDEADLK 在 macOS 为 11、Linux 为 35。
-    if error == 16 || error == 11 || error == 35 {
-        return syncBusy
-    }
-    if error == 1 {
-        return syncNotOwner
-    }
-    return syncSystemError
-}
-
-fun errorCheckMutexType() -> I32 {
-    return trust {
-        let cacheSlot = addressOfMut(errorCheckKind)
-        let cached = atomicLoadU64(ptrAsConst(cacheSlot))
-        if cached != 0 {
-            return I32.truncate(cached)
-        }
-        var selected: I32 = 1
-        var attributes = MutexAttrStorage { first: 0, second: 0 }
-        let attributePointer = ptrCast::<MutexAttrStorage, U8>(addressOfMut(attributes))
-        let probe = cMalloc(mutexStorageSize)
-        if !isNull(probe) {
-            ptrWriteBytes(probe, 0, mutexStorageSize)
-            var candidate: I32 = 1
-            var found = false
-            while candidate <= 2 && !found {
-                if pthreadMutexattrInit(attributePointer) == 0 {
-                    if pthreadMutexattrSettype(attributePointer, candidate) == 0 {
-                        if pthreadMutexInit(probe, attributePointer) == 0 {
-                            if pthreadMutexLock(probe) == 0 {
-                                let secondError = pthreadMutexLock(probe)
-                                if secondError == 11 || secondError == 35 {
-                                    selected = candidate
-                                    found = true
-                                    let unlockOnce = pthreadMutexUnlock(probe)
-                                } else if secondError == 0 {
-                                    let unlockFirst = pthreadMutexUnlock(probe)
-                                    let unlockSecond = pthreadMutexUnlock(probe)
-                                } else {
-                                    let unlockOnce = pthreadMutexUnlock(probe)
-                                }
-                            }
-                            let destroyProbe = pthreadMutexDestroy(probe)
-                        }
-                    }
-                    let destroyAttributes = pthreadMutexattrDestroy(attributePointer)
-                }
-                candidate += 1
-            }
-            cFree(probe)
-        }
-        atomicStoreU64(cacheSlot, selected as U64)
-        return selected
-    }
-}
-
-fun condvarPointerOfOnce(once: CPointer<U8>) -> CPointer<U8> {
-    return ptrByteAdd(once, condvarOffset)
-}
-
-fun statePointerOfOnce(once: CPointer<U8>) -> CPointer<U64> {
-    return ptrCast::<U8, U64>(ptrByteAdd(once, onceStateOffset))
-}
-
-fun deadlineAfter(milliseconds: U64) -> Timespec {
-    return trust {
-        var deadline = Timespec { seconds: 0, nanoseconds: 0 }
-        let clockResult = clockGettime(0, addressOfMut(deadline))
-        let seconds = milliseconds / 1000
-        let nanoseconds = (milliseconds % 1000) * 1000000
-        if seconds > maxTimeSeconds - deadline.seconds {
-            deadline.seconds = maxTimeSeconds
-            deadline.nanoseconds = 999999999
-            return deadline
-        }
-        deadline.seconds += seconds
-        deadline.nanoseconds += nanoseconds
-        if deadline.nanoseconds >= 1000000000 {
-            deadline.seconds += 1
-            deadline.nanoseconds -= 1000000000
-        }
-        return deadline
-    }
-}
-
 @Export("runtime.sync.mutexCreate")
 @Abi(C)
 pub fun mutexCreate(outMutex: CPointer<CPointer<U8>>) -> I32 {
-    return trust {
-        if isNull(outMutex) {
-            return syncInvalidArgument
-        }
-        ptrWrite(outMutex, nullPtr::<U8>())
-        let storage = cMalloc(mutexStorageSize)
-        if isNull(storage) {
-            return syncResourceUnavailable
-        }
-        ptrWriteBytes(storage, 0, mutexStorageSize)
-        var attributes = MutexAttrStorage { first: 0, second: 0 }
-        let attributePointer = ptrCast::<MutexAttrStorage, U8>(addressOfMut(attributes))
-        let mutexType = errorCheckMutexType()
-        var error = pthreadMutexattrInit(attributePointer)
-        let attributesInitialized = error == 0
-        if error == 0 {
-            error = pthreadMutexattrSettype(attributePointer, mutexType)
-        }
-        if error == 0 {
-            error = pthreadMutexInit(storage, attributePointer)
-        }
-        if attributesInitialized {
-            let destroyAttributes = pthreadMutexattrDestroy(attributePointer)
-        }
-        if error != 0 {
-            cFree(storage)
-            return resourceStatus(error)
-        }
-        ptrWrite(outMutex, storage)
-        return syncOk
+    if isNull::<CPointer<U8>>(outMutex) {
+        return syncInvalidArgument
     }
+    return createMutex(outMutex)
 }
 
 @Export("runtime.sync.mutexDestroy")
 @Abi(C)
 pub fun mutexDestroy(mutex: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(mutex) {
-            return syncInvalidArgument
-        }
-        let error = pthreadMutexDestroy(mutex)
-        if error == 16 {
-            return syncBusy
-        }
-        if error != 0 {
-            return syncSystemError
-        }
-        cFree(mutex)
-        return syncOk
+    if isNull::<U8>(mutex) {
+        return syncInvalidArgument
     }
+    return destroyMutex(mutex)
 }
 
 @Export("runtime.sync.mutexLock")
 @Abi(C)
 pub fun mutexLock(mutex: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(mutex) {
-            return syncInvalidArgument
-        }
-        return mutexStatus(pthreadMutexLock(mutex))
+    if isNull::<U8>(mutex) {
+        return syncInvalidArgument
     }
+    return lockMutex(mutex)
 }
 
 @Export("runtime.sync.mutexTryLock")
 @Abi(C)
 pub fun mutexTryLock(mutex: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(mutex) {
-            return syncInvalidArgument
-        }
-        return mutexStatus(pthreadMutexTrylock(mutex))
+    if isNull::<U8>(mutex) {
+        return syncInvalidArgument
     }
+    return tryLockMutex(mutex)
 }
 
 @Export("runtime.sync.mutexUnlock")
 @Abi(C)
 pub fun mutexUnlock(mutex: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(mutex) {
-            return syncInvalidArgument
-        }
-        return mutexStatus(pthreadMutexUnlock(mutex))
+    if isNull::<U8>(mutex) {
+        return syncInvalidArgument
     }
+    return unlockMutex(mutex)
 }
 
 @Export("runtime.sync.condvarCreate")
 @Abi(C)
 pub fun condvarCreate(outCondvar: CPointer<CPointer<U8>>) -> I32 {
-    return trust {
-        if isNull(outCondvar) {
-            return syncInvalidArgument
-        }
-        ptrWrite(outCondvar, nullPtr::<U8>())
-        let storage = cMalloc(condvarStorageSize)
-        if isNull(storage) {
-            return syncResourceUnavailable
-        }
-        ptrWriteBytes(storage, 0, condvarStorageSize)
-        let error = pthreadCondInit(storage, nullPtr::<U8>())
-        if error != 0 {
-            cFree(storage)
-            return resourceStatus(error)
-        }
-        ptrWrite(outCondvar, storage)
-        return syncOk
+    if isNull::<CPointer<U8>>(outCondvar) {
+        return syncInvalidArgument
     }
+    return createCondvar(outCondvar)
 }
 
 @Export("runtime.sync.condvarDestroy")
 @Abi(C)
 pub fun condvarDestroy(condvar: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(condvar) {
-            return syncInvalidArgument
-        }
-        let error = pthreadCondDestroy(condvar)
-        if error == 16 {
-            return syncBusy
-        }
-        if error != 0 {
-            return syncSystemError
-        }
-        cFree(condvar)
-        return syncOk
+    if isNull::<U8>(condvar) {
+        return syncInvalidArgument
     }
+    return destroyCondvar(condvar)
 }
 
 @Export("runtime.sync.condvarWait")
 @Abi(C)
 pub fun condvarWait(condvar: CPointer<U8>, mutex: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(condvar) || isNull(mutex) {
-            return syncInvalidArgument
-        }
-        return mutexStatus(pthreadCondWait(condvar, mutex))
+    if isNull::<U8>(condvar) || isNull::<U8>(mutex) {
+        return syncInvalidArgument
     }
+    return waitCondvar(condvar, mutex)
 }
 
 @Export("runtime.sync.condvarWaitTimeout")
@@ -362,107 +98,51 @@ pub fun condvarWaitTimeout(
     mutex: CPointer<U8>,
     timeoutMilliseconds: U64,
 ) -> I32 {
-    return trust {
-        if isNull(condvar) || isNull(mutex) {
-            return syncInvalidArgument
-        }
-        var deadline = deadlineAfter(timeoutMilliseconds)
-        let error = pthreadCondTimedwait(condvar, mutex, addressOfMut(deadline))
-        if isTimeoutError(error) {
-            return syncTimeout
-        }
-        return mutexStatus(error)
+    if isNull::<U8>(condvar) || isNull::<U8>(mutex) {
+        return syncInvalidArgument
     }
+    let deadline = deadlineAfter(timeoutMilliseconds)
+    let status = waitCondvarUntil(condvar, mutex, deadline)
+    if status == syncTimeout {
+        return syncTimeout
+    }
+    return status
 }
 
 @Export("runtime.sync.condvarSignal")
 @Abi(C)
 pub fun condvarSignal(condvar: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(condvar) {
-            return syncInvalidArgument
-        }
-        if pthreadCondSignal(condvar) == 0 {
-            return syncOk
-        }
-        return syncSystemError
+    if isNull::<U8>(condvar) {
+        return syncInvalidArgument
     }
+    return signalCondvar(condvar)
 }
 
 @Export("runtime.sync.condvarBroadcast")
 @Abi(C)
 pub fun condvarBroadcast(condvar: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(condvar) {
-            return syncInvalidArgument
-        }
-        if pthreadCondBroadcast(condvar) == 0 {
-            return syncOk
-        }
-        return syncSystemError
+    if isNull::<U8>(condvar) {
+        return syncInvalidArgument
     }
+    return broadcastCondvar(condvar)
 }
 
 @Export("runtime.sync.onceCreate")
 @Abi(C)
 pub fun onceCreate(outOnce: CPointer<CPointer<U8>>) -> I32 {
-    return trust {
-        if isNull(outOnce) {
-            return syncInvalidArgument
-        }
-        ptrWrite(outOnce, nullPtr::<U8>())
-        let storage = cMalloc(onceStorageSize)
-        if isNull(storage) {
-            return syncResourceUnavailable
-        }
-        ptrWriteBytes(storage, 0, onceStorageSize)
-        var error = pthreadMutexInit(storage, nullPtr::<U8>())
-        let mutexInitialized = error == 0
-        if error == 0 {
-            error = pthreadCondInit(condvarPointerOfOnce(storage), nullPtr::<U8>())
-        }
-        if error != 0 {
-            if mutexInitialized {
-                let destroyMutex = pthreadMutexDestroy(storage)
-            }
-            cFree(storage)
-            return resourceStatus(error)
-        }
-        ptrWrite(statePointerOfOnce(storage), 0)
-        ptrWrite(outOnce, storage)
-        return syncOk
+    if isNull::<CPointer<U8>>(outOnce) {
+        return syncInvalidArgument
     }
+    return createOnce(outOnce)
 }
 
 @Export("runtime.sync.onceDestroy")
 @Abi(C)
 pub fun onceDestroy(once: CPointer<U8>) -> I32 {
-    return trust {
-        if isNull(once) {
-            return syncInvalidArgument
-        }
-        let lockError = pthreadMutexLock(once)
-        if lockError != 0 {
-            return syncSystemError
-        }
-        let state = ptrReadMut(statePointerOfOnce(once))
-        let unlockError = pthreadMutexUnlock(once)
-        if state == 1 {
-            return syncBusy
-        }
-        var error = pthreadCondDestroy(condvarPointerOfOnce(once))
-        if error == 0 {
-            error = pthreadMutexDestroy(once)
-        }
-        if error != 0 {
-            if error == 16 {
-                return syncBusy
-            }
-            return syncSystemError
-        }
-        cFree(once)
-        return syncOk
+    if isNull::<U8>(once) {
+        return syncInvalidArgument
     }
+    return destroyOnce(once)
 }
 
 @Export("runtime.sync.onceCall")
@@ -472,52 +152,10 @@ pub fun onceCall(
     function: fun(context: CPointer<U8>) -> Unit,
     context: CPointer<U8>,
 ) -> I32 {
-    return trust {
-        if isNull(once) {
-            return syncInvalidArgument
-        }
-        let functionPointer = function as CPointer<U8>
-        if isNull(functionPointer) {
-            return syncInvalidArgument
-        }
-        let lockError = pthreadMutexLock(once)
-        if lockError != 0 {
-            return syncSystemError
-        }
-        let statePointer = statePointerOfOnce(once)
-        while ptrReadMut(statePointer) == 1 {
-            let waitError = pthreadCondWait(condvarPointerOfOnce(once), once)
-            if waitError != 0 {
-                let unlockError = pthreadMutexUnlock(once)
-                return syncSystemError
-            }
-        }
-        if ptrReadMut(statePointer) == 2 {
-            let unlockError = pthreadMutexUnlock(once)
-            return syncOk
-        }
-        ptrWrite(statePointer, 1)
-        let unlockError = pthreadMutexUnlock(once)
-
-        // 通过直接传递给 pthread_create 的 C 回调入口同步执行初始化函数。
-        var helperThread: U64 = 0
-        var helperResult: CPointer<U8> = nullPtr::<U8>()
-        let startError = pthreadCreate(
-            addressOfMut(helperThread),
-            nullPtr::<U8>(),
-            function,
-            context,
-        )
-        if startError == 0 {
-            let joinError = pthreadJoin(helperThread, addressOfMut(helperResult))
-        }
-
-        let relockError = pthreadMutexLock(once)
-        ptrWrite(statePointer, 2)
-        let broadcastError = pthreadCondBroadcast(condvarPointerOfOnce(once))
-        let finalUnlockError = pthreadMutexUnlock(once)
-        return syncOk
+    if isNull::<U8>(once) {
+        return syncInvalidArgument
     }
+    return callOnce(once, function, context)
 }
 
 fun validLoadOrder(order: I32) -> Bool {
@@ -552,7 +190,7 @@ fun validFailureOrder(success: I32, failure: I32) -> Bool {
 @Abi(C)
 pub fun atomicU64Init(atomic: CPointer<AtomicU64>, value: U64) {
     trust {
-        if isNull(atomic) {
+        if isNull::<AtomicU64>(atomic) {
             return
         }
         atomicStoreU64(ptrCast::<AtomicU64, U64>(atomic), value)
@@ -567,14 +205,14 @@ pub fun atomicU64Load(
     outValue: CPointer<U64>,
 ) -> I32 {
     return trust {
-        if isNullConst(atomic) || isNull(outValue) {
+        if isNullConst::<AtomicU64>(atomic) || isNull::<U64>(outValue) {
             return syncInvalidArgument
         }
         if !validLoadOrder(order) {
             return syncInvalidMemoryOrder
         }
         let loaded = atomicLoadU64(constPtrCast::<AtomicU64, U64>(atomic))
-        ptrWrite(outValue, loaded)
+        ptrWrite::<U64>(outValue, loaded)
         return syncOk
     }
 }
@@ -583,7 +221,7 @@ pub fun atomicU64Load(
 @Abi(C)
 pub fun atomicU64Store(atomic: CPointer<AtomicU64>, value: U64, order: I32) -> I32 {
     return trust {
-        if isNull(atomic) {
+        if isNull::<AtomicU64>(atomic) {
             return syncInvalidArgument
         }
         if !validStoreOrder(order) {
@@ -603,14 +241,14 @@ pub fun atomicU64Exchange(
     outPrevious: CPointer<U64>,
 ) -> I32 {
     return trust {
-        if isNull(atomic) || isNull(outPrevious) {
+        if isNull::<AtomicU64>(atomic) || isNull::<U64>(outPrevious) {
             return syncInvalidArgument
         }
         if !validAtomicOrder(order) {
             return syncInvalidMemoryOrder
         }
         let previous = atomicExchangeU64(ptrCast::<AtomicU64, U64>(atomic), value)
-        ptrWrite(outPrevious, previous)
+        ptrWrite::<U64>(outPrevious, previous)
         return syncOk
     }
 }
@@ -626,24 +264,24 @@ pub fun atomicU64CompareExchange(
     outExchanged: CPointer<I32>,
 ) -> I32 {
     return trust {
-        if isNull(atomic) || isNull(expected) || isNull(outExchanged) {
+        if isNull::<AtomicU64>(atomic) || isNull::<U64>(expected) || isNull::<I32>(outExchanged) {
             return syncInvalidArgument
         }
         if !validAtomicOrder(successOrder) || !validAtomicOrder(failureOrder) ||
             !validFailureOrder(successOrder, failureOrder) {
             return syncInvalidMemoryOrder
         }
-        let expectedValue = ptrReadMut(expected)
+        let expectedValue = ptrReadMut::<U64>(expected)
         let outcome = atomicCompareExchangeU64(
             ptrCast::<AtomicU64, U64>(atomic),
             expectedValue,
             desired,
         )
         if outcome.0 {
-            ptrWrite(outExchanged, 1)
+            ptrWrite::<I32>(outExchanged, 1)
         } else {
-            ptrWrite(expected, outcome.1)
-            ptrWrite(outExchanged, 0)
+            ptrWrite::<U64>(expected, outcome.1)
+            ptrWrite::<I32>(outExchanged, 0)
         }
         return syncOk
     }
@@ -658,14 +296,14 @@ pub fun atomicU64FetchAdd(
     outPrevious: CPointer<U64>,
 ) -> I32 {
     return trust {
-        if isNull(atomic) || isNull(outPrevious) {
+        if isNull::<AtomicU64>(atomic) || isNull::<U64>(outPrevious) {
             return syncInvalidArgument
         }
         if !validAtomicOrder(order) {
             return syncInvalidMemoryOrder
         }
         let previous = atomicFetchAddU64(ptrCast::<AtomicU64, U64>(atomic), value)
-        ptrWrite(outPrevious, previous)
+        ptrWrite::<U64>(outPrevious, previous)
         return syncOk
     }
 }
@@ -679,14 +317,14 @@ pub fun atomicU64FetchSub(
     outPrevious: CPointer<U64>,
 ) -> I32 {
     return trust {
-        if isNull(atomic) || isNull(outPrevious) {
+        if isNull::<AtomicU64>(atomic) || isNull::<U64>(outPrevious) {
             return syncInvalidArgument
         }
         if !validAtomicOrder(order) {
             return syncInvalidMemoryOrder
         }
         let previous = atomicFetchSubU64(ptrCast::<AtomicU64, U64>(atomic), value)
-        ptrWrite(outPrevious, previous)
+        ptrWrite::<U64>(outPrevious, previous)
         return syncOk
     }
 }

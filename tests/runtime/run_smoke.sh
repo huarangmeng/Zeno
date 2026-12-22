@@ -142,12 +142,25 @@ do
 done
 echo "PASS: 106/106 纯 Zeno 运行时符号校验通过"
 
-COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread -I$SCRIPT_DIR/include"
+IS_WINDOWS=0
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
 
-for suite in smoke collections_smoke task_sync_smoke host_os_smoke; do
+if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -I$SCRIPT_DIR/include"
+    SUITES="smoke collections_smoke task_sync_smoke host_os_windows_smoke"
+    EXE_SUFFIX=".exe"
+else
+    COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread -I$SCRIPT_DIR/include"
+    SUITES="smoke collections_smoke task_sync_smoke host_os_smoke"
+    EXE_SUFFIX=""
+fi
+
+for suite in $SUITES; do
     echo "==> 编译并运行运行时测试: $suite"
-    "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/$suite.cpp" "$RUNTIME_LIB" -o "$BUILD_DIR/$suite"
-    "$BUILD_DIR/$suite"
+    "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/$suite.cpp" "$RUNTIME_LIB" -o "$BUILD_DIR/$suite$EXE_SUFFIX"
+    "$BUILD_DIR/$suite$EXE_SUFFIX"
     echo "PASS: $suite"
 done
 

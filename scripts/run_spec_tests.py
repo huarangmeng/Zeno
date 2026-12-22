@@ -865,13 +865,18 @@ def run_example_case(
                         f"build-{mode}: 退出码 {build_record.returncode}，期望 0{suffix}"
                     )
                     continue
-                if not output_path.is_file():
+                actual_output_path = output_path
+                if not actual_output_path.is_file():
+                    exe_candidate = Path(str(output_path) + ".exe")
+                    if exe_candidate.is_file():
+                        actual_output_path = exe_candidate
+                if not actual_output_path.is_file():
                     reasons.append(f"build-{mode}: 未生成产物 {output_path}")
                     continue
-                if not os.access(str(output_path), os.X_OK):
-                    reasons.append(f"build-{mode}: 产物不可执行 {output_path}")
+                if os.name != "nt" and not os.access(str(actual_output_path), os.X_OK):
+                    reasons.append(f"build-{mode}: 产物不可执行 {actual_output_path}")
                     continue
-                run_result = run_command([str(output_path)], temp_root, timeout)
+                run_result = run_command([str(actual_output_path)], temp_root, timeout)
                 run_record = make_command_record(
                     f"run-{mode}", run_result, parse_json=False
                 )

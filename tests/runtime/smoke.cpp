@@ -12,8 +12,10 @@
 #include <string>
 #include <type_traits>
 
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static_assert(std::is_standard_layout_v<zeno_stage0_bytes>);
 static_assert(std::is_trivially_copyable_v<zeno_stage0_source_location>);
@@ -22,7 +24,7 @@ static_assert(std::is_trivially_copyable_v<zeno_stage0_oom_info>);
 
 namespace {
 
-#if !defined(ZENO_STAGE0_SMOKE_SKIP_DEATH_TESTS)
+#if !defined(ZENO_STAGE0_SMOKE_SKIP_DEATH_TESTS) && !defined(_WIN32)
 zeno_stage0_bytes bytes(const uint8_t *data, size_t length) noexcept {
   return zeno_stage0_bytes{data, length};
 }
@@ -96,7 +98,7 @@ void testThread() {
          ZENO_STAGE0_THREAD_INVALID_ARGUMENT);
 }
 
-#if !defined(ZENO_STAGE0_SMOKE_SKIP_DEATH_TESTS)
+#if !defined(ZENO_STAGE0_SMOKE_SKIP_DEATH_TESTS) && !defined(_WIN32)
 void invokePanicAbort() {
   static constexpr uint8_t message[] = "smoke panic";
   const zeno_stage0_panic_info info{
@@ -195,7 +197,7 @@ void expectTrap(void (*operation)()) {
 int main() {
   testAllocator();
   testThread();
-#if !defined(ZENO_STAGE0_SMOKE_SKIP_DEATH_TESTS)
+#if !defined(ZENO_STAGE0_SMOKE_SKIP_DEATH_TESTS) && !defined(_WIN32)
   expectAbort(invokePanicAbort,
               {"zeno panic: smoke panic\n", "PanicInfo ABI: 1\n",
                "at tests/smoke.cpp:42:7 in runtime_smoke\n",

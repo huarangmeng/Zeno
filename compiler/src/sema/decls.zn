@@ -13,7 +13,8 @@ use zeno.hir.{
     HirAbi, HirAccessMode, HirAnnotation, HirBody, HirBuiltinTypeRole, HirDecl, HirDeclId,
     HirDeclKind, HirEffectBits, HirExampleEntry, HirFieldDecl, HirFnId, HirFunction, HirGenericArg,
     HirGenericParam, HirGenericParamKind, HirImplRecord, HirLocalInfo, HirParam, HirReturnMode,
-    HirSourcePath, HirStmt, HirTrustLevel, HirTypeId, HirVariantDecl, HirViewKind, ModuleId,
+    HirSourcePath, HirStmt, HirTrustLevel, HirTypeId, HirTypeKind, HirVariantDecl, HirViewKind,
+    ModuleId,
     ResolvedPackage, ResolvedSymbol, ResolvedSymbolKind, SymbolId, effectNone, emptyHirPattern,
     noHirBody, noHirDecl, noHirExpr, noHirFn, noHirPattern, noHirType, noModule, noSymbol,
 }
@@ -22,6 +23,7 @@ use zeno.sema.annotations.{
     validateAggregateLayout, validateAnnotationsList, validateLayoutAnnotation,
 }
 use zeno.sema.state.{
+    methodBucket,
     FnMeta, MemberDeclInfo, MethodInfo, PendingBody, PendingConst, SemaState, TypeSubst,
     cloneHirAccessModes, cloneHirAnnotations, cloneHirGenericParams, cloneSourcePaths,
     cloneStringArray, cloneTypeIds, makeExampleLlvmSymbol, makeLlvmSymbol, semaError,
@@ -32,8 +34,8 @@ use zeno.sema.symbols.{
     lowerTypeNode, returnModeFor,
 }
 use zeno.sema.types.{
-    freshInferredType, makeNamedType, typeContainsView, typeIsCopy, typeRecordName,
-    typeViewKind, unitHirTypeId,
+    freshInferredType, makeNamedType, typeContainsInferVar, typeContainsView, typeIsCopy,
+    typeRecordName, typeViewKind, unitHirTypeId,
 }
 
 fun newDeclForSymbol(symbol: ResolvedSymbol, span: Span, kind: HirDeclKind) -> HirDecl {
@@ -57,6 +59,7 @@ fun newDeclForSymbol(symbol: ResolvedSymbol, span: Span, kind: HirDeclKind) -> H
         fields: Vec::<HirFieldDecl>.withCapacity(0),
         variants: Vec::<HirVariantDecl>.withCapacity(0),
         interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        supertraits: Vec::<HirDeclId>.withCapacity(0),
         viewKind: .None,
         isCopy: false,
         builtinRole: role,
@@ -783,6 +786,8 @@ fun createFunctionShell(
         if paramNames.len() > 0 && paramNames.at(0).view() == "self" && paramTypes.len() > 0 {
             // Keep the receiver as the first parameter for arity checks.
         }
+        let bucket = methodBucket(signature.name.name.view())
+        state.methodBuckets.atMut(bucket).push(state.methods.len())
         state.methods.push(MethodInfo {
             ownerDecl: ownerDecl,
             interfaceDecl: interfaceDecl,
@@ -1045,9 +1050,68 @@ pub fun fillInterfaceDecl(
         }
         memberIndex += 1
     }
+    var supertraitDecls = Vec::<HirDeclId>.withCapacity(interfaceDecl.supertraits.len())
+    for s in 0..interfaceDecl.supertraits.len() {
+        let supertraitType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            interfaceDecl.supertraits.at(s),
+            cloneTypeSubst(loweredGenerics.subst),
+            noHirType,
+        )
+        if supertraitType != noHirType && supertraitType < state.hir.types.len() {
+            let supertraitTy = state.hir.types.at(supertraitType)
+            if supertraitTy.kind == HirTypeKind.Named && supertraitTy.declId != noHirDecl &&
+                supertraitTy.declId != declId {
+                supertraitDecls.push(supertraitTy.declId)
+            }
+        }
+    }
     var decl = state.hir.decls.atMut(declId)
     decl.genericParams = move loweredGenerics.params
     decl.interfaceMethods = move methodIds
+    decl.supertraits = move supertraitDecls
+}
+fun cloneSingleGenericParam(parameter: HirGenericParam) -> HirGenericParam {
+    return HirGenericParam {
+        span: parameter.span,
+        name: String.from(parameter.name.view()),
+        kind: parameter.kind,
+        hasType: parameter.hasType,
+        typeId: parameter.typeId,
+        bounds: cloneStringArray(parameter.bounds),
+        fnSignatureType: parameter.fnSignatureType,
+    }
+}
+fun attachOrphanImplGenerics(
+    mut state: SemaState,
+    fnId: HirFnId,
+    implParams: Vec<HirGenericParam>,
+    targetType: HirTypeId,
+) {
+    for g in 0..implParams.len() {
+        let parameter = implParams.at(g)
+        if parameter.kind != HirGenericParamKind.Type || parameter.typeId == noHirType ||
+            parameter.typeId >= state.hir.types.len() {
+            continue
+        }
+        let placeholder = state.hir.types.at(parameter.typeId)
+        if placeholder.kind != HirTypeKind.Inferred {
+            continue
+        }
+        if typeContainsInferVar(state, targetType, placeholder.inferVar, 0) {
+            continue
+        }
+        state.hir.functionMut(fnId).genericParams.push(cloneSingleGenericParam(parameter))
+        state.fnMetas.atMut(fnId).genericParams.push(cloneSingleGenericParam(parameter))
+        for mi in 0..state.methods.len() {
+            if state.methods.at(mi).fnId == fnId {
+                var methodInfo = state.methods.atMut(mi)
+                methodInfo.genericParams.push(cloneSingleGenericParam(parameter))
+            }
+        }
+    }
 }
 fun findResolvedImplIndex(package: ResolvedPackage, moduleId: ModuleId, itemIndex: USize) -> USize {
     for i in 0..package.impls.len() {
@@ -1311,6 +1375,12 @@ pub fun registerImplDecl(
                     .Public,
                     itemIndex,
                     memberIndex,
+                )
+                attachOrphanImplGenerics(
+                    mut state,
+                    fnId,
+                    loweredGenerics.params,
+                    targetType,
                 )
                 implMethods.push(fnId)
                 addFunctionDeclForSymbol(

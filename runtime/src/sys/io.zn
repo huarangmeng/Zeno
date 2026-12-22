@@ -1,0 +1,616 @@
+//! 运行时 sys 适配层背后的宿主 IO 原语。
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, constPtrAdd, isNull, isNullConst, nullPtr, ptrAdd, ptrAddr, ptrAsConst, ptrCast,
+    ptrFromAddr, ptrReadMut, ptrWrite,
+}
+
+use runtime.sys.cpath.{
+    EncodedCString, encodePosixPath, freeEncodedPath, zeroPathScratch,
+}
+use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
+use runtime.sys.mem.{allocBytes, freeBytes, freeHostBufferData}
+use runtime.sys.status.{
+    statusInvalidArgument, statusOk, statusOutOfMemory, statusSystemError,
+}
+use runtime.sys.types.RuntimeBytes
+use runtime.sys.wide.{EncodedWide, encodeWideText, freeEncodedWide, zeroWideScratch}
+
+const maxSsize: USize = 9223372036854775807
+const fileCreateMode: I32 = 438
+
+@Os(Darwin, Linux)
+@Export("open")
+trust extern "C" fun cOpen(path: CPointer<U8>, flags: I32) -> I32
+
+@Os(Darwin, Linux)
+@Export("creat")
+trust extern "C" fun cCreat(path: CPointer<U8>, mode: I32) -> I32
+
+@Os(Darwin, Linux)
+@Export("close")
+trust extern "C" fun cClose(fd: I32) -> I32
+
+@Os(Darwin, Linux)
+@Export("read")
+trust extern "C" fun cRead(fd: I32, buffer: CPointer<U8>, count: USize) -> ISize
+
+@Os(Darwin, Linux)
+@Export("write")
+trust extern "C" fun cWrite(fd: I32, buffer: CConstPointer<U8>, count: USize) -> ISize
+
+@Os(Darwin, Linux)
+@Export("fsync")
+trust extern "C" fun cFsync(fd: I32) -> I32
+
+@Os(Linux)
+@Export("fcntl")
+trust extern "C" fun cFcntl(fd: I32, command: I32, argument: I32) -> I32
+
+@Os(Darwin)
+@Export("fcntl")
+trust extern "C" fun cFcntlDarwin(
+    fd: I32,
+    command: I32,
+    pad0: I32,
+    pad1: I32,
+    pad2: I32,
+    pad3: I32,
+    pad4: I32,
+    pad5: I32,
+    argument: I32,
+) -> I32
+
+@Os(Darwin, Linux)
+fun encodePosixHandle(descriptor: I32) -> U64 {
+    return (descriptor as U64) +% 1
+}
+
+@Os(Darwin, Linux)
+fun decodePosixHandle(handle: U64) -> I32 {
+    return I32.truncate(handle -% 1)
+}
+
+@Os(Darwin)
+fun applyCloseOnExec(fd: I32) -> I32 {
+    return trust { cFcntlDarwin(fd, 2, 0, 0, 0, 0, 0, 0, 1) }
+}
+
+@Os(Linux)
+fun applyCloseOnExec(fd: I32) -> I32 {
+    return trust { cFcntl(fd, 2, 1) }
+}
+
+@Os(Darwin, Linux)
+fun setCloseOnExec(fd: I32) -> I32 {
+    while true {
+        let rc = applyCloseOnExec(fd)
+        if rc == 0 {
+            return statusOk
+        }
+        let error = lastError()
+        if isInterruptedError(error) {
+            continue
+        }
+        return statusFromError(error)
+    }
+    return statusOk
+}
+
+@Os(Darwin, Linux)
+fun writeAllDescriptor(
+    fd: I32,
+    data: CConstPointer<U8>,
+    length: USize,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    var offset: USize = 0
+    while offset < length {
+        let remaining = length - offset
+        var request = remaining
+        if request > maxSsize {
+            request = maxSsize
+        }
+        let piece: CConstPointer<U8> = constPtrAdd::<U8>(data, offset)
+        let count: ISize = trust { cWrite(fd, piece, request) }
+        if count < 0 {
+            let error = lastError()
+            if isInterruptedError(error) {
+                continue
+            }
+            ptrWrite::<USize>(outWritten, offset)
+            return statusFromError(error)
+        }
+        if count == 0 {
+            ptrWrite::<USize>(outWritten, offset)
+            return statusSystemError
+        }
+        offset += USize.truncate(count)
+    }
+    ptrWrite::<USize>(outWritten, offset)
+    return statusOk
+}
+
+@Os(Darwin, Linux)
+pkg fun openRead(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
+    if isNull::<U64>(outHandle) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<U64>(outHandle, 0)
+    var scratch: Array<U8, 256> = zeroPathScratch
+    let scratchPtr: CPointer<U8> = trust {
+        ptrCast::<Array<U8, 256>, U8>(addressOfMut::<Array<U8, 256>>(mut scratch))
+    }
+    let encoded: EncodedCString = encodePosixPath(path, scratchPtr)
+    if encoded.status != statusOk {
+        return encoded.status
+    }
+    var descriptor: I32 = -1
+    while true {
+        descriptor = trust { cOpen(encoded.data, 0) }
+        if descriptor < 0 && isInterruptedError(lastError()) {
+            continue
+        }
+        break
+    }
+    if descriptor < 0 {
+        let status = statusFromError(lastError())
+        freeEncodedPath(encoded)
+        return status
+    }
+    freeEncodedPath(encoded)
+    let closeOnExecStatus = setCloseOnExec(descriptor)
+    if closeOnExecStatus != statusOk {
+        let closeRc: I32 = trust { cClose(descriptor) }
+        return closeOnExecStatus
+    }
+    ptrWrite::<U64>(outHandle, encodePosixHandle(descriptor))
+    return statusOk
+}
+
+@Os(Darwin, Linux)
+pkg fun createWrite(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
+    if isNull::<U64>(outHandle) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<U64>(outHandle, 0)
+    var scratch: Array<U8, 256> = zeroPathScratch
+    let scratchPtr: CPointer<U8> = trust {
+        ptrCast::<Array<U8, 256>, U8>(addressOfMut::<Array<U8, 256>>(mut scratch))
+    }
+    let encoded: EncodedCString = encodePosixPath(path, scratchPtr)
+    if encoded.status != statusOk {
+        return encoded.status
+    }
+    var descriptor: I32 = -1
+    while true {
+        descriptor = trust { cCreat(encoded.data, fileCreateMode) }
+        if descriptor < 0 && isInterruptedError(lastError()) {
+            continue
+        }
+        break
+    }
+    if descriptor < 0 {
+        let status = statusFromError(lastError())
+        freeEncodedPath(encoded)
+        return status
+    }
+    freeEncodedPath(encoded)
+    let closeOnExecStatus = setCloseOnExec(descriptor)
+    if closeOnExecStatus != statusOk {
+        let closeRc: I32 = trust { cClose(descriptor) }
+        return closeOnExecStatus
+    }
+    ptrWrite::<U64>(outHandle, encodePosixHandle(descriptor))
+    return statusOk
+}
+
+@Os(Darwin, Linux)
+pkg fun closeHandle(handle: U64) -> I32 {
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    let descriptor = decodePosixHandle(handle)
+    let rc: I32 = trust { cClose(descriptor) }
+    if rc != 0 {
+        return statusFromError(lastError())
+    }
+    return statusOk
+}
+
+@Os(Darwin, Linux)
+pkg fun readHandle(
+    handle: U64,
+    buffer: CPointer<U8>,
+    capacity: USize,
+    outRead: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outRead) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outRead, 0)
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    if capacity != 0 && isNull::<U8>(buffer) {
+        return statusInvalidArgument
+    }
+    if capacity == 0 {
+        return statusOk
+    }
+    let descriptor = decodePosixHandle(handle)
+    var request = capacity
+    if request > maxSsize {
+        request = maxSsize
+    }
+    var count: ISize = -1
+    while true {
+        count = trust { cRead(descriptor, buffer, request) }
+        if count < 0 && isInterruptedError(lastError()) {
+            continue
+        }
+        break
+    }
+    if count < 0 {
+        return statusFromError(lastError())
+    }
+    ptrWrite::<USize>(outRead, USize.truncate(count))
+    return statusOk
+}
+
+@Os(Darwin, Linux)
+pkg fun writeHandle(
+    handle: U64,
+    data: CConstPointer<U8>,
+    length: USize,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    if length != 0 && isNullConst::<U8>(data) {
+        return statusInvalidArgument
+    }
+    let descriptor = decodePosixHandle(handle)
+    return writeAllDescriptor(descriptor, data, length, outWritten)
+}
+
+@Os(Darwin, Linux)
+pkg fun syncHandle(handle: U64) -> I32 {
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    let descriptor = decodePosixHandle(handle)
+    while true {
+        let rc: I32 = trust { cFsync(descriptor) }
+        if rc == 0 {
+            return statusOk
+        }
+        let error = lastError()
+        if isInterruptedError(error) {
+            continue
+        }
+        return statusFromError(error)
+    }
+    return statusOk
+}
+
+@Os(Darwin, Linux)
+pkg fun writeStdout(data: CConstPointer<U8>, length: USize, outWritten: CPointer<USize>) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if length != 0 && isNullConst::<U8>(data) {
+        return statusInvalidArgument
+    }
+    return writeAllDescriptor(1, data, length, outWritten)
+}
+
+@Os(Darwin, Linux)
+pkg fun writeStderr(data: CConstPointer<U8>, length: USize, outWritten: CPointer<USize>) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if length != 0 && isNullConst::<U8>(data) {
+        return statusInvalidArgument
+    }
+    return writeAllDescriptor(2, data, length, outWritten)
+}
+
+// ============================================================================
+// Windows 后端
+// ============================================================================
+
+@Os(Windows)
+@Export("CreateFileW")
+trust extern "C" fun cCreateFileW(
+    fileName: CConstPointer<U16>,
+    desiredAccess: U32,
+    shareMode: U32,
+    securityAttributes: CPointer<U8>,
+    creationDisposition: U32,
+    flagsAndAttributes: U32,
+    templateFile: CPointer<U8>,
+) -> CPointer<U8>
+
+@Os(Windows)
+@Export("ReadFile")
+trust extern "C" fun cReadFile(
+    handle: CPointer<U8>,
+    buffer: CPointer<U8>,
+    count: U32,
+    outRead: CPointer<U32>,
+    overlapped: CPointer<U8>,
+) -> I32
+
+@Os(Windows)
+@Export("WriteFile")
+trust extern "C" fun cWriteFile(
+    handle: CPointer<U8>,
+    buffer: CConstPointer<U8>,
+    count: U32,
+    outWritten: CPointer<U32>,
+    overlapped: CPointer<U8>,
+) -> I32
+
+@Os(Windows)
+@Export("FlushFileBuffers")
+trust extern "C" fun cFlushFileBuffers(handle: CPointer<U8>) -> I32
+
+@Os(Windows)
+@Export("CloseHandle")
+trust extern "C" fun cCloseHandle(handle: CPointer<U8>) -> I32
+
+@Os(Windows)
+@Export("GetStdHandle")
+trust extern "C" fun cGetStdHandle(stdHandle: U32) -> CPointer<U8>
+
+@Os(Windows)
+fun isInvalidWindowsHandle(handle: CPointer<U8>) -> Bool {
+    if isNull::<U8>(handle) {
+        return true
+    }
+    return ptrAddr::<U8>(handle) == 18446744073709551615
+}
+
+@Os(Windows)
+pkg fun encodeWindowsHandle(handle: CPointer<U8>) -> U64 {
+    return ptrAddr::<U8>(handle) as U64
+}
+
+@Os(Windows)
+fun decodeWindowsHandle(handle: U64) -> CPointer<U8> {
+    return ptrFromAddr::<U8>(handle as USize)
+}
+
+@Os(Windows)
+fun writeAllWindowsHandle(
+    handle: CPointer<U8>,
+    data: CConstPointer<U8>,
+    length: USize,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    var offset: USize = 0
+    while offset < length {
+        let remaining = length - offset
+        var request: U32 = 4294967295
+        if remaining < 4294967295 {
+            request = U32.truncate(remaining)
+        }
+        var written: U32 = 0
+        let piece: CConstPointer<U8> = constPtrAdd::<U8>(data, offset)
+        let ok: I32 = trust {
+            cWriteFile(handle, piece, request, addressOfMut::<U32>(mut written), nullPtr::<U8>())
+        }
+        if ok == 0 {
+            let error = lastError()
+            ptrWrite::<USize>(outWritten, offset)
+            return statusFromError(error)
+        }
+        if written == 0 {
+            ptrWrite::<USize>(outWritten, offset)
+            return statusSystemError
+        }
+        offset += USize.truncate(written)
+    }
+    ptrWrite::<USize>(outWritten, offset)
+    return statusOk
+}
+
+@Os(Windows)
+pkg fun openRead(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
+    if isNull::<U64>(outHandle) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<U64>(outHandle, 0)
+    var scratch: Array<U16, 260> = zeroWideScratch
+    let scratchPtr: CPointer<U16> = trust {
+        ptrCast::<Array<U16, 260>, U16>(addressOfMut::<Array<U16, 260>>(mut scratch))
+    }
+    let encoded: EncodedWide = encodeWideText(path, scratchPtr)
+    if encoded.status != statusOk {
+        return encoded.status
+    }
+    let handle: CPointer<U8> = trust {
+        cCreateFileW(
+            ptrAsConst::<U16>(encoded.data),
+            2147483648u32,
+            7u32,
+            nullPtr::<U8>(),
+            3u32,
+            128u32,
+            nullPtr::<U8>(),
+        )
+    }
+    let status: I32 = ifInvalidWindowsHandleStatus(handle)
+    freeEncodedWide(encoded)
+    if status != statusOk {
+        return status
+    }
+    ptrWrite::<U64>(outHandle, encodeWindowsHandle(handle))
+    return statusOk
+}
+
+@Os(Windows)
+pkg fun createWrite(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
+    if isNull::<U64>(outHandle) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<U64>(outHandle, 0)
+    var scratch: Array<U16, 260> = zeroWideScratch
+    let scratchPtr: CPointer<U16> = trust {
+        ptrCast::<Array<U16, 260>, U16>(addressOfMut::<Array<U16, 260>>(mut scratch))
+    }
+    let encoded: EncodedWide = encodeWideText(path, scratchPtr)
+    if encoded.status != statusOk {
+        return encoded.status
+    }
+    let handle: CPointer<U8> = trust {
+        cCreateFileW(
+            ptrAsConst::<U16>(encoded.data),
+            1073741824u32,
+            7u32,
+            nullPtr::<U8>(),
+            2u32,
+            128u32,
+            nullPtr::<U8>(),
+        )
+    }
+    let status: I32 = ifInvalidWindowsHandleStatus(handle)
+    freeEncodedWide(encoded)
+    if status != statusOk {
+        return status
+    }
+    ptrWrite::<U64>(outHandle, encodeWindowsHandle(handle))
+    return statusOk
+}
+
+@Os(Windows)
+fun ifInvalidWindowsHandleStatus(handle: CPointer<U8>) -> I32 {
+    if isInvalidWindowsHandle(handle) {
+        return statusFromError(lastError())
+    }
+    return statusOk
+}
+
+@Os(Windows)
+pkg fun closeHandle(handle: U64) -> I32 {
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    let nativeHandle = decodeWindowsHandle(handle)
+    let ok: I32 = trust { cCloseHandle(nativeHandle) }
+    if ok == 0 {
+        return statusFromError(lastError())
+    }
+    return statusOk
+}
+
+@Os(Windows)
+pkg fun readHandle(
+    handle: U64,
+    buffer: CPointer<U8>,
+    capacity: USize,
+    outRead: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outRead) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outRead, 0)
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    if capacity != 0 && isNull::<U8>(buffer) {
+        return statusInvalidArgument
+    }
+    if capacity == 0 {
+        return statusOk
+    }
+    var request: U32 = 4294967295
+    if capacity < 4294967295 {
+        request = U32.truncate(capacity)
+    }
+    var count: U32 = 0
+    let nativeHandle = decodeWindowsHandle(handle)
+    let ok: I32 = trust {
+        cReadFile(nativeHandle, buffer, request, addressOfMut::<U32>(mut count), nullPtr::<U8>())
+    }
+    if ok == 0 {
+        return statusFromError(lastError())
+    }
+    ptrWrite::<USize>(outRead, USize.truncate(count))
+    return statusOk
+}
+
+@Os(Windows)
+pkg fun writeHandle(
+    handle: U64,
+    data: CConstPointer<U8>,
+    length: USize,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    if length != 0 && isNullConst::<U8>(data) {
+        return statusInvalidArgument
+    }
+    let nativeHandle = decodeWindowsHandle(handle)
+    return writeAllWindowsHandle(nativeHandle, data, length, outWritten)
+}
+
+@Os(Windows)
+pkg fun syncHandle(handle: U64) -> I32 {
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    let nativeHandle = decodeWindowsHandle(handle)
+    let ok: I32 = trust { cFlushFileBuffers(nativeHandle) }
+    if ok == 0 {
+        return statusFromError(lastError())
+    }
+    return statusOk
+}
+
+@Os(Windows)
+pkg fun writeStdout(data: CConstPointer<U8>, length: USize, outWritten: CPointer<USize>) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if length != 0 && isNullConst::<U8>(data) {
+        return statusInvalidArgument
+    }
+    let handle: CPointer<U8> = trust { cGetStdHandle(4294967285u32) }
+    if isInvalidWindowsHandle(handle) {
+        return statusFromError(lastError())
+    }
+    return writeAllWindowsHandle(handle, data, length, outWritten)
+}
+
+@Os(Windows)
+pkg fun writeStderr(data: CConstPointer<U8>, length: USize, outWritten: CPointer<USize>) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if length != 0 && isNullConst::<U8>(data) {
+        return statusInvalidArgument
+    }
+    let handle: CPointer<U8> = trust { cGetStdHandle(4294967284u32) }
+    if isInvalidWindowsHandle(handle) {
+        return statusFromError(lastError())
+    }
+    return writeAllWindowsHandle(handle, data, length, outWritten)
+}

@@ -6,7 +6,11 @@
 #include <cstdio>
 #include <type_traits>
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
 static_assert(std::is_standard_layout_v<zeno_stage0_atomic_u64>);
 static_assert(std::is_trivially_copyable_v<zeno_stage0_task_result>);
@@ -14,10 +18,14 @@ static_assert(std::is_trivially_copyable_v<zeno_stage0_task_result>);
 namespace {
 
 void sleepMilliseconds(uint64_t milliseconds) noexcept {
+#if defined(_WIN32)
+  ::Sleep(static_cast<DWORD>(milliseconds));
+#else
   timespec request{static_cast<time_t>(milliseconds / 1000),
                    static_cast<long>((milliseconds % 1000) * 1000000)};
   while (nanosleep(&request, &request) != 0) {
   }
+#endif
 }
 
 struct CounterContext {
