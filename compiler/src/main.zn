@@ -2,6 +2,8 @@
 // CLI entry point and command dispatcher.
 // ============================================================================
 
+use std.time.Instant
+use zeno.cli.buildState.{buildReceipt, elapsed, explain}
 use std.env
 use std.fs.{exists, removeFile, writeAtomic, writeText}
 use std.io.println
@@ -153,7 +155,9 @@ fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
 
     var diagnostics = Vec::<Diagnostic>.withCapacity(8)
     appendDiagnostics(mut diagnostics, projectDiagnostics)
+    let resolveStart = Instant.now()
     var resolved = resolvePackage(request)
+    elapsed(options, "resolve", resolveStart)
     appendDiagnostics(mut diagnostics, resolved.diagnostics)
     if !resolved.hasPackage || hasErrorDiagnostic(diagnostics) {
         if !hasErrorDiagnostic(diagnostics) {
@@ -174,6 +178,33 @@ fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
     var package = move resolved.package
     let files = cloneFileTable(package.files)
 
+    var output = String.empty()
+    var receipt = String.empty()
+    if command == "build" {
+        let kind = options.emitKind.view()
+        if kind != "bin" && kind != "obj" && kind != "llvm-ir" {
+            return usageError("--emit must be bin, obj, or llvm-ir")
+        }
+        output = defaultOutputPath(package.rootPackage.view(), options.release, kind)
+        if options.hasOutput {
+            output = String.from(options.output.view())
+        }
+        let cacheStart = Instant.now()
+        receipt = buildReceipt(options, request, package, output.view(), "probe")
+        elapsed(options, "cache", cacheStart)
+        if receipt.view() == "hit" {
+            explain(options, "zeno reuse: verified output, rechecked=0 objects=0 links=0")
+            if options.format == DiagnosticFormat.Text {
+                println(output.view())
+            }
+            return reportDiagnostics(mut diagnostics, files, options.format)
+        }
+        if receipt.len() == 0 {
+            explain(options, "zeno rebuild: cache unavailable")
+        } else {
+            explain(options, "zeno rebuild: changed inputs or missing/unverified output")
+        }
+    }
     var semaOptions = defaultSemaOptions()
     semaOptions.checkOnly = command == "check" || command == "api"
     semaOptions.buildTestHarness = command == "test"
@@ -184,7 +215,9 @@ fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         semaOptions.profile = package.rootManifest.target.profile
     }
 
+    let semaStart = Instant.now()
     var sema = checkAndLowerPackage(package, semaOptions)
+    elapsed(options, "sema", semaStart)
     appendDiagnostics(mut diagnostics, sema.diagnostics)
     if hasErrorDiagnostic(diagnostics) {
         return reportDiagnostics(mut diagnostics, files, options.format)
@@ -223,7 +256,11 @@ fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         return runTestCommand(options, package, move sema, files, mut diagnostics)
     }
     if command == "build" {
-        return runBuildCommand(options, package, move sema, files, mut diagnostics)
+        let status = runBuildCommand(options, package, move sema, files, mut diagnostics, output.view())
+        if status == 0 && receipt.len() == 64 {
+            let _ = buildReceipt(options, request, package, output.view(), receipt.view())
+        }
+        return status
     }
     var unknownMsg = String.withCapacity(command.len() + 20)
     unknownMsg.push("unknown command '")
@@ -290,12 +327,14 @@ fun runApiCommand(options: CliOptions, sema: SemaResult, files: FileTable, mut d
     }
     return reportDiagnostics(mut diagnostics, files, options.format)
 }
-fun runBuildCommand(options: CliOptions, package: ResolvedPackage, move sema: SemaResult, files: FileTable, mut diagnostics: Vec<Diagnostic>) -> I32 {
-    let packageNameCopy = String.from(sema.module.packageName.view())
+fun runBuildCommand(options: CliOptions, package: ResolvedPackage, move sema: SemaResult, files: FileTable, mut diagnostics: Vec<Diagnostic>, output: Text) -> I32 {
+    let outputPath = String.from(output)
     var mirOptions = defaultMirLowerOptions()
     mirOptions.buildTestHarness = false
     mirOptions.panicStrategy = package.rootManifest.panic.strategy
+    let mirStart = Instant.now()
     let lowered = lowerHirToMir(move sema.module, move mirOptions)
+    elapsed(options, "mir", mirStart)
     appendDiagnostics(mut diagnostics, lowered.diagnostics)
     if hasErrorDiagnostic(diagnostics) {
         return reportDiagnostics(mut diagnostics, files, options.format)
@@ -304,7 +343,9 @@ fun runBuildCommand(options: CliOptions, package: ResolvedPackage, move sema: Se
     emitOptions.profile = package.rootManifest.target.profile
     emitOptions.abortOnPanic = package.rootManifest.panic.strategy == PanicStrategy.Abort
     emitOptions.releaseMode = options.release
+    let llvmStart = Instant.now()
     let emitted = emitLlvmIr(move lowered.hir, move lowered.module, move emitOptions)
+    elapsed(options, "llvm", llvmStart)
     appendDiagnostics(mut diagnostics, emitted.diagnostics)
     if hasErrorDiagnostic(diagnostics) || emitted.ir.len() == 0 {
         if !hasErrorDiagnostic(diagnostics) {
@@ -319,15 +360,6 @@ fun runBuildCommand(options: CliOptions, package: ResolvedPackage, move sema: Se
         return reportDiagnostics(mut diagnostics, files, options.format)
     }
     let emitKind: Text = options.emitKind.view()
-    if emitKind != "bin" && emitKind != "obj" && emitKind != "llvm-ir" {
-        return usageError("--emit must be bin, obj, or llvm-ir")
-    }
-    var outputPath = String.empty()
-    if options.hasOutput {
-        outputPath = String.from(options.output.view())
-    } else {
-        outputPath = defaultOutputPath(packageNameCopy.view(), options.release, emitKind)
-    }
     if emitKind == "llvm-ir" {
         return writeOutputText(outputPath.view(), emitted.ir.view(), files, options.format, mut diagnostics)
     }
@@ -347,6 +379,7 @@ fun runBuildCommand(options: CliOptions, package: ResolvedPackage, move sema: Se
     let clangPath = resolveClangPath(options)
     let runtimePath = resolveRuntimeLibrary(package.rootManifest.target.profile, options.programPath.view())
     let objectOnly = emitKind == "obj"
+    let toolStart = Instant.now()
     let ok = runToolchain(
         clangPath.view(),
         irPath.view(),
@@ -358,6 +391,7 @@ fun runBuildCommand(options: CliOptions, package: ResolvedPackage, move sema: Se
         runtimePath.view(),
         mut diagnostics,
     )
+    elapsed(options, "toolchain", toolStart)
     match removeFile(irPath.view()) {
         Ok(_) => {}
         Err(_) => {}
@@ -435,7 +469,9 @@ fun runTestCommand(options: CliOptions, package: ResolvedPackage, move sema: Sem
     if options.hasTestFilter {
         mirOptions.testFilter = String.from(options.testFilter.view())
     }
+    let mirStart = Instant.now()
     let lowered = lowerHirToMir(move sema.module, move mirOptions)
+    elapsed(options, "mir", mirStart)
     appendDiagnostics(mut diagnostics, lowered.diagnostics)
     if hasErrorDiagnostic(diagnostics) {
         return reportDiagnostics(mut diagnostics, files, options.format)
@@ -444,7 +480,9 @@ fun runTestCommand(options: CliOptions, package: ResolvedPackage, move sema: Sem
     emitOptions.profile = .Hosted
     emitOptions.abortOnPanic = true
     emitOptions.releaseMode = options.release
+    let llvmStart = Instant.now()
     let emitted = emitLlvmIr(move lowered.hir, move lowered.module, move emitOptions)
+    elapsed(options, "llvm", llvmStart)
     appendDiagnostics(mut diagnostics, emitted.diagnostics)
     if hasErrorDiagnostic(diagnostics) || emitted.ir.len() == 0 {
         if !hasErrorDiagnostic(diagnostics) {
@@ -476,6 +514,7 @@ fun runTestCommand(options: CliOptions, package: ResolvedPackage, move sema: Sem
     }
     let clangPath = resolveClangPath(options)
     let runtimePath = resolveRuntimeLibrary(.Hosted, options.programPath.view())
+    let toolStart = Instant.now()
     let ok = runToolchain(
         clangPath.view(),
         irPath.view(),
@@ -487,6 +526,7 @@ fun runTestCommand(options: CliOptions, package: ResolvedPackage, move sema: Sem
         runtimePath.view(),
         mut diagnostics,
     )
+    elapsed(options, "toolchain", toolStart)
     match removeFile(irPath.view()) {
         Ok(_) => {}
         Err(_) => {}
@@ -695,12 +735,22 @@ fun runCommand(command: String, args: Vec<String>) -> I32 {
                 options.manifestPath = String.from(args.at(index).view())
                 options.hasManifest = true
             }
+        } else if text == "--timings" {
+            options.timings = true
+        } else if text == "--explain-rebuild" {
+            options.explain = true
         } else if text == "--cache-dir" || text.startsWith("--cache-dir=") {
             if !text.startsWith("--cache-dir=") {
                 if index + 1 >= args.len() {
                     return usageError("option '--cache-dir' requires a value")
                 }
                 index += 1
+                options.cacheDir = String.from(args.at(index).view())
+            } else {
+                options.cacheDir = String.from(text.dropFirst(12))
+            }
+            if options.cacheDir.len() == 0 {
+                return usageError("empty cache directory")
             }
         } else if text == "--filter" || text.startsWith("--filter=") {
             if text.startsWith("--filter=") {

@@ -64,3 +64,12 @@
 | E9001–E9003 | 异步降低、远程依赖、栈展开尚不支持 |
 
 功能暂未支持时 `isStaged` 为真，附 `feature`。缺失实现不能以成功或虚构结果替代。更多工具命令见 [契约与工具](CONTRACTS.md)。
+
+## 已实现的构建驱动
+
+用 `scripts/dev_verify.sh` 或 `scripts/verify_bootstrap.sh` 构建时，编译器旁会安装仅依赖 Python 3 标准库的 `zeno_driver.py`。编译器负责解析、检查、摘要、MIR 与 LLVM IR。辅助脚本负责主机文件指纹和产物校验。缺少脚本、Python 或可用缓存时，编译器仍可独立全量构建。
+
+- `zeno build` 在模块解析成功后检查最终产物。缓存目录依次取 `--cache-dir`、`ZENO_CACHE_DIR`、`~/.zeno/cache`。按实际解析到的源码、工具、目标、构建模式、清单、锁文件、运行时和相关环境计算指纹。命中还需核对现有输出内容，二进制必须可执行。写入成功后重新校验输入并原子发布记录。
+- `--timings` 把各阶段纳秒数写到 stderr。`--explain-rebuild` 报告命中或重建原因。二者不改变诊断 JSON。重复构建默认启用校验，`--changed` 与此行为兼容。
+- 公开函数摘要记录参数访问、返回来源、泛型、ABI 和已推导的效果，MIR 与摘要读取同一个函数效果字段。已有项目需审阅 `zeno api --update` 产生的摘要差异。
+- 运行 `python3 scripts/test_build_pipeline.py --compiler out/dev/zeno` 检查真实 CLI 的失效与产物校验。文档上文中的函数级复用、配额和缓存管理命令属于设计目标，不能仅凭 TOML 模型用例推断已支持。

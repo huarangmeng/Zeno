@@ -382,6 +382,8 @@ echo "==> 运行编译器自身单元测试 (zeno test $COMPILER_ARG)"
 (cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" test "$COMPILER_ARG")
 
 publish_final_artifacts() {
+    cp "$SCRIPT_DIR/zeno_driver.py" "$OUT_PATH/zeno_driver.py.tmp"
+    mv "$OUT_PATH/zeno_driver.py.tmp" "$OUT_PATH/zeno_driver.py"
     cp "$ZENO2_BIN" "$FINAL_BIN.tmp"
     chmod +x "$FINAL_BIN.tmp"
     mv "$FINAL_BIN.tmp" "$FINAL_BIN"
@@ -398,6 +400,8 @@ install_bootstrap_seed() {
     fi
     local seed_dir="$HOME/.zeno/bootstrap"
     mkdir -p "$seed_dir"
+    cp "$SCRIPT_DIR/zeno_driver.py" "$seed_dir/zeno_driver.py.tmp"
+    mv "$seed_dir/zeno_driver.py.tmp" "$seed_dir/zeno_driver.py"
     cp "$FINAL_BIN" "$seed_dir/zeno.tmp"
     chmod +x "$seed_dir/zeno.tmp"
     mv "$seed_dir/zeno.tmp" "$seed_dir/zeno"
