@@ -267,6 +267,112 @@ impl MirLowerContext {
         return id
     }
 
+    fun markBorrowLocal(mut self, local: MirLocalId) {
+        if local == noMirLocal || local >= self.currentFn.locals.len() {
+            return
+        }
+        var info = self.currentFn.localMut(local)
+        info.borrowPosition = true
+    }
+
+    fun calleeReturnMode(self, fnId: HirFnId) -> HirReturnMode {
+        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+            return .Owned
+        }
+        return self.hir.function(fnId).returnMode
+    }
+
+    fun calleeReturnsPointer(self, fnId: HirFnId) -> Bool {
+        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+            return false
+        }
+        let func = self.hir.function(fnId)
+        if func.returnMode == HirReturnMode.MutableBorrow {
+            return true
+        }
+        if func.returnMode != HirReturnMode.Owned && !self.isCopyType(func.returnType) {
+            return true
+        }
+        return false
+    }
+
+    fun currentFnReturnsPointer(self) -> Bool {
+        return self.calleeReturnsPointer(self.currentHirFn)
+    }
+
+    fun calleeParamAccess(self, fnId: HirFnId, paramIndex: USize) -> HirAccessMode {
+        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+            return .Read
+        }
+        let func = self.hir.function(fnId)
+        if paramIndex >= func.params.len() {
+            return .Read
+        }
+        return func.params.at(paramIndex).access
+    }
+
+    fun exprIsPlaceLike(self, exprId: HirExprId) -> Bool {
+        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+            return false
+        }
+        let kind = self.hir.expr(exprId).kind
+        if kind == HirExprKind.Local || kind == HirExprKind.Field || kind == HirExprKind.Index {
+            return true
+        }
+        if kind == HirExprKind.Unary && self.hir.expr(exprId).unaryOp == HirUnaryOp.Dereference {
+            return true
+        }
+        return false
+    }
+
+    fun exprProducesMutableBorrow(self, exprId: HirExprId) -> Bool {
+        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+            return false
+        }
+        let expr = self.hir.expr(exprId)
+        if expr.kind == HirExprKind.Call {
+            return self.calleeReturnsPointer(expr.fnId)
+        }
+        if expr.kind == HirExprKind.Local {
+            let mirLocal = self.lookupHirLocal(expr.localId)
+            if mirLocal != noMirLocal && mirLocal < self.currentFn.locals.len() {
+                return self.currentFn.local(mirLocal).borrowPosition
+            }
+        }
+        if expr.kind == HirExprKind.Field || expr.kind == HirExprKind.Index {
+            return !self.isCopyType(expr.typeId)
+        }
+        return false
+    }
+
+    fun lowerCallArgument(mut self, argExpr: HirExprId, fnId: HirFnId, paramIndex: USize) -> MirOperand {
+        let span = self.hir.expr(argExpr).span
+        let access = self.calleeParamAccess(fnId, paramIndex)
+        let passByPtr = access == HirAccessMode.BorrowMutable ||
+            access == HirAccessMode.Write ||
+            access == HirAccessMode.ReadWrite
+        if self.exprIsPlaceLike(argExpr) {
+            let place = self.lowerPlace(argExpr)
+            if access == HirAccessMode.Move {
+                if place.projections.len() == 0 && place.local != noMirLocal {
+                    self.markMoved(span, place.local)
+                }
+                return moveOperand(move place)
+            }
+            return copyOperand(move place)
+        }
+        if passByPtr {
+            let temp = self.lowerExpr(argExpr)
+            return copyOperand(localPlace(span, temp, .Read))
+        }
+        if access == HirAccessMode.Move {
+            let temp = self.lowerExpr(argExpr)
+            self.markMoved(span, temp)
+            return moveOperand(localPlace(span, temp, .Move))
+        }
+        return self.readExprOperand(argExpr)
+    }
+
     fun lookupHirLocal(self, hirLocal: HirLocalId) -> MirLocalId {
         if hirLocal == noHirLocal || hirLocal >= self.hirToMirLocal.len() {
             return noMirLocal
@@ -951,7 +1057,7 @@ impl MirLowerContext {
         if returnCopy {
             returnOwnership = .Copy
         }
-        let retLocal = self.currentFn.addLocal(makeMirLocal(
+        var retLocalInfo = makeMirLocal(
             noMirLocal,
             fnSpan,
             "_0",
@@ -959,7 +1065,11 @@ impl MirLowerContext {
             .Return,
             returnOwnership,
             true,
-        ))
+        )
+        if self.calleeReturnsPointer(hirFnId) {
+            retLocalInfo.borrowPosition = true
+        }
+        let retLocal = self.currentFn.addLocal(move retLocalInfo)
         self.returnLocal = retLocal
 
         self.predeclareLocals(hirFnId)
@@ -989,12 +1099,15 @@ impl MirLowerContext {
     fun synthesizeTestHarness(mut self) {
         let span = self.module.span
         var fnItem = MirFunction.new(noHirFn, span, "main", "zeno.test.harness")
-        let retType = self.usizeTypeId()
+        var retType = self.i32TypeId()
+        if retType == noHirType {
+            retType = self.usizeTypeId()
+        }
         let retLocal = fnItem.addLocal(makeMirLocal(
             noMirLocal,
             span,
             "_0",
-            noHirType,
+            retType,
             .Return,
             .Copy,
             true,
@@ -1009,7 +1122,7 @@ impl MirLowerContext {
         self.loops.clear()
         self.tempCounter = 0
         self.returnLocal = retLocal
-        self.returnType = noHirType
+        self.returnType = retType
 
         let fnCount = self.hir.functions.len()
         for i in 0..fnCount {
@@ -1088,8 +1201,7 @@ impl MirLowerContext {
         self.popScopeNormal(span)
     }
 
-    fun lowerLetStatement(mut self, span: Span, patternId: HirPatternId, exprId: HirExprId, typeId: HirTypeId, isMutable: Bool) {
-        let _ = isMutable
+    fun lowerLetStatement(mut self, span: Span, patternId: HirPatternId, exprId: HirExprId, typeId: HirTypeId, isMutable: Bool) {        let _ = isMutable
         if patternId == noHirPattern || patternId >= self.hir.patterns.len() {
             if exprId != noHirExpr {
                 let _ = self.lowerExpr(exprId)
@@ -1110,6 +1222,10 @@ impl MirLowerContext {
             }
             self.activateBinding(span, mirLocal)
             if exprId != noHirExpr {
+                let mutableBorrowInit = self.exprProducesMutableBorrow(exprId)
+                if mutableBorrowInit {
+                    self.markBorrowLocal(mirLocal)
+                }
                 let operand = self.readExprOperand(exprId)
                 self.emitAssignOperand(span, mirLocal, move operand)
             }
@@ -1561,13 +1677,19 @@ impl MirLowerContext {
             return result
         }
         let result = self.newTemp(span, typeId)
-        var arguments = Vec::<MirOperand>.withCapacity(self.hir.expr(exprId).args.len() + 1)
-        if callKind == HirCallKind.Method && receiverExpr != noHirExpr {
-            arguments.push(self.readExprOperand(receiverExpr))
+        if self.calleeReturnsPointer(fnId) {
+            self.markBorrowLocal(result)
         }
-        let loweredArgs = self.lowerCallArgs(exprId)
-        for i in 0..loweredArgs.len() {
-            arguments.push(moveOperandFrom(loweredArgs.at(i)))
+        var arguments = Vec::<MirOperand>.withCapacity(self.hir.expr(exprId).args.len() + 1)
+        var argOffset: USize = 0
+        if callKind == HirCallKind.Method && receiverExpr != noHirExpr {
+            arguments.push(self.lowerCallArgument(receiverExpr, fnId, 0))
+            argOffset = 1
+        }
+        let argCount = self.hir.expr(exprId).args.len()
+        for i in 0..argCount {
+            let argExpr = self.hir.expr(exprId).args.at(i)
+            arguments.push(self.lowerCallArgument(argExpr, fnId, argOffset + i))
         }
         let nextBlock = self.currentFn.addBlock(span, false)
         var term = returnTerminator(span)
@@ -1663,6 +1785,9 @@ impl MirLowerContext {
         let fnId = self.hir.expr(exprId).fnId
         if fnId != noHirFn {
             let result = self.newTemp(span, typeId)
+            if self.calleeReturnsPointer(fnId) {
+                self.markBorrowLocal(result)
+            }
             let arguments = self.lowerCallArgs(exprId)
             let nextBlock = self.currentFn.addBlock(span, false)
             var term = returnTerminator(span)
@@ -1709,6 +1834,17 @@ impl MirLowerContext {
         let fieldIndex = self.hir.expr(exprId).indexValue
         let baseLocal = self.lowerExpr(baseExpr)
         let place = appendFieldProjection(localPlace(span, baseLocal, .Read), fieldIndex, typeId)
+        if !self.isCopyType(typeId) {
+            let temp = self.newTemp(span, typeId)
+            self.markBorrowLocal(temp)
+            var rv = baseRvalue(span)
+            rv.kind = .Borrow
+            rv.borrowAccess = .BorrowShared
+            rv.place = move place
+            rv.targetType = typeId
+            self.emitAssign(span, localPlace(span, temp, .Write), move rv)
+            return temp
+        }
         let temp = self.newTemp(span, typeId)
         let operand = copyOperand(move place)
         let rvalue = useRvalue(span, move operand)
@@ -2145,8 +2281,19 @@ impl MirLowerContext {
     fun lowerReturnExpr(mut self, span: Span, valueExpr: HirExprId) {
         if !self.currentTerminated {
             if valueExpr != noHirExpr {
-                let operand = self.readExprOperand(valueExpr)
-                self.emitAssignOperand(span, self.returnLocal, move operand)
+                if self.currentFnReturnsPointer() &&
+                    self.exprIsPlaceLike(valueExpr) {
+                    let place = self.lowerPlace(valueExpr)
+                    var rv = baseRvalue(span)
+                    rv.kind = .Borrow
+                    rv.borrowAccess = .BorrowMutable
+                    rv.place = move place
+                    rv.targetType = self.returnType
+                    self.emitAssign(span, localPlace(span, self.returnLocal, .Write), move rv)
+                } else {
+                    let operand = self.readExprOperand(valueExpr)
+                    self.emitAssignOperand(span, self.returnLocal, move operand)
+                }
             } else {
                 let operand = self.defaultConstOperand(span, self.returnType)
                 self.emitAssignOperand(span, self.returnLocal, move operand)
@@ -2225,11 +2372,20 @@ impl MirLowerContext {
         var fields = Vec::<MirOperand>.withCapacity(1)
         if !isOption && isResult {
             let payloadType = self.fieldTypeOf(sourceLocal, typeId)
-            let payloadPlace = appendFieldProjection(
+            let failDowncast = MirProjection {
+                kind: .Downcast,
+                fieldIndex: 0,
+                typeId: sourceType,
+                indexLocal: noMirLocal,
+                constOffset: 0,
+                variantDecl: self.declarationIdOfType(sourceType),
+                variantIndex: 1,
+            }
+            let failPayload = appendPlaceProjection(
                 localPlace(span, sourceLocal, .Read),
-                0,
-                payloadType,
+                move failDowncast,
             )
+            let payloadPlace = appendFieldProjection(move failPayload, 0, payloadType)
             fields.push(copyOperand(move payloadPlace))
         }
         let declId = self.declarationIdOfType(sourceType)
@@ -2248,16 +2404,25 @@ impl MirLowerContext {
         self.emitDropsAndReturn(span)
         self.enterBlock(okBlock)
         let successCopy = self.isCopyType(typeId)
-        let successPlace = appendFieldProjection(
+        let downcast = MirProjection {
+            kind: .Downcast,
+            fieldIndex: 0,
+            typeId: sourceType,
+            indexLocal: noMirLocal,
+            constOffset: 0,
+            variantDecl: self.declarationIdOfType(sourceType),
+            variantIndex: 0,
+        }
+        var successPayload = appendPlaceProjection(
             localPlace(span, sourceLocal, if successCopy { .Read } else { .Move }),
-            0,
-            typeId,
+            move downcast,
         )
+        var successPlace = appendFieldProjection(move successPayload, 0, typeId)
         if successCopy {
-            let successOperand = copyOperand(move successPlace)
+            let successOperand = copyOperand(cloneMirPlace(successPlace))
             self.emitAssignOperand(span, result, move successOperand)
         } else {
-            let successOperand = moveOperand(move successPlace)
+            let successOperand = moveOperand(cloneMirPlace(successPlace))
             self.emitAssignOperand(span, result, move successOperand)
             self.markMoved(span, sourceLocal)
         }

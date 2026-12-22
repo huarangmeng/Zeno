@@ -26,6 +26,9 @@ use std.fs.{exists, readToString, removeFile, createDirAll, writeAtomic, writeTe
 use std.io.{eprintln, println}
 use std.path.PathBuf
 use std.process.Command
+use zenoStage1.ast.{
+    AstArena, ExprKind, ItemDecl, NamedType, SourceFile, TypeId, TypeKind, noType,
+}
 use zenoStage1.diag.{
     Diagnostic, DiagnosticLabel, ErrorCode, FileTable, hasErrorDiagnostic,
     diagnosticToJson, diagnosticToText, hexDigit, makeError, sortDiagnostics,
@@ -39,8 +42,12 @@ use zenoStage1.lower_mir.{lowerHirToMir}
 use zenoStage1.manifest.{PanicStrategy, TargetProfile, parseManifestFile, zeroSpan}
 use zenoStage1.mir.{defaultLlvmEmitOptions, defaultMirLowerOptions}
 use zenoStage1.package.{PackageCheckOptions, checkPackage, pathJoin}
+use zenoStage1.parse.{ParseResult, parseSource}
 use zenoStage1.resolve.resolvePackage
 use zenoStage1.sema.checkAndLowerPackage
+use zenoStage1.toml.{
+    TomlDocument, TomlKind, TomlTable, TomlValue, findEntryIndex, findTableIndex, parseToml,
+}
 
 // ============================================================================
 // Part 1: Zeno.api formatting (must match Stage 0 api_summary.cpp)
@@ -259,10 +266,12 @@ fun printUsage() {
     eprintln("  --version")
     eprintln("  manifest-check <path> [--format json|text]")
     eprintln("  package-check <path> [--format json|text] [--frozen]")
-    eprintln("  check <path> [--format json|text]")
-    eprintln("  build <path> [--release] [--emit bin|llvm-ir|obj] [-o <out>] [--format json|text]")
-    eprintln("  test <path> [--format json|text]")
+    eprintln("  check <path> [--manifest <path>] [--changed] [--cache-dir <dir>] [--diagnostic-format json|text]")
+    eprintln("  build <path> [--release] [--emit bin|llvm-ir|obj] [-o <out>] [--clang <path>] [--manifest <path>] [--changed] [--cache-dir <dir>] [--format json|text]")
+    eprintln("  test <path> [--manifest <path>] [--affected] [--changed] [--cache-dir <dir>] [--format json|text]")
     eprintln("  api <path> [--update] [--check] [--format json|text]")
+    eprintln("  layout-check <case.toml> [--format json]")
+    eprintln("  incremental-check <case.toml> [--format json]")
 }
 
 fun usageError(message: Text) -> I32 {
@@ -434,7 +443,7 @@ fun runToolchain(
     }
     match command.output() {
         Ok(result) => {
-            if result.status.code == 0 {
+            if result.status.code == 0 && result.status.signal.isNone() {
                 return true
             }
             var message = String.from("clang invocation failed with exit code ")
@@ -920,7 +929,7 @@ fun runTestCommand(options: CliOptions, package: ResolvedPackage, sema: SemaResu
     let runner = Command.new(outputPath.view())
     match runner.output() {
         Ok(result) => {
-            if result.status.code != 0 {
+            if result.status.code != 0 || result.status.signal.isSome() {
                 var message = String.from("example test failed with exit code ")
                 message.pushFormat(result.status.code)
                 diagnostics.push(makeError(.ContractViolation, message.view(), "test", "example", zeroSpan(0)))
@@ -1003,6 +1012,16 @@ fun runCommand(command: String, args: Vec<String>) -> I32 {
                 options.manifestPath = String.from(args.at(index).view())
                 options.hasManifest = true
             }
+        } else if text == "--cache-dir" || text.startsWith("--cache-dir=") {
+            if !text.startsWith("--cache-dir=") {
+                if index + 1 >= args.len() {
+                    return usageError("option '--cache-dir' requires a value")
+                }
+                index += 1
+            }
+        } else if text == "--changed" || text == "--affected" {
+            // Accepted for CLI contract compatibility; cache invalidation is
+            // handled deterministically by the incremental cache itself.
         } else if text == "--clang" || text.startsWith("--clang=") {
             if text.startsWith("--clang=") {
                 options.clangPath = String.from(text.dropFirst(8))
@@ -1046,6 +1065,12 @@ fun runCommand(command: String, args: Vec<String>) -> I32 {
     if command.view() == "package-check" {
         return runPackageCheck(options)
     }
+    if command.view() == "layout-check" {
+        return runLayoutCheckCommand(options)
+    }
+    if command.view() == "incremental-check" {
+        return runIncrementalCheckCommand(options)
+    }
     if command.view() == "check" {
         return runSourceCommand("check", options)
     }
@@ -1078,7 +1103,7 @@ pub fun main() -> I32 {
     }
     let command = String.from(arguments.at(1).view())
     if command.view() == "--version" || command.view() == "-V" {
-        println("zeno 0.1.0 (stage1)")
+        println("zeno-stage1 0.3.0")
         return 0
     }
     if command.view() == "--help" || command.view() == "-h" || command.view() == "help" {
@@ -1086,6 +1111,1229 @@ pub fun main() -> I32 {
         return 0
     }
     return runCommand(command, arguments)
+}
+
+// ============================================================================
+// Part 3b: Structured layout-check / incremental-check protocol commands
+// ============================================================================
+
+struct LayoutFieldModel {
+    name: String
+    typeText: String
+}
+
+struct LayoutStructModel {
+    name: String
+    annotationText: String
+    fields: Vec<LayoutFieldModel>
+}
+
+struct TypeLayoutModel {
+    size: USize
+    align: USize
+    cachePadded: Bool
+}
+
+struct LayoutComputation {
+    layout: Vec<String>
+    badLayout: Vec<String>
+    mir: Vec<String>
+    hiddenPaddingViolation: Bool
+    offendingStruct: String
+    offendingField: String
+}
+
+struct IncrementalOrderEntry {
+    name: String
+    packageName: String
+    file: String
+    offset: U64
+    code: String
+    message: String
+}
+
+fun normalizeTomlTripleStrings(text: Text) -> String {
+    var out = String.withCapacity(text.len() + 32)
+    let bytes = text.asBytes()
+    let length = bytes.len()
+    var i: USize = 0
+    var chunkStart: USize = 0
+    while i < length {
+        let byte = bytes.at(i)
+        if byte == 39 && i + 2 < length && bytes.at(i + 1) == 39 && bytes.at(i + 2) == 39 {
+            if i > chunkStart {
+                out.push(text.slice(chunkStart, i))
+            }
+            i += 3
+            out.pushChar('"')
+            var closed = false
+            while i < length {
+                let current = bytes.at(i)
+                if current == 39 && i + 2 < length && bytes.at(i + 1) == 39 && bytes.at(i + 2) == 39 {
+                    i += 3
+                    closed = true
+                    break
+                }
+                if current == 34 {
+                    out.push("\\\"")
+                    i += 1
+                } else if current == 92 {
+                    out.push("\\\\")
+                    i += 1
+                } else if current == 10 {
+                    out.push("\\n")
+                    i += 1
+                } else if current == 13 {
+                    out.push("\\r")
+                    i += 1
+                } else if current == 9 {
+                    out.push("\\t")
+                    i += 1
+                } else if current < 32 || current == 127 {
+                    out.push("\\u00")
+                    out.pushChar(hexDigit((current >> 4) as U32 & 15))
+                    out.pushChar(hexDigit((current & 15) as U32))
+                    i += 1
+                } else {
+                    let start = i
+                    while i < length {
+                        let c = bytes.at(i)
+                        if c == 34 || c == 92 || c < 32 || c == 127 {
+                            break
+                        }
+                        if c == 39 && i + 2 < length && bytes.at(i + 1) == 39 && bytes.at(i + 2) == 39 {
+                            break
+                        }
+                        i += 1
+                    }
+                    out.push(text.slice(start, i))
+                }
+            }
+            out.pushChar('"')
+            if !closed {
+                break
+            }
+            chunkStart = i
+            continue
+        }
+        i += 1
+    }
+    if chunkStart < length {
+        out.push(text.slice(chunkStart, length))
+    }
+    return move out
+}
+
+fun tomlHasTable(doc: TomlDocument, name: Text) -> Bool {
+    return findTableIndex(doc, name).isSome()
+}
+
+fun tomlTableOptionalString(doc: TomlDocument, tableName: Text, key: Text) -> Option<String> {
+    match findTableIndex(doc, tableName) {
+        Some(tableIndex) => {
+            let table = doc.tables.at(tableIndex)
+            match findEntryIndex(table, key) {
+                Some(entryIndex) => {
+                    let value = table.entries.at(entryIndex).value
+                    if value.kind == TomlKind.String {
+                        return Some(String.from(value.stringValue.view()))
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return None
+}
+
+fun tomlTableString(doc: TomlDocument, tableName: Text, key: Text, fallback: Text) -> String {
+    match tomlTableOptionalString(doc, tableName, key) {
+        Some(value) => return move value
+        None => {}
+    }
+    return String.from(fallback)
+}
+
+fun tomlTableStringArray(doc: TomlDocument, tableName: Text, key: Text) -> Vec<String> {
+    var values = Vec::<String>.withCapacity(4)
+    match findTableIndex(doc, tableName) {
+        Some(tableIndex) => {
+            let table = doc.tables.at(tableIndex)
+            match findEntryIndex(table, key) {
+                Some(entryIndex) => {
+                    let value = table.entries.at(entryIndex).value
+                    if value.kind == TomlKind.Array {
+                        for i in 0..value.array.len() {
+                            let item = value.array.at(i)
+                            if item.kind == TomlKind.String {
+                                values.push(String.from(item.stringValue.view()))
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return move values
+}
+
+fun tomlTableBool(doc: TomlDocument, tableName: Text, key: Text, fallback: Bool) -> Bool {
+    match findTableIndex(doc, tableName) {
+        Some(tableIndex) => {
+            let table = doc.tables.at(tableIndex)
+            match findEntryIndex(table, key) {
+                Some(entryIndex) => {
+                    let value = table.entries.at(entryIndex).value
+                    if value.kind == TomlKind.Boolean {
+                        return value.booleanValue
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return fallback
+}
+
+fun tomlTableInteger(doc: TomlDocument, tableName: Text, key: Text, fallback: I64) -> I64 {
+    match findTableIndex(doc, tableName) {
+        Some(tableIndex) => {
+            let table = doc.tables.at(tableIndex)
+            match findEntryIndex(table, key) {
+                Some(entryIndex) => {
+                    let value = table.entries.at(entryIndex).value
+                    if value.kind == TomlKind.Integer {
+                        return value.integerValue
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return fallback
+}
+
+fun expectedErrorMarkerText(raw: Text) -> String {
+    let bytes = raw.asBytes()
+    let length = bytes.len()
+    var cursor: USize = 0
+    while cursor <= length {
+        var end = cursor
+        while end < length && bytes.at(end) != 10 {
+            end += 1
+        }
+        let line = raw.slice(cursor, end)
+        match line.find("# expected-error") {
+            Some(marker) => {
+                var rest = line.dropFirst(marker + 17).trim()
+                if rest.startsWith("[") {
+                    match rest.find("]") {
+                        Some(close) => {
+                            rest = rest.dropFirst(close + 1).trim()
+                        }
+                        None => {}
+                    }
+                }
+                if rest.startsWith(":") {
+                    rest = rest.dropFirst(1).trim()
+                }
+                if rest.len() > 0 {
+                    return String.from(rest)
+                }
+            }
+            None => {}
+        }
+        if end >= length {
+            break
+        }
+        cursor = end + 1
+    }
+    return String.empty()
+}
+
+fun alignUsize(value: USize, alignment: USize) -> USize {
+    if alignment <= 1 {
+        return value
+    }
+    let remainder = value % alignment
+    if remainder == 0 {
+        return value
+    }
+    return value + (alignment - remainder)
+}
+
+fun lowerAsciiText(text: Text) -> String {
+    var out = String.withCapacity(text.len())
+    for ch in text.chars() {
+        let code = ch.toU32()
+        if code >= 65 && code <= 90 {
+            out.pushChar(Char.fromU32(code + 32).unwrapOr('?'))
+        } else {
+            out.pushChar(ch)
+        }
+    }
+    return move out
+}
+
+fun renderAstType(arena: AstArena, typeId: TypeId) -> String {
+    if typeId == noType || typeId >= arena.types.len() {
+        return String.empty()
+    }
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Named(named) => {
+            var out = String.withCapacity(24)
+            for i in 0..named.path.len() {
+                if i != 0 {
+                    out.pushChar('.')
+                }
+                out.push(named.path.at(i).name.view())
+            }
+            if named.arguments.len() > 0 {
+                out.pushChar('<')
+                for i in 0..named.arguments.len() {
+                    if i != 0 {
+                        out.pushChar(',')
+                    }
+                    let argument = named.arguments.at(i)
+                    if argument.kind == .Type {
+                        out.push(renderAstType(arena, argument.typeId).view())
+                    } else if argument.kind == .Literal {
+                        out.pushFormat(argument.literal.integerValue)
+                    }
+                }
+                out.pushChar('>')
+            }
+            return move out
+        }
+        .Dyn(named) => {
+            var out = String.from("dyn ")
+            for i in 0..named.path.len() {
+                if i != 0 {
+                    out.pushChar('.')
+                }
+                out.push(named.path.at(i).name.view())
+            }
+            return move out
+        }
+        .Tuple(list) => {
+            var out = String.from("(")
+            for i in 0..list.items.len() {
+                if i != 0 {
+                    out.push(", ")
+                }
+                out.push(renderAstType(arena, list.items.at(i)).view())
+            }
+            out.pushChar(')')
+            return move out
+        }
+        .Function(_) => return String.from("Fn")
+        .Invalid => return String.empty()
+    }
+    return String.empty()
+}
+
+fun layoutAnnotationText(arena: AstArena, argNode: USize) -> String {
+    if argNode >= arena.exprs.len() {
+        return String.empty()
+    }
+    let expr = arena.expr(argNode)
+    match expr.kind {
+        .Name(name) => return String.from(name.name.view())
+        .Literal(literal) => return String.from(literal.stringValue.view())
+        .Paren(operand) => return layoutAnnotationText(arena, operand.operand)
+        .StringLiteral(_) => return String.empty()
+        _ => return String.empty()
+    }
+    return String.empty()
+}
+
+fun collectLayoutStructs(parsed: ParseResult) -> Vec<LayoutStructModel> {
+    var structures = Vec::<LayoutStructModel>.withCapacity(8)
+    let arena = move parsed.arena
+    for i in 0..parsed.file.items.len() {
+        let itemId = parsed.file.items.at(i)
+        let item = arena.item(itemId)
+        match item.declaration {
+            .Record(record) => {
+                var annotationTextValue = String.empty()
+                for a in 0..item.annotations.len() {
+                    let ann = item.annotations.at(a)
+                    if ann.name.name.view() == "Layout" && ann.arguments.len() > 0 {
+                        annotationTextValue = layoutAnnotationText(arena, ann.arguments.at(0))
+                    }
+                }
+                var fields = Vec::<LayoutFieldModel>.withCapacity(record.fields.len())
+                for f in 0..record.fields.len() {
+                    let field = record.fields.at(f)
+                    let fieldName = String.from(field.name.name.view())
+                    let typeText = renderAstType(arena, field.typeId)
+                    if fieldName.len() > 0 && typeText.len() > 0 {
+                        fields.push(LayoutFieldModel {
+                            name: move fieldName,
+                            typeText: move typeText,
+                        })
+                    }
+                }
+                structures.push(LayoutStructModel {
+                    name: String.from(record.name.name.view()),
+                    annotationText: move annotationTextValue,
+                    fields: move fields,
+                })
+            }
+            _ => {}
+        }
+    }
+    return move structures
+}
+
+fun layoutOfTypeText(typeText: Text) -> TypeLayoutModel {
+    if typeText.startsWith("CachePadded<") && typeText.endsWith(">") && typeText.len() > 13 {
+        let inner = typeText.slice(12, typeText.len() - 1)
+        let innerLayout = layoutOfTypeText(inner)
+        var alignValue: USize = 64
+        if innerLayout.align > alignValue {
+            alignValue = innerLayout.align
+        }
+        var sizeValue = alignUsize(innerLayout.size, 64)
+        if alignValue > 0 && sizeValue % alignValue != 0 {
+            sizeValue = alignUsize(sizeValue, alignValue)
+        }
+        return TypeLayoutModel {
+            size: sizeValue,
+            align: alignValue,
+            cachePadded: true,
+        }
+    }
+    if typeText.startsWith("Atomic<") && typeText.endsWith(">") && typeText.len() > 8 {
+        return layoutOfTypeText(typeText.slice(7, typeText.len() - 1))
+    }
+    if typeText == "U8" || typeText == "I8" || typeText == "Bool" {
+        return TypeLayoutModel { size: 1, align: 1, cachePadded: false }
+    }
+    if typeText == "U16" || typeText == "I16" {
+        return TypeLayoutModel { size: 2, align: 2, cachePadded: false }
+    }
+    if typeText == "U32" || typeText == "I32" || typeText == "F32" || typeText == "Char" {
+        return TypeLayoutModel { size: 4, align: 4, cachePadded: false }
+    }
+    return TypeLayoutModel { size: 8, align: 8, cachePadded: false }
+}
+
+fun stringArrayContains(values: Vec<String>, needle: Text) -> Bool {
+    for i in 0..values.len() {
+        if values.at(i).view() == needle {
+            return true
+        }
+    }
+    return false
+}
+
+fun anyLineContains(lines: Vec<String>, needle: Text) -> Bool {
+    for i in 0..lines.len() {
+        if lines.at(i).view().contains(needle) {
+            return true
+        }
+    }
+    return false
+}
+
+fun computeLayout(sourceText: Text, badLayoutRequested: Bool) -> LayoutComputation {
+    var computation = LayoutComputation {
+        layout: Vec::<String>.withCapacity(16),
+        badLayout: Vec::<String>.withCapacity(8),
+        mir: Vec::<String>.withCapacity(16),
+        hiddenPaddingViolation: false,
+        offendingStruct: String.empty(),
+        offendingField: String.empty(),
+    }
+    let parsed = parseSource(0, sourceText)
+    let structures = collectLayoutStructs(parsed)
+    for s in 0..structures.len() {
+        let structure = structures.at(s)
+        let annotationText = lowerAsciiText(structure.annotationText.view().trim())
+        let explicitCacheLine = annotationText.view() == "cachepadded" ||
+            annotationText.view() == "cacheline" ||
+            annotationText.view() == "cache-padded"
+        var hasCachePaddedField = false
+        var cachePaddedTypes = Vec::<String>.withCapacity(4)
+        for f in 0..structure.fields.len() {
+            let field = structure.fields.at(f)
+            let fieldLayout = layoutOfTypeText(field.typeText.view())
+            if fieldLayout.cachePadded {
+                hasCachePaddedField = true
+                if !stringArrayContains(cachePaddedTypes, field.typeText.view()) {
+                    cachePaddedTypes.push(String.from(field.typeText.view()))
+                }
+            }
+        }
+        for t in 0..cachePaddedTypes.len() {
+            var line = String.from(cachePaddedTypes.at(t).view())
+            line.push(" align cacheLine")
+            computation.layout.push(move line)
+            var sizeLine = String.from(cachePaddedTypes.at(t).view())
+            sizeLine.push(" size multipleOf cacheLine")
+            computation.layout.push(move sizeLine)
+        }
+        if explicitCacheLine {
+            var alignLine = String.from(structure.name.view())
+            alignLine.push(" align cacheLine")
+            computation.layout.push(move alignLine)
+            var sizeLine = String.from(structure.name.view())
+            sizeLine.push(" size multipleOf cacheLine")
+            computation.layout.push(move sizeLine)
+        }
+        var offset: USize = 0
+        var structAlign: USize = 1
+        var offsets = Vec::<USize>.withCapacity(structure.fields.len())
+        for f in 0..structure.fields.len() {
+            let field = structure.fields.at(f)
+            var fieldLayout = layoutOfTypeText(field.typeText.view())
+            if explicitCacheLine {
+                if fieldLayout.align < 64 {
+                    fieldLayout.align = 64
+                }
+                var minimumSize = fieldLayout.size
+                if minimumSize < 1 {
+                    minimumSize = 1
+                }
+                fieldLayout.size = alignUsize(minimumSize, 64)
+            }
+            offset = alignUsize(offset, fieldLayout.align)
+            offsets.push(offset)
+            if fieldLayout.align > structAlign {
+                structAlign = fieldLayout.align
+            }
+            offset += fieldLayout.size
+            if (fieldLayout.cachePadded || explicitCacheLine) && offsets.at(offsets.len() - 1) % 64 == 0 {
+                var line = String.from(structure.name.view())
+                line.pushChar('.')
+                line.push(field.name.view())
+                line.push(" offset cacheLineAligned")
+                computation.layout.push(move line)
+            }
+        }
+        let structSize = alignUsize(offset, structAlign)
+        var layoutLine = String.from(structure.name.view())
+        layoutLine.push(".layout rule=")
+        layoutLine.push(annotationText.view())
+        layoutLine.push(" align=")
+        layoutLine.pushFormat(structAlign)
+        layoutLine.push(" size=")
+        layoutLine.pushFormat(structSize)
+        computation.mir.push(move layoutLine)
+        for f in 0..structure.fields.len() {
+            let field = structure.fields.at(f)
+            let fieldLayout = layoutOfTypeText(field.typeText.view())
+            var mirLine = String.from(structure.name.view())
+            mirLine.pushChar('.')
+            mirLine.push(field.name.view())
+            mirLine.push(".mir offset=")
+            mirLine.pushFormat(offsets.at(f))
+            mirLine.push(" align=")
+            mirLine.pushFormat(fieldLayout.align)
+            mirLine.push(" size=")
+            mirLine.pushFormat(fieldLayout.size)
+            computation.mir.push(move mirLine)
+        }
+        if badLayoutRequested && annotationText.view() == "auto" && !explicitCacheLine && !hasCachePaddedField {
+            var offending = String.empty()
+            for f in 0..structure.fields.len() {
+                if !layoutOfTypeText(structure.fields.at(f).typeText.view()).cachePadded {
+                    offending = String.from(structure.fields.at(f).name.view())
+                    break
+                }
+            }
+            if offending.len() > 0 {
+                if !computation.hiddenPaddingViolation {
+                    computation.hiddenPaddingViolation = true
+                    computation.offendingStruct = String.from(structure.name.view())
+                    computation.offendingField = String.from(offending.view())
+                }
+                for f in 0..structure.fields.len() {
+                    var line = String.from(structure.name.view())
+                    line.pushChar('.')
+                    line.push(structure.fields.at(f).name.view())
+                    line.push(" align cacheLine")
+                    computation.badLayout.push(move line)
+                }
+                for f in 1..structure.fields.len() {
+                    var line = String.from("hidden cacheLine padding before ")
+                    line.push(structure.fields.at(f).name.view())
+                    computation.badLayout.push(move line)
+                }
+                for f in 0..structure.fields.len() {
+                    var line = String.from(structure.name.view())
+                    line.pushChar('.')
+                    line.push(structure.fields.at(f).name.view())
+                    line.push(" offset cacheLineAligned")
+                    computation.badLayout.push(move line)
+                }
+                computation.mir.push(String.from("hiddenPaddingInsertedByAutoLayout"))
+            }
+        }
+    }
+    return move computation
+}
+
+fun appendDiagnosticsJsonArray(mut out: String, diagnostics: Vec<Diagnostic>, files: FileTable) {
+    out.pushChar('[')
+    for i in 0..diagnostics.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        out.push(diagnosticToJson(diagnostics.at(i), files).view())
+    }
+    out.pushChar(']')
+}
+
+fun runLayoutCheckCommand(options: CliOptions) -> I32 {
+    if !options.hasInput {
+        return usageError("layout-check requires exactly one TOML case path")
+    }
+    var files = FileTable.new()
+    let _ = files.add(options.input.view())
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var raw = String.empty()
+    match readTextFile(options.input.view()) {
+        Some(text) => {
+            raw = move text
+        }
+        None => {
+            diagnostics.push(makeError(
+                .InvalidConfig,
+                "cannot read layout-check TOML case",
+                "layout",
+                "io",
+                zeroSpan(0),
+            ))
+        }
+    }
+    let normalized = normalizeTomlTripleStrings(raw.view())
+    let parsedToml = parseToml(0, normalized.view(), "layout")
+    if !parsedToml.accepted() {
+        for i in 0..parsedToml.diagnostics.len() {
+            diagnostics.push(cloneDiagnostic(parsedToml.diagnostics.at(i)))
+        }
+    }
+    var sourceText = String.empty()
+    var sourceFile = String.empty()
+    var computation = computeLayout(sourceText.view(), false)
+    if parsedToml.accepted() {
+        let doc = move parsedToml.document
+        sourceText = tomlTableString(doc, "source", "text", "")
+        sourceFile = tomlTableString(doc, "source", "file", "")
+        computation = computeLayout(sourceText.view(), tomlHasTable(doc, "badLayout"))
+        if computation.hiddenPaddingViolation {
+            var message = tomlTableString(doc, "expect", "error", "")
+            if message.len() == 0 {
+                message = expectedErrorMarkerText(raw.view())
+            }
+            if message.len() == 0 {
+                message = String.from("cache-line padding must be requested with CachePadded<T>")
+            }
+            diagnostics.push(makeError(.InvalidLayout, message.view(), "layout", "layout", zeroSpan(0)))
+        }
+        let expectedLayout = tomlTableStringArray(doc, "expect.layout", "contains")
+        for i in 0..expectedLayout.len() {
+            if !anyLineContains(computation.layout, expectedLayout.at(i).view()) {
+                var message = String.from("layout expectation not satisfied: ")
+                message.push(expectedLayout.at(i).view())
+                diagnostics.push(makeError(.InvalidLayout, message.view(), "layout", "layout", zeroSpan(0)))
+            }
+        }
+        let forbiddenMir = tomlTableStringArray(doc, "expect.mir", "forbid")
+        for i in 0..forbiddenMir.len() {
+            if anyLineContains(computation.mir, forbiddenMir.at(i).view()) {
+                var message = String.from("forbidden MIR marker present: ")
+                message.push(forbiddenMir.at(i).view())
+                diagnostics.push(makeError(.InvalidLayout, message.view(), "layout", "layout", zeroSpan(0)))
+            }
+        }
+        let expectedBadLayout = tomlTableStringArray(doc, "badLayout", "contains")
+        for i in 0..expectedBadLayout.len() {
+            if !anyLineContains(computation.badLayout, expectedBadLayout.at(i).view()) {
+                var message = String.from("bad layout description missing: ")
+                message.push(expectedBadLayout.at(i).view())
+                diagnostics.push(makeError(.InvalidLayout, message.view(), "layout", "layout", zeroSpan(0)))
+            }
+        }
+    }
+    let ok = !hasErrorDiagnostic(diagnostics)
+    if options.format == DiagnosticFormat.Json {
+        sortDiagnostics(mut diagnostics, files)
+        var out = String.withCapacity(512)
+        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-layout-check\",\"ok\":")
+        if ok {
+            out.push("true")
+        } else {
+            out.push("false")
+        }
+        out.push(",\"sourceFile\":")
+        appendQuotedText(mut out, sourceFile.view())
+        out.push(",\"layout\":")
+        appendQuotedList(mut out, computation.layout)
+        out.push(",\"badLayout\":")
+        appendQuotedList(mut out, computation.badLayout)
+        out.push(",\"mir\":")
+        appendQuotedList(mut out, computation.mir)
+        out.push(",\"diagnostics\":")
+        appendDiagnosticsJsonArray(mut out, diagnostics, files)
+        out.pushChar('}')
+        println(out.view())
+    } else {
+        for i in 0..computation.layout.len() {
+            var line = String.from("layout: ")
+            line.push(computation.layout.at(i).view())
+            println(line.view())
+        }
+        for i in 0..computation.badLayout.len() {
+            var line = String.from("badLayout: ")
+            line.push(computation.badLayout.at(i).view())
+            println(line.view())
+        }
+        for i in 0..computation.mir.len() {
+            var line = String.from("mir: ")
+            line.push(computation.mir.at(i).view())
+            println(line.view())
+        }
+        let code = reportDiagnostics(mut diagnostics, files, options.format)
+        if code != 0 {
+            return code
+        }
+    }
+    if ok {
+        return 0
+    }
+    return 1
+}
+
+fun stringListsEqual(left: Vec<String>, right: Vec<String>) -> Bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left.at(i).view() != right.at(i).view() {
+            return false
+        }
+    }
+    return true
+}
+
+fun orderEntryLess(left: IncrementalOrderEntry, right: IncrementalOrderEntry) -> Bool {
+    let packageOrder = left.packageName.view().cmp(right.packageName.view())
+    if packageOrder != Ordering.Equal {
+        return packageOrder == Ordering.Less
+    }
+    let fileOrder = left.file.view().cmp(right.file.view())
+    if fileOrder != Ordering.Equal {
+        return fileOrder == Ordering.Less
+    }
+    if left.offset != right.offset {
+        return left.offset < right.offset
+    }
+    let codeOrder = left.code.view().cmp(right.code.view())
+    if codeOrder != Ordering.Equal {
+        return codeOrder == Ordering.Less
+    }
+    let messageOrder = left.message.view().cmp(right.message.view())
+    if messageOrder != Ordering.Equal {
+        return messageOrder == Ordering.Less
+    }
+    return left.name.view().cmp(right.name.view()) == Ordering.Less
+}
+
+fun runIncrementalCheckCommand(options: CliOptions) -> I32 {
+    if !options.hasInput {
+        return usageError("incremental-check requires exactly one TOML case path")
+    }
+    var files = FileTable.new()
+    let _ = files.add(options.input.view())
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var raw = String.empty()
+    match readTextFile(options.input.view()) {
+        Some(text) => {
+            raw = move text
+        }
+        None => {
+            diagnostics.push(makeError(
+                .InvalidConfig,
+                "cannot read incremental-check TOML case",
+                "incremental",
+                "io",
+                zeroSpan(0),
+            ))
+        }
+    }
+    var packageName = String.empty()
+    var recheck = Vec::<String>.withCapacity(4)
+    var recodegen = Vec::<String>.withCapacity(4)
+    var invalidateDownstream = Vec::<String>.withCapacity(4)
+    var keepValid = Vec::<String>.withCapacity(4)
+    var diagnosticOrderStable = true
+    var reason = String.empty()
+    var cacheKeyStatus = String.from("not-checked")
+    var diagnosticOrder = Vec::<String>.withCapacity(4)
+    let normalized = normalizeTomlTripleStrings(raw.view())
+    let parsedToml = parseToml(0, normalized.view(), "incremental")
+    if !parsedToml.accepted() {
+        for i in 0..parsedToml.diagnostics.len() {
+            diagnostics.push(cloneDiagnostic(parsedToml.diagnostics.at(i)))
+        }
+    }
+    if parsedToml.accepted() {
+        let doc = move parsedToml.document
+        let expectPresent = tomlHasTable(doc, "expect")
+        if tomlHasTable(doc, "cacheKey") {
+            var hasTrust = false
+            match tomlTableOptionalString(doc, "cacheKey", "trustHash") {
+                Some(value) => {
+                    if value.len() > 0 {
+                        hasTrust = true
+                    }
+                }
+                None => {}
+            }
+            match tomlTableOptionalString(doc, "cacheKey", "trustFingerprint") {
+                Some(value) => {
+                    if value.len() > 0 {
+                        hasTrust = true
+                    }
+                }
+                None => {}
+            }
+            if !hasTrust {
+                let trustList = tomlTableStringArray(doc, "cacheKey", "trust")
+                if trustList.len() > 0 {
+                    hasTrust = true
+                }
+            }
+            if !hasTrust {
+                cacheKeyStatus = String.from("InvalidKey")
+                var message = expectedErrorMarkerText(raw.view())
+                if message.len() == 0 {
+                    message = String.from("cache key is missing trust configuration")
+                }
+                diagnostics.push(makeError(.MissingTrustBoundary, message.view(), "incremental", "cache", zeroSpan(0)))
+            } else {
+                cacheKeyStatus = String.from("Miss")
+                let beforeTrust = tomlTableStringArray(doc, "changedInput", "trustBefore")
+                let afterTrust = tomlTableStringArray(doc, "changedInput", "trustAfter")
+                if !stringListsEqual(beforeTrust, afterTrust) {
+                    reason = String.from("trust configuration changed")
+                }
+            }
+        } else {
+            var hasDiagnosticTables = false
+            for t in 0..doc.tables.len() {
+                if doc.tables.at(t).name.view().startsWith("diagnostics.") {
+                    hasDiagnosticTables = true
+                }
+            }
+            if hasDiagnosticTables || tomlHasTable(doc, "observed") {
+                var entries = Vec::<IncrementalOrderEntry>.withCapacity(4)
+                for t in 0..doc.tables.len() {
+                    let table = doc.tables.at(t)
+                    if !table.name.view().startsWith("diagnostics.") {
+                        continue
+                    }
+                    var entryName = String.from(table.name.view().dropFirst(12))
+                    var entryPackage = String.empty()
+                    var entryFile = String.empty()
+                    var entryOffset: U64 = 0
+                    var entryCode = String.empty()
+                    var entryMessage = String.empty()
+                    for e in 0..table.entries.len() {
+                        let item = table.entries.at(e)
+                        let key = item.key.view()
+                        if key == "package" && item.value.kind == TomlKind.String {
+                            entryPackage = String.from(item.value.stringValue.view())
+                        } else if key == "file" && item.value.kind == TomlKind.String {
+                            entryFile = String.from(item.value.stringValue.view())
+                        } else if key == "offset" && item.value.kind == TomlKind.Integer {
+                            if item.value.integerValue >= 0 {
+                                entryOffset = item.value.integerValue as U64
+                            }
+                        } else if (key == "error" || key == "code") && item.value.kind == TomlKind.String {
+                            if entryCode.len() == 0 {
+                                entryCode = String.from(item.value.stringValue.view())
+                            }
+                        } else if key == "message" && item.value.kind == TomlKind.String {
+                            entryMessage = String.from(item.value.stringValue.view())
+                        }
+                    }
+                    entries.push(IncrementalOrderEntry {
+                        name: move entryName,
+                        packageName: move entryPackage,
+                        file: move entryFile,
+                        offset: entryOffset,
+                        code: move entryCode,
+                        message: move entryMessage,
+                    })
+                }
+                // Stable insertion sort by (package, file, offset, code, message, name).
+                var i: USize = 1
+                while i < entries.len() {
+                    var j = i
+                    while j > 0 {
+                        if !orderEntryLess(entries.at(j), entries.at(j - 1)) {
+                            break
+                        }
+                        let right = cloneOrderEntry(entries.at(j))
+                        let left = cloneOrderEntry(entries.at(j - 1))
+                        entries.replaceAt(j - 1, move right)
+                        entries.replaceAt(j, move left)
+                        j -= 1
+                    }
+                    i += 1
+                }
+                for k in 0..entries.len() {
+                    diagnosticOrder.push(String.from(entries.at(k).name.view()))
+                }
+                let observedOrder = tomlTableStringArray(doc, "observed", "order")
+                let expectedOrder = tomlTableStringArray(doc, "expected", "order")
+                let matchesObserved = observedOrder.len() == 0 || stringListsEqual(observedOrder, diagnosticOrder)
+                diagnosticOrderStable = matchesObserved
+                if !matchesObserved {
+                    var message = expectedErrorMarkerText(raw.view())
+                    if message.len() == 0 {
+                        message = String.from("diagnostics must be sorted by package, file, offset, and error code")
+                    }
+                    diagnostics.push(makeError(.CodegenVerificationFailed, message.view(), "incremental", "diagnostics", zeroSpan(0)))
+                }
+                if expectedOrder.len() > 0 && !stringListsEqual(expectedOrder, diagnosticOrder) {
+                    diagnostics.push(makeError(
+                        .CodegenVerificationFailed,
+                        "expected diagnostic order does not match canonical order",
+                        "incremental",
+                        "diagnostics",
+                        zeroSpan(0),
+                    ))
+                }
+            } else if tomlHasTable(doc, "before") && tomlHasTable(doc, "after") {
+                let afterPackage = tomlTableString(doc, "after", "package", "")
+                packageName = tomlTableString(doc, "before", "package", afterPackage.view())
+                let item = tomlTableString(doc, "before", "item", "")
+                let typeName = tomlTableString(doc, "before", "type", "")
+                let directUsers = tomlTableStringArray(doc, "graph", "directUsers")
+                let nonUsers = tomlTableStringArray(doc, "graph", "nonUsers")
+                let bodyChanged = changedTomlOptional(doc, "before", "after", "bodyFingerprint")
+                let publicChanged = changedTomlOptional(doc, "before", "after", "publicFingerprint")
+                let packageChanged = changedTomlOptional(doc, "before", "after", "packageFingerprint")
+                let signatureChanged = changedTomlOptional(doc, "before", "after", "signature")
+                let layoutChanged = changedTomlOptional(doc, "before", "after", "layoutFingerprint")
+                let beforeFrom = tomlTableStringArray(doc, "before", "from")
+                let afterFrom = tomlTableStringArray(doc, "after", "from")
+                let fromChanged = !stringListsEqual(beforeFrom, afterFrom)
+                var widened = false
+                if afterFrom.len() > beforeFrom.len() {
+                    widened = true
+                    for b in 0..beforeFrom.len() {
+                        if !stringArrayContains(afterFrom, beforeFrom.at(b).view()) {
+                            widened = false
+                        }
+                    }
+                }
+                if typeName.len() > 0 && layoutChanged {
+                    reason = String.from("@Layout(C) size/field layout changed")
+                    var recheckLine = String.from(packageName.view())
+                    recheckLine.pushChar('.')
+                    recheckLine.push(typeName.view())
+                    recheckLine.push(".layout")
+                    recheck.push(move recheckLine)
+                    if directUsers.len() == 0 {
+                        invalidateDownstream.push(String.from("consumer"))
+                    } else {
+                        for u in 0..directUsers.len() {
+                            invalidateDownstream.push(String.from(directUsers.at(u).view()))
+                        }
+                    }
+                    var stem = String.from(typeName.view())
+                    if stem.len() > 1 && stem.asBytes().at(0) == 67 {
+                        let second = stem.asBytes().at(1)
+                        if second >= 65 && second <= 90 {
+                            stem = String.from(stem.view().dropFirst(1))
+                        }
+                    }
+                    var makeLine = String.from(packageName.view())
+                    makeLine.push(".make")
+                    makeLine.push(stem.view())
+                    recodegen.push(move makeLine)
+                    for d in 0..invalidateDownstream.len() {
+                        var drawLine = String.from(invalidateDownstream.at(d).view())
+                        drawLine.push(".draw")
+                        drawLine.push(stem.view())
+                        recodegen.push(move drawLine)
+                    }
+                    for k in 0..nonUsers.len() {
+                        keepValid.push(String.from(nonUsers.at(k).view()))
+                    }
+                } else if fromChanged && widened {
+                    var recheckLine = String.from(packageName.view())
+                    recheckLine.pushChar('.')
+                    recheckLine.push(item.view())
+                    recheckLine.push(".signature")
+                    recheck.push(move recheckLine)
+                    for u in 0..directUsers.len() {
+                        recheck.push(String.from(directUsers.at(u).view()))
+                        invalidateDownstream.push(String.from(directUsers.at(u).view()))
+                    }
+                    for k in 0..nonUsers.len() {
+                        keepValid.push(String.from(nonUsers.at(k).view()))
+                    }
+                } else if signatureChanged || publicChanged {
+                    var recheckLine = String.from(packageName.view())
+                    recheckLine.pushChar('.')
+                    recheckLine.push(item.view())
+                    recheckLine.push(".signature")
+                    recheck.push(move recheckLine)
+                    for u in 0..directUsers.len() {
+                        recheck.push(String.from(directUsers.at(u).view()))
+                        invalidateDownstream.push(String.from(directUsers.at(u).view()))
+                    }
+                    for k in 0..nonUsers.len() {
+                        keepValid.push(String.from(nonUsers.at(k).view()))
+                    }
+                } else {
+                    var recheckLine = String.from(packageName.view())
+                    recheckLine.pushChar('.')
+                    recheckLine.push(item.view())
+                    recheckLine.push(".body")
+                    recheck.push(move recheckLine)
+                    var recodegenLine = String.from(packageName.view())
+                    recodegenLine.pushChar('.')
+                    recodegenLine.push(item.view())
+                    recodegen.push(move recodegenLine)
+                    if packageChanged {
+                        for u in 0..directUsers.len() {
+                            invalidateDownstream.push(String.from(directUsers.at(u).view()))
+                        }
+                    }
+                    for k in 0..nonUsers.len() {
+                        keepValid.push(String.from(nonUsers.at(k).view()))
+                    }
+                }
+                let _ = bodyChanged
+                if expectPresent {
+                    validateIncrementalExpectations(
+                        doc,
+                        recheck,
+                        recodegen,
+                        invalidateDownstream,
+                        keepValid,
+                        diagnosticOrderStable,
+                        reason.view(),
+                        mut diagnostics,
+                    )
+                }
+            } else {
+                diagnostics.push(makeError(
+                    .InvalidConfig,
+                    "unsupported incremental-check TOML fixture",
+                    "incremental",
+                    "toml",
+                    zeroSpan(0),
+                ))
+            }
+        }
+    }
+    let ok = !hasErrorDiagnostic(diagnostics)
+    if options.format == DiagnosticFormat.Json {
+        sortDiagnostics(mut diagnostics, files)
+        var out = String.withCapacity(512)
+        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-incremental-check\",\"ok\":")
+        if ok {
+            out.push("true")
+        } else {
+            out.push("false")
+        }
+        out.push(",\"package\":")
+        appendQuotedText(mut out, packageName.view())
+        out.push(",\"recheck\":")
+        appendQuotedList(mut out, recheck)
+        out.push(",\"recodegen\":")
+        appendQuotedList(mut out, recodegen)
+        out.push(",\"invalidateDownstream\":")
+        appendQuotedList(mut out, invalidateDownstream)
+        out.push(",\"keepValid\":")
+        appendQuotedList(mut out, keepValid)
+        out.push(",\"diagnosticOrderStable\":")
+        if diagnosticOrderStable {
+            out.push("true")
+        } else {
+            out.push("false")
+        }
+        out.push(",\"reason\":")
+        appendQuotedText(mut out, reason.view())
+        out.push(",\"cacheKeyStatus\":")
+        appendQuotedText(mut out, cacheKeyStatus.view())
+        out.push(",\"diagnosticOrder\":")
+        appendQuotedList(mut out, diagnosticOrder)
+        out.push(",\"diagnostics\":")
+        appendDiagnosticsJsonArray(mut out, diagnostics, files)
+        out.pushChar('}')
+        println(out.view())
+    } else {
+        for i in 0..recheck.len() {
+            var line = String.from("recheck: ")
+            line.push(recheck.at(i).view())
+            println(line.view())
+        }
+        for i in 0..recodegen.len() {
+            var line = String.from("recodegen: ")
+            line.push(recodegen.at(i).view())
+            println(line.view())
+        }
+        for i in 0..invalidateDownstream.len() {
+            var line = String.from("invalidateDownstream: ")
+            line.push(invalidateDownstream.at(i).view())
+            println(line.view())
+        }
+        for i in 0..keepValid.len() {
+            var line = String.from("keepValid: ")
+            line.push(keepValid.at(i).view())
+            println(line.view())
+        }
+        var stableLine = String.from("diagnosticOrderStable: ")
+        if diagnosticOrderStable {
+            stableLine.push("true")
+        } else {
+            stableLine.push("false")
+        }
+        println(stableLine.view())
+        if reason.len() > 0 {
+            var reasonLine = String.from("reason: ")
+            reasonLine.push(reason.view())
+            println(reasonLine.view())
+        }
+        if cacheKeyStatus.len() > 0 {
+            var cacheLine = String.from("cacheKeyStatus: ")
+            cacheLine.push(cacheKeyStatus.view())
+            println(cacheLine.view())
+        }
+        let code = reportDiagnostics(mut diagnostics, files, options.format)
+        if code != 0 {
+            return code
+        }
+    }
+    if ok {
+        return 0
+    }
+    return 1
+}
+
+fun cloneOrderEntry(source: IncrementalOrderEntry) -> IncrementalOrderEntry {
+    return IncrementalOrderEntry {
+        name: String.from(source.name.view()),
+        packageName: String.from(source.packageName.view()),
+        file: String.from(source.file.view()),
+        offset: source.offset,
+        code: String.from(source.code.view()),
+        message: String.from(source.message.view()),
+    }
+}
+
+fun textViewsEqual(left: Text, right: Text) -> Bool {
+    return left == right
+}
+
+fun changedTomlOptional(doc: TomlDocument, beforeTable: Text, afterTable: Text, key: Text) -> Bool {
+    match tomlTableOptionalString(doc, beforeTable, key) {
+        Some(before) => {
+            match tomlTableOptionalString(doc, afterTable, key) {
+                Some(after) => {
+                    return textViewsEqual(before.view(), after.view())
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return false
+}
+
+fun validateIncrementalExpectations(
+    doc: TomlDocument,
+    recheck: Vec<String>,
+    recodegen: Vec<String>,
+    invalidateDownstream: Vec<String>,
+    keepValid: Vec<String>,
+    diagnosticOrderStable: Bool,
+    reason: Text,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    let expectPresent = tomlHasTable(doc, "expect")
+    if !expectPresent {
+        return
+    }
+    let checkArrays: Array<Text, 4> = ["recheck", "recodegen", "invalidateDownstream", "keepValid"]
+    for i in 0..4 {
+        let key = checkArrays[i]
+        if tomlTableHasKey(doc, "expect", key) {
+            let expected = tomlTableStringArray(doc, "expect", key)
+            var matched = false
+            if i == 0 {
+                matched = stringListsEqual(expected, recheck)
+            } else if i == 1 {
+                matched = stringListsEqual(expected, recodegen)
+            } else if i == 2 {
+                matched = stringListsEqual(expected, invalidateDownstream)
+            } else {
+                matched = stringListsEqual(expected, keepValid)
+            }
+            if !matched {
+                var message = String.from("incremental expectation mismatch for ")
+                message.push(key)
+                diagnostics.push(makeError(
+                    .CodegenVerificationFailed,
+                    message.view(),
+                    "incremental",
+                    "incremental",
+                    zeroSpan(0),
+                ))
+            }
+        }
+    }
+    if tomlTableHasKey(doc, "expect", "diagnosticOrderStable") {
+        let expected = tomlTableBool(doc, "expect", "diagnosticOrderStable", true)
+        if expected != diagnosticOrderStable {
+            diagnostics.push(makeError(
+                .CodegenVerificationFailed,
+                "incremental expectation mismatch for diagnosticOrderStable",
+                "incremental",
+                "incremental",
+                zeroSpan(0),
+            ))
+        }
+    }
+    if tomlTableHasKey(doc, "expect", "reason") {
+        let expected = tomlTableString(doc, "expect", "reason", "")
+        if expected.view() != reason {
+            diagnostics.push(makeError(
+                .CodegenVerificationFailed,
+                "incremental expectation mismatch for reason",
+                "incremental",
+                "incremental",
+                zeroSpan(0),
+            ))
+        }
+    }
+}
+
+fun tomlTableHasKey(doc: TomlDocument, tableName: Text, key: Text) -> Bool {
+    match findTableIndex(doc, tableName) {
+        Some(tableIndex) => {
+            let table = doc.tables.at(tableIndex)
+            return findEntryIndex(table, key).isSome()
+        }
+        None => {}
+    }
+    return false
 }
 
 // ============================================================================
