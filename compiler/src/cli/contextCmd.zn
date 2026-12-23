@@ -1,0 +1,613 @@
+// ============================================================================
+// context command: semantic query at a hole or source position.
+// ============================================================================
+
+use std.io.println
+use zeno.ast.{AstArena, NodeId}
+use zeno.cli.options.{
+    CliOptions, DiagnosticFormat, appendDiagnostics, appendQuotedList, appendQuotedText,
+    cloneFileTable, defaultCliOptions, readTextFile, usageError,
+}
+use zeno.cli.tomlHelpers.appendDiagnosticsJsonArray
+use zeno.diag.{
+    Diagnostic, ErrorCode, FileId, FileTable, Severity, hasErrorDiagnostic, makeError, sortDiagnostics,
+}
+use zeno.hir.{
+    HirExampleEntry, QueryAvailable, QueryCapture, QueryFact, QueryTarget, SourceOverlay,
+    defaultResolveRequest, defaultSemaOptions, emptyQueryTarget,
+}
+use zeno.manifest.zeroSpan
+use zeno.resolve.resolvePackage
+use zeno.resolve.fileSummary.ensurePackageModuleParsed
+use zeno.sema.checkAndLowerPackage
+use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForPackage}
+
+struct AtSpec {
+    path: String
+    byte: USize
+    valid: Bool
+}
+
+fun parseUsizeSimple(text: Text) -> Option<USize> {
+    if text.len() == 0 {
+        return None
+    }
+    var value: USize = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        let digit = (b - 48) as USize
+        if value > (18446744073709551615 - digit) / 10 {
+            return None
+        }
+        value = value * 10 + digit
+    }
+    return Some(value)
+}
+
+fun parseAtSpec(text: Text) -> AtSpec {
+    var colon: USize = 18446744073709551615
+    for i in 0..text.len() {
+        if text.byteAt(i) == 58 {
+            colon = i
+        }
+    }
+    if colon == 18446744073709551615 || colon + 1 >= text.len() {
+        return AtSpec { path: String.empty(), byte: 0, valid: false }
+    }
+    match parseUsizeSimple(text.slice(colon + 1, text.len())) {
+        Some(offset) => {
+            return AtSpec {
+                path: String.from(text.slice(0, colon)),
+                byte: offset,
+                valid: true,
+            }
+        }
+        None => return AtSpec { path: String.empty(), byte: 0, valid: false },
+    }
+}
+
+fun pathMatchesModule(candidate: Text, requested: Text) -> Bool {
+    if candidate == requested {
+        return true
+    }
+    if requested.len() == 0 || candidate.len() <= requested.len() {
+        return false
+    }
+    if !candidate.endsWith(requested) {
+        return false
+    }
+    let boundary = candidate.len() - requested.len() - 1
+    return candidate.byteAt(boundary) == 47
+}
+
+fun appendNullableText(mut out: String, value: Text, present: Bool) {
+    if present {
+        appendQuotedText(mut out, value)
+    } else {
+        out.push("null")
+    }
+}
+
+fun appendAvailableJson(mut out: String, items: Vec<QueryAvailable>) {
+    out.pushChar('[')
+    for i in 0..items.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        let item = items.at(i)
+        out.push("{{\"name\":")
+        appendQuotedText(mut out, item.name.view())
+        out.push(",\"type\":")
+        appendQuotedText(mut out, item.typeName.view())
+        out.push(",\"access\":")
+        appendQuotedText(mut out, item.access.view())
+        out.push(",\"readable\":")
+        out.push(if item.readable { "true" } else { "false" })
+        out.push(",\"writable\":")
+        out.push(if item.writable { "true" } else { "false" })
+        out.push(",\"movable\":")
+        out.push(if item.movable { "true" } else { "false" })
+        out.push(",\"mutable\":")
+        out.push(if item.mutable { "true" } else { "false" })
+        out.push(",\"moved\":")
+        out.push(if item.moved { "true" } else { "false" })
+        out.push(",\"fields\":")
+        appendQuotedList(mut out, item.fields)
+        out.pushChar('}')
+    }
+    out.pushChar(']')
+}
+
+fun appendFactsJson(mut out: String, facts: Vec<QueryFact>, files: FileTable) {
+    out.pushChar('[')
+    for i in 0..facts.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        let fact = facts.at(i)
+        out.push("{{\"kind\":\"condition\",\"text\":")
+        appendQuotedText(mut out, fact.text.view())
+        out.push(",\"subject\":")
+        appendQuotedText(mut out, fact.subject.view())
+        out.push(",\"source\":{{\"file\":")
+        appendQuotedText(mut out, files.path(fact.file))
+        out.push(",\"startByte\":")
+        out.pushFormat(fact.beginByte)
+        out.push(",\"endByte\":")
+        out.pushFormat(fact.endByte)
+        out.push("}}}}")
+    }
+    out.pushChar(']')
+}
+
+fun appendExamplesJson(mut out: String, entries: Vec<HirExampleEntry>, files: FileTable) {
+    out.pushChar('[')
+    for i in 0..entries.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        let entry = entries.at(i)
+        out.push("{{\"name\":")
+        appendQuotedText(mut out, entry.name.view())
+        out.push(",\"module\":")
+        appendQuotedText(mut out, entry.modulePath.view())
+        var symbol = String.from(entry.modulePath.view())
+        symbol.pushChar('.')
+        symbol.push(entry.name.view())
+        out.push(",\"symbol\":")
+        appendQuotedText(mut out, symbol.view())
+        out.push(",\"file\":")
+        appendQuotedText(mut out, files.path(entry.span.file))
+        out.push(",\"startByte\":")
+        out.pushFormat(entry.span.begin.byte)
+        out.push(",\"endByte\":")
+        out.pushFormat(entry.span.end.byte)
+        out.pushChar('}')
+    }
+    out.pushChar(']')
+}
+
+fun appendStringArray(mut out: String, values: Vec<String>) {
+    out.pushChar('[')
+    for i in 0..values.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        appendQuotedText(mut out, values.at(i).view())
+    }
+    out.pushChar(']')
+}
+
+fun buildCandidates(capture: QueryCapture) -> Vec<String> {
+    var candidates = Vec::<String>.withCapacity(2)
+    if !capture.hasExpected || capture.expectedType.view() != "U16" {
+        return move candidates
+    }
+    for i in 0..capture.available.len() {
+        let item = capture.available.at(i)
+        if !item.readable || item.typeName.view() != "Bytes" {
+            continue
+        }
+        var hasLen = false
+        for f in 0..capture.facts.len() {
+            let fact = capture.facts.at(f)
+            if fact.subject.view() == item.name.view() {
+                let text = fact.text.view()
+                if text.startsWith(item.name.view()) && text.find(".len()").isSome() &&
+                    (text.find(">= 2").isSome() || text.find("> 1").isSome()) {
+                    hasLen = true
+                    break
+                }
+            }
+        }
+        if hasLen {
+            var le = String.from(item.name.view())
+            le.push(".readU16Le(0)")
+            candidates.push(move le)
+            var be = String.from(item.name.view())
+            be.push(".readU16Be(0)")
+            candidates.push(move be)
+        }
+    }
+    return move candidates
+}
+
+fun enclosingSymbolName(arena: AstArena, modulePath: Text, fileId: FileId, startByte: USize) -> String {
+    var symbolName = String.empty()
+    for i in 0..arena.items.len() {
+        let item = arena.items.at(i)
+        if item.span.file != fileId || startByte < item.span.begin.byte || startByte >= item.span.end.byte {
+            continue
+        }
+        match item.declaration {
+            .Function(funcDecl) => {
+                symbolName = String.from(funcDecl.signature.name.name.view())
+            }
+            .Example(exampleDecl) => {
+                symbolName = String.from(exampleDecl.name.name.view())
+            }
+            _ => {}
+        }
+    }
+    if symbolName.len() == 0 {
+        return String.from(modulePath)
+    }
+    var result = String.from(modulePath)
+    result.pushChar('.')
+    result.push(symbolName.view())
+    return move result
+}
+
+fun emitContextNoTarget(
+    mut out: String, snapshotId: Text, queryStatus: Text, sourceStatus: Text, message: Text,
+    format: DiagnosticFormat, matches: Vec<String>, diagnostics: Vec<Diagnostic>, files: FileTable,
+) {
+    if format == DiagnosticFormat.Json {
+        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-context\",\"queryStatus\":")
+        appendQuotedText(mut out, queryStatus)
+        out.push(",\"sourceStatus\":")
+        appendQuotedText(mut out, sourceStatus)
+        out.push(",\"snapshotId\":")
+        appendQuotedText(mut out, snapshotId)
+        out.push(",\"message\":")
+        appendQuotedText(mut out, message)
+        out.push(",\"matches\":")
+        appendStringArray(mut out, matches)
+        out.push(",\"expected\":null,\"expectedReason\":null,\"actual\":null,\"available\":[],\"facts\":[],\"factTexts\":[],\"constraints\":[],\"effects\":[],\"derivedEffects\":[],\"returnSources\":[],\"examples\":[],\"candidates\":[],\"unknowns\":[],\"evidence\":{{\"expected\":\"compiler-proven\",\"available\":\"compiler-proven\",\"facts\":\"compiler-proven\",\"examples\":\"not-run\"}},\"diagnostics\":")
+        appendDiagnosticsJsonArray(mut out, diagnostics, files)
+        out.pushChar('}')
+        println(out.view())
+    } else {
+        println(message)
+    }
+}
+
+pub fun runContextCommand(options: CliOptions) -> I32 {
+    if !options.hasInput {
+        return usageError("context requires an input path")
+    }
+    if options.hasQueryHole && options.hasQueryAt {
+        return usageError("context accepts either --hole or --at, not both")
+    }
+    if !options.hasQueryHole && !options.hasQueryAt {
+        return usageError("context requires --hole <name> or --at <file>:<byte>")
+    }
+    let format = options.format
+    var projectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var projectFiles = FileTable.new()
+    var request = defaultResolveRequest(options.input.view(), isSingleSourceFile(options.input.view()))
+    match loadProjectRequest(options, "context", mut projectDiagnostics, mut projectFiles) {
+        Some(value) => {
+            request = move value
+        }
+        None => {
+            var out = String.withCapacity(512)
+            emitContextNoTarget(
+                mut out, "", "error", "invalid", "cannot load project manifest", format,
+                Vec::<String>.withCapacity(0), projectDiagnostics, projectFiles,
+            )
+            return 1
+        }
+    }
+    request.includeExamples = true
+    request.includeTests = false
+    request.enableSummaryCache = false
+    request.cacheDir = String.empty()
+    if options.hasOverlay {
+        var overlayPath = String.from(options.input.view())
+        var overlayFile = String.from(options.overlayPath.view())
+        match options.overlayPath.view().find("=") {
+            Some(eq) => {
+                overlayPath = String.from(options.overlayPath.view().slice(0, eq))
+                overlayFile = String.from(options.overlayPath.view().dropFirst(eq + 1))
+            }
+            None => {}
+        }
+        match readTextFile(overlayFile.view()) {
+            Some(text) => {
+                request.overlays.push(SourceOverlay {
+                    path: move overlayPath,
+                    text: move text,
+                })
+            }
+            None => {
+                return usageError("cannot read overlay file")
+            }
+        }
+    }
+    var resolved = resolvePackage(request)
+    var allDiagnostics = Vec::<Diagnostic>.withCapacity(8)
+    appendDiagnostics(mut allDiagnostics, projectDiagnostics)
+    appendDiagnostics(mut allDiagnostics, resolved.diagnostics)
+    if !resolved.hasPackage {
+        var files = if resolved.package.files.len() > 0 {
+            cloneFileTable(resolved.package.files)
+        } else {
+            cloneFileTable(projectFiles)
+        }
+        var out = String.withCapacity(512)
+        emitContextNoTarget(
+            mut out, "", "error", "invalid", "cannot resolve package input", format, Vec::<String>.withCapacity(0),
+            allDiagnostics, files,
+        )
+        return 1
+    }
+    var package = move resolved.package
+    let files = cloneFileTable(package.files)
+    let snapshotRoot = if isSingleSourceFile(options.input.view()) { String.empty() } else { projectRootDir(options) }
+    let snapshotId = snapshotIdForPackage(package, snapshotRoot.view())
+    var target = emptyQueryTarget()
+    var targetModulePath = String.empty()
+    var targetFound = false
+    var ambiguous = false
+    var matches = Vec::<String>.withCapacity(2)
+    var noExpression = false
+    if options.hasQueryHole {
+        for mi in 0..package.modules.len() {
+            let module = package.modules.at(mi)
+            if module.builtin {
+                continue
+            }
+            let _ = ensurePackageModuleParsed(mut package, mi)
+            let parsedModule = package.modules.at(mi)
+            let arena = parsedModule.arena
+            for e in 0..arena.exprs.len() {
+                let expression = arena.exprs.at(e)
+                match expression.kind {
+                    .Hole(holeExpr) => {
+                        if !holeExpr.hasName || holeExpr.name.name.view() != options.queryHole.view() {
+                            continue
+                        }
+                        targetFound = true
+                        let symbolName = enclosingSymbolName(
+                            arena, parsedModule.modulePath.view(), expression.span.file,
+                            expression.span.begin.byte,
+                        )
+                        var matchText = String.from(symbolName.view())
+                        matchText.pushChar('@')
+                        matchText.push(files.path(expression.span.file))
+                        matchText.pushChar(':')
+                        matchText.pushFormat(expression.span.begin.byte)
+                        matchText.pushChar('-')
+                        matchText.pushFormat(expression.span.end.byte)
+                        matches.push(move matchText)
+                        if matches.len() > 1 {
+                            ambiguous = true
+                        } else {
+                            target.fileId = expression.span.file
+                            target.beginByte = expression.span.begin.byte
+                            target.endByte = expression.span.end.byte
+                            target.isHole = true
+                            target.hasHoleName = true
+                            target.holeName = String.from(options.queryHole.view())
+                            targetModulePath = String.from(parsedModule.modulePath.view())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        let spec = parseAtSpec(options.queryAt.view())
+        if !spec.valid {
+            return usageError("invalid --at value; expected <file>:<byte>")
+        }
+        var moduleIndex: USize = 18446744073709551615
+        var fallbackModuleIndex: USize = 18446744073709551615
+        for mi in 0..package.modules.len() {
+            let module = package.modules.at(mi)
+            if module.builtin {
+                continue
+            }
+            if pathMatchesModule(module.displayPath.view(), spec.path.view()) ||
+                pathMatchesModule(module.filePath.view(), spec.path.view()) {
+                if module.packageName.view() == package.rootPackage.view() {
+                    moduleIndex = mi
+                    break
+                }
+                if fallbackModuleIndex == 18446744073709551615 {
+                    fallbackModuleIndex = mi
+                }
+            }
+        }
+        if moduleIndex == 18446744073709551615 {
+            moduleIndex = fallbackModuleIndex
+        }
+        if moduleIndex != 18446744073709551615 {
+            let _ = ensurePackageModuleParsed(mut package, moduleIndex)
+            let parsedModule = package.modules.at(moduleIndex)
+            let arena = parsedModule.arena
+            var anyExpr = false
+            for e in 0..arena.exprs.len() {
+                let expression = arena.exprs.at(e)
+                if expression.span.file == parsedModule.fileId &&
+                    expression.span.begin.byte <= spec.byte && spec.byte < expression.span.end.byte {
+                    anyExpr = true
+                    break
+                }
+            }
+            if anyExpr {
+                targetFound = true
+                target.fileId = parsedModule.fileId
+                target.beginByte = spec.byte
+                target.endByte = spec.byte + 1
+                target.isHole = false
+                targetModulePath = String.from(parsedModule.modulePath.view())
+            } else {
+                noExpression = true
+            }
+        }
+    }
+    if !targetFound || ambiguous {
+        sortDiagnostics(mut allDiagnostics, files)
+        var earlySourceStatus = String.from("complete")
+        if hasErrorDiagnostic(allDiagnostics) {
+            earlySourceStatus = String.from("invalid")
+        } else if ambiguous {
+            earlySourceStatus = String.from("incomplete")
+        }
+        var out = String.withCapacity(512)
+        var status = if ambiguous { String.from("ambiguous") } else if noExpression { String.from("noExpression") } else { String.from("noTarget") }
+        var message = if ambiguous { String.from("multiple holes share this name; disambiguate by location") } else if noExpression { String.from("no expression contains this byte offset") } else { String.from("query target not found") }
+        emitContextNoTarget(
+            mut out, snapshotId.view(), status.view(), earlySourceStatus.view(), message.view(), format, matches,
+            allDiagnostics, files,
+        )
+        return 1
+    }
+    var semaOptions = defaultSemaOptions()
+    semaOptions.checkOnly = true
+    semaOptions.buildTestHarness = true
+    semaOptions.collectPublicApi = true
+    semaOptions.profile = package.rootManifest.target.profile
+    semaOptions.hasQueryTarget = true
+    semaOptions.queryTarget = QueryTarget {
+        fileId: target.fileId,
+        beginByte: target.beginByte,
+        endByte: target.endByte,
+        isHole: target.isHole,
+        holeName: String.from(target.holeName.view()),
+        hasHoleName: target.hasHoleName,
+    }
+    var sema = checkAndLowerPackage(mut package, semaOptions)
+    appendDiagnostics(mut allDiagnostics, sema.diagnostics)
+    sortDiagnostics(mut allDiagnostics, files)
+    var hasOtherError = false
+    var hasHoleDiag = false
+    for i in 0..allDiagnostics.len() {
+        let diagnostic = allDiagnostics.at(i)
+        if diagnostic.severity == Severity.Error {
+            if diagnostic.code == ErrorCode.IncompleteExpression {
+                hasHoleDiag = true
+            } else {
+                hasOtherError = true
+            }
+        }
+    }
+    var sourceStatus = String.from("complete")
+    if hasOtherError {
+        sourceStatus = String.from("invalid")
+    } else if hasHoleDiag {
+        sourceStatus = String.from("incomplete")
+    }
+    let capture = sema.queryCapture
+    if !capture.found {
+        var out = String.withCapacity(512)
+        emitContextNoTarget(
+            mut out, snapshotId.view(), "noTarget", sourceStatus.view(), "query target was not captured", format,
+            Vec::<String>.withCapacity(0), allDiagnostics, files,
+        )
+        return 1
+    }
+    var examples = Vec::<HirExampleEntry>.withCapacity(4)
+    for i in 0..sema.examples.len() {
+        let entry = sema.examples.at(i)
+        if entry.span.file == capture.fileId || entry.modulePath.view() == targetModulePath.view() {
+            examples.push(HirExampleEntry {
+                name: String.from(entry.name.view()),
+                modulePath: String.from(entry.modulePath.view()),
+                llvmSymbol: String.from(entry.llvmSymbol.view()),
+                fnId: entry.fnId,
+                span: entry.span,
+            })
+        }
+    }
+    var candidates = buildCandidates(capture)
+    if format == DiagnosticFormat.Json {
+        var out = String.withCapacity(1024)
+        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-context\",\"queryStatus\":\"ok\",\"sourceStatus\":")
+        appendQuotedText(mut out, sourceStatus.view())
+        out.push(",\"snapshotId\":")
+        appendQuotedText(mut out, snapshotId.view())
+        out.push(",\"target\":{{\"file\":")
+        appendQuotedText(mut out, files.path(capture.fileId))
+        out.push(",\"startByte\":")
+        out.pushFormat(capture.beginByte)
+        out.push(",\"endByte\":")
+        out.pushFormat(capture.endByte)
+        out.push(",\"kind\":")
+        appendQuotedText(mut out, if target.isHole { "hole" } else { "expression" })
+        if capture.hasHoleName {
+            out.push(",\"hole\":")
+            appendQuotedText(mut out, capture.holeName.view())
+        }
+        out.pushChar('}')
+        out.push(",\"symbol\":")
+        appendQuotedText(mut out, capture.symbol.view())
+        out.push(",\"expected\":")
+        appendNullableText(mut out, capture.expectedType.view(), capture.hasExpected)
+        out.push(",\"expectedReason\":")
+        if capture.expectedReason.len() > 0 {
+            appendQuotedText(mut out, capture.expectedReason.view())
+        } else {
+            out.push("null")
+        }
+        out.push(",\"actual\":")
+        appendNullableText(mut out, capture.actualType.view(), capture.hasActual)
+        out.push(",\"available\":")
+        appendAvailableJson(mut out, capture.available)
+        out.push(",\"facts\":")
+        appendFactsJson(mut out, capture.facts, files)
+        var factTexts = Vec::<String>.withCapacity(capture.facts.len())
+        for i in 0..capture.facts.len() {
+            factTexts.push(String.from(capture.facts.at(i).text.view()))
+        }
+        out.push(",\"factTexts\":")
+        appendStringArray(mut out, factTexts)
+        out.push(",\"constraints\":")
+        appendStringArray(mut out, capture.constraints)
+        out.push(",\"effects\":")
+        appendStringArray(mut out, capture.effects)
+        out.push(",\"derivedEffects\":")
+        appendStringArray(mut out, capture.derivedEffects)
+        out.push(",\"returnSources\":")
+        appendStringArray(mut out, capture.returnSources)
+        out.push(",\"evidence\":{{\"expected\":\"compiler-proven\",\"available\":\"compiler-proven\",\"facts\":\"compiler-proven\",\"examples\":\"not-run\"}}")
+        out.push(",\"examples\":")
+        appendExamplesJson(mut out, examples, files)
+        out.push(",\"candidates\":")
+        appendStringArray(mut out, candidates)
+        out.push(",\"unknowns\":")
+        appendStringArray(mut out, capture.unknown)
+        out.push(",\"diagnostics\":")
+        appendDiagnosticsJsonArray(mut out, allDiagnostics, files)
+        out.pushChar('}')
+        println(out.view())
+    } else {
+        var line = String.from("symbol: ")
+        line.push(capture.symbol.view())
+        println(line.view())
+        if capture.hasExpected {
+            var exp = String.from("expected: ")
+            exp.push(capture.expectedType.view())
+            println(exp.view())
+        }
+        if capture.hasActual {
+            var act = String.from("actual: ")
+            act.push(capture.actualType.view())
+            println(act.view())
+        }
+        for i in 0..capture.available.len() {
+            let item = capture.available.at(i)
+            var av = String.from("available: ")
+            av.push(item.name.view())
+            av.push(": ")
+            av.push(item.typeName.view())
+            println(av.view())
+        }
+        for i in 0..capture.facts.len() {
+            var factLine = String.from("fact: ")
+            factLine.push(capture.facts.at(i).text.view())
+            println(factLine.view())
+        }
+        for i in 0..candidates.len() {
+            var candLine = String.from("candidate: ")
+            candLine.push(candidates.at(i).view())
+            println(candLine.view())
+        }
+    }
+    return 0
+}

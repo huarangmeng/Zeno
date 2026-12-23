@@ -21,7 +21,7 @@ use zeno.hir.{
     HirBuiltinTypeRole, HirCallKind, HirCapture, HirDeclId, HirDeclKind, HirEffectBits, HirExprId,
     HirExprKind, HirFnId, HirFunction, HirGenericArg, HirGenericArgKind, HirGenericParam, HirLocalId, HirLocalInfo,
     HirMatchArm, HirParam, HirPatternId, HirPatternKind, HirPrimitiveKind, HirReturnMode, HirSourcePath, HirStmt, HirStmtKind,
-    HirTypeId, HirTypeKind, HirUnaryOp, HirViewKind, ResolvedPackage, ResolvedSymbolKind, SymbolId,
+    HirTypeId, HirTypeKind, HirUnaryOp, HirViewKind, QueryFact, ResolvedPackage, ResolvedSymbolKind, SymbolId,
     effectAllocates, effectAsync, effectMayPanic, effectNone, effectOom, emptyHirExpr, emptyHirPattern, mergeHirViewKinds,
     noHirBody, noHirDecl, noHirExpr, noHirFn, noHirLocal, noHirPattern, noHirType, noModule,
     noSymbol, nonnegativeIntegerValue
@@ -62,6 +62,10 @@ use zeno.sema.ownership.{
     mergeOuterMoved, MoveSnapshot
 }
 use zeno.sema.patterns.lowerPattern
+use zeno.sema.query.{
+    combineQueryFacts, copyQueryFacts, intersectQueryFacts, queryBeginExpr,
+    queryFactsAddCondition, queryFactsInvalidateLocal, queryFinishExpr, snapshotQueryFacts,
+}
 use zeno.sema.state.{
     BodyContext, BodyReuse, BorrowSource, ClosureBodyRange, ExprResult, FnMeta, InferBinding, LocalBinding,
     MovedField, PendingBody, SemaState, SlotConditionEdges, SlotFact
@@ -316,7 +320,13 @@ fun lowerExpr(
     exprId: NodeId,
     expectedType: HirTypeId,
 ) -> ExprResult {
+    if state.hasQueryTarget && exprId != noNode {
+        queryBeginExpr(mut state, ctx, arena, exprId, expectedType, arena.exprs.at(exprId).span)
+    }
     let result = lowerExprInner(mut state, package, arena, mut ctx, exprId, expectedType)
+    if state.hasQueryTarget && exprId != noNode {
+        queryFinishExpr(mut state, arena.exprs.at(exprId).span, result.typeId)
+    }
     if exprId != ctx.uncheckedPlace && result.access != HirAccessMode.Move &&
         result.placeLocal != noHirLocal && ctx.movedFields.len() > 0 {
         let place = fieldPlace(state.hir, result.exprId)
@@ -1607,14 +1617,17 @@ fun lowerLogicalBinaryExpr(
     )
     let skippedRight = ctxSnapshotMoved(ctx)
     let afterLeft = snapshotSlotFacts(ctx)
+    let afterLeftQueryFacts = snapshotQueryFacts(ctx)
     let isAnd = op == .LogicalAnd
     if op != .Implication {
         refineSlotCondition(state, package, mut ctx, leftResult.exprId, !isAnd)
     }
     let skippedRightSlots = snapshotSlotFacts(ctx)
     ctx.hasSlotFacts = move afterLeft
+    ctx.queryFacts = copyQueryFacts(afterLeftQueryFacts)
     if op != .Implication {
         refineSlotCondition(state, package, mut ctx, leftResult.exprId, isAnd)
+        queryFactsAddCondition(mut ctx, arena, binary.left, isAnd)
     }
     let rightResult = lowerExpr(
         mut state,
@@ -1633,7 +1646,8 @@ fun lowerLogicalBinaryExpr(
     } else {
         ctxMergeMovedOr(mut ctx, skippedRight)
         intersectSlotFacts(mut ctx, skippedRightSlots)
-}
+    }
+    ctx.queryFacts = copyQueryFacts(afterLeftQueryFacts)
     if !isBoolType(state, leftResult.typeId) || !isBoolType(state, rightResult.typeId) {
         semaError(
             mut state,
@@ -2324,6 +2338,7 @@ fun lowerAccessExpr(
     }
     if access.access == AccessMode.Mut {
         invalidateSlotPlace(mut ctx, placeResult)
+        queryFactsInvalidateLocal(mut ctx, placeResult.placeLocal)
         checkClosureCaptureWrite(mut state, ctx, placeResult.placeLocal, span)
         checkPackedBorrow(mut state, placeResult.exprId, span)
         var mutablePlace = placeResult.mutablePlace
@@ -3608,6 +3623,9 @@ fun lowerDirectFunctionCall(
             "call argument type does not match parameter",
         )
         checkTemplateAccess(mut state, package, argResult, paramAccess, mut writes)
+        if paramAccess == HirAccessMode.ReadWrite {
+            queryFactsInvalidateLocal(mut ctx, argResult.placeLocal)
+        }
         recordCallBorrow(state, mut ctx, argResult)
         if contributesToReturn(meta, i) {
             if meta.hasExplicitFrom ||
@@ -3916,6 +3934,9 @@ fun lowerMethodCallWithInfo(
             "method argument type does not match parameter",
         )
         checkTemplateAccess(mut state, package, argResult, paramAccess, mut writes)
+        if paramAccess == HirAccessMode.ReadWrite {
+            queryFactsInvalidateLocal(mut ctx, argResult.placeLocal)
+        }
         recordCallBorrow(state, mut ctx, argResult)
         if contributesToReturn(meta, paramIndex) {
             if meta.hasExplicitFrom {
@@ -3940,6 +3961,7 @@ fun lowerMethodCallWithInfo(
             (meta.name.view() != "atMut" && meta.name.view() != "swapValues") {
             invalidateSlotPlace(mut ctx, receiverResult)
         }
+        queryFactsInvalidateLocal(mut ctx, receiverResult.placeLocal)
     }
     ctx.callBorrows.truncate(callStart)
     if hasReceiver && mi.isInterfaceMethod && mi.receiverType != noHirType {
@@ -5058,6 +5080,7 @@ struct IfChainFrame {
     beforeMoved: MoveSnapshot
     thenMoved: MoveSnapshot
     thenSlots: Vec<SlotFact>
+    thenQueryFacts: Vec<QueryFact>
 }
 
 fun joinIfSlotFacts(mut ctx: BodyContext, move thenSlots: Vec<SlotFact>, thenDiverges: Bool, elseDiverges: Bool) {
@@ -5178,7 +5201,9 @@ fun lowerIfExpr(
                 }
                 let beforeMoved = ctxSnapshotMoved(ctx)
                 let beforeSlots = snapshotSlotFacts(ctx)
+                let beforeQueryFacts = snapshotQueryFacts(ctx)
                 refineSlotCondition(state, package, mut ctx, condResult.exprId, true)
+                queryFactsAddCondition(mut ctx, arena, ifExpr.condition, true)
                 ctxPushScope(mut ctx)
                 let thenResult = lowerBlockToResult(
                     mut state,
@@ -5191,8 +5216,11 @@ fun lowerIfExpr(
                 ctxPopScope(mut ctx)
                 let thenMoved = ctxSnapshotMoved(ctx)
                 let thenSlots = snapshotSlotFacts(ctx)
+                let thenQueryFacts = snapshotQueryFacts(ctx)
                 ctx.hasSlotFacts = move beforeSlots
+                ctx.queryFacts = copyQueryFacts(beforeQueryFacts)
                 refineSlotCondition(state, package, mut ctx, condResult.exprId, false)
+                queryFactsAddCondition(mut ctx, arena, ifExpr.condition, false)
                 let thenDiverges = isNeverType(state, thenResult.typeId)
                 var elseExpected = branchExpected
                 if elseExpected != noHirType && typeKindOf(state, elseExpected) == HirTypeKind.Inferred && !thenDiverges {
@@ -5207,6 +5235,7 @@ fun lowerIfExpr(
                         beforeMoved: move beforeMoved,
                         thenMoved: move thenMoved,
                         thenSlots: move thenSlots,
+                        thenQueryFacts: move thenQueryFacts,
                     })
                     nodeId = ifExpr.elseIf
                     expected = elseExpected
@@ -5232,7 +5261,10 @@ fun lowerIfExpr(
                     elseValue = move elseResult.tail
                 }
                 let elseMoved = ctxSnapshotMoved(ctx)
-                joinIfSlotFacts(mut ctx, move thenSlots, thenDiverges, hasElse && isNeverType(state, elseType))
+                let elseQueryFacts = snapshotQueryFacts(ctx)
+                let elseDiverges = hasElse && isNeverType(state, elseType)
+                joinIfSlotFacts(mut ctx, move thenSlots, thenDiverges, elseDiverges)
+                combineQueryFacts(mut ctx, thenQueryFacts, elseQueryFacts, thenDiverges, elseDiverges)
                 var result = finishIfExpr(
                     mut state,
                     mut ctx,
@@ -5258,8 +5290,13 @@ fun lowerIfExpr(
                                 tailExpr: result.exprId,
                             })
                             let parentElseMoved = ctxSnapshotMoved(ctx)
+                            let parentThenDiverges = isNeverType(state, frame.thenResult.typeId)
+                            let parentElseDiverges = isNeverType(state, result.typeId)
+                            let parentElseQueryFacts = snapshotQueryFacts(ctx)
                             joinIfSlotFacts(mut ctx, move frame.thenSlots,
-                                isNeverType(state, frame.thenResult.typeId), isNeverType(state, result.typeId))
+                                parentThenDiverges, parentElseDiverges)
+                            combineQueryFacts(mut ctx, frame.thenQueryFacts,
+                                parentElseQueryFacts, parentThenDiverges, parentElseDiverges)
                             let parentResult = finishIfExpr(
                                 mut state,
                                 mut ctx,
@@ -6138,6 +6175,7 @@ fun lowerAssignmentStatement(
         }
     }
     invalidateSlotPlace(mut ctx, targetResult)
+    queryFactsInvalidateLocal(mut ctx, rootLocal)
     if isPlainLocalReinit && targetResult.returnMode != .MutableBorrow {
         let receiver = checkedMapFindReceiver(state, package, valueResult.exprId)
         ctxAddHasSlotFact(mut ctx, receiver, rootLocal)
@@ -6692,6 +6730,8 @@ fun lowerWhileStatement(
     ctx.loopBreakTypes.push(unitHirTypeId(mut state, span))
     ctx.loopLabels.push(if whileStatement.hasLabel { String.from(whileStatement.label.name.view()) } else { String.empty() })
     refineSlotCondition(state, package, mut ctx, conditionResult.exprId, true)
+    let afterConditionQueryFacts = snapshotQueryFacts(ctx)
+    queryFactsAddCondition(mut ctx, arena, whileStatement.condition, true)
     ctxPushScope(mut ctx)
     let bodyResult = lowerBlockToResult(
         mut state,
@@ -6702,6 +6742,7 @@ fun lowerWhileStatement(
         noHirType,
     )
     ctxPopScope(mut ctx)
+    ctx.queryFacts = move afterConditionQueryFacts
     finishLoopMoves(mut state, mut ctx, .While, conditionResult.exprId, bodyResult.bodyId)
     let popped = ctx.loopBreakTypes.pop()
     let _ = ctx.loopLabels.pop()

@@ -67,6 +67,8 @@ SPEC_CATEGORIES: tuple[tuple[str, str, str], ...] = (
     ("codegen-fail", "case-dir", "fail"),
     ("incremental-pass", "case-dir", "pass"),
     ("incremental-fail", "case-dir", "fail"),
+    ("context-query", "protocol-dir", "pass"),
+    ("patch-preview", "protocol-dir", "pass"),
 )
 
 # 包级测试：同时覆盖 src/ 白盒 example 与同级 tests/**/*.zn 黑盒测试。
@@ -972,6 +974,195 @@ def run_panic_case(compiler: str, case: CaseSpec, timeout: float, root: Path) ->
     )
 
 
+def json_field_path(value: Any, field: str) -> Any:
+    current = value
+    for part in field.split("."):
+        if isinstance(current, dict):
+            current = current.get(part)
+        else:
+            return None
+    return current
+
+
+def object_contains(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return False
+        for key, expected_value in expected.items():
+            if key in ("contains", "absent") and isinstance(expected_value, list):
+                actual_list = actual.get(key)
+                if not isinstance(actual_list, list):
+                    return False
+                if any(item not in actual_list for item in actual_value):
+                    return False
+                continue
+            if key not in actual:
+                return False
+            if not object_contains(actual.get(key), expected_value):
+                return False
+        return True
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(actual) != len(expected):
+            return False
+        return all(object_contains(a, e) for a, e in zip(actual, expected))
+    return actual == expected
+
+
+def check_protocol_expectations(
+    value: dict[str, Any],
+    step: dict[str, Any],
+    reasons: list[str],
+    label: str,
+) -> None:
+    for field, expected in step.get("expect", {}).items():
+        actual = json_field_path(value, field)
+        if actual != expected:
+            reasons.append(f"{label}: {field}={actual!r}，期望 {expected!r}")
+    for field, expected_items in step.get("listContains", {}).items():
+        actual = json_field_path(value, field)
+        if not isinstance(actual, list):
+            reasons.append(f"{label}: {field} 不是数组")
+            continue
+        for item in expected_items:
+            if item not in actual:
+                reasons.append(f"{label}: {field} 缺少 {item!r}")
+    for field, forbidden_items in step.get("listAbsent", {}).items():
+        actual = json_field_path(value, field)
+        if isinstance(actual, list):
+            for item in forbidden_items:
+                if item in actual:
+                    reasons.append(f"{label}: {field} 不应包含 {item!r}")
+    for field, expected_objects in step.get("containsObjects", {}).items():
+        actual = json_field_path(value, field)
+        if not isinstance(actual, list):
+            reasons.append(f"{label}: {field} 不是数组")
+            continue
+        for expected_obj in expected_objects:
+            if not any(object_contains(obj, expected_obj) for obj in actual):
+                reasons.append(f"{label}: {field} 缺少匹配对象 {expected_obj!r}")
+    for field, minimum in step.get("minLength", {}).items():
+        actual = json_field_path(value, field)
+        if not isinstance(actual, list) or len(actual) < minimum:
+            reasons.append(f"{label}: {field} 长度不足 {minimum}")
+    for field in step.get("nonEmpty", []):
+        actual = json_field_path(value, field)
+        if not actual:
+            reasons.append(f"{label}: {field} 不应为空")
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    for needle in step.get("textContains", []):
+        if needle not in text:
+            reasons.append(f"{label}: JSON 输出缺少文本 {needle!r}")
+    for needle in step.get("textAbsent", []):
+        if needle in text:
+            reasons.append(f"{label}: JSON 输出不应包含文本 {needle!r}")
+    for field in step.get("notPresent", []):
+        if field in value:
+            reasons.append(f"{label}: JSON 输出不应包含字段 {field}")
+
+
+def run_protocol_case(
+    compiler: str,
+    case: CaseSpec,
+    timeout: float,
+    root: Path,
+) -> CaseResult:
+    reasons: list[str] = []
+    commands: list[CommandRecord] = []
+    config_path = case.path / "case.json"
+    if not config_path.is_file():
+        return CaseResult(
+            category=case.category,
+            name=case.name,
+            path=display_path(case.path, root),
+            status="fail",
+            reasons=[f"{case.category}: 缺少 case.json"],
+        )
+    try:
+        config = json.loads(read_source(config_path))
+    except json.JSONDecodeError as exc:
+        return CaseResult(
+            category=case.category,
+            name=case.name,
+            path=display_path(case.path, root),
+            status="fail",
+            reasons=[f"{case.category}: case.json 非法: {exc.msg}"],
+        )
+    unchanged_paths = [str(item) for item in config.get("unchanged", [])]
+    before_hashes: dict[str, str] = {}
+    for rel in unchanged_paths:
+        path = case.path / rel
+        if path.is_file():
+            before_hashes[rel] = sha256_hex(path.read_bytes())
+        else:
+            reasons.append(f"{case.category}: unchanged 路径不存在: {rel}")
+    case_arg = compiler_arg(case.path, root)
+    steps = config.get("steps", [])
+    if not steps:
+        reasons.append(f"{case.category}: case.json 没有 steps")
+    for index, step in enumerate(steps):
+        label = f"{case.category}/{case.name}[{index}]"
+        args = [str(arg).replace("{case}", case_arg) for arg in step.get("args", [])]
+        if not args:
+            reasons.append(f"{label}: 缺少 args")
+            continue
+        argv = [compiler, *args]
+        result = run_command(argv, root, timeout)
+        record = make_command_record("protocol", result, parse_json=False)
+        commands.append(record)
+        err = invocation_error(record)
+        if err is not None:
+            reasons.append(f"{label}: {err}")
+            continue
+        expected_exit = int(step.get("expectExit", 0))
+        if record.returncode != expected_exit:
+            suffix = f"; stderr: {record.stderr_tail}" if record.stderr_tail else ""
+            reasons.append(f"{label}: 退出码 {record.returncode}，期望 {expected_exit}{suffix}")
+        if step.get("json", True):
+            text = result.stdout.decode("utf-8", errors="replace").strip()
+            if not text:
+                reasons.append(f"{label}: stdout 为空，期望 JSON")
+                continue
+            if text.count("\n") > 0:
+                reasons.append(f"{label}: JSON 输出应为单行对象")
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError as exc:
+                reasons.append(f"{label}: stdout 不是合法 JSON: {exc.msg}")
+                continue
+            if not isinstance(value, dict):
+                reasons.append(f"{label}: stdout 顶层不是 JSON 对象")
+                continue
+            if value.get("schemaVersion") != 1:
+                reasons.append(f"{label}: schemaVersion={value.get('schemaVersion')!r}，期望 1")
+            check_protocol_expectations(value, step, reasons, label)
+        else:
+            text = result.stdout.decode("utf-8", errors="replace")
+            for needle in step.get("stdoutContains", []):
+                if needle not in text:
+                    reasons.append(f"{label}: stdout 缺少 {needle!r}")
+            for needle in step.get("stdoutAbsent", []):
+                if needle in text:
+                    reasons.append(f"{label}: stdout 不应包含 {needle!r}")
+    for rel in unchanged_paths:
+        if rel not in before_hashes:
+            continue
+        path = case.path / rel
+        if not path.is_file():
+            reasons.append(f"{case.category}: unchanged 文件被删除: {rel}")
+            continue
+        after_hash = sha256_hex(path.read_bytes())
+        if after_hash != before_hashes[rel]:
+            reasons.append(f"{case.category}: 文件被修改: {rel}")
+    return CaseResult(
+        category=case.category,
+        name=case.name,
+        path=display_path(case.path, root),
+        status="pass" if not reasons else "fail",
+        reasons=reasons,
+        commands=commands,
+    )
+
+
 def execute_case(
     compiler: str,
     case: CaseSpec,
@@ -991,6 +1182,8 @@ def execute_case(
         return run_example_case(compiler, case, timeout, root)
     if case.category == "panic":
         return run_panic_case(compiler, case, timeout, root)
+    if case.category in ("context-query", "patch-preview"):
+        return run_protocol_case(compiler, case, timeout, root)
     if case.category in (
         "codegen-pass",
         "codegen-fail",
@@ -1083,6 +1276,19 @@ def discover_cases(
                         category=category,
                         name=file_path.name,
                         path=file_path,
+                        mode=mode,
+                        shape=shape,
+                    )
+                )
+        elif shape == "protocol-dir":
+            for entry in sorted(category_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_dir() or not (entry / "case.json").is_file():
+                    continue
+                cases.append(
+                    CaseSpec(
+                        category=category,
+                        name=entry.name,
+                        path=entry,
                         mode=mode,
                         shape=shape,
                     )

@@ -41,7 +41,7 @@
 # L0：仅用种子快速 check compiler
 scripts/dev_verify.sh --check-only
 
-# L1（默认）：单趟构建 out/dev/zeno + 新编译器反向 check compiler + 46/46 编译器自测
+# L1（默认）：单趟构建 out/dev/zeno + 新编译器反向 check compiler + 58/58 编译器自测
 #              并运行真实增量/构建复用/公开摘要端到端回归
 scripts/dev_verify.sh
 scripts/dev_verify.sh --self-build            # 额外让 out/dev/zeno 自编译发射 out/dev/self.ll
@@ -62,13 +62,13 @@ scripts/dev_verify.sh --with-runtime
 
 默认按 `min(8, CPU 核数)` 自动并行运行独立用例（传 `--jobs 1` 可强制串行）；自举门禁可用 `--jobs N` 或 `ZENO_SPEC_JOBS=N` 覆盖。报告仍按用例发现顺序输出。
 
-按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（74 项）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（10 项）。
+按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（223 项，含 `context-query` 与 `patch-preview`）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（18 项）。
 
 常用参数：
 ```sh
 python3 scripts/run_spec_tests.py \
   --compiler out/bootstrap/zeno \
-  [--category compile-pass|compile-fail|manifest-pass|manifest-fail|package-fail|codegen-pass|codegen-fail|incremental-pass|incremental-fail|package-tests|examples] \
+  [--category compile-pass|compile-fail|panic|manifest-pass|manifest-fail|package-fail|codegen-pass|codegen-fail|incremental-pass|incremental-fail|context-query|patch-preview|package-tests|examples] \
   [--filter TEXT] [--exclude TEXT] [--no-examples] \
   [--diff-compiler out/bootstrap/stages/zeno3] [--report out/report.json] [--json] [--timeout 120]
 ```
@@ -76,6 +76,7 @@ python3 scripts/run_spec_tests.py \
 关键行为：
 - 若未设置环境变量 `ZENO_CACHE_DIR`，脚本自动创建并在退出时清理临时缓存目录，不会污染仓库。
 - `package-tests` 分类对每个包执行 `zeno test <pkg> --diagnostic-format json`，同时覆盖该包 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试。
+- `context-query` / `patch-preview` 采用 `protocol-dir` 夹具（目录内 `case.json` 定义步骤与断言）；`patch-preview` 的 `--run-affected` 在 `out/preview-tmp/` 临时工作区运行受影响示例，不覆写源码或正式缓存。
 - `--diff-compiler` 会运行第二个编译器并逐用例比对 `tests/spec/` 的退出码与 JSON 诊断 stdout SHA-256。
 - 退出码：`0` 全部通过、`1` 存在失败或跨代差分不一致、`2` 参数错误或未发现用例。
 

@@ -124,21 +124,39 @@ example firstWord {
 - 草稿检查可继续验证其他函数，并返回 `incomplete`。依赖占位符的分支不得产生已证明的所有权、效果、CTFE 或范围事实。草稿不进入已验证缓存。常规检查、测试、构建和发布在选中模块含占位符时都要失败，即使占位符位于不可达代码。
 - 上下文来自当前快照。过滤不可见、已移动、借用冲突或无法满足已知约束的候选。候选不承诺满足全部行为示例。
 
-`zeno context src/protocol.zn --hole word --json` 的响应示意如下。
+`zeno context src/protocol.zn --hole word --json` 的响应示意如下（节选）。
 
 ```json
 {
   "schemaVersion": 1,
-  "status": "incomplete",
+  "tool": "zeno-context",
+  "queryStatus": "ok",
+  "sourceStatus": "incomplete",
+  "snapshotId": "<256-bit hex>",
   "symbol": "app.protocol.firstWord",
-  "hole": "word",
+  "target": {"file": "src/protocol.zn", "startByte": 126, "endByte": 136, "kind": "hole", "hole": "word"},
   "expected": "U16",
-  "available": [{"name": "data", "type": "Bytes", "access": "read"}],
-  "facts": ["data.len() >= 2"],
+  "expectedReason": null,
+  "actual": null,
+  "available": [{"name": "data", "type": "Bytes", "access": "read", "readable": true, "writable": false, "movable": false, "fields": []}],
+  "facts": [{"kind": "condition", "text": "data.len() >= 2", "subject": "data", "source": {"file": "src/protocol.zn", "startByte": 52, "endByte": 66}}],
   "constraints": ["Pure", "NoAlloc", "NoPanic"],
+  "effects": ["Pure", "NoAlloc", "NoPanic"],
+  "derivedEffects": [],
+  "returnSources": [],
+  "evidence": {"expected": "compiler-proven", "available": "compiler-proven", "facts": "compiler-proven", "examples": "not-run"},
+  "examples": [{"name": "firstWord", "module": "app.protocol", "symbol": "app.protocol.firstWord", "file": "src/protocol.zn", "startByte": 142, "endByte": 214}],
   "candidates": ["data.readU16Le(0)", "data.readU16Be(0)"]
 }
 ```
+
+- `queryStatus` 描述查询执行结果：`ok`、`ambiguous`、`noExpression`、`noTarget` 或 `error`；`sourceStatus` 描述源程序：`complete`、`incomplete`（存在合法 `hole` 草稿）或 `invalid`（其他错误）。正常 `check`/`build`/`test` 不放宽，仍对 `hole` 报 E0311。
+- `expected`/`actual` 区分上下文的唯一要求与原表达式实际类型；没有唯一上下文时 `expected` 为 `null`，并在 `expectedReason`/`unknowns` 说明原因。`--at <file>:<byte>` 选择包含该 UTF-8 字节的最内层表达式；没有表达式包含该字节时返回 `noExpression`。
+- `facts` 只包含当前查询位置确实成立的分支事实，每条带源码位置；`move`、赋值或 `mut` 访问会使相关事实失效，早退分支的否定在后续位置成立，变量遮蔽不会继承外层同名事实。`available` 区分读、写、消费和字段，移动后、活跃借用冲突或不可见的名字不列为可用。
+- `constraints` 聚合显式效果承诺与契约标注，`effects` 单独报告显式效果承诺，`derivedEffects` 报告推导效果，`returnSources` 报告返回来源约束。`candidates` 是非穷尽的静态候选，不声称通过行为示例；`evidence` 区分编译器已证明、示例实测和未运行。
+- 未保存草稿通过只读覆盖层 `--overlay <project-relative-path>=<draft-file>` 生效，优先于磁盘内容；草稿检查不发布摘要缓存、不更新 `Zeno.api` 或已验证构建记录。`snapshotId` 覆盖影响语义的清单、目标、编译器版本、配置和源码哈希，不含工作区绝对路径。
+
+补丁预检 `zeno preview <pkg> --edits edits.json --json` 使用同一快照模型：`edits.json` 含 `baseSnapshotId` 与 `edits`（工作区相对路径、原文件半开 UTF-8 字节区间、`replacement`）。拒绝过期基线、越界、无效 UTF-8 边界和重叠编辑，全部校验通过才一次性生成隔离候选，不覆写源文件、`Zeno.api` 或正式缓存。输出分列 `apiChanges`、`affected`（附调用原因与文件位置）、`checks`、`tests`、`unknowns` 与 `diagnostics`；只报告当前快照可见的调用方。默认不运行项目代码；`--run-affected` 在隔离临时工作区运行受影响示例并报告 `passed`/`failed`/`not_run` 及原因。公开摘要与 `Zeno.api` 不一致标记为 `E0312` 失败项，不自动更新摘要使其通过。
 
 两个端序都满足类型、长度与 `readU16Le` 的前置条件，第一条示例负责区分它们。填入 `data.readU16Le(0)` 后，重新检查整个函数及受影响的调用者，并运行对应示例。
 
@@ -151,6 +169,8 @@ example firstWord {
 | 目标命令 | 必须返回的内容 |
 | --- | --- |
 | `zeno context <symbol>` | 签名、文档、示例、直接使用的可见声明与约束，默认不展开依赖函数体 |
+| `zeno context <path> --hole <name> \| --at <file>:<byte>` | 目标位置的范围与符号、期望/实际类型、可用变量及访问方式、带来源的事实、显式与推导效果、约束、示例引用、候选与未知项；草稿通过只读覆盖层隔离 |
+| `zeno preview <pkg> --edits <edits.json> [--run-affected]` | 基线/候选快照、公开契约差异、可见受影响调用方及原因、检查与公开摘要结果、建议及实测示例；不修改工作区、不发布缓存 |
 | `zeno inspect <symbol>` | 区分显式承诺、推导效果、未知效果及调用证据，给出返回来源与派发方式 |
 | `zeno check --changed` | 当前快照相对上次验证结果的受影响闭包及诊断，缺少基线时执行完整检查 |
 | `zeno explain <code>` | 规则、错误原因与修复方向。具体错误实例还应附带发生和失效位置 |

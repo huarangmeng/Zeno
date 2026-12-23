@@ -1,0 +1,1720 @@
+// ============================================================================
+// preview command: isolated patch preflight against a base snapshot.
+// ============================================================================
+
+use core.traits.Ordering
+use std.io.println
+use std.fs.{FileKind, createDirAll, readDir, readToString, removeDirAll, writeText}
+use std.process.Command
+use zeno.cli.options.{
+    CliOptions, DiagnosticFormat, appendDiagnostics, appendQuotedText, cloneFileTable,
+    defaultCliOptions, formatPublicApi, readTextFile, usageError,
+}
+use zeno.cli.tomlHelpers.appendDiagnosticsJsonArray
+use zeno.diag.{
+    Diagnostic, ErrorCode, FileId, FileTable, Severity, hasErrorDiagnostic, makeError, sortDiagnostics,
+}
+use zeno.hir.{
+    HirBodyId, HirDeclKind, HirExampleEntry, HirExprId, HirExprKind, HirFnId, HirFunction, HirModule,
+    PublicApiItem, PublicApiSummary, ResolveRequest, ResolvedPackage, SemaOptions, SemaResult,
+    SourceOverlay, defaultResolveRequest, defaultSemaOptions, noHirBody, noHirExpr, noHirFn,
+    noHirType,
+}
+use zeno.manifest.zeroSpan
+use zeno.resolve.resolvePackage
+use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForPackage}
+use zeno.sema.checkAndLowerPackage
+use zeno.driver.dependencyGraph.{normalizePathText, pathJoin}
+use zeno.manifest.parseManifestFile
+
+// ============================================================================
+// Minimal JSON reader for the edits document.
+// ============================================================================
+
+struct PatchEditRecord {
+    path: String
+    startByte: USize
+    endByte: USize
+    replacement: String
+}
+
+struct EditsDocument {
+    hasBase: Bool
+    baseSnapshotId: String
+    edits: Vec<PatchEditRecord>
+    valid: Bool
+    error: String
+}
+
+fun jsonHexValue(byte: U8) -> U32 {
+    if byte >= 48 && byte <= 57 {
+        return (byte - 48) as U32
+    }
+    if byte >= 65 && byte <= 70 {
+        return (byte - 65 + 10) as U32
+    }
+    if byte >= 97 && byte <= 102 {
+        return (byte - 97 + 10) as U32
+    }
+    return 16
+}
+
+struct JsonScan {
+    source: String
+    pos: USize
+    failed: Bool
+}
+
+impl JsonScan {
+    fun skipWhitespace(mut self) {
+        while self.pos < self.source.len() {
+            let b = self.source.view().byteAt(self.pos)
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                self.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    fun expectChar(mut self, expected: U8) -> Bool {
+        self.skipWhitespace()
+        if self.pos >= self.source.len() || self.source.view().byteAt(self.pos) != expected {
+            self.failed = true
+            return false
+        }
+        self.pos += 1
+        return true
+    }
+
+    fun parseString(mut self) -> String {
+        var out = String.withCapacity(32)
+        self.skipWhitespace()
+        if self.pos >= self.source.len() || self.source.view().byteAt(self.pos) != 34 {
+            self.failed = true
+            return move out
+        }
+        self.pos += 1
+        var segStart = self.pos
+        while self.pos < self.source.len() {
+            let b = self.source.view().byteAt(self.pos)
+            if b == 34 {
+                if self.pos > segStart {
+                    out.push(self.source.view().slice(segStart, self.pos))
+                }
+                self.pos += 1
+                return move out
+            }
+            if b == 92 {
+                if self.pos > segStart {
+                    out.push(self.source.view().slice(segStart, self.pos))
+                }
+                self.pos += 1
+                if self.pos >= self.source.len() {
+                    self.failed = true
+                    return move out
+                }
+                let esc = self.source.view().byteAt(self.pos)
+                if esc == 34 {
+                    out.pushChar('"')
+                } else if esc == 92 {
+                    out.pushChar('\\')
+                } else if esc == 47 {
+                    out.pushChar('/')
+                } else if esc == 98 {
+                    out.pushChar(Char.fromU32(8).unwrapOr('?'))
+                } else if esc == 102 {
+                    out.pushChar(Char.fromU32(12).unwrapOr('?'))
+                } else if esc == 110 {
+                    out.pushChar('\n')
+                } else if esc == 114 {
+                    out.pushChar('\r')
+                } else if esc == 116 {
+                    out.pushChar('\t')
+                } else if esc == 117 {
+                    if self.pos + 4 >= self.source.len() {
+                        self.failed = true
+                        return move out
+                    }
+                    var code: U32 = 0
+                    var digit: USize = 1
+                    while digit < 5 {
+                        let hv = jsonHexValue(self.source.view().byteAt(self.pos + digit))
+                        if hv == 16 {
+                            self.failed = true
+                            return move out
+                        }
+                        code = (code << 4) | hv
+                        digit += 1
+                    }
+                    out.pushChar(Char.fromU32(code).unwrapOr('?'))
+                    self.pos += 4
+                } else {
+                    self.failed = true
+                    return move out
+                }
+                self.pos += 1
+                segStart = self.pos
+                continue
+            }
+            self.pos += 1
+        }
+        self.failed = true
+        return move out
+    }
+
+    fun parseUnsigned(mut self) -> USize {
+        self.skipWhitespace()
+        if self.pos >= self.source.len() {
+            self.failed = true
+            return 0
+        }
+        var value: USize = 0
+        var digits: USize = 0
+        while self.pos < self.source.len() {
+            let b = self.source.view().byteAt(self.pos)
+            if b < 48 || b > 57 {
+                break
+            }
+            value = value * 10 + ((b - 48) as USize)
+            self.pos += 1
+            digits += 1
+        }
+        if digits == 0 {
+            self.failed = true
+        }
+        return value
+    }
+
+    fun skipValue(mut self, depth: USize) {
+        if depth > 32 || self.failed {
+            self.failed = true
+            return
+        }
+        self.skipWhitespace()
+        if self.pos >= self.source.len() {
+            self.failed = true
+            return
+        }
+        let b = self.source.view().byteAt(self.pos)
+        if b == 34 {
+            let ignored = self.parseString()
+            return
+        }
+        if b == 123 {
+            self.pos += 1
+            self.skipWhitespace()
+            if self.pos < self.source.len() && self.source.view().byteAt(self.pos) == 125 {
+                self.pos += 1
+                return
+            }
+            while !self.failed {
+                let key = self.parseString()
+                if !self.expectChar(58) {
+                    return
+                }
+                self.skipValue(depth + 1)
+                self.skipWhitespace()
+                if self.pos >= self.source.len() {
+                    self.failed = true
+                    return
+                }
+                let c = self.source.view().byteAt(self.pos)
+                if c == 44 {
+                    self.pos += 1
+                    continue
+                }
+                if c == 125 {
+                    self.pos += 1
+                    return
+                }
+                self.failed = true
+                return
+            }
+            return
+        }
+        if b == 91 {
+            self.pos += 1
+            self.skipWhitespace()
+            if self.pos < self.source.len() && self.source.view().byteAt(self.pos) == 93 {
+                self.pos += 1
+                return
+            }
+            while !self.failed {
+                self.skipValue(depth + 1)
+                self.skipWhitespace()
+                if self.pos >= self.source.len() {
+                    self.failed = true
+                    return
+                }
+                let c = self.source.view().byteAt(self.pos)
+                if c == 44 {
+                    self.pos += 1
+                    continue
+                }
+                if c == 93 {
+                    self.pos += 1
+                    return
+                }
+                self.failed = true
+                return
+            }
+            return
+        }
+        // Number, true, false, null.
+        while self.pos < self.source.len() {
+            let c = self.source.view().byteAt(self.pos)
+            if c == 44 || c == 93 || c == 125 || c == 32 || c == 9 || c == 10 || c == 13 {
+                break
+            }
+            self.pos += 1
+        }
+    }
+
+    fun parseEdit(mut self) -> PatchEditRecord {
+        var edit = PatchEditRecord {
+            path: String.empty(),
+            startByte: 0,
+            endByte: 0,
+            replacement: String.empty(),
+        }
+        if !self.expectChar(123) {
+            return move edit
+        }
+        self.skipWhitespace()
+        if self.pos < self.source.len() && self.source.view().byteAt(self.pos) == 125 {
+            self.pos += 1
+            return move edit
+        }
+        while !self.failed {
+            let key = self.parseString()
+            if !self.expectChar(58) {
+                return move edit
+            }
+            if key.view() == "path" {
+                edit.path = self.parseString()
+            } else if key.view() == "startByte" {
+                edit.startByte = self.parseUnsigned()
+            } else if key.view() == "endByte" {
+                edit.endByte = self.parseUnsigned()
+            } else if key.view() == "replacement" {
+                edit.replacement = self.parseString()
+            } else {
+                self.skipValue(1)
+            }
+            self.skipWhitespace()
+            if self.pos >= self.source.len() {
+                self.failed = true
+                return move edit
+            }
+            let c = self.source.view().byteAt(self.pos)
+            if c == 44 {
+                self.pos += 1
+                continue
+            }
+            if c == 125 {
+                self.pos += 1
+                return move edit
+            }
+            self.failed = true
+            return move edit
+        }
+        return move edit
+    }
+
+    fun parseEditsArray(mut self, mut edits: Vec<PatchEditRecord>) {
+        if !self.expectChar(91) {
+            return
+        }
+        self.skipWhitespace()
+        if self.pos < self.source.len() && self.source.view().byteAt(self.pos) == 93 {
+            self.pos += 1
+            return
+        }
+        while !self.failed {
+            let edit = self.parseEdit()
+            edits.push(move edit)
+            self.skipWhitespace()
+            if self.pos >= self.source.len() {
+                self.failed = true
+                return
+            }
+            let c = self.source.view().byteAt(self.pos)
+            if c == 44 {
+                self.pos += 1
+                continue
+            }
+            if c == 93 {
+                self.pos += 1
+                return
+            }
+            self.failed = true
+            return
+        }
+    }
+}
+
+pub fun parseEditsDocument(text: Text) -> EditsDocument {
+    var doc = EditsDocument {
+        hasBase: false,
+        baseSnapshotId: String.empty(),
+        edits: Vec::<PatchEditRecord>.withCapacity(4),
+        valid: true,
+        error: String.empty(),
+    }
+    var scan = JsonScan {
+        source: String.from(text),
+        pos: 0,
+        failed: false,
+    }
+    scan.skipWhitespace()
+    if !scan.expectChar(123) {
+        doc.valid = false
+        doc.error = String.from("edits document must be a JSON object")
+        return move doc
+    }
+    scan.skipWhitespace()
+    if scan.pos < scan.source.len() && scan.source.view().byteAt(scan.pos) == 125 {
+        scan.pos += 1
+    } else {
+        while !scan.failed {
+            let key = scan.parseString()
+            if !scan.expectChar(58) {
+                break
+            }
+            if key.view() == "baseSnapshotId" {
+                doc.baseSnapshotId = scan.parseString()
+                doc.hasBase = true
+            } else if key.view() == "edits" {
+                scan.parseEditsArray(mut doc.edits)
+            } else {
+                scan.skipValue(1)
+            }
+            scan.skipWhitespace()
+            if scan.pos >= scan.source.len() {
+                scan.failed = true
+                break
+            }
+            let c = scan.source.view().byteAt(scan.pos)
+            if c == 44 {
+                scan.pos += 1
+                continue
+            }
+            if c == 125 {
+                scan.pos += 1
+                break
+            }
+            scan.failed = true
+            break
+        }
+    }
+    if scan.failed {
+        doc.valid = false
+        doc.error = String.from("invalid edits JSON")
+    }
+    return move doc
+}
+
+// ============================================================================
+// Patch validation and application.
+// ============================================================================
+
+struct EffectiveEdit {
+    actualPath: String
+    projectedPath: String
+    startByte: USize
+    endByte: USize
+    replacement: String
+}
+
+struct ModuleSnapshotInfo {
+    modulePath: String
+    filePath: String
+    displayPath: String
+    sourceHash: String
+}
+
+struct PatchApplyResult {
+    ok: Bool
+    error: String
+    overlays: Vec<SourceOverlay>
+    changedModulePaths: Vec<String>
+    changedFiles: Vec<String>
+}
+
+fun pathsEquivalent(left: Text, right: Text) -> Bool {
+    if left == right {
+        return true
+    }
+    let nl = normalizePathText(left)
+    let nr = normalizePathText(right)
+    if nl.view() == nr.view() {
+        return true
+    }
+    if left.len() > right.len() && left.endsWith(right) &&
+        left.byteAt(left.len() - right.len() - 1) == 47 {
+        return true
+    }
+    if right.len() > left.len() && right.endsWith(left) &&
+        right.byteAt(right.len() - left.len() - 1) == 47 {
+        return true
+    }
+    return false
+}
+
+fun findModuleForEdit(modules: Vec<ModuleSnapshotInfo>, editPath: Text) -> USize {
+    for i in 0..modules.len() {
+        let module = modules.at(i)
+        if pathsEquivalent(module.filePath.view(), editPath) ||
+            pathsEquivalent(module.displayPath.view(), editPath) {
+            return i
+        }
+    }
+    return 18446744073709551615
+}
+
+fun isUtf8Boundary(text: Text, offset: USize) -> Bool {
+    if offset == 0 || offset >= text.len() {
+        return true
+    }
+    let b = text.byteAt(offset)
+    return (b & 192) != 128
+}
+
+fun applyEditsToText(original: Text, edits: Vec<PatchEditRecord>, mut failed: Bool) -> String {
+    // Sort indices by startByte ascending.
+    var order = Vec::<USize>.withCapacity(edits.len())
+    for i in 0..edits.len() {
+        order.push(i)
+    }
+    var a: USize = 1
+    while a < order.len() {
+        var b = a
+        while b > 0 {
+            if edits.at(order.at(b)).startByte >= edits.at(order.at(b - 1)).startByte {
+                break
+            }
+            order.swap(b, b - 1)
+            b -= 1
+        }
+        a += 1
+    }
+    var out = String.withCapacity(original.len() + 32)
+    var cursor: USize = 0
+    for k in 0..order.len() {
+        let edit = edits.at(order.at(k))
+        if edit.startByte < cursor || edit.startByte > edit.endByte || edit.endByte > original.len() {
+            failed = true
+            return move out
+        }
+        if edit.startByte > cursor {
+            out.push(original.slice(cursor, edit.startByte))
+        }
+        out.push(edit.replacement.view())
+        cursor = edit.endByte
+    }
+    if cursor < original.len() {
+        out.push(original.slice(cursor, original.len()))
+    }
+    return move out
+}
+
+fun buildOverlays(
+    options: CliOptions,
+    baseModules: Vec<ModuleSnapshotInfo>,
+    edits: Vec<PatchEditRecord>,
+) -> PatchApplyResult {
+    var result = PatchApplyResult {
+        ok: true,
+        error: String.empty(),
+        overlays: Vec::<SourceOverlay>.withCapacity(edits.len()),
+        changedModulePaths: Vec::<String>.withCapacity(edits.len()),
+        changedFiles: Vec::<String>.withCapacity(edits.len()),
+    }
+    if edits.len() == 0 {
+        return move result
+    }
+    let rootDir = projectRootDir(options)
+    // Validate all edits before producing any candidate text.
+    var originals = Vec::<String>.withCapacity(edits.len())
+    var projectedPaths = Vec::<String>.withCapacity(edits.len())
+    var actualPaths = Vec::<String>.withCapacity(edits.len())
+    for i in 0..edits.len() {
+        let edit = edits.at(i)
+        if edit.path.len() == 0 {
+            result.ok = false
+            result.error = String.from("edit path must not be empty")
+            return move result
+        }
+        var projected = String.from(edit.path.view())
+        var actual = String.from(edit.path.view())
+        var moduleIdx = findModuleForEdit(baseModules, projected.view())
+        if moduleIdx != 18446744073709551615 {
+            let module = baseModules.at(moduleIdx)
+            actual = String.from(module.filePath.view())
+            projected = String.from(module.filePath.view())
+        } else {
+            let joined = pathJoin(rootDir.view(), edit.path.view())
+            if readTextFile(joined.view()).isSome() {
+                actual = move joined
+            }
+        }
+        var source = String.empty()
+        match readTextFile(actual.view()) {
+            Some(text) => {
+                source = move text
+            }
+            None => {
+                result.ok = false
+                result.error = String.from("cannot read file for edit: ")
+                result.error.push(edit.path.view())
+                return move result
+            }
+        }
+        if edit.startByte > edit.endByte || edit.endByte > source.len() {
+            result.ok = false
+            result.error = String.from("edit range is outside the original source")
+            return move result
+        }
+        if !isUtf8Boundary(source.view(), edit.startByte) || !isUtf8Boundary(source.view(), edit.endByte) {
+            result.ok = false
+            result.error = String.from("edit range does not fall on UTF-8 boundaries")
+            return move result
+        }
+        // Reject overlaps with previously accepted edits against the same original.
+        for j in 0..i {
+            if pathsEquivalent(actualPaths.at(j).view(), actual.view()) {
+                let prior = edits.at(j)
+                if edit.startByte < prior.endByte && prior.startByte < edit.endByte {
+                    result.ok = false
+                    result.error = String.from("overlapping edits in the same file")
+                    return move result
+                }
+            }
+        }
+        originals.push(move source)
+        projectedPaths.push(move projected)
+        actualPaths.push(move actual)
+    }
+    // Group per file and apply.
+    var processed = Vec::<Bool>.withCapacity(edits.len())
+    for i in 0..edits.len() {
+        processed.push(false)
+    }
+    for i in 0..edits.len() {
+        if processed.at(i) {
+            continue
+        }
+        var group = Vec::<PatchEditRecord>.withCapacity(2)
+        for j in 0..edits.len() {
+            if processed.at(j) {
+                continue
+            }
+            if pathsEquivalent(actualPaths.at(j).view(), actualPaths.at(i).view()) {
+                let e = edits.at(j)
+                group.push(PatchEditRecord {
+                    path: String.from(projectedPaths.at(j).view()),
+                    startByte: e.startByte,
+                    endByte: e.endByte,
+                    replacement: String.from(e.replacement.view()),
+                })
+                let _ = processed.replaceAt(j, true)
+            }
+        }
+        var failed = false
+        let updated = applyEditsToText(originals.at(i).view(), group, mut failed)
+        if failed {
+            result.ok = false
+            result.error = String.from("invalid edit ranges or overlapping edits")
+            return move result
+        }
+        result.overlays.push(SourceOverlay {
+            path: String.from(actualPaths.at(i).view()),
+            text: move updated,
+        })
+        result.changedFiles.push(String.from(actualPaths.at(i).view()))
+        let moduleIdx = findModuleForEdit(baseModules, projectedPaths.at(i).view())
+        if moduleIdx != 18446744073709551615 {
+            let modulePath = String.from(baseModules.at(moduleIdx).modulePath.view())
+            var present = false
+            for k in 0..result.changedModulePaths.len() {
+                if result.changedModulePaths.at(k).view() == modulePath.view() {
+                    present = true
+                    break
+                }
+            }
+            if !present {
+                result.changedModulePaths.push(move modulePath)
+            }
+        }
+    }
+    return move result
+}
+
+// ============================================================================
+// Public API diff and call-graph analysis.
+// ============================================================================
+
+fun joinTextList(values: Vec<String>) -> String {
+    var out = String.withCapacity(32)
+    for i in 0..values.len() {
+        if i != 0 {
+            out.push("; ")
+        }
+        out.push(values.at(i).view())
+    }
+    return move out
+}
+
+fun publicApiItemText(item: PublicApiItem) -> String {
+    var out = String.withCapacity(128)
+    out.push(item.kind.view())
+    out.push(" | ")
+    out.push(item.signature.view())
+    out.push(" | view=")
+    out.push(item.viewKind.view())
+    out.push(" | effects=[")
+    out.push(joinTextList(item.effects).view())
+    out.push("] | contracts=[")
+    out.push(joinTextList(item.contracts).view())
+    out.pushChar(']')
+    return move out
+}
+
+struct ApiChange {
+    symbol: String
+    change: String
+    fields: String
+    before: String
+    after: String
+}
+
+fun findApiItem(summary: PublicApiSummary, symbol: Text) -> USize {
+    for i in 0..summary.items.len() {
+        if summary.items.at(i).symbol.view() == symbol {
+            return i
+        }
+    }
+    return 18446744073709551615
+}
+
+fun diffPublicApi(
+    base: PublicApiSummary,
+    candidate: PublicApiSummary,
+) -> Vec<ApiChange> {
+    var changes = Vec::<ApiChange>.withCapacity(8)
+    var used = Vec::<Bool>.withCapacity(candidate.items.len())
+    for _ in 0..candidate.items.len() {
+        used.push(false)
+    }
+    var matched = Vec::<Bool>.withCapacity(base.items.len())
+    for _ in 0..base.items.len() {
+        matched.push(false)
+    }
+    // First pass: identical items (handles duplicate symbol labels and reordering).
+    for i in 0..base.items.len() {
+        let baseText = publicApiItemText(base.items.at(i))
+        for j in 0..candidate.items.len() {
+            if used.at(j) {
+                continue
+            }
+            let nextText = publicApiItemText(candidate.items.at(j))
+            if baseText.view() == nextText.view() {
+                let _ = used.replaceAt(j, true)
+                let _ = matched.replaceAt(i, true)
+                break
+            }
+        }
+    }
+    // Second pass: pair remaining items by symbol and report field differences.
+    for i in 0..base.items.len() {
+        if matched.at(i) {
+            continue
+        }
+        let item = base.items.at(i)
+        var found: USize = 18446744073709551615
+        for j in 0..candidate.items.len() {
+            if !used.at(j) && candidate.items.at(j).symbol.view() == item.symbol.view() {
+                found = j
+                break
+            }
+        }
+        if found == 18446744073709551615 {
+            changes.push(ApiChange {
+                symbol: String.from(item.symbol.view()),
+                change: String.from("removed"),
+                fields: String.from("symbol"),
+                before: publicApiItemText(item),
+                after: String.empty(),
+            })
+            continue
+        }
+        let _ = used.replaceAt(found, true)
+        let next = candidate.items.at(found)
+        var fields = Vec::<String>.withCapacity(4)
+        if item.kind.view() != next.kind.view() {
+            fields.push(String.from("kind"))
+        }
+        if item.signature.view() != next.signature.view() {
+            fields.push(String.from("signature"))
+        }
+        if joinTextList(item.effects).view() != joinTextList(next.effects).view() {
+            fields.push(String.from("effects"))
+        }
+        if joinTextList(item.contracts).view() != joinTextList(next.contracts).view() {
+            fields.push(String.from("contracts"))
+        }
+        if item.viewKind.view() != next.viewKind.view() {
+            fields.push(String.from("view"))
+        }
+        changes.push(ApiChange {
+            symbol: String.from(item.symbol.view()),
+            change: String.from("changed"),
+            fields: joinTextList(fields),
+            before: publicApiItemText(item),
+            after: publicApiItemText(next),
+        })
+    }
+    for j in 0..candidate.items.len() {
+        if used.at(j) {
+            continue
+        }
+        let item = candidate.items.at(j)
+        changes.push(ApiChange {
+            symbol: String.from(item.symbol.view()),
+            change: String.from("added"),
+            fields: String.from("symbol"),
+            before: String.empty(),
+            after: publicApiItemText(item),
+        })
+    }
+    var i: USize = 1
+    while i < changes.len() {
+        var j = i
+        while j > 0 {
+            if changes.at(j).symbol.view().cmp(changes.at(j - 1).symbol.view()) != Ordering.Less {
+                break
+            }
+            changes.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    return move changes
+}
+
+struct CallEdge {
+    caller: String
+    callerFnId: HirFnId
+    callee: String
+    file: FileId
+    startByte: USize
+    endByte: USize
+}
+
+struct CallWalker {
+    ownerName: String
+    ownerFnId: HirFnId
+    visitedBodies: Vec<Bool>
+    visitedExprs: Vec<Bool>
+    edges: Vec<CallEdge>
+}
+
+impl CallWalker {
+    fun visitBody(mut self, hir: HirModule, bodyId: HirBodyId, depth: USize) {
+        if bodyId == noHirBody || bodyId >= hir.bodies.len() || depth > 64 {
+            return
+        }
+        if bodyId < self.visitedBodies.len() && self.visitedBodies.at(bodyId) {
+            return
+        }
+        if bodyId < self.visitedBodies.len() {
+            let _ = self.visitedBodies.replaceAt(bodyId, true)
+        }
+        let body = hir.bodies.at(bodyId)
+        for i in 0..body.statements.len() {
+            let stmt = body.statements.at(i)
+            self.visitExpr(hir, stmt.expr, depth + 1)
+        }
+        if body.hasTail {
+            self.visitExpr(hir, body.tailExpr, depth + 1)
+        }
+    }
+
+    fun visitExpr(mut self, hir: HirModule, exprId: HirExprId, depth: USize) {
+        if exprId == noHirExpr || exprId >= hir.exprs.len() || depth > 96 {
+            return
+        }
+        if exprId < self.visitedExprs.len() && self.visitedExprs.at(exprId) {
+            return
+        }
+        if exprId < self.visitedExprs.len() {
+            let _ = self.visitedExprs.replaceAt(exprId, true)
+        }
+        let expr = hir.exprs.at(exprId)
+        if expr.kind == HirExprKind.Call && expr.fnId != noHirFn &&
+            expr.fnId < hir.functions.len() {
+            let callee = hir.functions.at(expr.fnId).qualifiedName
+            self.edges.push(CallEdge {
+                caller: String.from(self.ownerName.view()),
+                callerFnId: self.ownerFnId,
+                callee: String.from(callee.view()),
+                file: expr.span.file,
+                startByte: expr.span.begin.byte,
+                endByte: expr.span.end.byte,
+            })
+        }
+        self.visitExpr(hir, expr.lhs, depth + 1)
+        self.visitExpr(hir, expr.rhs, depth + 1)
+        self.visitExpr(hir, expr.third, depth + 1)
+        for i in 0..expr.args.len() {
+            self.visitExpr(hir, expr.args.at(i), depth + 1)
+        }
+        if expr.bodyId != noHirBody {
+            self.visitBody(hir, expr.bodyId, depth + 1)
+        }
+        if expr.elseBodyId != noHirBody {
+            self.visitBody(hir, expr.elseBodyId, depth + 1)
+        }
+        for i in 0..expr.arms.len() {
+            let arm = expr.arms.at(i)
+            if arm.hasGuard {
+                self.visitExpr(hir, arm.guardExpr, depth + 1)
+            }
+            self.visitBody(hir, arm.body, depth + 1)
+        }
+    }
+}
+
+fun collectCallEdges(hir: HirModule) -> Vec<CallEdge> {
+    var edges = Vec::<CallEdge>.withCapacity(32)
+    for fi in 0..hir.functions.len() {
+        let func = hir.functions.at(fi)
+        if !func.hasBody || func.bodyId == noHirBody || func.bodyId >= hir.bodies.len() {
+            continue
+        }
+        var walker = CallWalker {
+            ownerName: String.from(func.qualifiedName.view()),
+            ownerFnId: fi,
+            visitedBodies: Vec::<Bool>.withCapacity(hir.bodies.len()),
+            visitedExprs: Vec::<Bool>.withCapacity(hir.exprs.len()),
+            edges: Vec::<CallEdge>.withCapacity(8),
+        }
+        for _ in 0..hir.bodies.len() {
+            walker.visitedBodies.push(false)
+        }
+        for _ in 0..hir.exprs.len() {
+            walker.visitedExprs.push(false)
+        }
+        walker.visitBody(hir, func.bodyId, 0)
+        for i in 0..walker.edges.len() {
+            let edge = walker.edges.at(i)
+            edges.push(CallEdge {
+                caller: String.from(edge.caller.view()),
+                callerFnId: edge.callerFnId,
+                callee: String.from(edge.callee.view()),
+                file: edge.file,
+                startByte: edge.startByte,
+                endByte: edge.endByte,
+            })
+        }
+    }
+    return move edges
+}
+
+struct AffectedCaller {
+    symbol: String
+    reason: String
+    file: FileId
+    startByte: USize
+    endByte: USize
+}
+
+struct TestSuggestion {
+    entry: HirExampleEntry
+    reason: String
+    status: String
+}
+
+struct PreviewAnalysis {
+    affected: Vec<AffectedCaller>,
+    tests: Vec<TestSuggestion>,
+    unknowns: Vec<String>,
+    testFallback: String,
+}
+
+fun containsText(values: Vec<String>, text: Text) -> Bool {
+    for i in 0..values.len() {
+        if values.at(i).view() == text {
+            return true
+        }
+    }
+    return false
+}
+
+fun analyzeImpact(
+    candidate: SemaResult,
+    apiChanges: Vec<ApiChange>,
+    changedModulePaths: Vec<String>,
+    changedFiles: Vec<String>,
+    files: FileTable,
+) -> PreviewAnalysis {
+    var result = PreviewAnalysis {
+        affected: Vec::<AffectedCaller>.withCapacity(8),
+        tests: Vec::<TestSuggestion>.withCapacity(4),
+        unknowns: Vec::<String>.withCapacity(4),
+        testFallback: String.empty(),
+    }
+    let hir = candidate.module
+    let edges = collectCallEdges(hir)
+    // Seed changed targets from public API changes plus functions in changed modules.
+    var targets = Vec::<String>.withCapacity(16)
+    for i in 0..apiChanges.len() {
+        let symbol = String.from(apiChanges.at(i).symbol.view())
+        if !containsText(targets, symbol.view()) {
+            targets.push(move symbol)
+        }
+    }
+    for fi in 0..hir.functions.len() {
+        let func = hir.functions.at(fi)
+        if func.isExtern || func.isExample {
+            continue
+        }
+        var moduleChanged = false
+        for i in 0..changedFiles.len() {
+            if pathsEquivalent(files.path(func.span.file), changedFiles.at(i).view()) {
+                moduleChanged = true
+                break
+            }
+        }
+        if moduleChanged {
+            let name = String.from(func.qualifiedName.view())
+            if !containsText(targets, name.view()) {
+                targets.push(move name)
+            }
+        }
+    }
+    // BFS over reverse call edges.
+    var queue = Vec::<String>.withCapacity(targets.len())
+    var seen = Vec::<String>.withCapacity(targets.len() * 2)
+    var affectedSymbols = Vec::<String>.withCapacity(8)
+    for i in 0..targets.len() {
+        queue.push(String.from(targets.at(i).view()))
+        seen.push(String.from(targets.at(i).view()))
+    }
+    var testMatched = Vec::<String>.withCapacity(4)
+    var cursor: USize = 0
+    while cursor < queue.len() {
+        let current = String.from(queue.at(cursor).view())
+        cursor += 1
+        for ei in 0..edges.len() {
+            let edge = edges.at(ei)
+            if edge.callee.view() != current.view() {
+                continue
+            }
+            if edge.caller.view() == current.view() {
+                continue
+            }
+            var isExample = false
+            if edge.callerFnId < hir.functions.len() {
+                isExample = hir.functions.at(edge.callerFnId).isExample
+            }
+            if isExample {
+                if !containsText(testMatched, edge.caller.view()) {
+                    testMatched.push(String.from(edge.caller.view()))
+                }
+                continue
+            }
+            if !containsText(affectedSymbols, edge.caller.view()) {
+                affectedSymbols.push(String.from(edge.caller.view()))
+                var reason = String.from("calls ")
+                reason.push(current.view())
+                result.affected.push(AffectedCaller {
+                    symbol: String.from(edge.caller.view()),
+                    reason: move reason,
+                    file: edge.file,
+                    startByte: edge.startByte,
+                    endByte: edge.endByte,
+                })
+            }
+            if !containsText(seen, edge.caller.view()) {
+                seen.push(String.from(edge.caller.view()))
+                queue.push(String.from(edge.caller.view()))
+            }
+        }
+    }
+    // Deduplicate affected callers by symbol, keeping the first and sorted.
+    var unique = Vec::<AffectedCaller>.withCapacity(result.affected.len())
+    for i in 0..result.affected.len() {
+        let item = result.affected.at(i)
+        var duplicate = false
+        for j in 0..unique.len() {
+            if unique.at(j).symbol.view() == item.symbol.view() {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            unique.push(AffectedCaller {
+                symbol: String.from(item.symbol.view()),
+                reason: String.from(item.reason.view()),
+                file: item.file,
+                startByte: item.startByte,
+                endByte: item.endByte,
+            })
+        }
+    }
+    var a: USize = 1
+    while a < unique.len() {
+        var b = a
+        while b > 0 {
+            if unique.at(b).symbol.view().cmp(unique.at(b - 1).symbol.view()) != Ordering.Less {
+                break
+            }
+            unique.swap(b, b - 1)
+            b -= 1
+        }
+        a += 1
+    }
+    result.affected = move unique
+    // Suggest tests from examples in changed files/modules and affected examples.
+    for i in 0..candidate.examples.len() {
+        let entry = candidate.examples.at(i)
+        var reason = String.empty()
+        var testSymbol = String.from(entry.modulePath.view())
+        testSymbol.pushChar('.')
+        testSymbol.push(entry.name.view())
+        for k in 0..testMatched.len() {
+            if testMatched.at(k).view() == testSymbol.view() {
+                reason = String.from("calls changed declaration")
+                break
+            }
+        }
+        if reason.len() == 0 {
+            for k in 0..changedFiles.len() {
+                if pathsEquivalent(files.path(entry.span.file), changedFiles.at(k).view()) {
+                    reason = String.from("in changed file")
+                    break
+                }
+            }
+        }
+        if reason.len() == 0 {
+            for k in 0..changedModulePaths.len() {
+                if entry.modulePath.view() == changedModulePaths.at(k).view() {
+                    reason = String.from("in changed module")
+                    break
+                }
+            }
+        }
+        if reason.len() > 0 {
+            result.tests.push(TestSuggestion {
+                entry: HirExampleEntry {
+                    name: String.from(entry.name.view()),
+                    modulePath: String.from(entry.modulePath.view()),
+                    llvmSymbol: String.from(entry.llvmSymbol.view()),
+                    fnId: entry.fnId,
+                    span: entry.span,
+                },
+                reason: move reason,
+                status: String.from("not_run"),
+            })
+        }
+    }
+    if result.tests.len() == 0 && (changedFiles.len() > 0 || apiChanges.len() > 0) {
+        if candidate.examples.len() > 0 {
+            result.testFallback = String.from("no test dependency edge found; expanded to package examples")
+            result.unknowns.push(String.from("test dependency index is incomplete; tests were widened to package scope"))
+            for i in 0..candidate.examples.len() {
+                let entry = candidate.examples.at(i)
+                result.tests.push(TestSuggestion {
+                    entry: HirExampleEntry {
+                        name: String.from(entry.name.view()),
+                        modulePath: String.from(entry.modulePath.view()),
+                        llvmSymbol: String.from(entry.llvmSymbol.view()),
+                        fnId: entry.fnId,
+                        span: entry.span,
+                    },
+                    reason: String.from("fallback: package examples"),
+                    status: String.from("not_run"),
+                })
+            }
+        } else {
+            result.unknowns.push(String.from("no affected test was found; the package has no examples or the test index is incomplete"))
+        }
+    }
+    var t: USize = 1
+    while t < result.tests.len() {
+        var u = t
+        while u > 0 {
+            let left = result.tests.at(u - 1)
+            let right = result.tests.at(u)
+            var cmp = left.entry.modulePath.view().cmp(right.entry.modulePath.view())
+            if cmp == Ordering.Equal {
+                cmp = left.entry.name.view().cmp(right.entry.name.view())
+            }
+            if cmp != Ordering.Greater {
+                break
+            }
+            result.tests.swap(u - 1, u)
+            u -= 1
+        }
+        t += 1
+    }
+    return move result
+}
+
+// ============================================================================
+// JSON output.
+// ============================================================================
+
+fun appendApiChangesJson(mut out: String, changes: Vec<ApiChange>) {
+    out.pushChar('[')
+    for i in 0..changes.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        let item = changes.at(i)
+        out.push("{{\"symbol\":")
+        appendQuotedText(mut out, item.symbol.view())
+        out.push(",\"change\":")
+        appendQuotedText(mut out, item.change.view())
+        out.push(",\"fields\":")
+        appendQuotedText(mut out, item.fields.view())
+        out.push(",\"before\":")
+        appendQuotedText(mut out, item.before.view())
+        out.push(",\"after\":")
+        appendQuotedText(mut out, item.after.view())
+        out.pushChar('}')
+    }
+    out.pushChar(']')
+}
+
+fun appendAffectedJson(mut out: String, items: Vec<AffectedCaller>, files: FileTable) {
+    out.pushChar('[')
+    for i in 0..items.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        let item = items.at(i)
+        out.push("{{\"symbol\":")
+        appendQuotedText(mut out, item.symbol.view())
+        out.push(",\"reason\":")
+        appendQuotedText(mut out, item.reason.view())
+        out.push(",\"file\":")
+        appendQuotedText(mut out, files.path(item.file))
+        out.push(",\"startByte\":")
+        out.pushFormat(item.startByte)
+        out.push(",\"endByte\":")
+        out.pushFormat(item.endByte)
+        out.pushChar('}')
+    }
+    out.pushChar(']')
+}
+
+fun appendTestsJson(mut out: String, items: Vec<TestSuggestion>, files: FileTable) {
+    out.pushChar('[')
+    for i in 0..items.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        let item = items.at(i)
+        out.push("{{\"name\":")
+        appendQuotedText(mut out, item.entry.name.view())
+        out.push(",\"module\":")
+        appendQuotedText(mut out, item.entry.modulePath.view())
+        out.push(",\"file\":")
+        appendQuotedText(mut out, files.path(item.entry.span.file))
+        out.push(",\"startByte\":")
+        out.pushFormat(item.entry.span.begin.byte)
+        out.push(",\"endByte\":")
+        out.pushFormat(item.entry.span.end.byte)
+        out.push(",\"reason\":")
+        appendQuotedText(mut out, item.reason.view())
+        out.push(",\"status\":")
+        appendQuotedText(mut out, item.status.view())
+        out.pushChar('}')
+    }
+    out.pushChar(']')
+}
+
+fun appendStringArrayJson(mut out: String, values: Vec<String>) {
+    out.pushChar('[')
+    for i in 0..values.len() {
+        if i != 0 {
+            out.pushChar(',')
+        }
+        appendQuotedText(mut out, values.at(i).view())
+    }
+    out.pushChar(']')
+}
+
+fun emitRejected(
+    format: DiagnosticFormat, baseSnapshotId: Text, message: Text,
+) -> I32 {
+    if format == DiagnosticFormat.Json {
+        var out = String.withCapacity(256)
+        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-preview\",\"ok\":false,\"status\":\"rejected\",\"baseSnapshotId\":")
+        appendQuotedText(mut out, baseSnapshotId)
+        out.push(",\"message\":")
+        appendQuotedText(mut out, message)
+        out.push(",\"apiChanges\":[],\"affected\":[],\"tests\":[],\"unknowns\":[],\"checks\":{{}}}}")
+        println(out.view())
+    } else {
+        println(message)
+    }
+    return 1
+}
+
+fun copyPackageTree(source: Text, destination: Text) -> Bool {
+    let created = createDirAll(destination)
+    if created is Err(_) {
+        return false
+    }
+    var entries = match readDir(source) {
+        Ok(values) => move values
+        Err(_) => return false,
+    }
+    for i in 0..entries.len() {
+        let entry = entries.at(i)
+        let name = entry.name.view()
+        if name == ".zeno-cache" || name == "out" || name == "build" || name == ".git" {
+            continue
+        }
+        let sourcePath = entry.path.asText()
+        let destinationPath = pathJoin(destination, name)
+        if entry.kind == FileKind.Directory {
+            if !copyPackageTree(sourcePath, destinationPath.view()) {
+                return false
+            }
+            continue
+        }
+        if entry.kind != FileKind.File {
+            continue
+        }
+        var content = match readToString(sourcePath) {
+            Ok(values) => move values
+            Err(_) => return false,
+        }
+        let written = writeText(destinationPath.view(), content.view())
+        if written is Err(_) {
+            return false
+        }
+    }
+    return true
+}
+
+fun relativePathForOverlay(overlayPath: Text, rootDir: Text) -> String {
+    if overlayPath.len() > rootDir.len() + 1 && overlayPath.startsWith(rootDir) &&
+        overlayPath.byteAt(rootDir.len()) == 47 {
+        return String.from(overlayPath.dropFirst(rootDir.len() + 1))
+    }
+    if overlayPath.len() > 0 && overlayPath.byteAt(0) == 47 {
+        // Keep absolute paths out of the temporary workspace; use the file name tail.
+        var lastSlash: USize = 18446744073709551615
+        for i in 0..overlayPath.len() {
+            if overlayPath.byteAt(i) == 47 {
+                lastSlash = i
+            }
+        }
+        if lastSlash != 18446744073709551615 && lastSlash + 1 < overlayPath.len() {
+            return String.from(overlayPath.dropFirst(lastSlash + 1))
+        }
+    }
+    return String.from(overlayPath)
+}
+
+fun writeOverlayToTree(treeRoot: Text, overlay: SourceOverlay, rootDir: Text) -> Bool {
+    let relative = relativePathForOverlay(overlay.path.view(), rootDir)
+    let targetPath = pathJoin(treeRoot, relative.view())
+    // Ensure nested parent directories exist by creating the directory prefix incrementally.
+    var slashIndex: USize = 0
+    while slashIndex < targetPath.len() {
+        if targetPath.view().byteAt(slashIndex) == 47 {
+            let parent = targetPath.view().slice(0, slashIndex)
+            let parentCreated = createDirAll(parent)
+            if parentCreated is Err(_) {
+                // A parent may already exist; continue and let writeText report real failures.
+            }
+        }
+        slashIndex += 1
+    }
+    let written = writeText(targetPath.view(), overlay.text.view())
+    return written is Ok(_)
+}
+
+fun runAffectedTests(
+    mut impact: PreviewAnalysis,
+    options: CliOptions,
+    snapshots: Vec<SourceOverlay>,
+    candidateSnapshotId: Text,
+    candidateHasErrors: Bool,
+) -> Bool {
+    var allPassed = true
+    if !options.runAffected {
+        return true
+    }
+    if impact.tests.len() == 0 {
+        return true
+    }
+    if candidateHasErrors {
+        for i in 0..impact.tests.len() {
+            impact.tests.atMut(i).status = String.from("not_run")
+            impact.tests.atMut(i).reason.push("; candidate checks failed")
+        }
+        return true
+    }
+    if options.programPath.len() == 0 {
+        for i in 0..impact.tests.len() {
+            impact.tests.atMut(i).status = String.from("not_run")
+            impact.tests.atMut(i).reason.push("; compiler path is unavailable")
+        }
+        return true
+    }
+    var workspace = String.from("out/preview-tmp/")
+    workspace.push(candidateSnapshotId)
+    let _ = removeDirAll(workspace.view())
+    let rootDir = projectRootDir(options)
+    var treeRoot = String.from(workspace.view())
+    treeRoot.push("/pkg")
+    var ready = false
+    if isSingleSourceFile(options.input.view()) {
+        let created = createDirAll(workspace.view())
+        if created is Ok(_) {
+            let fileName = relativePathForOverlay(options.input.view(), rootDir.view())
+            let target = pathJoin(workspace.view(), fileName.view())
+            let content = match readTextFile(options.input.view()) {
+                Some(text) => move text
+                None => String.empty(),
+            }
+            let written = writeText(target.view(), content.view())
+            if written is Ok(_) {
+                treeRoot = String.from(workspace.view())
+                ready = true
+            }
+        }
+    } else {
+        if copyPackageTree(options.input.view(), treeRoot.view()) {
+            ready = true
+        }
+    }
+    if ready {
+        for i in 0..snapshots.len() {
+            if !writeOverlayToTree(treeRoot.view(), snapshots.at(i), rootDir.view()) {
+                ready = false
+                break
+            }
+        }
+    }
+    if !ready {
+        for i in 0..impact.tests.len() {
+            impact.tests.atMut(i).status = String.from("not_run")
+            impact.tests.atMut(i).reason.push("; cannot prepare isolated candidate workspace")
+        }
+        let _ = removeDirAll(workspace.view())
+        return true
+    }
+    var cacheDir = String.from(workspace.view())
+    cacheDir.push("/cache")
+    for i in 0..impact.tests.len() {
+        let entry = impact.tests.at(i)
+        var fullName = String.from(entry.entry.modulePath.view())
+        fullName.pushChar('.')
+        fullName.push(entry.entry.name.view())
+        var command = Command.new(options.programPath.view())
+        command.arg("test")
+        command.arg(treeRoot.view())
+        command.arg("--filter")
+        command.arg(fullName.view())
+        command.arg("--cache-dir")
+        command.arg(cacheDir.view())
+        match command.output() {
+            Ok(output) => {
+                if output.status.success() {
+                    impact.tests.atMut(i).status = String.from("passed")
+                } else {
+                    impact.tests.atMut(i).status = String.from("failed")
+                    impact.tests.atMut(i).reason.push("; affected example failed")
+                    allPassed = false
+                }
+            }
+            Err(_) => {
+                impact.tests.atMut(i).status = String.from("not_run")
+                impact.tests.atMut(i).reason.push("; cannot start candidate test runner")
+            }
+        }
+    }
+    let _ = removeDirAll(workspace.view())
+    return allPassed
+}
+
+pub fun runPreviewCommand(options: CliOptions) -> I32 {
+    if !options.hasInput {
+        return usageError("preview requires an input path")
+    }
+    if !options.hasEdits {
+        return usageError("preview requires --edits <edits.json>")
+    }
+    let format = options.format
+    var editsText = String.empty()
+    match readTextFile(options.editsPath.view()) {
+        Some(text) => {
+            editsText = move text
+        }
+        None => {
+            return usageError("cannot read edits file")
+        }
+    }
+    let doc = parseEditsDocument(editsText.view())
+    if !doc.valid {
+        return emitRejected(format, "", doc.error.view())
+    }
+    // Base load + resolve.
+    var projectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var projectFiles = FileTable.new()
+    var request = defaultResolveRequest(options.input.view(), isSingleSourceFile(options.input.view()))
+    match loadProjectRequest(options, "preview", mut projectDiagnostics, mut projectFiles) {
+        Some(value) => {
+            request = move value
+        }
+        None => {
+            return emitRejected(format, "", "cannot load project manifest")
+        }
+    }
+    request.includeExamples = true
+    request.includeTests = true
+    request.enableSummaryCache = false
+    request.cacheDir = String.empty()
+    var baseResolved = resolvePackage(request)
+    var baseDiagnostics = Vec::<Diagnostic>.withCapacity(8)
+    appendDiagnostics(mut baseDiagnostics, projectDiagnostics)
+    appendDiagnostics(mut baseDiagnostics, baseResolved.diagnostics)
+    if !baseResolved.hasPackage {
+        return emitRejected(format, "", "cannot resolve base package")
+    }
+    var basePackage = move baseResolved.package
+    let baseFiles = cloneFileTable(basePackage.files)
+    let snapshotRoot = if isSingleSourceFile(options.input.view()) { String.empty() } else { projectRootDir(options) }
+    let baseSnapshotId = snapshotIdForPackage(basePackage, snapshotRoot.view())
+    if doc.hasBase && doc.baseSnapshotId.view() != baseSnapshotId.view() {
+        return emitRejected(format, baseSnapshotId.view(), "stale baseSnapshotId; source changed since the edit was prepared")
+    }
+    var baseModules = Vec::<ModuleSnapshotInfo>.withCapacity(basePackage.modules.len())
+    for i in 0..basePackage.modules.len() {
+        let module = basePackage.modules.at(i)
+        baseModules.push(ModuleSnapshotInfo {
+            modulePath: String.from(module.modulePath.view()),
+            filePath: String.from(module.filePath.view()),
+            displayPath: String.from(module.displayPath.view()),
+            sourceHash: String.from(module.sourceHash.view()),
+        })
+    }
+    var applyResult = buildOverlays(options, baseModules, doc.edits)
+    if !applyResult.ok {
+        return emitRejected(format, baseSnapshotId.view(), applyResult.error.view())
+    }
+    // Base sema.
+    var baseOptions = defaultSemaOptions()
+    baseOptions.checkOnly = true
+    baseOptions.buildTestHarness = true
+    baseOptions.collectPublicApi = true
+    baseOptions.profile = basePackage.rootManifest.target.profile
+    var baseSema = checkAndLowerPackage(mut basePackage, baseOptions)
+    appendDiagnostics(mut baseDiagnostics, baseSema.diagnostics)
+    // Candidate load + resolve as an isolated overlay. No workspace files are written.
+    var candProjectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var candProjectFiles = FileTable.new()
+    var candRequest = defaultResolveRequest(options.input.view(), isSingleSourceFile(options.input.view()))
+    match loadProjectRequest(options, "preview", mut candProjectDiagnostics, mut candProjectFiles) {
+        Some(value) => {
+            candRequest = move value
+        }
+        None => {
+            return emitRejected(format, baseSnapshotId.view(), "cannot load project manifest for candidate")
+        }
+    }
+    candRequest.includeExamples = true
+    candRequest.includeTests = true
+    candRequest.enableSummaryCache = false
+    candRequest.cacheDir = String.empty()
+    for i in 0..applyResult.overlays.len() {
+        let overlay = applyResult.overlays.at(i)
+        candRequest.overlays.push(SourceOverlay {
+            path: String.from(overlay.path.view()),
+            text: String.from(overlay.text.view()),
+        })
+    }
+    var candResolved = resolvePackage(candRequest)
+    var candDiagnostics = Vec::<Diagnostic>.withCapacity(8)
+    appendDiagnostics(mut candDiagnostics, candProjectDiagnostics)
+    appendDiagnostics(mut candDiagnostics, candResolved.diagnostics)
+    if !candResolved.hasPackage {
+        var candidateFiles = cloneFileTable(candProjectFiles)
+        if candResolved.package.files.len() > 0 {
+            candidateFiles = cloneFileTable(candResolved.package.files)
+        }
+        sortDiagnostics(mut baseDiagnostics, baseFiles)
+        sortDiagnostics(mut candDiagnostics, candidateFiles)
+        var failureUnknowns = Vec::<String>.withCapacity(2)
+        failureUnknowns.push(String.from("candidate failed to resolve; public API differences and affected callers were not computed"))
+        if format == DiagnosticFormat.Json {
+            var out = String.withCapacity(768)
+            out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-preview\",\"status\":\"failed\",\"ok\":false,\"baseSnapshotId\":")
+            appendQuotedText(mut out, baseSnapshotId.view())
+            out.push(",\"candidateSnapshotId\":\"\",\"changedModules\":[],\"apiChanges\":[],\"affected\":[],\"tests\":[],\"checks\":{{\"base\":{{\"ok\":")
+            out.push(if !hasErrorDiagnostic(baseDiagnostics) { "true" } else { "false" })
+            out.push(",\"diagnostics\":")
+            appendDiagnosticsJsonArray(mut out, baseDiagnostics, baseFiles)
+            out.push("}},\"candidate\":{{\"ok\":false,\"diagnostics\":")
+            appendDiagnosticsJsonArray(mut out, candDiagnostics, candidateFiles)
+            out.push("}},\"publicApi\":{{\"ok\":true,\"code\":null,\"message\":\"\"}},\"tests\":{{\"ok\":true}}}},\"unknowns\":")
+            appendStringArrayJson(mut out, failureUnknowns)
+            out.push(",\"diagnostics\":")
+            appendDiagnosticsJsonArray(mut out, candDiagnostics, candidateFiles)
+            out.pushChar('}')
+            println(out.view())
+        } else {
+            println("candidate failed to resolve")
+        }
+        return 1
+    }
+    var candPackage = move candResolved.package
+    let candFiles = cloneFileTable(candPackage.files)
+    let candSnapshotId = snapshotIdForPackage(candPackage, snapshotRoot.view())
+    // Determine changed module paths from source hashes.
+    var changedModulePaths = Vec::<String>.withCapacity(4)
+    for i in 0..baseModules.len() {
+        let info = baseModules.at(i)
+        for j in 0..candPackage.modules.len() {
+            let module = candPackage.modules.at(j)
+            if module.modulePath.view() == info.modulePath.view() &&
+                module.sourceHash.view() != info.sourceHash.view() {
+                changedModulePaths.push(String.from(info.modulePath.view()))
+                break
+            }
+        }
+    }
+    var candOptions = defaultSemaOptions()
+    candOptions.checkOnly = true
+    candOptions.buildTestHarness = true
+    candOptions.collectPublicApi = true
+    candOptions.profile = candPackage.rootManifest.target.profile
+    var candSema = checkAndLowerPackage(mut candPackage, candOptions)
+    appendDiagnostics(mut candDiagnostics, candSema.diagnostics)
+    let apiChanges = diffPublicApi(baseSema.publicApi, candSema.publicApi)
+    var impact = analyzeImpact(
+        candSema, apiChanges, changedModulePaths, applyResult.changedFiles, candFiles,
+    )
+    // Public API file consistency with the candidate summary.
+    var publicApiCheckOk = true
+    var publicApiCheckMessage = String.empty()
+    if !isSingleSourceFile(options.input.view()) {
+        let rootDir = projectRootDir(options)
+        let apiPath = pathJoin(rootDir.view(), "Zeno.api")
+        match readTextFile(apiPath.view()) {
+            Some(apiText) => {
+                let formatted = formatPublicApi(candSema.publicApi)
+                if apiText.view() != formatted.view() {
+                    publicApiCheckOk = false
+                    publicApiCheckMessage = String.from("candidate public API differs from Zeno.api (E0312)")
+                }
+            }
+            None => {}
+        }
+    }
+    // Check results.
+    sortDiagnostics(mut baseDiagnostics, baseFiles)
+    sortDiagnostics(mut candDiagnostics, candFiles)
+    let baseOk = !hasErrorDiagnostic(baseDiagnostics)
+    let candOk = !hasErrorDiagnostic(candDiagnostics) && publicApiCheckOk
+    if hasErrorDiagnostic(candDiagnostics) {
+        impact.unknowns.push(String.from("candidate contains errors; reported impact may be incomplete"))
+    }
+    if apiChanges.len() > 0 {
+        impact.unknowns.push(String.from("only callers visible in this snapshot are reported; external consumers are unknown"))
+    }
+    let affectedTestsPassed = runAffectedTests(
+        mut impact, options, applyResult.overlays, candSnapshotId.view(), hasErrorDiagnostic(candDiagnostics),
+    )
+    let finalOk = candOk && affectedTestsPassed
+    if !affectedTestsPassed {
+        impact.unknowns.push(String.from("one or more affected examples failed in the candidate snapshot"))
+    }
+    let exitCode = if finalOk { 0 } else { 1 }
+    if format == DiagnosticFormat.Json {
+        var out = String.withCapacity(1024)
+        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-preview\",\"status\":")
+        appendQuotedText(mut out, if finalOk { "ok" } else { "failed" })
+        out.push(",\"ok\":")
+        out.push(if finalOk { "true" } else { "false" })
+        out.push(",\"baseSnapshotId\":")
+        appendQuotedText(mut out, baseSnapshotId.view())
+        out.push(",\"candidateSnapshotId\":")
+        appendQuotedText(mut out, candSnapshotId.view())
+        out.push(",\"changedModules\":")
+        appendStringArrayJson(mut out, changedModulePaths)
+        out.push(",\"apiChanges\":")
+        appendApiChangesJson(mut out, apiChanges)
+        out.push(",\"affected\":")
+        appendAffectedJson(mut out, impact.affected, candFiles)
+        out.push(",\"tests\":")
+        appendTestsJson(mut out, impact.tests, candFiles)
+        out.push(",\"checks\":{{\"base\":{{\"ok\":")
+        out.push(if baseOk { "true" } else { "false" })
+        out.push(",\"diagnostics\":")
+        appendDiagnosticsJsonArray(mut out, baseDiagnostics, baseFiles)
+        out.push("}},\"candidate\":{{\"ok\":")
+        out.push(if !hasErrorDiagnostic(candDiagnostics) { "true" } else { "false" })
+        out.push(",\"diagnostics\":")
+        appendDiagnosticsJsonArray(mut out, candDiagnostics, candFiles)
+        out.push("}},\"publicApi\":{{\"ok\":")
+        out.push(if publicApiCheckOk { "true" } else { "false" })
+        out.push(",\"code\":")
+        if publicApiCheckOk {
+            out.push("null")
+        } else {
+            appendQuotedText(mut out, "E0312")
+        }
+        out.push(",\"message\":")
+        appendQuotedText(mut out, publicApiCheckMessage.view())
+        out.push("}},\"tests\":{{\"ok\":")
+        out.push(if affectedTestsPassed { "true" } else { "false" })
+        out.push("}}}},\"unknowns\":")
+        appendStringArrayJson(mut out, impact.unknowns)
+        out.push(",\"diagnostics\":")
+        appendDiagnosticsJsonArray(mut out, candDiagnostics, candFiles)
+        out.pushChar('}')
+        println(out.view())
+    } else {
+        var summaryLine = String.from("preview: ")
+        summaryLine.push(if finalOk { "ok" } else { "failed" })
+        println(summaryLine.view())
+        for i in 0..apiChanges.len() {
+            var line = String.from("api change: ")
+            line.push(apiChanges.at(i).symbol.view())
+            line.push(" [")
+            line.push(apiChanges.at(i).change.view())
+            line.push("] ")
+            line.push(apiChanges.at(i).fields.view())
+            println(line.view())
+        }
+        for i in 0..impact.affected.len() {
+            var line = String.from("affected: ")
+            line.push(impact.affected.at(i).symbol.view())
+            line.push(" (")
+            line.push(impact.affected.at(i).reason.view())
+            line.pushChar(')')
+            println(line.view())
+        }
+        for i in 0..impact.tests.len() {
+            var line = String.from("test: ")
+            line.push(impact.tests.at(i).entry.modulePath.view())
+            line.pushChar('.')
+            line.push(impact.tests.at(i).entry.name.view())
+            line.push(" (")
+            line.push(impact.tests.at(i).reason.view())
+            line.pushChar(')')
+            println(line.view())
+        }
+    }
+    return exitCode
+}
