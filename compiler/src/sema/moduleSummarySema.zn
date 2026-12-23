@@ -1,0 +1,3133 @@
+//! P3.2 Sema <-> ModuleSummary bridge:
+//! Captures Arena-index-free ModuleSummary from lowered SemaState declarations and
+//! restores unchanged modules directly into SemaState (Pass 1 & Pass 2) without
+//! lexing or parsing their AST.
+
+use core.char.parseF64
+use zeno.ast.{Visibility, noBlock, noNode}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAbi, HirAccessMode, HirAnnotation, HirAnnotationKind, HirBinaryOp, HirBody, HirBuiltinOp,
+    HirBuiltinTypeRole, HirCallKind, HirConstKind, HirConstValue, HirDecl, HirDeclId, HirDeclKind,
+    HirEffectBits, HirExampleEntry, HirExprId, HirExprKind, HirFieldDecl, HirFnId, HirFunction,
+    HirGenericArg, HirGenericArgKind, HirGenericParam, HirGenericParamKind, HirImplRecord,
+    HirLayoutKind, HirLocalInfo, HirModule, HirParam, HirPrimitiveKind, HirReturnMode,
+    HirSourcePath, HirSourceSegment, HirStmt, HirTrustLevel, HirTypeId, HirTypeKind, HirUnaryOp,
+    HirVariantDecl, HirViewKind, ModuleId, ResolvedPackage, ResolvedSymbolKind, SymbolId,
+    effectNone, emptyHirConstValue, emptyHirPattern, hirCanonicalTypeText, noHirBody, noHirDecl,
+    noHirExpr, noHirFn, noHirPattern, noHirType, noModule, noSymbol,
+}
+use zeno.manifest.zeroSpan
+use zeno.resolve.fileSummary.{findFileDeclSummary, lookupFileBodyHash}
+use zeno.sema.declTypes.{newDeclForSymbol, pushDecl}
+use zeno.sema.state.{
+    FnMeta, MemberDeclInfo, MethodInfo, PendingBody, PendingConst, SemaState,
+}
+use zeno.sema.support.{
+    cloneHirAccessModes, cloneHirAnnotations, cloneHirGenericParams, cloneSourcePaths,
+    cloneStringArray, cloneTypeIds, makeExampleLlvmSymbol, makeLlvmSymbol, methodBucket,
+}
+use zeno.sema.symbols.{findMemberSymbolAtItem, findTopLevelSymbolAtItem}
+use zeno.sema.types.{
+    arrayHirTypeId, dynHirTypeId, freshInferredType, internHirType, makeNamedType, makeTypeShell,
+    primitiveHirTypeId, tupleHirTypeId, typeViewKind, unitHirTypeId,
+}
+use zeno.stableId.{Digest256, stableHashU64}
+use zeno.summaryTypes.{
+    ModAnnotationSummary, ModAssocTypeSummary, ModConstSummary, ModFieldSummary, ModFnSummary,
+    ModGenericParamSummary, ModImplSummary, ModParamSummary, ModSourcePathSummary,
+    ModTypeDeclSummary, ModVariantSummary, ModuleSummary, emptyModuleSummary,
+}
+
+const noIdx: USize = 18446744073709551615
+
+// ============================================================================
+// Fast DefId -> HirDeclId index (built between Pass 1 and Pass 2)
+// ============================================================================
+
+pub struct DeclDefIdIndex {
+    keys: Vec<String>
+    values: Vec<HirDeclId>
+    slots: Vec<USize>
+}
+
+impl DeclDefIdIndex {
+    pub fun new(cap: USize) -> DeclDefIdIndex {
+        return DeclDefIdIndex {
+            keys: Vec::<String>.withCapacity(cap),
+            values: Vec::<HirDeclId>.withCapacity(cap),
+            slots: Vec::<USize>.withCapacity(0),
+        }
+    }
+
+    fun grow(mut self, minCap: USize) {
+        var cap: USize = 64
+        while cap < minCap {
+            cap = cap * 2
+        }
+        var nextSlots = Vec::<USize>.withCapacity(cap)
+        for _ in 0..cap {
+            nextSlots.push(noIdx)
+        }
+        let mask = cap - 1
+        for i in 0..self.keys.len() {
+            var slot = (stableHashU64(self.keys.at(i).view()) as USize) & mask
+            while nextSlots.at(slot) != noIdx {
+                slot = (slot + 1) & mask
+            }
+            let _ = nextSlots.replaceAt(slot, i)
+        }
+        self.slots = move nextSlots
+    }
+
+    pub fun get(self, key: Text) -> HirDeclId {
+        if self.slots.len() == 0 {
+            return noHirDecl
+        }
+        let mask = self.slots.len() - 1
+        var slot = (stableHashU64(key) as USize) & mask
+        while self.slots.at(slot) != noIdx {
+            let idx = self.slots.at(slot)
+            if self.keys.at(idx).view() == key {
+                return self.values.at(idx)
+            }
+            slot = (slot + 1) & mask
+        }
+        return noHirDecl
+    }
+
+    pub fun insert(mut self, key: Text, value: HirDeclId) {
+        if self.slots.len() > 0 {
+            let mask = self.slots.len() - 1
+            var slot = (stableHashU64(key) as USize) & mask
+            while self.slots.at(slot) != noIdx {
+                let idx = self.slots.at(slot)
+                if self.keys.at(idx).view() == key {
+                    let _ = self.values.replaceAt(idx, value)
+                    return
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        if self.slots.len() == 0 || (self.keys.len() + 1) * 2 > self.slots.len() {
+            let nextCap: USize = if self.slots.len() == 0 { 64 } else { self.slots.len() * 2 }
+            self.grow(nextCap)
+        }
+        let mask = self.slots.len() - 1
+        var slot = (stableHashU64(key) as USize) & mask
+        while self.slots.at(slot) != noIdx {
+            slot = (slot + 1) & mask
+        }
+        let idx = self.keys.len()
+        self.keys.push(String.from(key))
+        self.values.push(value)
+        let _ = self.slots.replaceAt(slot, idx)
+    }
+}
+
+pub fun buildDeclDefIdIndex(state: SemaState) -> DeclDefIdIndex {
+    var idx = DeclDefIdIndex.new(state.hir.decls.len() + 16)
+    for i in 0..state.hir.decls.len() {
+        let defId = state.hir.decls.at(i).defId.view()
+        if defId.len() > 0 {
+            idx.insert(defId, i)
+        }
+    }
+    return move idx
+}
+
+// ============================================================================
+// Enum <-> U8 code conversions
+// ============================================================================
+
+fun annKindToU8(k: HirAnnotationKind) -> U8 {
+    match k {
+        .Pure => return 0
+        .NoAlloc => return 1
+        .NoBlock => return 2
+        .NoPanic => return 3
+        .Total => return 4
+        .May => return 5
+        .Requires => return 6
+        .Ensures => return 7
+        .Derive => return 8
+        .Inline => return 9
+        .Cold => return 10
+        .Layout => return 11
+        .Export => return 12
+        .Abi => return 13
+        .Deprecated => return 14
+        .Os => return 15
+        .Unknown => return 16
+    }
+    return 16
+}
+
+fun u8ToAnnKind(c: U8) -> HirAnnotationKind {
+    if c == 0 { return .Pure }
+    if c == 1 { return .NoAlloc }
+    if c == 2 { return .NoBlock }
+    if c == 3 { return .NoPanic }
+    if c == 4 { return .Total }
+    if c == 5 { return .May }
+    if c == 6 { return .Requires }
+    if c == 7 { return .Ensures }
+    if c == 8 { return .Derive }
+    if c == 9 { return .Inline }
+    if c == 10 { return .Cold }
+    if c == 11 { return .Layout }
+    if c == 12 { return .Export }
+    if c == 13 { return .Abi }
+    if c == 14 { return .Deprecated }
+    if c == 15 { return .Os }
+    return .Unknown
+}
+
+fun accessToU8(a: HirAccessMode) -> U8 {
+    match a {
+        .Read => return 0
+        .ReadWrite => return 1
+        .Move => return 2
+    }
+    return 0
+}
+
+fun u8ToAccess(c: U8) -> HirAccessMode {
+    if c == 1 { return .ReadWrite }
+    if c == 2 { return .Move }
+    return .Read
+}
+
+fun retModeToU8(m: HirReturnMode) -> U8 {
+    match m {
+        .Owned => return 0
+        .SharedBorrow => return 1
+        .MutableBorrow => return 2
+    }
+    return 0
+}
+
+fun u8ToRetMode(c: U8) -> HirReturnMode {
+    if c == 1 { return .SharedBorrow }
+    if c == 2 { return .MutableBorrow }
+    return .Owned
+}
+
+fun abiToU8(a: HirAbi) -> U8 {
+    match a {
+        .Zeno => return 0
+        .C => return 1
+        .BridgeC => return 2
+    }
+    return 0
+}
+
+fun u8ToAbi(c: U8) -> HirAbi {
+    if c == 1 { return .C }
+    if c == 2 { return .BridgeC }
+    return .Zeno
+}
+
+fun trustToU8(t: HirTrustLevel) -> U8 {
+    match t {
+        .Safe => return 0
+        .Trusted => return 1
+        .Unsafe => return 2
+    }
+    return 0
+}
+
+fun u8ToTrust(c: U8) -> HirTrustLevel {
+    if c == 1 { return .Trusted }
+    if c == 2 { return .Unsafe }
+    return .Safe
+}
+
+fun viewToU8(v: HirViewKind) -> U8 {
+    match v {
+        .None => return 0
+        .Shared => return 1
+        .Exclusive => return 2
+        .Guard => return 3
+    }
+    return 0
+}
+
+fun u8ToView(c: U8) -> HirViewKind {
+    if c == 1 { return .Shared }
+    if c == 2 { return .Exclusive }
+    if c == 3 { return .Guard }
+    return .None
+}
+
+fun layoutToU8(l: HirLayoutKind) -> U8 {
+    match l {
+        .Auto => return 0
+        .C => return 1
+        .Packed => return 2
+        .Transparent => return 3
+        .CachePadded => return 4
+    }
+    return 0
+}
+
+fun u8ToLayout(c: U8) -> HirLayoutKind {
+    if c == 1 { return .C }
+    if c == 2 { return .Packed }
+    if c == 3 { return .Transparent }
+    if c == 4 { return .CachePadded }
+    return .Auto
+}
+
+fun constKindToU8(k: HirConstKind) -> U8 {
+    match k {
+        .Unit => return 0
+        .Bool => return 1
+        .Int => return 2
+        .UInt => return 3
+        .Float => return 4
+        .Char => return 5
+        .String => return 6
+    }
+    return 0
+}
+
+fun u8ToConstKind(c: U8) -> HirConstKind {
+    if c == 1 { return .Bool }
+    if c == 2 { return .Int }
+    if c == 3 { return .UInt }
+    if c == 4 { return .Float }
+    if c == 5 { return .Char }
+    if c == 6 { return .String }
+    return .Unit
+}
+
+// ============================================================================
+// Parameterized canonical type encoder & decoder ($P<k> generic placeholders)
+// ============================================================================
+
+fun findParamInferSlot(hir: HirModule, inferVar: USize, paramTypeIds: Vec<HirTypeId>) -> Option<USize> {
+    for i in 0..paramTypeIds.len() {
+        let pt = paramTypeIds.at(i)
+        if pt != noHirType && pt < hir.types.len() {
+            let pty = hir.types.at(pt)
+            if pty.kind == HirTypeKind.Inferred && pty.inferVar == inferVar {
+                return Some(i)
+            }
+        }
+    }
+    return None
+}
+
+fun appendTypeWithParamsDepth(
+    hir: HirModule,
+    typeId: HirTypeId,
+    paramTypeIds: Vec<HirTypeId>,
+    depth: USize,
+    mut out: String,
+) {
+    if depth > 20 || typeId == noHirType || typeId >= hir.types.len() {
+        out.push("?")
+        return
+    }
+    let ty = hir.types.at(typeId)
+    match ty.kind {
+        .Primitive => {
+            out.push(hirCanonicalTypeText(hir, typeId).view())
+        }
+        .Named | .DynInterface => {
+            if ty.kind == HirTypeKind.DynInterface {
+                out.push("dyn ")
+            }
+            if ty.declId < hir.decls.len() {
+                let decl = hir.decls.at(ty.declId)
+                if decl.defId.len() > 0 {
+                    out.push(decl.defId.view())
+                } else {
+                    out.push(decl.qualifiedName.view())
+                }
+            } else {
+                out.push("Named?")
+            }
+            if ty.genericArgs.len() > 0 {
+                out.push("<")
+                for i in 0..ty.genericArgs.len() {
+                    if i != 0 {
+                        out.push(",")
+                    }
+                    let arg = ty.genericArgs.at(i)
+                    match arg.kind {
+                        .Type => appendTypeWithParamsDepth(hir, arg.typeId, paramTypeIds, depth + 1, mut out)
+                        .ConstInt => out.pushFormat(arg.intValue)
+                        .ConstBool => out.push(if arg.boolValue { "true" } else { "false" })
+                        .ConstString => {
+                            out.pushFormat(arg.stringValue.len())
+                            out.push("#")
+                            out.push(arg.stringValue.view())
+                        }
+                    }
+                }
+                out.push(">")
+            }
+        }
+        .Tuple => {
+            out.push("(")
+            for i in 0..ty.elements.len() {
+                if i != 0 {
+                    out.push(",")
+                }
+                appendTypeWithParamsDepth(hir, ty.elements.at(i), paramTypeIds, depth + 1, mut out)
+            }
+            out.push(")")
+        }
+        .Array => {
+            out.push("Array<")
+            appendTypeWithParamsDepth(hir, ty.innerType, paramTypeIds, depth + 1, mut out)
+            out.push(",")
+            out.pushFormat(ty.arrayLength)
+            out.push(">")
+        }
+        .Slice => {
+            out.push("Slice<")
+            appendTypeWithParamsDepth(hir, ty.innerType, paramTypeIds, depth + 1, mut out)
+            out.push(">")
+        }
+        .MutSlice => {
+            out.push("MutSlice<")
+            appendTypeWithParamsDepth(hir, ty.innerType, paramTypeIds, depth + 1, mut out)
+            out.push(">")
+        }
+        .Pointer => {
+            out.push(if ty.isMutable { "PtrMut<" } else { "Ptr<" })
+            appendTypeWithParamsDepth(hir, ty.innerType, paramTypeIds, depth + 1, mut out)
+            out.push(">")
+        }
+        .Function => {
+            out.push("Fn(")
+            for i in 0..ty.elements.len() {
+                if i != 0 {
+                    out.push(",")
+                }
+                appendTypeWithParamsDepth(hir, ty.elements.at(i), paramTypeIds, depth + 1, mut out)
+            }
+            out.push(")->")
+            if ty.returnMode == HirReturnMode.MutableBorrow {
+                out.push("mut ")
+            } else if ty.returnMode == HirReturnMode.SharedBorrow {
+                out.push("ref ")
+            }
+            appendTypeWithParamsDepth(hir, ty.innerType, paramTypeIds, depth + 1, mut out)
+        }
+        .Inferred => {
+            match findParamInferSlot(hir, ty.inferVar, paramTypeIds) {
+                Some(slot) => {
+                    out.push("$P")
+                    out.pushFormat(slot)
+                }
+                None => out.push("_")
+            }
+        }
+        .Error => {
+            out.push("<error>")
+        }
+    }
+}
+
+pub fun encodeTypeWithParams(hir: HirModule, typeId: HirTypeId, paramTypeIds: Vec<HirTypeId>) -> String {
+    if typeId == noHirType {
+        return String.empty()
+    }
+    var out = String.withCapacity(32)
+    appendTypeWithParamsDepth(hir, typeId, paramTypeIds, 0, mut out)
+    return move out
+}
+
+fun parseU64Dig(text: Text) -> Option<U64> {
+    if text.len() == 0 || text.len() > 20 {
+        return None
+    }
+    var acc: U64 = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        acc = acc * 10 + ((b - 48) as U64)
+    }
+    return Some(acc)
+}
+
+fun parseI64Dig(text: Text) -> Option<I64> {
+    if text.len() == 0 {
+        return None
+    }
+    var neg = false
+    var start: USize = 0
+    if text.byteAt(0) == 45 {
+        neg = true
+        start = 1
+    }
+    match parseU64Dig(text.dropFirst(start)) {
+        Some(mag) => {
+            if neg {
+                return Some(0 -% (mag as I64))
+            }
+            return Some(mag as I64)
+        }
+        None => return None
+    }
+}
+
+fun consumeConstStrArg(text: Text, start: USize) -> Option<USize> {
+    var pos = start
+    while pos < text.len() {
+        let b = text.byteAt(pos)
+        if b >= 48 && b <= 57 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos == start || pos >= text.len() || text.byteAt(pos) != 35 {
+        return None
+    }
+    match parseU64Dig(text.slice(start, pos)) {
+        Some(byteLen) => {
+            let endPos = pos + 1 + (byteLen as USize)
+            if endPos <= text.len() {
+                return Some(endPos)
+            }
+            return None
+        }
+        None => return None
+    }
+}
+
+fun splitCommaTop(text: Text) -> Option<Vec<Text>> {
+    var parts = Vec::<Text>.withCapacity(4)
+    if text.len() == 0 {
+        return Some(move parts)
+    }
+    var start: USize = 0
+    var pos: USize = 0
+    var angle: USize = 0
+    var paren: USize = 0
+    while pos < text.len() {
+        if pos == start && angle == 0 && paren == 0 {
+            match consumeConstStrArg(text, pos) {
+                Some(endPos) => {
+                    if endPos == text.len() || text.byteAt(endPos) == 44 {
+                        parts.push(text.slice(start, endPos))
+                        if endPos == text.len() {
+                            return Some(move parts)
+                        }
+                        pos = endPos + 1
+                        start = pos
+                        continue
+                    }
+                }
+                None => {}
+            }
+        }
+        let b = text.byteAt(pos)
+        if b == 60 {
+            angle += 1
+        } else if b == 62 {
+            // Skip '>' in function type arrows '->' inside generic argument lists (e.g. CFunction<Fn(...)->Unit>).
+            if !(pos > 0 && text.byteAt(pos - 1) == 45) {
+                if angle == 0 { return None }
+                angle -= 1
+            }
+        } else if b == 40 {
+            paren += 1
+        } else if b == 41 {
+            if paren == 0 { return None }
+            paren -= 1
+        } else if b == 44 && angle == 0 && paren == 0 {
+            parts.push(text.slice(start, pos))
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if angle != 0 || paren != 0 {
+        return None
+    }
+    parts.push(text.dropFirst(start))
+    return Some(move parts)
+}
+
+fun findAngle(text: Text) -> USize {
+    for i in 0..text.len() {
+        if text.byteAt(i) == 60 {
+            return i
+        }
+    }
+    return text.len()
+}
+
+fun matchParen(text: Text, openPos: USize) -> Option<USize> {
+    var depth: USize = 0
+    var i = openPos
+    while i < text.len() {
+        let b = text.byteAt(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            if depth == 0 { return None }
+            depth -= 1
+            if depth == 0 { return Some(i) }
+        }
+        i += 1
+    }
+    return None
+}
+
+fun parsePrim(text: Text) -> Option<HirPrimitiveKind> {
+    if text == "Unit" { return Some(.Unit) }
+    if text == "Bool" { return Some(.Bool) }
+    if text == "Char" { return Some(.Char) }
+    if text == "I8" { return Some(.I8) }
+    if text == "I16" { return Some(.I16) }
+    if text == "I32" { return Some(.I32) }
+    if text == "I64" { return Some(.I64) }
+    if text == "I128" { return Some(.I128) }
+    if text == "ISize" { return Some(.ISize) }
+    if text == "U8" { return Some(.U8) }
+    if text == "U16" { return Some(.U16) }
+    if text == "U32" { return Some(.U32) }
+    if text == "U64" { return Some(.U64) }
+    if text == "U128" { return Some(.U128) }
+    if text == "USize" { return Some(.USize) }
+    if text == "F32" { return Some(.F32) }
+    if text == "F64" { return Some(.F64) }
+    if text == "Text" { return Some(.Text) }
+    if text == "Never" { return Some(.Never) }
+    return None
+}
+
+fun decodeGenericArgDepth(
+    mut state: SemaState,
+    defIdMap: DeclDefIdIndex,
+    text: Text,
+    paramTypeIds: Vec<HirTypeId>,
+    span: Span,
+    depth: USize,
+) -> Option<HirGenericArg> {
+    if text == "true" {
+        return Some(HirGenericArg {
+            kind: .ConstBool,
+            typeId: noHirType,
+            intValue: 0,
+            boolValue: true,
+            stringValue: String.empty(),
+        })
+    }
+    if text == "false" {
+        return Some(HirGenericArg {
+            kind: .ConstBool,
+            typeId: noHirType,
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+    }
+    match consumeConstStrArg(text, 0) {
+        Some(endPos) => {
+            if endPos == text.len() {
+                var hashPos: USize = 0
+                while hashPos < text.len() && text.byteAt(hashPos) != 35 {
+                    hashPos += 1
+                }
+                if hashPos < text.len() {
+                    return Some(HirGenericArg {
+                        kind: .ConstString,
+                        typeId: noHirType,
+                        intValue: 0,
+                        boolValue: false,
+                        stringValue: String.from(text.dropFirst(hashPos + 1)),
+                    })
+                }
+            }
+        }
+        None => {}
+    }
+    match parseI64Dig(text) {
+        Some(iv) => {
+            return Some(HirGenericArg {
+                kind: .ConstInt,
+                typeId: noHirType,
+                intValue: iv,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+        None => {}
+    }
+    match decodeTypeDepth(mut state, defIdMap, text, paramTypeIds, span, depth + 1) {
+        Some(tid) => {
+            return Some(HirGenericArg {
+                kind: .Type,
+                typeId: tid,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+        None => return None
+    }
+}
+
+fun decodeTypeDepth(
+    mut state: SemaState,
+    defIdMap: DeclDefIdIndex,
+    text: Text,
+    paramTypeIds: Vec<HirTypeId>,
+    span: Span,
+    depth: USize,
+) -> Option<HirTypeId> {
+    if depth > 24 || text.len() == 0 || text == "?" || text == "<error>" || text == "Named?" {
+        return None
+    }
+    if text == "_" {
+        return Some(freshInferredType(mut state, span))
+    }
+    if text.startsWith("$P") {
+        match parseU64Dig(text.dropFirst(2)) {
+            Some(slot) => {
+                let idx = slot as USize
+                if idx < paramTypeIds.len() {
+                    return Some(paramTypeIds.at(idx))
+                }
+                return None
+            }
+            None => return None
+        }
+    }
+    match parsePrim(text) {
+        Some(prim) => return Some(primitiveHirTypeId(mut state, prim, span))
+        None => {}
+    }
+    if text.startsWith("Slice<") && text.endsWith(">") {
+        match decodeTypeDepth(mut state, defIdMap, text.slice(6, text.len() - 1), paramTypeIds, span, depth + 1) {
+            Some(inner) => {
+                var ty = makeTypeShell(span, .Slice)
+                ty.innerType = inner
+                ty.viewKind = .Shared
+                ty.isCopy = true
+                return Some(internHirType(mut state, move ty))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("MutSlice<") && text.endsWith(">") {
+        match decodeTypeDepth(mut state, defIdMap, text.slice(9, text.len() - 1), paramTypeIds, span, depth + 1) {
+            Some(inner) => {
+                var ty = makeTypeShell(span, .MutSlice)
+                ty.innerType = inner
+                ty.viewKind = .Exclusive
+                ty.isCopy = false
+                return Some(internHirType(mut state, move ty))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("PtrMut<") && text.endsWith(">") {
+        match decodeTypeDepth(mut state, defIdMap, text.slice(7, text.len() - 1), paramTypeIds, span, depth + 1) {
+            Some(inner) => {
+                var ty = makeTypeShell(span, .Pointer)
+                ty.innerType = inner
+                ty.isMutable = true
+                ty.isCopy = true
+                return Some(internHirType(mut state, move ty))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("Ptr<") && text.endsWith(">") {
+        match decodeTypeDepth(mut state, defIdMap, text.slice(4, text.len() - 1), paramTypeIds, span, depth + 1) {
+            Some(inner) => {
+                var ty = makeTypeShell(span, .Pointer)
+                ty.innerType = inner
+                ty.isMutable = false
+                ty.isCopy = true
+                return Some(internHirType(mut state, move ty))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("Array<") && text.endsWith(">") {
+        match splitCommaTop(text.slice(6, text.len() - 1)) {
+            Some(parts) => {
+                if parts.len() != 2 {
+                    return None
+                }
+                match decodeTypeDepth(mut state, defIdMap, parts.at(0), paramTypeIds, span, depth + 1) {
+                    Some(elemTy) => {
+                        match parseU64Dig(parts.at(1)) {
+                            Some(arrLen) => return Some(arrayHirTypeId(mut state, elemTy, arrLen, span))
+                            None => return None
+                        }
+                    }
+                    None => return None
+                }
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("(") && text.endsWith(")") {
+        match splitCommaTop(text.slice(1, text.len() - 1)) {
+            Some(parts) => {
+                var elems = Vec::<HirTypeId>.withCapacity(parts.len())
+                for i in 0..parts.len() {
+                    match decodeTypeDepth(mut state, defIdMap, parts.at(i), paramTypeIds, span, depth + 1) {
+                        Some(et) => elems.push(et)
+                        None => return None
+                    }
+                }
+                return Some(tupleHirTypeId(mut state, elems, span))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("Fn(") {
+        match matchParen(text, 2) {
+            Some(closePos) => {
+                let paramInner = text.slice(3, closePos)
+                let after = text.dropFirst(closePos + 1)
+                if !after.startsWith("->") {
+                    return None
+                }
+                var retText = after.dropFirst(2)
+                var retMode = HirReturnMode.Owned
+                if retText.startsWith("mut ") {
+                    retMode = .MutableBorrow
+                    retText = retText.dropFirst(4)
+                } else if retText.startsWith("ref ") {
+                    retMode = .SharedBorrow
+                    retText = retText.dropFirst(4)
+                }
+                var params = Vec::<HirTypeId>.withCapacity(4)
+                match splitCommaTop(paramInner) {
+                    Some(parts) => {
+                        for i in 0..parts.len() {
+                            match decodeTypeDepth(mut state, defIdMap, parts.at(i), paramTypeIds, span, depth + 1) {
+                                Some(pt) => params.push(pt)
+                                None => return None
+                            }
+                        }
+                    }
+                    None => return None
+                }
+                match decodeTypeDepth(mut state, defIdMap, retText, paramTypeIds, span, depth + 1) {
+                    Some(retTy) => {
+                        var ty = makeTypeShell(span, .Function)
+                        ty.elements = move params
+                        ty.innerType = retTy
+                        ty.returnMode = retMode
+                        ty.isCopy = false
+                        return Some(internHirType(mut state, move ty))
+                    }
+                    None => return None
+                }
+            }
+            None => return None
+        }
+    }
+    var isDyn = false
+    var body = text
+    if text.startsWith("dyn ") {
+        isDyn = true
+        body = text.dropFirst(4)
+    }
+    let anglePos = findAngle(body)
+    let baseName = body.slice(0, anglePos)
+    let declId = defIdMap.get(baseName)
+    if declId == noHirDecl || declId >= state.hir.decls.len() {
+        return None
+    }
+    var args = Vec::<HirGenericArg>.withCapacity(2)
+    if anglePos < body.len() {
+        if !body.endsWith(">") {
+            return None
+        }
+        match splitCommaTop(body.slice(anglePos + 1, body.len() - 1)) {
+            Some(parts) => {
+                for i in 0..parts.len() {
+                    match decodeGenericArgDepth(mut state, defIdMap, parts.at(i), paramTypeIds, span, depth + 1) {
+                        Some(ga) => args.push(move ga)
+                        None => return None
+                    }
+                }
+            }
+            None => return None
+        }
+    }
+    if isDyn {
+        return Some(dynHirTypeId(mut state, declId, args, span))
+    }
+    return Some(makeNamedType(mut state, declId, args, span))
+}
+
+pub fun decodeTypeWithParams(
+    mut state: SemaState,
+    defIdMap: DeclDefIdIndex,
+    text: Text,
+    paramTypeIds: Vec<HirTypeId>,
+    span: Span,
+) -> Option<HirTypeId> {
+    if text.len() == 0 || text == "~" {
+        return Some(noHirType)
+    }
+    return decodeTypeDepth(mut state, defIdMap, text, paramTypeIds, span, 0)
+}
+
+// Validates that every DefId referenced in a canonical type string exists in defIdMap.
+fun validateTypeSpecDepth(defIdMap: DeclDefIdIndex, text: Text, depth: USize) -> Bool {
+    if depth > 24 {
+        return false
+    }
+    if text.len() == 0 || text == "~" {
+        return true
+    }
+    if text == "?" || text == "<error>" || text == "Named?" {
+        return false
+    }
+    if text == "_" || text.startsWith("$P") || parsePrim(text).isSome() {
+        return true
+    }
+    if text.startsWith("Slice<") && text.endsWith(">") {
+        return validateTypeSpecDepth(defIdMap, text.slice(6, text.len() - 1), depth + 1)
+    }
+    if text.startsWith("MutSlice<") && text.endsWith(">") {
+        return validateTypeSpecDepth(defIdMap, text.slice(9, text.len() - 1), depth + 1)
+    }
+    if text.startsWith("PtrMut<") && text.endsWith(">") {
+        return validateTypeSpecDepth(defIdMap, text.slice(7, text.len() - 1), depth + 1)
+    }
+    if text.startsWith("Ptr<") && text.endsWith(">") {
+        return validateTypeSpecDepth(defIdMap, text.slice(4, text.len() - 1), depth + 1)
+    }
+    if text.startsWith("Array<") && text.endsWith(">") {
+        match splitCommaTop(text.slice(6, text.len() - 1)) {
+            Some(parts) => {
+                if parts.len() != 2 { return false }
+                return validateTypeSpecDepth(defIdMap, parts.at(0), depth + 1) &&
+                    parseU64Dig(parts.at(1)).isSome()
+            }
+            None => return false
+        }
+    }
+    if text.startsWith("(") && text.endsWith(")") {
+        match splitCommaTop(text.slice(1, text.len() - 1)) {
+            Some(parts) => {
+                for i in 0..parts.len() {
+                    if !validateTypeSpecDepth(defIdMap, parts.at(i), depth + 1) {
+                        return false
+                    }
+                }
+                return true
+            }
+            None => return false
+        }
+    }
+    if text.startsWith("Fn(") {
+        match matchParen(text, 2) {
+            Some(closePos) => {
+                let paramInner = text.slice(3, closePos)
+                let after = text.dropFirst(closePos + 1)
+                if !after.startsWith("->") { return false }
+                var retText = after.dropFirst(2)
+                if retText.startsWith("mut ") { retText = retText.dropFirst(4) }
+                else if retText.startsWith("ref ") { retText = retText.dropFirst(4) }
+                match splitCommaTop(paramInner) {
+                    Some(parts) => {
+                        for i in 0..parts.len() {
+                            if !validateTypeSpecDepth(defIdMap, parts.at(i), depth + 1) {
+                                return false
+                            }
+                        }
+                    }
+                    None => return false
+                }
+                return validateTypeSpecDepth(defIdMap, retText, depth + 1)
+            }
+            None => return false
+        }
+    }
+    var body = text
+    if text.startsWith("dyn ") {
+        body = text.dropFirst(4)
+    }
+    let anglePos = findAngle(body)
+    let baseName = body.slice(0, anglePos)
+    if defIdMap.get(baseName) == noHirDecl {
+        return false
+    }
+    if anglePos < body.len() {
+        if !body.endsWith(">") { return false }
+        match splitCommaTop(body.slice(anglePos + 1, body.len() - 1)) {
+            Some(parts) => {
+                for i in 0..parts.len() {
+                    let arg = parts.at(i)
+                    if arg == "true" || arg == "false" || parseI64Dig(arg).isSome() {
+                        continue
+                    }
+                    match consumeConstStrArg(arg, 0) {
+                        Some(endPos) => {
+                            if endPos == arg.len() { continue }
+                        }
+                        None => {}
+                    }
+                    if !validateTypeSpecDepth(defIdMap, arg, depth + 1) {
+                        return false
+                    }
+                }
+            }
+            None => return false
+        }
+    }
+    return true
+}
+
+// ============================================================================
+// Constant expression evaluator (for evaluated const caching & P3.3 early cutoff)
+// ============================================================================
+
+fun primitiveFixedSizeBytes(prim: HirPrimitiveKind) -> Option<U64> {
+    match prim {
+        .Unit => return Some(0)
+        .Bool | .I8 | .U8 => return Some(1)
+        .I16 | .U16 => return Some(2)
+        .I32 | .U32 | .F32 | .Char => return Some(4)
+        .I64 | .U64 | .F64 => return Some(8)
+        .I128 | .U128 => return Some(16)
+        _ => return None
+    }
+    return None
+}
+
+fun primitiveFixedAlignBytes(prim: HirPrimitiveKind) -> Option<U64> {
+    match prim {
+        .Unit | .Bool | .I8 | .U8 => return Some(1)
+        .I16 | .U16 => return Some(2)
+        .I32 | .U32 | .F32 | .Char => return Some(4)
+        .I64 | .U64 | .F64 => return Some(8)
+        .I128 | .U128 => return Some(16)
+        _ => return None
+    }
+    return None
+}
+
+fun isUnsignedPrimType(hir: HirModule, typeId: HirTypeId) -> Bool {
+    if typeId == noHirType || typeId >= hir.types.len() {
+        return false
+    }
+    let ty = hir.types.at(typeId)
+    if ty.kind != HirTypeKind.Primitive {
+        return false
+    }
+    return ty.primitive == .U8 || ty.primitive == .U16 || ty.primitive == .U32 ||
+        ty.primitive == .U64 || ty.primitive == .U128 || ty.primitive == .USize
+}
+
+pub fun tryEvalConstHirExpr(hir: HirModule, exprId: HirExprId, depth: USize) -> Option<HirConstValue> {
+    if depth > 16 || exprId == noHirExpr || exprId >= hir.exprs.len() {
+        return None
+    }
+    let expr = hir.expr(exprId)
+    match expr.kind {
+        .Call => {
+            if expr.callKind == HirCallKind.Builtin &&
+                (expr.builtinOp == HirBuiltinOp.SizeOf || expr.builtinOp == HirBuiltinOp.AlignOf) &&
+                expr.targetType != noHirType && expr.targetType < hir.types.len() {
+                let targetTy = hir.types.at(expr.targetType)
+                if targetTy.kind == HirTypeKind.Primitive {
+                    let optVal = if expr.builtinOp == HirBuiltinOp.SizeOf {
+                        primitiveFixedSizeBytes(targetTy.primitive)
+                    } else {
+                        primitiveFixedAlignBytes(targetTy.primitive)
+                    }
+                    match optVal {
+                        Some(v) => {
+                            var out = emptyHirConstValue()
+                            out.kind = .UInt
+                            out.uintValue = v
+                            out.typeId = expr.typeId
+                            return Some(move out)
+                        }
+                        None => return None
+                    }
+                }
+            }
+            return None
+        }
+        .Literal => {
+            var val = emptyHirConstValue()
+            val.kind = expr.literal.kind
+            val.boolValue = expr.literal.boolValue
+            val.intValue = expr.literal.intValue
+            val.uintValue = expr.literal.uintValue
+            val.floatValue = expr.literal.floatValue
+            val.charValue = expr.literal.charValue
+            val.stringValue = String.from(expr.literal.stringValue.view())
+            val.typeId = expr.typeId
+            return Some(move val)
+        }
+        .GlobalConst => {
+            if expr.declId < hir.decls.len() {
+                let d = hir.decls.at(expr.declId)
+                if (d.kind == HirDeclKind.Const || d.kind == HirDeclKind.Static) && d.initExpr != noHirExpr {
+                    return tryEvalConstHirExpr(hir, d.initExpr, depth + 1)
+                }
+            }
+            return None
+        }
+        .Unary => {
+            match tryEvalConstHirExpr(hir, expr.lhs, depth + 1) {
+                Some(v) => {
+                    var res = move v
+                    res.typeId = expr.typeId
+                    if expr.unaryOp == HirUnaryOp.Negate && res.kind == HirConstKind.Int {
+                        res.intValue = 0 -% res.intValue
+                        return Some(move res)
+                    }
+                    if expr.unaryOp == HirUnaryOp.LogicalNot && res.kind == HirConstKind.Bool {
+                        res.boolValue = !res.boolValue
+                        return Some(move res)
+                    }
+                    if expr.unaryOp == HirUnaryOp.BitwiseNot && res.kind == HirConstKind.Int {
+                        res.intValue = ~res.intValue
+                        return Some(move res)
+                    }
+                    if expr.unaryOp == HirUnaryOp.BitwiseNot && res.kind == HirConstKind.UInt {
+                        res.uintValue = ~res.uintValue
+                        return Some(move res)
+                    }
+                    return None
+                }
+                None => return None
+            }
+        }
+        .Binary => {
+            let lv = match tryEvalConstHirExpr(hir, expr.lhs, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            let rv = match tryEvalConstHirExpr(hir, expr.rhs, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            let lvIsInt = lv.kind == HirConstKind.Int || lv.kind == HirConstKind.UInt
+            let rvIsInt = rv.kind == HirConstKind.Int || rv.kind == HirConstKind.UInt
+            if lvIsInt && rvIsInt && (lv.kind == HirConstKind.UInt || rv.kind == HirConstKind.UInt || isUnsignedPrimType(hir, expr.typeId)) {
+                let lu: U64 = if lv.kind == HirConstKind.UInt { lv.uintValue } else { lv.intValue as U64 }
+                let ru: U64 = if rv.kind == HirConstKind.UInt { rv.uintValue } else { rv.intValue as U64 }
+                var out = emptyHirConstValue()
+                out.kind = .UInt
+                out.typeId = expr.typeId
+                match expr.binaryOp {
+                    .Add | .AddWrapping => { out.uintValue = lu +% ru
+                        return Some(move out)
+                    }
+                    .Subtract | .SubtractWrapping => { out.uintValue = lu -% ru
+                        return Some(move out)
+                    }
+                    .Multiply | .MultiplyWrapping => { out.uintValue = lu *% ru
+                        return Some(move out)
+                    }
+                    .Divide => {
+                        if ru == 0 { return None }
+                        out.uintValue = lu / ru
+                        return Some(move out)
+                    }
+                    .Remainder => {
+                        if ru == 0 { return None }
+                        out.uintValue = lu % ru
+                        return Some(move out)
+                    }
+                    .BitAnd => { out.uintValue = lu & ru
+                        return Some(move out)
+                    }
+                    .BitOr => { out.uintValue = lu | ru
+                        return Some(move out)
+                    }
+                    .BitXor => { out.uintValue = lu ^ ru
+                        return Some(move out)
+                    }
+                    .Equal => { out.kind = .Bool
+                        out.boolValue = lu == ru
+                        return Some(move out)
+                    }
+                    .NotEqual => { out.kind = .Bool
+                        out.boolValue = lu != ru
+                        return Some(move out)
+                    }
+                    .Less => { out.kind = .Bool
+                        out.boolValue = lu < ru
+                        return Some(move out)
+                    }
+                    .LessEqual => { out.kind = .Bool
+                        out.boolValue = lu <= ru
+                        return Some(move out)
+                    }
+                    .Greater => { out.kind = .Bool
+                        out.boolValue = lu > ru
+                        return Some(move out)
+                    }
+                    .GreaterEqual => { out.kind = .Bool
+                        out.boolValue = lu >= ru
+                        return Some(move out)
+                    }
+                    _ => return None
+                }
+            }
+            if lv.kind == HirConstKind.Int && rv.kind == HirConstKind.Int {
+                var out = emptyHirConstValue()
+                out.kind = .Int
+                out.typeId = expr.typeId
+                match expr.binaryOp {
+                    .Add | .AddWrapping => { out.intValue = lv.intValue +% rv.intValue
+                        return Some(move out)
+                    }
+                    .Subtract | .SubtractWrapping => { out.intValue = lv.intValue -% rv.intValue
+                        return Some(move out)
+                    }
+                    .Multiply | .MultiplyWrapping => { out.intValue = lv.intValue *% rv.intValue
+                        return Some(move out)
+                    }
+                    .Divide => {
+                        if rv.intValue == 0 { return None }
+                        out.intValue = lv.intValue / rv.intValue
+                        return Some(move out)
+                    }
+                    .Remainder => {
+                        if rv.intValue == 0 { return None }
+                        out.intValue = lv.intValue % rv.intValue
+                        return Some(move out)
+                    }
+                    .BitAnd => { out.intValue = lv.intValue & rv.intValue
+                        return Some(move out)
+                    }
+                    .BitOr => { out.intValue = lv.intValue | rv.intValue
+                        return Some(move out)
+                    }
+                    .BitXor => { out.intValue = lv.intValue ^ rv.intValue
+                        return Some(move out)
+                    }
+                    .Equal => { out.kind = .Bool
+                        out.boolValue = lv.intValue == rv.intValue
+                        return Some(move out)
+                    }
+                    .NotEqual => { out.kind = .Bool
+                        out.boolValue = lv.intValue != rv.intValue
+                        return Some(move out)
+                    }
+                    .Less => { out.kind = .Bool
+                        out.boolValue = lv.intValue < rv.intValue
+                        return Some(move out)
+                    }
+                    .LessEqual => { out.kind = .Bool
+                        out.boolValue = lv.intValue <= rv.intValue
+                        return Some(move out)
+                    }
+                    .Greater => { out.kind = .Bool
+                        out.boolValue = lv.intValue > rv.intValue
+                        return Some(move out)
+                    }
+                    .GreaterEqual => { out.kind = .Bool
+                        out.boolValue = lv.intValue >= rv.intValue
+                        return Some(move out)
+                    }
+                    _ => return None
+                }
+            }
+            if lv.kind == HirConstKind.UInt && rv.kind == HirConstKind.UInt {
+                var out = emptyHirConstValue()
+                out.kind = .UInt
+                out.typeId = expr.typeId
+                match expr.binaryOp {
+                    .Add | .AddWrapping => { out.uintValue = lv.uintValue +% rv.uintValue
+                        return Some(move out)
+                    }
+                    .Subtract | .SubtractWrapping => { out.uintValue = lv.uintValue -% rv.uintValue
+                        return Some(move out)
+                    }
+                    .Multiply | .MultiplyWrapping => { out.uintValue = lv.uintValue *% rv.uintValue
+                        return Some(move out)
+                    }
+                    .Divide => {
+                        if rv.uintValue == 0 { return None }
+                        out.uintValue = lv.uintValue / rv.uintValue
+                        return Some(move out)
+                    }
+                    .Remainder => {
+                        if rv.uintValue == 0 { return None }
+                        out.uintValue = lv.uintValue % rv.uintValue
+                        return Some(move out)
+                    }
+                    .BitAnd => { out.uintValue = lv.uintValue & rv.uintValue
+                        return Some(move out)
+                    }
+                    .BitOr => { out.uintValue = lv.uintValue | rv.uintValue
+                        return Some(move out)
+                    }
+                    .BitXor => { out.uintValue = lv.uintValue ^ rv.uintValue
+                        return Some(move out)
+                    }
+                    .Equal => { out.kind = .Bool
+                        out.boolValue = lv.uintValue == rv.uintValue
+                        return Some(move out)
+                    }
+                    .NotEqual => { out.kind = .Bool
+                        out.boolValue = lv.uintValue != rv.uintValue
+                        return Some(move out)
+                    }
+                    .Less => { out.kind = .Bool
+                        out.boolValue = lv.uintValue < rv.uintValue
+                        return Some(move out)
+                    }
+                    .LessEqual => { out.kind = .Bool
+                        out.boolValue = lv.uintValue <= rv.uintValue
+                        return Some(move out)
+                    }
+                    .Greater => { out.kind = .Bool
+                        out.boolValue = lv.uintValue > rv.uintValue
+                        return Some(move out)
+                    }
+                    .GreaterEqual => { out.kind = .Bool
+                        out.boolValue = lv.uintValue >= rv.uintValue
+                        return Some(move out)
+                    }
+                    _ => return None
+                }
+            }
+            if lv.kind == HirConstKind.Bool && rv.kind == HirConstKind.Bool {
+                var out = emptyHirConstValue()
+                out.kind = .Bool
+                out.typeId = expr.typeId
+                match expr.binaryOp {
+                    .LogicalAnd => { out.boolValue = lv.boolValue && rv.boolValue
+                        return Some(move out)
+                    }
+                    .LogicalOr => { out.boolValue = lv.boolValue || rv.boolValue
+                        return Some(move out)
+                    }
+                    .Equal => { out.boolValue = lv.boolValue == rv.boolValue
+                        return Some(move out)
+                    }
+                    .NotEqual => { out.boolValue = lv.boolValue != rv.boolValue
+                        return Some(move out)
+                    }
+                    _ => return None
+                }
+            }
+            return None
+        }
+        .Cast => {
+            match tryEvalConstHirExpr(hir, expr.lhs, depth + 1) {
+                Some(v) => {
+                    if expr.targetType >= hir.types.len() {
+                        return None
+                    }
+                    let tgt = hir.types.at(expr.targetType)
+                    if tgt.kind != HirTypeKind.Primitive {
+                        return None
+                    }
+                    var out = emptyHirConstValue()
+                    out.typeId = expr.targetType
+                    let isSigned = tgt.primitive == .I8 || tgt.primitive == .I16 ||
+                        tgt.primitive == .I32 || tgt.primitive == .I64 || tgt.primitive == .ISize
+                    let isUnsigned = tgt.primitive == .U8 || tgt.primitive == .U16 ||
+                        tgt.primitive == .U32 || tgt.primitive == .U64 || tgt.primitive == .USize
+                    if isSigned {
+                        out.kind = .Int
+                        if v.kind == .Int { out.intValue = v.intValue
+                        return Some(move out)
+                    }
+                        if v.kind == .UInt { out.intValue = v.uintValue as I64
+                        return Some(move out)
+                    }
+                    } else if isUnsigned {
+                        out.kind = .UInt
+                        if v.kind == .UInt { out.uintValue = v.uintValue
+                        return Some(move out)
+                    }
+                        if v.kind == .Int { out.uintValue = v.intValue as U64
+                        return Some(move out)
+                    }
+                    }
+                    return None
+                }
+                None => return None
+            }
+        }
+        _ => return None
+    }
+    return None
+}
+
+pub fun hashEvaluatedConstValue(val: HirConstValue) -> String {
+    var d = Digest256.new()
+    d.updateU64(constKindToU8(val.kind) as U64)
+    match val.kind {
+        .Unit => {}
+        .Bool => d.updateBool(val.boolValue)
+        .Int => d.updateU64(val.intValue as U64)
+        .UInt => d.updateU64(val.uintValue)
+        .Float => {
+            var s = String.empty()
+            s.pushFormat(val.floatValue)
+            d.updateField(s.view())
+        }
+        .Char => d.updateU64(val.charValue as U64)
+        .String => d.updateField(val.stringValue.view())
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+// ============================================================================
+// Capture SemaState -> ModuleSummary (Arena-index-free!)
+// ============================================================================
+
+fun captureAnnotations(anns: Vec<HirAnnotation>) -> Vec<ModAnnotationSummary> {
+    var out = Vec::<ModAnnotationSummary>.withCapacity(anns.len())
+    for i in 0..anns.len() {
+        let a = anns.at(i)
+        out.push(ModAnnotationSummary {
+            kindCode: annKindToU8(a.kind),
+            span: a.span,
+            name: String.from(a.name.view()),
+            arguments: cloneStringArray(a.arguments),
+        })
+    }
+    return move out
+}
+
+fun captureGenericParams(
+    hir: HirModule,
+    params: Vec<HirGenericParam>,
+    outerParamTypeIds: Vec<HirTypeId>,
+    mut outCombinedParamTypeIds: Vec<HirTypeId>,
+) -> Vec<ModGenericParamSummary> {
+    // First register all slots so bounds/defaults can reference earlier or sibling params.
+    var slotOfParam = Vec::<USize>.withCapacity(params.len())
+    for i in 0..params.len() {
+        let gp = params.at(i)
+        if gp.kind == HirGenericParamKind.Type && gp.typeId != noHirType && gp.typeId < hir.types.len() {
+            let ty = hir.types.at(gp.typeId)
+            if ty.kind == HirTypeKind.Inferred {
+                match findParamInferSlot(hir, ty.inferVar, outCombinedParamTypeIds) {
+                    Some(existingSlot) => {
+                        slotOfParam.push(existingSlot)
+                        continue
+                    }
+                    None => {}
+                }
+            }
+            slotOfParam.push(outCombinedParamTypeIds.len())
+            outCombinedParamTypeIds.push(gp.typeId)
+        } else {
+            slotOfParam.push(noIdx)
+        }
+    }
+    var out = Vec::<ModGenericParamSummary>.withCapacity(params.len())
+    for i in 0..params.len() {
+        let gp = params.at(i)
+        var typeSpec = String.empty()
+        if gp.kind == HirGenericParamKind.Const {
+            if gp.hasType && gp.typeId != noHirType {
+                typeSpec = encodeTypeWithParams(hir, gp.typeId, outCombinedParamTypeIds)
+            }
+        } else {
+            // If this generic param reuses an outer impl param slot, record "$P<slot>"!
+            let slot = slotOfParam.at(i)
+            if slot < outerParamTypeIds.len() {
+                typeSpec.push("$P")
+                typeSpec.pushFormat(slot)
+            }
+        }
+        var defSpec = String.empty()
+        if gp.hasDefault && gp.defaultType != noHirType {
+            defSpec = encodeTypeWithParams(hir, gp.defaultType, outCombinedParamTypeIds)
+        }
+        var boundTypeSpecs = Vec::<String>.withCapacity(gp.boundTypes.len())
+        for bi in 0..gp.boundTypes.len() {
+            let enc = encodeTypeWithParams(hir, gp.boundTypes.at(bi), outCombinedParamTypeIds)
+            if enc.len() == 0 {
+                boundTypeSpecs.push(String.from("~"))
+            } else {
+                boundTypeSpecs.push(move enc)
+            }
+        }
+        var fnSigSpec = String.empty()
+        if gp.fnSignatureType != noHirType {
+            fnSigSpec = encodeTypeWithParams(hir, gp.fnSignatureType, outCombinedParamTypeIds)
+        }
+        var fnAcc = Vec::<U8>.withCapacity(gp.fnParamAccess.len())
+        for ai in 0..gp.fnParamAccess.len() {
+            fnAcc.push(accessToU8(gp.fnParamAccess.at(ai)))
+        }
+        out.push(ModGenericParamSummary {
+            span: gp.span,
+            name: String.from(gp.name.view()),
+            kindCode: if gp.kind == HirGenericParamKind.Const { 1 } else { 0 },
+            hasType: gp.hasType,
+            typeSpec: move typeSpec,
+            hasDefault: gp.hasDefault,
+            defaultTypeSpec: move defSpec,
+            bounds: cloneStringArray(gp.bounds),
+            boundTypeSpecs: move boundTypeSpecs,
+            fnSignatureTypeSpec: move fnSigSpec,
+            fnParamAccess: move fnAcc,
+        })
+    }
+    return move out
+}
+
+fun captureFnSummary(
+    state: SemaState,
+    package: ResolvedPackage,
+    fnId: HirFnId,
+    outerParamTypeIds: Vec<HirTypeId>,
+) -> ModFnSummary {
+    let f = state.hir.function(fnId)
+    let meta = state.fnMetas.at(fnId)
+    var combinedParams = cloneTypeIds(outerParamTypeIds)
+    let genParams = captureGenericParams(state.hir, f.genericParams, outerParamTypeIds, mut combinedParams)
+    var params = Vec::<ModParamSummary>.withCapacity(f.params.len())
+    for pi in 0..f.params.len() {
+        let p = f.params.at(pi)
+        params.push(ModParamSummary {
+            span: p.span,
+            name: String.from(p.name.view()),
+            typeSpec: encodeTypeWithParams(state.hir, p.typeId, combinedParams),
+            accessCode: accessToU8(p.access),
+            isSelf: p.isSelf,
+        })
+    }
+    var srcs = Vec::<ModSourcePathSummary>.withCapacity(f.returnSources.len())
+    for si in 0..f.returnSources.len() {
+        let sp = f.returnSources.at(si)
+        var fNames = Vec::<String>.withCapacity(sp.fields.len())
+        var fIndices = Vec::<USize>.withCapacity(sp.fields.len())
+        for fi in 0..sp.fields.len() {
+            fNames.push(String.from(sp.fields.at(fi).name.view()))
+            fIndices.push(sp.fields.at(fi).fieldIndex)
+        }
+        srcs.push(ModSourcePathSummary {
+            hasParameter: sp.hasParameter,
+            parameterIndex: sp.parameterIndex,
+            isSelf: sp.isSelf,
+            fieldNames: move fNames,
+            fieldIndices: move fIndices,
+            span: sp.span,
+        })
+    }
+    var bodyHash = String.from(meta.bodyHash.view())
+    if bodyHash.len() == 0 && f.hasBody && f.moduleId < package.modules.len() {
+        bodyHash = lookupFileBodyHash(
+            package.modules.at(f.moduleId).fileSummary,
+            meta.astItemIndex,
+            meta.astMemberIndex,
+            f.isMethod,
+            f.isInterfaceMethod,
+            f.isDestroy,
+            f.isExample,
+        )
+    }
+    return ModFnSummary {
+        itemIndex: meta.astItemIndex,
+        memberIndex: meta.astMemberIndex,
+        defId: String.from(f.defId.view()),
+        name: String.from(f.name.view()),
+        qualifiedName: String.from(f.qualifiedName.view()),
+        llvmSymbol: String.from(f.llvmSymbol.view()),
+        visibility: f.visibility,
+        span: f.span,
+        abiCode: abiToU8(f.abi),
+        trustCode: trustToU8(f.trustLevel),
+        isExtern: f.isExtern,
+        isMethod: f.isMethod,
+        isInterfaceMethod: f.isInterfaceMethod,
+        isDestroy: f.isDestroy,
+        isExample: f.isExample,
+        isConst: f.isConst,
+        isAsync: f.isAsync,
+        hasBody: f.hasBody,
+        bodyStartByte: meta.bodyStartByte,
+        bodyEndByte: meta.bodyEndByte,
+        bodyHash: move bodyHash,
+        hasExportedSymbol: f.hasExportedSymbol,
+        exportedSymbol: String.from(f.exportedSymbol.view()),
+        genericParams: move genParams,
+        params: move params,
+        returnTypeSpec: encodeTypeWithParams(state.hir, f.returnType, combinedParams),
+        returnModeCode: retModeToU8(f.returnMode),
+        hasExplicitFrom: f.hasExplicitFrom,
+        returnSources: move srcs,
+        annotations: captureAnnotations(f.annotations),
+        receiverAccessCode: accessToU8(meta.receiverAccess),
+    }
+}
+
+fun captureConstSummary(
+    state: SemaState,
+    declId: HirDeclId,
+    itemIndex: USize,
+    memberIndex: USize,
+    isImplConst: Bool,
+    exprHash: Text,
+    outerParamTypeIds: Vec<HirTypeId>,
+) -> ModConstSummary {
+    let d = state.hir.decl(declId)
+    var hasLit = false
+    var litKind: U8 = 0
+    var litBool = false
+    var litInt: I64 = 0
+    var litUint: U64 = 0
+    var litFloat = String.empty()
+    var litChar: U32 = 0
+    var litStr = String.empty()
+    var litTy = String.empty()
+    if (d.kind == HirDeclKind.Const || d.kind == HirDeclKind.Static) && d.initExpr != noHirExpr {
+        match tryEvalConstHirExpr(state.hir, d.initExpr, 0) {
+            Some(cv) => {
+                hasLit = true
+                litKind = constKindToU8(cv.kind)
+                litBool = cv.boolValue
+                litInt = cv.intValue
+                litUint = cv.uintValue
+                if cv.kind == HirConstKind.Float {
+                    litFloat.pushFormat(cv.floatValue)
+                }
+                litChar = cv.charValue
+                litStr = String.from(cv.stringValue.view())
+                litTy = encodeTypeWithParams(state.hir, cv.typeId, outerParamTypeIds)
+            }
+            None => {}
+        }
+    }
+    return ModConstSummary {
+        itemIndex: itemIndex,
+        memberIndex: memberIndex,
+        isImplConst: isImplConst,
+        isStatic: d.kind == HirDeclKind.Static,
+        defId: String.from(d.defId.view()),
+        name: String.from(d.name.view()),
+        qualifiedName: String.from(d.qualifiedName.view()),
+        visibility: d.visibility,
+        span: d.span,
+        typeSpec: encodeTypeWithParams(state.hir, d.targetType, outerParamTypeIds),
+        annotations: captureAnnotations(d.annotations),
+        exprHash: String.from(exprHash),
+        hasLiteralValue: hasLit,
+        litKindCode: litKind,
+        litBool: litBool,
+        litInt: litInt,
+        litUint: litUint,
+        litFloatText: move litFloat,
+        litChar: litChar,
+        litString: move litStr,
+        litTypeSpec: move litTy,
+    }
+}
+
+pub fun computeTypeSurfaceHashFromState(state: SemaState, moduleId: ModuleId) -> String {
+    var d = Digest256.new()
+    d.updateField("tsurf-v1")
+    for di in 0..state.hir.decls.len() {
+        let decl = state.hir.decls.at(di)
+        if decl.moduleId != moduleId {
+            continue
+        }
+        if decl.kind == .Struct || decl.kind == .Enum || decl.kind == .Interface || decl.kind == .TypeAlias {
+            d.updateField(decl.defId.view())
+            d.updateU64(decl.genericParams.len() as U64)
+            for gi in 0..decl.genericParams.len() {
+                let gp = decl.genericParams.at(gi)
+                d.updateField(gp.name.view())
+                d.updateBool(gp.hasDefault)
+                if gp.hasDefault && gp.defaultType != noHirType {
+                    d.updateField(hirCanonicalTypeText(state.hir, gp.defaultType).view())
+                }
+            }
+            if decl.kind == .TypeAlias && decl.targetType != noHirType {
+                d.updateField(hirCanonicalTypeText(state.hir, decl.targetType).view())
+            }
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+fun hashForwardModuleTypeDeclSurface(mut d: Digest256, package: ResolvedPackage, impId: ModuleId) {
+    let m = package.modules.at(impId)
+    if m.fileSummary.valid {
+        for di in 0..m.fileSummary.decls.len() {
+            let decl = m.fileSummary.decls.at(di)
+            if decl.kind == 1 || decl.kind == 2 || decl.kind == 3 || decl.kind == 5 {
+                d.updateU64(decl.kind as U64)
+                d.updateField(decl.name.view())
+                d.updateField(decl.declHash.view())
+            }
+        }
+    } else {
+        d.updateField(m.sourceHash.view())
+    }
+}
+
+pub fun computeDepsTypeSurfaceHash(
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    typeSurfaceHashes: Vec<String>,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("deptsurf-v2")
+    if moduleId < package.modules.len() {
+        let imps = package.modules.at(moduleId).importedModules
+        d.updateU64(imps.len() as U64)
+        for i in 0..imps.len() {
+            let impId = imps.at(i)
+            if impId < package.modules.len() {
+                d.updateField(package.modules.at(impId).modulePath.view())
+                if impId < moduleId && impId < typeSurfaceHashes.len() {
+                    d.updateField(typeSurfaceHashes.at(impId).view())
+                } else {
+                    hashForwardModuleTypeDeclSurface(mut d, package, impId)
+                }
+            }
+        }
+    }
+    // Also include earlier builtin prelude modules (mi < moduleId) so Pass 2 and
+    // post-Pass-2 persistence compute the exact same dependency hash.
+    for mi in 0..moduleId {
+        if mi < package.modules.len() && package.modules.at(mi).builtin && mi < typeSurfaceHashes.len() {
+            d.updateField(package.modules.at(mi).modulePath.view())
+            d.updateField(typeSurfaceHashes.at(mi).view())
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun captureModuleSummary(
+    state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    typeSurfaceHash: Text,
+    depsTypeSurfaceHash: Text,
+) -> ModuleSummary {
+    let modRef = package.modules.at(moduleId)
+    var imports = Vec::<String>.withCapacity(modRef.importedModules.len())
+    for i in 0..modRef.importedModules.len() {
+        let impId = modRef.importedModules.at(i)
+        if impId < package.modules.len() {
+            imports.push(String.from(package.modules.at(impId).modulePath.view()))
+        }
+    }
+    var expSyms = Vec::<String>.withCapacity(8)
+    var pkgSyms = Vec::<String>.withCapacity(4)
+    var prvSyms = Vec::<String>.withCapacity(8)
+    var expD = Digest256.new()
+    var pkgD = Digest256.new()
+
+    // Collect top-level decls & functions & impls for this module, grouped by itemIndex.
+    var typeDecls = Vec::<ModTypeDeclSummary>.withCapacity(8)
+    var topFunctions = Vec::<ModFnSummary>.withCapacity(16)
+    var impls = Vec::<ModImplSummary>.withCapacity(8)
+    var topConsts = Vec::<ModConstSummary>.withCapacity(4)
+    var orderKind = Vec::<U8>.withCapacity(32)
+    var orderIdx = Vec::<USize>.withCapacity(32)
+
+    // Build maps from itemIndex -> declId/fnId/implId for this module.
+    // Note: synthetic builtin decls live in anchorModule with qualifiedName starting with "builtin." — skip them!
+    let declCount = state.hir.decls.len()
+    var pendingConstByDecl = Vec::<USize>.withCapacity(declCount)
+    for _ in 0..declCount {
+        pendingConstByDecl.push(noIdx)
+    }
+    for pi in 0..state.pendingConsts.len() {
+        let did = state.pendingConsts.at(pi).declId
+        if did < declCount {
+            let _ = pendingConstByDecl.replaceAt(did, pi)
+        }
+    }
+
+    // Collect item order from FileSummary (which matches filtered AST itemIndex 0..N-1).
+    let itemCount = if modRef.fileSummary.valid {
+        modRef.fileSummary.decls.len()
+    } else if modRef.parsed {
+        modRef.ast.items.len()
+    } else {
+        0
+    }
+
+    for itemIndex in 0..itemCount {
+        // 1. Check for Struct/Enum/Interface/TypeAlias/Const/Static at this itemIndex.
+        var matchedDecl = noHirDecl
+        for di in 0..declCount {
+            if di < state.declModule.len() && state.declModule.at(di) == moduleId &&
+                state.declItem.at(di) == itemIndex {
+                let d = state.hir.decls.at(di)
+                if d.qualifiedName.view().startsWith("builtin.") {
+                    continue
+                }
+                if d.kind == .Struct || d.kind == .Enum || d.kind == .Interface ||
+                    d.kind == .TypeAlias || d.kind == .Const || d.kind == .Static {
+                    // Exclude impl constants (they have hasMemberIndex on symbol).
+                    if d.symbolId < package.symbols.len() && package.symbols.at(d.symbolId).hasMemberIndex {
+                        continue
+                    }
+                    matchedDecl = di
+                    break
+                }
+            }
+        }
+        if matchedDecl != noHirDecl {
+            let d = state.hir.decls.at(matchedDecl)
+            if d.visibility == Visibility.Public {
+                expSyms.push(String.from(d.defId.view()))
+                expD.updateField(d.defId.view())
+            } else if d.visibility == Visibility.Package {
+                pkgSyms.push(String.from(d.defId.view()))
+                pkgD.updateField(d.defId.view())
+            } else {
+                prvSyms.push(String.from(d.defId.view()))
+            }
+            if d.kind == .Struct || d.kind == .Enum || d.kind == .Interface || d.kind == .TypeAlias {
+                let kindCode: U8 = match d.kind {
+                    .Struct => 1
+                    .Enum => 2
+                    .Interface => 3
+                    .TypeAlias => 4
+                    _ => 1
+                }
+                var paramTypeIds = Vec::<HirTypeId>.withCapacity(d.genericParams.len())
+                let genParams = captureGenericParams(
+                    state.hir,
+                    d.genericParams,
+                    Vec::<HirTypeId>.withCapacity(0),
+                    mut paramTypeIds,
+                )
+                var fields = Vec::<ModFieldSummary>.withCapacity(d.fields.len())
+                for fi in 0..d.fields.len() {
+                    let f = d.fields.at(fi)
+                    fields.push(ModFieldSummary {
+                        span: f.span,
+                        name: String.from(f.name.view()),
+                        typeSpec: encodeTypeWithParams(state.hir, f.typeId, paramTypeIds),
+                        index: f.index,
+                        visibility: f.visibility,
+                    })
+                }
+                var variants = Vec::<ModVariantSummary>.withCapacity(d.variants.len())
+                for vi in 0..d.variants.len() {
+                    let v = d.variants.at(vi)
+                    var vFields = Vec::<ModFieldSummary>.withCapacity(v.fields.len())
+                    for vfi in 0..v.fields.len() {
+                        let vf = v.fields.at(vfi)
+                        vFields.push(ModFieldSummary {
+                            span: vf.span,
+                            name: String.from(vf.name.view()),
+                            typeSpec: encodeTypeWithParams(state.hir, vf.typeId, paramTypeIds),
+                            index: vf.index,
+                            visibility: vf.visibility,
+                        })
+                    }
+                    variants.push(ModVariantSummary {
+                        span: v.span,
+                        name: String.from(v.name.view()),
+                        index: vi,
+                        fields: move vFields,
+                    })
+                }
+                var ifaceMethods = Vec::<ModFnSummary>.withCapacity(d.interfaceMethods.len())
+                for imi in 0..d.interfaceMethods.len() {
+                    ifaceMethods.push(captureFnSummary(
+                        state,
+                        package,
+                        d.interfaceMethods.at(imi),
+                        paramTypeIds,
+                    ))
+                }
+                var supers = Vec::<String>.withCapacity(d.supertraits.len())
+                for si in 0..d.supertraits.len() {
+                    let sd = d.supertraits.at(si)
+                    if sd < state.hir.decls.len() {
+                        supers.push(String.from(state.hir.decls.at(sd).defId.view()))
+                    }
+                }
+                let tgtSpec = if d.kind == .TypeAlias && d.targetType != noHirType {
+                    encodeTypeWithParams(state.hir, d.targetType, paramTypeIds)
+                } else {
+                    String.empty()
+                }
+                let tdIdx = typeDecls.len()
+                typeDecls.push(ModTypeDeclSummary {
+                    itemIndex: itemIndex,
+                    kindCode: kindCode,
+                    defId: String.from(d.defId.view()),
+                    name: String.from(d.name.view()),
+                    qualifiedName: String.from(d.qualifiedName.view()),
+                    visibility: d.visibility,
+                    span: d.span,
+                    viewKindCode: viewToU8(d.viewKind),
+                    isCopy: d.isCopy,
+                    layoutKindCode: layoutToU8(d.layoutKind),
+                    alignBytes: d.alignBytes,
+                    genericParams: move genParams,
+                    fields: move fields,
+                    variants: move variants,
+                    interfaceMethods: move ifaceMethods,
+                    supertraitDefIds: move supers,
+                    targetTypeSpec: move tgtSpec,
+                    annotations: captureAnnotations(d.annotations),
+                })
+                orderKind.push(1)
+                orderIdx.push(tdIdx)
+            } else {
+                // Top-level Const or Static
+                let pcIdx = pendingConstByDecl.at(matchedDecl)
+                let exprHash = if pcIdx != noIdx {
+                    String.from(state.pendingConsts.at(pcIdx).exprHash.view())
+                } else {
+                    String.empty()
+                }
+                let cIdx = topConsts.len()
+                topConsts.push(captureConstSummary(
+                    state,
+                    matchedDecl,
+                    itemIndex,
+                    0,
+                    false,
+                    exprHash.view(),
+                    Vec::<HirTypeId>.withCapacity(0),
+                ))
+                orderKind.push(4)
+                orderIdx.push(cIdx)
+            }
+            continue
+        }
+
+        // 2. Check for top-level Function / Foreign / Example at this itemIndex.
+        var matchedFn = noHirFn
+        for fi in 0..state.fnMetas.len() {
+            let meta = state.fnMetas.at(fi)
+            if meta.moduleId == moduleId && meta.astItemIndex == itemIndex &&
+                !meta.isMethod && !meta.isInterfaceMethod && !meta.isDestroy {
+                matchedFn = fi
+                break
+            }
+        }
+        if matchedFn != noHirFn {
+            let fnSum = captureFnSummary(state, package, matchedFn, Vec::<HirTypeId>.withCapacity(0))
+            if fnSum.visibility == Visibility.Public {
+                expSyms.push(String.from(fnSum.defId.view()))
+                expD.updateField(fnSum.defId.view())
+            } else if fnSum.visibility == Visibility.Package {
+                pkgSyms.push(String.from(fnSum.defId.view()))
+                pkgD.updateField(fnSum.defId.view())
+            } else {
+                prvSyms.push(String.from(fnSum.defId.view()))
+            }
+            let fIdx = topFunctions.len()
+            topFunctions.push(move fnSum)
+            orderKind.push(2)
+            orderIdx.push(fIdx)
+            continue
+        }
+
+        // 3. Check for Impl at this itemIndex.
+        var matchedImpl = noIdx
+        var resolvedImplIdx = noIdx
+        for ri in 0..package.impls.len() {
+            let rImp = package.impls.at(ri)
+            if rImp.moduleId == moduleId && rImp.itemIndex == itemIndex {
+                resolvedImplIdx = ri
+                break
+            }
+        }
+        if resolvedImplIdx != noIdx {
+            // Find matching HirImplRecord in exact occurrence order for this module.
+            var implOcc: USize = 0
+            for ri in 0..resolvedImplIdx {
+                if package.impls.at(ri).moduleId == moduleId {
+                    implOcc += 1
+                }
+            }
+            var seenOcc: USize = 0
+            for hi in 0..state.hir.impls.len() {
+                if state.hir.impls.at(hi).moduleId == moduleId {
+                    if seenOcc == implOcc {
+                        matchedImpl = hi
+                        break
+                    }
+                    seenOcc += 1
+                }
+            }
+        }
+        if matchedImpl != noIdx {
+            let rec = state.hir.impls.at(matchedImpl)
+            let rImp = package.impls.at(resolvedImplIdx)
+            var implParamTypeIds = Vec::<HirTypeId>.withCapacity(rec.genericParams.len())
+            let genParams = captureGenericParams(
+                state.hir,
+                rec.genericParams,
+                Vec::<HirTypeId>.withCapacity(0),
+                mut implParamTypeIds,
+            )
+            let ifaceDefId = if rec.hasInterface && rec.interfaceDecl < state.hir.decls.len() {
+                String.from(state.hir.decls.at(rec.interfaceDecl).defId.view())
+            } else {
+                String.empty()
+            }
+            let targetDefId = if rec.targetDecl != noHirDecl && rec.targetDecl < state.hir.decls.len() {
+                String.from(state.hir.decls.at(rec.targetDecl).defId.view())
+            } else {
+                String.empty()
+            }
+            var methods = Vec::<ModFnSummary>.withCapacity(rec.methods.len())
+            for mi in 0..rec.methods.len() {
+                methods.push(captureFnSummary(state, package, rec.methods.at(mi), implParamTypeIds))
+            }
+            // Capture impl constants
+            var implConsts = Vec::<ModConstSummary>.withCapacity(2)
+            for si in 0..package.symbols.len() {
+                let sym = package.symbols.at(si)
+                if sym.moduleId == moduleId && sym.itemIndex == itemIndex && sym.hasMemberIndex &&
+                    sym.kind == ResolvedSymbolKind.Constant {
+                    let cdId = state.symbolDecls.at(si)
+                    if cdId != noHirDecl && cdId < state.hir.decls.len() {
+                        let pcIdx = pendingConstByDecl.at(cdId)
+                        let eHash = if pcIdx != noIdx {
+                            String.from(state.pendingConsts.at(pcIdx).exprHash.view())
+                        } else {
+                            String.empty()
+                        }
+                        implConsts.push(captureConstSummary(
+                            state,
+                            cdId,
+                            itemIndex,
+                            sym.memberIndex,
+                            true,
+                            eHash.view(),
+                            implParamTypeIds,
+                        ))
+                    }
+                }
+            }
+            // Capture impl associated types
+            var assocs = Vec::<ModAssocTypeSummary>.withCapacity(rImp.associatedTypes.len())
+            for ai in 0..rImp.associatedTypes.len() {
+                let aSymId = rImp.associatedTypes.at(ai)
+                if aSymId < package.symbols.len() && aSymId < state.symbolTypes.len() {
+                    let aSym = package.symbols.at(aSymId)
+                    let aTy = state.symbolTypes.at(aSymId)
+                    assocs.push(ModAssocTypeSummary {
+                        memberIndex: aSym.memberIndex,
+                        name: String.from(aSym.name.view()),
+                        typeSpec: encodeTypeWithParams(state.hir, aTy, implParamTypeIds),
+                    })
+                }
+            }
+            var destroyFn = Vec::<ModFnSummary>.withCapacity(1)
+            if rec.hasDestroy && rec.destroyFn != noHirFn {
+                destroyFn.push(captureFnSummary(state, package, rec.destroyFn, implParamTypeIds))
+            }
+            let iIdx = impls.len()
+            impls.push(ModImplSummary {
+                itemIndex: itemIndex,
+                trusted: rImp.trusted,
+                hasInterface: rec.hasInterface,
+                interfaceDefId: move ifaceDefId,
+                targetDefId: move targetDefId,
+                targetName: String.from(rec.targetName.view()),
+                genericParams: move genParams,
+                targetTypeSpec: encodeTypeWithParams(state.hir, rec.targetType, implParamTypeIds),
+                interfaceTypeSpec: encodeTypeWithParams(state.hir, rec.interfaceType, implParamTypeIds),
+                methods: move methods,
+                consts: move implConsts,
+                assocTypes: move assocs,
+                hasDestroy: rec.hasDestroy,
+                destroyFn: move destroyFn,
+            })
+            orderKind.push(3)
+            orderIdx.push(iIdx)
+        }
+    }
+
+    return ModuleSummary {
+        valid: true,
+        modulePath: String.from(modRef.modulePath.view()),
+        packageName: String.from(modRef.packageName.view()),
+        contentHash: String.from(modRef.sourceHash.view()),
+        targetTriple: String.from(package.rootManifest.target.triple.view()),
+        exportedHash: String.from(expD.finishHex().view().slice(0, 32)),
+        packageVisibleHash: String.from(pkgD.finishHex().view().slice(0, 32)),
+        typeSurfaceHash: String.from(typeSurfaceHash),
+        depsTypeSurfaceHash: String.from(depsTypeSurfaceHash),
+        imports: move imports,
+        exportedSymbols: move expSyms,
+        packageVisibleSymbols: move pkgSyms,
+        privateSymbols: move prvSyms,
+        typeDecls: move typeDecls,
+        topFunctions: move topFunctions,
+        impls: move impls,
+        topConsts: move topConsts,
+        itemOrderKind: move orderKind,
+        itemOrderIdx: move orderIdx,
+    }
+}
+
+// ============================================================================
+// Restore ModuleSummary -> SemaState (Pass 1 & Pass 2, ZERO AST access!)
+// ============================================================================
+
+pub fun prefillSummaryTypeHeaders(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    summary: ModuleSummary,
+    defIdMap: DeclDefIdIndex,
+) {
+    if !canRestoreModuleDetailsFromSummary(defIdMap, summary) {
+        return
+    }
+    for i in 0..summary.typeDecls.len() {
+        let td = summary.typeDecls.at(i)
+        let symKind: ResolvedSymbolKind = if td.kindCode == 1 {
+            .Record
+        } else if td.kindCode == 2 {
+            .Enum
+        } else if td.kindCode == 3 {
+            .Interface
+        } else {
+            .TypeAlias
+        }
+        let symbolId = findTopLevelSymbolAtItem(package, moduleId, td.itemIndex, symKind)
+        if symbolId == noSymbol {
+            continue
+        }
+        let declId = state.symbolDecls.at(symbolId)
+        if declId == noHirDecl {
+            continue
+        }
+        var paramTypeIds = Vec::<HirTypeId>.withCapacity(td.genericParams.len())
+        let genParams = restoreGenericParams(
+            mut state,
+            defIdMap,
+            td.genericParams,
+            Vec::<HirTypeId>.withCapacity(0),
+            mut paramTypeIds,
+        )
+        var target = noHirType
+        if td.kindCode == 4 {
+            target = decodeTypeWithParams(
+                mut state,
+                defIdMap,
+                td.targetTypeSpec.view(),
+                paramTypeIds,
+                td.span,
+            ).unwrapOr(noHirType)
+        }
+        var decl = state.hir.decls.atMut(declId)
+        decl.genericParams = move genParams
+        if td.kindCode == 4 {
+            decl.targetType = target
+        }
+    }
+}
+
+pub fun restoreModuleTypeShellsFromSummary(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    summary: ModuleSummary,
+) {
+    for i in 0..summary.typeDecls.len() {
+        let td = summary.typeDecls.at(i)
+        let symKind: ResolvedSymbolKind = if td.kindCode == 1 {
+            .Record
+        } else if td.kindCode == 2 {
+            .Enum
+        } else if td.kindCode == 3 {
+            .Interface
+        } else {
+            .TypeAlias
+        }
+        let declKind: HirDeclKind = if td.kindCode == 1 {
+            .Struct
+        } else if td.kindCode == 2 {
+            .Enum
+        } else if td.kindCode == 3 {
+            .Interface
+        } else {
+            .TypeAlias
+        }
+        let symbolId = findTopLevelSymbolAtItem(package, moduleId, td.itemIndex, symKind)
+        if symbolId == noSymbol {
+            continue
+        }
+        let symbol = package.symbols.at(symbolId)
+        var decl = newDeclForSymbol(symbol, td.span, declKind)
+        decl.defId = String.from(td.defId.view())
+        let declId = pushDecl(mut state, moduleId, td.itemIndex, move decl)
+        state.symbolDecls.atMut(symbolId) = declId
+    }
+}
+
+fun validateGenericParamsSpecs(defIdMap: DeclDefIdIndex, params: Vec<ModGenericParamSummary>) -> Bool {
+    for i in 0..params.len() {
+        let g = params.at(i)
+        if g.kindCode == 1 && g.hasType && !validateTypeSpecDepth(defIdMap, g.typeSpec.view(), 0) {
+            return false
+        }
+        if g.hasDefault && !validateTypeSpecDepth(defIdMap, g.defaultTypeSpec.view(), 0) {
+            return false
+        }
+        for bi in 0..g.boundTypeSpecs.len() {
+            if !validateTypeSpecDepth(defIdMap, g.boundTypeSpecs.at(bi).view(), 0) {
+                return false
+            }
+        }
+        if g.fnSignatureTypeSpec.len() > 0 &&
+            !validateTypeSpecDepth(defIdMap, g.fnSignatureTypeSpec.view(), 0) {
+            return false
+        }
+    }
+    return true
+}
+
+fun validateFnSpecs(defIdMap: DeclDefIdIndex, f: ModFnSummary) -> Bool {
+    if !validateGenericParamsSpecs(defIdMap, f.genericParams) {
+        return false
+    }
+    for pi in 0..f.params.len() {
+        if !validateTypeSpecDepth(defIdMap, f.params.at(pi).typeSpec.view(), 0) {
+            return false
+        }
+    }
+    if !validateTypeSpecDepth(defIdMap, f.returnTypeSpec.view(), 0) {
+        return false
+    }
+    return true
+}
+
+fun validateConstSpecs(defIdMap: DeclDefIdIndex, c: ModConstSummary) -> Bool {
+    if !validateTypeSpecDepth(defIdMap, c.typeSpec.view(), 0) {
+        return false
+    }
+    if c.hasLiteralValue && c.litTypeSpec.len() > 0 &&
+        !validateTypeSpecDepth(defIdMap, c.litTypeSpec.view(), 0) {
+        return false
+    }
+    return true
+}
+
+pub fun canRestoreModuleDetailsFromSummary(defIdMap: DeclDefIdIndex, summary: ModuleSummary) -> Bool {
+    if !summary.valid {
+        return false
+    }
+    if summary.itemOrderKind.len() != summary.itemOrderIdx.len() {
+        return false
+    }
+    for i in 0..summary.typeDecls.len() {
+        let td = summary.typeDecls.at(i)
+        if !validateGenericParamsSpecs(defIdMap, td.genericParams) { return false }
+        for fi in 0..td.fields.len() {
+            if !validateTypeSpecDepth(defIdMap, td.fields.at(fi).typeSpec.view(), 0) { return false }
+        }
+        for vi in 0..td.variants.len() {
+            let v = td.variants.at(vi)
+            for vfi in 0..v.fields.len() {
+                if !validateTypeSpecDepth(defIdMap, v.fields.at(vfi).typeSpec.view(), 0) { return false }
+            }
+        }
+        for imi in 0..td.interfaceMethods.len() {
+            if !validateFnSpecs(defIdMap, td.interfaceMethods.at(imi)) { return false }
+        }
+        for si in 0..td.supertraitDefIds.len() {
+            if defIdMap.get(td.supertraitDefIds.at(si).view()) == noHirDecl { return false }
+        }
+        if td.kindCode == 4 && !validateTypeSpecDepth(defIdMap, td.targetTypeSpec.view(), 0) {
+            return false
+        }
+    }
+    for i in 0..summary.topFunctions.len() {
+        if !validateFnSpecs(defIdMap, summary.topFunctions.at(i)) { return false }
+    }
+    for i in 0..summary.impls.len() {
+        let imp = summary.impls.at(i)
+        if imp.hasInterface && imp.interfaceDefId.len() > 0 &&
+            defIdMap.get(imp.interfaceDefId.view()) == noHirDecl {
+            return false
+        }
+        if imp.targetDefId.len() > 0 && defIdMap.get(imp.targetDefId.view()) == noHirDecl {
+            return false
+        }
+        if !validateGenericParamsSpecs(defIdMap, imp.genericParams) { return false }
+        if !validateTypeSpecDepth(defIdMap, imp.targetTypeSpec.view(), 0) { return false }
+        if !validateTypeSpecDepth(defIdMap, imp.interfaceTypeSpec.view(), 0) { return false }
+        for mi in 0..imp.methods.len() {
+            if !validateFnSpecs(defIdMap, imp.methods.at(mi)) { return false }
+        }
+        for ci in 0..imp.consts.len() {
+            if !validateConstSpecs(defIdMap, imp.consts.at(ci)) { return false }
+        }
+        for ai in 0..imp.assocTypes.len() {
+            if !validateTypeSpecDepth(defIdMap, imp.assocTypes.at(ai).typeSpec.view(), 0) { return false }
+        }
+        for di in 0..imp.destroyFn.len() {
+            if !validateFnSpecs(defIdMap, imp.destroyFn.at(di)) { return false }
+        }
+    }
+    for i in 0..summary.topConsts.len() {
+        if !validateConstSpecs(defIdMap, summary.topConsts.at(i)) { return false }
+    }
+    return true
+}
+
+fun restoreAnnotations(anns: Vec<ModAnnotationSummary>) -> Vec<HirAnnotation> {
+    var out = Vec::<HirAnnotation>.withCapacity(anns.len())
+    for i in 0..anns.len() {
+        let a = anns.at(i)
+        out.push(HirAnnotation {
+            kind: u8ToAnnKind(a.kindCode),
+            span: a.span,
+            name: String.from(a.name.view()),
+            arguments: cloneStringArray(a.arguments),
+        })
+    }
+    return move out
+}
+
+fun restoreGenericParams(
+    mut state: SemaState,
+    defIdMap: DeclDefIdIndex,
+    summaries: Vec<ModGenericParamSummary>,
+    outerParamTypeIds: Vec<HirTypeId>,
+    mut outCombinedParamTypeIds: Vec<HirTypeId>,
+) -> Vec<HirGenericParam> {
+    // Pass A: allocate fresh Inferred placeholders (or reuse outer impl param slots).
+    var ownTypeIds = Vec::<HirTypeId>.withCapacity(summaries.len())
+    for i in 0..summaries.len() {
+        let g = summaries.at(i)
+        if g.kindCode == 0 {
+            if g.typeSpec.view().startsWith("$P") {
+                match parseU64Dig(g.typeSpec.view().dropFirst(2)) {
+                    Some(slot) => {
+                        let idx = slot as USize
+                        if idx < outerParamTypeIds.len() {
+                            ownTypeIds.push(outerParamTypeIds.at(idx))
+                            continue
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let fresh = freshInferredType(mut state, g.span)
+            ownTypeIds.push(fresh)
+            outCombinedParamTypeIds.push(fresh)
+        } else {
+            ownTypeIds.push(noHirType)
+        }
+    }
+    // Pass B: decode defaults, const types, bounds, and fn signature types.
+    var out = Vec::<HirGenericParam>.withCapacity(summaries.len())
+    for i in 0..summaries.len() {
+        let g = summaries.at(i)
+        var typeId = ownTypeIds.at(i)
+        if g.kindCode == 1 && g.hasType && g.typeSpec.len() > 0 {
+            typeId = decodeTypeWithParams(
+                mut state,
+                defIdMap,
+                g.typeSpec.view(),
+                outCombinedParamTypeIds,
+                g.span,
+            ).unwrapOr(noHirType)
+        }
+        var defType = noHirType
+        if g.hasDefault && g.defaultTypeSpec.len() > 0 {
+            defType = decodeTypeWithParams(
+                mut state,
+                defIdMap,
+                g.defaultTypeSpec.view(),
+                outCombinedParamTypeIds,
+                g.span,
+            ).unwrapOr(noHirType)
+        }
+        var boundTypes = Vec::<HirTypeId>.withCapacity(g.bounds.len())
+        for bi in 0..g.boundTypeSpecs.len() {
+            let bt = decodeTypeWithParams(
+                mut state,
+                defIdMap,
+                g.boundTypeSpecs.at(bi).view(),
+                outCombinedParamTypeIds,
+                g.span,
+            ).unwrapOr(noHirType)
+            boundTypes.push(bt)
+        }
+        while boundTypes.len() < g.bounds.len() {
+            boundTypes.push(noHirType)
+        }
+        var fnSigType = noHirType
+        if g.fnSignatureTypeSpec.len() > 0 {
+            fnSigType = decodeTypeWithParams(
+                mut state,
+                defIdMap,
+                g.fnSignatureTypeSpec.view(),
+                outCombinedParamTypeIds,
+                g.span,
+            ).unwrapOr(noHirType)
+        }
+        var fnAcc = Vec::<HirAccessMode>.withCapacity(g.fnParamAccess.len())
+        for ai in 0..g.fnParamAccess.len() {
+            fnAcc.push(u8ToAccess(g.fnParamAccess.at(ai)))
+        }
+        out.push(HirGenericParam {
+            span: g.span,
+            name: String.from(g.name.view()),
+            kind: if g.kindCode == 1 { .Const } else { .Type },
+            hasType: g.hasType,
+            typeId: typeId,
+            hasDefault: g.hasDefault,
+            defaultType: defType,
+            bounds: cloneStringArray(g.bounds),
+            boundTypes: move boundTypes,
+            fnSignatureType: fnSigType,
+            fnParamAccess: move fnAcc,
+        })
+    }
+    return move out
+}
+
+fun restoreFnSummaryIntoState(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    defIdMap: DeclDefIdIndex,
+    moduleId: ModuleId,
+    f: ModFnSummary,
+    symbolId: SymbolId,
+    ownerDecl: HirDeclId,
+    interfaceDecl: HirDeclId,
+    receiverTypeArg: HirTypeId,
+    outerParamTypeIds: Vec<HirTypeId>,
+) -> HirFnId {
+    var combinedParams = cloneTypeIds(outerParamTypeIds)
+    let genParams = restoreGenericParams(
+        mut state,
+        defIdMap,
+        f.genericParams,
+        outerParamTypeIds,
+        mut combinedParams,
+    )
+    var params = Vec::<HirParam>.withCapacity(f.params.len())
+    var paramLocals = Vec::<HirLocalInfo>.withCapacity(f.params.len())
+    var paramNames = Vec::<String>.withCapacity(f.params.len())
+    var paramTypes = Vec::<HirTypeId>.withCapacity(f.params.len())
+    var paramAccesses = Vec::<HirAccessMode>.withCapacity(f.params.len())
+    for pi in 0..f.params.len() {
+        let p = f.params.at(pi)
+        let pType = decodeTypeWithParams(
+            mut state,
+            defIdMap,
+            p.typeSpec.view(),
+            combinedParams,
+            p.span,
+        ).unwrapOr(unitHirTypeId(mut state, p.span))
+        let acc = u8ToAccess(p.accessCode)
+        let isMut = acc == HirAccessMode.ReadWrite || acc == HirAccessMode.Move
+        let localInfo = HirLocalInfo {
+            id: pi,
+            name: String.from(p.name.view()),
+            typeId: pType,
+            isMutable: isMut,
+            isParam: true,
+            isSelf: p.isSelf,
+            access: acc,
+            viewKind: typeViewKind(state, pType),
+            span: p.span,
+        }
+        var pat = emptyHirPattern(noHirPattern, p.span, pType, .Binding)
+        pat.name = String.from(p.name.view())
+        pat.isMutable = isMut
+        pat.localId = pi
+        let patId = state.hir.addPattern(move pat)
+        params.push(HirParam {
+            span: p.span,
+            localId: pi,
+            name: String.from(p.name.view()),
+            pattern: patId,
+            typeId: pType,
+            access: acc,
+            isSelf: p.isSelf,
+        })
+        paramLocals.push(move localInfo)
+        paramNames.push(String.from(p.name.view()))
+        paramTypes.push(pType)
+        paramAccesses.push(acc)
+    }
+    let retType = decodeTypeWithParams(
+        mut state,
+        defIdMap,
+        f.returnTypeSpec.view(),
+        combinedParams,
+        f.span,
+    ).unwrapOr(unitHirTypeId(mut state, f.span))
+    var srcs = Vec::<HirSourcePath>.withCapacity(f.returnSources.len())
+    for si in 0..f.returnSources.len() {
+        let s = f.returnSources.at(si)
+        var segs = Vec::<HirSourceSegment>.withCapacity(s.fieldNames.len())
+        for fi in 0..s.fieldNames.len() {
+            let fIdx = if fi < s.fieldIndices.len() { s.fieldIndices.at(fi) } else { 0 }
+            segs.push(HirSourceSegment {
+                name: String.from(s.fieldNames.at(fi).view()),
+                fieldIndex: fIdx,
+            })
+        }
+        srcs.push(HirSourcePath {
+            hasParameter: s.hasParameter,
+            parameterIndex: s.parameterIndex,
+            isSelf: s.isSelf,
+            fields: move segs,
+            span: s.span,
+        })
+    }
+    let anns = restoreAnnotations(f.annotations)
+    let abi = u8ToAbi(f.abiCode)
+    let trustLvl = u8ToTrust(f.trustCode)
+    let retMode = u8ToRetMode(f.returnModeCode)
+
+    // Keep uniqueFunctionNames and exampleCounter synchronized deterministically.
+    var llvmSym = String.empty()
+    if f.isExample {
+        llvmSym = makeExampleLlvmSymbol(mut state, f.name.view())
+    } else if f.hasExportedSymbol && f.exportedSymbol.len() > 0 {
+        llvmSym = String.from(f.exportedSymbol.view())
+    } else if abi == HirAbi.C {
+        llvmSym = String.from(f.name.view())
+    } else {
+        llvmSym = makeLlvmSymbol(mut state, f.qualifiedName.view())
+    }
+
+    var bodyId = noHirBody
+    if f.hasBody {
+        bodyId = state.hir.addBody(HirBody {
+            id: noHirBody,
+            span: f.span,
+            statements: Vec::<HirStmt>.withCapacity(8),
+            hasTail: false,
+            tailExpr: noHirExpr,
+        })
+    }
+    let fnId = state.hir.addFunction(HirFunction {
+        id: noHirFn,
+        span: f.span,
+        moduleId: moduleId,
+        symbolId: symbolId,
+        defId: String.from(f.defId.view()),
+        instanceId: String.from(f.defId.view()),
+        name: String.from(f.name.view()),
+        qualifiedName: String.from(f.qualifiedName.view()),
+        llvmSymbol: move llvmSym,
+        visibility: f.visibility,
+        genericParams: move genParams,
+        params: move params,
+        locals: move paramLocals,
+        returnType: retType,
+        hasBody: f.hasBody,
+        bodyId: bodyId,
+        abi: abi,
+        trustLevel: trustLvl,
+        effects: effectNone,
+        isAsync: f.isAsync,
+        isExtern: f.isExtern,
+        isConst: f.isConst,
+        isMethod: f.isMethod,
+        isInterfaceMethod: f.isInterfaceMethod,
+        isExample: f.isExample,
+        isDestroy: f.isDestroy,
+        hasExportedSymbol: f.hasExportedSymbol,
+        exportedSymbol: String.from(f.exportedSymbol.view()),
+        returnMode: retMode,
+        hasExplicitFrom: f.hasExplicitFrom,
+        returnSources: move srcs,
+        annotations: cloneHirAnnotations(anns),
+        receiverDeclId: ownerDecl,
+        closureCaptureCount: 0,
+    })
+    let recvAcc = u8ToAccess(f.receiverAccessCode)
+    state.fnMetas.push(FnMeta {
+        fnId: fnId,
+        symbolId: symbolId,
+        moduleId: moduleId,
+        modulePath: String.from(state.currentModulePath.view()),
+        packageName: String.from(state.currentPackageName.view()),
+        defId: String.from(f.defId.view()),
+        instanceId: String.from(f.defId.view()),
+        baseDefId: String.from(f.defId.view()),
+        name: String.from(f.name.view()),
+        qualifiedName: String.from(f.qualifiedName.view()),
+        isExtern: f.isExtern,
+        isMethod: f.isMethod,
+        isInterfaceMethod: f.isInterfaceMethod,
+        isDestroy: f.isDestroy,
+        isExample: f.isExample,
+        isConst: f.isConst,
+        isAsync: f.isAsync,
+        abi: abi,
+        genericParams: cloneHirGenericParams(state.hir.functions.at(fnId).genericParams),
+        paramTypes: cloneTypeIds(paramTypes),
+        paramNames: cloneStringArray(paramNames),
+        paramAccess: cloneHirAccessModes(paramAccesses),
+        returnType: retType,
+        returnMode: retMode,
+        hasExplicitFrom: f.hasExplicitFrom,
+        returnSources: cloneSourcePaths(state.hir.functions.at(fnId).returnSources),
+        directEffects: effectNone,
+        trustLevel: trustLvl,
+        annotations: cloneHirAnnotations(anns),
+        span: f.span,
+        ownerDecl: ownerDecl,
+        interfaceDecl: interfaceDecl,
+        receiverType: receiverTypeArg,
+        receiverAccess: recvAcc,
+        hasBody: f.hasBody,
+        bodyId: bodyId,
+        astBlockId: noBlock,
+        astItemIndex: f.itemIndex,
+        astMemberIndex: f.memberIndex,
+        bodyHash: String.from(f.bodyHash.view()),
+        bodyStartByte: f.bodyStartByte,
+        bodyEndByte: f.bodyEndByte,
+        calls: Vec::<HirFnId>.withCapacity(4),
+        callSpans: Vec::<Span>.withCapacity(4),
+        effectExprs: Vec::<HirExprId>.withCapacity(0),
+        externalCalls: Vec::<String>.withCapacity(2),
+        directEffectSpans: Vec::<Span>.withCapacity(2),
+        directEffectBits: Vec::<HirEffectBits>.withCapacity(2),
+        depMethodLookups: Vec::<String>.withCapacity(0),
+        depTraitChecks: Vec::<String>.withCapacity(0),
+        depNameLookups: Vec::<String>.withCapacity(0),
+        depMonoIndices: Vec::<USize>.withCapacity(0),
+        depConsts: Vec::<HirDeclId>.withCapacity(0),
+        depLayouts: Vec::<HirDeclId>.withCapacity(0),
+        depFuncRefs: Vec::<HirFnId>.withCapacity(0),
+        hasClosures: false,
+        callsRequiresContract: false,
+        contractChecked: false,
+    })
+    if symbolId != noSymbol && symbolId < state.symbolFns.len() {
+        state.symbolFns.atMut(symbolId) = fnId
+    }
+    if (f.isMethod || f.isInterfaceMethod) && !f.isDestroy {
+        let bucket = methodBucket(f.name.view())
+        state.methodBuckets.atMut(bucket).push(state.methods.len())
+        state.methods.push(MethodInfo {
+            ownerDecl: ownerDecl,
+            interfaceDecl: interfaceDecl,
+            name: String.from(f.name.view()),
+            fnId: fnId,
+            symbolId: symbolId,
+            receiverType: receiverTypeArg,
+            receiverAccess: recvAcc,
+            isInterfaceMethod: f.isInterfaceMethod,
+            genericParams: cloneHirGenericParams(state.hir.functions.at(fnId).genericParams),
+            paramTypes: cloneTypeIds(paramTypes),
+            returnType: retType,
+            returnMode: retMode,
+            hasExplicitFrom: f.hasExplicitFrom,
+            span: f.span,
+        })
+    }
+    if f.hasBody {
+        state.pendingBodies.push(PendingBody {
+            fnId: fnId,
+            moduleId: moduleId,
+            blockId: noBlock,
+            isExample: f.isExample,
+            astItemIndex: f.itemIndex,
+            astMemberIndex: f.memberIndex,
+            isMethod: f.isMethod,
+            isInterfaceMethod: f.isInterfaceMethod,
+            isDestroy: f.isDestroy,
+        })
+    }
+    if symbolId != noSymbol && !f.isDestroy && !f.isExample {
+        let sym = package.symbols.at(symbolId)
+        var fnDecl = newDeclForSymbol(sym, f.span, .Function)
+        fnDecl.fnId = fnId
+        fnDecl.defId = String.from(f.defId.view())
+        fnDecl.annotations = cloneHirAnnotations(anns)
+        let fnDeclId = pushDecl(mut state, moduleId, f.itemIndex, move fnDecl)
+        state.symbolDecls.atMut(symbolId) = fnDeclId
+    }
+    return fnId
+}
+
+fun buildCachedLiteral(
+    mut state: SemaState,
+    defIdMap: DeclDefIdIndex,
+    c: ModConstSummary,
+    outerParamTypeIds: Vec<HirTypeId>,
+) -> HirConstValue {
+    var cv = emptyHirConstValue()
+    cv.kind = u8ToConstKind(c.litKindCode)
+    cv.boolValue = c.litBool
+    cv.intValue = c.litInt
+    cv.uintValue = c.litUint
+    if cv.kind == HirConstKind.Float && c.litFloatText.len() > 0 {
+        cv.floatValue = parseF64(c.litFloatText.view()).unwrapOr(0.0)
+    }
+    cv.charValue = c.litChar
+    cv.stringValue = String.from(c.litString.view())
+    if c.litTypeSpec.len() > 0 {
+        cv.typeId = decodeTypeWithParams(
+            mut state,
+            defIdMap,
+            c.litTypeSpec.view(),
+            outerParamTypeIds,
+            c.span,
+        ).unwrapOr(noHirType)
+    }
+    return move cv
+}
+
+fun restoreConstSummaryIntoState(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    defIdMap: DeclDefIdIndex,
+    moduleId: ModuleId,
+    c: ModConstSummary,
+    ownerDecl: HirDeclId,
+    outerParamTypeIds: Vec<HirTypeId>,
+) {
+    let symbolId = if c.isImplConst {
+        findMemberSymbolAtItem(package, moduleId, c.itemIndex, c.memberIndex, .Constant)
+    } else {
+        let sk: ResolvedSymbolKind = if c.isStatic { .Static } else { .Constant }
+        findTopLevelSymbolAtItem(package, moduleId, c.itemIndex, sk)
+    }
+    if symbolId == noSymbol {
+        return
+    }
+    let declType = if c.typeSpec.len() > 0 {
+        decodeTypeWithParams(
+            mut state,
+            defIdMap,
+            c.typeSpec.view(),
+            outerParamTypeIds,
+            c.span,
+        ).unwrapOr(freshInferredType(mut state, c.span))
+    } else {
+        freshInferredType(mut state, c.span)
+    }
+    let sym = package.symbols.at(symbolId)
+    let dk: HirDeclKind = if c.isStatic { .Static } else { .Const }
+    var decl = newDeclForSymbol(sym, c.span, dk)
+    decl.defId = String.from(c.defId.view())
+    decl.targetType = declType
+    decl.annotations = restoreAnnotations(c.annotations)
+    let declId = pushDecl(mut state, moduleId, c.itemIndex, move decl)
+    state.symbolDecls.atMut(symbolId) = declId
+    if c.isImplConst {
+        state.memberDecls.push(MemberDeclInfo {
+            ownerDecl: ownerDecl,
+            name: String.from(sym.name.view()),
+            declId: declId,
+            symbolId: symbolId,
+        })
+    }
+    let cachedLit = if c.hasLiteralValue {
+        buildCachedLiteral(mut state, defIdMap, c, outerParamTypeIds)
+    } else {
+        emptyHirConstValue()
+    }
+    state.pendingConsts.push(PendingConst {
+        declId: declId,
+        moduleId: moduleId,
+        exprNode: noNode,
+        declaredType: declType,
+        isStatic: c.isStatic,
+        astItemIndex: c.itemIndex,
+        astMemberIndex: c.memberIndex,
+        isImplConst: c.isImplConst,
+        exprHash: String.from(c.exprHash.view()),
+        hasCachedLiteral: c.hasLiteralValue,
+        cachedLiteral: move cachedLit,
+    })
+}
+
+pub fun restoreModuleDetailsFromSummary(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    summary: ModuleSummary,
+    defIdMap: DeclDefIdIndex,
+) -> USize {
+    var restoredDecls: USize = 0
+    for oi in 0..summary.itemOrderKind.len() {
+        let kind = summary.itemOrderKind.at(oi)
+        let idx = summary.itemOrderIdx.at(oi)
+        if kind == 1 && idx < summary.typeDecls.len() {
+            let td = summary.typeDecls.at(idx)
+            let symKind: ResolvedSymbolKind = if td.kindCode == 1 {
+                .Record
+            } else if td.kindCode == 2 {
+                .Enum
+            } else if td.kindCode == 3 {
+                .Interface
+            } else {
+                .TypeAlias
+            }
+            let symbolId = findTopLevelSymbolAtItem(package, moduleId, td.itemIndex, symKind)
+            if symbolId == noSymbol {
+                continue
+            }
+            let declId = state.symbolDecls.at(symbolId)
+            if declId == noHirDecl {
+                continue
+            }
+            var paramTypeIds = Vec::<HirTypeId>.withCapacity(td.genericParams.len())
+            let genParams = restoreGenericParams(
+                mut state,
+                defIdMap,
+                td.genericParams,
+                Vec::<HirTypeId>.withCapacity(0),
+                mut paramTypeIds,
+            )
+            if td.kindCode == 1 {
+                var fields = Vec::<HirFieldDecl>.withCapacity(td.fields.len())
+                for fi in 0..td.fields.len() {
+                    let f = td.fields.at(fi)
+                    let ft = decodeTypeWithParams(
+                        mut state,
+                        defIdMap,
+                        f.typeSpec.view(),
+                        paramTypeIds,
+                        f.span,
+                    ).unwrapOr(unitHirTypeId(mut state, f.span))
+                    fields.push(HirFieldDecl {
+                        span: f.span,
+                        name: String.from(f.name.view()),
+                        typeId: ft,
+                        index: f.index,
+                        visibility: f.visibility,
+                    })
+                }
+                let anns = restoreAnnotations(td.annotations)
+                var decl = state.hir.decls.atMut(declId)
+                decl.genericParams = move genParams
+                decl.fields = move fields
+                decl.viewKind = u8ToView(td.viewKindCode)
+                decl.isCopy = td.isCopy
+                decl.layoutKind = u8ToLayout(td.layoutKindCode)
+                decl.alignBytes = td.alignBytes
+                decl.annotations = move anns
+                restoredDecls += 1
+            } else if td.kindCode == 2 {
+                var variants = Vec::<HirVariantDecl>.withCapacity(td.variants.len())
+                for vi in 0..td.variants.len() {
+                    let v = td.variants.at(vi)
+                    var vFields = Vec::<HirFieldDecl>.withCapacity(v.fields.len())
+                    for vfi in 0..v.fields.len() {
+                        let vf = v.fields.at(vfi)
+                        let ft = decodeTypeWithParams(
+                            mut state,
+                            defIdMap,
+                            vf.typeSpec.view(),
+                            paramTypeIds,
+                            vf.span,
+                        ).unwrapOr(unitHirTypeId(mut state, vf.span))
+                        vFields.push(HirFieldDecl {
+                            span: vf.span,
+                            name: String.from(vf.name.view()),
+                            typeId: ft,
+                            index: vf.index,
+                            visibility: vf.visibility,
+                        })
+                    }
+                    variants.push(HirVariantDecl {
+                        span: v.span,
+                        name: String.from(v.name.view()),
+                        discriminant: U32.truncate(vi),
+                        fields: move vFields,
+                    })
+                    let varSym = findMemberSymbolAtItem(
+                        package,
+                        moduleId,
+                        td.itemIndex,
+                        vi,
+                        .EnumVariant,
+                    )
+                    if varSym != noSymbol {
+                        state.symbolVariantParent.atMut(varSym) = declId
+                        state.symbolVariantIndex.atMut(varSym) = vi
+                        state.symbolDecls.atMut(varSym) = declId
+                    }
+                }
+                let anns = restoreAnnotations(td.annotations)
+                var decl = state.hir.decls.atMut(declId)
+                decl.genericParams = move genParams
+                decl.variants = move variants
+                decl.isCopy = td.isCopy
+                decl.layoutKind = u8ToLayout(td.layoutKindCode)
+                decl.alignBytes = td.alignBytes
+                decl.annotations = move anns
+                restoredDecls += 1
+            } else if td.kindCode == 3 {
+                var selfArgs = Vec::<HirGenericArg>.withCapacity(genParams.len())
+                for gi in 0..genParams.len() {
+                    let gp = genParams.at(gi)
+                    selfArgs.push(HirGenericArg {
+                        kind: if gp.kind == .Const { .ConstInt } else { .Type },
+                        typeId: gp.typeId,
+                        intValue: 0,
+                        boolValue: false,
+                        stringValue: String.empty(),
+                    })
+                }
+                let selfType = makeNamedType(mut state, declId, selfArgs, td.span)
+                var methodIds = Vec::<HirFnId>.withCapacity(td.interfaceMethods.len())
+                for imi in 0..td.interfaceMethods.len() {
+                    let im = td.interfaceMethods.at(imi)
+                    let memSym = findMemberSymbolAtItem(
+                        package,
+                        moduleId,
+                        td.itemIndex,
+                        im.memberIndex,
+                        .Method,
+                    )
+                    let fnId = restoreFnSummaryIntoState(
+                        mut state,
+                        package,
+                        defIdMap,
+                        moduleId,
+                        im,
+                        memSym,
+                        declId,
+                        declId,
+                        selfType,
+                        paramTypeIds,
+                    )
+                    methodIds.push(fnId)
+                    restoredDecls += 1
+                }
+                var superDecls = Vec::<HirDeclId>.withCapacity(td.supertraitDefIds.len())
+                for si in 0..td.supertraitDefIds.len() {
+                    let sd = defIdMap.get(td.supertraitDefIds.at(si).view())
+                    if sd != noHirDecl && sd != declId {
+                        superDecls.push(sd)
+                    }
+                }
+                var decl = state.hir.decls.atMut(declId)
+                decl.genericParams = move genParams
+                decl.interfaceMethods = move methodIds
+                decl.supertraits = move superDecls
+                restoredDecls += 1
+            } else {
+                // TypeAlias
+                let target = decodeTypeWithParams(
+                    mut state,
+                    defIdMap,
+                    td.targetTypeSpec.view(),
+                    paramTypeIds,
+                    td.span,
+                ).unwrapOr(noHirType)
+                let sym = package.symbols.at(symbolId)
+                var decl = state.hir.decls.atMut(declId)
+                decl.genericParams = move genParams
+                decl.targetType = target
+                if sym.builtinRole == HirBuiltinTypeRole.Buffer {
+                    decl.builtinRole = .Buffer
+                }
+                restoredDecls += 1
+            }
+        } else if kind == 2 && idx < summary.topFunctions.len() {
+            let f = summary.topFunctions.at(idx)
+            if f.isExample {
+                let modEntry = package.modules.at(moduleId)
+                if modEntry.isTest || modEntry.packageName.view() == package.rootPackage.view() {
+                    let fnId = restoreFnSummaryIntoState(
+                        mut state,
+                        package,
+                        defIdMap,
+                        moduleId,
+                        f,
+                        noSymbol,
+                        noHirDecl,
+                        noHirDecl,
+                        noHirType,
+                        Vec::<HirTypeId>.withCapacity(0),
+                    )
+                    if state.buildTestHarness {
+                        let llvmSym = String.from(state.hir.functions.at(fnId).llvmSymbol.view())
+                        state.examples.push(HirExampleEntry {
+                            name: String.from(f.name.view()),
+                            modulePath: String.from(state.currentModulePath.view()),
+                            llvmSymbol: move llvmSym,
+                            fnId: fnId,
+                            span: f.span,
+                        })
+                    }
+                    restoredDecls += 1
+                }
+            } else {
+                let symId = findTopLevelSymbolAtItem(package, moduleId, f.itemIndex, .Function)
+                if symId != noSymbol {
+                    let _ = restoreFnSummaryIntoState(
+                        mut state,
+                        package,
+                        defIdMap,
+                        moduleId,
+                        f,
+                        symId,
+                        noHirDecl,
+                        noHirDecl,
+                        noHirType,
+                        Vec::<HirTypeId>.withCapacity(0),
+                    )
+                    restoredDecls += 1
+                }
+            }
+        } else if kind == 3 && idx < summary.impls.len() {
+            let imp = summary.impls.at(idx)
+            let targetDecl = if imp.targetDefId.len() > 0 {
+                defIdMap.get(imp.targetDefId.view())
+            } else {
+                noHirDecl
+            }
+            let interfaceDecl = if imp.hasInterface && imp.interfaceDefId.len() > 0 {
+                defIdMap.get(imp.interfaceDefId.view())
+            } else {
+                noHirDecl
+            }
+            var implParamTypeIds = Vec::<HirTypeId>.withCapacity(imp.genericParams.len())
+            let genParams = restoreGenericParams(
+                mut state,
+                defIdMap,
+                imp.genericParams,
+                Vec::<HirTypeId>.withCapacity(0),
+                mut implParamTypeIds,
+            )
+            let span = zeroSpan(package.modules.at(moduleId).fileId)
+            let targetType = decodeTypeWithParams(
+                mut state,
+                defIdMap,
+                imp.targetTypeSpec.view(),
+                implParamTypeIds,
+                span,
+            ).unwrapOr(noHirType)
+            let interfaceType = decodeTypeWithParams(
+                mut state,
+                defIdMap,
+                imp.interfaceTypeSpec.view(),
+                implParamTypeIds,
+                span,
+            ).unwrapOr(noHirType)
+
+            var methodIds = Vec::<HirFnId>.withCapacity(imp.methods.len())
+            for mi in 0..imp.methods.len() {
+                let m = imp.methods.at(mi)
+                let memSym = findMemberSymbolAtItem(
+                    package,
+                    moduleId,
+                    imp.itemIndex,
+                    m.memberIndex,
+                    .Method,
+                )
+                let fnId = restoreFnSummaryIntoState(
+                    mut state,
+                    package,
+                    defIdMap,
+                    moduleId,
+                    m,
+                    memSym,
+                    targetDecl,
+                    interfaceDecl,
+                    targetType,
+                    implParamTypeIds,
+                )
+                methodIds.push(fnId)
+                restoredDecls += 1
+            }
+            for ci in 0..imp.consts.len() {
+                restoreConstSummaryIntoState(
+                    mut state,
+                    package,
+                    defIdMap,
+                    moduleId,
+                    imp.consts.at(ci),
+                    targetDecl,
+                    implParamTypeIds,
+                )
+                restoredDecls += 1
+            }
+            for ai in 0..imp.assocTypes.len() {
+                let a = imp.assocTypes.at(ai)
+                let memSym = findMemberSymbolAtItem(
+                    package,
+                    moduleId,
+                    imp.itemIndex,
+                    a.memberIndex,
+                    .AssociatedType,
+                )
+                if memSym != noSymbol {
+                    let aTy = decodeTypeWithParams(
+                        mut state,
+                        defIdMap,
+                        a.typeSpec.view(),
+                        implParamTypeIds,
+                        span,
+                    ).unwrapOr(noHirType)
+                    state.symbolTypes.atMut(memSym) = aTy
+                }
+            }
+            var destroyFnId = noHirFn
+            if imp.hasDestroy && imp.destroyFn.len() > 0 {
+                destroyFnId = restoreFnSummaryIntoState(
+                    mut state,
+                    package,
+                    defIdMap,
+                    moduleId,
+                    imp.destroyFn.at(0),
+                    noSymbol,
+                    targetDecl,
+                    noHirDecl,
+                    targetType,
+                    implParamTypeIds,
+                )
+                restoredDecls += 1
+            }
+            let _ = state.hir.addImpl(HirImplRecord {
+                moduleId: moduleId,
+                targetType: targetType,
+                interfaceType: interfaceType,
+                genericParams: move genParams,
+                hasInterface: interfaceDecl != noHirDecl,
+                interfaceDecl: interfaceDecl,
+                targetDecl: targetDecl,
+                targetName: String.from(imp.targetName.view()),
+                methods: move methodIds,
+                hasDestroy: imp.hasDestroy && destroyFnId != noHirFn,
+                destroyFn: destroyFnId,
+            })
+            if imp.hasDestroy && destroyFnId != noHirFn && targetDecl != noHirDecl &&
+                targetDecl < state.hir.decls.len() {
+                var tDecl = state.hir.decls.atMut(targetDecl)
+                tDecl.hasDestroyFn = true
+                tDecl.destroyFnId = destroyFnId
+            }
+        } else if kind == 4 && idx < summary.topConsts.len() {
+            restoreConstSummaryIntoState(
+                mut state,
+                package,
+                defIdMap,
+                moduleId,
+                summary.topConsts.at(idx),
+                noHirDecl,
+                Vec::<HirTypeId>.withCapacity(0),
+            )
+            restoredDecls += 1
+        }
+    }
+    return restoredDecls
+}

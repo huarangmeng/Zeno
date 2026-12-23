@@ -18,6 +18,7 @@ use zeno.resolve.types.{
 }
 
 use zeno.resolve.declIndex.collectItemPlans
+use zeno.resolve.fileSummary.{findFileDeclSummary, itemPlansFromFileSummary}
 pub fun builtinRoleFor(modulePath: Text, name: Text) -> HirBuiltinTypeRole {
     if modulePath == "core.ffi" &&
         (name == "CPointer" || name == "CConstPointer" || name == "CFunction" ||
@@ -238,10 +239,17 @@ pub fun buildSymbolTable(
     while moduleId < count {
         let modulePath = String.from(modules.at(moduleId).module.modulePath.view())
         let packageName = String.from(modules.at(moduleId).module.packageName.view())
-        let plans = collectItemPlans(
-            modules.at(moduleId).module.ast,
-            modules.at(moduleId).module.arena,
-        )
+        let plans = if modules.at(moduleId).module.parsed {
+            collectItemPlans(
+                modules.at(moduleId).module.ast,
+                modules.at(moduleId).module.arena,
+            )
+        } else {
+            itemPlansFromFileSummary(
+                modules.at(moduleId).module.fileSummary,
+                modules.at(moduleId).module.fileId,
+            )
+        }
         var pi: USize = 0
         while pi < plans.len() {
             let plan = plans.at(pi)
@@ -1127,6 +1135,118 @@ pub fun implTargetIsGenericParam(
     }
     return false
 }
+fun resolveSummaryPath(
+    tables: ResolveTables,
+    modules: Vec<ModuleEntry>,
+    moduleId: USize,
+    pathNames: Vec<String>,
+    pathSpans: Vec<Span>,
+    mut diagnostics: Vec<Diagnostic>,
+    reportErrors: Bool,
+) -> USize {
+    if pathNames.len() == 0 {
+        return noSymbol
+    }
+    let firstName = pathNames.at(0).view()
+    if firstName == "Self" || firstName == "self" {
+        return noSymbol
+    }
+    let firstSpan = if pathSpans.len() > 0 {
+        pathSpans.at(0)
+    } else {
+        zeroSpan(modules.at(moduleId).module.fileId)
+    }
+    let firstSymbol = findScopeBindingIn(tables, moduleId, firstName)
+    if firstSymbol.isNone() {
+        if reportErrors {
+            let message = quotedMessage("unresolved type or name '", firstName, "'")
+            pushDiagnostic(
+                mut diagnostics,
+                .UndefinedName,
+                message.view(),
+                "frontend",
+                "name",
+                firstSpan,
+                modules.at(moduleId).module.packageName.view(),
+            )
+        }
+        return noSymbol
+    }
+    var symbolId = firstSymbol.unwrapOr(noSymbol)
+    if symbolId == noSymbol {
+        return noSymbol
+    }
+    if pathNames.len() >= 2 {
+        if tables.symbols.at(symbolId).kind == ResolvedSymbolKind.Module {
+            let targetModule = tables.symbols.at(symbolId).moduleId
+            let secondName = pathNames.at(1).view()
+            let secondSpan = if pathSpans.len() > 1 { pathSpans.at(1) } else { firstSpan }
+            match findLocalBinding(tables.localBindings.at(targetModule), secondName) {
+                Some(targetSymbol) => {
+                    if !isSymbolAccessible(tables.symbols, modules, targetSymbol, moduleId) {
+                        if reportErrors {
+                            reportAccessError(
+                                tables,
+                                modules,
+                                targetSymbol,
+                                moduleId,
+                                secondSpan,
+                                mut diagnostics,
+                            )
+                        }
+                        return targetSymbol
+                    }
+                    return targetSymbol
+                }
+                None => {
+                    if reportErrors {
+                        let targetPath = String.from(tables.symbols.at(symbolId).qualifiedName.view())
+                        var message = String.from("module '")
+                        message.push(targetPath.view())
+                        message.push("' has no name '")
+                        message.push(secondName)
+                        message.push("'")
+                        pushDiagnostic(
+                            mut diagnostics,
+                            .UndefinedName,
+                            message.view(),
+                            "frontend",
+                            "name",
+                            secondSpan,
+                            modules.at(moduleId).module.packageName.view(),
+                        )
+                    }
+                    return noSymbol
+                }
+            }
+        } else if tables.symbols.at(symbolId).kind == ResolvedSymbolKind.Interface {
+            return symbolId
+        }
+    }
+    return symbolId
+}
+
+fun implItemSpan(modules: Vec<ModuleEntry>, moduleId: USize, itemIndex: USize) -> Span {
+    if moduleId >= modules.len() {
+        return zeroSpan(0)
+    }
+    let modRef = modules.at(moduleId).module
+    if modRef.parsed {
+        if itemIndex < modRef.ast.items.len() {
+            return modRef.arena.item(modRef.ast.items.at(itemIndex)).span
+        }
+        return zeroSpan(modRef.fileId)
+    }
+    match findFileDeclSummary(modRef.fileSummary, itemIndex) {
+        Some(idx) => {
+            var sp = modRef.fileSummary.decls.at(idx).itemSpan
+            sp.file = modRef.fileId
+            return sp
+        }
+        None => return zeroSpan(modRef.fileId)
+    }
+}
+
 pub fun resolveImplementationTargets(
     mut tables: ResolveTables,
     modules: Vec<ModuleEntry>,
@@ -1139,57 +1259,117 @@ pub fun resolveImplementationTargets(
         let itemIndex = tables.impls.at(implIndex).itemIndex
         let modulePath = String.from(modules.at(moduleId).module.modulePath.view())
         let packageName = String.from(modules.at(moduleId).module.packageName.view())
-        let itemId = modules.at(moduleId).module.ast.items.at(itemIndex)
-        let itemNode = modules.at(moduleId).module.arena.item(itemId)
-        let itemSpan = itemNode.span
-        let ids = implTypeIds(modules, moduleId, itemIndex)
+        let itemSpan = implItemSpan(modules, moduleId, itemIndex)
 
         var targetSymbol = noSymbol
-        if ids.targetTypeId != noType &&
-            !implTargetIsGenericParam(modules, moduleId, itemIndex, ids.targetTypeId) {
-            targetSymbol = resolveTypeNodeToSymbol(
-                tables,
-                modules,
-                moduleId,
-                ids.targetTypeId,
-                mut diagnostics,
-                true,
-            )
-        }
         var interfaceSymbol = noSymbol
-        if ids.hasTrait && ids.traitTypeId != noType {
-            let traitSpan = modules.at(moduleId).module.arena.typeNode(ids.traitTypeId).span
-            let resolvedTrait = resolveTypeNodeToSymbol(
-                tables,
-                modules,
-                moduleId,
-                ids.traitTypeId,
-                mut diagnostics,
-                true,
-            )
-            if resolvedTrait != noSymbol {
-                let kind = tables.symbols.at(resolvedTrait).kind
-                if kind != ResolvedSymbolKind.Interface {
-                    let traitName = String.from(tables.symbols.at(resolvedTrait).name.view())
-                    var message = String.from("'")
-                    message.push(traitName.view())
-                    message.push("' is not an interface")
-                    var diagnostic = makeError(.UndefinedName, message.view(), "frontend", "name", traitSpan)
-                    diagnostic.setPackageIfEmpty(packageName.view())
-                    diagnostic.addLabel(tables.symbols.at(resolvedTrait).span, "declared here")
-                    diagnostics.push(move diagnostic)
-                } else if !isSymbolAccessible(tables.symbols, modules, resolvedTrait, moduleId) {
-                    reportAccessError(
-                        tables,
-                        modules,
-                        resolvedTrait,
-                        moduleId,
-                        traitSpan,
-                        mut diagnostics,
-                    )
-                } else {
-                    interfaceSymbol = resolvedTrait
+        var fallbackTargetName = String.empty()
+
+        if modules.at(moduleId).module.parsed {
+            let ids = implTypeIds(modules, moduleId, itemIndex)
+            if ids.targetTypeId != noType &&
+                !implTargetIsGenericParam(modules, moduleId, itemIndex, ids.targetTypeId) {
+                targetSymbol = resolveTypeNodeToSymbol(
+                    tables,
+                    modules,
+                    moduleId,
+                    ids.targetTypeId,
+                    mut diagnostics,
+                    true,
+                )
+            }
+            if ids.hasTrait && ids.traitTypeId != noType {
+                let traitSpan = modules.at(moduleId).module.arena.typeNode(ids.traitTypeId).span
+                let resolvedTrait = resolveTypeNodeToSymbol(
+                    tables,
+                    modules,
+                    moduleId,
+                    ids.traitTypeId,
+                    mut diagnostics,
+                    true,
+                )
+                if resolvedTrait != noSymbol {
+                    let kind = tables.symbols.at(resolvedTrait).kind
+                    if kind != ResolvedSymbolKind.Interface {
+                        let traitName = String.from(tables.symbols.at(resolvedTrait).name.view())
+                        var message = String.from("'")
+                        message.push(traitName.view())
+                        message.push("' is not an interface")
+                        var diagnostic = makeError(.UndefinedName, message.view(), "frontend", "name", traitSpan)
+                        diagnostic.setPackageIfEmpty(packageName.view())
+                        diagnostic.addLabel(tables.symbols.at(resolvedTrait).span, "declared here")
+                        diagnostics.push(move diagnostic)
+                    } else if !isSymbolAccessible(tables.symbols, modules, resolvedTrait, moduleId) {
+                        reportAccessError(
+                            tables,
+                            modules,
+                            resolvedTrait,
+                            moduleId,
+                            traitSpan,
+                            mut diagnostics,
+                        )
+                    } else {
+                        interfaceSymbol = resolvedTrait
+                    }
                 }
+            }
+            fallbackTargetName = namedTypeLastSegment(modules, moduleId, ids.targetTypeId)
+        } else {
+            let summary = modules.at(moduleId).module.fileSummary
+            match findFileDeclSummary(summary, itemIndex) {
+                Some(dIdx) => {
+                    let d = summary.decls.at(dIdx)
+                    if d.targetPathNames.len() > 0 && !d.targetIsGenericParam {
+                        targetSymbol = resolveSummaryPath(
+                            tables,
+                            modules,
+                            moduleId,
+                            d.targetPathNames,
+                            d.targetPathSpans,
+                            mut diagnostics,
+                            true,
+                        )
+                    }
+                    if d.hasInterface && d.traitPathNames.len() > 0 {
+                        var traitSpan = d.traitSpan
+                        traitSpan.file = modules.at(moduleId).module.fileId
+                        let resolvedTrait = resolveSummaryPath(
+                            tables,
+                            modules,
+                            moduleId,
+                            d.traitPathNames,
+                            d.traitPathSpans,
+                            mut diagnostics,
+                            true,
+                        )
+                        if resolvedTrait != noSymbol {
+                            let kind = tables.symbols.at(resolvedTrait).kind
+                            if kind != ResolvedSymbolKind.Interface {
+                                let traitName = String.from(tables.symbols.at(resolvedTrait).name.view())
+                                var message = String.from("'")
+                                message.push(traitName.view())
+                                message.push("' is not an interface")
+                                var diagnostic = makeError(.UndefinedName, message.view(), "frontend", "name", traitSpan)
+                                diagnostic.setPackageIfEmpty(packageName.view())
+                                diagnostic.addLabel(tables.symbols.at(resolvedTrait).span, "declared here")
+                                diagnostics.push(move diagnostic)
+                            } else if !isSymbolAccessible(tables.symbols, modules, resolvedTrait, moduleId) {
+                                reportAccessError(
+                                    tables,
+                                    modules,
+                                    resolvedTrait,
+                                    moduleId,
+                                    traitSpan,
+                                    mut diagnostics,
+                                )
+                            } else {
+                                interfaceSymbol = resolvedTrait
+                            }
+                        }
+                    }
+                    fallbackTargetName = String.from(d.targetLastSegment.view())
+                }
+                None => {}
             }
         }
 
@@ -1197,7 +1377,7 @@ pub fun resolveImplementationTargets(
         if targetSymbol != noSymbol {
             targetName = String.from(tables.symbols.at(targetSymbol).name.view())
         } else {
-            targetName = namedTypeLastSegment(modules, moduleId, ids.targetTypeId)
+            targetName = move fallbackTargetName
             if targetName.len() == 0 {
                 targetName = String.from("impl")
             }
@@ -1222,15 +1402,8 @@ pub fun resolveImplementationTargets(
                     message.push("'")
                     var diagnostic = makeError(.DuplicateDeclaration, message.view(), "frontend", "name", itemSpan)
                     diagnostic.setPackageIfEmpty(packageName.view())
-                    let prevModuleId = previous.moduleId
-                    let prevItemIndex = previous.itemIndex
-                    if prevModuleId < modules.len() &&
-                        prevItemIndex < modules.at(prevModuleId).module.ast.items.len() {
-                        let prevSpan = modules.at(prevModuleId).module.arena.item(
-                            modules.at(prevModuleId).module.ast.items.at(prevItemIndex),
-                        ).span
-                        diagnostic.addLabel(prevSpan, "previous implementation here")
-                    }
+                    let prevSpan = implItemSpan(modules, previous.moduleId, previous.itemIndex)
+                    diagnostic.addLabel(prevSpan, "previous implementation here")
                     diagnostics.push(move diagnostic)
                     break
                 }

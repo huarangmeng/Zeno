@@ -11,6 +11,7 @@ use zeno.ast.{
 }
 use zeno.diag.{Diagnostic, Span, makeError}
 use zeno.hir.{ResolvedSymbolKind, noModule, noSymbol}
+use zeno.resolve.fileSummary.ensureLoadedModuleParsed
 use zeno.resolve.imports.containsStringValue
 use zeno.resolve.loader.pushDiagnostic
 use zeno.resolve.symbols.{
@@ -19,6 +20,7 @@ use zeno.resolve.symbols.{
 use zeno.resolve.types.{
     ExprRef, ExprRefKind, ModuleEntry, NameState, ResolveTables, unknownExprRef,
 }
+use zeno.stableId.Digest256
 
 pub struct NamedSpan {
     pub name: String
@@ -1421,13 +1423,176 @@ pub fun ncModule(
         ncItem(tables, mut diagnostics, mut state, arena, item)
     }
 }
-pub fun validateAllModules(
+fun symbolKindCode(kind: ResolvedSymbolKind) -> U64 {
+    match kind {
+        .Module => return 1
+        .Function => return 2
+        .Record => return 3
+        .Enum => return 4
+        .EnumVariant => return 5
+        .Interface => return 6
+        .TypeAlias => return 7
+        .Constant => return 8
+        .Static => return 9
+        .Method => return 10
+        .AssociatedType => return 11
+        .Composition => return 12
+    }
+    return 0
+}
+
+fun computeGlobalSurfaceHash(tables: ResolveTables, modules: Vec<ModuleEntry>) -> String {
+    var d = Digest256.new()
+    d.updateField("global-v1")
+    d.updateU64(tables.prelude.len() as U64)
+    for i in 0..tables.prelude.len() {
+        let entry = tables.prelude.at(i)
+        d.updateField(entry.name.view())
+        if entry.symbolId < tables.symbols.len() {
+            let sym = tables.symbols.at(entry.symbolId)
+            d.updateU64(symbolKindCode(sym.kind))
+            d.updateField(sym.qualifiedName.view())
+            d.updateU64(visibilityRank(sym.visibility) as U64)
+        }
+    }
+    d.updateU64(tables.variants.len() as U64)
+    for i in 0..tables.variants.len() {
+        let v = tables.variants.at(i)
+        d.updateField(v.name.view())
+        if v.owner < tables.symbols.len() {
+            d.updateField(tables.symbols.at(v.owner).qualifiedName.view())
+        }
+        if v.symbolId < tables.symbols.len() {
+            let sym = tables.symbols.at(v.symbolId)
+            d.updateField(sym.packageName.view())
+            d.updateU64(visibilityRank(sym.visibility) as U64)
+        }
+    }
+    d.updateU64(tables.members.len() as U64)
+    for i in 0..tables.members.len() {
+        let m = tables.members.at(i)
+        d.updateField(m.name.view())
+        if m.owner < tables.symbols.len() {
+            d.updateField(tables.symbols.at(m.owner).qualifiedName.view())
+        }
+        if m.symbolId < tables.symbols.len() {
+            let sym = tables.symbols.at(m.symbolId)
+            d.updateU64(symbolKindCode(sym.kind))
+            d.updateField(sym.packageName.view())
+            d.updateU64(visibilityRank(sym.visibility) as U64)
+        }
+    }
+    let _ = modules.len()
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+fun computeModuleSurfaceHashes(tables: ResolveTables, modules: Vec<ModuleEntry>) -> Vec<String> {
+    var hashes = Vec::<String>.withCapacity(modules.len())
+    for moduleId in 0..modules.len() {
+        var d = Digest256.new()
+        d.updateField(modules.at(moduleId).module.modulePath.view())
+        d.updateField(modules.at(moduleId).module.packageName.view())
+        if moduleId < tables.localBindings.len() {
+            let locals = tables.localBindings.at(moduleId)
+            d.updateU64(locals.len() as U64)
+            for i in 0..locals.len() {
+                let binding = locals.at(i)
+                d.updateField(binding.localName.view())
+                if binding.symbolId < tables.symbols.len() {
+                    let sym = tables.symbols.at(binding.symbolId)
+                    d.updateU64(symbolKindCode(sym.kind))
+                    d.updateU64(visibilityRank(sym.visibility) as U64)
+                }
+            }
+        }
+        hashes.push(String.from(d.finishHex().view().slice(0, 32)))
+    }
+    return move hashes
+}
+
+fun computeModuleDepsSurfaceHash(
     tables: ResolveTables,
     modules: Vec<ModuleEntry>,
+    moduleId: USize,
+    globalHash: Text,
+    surfaceHashes: Vec<String>,
+) -> String {
+    var d = Digest256.new()
+    d.updateField(globalHash)
+    d.updateField(modules.at(moduleId).module.modulePath.view())
+    if moduleId < surfaceHashes.len() {
+        d.updateField(surfaceHashes.at(moduleId).view())
+    }
+    if moduleId < tables.moduleScopes.len() {
+        let bindings = tables.moduleScopes.at(moduleId).bindings
+        d.updateU64(bindings.len() as U64)
+        for i in 0..bindings.len() {
+            let b = bindings.at(i)
+            d.updateField(b.localName.view())
+            if b.symbolId < tables.symbols.len() {
+                let sym = tables.symbols.at(b.symbolId)
+                d.updateU64(symbolKindCode(sym.kind))
+                d.updateField(sym.qualifiedName.view())
+                d.updateU64(visibilityRank(sym.visibility) as U64)
+                if sym.kind == ResolvedSymbolKind.Module && sym.moduleId < surfaceHashes.len() {
+                    d.updateField(surfaceHashes.at(sym.moduleId).view())
+                }
+            }
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub struct VerifyModulesResult {
+    pub modulesResolved: USize
+    pub modulesSummaryReused: USize
+    pub lazyFilesParsed: USize
+    pub lazyParseNanos: U64
+    pub depsHashes: Vec<String>
+}
+
+pub fun validateAllModules(
+    tables: ResolveTables,
+    mut modules: Vec<ModuleEntry>,
+    triple: Text,
     mut diagnostics: Vec<Diagnostic>,
-) {
+) -> VerifyModulesResult {
+    let globalHash = computeGlobalSurfaceHash(tables, modules)
+    let surfaceHashes = computeModuleSurfaceHashes(tables, modules)
+    var depsHashes = Vec::<String>.withCapacity(modules.len())
+    var resolvedCount: USize = 0
+    var reusedCount: USize = 0
+    var lazyParsed: USize = 0
+    var lazyNanos: U64 = 0
     var moduleId: USize = 0
     while moduleId < modules.len() {
+        let curDepsHash = computeModuleDepsSurfaceHash(
+            tables,
+            modules,
+            moduleId,
+            globalHash.view(),
+            surfaceHashes,
+        )
+        let canSkip = !modules.at(moduleId).module.parsed &&
+            modules.at(moduleId).module.fileSummaryReused &&
+            modules.at(moduleId).module.fileSummary.valid &&
+            modules.at(moduleId).module.fileSummary.validatedDepsHash.len() > 0 &&
+            modules.at(moduleId).module.fileSummary.validatedDepsHash.view() == curDepsHash.view()
+        depsHashes.push(move curDepsHash)
+        if canSkip {
+            reusedCount += 1
+            moduleId += 1
+            continue
+        }
+        if !modules.at(moduleId).module.parsed {
+            var entry = modules.atMut(moduleId)
+            let _ = ensureLoadedModuleParsed(
+                mut entry.module,
+                triple,
+                mut lazyParsed,
+                mut lazyNanos,
+            )
+        }
         var state = NameState {
             moduleId: moduleId,
             modulePath: String.from(modules.at(moduleId).module.modulePath.view()),
@@ -1438,6 +1603,14 @@ pub fun validateAllModules(
         let arena = modules.at(moduleId).module.arena
         let source = modules.at(moduleId).module.ast
         ncModule(tables, mut diagnostics, mut state, arena, source)
+        resolvedCount += 1
         moduleId += 1
+    }
+    return VerifyModulesResult {
+        modulesResolved: resolvedCount,
+        modulesSummaryReused: reusedCount,
+        lazyFilesParsed: lazyParsed,
+        lazyParseNanos: lazyNanos,
+        depsHashes: move depsHashes,
     }
 }

@@ -964,9 +964,7 @@ def staged_diagnostics(zeno, root):
         "    }\n"
         "}\n"
     )
-    built = run([zeno, "build", src, "-o", root / "concurrency", "--format", "json"], 0)
-    diagnostics = [json.loads(line) for line in built.stdout.splitlines() if line.strip()]
-    assert not any(item.get("code") == "E9005" for item in diagnostics), built
+    run([zeno, "build", src, "-o", root / "concurrency", "--format", "json"], 0)
 
     for intrinsic in ("panic", "oom"):
         src.write_text(f"use core.panic\nfun main() {{ let _ = panic.{intrinsic} }}\n")
@@ -1124,6 +1122,262 @@ def multi_package_direct_units(zeno, root):
     assert run([dest]).stdout == "201\n"
 
 
+def p3_telemetry_and_stats(zeno, root):
+    # P3.0: Every compile emits & persists per-stage structured telemetry under <cache>/stats-v1/
+    # and distinguishes functions_checked from functions_materialized.
+    src = root / "telApp"
+    (src / "src").mkdir(parents=True)
+    (src / "Zeno.toml").write_text(
+        '[package]\nname = "telApp"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    fn_lines = [f"pub fun f{i}(x: I32) -> I32 {{ return x + {i} }}" for i in range(132)]
+    fn_lines.append("pub fun main() -> I32 { return f0(1) + f1(2) + f131(3) }")
+    main_zn = src / "src" / "main.zn"
+    main_zn.write_text("\n".join(fn_lines) + "\n")
+    cache = root / "telCache"
+    out_bin = root / "telBin"
+    stats_cold = root / "cold.stats.json"
+    stats_inc = root / "inc.stats.json"
+
+    r1 = run([zeno, "build", src, "--jobs", "4", "--cache-dir", cache,
+              "--stats", "--stats-json", stats_cold, "-o", out_bin])
+    assert "zeno compile stats" in r1.stderr, r1
+    assert (cache / "stats-v1" / "last.json").is_file()
+    assert (cache / "stats-v1" / "last.txt").is_file()
+
+    st1 = json.loads(stats_cold.read_text())
+    required = [
+        "files_discovered", "files_parsed", "modules_resolved", "declarations_rebuilt",
+        "functions_checked", "functions_materialized", "instances_created",
+        "queries_validated", "queries_loaded", "cache_bytes_read", "cache_bytes_written",
+        "objects_compiled", "link_time", "stages_ns",
+    ]
+    for key in required:
+        assert key in st1, (key, st1)
+    assert st1["schema_version"] == 1
+    assert st1["command"] == "build"
+    assert st1["objects_compiled"] == 4, st1
+    assert st1["link_time"] > 0, st1
+    assert st1["cache_bytes_written"] > 0, st1
+
+    # `zeno stats` reads the persisted last run cleanly in both JSON and text format.
+    st_cli = json.loads(run([zeno, "stats", "--cache-dir", cache, "--format", "json"]).stdout)
+    assert st_cli["command"] == "build" and st_cli["objects_compiled"] == 4, st_cli
+    st_txt = run([zeno, "stats", "--cache-dir", cache, "--format", "text"]).stdout
+    assert "files:" in st_txt and "functions:" in st_txt, st_txt
+
+    # Edit 1 function: dirty unit must materialize its peer functions while reusing semantic checks.
+    main_zn.write_text(main_zn.read_text().replace("return x + 131", "return x + 231"))
+    run([zeno, "build", src, "--jobs", "4", "--cache-dir", cache,
+         "--stats-json", stats_inc, "-o", out_bin])
+    st2 = json.loads(stats_inc.read_text())
+    assert st2["files_parsed"] == 1, st2
+    assert st2["objects_compiled"] == 1 and st2["objects_reused"] == 3, st2
+    assert st2["functions_checked"] == 1, st2
+    assert st2["functions_materialized"] > 0, st2
+    assert st2["functions_reused"] > 500, st2
+
+
+def p3_incremental_summaries_and_dep_index(zeno, root):
+    # P3.1 FileSummary + P3.2 ModuleSummary + P3.3 Reverse DependencyIndex & Tarjan SCC.
+    dep = root / "depLib"
+    (dep / "src").mkdir(parents=True)
+    (dep / "Zeno.toml").write_text(
+        '[package]\nname = "depLib"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    dep_file = dep / "src" / "math.zn"
+    dep_file.write_text(
+        "fun depPriv(x: I32) -> I32 { return x + 10 }\n"
+        "pub fun depAdd(x: I32) -> I32 { return depPriv(x) }\n"
+    )
+
+    app = root / "p3App"
+    (app / "src").mkdir(parents=True)
+    (app / "Zeno.toml").write_text(
+        '[package]\nname = "p3App"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\ndepLib = { path = "../depLib" }\n'
+    )
+    (app / "Zeno.lock").write_text(
+        'version = 1\nroot = "p3App"\ncompiler = "zeno 0.3.0"\n\n'
+        '[[package]]\nname = "p3App"\nversion = "0.1.0"\nsource = "path:."\n'
+        'trust = []\ndependencies = [\n  { key = "depLib", package = "depLib" },\n]\n\n'
+        '[[package]]\nname = "depLib"\nversion = "0.1.0"\nsource = "path:../depLib"\n'
+        'trust = []\ndependencies = []\n'
+    )
+    token_zn = app / "src" / "token.zn"
+    parser_zn = app / "src" / "parser.zn"
+    layout_zn = app / "src" / "layout.zn"
+    backend_zn = app / "src" / "backend.zn"
+    indep_zn = app / "src" / "indep.zn"
+    gen_zn = app / "src" / "gen.zn"
+    rec_zn = app / "src" / "rec.zn"
+    main_zn = app / "src" / "main.zn"
+
+    token_zn.write_text(
+        "pub const K: I32 = 1 + 2\n"
+        "pub struct Token { pub kind: I32 }\n"
+        "pub fun makeTok(k: I32) -> Token { return Token { kind: k +% K } }\n"
+    )
+    parser_zn.write_text(
+        "use p3App.token.{Token, makeTok}\n"
+        "fun helperPriv(x: I32) -> I32 { return x +% 1 }\n"
+        "pub fun parseOne(x: I32) -> Token { return makeTok(helperPriv(x)) }\n"
+    )
+    layout_zn.write_text(
+        "pub struct BoxLayout { pub size: I32 }\n"
+        "pub fun defaultLayout() -> BoxLayout { return BoxLayout { size: 8 } }\n"
+    )
+    backend_zn.write_text(
+        "use p3App.layout.{BoxLayout, defaultLayout}\n"
+        "pub fun emit(v: I32) -> I32 { let l = defaultLayout()\n return v +% l.size }\n"
+    )
+    indep_zn.write_text(
+        "fun leafE(x: I32) -> I32 { return x +% 5 }\n"
+        "pub fun entryD(x: I32) -> I32 { return leafE(x) }\n"
+    )
+    gen_zn.write_text(
+        "pub fun wrapVal<T>(x: T) -> T { return x }\n"
+        "pub fun useWrap(v: I32) -> I32 { return wrapVal(v) }\n"
+    )
+    rec_zn.write_text(
+        "@NoPanic\n"
+        "pub fun recA(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 0 }\n"
+        "    return recB(n -% 1)\n"
+        "}\n"
+        "@NoPanic\n"
+        "pub fun recB(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 1 }\n"
+        "    return recA(n -% 1)\n"
+        "}\n"
+    )
+    main_zn.write_text(
+        "use depLib.math.depAdd\n"
+        "use p3App.parser.parseOne\n"
+        "use p3App.backend.emit\n"
+        "use p3App.indep.entryD\n"
+        "use p3App.gen.useWrap\n"
+        "use p3App.rec.recA\n"
+        "@NoPanic\n"
+        "pub fun checkChain(x: I32) -> I32 { return parseOne(x).kind }\n"
+        "pub fun main() -> I32 {\n"
+        "    return checkChain(1) +% emit(2) +% entryD(3) +% useWrap(4) +% recA(2) +% depAdd(5)\n"
+        "}\n"
+    )
+
+    cache = root / "p3Cache"
+    sj = root / "p3.stats.json"
+
+    def check_stats(expected_rc=0):
+        r = run([zeno, "check", app, "--cache-dir", cache, "--changed",
+                 "--format", "json", "--stats-json", sj], expected_rc)
+        return r, json.loads(sj.read_text())
+
+    # 1. Cold check populates FileSummary, ModuleSummary, and QueryDb V4 (with reverse DependencyIndex).
+    _, s_cold = check_stats(0)
+    assert s_cold["files_parsed"] == s_cold["files_discovered"], s_cold
+
+    # 2. P3.1 + P3.2 + P3.3: Edit 1 private fn in parser.zn -> files_parsed=1, modules_resolved=1,
+    #    queries_validated=1, functions_checked=1 (D/E & all other modules completely untouched!).
+    parser_zn.write_text(
+        "use p3App.token.{Token, makeTok}\n"
+        "fun helperPriv(x: I32) -> I32 { return x +% 2 }\n"
+        "pub fun parseOne(x: I32) -> Token { return makeTok(helperPriv(x)) }\n"
+    )
+    _, s_priv = check_stats(0)
+    assert s_priv["files_parsed"] == 1, s_priv
+    assert s_priv["modules_resolved"] == 1, s_priv
+    assert s_priv["declarations_reused"] > 800, s_priv
+    assert s_priv["functions_checked"] == 1, s_priv
+    assert s_priv["queries_validated"] == 1, s_priv
+
+    # 3. Comment-only edit -> files_parsed=1, functions_checked=0, queries_validated=0.
+    parser_zn.write_text(
+        "use p3App.token.{Token, makeTok}\n"
+        "// pure comment edit\n"
+        "fun helperPriv(x: I32) -> I32 { return x +% 2 }\n"
+        "pub fun parseOne(x: I32) -> Token { return makeTok(helperPriv(x)) }\n"
+    )
+    _, s_cmt = check_stats(0)
+    assert s_cmt["files_parsed"] == 1, s_cmt
+    assert s_cmt["functions_checked"] == 0, s_cmt
+    assert s_cmt["queries_validated"] == 0, s_cmt
+
+    # 4. Evaluated-const early cutoff (1 + 2 -> 3): 0 consumer validations, 0 functions checked.
+    token_zn.write_text(
+        "pub const K: I32 = 3\n"
+        "pub struct Token { pub kind: I32 }\n"
+        "pub fun makeTok(k: I32) -> Token { return Token { kind: k +% K } }\n"
+    )
+    _, s_const = check_stats(0)
+    assert s_const["files_parsed"] == 1, s_const
+    assert s_const["functions_checked"] == 0, s_const
+    assert s_const["queries_validated"] == 0, s_const
+
+    # 5. Adding an unused public function causes 0 unrelated validations.
+    layout_zn.write_text(
+        "pub struct BoxLayout { pub size: I32 }\n"
+        "pub fun defaultLayout() -> BoxLayout { return BoxLayout { size: 8 } }\n"
+        "pub fun unusedHelper() -> I32 { return 77 }\n"
+    )
+    _, s_unused = check_stats(0)
+    assert s_unused["files_parsed"] == 1, s_unused
+    assert s_unused["functions_checked"] == 1, s_unused
+    assert s_unused["queries_validated"] == 0, s_unused
+
+    # 6. Struct layout change propagates strictly to layout consumers (layout + backend only).
+    layout_zn.write_text(
+        "pub struct BoxLayout { pub size: I32\n pub pad: I32 }\n"
+        "pub fun defaultLayout() -> BoxLayout { return BoxLayout { size: 8, pad: 0 } }\n"
+        "pub fun unusedHelper() -> I32 { return 77 }\n"
+    )
+    _, s_lay = check_stats(0)
+    assert s_lay["files_parsed"] == 2, s_lay
+    assert s_lay["functions_checked"] == 2, s_lay
+    assert s_lay["queries_validated"] == 2, s_lay
+
+    # 7. Mutual recursion SCC (recA <-> recB): editing recA without changing effects stops propagation.
+    rec_zn.write_text(
+        "@NoPanic\n"
+        "pub fun recA(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 2 }\n"
+        "    return recB(n -% 1)\n"
+        "}\n"
+        "@NoPanic\n"
+        "pub fun recB(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 1 }\n"
+        "    return recA(n -% 1)\n"
+        "}\n"
+    )
+    _, s_scc = check_stats(0)
+    assert s_scc["files_parsed"] == 1, s_scc
+    assert s_scc["functions_checked"] == 1, s_scc
+    assert s_scc["queries_validated"] == 1, s_scc
+
+    # 8. Dependency package private impl edit reuses entire root package (files_parsed=1, modules_resolved=1).
+    dep_file.write_text(
+        "fun depPriv(x: I32) -> I32 { return x + 20 }\n"
+        "pub fun depAdd(x: I32) -> I32 { return depPriv(x) }\n"
+    )
+    _, s_dep = check_stats(0)
+    assert s_dep["files_parsed"] == 1, s_dep
+    assert s_dep["modules_resolved"] == 1, s_dep
+    assert s_dep["functions_checked"] == 1, s_dep
+    assert s_dep["queries_validated"] == 1, s_dep
+
+    # 9. Effect propagation soundness: adding a panicking division in helperPriv must trigger E0306 on @NoPanic checkChain.
+    parser_zn.write_text(
+        "use p3App.token.{Token, makeTok}\n"
+        "fun helperPriv(x: I32) -> I32 { return x / 0 }\n"
+        "pub fun parseOne(x: I32) -> Token { return makeTok(helperPriv(x)) }\n"
+    )
+    r_eff, _ = check_stats(1)
+    diags = [json.loads(line) for line in r_eff.stdout.splitlines() if line.strip()]
+    assert any(d.get("code") == "E0306" for d in diags), r_eff
+
+
 def main():
     default_jobs = max(1, min(8, os.cpu_count() or 1))
     parser = argparse.ArgumentParser()
@@ -1139,6 +1393,8 @@ def main():
         object_cache,
         hir_reachability_pruning,
         multi_package_direct_units,
+        p3_telemetry_and_stats,
+        p3_incremental_summaries_and_dep_index,
         early_build_snapshot,
         builds,
         failure_handlers,

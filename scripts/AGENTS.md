@@ -79,13 +79,16 @@ python3 scripts/run_spec_tests.py \
 - `--diff-compiler` 会运行第二个编译器并逐用例比对 `tests/spec/` 的退出码与 JSON 诊断 stdout SHA-256。
 - 退出码：`0` 全部通过、`1` 存在失败或跨代差分不一致、`2` 参数错误或未发现用例。
 
-## 4. `perf_baseline.py`（可复现性能基线）
+## 4. 内建编译遥测（已替代原 `perf_baseline.py`）
 
-纯标准库脚本，在固定临时目录中测量 `hello-check`、`hello-build-reuse`（完全同输入应命中）、`hello-build-rebuild`（交替改源强制重编）及可选 `compiler-check`。每次记录中位数、p95、最慢样本与 `--timings` 阶段纳秒数，输出 `schemaVersion: 1` JSON；`--baseline` 按中位数/p95/最慢超过 `--regression-percent`（默认 20%）判定回归。
+编译器现已原生在每次 `check`/`build`/`test` 编译时采集细粒度分阶段耗时与计数器，并自动落盘到 `<cache>/stats-v1/last.json` 与 `last.txt`；不再通过外部脚本解析 stderr 产出编译数据。常用查看方式：
 
 ```sh
-ZENO_LLVM_CLANG=/opt/homebrew/opt/llvm@23/bin/clang \
-  python3 scripts/perf_baseline.py --compiler out/bootstrap/zeno \
-  --samples 30 --warmup 1 --include-compiler --output docs/perf-baseline.json
-python3 scripts/perf_baseline.py --compiler out/bootstrap/zeno --baseline docs/perf-baseline.json
+# 实时输出摘要并写入指定 JSON
+out/bootstrap/zeno build compiler --stats --stats-json out/dev/stats.json -o out/dev/zeno
+out/bootstrap/zeno check compiler --changed --stats
+
+# 查询最近一次编译的完整分阶段 JSON / 文本遥测
+out/bootstrap/zeno stats --cache-dir <cache> --format json
+out/bootstrap/zeno stats --cache-dir <cache> --format text
 ```

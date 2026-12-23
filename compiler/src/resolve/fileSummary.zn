@@ -1,0 +1,1858 @@
+//! P3.1 File-level incremental parsing: FileSummary extraction, token-normalized
+//! body/declaration hashing (comment-invariant), authenticated disk persistence
+//! under <cache>/files-v1/, and lazy on-demand AST parsing.
+
+use std.env
+use std.fs.{createDirAll, readToString, writeAtomic}
+use std.time.Instant
+use zeno.ast.{
+    AstArena, BlockId, DocComment, GenericParameter, Identifier, ItemId, NodeId, SourceFile,
+    TypeId, UseDecl, Visibility, noBlock, noNode, noType,
+}
+use zeno.diag.{Diagnostic, FileId, Position, Span}
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.hir.{LoadedModule, ModuleId, ResolvedPackage}
+use zeno.lex.{TokenKind, lexSource, tokenKindName}
+use zeno.parse.parseSource
+use zeno.resolve.osFilter.filterSingleModuleByTargetOs
+use zeno.resolve.types.{ItemPlan, PlanMember, PlanName}
+use zeno.stableId.{Digest256, fingerprintText, stableHashU64}
+use zeno.summaryTypes.{
+    FileDeclSummary, FileExampleSummary, FileImportSummary, FilePlanMember, FilePlanName,
+    FileSummary, emptyFileSummary, emptyModuleSummary, summaryZeroSpan,
+}
+
+const fileSummaryHeader: Text = "ZENO_FSUM_V1"
+const noIdx: USize = 18446744073709551615
+
+// ============================================================================
+// Token-normalized hashing (comment & formatting-trivia invariant)
+// ============================================================================
+
+/// Computes a 128-bit digest over significant tokens inside `source[startByte..endByte]`.
+/// Line/block comments and doc comments are ignored; consecutive newlines are collapsed
+/// and leading/trailing newlines inside `{ ... }` are ignored, so comment-only edits
+/// produce the exact same hash while preserving newline-sensitive statement boundaries.
+pub fun computeTokenSliceHash(sourceText: Text, startByte: USize, endByte: USize) -> String {
+    if startByte >= endByte || endByte > sourceText.len() {
+        return String.empty()
+    }
+    let slice = sourceText.slice(startByte, endByte)
+    let lexed = lexSource(0, slice)
+    if !lexed.accepted() {
+        let full = fingerprintText(slice)
+        return String.from(full.view().slice(0, 32))
+    }
+    var d = Digest256.new()
+    var prevWasNewline = false
+    var emittedAny = false
+    var pendingNewline = false
+    for i in 0..lexed.tokens.len() {
+        let tok = lexed.tokens.at(i)
+        if tok.kind == TokenKind.EndOfFile || tok.kind == TokenKind.DocComment ||
+            tok.kind == TokenKind.ModuleDocComment {
+            continue
+        }
+        if tok.kind == TokenKind.Newline {
+            if emittedAny && !prevWasNewline {
+                pendingNewline = true
+            }
+            prevWasNewline = true
+            continue
+        }
+        prevWasNewline = false
+        // Ignore trailing newline directly before closing brace.
+        if pendingNewline && tok.kind != TokenKind.RBrace {
+            d.updateField("\n")
+        }
+        pendingNewline = false
+        // Skip leading newline directly after opening brace.
+        let suppressAfterBrace = tok.kind == TokenKind.LBrace
+        d.updateField(tokenKindName(tok.kind))
+        if tok.kind == TokenKind.Identifier || tok.kind == TokenKind.Label {
+            d.updateField(tok.text.view())
+        } else if tok.kind == TokenKind.IntegerLiteral || tok.kind == TokenKind.FloatLiteral ||
+            tok.kind == TokenKind.CharLiteral {
+            d.updateField(tok.raw.view())
+        } else if tok.kind == TokenKind.StringLiteral {
+            d.updateU64(tok.parts.len() as U64)
+            for p in 0..tok.parts.len() {
+                let part = tok.parts.at(p)
+                d.updateBool(part.interpolation)
+                d.updateField(part.text.view())
+                d.updateField(part.format.view())
+            }
+        }
+        emittedAny = !suppressAfterBrace
+    }
+    let hex = d.finishHex()
+    return String.from(hex.view().slice(0, 32))
+}
+
+// ============================================================================
+// FileSummary extraction from parsed, OS-filtered LoadedModule
+// ============================================================================
+
+fun extractNamedPath(
+    arena: AstArena,
+    typeId: TypeId,
+    mut outNames: Vec<String>,
+    mut outSpans: Vec<Span>,
+    mut outSpan: Span,
+    mut outLast: String,
+) {
+    if typeId == noType || typeId >= arena.types.len() {
+        return
+    }
+    let node = arena.typeNode(typeId)
+    outSpan = node.span
+    match node.kind {
+        .Named(named) => {
+            for i in 0..named.path.len() {
+                let seg = named.path.at(i)
+                outNames.push(String.from(seg.name.view()))
+                outSpans.push(seg.span)
+            }
+            if named.path.len() > 0 {
+                outLast = String.from(named.path.at(named.path.len() - 1).name.view())
+            }
+        }
+        .Dyn(named) => {
+            for i in 0..named.path.len() {
+                let seg = named.path.at(i)
+                outNames.push(String.from(seg.name.view()))
+                outSpans.push(seg.span)
+            }
+            if named.path.len() > 0 {
+                outLast = String.from(named.path.at(named.path.len() - 1).name.view())
+            }
+        }
+        _ => {}
+    }
+}
+
+fun isImplTargetGenericParam(arena: AstArena, generics: Vec<GenericParameter>, typeId: TypeId) -> Bool {
+    if typeId == noType || typeId >= arena.types.len() {
+        return false
+    }
+    let node = arena.typeNode(typeId)
+    match node.kind {
+        .Named(named) => {
+            if named.path.len() == 1 && named.arguments.len() == 0 {
+                let name = named.path.at(0).name.view()
+                for i in 0..generics.len() {
+                    if generics.at(i).name.name.view() == name {
+                        return true
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+pub fun extractFileSummary(module: LoadedModule, targetOs: U8) -> FileSummary {
+    let arena = module.arena
+    let ast = module.ast
+    let src = module.sourceText.view()
+
+    var imports = Vec::<FileImportSummary>.withCapacity(ast.uses.len())
+    for u in 0..ast.uses.len() {
+        let decl = ast.uses.at(u)
+        var pathNames = Vec::<String>.withCapacity(decl.path.len())
+        var pathSpans = Vec::<Span>.withCapacity(decl.path.len())
+        for p in 0..decl.path.len() {
+            pathNames.push(String.from(decl.path.at(p).name.view()))
+            pathSpans.push(decl.path.at(p).span)
+        }
+        var groupNames = Vec::<String>.withCapacity(decl.group.len())
+        var groupSpans = Vec::<Span>.withCapacity(decl.group.len())
+        for g in 0..decl.group.len() {
+            groupNames.push(String.from(decl.group.at(g).name.view()))
+            groupSpans.push(decl.group.at(g).span)
+        }
+        imports.push(FileImportSummary {
+            pathNames: move pathNames,
+            pathSpans: move pathSpans,
+            hasGroup: decl.hasGroup,
+            groupNames: move groupNames,
+            groupSpans: move groupSpans,
+            span: decl.span,
+        })
+    }
+
+    var decls = Vec::<FileDeclSummary>.withCapacity(ast.items.len())
+    var examples = Vec::<FileExampleSummary>.withCapacity(2)
+    var hasCompositions = false
+    for itemIndex in 0..ast.items.len() {
+        let itemId = ast.items.at(itemIndex)
+        let item = arena.item(itemId)
+        var summary = FileDeclSummary {
+            itemIndex: itemIndex,
+            kind: 10,
+            name: String.empty(),
+            visibility: .Private,
+            span: item.span,
+            itemSpan: item.span,
+            declHash: String.empty(),
+            hasBody: false,
+            bodyStartByte: 0,
+            bodyEndByte: 0,
+            bodyHash: String.empty(),
+            isTrust: false,
+            hasInterface: false,
+            traitPathNames: Vec::<String>.withCapacity(0),
+            traitPathSpans: Vec::<Span>.withCapacity(0),
+            traitSpan: summaryZeroSpan(module.fileId),
+            targetPathNames: Vec::<String>.withCapacity(0),
+            targetPathSpans: Vec::<Span>.withCapacity(0),
+            targetSpan: summaryZeroSpan(module.fileId),
+            targetIsGenericParam: false,
+            targetLastSegment: String.empty(),
+            hasDestroy: false,
+            variants: Vec::<FilePlanName>.withCapacity(0),
+            members: Vec::<FilePlanMember>.withCapacity(0),
+        }
+        match item.declaration {
+            .Function(function) => {
+                summary.kind = 0
+                summary.name = String.from(function.signature.name.name.view())
+                summary.visibility = function.visibility
+                summary.span = function.signature.name.span
+                if function.hasBody && function.body != noBlock && function.body < arena.blocks.len() {
+                    let bSpan = arena.block(function.body).span
+                    summary.hasBody = true
+                    summary.bodyStartByte = bSpan.begin.byte
+                    summary.bodyEndByte = bSpan.end.byte
+                    summary.bodyHash = computeTokenSliceHash(src, bSpan.begin.byte, bSpan.end.byte)
+                    if item.span.begin.byte < bSpan.begin.byte {
+                        summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, bSpan.begin.byte)
+                    }
+                } else {
+                    summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+                }
+            }
+            .Record(record) => {
+                summary.kind = 1
+                summary.name = String.from(record.name.name.view())
+                summary.visibility = record.visibility
+                summary.span = record.name.span
+                summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Enum(enumeration) => {
+                summary.kind = 2
+                summary.name = String.from(enumeration.name.name.view())
+                summary.visibility = enumeration.visibility
+                summary.span = enumeration.name.span
+                summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+                for vi in 0..enumeration.variants.len() {
+                    let v = enumeration.variants.at(vi)
+                    summary.variants.push(FilePlanName {
+                        name: String.from(v.name.name.view()),
+                        span: v.name.span,
+                    })
+                }
+            }
+            .Interface(interfaceDecl) => {
+                summary.kind = 3
+                summary.name = String.from(interfaceDecl.name.name.view())
+                summary.visibility = interfaceDecl.visibility
+                summary.span = interfaceDecl.name.span
+                summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+                for mi in 0..interfaceDecl.members.len() {
+                    let member = interfaceDecl.members.at(mi)
+                    match member.kind {
+                        .AssociatedType(assoc) => {
+                            summary.members.push(FilePlanMember {
+                                memberIndex: mi,
+                                kind: 0,
+                                name: String.from(assoc.name.name.view()),
+                                visibility: interfaceDecl.visibility,
+                                span: assoc.name.span,
+                                hasBody: false,
+                                bodyStartByte: 0,
+                                bodyEndByte: 0,
+                                bodyHash: String.empty(),
+                            })
+                        }
+                        .Function(function) => {
+                            var mHasBody = false
+                            var mStart: USize = 0
+                            var mEnd: USize = 0
+                            var mBodyHash = String.empty()
+                            if function.hasBody && function.body != noBlock &&
+                                function.body < arena.blocks.len() {
+                                let bSpan = arena.block(function.body).span
+                                mHasBody = true
+                                mStart = bSpan.begin.byte
+                                mEnd = bSpan.end.byte
+                                mBodyHash = computeTokenSliceHash(src, mStart, mEnd)
+                            }
+                            summary.members.push(FilePlanMember {
+                                memberIndex: mi,
+                                kind: 1,
+                                name: String.from(function.signature.name.name.view()),
+                                visibility: interfaceDecl.visibility,
+                                span: function.signature.name.span,
+                                hasBody: mHasBody,
+                                bodyStartByte: mStart,
+                                bodyEndByte: mEnd,
+                                bodyHash: move mBodyHash,
+                            })
+                        }
+                    }
+                }
+            }
+            .Impl(implementation) => {
+                summary.kind = 4
+                summary.isTrust = implementation.isTrust
+                summary.hasInterface = implementation.hasTrait
+                if implementation.hasTrait && implementation.traitType != noType {
+                    var tLast = String.empty()
+                    extractNamedPath(
+                        arena,
+                        implementation.traitType,
+                        mut summary.traitPathNames,
+                        mut summary.traitPathSpans,
+                        mut summary.traitSpan,
+                        mut tLast,
+                    )
+                }
+                if implementation.targetType != noType {
+                    extractNamedPath(
+                        arena,
+                        implementation.targetType,
+                        mut summary.targetPathNames,
+                        mut summary.targetPathSpans,
+                        mut summary.targetSpan,
+                        mut summary.targetLastSegment,
+                    )
+                    summary.targetIsGenericParam = isImplTargetGenericParam(
+                        arena,
+                        implementation.generics,
+                        implementation.targetType,
+                    )
+                }
+                for mi in 0..implementation.members.len() {
+                    let member = implementation.members.at(mi)
+                    match member.kind {
+                        .Function(function) => {
+                            var mHasBody = false
+                            var mStart: USize = 0
+                            var mEnd: USize = 0
+                            var mBodyHash = String.empty()
+                            if function.hasBody && function.body != noBlock &&
+                                function.body < arena.blocks.len() {
+                                let bSpan = arena.block(function.body).span
+                                mHasBody = true
+                                mStart = bSpan.begin.byte
+                                mEnd = bSpan.end.byte
+                                mBodyHash = computeTokenSliceHash(src, mStart, mEnd)
+                            }
+                            summary.members.push(FilePlanMember {
+                                memberIndex: mi,
+                                kind: 1,
+                                name: String.from(function.signature.name.name.view()),
+                                visibility: function.visibility,
+                                span: function.signature.name.span,
+                                hasBody: mHasBody,
+                                bodyStartByte: mStart,
+                                bodyEndByte: mEnd,
+                                bodyHash: move mBodyHash,
+                            })
+                        }
+                        .Constant(constant) => {
+                            summary.members.push(FilePlanMember {
+                                memberIndex: mi,
+                                kind: 2,
+                                name: String.from(constant.name.name.view()),
+                                visibility: constant.visibility,
+                                span: constant.name.span,
+                                hasBody: false,
+                                bodyStartByte: 0,
+                                bodyEndByte: 0,
+                                bodyHash: String.empty(),
+                            })
+                        }
+                        .TypeAlias(alias) => {
+                            summary.members.push(FilePlanMember {
+                                memberIndex: mi,
+                                kind: 3,
+                                name: String.from(alias.name.name.view()),
+                                visibility: .Private,
+                                span: alias.name.span,
+                                hasBody: false,
+                                bodyStartByte: 0,
+                                bodyEndByte: 0,
+                                bodyHash: String.empty(),
+                            })
+                        }
+                        .Destroy(destroyDecl) => {
+                            summary.hasDestroy = true
+                            var dStart: USize = 0
+                            var dEnd: USize = 0
+                            var dHash = String.empty()
+                            var dHasBody = false
+                            if destroyDecl.body != noBlock && destroyDecl.body < arena.blocks.len() {
+                                let bSpan = arena.block(destroyDecl.body).span
+                                dHasBody = true
+                                dStart = bSpan.begin.byte
+                                dEnd = bSpan.end.byte
+                                dHash = computeTokenSliceHash(src, dStart, dEnd)
+                            }
+                            summary.members.push(FilePlanMember {
+                                memberIndex: mi,
+                                kind: 4,
+                                name: String.from("destroy"),
+                                visibility: .Private,
+                                span: destroyDecl.span,
+                                hasBody: dHasBody,
+                                bodyStartByte: dStart,
+                                bodyEndByte: dEnd,
+                                bodyHash: move dHash,
+                            })
+                        }
+                    }
+                }
+            }
+            .TypeAlias(alias) => {
+                summary.kind = 5
+                summary.name = String.from(alias.name.name.view())
+                summary.visibility = alias.visibility
+                summary.span = alias.name.span
+                summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Constant(constant) => {
+                summary.kind = 6
+                summary.name = String.from(constant.name.name.view())
+                summary.visibility = constant.visibility
+                summary.span = constant.name.span
+                summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Static(staticDecl) => {
+                summary.kind = 7
+                summary.name = String.from(staticDecl.name.name.view())
+                summary.visibility = staticDecl.visibility
+                summary.span = staticDecl.name.span
+                summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Foreign(foreign) => {
+                summary.kind = 8
+                summary.name = String.from(foreign.signature.name.name.view())
+                summary.visibility = foreign.visibility
+                summary.span = foreign.signature.name.span
+                summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Composition(composition) => {
+                hasCompositions = true
+                summary.kind = 9
+                summary.name = String.from(composition.name.name.view())
+                summary.visibility = .Private
+                summary.span = composition.name.span
+                summary.declHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Example(exampleDecl) => {
+                summary.kind = 10
+                summary.name = String.from(exampleDecl.name.name.view())
+                summary.visibility = .Private
+                summary.span = exampleDecl.span
+                if exampleDecl.body != noBlock && exampleDecl.body < arena.blocks.len() {
+                    let bSpan = arena.block(exampleDecl.body).span
+                    summary.hasBody = true
+                    summary.bodyStartByte = bSpan.begin.byte
+                    summary.bodyEndByte = bSpan.end.byte
+                    summary.bodyHash = computeTokenSliceHash(src, bSpan.begin.byte, bSpan.end.byte)
+                }
+                examples.push(FileExampleSummary {
+                    itemIndex: itemIndex,
+                    name: String.from(exampleDecl.name.name.view()),
+                    span: exampleDecl.span,
+                    bodyStartByte: summary.bodyStartByte,
+                    bodyEndByte: summary.bodyEndByte,
+                    bodyHash: String.from(summary.bodyHash.view()),
+                })
+            }
+        }
+        decls.push(move summary)
+    }
+
+    return FileSummary {
+        valid: true,
+        modulePath: String.from(module.modulePath.view()),
+        displayPath: String.from(module.displayPath.view()),
+        contentHash: String.from(module.sourceHash.view()),
+        targetOs: targetOs,
+        fileSpan: ast.span,
+        validatedDepsHash: String.empty(),
+        hasCompositions: hasCompositions,
+        imports: move imports,
+        decls: move decls,
+        examples: move examples,
+    }
+}
+
+// ============================================================================
+// Reconstructing resolve-stage views directly from FileSummary (zero AST parse)
+// ============================================================================
+
+pub fun rebuildUsesFromSummary(imports: Vec<FileImportSummary>, fileId: FileId) -> Vec<UseDecl> {
+    var uses = Vec::<UseDecl>.withCapacity(imports.len())
+    for i in 0..imports.len() {
+        let imp = imports.at(i)
+        var path = Vec::<Identifier>.withCapacity(imp.pathNames.len())
+        for p in 0..imp.pathNames.len() {
+            var sp = if p < imp.pathSpans.len() { imp.pathSpans.at(p) } else { imp.span }
+            sp.file = fileId
+            path.push(Identifier {
+                name: String.from(imp.pathNames.at(p).view()),
+                span: sp,
+            })
+        }
+        var group = Vec::<Identifier>.withCapacity(imp.groupNames.len())
+        for g in 0..imp.groupNames.len() {
+            var sp = if g < imp.groupSpans.len() { imp.groupSpans.at(g) } else { imp.span }
+            sp.file = fileId
+            group.push(Identifier {
+                name: String.from(imp.groupNames.at(g).view()),
+                span: sp,
+            })
+        }
+        var declSpan = imp.span
+        declSpan.file = fileId
+        uses.push(UseDecl {
+            path: move path,
+            hasGroup: imp.hasGroup,
+            group: move group,
+            span: declSpan,
+        })
+    }
+    return move uses
+}
+
+pub fun itemPlansFromFileSummary(summary: FileSummary, fileId: FileId) -> Vec<ItemPlan> {
+    var plans = Vec::<ItemPlan>.withCapacity(summary.decls.len())
+    for i in 0..summary.decls.len() {
+        let decl = summary.decls.at(i)
+        var sp = decl.span
+        sp.file = fileId
+        var variants = Vec::<PlanName>.withCapacity(decl.variants.len())
+        for vi in 0..decl.variants.len() {
+            var vSpan = decl.variants.at(vi).span
+            vSpan.file = fileId
+            variants.push(PlanName {
+                name: String.from(decl.variants.at(vi).name.view()),
+                span: vSpan,
+            })
+        }
+        var members = Vec::<PlanMember>.withCapacity(decl.members.len())
+        for mi in 0..decl.members.len() {
+            let m = decl.members.at(mi)
+            var mSpan = m.span
+            mSpan.file = fileId
+            members.push(PlanMember {
+                memberIndex: m.memberIndex,
+                kind: m.kind,
+                name: String.from(m.name.view()),
+                visibility: m.visibility,
+                span: mSpan,
+            })
+        }
+        plans.push(ItemPlan {
+            itemIndex: decl.itemIndex,
+            kind: decl.kind,
+            name: String.from(decl.name.view()),
+            visibility: decl.visibility,
+            span: sp,
+            isTrust: decl.isTrust,
+            hasInterface: decl.hasInterface,
+            traitTypeId: noType,
+            targetTypeId: noType,
+            hasDestroy: decl.hasDestroy,
+            variants: move variants,
+            members: move members,
+        })
+    }
+    return move plans
+}
+
+pub fun findFileDeclSummary(summary: FileSummary, itemIndex: USize) -> Option<USize> {
+    if itemIndex < summary.decls.len() && summary.decls.at(itemIndex).itemIndex == itemIndex {
+        return Some(itemIndex)
+    }
+    for i in 0..summary.decls.len() {
+        if summary.decls.at(i).itemIndex == itemIndex {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+pub fun lookupFileBodyHash(
+    summary: FileSummary,
+    itemIndex: USize,
+    memberIndex: USize,
+    isMethod: Bool,
+    isInterfaceMethod: Bool,
+    isDestroy: Bool,
+    isExample: Bool,
+) -> String {
+    if !summary.valid {
+        return String.empty()
+    }
+    match findFileDeclSummary(summary, itemIndex) {
+        Some(idx) => {
+            let d = summary.decls.at(idx)
+            if isMethod || isInterfaceMethod || isDestroy {
+                for m in 0..d.members.len() {
+                    let mem = d.members.at(m)
+                    if mem.memberIndex == memberIndex {
+                        return String.from(mem.bodyHash.view())
+                    }
+                }
+                return String.empty()
+            }
+            if isExample || d.kind == 0 || d.kind == 10 {
+                return String.from(d.bodyHash.view())
+            }
+            return String.empty()
+        }
+        None => return String.empty()
+    }
+}
+
+pub fun lookupFileBodyHasSpan(
+    summary: FileSummary,
+    itemIndex: USize,
+    memberIndex: USize,
+    isMethod: Bool,
+    isInterfaceMethod: Bool,
+    isDestroy: Bool,
+    isExample: Bool,
+) -> Bool {
+    if !summary.valid {
+        return false
+    }
+    match findFileDeclSummary(summary, itemIndex) {
+        Some(idx) => {
+            let d = summary.decls.at(idx)
+            if isMethod || isInterfaceMethod || isDestroy {
+                for m in 0..d.members.len() {
+                    let mem = d.members.at(m)
+                    if mem.memberIndex == memberIndex {
+                        return mem.hasBody && mem.bodyStartByte < mem.bodyEndByte
+                    }
+                }
+                return false
+            }
+            if isExample || d.kind == 0 || d.kind == 10 {
+                return d.hasBody && d.bodyStartByte < d.bodyEndByte
+            }
+            return false
+        }
+        None => return false
+    }
+}
+
+// ============================================================================
+// Lazy on-demand parsing & AST block/expr resolution
+// ============================================================================
+
+/// Lazily reads, lexes, parses, and OS-filters an unparsed `LoadedModule`.
+/// Returns true if the module is now parsed (whether already parsed or freshly parsed).
+pub fun ensureLoadedModuleParsed(
+    mut module: LoadedModule,
+    triple: Text,
+    mut lazyFilesParsed: USize,
+    mut lazyParseNanos: U64,
+) -> Bool {
+    if module.parsed {
+        return true
+    }
+    let start = Instant.now()
+    if module.sourceText.len() == 0 && module.filePath.len() > 0 {
+        match readToString(module.filePath.view()) {
+            Ok(text) => {
+                module.sourceText = move text
+            }
+            Err(_) => return false
+        }
+    }
+    var parsed = parseSource(module.fileId, module.sourceText.view())
+    module.ast = move parsed.file
+    module.arena = move parsed.arena
+    module.parsed = true
+    var ignoredDiags = Vec::<Diagnostic>.withCapacity(0)
+    filterSingleModuleByTargetOs(mut module, triple, mut ignoredDiags)
+    lazyFilesParsed += 1
+    lazyParseNanos += start.elapsed().nanos
+    return true
+}
+
+pub fun ensurePackageModuleParsed(mut package: ResolvedPackage, moduleId: ModuleId) -> Bool {
+    if moduleId >= package.modules.len() {
+        return false
+    }
+    if package.modules.at(moduleId).parsed {
+        return true
+    }
+    let triple = String.from(package.rootManifest.target.triple.view())
+    var count = package.lazyFilesParsed
+    var nanos = package.lazyParseNanos
+    var modRef = package.modules.atMut(moduleId)
+    let ok = ensureLoadedModuleParsed(mut modRef, triple.view(), mut count, mut nanos)
+    package.lazyFilesParsed = count
+    package.lazyParseNanos = nanos
+    return ok
+}
+
+/// Resolves the AST BlockId of a function/method/destroy/example inside a parsed module.
+pub fun resolveAstBlockId(
+    module: LoadedModule,
+    astItemIndex: USize,
+    astMemberIndex: USize,
+    isMethod: Bool,
+    isInterfaceMethod: Bool,
+    isDestroy: Bool,
+    isExample: Bool,
+) -> BlockId {
+    if !module.parsed || astItemIndex >= module.ast.items.len() {
+        return noBlock
+    }
+    let itemId = module.ast.items.at(astItemIndex)
+    let item = module.arena.item(itemId)
+    match item.declaration {
+        .Function(function) => {
+            if !isMethod && !isInterfaceMethod && !isDestroy && !isExample && function.hasBody {
+                return function.body
+            }
+        }
+        .Example(exampleDecl) => {
+            if isExample {
+                return exampleDecl.body
+            }
+        }
+        .Interface(interfaceDecl) => {
+            if isInterfaceMethod && astMemberIndex < interfaceDecl.members.len() {
+                match interfaceDecl.members.at(astMemberIndex).kind {
+                    .Function(function) => {
+                        if function.hasBody {
+                            return function.body
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .Impl(implementation) => {
+            if astMemberIndex < implementation.members.len() {
+                match implementation.members.at(astMemberIndex).kind {
+                    .Function(function) => {
+                        if isMethod && !isDestroy && function.hasBody {
+                            return function.body
+                        }
+                    }
+                    .Destroy(destroyDecl) => {
+                        if isDestroy {
+                            return destroyDecl.body
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return noBlock
+}
+
+/// Resolves the AST initializer NodeId of a top-level or impl constant/static in a parsed module.
+pub fun resolveAstConstExprNode(
+    module: LoadedModule,
+    astItemIndex: USize,
+    astMemberIndex: USize,
+    isImplConst: Bool,
+) -> NodeId {
+    if !module.parsed || astItemIndex >= module.ast.items.len() {
+        return noNode
+    }
+    let itemId = module.ast.items.at(astItemIndex)
+    let item = module.arena.item(itemId)
+    match item.declaration {
+        .Constant(constant) => {
+            if !isImplConst {
+                return constant.value
+            }
+        }
+        .Static(staticDecl) => {
+            if !isImplConst {
+                return staticDecl.value
+            }
+        }
+        .Impl(implementation) => {
+            if isImplConst && astMemberIndex < implementation.members.len() {
+                match implementation.members.at(astMemberIndex).kind {
+                    .Constant(constant) => return constant.value
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return noNode
+}
+
+// ============================================================================
+// Authenticated persistence (<cache>/files-v1/<projectKey>.fsum)
+// ============================================================================
+
+struct SummaryPathIndex {
+    keys: Vec<String>
+    values: Vec<USize>
+    slots: Vec<USize>
+}
+
+impl SummaryPathIndex {
+    fun new(cap: USize) -> SummaryPathIndex {
+        return SummaryPathIndex {
+            keys: Vec::<String>.withCapacity(cap),
+            values: Vec::<USize>.withCapacity(cap),
+            slots: Vec::<USize>.withCapacity(0),
+        }
+    }
+
+    fun grow(mut self, minCap: USize) {
+        var cap: USize = 64
+        while cap < minCap {
+            cap = cap * 2
+        }
+        var nextSlots = Vec::<USize>.withCapacity(cap)
+        for _ in 0..cap {
+            nextSlots.push(noIdx)
+        }
+        let mask = cap - 1
+        for i in 0..self.keys.len() {
+            var slot = (stableHashU64(self.keys.at(i).view()) as USize) & mask
+            while nextSlots.at(slot) != noIdx {
+                slot = (slot + 1) & mask
+            }
+            let _ = nextSlots.replaceAt(slot, i)
+        }
+        self.slots = move nextSlots
+    }
+
+    fun get(self, key: Text) -> USize {
+        if self.slots.len() == 0 {
+            return noIdx
+        }
+        let mask = self.slots.len() - 1
+        var slot = (stableHashU64(key) as USize) & mask
+        while self.slots.at(slot) != noIdx {
+            let idx = self.slots.at(slot)
+            if self.keys.at(idx).view() == key {
+                return self.values.at(idx)
+            }
+            slot = (slot + 1) & mask
+        }
+        return noIdx
+    }
+
+    fun insert(mut self, key: Text, value: USize) {
+        if self.slots.len() > 0 {
+            let mask = self.slots.len() - 1
+            var slot = (stableHashU64(key) as USize) & mask
+            while self.slots.at(slot) != noIdx {
+                let idx = self.slots.at(slot)
+                if self.keys.at(idx).view() == key {
+                    let _ = self.values.replaceAt(idx, value)
+                    return
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        if self.slots.len() == 0 || (self.keys.len() + 1) * 2 > self.slots.len() {
+            let nextCap: USize = if self.slots.len() == 0 { 64 } else { self.slots.len() * 2 }
+            self.grow(nextCap)
+        }
+        let mask = self.slots.len() - 1
+        var slot = (stableHashU64(key) as USize) & mask
+        while self.slots.at(slot) != noIdx {
+            slot = (slot + 1) & mask
+        }
+        let idx = self.keys.len()
+        self.keys.push(String.from(key))
+        self.values.push(value)
+        let _ = self.slots.replaceAt(slot, idx)
+    }
+}
+
+pub struct FileSummaryCache {
+    pub active: Bool
+    pub cachePath: String
+    pub targetOs: U8
+    pub bytesRead: USize
+    pub bytesWritten: USize
+    pub summaries: Vec<FileSummary>
+    index: SummaryPathIndex
+}
+
+pub fun emptyFileSummaryCache() -> FileSummaryCache {
+    return FileSummaryCache {
+        active: false,
+        cachePath: String.empty(),
+        targetOs: 0,
+        bytesRead: 0,
+        bytesWritten: 0,
+        summaries: Vec::<FileSummary>.withCapacity(0),
+        index: SummaryPathIndex.new(0),
+    }
+}
+
+fun hexNib(v: U8) -> Char {
+    let n = (v & 15) as U32
+    if n < 10 {
+        return Char.fromU32(48 + n).unwrapOr('0')
+    }
+    return Char.fromU32(87 + n).unwrapOr('a')
+}
+
+fun parseHexNib(b: U8) -> Option<U8> {
+    if b >= 48 && b <= 57 { return Some(b - 48) }
+    if b >= 97 && b <= 102 { return Some(b - 87) }
+    if b >= 65 && b <= 70 { return Some(b - 55) }
+    return None
+}
+
+fun escField(text: Text) -> String {
+    var out = String.withCapacity(text.len() + 4)
+    let bytes = text.asBytes()
+    for i in 0..bytes.len() {
+        let b = bytes.at(i)
+        if b == 37 || b == 9 || b == 10 || b == 13 || b == 59 || b == 44 || b == 124 {
+            out.pushChar('%')
+            out.pushChar(hexNib(b >> 4))
+            out.pushChar(hexNib(b & 15))
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
+        }
+    }
+    return move out
+}
+
+fun unescField(text: Text) -> Option<String> {
+    var out = String.withCapacity(text.len())
+    let bytes = text.asBytes()
+    var i: USize = 0
+    while i < bytes.len() {
+        let b = bytes.at(i)
+        if b == 37 {
+            if i + 2 >= bytes.len() {
+                return None
+            }
+            let hi = match parseHexNib(bytes.at(i + 1)) {
+                Some(v) => v
+                None => return None
+            }
+            let lo = match parseHexNib(bytes.at(i + 2)) {
+                Some(v) => v
+                None => return None
+            }
+            let val = ((hi as U32) << 4) | (lo as U32)
+            out.pushChar(Char.fromU32(val).unwrapOr('?'))
+            i += 3
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
+            i += 1
+        }
+    }
+    return Some(move out)
+}
+
+fun parseUsizeField(text: Text) -> Option<USize> {
+    if text.len() == 0 {
+        return None
+    }
+    var acc: USize = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        acc = acc * 10 + ((b - 48) as USize)
+    }
+    return Some(acc)
+}
+
+fun visToU8(v: Visibility) -> U8 {
+    match v {
+        .Private => return 0
+        .Package => return 1
+        .Public => return 2
+    }
+    return 0
+}
+
+fun u8ToVis(code: U8) -> Visibility {
+    if code == 2 { return .Public }
+    if code == 1 { return .Package }
+    return .Private
+}
+
+fun pushSpanText(mut out: String, sp: Span) {
+    out.pushFormat(sp.begin.byte)
+    out.pushChar(',')
+    out.pushFormat(sp.begin.line)
+    out.pushChar(',')
+    out.pushFormat(sp.begin.column)
+    out.pushChar(',')
+    out.pushFormat(sp.end.byte)
+    out.pushChar(',')
+    out.pushFormat(sp.end.line)
+    out.pushChar(',')
+    out.pushFormat(sp.end.column)
+}
+
+fun parseSpanText(text: Text, fileId: FileId) -> Option<Span> {
+    var nums = Vec::<USize>.withCapacity(6)
+    for part in text.split(",") {
+        match parseUsizeField(part) {
+            Some(v) => nums.push(v)
+            None => return None
+        }
+    }
+    if nums.len() != 6 {
+        return None
+    }
+    return Some(Span {
+        file: fileId,
+        begin: Position { byte: nums.at(0), line: nums.at(1), column: nums.at(2) },
+        end: Position { byte: nums.at(3), line: nums.at(4), column: nums.at(5) },
+    })
+}
+
+fun pushNameSpanList(mut out: String, names: Vec<String>, spans: Vec<Span>) {
+    for i in 0..names.len() {
+        if i != 0 {
+            out.pushChar(';')
+        }
+        out.push(escField(names.at(i).view()).view())
+        out.pushChar('|')
+        if i < spans.len() {
+            pushSpanText(mut out, spans.at(i))
+        } else {
+            pushSpanText(mut out, summaryZeroSpan(0))
+        }
+    }
+}
+
+fun parseNameSpanList(
+    text: Text,
+    fileId: FileId,
+    mut names: Vec<String>,
+    mut spans: Vec<Span>,
+) -> Bool {
+    if text.len() == 0 {
+        return true
+    }
+    for entry in text.split(";") {
+        if entry.len() == 0 {
+            continue
+        }
+        var pipePos = entry.len()
+        for ci in 0..entry.len() {
+            if entry.byteAt(ci) == 124 {
+                pipePos = ci
+                break
+            }
+        }
+        if pipePos >= entry.len() {
+            return false
+        }
+        match unescField(entry.slice(0, pipePos)) {
+            Some(n) => names.push(move n)
+            None => return false
+        }
+        match parseSpanText(entry.dropFirst(pipePos + 1), fileId) {
+            Some(sp) => spans.push(sp)
+            None => return false
+        }
+    }
+    return true
+}
+
+pub fun fileSummaryCachePath(cacheDir: Text, inputPath: Text, targetOs: U8) -> String {
+    if cacheDir.len() == 0 {
+        return String.empty()
+    }
+    var cwdText = String.empty()
+    match env.currentDir() {
+        Ok(dir) => {
+            cwdText = String.from(dir.asText())
+        }
+        Err(_) => {}
+    }
+    var d = Digest256.new()
+    d.updateField("fsum-v1")
+    d.updateField(cwdText.view())
+    d.updateField(inputPath)
+    d.updateU64(targetOs as U64)
+    let key = d.finishHex()
+    let dir = pathJoin(cacheDir, "files-v1")
+    var fileName = String.from(key.view())
+    fileName.push(".fsum")
+    return pathJoin(dir.view(), fileName.view())
+}
+
+pub fun serializeFileSummaries(summaries: Vec<FileSummary>, targetOs: U8) -> String {
+    var payload = String.withCapacity(summaries.len() * 512 + 256)
+    for si in 0..summaries.len() {
+        let s = summaries.at(si)
+        if !s.valid {
+            continue
+        }
+        payload.push("F\t")
+        payload.push(escField(s.modulePath.view()).view())
+        payload.push("\t")
+        payload.push(escField(s.displayPath.view()).view())
+        payload.push("\t")
+        payload.push(s.contentHash.view())
+        payload.push("\t")
+        payload.pushFormat(s.targetOs)
+        payload.push("\t")
+        pushSpanText(mut payload, s.fileSpan)
+        payload.push("\t")
+        payload.push(s.validatedDepsHash.view())
+        payload.push("\t")
+        payload.push(if s.hasCompositions { "1" } else { "0" })
+        payload.push("\n")
+
+        for ii in 0..s.imports.len() {
+            let imp = s.imports.at(ii)
+            payload.push("I\t")
+            pushNameSpanList(mut payload, imp.pathNames, imp.pathSpans)
+            payload.push("\t")
+            payload.push(if imp.hasGroup { "1" } else { "0" })
+            payload.push("\t")
+            pushNameSpanList(mut payload, imp.groupNames, imp.groupSpans)
+            payload.push("\t")
+            pushSpanText(mut payload, imp.span)
+            payload.push("\n")
+        }
+
+        for di in 0..s.decls.len() {
+            let d = s.decls.at(di)
+            payload.push("D\t")
+            payload.pushFormat(d.itemIndex)
+            payload.push("\t")
+            payload.pushFormat(d.kind)
+            payload.push("\t")
+            payload.push(escField(d.name.view()).view())
+            payload.push("\t")
+            payload.pushFormat(visToU8(d.visibility))
+            payload.push("\t")
+            pushSpanText(mut payload, d.span)
+            payload.push("\t")
+            pushSpanText(mut payload, d.itemSpan)
+            payload.push("\t")
+            payload.push(d.declHash.view())
+            payload.push("\t")
+            payload.push(if d.hasBody { "1" } else { "0" })
+            payload.push("\t")
+            payload.pushFormat(d.bodyStartByte)
+            payload.push("\t")
+            payload.pushFormat(d.bodyEndByte)
+            payload.push("\t")
+            payload.push(d.bodyHash.view())
+            payload.push("\t")
+            payload.push(if d.isTrust { "1" } else { "0" })
+            payload.push("\t")
+            payload.push(if d.hasInterface { "1" } else { "0" })
+            payload.push("\t")
+            pushNameSpanList(mut payload, d.traitPathNames, d.traitPathSpans)
+            payload.push("\t")
+            pushSpanText(mut payload, d.traitSpan)
+            payload.push("\t")
+            pushNameSpanList(mut payload, d.targetPathNames, d.targetPathSpans)
+            payload.push("\t")
+            pushSpanText(mut payload, d.targetSpan)
+            payload.push("\t")
+            payload.push(if d.targetIsGenericParam { "1" } else { "0" })
+            payload.push("\t")
+            payload.push(escField(d.targetLastSegment.view()).view())
+            payload.push("\t")
+            payload.push(if d.hasDestroy { "1" } else { "0" })
+            payload.push("\n")
+
+            for vi in 0..d.variants.len() {
+                let v = d.variants.at(vi)
+                payload.push("V\t")
+                payload.push(escField(v.name.view()).view())
+                payload.push("\t")
+                pushSpanText(mut payload, v.span)
+                payload.push("\n")
+            }
+            for mi in 0..d.members.len() {
+                let m = d.members.at(mi)
+                payload.push("M\t")
+                payload.pushFormat(m.memberIndex)
+                payload.push("\t")
+                payload.pushFormat(m.kind)
+                payload.push("\t")
+                payload.push(escField(m.name.view()).view())
+                payload.push("\t")
+                payload.pushFormat(visToU8(m.visibility))
+                payload.push("\t")
+                pushSpanText(mut payload, m.span)
+                payload.push("\t")
+                payload.push(if m.hasBody { "1" } else { "0" })
+                payload.push("\t")
+                payload.pushFormat(m.bodyStartByte)
+                payload.push("\t")
+                payload.pushFormat(m.bodyEndByte)
+                payload.push("\t")
+                payload.push(m.bodyHash.view())
+                payload.push("\n")
+            }
+        }
+
+        for ei in 0..s.examples.len() {
+            let ex = s.examples.at(ei)
+            payload.push("E\t")
+            payload.pushFormat(ex.itemIndex)
+            payload.push("\t")
+            payload.push(escField(ex.name.view()).view())
+            payload.push("\t")
+            pushSpanText(mut payload, ex.span)
+            payload.push("\t")
+            payload.pushFormat(ex.bodyStartByte)
+            payload.push("\t")
+            payload.pushFormat(ex.bodyEndByte)
+            payload.push("\t")
+            payload.push(ex.bodyHash.view())
+            payload.push("\n")
+        }
+    }
+
+    let digest = fingerprintText(payload.view())
+    var full = String.withCapacity(payload.len() + 128)
+    full.push(fileSummaryHeader)
+    full.push("\nDIGEST ")
+    full.push(digest.view())
+    full.push("\nOS ")
+    full.pushFormat(targetOs)
+    full.push("\n")
+    full.push(payload.view())
+    return move full
+}
+
+fun appendDeclVariant(mut out: Vec<FileSummary>, lastIdx: USize, declIdx: USize, move item: FilePlanName) {
+    var summary = out.atMut(lastIdx)
+    summary.decls.atMut(declIdx).variants.push(move item)
+}
+
+fun appendDeclMember(mut out: Vec<FileSummary>, lastIdx: USize, declIdx: USize, move item: FilePlanMember) {
+    var summary = out.atMut(lastIdx)
+    summary.decls.atMut(declIdx).members.push(move item)
+}
+
+pub fun deserializeFileSummaries(raw: Text, expectedTargetOs: U8) -> Vec<FileSummary> {
+    var out = Vec::<FileSummary>.withCapacity(32)
+    var nl1 = raw.len()
+    var nl2 = raw.len()
+    var nl3 = raw.len()
+    var pos: USize = 0
+    while pos < raw.len() {
+        if raw.byteAt(pos) == 10 {
+            if nl1 == raw.len() {
+                nl1 = pos
+            } else if nl2 == raw.len() {
+                nl2 = pos
+            } else {
+                nl3 = pos
+                break
+            }
+        }
+        pos += 1
+    }
+    if nl3 >= raw.len() {
+        return move out
+    }
+    let line1 = raw.slice(0, nl1)
+    let line2 = raw.slice(nl1 + 1, nl2)
+    let line3 = raw.slice(nl2 + 1, nl3)
+    if line1 != fileSummaryHeader || !line2.startsWith("DIGEST ") || !line3.startsWith("OS ") {
+        return move out
+    }
+    let expectedDigest = line2.dropFirst(7)
+    let storedOs = parseUsizeField(line3.dropFirst(3)).unwrapOr(999)
+    if storedOs != (expectedTargetOs as USize) {
+        return move out
+    }
+    let payload = raw.dropFirst(nl3 + 1)
+    if fingerprintText(payload).view() != expectedDigest {
+        return move out
+    }
+
+    for line in payload.lines() {
+        if line.len() == 0 {
+            continue
+        }
+        var cols = Vec::<Text>.withCapacity(24)
+        for col in line.split("\t") {
+            cols.push(col)
+        }
+        if cols.len() == 0 {
+            continue
+        }
+        let tag = cols.at(0)
+        if tag == "F" {
+            if cols.len() != 8 {
+                out.clear()
+                return move out
+            }
+            let modPath = match unescField(cols.at(1)) {
+                Some(v) => move v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let dispPath = match unescField(cols.at(2)) {
+                Some(v) => move v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let tOs = parseUsizeField(cols.at(4)).unwrapOr(999)
+            let fSpan = match parseSpanText(cols.at(5), 0) {
+                Some(sp) => sp
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            out.push(FileSummary {
+                valid: true,
+                modulePath: move modPath,
+                displayPath: move dispPath,
+                contentHash: String.from(cols.at(3)),
+                targetOs: U8.truncate(tOs as U64),
+                fileSpan: fSpan,
+                validatedDepsHash: String.from(cols.at(6)),
+                hasCompositions: cols.at(7) == "1",
+                imports: Vec::<FileImportSummary>.withCapacity(4),
+                decls: Vec::<FileDeclSummary>.withCapacity(8),
+                examples: Vec::<FileExampleSummary>.withCapacity(0),
+            })
+        } else if tag == "I" {
+            if cols.len() != 5 || out.len() == 0 {
+                out.clear()
+                return move out
+            }
+            var pNames = Vec::<String>.withCapacity(4)
+            var pSpans = Vec::<Span>.withCapacity(4)
+            var gNames = Vec::<String>.withCapacity(2)
+            var gSpans = Vec::<Span>.withCapacity(2)
+            if !parseNameSpanList(cols.at(1), 0, mut pNames, mut pSpans) ||
+                !parseNameSpanList(cols.at(3), 0, mut gNames, mut gSpans) {
+                out.clear()
+                return move out
+            }
+            let sp = match parseSpanText(cols.at(4), 0) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let lastIdx = out.len() - 1
+            var cur = out.atMut(lastIdx)
+            cur.imports.push(FileImportSummary {
+                pathNames: move pNames,
+                pathSpans: move pSpans,
+                hasGroup: cols.at(2) == "1",
+                groupNames: move gNames,
+                groupSpans: move gSpans,
+                span: sp,
+            })
+        } else if tag == "D" {
+            if cols.len() != 21 || out.len() == 0 {
+                out.clear()
+                return move out
+            }
+            let itemIdx = match parseUsizeField(cols.at(1)) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let kindVal = match parseUsizeField(cols.at(2)) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let name = match unescField(cols.at(3)) {
+                Some(v) => move v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let visVal = parseUsizeField(cols.at(4)).unwrapOr(0)
+            let sp = match parseSpanText(cols.at(5), 0) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let itemSp = match parseSpanText(cols.at(6), 0) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let bStart = parseUsizeField(cols.at(9)).unwrapOr(0)
+            let bEnd = parseUsizeField(cols.at(10)).unwrapOr(0)
+            var trNames = Vec::<String>.withCapacity(2)
+            var trSpans = Vec::<Span>.withCapacity(2)
+            if !parseNameSpanList(cols.at(14), 0, mut trNames, mut trSpans) {
+                out.clear()
+                return move out
+            }
+            let trSpan = match parseSpanText(cols.at(15), 0) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            var tgNames = Vec::<String>.withCapacity(2)
+            var tgSpans = Vec::<Span>.withCapacity(2)
+            if !parseNameSpanList(cols.at(16), 0, mut tgNames, mut tgSpans) {
+                out.clear()
+                return move out
+            }
+            let tgSpan = match parseSpanText(cols.at(17), 0) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let tgLast = match unescField(cols.at(19)) {
+                Some(v) => move v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let lastIdx = out.len() - 1
+            var cur = out.atMut(lastIdx)
+            cur.decls.push(FileDeclSummary {
+                itemIndex: itemIdx,
+                kind: U8.truncate(kindVal as U64),
+                name: move name,
+                visibility: u8ToVis(U8.truncate(visVal as U64)),
+                span: sp,
+                itemSpan: itemSp,
+                declHash: String.from(cols.at(7)),
+                hasBody: cols.at(8) == "1",
+                bodyStartByte: bStart,
+                bodyEndByte: bEnd,
+                bodyHash: String.from(cols.at(11)),
+                isTrust: cols.at(12) == "1",
+                hasInterface: cols.at(13) == "1",
+                traitPathNames: move trNames,
+                traitPathSpans: move trSpans,
+                traitSpan: trSpan,
+                targetPathNames: move tgNames,
+                targetPathSpans: move tgSpans,
+                targetSpan: tgSpan,
+                targetIsGenericParam: cols.at(18) == "1",
+                targetLastSegment: move tgLast,
+                hasDestroy: cols.at(20) == "1",
+                variants: Vec::<FilePlanName>.withCapacity(0),
+                members: Vec::<FilePlanMember>.withCapacity(0),
+            })
+        } else if tag == "V" {
+            if cols.len() != 3 || out.len() == 0 {
+                out.clear()
+                return move out
+            }
+            let lastIdx = out.len() - 1
+            if out.at(lastIdx).decls.len() == 0 {
+                out.clear()
+                return move out
+            }
+            let vName = match unescField(cols.at(1)) {
+                Some(v) => move v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let vSpan = match parseSpanText(cols.at(2), 0) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let declIdx = out.at(lastIdx).decls.len() - 1
+            appendDeclVariant(mut out, lastIdx, declIdx, FilePlanName { name: move vName, span: vSpan })
+        } else if tag == "M" {
+            if cols.len() != 10 || out.len() == 0 {
+                out.clear()
+                return move out
+            }
+            let lastIdx = out.len() - 1
+            if out.at(lastIdx).decls.len() == 0 {
+                out.clear()
+                return move out
+            }
+            let mIdx = parseUsizeField(cols.at(1)).unwrapOr(0)
+            let mKind = parseUsizeField(cols.at(2)).unwrapOr(0)
+            let mName = match unescField(cols.at(3)) {
+                Some(v) => move v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let mVis = parseUsizeField(cols.at(4)).unwrapOr(0)
+            let mSpan = match parseSpanText(cols.at(5), 0) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let mStart = parseUsizeField(cols.at(7)).unwrapOr(0)
+            let mEnd = parseUsizeField(cols.at(8)).unwrapOr(0)
+            let declIdx = out.at(lastIdx).decls.len() - 1
+            appendDeclMember(mut out, lastIdx, declIdx, FilePlanMember {
+                memberIndex: mIdx,
+                kind: U8.truncate(mKind as U64),
+                name: move mName,
+                visibility: u8ToVis(U8.truncate(mVis as U64)),
+                span: mSpan,
+                hasBody: cols.at(6) == "1",
+                bodyStartByte: mStart,
+                bodyEndByte: mEnd,
+                bodyHash: String.from(cols.at(9)),
+            })
+        } else if tag == "E" {
+            if cols.len() != 7 || out.len() == 0 {
+                out.clear()
+                return move out
+            }
+            let eIdx = parseUsizeField(cols.at(1)).unwrapOr(0)
+            let eName = match unescField(cols.at(2)) {
+                Some(v) => move v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let eSpan = match parseSpanText(cols.at(3), 0) {
+                Some(v) => v
+                None => {
+                    out.clear()
+                    return move out
+                }
+            }
+            let eStart = parseUsizeField(cols.at(4)).unwrapOr(0)
+            let eEnd = parseUsizeField(cols.at(5)).unwrapOr(0)
+            let lastIdx = out.len() - 1
+            var cur = out.atMut(lastIdx)
+            cur.examples.push(FileExampleSummary {
+                itemIndex: eIdx,
+                name: move eName,
+                span: eSpan,
+                bodyStartByte: eStart,
+                bodyEndByte: eEnd,
+                bodyHash: String.from(cols.at(6)),
+            })
+        }
+    }
+    return move out
+}
+
+pub fun loadFileSummaryCache(cacheDir: Text, inputPath: Text, targetOs: U8) -> FileSummaryCache {
+    var cache = emptyFileSummaryCache()
+    cache.targetOs = targetOs
+    if cacheDir.len() == 0 {
+        return move cache
+    }
+    cache.cachePath = fileSummaryCachePath(cacheDir, inputPath, targetOs)
+    cache.active = cache.cachePath.len() > 0
+    if !cache.active {
+        return move cache
+    }
+    match readToString(cache.cachePath.view()) {
+        Ok(raw) => {
+            cache.bytesRead = raw.len()
+            var loaded = deserializeFileSummaries(raw.view(), targetOs)
+            cache.index = SummaryPathIndex.new(loaded.len() + 16)
+            for i in 0..loaded.len() {
+                cache.index.insert(loaded.at(i).modulePath.view(), i)
+            }
+            cache.summaries = move loaded
+        }
+        Err(_) => {}
+    }
+    return move cache
+}
+
+pub fun saveFileSummaryCache(mut cache: FileSummaryCache, summaries: Vec<FileSummary>) -> USize {
+    if !cache.active || cache.cachePath.len() == 0 {
+        return 0
+    }
+    let text = serializeFileSummaries(summaries, cache.targetOs)
+    if text.len() == 0 {
+        return 0
+    }
+    var lastSlash = cache.cachePath.len()
+    for i in 0..cache.cachePath.len() {
+        if cache.cachePath.view().byteAt(i) == 47 {
+            lastSlash = i
+        }
+    }
+    if lastSlash < cache.cachePath.len() && lastSlash > 0 {
+        let _ = createDirAll(cache.cachePath.view().slice(0, lastSlash))
+    }
+    match writeAtomic(cache.cachePath.view(), text.asBytes()) {
+        Ok(_) => {
+            cache.bytesWritten += text.len()
+            return text.len()
+        }
+        Err(_) => return 0
+    }
+}
+
+impl FileSummaryCache {
+    pub fun lookupMatching(
+        self,
+        modulePath: Text,
+        contentHash: Text,
+        targetOs: U8,
+    ) -> Option<USize> {
+        if !self.active {
+            return None
+        }
+        let idx = self.index.get(modulePath)
+        if idx == noIdx || idx >= self.summaries.len() {
+            return None
+        }
+        let s = self.summaries.at(idx)
+        if s.valid && s.contentHash.view() == contentHash && s.targetOs == targetOs {
+            return Some(idx)
+        }
+        return None
+    }
+}
+
+pub fun cloneFileSummary(s: FileSummary, fileId: FileId) -> FileSummary {
+    var imports = Vec::<FileImportSummary>.withCapacity(s.imports.len())
+    for i in 0..s.imports.len() {
+        let imp = s.imports.at(i)
+        var pNames = Vec::<String>.withCapacity(imp.pathNames.len())
+        var pSpans = Vec::<Span>.withCapacity(imp.pathSpans.len())
+        for p in 0..imp.pathNames.len() {
+            pNames.push(String.from(imp.pathNames.at(p).view()))
+        }
+        for p in 0..imp.pathSpans.len() {
+            var sp = imp.pathSpans.at(p)
+            sp.file = fileId
+            pSpans.push(sp)
+        }
+        var gNames = Vec::<String>.withCapacity(imp.groupNames.len())
+        var gSpans = Vec::<Span>.withCapacity(imp.groupSpans.len())
+        for g in 0..imp.groupNames.len() {
+            gNames.push(String.from(imp.groupNames.at(g).view()))
+        }
+        for g in 0..imp.groupSpans.len() {
+            var sp = imp.groupSpans.at(g)
+            sp.file = fileId
+            gSpans.push(sp)
+        }
+        var sp = imp.span
+        sp.file = fileId
+        imports.push(FileImportSummary {
+            pathNames: move pNames,
+            pathSpans: move pSpans,
+            hasGroup: imp.hasGroup,
+            groupNames: move gNames,
+            groupSpans: move gSpans,
+            span: sp,
+        })
+    }
+    var decls = Vec::<FileDeclSummary>.withCapacity(s.decls.len())
+    for i in 0..s.decls.len() {
+        let d = s.decls.at(i)
+        var sp = d.span
+        sp.file = fileId
+        var iSp = d.itemSpan
+        iSp.file = fileId
+        var trSp = d.traitSpan
+        trSp.file = fileId
+        var tgSp = d.targetSpan
+        tgSp.file = fileId
+        var trNames = Vec::<String>.withCapacity(d.traitPathNames.len())
+        var trSpans = Vec::<Span>.withCapacity(d.traitPathSpans.len())
+        for k in 0..d.traitPathNames.len() {
+            trNames.push(String.from(d.traitPathNames.at(k).view()))
+        }
+        for k in 0..d.traitPathSpans.len() {
+            var x = d.traitPathSpans.at(k)
+            x.file = fileId
+            trSpans.push(x)
+        }
+        var tgNames = Vec::<String>.withCapacity(d.targetPathNames.len())
+        var tgSpans = Vec::<Span>.withCapacity(d.targetPathSpans.len())
+        for k in 0..d.targetPathNames.len() {
+            tgNames.push(String.from(d.targetPathNames.at(k).view()))
+        }
+        for k in 0..d.targetPathSpans.len() {
+            var x = d.targetPathSpans.at(k)
+            x.file = fileId
+            tgSpans.push(x)
+        }
+        var vars = Vec::<FilePlanName>.withCapacity(d.variants.len())
+        for k in 0..d.variants.len() {
+            var vs = d.variants.at(k).span
+            vs.file = fileId
+            vars.push(FilePlanName { name: String.from(d.variants.at(k).name.view()), span: vs })
+        }
+        var mems = Vec::<FilePlanMember>.withCapacity(d.members.len())
+        for k in 0..d.members.len() {
+            let m = d.members.at(k)
+            var ms = m.span
+            ms.file = fileId
+            mems.push(FilePlanMember {
+                memberIndex: m.memberIndex,
+                kind: m.kind,
+                name: String.from(m.name.view()),
+                visibility: m.visibility,
+                span: ms,
+                hasBody: m.hasBody,
+                bodyStartByte: m.bodyStartByte,
+                bodyEndByte: m.bodyEndByte,
+                bodyHash: String.from(m.bodyHash.view()),
+            })
+        }
+        decls.push(FileDeclSummary {
+            itemIndex: d.itemIndex,
+            kind: d.kind,
+            name: String.from(d.name.view()),
+            visibility: d.visibility,
+            span: sp,
+            itemSpan: iSp,
+            declHash: String.from(d.declHash.view()),
+            hasBody: d.hasBody,
+            bodyStartByte: d.bodyStartByte,
+            bodyEndByte: d.bodyEndByte,
+            bodyHash: String.from(d.bodyHash.view()),
+            isTrust: d.isTrust,
+            hasInterface: d.hasInterface,
+            traitPathNames: move trNames,
+            traitPathSpans: move trSpans,
+            traitSpan: trSp,
+            targetPathNames: move tgNames,
+            targetPathSpans: move tgSpans,
+            targetSpan: tgSp,
+            targetIsGenericParam: d.targetIsGenericParam,
+            targetLastSegment: String.from(d.targetLastSegment.view()),
+            hasDestroy: d.hasDestroy,
+            variants: move vars,
+            members: move mems,
+        })
+    }
+    var examples = Vec::<FileExampleSummary>.withCapacity(s.examples.len())
+    for i in 0..s.examples.len() {
+        let ex = s.examples.at(i)
+        var es = ex.span
+        es.file = fileId
+        examples.push(FileExampleSummary {
+            itemIndex: ex.itemIndex,
+            name: String.from(ex.name.view()),
+            span: es,
+            bodyStartByte: ex.bodyStartByte,
+            bodyEndByte: ex.bodyEndByte,
+            bodyHash: String.from(ex.bodyHash.view()),
+        })
+    }
+    var fSpan = s.fileSpan
+    fSpan.file = fileId
+    return FileSummary {
+        valid: s.valid,
+        modulePath: String.from(s.modulePath.view()),
+        displayPath: String.from(s.displayPath.view()),
+        contentHash: String.from(s.contentHash.view()),
+        targetOs: s.targetOs,
+        fileSpan: fSpan,
+        validatedDepsHash: String.from(s.validatedDepsHash.view()),
+        hasCompositions: s.hasCompositions,
+        imports: move imports,
+        decls: move decls,
+        examples: move examples,
+    }
+}
+
+example fileSummaryRoundTripAndCommentInvariance {
+    let bodyA: Text = "{{\n    let x = 1 + 2\n    return x\n}}"
+    let bodyB: Text = "{{\n    // added comment\n    let x = 1 + 2 /* inline */\n\n    return x\n}}"
+    let bodyC: Text = "{{\n    let x = 1 + 3\n    return x\n}}"
+    let hA = computeTokenSliceHash(bodyA, 0, bodyA.len())
+    let hB = computeTokenSliceHash(bodyB, 0, bodyB.len())
+    let hC = computeTokenSliceHash(bodyC, 0, bodyC.len())
+    expect hA.len() == 32
+    expect hA.view() == hB.view()
+    expect hA.view() != hC.view()
+
+    let src: Text = "use std.io.println\npub struct Point {{ pub x: I32 }}\npub fun add(a: I32) -> I32 {{\n    return a + 1\n}}\n"
+    var parsed = parseSource(0, src)
+    let mod = LoadedModule {
+        id: 0,
+        fileId: 0,
+        packageName: String.from("demo"),
+        modulePath: String.from("demo.main"),
+        filePath: String.from("src/main.zn"),
+        displayPath: String.from("src/main.zn"),
+        sourceText: String.from(src),
+        sourceHash: fingerprintText(src),
+        builtin: false,
+        isTest: false,
+        parsed: true,
+        fileSummaryReused: false,
+        moduleSummaryReused: false,
+        ast: move parsed.file,
+        arena: move parsed.arena,
+        importedModules: Vec::<ModuleId>.withCapacity(0),
+        fileSummary: emptyFileSummary(),
+        hasModuleSummary: false,
+        moduleSummary: emptyModuleSummary(),
+    }
+    let summary = extractFileSummary(mod, 1)
+    expect summary.valid
+    expect summary.imports.len() == 1
+    expect summary.decls.len() == 2
+    expect summary.decls.at(1).hasBody
+    expect summary.decls.at(1).bodyHash.len() == 32
+
+    var list = Vec::<FileSummary>.withCapacity(1)
+    list.push(move summary)
+    let encoded = serializeFileSummaries(list, 1)
+    let decoded = deserializeFileSummaries(encoded.view(), 1)
+    expect decoded.len() == 1
+    expect decoded.at(0).modulePath.view() == "demo.main"
+    expect decoded.at(0).imports.len() == 1
+    expect decoded.at(0).decls.len() == 2
+    expect decoded.at(0).decls.at(1).bodyHash.view() == list.at(0).decls.at(1).bodyHash.view()
+}

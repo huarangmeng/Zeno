@@ -9,6 +9,10 @@ use zeno.hir.{
     ResolvedPackage, SemaOptions, emptySemaTimings, noHirDecl, noHirFn, noHirType
 }
 use zeno.manifest.zeroSpan
+use zeno.resolve.fileSummary.ensurePackageModuleParsed
+use zeno.resolve.moduleSummary.{
+    cloneModuleSummary, loadModuleSummaryCache, saveModuleSummaryCache,
+}
 use zeno.sema.foreignAbi.validateForeignSignatures
 use zeno.sema.declMembers.{
     fillInterfaceDecl, registerConstantDecl, registerExampleDecl, registerForeignDecl,
@@ -18,11 +22,17 @@ use zeno.sema.declTypes.{
     createSyntheticPrimitiveDecls, createTypeShellForItem, fillEnumDecl, fillRecordDecl,
     fillTypeAliasDecl
 }
+use zeno.sema.moduleSummarySema.{
+    buildDeclDefIdIndex, canRestoreModuleDetailsFromSummary, captureModuleSummary,
+    computeDepsTypeSurfaceHash, computeTypeSurfaceHashFromState, prefillSummaryTypeHeaders,
+    restoreModuleDetailsFromSummary, restoreModuleTypeShellsFromSummary,
+}
 use zeno.sema.state.{
     BodyReuse, FnMeta, MemberDeclInfo, MethodInfo, MonoRequest, PendingBody, PendingConst,
     SemaState
 }
 use zeno.sema.support.{newBuckets, setCurrentModule}
+use zeno.summaryTypes.ModuleSummary
 
 pub fun newSemaState(package: ResolvedPackage, options: SemaOptions) -> SemaState {
     var rootModulePath = String.from(package.rootPackage.view())
@@ -34,7 +44,8 @@ pub fun newSemaState(package: ResolvedPackage, options: SemaOptions) -> SemaStat
     }
     var rootSpan = zeroSpan(0)
     if package.modules.len() > 0 {
-        rootSpan = package.modules.at(0).ast.span
+        let first = package.modules.at(0)
+        rootSpan = if first.parsed { first.ast.span } else { first.fileSummary.fileSpan }
     }
     var symbolDecls = Vec::<HirDeclId>.withCapacity(package.symbols.len())
     var symbolFns = Vec::<HirFnId>.withCapacity(package.symbols.len())
@@ -103,11 +114,34 @@ pub fun newSemaState(package: ResolvedPackage, options: SemaOptions) -> SemaStat
         exampleCounter: 0,
     }
 }
-pub fun lowerAllModules(mut state: SemaState, package: ResolvedPackage) {
+pub fun lowerAllModules(mut state: SemaState, mut package: ResolvedPackage) {
     createSyntheticPrimitiveDecls(mut state, package)
-    // Pass 1: register every type declaration shell before lowering fields.
-    for moduleId in 0..package.modules.len() {
+    let modCount = package.modules.len()
+    var summaryEligible = Vec::<Bool>.withCapacity(modCount)
+    for moduleId in 0..modCount {
+        let m = package.modules.at(moduleId)
+        let eligible = !m.parsed && m.hasModuleSummary && m.moduleSummary.valid &&
+            !m.fileSummary.hasCompositions &&
+            m.moduleSummary.contentHash.view() == m.sourceHash.view() &&
+            m.moduleSummary.targetTriple.view() == package.rootManifest.target.triple.view()
+        summaryEligible.push(eligible)
+    }
+
+    // Pass 1: register every type declaration shell (from ModuleSummary when eligible, else AST).
+    for moduleId in 0..modCount {
         setCurrentModule(mut state, package, moduleId)
+        if summaryEligible.at(moduleId) {
+            restoreModuleTypeShellsFromSummary(
+                mut state,
+                package,
+                moduleId,
+                package.modules.at(moduleId).moduleSummary,
+            )
+            continue
+        }
+        if !package.modules.at(moduleId).parsed {
+            let _ = ensurePackageModuleParsed(mut package, moduleId)
+        }
         let arena = package.modules.at(moduleId).arena
         let ast = package.modules.at(moduleId).ast
         var itemIndex: USize = 0
@@ -116,9 +150,57 @@ pub fun lowerAllModules(mut state: SemaState, package: ResolvedPackage) {
             itemIndex += 1
         }
     }
-    // Pass 2: complete type declarations and register functions, impls, and constants.
-    for moduleId in 0..package.modules.len() {
+
+    let defIdMap = buildDeclDefIdIndex(state)
+    // Pass 1.5: prefill generic parameter headers & type-alias targets for summary-eligible
+    // modules so even prelude types defined later in module order (e.g. core.result.Result)
+    // are immediately available if an earlier module is rebuilt from AST during Pass 2.
+    for moduleId in 0..modCount {
+        if summaryEligible.at(moduleId) {
+            prefillSummaryTypeHeaders(
+                mut state,
+                package,
+                moduleId,
+                package.modules.at(moduleId).moduleSummary,
+                defIdMap,
+            )
+        }
+    }
+    var typeSurfaceHashes = Vec::<String>.withCapacity(modCount)
+    var rebuiltDecls: USize = 0
+    var reusedDecls: USize = 0
+
+    // Pass 2: complete type declarations and register functions, impls, and constants
+    // in topological order so unchanged consumers reuse ModuleSummary when imported
+    // type surfaces did not change.
+    for moduleId in 0..modCount {
         setCurrentModule(mut state, package, moduleId)
+        var restored = false
+        if summaryEligible.at(moduleId) {
+            let curDepsTypeHash = computeDepsTypeSurfaceHash(package, moduleId, typeSurfaceHashes)
+            let summary = package.modules.at(moduleId).moduleSummary
+            if summary.depsTypeSurfaceHash.view() == curDepsTypeHash.view() &&
+                canRestoreModuleDetailsFromSummary(defIdMap, summary) {
+                let count = restoreModuleDetailsFromSummary(
+                    mut state,
+                    package,
+                    moduleId,
+                    summary,
+                    defIdMap,
+                )
+                reusedDecls += count
+                typeSurfaceHashes.push(String.from(summary.typeSurfaceHash.view()))
+                package.modules.atMut(moduleId).moduleSummaryReused = true
+                restored = true
+            }
+        }
+        if restored {
+            continue
+        }
+        if !package.modules.at(moduleId).parsed {
+            let _ = ensurePackageModuleParsed(mut package, moduleId)
+        }
+        let declsBefore = state.hir.decls.len() + state.hir.functions.len()
         let arena = package.modules.at(moduleId).arena
         let ast = package.modules.at(moduleId).ast
         var itemIndex: USize = 0
@@ -231,14 +313,72 @@ pub fun lowerAllModules(mut state: SemaState, package: ResolvedPackage) {
                 .Example(exampleDecl) => {
                     let modEntry = package.modules.at(moduleId)
                     if modEntry.isTest || modEntry.packageName.view() == package.rootPackage.view() {
-                        registerExampleDecl(mut state, package, moduleId, arena, exampleDecl)
+                        registerExampleDecl(mut state, package, moduleId, itemIndex, arena, exampleDecl)
                     }
                 }
                 .Composition(_) => {}
             }
             itemIndex += 1
         }
+        let declsAfter = state.hir.decls.len() + state.hir.functions.len()
+        if declsAfter >= declsBefore {
+            rebuiltDecls += declsAfter - declsBefore
+        }
+        typeSurfaceHashes.push(computeTypeSurfaceHashFromState(state, moduleId))
     }
     validateForeignSignatures(mut state, package)
-    state.timings.rebuiltDecls = state.hir.decls.len() + state.hir.functions.len()
+    state.timings.rebuiltDecls = rebuiltDecls
+    state.timings.reusedDecls = reusedDecls
+}
+
+pub fun persistModuleSummariesIfNeeded(
+    state: SemaState,
+    package: ResolvedPackage,
+    cacheDir: Text,
+    inputPath: Text,
+) -> USize {
+    if cacheDir.len() == 0 || state.diagnostics.len() > 0 {
+        return 0
+    }
+    let modCount = package.modules.len()
+    var needSave = false
+    for mi in 0..modCount {
+        if !package.modules.at(mi).moduleSummaryReused {
+            needSave = true
+            break
+        }
+    }
+    if !needSave {
+        return 0
+    }
+    var typeSurfaceHashes = Vec::<String>.withCapacity(modCount)
+    for mi in 0..modCount {
+        let m = package.modules.at(mi)
+        if m.moduleSummaryReused && m.moduleSummary.valid {
+            typeSurfaceHashes.push(String.from(m.moduleSummary.typeSurfaceHash.view()))
+        } else {
+            typeSurfaceHashes.push(computeTypeSurfaceHashFromState(state, mi))
+        }
+    }
+    var summaries = Vec::<ModuleSummary>.withCapacity(modCount)
+    for mi in 0..modCount {
+        let m = package.modules.at(mi)
+        let depsHash = computeDepsTypeSurfaceHash(package, mi, typeSurfaceHashes)
+        if m.moduleSummaryReused && m.moduleSummary.valid {
+            var copied = cloneModuleSummary(m.moduleSummary, 0)
+            copied.depsTypeSurfaceHash = move depsHash
+            summaries.push(move copied)
+        } else {
+            summaries.push(captureModuleSummary(
+                state,
+                package,
+                mi,
+                typeSurfaceHashes.at(mi).view(),
+                depsHash.view(),
+            ))
+        }
+    }
+    let triple = package.rootManifest.target.triple.view()
+    var cache = loadModuleSummaryCache(cacheDir, inputPath, triple)
+    return saveModuleSummaryCache(mut cache, move summaries)
 }

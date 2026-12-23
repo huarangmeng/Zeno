@@ -4,6 +4,9 @@ use core.mem.replace
 // ============================================================================
 
 use std.time.Instant
+use zeno.resolve.fileSummary.{
+    ensurePackageModuleParsed, resolveAstBlockId, resolveAstConstExprNode,
+}
 use zeno.ast.{
     AccessExpr, AccessMode, AssignOperator, Assignment, AstArena, BaseInitializer, BinaryExpr, BinaryOperator, BindingStatement,
     Block, BlockId, BlockRef, BreakStatement, CallExpr, CastExpr, ClosureExpr, ConstantStatement, ContinueStatement, EnumVariant,
@@ -75,7 +78,7 @@ use zeno.sema.symbols.{
 }
 use zeno.sema.typeBounds.checkOwnerCopyBounds
 use zeno.sema.interpolation.{isTemplateType, joinTemplate, slotArg, slotSyntax, templateDecl, templateNode}
-use zeno.sema.typeBounds.{parameterProvides, implementsInterface}
+use zeno.sema.typeBounds.{checkGenericBoundRequirements, parameterProvides, implementsInterface}
 use zeno.sema.typeInfer.{setInferBinding, typeContainsInferred, typesCompatible, unifyHirTypes}
 use zeno.sema.typeOps.{cloneTypeSubst, substituteType}
 use zeno.stableId.{formatClosureDeclPath, formatDefId}
@@ -1049,7 +1052,7 @@ fun lowerGenericArgsExpr(
             )
         }
         _ => {
-            return lowerExpr(
+            let baseResult = lowerExpr(
                 mut state,
                 package,
                 arena,
@@ -1057,8 +1060,105 @@ fun lowerGenericArgsExpr(
                 generic.base,
                 expectedType,
             )
+            return specializeGenericFuncRef(
+                mut state,
+                package,
+                ctx,
+                move baseResult,
+                move explicitTypes,
+                baseExpr.span,
+            )
         }
     }
+}
+
+fun specializeGenericFuncRef(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    ctx: BodyContext,
+    move baseResult: ExprResult,
+    genericArgs: Vec<HirTypeId>,
+    span: Span,
+) -> ExprResult {
+    var result = move baseResult
+    let exprId = result.exprId
+    if exprId == noHirExpr || exprId >= state.hir.exprs.len() {
+        return move result
+    }
+    if state.hir.exprs.at(exprId).kind != HirExprKind.FuncRef {
+        return move result
+    }
+    let fnId = state.hir.exprs.at(exprId).fnId
+    if fnId == noHirFn || fnId >= state.fnMetas.len() {
+        return move result
+    }
+    let meta = state.fnMetas.at(fnId)
+    let genCount = meta.genericParams.len()
+    if genCount == 0 {
+        return move result
+    }
+    if genericArgs.len() != genCount {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "generic function argument count mismatch",
+            "type",
+            span,
+        )
+        return move result
+    }
+    checkGenericBoundRequirements(
+        mut state,
+        package,
+        ctx,
+        meta.genericParams,
+        genericArgs,
+        span,
+    )
+    var bindings = Vec::<InferBinding>.withCapacity(genCount)
+    for i in 0..genCount {
+        let placeholderType = meta.genericParams.at(i).typeId
+        if typeIsInferred(state, placeholderType) {
+            let placeholder = state.hir.types.at(placeholderType)
+            setInferBinding(mut bindings, placeholder.inferVar, genericArgs.at(i))
+        }
+    }
+    let paramCount = meta.paramTypes.len()
+    var paramTypes = Vec::<HirTypeId>.withCapacity(paramCount)
+    for i in 0..paramCount {
+        paramTypes.push(substituteType(mut state, meta.paramTypes.at(i), bindings))
+    }
+    var returnType = substituteType(mut state, meta.returnType, bindings)
+    if meta.isAsync {
+        returnType = asyncFutureTypeOf(mut state, returnType, span)
+    }
+    let fnType = functionHirTypeId(mut state, move paramTypes, returnType, span)
+    state.hir.exprMut(exprId).typeId = fnType
+    result.typeId = fnType
+    var hirGenericArgs = Vec::<HirGenericArg>.withCapacity(genCount)
+    for i in 0..genCount {
+        hirGenericArgs.push(HirGenericArg {
+            kind: .Type,
+            typeId: genericArgs.at(i),
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+    }
+    state.hir.exprMut(exprId).genericArgs = move hirGenericArgs
+    let monoIdx = enqueueMonoRequest(
+        mut state,
+        fnId,
+        cloneTypeIds(genericArgs),
+        noHirDecl,
+        Vec::<HirTypeId>.withCapacity(0),
+        noHirType,
+    )
+    if !isGenericTemplateContext(state, ctx) {
+        state.monoCallExprs.push(exprId)
+        state.monoCallTargets.push(monoIdx)
+    }
+    return move result
 }
 
 fun lowerTrustBlockExpr(
@@ -2819,6 +2919,9 @@ fun lowerClosureExpr(
         astBlockId: noBlock,
         astItemIndex: 0,
         astMemberIndex: 0,
+        bodyHash: String.empty(),
+        bodyStartByte: 0,
+        bodyEndByte: 0,
         calls: Vec::<HirFnId>.withCapacity(0),
         callSpans: Vec::<Span>.withCapacity(0),
         effectExprs: move closureEffectExprs,
@@ -6935,7 +7038,7 @@ fun collectTypeLayoutDecls(state: SemaState, typeId: HirTypeId, depth: USize, mu
     }
 }
 
-pub fun lowerSinglePendingBody(mut state: SemaState, package: ResolvedPackage, pending: PendingBody) {
+pub fun lowerSinglePendingBody(mut state: SemaState, mut package: ResolvedPackage, pending: PendingBody) {
     let fnId = pending.fnId
     if fnId >= state.fnMetas.len() {
         return
@@ -6949,11 +7052,27 @@ pub fun lowerSinglePendingBody(mut state: SemaState, package: ResolvedPackage, p
         state.activeNameLookups.clear()
         state.activeMonoIndices.clear()
     }
+    if pending.moduleId < package.modules.len() && !package.modules.at(pending.moduleId).parsed {
+        let _ = ensurePackageModuleParsed(mut package, pending.moduleId)
+    }
     setCurrentModule(mut state, package, pending.moduleId)
+    var blockId = pending.blockId
+    if blockId == noBlock && pending.moduleId < package.modules.len() {
+        blockId = resolveAstBlockId(
+            package.modules.at(pending.moduleId),
+            pending.astItemIndex,
+            pending.astMemberIndex,
+            pending.isMethod,
+            pending.isInterfaceMethod,
+            pending.isDestroy,
+            pending.isExample,
+        )
+        state.fnMetas.atMut(fnId).astBlockId = blockId
+    }
     let arena = package.modules.at(pending.moduleId).arena
     var bodySpan = zeroHirSpan()
-    if pending.blockId < arena.blocks.len() {
-        bodySpan = arena.block(pending.blockId).span
+    if blockId < arena.blocks.len() {
+        bodySpan = arena.block(blockId).span
     }
     let metaCopy = state.fnMetas.at(fnId)
     var ctx = makeBodyContext(mut state, package, metaCopy, bodySpan)
@@ -6963,7 +7082,7 @@ pub fun lowerSinglePendingBody(mut state: SemaState, package: ResolvedPackage, p
         package,
         arena,
         mut ctx,
-        pending.blockId,
+        blockId,
         returnType,
     )
     let newBodyId = blockResult.bodyId
@@ -7047,11 +7166,16 @@ pub fun lowerSinglePendingBody(mut state: SemaState, package: ResolvedPackage, p
         metaMut.hasClosures = hasClosures
     }
     if fnId < state.bodyReuse.len() && hasClosures {
-        state.bodyReuse.replaceAt(fnId, BodyReuse.Full)
+        let metaCheck = state.fnMetas.at(fnId)
+        let isTemplate = metaCheck.genericParams.len() > 0 ||
+            (metaCheck.receiverType != noHirType && typeContainsInferred(state, metaCheck.receiverType))
+        if !isTemplate {
+            state.bodyReuse.replaceAt(fnId, BodyReuse.Full)
+        }
     }
 }
 
-pub fun materializePendingBodyByFnId(mut state: SemaState, package: ResolvedPackage, fnId: HirFnId) -> Bool {
+pub fun materializePendingBodyByFnId(mut state: SemaState, mut package: ResolvedPackage, fnId: HirFnId) -> Bool {
     if fnId >= state.bodyReuse.len() || state.bodyReuse.at(fnId) != BodyReuse.Restored {
         return false
     }
@@ -7060,14 +7184,14 @@ pub fun materializePendingBodyByFnId(mut state: SemaState, package: ResolvedPack
         if pending.fnId == fnId {
             state.bodyReuse.replaceAt(fnId, BodyReuse.Record)
             state.timings.materializedBodies += 1
-            lowerSinglePendingBody(mut state, package, pending)
+            lowerSinglePendingBody(mut state, mut package, pending)
             return true
         }
     }
     return false
 }
 
-pub fun lowerPendingBodies(mut state: SemaState, package: ResolvedPackage) {
+pub fun lowerPendingBodies(mut state: SemaState, mut package: ResolvedPackage) {
     let bodyStart = Instant.now()
     var checked: USize = 0
     var reused: USize = 0
@@ -7081,14 +7205,14 @@ pub fun lowerPendingBodies(mut state: SemaState, package: ResolvedPackage) {
             continue
         }
         checked += 1
-        lowerSinglePendingBody(mut state, package, pending)
+        lowerSinglePendingBody(mut state, mut package, pending)
         index += 1
     }
     state.timings.checkedBodies = checked
     state.timings.reusedBodies = reused
     state.timings.bodyNanos = bodyStart.elapsed().nanos
 }
-pub fun lowerPendingConsts(mut state: SemaState, package: ResolvedPackage) {
+pub fun lowerPendingConsts(mut state: SemaState, mut package: ResolvedPackage) {
     if state.constsLowered {
         return
     }
@@ -7096,7 +7220,46 @@ pub fun lowerPendingConsts(mut state: SemaState, package: ResolvedPackage) {
     var index: USize = 0
     while index < state.pendingConsts.len() {
         let pending = state.pendingConsts.at(index)
+        if pending.hasCachedLiteral {
+            var declType = pending.declaredType
+            if (declType == noHirType || typeKindOf(state, declType) == HirTypeKind.Inferred) &&
+                pending.cachedLiteral.typeId != noHirType {
+                declType = pending.cachedLiteral.typeId
+            }
+            let span = if pending.declId < state.hir.decls.len() {
+                state.hir.decls.at(pending.declId).span
+            } else {
+                zeroHirSpan()
+            }
+            var litExpr = emptyHirExpr(noHirExpr, span, declType, .Literal)
+            litExpr.literal.kind = pending.cachedLiteral.kind
+            litExpr.literal.boolValue = pending.cachedLiteral.boolValue
+            litExpr.literal.intValue = pending.cachedLiteral.intValue
+            litExpr.literal.uintValue = pending.cachedLiteral.uintValue
+            litExpr.literal.floatValue = pending.cachedLiteral.floatValue
+            litExpr.literal.charValue = pending.cachedLiteral.charValue
+            litExpr.literal.stringValue = String.from(pending.cachedLiteral.stringValue.view())
+            litExpr.literal.typeId = declType
+            let exprId = state.hir.addExpr(move litExpr)
+            var decl = state.hir.declMut(pending.declId)
+            decl.initExpr = exprId
+            decl.targetType = declType
+            index += 1
+            continue
+        }
+        if pending.moduleId < package.modules.len() && !package.modules.at(pending.moduleId).parsed {
+            let _ = ensurePackageModuleParsed(mut package, pending.moduleId)
+        }
         setCurrentModule(mut state, package, pending.moduleId)
+        var exprNode = pending.exprNode
+        if exprNode == noNode && pending.moduleId < package.modules.len() {
+            exprNode = resolveAstConstExprNode(
+                package.modules.at(pending.moduleId),
+                pending.astItemIndex,
+                pending.astMemberIndex,
+                pending.isImplConst,
+            )
+        }
         let arena = package.modules.at(pending.moduleId).arena
         var ctx = makeEmptyConstContext(mut state, pending.declaredType, zeroHirSpan())
         let exprResult = lowerExpr(
@@ -7104,7 +7267,7 @@ pub fun lowerPendingConsts(mut state: SemaState, package: ResolvedPackage) {
             package,
             arena,
             mut ctx,
-            pending.exprNode,
+            exprNode,
             pending.declaredType,
         )
         if pending.declaredType != noHirType && !typesCompatible(mut state, exprResult.typeId, pending.declaredType) {
@@ -7123,9 +7286,6 @@ pub fun lowerPendingConsts(mut state: SemaState, package: ResolvedPackage) {
         var decl = state.hir.declMut(pending.declId)
         decl.initExpr = exprResult.exprId
         decl.targetType = declType
-        if pending.declId < state.fnMetas.len() {
-            // No-op: declaration indices are independent of function metadata.
-        }
         index += 1
     }
 }

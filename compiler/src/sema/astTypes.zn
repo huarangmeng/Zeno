@@ -8,16 +8,17 @@ use zeno.ast.{
 }
 use zeno.diag.Span
 use zeno.hir.{
-    HirAccessMode, HirConstValue, HirExprId, HirExprKind, HirFnId, HirGenericArg, HirGenericArgKind,
-    HirGenericParam, HirGenericParamKind, HirPrimitiveKind, HirTypeId, ModuleId, ResolvedPackage,
-    ResolvedSymbol, ResolvedSymbolKind, SymbolId, emptyHirConstValue, emptyHirExpr, noHirDecl,
-    noHirExpr, noHirType, noSymbol
+    HirAccessMode, HirConstValue, HirDeclId, HirExprId, HirExprKind, HirFnId, HirGenericArg,
+    HirGenericArgKind, HirGenericParam, HirGenericParamKind, HirPrimitiveKind, HirTypeId,
+    HirTypeKind, ModuleId, ResolvedPackage, ResolvedSymbol, ResolvedSymbolKind, SymbolId,
+    emptyHirConstValue, emptyHirExpr, noHirDecl, noHirExpr, noHirType, noSymbol
 }
-use zeno.sema.state.{BodyContext, ExprResult, SemaState, TypeSubst}
+use zeno.sema.state.{BodyContext, ExprResult, InferBinding, SemaState, TypeSubst}
 use zeno.sema.support.{makeEmptyExprResult, recordNameLookup, recordQualifiedNameLookup, semaError, zeroHirSpan}
 use zeno.sema.symbols.{moduleTopLevelSymbolByName, scopeLookupSymbol}
 use zeno.sema.typeBounds.checkOwnerCopyBounds
-use zeno.sema.typeOps.{cloneTypeSubst, lookupTypeSubst}
+use zeno.sema.typeInfer.setInferBinding
+use zeno.sema.typeOps.{cloneTypeSubst, lookupTypeSubst, substituteType}
 use zeno.sema.types.{
     arrayHirTypeId, dynHirTypeId, errorHirTypeId, freshInferredType, functionHirTypeId,
     integerLiteralMax, makeNamedType, negativeIntegerMagnitudeMax, primitiveHirTypeId, primitiveOfType,
@@ -437,6 +438,73 @@ fun findTypeSymbolForNamedType(
     }
     return noSymbol
 }
+fun fillGenericArgsFromHirDecl(
+    mut state: SemaState,
+    declId: HirDeclId,
+    callerArena: AstArena,
+    supplied: Vec<GenericArgument>,
+    mut args: Vec<HirGenericArg>,
+) {
+    if declId == noHirDecl || declId >= state.hir.decls.len() {
+        return
+    }
+    let genCount = state.hir.decls.at(declId).genericParams.len()
+    for i in 0..supplied.len() {
+        let argument = supplied.at(i)
+        if i >= genCount {
+            semaError(mut state, .TypeMismatch, "too many generic arguments", "type", argument.span)
+            break
+        }
+        if argument.kind == .Type {
+            continue
+        }
+        let parameter = state.hir.decls.at(declId).genericParams.at(i)
+        if parameter.kind != .Const {
+            semaError(mut state, .TypeMismatch, "expected a type generic argument", "type", argument.span)
+            continue
+        }
+        let expected = if parameter.hasType && parameter.typeId != noHirType {
+            parameter.typeId
+        } else {
+            usizeHirTypeId(mut state, parameter.span)
+        }
+        if argument.kind == .Literal {
+            validateLiteralGenericArgument(mut state, argument.literal, false, expected, argument.span)
+        } else if argument.expression != noNode {
+            match callerArena.exprs.at(argument.expression).kind {
+                .Literal(literal) => validateLiteralGenericArgument(mut state, literal, false, expected, argument.span)
+                .Unary(unary) => {
+                    if unary.op == .Negate {
+                        match callerArena.exprs.at(unary.operand).kind {
+                            .Literal(literal) => {
+                                if literal.kind == .Integer {
+                                    validateLiteralGenericArgument(mut state, literal, true, expected, argument.span)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    var i = args.len()
+    while i < genCount {
+        let parameter = state.hir.decls.at(declId).genericParams.at(i)
+        if parameter.kind == .Type && parameter.hasDefault && parameter.defaultType != noHirType {
+            args.push(HirGenericArg {
+                kind: .Type,
+                typeId: parameter.defaultType,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+        i += 1
+    }
+}
+
 fun appendDefaultGenericArgs(
     mut state: SemaState,
     package: ResolvedPackage,
@@ -448,6 +516,18 @@ fun appendDefaultGenericArgs(
     selfType: HirTypeId,
     depth: USize,
 ) {
+    if symbol.moduleId < package.modules.len() && !package.modules.at(symbol.moduleId).parsed {
+        if symbol.id < state.symbolDecls.len() {
+            fillGenericArgsFromHirDecl(
+                mut state,
+                state.symbolDecls.at(symbol.id),
+                callerArena,
+                supplied,
+                mut args,
+            )
+        }
+        return
+    }
     let savedModule = state.currentModuleId
     state.currentModuleId = symbol.moduleId
     let arena = package.modules.at(symbol.moduleId).arena
@@ -676,6 +756,63 @@ pub fun lowerNamedTypeNode(
                 "type",
                 span,
             )
+            return errorHirTypeId(mut state, span)
+        }
+        if symbol.moduleId < package.modules.len() && !package.modules.at(symbol.moduleId).parsed {
+            let aliasDeclId = if symbol.id < state.symbolDecls.len() {
+                state.symbolDecls.at(symbol.id)
+            } else {
+                noHirDecl
+            }
+            if aliasDeclId != noHirDecl && aliasDeclId < state.hir.decls.len() {
+                let target = state.hir.decls.at(aliasDeclId).targetType
+                let genCount = state.hir.decls.at(aliasDeclId).genericParams.len()
+                if target != noHirType {
+                    if genCount == 0 {
+                        return target
+                    }
+                    var aliasArgs = Vec::<HirGenericArg>.withCapacity(named.arguments.len())
+                    for i in 0..named.arguments.len() {
+                        let argument = named.arguments.at(i)
+                        if argument.kind == GenericArgumentKind.Type && argument.typeId != noType {
+                            let argumentType = lowerTypeNodeDepth(
+                                mut state,
+                                package,
+                                arena,
+                                argument.typeId,
+                                subst,
+                                selfType,
+                                depth + 1,
+                            )
+                            aliasArgs.push(HirGenericArg {
+                                kind: .Type,
+                                typeId: argumentType,
+                                intValue: 0,
+                                boolValue: false,
+                                stringValue: String.empty(),
+                            })
+                        } else if argument.kind == GenericArgumentKind.Literal {
+                            aliasArgs.push(lowerLiteralConstArg(mut state, argument.literal, noHirType))
+                        } else if argument.kind == GenericArgumentKind.ConstExpression {
+                            aliasArgs.push(lowerConstArgumentExpression(mut state, arena, argument.expression, noHirType))
+                        }
+                    }
+                    fillGenericArgsFromHirDecl(mut state, aliasDeclId, arena, named.arguments, mut aliasArgs)
+                    var bindings = Vec::<InferBinding>.withCapacity(genCount)
+                    for gi in 0..genCount {
+                        if gi < aliasArgs.len() {
+                            let gp = state.hir.decls.at(aliasDeclId).genericParams.at(gi)
+                            if gp.kind == .Type && gp.typeId != noHirType && gp.typeId < state.hir.types.len() {
+                                let pty = state.hir.types.at(gp.typeId)
+                                if pty.kind == HirTypeKind.Inferred {
+                                    setInferBinding(mut bindings, pty.inferVar, aliasArgs.at(gi).typeId)
+                                }
+                            }
+                        }
+                    }
+                    return substituteType(mut state, target, bindings)
+                }
+            }
             return errorHirTypeId(mut state, span)
         }
         let aliasArena = package.modules.at(symbol.moduleId).arena

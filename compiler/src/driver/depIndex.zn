@@ -1,0 +1,439 @@
+//! P3.3 Persistent Reverse DependencyIndex and iterative Tarjan SCC solver.
+//! Supports affected-set propagation (O(changed + affected) instead of full-cache scan)
+//! and bottom-up SCC fixed-point early cutoff for recursive function groups.
+
+use zeno.stableId.stableHashU64
+
+const noIdx: USize = 18446744073709551615
+
+// ============================================================================
+// O(1) String -> Vec<USize> reverse adjacency map (deterministic order)
+// ============================================================================
+
+pub struct ReverseBucketMap {
+    pub keys: Vec<String>
+    pub lists: Vec<Vec<USize>>
+    slots: Vec<USize>
+}
+
+impl ReverseBucketMap {
+    pub fun new(cap: USize) -> ReverseBucketMap {
+        return ReverseBucketMap {
+            keys: Vec::<String>.withCapacity(cap),
+            lists: Vec::<Vec<USize>>.withCapacity(cap),
+            slots: Vec::<USize>.withCapacity(0),
+        }
+    }
+
+    fun grow(mut self, minCap: USize) {
+        var cap: USize = 64
+        while cap < minCap {
+            cap = cap * 2
+        }
+        var nextSlots = Vec::<USize>.withCapacity(cap)
+        for _ in 0..cap {
+            nextSlots.push(noIdx)
+        }
+        let mask = cap - 1
+        for i in 0..self.keys.len() {
+            var slot = (stableHashU64(self.keys.at(i).view()) as USize) & mask
+            while nextSlots.at(slot) != noIdx {
+                slot = (slot + 1) & mask
+            }
+            let _ = nextSlots.replaceAt(slot, i)
+        }
+        self.slots = move nextSlots
+    }
+
+    pub fun bucketIndex(self, key: Text) -> USize {
+        if self.slots.len() == 0 {
+            return noIdx
+        }
+        let mask = self.slots.len() - 1
+        var slot = (stableHashU64(key) as USize) & mask
+        while self.slots.at(slot) != noIdx {
+            let idx = self.slots.at(slot)
+            if self.keys.at(idx).view() == key {
+                return idx
+            }
+            slot = (slot + 1) & mask
+        }
+        return noIdx
+    }
+
+    fun ensureBucket(mut self, key: Text) -> USize {
+        let existing = self.bucketIndex(key)
+        if existing != noIdx {
+            return existing
+        }
+        if self.slots.len() == 0 || (self.keys.len() + 1) * 2 > self.slots.len() {
+            let nextCap: USize = if self.slots.len() == 0 { 64 } else { self.slots.len() * 2 }
+            self.grow(nextCap)
+        }
+        let mask = self.slots.len() - 1
+        var slot = (stableHashU64(key) as USize) & mask
+        while self.slots.at(slot) != noIdx {
+            slot = (slot + 1) & mask
+        }
+        let idx = self.keys.len()
+        self.keys.push(String.from(key))
+        self.lists.push(Vec::<USize>.withCapacity(2))
+        let _ = self.slots.replaceAt(slot, idx)
+        return idx
+    }
+
+    pub fun add(mut self, key: Text, readerIdx: USize) {
+        if key.len() == 0 {
+            return
+        }
+        let bIdx = self.ensureBucket(key)
+        let curLen = self.lists.at(bIdx).len()
+        for i in 0..curLen {
+            if self.lists.at(bIdx).at(i) == readerIdx {
+                return
+            }
+        }
+        self.lists.atMut(bIdx).push(readerIdx)
+    }
+
+    pub fun addList(mut self, key: Text, readers: Vec<USize>) {
+        if key.len() == 0 || readers.len() == 0 {
+            return
+        }
+        let bIdx = self.ensureBucket(key)
+        for i in 0..readers.len() {
+            let r = readers.at(i)
+            var seen = false
+            let curLen = self.lists.at(bIdx).len()
+            for j in 0..curLen {
+                if self.lists.at(bIdx).at(j) == r {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                self.lists.atMut(bIdx).push(r)
+            }
+        }
+    }
+
+    pub fun appendReaders(self, key: Text, mut out: Vec<USize>) {
+        let bIdx = self.bucketIndex(key)
+        if bIdx == noIdx {
+            return
+        }
+        let list = self.lists.at(bIdx)
+        for i in 0..list.len() {
+            out.push(list.at(i))
+        }
+    }
+
+    pub fun appendReadersWithPrefix(self, prefix: Text, mut out: Vec<USize>) {
+        if prefix.len() == 0 {
+            return
+        }
+        for bIdx in 0..self.keys.len() {
+            if self.keys.at(bIdx).view().startsWith(prefix) {
+                let list = self.lists.at(bIdx)
+                for i in 0..list.len() {
+                    out.push(list.at(i))
+                }
+            }
+        }
+    }
+
+    pub fun appendReadersWithSuffix(self, suffix: Text, mut out: Vec<USize>) {
+        if suffix.len() == 0 {
+            return
+        }
+        for bIdx in 0..self.keys.len() {
+            if self.keys.at(bIdx).view().endsWith(suffix) {
+                let list = self.lists.at(bIdx)
+                for i in 0..list.len() {
+                    out.push(list.at(i))
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Persistent Reverse DependencyIndex (P3.3)
+// ============================================================================
+
+pub struct DependencyIndex {
+    pub valid: Bool
+    pub signatureReaders: ReverseBucketMap
+    pub bodyReaders: ReverseBucketMap
+    pub effectReaders: ReverseBucketMap
+    pub layoutBodyReaders: ReverseBucketMap
+    pub layoutInstReaders: ReverseBucketMap
+    pub layoutTypeDeps: ReverseBucketMap
+    pub layoutTypeKeys: Vec<String>
+    pub constReaders: ReverseBucketMap
+    pub methodLookupReaders: ReverseBucketMap
+    pub implBodyReaders: ReverseBucketMap
+    pub implInstReaders: ReverseBucketMap
+    pub nameLookupReaders: ReverseBucketMap
+    pub instanceBodyReaders: ReverseBucketMap
+    pub instanceInstReaders: ReverseBucketMap
+    pub bodiesByModule: ReverseBucketMap
+}
+
+pub fun emptyDependencyIndex() -> DependencyIndex {
+    return DependencyIndex {
+        valid: false,
+        signatureReaders: ReverseBucketMap.new(0),
+        bodyReaders: ReverseBucketMap.new(0),
+        effectReaders: ReverseBucketMap.new(0),
+        layoutBodyReaders: ReverseBucketMap.new(0),
+        layoutInstReaders: ReverseBucketMap.new(0),
+        layoutTypeDeps: ReverseBucketMap.new(0),
+        layoutTypeKeys: Vec::<String>.withCapacity(0),
+        constReaders: ReverseBucketMap.new(0),
+        methodLookupReaders: ReverseBucketMap.new(0),
+        implBodyReaders: ReverseBucketMap.new(0),
+        implInstReaders: ReverseBucketMap.new(0),
+        nameLookupReaders: ReverseBucketMap.new(0),
+        instanceBodyReaders: ReverseBucketMap.new(0),
+        instanceInstReaders: ReverseBucketMap.new(0),
+        bodiesByModule: ReverseBucketMap.new(0),
+    }
+}
+
+pub fun newDependencyIndex(bodyCap: USize, instCap: USize) -> DependencyIndex {
+    return DependencyIndex {
+        valid: true,
+        signatureReaders: ReverseBucketMap.new(bodyCap + 16),
+        bodyReaders: ReverseBucketMap.new(instCap + 16),
+        effectReaders: ReverseBucketMap.new(bodyCap + 16),
+        layoutBodyReaders: ReverseBucketMap.new(128),
+        layoutInstReaders: ReverseBucketMap.new(64),
+        layoutTypeDeps: ReverseBucketMap.new(128),
+        layoutTypeKeys: Vec::<String>.withCapacity(128),
+        constReaders: ReverseBucketMap.new(64),
+        methodLookupReaders: ReverseBucketMap.new(128),
+        implBodyReaders: ReverseBucketMap.new(64),
+        implInstReaders: ReverseBucketMap.new(64),
+        nameLookupReaders: ReverseBucketMap.new(256),
+        instanceBodyReaders: ReverseBucketMap.new(instCap + 16),
+        instanceInstReaders: ReverseBucketMap.new(instCap + 16),
+        bodiesByModule: ReverseBucketMap.new(64),
+    }
+}
+
+/// Extracts `<modulePath>` from a canonical DefId `<pkg>::<modulePath>::<declPath>`.
+pub fun modulePathFromDefId(defId: Text) -> Text {
+    match defId.find("::") {
+        Some(first) => {
+            let rest = defId.dropFirst(first + 2)
+            match rest.find("::") {
+                Some(second) => return rest.slice(0, second)
+                None => return rest
+            }
+        }
+        None => return ""
+    }
+}
+
+/// Extracts the leaf symbol name from a canonical DefId `<pkg>::<mod>::<kind>:<name>`.
+pub fun leafNameFromDefId(defId: Text) -> Text {
+    var lastColon = defId.len()
+    for i in 0..defId.len() {
+        if defId.byteAt(i) == 58 {
+            lastColon = i
+        }
+    }
+    if lastColon < defId.len() {
+        return defId.dropFirst(lastColon + 1)
+    }
+    return defId
+}
+
+/// Computes the transitive closure of dependent outer struct/enum/interface decl DefIds
+/// starting from `seedDeclDefIds` along `layoutTypeDeps` (inner -> outer).
+pub fun expandTransitiveLayoutDecls(
+    depIndex: DependencyIndex,
+    seedDeclDefIds: Vec<String>,
+) -> Vec<String> {
+    var result = Vec::<String>.withCapacity(seedDeclDefIds.len() * 2 + 4)
+    var visited = ReverseBucketMap.new(seedDeclDefIds.len() * 2 + 16)
+    var cursor: USize = 0
+    for i in 0..seedDeclDefIds.len() {
+        let key = seedDeclDefIds.at(i).view()
+        if key.len() > 0 && visited.bucketIndex(key) == noIdx {
+            visited.add(key, 1)
+            result.push(String.from(key))
+        }
+    }
+    while cursor < result.len() {
+        let curKey = String.from(result.at(cursor).view())
+        cursor += 1
+        let bIdx = depIndex.layoutTypeDeps.bucketIndex(curKey.view())
+        if bIdx == noIdx {
+            continue
+        }
+        let outers = depIndex.layoutTypeDeps.lists.at(bIdx)
+        for j in 0..outers.len() {
+            let keyIdx = outers.at(j)
+            if keyIdx < depIndex.layoutTypeKeys.len() {
+                let nextKey = depIndex.layoutTypeKeys.at(keyIdx).view()
+                if nextKey.len() > 0 && visited.bucketIndex(nextKey) == noIdx {
+                    visited.add(nextKey, 1)
+                    result.push(String.from(nextKey))
+                }
+            }
+        }
+    }
+    return move result
+}
+
+// ============================================================================
+// Iterative Tarjan Strongly Connected Components (reverse topological order)
+// ============================================================================
+
+pub struct SccResult {
+    /// Strongly connected components in reverse topological order (callees before callers).
+    pub sccs: Vec<Vec<USize>>
+    /// Mapping from node index -> SCC index in `sccs`.
+    pub nodeToScc: Vec<USize>
+}
+
+pub fun computeTarjanSccs(nodeCount: USize, adj: Vec<Vec<USize>>) -> SccResult {
+    var sccs = Vec::<Vec<USize>>.withCapacity(nodeCount)
+    var nodeToScc = Vec::<USize>.withCapacity(nodeCount)
+    var disc = Vec::<USize>.withCapacity(nodeCount)
+    var low = Vec::<USize>.withCapacity(nodeCount)
+    var onStack = Vec::<Bool>.withCapacity(nodeCount)
+    for _ in 0..nodeCount {
+        nodeToScc.push(noIdx)
+        disc.push(noIdx)
+        low.push(noIdx)
+        onStack.push(false)
+    }
+    var tarjanStack = Vec::<USize>.withCapacity(nodeCount)
+    var callNode = Vec::<USize>.withCapacity(nodeCount)
+    var callEdge = Vec::<USize>.withCapacity(nodeCount)
+    var nextDisc: USize = 0
+
+    for root in 0..nodeCount {
+        if disc.at(root) != noIdx {
+            continue
+        }
+        let _ = disc.replaceAt(root, nextDisc)
+        let _ = low.replaceAt(root, nextDisc)
+        nextDisc += 1
+        tarjanStack.push(root)
+        let _ = onStack.replaceAt(root, true)
+        callNode.push(root)
+        callEdge.push(0)
+
+        while callNode.len() > 0 {
+            let topIdx = callNode.len() - 1
+            let u = callNode.at(topIdx)
+            let edgePos = callEdge.at(topIdx)
+            let edgeCount = if u < adj.len() { adj.at(u).len() } else { 0 }
+            if edgePos < edgeCount {
+                let _ = callEdge.replaceAt(topIdx, edgePos + 1)
+                let v = adj.at(u).at(edgePos)
+                if v >= nodeCount {
+                    continue
+                }
+                if disc.at(v) == noIdx {
+                    let _ = disc.replaceAt(v, nextDisc)
+                    let _ = low.replaceAt(v, nextDisc)
+                    nextDisc += 1
+                    tarjanStack.push(v)
+                    let _ = onStack.replaceAt(v, true)
+                    callNode.push(v)
+                    callEdge.push(0)
+                } else if onStack.at(v) {
+                    if disc.at(v) < low.at(u) {
+                        let _ = low.replaceAt(u, disc.at(v))
+                    }
+                }
+            } else {
+                let _ = callNode.pop()
+                let _ = callEdge.pop()
+                if callNode.len() > 0 {
+                    let parent = callNode.at(callNode.len() - 1)
+                    if low.at(u) < low.at(parent) {
+                        let _ = low.replaceAt(parent, low.at(u))
+                    }
+                }
+                if low.at(u) == disc.at(u) {
+                    let sccId = sccs.len()
+                    var comp = Vec::<USize>.withCapacity(2)
+                    while tarjanStack.len() > 0 {
+                        match tarjanStack.pop() {
+                            Some(w) => {
+                                let _ = onStack.replaceAt(w, false)
+                                let _ = nodeToScc.replaceAt(w, sccId)
+                                comp.push(w)
+                                if w == u {
+                                    break
+                                }
+                            }
+                            None => break
+                        }
+                    }
+                    sccs.push(move comp)
+                }
+            }
+        }
+    }
+    return SccResult {
+        sccs: move sccs,
+        nodeToScc: move nodeToScc,
+    }
+}
+
+example depIndexAndTarjanScc {
+    // 1. ReverseBucketMap & transitive layout expansion
+    var dep = newDependencyIndex(8, 4)
+    dep.signatureReaders.add("demo::m::fun:c", 1)
+    dep.signatureReaders.add("demo::m::fun:c", 1)
+    dep.signatureReaders.add("demo::m::fun:c", 2)
+    var readers = Vec::<USize>.withCapacity(4)
+    dep.signatureReaders.appendReaders("demo::m::fun:c", mut readers)
+    expect readers.len() == 2
+    expect readers.at(0) == 1
+    expect readers.at(1) == 2
+
+    dep.layoutTypeKeys.push(String.from("demo::m::struct:Outer"))
+    dep.layoutTypeKeys.push(String.from("demo::m::struct:Wrapper"))
+    dep.layoutTypeDeps.add("demo::m::struct:Inner", 0)
+    dep.layoutTypeDeps.add("demo::m::struct:Outer", 1)
+    var seeds = Vec::<String>.withCapacity(1)
+    seeds.push(String.from("demo::m::struct:Inner"))
+    let expanded = expandTransitiveLayoutDecls(dep, seeds)
+    expect expanded.len() == 3
+    expect expanded.at(0).view() == "demo::m::struct:Inner"
+    expect expanded.at(1).view() == "demo::m::struct:Outer"
+    expect expanded.at(2).view() == "demo::m::struct:Wrapper"
+
+    expect modulePathFromDefId("demo::demo.parser::fun:parseExpr") == "demo.parser"
+    expect leafNameFromDefId("demo::demo.parser::fun:parseExpr") == "parseExpr"
+
+    // 2. Tarjan SCC: A(0) -> B(1) -> C(2), D(3) -> E(4), and mutual cycle R1(5) <-> R2(6) -> C(2)
+    var adj = Vec::<Vec<USize>>.withCapacity(7)
+    for _ in 0..7 {
+        adj.push(Vec::<USize>.withCapacity(2))
+    }
+    adj.atMut(0).push(1)
+    adj.atMut(1).push(2)
+    adj.atMut(3).push(4)
+    adj.atMut(5).push(6)
+    adj.atMut(6).push(5)
+    adj.atMut(6).push(2)
+
+    let res = computeTarjanSccs(7, adj)
+    expect res.sccs.len() == 6
+    // R1 and R2 share the same SCC.
+    expect res.nodeToScc.at(5) == res.nodeToScc.at(6)
+    // Reverse topological order: C's SCC comes before B, B before A, and C before {R1, R2}.
+    expect res.nodeToScc.at(2) < res.nodeToScc.at(1)
+    expect res.nodeToScc.at(1) < res.nodeToScc.at(0)
+    expect res.nodeToScc.at(2) < res.nodeToScc.at(5)
+    expect res.nodeToScc.at(4) < res.nodeToScc.at(3)
+}

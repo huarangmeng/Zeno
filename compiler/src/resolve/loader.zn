@@ -5,6 +5,8 @@
 use core.traits.Ordering
 use std.fs.{FileKind, readDir, readToString}
 use std.path.PathBuf
+use std.time.Instant
+use zeno.ast.{AstArena, DocComment, ItemId, SourceFile}
 use zeno.diag.{
     Diagnostic, ErrorCode, FileTable, Position, Span, hasErrorDiagnostic, makeError,
 }
@@ -14,10 +16,36 @@ use zeno.driver.dependencyGraph.{
     PackageCheckOptions, PackageGraph, checkPackage, normalizePathText, pathJoin,
 }
 use zeno.parse.parseSource
+use zeno.resolve.fileSummary.{
+    FileSummaryCache, cloneFileSummary, emptyFileSummaryCache, rebuildUsesFromSummary,
+}
 use zeno.stableId.fingerprintText
+use zeno.summaryTypes.{emptyFileSummary, emptyModuleSummary}
 use zeno.resolve.types.{
     ModuleEntry, PackageAlias, PackageInfo, UseEntry, cloneManifest, fileStemName,
     lowerAsciiText, pathIsDirectory, pathIsFile, pathsReferToSameDirectory, quotedMessage,
+}
+
+pub struct LoadContext {
+    pub summaryCache: FileSummaryCache
+    pub targetOs: U8
+    pub loadReadNanos: U64
+    pub lexParseNanos: U64
+    pub fileSummaryNanos: U64
+    pub filesParsed: USize
+    pub filesSummaryReused: USize
+}
+
+pub fun emptyLoadContext(targetOs: U8) -> LoadContext {
+    return LoadContext {
+        summaryCache: emptyFileSummaryCache(),
+        targetOs: targetOs,
+        loadReadNanos: 0,
+        lexParseNanos: 0,
+        fileSummaryNanos: 0,
+        filesParsed: 0,
+        filesSummaryReused: 0,
+    }
 }
 
 pub fun infallibleSpan() -> Span {
@@ -101,6 +129,7 @@ pub fun loadBuiltinPackage(
     mut diagnostics: Vec<Diagnostic>,
     mut packages: Vec<PackageInfo>,
     mut modules: Vec<ModuleEntry>,
+    mut loadCtx: LoadContext,
     builtinRoot: Text,
     name: Text,
 ) -> Bool {
@@ -127,6 +156,7 @@ pub fun loadBuiltinPackage(
         mut files,
         mut diagnostics,
         mut modules,
+        mut loadCtx,
         packageIndex,
         name,
         directory.view(),
@@ -138,6 +168,7 @@ pub fun loadPackageModules(
     mut files: FileTable,
     mut diagnostics: Vec<Diagnostic>,
     mut modules: Vec<ModuleEntry>,
+    mut loadCtx: LoadContext,
     packageIndex: USize,
     packageName: Text,
     rootDir: Text,
@@ -238,6 +269,7 @@ pub fun loadPackageModules(
             mut files,
             mut diagnostics,
             mut modules,
+            mut loadCtx,
             packageIndex,
             packageName,
             modulePath.view(),
@@ -253,6 +285,7 @@ pub fun loadPackageTestModules(
     mut diagnostics: Vec<Diagnostic>,
     mut packages: Vec<PackageInfo>,
     mut modules: Vec<ModuleEntry>,
+    mut loadCtx: LoadContext,
     rootPackageIndex: USize,
 ) {
     if rootPackageIndex >= packages.len() {
@@ -375,6 +408,7 @@ pub fun loadPackageTestModules(
             mut files,
             mut diagnostics,
             mut modules,
+            mut loadCtx,
             testPackageIndex,
             testPackageName.view(),
             modulePath.view(),
@@ -505,6 +539,7 @@ pub fun loadSingleFileModule(
     mut files: FileTable,
     mut diagnostics: Vec<Diagnostic>,
     mut modules: Vec<ModuleEntry>,
+    mut loadCtx: LoadContext,
     packageIndex: USize,
     packageName: Text,
     inputPath: Text,
@@ -549,6 +584,7 @@ pub fun loadSingleFileModule(
         mut files,
         mut diagnostics,
         mut modules,
+        mut loadCtx,
         packageIndex,
         packageName,
         modulePath.view(),
@@ -562,6 +598,7 @@ pub fun loadSourceFile(
     mut files: FileTable,
     mut diagnostics: Vec<Diagnostic>,
     mut modules: Vec<ModuleEntry>,
+    mut loadCtx: LoadContext,
     packageIndex: USize,
     packageName: Text,
     modulePath: Text,
@@ -571,10 +608,67 @@ pub fun loadSourceFile(
     isTest: Bool,
 ) {
     let fileId = files.add(displayPath)
+    let readStart = Instant.now()
     match readToString(filePath) {
         Ok(text) => {
             let sourceHash = fingerprintText(text.view())
+            loadCtx.loadReadNanos += readStart.elapsed().nanos
+            let fsumStart = Instant.now()
+            let cachedIdx = loadCtx.summaryCache.lookupMatching(
+                modulePath,
+                sourceHash.view(),
+                loadCtx.targetOs,
+            )
+            match cachedIdx {
+                Some(idx) => {
+                    let summary = cloneFileSummary(loadCtx.summaryCache.summaries.at(idx), fileId)
+                    let uses = rebuildUsesFromSummary(summary.imports, fileId)
+                    let fileSpan = summary.fileSpan
+                    loadCtx.fileSummaryNanos += fsumStart.elapsed().nanos
+                    loadCtx.filesSummaryReused += 1
+                    let moduleId = modules.len()
+                    modules.push(ModuleEntry {
+                        module: LoadedModule {
+                            id: moduleId,
+                            fileId: fileId,
+                            packageName: String.from(packageName),
+                            modulePath: String.from(modulePath),
+                            filePath: String.from(filePath),
+                            displayPath: String.from(displayPath),
+                            sourceText: String.empty(),
+                            sourceHash: move sourceHash,
+                            builtin: builtin,
+                            isTest: isTest,
+                            parsed: false,
+                            fileSummaryReused: true,
+                            moduleSummaryReused: false,
+                            ast: SourceFile {
+                                file: fileId,
+                                docs: Vec::<DocComment>.withCapacity(0),
+                                uses: move uses,
+                                items: Vec::<ItemId>.withCapacity(0),
+                                span: fileSpan,
+                            },
+                            arena: AstArena.new(),
+                            importedModules: Vec::<USize>.withCapacity(2),
+                            fileSummary: move summary,
+                            hasModuleSummary: false,
+                            moduleSummary: emptyModuleSummary(),
+                        },
+                        packageIndex: packageIndex,
+                        uses: Vec::<UseEntry>.withCapacity(4),
+                        localBindings: Vec::<ScopeBinding>.withCapacity(8),
+                    })
+                    return
+                }
+                None => {
+                    loadCtx.fileSummaryNanos += fsumStart.elapsed().nanos
+                }
+            }
+            let parseStart = Instant.now()
             var parsed = parseSource(fileId, text.view())
+            loadCtx.lexParseNanos += parseStart.elapsed().nanos
+            loadCtx.filesParsed += 1
             for i in 0..parsed.diagnostics.len() {
                 var diagnostic = parsed.diagnostics.atMut(i)
                 diagnostic.setPackageIfEmpty(packageName)
@@ -593,9 +687,15 @@ pub fun loadSourceFile(
                     sourceHash: move sourceHash,
                     builtin: builtin,
                     isTest: isTest,
+                    parsed: true,
+                    fileSummaryReused: false,
+                    moduleSummaryReused: false,
                     ast: move parsed.file,
                     arena: move parsed.arena,
                     importedModules: Vec::<USize>.withCapacity(2),
+                    fileSummary: emptyFileSummary(),
+                    hasModuleSummary: false,
+                    moduleSummary: emptyModuleSummary(),
                 },
                 packageIndex: packageIndex,
                 uses: Vec::<UseEntry>.withCapacity(4),
@@ -603,6 +703,7 @@ pub fun loadSourceFile(
             })
         }
         Err(_) => {
+            loadCtx.loadReadNanos += readStart.elapsed().nanos
             let message = quotedMessage("cannot read source file '", filePath, "'")
             pushDiagnostic(
                 mut diagnostics,
@@ -621,6 +722,7 @@ pub fun loadFromDirectory(
     mut diagnostics: Vec<Diagnostic>,
     mut packages: Vec<PackageInfo>,
     mut modules: Vec<ModuleEntry>,
+    mut loadCtx: LoadContext,
     request: ResolveRequest,
     mut rootManifest: Manifest,
     mut rootPackage: String,
@@ -707,6 +809,7 @@ pub fun loadFromDirectory(
             mut diagnostics,
             mut packages,
             mut modules,
+            mut loadCtx,
             checked.graph,
             rootManifest,
             rootPackage.view(),
@@ -741,6 +844,7 @@ pub fun loadFromDirectory(
         mut files,
         mut diagnostics,
         mut modules,
+        mut loadCtx,
         rootPkgIndex,
         rootPackage.view(),
         rootDir.view(),
@@ -753,6 +857,7 @@ pub fun loadFromPackageGraph(
     mut diagnostics: Vec<Diagnostic>,
     mut packages: Vec<PackageInfo>,
     mut modules: Vec<ModuleEntry>,
+    mut loadCtx: LoadContext,
     graph: PackageGraph,
     hasManifest: Bool,
     requestManifest: Manifest,
@@ -799,6 +904,7 @@ pub fun loadFromPackageGraph(
         mut diagnostics,
         mut packages,
         mut modules,
+        mut loadCtx,
         graph,
         rootManifest,
         rootPackage.view(),
@@ -821,6 +927,7 @@ pub fun loadPackagesFromGraph(
     mut diagnostics: Vec<Diagnostic>,
     mut packages: Vec<PackageInfo>,
     mut modules: Vec<ModuleEntry>,
+    mut loadCtx: LoadContext,
     graph: PackageGraph,
     rootManifest: Manifest,
     rootPackageName: Text,
@@ -932,6 +1039,7 @@ pub fun loadPackagesFromGraph(
             mut files,
             mut diagnostics,
             mut modules,
+            mut loadCtx,
             packageIndex,
             nodeName.view(),
             nodeRoot.view(),

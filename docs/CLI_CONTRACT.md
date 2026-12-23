@@ -80,6 +80,17 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 - `--update`：按确定性字典序重新生成 `Zeno.api`；
 - `--check`（默认）：与已提交 `Zeno.api` 比对，有差异时以 `E0312` 退出码 `1` 失败。
 
+### 2.6 `zeno stats` 与内建编译遥测
+
+每次执行 `check`/`build`/`test` 时，编译器都会原生采集分阶段纳秒耗时与增量复用计数器，并自动写入 `<cache>/stats-v1/last.json` 与 `last.txt`：
+
+```sh
+zeno stats [--cache-dir <dir>] [--format json|text]
+```
+
+- 任意编译命令均可附加 `--stats`（在 `stderr` 输出简洁文本摘要）、`--stats-json <path>`（或环境变量 `ZENO_STATS_JSON`）写出完整 `schema_version: 1` JSON，或 `--timings` 输出分阶段耗时与单行 `zeno stats <json>`；均不污染 `--diagnostic-format json` 的 `stdout` 诊断流。
+- 关键指标涵盖 `files_discovered`、`files_parsed`、`files_summary_reused`、`modules_resolved`、`modules_summary_reused`、`declarations_rebuilt`、`declarations_reused`、`functions_checked`、`functions_reused`、`functions_materialized`（与语义检查数严格区分）、`instances_created`、`instances_reused`、`queries_loaded`、`queries_validated`、`cache_bytes_read`、`cache_bytes_written`、`objects_compiled`、`objects_reused`、`link_time` 以及完整 `stages_ns`。
+
 ---
 
 ## 3. 输出流与诊断 JSON Lines 契约
@@ -116,4 +127,4 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 
 - 日常快速自验证：`scripts/dev_verify.sh` 默认以 `-O0` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）；显式 `--release` 时改用 `-Oz` 构建优化产物。
 - 完整双不动点门禁：`scripts/verify_bootstrap.sh` 默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-Oz` 构建并发布优化产物或种子。门禁验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、运行时与 C ABI 烟雾测试、编译器自测与真实构建及增量回归。两代编译器分别运行全量规格、包测试和示例，并逐字节比较规格的 JSON 诊断。通过后发布 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。详见[验收文档](TESTING.md)。
-- 当前仍以显式诊断门控的延后特性：远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、保留给尚未接通的线程/任务操作（`E9005`，当前标准库入口均已接通）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、调用自动派生的 `Debug.debug`（`E9008`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）。
+- 当前仍以显式诊断门控的延后特性：远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、调用自动派生的 `Debug.debug`（`E9008`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）。

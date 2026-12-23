@@ -36,13 +36,15 @@ main.zn (CLI 解析与分发)
 | `ast.zn` | 扁平 `AstArena` 与所有 AST 节点/类型/模式/语句/声明定义 | `AstArena`, `SourceFile`, `NodeId` |
 | `hir.zn` | 跨阶段契约：`ResolvedPackage`、`HirModule`、效果位掩码、`PublicApiSummary`、`hirCanonicalTypeText` | `HirModule`, `ResolvedPackage`, `SemaResult` |
 | `stableId.zn` | 稳定跨进程声明/实例标识（`DefId`/`InstanceId`）、纯 Zeno 256 位摘要（`Digest256`）与稳定代码生成分桶 | `Digest256`, `formatDefId`, `formatInstanceId`, `stableUnitBucket` |
+| `summaryTypes.zn` | P3.1 `FileSummary` 与 P3.2 `ModuleSummary` 跨进程无 Arena 下标数据结构 | `FileSummary`, `ModuleSummary` |
+| `telemetry.zn` | P3.0 原生分阶段编译遥测、JSON/文本格式化与 `<cache>/stats-v1/last.{json,txt}` 原子落盘 | `CompileTelemetry`, `persistAndEmitTelemetry` |
 | `mir.zn` | 跨阶段契约：`MirModule`、`MirFunction`、`MirBlock`、Drop/CFG 与发射选项 | `MirModule`, `MirLowerResult`, `LlvmEmitResult` |
 | `parse.zn` / `resolve.zn` / `sema.zn` / `lowerMir.zn` / `emitLlvm.zn` | 各阶段对外门面（Facade）与内嵌 `example` 自测 | `parseSource`, `resolvePackage`, `checkAndLowerPackage`, `lowerHirToMir`, `emitLlvmIr` |
 
 ### 2.2 内部阶段目录速查（`src/<stage>/`）
 
 - **`src/session/`**：`snapshot.zn`（不可变输入快照：清单/锁文件/依赖图）、`run.zn`（`check`/`build`/`test`/`api` 会话编排、P1.1 无变化快照早退、Dev 多单元增量构建与 `parseUsizeDigits`）、`emit.zn`（`compileProduct` 与 `compileMultiUnitProduct`：子集 MIR → 多单元 LLVM 发射 → 工具链）。
-- **`src/driver/`**：`dependencyGraph.zn`（本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`queryEngine.zn`（纯 Zeno 函数级查询系统、细粒度依赖指纹、早停验证与 `<cache>/checks-v1/*.qdb` 持久化）、`unitPlan.zn`（规范类型反向解析、跨 `check`/`build` 统一单元内容哈希、对象缓存探测与脏单元按需物化）、`buildState.zn`（阶段计时 `elapsed`、`explain`、纯目录遍历构建快照 `discoverBuildSnapshotInputs` 与产物回执校验）。
+- **`src/driver/`**：`dependencyGraph.zn`（本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`depIndex.zn`（P3.3 反向依赖索引 `DependencyIndex` 与迭代 Tarjan SCC 求解器）、`queryEngine.zn`（纯 Zeno 函数级查询系统 `ZENO_QUERY_V4`、受影响依赖传播、Tarjan SCC 效果早停与 `<cache>/checks-v1/*.qdb` 持久化）、`unitPlan.zn`（规范类型反向解析、跨 `check`/`build` 统一单元内容哈希、对象缓存探测与脏单元按需物化）、`buildState.zn`（阶段计时 `elapsed`、`explain`、纯目录遍历构建快照 `discoverBuildSnapshotInputs` 与产物回执校验）。
 - **`src/backend/`**：`reachability.zn`（入口/导出/析构/虚表 + MIR 操作数可达性）、`layoutAbi.zn`（原 `llvm/layout.zn`，类型尺寸/对齐/ABI 布局）、`link.zn`（`runToolchain`/`probeUnitCacheKeys`/`runToolchainUnits`、目标参数与运行时库解析，绝不加 `-lc++`）、`codegenUnits.zn`（基于 `DefId`/`InstanceId` 的 Dev 多单元划分与决策）。
 - **`src/cli/`**：
   - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、默认输出路径与文件读写辅助。
@@ -55,13 +57,13 @@ main.zn (CLI 解析与分发)
   - **关键规则**：`//!` 只能位于文件顶部；`///` 必须写在 `@Annotation` 之前且不能挂在 `use`/块内/文件尾。
 
 - **`src/resolve/`**（门面 `resolve.zn`）：
-  - 执行序：`types.zn::discoverBuiltinRoot`（向上最多 16 层找 `lib/zeno/{core,alloc,std}`）→ `loader.zn`（仅收集 `.zn`、校验小驼峰与大小写冲突；`zeno test <dir>` 时额外递归发现同级 `tests/**/*.zn` 作为独立黑盒测试包 `tests`）→ `declIndex.zn`（模块无关声明计划 `collectItemPlans`）→ `imports.zn`（`use` 解析、环检测 `E0103`、拓扑排序）→ `symbols.zn`（全局符号表、`builtinRoleFor`、Prelude、`impl` 目标）→ `scopes.zn`（模块作用域、入口 `main.main` 与 `example`）→ `verify.zn`（`E0201`/`E0202` 名称与可见性）。
+  - 执行序：`types.zn::discoverBuiltinRoot`（向上最多 16 层找 `lib/zeno/{core,alloc,std}`）→ `fileSummary.zn`/`moduleSummary.zn`（P3.1/P3.2 `<cache>/files-v1/*.fsum` 与 `<cache>/modules-v1/*.msum` 摘要缓存加载与延迟解析）→ `loader.zn`（仅收集 `.zn`、校验小驼峰与大小写冲突、未变更文件跳过 Lex/Parse；`zeno test <dir>` 时额外递归发现同级 `tests/**/*.zn` 作为独立黑盒测试包 `tests`）→ `declIndex.zn`（模块无关声明计划 `collectItemPlans`）→ `imports.zn`（`use` 解析、环检测 `E0103`、拓扑排序）→ `symbols.zn`（全局符号表、`builtinRoleFor`、Prelude、`impl` 目标）→ `scopes.zn`（模块作用域、入口 `main.main` 与 `example`）→ `verify.zn`（`E0201`/`E0202` 名称与可见性，未变更依赖面直接复用 `FileSummary`）。
 
 - **`src/sema/`**（门面 `sema.zn`，依赖图无环，按层收敛）：
   - **状态与基础**：`state.zn`（`SemaState`/`BodyContext`/`FnMeta`/`MethodInfo`/`EffectBound` 等结构）、`support.zn`（诊断、克隆、llvm 符号命名、效果位与模块切换辅助）。
   - **类型层**：`types.zn`（类型驻留/构造/查询与基础类型判断）、`typeOps.zn`（类型替换与泛型成员物化）、`typeInfer.zn`（推导绑定/合一/兼容性）、`typeBounds.zn`（泛型约束与结构化类型模式）、`literals.zn`（字面量降级与数值等级/窄化判断）。
   - **符号与声明辅助**：`symbols.zn`（符号/字段/命名空间查找）、`astTypes.zn`（AST 类型与泛型参数降级、HIR 常量/表达式构造）、`annotations.zn`（注解降级/查询/渲染）、`declChecks.zn`（注解与 `@Layout` 声明校验）、`provenance.zn`（返回来源与 `from`/`returnMode`）。
-  - **声明阶段**：`declTypes.zn`（原语合成、类型壳、结构体/枚举/类型别名填充）、`declMembers.zn`（函数/接口方法/`impl`/外部函数/常量/`example` 注册）、`decls.zn`（`newSemaState` 与两趟声明扫描编排）。
+  - **声明阶段**：`declTypes.zn`（原语合成、类型壳、结构体/枚举/类型别名填充）、`declMembers.zn`（函数/接口方法/`impl`/外部函数/常量/`example` 注册）、`moduleSummarySema.zn`（P3.2 无 Arena 下标 `ModuleSummary` 捕获/恢复与常量求值缓存）、`decls.zn`（`newSemaState`、Pass 1/1.5/2 声明复用编排与 `persistModuleSummariesIfNeeded`）。
   - **函数体与检查**：`expr.zn`（唯一递归 AST→HIR 表达式/语句降级核心，保留全部 `lower*` 入口）、`locals.zn`（作用域、局部绑定与 `BodyContext`）、`ownership.zn`（move 状态快照与局部 place 命名）、`borrow.zn`（视图冲突/NLL）、`method.zn`（方法/接口层次解析、错误转换与迭代元素类型）、`call.zn`（调用参数/泛型检查、move 实参与调用效果记录）、`effectBounds.zn`（`hasSlot` 前后置事实）、`builtins.zn`（内建调用名识别与结果封装）、`patterns.zn`（模式降级）。
   - **单态化、前置可达性与收尾**：`instances.zn`（泛型实例绑定、枚举变体类型与单态实例创建）、`cloneHir.zn`（重分配安全 HIR 克隆）、`mono.zn`（单态化与比较/Clone 辅助）、`hirReachability.zn`（P2.2 HIR 前置可达性 `codegenLive`/`semaLive`、按需单态化、可达虚表与只读死代码 `Clone`/`Hash` 校验）、`dropEffects.zn`（仅对 `semaLive` 函数执行清理效果降级）、`effects.zn`（调用图效果不动点与接口 `@May` 上界）、`contractFacts.zn`（线性合同事实规范化/蕴含/冲突证明）、`contracts.zn`（合同语句遍历与 `@Requires`/`@Ensures` 检查）、`signatures.zn`（规范签名与效果文本）、`canonicalSummary.zn`（`PublicApiSummary` 构造）、`finalize.zn`（`completePackage`、`example` 收尾与诊断排序）。
   - **重要约束**：跨阶段契约仍由 `sema.zn` 只导出 `checkAndLowerPackage`/`prepareDeclarations`/`finishPackage`；`expr.zn` 之外模块不得调用递归降级函数，新增依赖须保持上述分层方向无环。
@@ -88,7 +90,7 @@ main.zn (CLI 解析与分发)
 | `E0801`–`E0803` | `sema` (const) | 非法 `static` 初始化、编译期求值失败、非法 `const` 操作 |
 | `E0901`–`E0902` | `lowerMir` / `llvm` / `cli` | MIR 验证失败、代码生成或 `clang` 工具链失败 |
 | `E1001`–`E1004` | `manifest` / `package` | 未知字段、非法配置、包身份不匹配、非法依赖路径 |
-| `E9001`–`E9008` | staged（自举后项） | 远程依赖、`panic=unwind`、保留的线程/任务操作门控、失败入口函数值、C 包装生成、自动派生调试输出 |
+| `E9002`–`E9009` | staged（自举后项） | 远程依赖、`panic=unwind`、失败入口函数值、C 包装生成、自动派生调试输出、借用调用约定函数值 |
 
 ## 4. 架构不变量与高频避坑点
 

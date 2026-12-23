@@ -61,7 +61,7 @@
 | E0801–E0803 | 静态初值非法、编译期求值失败、确定的非法常量操作 |
 | E0901、E0902 | MIR 验证失败、代码生成验证失败 |
 | E1001–E1004 | 未知字段或类型错误、配置无效、包身份或锁文件不符、依赖路径无效 |
-| E9001–E9005 | 远程依赖、栈展开、保留的线程/任务操作门控等 staged 诊断 |
+| E9002–E9003、E9006–E9009 | 远程依赖、栈展开、失败入口函数值、C 包装生成、自动派生调试输出、借用调用约定函数值等 staged 诊断 |
 
 功能暂未支持时 `isStaged` 为真，附 `feature`。缺失实现不能以成功或虚构结果替代。更多工具命令见 [契约与工具](CONTRACTS.md)。
 
@@ -92,9 +92,12 @@
 
 Dev 可执行文件在显式 `--jobs 2..32` 或全部非内建模块函数数达到阈值（`>= 128`，默认 8 组）时直接生成多个代码生成单元（`lowerHirSubsetToMir` + `emitLlvmUnitsToFiles`），已彻底移除外部 `llvm-split` 路径与工具依赖；`--jobs 1`、Release、`--emit obj` 和 `--emit llvm-ir` 保持单模块用于确定性校验与双不动点自举。发射阶段仅预计算一次公共类型定义头，按脏单元复用单块 IR 缓冲流式直写 `.unit<u>.ll` 以降低峰值内存，并按各单元实际引用的 HIR 函数集合裁剪 `declare` 外部/跨单元声明。每个声明与泛型实例使用稳定身份（`DefId = PackageIdentity + ModulePath + DeclarationPath`、`InstanceId = DefId + ConcreteGenericArguments + SelectedImplementation`）哈希分配代码生成单元，内部符号（单态实例、drop glue、序列比较、命名闭包环境、static、vtable）同样基于稳定指纹命名，在文件前部新增函数不会引起跨单元大规模失效。链接按单元号 `0..N-1` 排序。
 
-### 对象复用、函数级查询与 `check`/`build` 互通
+### 对象复用、摘要持久化、反向依赖索引与 `check`/`build` 互通
 
-- **函数级查询系统（`driver/queryEngine.zn`）**：纯 Zeno 实现并持久化于 `<cache>/checks-v1/<projectKey>.qdb`（带 256 位完整性校验与环境指纹），覆盖 `parseFile`、`resolveModule`、`resolveSignature`（含 `from` 返回来源）、`checkBody`、`inferEffects`、`instantiate`、`layoutOf`、`lowerMir` 与 `emitCodegenUnit`。`check --changed` 与 Dev 多单元 `build` 共享同一查询数据库。
-- **细粒度失效与早停（early cutoff）**：逐函数记录函数体源码指纹、自身签名/来源指纹、被调用/引用函数签名、读取的常量、触及的类型布局（含接口方法序与结构化比较 impl）、方法候选集（含负查找）、trait 约束检查、作用域名字绑定及单态实例依赖。仅私有实现改变且对外签名/效果不变时，普通调用方直接复用；函数签名、返回来源 `from`、推导效果、泛型模板、结构体字段、新增/删除 `impl`、常量值各自仅失效实际依赖它们的函数或实例。命中后恢复直接效果与调用边，重新运行效果传播、契约与公开摘要；若已复用函数触发效果诊断，按需物化对应函数体以确保诊断位置与冷检查逐字节一致。
+- **内建编译遥测（`telemetry.zn` / `zeno stats`）**：每次 `check`/`build`/`test` 自动采集完整分阶段耗时（`stages_ns`）与增量计数器（含 `files_parsed`、`modules_resolved`、`declarations_rebuilt`、`functions_checked` 与 `functions_materialized` 分离统计、`instances_created`/`reused`、`queries_loaded`/`validated`、`cache_bytes_read`/`written`、`objects_compiled`/`reused`、`link_time`），并原子持久化到 `<cache>/stats-v1/last.json` 与 `last.txt`；可通过 `--stats`、`--stats-json <path>`、`ZENO_STATS_JSON` 或 `zeno stats --format json|text` 直接读取。
+- **文件级解析增量（`resolve/fileSummary.zn`，`<cache>/files-v1/*.fsum`）**：持久化每个模块的 `FileSummary`（含内容哈希、导入列表、声明索引、注释无关的 token 规范化函数体哈希 `bodyHash`、字节区间与已验证依赖摘要）。未变更文件完全跳过词法分析与语法分析（单函数修改仅 `files_parsed = 1`），仅在函数体或非常量字面量需要降级/物化时按需延迟解析。
+- **模块级声明与名字解析复用（`resolve/moduleSummary.zn` + `sema/moduleSummarySema.zn`，`<cache>/modules-v1/*.msum`）**：完全基于稳定身份（`DefId`/`ModulePath`/参数化规范类型 `$P<k>`，绝不持久化进程内 Arena 下标）保存类型壳、泛型参数、结构体字段、枚举变体、接口方法、顶层函数、impl 块与可求值常量。上游模块可见面未变时，未变更模块直接从 `ModuleSummary` 恢复名字解析结果与 Sema 声明，无需解析 AST。
+- **函数级查询系统与持久化反向依赖索引（`driver/queryEngine.zn` + `driver/depIndex.zn`，`ZENO_QUERY_V4`，`<cache>/checks-v1/<projectKey>.qdb`）**：纯 Zeno 实现（带 256 位完整性校验与快速编译器元数据指纹），覆盖 `parseFile`、`resolveModule`、`resolveSignature`（含 `from` 返回来源）、`checkBody`、`inferEffects`、`instantiate`、`layoutOf`、`lowerMir` 与 `emitCodegenUnit`，并持久化模块快照（`MS`）、声明布局快照（`DL`）、类型嵌套边（`DT`）及反向依赖索引（`RD`：`SignatureReaders`/`BodyReaders`/`EffectReaders`/`LayoutReaders`/`ConstReaders`/`MethodLookupReaders`/`ImplReaders`/`NameLookupReaders`/`InstanceReaders`）。
+- **受影响依赖传播与 Tarjan SCC 早停**：增量验证从变更/删除模块出发沿反向索引精确播种并做 O(受影响集合) BFS 传播，无关模块与无关函数（如独立调用链 `D() -> E()`）零验证直接复用；支持注释无关、常量求值同值早停、新增未使用公开函数零无关失效、结构体布局传递展开，以及基于迭代 Tarjan 强连通分量的递归函数组不动点早停。命中后恢复直接效果与调用边，重新运行效果传播、契约与公开摘要；若已复用函数触发效果诊断，按需物化对应函数体以确保诊断位置与冷检查逐字节一致。
 - **按单元对象复用（`driver/unitPlan.zn`）**：Dev 多单元 `build` 复用查询缓存中已校验的函数与泛型实例，按统一规范指纹计算每个单元的内容哈希并探测 `objects-v1`。仅对未命中的脏单元按需物化 HIR、按需实例化脏单元所需泛型实例（`instantiateDemandMonosForSeeds`）、执行子集 MIR 降级（`lowerHirSubsetToMir`）、流式发射脏单元 `.ll`（`emitLlvmUnitsToFiles`）并并发调用 `clang -c`；未变更单元直接复用已校验的 `.o` 文件并按序链接。
 - 如果仅缺少最终可执行文件（或成品内容被改坏、不可执行、被替换为符号链接），驱动会在 `resolve` 之前校验上次成功构建的快照输入、链接记录和全部对象，匹配后直接重链，重复完全相同输入保持零解析、零后端、零新对象。缓存损坏按未命中处理并自动重建。

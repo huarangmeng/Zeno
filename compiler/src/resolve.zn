@@ -11,15 +11,22 @@ use zeno.hir.{
 }
 use zeno.manifest.zeroSpan
 use zeno.driver.dependencyGraph.pathJoin
+use zeno.resolve.fileSummary.{
+    cloneFileSummary, ensureLoadedModuleParsed, extractFileSummary, loadFileSummaryCache,
+    saveFileSummaryCache,
+}
+use zeno.resolve.moduleSummary.{cloneModuleSummary, loadModuleSummaryCache}
 use zeno.resolve.imports.{
     computeTopologicalOrder, detectAndReportCycles, reorderModules, resolveAllUses,
 }
 use zeno.resolve.loader.{
-    computeModulePath, findModuleByPath, infallibleSpan, inputDirectory, isLegalIdentifierText,
-    loadBuiltinPackage, loadFromDirectory, loadFromPackageGraph, loadPackageTestModules,
-    loadSingleFileModule, prepareSingleFileManifest, pushDiagnostic,
+    LoadContext, computeModulePath, emptyLoadContext, findModuleByPath, infallibleSpan,
+    inputDirectory, isLegalIdentifierText, loadBuiltinPackage, loadFromDirectory,
+    loadFromPackageGraph, loadPackageTestModules, loadSingleFileModule,
+    prepareSingleFileManifest, pushDiagnostic,
 }
-use zeno.resolve.osFilter.filterModulesByTargetOs
+use zeno.resolve.osFilter.{filterModulesByTargetOs, targetOsFromTriple}
+use zeno.summaryTypes.{FileSummary, emptyFileSummary, emptyModuleSummary}
 use zeno.resolve.scopes.{assemblePackage, buildModuleScopes, findEntryAndExamples}
 use zeno.resolve.symbols.{
     buildSymbolTable, builtinRoleFor, resolveImplementationTargets, visibilityRank,
@@ -54,6 +61,17 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
     var rootManifest = cloneManifest(request.manifest)
     var rootPackage = String.from(rootManifest.package.name.view())
     let singleFile = request.singleFile
+    let initialTargetOs = targetOsFromTriple(rootManifest.target.triple.view())
+    var loadCtx = emptyLoadContext(initialTargetOs)
+    if request.enableSummaryCache && request.cacheDir.len() > 0 {
+        let fsumLoadStart = Instant.now()
+        loadCtx.summaryCache = loadFileSummaryCache(
+            request.cacheDir.view(),
+            request.inputPath.view(),
+            initialTargetOs,
+        )
+        loadCtx.fileSummaryNanos += fsumLoadStart.elapsed().nanos
+    }
 
     let builtinRoot = discoverBuiltinRoot(request)
     if builtinRoot.len() == 0 {
@@ -88,6 +106,7 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
         mut diagnostics,
         mut packages,
         mut modules,
+        mut loadCtx,
         builtinRoot.view(),
         "core",
     ) {
@@ -98,6 +117,7 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
         mut diagnostics,
         mut packages,
         mut modules,
+        mut loadCtx,
         builtinRoot.view(),
         "alloc",
     ) {
@@ -108,6 +128,7 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
         mut diagnostics,
         mut packages,
         mut modules,
+        mut loadCtx,
         builtinRoot.view(),
         "std",
     ) {
@@ -152,6 +173,7 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
             mut files,
             mut diagnostics,
             mut modules,
+            mut loadCtx,
             rootPkgIndex,
             rootPackage.view(),
             request.inputPath.view(),
@@ -164,6 +186,7 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
                 mut diagnostics,
                 mut packages,
                 mut modules,
+                mut loadCtx,
                 request.packageGraph,
                 request.hasManifest,
                 request.manifest,
@@ -177,6 +200,7 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
                 mut diagnostics,
                 mut packages,
                 mut modules,
+                mut loadCtx,
                 request,
                 mut rootManifest,
                 mut rootPackage,
@@ -194,6 +218,7 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
                         mut diagnostics,
                         mut packages,
                         mut modules,
+                        mut loadCtx,
                         pkgIdx,
                     )
                     break
@@ -217,9 +242,45 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
 
     let loadNanos = loadStart.elapsed().nanos
     let totalModules = modules.len()
+    let finalTargetOs = targetOsFromTriple(rootManifest.target.triple.view())
+    let tripleText = String.from(rootManifest.target.triple.view())
+    // If manifest changed the target OS after initial load, re-parse any mismatched summary modules.
+    if finalTargetOs != loadCtx.targetOs {
+        loadCtx.targetOs = finalTargetOs
+        loadCtx.summaryCache.targetOs = finalTargetOs
+        for mi in 0..modules.len() {
+            if !modules.at(mi).module.parsed &&
+                modules.at(mi).module.fileSummary.targetOs != finalTargetOs {
+                var entry = modules.atMut(mi)
+                entry.module.fileSummaryReused = false
+                let _ = ensureLoadedModuleParsed(
+                    mut entry.module,
+                    tripleText.view(),
+                    mut loadCtx.filesParsed,
+                    mut loadCtx.lexParseNanos,
+                )
+                if loadCtx.filesSummaryReused > 0 {
+                    loadCtx.filesSummaryReused -= 1
+                }
+            }
+        }
+    }
     let resolveStart = Instant.now()
     // Drop declarations annotated for other operating systems before symbol resolution.
-    filterModulesByTargetOs(mut modules, rootManifest.target.triple.view(), mut diagnostics)
+    filterModulesByTargetOs(mut modules, tripleText.view(), mut diagnostics)
+
+    // Extract fresh FileSummary for every newly parsed module (used by P3.1/P3.3 and persisted if clean).
+    if !hasErrorDiagnostic(diagnostics) {
+        let extractStart = Instant.now()
+        for mi in 0..modules.len() {
+            if modules.at(mi).module.parsed && !modules.at(mi).module.fileSummary.valid {
+                let extracted = extractFileSummary(modules.at(mi).module, finalTargetOs)
+                var entry = modules.atMut(mi)
+                entry.module.fileSummary = move extracted
+            }
+        }
+        loadCtx.fileSummaryNanos += extractStart.elapsed().nanos
+    }
 
     // Resolve every `use` declaration and build the module dependency graph.
     resolveAllUses(mut modules, packages, mut diagnostics)
@@ -231,11 +292,67 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
     buildSymbolTable(mut tables, modules, mut diagnostics)
     buildModuleScopes(mut tables, modules, mut diagnostics)
     resolveImplementationTargets(mut tables, modules, mut diagnostics)
-    validateAllModules(tables, modules, mut diagnostics)
+    let verifyRes = validateAllModules(tables, mut modules, tripleText.view(), mut diagnostics)
+    loadCtx.filesParsed += verifyRes.lazyFilesParsed
+    loadCtx.lexParseNanos += verifyRes.lazyParseNanos
 
     let entryInfo = findEntryAndExamples(tables, modules, rootManifest, rootPackage.view(), singleFile)
     sortDiagnostics(mut diagnostics, files)
     let hasErrors = hasErrorDiagnostic(diagnostics)
+    // Persist FileSummary cache only when resolve succeeded with zero diagnostics.
+    var modSummaryBytesRead: USize = 0
+    if !hasErrors && loadCtx.summaryCache.active {
+        let saveStart = Instant.now()
+        var toSave = Vec::<FileSummary>.withCapacity(modules.len())
+        var needSave = false
+        for mi in 0..modules.len() {
+            if mi < verifyRes.depsHashes.len() {
+                let newDepsHash = verifyRes.depsHashes.at(mi).view()
+                if modules.at(mi).module.fileSummary.validatedDepsHash.view() != newDepsHash {
+                    var entry = modules.atMut(mi)
+                    entry.module.fileSummary.validatedDepsHash = String.from(newDepsHash)
+                    needSave = true
+                }
+            }
+            if !modules.at(mi).module.fileSummaryReused {
+                needSave = true
+            }
+            if modules.at(mi).module.fileSummary.valid {
+                toSave.push(cloneFileSummary(modules.at(mi).module.fileSummary, 0))
+            }
+        }
+        if needSave && toSave.len() > 0 {
+            let _ = saveFileSummaryCache(mut loadCtx.summaryCache, move toSave)
+        }
+        // Attach cached ModuleSummaries to unchanged unparsed modules for P3.2 Sema declaration reuse.
+        if request.enableSummaryCache && request.cacheDir.len() > 0 {
+            let msumCache = loadModuleSummaryCache(
+                request.cacheDir.view(),
+                request.inputPath.view(),
+                tripleText.view(),
+            )
+            modSummaryBytesRead = msumCache.bytesRead
+            if msumCache.summaries.len() > 0 {
+                for mi in 0..modules.len() {
+                    if !modules.at(mi).module.parsed && modules.at(mi).module.fileSummaryReused {
+                        let mPath = modules.at(mi).module.modulePath.view()
+                        let mHash = modules.at(mi).module.sourceHash.view()
+                        let fId = modules.at(mi).module.fileId
+                        match msumCache.lookupMatching(mPath, mHash, tripleText.view()) {
+                            Some(sIdx) => {
+                                let copied = cloneModuleSummary(msumCache.summaries.at(sIdx), fId)
+                                var entry = modules.atMut(mi)
+                                entry.module.hasModuleSummary = true
+                                entry.module.moduleSummary = move copied
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        loadCtx.fileSummaryNanos += saveStart.elapsed().nanos
+    }
     let acceptedPackage = !hasErrors || request.allowIncomplete
     var finalPackage = assemblePackage(
         move tables,
@@ -252,16 +369,16 @@ pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
         loadNanos: loadNanos,
         resolveNanos: resolveStart.elapsed().nanos,
         discoverNanos: 0,
-        loadReadNanos: 0,
-        lexParseNanos: loadNanos,
-        fileSummaryNanos: 0,
+        loadReadNanos: loadCtx.loadReadNanos,
+        lexParseNanos: loadCtx.lexParseNanos,
+        fileSummaryNanos: loadCtx.fileSummaryNanos,
         filesDiscovered: totalModules,
-        filesParsed: totalModules,
-        filesSummaryReused: 0,
-        modulesResolved: totalModules,
-        modulesSummaryReused: 0,
-        cacheBytesRead: 0,
-        cacheBytesWritten: 0,
+        filesParsed: loadCtx.filesParsed,
+        filesSummaryReused: loadCtx.filesSummaryReused,
+        modulesResolved: verifyRes.modulesResolved,
+        modulesSummaryReused: verifyRes.modulesSummaryReused,
+        cacheBytesRead: loadCtx.summaryCache.bytesRead + modSummaryBytesRead,
+        cacheBytesWritten: loadCtx.summaryCache.bytesWritten,
     }
     return move result
 }
@@ -335,6 +452,9 @@ fun makeTestModule(id: USize, packageName: Text, modulePath: Text) -> ModuleEntr
             sourceHash: String.empty(),
             builtin: false,
             isTest: false,
+            parsed: true,
+            fileSummaryReused: false,
+            moduleSummaryReused: false,
             ast: SourceFile {
                 file: 0,
                 docs: Vec::<DocComment>.withCapacity(0),
@@ -344,6 +464,9 @@ fun makeTestModule(id: USize, packageName: Text, modulePath: Text) -> ModuleEntr
             },
             arena: AstArena.new(),
             importedModules: Vec::<USize>.withCapacity(0),
+            fileSummary: emptyFileSummary(),
+            hasModuleSummary: false,
+            moduleSummary: emptyModuleSummary(),
         },
         packageIndex: 0,
         uses: Vec::<UseEntry>.withCapacity(0),
