@@ -338,7 +338,7 @@ compile_ir_to_archive() {
     local ir_path="$1"
     local obj_path="$2"
     local lib_path="$3"
-    "$CLANG_BIN" -x ir "$ir_path" -x none -c "$CLANG_OPT" -o "$obj_path"
+    "$CLANG_BIN" -Wno-override-module -x ir "$ir_path" -c "$CLANG_OPT" -o "$obj_path"
     rm -f "$lib_path"
     ar rcs "$lib_path" "$obj_path"
 }
@@ -347,7 +347,7 @@ compile_ir_to_bin() {
     local ir_path="$1"
     local rt_lib="$2"
     local out_bin="$3"
-    "$CLANG_BIN" -x ir "$ir_path" -x none "$CLANG_OPT" -o "$out_bin" "$rt_lib" "${LINK_LIBS[@]}"
+    "$CLANG_BIN" -Wno-override-module -x ir "$ir_path" -x none "$CLANG_OPT" -o "$out_bin" "$rt_lib" "${LINK_LIBS[@]}"
 }
 
 echo "Zeno 零 C++ 双不动点自举验证"

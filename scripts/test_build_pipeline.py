@@ -956,9 +956,14 @@ def interpolation(zeno, root):
 def staged_diagnostics(zeno, root):
     src = root / "deferred.zn"
     for source in (
-        "use std.thread.Thread\nfun main() { let _ = Thread.spawn(|| 42) }\n",
-        "use std.task.Runtime\nfun main() { let _ = Runtime.withWorkerCount(1) }\n",
-        "use std.task.Runtime\nfun main() { let _ = Runtime.withWorkerCount }\n",
+        "use std.task.{Runtime, TaskGroup}\n"
+        "fun main() {\n"
+        "    match Runtime.withWorkerCount(1) {\n"
+        "        Ok(rt) => { let _ = TaskGroup::<I32>.withCapacity(1, rt) }\n"
+        "        Err(_) => {}\n"
+        "    }\n"
+        "}\n",
+        "use std.task.TaskGroup\nfun main() { let _ = TaskGroup::<I32>.withCapacity }\n",
     ):
         src.write_text(source)
         deferred = run([zeno, "build", src, "-o", root / "concurrency", "--format", "json"], 1)
@@ -970,21 +975,6 @@ def staged_diagnostics(zeno, root):
             for item in diagnostics
         ), deferred
         assert not (root / "concurrency").exists()
-
-    src.write_text(
-        "use std.io.Stdin\nasync fun readInput(mut input: Stdin) {\n"
-        "    let _ = await input.read(Buffer.withCapacity(16))\n}\n"
-        "fun main() {}\n"
-    )
-    deferred = run([zeno, "build", src, "-o", root / "async", "--format", "json"], 1)
-    diagnostics = [json.loads(line) for line in deferred.stdout.splitlines()]
-    assert any(
-        item.get("code") == "E9001"
-        and item.get("isStaged") is True
-        and item.get("feature") == "async-lowering"
-        for item in diagnostics
-    ), deferred
-    assert not (root / "async").exists()
 
     for intrinsic in ("panic", "oom"):
         src.write_text(f"use core.panic\nfun main() {{ let _ = panic.{intrinsic} }}\n")
@@ -1015,6 +1005,7 @@ def hir_reachability_pruning(zeno, root):
     ir = root / "hirReach.ll"
     dest = root / "hirReachBin"
     base_src = (
+        "use core.panic\n"
         "use std.io\n"
         "interface Greeter {\n"
         "    fun tag(mut self) -> I32\n"
@@ -1077,7 +1068,7 @@ def hir_reachability_pruning(zeno, root):
          "fun deadClone(a: BadClone) -> BadClone { return a.clone() }\n", "E0601"),
         ("struct InnerNoHash { x: I32 }\n@Derive(Hash)\nstruct BadHash { inner: InnerNoHash }\n"
          "fun deadHash(a: BadHash) -> U64 { return a.hash() }\n", "E0601"),
-        ("async fun deadAsync() -> I32 { return 1 }\n", "E9001"),
+        ("fun deadPanicVal() { let _ = panic.panic }\n", "E9006"),
     ]
     for snippet, code in diag_cases:
         src.write_text(base_src + snippet)
