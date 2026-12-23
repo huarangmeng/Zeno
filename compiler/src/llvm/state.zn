@@ -4,13 +4,15 @@
 
 use zeno.backend.layoutTable.LayoutTable
 use zeno.diag.Diagnostic
-use zeno.hir.{HirFnId, HirModule, HirPrimitiveKind, HirTypeId, noHirDecl, noHirType}
+use zeno.hir.{HirFnId, HirModule, HirPrimitiveKind, HirTypeId, noHirDecl, noHirFn, noHirType}
 use zeno.mir.{
     LlvmEmitOptions, MirBlockId, MirFnId, MirLocalId, MirModule, MirPlace, MirProjection,
     noMirLocal,
 }
 
 pub const noStringIndex: USize = 18446744073709551615
+
+pub const noSymbolIndex: USize = 18446744073709551615
 
 pub const noParamIndex: USize = 18446744073709551615
 
@@ -45,15 +47,31 @@ pub struct LlvmEmitter {
     pub headerOut: String
     pub functionOut: String
     pub strings: Vec<String>
+    pub stringIndex: Vec<USize>
     pub exprStringIndex: Vec<USize>
     pub extraDecls: Vec<String>
     pub declaredSymbols: Vec<String>
+    pub declaredSymbolIndex: Vec<USize>
+    pub definedExportIndex: Vec<USize>
     pub dropGlueTypes: Vec<HirTypeId>
     pub unalignedDropTypes: Vec<HirTypeId>
     pub sequenceComparisons: Vec<SequenceComparison>
     pub tempCounter: USize
     pub splitCounter: USize
     pub state: EmittedFunctionState
+}
+
+pub fun hashTextBytes(text: Text) -> U64 {
+    var h: U64 = 0xcbf29ce484222325
+    let bytes = text.asBytes()
+    for i in 0..bytes.len() {
+        h = (h ^ (bytes.at(i) as U64)) *% 0x100000001b3
+    }
+    h = h ^ (h >> 30)
+    h = h *% 0xbf58476d1ce4e5b9
+    h = h ^ (h >> 27)
+    h = h *% 0x94d049bb133111eb
+    return h ^ (h >> 31)
 }
 
 pub fun hexUpperChar(value: U32) -> Char {
@@ -210,6 +228,137 @@ pub fun projectFieldPlace(source: MirPlace, fieldIndex: USize, typeId: HirTypeId
 }
 
 impl LlvmEmitter {
+    fun growDeclaredSymbolIndex(mut self, minCapacity: USize) {
+        var capacity: USize = 64
+        while capacity < minCapacity {
+            capacity = capacity * 2
+        }
+        var slots = Vec::<USize>.withCapacity(capacity)
+        for _ in 0..capacity {
+            slots.push(noSymbolIndex)
+        }
+        let mask = capacity - 1
+        for i in 0..self.declaredSymbols.len() {
+            let hash = hashTextBytes(self.declaredSymbols.at(i).view())
+            var slot = (hash as USize) & mask
+            while slots.at(slot) != noSymbolIndex {
+                slot = (slot + 1) & mask
+            }
+            let _ = slots.replaceAt(slot, i)
+        }
+        self.declaredSymbolIndex = move slots
+    }
+
+    pub fun findDeclaredSymbolId(self, symbolName: Text) -> USize {
+        if self.declaredSymbolIndex.len() == 0 {
+            return noSymbolIndex
+        }
+        let mask = self.declaredSymbolIndex.len() - 1
+        var slot = (hashTextBytes(symbolName) as USize) & mask
+        while self.declaredSymbolIndex.at(slot) != noSymbolIndex {
+            let symbolId = self.declaredSymbolIndex.at(slot)
+            if self.declaredSymbols.at(symbolId).view() == symbolName {
+                return symbolId
+            }
+            slot = (slot + 1) & mask
+        }
+        return noSymbolIndex
+    }
+
+    pub fun recordDeclaredSymbol(mut self, symbolName: Text) -> Bool {
+        let hash = hashTextBytes(symbolName)
+        if self.declaredSymbolIndex.len() > 0 {
+            let mask = self.declaredSymbolIndex.len() - 1
+            var slot = (hash as USize) & mask
+            while self.declaredSymbolIndex.at(slot) != noSymbolIndex {
+                let symbolId = self.declaredSymbolIndex.at(slot)
+                if self.declaredSymbols.at(symbolId).view() == symbolName {
+                    return false
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        if self.declaredSymbolIndex.len() == 0 ||
+            (self.declaredSymbols.len() + 1) * 2 > self.declaredSymbolIndex.len() {
+            let nextCap: USize = if self.declaredSymbolIndex.len() == 0 {
+                128
+            } else {
+                self.declaredSymbolIndex.len() * 2
+            }
+            self.growDeclaredSymbolIndex(nextCap)
+        }
+        let mask = self.declaredSymbolIndex.len() - 1
+        var slot = (hash as USize) & mask
+        while self.declaredSymbolIndex.at(slot) != noSymbolIndex {
+            slot = (slot + 1) & mask
+        }
+        let symbolId = self.declaredSymbols.len()
+        self.declaredSymbols.push(String.from(symbolName))
+        let _ = self.declaredSymbolIndex.replaceAt(slot, symbolId)
+        return true
+    }
+
+    pub fun indexDefinedExports(mut self) {
+        var exportCount: USize = 0
+        for i in 0..self.hir.functions.len() {
+            let func = self.hir.functions.at(i)
+            if !func.isExtern && func.hasBody && func.hasExportedSymbol &&
+                func.exportedSymbol.len() > 0 {
+                exportCount += 1
+            }
+        }
+        if exportCount == 0 {
+            self.definedExportIndex.clear()
+            return
+        }
+        var capacity: USize = 64
+        while capacity < exportCount * 2 {
+            capacity = capacity * 2
+        }
+        var slots = Vec::<USize>.withCapacity(capacity)
+        for _ in 0..capacity {
+            slots.push(noHirFn)
+        }
+        let mask = capacity - 1
+        for i in 0..self.hir.functions.len() {
+            let func = self.hir.functions.at(i)
+            if !func.isExtern && func.hasBody && func.hasExportedSymbol &&
+                func.exportedSymbol.len() > 0 {
+                let hash = hashTextBytes(func.exportedSymbol.view())
+                var slot = (hash as USize) & mask
+                var exists = false
+                while slots.at(slot) != noHirFn {
+                    let existing = self.hir.functions.at(slots.at(slot))
+                    if existing.exportedSymbol.view() == func.exportedSymbol.view() {
+                        exists = true
+                        break
+                    }
+                    slot = (slot + 1) & mask
+                }
+                if !exists {
+                    let _ = slots.replaceAt(slot, i)
+                }
+            }
+        }
+        self.definedExportIndex = move slots
+    }
+
+    pub fun findDefinedExportFn(self, symbolName: Text) -> HirFnId {
+        if self.definedExportIndex.len() == 0 {
+            return noHirFn
+        }
+        let mask = self.definedExportIndex.len() - 1
+        var slot = (hashTextBytes(symbolName) as USize) & mask
+        while self.definedExportIndex.at(slot) != noHirFn {
+            let fnId = self.definedExportIndex.at(slot)
+            if self.hir.functions.at(fnId).exportedSymbol.view() == symbolName {
+                return fnId
+            }
+            slot = (slot + 1) & mask
+        }
+        return noHirFn
+    }
+
     pub fun newValue(mut self) -> String {
         var name = String.from("%t")
         name.pushFormat(self.tempCounter)
