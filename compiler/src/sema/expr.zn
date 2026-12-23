@@ -28,7 +28,7 @@ use zeno.sema.astTypes.{
     lowerNamedTypeNode, lowerTypeNode, makeFunctionRefExpr, makeStringConstValue,
     primitiveKindForSourceName
 }
-use zeno.sema.borrow.{activeViewConflict, checkPackedBorrow}
+use zeno.sema.borrow.{activeViewConflict, checkPackedBorrow, fieldPathsOverlap}
 use zeno.sema.builtins.{OptionalExprResult, isBuiltinCallName}
 use zeno.sema.call.{
     checkCallArgument, checkCallGenerics, checkCallableArgumentSignature, contributesToReturn, expectedFnArgType,
@@ -71,6 +71,8 @@ use zeno.sema.symbols.{
     moduleTopLevelSymbolByName, resolveFieldOnType, resolveNamespaceSymbol, scopeLookupSymbol
 }
 use zeno.sema.typeBounds.checkOwnerCopyBounds
+use zeno.sema.interpolation.{isTemplateType, joinTemplate, slotArg, slotSyntax, templateDecl, templateNode}
+use zeno.sema.typeBounds.{parameterProvides, implementsInterface}
 use zeno.sema.typeInfer.{setInferBinding, typeContainsInferred, typesCompatible, unifyHirTypes}
 use zeno.sema.typeOps.{cloneTypeSubst, substituteType}
 use zeno.sema.types.{
@@ -318,6 +320,78 @@ fun lowerExpr(
     return move result
 }
 
+fun lowerTemplate(mut state: SemaState, pkgInfo: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    literal: StringLiteralExpr, span: Span) -> ExprResult {
+    let textTy = primitiveHirTypeId(mut state, .Text, span)
+    if !literal.hasInterpolation {
+        var text = String.empty()
+        for i in 0..literal.parts.len() { text.push(literal.parts.at(i).text.view()) }
+        var node = emptyHirExpr(noHirExpr, span, textTy, .Literal)
+        node.literal = makeStringConstValue(text.view(), textTy)
+        let id = state.hir.addExpr(move node)
+        return exprResultFromType(mut state, id, textTy, span)
+    }
+    let start = ctx.callBorrows.len()
+    var parts = Vec::<HirExprId>.empty()
+    var sources = makeEmptyExprResult()
+    for i in 0..literal.parts.len() {
+        let p = literal.parts.at(i)
+        if !p.interpolation {
+            var text = emptyHirExpr(noHirExpr, p.span, textTy, .Literal)
+            text.literal = makeStringConstValue(p.text.view(), textTy)
+            parts.push(state.hir.addExpr(move text))
+            continue
+        }
+        let debug = p.format.view() == "debug"
+        if (!p.format.isEmpty() && !debug) || !slotSyntax(arena, p.expression) {
+            semaError(mut state, .SyntaxNotAllowed, "expected a path, field or zero-argument method with optional :debug", "format", p.span)
+            continue
+        }
+        let v = lowerExpr(mut state, pkgInfo, arena, mut ctx, p.expression, noHirType)
+        let iface = templateDecl(state, pkgInfo, if debug { "core.format.Debug" } else { "core.format.Format" })
+        let inferred = typeIsInferred(state, v.typeId)
+        if !implementsInterface(mut state, pkgInfo, ctx, v.typeId, iface) {
+            semaError(mut state, .ConstraintUnsatisfied, if debug { "interpolation requires Debug" } else { "interpolation requires Format" }, "format", p.span)
+        }
+        let borrow = if inferred {
+            !parameterProvides(state, pkgInfo, ctx, v.typeId, templateDecl(state, pkgInfo, "core.traits.Copy"))
+        } else { !typeIsCopy(state, v.typeId) }
+        var x = v.exprId
+        if borrow {
+            checkPackedBorrow(mut state, x, p.span)
+            var args = Vec::<HirGenericArg>.empty()
+            args.push(slotArg(v.typeId))
+            let sl = makeNamedType(mut state, templateDecl(state, pkgInfo, "core.slice.Slice"), args, p.span)
+            var node = emptyHirExpr(noHirExpr, p.span, sl, .SingletonView)
+            node.lhs = x
+            x = state.hir.addExpr(move node)
+            mergeCallSource(mut sources, state, ctx, v)
+            if v.placeLocal != noHirLocal {
+                addBorrowSource(mut sources.otherBorrowSources, v.placeLocal, v.borrowParamIndex, v.borrowFieldPath)
+                addBorrowSource(mut ctx.callBorrows, v.placeLocal, v.borrowParamIndex, v.borrowFieldPath)
+                sources.hasBorrowSource = true
+            } else if v.returnMode == .Owned { sources.temporaryBorrow = true }
+        } else if inferred || typeContainsView(state, v.typeId) {
+            mergeValueSources(mut sources, v)
+        }
+        recordCallBorrow(state, mut ctx, v)
+        let wrapper = if borrow {
+            if debug { "core.format.DebugRef" } else { "core.format.DisplayRef" }
+        } else {
+            if debug { "core.format.DebugSlot" } else { "core.format.DisplaySlot" }
+        }
+        parts.push(templateNode(mut state, pkgInfo, wrapper, v.typeId, noHirType, x, noHirExpr, p.span))
+    }
+    ctx.callBorrows.truncate(start)
+    if parts.isEmpty() { return errorExprResult(mut state, span) }
+    let id = joinTemplate(mut state, pkgInfo, parts, 0, parts.len(), span)
+    let t = state.hir.expr(id).typeId
+    var result = exprResultFromType(mut state, id, t, span)
+    mergeValueSources(mut result, sources)
+    result.returnMode = .Owned
+    return move result
+}
+
 fun lowerExprInner(
     mut state: SemaState,
     package: ResolvedPackage,
@@ -517,7 +591,7 @@ fun lowerLeafExprInner(
         .Invalid => return errorExprResult(mut state, span)
         .Literal(literal) => return lowerLiteralExpr(mut state, package, arena, literal, expectedType, span)
         .StringLiteral(stringLiteral) => {
-            return lowerStringLiteralExpr(mut state, package, arena, mut ctx, stringLiteral, span)
+            return lowerTemplate(mut state, package, arena, mut ctx, stringLiteral, span)
         }
         .Name(name) => return lowerNameExpr(mut state, package, arena, mut ctx, name, expectedType)
         .EnumShort(name) => {
@@ -534,41 +608,6 @@ fun lowerLeafExprInner(
     }
 }
 
-fun lowerStringLiteralExpr(
-    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
-    stringLiteral: StringLiteralExpr, span: Span,
-) -> ExprResult {
-    var args = Vec::<HirExprId>.withCapacity(stringLiteral.parts.len())
-    var combined = String.empty()
-    for i in 0..stringLiteral.parts.len() {
-        let part = stringLiteral.parts.at(i)
-        if part.interpolation && part.expression != noNode {
-            let partResult = lowerExpr(
-                mut state,
-                package,
-                arena,
-                mut ctx,
-                part.expression,
-                noHirType,
-            )
-            args.push(partResult.exprId)
-        } else {
-            combined.push(part.text.view())
-        }
-    }
-    let textType = primitiveHirTypeId(mut state, .Text, span)
-    var kind = HirExprKind.Literal
-    if stringLiteral.hasInterpolation {
-        kind = .StringInterp
-    }
-    var hirExpr = emptyHirExpr(noHirExpr, span, textType, kind)
-    if !stringLiteral.hasInterpolation {
-        hirExpr.literal = makeStringConstValue(combined.view(), textType)
-    }
-    hirExpr.args = move args
-    let id = state.hir.addExpr(move hirExpr)
-    return exprResultFromType(mut state, id, textType, span)
-}
 
 fun lowerEnumShortExpr(
     mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
@@ -3227,6 +3266,7 @@ fun lowerDirectFunctionCall(
     var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
     var sources = makeEmptyExprResult()
     let callStart = ctx.callBorrows.len()
+    var writes = Vec::<BorrowSource>.empty()
     for i in 0..argNodes.len() {
         let argNode = argNodes.at(i)
         var rawParamType = noHirType
@@ -3247,6 +3287,7 @@ fun lowerDirectFunctionCall(
             mut state, arena, ctx, argNode, argResult, rawParamType, paramAccess, mut bindings,
             "call argument type does not match parameter",
         )
+        checkTemplateAccess(mut state, package, argResult, paramAccess, mut writes)
         recordCallBorrow(state, mut ctx, argResult)
         if contributesToReturn(meta, i) {
             if meta.hasExplicitFrom ||
@@ -3260,7 +3301,7 @@ fun lowerDirectFunctionCall(
     }
     ctx.callBorrows.truncate(callStart)
     let returnType = substituteType(mut state, meta.returnType, bindings)
-    let inferred = checkCallGenerics(mut state, package, meta, bindings, explicitTypes, span)
+    let inferred = checkCallGenerics(mut state, package, ctx, meta, bindings, explicitTypes, span)
     let genericArgs = move inferred.args
     let genericArgTypes = move inferred.types
     var monoIdx = noModule
@@ -3521,7 +3562,9 @@ fun lowerMethodCallWithInfo(
     var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
     var argSources = makeEmptyExprResult()
     let callStart = ctx.callBorrows.len()
+    var writes = Vec::<BorrowSource>.empty()
     if hasReceiver {
+        checkTemplateAccess(mut state, package, receiverResult, mi.receiverAccess, mut writes)
         recordCallBorrow(state, mut ctx, receiverResult)
     }
     for i in 0..argNodes.len() {
@@ -3548,6 +3591,7 @@ fun lowerMethodCallWithInfo(
             mut state, arena, ctx, argNode, argResult, rawParamType, paramAccess, mut bindings,
             "method argument type does not match parameter",
         )
+        checkTemplateAccess(mut state, package, argResult, paramAccess, mut writes)
         recordCallBorrow(state, mut ctx, argResult)
         if contributesToReturn(meta, paramIndex) {
             if meta.hasExplicitFrom {
@@ -3574,7 +3618,7 @@ fun lowerMethodCallWithInfo(
         }
     }
     let returnType = substituteType(mut state, rawReturnType, bindings)
-    let inferred = checkCallGenerics(mut state, package, meta, bindings, explicitTypes, span)
+    let inferred = checkCallGenerics(mut state, package, ctx, meta, bindings, explicitTypes, span)
     let genericArgs = move inferred.args
     let genericArgTypes = move inferred.types
     var ownerHasGenerics = false
@@ -4473,6 +4517,26 @@ fun carriesLoan(state: SemaState, value: ExprResult) -> Bool {
         value.returnMode == HirReturnMode.MutableBorrow ||
         (value.returnMode == HirReturnMode.SharedBorrow && !typeIsCopy(state, value.typeId))
 }
+fun checkTemplateAccess(mut state: SemaState, package: ResolvedPackage, arg: ExprResult,
+    mode: HirAccessMode, mut writes: Vec<BorrowSource>) {
+    if mode == .ReadWrite && arg.placeLocal != noHirLocal {
+        addBorrowSource(mut writes, arg.placeLocal, arg.borrowParamIndex, arg.borrowFieldPath)
+    }
+    if writes.isEmpty() || !arg.hasBorrowSource || !isTemplateType(state, package, arg.typeId) { return }
+    for i in 0..writes.len() {
+        let w = writes.at(i)
+        var conflict = arg.borrowLocal == w.localId && fieldPathsOverlap(arg.borrowFieldPath, w.fields)
+        for j in 0..arg.otherBorrowSources.len() {
+            let source = arg.otherBorrowSources.at(j)
+            if source.localId == w.localId && fieldPathsOverlap(source.fields, w.fields) { conflict = true }
+        }
+        if conflict {
+            semaError(mut state, .AccessConflict, "template borrows a mutable argument of the same call", "ownership", arg.span)
+            return
+        }
+    }
+}
+
 fun recordCallBorrow(state: SemaState, mut ctx: BodyContext, value: ExprResult) {
     if carriesLoan(state, value) && value.hasBorrowSource {
         addBorrowSource(mut ctx.callBorrows, value.borrowLocal,

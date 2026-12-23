@@ -116,4 +116,4 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 
 - 日常快速自验证：`scripts/dev_verify.sh` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）。
 - 完整双不动点门禁：`scripts/verify_bootstrap.sh` 验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、运行时与 C ABI 烟雾测试、编译器自测与真实构建及增量回归。两代编译器分别运行全量规格、包测试和示例，并逐字节比较规格的 JSON 诊断。通过后发布 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。详见[验收文档](TESTING.md)。
-- 当前仍以显式诊断门控的延后特性：`async`/`await` 状态机降级（`E9001`）、远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、字符串插值降级（`E9004`）、尚未接通的标准库线程与任务操作（`E9005`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、调用自动派生的 `Debug.debug`（`E9008`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）。
+- 当前仍以显式诊断门控的延后特性：`async`/`await` 状态机降级（`E9001`）、远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、尚未接通的标准库线程与任务操作（`E9005`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、调用自动派生的 `Debug.debug`（`E9008`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）。

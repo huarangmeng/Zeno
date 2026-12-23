@@ -68,7 +68,7 @@ main.zn (CLI 解析与分发)
   - **关键标记**：`MirLocal.borrowPosition` 与 `MirLocal.passByPtr` 由本阶段设置并由 `llvm/` 消费。
 
 - **`src/llvm/`**（门面 `emitLlvm.zn`）：
-  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `vectorLlvm` / `boxLlvm` / `commandStateLlvm`；标准库 `String`/`Map`/`Set` 为纯 Zeno 实现，无对应结构体常量或运行时模块）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim；`buildStringShim` 仅保留 `String.pushFormat` 基础类型格式化桥）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
+  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `vectorLlvm` / `boxLlvm` / `commandStateLlvm`；标准库 `String`/`Map`/`Set` 为纯 Zeno 实现，无对应结构体常量或运行时模块）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
 
 ## 3. 诊断错误码速查（权威定义见 `src/diag.zn`）
 
@@ -85,7 +85,7 @@ main.zn (CLI 解析与分发)
 | `E0801`–`E0803` | `sema` (const) | 非法 `static` 初始化、编译期求值失败、非法 `const` 操作 |
 | `E0901`–`E0902` | `lowerMir` / `llvm` / `cli` | MIR 验证失败、代码生成或 `clang` 工具链失败 |
 | `E1001`–`E1004` | `manifest` / `package` | 未知字段、非法配置、包身份不匹配、非法依赖路径 |
-| `E9001`–`E9008` | staged（自举后项） | `async` 降级、远程依赖、`panic=unwind`、字符串插值降级、未接通的线程与任务操作、失败入口函数值、C 包装生成、自动派生调试输出 |
+| `E9001`–`E9008` | staged（自举后项） | `async` 降级、远程依赖、`panic=unwind`、未接通的线程与任务操作、失败入口函数值、C 包装生成、自动派生调试输出 |
 
 ## 4. 架构不变量与高频避坑点
 

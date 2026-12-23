@@ -7,7 +7,9 @@ use zeno.hir.{
     HirAnnotationKind, HirDeclId, HirGenericArgKind, HirGenericParam, HirTypeId, HirTypeKind, ResolvedPackage,
     noHirDecl, noHirType, noSymbol
 }
-use zeno.sema.state.SemaState
+use zeno.sema.state.{BodyContext, InferBinding, SemaState}
+use zeno.sema.typeOps.substituteType
+use zeno.sema.typeInfer.{lookupInferBinding, unifyHirTypes}
 use zeno.sema.support.semaError
 use zeno.sema.types.{isTextLikeType, isUnitLikeType, typeGenericTypeArgs, typeIsCopy}
 
@@ -201,9 +203,128 @@ pub fun checkOwnerCopyBounds(mut state: SemaState, typeId: HirTypeId, span: Span
         }
     }
 }
+fun interfaceIncludes(state: SemaState, actual: HirDeclId, wanted: HirDeclId, depth: USize) -> Bool {
+    if actual == wanted { return true }
+    if actual >= state.hir.decls.len() || depth > state.hir.decls.len() { return false }
+    let supers = state.hir.decl(actual).supertraits
+    for i in 0..supers.len() {
+        if interfaceIncludes(state, supers.at(i), wanted, depth + 1) { return true }
+    }
+    return false
+}
+
+fun declaredBound(state: SemaState, params: Vec<HirGenericParam>, t: HirTypeId, iface: HirDeclId,
+    requiredType: HirTypeId) -> Bool {
+    for i in 0..params.len() {
+        let p = params.at(i)
+        if p.typeId != t { continue }
+        for j in 0..p.boundTypes.len() {
+            let provided = p.boundTypes.at(j)
+            if provided >= state.hir.types.len() { continue }
+            if requiredType < state.hir.types.len() && !state.hir.typeAt(requiredType).genericArgs.isEmpty() {
+                if provided == requiredType { return true }
+            } else if interfaceIncludes(state, state.hir.typeAt(provided).declId, iface, 0) { return true }
+        }
+    }
+    return false
+}
+
+pub fun parameterProvides(state: SemaState, package: ResolvedPackage, ctx: BodyContext, t: HirTypeId,
+    iface: HirDeclId) -> Bool {
+    return contextProvides(state, ctx, t, iface, noHirType)
+}
+
+fun contextProvides(state: SemaState, ctx: BodyContext, t: HirTypeId, iface: HirDeclId, requiredType: HirTypeId) -> Bool {
+    if iface == noHirDecl { return false }
+    if declaredBound(state, ctx.genericParams, t, iface, requiredType) { return true }
+    if ctx.fnId < state.fnMetas.len() && state.fnMetas.at(ctx.fnId).isMethod {
+        for i in 0..state.hir.impls.len() {
+            let record = state.hir.impls.at(i)
+            if record.moduleId != state.currentModuleId { continue }
+            for j in 0..record.methods.len() {
+                if record.methods.at(j) == ctx.fnId {
+                    return declaredBound(state, record.genericParams, t, iface, requiredType)
+                }
+            }
+        }
+    }
+    return false
+}
+
+copy struct Obligation { target: HirTypeId, iface: HirDeclId, requiredType: HirTypeId }
+
+pub fun implementsInterface(mut state: SemaState, package: ResolvedPackage, ctx: BodyContext,
+    t: HirTypeId, iface: HirDeclId) -> Bool {
+    var path = Vec::<Obligation>.empty()
+    return prove(mut state, package, ctx, t, iface, noHirType, mut path)
+}
+
+fun prove(mut state: SemaState, package: ResolvedPackage, ctx: BodyContext, t: HirTypeId,
+    iface: HirDeclId, requiredType: HirTypeId, mut path: Vec<Obligation>) -> Bool {
+    if iface >= state.hir.decls.len() || t >= state.hir.types.len() { return false }
+    if state.hir.typeAt(t).kind == .Error { return true }
+    if state.hir.typeAt(t).kind == .Inferred { return contextProvides(state, ctx, t, iface, requiredType) }
+    let identity = state.hir.decl(iface).qualifiedName.view()
+    if identity == "core.traits.Copy" { return typeIsCopy(state, t) }
+    if identity == "core.traits.Escapable" { return state.hir.typeAt(t).viewKind == .None }
+    if identity == "core.traits.Clone" && typeIsCopy(state, t) { return true }
+    let decl = state.hir.typeAt(t).declId
+    if decl < state.hir.decls.len() {
+        let annotations = state.hir.decl(decl).annotations
+        for i in 0..annotations.len() {
+            let a = annotations.at(i)
+            if a.kind != .Derive { continue }
+            for j in 0..a.arguments.len() {
+                if a.arguments.at(j).view() == state.hir.decl(iface).name.view() &&
+                    (identity.startsWith("core.traits.") || identity == "core.format.Debug") { return true }
+            }
+        }
+    }
+    if state.hir.typeAt(t).kind == .Primitive &&
+        (identity == "core.traits.Eq" || identity == "core.traits.Hash" || identity == "core.traits.Ord") { return true }
+    for i in 0..path.len() {
+        if path.at(i).target == t && path.at(i).iface == iface && path.at(i).requiredType == requiredType { return false }
+    }
+    path.push(Obligation { target: t, iface, requiredType })
+    let result = proveViaImpl(mut state, package, ctx, t, iface, requiredType, mut path)
+    let _ = path.pop()
+    return result
+}
+
+fun proveViaImpl(mut state: SemaState, package: ResolvedPackage, ctx: BodyContext, t: HirTypeId,
+    iface: HirDeclId, requiredType: HirTypeId, mut path: Vec<Obligation>) -> Bool {
+    for i in 0..state.hir.impls.len() {
+        let record = state.hir.impls.at(i)
+        if !record.hasInterface || !interfaceIncludes(state, record.interfaceDecl, iface, 0) ||
+            !typePatternMatches(state, record.targetType, t, 0) { continue }
+        var bindings = Vec::<InferBinding>.empty()
+        if !unifyHirTypes(mut state, record.targetType, t, mut bindings) { continue }
+        if requiredType < state.hir.types.len() && !state.hir.typeAt(requiredType).genericArgs.isEmpty() &&
+            !unifyHirTypes(mut state, record.interfaceType, requiredType, mut bindings) { continue }
+        var valid = true
+        for g in 0..record.genericParams.len() {
+            let p = record.genericParams.at(g)
+            if p.kind != .Type || p.bounds.isEmpty() { continue }
+            let actual = lookupInferBinding(bindings, state.hir.typeAt(p.typeId).inferVar).unwrapOr(p.typeId)
+            for b in 0..p.bounds.len() {
+                let required = substituteType(mut state, p.boundTypes.at(b), bindings)
+                if required >= state.hir.types.len() ||
+                    !prove(mut state, package, ctx, actual, state.hir.typeAt(required).declId, required, mut path) {
+                    valid = false
+                    break
+                }
+            }
+            if !valid { break }
+        }
+        if valid { return true }
+    }
+    return false
+}
+
 pub fun checkGenericBoundRequirements(
     mut state: SemaState,
     package: ResolvedPackage,
+    ctx: BodyContext,
     genericParams: Vec<HirGenericParam>,
     concreteArgTypes: Vec<HirTypeId>,
     span: Span,
@@ -215,12 +336,15 @@ pub fun checkGenericBoundRequirements(
         let parameter = genericParams.at(i)
         for b in 0..parameter.bounds.len() {
             let boundName = parameter.bounds.at(b).view()
-            if !typeSatisfiesGenericBound(
-                state,
-                package,
-                concreteArgTypes.at(i),
-                boundName,
-            ) {
+            let traitType = parameter.boundTypes.at(b)
+            let iface = if traitType < state.hir.types.len() { state.hir.typeAt(traitType).declId } else { noHirDecl }
+            let formatting = iface < state.hir.decls.len() &&
+                (state.hir.decl(iface).qualifiedName.view() == "core.format.Format" ||
+                 state.hir.decl(iface).qualifiedName.view() == "core.format.Debug")
+            let valid = if formatting {
+                implementsInterface(mut state, package, ctx, concreteArgTypes.at(i), iface)
+            } else { typeSatisfiesGenericBound(state, package, concreteArgTypes.at(i), boundName) }
+            if !valid {
                 var message = String.from("type does not satisfy bound '")
                 message.push(boundName)
                 message.push("' for generic parameter '")

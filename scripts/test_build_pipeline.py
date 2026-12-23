@@ -58,6 +58,8 @@ def api_cases(zeno, root):
         "pub struct Pair<T = I32> { pub value: T }\n"
         "pub struct Buf<const N: I32> { value: I32 }\n"
         "pub interface Marker {}\n"
+        "pub interface Tag<X> {}\n"
+        "impl<T: Tag<Text>> Marker for Pair<T> {}\n"
         "pub struct Local { pub value: I32 }\n"
         "impl Marker for Local {}\n"
         "pub fun old() -> I32 { return 1 }\n"
@@ -71,6 +73,7 @@ def api_cases(zeno, root):
     assert "Pair<T = I32>" in api_text, api_text
     assert "Buf<const N: I32>" in api_text, api_text
     assert "impl probe.sample.Marker for probe.sample.Local" in api_text, api_text
+    assert "impl<T: probe.sample.Tag<core.slice.Text>>" in api_text, api_text
     for variant in (
         base_source.replace("LIMIT: I32 = 7", "LIMIT: I32 = 8"),
         base_source.replace("Derived: Base", "Derived: Base, Extra"),
@@ -78,6 +81,7 @@ def api_cases(zeno, root):
         base_source.replace("Buf<const N: I32>", "Buf<const N: I64>"),
         base_source.replace("{ value: I32 }", "{ value: I64 }"),
         base_source.replace("impl Marker for Local {}\n", ""),
+        base_source.replace("T: Tag<Text>", "T: Tag<I32>"),
         base_source.replace("pub fun old()", "@Deprecated(\"use new\")\npub fun old()"),
     ):
         src.write_text(variant)
@@ -597,23 +601,23 @@ def function_cache(zeno, root):
     assert "reused=0" in run(args).stderr
 
 
-def staged_diagnostics(zeno, root):
+def interpolation(zeno, root):
     src = root / "interpolation.zn"
     dest = root / "interpolation"
     src.write_text('use std.io\nfun main() { let value = 42\n io.println("before {value} after") }\n')
-    rejected = run([zeno, "build", src, "-o", dest, "--format", "json"], 1)
-    diagnostics = [json.loads(line) for line in rejected.stdout.splitlines()]
-    assert any(
-        item.get("code") == "E9004"
-        and item.get("isStaged") is True
-        and item.get("feature") == "string-interpolation"
-        for item in diagnostics
-    ), rejected
-    assert not dest.exists()
+    run([zeno, "build", src, "-o", dest])
+    assert run([dest]).stdout == "before 42 after\n"
+    for template, expected in (("tag: {value}", "tag: Zeno"), ("tag: {value:debug}", 'tag: "Zeno"')):
+        src.write_text('use std.io\nfun main() { let value = "Zeno"\n io.println("' + template + '") }\n')
+        run([zeno, "build", src, "-o", dest])
+        assert run([dest]).stdout == expected + "\n"
     src.write_text('use std.io\nfun main() { io.println("before {{value}} after") }\n')
     run([zeno, "build", src, "-o", dest])
     assert run([dest]).stdout == "before {value} after\n"
 
+
+def staged_diagnostics(zeno, root):
+    src = root / "deferred.zn"
     for source in (
         "use std.thread.Thread\nfun main() { let _ = Thread.spawn(|| 42) }\n",
         "use std.task.Runtime\nfun main() { let _ = Runtime.withWorkerCount(1) }\n",
@@ -685,6 +689,7 @@ def main():
         panic_diagnostics(zeno, root)
         oom_strategies(zeno, root)
         failure_handlers(zeno, root)
+        interpolation(zeno, root)
         staged_diagnostics(zeno, root)
         object_cache(zeno, root)
         function_cache(zeno, root)
