@@ -662,16 +662,15 @@ def object_cache(zeno, root):
     relinked = run(args)
     assert "objects=0 links=1" in relinked.stderr and "timing sema" not in relinked.stderr, relinked
     assert not run([dest]).stdout
-    # Unit zero owns shared definitions, so exercise repair of it and the
-    # other units that are shared by the two builds.
+    # Corrupt each object common to both versions one by one and verify clean 1-unit repair.
     plans = [json.loads(p.read_bytes())["objects"] for p in (cache / "links-v1").iterdir()]
-    common = set(plans[0]).intersection(*plans[1:])
-    assert len(common) == 3, plans
-    for key in sorted(common):
+    common = sorted(set(plans[0]).intersection(*plans[1:]))
+    assert len(common) == 3, common
+    for key in common:
         (cache / "objects-v1" / key).write_bytes(b"truncated")
         dest.unlink()
         repaired = run(args)
-        assert "objects=1 links=1 reused=3" in repaired.stderr, repaired
+        assert "objects=1 links=1 reused=3" in repaired.stderr, (key, repaired)
         assert not run([dest]).stdout
 
 
