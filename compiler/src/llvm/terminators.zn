@@ -3,6 +3,7 @@
 // ============================================================================
 
 use zeno.diag.{Span, makeError, makeStagedError}
+use zeno.backend.layoutAbi.{AbiParamMode, AbiReturnMode}
 use zeno.hir.{
     HirAccessMode, HirAnnotationKind, HirDeclKind, HirFnId, HirTypeId, HirTypeKind, noHirDecl,
     noHirFn, noHirType,
@@ -152,12 +153,24 @@ impl LlvmEmitter {
 
     fun emitFailureHandler(mut self, fnId: HirFnId, typeId: HirTypeId, value: Text) {
         let symbol = llvmGlobalRef(self.functionSymbolOfHir(fnId).view())
+        var mode: AbiParamMode = .Direct
+        if fnId != noHirFn && fnId < self.hir.functions.len() &&
+            self.hir.function(fnId).params.len() > 0 {
+            let param = self.hir.function(fnId).params.at(0)
+            mode = self.paramAbiMode(param.access, param.typeId, false)
+        }
         var line = String.from("  call void ")
         line.push(symbol.view())
         line.push("(")
-        line.push(self.typeString(typeId).view())
-        line.push(" ")
-        line.push(value)
+        if mode == .Direct {
+            line.push(self.typeString(typeId).view())
+            line.push(" ")
+            line.push(value)
+        } else {
+            let slot = self.spillAbiValue(typeId, value)
+            line.push("ptr ")
+            line.push(slot.view())
+        }
         line.push(")")
         self.emitLine(line.view())
     }
@@ -418,12 +431,47 @@ impl LlvmEmitter {
         self.emitLine(lr.view())
     }
 
+    pub fun sretDestinationSlot(mut self, hasDestination: Bool, destination: MirPlace, returnType: HirTypeId) -> (String, Bool) {
+        if hasDestination && destination.local != noMirLocal && destination.projections.len() == 0 &&
+            !self.localIsPointer(destination.local) && !self.localPointerParam(destination.local) &&
+            self.placeType(destination) == returnType {
+            return (self.localAllocaName(destination.local), true)
+        }
+        let slot = self.emitSretAlloca(returnType)
+        return (move slot, false)
+    }
+
+    pub fun emitSretResultStore(mut self, hasDestination: Bool, destination: MirPlace, returnType: HirTypeId, slot: Text, direct: Bool) {
+        if !hasDestination || destination.local == noMirLocal || direct {
+            return
+        }
+        let ty = self.typeString(returnType)
+        let loaded = self.newValue()
+        var line = String.from("  ")
+        line.push(loaded.view())
+        line.push(" = load ")
+        line.push(ty.view())
+        line.push(", ptr ")
+        line.push(slot)
+        line.push(", align ")
+        line.pushFormat(self.typeAlign(returnType))
+        self.emitLine(line.view())
+        let destType = self.placeType(destination)
+        let casted = self.emitCastValue(loaded.view(), returnType, destType)
+        self.emitStoreValue(destination, destType, casted.view())
+    }
+
     pub fun emitCallTerminator(mut self, term: MirTerminator, indirect: Bool) {
         var returnType = noHirType
         if term.hasDestination && term.destination.local != noMirLocal {
             returnType = self.localType(term.destination.local)
         }
         var returnsPtr = false
+        var returnMode: AbiReturnMode = .Direct
+        var sretSlot = String.empty()
+        var sretDirect = false
+        var needsSpill = false
+        var spillStack = String.empty()
         var callText = String.from("")
         if !indirect && term.callee.kind == MirOperandKind.Function {
             let hasHirFn = term.callee.fnId != noHirFn && term.callee.fnId < self.hir.functions.len()
@@ -577,23 +625,42 @@ impl LlvmEmitter {
                         mutexPtr = self.emitPassByPtrArgument(term.args.at(0))
                     }
                     if leafCopy.view() == "tryLock" {
-                        let result = self.newValue()
-                        let ty = self.typeString(calleeFunc.returnType)
+                        let returnType = calleeFunc.returnType
+                        let returnMode = self.returnAbiMode(returnType, false, false)
                         let ref = llvmGlobalRef(self.functionSymbolOfHir(calleeFunc.id).view())
-                        var call = String.from("  ")
-                        call.push(result.view())
-                        call.push(" = call ")
-                        call.push(ty.view())
-                        call.push(" ")
-                        call.push(ref.view())
-                        call.push("(ptr ")
-                        call.push(mutexPtr.view())
-                        call.push(")")
-                        self.emitLine(call.view())
-                        if term.hasDestination && term.destination.local != noMirLocal {
-                            let destType = self.placeType(term.destination)
-                            let coerced = self.emitCastValue(result.view(), calleeFunc.returnType, destType)
-                            self.emitStoreValue(term.destination, destType, coerced.view())
+                        if returnMode == .Sret {
+                            let prepared = self.sretDestinationSlot(term.hasDestination, term.destination, returnType)
+                            let slot = prepared.0
+                            let direct = prepared.1
+                            var call = String.from("  call void ")
+                            call.push(ref.view())
+                            call.push("(ptr ")
+                            call.push(self.sretAttributeText(returnType).view())
+                            call.push(" ")
+                            call.push(slot.view())
+                            call.push(", ptr ")
+                            call.push(mutexPtr.view())
+                            call.push(")")
+                            self.emitLine(call.view())
+                            self.emitSretResultStore(term.hasDestination, term.destination, returnType, slot.view(), direct)
+                        } else {
+                            let result = self.newValue()
+                            let ty = self.typeString(returnType)
+                            var call = String.from("  ")
+                            call.push(result.view())
+                            call.push(" = call ")
+                            call.push(ty.view())
+                            call.push(" ")
+                            call.push(ref.view())
+                            call.push("(ptr ")
+                            call.push(mutexPtr.view())
+                            call.push(")")
+                            self.emitLine(call.view())
+                            if term.hasDestination && term.destination.local != noMirLocal {
+                                let destType = self.placeType(term.destination)
+                                let coerced = self.emitCastValue(result.view(), returnType, destType)
+                                self.emitStoreValue(term.destination, destType, coerced.view())
+                            }
                         }
                         if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
                             var next = String.from("  br label %bb")
@@ -809,7 +876,7 @@ impl LlvmEmitter {
             let ref = llvmGlobalRef(symbol.view())
             let directC = self.usesDirectCAbi(term.callee.fnId)
             var paramTypes = Vec::<HirTypeId>.withCapacity(term.args.len())
-            var paramPassByPtr = Vec::<Bool>.withCapacity(term.args.len())
+            var paramModes = Vec::<AbiParamMode>.withCapacity(term.args.len())
             if hasHirFn {
                 let func = self.hir.function(term.callee.fnId)
                 returnType = func.returnType
@@ -820,29 +887,58 @@ impl LlvmEmitter {
                     if i < func.params.len() {
                         let param = func.params.at(i)
                         paramTypes.push(param.typeId)
-                        let passPtr = param.access == HirAccessMode.BorrowMutable ||
-                            param.access == HirAccessMode.Write ||
-                            param.access == HirAccessMode.ReadWrite
-                        paramPassByPtr.push(passPtr)
+                        paramModes.push(self.paramAbiMode(param.access, param.typeId, directC))
                     } else {
                         paramTypes.push(noHirType)
-                        paramPassByPtr.push(false)
+                        paramModes.push(.Direct)
                     }
                 }
             } else {
                 for i in 0..term.args.len() {
                     paramTypes.push(noHirType)
-                    paramPassByPtr.push(false)
+                    paramModes.push(.Direct)
                 }
             }
-            var argText = String.withCapacity(64)
+            returnMode = self.returnAbiMode(returnType, returnsPtr, directC)
+            needsSpill = returnMode == .Sret &&
+                !self.sretDestinationIsDirect(term.hasDestination, term.destination, returnType)
             for i in 0..term.args.len() {
-                if i != 0 {
+                let mode = paramModes.at(i)
+                if mode == .Indirect || mode == .ByVal {
+                    if self.abiArgumentNeedsSpill(term.args.at(i), paramTypes.at(i), mode) {
+                        needsSpill = true
+                    }
+                }
+            }
+            if needsSpill {
+                self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+                self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+                spillStack = self.newValue()
+                var saveLine = String.from("  ")
+                saveLine.push(spillStack.view())
+                saveLine.push(" = call ptr @llvm.stacksave.p0()")
+                self.emitLine(saveLine.view())
+            }
+            if returnMode == .Sret {
+                let prepared = self.sretDestinationSlot(term.hasDestination, term.destination, returnType)
+                sretSlot = move prepared.0
+                sretDirect = prepared.1
+            }
+            var argText = String.withCapacity(64)
+            if returnMode == .Sret {
+                argText.push("ptr ")
+                argText.push(self.sretAttributeText(returnType).view())
+                argText.push(" ")
+                argText.push(sretSlot.view())
+            }
+            for i in 0..term.args.len() {
+                if argText.len() > 0 {
                     argText.push(", ")
                 }
                 let arg = term.args.at(i)
                 let argType = paramTypes.at(i)
-                if paramPassByPtr.at(i) {
+                let mode = paramModes.at(i)
+                if mode == .Ptr {
                     let argResolved = self.resolveAliasType(argType)
                     let actualType = self.resolveAliasType(self.operandTypeId(arg, argType))
                     if argResolved != noHirType && argResolved < self.hir.types.len() &&
@@ -893,6 +989,12 @@ impl LlvmEmitter {
                         argText.push("ptr ")
                         argText.push(self.emitPassByPtrArgument(arg).view())
                     }
+                } else if mode == .Indirect {
+                    argText.push("ptr ")
+                    argText.push(self.emitAbiPointerArgument(arg, argType).view())
+                } else if mode == .ByVal {
+                    argText.push("ptr ")
+                    argText.push(self.emitByValArgument(arg, argType).view())
                 } else if argType != noHirType {
                     let actualType = self.operandTypeId(arg, argType)
                     let token = self.emitOperandValue(arg, actualType)
@@ -912,6 +1014,8 @@ impl LlvmEmitter {
             var retText = if directC { self.directCAbiReturnType(returnType) } else { self.returnTypeString(returnType) }
             if returnsPtr {
                 retText = String.from("ptr")
+            } else if returnMode == .Sret {
+                retText = String.from("void")
             }
             callText = String.from("call ")
             callText.push(retText.view())
@@ -928,18 +1032,84 @@ impl LlvmEmitter {
             loadFn.push(" = load ptr, ptr ")
             loadFn.push(calleeToken.view())
             self.emitLine(loadFn.view())
-            var argText = String.from("ptr ")
+            var fnParamTypes = Vec::<HirTypeId>.withCapacity(term.args.len())
+            var hasFnType = false
+            if term.calleeType != noHirType && term.calleeType < self.hir.types.len() &&
+                self.hir.typeAt(term.calleeType).kind == HirTypeKind.Function {
+                let fnTy = self.hir.typeAt(term.calleeType)
+                hasFnType = true
+                for i in 0..fnTy.elements.len() {
+                    fnParamTypes.push(fnTy.elements.at(i))
+                }
+            }
+            returnMode = self.returnAbiMode(returnType, false, false)
+            needsSpill = returnMode == .Sret &&
+                !self.sretDestinationIsDirect(term.hasDestination, term.destination, returnType)
+            for i in 0..term.args.len() {
+                let arg = term.args.at(i)
+                let operandType = self.operandTypeId(arg, noHirType)
+                var argType = operandType
+                if hasFnType && i < fnParamTypes.len() {
+                    argType = fnParamTypes.at(i)
+                }
+                let mode = self.indirectParamAbiMode(argType)
+                if mode != .Direct && self.abiArgumentNeedsSpill(arg, argType, mode) {
+                    needsSpill = true
+                }
+            }
+            if needsSpill {
+                self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+                self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+                spillStack = self.newValue()
+                var saveLine = String.from("  ")
+                saveLine.push(spillStack.view())
+                saveLine.push(" = call ptr @llvm.stacksave.p0()")
+                self.emitLine(saveLine.view())
+            }
+            if returnMode == .Sret {
+                let prepared = self.sretDestinationSlot(term.hasDestination, term.destination, returnType)
+                sretSlot = move prepared.0
+                sretDirect = prepared.1
+            }
+            var argText = String.empty()
+            if returnMode == .Sret {
+                argText.push("ptr ")
+                argText.push(self.sretAttributeText(returnType).view())
+                argText.push(" ")
+                argText.push(sretSlot.view())
+            }
+            if argText.len() > 0 {
+                argText.push(", ")
+            }
+            argText.push("ptr ")
             argText.push(calleeToken.view())
             for i in 0..term.args.len() {
                 argText.push(", ")
                 let arg = term.args.at(i)
-                let argType = self.operandTypeId(arg, noHirType)
-                let token = self.emitOperandValue(arg, argType)
-                argText.push(self.typeString(argType).view())
-                argText.push(" ")
-                argText.push(token.view())
+                let operandType = self.operandTypeId(arg, noHirType)
+                var argType = operandType
+                if hasFnType && i < fnParamTypes.len() {
+                    argType = fnParamTypes.at(i)
+                }
+                let mode = self.indirectParamAbiMode(argType)
+                if mode == .Indirect {
+                    argText.push("ptr ")
+                    argText.push(self.emitAbiPointerArgument(arg, argType).view())
+                } else if mode == .ByVal {
+                    argText.push("ptr ")
+                    argText.push(self.emitByValArgument(arg, argType).view())
+                } else {
+                    let token = self.emitOperandValue(arg, operandType)
+                    let casted = self.emitCastValue(token.view(), operandType, argType)
+                    argText.push(self.typeString(argType).view())
+                    argText.push(" ")
+                    argText.push(casted.view())
+                }
             }
-            let retText = self.returnTypeString(returnType)
+            var retText = self.returnTypeString(returnType)
+            if returnMode == .Sret {
+                retText = String.from("void")
+            }
             callText = String.from("call ")
             callText.push(retText.view())
             callText.push(" ")
@@ -949,7 +1119,12 @@ impl LlvmEmitter {
             callText.push(")")
         }
         let retText = self.returnTypeString(returnType)
-        if returnsPtr {
+        if returnMode == .Sret {
+            var line = String.from("  ")
+            line.push(callText.view())
+            self.emitLine(line.view())
+            self.emitSretResultStore(term.hasDestination, term.destination, returnType, sretSlot.view(), sretDirect)
+        } else if returnsPtr {
             let resultTemp = self.newValue()
             var line = String.from("  ")
             line.push(resultTemp.view())
@@ -988,6 +1163,12 @@ impl LlvmEmitter {
                 let casted = self.emitCastValue(resultTemp.view(), returnType, destType)
                 self.emitStoreValue(term.destination, destType, casted.view())
             }
+        }
+        if needsSpill {
+            var restoreLine = String.from("  call void @llvm.stackrestore.p0(ptr ")
+            restoreLine.push(spillStack.view())
+            restoreLine.push(")")
+            self.emitLine(restoreLine.view())
         }
         if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
             var line = String.from("  br label %bb")
@@ -1065,23 +1246,131 @@ impl LlvmEmitter {
         methodLine.push(" = load ptr, ptr ")
         methodLine.push(slotPtr.view())
         self.emitLine(methodLine.view())
+        let hasFn = term.dispatchFn != noHirFn && term.dispatchFn < self.hir.functions.len()
         var returnType = noHirType
         if term.hasDestination && term.destination.local != noMirLocal {
             returnType = self.localType(term.destination.local)
+        } else if hasFn {
+            returnType = self.hir.function(term.dispatchFn).returnType
         }
-        var argText = String.from("ptr ")
+        let returnsPtr = hasFn && self.hirReturnsPointer(term.dispatchFn)
+        let returnMode = self.returnAbiMode(returnType, returnsPtr, false)
+        var sretSlot = String.empty()
+        var sretDirect = false
+        var needsSpill = returnMode == .Sret &&
+            !self.sretDestinationIsDirect(term.hasDestination, term.destination, returnType)
+        for i in 0..term.args.len() {
+            let arg = term.args.at(i)
+            let operandType = self.operandTypeId(arg, noHirType)
+            var argType = operandType
+            var mode: AbiParamMode = .Direct
+            if hasFn && i + 1 < self.hir.function(term.dispatchFn).params.len() {
+                let param = self.hir.function(term.dispatchFn).params.at(i + 1)
+                argType = param.typeId
+                mode = self.paramAbiMode(param.access, param.typeId, false)
+            } else {
+                mode = self.indirectParamAbiMode(argType)
+            }
+            if mode != .Direct && self.abiArgumentNeedsSpill(arg, argType, mode) {
+                needsSpill = true
+            }
+        }
+        var spillStack = String.empty()
+        if needsSpill {
+            self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+            self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+            spillStack = self.newValue()
+            var saveLine = String.from("  ")
+            saveLine.push(spillStack.view())
+            saveLine.push(" = call ptr @llvm.stacksave.p0()")
+            self.emitLine(saveLine.view())
+        }
+        if returnMode == .Sret {
+            let prepared = self.sretDestinationSlot(term.hasDestination, term.destination, returnType)
+            sretSlot = move prepared.0
+            sretDirect = prepared.1
+        }
+        var argText = String.empty()
+        if returnMode == .Sret {
+            argText.push("ptr ")
+            argText.push(self.sretAttributeText(returnType).view())
+            argText.push(" ")
+            argText.push(sretSlot.view())
+            argText.push(", ")
+        }
+        argText.push("ptr ")
         argText.push(dataToken.view())
         for i in 0..term.args.len() {
             argText.push(", ")
             let arg = term.args.at(i)
-            let argType = self.operandTypeId(arg, noHirType)
-            let token = self.emitOperandValue(arg, argType)
-            argText.push(self.typeString(argType).view())
-            argText.push(" ")
-            argText.push(token.view())
+            let operandType = self.operandTypeId(arg, noHirType)
+            var argType = operandType
+            var mode: AbiParamMode = .Direct
+            if hasFn && i + 1 < self.hir.function(term.dispatchFn).params.len() {
+                let param = self.hir.function(term.dispatchFn).params.at(i + 1)
+                argType = param.typeId
+                mode = self.paramAbiMode(param.access, param.typeId, false)
+            } else {
+                mode = self.indirectParamAbiMode(argType)
+            }
+            if mode == .Ptr {
+                argText.push("ptr ")
+                argText.push(self.emitPassByPtrArgument(arg).view())
+            } else if mode == .Indirect {
+                argText.push("ptr ")
+                argText.push(self.emitAbiPointerArgument(arg, argType).view())
+            } else if mode == .ByVal {
+                argText.push("ptr ")
+                argText.push(self.emitByValArgument(arg, argType).view())
+            } else {
+                let token = self.emitOperandValue(arg, operandType)
+                let casted = self.emitCastValue(token.view(), operandType, argType)
+                argText.push(self.typeString(argType).view())
+                argText.push(" ")
+                argText.push(casted.view())
+            }
         }
-        let retText = self.returnTypeString(returnType)
-        if retText.view() == "void" {
+        var retText = self.returnTypeString(returnType)
+        if returnsPtr {
+            retText = String.from("ptr")
+        } else if returnMode == .Sret {
+            retText = String.from("void")
+        }
+        if returnMode == .Sret {
+            var line = String.from("  call void ")
+            line.push(methodToken.view())
+            line.push("(")
+            line.push(argText.view())
+            line.push(")")
+            self.emitLine(line.view())
+            self.emitSretResultStore(term.hasDestination, term.destination, returnType, sretSlot.view(), sretDirect)
+        } else if returnsPtr {
+            let resultTemp = self.newValue()
+            var line = String.from("  ")
+            line.push(resultTemp.view())
+            line.push(" = call ptr ")
+            line.push(methodToken.view())
+            line.push("(")
+            line.push(argText.view())
+            line.push(")")
+            self.emitLine(line.view())
+            if term.hasDestination && term.destination.local != noMirLocal {
+                if term.destination.projections.len() == 0 && self.localIsPointer(term.destination.local) {
+                    var storeLine = String.from("  store ptr ")
+                    storeLine.push(resultTemp.view())
+                    storeLine.push(", ptr %local.")
+                    storeLine.pushFormat(term.destination.local)
+                    self.emitLine(storeLine.view())
+                } else {
+                    let destPtr = self.emitPlacePointer(term.destination)
+                    var storeLine = String.from("  store ptr ")
+                    storeLine.push(resultTemp.view())
+                    storeLine.push(", ptr ")
+                    storeLine.push(destPtr.view())
+                    self.emitLine(storeLine.view())
+                }
+            }
+        } else if retText.view() == "void" {
             var line = String.from("  call void ")
             line.push(methodToken.view())
             line.push("(")
@@ -1106,6 +1395,12 @@ impl LlvmEmitter {
                 self.emitStoreValue(term.destination, destType, casted.view())
             }
         }
+        if needsSpill {
+            var restoreLine = String.from("  call void @llvm.stackrestore.p0(ptr ")
+            restoreLine.push(spillStack.view())
+            restoreLine.push(")")
+            self.emitLine(restoreLine.view())
+        }
         if term.next.target != noMirBlock && term.next.target < self.mir.function(self.state.mirFnId).blocks.len() {
             var line = String.from("  br label %bb")
             line.pushFormat(term.next.target)
@@ -1116,6 +1411,18 @@ impl LlvmEmitter {
     pub fun emitReturnTerminator(mut self) {
         let retType = self.state.returnType
         var retText = self.returnTypeString(retType)
+        if self.state.returnsSret {
+            let retLocal = self.state.returnLocal
+            if retLocal == noMirLocal {
+                var zeroLine = String.from("  store ")
+                zeroLine.push(retText.view())
+                zeroLine.push(" zeroinitializer, ptr %sret, align ")
+                zeroLine.pushFormat(self.typeAlign(retType))
+                self.emitLine(zeroLine.view())
+            }
+            self.emitLine("  ret void")
+            return
+        }
         if self.state.returnsPtr {
             let retLocal = self.state.returnLocal
             if retLocal == noMirLocal {

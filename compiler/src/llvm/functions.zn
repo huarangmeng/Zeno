@@ -2,7 +2,8 @@
 // LLVM function emission and native entry-point wrapper.
 // ============================================================================
 
-use zeno.hir.{HirFnId, noHirFn, noHirType}
+use zeno.backend.layoutAbi.AbiParamMode
+use zeno.hir.{HirAccessMode, HirFnId, HirTypeId, noHirFn, noHirType}
 use zeno.llvm.state.{EmittedFunctionState, LlvmEmitter, llvmGlobalRef, noParamIndex}
 use zeno.mir.{
     MirBlockId, MirFnId, MirFunction, MirLocalId, MirLocalKind, MirOperandKind, MirTerminatorKind,
@@ -76,50 +77,173 @@ impl LlvmEmitter {
         let func = self.hir.function(fnId)
         let target = llvmGlobalRef(self.functionSymbolOfHir(fnId).view())
         let isC = self.usesDirectCAbi(fnId)
-        let ret = self.returnTypeString(func.returnType)
-        let callRet = if isC { self.directCAbiReturnType(func.returnType) } else { String.from(ret.view()) }
+        let returnsPtr = self.hirReturnsPointer(fnId)
+        let thunkReturnMode = self.returnAbiMode(func.returnType, false, false)
+        let targetReturnMode = self.returnAbiMode(func.returnType, returnsPtr, isC)
+        var thunkRet = self.returnTypeString(func.returnType)
+        if thunkReturnMode == .Sret {
+            thunkRet = String.from("void")
+        }
+        var callRet = if isC { self.directCAbiReturnType(func.returnType) } else { self.returnTypeString(func.returnType) }
+        if returnsPtr {
+            callRet = String.from("ptr")
+        } else if targetReturnMode == .Sret {
+            callRet = String.from("void")
+        }
         var def = String.from(envRef.view())
         def.push(" = private constant {{ ptr, ptr }} {{ ptr ")
         def.push(thunk.view())
         def.push(", ptr null }}, align 8\ndefine internal ")
-        def.push(ret.view())
+        def.push(thunkRet.view())
         def.push(" ")
         def.push(thunk.view())
-        def.push("(ptr %env")
-        var args = String.empty()
+        def.push("(")
+        var wroteParam = false
+        if thunkReturnMode == .Sret {
+            def.push("ptr ")
+            def.push(self.sretAttributeText(func.returnType).view())
+            def.push(" %sret")
+            wroteParam = true
+        }
+        if wroteParam {
+            def.push(", ")
+        }
+        def.push("ptr %env")
         for i in 0..func.params.len() {
             let param = func.params.at(i)
-            let ty = self.typeString(param.typeId)
+            let mode = self.indirectParamAbiMode(param.typeId)
             def.push(", ")
-            def.push(ty.view())
+            if mode == .ByVal || mode == .Indirect || mode == .Ptr {
+                def.push("ptr")
+            } else {
+                def.push(self.typeString(param.typeId).view())
+            }
             def.push(" %a")
             def.pushFormat(i)
-            if i != 0 {
-                args.push(", ")
-            }
-            let callTy = if isC { self.directCAbiParameterType(param.typeId) } else { move ty }
-            args.push(callTy.view())
-            args.push(" %a")
-            args.pushFormat(i)
         }
         def.push(") {{\n  ")
-        if ret.view() != "void" {
-            def.push("%r = ")
+        var args = String.empty()
+        if targetReturnMode == .Sret {
+            args.push("ptr ")
+            args.push(self.sretAttributeText(func.returnType).view())
+            args.push(" %sret")
         }
-        def.push("call ")
-        def.push(callRet.view())
-        def.push(" ")
-        def.push(target.view())
-        def.push("(")
-        def.push(args.view())
-        def.push(")\n  ret ")
-        def.push(ret.view())
-        if ret.view() != "void" {
-            def.push(" %r")
+        for i in 0..func.params.len() {
+            if args.len() > 0 {
+                args.push(", ")
+            }
+            let param = func.params.at(i)
+            let paramType = param.typeId
+            let thunkMode = self.indirectParamAbiMode(paramType)
+            let targetMode = if isC { AbiParamMode.Direct } else { self.paramAbiMode(param.access, paramType, false) }
+            if targetMode == .Direct {
+                if thunkMode == .Direct {
+                    let callTy = if isC { self.directCAbiParameterType(paramType) } else { self.typeString(paramType) }
+                    args.push(callTy.view())
+                    args.push(" %a")
+                    args.pushFormat(i)
+                } else {
+                    let value = self.newValue()
+                    var loadLine = String.from("  ")
+                    loadLine.push(value.view())
+                    loadLine.push(" = load ")
+                    loadLine.push(self.typeString(paramType).view())
+                    loadLine.push(", ptr %a")
+                    loadLine.pushFormat(i)
+                    loadLine.push(", align ")
+                    loadLine.pushFormat(self.typeAlign(paramType))
+                    def.push(loadLine.view())
+                    def.push("\n")
+                    let callTy = if isC { self.directCAbiParameterType(paramType) } else { self.typeString(paramType) }
+                    args.push(callTy.view())
+                    args.push(" ")
+                    args.push(value.view())
+                }
+            } else {
+                var pointerToken = String.empty()
+                if thunkMode == .Direct {
+                    pointerToken = self.spillNamedThunkValue(mut def, paramType, "%a", i)
+                } else {
+                    pointerToken = String.from("%a")
+                    pointerToken.pushFormat(i)
+                }
+                args.push("ptr ")
+                args.push(pointerToken.view())
+            }
+        }
+        if callRet.view() == "void" {
+            def.push("call void ")
+            def.push(target.view())
+            def.push("(")
+            def.push(args.view())
+            def.push(")\n  ret void")
+        } else {
+            let result = self.newValue()
+            def.push(result.view())
+            def.push(" = call ")
+            def.push(callRet.view())
+            def.push(" ")
+            def.push(target.view())
+            def.push("(")
+            def.push(args.view())
+            def.push(")\n  ")
+            var value = String.from(result.view())
+            if returnsPtr && thunkRet.view() != "ptr" && thunkRet.view() != "void" {
+                let loaded = self.newValue()
+                def.push(loaded.view())
+                def.push(" = load ")
+                def.push(thunkRet.view())
+                def.push(", ptr ")
+                def.push(result.view())
+                def.push("\n  ")
+                value = move loaded
+            } else if returnsPtr && thunkReturnMode == .Sret {
+                let loaded = self.newValue()
+                def.push(loaded.view())
+                def.push(" = load ")
+                def.push(self.typeString(func.returnType).view())
+                def.push(", ptr ")
+                def.push(result.view())
+                def.push(", align ")
+                def.pushFormat(self.typeAlign(func.returnType))
+                def.push("\n  ")
+                value = move loaded
+            }
+            if thunkReturnMode == .Sret {
+                def.push("store ")
+                def.push(self.typeString(func.returnType).view())
+                def.push(" ")
+                def.push(value.view())
+                def.push(", ptr %sret\n  ret void")
+            } else {
+                def.push("ret ")
+                def.push(thunkRet.view())
+                def.push(" ")
+                def.push(value.view())
+            }
         }
         def.push("\n}}")
         self.declareIfMissing(env.view(), def.view())
         return move envRef
+    }
+
+    fun spillNamedThunkValue(mut self, mut def: String, typeId: HirTypeId, prefix: Text, index: USize) -> String {
+        let slot = self.newValue()
+        def.push("  ")
+        def.push(slot.view())
+        def.push(" = alloca ")
+        def.push(self.typeString(typeId).view())
+        def.push(", align ")
+        def.pushFormat(self.typeAlign(typeId))
+        def.push("\n  store ")
+        def.push(self.typeString(typeId).view())
+        def.push(" ")
+        def.push(prefix)
+        def.pushFormat(index)
+        def.push(", ptr ")
+        def.push(slot.view())
+        def.push("\n")
+        return move slot
     }
 
     pub fun findReturnLocal(self, mirFn: MirFunction) -> MirLocalId {
@@ -166,9 +290,13 @@ impl LlvmEmitter {
             returnsPtr = true
         }
         let directC = self.usesDirectCAbi(mirFn.hirFn)
+        let returnMode = self.returnAbiMode(returnType, returnsPtr, directC)
+        let returnsSret = returnMode == .Sret
         var retText = if directC { self.directCAbiReturnType(returnType) } else { self.returnTypeString(returnType) }
         if returnsPtr {
             retText = String.from("ptr")
+        } else if returnsSret {
+            retText = String.from("void")
         }
 
         self.state = EmittedFunctionState {
@@ -178,10 +306,13 @@ impl LlvmEmitter {
             returnType: returnType,
             currentBlock: mirFn.entryBlock,
             paramIndices: Vec::<USize>.withCapacity(mirFn.locals.len()),
+            pointerParams: Vec::<Bool>.withCapacity(mirFn.locals.len()),
             returnsPtr: returnsPtr,
+            returnsSret: returnsSret,
         }
         for i in 0..mirFn.locals.len() {
             self.state.paramIndices.push(noParamIndex)
+            self.state.pointerParams.push(false)
         }
         var nextParam: USize = 0
         for i in 0..mirFn.locals.len() {
@@ -205,14 +336,34 @@ impl LlvmEmitter {
         header.push(" ")
         header.push(symbolRef.view())
         header.push("(")
+        var wroteParam = false
+        if returnsSret {
+            header.push("ptr ")
+            header.push(self.sretAttributeText(returnType).view())
+            header.push(" %sret")
+            wroteParam = true
+        }
         var paramIndex: USize = 0
         for i in 0..mirFn.locals.len() {
             let local = mirFn.locals.at(i)
             if local.kind == MirLocalKind.Parameter {
-                if paramIndex != 0 {
+                let hirParamCount = if mirFn.hirFn != noHirFn && mirFn.hirFn < self.hir.functions.len() {
+                    self.hir.function(mirFn.hirFn).params.len()
+                } else {
+                    0
+                }
+                var access = HirAccessMode.Read
+                if paramIndex < hirParamCount {
+                    access = self.hir.function(mirFn.hirFn).params.at(paramIndex).access
+                } else if local.passByPtr {
+                    access = HirAccessMode.BorrowMutable
+                }
+                let mode = self.paramAbiMode(access, local.typeId, directC)
+                self.state.pointerParams.replaceAt(i, mode != .Direct)
+                if wroteParam {
                     header.push(", ")
                 }
-                if local.passByPtr {
+                if mode == .ByVal || mode == .Ptr || mode == .Indirect {
                     header.push("ptr ")
                 } else {
                     let ty = if directC { self.directCAbiParameterType(local.typeId) } else { self.typeString(local.typeId) }
@@ -222,6 +373,7 @@ impl LlvmEmitter {
                 header.push("%arg")
                 header.pushFormat(paramIndex)
                 paramIndex += 1
+                wroteParam = true
             }
         }
         header.push(") {{\n")
@@ -239,7 +391,10 @@ impl LlvmEmitter {
 
         for i in 0..mirFn.locals.len() {
             let local = mirFn.locals.at(i)
-            if local.kind == MirLocalKind.Parameter && local.passByPtr {
+            if local.kind == MirLocalKind.Parameter && self.localPointerParam(local.id) {
+                continue
+            }
+            if returnsSret && local.id == returnLocal {
                 continue
             }
             if local.borrowPosition {
@@ -281,7 +436,7 @@ impl LlvmEmitter {
         for i in 0..mirFn.locals.len() {
             let local = mirFn.locals.at(i)
             if local.kind == MirLocalKind.Parameter {
-                if !local.passByPtr {
+                if !self.localPointerParam(local.id) {
                     let ty = self.typeString(local.typeId)
                     var line = String.from("  store ")
                     line.push(ty.view())
@@ -407,7 +562,8 @@ impl LlvmEmitter {
             returnType = self.mir.functions.at(entryId).local(returnLocal).typeId
         }
         var retText = self.returnTypeString(returnType)
-        if self.mirReturnsPtr(entryId) {
+        let entryReturnMode = self.returnAbiMode(returnType, self.mirReturnsPtr(entryId), false)
+        if self.mirReturnsPtr(entryId) || entryReturnMode == .Sret {
             retText = String.from("void")
         }
         self.functionOut.push("define i32 @main(i32 %argc, ptr %argv) {{\n")
@@ -417,7 +573,17 @@ impl LlvmEmitter {
         if self.mirReferencesStdEnv() {
             self.functionOut.push("  call void @runtime.env.init(i32 %argc, ptr %argv)\n")
         }
-        if retText.view() == "void" {
+        if entryReturnMode == .Sret {
+            self.functionOut.push("  %zeno.sret = alloca ")
+            self.functionOut.push(self.typeString(returnType).view())
+            self.functionOut.push(", align ")
+            self.functionOut.pushFormat(self.typeAlign(returnType))
+            self.functionOut.push("\n  call void ")
+            self.functionOut.push(ref.view())
+            self.functionOut.push("(ptr ")
+            self.functionOut.push(self.sretAttributeText(returnType).view())
+            self.functionOut.push(" %zeno.sret)\n  ret i32 0\n")
+        } else if retText.view() == "void" {
             self.functionOut.push("  call void ")
             self.functionOut.push(ref.view())
             self.functionOut.push("()\n")

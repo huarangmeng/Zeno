@@ -8,19 +8,41 @@ use zeno.backend.layoutTable.{
 }
 use zeno.diag.{Span, makeError}
 use zeno.hir.{
-    HirBuiltinTypeRole, HirDecl, HirDeclId, HirDeclKind, HirFnId, HirGenericArgKind,
+    HirAccessMode, HirBuiltinTypeRole, HirDecl, HirDeclId, HirDeclKind, HirFnId, HirGenericArgKind,
     HirLayoutKind, HirPrimitiveKind, HirTypeId, HirTypeKind, noHirDecl, noHirFn, noHirType,
 }
 use zeno.llvm.state.{
-    LlvmEmitter, alignUp, boxLlvm, isFloatPrimitive, isSignedPrimitive,
-    llvmQuotedIdentifier, vectorLlvm,
+    LlvmEmitter, alignUp, boxLlvm, clonePlace, isFloatPrimitive, isSignedPrimitive,
+    llvmGlobalRef, llvmQuotedIdentifier, vectorLlvm,
 }
-use zeno.mir.MirPlace
+use zeno.mir.{MirOperand, MirOperandKind, MirPlace, noMirLocal}
 
 // LLVM represents layout sizes in bits using U64. Keep the byte size
 // convertible to bits and propagate a sentinel for an unrepresentable layout.
 const maxObjectBytes: USize = 2305843009213693951
 const invalidObjectSize: USize = 2305843009213693952
+
+/// Aggregates up to this many bytes stay direct; larger aggregates use the
+/// internal indirect ABI below.
+pub const abiAggregateDirectLimit: USize = 16
+
+/// Internal Zeno calling convention for one parameter. C ABI functions keep
+/// their target platform rules and never use Indirect/ByVal/Sret.
+@Derive(Eq, Debug)
+pub copy enum AbiParamMode {
+    Direct
+    Indirect
+    ByVal
+    Ptr
+}
+
+/// Internal Zeno calling convention for the return value.
+@Derive(Eq, Debug)
+pub copy enum AbiReturnMode {
+    Direct
+    Ptr
+    Sret
+}
 
 pub fun addLayoutSize(left: USize, right: USize) -> USize {
     if right > maxObjectBytes || left > maxObjectBytes - right {
@@ -48,6 +70,289 @@ pub fun alignLayoutSize(size: USize, alignment: USize) -> USize {
 }
 
 impl LlvmEmitter {
+    // ------------------------------------------------------------------------
+    // Internal calling convention decisions (single source of truth).
+    // ------------------------------------------------------------------------
+
+    // 标量和视图最多 16 字节；别名和聚合的大小已在布局表中计算。
+    pub fun isLargeAbiAggregate(self, typeId: HirTypeId) -> Bool {
+        return self.typeSize(typeId) > abiAggregateDirectLimit
+    }
+
+    pub fun abiPlaceMatchesType(self, place: MirPlace, paramType: HirTypeId) -> Bool {
+        let placeType = self.placeType(place)
+        if self.resolveAliasType(placeType) != self.resolveAliasType(paramType) {
+            return false
+        }
+        if place.projections.len() == 0 {
+            return true
+        }
+        return self.placeAlignment(place, placeType) >= self.typeAlign(paramType)
+    }
+
+    /// Classifies a source parameter for the internal Zeno ABI.
+    /// - mutable borrows stay pointers
+    /// - external C ABI keeps target rules
+    /// - small values stay direct
+    /// - 大型 move 参数移交独占存储，必要时在调用方复制
+    /// - large read-only borrows become read-only pointers into caller storage
+    pub fun paramAbiMode(self, access: HirAccessMode, typeId: HirTypeId, directC: Bool) -> AbiParamMode {
+        if access == HirAccessMode.BorrowMutable || access == HirAccessMode.Write ||
+            access == HirAccessMode.ReadWrite {
+            return .Ptr
+        }
+        if directC {
+            return .Direct
+        }
+        if !self.isLargeAbiAggregate(typeId) {
+            return .Direct
+        }
+        if access == HirAccessMode.Move {
+            return .ByVal
+        }
+        return .Indirect
+    }
+
+    /// Function values and closures carry no per-parameter access in their
+    /// function type; both call sites and closure definitions use this uniform
+    /// read-only convention.
+    pub fun indirectParamAbiMode(self, typeId: HirTypeId) -> AbiParamMode {
+        if !self.isLargeAbiAggregate(typeId) {
+            return .Direct
+        }
+        return .Indirect
+    }
+
+    pub fun returnAbiMode(self, returnType: HirTypeId, returnsPtr: Bool, directC: Bool) -> AbiReturnMode {
+        if returnsPtr {
+            return .Ptr
+        }
+        if directC {
+            return .Direct
+        }
+        if self.isLargeAbiAggregate(returnType) {
+            return .Sret
+        }
+        return .Direct
+    }
+
+    pub fun paramAbiModeForFn(self, fnId: HirFnId, paramIndex: USize) -> AbiParamMode {
+        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+            return .Direct
+        }
+        let func = self.hir.function(fnId)
+        if paramIndex >= func.params.len() {
+            return .Direct
+        }
+        let param = func.params.at(paramIndex)
+        return self.paramAbiMode(param.access, param.typeId, self.usesDirectCAbi(fnId))
+    }
+
+    pub fun returnAbiModeForFn(self, fnId: HirFnId, returnType: HirTypeId, returnsPtr: Bool) -> AbiReturnMode {
+        return self.returnAbiMode(returnType, returnsPtr, self.usesDirectCAbi(fnId))
+    }
+
+    pub fun sretAttributeText(self, typeId: HirTypeId) -> String {
+        var out = String.from("sret(")
+        out.push(self.typeString(typeId).view())
+        out.push(") align ")
+        out.pushFormat(self.typeAlign(typeId))
+        return move out
+    }
+
+    pub fun sretDestinationIsDirect(self, hasDestination: Bool, destination: MirPlace, returnType: HirTypeId) -> Bool {
+        return hasDestination && destination.local != noMirLocal && destination.projections.len() == 0 &&
+            !self.localIsPointer(destination.local) && !self.localPointerParam(destination.local) &&
+            self.placeType(destination) == returnType
+    }
+
+    pub fun abiArgumentNeedsSpill(self, arg: MirOperand, paramType: HirTypeId, mode: AbiParamMode) -> Bool {
+        if mode == .Ptr || mode == .Direct {
+            return false
+        }
+        if arg.kind == MirOperandKind.Copy || arg.kind == MirOperandKind.Move {
+            if self.abiPlaceMatchesType(arg.place, paramType) {
+                if mode == .Indirect {
+                    return false
+                }
+                if arg.kind == MirOperandKind.Move && arg.place.projections.len() == 0 &&
+                    !self.localIsPointer(arg.place.local) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    pub fun emitSretAlloca(mut self, typeId: HirTypeId) -> String {
+        let slot = self.newValue()
+        var line = String.from("  ")
+        line.push(slot.view())
+        line.push(" = alloca ")
+        line.push(self.typeString(typeId).view())
+        line.push(", align ")
+        line.pushFormat(self.typeAlign(typeId))
+        self.emitLine(line.view())
+        return move slot
+    }
+
+    /// Spills an aggregate value into a fresh aligned stack slot and returns
+    /// the slot pointer.
+    pub fun spillAbiValue(mut self, typeId: HirTypeId, token: Text) -> String {
+        let slot = self.newValue()
+        let ty = self.typeString(typeId)
+        let alignment = self.typeAlign(typeId)
+        var line = String.from("  ")
+        line.push(slot.view())
+        line.push(" = alloca ")
+        line.push(ty.view())
+        line.push(", align ")
+        line.pushFormat(alignment)
+        self.emitLine(line.view())
+        var storeLine = String.from("  store ")
+        storeLine.push(ty.view())
+        storeLine.push(" ")
+        storeLine.push(token)
+        storeLine.push(", ptr ")
+        storeLine.push(slot.view())
+        storeLine.push(", align ")
+        storeLine.pushFormat(alignment)
+        self.emitLine(storeLine.view())
+        return move slot
+    }
+
+    /// Produces a pointer to the argument value for Indirect and ByVal params.
+    /// Read-only borrows of aligned places alias the caller storage directly;
+    /// packed projections, temporaries and constants spill to a fresh slot.
+    pub fun emitAbiPointerArgument(mut self, arg: MirOperand, paramType: HirTypeId) -> String {
+        let actualType = self.operandTypeId(arg, paramType)
+        if arg.kind == MirOperandKind.Copy || arg.kind == MirOperandKind.Move {
+            if self.abiPlaceMatchesType(arg.place, paramType) {
+                return self.emitPlacePointer(clonePlace(arg.place))
+            }
+        }
+        var token = self.emitOperandValue(arg, actualType)
+        if actualType != paramType {
+            token = self.emitCastValue(token.view(), actualType, paramType)
+        }
+        return self.spillAbiValue(paramType, token.view())
+    }
+
+    /// Large owned value parameters are moved into the callee. A whole-local
+    /// move can hand over the existing storage pointer directly; partial moves
+    /// and borrowed operands materialize a zeroed source copy first.
+    pub fun emitByValArgument(mut self, arg: MirOperand, paramType: HirTypeId) -> String {
+        let actualType = self.operandTypeId(arg, paramType)
+        if arg.kind == MirOperandKind.Move && arg.place.projections.len() == 0 &&
+            !self.localIsPointer(arg.place.local) && self.abiPlaceMatchesType(arg.place, paramType) {
+            return self.emitPlacePointer(clonePlace(arg.place))
+        }
+        var token = self.emitOperandValue(arg, actualType)
+        if actualType != paramType {
+            token = self.emitCastValue(token.view(), actualType, paramType)
+        }
+        return self.spillAbiValue(paramType, token.view())
+    }
+
+    /// Emits a call to a HIR function from inline aggregate lowering where
+    /// arguments are SSA value tokens rather than MIR operands.
+    pub fun emitInlineAbiCall(
+        mut self, fnId: HirFnId, returnType: HirTypeId, argTokens: Vec<String>, argTypes: Vec<HirTypeId>,
+    ) -> String {
+        let directC = self.usesDirectCAbi(fnId)
+        let returnsPtr = self.hirReturnsPointer(fnId)
+        let returnMode = self.returnAbiMode(returnType, returnsPtr, directC)
+        let symbol = llvmGlobalRef(self.functionSymbolOfHir(fnId).view())
+        self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+        let stack = self.aggregateInstruction("call ptr @llvm.stacksave.p0()")
+        var retText = if directC { self.directCAbiReturnType(returnType) } else { self.returnTypeString(returnType) }
+        if returnsPtr {
+            retText = String.from("ptr")
+        }
+        var sretSlot = String.empty()
+        if returnMode == .Sret {
+            retText = String.from("void")
+            sretSlot = self.emitSretAlloca(returnType)
+        }
+        var args = String.empty()
+        if returnMode == .Sret {
+            args.push("ptr ")
+            args.push(self.sretAttributeText(returnType).view())
+            args.push(" ")
+            args.push(sretSlot.view())
+        }
+        for i in 0..argTokens.len() {
+            if args.len() > 0 {
+                args.push(", ")
+            }
+            let token = argTokens.at(i).view()
+            let actualType = argTypes.at(i)
+            var paramType = actualType
+            var mode: AbiParamMode = .Direct
+            if fnId != noHirFn && fnId < self.hir.functions.len() &&
+                i < self.hir.function(fnId).params.len() {
+                let param = self.hir.function(fnId).params.at(i)
+                paramType = param.typeId
+                mode = self.paramAbiMode(param.access, param.typeId, directC)
+            }
+            if mode == .Direct {
+                var value = String.from(token)
+                if actualType != paramType {
+                    value = self.emitCastValue(value.view(), actualType, paramType)
+                }
+                var paramText = self.typeString(paramType)
+                if directC {
+                    paramText = self.directCAbiParameterType(paramType)
+                }
+                args.push(paramText.view())
+                args.push(" ")
+                args.push(value.view())
+            } else if mode == .ByVal {
+                var value = String.from(token)
+                if actualType != paramType {
+                    value = self.emitCastValue(value.view(), actualType, paramType)
+                }
+                let slot = self.spillAbiValue(paramType, value.view())
+                args.push("ptr ")
+                args.push(slot.view())
+            } else {
+                var value = String.from(token)
+                if actualType != paramType {
+                    value = self.emitCastValue(value.view(), actualType, paramType)
+                }
+                let slot = self.spillAbiValue(paramType, value.view())
+                args.push("ptr ")
+                args.push(slot.view())
+            }
+        }
+        var callText = String.from("call ")
+        callText.push(retText.view())
+        callText.push(" ")
+        callText.push(symbol.view())
+        callText.push("(")
+        callText.push(args.view())
+        callText.push(")")
+        var result = String.empty()
+        if retText.view() == "void" {
+            self.emitIndented(callText.view())
+        } else {
+            result = self.aggregateInstruction(callText.view())
+        }
+        if returnMode == .Sret {
+            let ty = self.typeString(returnType)
+            var loadLine = String.from("load ")
+            loadLine.push(ty.view())
+            loadLine.push(", ptr ")
+            loadLine.push(sretSlot.view())
+            loadLine.push(", align ")
+            loadLine.pushFormat(self.typeAlign(returnType))
+            result = self.aggregateInstruction(loadLine.view())
+        }
+        self.restoreAggregateStack(stack.view())
+        return move result
+    }
+
     pub fun requireObjectLayout(mut self, size: USize, span: Span) -> Bool {
         if size <= maxObjectBytes {
             return true
