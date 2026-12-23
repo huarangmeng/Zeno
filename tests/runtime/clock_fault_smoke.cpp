@@ -1,24 +1,14 @@
 #include "host_os.h"
 #include "sync.h"
-#include "task.h"
 
-#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <ctime>
-#include <thread>
+#include <initializer_list>
 
 namespace {
 enum class Reading { MissingError, Denied, InvalidNanos, BeforeEpoch, Zero, RealtimeDenied };
 Reading reading = Reading::Zero;
-
-int32_t waitForRelease(void *context) noexcept {
-  auto *released = static_cast<std::atomic<bool> *>(context);
-  while (!released->load()) {
-    std::this_thread::yield();
-  }
-  return 42;
-}
 
 void testDeadlineFailure() {
   zeno_runtime_mutex *mutex = nullptr;
@@ -40,30 +30,6 @@ void testDeadlineFailure() {
   assert(zeno_runtime_mutex_unlock(mutex) == ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_condvar_destroy(condvar) == ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_mutex_destroy(mutex) == ZENO_RUNTIME_SYNC_OK);
-
-  std::atomic<bool> released{false};
-  zeno_runtime_task *task = nullptr;
-  assert(zeno_runtime_task_spawn(waitForRelease, &released, &task) == ZENO_RUNTIME_TASK_OK);
-  reading = Reading::RealtimeDenied;
-  assert(zeno_runtime_task_join_timeout(task, 1, nullptr) ==
-         ZENO_RUNTIME_TASK_TIMEOUT);
-  reading = Reading::Denied;
-  assert(zeno_runtime_task_join_timeout(task, 0, nullptr) ==
-         ZENO_RUNTIME_TASK_TIMEOUT);
-  assert(zeno_runtime_task_join_timeout(task, 1, nullptr) ==
-         ZENO_RUNTIME_TASK_SYSTEM_ERROR);
-  released.store(true);
-  zeno_runtime_task_result result{};
-  int32_t status = ZENO_RUNTIME_TASK_TIMEOUT;
-  for (int i = 0; i < 2000 && status == ZENO_RUNTIME_TASK_TIMEOUT; ++i) {
-    status = zeno_runtime_task_join_timeout(task, 0, &result);
-    if (status == ZENO_RUNTIME_TASK_TIMEOUT) {
-      const timespec pause{0, 1000000};
-      nanosleep(&pause, nullptr);
-    }
-  }
-  assert(status == ZENO_RUNTIME_TASK_OK);
-  assert(result.value == 42);
 }
 }
 

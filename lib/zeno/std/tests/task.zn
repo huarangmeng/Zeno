@@ -8,14 +8,15 @@ use std.thread.Thread
 struct WaitFlag {
     flag: Shared<Atomic<U64>>
     value: U64
+    waker: Shared<Atomic<U64>>
 }
 
 impl Future<U64> for WaitFlag {
     fun poll(mut self, mut cx: Context) -> Poll<U64> {
-        let _ = cx
         if self.flag.load() != 0 {
             return .Ready(self.value)
         }
+        self.waker.store(cx.waker().id())
         return .Pending
     }
 }
@@ -23,14 +24,15 @@ impl Future<U64> for WaitFlag {
 struct GateFuture {
     ready: Shared<Atomic<U64>>
     started: Shared<Atomic<U64>>
+    waker: Shared<Atomic<U64>>
 }
 
 impl Future<U64> for GateFuture {
     fun poll(mut self, mut cx: Context) -> Poll<U64> {
-        let _ = cx
         if self.ready.load() != 0 {
             return .Ready(99)
         }
+        self.waker.store(cx.waker().id())
         self.started.store(1)
         return .Pending
     }
@@ -93,16 +95,24 @@ async fun cancels(counter: Shared<Atomic<U64>>) -> U64 {
     return tracked.counter.load()
 }
 
-async fun externalWakeTask(move ready: Shared<Atomic<U64>>, move started: Shared<Atomic<U64>>) -> U64 {
+async fun externalWakeTask(
+    move ready: Shared<Atomic<U64>>,
+    move started: Shared<Atomic<U64>>,
+    move waker: Shared<Atomic<U64>>,
+) -> U64 {
     var localExtra: U64 = 7
-    let gate = GateFuture { ready: move ready, started: move started }
+    let gate = GateFuture { ready: move ready, started: move started, waker: move waker }
     let value = await gate
     return value + localExtra
 }
 
 async fun awaitTaskDirectly() -> Result<U64, TaskError> {
     let runtime = Runtime.withWorkerCount(1)?
-    let task = runtime.spawn(WaitFlag { flag: Shared.new(Atomic.new(1)), value: 5 })?
+    let task = runtime.spawn(WaitFlag {
+        flag: Shared.new(Atomic.new(1)),
+        value: 5,
+        waker: Shared.new(Atomic.new(0)),
+    })?
     return await task
 }
 
@@ -112,9 +122,9 @@ async fun groupJoinOrder() -> Result<Vec<U64>, TaskError> {
     let a = Shared.new(Atomic.new(1))
     let b = Shared.new(Atomic.new(1))
     let c = Shared.new(Atomic.new(1))
-    group.spawn(WaitFlag { flag: a.clone(), value: 10 })?
-    group.spawn(WaitFlag { flag: b.clone(), value: 20 })?
-    group.spawn(WaitFlag { flag: c.clone(), value: 30 })?
+    group.spawn(WaitFlag { flag: a.clone(), value: 10, waker: Shared.new(Atomic.new(0)) })?
+    group.spawn(WaitFlag { flag: b.clone(), value: 20, waker: Shared.new(Atomic.new(0)) })?
+    group.spawn(WaitFlag { flag: c.clone(), value: 30, waker: Shared.new(Atomic.new(0)) })?
     return await group.joinAll()
 }
 
@@ -124,12 +134,16 @@ async fun groupNextOrder() -> Result<Vec<U64>, TaskError> {
     let a = Shared.new(Atomic.new(0))
     let b = Shared.new(Atomic.new(0))
     let c = Shared.new(Atomic.new(0))
-    group.spawn(WaitFlag { flag: a.clone(), value: 10 })?
-    group.spawn(WaitFlag { flag: b.clone(), value: 20 })?
-    group.spawn(WaitFlag { flag: c.clone(), value: 30 })?
+    let wakerA = Shared.new(Atomic.new(0))
+    let wakerB = Shared.new(Atomic.new(0))
+    let wakerC = Shared.new(Atomic.new(0))
+    group.spawn(WaitFlag { flag: a.clone(), value: 10, waker: wakerA.clone() })?
+    group.spawn(WaitFlag { flag: b.clone(), value: 20, waker: wakerB.clone() })?
+    group.spawn(WaitFlag { flag: c.clone(), value: 30, waker: wakerC.clone() })?
     var order = Vec::<U64>.withCapacity(3)
+    while wakerC.load() == 0 {}
     c.store(1)
-    Waker.fromId(0).wake()
+    Waker.fromId(wakerC.load()).wake()
     match await group.next() {
         Some(result) => {
             match move result {
@@ -139,8 +153,9 @@ async fun groupNextOrder() -> Result<Vec<U64>, TaskError> {
         }
         None => { return Err(TaskError.SpawnFailed) }
     }
+    while wakerA.load() == 0 {}
     a.store(1)
-    Waker.fromId(0).wake()
+    Waker.fromId(wakerA.load()).wake()
     match await group.next() {
         Some(result) => {
             match move result {
@@ -150,8 +165,9 @@ async fun groupNextOrder() -> Result<Vec<U64>, TaskError> {
         }
         None => { return Err(TaskError.SpawnFailed) }
     }
+    while wakerB.load() == 0 {}
     b.store(1)
-    Waker.fromId(0).wake()
+    Waker.fromId(wakerB.load()).wake()
     match await group.next() {
         Some(result) => {
             match move result {
@@ -227,13 +243,18 @@ fun blockingNormalAndDetachSync() -> Result<Bool, TaskError> {
         return Ok(false)
     }
     let done = Shared.new(Atomic.new(0))
+    let waker = Shared.new(Atomic.new(0))
     let doneCopy = done.clone()
-    let detached = runtime.spawnBlocking(|| [move doneCopy] {
+    let wakerCopy = waker.clone()
+    let detached = runtime.spawnBlocking(|| [move doneCopy, move wakerCopy] {
+        let wakerLocal = wakerCopy.clone()
+        while wakerLocal.load() == 0 {}
         doneCopy.store(1)
+        Waker.fromId(wakerLocal.load()).wake()
         5u64
     })?
     (move detached).detach()
-    let waiter = runtime.spawn(WaitFlag { flag: done.clone(), value: 5 })?
+    let waiter = runtime.spawn(WaitFlag { flag: done.clone(), value: 5, waker: waker.clone() })?
     match runtime.blockOn(move waiter) {
         Ok(value) => { return Ok(value == 5) }
         Err(_) => { return Ok(false) }
@@ -243,14 +264,15 @@ fun blockingNormalAndDetachSync() -> Result<Bool, TaskError> {
 fun externalWakeSync() -> Result<Bool, TaskError> {
     let ready = Shared.new(Atomic.new(0))
     let started = Shared.new(Atomic.new(0))
+    let waker = Shared.new(Atomic.new(0))
     let readyCopy = ready.clone()
     let startedCopy = started.clone()
-    let wakerCopy = Waker.fromId(777)
+    let wakerCopy = waker.clone()
     let spawned = Thread.spawn(|| [move readyCopy, move startedCopy, move wakerCopy] {
         let startedLocal = startedCopy.clone()
         while startedLocal.load() == 0 {}
         readyCopy.store(1)
-        wakerCopy.wake()
+        Waker.fromId(wakerCopy.load()).wake()
         0u64
     })
     match spawned {
@@ -258,7 +280,7 @@ fun externalWakeSync() -> Result<Bool, TaskError> {
         Err(_) => { return Err(TaskError.SpawnFailed) }
     }
     let runtime = Runtime.withWorkerCount(1)?
-    let value = runAsync(runtime, externalWakeTask(move ready, move started))?
+    let value = runAsync(runtime, externalWakeTask(move ready, move started, move waker))?
     return Ok(value == 106)
 }
 

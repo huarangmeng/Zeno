@@ -14,7 +14,6 @@
 #endif
 
 static_assert(std::is_standard_layout_v<zeno_runtime_atomic_u64>);
-static_assert(std::is_trivially_copyable_v<zeno_runtime_task_result>);
 
 namespace {
 
@@ -29,6 +28,19 @@ void sleepMilliseconds(uint64_t milliseconds) noexcept {
 #endif
 }
 
+uint64_t atomicLoad(const zeno_runtime_atomic_u64 *value) noexcept {
+  uint64_t loaded = 0;
+  assert(zeno_runtime_atomic_u64_load(value, ZENO_RUNTIME_MEMORY_ORDER_ACQUIRE,
+                                      &loaded) == ZENO_RUNTIME_SYNC_OK);
+  return loaded;
+}
+
+void waitForNonZero(const zeno_runtime_atomic_u64 *value) noexcept {
+  while (atomicLoad(value) == 0) {
+    sleepMilliseconds(1);
+  }
+}
+
 struct CounterContext {
   zeno_runtime_mutex *mutex;
   uint64_t *guarded;
@@ -38,6 +50,7 @@ struct CounterContext {
 
 int32_t countTask(void *opaque) noexcept {
   auto *context = static_cast<CounterContext *>(opaque);
+  assert(zeno_runtime_task_current_task() != 0);
   for (uint64_t index = 0; index < context->iterations; ++index) {
     assert(zeno_runtime_mutex_lock(context->mutex) == ZENO_RUNTIME_SYNC_OK);
     ++*context->guarded;
@@ -47,7 +60,7 @@ int32_t countTask(void *opaque) noexcept {
                context->atomic, 1, ZENO_RUNTIME_MEMORY_ORDER_RELAXED,
                &previous) == ZENO_RUNTIME_SYNC_OK);
   }
-  return 41;
+  return 1;
 }
 
 void testConcurrentCounters() {
@@ -58,26 +71,27 @@ void testConcurrentCounters() {
   uint64_t guarded = 0;
   zeno_runtime_atomic_u64 atomic{};
   zeno_runtime_atomic_u64_init(&atomic, 0);
+  zeno_runtime_task_scheduler *scheduler =
+      zeno_runtime_task_scheduler_create(4, 0);
+  assert(scheduler != nullptr);
+
   CounterContext context{mutex, &guarded, &atomic, iterations};
   zeno_runtime_task *tasks[task_count]{};
 
   for (auto &task : tasks) {
-    assert(zeno_runtime_task_spawn(countTask, &context, &task) ==
-           ZENO_RUNTIME_TASK_OK);
+    task = zeno_runtime_task_spawn(scheduler, countTask, &context);
+    assert(task != nullptr);
   }
   for (auto *task : tasks) {
-    zeno_runtime_task_result result{};
-    assert(zeno_runtime_task_join(task, &result) == ZENO_RUNTIME_TASK_OK);
-    assert(result.status == ZENO_RUNTIME_TASK_OK);
-    assert(result.value == 41);
+    assert(zeno_runtime_task_wait(task) == 0);
+    assert(zeno_runtime_task_is_completed(task) == 1);
+    assert(zeno_runtime_task_cancel(task) == 1);
+    zeno_runtime_task_release(task);
   }
 
-  uint64_t atomic_value = 0;
-  assert(zeno_runtime_atomic_u64_load(
-             &atomic, ZENO_RUNTIME_MEMORY_ORDER_RELAXED, &atomic_value) ==
-         ZENO_RUNTIME_SYNC_OK);
   assert(guarded == task_count * iterations);
-  assert(atomic_value == task_count * iterations);
+  assert(atomicLoad(&atomic) == task_count * iterations);
+  zeno_runtime_task_scheduler_release(scheduler);
   assert(zeno_runtime_mutex_destroy(mutex) == ZENO_RUNTIME_SYNC_OK);
 }
 
@@ -98,10 +112,10 @@ int32_t gateTask(void *opaque) noexcept {
            ZENO_RUNTIME_SYNC_OK);
   }
   assert(zeno_runtime_mutex_unlock(gate->mutex) == ZENO_RUNTIME_SYNC_OK);
-  return 73;
+  return 1;
 }
 
-void testCondvarAndJoinTimeout() {
+void testCondvarAndBlockingTask() {
   Gate gate{};
   assert(zeno_runtime_mutex_create(&gate.mutex) == ZENO_RUNTIME_SYNC_OK);
   const uint64_t identity = zeno_runtime_mutex_identity(gate.mutex);
@@ -116,29 +130,33 @@ void testCondvarAndJoinTimeout() {
   assert(zeno_runtime_condvar_wait_timeout(gate.condvar, gate.mutex, 5) ==
          ZENO_RUNTIME_SYNC_TIMEOUT);
 
+  zeno_runtime_task_scheduler *scheduler =
+      zeno_runtime_task_scheduler_create(0, 1);
+  assert(scheduler != nullptr);
   // Hold the gate across spawn so the worker can only signal after the timed
   // wait releases it. A large finite timeout must not overflow or expire early.
-  zeno_runtime_task *task = nullptr;
-  assert(zeno_runtime_task_spawn(gateTask, &gate, &task) ==
-         ZENO_RUNTIME_TASK_OK);
+  zeno_runtime_task *task =
+      zeno_runtime_task_spawn_blocking(scheduler, gateTask, &gate);
+  assert(task != nullptr);
   while (!gate.started) {
     assert(zeno_runtime_condvar_wait_timeout(gate.condvar, gate.mutex,
                                             UINT64_MAX) ==
            ZENO_RUNTIME_SYNC_OK);
   }
   assert(zeno_runtime_mutex_unlock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_task_is_completed(task) == 0);
+  assert(zeno_runtime_task_register_waiter(task, 0) == 0);
 
-  assert(zeno_runtime_task_join_timeout(task, 10, nullptr) ==
-         ZENO_RUNTIME_TASK_TIMEOUT);
   assert(zeno_runtime_mutex_lock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
   gate.open = true;
   assert(zeno_runtime_condvar_signal(gate.condvar) == ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_mutex_unlock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
 
-  zeno_runtime_task_result result{};
-  assert(zeno_runtime_task_join_timeout(task, 1000, &result) ==
-         ZENO_RUNTIME_TASK_OK);
-  assert(result.status == ZENO_RUNTIME_TASK_OK && result.value == 73);
+  assert(zeno_runtime_task_wait(task) == 0);
+  assert(zeno_runtime_task_is_completed(task) == 1);
+  assert(zeno_runtime_task_register_waiter(task, 0) == 1);
+  zeno_runtime_task_release(task);
+  zeno_runtime_task_scheduler_release(scheduler);
   assert(zeno_runtime_condvar_destroy(gate.condvar) == ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_mutex_destroy(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_mutex_create(&gate.mutex) == ZENO_RUNTIME_SYNC_OK);
@@ -164,7 +182,7 @@ int32_t onceTask(void *opaque) noexcept {
   auto *context = static_cast<OnceContext *>(opaque);
   assert(zeno_runtime_once_call(context->once, runOnce, context->runs) ==
          ZENO_RUNTIME_SYNC_OK);
-  return 0;
+  return 1;
 }
 
 void reenterOnce(void *opaque) noexcept {
@@ -183,11 +201,7 @@ void testOnceReentry() {
   assert(zeno_runtime_once_call(once, reenterOnce, &context) ==
          ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_once_call(once, runOnce, &runs) == ZENO_RUNTIME_SYNC_OK);
-  uint64_t value = 0;
-  assert(zeno_runtime_atomic_u64_load(
-             &runs, ZENO_RUNTIME_MEMORY_ORDER_ACQUIRE, &value) ==
-         ZENO_RUNTIME_SYNC_OK);
-  assert(value == 1);
+  assert(atomicLoad(&runs) == 1);
   assert(zeno_runtime_once_destroy(once) == ZENO_RUNTIME_SYNC_OK);
 }
 
@@ -197,84 +211,204 @@ void testOnceContention() {
   zeno_runtime_atomic_u64 runs{};
   zeno_runtime_atomic_u64_init(&runs, 0);
   assert(zeno_runtime_once_create(&once) == ZENO_RUNTIME_SYNC_OK);
+  zeno_runtime_task_scheduler *scheduler =
+      zeno_runtime_task_scheduler_create(4, 0);
+  assert(scheduler != nullptr);
   OnceContext context{once, &runs};
   zeno_runtime_task *tasks[task_count]{};
   for (auto &task : tasks) {
-    assert(zeno_runtime_task_spawn(onceTask, &context, &task) ==
-           ZENO_RUNTIME_TASK_OK);
+    task = zeno_runtime_task_spawn(scheduler, onceTask, &context);
+    assert(task != nullptr);
   }
   for (auto *task : tasks) {
-    assert(zeno_runtime_task_join(task, nullptr) == ZENO_RUNTIME_TASK_OK);
+    assert(zeno_runtime_task_wait(task) == 0);
+    zeno_runtime_task_release(task);
   }
-  uint64_t value = 0;
-  assert(zeno_runtime_atomic_u64_load(
-             &runs, ZENO_RUNTIME_MEMORY_ORDER_ACQUIRE, &value) ==
-         ZENO_RUNTIME_SYNC_OK);
-  assert(value == 1);
+  assert(atomicLoad(&runs) == 1);
+  zeno_runtime_task_scheduler_release(scheduler);
   assert(zeno_runtime_once_destroy(once) == ZENO_RUNTIME_SYNC_OK);
 }
 
+struct CancelContext {
+  zeno_runtime_atomic_u64 started{};
+};
+
 int32_t cancellableTask(void *opaque) noexcept {
-  auto *started = static_cast<zeno_runtime_atomic_u64 *>(opaque);
-  zeno_runtime_atomic_u64_init(started, 1);
-  while (zeno_runtime_task_cancellation_point() == ZENO_RUNTIME_TASK_OK) {
+  auto *context = static_cast<CancelContext *>(opaque);
+  uint64_t previous = 0;
+  assert(zeno_runtime_atomic_u64_fetch_add(
+             &context->started, 1, ZENO_RUNTIME_MEMORY_ORDER_RELEASE,
+             &previous) == ZENO_RUNTIME_SYNC_OK);
+  while (!zeno_runtime_task_current_cancelled()) {
     sleepMilliseconds(1);
   }
-  return 99;
+  return 1;
 }
 
 void testCancellation() {
-  zeno_runtime_atomic_u64 started{};
-  zeno_runtime_atomic_u64_init(&started, 0);
-  zeno_runtime_task *task = nullptr;
-  assert(zeno_runtime_task_spawn(cancellableTask, &started, &task) ==
-         ZENO_RUNTIME_TASK_OK);
-  uint64_t value = 0;
-  do {
-    assert(zeno_runtime_atomic_u64_load(
-               &started, ZENO_RUNTIME_MEMORY_ORDER_ACQUIRE, &value) ==
-           ZENO_RUNTIME_SYNC_OK);
-  } while (value == 0);
-  assert(zeno_runtime_task_cancel(task) == ZENO_RUNTIME_TASK_OK);
-  assert(zeno_runtime_task_cancel(task) == ZENO_RUNTIME_TASK_OK);
-  zeno_runtime_task_result result{};
-  assert(zeno_runtime_task_join_timeout(task, 1000, &result) ==
-         ZENO_RUNTIME_TASK_OK);
-  assert(result.status == ZENO_RUNTIME_TASK_CANCELLED);
-  assert(result.value == 99);
+  CancelContext context{};
+  zeno_runtime_atomic_u64_init(&context.started, 0);
+  zeno_runtime_task_scheduler *scheduler =
+      zeno_runtime_task_scheduler_create(0, 1);
+  assert(scheduler != nullptr);
+  zeno_runtime_task *task =
+      zeno_runtime_task_spawn_blocking(scheduler, cancellableTask, &context);
+  assert(task != nullptr);
+  waitForNonZero(&context.started);
+  assert(zeno_runtime_task_cancel(task) == 0);
+  assert(zeno_runtime_task_wait(task) == 0);
+  assert(zeno_runtime_task_is_completed(task) == 1);
+  zeno_runtime_task_release(task);
+  zeno_runtime_task_scheduler_release(scheduler);
 }
 
 int32_t detachedTask(void *opaque) noexcept {
   sleepMilliseconds(20);
   auto *done = static_cast<zeno_runtime_atomic_u64 *>(opaque);
-  zeno_runtime_atomic_u64_init(done, 1);
-  return 0;
+  uint64_t previous = 0;
+  assert(zeno_runtime_atomic_u64_fetch_add(
+             done, 1, ZENO_RUNTIME_MEMORY_ORDER_RELEASE, &previous) ==
+         ZENO_RUNTIME_SYNC_OK);
+  return 1;
 }
 
-void testDetachLifecycle() {
+void testDetachedReleaseLifecycle() {
   zeno_runtime_atomic_u64 done{};
   zeno_runtime_atomic_u64_init(&done, 0);
-  zeno_runtime_task *task = nullptr;
-  assert(zeno_runtime_task_spawn(detachedTask, &done, &task) ==
-         ZENO_RUNTIME_TASK_OK);
-  assert(zeno_runtime_task_detach(task) == ZENO_RUNTIME_TASK_OK);
-  uint64_t value = 0;
-  for (size_t attempt = 0; attempt < 200 && value == 0; ++attempt) {
-    assert(zeno_runtime_atomic_u64_load(
-               &done, ZENO_RUNTIME_MEMORY_ORDER_ACQUIRE, &value) ==
+  zeno_runtime_task_scheduler *scheduler =
+      zeno_runtime_task_scheduler_create(0, 1);
+  assert(scheduler != nullptr);
+  zeno_runtime_task *task =
+      zeno_runtime_task_spawn_blocking(scheduler, detachedTask, &done);
+  assert(task != nullptr);
+  zeno_runtime_task_release(task);
+  waitForNonZero(&done);
+  zeno_runtime_task_scheduler_release(scheduler);
+}
+
+struct SuspendContext {
+  zeno_runtime_atomic_u64 taskId{};
+  zeno_runtime_atomic_u64 resumed{};
+  zeno_runtime_atomic_u64 runs{};
+};
+
+int32_t suspendedTask(void *opaque) noexcept {
+  auto *context = static_cast<SuspendContext *>(opaque);
+  uint64_t previous = 0;
+  assert(zeno_runtime_atomic_u64_fetch_add(
+             &context->runs, 1, ZENO_RUNTIME_MEMORY_ORDER_ACQ_REL,
+             &previous) == ZENO_RUNTIME_SYNC_OK);
+  if (atomicLoad(&context->resumed) == 0) {
+    uint64_t id = zeno_runtime_task_current_task();
+    assert(id != 0);
+    assert(zeno_runtime_atomic_u64_store(
+               &context->taskId, id, ZENO_RUNTIME_MEMORY_ORDER_RELEASE) ==
            ZENO_RUNTIME_SYNC_OK);
-    sleepMilliseconds(1);
+    return 0;
   }
-  assert(value == 1);
+  return 1;
+}
+
+struct WaitTargetContext {
+  zeno_runtime_atomic_u64 entered{};
+  zeno_runtime_atomic_u64 resumed{};
+};
+
+int32_t waitTargetTask(void *opaque) noexcept {
+  auto *context = static_cast<WaitTargetContext *>(opaque);
+  if (atomicLoad(&context->resumed) == 0) {
+    uint64_t ignored = 0;
+    assert(zeno_runtime_atomic_u64_fetch_add(
+               &context->entered, 1, ZENO_RUNTIME_MEMORY_ORDER_ACQ_REL,
+               &ignored) == ZENO_RUNTIME_SYNC_OK);
+    return 0;
+  }
+  return 1;
+}
+
+void testSuspendWakeAndWaiter() {
+  zeno_runtime_task_scheduler *scheduler =
+      zeno_runtime_task_scheduler_create(2, 0);
+  assert(scheduler != nullptr);
+
+  SuspendContext suspend{};
+  zeno_runtime_atomic_u64_init(&suspend.taskId, 0);
+  zeno_runtime_atomic_u64_init(&suspend.resumed, 0);
+  zeno_runtime_atomic_u64_init(&suspend.runs, 0);
+  zeno_runtime_task *suspended =
+      zeno_runtime_task_spawn(scheduler, suspendedTask, &suspend);
+  assert(suspended != nullptr);
+  waitForNonZero(&suspend.taskId);
+  assert(atomicLoad(&suspend.taskId) ==
+         reinterpret_cast<uint64_t>(suspended));
+  assert(zeno_runtime_task_is_completed(suspended) == 0);
+  assert(zeno_runtime_atomic_u64_store(
+             &suspend.resumed, 1, ZENO_RUNTIME_MEMORY_ORDER_RELEASE) ==
+         ZENO_RUNTIME_SYNC_OK);
+  zeno_runtime_task_wake(suspended);
+  assert(zeno_runtime_task_wait(suspended) == 0);
+  assert(atomicLoad(&suspend.runs) == 2);
+
+  // A suspended waiter task is resumed when the task it waits on completes.
+  SuspendContext waiterContext{};
+  zeno_runtime_atomic_u64_init(&waiterContext.taskId, 0);
+  zeno_runtime_atomic_u64_init(&waiterContext.resumed, 0);
+  zeno_runtime_atomic_u64_init(&waiterContext.runs, 0);
+  zeno_runtime_task *waiter =
+      zeno_runtime_task_spawn(scheduler, suspendedTask, &waiterContext);
+  assert(waiter != nullptr);
+  waitForNonZero(&waiterContext.taskId);
+  assert(zeno_runtime_task_is_completed(waiter) == 0);
+  assert(zeno_runtime_atomic_u64_store(
+             &waiterContext.resumed, 1, ZENO_RUNTIME_MEMORY_ORDER_RELEASE) ==
+         ZENO_RUNTIME_SYNC_OK);
+
+  WaitTargetContext targetContext{};
+  zeno_runtime_atomic_u64_init(&targetContext.entered, 0);
+  zeno_runtime_atomic_u64_init(&targetContext.resumed, 0);
+  zeno_runtime_task *target =
+      zeno_runtime_task_spawn(scheduler, waitTargetTask, &targetContext);
+  assert(target != nullptr);
+  waitForNonZero(&targetContext.entered);
+  const uint64_t waiterId = atomicLoad(&waiterContext.taskId);
+  assert(waiterId == reinterpret_cast<uint64_t>(waiter));
+  assert(zeno_runtime_task_register_waiter(target, waiterId) == 0);
+  assert(zeno_runtime_atomic_u64_store(
+             &targetContext.resumed, 1, ZENO_RUNTIME_MEMORY_ORDER_RELEASE) ==
+         ZENO_RUNTIME_SYNC_OK);
+  zeno_runtime_task_wake(target);
+  assert(zeno_runtime_task_wait(target) == 0);
+  assert(zeno_runtime_task_wait(waiter) == 0);
+  assert(zeno_runtime_task_is_completed(waiter) == 1);
+
+  zeno_runtime_task_release(suspended);
+  zeno_runtime_task_release(waiter);
+  zeno_runtime_task_release(target);
+  zeno_runtime_task_scheduler_release(scheduler);
 }
 
 void testStatusValidation() {
-  assert(zeno_runtime_task_spawn(nullptr, nullptr, nullptr) ==
-         ZENO_RUNTIME_TASK_INVALID_ARGUMENT);
-  assert(zeno_runtime_task_join(nullptr, nullptr) ==
-         ZENO_RUNTIME_TASK_INVALID_ARGUMENT);
-  assert(zeno_runtime_task_cancel(nullptr) ==
-         ZENO_RUNTIME_TASK_INVALID_ARGUMENT);
+  assert(zeno_runtime_task_scheduler_create(0, 0) == nullptr);
+  zeno_runtime_task_scheduler *scheduler =
+      zeno_runtime_task_scheduler_create(1, 0);
+  assert(scheduler != nullptr);
+  assert(zeno_runtime_task_spawn(nullptr, nullptr, nullptr) == nullptr);
+  assert(zeno_runtime_task_spawn(scheduler, nullptr, nullptr) == nullptr);
+  assert(zeno_runtime_task_spawn_blocking(nullptr, nullptr, nullptr) ==
+         nullptr);
+  assert(zeno_runtime_task_spawn_blocking(scheduler, nullptr, nullptr) ==
+         nullptr);
+  zeno_runtime_task_wake(nullptr);
+  zeno_runtime_task_release(nullptr);
+  zeno_runtime_task_scheduler_release(nullptr);
+  assert(zeno_runtime_task_cancel(nullptr) == 1);
+  assert(zeno_runtime_task_wait(nullptr) == 1);
+  assert(zeno_runtime_task_is_completed(nullptr) == 0);
+  assert(zeno_runtime_task_register_waiter(nullptr, 0) == 1);
+  assert(zeno_runtime_task_current_task() == 0);
+  assert(zeno_runtime_task_current_cancelled() == 0);
+  zeno_runtime_task_scheduler_release(scheduler);
+
   assert(zeno_runtime_mutex_lock(nullptr) ==
          ZENO_RUNTIME_SYNC_INVALID_ARGUMENT);
 
@@ -302,43 +436,17 @@ void testStatusValidation() {
          ZENO_RUNTIME_SYNC_INVALID_MEMORY_ORDER);
 }
 
-struct SelfJoinContext {
-  zeno_runtime_task *task = nullptr;
-  std::atomic<bool> checked{false};
-};
-
-int32_t selfJoinTask(void *opaque) noexcept {
-  auto *context = static_cast<SelfJoinContext *>(opaque);
-  assert(context->task != nullptr);
-  assert(zeno_runtime_task_join_timeout(context->task, 0, nullptr) ==
-         ZENO_RUNTIME_TASK_SELF_JOIN);
-  context->checked.store(true);
-  return 17;
-}
-
-void testSelfJoinPreservesHandle() {
-  SelfJoinContext context{};
-  assert(zeno_runtime_task_spawn(selfJoinTask, &context, &context.task) ==
-         ZENO_RUNTIME_TASK_OK);
-  for (unsigned i = 0; i < 5000 && !context.checked.load(); ++i)
-    sleepMilliseconds(1);
-  assert(context.checked.load());
-  zeno_runtime_task_result result{};
-  assert(zeno_runtime_task_join(context.task, &result) == ZENO_RUNTIME_TASK_OK);
-  assert(result.status == ZENO_RUNTIME_TASK_OK && result.value == 17);
-}
-
 } // namespace
 
 int main() {
   testStatusValidation();
   testConcurrentCounters();
-  testCondvarAndJoinTimeout();
+  testCondvarAndBlockingTask();
   testOnceReentry();
   testOnceContention();
   testCancellation();
-  testDetachLifecycle();
-  testSelfJoinPreservesHandle();
+  testDetachedReleaseLifecycle();
+  testSuspendWakeAndWaiter();
   std::puts("zeno runtime task/sync smoke test passed");
   return 0;
 }

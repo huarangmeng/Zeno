@@ -15,7 +15,7 @@
 | `src/time.zn` | 标准库实现 + C ABI | `Duration` 在库内计算，`Instant` 和 `SystemTime` 分别调用运行时单调时钟和墙钟 |
 | `src/thread.zn` | 纯声明 | `Thread.spawn` / `ThreadHandle.join` 由编译器 shim 接入运行时线程 ABI。 |
 | `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar`、`Once` 复用宿主同步 ABI；析构由后端生成。`Atomic<U64>` 降级为顺序一致的原子指令。 |
-| `src/task.zn` | 混合 | 任务运行时与结构化任务组；`Runtime`/`Task`/`TaskGroup` 由纯 Zeno 实现（工作线程 + 全局唤醒代际 + 取消令牌），并调用 `runtime.task.*` 导出接口。 |
+| `src/task.zn` | 混合 | 任务运行时与结构化任务组；`Runtime`/`Task`/`TaskGroup` 由纯 Zeno 实现（每运行时固定 worker 池、每任务原子状态、可取消任务节点与完成队列），并调用 `runtime.task.*` 导出接口。 |
 | `src/os.zn` | 标准库实现 | `Handle.fromFile` 转移文件句柄所有权；`closeChecked` 和 `closeBestEffort` 均消费句柄。 |
 
 ## 修改注意点

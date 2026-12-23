@@ -24,88 +24,46 @@
 
 struct Sample { uint8_t tag; uint16_t values[3]; uint32_t tail; };
 
-static int task_spawn_attempt;
-static void *(*task_worker_start)(void *);
-static _Atomic int task_worker_done;
-static _Atomic int task_entry_called;
-static _Atomic int fail_task_join;
-static _Atomic int task_join_failed;
-static _Atomic int let_task_return;
-
-int pthread_join(pthread_t thread, void **result) {
-    int (*join)(pthread_t, void **) = dlsym(RTLD_NEXT, "pthread_join");
-    if (atomic_exchange(&fail_task_join, 0)) {
-        atomic_store(&task_join_failed, 1);
-        return EINVAL;
-    }
-    return join ? join(thread, result) : EINVAL;
-}
-
-static int32_t held_task_entry(void *context) {
-    (void)context;
-    while (!atomic_load(&let_task_return)) {
-        const struct timespec pause = {0, 1000000};
-        nanosleep(&pause, NULL);
-    }
-    return 42;
-}
-
-static int test_task_join_failure(void) {
-    zeno_runtime_task *task = NULL;
-    atomic_store(&fail_task_join, 1);
-    if (zeno_runtime_task_spawn(held_task_entry, NULL, &task) != ZENO_RUNTIME_TASK_OK) return 0;
-    for (int i = 0; i < 1000 && !atomic_load(&task_join_failed); ++i) {
-        const struct timespec pause = {0, 1000000};
-        nanosleep(&pause, NULL);
-    }
-    const int timed_out = atomic_load(&task_join_failed) &&
-        zeno_runtime_task_join_timeout(task, 10, NULL) == ZENO_RUNTIME_TASK_TIMEOUT;
-    atomic_store(&let_task_return, 1);
-    zeno_runtime_task_result result;
-    return timed_out && zeno_runtime_task_join_timeout(task, 1000, &result) == ZENO_RUNTIME_TASK_OK &&
-        result.status == ZENO_RUNTIME_TASK_SYSTEM_ERROR;
-}
-
-static void *observe_task_worker(void *context) {
-    void *result = task_worker_start(context);
-    atomic_store(&task_worker_done, 1);
-    return result;
-}
+static int task_worker_successes = -1;
 
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                    void *(*start)(void *), void *context) {
     int (*create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) =
         dlsym(RTLD_NEXT, "pthread_create");
     if (!create) return EAGAIN;
-    if (task_spawn_attempt == 1) {
-        task_spawn_attempt = 2;
-        task_worker_start = start;
-        return create(thread, attr, observe_task_worker, context);
-    }
-    if (task_spawn_attempt == 2) {
-        task_spawn_attempt = 0;
-        return EAGAIN;
+    if (task_worker_successes >= 0) {
+        if (task_worker_successes == 0) {
+            task_worker_successes = -1;
+            return EAGAIN;
+        }
+        task_worker_successes -= 1;
     }
     return create(thread, attr, start, context);
 }
 
-static int32_t unexpected_task_entry(void *context) {
-    (void)context;
-    atomic_store(&task_entry_called, 1);
-    return 0;
-}
-
-static int test_task_watcher_failure(void) {
-    zeno_runtime_task *task = NULL;
-    task_spawn_attempt = 1;
-    int32_t status = zeno_runtime_task_spawn(unexpected_task_entry, NULL, &task);
-    task_spawn_attempt = 0;
-    for (int i = 0; i < 1000 && !atomic_load(&task_worker_done); ++i) {
-        const struct timespec pause = {0, 1000000};
+static int test_task_scheduler_creation_failure(void) {
+    const int cases[] = {0, 1};
+    for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        task_worker_successes = cases[index];
+        zeno_runtime_task_scheduler *scheduler =
+            zeno_runtime_task_scheduler_create(2, 0);
+        task_worker_successes = -1;
+        if (scheduler != NULL) {
+            zeno_runtime_task_scheduler_release(scheduler);
+            return 0;
+        }
+        const struct timespec pause = {0, 20000000};
         nanosleep(&pause, NULL);
     }
-    return status == ZENO_RUNTIME_TASK_RESOURCE_UNAVAILABLE && task == NULL &&
-           atomic_load(&task_worker_done) && !atomic_load(&task_entry_called);
+    task_worker_successes = 0;
+    zeno_runtime_task_scheduler *blocking_scheduler =
+        zeno_runtime_task_scheduler_create(0, 1);
+    task_worker_successes = -1;
+    if (blocking_scheduler != NULL) {
+        zeno_runtime_task_scheduler_release(blocking_scheduler);
+        return 0;
+    }
+    return 1;
 }
 extern int16_t signed_score(void);
 extern uint32_t update_sample(struct Sample *);
@@ -508,15 +466,10 @@ int main(void) {
         return 1;
     }
     puts("PASS: signed zero and finite float boundaries round-trip exactly");
-    if (!test_task_watcher_failure()) {
-        fputs("failed task spawn must not call the entry function\n", stderr);
+    if (!test_task_scheduler_creation_failure()) {
+        fputs("failed worker creation must return a null scheduler\n", stderr);
         return 1;
     }
-    puts("PASS: task watcher failure leaves callback uncalled");
-    if (!test_task_join_failure()) {
-        fputs("failed host join must wait for the callback and report a task error\n", stderr);
-        return 1;
-    }
-    puts("PASS: failed host join reports error after callback returns");
+    puts("PASS: task scheduler creation fails cleanly when worker threads cannot spawn");
     return 0;
 }

@@ -16,7 +16,7 @@
 | 目录 | 数量 | 调用子命令 | 判定规则与标记语法 |
 | --- | --- | --- | --- |
 | `spec/compile-pass/*.zn` | 14 | `zeno test --diagnostic-format json` | 退出码 `0`、零 error 诊断、所有 `example` 中 `expect` 通过 |
-| `spec/compile-fail/*.zn` | 23 | `zeno check --diagnostic-format json` | 退出码 `1`；每个 `// expected-error[E....]` 必须匹配**同文件、同行、同错误码**的 JSON 诊断，且**禁止**用 staged 诊断（`E9001`–`E9003`）通过 |
+| `spec/compile-fail/*.zn` | 23 | `zeno check --diagnostic-format json` | 退出码 `1`；每个 `// expected-error[E....]` 必须匹配**同文件、同行、同错误码**的 JSON 诊断，且**禁止**用 staged 诊断通过 |
 | `spec/manifest-pass/*.toml` | 3 | `zeno manifest-check --diagnostic-format json` | 退出码 `0`、零 error 诊断 |
 | `spec/manifest-fail/*.toml` | 19 | `zeno manifest-check --diagnostic-format json` | 退出码 `1`；匹配 `# expected-error[E....]` 或 `# expected-error: ...` 同行诊断 |
 | `spec/package-fail/<case>/` | 6 | `zeno package-check --diagnostic-format json` | 退出码 `1`；扫描目录内 `Zeno.toml`/`Zeno.lock` 的 `# expected-error[...]` 标记（离线测试，不访问网络） |
@@ -39,7 +39,7 @@
 | `runtime/run_smoke.sh` | 校验目标 `.a`：(1) `nm` 绝不含 `zeno_*` 旧符号；(2) 完整导出预期 `runtime.<mod>.<name>`；(3) 编译运行 `smoke`/`task_sync_smoke`/`host_os_smoke`（POSIX 额外运行 clock/io fault smoke）；Windows 运行 `smoke`/`task_sync_smoke`/`host_os_windows_smoke` |
 | `runtime/include/*.h` | C ABI 头文件（`zeno_runtime.h`、`sync.h`、`task.h`、`host_os.h`），通过 `ZENO_RUNTIME_ASM("runtime.<mod>.<name>")` 将 C 接口名重定向到纯 Zeno 真实链接符号 |
 | `runtime/smoke.cpp` | 分配器（含超对齐/realloc/零尺寸）、panic/OOM（含子进程 abort 与 trap 信号校验）与基础线程测试 |
-| `runtime/task_sync_smoke.cpp` | `Mutex`/`Condvar`/`Once`/`AtomicU64` 与 `Task`（join/timeout/cancel/detach）并发测试 |
+| `runtime/task_sync_smoke.cpp` | `Mutex`/`Condvar`/`Once`/`AtomicU64` 与任务调度器（固定 worker 池、挂起/唤醒、等待者注册、取消与引用计数生命周期）并发测试 |
 | `runtime/host_os_smoke.cpp` | POSIX 宿主测试：`io`/`fs`（含 `writeAtomic`、symlink `lstat`、`readDir` 字典序）/`env`/`proc`/`time` |
 | `runtime/host_os_windows_smoke.cpp` | Windows 宿主测试（Win32 实现）：`io`/`fs`/`env`/`proc`/`time` |
 

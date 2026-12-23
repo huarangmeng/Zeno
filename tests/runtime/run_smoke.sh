@@ -63,20 +63,18 @@ EXPECTED_SYMBOLS=(
     runtime.sync.atomicU64CompareExchange
     runtime.sync.atomicU64FetchAdd
     runtime.sync.atomicU64FetchSub
+    runtime.task.runtimeCreate
+    runtime.task.runtimeRelease
     runtime.task.spawn
-    runtime.task.join
-    runtime.task.joinTimeout
-    runtime.task.detach
-    runtime.task.cancel
-    runtime.task.cancelRequested
-    runtime.task.cancellationPoint
+    runtime.task.spawnBlocking
     runtime.task.wake
-    runtime.task.generation
-    runtime.task.waitGeneration
-    runtime.task.cancelTokenCreate
-    runtime.task.cancelTokenRequest
-    runtime.task.cancelTokenEnter
-    runtime.task.cancelTokenDestroy
+    runtime.task.cancel
+    runtime.task.wait
+    runtime.task.isCompleted
+    runtime.task.registerWaiter
+    runtime.task.release
+    runtime.task.currentTask
+    runtime.task.currentCancelled
     runtime.io.bufferFree
     runtime.io.readStdin
     runtime.io.writeStdout

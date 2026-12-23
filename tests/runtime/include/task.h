@@ -3,12 +3,14 @@
 
 #include "zeno_runtime.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+typedef struct zeno_runtime_task_scheduler zeno_runtime_task_scheduler;
 typedef struct zeno_runtime_task zeno_runtime_task;
 
 #ifdef __cplusplus
@@ -17,93 +19,67 @@ typedef int32_t (*zeno_runtime_task_entry)(void *context) noexcept;
 typedef int32_t (*zeno_runtime_task_entry)(void *context);
 #endif
 
-enum zeno_runtime_task_status {
-  ZENO_RUNTIME_TASK_OK = 0,
-  ZENO_RUNTIME_TASK_INVALID_ARGUMENT = 1,
-  ZENO_RUNTIME_TASK_RESOURCE_UNAVAILABLE = 2,
-  ZENO_RUNTIME_TASK_TIMEOUT = 3,
-  ZENO_RUNTIME_TASK_NOT_JOINABLE = 4,
-  ZENO_RUNTIME_TASK_SELF_JOIN = 5,
-  ZENO_RUNTIME_TASK_SYSTEM_ERROR = 6,
-  ZENO_RUNTIME_TASK_CANCELLED = 7
-};
-
-typedef struct zeno_runtime_task_result {
-  int32_t status;
-  int32_t value;
-} zeno_runtime_task_result;
-
 /*
- * A successful spawn returns one owning handle. A failed spawn does not invoke
- * entry, and the caller may dispose of context immediately. A successful join or detach
- * consumes that handle. Timeout and error returns do not consume it. Cancel is
- * cooperative and idempotent; it never consumes the handle. The task storage
- * remains alive after detach until its entry function returns.
- *
- * The entry must return normally. Cancellation queries and self-join detection
- * apply while the entry is running. Control operations on the same handle
- * must not be called concurrently.
+ * A task entry returns non-zero once it has completed. Returning zero leaves
+ * the task suspended in the scheduler until wake or cancel re-enqueues it.
+ * The scheduler owns one run reference per spawned task; the caller owns one
+ * handle reference released with zeno_runtime_task_release.
  */
-ZENO_RUNTIME_API int32_t
-zeno_runtime_task_spawn(zeno_runtime_task_entry entry,
-                       void *context,
-                       zeno_runtime_task **out_task) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.spawn");
+ZENO_RUNTIME_API zeno_runtime_task_scheduler *
+zeno_runtime_task_scheduler_create(size_t async_workers, size_t blocking_workers)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.runtimeCreate");
 
-ZENO_RUNTIME_API int32_t
-zeno_runtime_task_join(zeno_runtime_task *task,
-                      zeno_runtime_task_result *out_result)
-    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.join");
-
-/* The timeout measures elapsed time, independent of wall-clock changes.
- * Zero polls for completion without reading the clock or waiting for the task.
- */
-ZENO_RUNTIME_API int32_t
-zeno_runtime_task_join_timeout(zeno_runtime_task *task,
-                              uint64_t timeout_milliseconds,
-                              zeno_runtime_task_result *out_result)
-    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.joinTimeout");
-
-ZENO_RUNTIME_API int32_t
-zeno_runtime_task_cancel(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancel");
-
-ZENO_RUNTIME_API int32_t
-zeno_runtime_task_detach(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.detach");
-
-/* These functions describe the task executing on the calling thread. */
-ZENO_RUNTIME_API int32_t
-zeno_runtime_task_cancel_requested(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelRequested");
-
-ZENO_RUNTIME_API int32_t
-zeno_runtime_task_cancellation_point(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancellationPoint");
-
-
-/* Global cooperative wake generation used by the async task runtime. */
 ZENO_RUNTIME_API void
-zeno_runtime_task_wake(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.wake");
+zeno_runtime_task_scheduler_release(zeno_runtime_task_scheduler *scheduler)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.runtimeRelease");
 
+ZENO_RUNTIME_API zeno_runtime_task *
+zeno_runtime_task_spawn(zeno_runtime_task_scheduler *scheduler,
+                       zeno_runtime_task_entry entry,
+                       void *context)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.spawn");
+
+ZENO_RUNTIME_API zeno_runtime_task *
+zeno_runtime_task_spawn_blocking(zeno_runtime_task_scheduler *scheduler,
+                                zeno_runtime_task_entry entry,
+                                void *context)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.spawnBlocking");
+
+ZENO_RUNTIME_API void
+zeno_runtime_task_wake(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT
+    ZENO_RUNTIME_ASM("runtime.task.wake");
+
+/* Returns 0 when cancellation was requested, 1 when already completed or invalid. */
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_cancel(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT
+    ZENO_RUNTIME_ASM("runtime.task.cancel");
+
+/* Blocks until the task completes; returns 0 on success and 1 on invalid input. */
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_wait(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT
+    ZENO_RUNTIME_ASM("runtime.task.wait");
+
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_is_completed(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT
+    ZENO_RUNTIME_ASM("runtime.task.isCompleted");
+
+/* Registers a task node id to wake on completion; returns 0 if registered. */
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_register_waiter(zeno_runtime_task *task, uint64_t waiter_id)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.registerWaiter");
+
+ZENO_RUNTIME_API void
+zeno_runtime_task_release(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT
+    ZENO_RUNTIME_ASM("runtime.task.release");
+
+/* Returns the node id of the task executing on the calling thread, or 0. */
 ZENO_RUNTIME_API uint64_t
-zeno_runtime_task_generation(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.generation");
+zeno_runtime_task_current_task(void) ZENO_RUNTIME_NOEXCEPT
+    ZENO_RUNTIME_ASM("runtime.task.currentTask");
 
-ZENO_RUNTIME_API uint64_t
-zeno_runtime_task_wait_generation(uint64_t seen)
-    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.waitGeneration");
-
-/* Cancellation tokens identify cooperative tasks driven by user-level futures. */
-ZENO_RUNTIME_API uint64_t
-zeno_runtime_task_cancel_token_create(void)
-    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelTokenCreate");
-
-ZENO_RUNTIME_API void
-zeno_runtime_task_cancel_token_request(uint64_t token)
-    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelTokenRequest");
-
-ZENO_RUNTIME_API void
-zeno_runtime_task_cancel_token_enter(uint64_t token)
-    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelTokenEnter");
-
-ZENO_RUNTIME_API void
-zeno_runtime_task_cancel_token_destroy(uint64_t token)
-    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelTokenDestroy");
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_current_cancelled(void) ZENO_RUNTIME_NOEXCEPT
+    ZENO_RUNTIME_ASM("runtime.task.currentCancelled");
 
 #ifdef __cplusplus
 }
