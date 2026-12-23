@@ -1,6 +1,6 @@
 //! 运行时 sys 适配层背后的平台同步原语。
 
-use core.ffi.CPointer
+use core.ffi.{CFunction, CPointer}
 use core.raw.{
     addressOfMut, atomicFetchAddU64, atomicFetchSubU64, atomicLoadU64, atomicStoreU64, isNull,
     nullPtr, ptrAdd, ptrAsConst, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
@@ -21,6 +21,9 @@ pkg const syncSystemError: I32 = 6
 pkg const syncInvalidMemoryOrder: I32 = 7
 
 const mutexStorageSize: USize = 64
+// Only heap mutexes returned by createMutex have an identity trailer.
+const mutexIdentityOffset: ISize = 64
+const ownedMutexStorageSize: USize = 72
 const condvarStorageSize: USize = 64
 const onceStorageSize: USize = 160
 const condvarOffsetOnce: ISize = 64
@@ -32,6 +35,10 @@ const maxTimeSeconds: U64 = 9223372036854775807
 pkg copy struct SyncDeadline {
     pkg first: U64
     pkg second: U64
+}
+
+pkg fun mutexIdentitySlot(mutex: CPointer<U8>) -> CPointer<U64> {
+    return ptrCast::<U8, U64>(ptrByteAdd(mutex, mutexIdentityOffset))
 }
 
 // ============================================================================
@@ -92,6 +99,18 @@ trust extern "C" fun cPthreadMutexUnlock(mutex: CPointer<U8>) -> I32
 @Export("pthread_cond_init")
 trust extern "C" fun cPthreadCondInit(cond: CPointer<U8>, attributes: CPointer<U8>) -> I32
 
+@Os(Linux)
+@Export("pthread_condattr_init")
+trust extern "C" fun cCondattrInit(attributes: CPointer<U8>) -> I32
+
+@Os(Linux)
+@Export("pthread_condattr_setclock")
+trust extern "C" fun cCondattrSetclock(attributes: CPointer<U8>, clock: I32) -> I32
+
+@Os(Linux)
+@Export("pthread_condattr_destroy")
+trust extern "C" fun cCondattrDestroy(attributes: CPointer<U8>) -> I32
+
 @Os(Darwin, Linux)
 @Export("pthread_cond_destroy")
 trust extern "C" fun cPthreadCondDestroy(cond: CPointer<U8>) -> I32
@@ -100,12 +119,20 @@ trust extern "C" fun cPthreadCondDestroy(cond: CPointer<U8>) -> I32
 @Export("pthread_cond_wait")
 trust extern "C" fun cPthreadCondWait(cond: CPointer<U8>, mutex: CPointer<U8>) -> I32
 
-@Os(Darwin, Linux)
+@Os(Linux)
 @Export("pthread_cond_timedwait")
 trust extern "C" fun cPthreadCondTimedwait(
     cond: CPointer<U8>,
     mutex: CPointer<U8>,
     deadline: CPointer<PosixTimespec>,
+) -> I32
+
+@Os(Darwin)
+@Export("pthread_cond_timedwait_relative_np")
+trust extern "C" fun cPthreadCondTimedwait(
+    cond: CPointer<U8>,
+    mutex: CPointer<U8>,
+    interval: CPointer<PosixTimespec>,
 ) -> I32
 
 @Os(Darwin, Linux)
@@ -231,11 +258,33 @@ pkg fun destroyMutexStorage(storage: CPointer<U8>) -> I32 {
     }
 }
 
-@Os(Darwin, Linux)
+@Os(Darwin)
 pkg fun initCondStorage(storage: CPointer<U8>) -> I32 {
     return trust {
         ptrWriteBytes(storage, 0, condvarStorageSize)
         let error = cPthreadCondInit(storage, nullPtr::<U8>())
+        if error != 0 {
+            return posixResourceStatus(error)
+        }
+        return syncOk
+    }
+}
+
+@Os(Linux)
+pkg fun initCondStorage(storage: CPointer<U8>) -> I32 {
+    return trust {
+        ptrWriteBytes(storage, 0, condvarStorageSize)
+        var attributes: U64 = 0
+        let pointer = ptrCast::<U64, U8>(addressOfMut::<U64>(mut attributes))
+        let init = cCondattrInit(pointer)
+        if init != 0 {
+            return posixResourceStatus(init)
+        }
+        var error = cCondattrSetclock(pointer, posixMonotonicClock)
+        if error == 0 {
+            error = cPthreadCondInit(storage, pointer)
+        }
+        let _ = cCondattrDestroy(pointer)
         if error != 0 {
             return posixResourceStatus(error)
         }
@@ -263,7 +312,7 @@ pkg fun createMutex(outMutex: CPointer<CPointer<U8>>) -> I32 {
         return syncInvalidArgument
     }
     ptrWrite::<CPointer<U8>>(outMutex, nullPtr::<U8>())
-    let storage = allocBytes(mutexStorageSize)
+    let storage = allocBytes(ownedMutexStorageSize)
     if isNull::<U8>(storage) {
         return syncResourceUnavailable
     }
@@ -353,26 +402,52 @@ pkg fun waitCondvar(condvar: CPointer<U8>, mutex: CPointer<U8>) -> I32 {
     return posixMutexStatus(trust { cPthreadCondWait(condvar, mutex) })
 }
 
+@Os(Darwin)
+const posixMonotonicClock: I32 = 6
+
+@Os(Linux)
+const posixMonotonicClock: I32 = 1
+
 @Os(Darwin, Linux)
-pkg fun deadlineAfter(milliseconds: U64) -> SyncDeadline {
+fun readWaitClock() -> Option<PosixTimespec> {
     return trust {
-        var deadline = PosixTimespec { seconds: 0, nanos: 0 }
-        let clockResult = cPosixClockGettime(0, addressOfMut::<PosixTimespec>(mut deadline))
-        let seconds = milliseconds / 1000
-        let nanoseconds = (milliseconds % 1000) * 1000000
-        if seconds > maxTimeSeconds - deadline.seconds {
-            deadline.seconds = maxTimeSeconds
-            deadline.nanos = 999999999
-            return SyncDeadline { first: deadline.seconds, second: deadline.nanos }
+        var now = PosixTimespec { seconds: 0, nanos: 0 }
+        let status = cPosixClockGettime(posixMonotonicClock, addressOfMut::<PosixTimespec>(mut now))
+        if status != 0 || now.seconds > maxTimeSeconds || now.nanos >= 1000000000 {
+            return None
         }
-        deadline.seconds += seconds
-        deadline.nanos += nanoseconds
-        if deadline.nanos >= 1000000000 {
-            deadline.seconds += 1
-            deadline.nanos -= 1000000000
-        }
-        return SyncDeadline { first: deadline.seconds, second: deadline.nanos }
+        return Some(now)
     }
+}
+
+@Os(Darwin, Linux)
+pkg fun deadlineAfter(milliseconds: U64) -> Option<SyncDeadline> {
+    let now = readWaitClock()?
+    let nanos = now.nanos + (milliseconds % 1000) * 1000000
+    let seconds = milliseconds / 1000 + nanos / 1000000000
+    if seconds > maxTimeSeconds - now.seconds {
+        return Some(SyncDeadline { first: maxTimeSeconds, second: 999999999 })
+    }
+    return Some(SyncDeadline { first: now.seconds + seconds, second: nanos % 1000000000 })
+}
+
+@Os(Linux)
+fun posixWaitArgument(deadline: SyncDeadline) -> Option<PosixTimespec> {
+    return Some(PosixTimespec { seconds: deadline.first, nanos: deadline.second })
+}
+
+@Os(Darwin)
+fun posixWaitArgument(deadline: SyncDeadline) -> Option<PosixTimespec> {
+    let now = readWaitClock()?
+    if now.seconds > deadline.first ||
+        (now.seconds == deadline.first && now.nanos >= deadline.second) {
+        return Some(PosixTimespec { seconds: 0, nanos: 0 })
+    }
+    let seconds = deadline.first - now.seconds
+    if deadline.second < now.nanos {
+        return Some(PosixTimespec { seconds: seconds - 1, nanos: 1000000000 - now.nanos + deadline.second })
+    }
+    return Some(PosixTimespec { seconds: seconds, nanos: deadline.second - now.nanos })
 }
 
 @Os(Darwin, Linux)
@@ -384,7 +459,10 @@ pkg fun waitCondvarUntil(
     if isNull::<U8>(condvar) || isNull::<U8>(mutex) {
         return syncInvalidArgument
     }
-    var timespec = PosixTimespec { seconds: deadline.first, nanos: deadline.second }
+    var timespec = match posixWaitArgument(deadline) {
+        Some(argument) => argument
+        None => return syncSystemError
+    }
     let error: I32 = trust {
         cPthreadCondTimedwait(condvar, mutex, addressOfMut::<PosixTimespec>(mut timespec))
     }
@@ -399,7 +477,8 @@ pkg fun signalCondvar(condvar: CPointer<U8>) -> I32 {
     if isNull::<U8>(condvar) {
         return syncInvalidArgument
     }
-    if trust { cPthreadCondSignal(condvar) } == 0 {
+    let status: I32 = trust { cPthreadCondSignal(condvar) }
+    if status == 0 {
         return syncOk
     }
     return syncSystemError
@@ -410,7 +489,8 @@ pkg fun broadcastCondvar(condvar: CPointer<U8>) -> I32 {
     if isNull::<U8>(condvar) {
         return syncInvalidArgument
     }
-    if trust { cPthreadCondBroadcast(condvar) } == 0 {
+    let status: I32 = trust { cPthreadCondBroadcast(condvar) }
+    if status == 0 {
         return syncOk
     }
     return syncSystemError
@@ -431,6 +511,26 @@ trust extern "C" fun cAcquireSRWLockExclusive(lock: CPointer<U8>)
 @Os(Windows)
 @Export("ReleaseSRWLockExclusive")
 trust extern "C" fun cReleaseSRWLockExclusive(lock: CPointer<U8>)
+
+@Os(Windows)
+pkg fun acquireArgInitLock(lock: CPointer<U8>) {
+    trust { cAcquireSRWLockExclusive(lock) }
+}
+
+@Os(Windows)
+pkg fun releaseArgInitLock(lock: CPointer<U8>) {
+    trust { cReleaseSRWLockExclusive(lock) }
+}
+
+@Os(Darwin, Linux)
+pkg fun acquireArgInitLock(lock: CPointer<U8>) {
+    let _ = lock
+}
+
+@Os(Darwin, Linux)
+pkg fun releaseArgInitLock(lock: CPointer<U8>) {
+    let _ = lock
+}
 
 @Os(Windows)
 @Export("TryAcquireSRWLockExclusive")
@@ -462,8 +562,8 @@ trust extern "C" fun cWakeAllConditionVariable(cond: CPointer<U8>)
 trust extern "C" fun cGetCurrentThreadId() -> U32
 
 @Os(Windows)
-@Export("GetSystemTimeAsFileTime")
-trust extern "C" fun cGetSystemTimeAsFileTime(fileTime: CPointer<U64>)
+@Export("GetTickCount64")
+trust extern "C" fun cGetTickCount64() -> U64
 
 @Os(Windows)
 fun windowsOwnerSlot(storage: CPointer<U8>) -> CPointer<U32> {
@@ -528,7 +628,7 @@ pkg fun createMutex(outMutex: CPointer<CPointer<U8>>) -> I32 {
         return syncInvalidArgument
     }
     ptrWrite::<CPointer<U8>>(outMutex, nullPtr::<U8>())
-    let storage = allocBytes(mutexStorageSize)
+    let storage = allocBytes(ownedMutexStorageSize)
     if isNull::<U8>(storage) {
         return syncResourceUnavailable
     }
@@ -559,7 +659,8 @@ pkg fun lockMutex(mutex: CPointer<U8>) -> I32 {
     if isNull::<U8>(mutex) {
         return syncInvalidArgument
     }
-    if trust { cTryAcquireSRWLockExclusive(mutex) } != 0 {
+    let acquired: U8 = trust { cTryAcquireSRWLockExclusive(mutex) }
+    if acquired != 0 {
         windowsSetOwner(mutex, windowsCurrentThreadId())
         return syncOk
     }
@@ -578,7 +679,8 @@ pkg fun tryLockMutex(mutex: CPointer<U8>) -> I32 {
     if isNull::<U8>(mutex) {
         return syncInvalidArgument
     }
-    if trust { cTryAcquireSRWLockExclusive(mutex) } == 0 {
+    let acquired: U8 = trust { cTryAcquireSRWLockExclusive(mutex) }
+    if acquired == 0 {
         return syncBusy
     }
     windowsSetOwner(mutex, windowsCurrentThreadId())
@@ -640,7 +742,7 @@ pkg fun waitCondvar(condvar: CPointer<U8>, mutex: CPointer<U8>) -> I32 {
     let waiters = windowsWaitersSlot(condvar)
     let _ = atomicFetchAddU64(waiters, 1)
     windowsClearOwner(mutex)
-    let ok = trust { cSleepConditionVariableSRW(condvar, mutex, 4294967295, 0) }
+    let ok: I32 = trust { cSleepConditionVariableSRW(condvar, mutex, 4294967295, 0) }
     let _ = atomicFetchSubU64(waiters, 1)
     windowsSetOwner(mutex, windowsCurrentThreadId())
     if ok == 0 {
@@ -650,19 +752,9 @@ pkg fun waitCondvar(condvar: CPointer<U8>, mutex: CPointer<U8>) -> I32 {
 }
 
 @Os(Windows)
-pkg fun deadlineAfter(milliseconds: U64) -> SyncDeadline {
-    return trust {
-        var now: U64 = 0
-        cGetSystemTimeAsFileTime(addressOfMut::<U64>(mut now))
-        if milliseconds > 1844674407370955 {
-            return SyncDeadline { first: 18446744073709551615, second: 0 }
-        }
-        let delta = milliseconds * 10000
-        if now > 18446744073709551615 - delta {
-            return SyncDeadline { first: 18446744073709551615, second: 0 }
-        }
-        return SyncDeadline { first: now + delta, second: 0 }
-    }
+pkg fun deadlineAfter(milliseconds: U64) -> Option<SyncDeadline> {
+    let start: U64 = trust { cGetTickCount64() }
+    return Some(SyncDeadline { first: start, second: milliseconds })
 }
 
 @Os(Windows)
@@ -674,32 +766,42 @@ pkg fun waitCondvarUntil(
     if isNull::<U8>(condvar) || isNull::<U8>(mutex) {
         return syncInvalidArgument
     }
-    var now: U64 = 0
-    trust { cGetSystemTimeAsFileTime(addressOfMut::<U64>(mut now)) }
-    if deadline.first <= now {
-        return syncTimeout
-    }
-    let delta = deadline.first - now
-    var waitMs64 = (delta + 9999) / 10000
-    if waitMs64 == 0 {
-        waitMs64 = 1
-    }
-    var waitMs: U32 = 4294967295
-    if waitMs64 < 4294967295 {
-        waitMs = U32.truncate(waitMs64)
-    }
     let waiters = windowsWaitersSlot(condvar)
-    let _ = atomicFetchAddU64(waiters, 1)
-    windowsClearOwner(mutex)
-    let ok = trust { cSleepConditionVariableSRW(condvar, mutex, waitMs, 0) }
-    let _ = atomicFetchSubU64(waiters, 1)
-    windowsSetOwner(mutex, windowsCurrentThreadId())
-    if ok != 0 {
-        return syncOk
-    }
-    let error = lastError()
-    if error == 1460 {
-        return syncTimeout
+    // DWORD's largest value is INFINITE, so long finite waits use chunks.
+    let maxFiniteWait: U64 = 4294967294
+    var firstWait = true
+    while true {
+        let now: U64 = trust { cGetTickCount64() }
+        let elapsed = now -% deadline.first
+        // Match the POSIX wait path: an expired deadline still gets one
+        // zero-duration wait, which releases and reacquires the mutex.
+        if !firstWait && elapsed >= deadline.second {
+            return syncTimeout
+        }
+        firstWait = false
+        let remaining: U64 = if elapsed >= deadline.second { 0 } else { deadline.second - elapsed }
+        var chunk = remaining
+        if remaining > maxFiniteWait {
+            chunk = maxFiniteWait
+        }
+        let _ = atomicFetchAddU64(waiters, 1)
+        windowsClearOwner(mutex)
+        let ok: I32 = trust { cSleepConditionVariableSRW(condvar, mutex, U32.truncate(chunk), 0) }
+        var error: I32 = 0
+        if ok == 0 {
+            error = lastError()
+        }
+        let _ = atomicFetchSubU64(waiters, 1)
+        windowsSetOwner(mutex, windowsCurrentThreadId())
+        if ok != 0 {
+            return syncOk
+        }
+        if error != 1460 {
+            return syncSystemError
+        }
+        if chunk == remaining {
+            return syncTimeout
+        }
     }
     return syncSystemError
 }
@@ -788,7 +890,7 @@ pkg fun destroyOnce(once: CPointer<U8>) -> I32 {
 
 pkg fun callOnce(
     once: CPointer<U8>,
-    function: fun(context: CPointer<U8>) -> Unit,
+    function: CFunction<fun(CPointer<U8>) -> Unit>,
     context: CPointer<U8>,
 ) -> I32 {
     if isNull::<U8>(once) {

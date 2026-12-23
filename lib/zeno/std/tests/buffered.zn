@@ -107,6 +107,7 @@ pub struct ScriptReader {
     chunk: USize
     interruptFirst: Bool
     interrupted: Bool
+    failAt: Option<USize>
 }
 
 fun scriptReader(data: Bytes, chunk: USize, interruptFirst: Bool) -> ScriptReader {
@@ -127,6 +128,7 @@ fun scriptReader(data: Bytes, chunk: USize, interruptFirst: Bool) -> ScriptReade
         chunk: chunk,
         interruptFirst: interruptFirst,
         interrupted: false,
+        failAt: None,
     }
 }
 
@@ -135,6 +137,10 @@ impl Reader for ScriptReader {
         if self.interruptFirst && !self.interrupted {
             self.interrupted = true
             return Err(.Interrupted)
+        }
+        if self.failAt == Some(self.pos) {
+            self.failAt = None
+            return Err(.Other)
         }
         var remaining = self.len - self.pos
         if remaining > self.chunk {
@@ -313,6 +319,35 @@ example byteCursorCopy {
     expect emptyDestination.len() == 0
 }
 
+struct InspectingReader {
+    done: Bool
+}
+
+impl Reader for InspectingReader {
+    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+        if self.done {
+            return Ok(0)
+        }
+        for i in 0..buf.len() {
+            if buf[i] != 0 {
+                return Err(.InvalidInput)
+            }
+        }
+        buf[0] = 65
+        self.done = true
+        return Ok(1)
+    }
+}
+
+example readerReceivesInitializedScratchSpace {
+    var reader = BufReader.withCapacity(InspectingReader { done: false }, 8)
+    expect fillLength(reader.fillBuf()) == 1
+    var source = InspectingReader { done: false }
+    var destination = ByteCursor.empty()
+    expect copiedCount(copy(mut source, mut destination), 1)
+    expect bytesMatch(destination.asBytes(), "A")
+}
+
 example bufReaderBasics {
     var inner = ByteCursor.fromBytes("abcdefghijklmnopqrstuvwxyz\nEND".asBytes())
     var reader = BufReader.withCapacity(move inner, 8)
@@ -357,6 +392,86 @@ example bufReaderIntoInner {
     reader2.consume(999)
     expect reader2.buffered() == 0
     expect fillLength(reader2.fillBuf()) == 0
+}
+
+example bufReaderTryIntoInnerPreservesReadAhead {
+    var immediate = BufReader.withCapacity(ByteCursor.fromBytes("abcdef".asBytes()), 4)
+    match move immediate.tryIntoInner() {
+        Ok(inner) => { expect inner.position() == 0 }
+        Err(_) => { expect false }
+    }
+
+    var reader = BufReader.withCapacity(ByteCursor.fromBytes("abcdef".asBytes()), 4)
+    expect fillLength(reader.fillBuf()) == 4
+    reader.consume(1)
+    match move reader.tryIntoInner() {
+        Ok(_) => { expect false }
+        Err(recovered) => {
+            var resumed = move recovered
+            expect resumed.buffered() == 3
+            expect bytesMatch(resumed.fillBuf().ok().unwrapOr("".asBytes()), "bcd")
+            resumed.consume(3)
+            match move resumed.tryIntoInner() {
+                Ok(inner) => { expect inner.position() == 4 && inner.remaining() == 2 }
+                Err(_) => { expect false }
+            }
+        }
+    }
+}
+
+example bufReaderPreservesPrefixOnReadFailure {
+    var source = scriptReader("abcdef\nnext\n".asBytes(), 3, false)
+    source.failAt = Some(3)
+    var reader = BufReader.withCapacity(move source, 8)
+    var line = String.from("keep:")
+    expect lineFailedWith(reader.readLine(mut line, 12), IoError.Other)
+    expect line.view() == "keep:"
+    expect bytesMatch(reader.fillBuf().ok().unwrapOr("".asBytes()), "abc")
+    expect lineAccepted(reader.readLine(mut line, 12))
+    expect line.view() == "keep:abcdef\n"
+    var tail: Array<U8, 5> = [0, 0, 0, 0, 0]
+    var tailView = tail.viewMut()
+    expect reader.readExact(mut tailView).isOk()
+    expect bytesMatch(tail.view(), "next\n")
+}
+
+example bufferedConstructorsReturnStreamsOnFailure {
+    let maxCapacity: USize = 0 -% 1
+    match move BufReader.tryWithCapacity(ByteCursor.fromBytes("abc".asBytes()), maxCapacity) {
+        Err((error, source)) => {
+            expect error == IoError.InvalidInput
+            expect source.position() == 0
+            expect source.asBytes() == "abc".asBytes()
+        }
+        Ok(_) => panic("invalid reader capacity accepted")
+    }
+    match move BufWriter.tryWithCapacity(ByteCursor.fromBytes("abc".asBytes()), maxCapacity) {
+        Err((error, sink)) => {
+            expect error == IoError.InvalidInput
+            expect sink.asBytes() == "abc".asBytes()
+        }
+        Ok(_) => panic("invalid writer capacity accepted")
+    }
+    match move BufReader.tryWithCapacity(ByteCursor.fromBytes("x".asBytes()), 0) {
+        Ok(adapter) => {
+            var reader = move adapter
+            expect reader.fillBuf().ok().unwrapOr("".asBytes()) == "x".asBytes()
+        }
+        Err(_) => panic("zero capacity must be clamped")
+    }
+}
+
+example bufReaderRetriesLongLineAcrossRefills {
+    var reader = BufReader.withCapacity(ByteCursor.fromBytes("abcdefghij\nnext\n".asBytes()), 4)
+    var line = String.from("prefix:")
+    expect lineFailedWith(reader.readLine(mut line, 6), IoError.LineTooLong)
+    expect line.view() == "prefix:"
+    expect lineFailedWith(reader.readLine(mut line, 9), IoError.LineTooLong)
+    expect lineAccepted(reader.readLine(mut line, 11))
+    expect line.view() == "prefix:abcdefghij\n"
+    line.clear()
+    expect lineAccepted(reader.readLine(mut line, 5))
+    expect line.view() == "next\n"
 }
 
 example bufReaderLinesAndLimits {
@@ -415,17 +530,21 @@ example bufReaderUtf8Validation {
     expect lineAccepted(emoji.readLine(mut emojiOut, 16))
     expect emojiOut.view() == "a😀\n"
 
-    let invalidFast: Array<U8, 6> = [97, 98, 255, 99, 100, 10]
+    let invalidFast: Array<U8, 8> = [97, 98, 255, 99, 100, 10, 120, 10]
     var fastReader = BufReader.withCapacity(ByteCursor.fromBytes(invalidFast.view()), 8)
     var fastOut = String.from("unchanged")
     expect lineFailedWith(fastReader.readLine(mut fastOut, 16), IoError.InvalidUtf8)
     expect fastOut.view() == "unchanged"
+    expect lineAccepted(fastReader.readLine(mut fastOut, 16))
+    expect fastOut.view() == "unchangedx\n"
 
-    let invalidSlow: Array<U8, 10> = [97, 98, 99, 100, 101, 102, 103, 104, 128, 10]
+    let invalidSlow: Array<U8, 12> = [97, 98, 99, 100, 101, 102, 103, 104, 128, 10, 120, 10]
     var slowReader = BufReader.withCapacity(ByteCursor.fromBytes(invalidSlow.view()), 8)
     var slowOut = String.from("unchanged")
     expect lineFailedWith(slowReader.readLine(mut slowOut, 16), IoError.InvalidUtf8)
     expect slowOut.view() == "unchanged"
+    expect lineAccepted(slowReader.readLine(mut slowOut, 16))
+    expect slowOut.view() == "unchangedx\n"
 
     let overlong: Array<U8, 3> = [192, 175, 10]
     var overlongReader = BufReader.withCapacity(ByteCursor.fromBytes(overlong.view()), 8)
@@ -502,6 +621,20 @@ example bufReaderReadSizesAndEof {
     expect unitFailedWith(eofReader.readExact(nextView), IoError.UnexpectedEof)
 }
 
+example bufReaderExactReportsPartialProgress {
+    var source = scriptReader("abcdef".asBytes(), 3, false)
+    source.failAt = Some(3)
+    var reader = BufReader.withCapacity(move source, 4)
+    var output: Array<U8, 6> = [0, 0, 0, 0, 0, 0]
+    var view = output.viewMut()
+    expect reader.readExactWithProgress(view) == Err((IoError.Other, 3))
+    expect output[0] == 97 && output[2] == 99 && output[3] == 0
+    var suffix: Array<U8, 4> = [0, 0, 0, 0]
+    var suffixView = suffix.viewMut()
+    expect reader.readExactWithProgress(suffixView) == Err((IoError.UnexpectedEof, 3))
+    expect suffix[0] == 100 && suffix[2] == 102 && suffix[3] == 0
+}
+
 example bufWriterBuffering {
     var writer = BufWriter.withCapacity(ByteCursor.empty(), 8)
     expect writer.writeAll("ab".asBytes()).isOk()
@@ -547,12 +680,58 @@ example bufWriterShortWritesAndRetry {
     expect scriptWriterResult(move recovered, "abcdef", 1)
 }
 
+example bufWriterTryIntoInnerRecoversUnwrittenSuffix {
+    var writer = BufWriter.withCapacity(scriptWriter(2, 1), 8)
+    expect writer.writeAll("abcdef".asBytes()).isOk()
+    match move writer.tryIntoInner() {
+        Ok(_) => { expect false }
+        Err((error, remaining)) => {
+            expect error == IoError.Other
+            expect remaining.buffered() == 4
+            match move remaining.tryIntoInner() {
+                Ok(inner) => {
+                    expect inner.matches("abcdef")
+                    expect inner.flushes() == 0
+                }
+                Err(_) => { expect false }
+            }
+        }
+    }
+}
+
 example bufWriterZeroProgress {
     var writer = BufWriter.withCapacity(scriptWriter(0, 999), 8)
     expect writer.writeAll("abc".asBytes()).isOk()
     expect writer.buffered() == 3
     expect unitFailedWith(writer.flush(), IoError.Other)
     expect writer.buffered() == 3
+}
+
+example bufWriterReportsDirectProgress {
+    var writer = BufWriter.withCapacity(scriptWriter(2, 1), 2)
+    expect writeCount(writer.write("abcdef".asBytes()), 2)
+    expect writer.buffered() == 0
+    expect writer.write("cdef".asBytes()).isErr()
+    expect writeCount(writer.write("cdef".asBytes()), 2)
+    expect writer.writeAll("ef".asBytes()).isOk()
+    let innerResult = writer.intoInner()
+    expect scriptWriterResult(move innerResult, "abcdef", 0)
+}
+
+example bufWriterWriteAllReportsPartialProgress {
+    var writer = BufWriter.withCapacity(scriptWriter(2, 1), 2)
+    expect writer.writeAllWithProgress("abcdef".asBytes()) == Err((IoError.Other, 2))
+    expect writer.writeAllWithProgress("cdef".asBytes()).isOk()
+    let inner = writer.intoInner()
+    expect scriptWriterResult(move inner, "abcdef", 0)
+
+    var queued = BufWriter.withCapacity(scriptWriter(2, 1), 4)
+    expect queued.writeAll("abcd".asBytes()).isOk()
+    expect queued.writeAllWithProgress("efg".asBytes()) == Err((IoError.Other, 0))
+    expect queued.buffered() == 2
+    expect queued.writeAllWithProgress("efg".asBytes()).isOk()
+    let drained = queued.intoInner()
+    expect scriptWriterResult(move drained, "abcdefg", 0)
 }
 
 example bufWriterFlushPropagation {
@@ -562,6 +741,29 @@ example bufWriterFlushPropagation {
     expect writer.buffered() == 0
     let innerResult = writer.intoInner()
     expect scriptWriterResult(move innerResult, "abc", 1)
+}
+
+example bufferedCopyResumesAfterPartialWrite {
+    var source = BufReader.withCapacity(ByteCursor.fromBytes("abcdef".asBytes()), 4)
+    var sink = scriptWriter(2, 1)
+    expect source.copyTo(mut sink) == Err((IoError.Other, 2))
+    expect source.buffered() == 2
+    expect source.copyTo(mut sink) == Ok(4)
+    expect source.buffered() == 0
+    expect sink.matches("abcdef")
+    expect sink.flushes() == 0
+}
+
+example bufferedCopyResumesAfterReadFailure {
+    var inner = scriptReader("abcdef".asBytes(), 3, true)
+    inner.failAt = Some(3)
+    var source = BufReader.withCapacity(move inner, 4)
+    var sink = scriptWriter(2, 999)
+    expect source.copyTo(mut sink) == Err((IoError.Other, 3))
+    expect sink.matches("abc")
+    expect source.copyTo(mut sink) == Ok(3)
+    expect sink.matches("abcdef")
+    expect sink.flushes() == 0
 }
 
 example copyThroughBufferedAdapters {

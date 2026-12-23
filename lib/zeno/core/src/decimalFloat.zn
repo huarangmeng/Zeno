@@ -1,0 +1,307 @@
+//! Fixed storage for exact binary32 and binary64 rounding.
+
+use core.raw.{addressOfMut, ptrCast, ptrReadMut}
+
+// A binary64 rounding boundary is an integer of at most 54 bits times a
+// power of two no smaller than 2^-1075. Its terminating decimal has at
+// most 768 significant digits (54-bit integer multiplied by 5^1075).
+// Retaining that many digits plus a sticky bit preserves all comparisons.
+pkg const decimalDigits: I32 = 768
+
+// The decimal denominator is at most 10^(324 + 767). Another factor of
+// two for normalization and digit extraction still fits in 120 limbs.
+struct Wide {
+    words: Array<U32, 120>
+    used: USize
+}
+
+impl Wide {
+    @Pure @NoAlloc @NoPanic @Total
+    fun new(first: U32) -> Wide {
+        return Wide {
+            words: [
+                first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            used: 1,
+        }
+    }
+
+    @NoAlloc @NoPanic @Total
+    fun mulAdd(mut self, factor: U64, addend: U64) {
+        var carry = addend
+        var words = self.words.viewMut()
+        for i in 0..words.len() {
+            if i >= self.used {
+                if carry != 0 {
+                    words.atMut(i) = U32.truncate(carry)
+                    self.used = i +% 1
+                }
+                break
+            }
+            let word = (words.at(i) as U64) *% factor +% carry
+            words.atMut(i) = U32.truncate(word)
+            carry = word >> 32
+        }
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    fun compare(self, other: Wide) -> I32 {
+        if self.used < other.used {
+            return -1
+        }
+        if self.used > other.used {
+            return 1
+        }
+        let words = self.words.view()
+        let otherWords = other.words.view()
+        var i = self.used
+        while i > 0 {
+            i -%= 1
+            if i < words.len() && i < otherWords.len() {
+                let lhs = words.at(i)
+                let rhs = otherWords.at(i)
+                if lhs < rhs {
+                    return -1
+                }
+                if lhs > rhs {
+                    return 1
+                }
+            }
+        }
+        return 0
+    }
+
+    // The rounding loop subtracts only a denominator that fits.
+    @NoAlloc @NoPanic @Total
+    fun subtract(mut self, other: Wide) {
+        var borrow: U64 = 0
+        var used: USize = 1
+        var words = self.words.viewMut()
+        let otherWords = other.words.view()
+        for i in 0..words.len() {
+            if i >= self.used {
+                break
+            }
+            var rhs = borrow
+            if i < other.used && i < otherWords.len() {
+                rhs +%= otherWords.at(i) as U64
+            }
+            let lhs = words.at(i) as U64
+            let word = U32.truncate(lhs -% rhs)
+            words.atMut(i) = word
+            if word != 0 {
+                used = i +% 1
+            }
+            borrow = 0
+            if lhs < rhs {
+                borrow = 1
+            }
+        }
+        self.used = used
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    fun isZero(self) -> Bool {
+        return self.used == 1 && self.words[0] == 0
+    }
+}
+
+// Encode an already rounded significand without doing floating-point arithmetic.
+// In particular, scaling into the binary64 subnormal range could flush to zero.
+@Pure @NoAlloc @NoPanic @Total
+pkg fun assembleBinary64(significand: U64, exponent: I32) -> F64 {
+    if significand == 0 {
+        return 0.0
+    }
+    let hidden: U64 = 1 << 52
+    var fraction = significand
+    var unbiased = exponent +% 52
+    if fraction >= hidden *% 2 {
+        fraction = fraction >> 1
+        unbiased +%= 1
+    }
+    while unbiased > -1022 && fraction < hidden {
+        fraction = fraction << 1
+        unbiased -%= 1
+    }
+    // At the binary64 minimum normal exponent, a missing hidden bit means
+    // this is a subnormal and the exponent field stays zero.
+    var encoding = fraction
+    if fraction >= hidden {
+        let biased = U64.truncate(unbiased +% 1023)
+        encoding = (biased << 52) | (fraction -% hidden)
+    }
+    // Both layouts are eight bytes with the same alignment on supported targets.
+    return ptrReadMut::<F64>(ptrCast::<U64, F64>(addressOfMut::<U64>(mut encoding)))
+}
+
+// A binary64 subnormal is fraction * 5^1074 / 10^1074.
+// Compute and round its first 17 digits without sending the value through
+// floating-point instructions or the host formatter.
+pkg fun formatSubnormal64(fraction: U64, negative: Bool, mut buffer: Array<U8, 128>) -> USize {
+    var decimal = Wide.new(U32.truncate(fraction >> 32))
+    decimal.mulAdd(4294967296, fraction & 0xFFFFFFFF)
+    for _ in 0..1074 {
+        decimal.mulAdd(5, 0)
+    }
+    var leading: U64 = 0
+    var count: USize = 0
+    var guard: U64 = 0
+    var sticky = false
+    while !decimal.isZero() {
+        var remainder: U64 = 0
+        var i = decimal.used
+        while i > 0 {
+            i -= 1
+            let word = (remainder << 32) | (decimal.words[i] as U64)
+            decimal.words[i] = U32.truncate(word / 10)
+            remainder = word % 10
+        }
+        if decimal.used > 1 && decimal.words[decimal.used - 1] == 0 {
+            decimal.used -= 1
+        }
+        sticky = sticky || guard != 0
+        guard = leading % 10
+        leading = (leading / 10) + remainder * 10000000000000000
+        count += 1
+    }
+    var exponent = 1075 - count
+    if guard > 5 || (guard == 5 && (sticky || (leading & 1) != 0)) {
+        leading += 1
+        if leading == 100000000000000000 {
+            leading /= 10
+            exponent -= 1
+        }
+    }
+    var pos: USize = 0
+    if negative {
+        buffer[0] = 45
+        pos = 1
+    }
+    var divisor: U64 = 10000000000000000
+    buffer[pos] = U8.truncate(48 + leading / divisor)
+    pos += 1
+    leading %= divisor
+    if leading != 0 {
+        buffer[pos] = 46
+        pos += 1
+        while leading != 0 {
+            divisor /= 10
+            buffer[pos] = U8.truncate(48 + leading / divisor)
+            pos += 1
+            leading %= divisor
+        }
+    }
+    buffer[pos] = 101
+    buffer[pos + 1] = 45
+    buffer[pos + 2] = U8.truncate(48 + exponent / 100)
+    buffer[pos + 3] = U8.truncate(48 + (exponent / 10) % 10)
+    buffer[pos + 4] = U8.truncate(48 + exponent % 10)
+    return pos + 5
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pkg fun roundDecimal(bytes: Bytes, exponent: I32, sticky: Bool, single: Bool) -> Option<F64> {
+    var numerator = Wide.new(0)
+    var digits: I32 = 0
+    for byte in bytes {
+        if byte == 101 || byte == 69 {
+            break
+        }
+        let digit = byte -% 48
+        if digit < 10 && (digits != 0 || digit != 0) {
+            numerator.mulAdd(10, digit as U64)
+            digits +%= 1
+            if digits == decimalDigits {
+                break
+            }
+        }
+    }
+    var denominator = Wide.new(1)
+    var remaining = exponent
+    while remaining > 0 {
+        numerator.mulAdd(10, 0)
+        remaining -%= 1
+    }
+    while remaining < 0 {
+        denominator.mulAdd(10, 0)
+        remaining +%= 1
+    }
+
+    // Normalize the ratio to [1, 2), without first rounding either side.
+    var binaryExp: I32 = 0
+    if numerator.compare(denominator) < 0 {
+        while numerator.compare(denominator) < 0 {
+            numerator.mulAdd(2, 0)
+            binaryExp -%= 1
+        }
+    } else {
+        var twice = Wide.new(1)
+        twice.mulAdd(2, 0)
+        // Build the doubled denominator from its decimal scale.
+        remaining = exponent
+        while remaining < 0 {
+            twice.mulAdd(10, 0)
+            remaining +%= 1
+        }
+        while numerator.compare(twice) >= 0 {
+            denominator.mulAdd(2, 0)
+            twice.mulAdd(2, 0)
+            binaryExp +%= 1
+        }
+    }
+    var maxExp: I32 = 1023
+    var minNormal: I32 = -1022
+    var minGuard: I32 = -1075
+    var bits: I32 = 53
+    var carryLimit: U64 = 1 << 53
+    if single {
+        maxExp = 127
+        minNormal = -126
+        minGuard = -150
+        bits = 24
+        carryLimit = 1 << 24
+    }
+    if binaryExp > maxExp {
+        return None
+    }
+    if binaryExp < minGuard {
+        return Some(0.0)
+    }
+
+    if binaryExp < minNormal {
+        bits = binaryExp -% minGuard
+    }
+    var significand: U64 = 0
+    var odd = false
+    var extracted: I32 = 0
+    while extracted < bits {
+        significand = significand << 1
+        odd = numerator.compare(denominator) >= 0
+        if odd {
+            numerator.subtract(denominator)
+            significand +%= 1
+        }
+        numerator.mulAdd(2, 0)
+        extracted +%= 1
+    }
+    // With zero retained bits, the normalized ratio itself is the guard
+    // bit plus remainder. In other cases it is twice the remainder.
+    let rounding = numerator.compare(denominator)
+    if rounding > 0 || (rounding == 0 && (sticky || odd)) {
+        significand +%= 1
+    }
+    if binaryExp == maxExp && significand == carryLimit {
+        return None
+    }
+    return Some(assembleBinary64(significand, binaryExp -% bits +% 1))
+}

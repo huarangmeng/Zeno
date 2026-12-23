@@ -4,7 +4,7 @@
 // ============================================================================
 
 use zeno.hir.{
-    HirAccessMode, HirDecl, HirDeclKind, HirPrimitiveKind, HirTypeId, HirTypeKind, noHirDecl,
+    HirAccessMode, HirDecl, HirDeclKind, HirFnId, HirLayoutKind, HirPrimitiveKind, HirTypeId, HirTypeKind, noHirDecl,
     noHirFn, noHirType,
 }
 use zeno.llvm.state.{LlvmEmitter, alignUp, llvmGlobalRef, vectorLlvm}
@@ -42,8 +42,11 @@ impl LlvmEmitter {
         if ty.kind == HirTypeKind.Primitive {
             return false
         }
+        if ty.kind == HirTypeKind.Function {
+            return true
+        }
         if ty.kind == HirTypeKind.Slice || ty.kind == HirTypeKind.MutSlice ||
-            ty.kind == HirTypeKind.Pointer || ty.kind == HirTypeKind.Function ||
+            ty.kind == HirTypeKind.Pointer ||
             ty.kind == HirTypeKind.DynInterface || ty.kind == HirTypeKind.Inferred ||
             ty.kind == HirTypeKind.Error {
             return false
@@ -69,6 +72,9 @@ impl LlvmEmitter {
                 return false
             }
             let decl = self.hir.decl(declId)
+            if decl.qualifiedName.view() == "core.mem.Interior" {
+                return self.typeNeedsDropDepth(self.containerElementType(resolved), depth + 1)
+            }
             if (decl.hasDestroyFn && decl.destroyFnId != noHirFn) ||
                 self.syncHandleDestroySymbol(decl).len() > 0 {
                 return true
@@ -84,8 +90,9 @@ impl LlvmEmitter {
                     return self.enumNeedsDrop(resolved, decl, depth)
                 }
                 .Mutex | .MutexGuard | .Shared => return true
+                .Table => return self.typeNeedsDropDepth(self.tableValueType(resolved), depth + 1)
                 .None | .Text | .Slice | .MutSlice |
-                .TaskGroup | .Table | .ArenaAllocator | .Thread => {}
+                .TaskGroup | .Thread => {}
             }
             if decl.kind == HirDeclKind.Struct {
                 for f in 0..decl.fields.len() {
@@ -135,15 +142,89 @@ impl LlvmEmitter {
             self.emitDropGlueFunction(typeId)
             index += 1
         }
+        for i in 0..self.unalignedDropTypes.len() {
+            let typeId = self.unalignedDropTypes.at(i)
+            var out = String.from("define internal void @")
+            out.push(self.dropGlueSymbol(typeId).view())
+            out.push(".unaligned(ptr %p) {{\nentry:\n")
+            self.appendAlignedDropSlot(mut out, typeId, "%p", "%slot", "%value")
+            self.appendDropGlueCall(mut out, typeId, "%slot")
+            out.push("  ret void\n}}\n\n")
+            self.functionOut.push(out.view())
+        }
     }
 
-    fun appendDropGlueCall(mut self, mut out: String, typeId: HirTypeId, ptrToken: Text) {
+    pub fun appendDropGlueCall(mut self, mut out: String, typeId: HirTypeId, ptrToken: Text) {
         self.requestDropGlue(typeId)
         out.push("  call void @")
         out.push(self.dropGlueSymbol(typeId).view())
         out.push("(ptr ")
         out.push(ptrToken)
         out.push(")\n")
+    }
+
+    pub fun appendUnalignedDropGlueCall(mut self, mut out: String, typeId: HirTypeId, ptr: Text) {
+        self.requestDropGlue(typeId)
+        var requested = false
+        for i in 0..self.unalignedDropTypes.len() {
+            if self.unalignedDropTypes.at(i) == typeId {
+                requested = true
+                break
+            }
+        }
+        if !requested {
+            self.unalignedDropTypes.push(typeId)
+        }
+        out.push("  call void @")
+        out.push(self.dropGlueSymbol(typeId).view())
+        out.push(".unaligned(ptr ")
+        out.push(ptr)
+        out.push(")\n")
+    }
+
+    // Keep the aligned temporary in a separate frame, including for drops in loops.
+    fun appendAlignedDropSlot(
+        self, mut out: String, typeId: HirTypeId, ptr: Text, slot: Text, value: Text,
+    ) {
+        let ty = self.typeString(typeId)
+        let align = self.typeAlign(typeId)
+        out.push("  ")
+        out.push(slot)
+        out.push(" = alloca ")
+        out.push(ty.view())
+        out.push(", align ")
+        out.pushFormat(align)
+        out.push("\n  ")
+        out.push(value)
+        out.push(" = load ")
+        out.push(ty.view())
+        out.push(", ptr ")
+        out.push(ptr)
+        out.push(", align 1\n  store ")
+        out.push(ty.view())
+        out.push(" ")
+        out.push(value)
+        out.push(", ptr ")
+        out.push(slot)
+        out.push(", align ")
+        out.pushFormat(align)
+        out.push("\n")
+    }
+
+    fun appendInlineCollectionDrop(mut self, mut out: String, collection: HirTypeId, elem: HirTypeId, count: USize) {
+        if count > 0 && self.typeNeedsDrop(elem) {
+            out.push("  %cnt = alloca i64\n  store i64 ")
+            out.pushFormat(count)
+            out.push(", ptr %cnt\n  br label %arr_loop\narr_loop:\n")
+            out.push("  %c = load i64, ptr %cnt\n  %nz = icmp ugt i64 %c, 0\n  br i1 %nz, label %arr_body, label %arr_done\narr_body:\n")
+            out.push("  %c3 = sub i64 %c, 1\n  store i64 %c3, ptr %cnt\n")
+            out.push("  %ep = getelementptr inbounds ")
+            out.push(self.typeString(collection).view())
+            out.push(", ptr %p, i64 0, i64 %c3\n")
+            self.appendDropGlueCall(mut out, elem, "%ep")
+            out.push("  br label %arr_loop\narr_done:\n")
+        }
+        out.push("  ret void\n}}\n\n")
     }
 
     fun emitDropGlueFunction(mut self, typeId: HirTypeId) {
@@ -157,6 +238,14 @@ impl LlvmEmitter {
             return
         }
         let ty = self.hir.typeAt(resolved)
+        if ty.kind == HirTypeKind.Function {
+            out.push("  %env = load ptr, ptr %p\n  %hasenv = icmp ne ptr %env, null\n  br i1 %hasenv, label %inspect, label %done\ninspect:\n")
+            out.push("  %slot = getelementptr inbounds ptr, ptr %env, i64 1\n  %drop = load ptr, ptr %slot\n")
+            out.push("  %owned = icmp ne ptr %drop, null\n  br i1 %owned, label %destroy, label %done\ndestroy:\n")
+            out.push("  call void %drop(ptr %env)\n  br label %done\ndone:\n  ret void\n}}\n\n")
+            self.functionOut.push(out.view())
+            return
+        }
         if ty.kind == HirTypeKind.Primitive {
             out.push("  ret void\n}}\n\n")
             self.functionOut.push(out.view())
@@ -189,22 +278,7 @@ impl LlvmEmitter {
         if ty.kind == HirTypeKind.Array {
             let elemType = self.arrayElementType(resolved)
             let count = ty.arrayLength as USize
-            if count > 0 && self.typeNeedsDrop(elemType) {
-                let elemSize = self.typeSize(elemType)
-                out.push("  %cnt = alloca i64\n  store i64 ")
-                out.pushFormat(count)
-                out.push(", ptr %cnt\n  br label %arr_loop\narr_loop:\n")
-                out.push("  %c = load i64, ptr %cnt\n  %nz = icmp ugt i64 %c, 0\n  br i1 %nz, label %arr_body, label %arr_done\narr_body:\n")
-                out.push("  %c2 = load i64, ptr %cnt\n  %c3 = sub i64 %c2, 1\n  store i64 %c3, ptr %cnt\n")
-                out.push("  %off = mul i64 %c3, ")
-                out.pushFormat(elemSize)
-                out.push("\n  %ep = getelementptr inbounds i8, ptr %p, i64 %off\n")
-                self.appendDropGlueCall(mut out, elemType, "%ep")
-                out.push("  br label %arr_loop\narr_done:\n  ret void\n}}\n\n")
-                self.functionOut.push(out.view())
-                return
-            }
-            out.push("  ret void\n}}\n\n")
+            self.appendInlineCollectionDrop(mut out, resolved, elemType, count)
             self.functionOut.push(out.view())
             return
         }
@@ -216,8 +290,26 @@ impl LlvmEmitter {
                 return
             }
             let decl = self.hir.decl(declId)
+            if decl.qualifiedName.view() == "core.mem.Interior" {
+                // The cell has the same representation as its payload.
+                let payload = self.containerElementType(resolved)
+                if self.typeNeedsDrop(payload) {
+                    self.appendDropGlueCall(mut out, payload, "%p")
+                }
+                out.push("  ret void\n}}\n\n")
+                self.functionOut.push(out.view())
+                return
+            }
             if decl.hasDestroyFn && decl.destroyFnId != noHirFn {
-                self.appendDestroyCall(mut out, resolved, decl)
+                var destroyFn = decl.destroyFnId
+                for i in 0..self.hir.typeDestructors.len() {
+                    let specialized = self.hir.typeDestructors.at(i)
+                    if specialized.typeId == resolved {
+                        destroyFn = specialized.fnId
+                        break
+                    }
+                }
+                self.appendDestroyCall(mut out, resolved, destroyFn)
                 out.push("  ret void\n}}\n\n")
                 self.functionOut.push(out.view())
                 return
@@ -313,8 +405,15 @@ impl LlvmEmitter {
                     self.functionOut.push(out.view())
                     return
                 }
+                .Table => {
+                    let elem = self.tableValueType(resolved)
+                    let count = self.tableKeyCount(resolved)
+                    self.appendInlineCollectionDrop(mut out, resolved, elem, count)
+                    self.functionOut.push(out.view())
+                    return
+                }
                 .None | .Text | .Slice | .MutSlice |
-                .TaskGroup | .Table | .ArenaAllocator | .Thread => {}
+                .TaskGroup | .Thread => {}
             }
             if decl.kind == HirDeclKind.Struct {
                 let structTy = self.typeString(resolved)
@@ -335,7 +434,11 @@ impl LlvmEmitter {
                     out.push(gep.view())
                     var ptrToken = String.from("%fp")
                     ptrToken.pushFormat(index)
-                    self.appendDropGlueCall(mut out, fieldType, ptrToken.view())
+                    if decl.layoutKind == HirLayoutKind.Packed && self.typeAlign(fieldType) > 1 {
+                        self.appendUnalignedDropGlueCall(mut out, fieldType, ptrToken.view())
+                    } else {
+                        self.appendDropGlueCall(mut out, fieldType, ptrToken.view())
+                    }
                 }
                 out.push("  ret void\n}}\n\n")
                 self.functionOut.push(out.view())
@@ -352,12 +455,12 @@ impl LlvmEmitter {
         self.functionOut.push(out.view())
     }
 
-    fun appendDestroyCall(mut self, mut out: String, ownerTypeId: HirTypeId, decl: HirDecl) {
-        let symbol = self.functionSymbolOfHir(decl.destroyFnId)
+    fun appendDestroyCall(mut self, mut out: String, ownerTypeId: HirTypeId, destroyFnId: HirFnId) {
+        let symbol = self.functionSymbolOfHir(destroyFnId)
         let ref = llvmGlobalRef(symbol.view())
         var passByPtr = false
-        if decl.destroyFnId < self.hir.functions.len() {
-            let destroyFn = self.hir.function(decl.destroyFnId)
+        if destroyFnId < self.hir.functions.len() {
+            let destroyFn = self.hir.function(destroyFnId)
             if destroyFn.params.len() > 0 {
                 let access = destroyFn.params.at(0).access
                 passByPtr = access == HirAccessMode.BorrowMutable ||

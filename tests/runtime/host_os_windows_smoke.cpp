@@ -5,11 +5,25 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 namespace {
+
+void testConcurrentArgumentLookup() {
+  std::thread readers[16];
+  for (auto &reader : readers) {
+    reader = std::thread([] {
+      zeno_runtime_bytes argument{};
+      assert(zeno_runtime_env_argv_at(0, &argument) == ZENO_RUNTIME_HOST_OK);
+      assert(argument.data != nullptr && argument.length != 0);
+      assert(zeno_runtime_env_argc() != 0);
+    });
+  }
+  for (auto &reader : readers) reader.join();
+}
 
 zeno_runtime_bytes byteView(const std::string &text) noexcept {
   return zeno_runtime_bytes{
@@ -50,6 +64,53 @@ std::string tempRoot() {
   std::string base = textOf(value);
   zeno_runtime_host_buffer_free(&value);
   return base;
+}
+
+void testStandardInput() {
+  HANDLE readEnd = nullptr;
+  HANDLE writeEnd = nullptr;
+  assert(::CreatePipe(&readEnd, &writeEnd, nullptr, 0));
+  DWORD written = 0;
+  assert(::WriteFile(writeEnd, "abc", 3, &written, nullptr));
+  assert(written == 3);
+  assert(::CloseHandle(writeEnd));
+  const HANDLE saved = ::GetStdHandle(STD_INPUT_HANDLE);
+  assert(::SetStdHandle(STD_INPUT_HANDLE, readEnd));
+  uint8_t bytes[4];
+  size_t count = 0;
+  assert(zeno_runtime_io_read_stdin(bytes, sizeof(bytes), &count) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(count == 3 && std::memcmp(bytes, "abc", 3) == 0);
+  assert(zeno_runtime_io_read_stdin(bytes, sizeof(bytes), &count) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(count == 0);
+  assert(::SetStdHandle(STD_INPUT_HANDLE, saved));
+  assert(::CloseHandle(readEnd));
+}
+
+void testMissingStandardStreams() {
+  const HANDLE savedIn = ::GetStdHandle(STD_INPUT_HANDLE);
+  const HANDLE savedOut = ::GetStdHandle(STD_OUTPUT_HANDLE);
+  const HANDLE savedErr = ::GetStdHandle(STD_ERROR_HANDLE);
+  assert(::SetStdHandle(STD_INPUT_HANDLE, nullptr));
+  assert(::SetStdHandle(STD_OUTPUT_HANDLE, nullptr));
+  assert(::SetStdHandle(STD_ERROR_HANDLE, nullptr));
+  uint8_t byte = 0;
+  size_t count = 42;
+  assert(zeno_runtime_io_read_stdin(&byte, 1, &count) ==
+         ZENO_RUNTIME_HOST_CLOSED);
+  assert(count == 0);
+  count = 42;
+  assert(zeno_runtime_io_write_stdout(byteView("out"), &count) ==
+         ZENO_RUNTIME_HOST_CLOSED);
+  assert(count == 0);
+  count = 42;
+  assert(zeno_runtime_io_write_stderr(byteView("err"), &count) ==
+         ZENO_RUNTIME_HOST_CLOSED);
+  assert(count == 0);
+  assert(::SetStdHandle(STD_INPUT_HANDLE, savedIn));
+  assert(::SetStdHandle(STD_OUTPUT_HANDLE, savedOut));
+  assert(::SetStdHandle(STD_ERROR_HANDLE, savedErr));
 }
 
 void testFilesystem(const std::string &root) {
@@ -117,6 +178,60 @@ void testFilesystem(const std::string &root) {
   zeno_runtime_fs_dir_list_free(&list);
   assert(list.entries == nullptr && list.count == 0);
 
+  // Verbatim paths disable Win32's normal slash and duplicate-separator fixes.
+  std::string verbatim = nested;
+  for (char &ch : verbatim) {
+    if (ch == '/') ch = '\\';
+  }
+  if (verbatim.size() >= 3 && verbatim[1] == ':' && verbatim[2] == '\\') {
+    verbatim = "\\\\?\\" + verbatim;
+    for (const std::string &base : {verbatim, verbatim + "\\"}) {
+      assert(zeno_runtime_fs_read_dir(byteView(base), &list) ==
+             ZENO_RUNTIME_HOST_OK);
+      assert(list.count == 7);
+      const std::string prefix = base.back() == '\\' ? base : base + "\\";
+      for (size_t index = 0; index < list.count; ++index) {
+        const auto &entry = list.entries[index];
+        assert(textOf(entry.path) == prefix + textOf(entry.name));
+      }
+      zeno_runtime_fs_dir_list_free(&list);
+    }
+    const auto checkCanonicalRoundTrip = [](const std::string &path) {
+      assert(zeno_runtime_fs_write_all(byteView(path), byteView("verbatim")) ==
+             ZENO_RUNTIME_HOST_OK);
+      zeno_runtime_host_buffer resolved{};
+      assert(zeno_runtime_fs_canonicalize(byteView(path), &resolved) ==
+             ZENO_RUNTIME_HOST_OK);
+      const std::string resolvedPath = textOf(resolved);
+      zeno_runtime_host_buffer_free(&resolved);
+      assert(resolvedPath.rfind("\\\\?\\", 0) == 0);
+      zeno_runtime_host_buffer contents{};
+      assert(zeno_runtime_fs_read_all(byteView(resolvedPath), &contents) ==
+             ZENO_RUNTIME_HOST_OK);
+      assert(textOf(contents) == "verbatim");
+      zeno_runtime_host_buffer_free(&contents);
+      assert(zeno_runtime_fs_remove_file(byteView(path)) == ZENO_RUNTIME_HOST_OK);
+    };
+    checkCanonicalRoundTrip(verbatim + "\\literal.");
+    std::string longDirectory = verbatim + "\\" + std::string(140, 'a') +
+                                "\\" + std::string(140, 'b');
+    assert(zeno_runtime_fs_create_dir_all(byteView(longDirectory)) ==
+           ZENO_RUNTIME_HOST_OK);
+    checkCanonicalRoundTrip(longDirectory + "\\value.txt");
+    const std::string atomicLongName = longDirectory + "\\" + std::string(255, 'x');
+    assert(zeno_runtime_fs_write_all(byteView(atomicLongName), byteView("old")) ==
+           ZENO_RUNTIME_HOST_OK);
+    assert(zeno_runtime_fs_write_atomic(byteView(atomicLongName), byteView("replacement")) ==
+           ZENO_RUNTIME_HOST_OK);
+    zeno_runtime_host_buffer replacement{};
+    assert(zeno_runtime_fs_read_all(byteView(atomicLongName), &replacement) ==
+           ZENO_RUNTIME_HOST_OK);
+    assert(textOf(replacement) == "replacement");
+    zeno_runtime_host_buffer_free(&replacement);
+    assert(zeno_runtime_fs_remove_dir_all(byteView(longDirectory)) ==
+           ZENO_RUNTIME_HOST_OK);
+  }
+
   zeno_runtime_file *file = nullptr;
   assert(zeno_runtime_io_file_create(byteView(joinPath(root, "stream.txt")),
                                     &file) == ZENO_RUNTIME_HOST_OK);
@@ -147,6 +262,12 @@ void testEnvironmentAndDirectory(const std::string &root) {
   assert(found == 1);
   assert(textOf(value) == "value-1");
   zeno_runtime_host_buffer_free(&value);
+
+  const wchar_t invalidUtf16[] = {0xd800, 0};
+  assert(::SetEnvironmentVariableW(L"ZENO_WIN_HOST_SMOKE", invalidUtf16) != 0);
+  assert(zeno_runtime_env_get_var(byteView("ZENO_WIN_HOST_SMOKE"), &value,
+                                 &found) == ZENO_RUNTIME_HOST_INVALID_UTF8);
+  assert(found == 0 && value.data == nullptr);
 
   assert(zeno_runtime_env_get_var(byteView("ZENO_WIN_HOST_SMOKE_MISSING"),
                                  &value, &found) == ZENO_RUNTIME_HOST_OK);
@@ -220,6 +341,9 @@ void testTime() {
 } // namespace
 
 int main() {
+  testConcurrentArgumentLookup();
+  testStandardInput();
+  testMissingStandardStreams();
   char suffix[64];
   assert(std::snprintf(suffix, sizeof(suffix), "/zeno-win-smoke-%lu-%llu",
                        static_cast<unsigned long>(::GetCurrentProcessId()),

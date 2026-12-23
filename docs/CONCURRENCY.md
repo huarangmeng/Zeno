@@ -2,7 +2,9 @@
 
 ## 跨线程的值
 
-`Send` 允许所有权跨线程转移，`Sync` 允许并发只读访问。只有可逸出类型能交给独立线程或独立任务，视图只能交给证明在其来源有效期内收尾的作用域任务。容器按其内容和分配器决定能力，`ThreadLocalAllocator` 分配的容器不是 `Send`。`Shared<T>` 跨线程使用要求 `T` 同时满足两者。裸地址、线程局部资源和含 `Interior<T>` 的类型不能自动得到跨线程能力，人工承诺须经 `trust impl` 和清单的 `threadSafety` 审计。
+`Send` 允许所有权跨线程转移，`Sync` 允许并发只读访问。只有可逸出类型能交给独立线程或独立任务，视图只能交给证明在其来源有效期内收尾的作用域任务。容器按其内容和分配器决定能力；未来的 `ThreadLocalAllocator` 不允许分配的容器跨线程转移，当前它不实现 `Allocator`。`Shared<T>` 跨线程使用要求 `T` 同时满足两者。裸地址、线程局部资源和含 `Interior<T>` 的类型不能自动得到跨线程能力，人工承诺须经 `trust impl` 和清单的 `threadSafety` 审计。
+
+当前编译器生成代码时以 `E9005` 拒绝未实现的泛型线程和任务操作，包括 `Thread.spawn`、`ThreadHandle.join` 及任务运行器构造。以下示例描述这些操作接通后的语义。
 
 ```zeno
 use std.thread.{Thread, ThreadError}
@@ -36,6 +38,8 @@ pub enum Poll<T> {
 ```
 
 `Future` 和 `Poll` 由 `core.future` 提供。`poll` 返回 `Pending` 前必须通过 `cx.waker()` 登记唤醒器（`Context.waker(self) -> Waker from self` 零拷贝借用，需要保存时显式 `.clone()`），完成后不得再被推进。约束写作 `F: Future<T>`。
+
+当前可检查异步函数及挂起点的借用规则。生成代码时，`async fun`、`Stdin.read` 及依赖执行器的 `Context` / `Waker` 操作会报告 `E9001`。
 
 - `async fun f(...) -> T` 的调用不执行函数体，而是返回一个实现 `Future<T>` 的匿名状态机类型。返回来源按普通函数规则：借用了参数的 future 是视图，默认来源是全部借用参数，可以用 `from` 收窄。`async fun` 的效果由函数体推导，在 `poll` 时发生。
 - `await` 是前缀运算，只能出现在 async 函数体内：`let (result, buf) = await stream.read(move buf)`。紧跟在 `await` 操作数末尾的 `?` 绑定在 `await` 外层，`await fetch(url)?` 等价于 `(await fetch(url))?`，先等待再传播失败。

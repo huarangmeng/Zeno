@@ -2,14 +2,301 @@
 // Semantic analysis: monomorphization work-queue driver.
 // ============================================================================
 
-use zeno.hir.{ResolvedPackage, noHirFn}
+use zeno.hir.{
+    HirAnnotationKind, HirDeclId, HirFnId, HirGenericArgKind, HirTypeComparison, HirTypeComparisonKind, HirTypeDestructor, HirTypeId, HirTypeKind, ResolvedPackage,
+    noHirDecl, noHirFn, noHirType,
+}
 use zeno.sema.instances.createMonomorphizedInstance
-use zeno.sema.state.{MonoRequest, SemaState}
-use zeno.sema.support.cloneTypeIds
+use zeno.sema.hashValidation.validateHashCalls
+use zeno.sema.state.{InferBinding, MonoRequest, SemaState}
+use zeno.sema.support.{cloneTypeIds, enqueueMonoRequest, semaError}
+use zeno.sema.typeBounds.typeSatisfiesGenericBound
+use zeno.sema.typeInfer.{lookupInferBinding, typeContainsInferred, unifyHirTypes}
+use zeno.sema.typeOps.materializeGenericMemberTypes
+use zeno.sema.types.typeGenericTypeArgs
+
+copy struct PendingDestructor {
+    typeId: HirTypeId
+    request: USize
+}
+
+copy struct ComparisonTemplate {
+    owner: HirDeclId
+    fnId: HirFnId
+    kind: HirTypeComparisonKind
+}
+
+copy struct PendingComparison {
+    typeId: HirTypeId
+    request: USize
+    kind: HirTypeComparisonKind
+}
+
+fun comparisonTemplates(state: SemaState) -> Vec<ComparisonTemplate> {
+    var templates = Vec::<ComparisonTemplate>.empty()
+    for i in 0..state.hir.impls.len() {
+        let record = state.hir.impls.at(i)
+        if !record.hasInterface || record.interfaceDecl >= state.hir.decls.len() {
+            continue
+        }
+        let name = state.hir.decl(record.interfaceDecl).qualifiedName.view()
+        var kind = HirTypeComparisonKind.Eq
+        var method = "eq"
+        if name == "core.traits.Ord" {
+            kind = .Ord
+            method = "cmp"
+        } else if name == "core.traits.Hash" {
+            kind = .Hash
+            method = "hash"
+        } else if name == "core.traits.Clone" {
+            kind = .Clone
+            method = "clone"
+        } else if name != "core.traits.Eq" {
+            continue
+        }
+        if kind == .Eq && record.targetDecl < state.hir.decls.len() {
+            // These two implementations are exactly active-variant equality.
+            // Structural lowering already dispatches their payload comparisons.
+            // Do not eagerly specialize Eq for unrelated Option/Result types.
+            let role = state.hir.decl(record.targetDecl).builtinRole
+            if role == .Option || role == .Result {
+                continue
+            }
+        }
+        for m in 0..record.methods.len() {
+            let fnId = record.methods.at(m)
+            let fnItem = state.hir.function(fnId)
+            if fnItem.hasBody && fnItem.name.view() == method {
+                templates.push(ComparisonTemplate { owner: record.targetDecl, fnId: fnId, kind: kind })
+            }
+        }
+    }
+    return move templates
+}
+
+fun enqueueTypeComparison(mut state: SemaState, package: ResolvedPackage, i: HirTypeId,
+    templates: Vec<ComparisonTemplate>, cloneOnly: Bool, mut pending: Vec<PendingComparison>) -> Bool {
+    let declId = state.hir.typeAt(i).declId
+    var found = false
+    for t in 0..templates.len() {
+        let template = templates.at(t)
+        if declId != template.owner || (template.kind == .Clone) != cloneOnly {
+            continue
+        }
+        let receiver = state.fnMetas.at(template.fnId).receiverType
+        var bindings = Vec::<InferBinding>.empty()
+        if !unifyHirTypes(mut state, receiver, i, mut bindings) {
+            continue
+        }
+        if !typeContainsInferred(state, receiver) && state.fnMetas.at(template.fnId).genericParams.len() == 0 {
+            state.hir.typeComparisons.push(HirTypeComparison {
+                typeId: i, fnId: template.fnId, kind: template.kind,
+            })
+            found = true
+            continue
+        }
+        var arguments = Vec::<HirTypeId>.empty()
+        var valid = true
+        let count = state.fnMetas.at(template.fnId).genericParams.len()
+        for g in 0..count {
+            let parameter = state.fnMetas.at(template.fnId).genericParams.at(g)
+            let inferVar = state.hir.typeAt(parameter.typeId).inferVar
+            match lookupInferBinding(bindings, inferVar) {
+                Some(bound) => {
+                    for b in 0..parameter.bounds.len() {
+                        if !typeSatisfiesGenericBound(state, package, bound, parameter.bounds.at(b).view()) {
+                            valid = false
+                        }
+                    }
+                    arguments.push(bound)
+                }
+                None => { valid = false }
+            }
+        }
+        if valid {
+            let ownerArgs = typeGenericTypeArgs(state, i)
+            let request = enqueueMonoRequest(mut state, template.fnId, arguments, declId, ownerArgs, i)
+            pending.push(PendingComparison { typeId: i, request: request, kind: template.kind })
+            found = true
+        }
+    }
+    return found
+}
+
+fun enqueueTypeComparisons(mut state: SemaState, package: ResolvedPackage, start: USize,
+    templates: Vec<ComparisonTemplate>, mut pending: Vec<PendingComparison>) {
+    for i in start..state.hir.types.len() {
+        if state.hir.typeAt(i).kind == .Named && isConcreteDestructorType(state, i) {
+            let _ = enqueueTypeComparison(mut state, package, i, templates, false, mut pending)
+        }
+    }
+}
+
+copy struct CloneAvailability {
+    typeId: HirTypeId
+    available: Bool
+}
+
+fun hasCloneDerive(state: SemaState, declId: HirDeclId) -> Bool {
+    let decl = state.hir.decl(declId)
+    for i in 0..decl.annotations.len() {
+        let ann = decl.annotations.at(i)
+        if ann.kind == HirAnnotationKind.Derive {
+            for j in 0..ann.arguments.len() {
+                if ann.arguments.at(j).view() == "Clone" { return true }
+            }
+        }
+    }
+    return false
+}
+
+fun enqueueCloneMember(mut state: SemaState, package: ResolvedPackage, typeId: HirTypeId, field: HirTypeId,
+    templates: Vec<ComparisonTemplate>, mut seen: Vec<CloneAvailability>, mut pending: Vec<PendingComparison>) -> Bool {
+    let concrete = state.hir.typeMember(typeId, field)
+    return enqueueCloneTree(mut state, package, if concrete == noHirType { field } else { concrete },
+        templates, mut seen, mut pending)
+}
+
+fun cloneTypeAvailable(mut state: SemaState, package: ResolvedPackage, typeId: HirTypeId,
+    templates: Vec<ComparisonTemplate>, mut seen: Vec<CloneAvailability>, mut pending: Vec<PendingComparison>) -> Bool {
+    let ty = state.hir.typeAt(typeId)
+    if ty.kind == .Array {
+        let empty = ty.arrayLength == 0
+        let element = ty.innerType
+        return empty || enqueueCloneTree(mut state, package, element, templates, mut seen, mut pending)
+    }
+    if ty.kind == .Tuple {
+        for i in 0..ty.elements.len() {
+            let field = state.hir.typeAt(typeId).elements.at(i)
+            if !enqueueCloneTree(mut state, package, field, templates, mut seen, mut pending) { return false }
+        }
+        return true
+    }
+    if ty.kind != .Named || ty.declId >= state.hir.decls.len() { return ty.isCopy }
+    let declId = ty.declId
+    let decl = state.hir.decl(declId)
+    if decl.kind == .TypeAlias {
+        let target = decl.targetType
+        return enqueueCloneTree(mut state, package, target, templates, mut seen, mut pending)
+    }
+    if enqueueTypeComparison(mut state, package, typeId, templates, true, mut pending) { return true }
+    if !hasCloneDerive(state, declId) { return state.hir.typeAt(typeId).isCopy }
+    if state.hir.decl(declId).hasDestroyFn { return false }
+    let fields = state.hir.decl(declId).fields.len()
+    let variants = state.hir.decl(declId).variants.len()
+    for i in 0..fields {
+        let field = state.hir.decl(declId).fields.at(i).typeId
+        if !enqueueCloneMember(mut state, package, typeId, field, templates, mut seen, mut pending) { return false }
+    }
+    for i in 0..variants {
+        let count = state.hir.decl(declId).variants.at(i).fields.len()
+        for j in 0..count {
+            let field = state.hir.decl(declId).variants.at(i).fields.at(j).typeId
+            if !enqueueCloneMember(mut state, package, typeId, field, templates, mut seen, mut pending) { return false }
+        }
+    }
+    return true
+}
+
+// Clone implementations may have recursive generic bodies. Specialize only
+// types reached from an actual Clone call or one of its structural fields.
+fun enqueueCloneTree(mut state: SemaState, package: ResolvedPackage, typeId: HirTypeId,
+    templates: Vec<ComparisonTemplate>, mut seen: Vec<CloneAvailability>, mut pending: Vec<PendingComparison>) -> Bool {
+    if !isConcreteDestructorType(state, typeId) { return true }
+    for i in 0..seen.len() {
+        let entry = seen.at(i)
+        if entry.typeId == typeId { return entry.available }
+    }
+    let index = seen.len()
+    seen.push(CloneAvailability { typeId: typeId, available: true })
+    let available = cloneTypeAvailable(mut state, package, typeId, templates, mut seen, mut pending)
+    seen.atMut(index).available = available
+    return available
+}
+
+fun enqueueCloneCalls(mut state: SemaState, package: ResolvedPackage, start: USize,
+    templates: Vec<ComparisonTemplate>, mut seen: Vec<CloneAvailability>, mut pending: Vec<PendingComparison>) -> USize {
+    let end = state.hir.exprs.len()
+    for i in start..end {
+        let expr = state.hir.exprs.at(i)
+        if expr.kind != .Call || expr.lhs >= end || expr.fnId >= state.hir.functions.len() { continue }
+        let callee = state.hir.function(expr.fnId)
+        let name = callee.qualifiedName.view()
+        if callee.isInterfaceMethod && (name == "core.traits.Clone.Clone.clone" ||
+            name.startsWith("core.traits.Clone.Clone.clone$")) {
+            let receiver = state.hir.exprs.at(expr.lhs).typeId
+            let span = expr.span
+            if !enqueueCloneTree(mut state, package, receiver, templates, mut seen, mut pending) {
+                semaError(mut state, .ConstraintUnsatisfied,
+                    "Clone requires an explicit implementation or cloneable fields without a custom destructor",
+                    "type", span)
+            }
+        }
+    }
+    return end
+}
+
+// Intermediate HIR types also include recovery placeholders, even after a
+// successful check. Neither they nor unbound type parameters need drop glue.
+fun isConcreteDestructorType(state: SemaState, typeId: HirTypeId) -> Bool {
+    if typeId >= state.hir.types.len() {
+        return false
+    }
+    let ty = state.hir.typeAt(typeId)
+    if ty.kind == HirTypeKind.Error || ty.kind == HirTypeKind.Inferred {
+        return false
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == HirGenericArgKind.Type && !isConcreteDestructorType(state, arg.typeId) {
+            return false
+        }
+    }
+    for i in 0..ty.elements.len() {
+        if !isConcreteDestructorType(state, ty.elements.at(i)) {
+            return false
+        }
+    }
+    return ty.innerType == noHirType || isConcreteDestructorType(state, ty.innerType)
+}
+
+fun enqueueTypeDestructors(mut state: SemaState, start: USize, mut pending: Vec<PendingDestructor>) {
+    for i in start..state.hir.types.len() {
+        let ty = state.hir.types.at(i)
+        if ty.kind != HirTypeKind.Named || ty.genericArgs.len() == 0 || ty.declId >= state.hir.decls.len() {
+            continue
+        }
+        let decl = state.hir.decls.at(ty.declId)
+        if !decl.hasDestroyFn || decl.destroyFnId == noHirFn || !isConcreteDestructorType(state, i) {
+            continue
+        }
+        let arguments = typeGenericTypeArgs(state, i)
+        let request = enqueueMonoRequest(mut state, decl.destroyFnId,
+            Vec::<HirTypeId>.empty(), noHirDecl, arguments, i)
+        pending.push(PendingDestructor { typeId: i, request: request })
+    }
+}
 
 pub fun processMonomorphizationQueue(mut state: SemaState, package: ResolvedPackage) {
     var index: USize = 0
-    while index < state.monoQueue.len() {
+    var memberCursor: USize = 0
+    var pending = Vec::<PendingDestructor>.empty()
+    let comparisons = comparisonTemplates(state)
+    var pendingComparisons = Vec::<PendingComparison>.empty()
+    var cloneCursor: USize = 0
+    var cloneSeen = Vec::<CloneAvailability>.empty()
+    loop {
+        if index == state.monoQueue.len() {
+            let start = memberCursor
+            memberCursor = materializeGenericMemberTypes(mut state, start)
+            enqueueTypeDestructors(mut state, start, mut pending)
+            enqueueTypeComparisons(mut state, package, start, comparisons, mut pendingComparisons)
+            cloneCursor = enqueueCloneCalls(mut state, package, cloneCursor,
+                comparisons, mut cloneSeen, mut pendingComparisons)
+            if index == state.monoQueue.len() {
+                break
+            }
+        }
         if index > 8192 {
             break
         }
@@ -28,6 +315,22 @@ pub fun processMonomorphizationQueue(mut state: SemaState, package: ResolvedPack
         }
         index += 1
     }
+    for i in 0..pending.len() {
+        let entry = pending.at(i)
+        let fnId = state.monoFnIds.at(entry.request)
+        if fnId != noHirFn {
+            state.hir.typeDestructors.push(HirTypeDestructor { typeId: entry.typeId, fnId: fnId })
+        }
+    }
+    for i in 0..pendingComparisons.len() {
+        let entry = pendingComparisons.at(i)
+        let fnId = state.monoFnIds.at(entry.request)
+        if fnId != noHirFn {
+            state.hir.typeComparisons.push(HirTypeComparison {
+                typeId: entry.typeId, fnId: fnId, kind: entry.kind,
+            })
+        }
+    }
     for c in 0..state.monoCallExprs.len() {
         let callExprId = state.monoCallExprs.at(c)
         let targetIdx = state.monoCallTargets.at(c)
@@ -38,4 +341,5 @@ pub fun processMonomorphizationQueue(mut state: SemaState, package: ResolvedPack
             }
         }
     }
+    validateHashCalls(mut state)
 }

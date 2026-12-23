@@ -6,6 +6,7 @@
 
   - tests/spec/compile-pass/*.zn          zeno test   --diagnostic-format json
   - tests/spec/compile-fail/*.zn          zeno check  --diagnostic-format json
+  - tests/spec/panic/*.zn                 zeno build + 运行，核对 panic 消息
   - tests/spec/manifest-pass/*.toml       zeno manifest-check
   - tests/spec/manifest-fail/*.toml       zeno manifest-check
   - tests/spec/package-pass/<case>/       zeno package-check
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -31,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from dataclasses import asdict, dataclass, field
@@ -38,6 +41,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
+CASE_ENV = threading.local()
 
 EXPECTED_ERROR_RE = re.compile(r"expected-error(?:\[(E\d{4})\])?")
 DIAGNOSTIC_COMMAND_KINDS = {
@@ -54,6 +58,7 @@ NON_ERROR_SEVERITIES = {"warning", "note", "info", "hint"}
 SPEC_CATEGORIES: tuple[tuple[str, str, str], ...] = (
     ("compile-pass", "zn-file", "pass"),
     ("compile-fail", "zn-file", "fail"),
+    ("panic", "zn-file", "pass"),
     ("manifest-pass", "toml-file", "pass"),
     ("manifest-fail", "toml-file", "fail"),
     ("package-pass", "package-dir", "pass"),
@@ -189,6 +194,7 @@ def run_command(
         completed = subprocess.run(
             list(argv),
             cwd=str(cwd),
+            env=getattr(CASE_ENV, "env", None),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
@@ -821,6 +827,26 @@ def run_example_case(
     reasons: list[str] = []
     commands: list[CommandRecord] = []
 
+    staged_markers = extract_markers(case.path, case.shape)
+    if staged_markers:
+        check_record = run_diag_command(compiler, "check", case.path, timeout, root, parse_json=True)
+        commands.append(check_record)
+        check_command_success(check_record, reasons)
+        test_record = run_diag_command(compiler, "test", case.path, timeout, root, parse_json=True)
+        commands.append(test_record)
+        check_fail_command(test_record, staged_markers, root, reasons)
+        for diagnostic in test_record.diagnostics:
+            if is_error_diagnostic(diagnostic) and not is_staged_diagnostic(diagnostic):
+                reasons.append(f"test: 预期延期特性诊断，实际 {diagnostic_summary(diagnostic)}")
+        return CaseResult(
+            category=case.category,
+            name=case.name,
+            path=display_path(case.path, root),
+            status="pass" if not reasons else "fail",
+            reasons=reasons,
+            commands=commands,
+        )
+
     test_argv = [compiler, "test", compiler_arg(case.path, root)]
     test_result = run_command(test_argv, root, timeout)
     test_record = make_command_record("test", test_result, parse_json=False)
@@ -912,6 +938,40 @@ def run_example_case(
     )
 
 
+def run_panic_case(compiler: str, case: CaseSpec, timeout: float, root: Path) -> CaseResult:
+    expected = re.search(r"^// expected-panic: (.+)$", read_source(case.path), re.MULTILINE)
+    reasons: list[str] = []
+    commands: list[CommandRecord] = []
+    if expected is None:
+        reasons.append("缺少 // expected-panic: 消息")
+    else:
+        with tempfile.TemporaryDirectory(prefix="zeno-spec-panic-") as temp_dir:
+            temp_root = Path(temp_dir)
+            output = temp_root / ("panic.exe" if os.name == "nt" else "panic")
+            argv = [compiler, "build", compiler_arg(case.path, root), "-o", str(output)]
+            build = make_command_record("build", run_command(argv, root, timeout), parse_json=False)
+            commands.append(build)
+            check_command_success(build, reasons, check_json=False)
+            if not reasons:
+                run = make_command_record(
+                    "run", run_command([str(output)], temp_root, timeout), parse_json=False,
+                )
+                commands.append(run)
+                error = invocation_error(run)
+                if error:
+                    reasons.append(f"run: {error}")
+                elif run.returncode == 0 or expected.group(1) not in run.stderr_tail:
+                    reasons.append(f"run: 预期 panic {expected.group(1)!r}，退出码 {run.returncode}；{run.stderr_tail}")
+    return CaseResult(
+        category=case.category,
+        name=case.name,
+        path=display_path(case.path, root),
+        status="pass" if not reasons else "fail",
+        reasons=reasons,
+        commands=commands,
+    )
+
+
 def execute_case(
     compiler: str,
     case: CaseSpec,
@@ -929,6 +989,8 @@ def execute_case(
 
     if case.category == "examples":
         return run_example_case(compiler, case, timeout, root)
+    if case.category == "panic":
+        return run_panic_case(compiler, case, timeout, root)
     if case.category in (
         "codegen-pass",
         "codegen-fail",
@@ -1116,11 +1178,59 @@ def run_suite(
     cases: Sequence[CaseSpec],
     timeout: float,
     root: Path,
+    jobs: int = 1,
 ) -> list[CaseResult]:
-    results: list[CaseResult] = []
-    for case in cases:
-        results.append(execute_case(compiler, case, timeout, root))
-    return results
+    if jobs == 1:
+        return [execute_case(compiler, case, timeout, root) for case in cases]
+
+    # Native test harnesses share out/test/<package>.harness. Keep equal
+    # package names in the same group, whether inferred or from a manifest.
+    groups: dict[tuple[str, str], list[tuple[int, CaseSpec]]] = {}
+    unknown_packages: list[tuple[int, CaseSpec]] = []
+    package_keys: set[tuple[str, str]] = set()
+    cache_root = (root / os.environ["ZENO_CACHE_DIR"]).resolve()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    for index, case in enumerate(cases):
+        if case.category == "package-tests":
+            try:
+                with (case.path / "Zeno.toml").open("rb") as manifest:
+                    section = tomllib.load(manifest).get("package")
+                name = section.get("name") if isinstance(section, dict) else None
+            except (OSError, ValueError):
+                name = None
+            if not isinstance(name, str) or not name:
+                unknown_packages.append((index, case))
+                continue
+            key = ("native", name.lower())
+            package_keys.add(key)
+        elif case.category in ("compile-pass", "examples"):
+            stem = case.path.stem
+            package = stem if re.fullmatch(r"[a-z][A-Za-z0-9]*", stem) else "app"
+            key = ("native", package.lower())
+        else:
+            key = ("case", str(index))
+        groups.setdefault(key, []).append((index, case))
+
+    def run_group(group: list[tuple[int, CaseSpec]]) -> list[tuple[int, CaseResult]]:
+        results: list[tuple[int, CaseResult]] = []
+        for index, case in group:
+            # Compiler generations and concurrent cases must never publish
+            # into one incremental cache at the same time.
+            with tempfile.TemporaryDirectory(prefix="case-", dir=cache_root) as cache:
+                CASE_ENV.env = {**os.environ, "ZENO_CACHE_DIR": cache}
+                try:
+                    results.append((index, execute_case(compiler, case, timeout, root)))
+                finally:
+                    del CASE_ENV.env
+        return results
+
+    # Start the expensive package suites first so smaller cases can fill
+    # the remaining workers while those packages compile.
+    ordered = sorted(groups, key=lambda key: key not in package_keys)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        indexed = [result for group in pool.map(run_group, (groups[key] for key in ordered)) for result in group]
+    indexed.extend(run_group(unknown_packages))
+    return [result for _, result in sorted(indexed, key=lambda item: item[0])]
 
 
 def diagnostic_command_sequence(result: CaseResult) -> list[tuple[str, Optional[int], str]]:
@@ -1332,6 +1442,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="单条命令超时秒数（默认 120）",
     )
     parser.add_argument(
+        "--jobs", type=int, default=1, metavar="N",
+        help="并行运行互不冲突的规格用例（默认 1）",
+    )
+    parser.add_argument(
         "--report",
         metavar="PATH",
         help="将结构化 JSON 报告写入 PATH（供 verify_bootstrap.sh/CI 看板消费）",
@@ -1358,6 +1472,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     if args.timeout <= 0:
         print("错误: --timeout 必须大于 0", file=sys.stderr)
+        return 2
+    if args.jobs < 1:
+        print("错误: --jobs 必须大于 0", file=sys.stderr)
         return 2
 
     compiler_exe, error = resolve_executable(args.compiler)
@@ -1397,11 +1514,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cache_temp = tempfile.TemporaryDirectory(prefix="zeno-spec-cache-")
         os.environ["ZENO_CACHE_DIR"] = cache_temp.name
     try:
-        results = run_suite(compiler_exe, cases, args.timeout, ROOT)
+        results = run_suite(compiler_exe, cases, args.timeout, ROOT, args.jobs)
 
         diff_mismatches: list[str] = []
         if diff_exe is not None:
-            diff_results = run_suite(diff_exe, cases, args.timeout, ROOT)
+            diff_results = run_suite(diff_exe, cases, args.timeout, ROOT, args.jobs)
             diff_mismatches = compare_suites(results, diff_results)
     finally:
         if cache_temp is not None:

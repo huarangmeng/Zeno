@@ -2,7 +2,7 @@
 // LLVM function emission and native entry-point wrapper.
 // ============================================================================
 
-use zeno.hir.{noHirFn, noHirType}
+use zeno.hir.{HirFnId, noHirFn, noHirType}
 use zeno.llvm.state.{EmittedFunctionState, LlvmEmitter, llvmGlobalRef, noParamIndex}
 use zeno.mir.{
     MirBlockId, MirFnId, MirFunction, MirLocalId, MirLocalKind, MirOperandKind, MirTerminatorKind,
@@ -10,6 +10,118 @@ use zeno.mir.{
 }
 
 impl LlvmEmitter {
+    pub fun emitForeignCallablePointer(mut self, fnId: HirFnId) -> String {
+        let target = llvmGlobalRef(self.functionSymbolOfHir(fnId).view())
+        if self.usesDirectCAbi(fnId) {
+            return move target
+        }
+        var name = String.from(".zeno.c.invoke.")
+        name.pushFormat(fnId)
+        let pointer = llvmGlobalRef(name.view())
+        if self.symbolAlreadyDeclared(name.view()) {
+            return move pointer
+        }
+        let func = self.hir.function(fnId)
+        let ret = self.returnTypeString(func.returnType)
+        var def = String.from("define internal ")
+        def.push(self.directCAbiReturnType(func.returnType).view())
+        def.push(" ")
+        def.push(pointer.view())
+        def.push("(")
+        var args = String.empty()
+        for i in 0..func.params.len() {
+            let typeId = func.params.at(i).typeId
+            if i != 0 {
+                def.push(", ")
+                args.push(", ")
+            }
+            def.push(self.directCAbiParameterType(typeId).view())
+            def.push(" %a")
+            def.pushFormat(i)
+            args.push(self.typeString(typeId).view())
+            args.push(" %a")
+            args.pushFormat(i)
+        }
+        def.push(") {{\n  ")
+        if ret.view() != "void" {
+            def.push("%r = ")
+        }
+        def.push("call ")
+        def.push(ret.view())
+        def.push(" ")
+        def.push(target.view())
+        def.push("(")
+        def.push(args.view())
+        def.push(")\n  ret ")
+        def.push(ret.view())
+        if ret.view() != "void" {
+            def.push(" %r")
+        }
+        def.push("\n}}")
+        self.declareIfMissing(name.view(), def.view())
+        return move pointer
+    }
+
+    // Indirect calls pass the environment before the source parameters.
+    pub fun emitNamedCallableEnvironment(mut self, fnId: HirFnId) -> String {
+        var env = String.from(".zeno.named.env.")
+        env.pushFormat(fnId)
+        var envRef = String.from("@")
+        envRef.push(env.view())
+        if self.symbolAlreadyDeclared(env.view()) {
+            return move envRef
+        }
+        var thunk = String.from("@.zeno.named.invoke.")
+        thunk.pushFormat(fnId)
+        let func = self.hir.function(fnId)
+        let target = llvmGlobalRef(self.functionSymbolOfHir(fnId).view())
+        let isC = self.usesDirectCAbi(fnId)
+        let ret = self.returnTypeString(func.returnType)
+        let callRet = if isC { self.directCAbiReturnType(func.returnType) } else { String.from(ret.view()) }
+        var def = String.from(envRef.view())
+        def.push(" = private constant {{ ptr, ptr }} {{ ptr ")
+        def.push(thunk.view())
+        def.push(", ptr null }}, align 8\ndefine internal ")
+        def.push(ret.view())
+        def.push(" ")
+        def.push(thunk.view())
+        def.push("(ptr %env")
+        var args = String.empty()
+        for i in 0..func.params.len() {
+            let param = func.params.at(i)
+            let ty = self.typeString(param.typeId)
+            def.push(", ")
+            def.push(ty.view())
+            def.push(" %a")
+            def.pushFormat(i)
+            if i != 0 {
+                args.push(", ")
+            }
+            let callTy = if isC { self.directCAbiParameterType(param.typeId) } else { move ty }
+            args.push(callTy.view())
+            args.push(" %a")
+            args.pushFormat(i)
+        }
+        def.push(") {{\n  ")
+        if ret.view() != "void" {
+            def.push("%r = ")
+        }
+        def.push("call ")
+        def.push(callRet.view())
+        def.push(" ")
+        def.push(target.view())
+        def.push("(")
+        def.push(args.view())
+        def.push(")\n  ret ")
+        def.push(ret.view())
+        if ret.view() != "void" {
+            def.push(" %r")
+        }
+        def.push("\n}}")
+        self.declareIfMissing(env.view(), def.view())
+        return move envRef
+    }
+
     pub fun findReturnLocal(self, mirFn: MirFunction) -> MirLocalId {
         for i in 0..mirFn.locals.len() {
             if mirFn.locals.at(i).kind == MirLocalKind.Return {
@@ -53,7 +165,8 @@ impl LlvmEmitter {
         if mirFn.hirFn != noHirFn && self.hirReturnsPointer(mirFn.hirFn) {
             returnsPtr = true
         }
-        var retText = self.returnTypeString(returnType)
+        let directC = self.usesDirectCAbi(mirFn.hirFn)
+        var retText = if directC { self.directCAbiReturnType(returnType) } else { self.returnTypeString(returnType) }
         if returnsPtr {
             retText = String.from("ptr")
         }
@@ -102,7 +215,7 @@ impl LlvmEmitter {
                 if local.passByPtr {
                     header.push("ptr ")
                 } else {
-                    let ty = self.typeString(local.typeId)
+                    let ty = if directC { self.directCAbiParameterType(local.typeId) } else { self.typeString(local.typeId) }
                     header.push(ty.view())
                     header.push(" ")
                 }
@@ -185,7 +298,7 @@ impl LlvmEmitter {
             let capCount = self.hir.function(mirFn.hirFn).closureCaptureCount
             let paramCount = self.hir.function(mirFn.hirFn).params.len()
             if capCount > 0 {
-                var envTy = String.from("{{ ptr")
+                var envTy = String.from("{{ ptr, ptr")
                 for c in 0..capCount {
                     let mirCapLocal = paramCount + 1 + c
                     if mirCapLocal < mirFn.locals.len() {
@@ -208,7 +321,7 @@ impl LlvmEmitter {
                         gLine.push(" = getelementptr inbounds ")
                         gLine.push(envTy.view())
                         gLine.push(", ptr %arg0, i32 0, i32 ")
-                        gLine.pushFormat(c + 1)
+                        gLine.pushFormat(c + 2)
                         self.emitLine(gLine.view())
                         var lLine = String.from("  ")
                         lLine.push(capVal.view())

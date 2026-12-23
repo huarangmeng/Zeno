@@ -1,0 +1,366 @@
+//! LLVM lowering for built-in and structural Hash.
+
+use zeno.diag.{Span, makeError}
+use zeno.hir.{HirDeclId, HirDeclKind, HirTypeId, noHirDecl, noHirFn, noHirType}
+use zeno.llvm.state.{LlvmEmitter, isSignedPrimitive, llvmGlobalRef}
+
+impl LlvmEmitter {
+    pkg fun aggregateInstruction(mut self, instruction: Text) -> String {
+        let result = self.newValue()
+        var line = String.from("")
+        line.push(result.view())
+        line.push(" = ")
+        line.push(instruction)
+        self.emitIndented(line.view())
+        return move result
+    }
+
+    fun hashBinary(mut self, op: Text, left: Text, right: Text) -> String {
+        var line = String.from("")
+        line.push(op)
+        line.push(" i64 ")
+        line.push(left)
+        line.push(", ")
+        line.push(right)
+        return self.aggregateInstruction(line.view())
+    }
+
+    fun mixHash(mut self, value: Text) -> String {
+        let a = self.hashBinary("mul", value, "-7046029254386353131")
+        let b = self.hashBinary("lshr", a.view(), "32")
+        let c = self.hashBinary("xor", a.view(), b.view())
+        let d = self.hashBinary("mul", c.view(), "-4658895280553007687")
+        let e = self.hashBinary("lshr", d.view(), "29")
+        return self.hashBinary("xor", d.view(), e.view())
+    }
+
+    fun combineHash(mut self, prefix: Text, component: Text) -> String {
+        let sum = self.hashBinary("add", prefix, "1")
+        let scaled = self.hashBinary("mul", sum.view(), "1099511628211")
+        let mixed = self.hashBinary("xor", scaled.view(), component)
+        return self.mixHash(mixed.view())
+    }
+
+    fun emitPrimitiveHash(mut self, value: Text, typeId: HirTypeId, ty: Text) -> String {
+        let prim = self.hir.typeAt(typeId).primitive
+        var wide = String.from(value)
+        if prim == .F32 || prim == .F64 {
+            let raw = if prim == .F32 {
+                var bitcast = String.from("bitcast float ")
+                bitcast.push(value)
+                bitcast.push(" to i32")
+                let narrow = self.aggregateInstruction(bitcast.view())
+                var extend = String.from("zext i32 ")
+                extend.push(narrow.view())
+                extend.push(" to i64")
+                self.aggregateInstruction(extend.view())
+            } else {
+                var bitcast = String.from("bitcast double ")
+                bitcast.push(value)
+                bitcast.push(" to i64")
+                self.aggregateInstruction(bitcast.view())
+            }
+            // IEEE equality treats signed zeros as the same value.
+            var compare = String.from("fcmp oeq ")
+            compare.push(ty)
+            compare.push(" ")
+            compare.push(value)
+            compare.push(", 0.0")
+            let zero = self.aggregateInstruction(compare.view())
+            var select = String.from("select i1 ")
+            select.push(zero.view())
+            select.push(", i64 0, i64 ")
+            select.push(raw.view())
+            wide = self.aggregateInstruction(select.view())
+        } else if prim == .Unit || prim == .Never {
+            wide = String.from("0")
+        } else if ty == "i128" {
+            var lowBits = String.from("trunc i128 ")
+            lowBits.push(value)
+            lowBits.push(" to i64")
+            let low = self.aggregateInstruction(lowBits.view())
+            var shift = String.from("lshr i128 ")
+            shift.push(value)
+            shift.push(", 64")
+            let highBits = self.aggregateInstruction(shift.view())
+            var highWord = String.from("trunc i128 ")
+            highWord.push(highBits.view())
+            highWord.push(" to i64")
+            let high = self.aggregateInstruction(highWord.view())
+            let lowHash = self.mixHash(low.view())
+            return self.combineHash(lowHash.view(), high.view())
+        } else if ty != "i64" {
+            let extension = if isSignedPrimitive(prim) { "sext" } else { "zext" }
+            var extend = String.from("")
+            extend.push(extension)
+            extend.push(" ")
+            extend.push(ty)
+            extend.push(" ")
+            extend.push(value)
+            extend.push(" to i64")
+            wide = self.aggregateInstruction(extend.view())
+        }
+        return self.mixHash(wide.view())
+    }
+
+    pkg fun emitValueHash(mut self, token: Text, typeId: HirTypeId, span: Span) -> String {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved < self.hir.types.len() {
+            let node = self.hir.typeAt(resolved)
+            let ty = self.typeString(resolved)
+            let method = self.explicitComparison(resolved, .Hash)
+            if method != noHirFn {
+                let symbol = llvmGlobalRef(self.functionSymbolOfHir(method).view())
+                var call = String.from("call i64 ")
+                call.push(symbol.view())
+                call.push("(")
+                call.push(ty.view())
+                call.push(" ")
+                call.push(token)
+                call.push(")")
+                return self.aggregateInstruction(call.view())
+            }
+            if ty.view() == "{{ ptr, i64 }}" && (node.kind == .Primitive ||
+                (node.kind == .Named && node.declId < self.hir.decls.len() &&
+                    self.hir.decl(node.declId).builtinRole == .Text)) {
+                var call = String.from("call i64 @.zeno.text.hash({{ ptr, i64 }} ")
+                call.push(token)
+                call.push(")")
+                return self.aggregateInstruction(call.view())
+            }
+            if node.kind == .Primitive {
+                return self.emitPrimitiveHash(token, resolved, ty.view())
+            }
+            if node.kind == .Array {
+                return self.emitArrayHash(token, ty.view(), self.arrayElementType(resolved), node.arrayLength, span)
+            }
+            if node.kind == .Tuple {
+                var hash = String.from("0")
+                for i in 0..node.elements.len() {
+                    let field = self.emitCmpField(token, ty.view(), i)
+                    let child = self.emitValueHash(field.view(), node.elements.at(i), span)
+                    hash = self.combineHash(hash.view(), child.view())
+                }
+                return move hash
+            }
+            if node.kind == .Named && node.declId != noHirDecl && node.declId < self.hir.decls.len() &&
+                self.hasStructuralComparison(resolved, "Hash") {
+                let decl = self.hir.decl(node.declId)
+                if decl.kind == .Struct {
+                    var hash = String.from("0")
+                    for i in 0..decl.fields.len() {
+                        let field = self.emitCmpField(token, ty.view(), i)
+                        let fieldType = self.fieldTypeConcrete(resolved, decl.fields.at(i).typeId)
+                        let child = self.emitValueHash(field.view(), fieldType, span)
+                        hash = self.combineHash(hash.view(), child.view())
+                    }
+                    return move hash
+                }
+                if decl.kind == .Enum {
+                    return self.emitEnumHash(token, ty.view(), resolved, node.declId, span)
+                }
+            }
+        }
+        self.diagnostics.push(makeError(
+            .CodegenVerificationFailed, "Hash requires an explicit implementation or hashable fields",
+            "codegen", "hash", span,
+        ))
+        return String.from("0")
+    }
+
+    pkg fun saveAggregateValue(mut self, token: Text, ty: Text, alignment: USize) -> (String, String) {
+        self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+        let stack = self.aggregateInstruction("call ptr @llvm.stacksave.p0()")
+        var line = String.from("alloca ")
+        line.push(ty)
+        line.push(", align ")
+        line.pushFormat(alignment)
+        let slot = self.aggregateInstruction(line.view())
+        self.storeAggregateValue(ty, token, slot.view())
+        return (move stack, move slot)
+    }
+
+    pkg fun storeAggregateValue(mut self, ty: Text, value: Text, slot: Text) {
+        var line = String.from("store ")
+        line.push(ty)
+        line.push(" ")
+        line.push(value)
+        line.push(", ptr ")
+        line.push(slot)
+        self.emitIndented(line.view())
+    }
+
+    pkg fun loadAggregateValue(mut self, ty: Text, slot: Text) -> String {
+        var line = String.from("load ")
+        line.push(ty)
+        line.push(", ptr ")
+        line.push(slot)
+        return self.aggregateInstruction(line.view())
+    }
+
+    fun endHashStorage(mut self, stack: Text, result: Text) -> String {
+        let value = self.loadAggregateValue("i64", result)
+        self.restoreAggregateStack(stack)
+        return move value
+    }
+
+    pkg fun restoreAggregateStack(mut self, stack: Text) {
+        var line = String.from("call void @llvm.stackrestore.p0(ptr ")
+        line.push(stack)
+        line.push(")")
+        self.emitIndented(line.view())
+    }
+
+    pkg fun aggregateLabelBase(mut self, prefix: Text) -> String {
+        let split = self.splitCounter
+        self.splitCounter += 1
+        var base = String.from(prefix)
+        base.pushFormat(split)
+        return move base
+    }
+
+    pkg fun aggregateBranch(mut self, base: Text, suffix: Text) {
+        var line = String.from("br label %")
+        line.push(base)
+        line.push(suffix)
+        self.emitIndented(line.view())
+    }
+
+    pkg fun aggregateLabel(mut self, base: Text, suffix: Text) {
+        var line = String.from(base)
+        line.push(suffix)
+        line.push(":")
+        self.emitLine(line.view())
+    }
+
+    fun emitArrayHash(mut self, token: Text, ty: Text, elementType: HirTypeId, length: U64, span: Span) -> String {
+        if length == 0 {
+            return String.from("0")
+        }
+        let label = self.aggregateLabelBase("hash.array.")
+        let base = label.view()
+        let (stack, array) = self.saveAggregateValue(token, ty, self.typeAlign(elementType))
+        let result = self.aggregateInstruction("alloca i64")
+        self.storeAggregateValue("i64", "0", result.view())
+
+        let index = self.newValue()
+        let next = self.newValue()
+        self.aggregateBranch(base, ".entry")
+        self.aggregateLabel(base, ".entry")
+        self.aggregateBranch(base, ".head")
+        self.aggregateLabel(base, ".head")
+        var line = String.from(index.view())
+        line.push(" = phi i64 [ 0, %")
+        line.push(base)
+        line.push(".entry ], [ ")
+        line.push(next.view())
+        line.push(", %")
+        line.push(base)
+        line.push(".next ]")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push("icmp ult i64 ")
+        line.push(index.view())
+        line.push(", ")
+        line.pushFormat(length)
+        let more = self.aggregateInstruction(line.view())
+        line.clear()
+        line.push("br i1 ")
+        line.push(more.view())
+        line.push(", label %")
+        line.push(base)
+        line.push(".body, label %")
+        line.push(base)
+        line.push(".done")
+        self.emitIndented(line.view())
+
+        self.aggregateLabel(base, ".body")
+        let element = self.typeString(elementType)
+        line.clear()
+        line.push("getelementptr inbounds ")
+        line.push(ty)
+        line.push(", ptr ")
+        line.push(array.view())
+        line.push(", i64 0, i64 ")
+        line.push(index.view())
+        let address = self.aggregateInstruction(line.view())
+        let value = self.loadAggregateValue(element.view(), address.view())
+        let child = self.emitValueHash(value.view(), elementType, span)
+        let prefix = self.loadAggregateValue("i64", result.view())
+        let hash = self.combineHash(prefix.view(), child.view())
+        self.storeAggregateValue("i64", hash.view(), result.view())
+
+        // A nested aggregate can split the body, so the phi uses a fixed latch.
+        self.aggregateBranch(base, ".next")
+        self.aggregateLabel(base, ".next")
+        line.clear()
+        line.push(next.view())
+        line.push(" = add i64 ")
+        line.push(index.view())
+        line.push(", 1")
+        self.emitIndented(line.view())
+        self.aggregateBranch(base, ".head")
+        self.aggregateLabel(base, ".done")
+        return self.endHashStorage(stack.view(), result.view())
+    }
+
+    fun emitEnumHash(mut self, token: Text, ty: Text, typeId: HirTypeId, declId: HirDeclId, span: Span) -> String {
+        let tag = self.emitCmpField(token, ty, 0)
+        let initial = self.mixHash(tag.view())
+        let variants = self.hir.decl(declId).variants.len()
+        var payloads = Vec::<USize>.empty()
+        for i in 0..variants {
+            if self.hir.decl(declId).variants.at(i).fields.len() > 0 {
+                payloads.push(i)
+            }
+        }
+        if payloads.len() == 0 {
+            return move initial
+        }
+        let label = self.aggregateLabelBase("hash.enum.")
+        let base = label.view()
+        let (stack, storage) = self.saveAggregateValue(token, ty, self.typeAlign(typeId))
+        let result = self.aggregateInstruction("alloca i64")
+        self.storeAggregateValue("i64", initial.view(), result.view())
+
+        // Read only the active payload. Padding and inactive bytes do not
+        // contribute to the hash.
+        var dispatch = String.from("switch i64 ")
+        dispatch.push(tag.view())
+        dispatch.push(", label %")
+        dispatch.push(base)
+        dispatch.push(".done [")
+        for i in 0..payloads.len() {
+            let variant = payloads.at(i)
+            dispatch.push(" i64 ")
+            dispatch.pushFormat(variant)
+            dispatch.push(", label %")
+            dispatch.push(base)
+            dispatch.push(".variant.")
+            dispatch.pushFormat(variant)
+        }
+        dispatch.push(" ]")
+        self.emitIndented(dispatch.view())
+        for i in 0..payloads.len() {
+            let variant = payloads.at(i)
+            var suffix = String.from(".variant.")
+            suffix.pushFormat(variant)
+            self.aggregateLabel(base, suffix.view())
+            var hash = String.from(initial.view())
+            let count = self.hir.decl(declId).variants.at(variant).fields.len()
+            for j in 0..count {
+                let fieldType = self.variantFieldTypeConcrete(typeId, variant, j)
+                let fieldTy = self.typeString(fieldType)
+                let offset = self.enumPayloadFieldOffset(typeId, variant, j)
+                let field = self.emitCmpPayloadField(storage.view(), fieldTy.view(), offset)
+                let child = self.emitValueHash(field.view(), fieldType, span)
+                hash = self.combineHash(hash.view(), child.view())
+            }
+            self.storeAggregateValue("i64", hash.view(), result.view())
+            self.aggregateBranch(base, ".done")
+        }
+        self.aggregateLabel(base, ".done")
+        return self.endHashStorage(stack.view(), result.view())
+    }
+}

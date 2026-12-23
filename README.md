@@ -36,7 +36,7 @@ example removePrefix {
 | 目录 | 说明 |
 | --- | --- |
 | `compiler/` | 编译器源码（包名 `zeno`，63 个 `.zn` 文件），直出文本 LLVM IR 并调用 `clang` 链接 |
-| `runtime/` | 宿主运行时（包名 `runtime`，28 个 `.zn` 文件，含 `sys/` 适配层，导出 81 个 `runtime.<mod>.<name>` 符号） |
+| `runtime/` | 宿主运行时（包名 `runtime`，含 `sys/` 适配层，导出 83 个 `runtime.<mod>.<name>` 符号） |
 | `lib/zeno/` | 内建标准库（`core` / `alloc` / `std`） |
 | `tests/` | `tests/spec/` 规格测试集与 `tests/runtime/` 运行时 ABI 烟雾测试；各包同级 `tests/` 存放包级黑盒测试 |
 | `examples/` | 可执行语言示例 |

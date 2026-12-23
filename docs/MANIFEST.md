@@ -54,7 +54,8 @@ dependencyTrust = false
 
 - `panic.strategy` 支持 `abort`、`trap`、`handler`。`unwind` 需要独立的展开和清理支持，未支持时报告 E9003，不能静默改为终止。`panic.stack` 取 `none`、`addresses` 或 `symbols`，符号化需要目标支持。仅在失败路径收集位置和堆栈。
 - `oom.strategy` 支持 `abort`、`trap`、`handler` 或 `panic`。选择 `panic` 时分配失败计入可能 panic。可恢复分配 API 返回错误，不触发全局 OOM 策略。
-- `handler` 需要对应 `panic.handler` 或 `oom.handler`，必须解析为匹配负载并返回 `Never` 的函数，且不能递归触发同一失败。显式终止不展开栈。
+- `handler` 在根包内按模块路径解析函数名，可写完整包名前缀。panic 处理函数签名是 `fun(info: core.panic.PanicInfo) -> Never`，OOM 处理函数签名是 `fun(layout: core.alloc.Layout) -> Never`。处理函数不能泛型化，也不能递归触发同一失败。显式终止不展开栈。
+- `PanicInfo.stack()` 提供失败路径捕获的至多 32 帧。Hosted 目标支持地址；Darwin 和 Linux 的 `symbols` 还会查询宿主加载器可见的名称，无法解析时仍保留地址。非 Hosted 的自定义处理器不调用宿主栈采集器。`none` 不捕获和输出堆栈；OOM 的 Abort 诊断也遵循此设置。
 
 ## 授权
 

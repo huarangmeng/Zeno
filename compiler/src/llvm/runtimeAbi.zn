@@ -10,6 +10,13 @@ use zeno.llvm.state.{LlvmEmitter, hexUpperChar, llvmGlobalRef, noStringIndex}
 use zeno.mir.{MirFnId, MirLocalId, MirLocalKind, noMirFn}
 
 impl LlvmEmitter {
+    pub fun panicStackPolicy(self) -> U32 {
+        match self.options.panicStack {
+            .None => return 1
+            .Addresses => return 2
+            .Symbols => return 3
+        }
+    }
     pub fun collectStringLiterals(mut self) {
         self.exprStringIndex.clear()
         for i in 0..self.hir.exprs.len() {
@@ -184,10 +191,12 @@ impl LlvmEmitter {
     }
 
     pub fun runtimeDeclarationLines(mut self) {
-        let lines: Array<Text, 50> = [
+        let lines: Array<Text, 52> = [
             "declare ptr @runtime.alloc.allocate(i64, i64)",
             "declare void @runtime.alloc.deallocate(ptr, i64, i64)",
             "declare ptr @runtime.alloc.reallocate(ptr, i64, i64, i64, i64)",
+            "declare ptr @runtime.alloc.allocatePages(i64, i64)",
+            "declare void @runtime.alloc.deallocatePages(ptr)",
             "declare void @runtime.panic.abort(ptr)",
             "declare void @runtime.panic.trap(ptr)",
             "declare void @runtime.panic.oomAbort(ptr)",
@@ -239,8 +248,11 @@ impl LlvmEmitter {
         for i in 0..lines.len() {
             let line = lines[i]
             let symName = LlvmEmitter.declLineSymbolName(line)
-            if symName.len() > 0 && self.symbolIsDefinedExport(symName) {
-                continue
+            if symName.len() > 0 {
+                if self.symbolIsDefinedExport(symName) || self.symbolAlreadyDeclared(symName) {
+                    continue
+                }
+                self.declaredSymbols.push(String.from(symName))
             }
             self.headerOut.push(line)
             self.headerOut.push("\n")
@@ -249,8 +261,9 @@ impl LlvmEmitter {
     }
 
     pub fun runtimeHostOsDeclarationLines(mut self) {
-        let lines: Array<Text, 31> = [
+        let lines: Array<Text, 32> = [
             "declare void @runtime.io.bufferFree(ptr)",
+            "declare i32 @runtime.io.readStdin(ptr, i64, ptr)",
             "declare i32 @runtime.io.writeStdout({{ ptr, i64 }}, ptr)",
             "declare i32 @runtime.io.writeStderr({{ ptr, i64 }}, ptr)",
             "declare i32 @runtime.io.fileOpen({{ ptr, i64 }}, ptr)",
@@ -285,17 +298,24 @@ impl LlvmEmitter {
         for i in 0..lines.len() {
             let line = lines[i]
             let symName = LlvmEmitter.declLineSymbolName(line)
-            if symName.len() > 0 && self.symbolIsDefinedExport(symName) {
-                continue
+            if symName.len() > 0 {
+                if self.symbolIsDefinedExport(symName) || self.symbolAlreadyDeclared(symName) {
+                    continue
+                }
+                self.declaredSymbols.push(String.from(symName))
             }
             self.headerOut.push(line)
             self.headerOut.push("\n")
         }
         self.headerOut.push("\n")
-        self.headerOut.push("@zeno.panic.info = private constant ")
-        self.headerOut.push("{{ i32, i32, {{ ptr, i64 }}, ")
-        self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} }} ")
-        self.headerOut.push("{{ i32 1, i32 0, {{ ptr, i64 }} zeroinitializer, ")
+        self.headerOut.push("%zeno.panic.info = type {{ i32, i32, {{ ptr, i64 }}, ")
+        self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} }}\n")
+        self.headerOut.push("%zeno.oom.info = type {{ i32, i32, {{ i64, i64 }}, ")
+        self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} }}\n")
+        self.headerOut.push("@zeno.panic.info = private constant %zeno.panic.info ")
+        self.headerOut.push("{{ i32 1, i32 ")
+        self.headerOut.pushFormat(self.panicStackPolicy())
+        self.headerOut.push(", {{ ptr, i64 }} zeroinitializer, ")
         self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} zeroinitializer }}\n\n")
     }
 
@@ -353,15 +373,13 @@ impl LlvmEmitter {
             }
             if func.isExtern || !func.hasBody {
                 let symbol = self.functionSymbolOfHir(func.id)
-                if symbol.view().startsWith("runtime.") {
-                    continue
-                }
                 if self.symbolIsDefinedExport(symbol.view()) || self.symbolAlreadyDeclared(symbol.view()) {
                     continue
                 }
                 let ref = llvmGlobalRef(symbol.view())
                 var line = String.from("declare ")
-                var retText = self.returnTypeString(func.returnType)
+                let directC = self.usesDirectCAbi(func.id)
+                var retText = if directC { self.directCAbiReturnType(func.returnType) } else { self.returnTypeString(func.returnType) }
                 if self.hirReturnsPointer(func.id) {
                     retText = String.from("ptr")
                 }
@@ -380,7 +398,7 @@ impl LlvmEmitter {
                     if passByPtr {
                         line.push("ptr")
                     } else {
-                        let paramType = self.typeString(param.typeId)
+                        let paramType = if directC { self.directCAbiParameterType(param.typeId) } else { self.typeString(param.typeId) }
                         line.push(paramType.view())
                     }
                 }
@@ -413,6 +431,14 @@ impl LlvmEmitter {
             return self.staticZeroToken(targetType)
         }
         let expr = self.hir.expr(exprId)
+        if expr.kind == .Call && expr.callKind == .Builtin {
+            match expr.builtinOp {
+                .SizeOf => return self.sizeOfToken(expr.targetType)
+                .AlignOf => return self.alignOfToken(expr.targetType)
+                .OffsetOf => return self.offsetOfToken(expr.targetType, expr.indexValue)
+                _ => {}
+            }
+        }
         if expr.kind == HirExprKind.Call && expr.args.len() == 1 &&
             (expr.name.view() == "new" || expr.name.view().endsWith(".new")) {
             return self.staticConstInitToken(expr.args.at(0), targetType)
@@ -451,7 +477,7 @@ impl LlvmEmitter {
                 return self.scalarToValueString(0 -% inner.literal.intValue)
             }
             if inner.kind == HirExprKind.Literal && inner.literal.kind == .Float {
-                return self.floatToValueString(0.0 - inner.literal.floatValue)
+                return self.floatToValueString(-inner.literal.floatValue)
             }
         }
         return self.staticZeroToken(targetType)

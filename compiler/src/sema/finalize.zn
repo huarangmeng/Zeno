@@ -5,14 +5,63 @@
 use core.traits.Ordering
 use std.time.Instant
 use zeno.diag.sortDiagnostics
-use zeno.hir.{ResolvedPackage, SemaOptions, SemaResult, emptyPublicApiSummary, noHirFn}
+use zeno.hir.{
+    HirAbi, HirAccessMode, HirFnId, ResolvedPackage, SemaOptions, SemaResult,
+    effectAllocates, effectMayPanic, effectOom, emptyPublicApiSummary, noHirFn,
+}
+use zeno.manifest.{OomStrategy, PanicStrategy}
 use zeno.sema.canonicalSummary.buildPublicApiSummary
+use zeno.sema.comparisonEffects.recordComparisonEffects
 use zeno.sema.contracts.checkContracts
 use zeno.sema.effects.propagateAndCheckEffects
 use zeno.sema.expr.lowerPendingConsts
 use zeno.sema.mono.processMonomorphizationQueue
 use zeno.sema.state.{BodyReuse, SemaState}
-use zeno.sema.typeOps.materializeGenericMemberTypes
+use zeno.sema.support.semaError
+use zeno.sema.types.{declOfNamedType, isNeverType}
+
+fun resolveFailureHandler(mut state: SemaState, package: ResolvedPackage, path: Text,
+    payload: Text, panicHandler: Bool) -> HirFnId {
+    var qualified = String.from(package.rootPackage.view())
+    qualified.push(".")
+    qualified.push(path)
+    for i in 0..state.hir.functions.len() {
+        let fnItem = state.hir.function(i)
+        if fnItem.moduleId >= package.modules.len() ||
+            package.modules.at(fnItem.moduleId).packageName.view() != package.rootPackage.view() ||
+            (fnItem.qualifiedName.view() != path && fnItem.qualifiedName.view() != qualified.view()) ||
+            fnItem.isMethod || fnItem.symbolId >= package.symbols.len() {
+            continue
+        }
+        let span = fnItem.span
+        var valid = false
+        if fnItem.hasBody && !fnItem.isAsync && !fnItem.isExtern && fnItem.abi == HirAbi.Zeno &&
+            fnItem.genericParams.len() == 0 && isNeverType(state, fnItem.returnType) &&
+            fnItem.params.len() == 1 && fnItem.params.at(0).access == HirAccessMode.Read {
+            let decl = declOfNamedType(state, fnItem.params.at(0).typeId)
+            valid = decl < state.hir.decls.len() && state.hir.decl(decl).qualifiedName.view() == payload
+        }
+        if !valid {
+            semaError(mut state, .TypeMismatch,
+                "failure handler must be a non-generic Zeno function taking the configured payload by value and returning Never",
+                "type", span)
+            return noHirFn
+        }
+        let bits = fnItem.effects
+        let forbidden = if panicHandler { effectMayPanic } else { effectOom | effectAllocates }
+        if (bits & forbidden) != 0 {
+            semaError(mut state, .TypeMismatch, "failure handler can recursively trigger the same failure",
+                "effect", span)
+            return noHirFn
+        }
+        return i
+    }
+    var message = String.from("failure handler not found in the root package: ")
+    message.push(path)
+    let span = state.hir.span
+    semaError(mut state, .UndefinedName, message.view(), "type", span)
+    return noHirFn
+}
 
 pub fun sortSemaDiagnostics(mut state: SemaState, package: ResolvedPackage) {
     sortDiagnostics(mut state.diagnostics, package.files)
@@ -58,7 +107,6 @@ pub fun completePackage(move prepared: SemaState, package: ResolvedPackage, opti
     }
     let monoStart = Instant.now()
     processMonomorphizationQueue(mut state, package)
-    materializeGenericMemberTypes(mut state)
     state.timings.monoNanos = monoStart.elapsed().nanos
     var instances: USize = 0
     for i in 0..state.monoFnIds.len() {
@@ -78,7 +126,18 @@ pub fun completePackage(move prepared: SemaState, package: ResolvedPackage, opti
         state.timings.checkedBodies = state.pendingBodies.len() - reused
     }
     let effectsStart = Instant.now()
+    recordComparisonEffects(mut state)
     propagateAndCheckEffects(mut state, package)
+    if package.rootManifest.panic.strategy == PanicStrategy.Handler {
+        let id = resolveFailureHandler(mut state, package, package.rootManifest.panic.handler.view(),
+            "core.panic.PanicInfo", true)
+        state.hir.panicHandler = id
+    }
+    if package.rootManifest.oom.strategy == OomStrategy.Handler {
+        let id = resolveFailureHandler(mut state, package, package.rootManifest.oom.handler.view(),
+            "core.alloc.Layout", false)
+        state.hir.oomHandler = id
+    }
     state.timings.effectsNanos = effectsStart.elapsed().nanos
     let contractStart = Instant.now()
     checkContracts(mut state, package)

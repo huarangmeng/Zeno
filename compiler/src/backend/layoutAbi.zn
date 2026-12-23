@@ -2,6 +2,7 @@
 // LLVM type mapping and data layout calculation.
 // ============================================================================
 
+use zeno.diag.{Span, makeError}
 use zeno.hir.{
     HirBuiltinTypeRole, HirDecl, HirDeclId, HirDeclKind, HirFnId, HirGenericArgKind,
     HirLayoutKind, HirPrimitiveKind, HirTypeId, HirTypeKind, noHirDecl, noHirFn, noHirType,
@@ -12,7 +13,115 @@ use zeno.llvm.state.{
 }
 use zeno.mir.MirPlace
 
+// LLVM represents layout sizes in bits using U64. Keep the byte size
+// convertible to bits and propagate a sentinel for an unrepresentable layout.
+const maxObjectBytes: USize = 2305843009213693951
+const invalidObjectSize: USize = 2305843009213693952
+
+pub fun addLayoutSize(left: USize, right: USize) -> USize {
+    if right > maxObjectBytes || left > maxObjectBytes - right {
+        return invalidObjectSize
+    }
+    return left + right
+}
+
+fun multiplyLayoutSize(size: USize, count: USize) -> USize {
+    if size > maxObjectBytes || (size != 0 && count > maxObjectBytes / size) {
+        return invalidObjectSize
+    }
+    return size * count
+}
+
+pub fun alignLayoutSize(size: USize, alignment: USize) -> USize {
+    if alignment <= 1 {
+        return size
+    }
+    let remainder = size % alignment
+    if remainder == 0 {
+        return size
+    }
+    return addLayoutSize(size, alignment - remainder)
+}
+
 impl LlvmEmitter {
+    pub fun requireObjectLayout(mut self, size: USize, span: Span) -> Bool {
+        if size <= maxObjectBytes {
+            return true
+        }
+        self.diagnostics.push(makeError(.InvalidLayout,
+            "object byte size exceeds the supported layout range", "codegen", "layout", span))
+        return false
+    }
+
+    pub fun validateObjectLayouts(mut self) -> Bool {
+        for i in 0..self.hir.types.len() {
+            let ty = self.hir.typeAt(i)
+            if ty.kind != .Array && ty.kind != .Tuple && ty.kind != .Named {
+                continue
+            }
+            let span = ty.span
+            let size = self.typeSize(i)
+            if !self.requireObjectLayout(size, span) {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fun usesDirectCAbi(self, fnId: HirFnId) -> Bool {
+        return fnId != noHirFn && fnId < self.hir.functions.len() &&
+            self.hir.function(fnId).abi == .C
+    }
+
+    // LLVM's default IR signature does not imply the narrow integer extension
+    // used by a C compiler. Keep definitions, declarations and calls in sync.
+    pub fun cAbiExtension(self, typeId: HirTypeId) -> Text {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || resolved >= self.hir.types.len() {
+            return ""
+        }
+        let ty = self.hir.typeAt(resolved)
+        if ty.kind != .Primitive {
+            return ""
+        }
+        if ty.primitive == .Bool {
+            return "zeroext"
+        }
+        let triple = self.options.targetTriple.view()
+        if triple != "aarch64-apple-darwin" && triple != "x86_64-unknown-linux-gnu" {
+            return ""
+        }
+        if ty.primitive == .I8 || ty.primitive == .I16 {
+            return "signext"
+        }
+        if ty.primitive == .U8 || ty.primitive == .U16 {
+            return "zeroext"
+        }
+        return ""
+    }
+
+    pub fun directCAbiReturnType(self, typeId: HirTypeId) -> String {
+        let extension = self.cAbiExtension(typeId)
+        let result = self.returnTypeString(typeId)
+        if extension.len() == 0 {
+            return move result
+        }
+        var text = String.from(extension)
+        text.push(" ")
+        text.push(result.view())
+        return move text
+    }
+
+    pub fun directCAbiParameterType(self, typeId: HirTypeId) -> String {
+        var text = self.typeString(typeId)
+        let extension = self.cAbiExtension(typeId)
+        if extension.len() != 0 {
+            text.push(" ")
+            text.push(extension)
+        }
+        return move text
+    }
+
     pub fun typeContainsInferredDepth(self, typeId: HirTypeId, depth: USize) -> Bool {
         if depth > 12 || typeId == noHirType || typeId >= self.hir.types.len() {
             return false
@@ -218,9 +327,6 @@ impl LlvmEmitter {
             if name == "Thread" {
                 return .Thread
             }
-            if name == "ArenaAllocator" {
-                return .ArenaAllocator
-            }
             if name == "TaskGroup" {
                 return .TaskGroup
             }
@@ -254,15 +360,14 @@ impl LlvmEmitter {
                 name == "CStr" || name == "CHandle" {
                 return String.from("ptr")
             }
-            if name == "Interior" || name == "Atomic" {
+            if decl.qualifiedName.view() == "core.mem.Interior" || name == "Atomic" {
                 let inner = self.containerElementType(typeId)
                 if inner != noHirType {
                     return self.typeString(inner)
                 }
                 return String.from("i64")
             }
-            if name == "Command" || name == "ArenaAllocator" ||
-                name == "ArenaRef" {
+            if name == "Command" {
                 return String.from("ptr")
             }
             if decl.name.view() == "ThreadHandle" {
@@ -281,11 +386,21 @@ impl LlvmEmitter {
         }
         match decl.builtinRole {
             .Text | .Slice | .MutSlice => return String.from("{{ ptr, i64 }}")
-            .Vec | .Buffer => return String.from(vectorLlvm)
-            .Box => return String.from(boxLlvm)
+            .Vec | .Buffer => {
+                // A bridge compiler can still build against the old bodyless Vec.
+                // Source Vec uses its declared fields, including the allocator handle.
+                if decl.fields.len() == 0 {
+                    return String.from(vectorLlvm)
+                }
+            }
+            .Box => {
+                if decl.fields.len() == 0 {
+                    return String.from(boxLlvm)
+                }
+            }
             .Shared => return String.from("{{ ptr }}")
             .Mutex | .MutexGuard => return String.from("{{ ptr, ptr }}")
-            .File | .Thread | .TaskGroup | .ArenaAllocator => return String.from("ptr")
+            .File | .Thread | .TaskGroup => return String.from("ptr")
             .Option | .Result => {
                 if decl.variants.len() > 0 {
                     var out = String.from("%zeno.e.")
@@ -374,6 +489,28 @@ impl LlvmEmitter {
         return self.typeAlignDepth(typeId, 0)
     }
 
+    pub fun sizeOfToken(self, typeId: HirTypeId) -> String {
+        var token = String.withCapacity(24)
+        token.pushFormat(self.typeSize(typeId))
+        return move token
+    }
+
+    pub fun alignOfToken(self, typeId: HirTypeId) -> String {
+        var token = String.withCapacity(24)
+        token.pushFormat(self.typeAlign(typeId))
+        return move token
+    }
+
+    pub fun offsetOfToken(self, typeId: HirTypeId, index: USize) -> String {
+        let queried = self.typeString(typeId)
+        var token = String.from("ptrtoint (ptr getelementptr (")
+        token.push(queried.view())
+        token.push(", ptr null, i32 0, i32 ")
+        token.pushFormat(index)
+        token.push(") to i64)")
+        return move token
+    }
+
     pub fun typeSizeDepth(self, typeId: HirTypeId, depth: USize) -> USize {
         if depth > 8 {
             return 8
@@ -410,15 +547,15 @@ impl LlvmEmitter {
                 if elemAlign > maxAlign {
                     maxAlign = elemAlign
                 }
-                offset = alignUp(offset, elemAlign)
-                offset += self.typeSizeDepth(elem, depth + 1)
+                offset = alignLayoutSize(offset, elemAlign)
+                offset = addLayoutSize(offset, self.typeSizeDepth(elem, depth + 1))
             }
-            return alignUp(offset, maxAlign)
+            return alignLayoutSize(offset, maxAlign)
         }
         if ty.kind == HirTypeKind.Array {
             let elem = self.arrayElementType(typeId)
             let count = ty.arrayLength as USize
-            return self.typeSizeDepth(elem, depth + 1) * count
+            return multiplyLayoutSize(self.typeSizeDepth(elem, depth + 1), count)
         }
         if ty.kind == HirTypeKind.Named {
             return self.namedTypeSizeDepth(typeId, ty.declId, depth)
@@ -546,38 +683,45 @@ impl LlvmEmitter {
                 name == "CStr" || name == "CHandle" {
                 return 8
             }
-            if name == "Interior" || name == "Atomic" {
+            if decl.qualifiedName.view() == "core.mem.Interior" || name == "Atomic" {
                 let inner = self.containerElementType(typeId)
                 if inner != noHirType {
                     return self.typeSizeDepth(inner, depth + 1)
                 }
                 return 8
             }
-            if name == "Command" || name == "ArenaAllocator" ||
-                name == "ArenaRef" {
+            if name == "Command" {
                 return 8
             }
             if decl.name.view() == "ThreadHandle" {
                 return 16
             }
             if decl.name.view() == "Table" {
-                return self.tableKeyCount(typeId) * self.typeSizeDepth(self.tableValueType(typeId), depth + 1)
+                return multiplyLayoutSize(self.tableKeyCount(typeId), self.typeSizeDepth(self.tableValueType(typeId), depth + 1))
             }
         }
         match decl.builtinRole {
             .Text | .Slice | .MutSlice => return 16
-            .Vec | .Buffer => return 72
-            .Box => return 48
+            .Vec | .Buffer => {
+                if decl.fields.len() == 0 {
+                    return 72
+                }
+            }
+            .Box => {
+                if decl.fields.len() == 0 {
+                    return 48
+                }
+            }
             .Shared => return 8
             .Mutex | .MutexGuard => return 16
-            .File | .Thread | .TaskGroup | .ArenaAllocator => return 8
+            .File | .Thread | .TaskGroup => return 8
             .Option | .Result => {
                 if decl.variants.len() == 0 {
                     return 16
                 }
             }
             .Table => {
-                return self.tableKeyCount(typeId) * self.typeSizeDepth(self.tableValueType(typeId), depth + 1)
+                return multiplyLayoutSize(self.tableKeyCount(typeId), self.typeSizeDepth(self.tableValueType(typeId), depth + 1))
             }
             .None => {}
         }
@@ -607,15 +751,14 @@ impl LlvmEmitter {
                 name == "CStr" || name == "CHandle" {
                 return 8
             }
-            if name == "Interior" || name == "Atomic" {
+            if decl.qualifiedName.view() == "core.mem.Interior" || name == "Atomic" {
                 let inner = self.containerElementType(typeId)
                 if inner != noHirType {
                     return self.typeAlignDepth(inner, depth + 1)
                 }
                 return 8
             }
-            if name == "Command" || name == "ArenaAllocator" ||
-                name == "ArenaRef" || name == "ThreadHandle" {
+            if name == "Command" || name == "ThreadHandle" {
                 return 8
             }
             if decl.name.view() == "Table" {
@@ -627,7 +770,17 @@ impl LlvmEmitter {
         }
         match decl.builtinRole {
             .Text | .Slice | .MutSlice => return 8
-            .Vec | .Buffer | .Box | .Shared | .Mutex | .MutexGuard | .File | .Thread | .TaskGroup | .ArenaAllocator => return 8
+            .Vec | .Buffer => {
+                if decl.fields.len() == 0 {
+                    return 8
+                }
+            }
+            .Box => {
+                if decl.fields.len() == 0 {
+                    return 8
+                }
+            }
+            .Shared | .Mutex | .MutexGuard | .File | .Thread | .TaskGroup => return 8
             .Option | .Result => {
                 if decl.variants.len() == 0 {
                     return 8
@@ -654,40 +807,6 @@ impl LlvmEmitter {
         return 8
     }
 
-    pub fun structRawSizeDepth(self, ownerTypeId: HirTypeId, decl: HirDecl, depth: USize) -> USize {
-        let fieldCount = decl.fields.len()
-        if fieldCount == 0 {
-            return 0
-        }
-        if decl.layoutKind == HirLayoutKind.Packed {
-            var offset: USize = 0
-            for i in 0..fieldCount {
-                let fieldType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(i).typeId)
-                offset += self.typeSizeDepth(fieldType, depth + 1)
-            }
-            return offset
-        }
-        if decl.layoutKind == HirLayoutKind.Transparent {
-            let firstType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(0).typeId)
-            return self.typeSizeDepth(firstType, depth + 1)
-        }
-        var offset: USize = 0
-        var maxAlign: USize = 1
-        for i in 0..fieldCount {
-            let fieldType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(i).typeId)
-            let fieldAlign = self.typeAlignDepth(fieldType, depth + 1)
-            if fieldAlign > maxAlign {
-                maxAlign = fieldAlign
-            }
-            offset = alignUp(offset, fieldAlign)
-            offset += self.typeSizeDepth(fieldType, depth + 1)
-        }
-        if decl.alignBytes > maxAlign {
-            maxAlign = decl.alignBytes
-        }
-        return alignUp(offset, maxAlign)
-    }
-
     pub fun structSizeDepth(self, ownerTypeId: HirTypeId, decl: HirDecl, depth: USize) -> USize {
         let fieldCount = decl.fields.len()
         if fieldCount == 0 {
@@ -697,7 +816,7 @@ impl LlvmEmitter {
             var offset: USize = 0
             for i in 0..fieldCount {
                 let fieldType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(i).typeId)
-                offset += self.typeSizeDepth(fieldType, depth + 1)
+                offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, depth + 1))
             }
             return offset
         }
@@ -713,16 +832,16 @@ impl LlvmEmitter {
             if fieldAlign > maxAlign {
                 maxAlign = fieldAlign
             }
-            offset = alignUp(offset, fieldAlign)
-            offset += self.typeSizeDepth(fieldType, depth + 1)
+            offset = alignLayoutSize(offset, fieldAlign)
+            offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, depth + 1))
         }
         if decl.alignBytes > maxAlign {
             maxAlign = decl.alignBytes
         }
-        if decl.layoutKind == HirLayoutKind.CachePadded && maxAlign < 64 {
-            maxAlign = 64
+        if decl.layoutKind == HirLayoutKind.CachePadded && maxAlign < self.targetCacheLineBytes() {
+            maxAlign = self.targetCacheLineBytes()
         }
-        return alignUp(offset, maxAlign)
+        return alignLayoutSize(offset, maxAlign)
     }
 
     pub fun structAlignDepth(self, ownerTypeId: HirTypeId, decl: HirDecl, depth: USize) -> USize {
@@ -747,10 +866,17 @@ impl LlvmEmitter {
         if decl.alignBytes > maxAlign {
             maxAlign = decl.alignBytes
         }
-        if decl.layoutKind == HirLayoutKind.CachePadded && maxAlign < 64 {
-            maxAlign = 64
+        if decl.layoutKind == HirLayoutKind.CachePadded && maxAlign < self.targetCacheLineBytes() {
+            maxAlign = self.targetCacheLineBytes()
         }
         return maxAlign
+    }
+
+    fun targetCacheLineBytes(self) -> USize {
+        if self.options.targetTriple.view() == "aarch64-apple-darwin" {
+            return 128
+        }
+        return 64
     }
 
     pub fun enumPayloadAlignDepth(self, decl: HirDecl, depth: USize) -> USize {
@@ -775,8 +901,8 @@ impl LlvmEmitter {
             for f in 0..variant.fields.len() {
                 let fieldType = variant.fields.at(f).typeId
                 let fieldAlign = self.typeAlignDepth(fieldType, depth + 1)
-                offset = alignUp(offset, fieldAlign)
-                offset += self.typeSizeDepth(fieldType, depth + 1)
+                offset = alignLayoutSize(offset, fieldAlign)
+                offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, depth + 1))
             }
             if offset > maxSize {
                 maxSize = offset
@@ -883,8 +1009,8 @@ impl LlvmEmitter {
                     continue
                 }
                 let fieldAlign = self.typeAlignDepth(fieldType, 1)
-                offset = alignUp(offset, fieldAlign)
-                offset += self.typeSizeDepth(fieldType, 1)
+                offset = alignLayoutSize(offset, fieldAlign)
+                offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, 1))
             }
             if offset > maxSize {
                 maxSize = offset
@@ -908,7 +1034,7 @@ impl LlvmEmitter {
         if alignedPayload > totalAlign {
             totalAlign = alignedPayload
         }
-        return alignUp(payloadOffset + payloadSize, totalAlign)
+        return alignLayoutSize(addLayoutSize(payloadOffset, payloadSize), totalAlign)
     }
 
     pub fun enumPayloadBaseOffsetForType(self, enumTypeId: HirTypeId) -> USize {
@@ -937,15 +1063,15 @@ impl LlvmEmitter {
             let fieldType = self.variantFieldTypeConcrete(resolved, variantIndex, i)
             if fieldType != noHirType {
                 let fieldAlign = self.typeAlignDepth(fieldType, 1)
-                offset = alignUp(offset, fieldAlign)
-                offset += self.typeSizeDepth(fieldType, 1)
+                offset = alignLayoutSize(offset, fieldAlign)
+                offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, 1))
             }
             i += 1
         }
         if fieldIndex < variant.fields.len() {
             let fieldType = self.variantFieldTypeConcrete(resolved, variantIndex, fieldIndex)
             if fieldType != noHirType {
-                offset = alignUp(offset, self.typeAlignDepth(fieldType, 1))
+                offset = alignLayoutSize(offset, self.typeAlignDepth(fieldType, 1))
             }
         }
         return offset
@@ -963,7 +1089,7 @@ impl LlvmEmitter {
         if alignedPayload > totalAlign {
             totalAlign = alignedPayload
         }
-        return alignUp(payloadOffset + payloadSize, totalAlign)
+        return alignLayoutSize(addLayoutSize(payloadOffset, payloadSize), totalAlign)
     }
 
     pub fun typeAnnotationFor(self, typeId: HirTypeId) -> String {
@@ -1133,39 +1259,13 @@ impl LlvmEmitter {
             self.headerOut.push(" ")
             self.headerOut.pushChar('}')
             self.headerOut.push(">")
-        } else if decl.layoutKind == HirLayoutKind.CachePadded {
-            let rawSize = self.structRawSizeDepth(typeId, decl, 0)
-            var remainder = rawSize % 64
-            var pad: USize = 0
-            if remainder != 0 {
-                pad = 64 - remainder
-            }
-            self.headerOut.pushChar('{')
-            self.headerOut.push(" ")
-            self.headerOut.push(fields.view())
-            if pad > 0 {
-                self.headerOut.push(", [")
-                self.headerOut.pushFormat(pad)
-                self.headerOut.push(" x i8]")
-            }
-            self.headerOut.push(" ")
-            self.headerOut.pushChar('}')
-        } else if decl.layoutKind == HirLayoutKind.Transparent {
-            self.headerOut.pushChar('{')
-            self.headerOut.push(" ")
-            if decl.fields.len() > 0 {
-                let concreteFirst = self.fieldTypeConcrete(typeId, decl.fields.at(0).typeId)
-                let firstType = self.typeString(concreteFirst)
-                self.headerOut.push(firstType.view())
-            } else {
-                self.headerOut.push("{{}}")
-            }
-            self.headerOut.push(" ")
-            self.headerOut.pushChar('}')
         } else {
             self.headerOut.pushChar('{')
             self.headerOut.push(" ")
             self.headerOut.push(fields.view())
+            if decl.layoutKind == HirLayoutKind.CachePadded {
+                self.appendLlvmAlignmentField(self.targetCacheLineBytes())
+            }
             self.headerOut.push(" ")
             self.headerOut.pushChar('}')
         }
@@ -1174,6 +1274,14 @@ impl LlvmEmitter {
         self.headerOut.push(" size ")
         self.headerOut.pushFormat(self.structSizeDepth(typeId, decl, 0))
         self.headerOut.push("\n")
+    }
+
+    // A zero-length array raises the LLVM type's ABI alignment without adding
+    // a source field. That also aligns this type inside aggregates and arrays.
+    fun appendLlvmAlignmentField(mut self, bytes: USize) {
+        self.headerOut.push(", [0 x <")
+        self.headerOut.pushFormat(bytes)
+        self.headerOut.push(" x i8>]")
     }
 
     pub fun emitEnumTypeDefinition(mut self, decl: HirDecl, typeId: HirTypeId) {
@@ -1186,7 +1294,7 @@ impl LlvmEmitter {
         let payloadBase = alignUp(8, alignedPayload)
         let padBytes = payloadBase - 8
         let totalSize = self.enumSizeForType(typeId)
-        let bodyEnd = payloadBase + payloadSize
+        let bodyEnd = addLayoutSize(payloadBase, payloadSize)
         var tailPad: USize = 0
         if totalSize > bodyEnd {
             tailPad = totalSize - bodyEnd
@@ -1206,6 +1314,9 @@ impl LlvmEmitter {
             self.headerOut.push(", [")
             self.headerOut.pushFormat(tailPad)
             self.headerOut.push(" x i8]")
+        }
+        if alignedPayload > 8 {
+            self.appendLlvmAlignmentField(alignedPayload)
         }
         self.headerOut.push(" }} ; tag + payload align ")
         self.headerOut.pushFormat(alignedPayload)

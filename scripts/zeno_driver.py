@@ -310,6 +310,8 @@ def relink(cache, plan, clang, target, dest, runtime):
     if runtime:
         flags.append(runtime)
     flags.append("-pthread")
+    if "linux" in target:
+        flags.extend(["-ldl", "-lm"])
     if info.get("link") != fingerprint([clang, *flags]):
         return False
     dest.parent.mkdir(parents=True, exist_ok=True)

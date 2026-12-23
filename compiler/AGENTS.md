@@ -27,7 +27,7 @@ main.zn (CLI 解析与分发)
 | 文件 | 职责 | 关键导出 |
 | --- | --- | --- |
 | `main.zn` | CLI 参数解析与子命令分发（`check`/`build`/`test`/`api`/`manifest-check`/`package-check`/`layout-check`/`incremental-check`） | `main` |
-| `diag.zn` | `FileTable`、`Span`、`Diagnostic`、`ErrorCode`（`E0001`–`E9003`）、文本/JSON Lines 渲染与稳定排序 | `makeError`, `sortDiagnostics`, `diagnosticToJson` |
+| `diag.zn` | `FileTable`、`Span`、`Diagnostic`、`ErrorCode`、文本/JSON Lines 渲染与稳定排序 | `makeError`, `sortDiagnostics`, `diagnosticToJson` |
 | `toml.zn` | 独立零依赖 TOML 解析器（供 `manifest`/`dependencyGraph`/`cli` 共用） | `parseToml`, `TomlDocument` |
 | `manifest.zn` | `Zeno.toml` 校验（target triple/profile、分配器、panic/oom、`[trust]`） | `parseManifestFile`, `Manifest` |
 | `lex.zn` | UTF-8 词法分析器（字节/行/列位置、字符串插值切分、`//!`/`///` 文档注释） | `lexSource`, `TokenKind` |
@@ -85,7 +85,7 @@ main.zn (CLI 解析与分发)
 | `E0801`–`E0803` | `sema` (const) | 非法 `static` 初始化、编译期求值失败、非法 `const` 操作 |
 | `E0901`–`E0902` | `lowerMir` / `llvm` / `cli` | MIR 验证失败、代码生成或 `clang` 工具链失败 |
 | `E1001`–`E1004` | `manifest` / `package` | 未知字段、非法配置、包身份不匹配、非法依赖路径 |
-| `E9001`–`E9003` | staged（自举后项） | `async` 降级（`E9001`）、远程依赖（`E9002`）、`panic=unwind`（`E9003`） |
+| `E9001`–`E9008` | staged（自举后项） | `async` 降级、远程依赖、`panic=unwind`、字符串插值降级、未接通的线程与任务操作、失败入口函数值、C 包装生成、自动派生调试输出 |
 
 ## 4. 架构不变量与高频避坑点
 

@@ -3,6 +3,9 @@
 //! String interpolation `{value}` invokes [Format.format] and `{value:debug}` invokes
 //! [Debug.debug], writing directly to the caller's [FormatSink] without intermediate allocation.
 
+use core.raw.{addressOfMut, constPtrAdd, ptrCast, ptrReadMut, sliceAsPtr, textFromRawParts}
+use core.decimalFloat.{assembleBinary64, formatSubnormal64}
+
 /// Error returned when a [FormatSink] fails to accept formatted output.
 @Derive(Eq, Debug)
 pub copy enum FormatError {
@@ -28,8 +31,340 @@ pub interface Format {
 
 /// Diagnostic formatting used by `{value:debug}` interpolation.
 ///
-/// May be generated automatically on structs and enums via `@Derive(Debug)`.
+/// The interface permits the effects of writing to any [FormatSink].
+/// Automatic implementations for structs and enums are reserved for `@Derive(Debug)`.
 pub interface Debug {
     /// Writes a debug representation of `self` to `sink`.
+    @May(IO, Alloc, Block)
     fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError>
+}
+
+impl Format for Text {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return sink.writeText(self)
+    }
+}
+
+impl Format for Bool {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        if self {
+            return sink.writeText("true")
+        }
+        return sink.writeText("false")
+    }
+}
+
+impl Format for Unit {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return sink.writeText("()")
+    }
+}
+
+impl Format for Char {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        let code = self.toU32()
+        var buffer: Array<U8, 4> = [0, 0, 0, 0]
+        var count: USize = 1
+        if code < 0x80 {
+            buffer[0] = U8.truncate(code)
+        } else if code < 0x800 {
+            buffer[0] = U8.truncate(0xC0 | (code >> 6))
+            count = 2
+        } else if code < 0x10000 {
+            buffer[0] = U8.truncate(0xE0 | (code >> 12))
+            count = 3
+        } else {
+            buffer[0] = U8.truncate(0xF0 | (code >> 18))
+            count = 4
+        }
+        if count > 1 {
+            buffer[count -% 1] = U8.truncate(0x80 | (code & 0x3F))
+        }
+        if count > 2 {
+            buffer[count -% 2] = U8.truncate(0x80 | ((code >> 6) & 0x3F))
+        }
+        if count > 3 {
+            buffer[1] = U8.truncate(0x80 | ((code >> 12) & 0x3F))
+        }
+        return sink.writeText(textFromRawParts(sliceAsPtr(buffer.view()), count))
+    }
+}
+
+// The host formatter writes into this fixed-size caller-owned buffer.
+fun formatFloat64(value: F64, mut buffer: Array<U8, 128>) -> USize
+
+fun writeNonfiniteFloat<S: FormatSink>(negative: Bool, isInfinity: Bool, mut sink: S) -> Result<Unit, FormatError> {
+    // NaN's sign and payload are omitted from the textual representation.
+    if !isInfinity {
+        return sink.writeText("nan")
+    }
+    if negative {
+        return sink.writeText("-inf")
+    }
+    return sink.writeText("inf")
+}
+
+fun writeFloat<S: FormatSink>(value: F64, mut sink: S) -> Result<Unit, FormatError> {
+    var stored = value
+    let bits = ptrReadMut::<U64>(ptrCast::<F64, U64>(addressOfMut::<F64>(mut stored)))
+    let exponent = (bits >> 52) & 0x7FF
+    let fraction = bits & 0xFFFFFFFFFFFFF
+    if exponent == 0x7FF {
+        return writeNonfiniteFloat((bits >> 63) != 0, fraction == 0, mut sink)
+    }
+    var buffer: Array<U8, 128> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let length = if exponent == 0 && fraction != 0 {
+        formatSubnormal64(fraction, (bits >> 63) != 0, mut buffer)
+    } else {
+        formatFloat64(value, mut buffer)
+    }
+    if length == 0 || length >= buffer.len() {
+        return Err(.SinkFailed)
+    }
+    return sink.writeText(textFromRawParts(sliceAsPtr(buffer.view()), length))
+}
+
+impl Format for F32 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        var stored = self
+        let bits = ptrReadMut::<U32>(ptrCast::<F32, U32>(addressOfMut::<F32>(mut stored)))
+        let exponent = (bits >> 23) & 0xFF
+        let fraction = bits & 0x7FFFFF
+        if exponent == 0xFF {
+            // Classify before widening: converting a signaling NaN can raise FE_INVALID.
+            return writeNonfiniteFloat((bits >> 31) != 0, fraction == 0, mut sink)
+        }
+        if exponent == 0 && fraction != 0 {
+            let widened = assembleBinary64(fraction as U64, -149)
+            return writeFloat(if (bits >> 31) != 0 { -widened } else { widened }, mut sink)
+        }
+        return writeFloat(self as F64, mut sink)
+    }
+}
+
+impl Format for F64 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeFloat(self, mut sink)
+    }
+}
+
+fun writeSignedDecimal<S: FormatSink>(value: I64, mut sink: S) -> Result<Unit, FormatError> {
+    if value < 0 {
+        sink.writeText("-")?
+        // Shift the minimum signed value by one before negating it.
+        let magnitude = (0 -% (value +% 1)) as U64
+        return writeUnsignedDecimal(magnitude +% 1, mut sink)
+    }
+    return writeUnsignedDecimal(value as U64, mut sink)
+}
+
+fun writeUnsignedDecimal<S: FormatSink>(value: U64, mut sink: S) -> Result<Unit, FormatError> {
+    var buffer: Array<U8, 20> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var remaining = value
+    var first: USize = 20
+    loop {
+        first -%= 1
+        buffer[first] = 48 +% U8.truncate(remaining % 10)
+        remaining /= 10
+        if remaining == 0 {
+            break
+        }
+    }
+    let base = sliceAsPtr(buffer.view())
+    return sink.writeText(textFromRawParts(constPtrAdd(base, first), 20 -% first))
+}
+
+impl Format for I8 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeSignedDecimal(self as I64, mut sink)
+    }
+}
+
+impl Format for I16 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeSignedDecimal(self as I64, mut sink)
+    }
+}
+
+impl Format for I32 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeSignedDecimal(self as I64, mut sink)
+    }
+}
+
+impl Format for I64 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeSignedDecimal(self, mut sink)
+    }
+}
+
+impl Format for ISize {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeSignedDecimal(self as I64, mut sink)
+    }
+}
+
+impl Format for U8 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeUnsignedDecimal(self as U64, mut sink)
+    }
+}
+
+impl Format for U16 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeUnsignedDecimal(self as U64, mut sink)
+    }
+}
+
+impl Format for U32 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeUnsignedDecimal(self as U64, mut sink)
+    }
+}
+
+impl Format for U64 {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeUnsignedDecimal(self, mut sink)
+    }
+}
+
+impl Format for USize {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeUnsignedDecimal(self as U64, mut sink)
+    }
+}
+
+impl Debug for Text {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        sink.writeText("\"")?
+        let hex = "0123456789abcdef"
+        var start: USize = 0
+        for i in 0..self.len() {
+            let byte = self.byteAt(i)
+            if byte >= 32 && byte != 127 && byte != 34 && byte != 92 {
+                continue
+            }
+            // Escaped bytes are ASCII, so both ends of the fragment are UTF-8 boundaries.
+            if start < i {
+                sink.writeText(self.slice(start, i))?
+            }
+            match byte {
+                9 => { sink.writeText("\\t")? }
+                10 => { sink.writeText("\\n")? }
+                13 => { sink.writeText("\\r")? }
+                34 => { sink.writeText("\\\"")? }
+                92 => { sink.writeText("\\\\")? }
+                _ => {
+                    let high = (byte >> 4) as USize
+                    let low = (byte & 15) as USize
+                    let escape: Array<U8, 4> = [92, 120, hex.byteAt(high), hex.byteAt(low)]
+                    sink.writeText(textFromRawParts(sliceAsPtr(escape.view()), 4))?
+                }
+            }
+            start = i +% 1
+        }
+        if start < self.len() {
+            sink.writeText(self.dropFirst(start))?
+        }
+        return sink.writeText("\"")
+    }
+}
+
+impl Debug for Bool {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for Unit {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for Char {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for F32 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for F64 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for I8 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for I16 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for I32 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for I64 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for ISize {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for U8 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for U16 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for U32 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for U64 {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
+}
+
+impl Debug for USize {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.format(mut sink)
+    }
 }

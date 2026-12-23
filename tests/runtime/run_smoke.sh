@@ -31,11 +31,14 @@ for symbol in \
     runtime.alloc.allocate \
     runtime.alloc.deallocate \
     runtime.alloc.reallocate \
+    runtime.alloc.allocatePages \
+    runtime.alloc.deallocatePages \
     runtime.alloc.collectionDefault \
     runtime.panic.abort \
     runtime.panic.trap \
     runtime.panic.oomAbort \
     runtime.panic.oomTrap \
+    runtime.panic.captureStack \
     runtime.thread.spawn \
     runtime.thread.join \
     runtime.thread.detach \
@@ -51,6 +54,7 @@ for symbol in \
     runtime.box.drop \
     runtime.box.cloneBytes \
     runtime.sync.mutexCreate \
+    runtime.sync.mutexIdentity \
     runtime.sync.mutexDestroy \
     runtime.sync.mutexLock \
     runtime.sync.mutexTryLock \
@@ -79,6 +83,7 @@ for symbol in \
     runtime.task.cancelRequested \
     runtime.task.cancellationPoint \
     runtime.io.bufferFree \
+    runtime.io.readStdin \
     runtime.io.writeStdout \
     runtime.io.writeStderr \
     runtime.io.fileOpen \
@@ -115,11 +120,13 @@ do
         exit 1
     fi
 done
-echo "PASS: 81/81 纯 Zeno 运行时符号校验通过"
+echo "PASS: 86/86 纯 Zeno 运行时符号校验通过"
 
 IS_WINDOWS=0
+LINK_FLAGS=""
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+    Linux) LINK_FLAGS="-ldl" ;;
 esac
 
 if [[ "$IS_WINDOWS" -eq 1 ]]; then
@@ -134,8 +141,14 @@ fi
 
 for suite in $SUITES; do
     echo "==> 编译并运行运行时测试: $suite"
-    "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/$suite.cpp" "$RUNTIME_LIB" -o "$BUILD_DIR/$suite$EXE_SUFFIX"
+    "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/$suite.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/$suite$EXE_SUFFIX"
     "$BUILD_DIR/$suite$EXE_SUFFIX"
+    if [[ "$suite" == "host_os_smoke" ]]; then
+        "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/clock_fault_smoke.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/clock_fault_smoke"
+        "$BUILD_DIR/clock_fault_smoke"
+        "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/io_fault_smoke.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/io_fault_smoke"
+        "$BUILD_DIR/io_fault_smoke"
+    fi
     echo "PASS: $suite"
 done
 

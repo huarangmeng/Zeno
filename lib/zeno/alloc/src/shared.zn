@@ -3,35 +3,132 @@
 //! Fields and methods auto-project read-only onto the inner `.value`. `Shared.clone()`
 //! takes precedence over inner methods; use explicit `.value` when disambiguating shadowed names.
 
-use core.alloc.{Allocator, GlobalAllocator}
+use core.alloc.{AllocError, Allocation, Allocator, GlobalAllocator, Layout}
+use core.ffi.CPointer
+use core.mem.{alignOf, sizeOf}
+use core.panic.oom
+use core.raw.{
+    atomicFetchAddU64, atomicFetchSubU64, atomicLoadU64, ptrAsConst,
+    ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
+}
+
+// Reference count and payload pointer must be the first two fields,
+// in this order, for the compiler's read-only .value projection.
+@Layout(C)
+struct SharedHeader<A: Allocator> {
+    strong: U64
+    payload: CPointer<U8>
+    layout: Layout
+    allocator: A
+    storage: Allocation
+}
 
 /// Reference-counted shared heap allocation for a single value `T`.
 ///
 /// Explicit `clone()` increments the atomic strong count; dropping the final handle destroys `T`.
 /// Auto-projection exposes read-only access to `.value`; `Shared.clone()` takes precedence over
 /// inner methods.
-pub struct Shared<T, A: Allocator = GlobalAllocator> {}
+pub struct Shared<T, A: Allocator = GlobalAllocator> {
+    header: CPointer<U64>
+}
 
 impl<T> Shared<T> {
     /// Allocates `value` with strong reference count `1` using [GlobalAllocator].
-    pub fun new(move value: T) -> Shared<T>
+    pub fun new(move value: T) -> Shared<T> {
+        return Shared::<T, GlobalAllocator>.newIn(move value, GlobalAllocator {})
+    }
 }
 
 impl<T, A: Allocator> Shared<T, A> {
     /// Allocates `value` with strong reference count `1` using `allocator`.
-    pub fun newIn(move value: T, move allocator: A) -> Shared<T, A>
+    pub fun newIn(move value: T, move allocator: A) -> Shared<T, A> {
+        match move Shared::<T, A>.allocateIn(move value, move allocator) {
+            Ok(shared) => return move shared,
+            Err((error, layout)) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
+                panic("cannot allocate shared storage")
+            }
+        }
+    }
+
+    /// Allocates a shared value using `allocator` and returns any allocation error.
+    pub fun tryNewIn(move value: T, move allocator: A) -> Result<Shared<T, A>, AllocError> {
+        match move Shared::<T, A>.allocateIn(move value, move allocator) {
+            Ok(shared) => return Ok(move shared)
+            Err((error, _)) => return Err(error)
+        }
+    }
+
+    fun allocateIn(move value: T, move allocator: A) -> Result<Shared<T, A>, (AllocError, Layout)> {
+        let headerSize = sizeOf::<SharedHeader<A>>()
+        let valueAlign = alignOf::<T>()
+        let headerAlign = alignOf::<SharedHeader<A>>()
+        let mask = valueAlign -% 1
+        let rounded = headerSize +% mask
+        if rounded < headerSize {
+            return Err((AllocError.TooLarge, Layout { size: 0, align: valueAlign }))
+        }
+        let offset = rounded & ~mask
+        let size = offset +% sizeOf::<T>()
+        if size < offset {
+            return Err((AllocError.TooLarge, Layout { size: 0, align: valueAlign }))
+        }
+        let align = if valueAlign > headerAlign { valueAlign } else { headerAlign }
+        let layout = Layout { size: size, align: align }
+        match move allocator.allocate(layout) {
+            Err(error) => return Err((error, layout)),
+            Ok(block) => {
+                let address = block.address()
+                let header = ptrFromAddr::<SharedHeader<A>>(address)
+                let payload = ptrFromAddr::<U8>(address +% offset)
+                trust {
+                    ptrWrite(ptrCast::<U8, T>(payload), move value)
+                    ptrWrite(header, SharedHeader {
+                        strong: 1, payload: payload, layout: layout,
+                        allocator: move allocator, storage: move block,
+                    })
+                }
+                return Ok(Shared { header: ptrCast::<SharedHeader<A>, U64>(header) })
+            }
+        }
+    }
 
     /// Returns the number of strong references currently pointing to the allocation.
     @NoAlloc @NoPanic @Total
-    pub fun strongCount(shared: Shared<T, A>) -> USize
+    pub fun strongCount(shared: Shared<T, A>) -> USize {
+        let count: U64 = trust { atomicLoadU64(ptrAsConst(shared.header)) }
+        return count as USize
+    }
+
+    fun retain(self) -> Shared<T, A> {
+        // Each strong reference owns a pointer-sized handle. A 64-bit count
+        // exceeds the number of distinct handles that fit in the address space.
+        trust { atomicFetchAddU64(self.header, 1) }
+        return Shared { header: self.header }
+    }
+
+    destroy {
+        let previous: U64 = trust { atomicFetchSubU64(self.header, 1) }
+        if previous == 1 {
+            // The final owner exclusively owns the header and its initialized payload.
+            let header: SharedHeader<A> = trust {
+                ptrReadMut::<SharedHeader<A>>(ptrCast::<U64, SharedHeader<A>>(self.header))
+            }
+            if true {
+                let value: T = trust { ptrReadMut(ptrCast::<U8, T>(header.payload)) }
+            }
+            match move header {
+                SharedHeader { strong: _, payload: _, layout, allocator, storage } => {
+                    allocator.deallocate(move storage, layout)
+                }
+            }
+        }
+    }
 }
 
-impl<T, A: Allocator + Copy> Shared<T, A> {
-    @May(Sync, State)
-    fun retain(self) -> Shared<T, A>
-}
-
-impl<T, A: Allocator + Copy> Clone for Shared<T, A> {
+impl<T, A: Allocator> Clone for Shared<T, A> {
     fun clone(self) -> Shared<T, A> {
         return self.retain()
     }

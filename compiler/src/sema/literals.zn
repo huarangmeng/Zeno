@@ -2,6 +2,7 @@
 // Semantic analysis: literal lowering and primitive numeric helpers.
 // ============================================================================
 
+use core.char.parseF32AsF64
 use zeno.ast.{AstArena, Literal, LiteralKind, NodeId, noNode}
 use zeno.diag.Span
 use zeno.hir.{
@@ -11,10 +12,14 @@ use zeno.hir.{
 use zeno.sema.astTypes.exprResultFromType
 use zeno.sema.state.{ExprResult, SemaState}
 use zeno.sema.support.semaError
-use zeno.sema.types.{primitiveHirTypeId, primitiveOfType, typeKindOf}
+use zeno.sema.typeInfer.typesCompatible
+use zeno.sema.types.{integerLiteralMax, negativeIntegerMagnitudeMax, primitiveHirTypeId, primitiveOfType, typeKindOf}
 
 fun literalDefaultType(mut state: SemaState, literal: Literal, span: Span) -> HirTypeId {
     if literal.kind == LiteralKind.Float {
+        if literal.suffix.view() == "f32" {
+            return primitiveHirTypeId(mut state, .F32, span)
+        }
         return primitiveHirTypeId(mut state, .F64, span)
     }
     if literal.kind == LiteralKind.Boolean {
@@ -55,17 +60,67 @@ fun literalDefaultType(mut state: SemaState, literal: Literal, span: Span) -> Hi
     }
     return primitiveHirTypeId(mut state, .I32, span)
 }
+
+fun literalTypeForExpected(
+    mut state: SemaState, literal: Literal, expectedType: HirTypeId, span: Span,
+) -> HirTypeId {
+    if expectedType == noHirType || expectedType >= state.hir.types.len() ||
+        typeKindOf(state, expectedType) == HirTypeKind.Inferred ||
+        typeKindOf(state, expectedType) == HirTypeKind.Error {
+        return literalDefaultType(mut state, literal, span)
+    }
+    return expectedType
+}
+
+// Fold the signed literal before validating the unsigned token magnitude.
+// In particular, the magnitude of a signed minimum exceeds the positive limit.
+pub fun lowerSignedIntegerLiteral(
+    mut state: SemaState, literal: Literal, expectedType: HirTypeId, span: Span,
+) -> Option<ExprResult> {
+    let typeId = literalTypeForExpected(mut state, literal, expectedType, span)
+    let limit = negativeIntegerMagnitudeMax(primitiveOfType(state, typeId).unwrapOr(.Unit)).unwrapOr(0)
+    if limit == 0 || literal.integerValue > limit {
+        return None
+    }
+    var folded = emptyHirExpr(noHirExpr, span, typeId, .Literal)
+    folded.literal.kind = .Int
+    folded.literal.typeId = typeId
+    folded.literal.intValue = I64.truncate(0 -% literal.integerValue)
+    let id = state.hir.addExpr(move folded)
+    return Some(exprResultFromType(mut state, id, typeId, span))
+}
+
 pub fun literalConstForExpected(
     mut state: SemaState,
     literal: Literal,
     expectedType: HirTypeId,
     span: Span,
 ) -> LiteralAndType {
-    var literalType = expectedType
-    if literalType == noHirType || literalType >= state.hir.types.len() ||
-        typeKindOf(state, literalType) == HirTypeKind.Inferred ||
-        typeKindOf(state, literalType) == HirTypeKind.Error {
-        literalType = literalDefaultType(mut state, literal, span)
+    var literalType = literalTypeForExpected(mut state, literal, expectedType, span)
+    if literal.kind == LiteralKind.Boolean || literal.kind == LiteralKind.Character ||
+        literal.kind == LiteralKind.String {
+        let actual = literalDefaultType(mut state, literal, span)
+        if !typesCompatible(mut state, actual, literalType) {
+            semaError(mut state, .TypeMismatch, "literal does not match its expected type", "type", span)
+            literalType = actual
+        }
+    } else {
+        let primitive = primitiveOfType(state, literalType)
+        var valid = false
+        match primitive {
+            Some(kind) => {
+                valid = if literal.kind == LiteralKind.Float {
+                    kind == .F32 || kind == .F64
+                } else {
+                    integerLiteralMax(kind).isSome()
+                }
+            }
+            None => {}
+        }
+        if !valid {
+            semaError(mut state, .TypeMismatch, "numeric literal does not match its expected type", "type", span)
+            literalType = literalDefaultType(mut state, literal, span)
+        }
     }
     var constant = emptyHirConstValue()
     if literal.kind == LiteralKind.Boolean {
@@ -74,6 +129,24 @@ pub fun literalConstForExpected(
     } else if literal.kind == LiteralKind.Float {
         constant.kind = .Float
         constant.floatValue = literal.floatValue
+        if primitiveOfType(state, literalType).unwrapOr(.F64) == .F32 {
+            let raw = literal.raw.view()
+            let end = raw.len() - literal.suffix.len()
+            var digits = String.withCapacity(end)
+            for i in 0..end {
+                let byte = raw.byteAt(i)
+                if byte != 95 {
+                    digits.pushChar(Char.fromU32(byte as U32).unwrapOr('0'))
+                }
+            }
+            match parseF32AsF64(digits.view()) {
+                Ok(value) => {
+                    constant.floatValue = value
+                }
+                Err(_) => semaError(mut state, .LossyConversion,
+                    "floating literal is outside the finite F32 range", "type", span),
+            }
+        }
     } else if literal.kind == LiteralKind.Character {
         constant.kind = .Char
         constant.charValue = literal.charValue
@@ -85,9 +158,19 @@ pub fun literalConstForExpected(
         var unsigned = false
         match primitive {
             Some(kind) => {
+                match integerLiteralMax(kind) {
+                    Some(limit) => {
+                        if literal.integerValue > limit {
+                            semaError(mut state, .LossyConversion,
+                                "integer literal is outside the destination type's range", "type", span)
+                        }
+                    }
+                    None => {}
+                }
                 if kind == HirPrimitiveKind.U8 || kind == HirPrimitiveKind.U16 ||
                     kind == HirPrimitiveKind.U32 || kind == HirPrimitiveKind.U64 ||
-                    kind == HirPrimitiveKind.U128 || kind == HirPrimitiveKind.USize {
+                    kind == HirPrimitiveKind.U128 || kind == HirPrimitiveKind.USize ||
+                    (kind == HirPrimitiveKind.I128 && literal.integerValue > 9223372036854775807) {
                     unsigned = true
                 }
             }
@@ -98,7 +181,7 @@ pub fun literalConstForExpected(
             constant.uintValue = literal.integerValue
         } else {
             constant.kind = .Int
-            constant.intValue = literal.integerValue as I64
+            constant.intValue = I64.truncate(literal.integerValue)
         }
     }
     constant.typeId = literalType
@@ -147,31 +230,6 @@ pub fun isUntypedIntLiteralNode(arena: AstArena, nodeId: NodeId) -> Bool {
     match expr.kind {
         .Literal(literal) => return literal.kind == LiteralKind.Integer
         _ => return false
-    }
-    return false
-}
-pub fun notComparisonTypeCheck(
-    mut state: SemaState,
-    operandType: HirTypeId,
-    comparison: Bool,
-    span: Span,
-) -> Bool {
-    if comparison {
-        return false
-    }
-    let kind = typeKindOf(state, operandType)
-    if kind == HirTypeKind.Error || kind == HirTypeKind.Inferred {
-        return false
-    }
-    if primitiveOfType(state, operandType).isNone() {
-        semaError(
-            mut state,
-            .LossyConversion,
-            "operator requires a primitive operand",
-            "type",
-            span,
-        )
-        return true
     }
     return false
 }

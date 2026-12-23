@@ -73,6 +73,24 @@ void testAllocator() {
   void *zero = zeno_runtime_allocator_allocate(0, 8);
   assert(zero != nullptr);
   assert(zeno_runtime_allocator_reallocate(zero, 0, 8, 0, 8) == nullptr);
+
+  constexpr size_t mapped_size = 65537;
+  constexpr size_t mapped_alignment = 65536;
+  auto *mapped = static_cast<uint8_t *>(
+      zeno_runtime_allocator_allocate_pages(mapped_size, mapped_alignment));
+  assert(mapped != nullptr);
+  assert(reinterpret_cast<uintptr_t>(mapped) % mapped_alignment == 0);
+  assert(mapped[0] == 0 && mapped[mapped_size - 1] == 0);
+  mapped[0] = 17;
+  mapped[mapped_size - 1] = 23;
+  assert(mapped[0] == 17 && mapped[mapped_size - 1] == 23);
+  zeno_runtime_allocator_deallocate_pages(mapped);
+  assert(zeno_runtime_allocator_allocate_pages(8, 3) == nullptr);
+  assert(zeno_runtime_allocator_allocate_pages(
+             std::numeric_limits<size_t>::max(), 1) == nullptr);
+  void *mapped_zero = zeno_runtime_allocator_allocate_pages(0, 8);
+  assert(mapped_zero != nullptr);
+  zeno_runtime_allocator_deallocate_pages(mapped_zero);
 }
 
 extern "C" void increment(void *context) noexcept {
@@ -197,6 +215,10 @@ void expectTrap(void (*operation)()) {
 int main() {
   testAllocator();
   testThread();
+  zeno_runtime_stack_frame frame{};
+  assert(zeno_runtime_capture_stack(&frame, 1, ZENO_RUNTIME_STACK_NONE) == 0);
+  assert(zeno_runtime_capture_stack(&frame, 1, ZENO_RUNTIME_STACK_ADDRESSES) == 1);
+  assert(frame.address != 0 && frame.symbol.length == 0);
 #if !defined(ZENO_RUNTIME_SMOKE_SKIP_DEATH_TESTS) && !defined(_WIN32)
   expectAbort(invokePanicAbort,
               {"zeno panic: smoke panic\n", "PanicInfo ABI: 1\n",

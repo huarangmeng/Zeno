@@ -2,14 +2,15 @@
 // Semantic analysis: local scopes, bindings, and body contexts.
 // ============================================================================
 
+use zeno.ast.noNode
 use zeno.diag.Span
 use zeno.hir.{
     HirAccessMode, HirEffectBits, HirFnId, HirGenericArgKind, HirGenericParam, HirGenericParamKind,
     HirLocalId, HirLocalInfo, HirSourcePath, HirTrustLevel, HirTypeId, HirTypeKind, HirViewKind,
-    ResolvedPackage, addEffect, effectNone, noHirDecl, noHirFn, noHirType
+    ResolvedPackage, addEffect, effectNone, noHirDecl, noHirFn, noHirLocal, noHirType
 }
-use zeno.sema.state.{BodyContext, FnMeta, LocalBinding, ReturnPathRecord, SemaState, TypeSubst}
-use zeno.sema.support.{cloneHirGenericParams, cloneSourcePaths, cloneStringArray, cloneTypeIds}
+use zeno.sema.state.{BorrowSource, BodyContext, ClosureBodyRange, ExprResult, FnMeta, LocalBinding, LoopFieldMoves, MovedField, ReturnPathRecord, SemaState, TypeSubst}
+use zeno.sema.support.{cloneBorrowSources, cloneHirGenericParams, cloneSourcePaths, cloneStringArray, cloneTypeIds}
 use zeno.sema.types.typeViewKind
 
 pub fun cloneLocalInfo(local: HirLocalInfo) -> HirLocalInfo {
@@ -45,6 +46,7 @@ fun copyLocalBinding(binding: LocalBinding) -> LocalBinding {
         borrowParamIndex: binding.borrowParamIndex,
         borrowLocal: binding.borrowLocal,
         borrowFieldPath: cloneStringArray(binding.borrowFieldPath),
+        otherBorrowSources: cloneBorrowSources(binding.otherBorrowSources),
         moved: binding.moved,
         initialized: binding.initialized,
         span: binding.span,
@@ -54,8 +56,21 @@ pub fun ctxPushScope(mut ctx: BodyContext) {
     ctx.scopes.push(Vec::<LocalBinding>.withCapacity(8))
 }
 pub fun ctxPopScope(mut ctx: BodyContext) {
-    if ctx.scopes.len() > 0 {
-        let removed = ctx.scopes.pop()
+    match ctx.scopes.pop() {
+        Some(removed) => {
+            var fieldIndex = ctx.movedFields.len()
+            while fieldIndex > 0 {
+                fieldIndex -= 1
+                let root = ctx.movedFields.at(fieldIndex).local
+                for i in 0..removed.len() {
+                    if removed.at(i).localId == root {
+                        let _ = ctx.movedFields.removeAt(fieldIndex)
+                        break
+                    }
+                }
+            }
+        }
+        None => {}
     }
 }
 pub fun ctxFindLocal(ctx: BodyContext, name: Text) -> Option<LocalRef> {
@@ -85,6 +100,52 @@ pub fun ctxAddLocalBinding(mut ctx: BodyContext, move binding: LocalBinding) {
     }
     var scope = ctx.scopes.atMut(ctx.scopes.len() - 1)
     scope.push(move binding)
+}
+
+// Every view bound by the pattern inherits the source of the matched aggregate.
+pub fun ctxInheritPatternSource(mut ctx: BodyContext, firstLocal: HirLocalId, source: ExprResult) {
+    if ctx.scopes.len() == 0 {
+        return
+    }
+    var scope = ctx.scopes.atMut(ctx.scopes.len() - 1)
+    var i = scope.len()
+    while i > 0 {
+        i -= 1
+        var binding = scope.atMut(i)
+        if binding.localId < firstLocal {
+            break
+        }
+        if binding.viewKind != HirViewKind.None {
+            binding.guardSourced = source.guardSourced || binding.viewKind == HirViewKind.Guard
+            binding.localOwnedSource = source.localOwnedSource
+            binding.borrowParamIndex = source.borrowParamIndex
+            binding.borrowLocal = if source.borrowLocal != noHirLocal {
+                source.borrowLocal
+            } else {
+                source.placeLocal
+            }
+            binding.borrowFieldPath = cloneStringArray(source.borrowFieldPath)
+            binding.otherBorrowSources = cloneBorrowSources(source.otherBorrowSources)
+        }
+    }
+}
+pub fun ctxMarkBorrowedPatternBindings(mut ctx: BodyContext, firstLocal: HirLocalId) {
+    ctxSetPatternBindingAccess(mut ctx, firstLocal, ctx.nextLocal, .BorrowShared)
+}
+
+pub fun ctxSetPatternBindingAccess(mut ctx: BodyContext, firstLocal: HirLocalId, endLocal: HirLocalId, access: HirAccessMode) {
+    var scope = ctx.scopes.atMut(ctx.scopes.len() - 1)
+    var i = scope.len()
+    while i > 0 {
+        i -= 1
+        var binding = scope.atMut(i)
+        if binding.localId < firstLocal {
+            break
+        }
+        if binding.localId < endLocal {
+            binding.access = access
+        }
+    }
 }
 pub fun ctxAllocateLocal(
     mut state: SemaState,
@@ -181,11 +242,19 @@ pub fun makeBodyContext(
         genericParams: cloneHirGenericParams(meta.genericParams),
         subst: move subst,
         scopes: Vec::<Vec<LocalBinding>>.withCapacity(4),
+        movedFields: Vec::<MovedField>.empty(),
+        uncheckedPlace: noNode,
         locals: move locals,
         nextLocal: fn.locals.len(),
+        closureOuterLocalLimit: noHirLocal,
+        nestedClosureBodies: Vec::<ClosureBodyRange>.withCapacity(0),
         selfType: meta.receiverType,
         selfDecl: meta.ownerDecl,
         loopBreakTypes: Vec::<HirTypeId>.withCapacity(2),
+        loopLabels: Vec::<String>.empty(),
+        loopSpans: Vec::<Span>.withCapacity(0),
+        loopFieldMoves: Vec::<LoopFieldMoves>.empty(),
+        callBorrows: Vec::<BorrowSource>.withCapacity(0),
         trustDepth: 0,
         paramNames: cloneStringArray(meta.paramNames),
         paramTypes: cloneTypeIds(meta.paramTypes),
@@ -221,6 +290,7 @@ pub fun makeBodyContext(
             borrowParamIndex: paramIndex,
             borrowLocal: parameter.localId,
             borrowFieldPath: Vec::<String>.withCapacity(0),
+            otherBorrowSources: Vec::<BorrowSource>.withCapacity(0),
             moved: false,
             initialized: true,
             span: parameter.span,
@@ -271,11 +341,19 @@ pub fun makeEmptyConstContext(
         genericParams: Vec::<HirGenericParam>.withCapacity(0),
         subst: Vec::<TypeSubst>.withCapacity(0),
         scopes: Vec::<Vec<LocalBinding>>.withCapacity(1),
+        movedFields: Vec::<MovedField>.empty(),
+        uncheckedPlace: noNode,
         locals: Vec::<HirLocalInfo>.withCapacity(0),
         nextLocal: 0,
+        closureOuterLocalLimit: noHirLocal,
+        nestedClosureBodies: Vec::<ClosureBodyRange>.withCapacity(0),
         selfType: noHirType,
         selfDecl: noHirDecl,
         loopBreakTypes: Vec::<HirTypeId>.withCapacity(0),
+        loopLabels: Vec::<String>.empty(),
+        loopSpans: Vec::<Span>.withCapacity(0),
+        loopFieldMoves: Vec::<LoopFieldMoves>.empty(),
+        callBorrows: Vec::<BorrowSource>.withCapacity(0),
         trustDepth: 0,
         paramNames: Vec::<String>.withCapacity(0),
         paramTypes: Vec::<HirTypeId>.withCapacity(0),

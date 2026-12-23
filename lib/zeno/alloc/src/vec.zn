@@ -2,11 +2,104 @@
 //!
 //! Accepts an allocator parameter defaulting to [GlobalAllocator].
 
-use core.alloc.{AllocError, Allocator, GlobalAllocator}
+use core.alloc.{AllocError, Allocation, Allocator, GlobalAllocator, Layout}
+use core.ffi.CPointer
+use core.mem.{alignOf, replace, sizeOf}
+use core.panic.oom
+use core.raw.{
+    mutSliceFromRawParts, ptrAdd, ptrAsConst, ptrCast, ptrCopyNonOverlapping, ptrCopyOverlapping,
+    ptrFromAddr, ptrReadMut, ptrWrite, sliceAsPtr, sliceFromRawParts,
+}
 use core.traits.Ordering
 
 /// Contiguous growable array type with heap-allocated backing storage.
-pub struct Vec<T, A: Allocator = GlobalAllocator> {}
+// Keep data and length first for indexing and iteration.
+@Layout(C)
+pub struct Vec<T, A: Allocator = GlobalAllocator> {
+    data: CPointer<T>
+    length: USize
+    storage: VecStorage<A>
+}
+
+// Only the byte layout varies by element type. Share the allocation path across all
+// element types that use the same allocator.
+struct VecStorage<A: Allocator> {
+    capacity: USize
+    allocator: A
+    allocation: Option<Allocation>
+}
+
+impl<A: Allocator> VecStorage<A> {
+    @NoAlloc @NoPanic
+    fun release(self, move storage: Option<Allocation>, stride: USize, align: USize) {
+        match move storage {
+            Some(block) => self.allocator.deallocate(move block, Layout {
+                size: self.capacity *% stride, align: align,
+            })
+            None => {}
+        }
+    }
+
+    @NoAlloc @NoPanic
+    fun dispose(mut self, stride: USize, align: USize) {
+        let empty: Option<Allocation> = None
+        let storage = replace(mut self.allocation, move empty)
+        self.release(move storage, stride, align)
+    }
+
+    fun resize(
+        mut self, data: CPointer<U8>, length: USize, capacity: USize,
+        stride: USize, align: USize,
+    ) -> Result<CPointer<U8>, (AllocError, Layout)> {
+        let layout = Layout { size: stride *% capacity, align: align }
+        let allocated = self.allocator.allocate(layout)
+        match move allocated {
+            Err(error) => return Err((error, layout))
+            Ok(block) => {
+                let replacement = ptrFromAddr::<U8>(block.address())
+                if length > 0 {
+                    trust { ptrCopyNonOverlapping(ptrAsConst(data), replacement, length *% stride) }
+                }
+                let storage: Option<Allocation> = Some(move block)
+                let old = replace(mut self.allocation, move storage)
+                self.release(move old, stride, align)
+                self.capacity = capacity
+                return Ok(replacement)
+            }
+        }
+    }
+
+    fun grow(
+        mut self, data: CPointer<U8>, length: USize, required: USize,
+        stride: USize, align: USize,
+    ) -> Result<CPointer<U8>, (AllocError, Layout)> {
+        if stride == 0 {
+            self.capacity = 0 -% 1
+            return Ok(data)
+        }
+        let maximum = (0 -% 1 as USize) / stride
+        if required > maximum {
+            return Err((AllocError.TooLarge, Layout { size: 0, align: align }))
+        }
+        var capacity = required
+        if self.capacity <= maximum / 2 {
+            let doubled = self.capacity *% 2
+            if doubled > capacity {
+                capacity = doubled
+            }
+        }
+        match self.resize(data, length, capacity, stride, align) {
+            Err((error, layout)) => {
+                if capacity != required && (error == AllocError.OutOfMemory || error == AllocError.TooLarge) {
+                    // Spare capacity is optional; the allocator may still fit the required layout.
+                    return self.resize(data, length, required, stride, align)
+                }
+                return Err((error, layout))
+            }
+            Ok(replacement) => return Ok(replacement)
+        }
+    }
+}
 
 /// Growable owning byte buffer (`Vec<U8>`).
 pub type Buffer = Vec<U8>
@@ -14,93 +107,247 @@ pub type Buffer = Vec<U8>
 impl<T> Vec<T> {
     /// Creates an empty vector without allocating.
     @NoPanic @Total
-    pub fun empty() -> Vec<T>
+    pub fun empty() -> Vec<T> {
+        return Vec::<T, GlobalAllocator>.emptyIn(GlobalAllocator {})
+    }
 
     /// Creates an empty vector with space for at least `capacity` elements.
-    pub fun withCapacity(capacity: USize) -> Vec<T>
+    pub fun withCapacity(capacity: USize) -> Vec<T> {
+        return Vec::<T, GlobalAllocator>.withCapacityIn(capacity, GlobalAllocator {})
+    }
 }
 
 impl<T, A: Allocator> Vec<T, A> {
     /// Creates an empty vector using `allocator` without allocating.
     @NoPanic @Total
-    pub fun emptyIn(move allocator: A) -> Vec<T, A>
+    pub fun emptyIn(move allocator: A) -> Vec<T, A> {
+        let allocation: Option<Allocation> = None
+        return Vec {
+            data: ptrFromAddr::<T>(alignOf::<T>()), length: 0,
+            storage: VecStorage { capacity: 0, allocator: move allocator, allocation: move allocation },
+        }
+    }
 
     /// Creates an empty vector using `allocator` with space for at least `capacity` elements.
-    pub fun withCapacityIn(capacity: USize, move allocator: A) -> Vec<T, A>
+    pub fun withCapacityIn(capacity: USize, move allocator: A) -> Vec<T, A> {
+        var vector = Vec::<T, A>.emptyIn(move allocator)
+        vector.reserve(capacity)
+        return move vector
+    }
+
+    destroy {
+        self.truncate(0)
+        self.storage.dispose(sizeOf::<T>(), alignOf::<T>())
+    }
 
     /// Returns the number of elements in the vector.
     @Pure @NoAlloc @NoPanic @Total
-    pub fun len(self) -> USize
+    pub fun len(self) -> USize {
+        return self.length
+    }
 
     /// Returns the number of elements the vector can hold without reallocating.
     @Pure @NoAlloc @NoPanic @Total
-    pub fun capacity(self) -> USize
+    pub fun capacity(self) -> USize {
+        return self.storage.capacity
+    }
 
     /// Returns `true` if the vector contains no elements.
     @Pure @NoAlloc @NoPanic @Total
-    pub fun isEmpty(self) -> Bool
+    pub fun isEmpty(self) -> Bool {
+        return self.length == 0
+    }
 
     /// Returns a shared borrow of the element at `index`.
     @Pure @NoAlloc @NoPanic @Total
     @Requires(index < self.len())
-    pub fun at(self, index: USize) -> T from self
+    pub fun at(self, index: USize) -> T from self {
+        let view = self.view()
+        return view.at(index)
+    }
 
     /// Returns a unique mutable borrow of the element at `index`.
     @NoAlloc @NoPanic @Total
     @Requires(index < self.len())
     @Ensures(self.len() == old(self.len()))
-    pub fun atMut(mut self, index: USize) -> mut T from self
+    pub fun atMut(mut self, index: USize) -> mut T from self {
+        var view = self.viewMut()
+        var item = view.atMut(index)
+        return mut item
+    }
 
     /// Returns a read-only [Slice] view of all elements.
     @Pure @NoAlloc @NoPanic @Total
-    pub fun view(self) -> Slice<T>
+    pub fun view(self) -> Slice<T> {
+        return trust { sliceFromRawParts(ptrAsConst(self.data), self.length) }
+    }
 
     /// Returns a uniquely mutable [MutSlice] view of all elements.
     @NoAlloc @NoPanic @Total
-    pub fun viewMut(mut self) -> MutSlice<T>
+    pub fun viewMut(mut self) -> MutSlice<T> {
+        return trust { mutSliceFromRawParts(self.data, self.length) }
+    }
 
     /// Reserves capacity for at least `additional` more elements.
-    pub fun reserve(mut self, additional: USize)
+    pub fun reserve(mut self, additional: USize) {
+        if additional <= self.storage.capacity -% self.length {
+            return
+        }
+        match self.reserveStorage(additional) {
+            Ok(_) => {}
+            Err((error, layout)) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
+                panic("cannot reserve vector storage")
+            }
+        }
+    }
 
     /// Attempts to reserve capacity for `additional` more elements, returning [AllocError] on failure
     /// while leaving existing elements intact.
-    pub fun tryReserve(mut self, additional: USize) -> Result<Unit, AllocError>
+    pub fun tryReserve(mut self, additional: USize) -> Result<Unit, AllocError> {
+        match self.reserveStorage(additional) {
+            Ok(_) => return Ok(())
+            Err((error, _)) => return Err(error)
+        }
+    }
+
+    pkg fun reserveStorage(mut self, additional: USize) -> Result<Unit, (AllocError, Layout)> {
+        let required = self.length +% additional
+        if required < self.length {
+            return Err((AllocError.TooLarge, Layout { size: 0, align: alignOf::<T>() }))
+        }
+        if required <= self.storage.capacity {
+            return Ok(())
+        }
+        let data = ptrCast::<T, U8>(self.data)
+        let length = self.length
+        match self.storage.grow(data, length, required, sizeOf::<T>(), alignOf::<T>()) {
+            Err(error) => return Err(error)
+            Ok(replacement) => {
+                self.data = ptrCast::<U8, T>(replacement)
+                return Ok(())
+            }
+        }
+    }
+
+    /// Reduces capacity to the current length, returning an allocation error
+    /// without changing the vector if replacement storage is unavailable.
+    /// For zero-sized elements, capacity is unchanged because no storage is used.
+    pub fun tryShrinkToFit(mut self) -> Result<Unit, AllocError> {
+        match self.shrinkToLength() {
+            Ok(_) => return Ok(())
+            Err((error, _)) => return Err(error)
+        }
+    }
+
+    pkg fun shrinkToLength(mut self) -> Result<Unit, (AllocError, Layout)> {
+        let length = self.length
+        if length == self.storage.capacity || sizeOf::<T>() == 0 {
+            return Ok(())
+        }
+        if length == 0 {
+            self.storage.dispose(sizeOf::<T>(), alignOf::<T>())
+            self.storage.capacity = 0
+            self.data = ptrFromAddr::<T>(alignOf::<T>())
+            return Ok(())
+        }
+        let data = ptrCast::<T, U8>(self.data)
+        match self.storage.resize(data, length, length, sizeOf::<T>(), alignOf::<T>()) {
+            Ok(replacement) => {
+                self.data = ptrCast::<U8, T>(replacement)
+                return Ok(())
+            }
+            Err(error) => return Err(error)
+        }
+    }
 
     /// Appends `value` to the back of the vector. Amortized O(1).
-    @Ensures(self.len() == old(self.len()) + 1)
-    pub fun push(mut self, move value: T)
+    @Ensures(self.length == old(self.length) + 1)
+    pub fun push(mut self, move value: T) {
+        if self.length == self.storage.capacity {
+            self.reserve(1)
+        }
+        trust { ptrWrite(ptrAdd(self.data, self.length), move value) }
+        self.length +%= 1
+    }
 
     /// Removes and returns the last element, or `None` if the vector is empty.
     @NoAlloc @NoPanic @Total
-    pub fun pop(mut self) -> Option<T>
+    pub fun pop(mut self) -> Option<T> {
+        if self.length == 0 {
+            return None
+        }
+        self.length = self.length -% 1
+        let value: T = trust { ptrReadMut::<T>(ptrAdd(self.data, self.length)) }
+        return Some::<T>(move value)
+    }
 
     /// Replaces the element at `index` with `value` and returns the previous element.
     @NoAlloc @NoPanic @Total
     @Requires(index < self.len())
-    pub fun replaceAt(mut self, index: USize, move value: T) -> T
+    pub fun replaceAt(mut self, index: USize, move value: T) -> T {
+        var slot = self.atMut(index)
+        return replace(mut slot, move value)
+    }
 
     /// Removes and returns the element at `index`, preserving the order of remaining elements.
     /// Complexity: O(n - index).
     @NoAlloc @NoPanic @Total
     @Requires(index < self.len())
-    @Ensures(self.len() == old(self.len()) - 1)
-    pub fun removeAt(mut self, index: USize) -> T
+    @Ensures(self.length == old(self.length) - 1)
+    pub fun removeAt(mut self, index: USize) -> T {
+        var _ = self.atMut(index)
+        self.length -%= 1
+        let count = self.length -% index
+        trust {
+            let slot = ptrAdd(self.data, index)
+            let old = ptrReadMut(slot)
+            if count > 0 && sizeOf::<T>() != 0 {
+                ptrCopyOverlapping(ptrAsConst(ptrAdd(slot, 1)), slot, count)
+            }
+            return move old
+        }
+    }
 
     /// Swaps the elements at indices `i` and `j` in place.
     @NoAlloc @NoPanic @Total
     @Requires(i < self.len() && j < self.len())
-    pub fun swap(mut self, i: USize, j: USize)
+    pub fun swap(mut self, i: USize, j: USize) {
+        var view = self.viewMut()
+        view.swap(i, j)
+    }
 
     /// Removes all elements while keeping the allocated capacity.
     @NoAlloc @NoPanic
-    pub fun clear(mut self)
+    pub fun clear(mut self) {
+        self.truncate(0)
+    }
 
     /// Shortens the vector to `newLen` elements; has no effect if `newLen >= self.len()`.
+    /// Destroys the removed elements from last to first without freeing backing storage.
     @NoAlloc @NoPanic
-    pub fun truncate(mut self, newLen: USize)
+    pub fun truncate(mut self, newLen: USize) {
+        while self.length > newLen {
+            self.length = self.length -% 1
+            let value: T = trust { ptrReadMut::<T>(ptrAdd(self.data, self.length)) }
+        }
+    }
 
     /// Moves all elements of `other` onto the end of `self`. Complexity: O(m).
-    pub fun append(mut self, move other: Vec<T, A>)
+    pub fun append(mut self, move other: Vec<T, A>) {
+        var source = move other
+        let count = source.length
+        self.reserve(count)
+        if count != 0 && sizeOf::<T>() != 0 {
+            trust {
+                ptrCopyNonOverlapping(ptrAsConst(source.data), ptrAdd(self.data, self.length), count)
+            }
+        }
+        self.length = self.length +% count
+        source.length = 0
+    }
 
     /// Sorts the vector in place using comparator `compare`.
     ///
@@ -123,10 +370,32 @@ impl<T: Ord, A: Allocator> Vec<T, A> {
 impl<T: Copy, A: Allocator> Vec<T, A> {
     /// Returns a copy of the element at `index`, or `None` if out of bounds.
     @Pure @NoAlloc @NoPanic @Total
-    pub fun get(self, index: USize) -> Option<T>
+    pub fun get(self, index: USize) -> Option<T> {
+        if index >= self.length {
+            return None
+        }
+        return Some(self.view().at(index))
+    }
 
     /// Appends copies of all elements from `items`. Complexity: O(m).
-    pub fun extendFromSlice(mut self, items: Slice<T>)
+    pub fun extendFromSlice(mut self, items: Slice<T>) {
+        let count = items.len()
+        self.reserve(count)
+        if count != 0 && sizeOf::<T>() != 0 {
+            trust {
+                ptrCopyNonOverlapping(sliceAsPtr(items), ptrAdd(self.data, self.length), count)
+            }
+        }
+        self.length = self.length +% count
+    }
+}
+
+impl<T, A: Allocator + Copy> Vec<T, A> {
+    // Use the original allocator when a containing collection clones its storage.
+    @Pure @NoAlloc @NoPanic @Total
+    pkg fun copyAllocator(self) -> A {
+        return self.storage.allocator
+    }
 }
 
 impl<A: Allocator> Vec<U8, A> {
@@ -157,4 +426,13 @@ impl<A: Allocator> Vec<U8, A> {
     }
 }
 
-impl<T: Clone, A: Allocator + Copy> Clone for Vec<T, A> {}
+impl<T: Clone, A: Allocator + Copy> Clone for Vec<T, A> {
+    fun clone(self) -> Vec<T, A> {
+        var copy = Vec::<T, A>.withCapacityIn(self.length, self.copyAllocator())
+        let items = self.view()
+        for index in 0..items.len() {
+            copy.push(items.at(index).clone())
+        }
+        return move copy
+    }
+}

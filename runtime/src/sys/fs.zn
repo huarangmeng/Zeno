@@ -8,7 +8,7 @@ use core.raw.{
 }
 
 use runtime.sys.cpath.{EncodedCString, encodePosixPath, freeEncodedPath, zeroPathScratch}
-use runtime.sys.error.{clearLastError, isInterruptedError, lastError, statusFromError}
+use runtime.sys.error.{clearLastError, lastError, statusFromError}
 use runtime.sys.io
 use runtime.sys.mem.{allocBytes, freeBytes, freeHostBufferData, reallocBytes}
 use runtime.sys.status.{
@@ -20,7 +20,7 @@ use runtime.sys.types.{
 }
 use runtime.sys.util.{
     appendToHostBuffer, cStringLength, cWideStringLength, copyToHostBuffer,
-    ensureHostBufferStorage, isValidUtf8, validateUtf8Text, zeroHostBuffer,
+    ensureHostBufferStorage, validateUtf8Text, zeroHostBuffer,
 }
 use runtime.sys.wide.{
     EncodedWide, encodeWideText, freeEncodedWide, wideToUtf8HostBuffer, zeroWideScratch,
@@ -202,7 +202,7 @@ pkg fun writeAll(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
         return createStatus
     }
     var written: USize = 0
-    let writeStatus = io.writeHandle(handle, data.data, data.length, addressOfMut::<USize>(mut written))
+    let writeStatus = io.writeHandle(handle, data.data, data.length, addressOfMut::<USize>(mut written), .All)
     if writeStatus != statusOk {
         let _ = io.closeHandle(handle)
         return writeStatus
@@ -219,8 +219,8 @@ pkg fun writeAll(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
 // ============================================================================
 
 @Os(Darwin, Linux)
-@Export("mkstemp")
-trust extern "C" fun cMkstemp(template: CPointer<U8>) -> I32
+@Export("mkostemp")
+trust extern "C" fun cMkostemp(template: CPointer<U8>, flags: I32) -> I32
 
 @Os(Darwin, Linux)
 @Export("getpid")
@@ -250,7 +250,13 @@ trust extern "C" fun cStat(path: CPointer<U8>, buffer: CPointer<U8>) -> I32
 @Export("lstat")
 trust extern "C" fun cLstat(path: CPointer<U8>, buffer: CPointer<U8>) -> I32
 
-@Os(Darwin, Linux)
+// Match the Darwin SDK's realpath binding, including its NULL output buffer
+// and current-directory handling. The legacy symbol can hang on relative paths.
+@Os(Darwin)
+@Export("realpath$DARWIN_EXTSN")
+trust extern "C" fun cRealpath(path: CPointer<U8>, resolved: CPointer<U8>) -> CPointer<U8>
+
+@Os(Linux)
 @Export("realpath")
 trust extern "C" fun cRealpath(path: CPointer<U8>, resolved: CPointer<U8>) -> CPointer<U8>
 
@@ -267,16 +273,8 @@ trust extern "C" fun cReadDir(dir: CPointer<U8>) -> CPointer<U8>
 trust extern "C" fun cCloseDir(dir: CPointer<U8>) -> I32
 
 @Os(Darwin, Linux)
-@Export("write")
-trust extern "C" fun cPosixWrite(fd: I32, buffer: CConstPointer<U8>, count: USize) -> ISize
-
-@Os(Darwin, Linux)
 @Export("close")
 trust extern "C" fun cPosixClose(fd: I32) -> I32
-
-@Os(Darwin, Linux)
-@Export("fsync")
-trust extern "C" fun cPosixFsync(fd: I32) -> I32
 
 const posixFileCreateMode: I32 = 438
 const posixDirCreateMode: I32 = 511
@@ -553,17 +551,17 @@ fun removeTreeAt(pathPtr: CPointer<U8>) -> I32 {
             freeBytes(child)
         }
     }
-    var closeError: I32 = 0
+    var closeStatus: I32 = statusOk
     let closeRc: I32 = trust { cCloseDir(directory) }
     if closeRc != 0 {
-        closeError = lastError()
+        closeStatus = statusFromError(lastError())
     }
     freeBytes(scratch)
     if status != statusOk {
         return status
     }
-    if closeError != 0 {
-        return statusFromError(closeError)
+    if closeStatus != statusOk {
+        return closeStatus
     }
     let rmdirRc: I32 = trust { cRmdir(pathPtr) }
     if rmdirRc != 0 {
@@ -619,7 +617,7 @@ pkg fun writeAtomic(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
     while attempt < 128 {
         let identifier = atomicFetchAddU64(counterSlot, 1)
         let suffixLength = buildAtomicTemplate(ptrAdd::<U8>(templatePtr, slash), pidValue, identifier)
-        let fd: I32 = trust { cMkstemp(templatePtr) }
+        let fd: I32 = trust { cMkostemp(templatePtr, io.posixOpenCloexec) }
         if fd >= 0 {
             descriptor = fd
             break
@@ -638,31 +636,9 @@ pkg fun writeAtomic(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
         freeEncodedPath(encodedPath)
         return statusAlreadyExists
     }
-    var writeOffset: USize = 0
-    var writeStatus: I32 = statusOk
-    while writeOffset < data.length {
-        let remaining = data.length - writeOffset
-        var request = remaining
-        const maxSsize: USize = 9223372036854775807
-        if request > maxSsize {
-            request = maxSsize
-        }
-        let piece: CConstPointer<U8> = constPtrAdd::<U8>(data.data, writeOffset)
-        let count: ISize = trust { cPosixWrite(descriptor, piece, request) }
-        if count < 0 {
-            let error = lastError()
-            if isInterruptedError(error) {
-                continue
-            }
-            writeStatus = statusFromError(error)
-            break
-        }
-        if count == 0 {
-            writeStatus = statusSystemError
-            break
-        }
-        writeOffset += USize.truncate(count)
-    }
+    var written: USize = 0
+    let handle = io.encodePosixHandle(descriptor)
+    let writeStatus = io.writeHandle(handle, data.data, data.length, addressOfMut::<USize>(mut written), .All)
     if writeStatus != statusOk {
         let _ = trust { cPosixClose(descriptor) }
         let _ = trust { cUnlink(templatePtr) }
@@ -670,20 +646,13 @@ pkg fun writeAtomic(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
         freeEncodedPath(encodedPath)
         return writeStatus
     }
-    while true {
-        let rc: I32 = trust { cPosixFsync(descriptor) }
-        if rc == 0 {
-            break
-        }
-        let error = lastError()
-        if isInterruptedError(error) {
-            continue
-        }
+    let syncStatus = io.syncHandle(handle)
+    if syncStatus != statusOk {
         let _ = trust { cPosixClose(descriptor) }
         let _ = trust { cUnlink(templatePtr) }
         freeBytes(templatePtr)
         freeEncodedPath(encodedPath)
-        return statusFromError(error)
+        return syncStatus
     }
     let closeRc: I32 = trust { cPosixClose(descriptor) }
     if closeRc != 0 {
@@ -1094,15 +1063,15 @@ pkg fun readDir(path: RuntimeBytes, outList: CPointer<RuntimeDirList>) -> I32 {
         ptrWrite::<RuntimeDirEntry>(slot, built)
         count += 1
     }
-    var closeError: I32 = 0
+    var closeStatus: I32 = statusOk
     let closeRc: I32 = trust { cCloseDir(directory) }
     if closeRc != 0 {
-        closeError = lastError()
+        closeStatus = statusFromError(lastError())
     }
     freeBytes(scratch)
     freeEncodedPath(encodedPath)
-    if listStatus == statusOk && closeError != 0 {
-        listStatus = statusFromError(closeError)
+    if listStatus == statusOk {
+        listStatus = closeStatus
     }
     if listStatus != statusOk {
         var cleanupIndex: USize = 0
@@ -1211,6 +1180,15 @@ trust extern "C" fun cFindNextFileW(handle: CPointer<U8>, findData: CPointer<U8>
 trust extern "C" fun cFindClose(handle: CPointer<U8>) -> I32
 
 @Os(Windows)
+fun winCloseFind(handle: CPointer<U8>, priorStatus: I32) -> I32 {
+    let closed: I32 = trust { cFindClose(handle) }
+    if closed == 0 && priorStatus == statusOk {
+        return statusFromError(lastError())
+    }
+    return priorStatus
+}
+
+@Os(Windows)
 @Export("GetCurrentProcessId")
 trust extern "C" fun cGetCurrentProcessId() -> U32
 
@@ -1229,6 +1207,15 @@ fun winIsSeparator(code: U16) -> Bool {
 }
 
 @Os(Windows)
+fun winChildNeedsSeparator(parent: CConstPointer<U16>, length: USize) -> Bool {
+    if length == 0 || winIsSeparator(ptrRead::<U16>(constPtrAdd::<U16>(parent, length - 1))) {
+        return false
+    }
+    // C: denotes the current directory on drive C. C:\\ denotes its root.
+    return length != 2 || ptrRead::<U16>(constPtrAdd::<U16>(parent, 1)) != 58
+}
+
+@Os(Windows)
 fun winBuildPattern(parentWide: CConstPointer<U16>, parentLength: USize) -> CPointer<U16> {
     if parentLength > maxUsize / 2 - 4 {
         return nullPtr::<U16>()
@@ -1241,9 +1228,13 @@ fun winBuildPattern(parentWide: CConstPointer<U16>, parentLength: USize) -> CPoi
     if parentLength != 0 {
         ptrCopyNonOverlapping::<U16>(parentWide, pattern, parentLength)
     }
-    ptrWrite::<U16>(ptrAdd::<U16>(pattern, parentLength), 92)
-    ptrWrite::<U16>(ptrAdd::<U16>(pattern, parentLength + 1), 42)
-    ptrWrite::<U16>(ptrAdd::<U16>(pattern, parentLength + 2), 0)
+    var offset = parentLength
+    if winChildNeedsSeparator(parentWide, parentLength) {
+        ptrWrite::<U16>(ptrAdd::<U16>(pattern, offset), 92)
+        offset += 1
+    }
+    ptrWrite::<U16>(ptrAdd::<U16>(pattern, offset), 42)
+    ptrWrite::<U16>(ptrAdd::<U16>(pattern, offset + 1), 0)
     return pattern
 }
 
@@ -1398,33 +1389,60 @@ pkg fun canonicalize(path: RuntimeBytes, outPath: CPointer<RuntimeHostBuffer>) -
     let outScratchPtr: CPointer<U16> = trust {
         ptrCast::<Array<U16, 260>, U16>(addressOfMut::<Array<U16, 260>>(mut outScratch))
     }
-    let first: U32 = trust { cGetFinalPathNameByHandleW(handle, outScratchPtr, 260u32, 0u32) }
-    if first == 0 {
-        let status = statusFromError(lastError())
-        let _ = trust { cCloseHandle(handle) }
-        return status
-    }
-    var wideValue: CPointer<U16> = outScratchPtr
-    var wideOwned: CPointer<U8> = nullPtr::<U8>()
-    var wideLength = USize.truncate(first)
-    if first >= 260 {
-        let allocated = allocBytes(USize.truncate(first) * 2)
-        if isNull::<U8>(allocated) {
-            let _ = trust { cCloseHandle(handle) }
-            return statusOutOfMemory
+    let status = winReadCanonicalPath(handle, outScratchPtr, outPath)
+    let _ = trust { cCloseHandle(handle) }
+    return status
+}
+
+@Os(Windows)
+fun winPathNeedsVerbatim(path: CPointer<U16>, length: USize) -> Bool {
+    // Keep names that ordinary Win32 path parsing could trim.
+    var index: USize = 4
+    while index < length {
+        let code = ptrReadMut::<U16>(ptrAdd::<U16>(path, index))
+        if code == 32 || code == 46 {
+            if index + 1 == length ||
+                ptrReadMut::<U16>(ptrAdd::<U16>(path, index + 1)) == 92 {
+                return true
+            }
         }
-        wideOwned = allocated
-        wideValue = ptrFromAddr::<U16>(ptrAddr::<U8>(allocated))
-        let second: U32 = trust { cGetFinalPathNameByHandleW(handle, wideValue, first, 0u32) }
-        if second == 0 {
+        index += 1
+    }
+    return false
+}
+
+@Os(Windows)
+fun winReadCanonicalPath(handle: CPointer<U8>, scratch: CPointer<U16>, outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+    var wideValue: CPointer<U16> = scratch
+    var wideOwned: CPointer<U8> = nullPtr::<U8>()
+    var capacity: U32 = 260
+    var wideLength: USize = 0
+    while true {
+        let count: U32 = trust { cGetFinalPathNameByHandleW(handle, wideValue, capacity, 0u32) }
+        if count == 0 {
             let status = statusFromError(lastError())
-            freeBytes(wideOwned)
-            let _ = trust { cCloseHandle(handle) }
+            if !isNull::<U8>(wideOwned) {
+                freeBytes(wideOwned)
+            }
             return status
         }
-        wideLength = USize.truncate(second)
+        if count < capacity {
+            wideLength = USize.truncate(count)
+            break
+        }
+        if !isNull::<U8>(wideOwned) {
+            freeBytes(wideOwned)
+        }
+        if count == 4294967295u32 {
+            return statusOutOfMemory
+        }
+        capacity = count + 1
+        wideOwned = allocBytes(USize.truncate(capacity) * 2)
+        if isNull::<U8>(wideOwned) {
+            return statusOutOfMemory
+        }
+        wideValue = ptrCast::<U8, U16>(wideOwned)
     }
-    let _ = trust { cCloseHandle(handle) }
     var finalPtr: CPointer<U16> = wideValue
     var finalLength = wideLength
     if finalLength >= 4 {
@@ -1432,9 +1450,22 @@ pkg fun canonicalize(path: RuntimeBytes, outPath: CPointer<RuntimeHostBuffer>) -
         let c1 = ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 1))
         let c2 = ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 2))
         let c3 = ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 3))
-        if c0 == 92 && c1 == 92 && c2 == 63 && c3 == 92 {
-            finalPtr = ptrAdd::<U16>(finalPtr, 4)
-            finalLength -= 4
+        if c0 == 92 && c1 == 92 && c2 == 63 && c3 == 92 && !winPathNeedsVerbatim(finalPtr, finalLength) {
+            // Ordinary Win32 paths must fit MAX_PATH, including the terminator.
+            if finalLength >= 7 && finalLength - 4 < 260 &&
+                ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 5)) == 58 &&
+                ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 6)) == 92 {
+                finalPtr = ptrAdd::<U16>(finalPtr, 4)
+                finalLength -= 4
+            } else if finalLength >= 8 && finalLength - 6 < 260 &&
+                ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 4)) == 85 &&
+                ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 5)) == 78 &&
+                ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 6)) == 67 &&
+                ptrReadMut::<U16>(ptrAdd::<U16>(finalPtr, 7)) == 92 {
+                finalPtr = ptrAdd::<U16>(finalPtr, 6)
+                ptrWrite::<U16>(finalPtr, 92)
+                finalLength -= 6
+            }
         }
     }
     let status = wideToUtf8HostBuffer(ptrAsConst::<U16>(finalPtr), finalLength, outPath)
@@ -1479,6 +1510,71 @@ pkg fun renamePath(fromPath: RuntimeBytes, toPath: RuntimeBytes) -> I32 {
 }
 
 @Os(Windows)
+fun winPathUnit(path: CPointer<U16>, index: USize) -> U16 {
+    return ptrReadMut::<U16>(ptrAdd::<U16>(path, index))
+}
+
+@Os(Windows)
+fun winUncRootLength(path: CPointer<U16>, length: USize, server: USize) -> USize {
+    var end = server
+    while end < length && !winIsSeparator(winPathUnit(path, end)) {
+        end += 1
+    }
+    if end == server || end == length {
+        return 0
+    }
+    let share = end + 1
+    end = share
+    while end < length && !winIsSeparator(winPathUnit(path, end)) {
+        end += 1
+    }
+    if end == share {
+        return 0
+    }
+    return end
+}
+
+@Os(Windows)
+fun winMkdirRootLength(path: CPointer<U16>, length: USize) -> USize {
+    if length >= 2 && winIsSeparator(winPathUnit(path, 0)) && winIsSeparator(winPathUnit(path, 1)) {
+        if length >= 4 && winPathUnit(path, 2) == 63 && winIsSeparator(winPathUnit(path, 3)) {
+            if length >= 8 && (winPathUnit(path, 4) | 32) == 117 &&
+                (winPathUnit(path, 5) | 32) == 110 && (winPathUnit(path, 6) | 32) == 99 &&
+                winIsSeparator(winPathUnit(path, 7)) {
+                return winUncRootLength(path, length, 8)
+            }
+            if length >= 7 && winPathUnit(path, 5) == 58 && winIsSeparator(winPathUnit(path, 6)) {
+                return 7
+            }
+            // A volume GUID root includes its terminating separator.
+            var end: USize = 4
+            while end < length && !winIsSeparator(winPathUnit(path, end)) {
+                end += 1
+            }
+            if end == 48 && end < length && (winPathUnit(path, 4) | 32) == 118 &&
+                (winPathUnit(path, 5) | 32) == 111 && (winPathUnit(path, 6) | 32) == 108 &&
+                (winPathUnit(path, 7) | 32) == 117 && (winPathUnit(path, 8) | 32) == 109 &&
+                (winPathUnit(path, 9) | 32) == 101 && winPathUnit(path, 10) == 123 &&
+                winPathUnit(path, 47) == 125 {
+                return end + 1
+            }
+            return 0
+        }
+        return winUncRootLength(path, length, 2)
+    }
+    if length >= 2 && winPathUnit(path, 1) == 58 {
+        if length >= 3 && winIsSeparator(winPathUnit(path, 2)) {
+            return 3
+        }
+        return 2
+    }
+    if length > 0 && winIsSeparator(winPathUnit(path, 0)) {
+        return 1
+    }
+    return 0
+}
+
+@Os(Windows)
 pkg fun createDirAll(path: RuntimeBytes) -> I32 {
     var pathScratch: Array<U16, 260> = zeroWideScratch
     let pathScratchPtr: CPointer<U16> = trust {
@@ -1490,17 +1586,30 @@ pkg fun createDirAll(path: RuntimeBytes) -> I32 {
     }
     let wide = encoded.data
     var length = cWideStringLength(ptrAsConst::<U16>(wide))
-    while length > 1 && winIsSeparator(ptrReadMut::<U16>(ptrAdd::<U16>(wide, length - 1))) {
+    let root = winMkdirRootLength(wide, length)
+    if root == 0 && length >= 2 && winIsSeparator(winPathUnit(wide, 0)) && winIsSeparator(winPathUnit(wide, 1)) {
+        freeEncodedWide(encoded)
+        return statusInvalidArgument
+    }
+    while length > root && length > 0 && winIsSeparator(winPathUnit(wide, length - 1)) {
         length -= 1
         ptrWrite::<U16>(ptrAdd::<U16>(wide, length), 0)
     }
-    var start: USize = 0
-    if length >= 2 && ptrReadMut::<U16>(ptrAdd::<U16>(wide, 1)) == 58 {
-        start = 2
-        if length > 2 && winIsSeparator(ptrReadMut::<U16>(ptrAdd::<U16>(wide, 2))) {
-            start = 3
+    if length == root && root != 0 {
+        // GetFileAttributesW cannot query a bare network share.
+        let handle: CPointer<U8> = trust {
+            cCreateFileW(ptrAsConst::<U16>(wide), 0u32, 7u32, nullPtr::<U8>(), 3u32, 33554432u32, nullPtr::<U8>())
         }
+        if isNull::<U8>(handle) || ptrAddr::<U8>(handle) == 18446744073709551615 {
+            let status = statusFromError(lastError())
+            freeEncodedWide(encoded)
+            return status
+        }
+        let _ = trust { cCloseHandle(handle) }
+        freeEncodedWide(encoded)
+        return statusOk
     }
+    var start = root
     while start < length && winIsSeparator(ptrReadMut::<U16>(ptrAdd::<U16>(wide, start))) {
         start += 1
     }
@@ -1512,7 +1621,7 @@ pkg fun createDirAll(path: RuntimeBytes) -> I32 {
         if !isEnd {
             isSeparator = winIsSeparator(ptrReadMut::<U16>(ptrAdd::<U16>(wide, index)))
         }
-        if (isEnd || isSeparator) && index > 0 {
+        if (isEnd || isSeparator) && index > start {
             var saved: U16 = 0
             if !isEnd {
                 saved = ptrReadMut::<U16>(ptrAdd::<U16>(wide, index))
@@ -1523,23 +1632,20 @@ pkg fun createDirAll(path: RuntimeBytes) -> I32 {
                 let error = lastError()
                 if error == 183 || error == 80 {
                     let attributes: U32 = trust { cGetFileAttributesW(ptrAsConst::<U16>(wide)) }
-                    if attributes == winInvalidAttributes || (attributes & winAttrDirectory) == 0 {
-                        if !isEnd {
-                            ptrWrite::<U16>(ptrAdd::<U16>(wide, index), saved)
-                        }
+                    if attributes == winInvalidAttributes {
+                        result = statusFromError(lastError())
+                    } else if (attributes & winAttrDirectory) == 0 {
                         result = statusAlreadyExists
-                        break
                     }
                 } else {
-                    if !isEnd {
-                        ptrWrite::<U16>(ptrAdd::<U16>(wide, index), saved)
-                    }
                     result = statusFromError(error)
-                    break
                 }
             }
             if !isEnd {
                 ptrWrite::<U16>(ptrAdd::<U16>(wide, index), saved)
+            }
+            if result != statusOk {
+                break
             }
         }
         index += 1
@@ -1605,10 +1711,10 @@ fun removeTreeWide(widePath: CConstPointer<U16>, wideLength: USize) -> I32 {
     let findHandle: CPointer<U8> = trust {
         cFindFirstFileW(ptrAsConst::<U16>(pattern), findData)
     }
-    var validFind = !isNull::<U8>(findHandle) && ptrAddr::<U8>(findHandle) != 18446744073709551615
+    let validFind = !isNull::<U8>(findHandle) && ptrAddr::<U8>(findHandle) != 18446744073709551615
     if !validFind {
         let error = lastError()
-        if error != 2 && error != 3 {
+        if error != 2 {
             status = statusFromError(error)
         }
     }
@@ -1624,9 +1730,14 @@ fun removeTreeWide(widePath: CConstPointer<U16>, wideLength: USize) -> I32 {
             }
             let child = ptrFromAddr::<U16>(ptrAddr::<U8>(childAllocation))
             ptrCopyNonOverlapping::<U16>(widePath, child, wideLength)
-            ptrWrite::<U16>(ptrAdd::<U16>(child, wideLength), 92)
-            ptrCopyNonOverlapping::<U16>(ptrAsConst::<U16>(namePtr), ptrAdd::<U16>(child, wideLength + 1), nameLength)
-            ptrWrite::<U16>(ptrAdd::<U16>(child, wideLength + 1 + nameLength), 0)
+            var childOffset = wideLength
+            if winChildNeedsSeparator(widePath, wideLength) {
+                ptrWrite::<U16>(ptrAdd::<U16>(child, childOffset), 92)
+                childOffset += 1
+            }
+            ptrCopyNonOverlapping::<U16>(ptrAsConst::<U16>(namePtr), ptrAdd::<U16>(child, childOffset), nameLength)
+            let childLength = childOffset + nameLength
+            ptrWrite::<U16>(ptrAdd::<U16>(child, childLength), 0)
             var childStatus: I32 = statusOk
             if (childAttributes & winAttrDirectory) != 0 {
                 if (childAttributes & winAttrReparse) != 0 {
@@ -1635,7 +1746,7 @@ fun removeTreeWide(widePath: CConstPointer<U16>, wideLength: USize) -> I32 {
                         childStatus = statusFromError(lastError())
                     }
                 } else {
-                    childStatus = removeTreeWide(ptrAsConst::<U16>(child), wideLength + 1 + nameLength)
+                    childStatus = removeTreeWide(ptrAsConst::<U16>(child), childLength)
                 }
             } else {
                 let ok: I32 = trust { cDeleteFileW(ptrAsConst::<U16>(child)) }
@@ -1653,13 +1764,13 @@ fun removeTreeWide(widePath: CConstPointer<U16>, wideLength: USize) -> I32 {
         if more == 0 {
             let error = lastError()
             if error != 18 {
-                status = statusSystemError
+                status = statusFromError(error)
             }
             break
         }
     }
     if validFind {
-        let _ = trust { cFindClose(findHandle) }
+        status = winCloseFind(findHandle, status)
     }
     freeBytes(findData)
     freeBytes(ptrFromAddr::<U8>(ptrAddr::<U16>(pattern)))
@@ -1703,17 +1814,27 @@ pkg fun writeAtomic(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
         return encodedPath.status
     }
     let pathLength = cWideStringLength(ptrAsConst::<U16>(encodedPath.data))
+    let rootLength = winMkdirRootLength(encodedPath.data, pathLength)
+    var prefixLength = pathLength
+    while prefixLength > rootLength && !winIsSeparator(winPathUnit(encodedPath.data, prefixLength - 1)) {
+        prefixLength -= 1
+    }
+    if prefixLength == pathLength {
+        freeEncodedWide(encodedPath)
+        return statusInvalidArgument
+    }
     var suffixScratch: Array<U8, 64> = zeroSmallScratch
     let suffixPtr: CPointer<U8> = trust {
         ptrCast::<Array<U8, 64>, U8>(addressOfMut::<Array<U8, 64>>(mut suffixScratch))
     }
-    let tempBytes = allocBytes((pathLength + 64 + 1) * 2)
+    let tempBytes = allocBytes((prefixLength + 64 + 1) * 2)
     if isNull::<U8>(tempBytes) {
         freeEncodedWide(encodedPath)
         return statusOutOfMemory
     }
     let tempWide = ptrFromAddr::<U16>(ptrAddr::<U8>(tempBytes))
-    ptrCopyNonOverlapping::<U16>(ptrAsConst::<U16>(encodedPath.data), tempWide, pathLength)
+    // Keep only the parent prefix so a maximum-length target name still fits.
+    ptrCopyNonOverlapping::<U16>(ptrAsConst::<U16>(encodedPath.data), tempWide, prefixLength)
     let pid: U32 = trust { cGetCurrentProcessId() }
     let counterSlot = addressOfMut::<U64>(mut windowsTempCounter)
     var attempt: I32 = 0
@@ -1756,10 +1877,10 @@ pkg fun writeAtomic(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
         var i: USize = 0
         while i < suffixLength {
             let code = ptrRead::<U8>(ptrAsConst::<U8>(ptrAdd::<U8>(suffixPtr, i))) as U16
-            ptrWrite::<U16>(ptrAdd::<U16>(tempWide, pathLength + i), code)
+            ptrWrite::<U16>(ptrAdd::<U16>(tempWide, prefixLength + i), code)
             i += 1
         }
-        ptrWrite::<U16>(ptrAdd::<U16>(tempWide, pathLength + suffixLength), 0)
+        ptrWrite::<U16>(ptrAdd::<U16>(tempWide, prefixLength + suffixLength), 0)
         let handle: CPointer<U8> = trust {
             cCreateFileW(
                 ptrAsConst::<U16>(tempWide),
@@ -1783,7 +1904,7 @@ pkg fun writeAtomic(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
         }
         let token = io.encodeWindowsHandle(handle)
         var written: USize = 0
-        let writeStatus = io.writeHandle(token, data.data, data.length, addressOfMut::<USize>(mut written))
+        let writeStatus = io.writeHandle(token, data.data, data.length, addressOfMut::<USize>(mut written), .All)
         if writeStatus != statusOk {
             let _ = io.closeHandle(token)
             let _ = trust { cDeleteFileW(ptrAsConst::<U16>(tempWide)) }
@@ -1868,19 +1989,26 @@ pkg fun readDir(path: RuntimeBytes, outList: CPointer<RuntimeDirList>) -> I32 {
     let findHandle: CPointer<U8> = trust {
         cFindFirstFileW(ptrAsConst::<U16>(pattern), findData)
     }
-    var validFind = !isNull::<U8>(findHandle) && ptrAddr::<U8>(findHandle) != 18446744073709551615
+    let validFind = !isNull::<U8>(findHandle) && ptrAddr::<U8>(findHandle) != 18446744073709551615
     if !validFind {
         let error = lastError()
-        if error == 2 || error == 3 {
-            freeBytes(findData)
-            freeBytes(ptrFromAddr::<U8>(ptrAddr::<U16>(pattern)))
-            freeEncodedWide(encoded)
-            return statusOk
+        var status = statusFromError(error)
+        if error == 2 {
+            // A wildcard with no matches can also mean an empty directory.
+            // Check again because the directory may have been removed or replaced.
+            let current: U32 = trust { cGetFileAttributesW(ptrAsConst::<U16>(encoded.data)) }
+            if current == winInvalidAttributes {
+                status = statusFromError(lastError())
+            } else if (current & winAttrDirectory) != 0 {
+                status = statusOk
+            } else {
+                status = statusSystemError
+            }
         }
         freeBytes(findData)
         freeBytes(ptrFromAddr::<U8>(ptrAddr::<U16>(pattern)))
         freeEncodedWide(encoded)
-        return statusFromError(error)
+        return status
     }
     var temp: CPointer<RuntimeDirEntry> = nullPtr::<RuntimeDirEntry>()
     var count: USize = 0
@@ -1902,13 +2030,7 @@ pkg fun readDir(path: RuntimeBytes, outList: CPointer<RuntimeDirList>) -> I32 {
             }
             let entryAttributes = winReadFindAttributes(findData)
             let kind = winKindFromAttributes(entryAttributes)
-            var needsSlash = true
-            if path.length != 0 {
-                let lastByte = ptrRead::<U8>(constPtrAdd::<U8>(path.data, path.length - 1))
-                if lastByte == 47 || lastByte == 92 {
-                    needsSlash = false
-                }
-            }
+            let needsSlash = winChildNeedsSeparator(ptrAsConst::<U16>(encoded.data), wideLength)
             var extra: USize = 0
             if needsSlash {
                 extra = 1
@@ -1938,7 +2060,7 @@ pkg fun readDir(path: RuntimeBytes, outList: CPointer<RuntimeDirList>) -> I32 {
                 }
                 var offset = path.length
                 if needsSlash {
-                    ptrWrite::<U8>(ptrAdd::<U8>(pathAllocation, offset), 47)
+                    ptrWrite::<U8>(ptrAdd::<U8>(pathAllocation, offset), 92)
                     offset += 1
                 }
                 if nameBuffer.length != 0 {
@@ -2011,7 +2133,7 @@ pkg fun readDir(path: RuntimeBytes, outList: CPointer<RuntimeDirList>) -> I32 {
             break
         }
     }
-    let _ = trust { cFindClose(findHandle) }
+    listStatus = winCloseFind(findHandle, listStatus)
     freeBytes(findData)
     freeBytes(ptrFromAddr::<U8>(ptrAddr::<U16>(pattern)))
     freeEncodedWide(encoded)

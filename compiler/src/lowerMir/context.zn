@@ -5,13 +5,13 @@
 use zeno.diag.{Diagnostic, ErrorCode, Span, makeError, makeStagedError}
 use zeno.hir.{
     HirAccessMode, HirAssignOp, HirBinaryOp, HirBodyId, HirConstValue, HirExprId, HirExprKind,
-    HirFnId, HirLocalId, HirModule, HirPatternId, HirPrimitiveKind, HirReturnMode, HirTypeId,
+    HirDeclKind, HirFnId, HirLocalId, HirModule, HirPatternId, HirPrimitiveKind, HirReturnMode, HirTypeId,
     HirTypeKind, HirUnaryOp, emptyHirConstValue, noHirBody, noHirExpr, noHirFn, noHirLocal,
-    noHirPattern, noHirType,
+    noHirDecl, noHirPattern, noHirType,
 }
 use zeno.mir.{
     MirBlockId, MirDropFlagId, MirFnId, MirFunction, MirLocalId, MirLowerOptions, MirModule,
-    MirOperand, MirOperandKind, MirOwnershipKind, MirPlace, MirProjection, MirRvalue,
+    MirOperand, MirOperandKind, MirOwnershipKind, MirPlace, MirProjection, MirProjectionKind, MirRvalue,
     MirRvalueKind, MirStmt, MirSwitchTarget, MirTerminator, assignStmt, constOperand, copyOperand,
     fieldProjection, fnOperand, gotoTerminator, localPlace, makeMirLocal, moveOperand,
     noMirDropFlag, noMirLocal, normalEdge, returnTerminator, useRvalue,
@@ -31,6 +31,11 @@ pub struct MirPatternBinding {
     pub typeId: HirTypeId
 }
 
+pub struct MirFieldDrop {
+    pub place: MirPlace
+    pub flag: MirDropFlagId
+}
+
 pub struct MirLowerContext {
     pub hir: HirModule
     pub options: MirLowerOptions
@@ -45,6 +50,8 @@ pub struct MirLowerContext {
     pub hirToMirLocal: Vec<MirLocalId>
     pub hirToMirFn: Vec<MirFnId>
     pub liveLocals: Vec<MirLocalId>
+    pub destroyFields: Vec<MirFieldDrop>
+    pub destroyReceiver: MirLocalId
     pub scopeStarts: Vec<USize>
     pub loops: Vec<MirLoopFrame>
     pub tempCounter: USize
@@ -84,6 +91,35 @@ pub fun appendPlaceProjection(move base: MirPlace, move projection: MirProjectio
 
 pub fun appendFieldProjection(move base: MirPlace, fieldIndex: USize, typeId: HirTypeId) -> MirPlace {
     return appendPlaceProjection(move base, fieldProjection(fieldIndex, typeId))
+}
+
+impl MirLowerContext {
+    pub fun appendExprField(self, move base: MirPlace, exprId: HirExprId) -> MirPlace {
+        let expr = self.hir.expr(exprId)
+        if expr.targetType != noHirType {
+            var payload = fieldProjection(0, expr.targetType)
+            payload.kind = .ContainerValue
+            let inner = appendPlaceProjection(move base, move payload)
+            if expr.declId == noHirDecl {
+                return move inner
+            }
+            return appendFieldProjection(move inner, expr.indexValue, expr.typeId)
+        }
+        return appendFieldProjection(move base, expr.indexValue, expr.typeId)
+    }
+}
+
+fun includesDestroyField(place: MirPlace, field: MirPlace) -> Bool {
+    if field.local != place.local || place.projections.len() > field.projections.len() {
+        return false
+    }
+    for i in 0..place.projections.len() {
+        let step = place.projections.at(i)
+        if step.kind != MirProjectionKind.Field || step.fieldIndex != field.projections.at(i).fieldIndex {
+            return false
+        }
+    }
+    return true
 }
 
 pub fun baseRvalue(span: Span) -> MirRvalue {
@@ -188,7 +224,7 @@ impl MirLowerContext {
         if ty.kind == HirTypeKind.Slice || ty.kind == HirTypeKind.MutSlice {
             return false
         }
-        if ty.kind == HirTypeKind.Pointer || ty.kind == HirTypeKind.Function {
+        if ty.kind == HirTypeKind.Pointer {
             return false
         }
         if ty.kind == HirTypeKind.Inferred || ty.kind == HirTypeKind.Error {
@@ -265,6 +301,7 @@ impl MirLowerContext {
         var info = self.currentFn.localMut(local)
         info.borrowPosition = true
         info.hasDropFlag = false
+        info.fieldDropEnd = info.fieldDropStart
     }
 
     pub fun disableDropFor(mut self, local: MirLocalId) {
@@ -274,6 +311,7 @@ impl MirLowerContext {
         var info = self.currentFn.localMut(local)
         info.hasDropFlag = false
         info.ownership = .SharedBorrow
+        info.fieldDropEnd = info.fieldDropStart
     }
 
     pub fun calleeReturnMode(self, fnId: HirFnId) -> HirReturnMode {
@@ -363,6 +401,9 @@ impl MirLowerContext {
             }
         }
         if expr.kind == HirExprKind.Field || expr.kind == HirExprKind.Index {
+            if expr.access == HirAccessMode.Move && self.isTrackedFieldExpr(exprId) {
+                return false
+            }
             return !self.isCopyType(expr.typeId)
         }
         if expr.kind == HirExprKind.If {
@@ -401,14 +442,14 @@ impl MirLowerContext {
                 if borrowedBase && !explicitMove {
                     return copyOperand(move place)
                 }
-                if place.projections.len() == 0 && place.local != noMirLocal {
-                    self.markMoved(span, place.local)
-                }
+                self.markPlaceMoved(span, place)
                 return moveOperand(move place)
             }
             return copyOperand(move place)
         }
-        if passByPtr {
+        if passByPtr || (access != HirAccessMode.Move && !self.isCopyType(self.typeOfExpr(argExpr))) {
+            // A read-only parameter borrows an owned temporary. Its drop flag
+            // stays with the caller, just as for a named argument.
             let temp = self.lowerExpr(argExpr)
             return copyOperand(localPlace(span, temp, .Read))
         }
@@ -594,7 +635,10 @@ impl MirLowerContext {
         if !info.hasDropFlag {
             return
         }
-        let flagId = info.dropFlag
+        self.emitFlagValue(span, local, info.dropFlag, value)
+    }
+
+    fun emitFlagValue(mut self, span: Span, local: MirLocalId, flagId: MirDropFlagId, value: Bool) {
         var stmt = makeNopStmt(span)
         stmt.kind = .SetDropFlag
         stmt.local = local
@@ -605,6 +649,124 @@ impl MirLowerContext {
 
     pub fun markMoved(mut self, span: Span, local: MirLocalId) {
         self.emitSetDropFlag(span, local, false)
+        if self.destroyFields.len() > 0 {
+            self.setDestroyFieldFlags(span, localPlace(span, local, .Move), false)
+        }
+    }
+
+    pub fun markPlaceMoved(mut self, span: Span, place: MirPlace) {
+        if place.projections.len() == 0 {
+            self.markMoved(span, place.local)
+        } else {
+            self.setDestroyFieldFlags(span, place, false)
+        }
+    }
+
+    pub fun isTrackedFieldExpr(self, exprId: HirExprId) -> Bool {
+        if self.destroyFields.len() == 0 || self.hir.expr(exprId).kind != HirExprKind.Field {
+            return false
+        }
+        var base = self.hir.expr(exprId).lhs
+        while base < self.hir.exprs.len() {
+            let expr = self.hir.expr(base)
+            if expr.kind == HirExprKind.Local {
+                let local = self.lookupHirLocal(expr.localId)
+                if local >= self.currentFn.locals.len() {
+                    return false
+                }
+                let info = self.currentFn.local(local)
+                return info.fieldDropStart != info.fieldDropEnd
+            }
+            if expr.kind != HirExprKind.Field {
+                return false
+            }
+            base = expr.lhs
+        }
+        return false
+    }
+
+    fun setDestroyFieldFlags(mut self, span: Span, place: MirPlace, value: Bool) {
+        if place.local >= self.currentFn.locals.len() {
+            return
+        }
+        let start = self.currentFn.local(place.local).fieldDropStart
+        let end = self.currentFn.local(place.local).fieldDropEnd
+        for i in start..end {
+            let entry = self.destroyFields.at(i)
+            if includesDestroyField(place, entry.place) {
+                self.emitFlagValue(span, place.local, entry.flag, value)
+            }
+        }
+    }
+
+    pub fun prepareDestroyFields(mut self, span: Span, local: MirLocalId, typeId: HirTypeId, receiver: Bool, initialized: Bool) {
+        let start = self.destroyFields.len()
+        self.collectDestroyFields(span, localPlace(span, local, .Move), typeId, true, receiver, initialized)
+        let end = self.destroyFields.len()
+        var info = self.currentFn.localMut(local)
+        info.fieldDropStart = start
+        info.fieldDropEnd = end
+    }
+
+    fun collectDestroyFields(mut self, span: Span, place: MirPlace, typeId: HirTypeId, root: Bool, receiver: Bool, initialized: Bool) {
+        if !self.needsDropType(typeId) {
+            return
+        }
+        let ty = self.hir.typeAt(typeId)
+        if ty.kind == HirTypeKind.Tuple {
+            for i in 0..ty.elements.len() {
+                let element = ty.elements.at(i)
+                self.collectDestroyFields(span, appendFieldProjection(cloneMirPlace(place), i, element), element, false, false, initialized)
+            }
+            return
+        }
+        let declId = ty.declId
+        if ty.kind == HirTypeKind.Named && declId < self.hir.decls.len() {
+            let decl = self.hir.decl(declId)
+            // Built-in containers and nested custom owners keep their own drop glue.
+            if decl.kind == HirDeclKind.Struct && (receiver || (!decl.hasDestroyFn && decl.builtinRole == .None)) {
+                for i in 0..decl.fields.len() {
+                    let declared = decl.fields.at(i).typeId
+                    let concrete = self.hir.typeMember(typeId, declared)
+                    let fieldType = if concrete == noHirType { declared } else { concrete }
+                    self.collectDestroyFields(span, appendFieldProjection(cloneMirPlace(place), i, fieldType), fieldType, false, false, initialized)
+                }
+                return
+            }
+        }
+        if !root {
+            let flag = self.currentFn.addDropFlag(span, place.local, initialized)
+            self.destroyFields.push(MirFieldDrop { place: cloneMirPlace(place), flag: flag })
+        }
+    }
+
+    pub fun emitDestroyFieldDrops(mut self, span: Span, place: MirPlace) -> Bool {
+        if place.local >= self.currentFn.locals.len() {
+            return false
+        }
+        let start = self.currentFn.local(place.local).fieldDropStart
+        let end = self.currentFn.local(place.local).fieldDropEnd
+        var handled = false
+        for i in 0..(end - start) {
+            let entry = self.destroyFields.at(end - 1 - i)
+            if !includesDestroyField(place, entry.place) {
+                continue
+            }
+            handled = true
+            let mutPlace = cloneMirPlace(entry.place)
+            let flag = entry.flag
+            let nextBlock = self.currentFn.addBlock(span, false)
+            var term = returnTerminator(span)
+            term.kind = .Drop
+            term.dropPlace = move mutPlace
+            term.hasDropFlag = true
+            term.dropFlag = flag
+            term.next = normalEdge(nextBlock)
+            self.terminateCurrent(span, move term)
+            self.enterBlock(nextBlock)
+            self.emitFlagValue(span, place.local, flag, false)
+        }
+        return handled
     }
 
     pub fun emitAssign(mut self, span: Span, move destination: MirPlace, move rvalue: MirRvalue) {
@@ -612,6 +774,9 @@ impl MirLowerContext {
         let noProj = destination.projections.len() == 0
         let takesOwnership = rvalue.kind != MirRvalueKind.Borrow &&
             (rvalue.kind != MirRvalueKind.Use || rvalue.operand.kind != MirOperandKind.Copy)
+        if self.destroyFields.len() > 0 && takesOwnership {
+            self.setDestroyFieldFlags(span, destination, true)
+        }
         let stmt = assignStmt(span, move destination, move rvalue)
         self.pushStmt(span, move stmt)
         if noProj && destLocal != noMirLocal && takesOwnership {
@@ -683,6 +848,18 @@ impl MirLowerContext {
         return move term
     }
 
+    fun emitLocalDrop(mut self, span: Span, local: MirLocalId) {
+        if self.emitDestroyFieldDrops(span, localPlace(span, local, .Move)) {
+            self.emitSetDropFlag(span, local, false)
+            return
+        }
+        let nextBlock = self.currentFn.addBlock(span, false)
+        var term = self.makeDropTerminator(span, local)
+        term.next = normalEdge(nextBlock)
+        self.terminateCurrent(span, move term)
+        self.enterBlock(nextBlock)
+    }
+
     pub fun collectDropsFrom(self, mark: USize) -> Vec<MirLocalId> {
         var drops = Vec::<MirLocalId>.withCapacity(8)
         var index = self.liveLocals.len()
@@ -702,12 +879,7 @@ impl MirLowerContext {
         }
         var index: USize = 0
         while index < drops.len() {
-            let local = drops.at(index)
-            let nextBlock = self.currentFn.addBlock(span, false)
-            var term = self.makeDropTerminator(span, local)
-            term.next = normalEdge(nextBlock)
-            self.terminateCurrent(span, move term)
-            self.enterBlock(nextBlock)
+            self.emitLocalDrop(span, drops.at(index))
             index += 1
         }
         self.terminateGoto(span, target)
@@ -718,16 +890,15 @@ impl MirLowerContext {
             return
         }
         let drops = self.collectDropsFrom(0)
-        self.liveLocals.clear()
+        // This return ends only the current control-flow path. Sibling
+        // branches still need the enclosing scopes and their drop flags.
         var index: USize = 0
         while index < drops.len() {
-            let local = drops.at(index)
-            let nextBlock = self.currentFn.addBlock(span, false)
-            var term = self.makeDropTerminator(span, local)
-            term.next = normalEdge(nextBlock)
-            self.terminateCurrent(span, move term)
-            self.enterBlock(nextBlock)
+            self.emitLocalDrop(span, drops.at(index))
             index += 1
+        }
+        if self.destroyReceiver != noMirLocal {
+            self.emitDestroyFieldDrops(span, localPlace(span, self.destroyReceiver, .Move))
         }
         if self.currentTerminated {
             self.enterBlock(self.currentFn.addBlock(span, false))

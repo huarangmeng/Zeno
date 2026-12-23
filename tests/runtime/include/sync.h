@@ -27,10 +27,15 @@ enum zeno_runtime_sync_status {
 /*
  * Destroy consumes a handle only when it returns OK. Destruction must not race
  * any operation on the same object. Condvar waits require the calling thread
- * to own mutex; they return with mutex owned, including on timeout.
+ * to own mutex; they return with mutex owned, including on timeout. Timeouts
+ * use elapsed time and are unaffected by changes to the wall clock. A zero
+ * timeout still performs the wait operation, releasing and reacquiring mutex.
  */
 ZENO_RUNTIME_API int32_t
 zeno_runtime_mutex_create(zeno_runtime_mutex **out_mutex) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.sync.mutexCreate");
+/* Returns a nonzero identity unique to the lifetime of a live mutex, or zero for NULL. */
+ZENO_RUNTIME_API uint64_t
+zeno_runtime_mutex_identity(zeno_runtime_mutex *mutex) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.sync.mutexIdentity");
 ZENO_RUNTIME_API int32_t
 zeno_runtime_mutex_destroy(zeno_runtime_mutex *mutex) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.sync.mutexDestroy");
 ZENO_RUNTIME_API int32_t

@@ -12,7 +12,7 @@
 #     1. runtime1.ll == runtime2.ll   (运行时字节级不动点)
 #     2. compiler2.ll == compiler3.ll (编译器字节级不动点)
 #     3. zeno2 / zeno3 零 libc++ / libstdc++ 依赖
-#     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（81/81 runtime.<mod>.<name> 符号）
+#     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（86/86 runtime.<mod>.<name> 符号）
 #     5. zeno test compiler 编译器自身全部单元测试通过
 #     6. zeno2 / zeno3 均通过全量 tests/spec + package-tests + examples 且 JSON 诊断字节一致
 #   最终发布无后缀产物：
@@ -37,6 +37,8 @@ COMPILER_ARG="compiler"
 RUNTIME_ARG="runtime"
 OUT_ARG="out/bootstrap"
 SKIP_SPEC=0
+SPEC_TIMEOUT=120
+SPEC_JOBS="${ZENO_SPEC_JOBS:-1}"
 PYTHON_BIN="${PYTHON:-python3}"
 if [[ -n "${ZENO_LLVM_CLANG:-}" ]]; then
     CLANG_BIN="$ZENO_LLVM_CLANG"
@@ -61,6 +63,8 @@ usage() {
   --compiler DIR       Zeno 编译器源码包目录（默认 compiler）
   --runtime DIR        Zeno 运行时源码包目录（默认 runtime）
   --out DIR            自举产物与测试报告输出目录（默认 out/bootstrap）
+  --spec-timeout SEC   规格验收中每条命令的超时秒数（正整数，默认 120）
+                     ZENO_SPEC_JOBS 可指定并行用例数（默认 1）
   --skip-spec          只执行双不动点、零 C++ 校验、运行时测试与编译器自测，跳过 tests/spec 回归
   --install-seed       验收通过后将无后缀 zeno 与 libzeno-runtime.a 安装到 ~/.zeno/bootstrap/
   -h, --help           显示本帮助
@@ -170,6 +174,15 @@ while [[ $# -gt 0 ]]; do
             OUT_ARG="${1#*=}"
             shift
             ;;
+        --spec-timeout)
+            [[ $# -ge 2 ]] || { echo "错误: $1 需要秒数参数" >&2; exit 2; }
+            SPEC_TIMEOUT="$2"
+            shift 2
+            ;;
+        --spec-timeout=*)
+            SPEC_TIMEOUT="${1#*=}"
+            shift
+            ;;
         --skip-spec)
             SKIP_SPEC=1
             shift
@@ -189,6 +202,15 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if ! [[ "$SPEC_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: ZENO_SPEC_JOBS 必须为正整数" >&2
+    exit 2
+fi
+if ! [[ "$SPEC_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "错误: --spec-timeout 必须为正整数" >&2
+    exit 2
+fi
 
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
     echo "错误: 找不到 Python 解释器: $PYTHON_BIN" >&2
@@ -339,6 +361,7 @@ check_zero_cpp_linkage "$ZENO2_BIN" "zeno2"
 check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
 
 bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB"
+ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$ZENO2_BIN" "$RT2_LIB"
 
 echo "==> 运行编译器自身单元测试 (zeno test $COMPILER_ARG)"
 (cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" test "$COMPILER_ARG")
@@ -396,7 +419,8 @@ for pair in "zeno2:$ZENO2_BIN" "zeno3:$ZENO3_BIN"; do
     compiler="${pair#*:}"
     report="$REPORT_DIR/spec-$label.json"
     echo "==> 使用零 C++ $label 运行全量 tests/spec、包级测试与 examples"
-    (cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$PYTHON_BIN" "$SPEC_DRIVER" --compiler "$compiler" --report "$report")
+    (cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$PYTHON_BIN" "$SPEC_DRIVER" \
+        --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$SPEC_JOBS" --report "$report")
 done
 
 echo "==> 比较 zeno2 与 zeno3 的 tests/spec JSON 诊断输出（字节级一致）"

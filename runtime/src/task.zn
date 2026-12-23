@@ -1,12 +1,13 @@
 //! 纯 Zeno 任务运行时：任务句柄、完成通知、取消与结果传递。
 
-use core.ffi.CPointer
+use core.ffi.{CFunction, CPointer}
 use core.raw.{
     addressOfMut, atomicCompareExchangeU64, atomicFetchSubU64, atomicLoadU64, atomicStoreU64,
     isNull, nullPtr, ptrAddr, ptrAsConst, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
     ptrWriteBytes,
 }
 
+use runtime.sys.callback.invokeIntCallback
 use runtime.sys.mem.{allocBytes, freeBytes}
 use runtime.sys.sync.{
     SyncDeadline, broadcastCondvar, deadlineAfter, destroyCondStorage, destroyMutexStorage,
@@ -35,6 +36,8 @@ const taskResultStatusOffset: ISize = 152
 const taskResultValueOffset: ISize = 156
 const taskThreadIdOffset: ISize = 160
 const taskSlotOffset: ISize = 168
+const taskEntryOffset: ISize = 176
+const taskContextOffset: ISize = 184
 const taskAllocSize: USize = 192
 const registryTableOffset: USize = 64
 const registrySlotCount: U64 = 1024
@@ -166,23 +169,42 @@ fun releaseTask(task: CPointer<U8>) {
 
 fun waitForCompletion(
     task: CPointer<U8>,
-    hasDeadline: Bool,
-    deadline: SyncDeadline,
+    timeoutMilliseconds: Option<U64>,
 ) -> I32 {
     let lockError = lockMutex(task)
     if lockError != syncOk {
         return taskSystemError
     }
     let completedPointer = taskFieldU64(task, taskCompletedOffset)
+    if ptrReadMut::<U64>(completedPointer) != 0 {
+        let _ = unlockMutex(task)
+        return taskOk
+    }
+    // Consult the clock only if there is unfinished work and time to wait.
+    var deadline: Option<SyncDeadline> = None
+    if timeoutMilliseconds is Some(milliseconds) {
+        if milliseconds == 0 {
+            let _ = unlockMutex(task)
+            return taskTimeout
+        }
+        match deadlineAfter(milliseconds) {
+            Some(value) => { deadline = Some(value) }
+            None => {
+                let _ = unlockMutex(task)
+                return taskSystemError
+            }
+        }
+    }
     while ptrReadMut::<U64>(completedPointer) == 0 {
-        var status: I32 = syncOk
-        if hasDeadline {
-            status = waitCondvarUntil(taskCondPointer(task), task, deadline)
-        } else {
-            status = waitCondvar(taskCondPointer(task), task)
+        let status = match deadline {
+            Some(value) => waitCondvarUntil(taskCondPointer(task), task, value)
+            None => waitCondvar(taskCondPointer(task), task)
         }
         let completedNow = ptrReadMut::<U64>(completedPointer) != 0
-        if status == syncTimeout && !completedNow {
+        if status == syncTimeout {
+            if completedNow {
+                break
+            }
             let _ = unlockMutex(task)
             return taskTimeout
         }
@@ -205,18 +227,53 @@ fun joinCompleted(task: CPointer<U8>, outResult: CPointer<TaskResult>) -> I32 {
     return taskOk
 }
 
+fun taskStartPointer(task: CPointer<U8>, offset: ISize) -> CPointer<CPointer<U8>> {
+    return ptrCast::<U8, CPointer<U8>>(ptrByteAdd(task, offset))
+}
+
+fun taskWorker(task: CPointer<U8>) -> I32 {
+    // The spawning thread holds this mutex until the watcher exists or the
+    // entry is cleared. The callback context remains caller-owned on failure.
+    let _ = lockMutex(task)
+    let entry = ptrReadMut(taskStartPointer(task, taskEntryOffset))
+    let context = ptrReadMut(taskStartPointer(task, taskContextOffset))
+    let _ = unlockMutex(task)
+    if isNull::<U8>(entry) {
+        releaseTask(task)
+        return 0
+    }
+    let result = invokeIntCallback(entry, context)
+    // The watcher can reclaim the OS thread token as soon as this worker
+    // returns. Disable both lookups before allowing that to happen.
+    unregisterTaskFromRegistry(task)
+    let _ = lockMutex(task)
+    ptrWrite(taskStartPointer(task, taskEntryOffset), nullPtr::<U8>())
+    let _ = broadcastCondvar(taskCondPointer(task))
+    let _ = unlockMutex(task)
+    releaseTask(task)
+    return result
+}
+
 fun taskRunner(context: CPointer<U8>) -> I32 {
     let task = context
     let _ = detachSelf()
     let threadId = atomicLoadU64(ptrAsConst(taskFieldU64(task, taskThreadIdOffset)))
     var resultValue: I32 = 0
-    let _ = join(threadId, addressOfMut::<I32>(mut resultValue))
+    let joinStatus = join(threadId, addressOfMut::<I32>(mut resultValue))
     let value = resultValue
     let _ = lockMutex(task)
     let cancelPointer = taskFieldU64(task, taskCancelOffset)
     let cancelValue = atomicLoadU64(ptrAsConst(cancelPointer))
     var status: I32 = taskOk
-    if cancelValue != 0 {
+    if joinStatus != 0 {
+        // Even if the host could not join the thread, do not publish completion
+        // while the callback can still access its caller-owned context.
+        while !isNull::<U8>(ptrReadMut(taskStartPointer(task, taskEntryOffset))) {
+            let _ = waitCondvar(taskCondPointer(task), task)
+        }
+        let _ = detach(threadId)
+        status = taskSystemError
+    } else if cancelValue != 0 {
         status = taskCancelled
     }
     ptrWrite::<I32>(taskResultStatusPointer(task), status)
@@ -224,7 +281,6 @@ fun taskRunner(context: CPointer<U8>) -> I32 {
     ptrWrite::<U64>(taskFieldU64(task, taskCompletedOffset), 1)
     let _ = broadcastCondvar(taskCondPointer(task))
     let _ = unlockMutex(task)
-    unregisterTaskFromRegistry(task)
     releaseTask(task)
     return 0
 }
@@ -232,7 +288,7 @@ fun taskRunner(context: CPointer<U8>) -> I32 {
 @Export("runtime.task.spawn")
 @Abi(C)
 pub fun taskSpawn(
-    entry: fun(context: CPointer<U8>) -> I32,
+    entry: CFunction<fun(CPointer<U8>) -> I32>,
     context: CPointer<U8>,
     outTask: CPointer<CPointer<U8>>,
 ) -> I32 {
@@ -261,7 +317,8 @@ pub fun taskSpawn(
         freeBytes(task)
         return taskResourceStatusFromSync(condInitError)
     }
-    ptrWrite::<U64>(taskFieldU64(task, taskRefsOffset), 2)
+    // One reference each for the caller, worker, and watcher.
+    ptrWrite::<U64>(taskFieldU64(task, taskRefsOffset), 3)
     ptrWrite::<U64>(taskFieldU64(task, taskCancelOffset), 0)
     ptrWrite::<U64>(taskFieldU64(task, taskCompletedOffset), 0)
     ptrWrite::<I32>(taskResultStatusPointer(task), 0)
@@ -276,44 +333,66 @@ pub fun taskSpawn(
         return taskResourceUnavailable
     }
     ptrWrite::<U64>(taskFieldU64(task, taskSlotOffset), slotValue)
+    let lockStatus = lockMutex(task)
+    if lockStatus != syncOk {
+        unregisterTaskFromRegistry(task)
+        let _ = destroyCondStorage(condPointer)
+        let _ = destroyMutexStorage(task)
+        freeBytes(task)
+        return taskResourceStatusFromSync(lockStatus)
+    }
+    let entrySlot = taskStartPointer(task, taskEntryOffset)
+    ptrWrite(entrySlot, entryPointer)
+    ptrWrite(taskStartPointer(task, taskContextOffset), context)
     let threadSlot = taskFieldU64(task, taskThreadIdOffset)
-    let createStatus = spawnTask(entry, context, threadSlot)
+    var workerThread: U64 = 0
+    let createStatus = spawnTask(
+        taskWorker as CFunction<fun(CPointer<U8>) -> I32>,
+        task,
+        addressOfMut::<U64>(mut workerThread),
+    )
     if createStatus != 0 {
+        let _ = unlockMutex(task)
         unregisterTaskFromRegistry(task)
         let _ = destroyCondStorage(condPointer)
         let _ = destroyMutexStorage(task)
         freeBytes(task)
         return taskSpawnStatusFromThread(createStatus)
     }
+    atomicStoreU64(threadSlot, workerThread)
     var watcherThread: U64 = 0
     let watcherStatus = spawnTask(
-        taskRunner,
+        taskRunner as CFunction<fun(CPointer<U8>) -> I32>,
         task,
         addressOfMut::<U64>(mut watcherThread),
     )
     if watcherStatus != 0 {
         let threadId = atomicLoadU64(ptrAsConst(threadSlot))
-        let _ = detach(threadId)
+        ptrWrite(entrySlot, nullPtr::<U8>())
+        // Remove the entry before detaching: Windows may free its thread token
+        // as soon as the worker exits.
         unregisterTaskFromRegistry(task)
-        let _ = destroyCondStorage(condPointer)
-        let _ = destroyMutexStorage(task)
-        freeBytes(task)
+        let _ = detach(threadId)
+        let _ = unlockMutex(task)
+        // Drop the caller and watcher references; the worker owns the last one.
+        releaseTask(task)
+        releaseTask(task)
         return taskSpawnStatusFromThread(watcherStatus)
     }
     ptrWrite::<CPointer<U8>>(outTask, task)
+    let _ = unlockMutex(task)
     return taskOk
 }
 
 fun selfJoinCheck(task: CPointer<U8>) -> Bool {
+    if lockMutex(task) != syncOk {
+        return false
+    }
     let threadId = atomicLoadU64(ptrAsConst(taskFieldU64(task, taskThreadIdOffset)))
-    if threadId == 0 || !isCurrent(threadId) {
-        return false
-    }
-    let completed = ptrReadMut::<U64>(taskFieldU64(task, taskCompletedOffset))
-    if completed != 0 {
-        return false
-    }
-    return true
+    let entry = ptrReadMut(taskStartPointer(task, taskEntryOffset))
+    let selfJoin = !isNull::<U8>(entry) && threadId != 0 && isCurrent(threadId)
+    let _ = unlockMutex(task)
+    return selfJoin
 }
 
 @Export("runtime.task.join")
@@ -325,8 +404,7 @@ pub fun taskJoin(task: CPointer<U8>, outResult: CPointer<TaskResult>) -> I32 {
     if selfJoinCheck(task) {
         return taskSelfJoin
     }
-    let unusedDeadline = SyncDeadline { first: 0, second: 0 }
-    let status = waitForCompletion(task, false, unusedDeadline)
+    let status = waitForCompletion(task, None)
     if status == taskOk {
         return joinCompleted(task, outResult)
     }
@@ -346,8 +424,7 @@ pub fun taskJoinTimeout(
     if selfJoinCheck(task) {
         return taskSelfJoin
     }
-    let deadline = deadlineAfter(timeoutMilliseconds)
-    let status = waitForCompletion(task, true, deadline)
+    let status = waitForCompletion(task, Some(timeoutMilliseconds))
     if status == taskOk {
         return joinCompleted(task, outResult)
     }
@@ -377,10 +454,13 @@ pub fun taskDetach(task: CPointer<U8>) -> I32 {
 @Export("runtime.task.cancelRequested")
 @Abi(C)
 pub fun taskCancelRequested() -> I32 {
-    let registry = ensureRegistry()
-    if isNull::<U8>(registry) {
+    // Only task registration creates the registry. An ordinary thread polling
+    // cancellation before any task exists has nothing to observe.
+    let address = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut registryPointer)))
+    if address == 0 {
         return 0
     }
+    let registry = ptrFromAddr::<U8>(address as USize)
     let lockError = lockMutex(registry)
     if lockError != syncOk {
         return 0

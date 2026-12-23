@@ -13,6 +13,8 @@
 | `2` | CLI 用法错误 | 未知子命令、非法参数组合、缺失必需路径参数 |
 | `3` | 编译器内部错误（ICE） | 验证器断言失败、外部工具异常崩溃等不可恢复故障 |
 
+命令行参数必须是有效的 UTF-8。参数读取或解码失败时，`zeno` 在解析选项前向 `stderr` 输出文本诊断并返回 `2`。
+
 ---
 
 ## 2. 子命令与参数契约
@@ -106,12 +108,12 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 | `tests/spec/package-fail/<case>/` | `zeno package-check <case-dir> --diagnostic-format json` | 退出码 `1`；匹配目录内 `Zeno.toml` 或 `Zeno.lock` 中 `# expected-error[E....]` 标记的错误码与行号 |
 | `tests/spec/codegen-*`、`incremental-*` | `zeno layout-check --format json` / `zeno incremental-check --format json` | 校验 TOML 内 `[expect.layout]`、`[expect.mir]`、`[expect]` 断言 |
 | `compiler/`、`runtime/`、`lib/zeno/{core,alloc,std}/` | `zeno test <pkg> --diagnostic-format json` | 五个包的 `package-tests` 分类：运行 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试，退出码 `0`、零错误诊断 |
-| `examples/*.zn` | `zeno test <file.zn>`（`hello.zn` 额外执行 `zeno build` 并运行二进制核对 stdout） | 退出码 `0`、Dev 与 Release 行为一致 |
+| `examples/*.zn` | `zeno test <file.zn>`（`hello.zn` 额外执行 `zeno build` 并运行二进制核对 stdout） | 普通示例退出码 `0`；延期示例要求 `check` 通过、`test` 报告同行同码的延期诊断 |
 
 ---
 
 ## 5. 验证脚本契约（`scripts/dev_verify.sh` 与 `scripts/verify_bootstrap.sh`）
 
 - 日常快速自验证：`scripts/dev_verify.sh` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）。
-- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、`tests/runtime/run_smoke.sh`（81 符号 + 4/4 烟雾测试）、`zeno test compiler` 与全量 `tests/spec` + `package-tests` + `examples`（89/89，且前后两代 JSON 诊断逐字节一致），通过后发布无后缀成品 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
-- 当前仍以显式诊断门控的延后特性：`async`/`await` 状态机降级（`E9001`）、远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）。
+- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、运行时与 C ABI 烟雾测试、编译器自测与真实构建及增量回归。两代编译器分别运行全量规格、包测试和示例，并逐字节比较规格的 JSON 诊断。通过后发布 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。详见[验收文档](TESTING.md)。
+- 当前仍以显式诊断门控的延后特性：`async`/`await` 状态机降级（`E9001`）、远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、字符串插值降级（`E9004`）、尚未接通的标准库线程与任务操作（`E9005`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、调用自动派生的 `Debug.debug`（`E9008`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）。

@@ -4,8 +4,9 @@
 
 use zeno.diag.Span
 use zeno.hir.{
-    HirAccessMode, HirBinaryOp, HirConstKind, HirDeclId, HirExprId, HirExprKind, HirPatternId,
+    HirAccessMode, HirBinaryOp, HirDeclId, HirExprId, HirExprKind, HirPatternId,
     HirPatternKind, HirTypeId, HirUnaryOp, noHirDecl, noHirExpr, noHirPattern, noHirType,
+    nonnegativeIntegerValue,
 }
 use zeno.lowerMir.context.{
     MirLowerContext, MirPatternBinding, appendFieldProjection, appendPlaceProjection,
@@ -13,10 +14,34 @@ use zeno.lowerMir.context.{
 }
 use zeno.mir.{
     MirBlockId, MirLocalId, MirOperand, MirPlace, MirProjection, constOperand, copyOperand,
-    fnOperand, localPlace, moveOperand, noMirLocal, useRvalue,
+    localPlace, moveOperand, noMirLocal, useRvalue,
 }
 
 impl MirLowerContext {
+    pub fun indexProjection(mut self, indexExpr: HirExprId, typeId: HirTypeId) -> MirProjection {
+        var projection = MirProjection {
+            kind: .Index,
+            fieldIndex: 0,
+            typeId: typeId,
+            indexLocal: noMirLocal,
+            constOffset: 0,
+            variantDecl: noHirDecl,
+            variantIndex: 0,
+        }
+        if self.hir.expr(indexExpr).kind == .Literal {
+            match nonnegativeIntegerValue(self.literalOf(indexExpr)) {
+                Some(offset) => {
+                    projection.kind = .ConstantIndex
+                    projection.constOffset = offset
+                    return move projection
+                }
+                None => {}
+            }
+        }
+        projection.indexLocal = self.lowerExpr(indexExpr)
+        return move projection
+    }
+
     pub fun operandForLocal(mut self, span: Span, local: MirLocalId, moveOut: Bool) -> MirOperand {
         if moveOut {
             self.markMoved(span, local)
@@ -47,9 +72,16 @@ impl MirLowerContext {
             let value = self.literalOf(exprId)
             return constOperand(span, move value)
         }
-        if kind == HirExprKind.FuncRef {
-            let fnId = self.hir.expr(exprId).fnId
-            return fnOperand(span, fnId)
+        if access == HirAccessMode.Move && !self.isCopyType(typeId) && self.isTrackedFieldExpr(exprId) {
+            let place = self.lowerPlace(exprId)
+            self.markPlaceMoved(span, place)
+            return moveOperand(move place)
+        }
+        if access != HirAccessMode.Move && !self.isCopyType(typeId) &&
+            self.hir.projectsPackedField(exprId) {
+            // A temporary borrow would hide the packed projection from the emitter.
+            let place = self.lowerPlace(exprId)
+            return copyOperand(move place)
         }
         let temp = self.lowerExpr(exprId)
         if temp == noMirLocal {
@@ -101,10 +133,8 @@ impl MirLowerContext {
         }
         if kind == HirExprKind.Field {
             let baseExpr = self.hir.expr(exprId).lhs
-            let fieldIndex = self.hir.expr(exprId).indexValue
-            var base = self.lowerPlace(baseExpr)
-            let projected = appendFieldProjection(move base, fieldIndex, typeId)
-            var out = move projected
+            let base = self.lowerPlace(baseExpr)
+            var out = self.appendExprField(move base, exprId)
             out.span = span
             out.access = access
             return move out
@@ -113,32 +143,7 @@ impl MirLowerContext {
             let baseExpr = self.hir.expr(exprId).lhs
             let indexExpr = self.hir.expr(exprId).rhs
             let base = self.lowerPlace(baseExpr)
-            var projection = MirProjection {
-                kind: .Index,
-                fieldIndex: 0,
-                typeId: typeId,
-                indexLocal: noMirLocal,
-                constOffset: 0,
-                variantDecl: noHirDecl,
-                variantIndex: 0,
-            }
-            let indexKind = self.hir.expr(indexExpr).kind
-            if indexKind == HirExprKind.Literal {
-                let literal = self.literalOf(indexExpr)
-                if literal.kind == HirConstKind.UInt {
-                    projection.kind = .ConstantIndex
-                    projection.constOffset = literal.uintValue
-                } else {
-                    projection.kind = .ConstantIndex
-                    if literal.intValue >= 0 {
-                        projection.constOffset = literal.intValue as U64
-                    }
-                }
-            } else {
-                let indexLocal = self.lowerExpr(indexExpr)
-                projection.kind = .Index
-                projection.indexLocal = indexLocal
-            }
+            let projection = self.indexProjection(indexExpr, typeId)
             var out = appendPlaceProjection(move base, move projection)
             out.span = span
             out.access = access
@@ -360,6 +365,16 @@ impl MirLowerContext {
         self.terminateGoto(span, failBlock)
     }
 
+    pub fun previewPatternBindings(mut self, span: Span, bindings: Vec<MirPatternBinding>) {
+        for i in 0..bindings.len() {
+            let binding = bindings.at(i)
+            if binding.mirLocal != noMirLocal {
+                let operand = copyOperand(cloneMirPlace(binding.source))
+                self.emitAssignOperand(span, binding.mirLocal, move operand)
+            }
+        }
+    }
+
     pub fun applyPatternBindings(mut self, span: Span, mut bindings: Vec<MirPatternBinding>, borrowed: Bool) {
         var i: USize = 0
         while i < bindings.len() {
@@ -375,10 +390,15 @@ impl MirLowerContext {
                     let operand = copyOperand(move sourcePlace)
                     self.emitAssignOperand(span, mirLocal, move operand)
                 } else {
-                    let sourceLocal = bindings.at(i).source.local
+                    let sourceLocal = sourcePlace.local
+                    let tracksFields = sourceLocal < self.currentFn.locals.len() &&
+                        self.currentFn.local(sourceLocal).fieldDropStart != self.currentFn.local(sourceLocal).fieldDropEnd
+                    if tracksFields {
+                        self.markPlaceMoved(span, sourcePlace)
+                    }
                     let operand = moveOperand(move sourcePlace)
                     self.emitAssignOperand(span, mirLocal, move operand)
-                    if sourceLocal != noMirLocal {
+                    if !tracksFields && sourceLocal != noMirLocal {
                         self.markMoved(span, sourceLocal)
                     }
                 }

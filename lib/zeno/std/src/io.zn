@@ -1,7 +1,7 @@
 //! Standard I/O streams, [Reader]/[Writer] interfaces, and synchronous [File] handles.
 
 use core.ffi.CPointer
-use core.raw.{mutSliceAsPtr, nullPtr}
+use core.raw.{isNull, mutSliceAsPtr, nullPtr}
 
 /// Recoverable error returned by I/O and filesystem operations.
 @Derive(Eq, Debug)
@@ -26,6 +26,10 @@ pub copy enum IoError {
     UnexpectedEof
     /// Input line exceeded the caller-provided byte limit.
     LineTooLong
+    /// The host could not allocate memory to complete the operation.
+    OutOfMemory
+    /// A nonblocking stream cannot make progress until it is ready.
+    WouldBlock
 }
 
 pkg fun hostIoError(status: I32) -> IoError {
@@ -37,6 +41,8 @@ pkg fun hostIoError(status: I32) -> IoError {
         5 => return .InvalidUtf8
         6 => return .Interrupted
         7 => return .Closed
+        8 => return .OutOfMemory
+        12 => return .WouldBlock
         _ => return .Other
     }
 }
@@ -59,43 +65,83 @@ pub interface Writer {
     fun flush(mut self) -> Result<Unit, IoError>
 }
 
-/// Writes `value` to stdout without a trailing newline.
+/// Writes `value` to stdout without a trailing newline, ignoring write errors.
 pub fun print<F: Format>(value: F) {
     let text = String.fromFormat(value)
-    writeConsole(text.view(), false)
+    let _ = writeStdout(text.view())
 }
 
-/// Writes `value` to stdout followed by `\n`.
+/// Writes `value` to stdout followed by `\n`, ignoring write errors.
 pub fun println<F: Format>(value: F) {
     print(value)
-    writeConsole("\n", false)
+    let _ = writeStdout("\n")
 }
 
-/// Writes `value` to stderr without a trailing newline.
+/// Writes `value` to stderr without a trailing newline, ignoring write errors.
 pub fun eprint<F: Format>(value: F) {
     let text = String.fromFormat(value)
-    writeConsole(text.view(), true)
+    let _ = writeStderr(text.view())
 }
 
-/// Writes `value` to stderr followed by `\n`.
+/// Writes `value` to stderr followed by `\n`, ignoring write errors.
 pub fun eprintln<F: Format>(value: F) {
     eprint(value)
-    writeConsole("\n", true)
+    let _ = writeStderr("\n")
 }
 
 @Export("runtime.io.writeStdout")
-trust extern "C" fun hostStdout(data: Text, mut written: USize) -> I32
+trust extern "C" fun hostStdout(data: Bytes, mut written: USize) -> I32
 
 @Export("runtime.io.writeStderr")
-trust extern "C" fun hostStderr(data: Text, mut written: USize) -> I32
+trust extern "C" fun hostStderr(data: Bytes, mut written: USize) -> I32
 
-fun writeConsole(text: Text, stderr: Bool) {
-    var written: USize = 0
-    if stderr {
-        trust { let _ = hostStderr(text, mut written) }
-    } else {
-        trust { let _ = hostStdout(text, mut written) }
+/// Writes UTF-8 text to stdout without formatting or adding a newline.
+/// A pipe whose reader has closed returns `IoError.Closed`.
+/// On error, the stream may already contain a prefix of `text`.
+pub fun writeStdout(text: Text) -> Result<Unit, IoError> {
+    match writeStdoutBytes(text.asBytes()) {
+        Ok(_) => return Ok(())
+        Err((error, _)) => return Err(error)
     }
+}
+
+/// Writes UTF-8 text to stderr without formatting or adding a newline.
+/// A pipe whose reader has closed returns `IoError.Closed`.
+/// On error, the stream may already contain a prefix of `text`.
+pub fun writeStderr(text: Text) -> Result<Unit, IoError> {
+    match writeStderrBytes(text.asBytes()) {
+        Ok(_) => return Ok(())
+        Err((error, _)) => return Err(error)
+    }
+}
+
+/// Writes all bytes to stdout or returns the error and the number already written.
+/// Continue with the remaining bytes, even if the split falls inside a UTF-8 character.
+pub fun writeStdoutBytes(data: Bytes) -> Result<Unit, (IoError, USize)> {
+    return writeConsole(data, false)
+}
+
+/// Writes all bytes to stderr or returns the error and the number already written.
+/// Continue with the remaining bytes, even if the split falls inside a UTF-8 character.
+pub fun writeStderrBytes(data: Bytes) -> Result<Unit, (IoError, USize)> {
+    return writeConsole(data, true)
+}
+
+fun writeConsole(data: Bytes, stderr: Bool) -> Result<Unit, (IoError, USize)> {
+    var written: USize = 0
+    var status: I32 = 0
+    if stderr {
+        trust { status = hostStderr(data, mut written) }
+    } else {
+        trust { status = hostStdout(data, mut written) }
+    }
+    if status != 0 {
+        return Err((hostIoError(status), written))
+    }
+    if written != data.len() {
+        return Err((IoError.Other, written))
+    }
+    return Ok(())
 }
 
 /// Owning synchronous file handle.
@@ -162,7 +208,8 @@ impl OwnedFile {
         return Ok(count)
     }
 
-    /// Writes bytes from `data`, returning the number of bytes written.
+    /// Writes bytes from `data`, returning the number written, which may be less than `data.len()`.
+    /// Continue with the unwritten suffix, or use [File.writeAll] to write the entire slice.
     pub fun write(mut self, data: Bytes) -> Result<USize, IoError> {
         var count: USize = 0
         var status: I32 = 0
@@ -174,18 +221,29 @@ impl OwnedFile {
     }
 
     /// Writes all bytes of `data`, retrying short writes and interrupts until complete.
+    /// On error, a prefix of `data` may already have been written. Use
+    /// [File.writeAllWithProgress] to recover its length.
     pub fun writeAll(mut self, data: Bytes) -> Result<Unit, IoError> {
+        match self.writeAllWithProgress(data) {
+            Ok(_) => return Ok(())
+            Err((error, _)) => return Err(error)
+        }
+    }
+
+    /// Writes all bytes or returns the error and length of the prefix written
+    /// by this call. Continue with the unwritten suffix to avoid repeating bytes.
+    pub fun writeAllWithProgress(mut self, data: Bytes) -> Result<Unit, (IoError, USize)> {
         var remaining = data
         while !remaining.isEmpty() {
             match self.write(remaining) {
                 Ok(count) => {
                     if count == 0 || count > remaining.len() {
-                        return Err(.Other)
+                        return Err((IoError.Other, data.len() - remaining.len()))
                     }
                     remaining = remaining.dropFirst(count)
                 }
                 Err(.Interrupted) => continue
-                Err(error) => return Err(error)
+                Err(error) => return Err((error, data.len() - remaining.len()))
             }
         }
         return Ok(())
@@ -203,7 +261,9 @@ impl OwnedFile {
 
     /// Consumes and closes the file handle, returning any close-time [IoError].
     pub fun close(move self) -> Result<Unit, IoError> {
-        let OwnedFile { handle } = move self
+        var file = move self
+        let handle = file.handle
+        file.handle = nullPtr::<U8>()
         var status: I32 = 0
         trust { status = hostClose(handle) }
         if status != 0 {
@@ -213,7 +273,9 @@ impl OwnedFile {
     }
 
     destroy {
-        trust { let _ = hostClose(self.handle) }
+        if !isNull(self.handle) {
+            trust { let _ = hostClose(self.handle) }
+        }
     }
 }
 
@@ -224,9 +286,36 @@ impl Writer for OwnedFile {}
 pub struct Stdin {}
 
 /// Returns a [Stdin] handle for the current process.
-pub fun stdin() -> Stdin
+pub fun stdin() -> Stdin {
+    return Stdin {}
+}
+
+@Export("runtime.io.readStdin") @May(IO, Block) @NoAlloc @NoPanic
+trust extern "C" fun hostReadStdin(data: CPointer<U8>, length: USize, mut count: USize) -> I32
 
 impl Stdin {
+    /// Reads up to `buf.len()` bytes, blocking until input is available.
+    /// Returns `0` at EOF or for an empty buffer.
+    /// On POSIX, inherited nonblocking stdin returns `IoError.WouldBlock` if not ready.
+    @NoAlloc @NoPanic
+    pub fun readBlocking(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+        let length = buf.len()
+        let data = mutSliceAsPtr(buf)
+        var count: USize = 0
+        var status: I32 = 0
+        trust { status = hostReadStdin(data, length, mut count) }
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(count)
+    }
+
     /// Asynchronously reads into `buffer`, returning both the read result and ownership of `buffer`.
     pub async fun read(mut self, move buffer: Buffer) -> (Result<USize, IoError>, Buffer)
+}
+
+impl Reader for Stdin {
+    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+        return self.readBlocking(mut buf)
+    }
 }

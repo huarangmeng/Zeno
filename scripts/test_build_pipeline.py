@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -86,6 +87,127 @@ def api_cases(zeno, root):
         assert run([zeno, "check", pkg, "--changed", "--format", "json"], 1).stdout == changed_api.stdout
     src.write_text(base_source)
     run([zeno, "check", pkg])
+
+    summary = pkg / "Zeno.api"
+    summary.unlink()
+    run([zeno, "check", pkg])
+    missing = run([zeno, "api", pkg, "--format", "json"], 1)
+    assert "E0312" in missing.stdout and "is missing" in missing.stdout, missing
+    # A directory entry can exist but still be unreadable as an API summary.
+    summary.mkdir()
+    for command in ("check", "api"):
+        unreadable = run([zeno, command, pkg, "--format", "json"], 1)
+        assert "E0312" in unreadable.stdout and "cannot read public API summary" in unreadable.stdout, unreadable
+
+
+def environment_lookup(zeno, root):
+    source = root / "checkedEnvironment.zn"
+    program = root / "checkedEnvironment"
+    source.write_text(
+        "use std.env\n"
+        "use std.io.IoError\n"
+        "fun main() -> I32 {\n"
+        '    if !(env.tryVar("ZENO_TEST_ENV_ABSENT") is Ok(None)) { return 1 }\n'
+        '    match env.tryVar("ZENO_TEST_ENV_EMPTY") {\n'
+        "        Ok(Some(value)) => { if value.len() != 0 { return 2 } }\n"
+        "        _ => return 3\n"
+        "    }\n"
+        "    let legacy = env.args()\n"
+        '    if legacy.len() != 3 || legacy.at(2).view() != "tail" { return 4 }\n'
+        '    if legacy.at(1).view() != "" { return 5 }\n'
+        "    match env.tryArgs() {\n"
+        "        Ok(args) => {\n"
+        '            if args.len() != 3 || args.at(1).view() != "" || args.at(2).view() != "tail" { return 6 }\n'
+        "        }\n"
+        "        Err(IoError.InvalidUtf8) => return 7\n"
+        "        Err(_) => return 8\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+    )
+    run([zeno, "build", source, "-o", program])
+    env = dict(os.environ)
+    env.pop("ZENO_TEST_ENV_ABSENT", None)
+    env["ZENO_TEST_ENV_EMPTY"] = ""
+    run([program, "", "tail"], env=env)
+    if os.name == "posix":
+        run([program, b"\xff", "tail"], 7, env=env)
+        malformed = run([zeno, b"\xff"], 2)
+        assert "command-line arguments must be valid UTF-8" in malformed.stderr, malformed
+
+
+def console_writes(zeno, root):
+    source = root / "checkedConsole.zn"
+    program = root / "checkedConsole"
+    source.write_text(
+        "use std.io\n"
+        "fun main() -> I32 {\n"
+        '    let out = io.writeStdout("out")\n'
+        '    let err = io.writeStderr("err")\n'
+        "    if out is Err(io.IoError.Closed) { return 1 }\n"
+        "    if err is Err(io.IoError.Closed) { return 2 }\n"
+        "    if out is Ok(_) && err is Ok(_) { return 0 }\n"
+        "    return 3\n"
+        "}\n"
+    )
+    run([zeno, "build", source, "-o", program])
+    captured = run([program])
+    assert captured.stdout == "out" and captured.stderr == "err", captured
+    if os.name == "posix":
+        with open(os.devnull, "rb") as unwritable:
+            for stream, expected in (("stdout", 1), ("stderr", 2)):
+                proc = subprocess.run([program], cwd=ROOT, timeout=30,
+                                      **{stream: unwritable})
+                assert proc.returncode == expected, (stream, proc.returncode)
+    for stream, expected in (("stdout", 1), ("stderr", 2)):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as broken:
+            proc = subprocess.run([program], cwd=ROOT, timeout=30,
+                                  **{stream: broken})
+            assert proc.returncode == expected, (stream, proc.returncode)
+
+
+def file_short_writes(zeno, root):
+    if os.name != "posix":
+        return
+    import resource
+
+    source = root / "fileShortWrites.zn"
+    program = root / "fileShortWrites"
+    paths = [root / name for name in ("direct.bin", "buffered.bin", "whole.bin", "atomic.bin")]
+    direct, buffered, whole, atomic = (json.dumps(str(path)) for path in paths)
+    paths[3].write_bytes(b"old")
+    source.write_text(
+        "use std.buffered.BufWriter\n"
+        "use std.fs\n"
+        "use std.io.File\n"
+        "fun main() -> I32 {\n"
+        f"    var file = match File.create({direct}) {{ Ok(f) => move f, Err(_) => return 1 }}\n"
+        '    if file.write("abcdefgh".asBytes()) is Ok(count) {\n'
+        "        if count != 4 { return 2 }\n"
+        "    } else { return 3 }\n"
+        '    if file.write("efgh".asBytes()) is Ok(_) { return 4 }\n'
+        f"    var inner = match File.create({buffered}) {{ Ok(f) => move f, Err(_) => return 5 }}\n"
+        "    var writer = BufWriter.withCapacity(move inner, 8)\n"
+        '    if writer.writeAll("abcdefgh".asBytes()) is Err(_) { return 6 }\n'
+        "    if writer.flush() is Ok(_) { return 7 }\n"
+        "    if writer.buffered() != 4 { return 8 }\n"
+        f'    if fs.writeText({whole}, "abcdefgh") is Ok(_) {{ return 9 }}\n'
+        f'    if fs.writeAtomic({atomic}, "abcdefgh".asBytes()) is Ok(_) {{ return 10 }}\n'
+        "    return 0\n"
+        "}\n"
+    )
+    run([zeno, "build", source, "-o", program])
+
+    def cap_file_size():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+
+    # Python ignores SIGXFSZ. Keep that disposition so write reports EFBIG.
+    proc = subprocess.run([program], cwd=ROOT, preexec_fn=cap_file_size,
+                          restore_signals=False, timeout=30)
+    assert proc.returncode == 0, proc
+    assert [path.read_bytes() for path in paths] == [b"abcd", b"abcd", b"abcd", b"old"]
 
 
 def builds(zeno, root):
@@ -180,6 +302,203 @@ def backend_cases(zeno, root):
     # Removing a definition must never suppress diagnostics from its body.
     src.write_text(src.read_text().replace('io.println("dead")', 'unknownName()'))
     assert run(args, 1).stderr
+
+
+def foreign_callback_abi(zeno, root):
+    source = root / "foreignCallbackAbi.zn"
+    output = root / "foreignCallbackAbi.ll"
+    source.write_text(
+        "use core.ffi.{CFunction, CPointer}\n"
+        "type CFlag = CFunction<fun(Bool) -> Bool>\n"
+        "fun invert(value: Bool) -> Bool { return !value }\n"
+        "pub fun callback() -> CFlag { return invert as CFlag }\n"
+        '@Export("foreign_slot")\n'
+        'trust extern "C" fun rawSymbol() -> CPointer<U8>\n'
+        "pub fun symbolAddress() -> CPointer<U8> { return rawSymbol as CPointer<U8> }\n"
+    )
+    run([zeno, "build", source, "--emit", "llvm-ir", "-o", output])
+    ir = output.read_text()
+    adapter = re.search(
+        r"define internal zeroext i1 (@\.zeno\.c\.invoke\.\d+)\(i1 zeroext %a0\) \{"
+        r"\n  %r = call i1 @\S+\(i1 %a0\)\n  ret i1 %r\n\}", ir,
+    )
+    assert adapter and f"store ptr {adapter[1]}," in ir, output
+    assert "store ptr @foreign_slot," in ir, output
+
+
+def aligned_closure_environment(zeno, root):
+    source = root / "alignedCapture.zn"
+    output = root / "alignedCapture.ll"
+    source.write_text(
+        'use core.mem.CachePadded\n'
+        'fun main() {\n'
+        '    let value: CachePadded<U64> = CachePadded { value: 42 }\n'
+        '    let read = || [move value] { let _ = value.value }\n'
+        '    read()\n'
+        '}\n'
+    )
+    run([zeno, "build", source, "--emit", "llvm-ir", "-o", output])
+    ir = output.read_text()
+    align = 128 if 'target triple = "aarch64-apple-darwin"' in ir else 64
+    assert f"@runtime.alloc.allocate(i64 {2 * align}, i64 {align})" in ir, output
+    guard = re.search(
+        rf"(%\w+) = call ptr @runtime\.alloc\.allocate\(i64 {2 * align}, i64 {align}\)\n"
+        r"  (%\w+) = icmp eq ptr \1, null\n"
+        r"  br i1 \2, label %closure\.oom\.(\d+), label %closure\.ready\.\3\n"
+        r"closure\.oom\.\3:\n(?P<failure>.*?)closure\.ready\.\3:",
+        ir, re.S,
+    )
+    assert guard and "call void @runtime.panic.oomAbort(" in guard["failure"], output
+    assert "unreachable" in guard["failure"], output
+
+    # The capture type fits on its own; the function pointer makes the
+    # synthesized environment too large.
+    output.unlink()
+    source.write_text(
+        'pub fun useCapture(move data: Array<U8, 2305843009213693951>) {\n'
+        '    let read = || [move data] { let _ = data.len() }\n'
+        '    read()\n'
+        '}\n'
+    )
+    failed = run([zeno, "build", source, "--emit", "llvm-ir", "--format", "json",
+                  "-o", output], 1)
+    diagnostics = [json.loads(line) for line in failed.stdout.splitlines()]
+    assert any(d["code"] == "E0704" and d["primarySpan"]["startLine"] == 2
+               for d in diagnostics), failed
+    assert not output.exists(), failed
+
+
+def overflowing_object_layouts(zeno, root):
+    source = root / "oversized.zn"
+    output = root / "oversized.ll"
+    for declarations, target in (
+        ("", "Array<U64, 4611686018427387904>"),
+        ("", "Array<Array<U64, 134217728>, 2147483648>"),
+        ("", "Array<U8, 2305843009213693952>"),
+        ("struct Large { bytes: Array<U8, 2305843009213693951>, word: U64 }\n", "Large"),
+    ):
+        source.write_text(
+            "use core.mem.sizeOf\n"
+            + declarations
+            + f"pub fun byteSize() -> USize {{ return sizeOf::<{target}>() }}\n"
+        )
+        failed = run([zeno, "build", source, "--emit", "llvm-ir", "--format", "json",
+                      "-o", output], 1)
+        diagnostics = [json.loads(line) for line in failed.stdout.splitlines()]
+        assert any(d["code"] == "E0704" and d["category"] == "layout" for d in diagnostics), failed
+        assert "zeno panic" not in failed.stderr and not output.exists(), failed
+
+
+def panic_diagnostics(zeno, root):
+    src = root / "panicMessage.zn"
+    src.write_text(
+        'use std.io.println\n'
+        'fun message() -> Text {\n'
+        '    println("message evaluated")\n'
+        '    return "failure with UTF-8: 雪"\n'
+        '}\n'
+        'fun main() {\n'
+        '    panic(message())\n'
+        '}\n'
+    )
+    exe = root / "panic-message"
+    run([zeno, "build", src, "-o", exe])
+    result = subprocess.run([exe], cwd=ROOT, capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0, result
+    assert result.stdout == "message evaluated\n", result
+    assert "zeno panic: failure with UTF-8: 雪\n" in result.stderr, result
+    assert "panicMessage.zn:7:5 in panicMessage.panicMessage.main" in result.stderr, result
+
+
+def oom_strategies(zeno, root):
+    pkg = root / "allocationFailure"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "src/main.zn").write_text(
+        'use core.alloc.Layout\n'
+        'use core.panic.oom\n'
+        'fun main() { oom(Layout { size: 513, align: 64 }) }\n'
+    )
+    manifest = pkg / "Zeno.toml"
+    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"zeno"', '"allocationFailure"')
+    setup = {
+        "abort": "zeno out of memory: size=513 alignment=64\n",
+        "panic": "zeno panic: out of memory\n",
+        "trap": "",
+    }
+    for strategy, expected in setup.items():
+        manifest.write_text(template.replace('[oom]\nstrategy = "abort"', f'[oom]\nstrategy = "{strategy}"'))
+        exe = pkg / f"oom-{strategy}"
+        run([zeno, "build", pkg, "-o", exe])
+        result = subprocess.run([exe], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        assert result.returncode != 0, result
+        if expected:
+            assert expected in result.stderr, result
+            assert "src/main.zn:3:" in result.stderr, result
+        else:
+            assert result.stderr == "", result
+
+
+def failure_handlers(zeno, root):
+    pkg = root / "failureHandlers"
+    (pkg / "src").mkdir(parents=True)
+    src = pkg / "src/main.zn"
+    manifest = pkg / "Zeno.toml"
+    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"zeno"', '"failureHandlers"')
+    manifest.write_text(
+        template.replace('[panic]\nstrategy = "abort"',
+                         '[panic]\nstrategy = "handler"\nhandler = "main.onPanic"')
+        .replace('[oom]\nstrategy = "abort"',
+                 '[oom]\nstrategy = "handler"\nhandler = "failureHandlers.main.onOom"')
+    )
+    handlers = (
+        'use alloc.vec.Vec\n'
+        'use core.alloc.{ArenaAllocator, ArenaRef, Layout}\n'
+        'use core.panic.{PanicInfo, oom}\n'
+        'use core.raw.trapNow\n'
+        'use core.traits.Iterator\n'
+        'fun onPanic(info: PanicInfo) -> Never {\n'
+        '    let location = info.location()\n'
+        '    var stack = info.stack()\n'
+        '    let captured = match stack.next() {\n'
+        '        Some(frame) => frame.instructionPointer() != 0,\n'
+        '        None => false,\n'
+        '    }\n'
+        '    if captured && info.message() == "雪" && location.file() == "src/main.zn" &&\n'
+        '        location.function() == "failureHandlers.main.main" && location.line() > 0 {\n'
+        '        trust { trapNow() }\n'
+        '    }\n'
+        '    loop {}\n'
+        '}\n'
+        'fun onOom(layout: Layout) -> Never {\n'
+        '    if layout.size == 32 && layout.align == 8 { trust { trapNow() } }\n'
+        '    loop {}\n'
+        '}\n'
+    )
+    cases = {
+        "panic": 'fun main() { panic("雪") }\n',
+        "allocation": (
+            'fun main() {\n'
+            '    match move ArenaAllocator.withCapacity(16) {\n'
+            '        Ok(arena) => { let _ = Vec::<U64, ArenaRef>.withCapacityIn(4, arena.handle()) }\n'
+            '        Err(_) => loop {},\n'
+            '    }\n'
+            '}\n'
+        ),
+    }
+    for case, body in cases.items():
+        src.write_text(handlers + body)
+        exe = pkg / case
+        run([zeno, "build", pkg, "-o", exe])
+        result = subprocess.run([exe], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        assert result.returncode < 0 and not result.stderr, result
+
+    src.write_text(handlers.replace('fun onOom(layout: Layout) -> Never {',
+                                    'fun onOom(layout: Layout) -> Never { return again(layout) }\n'
+                                    'fun again(layout: Layout) -> Never {')
+                   .replace('if layout.size == 32 && layout.align == 8 { trust { trapNow() } }',
+                            'oom(layout)') + cases["panic"])
+    result = run([zeno, "check", pkg], 1)
+    assert "recursively trigger the same failure" in result.stderr, result
 
 
 def object_cache(zeno, root):
@@ -278,6 +597,75 @@ def function_cache(zeno, root):
     assert "reused=0" in run(args).stderr
 
 
+def staged_diagnostics(zeno, root):
+    src = root / "interpolation.zn"
+    dest = root / "interpolation"
+    src.write_text('use std.io\nfun main() { let value = 42\n io.println("before {value} after") }\n')
+    rejected = run([zeno, "build", src, "-o", dest, "--format", "json"], 1)
+    diagnostics = [json.loads(line) for line in rejected.stdout.splitlines()]
+    assert any(
+        item.get("code") == "E9004"
+        and item.get("isStaged") is True
+        and item.get("feature") == "string-interpolation"
+        for item in diagnostics
+    ), rejected
+    assert not dest.exists()
+    src.write_text('use std.io\nfun main() { io.println("before {{value}} after") }\n')
+    run([zeno, "build", src, "-o", dest])
+    assert run([dest]).stdout == "before {value} after\n"
+
+    for source in (
+        "use std.thread.Thread\nfun main() { let _ = Thread.spawn(|| 42) }\n",
+        "use std.task.Runtime\nfun main() { let _ = Runtime.withWorkerCount(1) }\n",
+        "use std.task.Runtime\nfun main() { let _ = Runtime.withWorkerCount }\n",
+    ):
+        src.write_text(source)
+        deferred = run([zeno, "build", src, "-o", root / "concurrency", "--format", "json"], 1)
+        diagnostics = [json.loads(line) for line in deferred.stdout.splitlines()]
+        assert any(
+            item.get("code") == "E9005"
+            and item.get("isStaged") is True
+            and item.get("feature") == "concurrency-api"
+            for item in diagnostics
+        ), deferred
+        assert not (root / "concurrency").exists()
+
+    src.write_text(
+        "use std.io.Stdin\nasync fun readInput(mut input: Stdin) {\n"
+        "    let _ = await input.read(Buffer.withCapacity(16))\n}\n"
+        "fun main() {}\n"
+    )
+    deferred = run([zeno, "build", src, "-o", root / "async", "--format", "json"], 1)
+    diagnostics = [json.loads(line) for line in deferred.stdout.splitlines()]
+    assert any(
+        item.get("code") == "E9001"
+        and item.get("isStaged") is True
+        and item.get("feature") == "async-lowering"
+        for item in diagnostics
+    ), deferred
+    assert not (root / "async").exists()
+
+    for intrinsic in ("panic", "oom"):
+        src.write_text(f"use core.panic\nfun main() {{ let _ = panic.{intrinsic} }}\n")
+        deferred = run([zeno, "build", src, "-o", root / "failure", "--format", "json"], 1)
+        diagnostics = [json.loads(line) for line in deferred.stdout.splitlines()]
+        assert any(
+            item.get("code") == "E9006"
+            and item.get("isStaged") is True
+            and item.get("feature") == "failure-function-value"
+            for item in diagnostics
+        ), deferred
+        assert not (root / "failure").exists()
+
+    src.write_text("fun update(mut value: I32) { value = 1 }\n"
+                   "fun main() { let _ = update }\n")
+    deferred = run([zeno, "build", src, "-o", root / "borrowCallback", "--format", "json"], 1)
+    diagnostics = [json.loads(line) for line in deferred.stdout.splitlines()]
+    assert any(item["code"] == "E9009" and item["isStaged"]
+               and item["feature"] == "borrowing-function-value" for item in diagnostics), deferred
+    assert not (root / "borrowCallback").exists()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, required=True)
@@ -286,11 +674,21 @@ def main():
     with tempfile.TemporaryDirectory(dir=ROOT / "out") as temp:
         root = Path(temp)
         api_cases(zeno, root)
+        environment_lookup(zeno, root)
+        console_writes(zeno, root)
+        file_short_writes(zeno, root)
         builds(zeno, root)
         backend_cases(zeno, root)
+        foreign_callback_abi(zeno, root)
+        aligned_closure_environment(zeno, root)
+        overflowing_object_layouts(zeno, root)
+        panic_diagnostics(zeno, root)
+        oom_strategies(zeno, root)
+        failure_handlers(zeno, root)
+        staged_diagnostics(zeno, root)
         object_cache(zeno, root)
         function_cache(zeno, root)
-    print("PASS: public API, reachability, object and body reuse, invalidation and diagnostics")
+    print("PASS: public API, reachability, reuse and invalidation, panic and OOM diagnostics")
 
 
 if __name__ == "__main__":

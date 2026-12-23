@@ -8,7 +8,7 @@ use zeno.ast.{
 }
 use zeno.diag.Span
 use zeno.hir.{
-    HirConstValue, HirExprId, HirExprKind, HirFnId, HirGenericArg, HirGenericArgKind,
+    HirAccessMode, HirConstValue, HirExprId, HirExprKind, HirFnId, HirGenericArg, HirGenericArgKind,
     HirGenericParam, HirGenericParamKind, HirPrimitiveKind, HirTypeId, ModuleId, ResolvedPackage,
     ResolvedSymbol, ResolvedSymbolKind, SymbolId, emptyHirConstValue, emptyHirExpr, noHirDecl,
     noHirExpr, noHirType, noSymbol
@@ -16,10 +16,12 @@ use zeno.hir.{
 use zeno.sema.state.{BodyContext, ExprResult, SemaState, TypeSubst}
 use zeno.sema.support.{makeEmptyExprResult, semaError, zeroHirSpan}
 use zeno.sema.symbols.{moduleTopLevelSymbolByName, scopeLookupSymbol}
+use zeno.sema.typeBounds.checkOwnerCopyBounds
 use zeno.sema.typeOps.{cloneTypeSubst, lookupTypeSubst}
 use zeno.sema.types.{
     arrayHirTypeId, dynHirTypeId, errorHirTypeId, freshInferredType, functionHirTypeId,
-    makeNamedType, primitiveHirTypeId, tupleHirTypeId, typeIsCopy, typeViewKind, unitHirTypeId,
+    integerLiteralMax, makeNamedType, negativeIntegerMagnitudeMax, primitiveHirTypeId, primitiveOfType,
+    tupleHirTypeId, typeIsCopy, typeViewKind, unitHirTypeId,
     usizeHirTypeId
 }
 
@@ -191,6 +193,7 @@ pub fun lowerGenericParams(
         }
         var bounds = Vec::<String>.withCapacity(parameter.bounds.len())
         var fnSigType = noHirType
+        var fnParamAccess = Vec::<HirAccessMode>.withCapacity(0)
         for b in 0..parameter.bounds.len() {
             let boundTypeId = parameter.bounds.at(b)
             let boundName = typeBoundName(arena, boundTypeId)
@@ -199,31 +202,36 @@ pub fun lowerGenericParams(
                     boundName.view() == "MutFn" || boundName.view() == "OnceFn") &&
                     boundTypeId != noType && boundTypeId < arena.types.len() {
                     let boundNode = arena.typeNode(boundTypeId)
+                    var signatureNode = noType
                     match boundNode.kind {
                         .Named(named) => {
                             if named.arguments.len() == 1 &&
                                 named.arguments.at(0).kind == GenericArgumentKind.Type {
-                                fnSigType = lowerTypeNode(
-                                    mut state,
-                                    package,
-                                    arena,
-                                    named.arguments.at(0).typeId,
-                                    subst,
-                                    selfType,
-                                )
+                                signatureNode = named.arguments.at(0).typeId
                             }
                         }
                         .Function(_) => {
-                            fnSigType = lowerTypeNode(
-                                mut state,
-                                package,
-                                arena,
-                                boundTypeId,
-                                subst,
-                                selfType,
-                            )
+                            signatureNode = boundTypeId
                         }
                         _ => {}
+                    }
+                    if signatureNode != noType && signatureNode < arena.types.len() {
+                        match arena.typeNode(signatureNode).kind {
+                            .Function(signature) => {
+                                for p in 0..signature.parameters.len() {
+                                    let param = signature.parameters.at(p)
+                                    var access = HirAccessMode.Read
+                                    if param.hasAccess && param.access == .Move {
+                                        access = .Move
+                                    } else if param.hasAccess && param.access == .Mut {
+                                        access = .ReadWrite
+                                    }
+                                    fnParamAccess.push(access)
+                                }
+                            }
+                            _ => {}
+                        }
+                        fnSigType = lowerTypeNode(mut state, package, arena, signatureNode, subst, selfType)
                     }
                 }
                 bounds.push(move boundName)
@@ -269,6 +277,7 @@ pub fun lowerGenericParams(
             defaultType: defaultType,
             bounds: move bounds,
             fnSignatureType: fnSigType,
+            fnParamAccess: move fnParamAccess,
         })
         subst.push(TypeSubst {
             name: move nameText,
@@ -281,7 +290,7 @@ pub fun lowerGenericParams(
     }
 }
 fun lowerLiteralConstArg(
-    arena: AstArena,
+    mut state: SemaState,
     literal: Literal,
     expectedType: HirTypeId,
 ) -> HirGenericArg {
@@ -294,7 +303,7 @@ fun lowerLiteralConstArg(
     }
     if literal.kind == LiteralKind.Integer {
         argument.kind = .ConstInt
-        argument.intValue = literal.integerValue as I64
+        argument.intValue = I64.truncate(literal.integerValue)
     } else if literal.kind == LiteralKind.Boolean {
         argument.kind = .ConstBool
         argument.boolValue = literal.boolValue
@@ -304,6 +313,8 @@ fun lowerLiteralConstArg(
     } else if literal.kind == LiteralKind.String {
         argument.kind = .ConstString
         argument.stringValue = String.from(literal.stringValue.view())
+    } else {
+        semaError(mut state, .InvalidConstOperation, "unsupported constant generic literal", "type", literal.span)
     }
     return move argument
 }
@@ -313,16 +324,11 @@ fun lowerConstArgumentExpression(
     nodeId: NodeId,
     expectedType: HirTypeId,
 ) -> HirGenericArg {
-    var value: I64 = 0
     if nodeId != noNode {
         let expression = arena.exprs.at(nodeId)
         match expression.kind {
             .Literal(literal) => {
-                if literal.kind == LiteralKind.Integer {
-                    value = literal.integerValue as I64
-                } else if literal.kind == LiteralKind.Character {
-                    value = literal.charValue as I64
-                }
+                return lowerLiteralConstArg(mut state, literal, expectedType)
             }
             .Unary(unary) => {
                 if unary.op == UnaryOperator.Negate {
@@ -330,7 +336,9 @@ fun lowerConstArgumentExpression(
                     match inner.kind {
                         .Literal(literal) => {
                             if literal.kind == LiteralKind.Integer {
-                                value = -(literal.integerValue as I64)
+                                var arg = lowerLiteralConstArg(mut state, literal, expectedType)
+                                arg.intValue = I64.truncate(0 -% literal.integerValue)
+                                return move arg
                             }
                         }
                         _ => {}
@@ -339,14 +347,47 @@ fun lowerConstArgumentExpression(
             }
             _ => {}
         }
+        semaError(mut state, .InvalidConstOperation,
+            "constant generic expressions currently require a literal or a negated integer literal", "type", expression.span)
     }
     return HirGenericArg {
         kind: .ConstInt,
         typeId: expectedType,
-        intValue: value,
+        intValue: 0,
         boolValue: false,
         stringValue: String.empty(),
     }
+}
+
+fun validateLiteralGenericArgument(
+    mut state: SemaState, literal: Literal, negative: Bool, expected: HirTypeId, span: Span,
+) {
+    let primitive = primitiveOfType(state, expected)
+    if primitive.isNone() {
+        return
+    }
+    let kind = primitive.unwrapOr(.Unit)
+    if literal.kind == LiteralKind.Integer {
+        let limit = if negative { negativeIntegerMagnitudeMax(kind) } else { integerLiteralMax(kind) }
+        if limit.isSome() {
+            if literal.integerValue > limit.unwrapOr(0) {
+                semaError(mut state, .LossyConversion, "constant generic integer is outside the parameter type's range", "type", span)
+            }
+            return
+        }
+        if negative && integerLiteralMax(kind).isSome() {
+            semaError(mut state, .LossyConversion, "negative constant generic integer requires a signed parameter type", "type", span)
+            return
+        }
+    } else if (literal.kind == LiteralKind.Boolean && kind == .Bool) ||
+        (literal.kind == LiteralKind.Character && kind == .Char) ||
+        (literal.kind == LiteralKind.String && kind == .Text) {
+        return
+    } else if literal.kind == LiteralKind.Float {
+        // Float generic arguments are rejected by literal lowering.
+        return
+    }
+    semaError(mut state, .TypeMismatch, "constant generic literal does not match the parameter type", "type", span)
 }
 fun findTypeSymbolForNamedType(
     package: ResolvedPackage,
@@ -374,6 +415,8 @@ fun appendDefaultGenericArgs(
     mut state: SemaState,
     package: ResolvedPackage,
     symbol: ResolvedSymbol,
+    callerArena: AstArena,
+    supplied: Vec<GenericArgument>,
     mut args: Vec<HirGenericArg>,
     outerSubst: Vec<TypeSubst>,
     selfType: HirTypeId,
@@ -391,6 +434,8 @@ fun appendDefaultGenericArgs(
                 package,
                 arena,
                 record.generics,
+                callerArena,
+                supplied,
                 mut args,
                 outerSubst,
                 selfType,
@@ -403,6 +448,8 @@ fun appendDefaultGenericArgs(
                 package,
                 arena,
                 enumeration.generics,
+                callerArena,
+                supplied,
                 mut args,
                 outerSubst,
                 selfType,
@@ -415,6 +462,8 @@ fun appendDefaultGenericArgs(
                 package,
                 arena,
                 interfaceDecl.generics,
+                callerArena,
+                supplied,
                 mut args,
                 outerSubst,
                 selfType,
@@ -430,11 +479,54 @@ fun fillGenericArgsFromParams(
     package: ResolvedPackage,
     arena: AstArena,
     generics: Vec<GenericParameter>,
+    callerArena: AstArena,
+    supplied: Vec<GenericArgument>,
     mut args: Vec<HirGenericArg>,
     outerSubst: Vec<TypeSubst>,
     selfType: HirTypeId,
     depth: USize,
 ) {
+    for i in 0..supplied.len() {
+        let argument = supplied.at(i)
+        if i >= generics.len() {
+            semaError(mut state, .TypeMismatch, "too many generic arguments", "type", argument.span)
+            break
+        }
+        if argument.kind == .Type {
+            // A type-shaped identifier can also refer to an enclosing const parameter.
+            continue
+        }
+        let parameter = generics.at(i)
+        if parameter.kind != .Const {
+            semaError(mut state, .TypeMismatch, "expected a type generic argument", "type", argument.span)
+            continue
+        }
+        let expected = if parameter.hasConstType && parameter.constType != noType {
+            lowerTypeNodeDepth(mut state, package, arena, parameter.constType, outerSubst, selfType, depth + 1)
+        } else {
+            usizeHirTypeId(mut state, parameter.span)
+        }
+        if argument.kind == .Literal {
+            validateLiteralGenericArgument(mut state, argument.literal, false, expected, argument.span)
+        } else if argument.expression != noNode {
+            match callerArena.exprs.at(argument.expression).kind {
+                .Literal(literal) => validateLiteralGenericArgument(mut state, literal, false, expected, argument.span)
+                .Unary(unary) => {
+                    if unary.op == .Negate {
+                        match callerArena.exprs.at(unary.operand).kind {
+                            .Literal(literal) => {
+                                if literal.kind == .Integer {
+                                    validateLiteralGenericArgument(mut state, literal, true, expected, argument.span)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     var index = args.len()
     while index < generics.len() {
         let parameter = generics.at(index)
@@ -587,7 +679,7 @@ pub fun lowerNamedTypeNode(
                         })
                     } else if argument.kind == GenericArgumentKind.Literal {
                         aliasArgs.push(lowerLiteralConstArg(
-                            arena,
+                            mut state,
                             argument.literal,
                             noHirType,
                         ))
@@ -607,6 +699,8 @@ pub fun lowerNamedTypeNode(
                     package,
                     aliasArena,
                     alias.generics,
+                    arena,
+                    named.arguments,
                     mut aliasArgs,
                     subst,
                     selfType,
@@ -685,7 +779,7 @@ pub fun lowerNamedTypeNode(
                 stringValue: String.empty(),
             })
         } else if argument.kind == GenericArgumentKind.Literal {
-            args.push(lowerLiteralConstArg(arena, argument.literal, noHirType))
+            args.push(lowerLiteralConstArg(mut state, argument.literal, noHirType))
         } else if argument.kind == GenericArgumentKind.ConstExpression {
             args.push(lowerConstArgumentExpression(
                 mut state,
@@ -699,21 +793,38 @@ pub fun lowerNamedTypeNode(
         mut state,
         package,
         symbol,
+        arena,
+        named.arguments,
         mut args,
         subst,
         selfType,
         depth,
     )
-    if symbol.name.view() == "Array" && args.len() >= 2 &&
-        args.at(0).kind == HirGenericArgKind.Type &&
-        args.at(1).kind == HirGenericArgKind.ConstInt {
-        var arrayLen: U64 = 0
-        if args.at(1).intValue > 0 {
-            arrayLen = args.at(1).intValue as U64
+    let isCArray = symbol.qualifiedName.view() == "core.ffi.CArray"
+    let isArray = symbol.qualifiedName.view() == "core.slice.Array"
+    if isArray || isCArray {
+        // The core declaration uses a symbolic receiver for its compiler
+        // intrinsics. Keep it named; only concrete uses get an array layout.
+        let symbolicReceiver = isArray && state.currentModuleId == symbol.moduleId &&
+            named.arguments.len() == 2 && args.len() == 2 && args.at(1).kind == .Type
+        if !symbolicReceiver {
+            if named.arguments.len() != 2 || args.len() != 2 || args.at(0).kind != .Type ||
+                args.at(1).kind != .ConstInt || args.at(1).intValue < 0 ||
+                (isCArray && args.at(1).intValue == 0) {
+                let message = if isCArray {
+                    "CArray requires an element type and a positive array length within the supported range"
+                } else {
+                    "Array requires an element type and a nonnegative array length within the supported range"
+                }
+                semaError(mut state, .InvalidLayout, message, "layout", span)
+                return errorHirTypeId(mut state, span)
+            }
+            return arrayHirTypeId(mut state, args.at(0).typeId, args.at(1).intValue as U64, span)
         }
-        return arrayHirTypeId(mut state, args.at(0).typeId, arrayLen, span)
     }
-    return makeNamedType(mut state, declId, args, span)
+    let namedType = makeNamedType(mut state, declId, args, span)
+    checkOwnerCopyBounds(mut state, namedType, span)
+    return namedType
 }
 fun lowerTypeNodeDepth(
     mut state: SemaState,

@@ -64,6 +64,21 @@ typedef struct zeno_runtime_oom_info {
   zeno_runtime_source_location location;
 } zeno_runtime_oom_info;
 
+typedef struct zeno_runtime_stack_frame {
+  size_t address;
+  zeno_runtime_bytes symbol;
+} zeno_runtime_stack_frame;
+
+enum {
+  ZENO_RUNTIME_STACK_NONE = 1,
+  ZENO_RUNTIME_STACK_ADDRESSES = 2,
+  ZENO_RUNTIME_STACK_SYMBOLS = 3,
+};
+
+ZENO_RUNTIME_API size_t
+zeno_runtime_capture_stack(zeno_runtime_stack_frame *frames, size_t capacity, uint32_t policy)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.panic.captureStack");
+
 ZENO_RUNTIME_API void *zeno_runtime_allocator_allocate(size_t size, size_t alignment)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.alloc.allocate");
 
@@ -78,6 +93,12 @@ ZENO_RUNTIME_API void *zeno_runtime_allocator_reallocate(void *pointer,
                                                        size_t new_size,
                                                        size_t new_alignment)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.alloc.reallocate");
+
+ZENO_RUNTIME_API void *zeno_runtime_allocator_allocate_pages(size_t size, size_t alignment)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.alloc.allocatePages");
+
+ZENO_RUNTIME_API void zeno_runtime_allocator_deallocate_pages(void *pointer)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.alloc.deallocatePages");
 
 ZENO_RUNTIME_NORETURN ZENO_RUNTIME_API void
 zeno_runtime_panic_abort(const zeno_runtime_panic_info *info)

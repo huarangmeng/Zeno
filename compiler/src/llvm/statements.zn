@@ -2,13 +2,26 @@
 // LLVM emission for MIR statements and rvalues.
 // ============================================================================
 
+use zeno.backend.layoutAbi.{addLayoutSize, alignLayoutSize}
+use zeno.diag.Span
 use zeno.hir.{
-    HirBinaryOp, HirDeclId, HirDeclKind, HirTypeId, HirTypeKind, HirUnaryOp, noHirDecl, noHirType,
+    HirBinaryOp, HirDeclId, HirDeclKind, HirTypeComparisonKind, HirTypeId, HirTypeKind, HirUnaryOp, noHirDecl, noHirFn, noHirType,
 }
-use zeno.llvm.state.{LlvmEmitter, alignUp, clonePlace}
+use zeno.llvm.state.{LlvmEmitter, clonePlace, intWidthOfPrimitive, llvmGlobalRef}
 use zeno.mir.{
     MirAggregateKind, MirOperand, MirOperandKind, MirPlace, MirRvalue, MirRvalueKind, MirStmt,
     MirStmtKind, noMirLocal,
+}
+
+fun signedMinimumToken(ty: Text) -> Text {
+    match ty {
+        "i8" => return "-128"
+        "i16" => return "-32768"
+        "i32" => return "-2147483648"
+        "i64" => return "-9223372036854775808"
+        "i128" => return "-170141183460469231731687303715884105728"
+        _ => return "-1"
+    }
 }
 
 impl LlvmEmitter {
@@ -36,7 +49,8 @@ impl LlvmEmitter {
     }
 
     pub fun emitAssign(mut self, destination: MirPlace, rvalue: MirRvalue) {
-        if destination.projections.len() == 0 && destination.local != noMirLocal &&
+        if destination.access != .ReadWrite &&
+            destination.projections.len() == 0 && destination.local != noMirLocal &&
             self.localIsPointer(destination.local) {
             if rvalue.kind == MirRvalueKind.StaticAddr {
                 var line = String.from("  store ptr @zeno.static.")
@@ -85,7 +99,9 @@ impl LlvmEmitter {
         } else if rvalue.kind == MirRvalueKind.Unary {
             let operandType = self.operandTypeId(rvalue.operand, destType)
             let operandToken = self.emitOperandValue(rvalue.operand, operandType)
-            valueToken = self.emitUnaryValue(rvalue.unaryOp, operandToken.view(), operandType, destType)
+            valueToken = self.emitUnaryValue(
+                rvalue.unaryOp, operandToken.view(), operandType, destType, rvalue.operand.place.span,
+            )
             valueType = destType
         } else if rvalue.kind == MirRvalueKind.Binary {
             valueToken = self.emitBinaryValue(rvalue, destType)
@@ -98,6 +114,12 @@ impl LlvmEmitter {
         } else if rvalue.kind == MirRvalueKind.Len {
             valueToken = self.emitLenValue(rvalue, destType)
             valueType = destType
+        } else if rvalue.kind == MirRvalueKind.SizeOf {
+            valueToken = self.sizeOfToken(rvalue.targetType)
+        } else if rvalue.kind == MirRvalueKind.AlignOf {
+            valueToken = self.alignOfToken(rvalue.targetType)
+        } else if rvalue.kind == MirRvalueKind.OffsetOf {
+            valueToken = self.offsetOfToken(rvalue.targetType, rvalue.variantIndex as USize)
         } else if rvalue.kind == MirRvalueKind.Discriminant {
             valueToken = self.emitDiscriminantValue(rvalue.operand, destType)
             valueType = destType
@@ -108,7 +130,9 @@ impl LlvmEmitter {
         self.emitStoreValue(destination, destType, valueToken.view())
     }
 
-    pub fun emitUnaryValue(mut self, op: HirUnaryOp, operandToken: Text, operandType: HirTypeId, destType: HirTypeId) -> String {
+    pub fun emitUnaryValue(
+        mut self, op: HirUnaryOp, operandToken: Text, operandType: HirTypeId, destType: HirTypeId, span: Span,
+    ) -> String {
         let ty = self.typeString(operandType)
         let temp = self.newValue()
         var line = String.from("  ")
@@ -121,6 +145,14 @@ impl LlvmEmitter {
                 line.push(" ")
                 line.push(operandToken)
             } else {
+                if self.isSignedType(operandType) {
+                    let overflow = self.emitIntegerEquality(ty.view(), operandToken, signedMinimumToken(ty.view()))
+                    self.guardArithmetic(overflow.view(), span, "integer negation overflow")
+                } else if self.isUnsignedType(operandType) {
+                    let zero = self.emitIntegerEquality(ty.view(), operandToken, "0")
+                    let overflow = self.emitBooleanOp("xor", zero.view(), "true")
+                    self.guardArithmetic(overflow.view(), span, "integer negation overflow")
+                }
                 line.push("sub ")
                 line.push(ty.view())
                 line.push(" 0, ")
@@ -155,11 +187,12 @@ impl LlvmEmitter {
         return move temp
     }
 
-    pub fun emitValueEq(mut self, leftToken: Text, rightToken: Text, typeId: HirTypeId, depth: USize) -> String {
-        if depth > 8 {
-            return String.from("true")
-        }
+    pub fun emitValueEq(mut self, leftToken: Text, rightToken: Text, typeId: HirTypeId) -> String {
         let resolved = self.resolveAliasType(typeId)
+        let explicit = self.explicitComparison(resolved, .Eq)
+        if explicit != noHirFn {
+            return self.emitExplicitComparison(explicit, resolved, leftToken, rightToken)
+        }
         let ty = self.typeString(resolved)
         if ty.view() == "{{}}" {
             return String.from("true")
@@ -192,218 +225,29 @@ impl LlvmEmitter {
             return move temp
         }
         let role = self.typeRoleOf(resolved)
-        if role == .Text || role == .Slice || role == .MutSlice || ty.view() == "{{ ptr, i64 }}" {
-            var elemSize: USize = 1
-            if role == .Slice || role == .MutSlice {
-                let et = self.containerElementType(resolved)
-                if et != noHirType {
-                    let s = self.typeSize(et)
-                    if s > 1 {
-                        elemSize = s
-                    }
-                }
-            }
-            if elemSize == 1 {
-                let temp = self.newValue()
-                var line = String.from("  ")
-                line.push(temp.view())
-                line.push(" = call i1 @.zeno.text.eq({{ ptr, i64 }} ")
-                line.push(leftToken)
-                line.push(", {{ ptr, i64 }} ")
-                line.push(rightToken)
-                line.push(")")
-                self.emitLine(line.view())
-                return move temp
-            }
-            let d0 = self.newValue()
-            let l0 = self.newValue()
-            let b0 = self.newValue()
-            let p0 = self.newValue()
-            let s0 = self.newValue()
-            let d1 = self.newValue()
-            let l1 = self.newValue()
-            let b1 = self.newValue()
-            let p1 = self.newValue()
-            let s1 = self.newValue()
-            var block = String.withCapacity(384)
-            block.push("  ")
-            block.push(d0.view())
-            block.push(" = extractvalue {{ ptr, i64 }} ")
-            block.push(leftToken)
-            block.push(", 0\n  ")
-            block.push(l0.view())
-            block.push(" = extractvalue {{ ptr, i64 }} ")
-            block.push(leftToken)
-            block.push(", 1\n  ")
-            block.push(b0.view())
-            block.push(" = mul i64 ")
-            block.push(l0.view())
-            block.push(", ")
-            block.pushFormat(elemSize)
-            block.push("\n  ")
-            block.push(p0.view())
-            block.push(" = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
-            block.push(d0.view())
-            block.push(", 0\n  ")
-            block.push(s0.view())
-            block.push(" = insertvalue {{ ptr, i64 }} ")
-            block.push(p0.view())
-            block.push(", i64 ")
-            block.push(b0.view())
-            block.push(", 1\n  ")
-            block.push(d1.view())
-            block.push(" = extractvalue {{ ptr, i64 }} ")
-            block.push(rightToken)
-            block.push(", 0\n  ")
-            block.push(l1.view())
-            block.push(" = extractvalue {{ ptr, i64 }} ")
-            block.push(rightToken)
-            block.push(", 1\n  ")
-            block.push(b1.view())
-            block.push(" = mul i64 ")
-            block.push(l1.view())
-            block.push(", ")
-            block.pushFormat(elemSize)
-            block.push("\n  ")
-            block.push(p1.view())
-            block.push(" = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
-            block.push(d1.view())
-            block.push(", 0\n  ")
-            block.push(s1.view())
-            block.push(" = insertvalue {{ ptr, i64 }} ")
-            block.push(p1.view())
-            block.push(", i64 ")
-            block.push(b1.view())
-            block.push(", 1")
-            self.emitLine(block.view())
-            let temp = self.newValue()
-            var cl = String.from("  ")
-            cl.push(temp.view())
-            cl.push(" = call i1 @.zeno.text.eq({{ ptr, i64 }} ")
-            cl.push(s0.view())
-            cl.push(", {{ ptr, i64 }} ")
-            cl.push(s1.view())
-            cl.push(")")
-            self.emitLine(cl.view())
-            return move temp
+        if (role == .Text || ty.view() == "{{ ptr, i64 }}") && role != .Slice && role != .MutSlice {
+            var call = String.from("call i1 @.zeno.text.eq({{ ptr, i64 }} ")
+            call.push(leftToken)
+            call.push(", {{ ptr, i64 }} ")
+            call.push(rightToken)
+            call.push(")")
+            return self.aggregateInstruction(call.view())
         }
-        if role == .Vec || role == .Buffer {
-            var elemSize: USize = 1
-            if role == .Vec {
-                let et = self.containerElementType(resolved)
-                if et != noHirType {
-                    let s = self.typeSize(et)
-                    if s > 1 {
-                        elemSize = s
-                    }
-                }
-            }
-            let lp = self.newValue()
-            let rp = self.newValue()
-            let d0 = self.newValue()
-            let l0p = self.newValue()
-            let l0 = self.newValue()
-            let d1 = self.newValue()
-            let l1p = self.newValue()
-            let l1 = self.newValue()
-            let b0 = self.newValue()
-            let b1 = self.newValue()
-            let p0 = self.newValue()
-            let s0 = self.newValue()
-            let p1 = self.newValue()
-            let s1 = self.newValue()
-            var block = String.withCapacity(512)
-            block.push("  ")
-            block.push(lp.view())
-            block.push(" = alloca ")
-            block.push(ty.view())
-            block.push("\n  store ")
-            block.push(ty.view())
-            block.push(" ")
-            block.push(leftToken)
-            block.push(", ptr ")
-            block.push(lp.view())
-            block.push("\n  ")
-            block.push(d0.view())
-            block.push(" = load ptr, ptr ")
-            block.push(lp.view())
-            block.push("\n  ")
-            block.push(l0p.view())
-            block.push(" = getelementptr inbounds i8, ptr ")
-            block.push(lp.view())
-            block.push(", i64 8\n  ")
-            block.push(l0.view())
-            block.push(" = load i64, ptr ")
-            block.push(l0p.view())
-            block.push(", align 8\n  ")
-            block.push(b0.view())
-            block.push(" = mul i64 ")
-            block.push(l0.view())
-            block.push(", ")
-            block.pushFormat(elemSize)
-            block.push("\n  ")
-            block.push(p0.view())
-            block.push(" = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
-            block.push(d0.view())
-            block.push(", 0\n  ")
-            block.push(s0.view())
-            block.push(" = insertvalue {{ ptr, i64 }} ")
-            block.push(p0.view())
-            block.push(", i64 ")
-            block.push(b0.view())
-            block.push(", 1\n  ")
-            block.push(rp.view())
-            block.push(" = alloca ")
-            block.push(ty.view())
-            block.push("\n  store ")
-            block.push(ty.view())
-            block.push(" ")
-            block.push(rightToken)
-            block.push(", ptr ")
-            block.push(rp.view())
-            block.push("\n  ")
-            block.push(d1.view())
-            block.push(" = load ptr, ptr ")
-            block.push(rp.view())
-            block.push("\n  ")
-            block.push(l1p.view())
-            block.push(" = getelementptr inbounds i8, ptr ")
-            block.push(rp.view())
-            block.push(", i64 8\n  ")
-            block.push(l1.view())
-            block.push(" = load i64, ptr ")
-            block.push(l1p.view())
-            block.push(", align 8\n  ")
-            block.push(b1.view())
-            block.push(" = mul i64 ")
-            block.push(l1.view())
-            block.push(", ")
-            block.pushFormat(elemSize)
-            block.push("\n  ")
-            block.push(p1.view())
-            block.push(" = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
-            block.push(d1.view())
-            block.push(", 0\n  ")
-            block.push(s1.view())
-            block.push(" = insertvalue {{ ptr, i64 }} ")
-            block.push(p1.view())
-            block.push(", i64 ")
-            block.push(b1.view())
-            block.push(", 1")
-            self.emitLine(block.view())
-            let temp = self.newValue()
-            var cl = String.from("  ")
-            cl.push(temp.view())
-            cl.push(" = call i1 @.zeno.text.eq({{ ptr, i64 }} ")
-            cl.push(s0.view())
-            cl.push(", {{ ptr, i64 }} ")
-            cl.push(s1.view())
-            cl.push(")")
-            self.emitLine(cl.view())
-            return move temp
+        if role == .Slice || role == .MutSlice || role == .Vec || role == .Buffer {
+            return self.emitSequenceComparison(leftToken, rightToken, ty.view(),
+                self.containerElementType(resolved), true)
+        }
+        if role == .Table {
+            return self.emitArrayComparison(leftToken, rightToken, ty.view(),
+                self.tableValueType(resolved), self.tableKeyCount(resolved) as U64, true)
         }
         if resolved != noHirType && resolved < self.hir.types.len() {
             let tyNode = self.hir.typeAt(resolved)
+            if tyNode.kind == .Array {
+                let length = tyNode.arrayLength
+                let elementType = self.arrayElementType(resolved)
+                return self.emitArrayComparison(leftToken, rightToken, ty.view(), elementType, length, true)
+            }
             if tyNode.kind == HirTypeKind.Tuple {
                 let elemCount = tyNode.elements.len()
                 if elemCount == 0 {
@@ -432,7 +276,7 @@ impl LlvmEmitter {
                     el1.push(", ")
                     el1.pushFormat(i)
                     self.emitLine(el1.view())
-                    let eqi = self.emitValueEq(li.view(), ri.view(), elemType, depth + 1)
+                    let eqi = self.emitValueEq(li.view(), ri.view(), elemType)
                     if acc.len() == 0 {
                         acc = move eqi
                     } else {
@@ -615,7 +459,7 @@ impl LlvmEmitter {
                             fl.push(", ptr ")
                             fl.push(rp.view())
                             self.emitLine(fl.view())
-                            let feq = self.emitValueEq(lv.view(), rv.view(), fType, depth + 1)
+                            let feq = self.emitValueEq(lv.view(), rv.view(), fType)
                             if f == 0 {
                                 vacc = move feq
                             } else {
@@ -722,7 +566,7 @@ impl LlvmEmitter {
                             fl.push(", ptr ")
                             fl.push(rp.view())
                             self.emitLine(fl.view())
-                            let feq = self.emitValueEq(lv.view(), rv.view(), fType, depth + 1)
+                            let feq = self.emitValueEq(lv.view(), rv.view(), fType)
                             if f == 0 {
                                 acc = move feq
                             } else {
@@ -789,6 +633,83 @@ impl LlvmEmitter {
         return move eq
     }
 
+    fun emitIntegerComparison(mut self, predicate: Text, ty: Text, lhs: Text, rhs: Text) -> String {
+        return self.emitScalarComparison("icmp", predicate, ty, lhs, rhs)
+    }
+
+    fun emitScalarComparison(mut self, instruction: Text, predicate: Text, ty: Text, lhs: Text, rhs: Text) -> String {
+        let flag = self.newValue()
+        var line = String.from("  ")
+        line.push(flag.view())
+        line.push(" = ")
+        line.push(instruction)
+        line.push(" ")
+        line.push(predicate)
+        line.push(" ")
+        line.push(ty)
+        line.push(" ")
+        line.push(lhs)
+        line.push(", ")
+        line.push(rhs)
+        self.emitLine(line.view())
+        return move flag
+    }
+
+    fun emitIntegerEquality(mut self, ty: Text, lhs: Text, rhs: Text) -> String {
+        return self.emitIntegerComparison("eq", ty, lhs, rhs)
+    }
+
+    fun emitBooleanOp(mut self, op: Text, lhs: Text, rhs: Text) -> String {
+        let flag = self.newValue()
+        var line = String.from("  ")
+        line.push(flag.view())
+        line.push(" = ")
+        line.push(op)
+        line.push(" i1 ")
+        line.push(lhs)
+        line.push(", ")
+        line.push(rhs)
+        self.emitLine(line.view())
+        return move flag
+    }
+
+    fun guardIntegerDivisor(mut self, ty: Text, lhs: Text, rhs: Text, signed: Bool, span: Span) {
+        let zero = self.emitIntegerEquality(ty, rhs, "0")
+        var invalid = String.from(zero.view())
+        if signed {
+            // LLVM requires both sdiv and srem to avoid MIN / -1.
+            let minDividend = self.emitIntegerEquality(ty, lhs, signedMinimumToken(ty))
+            let negOne = self.emitIntegerEquality(ty, rhs, "-1")
+            let overflow = self.emitBooleanOp("and", minDividend.view(), negOne.view())
+            invalid = self.emitBooleanOp("or", zero.view(), overflow.view())
+        }
+        self.guardArithmetic(invalid.view(), span, "invalid integer division or remainder")
+    }
+
+    fun guardArithmetic(mut self, invalid: Text, span: Span, message: Text) {
+        let split = self.splitCounter
+        self.splitCounter += 1
+        var line = String.from("  br i1 ")
+        line.push(invalid)
+        line.push(", label %arith.fail.")
+        line.pushFormat(split)
+        line.push(", label %arith.ok.")
+        line.pushFormat(split)
+        self.emitLine(line.view())
+        line.clear()
+        line.push("arith.fail.")
+        line.pushFormat(split)
+        line.push(":")
+        self.emitLine(line.view())
+        self.emitPanicText(span, message)
+        self.emitLine("  unreachable")
+        line.clear()
+        line.push("arith.ok.")
+        line.pushFormat(split)
+        line.push(":")
+        self.emitLine(line.view())
+    }
+
     pub fun emitBinaryValue(mut self, rvalue: MirRvalue, destType: HirTypeId) -> String {
         let operandType = self.operandTypeId(rvalue.operand, destType)
         let rightType = self.operandTypeId(rvalue.rhsOperand, operandType)
@@ -802,7 +723,7 @@ impl LlvmEmitter {
         let isFloat = self.isFloatType(operandType)
         let signed = self.isSignedType(operandType)
         if op == HirBinaryOp.Equal || op == HirBinaryOp.NotEqual {
-            let eq = self.emitValueEq(leftToken.view(), rightToken.view(), operandType, 0)
+            let eq = self.emitValueEq(leftToken.view(), rightToken.view(), operandType)
             if op == HirBinaryOp.Equal {
                 return move eq
             }
@@ -888,7 +809,14 @@ impl LlvmEmitter {
             self.emitLine(branchLine.view())
             self.functionOut.push(panicLabel.view())
             self.functionOut.push(":\n")
-            self.emitPanicCall()
+            if self.options.usePanicHandler && self.hir.panicHandler != noHirFn {
+                self.emitPanicText(rvalue.operand.place.span, "integer overflow")
+            } else if self.options.abortOnPanic {
+                self.emitLine("  call void @runtime.panic.abort(ptr @zeno.panic.info)")
+            } else {
+                self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
+                self.emitLine("  call void @llvm.trap()")
+            }
             self.functionOut.push("  unreachable\n")
             self.functionOut.push(okLabel.view())
             self.functionOut.push(":\n")
@@ -932,6 +860,9 @@ impl LlvmEmitter {
                 self.emitLine(line.view())
                 return move temp
             }
+            self.guardIntegerDivisor(
+                ty.view(), leftToken.view(), rightToken.view(), signed, rvalue.rhsOperand.place.span,
+            )
             var opText = "udiv"
             if signed {
                 if op == HirBinaryOp.Divide {
@@ -997,6 +928,12 @@ impl LlvmEmitter {
             return move temp
         }
         if op == HirBinaryOp.ShiftLeft || op == HirBinaryOp.ShiftRight {
+            let width = intWidthOfPrimitive(self.primitiveOfType(operandType))
+            let limit = self.scalarToValueString(width as I64)
+            // In the unsigned comparison, negative signed counts are above
+            // the limit as well. Check before emitting a potentially poison shift.
+            let invalid = self.emitIntegerComparison("uge", ty.view(), rightToken.view(), limit.view())
+            self.guardArithmetic(invalid.view(), rvalue.rhsOperand.place.span, "invalid integer shift count")
             var opText = "shl"
             if op == HirBinaryOp.ShiftRight {
                 if signed {
@@ -1132,11 +1069,319 @@ impl LlvmEmitter {
         return move temp
     }
 
+    fun emitSelectCmpTag(mut self, condition: Text, yes: Text, no: Text) -> String {
+        let value = self.newValue()
+        var line = String.from(value.view())
+        line.push(" = select i1 ")
+        line.push(condition)
+        line.push(", i64 ")
+        line.push(yes)
+        line.push(", i64 ")
+        line.push(no)
+        self.emitIndented(line.view())
+        return move value
+    }
+
+    pkg fun explicitComparison(self, typeId: HirTypeId, kind: HirTypeComparisonKind) -> USize {
+        if typeId >= self.hir.types.len() || self.hir.typeAt(typeId).kind != .Named {
+            return noHirFn
+        }
+        for i in 0..self.hir.typeComparisons.len() {
+            let entry = self.hir.typeComparisons.at(i)
+            if entry.typeId == typeId && entry.kind == kind {
+                return entry.fnId
+            }
+        }
+        return noHirFn
+    }
+
+    fun emitExplicitComparison(mut self, fnId: USize, typeId: HirTypeId, lhs: Text, rhs: Text) -> String {
+        let symbol = llvmGlobalRef(self.functionSymbolOfHir(fnId).view())
+        let argsTy = self.typeString(typeId)
+        let resultTy = self.typeString(self.hir.function(fnId).returnType)
+        let result = self.newValue()
+        var line = String.from(result.view())
+        line.push(" = call ")
+        line.push(resultTy.view())
+        line.push(" ")
+        line.push(symbol.view())
+        line.push("(")
+        line.push(argsTy.view())
+        line.push(" ")
+        line.push(lhs)
+        line.push(", ")
+        line.push(argsTy.view())
+        line.push(" ")
+        line.push(rhs)
+        line.push(")")
+        self.emitIndented(line.view())
+        return move result
+    }
+
+    pkg fun emitCmpField(mut self, token: Text, ty: Text, index: USize) -> String {
+        let value = self.newValue()
+        var line = String.from("  ")
+        line.push(value.view())
+        line.push(" = extractvalue ")
+        line.push(ty)
+        line.push(" ")
+        line.push(token)
+        line.push(", ")
+        line.pushFormat(index)
+        self.emitLine(line.view())
+        return move value
+    }
+
+    fun emitArrayComparison(
+        mut self, left: Text, right: Text, ty: Text, elementType: HirTypeId, length: U64, equality: Bool,
+    ) -> String {
+        let same = if equality { "true" } else { "1" }
+        let resultType = if equality { "i1" } else { "i64" }
+        if length == 0 {
+            return String.from(same)
+        }
+        let split = self.splitCounter
+        self.splitCounter += 1
+        var label = String.from("array.cmp.")
+        label.pushFormat(split)
+        let base = label.view()
+        let lhs = self.newValue()
+        let rhs = self.newValue()
+        let index = self.newValue()
+        let next = self.newValue()
+        let elem = self.typeString(elementType)
+        var line = String.withCapacity(128)
+        self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+        let savedStack = self.newValue()
+        line.push(savedStack.view())
+        line.push(" = call ptr @llvm.stacksave.p0()")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(lhs.view())
+        line.push(" = alloca ")
+        line.push(ty)
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(rhs.view())
+        line.push(" = alloca ")
+        line.push(ty)
+        self.emitIndented(line.view())
+        line.clear()
+        line.push("store ")
+        line.push(ty)
+        line.push(" ")
+        line.push(left)
+        line.push(", ptr ")
+        line.push(lhs.view())
+        self.emitIndented(line.view())
+        line.clear()
+        line.push("store ")
+        line.push(ty)
+        line.push(" ")
+        line.push(right)
+        line.push(", ptr ")
+        line.push(rhs.view())
+        self.emitIndented(line.view())
+        line.clear()
+        line.push("br label %")
+        line.push(base)
+        line.push(".entry")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(base)
+        line.push(".entry:")
+        self.emitLine(line.view())
+        line.clear()
+        line.push("br label %")
+        line.push(base)
+        line.push(".head")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(base)
+        line.push(".head:")
+        self.emitLine(line.view())
+        line.clear()
+        line.push(index.view())
+        line.push(" = phi i64 [ 0, %")
+        line.push(base)
+        line.push(".entry ], [ ")
+        line.push(next.view())
+        line.push(", %")
+        line.push(base)
+        line.push(".next ]")
+        self.emitIndented(line.view())
+        line.clear()
+        let done = self.newValue()
+        line.push(done.view())
+        line.push(" = icmp eq i64 ")
+        line.push(index.view())
+        line.push(", ")
+        line.pushFormat(length)
+        self.emitIndented(line.view())
+        line.clear()
+        line.push("br i1 ")
+        line.push(done.view())
+        line.push(", label %")
+        line.push(base)
+        line.push(".exit, label %")
+        line.push(base)
+        line.push(".body")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(base)
+        line.push(".body:")
+        self.emitLine(line.view())
+        line.clear()
+        let lp = self.newValue()
+        let rp = self.newValue()
+        let lv = self.newValue()
+        let rv = self.newValue()
+        line.push(lp.view())
+        line.push(" = getelementptr inbounds ")
+        line.push(ty)
+        line.push(", ptr ")
+        line.push(lhs.view())
+        line.push(", i64 0, i64 ")
+        line.push(index.view())
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(rp.view())
+        line.push(" = getelementptr inbounds ")
+        line.push(ty)
+        line.push(", ptr ")
+        line.push(rhs.view())
+        line.push(", i64 0, i64 ")
+        line.push(index.view())
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(lv.view())
+        line.push(" = load ")
+        line.push(elem.view())
+        line.push(", ptr ")
+        line.push(lp.view())
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(rv.view())
+        line.push(" = load ")
+        line.push(elem.view())
+        line.push(", ptr ")
+        line.push(rp.view())
+        self.emitIndented(line.view())
+        line.clear()
+        let elementStack = self.newValue()
+        line.push(elementStack.view())
+        line.push(" = call ptr @llvm.stacksave.p0()")
+        self.emitIndented(line.view())
+        line.clear()
+        let compared = if equality {
+            self.emitValueEq(lv.view(), rv.view(), elementType)
+        } else {
+            self.emitAggregateCmpTag(lv.view(), rv.view(), elementType)
+        }
+        let equal = if equality {
+            String.from(compared.view())
+        } else {
+            self.emitIntegerEquality("i64", compared.view(), same)
+        }
+        line.push("call void @llvm.stackrestore.p0(ptr ")
+        line.push(elementStack.view())
+        line.push(")")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push("br label %")
+        line.push(base)
+        line.push(".decide")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(base)
+        line.push(".decide:")
+        self.emitLine(line.view())
+        line.clear()
+        line.push("br i1 ")
+        line.push(equal.view())
+        line.push(", label %")
+        line.push(base)
+        line.push(".next, label %")
+        line.push(base)
+        line.push(".exit")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(base)
+        line.push(".next:")
+        self.emitLine(line.view())
+        line.clear()
+        line.push(next.view())
+        line.push(" = add i64 ")
+        line.push(index.view())
+        line.push(", 1")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push("br label %")
+        line.push(base)
+        line.push(".head")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push(base)
+        line.push(".exit:")
+        self.emitLine(line.view())
+        line.clear()
+        let result = self.newValue()
+        line.push(result.view())
+        line.push(" = phi ")
+        line.push(resultType)
+        line.push(" [ ")
+        line.push(same)
+        line.push(", %")
+        line.push(base)
+        line.push(".head ], [ ")
+        line.push(compared.view())
+        line.push(", %")
+        line.push(base)
+        line.push(".decide ]")
+        self.emitIndented(line.view())
+        line.clear()
+        line.push("call void @llvm.stackrestore.p0(ptr ")
+        line.push(savedStack.view())
+        line.push(")")
+        self.emitIndented(line.view())
+        return move result
+    }
+
     pub fun emitAggregateCmpTag(mut self, leftToken: Text, rightToken: Text, typeId: HirTypeId) -> String {
         let resolved = self.resolveAliasType(typeId)
+        let explicit = self.explicitComparison(resolved, .Ord)
+        if explicit != noHirFn {
+            let resultTy = self.typeString(self.hir.function(explicit).returnType)
+            let result = self.emitExplicitComparison(explicit, resolved, leftToken, rightToken)
+            return self.emitCmpField(result.view(), resultTy.view(), 0)
+        }
         let role = self.typeRoleOf(resolved)
         let ty = self.typeString(resolved)
-        if role == .Text || ty.view() == "{{ ptr, i64 }}" {
+        if self.isFloatType(resolved) {
+            let less = self.emitScalarComparison("fcmp", "olt", ty.view(), leftToken, rightToken)
+            let greater = self.emitScalarComparison("fcmp", "ogt", ty.view(), leftToken, rightToken)
+            let equalOrGreater = self.emitSelectCmpTag(greater.view(), "2", "1")
+            let ordered = self.emitSelectCmpTag(less.view(), "0", equalOrGreater.view())
+            // Ord uses one NaN class above all numeric values. Scalar
+            // floating-point operators retain their IEEE predicates.
+            let leftNaN = self.emitScalarComparison("fcmp", "uno", ty.view(), leftToken, leftToken)
+            let rightNaN = self.emitScalarComparison("fcmp", "uno", ty.view(), rightToken, rightToken)
+            let withoutLeftNaN = self.emitSelectCmpTag(rightNaN.view(), "0", ordered.view())
+            let withLeftNaN = self.emitSelectCmpTag(rightNaN.view(), "1", "2")
+            return self.emitSelectCmpTag(leftNaN.view(), withLeftNaN.view(), withoutLeftNaN.view())
+        }
+        if ty.view() == "i1" || ty.view() == "i8" || ty.view() == "i16" ||
+            ty.view() == "i32" || ty.view() == "i64" || ty.view() == "i128" || ty.view() == "ptr" {
+            let signed = self.isSignedType(resolved)
+            let less = self.emitIntegerComparison(if signed { "slt" } else { "ult" },
+                ty.view(), leftToken, rightToken)
+            let greater = self.emitIntegerComparison(if signed { "sgt" } else { "ugt" },
+                ty.view(), leftToken, rightToken)
+            let equalOrGreater = self.emitSelectCmpTag(greater.view(), "2", "1")
+            return self.emitSelectCmpTag(less.view(), "0", equalOrGreater.view())
+        }
+        if (role == .Text || ty.view() == "{{ ptr, i64 }}") && role != .Slice && role != .MutSlice {
             let t = self.newValue()
             var l = String.from("  ")
             l.push(t.view())
@@ -1148,190 +1393,221 @@ impl LlvmEmitter {
             self.emitLine(l.view())
             return move t
         }
-        if role == .Vec || role == .Buffer {
-            let fieldElemType = self.containerElementType(resolved)
-            var elemSize: USize = 1
-            if fieldElemType != noHirType {
-                let es = self.typeSize(fieldElemType)
-                if es > 1 {
-                    elemSize = es
-                }
-            }
-            let lp = self.newValue()
-            let rp = self.newValue()
-            let d0 = self.newValue()
-            let l0p = self.newValue()
-            let l0 = self.newValue()
-            let b0 = self.newValue()
-            let p0 = self.newValue()
-            let s0 = self.newValue()
-            let d1 = self.newValue()
-            let l1p = self.newValue()
-            let l1 = self.newValue()
-            let b1 = self.newValue()
-            let p1 = self.newValue()
-            let s1 = self.newValue()
-            let res = self.newValue()
-            var b = String.withCapacity(460)
-            b.push("  ")
-            b.push(lp.view())
-            b.push(" = alloca ")
-            b.push(ty.view())
-            b.push("\n  store ")
-            b.push(ty.view())
-            b.push(" ")
-            b.push(leftToken)
-            b.push(", ptr ")
-            b.push(lp.view())
-            b.push("\n  ")
-            b.push(d0.view())
-            b.push(" = load ptr, ptr ")
-            b.push(lp.view())
-            b.push("\n  ")
-            b.push(l0p.view())
-            b.push(" = getelementptr inbounds i8, ptr ")
-            b.push(lp.view())
-            b.push(", i64 8\n  ")
-            b.push(l0.view())
-            b.push(" = load i64, ptr ")
-            b.push(l0p.view())
-            b.push("\n  ")
-            b.push(b0.view())
-            b.push(" = mul i64 ")
-            b.push(l0.view())
-            b.push(", ")
-            b.pushFormat(elemSize)
-            b.push("\n  ")
-            b.push(p0.view())
-            b.push(" = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
-            b.push(d0.view())
-            b.push(", 0\n  ")
-            b.push(s0.view())
-            b.push(" = insertvalue {{ ptr, i64 }} ")
-            b.push(p0.view())
-            b.push(", i64 ")
-            b.push(b0.view())
-            b.push(", 1\n  ")
-            b.push(rp.view())
-            b.push(" = alloca ")
-            b.push(ty.view())
-            b.push("\n  store ")
-            b.push(ty.view())
-            b.push(" ")
-            b.push(rightToken)
-            b.push(", ptr ")
-            b.push(rp.view())
-            b.push("\n  ")
-            b.push(d1.view())
-            b.push(" = load ptr, ptr ")
-            b.push(rp.view())
-            b.push("\n  ")
-            b.push(l1p.view())
-            b.push(" = getelementptr inbounds i8, ptr ")
-            b.push(rp.view())
-            b.push(", i64 8\n  ")
-            b.push(l1.view())
-            b.push(" = load i64, ptr ")
-            b.push(l1p.view())
-            b.push("\n  ")
-            b.push(b1.view())
-            b.push(" = mul i64 ")
-            b.push(l1.view())
-            b.push(", ")
-            b.pushFormat(elemSize)
-            b.push("\n  ")
-            b.push(p1.view())
-            b.push(" = insertvalue {{ ptr, i64 }} zeroinitializer, ptr ")
-            b.push(d1.view())
-            b.push(", 0\n  ")
-            b.push(s1.view())
-            b.push(" = insertvalue {{ ptr, i64 }} ")
-            b.push(p1.view())
-            b.push(", i64 ")
-            b.push(b1.view())
-            b.push(", 1\n  ")
-            b.push(res.view())
-            b.push(" = call i64 @.zeno.text.cmp({{ ptr, i64 }} ")
-            b.push(s0.view())
-            b.push(", {{ ptr, i64 }} ")
-            b.push(s1.view())
-            b.push(")")
-            self.emitLine(b.view())
-            return move res
+        if role == .Vec || role == .Buffer || role == .Slice || role == .MutSlice {
+            return self.emitSequenceComparison(leftToken, rightToken, ty.view(),
+                self.containerElementType(resolved), false)
+        }
+        if role == .Table {
+            return self.emitArrayComparison(leftToken, rightToken, ty.view(),
+                self.tableValueType(resolved), self.tableKeyCount(resolved) as U64, false)
         }
         if resolved != noHirType && resolved < self.hir.types.len() {
             let tyNode = self.hir.typeAt(resolved)
+            if tyNode.kind == .Array {
+                return self.emitArrayComparison(leftToken, rightToken, ty.view(),
+                    self.arrayElementType(resolved), tyNode.arrayLength, false)
+            }
+            if tyNode.kind == .Tuple {
+                var result = String.from("1")
+                for i in 0..tyNode.elements.len() {
+                    let fieldType = tyNode.elements.at(i)
+                    let left = self.emitCmpField(leftToken, ty.view(), i)
+                    let right = self.emitCmpField(rightToken, ty.view(), i)
+                    let tag = self.emitAggregateCmpTag(left.view(), right.view(), fieldType)
+                    let prefixEqual = self.emitIntegerEquality("i64", result.view(), "1")
+                    result = self.emitSelectCmpTag(prefixEqual.view(), tag.view(), result.view())
+                }
+                return move result
+            }
             if tyNode.kind == HirTypeKind.Named && tyNode.declId != noHirDecl && tyNode.declId < self.hir.decls.len() {
                 let decl = self.hir.decl(tyNode.declId)
-                if decl.kind == HirDeclKind.Struct && decl.fields.len() >= 1 {
-                    let f0Type = self.fieldTypeConcrete(resolved, decl.fields.at(0).typeId)
-                    let lf = self.newValue()
-                    let rf = self.newValue()
-                    var e = String.withCapacity(128)
-                    e.push("  ")
-                    e.push(lf.view())
-                    e.push(" = extractvalue ")
-                    e.push(ty.view())
-                    e.push(" ")
-                    e.push(leftToken)
-                    e.push(", 0\n  ")
-                    e.push(rf.view())
-                    e.push(" = extractvalue ")
-                    e.push(ty.view())
-                    e.push(" ")
-                    e.push(rightToken)
-                    e.push(", 0")
-                    self.emitLine(e.view())
-                    return self.emitAggregateCmpTag(lf.view(), rf.view(), f0Type)
+                if decl.kind == HirDeclKind.Struct {
+                    var result = String.from("1")
+                    for i in 0..decl.fields.len() {
+                        let fieldType = self.fieldTypeConcrete(resolved, decl.fields.at(i).typeId)
+                        let lf = self.newValue()
+                        let rf = self.newValue()
+                        var e = String.withCapacity(128)
+                        e.push("  ")
+                        e.push(lf.view())
+                        e.push(" = extractvalue ")
+                        e.push(ty.view())
+                        e.push(" ")
+                        e.push(leftToken)
+                        e.push(", ")
+                        e.pushFormat(i)
+                        e.push("\n  ")
+                        e.push(rf.view())
+                        e.push(" = extractvalue ")
+                        e.push(ty.view())
+                        e.push(" ")
+                        e.push(rightToken)
+                        e.push(", ")
+                        e.pushFormat(i)
+                        self.emitLine(e.view())
+                        let tag = self.emitAggregateCmpTag(lf.view(), rf.view(), fieldType)
+                        if i == 0 {
+                            result = move tag
+                        } else {
+                            let prefixEqual = self.emitIntegerEquality("i64", result.view(), "1")
+                            result = self.emitSelectCmpTag(prefixEqual.view(), tag.view(), result.view())
+                        }
+                    }
+                    return move result
                 }
                 if decl.kind == HirDeclKind.Enum {
-                    let lt = self.newValue()
-                    let rt = self.newValue()
-                    let isLt = self.newValue()
-                    let isGt = self.newValue()
-                    let sel1 = self.newValue()
-                    let res = self.newValue()
-                    var e = String.withCapacity(256)
-                    e.push("  ")
-                    e.push(lt.view())
-                    e.push(" = extractvalue ")
-                    e.push(ty.view())
-                    e.push(" ")
-                    e.push(leftToken)
-                    e.push(", 0\n  ")
-                    e.push(rt.view())
-                    e.push(" = extractvalue ")
-                    e.push(ty.view())
-                    e.push(" ")
-                    e.push(rightToken)
-                    e.push(", 0\n  ")
-                    e.push(isLt.view())
-                    e.push(" = icmp ult i64 ")
-                    e.push(lt.view())
-                    e.push(", ")
-                    e.push(rt.view())
-                    e.push("\n  ")
-                    e.push(isGt.view())
-                    e.push(" = icmp ugt i64 ")
-                    e.push(lt.view())
-                    e.push(", ")
-                    e.push(rt.view())
-                    e.push("\n  ")
-                    e.push(sel1.view())
-                    e.push(" = select i1 ")
-                    e.push(isGt.view())
-                    e.push(", i64 2, i64 1\n  ")
-                    e.push(res.view())
-                    e.push(" = select i1 ")
-                    e.push(isLt.view())
-                    e.push(", i64 0, i64 ")
-                    e.push(sel1.view())
-                    self.emitLine(e.view())
-                    return move res
+                    let declId = tyNode.declId
+                    let variantCount = decl.variants.len()
+                    return self.emitEnumCmpTag(leftToken, rightToken, ty.view(), resolved, declId, variantCount)
                 }
             }
         }
         return String.from("1")
+    }
+
+    fun emitEnumCmpTag(
+        mut self, left: Text, right: Text, ty: Text, typeId: HirTypeId, declId: HirDeclId, variantCount: USize,
+    ) -> String {
+        let lhsTag = self.emitCmpField(left, ty, 0)
+        let rhsTag = self.emitCmpField(right, ty, 0)
+        let less = self.emitIntegerComparison("ult", "i64", lhsTag.view(), rhsTag.view())
+        let greater = self.emitIntegerComparison("ugt", "i64", lhsTag.view(), rhsTag.view())
+        let equalOrGreater = self.emitSelectCmpTag(greater.view(), "2", "1")
+        let tagOrder = self.emitSelectCmpTag(less.view(), "0", equalOrGreater.view())
+        var payloadVariants = Vec::<USize>.empty()
+        for v in 0..variantCount {
+            if self.hir.decl(declId).variants.at(v).fields.len() > 0 {
+                payloadVariants.push(v)
+            }
+        }
+        if payloadVariants.len() == 0 {
+            return move tagOrder
+        }
+
+        // Only load the active payload when both discriminants agree.
+        let split = self.splitCounter
+        self.splitCounter += 1
+        var label = String.from("enum.cmp.")
+        label.pushFormat(split)
+        let same = self.emitIntegerEquality("i64", tagOrder.view(), "1")
+        let stack = self.newValue()
+        let lhs = self.newValue()
+        let rhs = self.newValue()
+        let result = self.newValue()
+        self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+        let align = self.typeAlign(typeId)
+        var line = String.withCapacity(256)
+        line.push("  ")
+        line.push(stack.view())
+        line.push(" = call ptr @llvm.stacksave.p0()\n  ")
+        line.push(result.view())
+        line.push(" = alloca i64\n  store i64 ")
+        line.push(tagOrder.view())
+        line.push(", ptr ")
+        line.push(result.view())
+        for i in 0..2 {
+            let slot = if i == 0 { lhs.view() } else { rhs.view() }
+            let value = if i == 0 { left } else { right }
+            line.push("\n  ")
+            line.push(slot)
+            line.push(" = alloca ")
+            line.push(ty)
+            line.push(", align ")
+            line.pushFormat(align)
+            line.push("\n  store ")
+            line.push(ty)
+            line.push(" ")
+            line.push(value)
+            line.push(", ptr ")
+            line.push(slot)
+        }
+        line.push("\n  br i1 ")
+        line.push(same.view())
+        line.push(", label %")
+        line.push(label.view())
+        line.push(".switch, label %")
+        line.push(label.view())
+        line.push(".done\n")
+        line.push(label.view())
+        line.push(".switch:\n  switch i64 ")
+        line.push(lhsTag.view())
+        line.push(", label %")
+        line.push(label.view())
+        line.push(".done [")
+        for i in 0..payloadVariants.len() {
+            let v = payloadVariants.at(i)
+            line.push(" i64 ")
+            line.pushFormat(v)
+            line.push(", label %")
+            line.push(label.view())
+            line.push(".variant.")
+            line.pushFormat(v)
+        }
+        line.push(" ]")
+        self.emitLine(line.view())
+
+        for i in 0..payloadVariants.len() {
+            let v = payloadVariants.at(i)
+            line.clear()
+            line.push(label.view())
+            line.push(".variant.")
+            line.pushFormat(v)
+            line.push(":")
+            self.emitLine(line.view())
+            var order = String.from("1")
+            let count = self.hir.decl(declId).variants.at(v).fields.len()
+            for f in 0..count {
+                let fieldType = self.variantFieldTypeConcrete(typeId, v, f)
+                let fieldTy = self.typeString(fieldType)
+                let offset = self.enumPayloadFieldOffset(typeId, v, f)
+                let l = self.emitCmpPayloadField(lhs.view(), fieldTy.view(), offset)
+                let r = self.emitCmpPayloadField(rhs.view(), fieldTy.view(), offset)
+                let fieldOrder = self.emitAggregateCmpTag(l.view(), r.view(), fieldType)
+                let prefixEqual = self.emitIntegerEquality("i64", order.view(), "1")
+                order = self.emitSelectCmpTag(prefixEqual.view(), fieldOrder.view(), order.view())
+            }
+            line.clear()
+            line.push("  store i64 ")
+            line.push(order.view())
+            line.push(", ptr ")
+            line.push(result.view())
+            line.push("\n  br label %")
+            line.push(label.view())
+            line.push(".done")
+            self.emitLine(line.view())
+        }
+        let value = self.newValue()
+        line.clear()
+        line.push(label.view())
+        line.push(".done:\n  ")
+        line.push(value.view())
+        line.push(" = load i64, ptr ")
+        line.push(result.view())
+        line.push("\n  call void @llvm.stackrestore.p0(ptr ")
+        line.push(stack.view())
+        line.push(")")
+        self.emitLine(line.view())
+        return move value
+    }
+
+    pkg fun emitCmpPayloadField(mut self, slot: Text, ty: Text, offset: USize) -> String {
+        let address = self.newValue()
+        let value = self.newValue()
+        var line = String.from("  ")
+        line.push(address.view())
+        line.push(" = getelementptr inbounds i8, ptr ")
+        line.push(slot)
+        line.push(", i64 ")
+        line.pushFormat(offset)
+        line.push("\n  ")
+        line.push(value.view())
+        line.push(" = load ")
+        line.push(ty)
+        line.push(", ptr ")
+        line.push(address.view())
+        self.emitLine(line.view())
+        return move value
     }
 
     pub fun overflowIntrinsicName(self, op: HirBinaryOp, signed: Bool, tyText: Text) -> String {
@@ -1371,27 +1647,7 @@ impl LlvmEmitter {
         self.declareIfMissing(intrinsicName, line.view())
     }
 
-    pub fun emitPanicCall(mut self) {
-        if self.options.abortOnPanic {
-            self.emitLine("  call void @runtime.panic.abort(ptr @zeno.panic.info)")
-        } else {
-            self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
-            self.emitLine("  call void @llvm.trap()")
-        }
-    }
-
     pub fun emitLenValue(mut self, rvalue: MirRvalue, destType: HirTypeId) -> String {
-        if rvalue.operand.kind == MirOperandKind.Constant && rvalue.operand.constant.typeId != noHirType &&
-            rvalue.operand.constant.kind == .Unit {
-            let queried = rvalue.operand.constant.typeId
-            var sizeValue = self.typeSize(queried)
-            if rvalue.discriminant == 1 {
-                sizeValue = self.typeAlign(queried)
-            }
-            var out = String.withCapacity(24)
-            out.pushFormat(sizeValue)
-            return move out
-        }
         if rvalue.operand.kind == MirOperandKind.Constant && rvalue.operand.constant.kind == .String {
             var out = String.withCapacity(24)
             out.pushFormat(rvalue.operand.constant.stringValue.view().len())
@@ -1406,6 +1662,7 @@ impl LlvmEmitter {
             return move out
         }
         let lengthOffset: USize = 8
+        let alignment = self.operandStorageAlignment(rvalue.operand, operandType)
         let ptrToken = self.emitOperandPointer(rvalue.operand)
         let temp = self.newValue()
         var line = String.from("  ")
@@ -1420,14 +1677,16 @@ impl LlvmEmitter {
         lenLine.push(lenTemp.view())
         lenLine.push(" = load i64, ptr ")
         lenLine.push(temp.view())
-        lenLine.push(", align 8")
+        lenLine.push(", align ")
+        lenLine.pushFormat(if alignment < 8 { alignment } else { 8 })
         self.emitLine(lenLine.view())
         return move lenTemp
     }
 
     pub fun emitDiscriminantValue(mut self, operand: MirOperand, destType: HirTypeId) -> String {
-        let ptrToken = self.emitOperandPointer(operand)
         let operandType = self.operandTypeId(operand, destType)
+        let alignment = self.operandStorageAlignment(operand, operandType)
+        let ptrToken = self.emitOperandPointer(operand)
         let enumTy = self.typeString(operandType)
         let tagPtr = self.newValue()
         var line = String.from("  ")
@@ -1443,7 +1702,8 @@ impl LlvmEmitter {
         tagLine.push(tagTemp.view())
         tagLine.push(" = load i64, ptr ")
         tagLine.push(tagPtr.view())
-        tagLine.push(", align 8")
+        tagLine.push(", align ")
+        tagLine.pushFormat(if alignment < 8 { alignment } else { 8 })
         self.emitLine(tagLine.view())
         if self.typeString(destType).view() == "i64" {
             return move tagTemp
@@ -1489,10 +1749,29 @@ impl LlvmEmitter {
         return move token
     }
 
+    fun operandStorageAlignment(self, operand: MirOperand, typeId: HirTypeId) -> USize {
+        if operand.kind == MirOperandKind.Copy || operand.kind == MirOperandKind.Move {
+            return self.placeAlignment(operand.place, typeId)
+        }
+        return self.typeAlign(typeId)
+    }
+
     pub fun emitAggregateAssign(mut self, destination: MirPlace, rvalue: MirRvalue) {
         let destType = self.placeType(destination)
+        let alignment = self.placeAlignment(destination, destType)
         let destPtr = self.emitPlacePointer(destination)
         let kind = rvalue.aggregateKind
+        if kind == MirAggregateKind.NamedCallable {
+            let env = self.emitNamedCallableEnvironment(rvalue.fields.at(0).fnId)
+            self.emitStoreValue(destination, destType, env.view())
+            return
+        }
+        if kind == MirAggregateKind.ForeignCallable {
+            let fnId = rvalue.fields.at(0).fnId
+            let pointer = self.emitForeignCallablePointer(fnId)
+            self.emitStoreValue(destination, destType, pointer.view())
+            return
+        }
         if kind == MirAggregateKind.DynFatPtr {
             for i in 0..rvalue.fields.len() {
                 let fieldType = if i == 0 { self.ptrTypeId() } else { self.ptrTypeId() }
@@ -1509,6 +1788,7 @@ impl LlvmEmitter {
                 storeLine.push(fieldToken.view())
                 storeLine.push(", ptr ")
                 storeLine.push(gep.view())
+                if alignment == 1 { storeLine.push(", align 1") }
                 self.emitLine(storeLine.view())
             }
             return
@@ -1528,6 +1808,7 @@ impl LlvmEmitter {
             tagStore.pushFormat(rvalue.variantIndex)
             tagStore.push(", ptr ")
             tagStore.push(tagPtr.view())
+            if alignment == 1 { tagStore.push(", align 1") }
             self.emitLine(tagStore.view())
             let declId = if rvalue.declId != noHirDecl { rvalue.declId } else { self.declIdOfType(destType) }
             let _ = declId
@@ -1558,7 +1839,7 @@ impl LlvmEmitter {
                 fieldStore.push(", ptr ")
                 fieldStore.push(payloadPtr.view())
                 fieldStore.push(", align ")
-                fieldStore.pushFormat(self.typeAlign(fieldType))
+                fieldStore.pushFormat(if alignment == 1 { 1 as USize } else { self.typeAlign(fieldType) })
                 self.emitLine(fieldStore.view())
             }
             return
@@ -1570,8 +1851,22 @@ impl LlvmEmitter {
                 return
             }
             let fnToken = self.emitOperandValue(rvalue.fields.at(0), noHirType)
-            var envTy = String.from("{{ ptr")
-            var envSize: USize = 8
+            if rvalue.fields.len() == 1 {
+                var name = String.from(".zeno.closure.env.")
+                name.pushFormat(rvalue.fields.at(0).fnId)
+                var global = String.from("@")
+                global.push(name.view())
+                var definition = String.from(global.view())
+                definition.push(" = private constant {{ ptr, ptr }} {{ ptr ")
+                definition.push(fnToken.view())
+                definition.push(", ptr null }}, align 8")
+                self.declareIfMissing(name.view(), definition.view())
+                self.emitStoreValue(destination, destType, global.view())
+                return
+            }
+            var envTy = String.from("{{ ptr, ptr")
+            var envSize: USize = 16
+            var envAlign: USize = 8
             for ci in 1..rvalue.fields.len() {
                 let capType = self.operandTypeId(rvalue.fields.at(ci), noHirType)
                 let capTyStr = self.typeString(capType)
@@ -1579,22 +1874,44 @@ impl LlvmEmitter {
                 envTy.push(capTyStr.view())
                 let ca = self.typeAlign(capType)
                 let cs = self.typeSize(capType)
-                envSize = alignUp(envSize, ca) + cs
+                if ca > envAlign {
+                    envAlign = ca
+                }
+                envSize = addLayoutSize(alignLayoutSize(envSize, ca), cs)
             }
             envTy.push(" }}")
-            envSize = alignUp(envSize, 8)
+            envSize = alignLayoutSize(envSize, envAlign)
+            if !self.requireObjectLayout(envSize, destination.span) {
+                return
+            }
+            let drop = self.closureDestructor(rvalue, envTy.view(), envSize, envAlign)
             let envPtr = self.newValue()
             var allocLine = String.from("  ")
             allocLine.push(envPtr.view())
             allocLine.push(" = call ptr @runtime.alloc.allocate(i64 ")
             allocLine.pushFormat(envSize)
-            allocLine.push(", i64 8)")
+            allocLine.push(", i64 ")
+            allocLine.pushFormat(envAlign)
+            allocLine.push(")")
             self.emitLine(allocLine.view())
+            self.guardClosureAllocation(envPtr.view(), destination.span, envSize, envAlign)
             var storeFn = String.from("  store ptr ")
             storeFn.push(fnToken.view())
             storeFn.push(", ptr ")
             storeFn.push(envPtr.view())
             self.emitLine(storeFn.view())
+            let dropSlot = self.newValue()
+            var dropLine = String.from("  ")
+            dropLine.push(dropSlot.view())
+            dropLine.push(" = getelementptr inbounds ptr, ptr ")
+            dropLine.push(envPtr.view())
+            dropLine.push(", i64 1")
+            self.emitLine(dropLine.view())
+            var storeDrop = String.from("  store ptr @")
+            storeDrop.push(drop.view())
+            storeDrop.push(", ptr ")
+            storeDrop.push(dropSlot.view())
+            self.emitLine(storeDrop.view())
             for ci in 1..rvalue.fields.len() {
                 let capType = self.operandTypeId(rvalue.fields.at(ci), noHirType)
                 let capTyStr = self.typeString(capType)
@@ -1607,7 +1924,7 @@ impl LlvmEmitter {
                 gepLine.push(", ptr ")
                 gepLine.push(envPtr.view())
                 gepLine.push(", i32 0, i32 ")
-                gepLine.pushFormat(ci)
+                gepLine.pushFormat(ci + 1)
                 self.emitLine(gepLine.view())
                 var stLine = String.from("  store ")
                 stLine.push(capTyStr.view())
@@ -1632,6 +1949,7 @@ impl LlvmEmitter {
             }
         }
         let fieldCount = rvalue.fields.len()
+        let unaligned = alignment == 1 || self.typeHasPackedFields(destType)
         for i in 0..fieldCount {
             let fieldType = self.aggregateFieldType(destType, kind, rvalue.declId, i)
             let srcType = self.operandTypeId(rvalue.fields.at(i), fieldType)
@@ -1657,9 +1975,77 @@ impl LlvmEmitter {
             storeLine.push(", ptr ")
             storeLine.push(gep.view())
             storeLine.push(", align ")
-            storeLine.pushFormat(self.typeAlign(fieldType))
+            storeLine.pushFormat(if unaligned { 1 as USize } else { self.typeAlign(fieldType) })
             self.emitLine(storeLine.view())
         }
+    }
+
+    fun closureDestructor(mut self, rvalue: MirRvalue, envType: Text, size: USize, alignment: USize) -> String {
+        var name = String.from(".zeno.closure.drop.")
+        name.pushFormat(rvalue.fields.at(0).fnId)
+        var out = String.from("define internal void @")
+        out.push(name.view())
+        out.push("(ptr %env) {{\nentry:\n")
+        for i in 1..rvalue.fields.len() {
+            let index = rvalue.fields.len() - i
+            let operand = rvalue.fields.at(index)
+            if operand.kind != MirOperandKind.Move {
+                continue
+            }
+            let typeId = self.operandTypeId(operand, noHirType)
+            if !self.typeNeedsDrop(typeId) {
+                continue
+            }
+            var slot = String.from("%field")
+            slot.pushFormat(index)
+            out.push("  ")
+            out.push(slot.view())
+            out.push(" = getelementptr inbounds ")
+            out.push(envType)
+            out.push(", ptr %env, i32 0, i32 ")
+            out.pushFormat(index + 1)
+            out.push("\n")
+            self.appendDropGlueCall(mut out, typeId, slot.view())
+        }
+        out.push("  call void @runtime.alloc.deallocate(ptr %env, i64 ")
+        out.pushFormat(size)
+        out.push(", i64 ")
+        out.pushFormat(alignment)
+        out.push(")\n  ret void\n}}\n")
+        self.declareIfMissing(name.view(), out.view())
+        return move name
+    }
+
+    fun guardClosureAllocation(mut self, pointer: Text, span: Span, size: USize, alignment: USize) {
+        let invalid = self.newValue()
+        let split = self.splitCounter
+        self.splitCounter += 1
+        var line = String.from("  ")
+        line.push(invalid.view())
+        line.push(" = icmp eq ptr ")
+        line.push(pointer)
+        line.push(", null")
+        self.emitLine(line.view())
+        line.clear()
+        line.push("  br i1 ")
+        line.push(invalid.view())
+        line.push(", label %closure.oom.")
+        line.pushFormat(split)
+        line.push(", label %closure.ready.")
+        line.pushFormat(split)
+        self.emitLine(line.view())
+        line.clear()
+        line.push("closure.oom.")
+        line.pushFormat(split)
+        line.push(":")
+        self.emitLine(line.view())
+        self.emitAllocationFailure(span, size, alignment)
+        self.emitLine("  unreachable")
+        line.clear()
+        line.push("closure.ready.")
+        line.pushFormat(split)
+        line.push(":")
+        self.emitLine(line.view())
     }
 
     pub fun ptrTypeId(self) -> HirTypeId {

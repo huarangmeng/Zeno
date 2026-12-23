@@ -4,9 +4,9 @@
 //! so formatted values can be written directly via [String.pushFormat] or [String.fromFormat].
 
 use core.alloc.{AllocError, Allocator, GlobalAllocator}
-use core.format.{FormatError, FormatSink}
-use core.raw.{constPtrAdd, ptrRead, sliceAsPtr, textFromRawParts}
-use core.slice.Utf8Error
+use core.format.{Debug, FormatError, FormatSink}
+use core.raw.{sliceAsPtr, textFromRawParts}
+use core.slice.{Utf8Error, validateUtf8}
 use core.traits.{HashKey, KeyView, Ordering}
 use alloc.vec.Vec
 
@@ -16,70 +16,6 @@ use alloc.vec.Vec
 /// or [String.fromFormat].
 pub struct String<A: Allocator = GlobalAllocator> {
     bytes: Vec<U8, A>
-}
-
-fun validateUtf8(bytes: Bytes) -> Result<Unit, Utf8Error> {
-    let length = bytes.len()
-    let base = sliceAsPtr(bytes)
-    var index: USize = 0
-    while index < length {
-        let first = ptrRead::<U8>(constPtrAdd(base, index))
-        if first < 0x80 {
-            index +%= 1
-            continue
-        }
-        if first >= 0xC2 && first <= 0xDF {
-            if length -% index < 2 {
-                return Err(.UnexpectedEof)
-            }
-            let second = ptrRead::<U8>(constPtrAdd(base, index +% 1))
-            if (second & 0xC0) != 0x80 {
-                return Err(.InvalidSequence)
-            }
-            index +%= 2
-            continue
-        }
-        if first >= 0xE0 && first <= 0xEF {
-            if length -% index < 3 {
-                return Err(.UnexpectedEof)
-            }
-            let second = ptrRead::<U8>(constPtrAdd(base, index +% 1))
-            let third = ptrRead::<U8>(constPtrAdd(base, index +% 2))
-            if first == 0xE0 && second < 0xA0 {
-                return Err(.InvalidSequence)
-            }
-            if first == 0xED && second >= 0xA0 {
-                return Err(.InvalidSequence)
-            }
-            if (second & 0xC0) != 0x80 || (third & 0xC0) != 0x80 {
-                return Err(.InvalidSequence)
-            }
-            index +%= 3
-            continue
-        }
-        if first >= 0xF0 && first <= 0xF4 {
-            if length -% index < 4 {
-                return Err(.UnexpectedEof)
-            }
-            let second = ptrRead::<U8>(constPtrAdd(base, index +% 1))
-            let third = ptrRead::<U8>(constPtrAdd(base, index +% 2))
-            let fourth = ptrRead::<U8>(constPtrAdd(base, index +% 3))
-            if first == 0xF0 && second < 0x90 {
-                return Err(.InvalidSequence)
-            }
-            if first == 0xF4 && second >= 0x90 {
-                return Err(.InvalidSequence)
-            }
-            if (second & 0xC0) != 0x80 || (third & 0xC0) != 0x80 ||
-                (fourth & 0xC0) != 0x80 {
-                return Err(.InvalidSequence)
-            }
-            index +%= 4
-            continue
-        }
-        return Err(.InvalidSequence)
-    }
-    return Ok(())
 }
 
 impl String {
@@ -112,10 +48,18 @@ impl String {
     }
 
     /// Formats `value` into a newly allocated [String].
+    /// Use [String.tryFromFormat] to detect formatter errors instead of accepting partial output.
     pub fun fromFormat<F: Format>(value: F) -> String {
         var out = String.empty()
         out.pushFormat(value)
         return move out
+    }
+
+    /// Formats `value` into a new string, returning errors reported by the formatter or sink.
+    pub fun tryFromFormat<F: Format>(value: F) -> Result<String, FormatError> {
+        var out = String.empty()
+        out.tryPushFormat(value)?
+        return Ok(move out)
     }
 }
 
@@ -207,9 +151,24 @@ impl<A: Allocator> String<A> {
     }
 
     /// Appends the formatted output of `value` directly onto `self`.
+    /// Use [String.tryPushFormat] to detect formatter errors and roll back partial output.
+    // The bodyless entry is used by older self-hosting seeds.
     pub fun pushFormat<F: Format>(mut self, value: F)
 
-    // Concrete non-primitive pushFormat instances use the normal Format implementation.
+    /// Appends the formatted value. On a formatter or sink error, restores the original text.
+    /// Failure to reserve string storage is reported as [FormatError.SinkFailed].
+    pub fun tryPushFormat<F: Format>(mut self, value: F) -> Result<Unit, FormatError> {
+        let originalLength = self.len()
+        match value.format(mut self) {
+            Ok(_) => return Ok(())
+            Err(error) => {
+                self.bytes.truncate(originalLength)
+                return Err(error)
+            }
+        }
+    }
+
+    // Concrete instances use the normal Format implementation.
     fun pushCustomFormat<F: Format>(mut self, value: F) {
         let _ = value.format(mut self)
     }
@@ -220,16 +179,24 @@ impl<A: Allocator> String<A> {
         self.bytes.clear()
     }
 
-    /// Shortens the string to UTF-8 character boundary `newByteLen`; no-op if `newByteLen >= self.len()`.
+    /// Shortens the string to at most `newByteLen` bytes, keeping only complete UTF-8 characters.
+    /// Does nothing if `newByteLen >= self.len()`.
     @NoAlloc
     pub fun truncate(mut self, newByteLen: USize) {
-        self.bytes.truncate(newByteLen)
+        if newByteLen >= self.len() {
+            return
+        }
+        var end = newByteLen
+        while end != 0 && !self.view().isCharBoundary(end) {
+            end -%= 1
+        }
+        self.bytes.truncate(end)
     }
 }
 
 impl<A: Allocator + Copy> Clone for String<A> {
     fun clone(self) -> String<A> {
-        return String.from(self.view())
+        return String::<A>.fromIn(self.view(), self.bytes.copyAllocator())
     }
 }
 impl<A: Allocator> Eq for String<A> {
@@ -254,8 +221,17 @@ impl<A: Allocator> Format for String<A> {
         return sink.writeText(self.view())
     }
 }
+impl<A: Allocator> Debug for String<A> {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return self.view().debug(mut sink)
+    }
+}
 impl<A: Allocator> FormatSink for String<A> {
     fun writeText(mut self, text: Text) -> Result<Unit, FormatError> {
+        match self.bytes.tryReserve(text.len()) {
+            Ok(_) => {}
+            Err(_) => return Err(.SinkFailed)
+        }
         self.push(text)
         return Ok(())
     }

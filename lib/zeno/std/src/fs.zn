@@ -3,7 +3,7 @@
 //! Path arguments must be valid UTF-8 without embedded NUL bytes.
 
 use core.ffi.CPointer
-use core.raw.{nullPtr, ptrAsConst, sliceFromRawParts}
+use core.raw.{nullPtr, ptrAdd, ptrAsConst, ptrReadMut, sliceFromRawParts}
 use std.io.{IoError, hostIoError}
 use std.path.PathBuf
 
@@ -14,8 +14,58 @@ pkg copy struct HostBuffer {
     capacity: USize
 }
 
+// These records mirror runtime.sys.types at the existing C ABI boundary.
+@Layout(C)
+copy struct HostMetadata {
+    kind: U32
+    reserved: U32
+    size: U64
+    modifiedUnixSecs: U64
+}
+
+@Layout(C)
+copy struct HostDirEntry {
+    name: HostBuffer
+    path: HostBuffer
+    kind: U32
+    reserved: U32
+}
+
+@Layout(C)
+copy struct HostDirList {
+    entries: CPointer<HostDirEntry>
+    count: USize
+}
+
 @Export("runtime.fs.readAll")
 trust extern "C" fun hostReadAll(path: Text, mut buffer: HostBuffer) -> I32
+
+@Export("runtime.fs.writeAll") @May(IO, Block)
+trust extern "C" fun hostWriteAll(path: Text, data: Bytes) -> I32
+
+@Export("runtime.fs.writeAtomic") @May(IO, Block)
+trust extern "C" fun hostWriteAtomic(path: Text, data: Bytes) -> I32
+
+@Export("runtime.fs.createDirAll") @May(IO, Block)
+trust extern "C" fun hostCreateDirAll(path: Text) -> I32
+
+@Export("runtime.fs.removeFile") @May(IO, Block)
+trust extern "C" fun hostRemoveFile(path: Text) -> I32
+
+@Export("runtime.fs.removeDirAll") @May(IO, Block)
+trust extern "C" fun hostRemoveDirAll(path: Text) -> I32
+
+@Export("runtime.fs.exists") @May(IO, Block)
+trust extern "C" fun hostExists(path: Text, mut present: I32) -> I32
+
+@Export("runtime.fs.metadata") @May(IO, Block)
+trust extern "C" fun hostMetadata(path: Text, mut info: HostMetadata) -> I32
+
+@Export("runtime.fs.readDir") @May(IO, Block, Alloc)
+trust extern "C" fun hostReadDir(path: Text, mut list: HostDirList) -> I32
+
+@Export("runtime.fs.dirListFree") @May(State)
+trust extern "C" fun hostDirListFree(mut list: HostDirList)
 
 @Export("runtime.fs.rename")
 trust extern "C" fun hostRename(fromPath: Text, toPath: Text) -> I32
@@ -24,18 +74,27 @@ trust extern "C" fun hostRename(fromPath: Text, toPath: Text) -> I32
 trust extern "C" fun hostCanonicalize(path: Text, mut buffer: HostBuffer) -> I32
 
 @Export("runtime.io.bufferFree")
-trust extern "C" fun hostBufferFree(mut buffer: HostBuffer)
+pkg trust extern "C" fun hostBufferFree(mut buffer: HostBuffer)
 
 pkg fun emptyHostBuffer() -> HostBuffer {
     return HostBuffer { data: nullPtr::<U8>(), length: 0, capacity: 0 }
 }
 
-pkg fun copyHostBuffer(buffer: HostBuffer) -> Buffer {
-    var result = Buffer.withCapacity(buffer.length)
+pkg fun copyHostBuffer(buffer: HostBuffer) -> Result<Buffer, IoError> {
+    var result = Buffer.empty()
+    if result.tryReserve(buffer.length) is Err(_) {
+        return Err(.OutOfMemory)
+    }
     if buffer.length != 0 {
         let bytes = sliceFromRawParts(ptrAsConst(buffer.data), buffer.length)
         result.extendFromSlice(bytes)
     }
+    return Ok(move result)
+}
+
+pkg fun copyAndFreeHostBuffer(mut buffer: HostBuffer) -> Result<Buffer, IoError> {
+    let result = copyHostBuffer(buffer)
+    trust { hostBufferFree(mut buffer) }
     return move result
 }
 
@@ -74,7 +133,17 @@ pub struct DirEntry {
 }
 
 /// Reads an entire file as a validated UTF-8 [String]; returns `IoError.InvalidUtf8` if invalid.
-pub fun readToString(path: Text) -> Result<String, IoError>
+pub fun readToString(path: Text) -> Result<String, IoError> {
+    let bytes = readBytes(path)?
+    return decodeUtf8(move bytes)
+}
+
+pkg fun decodeUtf8(move bytes: Buffer) -> Result<String, IoError> {
+    match String.fromUtf8(move bytes) {
+        Ok(text) => return Ok(move text)
+        Err(_) => return Err(.InvalidUtf8)
+    }
+}
 
 /// Reads an entire file into a raw byte [Buffer].
 pub fun readBytes(path: Text) -> Result<Buffer, IoError> {
@@ -85,45 +154,93 @@ pub fun readBytes(path: Text) -> Result<Buffer, IoError> {
         trust { hostBufferFree(mut host) }
         return Err(hostIoError(status))
     }
-    let bytes = copyHostBuffer(host)
-    trust { hostBufferFree(mut host) }
-    return Ok(move bytes)
+    return copyAndFreeHostBuffer(mut host)
 }
 
 /// Creates or truncates `path` and writes all bytes of `text`.
-pub fun writeText(path: Text, text: Text) -> Result<Unit, IoError>
+pub fun writeText(path: Text, text: Text) -> Result<Unit, IoError> {
+    return writeBytes(path, text.asBytes())
+}
 
 /// Creates or truncates `path` and writes all bytes of `data`.
-pub fun writeBytes(path: Text, data: Bytes) -> Result<Unit, IoError>
+pub fun writeBytes(path: Text, data: Bytes) -> Result<Unit, IoError> {
+    trust { return ioStatus(hostWriteAll(path, data)) }
+}
 
-/// Writes `data` to a sibling temporary file, flushes it with `fsync`, and atomically renames
-/// it over `path`. Removes the temporary file if any step fails.
-pub fun writeAtomic(path: Text, data: Bytes) -> Result<Unit, IoError>
+/// Writes and flushes a temporary file in the same directory, then atomically replaces `path`.
+/// On failure before replacement, leaves the destination unchanged and attempts to remove
+/// the temporary file. Does not guarantee that the directory update survives a power loss.
+pub fun writeAtomic(path: Text, data: Bytes) -> Result<Unit, IoError> {
+    trust { return ioStatus(hostWriteAtomic(path, data)) }
+}
 
 /// Recursively creates `path` and all missing parent directories.
-pub fun createDirAll(path: Text) -> Result<Unit, IoError>
+pub fun createDirAll(path: Text) -> Result<Unit, IoError> {
+    trust { return ioStatus(hostCreateDirAll(path)) }
+}
 
 /// Removes a file or symbolic link at `path`.
-pub fun removeFile(path: Text) -> Result<Unit, IoError>
+pub fun removeFile(path: Text) -> Result<Unit, IoError> {
+    trust { return ioStatus(hostRemoveFile(path)) }
+}
 
 /// Recursively removes a directory and its contents without following symbolic links.
-pub fun removeDirAll(path: Text) -> Result<Unit, IoError>
+pub fun removeDirAll(path: Text) -> Result<Unit, IoError> {
+    trust { return ioStatus(hostRemoveDirAll(path)) }
+}
 
 /// Renames or moves `fromPath` to `toPath`.
 pub fun rename(fromPath: Text, toPath: Text) -> Result<Unit, IoError> {
-    var status: I32 = 0
-    trust { status = hostRename(fromPath, toPath) }
+    trust { return ioStatus(hostRename(fromPath, toPath)) }
+}
+
+fun ioStatus(status: I32) -> Result<Unit, IoError> {
     if status != 0 {
         return Err(hostIoError(status))
     }
     return Ok(())
 }
 
-/// Returns `true` if `path` exists (`lstat` semantics: broken symlinks return `true`).
-pub fun exists(path: Text) -> Bool
+/// Returns `true` if `path` exists, including a broken symlink.
+/// Returns `false` on lookup failure; use [tryExists] to distinguish errors from absence.
+pub fun exists(path: Text) -> Bool {
+    match tryExists(path) {
+        Ok(present) => return present
+        Err(_) => return false
+    }
+}
+
+/// Checks for a directory entry without following a final symlink.
+/// Missing entries return `Ok(false)`; invalid paths and other lookup errors are reported.
+pub fun tryExists(path: Text) -> Result<Bool, IoError> {
+    var present: I32 = 0
+    var status: I32 = 0
+    trust { status = hostExists(path, mut present) }
+    ioStatus(status)?
+    return Ok(present != 0)
+}
 
 /// Returns [Metadata] for `path` without following symbolic links.
-pub fun metadata(path: Text) -> Result<Metadata, IoError>
+pub fun metadata(path: Text) -> Result<Metadata, IoError> {
+    var info = HostMetadata { kind: 0, reserved: 0, size: 0, modifiedUnixSecs: 0 }
+    var status: I32 = 0
+    trust { status = hostMetadata(path, mut info) }
+    ioStatus(status)?
+    return Ok(Metadata {
+        kind: fileKind(info.kind),
+        size: info.size,
+        modifiedUnixSecs: info.modifiedUnixSecs,
+    })
+}
+
+fun fileKind(kind: U32) -> FileKind {
+    match kind {
+        0 => return .File
+        1 => return .Directory
+        2 => return .Symlink
+        _ => return .Other
+    }
+}
 
 /// Resolves all symbolic links and relative segments, returning the canonical absolute path.
 pub fun canonicalize(path: Text) -> Result<PathBuf, IoError> {
@@ -134,14 +251,40 @@ pub fun canonicalize(path: Text) -> Result<PathBuf, IoError> {
         trust { hostBufferFree(mut host) }
         return Err(hostIoError(status))
     }
-    let bytes = copyHostBuffer(host)
-    trust { hostBufferFree(mut host) }
-    match String.fromUtf8(move bytes) {
-        Ok(text) => return Ok(PathBuf.from(text.view()))
-        Err(_) => return Err(.InvalidUtf8)
-    }
+    let bytes = copyAndFreeHostBuffer(mut host)?
+    let text = decodeUtf8(move bytes)?
+    return Ok(PathBuf.fromString(move text))
 }
 
 /// Returns direct children of `path` (excluding `.` and `..`), sorted lexicographically by
-/// `entry.name` UTF-8 bytes.
-pub fun readDir(path: Text) -> Result<Vec<DirEntry>, IoError>
+/// `entry.name` UTF-8 bytes. Returns `IoError.InvalidUtf8` if an entry cannot be represented.
+pub fun readDir(path: Text) -> Result<Vec<DirEntry>, IoError> {
+    var list = HostDirList { entries: nullPtr::<HostDirEntry>(), count: 0 }
+    var status: I32 = 0
+    trust { status = hostReadDir(path, mut list) }
+    if status != 0 {
+        trust { hostDirListFree(mut list) }
+        return Err(hostIoError(status))
+    }
+    let result = copyDirEntries(list)
+    trust { hostDirListFree(mut list) }
+    return move result
+}
+
+fun copyDirEntries(list: HostDirList) -> Result<Vec<DirEntry>, IoError> {
+    var entries = Vec::<DirEntry>.empty()
+    if entries.tryReserve(list.count) is Err(_) {
+        return Err(.OutOfMemory)
+    }
+    for i in 0..list.count {
+        let entry = ptrReadMut(ptrAdd(list.entries, i))
+        let name = decodeUtf8(copyHostBuffer(entry.name)?)?
+        let path = decodeUtf8(copyHostBuffer(entry.path)?)?
+        entries.push(DirEntry {
+            name: move name,
+            path: PathBuf.fromString(move path),
+            kind: fileKind(entry.kind),
+        })
+    }
+    return Ok(move entries)
+}

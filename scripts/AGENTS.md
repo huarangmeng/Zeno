@@ -15,7 +15,7 @@
       1) cmp runtime1.ll runtime2.ll              (运行时字节级不动点)
       2) cmp compiler2.ll compiler3.ll            (编译器字节级不动点)
       3) otool -L / ldd 无 libc++ / libstdc++     (零 C++ 依赖)
-      4) tests/runtime/run_smoke.sh (81 符号 + 4/4 运行时烟雾测试)
+      4) tests/runtime/run_smoke.sh (83 符号 + 4/4 运行时烟雾测试)
       5) zeno test compiler (编译器自身 46 项白盒单元测试)
       6) test_build_pipeline.py（真实构建复用、产物校验、公开摘要 E0312、对象与函数体缓存）
       7) zeno2 与 zeno3 均通过 89/89 spec+package-tests+examples 且 tests/spec JSON 诊断字节一致
@@ -27,6 +27,7 @@
 - `--skip-spec`：只验双不动点、零 C++ 链接、运行时测试与编译器自测，跳过 89 项规格、包级测试与示例回归。
 - `--install-seed`：验收通过后将无后缀 `zeno` 与 `libzeno-runtime.a` 固化到 `~/.zeno/bootstrap/`，用于刷新本地种子，确保清空 `out/` 后仍可复用。
 - `--out DIR`：产物目录（默认 `out/bootstrap`）；`--compiler DIR` / `--runtime DIR` 可覆盖源码包目录。
+- `--spec-timeout SEC`：设置两代编译器跑全量规格时的单命令时限（默认 120 秒）；慢机器可提高时限，仍执行全部用例和诊断一致性检查。
 - `ZENO_LLVM_CLANG`：未设时自动优先选择 `/opt/homebrew/opt/llvm@22/bin/clang` → `/usr/local/opt/llvm@22/bin/clang` → `clang-22` → `clang`。
 
 ## 2. `dev_verify.sh`（L0/L1：日常快速自验证）
@@ -55,6 +56,9 @@ scripts/dev_verify.sh --with-runtime
 ```
 
 ## 3. `run_spec_tests.py`（跨代统一规格测试驱动）
+
+本地全量回归可加 `--jobs 4` 并行运行独立用例。自举门禁可用
+`ZENO_SPEC_JOBS=4 scripts/verify_bootstrap.sh` 启用相同行为。报告仍按用例发现顺序输出。
 
 按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（74 项）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（10 项）。
 

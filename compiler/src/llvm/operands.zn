@@ -2,9 +2,10 @@
 // LLVM emission for operands, places, and conversions.
 // ============================================================================
 
-use zeno.hir.{HirDeclId, HirTypeId, HirTypeKind, noHirDecl, noHirType}
+use zeno.diag.Span
+use zeno.hir.{HirDeclId, HirLayoutKind, HirTypeId, HirTypeKind, noHirDecl, noHirType}
 use zeno.llvm.state.{
-    LlvmEmitter, clonePlace, intWidthOfPrimitive, isIntegerPrimitive, isSignedPrimitive,
+    LlvmEmitter, clonePlace, hexUpperChar, intWidthOfPrimitive, isIntegerPrimitive, isSignedPrimitive,
     llvmGlobalRef,
 }
 use zeno.mir.{
@@ -19,25 +20,44 @@ impl LlvmEmitter {
     }
 
     pub fun floatToValueString(self, value: F64) -> String {
-        var out = String.withCapacity(24)
-        out.pushFormat(value)
-        if !out.view().contains(".") {
-            var expPos: USize = out.len()
-            for i in 0..out.len() {
-                let b = out.view().byteAt(i)
-                if b == 101 || b == 69 {
-                    expPos = i
-                    break
+        // LLVM uses the double bit pattern for both double and exactly
+        // representable float operands. Recover it with exact binary steps.
+        var bits: U64 = 0
+        var magnitude = value
+        if value < 0.0 || (value == 0.0 && 1.0 / value < 0.0) {
+            bits = 0x8000000000000000
+            magnitude = -value
+        }
+        if magnitude > 0.0 {
+            var exponent: U64 = 1023
+            while magnitude >= 2.0 {
+                magnitude *= 0.5
+                exponent +%= 1
+            }
+            while magnitude < 1.0 && exponent > 1 {
+                magnitude *= 2.0
+                exponent -%= 1
+            }
+            if magnitude >= 1.0 {
+                magnitude -= 1.0
+                bits = bits | (exponent << 52)
+            }
+            var fraction: U64 = 0
+            for _ in 0..52 {
+                magnitude *= 2.0
+                fraction = fraction << 1
+                if magnitude >= 1.0 {
+                    magnitude -= 1.0
+                    fraction = fraction | 1
                 }
             }
-            if expPos < out.len() {
-                var fixed = String.withCapacity(out.len() + 2)
-                fixed.push(out.view().slice(0, expPos))
-                fixed.push(".0")
-                fixed.push(out.view().slice(expPos, out.len()))
-                return move fixed
-            }
-            out.push(".0")
+            bits = bits | fraction
+        }
+        var out = String.withCapacity(18)
+        out.push("0x")
+        for i in 0..16 {
+            let shift = (60 -% i *% 4) as U64
+            out.pushChar(hexUpperChar(U32.truncate((bits >> shift) & 15)))
         }
         return move out
     }
@@ -147,6 +167,7 @@ impl LlvmEmitter {
 
     pub fun emitLoadAndZeroPlace(mut self, place: MirPlace) -> String {
         let placeTypeId = self.placeType(place)
+        let alignment = self.placeAlignment(place, placeTypeId)
         let ptrToken = self.emitPlacePointer(clonePlace(place))
         let ty = self.typeString(placeTypeId)
         let temp = self.newValue()
@@ -157,7 +178,7 @@ impl LlvmEmitter {
         line.push(", ptr ")
         line.push(ptrToken.view())
         line.push(", align ")
-        line.pushFormat(self.typeAlign(placeTypeId))
+        line.pushFormat(alignment)
         self.emitLine(line.view())
         if self.typeMayOwn(placeTypeId) {
             var zLine = String.from("  store ")
@@ -165,7 +186,7 @@ impl LlvmEmitter {
             zLine.push(" zeroinitializer, ptr ")
             zLine.push(ptrToken.view())
             zLine.push(", align ")
-            zLine.pushFormat(self.typeAlign(placeTypeId))
+            zLine.pushFormat(alignment)
             self.emitLine(zLine.view())
         }
         return move temp
@@ -173,6 +194,7 @@ impl LlvmEmitter {
 
     pub fun emitLoadPlace(mut self, place: MirPlace) -> String {
         let placeTypeId = self.placeType(place)
+        let alignment = self.placeAlignment(place, placeTypeId)
         let ptrToken = self.emitPlacePointer(clonePlace(place))
         let ty = self.typeString(placeTypeId)
         let temp = self.newValue()
@@ -183,12 +205,13 @@ impl LlvmEmitter {
         line.push(", ptr ")
         line.push(ptrToken.view())
         line.push(", align ")
-        line.pushFormat(self.typeAlign(placeTypeId))
+        line.pushFormat(alignment)
         self.emitLine(line.view())
         return move temp
     }
 
     pub fun emitStoreValue(mut self, place: MirPlace, typeId: HirTypeId, valueToken: Text) {
+        let alignment = self.placeAlignment(place, typeId)
         let ptrToken = self.emitPlacePointer(place)
         let ty = self.typeString(typeId)
         var line = String.from("  store ")
@@ -198,8 +221,147 @@ impl LlvmEmitter {
         line.push(", ptr ")
         line.push(ptrToken.view())
         line.push(", align ")
-        line.pushFormat(self.typeAlign(typeId))
+        line.pushFormat(alignment)
         self.emitLine(line.view())
+    }
+
+    pub fun placeAlignment(self, place: MirPlace, typeId: HirTypeId) -> USize {
+        var currentType = self.localType(place.local)
+        for i in 0..place.projections.len() {
+            let projection = place.projections.at(i)
+            if projection.kind == MirProjectionKind.Field && self.typeHasPackedFields(currentType) {
+                return 1
+            }
+            if projection.typeId != noHirType {
+                currentType = projection.typeId
+            }
+        }
+        return self.typeAlign(typeId)
+    }
+
+    pub fun typeHasPackedFields(self, typeId: HirTypeId) -> Bool {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved >= self.hir.types.len() {
+            return false
+        }
+        let declId = self.hir.typeAt(resolved).declId
+        return declId < self.hir.decls.len() && self.hir.decl(declId).layoutKind == HirLayoutKind.Packed
+    }
+
+    fun emitIndexLength(mut self, base: Text, unaligned: Bool) -> String {
+        let ptr = self.newValue()
+        let len = self.newValue()
+        var line = String.withCapacity(96)
+        line.push("  ")
+        line.push(ptr.view())
+        line.push(" = getelementptr inbounds i8, ptr ")
+        line.push(base)
+        line.push(", i64 8")
+        self.emitLine(line.view())
+        line.clear()
+        line.push("  ")
+        line.push(len.view())
+        line.push(" = load i64, ptr ")
+        line.push(ptr.view())
+        line.push(if unaligned { ", align 1" } else { ", align 8" })
+        self.emitLine(line.view())
+        return move len
+    }
+
+    fun emitCheckedIndex(mut self, span: Span, index: Text, ty: Text, signed: Bool, len: Text) -> String {
+        var normalized = String.from(index)
+        var cmpType = "i64"
+        var limit = String.from(len)
+        var line = String.withCapacity(96)
+        if ty == "i128" {
+            cmpType = "i128"
+            limit = self.newValue()
+            line.push("  ")
+            line.push(limit.view())
+            line.push(" = zext i64 ")
+            line.push(len)
+            line.push(" to i128")
+            self.emitLine(line.view())
+        } else if ty != "i64" {
+            normalized = self.newValue()
+            let ext = if signed { "sext" } else { "zext" }
+            line.push("  ")
+            line.push(normalized.view())
+            line.push(" = ")
+            line.push(ext)
+            line.push(" ")
+            line.push(ty)
+            line.push(" ")
+            line.push(index)
+            line.push(" to i64")
+            self.emitLine(line.view())
+        }
+        let below = self.newValue()
+        line.clear()
+        line.push("  ")
+        line.push(below.view())
+        line.push(" = icmp ult ")
+        line.push(cmpType)
+        line.push(" ")
+        line.push(normalized.view())
+        line.push(", ")
+        line.push(limit.view())
+        self.emitLine(line.view())
+        var valid = String.from(below.view())
+        if signed {
+            let nonnegative = self.newValue()
+            line.clear()
+            line.push("  ")
+            line.push(nonnegative.view())
+            line.push(" = icmp sge ")
+            line.push(ty)
+            line.push(" ")
+            line.push(index)
+            line.push(", 0")
+            self.emitLine(line.view())
+            valid = self.newValue()
+            line.clear()
+            line.push("  ")
+            line.push(valid.view())
+            line.push(" = and i1 ")
+            line.push(below.view())
+            line.push(", ")
+            line.push(nonnegative.view())
+            self.emitLine(line.view())
+        }
+        let split = self.splitCounter
+        self.splitCounter += 1
+        line.clear()
+        line.push("  br i1 ")
+        line.push(valid.view())
+        line.push(", label %index.ok.")
+        line.pushFormat(split)
+        line.push(", label %index.fail.")
+        line.pushFormat(split)
+        self.emitLine(line.view())
+        line.clear()
+        line.push("index.fail.")
+        line.pushFormat(split)
+        line.push(":")
+        self.emitLine(line.view())
+        self.emitPanicText(span, "index out of bounds")
+        self.emitLine("  unreachable")
+        line.clear()
+        line.push("index.ok.")
+        line.pushFormat(split)
+        line.push(":")
+        self.emitLine(line.view())
+        if ty == "i128" {
+            normalized = self.newValue()
+            line.clear()
+            line.push("  ")
+            line.push(normalized.view())
+            line.push(" = trunc i128 ")
+            line.push(index)
+            line.push(" to i64")
+            self.emitLine(line.view())
+        }
+        return move normalized
     }
 
     pub fun emitPlacePointer(mut self, place: MirPlace) -> String {
@@ -214,6 +376,7 @@ impl LlvmEmitter {
             base = move loaded
         }
         var currentType = self.localType(place.local)
+        var unaligned = false
         var inPayload = false
         var payloadEnumType = currentType
         var payloadVariant: USize = 0
@@ -229,11 +392,14 @@ impl LlvmEmitter {
                 line.push(temp.view())
                 line.push(" = load ptr, ptr ")
                 line.push(base.view())
+                if unaligned { line.push(", align 1") }
                 self.emitLine(line.view())
                 base = move temp
                 currentType = nextType
+                unaligned = false
                 inPayload = false
             } else if projection.kind == MirProjectionKind.Field {
+                unaligned = unaligned || self.typeHasPackedFields(currentType)
                 if inPayload {
                     let absoluteOffset = self.enumPayloadFieldOffset(payloadEnumType, payloadVariant, projection.fieldIndex)
                     let payloadBaseOffset = self.enumPayloadBaseOffset(payloadEnumType)
@@ -253,85 +419,72 @@ impl LlvmEmitter {
                     currentType = nextType
                     inPayload = false
                 } else {
-                    var unwrapRole = self.typeRoleOf(currentType)
-                    var wholeValue = false
-                    while unwrapRole == .MutexGuard || unwrapRole == .Box || unwrapRole == .Shared {
-                        let innerType = self.containerElementType(currentType)
-                        if innerType == noHirType {
-                            break
-                        }
-                        if unwrapRole == .MutexGuard {
-                            let dp = self.newValue()
-                            let dload = self.newValue()
-                            var gl = String.from("  ")
-                            gl.push(dp.view())
-                            gl.push(" = getelementptr inbounds {{ ptr, ptr }}, ptr ")
-                            gl.push(base.view())
-                            gl.push(", i32 0, i32 1\n  ")
-                            gl.push(dload.view())
-                            gl.push(" = load ptr, ptr ")
-                            gl.push(dp.view())
-                            self.emitLine(gl.view())
-                            base = move dload
-                            currentType = innerType
-                        } else if unwrapRole == .Box {
-                            let dload = self.newValue()
-                            var gl = String.from("  ")
-                            gl.push(dload.view())
-                            gl.push(" = load ptr, ptr ")
-                            gl.push(base.view())
-                            self.emitLine(gl.view())
-                            base = move dload
-                            currentType = innerType
-                        } else {
-                            let blk = self.newValue()
-                            let pay = self.newValue()
-                            var gl = String.from("  ")
-                            gl.push(blk.view())
-                            gl.push(" = load ptr, ptr ")
-                            gl.push(base.view())
-                            gl.push("\n  ")
-                            gl.push(pay.view())
-                            gl.push(" = getelementptr inbounds i8, ptr ")
-                            gl.push(blk.view())
-                            gl.push(", i64 ")
-                            gl.pushFormat(self.heapPayloadOffset(innerType))
-                            self.emitLine(gl.view())
-                            base = move pay
-                            currentType = innerType
-                        }
-                        // The synthetic .value field projects the entire payload.
-                        if projection.fieldIndex == 0 && self.resolveAliasType(nextType) == self.resolveAliasType(innerType) {
-                            wholeValue = true
-                            break
-                        }
-                        unwrapRole = self.typeRoleOf(currentType)
-                    }
-                    if !wholeValue {
-                        let structTy = self.typeString(currentType)
-                        let temp = self.newValue()
-                        var line = String.from("  ")
-                        line.push(temp.view())
-                        line.push(" = getelementptr inbounds ")
-                        line.push(structTy.view())
-                        line.push(", ptr ")
-                        line.push(base.view())
-                        line.push(", i32 0, i32 ")
-                        line.pushFormat(projection.fieldIndex)
-                        self.emitLine(line.view())
-                        base = move temp
-                    }
-                    currentType = nextType
+                    let structTy = self.typeString(currentType)
+                    let temp = self.newValue()
+                    var line = String.from("  ")
+                    line.push(temp.view())
+                    line.push(" = getelementptr inbounds ")
+                    line.push(structTy.view())
+                    line.push(", ptr ")
+                    line.push(base.view())
+                    line.push(", i32 0, i32 ")
+                    line.pushFormat(projection.fieldIndex)
+                    self.emitLine(line.view())
+                    base = move temp
                 }
+                currentType = nextType
+            } else if projection.kind == MirProjectionKind.ContainerValue {
+                let unwrapRole = self.typeRoleOf(currentType)
+                if unwrapRole == .MutexGuard {
+                    let dp = self.newValue()
+                    let dload = self.newValue()
+                    var gl = String.from("  ")
+                    gl.push(dp.view())
+                    gl.push(" = getelementptr inbounds {{ ptr, ptr }}, ptr ")
+                    gl.push(base.view())
+                    gl.push(", i32 0, i32 1\n  ")
+                    gl.push(dload.view())
+                    gl.push(" = load ptr, ptr ")
+                    gl.push(dp.view())
+                    if unaligned { gl.push(", align 1") }
+                    self.emitLine(gl.view())
+                    base = move dload
+                } else if unwrapRole == .Box {
+                    let dload = self.newValue()
+                    var gl = String.from("  ")
+                    gl.push(dload.view())
+                    gl.push(" = load ptr, ptr ")
+                    gl.push(base.view())
+                    if unaligned { gl.push(", align 1") }
+                    self.emitLine(gl.view())
+                    base = move dload
+                } else {
+                    let blk = self.newValue()
+                    var gl = String.from("  ")
+                    gl.push(blk.view())
+                    gl.push(" = load ptr, ptr ")
+                    gl.push(base.view())
+                    if unaligned { gl.push(", align 1") }
+                    self.emitLine(gl.view())
+                    base = self.emitSharedPayloadPointer(currentType, blk.view())
+                }
+                currentType = nextType
+                unaligned = false
+                inPayload = false
             } else if projection.kind == MirProjectionKind.ConstantIndex || projection.kind == MirProjectionKind.Index {
                 var indexToken = String.from("0")
                 var indexTypeText = String.from("i64")
+                var signedIndex = false
                 if projection.kind == MirProjectionKind.ConstantIndex {
                     var idx = String.withCapacity(16)
                     idx.pushFormat(projection.constOffset)
                     indexToken = move idx
                 } else {
                     let indexTypeId = self.localType(projection.indexLocal)
+                    let resolvedIndex = self.resolveAliasType(indexTypeId)
+                    if resolvedIndex < self.hir.types.len() && self.hir.typeAt(resolvedIndex).kind == .Primitive {
+                        signedIndex = isSignedPrimitive(self.hir.typeAt(resolvedIndex).primitive)
+                    }
                     indexToken = self.emitLoadLocal(projection.indexLocal)
                     indexTypeText = self.typeString(indexTypeId)
                     if indexTypeText.view().startsWith("%zeno.e.") {
@@ -354,6 +507,16 @@ impl LlvmEmitter {
                     (self.hir.typeAt(resolvedCurrent).kind == HirTypeKind.Array ||
                      currentRole == .Table ||
                      self.declNameOfType(currentType).view() == "Table") {
+                    if self.hir.typeAt(resolvedCurrent).kind == .Array {
+                        let len = self.hir.typeAt(resolvedCurrent).arrayLength
+                        if projection.kind != .ConstantIndex || projection.constOffset >= len {
+                            var limit = String.withCapacity(24)
+                            limit.pushFormat(len)
+                            indexToken = self.emitCheckedIndex(place.span, indexToken.view(), indexTypeText.view(),
+                                signedIndex, limit.view())
+                            indexTypeText = String.from("i64")
+                        }
+                    }
                     let arrayTy = self.typeString(resolvedCurrent)
                     let temp = self.newValue()
                     var line = String.from("  ")
@@ -374,11 +537,16 @@ impl LlvmEmitter {
                      self.hir.typeAt(resolvedCurrent).kind == HirTypeKind.MutSlice ||
                      currentRole == .Slice || currentRole == .MutSlice || currentRole == .Text ||
                      currentRole == .Vec || currentRole == .Buffer) {
+                    let len = self.emitIndexLength(base.view(), unaligned)
+                    indexToken = self.emitCheckedIndex(place.span, indexToken.view(), indexTypeText.view(),
+                        signedIndex, len.view())
+                    indexTypeText = String.from("i64")
                     let dataPtr = self.newValue()
                     var loadLine = String.from("  ")
                     loadLine.push(dataPtr.view())
                     loadLine.push(" = load ptr, ptr ")
                     loadLine.push(base.view())
+                    if unaligned { loadLine.push(", align 1") }
                     self.emitLine(loadLine.view())
                     var elemTy = self.typeString(nextType)
                     if currentRole == .Text {
@@ -398,6 +566,7 @@ impl LlvmEmitter {
                     self.emitLine(line.view())
                     base = move temp
                     currentType = nextType
+                    unaligned = false
                 } else {
                     let temp = self.newValue()
                     var line = String.from("  ")

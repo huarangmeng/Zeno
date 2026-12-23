@@ -1,0 +1,147 @@
+//! Elementwise comparisons of vectors and slices.
+
+use zeno.hir.HirTypeId
+use zeno.llvm.state.{LlvmEmitter, SequenceComparison}
+
+fun comparisonResultType(equality: Bool) -> Text {
+    return if equality { "i1" } else { "i64" }
+}
+
+fun sequenceComparisonName(index: USize) -> String {
+    var name = String.from("@.zeno.seq.compare.")
+    name.pushFormat(index)
+    return move name
+}
+
+impl LlvmEmitter {
+    fun registerSequenceComparison(mut self, element: HirTypeId, equality: Bool) -> USize {
+        for i in 0..self.sequenceComparisons.len() {
+            let entry = self.sequenceComparisons.at(i)
+            if entry.element == element && entry.equality == equality {
+                return i
+            }
+        }
+        let index = self.sequenceComparisons.len()
+        self.sequenceComparisons.push(SequenceComparison { element: element, equality: equality })
+        return index
+    }
+
+    pkg fun emitSequenceComparison(
+        mut self, lhs: Text, rhs: Text, ty: Text, element: HirTypeId, equality: Bool,
+    ) -> String {
+        let lp = self.emitCmpField(lhs, ty, 0)
+        let rp = self.emitCmpField(rhs, ty, 0)
+        let ll = self.emitCmpField(lhs, ty, 1)
+        let rl = self.emitCmpField(rhs, ty, 1)
+        let index = self.registerSequenceComparison(element, equality)
+        let name = sequenceComparisonName(index)
+        var call = String.from("call ")
+        call.push(comparisonResultType(equality))
+        call.push(" ")
+        call.push(name.view())
+        call.push("(ptr ")
+        call.push(lp.view())
+        call.push(", i64 ")
+        call.push(ll.view())
+        call.push(", ptr ")
+        call.push(rp.view())
+        call.push(", i64 ")
+        call.push(rl.view())
+        call.push(")")
+        return self.aggregateInstruction(call.view())
+    }
+
+    pkg fun emitPendingSequenceComparisons(mut self) {
+        // Compare elements in separate functions so Recursive { children:
+        // Vec<Recursive> } can call its own comparison without expanding IR.
+        var index: USize = 0
+        while index < self.sequenceComparisons.len() {
+            let entry = self.sequenceComparisons.at(index)
+            self.emitSequenceComparisonBody(index, entry.element, entry.equality)
+            index += 1
+        }
+    }
+
+    fun emitSequenceComparisonBody(mut self, index: USize, element: HirTypeId, equality: Bool) {
+        let ty = self.typeString(element)
+        let name = sequenceComparisonName(index)
+        var line = String.from("define internal ")
+        line.push(comparisonResultType(equality))
+        line.push(" ")
+        line.push(name.view())
+        line.push("(ptr %lhs, i64 %ll, ptr %rhs, i64 %rl) {{")
+        self.emitLine(line.view())
+        self.emitLine("entry:")
+        if equality {
+            self.emitIndented("%sameLen = icmp eq i64 %ll, %rl")
+            self.emitIndented("br i1 %sameLen, label %start, label %different")
+            self.emitLine("different:")
+            self.emitIndented("ret i1 false")
+        } else {
+            self.emitIndented("%shorter = icmp ult i64 %ll, %rl")
+            self.emitIndented("br label %start")
+        }
+        self.emitLine("start:")
+        if !equality {
+            self.emitIndented("%limit = select i1 %shorter, i64 %ll, i64 %rl")
+        }
+        self.emitIndented("br label %head")
+        self.emitLine("head:")
+        self.emitIndented("%index = phi i64 [ 0, %start ], [ %next, %advance ]")
+        self.emitIndented(if equality { "%more = icmp ult i64 %index, %ll" } else { "%more = icmp ult i64 %index, %limit" })
+        self.emitIndented("br i1 %more, label %element, label %end")
+        self.emitLine("element:")
+        line.clear()
+        line.push("getelementptr inbounds ")
+        line.push(ty.view())
+        let prefix = line.len()
+        line.push(", ptr %lhs, i64 %index")
+        let lp = self.aggregateInstruction(line.view())
+        line.truncate(prefix)
+        line.push(", ptr %rhs, i64 %index")
+        let rp = self.aggregateInstruction(line.view())
+        let zeroSized = self.typeSize(element) == 0
+        let lhs = if zeroSized { String.from("zeroinitializer") } else { self.loadAggregateValue(ty.view(), lp.view()) }
+        let rhs = if zeroSized { String.from("zeroinitializer") } else { self.loadAggregateValue(ty.view(), rp.view()) }
+        self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+        let stack = self.aggregateInstruction("call ptr @llvm.stacksave.p0()")
+        let result = if equality {
+            self.emitValueEq(lhs.view(), rhs.view(), element)
+        } else {
+            self.emitAggregateCmpTag(lhs.view(), rhs.view(), element)
+        }
+        self.restoreAggregateStack(stack.view())
+        line.clear()
+        if equality {
+            line.push("br i1 ")
+            line.push(result.view())
+            line.push(", label %advance, label %different")
+            self.emitIndented(line.view())
+        } else {
+            line.push("%same = icmp eq i64 ")
+            line.push(result.view())
+            line.push(", 1")
+            self.emitIndented(line.view())
+            self.emitIndented("br i1 %same, label %advance, label %different")
+            self.emitLine("different:")
+            line.clear()
+            line.push("ret i64 ")
+            line.push(result.view())
+            self.emitIndented(line.view())
+        }
+        self.emitLine("advance:")
+        self.emitIndented("%next = add i64 %index, 1")
+        self.emitIndented("br label %head")
+        self.emitLine("end:")
+        if equality {
+            self.emitIndented("ret i1 true")
+        } else {
+            self.emitIndented("%longer = icmp ugt i64 %ll, %rl")
+            self.emitIndented("%equalOrGreater = select i1 %longer, i64 2, i64 1")
+            self.emitIndented("%order = select i1 %shorter, i64 0, i64 %equalOrGreater")
+            self.emitIndented("ret i64 %order")
+        }
+        self.emitLine("}}")
+    }
+}

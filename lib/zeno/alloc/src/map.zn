@@ -16,11 +16,14 @@
 //! }
 //! ```
 
-use core.alloc.{AllocError, Allocator, GlobalAllocator}
+use core.alloc.{AllocError, Allocator, GlobalAllocator, Layout}
+use core.ffi.CPointer
 use core.mem.replace
+use core.panic.{oom, panic}
+use core.raw.{addressOfMut, atomicCompareExchangeU64, atomicLoadU64, ptrAsConst, trapNow}
 use core.traits.{Hash, HashKey, KeyView, Eq}
+use alloc.tableSizing.{capacityForEntries, exceedsDenseLimit, loadLimit, minimumTableCapacity}
 
-const minimumTableCapacity: USize = 8
 const emptyControl: U8 = 0xFF
 const deletedControl: U8 = 0x80
 const byteMask: U64 = 0x0101010101010101
@@ -30,21 +33,6 @@ const lowSevenMask: U64 = 0x7F7F7F7F7F7F7F7F
 fun emptyControlWord() -> U64 {
     let zero: U64 = 0
     return ~zero
-}
-
-fun loadLimit(capacity: USize) -> USize {
-    return capacity - capacity / 8
-}
-
-fun capacityForEntries(entries: USize) -> USize {
-    if entries == 0 {
-        return 0
-    }
-    var capacity: USize = minimumTableCapacity
-    while loadLimit(capacity) < entries {
-        capacity = capacity * 2
-    }
-    return capacity
 }
 
 fun mixHash(value: U64) -> U64 {
@@ -78,12 +66,35 @@ fun matchByteMask(word: U64, target: U8) -> U64 {
 
 /// Handle identifying an occupied entry inside a [Map], valid until the map mutates structurally.
 /// Encodes the dense entry index and the map generation as an opaque copy value.
-pub type MapSlot = (USize, U64)
+pub copy struct MapSlot {
+    index: USize
+    owner: U64
+    generation: U64
+}
+
+static nextMapOwner: U64 = 1
+
+@NoAlloc @NoPanic
+fun newMapOwner() -> U64 {
+    let counter: CPointer<U64> = trust { addressOfMut::<U64>(mut nextMapOwner) }
+    var id: U64 = trust { atomicLoadU64(ptrAsConst(counter)) }
+    loop {
+        if id == 0 -% 1 as U64 {
+            trust { trapNow() }
+        }
+        let exchange: (Bool, U64) = trust { atomicCompareExchangeU64(counter, id, id +% 1) }
+        if exchange.0 {
+            return id
+        }
+        id = exchange.1
+    }
+}
 
 /// Iterator yielding every occupied [MapSlot] of a [Map].
 pub view struct MapSlots {
     nextIndex: USize
     length: USize
+    owner: U64
     generation: U64
 }
 
@@ -91,12 +102,13 @@ pub view struct MapSlots {
 ///
 /// Use [Map.find] together with [Map.at], [Map.atMut], and [Map.keyAt] for single-hash
 /// borrowed access, or [Map.get] when `V: Copy`.
-pub struct Map<K, V, A: Allocator = GlobalAllocator> {
-    keys: Vec<K>
-    values: Vec<V>
-    control: Vec<U64>
-    indices: Vec<U32>
+pub struct Map<K, V, A: Allocator + Copy = GlobalAllocator> {
+    keys: Vec<K, A>
+    values: Vec<V, A>
+    control: Vec<U64, A>
+    indices: Vec<U32, A>
     tombstones: USize
+    owner: U64
     generation: U64
 }
 
@@ -110,77 +122,37 @@ impl<K: HashKey, V> Map<K, V> {
             control: Vec::<U64>.empty(),
             indices: Vec::<U32>.empty(),
             tombstones: 0,
+            owner: 0,
             generation: 0,
         }
     }
 
     /// Creates an empty map with space for at least `capacity` entries.
     pub fun withCapacity(capacity: USize) -> Map<K, V> {
-        return Map.createWithCapacity(capacity)
+        return Map::<K, V, GlobalAllocator>.withCapacityIn(capacity, GlobalAllocator {})
     }
 }
 
-impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
-    fun createEmpty() -> Map<K, V, A> {
-        return Map {
-            keys: Vec.empty(),
-            values: Vec.empty(),
-            control: Vec::<U64>.empty(),
-            indices: Vec::<U32>.empty(),
-            tombstones: 0,
-            generation: 0,
-        }
-    }
-
-    fun copyEmpty(self) -> Map<K, V, A> {
-        return Map {
-            keys: Vec.withCapacity(self.keys.len()),
-            values: Vec.withCapacity(self.values.len()),
-            control: Vec::<U64>.empty(),
-            indices: Vec::<U32>.empty(),
-            tombstones: 0,
-            generation: 0,
-        }
-    }
-
-    fun createWithCapacity(capacity: USize) -> Map<K, V, A> {
-        let tableCapacity = capacityForEntries(capacity)
-        if tableCapacity == 0 {
-            return Map.createEmpty()
-        }
-        let groupCount = tableCapacity >> 3
-        var control = Vec::<U64>.withCapacity(groupCount)
-        let emptyWord = emptyControlWord()
-        var w: USize = 0
-        while w < groupCount {
-            control.push(emptyWord)
-            w += 1
-        }
-        var indices = Vec::<U32>.withCapacity(tableCapacity)
-        var z: USize = 0
-        while z < tableCapacity {
-            indices.push(0)
-            z += 1
-        }
-        return Map {
-            keys: Vec.withCapacity(capacity),
-            values: Vec.withCapacity(capacity),
-            control: move control,
-            indices: move indices,
-            tombstones: 0,
-            generation: 0,
-        }
-    }
-
-    /// Creates an empty map using `allocator` without allocating.
+impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
+    /// Creates an empty map using a copyable allocator handle without allocating.
     @NoPanic @Total
-    pub fun emptyIn(move allocator: A) -> Map<K, V, A> {
-        return Map.createEmpty()
+    pub fun emptyIn(allocator: A) -> Map<K, V, A> {
+        return Map {
+            keys: Vec::<K, A>.emptyIn(allocator),
+            values: Vec::<V, A>.emptyIn(allocator),
+            control: Vec::<U64, A>.emptyIn(allocator),
+            indices: Vec::<U32, A>.emptyIn(allocator),
+            tombstones: 0,
+            owner: 0,
+            generation: 0,
+        }
     }
 
     /// Creates an empty map using `allocator` with space for at least `capacity` entries.
-    pub fun withCapacityIn(capacity: USize, move allocator: A) -> Map<K, V, A> {
-        return Map.createWithCapacity(capacity)
+    pub fun withCapacityIn(capacity: USize, allocator: A) -> Map<K, V, A> {
+        var table = Map::<K, V, A>.emptyIn(allocator)
+        table.reserve(capacity)
+        return move table
     }
 
     /// Returns the number of entries in the map.
@@ -198,11 +170,30 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
     /// Returns `true` if `slot` refers to a currently occupied entry in `self`.
     @Pure @NoAlloc @NoPanic @Total
     pub fun hasSlot(self, slot: MapSlot) -> Bool {
-        return slot.1 == self.generation && slot.0 < self.keys.len()
+        return slot.owner == self.owner && slot.generation == self.generation &&
+            slot.index < self.keys.len()
+    }
+
+    @Pure @NoAlloc
+    fun checkSlot(self, slot: MapSlot) {
+        if !self.hasSlot(slot) {
+            panic("invalid map slot")
+        }
+    }
+
+    @NoAlloc @NoPanic
+    fun invalidateSlots(mut self) {
+        self.generation +%= 1
+        if self.owner == 0 || self.generation == 0 {
+            self.owner = newMapOwner()
+        }
     }
 
     /// Reserves space for at least `additional` more entries.
     pub fun reserve(mut self, additional: USize) {
+        if exceedsDenseLimit(self.keys.len(), additional) {
+            panic("map exceeds dense index limit")
+        }
         self.keys.reserve(additional)
         self.values.reserve(additional)
         let required = self.keys.len() + additional
@@ -216,6 +207,9 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
     /// Attempts to reserve space for `additional` more entries, returning [AllocError] on failure
     /// while leaving existing entries intact.
     pub fun tryReserve(mut self, additional: USize) -> Result<Unit, AllocError> {
+        if exceedsDenseLimit(self.keys.len(), additional) {
+            return Err(.TooLarge)
+        }
         match self.keys.tryReserve(additional) {
             Ok(_) => {}
             Err(error) => {
@@ -232,14 +226,14 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
         if required > loadLimit(self.control.len() * 8) {
             match self.tryRebuildTable(capacityForEntries(required)) {
                 Ok(_) => {}
-                Err(error) => {
+                Err((error, _)) => {
                     return Err(error)
                 }
             }
         } else if self.keys.len() + self.tombstones + additional > loadLimit(self.control.len() * 8) {
             match self.tryRebuildTable(self.control.len() * 8) {
                 Ok(_) => {}
-                Err(error) => {
+                Err((error, _)) => {
                     return Err(error)
                 }
             }
@@ -251,13 +245,6 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
     pub fun insert(mut self, move key: K, move value: V) -> Option<V> {
         if self.control.len() == 0 {
             self.rebuildTable(minimumTableCapacity)
-        } else {
-            let capacity = self.control.len() * 8
-            if self.keys.len() + 1 > loadLimit(capacity) {
-                self.rebuildTable(capacityForEntries(self.keys.len() + 1))
-            } else if self.keys.len() + self.tombstones + 1 > loadLimit(capacity) {
-                self.rebuildTable(capacity)
-            }
         }
         let hash = mixHash(hashKeyOf(key))
         let fingerprint = fingerprintOf(hash)
@@ -278,10 +265,10 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
                     if ((matches >> shift) & 1) != 0 {
                         let slot = wordIndex * 8 + lane
                         let dense = self.indices.at(slot) as USize
-                        if dense < self.keys.len() && self.keys.at(dense) == key {
+                        if dense < self.keys.len() && key.eq(self.keys.at(dense)) {
                             var valueSlot = self.values.atMut(dense)
                             let old = replace(mut valueSlot, move value)
-                            self.generation = self.generation +% 1
+                            self.invalidateSlots()
                             return Some(move old)
                         }
                     }
@@ -304,9 +291,19 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
             }
             let emptyMatches = matchByteMask(word, emptyControl)
             if emptyMatches != 0 {
+                if exceedsDenseLimit(self.keys.len(), 1) {
+                    panic("map exceeds dense index limit")
+                }
                 var targetSlot = firstDeletedSlot
-                if targetSlot != capacity {
+                // Only a new entry can require more capacity. Reprobe after a rebuild.
+                if self.keys.len() + 1 > loadLimit(capacity) {
+                    self.rebuildTable(capacityForEntries(self.keys.len() + 1))
+                    targetSlot = self.findEmptySlotForInsert(hash)
+                } else if targetSlot != capacity {
                     self.tombstones -= 1
+                } else if self.keys.len() + self.tombstones + 1 > loadLimit(capacity) {
+                    self.rebuildTable(capacity)
+                    targetSlot = self.findEmptySlotForInsert(hash)
                 } else {
                     var emptyLane: USize = 0
                     while emptyLane < 8 {
@@ -324,7 +321,7 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
                 self.writeControlByte(targetSlot, fingerprint)
                 var indexSlot = self.indices.atMut(targetSlot)
                 indexSlot = U32.truncate(denseIndex)
-                self.generation = self.generation +% 1
+                self.invalidateSlots()
                 return None
             }
             step += 1
@@ -338,7 +335,7 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
     pub fun find<Q: KeyView<K>>(self, key: Q) -> Option<MapSlot> {
         match self.findIndex(key) {
             Some(index) => {
-                return Some((index, self.generation))
+                return Some(MapSlot { index: index, owner: self.owner, generation: self.generation })
             }
             None => {
                 return None
@@ -347,26 +344,29 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
     }
 
     /// Returns a shared borrow of the value stored at `slot`.
-    @Pure @NoAlloc @NoPanic @Total
+    @Pure @NoAlloc
     @Requires(self.hasSlot(slot))
     pub fun at(self, slot: MapSlot) -> V from self {
-        return self.values.at(slot.0)
+        self.checkSlot(slot)
+        return self.values.at(slot.index)
     }
 
     /// Returns a unique mutable borrow of the value stored at `slot`.
-    @NoAlloc @NoPanic @Total
+    @NoAlloc
     @Requires(self.hasSlot(slot))
     @Ensures(self.hasSlot(slot) ==> self.hasSlot(slot) && self.len() == old(self.len()))
     pub fun atMut(mut self, slot: MapSlot) -> mut V from self {
-        var entry = self.values.atMut(slot.0)
+        self.checkSlot(slot)
+        var entry = self.values.atMut(slot.index)
         return mut entry
     }
 
     /// Returns a shared borrow of the key stored at `slot`.
-    @Pure @NoAlloc @NoPanic @Total
+    @Pure @NoAlloc
     @Requires(self.hasSlot(slot))
     pub fun keyAt(self, slot: MapSlot) -> K from self {
-        return self.keys.at(slot.0)
+        self.checkSlot(slot)
+        return self.keys.at(slot.index)
     }
 
     /// Returns `true` if the map contains an entry matching `key`. Complexity: O(1) average.
@@ -406,11 +406,13 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
     }
 
     /// Swaps the values stored at slots `a` and `b` in place.
-    @NoAlloc @NoPanic @Total
+    @NoAlloc
     @Requires(self.hasSlot(a) && self.hasSlot(b))
     pub fun swapValues(mut self, a: MapSlot, b: MapSlot) {
-        if a.0 != b.0 {
-            self.values.swap(a.0, b.0)
+        self.checkSlot(a)
+        self.checkSlot(b)
+        if a.index != b.index {
+            self.values.swap(a.index, b.index)
         }
     }
 
@@ -420,6 +422,7 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
         return MapSlots {
             nextIndex: 0,
             length: self.keys.len(),
+            owner: self.owner,
             generation: self.generation,
         }
     }
@@ -433,34 +436,55 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
             let _ = droppedKey
             let _ = droppedValue
         }
-        let emptyWord = emptyControlWord()
-        var w: USize = 0
-        while w < self.control.len() {
-            var targetWord = self.control.atMut(w)
-            targetWord = emptyWord
-            w += 1
-        }
+        var control = self.control.viewMut()
+        control.fill(emptyControlWord())
         self.tombstones = 0
-        self.generation = self.generation +% 1
+        self.invalidateSlots()
     }
 
     /// Shrinks the allocated table capacity to fit the current number of entries.
     pub fun shrinkToFit(mut self) {
+        match self.shrinkStorage() {
+            Ok(_) => {}
+            Err((error, layout)) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
+                panic("map shrink failed")
+            }
+        }
+    }
+
+    /// Attempts to shrink storage, keeping all entries on allocation failure.
+    /// A failed attempt may still shrink individual storage blocks.
+    pub fun tryShrinkToFit(mut self) -> Result<Unit, AllocError> {
+        match self.shrinkStorage() {
+            Ok(_) => return Ok(())
+            Err((error, _)) => return Err(error)
+        }
+    }
+
+    fun shrinkStorage(mut self) -> Result<Unit, (AllocError, Layout)> {
+        self.keys.shrinkToLength()?
+        self.values.shrinkToLength()?
         if self.keys.len() == 0 {
-            let oldControl = replace(mut self.control, Vec::<U64>.empty())
-            let oldIndices = replace(mut self.indices, Vec::<U32>.empty())
+            let control = Vec::<U64, A>.emptyIn(self.control.copyAllocator())
+            let indices = Vec::<U32, A>.emptyIn(self.indices.copyAllocator())
+            let oldControl = replace(mut self.control, move control)
+            let oldIndices = replace(mut self.indices, move indices)
             let _ = oldControl
             let _ = oldIndices
             self.tombstones = 0
-            self.generation = self.generation +% 1
-            return
+            self.invalidateSlots()
+            return Ok(())
         }
         let capacity = self.control.len() * 8
         let target = capacityForEntries(self.keys.len())
         if target < capacity || self.tombstones > 0 {
-            self.rebuildTable(target)
-            self.generation = self.generation +% 1
+            self.tryRebuildTable(target)?
+            self.invalidateSlots()
         }
+        return Ok(())
     }
 
     fun findIndex<Q: KeyView<K>>(self, key: Q) -> Option<USize> {
@@ -590,7 +614,7 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
         }
         self.writeControlByte(foundSlot, deletedControl)
         self.tombstones += 1
-        self.generation = self.generation +% 1
+        self.invalidateSlots()
         let poppedKey = self.keys.pop()
         let poppedValue = self.values.pop()
         match move poppedKey {
@@ -613,20 +637,35 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
     fun rebuildTable(mut self, newCapacity: USize) {
         match self.tryRebuildTable(newCapacity) {
             Ok(_) => {}
-            Err(_) => {
+            Err((error, layout)) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
                 panic("map allocation failed")
             }
         }
     }
 
-    fun tryRebuildTable(mut self, newCapacity: USize) -> Result<Unit, AllocError> {
+    fun tryRebuildTable(mut self, newCapacity: USize) -> Result<Unit, (AllocError, Layout)> {
         var tableCapacity = newCapacity
         if tableCapacity < minimumTableCapacity {
             tableCapacity = minimumTableCapacity
         }
         let groupCount = tableCapacity >> 3
-        var newControl = Vec::<U64>.empty()
-        match newControl.tryReserve(groupCount) {
+        if groupCount == self.control.len() {
+            // Dense entries are the source of truth, so no replacement storage is needed.
+            let emptyWord = emptyControlWord()
+            var w: USize = 0
+            while w < groupCount {
+                var targetWord = self.control.atMut(w)
+                targetWord = emptyWord
+                w += 1
+            }
+            self.indexDenseEntries()
+            return Ok(())
+        }
+        var newControl = Vec::<U64, A>.emptyIn(self.control.copyAllocator())
+        match newControl.reserveStorage(groupCount) {
             Ok(_) => {}
             Err(error) => {
                 return Err(error)
@@ -638,8 +677,8 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
             newControl.push(emptyWord)
             w += 1
         }
-        var newIndices = Vec::<U32>.empty()
-        match newIndices.tryReserve(tableCapacity) {
+        var newIndices = Vec::<U32, A>.emptyIn(self.indices.copyAllocator())
+        match newIndices.reserveStorage(tableCapacity) {
             Ok(_) => {}
             Err(error) => {
                 return Err(error)
@@ -654,6 +693,11 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
         let oldIndices = replace(mut self.indices, move newIndices)
         let _ = oldControl
         let _ = oldIndices
+        self.indexDenseEntries()
+        return Ok(())
+    }
+
+    fun indexDenseEntries(mut self) {
         self.tombstones = 0
         var i: USize = 0
         while i < self.keys.len() {
@@ -664,11 +708,10 @@ impl<K: HashKey, V, A: Allocator> Map<K, V, A> {
             indexSlot = U32.truncate(i)
             i += 1
         }
-        return Ok(())
     }
 }
 
-impl<K: HashKey, V: Copy, A: Allocator> Map<K, V, A> {
+impl<K: HashKey, V: Copy, A: Allocator + Copy> Map<K, V, A> {
     /// Returns a copy of the value matching `key`, or `None` if absent. Complexity: O(1) average.
     @Pure @NoAlloc
     pub fun get<Q: KeyView<K>>(self, key: Q) -> Option<V> {
@@ -685,7 +728,7 @@ impl<K: HashKey, V: Copy, A: Allocator> Map<K, V, A> {
 
 impl<K: HashKey + Clone, V: Clone, A: Allocator + Copy> Clone for Map<K, V, A> {
     fun clone(self) -> Map<K, V, A> {
-        var out = self.copyEmpty()
+        var out = Map::<K, V, A>.withCapacityIn(self.keys.len(), self.keys.copyAllocator())
         var i: USize = 0
         while i < self.keys.len() {
             let replaced = out.insert(self.keys.at(i).clone(), self.values.at(i).clone())
@@ -699,12 +742,13 @@ impl<K: HashKey + Clone, V: Clone, A: Allocator + Copy> Clone for Map<K, V, A> {
 impl Iterator for MapSlots {
     type Item = MapSlot
 
+    @NoAlloc @NoPanic @Total
     fun next(mut self) -> Option<MapSlot> {
         if self.nextIndex >= self.length {
             return None
         }
         let index = self.nextIndex
-        self.nextIndex += 1
-        return Some((index, self.generation))
+        self.nextIndex +%= 1
+        return Some(MapSlot { index: index, owner: self.owner, generation: self.generation })
     }
 }

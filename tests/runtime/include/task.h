@@ -34,12 +34,15 @@ typedef struct zeno_runtime_task_result {
 } zeno_runtime_task_result;
 
 /*
- * A successful spawn returns one owning handle. A successful join or detach
+ * A successful spawn returns one owning handle. A failed spawn does not invoke
+ * entry, and the caller may dispose of context immediately. A successful join or detach
  * consumes that handle. Timeout and error returns do not consume it. Cancel is
  * cooperative and idempotent; it never consumes the handle. The task storage
  * remains alive after detach until its entry function returns.
  *
- * Control operations on the same handle must not be called concurrently.
+ * The entry must return normally. Cancellation queries and self-join detection
+ * apply while the entry is running. Control operations on the same handle
+ * must not be called concurrently.
  */
 ZENO_RUNTIME_API int32_t
 zeno_runtime_task_spawn(zeno_runtime_task_entry entry,
@@ -51,6 +54,9 @@ zeno_runtime_task_join(zeno_runtime_task *task,
                       zeno_runtime_task_result *out_result)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.join");
 
+/* The timeout measures elapsed time, independent of wall-clock changes.
+ * Zero polls for completion without reading the clock or waiting for the task.
+ */
 ZENO_RUNTIME_API int32_t
 zeno_runtime_task_join_timeout(zeno_runtime_task *task,
                               uint64_t timeout_milliseconds,

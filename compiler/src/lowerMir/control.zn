@@ -117,12 +117,25 @@ impl MirLowerContext {
             let sourceBorrowed = sourceOperand.kind == MirOperandKind.Copy
             let sourceType = self.typeOfExpr(exprId)
             let sourceLocal = self.newTemp(span, sourceType)
+            var splitCustomOwner = false
             if sourceBorrowed && !self.isCopyType(sourceType) {
                 self.disableDropFor(sourceLocal)
+            } else if !sourceBorrowed && (patternKind == HirPatternKind.Struct || patternKind == HirPatternKind.Tuple) {
+                if patternKind == HirPatternKind.Struct && sourceType < self.hir.types.len() {
+                    let ty = self.hir.typeAt(sourceType)
+                    splitCustomOwner = ty.kind == HirTypeKind.Named && ty.declId < self.hir.decls.len() &&
+                        self.hir.decl(ty.declId).hasDestroyFn
+                }
+                self.prepareDestroyFields(span, sourceLocal, sourceType, splitCustomOwner, false)
             }
             self.emitAssignOperand(span, sourceLocal, move sourceOperand)
             let basePlace = localPlace(span, sourceLocal, .Read)
             self.lowerIrrefutablePattern(patternId, basePlace, sourceType, sourceBorrowed)
+            if splitCustomOwner && self.currentFn.local(sourceLocal).fieldDropStart ==
+                self.currentFn.local(sourceLocal).fieldDropEnd {
+                // A split owner with only Copy fields has nothing left to drop.
+                self.emitSetDropFlag(span, sourceLocal, false)
+            }
         } else {
             self.lowerIrrefutablePattern(patternId, localPlace(span, noMirLocal, .Read), typeId, false)
         }
@@ -152,9 +165,7 @@ impl MirLowerContext {
                 } else {
                     let operand = moveOperand(cloneMirPlace(basePlace))
                     self.emitAssignOperand(span, mirLocal, move operand)
-                    if basePlace.projections.len() == 0 && basePlace.local != noMirLocal {
-                        self.markMoved(span, basePlace.local)
-                    }
+                    self.markPlaceMoved(span, basePlace)
                 }
             }
             let subPattern = self.hir.pattern(patternId).subpattern
@@ -271,6 +282,8 @@ impl MirLowerContext {
         let scrutineeLocal = self.newTemp(span, scrutineeType)
         if scrutineeBorrowed && !self.isCopyType(scrutineeType) {
             self.disableDropFor(scrutineeLocal)
+        } else if !scrutineeBorrowed {
+            self.prepareDestroyFields(span, scrutineeLocal, scrutineeType, false, false)
         }
         self.emitAssignOperand(span, scrutineeLocal, move scrutineeOperand)
         let result = self.newTemp(span, typeId)
@@ -289,23 +302,24 @@ impl MirLowerContext {
             self.testPattern(armSpan, patternId, basePlace, scrutineeType, bodyBlock, nextArmBlock, mut bindings)
             self.enterBlock(bodyBlock)
             self.pushScope()
-            self.applyPatternBindings(armSpan, mut bindings, scrutineeBorrowed)
             if hasGuard && guardExpr != noHirExpr {
+                self.previewPatternBindings(armSpan, bindings)
+                let guardMark = self.liveLocals.len()
+                self.pushScope()
                 let guardOperand = self.readExprOperand(guardExpr)
+                let guardDrops = self.collectDropsFrom(guardMark)
                 let guardPassBlock = self.currentFn.addBlock(armSpan, false)
                 let guardFailBlock = self.currentFn.addBlock(armSpan, false)
                 self.terminateSwitchBool(armSpan, move guardOperand, guardPassBlock, guardFailBlock)
-                self.enterBlock(guardPassBlock)
-                self.lowerBodyInto(bodyId, result)
-                self.popScopeNormal(armSpan)
-                self.terminateGoto(armSpan, endBlock)
                 self.enterBlock(guardFailBlock)
-                self.terminateGoto(armSpan, nextArmBlock)
-            } else {
-                self.lowerBodyInto(bodyId, result)
+                self.emitDropsAndGoto(armSpan, move guardDrops, nextArmBlock)
+                self.enterBlock(guardPassBlock)
                 self.popScopeNormal(armSpan)
-                self.terminateGoto(armSpan, endBlock)
             }
+            self.applyPatternBindings(armSpan, mut bindings, scrutineeBorrowed)
+            self.lowerBodyInto(bodyId, result)
+            self.popScopeNormal(armSpan)
+            self.terminateGoto(armSpan, endBlock)
             self.enterBlock(nextArmBlock)
             armIndex += 1
         }
@@ -553,6 +567,16 @@ impl MirLowerContext {
         self.popScopeNormal(span)
         self.terminateGoto(span, stepBlock)
         self.enterBlock(stepBlock)
+        if inclusive {
+            // The endpoint was already yielded. In particular, the maximum
+            // value of the bound type must never be incremented.
+            let current = copyOperand(localPlace(span, indexLocal, .Read))
+            let endpoint = copyOperand(localPlace(span, endLocal, .Read))
+            let atEnd = self.emitBinaryOp(span, self.boolTypeId(), .Equal, move current, move endpoint)
+            let advance = self.currentFn.addBlock(span, false)
+            self.terminateSwitchBool(span, copyOperand(localPlace(span, atEnd, .Read)), endBlock, advance)
+            self.enterBlock(advance)
+        }
         var one = emptyHirConstValue()
         one.kind = .Int
         one.intValue = 1
@@ -672,12 +696,12 @@ impl MirLowerContext {
         self.lowerIrrefutablePattern(patternId, basePlace, sourceType, borrowed)
     }
 
-    pub fun lowerBreakExpr(mut self, span: Span, valueExpr: HirExprId) {
-        if self.loops.len() == 0 {
+    pub fun lowerBreakExpr(mut self, span: Span, valueExpr: HirExprId, depth: USize) {
+        if depth >= self.loops.len() {
             self.pushError(.MirVerificationFailed, "break outside of loop", "lower", span)
             return
         }
-        let loopIndex = self.loops.len() - 1
+        let loopIndex = self.loops.len() - 1 - depth
         let breakBlock = self.loops.at(loopIndex).breakBlock
         let resultLocal = self.loops.at(loopIndex).resultLocal
         let localMark = self.loops.at(loopIndex).localMark
@@ -688,24 +712,20 @@ impl MirLowerContext {
             }
         }
         let drops = self.collectDropsFrom(localMark)
-        if self.liveLocals.len() > localMark {
-            self.liveLocals.truncate(localMark)
-        }
+        // The jump cleans up this edge. The lexical scopes are still live
+        // while lowering sibling paths that can fall through the loop body.
         self.emitDropsAndGoto(span, move drops, breakBlock)
     }
 
-    pub fun lowerContinueExpr(mut self, span: Span) {
-        if self.loops.len() == 0 {
+    pub fun lowerContinueExpr(mut self, span: Span, depth: USize) {
+        if depth >= self.loops.len() {
             self.pushError(.MirVerificationFailed, "continue outside of loop", "lower", span)
             return
         }
-        let loopIndex = self.loops.len() - 1
+        let loopIndex = self.loops.len() - 1 - depth
         let continueBlock = self.loops.at(loopIndex).continueBlock
         let localMark = self.loops.at(loopIndex).localMark
         let drops = self.collectDropsFrom(localMark)
-        if self.liveLocals.len() > localMark {
-            self.liveLocals.truncate(localMark)
-        }
         self.emitDropsAndGoto(span, move drops, continueBlock)
     }
 
@@ -919,14 +939,18 @@ impl MirLowerContext {
     pub fun lowerIsPatternExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
         let valueExpr = self.hir.expr(exprId).lhs
         let patternId = self.hir.expr(exprId).patternId
-        let valueLocal = self.lowerExpr(valueExpr)
+        let basePlace = if self.hir.projectsPackedField(valueExpr) {
+            self.lowerPlace(valueExpr)
+        } else {
+            let valueLocal = self.lowerExpr(valueExpr)
+            localPlace(span, valueLocal, .Read)
+        }
         let valueType = self.typeOfExpr(valueExpr)
         let result = self.newTemp(span, typeId)
         let trueBlock = self.currentFn.addBlock(span, false)
         let falseBlock = self.currentFn.addBlock(span, false)
         let endBlock = self.currentFn.addBlock(span, false)
         var bindings = Vec::<MirPatternBinding>.withCapacity(2)
-        let basePlace = localPlace(span, valueLocal, .Read)
         self.testPattern(span, patternId, basePlace, valueType, trueBlock, falseBlock, mut bindings)
         self.enterBlock(trueBlock)
         self.applyPatternBindings(span, mut bindings, true)

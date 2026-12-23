@@ -12,7 +12,7 @@ use runtime.sys.cpath.{
 use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
 use runtime.sys.mem.{allocBytes, freeBytes, freeHostBufferData}
 use runtime.sys.status.{
-    statusInvalidArgument, statusOk, statusOutOfMemory, statusSystemError,
+    statusClosed, statusInvalidArgument, statusOk, statusOutOfMemory, statusSystemError,
 }
 use runtime.sys.types.RuntimeBytes
 use runtime.sys.wide.{EncodedWide, encodeWideText, freeEncodedWide, zeroWideScratch}
@@ -20,13 +20,43 @@ use runtime.sys.wide.{EncodedWide, encodeWideText, freeEncodedWide, zeroWideScra
 const maxSsize: USize = 9223372036854775807
 const fileCreateMode: I32 = 438
 
-@Os(Darwin, Linux)
-@Export("open")
-trust extern "C" fun cOpen(path: CPointer<U8>, flags: I32) -> I32
+pkg copy enum WriteMode {
+    Once,
+    All,
+}
 
-@Os(Darwin, Linux)
-@Export("creat")
-trust extern "C" fun cCreat(path: CPointer<U8>, mode: I32) -> I32
+@Os(Linux)
+@Export("open")
+trust extern "C" fun cOpenLinux(path: CPointer<U8>, flags: I32, mode: I32) -> I32
+
+// On Darwin arm64, open's variadic mode is passed on the stack.
+@Os(Darwin)
+@Export("open")
+trust extern "C" fun cOpenDarwin(
+    path: CPointer<U8>, flags: I32,
+    pad0: I32, pad1: I32, pad2: I32, pad3: I32, pad4: I32, pad5: I32,
+    mode: I32,
+) -> I32
+
+@Os(Darwin)
+pkg const posixOpenCloexec: I32 = 0x01000000
+@Os(Linux)
+pkg const posixOpenCloexec: I32 = 0x80000
+
+@Os(Darwin)
+const posixCreateFlags: I32 = 0x601 // O_WRONLY | O_CREAT | O_TRUNC
+@Os(Linux)
+const posixCreateFlags: I32 = 0x241 // O_WRONLY | O_CREAT | O_TRUNC
+
+@Os(Darwin)
+fun openPrivate(path: CPointer<U8>, flags: I32, mode: I32) -> I32 {
+    return trust { cOpenDarwin(path, flags | posixOpenCloexec, 0, 0, 0, 0, 0, 0, mode) }
+}
+
+@Os(Linux)
+fun openPrivate(path: CPointer<U8>, flags: I32, mode: I32) -> I32 {
+    return trust { cOpenLinux(path, flags | posixOpenCloexec, mode) }
+}
 
 @Os(Darwin, Linux)
 @Export("close")
@@ -40,30 +70,93 @@ trust extern "C" fun cRead(fd: I32, buffer: CPointer<U8>, count: USize) -> ISize
 @Export("write")
 trust extern "C" fun cWrite(fd: I32, buffer: CConstPointer<U8>, count: USize) -> ISize
 
+// Opaque libc sigset_t storage: 128 bytes aligned to 8 on Linux x86-64;
+// Darwin uses only the first four bytes. libc initializes and reads the set.
+@Os(Darwin, Linux)
+@Layout(C)
+copy struct SignalSet {
+    words: Array<U64, 16>
+}
+
+@Os(Darwin, Linux)
+const signalPipe: I32 = 13
+@Os(Darwin, Linux)
+const errorBrokenPipe: I32 = 32
+
+@Os(Darwin)
+const signalBlock: I32 = 1
+@Os(Darwin)
+const signalSetMask: I32 = 3
+@Os(Linux)
+const signalBlock: I32 = 0
+@Os(Linux)
+const signalSetMask: I32 = 2
+
+@Os(Darwin, Linux)
+@Export("sigemptyset")
+trust extern "C" fun cSigEmptySet(set: CPointer<SignalSet>) -> I32
+
+@Os(Darwin, Linux)
+@Export("sigaddset")
+trust extern "C" fun cSigAddSet(set: CPointer<SignalSet>, signal: I32) -> I32
+
+@Os(Darwin, Linux)
+@Export("sigismember")
+trust extern "C" fun cSigIsMember(set: CConstPointer<SignalSet>, signal: I32) -> I32
+
+@Os(Darwin, Linux)
+@Export("sigpending")
+trust extern "C" fun cSigPending(set: CPointer<SignalSet>) -> I32
+
+@Os(Darwin, Linux)
+@Export("pthread_sigmask")
+trust extern "C" fun cPthreadSigmask(
+    how: I32, set: CConstPointer<SignalSet>, oldSet: CPointer<SignalSet>,
+) -> I32
+
+@Os(Darwin)
+@Export("sigwait")
+trust extern "C" fun cSigWait(set: CConstPointer<SignalSet>, signal: CPointer<I32>) -> I32
+
+@Os(Linux)
+@Layout(C)
+copy struct SignalWaitTimeout {
+    seconds: I64
+    nanos: I64
+}
+
+@Os(Linux)
+@Export("sigtimedwait")
+trust extern "C" fun cSigTimedWait(
+    set: CConstPointer<SignalSet>, info: CPointer<U8>, timeout: CConstPointer<SignalWaitTimeout>,
+) -> I32
+
+@Os(Darwin)
+fun discardWriteSigpipe(set: CConstPointer<SignalSet>, pending: CPointer<SignalSet>) {
+    // A process that ignores SIGPIPE may have no signal to consume.
+    trust {
+        if cSigPending(pending) == 0 && cSigIsMember(ptrAsConst::<SignalSet>(pending), signalPipe) == 1 {
+            var signal: I32 = 0
+            while cSigWait(set, addressOfMut::<I32>(mut signal)) == 4 {}
+        }
+    }
+}
+
+@Os(Linux)
+fun discardWriteSigpipe(set: CConstPointer<SignalSet>, pending: CPointer<SignalSet>) {
+    var timeout = SignalWaitTimeout { seconds: 0, nanos: 0 }
+    trust {
+        let deadline = ptrAsConst::<SignalWaitTimeout>(addressOfMut::<SignalWaitTimeout>(mut timeout))
+        while cSigTimedWait(set, nullPtr::<U8>(), deadline) < 0 && isInterruptedError(lastError()) {}
+    }
+}
+
 @Os(Darwin, Linux)
 @Export("fsync")
 trust extern "C" fun cFsync(fd: I32) -> I32
 
-@Os(Linux)
-@Export("fcntl")
-trust extern "C" fun cFcntl(fd: I32, command: I32, argument: I32) -> I32
-
-@Os(Darwin)
-@Export("fcntl")
-trust extern "C" fun cFcntlDarwin(
-    fd: I32,
-    command: I32,
-    pad0: I32,
-    pad1: I32,
-    pad2: I32,
-    pad3: I32,
-    pad4: I32,
-    pad5: I32,
-    argument: I32,
-) -> I32
-
 @Os(Darwin, Linux)
-fun encodePosixHandle(descriptor: I32) -> U64 {
+pkg fun encodePosixHandle(descriptor: I32) -> U64 {
     return (descriptor as U64) +% 1
 }
 
@@ -72,38 +165,57 @@ fun decodePosixHandle(handle: U64) -> I32 {
     return I32.truncate(handle -% 1)
 }
 
-@Os(Darwin)
-fun applyCloseOnExec(fd: I32) -> I32 {
-    return trust { cFcntlDarwin(fd, 2, 0, 0, 0, 0, 0, 0, 1) }
-}
-
-@Os(Linux)
-fun applyCloseOnExec(fd: I32) -> I32 {
-    return trust { cFcntl(fd, 2, 1) }
-}
-
 @Os(Darwin, Linux)
-fun setCloseOnExec(fd: I32) -> I32 {
-    while true {
-        let rc = applyCloseOnExec(fd)
-        if rc == 0 {
-            return statusOk
-        }
-        let error = lastError()
-        if isInterruptedError(error) {
-            continue
-        }
-        return statusFromError(error)
-    }
-    return statusOk
-}
-
-@Os(Darwin, Linux)
-fun writeAllDescriptor(
+fun writeDescriptor(
     fd: I32,
     data: CConstPointer<U8>,
     length: USize,
     outWritten: CPointer<USize>,
+    mode: WriteMode,
+) -> I32 {
+    if length == 0 {
+        return statusOk
+    }
+    var mask = SignalSet { words: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    var oldMask = mask
+    var pending = mask
+    let maskPtr = addressOfMut::<SignalSet>(mut mask)
+    let oldPtr = addressOfMut::<SignalSet>(mut oldMask)
+    let pendingPtr = addressOfMut::<SignalSet>(mut pending)
+    let blocked = ptrAsConst::<SignalSet>(maskPtr)
+    trust {
+        if cSigEmptySet(maskPtr) != 0 || cSigAddSet(maskPtr, signalPipe) != 0 {
+            return statusSystemError
+        }
+        if cPthreadSigmask(signalBlock, blocked, oldPtr) != 0 {
+            return statusSystemError
+        }
+    }
+    var status: I32 = statusSystemError
+    trust {
+        if cSigPending(pendingPtr) == 0 {
+            let wasPending = cSigIsMember(ptrAsConst::<SignalSet>(pendingPtr), signalPipe)
+            if wasPending >= 0 {
+                status = writeBlockedDescriptor(fd, data, length, outWritten, mode, blocked, pendingPtr, wasPending == 1)
+            }
+        }
+        if cPthreadSigmask(signalSetMask, ptrAsConst::<SignalSet>(oldPtr), nullPtr::<SignalSet>()) != 0 {
+            return statusSystemError
+        }
+    }
+    return status
+}
+
+@Os(Darwin, Linux)
+fun writeBlockedDescriptor(
+    fd: I32,
+    data: CConstPointer<U8>,
+    length: USize,
+    outWritten: CPointer<USize>,
+    mode: WriteMode,
+    blocked: CConstPointer<SignalSet>,
+    pending: CPointer<SignalSet>,
+    wasPending: Bool,
 ) -> I32 {
     var offset: USize = 0
     while offset < length {
@@ -120,13 +232,24 @@ fun writeAllDescriptor(
                 continue
             }
             ptrWrite::<USize>(outWritten, offset)
+            if error == errorBrokenPipe {
+                // Consume only a new SIGPIPE from this write; preserve a signal
+                // that was already pending on entry and restore the caller's mask.
+                if !wasPending {
+                    discardWriteSigpipe(blocked, pending)
+                }
+                return statusClosed
+            }
             return statusFromError(error)
         }
-        if count == 0 {
+        if count == 0 || count > (request as ISize) {
             ptrWrite::<USize>(outWritten, offset)
             return statusSystemError
         }
         offset += USize.truncate(count)
+        if mode is .Once {
+            break
+        }
     }
     ptrWrite::<USize>(outWritten, offset)
     return statusOk
@@ -148,7 +271,7 @@ pkg fun openRead(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
     }
     var descriptor: I32 = -1
     while true {
-        descriptor = trust { cOpen(encoded.data, 0) }
+        descriptor = openPrivate(encoded.data, 0, 0)
         if descriptor < 0 && isInterruptedError(lastError()) {
             continue
         }
@@ -160,11 +283,6 @@ pkg fun openRead(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
         return status
     }
     freeEncodedPath(encoded)
-    let closeOnExecStatus = setCloseOnExec(descriptor)
-    if closeOnExecStatus != statusOk {
-        let closeRc: I32 = trust { cClose(descriptor) }
-        return closeOnExecStatus
-    }
     ptrWrite::<U64>(outHandle, encodePosixHandle(descriptor))
     return statusOk
 }
@@ -185,7 +303,7 @@ pkg fun createWrite(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
     }
     var descriptor: I32 = -1
     while true {
-        descriptor = trust { cCreat(encoded.data, fileCreateMode) }
+        descriptor = openPrivate(encoded.data, posixCreateFlags, fileCreateMode)
         if descriptor < 0 && isInterruptedError(lastError()) {
             continue
         }
@@ -197,11 +315,6 @@ pkg fun createWrite(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
         return status
     }
     freeEncodedPath(encoded)
-    let closeOnExecStatus = setCloseOnExec(descriptor)
-    if closeOnExecStatus != statusOk {
-        let closeRc: I32 = trust { cClose(descriptor) }
-        return closeOnExecStatus
-    }
     ptrWrite::<U64>(outHandle, encodePosixHandle(descriptor))
     return statusOk
 }
@@ -265,6 +378,7 @@ pkg fun writeHandle(
     data: CConstPointer<U8>,
     length: USize,
     outWritten: CPointer<USize>,
+    mode: WriteMode,
 ) -> I32 {
     if isNull::<USize>(outWritten) {
         return statusInvalidArgument
@@ -277,7 +391,7 @@ pkg fun writeHandle(
         return statusInvalidArgument
     }
     let descriptor = decodePosixHandle(handle)
-    return writeAllDescriptor(descriptor, data, length, outWritten)
+    return writeDescriptor(descriptor, data, length, outWritten, mode)
 }
 
 @Os(Darwin, Linux)
@@ -301,6 +415,11 @@ pkg fun syncHandle(handle: U64) -> I32 {
 }
 
 @Os(Darwin, Linux)
+pkg fun readStdin(buffer: CPointer<U8>, capacity: USize, outRead: CPointer<USize>) -> I32 {
+    return readHandle(encodePosixHandle(0), buffer, capacity, outRead)
+}
+
+@Os(Darwin, Linux)
 pkg fun writeStdout(data: CConstPointer<U8>, length: USize, outWritten: CPointer<USize>) -> I32 {
     if isNull::<USize>(outWritten) {
         return statusInvalidArgument
@@ -309,7 +428,7 @@ pkg fun writeStdout(data: CConstPointer<U8>, length: USize, outWritten: CPointer
     if length != 0 && isNullConst::<U8>(data) {
         return statusInvalidArgument
     }
-    return writeAllDescriptor(1, data, length, outWritten)
+    return writeDescriptor(1, data, length, outWritten, .All)
 }
 
 @Os(Darwin, Linux)
@@ -321,7 +440,7 @@ pkg fun writeStderr(data: CConstPointer<U8>, length: USize, outWritten: CPointer
     if length != 0 && isNullConst::<U8>(data) {
         return statusInvalidArgument
     }
-    return writeAllDescriptor(2, data, length, outWritten)
+    return writeDescriptor(2, data, length, outWritten, .All)
 }
 
 // ============================================================================
@@ -391,11 +510,12 @@ fun decodeWindowsHandle(handle: U64) -> CPointer<U8> {
 }
 
 @Os(Windows)
-fun writeAllWindowsHandle(
+fun writeWindowsHandle(
     handle: CPointer<U8>,
     data: CConstPointer<U8>,
     length: USize,
     outWritten: CPointer<USize>,
+    mode: WriteMode,
 ) -> I32 {
     var offset: USize = 0
     while offset < length {
@@ -412,13 +532,20 @@ fun writeAllWindowsHandle(
         if ok == 0 {
             let error = lastError()
             ptrWrite::<USize>(outWritten, offset)
+            // ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED.
+            if error == 109 || error == 232 || error == 233 {
+                return statusClosed
+            }
             return statusFromError(error)
         }
-        if written == 0 {
+        if written == 0 || written > request {
             ptrWrite::<USize>(outWritten, offset)
             return statusSystemError
         }
         offset += USize.truncate(written)
+        if mode is .Once {
+            break
+        }
     }
     ptrWrite::<USize>(outWritten, offset)
     return statusOk
@@ -543,7 +670,12 @@ pkg fun readHandle(
         cReadFile(nativeHandle, buffer, request, addressOfMut::<U32>(mut count), nullPtr::<U8>())
     }
     if ok == 0 {
-        return statusFromError(lastError())
+        let error = lastError()
+        // ReadFile reports EOF as an error for a closed pipe.
+        if error == 38 || error == 109 {
+            return statusOk
+        }
+        return statusFromError(error)
     }
     ptrWrite::<USize>(outRead, USize.truncate(count))
     return statusOk
@@ -555,6 +687,7 @@ pkg fun writeHandle(
     data: CConstPointer<U8>,
     length: USize,
     outWritten: CPointer<USize>,
+    mode: WriteMode,
 ) -> I32 {
     if isNull::<USize>(outWritten) {
         return statusInvalidArgument
@@ -567,7 +700,7 @@ pkg fun writeHandle(
         return statusInvalidArgument
     }
     let nativeHandle = decodeWindowsHandle(handle)
-    return writeAllWindowsHandle(nativeHandle, data, length, outWritten)
+    return writeWindowsHandle(nativeHandle, data, length, outWritten, mode)
 }
 
 @Os(Windows)
@@ -584,6 +717,16 @@ pkg fun syncHandle(handle: U64) -> I32 {
 }
 
 @Os(Windows)
+pkg fun readStdin(buffer: CPointer<U8>, capacity: USize, outRead: CPointer<USize>) -> I32 {
+    let handle: CPointer<U8> = trust { cGetStdHandle(4294967286u32) }
+    let status = windowsStandardHandleStatus(handle)
+    if status != statusOk {
+        return status
+    }
+    return readHandle(encodeWindowsHandle(handle), buffer, capacity, outRead)
+}
+
+@Os(Windows)
 pkg fun writeStdout(data: CConstPointer<U8>, length: USize, outWritten: CPointer<USize>) -> I32 {
     if isNull::<USize>(outWritten) {
         return statusInvalidArgument
@@ -593,10 +736,11 @@ pkg fun writeStdout(data: CConstPointer<U8>, length: USize, outWritten: CPointer
         return statusInvalidArgument
     }
     let handle: CPointer<U8> = trust { cGetStdHandle(4294967285u32) }
-    if isInvalidWindowsHandle(handle) {
-        return statusFromError(lastError())
+    let status = windowsStandardHandleStatus(handle)
+    if status != statusOk {
+        return status
     }
-    return writeAllWindowsHandle(handle, data, length, outWritten)
+    return writeWindowsHandle(handle, data, length, outWritten, .All)
 }
 
 @Os(Windows)
@@ -609,8 +753,21 @@ pkg fun writeStderr(data: CConstPointer<U8>, length: USize, outWritten: CPointer
         return statusInvalidArgument
     }
     let handle: CPointer<U8> = trust { cGetStdHandle(4294967284u32) }
+    let status = windowsStandardHandleStatus(handle)
+    if status != statusOk {
+        return status
+    }
+    return writeWindowsHandle(handle, data, length, outWritten, .All)
+}
+
+@Os(Windows)
+fun windowsStandardHandleStatus(handle: CPointer<U8>) -> I32 {
+    if isNull::<U8>(handle) {
+        // GetStdHandle returns NULL for a process without a standard stream.
+        return statusClosed
+    }
     if isInvalidWindowsHandle(handle) {
         return statusFromError(lastError())
     }
-    return writeAllWindowsHandle(handle, data, length, outWritten)
+    return statusOk
 }

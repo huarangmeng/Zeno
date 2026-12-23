@@ -26,7 +26,8 @@ enum zeno_runtime_host_status {
   ZENO_RUNTIME_HOST_OUT_OF_MEMORY = 8,
   ZENO_RUNTIME_HOST_SPAWN_FAILED = 9,
   ZENO_RUNTIME_HOST_WAIT_FAILED = 10,
-  ZENO_RUNTIME_HOST_SYSTEM_ERROR = 11
+  ZENO_RUNTIME_HOST_SYSTEM_ERROR = 11,
+  ZENO_RUNTIME_HOST_WOULD_BLOCK = 12
 };
 
 /*
@@ -51,20 +52,52 @@ zeno_runtime_host_buffer_free(zeno_runtime_host_buffer *buffer)
 typedef struct zeno_runtime_file zeno_runtime_file;
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_io_write_stdout(zeno_runtime_bytes data,
-                            size_t *out_written) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.writeStdout");
+zeno_runtime_io_read_stdin(uint8_t *buffer, size_t capacity,
+                          size_t *out_read) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.readStdin");
+
+/*
+ * The host runtime lowers byte views as two scalar arguments. Declare those
+ * arguments explicitly: Win64 C passes the equivalent struct indirectly.
+ */
+ZENO_RUNTIME_API int32_t
+zeno_runtime_io_write_stdout_parts(
+    const uint8_t *data_data, size_t data_length, size_t *out_written)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.writeStdout");
+static inline int32_t
+zeno_runtime_io_write_stdout(
+    zeno_runtime_bytes data, size_t *out_written) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_io_write_stdout_parts(data.data, data.length, out_written);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_io_write_stderr(zeno_runtime_bytes data,
-                            size_t *out_written) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.writeStderr");
+zeno_runtime_io_write_stderr_parts(
+    const uint8_t *data_data, size_t data_length, size_t *out_written)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.writeStderr");
+static inline int32_t
+zeno_runtime_io_write_stderr(
+    zeno_runtime_bytes data, size_t *out_written) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_io_write_stderr_parts(data.data, data.length, out_written);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_io_file_open(zeno_runtime_bytes path,
-                         zeno_runtime_file **out_file) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileOpen");
+zeno_runtime_io_file_open_parts(
+    const uint8_t *path_data, size_t path_length, zeno_runtime_file **out_file)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileOpen");
+static inline int32_t
+zeno_runtime_io_file_open(
+    zeno_runtime_bytes path, zeno_runtime_file **out_file) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_io_file_open_parts(path.data, path.length, out_file);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_io_file_create(zeno_runtime_bytes path,
-                           zeno_runtime_file **out_file) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileCreate");
+zeno_runtime_io_file_create_parts(
+    const uint8_t *path_data, size_t path_length, zeno_runtime_file **out_file)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileCreate");
+static inline int32_t
+zeno_runtime_io_file_create(
+    zeno_runtime_bytes path, zeno_runtime_file **out_file) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_io_file_create_parts(path.data, path.length, out_file);
+}
 
 ZENO_RUNTIME_API int32_t
 zeno_runtime_io_file_read(zeno_runtime_file *file,
@@ -72,10 +105,16 @@ zeno_runtime_io_file_read(zeno_runtime_file *file,
                          size_t capacity,
                          size_t *out_read) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileRead");
 
+/* A successful file write may be short; out_written reports the progress. */
 ZENO_RUNTIME_API int32_t
-zeno_runtime_io_file_write(zeno_runtime_file *file,
-                          zeno_runtime_bytes data,
-                          size_t *out_written) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileWrite");
+zeno_runtime_io_file_write_parts(
+    zeno_runtime_file *file, const uint8_t *data_data, size_t data_length, size_t *out_written)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileWrite");
+static inline int32_t
+zeno_runtime_io_file_write(
+    zeno_runtime_file *file, zeno_runtime_bytes data, size_t *out_written) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_io_file_write_parts(file, data.data, data.length, out_written);
+}
 
 ZENO_RUNTIME_API int32_t
 zeno_runtime_io_file_flush(zeno_runtime_file *file) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileFlush");
@@ -118,56 +157,122 @@ typedef struct zeno_runtime_dir_list {
 } zeno_runtime_dir_list;
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_read_all(zeno_runtime_bytes path,
-                        zeno_runtime_host_buffer *out_bytes)
+zeno_runtime_fs_read_all_parts(
+    const uint8_t *path_data, size_t path_length, zeno_runtime_host_buffer *out_bytes)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.readAll");
+static inline int32_t
+zeno_runtime_fs_read_all(
+    zeno_runtime_bytes path, zeno_runtime_host_buffer *out_bytes) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_read_all_parts(path.data, path.length, out_bytes);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_write_all(zeno_runtime_bytes path,
-                         zeno_runtime_bytes data) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.writeAll");
+zeno_runtime_fs_write_all_parts(
+    const uint8_t *path_data, size_t path_length, const uint8_t *data_data, size_t data_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.writeAll");
+static inline int32_t
+zeno_runtime_fs_write_all(
+    zeno_runtime_bytes path, zeno_runtime_bytes data) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_write_all_parts(path.data, path.length, data.data, data.length);
+}
 
 /*
  * Writes data to a sibling temporary file in the same directory, flushes it,
  * and atomically renames over `path`. Cleans up the temporary file on error.
  */
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_write_atomic(zeno_runtime_bytes path,
-                            zeno_runtime_bytes data) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.writeAtomic");
+zeno_runtime_fs_write_atomic_parts(
+    const uint8_t *path_data, size_t path_length, const uint8_t *data_data, size_t data_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.writeAtomic");
+static inline int32_t
+zeno_runtime_fs_write_atomic(
+    zeno_runtime_bytes path, zeno_runtime_bytes data) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_write_atomic_parts(path.data, path.length, data.data, data.length);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_create_dir_all(zeno_runtime_bytes path) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.createDirAll");
+zeno_runtime_fs_create_dir_all_parts(
+    const uint8_t *path_data, size_t path_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.createDirAll");
+static inline int32_t
+zeno_runtime_fs_create_dir_all(
+    zeno_runtime_bytes path) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_create_dir_all_parts(path.data, path.length);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_remove_file(zeno_runtime_bytes path) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.removeFile");
+zeno_runtime_fs_remove_file_parts(
+    const uint8_t *path_data, size_t path_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.removeFile");
+static inline int32_t
+zeno_runtime_fs_remove_file(
+    zeno_runtime_bytes path) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_remove_file_parts(path.data, path.length);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_remove_dir_all(zeno_runtime_bytes path) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.removeDirAll");
+zeno_runtime_fs_remove_dir_all_parts(
+    const uint8_t *path_data, size_t path_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.removeDirAll");
+static inline int32_t
+zeno_runtime_fs_remove_dir_all(
+    zeno_runtime_bytes path) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_remove_dir_all_parts(path.data, path.length);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_rename(zeno_runtime_bytes from_path,
-                      zeno_runtime_bytes to_path) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.rename");
+zeno_runtime_fs_rename_parts(
+    const uint8_t *from_path_data, size_t from_path_length, const uint8_t *to_path_data, size_t to_path_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.rename");
+static inline int32_t
+zeno_runtime_fs_rename(
+    zeno_runtime_bytes from_path, zeno_runtime_bytes to_path) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_rename_parts(from_path.data, from_path.length, to_path.data, to_path.length);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_exists(zeno_runtime_bytes path,
-                      int32_t *out_exists) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.exists");
+zeno_runtime_fs_exists_parts(
+    const uint8_t *path_data, size_t path_length, int32_t *out_exists)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.exists");
+static inline int32_t
+zeno_runtime_fs_exists(
+    zeno_runtime_bytes path, int32_t *out_exists) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_exists_parts(path.data, path.length, out_exists);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_metadata(zeno_runtime_bytes path,
-                        zeno_runtime_file_metadata *out_metadata)
+zeno_runtime_fs_metadata_parts(
+    const uint8_t *path_data, size_t path_length, zeno_runtime_file_metadata *out_metadata)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.metadata");
+static inline int32_t
+zeno_runtime_fs_metadata(
+    zeno_runtime_bytes path, zeno_runtime_file_metadata *out_metadata) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_metadata_parts(path.data, path.length, out_metadata);
+}
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_canonicalize(zeno_runtime_bytes path,
-                            zeno_runtime_host_buffer *out_path)
+zeno_runtime_fs_canonicalize_parts(
+    const uint8_t *path_data, size_t path_length, zeno_runtime_host_buffer *out_path)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.canonicalize");
+static inline int32_t
+zeno_runtime_fs_canonicalize(
+    zeno_runtime_bytes path, zeno_runtime_host_buffer *out_path) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_canonicalize_parts(path.data, path.length, out_path);
+}
 
 /*
  * Lists direct children of `path` (excluding `.` and `..`), deterministically
  * sorted by UTF-8 byte order of `entry.name`.
  */
 ZENO_RUNTIME_API int32_t
-zeno_runtime_fs_read_dir(zeno_runtime_bytes path,
-                        zeno_runtime_dir_list *out_list) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.readDir");
+zeno_runtime_fs_read_dir_parts(
+    const uint8_t *path_data, size_t path_length, zeno_runtime_dir_list *out_list)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.readDir");
+static inline int32_t
+zeno_runtime_fs_read_dir(
+    zeno_runtime_bytes path, zeno_runtime_dir_list *out_list) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_read_dir_parts(path.data, path.length, out_list);
+}
 
 ZENO_RUNTIME_API void
 zeno_runtime_fs_dir_list_free(zeno_runtime_dir_list *list) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.dirListFree");
@@ -192,9 +297,14 @@ zeno_runtime_env_argv_at(size_t index,
                         zeno_runtime_bytes *out_arg) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.env.argvAt");
 
 ZENO_RUNTIME_API int32_t
-zeno_runtime_env_get_var(zeno_runtime_bytes name,
-                        zeno_runtime_host_buffer *out_value,
-                        int32_t *out_found) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.env.getVar");
+zeno_runtime_env_get_var_parts(
+    const uint8_t *name_data, size_t name_length, zeno_runtime_host_buffer *out_value, int32_t *out_found)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.env.getVar");
+static inline int32_t
+zeno_runtime_env_get_var(
+    zeno_runtime_bytes name, zeno_runtime_host_buffer *out_value, int32_t *out_found) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_env_get_var_parts(name.data, name.length, out_value, out_found);
+}
 
 ZENO_RUNTIME_API int32_t
 zeno_runtime_env_current_dir(zeno_runtime_host_buffer *out_path)

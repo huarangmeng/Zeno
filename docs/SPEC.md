@@ -33,7 +33,7 @@ pub fun translate(mut point: Point, offset: Point) {
 
 `let` 绑定深不可变：初始化后不能改写，也不能对它或它的任何部分取 `mut` 访问。`var` 可以改写和取 `mut` 访问。延迟初始化需要显式类型和逐路径证明。`const` 保存编译期值，`static` 具有地址身份且初值可静态物化。只有 `const fun` 或指定内建操作可以在必需的编译期上下文中求值，见 [编译期规则](COMPTIME.md)。
 
-基础类型包括 `Bool`、`Char`、`I8/I16/I32/I64/ISize`、`U8/U16/U32/U64/USize`、`F32/F64`、`Unit`、`Never`。`Char` 表示 Unicode 标量值。`Never` 表示没有正常返回路径。无上下文的整数和浮点字面量分别默认为 `I32` 和 `F64`。有上下文的字面量须在范围内，变量不做隐式数值转换。
+基础类型包括 `Bool`、`Char`、`I8/I16/I32/I64/ISize`、`U8/U16/U32/U64/USize`、`F32/F64`、`Unit`、`Never`。`Char` 表示 Unicode 标量值。`Never` 表示没有正常返回路径。无上下文的整数和浮点字面量分别默认为 `I32` 和 `F64`；无上下文时可用 `f32` 后缀选择 `F32`。浮点字面量直接舍入到目标精度，正好居中时取偶数，舍入为无穷时报告错误。有上下文的字面量须在范围内，变量不做隐式数值转换。
 
 整数 `+`、`-`、`*`、一元负号、除法、取余和移位默认检查：溢出、除零、有符号最小值除以负一和非法移位进入 panic，Dev 与 Release 行为一致。需要按位宽回绕时写 `+%`、`-%`、`*%`（及对应的 `+%=` 等），饱和运算用 `saturatingAdd` 等方法，带结果检查用 `checkedAdd` 等返回 `Option` 的方法。必需常量求值中确定的溢出报错。`@NoPanic` 函数里的普通算术须能按 [事实系统](CONTRACTS.md) 证明不溢出，否则改用回绕或显式检查的形式。`as` 只允许无损转换，窄化使用 `U8.fromChecked(n)`、`U8.truncate(n)` 或 `U8.saturate(n)` 明确策略。
 
@@ -124,13 +124,20 @@ pub fun relay(mut out: dyn Writer, data: Bytes) -> Result<USize, WriteError> {
 
 `interface` 定义约束，可以包含带默认实现的方法和关联类型 `type Item`。`impl Writer for File` 声明实现，`impl File` 声明固有方法。`Self` 指当前具体类型，`Self.Item` 与 `T.Item` 引用关联类型。实现遵守接口每个方法的访问、效果、来源和契约承诺。接口名只用于约束、组合、实现或显式 `dyn`。
 
+省略记录字面量的类型实参时，可使用同一记录类型的预期类型。其余没有默认值的类型实参由字段或更新基值推断；无法确定类型时须显式写出实参。
+常量实参也是类型的一部分：例如 `Tagged<3>` 与 `Tagged<4>` 是不同的类型，即使字段和布局相同。
+常量字面量实参须匹配形参声明的类型；整数须落在该类型的范围内。当前显式常量实参支持字面量，也可写成 `Tag<{-128}>`；花括号内的普通常量运算尚未实现，编译器会报告 `E0803`。
+
 - `W: Writer` 要求静态派发。多处复用 `W` 表示同一类型。泛型定义只使用约束授予的能力。多个约束写作 `F: OnceFn<fun() -> T> + Send`，效果约束 `NoAlloc`、`NoPanic`、`NoBlock`、`Pure` 也可作为约束出现。`const N: USize` 表示常量参数。类型参数可带默认值，如 `Vec<T, A: Allocator = GlobalAllocator>`。表达式中显式类型实参写作 `sizeOf::<T>()` 或 `Vec::<U8>.withCapacity(16)`。
 - `dyn Writer` 是不定长接口类型，不作为独立按值变量或一般视图类型使用，仅允许出现在借用参数（`writer: dyn Writer`、`mut writer: dyn Writer`）、借用返回位（`-> [mut] dyn Writer from ...`）以及堆拥有者 `Box<dyn Writer>`、`Shared<dyn Writer>` 中。实参传给 `dyn` 参数时隐式转换，不分配。`Box<dyn Writer>` 和 `Shared<dyn Writer>` 装箱时要求具体类型满足 `Escapable`，因此自身可逸出。动态方法只允许 `self` 或 `mut self`、固定 ABI、无方法泛型、接收者之外不依赖具体 `Self`。
 - 函数类型写作 `fun(T, mut U, move V) -> R`，参数访问方式属于类型。函数类型的返回值不能引用其参数，除非写出 `from`。`Fn<S>`、`MutFn<S>`、`OnceFn<S>` 以函数类型 `S` 为参数，分别表示闭包环境可被只读、可写或消费地调用，如 `F: MutFn<fun(mut T) -> R>`。
 - 闭包写作 `|x| x + 1` 或 `|mut x: T| [move work, bias] { ... }`。参数可带 `mut` 或 `move`。可选的捕获列表逐个指定变量：`move name` 移动捕获，`name` 借用捕获。未列出的捕获按实际使用借用。借用捕获的闭包是视图。非逃逸闭包不分配，逃逸须有明确的拥有者。并发调用另受 [并发规则](CONCURRENCY.md) 约束。
 - 运算符对应固定接口：`==`、`!=` 对应 `Eq`，`<`、`<=`、`>`、`>=` 对应 `Ord`，`+`、`-`、`*`、`/`、`%` 和一元 `-` 对应 `Add`、`Sub`、`Mul`、`Div`、`Rem`、`Neg`。位运算和回绕运算只用于内建整数，下标只用于内建容器。`@Derive(Eq, Ord, Hash, Clone, Debug)` 由编译器为结构体和枚举生成对应实现，只支持这一组固定接口，不提供通用宏。
+- `Copy` 类型满足 `Clone`，无显式或派生实现时按值复制。派生的 `Clone` 逐字段克隆结构体、逐项克隆元组和数组，对枚举只克隆当前变体的载荷。字段的显式 `Clone` 实现优先于直接复制。非 `Copy` 字段必须有可用的 `Clone` 实现；带自定义析构器的类型必须显式实现 `Clone`，以决定如何复制自己管理的资源。
 
 ## 6. 字符串插值
+
+当前编译器在生成代码时以 `E9004` 拒绝含插值的字面量；以下是插值的规范行为。普通文本和字面花括号 `{{`、`}}` 不受此限制。直接调用自动派生的 `Debug.debug` 目前报告 `E9008`；基础类型和显式 `Debug` 实现可直接调用。
 
 ```zeno
 use std.io

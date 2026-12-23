@@ -4,6 +4,13 @@
 //! Containers parameterized by [ArenaRef] are view types bound to their parent
 //! [ArenaAllocator] scope.
 
+use core.ffi.CPointer
+use core.mem.{alignOf, sizeOf}
+use core.raw.{
+    atomicCompareExchangeU64, atomicLoadU64, isNull, ptrAdd, ptrAddr, ptrAsConst, ptrCast,
+    ptrReadMut, ptrWrite,
+}
+
 /// Size and alignment requirements for a memory allocation.
 ///
 /// A valid layout has a non-zero power-of-two `align` and a `size` that does not
@@ -28,8 +35,35 @@ pub copy enum AllocError {
 
 /// Owned token for a raw memory block returned by [Allocator.allocate].
 ///
-/// Must be released via [Allocator.deallocate] on the originating allocator with the same [Layout].
-pub struct Allocation {}
+/// Consume via [Allocator.deallocate] when finished. Dropping a global or page block also releases it.
+pub struct Allocation {
+    pointer: CPointer<U8>
+    release: AllocationRelease
+}
+
+copy enum AllocationRelease {
+    Arena
+    Global(Layout)
+    Pages
+}
+
+impl Allocation {
+    /// Returns the address of the uninitialized block. It expires on deallocation or arena destruction.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun address(self) -> USize {
+        return ptrAddr::<U8>(self.pointer)
+    }
+
+    destroy {
+        match self.release {
+            .Global(layout) => trust {
+                deallocateGlobal(self.pointer, layout.size, layout.align)
+            }
+            .Pages => trust { deallocatePages(self.pointer) }
+            .Arena => {}
+        }
+    }
+}
 
 /// Interface implemented by memory allocator handles.
 ///
@@ -50,30 +84,168 @@ pub interface Allocator {
 /// Process-wide global allocator handle. Satisfies `Copy`, `Send`, `Sync`, and `Escapable`.
 pub copy struct GlobalAllocator {}
 
-/// Page-granular system memory allocator handle. Satisfies `Escapable`.
+/// Allocates a separate virtual memory mapping per block. Satisfies `Escapable`.
 pub copy struct PageAllocator {}
 
-/// Allocator handle bound to the current thread. Satisfies `Escapable`, not `Send`.
+/// Reserved for a future thread-local allocator. Does not implement [Allocator].
 pub copy struct ThreadLocalAllocator {}
 
 /// Bump-allocated memory region that frees all allocations at once when destroyed.
-pub struct ArenaAllocator {}
+pub type ArenaAllocator = ArenaRegion
+
+/// Storage owner behind [ArenaAllocator].
+pub struct ArenaRegion {
+    state: CPointer<U64>
+}
 
 /// Borrowed allocator handle referencing an [ArenaAllocator].
 ///
 /// Any container created with `ArenaRef` becomes a view type and cannot outlive the arena.
-pub copy view struct ArenaRef {}
+pub type ArenaRef = ArenaHandle
 
-impl ArenaAllocator {
-    /// Creates a new arena with at least `capacity` bytes reserved.
-    pub fun withCapacity(capacity: USize) -> Result<ArenaAllocator, AllocError>
+/// Borrowed handle behind [ArenaRef].
+pub copy view struct ArenaHandle {
+    state: CPointer<U64>
+}
+
+// The first word is the atomic cursor; the second word is immutable payload capacity.
+const arenaHeaderSize: USize = 2 * sizeOf::<U64>()
+
+impl ArenaRegion {
+    /// Creates a fixed-capacity arena. Padding for each request counts toward capacity.
+    pub fun withCapacity(capacity: USize) -> Result<ArenaAllocator, AllocError> {
+        let size = capacity +% arenaHeaderSize
+        if size < capacity {
+            return Err(.TooLarge)
+        }
+        if hostAllocationOverflows(Layout { size: size, align: alignOf::<U64>() }) {
+            return Err(.TooLarge)
+        }
+        trust {
+            let block = allocateGlobal(size, alignOf::<U64>())
+            if isNull::<U8>(block) {
+                return Err(.OutOfMemory)
+            }
+            let state = ptrCast::<U8, U64>(block)
+            ptrWrite::<U64>(state, 0)
+            ptrWrite::<U64>(ptrAdd::<U64>(state, 1), capacity as U64)
+            return Ok(ArenaRegion { state: state })
+        }
+    }
 
     /// Returns a borrowed [ArenaRef] handle tied to `self`.
     @Pure @NoAlloc @NoPanic @Total
-    pub fun handle(self) -> ArenaRef
+    pub fun handle(self) -> ArenaRef from self {
+        return ArenaHandle { state: self.state }
+    }
+
+    destroy {
+        trust {
+            let capacity = ptrReadMut::<U64>(ptrAdd::<U64>(self.state, 1)) as USize
+            deallocateGlobal(ptrCast::<U64, U8>(self.state), capacity +% arenaHeaderSize, alignOf::<U64>())
+        }
+    }
 }
 
-impl Allocator for GlobalAllocator {}
-impl Allocator for PageAllocator {}
-impl Allocator for ThreadLocalAllocator {}
-impl Allocator for ArenaRef {}
+@Export("runtime.alloc.allocate") @May(Alloc, State)
+trust extern "C" fun allocateGlobal(size: USize, align: USize) -> CPointer<U8>
+
+@Export("runtime.alloc.deallocate") @May(State) @NoPanic
+trust extern "C" fun deallocateGlobal(pointer: CPointer<U8>, size: USize, align: USize)
+
+@Export("runtime.alloc.allocatePages") @May(Alloc, State)
+trust extern "C" fun allocatePages(size: USize, align: USize) -> CPointer<U8>
+
+@Export("runtime.alloc.deallocatePages") @May(State) @NoPanic
+trust extern "C" fun deallocatePages(pointer: CPointer<U8>)
+
+// Both host allocation entry points use runtime.alloc.AllocationHeader
+// (a pointer followed by a USize) and reserve up to alignment - 1 padding bytes.
+fun hostAllocationOverflows(layout: Layout) -> Bool {
+    let headerSize = sizeOf::<(CPointer<U8>, USize)>()
+    let headerAlign = alignOf::<(CPointer<U8>, USize)>()
+    let align = if layout.align < headerAlign { headerAlign } else { layout.align }
+    let padding = align -% 1
+    let overhead = headerSize +% padding
+    let payload = if layout.size == 0 { 1 as USize } else { layout.size }
+    return overhead < headerSize || payload +% overhead < payload
+}
+
+impl Allocator for GlobalAllocator {
+    pub fun allocate(self, layout: Layout) -> Result<Allocation, AllocError> {
+        if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
+            return Err(.InvalidLayout)
+        }
+        if hostAllocationOverflows(layout) {
+            return Err(.TooLarge)
+        }
+        trust {
+            let pointer: CPointer<U8> = allocateGlobal(layout.size, layout.align)
+            if isNull::<U8>(pointer) {
+                return Err(.OutOfMemory)
+            }
+            return Ok(Allocation { pointer: pointer, release: .Global(layout) })
+        }
+    }
+
+    @NoPanic
+    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
+}
+impl Allocator for PageAllocator {
+    pub fun allocate(self, layout: Layout) -> Result<Allocation, AllocError> {
+        if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
+            return Err(.InvalidLayout)
+        }
+        if hostAllocationOverflows(layout) {
+            return Err(.TooLarge)
+        }
+        trust {
+            let pointer: CPointer<U8> = allocatePages(layout.size, layout.align)
+            if isNull::<U8>(pointer) {
+                return Err(.OutOfMemory)
+            }
+            return Ok(Allocation { pointer: pointer, release: .Pages })
+        }
+    }
+
+    @NoPanic
+    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
+}
+impl Allocator for ArenaHandle {
+    pub fun allocate(self, layout: Layout) -> Result<Allocation, AllocError> {
+        if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
+            return Err(.InvalidLayout)
+        }
+        let mask = layout.align -% 1
+        if layout.size +% mask < layout.size {
+            return Err(.TooLarge)
+        }
+        var size = layout.size
+        if size == 0 {
+            size = 1
+        }
+        trust {
+            let data = ptrAdd::<U8>(ptrCast::<U64, U8>(self.state), arenaHeaderSize)
+            let capacity = ptrReadMut::<U64>(ptrAdd::<U64>(self.state, 1)) as USize
+            var cursor = atomicLoadU64(ptrAsConst::<U64>(self.state))
+            loop {
+                // Compute padding from the actual address to support over-aligned layouts.
+                let offset = cursor as USize
+                let padding = (0 -% (ptrAddr::<U8>(data) +% offset)) & mask
+                let start = offset +% padding
+                let end = start +% size
+                if start < offset || end < start || end > capacity {
+                    return Err(.OutOfMemory)
+                }
+                let (exchanged, observed) = atomicCompareExchangeU64(self.state, cursor, end as U64)
+                if exchanged {
+                    return Ok(Allocation { pointer: ptrAdd::<U8>(data, start), release: .Arena })
+                }
+                cursor = observed
+            }
+        }
+    }
+
+    @NoPanic
+    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
+}

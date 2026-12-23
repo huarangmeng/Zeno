@@ -14,13 +14,71 @@
 #include <string>
 #include <type_traits>
 
+#if defined(__APPLE__)
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#endif
+
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+static thread_local int injectedSyncError;
+static thread_local unsigned injectedSyncCalls;
+static thread_local bool expectPrivateSyncDescriptor;
+
+#if defined(__APPLE__)
+static std::mutex launchTestMutex;
+static std::condition_variable launchTestEvent;
+static bool firstPipePending;
+static bool releaseFirstPipe;
+static bool secondLaunchStarted;
+static bool secondPipeEntered;
+static thread_local int launchTestRole;
+
+extern "C" int pipe(int fds[2]) {
+  const auto realPipe = reinterpret_cast<int (*)(int *)>(::dlsym(RTLD_NEXT, "pipe"));
+  assert(realPipe != nullptr);
+  const int result = realPipe(fds);
+  if (result == 0 && launchTestRole != 0) {
+    std::unique_lock lock(launchTestMutex);
+    if (launchTestRole == 1) {
+      firstPipePending = true;
+      launchTestEvent.notify_all();
+      launchTestEvent.wait(lock, [] { return releaseFirstPipe; });
+    } else {
+      secondPipeEntered = true;
+      launchTestEvent.notify_all();
+    }
+    launchTestRole = 0;
+  }
+  return result;
+}
+#endif
+
+extern "C" int fsync(int fd) {
+  if (expectPrivateSyncDescriptor) {
+    const int flags = ::fcntl(fd, F_GETFD);
+    assert(flags >= 0 && (flags & FD_CLOEXEC) != 0);
+  }
+  if (injectedSyncError != 0) {
+    ++injectedSyncCalls;
+    errno = injectedSyncError;
+    injectedSyncError = 0;
+    return -1;
+  }
+  const auto realSync = reinterpret_cast<int (*)(int)>(::dlsym(RTLD_NEXT, "fsync"));
+  assert(realSync != nullptr);
+  return realSync(fd);
+}
 
 static_assert(ZENO_RUNTIME_HOST_OS_ABI_VERSION == 1u);
 static_assert(std::is_standard_layout_v<zeno_runtime_host_buffer>);
@@ -118,6 +176,41 @@ void testBufferFree() {
   assertZeroedBuffer(buffer);
 }
 
+void testStandardInput() {
+  size_t count = 99;
+  assert(zeno_runtime_io_read_stdin(nullptr, 0, &count) == ZENO_RUNTIME_HOST_OK);
+  assert(count == 0);
+  assert(zeno_runtime_io_read_stdin(nullptr, 1, &count) ==
+         ZENO_RUNTIME_HOST_INVALID_ARGUMENT);
+
+  const int saved = ::dup(STDIN_FILENO);
+  int pipeEnds[2];
+  assert(::pipe(pipeEnds) == 0);
+  assert(::write(pipeEnds[1], "abc", 3) == 3);
+  assert(::close(pipeEnds[1]) == 0);
+  if (pipeEnds[0] != STDIN_FILENO) {
+    assert(::dup2(pipeEnds[0], STDIN_FILENO) == STDIN_FILENO);
+    assert(::close(pipeEnds[0]) == 0);
+  }
+  uint8_t bytes[2];
+  assert(zeno_runtime_io_read_stdin(bytes, sizeof(bytes), &count) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(count == 2 && bytes[0] == 'a' && bytes[1] == 'b');
+  assert(zeno_runtime_io_read_stdin(bytes, sizeof(bytes), &count) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(count == 1 && bytes[0] == 'c');
+  assert(zeno_runtime_io_read_stdin(bytes, sizeof(bytes), &count) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(count == 0);
+  assert(::close(STDIN_FILENO) == 0);
+  assert(zeno_runtime_io_read_stdin(bytes, sizeof(bytes), &count) ==
+         ZENO_RUNTIME_HOST_CLOSED);
+  if (saved >= 0) {
+    assert(::dup2(saved, STDIN_FILENO) == STDIN_FILENO);
+    assert(::close(saved) == 0);
+  }
+}
+
 void testConsole() {
   const zeno_runtime_bytes empty{nullptr, 0};
   size_t written = 99;
@@ -150,6 +243,52 @@ void testConsole() {
   assert(written == sizeof(message) - 1);
 }
 
+void testBrokenOutputPreservesSignalState() {
+  const pid_t child = ::fork();
+  assert(child >= 0);
+  if (child == 0) {
+    int pipeFds[2];
+    assert(::pipe(pipeFds) == 0);
+    assert(::close(pipeFds[0]) == 0);
+    assert(::dup2(pipeFds[1], STDOUT_FILENO) == STDOUT_FILENO);
+    assert(::close(pipeFds[1]) == 0);
+
+    struct sigaction action{};
+    assert(sigemptyset(&action.sa_mask) == 0);
+    action.sa_handler = SIG_DFL;
+    assert(::sigaction(SIGPIPE, &action, nullptr) == 0);
+    sigset_t mask, pending, current;
+    assert(sigemptyset(&mask) == 0);
+    assert(sigaddset(&mask, SIGPIPE) == 0);
+    assert(sigaddset(&mask, SIGUSR1) == 0);
+    assert(::sigprocmask(SIG_BLOCK, &mask, nullptr) == 0);
+    assert(::raise(SIGPIPE) == 0);
+
+    size_t written = 99;
+    assert(zeno_runtime_io_write_stdout(byteView("out"), &written) ==
+           ZENO_RUNTIME_HOST_CLOSED);
+    assert(written == 0);
+    assert(::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1);
+    assert(::sigprocmask(SIG_BLOCK, nullptr, &current) == 0);
+    assert(sigismember(&current, SIGPIPE) == 1);
+    assert(sigismember(&current, SIGUSR1) == 1);
+
+    action.sa_handler = SIG_IGN;
+    assert(::sigaction(SIGPIPE, &action, nullptr) == 0);
+    assert(::sigprocmask(SIG_UNBLOCK, &mask, nullptr) == 0);
+    assert(zeno_runtime_io_write_stdout(byteView("out"), &written) ==
+           ZENO_RUNTIME_HOST_CLOSED);
+    assert(::sigprocmask(SIG_BLOCK, nullptr, &current) == 0);
+    assert(sigismember(&current, SIGPIPE) == 0);
+    assert(::sigaction(SIGPIPE, nullptr, &action) == 0);
+    assert(action.sa_handler == SIG_IGN);
+    ::_exit(0);
+  }
+  int status = 0;
+  assert(::waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 void testFileIo(const std::string &root) {
   const std::string path = joinPath(root, "io.txt");
   const std::string missing = joinPath(root, "io-missing.txt");
@@ -173,9 +312,19 @@ void testFileIo(const std::string &root) {
   assert(zeno_runtime_io_file_create(byteView(path), nullptr) ==
          ZENO_RUNTIME_HOST_INVALID_ARGUMENT);
 
-  assert(zeno_runtime_io_file_create(byteView(path), &file) ==
-         ZENO_RUNTIME_HOST_OK);
+  // In this single-threaded test the next open reuses the lowest free fd.
+  const int expectedFd = ::open("/dev/null", O_RDONLY);
+  assert(expectedFd >= 0 && ::close(expectedFd) == 0);
+  const mode_t previousMask = ::umask(0027);
+  const auto createStatus = zeno_runtime_io_file_create(byteView(path), &file);
+  ::umask(previousMask);
+  assert(createStatus == ZENO_RUNTIME_HOST_OK);
   assert(file != nullptr);
+  struct stat created{};
+  assert(::stat(path.c_str(), &created) == 0);
+  assert((created.st_mode & 0777) == 0640);
+  const int writeFlags = ::fcntl(expectedFd, F_GETFD);
+  assert(writeFlags >= 0 && (writeFlags & FD_CLOEXEC) != 0);
   const std::string payload = "hello file io";
   size_t written = 0;
   assert(zeno_runtime_io_file_write(file, byteView(payload), &written) ==
@@ -206,6 +355,8 @@ void testFileIo(const std::string &root) {
   assert(zeno_runtime_io_file_open(byteView(path), &file) ==
          ZENO_RUNTIME_HOST_OK);
   assert(file != nullptr);
+  const int readFlags = ::fcntl(expectedFd, F_GETFD);
+  assert(readFlags >= 0 && (readFlags & FD_CLOEXEC) != 0);
   uint8_t chunk[64]{};
   size_t readCount = 0;
   assert(zeno_runtime_io_file_read(file, chunk, 4, &readCount) ==
@@ -559,6 +710,55 @@ void testFilesystem(const std::string &root) {
              byteView(joinPath(atomicDirectory, "missing/deep/file")),
              byteView("x")) == ZENO_RUNTIME_HOST_NOT_FOUND);
   assert(countEntries(atomicDirectory) == initialAtomicEntries);
+  assert(zeno_runtime_fs_write_all(byteView(atomicTarget), byteView("old")) ==
+         ZENO_RUNTIME_HOST_OK);
+  const pid_t failedWriter = ::fork();
+  assert(failedWriter >= 0);
+  if (failedWriter == 0) {
+    struct rlimit limit{};
+    if (::getrlimit(RLIMIT_FSIZE, &limit) != 0 || limit.rlim_max < 3 ||
+        ::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) {
+      ::_exit(2);
+    }
+    limit.rlim_cur = 3;
+    if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+      ::_exit(2);
+    }
+    const auto status = zeno_runtime_fs_write_atomic(
+        byteView(atomicTarget), byteView("replacement"));
+    ::_exit(status == ZENO_RUNTIME_HOST_SYSTEM_ERROR ? 0 : 1);
+  }
+  int failedWriterStatus = 0;
+  assert(::waitpid(failedWriter, &failedWriterStatus, 0) == failedWriter);
+  assert(WIFEXITED(failedWriterStatus) && WEXITSTATUS(failedWriterStatus) == 0);
+  assert(zeno_runtime_fs_read_all(byteView(atomicTarget), &buffer) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(textOf(buffer) == "old");
+  zeno_runtime_host_buffer_free(&buffer);
+  assert(countEntries(atomicDirectory) == initialAtomicEntries);
+
+  injectedSyncError = EIO;
+  expectPrivateSyncDescriptor = true;
+  assert(zeno_runtime_fs_write_atomic(byteView(atomicTarget), byteView("new")) ==
+         ZENO_RUNTIME_HOST_SYSTEM_ERROR);
+  assert(injectedSyncCalls == 1 && injectedSyncError == 0);
+  assert(countEntries(atomicDirectory) == initialAtomicEntries);
+  assert(zeno_runtime_fs_read_all(byteView(atomicTarget), &buffer) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(textOf(buffer) == "old");
+  zeno_runtime_host_buffer_free(&buffer);
+
+  injectedSyncError = EINTR;
+  assert(zeno_runtime_fs_write_atomic(byteView(atomicTarget), byteView("new")) ==
+         ZENO_RUNTIME_HOST_OK);
+  expectPrivateSyncDescriptor = false;
+  assert(injectedSyncCalls == 2 && injectedSyncError == 0);
+  assert(countEntries(atomicDirectory) == initialAtomicEntries);
+  assert(zeno_runtime_fs_read_all(byteView(atomicTarget), &buffer) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(textOf(buffer) == "new");
+  zeno_runtime_host_buffer_free(&buffer);
+
   const std::string atomicDirectoryTarget = joinPath(atomicDirectory, "asdir");
   assert(zeno_runtime_fs_create_dir_all(byteView(atomicDirectoryTarget)) ==
          ZENO_RUNTIME_HOST_OK);
@@ -755,6 +955,92 @@ void assertZeroResult(const zeno_runtime_proc_result &result) {
   assert(result.reserved == 0);
   assertZeroedBuffer(result.stdout_bytes);
   assertZeroedBuffer(result.stderr_bytes);
+}
+
+#if defined(__APPLE__)
+void testConcurrentProcessPipeSetup() {
+  const auto run = [](int role) {
+    launchTestRole = role;
+    if (role == 2) {
+      std::lock_guard lock(launchTestMutex);
+      secondLaunchStarted = true;
+      launchTestEvent.notify_all();
+    }
+    const auto command = makeCommand("/usr/bin/true");
+    zeno_runtime_proc_result result{};
+    assert(zeno_runtime_proc_run(&command, &result) == ZENO_RUNTIME_HOST_OK);
+    assert(result.exit_code == 0);
+    zeno_runtime_proc_result_free(&result);
+  };
+  std::thread first(run, 1);
+  std::unique_lock lock(launchTestMutex);
+  assert(launchTestEvent.wait_for(lock, std::chrono::seconds(5),
+                                  [] { return firstPipePending; }));
+  std::thread second(run, 2);
+  assert(launchTestEvent.wait_for(lock, std::chrono::seconds(5),
+                                  [] { return secondLaunchStarted; }));
+  // The first pipe is open but its close-on-exec flags have not been set.
+  // A concurrent launch must not reach its pipe setup during this window.
+  const bool overlapped = launchTestEvent.wait_for(
+      lock, std::chrono::milliseconds(500), [] { return secondPipeEntered; });
+  releaseFirstPipe = true;
+  lock.unlock();
+  launchTestEvent.notify_all();
+  first.join();
+  second.join();
+  assert(secondPipeEntered && !overlapped);
+}
+#endif
+
+void testProcessWithClosedStandardDescriptors() {
+  for (unsigned closed = 1; closed < 8; ++closed) {
+    const pid_t child = ::fork();
+    assert(child >= 0);
+    if (child == 0) {
+      for (int fd = 0; fd < 3; ++fd) {
+        if ((closed & (1u << fd)) != 0) {
+          ::close(fd);
+        }
+      }
+      const zeno_runtime_bytes args[] = {
+          byteView("-c"), byteView("printf stdout; printf stderr >&2")};
+      auto command = makeCommand("/bin/sh");
+      command.args = args;
+      command.arg_count = 2;
+      command.capture_output = 1;
+      zeno_runtime_proc_result result{};
+      if (zeno_runtime_proc_run(&command, &result) != ZENO_RUNTIME_HOST_OK ||
+          result.exit_code != 0 || textOf(result.stdout_bytes) != "stdout" ||
+          textOf(result.stderr_bytes) != "stderr") {
+        ::_exit(1);
+      }
+      zeno_runtime_proc_result_free(&result);
+
+      command = makeCommand("/zeno-smoke-executable-does-not-exist");
+      command.capture_output = 1;
+      if (zeno_runtime_proc_run(&command, &result) != ZENO_RUNTIME_HOST_NOT_FOUND) {
+        ::_exit(2);
+      }
+      for (int fd = 0; fd < 3; ++fd) {
+        if ((closed & (1u << fd)) != 0 &&
+            (::fcntl(fd, F_GETFD) != -1 || errno != EBADF)) {
+          ::_exit(3);
+        }
+      }
+      ::_exit(0);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+      waited = ::waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    assert(waited == child);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      std::fprintf(stderr, "process with standard descriptor mask %u failed: %d\n",
+                   closed, status);
+      std::abort();
+    }
+  }
 }
 
 void testProcess(const std::string &root) {
@@ -980,6 +1266,45 @@ void testProcess(const std::string &root) {
     assertZeroResult(result);
   }
   {
+    const std::string work = joinPath(root, "child-path");
+    const std::string blocked = joinPath(work, "blocked");
+    const std::string bin = joinPath(work, "bin");
+    assert(::mkdir(work.c_str(), 0700) == 0);
+    assert(::mkdir(blocked.c_str(), 0700) == 0);
+    assert(::mkdir(bin.c_str(), 0700) == 0);
+    const std::string name = "zeno-path-child";
+    const std::string forbidden = joinPath(blocked, name);
+    assert(zeno_runtime_fs_write_all(byteView(forbidden), byteView("blocked")) ==
+           ZENO_RUNTIME_HOST_OK);
+    const std::string executable = joinPath(bin, name);
+    const std::string localExecutable = joinPath(work, name);
+    for (const auto &path : {executable, localExecutable}) {
+      assert(zeno_runtime_fs_write_all(byteView(path),
+                                      byteView("#!/bin/sh\nprintf child-path-ok\n")) ==
+             ZENO_RUNTIME_HOST_OK);
+      assert(::chmod(path.c_str(), 0700) == 0);
+    }
+    zeno_runtime_proc_env_entry overridePath[] = {
+        {byteView("PATH"), byteView("blocked:missing:bin")}};
+    zeno_runtime_proc_command command = makeCommand(name.c_str());
+    command.current_dir = byteView(work);
+    command.env_overrides = overridePath;
+    command.env_override_count = 1;
+    command.capture_output = 1;
+    for (const auto *path : {"blocked:missing:bin", "", "missing:"}) {
+      overridePath[0].value = byteView(path);
+      assert(zeno_runtime_proc_run(&command, &result) == ZENO_RUNTIME_HOST_OK);
+      assert(result.exit_code == 0);
+      assert(textOf(result.stdout_bytes) == "child-path-ok");
+      zeno_runtime_proc_result_free(&result);
+    }
+    overridePath[0].value = byteView("blocked:missing");
+    poisonResult(&result);
+    assert(zeno_runtime_proc_run(&command, &result) ==
+           ZENO_RUNTIME_HOST_PERMISSION_DENIED);
+    assertZeroResult(result);
+  }
+  {
     const zeno_runtime_bytes args[] = {byteView("-c"),
                                       byteView("printf path-ok")};
     zeno_runtime_proc_command command = makeCommand("sh");
@@ -1093,11 +1418,25 @@ void testTime() {
 int main() {
   testBufferFree();
   testConsole();
+  testBrokenOutputPreservesSignalState();
+  testStandardInput();
+  char *systemCwd = ::realpath(".", nullptr);
+  assert(systemCwd != nullptr);
+  zeno_runtime_host_buffer cwd{};
+  assert(zeno_runtime_fs_canonicalize(byteView("."), &cwd) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(textOf(cwd) == systemCwd);
+  zeno_runtime_host_buffer_free(&cwd);
+  std::free(systemCwd);
   const std::string root = makeSmokeRoot();
   testFileIo(root);
   testFilesystem(root);
   testEnvironment(root);
   testProcess(root);
+  testProcessWithClosedStandardDescriptors();
+#if defined(__APPLE__)
+  testConcurrentProcessPipeSetup();
+#endif
   testTime();
   assert(zeno_runtime_fs_remove_dir_all(byteView(root)) ==
          ZENO_RUNTIME_HOST_OK);

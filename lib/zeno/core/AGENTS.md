@@ -2,7 +2,7 @@
 
 `core`（`Zeno.toml`：`profile = "freestanding"`, `allocator.default = false`, `panic.strategy = "trap"`, `trust.threadSafety = true`）提供不依赖操作系统和堆分配的基础抽象、视图切片、纯算法与底层原语。
 
-## 模块清单一览（13 个 `.zn` 文件）
+## 模块职责
 
 | 文件 | 实现形态 | 核心导出与职责 |
 | --- | --- | --- |
@@ -13,7 +13,7 @@
 | `src/char.zn` | 纯 Zeno（少量声明） | `Char` Unicode/ASCII 分类编码；零分配数值解析 `parseI64`/`parseU64`/`parseU64Radix`/`parseUSize`/`parseF64` |
 | `src/hash.zn` | 纯 Zeno | 零分配 FIPS 180-4 `Sha256` 与 `Digest32`（用于缓存键与锁文件指纹） |
 | `src/format.zn` | 纯声明 | `FormatSink`、`Format`（字符串插值 `{x}`）、`Debug`（`{x:debug}`） |
-| `src/alloc.zn` | 纯声明 | `Layout`/`AllocError`/`Allocation`、`Allocator` 接口、`GlobalAllocator`、`ArenaAllocator`/`ArenaRef` |
+| `src/alloc.zn` | 纯 Zeno + 运行时 ABI | 分配契约和句柄；`GlobalAllocator` 校验布局后调用运行时；`ArenaAllocator` 管理固定区域，`ArenaRef` 以原子游标分配 |
 | `src/mem.zn` | 纯声明（编译器降级） | `sizeOf`/`alignOf`/`offsetOf`、`swap`/`replace`、`CachePadded<T>`、`Interior<T>` |
 | `src/panic.zn` | 纯声明 | `panic`/`oom` 入口与 `PanicInfo`/`SourceLocation`/`StackFrame`/`StackFrames` |
 | `src/ffi.zn` | 纯声明 | `CPointer<T>`/`CConstPointer<T>`/`CFunction<S>`/`CArray<T, N>`/`CStr`/`CHandle<T>`/`CBuffer<T>`/`CErrorCode` |
@@ -22,7 +22,7 @@
 
 ## 修改注意点
 
-1. **`freestanding` 铁律**：严禁引入堆分配、`alloc` 或 `std` 依赖。
+1. **`freestanding` 铁律**：禁止隐式堆分配以及依赖 `alloc` 或 `std`。显式调用 `GlobalAllocator` 的产物需要链接分配器运行时。
 2. **`core.raw` 改动**：`src/raw.zn` 的所有函数均在 `compiler/src/llvm/shimsRaw.zn` 与 `compiler/src/llvm/terminators.zn` 中直接降级为 LLVM 指令，增删函数必须同步后端，且注意不要破坏 `runtime/` 对这些原语的调用。
 3. **契约驱动优化与安全**：`slice.zn` 中 `len()`、`startsWith`、`dropFirst`、`at`/`atMut` 的 `@Requires`/`@Ensures` 被 `compiler/src/sema/effects.zn` 直接用于证明不越界与 `@NoPanic`。
 4. **快速测试**：`out/bootstrap/zeno test lib/zeno/core`（覆盖同级 `tests/` 下的 `charParse.zn`、`sha256.zn`、`textSlice.zn`、`sliceSort.zn`）或 `python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category package-tests --filter core`。

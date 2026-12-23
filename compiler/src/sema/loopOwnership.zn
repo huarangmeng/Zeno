@@ -1,0 +1,350 @@
+// Forward may-analysis for a local or field that can be moved inside a loop.
+use zeno.diag.Span
+use zeno.hir.{HirBodyId, HirExprId, HirExprKind, HirModule, HirPatternId, HirTypeKind, noHirBody, noHirExpr, noHirLocal, noHirPattern, nonnegativeIntegerValue}
+use zeno.sema.ownership.{addMovedField, containsField, fieldPlace}
+use zeno.sema.state.{LoopFieldMoves, MovedField}
+
+// A join is set union. Carried is distinguished from a move in the current
+// iteration so the ordinary forward check owns intra-iteration diagnostics.
+const available: U8 = 1
+const missing: U8 = 2
+const carried: U8 = 4
+
+struct Jumps {
+    breaks: U8
+    continues: U8
+}
+
+fun emptyJumps() -> Jumps {
+    return Jumps { breaks: 0, continues: 0 }
+}
+
+fun visitIteration(
+    hir: HirModule, body: HirBodyId, field: MovedField, entry: U8,
+    mut targets: Vec<Jumps>, mut reads: Vec<Span>,
+) -> (U8, U8) {
+    targets.push(emptyJumps())
+    let end = visitBody(hir, body, field, entry, mut targets, mut reads)
+    match targets.pop() {
+        Some(jumps) => return (end | jumps.continues, jumps.breaks)
+        None => return (end, 0)
+    }
+}
+
+pub struct LoopMoveResult {
+    pub reads: Vec<Span>
+    pub exits: Vec<MovedField>
+}
+
+pub fun analyzeLoopMoves(
+    hir: HirModule, kind: HirExprKind, condition: HirExprId, body: HirBodyId,
+    frame: LoopFieldMoves,
+) -> LoopMoveResult {
+    var reads = Vec::<Span>.empty()
+    var exits = Vec::<MovedField>.empty()
+    for i in 0..frame.candidates.len() {
+        let field = frame.candidates.at(i)
+        var entry = available
+        for j in 0..frame.entryMoves.len() {
+            let moved = frame.entryMoves.at(j)
+            if containsField(moved, field) && containsField(field, moved) {
+                entry = missing
+                break
+            }
+        }
+        var outerJumps = Vec::<Jumps>.empty()
+        let output = if kind == .For {
+            visitFor(hir, condition, body, field, entry, mut outerJumps, mut reads)
+        } else {
+            visitLoop(hir, kind, condition, body, field, entry, mut outerJumps, mut reads)
+        }
+        if (output & (carried | missing)) != 0 {
+            addMovedField(mut exits, field)
+        }
+    }
+    return LoopMoveResult { reads: move reads, exits: move exits }
+}
+
+fun onBackedge(state: U8) -> U8 {
+    return if (state & missing) != 0 { state | carried } else { state }
+}
+
+fun literalBool(hir: HirModule, id: HirExprId) -> Option<Bool> {
+    if id != noHirExpr {
+        let expr = hir.expr(id)
+        if expr.kind == .Literal && expr.literal.kind == .Bool {
+            return Some(expr.literal.boolValue)
+        }
+    }
+    return None
+}
+
+// Three denotes an unknown range or an iterator, which may be empty.
+fun forTripLimit(hir: HirModule, iterable: HirExprId) -> U8 {
+    if iterable == noHirExpr {
+        return 3
+    }
+    let range = hir.expr(iterable)
+    if range.kind != .Binary || (range.binaryOp != .RangeExclusive && range.binaryOp != .RangeInclusive) {
+        return 3
+    }
+    let start = hir.expr(range.lhs)
+    let end = hir.expr(range.rhs)
+    if start.kind != .Literal || end.kind != .Literal {
+        return 3
+    }
+    var distance: U64 = 0
+    if start.literal.kind == .Int && end.literal.kind == .Int {
+        if end.literal.intValue < start.literal.intValue {
+            return 0
+        }
+        let signedDistance = end.literal.intValue -% start.literal.intValue
+        if signedDistance == 0 {
+            distance = 0
+        } else if signedDistance == 1 {
+            distance = 1
+        } else {
+            distance = 2
+        }
+    } else {
+        let first = nonnegativeIntegerValue(start.literal)
+        let last = nonnegativeIntegerValue(end.literal)
+        match (first, last) {
+            (Some(a), Some(b)) => {
+                if b < a {
+                    return 0
+                }
+                distance = b - a
+            }
+            _ => return 3
+        }
+    }
+    if range.binaryOp == .RangeInclusive {
+        return if distance == 0 { 1 } else { 2 }
+    }
+    if distance == 0 {
+        return 0
+    }
+    return if distance == 1 { 1 } else { 2 }
+}
+
+fun visitLoop(
+    hir: HirModule, kind: HirExprKind, condition: HirExprId, body: HirBodyId,
+    field: MovedField, entry: U8, mut outerJumps: Vec<Jumps>, mut reads: Vec<Span>,
+) -> U8 {
+    let constantCondition = literalBool(hir, condition)
+    var header = entry
+    while true {
+        let bodyEntry = visitExpr(hir, condition, field, header, mut outerJumps, mut reads)
+        if constantCondition == Some(false) {
+            return bodyEntry
+        }
+        let (backedge, breaks) = visitIteration(hir, body, field, bodyEntry, mut outerJumps, mut reads)
+        let nextHeader = header | onBackedge(backedge)
+        if nextHeader == header {
+            if kind == .Loop || constantCondition == Some(true) {
+                return breaks
+            }
+            return bodyEntry | breaks
+        }
+        header = nextHeader
+    }
+    return 0
+}
+
+fun visitFor(
+    hir: HirModule, iterable: HirExprId, body: HirBodyId, field: MovedField,
+    entry: U8, mut outerJumps: Vec<Jumps>, mut reads: Vec<Span>,
+) -> U8 {
+    let limit = forTripLimit(hir, iterable)
+    if limit == 0 {
+        return entry
+    }
+    if limit < 3 {
+        let (backedge, afterFirst) = visitIteration(hir, body, field, entry, mut outerJumps, mut reads)
+        if limit == 1 {
+            return backedge | afterFirst
+        }
+        let (afterSecond, secondBreaks) = visitIteration(hir, body, field, onBackedge(backedge), mut outerJumps, mut reads)
+        return afterFirst | secondBreaks |
+            visitLoop(hir, .For, noHirExpr, body, field, onBackedge(afterSecond), mut outerJumps, mut reads)
+    }
+    return visitLoop(hir, .For, noHirExpr, body, field, entry, mut outerJumps, mut reads)
+}
+
+fun visitBody(
+    hir: HirModule, bodyId: HirBodyId, field: MovedField, entry: U8,
+    mut jumps: Vec<Jumps>, mut reads: Vec<Span>,
+) -> U8 {
+    if bodyId == noHirBody || entry == 0 {
+        return entry
+    }
+    let body = hir.body(bodyId)
+    var live = entry
+    for i in 0..body.statements.len() {
+        live = visitExpr(hir, body.statements.at(i).expr, field, live, mut jumps, mut reads)
+        if live == 0 {
+            return 0
+        }
+    }
+    return visitExpr(hir, body.tailExpr, field, live, mut jumps, mut reads)
+}
+
+fun noteRead(mut reads: Vec<Span>, span: Span) {
+    for i in 0..reads.len() {
+        if reads.at(i) == span {
+            return
+        }
+    }
+    reads.push(span)
+}
+
+fun irrefutablePattern(hir: HirModule, id: HirPatternId) -> Bool {
+    if id == noHirPattern {
+        return false
+    }
+    let pattern = hir.pattern(id)
+    if pattern.kind == .Binding {
+        return pattern.subpattern == noHirPattern || irrefutablePattern(hir, pattern.subpattern)
+    }
+    if pattern.kind == .Wildcard {
+        return true
+    }
+    if pattern.kind != .Tuple && pattern.kind != .Struct {
+        return false
+    }
+    for i in 0..pattern.elements.len() {
+        if !irrefutablePattern(hir, pattern.elements.at(i)) {
+            return false
+        }
+    }
+    for i in 0..pattern.fields.len() {
+        if !irrefutablePattern(hir, pattern.fields.at(i).pattern) {
+            return false
+        }
+    }
+    return true
+}
+
+fun visitExpr(
+    hir: HirModule, id: HirExprId, field: MovedField, entry: U8,
+    mut jumps: Vec<Jumps>, mut reads: Vec<Span>,
+) -> U8 {
+    if id == noHirExpr || entry == 0 {
+        return entry
+    }
+    let expr = hir.expr(id)
+    if expr.kind == .Local || expr.kind == .Field {
+        let place = fieldPlace(hir, id)
+        if place.local != noHirLocal {
+            let consumesField = containsField(place, field)
+            if (entry & carried) != 0 && (consumesField || containsField(field, place)) {
+                noteRead(mut reads, expr.span)
+            }
+            if consumesField && expr.access == .Move {
+                return missing | (entry & carried)
+            }
+            return entry
+        }
+    }
+    if expr.kind == .Assign && expr.assignOp == .Assign {
+        let place = fieldPlace(hir, expr.lhs)
+        var live = entry
+        if place.local == noHirLocal {
+            live = visitExpr(hir, expr.lhs, field, live, mut jumps, mut reads)
+        }
+        live = visitExpr(hir, expr.rhs, field, live, mut jumps, mut reads)
+        if live != 0 && containsField(place, field) {
+            return available
+        }
+        return live
+    }
+    if expr.kind == .Loop || expr.kind == .While {
+        return visitLoop(hir, expr.kind, expr.lhs, expr.bodyId, field, entry, mut jumps, mut reads)
+    }
+    var live = visitExpr(hir, expr.lhs, field, entry, mut jumps, mut reads)
+    if expr.kind == .For {
+        return visitFor(hir, expr.lhs, expr.bodyId, field, live, mut jumps, mut reads)
+    }
+    if expr.kind == .Break {
+        if expr.indexValue < jumps.len() {
+            jumps.atMut(jumps.len() - 1 - expr.indexValue).breaks |= live
+        }
+        return 0
+    }
+    if expr.kind == .Continue {
+        if expr.indexValue < jumps.len() {
+            jumps.atMut(jumps.len() - 1 - expr.indexValue).continues |= live
+        }
+        return 0
+    }
+    if expr.kind == .Return {
+        return 0
+    }
+    if expr.kind == .If {
+        let condition = literalBool(hir, expr.lhs)
+        if condition == Some(true) {
+            return visitBody(hir, expr.bodyId, field, live, mut jumps, mut reads)
+        }
+        if condition == Some(false) {
+            return visitBody(hir, expr.elseBodyId, field, live, mut jumps, mut reads)
+        }
+        let onTrue = visitBody(hir, expr.bodyId, field, live, mut jumps, mut reads)
+        return onTrue | visitBody(hir, expr.elseBodyId, field, live, mut jumps, mut reads)
+    }
+    if expr.kind == .Match {
+        var joined: U8 = 0
+        for i in 0..expr.arms.len() {
+            let arm = expr.arms.at(i)
+            let onMatch = visitExpr(hir, arm.guardExpr, field, live, mut jumps, mut reads)
+            joined |= visitBody(hir, arm.body, field, onMatch, mut jumps, mut reads)
+            if irrefutablePattern(hir, arm.pattern) {
+                live = if arm.hasGuard { onMatch } else { 0 }
+            } else if arm.hasGuard {
+                live |= onMatch
+            }
+        }
+        return joined
+    }
+    if expr.kind == .Closure {
+        for i in 0..expr.captures.len() {
+            let capture = expr.captures.at(i)
+            if capture.localId == field.local {
+                if (live & carried) != 0 {
+                    noteRead(mut reads, expr.span)
+                }
+                if capture.access == .Move && live != 0 {
+                    live = missing | (live & carried)
+                }
+            }
+        }
+        return live
+    }
+    if expr.kind == .Binary && (expr.binaryOp == .LogicalAnd || expr.binaryOp == .LogicalOr) {
+        let condition = literalBool(hir, expr.lhs)
+        let shortCircuit = expr.binaryOp == .LogicalOr
+        if condition == Some(shortCircuit) {
+            return live
+        }
+        let evaluated = visitExpr(hir, expr.rhs, field, live, mut jumps, mut reads)
+        if condition == Some(!shortCircuit) {
+            return evaluated
+        }
+        return live | evaluated
+    }
+    let afterRhs = visitExpr(hir, expr.rhs, field, live, mut jumps, mut reads)
+    live = visitExpr(hir, expr.third, field, afterRhs, mut jumps, mut reads)
+    for i in 0..expr.args.len() {
+        live = visitExpr(hir, expr.args.at(i), field, live, mut jumps, mut reads)
+    }
+    if expr.kind == .Block {
+        return visitBody(hir, expr.bodyId, field, live, mut jumps, mut reads)
+    }
+    if expr.typeId < hir.types.len() {
+        let ty = hir.typeAt(expr.typeId)
+        if ty.kind == HirTypeKind.Primitive && ty.primitive == .Never {
+            return 0
+        }
+    }
+    return live
+}

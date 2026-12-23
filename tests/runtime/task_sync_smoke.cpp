@@ -1,6 +1,7 @@
 #include "sync.h"
 #include "task.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -103,9 +104,15 @@ int32_t gateTask(void *opaque) noexcept {
 void testCondvarAndJoinTimeout() {
   Gate gate{};
   assert(zeno_runtime_mutex_create(&gate.mutex) == ZENO_RUNTIME_SYNC_OK);
+  const uint64_t identity = zeno_runtime_mutex_identity(gate.mutex);
+  assert(identity != 0);
+  assert(zeno_runtime_mutex_identity(nullptr) == 0);
   assert(zeno_runtime_condvar_create(&gate.condvar) == ZENO_RUNTIME_SYNC_OK);
 
   assert(zeno_runtime_mutex_lock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_condvar_wait_timeout(gate.condvar, gate.mutex, 0) ==
+         ZENO_RUNTIME_SYNC_TIMEOUT);
+  assert(zeno_runtime_mutex_try_lock(gate.mutex) == ZENO_RUNTIME_SYNC_BUSY);
   assert(zeno_runtime_condvar_wait_timeout(gate.condvar, gate.mutex, 5) ==
          ZENO_RUNTIME_SYNC_TIMEOUT);
   assert(zeno_runtime_mutex_unlock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
@@ -132,6 +139,9 @@ void testCondvarAndJoinTimeout() {
          ZENO_RUNTIME_TASK_OK);
   assert(result.status == ZENO_RUNTIME_TASK_OK && result.value == 73);
   assert(zeno_runtime_condvar_destroy(gate.condvar) == ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_mutex_destroy(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_mutex_create(&gate.mutex) == ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_mutex_identity(gate.mutex) != identity);
   assert(zeno_runtime_mutex_destroy(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
 }
 
@@ -266,6 +276,32 @@ void testStatusValidation() {
          ZENO_RUNTIME_SYNC_INVALID_MEMORY_ORDER);
 }
 
+struct SelfJoinContext {
+  zeno_runtime_task *task = nullptr;
+  std::atomic<bool> checked{false};
+};
+
+int32_t selfJoinTask(void *opaque) noexcept {
+  auto *context = static_cast<SelfJoinContext *>(opaque);
+  assert(context->task != nullptr);
+  assert(zeno_runtime_task_join_timeout(context->task, 0, nullptr) ==
+         ZENO_RUNTIME_TASK_SELF_JOIN);
+  context->checked.store(true);
+  return 17;
+}
+
+void testSelfJoinPreservesHandle() {
+  SelfJoinContext context{};
+  assert(zeno_runtime_task_spawn(selfJoinTask, &context, &context.task) ==
+         ZENO_RUNTIME_TASK_OK);
+  for (unsigned i = 0; i < 5000 && !context.checked.load(); ++i)
+    sleepMilliseconds(1);
+  assert(context.checked.load());
+  zeno_runtime_task_result result{};
+  assert(zeno_runtime_task_join(context.task, &result) == ZENO_RUNTIME_TASK_OK);
+  assert(result.status == ZENO_RUNTIME_TASK_OK && result.value == 17);
+}
+
 } // namespace
 
 int main() {
@@ -275,6 +311,7 @@ int main() {
   testOnceContention();
   testCancellation();
   testDetachLifecycle();
+  testSelfJoinPreservesHandle();
   std::puts("zeno runtime task/sync smoke test passed");
   return 0;
 }

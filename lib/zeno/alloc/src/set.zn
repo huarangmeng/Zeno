@@ -4,11 +4,12 @@
 //! packed 8-slot control words, a 7/8 load limit, tombstones, and 32-bit dense indices.
 //! Accepts an allocator parameter defaulting to [GlobalAllocator].
 
-use core.alloc.{AllocError, Allocator, GlobalAllocator}
+use core.alloc.{AllocError, Allocator, GlobalAllocator, Layout}
 use core.mem.replace
+use core.panic.oom
 use core.traits.{Hash, HashKey, KeyView, Eq}
+use alloc.tableSizing.{capacityForEntries, exceedsDenseLimit, loadLimit, minimumTableCapacity}
 
-const minimumTableCapacity: USize = 8
 const emptyControl: U8 = 0xFF
 const deletedControl: U8 = 0x80
 const byteMask: U64 = 0x0101010101010101
@@ -18,21 +19,6 @@ const lowSevenMask: U64 = 0x7F7F7F7F7F7F7F7F
 fun emptyControlWord() -> U64 {
     let zero: U64 = 0
     return ~zero
-}
-
-fun loadLimit(capacity: USize) -> USize {
-    return capacity - capacity / 8
-}
-
-fun capacityForEntries(entries: USize) -> USize {
-    if entries == 0 {
-        return 0
-    }
-    var capacity: USize = minimumTableCapacity
-    while loadLimit(capacity) < entries {
-        capacity = capacity * 2
-    }
-    return capacity
 }
 
 fun mixHash(value: U64) -> U64 {
@@ -65,10 +51,10 @@ fun matchByteMask(word: U64, target: U8) -> U64 {
 }
 
 /// Open-addressed hash set supporting zero-allocation membership queries via [KeyView].
-pub struct Set<T, A: Allocator = GlobalAllocator> {
-    keys: Vec<T>
-    control: Vec<U64>
-    indices: Vec<U32>
+pub struct Set<T, A: Allocator + Copy = GlobalAllocator> {
+    keys: Vec<T, A>
+    control: Vec<U64, A>
+    indices: Vec<U32, A>
     tombstones: USize
     generation: U64
 }
@@ -88,68 +74,28 @@ impl<T: HashKey> Set<T> {
 
     /// Creates an empty set with space for at least `capacity` elements.
     pub fun withCapacity(capacity: USize) -> Set<T> {
-        return Set.createWithCapacity(capacity)
+        return Set::<T, GlobalAllocator>.withCapacityIn(capacity, GlobalAllocator {})
     }
 }
 
-impl<T: HashKey, A: Allocator> Set<T, A> {
-    fun createEmpty() -> Set<T, A> {
-        return Set {
-            keys: Vec.empty(),
-            control: Vec::<U64>.empty(),
-            indices: Vec::<U32>.empty(),
-            tombstones: 0,
-            generation: 0,
-        }
-    }
-
-    fun createWithCapacity(capacity: USize) -> Set<T, A> {
-        let tableCapacity = capacityForEntries(capacity)
-        if tableCapacity == 0 {
-            return Set.createEmpty()
-        }
-        let groupCount = tableCapacity >> 3
-        var control = Vec::<U64>.withCapacity(groupCount)
-        let emptyWord = emptyControlWord()
-        var w: USize = 0
-        while w < groupCount {
-            control.push(emptyWord)
-            w += 1
-        }
-        var indices = Vec::<U32>.withCapacity(tableCapacity)
-        var z: USize = 0
-        while z < tableCapacity {
-            indices.push(0)
-            z += 1
-        }
-        return Set {
-            keys: Vec.withCapacity(capacity),
-            control: move control,
-            indices: move indices,
-            tombstones: 0,
-            generation: 0,
-        }
-    }
-
-    fun copyEmpty(self) -> Set<T, A> {
-        return Set {
-            keys: Vec.withCapacity(self.keys.len()),
-            control: Vec::<U64>.empty(),
-            indices: Vec::<U32>.empty(),
-            tombstones: 0,
-            generation: 0,
-        }
-    }
-
-    /// Creates an empty set using `allocator` without allocating.
+impl<T: HashKey, A: Allocator + Copy> Set<T, A> {
+    /// Creates an empty set using a copyable allocator handle without allocating.
     @NoPanic @Total
-    pub fun emptyIn(move allocator: A) -> Set<T, A> {
-        return Set.createEmpty()
+    pub fun emptyIn(allocator: A) -> Set<T, A> {
+        return Set {
+            keys: Vec::<T, A>.emptyIn(allocator),
+            control: Vec::<U64, A>.emptyIn(allocator),
+            indices: Vec::<U32, A>.emptyIn(allocator),
+            tombstones: 0,
+            generation: 0,
+        }
     }
 
-    /// Creates an empty set using `allocator` with space for at least `capacity` elements.
-    pub fun withCapacityIn(capacity: USize, move allocator: A) -> Set<T, A> {
-        return Set.createWithCapacity(capacity)
+    /// Creates an empty set using `allocator` with space for at least `capacity` entries.
+    pub fun withCapacityIn(capacity: USize, allocator: A) -> Set<T, A> {
+        var table = Set::<T, A>.emptyIn(allocator)
+        table.reserve(capacity)
+        return move table
     }
 
     /// Returns the number of elements in the set.
@@ -166,6 +112,9 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
 
     /// Reserves space for at least `additional` more elements.
     pub fun reserve(mut self, additional: USize) {
+        if exceedsDenseLimit(self.keys.len(), additional) {
+            panic("set exceeds dense index limit")
+        }
         self.keys.reserve(additional)
         let required = self.keys.len() + additional
         if required > loadLimit(self.control.len() * 8) {
@@ -178,6 +127,9 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
     /// Attempts to reserve space for `additional` more elements, returning [AllocError] on failure
     /// while leaving existing elements intact.
     pub fun tryReserve(mut self, additional: USize) -> Result<Unit, AllocError> {
+        if exceedsDenseLimit(self.keys.len(), additional) {
+            return Err(.TooLarge)
+        }
         match self.keys.tryReserve(additional) {
             Ok(_) => {}
             Err(error) => {
@@ -188,14 +140,14 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
         if required > loadLimit(self.control.len() * 8) {
             match self.tryRebuildTable(capacityForEntries(required)) {
                 Ok(_) => {}
-                Err(error) => {
+                Err((error, _)) => {
                     return Err(error)
                 }
             }
         } else if self.keys.len() + self.tombstones + additional > loadLimit(self.control.len() * 8) {
             match self.tryRebuildTable(self.control.len() * 8) {
                 Ok(_) => {}
-                Err(error) => {
+                Err((error, _)) => {
                     return Err(error)
                 }
             }
@@ -207,13 +159,6 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
     pub fun insert(mut self, move value: T) -> Bool {
         if self.control.len() == 0 {
             self.rebuildTable(minimumTableCapacity)
-        } else {
-            let capacity = self.control.len() * 8
-            if self.keys.len() + 1 > loadLimit(capacity) {
-                self.rebuildTable(capacityForEntries(self.keys.len() + 1))
-            } else if self.keys.len() + self.tombstones + 1 > loadLimit(capacity) {
-                self.rebuildTable(capacity)
-            }
         }
         let hash = mixHash(hashKeyOf(value))
         let fingerprint = fingerprintOf(hash)
@@ -234,7 +179,7 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
                     if ((matches >> shift) & 1) != 0 {
                         let slot = wordIndex * 8 + lane
                         let dense = self.indices.at(slot) as USize
-                        if dense < self.keys.len() && self.keys.at(dense) == value {
+                        if dense < self.keys.len() && value.eq(self.keys.at(dense)) {
                             return false
                         }
                     }
@@ -257,9 +202,19 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
             }
             let emptyMatches = matchByteMask(word, emptyControl)
             if emptyMatches != 0 {
+                if exceedsDenseLimit(self.keys.len(), 1) {
+                    panic("set exceeds dense index limit")
+                }
                 var targetSlot = firstDeletedSlot
-                if targetSlot != capacity {
+                // Only a new entry can require more capacity. Reprobe after a rebuild.
+                if self.keys.len() + 1 > loadLimit(capacity) {
+                    self.rebuildTable(capacityForEntries(self.keys.len() + 1))
+                    targetSlot = self.findEmptySlotForInsert(hash)
+                } else if targetSlot != capacity {
                     self.tombstones -= 1
+                } else if self.keys.len() + self.tombstones + 1 > loadLimit(capacity) {
+                    self.rebuildTable(capacity)
+                    targetSlot = self.findEmptySlotForInsert(hash)
                 } else {
                     var emptyLane: USize = 0
                     while emptyLane < 8 {
@@ -325,34 +280,54 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
             let droppedKey = self.keys.pop()
             let _ = droppedKey
         }
-        let emptyWord = emptyControlWord()
-        var w: USize = 0
-        while w < self.control.len() {
-            var targetWord = self.control.atMut(w)
-            targetWord = emptyWord
-            w += 1
-        }
+        var control = self.control.viewMut()
+        control.fill(emptyControlWord())
         self.tombstones = 0
         self.generation = self.generation +% 1
     }
 
     /// Shrinks the allocated table capacity to fit the current number of elements.
     pub fun shrinkToFit(mut self) {
+        match self.shrinkStorage() {
+            Ok(_) => {}
+            Err((error, layout)) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
+                panic("set shrink failed")
+            }
+        }
+    }
+
+    /// Attempts to shrink storage, keeping all entries on allocation failure.
+    /// A failed attempt may still shrink individual storage blocks.
+    pub fun tryShrinkToFit(mut self) -> Result<Unit, AllocError> {
+        match self.shrinkStorage() {
+            Ok(_) => return Ok(())
+            Err((error, _)) => return Err(error)
+        }
+    }
+
+    fun shrinkStorage(mut self) -> Result<Unit, (AllocError, Layout)> {
+        self.keys.shrinkToLength()?
         if self.keys.len() == 0 {
-            let oldControl = replace(mut self.control, Vec::<U64>.empty())
-            let oldIndices = replace(mut self.indices, Vec::<U32>.empty())
+            let control = Vec::<U64, A>.emptyIn(self.control.copyAllocator())
+            let indices = Vec::<U32, A>.emptyIn(self.indices.copyAllocator())
+            let oldControl = replace(mut self.control, move control)
+            let oldIndices = replace(mut self.indices, move indices)
             let _ = oldControl
             let _ = oldIndices
             self.tombstones = 0
             self.generation = self.generation +% 1
-            return
+            return Ok(())
         }
         let capacity = self.control.len() * 8
         let target = capacityForEntries(self.keys.len())
         if target < capacity || self.tombstones > 0 {
-            self.rebuildTable(target)
+            self.tryRebuildTable(target)?
             self.generation = self.generation +% 1
         }
+        return Ok(())
     }
 
     fun findIndex<Q: KeyView<T>>(self, value: Q) -> Option<USize> {
@@ -496,20 +471,35 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
     fun rebuildTable(mut self, newCapacity: USize) {
         match self.tryRebuildTable(newCapacity) {
             Ok(_) => {}
-            Err(_) => {
+            Err((error, layout)) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
                 panic("set allocation failed")
             }
         }
     }
 
-    fun tryRebuildTable(mut self, newCapacity: USize) -> Result<Unit, AllocError> {
+    fun tryRebuildTable(mut self, newCapacity: USize) -> Result<Unit, (AllocError, Layout)> {
         var tableCapacity = newCapacity
         if tableCapacity < minimumTableCapacity {
             tableCapacity = minimumTableCapacity
         }
         let groupCount = tableCapacity >> 3
-        var newControl = Vec::<U64>.empty()
-        match newControl.tryReserve(groupCount) {
+        if groupCount == self.control.len() {
+            // Dense entries are the source of truth, so no replacement storage is needed.
+            let emptyWord = emptyControlWord()
+            var w: USize = 0
+            while w < groupCount {
+                var targetWord = self.control.atMut(w)
+                targetWord = emptyWord
+                w += 1
+            }
+            self.indexDenseEntries()
+            return Ok(())
+        }
+        var newControl = Vec::<U64, A>.emptyIn(self.control.copyAllocator())
+        match newControl.reserveStorage(groupCount) {
             Ok(_) => {}
             Err(error) => {
                 return Err(error)
@@ -521,8 +511,8 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
             newControl.push(emptyWord)
             w += 1
         }
-        var newIndices = Vec::<U32>.empty()
-        match newIndices.tryReserve(tableCapacity) {
+        var newIndices = Vec::<U32, A>.emptyIn(self.indices.copyAllocator())
+        match newIndices.reserveStorage(tableCapacity) {
             Ok(_) => {}
             Err(error) => {
                 return Err(error)
@@ -537,6 +527,11 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
         let oldIndices = replace(mut self.indices, move newIndices)
         let _ = oldControl
         let _ = oldIndices
+        self.indexDenseEntries()
+        return Ok(())
+    }
+
+    fun indexDenseEntries(mut self) {
         self.tombstones = 0
         var i: USize = 0
         while i < self.keys.len() {
@@ -547,13 +542,12 @@ impl<T: HashKey, A: Allocator> Set<T, A> {
             indexSlot = U32.truncate(i)
             i += 1
         }
-        return Ok(())
     }
 }
 
 impl<T: HashKey + Clone, A: Allocator + Copy> Clone for Set<T, A> {
     fun clone(self) -> Set<T, A> {
-        var out = self.copyEmpty()
+        var out = Set::<T, A>.withCapacityIn(self.keys.len(), self.keys.copyAllocator())
         var i: USize = 0
         while i < self.keys.len() {
             let inserted = out.insert(self.keys.at(i).clone())
