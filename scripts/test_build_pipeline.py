@@ -784,9 +784,11 @@ def check_build_bridge(zeno, root):
     assert b2_sema_reused >= c1_sema_reused, b2
     assert "objects=1 links=1 reused=3" in b2.stderr, b2
     assert run([dest]).stdout == "155\n"
-    # 5. P1.3: Insert an uncalled function at line 1 (shifting all Arena indices & spans).
+    # 5. P1.3: Insert an uncalled function before the existing declarations.
     # Stable DefId/InstanceId preserves all 4 unit content hashes -> 0 objects recompiled.
-    src.write_text("fun topInserted() -> I32 { return 999 }\n" + src.read_text())
+    src.write_text(src.read_text().replace(
+        "fun alpha()", "fun topInserted() -> I32 { return 999 }\nfun alpha()", 1
+    ))
     b3 = run(build_args)
     assert "objects=0 links=1 reused=4" in b3.stderr, b3
     assert run([dest]).stdout == "155\n"
