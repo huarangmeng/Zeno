@@ -1,0 +1,374 @@
+use alloc.shared.Shared
+use alloc.vec.Vec
+use core.future.{Context, Future, Poll, Waker}
+use std.sync.{Atomic, Mutex}
+use std.task.{Runtime, TaskCancelStatus, TaskError, TaskGroup, isCancellationRequested}
+use std.thread.Thread
+
+struct WaitFlag {
+    flag: Shared<Atomic<U64>>
+    value: U64
+}
+
+impl Future<U64> for WaitFlag {
+    fun poll(mut self, mut cx: Context) -> Poll<U64> {
+        let _ = cx
+        if self.flag.load() != 0 {
+            return .Ready(self.value)
+        }
+        return .Pending
+    }
+}
+
+struct GateFuture {
+    ready: Shared<Atomic<U64>>
+    started: Shared<Atomic<U64>>
+}
+
+impl Future<U64> for GateFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<U64> {
+        let _ = cx
+        if self.ready.load() != 0 {
+            return .Ready(99)
+        }
+        self.started.store(1)
+        return .Pending
+    }
+}
+
+struct TrackedPending {
+    counter: Shared<Atomic<U64>>
+}
+
+impl TrackedPending {
+    destroy {
+        let _ = self.counter.fetchAdd(1)
+    }
+}
+
+impl Future<U64> for TrackedPending {
+    fun poll(mut self, mut cx: Context) -> Poll<U64> {
+        let _ = cx
+        return .Pending
+    }
+}
+
+struct OnePending {
+    count: U64
+    value: U64
+}
+
+impl Future<U64> for OnePending {
+    fun poll(mut self, mut cx: Context) -> Poll<U64> {
+        let _ = cx
+        self.count += 1
+        if self.count < 2 {
+            return .Pending
+        }
+        return .Ready(self.value)
+    }
+}
+
+struct PendingForever {}
+
+impl Future<U64> for PendingForever {
+    fun poll(mut self, mut cx: Context) -> Poll<U64> {
+        let _ = cx
+        return .Pending
+    }
+}
+
+async fun completes(counter: Shared<Atomic<U64>>) -> U64 {
+    let tracked = TrackedPending { counter: counter.clone() }
+    let value = await OnePending { count: 0, value: 40 }
+    if tracked.counter.load() != 0 {
+        panic("unexpected early drop")
+    }
+    return value + 2
+}
+
+async fun cancels(counter: Shared<Atomic<U64>>) -> U64 {
+    let tracked = TrackedPending { counter: counter.clone() }
+    let _ = await PendingForever {}
+    return tracked.counter.load()
+}
+
+async fun externalWakeTask(move ready: Shared<Atomic<U64>>, move started: Shared<Atomic<U64>>) -> U64 {
+    var localExtra: U64 = 7
+    let gate = GateFuture { ready: move ready, started: move started }
+    let value = await gate
+    return value + localExtra
+}
+
+async fun awaitTaskDirectly() -> Result<U64, TaskError> {
+    let runtime = Runtime.withWorkerCount(1)?
+    let task = runtime.spawn(WaitFlag { flag: Shared.new(Atomic.new(1)), value: 5 })?
+    return await task
+}
+
+async fun groupJoinOrder() -> Result<Vec<U64>, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    var group = TaskGroup::<U64>.withCapacity(3, runtime)
+    let a = Shared.new(Atomic.new(1))
+    let b = Shared.new(Atomic.new(1))
+    let c = Shared.new(Atomic.new(1))
+    group.spawn(WaitFlag { flag: a.clone(), value: 10 })?
+    group.spawn(WaitFlag { flag: b.clone(), value: 20 })?
+    group.spawn(WaitFlag { flag: c.clone(), value: 30 })?
+    return await group.joinAll()
+}
+
+async fun groupNextOrder() -> Result<Vec<U64>, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    var group = TaskGroup::<U64>.withCapacity(3, runtime)
+    let a = Shared.new(Atomic.new(0))
+    let b = Shared.new(Atomic.new(0))
+    let c = Shared.new(Atomic.new(0))
+    group.spawn(WaitFlag { flag: a.clone(), value: 10 })?
+    group.spawn(WaitFlag { flag: b.clone(), value: 20 })?
+    group.spawn(WaitFlag { flag: c.clone(), value: 30 })?
+    var order = Vec::<U64>.withCapacity(3)
+    c.store(1)
+    Waker.fromId(0).wake()
+    match await group.next() {
+        Some(result) => {
+            match move result {
+                Ok(value) => { order.push(value) }
+                Err(_) => { return Err(TaskError.SpawnFailed) }
+            }
+        }
+        None => { return Err(TaskError.SpawnFailed) }
+    }
+    a.store(1)
+    Waker.fromId(0).wake()
+    match await group.next() {
+        Some(result) => {
+            match move result {
+                Ok(value) => { order.push(value) }
+                Err(_) => { return Err(TaskError.SpawnFailed) }
+            }
+        }
+        None => { return Err(TaskError.SpawnFailed) }
+    }
+    b.store(1)
+    Waker.fromId(0).wake()
+    match await group.next() {
+        Some(result) => {
+            match move result {
+                Ok(value) => { order.push(value) }
+                Err(_) => { return Err(TaskError.SpawnFailed) }
+            }
+        }
+        None => { return Err(TaskError.SpawnFailed) }
+    }
+    match await group.next() {
+        Some(_) => { return Err(TaskError.SpawnFailed) }
+        None => {}
+    }
+    return Ok(move order)
+}
+
+fun runAsync<T: Send + Escapable, F: Future<T> + Send + Escapable>(runtime: Runtime, move future: F) -> Result<T, TaskError> {
+    let task = runtime.spawn(move future)?
+    return runtime.blockOn(move task)
+}
+
+fun groupCleanupSync() -> Result<U64, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    let counter = Shared.new(Atomic.new(0))
+    if true {
+        var group = TaskGroup::<U64>.withCapacity(2, runtime)
+        group.spawn(TrackedPending { counter: counter.clone() })?
+        group.spawn(TrackedPending { counter: counter.clone() })?
+    }
+    return Ok(counter.load())
+}
+
+fun cancelPendingSync() -> Result<Bool, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    let counter = Shared.new(Atomic.new(0))
+    let task = runtime.spawn(TrackedPending { counter: counter.clone() })?
+    let status = task.cancel()
+    match runtime.blockOn(move task) {
+        Err(TaskError.Cancelled) => {
+            return Ok(status == TaskCancelStatus.Requested && counter.load() == 1)
+        }
+        _ => { return Ok(false) }
+    }
+}
+
+fun blockingCancelSync() -> Result<Bool, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    let started = Shared.new(Atomic.new(0))
+    let startedCopy = started.clone()
+    let task = runtime.spawnBlocking(|| [move startedCopy] {
+        startedCopy.store(1)
+        var spins: U64 = 0
+        while !isCancellationRequested() {
+            spins += 1
+        }
+        spins
+    })?
+    while started.load() == 0 {}
+    let status = task.cancel()
+    match runtime.blockOn(move task) {
+        Err(TaskError.Cancelled) => {
+            return Ok(status == TaskCancelStatus.Requested)
+        }
+        _ => { return Ok(false) }
+    }
+}
+
+fun blockingNormalAndDetachSync() -> Result<Bool, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    let normal = runtime.spawnBlocking(|| isCancellationRequested())?
+    let observed = runtime.blockOn(move normal)?
+    if observed {
+        return Ok(false)
+    }
+    let done = Shared.new(Atomic.new(0))
+    let doneCopy = done.clone()
+    let detached = runtime.spawnBlocking(|| [move doneCopy] {
+        doneCopy.store(1)
+        5u64
+    })?
+    (move detached).detach()
+    let waiter = runtime.spawn(WaitFlag { flag: done.clone(), value: 5 })?
+    match runtime.blockOn(move waiter) {
+        Ok(value) => { return Ok(value == 5) }
+        Err(_) => { return Ok(false) }
+    }
+}
+
+fun externalWakeSync() -> Result<Bool, TaskError> {
+    let ready = Shared.new(Atomic.new(0))
+    let started = Shared.new(Atomic.new(0))
+    let readyCopy = ready.clone()
+    let startedCopy = started.clone()
+    let wakerCopy = Waker.fromId(777)
+    let spawned = Thread.spawn(|| [move readyCopy, move startedCopy, move wakerCopy] {
+        let startedLocal = startedCopy.clone()
+        while startedLocal.load() == 0 {}
+        readyCopy.store(1)
+        wakerCopy.wake()
+        0u64
+    })
+    match spawned {
+        Ok(handle) => { let _ = handle }
+        Err(_) => { return Err(TaskError.SpawnFailed) }
+    }
+    let runtime = Runtime.withWorkerCount(1)?
+    let value = runAsync(runtime, externalWakeTask(move ready, move started))?
+    return Ok(value == 106)
+}
+
+fun spawnAwaitSync() -> Result<Bool, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    match runAsync(runtime, awaitTaskDirectly())? {
+        Ok(value) => { return Ok(value == 5) }
+        Err(_) => { return Ok(false) }
+    }
+}
+
+fun joinOrderSync() -> Result<Bool, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    let joined = runAsync(runtime, groupJoinOrder())??
+    if joined.len() != 3 {
+        return Ok(false)
+    }
+    return Ok(joined.at(0) == 10 && joined.at(1) == 20 && joined.at(2) == 30)
+}
+
+fun nextOrderSync() -> Result<Bool, TaskError> {
+    let runtime = Runtime.withWorkerCount(2)?
+    let ordered = runAsync(runtime, groupNextOrder())??
+    if ordered.len() != 3 {
+        return Ok(false)
+    }
+    return Ok(ordered.at(0) == 30 && ordered.at(1) == 10 && ordered.at(2) == 20)
+}
+
+example asyncNormalAndCancelCleanup {
+    let normalCount = Shared.new(Atomic.new(0))
+    var fut = completes(normalCount.clone())
+    var cx = Context.withWaker(Waker.fromId(0))
+    var result: U64 = 0
+    while true {
+        match fut.poll(mut cx) {
+            .Ready(value) => {
+                result = value
+                break
+            }
+            .Pending => {}
+        }
+    }
+    expect result == 42
+    expect normalCount.load() == 1
+
+    let cancelCount = Shared.new(Atomic.new(0))
+    if true {
+        var pending = cancels(cancelCount.clone())
+        match pending.poll(mut cx) {
+            .Ready(_) => { expect false }
+            .Pending => {}
+        }
+        expect cancelCount.load() == 0
+    }
+    expect cancelCount.load() == 1
+}
+
+example externalWakerResumesSuspendedFuture {
+    match externalWakeSync() {
+        Ok(ok) => { expect ok }
+        Err(_) => { expect false }
+    }
+}
+
+example spawnTaskAndAwaitFromAsync {
+    match spawnAwaitSync() {
+        Ok(ok) => { expect ok }
+        Err(_) => { expect false }
+    }
+}
+
+example taskGroupJoinAllPreservesSpawnOrder {
+    match joinOrderSync() {
+        Ok(ok) => { expect ok }
+        Err(_) => { expect false }
+    }
+}
+
+example taskGroupNextUsesCompletionOrder {
+    match nextOrderSync() {
+        Ok(ok) => { expect ok }
+        Err(_) => { expect false }
+    }
+}
+
+example taskGroupScopeCleanupCancelsAndWaits {
+    match groupCleanupSync() {
+        Ok(count) => { expect count == 2 }
+        Err(_) => { expect false }
+    }
+}
+
+example taskCancelPendingCleansUpOnce {
+    match cancelPendingSync() {
+        Ok(ok) => { expect ok }
+        Err(_) => { expect false }
+    }
+}
+
+example blockingTaskCancellationObserved {
+    match blockingCancelSync() {
+        Ok(ok) => { expect ok }
+        Err(_) => { expect false }
+    }
+}
+
+example blockingTaskNormalAndDetach {
+    match blockingNormalAndDetachSync() {
+        Ok(ok) => { expect ok }
+        Err(_) => { expect false }
+    }
+}

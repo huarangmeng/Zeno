@@ -17,7 +17,7 @@
 | `src/mem.zn` | 纯声明（编译器降级） | `sizeOf`/`alignOf`/`offsetOf`、`swap`/`replace`、`CachePadded<T>`、`Interior<T>` |
 | `src/panic.zn` | 纯声明 | `panic`/`oom` 入口与 `PanicInfo`/`SourceLocation`/`StackFrame`/`StackFrames` |
 | `src/ffi.zn` | 纯声明 | `CPointer<T>`/`CConstPointer<T>`/`CFunction<S>`/`CArray<T, N>`/`CStr`/`CHandle<T>`/`CBuffer<T>`/`CErrorCode` |
-| `src/future.zn` | 纯声明 | 执行器无关异步轮询原语：`Future<T>`、`Poll<T>`、`Context`、`Waker` |
+| `src/future.zn` | 混合 | 执行器无关异步轮询原语：`Future<T>`、`Poll<T>`、`Context`、`Waker`（`wake` 调用宿主唤醒入口） |
 | `src/raw.zn` | 纯声明（42 个编译器原语） | 供 `runtime/` 使用的裸指针算术/读写/拷贝、切片/文本原始构造、`addressOfMut`、`entryArgc`/`entryArgv`、`trapNow` 与 64 位原子原语 |
 
 ## 修改注意点

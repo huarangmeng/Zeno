@@ -955,26 +955,18 @@ def interpolation(zeno, root):
 
 def staged_diagnostics(zeno, root):
     src = root / "deferred.zn"
-    for source in (
+    src.write_text(
         "use std.task.{Runtime, TaskGroup}\n"
         "fun main() {\n"
         "    match Runtime.withWorkerCount(1) {\n"
         "        Ok(rt) => { let _ = TaskGroup::<I32>.withCapacity(1, rt) }\n"
         "        Err(_) => {}\n"
         "    }\n"
-        "}\n",
-        "use std.task.TaskGroup\nfun main() { let _ = TaskGroup::<I32>.withCapacity }\n",
-    ):
-        src.write_text(source)
-        deferred = run([zeno, "build", src, "-o", root / "concurrency", "--format", "json"], 1)
-        diagnostics = [json.loads(line) for line in deferred.stdout.splitlines()]
-        assert any(
-            item.get("code") == "E9005"
-            and item.get("isStaged") is True
-            and item.get("feature") == "concurrency-api"
-            for item in diagnostics
-        ), deferred
-        assert not (root / "concurrency").exists()
+        "}\n"
+    )
+    built = run([zeno, "build", src, "-o", root / "concurrency", "--format", "json"], 0)
+    diagnostics = [json.loads(line) for line in built.stdout.splitlines() if line.strip()]
+    assert not any(item.get("code") == "E9005" for item in diagnostics), built
 
     for intrinsic in ("panic", "oom"):
         src.write_text(f"use core.panic\nfun main() {{ let _ = panic.{intrinsic} }}\n")

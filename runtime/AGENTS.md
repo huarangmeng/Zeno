@@ -12,7 +12,7 @@
 | `src/panic.zn` | `runtime.panic.{abort,trap,oomAbort,oomTrap,captureStack}`（诊断和帧缓冲使用栈存储，平台能力由 `sys.panic` 提供） |
 | `src/thread.zn` | `runtime.thread.{spawn,join,detach}`（不透明句柄，底层走 `sys.thread`） |
 | `src/sync.zn` | `runtime.sync.{mutex*,condvar*,once*,atomicU64*}`（底层走 `sys.sync`） |
-| `src/task.zn` | `runtime.task.{spawn,join,joinTimeout,cancel,detach,cancelRequested,cancellationPoint}` |
+| `src/task.zn` | `runtime.task.{spawn,join,joinTimeout,cancel,detach,cancelRequested,cancellationPoint,wake,generation,waitGeneration,cancelTokenCreate,cancelTokenRequest,cancelTokenEnter,cancelTokenDestroy}` |
 | `src/io.zn` | `runtime.io.{bufferFree,readStdin,writeStdout,writeStderr,fileOpen,fileCreate,fileRead,fileWrite,fileFlush,fileClose}` |
 | `src/fs.zn` | `runtime.fs.{readAll,writeAll,writeAtomic,createDirAll,removeFile,removeDirAll,rename,exists,metadata,canonicalize,readDir,dirListFree}` |
 | `src/env.zn` | `runtime.env.{init,argc,argvAt,getVar,currentDir}` |

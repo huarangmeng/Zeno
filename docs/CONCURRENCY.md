@@ -4,7 +4,7 @@
 
 `Send` 允许所有权跨线程转移，`Sync` 允许并发只读访问。只有可逸出类型能交给独立线程或独立任务，视图只能交给证明在其来源有效期内收尾的作用域任务。容器按其内容和分配器决定能力；未来的 `ThreadLocalAllocator` 不允许分配的容器跨线程转移，当前它不实现 `Allocator`。`Shared<T>` 跨线程使用要求 `T` 同时满足两者。裸地址、线程局部资源和含 `Interior<T>` 的类型不能自动得到跨线程能力，人工承诺须经 `trust impl` 和清单的 `threadSafety` 审计。
 
-`Thread.spawn`、`ThreadHandle.join` 以及基础任务运行器操作已接通；`Runtime.spawn` 与 `TaskGroup` 调度仍以 `E9005` 报告未实现。
+`Thread.spawn`、`ThreadHandle.join`、`Runtime.spawn`、`Task.spawnBlocking`/`cancel`/`detach`/`blockOn` 与 `TaskGroup` 均已接通；任务由独立工作线程推进，通过全局唤醒代际与取消令牌协调挂起、唤醒和取消。
 
 ```zeno
 use std.thread.{Thread, ThreadError}
@@ -42,7 +42,7 @@ pub enum Poll<T> {
 
 `Future` 和 `Poll` 由 `core.future` 提供。`poll` 返回 `Pending` 前必须通过 `cx.waker()` 登记唤醒器（`Context.waker(self) -> Waker from self` 零拷贝借用，需要保存时显式 `.clone()`），完成后不得再被推进。约束写作 `F: Future<T>`。
 
-当前可检查异步函数及挂起点的借用规则；代码生成会执行 `async fun` 与 `await`，`Stdin.read` 通过宿主标准输入入口执行。`Context` 和 `Waker` 由执行器提供，调用方不能用结构体字面量构造。
+异步函数降低为可挂起/恢复的状态机：`await` 返回 `Pending` 时保存当前状态并让出，外部调用 `Waker.wake` 后执行器重新轮询并从原挂起点恢复；`Stdin.read` 通过宿主标准输入入口执行。`Context` 和 `Waker` 由执行器提供，调用方不能用结构体字面量构造。
 
 - `async fun f(...) -> T` 的调用不执行函数体，而是返回一个实现 `Future<T>` 的匿名状态机类型。返回来源按普通函数规则：借用了参数的 future 是视图，默认来源是全部借用参数，可以用 `from` 收窄。`async fun` 的效果由函数体推导，在 `poll` 时发生。
 - `await` 是前缀运算，只能出现在 async 函数体内：`let (result, buf) = await stream.read(move buf)`。紧跟在 `await` 操作数末尾的 `?` 绑定在 `await` 外层，`await fetch(url)?` 等价于 `(await fetch(url))?`，先等待再传播失败。
@@ -54,4 +54,4 @@ pub enum Poll<T> {
 
 运行时由应用显式创建，按需链接，内部状态由 `Interior<T>` 承载，因此 `spawn` 和 `blockOn` 经只读接收者调用。`runtime.spawn(future)` 接收满足 `Escapable + Send` 的 future，返回 `Task<T>`。`Task<T>` 本身实现 `Future<Result<T, TaskError>>`，可以在 async 函数中 `await task?`，也可以在同步代码中 `runtime.blockOn(task)`。`spawnBlocking` 把 `OnceFn` 放到阻塞线程池执行。
 
-任务组拥有尚未交付的任务。`cancel` 只发出请求，任务在下一个挂起点观察请求，以普通 future 取消的方式清理退出。任务完成与取消竞争只允许交付一次终态，未提取的结果只销毁一次。丢弃 `Task<T>` 句柄等同于请求取消，运行时负责收尾。独立任务显式 `detach` 后仍由运行时负责收尾。组退出时先请求取消、再等待。`TaskGroup<T>` 是借用运行时的视图，`spawn` 接收的 future 无需 `Escapable`：按 [视图接收者规则](SAFETY.md)，任务组吸收每个 future 的来源，因而不能活得比这些来源更久，退出时又必须等待全部任务，作用域任务由此成立。不得释放仍被任务引用的存储。
+任务组拥有尚未交付的任务。`cancel` 只发出请求，任务在下一个挂起点观察请求，以普通 future 取消的方式清理退出。任务完成与取消竞争只允许交付一次终态，未提取的结果只销毁一次。丢弃 `Task<T>` 句柄等同于请求取消，运行时负责收尾。独立任务显式 `detach` 后仍由运行时负责收尾。组退出时先请求取消、再等待。`TaskGroup<T>` 是借用运行时的视图：任务组持有尚未交付的子任务，`joinAll` 按启动顺序交付结果，`next` 按完成顺序交付结果；取消与作用域退出路径等待任务收尾，未提取或已取消的结果只销毁一次。不得释放仍被任务引用的存储。

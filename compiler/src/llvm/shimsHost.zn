@@ -2,8 +2,8 @@
 // LLVM shims for hosted standard-library APIs (IO, env, filesystem, command) and the shim registry.
 // ============================================================================
 
-use zeno.backend.layoutAbi.AbiReturnMode
-use zeno.hir.{HirAbi, HirFunction, HirTypeKind, noHirType}
+use zeno.backend.layoutAbi.{AbiParamMode, AbiReturnMode}
+use zeno.hir.{HirAbi, HirFunction, HirTypeKind, noHirDecl, noHirType}
 use zeno.llvm.state.{LlvmEmitter, llvmGlobalRef}
 use zeno.manifest.zeroSpan
 
@@ -20,7 +20,8 @@ impl LlvmEmitter {
             if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
                 continue
             }
-            if (!func.isExtern && func.hasBody) || func.isInterfaceMethod ||
+            if (!func.isExtern && func.hasBody) ||
+                (func.isInterfaceMethod && !self.isAsyncFuturePollFunction(func)) ||
                 func.abi == HirAbi.C || self.hirFnIsGenericTemplate(func.id) {
                 continue
             }
@@ -60,6 +61,7 @@ impl LlvmEmitter {
             }
         }
         }
+        self.emitAsyncConstructors()
         if needsCollectionCheck {
             self.emitLine("define internal void @.zeno.collection.require(i1 %ok) {{")
             self.emitLine("entry:")
@@ -592,6 +594,9 @@ impl LlvmEmitter {
     pub fun buildMiscHostShim(mut self, func: HirFunction, symbol: Text) -> String {
         let qn = func.qualifiedName.view()
         let method = self.leafNameOf(func)
+        if self.isAsyncFuturePollFunction(func) {
+            return self.emitAsyncFuturePollShim(func)
+        }
         if qn.startsWith("std.thread.Thread.") && method.view() == "spawn" && func.params.len() == 1 {
             return self.emitThreadSpawnShim(func)
         }
@@ -788,4 +793,252 @@ impl LlvmEmitter {
         }
         return String.empty()
     }
+
+    fun isAsyncFuturePollFunction(self, func: HirFunction) -> Bool {
+        if func.params.len() != 2 || self.leafNameOf(func).view() != "poll" {
+            return false
+        }
+        let receiverType = self.resolveAliasType(func.params.at(0).typeId)
+        if receiverType == noHirType || receiverType >= self.hir.types.len() {
+            return false
+        }
+        let receiver = self.hir.typeAt(receiverType)
+        if receiver.kind != HirTypeKind.Named || receiver.declId == noHirDecl ||
+            receiver.declId >= self.hir.decls.len() {
+            return false
+        }
+        return self.hir.decls.at(receiver.declId).qualifiedName.view() == "core.future.AsyncFuture"
+    }
+
+    fun emitAsyncFuturePollShim(mut self, func: HirFunction) -> String {
+        let pollType = func.returnType
+        let tType = self.variantFieldTypeConcrete(pollType, 0, 0)
+        let sretPoll = self.shimReturnSret(func, false)
+        let contextType = func.params.at(1).typeId
+        let contextSize = self.typeSize(contextType)
+        let payloadOffset = self.asyncPayloadOffset(tType)
+        let tSize = self.typeSize(tType)
+        self.declareCoroIntrinsics()
+        self.declareIfMissing("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+        self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
+        var out = String.withCapacity(2048)
+        out.push(self.shimSignature(func, false).view())
+        out.push("  %ctrl = load ptr, ptr %arg0\n")
+        out.push("  %donep = getelementptr inbounds i8, ptr %ctrl, i64 16\n")
+        out.push("  %done0 = load i64, ptr %donep, align 8\n")
+        out.push("  %already = icmp ne i64 %done0, 0\n")
+        out.push("  br i1 %already, label %ready, label %do_poll\ndo_poll:\n")
+        if contextSize > 0 {
+            out.push("  %cxdest = getelementptr inbounds i8, ptr %ctrl, i64 8\n")
+            out.push("  call void @llvm.memcpy.p0.p0.i64(ptr %cxdest, ptr %arg1, i64 ")
+            out.pushFormat(contextSize)
+            out.push(", i1 false)\n")
+        }
+        out.push("  %frame = load ptr, ptr %ctrl, align 8\n")
+        out.push("  %fnull = icmp eq ptr %frame, null\n")
+        out.push("  br i1 %fnull, label %bad_state, label %resume\nbad_state:\n  call void @llvm.trap()\n  unreachable\nresume:\n")
+        out.push("  call void @llvm.coro.resume(ptr %frame)\n")
+        out.push("  %done1 = load i64, ptr %donep, align 8\n")
+        out.push("  %finished = icmp ne i64 %done1, 0\n")
+        out.push("  br i1 %finished, label %finish_ready, label %pending\n")
+        out.push("finish_ready:\n")
+        out.push("  %frame2 = load ptr, ptr %ctrl, align 8\n")
+        out.push("  call void @llvm.coro.destroy(ptr %frame2)\n")
+        out.push("  store ptr null, ptr %ctrl, align 8\n")
+        out.push("  br label %ready\npending:\n")
+        self.appendConstructEnum(mut out, pollType, 1, noHirType, "", "pollPending", sretPoll)
+        out.push("ready:\n")
+        if tSize > 0 {
+            out.push("  %payp = getelementptr inbounds i8, ptr %ctrl, i64 ")
+            out.pushFormat(payloadOffset)
+            out.push("\n  %val = load ")
+            out.push(self.typeString(tType).view())
+            out.push(", ptr %payp, align ")
+            out.pushFormat(self.typeAlign(tType))
+            out.push("\n")
+            self.appendConstructEnum(mut out, pollType, 0, tType, "%val", "pollReady", sretPoll)
+        } else {
+            self.appendConstructEnum(mut out, pollType, 0, noHirType, "", "pollReady", sretPoll)
+        }
+        out.push("}}\n\n")
+        return move out
+    }
+
+    fun emitAsyncConstructors(mut self) {
+        for i in 0..self.hir.functions.len() {
+            if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
+                continue
+            }
+            let func = self.hir.functions.at(i)
+            if !func.isAsync || func.abi != HirAbi.Zeno || func.isInterfaceMethod ||
+                self.hirFnIsGenericTemplate(func.id) {
+                continue
+            }
+            if !func.hasBody && func.qualifiedName.view() != "std.io.Stdin.read" {
+                continue
+            }
+            self.emitAsyncCtorAndRunner(func)
+        }
+    }
+
+    fun emitAsyncCtorAndRunner(mut self, func: HirFunction) {
+        if !func.hasBody {
+            self.emitImmediateAsyncCtor(func)
+            return
+        }
+        let baseSymbol = self.functionSymbolOfHir(func.id)
+        var ctorSym = String.from(baseSymbol.view())
+        ctorSym.push(".ctor")
+        let ctorRef = llvmGlobalRef(ctorSym.view())
+        let bodyRef = llvmGlobalRef(baseSymbol.view())
+        let paramCount = func.params.len()
+        let resultType = func.returnType
+        let controlSize = self.asyncControlSize(resultType)
+        let controlAlign = self.asyncControlAlign(resultType)
+        self.declareIfMissing("runtime.alloc.allocate", "declare ptr @runtime.alloc.allocate(i64, i64)")
+        self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
+        var ctor = String.from("define internal ptr ")
+        ctor.push(ctorRef.view())
+        ctor.push("(")
+        for i in 0..paramCount {
+            let param = func.params.at(i)
+            if i != 0 {
+                ctor.push(", ")
+            }
+            let mode = self.paramAbiMode(param.access, param.typeId, false)
+            if mode != AbiParamMode.Direct {
+                ctor.push("ptr %arg")
+            } else {
+                ctor.push(self.typeString(param.typeId).view())
+                ctor.push(" %arg")
+            }
+            ctor.pushFormat(i)
+        }
+        ctor.push(") {{\nentry:\n  %ctrl = call ptr @runtime.alloc.allocate(i64 ")
+        ctor.pushFormat(controlSize)
+        ctor.push(", i64 ")
+        ctor.pushFormat(controlAlign)
+        ctor.push(")\n  %isnull = icmp eq ptr %ctrl, null\n  br i1 %isnull, label %oom, label %init\noom:\n  call void @llvm.trap()\n  unreachable\ninit:\n")
+        ctor.push("  store ptr null, ptr %ctrl, align 8\n")
+        ctor.push("  %cxspace = getelementptr inbounds i8, ptr %ctrl, i64 8\n  store i64 0, ptr %cxspace, align 8\n")
+        ctor.push("  %donespace = getelementptr inbounds i8, ptr %ctrl, i64 16\n  store i64 0, ptr %donespace, align 8\n")
+        ctor.push("  %frame = call ptr ")
+        ctor.push(bodyRef.view())
+        ctor.push("(ptr %ctrl")
+        for i in 0..paramCount {
+            ctor.push(", ")
+            let param = func.params.at(i)
+            let mode = self.paramAbiMode(param.access, param.typeId, false)
+            if mode == AbiParamMode.Direct {
+                ctor.push(self.typeString(param.typeId).view())
+                ctor.push(" %arg")
+            } else {
+                ctor.push("ptr %arg")
+            }
+            ctor.pushFormat(i)
+        }
+        ctor.push(")\n  store ptr %frame, ptr %ctrl, align 8\n  ret ptr %ctrl\n}}\n\n")
+        self.functionOut.push(ctor.view())
+    }
+
+    fun emitImmediateAsyncCtor(mut self, func: HirFunction) {
+        let baseSymbol = self.functionSymbolOfHir(func.id)
+        var ctorSym = String.from(baseSymbol.view())
+        ctorSym.push(".ctor")
+        let ctorRef = llvmGlobalRef(ctorSym.view())
+        let rawRef = llvmGlobalRef(baseSymbol.view())
+        let paramCount = func.params.len()
+        let resultType = func.returnType
+        let resultSize = self.typeSize(resultType)
+        let payloadOffset = self.asyncPayloadOffset(resultType)
+        let controlSize = self.asyncControlSize(resultType)
+        let controlAlign = self.asyncControlAlign(resultType)
+        let rawSret = self.shimReturnSret(func, false)
+        self.declareIfMissing("runtime.alloc.allocate", "declare ptr @runtime.alloc.allocate(i64, i64)")
+        self.declareIfMissing("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+        self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
+        var out = String.from("define internal ptr ")
+        out.push(ctorRef.view())
+        out.push("(")
+        for i in 0..paramCount {
+            if i != 0 {
+                out.push(", ")
+            }
+            let mode = self.shimParamMode(func, i)
+            if mode != AbiParamMode.Direct {
+                out.push("ptr %arg")
+            } else {
+                out.push(self.typeString(func.params.at(i).typeId).view())
+                out.push(" %arg")
+            }
+            out.pushFormat(i)
+        }
+        out.push(") {{\nentry:\n")
+        var argList = String.from("")
+        if rawSret {
+            out.push("  %rawres = alloca ")
+            out.push(self.typeString(resultType).view())
+            out.push(", align ")
+            out.pushFormat(self.typeAlign(resultType))
+            out.push("\n")
+            argList.push("ptr ")
+            argList.push(self.sretAttributeText(resultType).view())
+            argList.push(" %rawres")
+        }
+        for i in 0..paramCount {
+            if argList.len() > 0 {
+                argList.push(", ")
+            }
+            let mode = self.shimParamMode(func, i)
+            if mode == AbiParamMode.Direct {
+                argList.push(self.typeString(func.params.at(i).typeId).view())
+                argList.push(" %arg")
+            } else {
+                argList.push("ptr %arg")
+            }
+            argList.pushFormat(i)
+        }
+        if rawSret {
+            out.push("  call void ")
+            out.push(rawRef.view())
+            out.push("(")
+            out.push(argList.view())
+            out.push(")\n")
+        } else {
+            out.push("  %rawval = call ")
+            out.push(self.returnTypeString(resultType).view())
+            out.push(" ")
+            out.push(rawRef.view())
+            out.push("(")
+            out.push(argList.view())
+            out.push(")\n")
+        }
+        out.push("  %ctrl = call ptr @runtime.alloc.allocate(i64 ")
+        out.pushFormat(controlSize)
+        out.push(", i64 ")
+        out.pushFormat(controlAlign)
+        out.push(")\n  %isnull = icmp eq ptr %ctrl, null\n  br i1 %isnull, label %oom, label %init\noom:\n  call void @llvm.trap()\n  unreachable\ninit:\n")
+        out.push("  store ptr null, ptr %ctrl, align 8\n")
+        out.push("  %cxspace = getelementptr inbounds i8, ptr %ctrl, i64 8\n  store i64 0, ptr %cxspace, align 8\n")
+        out.push("  %donespace = getelementptr inbounds i8, ptr %ctrl, i64 16\n  store i64 1, ptr %donespace, align 8\n")
+        if resultSize > 0 {
+            out.push("  %payload = getelementptr inbounds i8, ptr %ctrl, i64 ")
+            out.pushFormat(payloadOffset)
+            out.push("\n")
+            if rawSret {
+                out.push("  call void @llvm.memcpy.p0.p0.i64(ptr %payload, ptr %rawres, i64 ")
+                out.pushFormat(resultSize)
+                out.push(", i1 false)\n")
+            } else {
+                out.push("  store ")
+                out.push(self.typeString(resultType).view())
+                out.push(" %rawval, ptr %payload, align ")
+                out.pushFormat(self.typeAlign(resultType))
+                out.push("\n")
+            }
+        }
+        out.push("  ret ptr %ctrl\n}}\n\n")
+        self.functionOut.push(out.view())
+    }
+
 }

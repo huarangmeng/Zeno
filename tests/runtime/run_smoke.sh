@@ -70,6 +70,13 @@ EXPECTED_SYMBOLS=(
     runtime.task.cancel
     runtime.task.cancelRequested
     runtime.task.cancellationPoint
+    runtime.task.wake
+    runtime.task.generation
+    runtime.task.waitGeneration
+    runtime.task.cancelTokenCreate
+    runtime.task.cancelTokenRequest
+    runtime.task.cancelTokenEnter
+    runtime.task.cancelTokenDestroy
     runtime.io.bufferFree
     runtime.io.readStdin
     runtime.io.writeStdout

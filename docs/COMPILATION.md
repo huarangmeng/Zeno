@@ -61,7 +61,7 @@
 | E0801–E0803 | 静态初值非法、编译期求值失败、确定的非法常量操作 |
 | E0901、E0902 | MIR 验证失败、代码生成验证失败 |
 | E1001–E1004 | 未知字段或类型错误、配置无效、包身份或锁文件不符、依赖路径无效 |
-| E9001–E9005 | 异步降低、远程依赖、栈展开及未接通的线程与任务操作 |
+| E9001–E9005 | 远程依赖、栈展开、保留的线程/任务操作门控等 staged 诊断 |
 
 功能暂未支持时 `isStaged` 为真，附 `feature`。缺失实现不能以成功或虚构结果替代。更多工具命令见 [契约与工具](CONTRACTS.md)。
 
@@ -70,7 +70,7 @@
 用 `scripts/dev_verify.sh` 或 `scripts/verify_bootstrap.sh` 构建时，编译器旁会安装仅依赖 Python 3 标准库的 `zeno_driver.py`。编译器负责解析、检查、摘要、MIR 与 LLVM IR。辅助脚本负责主机文件指纹和产物校验。缺少脚本、Python 或可用缓存时，编译器仍可独立全量构建。
 
 - `zeno build` 在加载源码和名字解析**之前**先发现构建快照输入（根目录与依赖的 `src/**/*.zn`、内建标准库 `lib/zeno/{core,alloc,std}`、`Zeno.toml`、`Zeno.lock`）并核验构建回执。缓存目录依次取 `--cache-dir`、`ZENO_CACHE_DIR`、`~/.zeno/cache`。按输入集合（含新增/删除文件）、编译器/驱动/`clang`/运行时、目标、构建模式、清单、锁文件、链接参数和相关环境计算指纹。命中且现有输出内容与权限有效时直接跳过 `resolve`/前端/后端并返回；仅产物缺失、内容被改或不可执行时先尝试按已验证的对象与链接记录重链（Dev 二进制）；无法还原才进入增量编译。写入成功后重新校验输入并原子发布记录，失败不发布。
-- `--timings` 把各阶段纳秒数写到 stderr：`manifest`、`cache`、`resolve`、`load`、`resolve-names`、`query-probe`、`sema`、`sema-decls`、`sema-bodies`、`sema-consts`、`sema-mono`、`sema-effects`、`sema-contracts`、`sema-api`、`unit-plan`、`query-build`、`unit-materialize`、`query-publish`、`mir`、`llvm`、`toolchain` 与 `cache-publish`。`--explain-rebuild` 报告命中或首次具体重建原因（如 `receipt-missing`、`receipt-corrupt`、`input-changed|<path>`、`input-added|<path>`、`input-removed|<path>`、`manifest-changed|<path>`、`lockfile-changed|<path>`、`output-missing`、`output-modified`、`output-not-executable`、`output-symlink`、`relink-failed`、`compiler-changed`、`toolchain-changed`、`runtime-changed`、`target-changed`、`mode-changed`、`environment-changed`），并输出 `zeno sema functions=<n> checked=<n> reused=<n> instances=<n>`；检查缓存同时报告 `rechecked`/`reused`/`instances`。二者不改变诊断 JSON。重复构建默认启用校验，`--changed` 与此行为兼容。
+- `--timings` 把各阶段纳秒数写到 stderr：`manifest`、`cache`、`resolve`、`load`、`resolve-names`、`query-probe`、`sema`、`sema-decls`、`sema-bodies`、`sema-consts`、`sema-mono`、`sema-effects`、`sema-contracts`、`sema-api`、`unit-plan`、`query-build`、`unit-materialize`、`query-publish`、`mir`、`llvm`、`toolchain` 与 `cache-publish`。`--explain-rebuild` 报告命中或首次具体重建原因（如 `receipt-missing`、`receipt-corrupt`、`input-changed|<path>`、`input-added|<path>`、`input-removed|<path>`、`manifest-changed|<path>`、`lockfile-changed|<path>`、`output-missing`、`output-modified`、`output-not-executable`、`output-symlink`、`relink-failed`、`compiler-changed`、`toolchain-changed`、`runtime-changed`、`target-changed`、`mode-changed`、`environment-changed`），并输出 `zeno sema functions=<n> checked=<n> reused=<n> instances=<n> materialized=<n>`；检查缓存同时报告 `rechecked`/`reused`/`instances`。二者不改变诊断 JSON。重复构建默认启用校验，`--changed` 与此行为兼容。
 - 公开摘要记录参数访问、显式与默认返回来源、泛型（含 `const` 参数类型与默认类型参数）、ABI、导出符号、推导效果与契约、布局/对齐、字段与变体可见性、常量/静态初值、接口超接口、声明性注解及根包公开 `impl` 选择；MIR 与摘要读取同一个 `HirFunction` 函数效果字段。已有项目需审阅 `zeno api --update` 产生的摘要差异。
 - 运行 `python3 scripts/test_build_pipeline.py --compiler out/dev/zeno` 检查真实 CLI 的失效与产物校验。函数体复用的适用范围见下文。配额和缓存管理命令仍属于设计目标。
 

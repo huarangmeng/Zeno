@@ -18,7 +18,7 @@ use zeno.cli.options.{
 }
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError}
 use zeno.hir.{
-    HirExampleEntry, ResolveRequest, ResolvedPackage, ResolvedSymbolKind, SemaResult,
+    HirExampleEntry, ResolveRequest, ResolvedPackage, ResolvedSymbolKind, SemaResult, SemaTimings,
     defaultResolveRequest, defaultSemaOptions,
 }
 use zeno.manifest.zeroSpan
@@ -31,6 +31,7 @@ use zeno.sema.finalize.{finalizeState, packageSemaResult}
 use zeno.sema.prepareDeclarations
 use zeno.session.emit.{compileMultiUnitProduct, compileProduct}
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir}
+use zeno.telemetry.{CompileTelemetry, emitTelemetryStderr, emptyTelemetry, persistTelemetry}
 
 pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
     if !options.hasInput {
@@ -39,6 +40,35 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         msg.push(" requires an input path")
         return usageError(msg.view())
     }
+    let totalStart = Instant.now()
+    var telemetry = emptyTelemetry(command, options.input.view())
+    let exitCode = runSourceCommandInner(command, options, mut telemetry)
+    telemetry.totalNs = totalStart.elapsed().nanos
+    telemetry.exitCode = exitCode
+    telemetry.status = if exitCode == 0 { String.from("ok") } else { String.from("error") }
+    persistTelemetry(cacheRoot(options).view(), options.statsJsonPath.view(), telemetry)
+    emitTelemetryStderr(telemetry, options.stats, options.timings)
+    return exitCode
+}
+
+fun recordSemaTelemetry(mut telemetry: CompileTelemetry, timings: SemaTimings, fnCount: USize) {
+    telemetry.semaDeclsNs = timings.declNanos
+    telemetry.semaBodiesNs = timings.bodyNanos
+    telemetry.semaConstsNs = timings.constNanos
+    telemetry.semaMonoNs = timings.monoNanos
+    telemetry.semaEffectsNs = timings.effectsNanos
+    telemetry.semaContractsNs = timings.contractNanos
+    telemetry.semaApiNs = timings.apiNanos
+    telemetry.declarationsRebuilt = timings.rebuiltDecls
+    telemetry.declarationsReused = timings.reusedDecls
+    telemetry.functionsTotal = fnCount
+    telemetry.functionsChecked = timings.checkedBodies
+    telemetry.functionsReused = timings.reusedBodies
+    telemetry.functionsMaterialized = timings.materializedBodies
+    telemetry.instancesCreated = timings.monomorphized
+}
+
+fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: CompileTelemetry) -> I32 {
     var projectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
     var projectFiles = FileTable.new()
     var request = defaultResolveRequest(options.input.view(), isSingleSourceFile(options.input.view()))
@@ -48,10 +78,12 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
             request = move value
         }
         None => {
+            telemetry.manifestNs = manifestStart.elapsed().nanos
             elapsed(options, "manifest", manifestStart)
             return reportDiagnostics(mut projectDiagnostics, projectFiles, options.format)
         }
     }
+    telemetry.manifestNs = manifestStart.elapsed().nanos
     elapsed(options, "manifest", manifestStart)
 
     var output = String.empty()
@@ -76,15 +108,23 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
             output = executableOutputPath(output.view(), buildManifest.target.triple.view(), false)
         }
         let cacheStart = Instant.now()
+        let discStart = Instant.now()
         snapshotInputs = discoverBuildSnapshotInputs(options, request)
+        telemetry.discoverNs = discStart.elapsed().nanos
         let probe = buildReceiptForSnapshot(options, buildManifest, snapshotInputs, output.view(), "probe")
         relinkFailed = probe.relinkFailed
         receipt = move probe.token
+        let cacheElapsedNs = cacheStart.elapsed().nanos
+        telemetry.cacheProbeNs = cacheElapsedNs
         elapsed(options, "cache", cacheStart)
         if receipt.view() == "hit" || receipt.view() == "relinked" {
+            telemetry.filesDiscovered = snapshotInputs.len()
             if receipt.view() == "hit" {
+                telemetry.cacheHitKind = String.from("build-hit")
                 explain(options, "zeno reuse: verified output, rechecked=0 objects=0 links=0")
             } else {
+                telemetry.cacheHitKind = String.from("relinked")
+                telemetry.linkTimeNs = cacheElapsedNs
                 explain(options, "zeno reuse: verified objects, rechecked=0 objects=0 links=1")
             }
             if options.format == DiagnosticFormat.Text {
@@ -104,6 +144,18 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
     elapsed(options, "resolve", resolveStart)
     printTimingNanos(options, "load", resolved.loadNanos)
     printTimingNanos(options, "resolve-names", resolved.resolveNanos)
+    telemetry.discoverNs += resolved.discoverNanos
+    telemetry.loadReadNs += resolved.loadReadNanos
+    telemetry.lexParseNs += resolved.lexParseNanos
+    telemetry.fileSummaryNs += resolved.fileSummaryNanos
+    telemetry.resolveNamesNs += resolved.resolveNanos
+    telemetry.filesDiscovered = resolved.filesDiscovered
+    telemetry.filesParsed = resolved.filesParsed
+    telemetry.filesSummaryReused = resolved.filesSummaryReused
+    telemetry.modulesResolved = resolved.modulesResolved
+    telemetry.modulesSummaryReused = resolved.modulesSummaryReused
+    telemetry.cacheBytesRead += resolved.cacheBytesRead
+    telemetry.cacheBytesWritten += resolved.cacheBytesWritten
     appendDiagnostics(mut diagnostics, resolved.diagnostics)
     if !resolved.hasPackage || hasErrorDiagnostic(diagnostics) {
         if !hasErrorDiagnostic(diagnostics) {
@@ -159,6 +211,13 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         // The saved check facts do not retain every specialization needed for codegen.
         var session = beginQuerySession(options, request, package, mut state, !relinkFailed)
         let reused = session.probeCheckBodies(mut state, package)
+        let probeNs = probeStart.elapsed().nanos
+        telemetry.queryLoadNs = session.queryLoadNanos
+        telemetry.queryProbeNs = if probeNs >= session.queryLoadNanos { probeNs - session.queryLoadNanos } else { probeNs }
+        telemetry.queriesLoaded = session.queriesLoaded
+        telemetry.queriesValidated = session.queriesValidated
+        telemetry.instancesReused = session.reusedInstances
+        telemetry.cacheBytesRead += session.cacheBytesRead
         elapsed(options, "query-probe", probeStart)
         lowerPendingBodies(mut state, package)
         var summary = finalizeState(mut state, package, semaOptions)
@@ -178,6 +237,12 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         printTimingNanos(options, "sema-effects", state.timings.effectsNanos)
         printTimingNanos(options, "sema-contracts", state.timings.contractNanos)
         printTimingNanos(options, "sema-api", state.timings.apiNanos)
+        recordSemaTelemetry(mut telemetry, state.timings, state.hir.functions.len())
+        if reused > 0 || telemetry.filesSummaryReused > 0 || telemetry.modulesSummaryReused > 0 {
+            telemetry.cacheHitKind = String.from("incremental")
+        } else {
+            telemetry.cacheHitKind = String.from("full")
+        }
         if options.explain || options.timings {
             var line = String.from("zeno sema functions=")
             line.pushFormat(state.hir.functions.len())
@@ -187,6 +252,8 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
             line.pushFormat(state.timings.reusedBodies)
             line.push(" instances=")
             line.pushFormat(state.timings.monomorphized)
+            line.push(" materialized=")
+            line.pushFormat(state.timings.materializedBodies)
             eprintln(line.view())
         }
         appendDiagnostics(mut diagnostics, state.diagnostics)
@@ -209,29 +276,37 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
             clangPath.view(),
             triple,
         )
+        telemetry.unitPlanNs = planStart.elapsed().nanos
         elapsed(options, "unit-plan", planStart)
         let qdbStart = Instant.now()
         let qdbText = session.buildQueryDbText(state, package, plan.mirRows, plan.unitRows)
         let qdbPath = String.from(session.cachePath.view())
+        telemetry.queryBuildNs = qdbStart.elapsed().nanos
         elapsed(options, "query-build", qdbStart)
         let matStart = Instant.now()
         materializeDirtyDevUnits(mut session, mut state, package, mut plan)
+        telemetry.unitMaterializeNs = matStart.elapsed().nanos
+        telemetry.functionsMaterialized = state.timings.materializedBodies
         elapsed(options, "unit-materialize", matStart)
         var sema = packageSemaResult(move state, move summary)
         let ok = compileMultiUnitProduct(
             options, package, move sema, move plan, mut diagnostics, output.view(), receipt.view(),
+            mut telemetry,
         )
         if !ok {
             return reportDiagnostics(mut diagnostics, files, options.format)
         }
         if qdbPath.len() > 0 && qdbText.len() > 0 {
-            writeQueryDbText(qdbPath.view(), qdbText.view())
+            let qWriteStart = Instant.now()
+            telemetry.cacheBytesWritten += writeQueryDbText(qdbPath.view(), qdbText.view())
+            telemetry.cachePublishNs += qWriteStart.elapsed().nanos
         }
         if receipt.len() == 64 {
             let publishStart = Instant.now()
             let _ = buildReceiptForSnapshot(
                 options, package.rootManifest, snapshotInputs, output.view(), receipt.view(),
             )
+            telemetry.cachePublishNs += publishStart.elapsed().nanos
             elapsed(options, "cache-publish", publishStart)
         }
         if options.format == DiagnosticFormat.Text {
@@ -241,7 +316,7 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
     }
 
     let semaStart = Instant.now()
-    var sema = checkWithReuse(options, request, package, semaOptions, command == "check")
+    var sema = checkWithReuse(options, request, package, semaOptions, command == "check", mut telemetry)
     elapsed(options, "sema", semaStart)
     printTimingNanos(options, "sema-decls", sema.timings.declNanos)
     printTimingNanos(options, "sema-bodies", sema.timings.bodyNanos)
@@ -250,6 +325,12 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
     printTimingNanos(options, "sema-effects", sema.timings.effectsNanos)
     printTimingNanos(options, "sema-contracts", sema.timings.contractNanos)
     printTimingNanos(options, "sema-api", sema.timings.apiNanos)
+    recordSemaTelemetry(mut telemetry, sema.timings, sema.module.functions.len())
+    if telemetry.functionsReused > 0 || telemetry.filesSummaryReused > 0 || telemetry.modulesSummaryReused > 0 {
+        telemetry.cacheHitKind = String.from("incremental")
+    } else {
+        telemetry.cacheHitKind = String.from("full")
+    }
     if options.explain || options.timings {
         var line = String.from("zeno sema functions=")
         line.pushFormat(sema.module.functions.len())
@@ -259,6 +340,8 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         line.pushFormat(sema.timings.reusedBodies)
         line.push(" instances=")
         line.pushFormat(sema.timings.monomorphized)
+        line.push(" materialized=")
+        line.pushFormat(sema.timings.materializedBodies)
         eprintln(line.view())
     }
     appendDiagnostics(mut diagnostics, sema.diagnostics)
@@ -285,13 +368,17 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         return runApiCommand(options, sema, files, mut diagnostics)
     }
     if command == "test" {
-        return runTestCommand(options, package, move sema, files, mut diagnostics)
+        return runTestCommand(options, package, move sema, files, mut diagnostics, mut telemetry)
     }
     if command == "build" {
-        let status = runBuildCommand(options, package, move sema, files, mut diagnostics, output.view(), receipt.view())
+        let status = runBuildCommand(
+            options, package, move sema, files, mut diagnostics, output.view(), receipt.view(),
+            mut telemetry,
+        )
         if status == 0 && receipt.len() == 64 {
             let publishStart = Instant.now()
             let _ = buildReceiptForSnapshot(options, package.rootManifest, snapshotInputs, output.view(), receipt.view())
+            telemetry.cachePublishNs += publishStart.elapsed().nanos
             elapsed(options, "cache-publish", publishStart)
         }
         return status
@@ -376,9 +463,14 @@ fun reportUnreadableApi(path: Text, mut diagnostics: Vec<Diagnostic>) {
     diagnostics.push(makeError(.ApiMismatch, message.view(), "api", "io", zeroSpan(0)))
 }
 
-fun runBuildCommand(options: CliOptions, package: ResolvedPackage, move sema: SemaResult, files: FileTable, mut diagnostics: Vec<Diagnostic>, output: Text, receipt: Text) -> I32 {
+fun runBuildCommand(
+    options: CliOptions, package: ResolvedPackage, move sema: SemaResult, files: FileTable,
+    mut diagnostics: Vec<Diagnostic>, output: Text, receipt: Text, mut telemetry: CompileTelemetry,
+) -> I32 {
     let outputPath = String.from(output)
-    let ok = compileProduct(options, package, move sema, mut diagnostics, output, false, receipt)
+    let ok = compileProduct(
+        options, package, move sema, mut diagnostics, output, false, receipt, mut telemetry,
+    )
     if !ok {
         return reportDiagnostics(mut diagnostics, files, options.format)
     }
@@ -437,7 +529,10 @@ fun cloneExampleEntry(entry: HirExampleEntry) -> HirExampleEntry {
     }
 }
 
-fun runTestCommand(options: CliOptions, package: ResolvedPackage, move sema: SemaResult, files: FileTable, mut diagnostics: Vec<Diagnostic>) -> I32 {
+fun runTestCommand(
+    options: CliOptions, package: ResolvedPackage, move sema: SemaResult, files: FileTable,
+    mut diagnostics: Vec<Diagnostic>, mut telemetry: CompileTelemetry,
+) -> I32 {
     if hasErrorDiagnostic(diagnostics) {
         return reportDiagnostics(mut diagnostics, files, options.format)
     }
@@ -460,7 +555,7 @@ fun runTestCommand(options: CliOptions, package: ResolvedPackage, move sema: Sem
         false,
     )
     let ok = compileProduct(
-        options, package, move sema, mut diagnostics, outputPath.view(), true, "",
+        options, package, move sema, mut diagnostics, outputPath.view(), true, "", mut telemetry,
     )
     if !ok {
         return reportDiagnostics(mut diagnostics, files, options.format)

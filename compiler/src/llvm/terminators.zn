@@ -99,6 +99,12 @@ impl LlvmEmitter {
             .Unreachable => {
                 self.emitLine("  unreachable")
             }
+            .AwaitCheck => {
+                self.emitAwaitCheckTerminator(term, blockId)
+            }
+            .AsyncFinish => {
+                self.emitAsyncFinishTerminator()
+            }
         }
     }
 
@@ -875,16 +881,25 @@ impl LlvmEmitter {
                 }
             }
             self.noteUnitFnReference(term.callee.fnId)
-            let symbol = self.functionSymbolOfHir(term.callee.fnId)
-            let ref = llvmGlobalRef(symbol.view())
+            var symbol = self.functionSymbolOfHir(term.callee.fnId)
             let directC = self.usesDirectCAbi(term.callee.fnId)
             var paramTypes = Vec::<HirTypeId>.withCapacity(term.args.len())
             var paramModes = Vec::<AbiParamMode>.withCapacity(term.args.len())
             if hasHirFn {
                 let func = self.hir.function(term.callee.fnId)
-                returnType = func.returnType
-                if self.hirReturnsPointer(term.callee.fnId) {
-                    returnsPtr = true
+                if func.isAsync {
+                    symbol.push(".ctor")
+                    if term.hasDestination && term.destination.local != noMirLocal {
+                        returnType = self.placeType(term.destination)
+                    } else {
+                        returnType = noHirType
+                    }
+                    returnsPtr = false
+                } else {
+                    returnType = func.returnType
+                    if self.hirReturnsPointer(term.callee.fnId) {
+                        returnsPtr = true
+                    }
                 }
                 for i in 0..term.args.len() {
                     if i < func.params.len() {
@@ -902,6 +917,7 @@ impl LlvmEmitter {
                     paramModes.push(.Direct)
                 }
             }
+            let ref = llvmGlobalRef(symbol.view())
             returnMode = self.returnAbiMode(returnType, returnsPtr, directC)
             needsSpill = returnMode == .Sret &&
                 !self.sretDestinationIsDirect(term.hasDestination, term.destination, returnType)
@@ -1413,6 +1429,51 @@ impl LlvmEmitter {
     }
 
     pub fun emitReturnTerminator(mut self) {
+        let mirFn = self.mir.function(self.state.mirFnId)
+        if mirFn.isAsync {
+            self.declareCoroIntrinsics()
+            let ctrl = self.newValue()
+            var ctrlLine = String.from("  ")
+            ctrlLine.push(ctrl.view())
+            ctrlLine.push(" = load ptr, ptr %zeno.ctrl, align 8")
+            self.emitLine(ctrlLine.view())
+            let retLocal = self.state.returnLocal
+            let retType = self.state.returnType
+            if retLocal != noMirLocal && self.typeSize(retType) > 0 {
+                let value = self.emitLoadLocal(retLocal)
+                let payloadOffset = self.asyncPayloadOffset(retType)
+                let dst = self.newValue()
+                var dstLine = String.from("  ")
+                dstLine.push(dst.view())
+                dstLine.push(" = getelementptr inbounds i8, ptr ")
+                dstLine.push(ctrl.view())
+                dstLine.push(", i64 ")
+                dstLine.pushFormat(payloadOffset)
+                self.emitLine(dstLine.view())
+                var storeLine = String.from("  store ")
+                storeLine.push(self.typeString(retType).view())
+                storeLine.push(" ")
+                storeLine.push(value.view())
+                storeLine.push(", ptr ")
+                storeLine.push(dst.view())
+                storeLine.push(", align ")
+                storeLine.pushFormat(self.typeAlign(retType))
+                self.emitLine(storeLine.view())
+            }
+            let donePtr = self.newValue()
+            var doneAddr = String.from("  ")
+            doneAddr.push(donePtr.view())
+            doneAddr.push(" = getelementptr inbounds i8, ptr ")
+            doneAddr.push(ctrl.view())
+            doneAddr.push(", i64 16")
+            self.emitLine(doneAddr.view())
+            var doneStore = String.from("  store i64 1, ptr ")
+            doneStore.push(donePtr.view())
+            doneStore.push(", align 8")
+            self.emitLine(doneStore.view())
+            self.emitLine("  br label %async.final")
+            return
+        }
         let retType = self.state.returnType
         var retText = self.returnTypeString(retType)
         if self.state.returnsSret {
@@ -1462,6 +1523,209 @@ impl LlvmEmitter {
         line.push(" ")
         line.push(value.view())
         self.emitLine(line.view())
+    }
+
+    pub fun emitAsyncFinishTerminator(mut self) {
+        self.declareCoroIntrinsics()
+        self.declareIfMissing("runtime.alloc.deallocate", "declare void @runtime.alloc.deallocate(ptr, i64, i64)")
+        let freed = self.newValue()
+        var line = String.from("  ")
+        line.push(freed.view())
+        line.push(" = call ptr @llvm.coro.free(token %zeno.coro.id, ptr %zeno.h)")
+        self.emitLine(line.view())
+        let isnull = self.newValue()
+        var nullLine = String.from("  ")
+        nullLine.push(isnull.view())
+        nullLine.push(" = icmp eq ptr ")
+        nullLine.push(freed.view())
+        nullLine.push(", null")
+        self.emitLine(nullLine.view())
+        var branch = String.from("  br i1 ")
+        branch.push(isnull.view())
+        branch.push(", label %async.end, label %zeno.free")
+        self.emitLine(branch.view())
+        self.functionOut.push("zeno.free:\n")
+        let size = self.newValue()
+        var sizeLine = String.from("  ")
+        sizeLine.push(size.view())
+        sizeLine.push(" = call i64 @llvm.coro.size()")
+        self.emitLine(sizeLine.view())
+        var callLine = String.from("  call void @runtime.alloc.deallocate(ptr ")
+        callLine.push(freed.view())
+        callLine.push(", i64 ")
+        callLine.push(size.view())
+        callLine.push(", i64 16)")
+        self.emitLine(callLine.view())
+        self.emitLine("  br label %async.end")
+    }
+
+    pub fun emitAwaitCheckTerminator(mut self, term: MirTerminator, blockId: MirBlockId) {
+        self.declareCoroIntrinsics()
+        let helperFn = self.hir.function(term.dispatchFn)
+        let pollType = helperFn.returnType
+        let tType = self.variantFieldTypeConcrete(pollType, 0, 0)
+        let pollTyStr = self.typeString(pollType)
+        let pollPtr = self.emitPlacePointer(clonePlace(term.destination))
+        let tagPtr = self.newValue()
+        var line = String.from("  ")
+        line.push(tagPtr.view())
+        line.push(" = getelementptr inbounds ")
+        line.push(pollTyStr.view())
+        line.push(", ptr ")
+        line.push(pollPtr.view())
+        line.push(", i32 0, i32 0")
+        self.emitLine(line.view())
+        let tag = self.newValue()
+        line = String.from("  ")
+        line.push(tag.view())
+        line.push(" = load i64, ptr ")
+        line.push(tagPtr.view())
+        line.push(", align 8")
+        self.emitLine(line.view())
+        let isReady = self.newValue()
+        line = String.from("  ")
+        line.push(isReady.view())
+        line.push(" = icmp eq i64 ")
+        line.push(tag.view())
+        line.push(", 0")
+        self.emitLine(line.view())
+        line = String.from("  br i1 ")
+        line.push(isReady.view())
+        line.push(", label %bb")
+        line.pushFormat(blockId)
+        line.push(".ready, label %bb")
+        line.pushFormat(blockId)
+        line.push(".pending")
+        self.emitLine(line.view())
+
+        self.functionOut.push("bb")
+        self.functionOut.pushFormat(blockId)
+        self.functionOut.push(".ready:\n")
+        let resultLocal = term.resultPlace.local
+        let resultType = self.placeType(term.resultPlace)
+        if resultLocal != noMirLocal && self.typeSize(resultType) > 0 {
+            let payloadOffset = self.enumPayloadFieldOffset(pollType, 0, 0)
+            let payloadPtr = self.newValue()
+            line = String.from("  ")
+            line.push(payloadPtr.view())
+            line.push(" = getelementptr inbounds i8, ptr ")
+            line.push(pollPtr.view())
+            line.push(", i64 ")
+            line.pushFormat(payloadOffset)
+            self.emitLine(line.view())
+            let val = self.newValue()
+            line = String.from("  ")
+            line.push(val.view())
+            line.push(" = load ")
+            line.push(self.typeString(tType).view())
+            line.push(", ptr ")
+            line.push(payloadPtr.view())
+            line.push(", align ")
+            line.pushFormat(self.typeAlign(tType))
+            self.emitLine(line.view())
+            let resultPtr = self.emitPlacePointer(clonePlace(term.resultPlace))
+            line = String.from("  store ")
+            line.push(self.typeString(resultType).view())
+            line.push(" ")
+            line.push(val.view())
+            line.push(", ptr ")
+            line.push(resultPtr.view())
+            line.push(", align ")
+            line.pushFormat(self.typeAlign(resultType))
+            self.emitLine(line.view())
+        }
+        if resultLocal != noMirLocal {
+            let resultInfo = self.mir.function(self.state.mirFnId).local(resultLocal)
+            if resultInfo.hasDropFlag {
+                line = String.from("  store i1 true, ptr %drop.")
+                line.pushFormat(resultInfo.dropFlag)
+                self.emitLine(line.view())
+            }
+        }
+        if term.dropPlace.local != noMirLocal {
+            if term.hasDropFlag {
+                let flagVal = self.newValue()
+                line = String.from("  ")
+                line.push(flagVal.view())
+                line.push(" = load i1, ptr %drop.")
+                line.pushFormat(term.dropFlag)
+                self.emitLine(line.view())
+                line = String.from("  br i1 ")
+                line.push(flagVal.view())
+                line.push(", label %bb")
+                line.pushFormat(blockId)
+                line.push(".fdrop, label %bb")
+                line.pushFormat(blockId)
+                line.push(".fdone")
+                self.emitLine(line.view())
+                self.functionOut.push("bb")
+                self.functionOut.pushFormat(blockId)
+                self.functionOut.push(".fdrop:\n")
+                line = String.from("  store i1 false, ptr %drop.")
+                line.pushFormat(term.dropFlag)
+                self.emitLine(line.view())
+                self.emitDropPlace(term.dropPlace, 0)
+                line = String.from("  br label %bb")
+                line.pushFormat(blockId)
+                line.push(".fdone")
+                self.emitLine(line.view())
+                self.functionOut.push("bb")
+                self.functionOut.pushFormat(blockId)
+                self.functionOut.push(".fdone:\n")
+            } else {
+                self.emitDropPlace(term.dropPlace, 0)
+            }
+        }
+        let nextTarget = term.next.target
+        if nextTarget != noMirBlock && nextTarget < self.mir.function(self.state.mirFnId).blocks.len() {
+            line = String.from("  br label %bb")
+            line.pushFormat(nextTarget)
+            self.emitLine(line.view())
+        } else {
+            self.emitLine("  unreachable")
+        }
+
+        self.functionOut.push("bb")
+        self.functionOut.pushFormat(blockId)
+        self.functionOut.push(".pending:\n")
+        let save = self.newValue()
+        line = String.from("  ")
+        line.push(save.view())
+        line.push(" = call token @llvm.coro.save(ptr %zeno.h)")
+        self.emitLine(line.view())
+        let susp = self.newValue()
+        line = String.from("  ")
+        line.push(susp.view())
+        line.push(" = call i8 @llvm.coro.suspend(token ")
+        line.push(save.view())
+        line.push(", i1 false)")
+        self.emitLine(line.view())
+        let mirFn = self.mir.function(self.state.mirFnId)
+        var cleanupLabel = String.from("async.end")
+        if mirFn.asyncCleanupBlock != noMirBlock {
+            cleanupLabel = String.from("bb")
+            cleanupLabel.pushFormat(mirFn.asyncCleanupBlock)
+        }
+        line = String.from("  switch i8 ")
+        line.push(susp.view())
+        line.push(", label %async.end [ i8 0, label %bb")
+        line.pushFormat(blockId)
+        line.push(".resume i8 1, label %")
+        line.push(cleanupLabel.view())
+        line.push(" ]")
+        self.emitLine(line.view())
+        self.functionOut.push("bb")
+        self.functionOut.pushFormat(blockId)
+        self.functionOut.push(".resume:\n")
+        self.emitAsyncLoadContext()
+        let loopTarget = term.otherwise.target
+        if loopTarget != noMirBlock && loopTarget < mirFn.blocks.len() {
+            line = String.from("  br label %bb")
+            line.pushFormat(loopTarget)
+            self.emitLine(line.view())
+        } else {
+            self.emitLine("  unreachable")
+        }
     }
 
     pub fun emitDropTerminator(mut self, term: MirTerminator, blockId: MirBlockId) {

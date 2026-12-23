@@ -76,6 +76,35 @@ zeno_runtime_task_cancel_requested(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM(
 ZENO_RUNTIME_API int32_t
 zeno_runtime_task_cancellation_point(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancellationPoint");
 
+
+/* Global cooperative wake generation used by the async task runtime. */
+ZENO_RUNTIME_API void
+zeno_runtime_task_wake(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.wake");
+
+ZENO_RUNTIME_API uint64_t
+zeno_runtime_task_generation(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.generation");
+
+ZENO_RUNTIME_API uint64_t
+zeno_runtime_task_wait_generation(uint64_t seen)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.waitGeneration");
+
+/* Cancellation tokens identify cooperative tasks driven by user-level futures. */
+ZENO_RUNTIME_API uint64_t
+zeno_runtime_task_cancel_token_create(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelTokenCreate");
+
+ZENO_RUNTIME_API void
+zeno_runtime_task_cancel_token_request(uint64_t token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelTokenRequest");
+
+ZENO_RUNTIME_API void
+zeno_runtime_task_cancel_token_enter(uint64_t token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelTokenEnter");
+
+ZENO_RUNTIME_API void
+zeno_runtime_task_cancel_token_destroy(uint64_t token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.cancelTokenDestroy");
+
 #ifdef __cplusplus
 }
 #endif

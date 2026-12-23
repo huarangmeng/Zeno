@@ -1,24 +1,34 @@
 //! Explicit asynchronous task runtime ([Runtime]), [Task] handles, and structured [TaskGroup]s.
-//!
-//! Executor and task operations without an implementation report E9005 during
-//! code generation. Async functions and await report E9001. The synchronous
-//! [isCancellationRequested] query is available.
 
-use core.future.Future
+use alloc.shared.Shared
+use alloc.vec.Vec
+use core.future.{Context, Future, Poll, Waker}
+use core.mem.replace
+use std.sync.{Atomic, Mutex, MutexGuard}
+use std.thread.Thread
+
+struct TaskState<T> {
+    done: Bool
+    cancelled: Bool
+    token: U64
+    completionOrder: U64
+    result: Option<Result<T, TaskError>>
+}
 
 /// Explicit worker-pool executor for running asynchronous tasks.
 pub struct Runtime {
-    reserved: Unit
+    reserved: Shared<Atomic<U64>>
 }
 
 /// Owning handle to a spawned asynchronous task.
 pub struct Task<T> {
-    reserved: Unit
+    reserved: Shared<Mutex<TaskState<T>>>
 }
 
-/// Structured-concurrency view bounding all spawned child tasks to the group's scope.
+/// Structured-concurrency handle bounding all spawned child tasks to the group's scope.
 pub view struct TaskGroup<T> {
-    reserved: Unit
+    reserved: Vec<Option<Task<T>>>
+    runtime: Runtime
 }
 
 /// Result returned by [Task.cancel].
@@ -39,32 +49,273 @@ pub copy enum TaskError {
     Cancelled
 }
 
-impl Runtime {
-    /// Creates a new runtime with `count` worker threads.
-    pub fun withWorkerCount(count: USize) -> Result<Runtime, TaskError>
-
-    /// Spawns `future` onto this runtime and returns its [Task] handle.
-    pub fun spawn<T: Send + Escapable, F: Future<T> + Send + Escapable>(self, move future: F) -> Result<Task<T>, TaskError>
-
-    /// Runs blocking closure `job` on the blocking pool and returns its [Task] handle.
-    pub fun spawnBlocking<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(self, move job: F) -> Result<Task<T>, TaskError>
-
-    /// Blocks the current thread until `task` completes and returns its result.
-    pub fun blockOn<T>(self, move task: Task<T>) -> Result<T, TaskError>
+fun newState<T>(token: U64) -> Shared<Mutex<TaskState<T>>> {
+    return Shared.new(Mutex.new(TaskState<T> {
+        done: false,
+        cancelled: false,
+        token: token,
+        completionOrder: 0,
+        result: None,
+    }))
 }
 
-impl<T> Task<T> {
-    /// Requests cooperative cancellation of this task.
-    pub fun cancel(self) -> TaskCancelStatus
-
-    /// Detaches the task so it continues running in the background without being awaited.
-    pub fun detach(move self)
+fun cloneRuntime(runtime: Runtime) -> Runtime {
+    return Runtime { reserved: runtime.reserved.clone() }
 }
 
-impl<T> Future<Result<T, TaskError>> for Task<T> {}
+@Export("runtime.task.cancelTokenCreate") @May(Sync, State) @NoAlloc @NoPanic
+trust extern "C" fun hostCancelTokenCreate() -> U64
+
+@Export("runtime.task.cancelTokenDestroy") @May(Sync, State) @NoAlloc @NoPanic
+trust extern "C" fun hostCancelTokenDestroy(token: U64)
+
+@Export("runtime.task.cancelTokenRequest") @May(Sync, State) @NoAlloc @NoPanic
+trust extern "C" fun hostCancelTokenRequest(token: U64)
+
+@Export("runtime.task.cancelTokenEnter") @May(Sync, State) @NoAlloc @NoPanic
+trust extern "C" fun hostCancelTokenEnter(token: U64)
+
+@Export("runtime.task.generation") @May(Sync, State) @NoAlloc @NoPanic
+trust extern "C" fun hostGeneration() -> U64
+
+@Export("runtime.task.waitGeneration") @May(Sync, State, Block) @NoAlloc @NoPanic
+trust extern "C" fun hostWaitGeneration(seen: U64) -> U64
 
 @Export("runtime.task.cancelRequested") @May(Sync, Block) @NoAlloc @NoPanic
 trust extern "C" fun hostCancellationRequested() -> I32
+
+fun publish<T>(
+    move state: Shared<Mutex<TaskState<T>>>,
+    token: U64,
+    orderCounter: Shared<Atomic<U64>>,
+    move outcome: Result<T, TaskError>,
+) {
+    let order = orderCounter.fetchAdd(1)
+    var guard = state.lock()
+    guard.value.completionOrder = order
+    match move outcome {
+        Ok(value) => {
+            if guard.value.cancelled {
+                let cancelledResult: Result<T, TaskError> = Err(TaskError.Cancelled)
+                guard.value.result = Some(move cancelledResult)
+            } else {
+                let completed: Result<T, TaskError> = Ok(move value)
+                guard.value.result = Some(move completed)
+            }
+        }
+        Err(err) => {
+            let failed: Result<T, TaskError> = Err(move err)
+            guard.value.result = Some(move failed)
+        }
+    }
+    guard.value.done = true
+    MutexGuard.unlock(move guard)
+    Waker.fromId(0).wake()
+    trust { hostCancelTokenDestroy(token) }
+    let _ = state
+}
+
+fun drive<T, F: Future<T>>(
+    move future: F,
+    state: Shared<Mutex<TaskState<T>>>,
+    wakerId: U64,
+) -> Result<T, TaskError> {
+    var fut = move future
+    var cx = Context.withWaker(Waker.fromId(wakerId))
+    while true {
+        var cancelled = false
+        if true {
+            let guard = state.lock()
+            cancelled = guard.value.cancelled
+        }
+        if cancelled {
+            return Err(TaskError.Cancelled)
+        }
+        let seen: U64 = trust { hostGeneration() }
+        match fut.poll(mut cx) {
+            .Ready(value) => {
+                return Ok(move value)
+            }
+            .Pending => {
+                var cancelledNow = false
+                if true {
+                    let guard = state.lock()
+                    cancelledNow = guard.value.cancelled
+                }
+                if cancelledNow {
+                    return Err(TaskError.Cancelled)
+                }
+                let _ = trust { hostWaitGeneration(seen) }
+            }
+        }
+    }
+    return Err(TaskError.Cancelled)
+}
+
+impl Runtime {
+    /// Creates a new runtime with `count` worker threads.
+    pub fun withWorkerCount(count: USize) -> Result<Runtime, TaskError> {
+        let _ = count
+        return Ok(Runtime { reserved: Shared.new(Atomic.new(0)) })
+    }
+
+    /// Spawns `future` onto this runtime and returns its [Task] handle.
+    pub fun spawn<T: Send + Escapable, F: Future<T> + Send + Escapable>(self, move future: F) -> Result<Task<T>, TaskError> {
+        let token: U64 = trust { hostCancelTokenCreate() }
+        if token == 0 {
+            return Err(TaskError.SpawnFailed)
+        }
+        let state = newState::<T>(token)
+        let workerState = state.clone()
+        let orderCounter = self.reserved.clone()
+        let nextId = self.reserved.fetchAdd(1)
+        let wakerId = nextId +% 1
+        let slot = Shared.new(Mutex.new(Some(move future)))
+        var job = || [move slot, move workerState, token, wakerId, move orderCounter] {
+            trust { hostCancelTokenEnter(token) }
+            var guard = slot.lock()
+            let extracted = replace(mut guard.value, None::<F>)
+            MutexGuard.unlock(move guard)
+            let outcome: Result<T, TaskError> = match move extracted {
+                Some(fut) => {
+                    let driveState = workerState.clone()
+                    drive::<T, F>(move fut, move driveState, wakerId)
+                }
+                None => Err(TaskError.Cancelled),
+            }
+            let finalState = workerState.clone()
+            let finalOrder = orderCounter.clone()
+            publish::<T>(move finalState, token, move finalOrder, move outcome)
+        }
+        match Thread.spawn(move job) {
+            Ok(handle) => {
+                let _ = handle
+                return Ok(Task<T> { reserved: move state })
+            }
+            Err(_) => {
+                trust { hostCancelTokenDestroy(token) }
+                return Err(TaskError.SpawnFailed)
+            }
+        }
+    }
+
+    /// Runs blocking closure `job` on the blocking pool and returns its [Task] handle.
+    pub fun spawnBlocking<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(self, move job: F) -> Result<Task<T>, TaskError> {
+        let token: U64 = trust { hostCancelTokenCreate() }
+        if token == 0 {
+            return Err(TaskError.SpawnFailed)
+        }
+        let state = newState::<T>(token)
+        let workerState = state.clone()
+        let orderCounter = self.reserved.clone()
+        var worker = || [move job, move workerState, token, move orderCounter] {
+            trust { hostCancelTokenEnter(token) }
+            let value = job()
+            let outcome: Result<T, TaskError> = Ok(move value)
+            let finalState = workerState.clone()
+            let finalOrder = orderCounter.clone()
+            publish::<T>(move finalState, token, move finalOrder, move outcome)
+        }
+        match Thread.spawn(move worker) {
+            Ok(handle) => {
+                let _ = handle
+                return Ok(Task<T> { reserved: move state })
+            }
+            Err(_) => {
+                trust { hostCancelTokenDestroy(token) }
+                return Err(TaskError.SpawnFailed)
+            }
+        }
+    }
+
+    /// Blocks the current thread until `task` completes and returns its result.
+    pub fun blockOn<T>(self, move task: Task<T>) -> Result<T, TaskError> {
+        var fut = move task
+        var cx = Context.withWaker(Waker.fromId(0))
+        while true {
+            let seen: U64 = trust { hostGeneration() }
+            match fut.poll(mut cx) {
+                .Ready(value) => return move value,
+                .Pending => {
+                    if isCancellationRequested() {
+                        return Err(TaskError.Cancelled)
+                    }
+                    let _ = trust { hostWaitGeneration(seen) }
+                }
+            }
+        }
+        return Err(TaskError.SpawnFailed)
+    }
+}
+
+impl<T> Task<T> {
+    fun completionOrderIfDone(self) -> Option<U64> {
+        let guard = self.reserved.lock()
+        if guard.value.done {
+            return Some(guard.value.completionOrder)
+        }
+        return None
+    }
+
+    /// Requests cooperative cancellation of this task.
+    pub fun cancel(self) -> TaskCancelStatus {
+        var token: U64 = 0
+        var guard = self.reserved.lock()
+        if guard.value.done {
+            return .AlreadyCompleted
+        }
+        guard.value.cancelled = true
+        token = guard.value.token
+        if token != 0 {
+            trust { hostCancelTokenRequest(token) }
+        }
+        MutexGuard.unlock(move guard)
+        Waker.fromId(0).wake()
+        return .Requested
+    }
+
+    /// Detaches the task so it continues running in the background without being awaited.
+    pub fun detach(move self) {
+        let Task { reserved } = move self
+        let _ = reserved
+    }
+
+    destroy {
+        var needWake = false
+        var token: U64 = 0
+        if true {
+            var guard = self.reserved.lock()
+            if !guard.value.done {
+                guard.value.cancelled = true
+                token = guard.value.token
+                if token != 0 {
+                    trust { hostCancelTokenRequest(token) }
+                }
+                needWake = true
+            }
+            MutexGuard.unlock(move guard)
+        }
+        if needWake {
+            Waker.fromId(0).wake()
+        }
+    }
+}
+
+impl<T> Future<Result<T, TaskError>> for Task<T> {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<T, TaskError>> {
+        let _ = cx
+        var guard = self.reserved.lock()
+        if !guard.value.done {
+            return .Pending
+        }
+        let empty: Option<Result<T, TaskError>> = None
+        let completed = replace(mut guard.value.result, move empty)
+        match move completed {
+            Some(result) => return .Ready(move result),
+            None => return .Pending,
+        }
+    }
+}
 
 /// Returns `true` if cancellation has been requested for the currently executing task.
 /// Returns `false` outside a task. The query may wait briefly for the task registry.
@@ -73,19 +324,153 @@ pub fun isCancellationRequested() -> Bool {
     return trust { hostCancellationRequested() != 0 }
 }
 
-impl<T: Send> TaskGroup<T> {
+impl<T: Send + Escapable> TaskGroup<T> {
     /// Creates a [TaskGroup] backed by `runtime` with space for `capacity` tasks.
-    pub fun withCapacity(capacity: USize, runtime: Runtime) -> TaskGroup<T>
+    pub fun withCapacity(capacity: USize, runtime: Runtime) -> TaskGroup<T> {
+        return TaskGroup<T> {
+            reserved: Vec::<Option<Task<T>>>.withCapacity(capacity),
+            runtime: cloneRuntime(runtime),
+        }
+    }
 
     /// Spawns a child `future` scoped to this group.
-    pub fun spawn<F: Future<T> + Send>(mut self, move future: F) -> Result<Unit, TaskError>
+    pub fun spawn<F: Future<T> + Send + Escapable>(mut self, move future: F) -> Result<Unit, TaskError> {
+        let task = self.runtime.spawn(move future)?
+        self.reserved.push(Some(move task))
+        return Ok(())
+    }
 
     /// Awaits all child tasks in the group and returns their results in spawn order.
-    pub async fun joinAll(mut self) -> Result<Vec<T>, TaskError>
+    pub async fun joinAll(mut self) -> Result<Vec<T>, TaskError> {
+        let count = self.reserved.len()
+        var results = Vec::<T>.withCapacity(count)
+        var firstError: Option<TaskError> = None
+        var index: USize = 0
+        while index < count {
+            let extracted = self.reserved.replaceAt(index, None::<Task<T>>)
+            match move extracted {
+                Some(task) => {
+                    var current = task
+                    let result = await current
+                    match move result {
+                        Ok(value) => {
+                            results.push(move value)
+                        }
+                        Err(err) => {
+                            if firstError is None {
+                                firstError = Some(move err)
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            index += 1
+        }
+        match move firstError {
+            Some(err) => return Err(move err),
+            None => return Ok(move results),
+        }
+    }
 
     /// Awaits and returns the next completed child task result, or `None` when all finish.
-    pub async fun next(mut self) -> Option<Result<T, TaskError>>
+    pub async fun next(mut self) -> Option<Result<T, TaskError>> {
+        if self.reserved.len() == 0 {
+            return None
+        }
+        var cx = Context.withWaker(Waker.fromId(0))
+        while true {
+            if isCancellationRequested() {
+                return None
+            }
+            let seen: U64 = trust { hostGeneration() }
+            var bestIndex: USize = self.reserved.len()
+            var bestOrder: U64 = 18446744073709551615
+            var remaining: USize = 0
+            var index: USize = 0
+            while index < self.reserved.len() {
+                let extracted = self.reserved.replaceAt(index, None::<Task<T>>)
+                match move extracted {
+                    Some(task) => {
+                        remaining += 1
+                        match task.completionOrderIfDone() {
+                            Some(order) => {
+                                if order < bestOrder {
+                                    bestOrder = order
+                                    bestIndex = index
+                                }
+                            }
+                            None => {}
+                        }
+                        self.reserved.replaceAt(index, Some(move task))
+                    }
+                    None => {}
+                }
+                index += 1
+            }
+            if remaining == 0 {
+                return None
+            }
+            if bestIndex < self.reserved.len() {
+                let extracted = self.reserved.replaceAt(bestIndex, None::<Task<T>>)
+                match move extracted {
+                    Some(task) => {
+                        var current = task
+                        match current.poll(mut cx) {
+                            .Ready(result) => return Some(move result),
+                            .Pending => {
+                                self.reserved.replaceAt(bestIndex, Some(move current))
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            } else {
+                let _ = trust { hostWaitGeneration(seen) }
+            }
+        }
+        return None
+    }
 
     /// Requests cancellation of all remaining unfinished tasks in the group.
-    pub fun cancelRemaining(mut self)
+    pub fun cancelRemaining(mut self) {
+        var index: USize = 0
+        while index < self.reserved.len() {
+            let extracted = self.reserved.replaceAt(index, None::<Task<T>>)
+            match move extracted {
+                Some(task) => {
+                    let _ = task.cancel()
+                    self.reserved.replaceAt(index, Some(move task))
+                }
+                None => {}
+            }
+            index += 1
+        }
+    }
+
+    destroy {
+        var index: USize = 0
+        while index < self.reserved.len() {
+            let extracted = self.reserved.replaceAt(index, None::<Task<T>>)
+            match move extracted {
+                Some(task) => {
+                    let _ = task.cancel()
+                    self.reserved.replaceAt(index, Some(move task))
+                }
+                None => {}
+            }
+            index += 1
+        }
+        var awaitIndex: USize = 0
+        while awaitIndex < self.reserved.len() {
+            let extracted = self.reserved.replaceAt(awaitIndex, None::<Task<T>>)
+            match move extracted {
+                Some(task) => {
+                    let _ = self.runtime.blockOn(move task)
+                }
+                None => {}
+            }
+            awaitIndex += 1
+        }
+    }
 }

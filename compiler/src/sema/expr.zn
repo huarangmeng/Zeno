@@ -1,3 +1,4 @@
+use core.mem.replace
 // ============================================================================
 // Semantic analysis: recursive AST-to-HIR expression and statement lowering.
 // ============================================================================
@@ -1890,6 +1891,53 @@ fun finishTryExpr(
     return move result
 }
 
+fun asyncFutureTypeOf(mut state: SemaState, innerType: HirTypeId, span: Span) -> HirTypeId {
+    for i in 0..state.hir.decls.len() {
+        let decl = state.hir.decls.at(i)
+        if decl.qualifiedName.view() == "core.future.AsyncFuture" {
+            var args = Vec::<HirGenericArg>.withCapacity(1)
+            args.push(HirGenericArg {
+                kind: .Type,
+                typeId: innerType,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+            return makeNamedType(mut state, decl.id, move args, span)
+        }
+    }
+    return innerType
+}
+
+fun awaitedTypeOf(mut state: SemaState, futureType: HirTypeId, span: Span) -> HirTypeId {
+    if futureType != noHirType && futureType < state.hir.types.len() {
+        let ty = state.hir.types.at(futureType)
+        if ty.kind == HirTypeKind.Named && ty.declId != noHirDecl && ty.declId < state.hir.decls.len() &&
+            state.hir.decls.at(ty.declId).qualifiedName.view() == "core.future.AsyncFuture" {
+            let args = typeGenericTypeArgs(state, futureType)
+            if args.len() > 0 {
+                return args.at(0)
+            }
+        }
+        for i in 0..state.hir.impls.len() {
+            let record = state.hir.impls.at(i)
+            if !record.hasInterface || record.interfaceDecl == noHirDecl ||
+                record.interfaceDecl >= state.hir.decls.len() ||
+                state.hir.decls.at(record.interfaceDecl).qualifiedName.view() != "core.future.Future" {
+                continue
+            }
+            var bindings = Vec::<InferBinding>.withCapacity(4)
+            if unifyHirTypes(mut state, record.targetType, futureType, mut bindings) {
+                let ifaceArgs = typeGenericTypeArgs(state, record.interfaceType)
+                if ifaceArgs.len() > 0 {
+                    return substituteType(mut state, ifaceArgs.at(0), bindings)
+                }
+            }
+        }
+    }
+    return futureType
+}
+
 fun lowerAwaitExpr(
     mut state: SemaState,
     package: ResolvedPackage,
@@ -1935,10 +1983,86 @@ fun lowerAwaitExpr(
     }
     let operandResult = lowerExpr(mut state, package, arena, mut ctx, operandNode, noHirType)
     ctxAddDirectEffect(mut ctx, effectAsync, span)
-    var hirExpr = emptyHirExpr(noHirExpr, span, operandResult.typeId, .Await)
+    let awaitedType = awaitedTypeOf(mut state, operandResult.typeId, span)
+    var helperId = noHirFn
+    for i in 0..state.hir.functions.len() {
+        let fnItem = state.hir.functions.at(i)
+        if fnItem.name.view() == "pollFuture" &&
+            fnItem.qualifiedName.view().startsWith("core.future.") {
+            helperId = fnItem.id
+            break
+        }
+    }
+    var contextLocal = noHirLocal
+    var contextType = noHirType
+    for i in 0..ctx.locals.len() {
+        let local = ctx.locals.at(i)
+        if local.name.view() == "__zeno_poll_context" {
+            contextLocal = local.id
+            contextType = local.typeId
+            break
+        }
+    }
+    if helperId != noHirFn && contextLocal != noHirLocal {
+        var cxExpr = emptyHirExpr(noHirExpr, span, contextType, .Local)
+        cxExpr.localId = contextLocal
+        let cxExprId = state.hir.addExpr(move cxExpr)
+        if operandResult.placeLocal != noHirLocal && !typeIsCopy(state, operandResult.typeId) {
+            match ctxFindLocalById(ctx, operandResult.placeLocal) {
+                Some(ref) => {
+                    let binding = ctxGetLocal(ctx, ref)
+                    let movedName = String.from(binding.name.view())
+                    ctxMarkMoved(mut ctx, movedName.view())
+                }
+                None => {}
+            }
+        }
+        var callArgs = Vec::<HirExprId>.withCapacity(2)
+        callArgs.push(operandResult.exprId)
+        callArgs.push(cxExprId)
+        var helperGenericArgs = Vec::<HirGenericArg>.withCapacity(2)
+        helperGenericArgs.push(HirGenericArg {
+            kind: .Type,
+            typeId: awaitedType,
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+        helperGenericArgs.push(HirGenericArg {
+            kind: .Type,
+            typeId: operandResult.typeId,
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+        var callExpr = emptyHirExpr(noHirExpr, span, awaitedType, .Call)
+        callExpr.callKind = .Direct
+        callExpr.fnId = helperId
+        callExpr.name = String.from("pollFuture")
+        callExpr.args = move callArgs
+        callExpr.genericArgs = move helperGenericArgs
+        let exprId = state.hir.addExpr(move callExpr)
+        var helperTypes = Vec::<HirTypeId>.withCapacity(2)
+        helperTypes.push(awaitedType)
+        helperTypes.push(operandResult.typeId)
+        let monoIdx = enqueueMonoRequest(
+            mut state,
+            helperId,
+            move helperTypes,
+            noHirDecl,
+            Vec::<HirTypeId>.withCapacity(0),
+            noHirType,
+        )
+        if monoIdx != noModule && !isGenericTemplateContext(state, ctx) {
+            state.monoCallExprs.push(exprId)
+            state.monoCallTargets.push(monoIdx)
+        }
+        return exprResultFromType(mut state, exprId, awaitedType, span)
+    }
+    var hirExpr = emptyHirExpr(noHirExpr, span, awaitedType, .Await)
     hirExpr.lhs = operandResult.exprId
     let id = state.hir.addExpr(move hirExpr)
-    return exprResultFromType(mut state, id, operandResult.typeId, span)
+    return exprResultFromType(mut state, id, awaitedType, span)
 }
 fun checkClosureCaptureWrite(mut state: SemaState, ctx: BodyContext, root: HirLocalId, span: Span) {
     // Captures currently load into fresh locals on each invocation. A write
@@ -3393,7 +3517,10 @@ fun lowerDirectFunctionCall(
         argIds.push(argResult.exprId)
     }
     ctx.callBorrows.truncate(callStart)
-    let returnType = substituteType(mut state, meta.returnType, bindings)
+    var returnType = substituteType(mut state, meta.returnType, bindings)
+    if meta.isAsync {
+        returnType = asyncFutureTypeOf(mut state, returnType, span)
+    }
     let inferred = checkCallGenerics(mut state, package, ctx, meta, bindings, explicitTypes, span)
     let genericArgs = move inferred.args
     let genericArgTypes = move inferred.types
@@ -3712,6 +3839,29 @@ fun lowerMethodCallWithInfo(
         }
     }
     ctx.callBorrows.truncate(callStart)
+    if hasReceiver && mi.isInterfaceMethod && mi.receiverType != noHirType {
+        for g in 0..ctx.genericParams.len() {
+            let gp = ctx.genericParams.at(g)
+            if gp.boundTypes.len() == 0 {
+                continue
+            }
+            for b in 0..gp.boundTypes.len() {
+                let boundType = gp.boundTypes.at(b)
+                if boundType == noHirType || boundType >= state.hir.types.len() {
+                    continue
+                }
+                let boundTy = state.hir.types.at(boundType)
+                let recvTy = state.hir.types.at(mi.receiverType)
+                if boundTy.kind == HirTypeKind.Named && recvTy.kind == HirTypeKind.Named &&
+                    boundTy.declId == recvTy.declId {
+                    var mergedBindings = cloneInferBindings(bindings)
+                    if unifyHirTypes(mut state, mi.receiverType, boundType, mut mergedBindings) {
+                        let _ = replace(mut bindings, move mergedBindings)
+                    }
+                }
+            }
+        }
+    }
     var rawReturnType = meta.returnType
     if hasReceiver && mi.isInterfaceMethod && rawReturnType != noHirType {
         if rawReturnType == mi.receiverType {
@@ -3726,7 +3876,10 @@ fun lowerMethodCallWithInfo(
             }
         }
     }
-    let returnType = substituteType(mut state, rawReturnType, bindings)
+    var returnType = substituteType(mut state, rawReturnType, bindings)
+    if meta.isAsync {
+        returnType = asyncFutureTypeOf(mut state, returnType, span)
+    }
     let inferred = checkCallGenerics(mut state, package, ctx, meta, bindings, explicitTypes, span)
     let genericArgs = move inferred.args
     let genericArgTypes = move inferred.types
@@ -6906,6 +7059,7 @@ pub fun materializePendingBodyByFnId(mut state: SemaState, package: ResolvedPack
         let pending = state.pendingBodies.at(i)
         if pending.fnId == fnId {
             state.bodyReuse.replaceAt(fnId, BodyReuse.Record)
+            state.timings.materializedBodies += 1
             lowerSinglePendingBody(mut state, package, pending)
             return true
         }
@@ -6915,17 +7069,23 @@ pub fun materializePendingBodyByFnId(mut state: SemaState, package: ResolvedPack
 
 pub fun lowerPendingBodies(mut state: SemaState, package: ResolvedPackage) {
     let bodyStart = Instant.now()
+    var checked: USize = 0
+    var reused: USize = 0
     var index: USize = 0
     while index < state.pendingBodies.len() {
         let pending = state.pendingBodies.at(index)
         let fnId = pending.fnId
         if fnId < state.bodyReuse.len() && state.bodyReuse.at(fnId) == BodyReuse.Restored {
+            reused += 1
             index += 1
             continue
         }
+        checked += 1
         lowerSinglePendingBody(mut state, package, pending)
         index += 1
     }
+    state.timings.checkedBodies = checked
+    state.timings.reusedBodies = reused
     state.timings.bodyNanos = bodyStart.elapsed().nanos
 }
 pub fun lowerPendingConsts(mut state: SemaState, package: ResolvedPackage) {

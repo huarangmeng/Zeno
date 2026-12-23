@@ -298,15 +298,15 @@ def restore_object(cache, key, obj):
     # Authenticate both the partition key and payload before exposing any bytes
     # to the linker. Materialize under a private temporary directory for this run.
     if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
-        return False
+        return 0
     try:
         blob = (cache / "objects-v1" / key).read_bytes()
         if len(blob) <= 64 or blob[:64] != hashlib.sha256(key.encode() + blob[64:]).hexdigest().encode():
-            return False
+            return 0
         obj.write_bytes(blob[64:])
-        return True
+        return len(blob)
     except OSError:
-        return False
+        return 0
 
 
 def relink(cache, plan, clang, target, dest, runtime):
@@ -411,24 +411,29 @@ def codegen_units(cache_dir, compiler, request, jobs, clang, manifest_path, *arg
         def build_unit(index):
             kind, key, ir_path = rows[index]
             obj = Path(tmp) / f"unit{index}.o"
-            if kind == "HIT" and cache and restore_object(cache, key, obj):
-                return obj, key, True
+            if kind == "HIT" and cache:
+                read_bytes = restore_object(cache, key, obj)
+                if read_bytes > 0:
+                    return obj, key, True, read_bytes, 0
             if not ir_path:
                 raise ValueError("missing ir path for unit")
             subprocess.run([clang, "-x", "ir", ir_path, *flags, "-c", "-o", obj],
                            check=True, stderr=subprocess.PIPE)
+            written_bytes = 0
             if cache and len(key) == 64:
                 try:
                     data = obj.read_bytes()
                     checksum = hashlib.sha256(key.encode() + data).hexdigest().encode()
-                    atomic_write(cache / "objects-v1" / key, checksum + data)
+                    payload = checksum + data
+                    atomic_write(cache / "objects-v1" / key, payload)
+                    written_bytes = len(payload)
                 except OSError:
                     pass
-            return obj, key, False
+            return obj, key, False, 0, written_bytes
 
         with ThreadPoolExecutor(workers) as pool:
             groups = list(pool.map(build_unit, range(count)))
-        objects, keys, hits = zip(*groups)
+        objects, keys, hits, reads, writes = zip(*groups)
         compiled = time.monotonic_ns()
         subprocess.run([clang, *objects, *args], check=True, stderr=subprocess.PIPE)
         linked = time.monotonic_ns()
@@ -440,7 +445,8 @@ def codegen_units(cache_dir, compiler, request, jobs, clang, manifest_path, *arg
                 pass
         return (f"zeno toolchain objects={count - sum(hits)} links=1 "
                 f"reused={sum(hits)} compile_ns={compiled - begin} "
-                f"link_ns={linked - compiled}")
+                f"link_ns={linked - compiled} cache_read={sum(reads)} "
+                f"cache_write={sum(writes)}")
 
 
 if __name__ == "__main__":

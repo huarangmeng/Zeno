@@ -15,7 +15,7 @@ use runtime.sys.sync.{
     unlockMutex, waitCondvar, waitCondvarUntil,
 }
 use runtime.sys.thread.{
-    detach, detachSelf, isCurrent, join, spawnTask, threadResourceUnavailable,
+    currentThreadIdentity, detach, detachSelf, isCurrent, join, spawnTask, threadResourceUnavailable,
 }
 
 const taskOk: I32 = 0
@@ -44,11 +44,182 @@ const registrySlotCount: U64 = 1024
 const registryMemorySize: USize = 8256
 
 static registryPointer: U64 = 0
+static wakePointer: U64 = 0
+static tokenRegistryPointer: U64 = 0
+
+const wakeMemorySize: USize = 144
+const wakeCondOffset: ISize = 64
+const wakeGenerationOffset: ISize = 128
+const tokenRegistryTableOffset: USize = 64
+const tokenSlotSize: USize = 24
+const tokenSlotCount: U64 = 1024
+const tokenRegistryMemorySize: USize = 64 + 1024 * 24
 
 @Layout(C)
 pub copy struct TaskResult {
     pub status: I32
     pub value: I32
+}
+
+fun ensureWakeState() -> CPointer<U8> {
+    let cacheSlot = addressOfMut::<U64>(mut wakePointer)
+    let existing = atomicLoadU64(ptrAsConst(cacheSlot))
+    if existing != 0 {
+        return ptrFromAddr::<U8>(existing as USize)
+    }
+    let storage = allocBytes(wakeMemorySize)
+    if isNull::<U8>(storage) {
+        return nullPtr::<U8>()
+    }
+    ptrWriteBytes(storage, 0, wakeMemorySize)
+    let mutexError = initMutexStorage(storage)
+    if mutexError != syncOk {
+        freeBytes(storage)
+        return nullPtr::<U8>()
+    }
+    let condError = initCondStorage(ptrByteAdd(storage, wakeCondOffset))
+    if condError != syncOk {
+        let _ = destroyMutexStorage(storage)
+        freeBytes(storage)
+        return nullPtr::<U8>()
+    }
+    let address = ptrAddr::<U8>(storage) as U64
+    let exchange = atomicCompareExchangeU64(cacheSlot, 0, address)
+    if exchange.0 {
+        return storage
+    }
+    let _ = destroyCondStorage(ptrByteAdd(storage, wakeCondOffset))
+    let _ = destroyMutexStorage(storage)
+    freeBytes(storage)
+    return ptrFromAddr::<U8>(exchange.1 as USize)
+}
+
+fun ensureTokenRegistry() -> CPointer<U8> {
+    let cacheSlot = addressOfMut::<U64>(mut tokenRegistryPointer)
+    let existing = atomicLoadU64(ptrAsConst(cacheSlot))
+    if existing != 0 {
+        return ptrFromAddr::<U8>(existing as USize)
+    }
+    let storage = allocBytes(tokenRegistryMemorySize)
+    if isNull::<U8>(storage) {
+        return nullPtr::<U8>()
+    }
+    ptrWriteBytes(storage, 0, tokenRegistryMemorySize)
+    let initError = initMutexStorage(storage)
+    if initError != syncOk {
+        freeBytes(storage)
+        return nullPtr::<U8>()
+    }
+    let address = ptrAddr::<U8>(storage) as U64
+    let exchange = atomicCompareExchangeU64(cacheSlot, 0, address)
+    if exchange.0 {
+        return storage
+    }
+    let _ = destroyMutexStorage(storage)
+    freeBytes(storage)
+    return ptrFromAddr::<U8>(exchange.1 as USize)
+}
+
+fun tokenSlotPointer(registry: CPointer<U8>, index: USize) -> CPointer<U8> {
+    let offset = tokenRegistryTableOffset + index * tokenSlotSize
+    return ptrByteAdd(registry, offset as ISize)
+}
+
+fun readTokenField(slot: CPointer<U8>, offset: ISize) -> U64 {
+    return ptrReadMut::<U64>(ptrCast::<U8, U64>(ptrByteAdd(slot, offset)))
+}
+
+fun writeTokenField(slot: CPointer<U8>, offset: ISize, value: U64) {
+    ptrWrite::<U64>(ptrCast::<U8, U64>(ptrByteAdd(slot, offset)), value)
+}
+
+fun createCancelToken() -> U64 {
+    let registry = ensureTokenRegistry()
+    if isNull::<U8>(registry) {
+        return 0
+    }
+    if lockMutex(registry) != syncOk {
+        return 0
+    }
+    var selected: U64 = 0
+    var index: U64 = 0
+    while index < tokenSlotCount {
+        let slot = tokenSlotPointer(registry, index as USize)
+        if readTokenField(slot, 0) == 0 {
+            writeTokenField(slot, 0, 1)
+            writeTokenField(slot, 8, 0)
+            writeTokenField(slot, 16, 0)
+            selected = index +% 1
+            break
+        }
+        index += 1
+    }
+    let _ = unlockMutex(registry)
+    return selected
+}
+
+fun requestCancelToken(token: U64) {
+    if token == 0 {
+        return
+    }
+    let registry = ensureTokenRegistry()
+    if isNull::<U8>(registry) {
+        return
+    }
+    if lockMutex(registry) != syncOk {
+        return
+    }
+    let index = token -% 1
+    if index < tokenSlotCount {
+        let slot = tokenSlotPointer(registry, index as USize)
+        if readTokenField(slot, 0) != 0 {
+            writeTokenField(slot, 8, 1)
+        }
+    }
+    let _ = unlockMutex(registry)
+}
+
+fun enterCancelToken(token: U64) {
+    if token == 0 {
+        return
+    }
+    let registry = ensureTokenRegistry()
+    if isNull::<U8>(registry) {
+        return
+    }
+    if lockMutex(registry) != syncOk {
+        return
+    }
+    let index = token -% 1
+    if index < tokenSlotCount {
+        let slot = tokenSlotPointer(registry, index as USize)
+        if readTokenField(slot, 0) != 0 {
+            writeTokenField(slot, 16, currentThreadIdentity())
+        }
+    }
+    let _ = unlockMutex(registry)
+}
+
+fun destroyCancelToken(token: U64) {
+    if token == 0 {
+        return
+    }
+    let address = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut tokenRegistryPointer)))
+    if address == 0 {
+        return
+    }
+    let registry = ptrFromAddr::<U8>(address as USize)
+    if lockMutex(registry) != syncOk {
+        return
+    }
+    let index = token -% 1
+    if index < tokenSlotCount {
+        let slot = tokenSlotPointer(registry, index as USize)
+        writeTokenField(slot, 0, 0)
+        writeTokenField(slot, 8, 0)
+        writeTokenField(slot, 16, 0)
+    }
+    let _ = unlockMutex(registry)
 }
 
 fun taskResourceStatusFromSync(error: I32) -> I32 {
@@ -454,38 +625,57 @@ pub fun taskDetach(task: CPointer<U8>) -> I32 {
 @Export("runtime.task.cancelRequested")
 @Abi(C)
 pub fun taskCancelRequested() -> I32 {
-    // Only task registration creates the registry. An ordinary thread polling
-    // cancellation before any task exists has nothing to observe.
-    let address = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut registryPointer)))
-    if address == 0 {
-        return 0
-    }
-    let registry = ptrFromAddr::<U8>(address as USize)
-    let lockError = lockMutex(registry)
-    if lockError != syncOk {
-        return 0
-    }
     var result: I32 = 0
-    var index: U64 = 0
-    while index < registrySlotCount {
-        let slot = registryTableSlotPointer(registry, index as USize)
-        let stored = ptrReadMut::<U64>(slot)
-        if stored != 0 {
-            let task = ptrFromAddr::<U8>(stored as USize)
-            let threadId = atomicLoadU64(ptrAsConst(taskFieldU64(task, taskThreadIdOffset)))
-            if threadId != 0 && isCurrent(threadId) {
-                let cancelValue = atomicLoadU64(
-                    ptrAsConst(taskFieldU64(task, taskCancelOffset)),
-                )
-                if cancelValue != 0 {
-                    result = 1
+    let address = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut registryPointer)))
+    if address != 0 {
+        let registry = ptrFromAddr::<U8>(address as USize)
+        if lockMutex(registry) == syncOk {
+            var index: U64 = 0
+            while index < registrySlotCount {
+                let slot = registryTableSlotPointer(registry, index as USize)
+                let stored = ptrReadMut::<U64>(slot)
+                if stored != 0 {
+                    let task = ptrFromAddr::<U8>(stored as USize)
+                    let threadId = atomicLoadU64(ptrAsConst(taskFieldU64(task, taskThreadIdOffset)))
+                    if threadId != 0 && isCurrent(threadId) {
+                        let cancelValue = atomicLoadU64(
+                            ptrAsConst(taskFieldU64(task, taskCancelOffset)),
+                        )
+                        if cancelValue != 0 {
+                            result = 1
+                        }
+                        break
+                    }
                 }
-                break
+                index += 1
             }
+            let _ = unlockMutex(registry)
+        }
+    }
+    if result != 0 {
+        return result
+    }
+    let tokenAddress = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut tokenRegistryPointer)))
+    if tokenAddress == 0 {
+        return 0
+    }
+    let tokenRegistry = ptrFromAddr::<U8>(tokenAddress as USize)
+    if lockMutex(tokenRegistry) != syncOk {
+        return 0
+    }
+    let selfThread = currentThreadIdentity()
+    var index: U64 = 0
+    while index < tokenSlotCount {
+        let slot = tokenSlotPointer(tokenRegistry, index as USize)
+        if readTokenField(slot, 0) != 0 &&
+            readTokenField(slot, 16) == selfThread &&
+            readTokenField(slot, 8) != 0 {
+            result = 1
+            break
         }
         index += 1
     }
-    let _ = unlockMutex(registry)
+    let _ = unlockMutex(tokenRegistry)
     return result
 }
 
@@ -496,4 +686,83 @@ pub fun taskCancellationPoint() -> I32 {
         return taskCancelled
     }
     return taskOk
+}
+
+@Export("runtime.task.wake")
+@Abi(C)
+pub fun taskWake() {
+    let state = ensureWakeState()
+    if isNull::<U8>(state) {
+        return
+    }
+    if lockMutex(state) != syncOk {
+        return
+    }
+    let generationPointer = ptrCast::<U8, U64>(ptrByteAdd(state, wakeGenerationOffset))
+    let current = ptrReadMut::<U64>(generationPointer)
+    ptrWrite::<U64>(generationPointer, current +% 1)
+    let _ = broadcastCondvar(ptrByteAdd(state, wakeCondOffset))
+    let _ = unlockMutex(state)
+}
+
+@Export("runtime.task.generation")
+@Abi(C)
+pub fun taskGeneration() -> U64 {
+    let state = ensureWakeState()
+    if isNull::<U8>(state) {
+        return 0
+    }
+    if lockMutex(state) != syncOk {
+        return 0
+    }
+    let generationPointer = ptrCast::<U8, U64>(ptrByteAdd(state, wakeGenerationOffset))
+    let value = ptrReadMut::<U64>(generationPointer)
+    let _ = unlockMutex(state)
+    return value
+}
+
+@Export("runtime.task.waitGeneration")
+@Abi(C)
+pub fun taskWaitGeneration(seen: U64) -> U64 {
+    let state = ensureWakeState()
+    if isNull::<U8>(state) {
+        return seen
+    }
+    if lockMutex(state) != syncOk {
+        return seen
+    }
+    let generationPointer = ptrCast::<U8, U64>(ptrByteAdd(state, wakeGenerationOffset))
+    while ptrReadMut::<U64>(generationPointer) == seen {
+        let status = waitCondvar(ptrByteAdd(state, wakeCondOffset), state)
+        if status != syncOk {
+            break
+        }
+    }
+    let value = ptrReadMut::<U64>(generationPointer)
+    let _ = unlockMutex(state)
+    return value
+}
+
+@Export("runtime.task.cancelTokenCreate")
+@Abi(C)
+pub fun taskCancelTokenCreate() -> U64 {
+    return createCancelToken()
+}
+
+@Export("runtime.task.cancelTokenRequest")
+@Abi(C)
+pub fun taskCancelTokenRequest(token: U64) {
+    requestCancelToken(token)
+}
+
+@Export("runtime.task.cancelTokenEnter")
+@Abi(C)
+pub fun taskCancelTokenEnter(token: U64) {
+    enterCancelToken(token)
+}
+
+@Export("runtime.task.cancelTokenDestroy")
+@Abi(C)
+pub fun taskCancelTokenDestroy(token: U64) {
+    destroyCancelToken(token)
 }
