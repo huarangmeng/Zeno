@@ -69,8 +69,8 @@
 
 用 `scripts/dev_verify.sh` 或 `scripts/verify_bootstrap.sh` 构建时，编译器旁会安装仅依赖 Python 3 标准库的 `zeno_driver.py`。编译器负责解析、检查、摘要、MIR 与 LLVM IR。辅助脚本负责主机文件指纹和产物校验。缺少脚本、Python 或可用缓存时，编译器仍可独立全量构建。
 
-- `zeno build` 在模块解析成功后检查最终产物。缓存目录依次取 `--cache-dir`、`ZENO_CACHE_DIR`、`~/.zeno/cache`。按实际解析到的源码、内建库、工具（编译器/驱动/clang/链接器/llvm-split）、目标、构建模式、清单、锁文件、运行时、链接参数和相关环境计算指纹。命中还需核对现有输出内容，二进制必须可执行。产物缺失、内容被改或不可执行时先尝试按已验证的对象与链接记录重链（Dev 二进制）；无法还原才完整重建并生成新对象。写入成功后重新校验输入并原子发布记录，失败不发布。检查失败或产物写入失败不会更新缓存。
-- `--timings` 把各阶段纳秒数写到 stderr：`manifest`、`resolve`、`load`、`resolve-names`、`cache`、`sema`、`sema-decls`、`sema-bodies`、`sema-consts`、`sema-mono`、`sema-effects`、`sema-contracts`、`sema-api`、`mir`、`llvm`、`toolchain` 与发布用的 `cache-publish`。`--explain-rebuild` 报告命中或首次具体重建原因（如 `receipt-missing`、`receipt-corrupt`、`input-changed|<path>`、`input-added|<path>`、`input-removed|<path>`、`manifest-changed|<path>`、`lockfile-changed|<path>`、`output-missing`、`output-modified`、`output-not-executable`、`output-symlink`、`relink-failed`、`compiler-changed`、`toolchain-changed`、`runtime-changed`、`target-changed`、`mode-changed`、`environment-changed`），并输出 `zeno sema functions=<n> checked=<n> reused=<n> instances=<n>`；检查缓存同时报告 `rechecked`/`reused`。二者不改变诊断 JSON。重复构建默认启用校验，`--changed` 与此行为兼容。
+- `zeno build` 在加载源码和名字解析**之前**先发现构建快照输入（根目录与依赖的 `src/**/*.zn`、内建标准库 `lib/zeno/{core,alloc,std}`、`Zeno.toml`、`Zeno.lock`）并核验构建回执。缓存目录依次取 `--cache-dir`、`ZENO_CACHE_DIR`、`~/.zeno/cache`。按输入集合（含新增/删除文件）、编译器/驱动/`clang`/运行时、目标、构建模式、清单、锁文件、链接参数和相关环境计算指纹。命中且现有输出内容与权限有效时直接跳过 `resolve`/前端/后端并返回；仅产物缺失、内容被改或不可执行时先尝试按已验证的对象与链接记录重链（Dev 二进制）；无法还原才进入增量编译。写入成功后重新校验输入并原子发布记录，失败不发布。
+- `--timings` 把各阶段纳秒数写到 stderr：`manifest`、`cache`、`resolve`、`load`、`resolve-names`、`query-probe`、`sema`、`sema-decls`、`sema-bodies`、`sema-consts`、`sema-mono`、`sema-effects`、`sema-contracts`、`sema-api`、`unit-plan`、`query-build`、`unit-materialize`、`query-publish`、`mir`、`llvm`、`toolchain` 与 `cache-publish`。`--explain-rebuild` 报告命中或首次具体重建原因（如 `receipt-missing`、`receipt-corrupt`、`input-changed|<path>`、`input-added|<path>`、`input-removed|<path>`、`manifest-changed|<path>`、`lockfile-changed|<path>`、`output-missing`、`output-modified`、`output-not-executable`、`output-symlink`、`relink-failed`、`compiler-changed`、`toolchain-changed`、`runtime-changed`、`target-changed`、`mode-changed`、`environment-changed`），并输出 `zeno sema functions=<n> checked=<n> reused=<n> instances=<n>`；检查缓存同时报告 `rechecked`/`reused`/`instances`。二者不改变诊断 JSON。重复构建默认启用校验，`--changed` 与此行为兼容。
 - 公开摘要记录参数访问、显式与默认返回来源、泛型（含 `const` 参数类型与默认类型参数）、ABI、导出符号、推导效果与契约、布局/对齐、字段与变体可见性、常量/静态初值、接口超接口、声明性注解及根包公开 `impl` 选择；MIR 与摘要读取同一个 `HirFunction` 函数效果字段。已有项目需审阅 `zeno api --update` 产生的摘要差异。
 - 运行 `python3 scripts/test_build_pipeline.py --compiler out/dev/zeno` 检查真实 CLI 的失效与产物校验。函数体复用的适用范围见下文。配额和缓存管理命令仍属于设计目标。
 
@@ -88,12 +88,11 @@
 泛型可调用约束会检查参数的访问方式，包括约束之间的转发。对于非 Copy 参数，只读回调和消费回调不可互换；Copy 值按值传递时，读取和移动等价。
 调用泛型回调时，消费形参要求显式移动具名非 Copy 值，拥有型临时值直接交给回调。只读回调借用临时值，由调用方销毁；可变参数的间接调用仍不支持。
 
-Dev 可执行文件的 IR 达到 2 MiB 时，宿主驱动自动使用同目录的 `llvm-split`，按 LLVM 符号名分组，默认并发数为 CPU 数和 8 的较小值。`--jobs 1` 关闭分组，`--jobs 2..32` 强制指定组数。链接按组号排序。工具不支持分组或分组构建失败时，回退至原始 clang 命令。拆分会改变内部符号的可见性，因此分组对象仅用于可执行文件链接。Release、`--emit obj` 和 `--emit llvm-ir` 保持单模块。`--timings` 输出拆分、编译和链接耗时，`--explain-rebuild` 输出实际对象数与链接次数。
+Dev 可执行文件在显式 `--jobs 2..32` 或根包函数数达到阈值（`>= 128`，默认 8 组）时启用原生多代码生成单元（`emitLlvmUnits` + `lowerHirSubsetToMir`），不再依赖外部 `llvm-split`；`--jobs 1`、Release、`--emit obj` 和 `--emit llvm-ir` 保持单模块。每个声明与泛型实例使用稳定身份（`DefId = PackageIdentity + ModulePath + DeclarationPath`、`InstanceId = DefId + ConcreteGenericArguments + SelectedImplementation`）哈希分配代码生成单元，内部符号（单态实例、drop glue、序列比较、命名闭包环境、static、vtable）同样基于稳定指纹命名，在文件前部新增函数不会引起跨单元大规模失效。链接按单元号 `0..N-1` 排序。
 
-### 对象复用和局部检查
+### 对象复用、函数级查询与 `check`/`build` 互通
 
-- Dev 分组构建在 `objects-v1` 中按分组后的实际 LLVM bitcode、组号、编译器、工具链、编译参数和目标缓存对象。每次恢复都验证内容校验和。分组顺序固定，缓存损坏时重新生成受影响的组。源文件变化后仍执行前端和 IR 发射，符号名、类型编号或共享常量变化也可能导致多组失效。
-- 如果仅缺少最终可执行文件（或成品内容被改坏、不可执行、被替换为符号链接），驱动会校验上次成功构建的输入、链接记录和全部对象。匹配后直接重链，重复完全相同输入保持零后端、零新对象。链接命令由当前请求重新构造，记录中只存对象键和参数指纹。无法还原时走正常构建并报告具体原因。缓存目录须由本机用户控制，内容校验用于发现损坏。
-- `zeno check <path> --changed --explain-rebuild` 和 `--affected` 启用保守的局部复查。编译器重新解析模块并注册声明，用 AST 中的字节范围划分函数体。仅对根包内无注解、非泛型、同步、非常量、返回原始类型的私有普通函数记录事实。产生闭包或请求泛型实例的函数始终完整检查。普通 `check`、`api` 和代码生成不跳过函数体。
-- 除候选函数体之外的源码按完整内容参与指纹计算。声明、来源、常量、布局、候选集合、清单、锁文件和外部依赖变化保守地使整批事实失效。命中函数恢复直接效果和调用边。沿反向调用图传播新增效果直至收敛，递归调用也适用。重新执行效果约束、契约和公开摘要检查。出现语义诊断时不写入新事实。
-- 通过 `--explain-rebuild` 可观察 `rechecked` 和 `reused`。检查的计数包括内建库函数体。分组构建的 `objects` 是本次生成的对象数，`reused` 是复用的对象数。类型驻留和方法查找的索引仅缩小候选集，碰撞时继续做完整比较，保持声明顺序。
+- **函数级查询系统（`driver/queryEngine.zn`）**：纯 Zeno 实现并持久化于 `<cache>/checks-v1/<projectKey>.qdb`（带 256 位完整性校验与环境指纹），覆盖 `parseFile`、`resolveModule`、`resolveSignature`（含 `from` 返回来源）、`checkBody`、`inferEffects`、`instantiate`、`layoutOf`、`lowerMir` 与 `emitCodegenUnit`。`check --changed` 与 Dev 多单元 `build` 共享同一查询数据库。
+- **细粒度失效与早停（early cutoff）**：逐函数记录函数体源码指纹、自身签名/来源指纹、被调用/引用函数签名、读取的常量、触及的类型布局（含接口方法序与结构化比较 impl）、方法候选集（含负查找）、trait 约束检查、作用域名字绑定及单态实例依赖。仅私有实现改变且对外签名/效果不变时，普通调用方直接复用；函数签名、返回来源 `from`、推导效果、泛型模板、结构体字段、新增/删除 `impl`、常量值各自仅失效实际依赖它们的函数或实例。命中后恢复直接效果与调用边，重新运行效果传播、契约与公开摘要；若已复用函数触发效果诊断，按需物化对应函数体以确保诊断位置与冷检查逐字节一致。
+- **按单元对象复用（`driver/unitPlan.zn`）**：Dev 多单元 `build` 复用查询缓存中已校验的函数与泛型实例，按统一规范指纹计算每个单元的内容哈希并探测 `objects-v1`。仅对未命中的脏单元按需物化 HIR、执行子集 MIR 降级（`lowerHirSubsetToMir`）、发射脏单元 `.ll`（`emitLlvmUnits`）并并发调用 `clang -c`；未变更单元直接复用已校验的 `.o` 文件并按序链接。
+- 如果仅缺少最终可执行文件（或成品内容被改坏、不可执行、被替换为符号链接），驱动会在 `resolve` 之前校验上次成功构建的快照输入、链接记录和全部对象，匹配后直接重链，重复完全相同输入保持零解析、零后端、零新对象。缓存损坏按未命中处理并自动重建。

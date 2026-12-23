@@ -11,13 +11,15 @@ main.zn (CLI 解析与分发)
   ├─ layout-check / incremental-check ──▶ cli/{layoutCmd,incrementalCmd}.zn
   └─ check / api / test / build ──▶ session/run.zn (Compilation Session)
        ├─ session/snapshot.zn (不可变输入快照：清单/锁文件/包图)
-       ├─ driver/queryCache.zn + cli/checkState.zn (局部复查查询缓存)
+       ├─ driver/buildState.zn (P1.1 无变化构建快照提前探针，命中跳过 resolve)
+       ├─ driver/queryEngine.zn + cli/checkState.zn (P1.2 函数级查询系统与 check/build 共享缓存)
+       ├─ driver/unitPlan.zn + backend/codegenUnits.zn (P1.2/P1.3 稳定单元划分与按需物化)
        1. lex.zn + parse.zn (+ parse/*)         ──▶ ast.zn (AstArena / SourceFile)
        2. resolve.zn (+ resolve/*)              ──▶ hir.zn (ResolvedPackage)
        3. sema.zn (+ sema/*)                    ──▶ hir.zn (HirModule + PublicApiSummary)
-       4. lowerMir.zn (+ lowerMir/*)            ──▶ mir.zn (MirModule)
-       5. session/emit.zn + emitLlvm.zn (+ llvm/*) + backend/layoutAbi.zn ──▶ 文本 .ll
-       6. backend/link.zn + driver/buildState.zn ──▶ clang -x ir + ZENO_RUNTIME_LIB
+       4. lowerMir.zn (+ lowerMir/*)            ──▶ mir.zn (MirModule / lowerHirSubsetToMir)
+       5. session/emit.zn + emitLlvm.zn (+ llvm/*) + backend/layoutAbi.zn ──▶ 文本 .ll / emitLlvmUnits
+       6. backend/link.zn + driver/buildState.zn ──▶ clang -x ir / 并发单元编译 + ZENO_RUNTIME_LIB
 ```
 
 ## 2. 源码地图
@@ -32,18 +34,19 @@ main.zn (CLI 解析与分发)
 | `manifest.zn` | `Zeno.toml` 校验（target triple/profile、分配器、panic/oom、`[trust]`） | `parseManifestFile`, `Manifest` |
 | `lex.zn` | UTF-8 词法分析器（字节/行/列位置、字符串插值切分、`//!`/`///` 文档注释） | `lexSource`, `TokenKind` |
 | `ast.zn` | 扁平 `AstArena` 与所有 AST 节点/类型/模式/语句/声明定义 | `AstArena`, `SourceFile`, `NodeId` |
-| `hir.zn` | 跨阶段契约：`ResolvedPackage`、`HirModule`、效果位掩码、`PublicApiSummary` | `HirModule`, `ResolvedPackage`, `SemaResult` |
+| `hir.zn` | 跨阶段契约：`ResolvedPackage`、`HirModule`、效果位掩码、`PublicApiSummary`、`hirCanonicalTypeText` | `HirModule`, `ResolvedPackage`, `SemaResult` |
+| `stableId.zn` | 稳定跨进程声明/实例标识（`DefId`/`InstanceId`）、纯 Zeno 256 位摘要（`Digest256`）与稳定代码生成分桶 | `Digest256`, `formatDefId`, `formatInstanceId`, `stableUnitBucket` |
 | `mir.zn` | 跨阶段契约：`MirModule`、`MirFunction`、`MirBlock`、Drop/CFG 与发射选项 | `MirModule`, `MirLowerResult`, `LlvmEmitResult` |
 | `parse.zn` / `resolve.zn` / `sema.zn` / `lowerMir.zn` / `emitLlvm.zn` | 各阶段对外门面（Facade）与内嵌 `example` 自测 | `parseSource`, `resolvePackage`, `checkAndLowerPackage`, `lowerHirToMir`, `emitLlvmIr` |
 
 ### 2.2 内部阶段目录速查（`src/<stage>/`）
 
-- **`src/session/`**：`snapshot.zn`（不可变输入快照：清单/锁文件/依赖图）、`run.zn`（`check`/`build`/`test`/`api` 会话编排与 `parseUsizeDigits`）、`emit.zn`（`compileProduct`：MIR → LLVM 发射 → 工具链）。
-- **`src/driver/`**：`dependencyGraph.zn`（原 `package.zn`，本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`queryCache.zn`（`check --changed` 的 `bodyRanges`/probe/publish/事实恢复与编码）、`buildState.zn`（阶段计时 `elapsed`、`explain`、缓存/驱动路径与产物接收校验）。
-- **`src/backend/`**：`reachability.zn`（入口/导出/析构/虚表 + MIR 操作数可达性）、`layoutAbi.zn`（原 `llvm/layout.zn`，类型尺寸/对齐/ABI 布局）、`link.zn`（`runToolchain`、目标参数与运行时库解析，绝不加 `-lc++`）、`codegenUnits.zn`（Dev 分组决策）。
+- **`src/session/`**：`snapshot.zn`（不可变输入快照：清单/锁文件/依赖图）、`run.zn`（`check`/`build`/`test`/`api` 会话编排、P1.1 无变化快照早退、Dev 多单元增量构建与 `parseUsizeDigits`）、`emit.zn`（`compileProduct` 与 `compileMultiUnitProduct`：子集 MIR → 多单元 LLVM 发射 → 工具链）。
+- **`src/driver/`**：`dependencyGraph.zn`（本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`queryEngine.zn`（纯 Zeno 函数级查询系统、细粒度依赖指纹、早停验证与 `<cache>/checks-v1/*.qdb` 持久化）、`unitPlan.zn`（规范类型反向解析、跨 `check`/`build` 统一单元内容哈希、对象缓存探测与脏单元按需物化）、`buildState.zn`（阶段计时 `elapsed`、`explain`、纯目录遍历构建快照 `discoverBuildSnapshotInputs` 与产物回执校验）。
+- **`src/backend/`**：`reachability.zn`（入口/导出/析构/虚表 + MIR 操作数可达性）、`layoutAbi.zn`（原 `llvm/layout.zn`，类型尺寸/对齐/ABI 布局）、`link.zn`（`runToolchain`/`probeUnitCacheKeys`/`runToolchainUnits`、目标参数与运行时库解析，绝不加 `-lc++`）、`codegenUnits.zn`（基于 `DefId`/`InstanceId` 的 Dev 多单元划分与决策）。
 - **`src/cli/`**：
   - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、默认输出路径与文件读写辅助。
-  - `checkState.zn`：遮罩流程编排（转发 `driver/queryCache.zn` 协议）。
+  - `checkState.zn`：`check --changed` 编排（接入 `driver/queryEngine.zn`，零外部 Python 子进程）。
   - `tomlHelpers.zn`：三引号 TOML 预处理、`expected-error` 标记提取与 JSON 组装。
   - `layoutCmd.zn` / `incrementalCmd.zn`：实现 `layout-check` 与 `incremental-check` 结构化检查命令（输出 `schemaVersion: 1` JSON）。
 

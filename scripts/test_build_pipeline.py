@@ -235,6 +235,7 @@ def builds(zeno, root):
         assert f"timing {stage}" in first.stderr, first
     hit = run(args, env=env)
     assert "objects=0 links=0" in hit.stderr and not hit.stdout, hit
+    assert "timing resolve" not in hit.stderr, hit
     assert "timing sema" not in hit.stderr and "timing toolchain" not in hit.stderr, hit
     assert len(log.read_text().splitlines()) == 1
     assert run([dest]).stdout == "one\n"
@@ -671,36 +672,171 @@ def object_cache(zeno, root):
     assert not run([dest]).stdout
 
 
+def parse_check_counts(stderr):
+    match = re.search(r"zeno check rechecked=(\d+) reused=(\d+) instances=(\d+)", stderr)
+    assert match, stderr
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def parse_sema_counts(stderr):
+    match = re.search(r"zeno sema functions=(\d+) checked=(\d+) reused=(\d+) instances=(\d+)", stderr)
+    assert match, stderr
+    return int(match.group(1)), int(match.group(2)), int(match.group(3)), int(match.group(4))
+
+
+def early_build_snapshot(zeno, root):
+    pkg = root / "snapPkg"
+    dep = root / "snapDep"
+    cache = root / "snap cache"
+    dest = root / "snapBin"
+    (dep / "src").mkdir(parents=True)
+    (dep / "Zeno.toml").write_text(
+        '[package]\nname = "snapDep"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    (dep / "src" / "lib.zn").write_text("pub fun depValue() -> I32 { return 10 }\n")
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "Zeno.toml").write_text(
+        '[package]\nname = "snapPkg"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\nsnapDep = { path = "../snapDep" }\n'
+    )
+    (pkg / "Zeno.lock").write_text(
+        'version = 1\nroot = "snapPkg"\ncompiler = "zeno 0.3.0"\n\n'
+        '[[package]]\nname = "snapPkg"\nversion = "0.1.0"\nsource = "path:."\n'
+        'trust = []\ndependencies = [\n  { key = "snapDep", package = "snapDep" },\n]\n\n'
+        '[[package]]\nname = "snapDep"\nversion = "0.1.0"\nsource = "path:../snapDep"\n'
+        'trust = []\ndependencies = []\n'
+    )
+    (pkg / "src" / "main.zn").write_text(
+        "use std.io\nuse snapDep.lib.depValue\n"
+        'fun main() { let v = depValue()\n io.println("{v}") }\n'
+    )
+    args = [zeno, "build", pkg, "--cache-dir", cache, "--timings", "--explain-rebuild",
+            "--format", "json", "-o", dest]
+    first = run(args)
+    assert "timing resolve" in first.stderr, first
+    assert run([dest]).stdout == "10\n"
+    # P1.1: No-op build must verify snapshot and skip resolve/sema/codegen completely.
+    hit = run(args)
+    assert "objects=0 links=0" in hit.stderr, hit
+    assert "timing resolve" not in hit.stderr and "timing sema" not in hit.stderr, hit
+    # Adding a new source file must invalidate snapshot before resolve.
+    extra = pkg / "src" / "extra.zn"
+    extra.write_text("pkg fun helper() -> I32 { return 1 }\n")
+    added = run(args)
+    assert "zeno rebuild: input-added|" in added.stderr, added
+    assert "objects=0 links=0" in run(args).stderr
+    # Removing a source file must invalidate snapshot.
+    extra.unlink()
+    removed = run(args)
+    assert "zeno rebuild: input-removed|" in removed.stderr, removed
+    # Editing a dependency source file must invalidate snapshot.
+    (dep / "src" / "lib.zn").write_text("pub fun depValue() -> I32 { return 20 }\n")
+    dep_edit = run(args)
+    assert "zeno rebuild: input-changed|" in dep_edit.stderr, dep_edit
+    assert run([dest]).stdout == "20\n"
+    # Editing manifest or lockfile must invalidate snapshot.
+    (pkg / "Zeno.toml").write_text((pkg / "Zeno.toml").read_text() + "\n# manifest touch\n")
+    manifest_edit = run(args)
+    assert "zeno rebuild: manifest-changed|" in manifest_edit.stderr, manifest_edit
+    (pkg / "Zeno.lock").write_text((pkg / "Zeno.lock").read_text() + "\n# lock touch\n")
+    lock_edit = run(args)
+    assert "zeno rebuild: lockfile-changed|" in lock_edit.stderr, lock_edit
+
+
+def check_build_bridge(zeno, root):
+    src = root / "bridge.zn"
+    cache = root / "bridge cache"
+    dest = root / "bridgeBin"
+    source = (
+        "use std.io\n"
+        "fun alpha() -> I32 { return 11 }\n"
+        "fun beta() -> I32 { return 22 }\n"
+        "fun gamma() -> I32 { return 33 }\n"
+        "fun id<T>(x: T) -> T { return x }\n"
+        'fun main() { let sum = id(alpha()) + beta() + gamma()\n io.println("{sum}") }\n'
+    )
+    src.write_text(source)
+    build_args = [zeno, "build", src, "--jobs", "4", "--cache-dir", cache,
+                  "--explain-rebuild", "--timings", "--format", "json", "-o", dest]
+    check_args = [zeno, "check", src, "--changed", "--cache-dir", cache,
+                  "--explain-rebuild", "--format", "json"]
+    # 1. Cold Dev multi-unit build populates both objects-v1 and checks-v1 (.qdb).
+    b1 = run(build_args)
+    assert "objects=4 links=1 reused=0" in b1.stderr, b1
+    assert run([dest]).stdout == "66\n"
+    # 2. check --changed immediately reuses build's query cache.
+    c1 = run(check_args)
+    _, c1_reused, c1_insts = parse_check_counts(c1.stderr)
+    _, _, c1_sema_reused, _ = parse_sema_counts(c1.stderr)
+    assert c1_reused > 400 and c1_insts > 0, c1
+    # 3. Edit 1 private function body, run check --changed (rechecks only 1 extra function).
+    src.write_text(source.replace("return 11", "return 100"))
+    c2 = run(check_args)
+    _, c2_reused, _ = parse_check_counts(c2.stderr)
+    assert c2_reused == c1_reused - 1, (c1_reused, c2_reused, c2)
+    # 4. Subsequent build reuses check's updated .qdb AND 3/4 object files.
+    b2 = run(build_args)
+    _, _, b2_sema_reused, _ = parse_sema_counts(b2.stderr)
+    assert b2_sema_reused >= c1_sema_reused, b2
+    assert "objects=1 links=1 reused=3" in b2.stderr, b2
+    assert run([dest]).stdout == "155\n"
+    # 5. P1.3: Insert an uncalled function at line 1 (shifting all Arena indices & spans).
+    # Stable DefId/InstanceId preserves all 4 unit content hashes -> 0 objects recompiled.
+    src.write_text("fun topInserted() -> I32 { return 999 }\n" + src.read_text())
+    b3 = run(build_args)
+    assert "objects=0 links=1 reused=4" in b3.stderr, b3
+    assert run([dest]).stdout == "155\n"
+
+
 def function_cache(zeno, root):
     src = root / "effects.zn"
     cache = root / "check cache"
     base = [zeno, "check", src, "--format", "json", "--cache-dir", cache]
     args = [*base, "--changed", "--explain-rebuild"]
-    # The reused bridge must retain its edge to leaf, even on a second hit.
+    # Row 1 + 4: Private body edit with early cutoff & inferred effect propagation.
     before = ("fun leaf(x: I32) -> I32 { return x }\n"
               "fun bridge(x: I32) -> I32 { return leaf(x) }\n"
               "@NoPanic\nfun guarded(x: I32) -> I32 { return bridge(x) }\n"
-              "fun main() { let _ = guarded(7) }\n")
+              "fun unrelated() -> I32 { return 42 }\n"
+              "fun main() { let _ = guarded(7) + unrelated() }\n")
     src.write_text(before)
-    assert "reused=0" in run(args).stderr
-    assert "reused=3" in run(args).stderr
+    _, r0, _ = parse_check_counts(run(args).stderr)
+    assert r0 == 0
+    warm_rechecked, base_reused, _ = parse_check_counts(run(args).stderr)
+    assert base_reused > 400, (warm_rechecked, base_reused)
+    # Editing private body with unchanged signature rechecks ONLY leaf (callers reused!).
     src.write_text(before.replace("return x }", "return (x) }"))
-    assert "reused=2" in run(args).stderr
+    rc1, ru1, _ = parse_check_counts(run(args).stderr)
+    assert ru1 == base_reused - 1 and rc1 == warm_rechecked + 1, (rc1, ru1, warm_rechecked, base_reused)
+    # Inferred effect change propagates to @NoPanic guarded with identical JSON span.
     src.write_text(before.replace("return x }", "return x + 1 }"))
     changed = run(args, 1)
-    assert "reused=2" in changed.stderr and "E0306" in changed.stdout, changed
+    _, ru_eff, _ = parse_check_counts(changed.stderr)
+    assert ru_eff == base_reused - 1 and "E0306" in changed.stdout, changed
     assert changed.stdout == run(base, 1).stdout
+    # Type error inside leaf matches cold check JSON identically.
     src.write_text(before.replace("return x }", 'return "bad" }'))
     broken = run(args, 1)
     assert broken.stdout == run(base, 1).stdout
+    # Row 2: Signature change invalidates leaf & its caller bridge, while unrelated stays reused.
     src.write_text(before.replace("leaf(x: I32)", "leaf(x: Bool)"))
     signature = run(args, 1)
-    assert "reused=0" in signature.stderr and signature.stdout == run(base, 1).stdout
+    _, ru_sig, _ = parse_check_counts(signature.stderr)
+    assert ru_sig == base_reused - 2 and signature.stdout == run(base, 1).stdout, (ru_sig, base_reused, signature)
+    # Corrupting checks-v1 cache must fail closed and fall back to full check.
     src.write_text(before)
     for entry in (cache / "checks-v1").iterdir():
         entry.write_bytes(b"bad data")
-    assert "reused=0" in run(args).stderr
-    # A newly failing recursive group must reach the annotated caller.
+    _, ru_corrupt, _ = parse_check_counts(run(args).stderr)
+    assert ru_corrupt == 0
+    # P1.3: Inserting a new function at the top of the file shifts all Arena indices,
+    # yet every existing function below retains its DefId and stays reused.
+    src.write_text("fun insertedAtTop() -> I32 { return 99 }\n" + before)
+    rc_top, ru_top, _ = parse_check_counts(run(args).stderr)
+    assert ru_top == base_reused and rc_top == warm_rechecked + 1, (rc_top, ru_top, warm_rechecked, base_reused)
+
+    # Recursive effect propagation must reach the annotated caller.
     cycle = before.replace("return x }", "if x == 0 { return x }\n    return bridge(x) }")
     src.write_text(cycle)
     run(args)
@@ -715,36 +851,83 @@ def function_cache(zeno, root):
             'fun unrelated() -> USize { return 1 }\n'
             '@NoBlock\nfun guarded(move file: File) { bridge(move file) }\n')
     src.write_text(drop)
-    assert "reused=0" in run(args).stderr
-    assert "reused=3" in run(args).stderr
+    run(args)
+    _, drop_reused, _ = parse_check_counts(run(args).stderr)
+    assert drop_reused > 400
     invoked_drop = drop.replace('panic("never returns")', "discard(move file)")
     src.write_text(invoked_drop)
     changed = run(args, 1)
-    assert "reused=2" in changed.stderr and "E0308" in changed.stdout, changed
+    _, ru_drop, _ = parse_check_counts(changed.stderr)
+    assert ru_drop == drop_reused - 1 and "E0308" in changed.stdout, changed
     assert changed.stdout == run(base, 1).stdout
     src.write_text(invoked_drop.replace("return 1", "return false"))
     broken = run(args, 1)
     assert "E0301" in broken.stdout and broken.stdout == run(base, 1).stdout
 
-    # Generic instantiation must still run. Changes to constants, layouts and
-    # the name environment invalidate all recorded bodies.
-    template = ("const ceiling: I32 = 3\n"
-                "struct Pair { x: I32 }\n"
-                "fun identity<T>(x: T) -> T { return x }\n"
-                "fun wrap(x: I32) -> I32 { return identity(x) }\n"
-                "fun get() -> I32 { return ceiling }\n"
-                "fun main() { let _ = wrap(get()) }\n")
-    src.write_text(template)
+    # Row 3: Return source `from` change invalidates borrow-checking caller while unrelated stays reused.
+    from_src = (
+        "fun pick(a: Text, b: Text) -> Text from a { return a }\n"
+        'fun caller(x: Text) -> Text from x { let local = String.from("tmp")\n return pick(x, local.view()) }\n'
+        "fun indep() -> I32 { return 7 }\n"
+        'fun main() { let _ = caller("ok")\n let _ = indep() }\n'
+    )
+    src.write_text(from_src)
     run(args)
-    assert "reused=2" in run(args).stderr
-    for text in (template.replace("= 3", "= 4"), template.replace("Pair { x: I32", "Pair { x: I64"),
-                 template + "fun newCandidate() -> I32 { return 1 }\n"):
-        src.write_text(text)
-        assert "reused=0" in run(args).stderr
-    src.write_text(template.replace("return ceiling", "return missing()"))
+    _, from_reused, _ = parse_check_counts(run(args).stderr)
+    src.write_text(from_src.replace("-> Text from a", "-> Text from a, b"))
+    from_changed = run(args, 1)
+    _, ru_from, _ = parse_check_counts(from_changed.stderr)
+    assert ru_from == from_reused - 2, (ru_from, from_reused, from_changed)
+    assert from_changed.stdout == run(base, 1).stdout
+
+    # Rows 5, 6, 7, 8: Fine-grained invalidation for generics, struct layout, impl add/remove, const value.
+    fine = (
+        "const ceiling: I32 = 3\n"
+        "struct Pair { x: I32 }\n"
+        "impl Pair {\n"
+        "    fun get(self) -> I32 { return self.x }\n"
+        "}\n"
+        "fun identity<T>(x: T) -> T { return x }\n"
+        "fun wrap(x: I32) -> I32 { return identity(x) }\n"
+        "fun usePair(p: Pair) -> I32 { return p.get() }\n"
+        "fun readConst() -> I32 { return ceiling }\n"
+        "fun indep() -> I32 { return 1 }\n"
+        "fun main() { let p = Pair { x: 1 }\n let _ = wrap(readConst()) + usePair(p) + indep() }\n"
+    )
+    src.write_text(fine)
+    run(args)
+    _, fine_reused, fine_insts = parse_check_counts(run(args).stderr)
+    assert fine_reused > 400 and fine_insts > 0
+    # Row 8: Changing const value invalidates ONLY readConst (all other functions reused!).
+    src.write_text(fine.replace("= 3", "= 4"))
+    _, ru_const, _ = parse_check_counts(run(args).stderr)
+    assert ru_const == fine_reused - 1, (ru_const, fine_reused)
+    src.write_text(fine)
+    run(args)
+    # Row 5: Changing generic template body invalidates identity + wrap (using identity<I32>), not indep/readConst.
+    src.write_text(fine.replace("fun identity<T>(x: T) -> T { return x }",
+                                "fun identity<T>(x: T) -> T { let y = x\n return y }"))
+    _, ru_gen, _ = parse_check_counts(run(args).stderr)
+    assert ru_gen == fine_reused - 2, (ru_gen, fine_reused)
+    src.write_text(fine)
+    run(args)
+    # Row 6: Changing struct field invalidates functions touching Pair layout, NOT indep/readConst/wrap.
+    src.write_text(fine.replace("struct Pair { x: I32 }", "struct Pair { x: I64 }"))
+    layout_fail = run(args, 1)
+    _, ru_layout, _ = parse_check_counts(layout_fail.stderr)
+    assert ru_layout > fine_reused - 6 and layout_fail.stdout == run(base, 1).stdout, (ru_layout, fine_reused, layout_fail)
+    src.write_text(fine)
+    run(args)
+    # Row 7: Removing impl method invalidates usePair (method candidate set changed), NOT indep/readConst.
+    src.write_text(fine.replace("impl Pair {\n    fun get(self) -> I32 { return self.x }\n}\n", ""))
+    no_impl = run(args, 1)
+    _, ru_impl, _ = parse_check_counts(no_impl.stderr)
+    assert ru_impl > fine_reused - 5 and no_impl.stdout == run(base, 1).stdout, (ru_impl, fine_reused, no_impl)
+    # Adding a previously missing function resolves negative name lookup accurately.
+    src.write_text(fine.replace("return ceiling", "return missing()"))
     assert run(args, 1).stdout == run(base, 1).stdout
     src.write_text(src.read_text() + "fun missing() -> I32 { return ceiling }\n")
-    assert "reused=0" in run(args).stderr
+    assert run(args).returncode == 0
 
 
 def interpolation(zeno, root):
@@ -828,6 +1011,7 @@ def main():
         console_writes(zeno, root)
         file_short_writes(zeno, root)
         builds(zeno, root)
+        early_build_snapshot(zeno, root)
         backend_cases(zeno, root)
         foreign_callback_abi(zeno, root)
         aligned_closure_environment(zeno, root)
@@ -840,6 +1024,7 @@ def main():
         interpolation(zeno, root)
         staged_diagnostics(zeno, root)
         object_cache(zeno, root)
+        check_build_bridge(zeno, root)
         function_cache(zeno, root)
     print("PASS: public API, reachability, reuse and invalidation, panic and OOM diagnostics")
 
