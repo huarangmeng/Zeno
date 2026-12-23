@@ -4,13 +4,15 @@ use std.time.Instant
 use zeno.driver.buildState.{cacheRoot, driverPath, elapsed}
 use zeno.backend.link.{
     makeToolchainDiagnostic, resolveClangPath, resolveRuntimeLibrary, runToolchain,
+    runToolchainUnits,
 }
 use std.fs.writeText
 use zeno.cli.options.{CliOptions, appendDiagnostics, ensureParentDirectory}
 use zeno.diag.{Diagnostic, hasErrorDiagnostic, makeError}
-use zeno.emitLlvm.emitLlvmIr
+use zeno.driver.unitPlan.DevUnitPlan
+use zeno.emitLlvm.{emitLlvmIr, emitLlvmUnits}
 use zeno.hir.{ResolvedPackage, SemaResult}
-use zeno.lowerMir.lowerHirToMir
+use zeno.lowerMir.{lowerHirSubsetToMir, lowerHirToMir}
 use zeno.manifest.{PanicStrategy, zeroSpan}
 use zeno.mir.{defaultLlvmEmitOptions, defaultMirLowerOptions}
 
@@ -118,6 +120,149 @@ pub fun compileProduct(
     match removeFile(irPath.view()) {
         Ok(_) => {}
         Err(_) => {}
+    }
+    return ok
+}
+
+pub fun compileMultiUnitProduct(
+    options: CliOptions,
+    package: ResolvedPackage,
+    move sema: SemaResult,
+    move plan: DevUnitPlan,
+    mut diagnostics: Vec<Diagnostic>,
+    output: Text,
+    receipt: Text,
+) -> Bool {
+    let profile = package.rootManifest.target.profile
+    let triple = package.rootManifest.target.triple.view()
+    var unitIrPaths = Vec::<String>.withCapacity(plan.unitCount)
+    for _ in 0..plan.unitCount {
+        unitIrPaths.push(String.empty())
+    }
+    if plan.dirtyUnitIds.len() > 0 {
+        var mirOptions = defaultMirLowerOptions()
+        mirOptions.buildTestHarness = false
+        mirOptions.panicStrategy = package.rootManifest.panic.strategy
+        let mirStart = Instant.now()
+        let lowered = lowerHirSubsetToMir(
+            move sema.module,
+            move mirOptions,
+            plan.lowerMask,
+            move plan.reachableMask,
+        )
+        elapsed(options, "mir", mirStart)
+        appendDiagnostics(mut diagnostics, lowered.diagnostics)
+        if hasErrorDiagnostic(diagnostics) {
+            return false
+        }
+        var emitOptions = defaultLlvmEmitOptions(triple)
+        for i in 0..package.files.len() {
+            let _ = emitOptions.sourceFiles.add(package.files.path(i))
+        }
+        emitOptions.profile = profile
+        emitOptions.abortOnPanic = package.rootManifest.panic.strategy == PanicStrategy.Abort
+        emitOptions.usePanicHandler = true
+        emitOptions.panicStack = package.rootManifest.panic.stack
+        emitOptions.oomStrategy = package.rootManifest.oom.strategy
+        emitOptions.releaseMode = false
+        emitOptions.unitCount = plan.unitCount
+        let llvmStart = Instant.now()
+        let emitted = emitLlvmUnits(
+            move lowered.hir,
+            move lowered.module,
+            move emitOptions,
+            plan.dirtyUnitIds,
+        )
+        elapsed(options, "llvm", llvmStart)
+        appendDiagnostics(mut diagnostics, emitted.diagnostics)
+        if hasErrorDiagnostic(diagnostics) {
+            return false
+        }
+        for i in 0..emitted.units.len() {
+            let unit = emitted.units.at(i)
+            var irPath = String.from(output)
+            irPath.push(".unit")
+            irPath.pushFormat(unit.unitId)
+            irPath.push(".ll")
+            ensureParentDirectory(irPath.view())
+            match writeText(irPath.view(), unit.ir.view()) {
+                Ok(_) => {
+                    if unit.unitId < unitIrPaths.len() {
+                        let _ = unitIrPaths.replaceAt(unit.unitId, move irPath)
+                    }
+                }
+                Err(_) => {
+                    var message = String.from("cannot write LLVM IR to '")
+                    message.push(irPath.view())
+                    message.push("'")
+                    diagnostics.push(makeToolchainDiagnostic(message.view()))
+                    for j in 0..unitIrPaths.len() {
+                        if unitIrPaths.at(j).len() > 0 {
+                            let _ = removeFile(unitIrPaths.at(j).view())
+                        }
+                    }
+                    return false
+                }
+            }
+        }
+    }
+
+    var manifestText = String.withCapacity(plan.unitCount * 96)
+    for u in 0..plan.unitCount {
+        if plan.hits.at(u) {
+            manifestText.push("HIT\t")
+            manifestText.push(plan.objectKeys.at(u).view())
+            manifestText.push("\n")
+        } else {
+            manifestText.push("MISS\t")
+            manifestText.push(plan.objectKeys.at(u).view())
+            manifestText.push("\t")
+            manifestText.push(unitIrPaths.at(u).view())
+            manifestText.push("\n")
+        }
+    }
+    var manifestPath = String.from(output)
+    manifestPath.push(".units.manifest")
+    ensureParentDirectory(manifestPath.view())
+    match writeText(manifestPath.view(), manifestText.view()) {
+        Ok(_) => {}
+        Err(_) => {
+            var message = String.from("cannot write unit manifest to '")
+            message.push(manifestPath.view())
+            message.push("'")
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            for j in 0..unitIrPaths.len() {
+                if unitIrPaths.at(j).len() > 0 {
+                    let _ = removeFile(unitIrPaths.at(j).view())
+                }
+            }
+            return false
+        }
+    }
+
+    let clangPath = resolveClangPath(options)
+    let runtimePath = resolveRuntimeLibrary(profile, options.programPath.view())
+    let driver = driverPath(options)
+    let toolStart = Instant.now()
+    let ok = runToolchainUnits(
+        options,
+        driver.view(),
+        cacheRoot(options).view(),
+        receipt,
+        clangPath.view(),
+        manifestPath.view(),
+        output,
+        triple,
+        profile,
+        runtimePath.view(),
+        mut diagnostics,
+    )
+    elapsed(options, "toolchain", toolStart)
+    let _ = removeFile(manifestPath.view())
+    for j in 0..unitIrPaths.len() {
+        if unitIrPaths.at(j).len() > 0 {
+            let _ = removeFile(unitIrPaths.at(j).view())
+        }
     }
     return ok
 }

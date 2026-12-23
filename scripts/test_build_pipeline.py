@@ -145,6 +145,7 @@ def console_writes(zeno, root):
     program = root / "checkedConsole"
     source.write_text(
         "use std.io\n"
+        "@NoAlloc @NoPanic\n"
         "fun main() -> I32 {\n"
         '    let out = io.writeStdout("out")\n'
         '    let err = io.writeStderr("err")\n'
@@ -442,6 +443,104 @@ def oom_strategies(zeno, root):
             assert result.stderr == "", result
 
 
+def mutex_payload_oom(zeno, root):
+    pkg = root / "mutexPayloadOom"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "src/main.zn").write_text(
+        'use core.alloc.Layout\n'
+        'use std.sync.Mutex\n'
+        'fun onOom(layout: Layout) -> Never { loop {} }\n'
+        'fun main() { let _ = Mutex.new(42 as U64) }\n'
+    )
+    manifest = pkg / "Zeno.toml"
+    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"zeno"', '"mutexPayloadOom"')
+    for strategy, target in (
+        ("abort", "@runtime.panic.oomAbort("),
+        ("panic", "@runtime.panic.abort("),
+        ("trap", "@llvm.trap("),
+        ("handler", "onOom"),
+    ):
+        config = f'[oom]\nstrategy = "{strategy}"'
+        if strategy == "handler":
+            config += '\nhandler = "main.onOom"'
+        manifest.write_text(template.replace('[oom]\nstrategy = "abort"', config))
+        output = pkg / f"{strategy}.ll"
+        run([zeno, "build", pkg, "--emit", "llvm-ir", "-o", output])
+        failure = re.search(
+            r"%payload = call ptr @runtime\.alloc\.allocate\(i64 8, i64 8\)\n"
+            r"  %missing = icmp eq ptr %payload, null\n"
+            r"  br i1 %missing, label %oom, label %init\noom:\n"
+            r"(?P<cleanup>.*?)\n  unreachable\ninit:",
+            output.read_text(), re.S,
+        )
+        assert failure, output
+        body = failure["cleanup"]
+        release = "call i32 @runtime.sync.mutexDestroy(ptr %mh)"
+        assert release in body and target in body and body.index(release) < body.index(target), body
+        if strategy in ("abort", "handler"):
+            assert "{ i64 8, i64 8 }" in body, body
+
+
+def mutex_try_new_recovery(zeno, root):
+    if os.name != "posix":
+        return
+    source = root / "mutexRecovery.zn"
+    source.write_text(
+        'use core.mem.CachePadded\n'
+        'use std.sync.Mutex\n'
+        'fun main() -> I32 {\n'
+        '    let retained = Shared.new(String.from("protected"))\n'
+        '    let payload = CachePadded { value: retained.clone() }\n'
+        '    match move Mutex.tryNew(move payload) {\n'
+        '        Ok(_) => { return 1 }\n'
+        '        Err(original) => {\n'
+        '            if original.value.view() != "protected" { return 2 }\n'
+        '            if Shared.strongCount(retained) != 2 { return 3 }\n'
+        '        }\n'
+        '    }\n'
+        '    return if Shared.strongCount(retained) == 1 { 0 } else { 4 }\n'
+        '}\n'
+    )
+    ir_path = root / "mutexRecovery.ll"
+    run([zeno, "build", source, "--emit", "llvm-ir", "-o", ir_path])
+    ir = ir_path.read_text()
+    create = "%cr = call i32 @runtime.sync.mutexCreate(ptr %mp)"
+    allocate = r"%payload = call ptr @runtime\.alloc\.allocate\(i64 \d+, i64 \d+\)"
+    destroy = "%destroyed = call i32 @runtime.sync.mutexDestroy(ptr %mh)"
+    assert ir.count(create) == ir.count(destroy) == len(re.findall(allocate, ir)) == 1
+    runtime = os.environ.get("ZENO_RUNTIME_LIB") or next(
+        path for path in (zeno.parent / "libzeno-runtime.a", ROOT / "out/bootstrap/libzeno-runtime.a")
+        if path.is_file()
+    )
+    clang = os.environ.get("ZENO_LLVM_CLANG", "clang")
+    # Count successful native destroys through the shim while leaving other allocations alone.
+    observed = ir.replace(destroy, "%destroyed = call i32 @test_mutex_destroy(ptr %mh)") + r'''
+@test_released = private constant [9 x i8] c"released\00"
+declare i32 @puts(ptr)
+define internal i32 @test_mutex_destroy(ptr %handle) {
+entry:
+  %status = call i32 @runtime.sync.mutexDestroy(ptr %handle)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %log, label %done
+log:
+  call i32 @puts(ptr @test_released)
+  br label %done
+done:
+  ret i32 %status
+}
+'''
+    for name, injected, output in (
+        ("host", observed.replace(create, "%cr = add i32 2, 0"), ""),
+        ("payload", re.sub(allocate, "%payload = freeze ptr null", observed), "released\n"),
+    ):
+        ir_path.write_text(injected)
+        exe = root / f"mutex-failure-{name}"
+        run([clang, "-O2", ir_path, runtime, "-pthread", "-o", exe]
+            + (["-ldl", "-lm"] if os.uname().sysname == "Linux" else []))
+        result = run([exe])
+        assert result.stdout == output, result
+
+
 def failure_handlers(zeno, root):
     pkg = root / "failureHandlers"
     (pkg / "src").mkdir(parents=True)
@@ -496,11 +595,40 @@ def failure_handlers(zeno, root):
         result = subprocess.run([exe], cwd=ROOT, capture_output=True, text=True, timeout=15)
         assert result.returncode < 0 and not result.stderr, result
 
+    # Exit must be callable from either handler without introducing an
+    # allocation or panic effect that would make the handler recursive.
+    exit_handlers = (
+        'use core.alloc.Layout\n'
+        'use core.panic.{PanicInfo, oom}\n'
+        'use std.process.exit\n'
+        'fun onPanic(info: PanicInfo) -> Never { exit(72) }\n'
+        'fun onOom(layout: Layout) -> Never {\n'
+        '    if layout.size == 32 && layout.align == 8 { exit(73) }\n'
+        '    exit(74)\n'
+        '}\n'
+    )
+    for name, body, code in (
+        ("panicExit", cases["panic"], 72),
+        ("oomExit", 'fun main() { oom(Layout { size: 32, align: 8 }) }\n', 73),
+    ):
+        src.write_text(exit_handlers + body)
+        exe = pkg / name
+        run([zeno, "build", pkg, "-o", exe])
+        result = run([exe], code)
+        assert not result.stderr, result
+
     src.write_text(handlers.replace('fun onOom(layout: Layout) -> Never {',
                                     'fun onOom(layout: Layout) -> Never { return again(layout) }\n'
                                     'fun again(layout: Layout) -> Never {')
                    .replace('if layout.size == 32 && layout.align == 8 { trust { trapNow() } }',
                             'oom(layout)') + cases["panic"])
+    result = run([zeno, "check", pkg], 1)
+    assert "recursively trigger the same failure" in result.stderr, result
+
+    src.write_text(exit_handlers.replace('use std.process.exit\n',
+                                         'use std.process.exit\nuse std.sync.Mutex\n')
+                   .replace('    exit(74)\n', '    let _ = Mutex.new(1)\n    exit(74)\n')
+                   + cases["panic"])
     result = run([zeno, "check", pkg], 1)
     assert "recursively trigger the same failure" in result.stderr, result
 
@@ -579,6 +707,24 @@ def function_cache(zeno, root):
     src.write_text(cycle.replace("return x }", "return x + 1 }"))
     recursive = run(args, 1)
     assert "E0306" in recursive.stdout and recursive.stdout == run(base, 1).stdout
+
+    # A reused leaf must preserve the destructor edge for its owned parameter.
+    drop = ('use std.io.File\n'
+            'fun discard(move file: File) {}\n'
+            'fun bridge(move file: File) { panic("never returns") }\n'
+            'fun unrelated() -> USize { return 1 }\n'
+            '@NoBlock\nfun guarded(move file: File) { bridge(move file) }\n')
+    src.write_text(drop)
+    assert "reused=0" in run(args).stderr
+    assert "reused=3" in run(args).stderr
+    invoked_drop = drop.replace('panic("never returns")', "discard(move file)")
+    src.write_text(invoked_drop)
+    changed = run(args, 1)
+    assert "reused=2" in changed.stderr and "E0308" in changed.stdout, changed
+    assert changed.stdout == run(base, 1).stdout
+    src.write_text(invoked_drop.replace("return 1", "return false"))
+    broken = run(args, 1)
+    assert "E0301" in broken.stdout and broken.stdout == run(base, 1).stdout
 
     # Generic instantiation must still run. Changes to constants, layouts and
     # the name environment invalidate all recorded bodies.
@@ -688,6 +834,8 @@ def main():
         overflowing_object_layouts(zeno, root)
         panic_diagnostics(zeno, root)
         oom_strategies(zeno, root)
+        mutex_payload_oom(zeno, root)
+        mutex_try_new_recovery(zeno, root)
         failure_handlers(zeno, root)
         interpolation(zeno, root)
         staged_diagnostics(zeno, root)

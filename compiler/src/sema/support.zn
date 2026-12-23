@@ -6,12 +6,13 @@ use zeno.diag.{Diagnostic, ErrorCode, Position, Span, makeError}
 use zeno.hir.{
     HirAccessMode, HirAnnotation, HirAnnotationKind, HirConstValue, HirDeclId, HirEffectBits,
     HirFnId, HirGenericArg, HirGenericParam, HirLocalId, HirSourcePath, HirSourceSegment, HirTypeId,
-    HirTypeKind, ModuleId, ResolvedPackage, addEffect, effectAllocates, effectMayBlock, effectMayPanic,
-    effectNone, effectReadsMemory, effectWritesMemory, emptyHirConstValue, noHirDecl, noHirExpr, noHirFn,
+    HirTypeKind, ModuleId, ResolvedPackage, addEffect, effectAllocates, effectForeignCall, effectMayBlock, effectMayPanic,
+    effectNone, effectReadsMemory, effectWritesMemory, emptyHirConstValue, hirCanonicalTypeText, noHirDecl, noHirExpr, noHirFn,
     noHirLocal, noHirType, noModule, noSymbol
 }
 use zeno.manifest.zeroSpan
-use zeno.sema.state.{BorrowSource, EffectBound, ExprResult, InferBinding, MonoRequest, SemaState}
+use zeno.sema.annotations.{exportedSymbolFromAnnotations, hasAnnotationKind}
+use zeno.sema.state.{BorrowSource, EffectBound, ExprResult, FnMeta, InferBinding, MonoRequest, SemaState}
 
 pub fun containsStringValue(values: Vec<String>, target: Text) -> Bool {
     for i in 0..values.len() {
@@ -20,6 +21,73 @@ pub fun containsStringValue(values: Vec<String>, target: Text) -> Bool {
         }
     }
     return false
+}
+pub fun recordNameLookup(mut state: SemaState, name: Text) {
+    if !state.recordQueryDeps || name.len() == 0 {
+        return
+    }
+    if !containsStringValue(state.activeNameLookups, name) {
+        state.activeNameLookups.push(String.from(name))
+    }
+}
+pub fun recordQualifiedNameLookup(mut state: SemaState, modulePath: Text, memberName: Text) {
+    if !state.recordQueryDeps || modulePath.len() == 0 || memberName.len() == 0 {
+        return
+    }
+    var key = String.withCapacity(modulePath.len() + memberName.len() + 2)
+    key.push(modulePath)
+    key.push("::")
+    key.push(memberName)
+    if !containsStringValue(state.activeNameLookups, key.view()) {
+        state.activeNameLookups.push(move key)
+    }
+}
+pub fun recordMethodLookup(mut state: SemaState, ownerDecl: HirDeclId, receiverType: HirTypeId, methodName: Text) {
+    if !state.recordQueryDeps || methodName.len() == 0 {
+        return
+    }
+    var key = String.withCapacity(48)
+    if ownerDecl != noHirDecl && ownerDecl < state.hir.decls.len() {
+        let decl = state.hir.decls.at(ownerDecl)
+        if decl.defId.len() > 0 {
+            key.push(decl.defId.view())
+        } else {
+            key.push(decl.qualifiedName.view())
+        }
+    } else if receiverType != noHirType && receiverType < state.hir.types.len() {
+        key.push(hirCanonicalTypeText(state.hir, receiverType).view())
+    } else {
+        key.push("*")
+    }
+    key.push("::")
+    key.push(methodName)
+    if !containsStringValue(state.activeMethodLookups, key.view()) {
+        state.activeMethodLookups.push(move key)
+    }
+}
+pub fun recordTraitCheck(mut state: SemaState, typeId: HirTypeId, boundName: Text) {
+    if !state.recordQueryDeps || boundName.len() == 0 {
+        return
+    }
+    let typeKey = hirCanonicalTypeText(state.hir, typeId)
+    var key = String.withCapacity(typeKey.len() + boundName.len() + 2)
+    key.push(typeKey.view())
+    key.push("::")
+    key.push(boundName)
+    if !containsStringValue(state.activeTraitChecks, key.view()) {
+        state.activeTraitChecks.push(move key)
+    }
+}
+fun recordActiveMonoIndex(mut state: SemaState, idx: USize) {
+    if !state.recordQueryDeps {
+        return
+    }
+    for i in 0..state.activeMonoIndices.len() {
+        if state.activeMonoIndices.at(i) == idx {
+            return
+        }
+    }
+    state.activeMonoIndices.push(idx)
 }
 pub fun cloneInferBindings(bindings: Vec<InferBinding>) -> Vec<InferBinding> {
     var cloned = Vec::<InferBinding>.withCapacity(bindings.len())
@@ -288,6 +356,41 @@ pub fun cloneHirAccessModes(values: Vec<HirAccessMode>) -> Vec<HirAccessMode> {
     }
     return move result
 }
+pub fun cExternEffects(annotations: Vec<HirAnnotation>) -> HirEffectBits {
+    if !hasAnnotationKind(annotations, .May) {
+        return effectAllocates | effectMayPanic | effectMayBlock |
+            effectReadsMemory | effectWritesMemory | effectForeignCall
+    }
+    var bits = effectBitsFromBound(mayBoundBits(annotations)) | effectForeignCall
+    if hasAnnotationKind(annotations, .NoAlloc) {
+        bits = bits & ~effectAllocates
+    }
+    if hasAnnotationKind(annotations, .NoPanic) {
+        bits = bits & ~effectMayPanic
+    }
+    if hasAnnotationKind(annotations, .NoBlock) {
+        bits = bits & ~effectMayBlock
+    }
+    return bits
+}
+
+pub fun cExternCallEffects(meta: FnMeta, package: ResolvedPackage) -> HirEffectBits {
+    let bits = cExternEffects(meta.annotations)
+    if meta.moduleId < package.modules.len() &&
+        package.modules.at(meta.moduleId).builtin && meta.modulePath.view() == "core.alloc" {
+        let symbol = exportedSymbolFromAnnotations(meta.annotations)
+        if symbol.view() == "runtime.alloc.allocate" ||
+            symbol.view() == "runtime.alloc.allocatePages" ||
+            symbol.view() == "runtime.alloc.deallocate" ||
+            symbol.view() == "runtime.alloc.deallocatePages" {
+            // Built-in allocation and release expose their declared effects
+            // through core.Allocator. Their C ABI is a calling convention.
+            return bits & ~effectForeignCall
+        }
+    }
+    return bits
+}
+
 pub fun externalEffectsForName(state: SemaState, qualifiedName: Text) -> HirEffectBits {
     var bits = effectNone
     if qualifiedName.contains("String.from") || qualifiedName.contains("String.withCapacity") ||
@@ -441,6 +544,7 @@ pub fun enqueueMonoRequest(
                 ownerArgTypes,
                 keyReceiver,
             ) {
+                recordActiveMonoIndex(mut state, idx)
                 return idx
             }
             slot = (slot + 1) & mask
@@ -470,6 +574,7 @@ pub fun enqueueMonoRequest(
     })
     state.monoFnIds.push(noHirFn)
     let _ = state.monoIndex.replaceAt(slot, idx)
+    recordActiveMonoIndex(mut state, idx)
     return idx
 }
 fun effectNamesHave(annotations: Vec<HirAnnotation>, name: Text) -> Bool {

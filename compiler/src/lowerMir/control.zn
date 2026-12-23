@@ -149,6 +149,10 @@ impl MirLowerContext {
     }
 
     pub fun lowerIrrefutablePattern(mut self, patternId: HirPatternId, basePlace: MirPlace, baseType: HirTypeId, borrowed: Bool) {
+        self.lowerPlacePattern(patternId, basePlace, baseType, borrowed, false)
+    }
+
+    fun lowerPlacePattern(mut self, patternId: HirPatternId, basePlace: MirPlace, baseType: HirTypeId, borrowed: Bool, exclusive: Bool) {
         if patternId == noHirPattern || patternId >= self.hir.patterns.len() {
             return
         }
@@ -163,7 +167,15 @@ impl MirLowerContext {
             if mirLocal != noMirLocal {
                 self.activateBinding(span, mirLocal)
                 let isCopy = self.isCopyType(baseType)
-                if borrowed || isCopy {
+                if exclusive && (self.hir.pattern(patternId).isMutable || !isCopy) {
+                    self.markBorrowLocal(mirLocal)
+                    var rv = baseRvalue(span)
+                    rv.kind = .Borrow
+                    rv.borrowAccess = .BorrowMutable
+                    rv.place = cloneMirPlace(basePlace)
+                    rv.targetType = baseType
+                    self.emitAssign(span, localPlace(span, mirLocal, .Write), move rv)
+                } else if borrowed || isCopy {
                     if borrowed && !isCopy {
                         self.disableDropFor(mirLocal)
                     }
@@ -177,14 +189,14 @@ impl MirLowerContext {
             }
             let subPattern = self.hir.pattern(patternId).subpattern
             if subPattern != noHirPattern {
-                self.lowerIrrefutablePattern(subPattern, basePlace, baseType, borrowed)
+                self.lowerPlacePattern(subPattern, basePlace, baseType, borrowed, exclusive)
             }
             return
         }
         if kind == HirPatternKind.Or {
             if self.hir.pattern(patternId).elements.len() > 0 {
                 let first = self.hir.pattern(patternId).elements.at(0)
-                self.lowerIrrefutablePattern(first, basePlace, baseType, borrowed)
+                self.lowerPlacePattern(first, basePlace, baseType, borrowed, exclusive)
             }
             return
         }
@@ -207,7 +219,7 @@ impl MirLowerContext {
                 let sub = self.hir.pattern(patternId).elements.at(i)
                 let subType = self.hir.pattern(sub).typeId
                 let fieldPlace = appendFieldProjection(cloneMirPlace(payloadPlace), i, subType)
-                self.lowerIrrefutablePattern(sub, fieldPlace, subType, borrowed)
+                self.lowerPlacePattern(sub, fieldPlace, subType, borrowed, exclusive)
                 i += 1
             }
             let namedCount = self.hir.pattern(patternId).fields.len()
@@ -217,7 +229,7 @@ impl MirLowerContext {
                 let sub = self.hir.pattern(patternId).fields.at(k).pattern
                 let subType = self.hir.pattern(sub).typeId
                 let fieldPlace = appendFieldProjection(cloneMirPlace(payloadPlace), fieldIndex, subType)
-                self.lowerIrrefutablePattern(sub, fieldPlace, subType, borrowed)
+                self.lowerPlacePattern(sub, fieldPlace, subType, borrowed, exclusive)
                 k += 1
             }
             return
@@ -229,7 +241,7 @@ impl MirLowerContext {
                 let sub = self.hir.pattern(patternId).elements.at(i)
                 let subType = self.hir.pattern(sub).typeId
                 let fieldPlace = appendFieldProjection(cloneMirPlace(basePlace), i, subType)
-                self.lowerIrrefutablePattern(sub, fieldPlace, subType, borrowed)
+                self.lowerPlacePattern(sub, fieldPlace, subType, borrowed, exclusive)
                 i += 1
             }
             return
@@ -242,7 +254,7 @@ impl MirLowerContext {
                 let sub = self.hir.pattern(patternId).fields.at(i).pattern
                 let subType = self.hir.pattern(sub).typeId
                 let fieldPlace = appendFieldProjection(cloneMirPlace(basePlace), fieldIndex, subType)
-                self.lowerIrrefutablePattern(sub, fieldPlace, subType, borrowed)
+                self.lowerPlacePattern(sub, fieldPlace, subType, borrowed, exclusive)
                 i += 1
             }
             return
@@ -461,39 +473,13 @@ impl MirLowerContext {
                 return self.lowerForRange(span, typeId, iterableExpr, patternId, bodyId, binaryOp == HirBinaryOp.RangeInclusive)
             }
         }
-        let iterType = self.typeOfExpr(iterableExpr)
-        let nextFnId = self.findNextMethodForType(iterType)
+        let nextFnId = self.hir.expr(exprId).fnId
         if nextFnId != noHirFn {
             return self.lowerForIterator(span, typeId, iterableExpr, patternId, bodyId, nextFnId)
         }
-        return self.lowerForSlice(span, typeId, iterableExpr, patternId, bodyId)
-    }
-
-    pub fun findNextMethodForType(self, typeId: HirTypeId) -> HirFnId {
-        if typeId == noHirType || typeId >= self.hir.types.len() {
-            return noHirFn
-        }
-        let ty = self.hir.typeAt(typeId)
-        if ty.kind != HirTypeKind.Named || ty.declId == noHirDecl {
-            return noHirFn
-        }
-        let declId = ty.declId
-        if declId < self.hir.decls.len() {
-            let role = self.hir.decl(declId).builtinRole
-            if role == .Slice || role == .MutSlice || role == .Vec || role == .Buffer {
-                return noHirFn
-            }
-        }
-        for i in 0..self.hir.functions.len() {
-            let f = self.hir.function(i)
-            if f.isInterfaceMethod || !f.hasBody {
-                continue
-            }
-            if f.receiverDeclId == declId && (f.name.view() == "next" || f.name.view().startsWith("next$")) {
-                return f.id
-            }
-        }
-        return noHirFn
+        let exclusive = self.hir.expr(exprId).access == HirAccessMode.BorrowMutable
+        return self.lowerForSlice(span, typeId, iterableExpr, patternId, bodyId, exclusive,
+            self.hir.expr(exprId).declId)
     }
 
     pub fun lowerForIterator(
@@ -506,7 +492,19 @@ impl MirLowerContext {
         nextFnId: HirFnId,
     ) -> MirLocalId {
         let result = self.newTemp(span, typeId)
-        let iterLocal = self.lowerExpr(iterableExpr)
+        self.pushScope()
+        let iteratorAccess = self.hir.expr(iterableExpr).access
+        var receiver = localPlace(span, noMirLocal, .BorrowMutable)
+        if iteratorAccess == HirAccessMode.ReadWrite {
+            receiver = self.lowerPlace(iterableExpr)
+            receiver.access = .BorrowMutable
+        } else {
+            let source = self.readExprOperand(iterableExpr)
+            let iteratorType = self.typeOfExpr(iterableExpr)
+            let iteratorLocal = self.newTemp(span, iteratorType)
+            self.emitAssignOperand(span, iteratorLocal, move source)
+            receiver.local = iteratorLocal
+        }
         let optType = self.hir.function(nextFnId).returnType
         var elemType = self.elementTypeOf(optType)
         if patternId != noHirPattern && patternId < self.hir.patterns.len() {
@@ -523,7 +521,7 @@ impl MirLowerContext {
         self.enterBlock(condBlock)
         let optLocal = self.newTemp(span, optType)
         var callArgs = Vec::<MirOperand>.withCapacity(1)
-        callArgs.push(copyOperand(localPlace(span, iterLocal, .BorrowMutable)))
+        callArgs.push(copyOperand(move receiver))
         var callTerm = returnTerminator(span)
         callTerm.kind = .Call
         callTerm.callee = fnOperand(span, nextFnId)
@@ -577,6 +575,7 @@ impl MirLowerContext {
         self.terminateGoto(span, condBlock)
         let _ = self.loops.pop()
         self.enterBlock(endBlock)
+        self.popScopeNormal(span)
         return result
     }
 
@@ -655,13 +654,35 @@ impl MirLowerContext {
         return result
     }
 
-    pub fun lowerForSlice(mut self, span: Span, typeId: HirTypeId, iterableExpr: HirExprId, patternId: HirPatternId, bodyId: HirBodyId) -> MirLocalId {
+    pub fun lowerForSlice(mut self, span: Span, typeId: HirTypeId, iterableExpr: HirExprId, patternId: HirPatternId, bodyId: HirBodyId, exclusive: Bool, mapDecl: HirDeclId) -> MirLocalId {
         let result = self.newTemp(span, typeId)
-        let containerLocal = self.lowerExpr(iterableExpr)
         let containerType = self.typeOfExpr(iterableExpr)
+        var container = localPlace(span, noMirLocal, .Read)
+        if exclusive || mapDecl != noHirDecl {
+            container = self.lowerPlace(iterableExpr)
+        } else {
+            container.local = self.lowerExpr(iterableExpr)
+        }
+        var values = localPlace(span, noMirLocal, .Read)
+        var valueType = noHirType
+        var elementType = self.elementTypeOf(containerType)
+        if mapDecl != noHirDecl {
+            // alloc.map.Map keeps keys and values in parallel, dense vectors.
+            let decl = self.hir.decl(mapDecl)
+            let declaredKeys = decl.fields.at(0).typeId
+            let declaredValues = decl.fields.at(1).typeId
+            let concreteKeys = self.hir.typeMember(containerType, declaredKeys)
+            let concreteValues = self.hir.typeMember(containerType, declaredValues)
+            let keysType = if concreteKeys == noHirType { declaredKeys } else { concreteKeys }
+            let valuesType = if concreteValues == noHirType { declaredValues } else { concreteValues }
+            values = appendFieldProjection(cloneMirPlace(container), 1, valuesType)
+            container = appendFieldProjection(move container, 0, keysType)
+            elementType = self.elementTypeOf(keysType)
+            valueType = self.elementTypeOf(valuesType)
+        }
         let indexType = self.usizeTypeId()
         let lenLocal = self.newTemp(span, indexType)
-        let lenOperand = copyOperand(localPlace(span, containerLocal, .Read))
+        let lenOperand = copyOperand(cloneMirPlace(container))
         var lenRv = baseRvalue(span)
         lenRv.kind = .Len
         lenRv.operand = move lenOperand
@@ -674,7 +695,6 @@ impl MirLowerContext {
         zero.typeId = indexType
         let zeroOperand = constOperand(span, move zero)
         self.emitAssignOperand(span, indexLocal, move zeroOperand)
-        let elementType = self.elementTypeOf(containerType)
         let conditionBlock = self.currentFn.addBlock(span, false)
         let bodyBlock = self.currentFn.addBlock(span, false)
         let stepBlock = self.currentFn.addBlock(span, false)
@@ -696,10 +716,6 @@ impl MirLowerContext {
         })
         self.enterBlock(bodyBlock)
         self.pushScope()
-        let iterationLocal = self.newTemp(span, elementType)
-        if !self.isCopyType(elementType) {
-            self.disableDropFor(iterationLocal)
-        }
         let projection = MirProjection {
             kind: .Index,
             fieldIndex: 0,
@@ -709,10 +725,27 @@ impl MirLowerContext {
             variantDecl: noHirDecl,
             variantIndex: 0,
         }
-        let elementPlace = appendPlaceProjection(localPlace(span, containerLocal, .Read), move projection)
-        let elementOperand = copyOperand(move elementPlace)
-        self.emitAssignOperand(span, iterationLocal, move elementOperand)
-        self.bindLoopPattern(span, patternId, iterationLocal, elementType, true)
+        let elementPlace = appendPlaceProjection(move container, move projection)
+        if mapDecl != noHirDecl {
+            let valuePlace = appendPlaceProjection(move values, MirProjection {
+                kind: .Index, fieldIndex: 0, typeId: valueType, indexLocal: indexLocal,
+                constOffset: 0, variantDecl: noHirDecl, variantIndex: 0,
+            })
+            let pattern = self.hir.pattern(patternId)
+            let keyPattern = pattern.elements.at(0)
+            let valuePattern = pattern.elements.at(1)
+            self.lowerPlacePattern(keyPattern, elementPlace, elementType, true, true)
+            self.lowerPlacePattern(valuePattern, valuePlace, valueType, true, true)
+        } else if exclusive {
+            self.lowerPlacePattern(patternId, elementPlace, elementType, true, true)
+        } else {
+            let iterationLocal = self.newTemp(span, elementType)
+            if !self.isCopyType(elementType) {
+                self.disableDropFor(iterationLocal)
+            }
+            self.emitAssignOperand(span, iterationLocal, copyOperand(move elementPlace))
+            self.bindLoopPattern(span, patternId, iterationLocal, elementType, true)
+        }
         self.lowerBodyInto(bodyId, noMirLocal)
         self.popScopeNormal(span)
         self.terminateGoto(span, stepBlock)
@@ -824,13 +857,7 @@ impl MirLowerContext {
             return false
         }
         if ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
-            let decl = self.hir.decl(ty.declId)
-            if decl.builtinRole == HirBuiltinTypeRole.Option {
-                return true
-            }
-            if decl.name.view() == "Option" {
-                return true
-            }
+            return self.hir.decl(ty.declId).builtinRole == HirBuiltinTypeRole.Option
         }
         return false
     }
@@ -844,13 +871,7 @@ impl MirLowerContext {
             return false
         }
         if ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
-            let decl = self.hir.decl(ty.declId)
-            if decl.builtinRole == HirBuiltinTypeRole.Result {
-                return true
-            }
-            if decl.name.view() == "Result" {
-                return true
-            }
+            return self.hir.decl(ty.declId).builtinRole == HirBuiltinTypeRole.Result
         }
         return false
     }

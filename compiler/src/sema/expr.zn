@@ -35,7 +35,9 @@ use zeno.sema.call.{
     isExplicitMoveArg, isLocalNameArg, recordCallEffects
 }
 use zeno.sema.effectBounds.{
-    checkSlotPrecondition, ctxAddHasSlotFact, parseSlotFactReceiver, propagateSlotPostcondition
+    canRefineSlotMatch, checkedMapFindReceiver, checkSlotPrecondition, copySlotFacts, ctxAddHasSlotFact,
+    directSlotLocal, enterSlotMatch, intersectSlotFacts, invalidateSlotPlace, isBuiltinMap,
+    leaveSlotMatch, mapFindReceiver, refineMapFindPattern, refineSlotCondition, snapshotSlotFacts
 }
 use zeno.sema.foreignAbi.isCValue
 use zeno.sema.instances.{declInstantiationBindings, enumVariantType}
@@ -48,23 +50,23 @@ use zeno.sema.locals.{
 use zeno.sema.loopOwnership.analyzeLoopMoves
 use zeno.sema.method.{
     findErrorFromFnId, findMethodInGenericBounds, findMethodIndexByOwner, hasErrorFromImpl,
-    iteratorElementType, methodOwnerDeclForType, resolveMethodForType
+    methodOwnerDeclForType, resolveIterator, resolveMethodForType, resolveMethodOnReceiver
 }
 use zeno.sema.ownership.{
     applyLoopMoves, beginLoopFieldMoves, ctxClearMovedById, ctxFindLocalById, ctxHasMovedField, ctxMarkMoved,
     ctxMergeMovedOr, ctxRecordMovedField, ctxRefillFields, ctxRestoreMoved, ctxSnapshotMoved, fieldPlace,
-    localPlaceName, mergeOuterMoved, MoveSnapshot
+    mergeOuterMoved, MoveSnapshot
 }
 use zeno.sema.patterns.lowerPattern
 use zeno.sema.state.{
     BodyContext, BodyReuse, BorrowSource, ClosureBodyRange, ExprResult, FnMeta, InferBinding, LocalBinding,
-    MovedField, SemaState
+    MovedField, PendingBody, SemaState, SlotConditionEdges, SlotFact
 }
 use zeno.sema.support.{
     addBorrowSource, appendBorrowSources, cloneBorrowSources, cloneHirAccessModes, cloneHirGenericArgValue, cloneHirGenericParams, cloneHirTypeIds,
     cloneInferBindings, cloneStringArray, cloneTypeIds,
-    enqueueMonoRequest, makeEmptyExprResult, makeLlvmSymbol, semaError, setCurrentModule,
-    typeMayHaveComparison, zeroHirSpan
+    enqueueMonoRequest, makeEmptyExprResult, makeLlvmSymbol, recordMethodLookup, recordNameLookup, recordQualifiedNameLookup,
+    semaError, setCurrentModule, typeMayHaveComparison, zeroHirSpan
 }
 use zeno.sema.symbols.{
     fieldIsVisible, findFieldInDecl, findVariantInEnumSymbol, findVariantSymbolByName, lookupMethodMemberConstant,
@@ -75,6 +77,7 @@ use zeno.sema.interpolation.{isTemplateType, joinTemplate, slotArg, slotSyntax, 
 use zeno.sema.typeBounds.{parameterProvides, implementsInterface}
 use zeno.sema.typeInfer.{setInferBinding, typeContainsInferred, typesCompatible, unifyHirTypes}
 use zeno.sema.typeOps.{cloneTypeSubst, substituteType}
+use zeno.stableId.{formatClosureDeclPath, formatDefId}
 use zeno.sema.types.{
     arrayHirTypeId, boolHirTypeId, declOfNamedType, declRoleOf, declViewKindOf, errorHirTypeId,
     freshInferredType, functionHirTypeId, isBoolType, isNarrowingPrimitiveCast, isNeverType,
@@ -1090,6 +1093,13 @@ fun lowerNameExpr(
     match ctxFindLocal(ctx, nameText) {
         Some(ref) => {
             let binding = ctxGetLocal(ctx, ref)
+            for i in 0..ctx.exclusiveLoopSources.len() {
+                let source = ctx.exclusiveLoopSources.at(i).localId
+                if source != noHirLocal && binding.localId == source {
+                    semaError(mut state, .AccessConflict, "cannot access a sequence during mutable iteration", "view", span)
+                    break
+                }
+            }
             if binding.moved {
                 var message = String.from("value '")
                 message.push(nameText)
@@ -1111,6 +1121,9 @@ fun lowerNameExpr(
             result.mutablePlace = binding.isMutable
             if !binding.isParam && binding.access == HirAccessMode.BorrowMutable {
                 result.returnMode = .MutableBorrow
+            } else if !binding.isParam && binding.access == HirAccessMode.BorrowShared &&
+                !typeIsCopy(state, binding.typeId) {
+                result.returnMode = .SharedBorrow
             }
             result.viewKind = binding.viewKind
             result.guardSourced = binding.guardSourced
@@ -1133,6 +1146,7 @@ fun lowerNameExpr(
         typeRef.isTypeValue = true
         return move typeRef
     }
+    recordNameLookup(mut state, nameText)
     match scopeLookupSymbol(package, state.currentModuleId, nameText) {
         Some(symbolId) => {
             let symbol = package.symbols.at(symbolId)
@@ -1250,6 +1264,9 @@ fun lowerNamespaceFieldValue(
     let baseSymbol = package.symbols.at(baseNamespace)
     var memberSymbol = noSymbol
     if baseSymbol.kind == ResolvedSymbolKind.Module {
+        if baseSymbol.moduleId < package.modules.len() {
+            recordQualifiedNameLookup(mut state, package.modules.at(baseSymbol.moduleId).modulePath.view(), field.name.name.view())
+        }
         memberSymbol = moduleTopLevelSymbolByName(
             package,
             baseSymbol.moduleId,
@@ -1260,6 +1277,7 @@ fun lowerNamespaceFieldValue(
     } else if baseSymbol.kind == ResolvedSymbolKind.Record ||
         baseSymbol.kind == ResolvedSymbolKind.Interface {
         let ownerDecl = state.symbolDecls.at(baseNamespace)
+        recordMethodLookup(mut state, ownerDecl, noHirType, field.name.name.view())
         let constDecl = lookupMethodMemberConstant(state, ownerDecl, field.name.name.view())
         if constDecl != noHirDecl {
             let declType = state.hir.decls.at(constDecl).targetType
@@ -1487,6 +1505,16 @@ fun lowerLogicalBinaryExpr(
         boolHirTypeId(mut state, span),
     )
     let skippedRight = ctxSnapshotMoved(ctx)
+    let afterLeft = snapshotSlotFacts(ctx)
+    let isAnd = op == .LogicalAnd
+    if op != .Implication {
+        refineSlotCondition(state, package, mut ctx, leftResult.exprId, !isAnd)
+    }
+    let skippedRightSlots = snapshotSlotFacts(ctx)
+    ctx.hasSlotFacts = move afterLeft
+    if op != .Implication {
+        refineSlotCondition(state, package, mut ctx, leftResult.exprId, isAnd)
+    }
     let rightResult = lowerExpr(
         mut state,
         package,
@@ -1496,11 +1524,15 @@ fun lowerLogicalBinaryExpr(
         boolHirTypeId(mut state, span),
     )
     // Reinitialization on the right does not run on the short-circuit edge.
-    if isNeverType(state, rightResult.typeId) {
+    let rightDiverges = isNeverType(state, rightResult.typeId)
+    let afterRight = snapshotSlotFacts(ctx)
+    if rightDiverges {
         ctxRestoreMoved(mut ctx, skippedRight)
+        ctx.hasSlotFacts = copySlotFacts(skippedRightSlots)
     } else {
         ctxMergeMovedOr(mut ctx, skippedRight)
-    }
+        intersectSlotFacts(mut ctx, skippedRightSlots)
+}
     if !isBoolType(state, leftResult.typeId) || !isBoolType(state, rightResult.typeId) {
         semaError(
             mut state,
@@ -1509,17 +1541,40 @@ fun lowerLogicalBinaryExpr(
             "type",
             span,
         )
-    }
+}
     var hirOp = HirBinaryOp.LogicalAnd
     if op == BinaryOperator.LogicalOr || op == BinaryOperator.Implication {
         hirOp = .LogicalOr
-    }
+}
     let boolType = boolHirTypeId(mut state, span)
     var hirExpr = emptyHirExpr(noHirExpr, span, boolType, .Binary)
     hirExpr.binaryOp = hirOp
     hirExpr.lhs = leftResult.exprId
     hirExpr.rhs = rightResult.exprId
     let id = state.hir.addExpr(move hirExpr)
+    if !rightDiverges && op != .Implication {
+        // Refine the right edge from its post-state: evaluating the right
+        // operand may invalidate facts established by the left operand.
+        let joined = snapshotSlotFacts(ctx)
+        ctx.hasSlotFacts = copySlotFacts(afterRight)
+        refineSlotCondition(state, package, mut ctx, rightResult.exprId, true)
+        if !isAnd {
+            intersectSlotFacts(mut ctx, skippedRightSlots)
+        }
+        let whenTrue = snapshotSlotFacts(ctx)
+        ctx.hasSlotFacts = move afterRight
+        refineSlotCondition(state, package, mut ctx, rightResult.exprId, false)
+        if isAnd {
+            intersectSlotFacts(mut ctx, skippedRightSlots)
+        }
+        let whenFalse = snapshotSlotFacts(ctx)
+        ctx.hasSlotFacts = move joined
+        if whenTrue.len() > ctx.hasSlotFacts.len() || whenFalse.len() > ctx.hasSlotFacts.len() {
+            ctx.slotConditionEdges.push(SlotConditionEdges {
+                expr: id, whenTrue: move whenTrue, whenFalse: move whenFalse,
+            })
+        }
+    }
     return exprResultFromType(mut state, id, boolType, span)
 }
 
@@ -2041,6 +2096,7 @@ fun lowerAccessExpr(
         return move moved
     }
     if access.access == AccessMode.Mut {
+        invalidateSlotPlace(mut ctx, placeResult)
         checkClosureCaptureWrite(mut state, ctx, placeResult.placeLocal, span)
         checkPackedBorrow(mut state, placeResult.exprId, span)
         var mutablePlace = placeResult.mutablePlace
@@ -2531,26 +2587,36 @@ fun lowerClosureExpr(
         tailExpr: bodyResult.exprId,
     })
 
-    let closureIndex = state.hir.functions.len()
-    var closureName = String.from("__closure_")
-    closureName.pushFormat(closureIndex)
-    var closureQual = String.from(state.currentModulePath.view())
-    closureQual.push(".")
-    closureQual.push(closureName.view())
-    let closureSym = makeLlvmSymbol(mut state, closureQual.view())
+    let closureOrdinal = ctx.closureCounter
+    ctx.closureCounter += 1
     var parentOwnerDecl = noHirDecl
     var parentRecvType = noHirType
     var parentGenerics = Vec::<HirGenericParam>.withCapacity(0)
+    var parentDefId = formatDefId(state.currentPackageName.view(), state.currentModulePath.view(), "top")
+    var parentQual = String.from(state.currentModulePath.view())
     if ctx.fnId != noHirFn && ctx.fnId < state.fnMetas.len() {
         parentOwnerDecl = state.fnMetas.at(ctx.fnId).ownerDecl
         parentRecvType = state.fnMetas.at(ctx.fnId).receiverType
         parentGenerics = cloneHirGenericParams(state.fnMetas.at(ctx.fnId).genericParams)
+        if state.fnMetas.at(ctx.fnId).defId.len() > 0 {
+            parentDefId = String.from(state.fnMetas.at(ctx.fnId).defId.view())
+        }
+        parentQual = String.from(state.fnMetas.at(ctx.fnId).qualifiedName.view())
     }
+    let closureDefId = formatClosureDeclPath(parentDefId.view(), closureOrdinal)
+    var closureName = String.from("__closure_")
+    closureName.pushFormat(closureOrdinal)
+    var closureQual = String.from(parentQual.view())
+    closureQual.push(".")
+    closureQual.push(closureName.view())
+    let closureSym = makeLlvmSymbol(mut state, closureQual.view())
     let closureFnId = state.hir.addFunction(HirFunction {
         id: noHirFn,
         span: span,
         moduleId: state.currentModuleId,
         symbolId: noSymbol,
+        defId: String.from(closureDefId.view()),
+        instanceId: String.from(closureDefId.view()),
         name: String.from(closureName.view()),
         qualifiedName: String.from(closureQual.view()),
         llvmSymbol: move closureSym,
@@ -2592,6 +2658,9 @@ fun lowerClosureExpr(
         moduleId: state.currentModuleId,
         modulePath: String.from(state.currentModulePath.view()),
         packageName: String.from(state.currentPackageName.view()),
+        defId: String.from(closureDefId.view()),
+        instanceId: String.from(closureDefId.view()),
+        baseDefId: move closureDefId,
         name: move closureName,
         qualifiedName: move closureQual,
         isExtern: false,
@@ -2629,6 +2698,15 @@ fun lowerClosureExpr(
         externalCalls: Vec::<String>.withCapacity(0),
         directEffectSpans: Vec::<Span>.withCapacity(0),
         directEffectBits: Vec::<HirEffectBits>.withCapacity(0),
+        depMethodLookups: Vec::<String>.withCapacity(0),
+        depTraitChecks: Vec::<String>.withCapacity(0),
+        depNameLookups: Vec::<String>.withCapacity(0),
+        depMonoIndices: Vec::<USize>.withCapacity(0),
+        depConsts: Vec::<HirDeclId>.withCapacity(0),
+        depLayouts: Vec::<HirDeclId>.withCapacity(0),
+        depFuncRefs: Vec::<HirFnId>.withCapacity(0),
+        hasClosures: false,
+        callsRequiresContract: false,
         contractChecked: true,
     })
 
@@ -3339,7 +3417,7 @@ fun lowerDirectFunctionCall(
             ctxAddDirectEffect(mut ctx, effectMayPanic, span)
         }
     } else {
-        recordCallEffects(mut state, mut ctx, fnId, span)
+        recordCallEffects(mut state, package, mut ctx, fnId, span)
     }
     hirExpr.declId = noHirDecl
     hirExpr.name = String.from(meta.name.view())
@@ -3499,15 +3577,28 @@ fun lowerMethodCallWithInfo(
         }
     }
     var bindings = Vec::<InferBinding>.withCapacity(4)
+    var projectedReceiver = noHirType
     if hasReceiver {
-        if !mi.isInterfaceMethod {
+        if mi.isInterfaceMethod {
+            let payload = projectedInnerType(state, receiverResult.typeId)
+            if payload != noHirType &&
+                resolveMethodOnReceiver(mut state, package, receiverResult.typeId, meta.name.view(), false) != Some(methodIndex) {
+                if resolveMethodOnReceiver(mut state, package, payload, meta.name.view(), false) == Some(methodIndex) ||
+                    (typeIsInferred(state, payload) &&
+                        findMethodInGenericBounds(state, package, ctx.genericParams, payload, meta.name.view()) == Some(methodIndex)) {
+                    projectedReceiver = payload
+                }
+            }
+        } else {
             var mutUnify = Vec::<InferBinding>.withCapacity(4)
             if !unifyHirTypes(mut state, mi.receiverType, receiverResult.typeId, mut mutUnify) {
                 let projected = projectedInnerType(state, receiverResult.typeId)
                 if projected != noHirType {
                     var mutUnifyProjected = Vec::<InferBinding>.withCapacity(4)
-                    unifyHirTypes(mut state, mi.receiverType, projected, mut mutUnifyProjected)
-                    bindings = move mutUnifyProjected
+                    if unifyHirTypes(mut state, mi.receiverType, projected, mut mutUnifyProjected) {
+                        projectedReceiver = projected
+                        bindings = move mutUnifyProjected
+                    }
                 }
             } else {
                 bindings = move mutUnify
@@ -3542,27 +3633,11 @@ fun lowerMethodCallWithInfo(
             }
         }
     }
+    let effectiveReceiverType = if projectedReceiver == noHirType { receiverResult.typeId } else { projectedReceiver }
     var paramOffset: USize = 0
     if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
         paramOffset = 1
     }
-    var receiverName = String.empty()
-    if hasReceiver && receiverResult.placeLocal != noHirLocal {
-        receiverName = localPlaceName(ctx, receiverResult.placeLocal)
-    }
-    var checkArgNodes = Vec::<NodeId>.withCapacity(argNodes.len())
-    for ai in 0..argNodes.len() {
-        checkArgNodes.push(argNodes.at(ai))
-    }
-    checkSlotPrecondition(
-        mut state,
-        ctx,
-        meta,
-        receiverName.view(),
-        move checkArgNodes,
-        arena,
-        span,
-    )
     let expectedArgCount = if meta.paramTypes.len() >= paramOffset {
         meta.paramTypes.len() - paramOffset
     } else {
@@ -3592,7 +3667,7 @@ fun lowerMethodCallWithInfo(
             rawParamType = meta.paramTypes.at(paramIndex)
         }
         if hasReceiver && mi.isInterfaceMethod && rawParamType == mi.receiverType {
-            rawParamType = receiverResult.typeId
+            rawParamType = effectiveReceiverType
         }
         if paramIndex < meta.paramAccess.len() {
             paramAccess = meta.paramAccess.at(paramIndex)
@@ -3618,18 +3693,33 @@ fun lowerMethodCallWithInfo(
         }
         argIds.push(argResult.exprId)
     }
+    checkSlotPrecondition(
+        mut state,
+        ctx,
+        meta,
+        directSlotLocal(state, receiverResult.exprId),
+        argIds,
+        span,
+    )
+    if hasReceiver && mi.receiverAccess == .ReadWrite {
+        // These two Map operations change values without changing any slot identity.
+        if !isBuiltinMap(state, package, mi.ownerDecl) ||
+            (meta.name.view() != "atMut" && meta.name.view() != "swapValues") {
+            invalidateSlotPlace(mut ctx, receiverResult)
+        }
+    }
     ctx.callBorrows.truncate(callStart)
     var rawReturnType = meta.returnType
     if hasReceiver && mi.isInterfaceMethod && rawReturnType != noHirType {
         if rawReturnType == mi.receiverType {
-            rawReturnType = receiverResult.typeId
+            rawReturnType = effectiveReceiverType
         } else if rawReturnType < state.hir.types.len() &&
             mi.receiverType != noHirType && mi.receiverType < state.hir.types.len() {
             let rawRetTy = state.hir.types.at(rawReturnType)
             let recvTy = state.hir.types.at(mi.receiverType)
             if rawRetTy.kind == HirTypeKind.Named && recvTy.kind == HirTypeKind.Named &&
                 rawRetTy.declId == recvTy.declId {
-                rawReturnType = receiverResult.typeId
+                rawReturnType = effectiveReceiverType
             }
         }
     }
@@ -3643,7 +3733,11 @@ fun lowerMethodCallWithInfo(
     }
     // The owner of an associated method may differ from its result type.
     // Keep the substituted owner for calls cloned during monomorphization.
-    var callOwner = noHirType
+    if projectedReceiver != noHirType && mi.receiverAccess == HirAccessMode.Move {
+        semaError(mut state, .AccessConflict, "cannot consume the payload through a container projection",
+            "ownership", span)
+    }
+    var callOwner = projectedReceiver
     if ownerHasGenerics && !hasReceiver && mi.receiverType != noHirType {
         callOwner = substituteType(mut state, mi.receiverType, bindings)
         checkOwnerCopyBounds(mut state, callOwner, span)
@@ -3664,7 +3758,7 @@ fun lowerMethodCallWithInfo(
     if !isDynamic && (meta.genericParams.len() > 0 || mi.genericParams.len() > 0 ||
         ownerHasGenerics || methodHasInferred) {
         var concreteRecv = if callOwner != noHirType { callOwner } else { returnType }
-        if hasReceiver {
+        if hasReceiver && callOwner == noHirType {
             concreteRecv = receiverResult.typeId
         }
         var ownerArgs = typeGenericTypeArgs(state, concreteRecv)
@@ -3680,10 +3774,7 @@ fun lowerMethodCallWithInfo(
             concreteRecv,
         )
     }
-    if hasReceiver {
-        propagateSlotPostcondition(mut state, mut ctx, meta, receiverName.view(), argNodes, arena)
-    }
-    recordCallEffects(mut state, mut ctx, fnId, span)
+    recordCallEffects(mut state, package, mut ctx, fnId, span)
     var callKind = HirCallKind.Method
     if isDynamic {
         callKind = .DynamicDispatch
@@ -3991,7 +4082,8 @@ fun lowerCallWithCalleeAndGenerics(
                     expectedType,
                 )
             }
-            match scopeLookupSymbol(package, state.currentModuleId, nameText) {
+            recordNameLookup(mut state, nameText)
+    match scopeLookupSymbol(package, state.currentModuleId, nameText) {
                 Some(symbolId) => {
                     let symbol = package.symbols.at(symbolId)
                     if symbol.kind == ResolvedSymbolKind.Function {
@@ -4256,6 +4348,7 @@ fun lowerQualifiedCallWithCalleeAndGenerics(
             if callExplicitTypes.len() == 0 && aliasExplicitTypes.len() > 0 {
                 callExplicitTypes = move aliasExplicitTypes
             }
+            recordMethodLookup(mut state, ownerDecl, noHirType, field.name.name.view())
             match findMethodIndexByOwner(
                 state,
                 ownerDecl,
@@ -4303,7 +4396,7 @@ fun lowerQualifiedCallWithCalleeAndGenerics(
                             var optDecl = noHirDecl
                             for s in 0..package.symbols.len() {
                                 let sym = package.symbols.at(s)
-                                if sym.name.view() == "Option" && sym.kind == ResolvedSymbolKind.Enum {
+                                if sym.builtinRole == HirBuiltinTypeRole.Option && sym.kind == ResolvedSymbolKind.Enum {
                                     optDecl = state.symbolDecls.at(sym.id)
                                     break
                                 }
@@ -4368,6 +4461,7 @@ fun lowerQualifiedCallWithCalleeAndGenerics(
         field.name.name.view(),
     )
     if methodFound.isNone() && typeKindOf(state, receiverResult.typeId) == HirTypeKind.Inferred {
+        recordMethodLookup(mut state, noHirDecl, noHirType, field.name.name.view())
         methodFound = findMethodInGenericBounds(
             state,
             package,
@@ -4375,6 +4469,14 @@ fun lowerQualifiedCallWithCalleeAndGenerics(
             receiverResult.typeId,
             field.name.name.view(),
         )
+    }
+    if methodFound.isNone() {
+        let payload = projectedInnerType(state, receiverResult.typeId)
+        if payload != noHirType && typeIsInferred(state, payload) {
+            methodFound = findMethodInGenericBounds(
+                state, package, ctx.genericParams, payload, field.name.name.view(),
+            )
+        }
     }
     match methodFound {
         Some(methodIndex) => {
@@ -4696,6 +4798,17 @@ struct IfChainFrame {
     thenResult: BlockLowerResult
     beforeMoved: MoveSnapshot
     thenMoved: MoveSnapshot
+    thenSlots: Vec<SlotFact>
+}
+
+fun joinIfSlotFacts(mut ctx: BodyContext, move thenSlots: Vec<SlotFact>, thenDiverges: Bool, elseDiverges: Bool) {
+    if !thenDiverges {
+        if elseDiverges {
+            ctx.hasSlotFacts = move thenSlots
+        } else {
+            intersectSlotFacts(mut ctx, thenSlots)
+        }
+    }
 }
 fun finishIfExpr(
     mut state: SemaState,
@@ -4805,6 +4918,8 @@ fun lowerIfExpr(
                     branchExpected = freshInferredType(mut state, span)
                 }
                 let beforeMoved = ctxSnapshotMoved(ctx)
+                let beforeSlots = snapshotSlotFacts(ctx)
+                refineSlotCondition(state, package, mut ctx, condResult.exprId, true)
                 ctxPushScope(mut ctx)
                 let thenResult = lowerBlockToResult(
                     mut state,
@@ -4816,6 +4931,9 @@ fun lowerIfExpr(
                 )
                 ctxPopScope(mut ctx)
                 let thenMoved = ctxSnapshotMoved(ctx)
+                let thenSlots = snapshotSlotFacts(ctx)
+                ctx.hasSlotFacts = move beforeSlots
+                refineSlotCondition(state, package, mut ctx, condResult.exprId, false)
                 let thenDiverges = isNeverType(state, thenResult.typeId)
                 var elseExpected = branchExpected
                 if elseExpected != noHirType && typeKindOf(state, elseExpected) == HirTypeKind.Inferred && !thenDiverges {
@@ -4829,6 +4947,7 @@ fun lowerIfExpr(
                         thenResult: move thenResult,
                         beforeMoved: move beforeMoved,
                         thenMoved: move thenMoved,
+                        thenSlots: move thenSlots,
                     })
                     nodeId = ifExpr.elseIf
                     expected = elseExpected
@@ -4854,6 +4973,7 @@ fun lowerIfExpr(
                     elseValue = move elseResult.tail
                 }
                 let elseMoved = ctxSnapshotMoved(ctx)
+                joinIfSlotFacts(mut ctx, move thenSlots, thenDiverges, hasElse && isNeverType(state, elseType))
                 var result = finishIfExpr(
                     mut state,
                     mut ctx,
@@ -4879,6 +4999,8 @@ fun lowerIfExpr(
                                 tailExpr: result.exprId,
                             })
                             let parentElseMoved = ctxSnapshotMoved(ctx)
+                            joinIfSlotFacts(mut ctx, move frame.thenSlots,
+                                isNeverType(state, frame.thenResult.typeId), isNeverType(state, result.typeId))
                             let parentResult = finishIfExpr(
                                 mut state,
                                 mut ctx,
@@ -4963,6 +5085,7 @@ fun lowerMatchExpr(
             scrutineeResult.access = .Move
             scrutineeResult.mutablePlace = false
         } else if matchExpr.access == AccessMode.Mut {
+            invalidateSlotPlace(mut ctx, scrutineeResult)
             checkClosureCaptureWrite(mut state, ctx, scrutineeResult.placeLocal, span)
             var mutablePlace = scrutineeResult.mutablePlace
             if scrutineeResult.placeLocal != noHirLocal {
@@ -4997,10 +5120,15 @@ fun lowerMatchExpr(
     let beforeMatchMoved = ctxSnapshotMoved(ctx)
     var nextArmMoved = ctxSnapshotMoved(ctx)
     var mergedArmMoved = ctxSnapshotMoved(ctx)
+    let findReceiver = mapFindReceiver(state, package, scrutineeResult.exprId)
+    enterSlotMatch(mut ctx, findReceiver, scrutineeResult.exprId)
+    var nextArmSlots = snapshotSlotFacts(ctx)
+    var mergedArmSlots = Vec::<SlotFact>.empty()
     var anyNonDivergingArm = false
     for armIndex in 0..matchExpr.arms.len() {
         let arm = matchExpr.arms.at(armIndex)
         ctxRestoreMoved(mut ctx, nextArmMoved)
+        ctx.hasSlotFacts = copySlotFacts(nextArmSlots)
         ctxPushScope(mut ctx)
         let firstLocal = ctx.nextLocal
         let patternId = lowerPattern(
@@ -5013,6 +5141,9 @@ fun lowerMatchExpr(
             false,
         )
         ctxInheritPatternSource(mut ctx, firstLocal, scrutineeResult)
+        if canRefineSlotMatch(ctx, findReceiver, scrutineeResult.exprId) {
+            refineMapFindPattern(state, package, mut ctx, scrutineeResult.exprId, patternId)
+        }
         let borrowedBindings = scrutineeResult.returnMode != HirReturnMode.Owned ||
             (scrutineeResult.placeLocal != noHirLocal && scrutineeResult.access != HirAccessMode.Move)
         if borrowedBindings {
@@ -5054,6 +5185,12 @@ fun lowerMatchExpr(
             // is tried. A pattern miss can also bypass that guard entirely.
             let guardMoved = ctxSnapshotMoved(ctx)
             mergeOuterMoved(mut nextArmMoved, guardMoved, firstLocal)
+            let afterGuardSlots = snapshotSlotFacts(ctx)
+            ctx.hasSlotFacts = move nextArmSlots
+            intersectSlotFacts(mut ctx, afterGuardSlots)
+            nextArmSlots = snapshotSlotFacts(ctx)
+            ctx.hasSlotFacts = move afterGuardSlots
+            refineSlotCondition(state, package, mut ctx, guardExpr, true)
         }
         var armType = unitHirTypeId(mut state, span)
         var bodyId = noHirBody
@@ -5125,9 +5262,12 @@ fun lowerMatchExpr(
             let armMoved = ctxSnapshotMoved(ctx)
             if !anyNonDivergingArm {
                 mergedArmMoved = move armMoved
+                mergedArmSlots = snapshotSlotFacts(ctx)
                 anyNonDivergingArm = true
             } else {
                 mergeOuterMoved(mut mergedArmMoved, armMoved, firstLocal)
+                intersectSlotFacts(mut ctx, mergedArmSlots)
+                mergedArmSlots = snapshotSlotFacts(ctx)
             }
         }
         arms.push(HirMatchArm {
@@ -5153,9 +5293,12 @@ fun lowerMatchExpr(
     }
     if anyNonDivergingArm {
         ctxRestoreMoved(mut ctx, mergedArmMoved)
+        ctx.hasSlotFacts = move mergedArmSlots
     } else {
         ctxRestoreMoved(mut ctx, beforeMatchMoved)
+        ctx.hasSlotFacts.clear()
     }
+    leaveSlotMatch(mut ctx, scrutineeResult.exprId)
     if resultType == noHirType {
         if expectedType != noHirType {
             resultType = expectedType
@@ -5175,6 +5318,7 @@ fun lowerMatchExpr(
 fun finishLoopMoves(
     mut state: SemaState, mut ctx: BodyContext, kind: HirExprKind, condition: HirExprId, body: HirBodyId,
 ) {
+    ctx.hasSlotFacts.clear()
     match ctx.loopFieldMoves.pop() {
         Some(frame) => {
             let result = analyzeLoopMoves(state.hir, kind, condition, body, frame)
@@ -5220,6 +5364,7 @@ fun lowerLoopExpr(
     ctx.loopLabels.push(if loopExpr.hasLabel { String.from(loopExpr.label.name.view()) } else { String.empty() })
     ctx.loopSpans.push(span)
     beginLoopFieldMoves(mut ctx)
+    ctx.hasSlotFacts.clear()
     ctxPushScope(mut ctx)
     let bodyResult = lowerBlockToResult(
         mut state,
@@ -5720,7 +5865,8 @@ fun lowerAssignmentStatement(
                 Some(ref) => {
                     let binding = ctxGetLocal(ctx, ref)
                     storesInLocal = (!binding.isParam || binding.access == HirAccessMode.Move) &&
-                        binding.viewKind != HirViewKind.Exclusive && binding.access != HirAccessMode.BorrowShared
+                        binding.viewKind != HirViewKind.Exclusive &&
+                        binding.access != HirAccessMode.BorrowShared && binding.access != HirAccessMode.BorrowMutable
                 }
                 None => {}
             }
@@ -5731,6 +5877,11 @@ fun lowerAssignmentStatement(
         } else {
             recordAssignedSources(mut state, mut ctx, rootLocal, valueResult)
         }
+    }
+    invalidateSlotPlace(mut ctx, targetResult)
+    if isPlainLocalReinit && targetResult.returnMode != .MutableBorrow {
+        let receiver = checkedMapFindReceiver(state, package, valueResult.exprId)
+        ctxAddHasSlotFact(mut ctx, receiver, rootLocal)
     }
     let unitType = unitHirTypeId(mut state, span)
     var hirExpr = emptyHirExpr(noHirExpr, span, unitType, .Assign)
@@ -5872,18 +6023,13 @@ fun lowerBindingStatement(
                     span: span,
                 }
                 ctxAddLocalBinding(mut ctx, move localBinding)
-                let patternNameCopy = String.from(nameText.view())
                 var pattern = emptyHirPattern(noHirPattern, span, localType, .Binding)
                 pattern.name = move nameText
                 pattern.isMutable = binding.mutableBinding
                 pattern.localId = localId
                 let patternId = state.hir.addPattern(move pattern)
-                if binding.hasInitializer && binding.initializer != noNode {
-                    let findReceiver = parseSlotFactReceiver(arena, binding.initializer)
-                    if findReceiver.len() > 0 {
-                        ctxAddHasSlotFact(mut ctx, findReceiver.view(), patternNameCopy.view())
-                    }
-                }
+                let findReceiver = checkedMapFindReceiver(state, package, initResult.exprId)
+                ctxAddHasSlotFact(mut ctx, findReceiver, localId)
                 statements.push(HirStmt {
                     span: span,
                     kind: .Let,
@@ -6264,6 +6410,8 @@ fun lowerWhileStatement(
 ) {
     ctx.loopSpans.push(span)
     beginLoopFieldMoves(mut ctx)
+    // Incoming proofs may have been invalidated by a previous iteration.
+    ctx.hasSlotFacts.clear()
     let boolType = boolHirTypeId(mut state, span)
     let conditionResult = lowerExpr(
         mut state,
@@ -6284,6 +6432,7 @@ fun lowerWhileStatement(
     }
     ctx.loopBreakTypes.push(unitHirTypeId(mut state, span))
     ctx.loopLabels.push(if whileStatement.hasLabel { String.from(whileStatement.label.name.view()) } else { String.empty() })
+    refineSlotCondition(state, package, mut ctx, conditionResult.exprId, true)
     ctxPushScope(mut ctx)
     let bodyResult = lowerBlockToResult(
         mut state,
@@ -6314,6 +6463,39 @@ fun lowerWhileStatement(
     })
 }
 
+fun isExclusiveLoopPattern(state: SemaState, patternId: HirPatternId) -> Bool {
+    if patternId >= state.hir.patterns.len() {
+        return false
+    }
+    let pattern = state.hir.pattern(patternId)
+    if pattern.kind == .Wildcard {
+        return true
+    }
+    if pattern.kind == .Binding {
+        return pattern.subpattern == noHirPattern
+    }
+    if pattern.kind != .Tuple && pattern.kind != .Struct {
+        return false
+    }
+    if pattern.kind == .Struct {
+        let decl = declOfNamedType(state, pattern.typeId)
+        if decl >= state.hir.decls.len() || state.hir.decl(decl).layoutKind == .Packed {
+            return false
+        }
+    }
+    for i in 0..pattern.elements.len() {
+        if !isExclusiveLoopPattern(state, pattern.elements.at(i)) {
+            return false
+        }
+    }
+    for i in 0..pattern.fields.len() {
+        if !isExclusiveLoopPattern(state, pattern.fields.at(i).pattern) {
+            return false
+        }
+    }
+    return true
+}
+
 fun lowerForStatement(
     mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
     forStatement: ForStatement, span: Span, mut statements: Vec<HirStmt>,
@@ -6326,30 +6508,179 @@ fun lowerForStatement(
         forStatement.iterable,
         noHirType,
     )
-    let elementType = iteratorElementType(
+    // A consuming vector loop uses the same owning iterator as an explicit
+    // intoIter call, including cleanup on a break, return or unwind.
+    if forStatement.hasAccess && forStatement.access == AccessMode.Move &&
+        iterableResult.access == HirAccessMode.Move &&
+        declRoleOf(state, declOfNamedType(state, iterableResult.typeId)) == .Vec {
+        match resolveMethodForType(mut state, package, iterableResult.typeId, "intoIter") {
+            Some(method) => {
+                iterableResult = lowerMethodCallWithInfo(mut state, package, arena, mut ctx, method, true,
+                    iterableResult, Vec::<NodeId>.empty(), Vec::<HirTypeId>.empty(), span, noHirType)
+            }
+            None => {}
+        }
+    }
+    let iterator = resolveIterator(
         mut state,
         package,
         iterableResult.typeId,
         span,
     )
+    var elementType = iterator.itemType
+    let mutableLoop = forStatement.hasAccess && forStatement.access == AccessMode.Mut
+    let iterableKind = typeKindOf(state, iterableResult.typeId)
+    let iterableDecl = declOfNamedType(state, iterableResult.typeId)
+    let iterableRole = declRoleOf(state, iterableDecl)
+    var mapLoop = false
+    if iterableDecl < state.hir.decls.len() {
+        let decl = state.hir.decl(iterableDecl)
+        mapLoop = decl.qualifiedName.view() == "alloc.map.Map" &&
+            decl.moduleId < package.modules.len() && package.modules.at(decl.moduleId).builtin
+    }
+    if mapLoop {
+        let args = typeGenericTypeArgs(state, iterableResult.typeId)
+        if args.len() >= 2 {
+            var entry = Vec::<HirTypeId>.withCapacity(2)
+            entry.push(args.at(0))
+            entry.push(args.at(1))
+            elementType = tupleHirTypeId(mut state, move entry, span)
+        }
+        if iterableResult.access == .Move {
+            semaError(mut state, .TypeMismatch, "Map position iteration borrows entries", "type", span)
+        }
+    }
+    if forStatement.mutablePairValue && !mapLoop {
+        semaError(mut state, .TypeMismatch, "a mutable value pattern is supported for Map iteration", "type", span)
+    }
+    let writableSequence = iterableKind == .Array || iterableKind == .MutSlice ||
+        iterableRole == .MutSlice || iterableRole == .Vec || iterableRole == .Buffer
+    let positionLoop = mapLoop || writableSequence || iterableKind == .Slice || iterableRole == .Slice
+    if positionLoop && !mapLoop && (iterableResult.access == .Move ||
+        (forStatement.hasAccess && forStatement.access == AccessMode.Move)) {
+        semaError(mut state, .TypeMismatch,
+            "direct position iteration does not transfer elements; use an owning iterator such as Vec.intoIter()", "type", span)
+    }
+    let iterableExpr = state.hir.expr(iterableResult.exprId)
+    let rangeLoop = iterableExpr.kind == .Binary &&
+        (iterableExpr.binaryOp == .RangeExclusive || iterableExpr.binaryOp == .RangeInclusive)
+    if !rangeLoop && !positionLoop && iterator.nextFn == noHirFn && iterableKind != .Error {
+        semaError(mut state, .TypeMismatch, "for requires a range, a supported collection or an Iterator", "type", span)
+    }
+    let mutableSequence = (writableSequence || mapLoop) && iterableResult.access == HirAccessMode.ReadWrite &&
+        iterableResult.mutablePlace
+    let borrowedIterator = iterator.nextFn != noHirFn && iterableResult.access == HirAccessMode.ReadWrite
+    if (mutableLoop || forStatement.mutablePairValue) && !mutableSequence && iterator.nextFn == noHirFn {
+        semaError(mut state, .MissingMutableAccess,
+            "mutable sequence iteration requires 'in mut' and a writable sequence", "view", span)
+    }
+    var nextInstance = noModule
+    if iterator.nextFn != noHirFn {
+        if !borrowedIterator && iterableResult.access != HirAccessMode.Move &&
+            !typeIsCopy(state, iterableResult.typeId) &&
+            (iterableResult.placeLocal != noHirLocal || iterableResult.returnMode != .Owned ||
+                state.hir.expr(iterableResult.exprId).kind == .StaticRef ||
+                state.hir.expr(iterableResult.exprId).kind == .GlobalConst) {
+            semaError(mut state, .MissingMove,
+                "iteration over a named non-Copy iterator requires 'in move' or 'in mut'", "ownership", span)
+        }
+        let meta = state.fnMetas.at(iterator.nextFn)
+        let receiverType = meta.receiverType
+        let owner = meta.ownerDecl
+        let ownerArgs = typeGenericTypeArgs(state, iterableResult.typeId)
+        var bindings = Vec::<InferBinding>.withCapacity(4)
+        unifyHirTypes(mut state, receiverType, iterableResult.typeId, mut bindings)
+        elementType = substituteType(mut state, elementType, bindings)
+        if meta.genericParams.len() > 0 || ownerArgs.len() > 0 || typeContainsInferred(state, receiverType) {
+            let genericArgs = checkCallGenerics(
+                mut state, package, ctx, meta, bindings, Vec::<HirTypeId>.empty(), span,
+            )
+            nextInstance = enqueueMonoRequest(
+                mut state, iterator.nextFn, genericArgs.types, owner, ownerArgs, iterableResult.typeId,
+            )
+        }
+        recordCallEffects(mut state, package, mut ctx, iterator.nextFn, span)
+    }
     ctx.loopBreakTypes.push(unitHirTypeId(mut state, span))
     ctx.loopLabels.push(if forStatement.hasLabel { String.from(forStatement.label.name.view()) } else { String.empty() })
     ctx.loopSpans.push(arena.block(forStatement.body).span)
     beginLoopFieldMoves(mut ctx)
+    ctx.hasSlotFacts.clear()
     ctxPushScope(mut ctx)
-    var mutableLoopBinding = false
-    if forStatement.hasAccess && forStatement.access == AccessMode.Mut {
-        mutableLoopBinding = true
+    let firstLocal = ctx.nextLocal
+    var patternId = noHirPattern
+    if mapLoop {
+        let astPattern = arena.pattern(forStatement.pattern)
+        match astPattern.kind {
+            .Tuple(pair) => {
+                if pair.items.len() == 2 {
+                    let keyType = state.hir.typeAt(elementType).elements.at(0)
+                    let valueType = state.hir.typeAt(elementType).elements.at(1)
+                    let key = lowerPattern(mut state, package, arena, mut ctx, pair.items.at(0), keyType, false)
+                    ctxSetPatternBindingAccess(mut ctx, firstLocal, ctx.nextLocal, .BorrowShared)
+                    let valueStart = ctx.nextLocal
+                    let mutableValue = mutableSequence && (mutableLoop || forStatement.mutablePairValue)
+                    let value = lowerPattern(mut state, package, arena, mut ctx, pair.items.at(1), valueType, mutableValue)
+                    ctxSetPatternBindingAccess(mut ctx, valueStart, ctx.nextLocal,
+                        if mutableValue { HirAccessMode.BorrowMutable } else { HirAccessMode.BorrowShared })
+                    var tuple = emptyHirPattern(noHirPattern, astPattern.span, elementType, .Tuple)
+                    tuple.elements.push(key)
+                    tuple.elements.push(value)
+                    patternId = state.hir.addPattern(move tuple)
+                }
+            }
+            _ => {}
+        }
+        if patternId == noHirPattern {
+            semaError(mut state, .TypeMismatch, "Map position iteration requires a (key, value) pattern", "type", span)
+        }
+    } else {
+        patternId = lowerPattern(mut state, package, arena, mut ctx,
+            forStatement.pattern, elementType, mutableLoop)
     }
-    let patternId = lowerPattern(
-        mut state,
-        package,
-        arena,
-        mut ctx,
-        forStatement.pattern,
-        elementType,
-        mutableLoopBinding,
-    )
+    let exclusiveStart = ctx.exclusiveLoopSources.len()
+    let sharedStart = ctx.callBorrows.len()
+    if positionLoop && iterableResult.access != .Move {
+        if mutableSequence || mapLoop {
+            checkPackedBorrow(mut state, iterableResult.exprId, iterableResult.span)
+        }
+        if (mutableSequence || mapLoop) && patternId != noHirPattern && !isExclusiveLoopPattern(state, patternId) {
+            semaError(mut state, .AccessConflict,
+                "position iteration requires a non-overlapping, irrefutable pattern with aligned fields", "view", span)
+        }
+        let root = iterableResult.placeLocal
+        if mutableSequence && root != noHirLocal &&
+            activeViewConflict(arena, ctx, root, iterableResult.borrowFieldPath, span, true) {
+            semaError(mut state, .AccessConflict, "cannot iterate mutably while another view is active", "view", span)
+        }
+        if !mapLoop {
+            ctxSetPatternBindingAccess(mut ctx, firstLocal, ctx.nextLocal,
+                if mutableSequence { HirAccessMode.BorrowMutable } else { HirAccessMode.BorrowShared })
+        }
+        var elementSource = makeEmptyExprResult()
+        mergeCallSource(mut elementSource, state, ctx, iterableResult)
+        // An element reference cannot escape temporary sequence storage.
+        elementSource.localOwnedSource = elementSource.localOwnedSource || elementSource.temporaryBorrow ||
+            (root == noHirLocal && !elementSource.hasBorrowSource)
+        ctxInheritPatternSource(mut ctx, firstLocal, elementSource)
+        if !mutableSequence {
+            addBorrowSource(mut ctx.callBorrows, root, noModule, iterableResult.borrowFieldPath)
+            addBorrowSource(mut ctx.callBorrows, iterableResult.borrowLocal,
+                iterableResult.borrowParamIndex, iterableResult.borrowFieldPath)
+            appendBorrowSources(mut ctx.callBorrows, iterableResult.otherBorrowSources)
+        }
+    }
+    if mutableSequence || borrowedIterator {
+        let root = iterableResult.placeLocal
+        if borrowedIterator && root != noHirLocal &&
+            activeViewConflict(arena, ctx, root, iterableResult.borrowFieldPath, span, true) {
+            semaError(mut state, .AccessConflict, "cannot advance an iterator while another view is active", "view", span)
+        }
+        addBorrowSource(mut ctx.exclusiveLoopSources, root, noModule, iterableResult.borrowFieldPath)
+        addBorrowSource(mut ctx.exclusiveLoopSources, iterableResult.borrowLocal,
+            iterableResult.borrowParamIndex, iterableResult.borrowFieldPath)
+        appendBorrowSources(mut ctx.exclusiveLoopSources, iterableResult.otherBorrowSources)
+    }
     let bodyResult = lowerBlockToResult(
         mut state,
         package,
@@ -6358,6 +6689,8 @@ fun lowerForStatement(
         forStatement.body,
         noHirType,
     )
+    ctx.exclusiveLoopSources.truncate(exclusiveStart)
+    ctx.callBorrows.truncate(sharedStart)
     ctxPopScope(mut ctx)
     finishLoopMoves(mut state, mut ctx, .For, iterableResult.exprId, bodyResult.bodyId)
     let popped = ctx.loopBreakTypes.pop()
@@ -6366,9 +6699,20 @@ fun lowerForStatement(
     let unitType = unitHirTypeId(mut state, span)
     var hirExpr = emptyHirExpr(noHirExpr, span, unitType, .For)
     hirExpr.lhs = iterableResult.exprId
+    hirExpr.fnId = iterator.nextFn
+    if mutableSequence {
+        hirExpr.access = .BorrowMutable
+    }
+    if mapLoop {
+        hirExpr.declId = iterableDecl
+    }
     hirExpr.patternId = patternId
     hirExpr.bodyId = bodyResult.bodyId
     let exprId = state.hir.addExpr(move hirExpr)
+    if nextInstance != noModule {
+        state.monoCallExprs.push(exprId)
+        state.monoCallTargets.push(nextInstance)
+    }
     statements.push(HirStmt {
         span: span,
         kind: .Expr,
@@ -6378,6 +6722,171 @@ fun lowerForStatement(
         expr: exprId,
         isMutable: false,
     })
+}
+
+fun pushUniqueDeclId(mut out: Vec<HirDeclId>, declId: HirDeclId) {
+    if declId == noHirDecl {
+        return
+    }
+    for i in 0..out.len() {
+        if out.at(i) == declId {
+            return
+        }
+    }
+    out.push(declId)
+}
+
+fun collectTypeLayoutDecls(state: SemaState, typeId: HirTypeId, depth: USize, mut out: Vec<HirDeclId>) {
+    if depth > 12 || typeId == noHirType || typeId >= state.hir.types.len() {
+        return
+    }
+    let ty = state.hir.types.at(typeId)
+    if ty.declId != noHirDecl && ty.declId < state.hir.decls.len() {
+        pushUniqueDeclId(mut out, ty.declId)
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == .Type {
+            collectTypeLayoutDecls(state, arg.typeId, depth + 1, mut out)
+        }
+    }
+    for i in 0..ty.elements.len() {
+        collectTypeLayoutDecls(state, ty.elements.at(i), depth + 1, mut out)
+    }
+    if ty.innerType != noHirType {
+        collectTypeLayoutDecls(state, ty.innerType, depth + 1, mut out)
+    }
+}
+
+pub fun lowerSinglePendingBody(mut state: SemaState, package: ResolvedPackage, pending: PendingBody) {
+    let fnId = pending.fnId
+    if fnId >= state.fnMetas.len() {
+        return
+    }
+    let functionsBefore = state.hir.functions.len()
+    let exprStart = state.hir.exprs.len()
+    let patternStart = state.hir.patterns.len()
+    if state.recordQueryDeps {
+        state.activeMethodLookups.clear()
+        state.activeTraitChecks.clear()
+        state.activeNameLookups.clear()
+        state.activeMonoIndices.clear()
+    }
+    setCurrentModule(mut state, package, pending.moduleId)
+    let arena = package.modules.at(pending.moduleId).arena
+    var bodySpan = zeroHirSpan()
+    if pending.blockId < arena.blocks.len() {
+        bodySpan = arena.block(pending.blockId).span
+    }
+    let metaCopy = state.fnMetas.at(fnId)
+    var ctx = makeBodyContext(mut state, package, metaCopy, bodySpan)
+    let returnType = ctx.returnType
+    let blockResult = lowerBlockToResult(
+        mut state,
+        package,
+        arena,
+        mut ctx,
+        pending.blockId,
+        returnType,
+    )
+    let newBodyId = blockResult.bodyId
+    let blockType = blockResult.typeId
+    if !isUnitType(state, returnType) && !isNeverType(state, blockType) &&
+        !typesCompatible(mut state, blockType, returnType) {
+        // Missing value return; only report if block fell through with
+        // a concrete incompatible tail type.
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "function body does not produce its return type",
+            "type",
+            bodySpan,
+        )
+    }
+    finishBodyContext(mut state, move ctx)
+    var fn = state.hir.functionMut(fnId)
+    fn.bodyId = newBodyId
+    fn.hasBody = true
+    let hasClosures = functionsBefore != state.hir.functions.len()
+    if state.recordQueryDeps {
+        var depConsts = Vec::<HirDeclId>.withCapacity(4)
+        var depLayouts = Vec::<HirDeclId>.withCapacity(8)
+        var depFuncRefs = Vec::<HirFnId>.withCapacity(4)
+        let funcRef = state.hir.function(fnId)
+        collectTypeLayoutDecls(state, funcRef.returnType, 0, mut depLayouts)
+        for p in 0..funcRef.params.len() {
+            collectTypeLayoutDecls(state, funcRef.params.at(p).typeId, 0, mut depLayouts)
+        }
+        for l in 0..funcRef.locals.len() {
+            collectTypeLayoutDecls(state, funcRef.locals.at(l).typeId, 0, mut depLayouts)
+        }
+        for ei in exprStart..state.hir.exprs.len() {
+            let expr = state.hir.exprs.at(ei)
+            if expr.kind == HirExprKind.GlobalConst || expr.kind == HirExprKind.StaticRef {
+                pushUniqueDeclId(mut depConsts, expr.declId)
+            } else if expr.kind == HirExprKind.StructInit || expr.kind == HirExprKind.EnumInit ||
+                expr.kind == HirExprKind.Field {
+                pushUniqueDeclId(mut depLayouts, expr.declId)
+            } else if expr.kind == HirExprKind.FuncRef && expr.fnId != noHirFn {
+                var seenRef = false
+                for ri in 0..depFuncRefs.len() {
+                    if depFuncRefs.at(ri) == expr.fnId {
+                        seenRef = true
+                        break
+                    }
+                }
+                if !seenRef {
+                    depFuncRefs.push(expr.fnId)
+                }
+            }
+            collectTypeLayoutDecls(state, expr.typeId, 0, mut depLayouts)
+            collectTypeLayoutDecls(state, expr.targetType, 0, mut depLayouts)
+        }
+        for pi in patternStart..state.hir.patterns.len() {
+            let pattern = state.hir.patterns.at(pi)
+            pushUniqueDeclId(mut depLayouts, pattern.declId)
+            collectTypeLayoutDecls(state, pattern.typeId, 0, mut depLayouts)
+        }
+        var copiedMethods = cloneStringArray(state.activeMethodLookups)
+        var copiedTraits = cloneStringArray(state.activeTraitChecks)
+        var copiedNames = cloneStringArray(state.activeNameLookups)
+        var copiedMonos = Vec::<USize>.withCapacity(state.activeMonoIndices.len())
+        for mi in 0..state.activeMonoIndices.len() {
+            copiedMonos.push(state.activeMonoIndices.at(mi))
+        }
+        var metaMut = state.fnMetas.atMut(fnId)
+        metaMut.bodyId = newBodyId
+        metaMut.hasClosures = hasClosures
+        metaMut.depConsts = move depConsts
+        metaMut.depLayouts = move depLayouts
+        metaMut.depFuncRefs = move depFuncRefs
+        metaMut.depMethodLookups = move copiedMethods
+        metaMut.depTraitChecks = move copiedTraits
+        metaMut.depNameLookups = move copiedNames
+        metaMut.depMonoIndices = move copiedMonos
+    } else {
+        var metaMut = state.fnMetas.atMut(fnId)
+        metaMut.bodyId = newBodyId
+        metaMut.hasClosures = hasClosures
+    }
+    if fnId < state.bodyReuse.len() && hasClosures {
+        state.bodyReuse.replaceAt(fnId, BodyReuse.Full)
+    }
+}
+
+pub fun materializePendingBodyByFnId(mut state: SemaState, package: ResolvedPackage, fnId: HirFnId) -> Bool {
+    if fnId >= state.bodyReuse.len() || state.bodyReuse.at(fnId) != BodyReuse.Restored {
+        return false
+    }
+    for i in 0..state.pendingBodies.len() {
+        let pending = state.pendingBodies.at(i)
+        if pending.fnId == fnId {
+            state.bodyReuse.replaceAt(fnId, BodyReuse.Record)
+            lowerSinglePendingBody(mut state, package, pending)
+            return true
+        }
+    }
+    return false
 }
 
 pub fun lowerPendingBodies(mut state: SemaState, package: ResolvedPackage) {
@@ -6390,59 +6899,16 @@ pub fun lowerPendingBodies(mut state: SemaState, package: ResolvedPackage) {
             index += 1
             continue
         }
-        if fnId < state.fnMetas.len() {
-            let functionsBefore = state.hir.functions.len()
-            let instancesBefore = state.monoCallExprs.len()
-            let queueBefore = state.monoQueue.len()
-            setCurrentModule(mut state, package, pending.moduleId)
-            let arena = package.modules.at(pending.moduleId).arena
-            var bodySpan = zeroHirSpan()
-            if pending.blockId < arena.blocks.len() {
-                bodySpan = arena.block(pending.blockId).span
-            }
-            let metaCopy = state.fnMetas.at(fnId)
-            var ctx = makeBodyContext(mut state, package, metaCopy, bodySpan)
-            let returnType = ctx.returnType
-            let blockResult = lowerBlockToResult(
-                mut state,
-                package,
-                arena,
-                mut ctx,
-                pending.blockId,
-                returnType,
-            )
-            let newBodyId = blockResult.bodyId
-            let blockType = blockResult.typeId
-            if !isUnitType(state, returnType) && !isNeverType(state, blockType) &&
-                !typesCompatible(mut state, blockType, returnType) {
-                // Missing value return; only report if block fell through with
-                // a concrete incompatible tail type.
-                semaError(
-                    mut state,
-                    .TypeMismatch,
-                    "function body does not produce its return type",
-                    "type",
-                    bodySpan,
-                )
-            }
-            finishBodyContext(mut state, move ctx)
-            var fn = state.hir.functionMut(fnId)
-            fn.bodyId = newBodyId
-            fn.hasBody = true
-            var metaMut = state.fnMetas.atMut(fnId)
-            metaMut.bodyId = newBodyId
-            // A check-only summary cannot replace closure definitions or the work
-            // needed for checking concrete generic instances.
-            if fnId < state.bodyReuse.len() && (functionsBefore != state.hir.functions.len() ||
-                instancesBefore != state.monoCallExprs.len() || queueBefore != state.monoQueue.len()) {
-                state.bodyReuse.replaceAt(fnId, BodyReuse.Full)
-            }
-        }
+        lowerSinglePendingBody(mut state, package, pending)
         index += 1
     }
     state.timings.bodyNanos = bodyStart.elapsed().nanos
 }
 pub fun lowerPendingConsts(mut state: SemaState, package: ResolvedPackage) {
+    if state.constsLowered {
+        return
+    }
+    state.constsLowered = true
     var index: USize = 0
     while index < state.pendingConsts.len() {
         let pending = state.pendingConsts.at(index)

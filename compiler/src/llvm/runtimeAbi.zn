@@ -2,12 +2,14 @@
 // LLVM emission for string pools, runtime ABI declarations, static globals, and vtables.
 // ============================================================================
 
+use zeno.backend.codegenUnits.codegenUnitForHirFn
 use zeno.hir.{
-    HirAccessMode, HirDeclKind, HirExprId, HirExprKind, HirFnId, HirReturnMode, HirTypeId,
-    HirUnaryOp, noHirExpr, noHirFn, noHirType,
+    HirAccessMode, HirDeclId, HirDeclKind, HirExprId, HirExprKind, HirFnId, HirReturnMode, HirTypeId,
+    HirUnaryOp, hirCanonicalTypeText, noHirExpr, noHirFn, noHirType,
 }
 use zeno.llvm.state.{LlvmEmitter, hashTextBytes, hexUpperChar, llvmGlobalRef, noStringIndex, noSymbolIndex}
 use zeno.mir.{MirFnId, MirLocalId, MirLocalKind, noMirFn}
+use zeno.stableId.shortFingerprintText
 
 fun growStringIndexInto(strings: Vec<String>, mut index: Vec<USize>, minCapacity: USize) {
     var capacity: USize = 64
@@ -400,6 +402,51 @@ impl LlvmEmitter {
         return move symbol
     }
 
+    fun emitFunctionDeclarationForHir(mut self, fnId: HirFnId) {
+        let func = self.hir.functions.at(fnId)
+        let symbol = self.functionSymbolOfHir(func.id)
+        if self.symbolIsDefinedExport(symbol.view()) || self.symbolAlreadyDeclared(symbol.view()) {
+            return
+        }
+        let ref = llvmGlobalRef(symbol.view())
+        var line = String.from("declare ")
+        let directC = self.usesDirectCAbi(func.id)
+        let returnsPtr = self.hirReturnsPointer(func.id)
+        let returnMode = self.returnAbiMode(func.returnType, returnsPtr, directC)
+        var retText = if directC { self.directCAbiReturnType(func.returnType) } else { self.returnTypeString(func.returnType) }
+        if returnsPtr {
+            retText = String.from("ptr")
+        } else if returnMode == .Sret {
+            retText = String.from("void")
+        }
+        line.push(retText.view())
+        line.push(" ")
+        line.push(ref.view())
+        line.push("(")
+        var wroteParam = false
+        if returnMode == .Sret {
+            line.push("ptr ")
+            line.push(self.sretAttributeText(func.returnType).view())
+            wroteParam = true
+        }
+        for p in 0..func.params.len() {
+            if wroteParam || p != 0 {
+                line.push(", ")
+            }
+            let param = func.params.at(p)
+            let mode = self.paramAbiMode(param.access, param.typeId, directC)
+            if mode == .ByVal || mode == .Ptr || mode == .Indirect {
+                line.push("ptr")
+            } else {
+                let paramType = if directC { self.directCAbiParameterType(param.typeId) } else { self.typeString(param.typeId) }
+                line.push(paramType.view())
+            }
+            wroteParam = true
+        }
+        line.push(")")
+        self.declareIfMissing(symbol.view(), line.view())
+    }
+
     pub fun emitExternDeclarations(mut self) {
         for i in 0..self.hir.functions.len() {
             let func = self.hir.functions.at(i)
@@ -410,47 +457,27 @@ impl LlvmEmitter {
                 continue
             }
             if func.isExtern || !func.hasBody {
-                let symbol = self.functionSymbolOfHir(func.id)
-                if self.symbolIsDefinedExport(symbol.view()) || self.symbolAlreadyDeclared(symbol.view()) {
-                    continue
+                self.emitFunctionDeclarationForHir(i)
+            }
+        }
+    }
+
+    pub fun emitCrossUnitDeclarations(mut self) {
+        if self.options.unitCount <= 1 {
+            return
+        }
+        for i in 0..self.hir.functions.len() {
+            let func = self.hir.functions.at(i)
+            if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
+                continue
+            }
+            if func.isInterfaceMethod || self.hirFnIsGenericTemplate(func.id) {
+                continue
+            }
+            if !func.isExtern && func.hasBody {
+                if codegenUnitForHirFn(self.hir, i, self.options.unitCount) != self.options.unitId {
+                    self.emitFunctionDeclarationForHir(i)
                 }
-                let ref = llvmGlobalRef(symbol.view())
-                var line = String.from("declare ")
-                let directC = self.usesDirectCAbi(func.id)
-                let returnsPtr = self.hirReturnsPointer(func.id)
-                let returnMode = self.returnAbiMode(func.returnType, returnsPtr, directC)
-                var retText = if directC { self.directCAbiReturnType(func.returnType) } else { self.returnTypeString(func.returnType) }
-                if returnsPtr {
-                    retText = String.from("ptr")
-                } else if returnMode == .Sret {
-                    retText = String.from("void")
-                }
-                line.push(retText.view())
-                line.push(" ")
-                line.push(ref.view())
-                line.push("(")
-                var wroteParam = false
-                if returnMode == .Sret {
-                    line.push("ptr ")
-                    line.push(self.sretAttributeText(func.returnType).view())
-                    wroteParam = true
-                }
-                for p in 0..func.params.len() {
-                    if wroteParam || p != 0 {
-                        line.push(", ")
-                    }
-                    let param = func.params.at(p)
-                    let mode = self.paramAbiMode(param.access, param.typeId, directC)
-                    if mode == .ByVal || mode == .Ptr || mode == .Indirect {
-                        line.push("ptr")
-                    } else {
-                        let paramType = if directC { self.directCAbiParameterType(param.typeId) } else { self.typeString(param.typeId) }
-                        line.push(paramType.view())
-                    }
-                    wroteParam = true
-                }
-                line.push(")")
-                self.declareIfMissing(symbol.view(), line.view())
             }
         }
     }
@@ -530,9 +557,55 @@ impl LlvmEmitter {
         return self.staticZeroToken(targetType)
     }
 
+    pub fun staticGlobalSymbol(self, declId: HirDeclId) -> String {
+        var out = String.from("zeno.static.")
+        if declId < self.hir.decls.len() {
+            let decl = self.hir.decls.at(declId)
+            if decl.defId.len() > 0 {
+                out.push(shortFingerprintText(decl.defId.view()).view())
+                return move out
+            }
+        }
+        out.pushFormat(declId)
+        return move out
+    }
+
+    pub fun vtableSymbol(self, implIndex: USize) -> String {
+        var out = String.from("zeno.vtable.")
+        if implIndex < self.hir.impls.len() {
+            let record = self.hir.impls.at(implIndex)
+            var key = String.withCapacity(64)
+            if record.targetDecl < self.hir.decls.len() {
+                key.push(self.hir.decls.at(record.targetDecl).defId.view())
+            } else {
+                key.push(record.targetName.view())
+            }
+            key.push("::")
+            if record.interfaceDecl < self.hir.decls.len() {
+                key.push(self.hir.decls.at(record.interfaceDecl).defId.view())
+            }
+            key.push("::")
+            key.push(hirCanonicalTypeText(self.hir, record.targetType).view())
+            out.push(shortFingerprintText(key.view()).view())
+            return move out
+        }
+        out.pushFormat(implIndex)
+        return move out
+    }
+
     pub fun emitStaticGlobals(mut self) {
-        self.headerOut.push("@.zeno.entry.argc = internal global i32 0, align 4\n")
-        self.headerOut.push("@.zeno.entry.argv = internal global ptr null, align 8\n")
+        let isMulti = self.options.unitCount > 1
+        let isPrimary = !isMulti || self.options.unitId == 0
+        if isMulti && !isPrimary {
+            self.headerOut.push("@.zeno.entry.argc = external hidden global i32, align 4\n")
+            self.headerOut.push("@.zeno.entry.argv = external hidden global ptr, align 8\n")
+        } else if isMulti {
+            self.headerOut.push("@.zeno.entry.argc = hidden global i32 0, align 4\n")
+            self.headerOut.push("@.zeno.entry.argv = hidden global ptr null, align 8\n")
+        } else {
+            self.headerOut.push("@.zeno.entry.argc = internal global i32 0, align 4\n")
+            self.headerOut.push("@.zeno.entry.argv = internal global ptr null, align 8\n")
+        }
         for i in 0..self.hir.decls.len() {
             let decl = self.hir.decls.at(i)
             if decl.kind != HirDeclKind.Static {
@@ -543,21 +616,32 @@ impl LlvmEmitter {
             if align == 0 {
                 align = 1
             }
-            let initTok = self.staticConstInitToken(decl.initExpr, decl.targetType)
-            self.headerOut.push("@zeno.static.")
-            self.headerOut.pushFormat(decl.id)
-            self.headerOut.push(" = internal global ")
-            self.headerOut.push(ty.view())
-            self.headerOut.push(" ")
-            self.headerOut.push(initTok.view())
-            self.headerOut.push(", align ")
-            self.headerOut.pushFormat(align)
-            self.headerOut.push("\n")
+            let sym = self.staticGlobalSymbol(decl.id)
+            self.headerOut.push("@")
+            self.headerOut.push(sym.view())
+            if isMulti && !isPrimary {
+                self.headerOut.push(" = external hidden global ")
+                self.headerOut.push(ty.view())
+                self.headerOut.push(", align ")
+                self.headerOut.pushFormat(align)
+                self.headerOut.push("\n")
+            } else {
+                let initTok = self.staticConstInitToken(decl.initExpr, decl.targetType)
+                self.headerOut.push(if isMulti { " = hidden global " } else { " = internal global " })
+                self.headerOut.push(ty.view())
+                self.headerOut.push(" ")
+                self.headerOut.push(initTok.view())
+                self.headerOut.push(", align ")
+                self.headerOut.pushFormat(align)
+                self.headerOut.push("\n")
+            }
         }
         self.headerOut.push("\n")
     }
 
     pub fun emitVtables(mut self) {
+        let isMulti = self.options.unitCount > 1
+        let isPrimary = !isMulti || self.options.unitId == 0
         for i in 0..self.hir.impls.len() {
             let record = self.hir.impls.at(i)
             if !record.hasInterface {
@@ -567,9 +651,16 @@ impl LlvmEmitter {
             if count == 0 {
                 continue
             }
-            self.headerOut.push("@zeno.vtable.")
-            self.headerOut.pushFormat(i)
-            self.headerOut.push(" = private constant [")
+            let sym = self.vtableSymbol(i)
+            self.headerOut.push("@")
+            self.headerOut.push(sym.view())
+            if isMulti && !isPrimary {
+                self.headerOut.push(" = external hidden constant [")
+                self.headerOut.pushFormat(count)
+                self.headerOut.push(" x ptr]\n")
+                continue
+            }
+            self.headerOut.push(if isMulti { " = hidden constant [" } else { " = private constant [" })
             self.headerOut.pushFormat(count)
             self.headerOut.push(" x ptr] [")
             for m in 0..count {

@@ -1,0 +1,142 @@
+//! Records effects from the cleanup paths shared with native code generation.
+
+use core.mem.replace
+use zeno.diag.Span
+use zeno.hir.{
+    HirEffectBits, HirFnId, HirModule, HirTypeId, effectForeignCall, effectMayBlock,
+    effectReadsMemory, effectWritesMemory, noHirFn, noHirType,
+}
+use zeno.lowerMir.newMirLowerContext
+use zeno.lowerMir.dropFlow.dropFlagMayBeSet
+use zeno.mir.{MirFunction, MirPlace, defaultMirLowerOptions, noMirDropFlag}
+use zeno.sema.state.{FnMeta, SemaState}
+
+fun visitMember(hir: HirModule, owner: HirTypeId, member: HirTypeId,
+    mut seen: Vec<HirTypeId>, mut calls: Vec<HirFnId>) -> HirEffectBits {
+    let concrete = hir.typeMember(owner, member)
+    return visitDrop(hir, if concrete == noHirType { member } else { concrete }, mut seen, mut calls)
+}
+
+fun visitDrop(hir: HirModule, typeId: HirTypeId, mut seen: Vec<HirTypeId>,
+    mut calls: Vec<HirFnId>) -> HirEffectBits {
+    if typeId >= hir.types.len() { return 0 }
+    let ty = hir.typeAt(typeId)
+    if ty.isCopy { return 0 }
+    for i in 0..seen.len() {
+        if seen.at(i) == typeId { return 0 }
+    }
+    seen.push(typeId)
+    var bits: HirEffectBits = 0
+    if ty.kind == .Tuple {
+        for i in 0..ty.elements.len() {
+            bits = bits | visitDrop(hir, ty.elements.at(i), mut seen, mut calls)
+        }
+    } else if ty.kind == .Array && ty.arrayLength != 0 {
+        bits = visitDrop(hir, ty.innerType, mut seen, mut calls)
+    } else if ty.kind == .Named && ty.declId < hir.decls.len() {
+        let decl = hir.decl(ty.declId)
+        if decl.kind == .TypeAlias {
+            return visitMember(hir, typeId, decl.targetType, mut seen, mut calls)
+        }
+        if decl.builtinRole != .Interior && decl.hasDestroyFn && decl.destroyFnId != noHirFn {
+            var callee = decl.destroyFnId
+            for i in 0..hir.typeDestructors.len() {
+                let instance = hir.typeDestructors.at(i)
+                if instance.typeId == typeId {
+                    callee = instance.fnId
+                    break
+                }
+            }
+            calls.push(callee)
+            return 0
+        }
+        let role = decl.builtinRole
+        if role == .File {
+            return effectReadsMemory | effectWritesMemory | effectMayBlock | effectForeignCall
+        }
+        if role == .MutexGuard || role == .Mutex || decl.qualifiedName.view() == "std.sync.Once" ||
+            decl.qualifiedName.view() == "std.sync.Condvar" {
+            bits = effectReadsMemory | effectWritesMemory
+        }
+        if role == .Interior || role == .Vec || role == .Buffer || role == .Box ||
+            role == .Mutex || role == .Shared || role == .Table {
+            let index: USize = if role == .Table { 1 } else { 0 }
+            if ty.genericArgs.len() > index {
+                bits = bits | visitDrop(hir, ty.genericArgs.at(index).typeId, mut seen, mut calls)
+            }
+            return bits
+        }
+        for i in 0..decl.fields.len() {
+            bits = bits | visitMember(hir, typeId, decl.fields.at(i).typeId, mut seen, mut calls)
+        }
+        for i in 0..decl.variants.len() {
+            let variant = decl.variants.at(i)
+            for j in 0..variant.fields.len() {
+                bits = bits | visitMember(hir, typeId, variant.fields.at(j).typeId, mut seen, mut calls)
+            }
+        }
+    }
+    return bits
+}
+
+fun dropPlaceType(fnItem: MirFunction, place: MirPlace) -> HirTypeId {
+    if place.local >= fnItem.locals.len() { return noHirType }
+    let local = fnItem.local(place.local)
+    if place.projections.len() == 0 && local.borrowPosition && place.access != .ReadWrite {
+        return noHirType
+    }
+    var typeId = local.typeId
+    for i in 0..place.projections.len() {
+        let projected = place.projections.at(i).typeId
+        if projected != noHirType { typeId = projected }
+    }
+    return typeId
+}
+
+fun addDropEffects(mut meta: FnMeta, calls: Vec<HirFnId>, bits: HirEffectBits, span: Span) {
+    for i in 0..calls.len() {
+        meta.calls.push(calls.at(i))
+        meta.callSpans.push(span)
+    }
+    if bits != 0 {
+        meta.directEffects = meta.directEffects | bits
+        meta.directEffectBits.push(bits)
+        meta.directEffectSpans.push(span)
+    }
+}
+
+fun recordFunctionDrops(hir: HirModule, fnItem: MirFunction, mut meta: FnMeta) {
+    var seen = Vec::<HirTypeId>.empty()
+    var calls = Vec::<HirFnId>.empty()
+    for i in 0..fnItem.blocks.len() {
+        let term = fnItem.block(i).terminator
+        if term.kind != .Drop { continue }
+        let typeId = dropPlaceType(fnItem, term.dropPlace)
+        seen.clear()
+        calls.clear()
+        let bits = visitDrop(hir, typeId, mut seen, mut calls)
+        if bits == 0 && calls.len() == 0 { continue }
+        let flag = if term.hasDropFlag { term.dropFlag } else { noMirDropFlag }
+        let possible = dropFlagMayBeSet(fnItem, flag)
+        if possible.at(i) {
+            addDropEffects(mut meta, calls, bits, term.span)
+        }
+    }
+}
+
+pub fun recordDropEffects(mut state: SemaState) {
+    let span = state.hir.span
+    let hir = replace(mut state.hir, HirModule.new("", "", span))
+    var ctx = newMirLowerContext(move hir, defaultMirLowerOptions())
+    for i in 0..state.fnMetas.len() {
+        // Restored private bodies already carry their inferred effect edges.
+        if i < state.bodyReuse.len() && state.bodyReuse.at(i) == .Restored { continue }
+        let fnItem = ctx.hir.function(i)
+        if fnItem.isExtern || !fnItem.hasBody || fnItem.isAsync ||
+            fnItem.bodyId >= ctx.hir.bodies.len() { continue }
+        ctx.lowerFunctionBody(i)
+        var meta = state.fnMetas.atMut(i)
+        recordFunctionDrops(ctx.hir, ctx.currentFn, mut meta)
+    }
+    state.hir = move ctx.hir
+}

@@ -61,3 +61,5 @@ scripts/verify_bootstrap.sh --seed /path/to/zeno --seed-runtime /path/to/libzeno
 # 单独运行全量规格、包级测试与示例看板（89/89 = 100%）
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 ```
+
+macOS 上验证脚本会把进程栈的软限制提高到已有硬限制。直接用未优化的编译器检查或构建较大包时，若遇到栈耗尽，可先在当前 shell 运行 `ulimit -S -s "$(ulimit -H -s)"`。

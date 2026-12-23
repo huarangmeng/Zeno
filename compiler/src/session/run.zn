@@ -3,22 +3,33 @@ use std.fs.{removeFile, tryExists, writeAtomic}
 use std.io.{eprintln, println}
 use std.process.Command
 use std.time.Instant
-use zeno.driver.buildState.{buildReceipt, elapsed, explain, printTimingNanos}
+use zeno.backend.codegenUnits.{resolvedUnitCount, shouldEmitMultiUnit}
+use zeno.driver.buildState.{
+    buildReceiptForSnapshot, cacheRoot, discoverBuildSnapshotInputs, driverPath, elapsed, explain,
+    printTimingNanos,
+}
+use zeno.driver.queryEngine.{beginQuerySession, writeQueryDbText}
+use zeno.driver.unitPlan.{materializeDirtyDevUnits, planDevCodegenUnits}
 use zeno.cli.checkState.checkWithReuse
-use zeno.backend.link.executableOutputPath
+use zeno.backend.link.{executableOutputPath, resolveClangPath}
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable, defaultOutputPath,
     ensureParentDirectory, formatPublicApi, readTextFile, reportDiagnostics, usageError,
 }
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError}
 use zeno.hir.{
-    HirExampleEntry, ResolveRequest, ResolvedPackage, SemaResult, defaultResolveRequest,
-    defaultSemaOptions,
+    HirExampleEntry, ResolveRequest, ResolvedPackage, ResolvedSymbolKind, SemaResult,
+    defaultResolveRequest, defaultSemaOptions,
 }
 use zeno.manifest.zeroSpan
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.resolve.resolvePackage
-use zeno.session.emit.compileProduct
+use zeno.resolve.loader.prepareSingleFileManifest
+use zeno.resolve.types.cloneManifest
+use zeno.sema.expr.lowerPendingBodies
+use zeno.sema.finalize.{finalizeState, packageSemaResult}
+use zeno.sema.{checkAndLowerPackage, prepareDeclarations}
+use zeno.session.emit.{compileMultiUnitProduct, compileProduct}
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir}
 
 pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
@@ -42,6 +53,46 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         }
     }
     elapsed(options, "manifest", manifestStart)
+
+    var output = String.empty()
+    var receipt = String.empty()
+    var snapshotInputs = Vec::<String>.withCapacity(0)
+    if command == "build" {
+        let kind = options.emitKind.view()
+        if kind != "bin" && kind != "obj" && kind != "llvm-ir" {
+            return usageError("--emit must be bin, obj, or llvm-ir")
+        }
+        let buildManifest = if request.singleFile {
+            prepareSingleFileManifest(request.manifest, request)
+        } else {
+            cloneManifest(request.manifest)
+        }
+        output = defaultOutputPath(buildManifest.package.name.view(), options.release, kind)
+        if options.hasOutput {
+            output = String.from(options.output.view())
+        }
+        if kind == "bin" {
+            output = executableOutputPath(output.view(), buildManifest.target.triple.view(), false)
+        }
+        let cacheStart = Instant.now()
+        snapshotInputs = discoverBuildSnapshotInputs(options, request)
+        receipt = buildReceiptForSnapshot(options, buildManifest, snapshotInputs, output.view(), "probe")
+        elapsed(options, "cache", cacheStart)
+        if receipt.view() == "hit" || receipt.view() == "relinked" {
+            if receipt.view() == "hit" {
+                explain(options, "zeno reuse: verified output, rechecked=0 objects=0 links=0")
+            } else {
+                explain(options, "zeno reuse: verified objects, rechecked=0 objects=0 links=1")
+            }
+            if options.format == DiagnosticFormat.Text {
+                println(output.view())
+            }
+            return reportDiagnostics(mut projectDiagnostics, projectFiles, options.format)
+        }
+        if receipt.len() == 0 {
+            explain(options, "zeno rebuild: cache unavailable")
+        }
+    }
 
     var diagnostics = Vec::<Diagnostic>.withCapacity(8)
     appendDiagnostics(mut diagnostics, projectDiagnostics)
@@ -69,39 +120,6 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
     }
     var package = move resolved.package
     let files = cloneFileTable(package.files)
-
-    var output = String.empty()
-    var receipt = String.empty()
-    if command == "build" {
-        let kind = options.emitKind.view()
-        if kind != "bin" && kind != "obj" && kind != "llvm-ir" {
-            return usageError("--emit must be bin, obj, or llvm-ir")
-        }
-        output = defaultOutputPath(package.rootPackage.view(), options.release, kind)
-        if options.hasOutput {
-            output = String.from(options.output.view())
-        }
-        if kind == "bin" {
-            output = executableOutputPath(output.view(), package.rootManifest.target.triple.view(), false)
-        }
-        let cacheStart = Instant.now()
-        receipt = buildReceipt(options, request, package, output.view(), "probe")
-        elapsed(options, "cache", cacheStart)
-        if receipt.view() == "hit" || receipt.view() == "relinked" {
-            if receipt.view() == "hit" {
-                explain(options, "zeno reuse: verified output, rechecked=0 objects=0 links=0")
-            } else {
-                explain(options, "zeno reuse: verified objects, rechecked=0 objects=0 links=1")
-            }
-            if options.format == DiagnosticFormat.Text {
-                println(output.view())
-            }
-            return reportDiagnostics(mut diagnostics, files, options.format)
-        }
-        if receipt.len() == 0 {
-            explain(options, "zeno rebuild: cache unavailable")
-        }
-    }
     var semaOptions = defaultSemaOptions()
     semaOptions.checkOnly = command == "check" || command == "api"
     semaOptions.buildTestHarness = command == "test"
@@ -110,6 +128,118 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         semaOptions.profile = .Hosted
     } else {
         semaOptions.profile = package.rootManifest.target.profile
+    }
+
+    let driver = driverPath(options)
+    var rootFnCount: USize = 0
+    if command == "build" {
+        for si in 0..package.symbols.len() {
+            let sym = package.symbols.at(si)
+            if sym.kind == ResolvedSymbolKind.Function && sym.moduleId < package.modules.len() &&
+                package.modules.at(sym.moduleId).packageName.view() == package.rootPackage.view() {
+                rootFnCount += 1
+            }
+        }
+    }
+    let multiUnitBuild = command == "build" && shouldEmitMultiUnit(
+        options.jobs, options.release, options.emitKind.view(), driver.len(), rootFnCount,
+    )
+    if multiUnitBuild {
+        let semaStart = Instant.now()
+        var state = prepareDeclarations(package, semaOptions)
+        let probeStart = Instant.now()
+        var session = beginQuerySession(options, request, package, mut state)
+        let reused = session.probeCheckBodies(mut state, package)
+        elapsed(options, "query-probe", probeStart)
+        lowerPendingBodies(mut state, package)
+        let summary = finalizeState(mut state, package, semaOptions)
+        if reused > 0 && !summary.checkedCleanup {
+            var fallbackSema = checkAndLowerPackage(package, semaOptions)
+            elapsed(options, "sema", semaStart)
+            appendDiagnostics(mut diagnostics, fallbackSema.diagnostics)
+            if hasErrorDiagnostic(diagnostics) {
+                return reportDiagnostics(mut diagnostics, files, options.format)
+            }
+            let status = runBuildCommand(
+                options, package, move fallbackSema, files, mut diagnostics, output.view(), receipt.view(),
+            )
+            if status == 0 && receipt.len() == 64 {
+                let publishStart = Instant.now()
+                let _ = buildReceiptForSnapshot(
+                    options, package.rootManifest, snapshotInputs, output.view(), receipt.view(),
+                )
+                elapsed(options, "cache-publish", publishStart)
+            }
+            return status
+        }
+        elapsed(options, "sema", semaStart)
+        printTimingNanos(options, "sema-decls", state.timings.declNanos)
+        printTimingNanos(options, "sema-bodies", state.timings.bodyNanos)
+        printTimingNanos(options, "sema-consts", state.timings.constNanos)
+        printTimingNanos(options, "sema-mono", state.timings.monoNanos)
+        printTimingNanos(options, "sema-effects", state.timings.effectsNanos)
+        printTimingNanos(options, "sema-contracts", state.timings.contractNanos)
+        printTimingNanos(options, "sema-api", state.timings.apiNanos)
+        if options.explain || options.timings {
+            var line = String.from("zeno sema functions=")
+            line.pushFormat(state.hir.functions.len())
+            line.push(" checked=")
+            line.pushFormat(state.timings.checkedBodies)
+            line.push(" reused=")
+            line.pushFormat(state.timings.reusedBodies)
+            line.push(" instances=")
+            line.pushFormat(state.timings.monomorphized)
+            eprintln(line.view())
+        }
+        appendDiagnostics(mut diagnostics, state.diagnostics)
+        if hasErrorDiagnostic(diagnostics) {
+            return reportDiagnostics(mut diagnostics, files, options.format)
+        }
+        let unitCount = resolvedUnitCount(options.jobs)
+        let clangPath = resolveClangPath(options)
+        let cache = cacheRoot(options)
+        let triple = package.rootManifest.target.triple.view()
+        let planStart = Instant.now()
+        var plan = planDevCodegenUnits(
+            mut session,
+            state,
+            package,
+            options,
+            unitCount,
+            driver.view(),
+            cache.view(),
+            clangPath.view(),
+            triple,
+        )
+        elapsed(options, "unit-plan", planStart)
+        let qdbStart = Instant.now()
+        let qdbText = session.buildQueryDbText(state, package, plan.mirRows, plan.unitRows)
+        let qdbPath = String.from(session.cachePath.view())
+        elapsed(options, "query-build", qdbStart)
+        let matStart = Instant.now()
+        materializeDirtyDevUnits(mut session, mut state, package, mut plan)
+        elapsed(options, "unit-materialize", matStart)
+        var sema = packageSemaResult(move state, move summary)
+        let ok = compileMultiUnitProduct(
+            options, package, move sema, move plan, mut diagnostics, output.view(), receipt.view(),
+        )
+        if !ok {
+            return reportDiagnostics(mut diagnostics, files, options.format)
+        }
+        if qdbPath.len() > 0 && qdbText.len() > 0 {
+            writeQueryDbText(qdbPath.view(), qdbText.view())
+        }
+        if receipt.len() == 64 {
+            let publishStart = Instant.now()
+            let _ = buildReceiptForSnapshot(
+                options, package.rootManifest, snapshotInputs, output.view(), receipt.view(),
+            )
+            elapsed(options, "cache-publish", publishStart)
+        }
+        if options.format == DiagnosticFormat.Text {
+            println(output.view())
+        }
+        return reportDiagnostics(mut diagnostics, files, options.format)
     }
 
     let semaStart = Instant.now()
@@ -163,7 +293,7 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         let status = runBuildCommand(options, package, move sema, files, mut diagnostics, output.view(), receipt.view())
         if status == 0 && receipt.len() == 64 {
             let publishStart = Instant.now()
-            let _ = buildReceipt(options, request, package, output.view(), receipt.view())
+            let _ = buildReceiptForSnapshot(options, package.rootManifest, snapshotInputs, output.view(), receipt.view())
             elapsed(options, "cache-publish", publishStart)
         }
         return status

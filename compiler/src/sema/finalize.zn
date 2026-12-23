@@ -6,19 +6,49 @@ use core.traits.Ordering
 use std.time.Instant
 use zeno.diag.sortDiagnostics
 use zeno.hir.{
-    HirAbi, HirAccessMode, HirFnId, ResolvedPackage, SemaOptions, SemaResult,
-    effectAllocates, effectMayPanic, effectOom, emptyPublicApiSummary, noHirFn,
+    HirAbi, HirAccessMode, HirFnId, PublicApiSummary, ResolvedPackage, SemaOptions, SemaResult,
+    effectAllocates, effectMayPanic, effectOom, emptyPublicApiSummary, noHirDecl, noHirFn,
 }
 use zeno.manifest.{OomStrategy, PanicStrategy}
+use zeno.sema.annotations.hasAnnotationKind
 use zeno.sema.canonicalSummary.buildPublicApiSummary
 use zeno.sema.comparisonEffects.recordResolvedCallEffects
 use zeno.sema.contracts.checkContracts
+use zeno.sema.dropEffects.recordDropEffects
 use zeno.sema.effects.propagateAndCheckEffects
-use zeno.sema.expr.lowerPendingConsts
+use zeno.sema.expr.{lowerPendingConsts, materializePendingBodyByFnId}
 use zeno.sema.mono.processMonomorphizationQueue
 use zeno.sema.state.{BodyReuse, SemaState}
 use zeno.sema.support.semaError
 use zeno.sema.types.{declOfNamedType, isNeverType}
+
+fun encodeBodyFacts(state: SemaState) -> String {
+    var facts = String.empty()
+    let stableCount = state.bodyReuse.len()
+    for id in 0..stableCount {
+        if state.bodyReuse.at(id) == .Full { continue }
+        let meta = state.fnMetas.at(id)
+        // IDs appended while lowering bodies or specializing functions
+        // cannot be restored against the next declaration-only snapshot.
+        var stable = true
+        for c in 0..meta.calls.len() {
+            if meta.calls.at(c) >= stableCount {
+                stable = false
+                break
+            }
+        }
+        if !stable { continue }
+        facts.pushFormat(id)
+        facts.push(",")
+        facts.pushFormat(meta.directEffects)
+        for c in 0..meta.calls.len() {
+            facts.push(",")
+            facts.pushFormat(meta.calls.at(c))
+        }
+        facts.push("\n")
+    }
+    return move facts
+}
 
 fun resolveFailureHandler(mut state: SemaState, package: ResolvedPackage, path: Text,
     payload: Text, panicHandler: Bool) -> HirFnId {
@@ -93,8 +123,49 @@ pub fun finalizeExamples(mut state: SemaState, options: SemaOptions) {
         i += 1
     }
 }
-pub fun completePackage(move prepared: SemaState, package: ResolvedPackage, options: SemaOptions) -> SemaResult {
-    var state = move prepared
+fun materializeQueuedGenericTemplates(mut state: SemaState, package: ResolvedPackage) {
+    // If a dirty caller enqueued a generic template whose body was cached/restored,
+    // materialize its HIR body on demand so monomorphization can clone it.
+    var i: USize = 0
+    while i < state.monoQueue.len() {
+        let baseFnId = state.monoQueue.at(i).fnId
+        let _ = materializePendingBodyByFnId(mut state, package, baseFnId)
+        i += 1
+    }
+}
+
+fun materializeRestoredEffectViolations(mut state: SemaState, package: ResolvedPackage) -> Bool {
+    // If a restored annotated function or interface impl method triggered an effect
+    // diagnostic, materialize just that function so callSpans/directEffectSpans match a cold check.
+    var rematerialized = false
+    let fnCount = state.fnMetas.len()
+    for fnId in 0..fnCount {
+        if fnId >= state.bodyReuse.len() || state.bodyReuse.at(fnId) != BodyReuse.Restored {
+            continue
+        }
+        let meta = state.fnMetas.at(fnId)
+        let constrained = hasAnnotationKind(meta.annotations, .NoAlloc) ||
+            hasAnnotationKind(meta.annotations, .NoPanic) ||
+            hasAnnotationKind(meta.annotations, .NoBlock) ||
+            hasAnnotationKind(meta.annotations, .Pure) ||
+            hasAnnotationKind(meta.annotations, .Total) ||
+            meta.interfaceDecl != noHirDecl
+        if constrained {
+            if materializePendingBodyByFnId(mut state, package, fnId) {
+                rematerialized = true
+            }
+        }
+    }
+    return rematerialized
+}
+
+pub struct FinalizedStateSummary {
+    pub checkedCleanup: Bool
+    pub hasPublicApi: Bool
+    pub publicApi: PublicApiSummary
+}
+
+pub fun finalizeState(mut state: SemaState, package: ResolvedPackage, options: SemaOptions) -> FinalizedStateSummary {
     let constStart = Instant.now()
     lowerPendingConsts(mut state, package)
     state.timings.constNanos = constStart.elapsed().nanos
@@ -106,6 +177,7 @@ pub fun completePackage(move prepared: SemaState, package: ResolvedPackage, opti
         }
     }
     let monoStart = Instant.now()
+    materializeQueuedGenericTemplates(mut state, package)
     processMonomorphizationQueue(mut state, package)
     state.timings.monoNanos = monoStart.elapsed().nanos
     var instances: USize = 0
@@ -127,7 +199,24 @@ pub fun completePackage(move prepared: SemaState, package: ResolvedPackage, opti
     }
     let effectsStart = Instant.now()
     recordResolvedCallEffects(mut state)
+    let checkedCleanup = state.diagnostics.len() == 0
+    if checkedCleanup {
+        recordDropEffects(mut state)
+    }
+    let diagBeforeEffects = state.diagnostics.len()
     propagateAndCheckEffects(mut state, package)
+    if reused > 0 && state.diagnostics.len() > diagBeforeEffects {
+        if materializeRestoredEffectViolations(mut state, package) {
+            state.diagnostics.truncate(diagBeforeEffects)
+            materializeQueuedGenericTemplates(mut state, package)
+            processMonomorphizationQueue(mut state, package)
+            recordResolvedCallEffects(mut state)
+            if state.diagnostics.len() == 0 {
+                recordDropEffects(mut state)
+            }
+            propagateAndCheckEffects(mut state, package)
+        }
+    }
     if package.rootManifest.panic.strategy == PanicStrategy.Handler {
         let id = resolveFailureHandler(mut state, package, package.rootManifest.panic.handler.view(),
             "core.panic.PanicInfo", true)
@@ -152,13 +241,29 @@ pub fun completePackage(move prepared: SemaState, package: ResolvedPackage, opti
     }
     state.timings.apiNanos = apiStart.elapsed().nanos
     sortSemaDiagnostics(mut state, package)
-    var result = SemaResult {
-        module: move state.hir,
+    return FinalizedStateSummary {
+        checkedCleanup: checkedCleanup,
         hasPublicApi: hasPublicApi,
         publicApi: move publicApi,
+    }
+}
+
+pub fun packageSemaResult(move state: SemaState, move summary: FinalizedStateSummary) -> SemaResult {
+    let bodyFacts = if state.diagnostics.len() == 0 { encodeBodyFacts(state) } else { String.empty() }
+    return SemaResult {
+        module: move state.hir,
+        bodyFacts: move bodyFacts,
+        checkedCleanup: summary.checkedCleanup,
+        hasPublicApi: summary.hasPublicApi,
+        publicApi: move summary.publicApi,
         examples: move state.examples,
         diagnostics: move state.diagnostics,
         timings: state.timings,
     }
-    return move result
+}
+
+pub fun completePackage(move prepared: SemaState, package: ResolvedPackage, options: SemaOptions) -> SemaResult {
+    var state = move prepared
+    let summary = finalizeState(mut state, package, options)
+    return packageSemaResult(move state, move summary)
 }

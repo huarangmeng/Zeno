@@ -47,21 +47,74 @@ pkg fun hostIoError(status: I32) -> IoError {
     }
 }
 
+@NoAlloc @NoPanic
+fun checkedHostTransfer(status: I32, count: USize, limit: USize) -> Result<USize, IoError> {
+    if status != 0 {
+        return Err(hostIoError(status))
+    }
+    if count > limit {
+        return Err(.Other)
+    }
+    return Ok(count)
+}
+
+example hostTransferCountCannotExceedBuffer {
+    expect checkedHostTransfer(0, 0, 0) == Ok(0)
+    expect checkedHostTransfer(0, 3, 8) == Ok(3)
+    expect checkedHostTransfer(0, 8, 8) == Ok(8)
+    expect checkedHostTransfer(0, 9, 8) == Err(IoError.Other)
+    expect checkedHostTransfer(6, 9, 8) == Err(IoError.Interrupted)
+}
+
+@NoAlloc @NoPanic
+fun checkedHostWrite(status: I32, count: USize, length: USize) -> Result<USize, IoError> {
+    if count > length {
+        return Err(.Other)
+    }
+    // The host may report a cleanup error after a successful transfer.
+    // Report the accepted prefix so a caller does not send it again.
+    if count != 0 {
+        return Ok(count)
+    }
+    if status == 0 && count == 0 && length != 0 {
+        return Err(.Other)
+    }
+    return checkedHostTransfer(status, count, length)
+}
+
+example hostWriteRequiresProgressOnlyForNonemptyInput {
+    expect checkedHostWrite(0, 0, 8) == Err(IoError.Other)
+    expect checkedHostWrite(0, 0, 0) == Ok(0)
+    expect checkedHostWrite(0, 3, 8) == Ok(3)
+    expect checkedHostWrite(9, 3, 8) == Ok(3)
+    expect checkedHostWrite(6, 3, 8) == Ok(3)
+    expect checkedHostWrite(6, 9, 8) == Err(IoError.Other)
+    expect checkedHostWrite(12, 0, 8) == Err(IoError.WouldBlock)
+}
+
 /// Synchronous byte-stream reader.
+/// Implementations may allocate, for example to decode or stage incoming data.
 pub interface Reader {
-    /// Reads up to `buf.len()` bytes into `buf`, returning the byte count read (`0` at EOF).
-    @May(IO, Block)
+    /// Reads up to `buf.len()` bytes into `buf` and returns the number read.
+    /// For a nonempty buffer, `Ok(0)` means EOF. An empty buffer returns `Ok(0)`
+    /// without consuming input. If any bytes were consumed, return their count
+    /// as `Ok`; `Err`, including `Interrupted` and `WouldBlock`, reports no progress.
+    @May(IO, Alloc, Block)
     fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError>
 }
 
 /// Synchronous byte-stream writer.
+/// Implementations may allocate, for example to grow an in-memory destination.
 pub interface Writer {
-    /// Writes bytes from `data`, returning the number of bytes written.
-    @May(IO, Block)
+    /// Accepts a prefix of `data` and returns its length, at most `data.len()`.
+    /// For nonempty input, success reports a positive count. If any input was
+    /// accepted, return its count as `Ok`; `Err` means no bytes from this call
+    /// were accepted. A buffered writer may still have written earlier data.
+    @May(IO, Alloc, Block)
     fun write(mut self, data: Bytes) -> Result<USize, IoError>
 
     /// Flushes buffered data to the underlying stream or device.
-    @May(IO, Block)
+    @May(IO, Alloc, Block)
     fun flush(mut self) -> Result<Unit, IoError>
 }
 
@@ -89,10 +142,10 @@ pub fun eprintln<F: Format>(value: F) {
     let _ = writeStderr("\n")
 }
 
-@Export("runtime.io.writeStdout")
+@Export("runtime.io.writeStdout") @May(IO, Block) @NoAlloc @NoPanic
 trust extern "C" fun hostStdout(data: Bytes, mut written: USize) -> I32
 
-@Export("runtime.io.writeStderr")
+@Export("runtime.io.writeStderr") @May(IO, Block) @NoAlloc @NoPanic
 trust extern "C" fun hostStderr(data: Bytes, mut written: USize) -> I32
 
 /// Writes UTF-8 text to stdout without formatting or adding a newline.
@@ -117,12 +170,14 @@ pub fun writeStderr(text: Text) -> Result<Unit, IoError> {
 
 /// Writes all bytes to stdout or returns the error and the number already written.
 /// Continue with the remaining bytes, even if the split falls inside a UTF-8 character.
+/// If the host reports an impossible count, returns `Other` with an empty retry suffix.
 pub fun writeStdoutBytes(data: Bytes) -> Result<Unit, (IoError, USize)> {
     return writeConsole(data, false)
 }
 
 /// Writes all bytes to stderr or returns the error and the number already written.
 /// Continue with the remaining bytes, even if the split falls inside a UTF-8 character.
+/// If the host reports an impossible count, returns `Other` with an empty retry suffix.
 pub fun writeStderrBytes(data: Bytes) -> Result<Unit, (IoError, USize)> {
     return writeConsole(data, true)
 }
@@ -135,13 +190,29 @@ fun writeConsole(data: Bytes, stderr: Bool) -> Result<Unit, (IoError, USize)> {
     } else {
         trust { status = hostStdout(data, mut written) }
     }
+    return consoleWriteResult(status, written, data.len())
+}
+
+fun consoleWriteResult(status: I32, written: USize, length: USize) -> Result<Unit, (IoError, USize)> {
+    // An impossible count leaves progress unknown. Do not advise retrying any
+    // of this input: the host may already have written it all.
+    if written > length {
+        return Err((IoError.Other, length))
+    }
     if status != 0 {
         return Err((hostIoError(status), written))
     }
-    if written != data.len() {
+    if written != length {
         return Err((IoError.Other, written))
     }
     return Ok(())
+}
+
+example consoleWriteProgressStaysWithinInput {
+    expect consoleWriteResult(0, 4, 4) == Ok(())
+    expect consoleWriteResult(7, 2, 4) == Err((IoError.Closed, 2))
+    expect consoleWriteResult(0, 2, 4) == Err((IoError.Other, 2))
+    expect consoleWriteResult(7, 5, 4) == Err((IoError.Other, 4))
 }
 
 /// Owning synchronous file handle.
@@ -154,23 +225,38 @@ pub struct OwnedFile {
     handle: CPointer<U8>
 }
 
-@Export("runtime.io.fileOpen")
+@Export("runtime.io.fileOpen") @May(IO, Block, Alloc)
 trust extern "C" fun hostOpen(path: Text, mut handle: CPointer<U8>) -> I32
 
-@Export("runtime.io.fileCreate")
+@Export("runtime.io.fileCreate") @May(IO, Block, Alloc)
 trust extern "C" fun hostCreate(path: Text, mut handle: CPointer<U8>) -> I32
 
-@Export("runtime.io.fileRead")
+@Export("runtime.io.fileRead") @May(IO, Block) @NoAlloc @NoPanic
 trust extern "C" fun hostRead(handle: CPointer<U8>, data: CPointer<U8>, length: USize, mut read: USize) -> I32
 
-@Export("runtime.io.fileWrite")
+@Export("runtime.io.fileWrite") @May(IO, Block) @NoAlloc @NoPanic
 trust extern "C" fun hostWrite(handle: CPointer<U8>, data: Bytes, mut written: USize) -> I32
 
-@Export("runtime.io.fileFlush")
+@Export("runtime.io.fileFlush") @May(IO, Block) @NoAlloc @NoPanic
 trust extern "C" fun hostFlush(handle: CPointer<U8>) -> I32
 
-@Export("runtime.io.fileClose")
+@Export("runtime.io.fileClose") @May(IO, Block) @NoAlloc @NoPanic
 trust extern "C" fun hostClose(handle: CPointer<U8>) -> I32
+
+fun openedFile(status: I32, handle: CPointer<U8>) -> Result<File, IoError> {
+    if status != 0 {
+        return Err(hostIoError(status))
+    }
+    if isNull::<U8>(handle) {
+        return Err(.Other)
+    }
+    return Ok(OwnedFile { handle: handle })
+}
+
+example successfulFileOpenRequiresHandle {
+    expect openedFile(0, nullPtr::<U8>()) is Err(IoError.Other)
+    expect openedFile(2, nullPtr::<U8>()) is Err(IoError.NotFound)
+}
 
 impl OwnedFile {
     /// Opens an existing file at `path` for reading.
@@ -178,21 +264,16 @@ impl OwnedFile {
         var handle = nullPtr::<U8>()
         var status: I32 = 0
         trust { status = hostOpen(path, mut handle) }
-        if status != 0 {
-            return Err(hostIoError(status))
-        }
-        return Ok(OwnedFile { handle: handle })
+        return openedFile(status, handle)
     }
 
     /// Creates a new file or truncates an existing file at `path` for writing.
+    /// If allocating the handle or encoding the path fails, the file is left untouched.
     pub fun create(path: Text) -> Result<File, IoError> {
         var handle = nullPtr::<U8>()
         var status: I32 = 0
         trust { status = hostCreate(path, mut handle) }
-        if status != 0 {
-            return Err(hostIoError(status))
-        }
-        return Ok(OwnedFile { handle: handle })
+        return openedFile(status, handle)
     }
 
     /// Reads bytes into `buf`, returning the number of bytes read (`0` at EOF).
@@ -202,10 +283,7 @@ impl OwnedFile {
         var count: USize = 0
         var status: I32 = 0
         trust { status = hostRead(self.handle, data, length, mut count) }
-        if status != 0 {
-            return Err(hostIoError(status))
-        }
-        return Ok(count)
+        return checkedHostTransfer(status, count, length)
     }
 
     /// Writes bytes from `data`, returning the number written, which may be less than `data.len()`.
@@ -214,10 +292,7 @@ impl OwnedFile {
         var count: USize = 0
         var status: I32 = 0
         trust { status = hostWrite(self.handle, data, mut count) }
-        if status != 0 {
-            return Err(hostIoError(status))
-        }
-        return Ok(count)
+        return checkedHostWrite(status, count, data.len())
     }
 
     /// Writes all bytes of `data`, retrying short writes and interrupts until complete.
@@ -304,10 +379,7 @@ impl Stdin {
         var count: USize = 0
         var status: I32 = 0
         trust { status = hostReadStdin(data, length, mut count) }
-        if status != 0 {
-            return Err(hostIoError(status))
-        }
-        return Ok(count)
+        return checkedHostTransfer(status, count, length)
     }
 
     /// Asynchronously reads into `buffer`, returning both the read result and ownership of `buffer`.

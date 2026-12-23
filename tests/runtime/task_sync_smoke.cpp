@@ -115,14 +115,15 @@ void testCondvarAndJoinTimeout() {
   assert(zeno_runtime_mutex_try_lock(gate.mutex) == ZENO_RUNTIME_SYNC_BUSY);
   assert(zeno_runtime_condvar_wait_timeout(gate.condvar, gate.mutex, 5) ==
          ZENO_RUNTIME_SYNC_TIMEOUT);
-  assert(zeno_runtime_mutex_unlock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
 
+  // Hold the gate across spawn so the worker can only signal after the timed
+  // wait releases it. A large finite timeout must not overflow or expire early.
   zeno_runtime_task *task = nullptr;
   assert(zeno_runtime_task_spawn(gateTask, &gate, &task) ==
          ZENO_RUNTIME_TASK_OK);
-  assert(zeno_runtime_mutex_lock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
   while (!gate.started) {
-    assert(zeno_runtime_condvar_wait_timeout(gate.condvar, gate.mutex, 1000) ==
+    assert(zeno_runtime_condvar_wait_timeout(gate.condvar, gate.mutex,
+                                            UINT64_MAX) ==
            ZENO_RUNTIME_SYNC_OK);
   }
   assert(zeno_runtime_mutex_unlock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
@@ -164,6 +165,30 @@ int32_t onceTask(void *opaque) noexcept {
   assert(zeno_runtime_once_call(context->once, runOnce, context->runs) ==
          ZENO_RUNTIME_SYNC_OK);
   return 0;
+}
+
+void reenterOnce(void *opaque) noexcept {
+  auto *context = static_cast<OnceContext *>(opaque);
+  assert(zeno_runtime_once_call(context->once, runOnce, context->runs) ==
+         ZENO_RUNTIME_SYNC_BUSY);
+  runOnce(context->runs);
+}
+
+void testOnceReentry() {
+  zeno_runtime_once *once = nullptr;
+  zeno_runtime_atomic_u64 runs{};
+  zeno_runtime_atomic_u64_init(&runs, 0);
+  assert(zeno_runtime_once_create(&once) == ZENO_RUNTIME_SYNC_OK);
+  OnceContext context{once, &runs};
+  assert(zeno_runtime_once_call(once, reenterOnce, &context) ==
+         ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_once_call(once, runOnce, &runs) == ZENO_RUNTIME_SYNC_OK);
+  uint64_t value = 0;
+  assert(zeno_runtime_atomic_u64_load(
+             &runs, ZENO_RUNTIME_MEMORY_ORDER_ACQUIRE, &value) ==
+         ZENO_RUNTIME_SYNC_OK);
+  assert(value == 1);
+  assert(zeno_runtime_once_destroy(once) == ZENO_RUNTIME_SYNC_OK);
 }
 
 void testOnceContention() {
@@ -256,6 +281,7 @@ void testStatusValidation() {
   zeno_runtime_mutex *mutex = nullptr;
   assert(zeno_runtime_mutex_create(&mutex) == ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_mutex_lock(mutex) == ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_mutex_lock(mutex) == ZENO_RUNTIME_SYNC_BUSY);
   assert(zeno_runtime_mutex_try_lock(mutex) == ZENO_RUNTIME_SYNC_BUSY);
   assert(zeno_runtime_mutex_destroy(mutex) == ZENO_RUNTIME_SYNC_BUSY);
   assert(zeno_runtime_mutex_unlock(mutex) == ZENO_RUNTIME_SYNC_OK);
@@ -308,6 +334,7 @@ int main() {
   testStatusValidation();
   testConcurrentCounters();
   testCondvarAndJoinTimeout();
+  testOnceReentry();
   testOnceContention();
   testCancellation();
   testDetachLifecycle();

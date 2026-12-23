@@ -22,6 +22,11 @@ set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+# The unoptimized seed can exhaust Darwin's default main-thread stack.
+if [[ "$(uname -s)" == Darwin ]]; then
+    ulimit -S -s hard
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 

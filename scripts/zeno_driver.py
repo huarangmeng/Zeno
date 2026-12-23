@@ -16,12 +16,21 @@ import time
 import tempfile
 
 
+_DIGEST_CACHE: dict[str, str] = {}
+
+
 def digest(path: Path) -> str:
+    key = str(path)
+    cached = _DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
     h = hashlib.sha256()
     with path.open("rb") as src:
         for block in iter(lambda: src.read(1024 * 1024), b""):
             h.update(block)
-    return h.hexdigest()
+    value = h.hexdigest()
+    _DIGEST_CACHE[key] = value
+    return value
 
 
 def safe_digest(path):
@@ -30,6 +39,14 @@ def safe_digest(path):
         return digest(target) if target.is_file() else None
     except OSError:
         return None
+
+
+def uncached_digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as src:
+        for block in iter(lambda: src.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 def safe_reason_text(text: str) -> str:
@@ -179,7 +196,7 @@ def receipt(action, cache, compiler, clang, runtime, target, mode, output, *sour
             if can_relink and prior.get("plan") and prior["plan"] == safe_digest(plan):
                 try:
                     if relink(Path(cache), plan, clang, target, dest, runtime):
-                        prior["digest"] = digest(dest)
+                        prior["digest"] = uncached_digest(dest)
                         atomic_write(path, json.dumps(prior).encode())
                         return "relinked"
                     reason = "relink-failed"
@@ -301,7 +318,7 @@ def relink(cache, plan, clang, target, dest, runtime):
     if not isinstance(info, dict):
         return False
     keys = info.get("objects")
-    if not isinstance(keys, list) or not 1 <= len(keys) <= 32:
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 64:
         return False
     flags = ["-O0"]
     if target:
@@ -396,15 +413,128 @@ def codegen(cache_dir, compiler, request, jobs, clang, *args):
         return single()
 
 
+def probe_units(cache_dir, compiler, clang, unit_count, *rest):
+    # Format: <flags...> -- <unitContentHash0> <unitContentHash1> ...
+    sep = rest.index("--")
+    flags = rest[:sep]
+    hashes = rest[sep + 1:]
+    cache = Path(cache_dir) if cache_dir else None
+    try:
+        identity = tool_identity(compiler, clang, "", flags, ["dev-unit-v2", int(unit_count)])
+    except OSError:
+        identity = ""
+        cache = None
+    lines = []
+    for index, content_hash in enumerate(hashes):
+        key = fingerprint([identity, index, content_hash]) if identity else ""
+        ok = False
+        if cache and len(key) == 64:
+            try:
+                blob = (cache / "objects-v1" / key).read_bytes()
+                if (len(blob) > 64
+                        and blob[:64] == hashlib.sha256(key.encode() + blob[64:]).hexdigest().encode()):
+                    ok = True
+            except OSError:
+                pass
+        lines.append(("1\t" if ok else "0\t") + key)
+    return "\n".join(lines)
+
+
+def probe_objects(cache_dir, *keys):
+    cache = Path(cache_dir) if cache_dir else None
+    lines = []
+    for key in keys:
+        ok = False
+        if (cache and isinstance(key, str) and len(key) == 64
+                and all(c in "0123456789abcdef" for c in key)):
+            try:
+                blob = (cache / "objects-v1" / key).read_bytes()
+                if (len(blob) > 64
+                        and blob[:64] == hashlib.sha256(key.encode() + blob[64:]).hexdigest().encode()):
+                    ok = True
+            except OSError:
+                pass
+        lines.append("1" if ok else "0")
+    return "\n".join(lines)
+
+
+def codegen_units(cache_dir, compiler, request, jobs, clang, manifest_path, *args):
+    """Compile only dirty native codegen units in parallel, restore cached units, and link."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache = Path(cache_dir) if cache_dir else None
+    output = args.index("-o")
+    flags = args[:output]
+    output_path = Path(args[output + 1])
+    rows = []
+    for line in Path(manifest_path).read_text().splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if parts[0] == "HIT" and len(parts) == 2:
+            rows.append(("HIT", parts[1], ""))
+        elif parts[0] == "MISS" and len(parts) == 3:
+            rows.append(("MISS", parts[1], parts[2]))
+        else:
+            raise ValueError("invalid unit manifest row")
+    count = len(rows)
+    workers = min(count, int(jobs) or min(8, os.cpu_count() or 1)) or 1
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        begin = time.monotonic_ns()
+
+        def build_unit(index):
+            kind, key, ir_path = rows[index]
+            obj = Path(tmp) / f"unit{index}.o"
+            if kind == "HIT" and cache and restore_object(cache, key, obj):
+                return obj, key, True
+            if not ir_path:
+                raise ValueError("missing ir path for unit")
+            subprocess.run([clang, "-x", "ir", ir_path, *flags, "-c", "-o", obj],
+                           check=True, stderr=subprocess.PIPE)
+            if cache and len(key) == 64:
+                try:
+                    data = obj.read_bytes()
+                    checksum = hashlib.sha256(key.encode() + data).hexdigest().encode()
+                    atomic_write(cache / "objects-v1" / key, checksum + data)
+                except OSError:
+                    pass
+            return obj, key, False
+
+        with ThreadPoolExecutor(workers) as pool:
+            groups = list(pool.map(build_unit, range(count)))
+        objects, keys, hits = zip(*groups)
+        compiled = time.monotonic_ns()
+        subprocess.run([clang, *objects, *args], check=True, stderr=subprocess.PIPE)
+        linked = time.monotonic_ns()
+        if cache and len(request) == 64:
+            plan = dict(objects=list(keys), link=fingerprint([clang, *args]))
+            try:
+                atomic_write(cache / "links-v1" / request, json.dumps(plan).encode())
+            except OSError:
+                pass
+        return (f"zeno toolchain objects={count - sum(hits)} links=1 "
+                f"reused={sum(hits)} compile_ns={compiled - begin} "
+                f"link_ns={linked - compiled}")
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "check":
             sys.stdout.write(check_facts(*sys.argv[2:]))
         elif sys.argv[1] == "codegen":
             sys.stdout.write(codegen(*sys.argv[2:]))
+        elif sys.argv[1] == "probe-objects":
+            sys.stdout.write(probe_objects(*sys.argv[2:]))
+        elif sys.argv[1] == "probe-units":
+            sys.stdout.write(probe_units(*sys.argv[2:]))
+        elif sys.argv[1] == "codegen-units":
+            sys.stdout.write(codegen_units(*sys.argv[2:]))
         else:
             sys.stdout.write(receipt(*sys.argv[1:]))
     except subprocess.CalledProcessError as exc:
+        if exc.stderr:
+            sys.stderr.buffer.write(exc.stderr)
         sys.exit(exc.returncode)
     except (OSError, ValueError):
         # Unavailable tool, unreadable input or unwritable cache: fail open.

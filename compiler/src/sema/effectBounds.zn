@@ -2,11 +2,13 @@
 // Semantic analysis: slot fact preconditions, postconditions, and bounds.
 // ============================================================================
 
-use zeno.ast.{AstArena, NodeId, noNode}
 use zeno.diag.Span
-use zeno.hir.{HirAnnotationKind, noModule}
-use zeno.sema.state.{BodyContext, FnMeta, SemaState}
-use zeno.sema.support.{containsStringValue, semaError}
+use zeno.hir.{
+    HirAnnotationKind, HirDeclId, HirExprId, HirLocalId, HirPatternId, ResolvedPackage,
+    noHirExpr, noHirLocal, noHirPattern
+}
+use zeno.sema.state.{BodyContext, ExprResult, FnMeta, SemaState, SlotFact}
+use zeno.sema.support.semaError
 
 fun extractHasSlotTokens(text: Text) -> Vec<String> {
     var tokens = Vec::<String>.withCapacity(2)
@@ -53,9 +55,8 @@ pub fun checkSlotPrecondition(
     mut state: SemaState,
     ctx: BodyContext,
     meta: FnMeta,
-    receiverName: Text,
-    argNodes: Vec<NodeId>,
-    arena: AstArena,
+    receiver: HirLocalId,
+    args: Vec<HirExprId>,
     span: Span,
 ) {
     var paramOffset: USize = 0
@@ -71,29 +72,17 @@ pub fun checkSlotPrecondition(
             let tokens = extractHasSlotTokens(annItem.arguments.at(a).view())
             for t in 0..tokens.len() {
                 let formal = tokens.at(t)
-                var actualName = String.from(formal.view())
-                var paramIndex = noModule
-                for pi in 0..meta.paramNames.len() {
+                var slot = noHirLocal
+                for pi in paramOffset..meta.paramNames.len() {
                     if meta.paramNames.at(pi).view() == formal.view() {
-                        paramIndex = pi
+                        let argIndex = pi - paramOffset
+                        if argIndex < args.len() {
+                            slot = directSlotLocal(state, args.at(argIndex))
+                        }
                         break
                     }
                 }
-                if paramIndex != noModule && paramIndex >= paramOffset {
-                    let argIndex = paramIndex - paramOffset
-                    if argIndex < argNodes.len() {
-                        let nodeId = argNodes.at(argIndex)
-                        if nodeId != noNode && nodeId < arena.exprs.len() {
-                            match arena.exprs.at(nodeId).kind {
-                                .Name(name) => {
-                                    actualName = String.from(name.name.view())
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                if !ctxHasSlotFact(ctx, receiverName, actualName.view()) {
+                if !containsSlotFact(ctx.hasSlotFacts, SlotFact { receiver: receiver, slot: slot, matchExpr: noHirExpr }) {
                     semaError(
                         mut state,
                         .ContractViolation,
@@ -106,77 +95,204 @@ pub fun checkSlotPrecondition(
         }
     }
 }
-pub fun propagateSlotPostcondition(
-    mut state: SemaState,
-    mut ctx: BodyContext,
-    meta: FnMeta,
-    receiverName: Text,
-    argNodes: Vec<NodeId>,
-    arena: AstArena,
+pub fun directSlotLocal(state: SemaState, exprId: HirExprId) -> HirLocalId {
+    if exprId != noHirExpr && state.hir.expr(exprId).kind == .Local {
+        return state.hir.expr(exprId).localId
+    }
+    return noHirLocal
+}
+
+// Only the successful extraction establishes the predicate on the bound value.
+pub fun checkedMapFindReceiver(
+    state: SemaState, package: ResolvedPackage, exprId: HirExprId,
+) -> HirLocalId {
+    if exprId == noHirExpr || state.hir.expr(exprId).kind != .Try {
+        return noHirLocal
+    }
+    return mapFindReceiver(state, package, state.hir.expr(exprId).lhs)
+}
+
+pub fun isBuiltinMap(state: SemaState, package: ResolvedPackage, id: HirDeclId) -> Bool {
+    if id >= state.hir.decls.len() {
+        return false
+    }
+    let owner = state.hir.decl(id)
+    return owner.qualifiedName.view() == "alloc.map.Map" &&
+        owner.moduleId < package.modules.len() && package.modules.at(owner.moduleId).builtin
+}
+
+pub fun mapFindReceiver(state: SemaState, package: ResolvedPackage, exprId: HirExprId) -> HirLocalId {
+    if exprId == noHirExpr {
+        return noHirLocal
+    }
+    let call = state.hir.expr(exprId)
+    if call.kind != .Call || call.callKind != .Method ||
+        call.name.view() != "find" || !isBuiltinMap(state, package, call.declId) {
+        return noHirLocal
+    }
+    return directSlotLocal(state, call.lhs)
+}
+
+pub fun refineMapFindPattern(
+    state: SemaState, package: ResolvedPackage, mut ctx: BodyContext,
+    value: HirExprId, patternId: HirPatternId,
 ) {
-    var hasSlotEnsure = false
-    for i in 0..meta.annotations.len() {
-        let annItem = meta.annotations.at(i)
-        if annItem.kind != HirAnnotationKind.Ensures {
-            continue
-        }
-        for a in 0..annItem.arguments.len() {
-            if extractHasSlotTokens(annItem.arguments.at(a).view()).len() > 0 {
-                hasSlotEnsure = true
-            }
-        }
-    }
-    if !hasSlotEnsure || receiverName.len() == 0 || argNodes.len() == 0 {
+    let receiver = mapFindReceiver(state, package, value)
+    if receiver == noHirLocal || patternId == noHirPattern {
         return
     }
-    let firstArg = arena.exprs.at(argNodes.at(0))
-    match firstArg.kind {
-        .Name(name) => {
-            ctxAddHasSlotFact(mut ctx, receiverName, name.name.view())
-        }
-        _ => {}
+    let pattern = state.hir.pattern(patternId)
+    if pattern.kind != .Variant || pattern.elements.len() != 1 ||
+        pattern.declId >= state.hir.decls.len() {
+        return
+    }
+    let decl = state.hir.decl(pattern.declId)
+    if pattern.variantIndex >= decl.variants.len() ||
+        decl.variants.at(pattern.variantIndex).name.view() != "Some" {
+        return
+    }
+    let payload = state.hir.pattern(pattern.elements.at(0))
+    if payload.kind == .Binding {
+        ctxAddHasSlotFact(mut ctx, receiver, payload.localId)
     }
 }
-pub fun parseSlotFactReceiver(arena: AstArena, nodeId: NodeId) -> String {
-    if nodeId == noNode {
-        return String.empty()
+
+pub fun refineSlotCondition(
+    state: SemaState, package: ResolvedPackage, mut ctx: BodyContext,
+    exprId: HirExprId, truth: Bool,
+) {
+    if exprId == noHirExpr {
+        return
     }
-    let expression = arena.exprs.at(nodeId)
-    match expression.kind {
-        .Try(operand) => return parseSlotFactReceiver(arena, operand.operand)
-        .Call(call) => {
-            let callee = arena.exprs.at(call.callee)
-            match callee.kind {
-        .Field(field) => {
-                    if field.name.name.view() == "find" {
-                        let object = arena.exprs.at(field.object)
-                        match object.kind {
-                            .Name(name) => return String.from(name.name.view())
-                            _ => {}
-                        }
-                    }
+    let expr = state.hir.expr(exprId)
+    if expr.kind == .Unary && expr.unaryOp == .LogicalNot {
+        refineSlotCondition(state, package, mut ctx, expr.lhs, !truth)
+    } else if expr.kind == .Binary {
+        var i = ctx.slotConditionEdges.len()
+        while i > 0 {
+            i -= 1
+            let edges = ctx.slotConditionEdges.at(i)
+            if edges.expr == exprId {
+                let facts = if truth { copySlotFacts(edges.whenTrue) } else { copySlotFacts(edges.whenFalse) }
+                for j in 0..facts.len() {
+                    let fact = facts.at(j)
+                    addSlotFact(mut ctx, fact)
                 }
-                _ => {}
+                break
             }
         }
-        _ => {}
+    } else if truth {
+        if expr.kind == .IsPattern {
+            refineMapFindPattern(state, package, mut ctx, expr.lhs, expr.patternId)
+        } else if expr.kind == .Call && expr.callKind == .Method && expr.args.len() == 1 &&
+            expr.name.view() == "hasSlot" && isBuiltinMap(state, package, expr.declId) {
+            ctxAddHasSlotFact(mut ctx, directSlotLocal(state, expr.lhs),
+                directSlotLocal(state, expr.args.at(0)))
+        }
     }
-    return String.empty()
 }
-pub fun ctxAddHasSlotFact(mut ctx: BodyContext, receiverName: Text, slotName: Text) {
-    if receiverName.len() == 0 || slotName.len() == 0 {
+
+pub fun snapshotSlotFacts(ctx: BodyContext) -> Vec<SlotFact> {
+    return copySlotFacts(ctx.hasSlotFacts)
+}
+
+pub fun copySlotFacts(source: Vec<SlotFact>) -> Vec<SlotFact> {
+    var facts = Vec::<SlotFact>.withCapacity(source.len())
+    for i in 0..source.len() {
+        facts.push(source.at(i))
+    }
+    return move facts
+}
+
+pub fun intersectSlotFacts(mut ctx: BodyContext, other: Vec<SlotFact>) {
+    var i = ctx.hasSlotFacts.len()
+    while i > 0 {
+        i -= 1
+        let fact = ctx.hasSlotFacts.at(i)
+        if !containsSlotFact(other, fact) {
+            let _ = ctx.hasSlotFacts.removeAt(i)
+        }
+    }
+}
+
+fun invalidateSlotLocal(mut ctx: BodyContext, local: HirLocalId) {
+    if local == noHirLocal {
         return
     }
-    var fact = String.from(receiverName)
-    fact.pushChar(':')
-    fact.push(slotName)
-    if !containsStringValue(ctx.hasSlotFacts, fact.view()) {
-        ctx.hasSlotFacts.push(move fact)
+    var i = ctx.hasSlotFacts.len()
+    while i > 0 {
+        i -= 1
+        let fact = ctx.hasSlotFacts.at(i)
+        if fact.receiver == local || fact.slot == local {
+            let _ = ctx.hasSlotFacts.removeAt(i)
+        }
     }
 }
-pub fun ctxHasSlotFact(ctx: BodyContext, receiverName: Text, slotName: Text) -> Bool {
-    var fact = String.from(receiverName)
-    fact.pushChar(':')
-    fact.push(slotName)
-    return containsStringValue(ctx.hasSlotFacts, fact.view())
+
+pub fun invalidateSlotPlace(mut ctx: BodyContext, place: ExprResult) {
+    let local = place.placeLocal
+    invalidateSlotLocal(mut ctx, local)
+    if local < ctx.locals.len() {
+        let typeId = ctx.locals.at(local).typeId
+        // A mutable alias of an entire Map or MapSlot can change its identity.
+        // A loan of a different type, such as Map.atMut's element, cannot.
+        let source = place.borrowLocal
+        if source < ctx.locals.len() && ctx.locals.at(source).typeId == typeId {
+            invalidateSlotLocal(mut ctx, source)
+        }
+        for i in 0..place.otherBorrowSources.len() {
+            let other = place.otherBorrowSources.at(i).localId
+            if other < ctx.locals.len() && ctx.locals.at(other).typeId == typeId {
+                invalidateSlotLocal(mut ctx, other)
+            }
+        }
+    }
+}
+
+pub fun ctxAddHasSlotFact(mut ctx: BodyContext, receiver: HirLocalId, slot: HirLocalId) {
+    if receiver != noHirLocal && slot != noHirLocal {
+        addSlotFact(mut ctx, SlotFact { receiver: receiver, slot: slot, matchExpr: noHirExpr })
+    }
+}
+
+fun addSlotFact(mut ctx: BodyContext, fact: SlotFact) {
+    if !containsSlotFact(ctx.hasSlotFacts, fact) {
+        ctx.hasSlotFacts.push(fact)
+    }
+}
+
+// A match has already evaluated find(). Track whether its receiver can still
+// validate the cached result, independently of the bindings in individual arms.
+pub fun enterSlotMatch(mut ctx: BodyContext, receiver: HirLocalId, value: HirExprId) {
+    if receiver != noHirLocal {
+        addSlotFact(mut ctx, SlotFact { receiver: receiver, slot: noHirLocal, matchExpr: value })
+    }
+}
+
+pub fun canRefineSlotMatch(ctx: BodyContext, receiver: HirLocalId, value: HirExprId) -> Bool {
+    return receiver != noHirLocal &&
+        containsSlotFact(ctx.hasSlotFacts, SlotFact { receiver: receiver, slot: noHirLocal, matchExpr: value })
+}
+
+pub fun leaveSlotMatch(mut ctx: BodyContext, value: HirExprId) {
+    if value == noHirExpr {
+        return
+    }
+    var i = ctx.hasSlotFacts.len()
+    while i > 0 {
+        i -= 1
+        if ctx.hasSlotFacts.at(i).matchExpr == value {
+            let _ = ctx.hasSlotFacts.removeAt(i)
+        }
+    }
+}
+
+fun containsSlotFact(facts: Vec<SlotFact>, expected: SlotFact) -> Bool {
+    for i in 0..facts.len() {
+        let fact = facts.at(i)
+        if fact.receiver == expected.receiver && fact.slot == expected.slot && fact.matchExpr == expected.matchExpr {
+            return true
+        }
+    }
+    return false
 }

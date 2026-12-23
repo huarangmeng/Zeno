@@ -1,0 +1,1480 @@
+//! Dev multi-unit codegen planner & query-to-backend bridge (P1.2 + P1.3):
+//! Computes stable unit content hashes from canonical query rows, probes the
+//! object cache, and materializes only dirty codegen units on demand.
+
+use zeno.backend.codegenUnits.{codegenUnitForHirFn, codegenUnitForKey}
+use zeno.backend.link.probeUnitCacheKeys
+use zeno.cli.options.CliOptions
+use zeno.diag.Diagnostic
+use zeno.driver.queryEngine.{
+    CachedBodyRow, CachedInstanceRow, CachedMirRow, CachedUnitRow, QuerySession, StringIndexTable,
+    StringValueTable, bodyUnitFingerprint, cloneCachedInstanceRow, instanceUnitFingerprint,
+    isStructuralComparisonTrait, sortStringsInPlace,
+}
+use zeno.hir.{
+    HirAbi, HirAnnotation, HirDecl, HirDeclId, HirDeclKind, HirExampleEntry, HirExprId,
+    HirFieldDecl, HirFnId, HirGenericArg, HirGenericArgKind, HirGenericParam, HirModule,
+    HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, HirVariantDecl, HirViewKind,
+    ModuleId, PublicApiItem, ResolvedPackage, emptySemaTimings, hirCanonicalTypeText, noHirDecl,
+    noHirExpr, noHirFn, noHirType,
+}
+use zeno.manifest.zeroSpan
+use zeno.sema.comparisonEffects.recordResolvedCallEffects
+use zeno.sema.expr.materializePendingBodyByFnId
+use zeno.sema.mono.processMonomorphizationQueue
+use zeno.sema.state.{
+    BodyReuse, FnMeta, MemberDeclInfo, MethodInfo, MonoRequest, PendingBody, PendingConst,
+    SemaState,
+}
+use zeno.sema.support.enqueueMonoRequest
+use zeno.sema.types.{
+    arrayHirTypeId, dynHirTypeId, internHirType, makeNamedType, makeTypeShell, primitiveHirTypeId,
+    tupleHirTypeId,
+}
+use zeno.stableId.Digest256
+
+const noIdx: USize = 18446744073709551615
+
+// ============================================================================
+// Part 1: Canonical type string parser (inverse of hirCanonicalTypeText)
+// ============================================================================
+
+fun parseU64Simple(text: Text) -> Option<U64> {
+    if text.len() == 0 || text.len() > 20 {
+        return None
+    }
+    var acc: U64 = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        acc = acc * 10 + ((b - 48) as U64)
+    }
+    return Some(acc)
+}
+
+fun parseI64Simple(text: Text) -> Option<I64> {
+    if text.len() == 0 {
+        return None
+    }
+    var negative = false
+    var start: USize = 0
+    if text.byteAt(0) == 45 {
+        negative = true
+        start = 1
+    }
+    if start >= text.len() {
+        return None
+    }
+    match parseU64Simple(text.dropFirst(start)) {
+        Some(mag) => {
+            if negative {
+                return Some(0 -% (mag as I64))
+            }
+            return Some(mag as I64)
+        }
+        None => return None
+    }
+}
+
+fun tryConsumeConstStringArg(text: Text, start: USize) -> Option<USize> {
+    // Format: "<len>#<len bytes>"
+    var pos = start
+    while pos < text.len() {
+        let b = text.byteAt(pos)
+        if b >= 48 && b <= 57 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos == start || pos >= text.len() || text.byteAt(pos) != 35 {
+        return None
+    }
+    match parseU64Simple(text.slice(start, pos)) {
+        Some(byteLen) => {
+            let payloadStart = pos + 1
+            let payloadEnd = payloadStart + (byteLen as USize)
+            if payloadEnd <= text.len() {
+                return Some(payloadEnd)
+            }
+            return None
+        }
+        None => return None
+    }
+}
+
+fun splitTopLevelComma(text: Text) -> Option<Vec<Text>> {
+    var parts = Vec::<Text>.withCapacity(4)
+    if text.len() == 0 {
+        return Some(move parts)
+    }
+    var start: USize = 0
+    var pos: USize = 0
+    var angleDepth: USize = 0
+    var parenDepth: USize = 0
+    while pos < text.len() {
+        if pos == start && angleDepth == 0 && parenDepth == 0 {
+            match tryConsumeConstStringArg(text, pos) {
+                Some(endPos) => {
+                    if endPos == text.len() || text.byteAt(endPos) == 44 {
+                        parts.push(text.slice(start, endPos))
+                        if endPos == text.len() {
+                            return Some(move parts)
+                        }
+                        pos = endPos + 1
+                        start = pos
+                        continue
+                    }
+                }
+                None => {}
+            }
+        }
+        let b = text.byteAt(pos)
+        if b == 60 {
+            angleDepth += 1
+        } else if b == 62 {
+            if angleDepth == 0 {
+                return None
+            }
+            angleDepth -= 1
+        } else if b == 40 {
+            parenDepth += 1
+        } else if b == 41 {
+            if parenDepth == 0 {
+                return None
+            }
+            parenDepth -= 1
+        } else if b == 44 && angleDepth == 0 && parenDepth == 0 {
+            parts.push(text.slice(start, pos))
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if angleDepth != 0 || parenDepth != 0 {
+        return None
+    }
+    parts.push(text.dropFirst(start))
+    return Some(move parts)
+}
+
+fun findFirstAngle(text: Text) -> USize {
+    for i in 0..text.len() {
+        if text.byteAt(i) == 60 {
+            return i
+        }
+    }
+    return text.len()
+}
+
+fun findMatchingParen(text: Text, openPos: USize) -> Option<USize> {
+    var depth: USize = 0
+    var i = openPos
+    while i < text.len() {
+        let b = text.byteAt(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            if depth == 0 {
+                return None
+            }
+            depth -= 1
+            if depth == 0 {
+                return Some(i)
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+fun parsePrimitiveKind(text: Text) -> Option<HirPrimitiveKind> {
+    if text == "Unit" { return Some(.Unit) }
+    if text == "Bool" { return Some(.Bool) }
+    if text == "Char" { return Some(.Char) }
+    if text == "I8" { return Some(.I8) }
+    if text == "I16" { return Some(.I16) }
+    if text == "I32" { return Some(.I32) }
+    if text == "I64" { return Some(.I64) }
+    if text == "I128" { return Some(.I128) }
+    if text == "ISize" { return Some(.ISize) }
+    if text == "U8" { return Some(.U8) }
+    if text == "U16" { return Some(.U16) }
+    if text == "U32" { return Some(.U32) }
+    if text == "U64" { return Some(.U64) }
+    if text == "U128" { return Some(.U128) }
+    if text == "USize" { return Some(.USize) }
+    if text == "F32" { return Some(.F32) }
+    if text == "F64" { return Some(.F64) }
+    if text == "Text" { return Some(.Text) }
+    if text == "Never" { return Some(.Never) }
+    return None
+}
+
+fun parseCanonicalGenericArg(
+    mut state: SemaState,
+    defIdToDecl: StringIndexTable,
+    text: Text,
+    depth: USize,
+) -> Option<HirGenericArg> {
+    if text == "true" {
+        return Some(HirGenericArg {
+            kind: .ConstBool,
+            typeId: noHirType,
+            intValue: 0,
+            boolValue: true,
+            stringValue: String.empty(),
+        })
+    }
+    if text == "false" {
+        return Some(HirGenericArg {
+            kind: .ConstBool,
+            typeId: noHirType,
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+    }
+    match tryConsumeConstStringArg(text, 0) {
+        Some(endPos) => {
+            if endPos == text.len() {
+                var hashPos: USize = 0
+                while hashPos < text.len() && text.byteAt(hashPos) != 35 {
+                    hashPos += 1
+                }
+                if hashPos < text.len() {
+                    return Some(HirGenericArg {
+                        kind: .ConstString,
+                        typeId: noHirType,
+                        intValue: 0,
+                        boolValue: false,
+                        stringValue: String.from(text.dropFirst(hashPos + 1)),
+                    })
+                }
+            }
+        }
+        None => {}
+    }
+    match parseI64Simple(text) {
+        Some(iv) => {
+            return Some(HirGenericArg {
+                kind: .ConstInt,
+                typeId: noHirType,
+                intValue: iv,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+        None => {}
+    }
+    match parseCanonicalTypeDepth(mut state, defIdToDecl, text, depth + 1) {
+        Some(tid) => {
+            return Some(HirGenericArg {
+                kind: .Type,
+                typeId: tid,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+        None => return None
+    }
+}
+
+fun parseCanonicalTypeDepth(
+    mut state: SemaState,
+    defIdToDecl: StringIndexTable,
+    text: Text,
+    depth: USize,
+) -> Option<HirTypeId> {
+    if depth > 24 || text.len() == 0 || text == "?" || text == "_" || text == "<error>" || text == "Named?" {
+        return None
+    }
+    let span = zeroSpan(0)
+    match parsePrimitiveKind(text) {
+        Some(prim) => return Some(primitiveHirTypeId(mut state, prim, span))
+        None => {}
+    }
+    if text.startsWith("Slice<") && text.endsWith(">") {
+        let innerText = text.slice(6, text.len() - 1)
+        match parseCanonicalTypeDepth(mut state, defIdToDecl, innerText, depth + 1) {
+            Some(inner) => {
+                var ty = makeTypeShell(span, .Slice)
+                ty.innerType = inner
+                ty.viewKind = .Shared
+                ty.isCopy = true
+                return Some(internHirType(mut state, move ty))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("MutSlice<") && text.endsWith(">") {
+        let innerText = text.slice(9, text.len() - 1)
+        match parseCanonicalTypeDepth(mut state, defIdToDecl, innerText, depth + 1) {
+            Some(inner) => {
+                var ty = makeTypeShell(span, .MutSlice)
+                ty.innerType = inner
+                ty.viewKind = .Exclusive
+                ty.isCopy = false
+                return Some(internHirType(mut state, move ty))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("PtrMut<") && text.endsWith(">") {
+        let innerText = text.slice(7, text.len() - 1)
+        match parseCanonicalTypeDepth(mut state, defIdToDecl, innerText, depth + 1) {
+            Some(inner) => {
+                var ty = makeTypeShell(span, .Pointer)
+                ty.innerType = inner
+                ty.isMutable = true
+                ty.isCopy = true
+                return Some(internHirType(mut state, move ty))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("Ptr<") && text.endsWith(">") {
+        let innerText = text.slice(4, text.len() - 1)
+        match parseCanonicalTypeDepth(mut state, defIdToDecl, innerText, depth + 1) {
+            Some(inner) => {
+                var ty = makeTypeShell(span, .Pointer)
+                ty.innerType = inner
+                ty.isMutable = false
+                ty.isCopy = true
+                return Some(internHirType(mut state, move ty))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("Array<") && text.endsWith(">") {
+        let inner = text.slice(6, text.len() - 1)
+        match splitTopLevelComma(inner) {
+            Some(parts) => {
+                if parts.len() != 2 {
+                    return None
+                }
+                match parseCanonicalTypeDepth(mut state, defIdToDecl, parts.at(0), depth + 1) {
+                    Some(elemTy) => {
+                        match parseU64Simple(parts.at(1)) {
+                            Some(arrLen) => return Some(arrayHirTypeId(mut state, elemTy, arrLen, span))
+                            None => return None
+                        }
+                    }
+                    None => return None
+                }
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("(") && text.endsWith(")") {
+        let inner = text.slice(1, text.len() - 1)
+        match splitTopLevelComma(inner) {
+            Some(parts) => {
+                var elems = Vec::<HirTypeId>.withCapacity(parts.len())
+                for i in 0..parts.len() {
+                    match parseCanonicalTypeDepth(mut state, defIdToDecl, parts.at(i), depth + 1) {
+                        Some(et) => elems.push(et)
+                        None => return None
+                    }
+                }
+                return Some(tupleHirTypeId(mut state, elems, span))
+            }
+            None => return None
+        }
+    }
+    if text.startsWith("Fn(") {
+        match findMatchingParen(text, 2) {
+            Some(closePos) => {
+                let paramInner = text.slice(3, closePos)
+                let after = text.dropFirst(closePos + 1)
+                if !after.startsWith("->") {
+                    return None
+                }
+                var retText = after.dropFirst(2)
+                var retMode = HirReturnMode.Owned
+                if retText.startsWith("mut ") {
+                    retMode = .MutableBorrow
+                    retText = retText.dropFirst(4)
+                } else if retText.startsWith("ref ") {
+                    retMode = .SharedBorrow
+                    retText = retText.dropFirst(4)
+                }
+                var params = Vec::<HirTypeId>.withCapacity(4)
+                match splitTopLevelComma(paramInner) {
+                    Some(parts) => {
+                        for i in 0..parts.len() {
+                            match parseCanonicalTypeDepth(mut state, defIdToDecl, parts.at(i), depth + 1) {
+                                Some(pt) => params.push(pt)
+                                None => return None
+                            }
+                        }
+                    }
+                    None => return None
+                }
+                match parseCanonicalTypeDepth(mut state, defIdToDecl, retText, depth + 1) {
+                    Some(retTy) => {
+                        var ty = makeTypeShell(span, .Function)
+                        ty.elements = move params
+                        ty.innerType = retTy
+                        ty.returnMode = retMode
+                        ty.isCopy = false
+                        return Some(internHirType(mut state, move ty))
+                    }
+                    None => return None
+                }
+            }
+            None => return None
+        }
+    }
+    var isDyn = false
+    var body = text
+    if text.startsWith("dyn ") {
+        isDyn = true
+        body = text.dropFirst(4)
+    }
+    let anglePos = findFirstAngle(body)
+    let baseName = body.slice(0, anglePos)
+    let declId = defIdToDecl.get(baseName)
+    if declId == noIdx || declId >= state.hir.decls.len() {
+        return None
+    }
+    var args = Vec::<HirGenericArg>.withCapacity(2)
+    if anglePos < body.len() {
+        if !body.endsWith(">") {
+            return None
+        }
+        let argInner = body.slice(anglePos + 1, body.len() - 1)
+        match splitTopLevelComma(argInner) {
+            Some(parts) => {
+                for i in 0..parts.len() {
+                    match parseCanonicalGenericArg(mut state, defIdToDecl, parts.at(i), depth + 1) {
+                        Some(ga) => args.push(move ga)
+                        None => return None
+                    }
+                }
+            }
+            None => return None
+        }
+    }
+    if isDyn {
+        return Some(dynHirTypeId(mut state, declId, args, span))
+    }
+    return Some(makeNamedType(mut state, declId, args, span))
+}
+
+pub fun parseCanonicalTypeToHir(
+    mut state: SemaState,
+    defIdToDecl: StringIndexTable,
+    text: Text,
+) -> Option<HirTypeId> {
+    return parseCanonicalTypeDepth(mut state, defIdToDecl, text, 0)
+}
+
+// ============================================================================
+// Part 2: Dev multi-unit reachability, unified hashing, and dirty materialization
+// ============================================================================
+
+pub struct DevUnitPlan {
+    pub unitCount: USize
+    pub unitContentHashes: Vec<String>
+    pub hits: Vec<Bool>
+    pub objectKeys: Vec<String>
+    pub dirtyUnitIds: Vec<USize>
+    pub reachableNonGen: Vec<Bool>
+    pub reachableInstSet: StringIndexTable
+    pub reachableInstIds: Vec<String>
+    pub liveMonoByInstId: StringIndexTable
+    pub mirRows: Vec<CachedMirRow>
+    pub unitRows: Vec<CachedUnitRow>
+    pub lowerMask: Vec<Bool>
+    pub reachableMask: Vec<Bool>
+}
+
+fun isRootBaseFn(state: SemaState, baseFnId: HirFnId) -> Bool {
+    if baseFnId == noIdx || baseFnId >= state.fnMetas.len() {
+        return false
+    }
+    let meta = state.fnMetas.at(baseFnId)
+    if meta.isDestroy {
+        return true
+    }
+    if meta.interfaceDecl != noHirDecl && meta.interfaceDecl < state.hir.decls.len() {
+        let ifaceName = state.hir.decls.at(meta.interfaceDecl).qualifiedName.view()
+        if isStructuralComparisonTrait(ifaceName) {
+            return true
+        }
+    }
+    return false
+}
+
+fun enqueueNonGen(
+    fnId: HirFnId,
+    stableCount: USize,
+    mut reachableNonGen: Vec<Bool>,
+    mut fnQueue: Vec<HirFnId>,
+) {
+    if fnId < stableCount && !reachableNonGen.at(fnId) {
+        let _ = reachableNonGen.replaceAt(fnId, true)
+        fnQueue.push(fnId)
+    }
+}
+
+fun enqueueClosure(
+    fnId: HirFnId,
+    mut reachableClosure: Vec<Bool>,
+    mut fnQueue: Vec<HirFnId>,
+) {
+    if fnId < reachableClosure.len() && !reachableClosure.at(fnId) {
+        let _ = reachableClosure.replaceAt(fnId, true)
+        fnQueue.push(fnId)
+    }
+}
+
+fun enqueueInst(
+    instId: Text,
+    mut reachableInstSet: StringIndexTable,
+    mut reachableInstIds: Vec<String>,
+) {
+    if instId.len() == 0 {
+        return
+    }
+    let nextIdx = reachableInstIds.len()
+    if reachableInstSet.insert(instId, nextIdx) {
+        reachableInstIds.push(String.from(instId))
+    }
+}
+
+fun isClosureDefId(defId: Text) -> Bool {
+    return defId.contains("::closure#")
+}
+
+pub fun planDevCodegenUnits(
+    mut session: QuerySession,
+    state: SemaState,
+    package: ResolvedPackage,
+    options: CliOptions,
+    unitCount: USize,
+    driver: Text,
+    cache: Text,
+    clangPath: Text,
+    triple: Text,
+) -> DevUnitPlan {
+    let stableCount = state.bodyReuse.len()
+    let totalFns = state.hir.functions.len()
+
+    // 1. Index live monomorphized instances and closures.
+    var liveMonoByInstId = StringIndexTable.new(state.monoQueue.len() + 16)
+    for q in 0..state.monoQueue.len() {
+        if q < state.monoFnIds.len() {
+            let mFn = state.monoFnIds.at(q)
+            if mFn != noHirFn && mFn < state.fnMetas.len() {
+                let iid = state.fnMetas.at(mFn).instanceId.view()
+                if iid.len() > 0 {
+                    let _ = liveMonoByInstId.insert(iid, q)
+                }
+            }
+        }
+    }
+    var closureFnIds = Vec::<HirFnId>.withCapacity(8)
+    for fnId in stableCount..totalFns {
+        if fnId < state.fnMetas.len() && isClosureDefId(state.fnMetas.at(fnId).defId.view()) {
+            closureFnIds.push(fnId)
+        }
+    }
+
+    // 2. Reachability BFS matching backend/reachability.zn roots, traversing both
+    // live FnMeta edges and restored CachedBodyRow/CachedInstanceRow edges.
+    var reachableNonGen = Vec::<Bool>.withCapacity(stableCount)
+    for _ in 0..stableCount {
+        reachableNonGen.push(false)
+    }
+    var reachableClosure = Vec::<Bool>.withCapacity(totalFns)
+    for _ in 0..totalFns {
+        reachableClosure.push(false)
+    }
+    var fnQueue = Vec::<HirFnId>.withCapacity(stableCount)
+    var reachableInstSet = StringIndexTable.new(state.monoQueue.len() + session.cachedInstances.len() + 16)
+    var reachableInstIds = Vec::<String>.withCapacity(state.monoQueue.len() + 32)
+    var liveInstRows = Vec::<CachedInstanceRow>.withCapacity(state.monoQueue.len() + 16)
+    var liveInstRowByInstId = StringIndexTable.new(state.monoQueue.len() + 16)
+
+    let hasEntry = state.hir.hasEntryFn && state.hir.entryFnId < totalFns
+    for fnId in 0..stableCount {
+        let f = state.hir.function(fnId)
+        if state.fnMetas.at(fnId).genericParams.len() > 0 || f.isInterfaceMethod {
+            continue
+        }
+        if !hasEntry || f.hasExportedSymbol || f.isDestroy {
+            enqueueNonGen(fnId, stableCount, mut reachableNonGen, mut fnQueue)
+        }
+    }
+    if hasEntry {
+        enqueueNonGen(state.hir.entryFnId, stableCount, mut reachableNonGen, mut fnQueue)
+    }
+    if state.hir.panicHandler != noHirFn {
+        enqueueNonGen(state.hir.panicHandler, stableCount, mut reachableNonGen, mut fnQueue)
+    }
+    if state.hir.oomHandler != noHirFn {
+        enqueueNonGen(state.hir.oomHandler, stableCount, mut reachableNonGen, mut fnQueue)
+    }
+    for i in 0..state.hir.impls.len() {
+        let rec = state.hir.impls.at(i)
+        if rec.hasInterface {
+            for m in 0..rec.methods.len() {
+                let mFn = rec.methods.at(m)
+                if mFn < stableCount && state.fnMetas.at(mFn).genericParams.len() == 0 {
+                    enqueueNonGen(mFn, stableCount, mut reachableNonGen, mut fnQueue)
+                }
+            }
+        }
+    }
+    for i in 0..state.hir.typeComparisons.len() {
+        let tcFn = state.hir.typeComparisons.at(i).fnId
+        if tcFn < stableCount {
+            enqueueNonGen(tcFn, stableCount, mut reachableNonGen, mut fnQueue)
+        } else if tcFn < state.fnMetas.len() {
+            enqueueInst(state.fnMetas.at(tcFn).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+        }
+    }
+    for i in 0..state.hir.typeDestructors.len() {
+        let tdFn = state.hir.typeDestructors.at(i).fnId
+        if tdFn < stableCount {
+            enqueueNonGen(tdFn, stableCount, mut reachableNonGen, mut fnQueue)
+        } else if tdFn < state.fnMetas.len() {
+            enqueueInst(state.fnMetas.at(tdFn).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+        }
+    }
+    for q in 0..state.monoQueue.len() {
+        if q < state.monoFnIds.len() && state.monoFnIds.at(q) != noHirFn {
+            if isRootBaseFn(state, state.monoQueue.at(q).fnId) {
+                let mFn = state.monoFnIds.at(q)
+                if mFn < state.fnMetas.len() {
+                    enqueueInst(state.fnMetas.at(mFn).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+                }
+            }
+        }
+    }
+    for ci in 0..session.cachedInstances.len() {
+        if !session.cachedInstValid.at(ci) {
+            continue
+        }
+        let baseDef = session.cachedInstances.at(ci).baseDefId.view()
+        let baseFnId = session.defIdToFn.get(baseDef)
+        if isRootBaseFn(state, baseFnId) {
+            enqueueInst(session.cachedInstances.at(ci).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+        }
+    }
+
+    var fnCursor: USize = 0
+    var instCursor: USize = 0
+    while fnCursor < fnQueue.len() || instCursor < reachableInstIds.len() {
+        while fnCursor < fnQueue.len() {
+            let fnId = fnQueue.at(fnCursor)
+            fnCursor += 1
+            if fnId < stableCount && state.bodyReuse.at(fnId) == BodyReuse.Restored {
+                let rowIdx = session.restoredBodyRowOfFn.at(fnId)
+                if rowIdx != noIdx && rowIdx < session.cachedBodies.len() {
+                    let row = session.cachedBodies.at(rowIdx)
+                    for c in 0..row.calls.len() {
+                        let cid = session.defIdToFn.get(row.calls.at(c).view())
+                        if cid != noIdx {
+                            enqueueNonGen(cid, stableCount, mut reachableNonGen, mut fnQueue)
+                        }
+                    }
+                    for r in 0..row.refDefIds.len() {
+                        let rid = session.defIdToFn.get(row.refDefIds.at(r).view())
+                        if rid != noIdx {
+                            enqueueNonGen(rid, stableCount, mut reachableNonGen, mut fnQueue)
+                        }
+                    }
+                    for m in 0..row.depMonos.len() {
+                        enqueueInst(row.depMonos.at(m).view(), mut reachableInstSet, mut reachableInstIds)
+                    }
+                }
+                continue
+            }
+            if fnId >= state.fnMetas.len() {
+                continue
+            }
+            let meta = state.fnMetas.at(fnId)
+            for c in 0..meta.calls.len() {
+                let cid = meta.calls.at(c)
+                if cid < stableCount {
+                    enqueueNonGen(cid, stableCount, mut reachableNonGen, mut fnQueue)
+                } else if cid < state.fnMetas.len() {
+                    let cDef = state.fnMetas.at(cid).defId.view()
+                    if isClosureDefId(cDef) {
+                        enqueueClosure(cid, mut reachableClosure, mut fnQueue)
+                    } else {
+                        enqueueInst(state.fnMetas.at(cid).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+                    }
+                }
+            }
+            for r in 0..meta.depFuncRefs.len() {
+                let rid = meta.depFuncRefs.at(r)
+                if rid < stableCount {
+                    enqueueNonGen(rid, stableCount, mut reachableNonGen, mut fnQueue)
+                } else if rid < state.fnMetas.len() {
+                    let rDef = state.fnMetas.at(rid).defId.view()
+                    if isClosureDefId(rDef) {
+                        enqueueClosure(rid, mut reachableClosure, mut fnQueue)
+                    } else {
+                        enqueueInst(state.fnMetas.at(rid).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+                    }
+                }
+            }
+            for m in 0..meta.depMonoIndices.len() {
+                let qIdx = meta.depMonoIndices.at(m)
+                if qIdx < state.monoFnIds.len() {
+                    let mFn = state.monoFnIds.at(qIdx)
+                    if mFn != noHirFn && mFn < state.fnMetas.len() {
+                        enqueueInst(state.fnMetas.at(mFn).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+                    }
+                }
+            }
+            if meta.hasClosures && meta.defId.len() > 0 {
+                var prefix = String.from(meta.defId.view())
+                prefix.push("::closure#")
+                for ci in 0..closureFnIds.len() {
+                    let cFn = closureFnIds.at(ci)
+                    if state.fnMetas.at(cFn).defId.view().startsWith(prefix.view()) {
+                        enqueueClosure(cFn, mut reachableClosure, mut fnQueue)
+                    }
+                }
+            }
+        }
+        while instCursor < reachableInstIds.len() {
+            let instIdText = String.from(reachableInstIds.at(instCursor).view())
+            instCursor += 1
+            let liveQ = liveMonoByInstId.get(instIdText.view())
+            if liveQ != noIdx {
+                match session.buildInstanceRowForMono(state, package, stableCount, liveQ) {
+                    Some(row) => {
+                        for c in 0..row.calledDefIds.len() {
+                            let cid = session.defIdToFn.get(row.calledDefIds.at(c).view())
+                            if cid != noIdx {
+                                enqueueNonGen(cid, stableCount, mut reachableNonGen, mut fnQueue)
+                            }
+                        }
+                        for n in 0..row.nestedInstances.len() {
+                            enqueueInst(row.nestedInstances.at(n).view(), mut reachableInstSet, mut reachableInstIds)
+                        }
+                        let rIdx = liveInstRows.len()
+                        let _ = liveInstRowByInstId.insert(row.instanceId.view(), rIdx)
+                        liveInstRows.push(move row)
+                    }
+                    None => {}
+                }
+                continue
+            }
+            let cachedIdx = session.cachedInstIndex.get(instIdText.view())
+            if cachedIdx != noIdx && cachedIdx < session.cachedInstValid.len() && session.cachedInstValid.at(cachedIdx) {
+                let row = session.cachedInstances.at(cachedIdx)
+                for c in 0..row.calledDefIds.len() {
+                    let cid = session.defIdToFn.get(row.calledDefIds.at(c).view())
+                    if cid != noIdx {
+                        enqueueNonGen(cid, stableCount, mut reachableNonGen, mut fnQueue)
+                    }
+                }
+                for n in 0..row.nestedInstances.len() {
+                    enqueueInst(row.nestedInstances.at(n).view(), mut reachableInstSet, mut reachableInstIds)
+                }
+            }
+        }
+    }
+
+    // 3. Assign every reachable item to its stable unit and compute canonical fingerprints.
+    var unitEntries = Vec::<Vec<String>>.withCapacity(unitCount)
+    for _ in 0..unitCount {
+        unitEntries.push(Vec::<String>.withCapacity(64))
+    }
+    var mirRows = Vec::<CachedMirRow>.withCapacity(256)
+    var baseTemplateFpMemo = StringValueTable.new(64)
+    var usesStdEnv = false
+
+    for fnId in 0..stableCount {
+        if !reachableNonGen.at(fnId) {
+            continue
+        }
+        let func = state.hir.function(fnId)
+        if func.qualifiedName.view().startsWith("std.env.") {
+            usesStdEnv = true
+        }
+        if state.fnMetas.at(fnId).genericParams.len() > 0 || func.isInterfaceMethod {
+            continue
+        }
+        if !func.hasBody || func.isExtern {
+            if func.abi != HirAbi.C && !func.llvmSymbol.view().startsWith("runtime.") {
+                let sigFp = session.signatureFingerprint(state, func.defId.view())
+                var entry = String.from("S:")
+                entry.push(func.defId.view())
+                entry.push("\t")
+                entry.push(sigFp.view())
+                entry.push(":")
+                entry.push(func.llvmSymbol.view())
+                unitEntries.atMut(0).push(move entry)
+            }
+            continue
+        }
+        let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
+        match session.buildBodyRowForFn(state, package, stableCount, fnId, true) {
+            Some(row) => {
+                let fp = bodyUnitFingerprint(
+                    row,
+                    func.llvmSymbol.view(),
+                    func.hasExportedSymbol,
+                    func.exportedSymbol.view(),
+                )
+                var entry = String.from("F:")
+                entry.push(func.defId.view())
+                entry.push("\t")
+                entry.push(fp.view())
+                unitEntries.atMut(u).push(move entry)
+                mirRows.push(CachedMirRow {
+                    instanceId: String.from(func.defId.view()),
+                    inputHash: String.from(fp.view()),
+                    outputHash: move fp,
+                })
+            }
+            None => {
+                // Fallback for non-cacheable edge functions: hash body + signature directly.
+                let sigFp = session.signatureFingerprint(state, func.defId.view())
+                let bHash = session.bodyHashForFn(package, state, fnId)
+                var entry = String.from("F:")
+                entry.push(func.defId.view())
+                entry.push("\t")
+                entry.push(sigFp.view())
+                entry.push(":")
+                entry.push(bHash.view())
+                unitEntries.atMut(u).push(move entry)
+            }
+        }
+    }
+
+    for ci in 0..closureFnIds.len() {
+        let cFn = closureFnIds.at(ci)
+        if !reachableClosure.at(cFn) {
+            continue
+        }
+        let func = state.hir.function(cFn)
+        let u = codegenUnitForHirFn(state.hir, cFn, unitCount)
+        match session.buildBodyRowForFn(state, package, stableCount, cFn, true) {
+            Some(row) => {
+                let fp = bodyUnitFingerprint(row, func.llvmSymbol.view(), false, "")
+                var entry = String.from("C:")
+                entry.push(func.defId.view())
+                entry.push("\t")
+                entry.push(fp.view())
+                unitEntries.atMut(u).push(move entry)
+            }
+            None => {
+                var entry = String.from("C:")
+                entry.push(func.defId.view())
+                entry.push("\t")
+                entry.push(func.llvmSymbol.view())
+                unitEntries.atMut(u).push(move entry)
+            }
+        }
+    }
+
+    for i in 0..reachableInstIds.len() {
+        let instIdText = reachableInstIds.at(i).view()
+        var hasRow = false
+        var rowOpt: Option<CachedInstanceRow> = None
+        let liveR = liveInstRowByInstId.get(instIdText)
+        if liveR != noIdx {
+            rowOpt = Some(cloneCachedInstanceRow(liveInstRows.at(liveR)))
+            hasRow = true
+        } else {
+            let cachedIdx = session.cachedInstIndex.get(instIdText)
+            if cachedIdx != noIdx && cachedIdx < session.cachedInstValid.len() && session.cachedInstValid.at(cachedIdx) {
+                rowOpt = Some(cloneCachedInstanceRow(session.cachedInstances.at(cachedIdx)))
+                hasRow = true
+            }
+        }
+        if !hasRow {
+            continue
+        }
+        match rowOpt {
+            Some(row) => {
+                let baseFnId = session.defIdToFn.get(row.baseDefId.view())
+                let baseSigHash = session.signatureFingerprint(state, row.baseDefId.view())
+                let isShim = baseFnId != noIdx && baseFnId < state.hir.functions.len() &&
+                    (!state.hir.function(baseFnId).hasBody || state.hir.function(baseFnId).isExtern)
+                if isShim {
+                    let baseFn = state.hir.function(baseFnId)
+                    if baseFn.abi != HirAbi.C && !baseFn.llvmSymbol.view().startsWith("runtime.") {
+                        let fp = instanceUnitFingerprint(row, baseSigHash.view(), "")
+                        var entry = String.from("MS:")
+                        entry.push(row.instanceId.view())
+                        entry.push("\t")
+                        entry.push(fp.view())
+                        unitEntries.atMut(0).push(move entry)
+                    }
+                } else {
+                    var baseBodyFp = String.empty()
+                    if baseFnId != noIdx && baseFnId < state.hir.functions.len() {
+                        match baseTemplateFpMemo.get(row.baseDefId.view()) {
+                            Some(cached) => {
+                                baseBodyFp = move cached
+                            }
+                            None => {
+                                match session.buildBodyRowForFn(state, package, stableCount, baseFnId, true) {
+                                    Some(bRow) => {
+                                        let bf = state.hir.function(baseFnId)
+                                        let computed = bodyUnitFingerprint(
+                                            bRow,
+                                            bf.llvmSymbol.view(),
+                                            bf.hasExportedSymbol,
+                                            bf.exportedSymbol.view(),
+                                        )
+                                        baseTemplateFpMemo.set(row.baseDefId.view(), computed.view())
+                                        baseBodyFp = move computed
+                                    }
+                                    None => {
+                                        baseTemplateFpMemo.set(row.baseDefId.view(), row.templateBodyHash.view())
+                                        baseBodyFp = String.from(row.templateBodyHash.view())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let fp = instanceUnitFingerprint(row, baseSigHash.view(), baseBodyFp.view())
+                    let u = codegenUnitForKey(row.instanceId.view(), unitCount)
+                    var entry = String.from("M:")
+                    entry.push(row.instanceId.view())
+                    entry.push("\t")
+                    entry.push(fp.view())
+                    unitEntries.atMut(u).push(move entry)
+                    mirRows.push(CachedMirRow {
+                        instanceId: String.from(row.instanceId.view()),
+                        inputHash: String.from(fp.view()),
+                        outputHash: move fp,
+                    })
+                }
+            }
+            None => {}
+        }
+    }
+
+    // 4. Unit 0 global items: entry wrapper, std.env init, static globals, and vtables.
+    var entryRow = String.from("G:entry\t")
+    if hasEntry {
+        let ef = state.hir.function(state.hir.entryFnId)
+        entryRow.push(ef.defId.view())
+        entryRow.push("|")
+        entryRow.push(ef.llvmSymbol.view())
+        entryRow.push("|")
+        entryRow.push(session.signatureFingerprint(state, ef.defId.view()).view())
+    }
+    entryRow.push("|env=")
+    entryRow.push(if usesStdEnv { "1" } else { "0" })
+    unitEntries.atMut(0).push(move entryRow)
+
+    for di in 0..state.hir.decls.len() {
+        let decl = state.hir.decls.at(di)
+        if decl.kind != HirDeclKind.Static {
+            continue
+        }
+        var sRow = String.from("G:static:")
+        sRow.push(decl.defId.view())
+        sRow.push("\t")
+        sRow.push(session.constFingerprint(package, state, decl.defId.view()).view())
+        sRow.push("|")
+        sRow.push(hirCanonicalTypeText(state.hir, decl.targetType).view())
+        if decl.targetType != noHirType && decl.targetType < state.hir.types.len() {
+            let td = state.hir.types.at(decl.targetType).declId
+            if td != noHirDecl && td < state.hir.decls.len() {
+                sRow.push("|")
+                sRow.push(session.layoutFingerprint(state, state.hir.decls.at(td).defId.view()).view())
+            }
+        }
+        unitEntries.atMut(0).push(move sRow)
+    }
+
+    for ii in 0..state.hir.impls.len() {
+        let rec = state.hir.impls.at(ii)
+        if !rec.hasInterface || rec.methods.len() == 0 {
+            continue
+        }
+        var vRow = String.from("G:vtable:")
+        if rec.targetDecl < state.hir.decls.len() {
+            vRow.push(state.hir.decls.at(rec.targetDecl).defId.view())
+        }
+        vRow.push("::")
+        if rec.interfaceDecl < state.hir.decls.len() {
+            vRow.push(state.hir.decls.at(rec.interfaceDecl).defId.view())
+        }
+        vRow.push("::")
+        vRow.push(hirCanonicalTypeText(state.hir, rec.targetType).view())
+        vRow.push("\t")
+        for m in 0..rec.methods.len() {
+            if m != 0 {
+                vRow.push(",")
+            }
+            let mFn = rec.methods.at(m)
+            if mFn < state.hir.functions.len() {
+                let mf = state.hir.function(mFn)
+                vRow.push(mf.defId.view())
+                vRow.push("=")
+                vRow.push(mf.llvmSymbol.view())
+            }
+        }
+        unitEntries.atMut(0).push(move vRow)
+    }
+
+    // 5. Compute deterministic unitContentHashes[0..unitCount-1].
+    var panicDesc = String.empty()
+    if state.hir.panicHandler != noHirFn && state.hir.panicHandler < state.hir.functions.len() {
+        let pf = state.hir.function(state.hir.panicHandler)
+        panicDesc.push(pf.defId.view())
+        panicDesc.push("|")
+        panicDesc.push(pf.llvmSymbol.view())
+        panicDesc.push("|")
+        panicDesc.push(session.signatureFingerprint(state, pf.defId.view()).view())
+    }
+    var oomDesc = String.empty()
+    if state.hir.oomHandler != noHirFn && state.hir.oomHandler < state.hir.functions.len() {
+        let of = state.hir.function(state.hir.oomHandler)
+        oomDesc.push(of.defId.view())
+        oomDesc.push("|")
+        oomDesc.push(of.llvmSymbol.view())
+        oomDesc.push("|")
+        oomDesc.push(session.signatureFingerprint(state, of.defId.view()).view())
+    }
+    var unitContentHashes = Vec::<String>.withCapacity(unitCount)
+    for u in 0..unitCount {
+        var entriesMut = unitEntries.atMut(u)
+        sortStringsInPlace(mut entriesMut)
+        var d = Digest256.new()
+        d.updateField("ZENO_UNIT_V2")
+        d.updateU64(u as U64)
+        d.updateU64(unitCount as U64)
+        d.updateField(session.envFingerprint.view())
+        d.updateField(panicDesc.view())
+        d.updateField(oomDesc.view())
+        let entries = unitEntries.at(u)
+        d.updateU64(entries.len() as U64)
+        for ei in 0..entries.len() {
+            d.updateField(entries.at(ei).view())
+        }
+        unitContentHashes.push(d.finishHex())
+    }
+
+    // 6. Probe objects-v1 for each unit content hash.
+    let probe = probeUnitCacheKeys(options, driver, cache, clangPath, triple, unitContentHashes)
+    var dirtyUnitIds = Vec::<USize>.withCapacity(unitCount)
+    var unitRows = Vec::<CachedUnitRow>.withCapacity(unitCount)
+    for u in 0..unitCount {
+        if !probe.hits.at(u) {
+            dirtyUnitIds.push(u)
+        }
+        unitRows.push(CachedUnitRow {
+            unitId: u,
+            unitInputHash: String.from(unitContentHashes.at(u).view()),
+            objectKey: String.from(probe.objectKeys.at(u).view()),
+        })
+    }
+
+    return DevUnitPlan {
+        unitCount: unitCount,
+        unitContentHashes: move unitContentHashes,
+        hits: move probe.hits,
+        objectKeys: move probe.objectKeys,
+        dirtyUnitIds: move dirtyUnitIds,
+        reachableNonGen: move reachableNonGen,
+        reachableInstSet: move reachableInstSet,
+        reachableInstIds: move reachableInstIds,
+        liveMonoByInstId: move liveMonoByInstId,
+        mirRows: move mirRows,
+        unitRows: move unitRows,
+        lowerMask: Vec::<Bool>.withCapacity(0),
+        reachableMask: Vec::<Bool>.withCapacity(0),
+    }
+}
+
+fun replayCachedInstance(
+    mut state: SemaState,
+    session: QuerySession,
+    row: CachedInstanceRow,
+) -> Bool {
+    let baseFnId = session.defIdToFn.get(row.baseDefId.view())
+    if baseFnId == noIdx || baseFnId >= state.fnMetas.len() {
+        return false
+    }
+    var ownerDecl = noHirDecl
+    if row.ownerDeclDefId.len() > 0 {
+        let d = session.defIdToDecl.get(row.ownerDeclDefId.view())
+        if d == noIdx {
+            return false
+        }
+        ownerDecl = d
+    }
+    var argTypes = Vec::<HirTypeId>.withCapacity(row.argTypeSpecs.len())
+    for i in 0..row.argTypeSpecs.len() {
+        match parseCanonicalTypeToHir(mut state, session.defIdToDecl, row.argTypeSpecs.at(i).view()) {
+            Some(tid) => argTypes.push(tid)
+            None => return false
+        }
+    }
+    var ownerArgTypes = Vec::<HirTypeId>.withCapacity(row.ownerArgTypeSpecs.len())
+    for i in 0..row.ownerArgTypeSpecs.len() {
+        match parseCanonicalTypeToHir(mut state, session.defIdToDecl, row.ownerArgTypeSpecs.at(i).view()) {
+            Some(tid) => ownerArgTypes.push(tid)
+            None => return false
+        }
+    }
+    var receiverType = noHirType
+    if row.receiverTypeSpec.len() > 0 {
+        match parseCanonicalTypeToHir(mut state, session.defIdToDecl, row.receiverTypeSpec.view()) {
+            Some(tid) => {
+                receiverType = tid
+            }
+            None => return false
+        }
+    }
+    let _ = enqueueMonoRequest(mut state, baseFnId, argTypes, ownerDecl, ownerArgTypes, receiverType)
+    return true
+}
+
+pub fun materializeDirtyDevUnits(
+    mut session: QuerySession,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    mut plan: DevUnitPlan,
+) {
+    if plan.dirtyUnitIds.len() == 0 {
+        return
+    }
+    let unitCount = plan.unitCount
+    var isDirty = Vec::<Bool>.withCapacity(unitCount)
+    for _ in 0..unitCount {
+        isDirty.push(false)
+    }
+    for i in 0..plan.dirtyUnitIds.len() {
+        let u = plan.dirtyUnitIds.at(i)
+        if u < unitCount {
+            let _ = isDirty.replaceAt(u, true)
+        }
+    }
+
+    let stableCount = state.bodyReuse.len()
+    // 1. Materialize restored non-generic functions belonging to dirty units.
+    for fnId in 0..stableCount {
+        if fnId >= plan.reachableNonGen.len() || !plan.reachableNonGen.at(fnId) {
+            continue
+        }
+        if state.bodyReuse.at(fnId) != BodyReuse.Restored {
+            continue
+        }
+        let f = state.hir.function(fnId)
+        if !f.hasBody || f.isExtern || f.isInterfaceMethod || state.fnMetas.at(fnId).genericParams.len() > 0 {
+            continue
+        }
+        let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
+        if u < unitCount && isDirty.at(u) {
+            let _ = materializePendingBodyByFnId(mut state, package, fnId)
+        }
+    }
+
+    // 2. Replay reachable cached generic instances belonging to dirty units
+    // (including all reachable cached bodyless builtin shims if unit 0 is dirty).
+    var fallbackNeeded = false
+    for i in 0..plan.reachableInstIds.len() {
+        let instIdText = plan.reachableInstIds.at(i).view()
+        if plan.liveMonoByInstId.get(instIdText) != noIdx {
+            continue
+        }
+        let ci = session.cachedInstIndex.get(instIdText)
+        if ci == noIdx || ci >= session.cachedInstValid.len() || !session.cachedInstValid.at(ci) {
+            continue
+        }
+        let baseDef = session.cachedInstances.at(ci).baseDefId.view()
+        let baseFnId = session.defIdToFn.get(baseDef)
+        if baseFnId == noIdx || baseFnId >= state.hir.functions.len() {
+            fallbackNeeded = true
+            continue
+        }
+        let isShim = !state.hir.function(baseFnId).hasBody || state.hir.function(baseFnId).isExtern
+        let u: USize = if isShim { 0 } else { codegenUnitForKey(instIdText, unitCount) }
+        if u < unitCount && isDirty.at(u) {
+            let rowCopy = cloneCachedInstanceRow(session.cachedInstances.at(ci))
+            if !replayCachedInstance(mut state, session, rowCopy) {
+                fallbackNeeded = true
+            }
+        }
+    }
+    if fallbackNeeded {
+        for fnId in 0..stableCount {
+            if fnId < plan.reachableNonGen.len() && plan.reachableNonGen.at(fnId) &&
+                state.bodyReuse.at(fnId) == BodyReuse.Restored {
+                let _ = materializePendingBodyByFnId(mut state, package, fnId)
+            }
+        }
+    }
+
+    // 3. Process any newly enqueued monomorphization requests (mono.zn materializes
+    // generic templates on demand as nested requests are discovered), then sync resolved calls.
+    processMonomorphizationQueue(mut state, package)
+    recordResolvedCallEffects(mut state)
+
+    // 4. Build reachableMask via transitive BFS from exact reachable roots/instances,
+    // and lowerMask (only concrete reachable functions assigned to dirty units).
+    let finalFnCount = state.hir.functions.len()
+    var reachableMask = Vec::<Bool>.withCapacity(finalFnCount)
+    var lowerMask = Vec::<Bool>.withCapacity(finalFnCount)
+    var bfsQueue = Vec::<HirFnId>.withCapacity(finalFnCount)
+    for fnId in 0..finalFnCount {
+        var isSeed = false
+        if fnId < stableCount {
+            isSeed = fnId < plan.reachableNonGen.len() && plan.reachableNonGen.at(fnId)
+        } else if fnId < state.fnMetas.len() {
+            let meta = state.fnMetas.at(fnId)
+            if isClosureDefId(meta.defId.view()) {
+                match meta.defId.view().find("::closure#") {
+                    Some(pos) => {
+                        let parentDef = meta.defId.view().slice(0, pos)
+                        let parentFn = session.defIdToFn.get(parentDef)
+                        if parentFn != noIdx && parentFn < plan.reachableNonGen.len() &&
+                            plan.reachableNonGen.at(parentFn) {
+                            isSeed = true
+                        }
+                    }
+                    None => {}
+                }
+            } else if meta.instanceId.len() > 0 && plan.reachableInstSet.get(meta.instanceId.view()) != noIdx {
+                isSeed = true
+            }
+        }
+        reachableMask.push(isSeed)
+        lowerMask.push(false)
+        if isSeed {
+            bfsQueue.push(fnId)
+        }
+    }
+    for i in 0..state.hir.typeDestructors.len() {
+        let tdFn = state.hir.typeDestructors.at(i).fnId
+        if tdFn < finalFnCount && !reachableMask.at(tdFn) {
+            let _ = reachableMask.replaceAt(tdFn, true)
+            bfsQueue.push(tdFn)
+        }
+    }
+    for i in 0..state.hir.typeComparisons.len() {
+        let tcFn = state.hir.typeComparisons.at(i).fnId
+        if tcFn < finalFnCount && !reachableMask.at(tcFn) {
+            let _ = reachableMask.replaceAt(tcFn, true)
+            bfsQueue.push(tcFn)
+        }
+    }
+    // Transitive BFS over materialized calls/refs so emitCrossUnitDeclarations and dirty units
+    // never miss any transitive callee.
+    var cursor: USize = 0
+    while cursor < bfsQueue.len() {
+        let fnId = bfsQueue.at(cursor)
+        cursor += 1
+        if fnId >= state.fnMetas.len() {
+            continue
+        }
+        let callCount = state.fnMetas.at(fnId).calls.len()
+        for c in 0..callCount {
+            let cid = state.fnMetas.at(fnId).calls.at(c)
+            if cid < finalFnCount && !reachableMask.at(cid) {
+                let _ = reachableMask.replaceAt(cid, true)
+                bfsQueue.push(cid)
+            }
+        }
+        let refCount = state.fnMetas.at(fnId).depFuncRefs.len()
+        for r in 0..refCount {
+            let rid = state.fnMetas.at(fnId).depFuncRefs.at(r)
+            if rid < finalFnCount && !reachableMask.at(rid) {
+                let _ = reachableMask.replaceAt(rid, true)
+                bfsQueue.push(rid)
+            }
+        }
+    }
+    // Ensure any newly discovered reachable body in a dirty unit is materialized.
+    var extraMaterialized = false
+    for fnId in 0..stableCount {
+        if fnId >= reachableMask.len() || !reachableMask.at(fnId) {
+            continue
+        }
+        if state.bodyReuse.at(fnId) != BodyReuse.Restored {
+            continue
+        }
+        let f = state.hir.function(fnId)
+        if !f.hasBody || f.isExtern || f.isInterfaceMethod || state.fnMetas.at(fnId).genericParams.len() > 0 {
+            continue
+        }
+        let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
+        if u < unitCount && isDirty.at(u) {
+            if materializePendingBodyByFnId(mut state, package, fnId) {
+                extraMaterialized = true
+            }
+        }
+    }
+    if extraMaterialized {
+        processMonomorphizationQueue(mut state, package)
+        recordResolvedCallEffects(mut state)
+        while reachableMask.len() < state.hir.functions.len() {
+            let newId = reachableMask.len()
+            reachableMask.push(true)
+            lowerMask.push(false)
+            bfsQueue.push(newId)
+        }
+        while cursor < bfsQueue.len() {
+            let fnId = bfsQueue.at(cursor)
+            cursor += 1
+            if fnId >= state.fnMetas.len() {
+                continue
+            }
+            for c in 0..state.fnMetas.at(fnId).calls.len() {
+                let cid = state.fnMetas.at(fnId).calls.at(c)
+                if cid < reachableMask.len() && !reachableMask.at(cid) {
+                    let _ = reachableMask.replaceAt(cid, true)
+                    bfsQueue.push(cid)
+                }
+            }
+            for r in 0..state.fnMetas.at(fnId).depFuncRefs.len() {
+                let rid = state.fnMetas.at(fnId).depFuncRefs.at(r)
+                if rid < reachableMask.len() && !reachableMask.at(rid) {
+                    let _ = reachableMask.replaceAt(rid, true)
+                    bfsQueue.push(rid)
+                }
+            }
+        }
+    }
+    let totalAfter = state.hir.functions.len()
+    for fnId in 0..totalAfter {
+        if !reachableMask.at(fnId) {
+            continue
+        }
+        let f = state.hir.function(fnId)
+        if !f.hasBody || f.isExtern || f.isInterfaceMethod {
+            continue
+        }
+        if fnId < state.fnMetas.len() && state.fnMetas.at(fnId).genericParams.len() > 0 {
+            continue
+        }
+        let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
+        if u < unitCount && isDirty.at(u) {
+            let _ = lowerMask.replaceAt(fnId, true)
+        }
+    }
+    plan.reachableMask = move reachableMask
+    plan.lowerMask = move lowerMask
+}
+
+example canonicalTypeParserRoundTrip {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    var decl = HirDecl {
+        id: noHirDecl,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        defId: String.from("demo::demo.main::struct:Boxed"),
+        name: String.from("Boxed"),
+        qualifiedName: String.from("demo.Boxed"),
+        visibility: .Public,
+        kind: .Struct,
+        fnId: noHirFn,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        fields: Vec::<HirFieldDecl>.withCapacity(0),
+        variants: Vec::<HirVariantDecl>.withCapacity(0),
+        interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        supertraits: Vec::<HirDeclId>.withCapacity(0),
+        viewKind: .None,
+        isCopy: false,
+        builtinRole: .None,
+        autoProjectValue: false,
+        layoutKind: .Auto,
+        alignBytes: 0,
+        hasDestroyFn: false,
+        destroyFnId: noHirFn,
+        targetType: noHirType,
+        initExpr: noHirExpr,
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+    }
+    let declId = hir.addDecl(move decl)
+    var typeBuckets = Vec::<Vec<USize>>.withCapacity(16)
+    for _ in 0..16 {
+        typeBuckets.push(Vec::<USize>.withCapacity(0))
+    }
+    var state = SemaState {
+        timings: emptySemaTimings(),
+        bodyReuse: Vec::<BodyReuse>.withCapacity(0),
+        recordQueryDeps: false,
+        constsLowered: false,
+        activeMethodLookups: Vec::<String>.withCapacity(0),
+        activeTraitChecks: Vec::<String>.withCapacity(0),
+        activeNameLookups: Vec::<String>.withCapacity(0),
+        activeMonoIndices: Vec::<USize>.withCapacity(0),
+        typeBuckets: move typeBuckets,
+        methodBuckets: Vec::<Vec<USize>>.withCapacity(0),
+        hir: move hir,
+        diagnostics: Vec::<Diagnostic>.withCapacity(0),
+        packageName: String.from("demo"),
+        rootPackageName: String.from("demo"),
+        rootModulePath: String.from("demo.main"),
+        profile: .Hosted,
+        buildTestHarness: false,
+        trustFfi: false,
+        trustRawMemory: false,
+        trustThreadSafety: false,
+        trustDependencyTrust: false,
+        currentModuleId: 0,
+        currentModulePath: String.from("demo.main"),
+        currentPackageName: String.from("demo"),
+        symbolDecls: Vec::<HirDeclId>.withCapacity(0),
+        symbolFns: Vec::<HirFnId>.withCapacity(0),
+        symbolTypes: Vec::<HirTypeId>.withCapacity(0),
+        symbolVariantParent: Vec::<HirDeclId>.withCapacity(0),
+        symbolVariantIndex: Vec::<USize>.withCapacity(0),
+        declModule: Vec::<ModuleId>.withCapacity(0),
+        declItem: Vec::<USize>.withCapacity(0),
+        fnMetas: Vec::<FnMeta>.withCapacity(0),
+        methods: Vec::<MethodInfo>.withCapacity(0),
+        inferredCounter: 1,
+        monoQueue: Vec::<MonoRequest>.withCapacity(0),
+        monoIndex: Vec::<USize>.withCapacity(0),
+        monoFnIds: Vec::<HirFnId>.withCapacity(0),
+        monoCallExprs: Vec::<HirExprId>.withCapacity(0),
+        monoCallTargets: Vec::<USize>.withCapacity(0),
+        apiItems: Vec::<PublicApiItem>.withCapacity(0),
+        memberDecls: Vec::<MemberDeclInfo>.withCapacity(0),
+        examples: Vec::<HirExampleEntry>.withCapacity(0),
+        pendingBodies: Vec::<PendingBody>.withCapacity(0),
+        pendingConsts: Vec::<PendingConst>.withCapacity(0),
+        uniqueFunctionNames: Vec::<String>.withCapacity(0),
+        uniqueDeclNames: Vec::<String>.withCapacity(0),
+        exampleCounter: 0,
+    }
+    var defIdToDecl = StringIndexTable.new(8)
+    let _ = defIdToDecl.insert("demo::demo.main::struct:Boxed", declId)
+
+    let samples: Array<Text, 9> = [
+        "I32",
+        "Text",
+        "Slice<U8>",
+        "MutSlice<I64>",
+        "Ptr<Bool>",
+        "PtrMut<USize>",
+        "Array<U8,16>",
+        "(I32,Text,demo::demo.main::struct:Boxed<I32,4,true,3#a,b>)",
+        "Fn(I32,Slice<U8>)->mut demo::demo.main::struct:Boxed<U64>",
+    ]
+    for i in 0..samples.len() {
+        let spec = samples[i]
+        match parseCanonicalTypeToHir(mut state, defIdToDecl, spec) {
+            Some(tid) => {
+                let rendered = hirCanonicalTypeText(state.hir, tid)
+                expect rendered.view() == spec
+            }
+            None => {
+                expect false
+            }
+        }
+    }
+}

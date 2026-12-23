@@ -1,7 +1,9 @@
 //! Black-box package tests for buffered streams, in-memory cursors, and stream copying.
 
+use alloc.string.String
+use core.alloc.{ArenaAllocator, ArenaRef}
 use core.format.{FormatError, FormatSink}
-use std.buffered.{BufReader, BufWriter, ByteCursor, copy}
+use std.buffered.{BufReader, BufWriter, ByteCursor, copy, copyWithScratch}
 use std.io.{IoError, Reader, Writer}
 
 fun bytesMatch(bytes: Bytes, expected: Text) -> Bool {
@@ -237,6 +239,74 @@ impl Writer for ScriptWriter {
         self.flushCount += 1
         return Ok(())
     }
+}
+
+struct LazyReader {
+    cursor: ByteCursor
+    initialized: Bool
+}
+
+impl Reader for LazyReader {
+    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+        if buf.len() == 0 {
+            return Ok(0)
+        }
+        if !self.initialized {
+            self.cursor.writeAll("staged data".asBytes())?
+            self.cursor.reset()
+            self.initialized = true
+        }
+        return self.cursor.read(mut buf)
+    }
+}
+
+example readerImplementationsCanStageData {
+    var reader = BufReader.withCapacity(LazyReader { cursor: ByteCursor.empty(), initialized: false }, 4)
+    var output = ByteCursor.empty()
+    expect reader.copyTo(mut output) == Ok(11)
+    expect bytesMatch(output.asBytes(), "staged data")
+    expect reader.copyTo(mut output) == Ok(0)
+}
+
+struct GrowingWriter {
+    cursor: ByteCursor
+}
+
+impl Writer for GrowingWriter {
+    fun write(mut self, data: Bytes) -> Result<USize, IoError> {
+        self.cursor.writeAll(data)?
+        return Ok(data.len())
+    }
+
+    fun flush(mut self) -> Result<Unit, IoError> {
+        return self.cursor.writeAll("!".asBytes())
+    }
+}
+
+example writerImplementationsCanAllocate {
+    var writer = BufWriter.withCapacity(GrowingWriter { cursor: ByteCursor.empty() }, 2)
+    expect writer.writeAll("a growing stream".asBytes()).isOk()
+    expect writer.flush().isOk()
+    match writer.intoInner() {
+        Ok(inner) => { expect bytesMatch(inner.cursor.asBytes(), "a growing stream!") }
+        Err(_) => { expect false }
+    }
+}
+
+example copyCanUseStackScratchWithoutTouchingStreamsOnEmptyScratch {
+    var source = ByteCursor.fromBytes("abcdef".asBytes())
+    var destination = ByteCursor.empty()
+    var zero: Array<U8, 0> = []
+    var empty = zero.viewMut()
+    expect copyWithScratch(mut source, mut destination, mut empty) == Err(IoError.InvalidInput)
+    expect source.position() == 0
+    expect destination.len() == 0
+
+    var scratch: Array<U8, 2> = [0, 0]
+    var storage = scratch.viewMut()
+    expect copyWithScratch(mut source, mut destination, mut storage) == Ok(6)
+    expect source.position() == 6
+    expect bytesMatch(destination.asBytes(), "abcdef")
 }
 
 example defaultConstructors {
@@ -582,6 +652,62 @@ example bufReaderShortReadsAndInterrupts {
     var second = String.empty()
     expect lineAccepted(reader.readLine(mut second, 32))
     expect second.view() == "second"
+}
+
+example readLineCanRetryAfterDestinationAllocationFailure {
+    match move ArenaAllocator.withCapacity(6) {
+        Ok(arena) => {
+            var output = String::<ArenaRef>.withCapacityIn(6, arena.handle())
+            output.push("pre")
+            var reader = BufReader.withCapacity(ByteCursor.fromBytes("雪\nx\n".asBytes()), 2)
+            expect lineFailedWith(reader.readLine(mut output, 16), IoError.OutOfMemory)
+            expect output.view() == "pre"
+            expect reader.buffered() >= 4
+
+            var recovered = String.from("retry: ")
+            expect lineAccepted(reader.readLine(mut recovered, 16))
+            expect recovered.view() == "retry: 雪\n"
+            expect lineAccepted(reader.readLine(mut output, 16))
+            expect output.view() == "prex\n"
+            expect lineRejectedAsEof(reader.readLine(mut output, 16))
+        }
+        Err(_) => panic("cannot create arena"),
+    }
+}
+
+example readLineCanRetryAfterSourceError {
+    var source = scriptReader("old\nabcdef\nTAIL".asBytes(), 5, false)
+    source.failAt = Some(9)
+    var reader = BufReader.withCapacity(move source, 5)
+    var line = String.empty()
+    expect lineAccepted(reader.readLine(mut line, 16))
+    expect line.view() == "old\n"
+    expect lineFailedWith(reader.readLine(mut line, 16), IoError.Other)
+    expect line.view() == "old\n"
+    expect reader.buffered() == 5
+    expect lineAccepted(reader.readLine(mut line, 16))
+    expect line.view() == "old\nabcdef\n"
+    var tail = ByteCursor.empty()
+    expect reader.copyTo(mut tail) == Ok(4)
+    expect bytesMatch(tail.asBytes(), "TAIL")
+}
+
+example readLineLimitPreservesBytesForOtherReadMethods {
+    var reader = BufReader.withCapacity(ByteCursor.fromBytes("x\nabcdef\nTAIL".asBytes()), 4)
+    var line = String.empty()
+    expect lineAccepted(reader.readLine(mut line, 16))
+    expect line.view() == "x\n"
+    expect lineFailedWith(reader.readLine(mut line, 3), IoError.LineTooLong)
+    expect line.view() == "x\n"
+
+    var prefix: Array<U8, 3> = [0, 0, 0]
+    var target = prefix.viewMut()
+    expect unitAccepted(reader.readExact(target))
+    expect bytesMatch(prefix.view(), "abc")
+
+    var remainder = ByteCursor.empty()
+    expect reader.copyTo(mut remainder) == Ok(8)
+    expect bytesMatch(remainder.asBytes(), "def\nTAIL")
 }
 
 example bufReaderReadSizesAndEof {

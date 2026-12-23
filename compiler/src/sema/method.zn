@@ -9,7 +9,7 @@ use zeno.hir.{
     noModule, noSymbol
 }
 use zeno.sema.state.SemaState
-use zeno.sema.support.methodBucket
+use zeno.sema.support.{methodBucket, recordMethodLookup}
 use zeno.sema.symbols.scopeLookupSymbol
 use zeno.sema.typeBounds.{typePatternMatches, typeSatisfiesGenericBound}
 use zeno.sema.types.{
@@ -249,14 +249,26 @@ pub fun resolveMethodForType(
     receiverType: HirTypeId,
     name: Text,
 ) -> Option<USize> {
+    return resolveMethodOnReceiver(mut state, package, receiverType, name, true)
+}
+
+pub fun resolveMethodOnReceiver(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    receiverType: HirTypeId,
+    name: Text,
+    allowProjection: Bool,
+) -> Option<USize> {
     if receiverType == noHirType || receiverType >= state.hir.types.len() {
         return None
     }
     let ty = state.hir.types.at(receiverType)
     if ty.kind == HirTypeKind.DynInterface {
+        recordMethodLookup(mut state, ty.declId, receiverType, name)
         return findMethodIndexByOwner(state, ty.declId, name, true)
     }
     let ownerDecl = methodOwnerDeclForType(state, package, receiverType)
+    recordMethodLookup(mut state, ownerDecl, receiverType, name)
     if ownerDecl != noHirDecl {
         match findMethodIndexByOwner(state, ownerDecl, name, false) {
             Some(index) => return Some(index)
@@ -345,23 +357,11 @@ pub fun resolveMethodForType(
             }
         }
     }
-    let projected = projectedInnerType(state, receiverType)
-    if projected != noHirType {
-        let projectedOwner = methodOwnerDeclForType(state, package, projected)
-        if projectedOwner != noHirDecl {
-            match findMethodIndexByOwner(state, projectedOwner, name, false) {
-                Some(index) => return Some(index)
-                None => {}
-            }
-            for i in 0..state.hir.impls.len() {
-                let record = state.hir.impls.at(i)
-                if record.targetDecl == projectedOwner && record.hasInterface && record.interfaceDecl != noHirDecl {
-                    match findInterfaceMethodInHierarchy(state, record.interfaceDecl, name, 0) {
-                        Some(index) => return Some(index)
-                        None => {}
-                    }
-                }
-            }
+    if allowProjection {
+        let projected = projectedInnerType(state, receiverType)
+        match resolveMethodOnReceiver(mut state, package, projected, name, false) {
+            Some(index) => return Some(index)
+            None => {}
         }
     }
     if name == "clone" && ty.isCopy && ty.kind != .Inferred && ty.kind != .Error {
@@ -440,64 +440,75 @@ pub fun findErrorFromFnId(
     }
     return fallback
 }
-pub fun iteratorElementType(
+pub copy struct IteratorSelection {
+    pub itemType: HirTypeId
+    pub nextFn: HirFnId
+}
+
+pub fun resolveIterator(
     mut state: SemaState,
     package: ResolvedPackage,
     iterableType: HirTypeId,
     span: Span,
-) -> HirTypeId {
+) -> IteratorSelection {
     if iterableType == noHirType || iterableType >= state.hir.types.len() {
-        return freshInferredType(mut state, span)
+        return IteratorSelection { itemType: freshInferredType(mut state, span), nextFn: noHirFn }
     }
     let ty = state.hir.types.at(iterableType)
     if ty.kind == HirTypeKind.Primitive {
-        return iterableType
+        return IteratorSelection { itemType: iterableType, nextFn: noHirFn }
     }
     if ty.kind == HirTypeKind.Array || ty.kind == HirTypeKind.Slice ||
         ty.kind == HirTypeKind.MutSlice {
-        return ty.innerType
+        return IteratorSelection { itemType: ty.innerType, nextFn: noHirFn }
     }
-    if ty.kind == HirTypeKind.Named {
-        let decl = state.hir.decls.at(ty.declId)
+    let owner = ty.declId
+    if ty.kind == HirTypeKind.Named && owner < state.hir.decls.len() {
+        let decl = state.hir.decls.at(owner)
         let role = decl.builtinRole
-        if role == HirBuiltinTypeRole.Vec || role == HirBuiltinTypeRole.Buffer ||
-            role == HirBuiltinTypeRole.Slice || role == HirBuiltinTypeRole.MutSlice {
+        if role == .Buffer {
+            return IteratorSelection { itemType: primitiveHirTypeId(mut state, .U8, span), nextFn: noHirFn }
+        }
+        if role == .Vec || role == .Slice || role == .MutSlice {
             let args = typeGenericTypeArgs(state, iterableType)
             if args.len() > 0 {
-                return args.at(0)
+                return IteratorSelection { itemType: args.at(0), nextFn: noHirFn }
             }
-        }
-        if decl.name.view() == "TextChars" {
-            return primitiveHirTypeId(mut state, .Char, span)
-        }
-        if decl.name.view() == "TextLines" || decl.name.view() == "TextSplit" {
-            return primitiveHirTypeId(mut state, .Text, span)
         }
         for i in 0..package.impls.len() {
             let implEntry = package.impls.at(i)
-            if !implEntry.hasInterface {
+            if !implEntry.hasInterface || implEntry.interfaceSymbol >= package.symbols.len() ||
+                implEntry.targetSymbol >= state.symbolDecls.len() ||
+                state.symbolDecls.at(implEntry.targetSymbol) != owner {
                 continue
             }
-            let ifaceName = package.symbols.at(implEntry.interfaceSymbol).name.view()
-            if ifaceName != "Iterator" {
+            let iface = package.symbols.at(implEntry.interfaceSymbol)
+            if iface.qualifiedName.view() != "core.traits.Iterator" ||
+                iface.moduleId >= package.modules.len() || !package.modules.at(iface.moduleId).builtin {
                 continue
             }
-            if implEntry.targetSymbol != noSymbol {
-                let targetDecl = state.symbolDecls.at(implEntry.targetSymbol)
-                if targetDecl == ty.declId {
-                    for a in 0..implEntry.associatedTypes.len() {
-                        let associatedSymbol = implEntry.associatedTypes.at(a)
-                        let associatedType = state.symbolTypes.at(associatedSymbol)
-                        if associatedType != noHirType {
-                            let symbol = package.symbols.at(associatedSymbol)
-                            if symbol.name.view() == "Item" {
-                                return associatedType
-                            }
-                        }
+            var nextFn = noHirFn
+            for m in 0..implEntry.methods.len() {
+                let symbol = implEntry.methods.at(m)
+                if package.symbols.at(symbol).name.view() == "next" {
+                    nextFn = state.symbolFns.at(symbol)
+                    break
+                }
+            }
+            if nextFn >= state.fnMetas.len() ||
+                !typePatternMatches(state, state.fnMetas.at(nextFn).receiverType, iterableType, 0) {
+                continue
+            }
+            for a in 0..implEntry.associatedTypes.len() {
+                let symbol = implEntry.associatedTypes.at(a)
+                if package.symbols.at(symbol).name.view() == "Item" {
+                    let itemType = state.symbolTypes.at(symbol)
+                    if itemType != noHirType {
+                        return IteratorSelection { itemType: itemType, nextFn: nextFn }
                     }
                 }
             }
         }
     }
-    return freshInferredType(mut state, span)
+    return IteratorSelection { itemType: freshInferredType(mut state, span), nextFn: noHirFn }
 }

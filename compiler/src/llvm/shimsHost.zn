@@ -12,6 +12,8 @@ impl LlvmEmitter {
         self.functionOut.push("define internal void @.zeno.require.status.ok(i32 %status) {{\nentry:\n  %ok = icmp eq i32 %status, 0\n  br i1 %ok, label %done, label %fail\nfail:\n  call void @llvm.trap()\n  unreachable\ndone:\n  ret void\n}}\n\n")
         var needsCollectionCheck = false
         var needsTextBoundaryCheck = false
+        let emitShimDefs = self.options.unitCount <= 1 || self.options.unitId == 0
+        if emitShimDefs {
         for i in 0..self.hir.functions.len() {
             let func = self.hir.functions.at(i)
             if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
@@ -27,6 +29,14 @@ impl LlvmEmitter {
             }
             if self.symbolAlreadyDeclared(symbol.view()) {
                 continue
+            }
+            if func.qualifiedName.view().startsWith("std.sync.Mutex.") && func.params.len() == 1 {
+                let method = self.leafNameOf(func)
+                if method.view() == "new" || method.view() == "tryNew" {
+                    let _ = self.recordDeclaredSymbol(symbol.view())
+                    self.emitMutexNewShim(func, method.view() == "tryNew")
+                    continue
+                }
             }
             var definition = self.buildVectorShim(func, symbol.view())
             if definition.len() == 0 {
@@ -50,6 +60,7 @@ impl LlvmEmitter {
                 let _ = self.recordDeclaredSymbol(symbol.view())
                 self.functionOut.push(definition.view())
             }
+        }
         }
         if needsCollectionCheck {
             self.emitLine("define internal void @.zeno.collection.require(i1 %ok) {{")
@@ -92,6 +103,64 @@ impl LlvmEmitter {
         self.functionOut.push("define internal i32 @.zeno.map.equal.text(ptr %ctx, ptr %a, ptr %b, i64 %size) {{\nentry:\n  %ad = load ptr, ptr %a\n  %alp = getelementptr inbounds i8, ptr %a, i64 8\n  %al = load i64, ptr %alp\n  %bd = load ptr, ptr %b\n  %blp = getelementptr inbounds i8, ptr %b, i64 8\n  %bl = load i64, ptr %blp\n  %a0 = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %ad, 0\n  %a1 = insertvalue {{ ptr, i64 }} %a0, i64 %al, 1\n  %b0 = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %bd, 0\n  %b1 = insertvalue {{ ptr, i64 }} %b0, i64 %bl, 1\n  %eq = call i1 @.zeno.text.eq({{ ptr, i64 }} %a1, {{ ptr, i64 }} %b1)\n  %r = zext i1 %eq to i32\n  ret i32 %r\n}}\n\n")
         self.functionOut.push("define internal i64 @.zeno.map.hash.bytes(ptr %ctx, ptr %key, i64 %size) {{\nentry:\n  %p0 = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %key, 0\n  %p1 = insertvalue {{ ptr, i64 }} %p0, i64 %size, 1\n  %h = call i64 @.zeno.text.hash({{ ptr, i64 }} %p1)\n  ret i64 %h\n}}\n\n")
         self.functionOut.push("define internal i32 @.zeno.map.equal.bytes(ptr %ctx, ptr %a, ptr %b, i64 %size) {{\nentry:\n  %c = call i32 @memcmp(ptr %a, ptr %b, i64 %size)\n  %eq = icmp eq i32 %c, 0\n  %r = zext i1 %eq to i32\n  ret i32 %r\n}}\n\n")
+    }
+
+    fun emitMutexNewShim(mut self, func: HirFunction, fallible: Bool) {
+        let inner = func.params.at(0).typeId
+        let size = self.payloadAllocationSize(inner)
+        let alignment = self.typeAlign(inner)
+        var prologue = self.shimSignature(func, false)
+        prologue.push("  %mp = alloca ptr\n  store ptr null, ptr %mp\n  %cr = call i32 @runtime.sync.mutexCreate(ptr %mp)\n")
+        if fallible {
+            prologue.push("  %mh = load ptr, ptr %mp\n  %created = icmp eq i32 %cr, 0\n  %valid = icmp ne ptr %mh, null\n  %ready = and i1 %created, %valid\n  br i1 %ready, label %allocate, label %recover\nallocate:\n")
+        } else {
+            prologue.push("  call void @.zeno.require.status.ok(i32 %cr)\n  %mh = load ptr, ptr %mp\n")
+        }
+        prologue.push("  %payload = call ptr @runtime.alloc.allocate(i64 ")
+        prologue.pushFormat(size)
+        prologue.push(", i64 ")
+        prologue.pushFormat(alignment)
+        prologue.push(")\n  %missing = icmp eq ptr %payload, null\n  br i1 %missing, label %oom, label %init")
+        self.emitLine(prologue.view())
+        self.emitLine("oom:")
+        self.emitLine("  %destroyed = call i32 @runtime.sync.mutexDestroy(ptr %mh)")
+        let sret = self.shimReturnSret(func, false)
+        if fallible {
+            var failure = String.from("  br label %recover\nrecover:\n")
+            var valueToken = String.empty()
+            if self.typeSize(inner) != 0 {
+                let argTy = self.shimArgType(func, 0)
+                valueToken = self.shimParamValue(func, 0, argTy.view(), mut failure)
+            }
+            self.appendConstructEnum(mut failure, func.returnType, 1, inner, valueToken.view(), "err", sret)
+            self.emitLine(failure.view())
+        } else {
+            let previous = self.state.hirFnId
+            self.state.hirFnId = func.id
+            self.emitAllocationFailure(func.span, size, alignment)
+            self.state.hirFnId = previous
+            self.emitLine("  unreachable")
+        }
+        self.emitLine("init:")
+        var body = String.empty()
+        if self.typeSize(inner) != 0 {
+            let argTy = self.shimArgType(func, 0)
+            let valueToken = self.shimParamValue(func, 0, argTy.view(), mut body)
+            body.push("  store ")
+            body.push(argTy.view())
+            body.push(" ")
+            body.push(valueToken.view())
+            body.push(", ptr %payload\n")
+        }
+        body.push("  %m0 = insertvalue {{ ptr, ptr }} zeroinitializer, ptr %mh, 0\n  %m1 = insertvalue {{ ptr, ptr }} %m0, ptr %payload, 1\n")
+        if fallible {
+            let mutexType = self.variantFieldTypeConcrete(func.returnType, 0, 0)
+            self.appendConstructEnum(mut body, func.returnType, 0, mutexType, "%m1", "ok", sret)
+        } else {
+            body.push("  ret {{ ptr, ptr }} %m1\n")
+        }
+        body.push("}}\n")
+        self.emitLine(body.view())
     }
 
     pub fun buildMiscHostShim(mut self, func: HirFunction, symbol: Text) -> String {
@@ -254,31 +323,11 @@ impl LlvmEmitter {
             }
             return move out
         }
-        if qn.startsWith("std.sync.Mutex.") && method.view() == "new" && func.params.len() > 0 {
-            let inner = func.params.at(0).typeId
-            let argTy = self.shimArgType(func, 0)
-            var out = self.shimSignature(func, false)
-            out.push("  %mp = alloca ptr\n  store ptr null, ptr %mp\n  %cr = call i32 @runtime.sync.mutexCreate(ptr %mp)\n  call void @.zeno.require.status.ok(i32 %cr)\n  %mh = load ptr, ptr %mp\n  %payload = call ptr @runtime.alloc.allocate(i64 ")
-            out.pushFormat(self.payloadAllocationSize(inner))
-            out.push(", i64 ")
-            out.pushFormat(self.typeAlign(inner))
-            out.push(")\n  %missing = icmp eq ptr %payload, null\n  br i1 %missing, label %oom, label %init\noom:\n  call void @llvm.trap()\n  unreachable\ninit:\n")
-            if self.typeSize(inner) != 0 {
-                let valueToken = self.shimParamValue(func, 0, argTy.view(), mut out)
-                out.push("  store ")
-                out.push(argTy.view())
-                out.push(" ")
-                out.push(valueToken.view())
-                out.push(", ptr %payload\n")
-            }
-            out.push("  %m0 = insertvalue {{ ptr, ptr }} zeroinitializer, ptr %mh, 0\n  %m1 = insertvalue {{ ptr, ptr }} %m0, ptr %payload, 1\n  ret {{ ptr, ptr }} %m1\n}}\n\n")
-            return move out
-        }
         if qn.startsWith("std.sync.Mutex.") && method.view() == "tryLock" && func.params.len() == 1 {
             let guardType = self.variantFieldTypeConcrete(func.returnType, 0, 0)
             let sret = self.shimReturnSret(func, false)
             let ref = llvmGlobalRef(self.functionSymbolOfHir(func.id).view())
-            var out = String.from("define internal ")
+            var out = String.from(if self.options.unitCount > 1 { "define hidden " } else { "define internal " })
             if sret {
                 out.push("void ")
             } else {

@@ -1,6 +1,7 @@
 #include "host_os.h"
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -11,6 +12,11 @@
 #include <windows.h>
 
 namespace {
+
+static_assert(sizeof(STARTUPINFOW) == 104);
+static_assert(sizeof(STARTUPINFOEXW) == 112);
+static_assert(offsetof(STARTUPINFOEXW, lpAttributeList) == 104);
+static_assert(sizeof(PROCESS_INFORMATION) == 32);
 
 void testConcurrentArgumentLookup() {
   std::thread readers[16];
@@ -326,6 +332,66 @@ void testProcess(const std::string &root) {
   zeno_runtime_proc_result_free(&missingResult);
 }
 
+int checkInheritedStreams(const char *handleText) {
+  const auto unrelated = reinterpret_cast<HANDLE>(
+      static_cast<uintptr_t>(std::stoull(handleText)));
+  if (::SetEvent(unrelated)) return 1;
+  char input = 0;
+  DWORD count = 0;
+  if (!::ReadFile(::GetStdHandle(STD_INPUT_HANDLE), &input, 1, &count, nullptr) ||
+      count != 1 || input != 'x') return 2;
+  if (!::WriteFile(::GetStdHandle(STD_OUTPUT_HANDLE), "out", 3, &count, nullptr) ||
+      count != 3) return 3;
+  if (!::WriteFile(::GetStdHandle(STD_ERROR_HANDLE), "err", 3, &count, nullptr) ||
+      count != 3) return 4;
+  return 0;
+}
+
+void testCapturedHandleInheritance() {
+  wchar_t image[32768];
+  const DWORD length = ::GetModuleFileNameW(nullptr, image, 32768);
+  assert(length > 0 && length < 32768);
+  const auto imageLength = static_cast<int>(length);
+  const int bytes = ::WideCharToMultiByte(CP_UTF8, 0, image, imageLength, nullptr, 0, nullptr, nullptr);
+  assert(bytes > 0);
+  std::string executable(static_cast<size_t>(bytes), '\0');
+  assert(::WideCharToMultiByte(CP_UTF8, 0, image, imageLength, executable.data(), bytes,
+                               nullptr, nullptr) == bytes);
+
+  SECURITY_ATTRIBUTES security{};
+  security.nLength = sizeof(security);
+  security.bInheritHandle = TRUE;
+  const HANDLE unrelated = ::CreateEventW(&security, TRUE, FALSE, nullptr);
+  assert(unrelated != nullptr);
+  const std::string handleText = std::to_string(reinterpret_cast<uintptr_t>(unrelated));
+  HANDLE readEnd = nullptr;
+  HANDLE writeEnd = nullptr;
+  assert(::CreatePipe(&readEnd, &writeEnd, nullptr, 0));
+  DWORD count = 0;
+  assert(::WriteFile(writeEnd, "x", 1, &count, nullptr) && count == 1);
+  assert(::CloseHandle(writeEnd));
+  const HANDLE savedInput = ::GetStdHandle(STD_INPUT_HANDLE);
+  assert(::SetStdHandle(STD_INPUT_HANDLE, readEnd));
+
+  zeno_runtime_bytes args[] = {byteView("--check-inherited-streams"), byteView(handleText)};
+  zeno_runtime_proc_command command{};
+  command.abi_version = ZENO_RUNTIME_HOST_OS_ABI_VERSION;
+  command.program = byteView(executable);
+  command.args = args;
+  command.arg_count = 2;
+  command.capture_output = 1;
+  zeno_runtime_proc_result result{};
+  assert(zeno_runtime_proc_run(&command, &result) == ZENO_RUNTIME_HOST_OK);
+  assert(result.exit_code == 0 && result.has_signal == 0);
+  assert(textOf(result.stdout_bytes) == "out" && textOf(result.stderr_bytes) == "err");
+  assert(::WaitForSingleObject(unrelated, 0) == WAIT_TIMEOUT);
+  assert(::GetHandleInformation(readEnd, &count) && (count & HANDLE_FLAG_INHERIT) == 0);
+  zeno_runtime_proc_result_free(&result);
+  assert(::SetStdHandle(STD_INPUT_HANDLE, savedInput));
+  assert(::CloseHandle(readEnd));
+  assert(::CloseHandle(unrelated));
+}
+
 void testTime() {
   uint64_t nanos = 0;
   assert(zeno_runtime_time_monotonic_nanos(&nanos) == ZENO_RUNTIME_HOST_OK);
@@ -340,7 +406,10 @@ void testTime() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 3 && std::strcmp(argv[1], "--check-inherited-streams") == 0) {
+    return checkInheritedStreams(argv[2]);
+  }
   testConcurrentArgumentLookup();
   testStandardInput();
   testMissingStandardStreams();
@@ -353,6 +422,7 @@ int main() {
   testFilesystem(root);
   testEnvironmentAndDirectory(root);
   testProcess(root);
+  testCapturedHandleInheritance();
   testTime();
   assert(zeno_runtime_fs_remove_dir_all(byteView(root)) == ZENO_RUNTIME_HOST_OK);
   int32_t exists = 0;

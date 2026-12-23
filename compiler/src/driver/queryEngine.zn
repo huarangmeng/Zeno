@@ -1,0 +1,2532 @@
+//! Function-level incremental query system (P1.2):
+//! Models parseFile, resolveModule, resolveSignature, checkBody, inferEffects,
+//! instantiate, layoutOf, lowerMir, and emitCodegenUnit with stable DefId/InstanceId
+//! keys, fine-grained dependency tracking, early cutoff, and pure-Zeno authenticated
+//! persistence under <cache>/checks-v1/.
+
+use core.traits.Ordering
+use std.env
+use std.fs.{createDirAll, readBytes, readToString, writeAtomic}
+use zeno.ast.Visibility
+use zeno.cli.options.CliOptions
+use zeno.driver.buildState.cacheRoot
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.hir.{
+    HirAbi, HirAnnotation, HirAnnotationKind, HirDecl, HirDeclId, HirDeclKind, HirEffectBits,
+    HirFnId, HirFunction, HirLayoutKind, HirModule, HirReturnMode, HirTrustLevel, HirTypeId,
+    HirTypeKind, ModuleId, ResolveRequest, ResolvedPackage, ResolvedSymbolKind, effectNone,
+    hirCanonicalTypeText, noHirDecl, noHirExpr, noHirFn, noHirType, noModule, noSymbol,
+}
+use zeno.manifest.{OomStrategy, PanicStack, PanicStrategy, TargetProfile}
+use zeno.sema.annotations.hasAnnotationKind
+use zeno.sema.expr.lowerPendingConsts
+use zeno.sema.signatures.{declarationSignature, functionSignature}
+use zeno.sema.state.{BodyReuse, FnMeta, SemaState}
+use zeno.sema.support.{containsStringValue, methodBucket}
+use zeno.sema.symbols.{moduleTopLevelSymbolByName, scopeLookupSymbol}
+use zeno.stableId.{Digest256, fingerprintBytes, fingerprintText, stableHashU64}
+
+const noIdx: USize = 18446744073709551615
+const queryFormatHeader: Text = "ZENO_QUERY_V3"
+
+pub struct StringIndexTable {
+    pub keys: Vec<String>
+    pub values: Vec<USize>
+    pub slots: Vec<USize>
+}
+
+impl StringIndexTable {
+    pub fun new(cap: USize) -> StringIndexTable {
+        return StringIndexTable {
+            keys: Vec::<String>.withCapacity(cap),
+            values: Vec::<USize>.withCapacity(cap),
+            slots: Vec::<USize>.withCapacity(0),
+        }
+    }
+
+    fun grow(mut self, minCap: USize) {
+        var cap: USize = 64
+        while cap < minCap {
+            cap = cap * 2
+        }
+        var nextSlots = Vec::<USize>.withCapacity(cap)
+        for _ in 0..cap {
+            nextSlots.push(noIdx)
+        }
+        let mask = cap - 1
+        for i in 0..self.keys.len() {
+            var slot = (stableHashU64(self.keys.at(i).view()) as USize) & mask
+            while nextSlots.at(slot) != noIdx {
+                slot = (slot + 1) & mask
+            }
+            let _ = nextSlots.replaceAt(slot, i)
+        }
+        self.slots = move nextSlots
+    }
+
+    pub fun get(self, key: Text) -> USize {
+        if self.slots.len() == 0 {
+            return noIdx
+        }
+        let mask = self.slots.len() - 1
+        var slot = (stableHashU64(key) as USize) & mask
+        while self.slots.at(slot) != noIdx {
+            let idx = self.slots.at(slot)
+            if self.keys.at(idx).view() == key {
+                return self.values.at(idx)
+            }
+            slot = (slot + 1) & mask
+        }
+        return noIdx
+    }
+
+    // Returns false if the key already existed (updating its value to `value`).
+    pub fun insert(mut self, key: Text, value: USize) -> Bool {
+        if self.slots.len() > 0 {
+            let mask = self.slots.len() - 1
+            var slot = (stableHashU64(key) as USize) & mask
+            while self.slots.at(slot) != noIdx {
+                let idx = self.slots.at(slot)
+                if self.keys.at(idx).view() == key {
+                    let _ = self.values.replaceAt(idx, value)
+                    return false
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        if self.slots.len() == 0 || (self.keys.len() + 1) * 2 > self.slots.len() {
+            let nextCap: USize = if self.slots.len() == 0 { 64 } else { self.slots.len() * 2 }
+            self.grow(nextCap)
+        }
+        let mask = self.slots.len() - 1
+        var slot = (stableHashU64(key) as USize) & mask
+        while self.slots.at(slot) != noIdx {
+            slot = (slot + 1) & mask
+        }
+        let idx = self.keys.len()
+        self.keys.push(String.from(key))
+        self.values.push(value)
+        let _ = self.slots.replaceAt(slot, idx)
+        return true
+    }
+}
+
+pub struct StringValueTable {
+    pub index: StringIndexTable
+    pub values: Vec<String>
+}
+
+impl StringValueTable {
+    pub fun new(cap: USize) -> StringValueTable {
+        return StringValueTable {
+            index: StringIndexTable.new(cap),
+            values: Vec::<String>.withCapacity(cap),
+        }
+    }
+
+    pub fun get(self, key: Text) -> Option<String> {
+        let idx = self.index.get(key)
+        if idx == noIdx || idx >= self.values.len() {
+            return None
+        }
+        return Some(String.from(self.values.at(idx).view()))
+    }
+
+    pub fun set(mut self, key: Text, value: Text) {
+        let existing = self.index.get(key)
+        if existing != noIdx && existing < self.values.len() {
+            let _ = self.values.replaceAt(existing, String.from(value))
+            return
+        }
+        let idx = self.values.len()
+        self.values.push(String.from(value))
+        let _ = self.index.insert(key, idx)
+    }
+}
+
+pub struct DepPair {
+    pub key: String
+    pub hash: String
+}
+
+pub struct CachedBodyRow {
+    pub defId: String
+    pub bodyHash: String
+    pub selfSigHash: String
+    pub directEffects: HirEffectBits
+    pub inferredEffects: HirEffectBits
+    pub outputHash: String
+    pub calls: Vec<String>
+    pub refDefIds: Vec<String>
+    pub depSigs: Vec<DepPair>
+    pub depConsts: Vec<DepPair>
+    pub depLayouts: Vec<DepPair>
+    pub depMethods: Vec<DepPair>
+    pub depTraits: Vec<DepPair>
+    pub depNames: Vec<DepPair>
+    pub depMonos: Vec<String>
+}
+
+pub struct CachedInstanceRow {
+    pub instanceId: String
+    pub baseDefId: String
+    pub templateBodyHash: String
+    pub directEffects: HirEffectBits
+    pub inferredEffects: HirEffectBits
+    pub outputHash: String
+    pub argLayouts: Vec<DepPair>
+    pub argTraits: Vec<DepPair>
+    pub calledDefIds: Vec<String>
+    pub nestedInstances: Vec<String>
+    pub ownerDeclDefId: String
+    pub argTypeSpecs: Vec<String>
+    pub ownerArgTypeSpecs: Vec<String>
+    pub receiverTypeSpec: String
+}
+
+pub struct CachedMirRow {
+    pub instanceId: String
+    pub inputHash: String
+    pub outputHash: String
+}
+
+pub struct CachedUnitRow {
+    pub unitId: USize
+    pub unitInputHash: String
+    pub objectKey: String
+}
+
+pub struct QuerySession {
+    pub active: Bool
+    pub cachePath: String
+    pub envFingerprint: String
+    pub reusedBodies: USize
+    pub reusedInstances: USize
+    pub earlyCutoffCount: USize
+    pub defIdToFn: StringIndexTable
+    pub duplicateFnDefIds: Vec<Bool>
+    pub defIdToDecl: StringIndexTable
+    pub modPathToId: StringIndexTable
+    pub implsByTarget: Vec<Vec<USize>>
+    pub constPendingByDecl: Vec<USize>
+    pub bodyHashMemo: Vec<String>
+    pub sigMemo: StringValueTable
+    pub fromMemo: StringValueTable
+    pub layoutMemo: StringValueTable
+    pub constMemo: StringValueTable
+    pub methodMemo: StringValueTable
+    pub traitMemo: StringValueTable
+    pub nameMemo: StringValueTable
+    pub cachedBodies: Vec<CachedBodyRow>
+    pub cachedBodyIndex: StringIndexTable
+    pub cachedInstances: Vec<CachedInstanceRow>
+    pub cachedInstIndex: StringIndexTable
+    pub cachedBodyValid: Vec<Bool>
+    pub cachedInstValid: Vec<Bool>
+    pub cachedMirRows: Vec<CachedMirRow>
+    pub cachedUnitRows: Vec<CachedUnitRow>
+    pub restoredBodyRowOfFn: Vec<USize>
+    pub prevInferredEffects: Vec<HirEffectBits>
+    pub hasPrevEffects: Vec<Bool>
+}
+
+fun hexDigitLower(value: U8) -> Char {
+    let v = (value & 15) as U32
+    if v < 10 {
+        return Char.fromU32(48 + v).unwrapOr('0')
+    }
+    return Char.fromU32(87 + v).unwrapOr('a')
+}
+
+fun parseHexNibble(byte: U8) -> Option<U8> {
+    if byte >= 48 && byte <= 57 {
+        return Some(byte - 48)
+    }
+    if byte >= 97 && byte <= 102 {
+        return Some(byte - 87)
+    }
+    if byte >= 65 && byte <= 70 {
+        return Some(byte - 55)
+    }
+    return None
+}
+
+pub fun escapeQueryField(text: Text) -> String {
+    var out = String.withCapacity(text.len() + 4)
+    let bytes = text.asBytes()
+    for i in 0..bytes.len() {
+        let b = bytes.at(i)
+        if b == 37 || b == 9 || b == 10 || b == 13 || b == 59 || b == 61 {
+            out.pushChar('%')
+            out.pushChar(hexDigitLower(b >> 4))
+            out.pushChar(hexDigitLower(b & 15))
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
+        }
+    }
+    return move out
+}
+
+pub fun unescapeQueryField(text: Text) -> Option<String> {
+    var out = String.withCapacity(text.len())
+    let bytes = text.asBytes()
+    var i: USize = 0
+    while i < bytes.len() {
+        let b = bytes.at(i)
+        if b == 37 {
+            if i + 2 >= bytes.len() {
+                return None
+            }
+            match parseHexNibble(bytes.at(i + 1)) {
+                Some(hi) => {
+                    match parseHexNibble(bytes.at(i + 2)) {
+                        Some(lo) => {
+                            let combined = (hi << 4) | lo
+                            out.pushChar(Char.fromU32(combined as U32).unwrapOr('?'))
+                            i += 3
+                        }
+                        None => return None
+                    }
+                }
+                None => return None
+            }
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
+            i += 1
+        }
+    }
+    return Some(move out)
+}
+
+fun parseU32Digits(text: Text) -> Option<U32> {
+    if text.len() == 0 || text.len() > 10 {
+        return None
+    }
+    var acc: U64 = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        acc = acc * 10 + ((b - 48) as U64)
+        if acc > 4294967295 {
+            return None
+        }
+    }
+    return Some(U32.truncate(acc))
+}
+
+fun parseUsizeStrict(text: Text) -> Option<USize> {
+    if text.len() == 0 || text.len() > 20 {
+        return None
+    }
+    var acc: U64 = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        acc = acc * 10 + ((b - 48) as U64)
+    }
+    return Some(acc as USize)
+}
+
+fun encodeStringList(items: Vec<String>) -> String {
+    var out = String.withCapacity(items.len() * 24)
+    for i in 0..items.len() {
+        if i != 0 {
+            out.pushChar(';')
+        }
+        out.push(escapeQueryField(items.at(i).view()).view())
+    }
+    return move out
+}
+
+fun decodeStringList(text: Text) -> Option<Vec<String>> {
+    var out = Vec::<String>.withCapacity(4)
+    if text.len() == 0 {
+        return Some(move out)
+    }
+    for part in text.split(";") {
+        match unescapeQueryField(part) {
+            Some(v) => out.push(move v)
+            None => return None
+        }
+    }
+    return Some(move out)
+}
+
+fun encodeDepPairs(pairs: Vec<DepPair>) -> String {
+    var out = String.withCapacity(pairs.len() * 48)
+    for i in 0..pairs.len() {
+        if i != 0 {
+            out.pushChar(';')
+        }
+        let pair = pairs.at(i)
+        out.push(escapeQueryField(pair.key.view()).view())
+        out.pushChar('=')
+        out.push(escapeQueryField(pair.hash.view()).view())
+    }
+    return move out
+}
+
+fun decodeDepPairs(text: Text) -> Option<Vec<DepPair>> {
+    var out = Vec::<DepPair>.withCapacity(4)
+    if text.len() == 0 {
+        return Some(move out)
+    }
+    for item in text.split(";") {
+        var eqPos = item.len()
+        for i in 0..item.len() {
+            if item.byteAt(i) == 61 {
+                eqPos = i
+                break
+            }
+        }
+        if eqPos == 0 || eqPos + 1 >= item.len() {
+            return None
+        }
+        let rawKey = item.slice(0, eqPos)
+        let rawVal = item.dropFirst(eqPos + 1)
+        match unescapeQueryField(rawKey) {
+            Some(k) => {
+                match unescapeQueryField(rawVal) {
+                    Some(v) => out.push(DepPair { key: move k, hash: move v })
+                    None => return None
+                }
+            }
+            None => return None
+        }
+    }
+    return Some(move out)
+}
+
+fun hash128(text: Text) -> String {
+    return String.from(fingerprintText(text).view().slice(0, 32))
+}
+
+pub fun sortStringsInPlace(mut items: Vec<String>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j - 1).view().cmp(items.at(j).view()) == Ordering.Greater {
+            items.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fun sortDepPairsInPlace(mut items: Vec<DepPair>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 {
+            let cmpKey = items.at(j - 1).key.view().cmp(items.at(j).key.view())
+            let swap = cmpKey == Ordering.Greater ||
+                (cmpKey == Ordering.Equal && items.at(j - 1).hash.view().cmp(items.at(j).hash.view()) == Ordering.Greater)
+            if !swap {
+                break
+            }
+            items.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fun cloneStringVec(items: Vec<String>) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(items.len())
+    for i in 0..items.len() {
+        out.push(String.from(items.at(i).view()))
+    }
+    return move out
+}
+
+pub fun cloneDepPairs(items: Vec<DepPair>) -> Vec<DepPair> {
+    var out = Vec::<DepPair>.withCapacity(items.len())
+    for i in 0..items.len() {
+        let p = items.at(i)
+        out.push(DepPair {
+            key: String.from(p.key.view()),
+            hash: String.from(p.hash.view()),
+        })
+    }
+    return move out
+}
+
+pub fun cloneCachedBodyRow(row: CachedBodyRow) -> CachedBodyRow {
+    return CachedBodyRow {
+        defId: String.from(row.defId.view()),
+        bodyHash: String.from(row.bodyHash.view()),
+        selfSigHash: String.from(row.selfSigHash.view()),
+        directEffects: row.directEffects,
+        inferredEffects: row.inferredEffects,
+        outputHash: String.from(row.outputHash.view()),
+        calls: cloneStringVec(row.calls),
+        refDefIds: cloneStringVec(row.refDefIds),
+        depSigs: cloneDepPairs(row.depSigs),
+        depConsts: cloneDepPairs(row.depConsts),
+        depLayouts: cloneDepPairs(row.depLayouts),
+        depMethods: cloneDepPairs(row.depMethods),
+        depTraits: cloneDepPairs(row.depTraits),
+        depNames: cloneDepPairs(row.depNames),
+        depMonos: cloneStringVec(row.depMonos),
+    }
+}
+
+pub fun cloneCachedInstanceRow(row: CachedInstanceRow) -> CachedInstanceRow {
+    return CachedInstanceRow {
+        instanceId: String.from(row.instanceId.view()),
+        baseDefId: String.from(row.baseDefId.view()),
+        templateBodyHash: String.from(row.templateBodyHash.view()),
+        directEffects: row.directEffects,
+        inferredEffects: row.inferredEffects,
+        outputHash: String.from(row.outputHash.view()),
+        argLayouts: cloneDepPairs(row.argLayouts),
+        argTraits: cloneDepPairs(row.argTraits),
+        calledDefIds: cloneStringVec(row.calledDefIds),
+        nestedInstances: cloneStringVec(row.nestedInstances),
+        ownerDeclDefId: String.from(row.ownerDeclDefId.view()),
+        argTypeSpecs: cloneStringVec(row.argTypeSpecs),
+        ownerArgTypeSpecs: cloneStringVec(row.ownerArgTypeSpecs),
+        receiverTypeSpec: String.from(row.receiverTypeSpec.view()),
+    }
+}
+
+fun hashDepPairs(mut d: Digest256, pairs: Vec<DepPair>) {
+    d.updateU64(pairs.len() as U64)
+    for i in 0..pairs.len() {
+        let p = pairs.at(i)
+        d.updateField(p.key.view())
+        d.updateField(p.hash.view())
+    }
+}
+
+fun hashStringVec(mut d: Digest256, items: Vec<String>) {
+    d.updateU64(items.len() as U64)
+    for i in 0..items.len() {
+        d.updateField(items.at(i).view())
+    }
+}
+
+/// Canonical codegen fingerprint for a function body row; identical for fresh and restored rows.
+pub fun bodyUnitFingerprint(
+    row: CachedBodyRow, llvmSymbol: Text, hasExportedSymbol: Bool, exportedSymbol: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("BODY_UNIT_V1")
+    d.updateField(row.defId.view())
+    d.updateField(row.bodyHash.view())
+    d.updateField(row.selfSigHash.view())
+    d.updateField(llvmSymbol)
+    d.updateBool(hasExportedSymbol)
+    d.updateField(exportedSymbol)
+    hashStringVec(mut d, row.calls)
+    hashStringVec(mut d, row.refDefIds)
+    hashDepPairs(mut d, row.depSigs)
+    hashDepPairs(mut d, row.depConsts)
+    hashDepPairs(mut d, row.depLayouts)
+    hashDepPairs(mut d, row.depMethods)
+    hashDepPairs(mut d, row.depTraits)
+    hashDepPairs(mut d, row.depNames)
+    hashStringVec(mut d, row.depMonos)
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+/// Canonical codegen fingerprint for a generic instance row; identical for live and cached rows.
+pub fun instanceUnitFingerprint(
+    row: CachedInstanceRow, baseSigHash: Text, baseBodyFp: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("INST_UNIT_V1")
+    d.updateField(row.instanceId.view())
+    d.updateField(row.baseDefId.view())
+    d.updateField(row.templateBodyHash.view())
+    d.updateField(baseSigHash)
+    d.updateField(baseBodyFp)
+    d.updateField(row.ownerDeclDefId.view())
+    hashStringVec(mut d, row.argTypeSpecs)
+    hashStringVec(mut d, row.ownerArgTypeSpecs)
+    d.updateField(row.receiverTypeSpec.view())
+    hashDepPairs(mut d, row.argLayouts)
+    hashDepPairs(mut d, row.argTraits)
+    hashStringVec(mut d, row.calledDefIds)
+    hashStringVec(mut d, row.nestedInstances)
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+fun pushUniqueString(mut items: Vec<String>, value: Text) {
+    if value.len() == 0 {
+        return
+    }
+    if !containsStringValue(items, value) {
+        items.push(String.from(value))
+    }
+}
+
+fun computeEnvFingerprint(options: CliOptions, package: ResolvedPackage, cwd: Text) -> String {
+    var d = Digest256.new()
+    d.updateField(queryFormatHeader)
+    d.updateField(cwd)
+    d.updateField(package.rootPackage.view())
+    d.updateField(package.rootManifest.target.triple.view())
+    d.updateU64(match package.rootManifest.target.profile {
+        .Hosted => 1
+        .Freestanding => 2
+    })
+    d.updateU64(match package.rootManifest.panic.strategy {
+        .Abort => 1
+        .Trap => 2
+        .Unwind => 3
+        .Handler => 4
+    })
+    d.updateField(package.rootManifest.panic.handler.view())
+    d.updateU64(match package.rootManifest.panic.stack {
+        .None => 1
+        .Addresses => 2
+        .Symbols => 3
+    })
+    d.updateU64(match package.rootManifest.oom.strategy {
+        .Abort => 1
+        .Trap => 2
+        .Handler => 3
+    })
+    d.updateField(package.rootManifest.oom.handler.view())
+    let trustCfg = package.rootManifest.trustConfig
+    d.updateBool(trustCfg.ffi)
+    d.updateBool(trustCfg.rawMemory)
+    d.updateBool(trustCfg.hardware)
+    d.updateBool(trustCfg.inlineAsm)
+    d.updateBool(trustCfg.interrupts)
+    d.updateBool(trustCfg.threadSafety)
+    d.updateBool(trustCfg.dependencyTrust)
+    d.updateBool(trustCfg.requireReport)
+    d.updateU64(trustCfg.allowedPackages.len() as U64)
+    for i in 0..trustCfg.allowedPackages.len() {
+        d.updateField(trustCfg.allowedPackages.at(i).view())
+    }
+    // Include compiler binary content digest so upgrading the compiler invalidates stale caches.
+    if options.programPath.len() > 0 {
+        match readBytes(options.programPath.view()) {
+            Ok(binBytes) => {
+                d.updateField(fingerprintBytes(binBytes.view()).view())
+            }
+            Err(_) => {
+                d.updateField(options.programPath.view())
+            }
+        }
+    }
+    return d.finishHex()
+}
+
+fun visibilityCode(vis: Visibility) -> U64 {
+    match vis {
+        .Private => return 1
+        .Package => return 2
+        .Public => return 3
+    }
+    return 0
+}
+
+fun trustLevelCode(level: HirTrustLevel) -> U64 {
+    match level {
+        .Safe => return 1
+        .Trusted => return 2
+        .Unsafe => return 3
+    }
+    return 0
+}
+
+fun layoutKindCode(kind: HirLayoutKind) -> U64 {
+    match kind {
+        .Auto => return 1
+        .C => return 2
+        .Packed => return 3
+        .Transparent => return 4
+        .CachePadded => return 5
+    }
+    return 0
+}
+
+fun declKindCode(kind: HirDeclKind) -> U64 {
+    match kind {
+        .Function => return 1
+        .Struct => return 2
+        .Enum => return 3
+        .Interface => return 4
+        .Const => return 5
+        .Static => return 6
+        .TypeAlias => return 7
+    }
+    return 0
+}
+
+fun functionBodySliceHash(package: ResolvedPackage, state: SemaState, fnId: HirFnId) -> String {
+    if fnId >= state.fnMetas.len() {
+        return String.empty()
+    }
+    let meta = state.fnMetas.at(fnId)
+    if !meta.hasBody || meta.moduleId >= package.modules.len() {
+        return String.empty()
+    }
+    let module = package.modules.at(meta.moduleId)
+    if meta.astBlockId >= module.arena.blocks.len() {
+        return String.empty()
+    }
+    let span = module.arena.block(meta.astBlockId).span
+    let textLen = module.sourceText.len()
+    if span.begin.byte >= span.end.byte || span.end.byte > textLen {
+        return String.empty()
+    }
+    let slice = module.sourceText.view().slice(span.begin.byte, span.end.byte)
+    return hash128(slice)
+}
+
+fun computeFromHash(func: HirFunction) -> String {
+    var d = Digest256.new()
+    d.updateU64(match func.returnMode {
+        .Owned => 1
+        .SharedBorrow => 2
+        .MutableBorrow => 3
+    })
+    d.updateBool(func.hasExplicitFrom)
+    d.updateU64(func.returnSources.len() as U64)
+    for i in 0..func.returnSources.len() {
+        let src = func.returnSources.at(i)
+        d.updateBool(src.hasParameter)
+        d.updateU64(src.parameterIndex as U64)
+        d.updateBool(src.isSelf)
+        d.updateU64(src.fields.len() as U64)
+        for f in 0..src.fields.len() {
+            d.updateField(src.fields.at(f).name.view())
+            d.updateU64(src.fields.at(f).fieldIndex as U64)
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+fun abiCode(abi: HirAbi) -> U64 {
+    match abi {
+        .Zeno => return 1
+        .C => return 2
+        .BridgeC => return 3
+    }
+    return 0
+}
+
+fun computeSignatureHash(state: SemaState, fnId: HirFnId) -> String {
+    if fnId >= state.hir.functions.len() || fnId >= state.fnMetas.len() {
+        return String.empty()
+    }
+    let func = state.hir.function(fnId)
+    let meta = state.fnMetas.at(fnId)
+    var d = Digest256.new()
+    d.updateField(func.defId.view())
+    d.updateField(func.llvmSymbol.view())
+    d.updateBool(func.hasExportedSymbol)
+    d.updateField(func.exportedSymbol.view())
+    d.updateU64(abiCode(func.abi))
+    d.updateField(functionSignature(state, func).view())
+    d.updateField(computeFromHash(func).view())
+    d.updateU64(visibilityCode(func.visibility))
+    d.updateU64(trustLevelCode(func.trustLevel))
+    d.updateBool(func.isExtern)
+    d.updateBool(func.isMethod)
+    d.updateBool(func.isInterfaceMethod)
+    d.updateBool(func.isDestroy)
+    d.updateBool(func.isConst)
+    d.updateBool(func.isAsync)
+    if meta.ownerDecl != noHirDecl && meta.ownerDecl < state.hir.decls.len() {
+        d.updateField(state.hir.decls.at(meta.ownerDecl).defId.view())
+    }
+    if meta.interfaceDecl != noHirDecl && meta.interfaceDecl < state.hir.decls.len() {
+        d.updateField(state.hir.decls.at(meta.interfaceDecl).defId.view())
+    }
+    // Include ALL annotations (effect bounds, contracts, inline, export, abi).
+    d.updateU64(func.annotations.len() as U64)
+    for i in 0..func.annotations.len() {
+        let ann = func.annotations.at(i)
+        d.updateField(ann.name.view())
+        d.updateU64(ann.arguments.len() as U64)
+        for a in 0..ann.arguments.len() {
+            d.updateField(ann.arguments.at(a).view())
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+fun computeConstHash(package: ResolvedPackage, state: SemaState, declId: HirDeclId, pendingIdx: USize) -> String {
+    if declId == noHirDecl || declId >= state.hir.decls.len() {
+        return String.empty()
+    }
+    let decl = state.hir.decls.at(declId)
+    var d = Digest256.new()
+    d.updateField(decl.defId.view())
+    d.updateU64(declKindCode(decl.kind))
+    d.updateU64(visibilityCode(decl.visibility))
+    d.updateField(declarationSignature(state, decl).view())
+    d.updateField(hirCanonicalTypeText(state.hir, decl.targetType).view())
+    if pendingIdx != noIdx && pendingIdx < state.pendingConsts.len() {
+        let pc = state.pendingConsts.at(pendingIdx)
+        if pc.moduleId < package.modules.len() {
+            let modEntry = package.modules.at(pc.moduleId)
+            if pc.exprNode < modEntry.arena.exprs.len() {
+                let sp = modEntry.arena.exprs.at(pc.exprNode).span
+                if sp.begin.byte < sp.end.byte && sp.end.byte <= modEntry.sourceText.len() {
+                    d.updateField(modEntry.sourceText.view().slice(sp.begin.byte, sp.end.byte))
+                }
+            }
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+fun declListContains(list: Vec<HirDeclId>, target: HirDeclId) -> Bool {
+    for i in 0..list.len() {
+        if list.at(i) == target {
+            return true
+        }
+    }
+    return false
+}
+
+fun appendTypeLayoutDeps(
+    mut session: QuerySession,
+    state: SemaState,
+    typeId: HirTypeId,
+    mut visited: Vec<HirDeclId>,
+    mut digest: Digest256,
+    depth: USize,
+    mut hitCycle: Bool,
+) {
+    if depth > 12 || typeId == noHirType || typeId >= state.hir.types.len() {
+        return
+    }
+    let ty = state.hir.types.at(typeId)
+    if ty.declId != noHirDecl && ty.declId < state.hir.decls.len() {
+        let subHash = session.layoutFingerprintById(state, ty.declId, mut visited, mut hitCycle)
+        digest.updateField(subHash.view())
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == .Type {
+            appendTypeLayoutDeps(mut session, state, arg.typeId, mut visited, mut digest, depth + 1, mut hitCycle)
+        }
+    }
+    for i in 0..ty.elements.len() {
+        appendTypeLayoutDeps(mut session, state, ty.elements.at(i), mut visited, mut digest, depth + 1, mut hitCycle)
+    }
+    if ty.innerType != noHirType {
+        appendTypeLayoutDeps(mut session, state, ty.innerType, mut visited, mut digest, depth + 1, mut hitCycle)
+    }
+}
+
+pub fun isStructuralComparisonTrait(qualName: Text) -> Bool {
+    return qualName == "core.traits.Eq" || qualName == "core.traits.Ord" ||
+        qualName == "core.traits.Hash" || qualName == "core.traits.Clone"
+}
+
+impl QuerySession {
+    pub fun signatureFingerprint(mut self, state: SemaState, defId: Text) -> String {
+        match self.sigMemo.get(defId) {
+            Some(cached) => return move cached
+            None => {}
+        }
+        let fnId = self.defIdToFn.get(defId)
+        let hash = if fnId != noIdx {
+            computeSignatureHash(state, fnId)
+        } else {
+            String.from("<missing>")
+        }
+        self.sigMemo.set(defId, hash.view())
+        return move hash
+    }
+
+    pub fun fromFingerprint(mut self, state: SemaState, defId: Text) -> String {
+        match self.fromMemo.get(defId) {
+            Some(cached) => return move cached
+            None => {}
+        }
+        let fnId = self.defIdToFn.get(defId)
+        let hash = if fnId != noIdx && fnId < state.hir.functions.len() {
+            computeFromHash(state.hir.function(fnId))
+        } else {
+            String.from("<missing>")
+        }
+        self.fromMemo.set(defId, hash.view())
+        return move hash
+    }
+
+    pub fun bodyHashForFn(mut self, package: ResolvedPackage, state: SemaState, fnId: HirFnId) -> String {
+        if fnId < self.bodyHashMemo.len() {
+            let cached = self.bodyHashMemo.at(fnId).view()
+            if cached.len() > 0 {
+                return String.from(cached)
+            }
+            let computed = functionBodySliceHash(package, state, fnId)
+            if computed.len() > 0 {
+                let _ = self.bodyHashMemo.replaceAt(fnId, String.from(computed.view()))
+            }
+            return move computed
+        }
+        return functionBodySliceHash(package, state, fnId)
+    }
+
+    pub fun constFingerprint(mut self, package: ResolvedPackage, state: SemaState, defId: Text) -> String {
+        match self.constMemo.get(defId) {
+            Some(cached) => return move cached
+            None => {}
+        }
+        let declId = self.defIdToDecl.get(defId)
+        let hash = if declId != noIdx {
+            let pIdx = if declId < self.constPendingByDecl.len() { self.constPendingByDecl.at(declId) } else { noIdx }
+            computeConstHash(package, state, declId, pIdx)
+        } else {
+            String.from("<missing>")
+        }
+        self.constMemo.set(defId, hash.view())
+        return move hash
+    }
+
+    pub fun layoutFingerprintById(
+        mut self, state: SemaState, declId: HirDeclId, mut visited: Vec<HirDeclId>, mut parentHitCycle: Bool,
+    ) -> String {
+        if declId == noHirDecl || declId >= state.hir.decls.len() {
+            return String.from("<missing>")
+        }
+        let defId = String.from(state.hir.decls.at(declId).defId.view())
+        match self.layoutMemo.get(defId.view()) {
+            Some(cached) => return move cached
+            None => {}
+        }
+        if declListContains(visited, declId) {
+            parentHitCycle = true
+            return String.from("<rec>")
+        }
+        visited.push(declId)
+        var localHitCycle = false
+        let decl = state.hir.decls.at(declId)
+        var d = Digest256.new()
+        d.updateField(decl.defId.view())
+        d.updateU64(declKindCode(decl.kind))
+        d.updateU64(visibilityCode(decl.visibility))
+        d.updateU64(layoutKindCode(decl.layoutKind))
+        d.updateU64(decl.alignBytes as U64)
+        d.updateBool(decl.isCopy)
+        d.updateBool(decl.autoProjectValue)
+        d.updateBool(decl.hasDestroyFn)
+        if decl.hasDestroyFn && decl.destroyFnId != noHirFn && decl.destroyFnId < state.fnMetas.len() {
+            d.updateField(state.fnMetas.at(decl.destroyFnId).defId.view())
+        }
+        d.updateField(declarationSignature(state, decl).view())
+        if decl.kind == HirDeclKind.Interface {
+            let imCount = state.hir.decls.at(declId).interfaceMethods.len()
+            d.updateU64(imCount as U64)
+            for im in 0..imCount {
+                let imFnId = state.hir.decls.at(declId).interfaceMethods.at(im)
+                if imFnId < state.fnMetas.len() {
+                    let imDef = String.from(state.fnMetas.at(imFnId).defId.view())
+                    d.updateField(imDef.view())
+                    d.updateField(self.signatureFingerprint(state, imDef.view()).view())
+                }
+            }
+        }
+        // Include structural comparison/clone trait impls via O(1) implsByTarget index.
+        var compImpls = Vec::<String>.withCapacity(4)
+        if declId < self.implsByTarget.len() {
+            let implIndices = self.implsByTarget.at(declId)
+            for idxPos in 0..implIndices.len() {
+                let rec = state.hir.impls.at(implIndices.at(idxPos))
+                if rec.hasInterface && rec.interfaceDecl < state.hir.decls.len() {
+                    let ifaceDecl = state.hir.decls.at(rec.interfaceDecl)
+                    if isStructuralComparisonTrait(ifaceDecl.qualifiedName.view()) {
+                        var item = String.from(ifaceDecl.defId.view())
+                        item.push(":")
+                        item.push(hirCanonicalTypeText(state.hir, rec.targetType).view())
+                        for m in 0..rec.methods.len() {
+                            let mId = rec.methods.at(m)
+                            if mId < state.fnMetas.len() {
+                                item.push(",")
+                                item.push(state.fnMetas.at(mId).defId.view())
+                            }
+                        }
+                        compImpls.push(move item)
+                    }
+                }
+            }
+        }
+        sortStringsInPlace(mut compImpls)
+        d.updateU64(compImpls.len() as U64)
+        for i in 0..compImpls.len() {
+            d.updateField(compImpls.at(i).view())
+        }
+        if decl.targetType != noHirType {
+            appendTypeLayoutDeps(mut self, state, decl.targetType, mut visited, mut d, 0, mut localHitCycle)
+        }
+        let fieldCount = state.hir.decls.at(declId).fields.len()
+        for f in 0..fieldCount {
+            let fType = state.hir.decls.at(declId).fields.at(f).typeId
+            appendTypeLayoutDeps(mut self, state, fType, mut visited, mut d, 0, mut localHitCycle)
+        }
+        let variantCount = state.hir.decls.at(declId).variants.len()
+        for v in 0..variantCount {
+            let vfCount = state.hir.decls.at(declId).variants.at(v).fields.len()
+            for f in 0..vfCount {
+                let vfType = state.hir.decls.at(declId).variants.at(v).fields.at(f).typeId
+                appendTypeLayoutDeps(mut self, state, vfType, mut visited, mut d, 0, mut localHitCycle)
+            }
+        }
+        let _ = visited.pop()
+        let hash = String.from(d.finishHex().view().slice(0, 32))
+        if !localHitCycle || visited.len() == 0 {
+            self.layoutMemo.set(defId.view(), hash.view())
+        }
+        if localHitCycle {
+            parentHitCycle = true
+        }
+        return move hash
+    }
+
+    pub fun layoutFingerprint(mut self, state: SemaState, defId: Text) -> String {
+        match self.layoutMemo.get(defId) {
+            Some(cached) => return move cached
+            None => {}
+        }
+        let declId = self.defIdToDecl.get(defId)
+        if declId == noIdx {
+            return String.from("<missing>")
+        }
+        var visited = Vec::<HirDeclId>.withCapacity(8)
+        var hitCycle = false
+        return self.layoutFingerprintById(state, declId, mut visited, mut hitCycle)
+    }
+
+    pub fun methodSetFingerprint(mut self, state: SemaState, lookupKey: Text) -> String {
+        match self.methodMemo.get(lookupKey) {
+            Some(cached) => return move cached
+            None => {}
+        }
+        // lookupKey format: "<ownerDefIdOrStar>::<methodName>" (last "::" separates methodName).
+        var splitPos = lookupKey.len()
+        var i: USize = 0
+        while i + 1 < lookupKey.len() {
+            if lookupKey.byteAt(i) == 58 && lookupKey.byteAt(i + 1) == 58 {
+                splitPos = i
+            }
+            i += 1
+        }
+        if splitPos + 2 >= lookupKey.len() {
+            return String.from("<invalid>")
+        }
+        let ownerKey = lookupKey.slice(0, splitPos)
+        let methodName = lookupKey.dropFirst(splitPos + 2)
+        let ownerDecl = if ownerKey == "*" { noHirDecl } else { self.defIdToDecl.get(ownerKey) }
+        var entries = Vec::<String>.withCapacity(4)
+        let bucket = state.methodBuckets.at(methodBucket(methodName))
+        for b in 0..bucket.len() {
+            let mIdx = bucket.at(b)
+            let method = state.methods.at(mIdx)
+            if method.name.view() != methodName {
+                continue
+            }
+            let matches = if ownerKey == "*" {
+                method.isInterfaceMethod
+            } else if ownerDecl != noIdx && ownerDecl != noHirDecl {
+                method.ownerDecl == ownerDecl
+            } else {
+                true
+            }
+            if !matches {
+                continue
+            }
+            let fnMeta = state.fnMetas.at(method.fnId)
+            var row = String.from(fnMeta.defId.view())
+            row.push("|")
+            row.push(self.signatureFingerprint(state, fnMeta.defId.view()).view())
+            row.push("|")
+            row.push(hirCanonicalTypeText(state.hir, method.receiverType).view())
+            entries.push(move row)
+        }
+        if ownerDecl != noIdx && ownerDecl != noHirDecl && ownerDecl < state.hir.decls.len() {
+            // Also include trait impls and @Derive on ownerDecl via O(1) implsByTarget index.
+            if ownerDecl < self.implsByTarget.len() {
+                let implIndices = self.implsByTarget.at(ownerDecl)
+                for ii in 0..implIndices.len() {
+                    let rec = state.hir.impls.at(implIndices.at(ii))
+                    if rec.hasInterface && rec.interfaceDecl < state.hir.decls.len() {
+                        var row = String.from("iface:")
+                        row.push(state.hir.decls.at(rec.interfaceDecl).defId.view())
+                        row.push(":")
+                        row.push(hirCanonicalTypeText(state.hir, rec.targetType).view())
+                        entries.push(move row)
+                    }
+                }
+            }
+            let decl = state.hir.decls.at(ownerDecl)
+            for a in 0..decl.annotations.len() {
+                let ann = decl.annotations.at(a)
+                if ann.kind == HirAnnotationKind.Derive {
+                    for argIdx in 0..ann.arguments.len() {
+                        var row = String.from("derive:")
+                        row.push(ann.arguments.at(argIdx).view())
+                        entries.push(move row)
+                    }
+                }
+            }
+        }
+        sortStringsInPlace(mut entries)
+        var d = Digest256.new()
+        d.updateField(lookupKey)
+        d.updateU64(entries.len() as U64)
+        for ei in 0..entries.len() {
+            d.updateField(entries.at(ei).view())
+        }
+        let hash = String.from(d.finishHex().view().slice(0, 32))
+        self.methodMemo.set(lookupKey, hash.view())
+        return move hash
+    }
+
+    pub fun traitImplFingerprint(mut self, state: SemaState, traitKey: Text) -> String {
+        match self.traitMemo.get(traitKey) {
+            Some(cached) => return move cached
+            None => {}
+        }
+        var splitPos = traitKey.len()
+        var i: USize = 0
+        while i + 1 < traitKey.len() {
+            if traitKey.byteAt(i) == 58 && traitKey.byteAt(i + 1) == 58 {
+                splitPos = i
+            }
+            i += 1
+        }
+        if splitPos + 2 >= traitKey.len() {
+            return String.from("<invalid>")
+        }
+        let typeKey = traitKey.slice(0, splitPos)
+        let boundName = traitKey.dropFirst(splitPos + 2)
+        // Extract base declDefId from typeKey if generic (strip "<...>")
+        var baseEnd = typeKey.len()
+        for ci in 0..typeKey.len() {
+            if typeKey.byteAt(ci) == 60 {
+                baseEnd = ci
+                break
+            }
+        }
+        let baseTypeKey = typeKey.slice(0, baseEnd)
+        let targetDecl = self.defIdToDecl.get(baseTypeKey)
+        var entries = Vec::<String>.withCapacity(4)
+        for ii in 0..state.hir.impls.len() {
+            let rec = state.hir.impls.at(ii)
+            if !rec.hasInterface || rec.interfaceDecl >= state.hir.decls.len() {
+                continue
+            }
+            let iface = state.hir.decls.at(rec.interfaceDecl)
+            if iface.name.view() != boundName && iface.qualifiedName.view() != boundName {
+                continue
+            }
+            if targetDecl != noIdx && rec.targetDecl != targetDecl {
+                continue
+            }
+            var row = String.from(iface.defId.view())
+            row.push("->")
+            row.push(hirCanonicalTypeText(state.hir, rec.targetType).view())
+            for m in 0..rec.methods.len() {
+                let mId = rec.methods.at(m)
+                if mId < state.fnMetas.len() {
+                    row.push(",")
+                    row.push(state.fnMetas.at(mId).defId.view())
+                }
+            }
+            entries.push(move row)
+        }
+        if targetDecl != noIdx && targetDecl < state.hir.decls.len() {
+            let decl = state.hir.decls.at(targetDecl)
+            if decl.isCopy && boundName == "Copy" {
+                entries.push(String.from("builtin:Copy"))
+            }
+            for a in 0..decl.annotations.len() {
+                let ann = decl.annotations.at(a)
+                if ann.kind == HirAnnotationKind.Derive {
+                    for argIdx in 0..ann.arguments.len() {
+                        if ann.arguments.at(argIdx).view() == boundName {
+                            entries.push(String.from("derive:match"))
+                        }
+                    }
+                }
+            }
+        }
+        sortStringsInPlace(mut entries)
+        var d = Digest256.new()
+        d.updateField(traitKey)
+        d.updateU64(entries.len() as U64)
+        for ei in 0..entries.len() {
+            d.updateField(entries.at(ei).view())
+        }
+        let hash = String.from(d.finishHex().view().slice(0, 32))
+        self.traitMemo.set(traitKey, hash.view())
+        return move hash
+    }
+
+    pub fun scopeBindingFingerprint(
+        mut self, package: ResolvedPackage, state: SemaState, moduleId: ModuleId, lookupName: Text,
+    ) -> String {
+        var memoKey = String.withCapacity(lookupName.len() + 12)
+        memoKey.pushFormat(moduleId)
+        memoKey.pushChar(':')
+        memoKey.push(lookupName)
+        match self.nameMemo.get(memoKey.view()) {
+            Some(cached) => return move cached
+            None => {}
+        }
+        var sepPos = lookupName.len()
+        var i: USize = 0
+        while i + 1 < lookupName.len() {
+            if lookupName.byteAt(i) == 58 && lookupName.byteAt(i + 1) == 58 {
+                sepPos = i
+                break
+            }
+            i += 1
+        }
+        var resolvedSym = noSymbol
+        if sepPos + 2 < lookupName.len() {
+            let targetModPath = lookupName.slice(0, sepPos)
+            let memberName = lookupName.dropFirst(sepPos + 2)
+            let targetModId = self.modPathToId.get(targetModPath)
+            if targetModId != noIdx {
+                resolvedSym = moduleTopLevelSymbolByName(package, targetModId, memberName)
+            }
+        } else {
+            match scopeLookupSymbol(package, moduleId, lookupName) {
+                Some(symId) => {
+                    resolvedSym = symId
+                }
+                None => {}
+            }
+        }
+        var targetDesc = String.from("<none>")
+        if resolvedSym != noSymbol && resolvedSym < package.symbols.len() {
+            let sym = package.symbols.at(resolvedSym)
+            if sym.kind == ResolvedSymbolKind.Function && resolvedSym < state.symbolFns.len() &&
+                state.symbolFns.at(resolvedSym) != noHirFn {
+                targetDesc = String.from(state.fnMetas.at(state.symbolFns.at(resolvedSym)).defId.view())
+            } else if resolvedSym < state.symbolDecls.len() && state.symbolDecls.at(resolvedSym) != noHirDecl {
+                targetDesc = String.from(state.hir.decls.at(state.symbolDecls.at(resolvedSym)).defId.view())
+            } else if sym.kind == ResolvedSymbolKind.Module && sym.moduleId < package.modules.len() {
+                targetDesc = String.from("mod:")
+                targetDesc.push(package.modules.at(sym.moduleId).modulePath.view())
+            } else {
+                targetDesc = String.from(sym.qualifiedName.view())
+            }
+            targetDesc.push("#")
+            targetDesc.pushFormat(visibilityCode(sym.visibility))
+        }
+        let hash = hash128(targetDesc.view())
+        self.nameMemo.set(memoKey.view(), hash.view())
+        return move hash
+    }
+
+    fun validateBodyDepsWithoutMonos(
+        mut self, package: ResolvedPackage, state: SemaState, rowIndex: USize,
+    ) -> Bool {
+        let defId = String.from(self.cachedBodies.at(rowIndex).defId.view())
+        let fnId = self.defIdToFn.get(defId.view())
+        if fnId == noIdx || fnId >= state.bodyReuse.len() {
+            return false
+        }
+        if fnId < self.duplicateFnDefIds.len() && self.duplicateFnDefIds.at(fnId) {
+            return false
+        }
+        if state.bodyReuse.at(fnId) != BodyReuse.Record {
+            return false
+        }
+        let curBodyHash = self.bodyHashForFn(package, state, fnId)
+        if curBodyHash.len() == 0 || curBodyHash.view() != self.cachedBodies.at(rowIndex).bodyHash.view() {
+            return false
+        }
+        let curSigHash = self.signatureFingerprint(state, defId.view())
+        if curSigHash.view() != self.cachedBodies.at(rowIndex).selfSigHash.view() {
+            return false
+        }
+        let sigCount = self.cachedBodies.at(rowIndex).depSigs.len()
+        for i in 0..sigCount {
+            let k = String.from(self.cachedBodies.at(rowIndex).depSigs.at(i).key.view())
+            let h = String.from(self.cachedBodies.at(rowIndex).depSigs.at(i).hash.view())
+            if self.signatureFingerprint(state, k.view()).view() != h.view() {
+                return false
+            }
+        }
+        let constCount = self.cachedBodies.at(rowIndex).depConsts.len()
+        for i in 0..constCount {
+            let k = String.from(self.cachedBodies.at(rowIndex).depConsts.at(i).key.view())
+            let h = String.from(self.cachedBodies.at(rowIndex).depConsts.at(i).hash.view())
+            if self.constFingerprint(package, state, k.view()).view() != h.view() {
+                return false
+            }
+        }
+        let layoutCount = self.cachedBodies.at(rowIndex).depLayouts.len()
+        for i in 0..layoutCount {
+            let k = String.from(self.cachedBodies.at(rowIndex).depLayouts.at(i).key.view())
+            let h = String.from(self.cachedBodies.at(rowIndex).depLayouts.at(i).hash.view())
+            if self.layoutFingerprint(state, k.view()).view() != h.view() {
+                return false
+            }
+        }
+        let methodCount = self.cachedBodies.at(rowIndex).depMethods.len()
+        for i in 0..methodCount {
+            let k = String.from(self.cachedBodies.at(rowIndex).depMethods.at(i).key.view())
+            let h = String.from(self.cachedBodies.at(rowIndex).depMethods.at(i).hash.view())
+            if self.methodSetFingerprint(state, k.view()).view() != h.view() {
+                return false
+            }
+        }
+        let traitCount = self.cachedBodies.at(rowIndex).depTraits.len()
+        for i in 0..traitCount {
+            let k = String.from(self.cachedBodies.at(rowIndex).depTraits.at(i).key.view())
+            let h = String.from(self.cachedBodies.at(rowIndex).depTraits.at(i).hash.view())
+            if self.traitImplFingerprint(state, k.view()).view() != h.view() {
+                return false
+            }
+        }
+        let moduleId = state.fnMetas.at(fnId).moduleId
+        let nameCount = self.cachedBodies.at(rowIndex).depNames.len()
+        for i in 0..nameCount {
+            let k = String.from(self.cachedBodies.at(rowIndex).depNames.at(i).key.view())
+            let h = String.from(self.cachedBodies.at(rowIndex).depNames.at(i).hash.view())
+            if self.scopeBindingFingerprint(package, state, moduleId, k.view()).view() != h.view() {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun validateInstanceLocally(mut self, package: ResolvedPackage, state: SemaState, instIdx: USize) -> Bool {
+        let baseDefId = String.from(self.cachedInstances.at(instIdx).baseDefId.view())
+        let baseFnId = self.defIdToFn.get(baseDefId.view())
+        if baseFnId == noIdx || baseFnId >= state.fnMetas.len() {
+            return false
+        }
+        // Template's own body and dependencies must be valid (or if extern/bodyless, signature must exist).
+        if state.fnMetas.at(baseFnId).hasBody {
+            let tmplRowIdx = self.cachedBodyIndex.get(baseDefId.view())
+            if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
+                return false
+            }
+            let curTmplBodyHash = self.bodyHashForFn(package, state, baseFnId)
+            if curTmplBodyHash.view() != self.cachedInstances.at(instIdx).templateBodyHash.view() {
+                return false
+            }
+        }
+        let layoutCount = self.cachedInstances.at(instIdx).argLayouts.len()
+        for i in 0..layoutCount {
+            let k = String.from(self.cachedInstances.at(instIdx).argLayouts.at(i).key.view())
+            let h = String.from(self.cachedInstances.at(instIdx).argLayouts.at(i).hash.view())
+            if self.layoutFingerprint(state, k.view()).view() != h.view() {
+                return false
+            }
+        }
+        let traitCount = self.cachedInstances.at(instIdx).argTraits.len()
+        for i in 0..traitCount {
+            let k = String.from(self.cachedInstances.at(instIdx).argTraits.at(i).key.view())
+            let h = String.from(self.cachedInstances.at(instIdx).argTraits.at(i).hash.view())
+            if self.traitImplFingerprint(state, k.view()).view() != h.view() {
+                return false
+            }
+        }
+        let callCount = self.cachedInstances.at(instIdx).calledDefIds.len()
+        for i in 0..callCount {
+            let calleeDef = self.cachedInstances.at(instIdx).calledDefIds.at(i).view()
+            if self.defIdToFn.get(calleeDef) == noIdx {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fun probeCheckBodies(mut self, mut state: SemaState, package: ResolvedPackage) -> USize {
+        let fnCount = state.fnMetas.len()
+        state.bodyReuse.clear()
+        self.restoredBodyRowOfFn.clear()
+        self.prevInferredEffects.clear()
+        self.hasPrevEffects.clear()
+        for _ in 0..fnCount {
+            state.bodyReuse.push(.Full)
+            self.restoredBodyRowOfFn.push(noIdx)
+            self.prevInferredEffects.push(effectNone)
+            self.hasPrevEffects.push(false)
+        }
+        // Mark all eligible functions (including pub/pkg/private, methods, annotated, non-primitive returns,
+        // generic callers, builtin stdlib, and generic templates) as cache candidates.
+        for i in 0..state.pendingBodies.len() {
+            let pending = state.pendingBodies.at(i)
+            let id = pending.fnId
+            if id >= fnCount {
+                continue
+            }
+            if id < self.duplicateFnDefIds.len() && self.duplicateFnDefIds.at(id) {
+                continue
+            }
+            let meta = state.fnMetas.at(id)
+            if meta.isConst || meta.isAsync || meta.isInterfaceMethod || meta.defId.len() == 0 {
+                continue
+            }
+            let span = package.modules.at(pending.moduleId).arena.block(pending.blockId).span
+            let textLen = package.modules.at(pending.moduleId).sourceText.len()
+            if span.begin.byte >= span.end.byte || span.end.byte > textLen {
+                continue
+            }
+            state.bodyReuse.replaceAt(id, .Record)
+        }
+        // Record previous inferred effects for early-cutoff observability.
+        for i in 0..self.cachedBodies.len() {
+            let row = self.cachedBodies.at(i)
+            let fnId = self.defIdToFn.get(row.defId.view())
+            if fnId != noIdx && fnId < fnCount {
+                let _ = self.prevInferredEffects.replaceAt(fnId, row.inferredEffects)
+                let _ = self.hasPrevEffects.replaceAt(fnId, true)
+            }
+        }
+        // Step A: Validate every cachedBody row's non-mono dependencies.
+        self.cachedBodyValid.clear()
+        for i in 0..self.cachedBodies.len() {
+            let ok = self.validateBodyDepsWithoutMonos(package, state, i)
+            self.cachedBodyValid.push(ok)
+        }
+        // Step B: Validate every cachedInstance row locally.
+        self.cachedInstValid.clear()
+        for i in 0..self.cachedInstances.len() {
+            let ok = self.validateInstanceLocally(package, state, i)
+            self.cachedInstValid.push(ok)
+        }
+        // Step C: Converge transitive validity across nested instances and callers.
+        var changed = true
+        while changed {
+            changed = false
+            for i in 0..self.cachedInstances.len() {
+                if !self.cachedInstValid.at(i) {
+                    continue
+                }
+                let baseDefId = self.cachedInstances.at(i).baseDefId.view()
+                let baseFnId = self.defIdToFn.get(baseDefId)
+                if baseFnId != noIdx && state.fnMetas.at(baseFnId).hasBody {
+                    let tmplRowIdx = self.cachedBodyIndex.get(baseDefId)
+                    if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
+                        let _ = self.cachedInstValid.replaceAt(i, false)
+                        changed = true
+                        continue
+                    }
+                }
+                let nestedCount = self.cachedInstances.at(i).nestedInstances.len()
+                for n in 0..nestedCount {
+                    let nestedId = self.cachedInstances.at(i).nestedInstances.at(n).view()
+                    let nestedIdx = self.cachedInstIndex.get(nestedId)
+                    if nestedIdx == noIdx || !self.cachedInstValid.at(nestedIdx) {
+                        let _ = self.cachedInstValid.replaceAt(i, false)
+                        changed = true
+                        break
+                    }
+                }
+            }
+            for i in 0..self.cachedBodies.len() {
+                if !self.cachedBodyValid.at(i) {
+                    continue
+                }
+                let monoCount = self.cachedBodies.at(i).depMonos.len()
+                for m in 0..monoCount {
+                    let instId = self.cachedBodies.at(i).depMonos.at(m).view()
+                    let instIdx = self.cachedInstIndex.get(instId)
+                    if instIdx == noIdx || !self.cachedInstValid.at(instIdx) {
+                        let _ = self.cachedBodyValid.replaceAt(i, false)
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+        var validInstCount: USize = 0
+        for i in 0..self.cachedInstValid.len() {
+            if self.cachedInstValid.at(i) {
+                validInstCount += 1
+            }
+        }
+        self.reusedInstances = validInstCount
+        // Step D: Restore all validated bodies into SemaState.
+        var reused: USize = 0
+        for i in 0..self.cachedBodies.len() {
+            if !self.cachedBodyValid.at(i) {
+                continue
+            }
+            let row = self.cachedBodies.at(i)
+            let fnId = self.defIdToFn.get(row.defId.view())
+            if fnId == noIdx || fnId >= fnCount || state.bodyReuse.at(fnId) != BodyReuse.Record {
+                continue
+            }
+            var allCallsMapped = true
+            var mappedCalls = Vec::<HirFnId>.withCapacity(row.calls.len())
+            for c in 0..row.calls.len() {
+                let calleeId = self.defIdToFn.get(row.calls.at(c).view())
+                if calleeId == noIdx || calleeId >= fnCount {
+                    allCallsMapped = false
+                    break
+                }
+                mappedCalls.push(calleeId)
+            }
+            if !allCallsMapped {
+                let _ = self.cachedBodyValid.replaceAt(i, false)
+                continue
+            }
+            var meta = state.fnMetas.atMut(fnId)
+            meta.directEffects = row.directEffects
+            for c in 0..mappedCalls.len() {
+                meta.calls.push(mappedCalls.at(c))
+            }
+            state.bodyReuse.replaceAt(fnId, .Restored)
+            let _ = self.restoredBodyRowOfFn.replaceAt(fnId, i)
+            reused += 1
+        }
+        self.reusedBodies = reused
+        state.recordQueryDeps = true
+        return reused
+    }
+
+    pub fun collectTransitiveMonoEffects(
+        self,
+        state: SemaState,
+        stableCount: USize,
+        monoFnId: HirFnId,
+        mut visited: Vec<HirFnId>,
+        mut extraEffects: HirEffectBits,
+        mut outNonGenericCalls: Vec<String>,
+        mut outNestedInsts: Vec<String>,
+    ) {
+        if monoFnId >= state.fnMetas.len() {
+            return
+        }
+        for i in 0..visited.len() {
+            if visited.at(i) == monoFnId {
+                return
+            }
+        }
+        visited.push(monoFnId)
+        let meta = state.fnMetas.at(monoFnId)
+        extraEffects = extraEffects | meta.directEffects
+        for c in 0..meta.calls.len() {
+            let calleeId = meta.calls.at(c)
+            if calleeId >= state.fnMetas.len() {
+                continue
+            }
+            if calleeId < stableCount {
+                pushUniqueString(mut outNonGenericCalls, state.fnMetas.at(calleeId).defId.view())
+            } else {
+                let instId = state.fnMetas.at(calleeId).instanceId.view()
+                if instId.len() > 0 {
+                    pushUniqueString(mut outNestedInsts, instId)
+                }
+                self.collectTransitiveMonoEffects(
+                    state,
+                    stableCount,
+                    calleeId,
+                    mut visited,
+                    mut extraEffects,
+                    mut outNonGenericCalls,
+                    mut outNestedInsts,
+                )
+            }
+        }
+    }
+
+    pub fun buildInstanceRowForMono(
+        mut self,
+        state: SemaState,
+        package: ResolvedPackage,
+        stableCount: USize,
+        q: USize,
+    ) -> Option<CachedInstanceRow> {
+        if q >= state.monoQueue.len() || q >= state.monoFnIds.len() {
+            return None
+        }
+        let monoFnId = state.monoFnIds.at(q)
+        if monoFnId == noHirFn || monoFnId >= state.fnMetas.len() {
+            return None
+        }
+        let req = state.monoQueue.at(q)
+        let monoMeta = state.fnMetas.at(monoFnId)
+        let instIdText = String.from(monoMeta.instanceId.view())
+        if instIdText.len() == 0 {
+            return None
+        }
+        let baseDefIdText = String.from(monoMeta.baseDefId.view())
+        let tmplBodyHash = self.bodyHashForFn(package, state, req.fnId)
+        var ownerDeclDefId = String.empty()
+        if req.ownerDecl != noHirDecl && req.ownerDecl < state.hir.decls.len() {
+            ownerDeclDefId = String.from(state.hir.decls.at(req.ownerDecl).defId.view())
+        }
+        var argTypeSpecs = Vec::<String>.withCapacity(req.argTypes.len())
+        for a in 0..req.argTypes.len() {
+            argTypeSpecs.push(hirCanonicalTypeText(state.hir, req.argTypes.at(a)))
+        }
+        var ownerArgTypeSpecs = Vec::<String>.withCapacity(req.ownerArgTypes.len())
+        for a in 0..req.ownerArgTypes.len() {
+            ownerArgTypeSpecs.push(hirCanonicalTypeText(state.hir, req.ownerArgTypes.at(a)))
+        }
+        var receiverTypeSpec = String.empty()
+        if req.receiverType != noHirType {
+            receiverTypeSpec = hirCanonicalTypeText(state.hir, req.receiverType)
+        }
+        var argDeclIds = Vec::<HirDeclId>.withCapacity(8)
+        for a in 0..req.argTypes.len() {
+            collectMonoArgDecls(state, req.argTypes.at(a), 0, mut argDeclIds)
+        }
+        for a in 0..req.ownerArgTypes.len() {
+            collectMonoArgDecls(state, req.ownerArgTypes.at(a), 0, mut argDeclIds)
+        }
+        if req.receiverType != noHirType {
+            collectMonoArgDecls(state, req.receiverType, 0, mut argDeclIds)
+        }
+        var argLayouts = Vec::<DepPair>.withCapacity(argDeclIds.len())
+        for a in 0..argDeclIds.len() {
+            let dId = argDeclIds.at(a)
+            if dId < state.hir.decls.len() {
+                let defText = String.from(state.hir.decls.at(dId).defId.view())
+                if defText.len() > 0 {
+                    let lh = self.layoutFingerprint(state, defText.view())
+                    argLayouts.push(DepPair { key: move defText, hash: move lh })
+                }
+            }
+        }
+        var argTraits = Vec::<DepPair>.withCapacity(4)
+        if req.fnId < state.fnMetas.len() {
+            let baseParams = state.fnMetas.at(req.fnId).genericParams
+            for g in 0..baseParams.len() {
+                if g >= req.argTypes.len() {
+                    continue
+                }
+                let typeKey = hirCanonicalTypeText(state.hir, req.argTypes.at(g))
+                let bounds = baseParams.at(g).bounds
+                for b in 0..bounds.len() {
+                    var tk = String.from(typeKey.view())
+                    tk.push("::")
+                    tk.push(bounds.at(b).view())
+                    let th = self.traitImplFingerprint(state, tk.view())
+                    argTraits.push(DepPair { key: move tk, hash: move th })
+                }
+            }
+        }
+        var extraEff = effectNone
+        var nonGenCalls = Vec::<String>.withCapacity(4)
+        var nestedInsts = Vec::<String>.withCapacity(4)
+        var visited = Vec::<HirFnId>.withCapacity(8)
+        self.collectTransitiveMonoEffects(
+            state,
+            stableCount,
+            monoFnId,
+            mut visited,
+            mut extraEff,
+            mut nonGenCalls,
+            mut nestedInsts,
+        )
+        // Include function pointer refs inside the monomorphized body for reachability.
+        for ri in 0..monoMeta.depFuncRefs.len() {
+            let refFnId = monoMeta.depFuncRefs.at(ri)
+            if refFnId < stableCount {
+                pushUniqueString(mut nonGenCalls, state.fnMetas.at(refFnId).defId.view())
+            } else if refFnId < state.fnMetas.len() {
+                let rInst = state.fnMetas.at(refFnId).instanceId.view()
+                if rInst.len() > 0 {
+                    pushUniqueString(mut nestedInsts, rInst)
+                }
+            }
+        }
+        sortDepPairsInPlace(mut argLayouts)
+        sortDepPairsInPlace(mut argTraits)
+        sortStringsInPlace(mut nonGenCalls)
+        sortStringsInPlace(mut nestedInsts)
+        let inferredEff = state.hir.function(monoFnId).effects
+        var outHashD = Digest256.new()
+        outHashD.updateU64(extraEff as U64)
+        outHashD.updateU64(inferredEff as U64)
+        let outHash = String.from(outHashD.finishHex().view().slice(0, 32))
+        return Some(CachedInstanceRow {
+            instanceId: move instIdText,
+            baseDefId: move baseDefIdText,
+            templateBodyHash: move tmplBodyHash,
+            directEffects: extraEff,
+            inferredEffects: inferredEff,
+            outputHash: move outHash,
+            argLayouts: move argLayouts,
+            argTraits: move argTraits,
+            calledDefIds: move nonGenCalls,
+            nestedInstances: move nestedInsts,
+            ownerDeclDefId: move ownerDeclDefId,
+            argTypeSpecs: move argTypeSpecs,
+            ownerArgTypeSpecs: move ownerArgTypeSpecs,
+            receiverTypeSpec: move receiverTypeSpec,
+        })
+    }
+
+    pub fun buildBodyRowForFn(
+        mut self,
+        state: SemaState,
+        package: ResolvedPackage,
+        stableCount: USize,
+        id: HirFnId,
+        allowClosures: Bool,
+    ) -> Option<CachedBodyRow> {
+        if id >= state.fnMetas.len() || id >= state.hir.functions.len() {
+            return None
+        }
+        let meta = state.fnMetas.at(id)
+        if meta.defId.len() == 0 {
+            return None
+        }
+        let inferredEff = state.hir.function(id).effects
+        if id < stableCount && id < state.bodyReuse.len() {
+            if state.bodyReuse.at(id) == .Restored {
+                let rowIdx = self.restoredBodyRowOfFn.at(id)
+                if rowIdx != noIdx && rowIdx < self.cachedBodies.len() {
+                    var cloned = cloneCachedBodyRow(self.cachedBodies.at(rowIdx))
+                    cloned.inferredEffects = inferredEff
+                    var outD = Digest256.new()
+                    outD.updateU64(cloned.directEffects as U64)
+                    outD.updateU64(inferredEff as U64)
+                    cloned.outputHash = String.from(outD.finishHex().view().slice(0, 32))
+                    return Some(move cloned)
+                }
+                return None
+            }
+            if !allowClosures && (state.bodyReuse.at(id) == .Full || meta.hasClosures) {
+                return None
+            }
+        } else if !allowClosures {
+            return None
+        }
+        let defIdText = String.from(meta.defId.view())
+        var bodyHash = self.bodyHashForFn(package, state, id)
+        if bodyHash.len() == 0 {
+            if allowClosures && defIdText.view().contains("::closure#") {
+                bodyHash = String.from("closure")
+            } else {
+                return None
+            }
+        }
+        let selfSigHash = self.signatureFingerprint(state, defIdText.view())
+        var combinedDirectEff = meta.directEffects
+        var callDefIds = Vec::<String>.withCapacity(meta.calls.len())
+        var refDefIds = Vec::<String>.withCapacity(meta.depFuncRefs.len())
+        var depMonos = Vec::<String>.withCapacity(meta.depMonoIndices.len())
+        for m in 0..meta.depMonoIndices.len() {
+            let qIdx = meta.depMonoIndices.at(m)
+            if qIdx < state.monoFnIds.len() {
+                let monoFnId = state.monoFnIds.at(qIdx)
+                if monoFnId != noHirFn && monoFnId < state.fnMetas.len() {
+                    let instId = state.fnMetas.at(monoFnId).instanceId.view()
+                    if instId.len() > 0 {
+                        pushUniqueString(mut depMonos, instId)
+                    }
+                    var visited = Vec::<HirFnId>.withCapacity(8)
+                    var nestedDummy = Vec::<String>.withCapacity(4)
+                    self.collectTransitiveMonoEffects(
+                        state,
+                        stableCount,
+                        monoFnId,
+                        mut visited,
+                        mut combinedDirectEff,
+                        mut callDefIds,
+                        mut nestedDummy,
+                    )
+                }
+            }
+        }
+        var depSigs = Vec::<DepPair>.withCapacity(meta.calls.len() + meta.depFuncRefs.len())
+        var seenSigKeys = Vec::<String>.withCapacity(meta.calls.len() + meta.depFuncRefs.len())
+        for c in 0..meta.calls.len() {
+            let calleeId = meta.calls.at(c)
+            if calleeId >= state.fnMetas.len() {
+                if !allowClosures {
+                    return None
+                }
+                continue
+            }
+            if calleeId < stableCount {
+                let cDef = String.from(state.fnMetas.at(calleeId).defId.view())
+                if cDef.len() == 0 {
+                    if !allowClosures {
+                        return None
+                    }
+                    continue
+                }
+                pushUniqueString(mut callDefIds, cDef.view())
+                if !containsStringValue(seenSigKeys, cDef.view()) {
+                    seenSigKeys.push(String.from(cDef.view()))
+                    let sh = self.signatureFingerprint(state, cDef.view())
+                    depSigs.push(DepPair { key: move cDef, hash: move sh })
+                }
+            } else {
+                let instId = state.fnMetas.at(calleeId).instanceId.view()
+                if instId.len() > 0 && !instId.contains("::closure#") {
+                    pushUniqueString(mut depMonos, instId)
+                    var visited = Vec::<HirFnId>.withCapacity(8)
+                    var nestedDummy = Vec::<String>.withCapacity(4)
+                    self.collectTransitiveMonoEffects(
+                        state,
+                        stableCount,
+                        calleeId,
+                        mut visited,
+                        mut combinedDirectEff,
+                        mut callDefIds,
+                        mut nestedDummy,
+                    )
+                }
+            }
+        }
+        for ri in 0..meta.depFuncRefs.len() {
+            let refFnId = meta.depFuncRefs.at(ri)
+            if refFnId >= state.fnMetas.len() {
+                continue
+            }
+            if refFnId < stableCount {
+                let rDef = String.from(state.fnMetas.at(refFnId).defId.view())
+                if rDef.len() > 0 {
+                    pushUniqueString(mut refDefIds, rDef.view())
+                    if !containsStringValue(seenSigKeys, rDef.view()) {
+                        seenSigKeys.push(String.from(rDef.view()))
+                        let sh = self.signatureFingerprint(state, rDef.view())
+                        depSigs.push(DepPair { key: move rDef, hash: move sh })
+                    }
+                }
+            } else {
+                let instId = state.fnMetas.at(refFnId).instanceId.view()
+                if instId.len() > 0 && !instId.contains("::closure#") {
+                    pushUniqueString(mut depMonos, instId)
+                }
+            }
+        }
+        var depConsts = Vec::<DepPair>.withCapacity(meta.depConsts.len())
+        for ci in 0..meta.depConsts.len() {
+            let cDeclId = meta.depConsts.at(ci)
+            if cDeclId < state.hir.decls.len() {
+                let cDef = String.from(state.hir.decls.at(cDeclId).defId.view())
+                if cDef.len() > 0 {
+                    let ch = self.constFingerprint(package, state, cDef.view())
+                    depConsts.push(DepPair { key: move cDef, hash: move ch })
+                }
+            }
+        }
+        var depLayouts = Vec::<DepPair>.withCapacity(meta.depLayouts.len())
+        for li in 0..meta.depLayouts.len() {
+            let lDeclId = meta.depLayouts.at(li)
+            if lDeclId < state.hir.decls.len() {
+                let lDef = String.from(state.hir.decls.at(lDeclId).defId.view())
+                if lDef.len() > 0 {
+                    let lh = self.layoutFingerprint(state, lDef.view())
+                    depLayouts.push(DepPair { key: move lDef, hash: move lh })
+                }
+            }
+        }
+        var depMethods = Vec::<DepPair>.withCapacity(meta.depMethodLookups.len())
+        for mi in 0..meta.depMethodLookups.len() {
+            let mk = String.from(meta.depMethodLookups.at(mi).view())
+            let mh = self.methodSetFingerprint(state, mk.view())
+            depMethods.push(DepPair { key: move mk, hash: move mh })
+        }
+        var depTraits = Vec::<DepPair>.withCapacity(meta.depTraitChecks.len())
+        for ti in 0..meta.depTraitChecks.len() {
+            let tk = String.from(meta.depTraitChecks.at(ti).view())
+            let th = self.traitImplFingerprint(state, tk.view())
+            depTraits.push(DepPair { key: move tk, hash: move th })
+        }
+        var depNames = Vec::<DepPair>.withCapacity(meta.depNameLookups.len())
+        for ni in 0..meta.depNameLookups.len() {
+            let nk = String.from(meta.depNameLookups.at(ni).view())
+            let nh = self.scopeBindingFingerprint(package, state, meta.moduleId, nk.view())
+            depNames.push(DepPair { key: move nk, hash: move nh })
+        }
+        sortStringsInPlace(mut callDefIds)
+        sortStringsInPlace(mut refDefIds)
+        sortStringsInPlace(mut depMonos)
+        sortDepPairsInPlace(mut depSigs)
+        sortDepPairsInPlace(mut depConsts)
+        sortDepPairsInPlace(mut depLayouts)
+        sortDepPairsInPlace(mut depMethods)
+        sortDepPairsInPlace(mut depTraits)
+        sortDepPairsInPlace(mut depNames)
+        var outD = Digest256.new()
+        outD.updateU64(combinedDirectEff as U64)
+        outD.updateU64(inferredEff as U64)
+        for ci in 0..callDefIds.len() {
+            outD.updateField(callDefIds.at(ci).view())
+        }
+        let outHash = String.from(outD.finishHex().view().slice(0, 32))
+        return Some(CachedBodyRow {
+            defId: move defIdText,
+            bodyHash: move bodyHash,
+            selfSigHash: move selfSigHash,
+            directEffects: combinedDirectEff,
+            inferredEffects: inferredEff,
+            outputHash: move outHash,
+            calls: move callDefIds,
+            refDefIds: move refDefIds,
+            depSigs: move depSigs,
+            depConsts: move depConsts,
+            depLayouts: move depLayouts,
+            depMethods: move depMethods,
+            depTraits: move depTraits,
+            depNames: move depNames,
+            depMonos: move depMonos,
+        })
+    }
+
+    pub fun buildQueryDbText(
+        mut self,
+        state: SemaState,
+        package: ResolvedPackage,
+        mirRows: Vec<CachedMirRow>,
+        unitRows: Vec<CachedUnitRow>,
+    ) -> String {
+        if !self.active || self.cachePath.len() == 0 || state.diagnostics.len() > 0 {
+            return String.empty()
+        }
+        let stableCount = state.bodyReuse.len()
+        var payload = String.withCapacity(65536)
+
+        // 1. parseFile(FileId) query records
+        for m in 0..package.modules.len() {
+            let modEntry = package.modules.at(m)
+            var outD = Digest256.new()
+            outD.updateField(modEntry.sourceHash.view())
+            outD.updateU64(modEntry.ast.items.len() as U64)
+            outD.updateU64(modEntry.ast.uses.len() as U64)
+            payload.push("PF\t")
+            payload.push(escapeQueryField(modEntry.displayPath.view()).view())
+            payload.push("\t")
+            payload.push(String.from(modEntry.sourceHash.view().slice(0, 32)).view())
+            payload.push("\t")
+            payload.push(String.from(outD.finishHex().view().slice(0, 32)).view())
+            payload.push("\n")
+        }
+
+        // 2. resolveModule(ModuleId) query records
+        for m in 0..package.modules.len() {
+            let modEntry = package.modules.at(m)
+            var modD = Digest256.new()
+            modD.updateField(modEntry.modulePath.view())
+            if m < package.moduleScopes.len() {
+                let scope = package.moduleScopes.at(m)
+                modD.updateU64(scope.bindings.len() as U64)
+            }
+            payload.push("RM\t")
+            payload.push(escapeQueryField(modEntry.modulePath.view()).view())
+            payload.push("\t")
+            payload.push(String.from(modD.finishHex().view().slice(0, 32)).view())
+            payload.push("\n")
+        }
+
+        // 3. instantiate(InstanceId) records: newly instantiated + preserved valid cached instances
+        var writtenInsts = StringIndexTable.new(self.cachedInstances.len() + state.monoQueue.len() + 16)
+        for q in 0..state.monoQueue.len() {
+            match self.buildInstanceRowForMono(state, package, stableCount, q) {
+                Some(row) => {
+                    if writtenInsts.insert(row.instanceId.view(), q) {
+                        writeInstanceRow(mut payload, row)
+                    }
+                }
+                None => {}
+            }
+        }
+        // Preserve previously cached valid instances that were reused without re-instantiating.
+        for i in 0..self.cachedInstances.len() {
+            if !self.cachedInstValid.at(i) {
+                continue
+            }
+            let row = self.cachedInstances.at(i)
+            if !writtenInsts.insert(row.instanceId.view(), i) {
+                continue
+            }
+            writeInstanceRow(mut payload, row)
+        }
+
+        // 4. checkBody(DefId) + inferEffects(DefId) records
+        var earlyCutoffs: USize = 0
+        for id in 0..stableCount {
+            if state.bodyReuse.at(id) == .Full {
+                continue
+            }
+            if state.bodyReuse.at(id) == .Record {
+                let inferredEff = state.hir.function(id).effects
+                if id < self.hasPrevEffects.len() && self.hasPrevEffects.at(id) &&
+                    self.prevInferredEffects.at(id) == inferredEff {
+                    earlyCutoffs += 1
+                }
+            }
+            match self.buildBodyRowForFn(state, package, stableCount, id, false) {
+                Some(row) => {
+                    writeBodyRow(mut payload, row)
+                }
+                None => {}
+            }
+        }
+        self.earlyCutoffCount = earlyCutoffs
+
+        // 5. lowerMir(InstanceId) & emitCodegenUnit(UnitId) records
+        let activeMir = if mirRows.len() > 0 { mirRows } else { self.cachedMirRows }
+        for i in 0..activeMir.len() {
+            let mr = activeMir.at(i)
+            payload.push("LM\t")
+            payload.push(escapeQueryField(mr.instanceId.view()).view())
+            payload.push("\t")
+            payload.push(mr.inputHash.view())
+            payload.push("\t")
+            payload.push(mr.outputHash.view())
+            payload.push("\n")
+        }
+        let activeUnits = if unitRows.len() > 0 { unitRows } else { self.cachedUnitRows }
+        for i in 0..activeUnits.len() {
+            let ur = activeUnits.at(i)
+            payload.push("CU\t")
+            payload.pushFormat(ur.unitId)
+            payload.push("\t")
+            payload.push(ur.unitInputHash.view())
+            payload.push("\t")
+            payload.push(ur.objectKey.view())
+            payload.push("\n")
+        }
+
+        let digestHex = fingerprintText(payload.view())
+        var full = String.withCapacity(payload.len() + 160)
+        full.push(queryFormatHeader)
+        full.push("\nDIGEST ")
+        full.push(digestHex.view())
+        full.push("\nENV ")
+        full.push(self.envFingerprint.view())
+        full.push("\n")
+        full.push(payload.view())
+        return move full
+    }
+
+    pub fun publishQueries(
+        mut self,
+        state: SemaState,
+        package: ResolvedPackage,
+        mirRows: Vec<CachedMirRow>,
+        unitRows: Vec<CachedUnitRow>,
+    ) {
+        let full = self.buildQueryDbText(state, package, mirRows, unitRows)
+        if full.len() > 0 {
+            writeQueryDbText(self.cachePath.view(), full.view())
+        }
+    }
+}
+
+pub fun writeQueryDbText(cachePath: Text, full: Text) {
+    if cachePath.len() == 0 || full.len() == 0 {
+        return
+    }
+    var lastSlash = cachePath.len()
+    for i in 0..cachePath.len() {
+        if cachePath.byteAt(i) == 47 {
+            lastSlash = i
+        }
+    }
+    if lastSlash < cachePath.len() && lastSlash > 0 {
+        let parent = cachePath.slice(0, lastSlash)
+        let _ = createDirAll(parent)
+    }
+    let _ = writeAtomic(cachePath, full.asBytes())
+}
+
+fun collectMonoArgDecls(state: SemaState, typeId: HirTypeId, depth: USize, mut out: Vec<HirDeclId>) {
+    if depth > 12 || typeId == noHirType || typeId >= state.hir.types.len() {
+        return
+    }
+    let ty = state.hir.types.at(typeId)
+    if ty.declId != noHirDecl && ty.declId < state.hir.decls.len() {
+        var found = false
+        for i in 0..out.len() {
+            if out.at(i) == ty.declId {
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(ty.declId)
+        }
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == .Type {
+            collectMonoArgDecls(state, arg.typeId, depth + 1, mut out)
+        }
+    }
+    for i in 0..ty.elements.len() {
+        collectMonoArgDecls(state, ty.elements.at(i), depth + 1, mut out)
+    }
+    if ty.innerType != noHirType {
+        collectMonoArgDecls(state, ty.innerType, depth + 1, mut out)
+    }
+}
+
+fun writeInstanceRow(mut out: String, row: CachedInstanceRow) {
+    out.push("IN\t")
+    out.push(escapeQueryField(row.instanceId.view()).view())
+    out.push("\t")
+    out.push(escapeQueryField(row.baseDefId.view()).view())
+    out.push("\t")
+    out.push(row.templateBodyHash.view())
+    out.push("\t")
+    out.pushFormat(row.directEffects)
+    out.push("\t")
+    out.pushFormat(row.inferredEffects)
+    out.push("\t")
+    out.push(row.outputHash.view())
+    out.push("\t")
+    out.push(encodeDepPairs(row.argLayouts).view())
+    out.push("\t")
+    out.push(encodeDepPairs(row.argTraits).view())
+    out.push("\t")
+    out.push(encodeStringList(row.calledDefIds).view())
+    out.push("\t")
+    out.push(encodeStringList(row.nestedInstances).view())
+    out.push("\t")
+    out.push(escapeQueryField(row.ownerDeclDefId.view()).view())
+    out.push("\t")
+    out.push(encodeStringList(row.argTypeSpecs).view())
+    out.push("\t")
+    out.push(encodeStringList(row.ownerArgTypeSpecs).view())
+    out.push("\t")
+    out.push(escapeQueryField(row.receiverTypeSpec.view()).view())
+    out.push("\n")
+}
+
+fun writeBodyRow(mut out: String, row: CachedBodyRow) {
+    out.push("CB\t")
+    out.push(escapeQueryField(row.defId.view()).view())
+    out.push("\t")
+    out.push(row.bodyHash.view())
+    out.push("\t")
+    out.push(row.selfSigHash.view())
+    out.push("\t")
+    out.pushFormat(row.directEffects)
+    out.push("\t")
+    out.pushFormat(row.inferredEffects)
+    out.push("\t")
+    out.push(row.outputHash.view())
+    out.push("\t")
+    out.push(encodeStringList(row.calls).view())
+    out.push("\t")
+    out.push(encodeStringList(row.refDefIds).view())
+    out.push("\t")
+    out.push(encodeDepPairs(row.depSigs).view())
+    out.push("\t")
+    out.push(encodeDepPairs(row.depConsts).view())
+    out.push("\t")
+    out.push(encodeDepPairs(row.depLayouts).view())
+    out.push("\t")
+    out.push(encodeDepPairs(row.depMethods).view())
+    out.push("\t")
+    out.push(encodeDepPairs(row.depTraits).view())
+    out.push("\t")
+    out.push(encodeDepPairs(row.depNames).view())
+    out.push("\t")
+    out.push(encodeStringList(row.depMonos).view())
+    out.push("\n")
+}
+
+fun loadQueryDbFile(mut session: QuerySession) {
+    if session.cachePath.len() == 0 {
+        return
+    }
+    var raw = String.empty()
+    match readToString(session.cachePath.view()) {
+        Ok(text) => {
+            raw = move text
+        }
+        Err(_) => return
+    }
+    // Parse 3-line header: magic, DIGEST, ENV, then authenticate payload.
+    var nl1 = raw.len()
+    var nl2 = raw.len()
+    var nl3 = raw.len()
+    var pos: USize = 0
+    while pos < raw.len() {
+        if raw.view().byteAt(pos) == 10 {
+            if nl1 == raw.len() {
+                nl1 = pos
+            } else if nl2 == raw.len() {
+                nl2 = pos
+            } else {
+                nl3 = pos
+                break
+            }
+        }
+        pos += 1
+    }
+    if nl3 >= raw.len() {
+        return
+    }
+    let line1 = raw.view().slice(0, nl1)
+    let line2 = raw.view().slice(nl1 + 1, nl2)
+    let line3 = raw.view().slice(nl2 + 1, nl3)
+    if line1 != queryFormatHeader || !line2.startsWith("DIGEST ") || !line3.startsWith("ENV ") {
+        return
+    }
+    let expectedDigest = line2.dropFirst(7)
+    let storedEnv = line3.dropFirst(4)
+    if storedEnv != session.envFingerprint.view() {
+        return
+    }
+    let payload = raw.view().dropFirst(nl3 + 1)
+    if fingerprintText(payload).view() != expectedDigest {
+        return
+    }
+    var bodies = Vec::<CachedBodyRow>.withCapacity(256)
+    var bodyIdx = StringIndexTable.new(256)
+    var insts = Vec::<CachedInstanceRow>.withCapacity(256)
+    var instIdx = StringIndexTable.new(256)
+    var mirs = Vec::<CachedMirRow>.withCapacity(32)
+    var units = Vec::<CachedUnitRow>.withCapacity(16)
+    for line in payload.lines() {
+        if line.len() == 0 {
+            continue
+        }
+        var cols = Vec::<Text>.withCapacity(16)
+        for col in line.split("\t") {
+            cols.push(col)
+        }
+        if cols.len() == 0 {
+            continue
+        }
+        let tag = cols.at(0)
+        if tag == "CB" {
+            if cols.len() != 16 {
+                return
+            }
+            let defId = match unescapeQueryField(cols.at(1)) {
+                Some(v) => move v
+                None => return
+            }
+            let dirEff = match parseU32Digits(cols.at(4)) {
+                Some(v) => v
+                None => return
+            }
+            let infEff = match parseU32Digits(cols.at(5)) {
+                Some(v) => v
+                None => return
+            }
+            let calls = match decodeStringList(cols.at(7)) {
+                Some(v) => move v
+                None => return
+            }
+            let refDefIds = match decodeStringList(cols.at(8)) {
+                Some(v) => move v
+                None => return
+            }
+            let depSigs = match decodeDepPairs(cols.at(9)) {
+                Some(v) => move v
+                None => return
+            }
+            let depConsts = match decodeDepPairs(cols.at(10)) {
+                Some(v) => move v
+                None => return
+            }
+            let depLayouts = match decodeDepPairs(cols.at(11)) {
+                Some(v) => move v
+                None => return
+            }
+            let depMethods = match decodeDepPairs(cols.at(12)) {
+                Some(v) => move v
+                None => return
+            }
+            let depTraits = match decodeDepPairs(cols.at(13)) {
+                Some(v) => move v
+                None => return
+            }
+            let depNames = match decodeDepPairs(cols.at(14)) {
+                Some(v) => move v
+                None => return
+            }
+            let depMonos = match decodeStringList(cols.at(15)) {
+                Some(v) => move v
+                None => return
+            }
+            let rowIndex = bodies.len()
+            let _ = bodyIdx.insert(defId.view(), rowIndex)
+            bodies.push(CachedBodyRow {
+                defId: move defId,
+                bodyHash: String.from(cols.at(2)),
+                selfSigHash: String.from(cols.at(3)),
+                directEffects: dirEff,
+                inferredEffects: infEff,
+                outputHash: String.from(cols.at(6)),
+                calls: move calls,
+                refDefIds: move refDefIds,
+                depSigs: move depSigs,
+                depConsts: move depConsts,
+                depLayouts: move depLayouts,
+                depMethods: move depMethods,
+                depTraits: move depTraits,
+                depNames: move depNames,
+                depMonos: move depMonos,
+            })
+        } else if tag == "IN" {
+            if cols.len() != 15 {
+                return
+            }
+            let instId = match unescapeQueryField(cols.at(1)) {
+                Some(v) => move v
+                None => return
+            }
+            let baseDefId = match unescapeQueryField(cols.at(2)) {
+                Some(v) => move v
+                None => return
+            }
+            let dirEff = match parseU32Digits(cols.at(4)) {
+                Some(v) => v
+                None => return
+            }
+            let infEff = match parseU32Digits(cols.at(5)) {
+                Some(v) => v
+                None => return
+            }
+            let argLayouts = match decodeDepPairs(cols.at(7)) {
+                Some(v) => move v
+                None => return
+            }
+            let argTraits = match decodeDepPairs(cols.at(8)) {
+                Some(v) => move v
+                None => return
+            }
+            let calledDefIds = match decodeStringList(cols.at(9)) {
+                Some(v) => move v
+                None => return
+            }
+            let nestedInstances = match decodeStringList(cols.at(10)) {
+                Some(v) => move v
+                None => return
+            }
+            let ownerDeclDefId = match unescapeQueryField(cols.at(11)) {
+                Some(v) => move v
+                None => return
+            }
+            let argTypeSpecs = match decodeStringList(cols.at(12)) {
+                Some(v) => move v
+                None => return
+            }
+            let ownerArgTypeSpecs = match decodeStringList(cols.at(13)) {
+                Some(v) => move v
+                None => return
+            }
+            let receiverTypeSpec = match unescapeQueryField(cols.at(14)) {
+                Some(v) => move v
+                None => return
+            }
+            let rowIndex = insts.len()
+            let _ = instIdx.insert(instId.view(), rowIndex)
+            insts.push(CachedInstanceRow {
+                instanceId: move instId,
+                baseDefId: move baseDefId,
+                templateBodyHash: String.from(cols.at(3)),
+                directEffects: dirEff,
+                inferredEffects: infEff,
+                outputHash: String.from(cols.at(6)),
+                argLayouts: move argLayouts,
+                argTraits: move argTraits,
+                calledDefIds: move calledDefIds,
+                nestedInstances: move nestedInstances,
+                ownerDeclDefId: move ownerDeclDefId,
+                argTypeSpecs: move argTypeSpecs,
+                ownerArgTypeSpecs: move ownerArgTypeSpecs,
+                receiverTypeSpec: move receiverTypeSpec,
+            })
+        } else if tag == "LM" {
+            if cols.len() != 4 {
+                return
+            }
+            match unescapeQueryField(cols.at(1)) {
+                Some(instId) => {
+                    mirs.push(CachedMirRow {
+                        instanceId: move instId,
+                        inputHash: String.from(cols.at(2)),
+                        outputHash: String.from(cols.at(3)),
+                    })
+                }
+                None => return
+            }
+        } else if tag == "CU" {
+            if cols.len() != 4 {
+                return
+            }
+            match parseUsizeStrict(cols.at(1)) {
+                Some(unitId) => {
+                    units.push(CachedUnitRow {
+                        unitId: unitId,
+                        unitInputHash: String.from(cols.at(2)),
+                        objectKey: String.from(cols.at(3)),
+                    })
+                }
+                None => return
+            }
+        }
+    }
+    session.cachedBodies = move bodies
+    session.cachedBodyIndex = move bodyIdx
+    session.cachedInstances = move insts
+    session.cachedInstIndex = move instIdx
+    session.cachedMirRows = move mirs
+    session.cachedUnitRows = move units
+}
+
+pub fun beginQuerySession(
+    options: CliOptions,
+    request: ResolveRequest,
+    package: ResolvedPackage,
+    mut state: SemaState,
+) -> QuerySession {
+    let _ = request
+    // Lower pending constants first so constValue(DefId) hashes resolved expressions.
+    lowerPendingConsts(mut state, package)
+    let fnCount = state.fnMetas.len()
+    var defIdToFn = StringIndexTable.new(fnCount + 16)
+    var duplicateFnDefIds = Vec::<Bool>.withCapacity(fnCount)
+    for _ in 0..fnCount {
+        duplicateFnDefIds.push(false)
+    }
+    for i in 0..fnCount {
+        let defId = state.fnMetas.at(i).defId.view()
+        if defId.len() == 0 {
+            continue
+        }
+        let existing = defIdToFn.get(defId)
+        if existing != noIdx {
+            let _ = duplicateFnDefIds.replaceAt(existing, true)
+            let _ = duplicateFnDefIds.replaceAt(i, true)
+        } else {
+            let _ = defIdToFn.insert(defId, i)
+        }
+    }
+    var defIdToDecl = StringIndexTable.new(state.hir.decls.len() + 16)
+    for i in 0..state.hir.decls.len() {
+        let defId = state.hir.decls.at(i).defId.view()
+        if defId.len() > 0 {
+            let _ = defIdToDecl.insert(defId, i)
+        }
+    }
+    var modPathToId = StringIndexTable.new(package.modules.len() + 8)
+    for i in 0..package.modules.len() {
+        let _ = modPathToId.insert(package.modules.at(i).modulePath.view(), i)
+    }
+    let declCount = state.hir.decls.len()
+    var implsByTarget = Vec::<Vec<USize>>.withCapacity(declCount)
+    var constPendingByDecl = Vec::<USize>.withCapacity(declCount)
+    for _ in 0..declCount {
+        implsByTarget.push(Vec::<USize>.withCapacity(0))
+        constPendingByDecl.push(noIdx)
+    }
+    for i in 0..state.hir.impls.len() {
+        let target = state.hir.impls.at(i).targetDecl
+        if target < declCount {
+            implsByTarget.atMut(target).push(i)
+        }
+    }
+    for i in 0..state.pendingConsts.len() {
+        let d = state.pendingConsts.at(i).declId
+        if d < declCount {
+            let _ = constPendingByDecl.replaceAt(d, i)
+        }
+    }
+    var bodyHashMemo = Vec::<String>.withCapacity(fnCount)
+    for _ in 0..fnCount {
+        bodyHashMemo.push(String.empty())
+    }
+    var cwdText = String.empty()
+    match env.currentDir() {
+        Ok(dir) => {
+            cwdText = String.from(dir.asText())
+        }
+        Err(_) => {}
+    }
+    let cache = cacheRoot(options)
+    var cachePath = String.empty()
+    var active = false
+    if cache.len() > 0 {
+        var keyD = Digest256.new()
+        keyD.updateField(cwdText.view())
+        keyD.updateField(options.input.view())
+        keyD.updateField(package.rootPackage.view())
+        let projectKey = keyD.finishHex()
+        let checksDir = pathJoin(cache.view(), "checks-v1")
+        var fileName = String.from(projectKey.view())
+        fileName.push(".qdb")
+        cachePath = pathJoin(checksDir.view(), fileName.view())
+        active = true
+    }
+    let envFp = computeEnvFingerprint(options, package, cwdText.view())
+    var session = QuerySession {
+        active: active,
+        cachePath: move cachePath,
+        envFingerprint: move envFp,
+        reusedBodies: 0,
+        reusedInstances: 0,
+        earlyCutoffCount: 0,
+        defIdToFn: move defIdToFn,
+        duplicateFnDefIds: move duplicateFnDefIds,
+        defIdToDecl: move defIdToDecl,
+        modPathToId: move modPathToId,
+        implsByTarget: move implsByTarget,
+        constPendingByDecl: move constPendingByDecl,
+        bodyHashMemo: move bodyHashMemo,
+        sigMemo: StringValueTable.new(128),
+        fromMemo: StringValueTable.new(64),
+        layoutMemo: StringValueTable.new(128),
+        constMemo: StringValueTable.new(32),
+        methodMemo: StringValueTable.new(128),
+        traitMemo: StringValueTable.new(64),
+        nameMemo: StringValueTable.new(256),
+        cachedBodies: Vec::<CachedBodyRow>.withCapacity(0),
+        cachedBodyIndex: StringIndexTable.new(0),
+        cachedInstances: Vec::<CachedInstanceRow>.withCapacity(0),
+        cachedInstIndex: StringIndexTable.new(0),
+        cachedBodyValid: Vec::<Bool>.withCapacity(0),
+        cachedInstValid: Vec::<Bool>.withCapacity(0),
+        cachedMirRows: Vec::<CachedMirRow>.withCapacity(0),
+        cachedUnitRows: Vec::<CachedUnitRow>.withCapacity(0),
+        restoredBodyRowOfFn: Vec::<USize>.withCapacity(0),
+        prevInferredEffects: Vec::<HirEffectBits>.withCapacity(0),
+        hasPrevEffects: Vec::<Bool>.withCapacity(0),
+    }
+    if session.active {
+        loadQueryDbFile(mut session)
+    }
+    return move session
+}
+
+example queryEngineEncodingAndIndex {
+    var tbl = StringIndexTable.new(4)
+    expect tbl.get("missing") == noIdx
+    expect tbl.insert("zeno::zeno.hir::fun:a", 10)
+    expect !tbl.insert("zeno::zeno.hir::fun:a", 11)
+    expect tbl.get("zeno::zeno.hir::fun:a") == 11
+    var i: USize = 0
+    while i < 80 {
+        var k = String.from("key_")
+        k.pushFormat(i)
+        expect tbl.insert(k.view(), i + 100)
+        i += 1
+    }
+    expect tbl.get("key_42") == 142
+    expect tbl.get("key_79") == 179
+
+    let tricky = "alloc::alloc.vec::impl:Vec::push<I32>[impl=Vec];a=b\t%\n"
+    let escaped = escapeQueryField(tricky)
+    expect !escaped.view().contains("\t")
+    expect !escaped.view().contains("\n")
+    expect !escaped.view().contains(";")
+    expect !escaped.view().contains("=")
+    match unescapeQueryField(escaped.view()) {
+        Some(decoded) => {
+            expect decoded.view() == tricky
+        }
+        None => {
+            expect false
+        }
+    }
+}

@@ -10,7 +10,7 @@
 //! use std.io.{Reader, Writer}
 //! ```
 
-use core.alloc.AllocError
+use core.alloc.{AllocError, Allocator}
 use core.format.{FormatError, FormatSink}
 use core.mem.replace
 use core.raw.{
@@ -30,15 +30,13 @@ fun bufferAllocationError(error: AllocError) -> IoError {
     }
 }
 
-fun appendUtf8(mut out: String, bytes: Bytes) -> Result<Bool, IoError> {
+fun appendUtf8<A: Allocator>(mut out: String<A>, bytes: Bytes) -> Result<Bool, IoError> {
     match Text.fromUtf8(bytes) {
         Ok(text) => {
-            match out.tryReserve(text.len()) {
-                Ok(_) => {}
+            match out.tryPush(text) {
+                Ok(_) => return Ok(true)
                 Err(error) => return Err(bufferAllocationError(error))
             }
-            out.push(text)
-            return Ok(true)
         }
         Err(_) => return Err(.InvalidUtf8),
     }
@@ -153,9 +151,15 @@ impl<R: Reader> BufReader<R> {
     /// Copies through EOF without flushing `dst`. Returns the error and the
     /// number of bytes accepted by `dst` if copying stops early.
     /// Only accepted bytes are consumed, so a subsequent call can resume.
+    /// If the count would exceed `U64`, returns `InvalidInput` and leaves the
+    /// remaining bytes buffered.
     pub fun copyTo<W: Writer>(mut self, mut dst: W) -> Result<U64, (IoError, U64)> {
-        var total: U64 = 0
         let maximum: U64 = 0 -% 1
+        return self.copyToWithLimit(mut dst, maximum)
+    }
+
+    fun copyToWithLimit<W: Writer>(mut self, mut dst: W, maximum: U64) -> Result<U64, (IoError, U64)> {
+        var total: U64 = 0
         loop {
             var accepted: USize = 0
             match self.fillBuf() {
@@ -164,11 +168,15 @@ impl<R: Reader> BufReader<R> {
                     if bytes.len() == 0 {
                         return Ok(total)
                     }
-                    let length = bytes.len()
-                    if (length as U64) > maximum - total {
+                    let budget = maximum - total
+                    if budget == 0 {
                         return Err((IoError.InvalidInput, total))
                     }
-                    match dst.write(bytes) {
+                    var length = bytes.len()
+                    if budget < (length as U64) {
+                        length = USize.truncate(budget)
+                    }
+                    match dst.write(bytes.slice(0, length)) {
                         Ok(count) => {
                             if count == 0 || count > length {
                                 return Err((IoError.Other, total))
@@ -232,9 +240,12 @@ impl<R: Reader> BufReader<R> {
     ///
     /// A line exceeding `maxBytes` (including its newline) returns `LineTooLong`
     /// without consuming it, so it can be retried with a larger limit. Read-ahead
-    /// stays buffered. Invalid UTF-8 consumes the line and returns `InvalidUtf8`.
+    /// stays buffered. A source I/O error also leaves any buffered prefix available
+    /// for retry. Invalid UTF-8 consumes the line and returns `InvalidUtf8`.
+    /// If `out` cannot grow, the complete line stays buffered and can be retried
+    /// with a different destination.
     /// On any error, `out` is unchanged. Returns `Ok(false)` at EOF.
-    pub fun readLine(mut self, mut out: String, maxBytes: USize) -> Result<Bool, IoError> {
+    pub fun readLine<A: Allocator>(mut self, mut out: String<A>, maxBytes: USize) -> Result<Bool, IoError> {
         var scanned: USize = 0
         loop {
             let available = self.filled - self.pos
@@ -324,7 +335,7 @@ impl<R: Reader> BufReader<R> {
         }
     }
 
-    fun finishLine(mut self, mut out: String, count: USize) -> Result<Bool, IoError> {
+    fun finishLine<A: Allocator>(mut self, mut out: String<A>, count: USize) -> Result<Bool, IoError> {
         let start = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
         let result = appendUtf8(mut out, sliceFromRawParts(start, count))
         if result.isOk() || result is Err(IoError.InvalidUtf8) {
@@ -784,8 +795,15 @@ impl FormatSink for ByteCursor {
 /// Copies all bytes from `src` to `dst` until `src` reaches EOF, returning the total
 /// number of bytes copied. Does not flush `dst`.
 /// If writing fails, bytes already read from `src` may not reach `dst`.
+/// If the byte count would exceed `U64`, returns `InvalidInput` before writing
+/// the chunk that would overflow it.
 /// Use [BufReader.copyTo] to retain unread bytes and resume.
 pub fun copy<R: Reader, W: Writer>(mut src: R, mut dst: W) -> Result<U64, IoError> {
+    let maximum: U64 = 0 -% 1
+    return copyWithLimit(mut src, mut dst, maximum)
+}
+
+fun copyWithLimit<R: Reader, W: Writer>(mut src: R, mut dst: W, maximum: U64) -> Result<U64, IoError> {
     var scratch = Buffer.empty()
     match scratch.tryReserve(defaultBufferCapacity) {
         Ok(_) => {}
@@ -793,10 +811,31 @@ pub fun copy<R: Reader, W: Writer>(mut src: R, mut dst: W) -> Result<U64, IoErro
     }
     let scratchPtr = mutSliceAsPtr(scratch.viewMut())
     ptrWriteBytes(scratchPtr, 0, defaultBufferCapacity)
+    var slot = mutSliceFromRawParts(scratchPtr, defaultBufferCapacity)
+    return copyWithScratchLimit(mut src, mut dst, mut slot, maximum)
+}
+
+/// Copies through EOF using caller-provided scratch storage, without allocating
+/// an internal buffer or flushing `dst`. The underlying streams may allocate.
+/// Empty scratch storage returns `InvalidInput` before touching either stream.
+/// Like [copy], a failed write may leave source bytes consumed but unwritten.
+pub fun copyWithScratch<R: Reader, W: Writer>(mut src: R, mut dst: W, mut scratch: MutBytes) -> Result<U64, IoError> {
+    let maximum: U64 = 0 -% 1
+    return copyWithScratchLimit(mut src, mut dst, mut scratch, maximum)
+}
+
+fun copyWithScratchLimit<R: Reader, W: Writer>(
+    mut src: R, mut dst: W, mut scratch: MutBytes, maximum: U64,
+) -> Result<U64, IoError> {
+    let capacity = scratch.len()
+    if capacity == 0 {
+        return Err(.InvalidInput)
+    }
+    let scratchPtr = mutSliceAsPtr(scratch)
     let scratchReadPtr = ptrAsConst(scratchPtr)
     var total: U64 = 0
     while true {
-        var slot = mutSliceFromRawParts(scratchPtr, defaultBufferCapacity)
+        var slot = mutSliceFromRawParts(scratchPtr, capacity)
         var readCount: USize = 0
         while true {
             match src.read(slot) {
@@ -811,8 +850,12 @@ pub fun copy<R: Reader, W: Writer>(mut src: R, mut dst: W) -> Result<U64, IoErro
         if readCount == 0 {
             break
         }
-        if readCount > defaultBufferCapacity {
+        if readCount > capacity {
             return Err(.Other)
+        }
+        let chunkLength = readCount as U64
+        if chunkLength > maximum - total {
+            return Err(.InvalidInput)
         }
         var written: USize = 0
         while written < readCount {
@@ -828,7 +871,32 @@ pub fun copy<R: Reader, W: Writer>(mut src: R, mut dst: W) -> Result<U64, IoErro
                 Err(error) => return Err(error),
             }
         }
-        total += readCount as U64
+        total += chunkLength
     }
     return Ok(total)
+}
+
+example copyCountOverflowDoesNotWriteTheOverflowingChunk {
+    var source = ByteCursor.fromBytes("abcd".asBytes())
+    var destination = ByteCursor.fromBytes("prefix".asBytes())
+    destination.setPosition(destination.len())
+    expect copyWithLimit(mut source, mut destination, 3) == Err(IoError.InvalidInput)
+    expect source.position() == 4
+    expect destination.len() == 6
+    expect destination.position() == 6
+    source.reset()
+    expect copyWithLimit(mut source, mut destination, 4) == Ok(4)
+    expect destination.len() == 10
+}
+
+example bufferedCopyResumesAtCountLimit {
+    var reader = BufReader.withCapacity(ByteCursor.fromBytes("abcd".asBytes()), 4)
+    var destination = ByteCursor.empty()
+    expect reader.copyToWithLimit(mut destination, 3) == Err((IoError.InvalidInput, 3))
+    expect destination.len() == 3
+    expect reader.buffered() == 1
+    expect reader.copyToWithLimit(mut destination, 1) == Ok(1)
+    let bytes = destination.asBytes()
+    expect bytes.len() == 4
+    expect bytes[0] == 97 && bytes[1] == 98 && bytes[2] == 99 && bytes[3] == 100
 }

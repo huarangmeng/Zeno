@@ -17,6 +17,7 @@
 #if defined(__APPLE__)
 #include <chrono>
 #include <condition_variable>
+#include <malloc/malloc.h>
 #include <mutex>
 #include <thread>
 #endif
@@ -34,8 +35,42 @@
 static thread_local int injectedSyncError;
 static thread_local unsigned injectedSyncCalls;
 static thread_local bool expectPrivateSyncDescriptor;
+static thread_local size_t maximumReallocation;
+static thread_local unsigned rejectedReallocations;
+
+extern "C" void *fakeRealloc(void *, size_t)
+#if defined(__APPLE__)
+    __asm__("_realloc");
+#else
+    __asm__("realloc");
+#endif
+
+extern "C" void *fakeRealloc(void *pointer, size_t size) {
+  if (maximumReallocation != 0 && size > maximumReallocation) {
+    ++rejectedReallocations;
+    errno = ENOMEM;
+    return nullptr;
+  }
+  const auto realRealloc =
+      reinterpret_cast<void *(*)(void *, size_t)>(::dlsym(RTLD_NEXT, "realloc"));
+  assert(realRealloc != nullptr);
+  return realRealloc(pointer, size);
+}
 
 #if defined(__APPLE__)
+static thread_local bool failNextAllocation;
+
+extern "C" void *fakeMalloc(size_t) __asm__("_malloc");
+
+extern "C" void *fakeMalloc(size_t size) {
+  if (failNextAllocation) {
+    failNextAllocation = false;
+    errno = ENOMEM;
+    return nullptr;
+  }
+  return ::malloc_zone_malloc(::malloc_default_zone(), size);
+}
+
 static std::mutex launchTestMutex;
 static std::condition_variable launchTestEvent;
 static bool firstPipePending;
@@ -345,6 +380,20 @@ void testFileIo(const std::string &root) {
          ZENO_RUNTIME_HOST_INVALID_ARGUMENT);
   assert(zeno_runtime_io_file_close(file) == ZENO_RUNTIME_HOST_OK);
   file = nullptr;
+
+#if defined(__APPLE__)
+  const auto existing = byteView(path);
+  const auto absent = byteView(missing);
+  failNextAllocation = true;
+  assert(zeno_runtime_io_file_create(existing, &file) ==
+         ZENO_RUNTIME_HOST_OUT_OF_MEMORY);
+  assert(!failNextAllocation && file == nullptr);
+  failNextAllocation = true;
+  assert(zeno_runtime_io_file_create(absent, &file) ==
+         ZENO_RUNTIME_HOST_OUT_OF_MEMORY);
+  assert(!failNextAllocation && file == nullptr);
+  assert(::access(missing.c_str(), F_OK) == -1 && errno == ENOENT);
+#endif
 
   zeno_runtime_host_buffer readBack{};
   assert(zeno_runtime_fs_read_all(byteView(path), &readBack) ==
@@ -1413,6 +1462,29 @@ void testTime() {
   assert(wall > 1577836800ULL);
 }
 
+void testFileReadWithLimitedGrowth(const std::string &root) {
+  const std::string path = joinPath(root, "limited-growth.txt");
+  const std::string payload = std::string(8192, 'a') + "xyz";
+  assert(zeno_runtime_fs_write_all(byteView(path), byteView(payload)) ==
+         ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_host_buffer buffer{};
+
+  maximumReallocation = payload.size();
+  const auto recovered = zeno_runtime_fs_read_all(byteView(path), &buffer);
+  maximumReallocation = 0;
+  assert(recovered == ZENO_RUNTIME_HOST_OK);
+  assert(rejectedReallocations == 1);
+  assert(textOf(buffer) == payload);
+  zeno_runtime_host_buffer_free(&buffer);
+
+  maximumReallocation = payload.size() - 1;
+  const auto failed = zeno_runtime_fs_read_all(byteView(path), &buffer);
+  maximumReallocation = 0;
+  assert(failed == ZENO_RUNTIME_HOST_OUT_OF_MEMORY);
+  assert(rejectedReallocations == 3);
+  assert(buffer.data == nullptr && buffer.length == 0 && buffer.capacity == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1430,6 +1502,7 @@ int main() {
   std::free(systemCwd);
   const std::string root = makeSmokeRoot();
   testFileIo(root);
+  testFileReadWithLimitedGrowth(root);
   testFilesystem(root);
   testEnvironment(root);
   testProcess(root);

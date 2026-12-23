@@ -20,8 +20,11 @@ pub fun count(move data: Buffer) -> Result<USize, ThreadError> {
 ## 共享写入
 
 - `Mutex<T>.lock()`（与非阻塞 `tryLock()`）返回内建守卫视图 `MutexGuard<T>`（来源为 `self`），正常离开作用域、提前 `return`、失败传播 `?`、`break`/`continue` 均按词法清理顺序自动解锁，也可通过 `MutexGuard.unlock(move guard)` 显式提前解锁。
-- `MutexGuard<T>` 自动投影内部 `T` 的字段与方法（`let` 绑定只读，`var` 绑定唯一可写），整体赋值或显式区分使用 `.value`。`MutexGuard<T>` 是来源屏障：经 `guard` 派生的视图或借用只能锁住局部 `guard`，不能穿透继承 `Mutex`，因此无法逃出解锁边界。`MutexGuard<T>` 禁止跨越 `await` 挂起点（E0507），结构性保证禁止持锁挂起。
-- `Atomic<U64>` 初始接口提供顺序一致的 `load`、`store` 和 `fetchAdd`。读改写操作返回更新前的值。这些操作经只读接收者执行，内部状态由 `Interior<T>` 承载，见 [内部可变性](SAFETY.md)。
+- `MutexGuard<T>` 自动投影内部 `T` 的字段和借用接收者的方法（`let` 绑定只读，`var` 绑定唯一可写），整体赋值或显式区分使用 `.value`。投影不转移载荷的所有权。`MutexGuard<T>` 是来源屏障：经 `guard` 派生的视图或借用只能锁住局部 `guard`，不能穿透继承 `Mutex`，因此无法逃出解锁边界。`MutexGuard<T>` 禁止跨越 `await` 挂起点（E0507），结构性保证禁止持锁挂起。
+- 使用 `Mutex.new`、`Mutex.tryNew` 和 `Atomic.new` 初始化同步对象；`MutexGuard` 只能由成功的加锁操作获得。这三种类型不能用结构体字面量构造。
+- `Mutex.new` 在宿主互斥量创建失败时终止程序；在受保护值的存储分配失败时，先释放已创建的宿主互斥量，再按根包配置的 OOM 策略处理。`Mutex.tryNew(move value)` 在任一阶段失败时返回 `Err(value)`，由调用方重新取得原值的所有权；成功时返回 `Ok(mutex)`。
+- `Atomic<U64>` 的 `load`、`store`、`fetchAdd`、`fetchSub`、`exchange` 和 `compareExchange` 都采用顺序一致性。读改写操作返回观察到的旧值；`compareExchange` 还返回比较是否成功。接口通过只读接收者操作内部状态，见 [内部可变性](SAFETY.md)。
+- `Once.call` 可能等待其他调用者完成初始化。`CFunction` 的签名不记录回调效果，因此调用保守地计入初始化器可能产生的 `Alloc`、`Panic` 和 `IO` 效果。
 - 同步操作计入 `Sync` 效果，经只读接收者修改内部状态计入 `State`。`@Pure` 禁止两者。可能等待的锁、`join`、`blockOn` 和隐式同步收尾计入 `Block`，无法满足 `@NoBlock`。
 
 ## Future 与 async
@@ -39,7 +42,7 @@ pub enum Poll<T> {
 
 `Future` 和 `Poll` 由 `core.future` 提供。`poll` 返回 `Pending` 前必须通过 `cx.waker()` 登记唤醒器（`Context.waker(self) -> Waker from self` 零拷贝借用，需要保存时显式 `.clone()`），完成后不得再被推进。约束写作 `F: Future<T>`。
 
-当前可检查异步函数及挂起点的借用规则。生成代码时，`async fun`、`Stdin.read` 及依赖执行器的 `Context` / `Waker` 操作会报告 `E9001`。
+当前可检查异步函数及挂起点的借用规则。生成代码时，`async fun`、`Stdin.read` 及依赖执行器的 `Context` / `Waker` 操作会报告 `E9001`。`Context` 和 `Waker` 由执行器提供，调用方不能用结构体字面量构造。
 
 - `async fun f(...) -> T` 的调用不执行函数体，而是返回一个实现 `Future<T>` 的匿名状态机类型。返回来源按普通函数规则：借用了参数的 future 是视图，默认来源是全部借用参数，可以用 `from` 收窄。`async fun` 的效果由函数体推导，在 `poll` 时发生。
 - `await` 是前缀运算，只能出现在 async 函数体内：`let (result, buf) = await stream.read(move buf)`。紧跟在 `await` 操作数末尾的 `?` 绑定在 `await` 外层，`await fetch(url)?` 等价于 `(await fetch(url))?`，先等待再传播失败。

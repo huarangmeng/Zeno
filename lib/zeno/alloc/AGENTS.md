@@ -16,6 +16,6 @@
 ## 修改注意点
 
 1. **分配器参数约定**：带 `In` 后缀的构造器按值接收显式分配器实例；`Map`/`Set` 需要 `A: Allocator + Copy`，使内部向量可各自持有同一个分配器的句柄；`tryReserve` 返回 `Result<..., AllocError>` 且失败时保持原内容不变。
-2. **视图失效与 `MapSlot` 契约**：扩容操作会使指向容器存储的视图与借用失效；`Map.find` 的 `@Ensures(result is Some(slot) ==> self.hasSlot(slot))` 与 `at`/`atMut` 的 `@Requires(self.hasSlot(slot))` 配合 `sema/effectBounds.zn` 的槽位事实系统（按注解形参名映射到调用实参名）。`MapSlot` 的索引、所属映射和代数均为私有字段；移动映射保留其身份，另一个映射的槽位始终无效。
+2. **视图失效与 `MapSlot` 契约**：扩容操作会使指向容器存储的视图与借用失效。编译器在 `sema/effectBounds.zn` 中按局部绑定身份追踪 `MapSlot`：成功解包 `Map.find` 或通过 `map.hasSlot(slot)` 检查后，可调用 `at`、`atMut`、`keyAt`；改变映射或槽位的操作会使相关证明失效。`MapSlot` 的索引、所属映射和代数均为私有字段；移动映射保留运行时身份，若要用旧槽位访问新绑定，可先调用 `hasSlot` 验证。
 3. **向量存储**：`Vec` 按值保存分配器和存储令牌，尾部元素按逆序析构后将令牌交还原分配器。批量复制使用 `core.raw`，保持容量和长度在分配失败时不变。向量头的前两个字段与编译器下标、迭代的降级约定相同。
 4. **快速测试**：`out/bootstrap/zeno test lib/zeno/alloc`（覆盖同级 `tests/` 下的 `vec.zn`、`string.zn`、`map.zn`、`set.zn`）或 `python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category package-tests --filter alloc`。
