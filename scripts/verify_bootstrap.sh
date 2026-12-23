@@ -47,12 +47,12 @@ SPEC_JOBS="${ZENO_SPEC_JOBS:-1}"
 PYTHON_BIN="${PYTHON:-python3}"
 if [[ -n "${ZENO_LLVM_CLANG:-}" ]]; then
     CLANG_BIN="$ZENO_LLVM_CLANG"
-elif [[ -x /opt/homebrew/opt/llvm@22/bin/clang ]]; then
-    CLANG_BIN="/opt/homebrew/opt/llvm@22/bin/clang"
-elif [[ -x /usr/local/opt/llvm@22/bin/clang ]]; then
-    CLANG_BIN="/usr/local/opt/llvm@22/bin/clang"
-elif command -v clang-22 >/dev/null 2>&1; then
-    CLANG_BIN="$(command -v clang-22)"
+elif [[ -x /opt/homebrew/opt/llvm@23/bin/clang ]]; then
+    CLANG_BIN="/opt/homebrew/opt/llvm@23/bin/clang"
+elif [[ -x /usr/local/opt/llvm@23/bin/clang ]]; then
+    CLANG_BIN="/usr/local/opt/llvm@23/bin/clang"
+elif command -v clang-23 >/dev/null 2>&1; then
+    CLANG_BIN="$(command -v clang-23)"
 else
     CLANG_BIN="clang"
 fi

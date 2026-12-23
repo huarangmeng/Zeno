@@ -174,8 +174,8 @@ def main() -> int:
     env = dict(os.environ)
     if "ZENO_LLVM_CLANG" not in env and not os.environ.get("ZENO_LLVM_CLANG"):
         for candidate in (
-            "/opt/homebrew/opt/llvm@22/bin/clang",
-            "/usr/local/opt/llvm@22/bin/clang",
+            "/opt/homebrew/opt/llvm@23/bin/clang",
+            "/usr/local/opt/llvm@23/bin/clang",
         ):
             if Path(candidate).is_file():
                 env["ZENO_LLVM_CLANG"] = candidate

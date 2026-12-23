@@ -108,7 +108,7 @@ scripts/dev_verify.sh --spec --category compile-fail --filter <keyword>
 
 # 查看并语法校验生成的 LLVM IR
 out/dev/zeno build path/to/case.zn --emit llvm-ir -o out/dev/case.ll
-/opt/homebrew/opt/llvm@22/bin/clang -x ir -fsyntax-only out/dev/case.ll
+/opt/homebrew/opt/llvm@23/bin/clang -x ir -fsyntax-only out/dev/case.ll
 
 # L2：完整双不动点 + 编译器自测 + 全量 89/89 验收（产出 out/bootstrap/zeno）
 scripts/verify_bootstrap.sh

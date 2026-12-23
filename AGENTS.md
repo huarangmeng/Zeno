@@ -16,7 +16,7 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 
 ## 2. 常用构建与验证命令
 
-环境要求：`clang` / `clang++`（macOS 优先 `/opt/homebrew/opt/llvm@22/bin/clang`，可通过 `ZENO_LLVM_CLANG` 指定）与 Python 3（仅用标准库）；**不需要 CMake**。
+环境要求：`clang` / `clang++`（macOS 优先 `/opt/homebrew/opt/llvm@23/bin/clang`，可通过 `ZENO_LLVM_CLANG` 指定）与 Python 3（仅用标准库）；**不需要 CMake**。
 
 ```sh
 # 1. 日常快速自验证（L1：单趟构建 out/dev/zeno + 新编译器反向 check + 46/46 编译器自测）
@@ -44,7 +44,7 @@ out/bootstrap/zeno build compiler --release -o out/dev/zeno
 ```
 
 常用环境变量：
-- `ZENO_LLVM_CLANG`：覆盖编译器和自举脚本调用的 `clang` 路径（未设时 `verify_bootstrap.sh` 自动探测 `llvm@22`）。
+- `ZENO_LLVM_CLANG`：覆盖编译器和自举脚本调用的 `clang` 路径（未设时 `verify_bootstrap.sh` 自动探测 `llvm@23`）。
 - `ZENO_RUNTIME_LIB`：显式覆盖链接阶段使用的纯 Zeno 运行时静态库路径（未设时自动探测同目录及 `out/bootstrap/libzeno-runtime.a`）。
 - `ZENO_SEED` / `ZENO_SEED_RUNTIME`：`verify_bootstrap.sh` 的默认种子编译器与运行时库路径。
 - `ZENO_CACHE_DIR`：增量缓存目录覆盖（`run_spec_tests.py` 默认自动使用临时目录）。

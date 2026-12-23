@@ -28,7 +28,7 @@
 - `--install-seed`：验收通过后将无后缀 `zeno` 与 `libzeno-runtime.a` 固化到 `~/.zeno/bootstrap/`，用于刷新本地种子，确保清空 `out/` 后仍可复用。
 - `--out DIR`：产物目录（默认 `out/bootstrap`）；`--compiler DIR` / `--runtime DIR` 可覆盖源码包目录。
 - `--spec-timeout SEC`：设置两代编译器跑全量规格时的单命令时限（默认 120 秒）；慢机器可提高时限，仍执行全部用例和诊断一致性检查。
-- `ZENO_LLVM_CLANG`：未设时自动优先选择 `/opt/homebrew/opt/llvm@22/bin/clang` → `/usr/local/opt/llvm@22/bin/clang` → `clang-22` → `clang`。
+- `ZENO_LLVM_CLANG`：未设时自动优先选择 `/opt/homebrew/opt/llvm@23/bin/clang` → `/usr/local/opt/llvm@23/bin/clang` → `clang-23` → `clang`。
 
 ## 2. `dev_verify.sh`（L0/L1：日常快速自验证）
 
@@ -82,7 +82,7 @@ python3 scripts/run_spec_tests.py \
 纯标准库脚本，在固定临时目录中测量 `hello-check`、`hello-build-reuse`（完全同输入应命中）、`hello-build-rebuild`（交替改源强制重编）及可选 `compiler-check`。每次记录中位数、p95、最慢样本与 `--timings` 阶段纳秒数，输出 `schemaVersion: 1` JSON；`--baseline` 按中位数/p95/最慢超过 `--regression-percent`（默认 20%）判定回归。
 
 ```sh
-ZENO_LLVM_CLANG=/opt/homebrew/opt/llvm@22/bin/clang \
+ZENO_LLVM_CLANG=/opt/homebrew/opt/llvm@23/bin/clang \
   python3 scripts/perf_baseline.py --compiler out/bootstrap/zeno \
   --samples 30 --warmup 1 --include-compiler --output docs/perf-baseline.json
 python3 scripts/perf_baseline.py --compiler out/bootstrap/zeno --baseline docs/perf-baseline.json
