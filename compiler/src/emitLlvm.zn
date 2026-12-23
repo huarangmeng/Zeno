@@ -2,12 +2,14 @@
 // LLVM emitter facade: lowers HIR/MIR to textual LLVM IR (emitLlvmIr).
 // ============================================================================
 
+use std.fs.{createDirAll, removeFile, writeText}
+use zeno.backend.codegenUnits.codegenUnitForHirFn
 use zeno.backend.layoutTable.LayoutTable
-use zeno.diag.Diagnostic
+use zeno.diag.{Diagnostic, makeError}
 use zeno.hir.{
-    HirAnnotation, HirBody, HirFunction, HirGenericParam, HirLocalInfo, HirModule, HirParam,
-    HirSourcePath, HirStmt, effectNone, emptyHirExpr, makePrimitiveHirType, noHirBody,
-    noHirDecl, noHirExpr, noHirFn, noHirPattern, noHirType,
+    HirAnnotation, HirBody, HirBodyId, HirFunction, HirGenericParam, HirLocalInfo, HirModule,
+    HirParam, HirSourcePath, HirStmt, HirTypeId, effectNone, emptyHirExpr, makePrimitiveHirType,
+    noHirBody, noHirDecl, noHirExpr, noHirFn, noHirPattern, noHirType,
 }
 use zeno.llvm.state.{EmittedFunctionState, LlvmEmitter, SequenceComparison, noSymbolIndex}
 use zeno.lowerMir.lowerHirToMir
@@ -60,6 +62,7 @@ pub fun emitLlvmIr(move hir: HirModule, move mir: MirModule, move options: LlvmE
         declaredSymbols: Vec::<String>.withCapacity(16),
         declaredSymbolIndex: Vec::<USize>.withCapacity(0),
         definedExportIndex: Vec::<USize>.withCapacity(0),
+        unitReferencedFns: Vec::<Bool>.withCapacity(0),
         dropGlueTypes: Vec::<USize>.withCapacity(16),
         dropGlueSymbols: Vec::<String>.withCapacity(16),
         dropGlueSymbolCache: move dropSymbolCache,
@@ -118,12 +121,28 @@ pub struct LlvmUnitsEmitResult {
     pub diagnostics: Vec<Diagnostic>
 }
 
-pub fun emitLlvmUnits(
+pub struct LlvmUnitFilesResult {
+    pub unitIrPaths: Vec<String>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+fun ensureParentDirForPath(path: Text) {
+    var lastSlash = path.len()
+    for i in 0..path.len() {
+        if path.byteAt(i) == 47 {
+            lastSlash = i
+        }
+    }
+    if lastSlash < path.len() && lastSlash > 0 {
+        let _ = createDirAll(path.slice(0, lastSlash))
+    }
+}
+
+fun newUnitLlvmEmitter(
     move hir: HirModule,
     move mir: MirModule,
     move options: LlvmEmitOptions,
-    dirtyUnitIds: Vec<USize>,
-) -> LlvmUnitsEmitResult {
+) -> LlvmEmitter {
     let layout = LayoutTable.new(hir.types.len())
     var dropSymbolCache = Vec::<String>.withCapacity(hir.types.len())
     for _ in 0..hir.types.len() {
@@ -140,7 +159,7 @@ pub fun emitLlvmUnits(
         returnsPtr: false,
         returnsSret: false,
     }
-    var emitter = LlvmEmitter {
+    return LlvmEmitter {
         hir: move hir,
         mir: move mir,
         options: move options,
@@ -155,6 +174,7 @@ pub fun emitLlvmUnits(
         declaredSymbols: Vec::<String>.withCapacity(16),
         declaredSymbolIndex: Vec::<USize>.withCapacity(0),
         definedExportIndex: Vec::<USize>.withCapacity(0),
+        unitReferencedFns: Vec::<Bool>.withCapacity(0),
         dropGlueTypes: Vec::<USize>.withCapacity(16),
         dropGlueSymbols: Vec::<String>.withCapacity(16),
         dropGlueSymbolCache: move dropSymbolCache,
@@ -165,6 +185,67 @@ pub fun emitLlvmUnits(
         splitCounter: 0,
         state: move placeholderState,
     }
+}
+
+fun emitSingleUnitToBuffer(
+    mut emitter: LlvmEmitter,
+    typeDefsText: Text,
+    uid: USize,
+    mut outBuf: String,
+) {
+    emitter.options.unitId = uid
+    emitter.headerOut.clear()
+    emitter.functionOut.clear()
+    emitter.strings.clear()
+    emitter.stringIndex.clear()
+    emitter.extraDecls.clear()
+    emitter.declaredSymbols.clear()
+    emitter.declaredSymbolIndex.clear()
+    emitter.resetUnitFnReferences()
+    emitter.dropGlueTypes.clear()
+    emitter.dropGlueSymbols.clear()
+    emitter.unalignedDropTypes.clear()
+    emitter.unalignedDropSymbols.clear()
+    emitter.sequenceComparisons.clear()
+    emitter.tempCounter = 0
+    emitter.splitCounter = 0
+
+    emitter.headerOut.push(typeDefsText)
+    emitter.emitStaticGlobals()
+    emitter.runtimeDeclarationLines()
+    emitter.runtimeHostOsDeclarationLines()
+    emitter.emitBuiltinShims()
+    emitter.emitVtables()
+    emitter.emitAllFunctions()
+    emitter.emitPendingSequenceComparisons()
+    emitter.emitPendingDropGlues()
+    emitter.emitNativeMainWrapper()
+    // Emit extern and cross-unit declarations after body/vtable/drop emission so
+    // only symbols actually referenced by this codegen unit are declared.
+    emitter.emitExternDeclarations()
+    emitter.emitCrossUnitDeclarations()
+    emitter.emitStringConstants()
+
+    outBuf.clear()
+    outBuf.reserve(emitter.headerOut.len() + emitter.functionOut.len() + 256)
+    outBuf.push(emitter.headerOut.view())
+    for di in 0..emitter.extraDecls.len() {
+        outBuf.push(emitter.extraDecls.at(di).view())
+        outBuf.push("\n")
+    }
+    if emitter.extraDecls.len() > 0 {
+        outBuf.push("\n")
+    }
+    outBuf.push(emitter.functionOut.view())
+}
+
+pub fun emitLlvmUnits(
+    move hir: HirModule,
+    move mir: MirModule,
+    move options: LlvmEmitOptions,
+    dirtyUnitIds: Vec<USize>,
+) -> LlvmUnitsEmitResult {
+    var emitter = newUnitLlvmEmitter(move hir, move mir, move options)
     emitter.prepareLayoutTable()
     if !emitter.validateObjectLayouts() {
         return LlvmUnitsEmitResult {
@@ -173,53 +254,93 @@ pub fun emitLlvmUnits(
         }
     }
     emitter.indexDefinedExports()
+    emitter.headerOut.clear()
+    emitter.emitTypeDefinitions()
+    let typeDefsText = String.from(emitter.headerOut.view())
+
     var results = Vec::<EmittedCodegenUnit>.withCapacity(dirtyUnitIds.len())
     for idx in 0..dirtyUnitIds.len() {
         let uid = dirtyUnitIds.at(idx)
-        emitter.options.unitId = uid
-        emitter.headerOut.clear()
-        emitter.functionOut.clear()
-        emitter.strings.clear()
-        emitter.stringIndex.clear()
-        emitter.extraDecls.clear()
-        emitter.declaredSymbols.clear()
-        emitter.declaredSymbolIndex.clear()
-        emitter.dropGlueTypes.clear()
-        emitter.dropGlueSymbols.clear()
-        emitter.unalignedDropTypes.clear()
-        emitter.unalignedDropSymbols.clear()
-        emitter.sequenceComparisons.clear()
-        emitter.tempCounter = 0
-        emitter.splitCounter = 0
-
-        emitter.emitTypeDefinitions()
-        emitter.emitBuiltinShims()
-        emitter.emitStaticGlobals()
-        emitter.runtimeDeclarationLines()
-        emitter.runtimeHostOsDeclarationLines()
-        emitter.emitExternDeclarations()
-        emitter.emitCrossUnitDeclarations()
-        emitter.emitVtables()
-        emitter.emitAllFunctions()
-        emitter.emitPendingSequenceComparisons()
-        emitter.emitPendingDropGlues()
-        emitter.emitNativeMainWrapper()
-        emitter.emitStringConstants()
-
-        var ir = String.withCapacity(emitter.headerOut.len() + emitter.functionOut.len() + 256)
-        ir.push(emitter.headerOut.view())
-        for di in 0..emitter.extraDecls.len() {
-            ir.push(emitter.extraDecls.at(di).view())
-            ir.push("\n")
-        }
-        if emitter.extraDecls.len() > 0 {
-            ir.push("\n")
-        }
-        ir.push(emitter.functionOut.view())
+        var ir = String.withCapacity(8192)
+        emitSingleUnitToBuffer(mut emitter, typeDefsText.view(), uid, mut ir)
         results.push(EmittedCodegenUnit { unitId: uid, ir: move ir })
     }
     return LlvmUnitsEmitResult {
         units: move results,
+        diagnostics: move emitter.diagnostics,
+    }
+}
+
+/// Streams each dirty codegen unit directly to `<outputPrefix>.unit<uid>.ll`
+/// using a single reused IR buffer so peak memory stays proportional to one unit.
+pub fun emitLlvmUnitsToFiles(
+    move hir: HirModule,
+    move mir: MirModule,
+    move options: LlvmEmitOptions,
+    dirtyUnitIds: Vec<USize>,
+    outputPrefix: Text,
+) -> LlvmUnitFilesResult {
+    let unitCount = options.unitCount
+    var unitIrPaths = Vec::<String>.withCapacity(unitCount)
+    for _ in 0..unitCount {
+        unitIrPaths.push(String.empty())
+    }
+    var emitter = newUnitLlvmEmitter(move hir, move mir, move options)
+    emitter.prepareLayoutTable()
+    if !emitter.validateObjectLayouts() {
+        return LlvmUnitFilesResult {
+            unitIrPaths: move unitIrPaths,
+            diagnostics: move emitter.diagnostics,
+        }
+    }
+    emitter.indexDefinedExports()
+    emitter.headerOut.clear()
+    emitter.emitTypeDefinitions()
+    let typeDefsText = String.from(emitter.headerOut.view())
+
+    var irBuf = String.withCapacity(16384)
+    for idx in 0..dirtyUnitIds.len() {
+        let uid = dirtyUnitIds.at(idx)
+        emitSingleUnitToBuffer(mut emitter, typeDefsText.view(), uid, mut irBuf)
+        var irPath = String.from(outputPrefix)
+        irPath.push(".unit")
+        irPath.pushFormat(uid)
+        irPath.push(".ll")
+        ensureParentDirForPath(irPath.view())
+        match writeText(irPath.view(), irBuf.view()) {
+            Ok(_) => {
+                if uid < unitIrPaths.len() {
+                    let _ = unitIrPaths.replaceAt(uid, move irPath)
+                }
+            }
+            Err(_) => {
+                var message = String.from("cannot write LLVM IR to '")
+                message.push(irPath.view())
+                message.push("'")
+                emitter.diagnostics.push(makeError(
+                    .CodegenVerificationFailed,
+                    message.view(),
+                    "codegen",
+                    "toolchain",
+                    zeroSpan(0),
+                ))
+                for j in 0..unitIrPaths.len() {
+                    if unitIrPaths.at(j).len() > 0 {
+                        let _ = removeFile(unitIrPaths.at(j).view())
+                        let _ = unitIrPaths.replaceAt(j, String.empty())
+                    }
+                }
+                irBuf.clear()
+                return LlvmUnitFilesResult {
+                    unitIrPaths: move unitIrPaths,
+                    diagnostics: move emitter.diagnostics,
+                }
+            }
+        }
+        irBuf.clear()
+    }
+    return LlvmUnitFilesResult {
+        unitIrPaths: move unitIrPaths,
         diagnostics: move emitter.diagnostics,
     }
 }
@@ -374,6 +495,7 @@ example emitLlvmStringAndSymbolIndexes {
         declaredSymbols: Vec::<String>.withCapacity(4),
         declaredSymbolIndex: Vec::<USize>.withCapacity(0),
         definedExportIndex: Vec::<USize>.withCapacity(0),
+        unitReferencedFns: Vec::<Bool>.withCapacity(0),
         dropGlueTypes: Vec::<USize>.withCapacity(0),
         dropGlueSymbols: Vec::<String>.withCapacity(0),
         dropGlueSymbolCache: Vec::<String>.withCapacity(0),
@@ -418,4 +540,177 @@ example emitLlvmStringAndSymbolIndexes {
     expect emitter.extraDecls.len() == 140
     expect emitter.symbolAlreadyDeclared("sym_77")
     expect !emitter.symbolAlreadyDeclared("sym_999")
+}
+
+fun makeDemoRetBody(val: I64, i32Ty: HirTypeId, mut h: HirModule) -> HirBodyId {
+    let span = zeroSpan(0)
+    var lit = emptyHirExpr(noHirExpr, span, i32Ty, .Literal)
+    lit.literal.kind = .Int
+    lit.literal.intValue = val
+    lit.literal.typeId = i32Ty
+    let litId = h.addExpr(move lit)
+    var ret = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    ret.lhs = litId
+    let retId = h.addExpr(move ret)
+    var body = HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(1),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    }
+    body.statements.push(HirStmt {
+        span: span,
+        kind: .Expr,
+        pattern: noHirPattern,
+        hasTypeAnnotation: false,
+        typeId: i32Ty,
+        expr: retId,
+        isMutable: false,
+    })
+    return h.addBody(move body)
+}
+
+fun addDemoUnitFn(name: Text, bodyId: HirBodyId, i32Ty: HirTypeId, exported: Bool, mut h: HirModule) -> USize {
+    let span = zeroSpan(0)
+    var qn = String.from("demo.")
+    qn.push(name)
+    var defId = String.from("demo::demo.main::fun:")
+    defId.push(name)
+    return h.addFunction(HirFunction {
+        id: noHirFn,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        defId: String.from(defId.view()),
+        instanceId: move defId,
+        name: String.from(name),
+        qualifiedName: String.from(qn.view()),
+        llvmSymbol: move qn,
+        visibility: .Public,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: Vec::<HirParam>.withCapacity(0),
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        returnType: i32Ty,
+        hasBody: true,
+        bodyId: bodyId,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: false,
+        isDestroy: false,
+        hasExportedSymbol: exported,
+        exportedSymbol: if exported { String.from(name) } else { String.empty() },
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+        closureCaptureCount: 0,
+    })
+}
+
+fun buildMultiUnitDemoHir() -> HirModule {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    let i32Ty = hir.addType(makePrimitiveHirType(noHirType, span, .I32, true, .None))
+
+    // Add 4 functions: main calls helperA, while helperB and helperC are independent exports.
+    let bodyA = makeDemoRetBody(11, i32Ty, mut hir)
+    let bodyB = makeDemoRetBody(22, i32Ty, mut hir)
+    let bodyC = makeDemoRetBody(33, i32Ty, mut hir)
+
+    // Function 0: main calls function 1 (helperA)
+    var callA = emptyHirExpr(noHirExpr, span, i32Ty, .Call)
+    callA.fnId = 1
+    let callAId = hir.addExpr(move callA)
+    var retMain = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    retMain.lhs = callAId
+    let retMainId = hir.addExpr(move retMain)
+    var mainBody = HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(1),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    }
+    mainBody.statements.push(HirStmt {
+        span: span,
+        kind: .Expr,
+        pattern: noHirPattern,
+        hasTypeAnnotation: false,
+        typeId: i32Ty,
+        expr: retMainId,
+        isMutable: false,
+    })
+    let bodyMain = hir.addBody(move mainBody)
+
+    let mainFn = addDemoUnitFn("main", bodyMain, i32Ty, false, mut hir)
+    let _ = addDemoUnitFn("helperA", bodyA, i32Ty, false, mut hir)
+    let _ = addDemoUnitFn("helperB", bodyB, i32Ty, true, mut hir)
+    let _ = addDemoUnitFn("helperC", bodyC, i32Ty, true, mut hir)
+    hir.hasEntryFn = true
+    hir.entryFnId = mainFn
+    return move hir
+}
+
+example emitLlvmIndependentCodegenUnits {
+    let unitCount: USize = 4
+    let loweredFwd = lowerHirToMir(buildMultiUnitDemoHir(), defaultMirLowerOptions())
+    expect loweredFwd.accepted()
+    var fwdOpts = defaultLlvmEmitOptions("aarch64-apple-darwin")
+    fwdOpts.unitCount = unitCount
+    var fwdIds = Vec::<USize>.withCapacity(4)
+    fwdIds.push(0)
+    fwdIds.push(1)
+    fwdIds.push(2)
+    fwdIds.push(3)
+    let fwd = emitLlvmUnits(buildMultiUnitDemoHir(), move loweredFwd.module, move fwdOpts, fwdIds)
+    expect fwd.diagnostics.len() == 0
+    expect fwd.units.len() == 4
+
+    // Reverse order must produce byte-identical IR for every unit.
+    let loweredRev = lowerHirToMir(buildMultiUnitDemoHir(), defaultMirLowerOptions())
+    expect loweredRev.accepted()
+    var revOpts = defaultLlvmEmitOptions("aarch64-apple-darwin")
+    revOpts.unitCount = unitCount
+    var revIds = Vec::<USize>.withCapacity(4)
+    revIds.push(3)
+    revIds.push(2)
+    revIds.push(1)
+    revIds.push(0)
+    let rev = emitLlvmUnits(buildMultiUnitDemoHir(), move loweredRev.module, move revOpts, revIds)
+    expect rev.diagnostics.len() == 0
+    expect rev.units.len() == 4
+    expect fwd.units.at(0).ir.view() == rev.units.at(3).ir.view()
+    expect fwd.units.at(1).ir.view() == rev.units.at(2).ir.view()
+    expect fwd.units.at(2).ir.view() == rev.units.at(1).ir.view()
+    expect fwd.units.at(3).ir.view() == rev.units.at(0).ir.view()
+
+    // Emitting a single unit in isolation must match the full emission byte-for-byte.
+    let mainUnit = codegenUnitForHirFn(buildMultiUnitDemoHir(), 0, unitCount)
+    let helperBUnit = codegenUnitForHirFn(buildMultiUnitDemoHir(), 2, unitCount)
+    let loweredOne = lowerHirToMir(buildMultiUnitDemoHir(), defaultMirLowerOptions())
+    expect loweredOne.accepted()
+    var oneOpts = defaultLlvmEmitOptions("aarch64-apple-darwin")
+    oneOpts.unitCount = unitCount
+    var oneIds = Vec::<USize>.withCapacity(1)
+    oneIds.push(mainUnit)
+    let single = emitLlvmUnits(buildMultiUnitDemoHir(), move loweredOne.module, move oneOpts, oneIds)
+    expect single.diagnostics.len() == 0
+    expect single.units.len() == 1
+    expect single.units.at(0).ir.view() == fwd.units.at(mainUnit).ir.view()
+
+    // Per-unit declaration trimming: main's unit must not declare unrelated helperB if in another unit.
+    if helperBUnit != mainUnit {
+        expect !single.units.at(0).ir.view().contains("declare i32 @helperB")
+    }
+    // Primary unit 0 owns native @main wrapper.
+    expect fwd.units.at(0).ir.view().contains("define i32 @main(")
+    expect !fwd.units.at(1).ir.view().contains("define i32 @main(")
 }

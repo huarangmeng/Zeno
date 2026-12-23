@@ -19,9 +19,11 @@
 #     out/bootstrap/zeno
 #     out/bootstrap/libzeno-runtime.a
 #
+# 默认使用 -O0 构建以加快本地验证；只有显式 --release 时才使用 -Oz 构建并发布优化产物。
 # 用法：
 #   scripts/verify_bootstrap.sh [--seed PATH] [--seed-runtime PATH]
 #                               [--compiler DIR] [--runtime DIR] [--out DIR] [--skip-spec]
+#                               [--release] [--install-seed]
 
 set -euo pipefail
 
@@ -38,12 +40,29 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SEED_BIN="${ZENO_SEED:-}"
 SEED_RUNTIME="${ZENO_SEED_RUNTIME:-}"
 INSTALL_SEED=0
+RELEASE_MODE=0
+COMPARE_SPEC=0
 COMPILER_ARG="compiler"
 RUNTIME_ARG="runtime"
 OUT_ARG="out/bootstrap"
 SKIP_SPEC=0
 SPEC_TIMEOUT=120
-SPEC_JOBS="${ZENO_SPEC_JOBS:-1}"
+detect_default_jobs() {
+    local n=1
+    if command -v sysctl >/dev/null 2>&1; then
+        n="$(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+    elif command -v nproc >/dev/null 2>&1; then
+        n="$(nproc 2>/dev/null || echo 1)"
+    fi
+    if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
+        n=1
+    fi
+    if [[ "$n" -gt 8 ]]; then
+        n=8
+    fi
+    printf '%s\n' "$n"
+}
+SPEC_JOBS="${ZENO_SPEC_JOBS:-$(detect_default_jobs)}"
 PYTHON_BIN="${PYTHON:-python3}"
 if [[ -n "${ZENO_LLVM_CLANG:-}" ]]; then
     CLANG_BIN="$ZENO_LLVM_CLANG"
@@ -69,8 +88,10 @@ usage() {
   --runtime DIR        Zeno 运行时源码包目录（默认 runtime）
   --out DIR            自举产物与测试报告输出目录（默认 out/bootstrap）
   --spec-timeout SEC   规格验收中每条命令的超时秒数（正整数，默认 120）
-                     ZENO_SPEC_JOBS 可指定并行用例数（默认 1）
+  --jobs N             规格与回归并发数（默认 min(8, CPU 核数)，亦可用 ZENO_SPEC_JOBS 覆盖）
   --skip-spec          只执行双不动点、零 C++ 校验、运行时测试与编译器自测，跳过 tests/spec 回归
+  --compare-spec       在双不动点基础上额外用 zeno3 再跑一遍全量 tests/spec 并做跨代 JSON 字节差分
+  --release            全部阶段使用 --release (-Oz) 构建，用于发布优化产物或种子（默认 -O0）
   --install-seed       验收通过后将无后缀 zeno 与 libzeno-runtime.a 安装到 ~/.zeno/bootstrap/
   -h, --help           显示本帮助
 
@@ -188,8 +209,25 @@ while [[ $# -gt 0 ]]; do
             SPEC_TIMEOUT="${1#*=}"
             shift
             ;;
+        --jobs|-j)
+            [[ $# -ge 2 ]] || { echo "错误: $1 需要正整数参数" >&2; exit 2; }
+            SPEC_JOBS="$2"
+            shift 2
+            ;;
+        --jobs=*)
+            SPEC_JOBS="${1#*=}"
+            shift
+            ;;
         --skip-spec)
             SKIP_SPEC=1
+            shift
+            ;;
+        --compare-spec)
+            COMPARE_SPEC=1
+            shift
+            ;;
+        --release)
+            RELEASE_MODE=1
             shift
             ;;
         --install-seed)
@@ -282,6 +320,36 @@ COMP3_LL="$STAGES_PATH/compiler3.ll"
 FINAL_BIN="$OUT_PATH/zeno"
 FINAL_RT="$OUT_PATH/libzeno-runtime.a"
 
+MODE_ARGS=()
+MODE_LABEL="dev (-O0)"
+CLANG_OPT="-O0"
+if [[ "$RELEASE_MODE" -eq 1 ]]; then
+    MODE_ARGS=(--release)
+    MODE_LABEL="release (-Oz)"
+    CLANG_OPT="-Oz"
+fi
+
+LINK_LIBS=(-pthread)
+if [[ "$(uname -s)" == Linux ]]; then
+    LINK_LIBS+=(-ldl -lm)
+fi
+
+compile_ir_to_archive() {
+    local ir_path="$1"
+    local obj_path="$2"
+    local lib_path="$3"
+    "$CLANG_BIN" -x ir "$ir_path" -x none -c "$CLANG_OPT" -o "$obj_path"
+    rm -f "$lib_path"
+    ar rcs "$lib_path" "$obj_path"
+}
+
+compile_ir_to_bin() {
+    local ir_path="$1"
+    local rt_lib="$2"
+    local out_bin="$3"
+    "$CLANG_BIN" -x ir "$ir_path" -x none "$CLANG_OPT" -o "$out_bin" "$rt_lib" "${LINK_LIBS[@]}"
+}
+
 echo "Zeno 零 C++ 双不动点自举验证"
 echo "  repo:         $ROOT"
 echo "  seed:         $SEED_ABS"
@@ -289,57 +357,49 @@ echo "  seed runtime: ${SEED_RUNTIME:-<auto>}"
 echo "  compiler:     $COMPILER_ARG"
 echo "  runtime:      $RUNTIME_ARG"
 echo "  out:          $OUT_PATH"
+echo "  mode:         $MODE_LABEL"
+echo "  jobs:         $SPEC_JOBS"
 
-# 1. seed -> zeno1
+BOOT_T0="$SECONDS"
+
+# 1. seed -> zeno1 (dev 模式直接走原生多单元并发编译与缓存)
 echo "==> [1/6] seed 编译 $COMPILER_ARG -> zeno1"
 (
     cd "$ROOT"
     if [[ -n "$SEED_RUNTIME" ]]; then
         ZENO_RUNTIME_LIB="$SEED_RUNTIME" \
-            "$SEED_ABS" build "$COMPILER_ARG" --release -o "$ZENO1_BIN"
+            "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} -o "$ZENO1_BIN"
     else
-        "$SEED_ABS" build "$COMPILER_ARG" --release -o "$ZENO1_BIN"
+        "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} -o "$ZENO1_BIN"
     fi
 )
+BOOT_T1="$SECONDS"
 
-# 2. zeno1 -> runtime1.ll + libzeno-runtime1.a
+# 2. zeno1 -> runtime1.ll -> libzeno-runtime1.a (单趟发射 IR，直接 clang 编归档)
 echo "==> [2/6] zeno1 编译纯 Zeno 运行时 $RUNTIME_ARG -> runtime1.ll + libzeno-runtime1.a"
 (
     cd "$ROOT"
-    "$ZENO1_BIN" build "$RUNTIME_ARG" --release --emit llvm-ir -o "$RT1_LL"
-    "$ZENO1_BIN" build "$RUNTIME_ARG" --release --emit obj -o "$RT1_OBJ"
-    rm -f "$RT1_LIB"
-    ar rcs "$RT1_LIB" "$RT1_OBJ"
+    "$ZENO1_BIN" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$RT1_LL"
+    compile_ir_to_archive "$RT1_LL" "$RT1_OBJ" "$RT1_LIB"
 )
+BOOT_T2="$SECONDS"
 
-# 3. zeno1 + libzeno-runtime1.a -> compiler2.ll + 零 C++ zeno2
+# 3. zeno1 + libzeno-runtime1.a -> compiler2.ll -> 零 C++ zeno2 (避免重复前端/MIR/IR)
 echo "==> [3/6] zeno1 链接纯 Zeno 运行时编译 $COMPILER_ARG -> compiler2.ll + zeno2"
 (
     cd "$ROOT"
-    ZENO_RUNTIME_LIB="$RT1_LIB" "$ZENO1_BIN" build "$COMPILER_ARG" --release --emit llvm-ir -o "$COMP2_LL"
-    ZENO_RUNTIME_LIB="$RT1_LIB" "$ZENO1_BIN" build "$COMPILER_ARG" --release -o "$ZENO2_BIN"
+    ZENO_RUNTIME_LIB="$RT1_LIB" "$ZENO1_BIN" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$COMP2_LL"
+    compile_ir_to_bin "$COMP2_LL" "$RT1_LIB" "$ZENO2_BIN"
 )
+BOOT_T3="$SECONDS"
 
-# 4. zeno2 -> runtime2.ll + libzeno-runtime2.a
+# 4. zeno2 -> runtime2.ll -> 立即校验运行时不动点 -> libzeno-runtime2.a
 echo "==> [4/6] zeno2 复编纯 Zeno 运行时 $RUNTIME_ARG -> runtime2.ll + libzeno-runtime2.a"
 (
     cd "$ROOT"
-    "$ZENO2_BIN" build "$RUNTIME_ARG" --release --emit llvm-ir -o "$RT2_LL"
-    "$ZENO2_BIN" build "$RUNTIME_ARG" --release --emit obj -o "$RT2_OBJ"
-    rm -f "$RT2_LIB"
-    ar rcs "$RT2_LIB" "$RT2_OBJ"
+    "$ZENO2_BIN" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$RT2_LL"
+    compile_ir_to_archive "$RT2_LL" "$RT2_OBJ" "$RT2_LIB"
 )
-
-# 5. zeno2 + libzeno-runtime2.a -> compiler3.ll + 零 C++ zeno3
-echo "==> [5/6] zeno2 链接纯 Zeno 运行时复编 $COMPILER_ARG -> compiler3.ll + zeno3"
-(
-    cd "$ROOT"
-    ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" build "$COMPILER_ARG" --release --emit llvm-ir -o "$COMP3_LL"
-    ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" build "$COMPILER_ARG" --release -o "$ZENO3_BIN"
-)
-
-# 6. 双不动点 + 零 C++ 链接 + 运行时测试
-echo "==> [6/6] 双不动点、零 C++ 依赖与运行时测试门禁"
 RT1_SHA="$(sha256_file "$RT1_LL")"
 RT2_SHA="$(sha256_file "$RT2_LL")"
 if cmp -s "$RT1_LL" "$RT2_LL"; then
@@ -350,7 +410,15 @@ else
     echo "  runtime2.ll: $RT2_SHA" >&2
     exit 1
 fi
+BOOT_T4="$SECONDS"
 
+# 5. zeno2 + libzeno-runtime2.a -> compiler3.ll -> 立即校验编译器不动点 -> 零 C++ zeno3
+echo "==> [5/6] zeno2 链接纯 Zeno 运行时复编 $COMPILER_ARG -> compiler3.ll + zeno3"
+(
+    cd "$ROOT"
+    ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$COMP3_LL"
+    compile_ir_to_bin "$COMP3_LL" "$RT2_LIB" "$ZENO3_BIN"
+)
 COMP2_SHA="$(sha256_file "$COMP2_LL")"
 COMP3_SHA="$(sha256_file "$COMP3_LL")"
 if cmp -s "$COMP2_LL" "$COMP3_LL"; then
@@ -361,22 +429,48 @@ else
     echo "  compiler3.ll: $COMP3_SHA" >&2
     exit 1
 fi
+BOOT_T5="$SECONDS"
 
+# 6. 零 C++ 链接 + 并行运行运行时/FFI/编译器单测/端到端流水线门禁
+echo "==> [6/6] 零 C++ 依赖、运行时烟雾、FFI、编译器自测与流水线并发门禁"
 check_zero_cpp_linkage "$ZENO2_BIN" "zeno2"
 check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
 
-bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB"
-ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$ZENO2_BIN" "$RT2_LIB"
+LOGS_DIR="$STAGES_PATH/logs"
+mkdir -p "$LOGS_DIR"
 
-echo "==> 运行编译器自身单元测试 (zeno test $COMPILER_ARG)"
-(cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" test "$COMPILER_ARG")
+(bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB") >"$LOGS_DIR/runtime_smoke.log" 2>&1 &
+PID_RT=$!
+(ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$ZENO2_BIN" "$RT2_LIB") >"$LOGS_DIR/ffi_smoke.log" 2>&1 &
+PID_FFI=$!
+(cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" test "$COMPILER_ARG") >"$LOGS_DIR/compiler_test.log" 2>&1 &
+PID_CTEST=$!
+(cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_LIB="$RT2_LIB" \
+    "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$ZENO2_BIN" --jobs "$SPEC_JOBS") >"$LOGS_DIR/pipeline.log" 2>&1 &
+PID_PIPE=$!
 
-echo "==> 运行真实增量、构建复用与公开摘要回归"
-(
-    cd "$ROOT"
-    ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_LIB="$RT2_LIB" \
-        "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$ZENO2_BIN"
-)
+STAGE6_FAIL=0
+wait_suite() {
+    local pid="$1"
+    local title="$2"
+    local logfile="$3"
+    local rc=0
+    wait "$pid" || rc=$?
+    echo "==> $title"
+    cat "$logfile"
+    if [[ "$rc" -ne 0 ]]; then
+        echo "FAIL: $title (exit $rc)" >&2
+        STAGE6_FAIL=1
+    fi
+}
+wait_suite "$PID_RT" "纯 Zeno 运行时符号校验与烟雾测试" "$LOGS_DIR/runtime_smoke.log"
+wait_suite "$PID_FFI" "C FFI 烟雾测试" "$LOGS_DIR/ffi_smoke.log"
+wait_suite "$PID_CTEST" "编译器自身单元测试 (zeno test $COMPILER_ARG)" "$LOGS_DIR/compiler_test.log"
+wait_suite "$PID_PIPE" "真实增量、构建复用与公开摘要回归" "$LOGS_DIR/pipeline.log"
+if [[ "$STAGE6_FAIL" -ne 0 ]]; then
+    exit 1
+fi
+BOOT_T6="$SECONDS"
 
 publish_final_artifacts() {
     cp "$SCRIPT_DIR/zeno_driver.py" "$OUT_PATH/zeno_driver.py.tmp"
@@ -407,10 +501,16 @@ install_bootstrap_seed() {
     echo "PASS: 已固化种子到 $seed_dir/zeno 与 $seed_dir/libzeno-runtime.a"
 }
 
+print_bootstrap_timings() {
+    local now="$SECONDS"
+    echo "阶段耗时: stage1=$((BOOT_T1 - BOOT_T0))s stage2=$((BOOT_T2 - BOOT_T1))s stage3=$((BOOT_T3 - BOOT_T2))s stage4=$((BOOT_T4 - BOOT_T3))s stage5=$((BOOT_T5 - BOOT_T4))s gates=$((BOOT_T6 - BOOT_T5))s spec=$((now - BOOT_T6))s total=$((now - BOOT_T0))s"
+}
+
 if [[ "$SKIP_SPEC" -eq 1 ]]; then
     echo "==> 已按 --skip-spec 跳过 tests/spec 与 examples 回归"
     publish_final_artifacts
     install_bootstrap_seed
+    print_bootstrap_timings
     echo "PASS: 零 C++ 双不动点、运行时测试与编译器自测门禁全部通过"
     exit 0
 fi
@@ -419,15 +519,21 @@ SPEC_DRIVER="$SCRIPT_DIR/run_spec_tests.py"
 REPORT_DIR="$STAGES_PATH/spec-reports"
 mkdir -p "$REPORT_DIR"
 
-for pair in "zeno2:$ZENO2_BIN" "zeno3:$ZENO3_BIN"; do
+SPEC_TARGETS=("zeno2:$ZENO2_BIN")
+if [[ "$COMPARE_SPEC" -eq 1 ]]; then
+    SPEC_TARGETS+=("zeno3:$ZENO3_BIN")
+fi
+
+for pair in "${SPEC_TARGETS[@]}"; do
     label="${pair%%:*}"
     compiler="${pair#*:}"
     report="$REPORT_DIR/spec-$label.json"
-    echo "==> 使用零 C++ $label 运行全量 tests/spec、包级测试与 examples"
+    echo "==> 使用零 C++ $label 运行全量 tests/spec、包级测试与 examples (jobs=$SPEC_JOBS)"
     (cd "$ROOT" && ZENO_RUNTIME_LIB="$RT2_LIB" "$PYTHON_BIN" "$SPEC_DRIVER" \
         --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$SPEC_JOBS" --report "$report")
 done
 
+if [[ "$COMPARE_SPEC" -eq 1 ]]; then
 echo "==> 比较 zeno2 与 zeno3 的 tests/spec JSON 诊断输出（字节级一致）"
 "$PYTHON_BIN" - "$REPORT_DIR/spec-zeno2.json" "$REPORT_DIR/spec-zeno3.json" <<'PY'
 import json
@@ -471,7 +577,9 @@ if mismatches:
 
 print(f"PASS: zeno2 与 zeno3 在 {len(left)} 个 tests/spec 用例上 JSON 诊断字节级完全一致")
 PY
+fi
 
 publish_final_artifacts
 install_bootstrap_seed
+print_bootstrap_timings
 echo "PASS: Zeno 零 C++ 双不动点自举、4/4 运行时测试、编译器自测与全量规格验收全部通过！"

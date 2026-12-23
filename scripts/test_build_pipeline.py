@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,18 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
+_THREAD_STATE = threading.local()
 
 
 def run(args, expected=0, env=None):
+    cache_dir = getattr(_THREAD_STATE, "cache_dir", None)
+    if cache_dir is not None:
+        merged = dict(os.environ if env is None else env)
+        merged.setdefault("ZENO_CACHE_DIR", cache_dir)
+        env = merged
     proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
     if proc.returncode != expected:
         raise AssertionError((args, proc.returncode, proc.stdout, proc.stderr))
@@ -301,9 +309,8 @@ def backend_cases(zeno, root):
     assert "objects=1 links=1" in serial.stderr
     assert run([dest]).stdout == "live\n"
     parallel = run([*args, "--jobs", "2"])
-    clang = shutil.which(os.environ.get("ZENO_LLVM_CLANG", "clang"))
-    if clang and Path(clang).with_name("llvm-split").is_file():
-        assert "objects=2 links=1" in parallel.stderr, parallel
+    assert "objects=2 links=1" in parallel.stderr, parallel
+    assert "split_ns=" not in parallel.stderr, parallel
     assert run([dest]).stdout == "live\n"
     # Removing a definition must never suppress diagnostics from its body.
     src.write_text(src.read_text().replace('io.println("dead")', 'unknownName()'))
@@ -536,7 +543,7 @@ done:
     ):
         ir_path.write_text(injected)
         exe = root / f"mutex-failure-{name}"
-        run([clang, "-O2", ir_path, runtime, "-pthread", "-o", exe]
+        run([clang, "-O0", ir_path, runtime, "-pthread", "-o", exe]
             + (["-ldl", "-lm"] if os.uname().sysname == "Linux" else []))
         result = run([exe])
         assert result.stdout == output, result
@@ -635,10 +642,6 @@ def failure_handlers(zeno, root):
 
 
 def object_cache(zeno, root):
-    clang = shutil.which(os.environ.get("ZENO_LLVM_CLANG", "clang"))
-    if not clang or not Path(clang).with_name("llvm-split").is_file():
-        print("SKIP: object cache needs llvm-split adjacent to clang")
-        return
     src = root / "local.zn"
     dest = root / "grouped"
     cache = root / "group cache"
@@ -648,6 +651,7 @@ def object_cache(zeno, root):
                    'fun main() { if local() == 1 { io.println("yes") } }\n')
     first = run(args)
     assert "objects=4 links=1 reused=0" in first.stderr, first
+    assert "split_ns=" not in first.stderr, first
     assert run([dest]).stdout == "yes\n"
     assert "objects=0 links=0" in run(args).stderr
     src.write_text(src.read_text().replace("return 1", "return 2"))
@@ -1003,33 +1007,194 @@ def staged_diagnostics(zeno, root):
     assert not (root / "borrowCallback").exists()
 
 
+def hir_reachability_pruning(zeno, root):
+    # P2.2: Verify HIR-level reachability prunes unreachable generics/bodies while
+    # preserving all implicit deps (fn pointers, closures, dyn vtables, Destroy,
+    # @Export, test filter) and all unreachable semantic/staged diagnostics.
+    src = root / "hirReach.zn"
+    ir = root / "hirReach.ll"
+    dest = root / "hirReachBin"
+    base_src = (
+        "use std.io\n"
+        "interface Greeter {\n"
+        "    fun tag(mut self) -> I32\n"
+        "}\n"
+        "struct HelloGreeter { base: I32 }\n"
+        "impl Greeter for HelloGreeter {\n"
+        "    fun tag(mut self) -> I32 { return self.base + 5 }\n"
+        "}\n"
+        "fun callGreeter(mut g: dyn Greeter) -> I32 { return g.tag() }\n"
+        "struct Guard { token: Shared<I32> }\n"
+        "@NoAlloc @NoPanic\n"
+        "fun dropToken(move t: Shared<I32>) {}\n"
+        "impl Guard {\n"
+        "    destroy { let t = move self.token\n dropToken(move t) }\n"
+        "}\n"
+        "fun addTwo(x: I32) -> I32 { return x + 2 }\n"
+        "struct Holder { cb: fun(I32) -> I32 }\n"
+        "@Export(\"keep_exported_fn\")\n"
+        "pub fun exportedTarget() -> I32 { return 77 }\n"
+        "fun deadInner<T>(v: T) -> T { return v }\n"
+        "fun deadBoxed<T>(v: T) -> T { return deadInner(v) }\n"
+        "fun deadGenericCaller() -> I64 { return deadBoxed(99 as I64) }\n"
+        "fun main() {\n"
+        "    var g = HelloGreeter { base: 10 }\n"
+        "    let vt = callGreeter(mut g)\n"
+        "    let h = Holder { cb: addTwo }\n"
+        "    let fp = (h.cb)(3)\n"
+        "    let bias: I32 = 4\n"
+        "    let cl = |v: I32| v + bias\n"
+        "    let cv = cl(6)\n"
+        "    let shared = Shared.new(42)\n"
+        "    if true {\n"
+        "        let guardVal = Guard { token: shared.clone() }\n"
+        "        let _ = guardVal.token\n"
+        "    }\n"
+        "    let refs = Shared::<I32>.strongCount(shared)\n"
+        "    io.println(\"{vt},{fp},{cv},{refs}\")\n"
+        "}\n"
+    )
+    src.write_text(base_src)
+    ir_run = run([zeno, "build", src, "--emit", "llvm-ir", "--timings", "-o", ir])
+    ir_text = ir.read_text()
+    assert "deadGenericCaller" not in ir_text, ir_text
+    assert "deadBoxed" not in ir_text, ir_text
+    assert "deadInner" not in ir_text, ir_text
+    assert "keep_exported_fn" in ir_text, ir_text
+    assert "dropToken" in ir_text, ir_text
+    _, _, _, inst_count = parse_sema_counts(ir_run.stderr)
+    assert inst_count < 80, (inst_count, ir_run.stderr)
+
+    run([zeno, "build", src, "--jobs", "4", "--cache-dir", root / "reachCache", "-o", dest])
+    assert run([dest]).stdout == "15,5,10,1\n"
+
+    # Unreachable semantic & staged diagnostics must still fire.
+    diag_cases = [
+        ("fun deadTypeErr() -> I32 { return true }\n", "E0301"),
+        ("fun genericPanic<T>(x: T) -> T { let _ = 1 / 0\n return x }\n"
+         "@NoPanic\nfun deadNoPanic() -> I32 { return genericPanic(1) }\n", "E0306"),
+        ("@Derive(Clone)\nstruct BadClone { x: I32 }\nimpl BadClone { destroy {} }\n"
+         "fun deadClone(a: BadClone) -> BadClone { return a.clone() }\n", "E0601"),
+        ("struct InnerNoHash { x: I32 }\n@Derive(Hash)\nstruct BadHash { inner: InnerNoHash }\n"
+         "fun deadHash(a: BadHash) -> U64 { return a.hash() }\n", "E0601"),
+        ("async fun deadAsync() -> I32 { return 1 }\n", "E9001"),
+    ]
+    for snippet, code in diag_cases:
+        src.write_text(base_src + snippet)
+        failed = run([zeno, "build", src, "--format", "json", "-o", root / "deadFail"], 1)
+        diags = [json.loads(line) for line in failed.stdout.splitlines() if line.strip()]
+        assert any(d.get("code") == code for d in diags), (code, snippet, failed)
+
+    # Filtered test run prunes unselected examples and succeeds cleanly.
+    test_src = root / "filteredTests.zn"
+    test_src.write_text(
+        "fun helper<T>(x: T) -> T { return x }\n"
+        "example alphaCase { expect helper(1) == 1 }\n"
+        "example betaCase { expect helper(2 as I64) == 2 }\n"
+    )
+    filtered = run([zeno, "test", test_src, "--filter", "alphaCase", "--timings"])
+    assert "1 passed; 0 failed" in filtered.stdout, filtered
+    _, _, _, test_insts = parse_sema_counts(filtered.stderr)
+    assert test_insts < 32, (test_insts, filtered.stderr)
+
+
+def multi_package_direct_units(zeno, root):
+    # P2.1: Multi-package workspace with thin root + large path dep activates
+    # direct 8-unit codegen automatically without --jobs and without llvm-split.
+    dep = root / "bigDep"
+    pkg = root / "thinApp"
+    cache = root / "multiPkgCache"
+    dest = root / "thinAppBin"
+    (dep / "src").mkdir(parents=True)
+    (dep / "Zeno.toml").write_text(
+        '[package]\nname = "bigDep"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    dep_lines = [f"pub fun f{i}() -> I32 {{ return {i} }}" for i in range(132)]
+    dep_lines.append("pub fun total() -> I32 { return f0() + f1() + f131() }")
+    dep_file = dep / "src" / "lib.zn"
+    dep_file.write_text("\n".join(dep_lines) + "\n")
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "Zeno.toml").write_text(
+        '[package]\nname = "thinApp"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\nbigDep = { path = "../bigDep" }\n'
+    )
+    (pkg / "Zeno.lock").write_text(
+        'version = 1\nroot = "thinApp"\ncompiler = "zeno 0.3.0"\n\n'
+        '[[package]]\nname = "thinApp"\nversion = "0.1.0"\nsource = "path:."\n'
+        'trust = []\ndependencies = [\n  { key = "bigDep", package = "bigDep" },\n]\n\n'
+        '[[package]]\nname = "bigDep"\nversion = "0.1.0"\nsource = "path:../bigDep"\n'
+        'trust = []\ndependencies = []\n'
+    )
+    (pkg / "src" / "main.zn").write_text(
+        "use std.io\nuse bigDep.lib.total\n"
+        'fun main() { let v = total()\n io.println("{v}") }\n'
+    )
+    args = [zeno, "build", pkg, "--cache-dir", cache, "--explain-rebuild", "--timings", "-o", dest]
+    cold = run(args)
+    assert "objects=8 links=1 reused=0" in cold.stderr, cold
+    assert "split_ns=" not in cold.stderr, cold
+    assert run([dest]).stdout == "132\n"
+    dep_file.write_text(dep_file.read_text().replace("return 131", "return 200"))
+    inc = run(args)
+    assert "objects=1 links=1 reused=7" in inc.stderr, inc
+    assert run([dest]).stdout == "201\n"
+
+
 def main():
+    default_jobs = max(1, min(8, os.cpu_count() or 1))
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, required=True)
-    zeno = parser.parse_args().compiler.resolve()
+    parser.add_argument("--jobs", type=int, default=default_jobs)
+    args = parser.parse_args()
+    zeno = args.compiler.resolve()
+    jobs = max(1, args.jobs)
+    suites = [
+        # Start heavier suites first so small cases fill remaining workers cleanly.
+        function_cache,
+        check_build_bridge,
+        object_cache,
+        hir_reachability_pruning,
+        multi_package_direct_units,
+        early_build_snapshot,
+        builds,
+        failure_handlers,
+        api_cases,
+        staged_diagnostics,
+        backend_cases,
+        oom_strategies,
+        panic_diagnostics,
+        mutex_try_new_recovery,
+        mutex_payload_oom,
+        interpolation,
+        overflowing_object_layouts,
+        aligned_closure_environment,
+        foreign_callback_abi,
+        file_short_writes,
+        console_writes,
+        environment_lookup,
+    ]
     (ROOT / "out").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "out") as temp:
         root = Path(temp)
-        api_cases(zeno, root)
-        environment_lookup(zeno, root)
-        console_writes(zeno, root)
-        file_short_writes(zeno, root)
-        builds(zeno, root)
-        early_build_snapshot(zeno, root)
-        backend_cases(zeno, root)
-        foreign_callback_abi(zeno, root)
-        aligned_closure_environment(zeno, root)
-        overflowing_object_layouts(zeno, root)
-        panic_diagnostics(zeno, root)
-        oom_strategies(zeno, root)
-        mutex_payload_oom(zeno, root)
-        mutex_try_new_recovery(zeno, root)
-        failure_handlers(zeno, root)
-        interpolation(zeno, root)
-        staged_diagnostics(zeno, root)
-        object_cache(zeno, root)
-        check_build_bridge(zeno, root)
-        function_cache(zeno, root)
+
+        def run_suite_fn(fn):
+            suite_dir = root / fn.__name__
+            suite_dir.mkdir(parents=True, exist_ok=True)
+            _THREAD_STATE.cache_dir = str(suite_dir / "_cache")
+            try:
+                fn(zeno, suite_dir)
+            finally:
+                _THREAD_STATE.cache_dir = None
+
+        if jobs == 1:
+            for fn in suites:
+                run_suite_fn(fn)
+        else:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                futures = [pool.submit(run_suite_fn, fn) for fn in suites]
+                for fut in futures:
+                    fut.result()
     print("PASS: public API, reachability, reuse and invalidation, panic and OOM diagnostics")
 
 

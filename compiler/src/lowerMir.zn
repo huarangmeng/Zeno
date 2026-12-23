@@ -4,9 +4,10 @@
 
 use zeno.diag.Diagnostic
 use zeno.hir.{
-    HirAnnotation, HirBody, HirFnId, HirFunction, HirGenericParam, HirLocalInfo, HirModule,
-    HirParam, HirSourcePath, HirStmt, effectNone, emptyHirExpr, makePrimitiveHirType, noHirBody,
-    noHirDecl, noHirExpr, noHirFn, noHirPattern, noHirType,
+    HirAbi, HirAnnotation, HirBody, HirBodyId, HirCallKind, HirExprId, HirExprKind, HirFnId,
+    HirFunction, HirGenericParam, HirLocalInfo, HirModule, HirParam, HirSourcePath, HirStmt,
+    effectNone, emptyHirExpr, makePrimitiveHirType, noHirBody, noHirDecl, noHirExpr, noHirFn,
+    noHirPattern, noHirType,
 }
 use zeno.lowerMir.context.{MirFieldDrop, MirLoopFrame, MirLowerContext}
 use zeno.manifest.zeroSpan
@@ -48,11 +49,124 @@ pub fun newMirLowerContext(move hir: HirModule, move options: MirLowerOptions) -
     }
 }
 
+fun scanSkippedExprStagedDiagnostics(mut ctx: MirLowerContext, exprId: HirExprId) {
+    if exprId == noHirExpr || exprId >= ctx.hir.exprs.len() {
+        return
+    }
+    let kind = ctx.hir.expr(exprId).kind
+    let span = ctx.hir.expr(exprId).span
+    let fnId = ctx.hir.expr(exprId).fnId
+    let callKind = ctx.hir.expr(exprId).callKind
+    let lhs = ctx.hir.expr(exprId).lhs
+    let rhs = ctx.hir.expr(exprId).rhs
+    let third = ctx.hir.expr(exprId).third
+    let bodyId = ctx.hir.expr(exprId).bodyId
+    let elseBodyId = ctx.hir.expr(exprId).elseBodyId
+    if kind == HirExprKind.Await {
+        ctx.pushStagedError(
+            .AsyncLoweringUnsupported,
+            "await requires async state machine lowering",
+            "async",
+            span,
+            "async-lowering",
+        )
+    } else if kind == HirExprKind.FuncRef {
+        let _ = ctx.rejectUnavailableFunctionValue(fnId, span)
+    } else if kind == HirExprKind.Call && callKind != HirCallKind.Builtin {
+        let _ = ctx.rejectUnavailableConcurrencyApi(fnId, span)
+    }
+    if lhs != noHirExpr {
+        scanSkippedExprStagedDiagnostics(mut ctx, lhs)
+    }
+    if rhs != noHirExpr {
+        scanSkippedExprStagedDiagnostics(mut ctx, rhs)
+    }
+    if third != noHirExpr {
+        scanSkippedExprStagedDiagnostics(mut ctx, third)
+    }
+    if bodyId != noHirBody {
+        scanSkippedBodyStagedDiagnostics(mut ctx, bodyId)
+    }
+    if elseBodyId != noHirBody {
+        scanSkippedBodyStagedDiagnostics(mut ctx, elseBodyId)
+    }
+    let argCount = ctx.hir.expr(exprId).args.len()
+    for i in 0..argCount {
+        let argExpr = ctx.hir.expr(exprId).args.at(i)
+        scanSkippedExprStagedDiagnostics(mut ctx, argExpr)
+    }
+    let armCount = ctx.hir.expr(exprId).arms.len()
+    for i in 0..armCount {
+        let hasGuard = ctx.hir.expr(exprId).arms.at(i).hasGuard
+        let guardExpr = ctx.hir.expr(exprId).arms.at(i).guardExpr
+        let armBody = ctx.hir.expr(exprId).arms.at(i).body
+        if hasGuard && guardExpr != noHirExpr {
+            scanSkippedExprStagedDiagnostics(mut ctx, guardExpr)
+        }
+        if armBody != noHirBody {
+            scanSkippedBodyStagedDiagnostics(mut ctx, armBody)
+        }
+    }
+}
+
+fun scanSkippedBodyStagedDiagnostics(mut ctx: MirLowerContext, bodyId: HirBodyId) {
+    if bodyId == noHirBody || bodyId >= ctx.hir.bodies.len() {
+        return
+    }
+    let stmtCount = ctx.hir.body(bodyId).statements.len()
+    for i in 0..stmtCount {
+        let exprId = ctx.hir.body(bodyId).statements.at(i).expr
+        if exprId != noHirExpr {
+            scanSkippedExprStagedDiagnostics(mut ctx, exprId)
+        }
+    }
+    if ctx.hir.body(bodyId).hasTail {
+        let tail = ctx.hir.body(bodyId).tailExpr
+        if tail != noHirExpr {
+            scanSkippedExprStagedDiagnostics(mut ctx, tail)
+        }
+    }
+}
+
+fun checkSkippedFunctionStagedDiagnostics(mut ctx: MirLowerContext, fnId: HirFnId) {
+    let f = ctx.hir.function(fnId)
+    let fnSpan = f.span
+    if f.abi == HirAbi.BridgeC {
+        ctx.pushStagedError(
+            .BridgeCUnsupported,
+            "BridgeC requires a generated C wrapper; use an explicit C signature and output pointers",
+            "ffi",
+            fnSpan,
+            "bridge-c",
+        )
+        return
+    }
+    if !f.isExtern && f.hasBody && f.isAsync {
+        ctx.pushStagedError(
+            .AsyncLoweringUnsupported,
+            "async functions require state machine lowering",
+            "async",
+            fnSpan,
+            "async-lowering",
+        )
+        return
+    }
+    if !f.isExtern && f.hasBody && f.bodyId != noHirBody && f.bodyId < ctx.hir.bodies.len() {
+        scanSkippedBodyStagedDiagnostics(mut ctx, f.bodyId)
+    }
+}
+
 pub fun lowerHirToMir(move hir: HirModule, move options: MirLowerOptions) -> MirLowerResult {
     var ctx = newMirLowerContext(move hir, move options)
     let totalFunctions = ctx.hir.functions.len()
+    let hasHirReachable = ctx.hir.reachable.len() == totalFunctions
     var fnId: HirFnId = 0
     while fnId < totalFunctions {
+        if hasHirReachable && !ctx.hir.reachable.at(fnId) {
+            checkSkippedFunctionStagedDiagnostics(mut ctx, fnId)
+            fnId += 1
+            continue
+        }
         ctx.lowerOneFunction(fnId)
         fnId += 1
     }
@@ -91,6 +205,8 @@ pub fun lowerHirSubsetToMir(
     while fnId < totalFunctions {
         if fnId < lowerMask.len() && lowerMask.at(fnId) {
             ctx.lowerOneFunction(fnId)
+        } else {
+            checkSkippedFunctionStagedDiagnostics(mut ctx, fnId)
         }
         fnId += 1
     }

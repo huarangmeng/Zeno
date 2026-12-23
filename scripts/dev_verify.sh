@@ -50,6 +50,22 @@ SPEC_NO_EXAMPLES=0
 TEST_TARGETS=()
 SPEC_CATEGORIES=()
 SPEC_FILTERS=()
+detect_default_jobs() {
+    local n=1
+    if command -v sysctl >/dev/null 2>&1; then
+        n="$(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+    elif command -v nproc >/dev/null 2>&1; then
+        n="$(nproc 2>/dev/null || echo 1)"
+    fi
+    if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
+        n=1
+    fi
+    if [[ "$n" -gt 8 ]]; then
+        n=8
+    fi
+    printf '%s\n' "$n"
+}
+SPEC_JOBS="${ZENO_SPEC_JOBS:-$(detect_default_jobs)}"
 PYTHON_BIN="${PYTHON:-python3}"
 
 if [[ -n "${ZENO_LLVM_CLANG:-}" ]]; then
@@ -74,7 +90,7 @@ usage() {
                        ~/.zeno/bootstrap/zeno、out/release/zeno）
   --seed-runtime PATH  种子链接用运行时静态库（未指定时自动探测 libzeno-runtime.a）
   --check-only         L0：只用种子执行 `check compiler`，不生成二进制
-  --release            以 --release (-O2) 构建 out/dev/zeno（默认 -O0 更快）
+  --release            以 --release (-Oz) 构建 out/dev/zeno（默认 -O0 更快）
   --self-check         强制执行新编译器反向 `check compiler`（无 --test/--spec 时默认开启）
   --self-test          强制执行新编译器 `test compiler`（无 --test/--spec 时默认开启）
   --self-build         让新编译器自编译发射一次 `out/dev/self.ll`，快速验证 codegen 路径
@@ -87,6 +103,7 @@ usage() {
   --no-examples        配合 --spec 跳过 examples/
   --pipeline           构建后运行真实增量/缓存/摘要端到端回归 test_build_pipeline.py
   --no-pipeline        明确跳过端到端回归（--test/--spec 默认跳过）
+  -j, --jobs N         规格与流水线并发数（默认 min(8, CPU 核数)）
   -o, --out PATH       输出编译器二进制路径（默认 out/dev/zeno）
   -h, --help           显示本帮助
 
@@ -188,6 +205,15 @@ while [[ $# -gt 0 ]]; do
             SPEC_NO_EXAMPLES=1
             shift
             ;;
+        -j|--jobs)
+            [[ $# -ge 2 ]] || { echo "错误: $1 需要正整数参数" >&2; exit 2; }
+            SPEC_JOBS="$2"
+            shift 2
+            ;;
+        --jobs=*)
+            SPEC_JOBS="${1#*=}"
+            shift
+            ;;
         -o|--out)
             [[ $# -ge 2 ]] || { echo "错误: $1 需要输出路径" >&2; exit 2; }
             OUT_BIN="$2"
@@ -279,7 +305,12 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     echo "==> 重编纯 Zeno 运行时 $RUNTIME_ARG -> $OUT_RT"
     (
         cd "$ROOT"
-        "$ROOT/$OUT_BIN" build "$RUNTIME_ARG" --release --emit obj -o "$OUT_RT_OBJ"
+        RUNTIME_BUILD_ARGS=("build" "$RUNTIME_ARG")
+        if [[ "$RELEASE_MODE" -eq 1 ]]; then
+            RUNTIME_BUILD_ARGS+=("--release")
+        fi
+        RUNTIME_BUILD_ARGS+=("--emit" "obj" "-o" "$OUT_RT_OBJ")
+        "$ROOT/$OUT_BIN" "${RUNTIME_BUILD_ARGS[@]}"
         rm -f "$OUT_RT"
         ar rcs "$OUT_RT" "$OUT_RT_OBJ"
     )
@@ -287,30 +318,60 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT"
 fi
 
+DEV_LOGS="$ROOT/out/dev/.verify-logs"
+mkdir -p "$DEV_LOGS"
+DEV_PIDS=()
+DEV_TITLES=()
+DEV_LOGFILES=()
+
 if [[ "$SELF_CHECK" -eq 1 ]]; then
-    echo "==> [自验证] 新编译器反向 check $COMPILER_ARG"
-    (cd "$ROOT" && "$ROOT/$OUT_BIN" check "$COMPILER_ARG")
+    (cd "$ROOT" && "$ROOT/$OUT_BIN" check "$COMPILER_ARG" --changed) >"$DEV_LOGS/self_check.log" 2>&1 &
+    DEV_PIDS+=($!)
+    DEV_TITLES+=("[自验证] 新编译器反向 check $COMPILER_ARG")
+    DEV_LOGFILES+=("$DEV_LOGS/self_check.log")
 fi
 
 if [[ "$SELF_TEST" -eq 1 ]]; then
-    echo "==> [自验证] 运行编译器内置单元测试 (zeno test $COMPILER_ARG)"
     SELF_TEST_ARGS=("test" "$COMPILER_ARG")
     if [[ -n "$TEST_FILTER" ]]; then
         SELF_TEST_ARGS+=("--filter" "$TEST_FILTER")
     fi
-    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" "${SELF_TEST_ARGS[@]}")
+    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" "${SELF_TEST_ARGS[@]}") >"$DEV_LOGS/self_test.log" 2>&1 &
+    DEV_PIDS+=($!)
+    DEV_TITLES+=("[自验证] 运行编译器内置单元测试 (zeno test $COMPILER_ARG)")
+    DEV_LOGFILES+=("$DEV_LOGS/self_test.log")
 fi
 
 if [[ "$SELF_BUILD" -eq 1 ]]; then
     SELF_LL="out/dev/self.ll"
-    echo "==> [自验证] 新编译器自编译发射 LLVM IR -> $SELF_LL"
-    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL")
+    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL") >"$DEV_LOGS/self_build.log" 2>&1 &
+    DEV_PIDS+=($!)
+    DEV_TITLES+=("[自验证] 新编译器自编译发射 LLVM IR -> $SELF_LL")
+    DEV_LOGFILES+=("$DEV_LOGS/self_build.log")
 fi
 
 if [[ "$RUN_PIPELINE" -eq 1 ]]; then
-    echo "==> [自验证] 真实增量、构建复用与公开摘要端到端回归"
     (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_LIB="$ACTIVE_RT" \
-        "$PYTHON_BIN" "$ROOT/scripts/test_build_pipeline.py" --compiler "$ROOT/$OUT_BIN")
+        "$PYTHON_BIN" "$ROOT/scripts/test_build_pipeline.py" --compiler "$ROOT/$OUT_BIN" --jobs "$SPEC_JOBS") >"$DEV_LOGS/pipeline.log" 2>&1 &
+    DEV_PIDS+=($!)
+    DEV_TITLES+=("[自验证] 真实增量、构建复用与公开摘要端到端回归 (jobs=$SPEC_JOBS)")
+    DEV_LOGFILES+=("$DEV_LOGS/pipeline.log")
+fi
+
+DEV_FAIL=0
+for idx in "${!DEV_PIDS[@]}"; do
+    rc=0
+    wait "${DEV_PIDS[$idx]}" || rc=$?
+    echo "==> ${DEV_TITLES[$idx]}"
+    cat "${DEV_LOGFILES[$idx]}"
+    if [[ "$rc" -ne 0 ]]; then
+        echo "FAIL: ${DEV_TITLES[$idx]} (exit $rc)" >&2
+        DEV_FAIL=1
+    fi
+done
+rm -rf "$DEV_LOGS"
+if [[ "$DEV_FAIL" -ne 0 ]]; then
+    exit 1
 fi
 
 if [[ "${#TEST_TARGETS[@]}" -gt 0 ]]; then
@@ -325,7 +386,7 @@ if [[ "${#TEST_TARGETS[@]}" -gt 0 ]]; then
 fi
 
 if [[ "$RUN_SPEC" -eq 1 ]]; then
-    SPEC_ARGS=("$ROOT/scripts/run_spec_tests.py" "--compiler" "$ROOT/$OUT_BIN")
+    SPEC_ARGS=("$ROOT/scripts/run_spec_tests.py" "--compiler" "$ROOT/$OUT_BIN" "--jobs" "$SPEC_JOBS")
     for cat_name in "${SPEC_CATEGORIES[@]}"; do
         SPEC_ARGS+=("--category" "$cat_name")
     done

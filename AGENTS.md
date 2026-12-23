@@ -25,8 +25,8 @@ scripts/dev_verify.sh --check-only                                  # L0：仅�
 scripts/dev_verify.sh --test lib/zeno/alloc --filter vec            # 单趟构建并定向跑包测试
 scripts/dev_verify.sh --spec --category compile-fail --filter from  # 单趟构建并跑指定分类 spec
 
-# 2. 完整双不动点自举复验（优先复用 ~/.zeno/bootstrap/zeno 或 out/bootstrap/zeno，产出无后缀成品）
-scripts/verify_bootstrap.sh [--skip-spec] [--install-seed]
+# 2. 完整双不动点自举复验（默认 -O0 快速验证；--release 时以 -Oz 发布优化产物/种子）
+scripts/verify_bootstrap.sh [--skip-spec] [--install-seed] [--release]
 scripts/verify_bootstrap.sh --seed /path/to/zeno --seed-runtime /path/to/libzeno-runtime.a --install-seed  # 无本地种子时显式指定
 
 # 3. 单独运行运行时 ABI 符号校验 + 烟雾测试
@@ -40,7 +40,7 @@ python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category packa
 # 5. 直接使用编译器子命令（自动探测同目录 libzeno-runtime.a；包目录支持白盒 src/ + 黑盒 tests/**/*.zn）
 out/bootstrap/zeno check path/to/file.zn --diagnostic-format json
 out/bootstrap/zeno test path/to/pkg_or_file [--filter <pattern>]
-out/bootstrap/zeno build compiler --release -o out/dev/zeno
+out/bootstrap/zeno build compiler -o out/dev/zeno        # 本地默认 -O0；发布优化产物时显式加 --release（-Oz）
 ```
 
 常用环境变量：

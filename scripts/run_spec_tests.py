@@ -1441,9 +1441,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=120.0,
         help="单条命令超时秒数（默认 120）",
     )
+    default_jobs = max(1, min(8, os.cpu_count() or 1))
     parser.add_argument(
-        "--jobs", type=int, default=1, metavar="N",
-        help="并行运行互不冲突的规格用例（默认 1）",
+        "--jobs", type=int, default=default_jobs, metavar="N",
+        help=f"并行运行互不冲突的规格用例（默认 {default_jobs}，传 1 可强制串行）",
     )
     parser.add_argument(
         "--report",

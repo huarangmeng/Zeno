@@ -6,10 +6,10 @@
 | --- | --- | --- |
 | `zeno check` | 解析、名字解析、类型和契约检查、访问与必要的控制流验证，比对 `Zeno.api` | 摘要与诊断，无目标代码或链接 |
 | `zeno build` | Dev 模式按需生成变更单元、复用不变对象、必要时链接 | `out/dev/` 下的最终产物 |
-| `zeno build --release` | 对可达代码优化、消除不可达项、检查目标 ABI | `out/release/` 下的最终产物 |
+| `zeno build --release` | 使用 clang `-Oz` 优化可达代码、消除不可达项、检查目标 ABI | `out/release/` 下的最终产物 |
 | `zeno test --affected` | 计算测试与示例的受影响闭包，独立构建测试入口 | 测试结果，不混入生产对象 |
 
-命令为前端与驱动的接口约定。Dev 优先低延迟生成代码，限制内联和重复特化，默认关闭全程序优化。Release 使用 LLVM 做优化，跨模块优化必须能解释构建代价。两种模式共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
+命令为前端与驱动的接口约定。Dev 优先低延迟生成代码，限制内联和重复特化，默认关闭全程序优化。Release 使用 LLVM `-Oz` 做优化，跨模块优化必须能解释构建代价。两种模式共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
 
 ## 按读取关系失效
 
@@ -74,9 +74,11 @@
 - 公开摘要记录参数访问、显式与默认返回来源、泛型（含 `const` 参数类型与默认类型参数）、ABI、导出符号、推导效果与契约、布局/对齐、字段与变体可见性、常量/静态初值、接口超接口、声明性注解及根包公开 `impl` 选择；MIR 与摘要读取同一个 `HirFunction` 函数效果字段。已有项目需审阅 `zeno api --update` 产生的摘要差异。
 - 运行 `python3 scripts/test_build_pipeline.py --compiler out/dev/zeno` 检查真实 CLI 的失效与产物校验。函数体复用的适用范围见下文。配额和缓存管理命令仍属于设计目标。
 
-### Dev 后端和验证
+### Dev 后端、HIR 前置可达性与验证
 
-`build` 与 `test` 共用 `session/emit.zn`。测试入口仍用 Hosted、Abort 和原有过滤条件。所有函数均通过语义检查和 MIR 降级，再检查基本块后继、直接调用目标，标记 Interior 和 Atomic 操作。可达性由 `backend/reachability.zn` 从程序或测试入口、导出、析构和虚表沿 MIR 函数操作数遍历，包含聚合中的闭包和函数指针。没有入口的库保留全部定义，仍按原顺序输出。
+`build` 与 `test` 共用 `session/emit.zn`。测试入口仍用 Hosted、Abort 和原有过滤条件（`SemaOptions.testFilter` 在语义可达性阶段即按过滤条件剪枝未选中示例）。所有函数先通过完整语义检查（类型、借用、所有权、来源 `from`、契约与只读 `Hash`/`Clone` 校验），随后由 `sema/hirReachability.zn` 在单态化前构建 HIR 调用与类型引用图并区分 `codegenLive`（`hir.reachable`）与 `semaLive`（`state.semaReachable`）：
+- 按需仅对可达调用与类型执行单态化、成员类型物化、析构/比较特化与 `dropEffects` 清理降级；保留函数指针、闭包、可达 `dyn Interface` 虚表、析构函数、导出符号、失败处理入口、静态初始化器与过滤后的测试入口；无入口库保留全部非内建与根包定义。
+- 不可达用户代码中的类型/借用/契约/效果（`@NoAlloc`/`@NoPanic`/`@NoBlock`/`@Pure`/`@Total`、接口 `@May` 上界、根包 `pub` API 摘要）、`Hash`/`Clone` 约束及 `async`/`BridgeC` 延后诊断仍完整保留；MIR 降级（`lowerHirToMir`）仅降级 `hir.reachable` 集合，随后做 CFG/调用验证与 `backend/reachability.zn` 收敛。
 
 当前降级为无捕获闭包生成静态环境。带捕获的环境仍在堆上分配，构造位置计入 `Alloc` 和 `Oom`，项目将内存不足配置为 panic 时也计入 `Panic`。带捕获的非逃逸闭包改用栈环境仍待实现。
 动态环境随闭包所有者转移。闭包被销毁时，先按逆序销毁它拥有的捕获值，再释放环境；借用的捕获值和静态环境不随之释放。重新给拥有闭包的局部变量赋值时，先求出新值，再销毁仍留在槽中的旧值。
@@ -88,11 +90,11 @@
 泛型可调用约束会检查参数的访问方式，包括约束之间的转发。对于非 Copy 参数，只读回调和消费回调不可互换；Copy 值按值传递时，读取和移动等价。
 调用泛型回调时，消费形参要求显式移动具名非 Copy 值，拥有型临时值直接交给回调。只读回调借用临时值，由调用方销毁；可变参数的间接调用仍不支持。
 
-Dev 可执行文件在显式 `--jobs 2..32` 或根包函数数达到阈值（`>= 128`，默认 8 组）时启用原生多代码生成单元（`emitLlvmUnits` + `lowerHirSubsetToMir`），不再依赖外部 `llvm-split`；`--jobs 1`、Release、`--emit obj` 和 `--emit llvm-ir` 保持单模块。每个声明与泛型实例使用稳定身份（`DefId = PackageIdentity + ModulePath + DeclarationPath`、`InstanceId = DefId + ConcreteGenericArguments + SelectedImplementation`）哈希分配代码生成单元，内部符号（单态实例、drop glue、序列比较、命名闭包环境、static、vtable）同样基于稳定指纹命名，在文件前部新增函数不会引起跨单元大规模失效。链接按单元号 `0..N-1` 排序。
+Dev 可执行文件在显式 `--jobs 2..32` 或全部非内建模块函数数达到阈值（`>= 128`，默认 8 组）时直接生成多个代码生成单元（`lowerHirSubsetToMir` + `emitLlvmUnitsToFiles`），已彻底移除外部 `llvm-split` 路径与工具依赖；`--jobs 1`、Release、`--emit obj` 和 `--emit llvm-ir` 保持单模块用于确定性校验与双不动点自举。发射阶段仅预计算一次公共类型定义头，按脏单元复用单块 IR 缓冲流式直写 `.unit<u>.ll` 以降低峰值内存，并按各单元实际引用的 HIR 函数集合裁剪 `declare` 外部/跨单元声明。每个声明与泛型实例使用稳定身份（`DefId = PackageIdentity + ModulePath + DeclarationPath`、`InstanceId = DefId + ConcreteGenericArguments + SelectedImplementation`）哈希分配代码生成单元，内部符号（单态实例、drop glue、序列比较、命名闭包环境、static、vtable）同样基于稳定指纹命名，在文件前部新增函数不会引起跨单元大规模失效。链接按单元号 `0..N-1` 排序。
 
 ### 对象复用、函数级查询与 `check`/`build` 互通
 
 - **函数级查询系统（`driver/queryEngine.zn`）**：纯 Zeno 实现并持久化于 `<cache>/checks-v1/<projectKey>.qdb`（带 256 位完整性校验与环境指纹），覆盖 `parseFile`、`resolveModule`、`resolveSignature`（含 `from` 返回来源）、`checkBody`、`inferEffects`、`instantiate`、`layoutOf`、`lowerMir` 与 `emitCodegenUnit`。`check --changed` 与 Dev 多单元 `build` 共享同一查询数据库。
 - **细粒度失效与早停（early cutoff）**：逐函数记录函数体源码指纹、自身签名/来源指纹、被调用/引用函数签名、读取的常量、触及的类型布局（含接口方法序与结构化比较 impl）、方法候选集（含负查找）、trait 约束检查、作用域名字绑定及单态实例依赖。仅私有实现改变且对外签名/效果不变时，普通调用方直接复用；函数签名、返回来源 `from`、推导效果、泛型模板、结构体字段、新增/删除 `impl`、常量值各自仅失效实际依赖它们的函数或实例。命中后恢复直接效果与调用边，重新运行效果传播、契约与公开摘要；若已复用函数触发效果诊断，按需物化对应函数体以确保诊断位置与冷检查逐字节一致。
-- **按单元对象复用（`driver/unitPlan.zn`）**：Dev 多单元 `build` 复用查询缓存中已校验的函数与泛型实例，按统一规范指纹计算每个单元的内容哈希并探测 `objects-v1`。仅对未命中的脏单元按需物化 HIR、执行子集 MIR 降级（`lowerHirSubsetToMir`）、发射脏单元 `.ll`（`emitLlvmUnits`）并并发调用 `clang -c`；未变更单元直接复用已校验的 `.o` 文件并按序链接。
+- **按单元对象复用（`driver/unitPlan.zn`）**：Dev 多单元 `build` 复用查询缓存中已校验的函数与泛型实例，按统一规范指纹计算每个单元的内容哈希并探测 `objects-v1`。仅对未命中的脏单元按需物化 HIR、按需实例化脏单元所需泛型实例（`instantiateDemandMonosForSeeds`）、执行子集 MIR 降级（`lowerHirSubsetToMir`）、流式发射脏单元 `.ll`（`emitLlvmUnitsToFiles`）并并发调用 `clang -c`；未变更单元直接复用已校验的 `.o` 文件并按序链接。
 - 如果仅缺少最终可执行文件（或成品内容被改坏、不可执行、被替换为符号链接），驱动会在 `resolve` 之前校验上次成功构建的快照输入、链接记录和全部对象，匹配后直接重链，重复完全相同输入保持零解析、零后端、零新对象。缓存损坏按未命中处理并自动重建。

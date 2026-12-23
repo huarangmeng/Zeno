@@ -88,9 +88,6 @@ def tool_identity(compiler, clang, runtime, target, mode):
         tools.append(executable(clang))
         if shutil.which("ld"):
             tools.append(executable("ld"))
-        split = Path(shutil.which(clang)).absolute().with_name("llvm-split")
-        if split.is_file():
-            tools.append(split)
     if runtime:
         tools.append(Path(runtime))
     return fingerprint([1, sys.platform, target, mode, env, clang, runtime,
@@ -341,78 +338,6 @@ def relink(cache, plan, clang, target, dest, runtime):
     return True
 
 
-def codegen(cache_dir, compiler, request, jobs, clang, *args):
-    """Partition only final Dev executables. Never export split objects as a library."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    count = int(jobs) or min(8, os.cpu_count() or 1)
-    split = Path(shutil.which(clang) or clang).absolute().with_name("llvm-split")
-
-    def single():
-        subprocess.run([clang, *args], check=True)
-        return "zeno toolchain objects=1 links=1"
-
-    if (count == 1 or not split.is_file() or args[:2] != ("-x", "ir")
-            or args[3:5] != ("-x", "none") or "-c" in args or "-O0" not in args):
-        return single()
-    # The CLI supplies exactly one IR input followed by target options, -o and libraries.
-    output = args.index("-o", 5)
-    flags = args[5:output]
-    cache = Path(cache_dir) if cache_dir else None
-    try:
-        # Only bitcode and code generation inputs affect the object. Link-only
-        # changes invalidate the final receipt without invalidating every group.
-        identity = tool_identity(compiler, clang, "", flags, ["dev-object", count])
-    except OSError:
-        cache = None
-        identity = ""
-    try:
-        with tempfile.TemporaryDirectory(dir=Path(args[output + 1]).parent) as tmp:
-            prefix = str(Path(tmp) / "part")
-            begin = time.monotonic_ns()
-            subprocess.run([split, "-j", str(count), args[2], "-o", prefix],
-                           check=True, stderr=subprocess.PIPE)
-            divided = time.monotonic_ns()
-
-            def compile_group(index):
-                source = Path(prefix + str(index))
-                obj = source.with_suffix(".o")
-                key = fingerprint([identity, index, digest(source)])
-                if cache and restore_object(cache, key, obj):
-                    return obj, key, True
-                subprocess.run([clang, "-x", "ir", source, *flags, "-c", "-o", obj],
-                               check=True, stderr=subprocess.PIPE)
-                if cache:
-                    try:
-                        data = obj.read_bytes()
-                        checksum = hashlib.sha256(key.encode() + data).hexdigest().encode()
-                        atomic_write(cache / "objects-v1" / key, checksum + data)
-                    except OSError:
-                        pass
-                return obj, key, False
-
-            with ThreadPoolExecutor(count) as pool:
-                # map preserves partition order even if jobs finish out of order.
-                groups = list(pool.map(compile_group, range(count)))
-            objects, keys, hits = zip(*groups)
-            compiled = time.monotonic_ns()
-            subprocess.run([clang, *objects, *args[5:]], check=True, stderr=subprocess.PIPE)
-            linked = time.monotonic_ns()
-            if cache and len(request) == 64:
-                plan = dict(objects=keys, link=fingerprint([clang, *args[5:]]))
-                try:
-                    atomic_write(cache / "links-v1" / request, json.dumps(plan).encode())
-                except OSError:
-                    pass
-            return (f"zeno toolchain objects={count - sum(hits)} links=1 "
-                    f"reused={sum(hits)} split_ns={divided - begin} "
-                    f"compile_ns={compiled - divided} link_ns={linked - compiled}")
-    except (OSError, subprocess.CalledProcessError):
-        # Unsupported split tool, target, visibility or memory budget. The original
-        # invocation is authoritative and supplies the actual toolchain diagnostic.
-        return single()
-
-
 def probe_units(cache_dir, compiler, clang, unit_count, *rest):
     # Format: <flags...> -- <unitContentHash0> <unitContentHash1> ...
     sep = rest.index("--")
@@ -522,8 +447,6 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "check":
             sys.stdout.write(check_facts(*sys.argv[2:]))
-        elif sys.argv[1] == "codegen":
-            sys.stdout.write(codegen(*sys.argv[2:]))
         elif sys.argv[1] == "probe-objects":
             sys.stdout.write(probe_objects(*sys.argv[2:]))
         elif sys.argv[1] == "probe-units":

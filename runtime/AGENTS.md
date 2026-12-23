@@ -61,9 +61,9 @@
 # 1. 快速重编纯 Zeno 运行时并跑符号门禁 + 烟雾测试
 scripts/dev_verify.sh --with-runtime --no-self
 
-# 2. 手动单独编译纯 Zeno 运行时为静态库并校验
-out/bootstrap/zeno build runtime --release --emit llvm-ir -o out/dev/runtime.ll
-out/bootstrap/zeno build runtime --release --emit obj -o out/dev/runtime.o
+# 2. 手动单独编译纯 Zeno 运行时为静态库并校验（本地默认 -O0；发布优化时显式加 --release）
+out/bootstrap/zeno build runtime --emit llvm-ir -o out/dev/runtime.ll
+out/bootstrap/zeno build runtime --emit obj -o out/dev/runtime.o
 rm -f out/dev/libzeno-runtime.a && ar rcs out/dev/libzeno-runtime.a out/dev/runtime.o
 tests/runtime/run_smoke.sh out/dev/libzeno-runtime.a
 

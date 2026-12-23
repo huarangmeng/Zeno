@@ -21,7 +21,7 @@ use zeno.hir.{
 use zeno.manifest.zeroSpan
 use zeno.sema.comparisonEffects.recordResolvedCallEffects
 use zeno.sema.expr.materializePendingBodyByFnId
-use zeno.sema.mono.processMonomorphizationQueue
+use zeno.sema.hirReachability.instantiateDemandMonosForSeeds
 use zeno.sema.state.{
     BodyReuse, FnMeta, MemberDeclInfo, MethodInfo, MonoRequest, PendingBody, PendingConst,
     SemaState,
@@ -694,13 +694,16 @@ pub fun planDevCodegenUnits(
     var liveInstRows = Vec::<CachedInstanceRow>.withCapacity(state.monoQueue.len() + 16)
     var liveInstRowByInstId = StringIndexTable.new(state.monoQueue.len() + 16)
 
+    let hasHirReachable = state.hir.reachable.len() == totalFns
+    let hasVtableMask = state.hir.reachableVtables.len() == state.hir.impls.len()
     let hasEntry = state.hir.hasEntryFn && state.hir.entryFnId < totalFns
     for fnId in 0..stableCount {
         let f = state.hir.function(fnId)
         if isGenericTemplateFn(state, fnId) || f.isInterfaceMethod {
             continue
         }
-        if !hasEntry || f.hasExportedSymbol || f.isDestroy {
+        if !hasEntry || f.hasExportedSymbol ||
+            (f.isDestroy && (!hasHirReachable || state.hir.reachable.at(fnId))) {
             enqueueNonGen(fnId, stableCount, mut reachableNonGen, mut fnQueue)
         }
     }
@@ -714,6 +717,9 @@ pub fun planDevCodegenUnits(
         enqueueNonGen(state.hir.oomHandler, stableCount, mut reachableNonGen, mut fnQueue)
     }
     for i in 0..state.hir.impls.len() {
+        if hasVtableMask && !state.hir.reachableVtables.at(i) {
+            continue
+        }
         let rec = state.hir.impls.at(i)
         if rec.hasInterface {
             for m in 0..rec.methods.len() {
@@ -726,6 +732,9 @@ pub fun planDevCodegenUnits(
     }
     for i in 0..state.hir.typeComparisons.len() {
         let tcFn = state.hir.typeComparisons.at(i).fnId
+        if hasHirReachable && tcFn < totalFns && !state.hir.reachable.at(tcFn) {
+            continue
+        }
         if tcFn < stableCount {
             enqueueNonGen(tcFn, stableCount, mut reachableNonGen, mut fnQueue)
         } else if tcFn < state.fnMetas.len() {
@@ -734,6 +743,9 @@ pub fun planDevCodegenUnits(
     }
     for i in 0..state.hir.typeDestructors.len() {
         let tdFn = state.hir.typeDestructors.at(i).fnId
+        if hasHirReachable && tdFn < totalFns && !state.hir.reachable.at(tdFn) {
+            continue
+        }
         if tdFn < stableCount {
             enqueueNonGen(tdFn, stableCount, mut reachableNonGen, mut fnQueue)
         } else if tdFn < state.fnMetas.len() {
@@ -742,10 +754,30 @@ pub fun planDevCodegenUnits(
     }
     for q in 0..state.monoQueue.len() {
         if q < state.monoFnIds.len() && state.monoFnIds.at(q) != noHirFn {
+            let mFn = state.monoFnIds.at(q)
+            if hasHirReachable && mFn < totalFns && !state.hir.reachable.at(mFn) {
+                continue
+            }
             if isRootBaseFn(state, state.monoQueue.at(q).fnId) && monoRequestIsConcrete(state, q) {
-                let mFn = state.monoFnIds.at(q)
                 if mFn < state.fnMetas.len() {
                     enqueueInst(state.fnMetas.at(mFn).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+                }
+            }
+        }
+    }
+    if hasHirReachable {
+        for fnId in 0..totalFns {
+            if !state.hir.reachable.at(fnId) || isGenericTemplateFn(state, fnId) {
+                continue
+            }
+            if fnId < stableCount {
+                enqueueNonGen(fnId, stableCount, mut reachableNonGen, mut fnQueue)
+            } else if fnId < state.fnMetas.len() {
+                let defView = state.fnMetas.at(fnId).defId.view()
+                if isClosureDefId(defView) {
+                    enqueueClosure(fnId, mut reachableClosure, mut fnQueue)
+                } else {
+                    enqueueInst(state.fnMetas.at(fnId).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
                 }
             }
         }
@@ -784,7 +816,10 @@ pub fun planDevCodegenUnits(
                         }
                     }
                     for m in 0..row.depMonos.len() {
-                        enqueueInst(row.depMonos.at(m).view(), mut reachableInstSet, mut reachableInstIds)
+                        let instId = row.depMonos.at(m).view()
+                        if instId != "<uninst>" {
+                            enqueueInst(instId, mut reachableInstSet, mut reachableInstIds)
+                        }
                     }
                 }
                 continue
@@ -1089,6 +1124,9 @@ pub fun planDevCodegenUnits(
     }
 
     for ii in 0..state.hir.impls.len() {
+        if hasVtableMask && !state.hir.reachableVtables.at(ii) {
+            continue
+        }
         let rec = state.hir.impls.at(ii)
         if !rec.hasInterface || rec.methods.len() == 0 {
             continue
@@ -1193,16 +1231,16 @@ fun replayCachedInstance(
     mut state: SemaState,
     session: QuerySession,
     row: CachedInstanceRow,
-) -> Bool {
+) -> Option<USize> {
     let baseFnId = session.defIdToFn.get(row.baseDefId.view())
     if baseFnId == noIdx || baseFnId >= state.fnMetas.len() {
-        return false
+        return None
     }
     var ownerDecl = noHirDecl
     if row.ownerDeclDefId.len() > 0 {
         let d = session.defIdToDecl.get(row.ownerDeclDefId.view())
         if d == noIdx {
-            return false
+            return None
         }
         ownerDecl = d
     }
@@ -1210,14 +1248,14 @@ fun replayCachedInstance(
     for i in 0..row.argTypeSpecs.len() {
         match parseCanonicalTypeToHir(mut state, session.defIdToDecl, row.argTypeSpecs.at(i).view()) {
             Some(tid) => argTypes.push(tid)
-            None => return false
+            None => return None
         }
     }
     var ownerArgTypes = Vec::<HirTypeId>.withCapacity(row.ownerArgTypeSpecs.len())
     for i in 0..row.ownerArgTypeSpecs.len() {
         match parseCanonicalTypeToHir(mut state, session.defIdToDecl, row.ownerArgTypeSpecs.at(i).view()) {
             Some(tid) => ownerArgTypes.push(tid)
-            None => return false
+            None => return None
         }
     }
     var receiverType = noHirType
@@ -1226,11 +1264,11 @@ fun replayCachedInstance(
             Some(tid) => {
                 receiverType = tid
             }
-            None => return false
+            None => return None
         }
     }
-    let _ = enqueueMonoRequest(mut state, baseFnId, argTypes, ownerDecl, ownerArgTypes, receiverType)
-    return true
+    let qIdx = enqueueMonoRequest(mut state, baseFnId, argTypes, ownerDecl, ownerArgTypes, receiverType)
+    return Some(qIdx)
 }
 
 pub fun materializeDirtyDevUnits(
@@ -1255,6 +1293,8 @@ pub fun materializeDirtyDevUnits(
     }
 
     let stableCount = state.bodyReuse.len()
+    var dirtySeedFns = Vec::<HirFnId>.withCapacity(32)
+    var dirtySeedMonos = Vec::<USize>.withCapacity(32)
     // 1. Materialize restored non-generic functions belonging to dirty units.
     for fnId in 0..stableCount {
         if fnId >= plan.reachableNonGen.len() || !plan.reachableNonGen.at(fnId) {
@@ -1269,7 +1309,9 @@ pub fun materializeDirtyDevUnits(
         }
         let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
         if u < unitCount && isDirty.at(u) {
-            let _ = materializePendingBodyByFnId(mut state, package, fnId)
+            if materializePendingBodyByFnId(mut state, package, fnId) {
+                dirtySeedFns.push(fnId)
+            }
         }
     }
 
@@ -1295,8 +1337,11 @@ pub fun materializeDirtyDevUnits(
         let u: USize = if isShim { 0 } else { codegenUnitForKey(instIdText, unitCount) }
         if u < unitCount && isDirty.at(u) {
             let rowCopy = cloneCachedInstanceRow(session.cachedInstances.at(ci))
-            if !replayCachedInstance(mut state, session, rowCopy) {
-                fallbackNeeded = true
+            match replayCachedInstance(mut state, session, rowCopy) {
+                Some(qIdx) => dirtySeedMonos.push(qIdx)
+                None => {
+                    fallbackNeeded = true
+                }
             }
         }
     }
@@ -1304,14 +1349,16 @@ pub fun materializeDirtyDevUnits(
         for fnId in 0..stableCount {
             if fnId < plan.reachableNonGen.len() && plan.reachableNonGen.at(fnId) &&
                 state.bodyReuse.at(fnId) == BodyReuse.Restored {
-                let _ = materializePendingBodyByFnId(mut state, package, fnId)
+                if materializePendingBodyByFnId(mut state, package, fnId) {
+                    dirtySeedFns.push(fnId)
+                }
             }
         }
     }
 
-    // 3. Process any newly enqueued monomorphization requests (mono.zn materializes
-    // generic templates on demand as nested requests are discovered), then sync resolved calls.
-    processMonomorphizationQueue(mut state, package)
+    // 3. Process only monomorphization requests reachable from newly materialized dirty seeds,
+    // never touching uninstantiated mono requests left over from dead functions.
+    instantiateDemandMonosForSeeds(mut state, package, dirtySeedFns, dirtySeedMonos)
     recordResolvedCallEffects(mut state)
 
     // 4. Build reachableMask via transitive BFS from exact reachable roots/instances,
@@ -1389,7 +1436,7 @@ pub fun materializeDirtyDevUnits(
         }
     }
     // Ensure any newly discovered reachable body in a dirty unit is materialized.
-    var extraMaterialized = false
+    var extraSeedFns = Vec::<HirFnId>.withCapacity(8)
     for fnId in 0..stableCount {
         if fnId >= reachableMask.len() || !reachableMask.at(fnId) {
             continue
@@ -1404,12 +1451,12 @@ pub fun materializeDirtyDevUnits(
         let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
         if u < unitCount && isDirty.at(u) {
             if materializePendingBodyByFnId(mut state, package, fnId) {
-                extraMaterialized = true
+                extraSeedFns.push(fnId)
             }
         }
     }
-    if extraMaterialized {
-        processMonomorphizationQueue(mut state, package)
+    if extraSeedFns.len() > 0 {
+        instantiateDemandMonosForSeeds(mut state, package, extraSeedFns, Vec::<USize>.withCapacity(0))
         recordResolvedCallEffects(mut state)
         while reachableMask.len() < state.hir.functions.len() {
             let newId = reachableMask.len()
@@ -1496,6 +1543,9 @@ example canonicalTypeParserRoundTrip {
     var state = SemaState {
         timings: emptySemaTimings(),
         bodyReuse: Vec::<BodyReuse>.withCapacity(0),
+        restoredIncompleteMono: Vec::<Bool>.withCapacity(0),
+        semaReachable: Vec::<Bool>.withCapacity(0),
+        restoredDynIfaces: Vec::<HirDeclId>.withCapacity(0),
         recordQueryDeps: false,
         constsLowered: false,
         activeMethodLookups: Vec::<String>.withCapacity(0),

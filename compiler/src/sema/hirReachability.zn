@@ -1,0 +1,1236 @@
+//! HIR-level reachability analysis and on-demand monomorphization (P2.2).
+//!
+//! Computes two nested reachability masks over HIR functions before drop-effect
+//! lowering and MIR lowering:
+//!   - `hir.reachable` (`codegenLive`): functions reachable from entry/tests,
+//!     exports, failure handlers, reachable `dyn Interface` vtables, statics,
+//!     function pointers, closures, iterators, `?` error conversions, and
+//!     destructors/comparisons/clones of reachable types.
+//!   - `state.semaReachable` (`semaLive ⊇ codegenLive`): additionally keeps
+//!     non-builtin effect-constrained functions (`@NoAlloc`, `@NoPanic`,
+//!     `@NoBlock`, `@Pure`, `@Total`), non-builtin interface impl methods, and
+//!     root `pub` API functions (when collecting `Zeno.api`) so unreachable user
+//!     code still produces complete semantic and effect diagnostics.
+//!
+//! Only monomorphization requests reachable from `semaLive` are instantiated;
+//! unreachable `Hash` and `Clone` calls are validated read-only without
+//! generating dead generic instances.
+
+use zeno.ast.Visibility
+use zeno.diag.Span
+use zeno.hir.{
+    HirAnnotation, HirBody, HirBodyId, HirDecl, HirDeclId, HirDeclKind, HirExprId, HirExprKind,
+    HirFieldDecl, HirFnId, HirFunction, HirGenericArgKind, HirGenericParam, HirLocalInfo,
+    HirModule, HirParam, HirPatternId, HirSourcePath, HirStmt, HirTypeComparison, HirTypeDestructor,
+    HirTypeId, HirTypeKind, HirVariantDecl, ResolvedPackage, SemaOptions, defaultSemaOptions,
+    effectNone, emptyHirExpr, makePrimitiveHirType, noHirBody, noHirDecl, noHirExpr, noHirFn,
+    noHirPattern, noHirType,
+}
+use zeno.manifest.{OomStrategy, PanicStrategy, zeroSpan}
+use zeno.sema.annotations.hasAnnotationKind
+use zeno.sema.decls.newSemaState
+use zeno.sema.expr.materializePendingBodyByFnId
+use zeno.sema.hashValidation.validateHashCalls
+use zeno.sema.instances.createMonomorphizedInstance
+use zeno.sema.mono.{
+    CloneAvailability, ComparisonTemplate, PendingComparison, comparisonTemplates,
+    enqueueCloneTree, enqueueTypeComparison, isConcreteDestructorType, validateCloneTreeReadOnly,
+}
+use zeno.sema.state.{BodyReuse, FnMeta, MonoRequest, SemaState}
+use zeno.sema.support.{cloneTypeIds, enqueueMonoRequest, semaError}
+use zeno.sema.typeInfer.typeContainsInferred
+use zeno.sema.typeOps.materializeGenericMemberTypesForType
+use zeno.sema.types.typeGenericTypeArgs
+
+const noMonoIdx: USize = 18446744073709551615
+const maxDemandMonos: USize = 8192
+
+pub fun isGenericTemplateFn(state: SemaState, fnId: HirFnId) -> Bool {
+    if fnId == noHirFn || fnId >= state.hir.functions.len() {
+        return false
+    }
+    let func = state.hir.function(fnId)
+    if !func.hasBody && func.name.view().contains("$") {
+        return false
+    }
+    if func.genericParams.len() > 0 {
+        return true
+    }
+    if fnId < state.fnMetas.len() {
+        let meta = state.fnMetas.at(fnId)
+        if meta.genericParams.len() > 0 {
+            return true
+        }
+        if meta.receiverType != noHirType && typeContainsInferred(state, meta.receiverType) {
+            return true
+        }
+    }
+    if func.returnType != noHirType && typeContainsInferred(state, func.returnType) {
+        return true
+    }
+    for i in 0..func.params.len() {
+        if typeContainsInferred(state, func.params.at(i).typeId) {
+            return true
+        }
+    }
+    return false
+}
+
+struct DemandCtx {
+    codegenLive: Vec<Bool>
+    semaLive: Vec<Bool>
+    codegenQueue: Vec<HirFnId>
+    codegenCursor: USize
+    semaQueue: Vec<HirFnId>
+    semaCursor: USize
+    typeVisitedCodegen: Vec<Bool>
+    typeVisitedSema: Vec<Bool>
+    declInitVisitedCodegen: Vec<Bool>
+    declInitVisitedSema: Vec<Bool>
+    liveDynIfaces: Vec<Bool>
+    reachableVtables: Vec<Bool>
+    exprToMonoIdx: Vec<USize>
+    monoCallCursor: USize
+    checkedCloneExprs: Vec<Bool>
+    comparisons: Vec<ComparisonTemplate>
+    cloneSeen: Vec<CloneAvailability>
+    instantiatedCount: USize
+}
+
+fun newDemandCtx(state: SemaState) -> DemandCtx {
+    let fnCount = state.hir.functions.len()
+    let typeCount = state.hir.types.len()
+    let declCount = state.hir.decls.len()
+    let implCount = state.hir.impls.len()
+    let exprCount = state.hir.exprs.len()
+
+    var codegenLive = Vec::<Bool>.withCapacity(fnCount + 32)
+    var semaLive = Vec::<Bool>.withCapacity(fnCount + 32)
+    for _ in 0..fnCount {
+        codegenLive.push(false)
+        semaLive.push(false)
+    }
+    var typeVisitedCodegen = Vec::<Bool>.withCapacity(typeCount + 64)
+    var typeVisitedSema = Vec::<Bool>.withCapacity(typeCount + 64)
+    for _ in 0..typeCount {
+        typeVisitedCodegen.push(false)
+        typeVisitedSema.push(false)
+    }
+    var declInitVisitedCodegen = Vec::<Bool>.withCapacity(declCount)
+    var declInitVisitedSema = Vec::<Bool>.withCapacity(declCount)
+    var liveDynIfaces = Vec::<Bool>.withCapacity(declCount)
+    for _ in 0..declCount {
+        declInitVisitedCodegen.push(false)
+        declInitVisitedSema.push(false)
+        liveDynIfaces.push(false)
+    }
+    var reachableVtables = Vec::<Bool>.withCapacity(implCount)
+    for _ in 0..implCount {
+        reachableVtables.push(false)
+    }
+    var exprToMonoIdx = Vec::<USize>.withCapacity(exprCount + 64)
+    var checkedCloneExprs = Vec::<Bool>.withCapacity(exprCount + 64)
+    for _ in 0..exprCount {
+        exprToMonoIdx.push(noMonoIdx)
+        checkedCloneExprs.push(false)
+    }
+    let comparisons = comparisonTemplates(state)
+    var ctx = DemandCtx {
+        codegenLive: move codegenLive,
+        semaLive: move semaLive,
+        codegenQueue: Vec::<HirFnId>.withCapacity(64),
+        codegenCursor: 0,
+        semaQueue: Vec::<HirFnId>.withCapacity(64),
+        semaCursor: 0,
+        typeVisitedCodegen: move typeVisitedCodegen,
+        typeVisitedSema: move typeVisitedSema,
+        declInitVisitedCodegen: move declInitVisitedCodegen,
+        declInitVisitedSema: move declInitVisitedSema,
+        liveDynIfaces: move liveDynIfaces,
+        reachableVtables: move reachableVtables,
+        exprToMonoIdx: move exprToMonoIdx,
+        monoCallCursor: 0,
+        checkedCloneExprs: move checkedCloneExprs,
+        comparisons: move comparisons,
+        cloneSeen: Vec::<CloneAvailability>.empty(),
+        instantiatedCount: 0,
+    }
+    syncExprToMonoMap(mut ctx, state)
+    return move ctx
+}
+
+fun syncFnSlots(mut ctx: DemandCtx, state: SemaState) {
+    let target = state.hir.functions.len()
+    while ctx.codegenLive.len() < target {
+        ctx.codegenLive.push(false)
+    }
+    while ctx.semaLive.len() < target {
+        ctx.semaLive.push(false)
+    }
+}
+
+fun syncTypeSlots(mut ctx: DemandCtx, state: SemaState) {
+    let target = state.hir.types.len()
+    while ctx.typeVisitedCodegen.len() < target {
+        ctx.typeVisitedCodegen.push(false)
+    }
+    while ctx.typeVisitedSema.len() < target {
+        ctx.typeVisitedSema.push(false)
+    }
+}
+
+fun syncExprToMonoMap(mut ctx: DemandCtx, state: SemaState) {
+    let exprCount = state.hir.exprs.len()
+    while ctx.exprToMonoIdx.len() < exprCount {
+        ctx.exprToMonoIdx.push(noMonoIdx)
+    }
+    while ctx.checkedCloneExprs.len() < exprCount {
+        ctx.checkedCloneExprs.push(false)
+    }
+    let total = state.monoCallExprs.len()
+    while ctx.monoCallCursor < total {
+        let exprId = state.monoCallExprs.at(ctx.monoCallCursor)
+        let targetIdx = state.monoCallTargets.at(ctx.monoCallCursor)
+        if exprId < ctx.exprToMonoIdx.len() {
+            let _ = ctx.exprToMonoIdx.replaceAt(exprId, targetIdx)
+        }
+        ctx.monoCallCursor += 1
+    }
+}
+
+fun markLive(mut ctx: DemandCtx, state: SemaState, fnId: HirFnId, forCodegen: Bool) {
+    syncFnSlots(mut ctx, state)
+    if fnId == noHirFn || fnId >= ctx.codegenLive.len() {
+        return
+    }
+    if isGenericTemplateFn(state, fnId) {
+        return
+    }
+    if forCodegen {
+        if !ctx.codegenLive.at(fnId) {
+            let _ = ctx.codegenLive.replaceAt(fnId, true)
+            let _ = ctx.semaLive.replaceAt(fnId, true)
+            ctx.codegenQueue.push(fnId)
+        }
+    } else {
+        if !ctx.semaLive.at(fnId) {
+            let _ = ctx.semaLive.replaceAt(fnId, true)
+            ctx.semaQueue.push(fnId)
+        }
+    }
+}
+
+fun registerTypeDestructor(mut state: SemaState, typeId: HirTypeId, fnId: HirFnId) {
+    for d in 0..state.hir.typeDestructors.len() {
+        if state.hir.typeDestructors.at(d).typeId == typeId {
+            return
+        }
+    }
+    state.hir.typeDestructors.push(HirTypeDestructor { typeId: typeId, fnId: fnId })
+}
+
+fun instantiateMonoRequest(
+    mut ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    qIdx: USize,
+    forCodegen: Bool,
+) -> HirFnId {
+    if qIdx >= state.monoQueue.len() || qIdx >= state.monoFnIds.len() {
+        return noHirFn
+    }
+    let existing = state.monoFnIds.at(qIdx)
+    if existing != noHirFn {
+        markLive(mut ctx, state, existing, forCodegen)
+        return existing
+    }
+    if ctx.instantiatedCount >= maxDemandMonos {
+        return noHirFn
+    }
+    ctx.instantiatedCount += 1
+    let baseFnId = state.monoQueue.at(qIdx).fnId
+    let _ = materializePendingBodyByFnId(mut state, package, baseFnId)
+    let request = state.monoQueue.at(qIdx)
+    var copied = MonoRequest {
+        fnId: request.fnId,
+        argTypes: cloneTypeIds(request.argTypes),
+        ownerDecl: request.ownerDecl,
+        ownerArgTypes: cloneTypeIds(request.ownerArgTypes),
+        receiverType: request.receiverType,
+    }
+    let newFnId = createMonomorphizedInstance(mut state, move copied)
+    if qIdx < state.monoFnIds.len() {
+        state.monoFnIds.atMut(qIdx) = newFnId
+    }
+    syncFnSlots(mut ctx, state)
+    syncTypeSlots(mut ctx, state)
+    syncExprToMonoMap(mut ctx, state)
+    if newFnId != noHirFn {
+        markLive(mut ctx, state, newFnId, forCodegen)
+    }
+    return newFnId
+}
+
+fun markDynInterface(
+    mut ctx: DemandCtx,
+    state: SemaState,
+    ifaceDecl: HirDeclId,
+    forCodegen: Bool,
+) {
+    if !forCodegen || ifaceDecl == noHirDecl || ifaceDecl >= ctx.liveDynIfaces.len() {
+        return
+    }
+    if ctx.liveDynIfaces.at(ifaceDecl) {
+        return
+    }
+    let _ = ctx.liveDynIfaces.replaceAt(ifaceDecl, true)
+    let implCount = state.hir.impls.len()
+    for iv in 0..implCount {
+        let rec = state.hir.impls.at(iv)
+        if !rec.hasInterface || rec.interfaceDecl != ifaceDecl || rec.methods.len() == 0 {
+            continue
+        }
+        if iv < ctx.reachableVtables.len() {
+            let _ = ctx.reachableVtables.replaceAt(iv, true)
+        }
+        let mCount = rec.methods.len()
+        for m in 0..mCount {
+            let mFn = state.hir.impls.at(iv).methods.at(m)
+            if !isGenericTemplateFn(state, mFn) {
+                markLive(mut ctx, state, mFn, true)
+            }
+        }
+    }
+    if ifaceDecl < state.hir.decls.len() {
+        let superCount = state.hir.decl(ifaceDecl).supertraits.len()
+        for s in 0..superCount {
+            let superDecl = state.hir.decl(ifaceDecl).supertraits.at(s)
+            markDynInterface(mut ctx, state, superDecl, true)
+        }
+    }
+}
+
+fun visitReachableType(
+    mut ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    typeId: HirTypeId,
+    forCodegen: Bool,
+    depth: USize,
+) {
+    if depth > 24 || typeId == noHirType || typeId >= state.hir.types.len() {
+        return
+    }
+    syncTypeSlots(mut ctx, state)
+    if forCodegen {
+        if ctx.typeVisitedCodegen.at(typeId) {
+            return
+        }
+        let _ = ctx.typeVisitedCodegen.replaceAt(typeId, true)
+        let _ = ctx.typeVisitedSema.replaceAt(typeId, true)
+    } else {
+        if ctx.typeVisitedSema.at(typeId) || ctx.typeVisitedCodegen.at(typeId) {
+            return
+        }
+        let _ = ctx.typeVisitedSema.replaceAt(typeId, true)
+    }
+    let kind = state.hir.typeAt(typeId).kind
+    if kind == HirTypeKind.DynInterface {
+        let ifaceDecl = state.hir.typeAt(typeId).declId
+        markDynInterface(mut ctx, state, ifaceDecl, forCodegen)
+        let argCount = state.hir.typeAt(typeId).genericArgs.len()
+        for i in 0..argCount {
+            if state.hir.typeAt(typeId).genericArgs.at(i).kind == HirGenericArgKind.Type {
+                let argTy = state.hir.typeAt(typeId).genericArgs.at(i).typeId
+                visitReachableType(mut ctx, mut state, package, argTy, forCodegen, depth + 1)
+            }
+        }
+        return
+    }
+    if kind == HirTypeKind.Named {
+        let declId = state.hir.typeAt(typeId).declId
+        if declId == noHirDecl || declId >= state.hir.decls.len() {
+            return
+        }
+        let hasGenArgs = state.hir.typeAt(typeId).genericArgs.len() > 0
+        if hasGenArgs && state.hir.decl(declId).genericParams.len() > 0 {
+            materializeGenericMemberTypesForType(mut state, typeId)
+            syncTypeSlots(mut ctx, state)
+        }
+        // Destructor (non-generic or concrete generic).
+        if state.hir.decl(declId).hasDestroyFn {
+            let destroyFnId = state.hir.decl(declId).destroyFnId
+            if destroyFnId != noHirFn {
+                if hasGenArgs && state.hir.decl(declId).genericParams.len() > 0 {
+                    if isConcreteDestructorType(state, typeId) {
+                        let ownerArgs = typeGenericTypeArgs(state, typeId)
+                        let qIdx = enqueueMonoRequest(
+                            mut state,
+                            destroyFnId,
+                            Vec::<HirTypeId>.empty(),
+                            noHirDecl,
+                            ownerArgs,
+                            typeId,
+                        )
+                        let instFn = instantiateMonoRequest(mut ctx, mut state, package, qIdx, forCodegen)
+                        if instFn != noHirFn {
+                            registerTypeDestructor(mut state, typeId, instFn)
+                        }
+                    }
+                } else {
+                    markLive(mut ctx, state, destroyFnId, forCodegen)
+                }
+            }
+        }
+        // Structural comparison/hash impls (Eq / Ord / Hash; Clone is triggered on actual Clone calls).
+        if isConcreteDestructorType(state, typeId) {
+            let compBefore = state.hir.typeComparisons.len()
+            var pendingComps = Vec::<PendingComparison>.empty()
+            let _ = enqueueTypeComparison(
+                mut state,
+                package,
+                typeId,
+                ctx.comparisons,
+                false,
+                mut pendingComps,
+            )
+            let compAfter = state.hir.typeComparisons.len()
+            for ci in compBefore..compAfter {
+                markLive(mut ctx, state, state.hir.typeComparisons.at(ci).fnId, forCodegen)
+            }
+            for pi in 0..pendingComps.len() {
+                let entry = pendingComps.at(pi)
+                let instFn = instantiateMonoRequest(mut ctx, mut state, package, entry.request, forCodegen)
+                if instFn != noHirFn {
+                    state.hir.addTypeComparison(HirTypeComparison {
+                        typeId: entry.typeId,
+                        fnId: instFn,
+                        kind: entry.kind,
+                    })
+                }
+            }
+        }
+        // Recurse through generic args, type alias target, fields, and enum variant fields.
+        let argCount = state.hir.typeAt(typeId).genericArgs.len()
+        for i in 0..argCount {
+            if state.hir.typeAt(typeId).genericArgs.at(i).kind == HirGenericArgKind.Type {
+                let argTy = state.hir.typeAt(typeId).genericArgs.at(i).typeId
+                visitReachableType(mut ctx, mut state, package, argTy, forCodegen, depth + 1)
+            }
+        }
+        if state.hir.decl(declId).kind == HirDeclKind.TypeAlias {
+            let target = state.hir.decl(declId).targetType
+            let concrete = state.hir.typeMember(typeId, target)
+            let nextTy = if concrete != noHirType { concrete } else { target }
+            visitReachableType(mut ctx, mut state, package, nextTy, forCodegen, depth + 1)
+            return
+        }
+        let fieldCount = state.hir.decl(declId).fields.len()
+        for f in 0..fieldCount {
+            let member = state.hir.decl(declId).fields.at(f).typeId
+            let concrete = state.hir.typeMember(typeId, member)
+            let nextTy = if concrete != noHirType { concrete } else { member }
+            visitReachableType(mut ctx, mut state, package, nextTy, forCodegen, depth + 1)
+        }
+        let variantCount = state.hir.decl(declId).variants.len()
+        for v in 0..variantCount {
+            let vfCount = state.hir.decl(declId).variants.at(v).fields.len()
+            for f in 0..vfCount {
+                let member = state.hir.decl(declId).variants.at(v).fields.at(f).typeId
+                let concrete = state.hir.typeMember(typeId, member)
+                let nextTy = if concrete != noHirType { concrete } else { member }
+                visitReachableType(mut ctx, mut state, package, nextTy, forCodegen, depth + 1)
+            }
+        }
+        return
+    }
+    if kind == HirTypeKind.Tuple || kind == HirTypeKind.Function {
+        let elemCount = state.hir.typeAt(typeId).elements.len()
+        for i in 0..elemCount {
+            let elemTy = state.hir.typeAt(typeId).elements.at(i)
+            visitReachableType(mut ctx, mut state, package, elemTy, forCodegen, depth + 1)
+        }
+        let inner = state.hir.typeAt(typeId).innerType
+        if inner != noHirType {
+            visitReachableType(mut ctx, mut state, package, inner, forCodegen, depth + 1)
+        }
+        return
+    }
+    if kind == HirTypeKind.Array || kind == HirTypeKind.Slice ||
+        kind == HirTypeKind.MutSlice || kind == HirTypeKind.Pointer {
+        let inner = state.hir.typeAt(typeId).innerType
+        if inner != noHirType {
+            visitReachableType(mut ctx, mut state, package, inner, forCodegen, depth + 1)
+        }
+    }
+}
+
+fun isCloneInterfaceCall(state: SemaState, fnId: HirFnId) -> Bool {
+    if fnId == noHirFn || fnId >= state.hir.functions.len() {
+        return false
+    }
+    let callee = state.hir.function(fnId)
+    if !callee.isInterfaceMethod {
+        return false
+    }
+    let name = callee.qualifiedName.view()
+    return name == "core.traits.Clone.Clone.clone" ||
+        name.startsWith("core.traits.Clone.Clone.clone$")
+}
+
+fun handleLiveCloneCall(
+    mut ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    receiverType: HirTypeId,
+    span: Span,
+    forCodegen: Bool,
+) {
+    let compBefore = state.hir.typeComparisons.len()
+    var pending = Vec::<PendingComparison>.empty()
+    let ok = enqueueCloneTree(
+        mut state,
+        package,
+        receiverType,
+        ctx.comparisons,
+        mut ctx.cloneSeen,
+        mut pending,
+    )
+    let compAfter = state.hir.typeComparisons.len()
+    for ci in compBefore..compAfter {
+        markLive(mut ctx, state, state.hir.typeComparisons.at(ci).fnId, forCodegen)
+    }
+    // Also mark any already-registered Clone comparison on receiverType (e.g. visited first as semaLive).
+    let existingClone = state.hir.typeComparison(receiverType, .Clone)
+    if existingClone != noHirFn {
+        markLive(mut ctx, state, existingClone, forCodegen)
+    }
+    for pi in 0..pending.len() {
+        let entry = pending.at(pi)
+        let instFn = instantiateMonoRequest(mut ctx, mut state, package, entry.request, forCodegen)
+        if instFn != noHirFn {
+            state.hir.addTypeComparison(HirTypeComparison {
+                typeId: entry.typeId,
+                fnId: instFn,
+                kind: entry.kind,
+            })
+        }
+    }
+    if !ok {
+        semaError(
+            mut state,
+            .ConstraintUnsatisfied,
+            "Clone requires an explicit implementation or cloneable fields without a custom destructor",
+            "type",
+            span,
+        )
+    }
+}
+
+fun walkHirPattern(
+    mut ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    patternId: HirPatternId,
+    forCodegen: Bool,
+) {
+    if patternId == noHirPattern || patternId >= state.hir.patterns.len() {
+        return
+    }
+    let patType = state.hir.pattern(patternId).typeId
+    visitReachableType(mut ctx, mut state, package, patType, forCodegen, 0)
+    let subpat = state.hir.pattern(patternId).subpattern
+    if subpat != noHirPattern {
+        walkHirPattern(mut ctx, mut state, package, subpat, forCodegen)
+    }
+    let elemCount = state.hir.pattern(patternId).elements.len()
+    for i in 0..elemCount {
+        let elemPat = state.hir.pattern(patternId).elements.at(i)
+        walkHirPattern(mut ctx, mut state, package, elemPat, forCodegen)
+    }
+    let fieldCount = state.hir.pattern(patternId).fields.len()
+    for i in 0..fieldCount {
+        let fieldPat = state.hir.pattern(patternId).fields.at(i).pattern
+        walkHirPattern(mut ctx, mut state, package, fieldPat, forCodegen)
+    }
+}
+
+fun walkDeclInit(
+    mut ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    declId: HirDeclId,
+    forCodegen: Bool,
+) {
+    if declId == noHirDecl || declId >= state.hir.decls.len() ||
+        declId >= ctx.declInitVisitedCodegen.len() {
+        return
+    }
+    if forCodegen {
+        if ctx.declInitVisitedCodegen.at(declId) {
+            return
+        }
+        let _ = ctx.declInitVisitedCodegen.replaceAt(declId, true)
+        let _ = ctx.declInitVisitedSema.replaceAt(declId, true)
+    } else {
+        if ctx.declInitVisitedSema.at(declId) || ctx.declInitVisitedCodegen.at(declId) {
+            return
+        }
+        let _ = ctx.declInitVisitedSema.replaceAt(declId, true)
+    }
+    let targetTy = state.hir.decl(declId).targetType
+    visitReachableType(mut ctx, mut state, package, targetTy, forCodegen, 0)
+    let initExpr = state.hir.decl(declId).initExpr
+    if initExpr != noHirExpr {
+        walkHirExpr(mut ctx, mut state, package, initExpr, forCodegen)
+    }
+}
+
+fun walkHirBody(
+    mut ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    bodyId: HirBodyId,
+    forCodegen: Bool,
+) {
+    if bodyId == noHirBody || bodyId >= state.hir.bodies.len() {
+        return
+    }
+    let stmtCount = state.hir.body(bodyId).statements.len()
+    for i in 0..stmtCount {
+        let stmtPat = state.hir.body(bodyId).statements.at(i).pattern
+        let stmtType = state.hir.body(bodyId).statements.at(i).typeId
+        let stmtExpr = state.hir.body(bodyId).statements.at(i).expr
+        if stmtType != noHirType {
+            visitReachableType(mut ctx, mut state, package, stmtType, forCodegen, 0)
+        }
+        if stmtPat != noHirPattern {
+            walkHirPattern(mut ctx, mut state, package, stmtPat, forCodegen)
+        }
+        if stmtExpr != noHirExpr {
+            walkHirExpr(mut ctx, mut state, package, stmtExpr, forCodegen)
+        }
+    }
+    if state.hir.body(bodyId).hasTail {
+        let tail = state.hir.body(bodyId).tailExpr
+        if tail != noHirExpr {
+            walkHirExpr(mut ctx, mut state, package, tail, forCodegen)
+        }
+    }
+}
+
+fun walkHirExpr(
+    mut ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    exprId: HirExprId,
+    forCodegen: Bool,
+) {
+    if exprId == noHirExpr || exprId >= state.hir.exprs.len() {
+        return
+    }
+    syncExprToMonoMap(mut ctx, state)
+    let kind = state.hir.expr(exprId).kind
+    let typeId = state.hir.expr(exprId).typeId
+    let targetType = state.hir.expr(exprId).targetType
+    let fnId = state.hir.expr(exprId).fnId
+    let declId = state.hir.expr(exprId).declId
+    let lhs = state.hir.expr(exprId).lhs
+    let rhs = state.hir.expr(exprId).rhs
+    let third = state.hir.expr(exprId).third
+    let bodyId = state.hir.expr(exprId).bodyId
+    let elseBodyId = state.hir.expr(exprId).elseBodyId
+    let patternId = state.hir.expr(exprId).patternId
+    let span = state.hir.expr(exprId).span
+
+    visitReachableType(mut ctx, mut state, package, typeId, forCodegen, 0)
+    if targetType != noHirType {
+        visitReachableType(mut ctx, mut state, package, targetType, forCodegen, 0)
+    }
+    let genArgCount = state.hir.expr(exprId).genericArgs.len()
+    for i in 0..genArgCount {
+        if state.hir.expr(exprId).genericArgs.at(i).kind == HirGenericArgKind.Type {
+            let argTy = state.hir.expr(exprId).genericArgs.at(i).typeId
+            visitReachableType(mut ctx, mut state, package, argTy, forCodegen, 0)
+        }
+    }
+    let capCount = state.hir.expr(exprId).captures.len()
+    for i in 0..capCount {
+        let capTy = state.hir.expr(exprId).captures.at(i).typeId
+        visitReachableType(mut ctx, mut state, package, capTy, forCodegen, 0)
+    }
+
+    // Resolve generic monomorphization request for this expression on demand.
+    if exprId < ctx.exprToMonoIdx.len() && ctx.exprToMonoIdx.at(exprId) != noMonoIdx {
+        let qIdx = ctx.exprToMonoIdx.at(exprId)
+        let instFn = instantiateMonoRequest(mut ctx, mut state, package, qIdx, forCodegen)
+        if instFn != noHirFn {
+            state.hir.exprMut(exprId).fnId = instFn
+        }
+    } else if fnId != noHirFn && fnId < state.hir.functions.len() {
+        if kind == HirExprKind.Call && lhs != noHirExpr && lhs < state.hir.exprs.len() &&
+            isCloneInterfaceCall(state, fnId) {
+            if exprId < ctx.checkedCloneExprs.len() {
+                let _ = ctx.checkedCloneExprs.replaceAt(exprId, true)
+            }
+            let recvTy = state.hir.expr(lhs).typeId
+            handleLiveCloneCall(mut ctx, mut state, package, recvTy, span, forCodegen)
+        }
+        markLive(mut ctx, state, fnId, forCodegen)
+    }
+
+    if (kind == HirExprKind.GlobalConst || kind == HirExprKind.StaticRef) && declId != noHirDecl {
+        walkDeclInit(mut ctx, mut state, package, declId, forCodegen)
+    }
+
+    if lhs != noHirExpr {
+        walkHirExpr(mut ctx, mut state, package, lhs, forCodegen)
+    }
+    if rhs != noHirExpr {
+        walkHirExpr(mut ctx, mut state, package, rhs, forCodegen)
+    }
+    if third != noHirExpr {
+        walkHirExpr(mut ctx, mut state, package, third, forCodegen)
+    }
+    if patternId != noHirPattern {
+        walkHirPattern(mut ctx, mut state, package, patternId, forCodegen)
+    }
+    if bodyId != noHirBody {
+        walkHirBody(mut ctx, mut state, package, bodyId, forCodegen)
+    }
+    if elseBodyId != noHirBody {
+        walkHirBody(mut ctx, mut state, package, elseBodyId, forCodegen)
+    }
+    let argCount = state.hir.expr(exprId).args.len()
+    for i in 0..argCount {
+        let argExpr = state.hir.expr(exprId).args.at(i)
+        walkHirExpr(mut ctx, mut state, package, argExpr, forCodegen)
+    }
+    let armCount = state.hir.expr(exprId).arms.len()
+    for i in 0..armCount {
+        let armPat = state.hir.expr(exprId).arms.at(i).pattern
+        let armHasGuard = state.hir.expr(exprId).arms.at(i).hasGuard
+        let armGuard = state.hir.expr(exprId).arms.at(i).guardExpr
+        let armBody = state.hir.expr(exprId).arms.at(i).body
+        if armPat != noHirPattern {
+            walkHirPattern(mut ctx, mut state, package, armPat, forCodegen)
+        }
+        if armHasGuard && armGuard != noHirExpr {
+            walkHirExpr(mut ctx, mut state, package, armGuard, forCodegen)
+        }
+        if armBody != noHirBody {
+            walkHirBody(mut ctx, mut state, package, armBody, forCodegen)
+        }
+    }
+}
+
+fun processLiveFunction(
+    mut ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+    fnId: HirFnId,
+    forCodegen: Bool,
+) {
+    if fnId >= state.hir.functions.len() {
+        return
+    }
+    syncExprToMonoMap(mut ctx, state)
+    let retTy = state.hir.function(fnId).returnType
+    visitReachableType(mut ctx, mut state, package, retTy, forCodegen, 0)
+    let paramCount = state.hir.function(fnId).params.len()
+    for i in 0..paramCount {
+        let pTy = state.hir.function(fnId).params.at(i).typeId
+        let pPat = state.hir.function(fnId).params.at(i).pattern
+        visitReachableType(mut ctx, mut state, package, pTy, forCodegen, 0)
+        if pPat != noHirPattern {
+            walkHirPattern(mut ctx, mut state, package, pPat, forCodegen)
+        }
+    }
+    let localCount = state.hir.function(fnId).locals.len()
+    for i in 0..localCount {
+        let lTy = state.hir.function(fnId).locals.at(i).typeId
+        visitReachableType(mut ctx, mut state, package, lTy, forCodegen, 0)
+    }
+    if fnId < state.bodyReuse.len() && state.bodyReuse.at(fnId) == BodyReuse.Restored {
+        // If this restored function previously had pruned (uninstantiated) generic
+        // callees because it was unreachable, materialize its body now that it is live.
+        if fnId < state.restoredIncompleteMono.len() && state.restoredIncompleteMono.at(fnId) {
+            let _ = state.restoredIncompleteMono.replaceAt(fnId, false)
+            let _ = materializePendingBodyByFnId(mut state, package, fnId)
+            syncFnSlots(mut ctx, state)
+            syncTypeSlots(mut ctx, state)
+            syncExprToMonoMap(mut ctx, state)
+            let newLocalCount = state.hir.function(fnId).locals.len()
+            for i in 0..newLocalCount {
+                let lTy = state.hir.function(fnId).locals.at(i).typeId
+                visitReachableType(mut ctx, mut state, package, lTy, forCodegen, 0)
+            }
+        } else {
+            if fnId < state.fnMetas.len() {
+                let callCount = state.fnMetas.at(fnId).calls.len()
+                for c in 0..callCount {
+                    let cid = state.fnMetas.at(fnId).calls.at(c)
+                    markLive(mut ctx, state, cid, forCodegen)
+                }
+                let refCount = state.fnMetas.at(fnId).depFuncRefs.len()
+                for r in 0..refCount {
+                    let rid = state.fnMetas.at(fnId).depFuncRefs.at(r)
+                    markLive(mut ctx, state, rid, forCodegen)
+                }
+                let monoCount = state.fnMetas.at(fnId).depMonoIndices.len()
+                for m in 0..monoCount {
+                    let qIdx = state.fnMetas.at(fnId).depMonoIndices.at(m)
+                    let _ = instantiateMonoRequest(mut ctx, mut state, package, qIdx, forCodegen)
+                }
+                let constCount = state.fnMetas.at(fnId).depConsts.len()
+                for ci in 0..constCount {
+                    let declId = state.fnMetas.at(fnId).depConsts.at(ci)
+                    walkDeclInit(mut ctx, mut state, package, declId, forCodegen)
+                }
+            }
+            return
+        }
+    }
+    let hasBody = state.hir.function(fnId).hasBody
+    let bodyId = state.hir.function(fnId).bodyId
+    if hasBody && bodyId != noHirBody && bodyId < state.hir.bodies.len() {
+        walkHirBody(mut ctx, mut state, package, bodyId, forCodegen)
+    }
+}
+
+fun drainDemandQueues(mut ctx: DemandCtx, mut state: SemaState, package: ResolvedPackage) {
+    while ctx.codegenCursor < ctx.codegenQueue.len() || ctx.semaCursor < ctx.semaQueue.len() {
+        while ctx.codegenCursor < ctx.codegenQueue.len() {
+            let fnId = ctx.codegenQueue.at(ctx.codegenCursor)
+            ctx.codegenCursor += 1
+            processLiveFunction(mut ctx, mut state, package, fnId, true)
+        }
+        if ctx.semaCursor < ctx.semaQueue.len() {
+            let fnId = ctx.semaQueue.at(ctx.semaCursor)
+            ctx.semaCursor += 1
+            if fnId < ctx.codegenLive.len() && !ctx.codegenLive.at(fnId) {
+                processLiveFunction(mut ctx, mut state, package, fnId, false)
+            }
+        }
+    }
+}
+
+fun patchInstantiatedMonoCalls(mut state: SemaState) {
+    for c in 0..state.monoCallExprs.len() {
+        let callExprId = state.monoCallExprs.at(c)
+        let targetIdx = state.monoCallTargets.at(c)
+        if callExprId < state.hir.exprs.len() && targetIdx < state.monoFnIds.len() {
+            let targetFnId = state.monoFnIds.at(targetIdx)
+            if targetFnId != noHirFn {
+                state.hir.exprMut(callExprId).fnId = targetFnId
+            }
+        }
+    }
+}
+
+fun findFailureHandlerCandidate(state: SemaState, package: ResolvedPackage, path: Text) -> HirFnId {
+    if path.len() == 0 {
+        return noHirFn
+    }
+    var qualified = String.from(package.rootPackage.view())
+    qualified.push(".")
+    qualified.push(path)
+    for i in 0..state.hir.functions.len() {
+        let fnItem = state.hir.function(i)
+        if fnItem.moduleId >= package.modules.len() ||
+            package.modules.at(fnItem.moduleId).packageName.view() != package.rootPackage.view() ||
+            (fnItem.qualifiedName.view() != path && fnItem.qualifiedName.view() != qualified.view()) ||
+            fnItem.isMethod || fnItem.symbolId >= package.symbols.len() {
+            continue
+        }
+        return i
+    }
+    return noHirFn
+}
+
+fun validateUnreachableCloneCalls(
+    ctx: DemandCtx,
+    mut state: SemaState,
+    package: ResolvedPackage,
+) {
+    var deadCloneSeen = Vec::<CloneAvailability>.empty()
+    let exprCount = state.hir.exprs.len()
+    for i in 0..exprCount {
+        if i < ctx.checkedCloneExprs.len() && ctx.checkedCloneExprs.at(i) {
+            continue
+        }
+        let expr = state.hir.exprs.at(i)
+        if expr.kind != HirExprKind.Call || expr.lhs >= exprCount ||
+            !isCloneInterfaceCall(state, expr.fnId) {
+            continue
+        }
+        let recvTy = state.hir.exprs.at(expr.lhs).typeId
+        let span = expr.span
+        if !validateCloneTreeReadOnly(mut state, package, recvTy, ctx.comparisons, mut deadCloneSeen) {
+            semaError(
+                mut state,
+                .ConstraintUnsatisfied,
+                "Clone requires an explicit implementation or cloneable fields without a custom destructor",
+                "type",
+                span,
+            )
+        }
+    }
+}
+
+pub fun runDemandMonomorphizationAndReachability(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    options: SemaOptions,
+) {
+    var ctx = newDemandCtx(state)
+    let fnCount = state.hir.functions.len()
+
+    // 1. Seed codegenLive roots.
+    if options.buildTestHarness {
+        let filterText = options.testFilter.view()
+        for fnId in 0..fnCount {
+            let f = state.hir.function(fnId)
+            if f.isExample {
+                if !options.hasTestFilter || filterText.len() == 0 ||
+                    f.qualifiedName.view().contains(filterText) {
+                    markLive(mut ctx, state, fnId, true)
+                }
+            }
+        }
+    } else if state.hir.hasEntryFn && state.hir.entryFnId < fnCount {
+        markLive(mut ctx, state, state.hir.entryFnId, true)
+    } else {
+        // Library without an entry retains all concrete non-builtin (and root package) definitions.
+        for fnId in 0..fnCount {
+            let f = state.hir.function(fnId)
+            if f.isExample || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
+                continue
+            }
+            var keep = true
+            if f.moduleId < package.modules.len() {
+                let modEntry = package.modules.at(f.moduleId)
+                if modEntry.builtin && modEntry.packageName.view() != package.rootPackage.view() {
+                    keep = false
+                }
+            }
+            if keep {
+                markLive(mut ctx, state, fnId, true)
+            }
+        }
+    }
+
+    // Exported symbols, configured failure handlers, static initializers, and restored dyn interfaces.
+    for fnId in 0..fnCount {
+        if state.hir.function(fnId).hasExportedSymbol {
+            markLive(mut ctx, state, fnId, true)
+        }
+    }
+    if package.rootManifest.panic.strategy == PanicStrategy.Handler {
+        let candidate = findFailureHandlerCandidate(
+            state,
+            package,
+            package.rootManifest.panic.handler.view(),
+        )
+        if candidate != noHirFn {
+            markLive(mut ctx, state, candidate, true)
+        }
+    }
+    if package.rootManifest.oom.strategy == OomStrategy.Handler {
+        let candidate = findFailureHandlerCandidate(
+            state,
+            package,
+            package.rootManifest.oom.handler.view(),
+        )
+        if candidate != noHirFn {
+            markLive(mut ctx, state, candidate, true)
+        }
+    }
+    if state.hir.panicHandler != noHirFn {
+        markLive(mut ctx, state, state.hir.panicHandler, true)
+    }
+    if state.hir.oomHandler != noHirFn {
+        markLive(mut ctx, state, state.hir.oomHandler, true)
+    }
+    let declCount = state.hir.decls.len()
+    for declId in 0..declCount {
+        if state.hir.decl(declId).kind == HirDeclKind.Static {
+            walkDeclInit(mut ctx, mut state, package, declId, true)
+        }
+    }
+    for i in 0..state.restoredDynIfaces.len() {
+        markDynInterface(mut ctx, state, state.restoredDynIfaces.at(i), true)
+    }
+
+    // 2. Seed semaLive roots for unreachable user functions that still require effect/API verification.
+    let metaCount = state.fnMetas.len()
+    for fnId in 0..metaCount {
+        if fnId >= state.hir.functions.len() {
+            break
+        }
+        let meta = state.fnMetas.at(fnId)
+        if meta.isExtern || meta.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
+            continue
+        }
+        if meta.moduleId < package.modules.len() && package.modules.at(meta.moduleId).builtin {
+            continue
+        }
+        let constrained = hasAnnotationKind(meta.annotations, .NoAlloc) ||
+            hasAnnotationKind(meta.annotations, .NoPanic) ||
+            hasAnnotationKind(meta.annotations, .NoBlock) ||
+            hasAnnotationKind(meta.annotations, .Pure) ||
+            hasAnnotationKind(meta.annotations, .Total) ||
+            meta.interfaceDecl != noHirDecl ||
+            (options.collectPublicApi && state.hir.function(fnId).visibility == Visibility.Public)
+        if constrained {
+            markLive(mut ctx, state, fnId, false)
+        }
+    }
+
+    // 3. Demand-driven BFS & monomorphization.
+    drainDemandQueues(mut ctx, mut state, package)
+    patchInstantiatedMonoCalls(mut state)
+
+    // 4. Read-only validation of unreachable Clone & Hash calls so diagnostics never silently vanish.
+    validateUnreachableCloneCalls(ctx, mut state, package)
+    validateHashCalls(mut state, package)
+
+    syncFnSlots(mut ctx, state)
+    state.hir.reachable = move ctx.codegenLive
+    state.hir.reachableVtables = move ctx.reachableVtables
+    state.semaReachable = move ctx.semaLive
+}
+
+/// On-demand monomorphization for freshly materialized dirty Dev codegen units.
+/// Only instantiates requests transitively reachable from `seedFns` and `seedMonos`,
+/// never touching uninstantiated mono requests left over from unreachable functions.
+pub fun instantiateDemandMonosForSeeds(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    seedFns: Vec<HirFnId>,
+    seedMonos: Vec<USize>,
+) {
+    if seedFns.len() == 0 && seedMonos.len() == 0 {
+        return
+    }
+    var ctx = newDemandCtx(state)
+    // Preserve already-marked reachable vtables so we don't lose primary-unit vtable state.
+    if state.hir.reachableVtables.len() == ctx.reachableVtables.len() {
+        for i in 0..ctx.reachableVtables.len() {
+            if state.hir.reachableVtables.at(i) {
+                let _ = ctx.reachableVtables.replaceAt(i, true)
+            }
+        }
+    }
+    for i in 0..seedFns.len() {
+        markLive(mut ctx, state, seedFns.at(i), true)
+    }
+    for i in 0..seedMonos.len() {
+        let _ = instantiateMonoRequest(mut ctx, mut state, package, seedMonos.at(i), true)
+    }
+    drainDemandQueues(mut ctx, mut state, package)
+    patchInstantiatedMonoCalls(mut state)
+    syncFnSlots(mut ctx, state)
+    // Merge newly discovered reachable functions and vtables into HirModule masks.
+    if state.hir.reachable.len() > 0 {
+        while state.hir.reachable.len() < ctx.codegenLive.len() {
+            state.hir.reachable.push(false)
+        }
+        for i in 0..ctx.codegenLive.len() {
+            if ctx.codegenLive.at(i) {
+                let _ = state.hir.reachable.replaceAt(i, true)
+            }
+        }
+    }
+    if state.hir.reachableVtables.len() == ctx.reachableVtables.len() {
+        for i in 0..ctx.reachableVtables.len() {
+            if ctx.reachableVtables.at(i) {
+                let _ = state.hir.reachableVtables.replaceAt(i, true)
+            }
+        }
+    }
+}
+
+fun makeTestFn(
+    span: Span,
+    name: Text,
+    bodyId: HirBodyId,
+    retTy: HirTypeId,
+    isExample: Bool,
+    isExported: Bool,
+) -> HirFunction {
+    var qn = String.from("demo.")
+    qn.push(name)
+    var defId = String.from("demo::demo.main::fun:")
+    defId.push(name)
+    return HirFunction {
+        id: noHirFn,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        defId: String.from(defId.view()),
+        instanceId: move defId,
+        name: String.from(name),
+        qualifiedName: String.from(qn.view()),
+        llvmSymbol: move qn,
+        visibility: .Public,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: Vec::<HirParam>.withCapacity(0),
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        returnType: retTy,
+        hasBody: true,
+        bodyId: bodyId,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: isExample,
+        isDestroy: false,
+        hasExportedSymbol: isExported,
+        exportedSymbol: if isExported { String.from(name) } else { String.empty() },
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+        closureCaptureCount: 0,
+    }
+}
+
+example hirReachabilityPrunesDeadAndKeepsImplicitDeps {
+    let span = zeroSpan(0)
+    let emptyPkg = ResolvedPackage.empty()
+    var state = newSemaState(emptyPkg, defaultSemaOptions())
+    let unitTy = state.hir.addType(makePrimitiveHirType(noHirType, span, .Unit, true, .None))
+
+    // Construct 6 functions:
+    // 0: main (calls 1 via direct Call, takes FuncRef to 2, creates Closure 3)
+    // 1: helper (uses Struct 0 which has destroyFn = 4)
+    // 2: fpTarget (only referenced via FuncRef)
+    // 3: closureBody (only referenced via Closure)
+    // 4: myDestroy (only referenced via Struct 0 destroyFnId)
+    // 5: deadFn (unreachable!)
+    // 6: exportedFn (reachable via hasExportedSymbol)
+    let emptyBody = state.hir.addBody(HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(0),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    })
+
+    // Struct decl 0 with destroyFnId = 4
+    let structDeclId = state.hir.addDecl(HirDecl {
+        id: noHirDecl,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        defId: String.from("demo::demo.main::struct:Res"),
+        name: String.from("Res"),
+        qualifiedName: String.from("demo.Res"),
+        visibility: .Public,
+        kind: .Struct,
+        fnId: noHirFn,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        fields: Vec::<HirFieldDecl>.withCapacity(0),
+        variants: Vec::<HirVariantDecl>.withCapacity(0),
+        interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        supertraits: Vec::<HirDeclId>.withCapacity(0),
+        viewKind: .None,
+        isCopy: false,
+        builtinRole: .None,
+        autoProjectValue: false,
+        layoutKind: .Auto,
+        alignBytes: 0,
+        hasDestroyFn: true,
+        destroyFnId: 4,
+        targetType: noHirType,
+        initExpr: noHirExpr,
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+    })
+    var resTyShell = makePrimitiveHirType(noHirType, span, .Unit, false, .None)
+    resTyShell.kind = .Named
+    resTyShell.declId = structDeclId
+    let resTy = state.hir.addType(move resTyShell)
+
+    // Build main body referencing fn 1 (Call), fn 2 (FuncRef), fn 3 (Closure)
+    var callExpr = emptyHirExpr(noHirExpr, span, unitTy, .Call)
+    callExpr.fnId = 1
+    let callId = state.hir.addExpr(move callExpr)
+
+    var fpExpr = emptyHirExpr(noHirExpr, span, unitTy, .FuncRef)
+    fpExpr.fnId = 2
+    let fpId = state.hir.addExpr(move fpExpr)
+
+    var closExpr = emptyHirExpr(noHirExpr, span, unitTy, .Closure)
+    closExpr.fnId = 3
+    let closId = state.hir.addExpr(move closExpr)
+
+    var mainBody = HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(3),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    }
+    mainBody.statements.push(HirStmt {
+        span: span, kind: .Expr, pattern: noHirPattern, hasTypeAnnotation: false,
+        typeId: unitTy, expr: callId, isMutable: false,
+    })
+    mainBody.statements.push(HirStmt {
+        span: span, kind: .Expr, pattern: noHirPattern, hasTypeAnnotation: false,
+        typeId: unitTy, expr: fpId, isMutable: false,
+    })
+    mainBody.statements.push(HirStmt {
+        span: span, kind: .Expr, pattern: noHirPattern, hasTypeAnnotation: false,
+        typeId: unitTy, expr: closId, isMutable: false,
+    })
+    let mainBodyId = state.hir.addBody(move mainBody)
+
+    // Helper body has a local of type Res (triggers destroyFnId = 4)
+    let _ = state.hir.addFunction(makeTestFn(span, "main", mainBodyId, unitTy, false, false))
+    var helperFn = makeTestFn(span, "helper", emptyBody, unitTy, false, false)
+    helperFn.locals.push(HirLocalInfo {
+        id: 0, name: String.from("r"), typeId: resTy, isMutable: false,
+        isParam: false, isSelf: false, access: .Read, viewKind: .None, span: span,
+    })
+    let _ = state.hir.addFunction(move helperFn)
+    let _ = state.hir.addFunction(makeTestFn(span, "fpTarget", emptyBody, unitTy, false, false))
+    let _ = state.hir.addFunction(makeTestFn(span, "closureBody", emptyBody, unitTy, false, false))
+    var destroyFn = makeTestFn(span, "myDestroy", emptyBody, unitTy, false, false)
+    destroyFn.isDestroy = true
+    let _ = state.hir.addFunction(move destroyFn)
+    let _ = state.hir.addFunction(makeTestFn(span, "deadFn", emptyBody, unitTy, false, false))
+    let _ = state.hir.addFunction(makeTestFn(span, "exportedFn", emptyBody, unitTy, false, true))
+
+    state.hir.hasEntryFn = true
+    state.hir.entryFnId = 0
+
+    runDemandMonomorphizationAndReachability(mut state, emptyPkg, defaultSemaOptions())
+    expect state.hir.reachable.len() == 7
+    expect state.hir.reachable.at(0)
+    expect state.hir.reachable.at(1)
+    expect state.hir.reachable.at(2)
+    expect state.hir.reachable.at(3)
+    expect state.hir.reachable.at(4)
+    expect !state.hir.reachable.at(5)
+    expect state.hir.reachable.at(6)
+
+    // Test filter mode: only selected example is reachable.
+    let ex1 = state.hir.addFunction(makeTestFn(span, "exAlpha", emptyBody, unitTy, true, false))
+    let ex2 = state.hir.addFunction(makeTestFn(span, "exBeta", emptyBody, unitTy, true, false))
+    var testOpts = defaultSemaOptions()
+    testOpts.buildTestHarness = true
+    testOpts.hasTestFilter = true
+    testOpts.testFilter = String.from("exBeta")
+    runDemandMonomorphizationAndReachability(mut state, emptyPkg, testOpts)
+    expect !state.hir.reachable.at(0)
+    expect !state.hir.reachable.at(5)
+    expect state.hir.reachable.at(6)
+    expect !state.hir.reachable.at(ex1)
+    expect state.hir.reachable.at(ex2)
+}

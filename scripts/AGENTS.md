@@ -4,7 +4,7 @@
 
 ## 1. `verify_bootstrap.sh`（双不动点自举门禁）
 
-中间各代产物收拢在 `out/bootstrap/stages/`，执行 6 步自举链路并强制检验 6 项门禁，验收通过后原子发布无后缀成品 **`out/bootstrap/zeno`** 与 **`out/bootstrap/libzeno-runtime.a`**：
+中间各代产物收拢在 `out/bootstrap/stages/`，默认使用 `-O0` 执行 6 步自举链路与门禁以加快本地验证；显式 `--release` 时才以 `-Oz` 构建并发布优化产物。验收通过后原子发布无后缀成品 **`out/bootstrap/zeno`** 与 **`out/bootstrap/libzeno-runtime.a`**：
 ```text
 [1/6] seed (纯 Zeno 预置种子) ──▶ stages/zeno1
 [2/6] stages/zeno1 ──▶ stages/runtime1.ll + stages/libzeno-runtime1.a
@@ -16,15 +16,18 @@
       2) cmp compiler2.ll compiler3.ll            (编译器字节级不动点)
       3) otool -L / ldd 无 libc++ / libstdc++     (零 C++ 依赖)
       4) tests/runtime/run_smoke.sh (83 符号 + 4/4 运行时烟雾测试)
-      5) zeno test compiler (编译器自身 46 项白盒单元测试)
-      6) test_build_pipeline.py（真实构建复用、产物校验、公开摘要 E0312、对象与函数体缓存）
-      7) zeno2 与 zeno3 均通过 89/89 spec+package-tests+examples 且 tests/spec JSON 诊断字节一致
+      5) zeno test compiler (编译器自身全部白盒单元测试)
+      6) test_build_pipeline.py（并发跑全部增量、产物校验、公开摘要、对象/查询缓存与 P2.1/P2.2 回归）
+      7) zeno2 通过全量 spec+package-tests+examples（默认并发 `min(8, nproc)`；加 `--compare-spec` 时额外用 zeno3 再跑一遍并做跨代 JSON 字节差分）
       ──▶ 发布无后缀产物：out/bootstrap/zeno + out/bootstrap/libzeno-runtime.a
 ```
 
 常用参数与自动探测规则：
 - `--seed PATH` / `--seed-runtime PATH`：指定已有纯 Zeno 种子编译器和运行时静态库；未指定时按顺序探测 `$ZENO_SEED` → `~/.zeno/bootstrap/zeno` → `out/bootstrap/zeno` → `out/release/zeno`，均不存在则报错退出（退出码 2）。
-- `--skip-spec`：只验双不动点、零 C++ 链接、运行时测试与编译器自测，跳过 89 项规格、包级测试与示例回归。
+- `--skip-spec`：只验双不动点、零 C++ 链接、运行时测试、编译器自测与流水线回归，跳过全量规格与示例回归。
+- `--compare-spec`：额外使用 `zeno3` 复跑全量 `run_spec_tests.py` 并比对 `zeno2` 与 `zeno3` 的 JSON 诊断 SHA-256（默认已由 `compiler2.ll == compiler3.ll` 与 `runtime1.ll == runtime2.ll` 证明字节级等价，故只跑一趟以节省约一半时间）。
+- `--jobs N` / `ZENO_SPEC_JOBS`：控制规格回归与流水线回归并发数（默认自动取 `min(8, CPU 核数)`）。
+- `--release`：全部阶段使用 `--release`（clang `-Oz`）构建，用于发布优化产物或种子；默认本地验证使用 `-O0`（阶段 2–5 单趟发射 `.ll` 后直接 `clang` 编译/链接，消除重复前端与后端编译，并并发执行阶段 6 四组独立测试门禁）。
 - `--install-seed`：验收通过后将无后缀 `zeno` 与 `libzeno-runtime.a` 固化到 `~/.zeno/bootstrap/`，用于刷新本地种子，确保清空 `out/` 后仍可复用。
 - `--out DIR`：产物目录（默认 `out/bootstrap`）；`--compiler DIR` / `--runtime DIR` 可覆盖源码包目录。
 - `--spec-timeout SEC`：设置两代编译器跑全量规格时的单命令时限（默认 120 秒）；慢机器可提高时限，仍执行全部用例和诊断一致性检查。
@@ -32,7 +35,7 @@
 
 ## 2. `dev_verify.sh`（L0/L1：日常快速自验证）
 
-日常改编译器/标准库/运行时使用，直接复用本地种子（`out/bootstrap/zeno` → `~/.zeno/bootstrap/zeno` → `out/release/zeno`）做单趟 `-O0` 构建与自验证，不触发完整自举重建：
+日常改编译器/标准库/运行时使用，直接复用本地种子（`out/bootstrap/zeno` → `~/.zeno/bootstrap/zeno` → `out/release/zeno`）做单趟 `-O0` 构建与自验证，不触发完整自举重建；需要优化产物时显式加 `--release`（`-Oz`）：
 
 ```sh
 # L0：仅用种子快速 check compiler
@@ -57,8 +60,7 @@ scripts/dev_verify.sh --with-runtime
 
 ## 3. `run_spec_tests.py`（跨代统一规格测试驱动）
 
-本地全量回归可加 `--jobs 4` 并行运行独立用例。自举门禁可用
-`ZENO_SPEC_JOBS=4 scripts/verify_bootstrap.sh` 启用相同行为。报告仍按用例发现顺序输出。
+默认按 `min(8, CPU 核数)` 自动并行运行独立用例（传 `--jobs 1` 可强制串行）；自举门禁可用 `--jobs N` 或 `ZENO_SPEC_JOBS=N` 覆盖。报告仍按用例发现顺序输出。
 
 按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（74 项）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（10 项）。
 

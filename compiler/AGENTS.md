@@ -17,9 +17,9 @@ main.zn (CLI 解析与分发)
        1. lex.zn + parse.zn (+ parse/*)         ──▶ ast.zn (AstArena / SourceFile)
        2. resolve.zn (+ resolve/*)              ──▶ hir.zn (ResolvedPackage)
        3. sema.zn (+ sema/*)                    ──▶ hir.zn (HirModule + PublicApiSummary)
-       4. lowerMir.zn (+ lowerMir/*)            ──▶ mir.zn (MirModule / lowerHirSubsetToMir)
-       5. session/emit.zn + emitLlvm.zn (+ llvm/*) + backend/layoutAbi.zn ──▶ 文本 .ll / emitLlvmUnits
-       6. backend/link.zn + driver/buildState.zn ──▶ clang -x ir / 并发单元编译 + ZENO_RUNTIME_LIB
+       4. lowerMir.zn (+ lowerMir/*)            ──▶ mir.zn (按 HIR 可达性剪枝的 MirModule / lowerHirSubsetToMir)
+       5. session/emit.zn + emitLlvm.zn (+ llvm/*) + backend/layoutAbi.zn ──▶ 文本 .ll / 流式 emitLlvmUnitsToFiles
+       6. backend/link.zn + driver/buildState.zn ──▶ clang -x ir / 并发单元编译（无 llvm-split）+ ZENO_RUNTIME_LIB
 ```
 
 ## 2. 源码地图
@@ -63,7 +63,7 @@ main.zn (CLI 解析与分发)
   - **符号与声明辅助**：`symbols.zn`（符号/字段/命名空间查找）、`astTypes.zn`（AST 类型与泛型参数降级、HIR 常量/表达式构造）、`annotations.zn`（注解降级/查询/渲染）、`declChecks.zn`（注解与 `@Layout` 声明校验）、`provenance.zn`（返回来源与 `from`/`returnMode`）。
   - **声明阶段**：`declTypes.zn`（原语合成、类型壳、结构体/枚举/类型别名填充）、`declMembers.zn`（函数/接口方法/`impl`/外部函数/常量/`example` 注册）、`decls.zn`（`newSemaState` 与两趟声明扫描编排）。
   - **函数体与检查**：`expr.zn`（唯一递归 AST→HIR 表达式/语句降级核心，保留全部 `lower*` 入口）、`locals.zn`（作用域、局部绑定与 `BodyContext`）、`ownership.zn`（move 状态快照与局部 place 命名）、`borrow.zn`（视图冲突/NLL）、`method.zn`（方法/接口层次解析、错误转换与迭代元素类型）、`call.zn`（调用参数/泛型检查、move 实参与调用效果记录）、`effectBounds.zn`（`hasSlot` 前后置事实）、`builtins.zn`（内建调用名识别与结果封装）、`patterns.zn`（模式降级）。
-  - **单态化与收尾**：`instances.zn`（泛型实例绑定、枚举变体类型与单态实例创建）、`cloneHir.zn`（重分配安全 HIR 克隆）、`mono.zn`（单态化工作队列）、`effects.zn`（调用图效果不动点与接口 `@May` 上界）、`contractFacts.zn`（线性合同事实规范化/蕴含/冲突证明）、`contracts.zn`（合同语句遍历与 `@Requires`/`@Ensures` 检查）、`signatures.zn`（规范签名与效果文本）、`canonicalSummary.zn`（`PublicApiSummary` 构造）、`finalize.zn`（`completePackage`、`example` 收尾与诊断排序）。
+  - **单态化、前置可达性与收尾**：`instances.zn`（泛型实例绑定、枚举变体类型与单态实例创建）、`cloneHir.zn`（重分配安全 HIR 克隆）、`mono.zn`（单态化与比较/Clone 辅助）、`hirReachability.zn`（P2.2 HIR 前置可达性 `codegenLive`/`semaLive`、按需单态化、可达虚表与只读死代码 `Clone`/`Hash` 校验）、`dropEffects.zn`（仅对 `semaLive` 函数执行清理效果降级）、`effects.zn`（调用图效果不动点与接口 `@May` 上界）、`contractFacts.zn`（线性合同事实规范化/蕴含/冲突证明）、`contracts.zn`（合同语句遍历与 `@Requires`/`@Ensures` 检查）、`signatures.zn`（规范签名与效果文本）、`canonicalSummary.zn`（`PublicApiSummary` 构造）、`finalize.zn`（`completePackage`、`example` 收尾与诊断排序）。
   - **重要约束**：跨阶段契约仍由 `sema.zn` 只导出 `checkAndLowerPackage`/`prepareDeclarations`/`finishPackage`；`expr.zn` 之外模块不得调用递归降级函数，新增依赖须保持上述分层方向无环。
 
 - **`src/lowerMir/`**（门面 `lowerMir.zn`）：
