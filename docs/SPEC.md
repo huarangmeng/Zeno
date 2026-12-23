@@ -66,7 +66,7 @@ pub fun payload(packet: Packet) -> Bytes from packet.bytes {
 
 方法接收者的访问方式由方法签名决定：`self` 和 `mut self` 在调用处不标记，`writer.write(data)` 按签名取得只读或唯一可写访问；`move self` 的调用写作 `(move handle).join()`，使消费在源码中可见。对 `let` 绑定调用 `mut self` 方法是错误。
 
-类型分为**可逸出类型**和**视图类型**。`Text`、`Slice<T>`、`MutSlice<T>`、借用捕获的闭包、`view struct`、`mut view struct`、内建守卫视图（如 `MutexGuard<T>`、`TaskGroup<T>`）以及实参中含视图的泛型实例都是视图。视图只能放进视图：可以作为局部值、参数、返回值、视图结构体字段和视图泛型的元素，不能进入可逸出类型的字段、`static`、独立线程或独立任务。可逸出类型自动满足标记约束 `Escapable`。返回视图的函数用 `from` 声明来源，未写时按签名取默认来源。
+类型分为**可逸出类型**和**视图类型**。`Text`、`Slice<T>`、`MutSlice<T>`、借用捕获的闭包、`view struct`、`mut view struct`、内建守卫视图（如 `MutexGuard<T>`、`Scope<T>`）以及实参中含视图的泛型实例都是视图。视图只能放进视图：可以作为局部值、参数、返回值、视图结构体字段和视图泛型的元素，不能进入可逸出类型的字段、`static`、独立线程或独立任务。可逸出类型自动满足标记约束 `Escapable`。返回视图的函数用 `from` 声明来源，未写时按签名取默认来源。
 
 不引入单值借用类型。函数与方法可在顶层返回位通过显式 `from` 直接返回借用位置：`-> T from ...` 返回只读借用位置，`-> mut T from ...` 返回唯一可写借用位置（仅允许顶层返回位，不能放入 `Option`、`Vec` 或结构体字段）。接收 `-> T from ...` 时，`let` 绑定对非 `Copy` 类型为只读借用位置（对 `Copy` 类型按值复制并立即解除借用）；接收 `-> mut T from ...` 时，`var` 绑定为唯一可写借用位置（与 `mut` 参数语义一致，`x = newVal` 原地覆写目标槽位，不可改绑或消费）。内建单值容器 `Box<T>`、`Shared<T>`、`MutexGuard<T>` 的字段与借用接收者的方法自动投影到内部 `.value`，整体赋值与显式区分使用 `.value`。泛型载荷的方法可以由其声明的接口约束提供；投影不会消费载荷。来源的继承、重借用、守卫屏障、默认规则和验证步骤见 [安全规范](SAFETY.md)。
 

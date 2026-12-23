@@ -12,7 +12,7 @@
 | `src/panic.zn` | `runtime.panic.{abort,trap,oomAbort,oomTrap,captureStack}`（诊断和帧缓冲使用栈存储，平台能力由 `sys.panic` 提供） |
 | `src/thread.zn` | `runtime.thread.{spawn,join,detach}`（不透明句柄，底层走 `sys.thread`） |
 | `src/sync.zn` | `runtime.sync.{mutex*,condvar*,once*,atomicU64*}`（底层走 `sys.sync`） |
-| `src/task.zn` | `runtime.task.{runtimeCreate,runtimeRelease,spawn,spawnBlocking,offload,wake,cancel,wait,isCompleted,registerWaiter,release,currentTask,currentCancelled}`（双 worker 池、每 worker 队列与工作窃取、节点 slab、无锁完成通知与进程级 offload 池） |
+| `src/task.zn` | `runtime.task.{runtimeCreate,runtimeRelease,spawn,spawnBlocking,wake,cancel,wait,isCompleted,registerWaiter,release,currentTask,currentCancelled,currentScheduler}`（双 worker 池、每 worker 队列与工作窃取、节点 slab、无锁完成通知与任务内调度器查询） |
 | `src/io.zn` | `runtime.io.{bufferFree,readStdin,writeStdout,writeStderr,fileOpen,fileCreate,fileRead,fileWrite,fileFlush,fileClose}` |
 | `src/fs.zn` | `runtime.fs.{readAll,writeAll,writeAtomic,createDirAll,removeFile,removeDirAll,rename,exists,metadata,canonicalize,readDir,dirListFree}` |
 | `src/env.zn` | `runtime.env.{init,argc,argvAt,getVar,currentDir}` |

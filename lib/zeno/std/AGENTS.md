@@ -8,14 +8,14 @@
 | --- | --- | --- |
 | `src/path.zn` | **纯 Zeno**（~355 行，23 个实现） | `PathBuf`（纯词法 `/` 路径拼接、规范化、父目录与扩展名操作，不访问文件系统） |
 | `src/buffered.zn` | **纯 Zeno**（~680 行，零运行时改动） | `BufReader<R: Reader>`（`fillBuf` 零拷贝、`consume`、`readExact`、带上限的 `readLine`、`intoInner`）、`BufWriter<W: Writer>`（缓冲写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存游标）、`copy` |
-| `src/io.zn` | 标准库实现 + C ABI | 提供 `File`、控制台打印和 `Stdin.readBlocking`（实现 `Reader`）；`Stdin.read` 为纯 Zeno `async fun`，通过 `runtime.task.offload` 把阻塞宿主读提交到进程级阻塞池 |
+| `src/io.zn` | 标准库实现 + C ABI | 提供 `File`、控制台打印和 `Stdin.readBlocking`（实现 `Reader`）；`Stdin.read` 为纯 Zeno `async fun`，通过 `std.task.offload` 把阻塞宿主读提交到当前执行器的阻塞池 |
 | `src/fs.zn` | 标准库实现 + C ABI | 库内统一转换宿主错误、验证 UTF-8 并构造目录项；文件系统调用复用现有运行时 ABI |
 | `src/env.zn` | 标准库实现 + C ABI | `args`/`var`/`currentDir` 复用运行时宿主调用，在库内处理 UTF-8 与缓冲区所有权 |
 | `src/process.zn` | 标准库实现 + C ABI | `Command` 拥有参数、工作目录与环境覆盖，通过 `runtime.proc.run` 执行；`exit` 调用 `runtime.proc.exit` |
 | `src/time.zn` | 标准库实现 + C ABI | `Duration` 在库内计算，`Instant` 和 `SystemTime` 分别调用运行时单调时钟和墙钟 |
 | `src/thread.zn` | 纯声明 | `Thread.spawn` / `ThreadHandle.join` 由编译器 shim 接入运行时线程 ABI。 |
 | `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar`、`Once` 复用宿主同步 ABI；析构由后端生成。`Atomic<U64>` 降级为顺序一致的原子指令。 |
-| `src/task.zn` | 混合 | 任务运行时与结构化任务组；`Runtime`/`Task`/`TaskGroup` 由纯 Zeno 实现（双 worker 池、单次分配 `TaskCell`、每任务原子状态、可取消节点与完成队列、无锁 waiter 登记），并调用 `runtime.task.*` 导出接口。 |
+| `src/task.zn` | 混合 | 单一任务模型；`Executor`/`Task`/`Scope`/自由函数 `spawn`/`offload` 由纯 Zeno 实现（双 worker 池、单次分配 `TaskCell`、每任务原子状态、可取消节点与完成队列、无锁 waiter 登记、任务内当前调度器解析），并调用 `runtime.task.*` 导出接口。 |
 | `src/os.zn` | 标准库实现 | `Handle.fromFile` 转移文件句柄所有权；`closeChecked` 和 `closeBestEffort` 均消费句柄。 |
 
 ## 修改注意点

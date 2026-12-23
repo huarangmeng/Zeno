@@ -45,10 +45,10 @@ zeno_runtime_task_spawn_blocking(zeno_runtime_task_scheduler *scheduler,
                                 void *context)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.spawnBlocking");
 
-/* Queues entry on the process-wide blocking offload pool; returns 0 on success. */
-ZENO_RUNTIME_API int32_t
-zeno_runtime_task_offload(zeno_runtime_task_entry entry, void *context)
-    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.offload");
+/* Returns the scheduler owning the calling task, or null outside a task. */
+ZENO_RUNTIME_API void *
+zeno_runtime_task_current_scheduler(void) ZENO_RUNTIME_NOEXCEPT
+    ZENO_RUNTIME_ASM("runtime.task.currentScheduler");
 
 ZENO_RUNTIME_API void
 zeno_runtime_task_wake(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT

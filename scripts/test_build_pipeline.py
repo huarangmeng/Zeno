@@ -956,10 +956,10 @@ def interpolation(zeno, root):
 def staged_diagnostics(zeno, root):
     src = root / "deferred.zn"
     src.write_text(
-        "use std.task.{Runtime, TaskGroup}\n"
+        "use std.task.{Executor, Scope}\n"
         "fun main() {\n"
-        "    match Runtime.withWorkerCount(1) {\n"
-        "        Ok(rt) => { let _ = TaskGroup::<I32>.withCapacity(1, rt) }\n"
+        "    match Executor.withWorkerCount(1) {\n"
+        "        Ok(_) => { let _ = Scope::<I32>.withCapacity(1) }\n"
         "        Err(_) => {}\n"
         "    }\n"
         "}\n"

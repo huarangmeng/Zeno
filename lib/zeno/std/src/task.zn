@@ -1,4 +1,4 @@
-//! Explicit asynchronous task runtime ([Runtime]), [Task] handles, and structured [TaskGroup]s.
+//! Structured asynchronous execution: [Executor], scoped [Scope] groups, and owning [Task] handles.
 
 use alloc.shared.Shared
 use alloc.vec.Vec
@@ -7,7 +7,8 @@ use core.ffi.{CFunction, CPointer}
 use core.future.{Context, Future, Poll, Waker}
 use core.mem.{alignOf, offsetOf, sizeOf}
 use core.raw.{
-    atomicFetchSubU64, isNull, ptrAddr, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
+    atomicFetchSubU64, isNull, nullPtr, ptrAddr, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut,
+    ptrWrite,
 }
 use std.sync.{Mutex, MutexGuard}
 
@@ -52,18 +53,22 @@ trust extern "C" fun hostTaskCurrentTask() -> U64
 @Export("runtime.task.currentCancelled") @May(Sync) @NoAlloc @NoPanic @NoBlock
 trust extern "C" fun hostTaskCurrentCancelled() -> I32
 
+@Export("runtime.task.currentScheduler") @May(Sync) @NoAlloc @NoPanic @NoBlock
+trust extern "C" fun hostTaskCurrentScheduler() -> CPointer<U8>
+
 struct TaskCellHeader {
     refs: U64
     storage: Option<Allocation>
 }
 
-struct RuntimeHandle {
+struct ExecutorHandle {
     scheduler: CPointer<U8>
+    asyncWorkers: USize
 }
 
-/// Explicit worker-pool executor for running asynchronous tasks.
-pub struct Runtime {
-    reserved: Shared<RuntimeHandle>
+/// Worker-pool executor that owns one scheduler and is entered through [Executor.run].
+pub struct Executor {
+    reserved: Shared<ExecutorHandle>
 }
 
 /// Owning handle to a spawned asynchronous task.
@@ -90,7 +95,7 @@ pub copy enum TaskError {
     Cancelled
 }
 
-struct GroupQueue<T> {
+struct ScopeQueue<T> {
     tasks: Vec<Option<Task<T>>>
     completed: Vec<USize>
     head: USize
@@ -98,34 +103,27 @@ struct GroupQueue<T> {
     remaining: USize
 }
 
-/// Structured-concurrency handle bounding all spawned child tasks to the group's scope.
-pub view struct TaskGroup<T> {
-    reserved: Shared<Mutex<GroupQueue<T>>>
-    runtime: Runtime
+/// Explicit structured scope collecting child tasks and completion order within an async task.
+pub view struct Scope<T> {
+    reserved: Shared<Mutex<ScopeQueue<T>>>
 }
 
-struct GroupNextFuture<T> {
-    state: Shared<Mutex<GroupQueue<T>>>
+struct NextFuture<T> {
+    state: Shared<Mutex<ScopeQueue<T>>>
     waiter: U64
 }
 
 struct AsyncJobPayload<T, F> {
     future: Option<F>
-    group: Option<Shared<Mutex<GroupQueue<T>>>>
+    group: Option<Shared<Mutex<ScopeQueue<T>>>>
     groupIndex: USize
 }
 
-struct BlockingJobPayload<T, F> {
+struct BlockingJobPayload<F> {
     job: Option<F>
-    group: Option<Shared<Mutex<GroupQueue<T>>>>
-    groupIndex: USize
 }
 
-fun cloneRuntime(runtime: Runtime) -> Runtime {
-    return Runtime { reserved: runtime.reserved.clone() }
-}
-
-impl RuntimeHandle {
+impl ExecutorHandle {
     destroy {
         if !isNull::<U8>(self.scheduler) {
             trust { hostRuntimeRelease(self.scheduler) }
@@ -228,10 +226,10 @@ fun asyncFutureSlot<T, F>(payload: CPointer<U8>) -> CPointer<Option<F>> {
     return trust { ptrFromAddr::<Option<F>>(ptrAddr::<U8>(payload) +% offset) }
 }
 
-fun asyncGroupSlot<T, F>(payload: CPointer<U8>) -> CPointer<Option<Shared<Mutex<GroupQueue<T>>>>> {
+fun asyncGroupSlot<T, F>(payload: CPointer<U8>) -> CPointer<Option<Shared<Mutex<ScopeQueue<T>>>>> {
     let offset = offsetOf::<AsyncJobPayload<T, F>>("group") as USize
     return trust {
-        ptrFromAddr::<Option<Shared<Mutex<GroupQueue<T>>>>>(ptrAddr::<U8>(payload) +% offset)
+        ptrFromAddr::<Option<Shared<Mutex<ScopeQueue<T>>>>>(ptrAddr::<U8>(payload) +% offset)
     }
 }
 
@@ -240,24 +238,12 @@ fun asyncGroupIndexSlot<T, F>(payload: CPointer<U8>) -> CPointer<USize> {
     return trust { ptrFromAddr::<USize>(ptrAddr::<U8>(payload) +% offset) }
 }
 
-fun blockingJobSlot<T, F>(payload: CPointer<U8>) -> CPointer<Option<F>> {
-    let offset = offsetOf::<BlockingJobPayload<T, F>>("job") as USize
+fun blockingJobSlot<F>(payload: CPointer<U8>) -> CPointer<Option<F>> {
+    let offset = offsetOf::<BlockingJobPayload<F>>("job") as USize
     return trust { ptrFromAddr::<Option<F>>(ptrAddr::<U8>(payload) +% offset) }
 }
 
-fun blockingGroupSlot<T, F>(payload: CPointer<U8>) -> CPointer<Option<Shared<Mutex<GroupQueue<T>>>>> {
-    let offset = offsetOf::<BlockingJobPayload<T, F>>("group") as USize
-    return trust {
-        ptrFromAddr::<Option<Shared<Mutex<GroupQueue<T>>>>>(ptrAddr::<U8>(payload) +% offset)
-    }
-}
-
-fun blockingGroupIndexSlot<T, F>(payload: CPointer<U8>) -> CPointer<USize> {
-    let offset = offsetOf::<BlockingJobPayload<T, F>>("groupIndex") as USize
-    return trust { ptrFromAddr::<USize>(ptrAddr::<U8>(payload) +% offset) }
-}
-
-fun enqueueGroupCompletion<T>(group: Shared<Mutex<GroupQueue<T>>>, index: USize) {
+fun enqueueGroupCompletion<T>(group: Shared<Mutex<ScopeQueue<T>>>, index: USize) {
     var waiter: U64 = 0
     if true {
         var guard = group.lock()
@@ -272,7 +258,7 @@ fun enqueueGroupCompletion<T>(group: Shared<Mutex<GroupQueue<T>>>, index: USize)
 
 fun finishJob<T>(
     cell: CPointer<U8>,
-    move group: Option<Shared<Mutex<GroupQueue<T>>>>,
+    move group: Option<Shared<Mutex<ScopeQueue<T>>>>,
     groupIndex: USize,
     move outcome: Result<T, TaskError>,
 ) {
@@ -284,6 +270,14 @@ fun finishJob<T>(
     releaseTaskCell::<T>(cell)
 }
 
+fun finishBlockingJob<T>(
+    cell: CPointer<U8>,
+    move outcome: Result<T, TaskError>,
+) {
+    storeCellResult::<T>(cell, move outcome)
+    releaseTaskCell::<T>(cell)
+}
+
 @Abi(C)
 fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context: CPointer<U8>) -> I32 {
     let cell = taskCellFromPayload::<T, AsyncJobPayload<T, F>>(context)
@@ -292,7 +286,7 @@ fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context:
     let indexSlot = asyncGroupIndexSlot::<T, F>(context)
     let future: Option<F> = trust { ptrReadMut::<Option<F>>(futureSlot) }
     if isCancellationRequested() {
-        let group: Option<Shared<Mutex<GroupQueue<T>>>> = trust { ptrReadMut(groupSlot) }
+        let group: Option<Shared<Mutex<ScopeQueue<T>>>> = trust { ptrReadMut(groupSlot) }
         let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
         let outcome: Result<T, TaskError> = Err(TaskError.Cancelled)
         finishJob::<T>(cell, move group, index, move outcome)
@@ -305,7 +299,7 @@ fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context:
             var cx = Context.withWaker(Waker.fromId(taskId))
             match fut.poll(mut cx) {
                 .Ready(value) => {
-                    let group: Option<Shared<Mutex<GroupQueue<T>>>> = trust {
+                    let group: Option<Shared<Mutex<ScopeQueue<T>>>> = trust {
                         ptrReadMut(groupSlot)
                     }
                     let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
@@ -320,7 +314,7 @@ fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context:
                 }
                 .Pending => {
                     if isCancellationRequested() {
-                        let group: Option<Shared<Mutex<GroupQueue<T>>>> = trust {
+                        let group: Option<Shared<Mutex<ScopeQueue<T>>>> = trust {
                             ptrReadMut(groupSlot)
                         }
                         let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
@@ -335,7 +329,7 @@ fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context:
             }
         }
         None => {
-            let group: Option<Shared<Mutex<GroupQueue<T>>>> = trust { ptrReadMut(groupSlot) }
+            let group: Option<Shared<Mutex<ScopeQueue<T>>>> = trust { ptrReadMut(groupSlot) }
             let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
             let outcome: Result<T, TaskError> = Err(TaskError.Cancelled)
             finishJob::<T>(cell, move group, index, move outcome)
@@ -346,28 +340,24 @@ fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context:
 
 @Abi(C)
 fun blockingJobEntry<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(context: CPointer<U8>) -> I32 {
-    let cell = taskCellFromPayload::<T, BlockingJobPayload<T, F>>(context)
-    let jobSlot = blockingJobSlot::<T, F>(context)
-    let groupSlot = blockingGroupSlot::<T, F>(context)
-    let indexSlot = blockingGroupIndexSlot::<T, F>(context)
+    let cell = taskCellFromPayload::<T, BlockingJobPayload<F>>(context)
+    let jobSlot = blockingJobSlot::<F>(context)
     let recovered: Option<F> = trust { ptrReadMut::<Option<F>>(jobSlot) }
-    let group: Option<Shared<Mutex<GroupQueue<T>>>> = trust { ptrReadMut(groupSlot) }
-    let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
     match move recovered {
         Some(closure) => {
             let value: T = closure()
             if isCancellationRequested() {
                 let outcome: Result<T, TaskError> = Err(TaskError.Cancelled)
-                finishJob::<T>(cell, move group, index, move outcome)
+                finishBlockingJob::<T>(cell, move outcome)
                 return 1
             }
             let outcome: Result<T, TaskError> = Ok(move value)
-            finishJob::<T>(cell, move group, index, move outcome)
+            finishBlockingJob::<T>(cell, move outcome)
             return 1
         }
         None => {
             let outcome: Result<T, TaskError> = Err(TaskError.Cancelled)
-            finishJob::<T>(cell, move group, index, move outcome)
+            finishBlockingJob::<T>(cell, move outcome)
             return 1
         }
     }
@@ -376,8 +366,9 @@ fun blockingJobEntry<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapab
 fun spawnFutureInternal<T: Send + Escapable, F: Future<T> + Send + Escapable>(
     scheduler: CPointer<U8>,
     move future: F,
-    move group: Option<Shared<Mutex<GroupQueue<T>>>>,
+    move group: Option<Shared<Mutex<ScopeQueue<T>>>>,
     groupIndex: USize,
+    useBlockingPool: Bool,
 ) -> Result<Task<T>, TaskError> {
     if isNull::<U8>(scheduler) {
         return Err(TaskError.SpawnFailed)
@@ -413,12 +404,17 @@ fun spawnFutureInternal<T: Send + Escapable, F: Future<T> + Send + Escapable>(
     }
     trust { ptrWrite(payloadPointer, move payloadValue) }
     let entry = asyncJobEntry::<T, F> as CFunction<fun(CPointer<U8>) -> I32>
-    let node: CPointer<U8> = trust { hostSpawn(scheduler, entry, payload) }
+    var node: CPointer<U8> = nullPtr::<U8>()
+    if useBlockingPool {
+        node = trust { hostSpawnBlocking(scheduler, entry, payload) }
+    } else {
+        node = trust { hostSpawn(scheduler, entry, payload) }
+    }
     if isNull::<U8>(node) {
         if true {
             let failedFuture: Option<F> = trust { ptrReadMut::<Option<F>>(asyncFutureSlot::<T, F>(payload)) }
-            let failedGroup: Option<Shared<Mutex<GroupQueue<T>>>> = trust {
-                ptrReadMut::<Option<Shared<Mutex<GroupQueue<T>>>>>(asyncGroupSlot::<T, F>(payload))
+            let failedGroup: Option<Shared<Mutex<ScopeQueue<T>>>> = trust {
+                ptrReadMut::<Option<Shared<Mutex<ScopeQueue<T>>>>>(asyncGroupSlot::<T, F>(payload))
             }
             let _ = failedFuture
             let _ = failedGroup
@@ -433,15 +429,13 @@ fun spawnFutureInternal<T: Send + Escapable, F: Future<T> + Send + Escapable>(
 fun spawnBlockingInternal<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(
     scheduler: CPointer<U8>,
     move job: F,
-    move group: Option<Shared<Mutex<GroupQueue<T>>>>,
-    groupIndex: USize,
 ) -> Result<Task<T>, TaskError> {
     if isNull::<U8>(scheduler) {
         return Err(TaskError.SpawnFailed)
     }
     let layout = Layout {
-        size: taskCellBlockSize::<T, BlockingJobPayload<T, F>>(),
-        align: taskCellBaseAlign::<T, BlockingJobPayload<T, F>>(),
+        size: taskCellBlockSize::<T, BlockingJobPayload<F>>(),
+        align: taskCellBaseAlign::<T, BlockingJobPayload<F>>(),
     }
     var allocator = GlobalAllocator {}
     let block: Allocation = match allocator.allocate(layout) {
@@ -456,29 +450,23 @@ fun spawnBlockingInternal<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Es
     let resultTarget = taskCellResultPointer::<T>(cell)
     let empty: Option<Result<T, TaskError>> = None
     trust { ptrWrite(resultTarget, move empty) }
-    let payloadOffset = taskCellPayloadOffset::<T, BlockingJobPayload<T, F>>()
+    let payloadOffset = taskCellPayloadOffset::<T, BlockingJobPayload<F>>()
     let payloadAddress = address +% payloadOffset
     let payload: CPointer<U8> = trust { ptrFromAddr::<U8>(payloadAddress) }
-    let payloadPointer: CPointer<BlockingJobPayload<T, F>> = trust {
-        ptrCast::<U8, BlockingJobPayload<T, F>>(payload)
+    let payloadPointer: CPointer<BlockingJobPayload<F>> = trust {
+        ptrCast::<U8, BlockingJobPayload<F>>(payload)
     }
     let jobSlot: Option<F> = Some(move job)
-    let payloadValue = BlockingJobPayload<T, F> {
+    let payloadValue = BlockingJobPayload<F> {
         job: move jobSlot,
-        group: move group,
-        groupIndex: groupIndex,
     }
     trust { ptrWrite(payloadPointer, move payloadValue) }
     let entry = blockingJobEntry::<T, F> as CFunction<fun(CPointer<U8>) -> I32>
     let node: CPointer<U8> = trust { hostSpawnBlocking(scheduler, entry, payload) }
     if isNull::<U8>(node) {
         if true {
-            let failedJob: Option<F> = trust { ptrReadMut::<Option<F>>(blockingJobSlot::<T, F>(payload)) }
-            let failedGroup: Option<Shared<Mutex<GroupQueue<T>>>> = trust {
-                ptrReadMut::<Option<Shared<Mutex<GroupQueue<T>>>>>(blockingGroupSlot::<T, F>(payload))
-            }
+            let failedJob: Option<F> = trust { ptrReadMut::<Option<F>>(blockingJobSlot::<F>(payload)) }
             let _ = failedJob
-            let _ = failedGroup
         }
         releaseTaskCell::<T>(cell)
         releaseTaskCell::<T>(cell)
@@ -487,18 +475,55 @@ fun spawnBlockingInternal<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Es
     return Ok(Task<T> { reserved: node, cell: cell })
 }
 
-impl Runtime {
-    /// Creates a new runtime with `count` worker threads in each pool.
-    pub fun withWorkerCount(count: USize) -> Result<Runtime, TaskError> {
+fun emptyTask<T>() -> Task<T> {
+    return Task<T> { reserved: nullPtr::<U8>(), cell: nullPtr::<U8>() }
+}
+
+/// Spawns `future` on the current task's executor and returns an owning handle.
+/// Outside a task or when scheduling fails, returns an already-failed task handle.
+pub fun spawn<T: Send + Escapable, F: Future<T> + Send + Escapable>(move future: F) -> Task<T> {
+    let scheduler: CPointer<U8> = trust { hostTaskCurrentScheduler() }
+    if isNull::<U8>(scheduler) {
+        return emptyTask::<T>()
+    }
+    let noGroup: Option<Shared<Mutex<ScopeQueue<T>>>> = None
+    match spawnFutureInternal::<T, F>(scheduler, move future, move noGroup, 0, false) {
+        Ok(task) => return move task,
+        Err(_) => return emptyTask::<T>(),
+    }
+}
+
+/// Submits blocking closure `job` to the current executor's blocking workers.
+/// Outside a task or when the blocking pool is unavailable, returns a failed task handle.
+pub fun offload<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(move job: F) -> Task<T> {
+    let scheduler: CPointer<U8> = trust { hostTaskCurrentScheduler() }
+    if isNull::<U8>(scheduler) {
+        return emptyTask::<T>()
+    }
+    match spawnBlockingInternal::<T, F>(scheduler, move job) {
+        Ok(task) => return move task,
+        Err(_) => return emptyTask::<T>(),
+    }
+}
+
+fun waitTask<T>(move task: Task<T>) {
+    if !isNull::<U8>(task.reserved) {
+        let _ = trust { hostTaskWait(task.reserved) }
+    }
+}
+
+impl Executor {
+    /// Creates an executor with `count` worker threads in each pool.
+    pub fun withWorkerCount(count: USize) -> Result<Executor, TaskError> {
         if count == 0 {
             return Err(TaskError.SpawnFailed)
         }
-        return Runtime.withWorkerCounts(count, count)
+        return Executor.withWorkerCounts(count, count)
     }
 
-    /// Creates a new runtime with `asyncWorkers` asynchronous workers and
+    /// Creates an executor with `asyncWorkers` asynchronous workers and
     /// `blockingWorkers` blocking-pool workers. At least one pool must be non-empty.
-    pub fun withWorkerCounts(asyncWorkers: USize, blockingWorkers: USize) -> Result<Runtime, TaskError> {
+    pub fun withWorkerCounts(asyncWorkers: USize, blockingWorkers: USize) -> Result<Executor, TaskError> {
         if asyncWorkers == 0 && blockingWorkers == 0 {
             return Err(TaskError.SpawnFailed)
         }
@@ -506,25 +531,27 @@ impl Runtime {
         if isNull::<U8>(scheduler) {
             return Err(TaskError.SpawnFailed)
         }
-        return Ok(Runtime { reserved: Shared.new(RuntimeHandle { scheduler: scheduler }) })
+        return Ok(Executor {
+            reserved: Shared.new(ExecutorHandle { scheduler: scheduler, asyncWorkers: asyncWorkers }),
+        })
     }
 
-    /// Spawns `future` onto this runtime and returns its [Task] handle.
-    pub fun spawn<T: Send + Escapable, F: Future<T> + Send + Escapable>(self, move future: F) -> Result<Task<T>, TaskError> {
+    /// Runs `future` to completion on this executor and returns its result synchronously.
+    /// This is the single synchronous boundary into async code.
+    pub fun run<T: Send + Escapable, F: Future<T> + Send + Escapable>(self, move future: F) -> Result<T, TaskError> {
         let scheduler = self.reserved.scheduler
-        let noGroup: Option<Shared<Mutex<GroupQueue<T>>>> = None
-        return spawnFutureInternal::<T, F>(scheduler, move future, move noGroup, 0)
-    }
-
-    /// Runs blocking closure `job` on the blocking pool and returns its [Task] handle.
-    pub fun spawnBlocking<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(self, move job: F) -> Result<Task<T>, TaskError> {
-        let scheduler = self.reserved.scheduler
-        let noGroup: Option<Shared<Mutex<GroupQueue<T>>>> = None
-        return spawnBlockingInternal::<T, F>(scheduler, move job, move noGroup, 0)
-    }
-
-    /// Blocks the current thread until `task` completes and returns its result.
-    pub fun blockOn<T>(self, move task: Task<T>) -> Result<T, TaskError> {
+        let useBlockingPool = self.reserved.asyncWorkers == 0
+        let noGroup: Option<Shared<Mutex<ScopeQueue<T>>>> = None
+        let task: Task<T> = match spawnFutureInternal::<T, F>(
+            scheduler,
+            move future,
+            move noGroup,
+            0,
+            useBlockingPool,
+        ) {
+            Ok(created) => move created,
+            Err(err) => return Err(move err),
+        }
         if isNull::<U8>(task.reserved) {
             return Err(TaskError.SpawnFailed)
         }
@@ -553,15 +580,6 @@ impl<T> Task<T> {
         return .Requested
     }
 
-    /// Detaches the task so it continues running in the background without being awaited.
-    pub fun detach(move self) {
-        let Task { reserved, cell } = move self
-        if !isNull::<U8>(reserved) {
-            trust { hostTaskRelease(reserved) }
-        }
-        releaseTaskCell::<T>(cell)
-    }
-
     destroy {
         if !isNull::<U8>(self.reserved) {
             let completed: I32 = trust { hostTaskIsCompleted(self.reserved) }
@@ -577,7 +595,8 @@ impl<T> Task<T> {
 impl<T> Future<Result<T, TaskError>> for Task<T> {
     fun poll(mut self, mut cx: Context) -> Poll<Result<T, TaskError>> {
         if isNull::<U8>(self.reserved) {
-            return .Pending
+            let outcome: Result<T, TaskError> = Err(TaskError.SpawnFailed)
+            return .Ready(move outcome)
         }
         let completed: I32 = trust { hostTaskIsCompleted(self.reserved) }
         if completed == 0 {
@@ -601,7 +620,7 @@ pub fun isCancellationRequested() -> Bool {
     return trust { hostTaskCurrentCancelled() != 0 }
 }
 
-impl<T> GroupNextFuture<T> {
+impl<T> NextFuture<T> {
     destroy {
         if self.waiter != 0 {
             var guard = self.state.lock()
@@ -613,7 +632,7 @@ impl<T> GroupNextFuture<T> {
     }
 }
 
-impl<T> Future<Option<Task<T>>> for GroupNextFuture<T> {
+impl<T> Future<Option<Task<T>>> for NextFuture<T> {
     fun poll(mut self, mut cx: Context) -> Poll<Option<Task<T>>> {
         var nextTask: Option<Task<T>> = None
         var readyNone = false
@@ -664,24 +683,27 @@ impl<T> Future<Option<Task<T>>> for GroupNextFuture<T> {
     }
 }
 
-impl<T: Send + Escapable> TaskGroup<T> {
-    /// Creates a [TaskGroup] backed by `runtime` with space for `capacity` tasks.
-    pub fun withCapacity(capacity: USize, runtime: Runtime) -> TaskGroup<T> {
-        let initialState = GroupQueue<T> {
+impl<T: Send + Escapable> Scope<T> {
+    /// Creates a structured scope with space for `capacity` child tasks.
+    pub fun withCapacity(capacity: USize) -> Scope<T> {
+        let initialState = ScopeQueue<T> {
             tasks: Vec::<Option<Task<T>>>.withCapacity(capacity),
             completed: Vec::<USize>.withCapacity(capacity),
             head: 0,
             waiter: 0,
             remaining: 0,
         }
-        return TaskGroup<T> {
+        return Scope<T> {
             reserved: Shared.new(Mutex.new(move initialState)),
-            runtime: cloneRuntime(runtime),
         }
     }
 
-    /// Spawns a child `future` scoped to this group.
+    /// Spawns a child `future` on the current task's executor and scopes it to this group.
     pub fun spawn<F: Future<T> + Send + Escapable>(mut self, move future: F) -> Result<Unit, TaskError> {
+        let scheduler: CPointer<U8> = trust { hostTaskCurrentScheduler() }
+        if isNull::<U8>(scheduler) {
+            return Err(TaskError.SpawnFailed)
+        }
         var index: USize = 0
         if true {
             var guard = self.reserved.lock()
@@ -690,8 +712,7 @@ impl<T: Send + Escapable> TaskGroup<T> {
             MutexGuard.unlock(move guard)
         }
         let groupState = self.reserved.clone()
-        let scheduler = self.runtime.reserved.scheduler
-        match spawnFutureInternal::<T, F>(scheduler, move future, Some(move groupState), index) {
+        match spawnFutureInternal::<T, F>(scheduler, move future, Some(move groupState), index, false) {
             Ok(task) => {
                 var guard = self.reserved.lock()
                 let _ = guard.value.tasks.replaceAt(index, Some(move task))
@@ -750,7 +771,7 @@ impl<T: Send + Escapable> TaskGroup<T> {
 
     /// Awaits and returns the next completed child task result, or `None` when all finish.
     pub async fun next(mut self) -> Option<Result<T, TaskError>> {
-        var pending = GroupNextFuture<T> { state: self.reserved.clone(), waiter: 0 }
+        var pending = NextFuture<T> { state: self.reserved.clone(), waiter: 0 }
         match await pending {
             Some(task) => {
                 var current = move task
@@ -804,7 +825,7 @@ impl<T: Send + Escapable> TaskGroup<T> {
             let extracted = pending.replaceAt(waitIndex, None::<Task<T>>)
             match move extracted {
                 Some(task) => {
-                    let _ = self.runtime.blockOn(move task)
+                    waitTask::<T>(move task)
                 }
                 None => {}
             }

@@ -67,12 +67,12 @@
 | `core` | `hash` | `Sha256`、`Digest32` | 跨平台一致的 `Zeno.lock` / 源码指纹 / 共享缓存键 |
 | `core` | `option` / `result` / `format` | `okOr`/`map`/`andThen`/`unwrapOr`/`ok`/`err`、`FormatSink`/`Format`/`Debug` | 错误传播、零中间分配输出 JSON 诊断与 LLVM IR |
 | `alloc` | `vec` / `string` / `map` / `set` / `box` / `shared` | `Vec`（`at`/`atMut`/`get`/`append`/`sort`/`sortBy`/`clear`/`truncate`）、`Buffer`（`writeU16Le`/`writeU32Le`/`writeU64Le`）、`String`（`withCapacity`/`pushChar`/`pushFormat`/`fromUtf8`/`intoBytes`）、`Map`（`find`/`at`/`atMut`/`keyAt`/`slots`/`swapValues`/`get`）、`Set`（`contains`/`insert`/`remove`/`take`）、`Box`/`Shared` | AST/HIR/MIR 符号表、IR 文本拼装、二进制缓存序列化 |
-| `std` | `io` | 同步 `print`/`println`/`eprint`/`eprintln`（忽略写入错误）、`writeStdout`/`writeStderr`（直接写入文本并报告写入错误）、`Reader`/`Writer`、同步 `File`、`Stdin.readBlocking`（实现 `Reader`）、异步 `Stdin.read`（通过 `runtime.task.offload` 在阻塞池执行宿主读并返回 buffer）、`IoError`（含 `UnexpectedEof`/`LineTooLong`） | 诊断和协议输出、文件流读写、读取终端或重定向的标准输入 |
+| `std` | `io` | 同步 `print`/`println`/`eprint`/`eprintln`（忽略写入错误）、`writeStdout`/`writeStderr`（直接写入文本并报告写入错误）、`Reader`/`Writer`、同步 `File`、`Stdin.readBlocking`（实现 `Reader`）、异步 `Stdin.read`（通过 `std.task.offload` 在当前执行器阻塞池执行宿主读并返回 buffer）、`IoError`（含 `UnexpectedEof`/`LineTooLong`） | 诊断和协议输出、文件流读写、读取终端或重定向的标准输入 |
 | `std` | `buffered` | 纯 Zeno `BufReader`（`fillBuf` 零拷贝、`consume`、`readExact`、带 `maxBytes` 上限的 UTF-8 `readLine`、`intoInner`）、`BufWriter`（批量写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存读写游标）、`copy` | 批量读写降低系统调用、网络协议解析与序列化的零 IO 单测 |
 | `std` | `fs` / `path` | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`、`createDirAll`/`rename`/`removeFile`/`exists`/`tryExists`/`metadata`/`canonicalize`/`readDir`（稳定字典序）、`PathBuf` | 源码与清单加载、模块路径规范化、`Zeno.lock`/`Zeno.api`/缓存原子发布 |
 | `std` | `env` / `process` | `env.args`/`tryArgs`/`var`/`tryVar`/`currentDir`；`tryArgs` 报告参数编码、读取或分配错误；`tryVar` 区分未设置、空值和查询错误；`process.exit`、`Command`（`arg`/`args`/`env`/`currentDir`/`status`/`output`）；`ProcessError` 区分无效输入、路径编码错误和宿主分配失败 | CLI 参数解析、环境变量配置、调用 `clang`/链接器与执行示例测试 |
 | `std` | `time` | `Duration`、`Instant`、`SystemTime`；`tryNow` 和 `Instant.tryElapsed` 区分读取错误和有效零值，`now`、`elapsed` 保留零值回退 | `--timings` 阶段计时、共享缓存 14 天过期淘汰 |
-| `std` | `thread` / `sync` / `task` | `Mutex`/`MutexGuard`、`Condvar`、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`；`Thread.spawn`/`join`；`Runtime`/`Task`/`TaskGroup`（双 worker 池、单次分配 `TaskCell`、每 worker 队列与工作窃取、进程级 offload 池） | 同步、共享状态保护与异步任务调度 |
+| `std` | `thread` / `sync` / `task` | `Mutex`/`MutexGuard`、`Condvar`（`waitTimeout` 接收纳秒）、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`；`Thread.spawn`/`join`；`Executor`/`Scope`/`Task`/`spawn`/`offload`（双 worker 池、单次分配 `TaskCell`、每 worker 队列与工作窃取、任务内当前调度器解析） | 同步、共享状态保护与异步任务调度 |
 | `std` | `os` | `Handle.fromFile`、`closeChecked`、`closeBestEffort` | 转移文件句柄所有权；两种关闭方式都消费句柄 |
 
 `process.exit(code)` 不返回，不执行 Zeno 析构，也不会触发 Zeno 的 panic 或 OOM 处理；可从自定义 panic 或 OOM 处理器调用。
@@ -117,7 +117,7 @@ macOS 上，Zeno 的 `Command` 会协调并发启动，避免其他 `Command` �
 
 Windows 上，`Command.output()` 只向子进程传递捕获所需的 stdout、stderr 和可用的 stdin 句柄。它不会改变父进程 stdin 的继承标志，也不会把其他捕获命令的管道传给该子进程。宿主应用若自行并发创建子进程，也应限制句柄继承。
 
-`std.task.isCancellationRequested()` 查询当前运行时任务的取消标记，普通线程中返回 `false`。查询通过线程局部当前任务指针 O(1) 读取任务原子状态，不分配内存也不加锁。`Runtime.withWorkerCount`/`withWorkerCounts`/`spawn`/`spawnBlocking`/`blockOn`、`Task<T>` 的 `Future` 轮询与 `cancel`/`detach`，以及 `TaskGroup<T>` 的 `spawn`/`joinAll`/`next`/`cancelRemaining` 与作用域清理均已接通；无 `await` 的 async 函数由编译器走同步快路径，`Stdin.read` 通过运行时进程级 offload 池异步执行阻塞读。整体设计见 [并发与异步](CONCURRENCY.md)。诊断见 [CLI 契约](CLI_CONTRACT.md)。
+`std.task.isCancellationRequested()` 查询当前运行时任务的取消标记，普通线程中返回 `false`。查询通过线程局部当前任务指针 O(1) 读取任务原子状态，不分配内存也不加锁。`Executor.withWorkerCount`/`withWorkerCounts`/`run` 是唯一的同步入口与执行器构造方式；`std.task.spawn`/`offload` 在当前任务所属调度器上创建 `Task<T>`；`Task<T>` 实现 `Future<Result<T, TaskError>>` 并提供 `cancel`，析构时未完成任务会取消并收尾；`Scope<T>` 提供 `spawn`/`joinAll`/`next`/`cancelRemaining` 与作用域清理。所有 `async fun` 统一使用协程状态机并在首次 `poll` 执行函数体，`Stdin.read` 通过 `std.task.offload` 在当前执行器阻塞池异步执行宿主读。整体设计见 [并发与异步](CONCURRENCY.md)。诊断见 [CLI 契约](CLI_CONTRACT.md)。
 
 `core.char.parseU64Radix` 接受运行时选定的进制，无需调用者先证明范围。空输入返回 `ParseIntError.Empty`；非空输入使用 2 至 36 以外的进制时返回 `ParseIntError.InvalidDigit`。
 

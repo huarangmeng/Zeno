@@ -17,7 +17,7 @@
 | `raiiBuffer.zn` | `ArenaAllocator`/`ArenaRef` 区域视图规则与确定性 RAII 清理 | `demo` |
 | `fileDestroy.zn` | 自定义 `destroy` 与 `std.os` 资源句柄确定性关闭 | 无 |
 | `threadMove.zn` | `std.thread.Thread` + `move` 跨线程所有权转移 | 运行 `spawn`/`join` 示例 |
-| `taskRuntime.zn` | 任务运行器创建、阻塞任务调度、取消与分离 | 运行 `Runtime.withWorkerCount`/`spawnBlocking`/`cancel`/`detach` |
+| `taskRuntime.zn` | 执行器根入口、`spawn`/`offload`、`Scope` 与会话取消 | 运行 `Executor.withWorkerCount`/`run`/`spawn`/`offload`/`Scope`/`cancelRemaining` |
 | `asyncRead.zn` | `async`/`await` 缓冲区所有权流转（避免跨 `await` 持有局部视图） | 类型检查通过并可生成代码 |
 | `bridgeExport.zn` | 计划中的 C 包装导出 | 类型检查通过，代码生成报告 E9007 |
 | `derivedDebug.zn` | 计划中的自动派生调试输出 | 类型检查通过，代码生成报告 E9008 |

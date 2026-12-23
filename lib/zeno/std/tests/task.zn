@@ -2,8 +2,10 @@ use alloc.shared.Shared
 use alloc.vec.Vec
 use core.future.{Context, Future, Poll, Waker}
 use std.io.{IoError, stdin}
-use std.sync.{Atomic, Mutex}
-use std.task.{Runtime, TaskCancelStatus, TaskError, TaskGroup, isCancellationRequested}
+use std.sync.Atomic
+use std.task.{
+    Executor, Scope, Task, TaskCancelStatus, TaskError, isCancellationRequested, offload, spawn,
+}
 use std.thread.Thread
 
 struct WaitFlag {
@@ -108,18 +110,16 @@ async fun externalWakeTask(
 }
 
 async fun awaitTaskDirectly() -> Result<U64, TaskError> {
-    let runtime = Runtime.withWorkerCount(1)?
-    let task = runtime.spawn(WaitFlag {
+    let task: Task<U64> = spawn(WaitFlag {
         flag: Shared.new(Atomic.new(1)),
         value: 5,
         waker: Shared.new(Atomic.new(0)),
-    })?
+    })
     return await task
 }
 
 async fun groupJoinOrder() -> Result<Vec<U64>, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    var group = TaskGroup::<U64>.withCapacity(3, runtime)
+    var group = Scope::<U64>.withCapacity(3)
     let a = Shared.new(Atomic.new(1))
     let b = Shared.new(Atomic.new(1))
     let c = Shared.new(Atomic.new(1))
@@ -130,8 +130,7 @@ async fun groupJoinOrder() -> Result<Vec<U64>, TaskError> {
 }
 
 async fun groupNextOrder() -> Result<Vec<U64>, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    var group = TaskGroup::<U64>.withCapacity(3, runtime)
+    var group = Scope::<U64>.withCapacity(3)
     let a = Shared.new(Atomic.new(0))
     let b = Shared.new(Atomic.new(0))
     let c = Shared.new(Atomic.new(0))
@@ -185,28 +184,19 @@ async fun groupNextOrder() -> Result<Vec<U64>, TaskError> {
     return Ok(move order)
 }
 
-fun runAsync<T: Send + Escapable, F: Future<T> + Send + Escapable>(runtime: Runtime, move future: F) -> Result<T, TaskError> {
-    let task = runtime.spawn(move future)?
-    return runtime.blockOn(move task)
-}
-
-fun groupCleanupSync() -> Result<U64, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    let counter = Shared.new(Atomic.new(0))
+async fun groupCleanup(counter: Shared<Atomic<U64>>) -> Result<U64, TaskError> {
     if true {
-        var group = TaskGroup::<U64>.withCapacity(2, runtime)
+        var group = Scope::<U64>.withCapacity(2)
         group.spawn(TrackedPending { counter: counter.clone() })?
         group.spawn(TrackedPending { counter: counter.clone() })?
     }
     return Ok(counter.load())
 }
 
-fun cancelPendingSync() -> Result<Bool, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    let counter = Shared.new(Atomic.new(0))
-    let task = runtime.spawn(TrackedPending { counter: counter.clone() })?
+async fun cancelPending(counter: Shared<Atomic<U64>>) -> Result<Bool, TaskError> {
+    let task: Task<U64> = spawn(TrackedPending { counter: counter.clone() })
     let status = task.cancel()
-    match runtime.blockOn(move task) {
+    match await task {
         Err(TaskError.Cancelled) => {
             return Ok(status == TaskCancelStatus.Requested && counter.load() == 1)
         }
@@ -214,21 +204,33 @@ fun cancelPendingSync() -> Result<Bool, TaskError> {
     }
 }
 
-fun blockingCancelSync() -> Result<Bool, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
+async fun scopeCancelRemaining(counter: Shared<Atomic<U64>>) -> Result<Bool, TaskError> {
+    var group = Scope::<U64>.withCapacity(2)
+    group.spawn(TrackedPending { counter: counter.clone() })?
+    group.spawn(TrackedPending { counter: counter.clone() })?
+    group.cancelRemaining()
+    match await group.joinAll() {
+        Err(TaskError.Cancelled) => {
+            return Ok(counter.load() == 2)
+        }
+        _ => { return Ok(false) }
+    }
+}
+
+async fun blockingCancelWork() -> Result<Bool, TaskError> {
     let started = Shared.new(Atomic.new(0))
     let startedCopy = started.clone()
-    let task = runtime.spawnBlocking(|| [move startedCopy] {
+    let task: Task<U64> = offload(|| [move startedCopy] {
         startedCopy.store(1)
         var spins: U64 = 0
         while !isCancellationRequested() {
             spins += 1
         }
         spins
-    })?
+    })
     while started.load() == 0 {}
     let status = task.cancel()
-    match runtime.blockOn(move task) {
+    match await task {
         Err(TaskError.Cancelled) => {
             return Ok(status == TaskCancelStatus.Requested)
         }
@@ -236,28 +238,10 @@ fun blockingCancelSync() -> Result<Bool, TaskError> {
     }
 }
 
-fun blockingNormalAndDetachSync() -> Result<Bool, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    let normal = runtime.spawnBlocking(|| isCancellationRequested())?
-    let observed = runtime.blockOn(move normal)?
-    if observed {
-        return Ok(false)
-    }
-    let done = Shared.new(Atomic.new(0))
-    let waker = Shared.new(Atomic.new(0))
-    let doneCopy = done.clone()
-    let wakerCopy = waker.clone()
-    let detached = runtime.spawnBlocking(|| [move doneCopy, move wakerCopy] {
-        let wakerLocal = wakerCopy.clone()
-        while wakerLocal.load() == 0 {}
-        doneCopy.store(1)
-        Waker.fromId(wakerLocal.load()).wake()
-        5u64
-    })?
-    (move detached).detach()
-    let waiter = runtime.spawn(WaitFlag { flag: done.clone(), value: 5, waker: waker.clone() })?
-    match runtime.blockOn(move waiter) {
-        Ok(value) => { return Ok(value == 5) }
+async fun blockingNormalWork() -> Result<Bool, TaskError> {
+    let task: Task<Bool> = offload(|| isCancellationRequested())
+    match await task {
+        Ok(observed) => { return Ok(!observed) }
         Err(_) => { return Ok(false) }
     }
 }
@@ -280,22 +264,20 @@ fun externalWakeSync() -> Result<Bool, TaskError> {
         Ok(handle) => { let _ = handle }
         Err(_) => { return Err(TaskError.SpawnFailed) }
     }
-    let runtime = Runtime.withWorkerCount(1)?
-    let value = runAsync(runtime, externalWakeTask(move ready, move started, move waker))?
+    let executor = Executor.withWorkerCount(1)?
+    let value = executor.run(externalWakeTask(move ready, move started, move waker))?
     return Ok(value == 106)
 }
 
 fun spawnAwaitSync() -> Result<Bool, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    match runAsync(runtime, awaitTaskDirectly())? {
-        Ok(value) => { return Ok(value == 5) }
-        Err(_) => { return Ok(false) }
-    }
+    let executor = Executor.withWorkerCount(2)?
+    let value = executor.run(awaitTaskDirectly())??
+    return Ok(value == 5)
 }
 
 fun joinOrderSync() -> Result<Bool, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    let joined = runAsync(runtime, groupJoinOrder())??
+    let executor = Executor.withWorkerCount(2)?
+    let joined = executor.run(groupJoinOrder())??
     if joined.len() != 3 {
         return Ok(false)
     }
@@ -303,12 +285,267 @@ fun joinOrderSync() -> Result<Bool, TaskError> {
 }
 
 fun nextOrderSync() -> Result<Bool, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    let ordered = runAsync(runtime, groupNextOrder())??
+    let executor = Executor.withWorkerCount(2)?
+    let ordered = executor.run(groupNextOrder())??
     if ordered.len() != 3 {
         return Ok(false)
     }
     return Ok(ordered.at(0) == 30 && ordered.at(1) == 10 && ordered.at(2) == 20)
+}
+
+fun groupCleanupSync() -> Result<U64, TaskError> {
+    let executor = Executor.withWorkerCount(2)?
+    let counter = Shared.new(Atomic.new(0))
+    let counted = executor.run(groupCleanup(counter.clone()))??
+    return Ok(counted)
+}
+
+fun cancelPendingSync() -> Result<Bool, TaskError> {
+    let executor = Executor.withWorkerCount(2)?
+    let counter = Shared.new(Atomic.new(0))
+    return executor.run(cancelPending(counter.clone()))?
+}
+
+fun scopeCancelRemainingSync() -> Result<Bool, TaskError> {
+    let executor = Executor.withWorkerCount(2)?
+    let counter = Shared.new(Atomic.new(0))
+    return executor.run(scopeCancelRemaining(counter.clone()))?
+}
+
+fun blockingCancelSync() -> Result<Bool, TaskError> {
+    let executor = Executor.withWorkerCount(2)?
+    return executor.run(blockingCancelWork())?
+}
+
+fun blockingNormalSync() -> Result<Bool, TaskError> {
+    let executor = Executor.withWorkerCount(2)?
+    return executor.run(blockingNormalWork())?
+}
+
+async fun immediateAdd(a: U64, b: U64) -> U64 {
+    return a + b
+}
+
+async fun awaitImmediateAdd() -> U64 {
+    let value = await immediateAdd(20, 22)
+    return value
+}
+
+async fun readEmptyStdin() -> Result<USize, IoError> {
+    var input = stdin()
+    let (result, buffer) = await input.read(Vec::<U8>.withCapacity(0))
+    if buffer.len() != 0 {
+        return Err(IoError.Other)
+    }
+    return move result
+}
+
+async fun readEmptyStdinOk() -> Bool {
+    var input = stdin()
+    let (result, buffer) = await input.read(Vec::<U8>.withCapacity(0))
+    if buffer.len() != 0 {
+        return false
+    }
+    match move result {
+        Ok(count) => { return count == 0 }
+        Err(_) => { return false }
+    }
+}
+
+async fun readEmptyStdinGroup() -> Result<Vec<Bool>, TaskError> {
+    var group = Scope::<Bool>.withCapacity(8)
+    var i: USize = 0
+    while i < 8 {
+        group.spawn(readEmptyStdinOk())?
+        i += 1
+    }
+    return await group.joinAll()
+}
+
+async fun pooledWork() -> Result<Bool, TaskError> {
+    let spawned: Task<U64> = spawn(immediateAdd(3, 4))
+    let offloaded: Task<U64> = offload(|| 9u64)
+    let a = match await spawned {
+        Ok(value) => value
+        Err(err) => return Err(move err)
+    }
+    let b = match await offloaded {
+        Ok(value) => value
+        Err(err) => return Err(move err)
+    }
+    return Ok(a == 7 && b == 9)
+}
+
+async fun blockingOnlyRoot() -> Result<Bool, TaskError> {
+    let rejected = match await spawn(immediateAdd(1, 2)) {
+        Err(TaskError.SpawnFailed) => true
+        _ => false
+    }
+    let offloaded: Task<U64> = offload(|| 77u64)
+    let value = match await offloaded {
+        Ok(result) => result
+        Err(err) => return Err(move err)
+    }
+    return Ok(rejected && value == 77)
+}
+
+async fun asyncOnlyRejectOffload() -> Bool {
+    let rejected: Task<U64> = offload(|| 13u64)
+    match await rejected {
+        Err(TaskError.SpawnFailed) => return true
+        _ => return false
+    }
+}
+
+fun workerCountPoolsSync() -> Result<Bool, TaskError> {
+    let bothAllowed = Executor.withWorkerCounts(1, 2)?
+    if !(bothAllowed.run(pooledWork())??) {
+        return Ok(false)
+    }
+
+    let blockingOnly = Executor.withWorkerCounts(0, 1)?
+    if !(blockingOnly.run(blockingOnlyRoot())??) {
+        return Ok(false)
+    }
+
+    let asyncOnly = Executor.withWorkerCounts(1, 0)?
+    if !asyncOnly.run(asyncOnlyRejectOffload())? {
+        return Ok(false)
+    }
+
+    if Executor.withWorkerCounts(0, 0).isOk() {
+        return Ok(false)
+    }
+    return Ok(true)
+}
+
+fun workStealingStressSync() -> Result<Bool, TaskError> {
+    let executor = Executor.withWorkerCounts(4, 2)?
+    let joined = executor.run(workStealingCollect())??
+    if joined.len() != 96 {
+        return Ok(false)
+    }
+    for j in 0..joined.len() {
+        if joined.at(j) != j as U64 {
+            return Ok(false)
+        }
+    }
+    return Ok(true)
+}
+
+async fun workStealingCollect() -> Result<Vec<U64>, TaskError> {
+    var group = Scope::<U64>.withCapacity(96)
+    var flags = Vec::<Shared<Atomic<U64>>>.withCapacity(96)
+    var wakers = Vec::<Shared<Atomic<U64>>>.withCapacity(96)
+    var i: USize = 0
+    while i < 96 {
+        let flag = Shared.new(Atomic.new(0))
+        let waker = Shared.new(Atomic.new(0))
+        flags.push(flag.clone())
+        wakers.push(waker.clone())
+        group.spawn(WaitFlag { flag: flag.clone(), value: i as U64, waker: waker.clone() })?
+        i += 1
+    }
+    while true {
+        var allStarted = true
+        for j in 0..wakers.len() {
+            if wakers.at(j).load() == 0 {
+                allStarted = false
+                break
+            }
+        }
+        if allStarted {
+            break
+        }
+    }
+    var k: USize = 0
+    while k < flags.len() {
+        flags.at(k).store(1)
+        Waker.fromId(wakers.at(k).load()).wake()
+        k += 1
+    }
+    return await group.joinAll()
+}
+
+fun immediateAsyncSync() -> Result<Bool, TaskError> {
+    var direct = immediateAdd(19, 23)
+    var cx = Context.withWaker(Waker.fromId(0))
+    match direct.poll(mut cx) {
+        .Ready(value) => {
+            if value != 42 {
+                return Ok(false)
+            }
+        }
+        .Pending => { return Ok(false) }
+    }
+    let executor = Executor.withWorkerCounts(2, 1)?
+    let value = executor.run(awaitImmediateAdd())?
+    if value != 42 {
+        return Ok(false)
+    }
+    let readOutcome = executor.run(readEmptyStdin())?
+    match move readOutcome {
+        Ok(count) => {
+            if count != 0 {
+                return Ok(false)
+            }
+        }
+        Err(_) => { return Ok(false) }
+    }
+    return Ok(true)
+}
+
+fun stdinOffloadGroupSync() -> Result<Bool, TaskError> {
+    let executor = Executor.withWorkerCounts(2, 1)?
+    let results = executor.run(readEmptyStdinGroup())??
+    if results.len() != 8 {
+        return Ok(false)
+    }
+    for i in 0..results.len() {
+        if !results.at(i) {
+            return Ok(false)
+        }
+    }
+    return Ok(true)
+}
+
+fun spawnOutsideTaskFailsSync() -> Bool {
+    var spawned: Task<U64> = spawn(immediateAdd(1, 2))
+    var offloaded: Task<U64> = offload(|| 3u64)
+    var cx = Context.withWaker(Waker.fromId(0))
+    match spawned.poll(mut cx) {
+        .Ready(outcome) => {
+            match move outcome {
+                Err(TaskError.SpawnFailed) => {}
+                _ => return false
+            }
+        }
+        .Pending => return false
+    }
+    match offloaded.poll(mut cx) {
+        .Ready(outcome) => {
+            match move outcome {
+                Err(TaskError.SpawnFailed) => return true
+                _ => return false
+            }
+        }
+        .Pending => return false
+    }
+}
+
+async fun executorReuseWork(value: U64) -> U64 {
+    let child: Task<U64> = spawn(immediateAdd(value, 1))
+    match await child {
+        Ok(result) => return result
+        Err(_) => return 0
+    }
+}
+
+fun executorReuseSync() -> Result<Bool, TaskError> {
+    let executor = Executor.withWorkerCount(2)?
+    let first = executor.run(executorReuseWork(41))?
+    let second = executor.run(executorReuseWork(9))?
+    return Ok(first == 42 && second == 10)
 }
 
 example asyncNormalAndCancelCleanup {
@@ -354,23 +591,30 @@ example spawnTaskAndAwaitFromAsync {
     }
 }
 
-example taskGroupJoinAllPreservesSpawnOrder {
+example scopeJoinAllPreservesSpawnOrder {
     match joinOrderSync() {
         Ok(ok) => { expect ok }
         Err(_) => { expect false }
     }
 }
 
-example taskGroupNextUsesCompletionOrder {
+example scopeNextUsesCompletionOrder {
     match nextOrderSync() {
         Ok(ok) => { expect ok }
         Err(_) => { expect false }
     }
 }
 
-example taskGroupScopeCleanupCancelsAndWaits {
+example scopeCleanupCancelsAndWaits {
     match groupCleanupSync() {
         Ok(count) => { expect count == 2 }
+        Err(_) => { expect false }
+    }
+}
+
+example scopeCancelRemainingCancelsEveryChild {
+    match scopeCancelRemainingSync() {
+        Ok(ok) => { expect ok }
         Err(_) => { expect false }
     }
 }
@@ -389,187 +633,11 @@ example blockingTaskCancellationObserved {
     }
 }
 
-example blockingTaskNormalAndDetach {
-    match blockingNormalAndDetachSync() {
+example blockingTaskNormalCompletion {
+    match blockingNormalSync() {
         Ok(ok) => { expect ok }
         Err(_) => { expect false }
     }
-}
-
-async fun immediateAdd(a: U64, b: U64) -> U64 {
-    return a + b
-}
-
-async fun awaitImmediateAdd() -> U64 {
-    let value = await immediateAdd(20, 22)
-    return value
-}
-
-async fun readEmptyStdin() -> Result<USize, IoError> {
-    var input = stdin()
-    let (result, buffer) = await input.read(Vec::<U8>.withCapacity(0))
-    if buffer.len() != 0 {
-        return Err(IoError.Other)
-    }
-    return move result
-}
-
-async fun readEmptyStdinOk() -> Bool {
-    var input = stdin()
-    let (result, buffer) = await input.read(Vec::<U8>.withCapacity(0))
-    if buffer.len() != 0 {
-        return false
-    }
-    match move result {
-        Ok(count) => { return count == 0 }
-        Err(_) => { return false }
-    }
-}
-
-async fun readEmptyStdinGroup() -> Result<Vec<Bool>, TaskError> {
-    let runtime = Runtime.withWorkerCount(2)?
-    var group = TaskGroup::<Bool>.withCapacity(8, runtime)
-    var i: USize = 0
-    while i < 8 {
-        group.spawn(readEmptyStdinOk())?
-        i += 1
-    }
-    return await group.joinAll()
-}
-
-fun workerCountPoolsSync() -> Result<Bool, TaskError> {
-    let bothAllowed = Runtime.withWorkerCounts(1, 2)?
-    let asyncTask = bothAllowed.spawn(WaitFlag {
-        flag: Shared.new(Atomic.new(1)),
-        value: 7,
-        waker: Shared.new(Atomic.new(0)),
-    })?
-    let asyncValue = bothAllowed.blockOn(move asyncTask)?
-    let blockingTask = bothAllowed.spawnBlocking(|| 9u64)?
-    let blockingValue = bothAllowed.blockOn(move blockingTask)?
-    if asyncValue != 7 || blockingValue != 9 {
-        return Ok(false)
-    }
-
-    let blockingOnly = Runtime.withWorkerCounts(0, 1)?
-    let asyncRejected = blockingOnly.spawn(WaitFlag {
-        flag: Shared.new(Atomic.new(1)),
-        value: 1,
-        waker: Shared.new(Atomic.new(0)),
-    }).isErr()
-    let blockingTask2 = blockingOnly.spawnBlocking(|| 11u64)?
-    let blockingValue2 = blockingOnly.blockOn(move blockingTask2)?
-    if !asyncRejected || blockingValue2 != 11 {
-        return Ok(false)
-    }
-
-    let asyncOnly = Runtime.withWorkerCounts(1, 0)?
-    let blockingRejected = asyncOnly.spawnBlocking(|| 13u64).isErr()
-    let asyncTask2 = asyncOnly.spawn(WaitFlag {
-        flag: Shared.new(Atomic.new(1)),
-        value: 13,
-        waker: Shared.new(Atomic.new(0)),
-    })?
-    let asyncValue2 = asyncOnly.blockOn(move asyncTask2)?
-    if !blockingRejected || asyncValue2 != 13 {
-        return Ok(false)
-    }
-
-    if Runtime.withWorkerCounts(0, 0).isOk() {
-        return Ok(false)
-    }
-    return Ok(true)
-}
-
-fun workStealingStressSync() -> Result<Bool, TaskError> {
-    let runtime = Runtime.withWorkerCount(1)?
-    let joined = runtime.blockOn(runtime.spawn(workStealingCollect())?)??
-    if joined.len() != 96 {
-        return Ok(false)
-    }
-    for j in 0..joined.len() {
-        if joined.at(j) != j as U64 {
-            return Ok(false)
-        }
-    }
-    return Ok(true)
-}
-
-async fun workStealingCollect() -> Result<Vec<U64>, TaskError> {
-    let runtime = Runtime.withWorkerCounts(4, 2)?
-    var group = TaskGroup::<U64>.withCapacity(96, runtime)
-    var flags = Vec::<Shared<Atomic<U64>>>.withCapacity(96)
-    var wakers = Vec::<Shared<Atomic<U64>>>.withCapacity(96)
-    var i: USize = 0
-    while i < 96 {
-        let flag = Shared.new(Atomic.new(0))
-        let waker = Shared.new(Atomic.new(0))
-        flags.push(flag.clone())
-        wakers.push(waker.clone())
-        group.spawn(WaitFlag { flag: flag.clone(), value: i as U64, waker: waker.clone() })?
-        i += 1
-    }
-    while true {
-        var allStarted = true
-        for j in 0..wakers.len() {
-            if wakers.at(j).load() == 0 {
-                allStarted = false
-                break
-            }
-        }
-        if allStarted {
-            break
-        }
-    }
-    var k: USize = 0
-    while k < flags.len() {
-        flags.at(k).store(1)
-        Waker.fromId(wakers.at(k).load()).wake()
-        k += 1
-    }
-    return await group.joinAll()
-}
-
-fun immediateAsyncSync() -> Result<Bool, TaskError> {
-    var direct = immediateAdd(19, 23)
-    var cx = Context.withWaker(Waker.fromId(0))
-    match direct.poll(mut cx) {
-        .Ready(value) => {
-            if value != 42 {
-                return Ok(false)
-            }
-        }
-        .Pending => { return Ok(false) }
-    }
-    let runtime = Runtime.withWorkerCounts(2, 1)?
-    let value = runtime.blockOn(runtime.spawn(awaitImmediateAdd())?)?
-    if value != 42 {
-        return Ok(false)
-    }
-    let read = runtime.blockOn(runtime.spawn(readEmptyStdin())?)?
-    match read {
-        Ok(count) => {
-            if count != 0 {
-                return Ok(false)
-            }
-        }
-        Err(_) => { return Ok(false) }
-    }
-    return Ok(true)
-}
-
-fun stdinOffloadGroupSync() -> Result<Bool, TaskError> {
-    let runtime = Runtime.withWorkerCounts(2, 1)?
-    let results = runtime.blockOn(runtime.spawn(readEmptyStdinGroup())?)??
-    if results.len() != 8 {
-        return Ok(false)
-    }
-    for i in 0..results.len() {
-        if !results.at(i) {
-            return Ok(false)
-        }
-    }
-    return Ok(true)
 }
 
 example workerCountPoolsCanSplitAsyncAndBlockingWork {
@@ -586,7 +654,7 @@ example workStealingStressCompletesAllTasks {
     }
 }
 
-example noAwaitAsyncRunsWithoutCoroutineSuspension {
+example noAwaitAsyncCompletesOnFirstPoll {
     match immediateAsyncSync() {
         Ok(ok) => { expect ok }
         Err(_) => { expect false }
@@ -595,6 +663,17 @@ example noAwaitAsyncRunsWithoutCoroutineSuspension {
 
 example stdinAsyncReadOffloadsToBlockingPool {
     match stdinOffloadGroupSync() {
+        Ok(ok) => { expect ok }
+        Err(_) => { expect false }
+    }
+}
+
+example spawnAndOffloadOutsideTaskFailClosed {
+    expect spawnOutsideTaskFailsSync()
+}
+
+example executorCanServeMultipleRootRuns {
+    match executorReuseSync() {
         Ok(ok) => { expect ok }
         Err(_) => { expect false }
     }

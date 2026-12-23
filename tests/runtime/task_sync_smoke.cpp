@@ -387,12 +387,14 @@ void testSuspendWakeAndWaiter() {
   zeno_runtime_task_scheduler_release(scheduler);
 }
 
-int32_t offloadCounterTask(void *opaque) noexcept {
+int32_t schedulerProbeTask(void *opaque) noexcept {
   auto *counter = static_cast<zeno_runtime_atomic_u64 *>(opaque);
-  uint64_t previous = 0;
-  assert(zeno_runtime_atomic_u64_fetch_add(
-             counter, 1, ZENO_RUNTIME_MEMORY_ORDER_RELEASE, &previous) ==
-         ZENO_RUNTIME_SYNC_OK);
+  if (zeno_runtime_task_current_scheduler() != nullptr) {
+    uint64_t previous = 0;
+    assert(zeno_runtime_atomic_u64_fetch_add(
+               counter, 1, ZENO_RUNTIME_MEMORY_ORDER_RELEASE, &previous) ==
+           ZENO_RUNTIME_SYNC_OK);
+  }
   return 1;
 }
 
@@ -405,7 +407,7 @@ int32_t quickAsyncTask(void *opaque) noexcept {
   return 1;
 }
 
-void testWorkerPoolIsolationAndOffload() {
+void testWorkerPoolIsolationAndSchedulerLookup() {
   zeno_runtime_atomic_u64 completed{};
   zeno_runtime_atomic_u64_init(&completed, 0);
 
@@ -439,16 +441,19 @@ void testWorkerPoolIsolationAndOffload() {
   zeno_runtime_task_scheduler_release(blockingOnly);
   assert(atomicLoad(&completed) == 33);
 
-  zeno_runtime_atomic_u64 offloaded{};
-  zeno_runtime_atomic_u64_init(&offloaded, 0);
-  assert(zeno_runtime_task_offload(nullptr, nullptr) == 1);
-  constexpr uint64_t offloadCount = 16;
-  for (uint64_t index = 0; index < offloadCount; ++index) {
-    assert(zeno_runtime_task_offload(offloadCounterTask, &offloaded) == 0);
-  }
-  while (atomicLoad(&offloaded) != offloadCount) {
-    sleepMilliseconds(1);
-  }
+  assert(zeno_runtime_task_current_scheduler() == nullptr);
+  zeno_runtime_atomic_u64 hopped{};
+  zeno_runtime_atomic_u64_init(&hopped, 0);
+  zeno_runtime_task_scheduler *mixed =
+      zeno_runtime_task_scheduler_create(1, 1);
+  assert(mixed != nullptr);
+  zeno_runtime_task *probe =
+      zeno_runtime_task_spawn_blocking(mixed, schedulerProbeTask, &hopped);
+  assert(probe != nullptr);
+  assert(zeno_runtime_task_wait(probe) == 0);
+  zeno_runtime_task_release(probe);
+  zeno_runtime_task_scheduler_release(mixed);
+  assert(atomicLoad(&hopped) == 1);
 }
 
 void testStatusValidation() {
@@ -471,6 +476,7 @@ void testStatusValidation() {
   assert(zeno_runtime_task_register_waiter(nullptr, 0) == 1);
   assert(zeno_runtime_task_current_task() == 0);
   assert(zeno_runtime_task_current_cancelled() == 0);
+  assert(zeno_runtime_task_current_scheduler() == nullptr);
   zeno_runtime_task_scheduler_release(scheduler);
 
   assert(zeno_runtime_mutex_lock(nullptr) ==
@@ -511,7 +517,7 @@ int main() {
   testCancellation();
   testDetachedReleaseLifecycle();
   testSuspendWakeAndWaiter();
-  testWorkerPoolIsolationAndOffload();
+  testWorkerPoolIsolationAndSchedulerLookup();
   std::puts("zeno runtime task/sync smoke test passed");
   return 0;
 }
