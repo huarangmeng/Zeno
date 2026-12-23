@@ -2,6 +2,10 @@
 // LLVM type mapping and data layout calculation.
 // ============================================================================
 
+use zeno.backend.layoutTable.{
+    EnumComputed, EnumLayout, EnumVariantLayout, LayoutResult, LayoutStatus, ParameterPassingMode,
+    emptyEnumLayout,
+}
 use zeno.diag.{Span, makeError}
 use zeno.hir.{
     HirBuiltinTypeRole, HirDecl, HirDeclId, HirDeclKind, HirFnId, HirGenericArgKind,
@@ -76,26 +80,10 @@ impl LlvmEmitter {
     // LLVM's default IR signature does not imply the narrow integer extension
     // used by a C compiler. Keep definitions, declarations and calls in sync.
     pub fun cAbiExtension(self, typeId: HirTypeId) -> Text {
-        let resolved = self.resolveAliasType(typeId)
-        if resolved == noHirType || resolved >= self.hir.types.len() {
-            return ""
-        }
-        let ty = self.hir.typeAt(resolved)
-        if ty.kind != .Primitive {
-            return ""
-        }
-        if ty.primitive == .Bool {
-            return "zeroext"
-        }
-        let triple = self.options.targetTriple.view()
-        if triple != "aarch64-apple-darwin" && triple != "x86_64-unknown-linux-gnu" {
-            return ""
-        }
-        if ty.primitive == .I8 || ty.primitive == .I16 {
-            return "signext"
-        }
-        if ty.primitive == .U8 || ty.primitive == .U16 {
-            return "zeroext"
+        match self.parameterPassingMode(typeId) {
+            .ZeroExt => return "zeroext",
+            .SignExt => return "signext",
+            .Direct | .Pointer => return "",
         }
         return ""
     }
@@ -184,6 +172,20 @@ impl LlvmEmitter {
     }
 
     pub fun typeString(self, typeId: HirTypeId) -> String {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return String.from("i8")
+        }
+        let entry = self.layout.entries.at(typeId)
+        if entry.llvmTypeStatus == 2 {
+            return String.from(entry.llvmType.view())
+        }
+        if entry.llvmTypeStatus == 1 {
+            return String.from("i8")
+        }
+        return self.buildTypeString(typeId)
+    }
+
+    fun buildTypeString(self, typeId: HirTypeId) -> String {
         let resolvedId = self.resolveAliasType(typeId)
         if resolvedId == noHirType || resolvedId >= self.hir.types.len() {
             return String.from("i8")
@@ -229,6 +231,97 @@ impl LlvmEmitter {
             }
         }
         return String.from("i8")
+    }
+
+    fun precomputeLlvmType(mut self, typeId: HirTypeId) {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return
+        }
+        let status = self.layout.entries.at(typeId).llvmTypeStatus
+        if status == 2 || status == 1 {
+            return
+        }
+        self.layout.entries.atMut(typeId).llvmTypeStatus = 1
+        let resolvedId = self.resolveAliasType(typeId)
+        if resolvedId == noHirType || resolvedId >= self.hir.types.len() {
+            self.layout.entries.atMut(typeId).llvmType = String.from("i8")
+            self.layout.entries.atMut(typeId).llvmTypeStatus = 2
+            return
+        }
+        let tyKind = self.hir.typeAt(resolvedId).kind
+        var tupleCount: USize = 0
+        var dep1: HirTypeId = noHirType
+        var dep2: HirTypeId = noHirType
+        if tyKind == HirTypeKind.Tuple {
+            tupleCount = self.hir.typeAt(resolvedId).elements.len()
+        } else if tyKind == HirTypeKind.Named {
+            let declId = self.hir.typeAt(resolvedId).declId
+            if declId != noHirDecl && declId < self.hir.decls.len() {
+                let decl = self.hir.decl(declId)
+                let builtinRole = decl.builtinRole
+                if builtinRole == .Interior || builtinRole == .Atomic {
+                    dep1 = self.containerElementType(resolvedId)
+                } else if builtinRole == .Table {
+                    dep1 = self.tableValueType(resolvedId)
+                }
+                if decl.kind == HirDeclKind.TypeAlias && decl.targetType != noHirType {
+                    dep2 = decl.targetType
+                }
+            }
+        }
+        if tyKind == HirTypeKind.Tuple {
+            for i in 0..tupleCount {
+                let elem = self.hir.typeAt(resolvedId).elements.at(i)
+                self.precomputeLlvmType(elem)
+            }
+        }
+        if dep1 != noHirType {
+            self.precomputeLlvmType(dep1)
+        }
+        if dep2 != noHirType {
+            self.precomputeLlvmType(dep2)
+        }
+        let built = self.buildTypeString(typeId)
+        self.layout.entries.atMut(typeId).llvmType = String.from(built.view())
+        self.layout.entries.atMut(typeId).llvmTypeStatus = 2
+    }
+
+    pub fun parameterPassingMode(self, typeId: HirTypeId) -> ParameterPassingMode {
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return .Direct
+        }
+        let entry = self.layout.entries.at(typeId)
+        if entry.hasPassingMode {
+            return entry.passingMode
+        }
+        return self.computeParameterPassingMode(typeId)
+    }
+
+    fun computeParameterPassingMode(self, typeId: HirTypeId) -> ParameterPassingMode {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || resolved >= self.hir.types.len() {
+            return .Direct
+        }
+        let llvmTy = self.typeString(typeId)
+        if llvmTy.view() == "ptr" {
+            return .Pointer
+        }
+        let ty = self.hir.typeAt(resolved)
+        if ty.kind == HirTypeKind.Primitive {
+            if ty.primitive == .Bool {
+                return .ZeroExt
+            }
+            let triple = self.options.targetTriple.view()
+            if triple == "aarch64-apple-darwin" || triple == "x86_64-unknown-linux-gnu" {
+                if ty.primitive == .I8 || ty.primitive == .I16 {
+                    return .SignExt
+                }
+                if ty.primitive == .U8 || ty.primitive == .U16 {
+                    return .ZeroExt
+                }
+            }
+        }
+        return .Direct
     }
 
     pub fun primitiveTypeString(self, primitive: HirPrimitiveKind) -> String {
@@ -286,50 +379,7 @@ impl LlvmEmitter {
             return .MutSlice
         }
         if ty.kind == HirTypeKind.Named && ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
-            let decl = self.hir.decl(ty.declId)
-            if decl.builtinRole != .None {
-                return decl.builtinRole
-            }
-            let name = decl.name.view()
-            if name == "Text" {
-                return .Text
-            }
-            if name == "Vec" || name == "Buffer" {
-                return .Vec
-            }
-            if name == "Slice" {
-                return .Slice
-            }
-            if name == "MutSlice" {
-                return .MutSlice
-            }
-            if name == "Option" {
-                return .Option
-            }
-            if name == "Result" {
-                return .Result
-            }
-            if name == "Box" {
-                return .Box
-            }
-            if name == "Shared" {
-                return .Shared
-            }
-            if name == "Mutex" {
-                return .Mutex
-            }
-            if name == "MutexGuard" {
-                return .MutexGuard
-            }
-            if name == "File" {
-                return .File
-            }
-            if name == "Thread" {
-                return .Thread
-            }
-            if name == "TaskGroup" {
-                return .TaskGroup
-            }
+            return self.hir.decl(ty.declId).builtinRole
         }
         return .None
     }
@@ -348,43 +398,19 @@ impl LlvmEmitter {
     }
 
     pub fun namedTypeString(self, typeId: HirTypeId, declId: HirDeclId, isMutable: Bool) -> String {
-        let _ = typeId
         let _ = isMutable
         if declId == noHirDecl || declId >= self.hir.decls.len() {
             return String.from("ptr")
         }
         let decl = self.hir.decl(declId)
-        if decl.builtinRole == .None {
-            let name = decl.name.view()
-            if name == "CPointer" || name == "CConstPointer" || name == "CFunction" ||
-                name == "CStr" || name == "CHandle" {
-                return String.from("ptr")
-            }
-            if decl.qualifiedName.view() == "core.mem.Interior" || name == "Atomic" {
+        match decl.builtinRole {
+            .Interior | .Atomic => {
                 let inner = self.containerElementType(typeId)
                 if inner != noHirType {
                     return self.typeString(inner)
                 }
                 return String.from("i64")
             }
-            if name == "Command" {
-                return String.from("ptr")
-            }
-            if decl.name.view() == "ThreadHandle" {
-                return String.from("{{ ptr, ptr }}")
-            }
-            if decl.name.view() == "Table" {
-                let count = self.tableKeyCount(typeId)
-                let valTy = self.typeString(self.tableValueType(typeId))
-                var out = String.from("[")
-                out.pushFormat(count)
-                out.push(" x ")
-                out.push(valTy.view())
-                out.pushChar(']')
-                return move out
-            }
-        }
-        match decl.builtinRole {
             .Text | .Slice | .MutSlice => return String.from("{{ ptr, i64 }}")
             .Vec | .Buffer => {
                 // A bridge compiler can still build against the old bodyless Vec.
@@ -399,8 +425,8 @@ impl LlvmEmitter {
                 }
             }
             .Shared => return String.from("{{ ptr }}")
-            .Mutex | .MutexGuard => return String.from("{{ ptr, ptr }}")
-            .File | .Thread | .TaskGroup => return String.from("ptr")
+            .Mutex | .MutexGuard | .ThreadHandle => return String.from("{{ ptr, ptr }}")
+            .File | .Thread | .TaskGroup | .ForeignPointer => return String.from("ptr")
             .Option | .Result => {
                 if decl.variants.len() > 0 {
                     var out = String.from("%zeno.e.")
@@ -482,11 +508,25 @@ impl LlvmEmitter {
     }
 
     pub fun typeSize(self, typeId: HirTypeId) -> USize {
-        return self.typeSizeDepth(typeId, 0)
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return 1
+        }
+        let entry = self.layout.entries.at(typeId)
+        if entry.status == .Ready || entry.status == .Recursive {
+            return entry.size
+        }
+        return 1
     }
 
     pub fun typeAlign(self, typeId: HirTypeId) -> USize {
-        return self.typeAlignDepth(typeId, 0)
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return 1
+        }
+        let entry = self.layout.entries.at(typeId)
+        if entry.status == .Ready || entry.status == .Recursive {
+            return entry.alignment
+        }
+        return 1
     }
 
     pub fun sizeOfToken(self, typeId: HirTypeId) -> String {
@@ -511,104 +551,459 @@ impl LlvmEmitter {
         return move token
     }
 
-    pub fun typeSizeDepth(self, typeId: HirTypeId, depth: USize) -> USize {
-        if depth > 8 {
-            return 8
+    pub fun prepareLayoutTable(mut self) {
+        for i in 0..self.hir.types.len() {
+            let _ = self.layoutOf(i, 0, true)
         }
-        let resolvedTypeId = self.resolveAliasType(typeId)
-        if resolvedTypeId == noHirType || resolvedTypeId >= self.hir.types.len() {
-            return 1
+        for i in 0..self.hir.types.len() {
+            self.precomputeLlvmType(i)
         }
-        let ty = self.hir.typeAt(resolvedTypeId)
-        if ty.kind == HirTypeKind.Named && ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
-            let role = self.typeRoleOf(resolvedTypeId)
-            if role == .Option || role == .Result {
-                let decl = self.hir.decl(ty.declId)
-                if decl.variants.len() > 0 {
-                    return self.enumSizeForType(resolvedTypeId)
-                }
-            }
+        for i in 0..self.hir.types.len() {
+            let mode = self.computeParameterPassingMode(i)
+            self.layout.entries.atMut(i).passingMode = mode
+            self.layout.entries.atMut(i).hasPassingMode = true
         }
-        if ty.kind == HirTypeKind.Primitive {
-            return self.primitiveSize(ty.primitive)
-        }
-        if ty.kind == HirTypeKind.Pointer || ty.kind == HirTypeKind.Function {
-            return 8
-        }
-        if ty.kind == HirTypeKind.Slice || ty.kind == HirTypeKind.MutSlice || ty.kind == HirTypeKind.DynInterface {
-            return 16
-        }
-        if ty.kind == HirTypeKind.Tuple {
-            var offset: USize = 0
-            var maxAlign: USize = 1
-            for i in 0..ty.elements.len() {
-                let elem = ty.elements.at(i)
-                let elemAlign = self.typeAlignDepth(elem, depth + 1)
-                if elemAlign > maxAlign {
-                    maxAlign = elemAlign
-                }
-                offset = alignLayoutSize(offset, elemAlign)
-                offset = addLayoutSize(offset, self.typeSizeDepth(elem, depth + 1))
-            }
-            return alignLayoutSize(offset, maxAlign)
-        }
-        if ty.kind == HirTypeKind.Array {
-            let elem = self.arrayElementType(typeId)
-            let count = ty.arrayLength as USize
-            return multiplyLayoutSize(self.typeSizeDepth(elem, depth + 1), count)
-        }
-        if ty.kind == HirTypeKind.Named {
-            return self.namedTypeSizeDepth(typeId, ty.declId, depth)
-        }
-        return 7
     }
 
-    pub fun typeAlignDepth(self, typeId: HirTypeId, depth: USize) -> USize {
+    fun layoutOf(mut self, typeId: HirTypeId, depth: USize, useCache: Bool) -> LayoutResult {
         if depth > 8 {
-            return 1
+            return LayoutResult { size: 8, alignment: 1, cacheable: false }
         }
+        if !useCache {
+            return self.computeLayout(typeId, depth, false)
+        }
+        if typeId == noHirType || typeId >= self.hir.types.len() {
+            return LayoutResult { size: 1, alignment: 1, cacheable: true }
+        }
+        let status = self.layout.entries.at(typeId).status
+        if status == .Ready {
+            let entry = self.layout.entries.at(typeId)
+            return LayoutResult { size: entry.size, alignment: entry.alignment, cacheable: true }
+        }
+        if status == .Recursive {
+            if depth == 0 {
+                let entry = self.layout.entries.at(typeId)
+                return LayoutResult { size: entry.size, alignment: entry.alignment, cacheable: false }
+            }
+            return self.computeLayout(typeId, depth, false)
+        }
+        if status == .Computing {
+            return self.computeLayout(typeId, depth, false)
+        }
+        self.layout.entries.atMut(typeId).status = .Computing
+        let result = self.computeLayout(typeId, depth, true)
+        if result.cacheable {
+            var entry = self.layout.entries.atMut(typeId)
+            entry.size = result.size
+            entry.alignment = result.alignment
+            entry.status = .Ready
+        } else {
+            self.finalizeRecursiveEntry(typeId)
+        }
+        return result
+    }
+
+    fun finalizeRecursiveEntry(mut self, typeId: HirTypeId) {
+        self.layout.entries.atMut(typeId).fieldOffsets = Vec::<USize>.empty()
+        self.layout.entries.atMut(typeId).concreteFieldTypes = Vec::<HirTypeId>.empty()
+        self.layout.entries.atMut(typeId).enumLayout = emptyEnumLayout()
+        self.layout.entries.atMut(typeId).hasEnumLayout = false
+        self.layout.entries.atMut(typeId).status = .Recursive
+        let raw = self.computeLayout(typeId, 0, false)
+        self.layout.entries.atMut(typeId).size = raw.size
+        self.layout.entries.atMut(typeId).alignment = raw.alignment
+        let resolved = self.resolveAliasType(typeId)
+        if resolved != noHirType && resolved < self.hir.types.len() {
+            let declId = self.hir.typeAt(resolved).declId
+            if declId != noHirDecl && declId < self.hir.decls.len() {
+                let declKind = self.hir.decl(declId).kind
+                let variantCount = self.hir.decl(declId).variants.len()
+                let role = self.typeRoleOf(resolved)
+                var isEnumType = false
+                if declKind == HirDeclKind.Enum && variantCount > 0 {
+                    isEnumType = true
+                }
+                if (role == .Option || role == .Result) && variantCount > 0 {
+                    isEnumType = true
+                }
+                if isEnumType {
+                    var computed = self.computeEnumLayoutData(resolved, declId, false)
+                    let totalSize = computed.size
+                    let totalAlign = computed.alignment
+                    let layoutValue = move computed.layout
+                    self.layout.entries.atMut(typeId).enumLayout = move layoutValue
+                    self.layout.entries.atMut(typeId).hasEnumLayout = true
+                    self.layout.entries.atMut(typeId).size = totalSize
+                    self.layout.entries.atMut(typeId).alignment = totalAlign
+                }
+            }
+        }
+    }
+
+    fun computeLayout(mut self, typeId: HirTypeId, depth: USize, useCache: Bool) -> LayoutResult {
         let resolvedTypeId = self.resolveAliasType(typeId)
         if resolvedTypeId == noHirType || resolvedTypeId >= self.hir.types.len() {
-            return 1
+            return LayoutResult { size: 1, alignment: 1, cacheable: useCache }
         }
-        let ty = self.hir.typeAt(resolvedTypeId)
-        if ty.kind == HirTypeKind.Named && ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
+        let tyKind = self.hir.typeAt(resolvedTypeId).kind
+        let tyPrimitive = self.hir.typeAt(resolvedTypeId).primitive
+        let tyDeclId = self.hir.typeAt(resolvedTypeId).declId
+        let tyArrayLength = self.hir.typeAt(resolvedTypeId).arrayLength
+        if tyKind == HirTypeKind.Named && tyDeclId != noHirDecl && tyDeclId < self.hir.decls.len() {
             let role = self.typeRoleOf(resolvedTypeId)
             if role == .Option || role == .Result {
-                let decl = self.hir.decl(ty.declId)
-                if decl.variants.len() > 0 {
-                    var alignValue = self.enumPayloadAlignForType(resolvedTypeId)
-                    if alignValue < 8 {
-                        alignValue = 8
+                let variantCount = self.hir.decl(tyDeclId).variants.len()
+                if variantCount > 0 {
+                    return self.computeEnumTypeLayout(typeId, resolvedTypeId, tyDeclId, useCache)
+                }
+            }
+        }
+        if tyKind == HirTypeKind.Primitive {
+            return LayoutResult {
+                size: self.primitiveSize(tyPrimitive),
+                alignment: self.primitiveAlign(tyPrimitive),
+                cacheable: useCache,
+            }
+        }
+        if tyKind == HirTypeKind.Pointer || tyKind == HirTypeKind.Function {
+            return LayoutResult { size: 8, alignment: 8, cacheable: useCache }
+        }
+        if tyKind == HirTypeKind.Slice || tyKind == HirTypeKind.MutSlice || tyKind == HirTypeKind.DynInterface {
+            return LayoutResult { size: 16, alignment: 8, cacheable: useCache }
+        }
+        if tyKind == HirTypeKind.Tuple {
+            return self.computeTupleLayout(typeId, resolvedTypeId, depth, useCache)
+        }
+        if tyKind == HirTypeKind.Array {
+            let elem = self.arrayElementType(typeId)
+            let elemLayout = self.layoutOf(elem, depth + 1, useCache)
+            let count = tyArrayLength as USize
+            return LayoutResult {
+                size: multiplyLayoutSize(elemLayout.size, count),
+                alignment: elemLayout.alignment,
+                cacheable: useCache && elemLayout.cacheable,
+            }
+        }
+        if tyKind == HirTypeKind.Named {
+            return self.computeNamedLayout(typeId, resolvedTypeId, tyDeclId, depth, useCache)
+        }
+        return LayoutResult { size: 7, alignment: 1, cacheable: useCache }
+    }
+
+    fun computeTupleLayout(
+        mut self, typeId: HirTypeId, resolvedTypeId: HirTypeId, depth: USize, useCache: Bool,
+    ) -> LayoutResult {
+        let count = self.hir.typeAt(resolvedTypeId).elements.len()
+        var offset: USize = 0
+        var maxAlign: USize = 1
+        var cacheable = useCache
+        for i in 0..count {
+            let elem = self.hir.typeAt(resolvedTypeId).elements.at(i)
+            let elemLayout = self.layoutOf(elem, depth + 1, useCache)
+            if elemLayout.alignment > maxAlign {
+                maxAlign = elemLayout.alignment
+            }
+            offset = alignLayoutSize(offset, elemLayout.alignment)
+            if useCache {
+                self.layout.entries.atMut(typeId).fieldOffsets.push(offset)
+                self.layout.entries.atMut(typeId).concreteFieldTypes.push(elem)
+            }
+            offset = addLayoutSize(offset, elemLayout.size)
+            cacheable = cacheable && elemLayout.cacheable
+        }
+        return LayoutResult {
+            size: alignLayoutSize(offset, maxAlign),
+            alignment: maxAlign,
+            cacheable: cacheable,
+        }
+    }
+
+    fun computeNamedLayout(
+        mut self, typeId: HirTypeId, resolvedTypeId: HirTypeId, declId: HirDeclId, depth: USize, useCache: Bool,
+    ) -> LayoutResult {
+        if declId == noHirDecl || declId >= self.hir.decls.len() {
+            return LayoutResult { size: 8, alignment: 8, cacheable: useCache }
+        }
+        let decl = self.hir.decl(declId)
+        let builtinRole = decl.builtinRole
+        let declKind = decl.kind
+        let fieldCount = decl.fields.len()
+        let variantCount = decl.variants.len()
+        let alignBytes = decl.alignBytes
+        let layoutKind = decl.layoutKind
+        let targetType = decl.targetType
+        match builtinRole {
+            .Interior | .Atomic => {
+                let inner = self.containerElementType(typeId)
+                if inner != noHirType {
+                    let innerLayout = self.layoutOf(inner, depth + 1, useCache)
+                    return LayoutResult {
+                        size: innerLayout.size,
+                        alignment: innerLayout.alignment,
+                        cacheable: useCache && innerLayout.cacheable,
                     }
-                    return alignValue
+                }
+                return LayoutResult { size: 8, alignment: 8, cacheable: useCache }
+            }
+            .Text | .Slice | .MutSlice => return LayoutResult { size: 16, alignment: 8, cacheable: useCache },
+            .Vec | .Buffer => {
+                if fieldCount == 0 {
+                    return LayoutResult { size: 72, alignment: 8, cacheable: useCache }
                 }
             }
-        }
-        if ty.kind == HirTypeKind.Primitive {
-            return self.primitiveAlign(ty.primitive)
-        }
-        if ty.kind == HirTypeKind.Pointer || ty.kind == HirTypeKind.Function || ty.kind == HirTypeKind.Slice ||
-            ty.kind == HirTypeKind.MutSlice || ty.kind == HirTypeKind.DynInterface {
-            return 8
-        }
-        if ty.kind == HirTypeKind.Tuple {
-            var maxAlign: USize = 1
-            for i in 0..ty.elements.len() {
-                let elemAlign = self.typeAlignDepth(ty.elements.at(i), depth + 1)
-                if elemAlign > maxAlign {
-                    maxAlign = elemAlign
+            .Box => {
+                if fieldCount == 0 {
+                    return LayoutResult { size: 48, alignment: 8, cacheable: useCache }
                 }
             }
-            return maxAlign
+            .Shared => return LayoutResult { size: 8, alignment: 8, cacheable: useCache },
+            .Mutex | .MutexGuard | .ThreadHandle => return LayoutResult { size: 16, alignment: 8, cacheable: useCache },
+            .File | .Thread | .TaskGroup | .ForeignPointer => return LayoutResult { size: 8, alignment: 8, cacheable: useCache },
+            .Option | .Result => {
+                if variantCount == 0 {
+                    return LayoutResult { size: 16, alignment: 8, cacheable: useCache }
+                }
+            }
+            .Table => return self.computeTableLayout(typeId, depth, useCache),
+            .None => {}
         }
-        if ty.kind == HirTypeKind.Array {
-            return self.typeAlignDepth(self.arrayElementType(typeId), depth + 1)
+        if declKind == HirDeclKind.Struct {
+            return self.computeStructLayout(typeId, declId, depth, useCache)
         }
-        if ty.kind == HirTypeKind.Named {
-            return self.namedTypeAlignDepth(typeId, ty.declId, depth)
+        if declKind == HirDeclKind.Enum {
+            return self.computeEnumTypeLayout(typeId, resolvedTypeId, declId, useCache)
         }
-        return 1
+        if declKind == HirDeclKind.Interface {
+            return LayoutResult { size: 16, alignment: 8, cacheable: useCache }
+        }
+        if declKind == HirDeclKind.TypeAlias && targetType != noHirType {
+            return self.layoutOf(targetType, depth + 1, useCache)
+        }
+        return LayoutResult { size: 8, alignment: 8, cacheable: useCache }
+    }
+
+    fun computeTableLayout(mut self, typeId: HirTypeId, depth: USize, useCache: Bool) -> LayoutResult {
+        let count = self.tableKeyCount(typeId)
+        let valueType = self.tableValueType(typeId)
+        let valueLayout = self.layoutOf(valueType, depth + 1, useCache)
+        return LayoutResult {
+            size: multiplyLayoutSize(count, valueLayout.size),
+            alignment: valueLayout.alignment,
+            cacheable: useCache && valueLayout.cacheable,
+        }
+    }
+
+    fun computeStructLayout(
+        mut self, ownerTypeId: HirTypeId, declId: HirDeclId, depth: USize, useCache: Bool,
+    ) -> LayoutResult {
+        let fieldCount = self.hir.decl(declId).fields.len()
+        let layoutKind = self.hir.decl(declId).layoutKind
+        let alignBytes = self.hir.decl(declId).alignBytes
+        if fieldCount == 0 {
+            return LayoutResult { size: 0, alignment: 1, cacheable: useCache }
+        }
+        if layoutKind == HirLayoutKind.Packed {
+            var offset: USize = 0
+            var cacheable = useCache
+            for i in 0..fieldCount {
+                let fieldTypeId = self.hir.decl(declId).fields.at(i).typeId
+                let fieldType = self.rawFieldTypeConcrete(ownerTypeId, fieldTypeId)
+                if useCache {
+                    self.layout.entries.atMut(ownerTypeId).concreteFieldTypes.push(fieldType)
+                    self.layout.entries.atMut(ownerTypeId).fieldOffsets.push(offset)
+                }
+                let fieldLayout = self.layoutOf(fieldType, depth + 1, useCache)
+                offset = addLayoutSize(offset, fieldLayout.size)
+                cacheable = cacheable && fieldLayout.cacheable
+            }
+            return LayoutResult { size: offset, alignment: 1, cacheable: cacheable }
+        }
+        if layoutKind == HirLayoutKind.Transparent {
+            let firstFieldTypeId = self.hir.decl(declId).fields.at(0).typeId
+            let firstType = self.rawFieldTypeConcrete(ownerTypeId, firstFieldTypeId)
+            if useCache {
+                self.layout.entries.atMut(ownerTypeId).concreteFieldTypes.push(firstType)
+                self.layout.entries.atMut(ownerTypeId).fieldOffsets.push(0)
+            }
+            let firstLayout = self.layoutOf(firstType, depth + 1, useCache)
+            return LayoutResult {
+                size: firstLayout.size,
+                alignment: firstLayout.alignment,
+                cacheable: useCache && firstLayout.cacheable,
+            }
+        }
+        var offset: USize = 0
+        var maxAlign: USize = 1
+        var cacheable = useCache
+        for i in 0..fieldCount {
+            let fieldTypeId = self.hir.decl(declId).fields.at(i).typeId
+            let fieldType = self.rawFieldTypeConcrete(ownerTypeId, fieldTypeId)
+            let fieldLayout = self.layoutOf(fieldType, depth + 1, useCache)
+            if fieldLayout.alignment > maxAlign {
+                maxAlign = fieldLayout.alignment
+            }
+            offset = alignLayoutSize(offset, fieldLayout.alignment)
+            if useCache {
+                self.layout.entries.atMut(ownerTypeId).concreteFieldTypes.push(fieldType)
+                self.layout.entries.atMut(ownerTypeId).fieldOffsets.push(offset)
+            }
+            offset = addLayoutSize(offset, fieldLayout.size)
+            cacheable = cacheable && fieldLayout.cacheable
+        }
+        if alignBytes > maxAlign {
+            maxAlign = alignBytes
+        }
+        if layoutKind == HirLayoutKind.CachePadded && maxAlign < self.targetCacheLineBytes() {
+            maxAlign = self.targetCacheLineBytes()
+        }
+        return LayoutResult {
+            size: alignLayoutSize(offset, maxAlign),
+            alignment: maxAlign,
+            cacheable: cacheable,
+        }
+    }
+
+    fun computeEnumTypeLayout(
+        mut self, entryTypeId: HirTypeId, resolvedEnumTypeId: HirTypeId, declId: HirDeclId, useCache: Bool,
+    ) -> LayoutResult {
+        var computed = self.computeEnumLayoutData(resolvedEnumTypeId, declId, useCache)
+        let size = computed.size
+        let alignment = computed.alignment
+        let cacheable = computed.cacheable
+        if useCache {
+            let layoutValue = move computed.layout
+            self.layout.entries.atMut(entryTypeId).enumLayout = move layoutValue
+            self.layout.entries.atMut(entryTypeId).hasEnumLayout = true
+        }
+        return LayoutResult { size: size, alignment: alignment, cacheable: cacheable }
+    }
+
+    fun computeEnumLayoutData(
+        mut self, resolvedEnumTypeId: HirTypeId, declId: HirDeclId, useCache: Bool,
+    ) -> EnumComputed {
+        let variantCount = self.hir.decl(declId).variants.len()
+        var fieldTypes = Vec::<HirTypeId>.withCapacity(8)
+        var fieldLayouts = Vec::<LayoutResult>.withCapacity(8)
+        var payloadAlign: USize = 1
+        var payloadSize: USize = 0
+        var cacheable = useCache
+        for v in 0..variantCount {
+            let fieldCount = self.hir.decl(declId).variants.at(v).fields.len()
+            var offset: USize = 0
+            for f in 0..fieldCount {
+                let fieldType = self.enumVariantFieldType(resolvedEnumTypeId, v, f)
+                fieldTypes.push(fieldType)
+                if fieldType == noHirType {
+                    fieldLayouts.push(LayoutResult { size: 0, alignment: 0, cacheable: true })
+                } else {
+                    let fieldLayout = self.layoutOf(fieldType, 1, useCache)
+                    if fieldLayout.alignment > payloadAlign {
+                        payloadAlign = fieldLayout.alignment
+                    }
+                    offset = alignLayoutSize(offset, fieldLayout.alignment)
+                    offset = addLayoutSize(offset, fieldLayout.size)
+                    cacheable = cacheable && fieldLayout.cacheable
+                    fieldLayouts.push(fieldLayout)
+                }
+            }
+            if offset > payloadSize {
+                payloadSize = offset
+            }
+        }
+        if payloadSize == 0 {
+            payloadSize = 1
+        }
+        let payloadBase = alignUp(8, payloadAlign)
+        var alignedPayload = payloadAlign
+        if alignedPayload < 8 {
+            alignedPayload = 8
+        }
+        let payloadOffsetForSize = alignUp(8, alignedPayload)
+        let totalAlign = alignedPayload
+        let totalSize = alignLayoutSize(addLayoutSize(payloadOffsetForSize, payloadSize), totalAlign)
+        var fieldOffsets = Vec::<USize>.withCapacity(fieldTypes.len())
+        var variants = Vec::<EnumVariantLayout>.withCapacity(variantCount)
+        var fieldIndex: USize = 0
+        for v in 0..variantCount {
+            let fieldCount = self.hir.decl(declId).variants.at(v).fields.len()
+            let fieldStart = fieldIndex
+            var offset: USize = payloadBase
+            var variantPayloadSize: USize = 0
+            for f in 0..fieldCount {
+                let fieldLayout = fieldLayouts.at(fieldIndex)
+                let fieldType = fieldTypes.at(fieldIndex)
+                if fieldType != noHirType {
+                    offset = alignLayoutSize(offset, fieldLayout.alignment)
+                    variantPayloadSize = alignLayoutSize(variantPayloadSize, fieldLayout.alignment)
+                    fieldOffsets.push(offset)
+                    offset = addLayoutSize(offset, fieldLayout.size)
+                    variantPayloadSize = addLayoutSize(variantPayloadSize, fieldLayout.size)
+                } else {
+                    fieldOffsets.push(offset)
+                }
+                fieldIndex += 1
+            }
+            variants.push(EnumVariantLayout {
+                fieldStart: fieldStart,
+                fieldCount: fieldCount,
+                payloadSize: variantPayloadSize,
+                endOffset: offset,
+            })
+        }
+        let layout = EnumLayout {
+            payloadAlign: payloadAlign,
+            payloadSize: payloadSize,
+            payloadBaseOffset: payloadBase,
+            totalSize: totalSize,
+            totalAlign: totalAlign,
+            fieldTypes: move fieldTypes,
+            fieldOffsets: move fieldOffsets,
+            variants: move variants,
+        }
+        return EnumComputed {
+            layout: move layout,
+            size: totalSize,
+            alignment: alignedPayload,
+            cacheable: cacheable,
+        }
+    }
+
+    fun enumVariantFieldType(self, resolvedEnumTypeId: HirTypeId, variantIndex: USize, fieldIndex: USize) -> HirTypeId {
+        let ty = self.hir.typeAt(resolvedEnumTypeId)
+        let declId = ty.declId
+        if declId == noHirDecl || declId >= self.hir.decls.len() {
+            return noHirType
+        }
+        let role = self.typeRoleOf(resolvedEnumTypeId)
+        if role == .Option {
+            if variantIndex == 0 && fieldIndex == 0 && ty.genericArgs.len() > 0 {
+                return ty.genericArgs.at(0).typeId
+            }
+            return noHirType
+        }
+        if role == .Result {
+            if variantIndex == 0 && fieldIndex == 0 && ty.genericArgs.len() > 0 {
+                return ty.genericArgs.at(0).typeId
+            }
+            if variantIndex == 1 && fieldIndex == 0 && ty.genericArgs.len() > 1 {
+                return ty.genericArgs.at(1).typeId
+            }
+            return noHirType
+        }
+        let decl = self.hir.decl(declId)
+        if variantIndex >= decl.variants.len() {
+            return noHirType
+        }
+        let variant = decl.variants.at(variantIndex)
+        if fieldIndex >= variant.fields.len() {
+            return noHirType
+        }
+        let fieldType = variant.fields.at(fieldIndex).typeId
+        let materialized = self.hir.typeMember(resolvedEnumTypeId, fieldType)
+        if materialized != noHirType {
+            return materialized
+        }
+        return self.rawFieldTypeConcrete(resolvedEnumTypeId, fieldType)
     }
 
     pub fun primitiveSize(self, primitive: HirPrimitiveKind) -> USize {
@@ -672,204 +1067,45 @@ impl LlvmEmitter {
         return noHirType
     }
 
-    pub fun namedTypeSizeDepth(self, typeId: HirTypeId, declId: HirDeclId, depth: USize) -> USize {
-        if declId == noHirDecl || declId >= self.hir.decls.len() {
-            return 8
-        }
-        let decl = self.hir.decl(declId)
-        if decl.builtinRole == .None {
-            let name = decl.name.view()
-            if name == "CPointer" || name == "CConstPointer" || name == "CFunction" ||
-                name == "CStr" || name == "CHandle" {
-                return 8
-            }
-            if decl.qualifiedName.view() == "core.mem.Interior" || name == "Atomic" {
-                let inner = self.containerElementType(typeId)
-                if inner != noHirType {
-                    return self.typeSizeDepth(inner, depth + 1)
-                }
-                return 8
-            }
-            if name == "Command" {
-                return 8
-            }
-            if decl.name.view() == "ThreadHandle" {
-                return 16
-            }
-            if decl.name.view() == "Table" {
-                return multiplyLayoutSize(self.tableKeyCount(typeId), self.typeSizeDepth(self.tableValueType(typeId), depth + 1))
-            }
-        }
-        match decl.builtinRole {
-            .Text | .Slice | .MutSlice => return 16
-            .Vec | .Buffer => {
-                if decl.fields.len() == 0 {
-                    return 72
-                }
-            }
-            .Box => {
-                if decl.fields.len() == 0 {
-                    return 48
-                }
-            }
-            .Shared => return 8
-            .Mutex | .MutexGuard => return 16
-            .File | .Thread | .TaskGroup => return 8
-            .Option | .Result => {
-                if decl.variants.len() == 0 {
-                    return 16
-                }
-            }
-            .Table => {
-                return multiplyLayoutSize(self.tableKeyCount(typeId), self.typeSizeDepth(self.tableValueType(typeId), depth + 1))
-            }
-            .None => {}
-        }
-        if decl.kind == HirDeclKind.Struct {
-            return self.structSizeDepth(typeId, decl, depth)
-        }
-        if decl.kind == HirDeclKind.Enum {
-            return self.enumSizeForType(typeId)
-        }
-        if decl.kind == HirDeclKind.Interface {
-            return 16
-        }
-        if decl.kind == HirDeclKind.TypeAlias && decl.targetType != noHirType {
-            return self.typeSizeDepth(decl.targetType, depth + 1)
-        }
-        return 8
-    }
-
-    pub fun namedTypeAlignDepth(self, typeId: HirTypeId, declId: HirDeclId, depth: USize) -> USize {
-        if declId == noHirDecl || declId >= self.hir.decls.len() {
-            return 8
-        }
-        let decl = self.hir.decl(declId)
-        if decl.builtinRole == .None {
-            let name = decl.name.view()
-            if name == "CPointer" || name == "CConstPointer" || name == "CFunction" ||
-                name == "CStr" || name == "CHandle" {
-                return 8
-            }
-            if decl.qualifiedName.view() == "core.mem.Interior" || name == "Atomic" {
-                let inner = self.containerElementType(typeId)
-                if inner != noHirType {
-                    return self.typeAlignDepth(inner, depth + 1)
-                }
-                return 8
-            }
-            if name == "Command" || name == "ThreadHandle" {
-                return 8
-            }
-            if decl.name.view() == "Table" {
-                return self.typeAlignDepth(self.tableValueType(typeId), depth + 1)
-            }
-        }
-        if decl.builtinRole == .Table {
-            return self.typeAlignDepth(self.tableValueType(typeId), depth + 1)
-        }
-        match decl.builtinRole {
-            .Text | .Slice | .MutSlice => return 8
-            .Vec | .Buffer => {
-                if decl.fields.len() == 0 {
-                    return 8
-                }
-            }
-            .Box => {
-                if decl.fields.len() == 0 {
-                    return 8
-                }
-            }
-            .Shared | .Mutex | .MutexGuard | .File | .Thread | .TaskGroup => return 8
-            .Option | .Result => {
-                if decl.variants.len() == 0 {
-                    return 8
-                }
-            }
-            .None | .Table => {}
-        }
-        if decl.kind == HirDeclKind.Struct {
-            return self.structAlignDepth(typeId, decl, depth)
-        }
-        if decl.kind == HirDeclKind.Enum {
-            let payloadAlign = self.enumPayloadAlignForType(typeId)
-            if payloadAlign < 8 {
-                return 8
-            }
-            return payloadAlign
-        }
-        if decl.kind == HirDeclKind.Interface {
-            return 8
-        }
-        if decl.kind == HirDeclKind.TypeAlias && decl.targetType != noHirType {
-            return self.typeAlignDepth(decl.targetType, depth + 1)
-        }
-        return 8
-    }
-
-    pub fun structSizeDepth(self, ownerTypeId: HirTypeId, decl: HirDecl, depth: USize) -> USize {
-        let fieldCount = decl.fields.len()
+    pub fun structLayoutAtDepth(mut self, ownerTypeId: HirTypeId, declId: HirDeclId, depth: USize) -> LayoutResult {
+        let fieldCount = self.hir.decl(declId).fields.len()
+        let layoutKind = self.hir.decl(declId).layoutKind
+        let alignBytes = self.hir.decl(declId).alignBytes
         if fieldCount == 0 {
-            return 0
+            return LayoutResult { size: 0, alignment: 1, cacheable: false }
         }
-        if decl.layoutKind == HirLayoutKind.Packed {
+        if layoutKind == HirLayoutKind.Packed {
             var offset: USize = 0
             for i in 0..fieldCount {
-                let fieldType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(i).typeId)
-                offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, depth + 1))
+                let fieldType = self.concreteFieldTypeAt(ownerTypeId, i)
+                let fieldLayout = self.layoutOf(fieldType, depth + 1, true)
+                offset = addLayoutSize(offset, fieldLayout.size)
             }
-            return offset
+            return LayoutResult { size: offset, alignment: 1, cacheable: false }
         }
-        if decl.layoutKind == HirLayoutKind.Transparent {
-            let firstType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(0).typeId)
-            return self.typeSizeDepth(firstType, depth + 1)
+        if layoutKind == HirLayoutKind.Transparent {
+            let firstType = self.concreteFieldTypeAt(ownerTypeId, 0)
+            let firstLayout = self.layoutOf(firstType, depth + 1, true)
+            return LayoutResult { size: firstLayout.size, alignment: firstLayout.alignment, cacheable: false }
         }
         var offset: USize = 0
         var maxAlign: USize = 1
         for i in 0..fieldCount {
-            let fieldType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(i).typeId)
-            let fieldAlign = self.typeAlignDepth(fieldType, depth + 1)
-            if fieldAlign > maxAlign {
-                maxAlign = fieldAlign
+            let fieldType = self.concreteFieldTypeAt(ownerTypeId, i)
+            let fieldLayout = self.layoutOf(fieldType, depth + 1, true)
+            if fieldLayout.alignment > maxAlign {
+                maxAlign = fieldLayout.alignment
             }
-            offset = alignLayoutSize(offset, fieldAlign)
-            offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, depth + 1))
+            offset = alignLayoutSize(offset, fieldLayout.alignment)
+            offset = addLayoutSize(offset, fieldLayout.size)
         }
-        if decl.alignBytes > maxAlign {
-            maxAlign = decl.alignBytes
+        if alignBytes > maxAlign {
+            maxAlign = alignBytes
         }
-        if decl.layoutKind == HirLayoutKind.CachePadded && maxAlign < self.targetCacheLineBytes() {
+        if layoutKind == HirLayoutKind.CachePadded && maxAlign < self.targetCacheLineBytes() {
             maxAlign = self.targetCacheLineBytes()
         }
-        return alignLayoutSize(offset, maxAlign)
-    }
-
-    pub fun structAlignDepth(self, ownerTypeId: HirTypeId, decl: HirDecl, depth: USize) -> USize {
-        if decl.fields.len() == 0 {
-            return 1
-        }
-        if decl.layoutKind == HirLayoutKind.Packed {
-            return 1
-        }
-        if decl.layoutKind == HirLayoutKind.Transparent {
-            let firstType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(0).typeId)
-            return self.typeAlignDepth(firstType, depth + 1)
-        }
-        var maxAlign: USize = 1
-        for i in 0..decl.fields.len() {
-            let fieldType = self.fieldTypeConcrete(ownerTypeId, decl.fields.at(i).typeId)
-            let fieldAlign = self.typeAlignDepth(fieldType, depth + 1)
-            if fieldAlign > maxAlign {
-                maxAlign = fieldAlign
-            }
-        }
-        if decl.alignBytes > maxAlign {
-            maxAlign = decl.alignBytes
-        }
-        if decl.layoutKind == HirLayoutKind.CachePadded && maxAlign < self.targetCacheLineBytes() {
-            maxAlign = self.targetCacheLineBytes()
-        }
-        return maxAlign
+        return LayoutResult { size: alignLayoutSize(offset, maxAlign), alignment: maxAlign, cacheable: false }
     }
 
     fun targetCacheLineBytes(self) -> USize {
@@ -877,49 +1113,6 @@ impl LlvmEmitter {
             return 128
         }
         return 64
-    }
-
-    pub fun enumPayloadAlignDepth(self, decl: HirDecl, depth: USize) -> USize {
-        var maxAlign: USize = 1
-        for v in 0..decl.variants.len() {
-            let variant = decl.variants.at(v)
-            for f in 0..variant.fields.len() {
-                let alignValue = self.typeAlignDepth(variant.fields.at(f).typeId, depth + 1)
-                if alignValue > maxAlign {
-                    maxAlign = alignValue
-                }
-            }
-        }
-        return maxAlign
-    }
-
-    pub fun enumPayloadSizeDepth(self, decl: HirDecl, depth: USize) -> USize {
-        var maxSize: USize = 0
-        for v in 0..decl.variants.len() {
-            let variant = decl.variants.at(v)
-            var offset: USize = 0
-            for f in 0..variant.fields.len() {
-                let fieldType = variant.fields.at(f).typeId
-                let fieldAlign = self.typeAlignDepth(fieldType, depth + 1)
-                offset = alignLayoutSize(offset, fieldAlign)
-                offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, depth + 1))
-            }
-            if offset > maxSize {
-                maxSize = offset
-            }
-        }
-        if maxSize == 0 {
-            return 1
-        }
-        return maxSize
-    }
-
-    pub fun enumAlignDepth(self, decl: HirDecl, depth: USize) -> USize {
-        var payloadAlign = self.enumPayloadAlignDepth(decl, depth + 1)
-        if payloadAlign < 8 {
-            payloadAlign = 8
-        }
-        return payloadAlign
     }
 
     pub fun variantFieldTypeConcrete(self, enumTypeId: HirTypeId, variantIndex: USize, fieldIndex: USize) -> HirTypeId {
@@ -951,16 +1144,19 @@ impl LlvmEmitter {
         if variantIndex >= decl.variants.len() {
             return noHirType
         }
-        let variant = decl.variants.at(variantIndex)
-        if fieldIndex >= variant.fields.len() {
+        if fieldIndex >= decl.variants.at(variantIndex).fields.len() {
             return noHirType
         }
-        let fieldType = variant.fields.at(fieldIndex).typeId
-        let materialized = self.hir.typeMember(resolved, fieldType)
-        if materialized != noHirType {
-            return materialized
+        if resolved < self.layout.entries.len() {
+            let entry = self.layout.entries.at(resolved)
+            if entry.hasEnumLayout && variantIndex < entry.enumLayout.variants.len() {
+                let variantLayout = entry.enumLayout.variants.at(variantIndex)
+                if fieldIndex < variantLayout.fieldCount {
+                    return entry.enumLayout.fieldTypes.at(variantLayout.fieldStart + fieldIndex)
+                }
+            }
         }
-        return self.fieldTypeConcrete(resolved, fieldType)
+        return self.enumVariantFieldType(resolved, variantIndex, fieldIndex)
     }
 
     pub fun enumPayloadAlignForType(self, enumTypeId: HirTypeId) -> USize {
@@ -972,21 +1168,13 @@ impl LlvmEmitter {
         if ty.declId == noHirDecl || ty.declId >= self.hir.decls.len() {
             return 1
         }
-        let decl = self.hir.decl(ty.declId)
-        var maxAlign: USize = 1
-        for v in 0..decl.variants.len() {
-            let fieldCount = decl.variants.at(v).fields.len()
-            for f in 0..fieldCount {
-                let fieldType = self.variantFieldTypeConcrete(resolved, v, f)
-                if fieldType != noHirType {
-                    let alignValue = self.typeAlignDepth(fieldType, 1)
-                    if alignValue > maxAlign {
-                        maxAlign = alignValue
-                    }
-                }
+        if resolved < self.layout.entries.len() {
+            let entry = self.layout.entries.at(resolved)
+            if entry.hasEnumLayout {
+                return entry.enumLayout.payloadAlign
             }
         }
-        return maxAlign
+        return 1
     }
 
     pub fun enumPayloadSizeForType(self, enumTypeId: HirTypeId) -> USize {
@@ -998,48 +1186,49 @@ impl LlvmEmitter {
         if ty.declId == noHirDecl || ty.declId >= self.hir.decls.len() {
             return 1
         }
-        let decl = self.hir.decl(ty.declId)
-        var maxSize: USize = 0
-        for v in 0..decl.variants.len() {
-            let fieldCount = decl.variants.at(v).fields.len()
-            var offset: USize = 0
-            for f in 0..fieldCount {
-                let fieldType = self.variantFieldTypeConcrete(resolved, v, f)
-                if fieldType == noHirType {
-                    continue
-                }
-                let fieldAlign = self.typeAlignDepth(fieldType, 1)
-                offset = alignLayoutSize(offset, fieldAlign)
-                offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, 1))
-            }
-            if offset > maxSize {
-                maxSize = offset
+        if resolved < self.layout.entries.len() {
+            let entry = self.layout.entries.at(resolved)
+            if entry.hasEnumLayout {
+                return entry.enumLayout.payloadSize
             }
         }
-        if maxSize == 0 {
-            return 1
-        }
-        return maxSize
+        return 1
     }
 
     pub fun enumSizeForType(self, enumTypeId: HirTypeId) -> USize {
-        let payloadAlign = self.enumPayloadAlignForType(enumTypeId)
-        var alignedPayload = payloadAlign
-        if alignedPayload < 8 {
-            alignedPayload = 8
+        let resolved = self.resolveAliasType(enumTypeId)
+        if resolved == noHirType || resolved >= self.hir.types.len() {
+            return 16
         }
-        let payloadOffset = alignUp(8, alignedPayload)
-        let payloadSize = self.enumPayloadSizeForType(enumTypeId)
-        var totalAlign: USize = 8
-        if alignedPayload > totalAlign {
-            totalAlign = alignedPayload
+        let ty = self.hir.typeAt(resolved)
+        if ty.declId == noHirDecl || ty.declId >= self.hir.decls.len() {
+            return 16
         }
-        return alignLayoutSize(addLayoutSize(payloadOffset, payloadSize), totalAlign)
+        if resolved < self.layout.entries.len() {
+            let entry = self.layout.entries.at(resolved)
+            if entry.hasEnumLayout {
+                return entry.enumLayout.totalSize
+            }
+        }
+        return 16
     }
 
     pub fun enumPayloadBaseOffsetForType(self, enumTypeId: HirTypeId) -> USize {
-        let payloadAlign = self.enumPayloadAlignForType(enumTypeId)
-        return alignUp(8, payloadAlign)
+        let resolved = self.resolveAliasType(enumTypeId)
+        if resolved == noHirType || resolved >= self.hir.types.len() {
+            return 8
+        }
+        let ty = self.hir.typeAt(resolved)
+        if ty.declId == noHirDecl || ty.declId >= self.hir.decls.len() {
+            return 8
+        }
+        if resolved < self.layout.entries.len() {
+            let entry = self.layout.entries.at(resolved)
+            if entry.hasEnumLayout {
+                return entry.enumLayout.payloadBaseOffset
+            }
+        }
+        return 8
     }
 
     pub fun enumPayloadFieldOffsetForType(self, enumTypeId: HirTypeId, variantIndex: USize, fieldIndex: USize) -> USize {
@@ -1051,45 +1240,20 @@ impl LlvmEmitter {
         if ty.declId == noHirDecl || ty.declId >= self.hir.decls.len() {
             return 8
         }
-        let decl = self.hir.decl(ty.declId)
-        let payloadAlign = self.enumPayloadAlignForType(resolved)
-        var offset = alignUp(8, payloadAlign)
-        if variantIndex >= decl.variants.len() {
-            return offset
-        }
-        let variant = decl.variants.at(variantIndex)
-        var i: USize = 0
-        while i < fieldIndex && i < variant.fields.len() {
-            let fieldType = self.variantFieldTypeConcrete(resolved, variantIndex, i)
-            if fieldType != noHirType {
-                let fieldAlign = self.typeAlignDepth(fieldType, 1)
-                offset = alignLayoutSize(offset, fieldAlign)
-                offset = addLayoutSize(offset, self.typeSizeDepth(fieldType, 1))
-            }
-            i += 1
-        }
-        if fieldIndex < variant.fields.len() {
-            let fieldType = self.variantFieldTypeConcrete(resolved, variantIndex, fieldIndex)
-            if fieldType != noHirType {
-                offset = alignLayoutSize(offset, self.typeAlignDepth(fieldType, 1))
+        if resolved < self.layout.entries.len() {
+            let entry = self.layout.entries.at(resolved)
+            if entry.hasEnumLayout {
+                if variantIndex >= entry.enumLayout.variants.len() {
+                    return entry.enumLayout.payloadBaseOffset
+                }
+                let variantLayout = entry.enumLayout.variants.at(variantIndex)
+                if fieldIndex >= variantLayout.fieldCount {
+                    return variantLayout.endOffset
+                }
+                return entry.enumLayout.fieldOffsets.at(variantLayout.fieldStart + fieldIndex)
             }
         }
-        return offset
-    }
-
-    pub fun enumSizeDepth(self, decl: HirDecl, depth: USize) -> USize {
-        let payloadAlign = self.enumPayloadAlignDepth(decl, depth + 1)
-        var alignedPayload = payloadAlign
-        if alignedPayload < 8 {
-            alignedPayload = 8
-        }
-        let payloadOffset = alignUp(8, alignedPayload)
-        let payloadSize = self.enumPayloadSizeDepth(decl, depth + 1)
-        var totalAlign: USize = 8
-        if alignedPayload > totalAlign {
-            totalAlign = alignedPayload
-        }
-        return alignLayoutSize(addLayoutSize(payloadOffset, payloadSize), totalAlign)
+        return 8
     }
 
     pub fun typeAnnotationFor(self, typeId: HirTypeId) -> String {
@@ -1142,7 +1306,7 @@ impl LlvmEmitter {
             let ty = self.hir.types.at(typeIndex)
             if ty.kind == HirTypeKind.Named && ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
                 let decl = self.hir.decl(ty.declId)
-                if decl.kind == HirDeclKind.Struct && decl.builtinRole != .Table && decl.name.view() != "Table" {
+                if decl.kind == HirDeclKind.Struct && decl.builtinRole != .Table {
                     self.emitStructTypeDefinition(decl, typeIndex)
                 } else if decl.kind == HirDeclKind.Enum ||
                     ((decl.builtinRole == HirBuiltinTypeRole.Option || decl.builtinRole == HirBuiltinTypeRole.Result) && decl.variants.len() > 0) {
@@ -1188,14 +1352,42 @@ impl LlvmEmitter {
     }
 
     pub fun fieldTypeConcrete(self, ownerTypeId: HirTypeId, fieldTypeId: HirTypeId) -> HirTypeId {
+        if ownerTypeId != noHirType && ownerTypeId < self.layout.entries.len() {
+            let entry = self.layout.entries.at(ownerTypeId)
+            if entry.status == .Ready && entry.concreteFieldTypes.len() > 0 {
+                let resolvedOwner = self.resolveAliasType(ownerTypeId)
+                if resolvedOwner != noHirType && resolvedOwner < self.hir.types.len() {
+                    let owner = self.hir.typeAt(resolvedOwner)
+                    if owner.declId != noHirDecl && owner.declId < self.hir.decls.len() {
+                        let decl = self.hir.decl(owner.declId)
+                        for i in 0..decl.fields.len() {
+                            if decl.fields.at(i).typeId == fieldTypeId && i < entry.concreteFieldTypes.len() {
+                                return entry.concreteFieldTypes.at(i)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return self.rawFieldTypeConcrete(ownerTypeId, fieldTypeId)
+    }
+
+    fun rawFieldTypeConcrete(self, ownerTypeId: HirTypeId, fieldTypeId: HirTypeId) -> HirTypeId {
         if fieldTypeId == noHirType || fieldTypeId >= self.hir.types.len() {
             return fieldTypeId
+        }
+        let ty = self.hir.typeAt(fieldTypeId)
+        if ty.kind != HirTypeKind.Inferred {
+            // Only generic owner instances record materialized member overrides.
+            if ownerTypeId == noHirType || ownerTypeId >= self.hir.types.len() ||
+                self.hir.typeAt(ownerTypeId).genericArgs.len() == 0 {
+                return fieldTypeId
+            }
         }
         let materialized = self.hir.typeMember(ownerTypeId, fieldTypeId)
         if materialized != noHirType {
             return materialized
         }
-        let ty = self.hir.typeAt(fieldTypeId)
         if ty.kind != HirTypeKind.Inferred {
             return fieldTypeId
         }
@@ -1235,13 +1427,35 @@ impl LlvmEmitter {
         return fieldTypeId
     }
 
+    pub fun concreteFieldTypeAt(self, ownerTypeId: HirTypeId, fieldIndex: USize) -> HirTypeId {
+        if ownerTypeId != noHirType && ownerTypeId < self.layout.entries.len() {
+            let entry = self.layout.entries.at(ownerTypeId)
+            if entry.status == .Ready && fieldIndex < entry.concreteFieldTypes.len() {
+                return entry.concreteFieldTypes.at(fieldIndex)
+            }
+        }
+        let resolved = self.resolveAliasType(ownerTypeId)
+        if resolved == noHirType || resolved >= self.hir.types.len() {
+            return noHirType
+        }
+        let declId = self.hir.typeAt(resolved).declId
+        if declId == noHirDecl || declId >= self.hir.decls.len() {
+            return noHirType
+        }
+        let decl = self.hir.decl(declId)
+        if fieldIndex >= decl.fields.len() {
+            return noHirType
+        }
+        return self.rawFieldTypeConcrete(ownerTypeId, decl.fields.at(fieldIndex).typeId)
+    }
+
     pub fun emitStructTypeDefinition(mut self, decl: HirDecl, typeId: HirTypeId) {
         var fields = String.withCapacity(64)
         for f in 0..decl.fields.len() {
             if f != 0 {
                 fields.push(", ")
             }
-            let concreteFieldType = self.fieldTypeConcrete(typeId, decl.fields.at(f).typeId)
+            let concreteFieldType = self.concreteFieldTypeAt(typeId, f)
             let fieldType = self.typeString(concreteFieldType)
             fields.push(fieldType.view())
         }
@@ -1269,10 +1483,11 @@ impl LlvmEmitter {
             self.headerOut.push(" ")
             self.headerOut.pushChar('}')
         }
+        let structLayout = self.structLayoutAtDepth(typeId, decl.id, 0)
         self.headerOut.push(" ; align ")
-        self.headerOut.pushFormat(self.structAlignDepth(typeId, decl, 0))
+        self.headerOut.pushFormat(structLayout.alignment)
         self.headerOut.push(" size ")
-        self.headerOut.pushFormat(self.structSizeDepth(typeId, decl, 0))
+        self.headerOut.pushFormat(structLayout.size)
         self.headerOut.push("\n")
     }
 
