@@ -1,7 +1,13 @@
 //! Standard I/O streams, [Reader]/[Writer] interfaces, and synchronous [File] handles.
 
-use core.ffi.{CConstPointer, CPointer}
-use core.raw.{isNull, mutSliceAsPtr, nullPtr, sliceAsPtr, textAsPtr}
+use core.alloc.{Allocation, Allocator, GlobalAllocator, Layout}
+use core.ffi.{CConstPointer, CFunction, CPointer}
+use core.future.{Context, Future, Poll, Waker}
+use core.mem.{alignOf, offsetOf, sizeOf}
+use core.raw.{
+    atomicExchangeU64, atomicLoadU64, atomicStoreU64, isNull, mutSliceAsPtr, nullPtr, ptrAddr,
+    ptrAsConst, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite, sliceAsPtr, textAsPtr,
+}
 
 /// Recoverable error returned by I/O and filesystem operations.
 @Derive(Eq, Debug)
@@ -381,6 +387,184 @@ pub fun stdin() -> Stdin {
 @Export("runtime.io.readStdin") @May(IO, Block) @NoAlloc @NoPanic
 trust extern "C" fun hostReadStdin(data: CPointer<U8>, length: USize, mut count: USize) -> I32
 
+@Export("runtime.task.offload") @May(Alloc, Sync, State) @NoPanic
+trust extern "C" fun hostTaskOffload(entry: CFunction<fun(CPointer<U8>) -> I32>, context: CPointer<U8>) -> I32
+
+struct StdinReadJob {
+    ready: U64
+    waker: U64
+    status: U64
+    count: U64
+    dataAddr: U64
+    capacity: U64
+    buffer: Option<Buffer>
+}
+
+struct StdinOffloadContext {
+    job: Shared<StdinReadJob>
+    storage: Option<Allocation>
+}
+
+struct StdinReadFuture {
+    job: Shared<StdinReadJob>
+}
+
+fun stdinJobBase(job: Shared<StdinReadJob>) -> CPointer<U8> {
+    let payload = job.dataPointer()
+    return trust { ptrCast::<StdinReadJob, U8>(payload) }
+}
+
+fun stdinJobU64Slot(job: Shared<StdinReadJob>, offset: USize) -> CPointer<U64> {
+    let base = stdinJobBase(job)
+    return trust { ptrFromAddr::<U64>(ptrAddr::<U8>(base) +% offset) }
+}
+
+fun stdinJobU64Value(job: Shared<StdinReadJob>, offset: USize) -> U64 {
+    return trust { atomicLoadU64(ptrAsConst(stdinJobU64Slot(job, offset))) }
+}
+
+fun stdinJobSetU64(job: Shared<StdinReadJob>, offset: USize, value: U64) {
+    trust { ptrWrite::<U64>(stdinJobU64Slot(job, offset), value) }
+}
+
+fun stdinJobAtomicSetU64(job: Shared<StdinReadJob>, offset: USize, value: U64) {
+    trust { atomicStoreU64(stdinJobU64Slot(job, offset), value) }
+}
+
+fun stdinJobBufferSlot(job: Shared<StdinReadJob>) -> CPointer<Option<Buffer>> {
+    let base = stdinJobBase(job)
+    let offset = offsetOf::<StdinReadJob>("buffer") as USize
+    return trust { ptrFromAddr::<Option<Buffer>>(ptrAddr::<U8>(base) +% offset) }
+}
+
+fun failStdinJob(job: Shared<StdinReadJob>) {
+    stdinJobSetU64(job, offsetOf::<StdinReadJob>("count"), 0)
+    stdinJobSetU64(job, offsetOf::<StdinReadJob>("status"), 99)
+    stdinJobAtomicSetU64(job, offsetOf::<StdinReadJob>("ready"), 1)
+}
+
+@Abi(C)
+fun stdinReadOffloadEntry(context: CPointer<U8>) -> I32 {
+    let contextPointer: CPointer<StdinOffloadContext> = trust {
+        ptrCast::<U8, StdinOffloadContext>(context)
+    }
+    let recovered: StdinOffloadContext = trust {
+        ptrReadMut::<StdinOffloadContext>(contextPointer)
+    }
+    let StdinOffloadContext { job, storage } = move recovered
+    let dataAddr = stdinJobU64Value(job, offsetOf::<StdinReadJob>("dataAddr"))
+    let capacityValue = stdinJobU64Value(job, offsetOf::<StdinReadJob>("capacity"))
+    let data: CPointer<U8> = trust { ptrFromAddr::<U8>(dataAddr as USize) }
+    var count: USize = 0
+    var status: I32 = 0
+    trust { status = hostReadStdin(data, capacityValue as USize, mut count) }
+    stdinJobSetU64(job, offsetOf::<StdinReadJob>("count"), count as U64)
+    stdinJobSetU64(job, offsetOf::<StdinReadJob>("status"), status as U64)
+    stdinJobAtomicSetU64(job, offsetOf::<StdinReadJob>("ready"), 1)
+    let wakerSlot = stdinJobU64Slot(job, offsetOf::<StdinReadJob>("waker"))
+    let waiter: U64 = trust { atomicExchangeU64(wakerSlot, 0) }
+    if waiter != 0 {
+        Waker.fromId(waiter).wake()
+    }
+    let _ = storage
+    return 1
+}
+
+fun startStdinRead(move buffer: Buffer) -> Shared<StdinReadJob> {
+    let capacity = buffer.capacity()
+    let bytes = buffer.spareCapacityMutBytes()
+    let dataPtr = mutSliceAsPtr(bytes)
+    let dataAddr: U64 = trust { ptrAddr::<U8>(dataPtr) as U64 }
+    let stored: Option<Buffer> = Some(move buffer)
+    let job = Shared.new(StdinReadJob {
+        ready: 0,
+        waker: 0,
+        status: 0,
+        count: 0,
+        dataAddr: dataAddr,
+        capacity: capacity as U64,
+        buffer: move stored,
+    })
+    let layout = Layout {
+        size: sizeOf::<StdinOffloadContext>(),
+        align: alignOf::<StdinOffloadContext>(),
+    }
+    var allocator = GlobalAllocator {}
+    let block: Option<Allocation> = match allocator.allocate(layout) {
+        Ok(allocated) => Some(move allocated),
+        Err(_) => None,
+    }
+    match move block {
+        Some(allocation) => {
+            let address = allocation.address()
+            let context: CPointer<U8> = trust { ptrFromAddr::<U8>(address) }
+            let contextPointer: CPointer<StdinOffloadContext> = trust {
+                ptrCast::<U8, StdinOffloadContext>(context)
+            }
+            let contextValue = StdinOffloadContext {
+                job: job.clone(),
+                storage: Some(move allocation),
+            }
+            trust { ptrWrite(contextPointer, move contextValue) }
+            let entry = stdinReadOffloadEntry as CFunction<fun(CPointer<U8>) -> I32>
+            let status: I32 = trust { hostTaskOffload(entry, context) }
+            if status != 0 {
+                let failed: StdinOffloadContext = trust {
+                    ptrReadMut::<StdinOffloadContext>(contextPointer)
+                }
+                let _ = failed
+                failStdinJob(job)
+            }
+        }
+        None => { failStdinJob(job) }
+    }
+    return move job
+}
+
+impl Future<(Result<USize, IoError>, Buffer)> for StdinReadFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<USize, IoError>, Buffer)> {
+        let readyOffset = offsetOf::<StdinReadJob>("ready")
+        if stdinJobU64Value(self.job, readyOffset) == 0 {
+            stdinJobAtomicSetU64(
+                self.job,
+                offsetOf::<StdinReadJob>("waker"),
+                cx.waker().id(),
+            )
+            if stdinJobU64Value(self.job, readyOffset) == 0 {
+                return .Pending
+            }
+        }
+        let statusValue = stdinJobU64Value(self.job, offsetOf::<StdinReadJob>("status"))
+        let countValue = stdinJobU64Value(self.job, offsetOf::<StdinReadJob>("count"))
+        let bufferSlot = stdinJobBufferSlot(self.job)
+        let current: Option<Buffer> = trust { ptrReadMut::<Option<Buffer>>(bufferSlot) }
+        let blank: Option<Buffer> = None
+        trust { ptrWrite(bufferSlot, move blank) }
+        match move current {
+            Some(value) => {
+                var buffer = move value
+                let capacity = buffer.capacity()
+                match checkedHostTransfer(I32.truncate(statusValue), USize.truncate(countValue), capacity) {
+                    Ok(readCount) => {
+                        buffer.setByteLength(readCount)
+                        let result: Result<USize, IoError> = Ok(readCount)
+                        return .Ready((move result, move buffer))
+                    }
+                    Err(error) => {
+                        let result: Result<USize, IoError> = Err(error)
+                        return .Ready((move result, move buffer))
+                    }
+                }
+            }
+            None => {
+                let result: Result<USize, IoError> = Err(IoError.Other)
+                let fallback = Buffer.empty()
+                return .Ready((move result, move fallback))
+            }
+        }
+    }
+}
+
 impl Stdin {
     /// Reads up to `buf.len()` bytes, blocking until input is available.
     /// Returns `0` at EOF or for an empty buffer.
@@ -396,7 +580,11 @@ impl Stdin {
     }
 
     /// Asynchronously reads into `buffer`, returning both the read result and ownership of `buffer`.
-    pub async fun read(mut self, move buffer: Buffer) -> (Result<USize, IoError>, Buffer)
+    /// The blocking host read is offloaded to the runtime's blocking pool.
+    pub async fun read(mut self, move buffer: Buffer) -> (Result<USize, IoError>, Buffer) {
+        let future = StdinReadFuture { job: startStdinRead(move buffer) }
+        return await future
+    }
 }
 
 impl Reader for Stdin {
