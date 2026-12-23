@@ -13,11 +13,18 @@ use zeno.lowerMir.context.{
     appendPlaceProjection, baseRvalue, cloneMirPlace,
 }
 use zeno.mir.{
-    MirLocalId, MirOperand, MirOperandKind, MirOwnershipKind, MirPlace, MirProjection,
+    MirBlockId, MirLocalId, MirOperand, MirOperandKind, MirOwnershipKind, MirPlace, MirProjection,
     constOperand, copyOperand, fnOperand, localPlace, moveOperand, noMirLocal, normalEdge,
     returnTerminator,
 }
 
+struct MirIfChainFrame {
+    span: Span
+    result: MirLocalId
+    endBlock: MirBlockId
+    elseBodySpan: Span
+    tailExpr: HirExprId
+}
 impl MirLowerContext {
     pub fun lowerBodyInto(mut self, bodyId: HirBodyId, destLocal: MirLocalId) {
         if bodyId == noHirBody || bodyId >= self.hir.bodies.len() {
@@ -243,34 +250,89 @@ impl MirLowerContext {
     }
 
     pub fun lowerIfExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
-        let conditionExpr = self.hir.expr(exprId).lhs
-        let thenBody = self.hir.expr(exprId).bodyId
-        let elseBody = self.hir.expr(exprId).elseBodyId
-        let result = self.newTemp(span, typeId)
-        if self.exprProducesMutableBorrow(exprId) {
-            self.markBorrowLocal(result)
-        }
-        let thenBlock = self.currentFn.addBlock(span, false)
-        let elseBlock = self.currentFn.addBlock(span, false)
-        let endBlock = self.currentFn.addBlock(span, false)
-        let condition = self.readExprOperand(conditionExpr)
-        self.terminateSwitchBool(span, move condition, thenBlock, elseBlock)
-        self.enterBlock(thenBlock)
-        self.lowerScopedBody(thenBody, result)
-        self.terminateGoto(span, endBlock)
-        self.enterBlock(elseBlock)
-        if elseBody != noHirBody && elseBody < self.hir.bodies.len() {
-            self.lowerScopedBody(elseBody, result)
-            self.terminateGoto(span, endBlock)
-        } else {
-            if !self.currentTerminated {
-                let operand = self.defaultConstOperand(span, typeId)
-                self.emitAssignOperand(span, result, move operand)
-                self.terminateGoto(span, endBlock)
+        var currentExpr = exprId
+        var currentSpan = span
+        var currentType = typeId
+        var frames = Vec::<MirIfChainFrame>.withCapacity(4)
+        while true {
+            let conditionExpr = self.hir.expr(currentExpr).lhs
+            let thenBody = self.hir.expr(currentExpr).bodyId
+            let elseBody = self.hir.expr(currentExpr).elseBodyId
+            let result = self.newTemp(currentSpan, currentType)
+            if self.exprProducesMutableBorrow(currentExpr) {
+                self.markBorrowLocal(result)
             }
+            let thenBlock = self.currentFn.addBlock(currentSpan, false)
+            let elseBlock = self.currentFn.addBlock(currentSpan, false)
+            let endBlock = self.currentFn.addBlock(currentSpan, false)
+            let condition = self.readExprOperand(conditionExpr)
+            self.terminateSwitchBool(currentSpan, move condition, thenBlock, elseBlock)
+            self.enterBlock(thenBlock)
+            self.lowerScopedBody(thenBody, result)
+            self.terminateGoto(currentSpan, endBlock)
+            self.enterBlock(elseBlock)
+            var chained = false
+            if elseBody != noHirBody && elseBody < self.hir.bodies.len() {
+                let bodyHasTail = self.hir.body(elseBody).hasTail
+                let bodyTail = self.hir.body(elseBody).tailExpr
+                let bodyStmtCount = self.hir.body(elseBody).statements.len()
+                if bodyHasTail && bodyStmtCount == 0 && bodyTail != noHirExpr &&
+                    bodyTail < self.hir.exprs.len() && self.hir.expr(bodyTail).kind == HirExprKind.If {
+                    self.pushScope()
+                    frames.push(MirIfChainFrame {
+                        span: currentSpan,
+                        result: result,
+                        endBlock: endBlock,
+                        elseBodySpan: self.hir.body(elseBody).span,
+                        tailExpr: bodyTail,
+                    })
+                    currentExpr = bodyTail
+                    currentSpan = self.hir.expr(bodyTail).span
+                    currentType = self.hir.expr(bodyTail).typeId
+                    chained = true
+                }
+            }
+            if chained {
+                continue
+            }
+            if elseBody != noHirBody && elseBody < self.hir.bodies.len() {
+                self.lowerScopedBody(elseBody, result)
+                self.terminateGoto(currentSpan, endBlock)
+            } else {
+                if !self.currentTerminated {
+                    let operand = self.defaultConstOperand(currentSpan, currentType)
+                    self.emitAssignOperand(currentSpan, result, move operand)
+                    self.terminateGoto(currentSpan, endBlock)
+                }
+            }
+            self.enterBlock(endBlock)
+            var completed = result
+            while frames.len() > 0 {
+                match frames.pop() {
+                    Some(frame) => {
+                        let tailSpan = self.hir.expr(frame.tailExpr).span
+                        let tailAccess = self.hir.expr(frame.tailExpr).access
+                        if completed < self.currentFn.locals.len() &&
+                            self.currentFn.local(completed).borrowPosition &&
+                            tailAccess != HirAccessMode.Move {
+                            let operand = copyOperand(localPlace(tailSpan, completed, .Read))
+                            self.emitAssignOperand(frame.elseBodySpan, frame.result, move operand)
+                        } else {
+                            self.markMoved(tailSpan, completed)
+                            let operand = moveOperand(localPlace(tailSpan, completed, .Move))
+                            self.emitAssignOperand(frame.elseBodySpan, frame.result, move operand)
+                        }
+                        self.popScopeNormal(frame.elseBodySpan)
+                        self.terminateGoto(frame.span, frame.endBlock)
+                        self.enterBlock(frame.endBlock)
+                        completed = frame.result
+                    }
+                    None => {}
+                }
+            }
+            return completed
         }
-        self.enterBlock(endBlock)
-        return result
+        return noMirLocal
     }
 
     pub fun lowerMatchExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
