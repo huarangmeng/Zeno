@@ -71,7 +71,7 @@ main.zn (CLI 解析与分发)
   - **关键标记**：`MirLocal.borrowPosition` 与 `MirLocal.passByPtr` 由本阶段设置并由 `llvm/` 消费。
 
 - **`src/llvm/`**（门面 `emitLlvm.zn`）：
-  - `state.zn`（`LlvmEmitter` 与**硬编码结构体 LLVM 类型常量** `vectorLlvm` / `boxLlvm` / `commandStateLlvm`；标准库 `String`/`Map`/`Set` 为纯 Zeno 实现，无对应结构体常量或运行时模块）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
+  - `state.zn`（`LlvmEmitter` 与符号/声明缓存；标准库容器为纯 Zeno 实现）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
 
 ## 3. 诊断错误码速查（权威定义见 `src/diag.zn`）
 

@@ -3,7 +3,7 @@
 ## 当前测试矩阵
 
 - **日常快速自验证**（[dev_verify.sh](../scripts/dev_verify.sh)）：单趟构建 `out/dev/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部 46 项内置 `example` 单元测试）。
-- **运行时 ABI 烟雾测试**（[tests/runtime/run_smoke.sh](../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出 86 个 `runtime.<mod>.<name>` 符号，并编译运行 4 套烟雾测试（分配器与 panic/OOM、容器、同步与任务、宿主 OS）。
+- **运行时 ABI 烟雾测试**（[tests/runtime/run_smoke.sh](../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出预期的 `runtime.<mod>.<name>` 符号，并编译运行烟雾测试（分配器与 panic/OOM、同步与任务、宿主 OS）。
 - **原生 C 互操作**（[tests/ffi/run_smoke.sh](../tests/ffi/run_smoke.sh)）：用 C 调用 Zeno 导出，也从 Zeno 调回 C，验证指针传递的内联数组布局和窄整数调用约定；双不动点门禁执行此测试。
 - **规格与示例测试**（[scripts/run_spec_tests.py](../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../tests/spec)、五套原生包测试与 [examples](../examples)。规格及示例的数量由脚本按当前源码发现，以当次报告为准。
 - **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler` 当前以内置 46 项白盒 `example` 为主。

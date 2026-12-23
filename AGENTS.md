@@ -7,9 +7,9 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 | 目录 | 角色 | 关键信息 | 模块指南 |
 | --- | --- | --- | --- |
 | `compiler/` | Zeno 编译器（包名 `zeno`） | `session`/`driver`/`backend` 分层与 6 阶段流水线，直出文本 LLVM IR 并调用 `clang` | [compiler/AGENTS.md](compiler/AGENTS.md) |
-| `runtime/` | Zeno 宿主运行时（包名 `runtime`） | 含 `sys/` 平台适配层；导出 86 个 `runtime.<mod>.<name>` 符号 | [runtime/AGENTS.md](runtime/AGENTS.md) |
+| `runtime/` | Zeno 宿主运行时（包名 `runtime`） | 含 `sys/` 平台适配层 | [runtime/AGENTS.md](runtime/AGENTS.md) |
 | `lib/zeno/` | 内建标准库（`core` / `alloc` / `std`） | 混合纯 Zeno 实现与编译器/运行时降级声明 | [lib/zeno/AGENTS.md](lib/zeno/AGENTS.md) |
-| `tests/` | 规格测试集与运行时 ABI 烟雾测试 | `tests/spec/` 74 项（9 类）+ `tests/runtime/` 4 套 C++ 烟雾测试与 86 符号门禁；包级黑盒测试在各包同级 `tests/` | [tests/AGENTS.md](tests/AGENTS.md) |
+| `tests/` | 规格测试集与运行时 ABI 烟雾测试 | `tests/spec/` 74 项（9 类）+ `tests/runtime/` C++ ABI 烟雾测试与符号导出门禁；包级黑盒测试在各包同级 `tests/` | [tests/AGENTS.md](tests/AGENTS.md) |
 | `scripts/` | 构建、自验证与测试驱动脚本 | `dev_verify.sh`（日常快验）、`verify_bootstrap.sh`（双不动点门禁）、`run_spec_tests.py`（89 项规格+包级测试+示例看板） | [scripts/AGENTS.md](scripts/AGENTS.md) |
 | `examples/` | 可执行语言示例 | 10 个 `.zn` 示例；`run_spec_tests.py` 自动验收（`hello.zn` 额外校验 Dev/Release 二进制） | [examples/AGENTS.md](examples/AGENTS.md) |
 | `docs/` | 语言规范、冻结设计与工程文档 | 18 篇文档，设计决策与冻结规则的唯一权威来源 | [docs/AGENTS.md](docs/AGENTS.md) |
@@ -29,7 +29,7 @@ scripts/dev_verify.sh --spec --category compile-fail --filter from  # 单趟构�
 scripts/verify_bootstrap.sh [--skip-spec] [--install-seed]
 scripts/verify_bootstrap.sh --seed /path/to/zeno --seed-runtime /path/to/libzeno-runtime.a --install-seed  # 无本地种子时显式指定
 
-# 3. 单独运行运行时 ABI 86 符号校验 + 4/4 烟雾测试
+# 3. 单独运行运行时 ABI 符号校验 + 烟雾测试
 tests/runtime/run_smoke.sh out/bootstrap/libzeno-runtime.a
 
 # 4. 运行全量或按条件过滤的规格、包级测试与示例测试（89/89）
@@ -68,7 +68,7 @@ out/bootstrap/zeno build compiler --release -o out/dev/zeno
    - `compiler/src/llvm/state.zn`（`vectorLlvm`、`boxLlvm`、`commandStateLlvm` 等硬编码结构体 LLVM 类型）；
    - `compiler/src/llvm/shims{Collections,Host,Raw,Helpers}.zn` 与 `compiler/src/llvm/runtimeAbi.zn`（shim 生成与外部符号声明）。
 3. **纯 Zeno 运行时实现**：`runtime/src/*.zn` 与 `runtime/src/sys/*.zn`（`@Layout(C)` 结构体字段顺序、`@Export("runtime.<mod>.<name>")` 精确符号名；OS 差异只能通过 `@Os(...)` 在 `sys/` 适配层编译期选择）。
-4. **运行时 ABI 门禁**：`tests/runtime/include/*.h`（通过 `ZENO_RUNTIME_ASM("runtime.*")` 绑定符号）与 `tests/runtime/run_smoke.sh`（86 符号白名单与 4 套烟雾测试）。
+4. **运行时 ABI 门禁**：`tests/runtime/include/*.h`（通过 `ZENO_RUNTIME_ASM("runtime.*")` 绑定符号）与 `tests/runtime/run_smoke.sh`（符号白名单与烟雾测试）。
 
 ## 4. 编写与修改 Zeno 代码的硬约束（避坑清单）
 

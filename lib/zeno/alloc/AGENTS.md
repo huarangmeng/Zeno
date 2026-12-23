@@ -6,7 +6,7 @@
 
 | 文件 | 类型与职责 | 对应编译器 shim / 运行时模块 |
 | --- | --- | --- |
-| `src/vec.zn` | `Vec<T, A = GlobalAllocator>`、`Buffer = Vec<U8>`；标准库负责存储、增长、元素转移和析构 | 编译器使用结构体开头的指针和长度实现下标与迭代。旧 `runtime.vec.*` ABI 独立于标准库向量。 |
+| `src/vec.zn` | `Vec<T, A = GlobalAllocator>`、`Buffer = Vec<U8>`；标准库负责存储、增长、元素转移和析构 | 编译器使用结构体开头的指针和长度实现下标与迭代。 |
 | `src/string.zn` | 拥有型 UTF-8 `String<A = GlobalAllocator>`，以 `Vec<U8, A>` 保存字节。`pushFormat` 通过 `FormatSink` 写入，`truncate` 保留完整字符。 | 无字符串运行时；基础类型的格式化实现见 `core.format`。 |
 | `src/map.zn` | **纯 Zeno** SwissTable 风格 `Map<K, V, A = GlobalAllocator>`：稠密 keys/values 数组、每 8 槽打包 `control: Vec<U64>`（7-bit 指纹 + EMPTY/DELETED + SWAR 并行匹配）、32-bit dense 索引、7/8 负载上限、tombstone、generation 校验的 `MapSlot`（`find` → `at`/`atMut`/`keyAt`，不提供 `map[key]`），零分配 `KeyView<K>` 查找 | 无编译器 shim（纯 Zeno 泛型方法体） |
 | `src/set.zn` | **纯 Zeno** 仅键稠密存储 `Set<T, A = GlobalAllocator>`，复用与 Map 相同的 control word/指纹/7/8 负载/tombstone/generation 设计与零分配 `KeyView<T>` 查询 | 无编译器 shim（纯 Zeno 泛型方法体） |

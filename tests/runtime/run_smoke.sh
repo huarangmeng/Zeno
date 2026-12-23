@@ -27,100 +27,90 @@ if printf '%s\n' "$SYMBOLS" | grep -q '^zeno_'; then
     exit 1
 fi
 
-for symbol in \
-    runtime.alloc.allocate \
-    runtime.alloc.deallocate \
-    runtime.alloc.reallocate \
-    runtime.alloc.allocatePages \
-    runtime.alloc.deallocatePages \
-    runtime.alloc.collectionDefault \
-    runtime.panic.abort \
-    runtime.panic.trap \
-    runtime.panic.oomAbort \
-    runtime.panic.oomTrap \
-    runtime.panic.captureStack \
-    runtime.thread.spawn \
-    runtime.thread.join \
-    runtime.thread.detach \
-    runtime.vec.init \
-    runtime.vec.initDefault \
-    runtime.vec.reserve \
-    runtime.vec.tryReserve \
-    runtime.vec.drop \
-    runtime.vec.push \
-    runtime.vec.cloneBytes \
-    runtime.box.initCopy \
-    runtime.box.initCopyDefault \
-    runtime.box.drop \
-    runtime.box.cloneBytes \
-    runtime.sync.mutexCreate \
-    runtime.sync.mutexIdentity \
-    runtime.sync.mutexDestroy \
-    runtime.sync.mutexLock \
-    runtime.sync.mutexTryLock \
-    runtime.sync.mutexUnlock \
-    runtime.sync.condvarCreate \
-    runtime.sync.condvarDestroy \
-    runtime.sync.condvarWait \
-    runtime.sync.condvarWaitTimeout \
-    runtime.sync.condvarSignal \
-    runtime.sync.condvarBroadcast \
-    runtime.sync.onceCreate \
-    runtime.sync.onceDestroy \
-    runtime.sync.onceCall \
-    runtime.sync.atomicU64Init \
-    runtime.sync.atomicU64Load \
-    runtime.sync.atomicU64Store \
-    runtime.sync.atomicU64Exchange \
-    runtime.sync.atomicU64CompareExchange \
-    runtime.sync.atomicU64FetchAdd \
-    runtime.sync.atomicU64FetchSub \
-    runtime.task.spawn \
-    runtime.task.join \
-    runtime.task.joinTimeout \
-    runtime.task.detach \
-    runtime.task.cancel \
-    runtime.task.cancelRequested \
-    runtime.task.cancellationPoint \
-    runtime.io.bufferFree \
-    runtime.io.readStdin \
-    runtime.io.writeStdout \
-    runtime.io.writeStderr \
-    runtime.io.fileOpen \
-    runtime.io.fileCreate \
-    runtime.io.fileRead \
-    runtime.io.fileWrite \
-    runtime.io.fileFlush \
-    runtime.io.fileClose \
-    runtime.fs.readAll \
-    runtime.fs.writeAll \
-    runtime.fs.writeAtomic \
-    runtime.fs.createDirAll \
-    runtime.fs.removeFile \
-    runtime.fs.removeDirAll \
-    runtime.fs.rename \
-    runtime.fs.exists \
-    runtime.fs.metadata \
-    runtime.fs.canonicalize \
-    runtime.fs.readDir \
-    runtime.fs.dirListFree \
-    runtime.env.init \
-    runtime.env.argc \
-    runtime.env.argvAt \
-    runtime.env.getVar \
-    runtime.env.currentDir \
-    runtime.proc.exit \
-    runtime.proc.run \
-    runtime.proc.resultFree \
-    runtime.time.monotonicNanos \
+EXPECTED_SYMBOLS=(
+    runtime.alloc.allocate
+    runtime.alloc.deallocate
+    runtime.alloc.reallocate
+    runtime.alloc.allocatePages
+    runtime.alloc.deallocatePages
+    runtime.panic.abort
+    runtime.panic.trap
+    runtime.panic.oomAbort
+    runtime.panic.oomTrap
+    runtime.panic.captureStack
+    runtime.thread.spawn
+    runtime.thread.join
+    runtime.thread.detach
+    runtime.sync.mutexCreate
+    runtime.sync.mutexIdentity
+    runtime.sync.mutexDestroy
+    runtime.sync.mutexLock
+    runtime.sync.mutexTryLock
+    runtime.sync.mutexUnlock
+    runtime.sync.condvarCreate
+    runtime.sync.condvarDestroy
+    runtime.sync.condvarWait
+    runtime.sync.condvarWaitTimeout
+    runtime.sync.condvarSignal
+    runtime.sync.condvarBroadcast
+    runtime.sync.onceCreate
+    runtime.sync.onceDestroy
+    runtime.sync.onceCall
+    runtime.sync.atomicU64Init
+    runtime.sync.atomicU64Load
+    runtime.sync.atomicU64Store
+    runtime.sync.atomicU64Exchange
+    runtime.sync.atomicU64CompareExchange
+    runtime.sync.atomicU64FetchAdd
+    runtime.sync.atomicU64FetchSub
+    runtime.task.spawn
+    runtime.task.join
+    runtime.task.joinTimeout
+    runtime.task.detach
+    runtime.task.cancel
+    runtime.task.cancelRequested
+    runtime.task.cancellationPoint
+    runtime.io.bufferFree
+    runtime.io.readStdin
+    runtime.io.writeStdout
+    runtime.io.writeStderr
+    runtime.io.fileOpen
+    runtime.io.fileCreate
+    runtime.io.fileRead
+    runtime.io.fileWrite
+    runtime.io.fileFlush
+    runtime.io.fileClose
+    runtime.fs.readAll
+    runtime.fs.writeAll
+    runtime.fs.writeAtomic
+    runtime.fs.createDirAll
+    runtime.fs.removeFile
+    runtime.fs.removeDirAll
+    runtime.fs.rename
+    runtime.fs.exists
+    runtime.fs.metadata
+    runtime.fs.canonicalize
+    runtime.fs.readDir
+    runtime.fs.dirListFree
+    runtime.env.init
+    runtime.env.argc
+    runtime.env.argvAt
+    runtime.env.getVar
+    runtime.env.currentDir
+    runtime.proc.exit
+    runtime.proc.run
+    runtime.proc.resultFree
+    runtime.time.monotonicNanos
     runtime.time.wallUnixSecs
-do
+)
+
+for symbol in "${EXPECTED_SYMBOLS[@]}"; do
     if ! printf '%s\n' "$SYMBOLS" | grep -qx "$symbol"; then
         echo "错误: 运行时缺少导出符号: $symbol" >&2
         exit 1
     fi
 done
-echo "PASS: 86/86 纯 Zeno 运行时符号校验通过"
+echo "PASS: 纯 Zeno 运行时符号校验通过"
 
 IS_WINDOWS=0
 LINK_FLAGS=""
@@ -131,11 +121,11 @@ esac
 
 if [[ "$IS_WINDOWS" -eq 1 ]]; then
     COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -I$SCRIPT_DIR/include"
-    SUITES="smoke collections_smoke task_sync_smoke host_os_windows_smoke"
+    SUITES="smoke task_sync_smoke host_os_windows_smoke"
     EXE_SUFFIX=".exe"
 else
     COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread -I$SCRIPT_DIR/include"
-    SUITES="smoke collections_smoke task_sync_smoke host_os_smoke"
+    SUITES="smoke task_sync_smoke host_os_smoke"
     EXE_SUFFIX=""
 fi
 
@@ -152,4 +142,4 @@ for suite in $SUITES; do
     echo "PASS: $suite"
 done
 
-echo "PASS: 全部 4/4 纯 Zeno 运行时烟雾测试通过"
+echo "PASS: 全部纯 Zeno 运行时烟雾测试通过"

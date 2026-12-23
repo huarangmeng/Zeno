@@ -8,14 +8,14 @@
 | --- | --- | --- |
 | `src/path.zn` | **纯 Zeno**（~355 行，23 个实现） | `PathBuf`（纯词法 `/` 路径拼接、规范化、父目录与扩展名操作，不访问文件系统） |
 | `src/buffered.zn` | **纯 Zeno**（~680 行，零运行时改动） | `BufReader<R: Reader>`（`fillBuf` 零拷贝、`consume`、`readExact`、带上限的 `readLine`、`intoInner`）、`BufWriter<W: Writer>`（缓冲写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存游标）、`copy` |
-| `src/io.zn` | 标准库实现 + C ABI | 提供 `File`、控制台打印和 `Stdin.readBlocking`（实现 `Reader`）；异步 `Stdin.read` 仍依赖异步降级 |
+| `src/io.zn` | 标准库实现 + C ABI | 提供 `File`、控制台打印和 `Stdin.readBlocking`（实现 `Reader`）；`Stdin.read` 由编译器 shim 接入宿主标准输入 |
 | `src/fs.zn` | 标准库实现 + C ABI | 库内统一转换宿主错误、验证 UTF-8 并构造目录项；文件系统调用复用现有运行时 ABI |
 | `src/env.zn` | 标准库实现 + C ABI | `args`/`var`/`currentDir` 复用运行时宿主调用，在库内处理 UTF-8 与缓冲区所有权 |
 | `src/process.zn` | 标准库实现 + C ABI | `Command` 拥有参数、工作目录与环境覆盖，通过 `runtime.proc.run` 执行；`exit` 调用 `runtime.proc.exit` |
 | `src/time.zn` | 标准库实现 + C ABI | `Duration` 在库内计算，`Instant` 和 `SystemTime` 分别调用运行时单调时钟和墙钟 |
-| `src/thread.zn` | 纯声明 | `Thread.spawn` / `ThreadHandle.join` 尚未接通泛型回调与运行时线程 ABI。 |
+| `src/thread.zn` | 纯声明 | `Thread.spawn` / `ThreadHandle.join` 由编译器 shim 接入运行时线程 ABI。 |
 | `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar`、`Once` 复用宿主同步 ABI；析构由后端生成。`Atomic<U64>` 降级为顺序一致的原子指令。 |
-| `src/task.zn` | 混合 | `isCancellationRequested` 查询现有运行时任务；未接通的同步任务操作报 `E9005`，异步函数和 `await` 报 `E9001`。 |
+| `src/task.zn` | 混合 | `isCancellationRequested` 查询运行时任务；`Runtime.withWorkerCount`/`spawnBlocking`/`blockOn` 与 `Task.cancel`/`detach` 通过编译器 shim 接通；`Runtime.spawn`/`TaskGroup` 仍报 `E9005`。 |
 | `src/os.zn` | 标准库实现 | `Handle.fromFile` 转移文件句柄所有权；`closeChecked` 和 `closeBestEffort` 均消费句柄。 |
 
 ## 修改注意点

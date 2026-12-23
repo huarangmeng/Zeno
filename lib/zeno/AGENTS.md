@@ -18,7 +18,7 @@
   - `std`: `path.zn`（`PathBuf` 完整纯词法实现）、`buffered.zn`（缓冲读写、内存游标与流复制）、`time.zn` / `process.zn`（部分方法）
 - **无函数体的内建声明（编译器识别身份并在后端生成 shim 或调用 `runtime/`）**：
   - `core/src/raw.zn`（42 个原语）、`core/src/mem.zn` → 由 `compiler/src/llvm/shimsRaw.zn` 降级
-  - 过渡编译器保留 `Box` 和 `Shared` 的旧布局及 shim，用于从旧种子构建。
+
   - `std/src/{io,fs,env,process,time,thread,sync,task,os}.zn` → 由 `compiler/src/llvm/shimsHost.zn` 降级至 `runtime/src/{io,fs,env,proc,time,thread,sync,task}.zn`
 
 ## 2. 预导入（Prelude）与身份规则
