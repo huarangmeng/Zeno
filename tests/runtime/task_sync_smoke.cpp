@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <type_traits>
 
 #if defined(_WIN32)
@@ -146,12 +147,36 @@ void testCondvarAndBlockingTask() {
   assert(zeno_runtime_mutex_unlock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_task_is_completed(task) == 0);
   assert(zeno_runtime_task_register_waiter(task, 0) == 0);
+  assert(zeno_runtime_task_register_waiter(task, UINT64_MAX) == 0);
+  assert(zeno_runtime_task_register_waiter(task, 42) == 0);
+
+  std::atomic<int> waiterReady{0};
+  std::atomic<int> waitSucceeded{0};
+  std::thread waiterA([&]() {
+    waiterReady.fetch_add(1);
+    if (zeno_runtime_task_wait(task) == 0) {
+      waitSucceeded.fetch_add(1);
+    }
+  });
+  std::thread waiterB([&]() {
+    waiterReady.fetch_add(1);
+    if (zeno_runtime_task_wait(task) == 0) {
+      waitSucceeded.fetch_add(1);
+    }
+  });
+  while (waiterReady.load() != 2) {
+    sleepMilliseconds(1);
+  }
+  sleepMilliseconds(10);
 
   assert(zeno_runtime_mutex_lock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
   gate.open = true;
   assert(zeno_runtime_condvar_signal(gate.condvar) == ZENO_RUNTIME_SYNC_OK);
   assert(zeno_runtime_mutex_unlock(gate.mutex) == ZENO_RUNTIME_SYNC_OK);
 
+  waiterA.join();
+  waiterB.join();
+  assert(waitSucceeded.load() == 2);
   assert(zeno_runtime_task_wait(task) == 0);
   assert(zeno_runtime_task_is_completed(task) == 1);
   assert(zeno_runtime_task_register_waiter(task, 0) == 1);
@@ -470,6 +495,65 @@ void testWorkerPoolIsolationAndSchedulerLookup() {
   assert(atomicLoad(&hopped) == 1);
 }
 
+struct TokenContext {
+  zeno_runtime_atomic_u64 token{};
+};
+
+struct SpinContext {
+  zeno_runtime_atomic_u64 stop{};
+};
+
+int32_t spinUntilStop(void *opaque) noexcept {
+  auto *context = static_cast<SpinContext *>(opaque);
+  while (atomicLoad(&context->stop) == 0) {
+  }
+  return 1;
+}
+
+int32_t tokenRecordingTask(void *opaque) noexcept {
+  auto *context = static_cast<TokenContext *>(opaque);
+  assert(zeno_runtime_atomic_u64_store(
+             &context->token, zeno_runtime_task_current_task(),
+             ZENO_RUNTIME_MEMORY_ORDER_RELEASE) == ZENO_RUNTIME_SYNC_OK);
+  return 1;
+}
+
+void testStaleWakeTokensAreSafe() {
+  TokenContext context{};
+  zeno_runtime_atomic_u64_init(&context.token, 0);
+  zeno_runtime_task_scheduler *scheduler =
+      zeno_runtime_task_scheduler_create(1, 0);
+  assert(scheduler != nullptr);
+  zeno_runtime_task *task =
+      zeno_runtime_task_spawn(scheduler, tokenRecordingTask, &context);
+  assert(task != nullptr);
+  assert(zeno_runtime_task_wait(task) == 0);
+  zeno_runtime_task_release(task);
+  zeno_runtime_task_scheduler_release(scheduler);
+  const uint64_t token = atomicLoad(&context.token);
+  assert(token != 0);
+  zeno_runtime_task_wake(token);
+  zeno_runtime_task_wake(UINT64_MAX);
+  zeno_runtime_task_wake(123456789);
+
+  zeno_runtime_task_scheduler *second =
+      zeno_runtime_task_scheduler_create(1, 0);
+  assert(second != nullptr);
+  SpinContext spin{};
+  zeno_runtime_atomic_u64_init(&spin.stop, 0);
+  zeno_runtime_task *live =
+      zeno_runtime_task_spawn(second, spinUntilStop, &spin);
+  assert(live != nullptr);
+  assert(zeno_runtime_task_register_waiter(live, token) == 0);
+  assert(zeno_runtime_task_register_waiter(live, UINT64_MAX) == 0);
+  assert(zeno_runtime_atomic_u64_store(
+             &spin.stop, 1, ZENO_RUNTIME_MEMORY_ORDER_RELEASE) ==
+         ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_task_wait(live) == 0);
+  zeno_runtime_task_release(live);
+  zeno_runtime_task_scheduler_release(second);
+}
+
 void testStatusValidation() {
   assert(zeno_runtime_task_scheduler_create(0, 0) == nullptr);
   zeno_runtime_task_scheduler *scheduler =
@@ -529,6 +613,7 @@ int main() {
   testOnceReentry();
   testOnceContention();
   testCancellation();
+  testStaleWakeTokensAreSafe();
   testDetachedReleaseLifecycle();
   testSuspendWakeAndWaiter();
   testWorkerPoolIsolationAndSchedulerLookup();

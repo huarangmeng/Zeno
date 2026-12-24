@@ -12,7 +12,7 @@
 | `src/panic.zn` | `runtime.panic.{abort,trap,oomAbort,oomTrap,captureStack}`（诊断和帧缓冲使用栈存储，平台能力由 `sys.panic` 提供） |
 | `src/thread.zn` | `runtime.thread.{spawn,join,detach}`（不透明句柄，底层走 `sys.thread`） |
 | `src/sync.zn` | `runtime.sync.{mutex*,condvar*,once*,atomicU64*}`（底层走 `sys.sync`） |
-| `src/task.zn` | `runtime.task.{runtimeCreate,runtimeRelease,spawn,spawnBlocking,spawnLocal,wake,cancel,wait,isCompleted,registerWaiter,release,currentTask,currentCancelled,currentScheduler}`（双 worker 池、tagged 无锁 worker 队列与批量窃取、idle 唤醒/有限自旋、节点 slab 与代际 Waker token、无锁完成通知与任务内调度器查询） |
+| `src/task.zn` | `runtime.task.{runtimeCreate,runtimeRelease,spawn,spawnBlocking,spawnLocal,wake,cancel,wait,isCompleted,registerWaiter,release,currentTask,currentCancelled,currentScheduler}`（双 worker 池、tagged 无锁 worker 队列与批量窃取、idle 唤醒/有限自旋、节点 slab、持久 WakeSlot 句柄表与代际 token、分片 bucket 节点级阻塞等待与等待记录池、无锁完成通知与任务内调度器查询） |
 | `src/io.zn` | `runtime.io.{bufferFree,readStdin,writeStdout,writeStderr,fileOpen,fileCreate,fileRead,fileWrite,fileFlush,fileClose}` |
 | `src/fs.zn` | `runtime.fs.{readAll,writeAll,writeAtomic,createDirAll,removeFile,removeDirAll,rename,exists,metadata,canonicalize,readDir,dirListFree}` |
 | `src/env.zn` | `runtime.env.{init,argc,argvAt,getVar,currentDir}` |

@@ -76,7 +76,7 @@ ZENO_RUNTIME_API int32_t
 zeno_runtime_task_is_completed(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT
     ZENO_RUNTIME_ASM("runtime.task.isCompleted");
 
-/* Registers a task node id to wake on completion; returns 0 if registered. */
+/* Registers a generation-checked waker token to wake on completion; returns 0 if registered. */
 ZENO_RUNTIME_API int32_t
 zeno_runtime_task_register_waiter(zeno_runtime_task *task, uint64_t waiter_id)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.registerWaiter");

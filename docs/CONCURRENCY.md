@@ -99,12 +99,12 @@ pub enum Poll<T> {
 ```text
 TaskCellHeader { refs: U64, storage: Option<Allocation> }   // 块头，持有整块 Allocation 凭证
 Option<Result<T, TaskError>>                                // 结果槽，按结果对齐
-AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异步任务另带 group + groupIndex）
+AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异步任务另带 ScopeCompletionState 与 slot 指针）
 ```
 
 - `Task<T>` 只保存运行时节点指针 `reserved` 与 `TaskCell` 基址 `cell`；失败句柄的 `reserved`/`cell` 为空，`poll` 直接返回 `Ready(Err(SpawnFailed))`，`cancel` 返回 `AlreadyCompleted`。
 - 创建时 `refs = 2`：一个归 `Task<T>` 句柄，一个归执行任务的 runtime run 引用；运行时节点只保存 payload 指针，入口通过 `taskCellFromPayload` 反推出 `cell`，不需要额外的 `Shared` 头。
-- 任务入口在栈上读出 `Option<F>`，完成后调用 `finishJob`：把结果写入结果槽，向 `Scope` 完成队列登记索引，再释放 run 引用。挂起时只把 `Option<F>` 写回 payload 槽，不移动结果槽。
+- 任务入口在栈上读出 `Option<F>`，完成后调用 `finishJob`：把结果写入结果槽、设置 Scope slot 的 `COMPLETED` 位并尝试无锁入队，再递减 `liveJobs`、释放 cell 引用；挂起时只把 `Option<F>` 写回 payload 槽，不移动结果槽。
 - `Task::poll` / `Executor.run` 在节点完成后一次性取出结果槽（读后写回 `None`）；句柄析构与最后一次 run 引用释放都通过 `releaseTaskCell` 的原子减计数释放整块 cell；最后释放者先析构结果值，再由 `TaskCellHeader.storage` 归还分配。
 - `Task<T>` 的 `Future` 实现只调用一次 `runtime.task.registerWaiter`：该调用在同一原子协议内完成“检查完成位—安装 waiter—重查完成位”，返回非零时直接取出结果槽，返回零则进入 `Pending`，避免完成通知与登记竞争丢唤醒，也省去额外的 `isCompleted` 往返。
 - `Task.destroy` 只调用一次 `runtime.task.cancel` 请求取消并释放 handle 引用，不再先查询完成位。
@@ -114,7 +114,10 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 - `Executor.withWorkerCounts(asyncWorkers, blockingWorkers)` 可分别指定两个池的线程数，至少一个必须非零；`Executor.withWorkerCount(count)` 等价于两个池都为 `count`。任一池为 0 时，对应 `spawn` / `offload` 任务返回失败句柄；零 worker 的调度器不能创建。
 - `Executor.run` 在 async 池非空时通过 `runtime.task.spawnLocal` 创建根任务并在调用线程上先 `poll` 一次：若根 future 首次 poll 即完成，直接读取结果返回，不进入 worker 队列也不触碰等待条件变量；仍处于 `Pending` 时节点已处于正确的调度状态，随后按普通任务由 `taskWait` 等待（`taskWait` 先无锁检查完成位，已完成时直接返回）。若根 future 首次 poll 内调用 `spawn`/`offload`/`isCancellationRequested`，TLS 当前任务上下文仍然建立为该根节点，`runNode` 退出时恢复调用线程原有上下文。
 - `Executor.run` 在 `asyncWorkers == 0` 时把根 future 直接投递到 blocking 池，因此 blocking-only 配置仍可运行 `async fun` 与 `offload`，但 `spawn` 会以 `SpawnFailed` 拒绝。
-- `Scope<T>` 持有 `Shared<Mutex<ScopeQueue<T>>>`：`tasks` 按启动顺序保存子任务，`completed` 记录完成索引，完成时将索引推入队列并唤醒 `waiter`。`joinAll` 按启动顺序交付，`next` 按完成顺序交付；组退出时先请求取消剩余任务再等待收尾，未交付结果只析构一次。`joinAll` 在单次加锁内把整个 `tasks` 向量换出到本地，再逐个 await，避免按任务数量反复加锁；`cancelRemaining` 与析构同样在锁外取消/等待任务，减少锁持有时间。
+- `Scope<T>` 分为父任务独占的 `tasks: Vec<Option<Task<T>>>` 与共享的非泛型 `Shared<ScopeCompletionState>`：子任务只持有共享完成状态和 slot 指针，不接触 `Task<T>`；`Scope` 是独占 view，`spawn`/`next`/`joinAll`/`cancelRemaining`/析构只在父任务内调用，因此 `tasks` 不需要互斥锁，也避免让泛型 `Task<T>` 进入跨线程共享状态。
+- `ScopeCompletionState` 使用 chunked slot arena，每个 slot 有原子 `PUBLISHED`/`COMPLETED`/`QUEUED`/`DELIVERED` 状态和 `next` 链接。`spawn` 在投递前先递增 `remaining` 与 `liveJobs`；投递成功返回后把 `Task<T>` 写入父侧任务表并设置 `PUBLISHED`，随后调用 `tryClaimQueue`；子任务 `finishJob` 设置 `COMPLETED` 后也调用同一个 `tryClaimQueue`。只有同时看到 `PUBLISHED` 与 `COMPLETED` 的一方用 CAS 取得 `QUEUED` 并把 slot 压入 MPSC FIFO，解决“子任务在父任务写回 Task 前立即完成”的竞态。
+- 完成队列是持久 sentinel + 原子 `tail` + slot `next` 的单消费者 MPSC FIFO；活跃期间 slot 不复用、不释放，因此没有 ABA 和回收竞态。`next()` 通过安全的 `Waker` token 安装/清除 waiter，完成方入队后 `exchange(waiter, 0)` 唤醒；`joinAll` 按 spawn 顺序交付、忽略完成队列中的通知，`next` 按完成顺序交付。
+- `liveJobs` 在 `finishJob` 最末尾递减；只有父任务在 `remaining == 0 && liveJobs == 0 && waiter == 0` 的静默点重置 MPSC 与 chunk arena 并复用 slot，避免在子任务仍访问 slot/queue 时清空内存。`cancelRemaining` 与析构只在父任务侧操作未交付任务，析构会取消并等待后才尝试 reset。
 - 自由函数 `spawn` 把 `Future` 投递到当前任务调度器的 async 池；`offload` 把 `OnceFn` 投递到当前调度器的 blocking 池。任务入口返回非零表示完成，返回零表示已挂起等待 `Waker.wake` 或取消重新入队。
 
 ### 5.4 `Stdin.read` 的统一 offload
@@ -133,7 +136,7 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 
 ### 6.1 调度器与两个 worker 池
 
-调度器控制块 320 字节，前 64 字节集中热字段（async/blocking worker 数组指针与计数、`refs`、`shutdown`、`workersAlive`、无锁节点 free-list 头、轮转票据 `spin`、slab 元数据），生命周期互斥量、全局等待互斥量与条件变量分别放在偏移 128/192/256 的独立缓存行，避免与任务调度字段伪共享。
+调度器控制块 320 字节，前 64 字节集中热字段（async/blocking worker 数组指针与计数、`refs`、`shutdown`、`workersAlive`、无锁节点 free-list 头、轮转票据 `spin`、slab 元数据）；偏移 128 是生命周期互斥量，偏移 192/200/208 分别是等待记录 chunk 链表、等待记录 free-list 和等待 bucket 互斥量数组指针。等待 bucket 为固定 64 个 bucket，每个 bucket 一把互斥量，节点按其 slab 索引哈希到 bucket；调度器不再有全局等待条件变量。
 
 每个 worker 是独立的 256 字节结构：热字段包括所属调度器、无锁栈头 token、是否停放、池类型和编号（偏移 0–47），另有独立缓存行上的互斥量（64）和条件变量（128），互斥量只用于停放/唤醒慢路径。
 
@@ -150,22 +153,23 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 | --- | --- | --- |
 | `0` | `state` | 原子状态位：`Queued=1`、`Running=2`、`Completed=4`、`WakePending=8` |
 | `8` | `cancel` | 协作取消标记，`isCancellationRequested` 读当前线程 TLS 节点的该字段 |
-| `16` | `refs` | 引用计数：调用方 handle + runtime run 引用 + waiter 引用 |
-| `24` | `waiter` | 至多一个被唤醒目标节点的代际唤醒 token（无锁 CAS 安装） |
+| `16` | `refs` | 保留字段（owner 引用已统一由 WakeSlot gate 管理） |
+| `24` | `waiter` | 至多一个被唤醒目标节点的内部指针，注册时持有 owner 引用 |
 | `32` | `next` | 无锁队列 token 或 slab free-list 下一个槽 |
-| `40` | `blockWaiters` | 正在 `task.wait` 条件变量上阻塞的线程计数 |
+| `40` | `blockWaiters` | 正在 `task.wait` 等待记录上阻塞的线程计数提示 |
 | `48` | `kind` | async/blocking 池类型 |
 | `56` | `scheduler` | 所属调度器指针 |
 | `64` | `entry` / `context` | 任务入口函数指针与上下文 |
 | `80` | `poolIndex` | slab 槽索引（所有节点均在 slab 中） |
-| `88` | `generation` | 16 位代际计数，用于唤醒 token 校验，释放与重分配时递增 |
+| `88` | `slotToken` | WakeSlot 句柄 token，用于 owner 引用与 `currentTask` |
+| `96` | `waitHead` | 当前节点阻塞等待记录链表头（由 bucket 互斥量保护） |
 
 - **节点 slab**：按 64 个节点一 chunk 分配（最多 4095 chunks，覆盖 262080 个节点；chunks 指针数组 32KB，节点按需分配）；空闲槽通过单字原子栈复用：64 位字中低 18 位存 `index+1`，高 46 位是单调递增 tag，CAS 时同时更新 tag 以规避 ABA；worker 队列与 free-list 共用这套 18/46 位 token 编码。slab 上限或分配失败时任务创建返回空，不再单独回退堆分配节点。
 - **状态转换**：`runNode` 以 CAS 清 `Queued` 置 `Running`，调用入口前设置 TLS 当前任务并在返回后恢复先前任务指针（支持 `runNode` 在已有任务调用线程上内联执行）；入口返回非零则 `completeNode`，否则进入 `finishPending`：没有 `WakePending` 时清 `Running` 等待下次唤醒；存在 `WakePending` 时合并为 `Queued` 重新入队。`wakeNode` 对 `Running` 节点只置 `WakePending`，对未运行节点置 `Queued` 并入队，任务不会重复排队。
-- **代际唤醒 token**：`runtime.task.currentTask` 返回 `Waker` token：64 位值的高 48 位存放节点地址、低 16 位存放节点 generation。`taskWake` 与 `taskRegisterWaiter` 解码 token 后校验 generation；节点释放和下次分配都会递增 generation，使旧 token 不会命中复用后的新任务。`Task<T>` 的 `Future::poll` 使用该 token 注册 waiter，`completeNode` 唤醒并释放 waiter 引用前再次校验。
-- **完成通知快路径**：`completeNode` 顺序一致地写 `state = Completed`，然后 `atomicExchange(nodeWaiter, 0)` 取走等待 token；仅当 `blockWaiters != 0` 时才获取 `waitMutex` 并 broadcast 等待条件变量。无同步等待者的常规完成路径不触碰任何互斥量。
-- **阻塞等待**：`taskWait` 先无锁检查完成位并直接返回；未完成时才在 `waitMutex` 下递增 `blockWaiters`，循环检查完成位并等待条件变量；完成方看到计数非零后广播并唤醒。完成与等待的检查顺序保证不会漏掉已完成状态。
-- **无锁 waiter 注册与完成竞争**：`taskRegisterWaiter` 校验并 retain 等待节点（代际不匹配则视为无效 waiter 0），再检查完成位；未完成时用 CAS 将 waiter token 安装到 `nodeWaiter`，替换旧等待者时释放旧节点引用。安装后再检查完成位；若完成方已经先取走槽位，则只有 CAS `targetId -> 0` 成功的一侧负责释放这次 retain 的引用，避免双重释放或泄漏。
+- **WakeSlot 句柄表与代际 token**：`runtime.task.currentTask` 返回的 `Waker` token 低 32 位是 `slotIndex + 1`，高 32 位是 generation，不再编码节点地址。slot 存放在进程级持久 chunk 表中，目录与 chunk 不释放；gate 原子字放在同一个 CAS 中管理 generation、active、pendingFinalize 和 owners。`wake` 先增加 `wakeReaders` 再校验 active/generation；最后 owner 释放时 CAS 清除 active 并标记 pending，等 `wakeReaders` 归零后由唯一 claim 者归还 node slab、释放调度器引用并将 slot 放回 free-list。generation 即将回绕的 slot 永久退休，避免 ABA。旧 token、调度器销毁后的 token 与任意 `Waker.fromId` 值都只会安全 no-op。
+- **完成通知快路径**：`completeNode` 顺序一致地写 `state = Completed`，然后 `atomicExchange(nodeWaiter, 0)` 取走内部 waiter 指针；仅当 `blockWaiters != 0` 时锁定节点所属 bucket，遍历该节点 `waitHead` 的等待记录逐个 signal 其条件变量。无同步等待者的常规完成路径不触碰任何互斥量，也不影响其他节点的等待者。
+- **节点级阻塞等待**：等待记录从调度器等待池借用，每条记录带独立条件变量；`taskWait` 先无锁检查完成位，再锁节点 bucket、登记记录、递增 `blockWaiters`、再次检查完成位后等待，完成后在同一把 bucket 锁内移除记录并归还池。`completeNode` 先写完成位再读取计数，等待者在 bucket 锁内完成登记和复查，二者配合保证不丢唤醒；pool 扩容失败或等待失败时安全移除记录并返回错误。
+- **无锁 waiter 注册与完成竞争**：`taskRegisterWaiter` 通过 `WakeSlot` gate 校验并增加 waiter 的 owner 引用，得到内部节点指针后安装到 `nodeWaiter`；替换旧等待者时释放旧节点引用。安装后再检查完成位；若完成方已经先取走槽位，只有 CAS `targetWord -> 0` 成功的一侧负责释放这次 retain 的引用，避免双重释放或泄漏。无效或过期 waiter token 视为 0，不进行任何解引用。
 - **生命周期**：调度器 `refs` 记录活跃节点数加创建引用；节点释放时先递增 generation，再递减 refs 并触发 `pushFreeNode`，最后一个调度器引用释放时置 `shutdown` 并广播唤醒所有 worker。`workersAlive` 额外持有创建阶段引用，确保创建失败回滚与 worker 退出销毁不会竞争；最后一个 worker 退出时执行 `destroyScheduler` 释放 slab chunks、worker 数组、互斥量/条件变量和调度器本体。
 
 ### 6.3 当前调度器查询
@@ -175,19 +179,21 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 ## 7. 设计取舍与验证
 
 - **单一路径语义**：所有 async 函数使用同一种协程状态机与构造器；future 构造不提前执行函数体，`spawn` 在无任务上下文时稳定返回失败句柄，避免“无 `await` 函数提前求值”导致的结构化边界漏洞。
-- **无锁完成与入队快路径**：任务完成不获取调度器级锁；worker 入队、出队、窃取均通过 tagged 无锁栈完成，只有停放/唤醒与阻塞等待慢路径使用互斥量和条件变量。`taskWait` 对已完成任务直接无锁返回。
+- **无锁完成与入队快路径**：任务完成不获取调度器级锁；worker 入队、出队、窃取均通过 tagged 无锁栈完成，只有停放/唤醒与目标节点阻塞等待慢路径使用互斥量和条件变量。`taskWait` 对已完成任务直接无锁返回。
+- **节点级等待与安全 Waker**：WakeSlot 句柄表把公共 token 与节点地址解耦，旧 token 生命周期安全；阻塞等待使用 per-node waiter 列表、分片 bucket 锁和池化独立条件变量，完成只 signal 目标节点的等待记录，不向整个调度器 broadcast。
 - **单次 `TaskCell` 分配**：结果、任务负载和释放凭证在同一块内存，去掉了 `Shared<TaskState<T>>` 的额外头、原子计数和每次 `poll` 的整块 job 搬移；任务入口通过固定偏移直接访问 payload。
 - **首 poll 内联 + 双池调度**：`Executor.run` 对 async 根任务先执行本地首 poll，已就绪的根 future 不进入 worker 队列；未就绪时无缝转为普通任务节点。worker 队列用 18/46 位 tagged 无锁栈、idle 位图唤醒与有限自旋，批量窃取吸收长尾。
+- **无锁 Scope 完成路径**：`Scope` 的父任务任务表与共享完成状态分离，子任务完成只做原子状态位、MPSC FIFO 入队和 waiter 唤醒，不获取 Scope 互斥锁；chunked slot arena 在静默点复用，支持容量增长与长期复用。
 - **统一 offload**：阻塞工作直接进入当前执行器的 blocking 池并复用任务节点 wait/wake/取消协议，`Stdin.read` 不再有独立原子 `ready`/`waker` 协议与进程级常驻池。
 - **结构化收尾**：`Task` 句柄析构/取消与 `Scope` 退出均会等待子任务结束；`Executor.run` 是唯一同步根入口，长生命周期服务可复用一个 `Executor` 连续运行多个根任务。
 
 对应测试覆盖：
 
-- `lib/zeno/std/tests/task.zn`：16 项测试覆盖 `Executor.run`、`spawn`/`await`、`offload`、`Scope` 启动顺序/完成顺序/清理取消/`cancelRemaining`、每任务取消、阻塞取消、外部 `Waker` 唤醒、分池配置与空池拒绝、96 任务工作窃取压力、无 `await` async 首次 poll 即就绪、并发 8 路 `Stdin.read` offload、任务外 `spawn`/`offload` 失败与 `Executor` 复用。
+- `lib/zeno/std/tests/task.zn`：20 项测试覆盖 `Executor.run`、`spawn`/`await`、`offload`、`Scope` 启动顺序/完成顺序/清理取消/`cancelRemaining`、立即完成竞态、容量增长、`joinAll`/`next` 大量任务、静默点复用、每任务取消、阻塞取消、外部 `Waker` 唤醒、分池配置与空池拒绝、96 任务工作窃取压力、无 `await` async 首次 poll 即就绪、并发 8 路 `Stdin.read` offload、任务外 `spawn`/`offload` 失败、`Executor` 复用以及 Executor 销毁后旧 Waker 安全 no-op。
 - `lib/zeno/std/tests/sync.zn`：`Condvar.waitTimeout` 纳秒超时接口与绑定校验。
 - `lib/zeno/alloc/tests/vec.zn`：`spareCapacityMutBytes` 容量视图与 `setByteLength` 长度发布。
-- `tests/runtime/task_sync_smoke.cpp`：并发计数、挂起/唤醒、waiter 注册、取消与释放生命周期、池隔离（async-only 拒绝 `spawnBlocking`，blocking-only 拒绝 `spawn`）、32 任务并发调度与 `runtime.task.currentScheduler()` 任务内/外查询。
-- `tests/runtime/run_smoke.sh` 与 `tests/runtime/include/task.h`：同步 `runtime.task.currentScheduler`、`runtime.task.spawnLocal` 符号与 C ABI 声明，`wake` 使用代际 token，移除 `runtime.task.offload`。
+- `tests/runtime/task_sync_smoke.cpp`：并发计数、挂起/唤醒、waiter 注册、取消与释放生命周期、同一节点多阻塞等待者、失效/伪造 Waker token 注册与唤醒、池隔离（async-only 拒绝 `spawnBlocking`，blocking-only 拒绝 `spawn`）、32 任务并发调度与 `runtime.task.currentScheduler()` 任务内/外查询。
+- `tests/runtime/run_smoke.sh` 与 `tests/runtime/include/task.h`：同步 `runtime.task.currentScheduler`、`runtime.task.spawnLocal` 符号与 C ABI 声明，`wake`/`registerWaiter` 使用代际 token，移除 `runtime.task.offload`。
 - 编译器回归通过 `scripts/dev_verify.sh`、包级 `zeno test lib/zeno/std`/`lib/zeno/alloc`、全量 `scripts/run_spec_tests.py` 与双不动点 `scripts/verify_bootstrap.sh` 验证；运行时符号门禁与烟雾测试通过 `tests/runtime/run_smoke.sh` 验证。
 
 ## 8. 运行时任务 ABI 摘要
@@ -198,10 +204,10 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 | `runtime.task.runtimeRelease` | 释放调用方调度器引用，最后一个引用触发关闭与销毁 |
 | `runtime.task.spawn` / `spawnBlocking` | 在对应池创建任务节点并返回 handle 引用；空参数或池为 0 返回空 |
 | `runtime.task.spawnLocal` | 在 async 池创建任务节点并在调用线程上执行首次 `runNode`（`Executor.run` 快速路径）；空参数或 async 池为 0 返回空 |
-| `runtime.task.wake` | 接收 `Waker` 代际 token，校验 generation 后唤醒挂起节点；对已排队/已完成/失效 token 无操作 |
+| `runtime.task.wake` | 通过稳定 WakeSlot 句柄表解析 `Waker` 代际 token；对过期、越界、已完成 token 安全 no-op |
 | `runtime.task.cancel` | 设置协作取消标记并尝试唤醒；已完成或空返回 1，否则返回 0 |
-| `runtime.task.wait` | 等待节点完成；已完成或空参数直接无锁返回，未完成时进入条件变量等待；等待失败返回 1 |
+| `runtime.task.wait` | 等待节点完成；已完成或空参数直接无锁返回，未完成时登记记录并在节点 bucket 内目标唤醒；等待失败返回 1 |
 | `runtime.task.isCompleted` | 无锁查询完成位 |
-| `runtime.task.registerWaiter` | 校验 waiter token 并安装单个等待节点；同一原子协议返回是否已完成，竞争与完成竞争下至多成功一次 |
-| `runtime.task.release` | 释放节点 handle 引用（最后一个引用释放时递增 generation 并归还 slab） |
-| `runtime.task.currentTask` / `currentCancelled` / `currentScheduler` | 查询当前线程正在执行任务的代际 token、取消标记与所属调度器 |
+| `runtime.task.registerWaiter` | 通过 WakeSlot gate 取得 waiter 节点 owner 引用并安装；同一原子协议返回是否已完成，竞争与完成竞争下至多成功一次；无效 token 视为无 waiter |
+| `runtime.task.release` | 释放节点 owner 引用（归零时清除 slot active，等待在途 wake reader 后归还 node slab 与调度器引用） |
+| `runtime.task.currentTask` / `currentCancelled` / `currentScheduler` | 查询当前线程正在执行任务的 WakeSlot 代际 token、取消标记与所属调度器 |

@@ -34,11 +34,12 @@ const schedChunks: ISize = 80
 const schedAsyncIdle: ISize = 88
 const schedBlockIdle: ISize = 96
 const schedLifeMutex: ISize = 128
-const schedWaitMutex: ISize = 192
-const schedWaitCond: ISize = 256
+const schedWaitChunks: ISize = 192
+const schedWaitFree: ISize = 200
+const schedWaitBuckets: ISize = 208
 const schedSize: USize = 320
 
-// Task node layout. State/cancel/refs/waiter/queue link share one line; cold
+// Task node layout. State/cancel/waiter/queue link share one line; cold
 // call and slab metadata follow.
 const nodeState: ISize = 0
 const nodeCancel: ISize = 8
@@ -51,8 +52,47 @@ const nodeScheduler: ISize = 56
 const nodeEntry: ISize = 64
 const nodeContext: ISize = 72
 const nodePoolIndex: ISize = 80
-const nodeGeneration: ISize = 88
+const nodeSlotToken: ISize = 88
+const nodeWaitHead: ISize = 96
 const nodeSize: USize = 128
+
+// Wait records are pooled per scheduler. Each blocking waiter owns one record
+// with a private condition variable; a node's waiter list is protected by a
+// sharded bucket mutex.
+const waitBucketCount: USize = 64
+const waitBucketSize: USize = 64
+const waitRecordFreeNext: ISize = 0
+const waitRecordNodeNext: ISize = 8
+const waitRecordCond: ISize = 16
+const waitRecordSize: USize = 96
+const waitChunkRecords: USize = 16
+const waitChunkHeaderSize: USize = 16
+const waitChunkSize: USize = 1552
+
+// Process-wide wake slot table. Tokens encode slotIndex+1 in the low 32 bits
+// and a 32-bit generation in the high bits. Slot memory persists for process
+// lifetime; inactive/retired slots are safe to probe and never dereference
+// freed node memory.
+const wakeSlotGate: ISize = 0
+const wakeSlotReaders: ISize = 8
+const wakeSlotNode: ISize = 16
+const wakeSlotNextFree: ISize = 24
+const wakeSlotSize: USize = 32
+const wakeSlotsPerChunk: USize = 256
+const wakeMaxChunks: USize = 8192
+const wakeMaxSlots: U64 = 2097152
+const wakeDirectoryBytes: USize = 65536
+const wakeActiveBit: U64 = 2147483648
+const wakePendingBit: U64 = 1073741824
+const wakeOwnersMask: U64 = 1073741823
+const wakeIndexMask: U64 = 4294967295
+const wakeGenShift: U64 = 32
+const wakeGenMax: U64 = 4294967295
+
+static wakeDirectoryWord: U64 = 0
+static wakeChunkCount: U64 = 0
+static wakeFreeHead: U64 = 0
+static wakeTableLock: U64 = 0
 
 // Per-worker scheduling cell layout.
 const workerScheduler: ISize = 0
@@ -439,49 +479,423 @@ fun releaseWorkerRef(sched: CPointer<U8>) {
     }
 }
 
-fun nextGeneration(node: CPointer<U8>) -> U64 {
-    let slot = slotU64(node, nodeGeneration)
-    let current = atomicLoadU64(ptrAsConst(slot))
-    return (current +% 1) & 65535
+fun wakeTableLockAcquire() {
+    let lock = addressOfMut::<U64>(mut wakeTableLock)
+    while true {
+        let update = atomicCompareExchangeU64(lock, 0, 1)
+        if update.0 {
+            return
+        }
+    }
 }
 
-fun nodeToken(node: CPointer<U8>) -> U64 {
-    let generation = atomicLoadU64(ptrAsConst(slotU64(node, nodeGeneration))) & 65535
-    return (pointerToU64(node) << 16) | generation
+fun wakeTableLockRelease() {
+    atomicStoreU64(addressOfMut::<U64>(mut wakeTableLock), 0)
 }
 
-fun tokenPointer(token: U64) -> CPointer<U8> {
-    return pointerFromU64(token >> 16)
+fun wakeDirectoryPointer() -> CPointer<U8> {
+    let word = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut wakeDirectoryWord)))
+    return pointerFromU64(word)
 }
 
-fun tokenMatchesNode(token: U64, node: CPointer<U8>) -> Bool {
-    if token == 0 || isNull::<U8>(node) {
+fun wakeSlotGateSlot(slot: CPointer<U8>) -> CPointer<U64> {
+    return slotU64(slot, wakeSlotGate)
+}
+
+fun wakeSlotReadersSlot(slot: CPointer<U8>) -> CPointer<U64> {
+    return slotU64(slot, wakeSlotReaders)
+}
+
+fun wakeSlotNodeSlot(slot: CPointer<U8>) -> CPointer<U64> {
+    return slotU64(slot, wakeSlotNode)
+}
+
+fun wakeSlotNextFreeSlot(slot: CPointer<U8>) -> CPointer<U64> {
+    return slotU64(slot, wakeSlotNextFree)
+}
+
+fun wakeSlotForIndex(index: USize) -> CPointer<U8> {
+    if (index as U64) >= wakeMaxSlots {
+        return nullPtr::<U8>()
+    }
+    let directory = wakeDirectoryPointer()
+    if isNull::<U8>(directory) {
+        return nullPtr::<U8>()
+    }
+    let chunkIndex = index / wakeSlotsPerChunk
+    if chunkIndex >= wakeMaxChunks {
+        return nullPtr::<U8>()
+    }
+    let chunkWord = atomicLoadU64(ptrAsConst(slotU64(directory, (chunkIndex as ISize) * 8)))
+    if chunkWord == 0 {
+        return nullPtr::<U8>()
+    }
+    let base = pointerFromU64(chunkWord)
+    let offset = (index % wakeSlotsPerChunk) * wakeSlotSize
+    return ptrFromAddr::<U8>((ptrAddr::<U8>(base) as USize) +% offset)
+}
+
+fun wakeSlotFromToken(token: U64) -> CPointer<U8> {
+    let indexPlus = token & wakeIndexMask
+    if indexPlus == 0 || indexPlus > wakeMaxSlots {
+        return nullPtr::<U8>()
+    }
+    return wakeSlotForIndex((indexPlus - 1) as USize)
+}
+
+fun wakeTokenIndex(token: U64) -> USize {
+    return ((token & wakeIndexMask) - 1) as USize
+}
+
+fun pushWakeFreeIndex(index: U64) {
+    let freeHead = addressOfMut::<U64>(mut wakeFreeHead)
+    let slot = wakeSlotForIndex(index as USize)
+    if isNull::<U8>(slot) {
+        return
+    }
+    let indexPlus = index + 1
+    while true {
+        let word = atomicLoadU64(ptrAsConst(freeHead))
+        let tag = word >> wakeGenShift
+        let nextPlus = word & wakeIndexMask
+        atomicStoreU64(wakeSlotNextFreeSlot(slot), nextPlus)
+        let newTag = (tag +% 1) & wakeGenMax
+        let newWord = (newTag << wakeGenShift) | indexPlus
+        let update = atomicCompareExchangeU64(freeHead, word, newWord)
+        if update.0 {
+            return
+        }
+    }
+}
+
+fun popWakeFreeIndex() -> U64 {
+    let freeHead = addressOfMut::<U64>(mut wakeFreeHead)
+    while true {
+        let word = atomicLoadU64(ptrAsConst(freeHead))
+        let indexPlus = word & wakeIndexMask
+        if indexPlus == 0 {
+            return 0
+        }
+        if indexPlus > wakeMaxSlots {
+            return 0
+        }
+        let slot = wakeSlotForIndex((indexPlus - 1) as USize)
+        if isNull::<U8>(slot) {
+            return 0
+        }
+        let nextPlus = atomicLoadU64(ptrAsConst(wakeSlotNextFreeSlot(slot)))
+        let tag = word >> wakeGenShift
+        let newTag = (tag +% 1) & wakeGenMax
+        let newWord = (newTag << wakeGenShift) | nextPlus
+        let update = atomicCompareExchangeU64(freeHead, word, newWord)
+        if update.0 {
+            return indexPlus
+        }
+    }
+    return 0
+}
+
+fun wakeGrowChunkLocked() -> Bool {
+    if isNull::<U8>(wakeDirectoryPointer()) {
+        let directory = allocBytes(wakeDirectoryBytes)
+        if isNull::<U8>(directory) {
+            return false
+        }
+        ptrWriteBytes(directory, 0, wakeDirectoryBytes)
+        atomicStoreU64(addressOfMut::<U64>(mut wakeDirectoryWord), pointerToU64(directory))
+    }
+    let count = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut wakeChunkCount)))
+    if count >= (wakeMaxChunks as U64) {
         return false
     }
-    let generation = atomicLoadU64(ptrAsConst(slotU64(node, nodeGeneration))) & 65535
-    return (token & 65535) == generation
+    let chunk = allocBytes(wakeSlotsPerChunk * wakeSlotSize)
+    if isNull::<U8>(chunk) {
+        return false
+    }
+    ptrWriteBytes(chunk, 0, wakeSlotsPerChunk * wakeSlotSize)
+    let directory = wakeDirectoryPointer()
+    if isNull::<U8>(directory) {
+        freeBytes(chunk)
+        return false
+    }
+    atomicStoreU64(slotU64(directory, (count as ISize) * 8), pointerToU64(chunk))
+    atomicStoreU64(addressOfMut::<U64>(mut wakeChunkCount), count + 1)
+    var i: USize = 0
+    while i < wakeSlotsPerChunk {
+        let index = count * (wakeSlotsPerChunk as U64) + (i as U64)
+        pushWakeFreeIndex(index)
+        i += 1
+    }
+    return true
+}
+
+fun allocateWakeSlot(node: CPointer<U8>) -> U64 {
+    while true {
+        var indexPlus = popWakeFreeIndex()
+        if indexPlus == 0 {
+            wakeTableLockAcquire()
+            let grown = wakeGrowChunkLocked()
+            wakeTableLockRelease()
+            if !grown {
+                return 0
+            }
+            indexPlus = popWakeFreeIndex()
+            if indexPlus == 0 {
+                return 0
+            }
+        }
+        let slot = wakeSlotForIndex((indexPlus - 1) as USize)
+        if isNull::<U8>(slot) {
+            return 0
+        }
+        let gate = atomicLoadU64(ptrAsConst(wakeSlotGateSlot(slot)))
+        let generation = gate >> wakeGenShift
+        if generation >= wakeGenMax {
+            // Retired slots are never reused, preventing generation wrap ABA.
+            continue
+        }
+        let nextGeneration = generation + 1
+        atomicStoreU64(wakeSlotReadersSlot(slot), 0)
+        atomicStoreU64(wakeSlotNodeSlot(slot), pointerToU64(node))
+        atomicStoreU64(wakeSlotGateSlot(slot), (nextGeneration << wakeGenShift) | wakeActiveBit | 2)
+        return (nextGeneration << wakeGenShift) | indexPlus
+    }
+    return 0
+}
+
+fun wakeFinalizeSlot(slot: CPointer<U8>, index: USize) {
+    let gateSlot = wakeSlotGateSlot(slot)
+    while true {
+        let gate = atomicLoadU64(ptrAsConst(gateSlot))
+        if (gate & wakePendingBit) == 0 {
+            return
+        }
+        let newGate = gate & ~wakePendingBit
+        let update = atomicCompareExchangeU64(gateSlot, gate, newGate)
+        if update.0 {
+            let nodeWord = atomicLoadU64(ptrAsConst(wakeSlotNodeSlot(slot)))
+            if nodeWord != 0 {
+                atomicStoreU64(wakeSlotNodeSlot(slot), 0)
+                let node = pointerFromU64(nodeWord)
+                let sched = nodeSched(node)
+                pushFreeNode(sched, node)
+                releaseScheduler(sched)
+            }
+            pushWakeFreeIndex(index as U64)
+            return
+        }
+    }
+}
+
+fun wakeTryFinalizeSlot(slot: CPointer<U8>, index: USize) {
+    if atomicLoadU64(ptrAsConst(wakeSlotReadersSlot(slot))) != 0 {
+        return
+    }
+    wakeFinalizeSlot(slot, index)
+}
+
+fun wakeLeaveReaders(slot: CPointer<U8>, index: USize) {
+    let previous = atomicFetchSubU64(wakeSlotReadersSlot(slot), 1)
+    if previous == 1 {
+        let gate = atomicLoadU64(ptrAsConst(wakeSlotGateSlot(slot)))
+        if (gate & wakePendingBit) != 0 {
+            wakeFinalizeSlot(slot, index)
+        }
+    }
 }
 
 fun releaseNode(node: CPointer<U8>) {
     if isNull::<U8>(node) {
         return
     }
-    let refsSlot = slotU64(node, nodeRefs)
-    let previous = atomicFetchSubU64(refsSlot, 1)
-    if previous != 1 {
+    let token = readU64(node, nodeSlotToken)
+    if token == 0 {
         return
     }
-    atomicStoreU64(slotU64(node, nodeGeneration), nextGeneration(node))
-    let sched = nodeSched(node)
-    pushFreeNode(sched, node)
-    releaseScheduler(sched)
+    let slot = wakeSlotFromToken(token)
+    if isNull::<U8>(slot) {
+        return
+    }
+    let index = wakeTokenIndex(token)
+    let gateSlot = wakeSlotGateSlot(slot)
+    while true {
+        let gate = atomicLoadU64(ptrAsConst(gateSlot))
+        if (gate & wakeActiveBit) == 0 {
+            return
+        }
+        let owners = gate & wakeOwnersMask
+        if owners <= 1 {
+            let newGate = (gate & ~wakeOwnersMask) & ~wakeActiveBit
+            let withPending = newGate | wakePendingBit
+            let update = atomicCompareExchangeU64(gateSlot, gate, withPending)
+            if update.0 {
+                wakeTryFinalizeSlot(slot, index)
+                return
+            }
+        } else {
+            let newGate = gate -% 1
+            let update = atomicCompareExchangeU64(gateSlot, gate, newGate)
+            if update.0 {
+                return
+            }
+        }
+    }
 }
 
-fun retainNode(node: CPointer<U8>) {
-    if isNull::<U8>(node) {
+fun retainNodeByToken(token: U64) -> CPointer<U8> {
+    if token == 0 {
+        return nullPtr::<U8>()
+    }
+    let slot = wakeSlotFromToken(token)
+    if isNull::<U8>(slot) {
+        return nullPtr::<U8>()
+    }
+    let generation = token >> wakeGenShift
+    let gateSlot = wakeSlotGateSlot(slot)
+    while true {
+        let gate = atomicLoadU64(ptrAsConst(gateSlot))
+        if (gate & wakeActiveBit) == 0 || (gate >> wakeGenShift) != generation {
+            return nullPtr::<U8>()
+        }
+        let owners = gate & wakeOwnersMask
+        if owners >= wakeOwnersMask {
+            return nullPtr::<U8>()
+        }
+        let newGate = gate +% 1
+        let update = atomicCompareExchangeU64(gateSlot, gate, newGate)
+        if update.0 {
+            let nodeWord = atomicLoadU64(ptrAsConst(wakeSlotNodeSlot(slot)))
+            if nodeWord == 0 {
+                return nullPtr::<U8>()
+            }
+            return pointerFromU64(nodeWord)
+        }
+    }
+    return nullPtr::<U8>()
+}
+
+fun wakeByToken(token: U64) {
+    if token == 0 {
         return
     }
-    let _ = atomicFetchAddU64(slotU64(node, nodeRefs), 1)
+    let slot = wakeSlotFromToken(token)
+    if isNull::<U8>(slot) {
+        return
+    }
+    let index = wakeTokenIndex(token)
+    let generation = token >> wakeGenShift
+    let _ = atomicFetchAddU64(wakeSlotReadersSlot(slot), 1)
+    let gate = atomicLoadU64(ptrAsConst(wakeSlotGateSlot(slot)))
+    if (gate & wakeActiveBit) != 0 && (gate >> wakeGenShift) == generation {
+        let nodeWord = atomicLoadU64(ptrAsConst(wakeSlotNodeSlot(slot)))
+        if nodeWord != 0 {
+            wakeNode(pointerFromU64(nodeWord))
+        }
+    }
+    wakeLeaveReaders(slot, index)
+}
+
+fun waitBucketIndex(node: CPointer<U8>) -> USize {
+    let poolIndex = readU64(node, nodePoolIndex)
+    return (poolIndex & ((waitBucketCount - 1) as U64)) as USize
+}
+
+fun waitBucketPointer(sched: CPointer<U8>, node: CPointer<U8>) -> CPointer<U8> {
+    let bucketsWord = readU64(sched, schedWaitBuckets)
+    if bucketsWord == 0 {
+        return nullPtr::<U8>()
+    }
+    let base = pointerFromU64(bucketsWord)
+    let offset = (waitBucketIndex(node) * waitBucketSize) as USize
+    return ptrFromAddr::<U8>((ptrAddr::<U8>(base) as USize) +% offset)
+}
+
+fun waitRecordAt(chunk: CPointer<U8>, index: USize) -> CPointer<U8> {
+    let offset = waitChunkHeaderSize +% (index *% waitRecordSize)
+    return ptrFromAddr::<U8>((ptrAddr::<U8>(chunk) as USize) +% offset)
+}
+
+fun waitPoolGrowLocked(sched: CPointer<U8>) -> CPointer<U8> {
+    let chunk = allocBytes(waitChunkSize)
+    if isNull::<U8>(chunk) {
+        return nullPtr::<U8>()
+    }
+    ptrWriteBytes(chunk, 0, waitChunkSize)
+    var index: USize = 0
+    while index < waitChunkRecords {
+        let record = waitRecordAt(chunk, index)
+        if initCondStorage(condOf(record, waitRecordCond)) != syncOk {
+            var undo: USize = 0
+            while undo < index {
+                let previous = waitRecordAt(chunk, undo)
+                let _ = destroyCondStorage(condOf(previous, waitRecordCond))
+                undo += 1
+            }
+            freeBytes(chunk)
+            return nullPtr::<U8>()
+        }
+        index += 1
+    }
+    writeU64(chunk, 0, readU64(sched, schedWaitChunks))
+    writeU64(sched, schedWaitChunks, pointerToU64(chunk))
+    var first: U64 = 0
+    index = 0
+    while index < waitChunkRecords {
+        let record = waitRecordAt(chunk, index)
+        writeU64(record, waitRecordFreeNext, first)
+        first = pointerToU64(record)
+        index += 1
+    }
+    writeU64(sched, schedWaitFree, first)
+    return pointerFromU64(first)
+}
+
+fun acquireWaitRecord(sched: CPointer<U8>) -> CPointer<U8> {
+    let lifeMutex = condOf(sched, schedLifeMutex)
+    if lockMutex(lifeMutex) != syncOk {
+        return nullPtr::<U8>()
+    }
+    var head = readU64(sched, schedWaitFree)
+    if head == 0 {
+        let _ = waitPoolGrowLocked(sched)
+        head = readU64(sched, schedWaitFree)
+    }
+    if head == 0 {
+        let _ = unlockMutex(lifeMutex)
+        return nullPtr::<U8>()
+    }
+    let record = pointerFromU64(head)
+    let next = readU64(record, waitRecordFreeNext)
+    writeU64(sched, schedWaitFree, next)
+    let _ = unlockMutex(lifeMutex)
+    return record
+}
+
+fun returnWaitRecord(sched: CPointer<U8>, record: CPointer<U8>) {
+    let lifeMutex = condOf(sched, schedLifeMutex)
+    if lockMutex(lifeMutex) != syncOk {
+        return
+    }
+    writeU64(record, waitRecordFreeNext, readU64(sched, schedWaitFree))
+    writeU64(sched, schedWaitFree, pointerToU64(record))
+    let _ = unlockMutex(lifeMutex)
+}
+
+fun destroyWaitPool(sched: CPointer<U8>) {
+    var chunk = pointerFromU64(readU64(sched, schedWaitChunks))
+    while !isNull::<U8>(chunk) {
+        let next = pointerFromU64(readU64(chunk, 0))
+        var index: USize = 0
+        while index < waitChunkRecords {
+            let record = waitRecordAt(chunk, index)
+            let _ = destroyCondStorage(condOf(record, waitRecordCond))
+            index += 1
+        }
+        freeBytes(chunk)
+        chunk = next
+    }
+    writeU64(sched, schedWaitChunks, 0)
+    writeU64(sched, schedWaitFree, 0)
 }
 
 fun wakeAllWorkers(sched: CPointer<U8>) {
@@ -548,19 +962,22 @@ fun wakeNode(node: CPointer<U8>) {
 fun completeNode(node: CPointer<U8>) {
     let sched = nodeSched(node)
     atomicStoreU64(slotU64(node, nodeState), nodeCompleted)
-    let waiterId = atomicExchangeU64(slotU64(node, nodeWaiter), 0)
+    let waiterNode = atomicExchangeU64(slotU64(node, nodeWaiter), 0)
     if atomicLoadU64(ptrAsConst(slotU64(node, nodeBlockWaiters))) != 0 {
-        let waitMutex = condOf(sched, schedWaitMutex)
-        if lockMutex(waitMutex) == syncOk {
-            let _ = broadcastCondvar(condOf(sched, schedWaitCond))
-            let _ = unlockMutex(waitMutex)
+        let bucket = waitBucketPointer(sched, node)
+        if !isNull::<U8>(bucket) && lockMutex(bucket) == syncOk {
+            var recordWord = readU64(node, nodeWaitHead)
+            while recordWord != 0 {
+                let record = pointerFromU64(recordWord)
+                let _ = signalCondvar(condOf(record, waitRecordCond))
+                recordWord = readU64(record, waitRecordNodeNext)
+            }
+            let _ = unlockMutex(bucket)
         }
     }
-    if waiterId != 0 {
-        let waiter = tokenPointer(waiterId)
-        if tokenMatchesNode(waiterId, waiter) {
-            wakeNode(waiter)
-        }
+    if waiterNode != 0 {
+        let waiter = pointerFromU64(waiterNode)
+        wakeNode(waiter)
         releaseNode(waiter)
     }
     // Releasing the scheduler-owned run reference may reclaim the node.
@@ -722,8 +1139,20 @@ fun destroyScheduler(sched: CPointer<U8>) {
     }
     destroyWorkerPool(sched, kindAsync)
     destroyWorkerPool(sched, kindBlocking)
-    let _ = destroyCondStorage(condOf(sched, schedWaitCond))
-    let _ = destroyMutexStorage(condOf(sched, schedWaitMutex))
+    destroyWaitPool(sched)
+    let bucketsWord = readU64(sched, schedWaitBuckets)
+    if bucketsWord != 0 {
+        let buckets = pointerFromU64(bucketsWord)
+        var bucketIndex: USize = 0
+        while bucketIndex < waitBucketCount {
+            let bucket = ptrFromAddr::<U8>(
+                (ptrAddr::<U8>(buckets) as USize) +% (bucketIndex *% waitBucketSize),
+            )
+            let _ = destroyMutexStorage(bucket)
+            bucketIndex += 1
+        }
+        freeBytes(buckets)
+    }
     let _ = destroyMutexStorage(condOf(sched, schedLifeMutex))
     freeBytes(sched)
 }
@@ -787,28 +1216,48 @@ fun initSchedulerStorage(asyncWorkers: USize, blockingWorkers: USize) -> CPointe
         freeBytes(sched)
         return nullPtr::<U8>()
     }
-    if initMutexStorage(condOf(sched, schedWaitMutex)) != syncOk {
-        let _ = destroyMutexStorage(condOf(sched, schedLifeMutex))
-        freeBytes(sched)
-        return nullPtr::<U8>()
-    }
-    if initCondStorage(condOf(sched, schedWaitCond)) != syncOk {
-        let _ = destroyMutexStorage(condOf(sched, schedWaitMutex))
-        let _ = destroyMutexStorage(condOf(sched, schedLifeMutex))
-        freeBytes(sched)
-        return nullPtr::<U8>()
-    }
     let chunks = allocBytes(poolChunksArraySize)
     if isNull::<U8>(chunks) {
-        let _ = destroyCondStorage(condOf(sched, schedWaitCond))
-        let _ = destroyMutexStorage(condOf(sched, schedWaitMutex))
         let _ = destroyMutexStorage(condOf(sched, schedLifeMutex))
         freeBytes(sched)
         return nullPtr::<U8>()
     }
     ptrWriteBytes(chunks, 0, poolChunksArraySize)
+    let buckets = allocBytes(waitBucketCount * waitBucketSize)
+    if isNull::<U8>(buckets) {
+        freeBytes(chunks)
+        let _ = destroyMutexStorage(condOf(sched, schedLifeMutex))
+        freeBytes(sched)
+        return nullPtr::<U8>()
+    }
+    ptrWriteBytes(buckets, 0, waitBucketCount * waitBucketSize)
+    var bucketIndex: USize = 0
+    while bucketIndex < waitBucketCount {
+        let bucket = ptrFromAddr::<U8>(
+            (ptrAddr::<U8>(buckets) as USize) +% (bucketIndex *% waitBucketSize),
+        )
+        if initMutexStorage(bucket) != syncOk {
+            var undo: USize = 0
+            while undo < bucketIndex {
+                let previous = ptrFromAddr::<U8>(
+                    (ptrAddr::<U8>(buckets) as USize) +% (undo *% waitBucketSize),
+                )
+                let _ = destroyMutexStorage(previous)
+                undo += 1
+            }
+            freeBytes(buckets)
+            freeBytes(chunks)
+            let _ = destroyMutexStorage(condOf(sched, schedLifeMutex))
+            freeBytes(sched)
+            return nullPtr::<U8>()
+        }
+        bucketIndex += 1
+    }
     writeU64(sched, schedChunks, pointerToU64(chunks))
     writeU64(sched, schedFreeList, 0)
+    writeU64(sched, schedWaitBuckets, pointerToU64(buckets))
+    writeU64(sched, schedWaitChunks, 0)
+    writeU64(sched, schedWaitFree, 0)
     writeU64(sched, schedRefs, 1)
     writeU64(sched, schedShutdown, 0)
     // The creator holds one setup reference until workers are fully started.
@@ -904,17 +1353,23 @@ fun createNode(
     if isNull::<U8>(node) {
         return nullPtr::<U8>()
     }
+    let token = allocateWakeSlot(node)
+    if token == 0 {
+        pushFreeNode(sched, node)
+        return nullPtr::<U8>()
+    }
     writeU64(node, nodeNext, 0)
     writeU64(node, nodeScheduler, pointerToU64(sched))
     writeU64(node, nodeEntry, pointerToU64(entryPointer))
     writeU64(node, nodeContext, pointerToU64(context))
     writeU64(node, nodeState, nodeQueued)
     writeU64(node, nodeCancel, 0)
-    writeU64(node, nodeRefs, 2)
+    writeU64(node, nodeRefs, 0)
     writeU64(node, nodeWaiter, 0)
     writeU64(node, nodeBlockWaiters, 0)
     writeU64(node, nodeKind, kind)
-    atomicStoreU64(slotU64(node, nodeGeneration), nextGeneration(node))
+    writeU64(node, nodeSlotToken, token)
+    writeU64(node, nodeWaitHead, 0)
     let _ = atomicFetchAddU64(slotU64(sched, schedRefs), 1)
     return node
 }
@@ -984,13 +1439,7 @@ pub fun taskCurrentScheduler() -> CPointer<U8> {
 @Export("runtime.task.wake")
 @Abi(C)
 pub fun taskWake(token: U64) {
-    if token == 0 {
-        return
-    }
-    let node = tokenPointer(token)
-    if tokenMatchesNode(token, node) {
-        wakeNode(node)
-    }
+    wakeByToken(token)
 }
 
 @Export("runtime.task.cancel")
@@ -1017,22 +1466,53 @@ pub fun taskWait(task: CPointer<U8>) -> I32 {
         return 0
     }
     let sched = nodeSched(task)
-    let waitMutex = condOf(sched, schedWaitMutex)
-    let waitCond = condOf(sched, schedWaitCond)
-    if lockMutex(waitMutex) != syncOk {
+    let bucket = waitBucketPointer(sched, task)
+    if isNull::<U8>(bucket) {
         return 1
     }
+    let record = acquireWaitRecord(sched)
+    if isNull::<U8>(record) {
+        return 1
+    }
+    if lockMutex(bucket) != syncOk {
+        returnWaitRecord(sched, record)
+        return 1
+    }
+    if (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) != 0 {
+        let _ = unlockMutex(bucket)
+        returnWaitRecord(sched, record)
+        return 0
+    }
+    writeU64(record, waitRecordNodeNext, readU64(task, nodeWaitHead))
+    writeU64(task, nodeWaitHead, pointerToU64(record))
     let waitersSlot = slotU64(task, nodeBlockWaiters)
     let _ = atomicFetchAddU64(waitersSlot, 1)
     var waitFailed = false
     while (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) == 0 {
-        if waitCondvar(waitCond, waitMutex) != syncOk {
+        if waitCondvar(condOf(record, waitRecordCond), bucket) != syncOk {
             waitFailed = true
             break
         }
     }
     let _ = atomicFetchSubU64(waitersSlot, 1)
-    let _ = unlockMutex(waitMutex)
+    var previous: U64 = 0
+    var current = readU64(task, nodeWaitHead)
+    let target = pointerToU64(record)
+    while current != 0 {
+        if current == target {
+            let next = readU64(pointerFromU64(current), waitRecordNodeNext)
+            if previous == 0 {
+                writeU64(task, nodeWaitHead, next)
+            } else {
+                writeU64(pointerFromU64(previous), waitRecordNodeNext, next)
+            }
+            break
+        }
+        previous = current
+        current = readU64(pointerFromU64(current), waitRecordNodeNext)
+    }
+    let _ = unlockMutex(bucket)
+    returnWaitRecord(sched, record)
     if waitFailed &&
         (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) == 0 {
         return 1
@@ -1059,16 +1539,10 @@ pub fun taskRegisterWaiter(task: CPointer<U8>, waiterId: U64) -> I32 {
         return 1
     }
     var waiterNode = nullPtr::<U8>()
-    var targetId = waiterId
     if waiterId != 0 {
-        let candidate = tokenPointer(waiterId)
-        if tokenMatchesNode(waiterId, candidate) {
-            waiterNode = candidate
-            retainNode(waiterNode)
-        } else {
-            targetId = 0
-        }
+        waiterNode = retainNodeByToken(waiterId)
     }
+    let targetWord: U64 = if isNull::<U8>(waiterNode) { 0 } else { pointerToU64(waiterNode) }
     let waiterSlot = slotU64(task, nodeWaiter)
     let stateSlot = slotU64(task, nodeState)
     if (atomicLoadU64(ptrAsConst(stateSlot)) & nodeCompleted) != 0 {
@@ -1078,19 +1552,19 @@ pub fun taskRegisterWaiter(task: CPointer<U8>, waiterId: U64) -> I32 {
     var previous: U64 = 0
     while true {
         let current = atomicLoadU64(ptrAsConst(waiterSlot))
-        let update = atomicCompareExchangeU64(waiterSlot, current, targetId)
+        let update = atomicCompareExchangeU64(waiterSlot, current, targetWord)
         if update.0 {
             previous = current
             break
         }
     }
     if previous != 0 {
-        releaseNode(tokenPointer(previous))
+        releaseNode(pointerFromU64(previous))
     }
     if (atomicLoadU64(ptrAsConst(stateSlot)) & nodeCompleted) != 0 {
         // Completion may have exchanged the slot first; only the winner of this
         // CAS owns the retained reference.
-        let claimed = atomicCompareExchangeU64(waiterSlot, targetId, 0)
+        let claimed = atomicCompareExchangeU64(waiterSlot, targetWord, 0)
         if claimed.0 {
             releaseNode(waiterNode)
         }
@@ -1112,7 +1586,7 @@ pub fun taskCurrentTask() -> U64 {
     if isNull::<U8>(current) {
         return 0
     }
-    return nodeToken(current)
+    return readU64(current, nodeSlotToken)
 }
 
 @Export("runtime.task.currentCancelled")

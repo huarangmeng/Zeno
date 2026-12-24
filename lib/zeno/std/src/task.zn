@@ -7,10 +7,10 @@ use core.ffi.{CFunction, CPointer}
 use core.future.{Context, Future, Poll, Waker}
 use core.mem.{alignOf, offsetOf, sizeOf, swap}
 use core.raw.{
-    atomicFetchSubU64, isNull, nullPtr, ptrAddr, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut,
-    ptrWrite,
+    atomicCompareExchangeU64, atomicExchangeU64, atomicFetchAddU64, atomicFetchSubU64,
+    atomicLoadU64, atomicStoreU64, isNull, nullPtr, ptrAddr, ptrAsConst, ptrByteAdd, ptrCast,
+    ptrFromAddr, ptrReadMut, ptrWrite,
 }
-use std.sync.{Mutex, MutexGuard}
 
 @Export("runtime.task.runtimeCreate") @May(Alloc, Sync, State, Block) @NoPanic
 trust extern "C" fun hostRuntimeCreate(asyncWorkers: USize, blockingWorkers: USize) -> CPointer<U8>
@@ -102,28 +102,58 @@ pub copy enum TaskError {
     Cancelled
 }
 
-struct ScopeQueue<T> {
-    tasks: Vec<Option<Task<T>>>
-    completed: Vec<USize>
-    head: USize
+const scopeSlotStateOff: USize = 0
+const scopeSlotNextOff: USize = 8
+const scopeSlotIndexOff: USize = 16
+const scopeSlotSize: USize = 32
+const scopeSlotsPerChunk: USize = 64
+
+const scopeSlotPublished: U64 = 1
+const scopeSlotCompleted: U64 = 2
+const scopeSlotQueued: U64 = 4
+const scopeSlotDelivered: U64 = 8
+
+struct ScopeSlotNode {
+    state: U64
+    next: U64
+    index: U64
+    padding: U64
+}
+
+struct ScopeCompletionState {
+    tail: U64
+    head: U64
     waiter: U64
-    remaining: USize
+    remaining: U64
+    liveJobs: U64
+    slotHighWater: U64
+    allocChunk: U64
+    allocOffset: U64
+    chunksHead: U64
+    chunkTail: U64
+    sentinel: ScopeSlotNode
+}
+
+struct ScopeChunkHeader {
+    allocation: Allocation
+    next: U64
 }
 
 /// Explicit structured scope collecting child tasks and completion order within an async task.
 pub view struct Scope<T> {
-    reserved: Shared<Mutex<ScopeQueue<T>>>
+    reserved: Shared<ScopeCompletionState>
+    tasks: Vec<Option<Task<T>>>
 }
 
-struct NextFuture<T> {
-    state: Shared<Mutex<ScopeQueue<T>>>
+struct NextFuture {
+    state: Shared<ScopeCompletionState>
     waiter: U64
 }
 
 struct AsyncJobPayload<T, F> {
     future: Option<F>
-    group: Option<Shared<Mutex<ScopeQueue<T>>>>
-    groupIndex: USize
+    group: Option<Shared<ScopeCompletionState>>
+    groupSlot: CPointer<U8>
 }
 
 struct BlockingJobPayload<F> {
@@ -233,16 +263,16 @@ fun asyncFutureSlot<T, F>(payload: CPointer<U8>) -> CPointer<Option<F>> {
     return trust { ptrFromAddr::<Option<F>>(ptrAddr::<U8>(payload) +% offset) }
 }
 
-fun asyncGroupSlot<T, F>(payload: CPointer<U8>) -> CPointer<Option<Shared<Mutex<ScopeQueue<T>>>>> {
+fun asyncGroupSlot<T, F>(payload: CPointer<U8>) -> CPointer<Option<Shared<ScopeCompletionState>>> {
     let offset = offsetOf::<AsyncJobPayload<T, F>>("group") as USize
     return trust {
-        ptrFromAddr::<Option<Shared<Mutex<ScopeQueue<T>>>>>(ptrAddr::<U8>(payload) +% offset)
+        ptrFromAddr::<Option<Shared<ScopeCompletionState>>>(ptrAddr::<U8>(payload) +% offset)
     }
 }
 
-fun asyncGroupIndexSlot<T, F>(payload: CPointer<U8>) -> CPointer<USize> {
-    let offset = offsetOf::<AsyncJobPayload<T, F>>("groupIndex") as USize
-    return trust { ptrFromAddr::<USize>(ptrAddr::<U8>(payload) +% offset) }
+fun asyncGroupSlotPointer<T, F>(payload: CPointer<U8>) -> CPointer<CPointer<U8>> {
+    let offset = offsetOf::<AsyncJobPayload<T, F>>("groupSlot") as USize
+    return trust { ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(payload) +% offset) }
 }
 
 fun blockingJobSlot<F>(payload: CPointer<U8>) -> CPointer<Option<F>> {
@@ -250,31 +280,341 @@ fun blockingJobSlot<F>(payload: CPointer<U8>) -> CPointer<Option<F>> {
     return trust { ptrFromAddr::<Option<F>>(ptrAddr::<U8>(payload) +% offset) }
 }
 
-fun enqueueGroupCompletion<T>(group: Shared<Mutex<ScopeQueue<T>>>, index: USize) {
-    var waiter: U64 = 0
-    if true {
-        var guard = group.lock()
-        guard.value.completed.push(index)
-        waiter = guard.value.waiter
-        MutexGuard.unlock(move guard)
+fun pointerFromU64(value: U64) -> CPointer<U8> {
+    return trust { ptrFromAddr::<U8>(value as USize) }
+}
+
+fun pointerToU64(pointer: CPointer<U8>) -> U64 {
+    return ptrAddr::<U8>(pointer) as U64
+}
+
+fun scopeWordSlot(base: CPointer<U8>, offset: USize) -> CPointer<U64> {
+    return trust { ptrCast::<U8, U64>(ptrByteAdd(base, offset as ISize)) }
+}
+
+fun scopeLoadWord(base: CPointer<U8>, offset: USize) -> U64 {
+    return atomicLoadU64(ptrAsConst(scopeWordSlot(base, offset)))
+}
+
+fun scopeStoreWord(base: CPointer<U8>, offset: USize, value: U64) {
+    atomicStoreU64(scopeWordSlot(base, offset), value)
+}
+
+fun scopeReadWord(base: CPointer<U8>, offset: USize) -> U64 {
+    return trust { ptrReadMut::<U64>(scopeWordSlot(base, offset)) }
+}
+
+fun scopeWriteWord(base: CPointer<U8>, offset: USize, value: U64) {
+    trust { ptrWrite::<U64>(scopeWordSlot(base, offset), value) }
+}
+
+fun scopeTailWord(state: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(state, offsetOf::<ScopeCompletionState>("tail") as USize)
+}
+
+fun scopeHeadWord(state: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(state, offsetOf::<ScopeCompletionState>("head") as USize)
+}
+
+fun scopeWaiterWord(state: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(state, offsetOf::<ScopeCompletionState>("waiter") as USize)
+}
+
+fun scopeRemainingWord(state: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(state, offsetOf::<ScopeCompletionState>("remaining") as USize)
+}
+
+fun scopeLiveJobsWord(state: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(state, offsetOf::<ScopeCompletionState>("liveJobs") as USize)
+}
+
+fun scopeSlotStateWord(slot: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(slot, offsetOf::<ScopeSlotNode>("state") as USize)
+}
+
+fun scopeSlotNextWord(slot: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(slot, offsetOf::<ScopeSlotNode>("next") as USize)
+}
+
+fun scopeSlotIndexWord(slot: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(slot, offsetOf::<ScopeSlotNode>("index") as USize)
+}
+
+fun scopeSentinelPointer(state: CPointer<U8>) -> CPointer<U8> {
+    let offset = offsetOf::<ScopeCompletionState>("sentinel") as USize
+    return ptrFromAddr::<U8>((ptrAddr::<U8>(state) as USize) +% offset)
+}
+
+fun scopeChunkNextWord(chunk: CPointer<U8>) -> CPointer<U64> {
+    return scopeWordSlot(chunk, offsetOf::<ScopeChunkHeader>("next") as USize)
+}
+
+fun scopeChunkSlotsOffset() -> USize {
+    return alignUpCell(sizeOf::<ScopeChunkHeader>(), 16)
+}
+
+fun scopeChunkLayoutSize() -> USize {
+    return scopeChunkSlotsOffset() +% (scopeSlotsPerChunk *% scopeSlotSize)
+}
+
+fun scopeInitializeState(state: CPointer<U8>) {
+    let sentinel = scopeSentinelPointer(state)
+    scopeWriteWord(sentinel, offsetOf::<ScopeSlotNode>("state") as USize, 0)
+    scopeWriteWord(sentinel, offsetOf::<ScopeSlotNode>("next") as USize, 0)
+    scopeWriteWord(sentinel, offsetOf::<ScopeSlotNode>("index") as USize, 0)
+    scopeWriteWord(sentinel, offsetOf::<ScopeSlotNode>("padding") as USize, 0)
+    let token = ptrAddr::<U8>(sentinel) as U64
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("tail") as USize, token)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("head") as USize, token)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("waiter") as USize, 0)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("remaining") as USize, 0)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("liveJobs") as USize, 0)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("slotHighWater") as USize, 0)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("allocChunk") as USize, 0)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("allocOffset") as USize, 0)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("chunksHead") as USize, 0)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("chunkTail") as USize, 0)
+}
+
+fun scopeAllocateChunk(state: CPointer<U8>) -> CPointer<U8> {
+    let layout = Layout { size: scopeChunkLayoutSize(), align: 16 }
+    var allocator = GlobalAllocator {}
+    let block: Allocation = match allocator.allocate(layout) {
+        Ok(allocated) => move allocated,
+        Err(_) => { return nullPtr::<U8>() }
     }
+    let address = block.address()
+    let chunk: CPointer<U8> = trust { ptrFromAddr::<U8>(address) }
+    let headerPointer: CPointer<ScopeChunkHeader> = trust {
+        ptrCast::<U8, ScopeChunkHeader>(chunk)
+    }
+    let header = ScopeChunkHeader { allocation: move block, next: 0 }
+    trust { ptrWrite(headerPointer, move header) }
+    let tailWord = scopeReadWord(state, offsetOf::<ScopeCompletionState>("chunkTail") as USize)
+    if tailWord == 0 {
+        scopeWriteWord(state, offsetOf::<ScopeCompletionState>("chunksHead") as USize, pointerToU64(chunk))
+        scopeWriteWord(state, offsetOf::<ScopeCompletionState>("chunkTail") as USize, pointerToU64(chunk))
+    } else {
+        let tailChunk = pointerFromU64(tailWord)
+        scopeWriteWord(tailChunk, offsetOf::<ScopeChunkHeader>("next") as USize, pointerToU64(chunk))
+        scopeWriteWord(state, offsetOf::<ScopeCompletionState>("chunkTail") as USize, pointerToU64(chunk))
+    }
+    return chunk
+}
+
+fun scopeAllocateSlot(state: CPointer<U8>) -> CPointer<U8> {
+    var chunk = pointerFromU64(
+        scopeReadWord(state, offsetOf::<ScopeCompletionState>("allocChunk") as USize),
+    )
+    var offset = scopeReadWord(
+        state,
+        offsetOf::<ScopeCompletionState>("allocOffset") as USize,
+    ) as USize
+    if isNull::<U8>(chunk) || offset >= scopeSlotsPerChunk {
+        var nextChunk = nullPtr::<U8>()
+        if !isNull::<U8>(chunk) {
+            let nextWord = scopeReadWord(chunk, offsetOf::<ScopeChunkHeader>("next") as USize)
+            if nextWord != 0 {
+                nextChunk = pointerFromU64(nextWord)
+            }
+        }
+        if isNull::<U8>(nextChunk) {
+            let created = scopeAllocateChunk(state)
+            if isNull::<U8>(created) {
+                return nullPtr::<U8>()
+            }
+            chunk = created
+        } else {
+            chunk = nextChunk
+        }
+        offset = 0
+        scopeWriteWord(
+            state,
+            offsetOf::<ScopeCompletionState>("allocChunk") as USize,
+            pointerToU64(chunk),
+        )
+    }
+    let slotsBase = (ptrAddr::<U8>(chunk) as USize) +% scopeChunkSlotsOffset()
+    let slot = ptrFromAddr::<U8>(slotsBase +% (offset *% scopeSlotSize))
+    scopeWriteWord(slot, offsetOf::<ScopeSlotNode>("state") as USize, 0)
+    scopeWriteWord(slot, offsetOf::<ScopeSlotNode>("next") as USize, 0)
+    let index = scopeReadWord(
+        state,
+        offsetOf::<ScopeCompletionState>("slotHighWater") as USize,
+    )
+    scopeWriteWord(slot, offsetOf::<ScopeSlotNode>("index") as USize, index)
+    scopeWriteWord(
+        state,
+        offsetOf::<ScopeCompletionState>("slotHighWater") as USize,
+        index + 1,
+    )
+    scopeWriteWord(
+        state,
+        offsetOf::<ScopeCompletionState>("allocOffset") as USize,
+        (offset + 1) as U64,
+    )
+    return slot
+}
+
+fun scopeQueuePush(state: CPointer<U8>, slot: CPointer<U8>) {
+    atomicStoreU64(scopeSlotNextWord(slot), 0)
+    let token = ptrAddr::<U8>(slot) as U64
+    let previous = atomicExchangeU64(scopeTailWord(state), token)
+    if previous != 0 {
+        let previousNode = ptrFromAddr::<U8>(previous as USize)
+        atomicStoreU64(scopeSlotNextWord(previousNode), token)
+    }
+}
+
+fun scopeQueuePop(state: CPointer<U8>) -> CPointer<U8> {
+    let headWord = scopeReadWord(state, offsetOf::<ScopeCompletionState>("head") as USize)
+    if headWord == 0 {
+        return nullPtr::<U8>()
+    }
+    let head = ptrFromAddr::<U8>(headWord as USize)
+    let nextWord = atomicLoadU64(ptrAsConst(scopeSlotNextWord(head)))
+    if nextWord == 0 {
+        return nullPtr::<U8>()
+    }
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("head") as USize, nextWord)
+    return ptrFromAddr::<U8>(nextWord as USize)
+}
+
+fun scopeWakeWaiter(state: CPointer<U8>) {
+    let waiter = atomicExchangeU64(scopeWaiterWord(state), 0)
     if waiter != 0 {
         Waker.fromId(waiter).wake()
     }
 }
 
+fun scopeSlotAddBit(slot: CPointer<U8>, bit: U64) {
+    let stateSlot = scopeSlotStateWord(slot)
+    while true {
+        let current = atomicLoadU64(ptrAsConst(stateSlot))
+        if (current & bit) != 0 {
+            return
+        }
+        let next = current | bit
+        let update = atomicCompareExchangeU64(stateSlot, current, next)
+        if update.0 {
+            return
+        }
+    }
+}
+
+fun scopeTryClaimQueue(state: CPointer<U8>, slot: CPointer<U8>) {
+    let stateSlot = scopeSlotStateWord(slot)
+    let required = scopeSlotPublished | scopeSlotCompleted
+    while true {
+        let current = atomicLoadU64(ptrAsConst(stateSlot))
+        if (current & scopeSlotQueued) != 0 {
+            return
+        }
+        if (current & required) != required {
+            return
+        }
+        let next = current | scopeSlotQueued
+        let update = atomicCompareExchangeU64(stateSlot, current, next)
+        if update.0 {
+            scopeQueuePush(state, slot)
+            scopeWakeWaiter(state)
+            return
+        }
+    }
+}
+
+fun scopeTryReset(state: CPointer<U8>) -> Bool {
+    if atomicLoadU64(ptrAsConst(scopeRemainingWord(state))) != 0 {
+        return false
+    }
+    if atomicLoadU64(ptrAsConst(scopeLiveJobsWord(state))) != 0 {
+        return false
+    }
+    if atomicLoadU64(ptrAsConst(scopeWaiterWord(state))) != 0 {
+        return false
+    }
+    let sentinel = scopeSentinelPointer(state)
+    scopeWriteWord(sentinel, offsetOf::<ScopeSlotNode>("next") as USize, 0)
+    let token = ptrAddr::<U8>(sentinel) as U64
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("head") as USize, token)
+    scopeStoreWord(state, offsetOf::<ScopeCompletionState>("tail") as USize, token)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("slotHighWater") as USize, 0)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("allocOffset") as USize, 0)
+    let chunksHead = scopeReadWord(state, offsetOf::<ScopeCompletionState>("chunksHead") as USize)
+    scopeWriteWord(state, offsetOf::<ScopeCompletionState>("allocChunk") as USize, chunksHead)
+    return true
+}
+
+fun scopeSlotIndex(slot: CPointer<U8>) -> USize {
+    return scopeReadWord(slot, offsetOf::<ScopeSlotNode>("index") as USize) as USize
+}
+
+fun scopeClearWaiterIf(state: CPointer<U8>, token: U64) {
+    if token == 0 {
+        return
+    }
+    let waiterWord = scopeWaiterWord(state)
+    while true {
+        let current = atomicLoadU64(ptrAsConst(waiterWord))
+        if current != token {
+            return
+        }
+        let update = atomicCompareExchangeU64(waiterWord, current, 0)
+        if update.0 {
+            return
+        }
+    }
+}
+
+impl ScopeCompletionState {
+    destroy {
+        var chunkWord = self.chunksHead
+        while chunkWord != 0 {
+            let chunk = ptrFromAddr::<U8>(chunkWord as USize)
+            let nextWord = scopeReadWord(chunk, offsetOf::<ScopeChunkHeader>("next") as USize)
+            let headerPointer: CPointer<ScopeChunkHeader> = trust {
+                ptrCast::<U8, ScopeChunkHeader>(chunk)
+            }
+            let header: ScopeChunkHeader = trust { ptrReadMut::<ScopeChunkHeader>(headerPointer) }
+            let ScopeChunkHeader { allocation: block, next: _ } = move header
+            let _ = block
+            chunkWord = nextWord
+        }
+    }
+}
+
+fun scopeFinishJob(
+    state: CPointer<U8>,
+    slot: CPointer<U8>,
+) {
+    scopeSlotAddBit(slot, scopeSlotCompleted)
+    scopeTryClaimQueue(state, slot)
+    let _ = atomicFetchSubU64(scopeLiveJobsWord(state), 1)
+}
+
 fun finishJob<T>(
     cell: CPointer<U8>,
-    move group: Option<Shared<Mutex<ScopeQueue<T>>>>,
-    groupIndex: USize,
+    move group: Option<Shared<ScopeCompletionState>>,
+    groupSlot: CPointer<U8>,
     move outcome: Result<T, TaskError>,
 ) {
     storeCellResult::<T>(cell, move outcome)
     match move group {
-        Some(queue) => { enqueueGroupCompletion::<T>(move queue, groupIndex) }
-        None => {}
+        Some(state) => {
+            let statePtr: CPointer<U8> = trust {
+                ptrCast::<ScopeCompletionState, U8>(state.dataPointer())
+            }
+            if !isNull::<U8>(groupSlot) {
+                scopeFinishJob(statePtr, groupSlot)
+            } else {
+                let _ = atomicFetchSubU64(scopeLiveJobsWord(statePtr), 1)
+            }
+            releaseTaskCell::<T>(cell)
+        }
+        None => {
+            releaseTaskCell::<T>(cell)
+        }
     }
-    releaseTaskCell::<T>(cell)
 }
 
 fun finishBlockingJob<T>(
@@ -290,13 +630,13 @@ fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context:
     let cell = taskCellFromPayload::<T, AsyncJobPayload<T, F>>(context)
     let futureSlot = asyncFutureSlot::<T, F>(context)
     let groupSlot = asyncGroupSlot::<T, F>(context)
-    let indexSlot = asyncGroupIndexSlot::<T, F>(context)
+    let groupSlotPointerField = asyncGroupSlotPointer::<T, F>(context)
+    let groupSlotPtr: CPointer<U8> = trust { ptrReadMut::<CPointer<U8>>(groupSlotPointerField) }
     let future: Option<F> = trust { ptrReadMut::<Option<F>>(futureSlot) }
     if isCancellationRequested() {
-        let group: Option<Shared<Mutex<ScopeQueue<T>>>> = trust { ptrReadMut(groupSlot) }
-        let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
+        let group: Option<Shared<ScopeCompletionState>> = trust { ptrReadMut(groupSlot) }
         let outcome: Result<T, TaskError> = Err(TaskError.Cancelled)
-        finishJob::<T>(cell, move group, index, move outcome)
+        finishJob::<T>(cell, move group, groupSlotPtr, move outcome)
         return 1
     }
     match move future {
@@ -306,27 +646,25 @@ fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context:
             var cx = Context.withWaker(Waker.fromId(taskId))
             match fut.poll(mut cx) {
                 .Ready(value) => {
-                    let group: Option<Shared<Mutex<ScopeQueue<T>>>> = trust {
+                    let group: Option<Shared<ScopeCompletionState>> = trust {
                         ptrReadMut(groupSlot)
                     }
-                    let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
                     if isCancellationRequested() {
                         let outcome: Result<T, TaskError> = Err(TaskError.Cancelled)
-                        finishJob::<T>(cell, move group, index, move outcome)
+                        finishJob::<T>(cell, move group, groupSlotPtr, move outcome)
                         return 1
                     }
                     let outcome: Result<T, TaskError> = Ok(move value)
-                    finishJob::<T>(cell, move group, index, move outcome)
+                    finishJob::<T>(cell, move group, groupSlotPtr, move outcome)
                     return 1
                 }
                 .Pending => {
                     if isCancellationRequested() {
-                        let group: Option<Shared<Mutex<ScopeQueue<T>>>> = trust {
+                        let group: Option<Shared<ScopeCompletionState>> = trust {
                             ptrReadMut(groupSlot)
                         }
-                        let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
                         let outcome: Result<T, TaskError> = Err(TaskError.Cancelled)
-                        finishJob::<T>(cell, move group, index, move outcome)
+                        finishJob::<T>(cell, move group, groupSlotPtr, move outcome)
                         return 1
                     }
                     let nextFuture: Option<F> = Some(move fut)
@@ -336,10 +674,9 @@ fun asyncJobEntry<T: Send + Escapable, F: Future<T> + Send + Escapable>(context:
             }
         }
         None => {
-            let group: Option<Shared<Mutex<ScopeQueue<T>>>> = trust { ptrReadMut(groupSlot) }
-            let index: USize = trust { ptrReadMut::<USize>(indexSlot) }
+            let group: Option<Shared<ScopeCompletionState>> = trust { ptrReadMut(groupSlot) }
             let outcome: Result<T, TaskError> = Err(TaskError.Cancelled)
-            finishJob::<T>(cell, move group, index, move outcome)
+            finishJob::<T>(cell, move group, groupSlotPtr, move outcome)
             return 1
         }
     }
@@ -373,8 +710,8 @@ fun blockingJobEntry<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapab
 fun spawnFutureInternal<T: Send + Escapable, F: Future<T> + Send + Escapable>(
     scheduler: CPointer<U8>,
     move future: F,
-    move group: Option<Shared<Mutex<ScopeQueue<T>>>>,
-    groupIndex: USize,
+    move group: Option<Shared<ScopeCompletionState>>,
+    groupSlot: CPointer<U8>,
     useBlockingPool: Bool,
     localAsync: Bool,
 ) -> Result<Task<T>, TaskError> {
@@ -408,7 +745,7 @@ fun spawnFutureInternal<T: Send + Escapable, F: Future<T> + Send + Escapable>(
     let payloadValue = AsyncJobPayload<T, F> {
         future: move futureSlot,
         group: move group,
-        groupIndex: groupIndex,
+        groupSlot: groupSlot,
     }
     trust { ptrWrite(payloadPointer, move payloadValue) }
     let entry = asyncJobEntry::<T, F> as CFunction<fun(CPointer<U8>) -> I32>
@@ -423,8 +760,8 @@ fun spawnFutureInternal<T: Send + Escapable, F: Future<T> + Send + Escapable>(
     if isNull::<U8>(node) {
         if true {
             let failedFuture: Option<F> = trust { ptrReadMut::<Option<F>>(asyncFutureSlot::<T, F>(payload)) }
-            let failedGroup: Option<Shared<Mutex<ScopeQueue<T>>>> = trust {
-                ptrReadMut::<Option<Shared<Mutex<ScopeQueue<T>>>>>(asyncGroupSlot::<T, F>(payload))
+            let failedGroup: Option<Shared<ScopeCompletionState>> = trust {
+                ptrReadMut::<Option<Shared<ScopeCompletionState>>>(asyncGroupSlot::<T, F>(payload))
             }
             let _ = failedFuture
             let _ = failedGroup
@@ -496,8 +833,8 @@ pub fun spawn<T: Send + Escapable, F: Future<T> + Send + Escapable>(move future:
     if isNull::<U8>(scheduler) {
         return emptyTask::<T>()
     }
-    let noGroup: Option<Shared<Mutex<ScopeQueue<T>>>> = None
-    match spawnFutureInternal::<T, F>(scheduler, move future, move noGroup, 0, false, false) {
+    let noGroup: Option<Shared<ScopeCompletionState>> = None
+    match spawnFutureInternal::<T, F>(scheduler, move future, move noGroup, nullPtr::<U8>(), false, false) {
         Ok(task) => return move task,
         Err(_) => return emptyTask::<T>(),
     }
@@ -551,12 +888,12 @@ impl Executor {
     pub fun run<T: Send + Escapable, F: Future<T> + Send + Escapable>(self, move future: F) -> Result<T, TaskError> {
         let scheduler = self.reserved.scheduler
         let useBlockingPool = self.reserved.asyncWorkers == 0
-        let noGroup: Option<Shared<Mutex<ScopeQueue<T>>>> = None
+        let noGroup: Option<Shared<ScopeCompletionState>> = None
         let task: Task<T> = match spawnFutureInternal::<T, F>(
             scheduler,
             move future,
             move noGroup,
-            0,
+            nullPtr::<U8>(),
             useBlockingPool,
             !useBlockingPool,
         ) {
@@ -624,121 +961,148 @@ pub fun isCancellationRequested() -> Bool {
     return trust { hostTaskCurrentCancelled() != 0 }
 }
 
-impl<T> NextFuture<T> {
+fun scopePopDeliveredIndex(state: CPointer<U8>) -> Option<USize> {
+    let slot = scopeQueuePop(state)
+    if isNull::<U8>(slot) {
+        return None
+    }
+    let index = scopeSlotIndex(slot)
+    scopeSlotAddBit(slot, scopeSlotDelivered)
+    let remaining = atomicLoadU64(ptrAsConst(scopeRemainingWord(state)))
+    if remaining > 0 {
+        let _ = atomicFetchSubU64(scopeRemainingWord(state), 1)
+    }
+    return Some(index)
+}
+
+impl NextFuture {
     destroy {
         if self.waiter != 0 {
-            var guard = self.state.lock()
-            if guard.value.waiter == self.waiter {
-                guard.value.waiter = 0
+            let statePtr: CPointer<U8> = trust {
+                ptrCast::<ScopeCompletionState, U8>(self.state.dataPointer())
             }
-            MutexGuard.unlock(move guard)
+            scopeClearWaiterIf(statePtr, self.waiter)
         }
     }
 }
 
-impl<T> Future<Option<Task<T>>> for NextFuture<T> {
-    fun poll(mut self, mut cx: Context) -> Poll<Option<Task<T>>> {
-        var nextTask: Option<Task<T>> = None
-        var readyNone = false
-        var pending = false
-        let waiterId = cx.waker().id()
-        var guard = self.state.lock()
-        while guard.value.head < guard.value.completed.len() {
-            let index = guard.value.completed.at(guard.value.head)
-            guard.value.head += 1
-            let extracted = guard.value.tasks.replaceAt(index, None::<Task<T>>)
-            match move extracted {
-                Some(task) => {
-                    if guard.value.remaining > 0 {
-                        guard.value.remaining -= 1
-                    }
-                    nextTask = Some(move task)
-                    break
+impl Future<Option<USize>> for NextFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<Option<USize>> {
+        let statePtr: CPointer<U8> = trust {
+            ptrCast::<ScopeCompletionState, U8>(self.state.dataPointer())
+        }
+        match scopePopDeliveredIndex(statePtr) {
+            Some(index) => {
+                if self.waiter != 0 {
+                    scopeClearWaiterIf(statePtr, self.waiter)
+                    self.waiter = 0
                 }
-                None => {}
+                let value: Option<USize> = Some(index)
+                return .Ready(move value)
             }
+            None => {}
         }
-        if nextTask.isNone() {
-            if guard.value.head >= guard.value.completed.len() {
-                guard.value.completed.clear()
-                guard.value.head = 0
-            }
-            if guard.value.remaining == 0 {
-                guard.value.waiter = 0
+        if atomicLoadU64(ptrAsConst(scopeRemainingWord(statePtr))) == 0 {
+            if self.waiter != 0 {
+                scopeClearWaiterIf(statePtr, self.waiter)
                 self.waiter = 0
-                readyNone = true
-            } else {
-                guard.value.waiter = waiterId
-                self.waiter = waiterId
-                pending = true
             }
-        } else {
-            guard.value.waiter = 0
+            let noneValue: Option<USize> = None
+            return .Ready(move noneValue)
+        }
+        let token = cx.waker().id()
+        atomicStoreU64(scopeWaiterWord(statePtr), token)
+        self.waiter = token
+        match scopePopDeliveredIndex(statePtr) {
+            Some(index) => {
+                scopeClearWaiterIf(statePtr, self.waiter)
+                self.waiter = 0
+                let value: Option<USize> = Some(index)
+                return .Ready(move value)
+            }
+            None => {}
+        }
+        if atomicLoadU64(ptrAsConst(scopeRemainingWord(statePtr))) == 0 {
+            scopeClearWaiterIf(statePtr, self.waiter)
             self.waiter = 0
+            let noneValue: Option<USize> = None
+            return .Ready(move noneValue)
         }
-        MutexGuard.unlock(move guard)
-        if pending {
-            return .Pending
-        }
-        if readyNone {
-            return .Ready(None)
-        }
-        return .Ready(move nextTask)
+        return .Pending
     }
 }
 
 impl<T: Send + Escapable> Scope<T> {
     /// Creates a structured scope with space for `capacity` child tasks.
     pub fun withCapacity(capacity: USize) -> Scope<T> {
-        let initialState = ScopeQueue<T> {
-            tasks: Vec::<Option<Task<T>>>.withCapacity(capacity),
-            completed: Vec::<USize>.withCapacity(capacity),
+        let initial = ScopeCompletionState {
+            tail: 0,
             head: 0,
             waiter: 0,
             remaining: 0,
+            liveJobs: 0,
+            slotHighWater: 0,
+            allocChunk: 0,
+            allocOffset: 0,
+            chunksHead: 0,
+            chunkTail: 0,
+            sentinel: ScopeSlotNode { state: 0, next: 0, index: 0, padding: 0 },
         }
+        let shared = Shared.new(move initial)
+        let statePtr: CPointer<U8> = trust {
+            ptrCast::<ScopeCompletionState, U8>(shared.dataPointer())
+        }
+        scopeInitializeState(statePtr)
         return Scope<T> {
-            reserved: Shared.new(Mutex.new(move initialState)),
+            reserved: move shared,
+            tasks: Vec::<Option<Task<T>>>.withCapacity(capacity),
         }
     }
 
     /// Spawns a child `future` on the current task's executor and scopes it to this group.
     pub fun spawn<F: Future<T> + Send + Escapable>(mut self, move future: F) -> Result<Unit, TaskError> {
+        let statePtr: CPointer<U8> = trust {
+            ptrCast::<ScopeCompletionState, U8>(self.reserved.dataPointer())
+        }
+        if scopeTryReset(statePtr) {
+            self.tasks.clear()
+        }
         let scheduler: CPointer<U8> = trust { hostTaskCurrentScheduler() }
         if isNull::<U8>(scheduler) {
             return Err(TaskError.SpawnFailed)
         }
-        var index: USize = 0
-        if true {
-            var guard = self.reserved.lock()
-            index = guard.value.tasks.len()
-            guard.value.tasks.push(None::<Task<T>>)
-            MutexGuard.unlock(move guard)
+        let slot = scopeAllocateSlot(statePtr)
+        if isNull::<U8>(slot) {
+            return Err(TaskError.SpawnFailed)
         }
+        let index = scopeSlotIndex(slot)
+        self.tasks.push(None::<Task<T>>)
+        let _ = atomicFetchAddU64(scopeRemainingWord(statePtr), 1)
+        let _ = atomicFetchAddU64(scopeLiveJobsWord(statePtr), 1)
         let groupState = self.reserved.clone()
-        match spawnFutureInternal::<T, F>(scheduler, move future, Some(move groupState), index, false, false) {
+        match spawnFutureInternal::<T, F>(scheduler, move future, Some(move groupState), slot, false, false) {
             Ok(task) => {
-                var guard = self.reserved.lock()
-                let _ = guard.value.tasks.replaceAt(index, Some(move task))
-                guard.value.remaining += 1
-                MutexGuard.unlock(move guard)
+                let _ = self.tasks.replaceAt(index, Some(move task))
+                scopeSlotAddBit(slot, scopeSlotPublished)
+                scopeTryClaimQueue(statePtr, slot)
                 return Ok(())
             }
-            Err(err) => { return Err(move err) }
+            Err(err) => {
+                let _ = atomicFetchSubU64(scopeRemainingWord(statePtr), 1)
+                let _ = atomicFetchSubU64(scopeLiveJobsWord(statePtr), 1)
+                return Err(move err)
+            }
         }
     }
 
     /// Awaits all child tasks in the group and returns their results in spawn order.
     pub async fun joinAll(mut self) -> Result<Vec<T>, TaskError> {
-        var tasks = Vec::<Option<Task<T>>>.withCapacity(0)
-        if true {
-            var guard = self.reserved.lock()
-            let count = guard.value.tasks.len()
-            tasks = Vec::<Option<Task<T>>>.withCapacity(count)
-            swap(mut guard.value.tasks, mut tasks)
-            guard.value.remaining = 0
-            MutexGuard.unlock(move guard)
+        let statePtr: CPointer<U8> = trust {
+            ptrCast::<ScopeCompletionState, U8>(self.reserved.dataPointer())
         }
+        var tasks = Vec::<Option<Task<T>>>.withCapacity(0)
+        swap(mut self.tasks, mut tasks)
+        atomicStoreU64(scopeRemainingWord(statePtr), 0)
         var results = Vec::<T>.withCapacity(tasks.len())
         var firstError: Option<TaskError> = None
         var index: USize = 0
@@ -763,6 +1127,7 @@ impl<T: Send + Escapable> Scope<T> {
             }
             index += 1
         }
+        let _ = scopeTryReset(statePtr)
         match move firstError {
             Some(err) => return Err(move err),
             None => return Ok(move results),
@@ -771,53 +1136,55 @@ impl<T: Send + Escapable> Scope<T> {
 
     /// Awaits and returns the next completed child task result, or `None` when all finish.
     pub async fun next(mut self) -> Option<Result<T, TaskError>> {
-        var pending = NextFuture<T> { state: self.reserved.clone(), waiter: 0 }
+        var pending = NextFuture { state: self.reserved.clone(), waiter: 0 }
         match await pending {
-            Some(task) => {
-                var current = move task
-                let result: Result<T, TaskError> = await current
-                return Some(move result)
+            Some(index) => {
+                let extracted = self.tasks.replaceAt(index, None::<Task<T>>)
+                match move extracted {
+                    Some(task) => {
+                        var current = move task
+                        let result: Result<T, TaskError> = await current
+                        return Some(move result)
+                    }
+                    None => { return None }
+                }
             }
-            None => { return None }
+            None => {
+                let statePtr: CPointer<U8> = trust {
+                    ptrCast::<ScopeCompletionState, U8>(self.reserved.dataPointer())
+                }
+                if scopeTryReset(statePtr) {
+                    self.tasks.clear()
+                }
+                return None
+            }
         }
     }
 
     /// Requests cancellation of all remaining unfinished tasks in the group.
     pub fun cancelRemaining(mut self) {
-        var tasks = Vec::<Option<Task<T>>>.withCapacity(0)
-        if true {
-            var guard = self.reserved.lock()
-            swap(mut guard.value.tasks, mut tasks)
-            MutexGuard.unlock(move guard)
-        }
         var index: USize = 0
-        while index < tasks.len() {
-            let extracted = tasks.replaceAt(index, None::<Task<T>>)
+        while index < self.tasks.len() {
+            let extracted = self.tasks.replaceAt(index, None::<Task<T>>)
             match move extracted {
                 Some(task) => {
                     let _ = task.cancel()
-                    let _ = tasks.replaceAt(index, Some(move task))
+                    let _ = self.tasks.replaceAt(index, Some(move task))
                 }
                 None => {}
             }
             index += 1
         }
-        if true {
-            var guard = self.reserved.lock()
-            swap(mut guard.value.tasks, mut tasks)
-            MutexGuard.unlock(move guard)
-        }
     }
 
     destroy {
-        var pending = Vec::<Option<Task<T>>>.withCapacity(0)
-        if true {
-            var guard = self.reserved.lock()
-            swap(mut guard.value.tasks, mut pending)
-            guard.value.remaining = 0
-            guard.value.waiter = 0
-            MutexGuard.unlock(move guard)
+        let statePtr: CPointer<U8> = trust {
+            ptrCast::<ScopeCompletionState, U8>(self.reserved.dataPointer())
         }
+        var pending = Vec::<Option<Task<T>>>.withCapacity(0)
+        swap(mut self.tasks, mut pending)
+        atomicStoreU64(scopeRemainingWord(statePtr), 0)
+        atomicStoreU64(scopeWaiterWord(statePtr), 0)
         var waitIndex: USize = 0
         while waitIndex < pending.len() {
             let extracted = pending.replaceAt(waitIndex, None::<Task<T>>)
@@ -830,5 +1197,6 @@ impl<T: Send + Escapable> Scope<T> {
             }
             waitIndex += 1
         }
+        let _ = scopeTryReset(statePtr)
     }
 }
