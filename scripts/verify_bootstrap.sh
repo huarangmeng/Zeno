@@ -12,7 +12,7 @@
 #     1. runtime1.ll == runtime2.ll   (运行时字节级不动点)
 #     2. compiler2.ll == compiler3.ll (编译器字节级不动点)
 #     3. zeno2 / zeno3 零 libc++ / libstdc++ 依赖
-#     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（86/86 runtime.<mod>.<name> 符号）
+#     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（85/85 runtime.<mod>.<name> 符号）
 #     5. zeno test compiler 编译器自身全部单元测试通过
 #     6. zeno2 / zeno3 均通过全量 tests/spec + package-tests + examples 且 JSON 诊断字节一致
 #   最终发布无后缀产物：

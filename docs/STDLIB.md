@@ -2,7 +2,7 @@
 
 ## 可见性与成本
 
-`core` 提供不依赖操作系统和堆的值、操作与接口。`alloc` 提供拥有容器，`std` 提供宿主 IO、同步和调度。内建声明见 [lib/zeno](../lib/zeno)。可见类型不自动带入实现代码或运行时。`std` 仅对 hosted 开放。
+`core` 提供不依赖操作系统和堆的值、操作与接口。`runtime` 以纯 Zeno 实现宿主运行时并导出稳定 C ABI；`alloc` 提供拥有容器，`std` 提供宿主 IO、同步和调度并通过常规 `use runtime.*` 调用宿主能力。内建声明见 [lib/zeno](../lib/zeno)。可见类型不自动带入实现代码或运行时。`std` 仅对 hosted 开放。
 
 固定预导入包括基础类型、`Copy`、`Send`、`Sync`、`Escapable`、`Eq`、`Ord`、`Hash`、`Clone`、`Format`、`Iterator`、`ErrorFrom`、调用能力 `Fn`、`MutFn`、`OnceFn`、`Option`、`Some`、`None`、`Result`、`Ok`、`Err`、`Array`、`Table`、`Slice`、`MutSlice`、`Text`、`Bytes`、`MutBytes`、`panic`。提供 `alloc` 的目标另有 `String`、`Vec`、`Buffer`、`Box` 和 `Shared`。其他名字显式 `use`。预导入是编译器解析的固定身份，内建声明之间无需互相导入这些项。
 
@@ -59,7 +59,7 @@
 
 ### 形式契约覆盖
 
-`core`、`alloc` 与 `std` 的常用公开接口在文档之外同时声明机器可读的 `@Requires` / `@Ensures`，供 `check`、`context` 与 `preview` 共用：
+`core`、`alloc` 与 `std` 的常用公开接口在文档之外同时声明机器可读的 `@Requires` / `@Ensures`，供 `check`、`context` 与 `preview` 共用（`runtime` 导出接口改为以 `@May(...)` 与 `@NoAlloc`/`@NoPanic`/`@NoBlock` 声明效果边界）：
 
 - `core.slice`：`Slice`/`MutSlice` 的 `get`、`view`、`startsWith`/`endsWith`、长度保持操作，以及 `Text` 的 `find`/`findByte`/`rfindByte`、`contains`、`trim*`、`isCharBoundary`、`fromUtf8`、`asBytes`、`slice` 的长度和结果约束。
 - `alloc.string` / `alloc.vec` / `alloc.deque`：`push`/`pushChar`/`truncate`、`tryPush`/`tryReserve`、`writeU16Le`/`writeU32Le`/`writeU64Le`、`pop`/`clear`、`setByteLength` 等操作的旧长度、增长量、容量和边界保证。
@@ -81,6 +81,7 @@
 | `core` | `hex` / `base64` | 零分配 `hex.encode`/`decode`/`encodedLength`/`decodedLength`/`nibble` 与 `base64.encode`/`decode`/`encodedLength`/`decodedCapacity`；`HexError`/`Base64Error` 报告输出过小、非法长度、非法字符与填充 | 二进制缓存、协议文本、测试向量与命令行编码 |
 | `core` | `option` / `result` / `format` | `okOr`/`map`/`andThen`/`unwrapOr`/`ok`/`err`、`FormatSink`/`Format`/`Debug` | 错误传播、零中间分配输出 JSON 诊断与 LLVM IR |
 | `core` | `json` | `JsonNumber`（规范 `Int`/`Uint`/`Float`、最短往返浮点输出）、`JsonError`/`JsonPosition`、增量零分配 `JsonByteLexer`（唯一词法与绝对位置状态机）、`JsonStructureParser`/`JsonEvent`、`JsonLexer` 封装、`JsonSink`/`JsonWriter` 流式写入器与字符串/数字输出原语 | 无堆环境下的 JSON 校验、增量词法/事件解析与流式输出 |
+| `runtime` | `alloc` / `panic` / `io` / `fs` / `env` / `proc` / `sync` / `thread` / `task` / `time` | 纯 Zeno 宿主运行时：页分配与系统分配器、panic/OOM、控制台与文件 IO、文件系统、环境与进程、线程/互斥量/条件变量、任务唤醒与时钟；平台差异由 `@Os` 选择的 `sys/` 适配层封装 | 编译产物与 `std` 的底层宿主能力；按接口 HIR 生成声明，链接使用预构建 `libzeno-runtime.a` |
 | `alloc` | `vec` / `string` / `map` / `set` / `box` / `shared` | `Vec`（`at`/`atMut`/`get`/`append`/`sort`/`sortBy`/`clear`/`truncate`）、`Buffer`（`writeU16Le`/`writeU32Le`/`writeU64Le`）、`String`（`withCapacity`/`pushChar`/`pushFormat`/`fromUtf8`/`intoBytes`）、`Map`（`find`/`at`/`atMut`/`keyAt`/`slots`/`swapValues`/`get`）、`Set`（`contains`/`insert`/`remove`/`take`）、`Box`/`Shared` | AST/HIR/MIR 符号表、IR 文本拼装、二进制缓存序列化 |
 | `alloc` | `deque` / `orderedMap` / `bitSet` | `VecDeque<T, A = GlobalAllocator>`（环形双端队列，`pushBack`/`pushFront`/`popBack`/`popFront`/`at`/`atMut`/`replaceAt`/`clear`/`reserve`）、`OrderedMap<K, V, A = GlobalAllocator>`（保持插入顺序的哈希映射，零分配 `KeyView` 查找，`insert` 更新保留原位，`keyAt`/`valueAt`/`valueAtMut`/`remove`/`removeAt`）、定长 64 位 `BitSet` 与可增长 `BitVec<A>`（`set`/`clear`/`toggle`/`test`/`count`/`any`/`all`/`firstSet`/`lastSet`/`push`/`pop`/`resize`/`truncate`） | 确定性顺序映射、双端工作队列、位图集合与编译器/协议状态 |
 | `alloc` | `json` | `JsonValue<A>`（含 `jsonBool`/`jsonI64`/`jsonString` 等构造器）、保序 `JsonObject<A>`/`JsonObjectView`（`Text` 零分配查找、延迟哈希索引）、基于 core 事件状态机的 `parseJson`/`parseJsonWith`/`parseJsonIn`/`parseJsonBytes`/`parseJsonPrefix`（`ParseOptions` 默认重复键 `Reject`，控制深度、重复键、数字越界与 BOM）、`toJsonString`/`toJsonStringWith`/`toJsonStringWithIn`、`encodeJsonString`/`encodeJsonStringIn`、面向内存 `String` 的 `JsonTextWriter<A>`（结构误用即 panic，支持借用/泛型分配器字符串数组）、`JsonEncode`/`JsonDecode`/`JsonDecoder`/`JsonArrayDecoder` 与带 `.field`/`[index]` 路径的 `JsonDecodeError` | 配置文件、协议与工具输出的通用 DOM 读写、类型化解码路径定位与保序内存 JSON 构建 |

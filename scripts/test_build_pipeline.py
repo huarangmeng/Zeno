@@ -1953,7 +1953,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     # Verify default mode (NO --cache-dir and NO ZENO_CACHE_DIR):
     #   1. `zeno check --changed` writes strictly to global $HOME/.zeno/cache and NEVER creates
     #      any `<pkg>/build/` or `<app>/.zeno-cache/` directory.
-    #   2. `zeno build` places per-package artifacts/objects in `lib/zeno/{core,alloc,std}/build/`,
+    #   2. `zeno build` places per-package artifacts/objects in `lib/zeno/{core,runtime,alloc,std}/build/`,
     #      `<dep>/build/`, and `<app>/build/` with a ZLN3 link plan.
     #   3. Deleting global $HOME/.zeno/cache leaves `<pkg>/build/` intact (pure relink works!).
     #   4. Deleting `<app>/build/` leaves global $HOME/.zeno/cache intact (`check --changed` hits!).
@@ -2030,7 +2030,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     assert (global_query / "query-index").is_dir()
     assert (global_query / "stats" / "query-last.json").is_file()
     assert len(list((global_query / "package-artifacts").rglob("*.zpa"))) >= 5
-    for pkg in ("core", "alloc", "std"):
+    for pkg in ("core", "runtime", "alloc", "std"):
         assert not (ws_stdlib / pkg / "build").exists(), f"check must not create {pkg}/build"
     assert not (dep_dir / "build").exists(), "check must not create dep/build"
     assert not (app_dir / "build").exists(), "check must not create app/build"
@@ -2376,7 +2376,7 @@ def decoupled_cgu_module_first_and_link_skip(zeno, root):
     r1 = run(args)
     s1 = json.loads(sj.read_text())
     assert s1["objects_compiled"] == 1 and s1["objects_reused"] == 15, (s1, r1.stderr)
-    assert s1["files_parsed"] <= 6, s1
+    assert s1["files_parsed"] <= 5, s1
     assert int(run([out_bin]).stdout.strip()) == base_out + 100
 
     # 3. Edit 1 fn in large module giant.zn (+50): compiles strictly 1 of giant's 2 sub-units!

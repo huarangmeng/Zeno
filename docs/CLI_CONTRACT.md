@@ -27,7 +27,7 @@
 zeno check <file.zn | dir> [--manifest <Zeno.toml>] [--diagnostic-format text|json] [--changed]
 ```
 
-- 传入 `.zn` 文件时：将其视为单文件隔离模块（默认 hosted，自动挂接内建 `core`/`alloc`/`std`），不要求目录内存在 `Zeno.toml`。
+- 传入 `.zn` 文件时：将其视为单文件隔离模块（默认 hosted，自动挂接内建 `core`/`runtime`/`alloc`/`std`），不要求目录内存在 `Zeno.toml`。
 - 传入目录或 `--manifest` 时：按 [MANIFEST.md](MANIFEST.md) 与 [PACKAGE.md](PACKAGE.md) 加载包图，并在存在 `Zeno.api` 时执行一致性比对（不一致报 `E0312`）。
 
 ### 2.2 `zeno build`
