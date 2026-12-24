@@ -1,11 +1,14 @@
 //! 单调时钟与墙钟的平台时间原语。
 
-use core.ffi.CPointer
-use core.raw.{addressOfMut, isNull, ptrReadMut, ptrWrite}
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, isNull, ptrAdd, ptrAsConst, ptrCast, ptrReadMut, ptrWrite, ptrWriteBytes,
+}
 
-use runtime.sys.error.{lastError, statusFromError}
+use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
+use runtime.sys.mem.{allocBytes, freeBytes}
 use runtime.sys.status.{
-    statusInvalidArgument, statusOk, statusSystemError,
+    statusInterrupted, statusInvalidArgument, statusOk, statusOutOfMemory, statusSystemError,
 }
 
 const maxU64: U64 = 18446744073709551615
@@ -173,6 +176,220 @@ pkg fun wallUnixSecs(outSecs: CPointer<U64>) -> I32 {
             let unix100ns = fileTime - windowsToUnix100ns
             ptrWrite::<U64>(outSecs, unix100ns / 10000000)
         }
+        return statusOk
+    }
+}
+
+// ============================================================================
+// 扩展时间原语：纳秒墙钟、睡眠与本地时区偏移
+// ============================================================================
+
+@Os(Darwin, Linux)
+@Export("nanosleep")
+trust extern "C" fun cNanosleep(
+    request: CConstPointer<Timespec>,
+    remaining: CPointer<Timespec>,
+) -> I32
+
+@Os(Darwin, Linux)
+@Export("time")
+trust extern "C" fun cPosixTime(outSeconds: CPointer<I64>) -> I64
+
+@Os(Darwin, Linux)
+@Export("localtime_r")
+trust extern "C" fun cLocalTimeR(
+    seconds: CConstPointer<I64>,
+    outTm: CPointer<U8>,
+) -> CPointer<U8>
+
+@Os(Darwin, Linux)
+pkg fun wallUnixNanos(outNanos: CPointer<U64>) -> I32 {
+    return trust {
+        if isNull::<U64>(outNanos) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<U64>(outNanos, 0)
+        var timestamp = Timespec { seconds: 0, nanos: 0 }
+        let timestampPtr: CPointer<Timespec> = addressOfMut::<Timespec>(mut timestamp)
+        let rc: I32 = cClockGetTime(realtimeClockId, timestampPtr)
+        if rc != 0 {
+            return statusFromError(lastError())
+        }
+        timestamp = ptrReadMut::<Timespec>(timestampPtr)
+        if timestamp.nanos < 0 || timestamp.nanos >= 1000000000 {
+            return statusSystemError
+        }
+        if timestamp.seconds < 0 {
+            return statusOk
+        }
+        let seconds = U64.truncate(timestamp.seconds)
+        let nanos = U64.truncate(timestamp.nanos)
+        if seconds > (maxU64 - nanos) / 1000000000 {
+            return statusSystemError
+        }
+        ptrWrite::<U64>(outNanos, seconds *% 1000000000 +% nanos)
+        return statusOk
+    }
+}
+
+@Os(Windows)
+pkg fun wallUnixNanos(outNanos: CPointer<U64>) -> I32 {
+    return trust {
+        if isNull::<U64>(outNanos) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<U64>(outNanos, 0)
+        var fileTime: U64 = 0
+        cGetSystemTimePreciseAsFileTime(addressOfMut::<U64>(mut fileTime))
+        const windowsToUnix100ns: U64 = 116444736000000000
+        if fileTime <= windowsToUnix100ns {
+            return statusOk
+        }
+        let unix100ns = fileTime - windowsToUnix100ns
+        // 100ns 到 ns：十亿秒窗口内不会溢出；溢出时饱和。
+        if unix100ns > maxU64 / 100 {
+            ptrWrite::<U64>(outNanos, maxU64)
+            return statusOk
+        }
+        ptrWrite::<U64>(outNanos, unix100ns * 100)
+        return statusOk
+    }
+}
+
+@Os(Darwin, Linux)
+pkg fun sleepNanos(nanosIn: U64) -> I32 {
+    var remainingNanos = nanosIn
+    while remainingNanos != 0 {
+        let seconds = remainingNanos / 1000000000
+        let nanos = remainingNanos % 1000000000
+        if seconds > 9223372036854775807 {
+            return statusInvalidArgument
+        }
+        var request = Timespec {
+            seconds: I64.truncate(seconds),
+            nanos: I64.truncate(nanos),
+        }
+        var remaining = Timespec { seconds: 0, nanos: 0 }
+        let rc: I32 = trust {
+            cNanosleep(
+                ptrAsConst::<Timespec>(addressOfMut::<Timespec>(mut request)),
+                addressOfMut::<Timespec>(mut remaining),
+            )
+        }
+        if rc == 0 {
+            return statusOk
+        }
+        let error = lastError()
+        if !isInterruptedError(error) {
+            return statusFromError(error)
+        }
+        remaining = ptrReadMut::<Timespec>(addressOfMut::<Timespec>(mut remaining))
+        if remaining.seconds <= 0 || remaining.seconds > 9223372036854775807 {
+            return statusOk
+        }
+        if remaining.nanos < 0 || remaining.nanos >= 1000000000 {
+            return statusInterrupted
+        }
+        remainingNanos = U64.truncate(remaining.seconds) *% 1000000000 +% U64.truncate(remaining.nanos)
+        if remainingNanos == 0 {
+            return statusOk
+        }
+    }
+    return statusOk
+}
+
+@Os(Darwin, Linux)
+pkg fun localOffsetSecs(outOffset: CPointer<I32>) -> I32 {
+    return trust {
+        if isNull::<I32>(outOffset) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<I32>(outOffset, 0)
+        var nowSeconds: I64 = 0
+        let secondsPtr = addressOfMut::<I64>(mut nowSeconds)
+        if cPosixTime(secondsPtr) < 0 {
+            return statusFromError(lastError())
+        }
+        nowSeconds = ptrReadMut::<I64>(secondsPtr)
+        // struct tm 在 Darwin/Linux 64 位下的 tm_gmtoff 位于偏移 40。
+        let tmStorage = allocBytes(128)
+        if isNull::<U8>(tmStorage) {
+            return statusOutOfMemory
+        }
+        ptrWriteBytes(tmStorage, 0, 128)
+        let tmPtr = cLocalTimeR(ptrAsConst::<I64>(secondsPtr), tmStorage)
+        if isNull::<U8>(tmPtr) {
+            let error = lastError()
+            freeBytes(tmStorage)
+            return statusFromError(error)
+        }
+        let offsetSlot: CPointer<I64> = ptrCast::<U8, I64>(ptrAdd::<U8>(tmStorage, 40))
+        let offset = ptrReadMut::<I64>(offsetSlot)
+        freeBytes(tmStorage)
+        if offset < -86400 || offset > 86400 {
+            return statusSystemError
+        }
+        ptrWrite::<I32>(outOffset, I32.truncate(offset))
+        return statusOk
+    }
+}
+
+@Os(Windows)
+@Export("GetTimeZoneInformation")
+trust extern "C" fun cWinGetTimeZoneInformation(outInfo: CPointer<U8>) -> U32
+
+@Os(Windows)
+pkg fun sleepNanos(nanosIn: U64) -> I32 {
+    let maxFiniteMs: U64 = 4294967294
+    var remaining = nanosIn
+    while remaining != 0 {
+        let millis = (remaining +% 999999) / 1000000
+        var chunk = millis
+        if chunk > maxFiniteMs {
+            chunk = maxFiniteMs
+        }
+        let sleepMilliseconds: U32 = if chunk == 0 { 0 } else { U32.truncate(chunk) }
+        trust { cWinSleepEx(sleepMilliseconds, 0) }
+        if chunk >= millis {
+            return statusOk
+        }
+        remaining -= chunk *% 1000000
+    }
+    return statusOk
+}
+
+@Os(Windows)
+@Export("SleepEx")
+trust extern "C" fun cWinSleepEx(milliseconds: U32, alertable: I32) -> U32
+
+@Os(Windows)
+pkg fun localOffsetSecs(outOffset: CPointer<I32>) -> I32 {
+    return trust {
+        if isNull::<I32>(outOffset) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<I32>(outOffset, 0)
+        let info = allocBytes(256)
+        if isNull::<U8>(info) {
+            return statusOutOfMemory
+        }
+        ptrWriteBytes(info, 0, 256)
+        let zoneId = cWinGetTimeZoneInformation(info)
+        if zoneId == 4294967295 {
+            let error = lastError()
+            freeBytes(info)
+            return statusFromError(error)
+        }
+        var bias: I64 = ptrReadMut::<I32>(ptrCast::<U8, I32>(info)) as I64
+        if zoneId == 2 {
+            bias += ptrReadMut::<I32>(ptrCast::<U8, I32>(ptrAdd::<U8>(info, 168))) as I64
+        }
+        freeBytes(info)
+        let offset = -bias * 60
+        if offset < -86400 || offset > 86400 {
+            return statusSystemError
+        }
+        ptrWrite::<I32>(outOffset, I32.truncate(offset))
         return statusOk
     }
 }

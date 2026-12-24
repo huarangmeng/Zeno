@@ -2,15 +2,19 @@
 
 use core.ffi.{CConstPointer, CPointer}
 use core.raw.{
-    constPtrAdd, isNull, isNullConst, nullPtr, ptrRead, ptrReadMut, ptrWrite,
+    addressOfMut, constPtrAdd, isNull, isNullConst, nullPtr, ptrRead, ptrReadMut, ptrWrite,
 }
 
 use runtime.sys.env.processId
 use runtime.sys.mem.freeHostBufferData
-use runtime.sys.proc.{exitProcess, run}
-use runtime.sys.status.{statusInvalidArgument, statusOk}
+use runtime.io.publishNativeFileHandle
+use runtime.sys.proc.{
+    exitProcess, killChild, releaseChild, run, spawnStreaming, tryWaitChild, waitChild,
+}
+use runtime.sys.status.{statusInvalidArgument, statusOk, statusOutOfMemory}
 use runtime.sys.types.{
-    RuntimeBytes, RuntimeHostBuffer, RuntimeProcCommand, RuntimeProcEnvEntry, RuntimeProcResult,
+    RuntimeBytes, RuntimeHostBuffer, RuntimeProcCommand, RuntimeProcEnvEntry, RuntimeProcExit,
+    RuntimeProcResult,
 }
 use runtime.sys.util.{containsByte, validateCStringText}
 
@@ -119,4 +123,189 @@ pub fun procRun(
         }
     }
     return run(command, outResult)
+}
+
+const maxProcWaitNanos: U64 = 18446744073709551615
+
+fun validateProcCommand(command: RuntimeProcCommand) -> I32 {
+    if command.abiVersion != hostOsAbiVersion || command.reserved != 0 || command.reserved2 != 0 {
+        return statusInvalidArgument
+    }
+    var status = validateCStringText(command.program, false)
+    if status != statusOk {
+        return status
+    }
+    if command.argCount > 0 && isNullConst::<RuntimeBytes>(command.args) {
+        return statusInvalidArgument
+    }
+    var index: USize = 0
+    while index < command.argCount {
+        let arg = ptrRead::<RuntimeBytes>(constPtrAdd::<RuntimeBytes>(command.args, index))
+        status = validateCStringText(arg, true)
+        if status != statusOk {
+            return status
+        }
+        index += 1
+    }
+    if command.envOverrideCount > 0 && isNullConst::<RuntimeProcEnvEntry>(command.envOverrides) {
+        return statusInvalidArgument
+    }
+    index = 0
+    while index < command.envOverrideCount {
+        let entry = ptrRead::<RuntimeProcEnvEntry>(
+            constPtrAdd::<RuntimeProcEnvEntry>(command.envOverrides, index),
+        )
+        status = validateCStringText(entry.key, false)
+        if status != statusOk {
+            return status
+        }
+        if containsByte(entry.key.data, entry.key.length, 61) {
+            return statusInvalidArgument
+        }
+        status = validateCStringText(entry.value, true)
+        if status != statusOk {
+            return status
+        }
+        index += 1
+    }
+    if command.currentDir.length != 0 {
+        status = validateCStringText(command.currentDir, false)
+        if status != statusOk {
+            return status
+        }
+    }
+    return statusOk
+}
+
+@Export("runtime.proc.spawn") @May(IO, Block, Alloc)
+@Abi(C)
+pub fun procSpawn(
+    commandPtr: CConstPointer<RuntimeProcCommand>,
+    flags: U32,
+    outProcess: CPointer<CPointer<U8>>,
+    outStdin: CPointer<CPointer<U8>>,
+    outStdout: CPointer<CPointer<U8>>,
+    outStderr: CPointer<CPointer<U8>>,
+) -> I32 {
+    if isNull::<CPointer<U8>>(outProcess) || isNull::<CPointer<U8>>(outStdin) ||
+        isNull::<CPointer<U8>>(outStdout) || isNull::<CPointer<U8>>(outStderr) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outProcess, nullPtr::<U8>())
+    ptrWrite::<CPointer<U8>>(outStdin, nullPtr::<U8>())
+    ptrWrite::<CPointer<U8>>(outStdout, nullPtr::<U8>())
+    ptrWrite::<CPointer<U8>>(outStderr, nullPtr::<U8>())
+    if isNullConst::<RuntimeProcCommand>(commandPtr) {
+        return statusInvalidArgument
+    }
+    let command = ptrRead::<RuntimeProcCommand>(commandPtr)
+    let validation = validateProcCommand(command)
+    if validation != statusOk {
+        return validation
+    }
+    var process: CPointer<U8> = nullPtr::<U8>()
+    var stdinToken: U64 = 0
+    var stdoutToken: U64 = 0
+    var stderrToken: U64 = 0
+    let status = spawnStreaming(
+        command,
+        flags,
+        addressOfMut::<CPointer<U8>>(mut process),
+        addressOfMut::<U64>(mut stdinToken),
+        addressOfMut::<U64>(mut stdoutToken),
+        addressOfMut::<U64>(mut stderrToken),
+    )
+    if status != statusOk {
+        return status
+    }
+    var stdinFile: CPointer<U8> = nullPtr::<U8>()
+    if stdinToken != 0 {
+        stdinFile = publishNativeFileHandle(stdinToken, 1)
+        if isNull::<U8>(stdinFile) {
+            let _ = killChild(process, 9)
+            let _ = waitChild(process, 0, true, nullPtr::<RuntimeProcExit>())
+            let _ = releaseChild(process)
+            return statusOutOfMemory
+        }
+    }
+    var stdoutFile: CPointer<U8> = nullPtr::<U8>()
+    if stdoutToken != 0 {
+        stdoutFile = publishNativeFileHandle(stdoutToken, 0)
+        if isNull::<U8>(stdoutFile) {
+            let _ = killChild(process, 9)
+            let _ = waitChild(process, 0, true, nullPtr::<RuntimeProcExit>())
+            let _ = releaseChild(process)
+            return statusOutOfMemory
+        }
+    }
+    var stderrFile: CPointer<U8> = nullPtr::<U8>()
+    if stderrToken != 0 {
+        stderrFile = publishNativeFileHandle(stderrToken, 0)
+        if isNull::<U8>(stderrFile) {
+            let _ = killChild(process, 9)
+            let _ = waitChild(process, 0, true, nullPtr::<RuntimeProcExit>())
+            let _ = releaseChild(process)
+            return statusOutOfMemory
+        }
+    }
+    ptrWrite::<CPointer<U8>>(outProcess, process)
+    if !isNull::<U8>(stdinFile) {
+        ptrWrite::<CPointer<U8>>(outStdin, stdinFile)
+    }
+    if !isNull::<U8>(stdoutFile) {
+        ptrWrite::<CPointer<U8>>(outStdout, stdoutFile)
+    }
+    if !isNull::<U8>(stderrFile) {
+        ptrWrite::<CPointer<U8>>(outStderr, stderrFile)
+    }
+    return statusOk
+}
+
+@Export("runtime.proc.wait") @May(IO, Block)
+@Abi(C)
+pub fun procWait(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I32 {
+    if isNull::<U8>(process) || isNull::<RuntimeProcExit>(outExit) {
+        return statusInvalidArgument
+    }
+    return waitChild(process, maxProcWaitNanos, true, outExit)
+}
+
+@Export("runtime.proc.waitTimeout") @May(IO, Block)
+@Abi(C)
+pub fun procWaitTimeout(
+    process: CPointer<U8>,
+    timeoutMilliseconds: U64,
+    outExit: CPointer<RuntimeProcExit>,
+) -> I32 {
+    if isNull::<U8>(process) || isNull::<RuntimeProcExit>(outExit) {
+        return statusInvalidArgument
+    }
+    return waitChild(process, timeoutMilliseconds, false, outExit)
+}
+
+@Export("runtime.proc.tryWait") @May(IO, Block)
+@Abi(C)
+pub fun procTryWait(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I32 {
+    if isNull::<U8>(process) || isNull::<RuntimeProcExit>(outExit) {
+        return statusInvalidArgument
+    }
+    return tryWaitChild(process, outExit)
+}
+
+@Export("runtime.proc.kill") @May(IO, Block) @NoAlloc @NoPanic
+@Abi(C)
+pub fun procKill(process: CPointer<U8>, signalNumber: I32) -> I32 {
+    if isNull::<U8>(process) {
+        return statusInvalidArgument
+    }
+    return killChild(process, signalNumber)
+}
+
+@Export("runtime.proc.release") @May(IO, Block, Alloc)
+@Abi(C)
+pub fun procRelease(process: CPointer<U8>) -> I32 {
+    if isNull::<U8>(process) {
+        return statusInvalidArgument
+    }
+    return releaseChild(process)
 }

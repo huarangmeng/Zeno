@@ -29,89 +29,152 @@ fi
 
 EXPECTED_SYMBOLS=(
     runtime.alloc.allocate
-    runtime.alloc.deallocate
-    runtime.alloc.reallocate
     runtime.alloc.allocatePages
+    runtime.alloc.allocateZeroed
+    runtime.alloc.deallocate
     runtime.alloc.deallocatePages
+    runtime.alloc.mapMemory
+    runtime.alloc.protectMemory
+    runtime.alloc.reallocate
+    runtime.alloc.unmapMemory
+    runtime.env.argc
+    runtime.env.argvAt
+    runtime.env.count
+    runtime.env.currentDir
+    runtime.env.entry
+    runtime.env.executablePath
+    runtime.env.getVar
+    runtime.env.init
+    runtime.env.setCurrentDir
+    runtime.env.setVar
+    runtime.env.unsetVar
+    runtime.fs.canonicalize
+    runtime.fs.chmod
+    runtime.fs.copyFile
+    runtime.fs.createDir
+    runtime.fs.createDirAll
+    runtime.fs.dirListFree
+    runtime.fs.exists
+    runtime.fs.hardLink
+    runtime.fs.metadata
+    runtime.fs.readAll
+    runtime.fs.readDir
+    runtime.fs.readLink
+    runtime.fs.removeDirAll
+    runtime.fs.removeFile
+    runtime.fs.rename
+    runtime.fs.renameNoReplace
+    runtime.fs.setTimes
+    runtime.fs.stat
+    runtime.fs.symlink
+    runtime.fs.syncDir
+    runtime.fs.tempDir
+    runtime.fs.tempDirectory
+    runtime.fs.tempFile
+    runtime.fs.writeAll
+    runtime.fs.writeAtomic
+    runtime.io.bufferFree
+    runtime.io.fileClose
+    runtime.io.fileCreate
+    runtime.io.fileFlush
+    runtime.io.fileOpen
+    runtime.io.fileOpenMode
+    runtime.io.fileRead
+    runtime.io.fileSeek
+    runtime.io.fileSync
+    runtime.io.fileTruncate
+    runtime.io.fileWrite
+    runtime.io.poll
+    runtime.io.readStdin
+    runtime.io.writeStderr
+    runtime.io.writeStdout
     runtime.panic.abort
-    runtime.panic.trap
+    runtime.panic.captureStack
     runtime.panic.oomAbort
     runtime.panic.oomTrap
-    runtime.panic.captureStack
-    runtime.thread.spawn
-    runtime.thread.join
-    runtime.thread.detach
-    runtime.sync.mutexCreate
-    runtime.sync.mutexIdentity
-    runtime.sync.mutexDestroy
-    runtime.sync.mutexLock
-    runtime.sync.mutexTryLock
-    runtime.sync.mutexUnlock
-    runtime.sync.condvarCreate
-    runtime.sync.condvarDestroy
-    runtime.sync.condvarWait
-    runtime.sync.condvarWaitTimeout
-    runtime.sync.condvarSignal
-    runtime.sync.condvarBroadcast
-    runtime.sync.onceCreate
-    runtime.sync.onceDestroy
-    runtime.sync.onceCall
-    runtime.sync.onceCallNoArg
+    runtime.panic.trap
+    runtime.proc.exit
+    runtime.proc.kill
+    runtime.proc.processId
+    runtime.proc.release
+    runtime.proc.resultFree
+    runtime.proc.run
+    runtime.proc.spawn
+    runtime.proc.tryWait
+    runtime.proc.wait
+    runtime.proc.waitTimeout
+    runtime.random.fill
+    runtime.random.u64
+    runtime.signal.raise
+    runtime.signal.setDefault
+    runtime.signal.setIgnore
+    runtime.sync.atomicU64CompareExchange
+    runtime.sync.atomicU64Exchange
+    runtime.sync.atomicU64FetchAdd
+    runtime.sync.atomicU64FetchSub
     runtime.sync.atomicU64Init
     runtime.sync.atomicU64Load
     runtime.sync.atomicU64Store
-    runtime.sync.atomicU64Exchange
-    runtime.sync.atomicU64CompareExchange
-    runtime.sync.atomicU64FetchAdd
-    runtime.sync.atomicU64FetchSub
+    runtime.sync.barrierCreate
+    runtime.sync.barrierDestroy
+    runtime.sync.barrierWait
+    runtime.sync.condvarBroadcast
+    runtime.sync.condvarCreate
+    runtime.sync.condvarDestroy
+    runtime.sync.condvarSignal
+    runtime.sync.condvarWait
+    runtime.sync.condvarWaitTimeout
+    runtime.sync.mutexCreate
+    runtime.sync.mutexDestroy
+    runtime.sync.mutexIdentity
+    runtime.sync.mutexLock
+    runtime.sync.mutexTryLock
+    runtime.sync.mutexUnlock
+    runtime.sync.onceCall
+    runtime.sync.onceCallNoArg
+    runtime.sync.onceCreate
+    runtime.sync.onceDestroy
+    runtime.sync.rwlockCreate
+    runtime.sync.rwlockDestroy
+    runtime.sync.rwlockLockRead
+    runtime.sync.rwlockLockWrite
+    runtime.sync.rwlockTryLockRead
+    runtime.sync.rwlockTryLockWrite
+    runtime.sync.rwlockUnlockRead
+    runtime.sync.rwlockUnlockWrite
+    runtime.sync.semaphoreCreate
+    runtime.sync.semaphoreDestroy
+    runtime.sync.semaphorePost
+    runtime.sync.semaphoreTryWait
+    runtime.sync.semaphoreWait
+    runtime.sync.semaphoreWaitTimeout
+    runtime.task.cancel
+    runtime.task.currentCancelled
+    runtime.task.currentScheduler
+    runtime.task.currentTask
+    runtime.task.isCompleted
+    runtime.task.registerWaiter
+    runtime.task.release
     runtime.task.runtimeCreate
     runtime.task.runtimeRelease
     runtime.task.spawn
     runtime.task.spawnBlocking
     runtime.task.spawnLocal
-    runtime.task.currentScheduler
-    runtime.task.wake
-    runtime.task.cancel
     runtime.task.wait
-    runtime.task.isCompleted
-    runtime.task.registerWaiter
-    runtime.task.release
-    runtime.task.currentTask
-    runtime.task.currentCancelled
-    runtime.io.bufferFree
-    runtime.io.readStdin
-    runtime.io.writeStdout
-    runtime.io.writeStderr
-    runtime.io.fileOpen
-    runtime.io.fileCreate
-    runtime.io.fileRead
-    runtime.io.fileWrite
-    runtime.io.fileFlush
-    runtime.io.fileClose
-    runtime.fs.readAll
-    runtime.fs.writeAll
-    runtime.fs.writeAtomic
-    runtime.fs.createDir
-    runtime.fs.tempDir
-    runtime.fs.createDirAll
-    runtime.fs.removeFile
-    runtime.fs.removeDirAll
-    runtime.fs.rename
-    runtime.fs.exists
-    runtime.fs.metadata
-    runtime.fs.canonicalize
-    runtime.fs.readDir
-    runtime.fs.dirListFree
-    runtime.env.init
-    runtime.env.argc
-    runtime.env.argvAt
-    runtime.env.getVar
-    runtime.env.currentDir
-    runtime.proc.exit
-    runtime.proc.processId
-    runtime.proc.run
-    runtime.proc.resultFree
+    runtime.task.wake
+    runtime.thread.currentId
+    runtime.thread.detach
+    runtime.thread.join
+    runtime.thread.spawn
+    runtime.thread.tlsCreate
+    runtime.thread.tlsDelete
+    runtime.thread.tlsGet
+    runtime.thread.tlsSet
+    runtime.thread.yield
+    runtime.time.localOffsetSecs
     runtime.time.monotonicNanos
+    runtime.time.sleepNanos
+    runtime.time.wallUnixNanos
     runtime.time.wallUnixSecs
 )
 
@@ -132,11 +195,12 @@ esac
 
 if [[ "$IS_WINDOWS" -eq 1 ]]; then
     COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -I$SCRIPT_DIR/include"
-    SUITES="smoke task_sync_smoke host_os_windows_smoke"
+    LINK_FLAGS="-lshell32 -lbcrypt"
+    SUITES="smoke task_sync_smoke host_os_windows_smoke host_extensions_smoke"
     EXE_SUFFIX=".exe"
 else
     COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread -I$SCRIPT_DIR/include"
-    SUITES="smoke task_sync_smoke host_os_smoke"
+    SUITES="smoke task_sync_smoke host_os_smoke host_extensions_smoke"
     EXE_SUFFIX=""
 fi
 

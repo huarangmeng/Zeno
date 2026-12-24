@@ -1,0 +1,297 @@
+//! 多路就绪等待原语：POSIX poll 与 Windows 管道/文件探测。
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, isNull, nullPtr, ptrAdd, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
+    ptrWriteBytes,
+}
+
+use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
+use runtime.sys.mem.{allocBytes, freeBytes}
+use runtime.sys.status.{statusInvalidArgument, statusOk, statusSystemError, statusWouldBlock}
+use runtime.sys.time.{monotonicNanos, sleepNanos}
+use runtime.sys.types.RuntimePollItem
+
+@Layout(C)
+pkg copy struct PosixPollFd {
+    pkg fd: I32
+    pkg events: I16
+    pkg revents: I16
+}
+
+@Os(Linux)
+@Export("poll")
+trust extern "C" fun cPosixPoll(fds: CPointer<PosixPollFd>, count: USize, timeout: I32) -> I32
+
+@Os(Darwin)
+@Export("poll")
+trust extern "C" fun cPosixPollDarwin(fds: CPointer<PosixPollFd>, count: U32, timeout: I32) -> I32
+
+@Os(Darwin)
+pkg fun posixPollTimeout(fds: CPointer<PosixPollFd>, count: USize, timeoutMilliseconds: I32) -> I32 {
+    return trust { cPosixPollDarwin(fds, U32.truncate(count), timeoutMilliseconds) }
+}
+
+@Os(Windows)
+pkg fun posixPollTimeout(fds: CPointer<PosixPollFd>, count: USize, timeoutMilliseconds: I32) -> I32 {
+    let _ = fds
+    let _ = count
+    let _ = timeoutMilliseconds
+    return 0
+}
+
+@Os(Linux)
+pkg fun posixPollTimeout(fds: CPointer<PosixPollFd>, count: USize, timeoutMilliseconds: I32) -> I32 {
+    return trust { cPosixPoll(fds, count, timeoutMilliseconds) }
+}
+
+const pollMaxTimeoutMs: U64 = 2147483647
+
+@Os(Darwin, Linux)
+fun pollTimeoutMillis(timeoutNanos: U64) -> I32 {
+    if timeoutNanos == 18446744073709551615 {
+        return -1
+    }
+    let millis = (timeoutNanos +% 999999) / 1000000
+    if millis > pollMaxTimeoutMs {
+        return 2147483647
+    }
+    return I32.truncate(millis)
+}
+
+@Os(Darwin, Linux)
+fun pollEventsToNative(events: U32) -> I16 {
+    var native: I32 = 0
+    if (events & 1u32) != 0 {
+        native |= 1 // POLLIN
+    }
+    if (events & 2u32) != 0 {
+        native |= 4 // POLLOUT
+    }
+    return I16.truncate(native)
+}
+
+@Os(Darwin, Linux)
+fun pollEventsFromNative(revents: I16) -> U32 {
+    let native: I32 = revents as I32
+    var events: U32 = 0
+    if (native & 1) != 0 || (native & 16) != 0 {
+        events |= 1u32 // readable / hangup readable
+    }
+    if (native & 4) != 0 {
+        events |= 2u32 // writable
+    }
+    if (native & 8) != 0 || (native & 16) != 0 || (native & 32) != 0 {
+        events |= 4u32 // error / hangup / invalid
+    }
+    return events
+}
+
+@Os(Darwin, Linux)
+pkg fun pollHandles(
+    items: CPointer<RuntimePollItem>,
+    count: USize,
+    timeoutNanos: U64,
+    outReady: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outReady) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outReady, 0)
+    if count != 0 && isNull::<RuntimePollItem>(items) {
+        return statusInvalidArgument
+    }
+    if count > 18446744073709551615 / 8 {
+        return statusInvalidArgument
+    }
+    var storage: CPointer<U8> = nullPtr::<U8>()
+    if count != 0 {
+        storage = allocBytes(count * 8)
+        if isNull::<U8>(storage) {
+            return statusSystemError
+        }
+        ptrWriteBytes(storage, 0, count * 8)
+    }
+    let native: CPointer<PosixPollFd> = trust { ptrCast::<U8, PosixPollFd>(storage) }
+    var index: USize = 0
+    while index < count {
+        let item = ptrReadMut::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index))
+        if isNull::<U8>(item.handle) {
+            if !isNull::<U8>(storage) {
+                freeBytes(storage)
+            }
+            return statusInvalidArgument
+        }
+        let handleValue = ptrReadMut::<U64>(ptrCast::<U8, U64>(item.handle))
+        if handleValue == 0 {
+            if !isNull::<U8>(storage) {
+                freeBytes(storage)
+            }
+            return statusInvalidArgument
+        }
+        if handleValue > 2147483648 {
+            if !isNull::<U8>(storage) {
+                freeBytes(storage)
+            }
+            return statusInvalidArgument
+        }
+        let fd: I32 = I32.truncate(handleValue -% 1)
+        trust {
+            ptrWrite::<PosixPollFd>(
+                ptrAdd::<PosixPollFd>(native, index),
+                PosixPollFd {
+                    fd: fd,
+                    events: pollEventsToNative(item.events),
+                    revents: 0,
+                },
+            )
+        }
+        index += 1
+    }
+    let timeoutMs = pollTimeoutMillis(timeoutNanos)
+    let ready: I32 = posixPollTimeout(native, count, timeoutMs)
+    if ready < 0 {
+        let error = lastError()
+        if !isNull::<U8>(storage) {
+            freeBytes(storage)
+        }
+        if isInterruptedError(error) {
+            return statusWouldBlock
+        }
+        return statusFromError(error)
+    }
+    index = 0
+    while index < count {
+        let entry = ptrReadMut::<PosixPollFd>(ptrAdd::<PosixPollFd>(native, index))
+        let item = ptrReadMut::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index))
+        ptrWrite::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index), RuntimePollItem {
+            handle: item.handle,
+            events: item.events,
+            revents: pollEventsFromNative(entry.revents),
+        })
+        index += 1
+    }
+    if !isNull::<U8>(storage) {
+        freeBytes(storage)
+    }
+    if ready < 0 {
+        return statusSystemError
+    }
+    ptrWrite::<USize>(outReady, USize.truncate(ready))
+    return statusOk
+}
+
+@Os(Windows)
+@Export("GetFileType")
+trust extern "C" fun cGetFileType(handle: CPointer<U8>) -> U32
+
+@Os(Windows)
+@Export("PeekNamedPipe")
+trust extern "C" fun cPeekNamedPipe(
+    handle: CPointer<U8>,
+    buffer: CPointer<U8>,
+    bufferSize: U32,
+    outRead: CPointer<U32>,
+    outAvailable: CPointer<U32>,
+    outLeft: CPointer<U32>,
+) -> I32
+
+@Os(Windows)
+fun windowsHandleReady(handleValue: U64, events: U32) -> U32 {
+    if handleValue == 0 {
+        return 0
+    }
+    let handle = ptrFromAddr::<U8>(handleValue as USize)
+    let fileType: U32 = trust { cGetFileType(handle) }
+    if fileType == 1 || fileType == 2 {
+        // 磁盘文件与字符设备始终可读写。
+        return events
+    }
+    if fileType == 3 {
+        var available: U32 = 0
+        let ok: I32 = trust {
+            cPeekNamedPipe(handle, nullPtr::<U8>(), 0u32, nullPtr::<U32>(),
+                addressOfMut::<U32>(mut available), nullPtr::<U32>())
+        }
+        if ok == 0 {
+            let error = lastError()
+            if error == 109 || error == 232 || error == 233 {
+                return 1u32 | 4u32
+            }
+            return 4u32
+        }
+        if (events & 1u32) != 0 && available > 0 {
+            return 1u32
+        }
+        if (events & 2u32) != 0 {
+            return 2u32
+        }
+        return 0
+    }
+    return 0
+}
+
+@Os(Windows)
+pkg fun pollHandles(
+    items: CPointer<RuntimePollItem>,
+    count: USize,
+    timeoutNanos: U64,
+    outReady: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outReady) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outReady, 0)
+    if count != 0 && isNull::<RuntimePollItem>(items) {
+        return statusInvalidArgument
+    }
+    var start: U64 = 0
+    let startStatus = monotonicNanos(addressOfMut::<U64>(mut start))
+    if startStatus != statusOk {
+        return startStatus
+    }
+    let infinite = timeoutNanos == 18446744073709551615
+    while true {
+        var readyCount: USize = 0
+        var index: USize = 0
+        while index < count {
+            let item = ptrReadMut::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index))
+            var revents: U32 = 0
+            if !isNull::<U8>(item.handle) {
+                let handleValue = ptrReadMut::<U64>(ptrCast::<U8, U64>(item.handle))
+                revents = windowsHandleReady(handleValue, item.events)
+            }
+            ptrWrite::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index), RuntimePollItem {
+                handle: item.handle,
+                events: item.events,
+                revents: revents,
+            })
+            if revents != 0 {
+                readyCount += 1
+            }
+            index += 1
+        }
+        if readyCount != 0 {
+            ptrWrite::<USize>(outReady, readyCount)
+            return statusOk
+        }
+        if !infinite {
+            var now: U64 = 0
+            let nowStatus = monotonicNanos(addressOfMut::<U64>(mut now))
+            if nowStatus != statusOk {
+                return nowStatus
+            }
+            if now >= start && now - start >= timeoutNanos {
+                return statusOk
+            }
+            var remaining = timeoutNanos - (now - start)
+            if remaining > 1000000 {
+                remaining = 1000000
+            }
+            let _ = sleepNanos(remaining)
+        } else {
+            let _ = sleepNanos(1000000)
+        }
+    }
+    return statusOk
+}
