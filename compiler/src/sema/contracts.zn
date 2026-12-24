@@ -4,21 +4,448 @@
 
 use zeno.ast.{
     Annotation, AssignOperator, AstArena, BinaryOperator, BlockId, NodeId, PatternId, StmtId,
-    noBlock, noNode, noStmt
+    noBlock, noNode, noStmt,
 }
-use zeno.hir.ResolvedPackage
+use zeno.hir.{
+    HirAnnotationKind, HirDeclKind, HirExprKind, HirFnId, ModuleId, ResolvedPackage,
+    nonnegativeIntegerValue, noHirExpr, noHirFn,
+}
 use zeno.sema.contractFacts.{
-    ContractFact, ContractPath, appendFacts, contractTermText, factEntailed, factsContradict,
-    negateConditionFacts, parseConditionFacts, substituteNamedFact, substituteResultFact
+    ContractConsts, ContractFact, ContractPath, ContractRule, appendFacts, contractTermText,
+    factEntailed, factsContradict, negateConditionFacts, parseConditionFacts, substituteConstantsFact,
+    substituteNamedFact, substituteResultFact,
 }
 use zeno.sema.state.{BodyReuse, FnMeta, SemaState}
 use zeno.sema.support.{semaError, setCurrentModule}
 
+// ============================================================================
+// Contract constant folding and callee contract rule instantiation.
+// ============================================================================
+
+fun formatU64Const(value: U64) -> String {
+    var out = String.withCapacity(24)
+    out.pushFormat(value)
+    return move out
+}
+
+fun collectConstSubst(state: SemaState) -> ContractConsts {
+    var names = Vec::<String>.withCapacity(8)
+    var values = Vec::<String>.withCapacity(8)
+    for di in 0..state.hir.decls.len() {
+        let decl = state.hir.decls.at(di)
+        if decl.kind != HirDeclKind.Const || decl.initExpr == noHirExpr ||
+            decl.initExpr >= state.hir.exprs.len() {
+            continue
+        }
+        let initExpr = state.hir.expr(decl.initExpr)
+        if initExpr.kind != HirExprKind.Literal {
+            continue
+        }
+        match nonnegativeIntegerValue(initExpr.literal) {
+            Some(value) => {
+                var exists = false
+                for i in 0..names.len() {
+                    if names.at(i).view() == decl.name.view() {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    names.push(String.from(decl.name.view()))
+                    values.push(formatU64Const(value))
+                }
+            }
+            None => {}
+        }
+    }
+    return ContractConsts { names: move names, values: move values }
+}
+
+fun normalizeFactWithConsts(fact: ContractFact, consts: ContractConsts) -> ContractFact {
+    return substituteConstantsFact(fact, consts)
+}
+
+fun normalizeFactsWithConsts(source: Vec<ContractFact>, consts: ContractConsts) -> Vec<ContractFact> {
+    var out = Vec::<ContractFact>.withCapacity(source.len())
+    for i in 0..source.len() {
+        let fact = source.at(i)
+        out.push(normalizeFactWithConsts(fact, consts))
+    }
+    return move out
+}
+
+fun containsContractFact(facts: Vec<ContractFact>, fact: ContractFact) -> Bool {
+    for i in 0..facts.len() {
+        let existing = facts.at(i)
+        if existing.lhs.view() == fact.lhs.view() && existing.op == fact.op &&
+            existing.rhs.view() == fact.rhs.view() {
+            return true
+        }
+    }
+    return false
+}
+
+fun applyContractRules(mut assumptions: Vec<ContractFact>, rules: Vec<ContractRule>) {
+    if rules.len() == 0 {
+        return
+    }
+    for _ in 0..3 {
+        var changed = false
+        for ri in 0..rules.len() {
+            let rule = rules.at(ri)
+            var allHold = true
+            for ai in 0..rule.antecedent.len() {
+                if !factEntailed(assumptions, rule.antecedent.at(ai)) {
+                    allHold = false
+                    break
+                }
+            }
+            if !allHold {
+                continue
+            }
+            for ci in 0..rule.consequent.len() {
+                let fact = rule.consequent.at(ci)
+                if !containsContractFact(assumptions, fact) {
+                    assumptions.push(ContractFact {
+                        lhs: String.from(fact.lhs.view()),
+                        op: fact.op,
+                        rhs: String.from(fact.rhs.view()),
+                    })
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            return
+        }
+    }
+}
+
+fun copyRuleList(source: Vec<ContractRule>) -> Vec<ContractRule> {
+    var out = Vec::<ContractRule>.withCapacity(source.len())
+    for i in 0..source.len() {
+        let rule = source.at(i)
+        var antecedent = Vec::<ContractFact>.withCapacity(rule.antecedent.len())
+        appendFacts(mut antecedent, rule.antecedent)
+        var consequent = Vec::<ContractFact>.withCapacity(rule.consequent.len())
+        appendFacts(mut consequent, rule.consequent)
+        out.push(ContractRule { antecedent: move antecedent, consequent: move consequent })
+    }
+    return move out
+}
+
+fun trimContractText(text: Text) -> Text {
+    var start: USize = 0
+    var end = text.len()
+    while start < end && (text.byteAt(start) == 32 || text.byteAt(start) == 9 ||
+        text.byteAt(start) == 10 || text.byteAt(start) == 13) {
+        start += 1
+    }
+    while end > start && (text.byteAt(end - 1) == 32 || text.byteAt(end - 1) == 9 ||
+        text.byteAt(end - 1) == 10 || text.byteAt(end - 1) == 13) {
+        end -= 1
+    }
+    return text.slice(start, end)
+}
+
+fun stripOuterTextParens(text: Text) -> Text {
+    var current = trimContractText(text)
+    var changed = true
+    while changed && current.len() >= 2 && current.byteAt(0) == 40 &&
+        current.byteAt(current.len() - 1) == 41 {
+        changed = false
+        var depth: I32 = 0
+        var balanced = true
+        for i in 0..current.len() {
+            let byte = current.byteAt(i)
+            if byte == 40 {
+                depth += 1
+            } else if byte == 41 {
+                depth -= 1
+                if depth == 0 && i + 1 < current.len() {
+                    balanced = false
+                    break
+                }
+            }
+        }
+        if balanced && depth == 0 {
+            current = trimContractText(current.slice(1, current.len() - 1))
+            changed = true
+        }
+    }
+    return current
+}
+
+fun splitTopLevelAndText(text: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(2)
+    var depth: I32 = 0
+    var start: USize = 0
+    var i: USize = 0
+    while i < text.len() {
+        let byte = text.byteAt(i)
+        if byte == 40 {
+            depth += 1
+        } else if byte == 41 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && i + 1 < text.len() && byte == 38 &&
+            text.byteAt(i + 1) == 38 {
+            out.push(String.from(trimContractText(text.slice(start, i))))
+            i += 2
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out.push(String.from(trimContractText(text.slice(start, text.len()))))
+    return move out
+}
+
+fun findTopLevelArrow(text: Text) -> USize {
+    var depth: I32 = 0
+    var i: USize = 0
+    while i + 2 < text.len() {
+        let byte = text.byteAt(i)
+        if byte == 40 {
+            depth += 1
+        } else if byte == 41 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && text.byteAt(i) == 61 && text.byteAt(i + 1) == 61 &&
+            text.byteAt(i + 2) == 62 {
+            return i
+        }
+        i += 1
+    }
+    return 18446744073709551615
+}
+
+struct TextCmpMatch {
+    index: USize
+    length: USize
+    op: U8
+}
+
+fun findTopLevelCmpText(text: Text) -> TextCmpMatch {
+    var depth: I32 = 0
+    var i: USize = 0
+    while i < text.len() {
+        let byte = text.byteAt(i)
+        if byte == 40 {
+            depth += 1
+        } else if byte == 41 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 {
+            if i + 1 < text.len() {
+                let next = text.byteAt(i + 1)
+                if byte == 60 && next == 61 {
+                    return TextCmpMatch { index: i, length: 2, op: 3 }
+                }
+                if byte == 62 && next == 61 {
+                    return TextCmpMatch { index: i, length: 2, op: 5 }
+                }
+                if byte == 61 && next == 61 {
+                    return TextCmpMatch { index: i, length: 2, op: 0 }
+                }
+                if byte == 33 && next == 61 {
+                    return TextCmpMatch { index: i, length: 2, op: 1 }
+                }
+            }
+            if byte == 60 {
+                return TextCmpMatch { index: i, length: 1, op: 2 }
+            }
+            if byte == 62 {
+                return TextCmpMatch { index: i, length: 1, op: 4 }
+            }
+        }
+        i += 1
+    }
+    return TextCmpMatch { index: text.len(), length: 0, op: 0 }
+}
+
+fun parseTextFacts(text: Text, mut facts: Vec<ContractFact>) {
+    let stripped = stripOuterTextParens(text)
+    if stripped.len() == 0 {
+        return
+    }
+    let conjuncts = splitTopLevelAndText(stripped)
+    for ci in 0..conjuncts.len() {
+        let conjunct = stripOuterTextParens(conjuncts.at(ci).view())
+        if conjunct.len() == 0 {
+            continue
+        }
+        let matchInfo = findTopLevelCmpText(conjunct)
+        if matchInfo.length == 0 {
+            continue
+        }
+        let lhs = trimContractText(conjunct.slice(0, matchInfo.index))
+        let rhs = trimContractText(conjunct.slice(matchInfo.index + matchInfo.length, conjunct.len()))
+        if lhs.len() == 0 || rhs.len() == 0 {
+            continue
+        }
+        facts.push(ContractFact {
+            lhs: String.from(lhs),
+            op: matchInfo.op,
+            rhs: String.from(rhs),
+        })
+    }
+}
+
+fun parseRuleText(
+    text: Text, mut antecedent: Vec<ContractFact>, mut consequent: Vec<ContractFact>,
+) {
+    let arrow = findTopLevelArrow(text)
+    if arrow != 18446744073709551615 {
+        parseTextFacts(text.slice(0, arrow), mut antecedent)
+        parseTextFacts(text.slice(arrow + 3, text.len()), mut consequent)
+    } else {
+        parseTextFacts(text, mut consequent)
+    }
+}
+
+fun findCalleeFnMeta(state: SemaState, moduleId: ModuleId, name: Text) -> HirFnId {
+    var found: HirFnId = noHirFn
+    for i in 0..state.fnMetas.len() {
+        let meta = state.fnMetas.at(i)
+        if meta.isExample || meta.name.view() != name {
+            continue
+        }
+        if meta.moduleId == moduleId {
+            return i
+        }
+        if found == noHirFn {
+            found = i
+        } else {
+            return noHirFn
+        }
+    }
+    return found
+}
+
+fun collectCallRules(
+    state: SemaState,
+    consts: ContractConsts,
+    arena: AstArena,
+    moduleId: ModuleId,
+    exprNode: NodeId,
+    resultTerm: Text,
+    mut rules: Vec<ContractRule>,
+) {
+    if exprNode == noNode || exprNode >= arena.exprs.len() {
+        return
+    }
+    let expression = arena.expr(exprNode)
+    match expression.kind {
+        .Paren(operand) => {
+            collectCallRules(state, consts, arena, moduleId, operand.operand, resultTerm, mut rules)
+            return
+        }
+        .Call(call) => {
+            let calleeExpr = arena.expr(call.callee)
+            var calleeName = String.empty()
+            match calleeExpr.kind {
+                .Name(name) => {
+                    calleeName = String.from(name.name.view())
+                }
+                _ => {
+                    return
+                }
+            }
+            let fnId = findCalleeFnMeta(state, moduleId, calleeName.view())
+            if fnId == noHirFn {
+                return
+            }
+            let meta = state.fnMetas.at(fnId)
+            var paramOffset: USize = 0
+            if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
+                paramOffset = 1
+            }
+            let argCount = call.arguments.len()
+            let paramCount = if meta.paramNames.len() > paramOffset {
+                meta.paramNames.len() - paramOffset
+            } else {
+                0
+            }
+            if argCount != paramCount {
+                return
+            }
+            var argTexts = Vec::<String>.withCapacity(argCount)
+            for i in 0..argCount {
+                var text = contractTermText(arena, call.arguments.at(i))
+                if text.len() == 0 {
+                    return
+                }
+                argTexts.push(move text)
+            }
+            for ai in 0..meta.annotations.len() {
+                let annItem = meta.annotations.at(ai)
+                if annItem.kind != HirAnnotationKind.Ensures {
+                    continue
+                }
+                for a in 0..annItem.arguments.len() {
+                    var antecedent = Vec::<ContractFact>.withCapacity(2)
+                    var consequent = Vec::<ContractFact>.withCapacity(2)
+                    parseRuleText(annItem.arguments.at(a).view(), mut antecedent, mut consequent)
+                    if consequent.len() == 0 {
+                        continue
+                    }
+                    var subAntecedent = Vec::<ContractFact>.withCapacity(antecedent.len())
+                    for fi in 0..antecedent.len() {
+                        var fact = ContractFact {
+                            lhs: String.from(antecedent.at(fi).lhs.view()),
+                            op: antecedent.at(fi).op,
+                            rhs: String.from(antecedent.at(fi).rhs.view()),
+                        }
+                        for pi in paramOffset..meta.paramNames.len() {
+                            let argIndex = pi - paramOffset
+                            if argIndex < argTexts.len() {
+                                fact = substituteNamedFact(
+                                    fact, meta.paramNames.at(pi).view(), argTexts.at(argIndex).view(),
+                                )
+                            }
+                        }
+                        fact = substituteConstantsFact(fact, consts)
+                        subAntecedent.push(move fact)
+                    }
+                    var subConsequent = Vec::<ContractFact>.withCapacity(consequent.len())
+                    for ci in 0..consequent.len() {
+                        var fact = ContractFact {
+                            lhs: String.from(consequent.at(ci).lhs.view()),
+                            op: consequent.at(ci).op,
+                            rhs: String.from(consequent.at(ci).rhs.view()),
+                        }
+                        for pi in paramOffset..meta.paramNames.len() {
+                            let argIndex = pi - paramOffset
+                            if argIndex < argTexts.len() {
+                                fact = substituteNamedFact(
+                                    fact, meta.paramNames.at(pi).view(), argTexts.at(argIndex).view(),
+                                )
+                            }
+                        }
+                        if resultTerm.len() > 0 {
+                            fact = substituteResultFact(fact, resultTerm)
+                        }
+                        fact = substituteConstantsFact(fact, consts)
+                        subConsequent.push(move fact)
+                    }
+                    rules.push(ContractRule {
+                        antecedent: move subAntecedent,
+                        consequent: move subConsequent,
+                    })
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fun walkContractStatement(
+    state: SemaState,
+    moduleId: ModuleId,
+    consts: ContractConsts,
     arena: AstArena,
     statementId: StmtId,
     mut conditions: Vec<ContractFact>,
     mut postFacts: Vec<ContractFact>,
+    mut rules: Vec<ContractRule>,
     mut paths: Vec<ContractPath>,
 ) -> Bool {
     if statementId == noStmt {
@@ -27,20 +454,27 @@ fun walkContractStatement(
     let statement = arena.statement(statementId)
     match statement.kind {
         .Return(returnStatement) => {
+            var returnTerm = String.empty()
+            var hasReturnTerm = false
+            if returnStatement.hasValue && returnStatement.value != noNode {
+                returnTerm = contractTermText(arena, returnStatement.value)
+                if returnTerm.len() > 0 {
+                    hasReturnTerm = true
+                    collectCallRules(
+                        state, consts, arena, moduleId, returnStatement.value,
+                        returnTerm.view(), mut rules,
+                    )
+                }
+            }
             var path = ContractPath {
                 conditions: Vec::<ContractFact>.withCapacity(conditions.len()),
                 postFacts: Vec::<ContractFact>.withCapacity(postFacts.len()),
-                returnTerm: String.empty(),
-                hasReturnTerm: false,
+                rules: copyRuleList(rules),
+                returnTerm: move returnTerm,
+                hasReturnTerm: hasReturnTerm,
             }
             appendFacts(mut path.conditions, conditions)
             appendFacts(mut path.postFacts, postFacts)
-            if returnStatement.hasValue && returnStatement.value != noNode {
-                path.returnTerm = contractTermText(arena, returnStatement.value)
-                if path.returnTerm.len() > 0 {
-                    path.hasReturnTerm = true
-                }
-            }
             paths.push(move path)
             return false
         }
@@ -48,6 +482,10 @@ fun walkContractStatement(
             let targetText = contractTermText(arena, assignment.target)
             let valueText = contractTermText(arena, assignment.value)
             if targetText.len() > 0 && valueText.len() > 0 {
+                collectCallRules(
+                    state, consts, arena, moduleId, assignment.value,
+                    targetText.view(), mut rules,
+                )
                 if assignment.op == AssignOperator.Assign {
                     postFacts.push(ContractFact {
                         lhs: String.from(targetText.view()),
@@ -80,6 +518,25 @@ fun walkContractStatement(
             }
             return true
         }
+        .Binding(binding) => {
+            let pattern = arena.pattern(binding.pattern)
+            match pattern.kind {
+                .Binding(ident) => {
+                    var name = String.from(ident.name.view())
+                    if binding.hasInitializer && binding.initializer != noNode {
+                        var initText = contractTermText(arena, binding.initializer)
+                        if initText.len() > 0 {
+                            collectCallRules(
+                                state, consts, arena, moduleId, binding.initializer,
+                                name.view(), mut rules,
+                            )
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return true
+        }
         .Expression(operand) => {
             let expression = arena.exprs.at(operand.operand)
             match expression.kind {
@@ -91,12 +548,17 @@ fun walkContractStatement(
                     appendFacts(mut thenConditions, branchFacts)
                     var thenPost = Vec::<ContractFact>.withCapacity(postFacts.len())
                     appendFacts(mut thenPost, postFacts)
+                    var thenRules = copyRuleList(rules)
                     if ifExpr.thenBlock != noBlock {
                         walkContractBlock(
+                            state,
+                            moduleId,
+                            consts,
                             arena,
                             ifExpr.thenBlock,
                             mut thenConditions,
                             mut thenPost,
+                            mut thenRules,
                             false,
                             mut paths,
                         )
@@ -105,19 +567,25 @@ fun walkContractStatement(
                     var elseConditions = Vec::<ContractFact>.withCapacity(conditions.len() + negatedFacts.len())
                     appendFacts(mut elseConditions, conditions)
                     appendFacts(mut elseConditions, negatedFacts)
+                    var elseRules = copyRuleList(rules)
                     if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
                         var elsePost = Vec::<ContractFact>.withCapacity(postFacts.len())
                         appendFacts(mut elsePost, postFacts)
                         walkContractBlock(
+                            state,
+                            moduleId,
+                            consts,
                             arena,
                             ifExpr.elseBlock,
                             mut elseConditions,
                             mut elsePost,
+                            mut elseRules,
                             false,
                             mut paths,
                         )
                     }
                     conditions = move elseConditions
+                    rules = move elseRules
                     return true
                 }
                 _ => {}
@@ -129,10 +597,14 @@ fun walkContractStatement(
     return true
 }
 fun walkContractBlock(
+    state: SemaState,
+    moduleId: ModuleId,
+    consts: ContractConsts,
     arena: AstArena,
     blockId: BlockId,
     mut conditions: Vec<ContractFact>,
     mut postFacts: Vec<ContractFact>,
+    mut rules: Vec<ContractRule>,
     recordFallthrough: Bool,
     mut paths: Vec<ContractPath>,
 ) {
@@ -147,10 +619,14 @@ fun walkContractBlock(
         }
         let statementId = block.statements.at(i)
         let next = walkContractStatement(
+            state,
+            moduleId,
+            consts,
             arena,
             statementId,
             mut conditions,
             mut postFacts,
+            mut rules,
             mut paths,
         )
         if !next {
@@ -165,6 +641,7 @@ fun walkContractBlock(
         var path = ContractPath {
             conditions: Vec::<ContractFact>.withCapacity(conditions.len()),
             postFacts: Vec::<ContractFact>.withCapacity(postFacts.len()),
+            rules: copyRuleList(rules),
             returnTerm: String.empty(),
             hasReturnTerm: false,
         }
@@ -315,6 +792,7 @@ fun checkFunctionContractFromAnnotations(
     if !meta.hasBody || bodyBlock == noBlock {
         return
     }
+    let consts = collectConstSubst(state)
     var requiresFacts = Vec::<ContractFact>.withCapacity(4)
     var ensuresFacts = Vec::<ContractFact>.withCapacity(4)
     var implications = Vec::<EnsuresImplication>.withCapacity(2)
@@ -372,6 +850,8 @@ fun checkFunctionContractFromAnnotations(
     if !hasRequires && !hasEnsures {
         return
     }
+    requiresFacts = normalizeFactsWithConsts(requiresFacts, consts)
+    ensuresFacts = normalizeFactsWithConsts(ensuresFacts, consts)
     if factsContradict(requiresFacts) {
         semaError(
             mut state,
@@ -387,11 +867,16 @@ fun checkFunctionContractFromAnnotations(
     var paths = Vec::<ContractPath>.withCapacity(4)
     var initialConditions = Vec::<ContractFact>.withCapacity(0)
     var initialPost = Vec::<ContractFact>.withCapacity(0)
+    var initialRules = Vec::<ContractRule>.withCapacity(0)
     walkContractBlock(
+        state,
+        meta.moduleId,
+        consts,
         arena,
         bodyBlock,
         mut initialConditions,
         mut initialPost,
+        mut initialRules,
         true,
         mut paths,
     )
@@ -404,8 +889,9 @@ fun checkFunctionContractFromAnnotations(
             requiresFacts.len() + path.conditions.len() + path.postFacts.len(),
         )
         appendFacts(mut baseAssumptions, requiresFacts)
-        appendFacts(mut baseAssumptions, path.conditions)
-        appendFacts(mut baseAssumptions, path.postFacts)
+        appendFacts(mut baseAssumptions, normalizeFactsWithConsts(path.conditions, consts))
+        appendFacts(mut baseAssumptions, normalizeFactsWithConsts(path.postFacts, consts))
+        applyContractRules(mut baseAssumptions, path.rules)
         for f in 0..ensuresFacts.len() {
             let origGoal = ensuresFacts.at(f)
             var goal = ContractFact {
@@ -419,6 +905,7 @@ fun checkFunctionContractFromAnnotations(
                     goal = substituteResultFact(goal, path.returnTerm.view())
                 }
             }
+            goal = normalizeFactWithConsts(goal, consts)
             var entailed = factEntailed(baseAssumptions, goal)
             if !entailed && path.postFacts.len() == 0 && isOldIdentityFact(goal) {
                 entailed = true
@@ -458,15 +945,23 @@ fun checkFunctionContractFromAnnotations(
                 let inner = term.slice(5, term.len() - 1).trim()
                 var resultGoals = substituteFactList(implication.consequent, path.returnTerm.view(), true)
                 goals = substituteFactListNamed(move resultGoals, implication.patternBinding.view(), inner)
+                goals = normalizeFactsWithConsts(move goals, consts)
+                applyContractRules(mut assumptions, path.rules)
             } else {
-                let antecedentSub = substituteFactList(
+                let rawAntecedent = substituteFactList(
                     implication.antecedent, path.returnTerm.view(), path.hasReturnTerm,
                 )
+                let antecedentSub = normalizeFactsWithConsts(rawAntecedent, consts)
                 appendFacts(mut assumptions, antecedentSub)
+                applyContractRules(mut assumptions, path.rules)
                 if factsContradict(assumptions) {
                     continue
                 }
-                goals = substituteFactList(implication.consequent, path.returnTerm.view(), path.hasReturnTerm)
+                let rawGoals = substituteFactList(
+                    implication.consequent, path.returnTerm.view(), path.hasReturnTerm,
+                )
+                goals = normalizeFactsWithConsts(rawGoals, consts)
+                applyContractRules(mut assumptions, path.rules)
             }
             var unproven = false
             for f in 0..goals.len() {
