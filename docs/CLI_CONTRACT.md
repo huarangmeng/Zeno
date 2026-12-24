@@ -87,13 +87,17 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 ```sh
 zeno context <file.zn | dir> --hole <name> [--json | --format json]
 zeno context <file.zn | dir> --at <file>:<byte> [--json | --format json]
+zeno context <file.zn | dir> --function <name> [--json | --format json]
+zeno context <file.zn | dir> --hole <name> --max-candidates <N> --json
 zeno context <file.zn | dir> --hole <name> --overlay <path>=<draft-file> --json
 ```
 
 - `--hole` 按名字定位命名占位符；同名多处返回 `queryStatus: "ambiguous"` 及 `matches`（符号与范围）供消歧，退出码 `1`。需要唯一消歧时改用 `--at`。
 - `--at` 的 `<file>` 是与包内模块路径后缀匹配的源码路径，`<byte>` 是从零开始的 UTF-8 字节偏移；选择包含该字节的最内层表达式，空白或越界处返回 `queryStatus: "noExpression"`，退出码 `1`。目标不存在返回 `noTarget`。
+- `--function <name>` 按简单名或限定名定位函数（同名多处返回 `ambiguous`），返回该函数的返回类型、参数权限、显式约束/效果、返回来源与经调用边到达的示例，`target.kind` 为 `"function"`。
+- `--max-candidates <N>` 限制候选数量（默认 `8`，允许 `1..256`）；预算不足时 `coverage.search` 为 `"truncated"` 并在 `unknowns` 说明，核心上下文（期望类型、可用变量、事实、硬约束、返回来源）不受影响。
 - `--overlay <path>=<draft-file>` 用只读内存草稿替换一个源文件，优先于磁盘内容；可用于编辑器中尚未保存的修改。草稿不发布摘要缓存、不修改源文件或 `Zeno.api`。
-- `--json`（等价 `--format json`）输出单行协议对象，含 `schemaVersion`、`tool`、`queryStatus`、`sourceStatus`（`complete`/`incomplete`/`invalid`）、`snapshotId`、`target`、`symbol`、`expected`/`expectedReason`/`actual`、`available`（含权限与 `reason`）、`facts`/`factTexts`（每条含 `kind`、`reason` 与来源位置）、`lostFacts`（失效事实、失效原因与失效位置）、`constraints`/`effects`/`derivedEffects`/`returnSources`、`evidence`、`examples`、`candidates`、`unknowns`、`diagnostics`。`snapshotId` 由 `check`、`context`、`preview` 共用的快照入口计算，`check --stats-json` 的 `snapshot_id` 字段与之一致。正常源程序取得上下文退出码为 `0`；合法草稿但含 `hole` 时 `sourceStatus` 为 `incomplete` 且仍返回 `0`，正常 `check` 仍报 `E0311`。
+- `--json`（等价 `--format json`）输出单行协议对象，含 `schemaVersion`、`tool`、`queryStatus`、`sourceStatus`（`complete`/`incomplete`/`invalid`）、`snapshotId`、`target`、`symbol`、`expected`/`expectedReason`/`actual`、`available`（含权限与 `reason`）、`facts`/`factTexts`（每条含 `kind`、`reason` 与来源位置）、`lostFacts`（失效事实、失效原因与失效位置）、`constraints`/`effects`/`derivedEffects`/`returnSources`、`evidence`、`examples`（按调用依赖裁剪到确实到达目标的断言）、`candidates`/`alternatives`（后者含 `expression`、`status`、`source`、`requires`、`effects`、`imports`、`calls` 声明摘要）、`coverage`、`unknowns`、`diagnostics`。候选由目标类型、返回来源、可用值与事实按正式类型合一和前置条件推导，不依赖方法名特例。`snapshotId` 由 `check`、`context`、`preview` 共用的快照入口计算，`check --stats-json` 的 `snapshot_id` 字段与之一致。正常源程序取得上下文退出码为 `0`；合法草稿但含 `hole` 时 `sourceStatus` 为 `incomplete` 且仍返回 `0`，正常 `check` 仍报 `E0311`。
 - 退出码：成功或合法草稿取得上下文 `0`；目标不存在/歧义/无表达式、解析失败等 `1`；选项用法错误 `2`；内部错误 `3`。
 
 ### 2.7 `zeno preview`

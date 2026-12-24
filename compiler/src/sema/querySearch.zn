@@ -1,0 +1,1635 @@
+// ============================================================================
+// Semantic analysis: type-directed candidate search and dependency slicing for
+// context queries. Uses formal type unification, visibility, permissions and
+// facts; never hard-codes method names.
+// ============================================================================
+
+use core.traits.Ordering
+use zeno.ast.{AstArena, Visibility}
+use zeno.diag.{FileId, Position, Span}
+use zeno.hir.{
+    HirAccessMode, HirAnnotationKind, HirBodyId, HirDeclId, HirDeclKind, HirExprId, HirExampleEntry,
+    HirExprKind, HirFnId, HirFunction, HirGenericArgKind, HirGenericParamKind, HirLocalId, HirModule,
+    HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, QueryCandidate, ResolvedPackage,
+    effectAllocates, effectAsync, effectForeignCall, effectMayBlock, effectMayPanic, effectWritesMemory,
+    noHirDecl, noHirExpr, noHirFn, noHirLocal, noHirType,
+}
+use zeno.sema.annotations.hasAnnotationKind
+use zeno.sema.borrow.evalPlaceAccess
+use zeno.sema.facts.{containsSlotFact, slotFactKey}
+use zeno.sema.method.methodOwnerDeclForType
+use zeno.sema.signatures.inferredEffects
+use zeno.sema.state.{BodyContext, FnMeta, InferBinding, MethodInfo, SemaState}
+use zeno.sema.symbols.fieldIsVisible
+use zeno.sema.typeInfer.{setInferBinding, typeContainsInferred, unifyHirTypes}
+use zeno.sema.typeOps.substituteType
+use zeno.sema.types.{primitiveOfType, typeContainsView}
+
+// ----------------------------------------------------------------------------
+// Deterministic type rendering shared with context output.
+// ----------------------------------------------------------------------------
+
+fun appendPrettyTypeHir(
+    hir: HirModule, typeId: HirTypeId, depth: USize, mut out: String,
+) {
+    if depth > 12 || typeId == noHirType || typeId >= hir.types.len() {
+        out.push("?")
+        return
+    }
+    let ty = hir.types.at(typeId)
+    match ty.kind {
+        .Primitive => {
+            match ty.primitive {
+                .Unit => out.push("Unit")
+                .Bool => out.push("Bool")
+                .Char => out.push("Char")
+                .I8 => out.push("I8")
+                .I16 => out.push("I16")
+                .I32 => out.push("I32")
+                .I64 => out.push("I64")
+                .I128 => out.push("I128")
+                .ISize => out.push("ISize")
+                .U8 => out.push("U8")
+                .U16 => out.push("U16")
+                .U32 => out.push("U32")
+                .U64 => out.push("U64")
+                .U128 => out.push("U128")
+                .USize => out.push("USize")
+                .F32 => out.push("F32")
+                .F64 => out.push("F64")
+                .Text => out.push("Text")
+                .Never => out.push("Never")
+            }
+        }
+        .Named | .DynInterface => {
+            if ty.kind == HirTypeKind.DynInterface {
+                out.push("dyn ")
+            }
+            if ty.kind == HirTypeKind.Named && ty.declId < hir.decls.len() {
+                let decl = hir.decls.at(ty.declId)
+                if decl.name.view() == "Bytes" {
+                    out.push("Bytes")
+                    return
+                }
+                if (decl.name.view() == "Slice" || decl.name.view() == "MutSlice") &&
+                    ty.genericArgs.len() == 1 && ty.genericArgs.at(0).kind == HirGenericArgKind.Type {
+                    let elemId = ty.genericArgs.at(0).typeId
+                    if elemId < hir.types.len() {
+                        let elem = hir.types.at(elemId)
+                        if elem.kind == HirTypeKind.Primitive && elem.primitive == .U8 {
+                            if decl.name.view() == "Slice" {
+                                out.push("Bytes")
+                            } else {
+                                out.push("MutBytes")
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+            if ty.declId < hir.decls.len() {
+                out.push(hir.decls.at(ty.declId).name.view())
+            } else {
+                out.push("?")
+            }
+            if ty.genericArgs.len() > 0 {
+                out.pushChar('<')
+                for i in 0..ty.genericArgs.len() {
+                    if i != 0 {
+                        out.push(", ")
+                    }
+                    let arg = ty.genericArgs.at(i)
+                    match arg.kind {
+                        .Type => appendPrettyTypeHir(hir, arg.typeId, depth + 1, mut out)
+                        .ConstInt => out.pushFormat(arg.intValue)
+                        .ConstBool => out.push(if arg.boolValue { "true" } else { "false" })
+                        .ConstString => out.push(arg.stringValue.view())
+                    }
+                }
+                out.pushChar('>')
+            }
+        }
+        .Tuple => {
+            out.pushChar('(')
+            for i in 0..ty.elements.len() {
+                if i != 0 {
+                    out.push(", ")
+                }
+                appendPrettyTypeHir(hir, ty.elements.at(i), depth + 1, mut out)
+            }
+            out.pushChar(')')
+        }
+        .Array => {
+            out.push("Array<")
+            appendPrettyTypeHir(hir, ty.innerType, depth + 1, mut out)
+            out.push(", ")
+            out.pushFormat(ty.arrayLength)
+            out.pushChar('>')
+        }
+        .Slice => {
+            if ty.innerType < hir.types.len() {
+                let inner = hir.types.at(ty.innerType)
+                if inner.kind == HirTypeKind.Primitive && inner.primitive == HirPrimitiveKind.U8 {
+                    out.push("Bytes")
+                    return
+                }
+            }
+            out.push("Slice<")
+            appendPrettyTypeHir(hir, ty.innerType, depth + 1, mut out)
+            out.pushChar('>')
+        }
+        .MutSlice => {
+            if ty.innerType < hir.types.len() {
+                let inner = hir.types.at(ty.innerType)
+                if inner.kind == HirTypeKind.Primitive && inner.primitive == HirPrimitiveKind.U8 {
+                    out.push("MutBytes")
+                    return
+                }
+            }
+            out.push("MutSlice<")
+            appendPrettyTypeHir(hir, ty.innerType, depth + 1, mut out)
+            out.pushChar('>')
+        }
+        .Pointer => {
+            out.push(if ty.isMutable { "PtrMut<" } else { "Ptr<" })
+            appendPrettyTypeHir(hir, ty.innerType, depth + 1, mut out)
+            out.pushChar('>')
+        }
+        .Function => {
+            out.push("Fn(")
+            for i in 0..ty.elements.len() {
+                if i != 0 {
+                    out.push(", ")
+                }
+                appendPrettyTypeHir(hir, ty.elements.at(i), depth + 1, mut out)
+            }
+            out.push(") -> ")
+            appendPrettyTypeHir(hir, ty.innerType, depth + 1, mut out)
+        }
+        .Inferred => out.push("_")
+        .Error => out.push("<error>")
+    }
+}
+
+pub fun prettyHirType(hir: HirModule, typeId: HirTypeId) -> String {
+    var out = String.withCapacity(32)
+    appendPrettyTypeHir(hir, typeId, 0, mut out)
+    return move out
+}
+
+// ----------------------------------------------------------------------------
+// Search nodes and base values.
+// ----------------------------------------------------------------------------
+
+struct SearchNode {
+    expr: String
+    typeId: HirTypeId
+    sourceRoot: String
+    localId: HirLocalId
+    hasLocal: Bool
+    depth: USize
+    requires: Vec<String>
+    effects: Vec<String>
+    calls: Vec<String>
+    readable: Bool
+    writable: Bool
+    movable: Bool
+}
+
+fun copyStringList(source: Vec<String>) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(source.len())
+    for i in 0..source.len() {
+        out.push(String.from(source.at(i).view()))
+    }
+    return move out
+}
+
+fun copySearchNode(source: SearchNode) -> SearchNode {
+    return SearchNode {
+        expr: String.from(source.expr.view()),
+        typeId: source.typeId,
+        sourceRoot: String.from(source.sourceRoot.view()),
+        localId: source.localId,
+        hasLocal: source.hasLocal,
+        depth: source.depth,
+        requires: copyStringList(source.requires),
+        effects: copyStringList(source.effects),
+        calls: copyStringList(source.calls),
+        readable: source.readable,
+        writable: source.writable,
+        movable: source.movable,
+    }
+}
+
+fun appendUnique(mut target: Vec<String>, value: Text) {
+    if value.len() == 0 {
+        return
+    }
+    for i in 0..target.len() {
+        if target.at(i).view() == value {
+            return
+        }
+    }
+    target.push(String.from(value))
+}
+
+fun collectBaseNodes(
+    state: SemaState,
+    ctx: BodyContext,
+    arena: AstArena,
+    span: Span,
+) -> Vec<SearchNode> {
+    var seen = Vec::<String>.withCapacity(8)
+    var out = Vec::<SearchNode>.withCapacity(8)
+    var s = ctx.scopes.len()
+    while s > 0 {
+        s -= 1
+        let scope = ctx.scopes.at(s)
+        var b = scope.len()
+        while b > 0 {
+            b -= 1
+            let binding = scope.at(b)
+            var shadowed = false
+            for k in 0..seen.len() {
+                if seen.at(k).view() == binding.name.view() {
+                    shadowed = true
+                    break
+                }
+            }
+            if shadowed {
+                continue
+            }
+            seen.push(String.from(binding.name.view()))
+            if !binding.initialized || binding.moved || binding.typeId == noHirType {
+                continue
+            }
+            let verdict = evalPlaceAccess(
+                state, ctx, arena, binding.localId, Vec::<String>.empty(), span, true,
+            )
+            if !verdict.readable && !verdict.writable && !verdict.movable {
+                continue
+            }
+            out.push(SearchNode {
+                expr: String.from(binding.name.view()),
+                typeId: binding.typeId,
+                sourceRoot: String.from(binding.name.view()),
+                localId: binding.localId,
+                hasLocal: true,
+                depth: 0,
+                requires: Vec::<String>.withCapacity(0),
+                effects: Vec::<String>.withCapacity(0),
+                calls: Vec::<String>.withCapacity(0),
+                readable: verdict.readable,
+                writable: verdict.writable,
+                movable: verdict.movable,
+            })
+        }
+    }
+    // Stable alphabetical order for deterministic candidate ordering.
+    var i: USize = 1
+    while i < out.len() {
+        var j = i
+        while j > 0 {
+            if out.at(j).expr.view().cmp(out.at(j - 1).expr.view()) != .Less {
+                break
+            }
+            out.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    return move out
+}
+
+struct SourceConstraint {
+    hasConstraint: Bool
+    names: Vec<String>
+}
+
+fun sourceConstraintFor(ctx: BodyContext) -> SourceConstraint {
+    var names = Vec::<String>.withCapacity(2)
+    var hasConstraint = false
+    for i in 0..ctx.returnSources.len() {
+        let source = ctx.returnSources.at(i)
+        if source.hasParameter && source.parameterIndex < ctx.paramNames.len() {
+            hasConstraint = true
+            appendUnique(mut names, ctx.paramNames.at(source.parameterIndex).view())
+        } else if source.isSelf && ctx.paramNames.len() > 0 &&
+            ctx.paramNames.at(0).view() == "self" {
+            hasConstraint = true
+            appendUnique(mut names, "self")
+        }
+    }
+    return SourceConstraint { hasConstraint: hasConstraint, names: move names }
+}
+
+fun sourceAllowed(node: SearchNode, constraint: SourceConstraint) -> Bool {
+    if !constraint.hasConstraint {
+        return true
+    }
+    if node.sourceRoot.len() == 0 {
+        return false
+    }
+    for i in 0..constraint.names.len() {
+        if constraint.names.at(i).view() == node.sourceRoot.view() {
+            return true
+        }
+    }
+    return false
+}
+
+// ----------------------------------------------------------------------------
+// Visibility, signatures and effects.
+// ----------------------------------------------------------------------------
+
+fun functionVisible(state: SemaState, package: ResolvedPackage, fn: HirFunction) -> Bool {
+    if fn.moduleId == state.currentModuleId {
+        return true
+    }
+    match fn.visibility {
+        .Public => return true
+        .Private => return false
+        .Package => {
+            if fn.moduleId >= package.modules.len() || state.currentModuleId >= package.modules.len() {
+                return false
+            }
+            return package.modules.at(fn.moduleId).packageName.view() ==
+                package.modules.at(state.currentModuleId).packageName.view()
+        }
+    }
+}
+
+fun sourceSuffix(state: SemaState, meta: FnMeta, returnType: HirTypeId) -> String {
+    if !meta.hasExplicitFrom || meta.returnSources.len() == 0 {
+        return String.empty()
+    }
+    var out = String.from(" from ")
+    for i in 0..meta.returnSources.len() {
+        if i != 0 {
+            out.push(", ")
+        }
+        let source = meta.returnSources.at(i)
+        if source.hasParameter && source.parameterIndex < meta.paramNames.len() {
+            out.push(meta.paramNames.at(source.parameterIndex).view())
+        } else if source.isSelf {
+            out.push("self")
+        }
+        for f in 0..source.fields.len() {
+            out.pushChar('.')
+            out.push(source.fields.at(f).name.view())
+        }
+    }
+    return move out
+}
+
+fun declarationSummary(
+    state: SemaState,
+    method: MethodInfo,
+    meta: FnMeta,
+    returnType: HirTypeId,
+    receiverTypeId: HirTypeId,
+) -> String {
+    var out = String.withCapacity(64)
+    if method.ownerDecl < state.hir.decls.len() {
+        out.push(state.hir.decls.at(method.ownerDecl).qualifiedName.view())
+        out.pushChar('.')
+    }
+    out.push(method.name.view())
+    out.pushChar('(')
+    let offset: USize = if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
+        1
+    } else {
+        0
+    }
+    var first = true
+    if offset > 0 {
+        out.push("self: ")
+        out.push(prettyHirType(state.hir, receiverTypeId).view())
+        first = false
+    }
+    for i in offset..meta.paramNames.len() {
+        if i >= meta.paramTypes.len() {
+            break
+        }
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(meta.paramNames.at(i).view())
+        out.push(": ")
+        out.push(prettyHirType(state.hir, meta.paramTypes.at(i)).view())
+    }
+    out.push(") -> ")
+    out.push(prettyHirType(state.hir, returnType).view())
+    out.push(sourceSuffix(state, meta, returnType).view())
+    return move out
+}
+
+fun callerEffectViolated(state: SemaState, callerFnId: HirFnId, callee: HirFunction) -> Bool {
+    if callerFnId >= state.fnMetas.len() {
+        return false
+    }
+    let caller = state.fnMetas.at(callerFnId)
+    let effects = callee.effects
+    if hasAnnotationKind(caller.annotations, .NoAlloc) && (effects & effectAllocates) != 0 {
+        return true
+    }
+    if hasAnnotationKind(caller.annotations, .NoPanic) && (effects & effectMayPanic) != 0 {
+        return true
+    }
+    if hasAnnotationKind(caller.annotations, .NoBlock) && (effects & effectMayBlock) != 0 {
+        return true
+    }
+    if hasAnnotationKind(caller.annotations, .Pure) &&
+        (effects & (effectAllocates | effectWritesMemory | effectMayBlock |
+            effectAsync | effectForeignCall)) != 0 {
+        return true
+    }
+    return false
+}
+
+fun collectCalleeEffects(callee: HirFunction, meta: FnMeta, mut target: Vec<String>) {
+    var labels = Vec::<String>.withCapacity(8)
+    inferredEffects(callee.effects, mut labels)
+    for i in 0..labels.len() {
+        appendUnique(mut target, labels.at(i).view())
+    }
+    for i in 0..meta.annotations.len() {
+        let annItem = meta.annotations.at(i)
+        match annItem.kind {
+            .Pure => appendUnique(mut target, "Pure")
+            .NoAlloc => appendUnique(mut target, "NoAlloc")
+            .NoBlock => appendUnique(mut target, "NoBlock")
+            .NoPanic => appendUnique(mut target, "NoPanic")
+            .Total => appendUnique(mut target, "Total")
+            .May => appendUnique(mut target, "May")
+            _ => {}
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Precondition checking against the current fact store.
+// ----------------------------------------------------------------------------
+
+fun identByte(byte: U8) -> Bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fun replaceTokenText(text: Text, token: Text, replacement: Text) -> String {
+    if token.len() == 0 || replacement.len() == 0 {
+        return String.from(text)
+    }
+    var out = String.withCapacity(text.len() + replacement.len())
+    var i: USize = 0
+    while i < text.len() {
+        if i + token.len() <= text.len() && text.slice(i, i + token.len()) == token {
+            let beforeOk = i == 0 || !identByte(text.byteAt(i - 1))
+            let afterIndex = i + token.len()
+            let afterOk = afterIndex >= text.len() || !identByte(text.byteAt(afterIndex))
+            if beforeOk && afterOk {
+                out.push(replacement)
+                i += token.len()
+                continue
+            }
+        }
+        out.push(text.slice(i, i + 1))
+        i += 1
+    }
+    return move out
+}
+
+fun trimSpaces(text: Text) -> Text {
+    var start: USize = 0
+    var end = text.len()
+    while start < end && (text.byteAt(start) == 32 || text.byteAt(start) == 9) {
+        start += 1
+    }
+    while end > start && (text.byteAt(end - 1) == 32 || text.byteAt(end - 1) == 9) {
+        end -= 1
+    }
+    return text.slice(start, end)
+}
+
+fun stripOuterParens(text: Text) -> Text {
+    var current = trimSpaces(text)
+    var changed = true
+    while changed && current.len() >= 2 && current.byteAt(0) == 40 &&
+        current.byteAt(current.len() - 1) == 41 {
+        changed = false
+        var depth: I32 = 0
+        var balanced = true
+        for i in 0..current.len() {
+            let b = current.byteAt(i)
+            if b == 40 {
+                depth += 1
+            } else if b == 41 {
+                depth -= 1
+                if depth == 0 && i + 1 < current.len() {
+                    balanced = false
+                    break
+                }
+            }
+        }
+        if balanced && depth == 0 {
+            current = trimSpaces(current.slice(1, current.len() - 1))
+            changed = true
+        }
+    }
+    return current
+}
+
+fun splitTopLevelAnd(text: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(2)
+    var depth: I32 = 0
+    var start: USize = 0
+    var i: USize = 0
+    while i < text.len() {
+        let b = text.byteAt(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && i + 1 < text.len() && b == 38 && text.byteAt(i + 1) == 38 {
+            out.push(String.from(trimSpaces(text.slice(start, i))))
+            i += 2
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out.push(String.from(trimSpaces(text.slice(start, text.len()))))
+    return move out
+}
+
+struct SimpleCmp {
+    valid: Bool
+    lhs: String
+    op: String
+    rhs: String
+}
+
+struct CmpOpMatch {
+    index: USize
+    length: USize
+    op: String
+}
+
+fun findCmpOp(text: Text) -> CmpOpMatch {
+    var i: USize = 0
+    var depth: I32 = 0
+    while i < text.len() {
+        let b = text.byteAt(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 {
+            if i + 1 < text.len() {
+                let b2 = text.byteAt(i + 1)
+                if (b == 60 && b2 == 61) || (b == 62 && b2 == 61) ||
+                    (b == 61 && b2 == 61) || (b == 33 && b2 == 61) {
+                    var op = String.withCapacity(2)
+                    if b == 60 && b2 == 61 {
+                        op.push("<=")
+                    } else if b == 62 && b2 == 61 {
+                        op.push(">=")
+                    } else if b == 61 && b2 == 61 {
+                        op.push("==")
+                    } else {
+                        op.push("!=")
+                    }
+                    return CmpOpMatch { index: i, length: 2, op: move op }
+                }
+            }
+            if b == 60 || b == 62 {
+                var op = String.withCapacity(1)
+                if b == 60 {
+                    op.push("<")
+                } else {
+                    op.push(">")
+                }
+                return CmpOpMatch { index: i, length: 1, op: move op }
+            }
+        }
+        i += 1
+    }
+    return CmpOpMatch { index: text.len(), length: 0, op: String.empty() }
+}
+
+fun parseSimpleComparison(text: Text) -> SimpleCmp {
+    let stripped = stripOuterParens(text)
+    let found = findCmpOp(stripped)
+    if found.length == 0 {
+        return SimpleCmp {
+            valid: false,
+            lhs: String.empty(),
+            op: String.empty(),
+            rhs: String.empty(),
+        }
+    }
+    return SimpleCmp {
+        valid: true,
+        lhs: String.from(trimSpaces(stripped.slice(0, found.index))),
+        op: move found.op,
+        rhs: String.from(trimSpaces(stripped.slice(found.index + found.length, stripped.len()))),
+    }
+}
+
+fun parseSignedInt(text: Text) -> Option<I64> {
+    let trimmed = trimSpaces(text)
+    if trimmed.len() == 0 {
+        return None
+    }
+    var index: USize = 0
+    var negative = false
+    if trimmed.byteAt(0) == 45 {
+        negative = true
+        index = 1
+    }
+    if index >= trimmed.len() {
+        return None
+    }
+    var value: I64 = 0
+    while index < trimmed.len() {
+        let b = trimmed.byteAt(index)
+        if b < 48 || b > 57 {
+            return None
+        }
+        value = value * 10 + (b - 48) as I64
+        index += 1
+    }
+    if negative {
+        return Some(-value)
+    }
+    return Some(value)
+}
+
+fun formatI64(value: I64) -> String {
+    var out = String.withCapacity(20)
+    out.pushFormat(value)
+    return move out
+}
+
+fun simplifyIntegerTerm(text: Text) -> String {
+    let stripped = stripOuterParens(text)
+    var depth: I32 = 0
+    var opIndex: USize = 0
+    var hasOp = false
+    var opByte: U8 = 0
+    var i: USize = 0
+    while i < stripped.len() {
+        let b = stripped.byteAt(i)
+        if b == 40 {
+            depth += 1
+        } else if b == 41 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && i > 0 && (b == 43 || b == 45) {
+            opIndex = i
+            opByte = b
+            hasOp = true
+        }
+        i += 1
+    }
+    if hasOp {
+        match parseSignedInt(stripped.slice(0, opIndex)) {
+            Some(left) => {
+                match parseSignedInt(stripped.slice(opIndex + 1, stripped.len())) {
+                    Some(right) => {
+                        let value = if opByte == 43 { left +% right } else { left -% right }
+                        return formatI64(value)
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    return String.from(stripped)
+}
+
+pub copy struct IntBound {
+    has: Bool
+    inclusive: Bool
+    value: I64
+}
+
+fun lowerBoundFor(ctx: BodyContext, term: Text) -> IntBound {
+    var bound = IntBound { has: false, inclusive: true, value: 0 }
+    for i in 0..ctx.condFacts.len() {
+        let fact = ctx.condFacts.at(i).fact
+        let cmp = parseSimpleComparison(fact.text.view())
+        if !cmp.valid {
+            continue
+        }
+        let l = simplifyIntegerTerm(cmp.lhs.view())
+        let r = simplifyIntegerTerm(cmp.rhs.view())
+        let op = cmp.op.view()
+        var normalizedTerm = String.from(l.view())
+        var normalizedOp = String.from(op)
+        var constText = String.empty()
+        var hasConst = false
+        match parseSignedInt(r.view()) {
+            Some(value) => {
+                constText = String.from(r.view())
+                hasConst = true
+                let _ = value
+            }
+            None => {}
+        }
+        if !hasConst {
+            match parseSignedInt(l.view()) {
+                Some(value) => {
+                    constText = String.from(l.view())
+                    hasConst = true
+                    normalizedTerm = String.from(r.view())
+                    if op == "<=" {
+                        normalizedOp = String.from(">=")
+                    } else if op == ">=" {
+                        normalizedOp = String.from("<=")
+                    } else if op == "<" {
+                        normalizedOp = String.from(">")
+                    } else if op == ">" {
+                        normalizedOp = String.from("<")
+                    }
+                    let _ = value
+                }
+                None => {}
+            }
+        }
+        if !hasConst || normalizedTerm.view() != term {
+            continue
+        }
+        match parseSignedInt(constText.view()) {
+            Some(value) => {
+                if normalizedOp.view() == ">=" || normalizedOp.view() == ">" ||
+                    normalizedOp.view() == "==" {
+                    let inclusive = normalizedOp.view() != ">"
+                    if !bound.has || value > bound.value ||
+                        (value == bound.value && !inclusive && bound.inclusive) {
+                        bound = IntBound { has: true, inclusive: inclusive, value: value }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return bound
+}
+
+fun upperBoundFor(ctx: BodyContext, term: Text) -> IntBound {
+    var bound = IntBound { has: false, inclusive: true, value: 0 }
+    for i in 0..ctx.condFacts.len() {
+        let fact = ctx.condFacts.at(i).fact
+        let cmp = parseSimpleComparison(fact.text.view())
+        if !cmp.valid {
+            continue
+        }
+        let l = simplifyIntegerTerm(cmp.lhs.view())
+        let r = simplifyIntegerTerm(cmp.rhs.view())
+        let op = cmp.op.view()
+        var normalizedTerm = String.from(l.view())
+        var normalizedOp = String.from(op)
+        var constText = String.empty()
+        var hasConst = false
+        match parseSignedInt(r.view()) {
+            Some(value) => {
+                constText = String.from(r.view())
+                hasConst = true
+                let _ = value
+            }
+            None => {}
+        }
+        if !hasConst {
+            match parseSignedInt(l.view()) {
+                Some(value) => {
+                    constText = String.from(l.view())
+                    hasConst = true
+                    normalizedTerm = String.from(r.view())
+                    if op == "<=" {
+                        normalizedOp = String.from(">=")
+                    } else if op == ">=" {
+                        normalizedOp = String.from("<=")
+                    } else if op == "<" {
+                        normalizedOp = String.from(">")
+                    } else if op == ">" {
+                        normalizedOp = String.from("<")
+                    }
+                    let _ = value
+                }
+                None => {}
+            }
+        }
+        if !hasConst || normalizedTerm.view() != term {
+            continue
+        }
+        match parseSignedInt(constText.view()) {
+            Some(value) => {
+                if normalizedOp.view() == "<=" || normalizedOp.view() == "<" ||
+                    normalizedOp.view() == "==" {
+                    let inclusive = normalizedOp.view() != "<"
+                    if !bound.has || value < bound.value ||
+                        (value == bound.value && !inclusive && bound.inclusive) {
+                        bound = IntBound { has: true, inclusive: inclusive, value: value }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return bound
+}
+
+fun collectTermFacts(ctx: BodyContext, term: Text, mut used: Vec<String>) {
+    for i in 0..ctx.condFacts.len() {
+        let fact = ctx.condFacts.at(i).fact
+        let cmp = parseSimpleComparison(fact.text.view())
+        if !cmp.valid {
+            continue
+        }
+        let l = simplifyIntegerTerm(cmp.lhs.view())
+        let r = simplifyIntegerTerm(cmp.rhs.view())
+        if l.view() == term || r.view() == term {
+            appendUnique(mut used, fact.text.view())
+        }
+    }
+}
+
+fun checkLinearCondition(ctx: BodyContext, condition: Text, mut used: Vec<String>) -> Bool {
+    let stripped = stripOuterParens(condition)
+    if stripped.len() == 0 {
+        return true
+    }
+    let cmp = parseSimpleComparison(stripped)
+    if !cmp.valid {
+        return false
+    }
+    let lhs = simplifyIntegerTerm(cmp.lhs.view())
+    let rhs = simplifyIntegerTerm(cmp.rhs.view())
+    var term = String.from(lhs.view())
+    var op = String.from(cmp.op.view())
+    var constText = String.empty()
+    match parseSignedInt(rhs.view()) {
+        Some(value) => {
+            constText = String.from(rhs.view())
+            let _ = value
+        }
+        None => {
+            match parseSignedInt(lhs.view()) {
+                Some(value) => {
+                    constText = String.from(lhs.view())
+                    term = String.from(rhs.view())
+                    if op.view() == "<=" {
+                        op = String.from(">=")
+                    } else if op.view() == ">=" {
+                        op = String.from("<=")
+                    } else if op.view() == "<" {
+                        op = String.from(">")
+                    } else if op.view() == ">" {
+                        op = String.from("<")
+                    }
+                    let _ = value
+                }
+                None => {
+                    if lhs.view() == rhs.view() {
+                        return op.view() == "<=" || op.view() == ">=" || op.view() == "=="
+                    }
+                    return false
+                }
+            }
+        }
+    }
+    match parseSignedInt(constText.view()) {
+        Some(target) => {
+            if term.view() == "self" {
+                return false
+            }
+            let lower = lowerBoundFor(ctx, term.view())
+            let upper = upperBoundFor(ctx, term.view())
+            var satisfied = false
+            if op.view() == ">=" && lower.has {
+                let eff = if lower.inclusive { lower.value } else { lower.value + 1 }
+                satisfied = eff >= target
+            } else if op.view() == ">" && lower.has {
+                let eff = if lower.inclusive { lower.value } else { lower.value + 1 }
+                satisfied = eff > target
+            } else if op.view() == "<=" && upper.has {
+                let eff = if upper.inclusive { upper.value } else { upper.value - 1 }
+                satisfied = eff <= target
+            } else if op.view() == "<" && upper.has {
+                let eff = if upper.inclusive { upper.value } else { upper.value - 1 }
+                satisfied = eff < target
+            } else if op.view() == "==" && lower.has && upper.has {
+                let lo = if lower.inclusive { lower.value } else { lower.value + 1 }
+                let hi = if upper.inclusive { upper.value } else { upper.value - 1 }
+                satisfied = lo == target && hi == target
+            } else if op.view() == "!=" && (lower.has || upper.has) {
+                var excluded = false
+                if lower.has {
+                    let eff = if lower.inclusive { lower.value } else { lower.value + 1 }
+                    if eff > target {
+                        excluded = true
+                    }
+                }
+                if upper.has {
+                    let eff = if upper.inclusive { upper.value } else { upper.value - 1 }
+                    if eff < target {
+                        excluded = true
+                    }
+                }
+                satisfied = excluded
+            }
+            if satisfied {
+                collectTermFacts(ctx, term.view(), mut used)
+            }
+            return satisfied
+        }
+        None => return false,
+    }
+    return false
+}
+
+struct HasSlotCall {
+    matched: Bool
+    receiver: String
+    slot: String
+}
+
+fun parseHasSlotCall(text: Text) -> HasSlotCall {
+    let needle = ".hasSlot("
+    let found = text.find(needle)
+    match found {
+        Some(index) => {
+            let receiver = trimSpaces(text.slice(0, index))
+            let insideStart = index + needle.len()
+            if insideStart >= text.len() || text.byteAt(text.len() - 1) != 41 {
+                return HasSlotCall {
+                    matched: false,
+                    receiver: String.empty(),
+                    slot: String.empty(),
+                }
+            }
+            let slot = trimSpaces(text.slice(insideStart, text.len() - 1))
+            return HasSlotCall {
+                matched: true,
+                receiver: String.from(receiver),
+                slot: String.from(slot),
+            }
+        }
+        None => return HasSlotCall {
+            matched: false,
+            receiver: String.empty(),
+            slot: String.empty(),
+        },
+    }
+}
+
+struct SubstArg {
+    name: String
+    expr: String
+    localId: HirLocalId
+    hasLocal: Bool
+    typeId: HirTypeId
+}
+
+fun resolveArgLocal(args: Vec<SubstArg>, exprText: Text) -> HirLocalId {
+    for i in 0..args.len() {
+        if args.at(i).hasLocal && args.at(i).expr.view() == exprText {
+            return args.at(i).localId
+        }
+    }
+    return noHirLocal
+}
+
+fun substituteRequiresText(
+    text: Text, receiverExpr: Text, args: Vec<SubstArg>,
+) -> String {
+    var current = String.from(text)
+    current = replaceTokenText(current.view(), "self", receiverExpr)
+    for i in 0..args.len() {
+        current = replaceTokenText(current.view(), args.at(i).name.view(), args.at(i).expr.view())
+    }
+    return move current
+}
+
+fun checkPreconditions(
+    ctx: BodyContext,
+    meta: FnMeta,
+    receiver: SearchNode,
+    args: Vec<SubstArg>,
+    mut requiredFacts: Vec<String>,
+) -> Bool {
+    for i in 0..meta.annotations.len() {
+        let annItem = meta.annotations.at(i)
+        if annItem.kind != HirAnnotationKind.Requires {
+            continue
+        }
+        for a in 0..annItem.arguments.len() {
+            let substituted = substituteRequiresText(annItem.arguments.at(a).view(), receiver.expr.view(), args)
+            let parts = splitTopLevelAnd(substituted.view())
+            for p in 0..parts.len() {
+                let conjunct = stripOuterParens(parts.at(p).view())
+                if conjunct.len() == 0 {
+                    continue
+                }
+                let slotCall = parseHasSlotCall(conjunct)
+                if slotCall.matched {
+                    var recvLocal = noHirLocal
+                    if receiver.hasLocal && slotCall.receiver.view() == receiver.expr.view() {
+                        recvLocal = receiver.localId
+                    } else {
+                        recvLocal = resolveArgLocal(args, slotCall.receiver.view())
+                    }
+                    let slotLocal = resolveArgLocal(args, slotCall.slot.view())
+                    if recvLocal == noHirLocal || slotLocal == noHirLocal {
+                        return false
+                    }
+                    if !containsSlotFact(ctx.hasSlotFacts, slotFactKey(recvLocal, slotLocal, noHirExpr)) {
+                        return false
+                    }
+                    var display = String.from(slotCall.receiver.view())
+                    display.push(".hasSlot(")
+                    display.push(slotCall.slot.view())
+                    display.pushChar(')')
+                    appendUnique(mut requiredFacts, display.view())
+                } else {
+                    var used = Vec::<String>.withCapacity(2)
+                    if !checkLinearCondition(ctx, conjunct, mut used) {
+                        return false
+                    }
+                    for u in 0..used.len() {
+                        appendUnique(mut requiredFacts, used.at(u).view())
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+// ----------------------------------------------------------------------------
+// Candidate search.
+// ----------------------------------------------------------------------------
+
+pub struct CandidateSearchResult {
+    pub candidates: Vec<QueryCandidate>
+    pub truncated: Bool
+    pub notes: Vec<String>
+}
+
+struct FoundCandidate {
+    candidate: QueryCandidate
+    depth: USize
+}
+
+fun candidateExists(found: Vec<FoundCandidate>, expr: Text) -> Bool {
+    for i in 0..found.len() {
+        if found.at(i).candidate.expression.view() == expr {
+            return true
+        }
+    }
+    return false
+}
+
+fun ownerBindingsFor(
+    state: SemaState,
+    declId: HirDeclId,
+    typeId: HirTypeId,
+    mut bindings: Vec<InferBinding>,
+) -> Vec<InferBinding> {
+    if declId == noHirDecl || declId >= state.hir.decls.len() ||
+        typeId == noHirType || typeId >= state.hir.types.len() {
+        return cloneBindings(bindings)
+    }
+    let decl = state.hir.decls.at(declId)
+    let ty = state.hir.types.at(typeId)
+    var paramIndex: USize = 0
+    var argIndex: USize = 0
+    while paramIndex < decl.genericParams.len() && argIndex < ty.genericArgs.len() {
+        let param = decl.genericParams.at(paramIndex)
+        let arg = ty.genericArgs.at(argIndex)
+        if param.kind == HirGenericParamKind.Type && arg.kind == HirGenericArgKind.Type {
+            if param.typeId != noHirType && param.typeId < state.hir.types.len() {
+                let placeholder = state.hir.types.at(param.typeId)
+                if placeholder.kind == HirTypeKind.Inferred {
+                    setInferBinding(mut bindings, placeholder.inferVar, arg.typeId)
+                }
+            }
+        }
+        paramIndex += 1
+        argIndex += 1
+    }
+    return cloneBindings(bindings)
+}
+
+pub fun searchQueryCandidates(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    ctx: BodyContext,
+    arena: AstArena,
+    span: Span,
+    expectedType: HirTypeId,
+    limit: USize,
+) -> CandidateSearchResult {
+    var result = CandidateSearchResult {
+        candidates: Vec::<QueryCandidate>.withCapacity(limit),
+        truncated: false,
+        notes: Vec::<String>.withCapacity(2),
+    }
+    if expectedType == noHirType || expectedType >= state.hir.types.len() {
+        return move result
+    }
+    let goalTy = state.hir.types.at(expectedType)
+    if goalTy.kind == HirTypeKind.Error || goalTy.kind == HirTypeKind.Inferred {
+        return move result
+    }
+    let constraint = sourceConstraintFor(ctx)
+    let locals = collectBaseNodes(state, ctx, arena, span)
+    var queue = Vec::<SearchNode>.withCapacity(32)
+    for i in 0..locals.len() {
+        queue.push(copySearchNode(locals.at(i)))
+    }
+    var found = Vec::<FoundCandidate>.withCapacity(limit)
+    let maxDepth: USize = 3
+    let maxNodes: USize = 512
+    let effectiveLimit: USize = if limit == 0 { 1 } else { limit }
+    let collectLimit: USize = if effectiveLimit > 32 { effectiveLimit } else { 32 }
+    var cursor: USize = 0
+    while cursor < queue.len() && cursor < maxNodes {
+        let node = copySearchNode(queue.at(cursor))
+        cursor += 1
+        let nodeWasCandidate = typesMatchGoalLoose(mut state, expectedType, node.typeId)
+        if nodeWasCandidate {
+            if sourceAllowed(node, constraint) {
+                addCandidate(mut found, mut result, node, collectLimit)
+            }
+            continue
+        }
+        if node.depth >= maxDepth {
+            continue
+        }
+        // Discover methods on this node's owner type.
+        let ownerDecl = methodOwnerDeclForType(state, package, node.typeId)
+        var methodCount = state.methods.len()
+        for mi in 0..methodCount {
+            let method = state.methods.at(mi)
+            if method.isInterfaceMethod || method.genericParams.len() > 0 {
+                continue
+            }
+            if method.ownerDecl == noHirDecl || method.ownerDecl != ownerDecl {
+                continue
+            }
+            if method.receiverType == noHirType {
+                continue
+            }
+            if method.fnId == noHirFn || method.fnId >= state.fnMetas.len() ||
+                method.fnId >= state.hir.functions.len() {
+                continue
+            }
+            let calleeFn = state.hir.functions.at(method.fnId)
+            if !functionVisible(state, package, calleeFn) {
+                continue
+            }
+            if callerEffectViolated(state, ctx.fnId, calleeFn) {
+                continue
+            }
+            if method.receiverAccess == HirAccessMode.Read && !node.readable {
+                continue
+            }
+            if method.receiverAccess == HirAccessMode.ReadWrite && !node.writable {
+                continue
+            }
+            if method.receiverAccess == HirAccessMode.Move && !node.movable {
+                continue
+            }
+            let meta = state.fnMetas.at(method.fnId)
+            var bindings = Vec::<InferBinding>.withCapacity(4)
+            if !unifyHirTypes(mut state, method.receiverType, node.typeId, mut bindings) {
+                continue
+            }
+            var paramOffset: USize = 0
+            if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
+                paramOffset = 1
+            }
+            var args = Vec::<SubstArg>.withCapacity(2)
+            var argsText = Vec::<String>.withCapacity(2)
+            var argsOk = true
+            var paramIndex = paramOffset
+            while paramIndex < meta.paramTypes.len() {
+                let rawParamType = meta.paramTypes.at(paramIndex)
+                let expectedParamType = substituteType(mut state, rawParamType, bindings)
+                if expectedParamType == noHirType || expectedParamType >= state.hir.types.len() {
+                    argsOk = false
+                    break
+                }
+                var paramAccess = HirAccessMode.Read
+                if paramIndex < meta.paramAccess.len() {
+                    paramAccess = meta.paramAccess.at(paramIndex)
+                }
+                var chosen = false
+                var chosenExpr = String.empty()
+                var chosenLocal = noHirLocal
+                var chosenHasLocal = false
+                var chosenType = noHirType
+                // Match an existing available value.
+                for li in 0..locals.len() {
+                    let candidate = locals.at(li)
+                    if paramAccess == HirAccessMode.Read && !candidate.readable {
+                        continue
+                    }
+                    if paramAccess == HirAccessMode.ReadWrite && !candidate.writable {
+                        continue
+                    }
+                    if paramAccess == HirAccessMode.Move && !candidate.movable {
+                        continue
+                    }
+                    var tryBindings = cloneBindings(bindings)
+                    if unifyHirTypes(mut state, expectedParamType, candidate.typeId, mut tryBindings) {
+                        if !typeContainsInferred(state, expectedParamType) &&
+                            !typeContainsInferred(state, candidate.typeId) {
+                            bindings = move tryBindings
+                            chosen = true
+                            chosenExpr = String.from(candidate.expr.view())
+                            chosenLocal = candidate.localId
+                            chosenHasLocal = candidate.hasLocal
+                            chosenType = candidate.typeId
+                            break
+                        }
+                    }
+                }
+                if !chosen && paramAccess == HirAccessMode.Read {
+                    match primitiveOfType(state, expectedParamType) {
+                        Some(primitive) => {
+                            if isIntegerPrimitive(primitive) {
+                                chosen = true
+                                chosenExpr = String.from("0")
+                                chosenLocal = noHirLocal
+                                chosenHasLocal = false
+                                chosenType = expectedParamType
+                            } else if primitive == HirPrimitiveKind.Bool {
+                                chosen = true
+                                chosenExpr = String.from("false")
+                                chosenLocal = noHirLocal
+                                chosenHasLocal = false
+                                chosenType = expectedParamType
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                if !chosen {
+                    argsOk = false
+                    break
+                }
+                var formalName = String.withCapacity(8)
+                if paramIndex < meta.paramNames.len() {
+                    formalName = String.from(meta.paramNames.at(paramIndex).view())
+                } else {
+                    formalName = String.from("arg")
+                    formalName.pushFormat(paramIndex)
+                }
+                args.push(SubstArg {
+                    name: move formalName,
+                    expr: String.from(chosenExpr.view()),
+                    localId: chosenLocal,
+                    hasLocal: chosenHasLocal,
+                    typeId: chosenType,
+                })
+                argsText.push(move chosenExpr)
+                paramIndex += 1
+            }
+            if !argsOk {
+                continue
+            }
+            let rawReturnType = meta.returnType
+            let returnType = substituteType(mut state, rawReturnType, bindings)
+            if returnType == noHirType || returnType >= state.hir.types.len() ||
+                typeContainsInferred(state, returnType) {
+                continue
+            }
+            var requiredFacts = copyStringList(node.requires)
+            if !checkPreconditions(ctx, meta, node, args, mut requiredFacts) {
+                continue
+            }
+            // Build call expression.
+            var callExpr = String.from(node.expr.view())
+            callExpr.pushChar('.')
+            callExpr.push(method.name.view())
+            callExpr.pushChar('(')
+            for ai in 0..argsText.len() {
+                if ai != 0 {
+                    callExpr.push(", ")
+                }
+                callExpr.push(argsText.at(ai).view())
+            }
+            callExpr.pushChar(')')
+            var effects = copyStringList(node.effects)
+            collectCalleeEffects(calleeFn, meta, mut effects)
+            var calls = copyStringList(node.calls)
+            calls.push(declarationSummary(state, method, meta, returnType, node.typeId))
+            // Source provenance of the result.
+            var sourceRoot = String.from(node.sourceRoot.view())
+            let returnsFresh = !meta.hasExplicitFrom &&
+                meta.returnMode == HirReturnMode.Owned &&
+                !typeContainsView(state, returnType)
+            if returnsFresh {
+                sourceRoot = String.empty()
+            }
+            let borrowed = !returnsFresh
+            let child = SearchNode {
+                expr: move callExpr,
+                typeId: returnType,
+                sourceRoot: move sourceRoot,
+                localId: noHirLocal,
+                hasLocal: false,
+                depth: node.depth + 1,
+                requires: move requiredFacts,
+                effects: move effects,
+                calls: move calls,
+                readable: true,
+                writable: borrowed && meta.returnMode == HirReturnMode.MutableBorrow,
+                movable: !borrowed,
+            }
+            let childCandidate = typesMatchGoalLoose(mut state, expectedType, child.typeId)
+            if childCandidate {
+                if sourceAllowed(child, constraint) {
+                    addCandidate(mut found, mut result, child, collectLimit)
+                }
+            } else if queue.len() < maxNodes {
+                queue.push(copySearchNode(child))
+            }
+        }
+        // Field projections on plain struct values.
+        addFieldNodes(mut state, package, node, mut queue, maxNodes)
+        // Check field nodes as candidates as they are queued below.
+    }
+    sortFound(mut found)
+    var takeCount = found.len()
+    if takeCount > effectiveLimit {
+        takeCount = effectiveLimit
+        result.truncated = true
+    }
+    for i in 0..takeCount {
+        result.candidates.push(copyCandidate(found.at(i).candidate))
+    }
+    if result.candidates.len() == 0 && result.notes.len() == 0 {
+        result.notes.push(String.from("no candidate expression satisfies the expected type and constraints within search bounds"))
+    }
+    if result.truncated {
+        var note = String.from("candidate search truncated at limit ")
+        note.pushFormat(effectiveLimit)
+        note.push("; increase --max-candidates to widen the search")
+        result.notes.push(move note)
+    }
+    return move result
+}
+
+fun addCandidate(
+    mut found: Vec<FoundCandidate>,
+    mut result: CandidateSearchResult,
+    node: SearchNode,
+    limit: USize,
+) {
+    if candidateExists(found, node.expr.view()) {
+        return
+    }
+    if found.len() >= limit {
+        result.truncated = true
+        return
+    }
+    var candidate = QueryCandidate {
+        expression: String.from(node.expr.view()),
+        status: String.from("pending"),
+        source: String.from(node.sourceRoot.view()),
+        requires: copyStringList(node.requires),
+        effects: copyStringList(node.effects),
+        imports: Vec::<String>.withCapacity(0),
+        calls: copyStringList(node.calls),
+    }
+    found.push(FoundCandidate { candidate: move candidate, depth: node.depth })
+}
+
+fun copyCandidate(source: QueryCandidate) -> QueryCandidate {
+    return QueryCandidate {
+        expression: String.from(source.expression.view()),
+        status: String.from(source.status.view()),
+        source: String.from(source.source.view()),
+        requires: copyStringList(source.requires),
+        effects: copyStringList(source.effects),
+        imports: copyStringList(source.imports),
+        calls: copyStringList(source.calls),
+    }
+}
+
+fun sortFound(mut found: Vec<FoundCandidate>) {
+    var i: USize = 1
+    while i < found.len() {
+        var j = i
+        while j > 0 {
+            if !foundLess(found.at(j), found.at(j - 1)) {
+                break
+            }
+            found.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun foundLess(left: FoundCandidate, right: FoundCandidate) -> Bool {
+    if left.depth != right.depth {
+        return left.depth < right.depth
+    }
+    if left.candidate.requires.len() != right.candidate.requires.len() {
+        return left.candidate.requires.len() < right.candidate.requires.len()
+    }
+    if left.candidate.effects.len() != right.candidate.effects.len() {
+        return left.candidate.effects.len() < right.candidate.effects.len()
+    }
+    return left.candidate.expression.view().cmp(right.candidate.expression.view()) == .Less
+}
+
+fun cloneBindings(source: Vec<InferBinding>) -> Vec<InferBinding> {
+    var out = Vec::<InferBinding>.withCapacity(source.len())
+    for i in 0..source.len() {
+        out.push(InferBinding { inferVar: source.at(i).inferVar, typeId: source.at(i).typeId })
+    }
+    return move out
+}
+
+fun isIntegerPrimitive(kind: HirPrimitiveKind) -> Bool {
+    return kind == HirPrimitiveKind.I8 || kind == HirPrimitiveKind.I16 ||
+        kind == HirPrimitiveKind.I32 || kind == HirPrimitiveKind.I64 ||
+        kind == HirPrimitiveKind.I128 || kind == HirPrimitiveKind.ISize ||
+        kind == HirPrimitiveKind.U8 || kind == HirPrimitiveKind.U16 ||
+        kind == HirPrimitiveKind.U32 || kind == HirPrimitiveKind.U64 ||
+        kind == HirPrimitiveKind.U128 || kind == HirPrimitiveKind.USize
+}
+
+fun typesMatchGoalLoose(mut state: SemaState, goalType: HirTypeId, candidateType: HirTypeId) -> Bool {
+    if goalType == noHirType || candidateType == noHirType {
+        return false
+    }
+    if candidateType == goalType {
+        return true
+    }
+    if typeContainsInferred(state, goalType) || typeContainsInferred(state, candidateType) {
+        return false
+    }
+    var bindings = Vec::<InferBinding>.withCapacity(0)
+    return unifyHirTypes(mut state, goalType, candidateType, mut bindings)
+}
+
+fun addFieldNodes(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    node: SearchNode,
+    mut queue: Vec<SearchNode>,
+    maxNodes: USize,
+) {
+    if queue.len() >= maxNodes || node.typeId == noHirType || node.typeId >= state.hir.types.len() {
+        return
+    }
+    let ty = state.hir.types.at(node.typeId)
+    if ty.kind != HirTypeKind.Named || ty.declId >= state.hir.decls.len() {
+        return
+    }
+    let decl = state.hir.decls.at(ty.declId)
+    if decl.kind != HirDeclKind.Struct || decl.builtinRole != .None {
+        return
+    }
+    var ownerBindings = Vec::<InferBinding>.withCapacity(4)
+    var bindings = ownerBindingsFor(state, ty.declId, node.typeId, move ownerBindings)
+    for fi in 0..decl.fields.len() {
+        if queue.len() >= maxNodes {
+            return
+        }
+        if !fieldIsVisible(state, package, ty.declId, fi) {
+            continue
+        }
+        let field = decl.fields.at(fi)
+        let fieldType = substituteType(mut state, field.typeId, bindings)
+        if fieldType == noHirType || fieldType >= state.hir.types.len() {
+            continue
+        }
+        var fieldExpr = String.from(node.expr.view())
+        fieldExpr.pushChar('.')
+        fieldExpr.push(field.name.view())
+        var child = copySearchNode(node)
+        child.expr = move fieldExpr
+        child.typeId = fieldType
+        child.localId = noHirLocal
+        child.hasLocal = false
+        child.depth = node.depth + 1
+        if child.depth > 3 {
+            continue
+        }
+        queue.push(move child)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Dependency-sliced examples: keep assertions that reach the target function.
+// ----------------------------------------------------------------------------
+
+fun copyExample(entry: HirExampleEntry) -> HirExampleEntry {
+    return HirExampleEntry {
+        name: String.from(entry.name.view()),
+        modulePath: String.from(entry.modulePath.view()),
+        llvmSymbol: String.from(entry.llvmSymbol.view()),
+        fnId: entry.fnId,
+        span: entry.span,
+    }
+}
+
+fun bodyReachesFunction(hir: HirModule, bodyId: HirBodyId, target: HirFnId, depth: USize) -> Bool {
+    if bodyId >= hir.bodies.len() {
+        return false
+    }
+    let body = hir.bodies.at(bodyId)
+    for i in 0..body.statements.len() {
+        let stmt = body.statements.at(i)
+        if exprReachesFunction(hir, stmt.expr, target, depth) {
+            return true
+        }
+    }
+    if body.hasTail && exprReachesFunction(hir, body.tailExpr, target, depth) {
+        return true
+    }
+    return false
+}
+
+fun functionBodyReaches(hir: HirModule, fnId: HirFnId, target: HirFnId, depth: USize) -> Bool {
+    if fnId == noHirFn || fnId >= hir.functions.len() {
+        return false
+    }
+    let fn = hir.functions.at(fnId)
+    if !fn.hasBody {
+        return false
+    }
+    return bodyReachesFunction(hir, fn.bodyId, target, depth)
+}
+
+fun exprReachesFunction(hir: HirModule, exprId: HirExprId, target: HirFnId, depth: USize) -> Bool {
+    if exprId >= hir.exprs.len() {
+        return false
+    }
+    let e = hir.exprs.at(exprId)
+    if (e.kind == HirExprKind.Call || e.kind == HirExprKind.FuncRef) && e.fnId == target {
+        return true
+    }
+    if e.kind == HirExprKind.Call && depth > 0 && e.fnId != noHirFn && e.fnId != target {
+        if functionBodyReaches(hir, e.fnId, target, depth - 1) {
+            return true
+        }
+    }
+    if e.lhs < hir.exprs.len() && exprReachesFunction(hir, e.lhs, target, depth) {
+        return true
+    }
+    if e.rhs < hir.exprs.len() && exprReachesFunction(hir, e.rhs, target, depth) {
+        return true
+    }
+    if e.third < hir.exprs.len() && exprReachesFunction(hir, e.third, target, depth) {
+        return true
+    }
+    for i in 0..e.args.len() {
+        if exprReachesFunction(hir, e.args.at(i), target, depth) {
+            return true
+        }
+    }
+    for i in 0..e.arms.len() {
+        let arm = e.arms.at(i)
+        if arm.hasGuard && exprReachesFunction(hir, arm.guardExpr, target, depth) {
+            return true
+        }
+        if bodyReachesFunction(hir, arm.body, target, depth) {
+            return true
+        }
+    }
+    if e.bodyId < hir.bodies.len() && bodyReachesFunction(hir, e.bodyId, target, depth) {
+        return true
+    }
+    if e.elseBodyId < hir.bodies.len() && bodyReachesFunction(hir, e.elseBodyId, target, depth) {
+        return true
+    }
+    return false
+}
+
+pub fun relevantExamples(
+    hir: HirModule,
+    examples: Vec<HirExampleEntry>,
+    target: HirFnId,
+) -> Vec<HirExampleEntry> {
+    var out = Vec::<HirExampleEntry>.withCapacity(examples.len())
+    if target == noHirFn {
+        return move out
+    }
+    for i in 0..examples.len() {
+        let entry = examples.at(i)
+        if entry.fnId != noHirFn && functionBodyReaches(hir, entry.fnId, target, 2) {
+            out.push(copyExample(entry))
+        }
+    }
+    return move out
+}

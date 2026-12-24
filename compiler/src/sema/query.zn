@@ -9,7 +9,8 @@
 use zeno.ast.{AstArena, NodeId}
 use zeno.diag.{FileId, Span}
 use zeno.hir.{
-    HirDeclKind, HirBuiltinTypeRole, HirGenericArgKind, HirLocalId, HirPrimitiveKind,
+    HirAccessMode, HirDeclKind, HirBuiltinTypeRole, HirExampleEntry, HirFunction, HirGenericArgKind,
+    HirLocalId, HirModule, HirPrimitiveKind,
     HirTypeId, HirTypeKind, QueryAvailable, QueryCapture, QueryTarget, ResolvedPackage,
     emptyQueryCapture, noHirFn, noHirLocal, noHirType,
 }
@@ -17,6 +18,7 @@ use zeno.sema.borrow.evalPlaceAccess
 use zeno.sema.canonicalSummary.annotationSummaryText
 use zeno.sema.facts.{collectLostFacts, collectQueryFacts}
 use zeno.sema.ownership.{ctxHasMovedField, ctxFindLocalById}
+use zeno.sema.querySearch.{prettyHirType, relevantExamples, searchQueryCandidates}
 use zeno.sema.signatures.inferredEffects
 use zeno.sema.state.{BodyContext, MovedField, SemaState}
 use zeno.sema.symbols.fieldIsVisible
@@ -339,6 +341,16 @@ pub fun queryBeginExpr(
     capture.available = collectAvailable(state, package, ctx, arena, span)
     capture.facts = collectQueryFacts(ctx, span)
     capture.lostFacts = collectLostFacts(ctx)
+    if capture.hasExpected {
+        let search = searchQueryCandidates(
+            mut state, package, ctx, arena, span, expectedType, state.queryCandidateLimit,
+        )
+        capture.candidateDetails = move search.candidates
+        capture.searchTruncated = search.truncated
+        for i in 0..search.notes.len() {
+            capture.unknown.push(String.from(search.notes.at(i).view()))
+        }
+    }
     state.queryCapture = move capture
     state.queryCaptureSpanLen = span.end.byte - span.begin.byte
     state.queryCaptureBegin = span.begin.byte
@@ -446,6 +458,148 @@ pub fun fillQueryCaptureFinal(mut state: SemaState) {
     state.queryCapture.effects = move explicitEffects
     state.queryCapture.derivedEffects = move derived
     state.queryCapture.returnSources = move sources
+    state.queryCapture.examples = relevantExamples(state.hir, state.examples, fnId)
+}
+
+// Context for a whole function target: signature/return contract, parameter
+// permissions and the assertions that reach it through call edges.
+pub fun captureFunctionQuery(
+    hir: HirModule, qualifiedName: Text, examples: Vec<HirExampleEntry>,
+) -> QueryCapture {
+    var capture = emptyQueryCapture()
+    var fnId = noHirFn
+    for i in 0..hir.functions.len() {
+        let candidate = hir.functions.at(i)
+        if candidate.isExample || candidate.isDestroy {
+            continue
+        }
+        if candidate.qualifiedName.view() == qualifiedName {
+            fnId = candidate.id
+            break
+        }
+    }
+    if fnId == noHirFn || fnId >= hir.functions.len() {
+        return move capture
+    }
+    let func = hir.functions.at(fnId)
+    capture.found = true
+    capture.fileId = func.span.file
+    capture.beginByte = func.span.begin.byte
+    capture.endByte = func.span.end.byte
+    capture.symbol = String.from(func.qualifiedName.view())
+    capture.fnId = fnId
+    if func.returnType != noHirType && func.returnType < hir.types.len() {
+        let returnTy = hir.types.at(func.returnType)
+        if returnTy.kind != HirTypeKind.Error && returnTy.kind != HirTypeKind.Inferred {
+            capture.hasExpected = true
+            capture.expectedType = prettyHirType(hir, func.returnType)
+        }
+    }
+    for i in 0..func.params.len() {
+        let param = func.params.at(i)
+        var accessText = String.from("read")
+        var writable = false
+        var movable = false
+        var mutable = false
+        var reason = String.from("borrowed parameter")
+        if param.access == HirAccessMode.ReadWrite {
+            accessText = String.from("write")
+            writable = true
+            mutable = true
+            reason = String.from("mutable borrowed parameter")
+        } else if param.access == HirAccessMode.Move {
+            accessText = String.from("move")
+            writable = true
+            movable = true
+            mutable = true
+            reason = String.from("owned parameter")
+        }
+        var typeName = String.empty()
+        if param.typeId != noHirType {
+            typeName = prettyHirType(hir, param.typeId)
+        }
+        capture.available.push(QueryAvailable {
+            name: String.from(param.name.view()),
+            typeName: move typeName,
+            access: move accessText,
+            reason: move reason,
+            readable: true,
+            writable: writable,
+            movable: movable,
+            mutable: mutable,
+            moved: false,
+            fields: Vec::<String>.withCapacity(0),
+        })
+    }
+    var constraints = Vec::<String>.withCapacity(4)
+    var explicitEffects = Vec::<String>.withCapacity(4)
+    var derived = Vec::<String>.withCapacity(6)
+    for i in 0..func.annotations.len() {
+        let annItem = func.annotations.at(i)
+        var keep = false
+        var isEffect = false
+        match annItem.kind {
+            .Pure => {
+                keep = true
+                isEffect = true
+            }
+            .NoAlloc => {
+                keep = true
+                isEffect = true
+            }
+            .NoBlock => {
+                keep = true
+                isEffect = true
+            }
+            .NoPanic => {
+                keep = true
+                isEffect = true
+            }
+            .Total => {
+                keep = true
+                isEffect = true
+            }
+            .May => {
+                keep = true
+                isEffect = true
+            }
+            .Requires => {
+                keep = true
+            }
+            .Ensures => {
+                keep = true
+            }
+            _ => {}
+        }
+        if !keep {
+            continue
+        }
+        let text = annotationSummaryText(annItem)
+        if isEffect {
+            explicitEffects.push(String.from(text.view()))
+        }
+        constraints.push(move text)
+    }
+    inferredEffects(func.effects, mut derived)
+    var sources = Vec::<String>.withCapacity(2)
+    for i in 0..func.returnSources.len() {
+        let source = func.returnSources.at(i)
+        if !source.hasParameter || source.parameterIndex >= func.params.len() {
+            continue
+        }
+        var text = String.from(func.params.at(source.parameterIndex).name.view())
+        for f in 0..source.fields.len() {
+            text.pushChar('.')
+            text.push(source.fields.at(f).name.view())
+        }
+        sources.push(move text)
+    }
+    capture.constraints = move constraints
+    capture.effects = move explicitEffects
+    capture.derivedEffects = move derived
+    capture.returnSources = move sources
+    capture.examples = relevantExamples(hir, examples, fnId)
+    return move capture
 }
 
 pub fun queryTargetIsHole(span: Span, target: QueryTarget) -> Bool {

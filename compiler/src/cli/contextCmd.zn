@@ -15,13 +15,14 @@ use zeno.diag.{
 }
 use zeno.jsonOut.JsonOut
 use zeno.hir.{
-    HirExampleEntry, QueryAvailable, QueryCapture, QueryFact, QueryFactLoss, QueryTarget, SourceOverlay,
-    defaultResolveRequest, defaultSemaOptions, emptyQueryTarget,
+    HirExampleEntry, QueryAvailable, QueryCapture, QueryCandidate, QueryFact, QueryFactLoss, QueryTarget,
+    SourceOverlay, defaultResolveRequest, defaultSemaOptions, emptyQueryTarget,
 }
 use zeno.manifest.zeroSpan
 use zeno.resolve.resolvePackage
 use zeno.resolve.fileSummary.ensurePackageModuleParsed
 use zeno.sema.checkAndLowerPackage
+use zeno.sema.query.captureFunctionQuery
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForInput}
 
 struct AtSpec {
@@ -166,36 +167,27 @@ fun appendExamplesJson(mut out: JsonOut, entries: Vec<HirExampleEntry>, files: F
     out.endArray()
 }
 
-fun buildCandidates(capture: QueryCapture) -> Vec<String> {
-    var candidates = Vec::<String>.withCapacity(2)
-    if !capture.hasExpected || capture.expectedType.view() != "U16" {
-        return move candidates
+fun appendAlternativesJson(mut out: JsonOut, candidates: Vec<QueryCandidate>) {
+    out.beginArray()
+    for i in 0..candidates.len() {
+        let item = candidates.at(i)
+        out.beginObject()
+        out.putString("expression", item.expression.view())
+        out.putString("status", item.status.view())
+        out.putString("source", item.source.view())
+        out.putStringArray("requires", item.requires)
+        out.putStringArray("effects", item.effects)
+        out.putStringArray("imports", item.imports)
+        out.putStringArray("calls", item.calls)
+        out.endObject()
     }
-    for i in 0..capture.available.len() {
-        let item = capture.available.at(i)
-        if !item.readable || item.typeName.view() != "Bytes" {
-            continue
-        }
-        var hasLen = false
-        for f in 0..capture.facts.len() {
-            let fact = capture.facts.at(f)
-            if fact.subject.view() == item.name.view() {
-                let text = fact.text.view()
-                if text.startsWith(item.name.view()) && text.find(".len()").isSome() &&
-                    (text.find(">= 2").isSome() || text.find("> 1").isSome()) {
-                    hasLen = true
-                    break
-                }
-            }
-        }
-        if hasLen {
-            var le = String.from(item.name.view())
-            le.push(".readU16Le(0)")
-            candidates.push(move le)
-            var be = String.from(item.name.view())
-            be.push(".readU16Be(0)")
-            candidates.push(move be)
-        }
+    out.endArray()
+}
+
+fun candidateExpressions(capture: QueryCapture) -> Vec<String> {
+    var candidates = Vec::<String>.withCapacity(capture.candidateDetails.len())
+    for i in 0..capture.candidateDetails.len() {
+        candidates.push(String.from(capture.candidateDetails.at(i).expression.view()))
     }
     return move candidates
 }
@@ -273,6 +265,14 @@ fun emitContextNoTarget(
         json.field("candidates")
         json.beginArray()
         json.endArray()
+        json.field("alternatives")
+        json.beginArray()
+        json.endArray()
+        json.field("coverage")
+        json.beginObject()
+        json.putString("core", "incomplete")
+        json.putString("search", "not_run")
+        json.endObject()
         json.field("unknowns")
         json.beginArray()
         json.endArray()
@@ -297,11 +297,21 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
     if !options.hasInput {
         return usageError("context requires an input path")
     }
-    if options.hasQueryHole && options.hasQueryAt {
-        return usageError("context accepts either --hole or --at, not both")
+    var modeCount: USize = 0
+    if options.hasQueryHole {
+        modeCount += 1
     }
-    if !options.hasQueryHole && !options.hasQueryAt {
-        return usageError("context requires --hole <name> or --at <file>:<byte>")
+    if options.hasQueryAt {
+        modeCount += 1
+    }
+    if options.hasQueryFunction {
+        modeCount += 1
+    }
+    if modeCount > 1 {
+        return usageError("context accepts exactly one of --hole, --at, or --function")
+    }
+    if modeCount == 0 {
+        return usageError("context requires --hole <name>, --at <file>:<byte>, or --function <name>")
     }
     let format = options.format
     var projectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
@@ -368,6 +378,7 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
     let snapshotId = snapshotIdForInput(package, options)
     var target = emptyQueryTarget()
     var targetModulePath = String.empty()
+    var targetFunctionQualified = String.empty()
     var targetFound = false
     var ambiguous = false
     var matches = Vec::<String>.withCapacity(2)
@@ -417,7 +428,7 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
                 }
             }
         }
-    } else {
+    } else if options.hasQueryAt {
         let spec = parseAtSpec(options.queryAt.view())
         if !spec.valid {
             return usageError("invalid --at value; expected <file>:<byte>")
@@ -467,6 +478,48 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
                 noExpression = true
             }
         }
+    } else {
+        for mi in 0..package.modules.len() {
+            let module = package.modules.at(mi)
+            if module.builtin {
+                continue
+            }
+            let _ = ensurePackageModuleParsed(mut package, mi)
+            let parsedModule = package.modules.at(mi)
+            let arena = parsedModule.arena
+            for ii in 0..arena.items.len() {
+                let item = arena.items.at(ii)
+                match item.declaration {
+                    .Function(funcDecl) => {
+                        let simpleName = funcDecl.signature.name.name.view()
+                        var qualified = String.withCapacity(64)
+                        qualified.push(parsedModule.modulePath.view())
+                        qualified.pushChar('.')
+                        qualified.push(simpleName)
+                        if simpleName != options.queryFunction.view() &&
+                            qualified.view() != options.queryFunction.view() {
+                            continue
+                        }
+                        targetFound = true
+                        var matchText = String.from(qualified.view())
+                        matchText.pushChar('@')
+                        matchText.push(files.path(item.span.file))
+                        matchText.pushChar(':')
+                        matchText.pushFormat(item.span.begin.byte)
+                        matchText.pushChar('-')
+                        matchText.pushFormat(item.span.end.byte)
+                        matches.push(move matchText)
+                        if matches.len() > 1 {
+                            ambiguous = true
+                        } else {
+                            targetFunctionQualified = String.from(qualified.view())
+                            targetModulePath = String.from(parsedModule.modulePath.view())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     if !targetFound || ambiguous {
         sortDiagnostics(mut allDiagnostics, files)
@@ -478,7 +531,7 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
         }
         var out = String.withCapacity(512)
         var status = if ambiguous { String.from("ambiguous") } else if noExpression { String.from("noExpression") } else { String.from("noTarget") }
-        var message = if ambiguous { String.from("multiple holes share this name; disambiguate by location") } else if noExpression { String.from("no expression contains this byte offset") } else { String.from("query target not found") }
+        var message = if ambiguous { String.from("multiple targets share this name; disambiguate by location") } else if noExpression { String.from("no expression contains this byte offset") } else { String.from("query target not found") }
         emitContextNoTarget(
             mut out, snapshotId.view(), status.view(), earlySourceStatus.view(), message.view(), format, matches,
             allDiagnostics, files,
@@ -490,14 +543,17 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
     semaOptions.buildTestHarness = true
     semaOptions.collectPublicApi = true
     semaOptions.profile = package.rootManifest.target.profile
-    semaOptions.hasQueryTarget = true
-    semaOptions.queryTarget = QueryTarget {
-        fileId: target.fileId,
-        beginByte: target.beginByte,
-        endByte: target.endByte,
-        isHole: target.isHole,
-        holeName: String.from(target.holeName.view()),
-        hasHoleName: target.hasHoleName,
+    semaOptions.queryCandidateLimit = options.maxCandidates
+    if !options.hasQueryFunction {
+        semaOptions.hasQueryTarget = true
+        semaOptions.queryTarget = QueryTarget {
+            fileId: target.fileId,
+            beginByte: target.beginByte,
+            endByte: target.endByte,
+            isHole: target.isHole,
+            holeName: String.from(target.holeName.view()),
+            hasHoleName: target.hasHoleName,
+        }
     }
     var sema = checkAndLowerPackage(mut package, semaOptions)
     appendDiagnostics(mut allDiagnostics, sema.diagnostics)
@@ -520,7 +576,10 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
     } else if hasHoleDiag {
         sourceStatus = String.from("incomplete")
     }
-    let capture = sema.queryCapture
+    var capture = sema.queryCapture
+    if options.hasQueryFunction {
+        capture = captureFunctionQuery(sema.module, targetFunctionQualified.view(), sema.examples)
+    }
     if !capture.found {
         var out = String.withCapacity(512)
         emitContextNoTarget(
@@ -529,20 +588,7 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
         )
         return 1
     }
-    var examples = Vec::<HirExampleEntry>.withCapacity(4)
-    for i in 0..sema.examples.len() {
-        let entry = sema.examples.at(i)
-        if entry.span.file == capture.fileId || entry.modulePath.view() == targetModulePath.view() {
-            examples.push(HirExampleEntry {
-                name: String.from(entry.name.view()),
-                modulePath: String.from(entry.modulePath.view()),
-                llvmSymbol: String.from(entry.llvmSymbol.view()),
-                fnId: entry.fnId,
-                span: entry.span,
-            })
-        }
-    }
-    var candidates = buildCandidates(capture)
+    let candidates = candidateExpressions(capture)
     if format == DiagnosticFormat.Json {
         var out = JsonOut.compact(1024)
         out.beginObject()
@@ -556,7 +602,8 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
         out.putString("file", files.path(capture.fileId))
         out.putU64("startByte", capture.beginByte as U64)
         out.putU64("endByte", capture.endByte as U64)
-        out.putString("kind", if target.isHole { "hole" } else { "expression" })
+        var targetKind = if options.hasQueryFunction { "function" } else if target.isHole { "hole" } else { "expression" }
+        out.putString("kind", targetKind)
         if capture.hasHoleName {
             out.putString("hole", capture.holeName.view())
         }
@@ -594,8 +641,15 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
         out.putString("examples", "not-run")
         out.endObject()
         out.field("examples")
-        appendExamplesJson(mut out, examples, files)
+        appendExamplesJson(mut out, capture.examples, files)
         out.putStringArray("candidates", candidates)
+        out.field("alternatives")
+        appendAlternativesJson(mut out, capture.candidateDetails)
+        out.field("coverage")
+        out.beginObject()
+        out.putString("core", "complete")
+        out.putString("search", if capture.searchTruncated { "truncated" } else { "bounded" })
+        out.endObject()
         out.putStringArray("unknowns", capture.unknown)
         out.field("diagnostics")
         appendDiagnosticsJson(mut out, allDiagnostics, files)
