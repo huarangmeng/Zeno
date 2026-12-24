@@ -7,6 +7,10 @@ use core.traits.Ordering
 use std.io.println
 use std.fs.{FileKind, createDirAll, readDir, readToString, removeDirAll, writeText}
 use std.process.Command
+use zeno.behavior.{
+    BehaviorDiff, BehaviorExample, BehaviorFailure, classifyTestFailure, collectBehaviorExamples,
+    diffBehavior, failureExcerpt, protectedModuleSource,
+}
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable,
     defaultCliOptions, formatPublicApi, readTextFile, usageError,
@@ -555,6 +559,7 @@ fun diffPublicApi(
 struct CallEdge {
     caller: String
     callerFnId: HirFnId
+    callerIsExample: Bool
     callee: String
     file: FileId
     startByte: USize
@@ -564,6 +569,7 @@ struct CallEdge {
 struct CallWalker {
     ownerName: String
     ownerFnId: HirFnId
+    ownerIsExample: Bool
     visitedBodies: Vec<Bool>
     visitedExprs: Vec<Bool>
     edges: Vec<CallEdge>
@@ -607,6 +613,7 @@ impl CallWalker {
             self.edges.push(CallEdge {
                 caller: String.from(self.ownerName.view()),
                 callerFnId: self.ownerFnId,
+                callerIsExample: self.ownerIsExample,
                 callee: String.from(callee.view()),
                 file: expr.span.file,
                 startByte: expr.span.begin.byte,
@@ -645,6 +652,7 @@ fun collectCallEdges(hir: HirModule) -> Vec<CallEdge> {
         var walker = CallWalker {
             ownerName: String.from(func.qualifiedName.view()),
             ownerFnId: fi,
+            ownerIsExample: func.isExample,
             visitedBodies: Vec::<Bool>.withCapacity(hir.bodies.len()),
             visitedExprs: Vec::<Bool>.withCapacity(hir.exprs.len()),
             edges: Vec::<CallEdge>.withCapacity(8),
@@ -661,6 +669,7 @@ fun collectCallEdges(hir: HirModule) -> Vec<CallEdge> {
             edges.push(CallEdge {
                 caller: String.from(edge.caller.view()),
                 callerFnId: edge.callerFnId,
+                callerIsExample: edge.callerIsExample,
                 callee: String.from(edge.callee.view()),
                 file: edge.file,
                 startByte: edge.startByte,
@@ -683,6 +692,8 @@ struct TestSuggestion {
     entry: HirExampleEntry
     reason: String
     status: String
+    failureKind: String
+    detail: String
 }
 
 struct PreviewAnalysis {
@@ -701,8 +712,43 @@ fun containsText(values: Vec<String>, text: Text) -> Bool {
     return false
 }
 
+fun collectMatchedExamplesFromEdges(edges: Vec<CallEdge>, targets: Vec<String>) -> Vec<String> {
+    var matched = Vec::<String>.withCapacity(4)
+    var queue = Vec::<String>.withCapacity(targets.len())
+    var seen = Vec::<String>.withCapacity(targets.len() * 2)
+    for i in 0..targets.len() {
+        queue.push(String.from(targets.at(i).view()))
+        seen.push(String.from(targets.at(i).view()))
+    }
+    var cursor: USize = 0
+    while cursor < queue.len() {
+        let current = String.from(queue.at(cursor).view())
+        cursor += 1
+        for ei in 0..edges.len() {
+            let edge = edges.at(ei)
+            if edge.callee.view() != current.view() || edge.caller.view() == current.view() {
+                continue
+            }
+            if edge.callerIsExample {
+                if !containsText(matched, edge.caller.view()) {
+                    matched.push(String.from(edge.caller.view()))
+                }
+                continue
+            }
+            if !containsText(seen, edge.caller.view()) {
+                seen.push(String.from(edge.caller.view()))
+                queue.push(String.from(edge.caller.view()))
+            }
+        }
+    }
+    return move matched
+}
+
 fun analyzeImpact(
     candidate: SemaResult,
+    baselineHir: HirModule,
+    baselineExamples: Vec<HirExampleEntry>,
+    baselineFiles: FileTable,
     apiChanges: Vec<ApiChange>,
     changedModulePaths: Vec<String>,
     changedFiles: Vec<String>,
@@ -764,11 +810,7 @@ fun analyzeImpact(
             if edge.caller.view() == current.view() {
                 continue
             }
-            var isExample = false
-            if edge.callerFnId < hir.functions.len() {
-                isExample = hir.functions.at(edge.callerFnId).isExample
-            }
-            if isExample {
+            if edge.callerIsExample {
                 if !containsText(testMatched, edge.caller.view()) {
                     testMatched.push(String.from(edge.caller.view()))
                 }
@@ -790,6 +832,15 @@ fun analyzeImpact(
                 seen.push(String.from(edge.caller.view()))
                 queue.push(String.from(edge.caller.view()))
             }
+        }
+    }
+    // Baseline call edges may point to examples that the candidate removed or
+    // rewrote; still protect their behavior tests.
+    let baselineEdges = collectCallEdges(baselineHir)
+    let baselineMatched = collectMatchedExamplesFromEdges(baselineEdges, targets)
+    for i in 0..baselineMatched.len() {
+        if !containsText(testMatched, baselineMatched.at(i).view()) {
+            testMatched.push(String.from(baselineMatched.at(i).view()))
         }
     }
     // Deduplicate affected callers by symbol, keeping the first and sorted.
@@ -866,6 +917,67 @@ fun analyzeImpact(
                 },
                 reason: move reason,
                 status: String.from("not_run"),
+                failureKind: String.empty(),
+                detail: String.empty(),
+            })
+        }
+    }
+    // Ensure baseline examples remain selected even when the candidate edited
+    // or deleted the example block.
+    for i in 0..baselineExamples.len() {
+        let entry = baselineExamples.at(i)
+        var symbol = String.withCapacity(entry.modulePath.len() + entry.name.len() + 2)
+        symbol.push(entry.modulePath.view())
+        symbol.pushChar('.')
+        symbol.push(entry.name.view())
+        var already = false
+        for k in 0..result.tests.len() {
+            let existing = result.tests.at(k)
+            if existing.entry.modulePath.view() == entry.modulePath.view() &&
+                existing.entry.name.view() == entry.name.view() {
+                already = true
+                break
+            }
+        }
+        if already {
+            continue
+        }
+        var reason = String.empty()
+        for k in 0..testMatched.len() {
+            if testMatched.at(k).view() == symbol.view() {
+                reason = String.from("calls changed declaration")
+                break
+            }
+        }
+        if reason.len() == 0 {
+            for k in 0..changedFiles.len() {
+                if pathsEquivalent(baselineFiles.path(entry.span.file), changedFiles.at(k).view()) {
+                    reason = String.from("baseline example in changed file")
+                    break
+                }
+            }
+        }
+        if reason.len() == 0 {
+            for k in 0..changedModulePaths.len() {
+                if entry.modulePath.view() == changedModulePaths.at(k).view() {
+                    reason = String.from("baseline example in changed module")
+                    break
+                }
+            }
+        }
+        if reason.len() > 0 {
+            result.tests.push(TestSuggestion {
+                entry: HirExampleEntry {
+                    name: String.from(entry.name.view()),
+                    modulePath: String.from(entry.modulePath.view()),
+                    llvmSymbol: String.from(entry.llvmSymbol.view()),
+                    fnId: entry.fnId,
+                    span: entry.span,
+                },
+                reason: move reason,
+                status: String.from("not_run"),
+                failureKind: String.empty(),
+                detail: String.empty(),
             })
         }
     }
@@ -885,6 +997,8 @@ fun analyzeImpact(
                     },
                     reason: String.from("fallback: package examples"),
                     status: String.from("not_run"),
+                    failureKind: String.empty(),
+                    detail: String.empty(),
                 })
             }
         } else {
@@ -958,9 +1072,127 @@ fun appendTestsJson(mut out: JsonTextWriter, items: Vec<TestSuggestion>, files: 
         out.putU64("endByte", item.entry.span.end.byte as U64)
         out.putString("reason", item.reason.view())
         out.putString("status", item.status.view())
+        out.putString("failureKind", item.failureKind.view())
+        out.putString("detail", item.detail.view())
         out.endObject()
     }
     out.endArray()
+}
+
+fun staticFailureKind(code: ErrorCode) -> String {
+    if code == ErrorCode.NoPanicViolation || code == ErrorCode.ContractViolation ||
+        code == ErrorCode.AccessConflict || code == ErrorCode.LocalViewEscape ||
+        code == ErrorCode.ViewInEscapableField || code == ErrorCode.UseAfterMove ||
+        code == ErrorCode.MissingMove || code == ErrorCode.ReturnSourceExceeds ||
+        code == ErrorCode.InvalidFrom || code == ErrorCode.AsyncHeldView ||
+        code == ErrorCode.ConstraintUnsatisfied || code == ErrorCode.NoAllocViolation ||
+        code == ErrorCode.PureViolation || code == ErrorCode.NoBlockViolation {
+        return String.from("safety")
+    }
+    return String.from("other")
+}
+
+fun appendBehaviorReportJson(
+    mut out: JsonTextWriter,
+    diff: BehaviorDiff,
+    failures: Vec<BehaviorFailure>,
+    staticDiagnostics: Vec<Diagnostic>,
+    files: FileTable,
+    executed: Text,
+    unknowns: Vec<String>,
+) {
+    out.beginObject()
+    out.putBool("ok", diff.ok)
+    out.putString("executed", executed)
+    out.putU64("checked", diff.checked as U64)
+    out.putU64("preserved", diff.preserved as U64)
+    out.field("removed")
+    out.beginArray()
+    for i in 0..diff.removed.len() {
+        let item = diff.removed.at(i)
+        out.beginObject()
+        out.putString("example", item.exampleSymbol.view())
+        out.putString("expect", item.condition.view())
+        out.putString("file", files.path(item.fileId))
+        out.putU64("startByte", item.beginByte as U64)
+        out.putU64("endByte", item.endByte as U64)
+        out.endObject()
+    }
+    out.endArray()
+    out.field("changed")
+    out.beginArray()
+    for i in 0..diff.changed.len() {
+        let item = diff.changed.at(i)
+        out.beginObject()
+        out.putString("example", item.exampleSymbol.view())
+        out.putString("before", item.before.view())
+        out.putString("after", item.after.view())
+        out.putString("file", files.path(item.fileId))
+        out.putU64("startByte", item.beginByte as U64)
+        out.putU64("endByte", item.endByte as U64)
+        out.endObject()
+    }
+    out.endArray()
+    out.field("added")
+    out.beginArray()
+    for i in 0..diff.added.len() {
+        let item = diff.added.at(i)
+        out.beginObject()
+        out.putString("example", item.exampleSymbol.view())
+        out.putString("expect", item.condition.view())
+        out.endObject()
+    }
+    out.endArray()
+    out.field("setupChanges")
+    out.beginArray()
+    for i in 0..diff.setupChanges.len() {
+        let item = diff.setupChanges.at(i)
+        out.beginObject()
+        out.putString("example", item.exampleSymbol.view())
+        out.putString("before", item.before.view())
+        out.putString("after", item.after.view())
+        out.endObject()
+    }
+    out.endArray()
+    out.putStringArray("examplesRemoved", diff.examplesRemoved)
+    out.putStringArray("examplesAdded", diff.examplesAdded)
+    out.field("failures")
+    out.beginArray()
+    for i in 0..failures.len() {
+        let item = failures.at(i)
+        out.beginObject()
+        out.putString("example", item.exampleSymbol.view())
+        out.putString("kind", item.kind.view())
+        out.putString("detail", item.detail.view())
+        out.putString("assertion", item.assertion.view())
+        out.putStringArray("assertions", item.assertions)
+        var replay = String.from("zeno test <package> --filter ")
+        replay.push(item.exampleSymbol.view())
+        out.putString("replay", replay.view())
+        if item.hasLocation {
+            out.putString("file", files.path(item.fileId))
+            out.putU64("startByte", item.beginByte as U64)
+            out.putU64("endByte", item.endByte as U64)
+        }
+        out.endObject()
+    }
+    out.endArray()
+    out.field("staticFailures")
+    out.beginArray()
+    for i in 0..staticDiagnostics.len() {
+        let diag = staticDiagnostics.at(i)
+        if diag.severity != Severity.Error {
+            continue
+        }
+        out.beginObject()
+        out.putString("code", diag.code.text())
+        out.putString("kind", staticFailureKind(diag.code).view())
+        out.putString("message", diag.message.view())
+        out.endObject()
+    }
+    out.endArray()
+    out.putStringArray("unknowns", unknowns)
+    out.endObject()
 }
 
 fun emitRejected(
@@ -1067,10 +1299,24 @@ fun writeOverlayToTree(treeRoot: Text, overlay: SourceOverlay, rootDir: Text) ->
     return written is Ok(_)
 }
 
+fun decodeOutputText(bytes: Bytes) -> String {
+    var out = String.withCapacity(bytes.len())
+    for i in 0..bytes.len() {
+        let byte = bytes.at(i)
+        if byte < 128 {
+            out.pushChar(Char.fromU32(byte as U32).unwrapOr('?'))
+        } else {
+            out.pushChar('?')
+        }
+    }
+    return move out
+}
+
 fun runAffectedTests(
     mut impact: PreviewAnalysis,
     options: CliOptions,
     snapshots: Vec<SourceOverlay>,
+    protectedOverlays: Vec<SourceOverlay>,
     candidateSnapshotId: Text,
     candidateHasErrors: Bool,
 ) -> Bool {
@@ -1130,6 +1376,14 @@ fun runAffectedTests(
             }
         }
     }
+    if ready {
+        for i in 0..protectedOverlays.len() {
+            if !writeOverlayToTree(treeRoot.view(), protectedOverlays.at(i), rootDir.view()) {
+                ready = false
+                break
+            }
+        }
+    }
     if !ready {
         for i in 0..impact.tests.len() {
             impact.tests.atMut(i).status = String.from("not_run")
@@ -1155,10 +1409,24 @@ fun runAffectedTests(
         match command.output() {
             Ok(output) => {
                 if output.status.success() {
-                    impact.tests.atMut(i).status = String.from("passed")
+                    var target = impact.tests.atMut(i)
+                    target.status = String.from("passed")
+                    target.failureKind = String.empty()
+                    target.detail = String.empty()
                 } else {
-                    impact.tests.atMut(i).status = String.from("failed")
-                    impact.tests.atMut(i).reason.push("; affected example failed")
+                    var outputText = decodeOutputText(output.stderr.view())
+                    let stdoutText = decodeOutputText(output.stdout.view())
+                    if stdoutText.len() > 0 {
+                        outputText.pushChar('\n')
+                        outputText.push(stdoutText.view())
+                    }
+                    let kind = classifyTestFailure(outputText.view())
+                    let detail = failureExcerpt(outputText.view())
+                    var target = impact.tests.atMut(i)
+                    target.status = String.from("failed")
+                    target.failureKind = move kind
+                    target.detail = move detail
+                    target.reason.push("; affected example failed")
                     allPassed = false
                 }
             }
@@ -1244,6 +1512,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     baseOptions.profile = basePackage.rootManifest.target.profile
     var baseSema = checkAndLowerPackage(mut basePackage, baseOptions)
     appendDiagnostics(mut baseDiagnostics, baseSema.diagnostics)
+    let baseBehavior = collectBehaviorExamples(mut basePackage)
     // Candidate load + resolve as an isolated overlay. No workspace files are written.
     var candProjectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
     var candProjectFiles = FileTable.new()
@@ -1351,9 +1620,28 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     candOptions.profile = candPackage.rootManifest.target.profile
     var candSema = checkAndLowerPackage(mut candPackage, candOptions)
     appendDiagnostics(mut candDiagnostics, candSema.diagnostics)
+    let candBehavior = collectBehaviorExamples(mut candPackage)
+    let behaviorDiff = diffBehavior(baseBehavior, candBehavior)
+    var protectedOverlays = Vec::<SourceOverlay>.withCapacity(4)
+    for mi in 0..candPackage.modules.len() {
+        let module = candPackage.modules.at(mi)
+        if module.builtin {
+            continue
+        }
+        let protectedText = protectedModuleSource(
+            baseBehavior, candBehavior, module.modulePath.view(), module.sourceText.view(),
+        )
+        if protectedText.view() != module.sourceText.view() {
+            protectedOverlays.push(SourceOverlay {
+                path: String.from(candFiles.path(module.fileId)),
+                text: move protectedText,
+            })
+        }
+    }
     let apiChanges = diffPublicApi(baseSema.publicApi, candSema.publicApi)
     var impact = analyzeImpact(
-        candSema, apiChanges, changedModulePaths, applyResult.changedFiles, candFiles,
+        candSema, baseSema.module, baseSema.examples, baseFiles,
+        apiChanges, changedModulePaths, applyResult.changedFiles, candFiles,
     )
     // Public API file consistency with the candidate summary.
     var publicApiCheckOk = true
@@ -1384,9 +1672,83 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         impact.unknowns.push(String.from("only callers visible in this snapshot are reported; external consumers are unknown"))
     }
     let affectedTestsPassed = runAffectedTests(
-        mut impact, options, applyResult.overlays, candSnapshotId.view(), hasErrorDiagnostic(candDiagnostics),
+        mut impact, options, applyResult.overlays, protectedOverlays,
+        candSnapshotId.view(), hasErrorDiagnostic(candDiagnostics),
     )
-    let finalOk = candOk && affectedTestsPassed
+    var behaviorFailures = Vec::<BehaviorFailure>.withCapacity(4)
+    for i in 0..impact.tests.len() {
+        let testItem = impact.tests.at(i)
+        if testItem.status.view() != "failed" {
+            continue
+        }
+        var symbol = String.withCapacity(
+            testItem.entry.modulePath.len() + testItem.entry.name.len() + 2,
+        )
+        symbol.push(testItem.entry.modulePath.view())
+        symbol.pushChar('.')
+        symbol.push(testItem.entry.name.view())
+        var assertionText = String.empty()
+        var failureAssertions = Vec::<String>.withCapacity(2)
+        var assertionFile: FileId = 0
+        var assertionBegin: USize = 0
+        var assertionEnd: USize = 0
+        var hasLocation = false
+        for bi in 0..baseBehavior.len() {
+            let baseExample = baseBehavior.at(bi)
+            if baseExample.symbol.view() == symbol.view() && baseExample.assertions.len() > 0 {
+                for ai in 0..baseExample.assertions.len() {
+                    failureAssertions.push(String.from(baseExample.assertions.at(ai).condition.view()))
+                }
+                if failureAssertions.len() == 1 {
+                    assertionText = String.from(baseExample.assertions.at(0).condition.view())
+                    assertionFile = baseExample.assertions.at(0).fileId
+                    assertionBegin = baseExample.assertions.at(0).beginByte
+                    assertionEnd = baseExample.assertions.at(0).endByte
+                    hasLocation = true
+                }
+                break
+            }
+        }
+        var failureKind = String.from(testItem.failureKind.view())
+        if failureKind.len() == 0 {
+            failureKind = String.from("unknown")
+        }
+        behaviorFailures.push(BehaviorFailure {
+            exampleSymbol: move symbol,
+            kind: move failureKind,
+            detail: String.from(testItem.detail.view()),
+            assertion: move assertionText,
+            assertions: move failureAssertions,
+            fileId: assertionFile,
+            beginByte: assertionBegin,
+            endByte: assertionEnd,
+            hasLocation: hasLocation,
+        })
+    }
+    var behaviorUnknowns = Vec::<String>.withCapacity(3)
+    if !options.runAffected && baseBehavior.len() > 0 {
+        behaviorUnknowns.push(String.from("baseline behavior assertions were not executed; status is not_run"))
+    }
+    if !behaviorDiff.ok {
+        behaviorUnknowns.push(String.from("candidate changed or removed baseline example assertions; protected tests use baseline assertions"))
+        impact.unknowns.push(String.from("baseline behavior assertions were modified by the candidate"))
+    }
+    var behaviorAssertionCount: USize = 0
+    for bi in 0..baseBehavior.len() {
+        behaviorAssertionCount += baseBehavior.at(bi).assertions.len()
+    }
+    if behaviorAssertionCount == 0 {
+        behaviorUnknowns.push(String.from("no baseline example assertions were found; behavior has no executable evidence"))
+    }
+    var behaviorExecuted = String.from("not_run")
+    if options.runAffected {
+        if behaviorFailures.len() > 0 {
+            behaviorExecuted = String.from("failed")
+        } else if impact.tests.len() > 0 {
+            behaviorExecuted = String.from("passed")
+        }
+    }
+    let finalOk = candOk && affectedTestsPassed && behaviorDiff.ok
     if !affectedTestsPassed {
         impact.unknowns.push(String.from("one or more affected examples failed in the candidate snapshot"))
     }
@@ -1407,6 +1769,11 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         appendAffectedJson(mut out, impact.affected, candFiles)
         out.field("tests")
         appendTestsJson(mut out, impact.tests, candFiles)
+        out.field("behavior")
+        appendBehaviorReportJson(
+            mut out, behaviorDiff, behaviorFailures, candDiagnostics, candFiles,
+            behaviorExecuted.view(), behaviorUnknowns,
+        )
         out.field("checks")
         out.beginObject()
         out.field("base")
@@ -1434,6 +1801,10 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         out.field("tests")
         out.beginObject()
         out.putBool("ok", affectedTestsPassed)
+        out.endObject()
+        out.field("behavior")
+        out.beginObject()
+        out.putBool("ok", behaviorDiff.ok)
         out.endObject()
         out.endObject()
         out.putStringArray("unknowns", impact.unknowns)
@@ -1470,6 +1841,18 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
             line.push(" (")
             line.push(impact.tests.at(i).reason.view())
             line.pushChar(')')
+            println(line.view())
+        }
+        if !behaviorDiff.ok {
+            println("behavior: baseline example assertions changed or removed")
+        }
+        for i in 0..behaviorFailures.len() {
+            var line = String.from("behavior failure: ")
+            line.push(behaviorFailures.at(i).exampleSymbol.view())
+            line.push(" [")
+            line.push(behaviorFailures.at(i).kind.view())
+            line.push("] ")
+            line.push(behaviorFailures.at(i).detail.view())
             println(line.view())
         }
     }

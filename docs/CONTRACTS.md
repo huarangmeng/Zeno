@@ -161,7 +161,7 @@ example firstWord {
 - `constraints` 聚合显式效果承诺与契约标注，`effects` 单独报告显式效果承诺，`derivedEffects` 报告推导效果，`returnSources` 报告返回来源约束。候选由期望类型、返回来源约束、可用值的权限与当前事实按正式类型合一和前置条件检查搜索得到：只接受权限允许、前置条件被当前事实蕴含、返回来源符合 `from` 且不违反调用方硬约束的调用链；不依赖特定方法名。`alternatives` 为每个候选附 `status`（待检查）、来源、所依赖事实、累计效果、导入与已用声明签名；`candidates` 是同一结果的表达式列表，均非穷尽且不声称通过行为示例。`examples` 按调用依赖裁剪，只保留直接或经有限调用边到达目标的断言；`coverage` 标记核心上下文与搜索是否被预算截断；`evidence` 区分编译器已证明、示例实测和未运行。
 - 未保存草稿通过只读覆盖层 `--overlay <project-relative-path>=<draft-file>` 生效，优先于磁盘内容；草稿检查不发布摘要缓存、不更新 `Zeno.api` 或已验证构建记录。`snapshotId` 覆盖影响语义的清单、目标、编译器版本、配置和源码哈希，不含工作区绝对路径。
 
-补丁预检 `zeno preview <pkg> --edits edits.json --json` 使用同一快照模型：`edits.json` 含 `baseSnapshotId` 与 `edits`（工作区相对路径、原文件半开 UTF-8 字节区间、`replacement`）。拒绝过期基线、越界、无效 UTF-8 边界和重叠编辑，全部校验通过才一次性生成隔离候选，不覆写源文件、`Zeno.api` 或正式缓存。输出分列 `apiChanges`、`affected`（附调用原因与文件位置）、`checks`、`tests`、`unknowns` 与 `diagnostics`；只报告当前快照可见的调用方。默认不运行项目代码；`--run-affected` 在隔离临时工作区运行受影响示例并报告 `passed`/`failed`/`not_run` 及原因。公开摘要与 `Zeno.api` 不一致标记为 `E0312` 失败项，不自动更新摘要使其通过。
+补丁预检 `zeno preview <pkg> --edits edits.json --json` 使用同一快照模型：`edits.json` 含 `baseSnapshotId` 与 `edits`（工作区相对路径、原文件半开 UTF-8 字节区间、`replacement`）。拒绝过期基线、越界、无效 UTF-8 边界和重叠编辑，全部校验通过才一次性生成隔离候选，不覆写源文件、`Zeno.api` 或正式缓存。输出分列 `apiChanges`、`affected`（附调用原因与文件位置）、`checks`、`tests`、`behavior`、`unknowns` 与 `diagnostics`；只报告当前快照可见的调用方。`behavior` 独立比较基线与候选的示例 `expect` 断言与输入构造，删除断言、改写期望、缩小输入域或删除示例都使保护失败并可见；默认不运行项目代码，未运行断言标 `not_run`；`--run-affected` 在隔离临时工作区运行受影响示例时使用恢复基线示例后的源码，候选改写验收条件不能掩盖回归。失败按 `failureKind` 区分业务差异（`behavior`）与安全失败（`safety`），并附反例断言、`detail` 与可重放的 `replay` 过滤命令；静态安全/契约诊断列入 `staticFailures`。公开摘要与 `Zeno.api` 不一致标记为 `E0312` 失败项，不自动更新摘要使其通过。
 
 两个端序都满足类型、长度与 `readU16Le` 的前置条件，第一条示例负责区分它们。填入 `data.readU16Le(0)` 后，重新检查整个函数及受影响的调用者，并运行对应示例。
 
