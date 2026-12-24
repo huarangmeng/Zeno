@@ -1,6 +1,6 @@
 # `docs/` AI 指南（语言规范、冻结设计与工程契约索引）
 
-`docs/` 存放 Zeno v0.3 的 18 篇权威规范与工程文档。**遇到语义分歧或设计边界问题时，先按任务类型定位对应文档，避免凭猜测改代码。**
+`docs/` 存放 Zeno v0.3 的语言规范、工程文档与系统设计。**遇到语义分歧或设计边界问题时，先按任务类型定位对应文档，避免凭猜测改代码。**
 
 ## 按任务类型快速查表
 
@@ -10,6 +10,7 @@
 | 语法细节、优先级、换行、注解、文档注释 | [GRAMMAR.md](GRAMMAR.md) · [SPEC.md](SPEC.md) |
 | 所有权、`move`/`mut`、`view struct`、借用返回 `from`、容器视图失效、`Interior<T>` | [SAFETY.md](SAFETY.md) |
 | `@Pure`/`@NoAlloc`/`@NoPanic`/`@May`/`@Requires`/`@Ensures`、事实系统、`hole(name)`、`Zeno.api` | [CONTRACTS.md](CONTRACTS.md) |
+| AI 理解系统的目标架构、最小语义上下文、行为证据与补丁验收 | [AI_UNDERSTANDING.md](AI_UNDERSTANDING.md) |
 | 模块路径、小驼峰规则、`use`、可见性、接口/实现查重 | [MODULES.md](MODULES.md) |
 | `Zeno.toml` 字段、profile、`[trust]`、panic/oom 策略 | [MANIFEST.md](MANIFEST.md) |
 | 工作区、`Zeno.lock`、依赖图、离线/远程边界 | [PACKAGE.md](PACKAGE.md) |

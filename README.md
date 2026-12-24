@@ -25,7 +25,7 @@ example removePrefix {
 | --- | --- |
 | 冻结范围和验收 | [设计决策](docs/DESIGN_AUDIT.md) · [测试计划](docs/TESTING.md) |
 | 代码风格和语法 | [语言规范](docs/SPEC.md) · [语法](docs/GRAMMAR.md) · [源码示例](examples) |
-| 契约与 AI 辅助开发 | [注解、占位符和工具协议](docs/CONTRACTS.md) · [所有权与来源证明](docs/SAFETY.md) |
+| AI 如何理解与验证代码 | [AI 理解系统目标设计](docs/AI_UNDERSTANDING.md) · [注解、占位符和工具协议](docs/CONTRACTS.md) · [所有权与来源证明](docs/SAFETY.md) |
 | API 设计 | [核心库与主题示例](docs/STDLIB.md) · [并发](docs/CONCURRENCY.md) |
 | 工程组织 | [模块](docs/MODULES.md) · [Manifest](docs/MANIFEST.md) · [包与锁文件](docs/PACKAGE.md) |
 | 编译时间、磁盘和运行成本 | [增量编译与缓存](docs/COMPILATION.md) · [编译期求值](docs/COMPTIME.md) · [性能验收](docs/PERFORMANCE.md) |
