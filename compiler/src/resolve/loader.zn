@@ -15,7 +15,6 @@ use zeno.manifest.{Manifest, PackageKind, parseManifestFile, zeroSpan}
 use zeno.driver.dependencyGraph.{
     PackageCheckOptions, PackageGraph, checkPackage, normalizePathText, pathJoin,
 }
-use zeno.cache.packageSummary.{computePackageContentKey, tryLoadPackageSummary}
 use zeno.packageArtifactTypes.PackageArtifact
 use zeno.parse.parseSource
 use zeno.resolve.fileSummary.{
@@ -40,10 +39,7 @@ pub struct LoadContext {
     pub fileSummaryNanos: U64
     pub filesParsed: USize
     pub filesSummaryReused: USize
-    pub pkgSummaryBytesRead: USize
     pub packageSummariesReused: USize
-    pub pkgNames: Vec<String>
-    pub pkgKeys: Vec<String>
     pub overlays: Vec<SourceOverlay>
 }
 
@@ -59,34 +55,9 @@ pub fun emptyLoadContext(targetOs: U8) -> LoadContext {
         fileSummaryNanos: 0,
         filesParsed: 0,
         filesSummaryReused: 0,
-        pkgSummaryBytesRead: 0,
         packageSummariesReused: 0,
-        pkgNames: Vec::<String>.withCapacity(8),
-        pkgKeys: Vec::<String>.withCapacity(8),
         overlays: Vec::<SourceOverlay>.withCapacity(0),
     }
-}
-
-fun collectUpstreamPkgKeys(loadCtx: LoadContext, packageName: Text, builtin: Bool) -> Vec<String> {
-    var out = Vec::<String>.withCapacity(4)
-    if builtin && packageName == "core" {
-        return move out
-    }
-    for i in 0..loadCtx.pkgNames.len() {
-        let name = loadCtx.pkgNames.at(i).view()
-        if builtin && packageName == "alloc" {
-            if name == "core" {
-                out.push(String.from(loadCtx.pkgKeys.at(i).view()))
-            }
-        } else if builtin && packageName == "std" {
-            if name == "core" || name == "alloc" {
-                out.push(String.from(loadCtx.pkgKeys.at(i).view()))
-            }
-        } else {
-            out.push(String.from(loadCtx.pkgKeys.at(i).view()))
-        }
-    }
-    return move out
 }
 pub fun overlayTextFor(overlays: Vec<SourceOverlay>, filePath: Text, displayPath: Text) -> Option<String> {
     let normalizedFile = normalizePathText(filePath)
@@ -285,8 +256,6 @@ pub fun tryInjectPreloadedPackageArtifact(
         })
     }
     loadCtx.packageSummariesReused += 1
-    loadCtx.pkgNames.push(String.from(packageName))
-    loadCtx.pkgKeys.push(String.from(art.interfaceFingerprint.view()))
     return true
 }
 
@@ -372,191 +341,6 @@ pub fun loadPackageModules(
     var relatives = Vec::<String>.withCapacity(16)
     collectSourceFiles(sourceDir.view(), "", mut relatives)
     sortStrings(mut relatives)
-
-    // Cross-project content-addressed package-summaries fast path for closed non-root packages
-    // (`core`, `alloc`, `std`, and path dependencies).
-    let tryPkgSummary = loadCtx.enableSummaryCache && loadCtx.cacheDir.len() > 0 &&
-        loadCtx.targetTriple.len() > 0 && !isRoot && loadCtx.overlays.len() == 0 &&
-        relatives.len() > 0
-    if tryPkgSummary {
-        var modPaths = Vec::<String>.withCapacity(relatives.len())
-        var fullPaths = Vec::<String>.withCapacity(relatives.len())
-        var dispPaths = Vec::<String>.withCapacity(relatives.len())
-        var srcTexts = Vec::<String>.withCapacity(relatives.len())
-        var srcHashes = Vec::<String>.withCapacity(relatives.len())
-        var allClean = true
-        for i in 0..relatives.len() {
-            let relative = relatives.at(i)
-            let invalidSegment = findInvalidModuleSegment(relative.view())
-            let modulePath = computeModulePath(packageName, relative.view())
-            if modulePath.len() == 0 || invalidSegment.len() > 0 ||
-                findModuleByPath(modules, modulePath.view()).isSome() ||
-                findModuleByPathLower(modules, modulePath.view()).isSome() {
-                allClean = false
-                break
-            }
-            let fullPath = pathJoin(sourceDir.view(), relative.view())
-            var display = String.withCapacity(32)
-            if builtin {
-                display.push("lib/zeno/")
-                display.push(packageName)
-                display.push("/src/")
-            } else {
-                display.push("src/")
-            }
-            display.push(relative.view())
-            let readStart = Instant.now()
-            match readToString(fullPath.view()) {
-                Ok(text) => {
-                    let h = fingerprintText(text.view())
-                    loadCtx.loadReadNanos += readStart.elapsed().nanos
-                    modPaths.push(move modulePath)
-                    fullPaths.push(move fullPath)
-                    dispPaths.push(move display)
-                    srcTexts.push(move text)
-                    srcHashes.push(move h)
-                }
-                Err(_) => {
-                    loadCtx.loadReadNanos += readStart.elapsed().nanos
-                    allClean = false
-                    break
-                }
-            }
-        }
-        if allClean && modPaths.len() > 0 {
-            let depKeys = collectUpstreamPkgKeys(loadCtx, packageName, builtin)
-            let pkgKey = computePackageContentKey(
-                packageName,
-                loadCtx.targetOs,
-                loadCtx.targetTriple.view(),
-                modPaths,
-                srcHashes,
-                depKeys,
-            )
-            loadCtx.pkgNames.push(String.from(packageName))
-            loadCtx.pkgKeys.push(String.from(pkgKey.view()))
-            let psStart = Instant.now()
-            match tryLoadPackageSummary(
-                loadCtx.cacheDir.view(),
-                pkgKey.view(),
-                packageName,
-                loadCtx.targetOs,
-                loadCtx.targetTriple.view(),
-            ) {
-                Some(loaded) => {
-                    let blob = loaded.blob
-                    if blob.fileSummaries.len() == modPaths.len() &&
-                        blob.moduleSummaries.len() == modPaths.len() {
-                        var allMatched = true
-                        var fIdxMap = Vec::<USize>.withCapacity(modPaths.len())
-                        var mIdxMap = Vec::<USize>.withCapacity(modPaths.len())
-                        for mi in 0..modPaths.len() {
-                            let mp = modPaths.at(mi).view()
-                            let mh = srcHashes.at(mi).view()
-                            var fFound = blob.fileSummaries.len()
-                            for fi in 0..blob.fileSummaries.len() {
-                                let fs = blob.fileSummaries.at(fi)
-                                if fs.valid && fs.modulePath.view() == mp &&
-                                    fs.contentHash.view() == mh && fs.targetOs == loadCtx.targetOs {
-                                    fFound = fi
-                                    break
-                                }
-                            }
-                            var mFound = blob.moduleSummaries.len()
-                            for msi in 0..blob.moduleSummaries.len() {
-                                let ms = blob.moduleSummaries.at(msi)
-                                if ms.valid && ms.modulePath.view() == mp &&
-                                    ms.contentHash.view() == mh &&
-                                    ms.targetTriple.view() == loadCtx.targetTriple.view() {
-                                    mFound = msi
-                                    break
-                                }
-                            }
-                            if fFound >= blob.fileSummaries.len() || mFound >= blob.moduleSummaries.len() {
-                                allMatched = false
-                                break
-                            }
-                            fIdxMap.push(fFound)
-                            mIdxMap.push(mFound)
-                        }
-                        if allMatched {
-                            loadCtx.pkgSummaryBytesRead += loaded.bytesRead
-                            loadCtx.packageSummariesReused += 1
-                            for mi in 0..modPaths.len() {
-                                let fileId = files.add(dispPaths.at(mi).view())
-                                let fSum = cloneFileSummary(blob.fileSummaries.at(fIdxMap.at(mi)), fileId)
-                                let mSum = cloneModuleSummary(blob.moduleSummaries.at(mIdxMap.at(mi)), fileId)
-                                let uses = rebuildUsesFromSummary(fSum.imports, fileId)
-                                let fileSpan = fSum.fileSpan
-                                loadCtx.filesSummaryReused += 1
-                                let moduleId = modules.len()
-                                modules.push(ModuleEntry {
-                                    module: LoadedModule {
-                                        id: moduleId,
-                                        fileId: fileId,
-                                        packageName: String.from(packageName),
-                                        modulePath: String.from(modPaths.at(mi).view()),
-                                        filePath: String.from(fullPaths.at(mi).view()),
-                                        displayPath: String.from(dispPaths.at(mi).view()),
-                                        sourceText: String.empty(),
-                                        sourceHash: String.from(srcHashes.at(mi).view()),
-                                        builtin: builtin,
-                                        isTest: false,
-                                        parsed: false,
-                                        fileSummaryReused: true,
-                                        moduleSummaryReused: false,
-                                        fromPreloadedArtifact: false,
-                                        ast: SourceFile {
-                                            file: fileId,
-                                            docs: Vec::<DocComment>.withCapacity(0),
-                                            uses: move uses,
-                                            items: Vec::<ItemId>.withCapacity(0),
-                                            span: fileSpan,
-                                        },
-                                        arena: AstArena.new(),
-                                        importedModules: Vec::<USize>.withCapacity(2),
-                                        fileSummary: move fSum,
-                                        hasModuleSummary: true,
-                                        moduleSummary: move mSum,
-                                    },
-                                    packageIndex: packageIndex,
-                                    uses: Vec::<UseEntry>.withCapacity(4),
-                                    localBindings: Vec::<ScopeBinding>.withCapacity(8),
-                                })
-                            }
-                            loadCtx.fileSummaryNanos += psStart.elapsed().nanos
-                            return
-                        }
-                    }
-                    loadCtx.fileSummaryNanos += psStart.elapsed().nanos
-                }
-                None => {
-                    loadCtx.fileSummaryNanos += psStart.elapsed().nanos
-                }
-            }
-            // Package summary miss: feed already-read sources straight into loadSourceFilePreloaded
-            // without re-reading or re-hashing any file.
-            for mi in 0..modPaths.len() {
-                loadSourceFilePreloaded(
-                    mut files,
-                    mut diagnostics,
-                    mut modules,
-                    mut loadCtx,
-                    packageIndex,
-                    packageName,
-                    modPaths.at(mi).view(),
-                    fullPaths.at(mi).view(),
-                    dispPaths.at(mi).view(),
-                    String.from(srcTexts.at(mi).view()),
-                    String.from(srcHashes.at(mi).view()),
-                    builtin,
-                    false,
-                    false,
-                )
-            }
-            return
-        }
-    }
 
     for i in 0..relatives.len() {
         let relative = relatives.at(i)

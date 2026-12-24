@@ -79,7 +79,7 @@
 
 编译器完全由纯 Zeno 驱动：解析、检查、摘要、MIR、LLVM IR、object 缓存恢复/校验、多单元并发 `clang` 编译和链接都在编译器进程内完成，不依赖 Python 辅助脚本。未启用缓存或缓存不可用时仍可独立全量构建。
 
-- `zeno build` 与 `zeno check --changed` 在加载源码和名字解析**之前**先发现快照输入（根目录与依赖的 `src/**/*.zn`、内建标准库 `lib/zeno/{core,alloc,std}`、`Zeno.toml`、`Zeno.lock`，检查时含 `Zeno.api`）并由纯 Zeno 二进制快照存储（`<cache>/snapshots/*.zsnap`，`ZSN2`）核验内容指纹（绝不凭 1 秒粒度 `mtime` 跳过源码哈希；外部工具链二进制通过 `<cache>/snapshots/tools.zbin` 按 `(path, size, mtime)` 缓存内容摘要以避免重复读取百兆工具二进制）。缓存目录依次取 `--cache-dir`、`ZENO_CACHE_DIR`、`~/.zeno/cache`。`build` 命中且现有输出有效时直接跳过 `resolve`/前端/后端并返回；仅产物缺失或被改时由纯 Zeno 直接读取 `<cache>/links/<req>.zlnk`（`ZLN2`）与 `<cache>/objects/<h2>/<key>.zobj`（`ZOB2`）调用 `clang` 重链；`check --changed` 命中且对应 `.qidx` 完整时直接返回 `cache_hit_kind="check-hit"`（`files_parsed=0`、`cache_bytes_written=0`）。写入成功后重新校验输入并原子发布记录，失败不发布。
+- `zeno build` 与 `zeno check --changed` 在加载源码和名字解析**之前**先发现快照输入（根目录与依赖的 `src/**/*.zn`、内建标准库 `lib/zeno/{core,alloc,std}`、`Zeno.toml`、`Zeno.lock`，检查时含 `Zeno.api`）并由纯 Zeno 二进制快照存储（`snapshots/*.zsnap`，`ZSN2`）核验内容指纹（绝不凭 1 秒粒度 `mtime` 跳过源码哈希；外部工具链二进制通过 `snapshots/tools.zbin` 按 `(path, size, mtime)` 缓存内容摘要以避免重复读取百兆工具二进制）。**构建域与 CLI 查询域彻底分离**：默认模式下，增量构建产物按包就地落在各自 `<pkg>/build/`（`lib/zeno/{core,alloc,std}/build/`、`<dep>/build/`、`<root>/build/`，上游目录只读时自动回退至 `<root>/build/deps/<pkgName>/`），CLI 探测与查询缓存落在全局 `~/.zeno/cache/`（纯 `check`/`api` 绝不在项目或标准库下创建 `build/`）；显式指定 `--cache-dir <dir>` 或 `ZENO_CACHE_DIR` 时，两域严格隔离在 `<dir>/build/` 与 `<dir>/query/` 下。`build` 命中且现有输出有效时直接跳过 `resolve`/前端/后端并返回；仅产物缺失或被改时由纯 Zeno 直接读取 `<buildRoot>/links/<req>.zlnk`（`ZLN3`，每条对象绑定所属 `<pkg>/build/` 路径）与对应 `<pkg>/build/objects/<h2>/<key>.zobj`（`ZOB2`）调用 `clang` 重链；`check --changed` 命中且对应 `.qidx` 完整时直接返回 `cache_hit_kind="check-hit"`（`files_parsed=0`、`cache_bytes_written=0`）。写入成功后重新校验输入并原子发布记录，失败不发布。
 - `--timings` 把各阶段纳秒数写到 stderr：`manifest`、`cache`、`resolve`、`load`、`resolve-names`、`query-probe`、`sema`、`sema-decls`、`sema-bodies`、`sema-consts`、`sema-mono`、`sema-effects`、`sema-contracts`、`sema-api`、`unit-plan`、`query-build`、`unit-materialize`、`query-publish`、`mir`、`llvm`、`toolchain` 与 `cache-publish`。`--explain-rebuild` 报告命中或首次具体重建原因（如 `receipt-missing`、`receipt-corrupt`、`input-changed|<path>`、`input-added|<path>`、`input-removed|<path>`、`manifest-changed|<path>`、`lockfile-changed|<path>`、`output-missing`、`output-modified`、`output-not-executable`、`output-symlink`、`relink-failed`、`compiler-changed`、`toolchain-changed`、`runtime-changed`、`target-changed`、`mode-changed`、`environment-changed`），并输出 `zeno sema functions=<n> checked=<n> reused=<n> instances=<n> materialized=<n>`；检查缓存同时报告 `rechecked`/`reused`/`instances`。二者不改变诊断 JSON。重复构建默认启用校验，`--changed` 与此行为兼容。
 - 公开摘要记录参数访问、显式与默认返回来源、泛型（含 `const` 参数类型与默认类型参数）、ABI、导出符号、推导效果与契约、布局/对齐、字段与变体可见性、常量/静态初值、接口超接口、声明性注解及根包公开 `impl` 选择；MIR 与摘要读取同一个 `HirFunction` 函数效果字段。已有项目需审阅 `zeno api --update` 产生的摘要差异。
 - 运行 `python3 scripts/test_build_pipeline.py --compiler out/dev/zeno` 检查真实 CLI 的失效、分片局部损坏隔离、跨工程包摘要复用与产物校验。缓存管理支持 `zeno cache status` 与 `zeno cache prune [--max-mb <N>]`，且构建后按 5 分钟节流自动对 `objects/` 执行默认 2 GB 软上限（含 10 分钟保护窗口，可通过 `ZENO_CACHE_MAX_MB` 覆盖）的 LRU 回收。
@@ -102,33 +102,41 @@
 
 Dev 可执行文件在显式 `--jobs 2..32` 或全部非内建模块函数数达到阈值（`>= 128`，默认 8 组）时直接生成多个代码生成单元（`lowerHirSubsetToMir` + `emitLlvmUnitsToFiles`），已彻底移除外部 `llvm-split` 路径与工具依赖；所有常规可执行构建（非 `--jobs 1`、`--emit bin`、非自定义 `Handler`）均启用**包级独立编译**，将上游已编译包对象与根包单元（1 或 2..32 个）一并链接；`--jobs 1`、`--emit obj` 和 `--emit llvm-ir` 保持单模块用于确定性校验与双不动点自举。发射阶段仅预计算一次公共类型定义头，按脏单元复用单块 IR 缓冲流式直写 `.unit<u>.ll` 以降低峰值内存，并按各单元实际引用的 HIR 函数集合裁剪 `declare` 外部/跨单元声明。每个声明与泛型实例使用稳定身份（`DefId = PackageIdentity + ModulePath + DeclarationPath`、`InstanceId = DefId + ConcreteGenericArguments + SelectedImplementation`）哈希分配代码生成单元，内部符号（单态实例、drop glue、序列比较、命名闭包环境、static、vtable）同样基于稳定指纹命名，在文件前部新增函数不会引起跨单元大规模失效。链接按上游包拓扑序与根包单元号 `0..N-1` 排序。
 
-### 包级独立编译（`PackageArtifact`）、分片二进制磁盘缓存与 `check`/`build` 互通
+### 包级独立编译（`PackageArtifact`）、双域分离磁盘缓存与 `check`/`build` 互通
 
-共享磁盘缓存统一组织为 10 个规范目录（所有数据块采用不可变内容寻址 256 路扇出 + 48 字节自认证二进制帧 + 单次原子索引发布；任意单块损坏均局部隔离重建，不破坏其余干净分片）：
+磁盘缓存按职责物理拆分为**增量编译域（按包本地 `<pkg>/build/`）**与**CLI 探测查询域（全局 `~/.zeno/cache/`）**（显式 `--cache-dir <dir>` / `ZENO_CACHE_DIR` 隔离为 `<dir>/build/` 与 `<dir>/query/`；所有数据块均采用不可变内容寻址 256 路扇出 + 48 字节自认证二进制帧 + 单次原子索引发布；任意单块损坏均局部隔离重建，不破坏其余干净分片）：
 
 ```text
+# 域 A：增量编译缓存（按包本地；build/ 已在 .gitignore 中）
+lib/zeno/{core,alloc,std}/build/   # 标准库各包独立编译产物（artifact/ + objects/）
+<dep>/build/                       # 本地路径依赖包独立编译产物（artifact/ + objects/）
+<root>/build/                      # 当前根项目编译产物
+ ├── snapshots/                    # build 快照（b_*.zsnap，ZSN2）与工具内容摘要（tools.zbin）
+ ├── objects/                      # 256 路扇出根包单元对象块（ZOB2）
+ ├── links/                        # 跨包多对象库链接计划（ZLN3：<storeRoot>\t<key64>）
+ ├── deps/                         # 仅上游包目录只读或 --cache-dir 隔离时使用的回退区
+ └── stats/                        # build 编译遥测（build-last.json / build-last.txt）
+
+# 域 B：CLI 探测与查询缓存（默认全局 ~/.zeno/cache/；纯 check 绝不污染项目树）
 ~/.zeno/cache/
- ├── snapshots/          # 统一二进制构建/检查快照（ZSN2）与工具二进制内容摘要缓存（tools.zbin）
- ├── package-artifacts/  # 可复用二进制包编译产物（ZPA1 不可变块 + ZPI1 索引：core/alloc/std 与本地依赖包）
- ├── package-summaries/  # 跨工程共享的内容寻址闭包包摘要（ZPS2：回退/兼容摘要）
- ├── module-summaries/   # 分片二进制 ModuleSummary（ZMI2 索引 + ZMS2 不可变分片）
- ├── file-index/         # 分片二进制 FileSummary（ZFI2 索引 + ZFS2 不可变分片）
- ├── query-index/        # 轻量根查询索引（ZQI2：MS/DL/DT/CU + 分片目录 + depDirHash）
- ├── query-data/         # 热冷分离分片查询数据（Hot ZQH2 含预计算 unitFp；Cold ZQC2 按需懒加载）
- ├── dependency-index/   # 按键哈希分桶的持久化反向依赖索引（ZDD2/ZDB2/ZDW2，增量 delta 补丁）
- ├── objects/            # 256 路扇出内容寻址目标对象块（ZOB2，含独立包对象与根包单元对象）
- ├── links/              # 紧凑链接计划（ZLN2）
- └── stats-v1/           # 内建编译遥测（last.json / last.txt）
+ ├── snapshots/                    # check --changed 快照（c_*.zsnap，ZSN2）与 tools.zbin
+ ├── package-artifacts/            # 纯 check/api 未命中 <pkg>/build/ 时的语义级 PackageArtifact
+ ├── module-summaries/             # 根包分片二进制 ModuleSummary（ZMI2 + ZMS2）
+ ├── file-index/                   # 根包分片二进制 FileSummary（ZFI2 + ZFS2）
+ ├── query-index/                  # 轻量根查询索引（ZQI2：MS/DL/DT/CU + 分片目录 + depDirHash）
+ ├── query-data/                   # 热冷分离分片查询数据（Hot ZQH2 + Cold ZQC2 懒加载）
+ ├── dependency-index/             # 按键哈希分桶的持久化反向依赖索引（ZDD2/ZDB2/ZDW2，增量 delta 补丁）
+ └── stats/                        # CLI 查询遥测（query-last.json / query-last.txt）
 ```
 
 - **包级独立编译与传递接口稳定早停（`packageArtifactTypes.zn` + `cache/packageArtifact.zn` + `driver/packageBuild.zn`）**：
   - 按严格无环包拓扑序自底向上独立编译闭合上游包（`core` → `alloc` → `std` → 本地/三方依赖包 → 根应用）。每个包产出二进制 `PackageArtifact`（与人工审阅的 `Zeno.api` 独立维护），包含 8 个逻辑分节：`PublicInterface`、`TypeMetadata`（无 Arena 下标 `ModuleSummary`）、`LayoutMetadata`（目标固定尺寸/对齐/布局摘要）、`EffectSummary`（已验证函数推导效果与预编译实例）、`GenericTemplates`（按需泛型/常量模板索引）、`ImplIndex`（含析构与虚表符号）、`ObjectManifest`（已编译 `.zobj` 键与定义符号清单）与 `DependencyFingerprint`（直接上游 `interfaceFingerprint`）。
   - 下游包消费上游普通跨包调用时直接注入接口、布局与闭包包效果不动点，跳过上游源码读取、词法/语法分析与函数体检查；泛型实例化、非常量字面值求值与跨包内联按需解析对应模板文件。独立包产物中的非泛型函数/static/vtable 以 `hidden` 发射，单态化泛型实例/泛型 shim/闭包与异步 `.ctor` 以 `weak_odr hidden` 发射，确保兄弟包各自实例化同一泛型时链接期无重复符号冲突。
   - 每个包的 `checkKey` 仅依赖自身源码与直接上游的 `interfaceFingerprint`（排除上游私有非泛型函数体与对象键）。当上游依赖包仅修改私有实现且对外接口/布局/效果/泛型模板稳定时，仅重新编译该包自身 `.zobj`，下游依赖包直接命中 `PackageArtifact`，根应用 `functions_checked = 0` 且 `objects_compiled = 0`，直接重链生成新二进制。
-- **内建编译遥测（`telemetry.zn` / `zeno stats`）**：每次 `check`/`build`/`test` 自动采集完整分阶段耗时（`stages_ns`，含 `package_compile`）与增量计数器（含 `files_parsed`、`modules_resolved`、`declarations_rebuilt`、`functions_checked` 与 `functions_materialized` 分离统计、`instances_created`/`reused`、`queries_loaded`/`validated`、`cache_bytes_read`/`written`、`cache_shards_read`/`written`、`cache_chunks_reused`、`package_summaries_reused`、`packages_compiled`/`reused`、`package_objects_compiled`/`reused`、`objects_compiled`/`reused`、`link_time`），并原子持久化到 `<cache>/stats-v1/last.json` 与 `last.txt`；可通过 `--stats`、`--stats-json <path>`、`ZENO_STATS_JSON` 或 `zeno stats --format json|text` 直接读取。
-- **文件级解析增量与跨工程包摘要（`resolve/fileSummary.zn` + `cache/packageSummary.zn`）**：`core`/`alloc`/`std` 与无 overlay 的非根依赖包按内容键持久化至 `package-summaries/`（单份共享 `StrPool`/`Hash16Pool`），任意新工程首次冷编译即可直接跳过标准库 Lex/Parse 与声明构建；根包模块按约 16–24 模块/片存入 `file-index/`，仅写入脏分片，未变更文件完全跳过词法分析与语法分析（单函数修改仅 `files_parsed = 1`）。
-- **模块级声明与名字解析复用（`resolve/moduleSummary.zn` + `sema/moduleSummarySema.zn`）**：完全基于稳定身份（`DefId`/`ModulePath`/参数化规范类型 `$P<k>`，绝不持久化进程内 Arena 下标）分片二进制持久化至 `module-summaries/`，仅更新脏分片并消除重复读取。上游模块可见面未变时，未变更模块直接恢复名字解析结果与 Sema 声明，无需解析 AST。
+- **内建编译遥测（`telemetry.zn` / `zeno stats`）**：每次 `check`/`build`/`test` 自动采集完整分阶段耗时（`stages_ns`，含 `package_compile`）与增量计数器（含 `files_parsed`、`modules_resolved`、`declarations_rebuilt`、`functions_checked` 与 `functions_materialized` 分离统计、`instances_created`/`reused`、`queries_loaded`/`validated`、`cache_bytes_read`/`written`、`cache_shards_read`/`written`、`cache_chunks_reused`、`package_summaries_reused`、`packages_compiled`/`reused`、`package_objects_compiled`/`reused`、`objects_compiled`/`reused`、`link_time`），并按域原子持久化到 `<buildRoot>/stats/build-last.{json,txt}` 与 `<queryRoot>/stats/query-last.{json,txt}`；可通过 `--stats`、`--stats-json <path>`、`ZENO_STATS_JSON` 或 `zeno stats [path] [--scope build|query] --format json|text` 直接读取。
+- **文件级解析增量（`resolve/fileSummary.zn`）**：上游闭合包（`core`/`alloc`/`std` 与本地依赖包）统一经 `PackageArtifact` 复用（原过渡目录 `package-summaries/` 已移除）；根包模块按约 16–24 模块/片存入 `<queryRoot>/file-index/`，仅写入脏分片，未变更文件完全跳过词法分析与语法分析（单函数修改仅 `files_parsed = 1`）。
+- **模块级声明与名字解析复用（`resolve/moduleSummary.zn` + `sema/moduleSummarySema.zn`）**：完全基于稳定身份（`DefId`/`ModulePath`/参数化规范类型 `$P<k>`，绝不持久化进程内 Arena 下标）分片二进制持久化至 `<queryRoot>/module-summaries/`，仅更新脏分片并跳过已由上游 `PackageArtifact` 承载的模块。上游模块可见面未变时，未变更模块直接恢复名字解析结果与 Sema 声明，无需解析 AST。
 - **热冷分离分片查询系统与分桶反向依赖索引（`driver/queryEngine.zn` + `driver/queryStore.zn` + `driver/depStore.zn`）**：纯 Zeno 二进制实现（`ZQI2`/`ZQH2`/`ZQC2` + `ZDD2`/`ZDB2`/`ZDW2`），去除环境指纹中的 `cwd` 以支持跨工作树复用。冷查询数据（重型依赖表与泛型重放规格）仅对受影响候选或脏代码生成单元按需懒加载；热行预存 `unitFp` 与 `isConcrete` 供 `unitPlan.zn` 零冷读取直算单元指纹；发布时仅编码并写出脏分片，且对反向依赖索引按 `(ShardId, LocalSlot)` 稳定读端引用做 O(脏分片) 增量 delta 补丁，无变更时实现 0 字节写入早退。
 - **受影响依赖传播与 Tarjan SCC 早停**：增量验证从变更/删除模块出发沿分桶反向索引按需加载对应桶并做 O(受影响集合) BFS 传播，无关模块与无关函数零验证直接复用；支持注释无关、常量求值同值早停、新增未使用公开函数零无关失效、结构体布局传递展开，以及基于迭代 Tarjan 强连通分量的递归函数组不动点早停。
-- **按单元对象复用与标准库单元隔离（`driver/unitPlan.zn` + `backend/codegenUnits.zn` + `backend/link.zn`）**：Dev 多单元 `build` 当 `unitCount >= 4` 时将纯 `core`/`alloc`/`std` 项隔离至专属末尾单元 `unitCount - 1`，修改用户代码绝不重编标准库 `.o`；`probeUnitCacheKeys` 纯 Zeno 直探 `objects/<h2>/<key>.zobj`，仅对未命中的脏单元按需物化 HIR、按需实例化脏单元所需泛型实例、执行子集 MIR 降级；随后编译器用 `std.task.Executor`/`offload` 固定 worker 池并发恢复缓存 object 或运行 `clang -c`，将新 object 原子写入 `ZOB2` 缓存，全部成功后按序链接并原子写出 `ZLN2` link plan，未变更单元直接复用已校验的 `.o`。
-- 如果仅缺少最终可执行文件（或成品内容被改坏），驱动在 `resolve` 之前校验快照、链接计划（`links/*.zlnk`）和全部对象块（`objects/`），匹配后由纯 Zeno 直接调用 `clang` 重链；重复完全相同输入保持零解析、零后端、零新对象。任意分片损坏局部隔离并自动修复。
+- **按单元对象复用与标准库单元隔离（`driver/unitPlan.zn` + `backend/codegenUnits.zn` + `backend/link.zn`）**：Dev 多单元 `build` 当 `unitCount >= 4` 时将纯 `core`/`alloc`/`std` 项隔离至专属末尾单元 `unitCount - 1`，修改用户代码绝不重编标准库 `.o`；`probeUnitCacheKeys` 纯 Zeno 直探 `<buildRoot>/objects/<h2>/<key>.zobj`，仅对未命中的脏单元按需物化 HIR、按需实例化脏单元所需泛型实例、执行子集 MIR 降级；随后编译器用 `std.task.Executor`/`offload` 固定 worker 池并发恢复缓存 object 或运行 `clang -c`，将新 object 原子写入 `ZOB2` 缓存，全部成功后按序链接并原子写出 `ZLN3` 跨包 link plan，未变更单元直接复用已校验的 `.o`。
+- 如果仅缺少最终可执行文件（或成品内容被改坏），驱动在 `resolve` 之前校验快照、链接计划（`links/*.zlnk`）和各包所属 `objects/` 中的全部对象块，匹配后由纯 Zeno 直接调用 `clang` 重链；重复完全相同输入保持零解析、零后端、零新对象。任意分片或单包缓存损坏/删除均局部隔离并自动修复。

@@ -1,10 +1,12 @@
 //! Bottom-up package-level separate compilation driver (`core` -> `alloc` -> `std` -> deps -> app).
 //!
 //! Each closed upstream package compiles once to a reusable binary `PackageArtifact`
-//! (`<cache>/package-artifacts/`) plus content-addressed relocatable object code
-//! (`<cache>/objects/<h2>/<key>.zobj`). Downstream packages consume only upstream
-//! `PublicInterface`, `TypeMetadata`, `LayoutMetadata`, `EffectSummary`, `GenericTemplates`,
-//! `ImplIndex`, and `ObjectManifest` — skipping upstream lex/parse, name check, and body check.
+//! (`<pkg>/build/artifact/`) plus content-addressed relocatable object code
+//! (`<pkg>/build/objects/<h2>/<key>.zobj`), with automatic read-only fallback to
+//! `<root>/build/deps/<pkgName>/` (and isolated `<override>/build/deps/<pkgName>/`
+//! under `--cache-dir` / `ZENO_CACHE_DIR`). Pure CLI checks (`needObjects == false`)
+//! read `<pkg>/build/artifact/` when present and otherwise write semantic artifacts
+//! strictly into the global Query Store (`~/.zeno/cache/package-artifacts/<pkgName>/`).
 //!
 //! Transitive interface-stability cutoff:
 //!   A package's `checkKey` depends ONLY on its own sources and direct upstream
@@ -24,7 +26,9 @@ use zeno.cache.packageArtifact.{
     computePackageObjKey, computePackageSourceHash, savePackageArtifact, tryLoadPackageArtifact,
 }
 use zeno.cache.store.{
-    cachedToolContentDigest, packageArtifactsDir, verifyObjectBlob, writeObjectBlob,
+    CacheLayout, cachedToolContentDigest, packageArtifactDir, packageBuildFallbackDir,
+    packageBuildPrimaryDir, queryPackageArtifactStore, resolvePackageWriteStoreDir,
+    verifyObjectBlob, writeObjectBlob,
 }
 use zeno.cli.options.{CliOptions, cloneFileTable}
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError}
@@ -370,9 +374,10 @@ pub fun injectUpstreamArtifactEffects(
     return restored
 }
 
-/// Collects all precompiled object keys and defined LLVM symbols from prepared upstream artifacts
-/// applicable to the target profile (excluding `std` for freestanding targets).
+/// Collects all precompiled object (storeDir, key) pairs and defined LLVM symbols from
+/// prepared upstream artifacts applicable to the target profile (excluding `std` for freestanding).
 pub struct UpstreamLinkSummary {
+    pub objectStoreDirs: Vec<String>
     pub objectKeys: Vec<String>
     pub definedSymbols: Vec<String>
     pub definedDefIds: Vec<String>
@@ -384,11 +389,13 @@ pub fun collectUpstreamLinkSummary(
     artifacts: Vec<PackageArtifact>,
     profile: TargetProfile,
 ) -> UpstreamLinkSummary {
+    var objDirs = Vec::<String>.withCapacity(artifacts.len())
     var objKeys = Vec::<String>.withCapacity(artifacts.len())
     var syms = Vec::<String>.withCapacity(256)
     var defIds = Vec::<String>.withCapacity(256)
     var instIds = Vec::<String>.withCapacity(64)
     var refsEnv = false
+    var objKeyIndex = StringIndexTable.new(artifacts.len() * 2 + 8)
     var symIndex = StringIndexTable.new(512)
     var defIndex = StringIndexTable.new(512)
     var instIndex = StringIndexTable.new(128)
@@ -404,7 +411,12 @@ pub fun collectUpstreamLinkSummary(
             refsEnv = true
         }
         for oi in 0..art.objectManifest.objectKeys.len() {
-            pushUniqueString(mut objKeys, art.objectManifest.objectKeys.at(oi).view())
+            let k = art.objectManifest.objectKeys.at(oi).view()
+            if k.len() > 0 && objKeyIndex.get(k) == noIdxPa {
+                let _ = objKeyIndex.insert(k, objKeys.len())
+                objDirs.push(String.from(art.objectStoreDir.view()))
+                objKeys.push(String.from(k))
+            }
         }
         for si in 0..art.objectManifest.definedSymbols.len() {
             let s = art.objectManifest.definedSymbols.at(si).view()
@@ -429,6 +441,7 @@ pub fun collectUpstreamLinkSummary(
         }
     }
     return UpstreamLinkSummary {
+        objectStoreDirs: move objDirs,
         objectKeys: move objKeys,
         definedSymbols: move syms,
         definedDefIds: move defIds,
@@ -659,7 +672,7 @@ fun collectDynAndDropRefsForFn(
 }
 
 fun compilePackageIrToObjectBlob(
-    cacheDir: Text,
+    pkgStoreDir: Text,
     clangPath: Text,
     triple: Text,
     release: Bool,
@@ -678,10 +691,10 @@ fun compilePackageIrToObjectBlob(
     kd.updateField(triple)
     kd.updateField(ir)
     let objKey = kd.finishHex()
-    if verifyObjectBlob(cacheDir, objKey.view()) {
+    if verifyObjectBlob(pkgStoreDir, objKey.view()) {
         return Some(move objKey)
     }
-    let tmpDir = pathJoin(packageArtifactsDir(cacheDir).view(), "tmp")
+    let tmpDir = pathJoin(packageArtifactDir(pkgStoreDir).view(), "tmp")
     match createDirAll(tmpDir.view()) {
         Ok(_) => {}
         Err(_) => {}
@@ -784,8 +797,8 @@ fun compilePackageIrToObjectBlob(
     var storedOk = false
     match readBytes(objPath.view()) {
         Ok(objBytes) => {
-            let written = writeObjectBlob(cacheDir, objKey.view(), objBytes.view())
-            storedOk = written > 0 || verifyObjectBlob(cacheDir, objKey.view())
+            let written = writeObjectBlob(pkgStoreDir, objKey.view(), objBytes.view())
+            storedOk = written > 0 || verifyObjectBlob(pkgStoreDir, objKey.view())
         }
         Err(_) => {}
     }
@@ -820,7 +833,7 @@ fun compileSinglePackageArtifact(
     options: CliOptions,
     targetManifest: Manifest,
     builtinRoot: Text,
-    cacheDir: Text,
+    pkgStoreDir: Text,
     compilerDigest: Text,
     clangPath: Text,
     clangDigest: Text,
@@ -1521,10 +1534,10 @@ fun compileSinglePackageArtifact(
             kdCheck.updateField(triple)
             kdCheck.updateField(emitted.ir.view())
             let preKey = kdCheck.finishHex()
-            let wasAlreadyCached = verifyObjectBlob(cacheDir, preKey.view())
+            let wasAlreadyCached = verifyObjectBlob(pkgStoreDir, preKey.view())
             var compileDiags = Vec::<Diagnostic>.withCapacity(2)
             match compilePackageIrToObjectBlob(
-                cacheDir,
+                pkgStoreDir,
                 clangPath,
                 triple,
                 options.release,
@@ -1577,6 +1590,7 @@ fun compileSinglePackageArtifact(
         genericTemplates: move genericTemplates,
         implIndex: move implIndex,
         hasCompiledObjects: hasCompiledObjects,
+        objectStoreDir: String.from(pkgStoreDir),
         objectManifest: move objManifest,
         dependencyFingerprints: move directDepFps,
     }
@@ -1602,10 +1616,16 @@ pub fun prepareUpstreamPackageArtifacts(
     request: ResolveRequest,
     rootManifest: Manifest,
     needObjects: Bool,
-    cacheDir: Text,
+    layout: CacheLayout,
 ) -> UpstreamBuildResult {
     var result = emptyUpstreamBuildResult()
-    if cacheDir.len() == 0 || !shouldUsePackageArtifacts(command, options) {
+    if !shouldUsePackageArtifacts(command, options) {
+        return move result
+    }
+    if needObjects && layout.buildRoot.len() == 0 {
+        return move result
+    }
+    if !needObjects && layout.queryRoot.len() == 0 && layout.buildRoot.len() == 0 {
         return move result
     }
     if rootManifest.panic.strategy == PanicStrategy.Handler ||
@@ -1625,10 +1645,17 @@ pub fun prepareUpstreamPackageArtifacts(
     result.active = true
     let triple = rootManifest.target.triple.view()
     let targetOs = targetOsFromTriple(triple)
-    let compilerDigest = cachedToolContentDigest(cacheDir, options.programPath.view())
+    let toolCacheDir: Text = if needObjects {
+        layout.buildRoot.view()
+    } else if layout.queryRoot.len() > 0 {
+        layout.queryRoot.view()
+    } else {
+        layout.buildRoot.view()
+    }
+    let compilerDigest = cachedToolContentDigest(toolCacheDir, options.programPath.view())
     let clangPath = resolveClangPath(options)
     let clangDigest = if needObjects {
-        cachedToolContentDigest(cacheDir, clangPath.view())
+        cachedToolContentDigest(toolCacheDir, clangPath.view())
     } else {
         String.empty()
     }
@@ -1687,36 +1714,71 @@ pub fun prepareUpstreamPackageArtifacts(
             String.empty()
         }
 
-        match tryLoadPackageArtifact(
-            cacheDir,
-            checkKey.view(),
-            objKey.view(),
-            planned.name.view(),
-            needObjects,
-        ) {
-            Some(loaded) => {
-                let objCount = if needObjects {
-                    loaded.artifact.objectManifest.objectKeys.len()
-                } else {
-                    0
-                }
-                result.packagesReused += 1
-                result.packageObjectsReused += objCount
-                result.bytesRead += loaded.bytesRead
-                if options.explain {
-                    var msg = String.from("zeno package ")
-                    msg.push(planned.name.view())
-                    msg.push(" hit (objects=")
-                    msg.pushFormat(objCount)
-                    msg.push(")")
-                    eprintln(msg.view())
-                }
-                result.artifacts.push(move loaded.artifact)
-                continue
+        // Probe read candidates in priority order without writing anything:
+        //   build (needObjects): [<pkg>/build (default only), <fallbackDeps>/<pkg>]
+        //   check (semantic):    [<pkg>/build (default only), <fallbackDeps>/<pkg>, <queryRoot>/package-artifacts/<pkg>]
+        var readStores = Vec::<String>.withCapacity(3)
+        if !layout.isolatedOverride {
+            let primary = packageBuildPrimaryDir(planned.rootDir.view())
+            if primary.len() > 0 {
+                readStores.push(move primary)
             }
-            None => {}
+        }
+        let fallback = packageBuildFallbackDir(layout, planned.name.view())
+        if fallback.len() > 0 {
+            pushUniqueString(mut readStores, fallback.view())
+        }
+        if !needObjects && layout.queryRoot.len() > 0 {
+            let qStore = queryPackageArtifactStore(layout.queryRoot.view(), planned.name.view())
+            if qStore.len() > 0 {
+                pushUniqueString(mut readStores, qStore.view())
+            }
         }
 
+        var loadedHit = false
+        for ri in 0..readStores.len() {
+            let storeCandidate = readStores.at(ri).view()
+            match tryLoadPackageArtifact(
+                storeCandidate,
+                checkKey.view(),
+                objKey.view(),
+                planned.name.view(),
+                needObjects,
+            ) {
+                Some(loaded) => {
+                    let objCount = if needObjects {
+                        loaded.artifact.objectManifest.objectKeys.len()
+                    } else {
+                        0
+                    }
+                    result.packagesReused += 1
+                    result.packageObjectsReused += objCount
+                    result.bytesRead += loaded.bytesRead
+                    if options.explain {
+                        var msg = String.from("zeno package ")
+                        msg.push(planned.name.view())
+                        msg.push(" hit (objects=")
+                        msg.pushFormat(objCount)
+                        msg.push(")")
+                        eprintln(msg.view())
+                    }
+                    result.artifacts.push(move loaded.artifact)
+                    loadedHit = true
+                    break
+                }
+                None => {}
+            }
+        }
+        if loadedHit {
+            continue
+        }
+
+        let writeStoreDir = resolvePackageWriteStoreDir(
+            layout,
+            planned.name.view(),
+            planned.rootDir.view(),
+            needObjects,
+        )
         var compiled = compileSinglePackageArtifact(
             planned,
             result.artifacts,
@@ -1725,7 +1787,7 @@ pub fun prepareUpstreamPackageArtifacts(
             options,
             rootManifest,
             builtinRoot.view(),
-            cacheDir,
+            writeStoreDir.view(),
             compilerDigest.view(),
             clangPath.view(),
             clangDigest.view(),
@@ -1739,7 +1801,7 @@ pub fun prepareUpstreamPackageArtifacts(
             return move result
         }
         let saved = savePackageArtifact(
-            cacheDir,
+            writeStoreDir.view(),
             checkKey.view(),
             objKey.view(),
             compiled.artifact,

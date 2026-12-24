@@ -5,9 +5,10 @@ use std.process.Command
 use std.time.Instant
 use zeno.backend.codegenUnits.{resolvedUnitCount, shouldEmitMultiUnit}
 use zeno.cache.snapshotStore.{probeCheckSnapshot, publishCheckSnapshot}
+use zeno.cache.store.CacheLayout
 use zeno.driver.buildState.{
-    buildReceiptForSnapshot, cacheRoot, discoverBuildSnapshotInputs, discoverCheckSnapshotInputs,
-    elapsed, explain, printTimingNanos, publishBuildReceiptWithPrune,
+    buildReceiptForSnapshot, discoverBuildSnapshotInputs, discoverCheckSnapshotInputs, elapsed,
+    explain, printTimingNanos, publishBuildReceiptWithPrune, resolveCacheLayoutForOptions,
 }
 use zeno.driver.packageBuild.{
     UpstreamLinkSummary, canUseSeparatePackageObjects, collectUpstreamLinkSummary,
@@ -37,7 +38,7 @@ use zeno.sema.finalize.{finalizeState, packageSemaResult}
 use zeno.sema.prepareDeclarations
 use zeno.session.emit.{compileMultiUnitProduct, compileProduct}
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForInput}
-use zeno.telemetry.{CompileTelemetry, emitTelemetryStderr, emptyTelemetry, persistTelemetry}
+use zeno.telemetry.{CompileTelemetry, emitTelemetryStderr, emptyTelemetry, persistScopedTelemetry}
 
 pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
     if !options.hasInput {
@@ -47,12 +48,19 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         return usageError(msg.view())
     }
     let totalStart = Instant.now()
+    let layout = resolveCacheLayoutForOptions(options)
     var telemetry = emptyTelemetry(command, options.input.view())
-    let exitCode = runSourceCommandInner(command, options, mut telemetry)
+    let exitCode = runSourceCommandInner(command, options, layout, mut telemetry)
     telemetry.totalNs = totalStart.elapsed().nanos
     telemetry.exitCode = exitCode
     telemetry.status = if exitCode == 0 { String.from("ok") } else { String.from("error") }
-    persistTelemetry(cacheRoot(options).view(), options.statsJsonPath.view(), telemetry)
+    persistScopedTelemetry(
+        layout.buildRoot.view(),
+        layout.queryRoot.view(),
+        command == "build",
+        options.statsJsonPath.view(),
+        telemetry,
+    )
     emitTelemetryStderr(telemetry, options.stats, options.timings)
     return exitCode
 }
@@ -74,7 +82,12 @@ fun recordSemaTelemetry(mut telemetry: CompileTelemetry, timings: SemaTimings, f
     telemetry.instancesCreated = timings.monomorphized
 }
 
-fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: CompileTelemetry) -> I32 {
+fun runSourceCommandInner(
+    command: Text,
+    options: CliOptions,
+    layout: CacheLayout,
+    mut telemetry: CompileTelemetry,
+) -> I32 {
     var projectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
     var projectFiles = FileTable.new()
     var request = defaultResolveRequest(options.input.view(), isSingleSourceFile(options.input.view()))
@@ -98,8 +111,8 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
     var snapshotInputs = Vec::<String>.withCapacity(0)
     var checkSnapshotInputs = Vec::<String>.withCapacity(0)
     if command == "check" && options.changed && !options.hasOverlay && !options.hasEdits {
-        let cacheDir = cacheRoot(options)
-        if cacheDir.len() > 0 {
+        let queryCacheDir = layout.queryRoot.view()
+        if queryCacheDir.len() > 0 {
             let checkManifest = if request.singleFile {
                 prepareSingleFileManifest(request.manifest, request)
             } else {
@@ -111,7 +124,7 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
             checkSnapshotInputs = discoverCheckSnapshotInputs(options, request, rootDir.view())
             telemetry.discoverNs = discStart.elapsed().nanos
             let probed = probeCheckSnapshot(
-                cacheDir.view(),
+                queryCacheDir,
                 options,
                 checkManifest,
                 checkSnapshotInputs,
@@ -161,7 +174,14 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         let discStart = Instant.now()
         snapshotInputs = discoverBuildSnapshotInputs(options, request)
         telemetry.discoverNs = discStart.elapsed().nanos
-        let probe = buildReceiptForSnapshot(options, buildManifest, snapshotInputs, output.view(), "probe")
+        let probe = buildReceiptForSnapshot(
+            layout.buildRoot.view(),
+            options,
+            buildManifest,
+            snapshotInputs,
+            output.view(),
+            "probe",
+        )
         relinkFailed = probe.relinkFailed
         receipt = move probe.token
         telemetry.cacheBytesRead += probe.bytesRead
@@ -191,9 +211,9 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
 
     var diagnostics = Vec::<Diagnostic>.withCapacity(8)
     appendDiagnostics(mut diagnostics, projectDiagnostics)
-    let summaryCacheDir = cacheRoot(options)
-    if summaryCacheDir.len() > 0 {
-        request.cacheDir = String.from(summaryCacheDir.view())
+    let queryCacheDir = layout.queryRoot.view()
+    if queryCacheDir.len() > 0 {
+        request.cacheDir = String.from(queryCacheDir)
         request.enableSummaryCache = true
     }
     let effectiveManifest = if request.singleFile {
@@ -208,7 +228,7 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         request,
         effectiveManifest,
         needPkgObjects,
-        summaryCacheDir.view(),
+        layout,
     )
     telemetry.packagesCompiled = upstream.packagesCompiled
     telemetry.packagesReused = upstream.packagesReused
@@ -361,12 +381,13 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         }
         let unitCount = if multiUnitBuild { resolvedUnitCount(options.jobs) } else { 1 }
         let clangPath = resolveClangPath(options)
-        let cache = cacheRoot(options)
+        let buildRootDir = layout.buildRoot.view()
         let triple = package.rootManifest.target.triple.view()
         let upstreamLink = if separatePackageLink {
             collectUpstreamLinkSummary(request.preloadedArtifacts, semaOptions.profile)
         } else {
             UpstreamLinkSummary {
+                objectStoreDirs: Vec::<String>.withCapacity(0),
                 objectKeys: Vec::<String>.withCapacity(0),
                 definedSymbols: Vec::<String>.withCapacity(0),
                 definedDefIds: Vec::<String>.withCapacity(0),
@@ -381,7 +402,7 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
             package,
             options,
             unitCount,
-            cache.view(),
+            buildRootDir,
             clangPath.view(),
             triple,
             separatePackageLink,
@@ -423,7 +444,7 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         var sema = packageSemaResult(move state, move summary)
         let ok = compileMultiUnitProduct(
             options, package, move sema, move plan, mut diagnostics, output.view(), receipt.view(),
-            mut telemetry,
+            layout.buildRoot.view(), mut telemetry,
         )
         if !ok {
             return reportDiagnostics(mut diagnostics, files, options.format)
@@ -436,6 +457,7 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         if receipt.len() == 64 {
             let publishStart = Instant.now()
             telemetry.cacheBytesWritten += publishBuildReceiptWithPrune(
+                layout.buildRoot.view(),
                 options,
                 package.rootManifest,
                 snapshotInputs,
@@ -508,11 +530,11 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         }
         if !hasErrorDiagnostic(diagnostics) && options.changed &&
             !options.hasOverlay && !options.hasEdits && checkSnapshotInputs.len() > 0 {
-            let cacheDir = cacheRoot(options)
-            if cacheDir.len() > 0 {
+            let queryDir = layout.queryRoot.view()
+            if queryDir.len() > 0 {
                 let snapPubStart = Instant.now()
                 telemetry.cacheBytesWritten += publishCheckSnapshot(
-                    cacheDir.view(),
+                    queryDir,
                     options,
                     package.rootManifest,
                     checkSnapshotInputs,
@@ -540,6 +562,7 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         if status == 0 && receipt.len() == 64 {
             let publishStart = Instant.now()
             telemetry.cacheBytesWritten += publishBuildReceiptWithPrune(
+                layout.buildRoot.view(),
                 options,
                 package.rootManifest,
                 snapshotInputs,

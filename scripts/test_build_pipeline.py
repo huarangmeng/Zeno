@@ -268,7 +268,7 @@ def builds(zeno, root):
     assert "objects=0 links=1" in missing.stderr or "zeno rebuild: output-missing" in missing.stderr, missing
     assert run([dest]).stdout == "two\n"
     calls_before_corrupt = len(log.read_text().splitlines())
-    next((cache / "snapshots").glob("b_*.zsnap")).write_bytes(b"bad receipt")
+    next((cache / "build" / "snapshots").glob("b_*.zsnap")).write_bytes(b"bad receipt")
     corrupt = run(args, env=env)
     assert "zeno rebuild: receipt-corrupt" in corrupt.stderr, corrupt
     assert len(log.read_text().splitlines()) == calls_before_corrupt + 1
@@ -672,17 +672,18 @@ def object_cache(zeno, root):
     assert "objects=0 links=1" in relinked.stderr and "timing sema" not in relinked.stderr, relinked
     assert not run([dest]).stdout
     # Corrupt each common object (both precompiled stdlib package objects and unchanged root units)
-    # one by one and verify clean localized repair.
+    # one by one and verify clean localized repair via ZLN3 (storeDir\tkey64).
     plans = [
         [line.strip() for line in p.read_text().splitlines()[2:] if line.strip()]
-        for p in (cache / "links").glob("*.zlnk")
+        for p in (cache / "build" / "links").glob("*.zlnk")
     ]
     common = sorted(set(plans[0]).intersection(*plans[1:]))
     assert len(common) == 6, common
     repaired_root = 0
     repaired_pkg = 0
-    for key in common:
-        (cache / "objects" / key[:2] / f"{key}.zobj").write_bytes(b"truncated")
+    for entry in common:
+        store_dir, key = entry.rsplit("\t", 1)
+        (Path(store_dir) / "objects" / key[:2] / f"{key}.zobj").write_bytes(b"truncated")
         dest.unlink()
         repaired = run(args)
         if "objects=1 links=1 reused=3" in repaired.stderr:
@@ -690,7 +691,7 @@ def object_cache(zeno, root):
         elif "objects=0 links=1 reused=4" in repaired.stderr and "built (objects=1)" in repaired.stderr:
             repaired_pkg += 1
         else:
-            raise AssertionError((key, repaired))
+            raise AssertionError((entry, repaired))
         assert not run([dest]).stdout
     assert repaired_root == 3 and repaired_pkg == 3, (repaired_root, repaired_pkg)
 
@@ -852,7 +853,7 @@ def function_cache(zeno, root):
     assert ru_sig == base_reused - 2 and signature.stdout == run(base, 1).stdout, (ru_sig, base_reused, signature)
     # Corrupting query-index/ cache must fail closed for root functions while keeping package-artifacts intact.
     src.write_text(before)
-    for entry in (cache / "query-index").glob("*.qidx"):
+    for entry in (cache / "query" / "query-index").glob("*.qidx"):
         entry.write_bytes(b"bad data")
     rc_corrupt, ru_corrupt, _ = parse_check_counts(run(args).stderr)
     assert ru_corrupt == r0 and rc_corrupt == 5, (rc_corrupt, ru_corrupt, r0)
@@ -1165,8 +1166,8 @@ def p3_telemetry_and_stats(zeno, root):
     r1 = run([zeno, "build", src, "--jobs", "4", "--cache-dir", cache,
               "--stats", "--stats-json", stats_cold, "-o", out_bin])
     assert "zeno compile stats" in r1.stderr, r1
-    assert (cache / "stats-v1" / "last.json").is_file()
-    assert (cache / "stats-v1" / "last.txt").is_file()
+    assert (cache / "build" / "stats" / "build-last.json").is_file()
+    assert (cache / "build" / "stats" / "build-last.txt").is_file()
 
     st1 = json.loads(stats_cold.read_text())
     required = [
@@ -1436,19 +1437,20 @@ def sharded_cache_corruption_isolation(zeno, root):
              "--format", "json", "--stats-json", sj])
         return json.loads(sj.read_text())
 
-    # 1. Cold check populates package-artifacts for stdlib and sharded caches for shardPkg's 31 modules.
+    # 1. Cold check populates semantic package-artifacts in query store and sharded caches for shardPkg's 31 modules.
     s_cold = run_check()
     assert s_cold["packages_compiled"] == 3, s_cold
     assert s_cold["files_parsed"] == mod_count + 1, s_cold
-    hot_shards = sorted((cache / "query-data" / "h").rglob("*.zqh"))
-    cold_shards = sorted((cache / "query-data" / "c").rglob("*.zqc"))
-    fi_shards = sorted((cache / "file-index" / "blk").rglob("*.zfs"))
-    ms_shards = sorted((cache / "module-summaries" / "blk").rglob("*.zms"))
+    q_cache = cache / "query"
+    hot_shards = sorted((q_cache / "query-data" / "h").rglob("*.zqh"))
+    cold_shards = sorted((q_cache / "query-data" / "c").rglob("*.zqc"))
+    fi_shards = sorted((q_cache / "file-index" / "blk").rglob("*.zfs"))
+    ms_shards = sorted((q_cache / "module-summaries" / "blk").rglob("*.zms"))
     assert len(hot_shards) >= 2 and len(cold_shards) >= 2, (len(hot_shards), len(cold_shards))
     assert len(fi_shards) >= 2 and len(ms_shards) >= 2, (len(fi_shards), len(ms_shards))
 
     # 2. Corrupt 1 Hot query shard (+ clear check snapshot so query-data is actually loaded).
-    for snap in (cache / "snapshots").glob("c_*.zsnap"):
+    for snap in (q_cache / "snapshots").glob("c_*.zsnap"):
         snap.unlink()
     hot_shards[0].write_bytes(b"corrupted hot shard")
     s_hot_corrupt = run_check()
@@ -1457,7 +1459,7 @@ def sharded_cache_corruption_isolation(zeno, root):
     assert s_hot_corrupt["cache_shards_written"] > 0, s_hot_corrupt
 
     # 3. Corrupt 1 file-index shard (+ clear check snapshot): only affected shard re-parses!
-    for snap in (cache / "snapshots").glob("c_*.zsnap"):
+    for snap in (q_cache / "snapshots").glob("c_*.zsnap"):
         snap.unlink()
     fi_shards[0].write_bytes(b"corrupted file summary shard")
     s_fi_corrupt = run_check()
@@ -1465,7 +1467,7 @@ def sharded_cache_corruption_isolation(zeno, root):
     assert 0 < s_fi_corrupt["files_parsed"] < s_fi_corrupt["files_discovered"], s_fi_corrupt
 
     # 4. Corrupt 1 module-summaries shard (+ clear check snapshot): only affected shard rebuilds decls!
-    for snap in (cache / "snapshots").glob("c_*.zsnap"):
+    for snap in (q_cache / "snapshots").glob("c_*.zsnap"):
         snap.unlink()
     ms_shards[0].write_bytes(b"corrupted module summary shard")
     s_ms_corrupt = run_check()
@@ -1493,13 +1495,14 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
         )
     sj = root / "cross.stats.json"
 
-    # Cold Project A populates `package-artifacts/` + `snapshots/` and parses only its own root file.
+    # Cold Project A populates `query/package-artifacts/` + `query/snapshots/` without touching `build/`.
     run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
     sa1 = json.loads(sj.read_text())
     assert sa1["packages_compiled"] == 3 and sa1["files_discovered"] > 20, sa1
     assert sa1["files_parsed"] <= 6 and sa1["functions_checked"] == 1, sa1
     assert sa1["declarations_rebuilt"] <= 4 and sa1["declarations_reused"] > 800, sa1
-    assert len(list((cache / "package-artifacts" / "blk").rglob("*.zpa"))) >= 3
+    assert len(list((cache / "query" / "package-artifacts").rglob("*.zpa"))) >= 3
+    assert not (cache / "build").exists()
 
     # Warm zero-change Project A must hit check snapshot directly (0 parsed, 0 checked, 0 written!).
     run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
@@ -1522,7 +1525,7 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
 
 
 def cache_cli_status_and_prune(zeno, root):
-    # Verify `zeno cache status` and `zeno cache prune --max-mb`.
+    # Verify dual-domain `zeno cache status` and `zeno cache prune --scope ... --max-mb`.
     cache = root / "cliCache"
     src = root / "cliApp.zn"
     dest = root / "cliAppBin"
@@ -1530,22 +1533,35 @@ def cache_cli_status_and_prune(zeno, root):
     run([zeno, "build", src, "--jobs", "4", "--cache-dir", cache, "-o", dest])
 
     status_json = json.loads(run([zeno, "cache", "status", "--cache-dir", cache, "--format", "json"]).stdout)
-    dir_names = {d["name"] for d in status_json["directories"]}
+    assert status_json["isolated_override"] is True, status_json
+    build_dirs = {d["name"] for d in status_json["build"]["directories"]}
+    for expected in ("snapshots", "artifact", "objects", "links", "deps", "stats"):
+        assert expected in build_dirs, (expected, build_dirs)
+    query_dirs = {d["name"] for d in status_json["query"]["directories"]}
     for expected in (
-        "snapshots", "package-summaries", "package-artifacts", "module-summaries", "file-index",
-        "query-index", "query-data", "dependency-index", "objects", "links",
+        "snapshots", "package-artifacts", "module-summaries", "file-index",
+        "query-index", "query-data", "dependency-index", "stats",
     ):
-        assert expected in dir_names, (expected, dir_names)
+        assert expected in query_dirs, (expected, query_dirs)
     assert status_json["total_files"] > 0 and status_json["total_bytes"] > 0, status_json
 
     status_text = run([zeno, "cache", "status", "--cache-dir", cache]).stdout
-    assert "zeno cache status:" in status_text and "objects" in status_text, status_text
+    assert "build cache:" in status_text and "query cache:" in status_text and "objects" in status_text, status_text
 
-    prune_json = json.loads(
-        run([zeno, "cache", "prune", "--cache-dir", cache, "--max-mb", "0", "--format", "json"]).stdout
+    # Scoped prune: pruning query must leave build objects untouched!
+    build_before = status_json["build"]["total_bytes"]
+    prune_q = json.loads(
+        run([zeno, "cache", "prune", "--cache-dir", cache, "--scope", "query", "--max-mb", "0", "--format", "json"]).stdout
     )
-    assert prune_json["removed_files"] > 0 and prune_json["removed_bytes"] > 0, prune_json
-    assert prune_json["remaining_bytes"] < status_json["total_bytes"], (prune_json, status_json)
+    assert prune_q["scope"] == "query" and prune_q["removed_files"] > 0, prune_q
+    status_mid = json.loads(run([zeno, "cache", "status", "--cache-dir", cache, "--scope", "build", "--format", "json"]).stdout)
+    assert status_mid["build"]["total_bytes"] == build_before, (status_mid, build_before)
+
+    prune_all = json.loads(
+        run([zeno, "cache", "prune", "--cache-dir", cache, "--scope", "all", "--max-mb", "0", "--format", "json"]).stdout
+    )
+    assert prune_all["removed_files"] > 0 and prune_all["removed_bytes"] > 0, prune_all
+    assert prune_all["remaining_bytes"] < status_json["total_bytes"], (prune_all, status_json)
 
 
 def separate_package_stdlib_cross_project_reuse(zeno, root):
@@ -1865,10 +1881,10 @@ def separate_package_artifact_corruption_fallback(zeno, root):
     assert run([out_bin]).stdout == "777\n"
 
     # 1. Corrupt 1 `.zpa` blob + remove build snapshot so package-artifacts are probed.
-    zpas = sorted((cache / "package-artifacts" / "blk").rglob("*.zpa"))
+    zpas = sorted((cache / "build" / "deps").rglob("*.zpa"))
     assert len(zpas) >= 4, zpas
     zpas[0].write_bytes(b"corrupted package artifact blob")
-    for snap in (cache / "snapshots").glob("b_*.zsnap"):
+    for snap in (cache / "build" / "snapshots").glob("b_*.zsnap"):
         snap.unlink()
     out_bin.unlink()
     run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
@@ -1877,14 +1893,14 @@ def separate_package_artifact_corruption_fallback(zeno, root):
     assert s_zpa["objects_compiled"] == 0 and s_zpa["objects_reused"] == 1, s_zpa
     assert run([out_bin]).stdout == "777\n"
 
-    # 2. Corrupt 1 upstream `.zobj` blob (first entry in link plan) + remove output & snapshot.
-    plans = sorted((cache / "links").glob("*.zlnk"))
+    # 2. Corrupt 1 upstream `.zobj` blob (first ZLN3 entry in link plan) + remove output & snapshot.
+    plans = sorted((cache / "build" / "links").glob("*.zlnk"))
     assert plans
-    keys = [line.strip() for line in plans[0].read_text().splitlines()[2:] if line.strip()]
-    assert len(keys) == 5, keys
-    corrupt_key = keys[0]
-    (cache / "objects" / corrupt_key[:2] / f"{corrupt_key}.zobj").write_bytes(b"bad obj")
-    for snap in (cache / "snapshots").glob("b_*.zsnap"):
+    entries = [line.strip() for line in plans[0].read_text().splitlines()[2:] if line.strip()]
+    assert len(entries) == 5, entries
+    corrupt_store, corrupt_key = entries[0].rsplit("\t", 1)
+    (Path(corrupt_store) / "objects" / corrupt_key[:2] / f"{corrupt_key}.zobj").write_bytes(b"bad obj")
+    for snap in (cache / "build" / "snapshots").glob("b_*.zsnap"):
         snap.unlink()
     out_bin.unlink()
     run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
@@ -1893,6 +1909,191 @@ def separate_package_artifact_corruption_fallback(zeno, root):
     assert s_obj["package_objects_compiled"] == 1 and s_obj["package_objects_reused"] == 3, s_obj
     assert s_obj["objects_compiled"] == 0 and s_obj["objects_reused"] == 1, s_obj
     assert run([out_bin]).stdout == "777\n"
+
+
+def dual_domain_package_local_build_and_global_query_cache(zeno, root):
+    # Verify default mode (NO --cache-dir and NO ZENO_CACHE_DIR):
+    #   1. `zeno check --changed` writes strictly to global $HOME/.zeno/cache and NEVER creates
+    #      any `<pkg>/build/` or `<app>/.zeno-cache/` directory.
+    #   2. `zeno build` places per-package artifacts/objects in `lib/zeno/{core,alloc,std}/build/`,
+    #      `<dep>/build/`, and `<app>/build/` with a ZLN3 link plan.
+    #   3. Deleting global $HOME/.zeno/cache leaves `<pkg>/build/` intact (pure relink works!).
+    #   4. Deleting `<app>/build/` leaves global $HOME/.zeno/cache intact (`check --changed` hits!).
+    #   5. Deleting ONLY `<dep>/build/` rebuilds ONLY `<dep>` while core/alloc/std/app reuse cache.
+    #   6. Read-only upstream dep falls back cleanly to `<app>/build/deps/<pkgName>/`.
+    #   7. `zeno cache status <app>` & `zeno stats <app> --scope build|query` report both domains.
+    ws = root / "dualWs"
+    (ws / "bin").mkdir(parents=True)
+    local_zeno = ws / "bin" / "zeno"
+    local_zeno.symlink_to(zeno)
+    rt_src = zeno.parent / "libzeno-runtime.a"
+    if rt_src.is_file():
+        (ws / "bin" / "libzeno-runtime.a").symlink_to(rt_src)
+    # Copy stdlib sources into isolated workspace so discoverBuiltinRoot finds ws/lib/zeno.
+    repo_stdlib = Path(__file__).resolve().parent.parent / "lib" / "zeno"
+    ws_stdlib = ws / "lib" / "zeno"
+    for pkg in ("core", "alloc", "std"):
+        shutil.copytree(repo_stdlib / pkg / "src", ws_stdlib / pkg / "src")
+        for meta in ("Zeno.toml", "Zeno.lock"):
+            src_meta = repo_stdlib / pkg / meta
+            if src_meta.is_file():
+                shutil.copy2(src_meta, ws_stdlib / pkg / meta)
+
+    fake_home = ws / "fakeHome"
+    fake_home.mkdir()
+    global_query = fake_home / ".zeno" / "cache"
+    clean_env = {k: v for k, v in os.environ.items() if k != "ZENO_CACHE_DIR"}
+    clean_env["HOME"] = str(fake_home)
+
+    def run_default(cmd, expected=0):
+        return subprocess.run(
+            [str(a) for a in cmd],
+            text=True,
+            capture_output=True,
+            env=clean_env,
+        )
+
+    def assert_run(cmd, expected=0):
+        res = run_default(cmd, expected)
+        if res.returncode != expected:
+            raise AssertionError(
+                f"expected {expected}, got {res.returncode}\ncmd={cmd}\nstdout={res.stdout}\nstderr={res.stderr}"
+            )
+        return res
+
+    dep_dir = ws / "mathDep"
+    app_dir = ws / "myApp"
+    for d in (dep_dir, app_dir):
+        (d / "src").mkdir(parents=True)
+    (dep_dir / "Zeno.toml").write_text(
+        '[package]\nname = "mathDep"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    (app_dir / "Zeno.toml").write_text(
+        '[package]\nname = "myApp"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\nmathDep = { path = "../mathDep" }\n'
+    )
+    (app_dir / "Zeno.lock").write_text(
+        'version = 1\nroot = "myApp"\ncompiler = "zeno 0.3.0"\n\n'
+        '[[package]]\nname = "myApp"\nversion = "0.1.0"\nsource = "path:."\ntrust = []\n'
+        'dependencies = [\n  { key = "mathDep", package = "mathDep" },\n]\n\n'
+        '[[package]]\nname = "mathDep"\nversion = "0.1.0"\nsource = "path:../mathDep"\ntrust = []\n'
+        'dependencies = []\n'
+    )
+    (dep_dir / "src" / "calc.zn").write_text("pub fun answer() -> I32 { return 42 }\n")
+    (app_dir / "src" / "main.zn").write_text(
+        'use std.io\nuse mathDep.calc.answer\npub fun main() { let v = answer()\n io.println("{v}") }\n'
+    )
+    sj = ws / "dual.stats.json"
+    out_bin = ws / "myAppBin"
+
+    # 1. Pure CLI check writes ONLY to global ~/.zeno/cache and NEVER creates any `<pkg>/build/`!
+    assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
+    assert (global_query / "query-index").is_dir()
+    assert (global_query / "stats" / "query-last.json").is_file()
+    assert len(list((global_query / "package-artifacts").rglob("*.zpa"))) >= 4
+    for pkg in ("core", "alloc", "std"):
+        assert not (ws_stdlib / pkg / "build").exists(), f"check must not create {pkg}/build"
+    assert not (dep_dir / "build").exists(), "check must not create dep/build"
+    assert not (app_dir / "build").exists(), "check must not create app/build"
+    assert not (app_dir / ".zeno-cache").exists(), "must not create project .zeno-cache"
+
+    # 2. Build populates each package's own `build/` directory with ZLN3 link plan!
+    assert_run([local_zeno, "build", app_dir, "--stats-json", sj, "-o", out_bin])
+    sb = json.loads(sj.read_text())
+    assert sb["packages_compiled"] == 4 and sb["package_objects_compiled"] == 4, sb
+    assert assert_run([out_bin]).stdout == "42\n"
+    for pkg in ("core", "alloc", "std"):
+        assert len(list((ws_stdlib / pkg / "build" / "artifact" / "blk").rglob("*.zpa"))) == 1
+        assert len(list((ws_stdlib / pkg / "build" / "objects").rglob("*.zobj"))) == 1
+    assert len(list((dep_dir / "build" / "artifact" / "blk").rglob("*.zpa"))) == 1
+    assert len(list((dep_dir / "build" / "objects").rglob("*.zobj"))) == 1
+    assert (app_dir / "build" / "stats" / "build-last.json").is_file()
+    plans = list((app_dir / "build" / "links").glob("*.zlnk"))
+    assert len(plans) == 1
+    plan_lines = plans[0].read_text().splitlines()
+    assert plan_lines[0] == "ZLN3", plan_lines
+    assert any(str(dep_dir.resolve() / "build") in line for line in plan_lines[2:]), plan_lines
+
+    # 3. `zeno cache status` & `zeno stats --scope build|query` report both domains accurately.
+    st_json = json.loads(assert_run([local_zeno, "cache", "status", app_dir, "--format", "json"]).stdout)
+    assert st_json["isolated_override"] is False, st_json
+    assert Path(st_json["build"]["dir"]).resolve() == (app_dir / "build").resolve(), st_json
+    assert Path(st_json["query"]["dir"]).resolve() == global_query.resolve(), st_json
+    up_names = {u["name"] for u in st_json["upstream_packages"]}
+    assert {"core", "alloc", "std", "mathDep"}.issubset(up_names), up_names
+    b_stat = json.loads(assert_run([local_zeno, "stats", app_dir, "--scope", "build", "--format", "json"]).stdout)
+    q_stat = json.loads(assert_run([local_zeno, "stats", app_dir, "--scope", "query", "--format", "json"]).stdout)
+    assert b_stat["command"] == "build" and q_stat["command"] == "check", (b_stat, q_stat)
+
+    # 4. Delete global ~/.zeno/cache completely + remove binary -> pure relink still succeeds from <pkg>/build!
+    shutil.rmtree(global_query)
+    out_bin.unlink()
+    assert_run([local_zeno, "build", app_dir, "--stats-json", sj, "-o", out_bin])
+    sr = json.loads(sj.read_text())
+    assert sr["cache_hit_kind"] == "relinked", sr
+    assert sr["packages_compiled"] == 0 and sr["objects_compiled"] == 0, sr
+    assert assert_run([out_bin]).stdout == "42\n"
+
+    # 5. Re-warm check snapshot, delete ONLY app/build -> `check --changed` still hits global query cache!
+    assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
+    shutil.rmtree(app_dir / "build")
+    assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
+    sc = json.loads(sj.read_text())
+    assert sc["cache_hit_kind"] == "check-hit" and sc["files_parsed"] == 0, sc
+
+    # Rebuild app/build cleanly, then delete ONLY mathDep/build + out_bin -> rebuilds ONLY mathDep!
+    assert_run([local_zeno, "build", app_dir, "--stats-json", sj, "-o", out_bin])
+    shutil.rmtree(dep_dir / "build")
+    out_bin.unlink()
+    assert_run([local_zeno, "build", app_dir, "--stats-json", sj, "-o", out_bin])
+    sd = json.loads(sj.read_text())
+    assert sd["packages_compiled"] == 1 and sd["packages_reused"] == 3, sd
+    assert sd["package_objects_compiled"] == 1 and sd["package_objects_reused"] == 3, sd
+    assert sd["objects_compiled"] == 0 and sd["objects_reused"] == 1, sd
+    assert (dep_dir / "build" / "objects").is_dir()
+
+    # 6. Read-only upstream package falls back cleanly to `<app>/build/deps/<pkgName>/`.
+    ro_dep = ws / "roDep"
+    ro_app = ws / "roApp"
+    for d in (ro_dep, ro_app):
+        (d / "src").mkdir(parents=True)
+    (ro_dep / "Zeno.toml").write_text(
+        '[package]\nname = "roDep"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    (ro_app / "Zeno.toml").write_text(
+        '[package]\nname = "roApp"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\nroDep = { path = "../roDep" }\n'
+    )
+    (ro_app / "Zeno.lock").write_text(
+        'version = 1\nroot = "roApp"\ncompiler = "zeno 0.3.0"\n\n'
+        '[[package]]\nname = "roApp"\nversion = "0.1.0"\nsource = "path:."\ntrust = []\n'
+        'dependencies = [\n  { key = "roDep", package = "roDep" },\n]\n\n'
+        '[[package]]\nname = "roDep"\nversion = "0.1.0"\nsource = "path:../roDep"\ntrust = []\n'
+        'dependencies = []\n'
+    )
+    (ro_dep / "src" / "val.zn").write_text("pub fun roVal() -> I32 { return 99 }\n")
+    (ro_app / "src" / "main.zn").write_text(
+        'use std.io\nuse roDep.val.roVal\npub fun main() { let v = roVal()\n io.println("{v}") }\n'
+    )
+    ro_bin = ws / "roAppBin"
+    os.chmod(ro_dep, 0o555)
+    try:
+        assert_run([local_zeno, "build", ro_app, "--stats-json", sj, "-o", ro_bin])
+        s_ro1 = json.loads(sj.read_text())
+        assert s_ro1["packages_compiled"] == 1 and s_ro1["packages_reused"] == 3, s_ro1
+        assert not (ro_dep / "build").exists(), "read-only dep must not have build/"
+        assert len(list((ro_app / "build" / "deps" / "roDep" / "objects").rglob("*.zobj"))) == 1
+        assert assert_run([ro_bin]).stdout == "99\n"
+        # Warm build after removing binary hits fallback deps store for roDep!
+        ro_bin.unlink()
+        assert_run([local_zeno, "build", ro_app, "--stats-json", sj, "-o", ro_bin])
+        s_ro2 = json.loads(sj.read_text())
+        assert s_ro2["cache_hit_kind"] == "relinked", s_ro2
+        assert assert_run([ro_bin]).stdout == "99\n"
+    finally:
+        os.chmod(ro_dep, 0o755)
 
 
 def main():
@@ -1905,6 +2106,7 @@ def main():
     jobs = max(1, args.jobs)
     suites = [
         # Start heavier suites first so small cases fill remaining workers cleanly.
+        dual_domain_package_local_build_and_global_query_cache,
         separate_package_dep_interface_cutoff_and_propagation,
         separate_package_sibling_generic_dedup_and_vtable,
         separate_package_stdlib_cross_project_reuse,

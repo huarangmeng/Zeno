@@ -1,8 +1,10 @@
-// Build observability and conservative reuse of an existing final product.
+// Build observability, dual-domain CacheLayout resolution, and conservative reuse of final products.
 use std.env
 use std.io.eprintln
+use std.path.PathBuf
 use std.time.Instant
 use zeno.cache.snapshotStore.{probeBuildSnapshot, publishBuildSnapshot}
+use zeno.cache.store.{CacheLayout, canWriteIntoSubdir, canonicalPathOrRaw}
 use zeno.cli.options.CliOptions
 use zeno.hir.{ResolveRequest, ResolvedPackage}
 use zeno.manifest.{Manifest, TargetProfile}
@@ -33,19 +35,128 @@ pub fun explain(options: CliOptions, message: Text) {
     }
 }
 
-pub fun cacheRoot(options: CliOptions) -> String {
-    if options.cacheDir.len() > 0 {
-        return String.from(options.cacheDir.view())
-    }
-    match env.var("ZENO_CACHE_DIR") {
-        Some(value) => return move value
-        None => {}
-    }
+pub fun globalQueryCacheRoot() -> String {
     match env.var("HOME") {
-        Some(value) => return pathJoin(value.view(), ".zeno/cache")
+        Some(value) => {
+            if value.len() > 0 {
+                return pathJoin(value.view(), ".zeno/cache")
+            }
+        }
         None => {}
     }
     return String.empty()
+}
+
+pub fun projectRootForPath(inputPath: Text, hasManifest: Bool, manifestPath: Text) -> String {
+    if hasManifest && manifestPath.len() > 0 {
+        let pb = PathBuf.from(manifestPath)
+        match pb.parent() {
+            Some(parent) => {
+                let p = parent.asText()
+                if p.len() > 0 {
+                    return canonicalPathOrRaw(p)
+                }
+            }
+            None => {}
+        }
+        return canonicalPathOrRaw(".")
+    }
+    if inputPath.len() == 0 {
+        return canonicalPathOrRaw(".")
+    }
+    if inputPath.endsWith(".zn") {
+        let pb = PathBuf.from(inputPath)
+        match pb.parent() {
+            Some(parent) => {
+                let p = parent.asText()
+                if p.len() > 0 {
+                    return canonicalPathOrRaw(p)
+                }
+            }
+            None => {}
+        }
+        return canonicalPathOrRaw(".")
+    }
+    return canonicalPathOrRaw(inputPath)
+}
+
+pub fun projectRootForOptions(options: CliOptions) -> String {
+    let input: Text = if options.hasInput { options.input.view() } else { "." }
+    return projectRootForPath(input, options.hasManifest, options.manifestPath.view())
+}
+
+/// Resolves the dual-domain `CacheLayout`:
+/// - Explicit `--cache-dir` or `ZENO_CACHE_DIR`: isolated `<override>/build` + `<override>/query`,
+///   with upstream deps isolated under `<override>/build/deps/<pkgName>`.
+/// - Default mode:
+///   * Build Store (Domain A): `<projectRoot>/build` (falling back to `<cwd>/build` for a
+///     read-only standalone single `.zn` file directory; empty if `projectRoot` does not exist).
+///   * Query Store (Domain B): global `~/.zeno/cache` for CLI checks/probes/queries.
+pub fun resolveCacheLayout(options: CliOptions, projectRoot: Text) -> CacheLayout {
+    let resolvedProject = if projectRoot.len() > 0 {
+        canonicalPathOrRaw(projectRoot)
+    } else {
+        canonicalPathOrRaw(".")
+    }
+    var overrideDir = String.empty()
+    if options.cacheDir.len() > 0 {
+        overrideDir = canonicalPathOrRaw(options.cacheDir.view())
+    } else {
+        match env.var("ZENO_CACHE_DIR") {
+            Some(value) => {
+                if value.len() > 0 {
+                    overrideDir = canonicalPathOrRaw(value.view())
+                }
+            }
+            None => {}
+        }
+    }
+    if overrideDir.len() > 0 {
+        let buildRoot = pathJoin(overrideDir.view(), "build")
+        let queryRoot = pathJoin(overrideDir.view(), "query")
+        let fallbackDeps = pathJoin(buildRoot.view(), "deps")
+        return CacheLayout {
+            isolatedOverride: true,
+            projectRoot: move resolvedProject,
+            buildRoot: move buildRoot,
+            queryRoot: move queryRoot,
+            fallbackDepsRoot: move fallbackDeps,
+        }
+    }
+    let queryRoot = globalQueryCacheRoot()
+    var buildRoot = String.empty()
+    if resolvedProject.len() > 0 && pathIsDirectory(resolvedProject.view()) {
+        let isSingle = options.hasInput && options.input.view().endsWith(".zn") && !options.hasManifest
+        if isSingle {
+            if canWriteIntoSubdir(resolvedProject.view(), "build") {
+                buildRoot = pathJoin(resolvedProject.view(), "build")
+            } else {
+                let cwd = canonicalPathOrRaw(".")
+                if cwd.len() > 0 && canWriteIntoSubdir(cwd.view(), "build") {
+                    buildRoot = pathJoin(cwd.view(), "build")
+                }
+            }
+        } else {
+            buildRoot = pathJoin(resolvedProject.view(), "build")
+        }
+    }
+    let fallbackDeps = if buildRoot.len() > 0 {
+        pathJoin(buildRoot.view(), "deps")
+    } else {
+        String.empty()
+    }
+    return CacheLayout {
+        isolatedOverride: false,
+        projectRoot: move resolvedProject,
+        buildRoot: move buildRoot,
+        queryRoot: move queryRoot,
+        fallbackDepsRoot: move fallbackDeps,
+    }
+}
+
+pub fun resolveCacheLayoutForOptions(options: CliOptions) -> CacheLayout {
+    let root = projectRootForOptions(options)
+    return resolveCacheLayout(options, root.view())
 }
 
 fun profileTag(profile: TargetProfile) -> Text {
@@ -132,11 +243,11 @@ pub struct BuildReceipt {
 
 // Pure-Zeno binary snapshot probe & publish (0 Python startup, 0 repeated tool reads).
 pub fun buildReceiptForSnapshot(
+    buildRoot: Text,
     options: CliOptions, manifest: Manifest, inputs: Vec<String>,
     output: Text, action: Text,
 ) -> BuildReceipt {
-    let cache = cacheRoot(options)
-    if cache.len() == 0 {
+    if buildRoot.len() == 0 {
         return BuildReceipt {
             token: String.empty(),
             relinkFailed: false,
@@ -145,7 +256,7 @@ pub fun buildReceiptForSnapshot(
         }
     }
     if action == "probe" {
-        let probed = probeBuildSnapshot(cache.view(), options, manifest, inputs, output)
+        let probed = probeBuildSnapshot(buildRoot, options, manifest, inputs, output)
         if options.explain && probed.reason.len() > 0 {
             var message = String.from("zeno rebuild: ")
             message.push(probed.reason.view())
@@ -159,7 +270,7 @@ pub fun buildReceiptForSnapshot(
         }
     }
     let written = publishBuildSnapshot(
-        cache.view(),
+        buildRoot,
         options,
         manifest,
         inputs,
@@ -176,6 +287,7 @@ pub fun buildReceiptForSnapshot(
 }
 
 pub fun publishBuildReceiptWithPrune(
+    buildRoot: Text,
     options: CliOptions,
     manifest: Manifest,
     inputs: Vec<String>,
@@ -183,12 +295,11 @@ pub fun publishBuildReceiptWithPrune(
     token: Text,
     triggerAutoPrune: Bool,
 ) -> USize {
-    let cache = cacheRoot(options)
-    if cache.len() == 0 {
+    if buildRoot.len() == 0 {
         return 0
     }
     return publishBuildSnapshot(
-        cache.view(),
+        buildRoot,
         options,
         manifest,
         inputs,
@@ -199,6 +310,7 @@ pub fun publishBuildReceiptWithPrune(
 }
 
 pub fun buildReceipt(
+    buildRoot: Text,
     options: CliOptions, request: ResolveRequest, package: ResolvedPackage,
     output: Text, action: Text,
 ) -> String {
@@ -219,6 +331,6 @@ pub fun buildReceipt(
     for i in 0..package.modules.len() {
         inputs.push(String.from(package.modules.at(i).filePath.view()))
     }
-    let receipt = buildReceiptForSnapshot(options, package.rootManifest, inputs, output, action)
+    let receipt = buildReceiptForSnapshot(buildRoot, options, package.rootManifest, inputs, output, action)
     return move receipt.token
 }

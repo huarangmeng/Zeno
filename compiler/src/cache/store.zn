@@ -1,22 +1,32 @@
-//! Sharded binary disk cache directory topology, immutable content-addressed
-//! chunk storage, tool-digest metadata cache, and cache hygiene/pruning.
+//! Sharded binary disk cache directory topology, dual-domain CacheLayout
+//! (per-package `<pkg>/build/` for incremental builds vs global `~/.zeno/cache/`
+//! for CLI/frontend query caches), immutable content-addressed chunk storage,
+//! tool-digest metadata cache, and cache hygiene/pruning.
 //!
-//! Layout under `<cacheRoot>`:
-//!   snapshots/
-//!   package-summaries/
-//!   module-summaries/
-//!   file-index/
-//!   query-index/
-//!   query-data/
-//!   dependency-index/
-//!   objects/
-//!   links/
+//! Domain A — Build Store (`<pkg>/build/` or `<override>/build/`):
+//!   snapshots/        (build snapshots `b_*.zsnap`, `tools.zbin`)
+//!   artifact/         (per-package `PackageArtifact`: `idx/*.zpi`, `blk/<h2>/*.zpa`)
+//!   objects/          (content-addressed relocatable objects: `<h2>/<key64>.zobj`)
+//!   links/            (multi-store link plans: `<req64>.zlnk`, magic `ZLN3`)
+//!   deps/             (fallback `<pkgName>/{artifact,objects}` for read-only deps or `--cache-dir`)
+//!   stats/            (`build-last.json`, `build-last.txt`)
+//!
+//! Domain B — Query Store (`~/.zeno/cache/` or `<override>/query/`):
+//!   snapshots/        (check snapshots `c_*.zsnap`, `tools.zbin`)
+//!   package-artifacts/(semantic-only `PackageArtifact` for CLI checks without writing `<pkg>/build`)
+//!   module-summaries/ (sharded `ModuleSummary`: `idx/*.zmi`, `blk/<h2>/*.zms`)
+//!   file-index/       (sharded `FileSummary`: `idx/*.zfi`, `blk/<h2>/*.zfs`)
+//!   query-index/      (lightweight root index `*.qidx`)
+//!   query-data/       (hot/cold query shards: `h/`, `c/`)
+//!   dependency-index/ (sharded reverse dep index: `dir/`, `bkt/`, `wld/`)
+//!   stats/            (`query-last.json`, `query-last.txt`)
 
 use std.env
 use std.fs.{
     FileKind, canonicalize, createDirAll, exists, metadata, readBytes, readDir, removeFile,
     writeAtomic, writeBytes,
 }
+use std.path.PathBuf
 use zeno.cache.codec.{BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.stableId.{
@@ -28,47 +38,174 @@ const toolCacheMagic: Text = "ZTL2"
 const toolCacheVersion: U16 = 1
 
 // ============================================================================
-// Canonical 9-directory cache topology helpers
+// Dual-domain CacheLayout & directory topology helpers
 // ============================================================================
 
-pub fun snapshotsDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "snapshots")
+pub struct CacheLayout {
+    pub isolatedOverride: Bool
+    pub projectRoot: String
+    pub buildRoot: String
+    pub queryRoot: String
+    pub fallbackDepsRoot: String
 }
 
-pub fun packageSummariesDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "package-summaries")
+pub fun snapshotsDir(storeRoot: Text) -> String {
+    return pathJoin(storeRoot, "snapshots")
 }
 
-pub fun packageArtifactsDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "package-artifacts")
+pub fun packageArtifactDir(pkgBuildRoot: Text) -> String {
+    return pathJoin(pkgBuildRoot, "artifact")
 }
 
-pub fun moduleSummariesDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "module-summaries")
+pub fun queryPackageArtifactsRoot(queryRoot: Text) -> String {
+    return pathJoin(queryRoot, "package-artifacts")
 }
 
-pub fun fileIndexDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "file-index")
+pub fun queryPackageArtifactStore(queryRoot: Text, pkgName: Text) -> String {
+    if queryRoot.len() == 0 || pkgName.len() == 0 {
+        return String.empty()
+    }
+    return pathJoin(queryPackageArtifactsRoot(queryRoot).view(), pkgName)
 }
 
-pub fun queryIndexDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "query-index")
+pub fun moduleSummariesDir(queryRoot: Text) -> String {
+    return pathJoin(queryRoot, "module-summaries")
 }
 
-pub fun queryDataDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "query-data")
+pub fun fileIndexDir(queryRoot: Text) -> String {
+    return pathJoin(queryRoot, "file-index")
 }
 
-pub fun dependencyIndexDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "dependency-index")
+pub fun queryIndexDir(queryRoot: Text) -> String {
+    return pathJoin(queryRoot, "query-index")
 }
 
-pub fun objectsDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "objects")
+pub fun queryDataDir(queryRoot: Text) -> String {
+    return pathJoin(queryRoot, "query-data")
 }
 
-pub fun linksDir(cacheRoot: Text) -> String {
-    return pathJoin(cacheRoot, "links")
+pub fun dependencyIndexDir(queryRoot: Text) -> String {
+    return pathJoin(queryRoot, "dependency-index")
+}
+
+pub fun objectsDir(buildRoot: Text) -> String {
+    return pathJoin(buildRoot, "objects")
+}
+
+pub fun linksDir(buildRoot: Text) -> String {
+    return pathJoin(buildRoot, "links")
+}
+
+pub fun depsDir(buildRoot: Text) -> String {
+    return pathJoin(buildRoot, "deps")
+}
+
+pub fun statsDir(storeRoot: Text) -> String {
+    return pathJoin(storeRoot, "stats")
+}
+
+/// Resolves `path` to a canonical absolute path when it exists on disk, or an
+/// absolute normalized path relative to `cwd` when it does not yet exist.
+pub fun canonicalPathOrRaw(path: Text) -> String {
+    if path.len() == 0 {
+        return String.empty()
+    }
+    match canonicalize(path) {
+        Ok(p) => return String.from(p.asText())
+        Err(_) => {}
+    }
+    let normalized = PathBuf.from(path).normalize()
+    if normalized.isAbsolute() {
+        return String.from(normalized.asText())
+    }
+    match env.currentDir() {
+        Ok(cwd) => {
+            let joined = cwd.join(normalized.asText()).normalize()
+            return String.from(joined.asText())
+        }
+        Err(_) => return String.from(normalized.asText())
+    }
+}
+
+/// Probes whether `dirPath` (which must already exist as a directory) is writable,
+/// without creating any subdirectories.
+pub fun probeExistingDirWritable(dirPath: Text) -> Bool {
+    if dirPath.len() == 0 {
+        return false
+    }
+    match metadata(dirPath) {
+        Ok(info) => {
+            if info.kind != FileKind.Directory {
+                return false
+            }
+        }
+        Err(_) => return false
+    }
+    let probePath = pathJoin(dirPath, ".zeno_write_probe")
+    let marker: Text = "1"
+    match writeAtomic(probePath.view(), marker.asBytes()) {
+        Ok(_) => {
+            let _ = removeFile(probePath.view())
+            return true
+        }
+        Err(_) => return false
+    }
+}
+
+/// Returns whether `<parentDir>/<subName>` can be written to (probing the existing
+/// subdir if present, or `parentDir` if absent) WITHOUT eagerly creating `<subName>`.
+pub fun canWriteIntoSubdir(parentDir: Text, subName: Text) -> Bool {
+    if parentDir.len() == 0 {
+        return false
+    }
+    let targetDir = pathJoin(parentDir, subName)
+    if exists(targetDir.view()) {
+        return probeExistingDirWritable(targetDir.view())
+    }
+    return probeExistingDirWritable(parentDir)
+}
+
+/// Primary package-local build store path `<canonical(pkgRootDir)>/build`.
+pub fun packageBuildPrimaryDir(pkgRootDir: Text) -> String {
+    if pkgRootDir.len() == 0 {
+        return String.empty()
+    }
+    let canon = canonicalPathOrRaw(pkgRootDir)
+    return pathJoin(canon.view(), "build")
+}
+
+/// Fallback or isolated-override upstream package store path `<fallbackDepsRoot>/<pkgName>`.
+pub fun packageBuildFallbackDir(layout: CacheLayout, pkgName: Text) -> String {
+    if layout.fallbackDepsRoot.len() == 0 || pkgName.len() == 0 {
+        return String.empty()
+    }
+    return pathJoin(layout.fallbackDepsRoot.view(), pkgName)
+}
+
+/// Selects the destination store directory when writing a newly compiled `PackageArtifact`:
+/// - `needObjects == false` (CLI check/api): writes strictly into global/isolated Query Store
+///   `<queryRoot>/package-artifacts/<pkgName>` so CLI probes never create `<pkg>/build/`.
+/// - `needObjects == true` (build):
+///     * Under `--cache-dir`/`ZENO_CACHE_DIR`: writes to `<override>/build/deps/<pkgName>`.
+///     * Under default mode: writes to `<pkgRootDir>/build` when writable, falling back to
+///       `<root>/build/deps/<pkgName>` when `<pkgRootDir>` is read-only.
+pub fun resolvePackageWriteStoreDir(
+    layout: CacheLayout,
+    pkgName: Text,
+    pkgRootDir: Text,
+    needObjects: Bool,
+) -> String {
+    if !needObjects {
+        return queryPackageArtifactStore(layout.queryRoot.view(), pkgName)
+    }
+    if layout.isolatedOverride {
+        return packageBuildFallbackDir(layout, pkgName)
+    }
+    let canonRoot = canonicalPathOrRaw(pkgRootDir)
+    if canonRoot.len() > 0 && canWriteIntoSubdir(canonRoot.view(), "build") {
+        return pathJoin(canonRoot.view(), "build")
+    }
+    return packageBuildFallbackDir(layout, pkgName)
 }
 
 pub fun ensureParentDir(path: Text) {
@@ -521,7 +658,7 @@ struct PruneCandidate {
 }
 
 fun walkDirStats(dirPath: Text, depth: USize, mut files: USize, mut totalBytes: U64) {
-    if depth > 6 {
+    if depth > 8 {
         return
     }
     match readDir(dirPath) {
@@ -546,7 +683,7 @@ fun walkDirStats(dirPath: Text, depth: USize, mut files: USize, mut totalBytes: 
 }
 
 fun collectPruneCandidates(dirPath: Text, depth: USize, mut out: Vec<PruneCandidate>) {
-    if depth > 6 {
+    if depth > 8 {
         return
     }
     match readDir(dirPath) {
@@ -585,34 +722,24 @@ fun sortCandidatesOldestFirst(mut items: Vec<PruneCandidate>) {
     }
 }
 
-pub fun inspectCacheDisk(cacheRoot: Text) -> CacheDiskReport {
-    let names: Array<Text, 11> = [
-        "snapshots",
-        "package-artifacts",
-        "package-summaries",
-        "module-summaries",
-        "file-index",
-        "query-index",
-        "query-data",
-        "dependency-index",
-        "objects",
-        "links",
-        "stats-v1",
-    ]
-    var dirs = Vec::<CacheDirSummary>.withCapacity(11)
+fun inspectNamedSubdirs(storeRoot: Text, names: Vec<Text>) -> CacheDiskReport {
+    var dirs = Vec::<CacheDirSummary>.withCapacity(names.len())
     var totalFiles: USize = 0
     var totalBytes: U64 = 0
     for i in 0..names.len() {
-        let sub = pathJoin(cacheRoot, names[i])
+        let name = names.at(i)
         var f: USize = 0
         var b: U64 = 0
-        if exists(sub.view()) {
-            walkDirStats(sub.view(), 0, mut f, mut b)
+        if storeRoot.len() > 0 {
+            let sub = pathJoin(storeRoot, name)
+            if exists(sub.view()) {
+                walkDirStats(sub.view(), 0, mut f, mut b)
+            }
         }
         totalFiles += f
         totalBytes = totalBytes +% b
         dirs.push(CacheDirSummary {
-            name: String.from(names[i]),
+            name: String.from(name),
             files: f,
             bytes: b,
         })
@@ -622,6 +749,37 @@ pub fun inspectCacheDisk(cacheRoot: Text) -> CacheDiskReport {
         totalFiles: totalFiles,
         totalBytes: totalBytes,
     }
+}
+
+pub fun inspectBuildStoreDisk(buildRoot: Text) -> CacheDiskReport {
+    var names = Vec::<Text>.withCapacity(6)
+    names.push("snapshots")
+    names.push("artifact")
+    names.push("objects")
+    names.push("links")
+    names.push("deps")
+    names.push("stats")
+    return inspectNamedSubdirs(buildRoot, names)
+}
+
+pub fun inspectQueryStoreDisk(queryRoot: Text) -> CacheDiskReport {
+    var names = Vec::<Text>.withCapacity(8)
+    names.push("snapshots")
+    names.push("package-artifacts")
+    names.push("module-summaries")
+    names.push("file-index")
+    names.push("query-index")
+    names.push("query-data")
+    names.push("dependency-index")
+    names.push("stats")
+    return inspectNamedSubdirs(queryRoot, names)
+}
+
+pub fun inspectPackageBuildDir(pkgBuildRoot: Text) -> CacheDiskReport {
+    var names = Vec::<Text>.withCapacity(2)
+    names.push("artifact")
+    names.push("objects")
+    return inspectNamedSubdirs(pkgBuildRoot, names)
 }
 
 pub copy struct PruneResult {
@@ -740,6 +898,8 @@ example cacheStoreShardingAndPaths {
     expect b1 < 8
     expect shardedBlobPath("/tmp/c", "h", "abcdef0123456789", "zqh").view() == "/tmp/c/h/ab/abcdef0123456789.zqh"
     expect snapshotsDir("/tmp/c").view() == "/tmp/c/snapshots"
-    expect packageSummariesDir("/tmp/c").view() == "/tmp/c/package-summaries"
-    expect dependencyIndexDir("/tmp/c").view() == "/tmp/c/dependency-index"
+    expect packageArtifactDir("/tmp/pkg/build").view() == "/tmp/pkg/build/artifact"
+    expect queryPackageArtifactStore("/tmp/q", "std").view() == "/tmp/q/package-artifacts/std"
+    expect dependencyIndexDir("/tmp/q").view() == "/tmp/q/dependency-index"
+    expect statsDir("/tmp/b").view() == "/tmp/b/stats"
 }

@@ -82,14 +82,14 @@ python3 scripts/run_spec_tests.py \
 
 ## 4. 内建编译遥测（已替代原 `perf_baseline.py`）
 
-编译器现已原生在每次 `check`/`build`/`test` 编译时采集细粒度分阶段耗时与计数器，并自动落盘到 `<cache>/stats-v1/last.json` 与 `last.txt`；不再通过外部脚本解析 stderr 产出编译数据。常用查看方式：
+编译器现已原生在每次 `build`/`check`/`api`/`test` 编译时采集细粒度分阶段耗时与计数器，并按域自动落盘到 `<buildRoot>/stats/build-last.{json,txt}`（默认 `<root>/build/stats/`）与 `<queryRoot>/stats/query-last.{json,txt}`（默认 `~/.zeno/cache/stats/`）；不再通过外部脚本解析 stderr 产出编译数据。常用查看方式：
 
 ```sh
 # 实时输出摘要并写入指定 JSON
 out/bootstrap/zeno build compiler --stats --stats-json out/dev/stats.json -o out/dev/zeno
 out/bootstrap/zeno check compiler --changed --stats
 
-# 查询最近一次编译的完整分阶段 JSON / 文本遥测
-out/bootstrap/zeno stats --cache-dir <cache> --format json
-out/bootstrap/zeno stats --cache-dir <cache> --format text
+# 查询最近一次编译/检查的完整分阶段 JSON / 文本遥测
+out/bootstrap/zeno stats compiler --scope build --format json
+out/bootstrap/zeno stats compiler --scope query --format text
 ```

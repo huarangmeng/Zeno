@@ -116,17 +116,17 @@ zeno preview <pkg-dir> --edits <edits.json> [--json | --format json] [--run-affe
 
 ### 2.8 `zeno stats`、`zeno cache` 与内建编译遥测
 
-每次执行 `check`/`build`/`test` 时，编译器都会原生采集分阶段纳秒耗时与增量复用计数器，并自动写入 `<cache>/stats-v1/last.json` 与 `last.txt`：
+每次执行 `build`/`check`/`api`/`test` 时，编译器都会原生采集分阶段纳秒耗时与增量复用计数器，并按缓存域自动落盘：`build` 写入 `<buildRoot>/stats/build-last.{json,txt}`（默认 `<root>/build/stats/`），`check`/`api`/`test` 写入 `<queryRoot>/stats/query-last.{json,txt}`（默认全局 `~/.zeno/cache/stats/`）：
 
 ```sh
-zeno stats [--cache-dir <dir>] [--format json|text]
-zeno cache status [--cache-dir <dir>] [--format json|text]
-zeno cache prune [--cache-dir <dir>] [--max-mb <N>] [--format json|text]
+zeno stats [path] [--scope build|query] [--cache-dir <dir>] [--format json|text]
+zeno cache status [path] [--scope all|build|query] [--cache-dir <dir>] [--format json|text]
+zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <dir>] [--format json|text]
 ```
 
 - 任意编译命令均可附加 `--stats`（在 `stderr` 输出简洁文本摘要）、`--stats-json <path>`（或环境变量 `ZENO_STATS_JSON`）写出完整 `schema_version: 1` JSON，或 `--timings` 输出分阶段耗时与单行 `zeno stats <json>`；均不污染 `--diagnostic-format json` 的 `stdout` 诊断流。
 - 关键指标涵盖 `files_discovered`、`files_parsed`、`files_summary_reused`、`modules_resolved`、`modules_summary_reused`、`declarations_rebuilt`、`declarations_reused`、`functions_checked`、`functions_reused`、`functions_materialized`（与语义检查数严格区分）、`instances_created`、`instances_reused`、`queries_loaded`、`queries_validated`、`cache_bytes_read`、`cache_bytes_written`、`cache_shards_read`、`cache_shards_written`、`cache_chunks_reused`、`package_summaries_reused`、`packages_compiled`、`packages_reused`、`package_objects_compiled`、`package_objects_reused`、`objects_compiled`、`objects_reused`、`link_time` 以及完整 `stages_ns`（含 `package_compile`）。
-- `zeno cache status` 按 10 个规范缓存目录（`snapshots`、`package-artifacts`、`package-summaries`、`module-summaries`、`file-index`、`query-index`、`query-data`、`dependency-index`、`objects`、`links` 及 `stats-v1`）报告文件数与磁盘占用；`zeno cache prune` 按配额（默认 2048 MB，可通过 `--max-mb` 或 `ZENO_CACHE_MAX_MB` 配置）从最旧不可变数据块开始执行 LRU 清理。
+- `zeno cache status` 分域报告**构建缓存**（`<root>/build/` 的 `snapshots`/`artifact`/`objects`/`links`/`deps`/`stats` 及默认模式下发现的上游 `<pkg>/build/`）与**查询缓存**（`~/.zeno/cache/` 或 `<override>/query/` 的 `snapshots`/`package-artifacts`/`module-summaries`/`file-index`/`query-index`/`query-data`/`dependency-index`/`stats`）；`zeno cache prune` 支持 `--scope all|build|query` 按配额（默认 2048 MB，可通过 `--max-mb` 或 `ZENO_CACHE_MAX_MB` 配置）从最旧不可变数据块开始执行 LRU 清理。
 
 ---
 

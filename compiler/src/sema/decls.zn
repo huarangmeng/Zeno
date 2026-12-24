@@ -9,13 +9,9 @@ use zeno.hir.{
     QueryTarget, ResolvedPackage, SemaOptions, emptyQueryCapture, emptySemaTimings, noHirDecl,
     noHirFn, noHirType
 }
-use zeno.cache.packageSummary.{
-    PackageSummaryBlob, computePackageContentKey, savePackageSummary,
-}
 use zeno.manifest.zeroSpan
-use zeno.resolve.fileSummary.{cloneFileSummary, ensurePackageModuleParsed}
+use zeno.resolve.fileSummary.ensurePackageModuleParsed
 use zeno.resolve.moduleSummary.{cloneModuleSummary, saveModuleSummaryShards}
-use zeno.resolve.osFilter.targetOsFromTriple
 use zeno.sema.foreignAbi.validateForeignSignatures
 use zeno.sema.declMembers.{
     fillInterfaceDecl, registerConstantDecl, registerExampleDecl, registerForeignDecl,
@@ -35,7 +31,7 @@ use zeno.sema.state.{
     SemaState
 }
 use zeno.sema.support.{newBuckets, setCurrentModule}
-use zeno.summaryTypes.{FileSummary, ModuleSummary}
+use zeno.summaryTypes.ModuleSummary
 
 pub fun newSemaState(package: ResolvedPackage, options: SemaOptions) -> SemaState {
     var rootModulePath = String.from(package.rootPackage.view())
@@ -349,15 +345,6 @@ pub fun lowerAllModules(mut state: SemaState, mut package: ResolvedPackage) {
     state.timings.reusedDecls = reusedDecls
 }
 
-fun findPkgNameIndex(names: Vec<String>, target: Text) -> USize {
-    for i in 0..names.len() {
-        if names.at(i).view() == target {
-            return i
-        }
-    }
-    return names.len()
-}
-
 pub fun persistModuleSummariesIfNeeded(
     state: SemaState,
     package: ResolvedPackage,
@@ -368,13 +355,6 @@ pub fun persistModuleSummariesIfNeeded(
         return 0
     }
     let modCount = package.modules.len()
-    var anyModNotReused = false
-    for mi in 0..modCount {
-        if !package.modules.at(mi).moduleSummaryReused {
-            anyModNotReused = true
-            break
-        }
-    }
     var typeSurfaceHashes = Vec::<String>.withCapacity(modCount)
     for mi in 0..modCount {
         let m = package.modules.at(mi)
@@ -386,17 +366,19 @@ pub fun persistModuleSummariesIfNeeded(
     }
     var summaries = Vec::<ModuleSummary>.withCapacity(modCount)
     var dirtyFlags = Vec::<Bool>.withCapacity(modCount)
-    var anyDirty = anyModNotReused
+    var anyDirty = false
     for mi in 0..modCount {
         let m = package.modules.at(mi)
+        // Upstream modules already loaded from reusable PackageArtifacts do not need
+        // duplicate copies in the root project's Query Store module-summaries shards.
+        if m.fromPreloadedArtifact {
+            continue
+        }
         let depsHash = computeDepsTypeSurfaceHash(package, mi, typeSurfaceHashes)
         if m.moduleSummaryReused && m.moduleSummary.valid {
-            let depsChanged = !m.fromPreloadedArtifact &&
-                m.moduleSummary.depsTypeSurfaceHash.view() != depsHash.view()
+            let depsChanged = m.moduleSummary.depsTypeSurfaceHash.view() != depsHash.view()
             var copied = cloneModuleSummary(m.moduleSummary, 0)
-            if !m.fromPreloadedArtifact {
-                copied.depsTypeSurfaceHash = move depsHash
-            }
+            copied.depsTypeSurfaceHash = move depsHash
             summaries.push(move copied)
             dirtyFlags.push(depsChanged)
             if depsChanged {
@@ -414,115 +396,9 @@ pub fun persistModuleSummariesIfNeeded(
             anyDirty = true
         }
     }
+    if !anyDirty || summaries.len() == 0 {
+        return 0
+    }
     let triple = package.rootManifest.target.triple.view()
-    var totalWritten: USize = 0
-    if anyDirty {
-        totalWritten += saveModuleSummaryShards(cacheDir, inputPath, triple, summaries, dirtyFlags)
-    }
-    // Persist immutable content-addressed package summaries for closed non-root packages
-    // (`core`, `alloc`, `std`, and dependency libraries) for cross-project reuse.
-    let targetOs = targetOsFromTriple(triple)
-    var pkgOrder = Vec::<String>.withCapacity(8)
-    var pkgIsBuiltin = Vec::<Bool>.withCapacity(8)
-    let builtins: Array<Text, 3> = ["core", "alloc", "std"]
-    var bi: USize = 0
-    while bi < 3 {
-        let bn = builtins[bi]
-        for mi in 0..modCount {
-            let m = package.modules.at(mi)
-            if m.builtin && m.packageName.view() == bn && !m.isTest {
-                if findPkgNameIndex(pkgOrder, bn) == pkgOrder.len() {
-                    pkgOrder.push(String.from(bn))
-                    pkgIsBuiltin.push(true)
-                }
-                break
-            }
-        }
-        bi += 1
-    }
-    for mi in 0..modCount {
-        let m = package.modules.at(mi)
-        let pn = m.packageName.view()
-        if !m.isTest && pn != package.rootPackage.view() &&
-            findPkgNameIndex(pkgOrder, pn) == pkgOrder.len() {
-            pkgOrder.push(String.from(pn))
-            pkgIsBuiltin.push(m.builtin)
-        }
-    }
-    var savedPkgNames = Vec::<String>.withCapacity(pkgOrder.len())
-    var savedPkgKeys = Vec::<String>.withCapacity(pkgOrder.len())
-    for pi in 0..pkgOrder.len() {
-        let pn = pkgOrder.at(pi).view()
-        let isB = pkgIsBuiltin.at(pi)
-        var modPaths = Vec::<String>.withCapacity(16)
-        var srcHashes = Vec::<String>.withCapacity(16)
-        var fSums = Vec::<FileSummary>.withCapacity(16)
-        var mSums = Vec::<ModuleSummary>.withCapacity(16)
-        var allValid = true
-        var allFromPreloaded = true
-        for mi in 0..modCount {
-            let m = package.modules.at(mi)
-            if m.packageName.view() != pn || m.isTest {
-                continue
-            }
-            if !m.fromPreloadedArtifact {
-                allFromPreloaded = false
-            }
-            if !m.fileSummary.valid || !summaries.at(mi).valid {
-                allValid = false
-                break
-            }
-            modPaths.push(String.from(m.modulePath.view()))
-            srcHashes.push(String.from(m.sourceHash.view()))
-            fSums.push(cloneFileSummary(m.fileSummary, 0))
-            mSums.push(cloneModuleSummary(summaries.at(mi), 0))
-        }
-        if !allValid || modPaths.len() == 0 {
-            continue
-        }
-        var depKeys = Vec::<String>.withCapacity(4)
-        if isB && pn == "core" {
-            // Core has no upstream package dependencies.
-        } else if isB && pn == "alloc" {
-            let ci = findPkgNameIndex(savedPkgNames, "core")
-            if ci < savedPkgKeys.len() {
-                depKeys.push(String.from(savedPkgKeys.at(ci).view()))
-            }
-        } else if isB && pn == "std" {
-            let ci = findPkgNameIndex(savedPkgNames, "core")
-            if ci < savedPkgKeys.len() {
-                depKeys.push(String.from(savedPkgKeys.at(ci).view()))
-            }
-            let ai = findPkgNameIndex(savedPkgNames, "alloc")
-            if ai < savedPkgKeys.len() {
-                depKeys.push(String.from(savedPkgKeys.at(ai).view()))
-            }
-        } else {
-            for di in 0..savedPkgKeys.len() {
-                depKeys.push(String.from(savedPkgKeys.at(di).view()))
-            }
-        }
-        let pkgKey = computePackageContentKey(
-            pn,
-            targetOs,
-            triple,
-            modPaths,
-            srcHashes,
-            depKeys,
-        )
-        savedPkgNames.push(String.from(pn))
-        savedPkgKeys.push(String.from(pkgKey.view()))
-        if allFromPreloaded {
-            continue
-        }
-        let blob = PackageSummaryBlob {
-            packageName: String.from(pn),
-            targetOs: targetOs,
-            targetTriple: String.from(triple),
-            fileSummaries: move fSums,
-            moduleSummaries: move mSums,
-        }
-        totalWritten += savePackageSummary(cacheDir, pkgKey.view(), blob)
-    }
-    return totalWritten
+    return saveModuleSummaryShards(cacheDir, inputPath, triple, summaries, dirtyFlags)
 }

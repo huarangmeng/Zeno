@@ -1,15 +1,28 @@
-//! Cache management CLI subcommand:
-//!   zeno cache status [--cache-dir <dir>] [--format json|text] [--json]
-//!   zeno cache prune  [--cache-dir <dir>] [--max-mb <N>] [--format json|text] [--json]
+//! Dual-domain cache management CLI subcommand:
+//!   zeno cache status [path] [--scope all|build|query] [--cache-dir <dir>] [--format json|text] [--json]
+//!   zeno cache prune  [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <dir>] [--format json|text] [--json]
 
 use alloc.json.JsonTextWriter
+use std.fs.exists
 use std.io.{eprintln, println}
 use zeno.cache.store.{
-    dependencyIndexDir, fileIndexDir, inspectCacheDisk, linksDir, moduleSummariesDir,
-    objectsDir, packageArtifactsDir, packageSummariesDir, pruneDirToBudget, queryDataDir,
+    CacheDiskReport, CacheLayout, dependencyIndexDir, depsDir, fileIndexDir, inspectBuildStoreDisk,
+    inspectPackageBuildDir, inspectQueryStoreDisk, linksDir, moduleSummariesDir, objectsDir,
+    packageArtifactDir, packageBuildPrimaryDir, pruneDirToBudget, queryDataDir,
+    queryPackageArtifactsRoot,
 }
 use zeno.cli.options.{CliOptions, DiagnosticFormat, usageError}
-use zeno.driver.buildState.cacheRoot
+use zeno.driver.buildState.{projectRootForPath, resolveCacheLayout}
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.hir.defaultResolveRequest
+use zeno.manifest.{DependencySource, parseManifestFile}
+use zeno.resolve.types.{discoverBuiltinRoot, pathIsDirectory, pathIsFile}
+
+struct UpstreamPackageReport {
+    name: String
+    dir: String
+    report: CacheDiskReport
+}
 
 fun appendHumanBytes(mut out: String, bytes: U64) {
     if bytes >= 1048576 {
@@ -29,32 +42,83 @@ fun appendHumanBytes(mut out: String, bytes: U64) {
     }
 }
 
-fun printCacheStatus(cacheDir: Text, asJson: Bool) -> I32 {
-    let report = inspectCacheDisk(cacheDir)
-    if asJson {
-        var out = JsonTextWriter.pretty(512, 2)
-        out.beginObject()
-        out.putString("cache_dir", cacheDir)
-        out.putU64("total_files", report.totalFiles as U64)
-        out.putU64("total_bytes", report.totalBytes)
-        out.field("directories")
-        out.beginArray()
-        for i in 0..report.dirs.len() {
-            let d = report.dirs.at(i)
-            out.beginObject()
-            out.putString("name", d.name.view())
-            out.putU64("files", d.files as U64)
-            out.putU64("bytes", d.bytes)
-            out.endObject()
-        }
-        out.endArray()
-        out.endObject()
-        println(out.finish().view())
-        return 0
+fun discoverUpstreamPackageBuildReports(
+    options: CliOptions,
+    layout: CacheLayout,
+) -> Vec<UpstreamPackageReport> {
+    var out = Vec::<UpstreamPackageReport>.withCapacity(6)
+    if layout.isolatedOverride {
+        return move out
     }
-    var out = String.withCapacity(512)
-    out.push("zeno cache status: ")
-    out.push(cacheDir)
+    var probeReq = defaultResolveRequest(layout.projectRoot.view(), false)
+    probeReq.programPath = String.from(options.programPath.view())
+    let builtinRoot = discoverBuiltinRoot(probeReq)
+    if builtinRoot.len() > 0 && pathIsDirectory(builtinRoot.view()) {
+        let builtins: Array<Text, 3> = ["core", "alloc", "std"]
+        for i in 0..builtins.len() {
+            let pkgDir = pathJoin(builtinRoot.view(), builtins[i])
+            let buildDir = packageBuildPrimaryDir(pkgDir.view())
+            if buildDir.view() != layout.buildRoot.view() && exists(buildDir.view()) {
+                let rep = inspectPackageBuildDir(buildDir.view())
+                out.push(UpstreamPackageReport {
+                    name: String.from(builtins[i]),
+                    dir: move buildDir,
+                    report: move rep,
+                })
+            }
+        }
+    }
+    let manifestPath = if options.hasManifest {
+        String.from(options.manifestPath.view())
+    } else {
+        pathJoin(layout.projectRoot.view(), "Zeno.toml")
+    }
+    if pathIsFile(manifestPath.view()) {
+        let parsed = parseManifestFile(0, manifestPath.view())
+        if parsed.hasManifest {
+            for i in 0..parsed.manifest.dependencies.len() {
+                let dep = parsed.manifest.dependencies.at(i)
+                if dep.source == DependencySource.Path && dep.path.len() > 0 {
+                    let depRoot = pathJoin(layout.projectRoot.view(), dep.path.view())
+                    let buildDir = packageBuildPrimaryDir(depRoot.view())
+                    if buildDir.view() != layout.buildRoot.view() && exists(buildDir.view()) {
+                        let rep = inspectPackageBuildDir(buildDir.view())
+                        out.push(UpstreamPackageReport {
+                            name: String.from(dep.key.view()),
+                            dir: move buildDir,
+                            report: move rep,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    return move out
+}
+
+fun writeDiskReportJson(mut out: JsonTextWriter, dir: Text, report: CacheDiskReport) {
+    out.beginObject()
+    out.putString("dir", dir)
+    out.putU64("total_files", report.totalFiles as U64)
+    out.putU64("total_bytes", report.totalBytes)
+    out.field("directories")
+    out.beginArray()
+    for i in 0..report.dirs.len() {
+        let d = report.dirs.at(i)
+        out.beginObject()
+        out.putString("name", d.name.view())
+        out.putU64("files", d.files as U64)
+        out.putU64("bytes", d.bytes)
+        out.endObject()
+    }
+    out.endArray()
+    out.endObject()
+}
+
+fun appendDiskReportText(mut out: String, label: Text, dir: Text, report: CacheDiskReport) {
+    out.push(label)
+    out.push(": ")
+    out.push(dir)
     out.push("\n")
     for i in 0..report.dirs.len() {
         let d = report.dirs.at(i)
@@ -73,99 +137,246 @@ fun printCacheStatus(cacheDir: Text, asJson: Bool) -> I32 {
         appendHumanBytes(mut out, d.bytes)
         out.push("\n")
     }
+}
+
+fun printCacheStatus(
+    options: CliOptions,
+    layout: CacheLayout,
+    scope: Text,
+    asJson: Bool,
+) -> I32 {
+    let showBuild = scope == "all" || scope == "build"
+    let showQuery = scope == "all" || scope == "query"
+    let buildReport = if showBuild {
+        inspectBuildStoreDisk(layout.buildRoot.view())
+    } else {
+        CacheDiskReport {
+            dirs: Vec.withCapacity(0),
+            totalFiles: 0,
+            totalBytes: 0,
+        }
+    }
+    let upstreamReports = if showBuild {
+        discoverUpstreamPackageBuildReports(options, layout)
+    } else {
+        Vec::<UpstreamPackageReport>.withCapacity(0)
+    }
+    let queryReport = if showQuery {
+        inspectQueryStoreDisk(layout.queryRoot.view())
+    } else {
+        CacheDiskReport {
+            dirs: Vec.withCapacity(0),
+            totalFiles: 0,
+            totalBytes: 0,
+        }
+    }
+
+    var totalFiles = buildReport.totalFiles + queryReport.totalFiles
+    var totalBytes = buildReport.totalBytes +% queryReport.totalBytes
+    for i in 0..upstreamReports.len() {
+        totalFiles += upstreamReports.at(i).report.totalFiles
+        totalBytes = totalBytes +% upstreamReports.at(i).report.totalBytes
+    }
+
+    if asJson {
+        var out = JsonTextWriter.pretty(768, 2)
+        out.beginObject()
+        out.putString("scope", scope)
+        out.putBool("isolated_override", layout.isolatedOverride)
+        out.putString("build_dir", layout.buildRoot.view())
+        out.putString("query_dir", layout.queryRoot.view())
+        out.putU64("total_files", totalFiles as U64)
+        out.putU64("total_bytes", totalBytes)
+        if showBuild {
+            out.field("build")
+            writeDiskReportJson(mut out, layout.buildRoot.view(), buildReport)
+            out.field("upstream_packages")
+            out.beginArray()
+            for i in 0..upstreamReports.len() {
+                let up = upstreamReports.at(i)
+                out.beginObject()
+                out.putString("name", up.name.view())
+                out.putString("dir", up.dir.view())
+                out.putU64("total_files", up.report.totalFiles as U64)
+                out.putU64("total_bytes", up.report.totalBytes)
+                out.endObject()
+            }
+            out.endArray()
+        }
+        if showQuery {
+            out.field("query")
+            writeDiskReportJson(mut out, layout.queryRoot.view(), queryReport)
+        }
+        out.endObject()
+        println(out.finish().view())
+        return 0
+    }
+
+    var out = String.withCapacity(768)
+    out.push("zeno cache status (scope=")
+    out.push(scope)
+    out.push(")\n")
+    if showBuild {
+        appendDiskReportText(mut out, "build cache", layout.buildRoot.view(), buildReport)
+        if upstreamReports.len() > 0 {
+            out.push("upstream package build caches:\n")
+            for i in 0..upstreamReports.len() {
+                let up = upstreamReports.at(i)
+                out.push("  ")
+                out.push(up.name.view())
+                out.push(" (")
+                out.push(up.dir.view())
+                out.push(")  files=")
+                out.pushFormat(up.report.totalFiles)
+                out.push("  size=")
+                appendHumanBytes(mut out, up.report.totalBytes)
+                out.push("\n")
+            }
+        }
+    }
+    if showQuery {
+        appendDiskReportText(mut out, "query cache", layout.queryRoot.view(), queryReport)
+    }
     out.push("total: files=")
-    out.pushFormat(report.totalFiles)
+    out.pushFormat(totalFiles)
     out.push("  size=")
-    appendHumanBytes(mut out, report.totalBytes)
+    appendHumanBytes(mut out, totalBytes)
     println(out.view())
     return 0
 }
 
-fun runCachePrune(cacheDir: Text, maxMb: U64, asJson: Bool) -> I32 {
+fun runCachePrune(
+    layout: CacheLayout,
+    scope: Text,
+    maxMb: U64,
+    asJson: Bool,
+) -> I32 {
     let maxBytes = maxMb * 1048576
-    // Prune largest/oldest immutable blob buckets first (objects -> query-data -> dep-index -> summaries -> links).
-    // Manual `zeno cache prune` uses graceCutoff=0 so explicit quota cuts take effect immediately.
+    let pruneBuild = (scope == "all" || scope == "build") && layout.buildRoot.len() > 0
+    let pruneQuery = (scope == "all" || scope == "query") && layout.queryRoot.len() > 0
     var removedFiles: USize = 0
     var removedBytes: U64 = 0
 
-    let objBudget = (maxBytes * 60) / 100
-    let objRes = pruneDirToBudget(objectsDir(cacheDir).view(), objBudget, 0)
-    removedFiles += objRes.removedFiles
-    removedBytes = removedBytes +% objRes.removedBytes
+    let buildBudget = if pruneBuild && pruneQuery {
+        (maxBytes * 60) / 100
+    } else if pruneBuild {
+        maxBytes
+    } else {
+        0
+    }
+    let queryBudget = if pruneBuild && pruneQuery {
+        maxBytes - buildBudget
+    } else if pruneQuery {
+        maxBytes
+    } else {
+        0
+    }
 
-    let qdBudget = (maxBytes * 20) / 100
-    let qdRes = pruneDirToBudget(queryDataDir(cacheDir).view(), qdBudget, 0)
-    removedFiles += qdRes.removedFiles
-    removedBytes = removedBytes +% qdRes.removedBytes
+    if pruneBuild {
+        let objRes = pruneDirToBudget(objectsDir(layout.buildRoot.view()).view(), (buildBudget * 60) / 100, 0)
+        removedFiles += objRes.removedFiles
+        removedBytes = removedBytes +% objRes.removedBytes
 
-    let depBudget = (maxBytes * 10) / 100
-    let depRes = pruneDirToBudget(dependencyIndexDir(cacheDir).view(), depBudget, 0)
-    removedFiles += depRes.removedFiles
-    removedBytes = removedBytes +% depRes.removedBytes
+        let depsRes = pruneDirToBudget(depsDir(layout.buildRoot.view()).view(), (buildBudget * 25) / 100, 0)
+        removedFiles += depsRes.removedFiles
+        removedBytes = removedBytes +% depsRes.removedBytes
 
-    let remBudget = (maxBytes * 10) / 100
-    let msRes = pruneDirToBudget(moduleSummariesDir(cacheDir).view(), remBudget / 2, 0)
-    removedFiles += msRes.removedFiles
-    removedBytes = removedBytes +% msRes.removedBytes
+        let artRes = pruneDirToBudget(packageArtifactDir(layout.buildRoot.view()).view(), (buildBudget * 10) / 100, 0)
+        removedFiles += artRes.removedFiles
+        removedBytes = removedBytes +% artRes.removedBytes
 
-    let fiRes = pruneDirToBudget(fileIndexDir(cacheDir).view(), remBudget / 4, 0)
-    removedFiles += fiRes.removedFiles
-    removedBytes = removedBytes +% fiRes.removedBytes
+        let lnkRes = pruneDirToBudget(linksDir(layout.buildRoot.view()).view(), (buildBudget * 5) / 100, 0)
+        removedFiles += lnkRes.removedFiles
+        removedBytes = removedBytes +% lnkRes.removedBytes
+    }
 
-    let psRes = pruneDirToBudget(packageSummariesDir(cacheDir).view(), remBudget / 4, 0)
-    removedFiles += psRes.removedFiles
-    removedBytes = removedBytes +% psRes.removedBytes
+    if pruneQuery {
+        let qdRes = pruneDirToBudget(queryDataDir(layout.queryRoot.view()).view(), (queryBudget * 45) / 100, 0)
+        removedFiles += qdRes.removedFiles
+        removedBytes = removedBytes +% qdRes.removedBytes
 
-    let paRes = pruneDirToBudget(packageArtifactsDir(cacheDir).view(), remBudget / 2, 0)
-    removedFiles += paRes.removedFiles
-    removedBytes = removedBytes +% paRes.removedBytes
+        let paRes = pruneDirToBudget(queryPackageArtifactsRoot(layout.queryRoot.view()).view(), (queryBudget * 25) / 100, 0)
+        removedFiles += paRes.removedFiles
+        removedBytes = removedBytes +% paRes.removedBytes
 
-    let lnkRes = pruneDirToBudget(linksDir(cacheDir).view(), remBudget / 4, 0)
-    removedFiles += lnkRes.removedFiles
-    removedBytes = removedBytes +% lnkRes.removedBytes
+        let depRes = pruneDirToBudget(dependencyIndexDir(layout.queryRoot.view()).view(), (queryBudget * 15) / 100, 0)
+        removedFiles += depRes.removedFiles
+        removedBytes = removedBytes +% depRes.removedBytes
 
-    let after = inspectCacheDisk(cacheDir)
+        let msRes = pruneDirToBudget(moduleSummariesDir(layout.queryRoot.view()).view(), (queryBudget * 10) / 100, 0)
+        removedFiles += msRes.removedFiles
+        removedBytes = removedBytes +% msRes.removedBytes
+
+        let fiRes = pruneDirToBudget(fileIndexDir(layout.queryRoot.view()).view(), (queryBudget * 5) / 100, 0)
+        removedFiles += fiRes.removedFiles
+        removedBytes = removedBytes +% fiRes.removedBytes
+    }
+
+    var remainingFiles: USize = 0
+    var remainingBytes: U64 = 0
+    if pruneBuild {
+        let afterB = inspectBuildStoreDisk(layout.buildRoot.view())
+        remainingFiles += afterB.totalFiles
+        remainingBytes = remainingBytes +% afterB.totalBytes
+    }
+    if pruneQuery {
+        let afterQ = inspectQueryStoreDisk(layout.queryRoot.view())
+        remainingFiles += afterQ.totalFiles
+        remainingBytes = remainingBytes +% afterQ.totalBytes
+    }
+
     if asJson {
-        var out = JsonTextWriter.compact(256)
+        var out = JsonTextWriter.compact(320)
         out.beginObject()
-        out.putString("cache_dir", cacheDir)
+        out.putString("scope", scope)
+        out.putString("build_dir", layout.buildRoot.view())
+        out.putString("query_dir", layout.queryRoot.view())
         out.putU64("max_mb", maxMb)
         out.putU64("removed_files", removedFiles as U64)
         out.putU64("removed_bytes", removedBytes)
-        out.putU64("remaining_files", after.totalFiles as U64)
-        out.putU64("remaining_bytes", after.totalBytes)
+        out.putU64("remaining_files", remainingFiles as U64)
+        out.putU64("remaining_bytes", remainingBytes)
         out.endObject()
         println(out.finish().view())
         return 0
     }
     var out = String.withCapacity(192)
-    out.push("zeno cache prune: removed ")
+    out.push("zeno cache prune (scope=")
+    out.push(scope)
+    out.push("): removed ")
     out.pushFormat(removedFiles)
     out.push(" files (")
     appendHumanBytes(mut out, removedBytes)
     out.push("), remaining ")
-    out.pushFormat(after.totalFiles)
+    out.pushFormat(remainingFiles)
     out.push(" files (")
-    appendHumanBytes(mut out, after.totalBytes)
+    appendHumanBytes(mut out, remainingBytes)
     out.push(")")
     println(out.view())
     return 0
 }
 
 pub fun runCacheCommand(options: CliOptions) -> I32 {
-    let cacheDir = cacheRoot(options)
-    if cacheDir.len() == 0 {
+    let sub: Text = if options.hasInput { options.input.view() } else { "status" }
+    let targetPath: Text = if options.hasSecondaryInput {
+        options.secondaryInput.view()
+    } else {
+        "."
+    }
+    let scope: Text = if options.hasCacheScope { options.cacheScope.view() } else { "all" }
+    let projRoot = projectRootForPath(targetPath, options.hasManifest, options.manifestPath.view())
+    let layout = resolveCacheLayout(options, projRoot.view())
+    if layout.buildRoot.len() == 0 && layout.queryRoot.len() == 0 {
         eprintln("zeno cache: no cache directory configured")
         return 1
     }
     let asJson = options.format == DiagnosticFormat.Json
-    let sub: Text = if options.hasInput { options.input.view() } else { "status" }
     if sub == "status" {
-        return printCacheStatus(cacheDir.view(), asJson)
+        return printCacheStatus(options, layout, scope, asJson)
     }
     if sub == "prune" {
         let maxMb: U64 = if options.hasCacheMaxMb { options.cacheMaxMb } else { 2048 }
-        return runCachePrune(cacheDir.view(), maxMb, asJson)
+        return runCachePrune(layout, scope, maxMb, asJson)
     }
     var msg = String.from("unknown cache subcommand '")
     msg.push(sub)

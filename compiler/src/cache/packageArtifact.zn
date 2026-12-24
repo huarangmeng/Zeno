@@ -1,15 +1,15 @@
 //! Binary persistence, indexing, and fingerprint verification for reusable
-//! `PackageArtifact`s (`<cache>/package-artifacts/`, magic `ZPA1` / `ZPI1`).
+//! `PackageArtifact`s (`<pkgBuildStore>/artifact/`, magic `ZPA1` / `ZPI1`).
 //!
 //! Layout:
-//!   <cache>/package-artifacts/idx/<lookupKey32>.zpi  # Lightweight pointer (ZPI1)
-//!   <cache>/package-artifacts/blk/<h2>/<hash32>.zpa  # Immutable authenticated artifact (ZPA1)
+//!   <pkgBuildStore>/artifact/idx/<lookupKey32>.zpi  # Lightweight pointer (ZPI1)
+//!   <pkgBuildStore>/artifact/blk/<h2>/<hash32>.zpa  # Immutable authenticated artifact (ZPA1)
 //!
 //! Key invariance:
 //!   - `checkKey` depends ONLY on package sources + direct upstream `interfaceFingerprint`s
 //!     (NEVER upstream private implementation hashes or `cwd`).
 //!   - `objKey` extends `checkKey` with `(releaseMode, clangDigest)` and validates every
-//!     referenced `.zobj` blob in `<cache>/objects/` before declaring a hit.
+//!     referenced `.zobj` blob in `<pkgBuildStore>/objects/` before declaring a hit.
 //!   - `interfaceFingerprint` excludes private non-generic function body hashes and object keys,
 //!     enabling true transitive interface-stability cutoff and link-only relinks!
 
@@ -20,7 +20,7 @@ use zeno.cache.codec.{
     decodeDigestOrText, internDigestOrText, openAuthenticatedChunk,
 }
 use zeno.cache.store.{
-    packageArtifactsDir, putImmutableChunk, readImmutableChunkBytes, verifyObjectBlob,
+    packageArtifactDir, putImmutableChunk, readImmutableChunkBytes, verifyObjectBlob,
     writeBytesAtomicSafe,
 }
 use zeno.driver.dependencyGraph.pathJoin
@@ -98,6 +98,7 @@ pub fun clonePackageArtifact(src: PackageArtifact) -> PackageArtifact {
         genericTemplates: clonePackageTemplateEntries(src.genericTemplates),
         implIndex: clonePackageImplEntries(src.implIndex),
         hasCompiledObjects: src.hasCompiledObjects,
+        objectStoreDir: String.from(src.objectStoreDir.view()),
         objectManifest: clonePackageObjectManifest(src.objectManifest),
         dependencyFingerprints: clonePackageDepFps(src.dependencyFingerprints),
     }
@@ -835,6 +836,7 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
         genericTemplates: move genericTemplates,
         implIndex: move implIndex,
         hasCompiledObjects: hasObj,
+        objectStoreDir: String.empty(),
         objectManifest: PackageObjectManifest {
             objectKeys: move objKeys,
             definedSymbols: move defSyms,
@@ -852,8 +854,8 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
 // Index Pointer (`ZPI1`) & Verified Disk Load / Atomic Save
 // ============================================================================
 
-fun artifactIndexPath(cacheDir: Text, lookupKey: Text) -> String {
-    let idxDir = pathJoin(packageArtifactsDir(cacheDir).view(), "idx")
+fun artifactIndexPath(pkgStoreDir: Text, lookupKey: Text) -> String {
+    let idxDir = pathJoin(packageArtifactDir(pkgStoreDir).view(), "idx")
     var name = String.withCapacity(lookupKey.len() + 5)
     name.push(lookupKey)
     name.push(".zpi")
@@ -894,15 +896,15 @@ fun decodeArtifactIndex(move data: Buffer) -> Option<DecodedArtifactIndex> {
 }
 
 fun loadArtifactByIndexKey(
-    cacheDir: Text,
+    pkgStoreDir: Text,
     lookupKey: Text,
     expectedPkg: Text,
     verifyObjects: Bool,
 ) -> Option<LoadedPackageArtifact> {
-    if cacheDir.len() == 0 || lookupKey.len() < 8 {
+    if pkgStoreDir.len() == 0 || lookupKey.len() < 8 {
         return None
     }
-    let idxPath = artifactIndexPath(cacheDir, lookupKey)
+    let idxPath = artifactIndexPath(pkgStoreDir, lookupKey)
     let idxBytes = match readBytes(idxPath.view()) {
         Ok(b) => move b
         Err(_) => return None
@@ -915,13 +917,13 @@ fun loadArtifactByIndexKey(
     if verifyObjects && !idx.hasObjects {
         return None
     }
-    let baseDir = packageArtifactsDir(cacheDir)
+    let baseDir = packageArtifactDir(pkgStoreDir)
     let blobBytes = match readImmutableChunkBytes(baseDir.view(), "blk", idx.blobHash.view(), "zpa") {
         Some(b) => move b
         None => return None
     }
     totalRead += blobBytes.len()
-    let art = match decodePackageArtifact(move blobBytes, expectedPkg) {
+    var art = match decodePackageArtifact(move blobBytes, expectedPkg) {
         Some(a) => move a
         None => return None
     }
@@ -933,54 +935,56 @@ fun loadArtifactByIndexKey(
             return None
         }
         for i in 0..art.objectManifest.objectKeys.len() {
-            if !verifyObjectBlob(cacheDir, art.objectManifest.objectKeys.at(i).view()) {
+            if !verifyObjectBlob(pkgStoreDir, art.objectManifest.objectKeys.at(i).view()) {
                 return None
             }
         }
     }
+    art.objectStoreDir = String.from(pkgStoreDir)
     return Some(LoadedPackageArtifact {
         artifact: move art,
         bytesRead: totalRead,
     })
 }
 
-/// Probes `<cache>/package-artifacts/` for a reusable `PackageArtifact`.
-/// - When `needObjects == true`: requires `objKey` hit with all `.zobj` blobs verified.
+/// Probes `<pkgStoreDir>/artifact/` for a reusable `PackageArtifact`.
+/// - When `needObjects == true`: requires `objKey` hit with all `.zobj` blobs verified in `<pkgStoreDir>/objects/`.
 /// - When `needObjects == false`: prefers `objKey` if present (built artifact is a strict superset
 ///   of a check artifact!), falling back to `checkKey`.
 pub fun tryLoadPackageArtifact(
-    cacheDir: Text,
+    pkgStoreDir: Text,
     checkKey: Text,
     objKey: Text,
     expectedPkg: Text,
     needObjects: Bool,
 ) -> Option<LoadedPackageArtifact> {
     if needObjects {
-        return loadArtifactByIndexKey(cacheDir, objKey, expectedPkg, true)
+        return loadArtifactByIndexKey(pkgStoreDir, objKey, expectedPkg, true)
     }
     if objKey.len() >= 8 {
-        match loadArtifactByIndexKey(cacheDir, objKey, expectedPkg, false) {
+        match loadArtifactByIndexKey(pkgStoreDir, objKey, expectedPkg, false) {
             Some(loaded) => return Some(move loaded)
             None => {}
         }
     }
-    return loadArtifactByIndexKey(cacheDir, checkKey, expectedPkg, false)
+    return loadArtifactByIndexKey(pkgStoreDir, checkKey, expectedPkg, false)
 }
 
-/// Atomically persists an immutable `PackageArtifact` blob and publishes its index pointer(s).
+/// Atomically persists an immutable `PackageArtifact` blob into `<pkgStoreDir>/artifact/`
+/// and publishes its index pointer(s).
 /// Always publishes `checkKey.zpi` (so `check` reuses `build` artifacts!), and also publishes
 /// `objKey.zpi` when `art.hasCompiledObjects == true`.
 pub fun savePackageArtifact(
-    cacheDir: Text,
+    pkgStoreDir: Text,
     checkKey: Text,
     objKey: Text,
     art: PackageArtifact,
 ) -> SavedPackageArtifact {
-    if cacheDir.len() == 0 || checkKey.len() < 8 {
+    if pkgStoreDir.len() == 0 || checkKey.len() < 8 {
         return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
     }
     let encoded = encodePackageArtifact(art)
-    let baseDir = packageArtifactsDir(cacheDir)
+    let baseDir = packageArtifactDir(pkgStoreDir)
     let stored = match putImmutableChunk(baseDir.view(), "blk", "zpa", encoded.view()) {
         Some(s) => move s
         None => return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
@@ -991,9 +995,9 @@ pub fun savePackageArtifact(
         art.interfaceFingerprint.view(),
         art.hasCompiledObjects,
     )
-    totalWritten += writeBytesAtomicSafe(artifactIndexPath(cacheDir, checkKey).view(), idxBuf.view())
+    totalWritten += writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, checkKey).view(), idxBuf.view())
     if art.hasCompiledObjects && objKey.len() >= 8 {
-        totalWritten += writeBytesAtomicSafe(artifactIndexPath(cacheDir, objKey).view(), idxBuf.view())
+        totalWritten += writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, objKey).view(), idxBuf.view())
     }
     return SavedPackageArtifact {
         bytesWritten: totalWritten,
