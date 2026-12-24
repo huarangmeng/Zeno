@@ -9,7 +9,11 @@
 | 10 万行工程中修改不影响接口的普通函数后增量 Dev 构建 | p95 小于 500 ms，计入必要链接 |
 | 同工程冷缓存全量 Dev 构建 | p95 小于 5 s |
 | 有效输出无变化的重复构建 | 零后端任务，零链接，无新对象 |
+| 无改动重复 `zeno test <pkg>`（含相同 `--filter`/`--exact`） | 快照命中：零解析/检查/LLVM/clang/链接任务，仅运行缓存 harness；p95 小于 100 ms |
+| 测试断言快路径（`expect` 与 `std.test` 通过路径） | 零堆分配、零值格式化；`std.test` 仅在失败路径格式化并 panic |
 | 共享缓存 | 默认总上限 2 GiB，14 天未访问项可回收 |
+
+测试缓存与失败续跑的结构约束：`zeno test` 快照命中时遥测必须满足 `files_parsed=0`、`functions_checked=0`、`objects_compiled=0`、`link_time=0` 且 `cache_hit_kind="test-hit"`；测试失败后的续跑只重启已缓存 harness，不触发重新编译；失败报告事件的写入开销为每测试两条 stderr 标记，正常路径不按测试创建子进程。
 
 ## 测量方法
 

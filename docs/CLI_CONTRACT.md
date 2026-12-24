@@ -47,17 +47,23 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 
 ### 2.3 `zeno test`
 
-编译并执行 `example` 块中的 `expect` 断言：
+编译并执行 `example` 块中的 `expect` 断言与 `std.test` 富断言：
 
 ```sh
-zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--affected] [--diagnostic-format text|json]
+zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact] [--list] \
+  [--report-json <path>] [--affected] [--diagnostic-format text|json]
 ```
 
 - 传入单文件 `.zn` 时：执行该文件内的所有 `example` 块。
 - 传入包目录（或 `--manifest`）时：自动加载目标包 `src/` 中的 `example`（白盒单元测试），并递归发现与 `src/` 同级的 `tests/**/*.zn`（按独立黑盒测试包 `tests` 加载，仅可访问目标包 `pub` 接口，同目录内测试文件可通过 `use tests.<mod>` 复用辅助模块；`src/` 不能反向导入 `tests`）。不执行依赖包或无关内建包的 `example`。
-- 对 `freestanding` / 非 hosted 目标配置的库包（如 `lib/zeno/core`、`lib/zeno/alloc`），`zeno test` 自动以宿主 hosted + abort 模式构建并执行测试 harness，同时 `zeno check` / `zeno build` 仍严格遵守清单原目标配置。
-- `--filter <pattern>` 按 `<modulePath>.<exampleName>` 子串过滤待执行的测试；`--diagnostic-format text` 输出每个测试的执行结果与汇总，`--diagnostic-format json` 在全部通过时保持 stdout 为空。
-- 任一 `expect` 断言失败返回退出码 `1`，通过测试标记精确报告失败 `example` 的名称、源码文件与行号以及终止信号/退出码。
+- 对 `freestanding` / 非 hosted 目标配置的库包（如 `lib/zeno/core`、`lib/zeno/alloc`），`zeno test` 自动以宿主 hosted + abort 模式构建并执行测试 harness，同时 `zeno check` / `zeno build` 仍严格遵守清单原目标配置。测试模式为合成的 `tests` 包注入隐式 `std` 依赖，因此黑盒测试可直接 `use std.test`；生产 `check`/`build` 不受影响。
+- `--filter <pattern>` 按 `<modulePath>.<exampleName>` 子串过滤待执行的测试；`--exact` 改为匹配完整测试名。指定过滤器但零个测试匹配时报告诊断并以退出码 `1` 失败。测试顺序固定按 `(modulePath, exampleName)` 字典序。
+- `--list` 只运行到测试发现阶段，按稳定顺序每行输出一个完整测试名；不生成 LLVM IR、不调用 clang/链接器，退出码 `0`。
+- 测试 harness 是独立构建产物：缓存在 `<buildRoot>/test/<package>.harness[.exe]`，并配套记录顺序测试清单 `<harness>.tests`。快照回执覆盖清单、锁文件、`src/`、`tests/`、内建 `std.test`、编译器/工具链/运行时身份以及 `--filter`/`--exact` 选择。快照未变且 harness 校验通过时，直接执行缓存二进制（零解析/检查/代码生成/链接任务）；源码或选择变化时重新构建 harness。
+- 每个测试开始/结束时向 stderr 写入保留事件标记 `__ZENO_TEST_BEGIN__:<fnId>:<fullName>` 与 `__ZENO_TEST_END__:<fnId>`。正常路径在单个进程内顺序执行全部测试；`expect` 失败、普通 panic 或终止信号导致进程中止时，驱动依据最后启动的测试精确定位失败项并记录消息、位置与终止原因，然后通过内部参数 `--zeno-test-start=<n>`/`--zeno-test-end=<n>` 续跑剩余测试（不依赖栈展开或每测一进程），保证全部失败都被报告且不跳过后续测试。区间选择由 `std.test` 的 `pkg` 级辅助直接读取进程 argv，零分配且不引入宿主环境/String 依赖。
+- `--diagnostic-format text` 输出简洁文本报告：`running N tests`、逐条 `test <fullName> ... ok|FAILED`、失败详情块（测试声明位置、panic 首行、源码位置、信号/退出码、`replay: zeno test <pkg> --exact <fullName>`）与 `test result: ... X passed; Y failed; Z skipped in Nms` 汇总；诊断仍输出到 stderr。`--diagnostic-format json` 在全部通过时保持 stdout 为空，失败时按诊断协议输出 JSON Lines（含失败消息与详情 note），文本报告不写入 stdout。
+- `--report-json <path>` 原子写出稳定的机器报告（`schemaVersion: 1`）：`package`、`status`（`ok`/`failed`）、`summary`（`total`/`passed`/`failed`/`skipped`/`durationMs`）以及按发现顺序排序的 `tests[]`（`name`/`module`/`file`/`line`/`status`，失败项附 `failure`：`kind`（`assertion`/`panic`/`signal`）、`message`、`detail`）。报告文件与 `--diagnostic-format json` 的诊断流互不污染；`durationMs` 是报告中唯一随运行变化的字段。
+- 任一测试失败返回退出码 `1`；用法错误返回 `2`；内部错误返回 `3`。`std.test` 断言快速路径不分配内存，仅在失败路径通过 `Debug` 格式化值。
 
 ### 2.4 `zeno manifest-check` 与 `zeno package-check`
 

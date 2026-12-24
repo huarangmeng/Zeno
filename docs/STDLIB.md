@@ -81,6 +81,7 @@
 | `std` | `thread` / `sync` / `task` | `Mutex`/`MutexGuard`（纯 Zeno 持有宿主句柄与载荷指针，经运行时同步 ABI 加锁/释放）、`Condvar`（`waitTimeout` 接收纳秒）、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`/`AtomicBool`/`AtomicU32`/`AtomicUsize`（顺序一致、无锁内联原子）；`Thread.spawn`/`join`（纯 Zeno 管理作业上下文与结果生命周期，经运行时线程 ABI 启动/汇合）；`Executor`/`Scope`/`Task`/`spawn`/`offload`（双 worker 池、单次分配 `TaskCell`、无锁 worker 队列/工作窃取、idle 唤醒与首 poll 内联、节点级等待与安全 WakeSlot Waker、非泛型共享状态的无锁 Scope 完成队列、任务内当前调度器解析） | 同步、共享状态保护与异步任务调度 |
 | `std` | `os` | `Handle.fromFile`、`closeChecked`、`closeBestEffort` | 转移文件句柄所有权；两种关闭方式都消费句柄 |
 | `std` | `json` | `JsonEventReader<R: Reader>`（基于 core 增量词法/结构状态机的 token 事件流、`skipValue`、绝对行列位置）、`JsonReader<R: Reader>`（同一事件流上构建 DOM，支持 JSON Lines）、`readJson`/`readJsonWith`、泛型 `JsonEncode` 的 `writeJson`/`writeJsonWith`、`JsonIoError` | 大文件、管道与协议流的增量事件读取、流式 DOM 解码与编码输出 |
+| `std` | `test` | 可选测试断言 `fail`/`assertTrue`/`assertFalse`/`assertEq`/`assertNe`/`assertApproxEq`；比较在快路径零分配，仅失败时通过 `Debug` 格式化值并 panic；另提供生成测试入口使用的内部环境区间选择辅助 | 包级 `tests/**` 黑盒测试与 hosted 单文件 `example` 的富断言 |
 
 `process.exit(code)` 不返回，不执行 Zeno 析构，也不会触发 Zeno 的 panic 或 OOM 处理；可从自定义 panic 或 OOM 处理器调用。
 

@@ -7,9 +7,14 @@
 包级测试现已迁移至与 `src/` 同级的 `tests/` 目录，由 `zeno test <pkg>` 作为独立黑盒测试包 `tests` 自动发现（仅可访问目标包 `pub` 接口）：
 - `lib/zeno/core/tests/`：`charParse.zn`、`sha256.zn`、`textSlice.zn`、`sliceSort.zn`（原 `tests/spec/compile-pass/stdlib*.zn` 拆分迁入）。
 - `lib/zeno/alloc/tests/`：`vec.zn`、`string.zn`、`map.zn`、`set.zn`。
-- `lib/zeno/std/tests/`：`pathBuf.zn`、`timeProcess.zn`、`buffered.zn`。
+- `lib/zeno/std/tests/`：`pathBuf.zn`、`timeProcess.zn`、`buffered.zn`、`test.zn`（`std.test` 断言框架自身黑盒测试）。
 - `runtime/tests/`：`hostRuntime.zn`（分配器对齐/realloc 与宿主时间黑盒测试）、`ownershipOrder.zn`（集合析构顺序回归）。
-- `compiler/`：保留 `src/` 内的 46 项白盒 `example` 单测；新增跨模块黑盒测试可置于 `compiler/tests/`。
+- `compiler/`：保留 `src/` 内的白盒 `example` 单测；新增跨模块黑盒测试可置于 `compiler/tests/`。
+
+`zeno test` 的单元测试框架口径见 [docs/TESTING.md](../docs/TESTING.md) 与 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md)：
+- `example` + `expect` 是零依赖主测试形式；黑盒测试（`tests/**/*.zn`）自动获得隐式 `std` 别名，可使用 `std.test` 的 `assertEq`/`assertNe`/`assertTrue`/`assertFalse`/`assertApproxEq`/`fail`。freestanding 的 `core`/`alloc` 源码白盒 `example` 不导入 `std.test`。
+- 测试顺序固定为 `(modulePath, exampleName)` 字典序；支持 `--filter`（子串）、`--exact`（全名）、`--list`（只走前端列出测试名）与 `--report-json <path>`（`schemaVersion: 1` 报告）。
+- 测试 harness 缓存在 `<buildRoot>/test/<pkg>.harness[.exe]` 与 `.tests` 清单；快照命中时直接执行缓存二进制（零解析/检查/后端/链接任务）。失败/panic 后驱动从下一条测试续跑并汇总全部失败，失败块含 `replay: zeno test <pkg> --exact <fullName>`。
 
 ## 1. `tests/spec/` 分类与用例写法
 

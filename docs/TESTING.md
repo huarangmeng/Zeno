@@ -6,10 +6,44 @@
 - **运行时 ABI 烟雾测试**（[tests/runtime/run_smoke.sh](../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出预期的 `runtime.<mod>.<name>` 符号，并编译运行烟雾测试（分配器与 panic/OOM、同步与任务、宿主 OS）。
 - **原生 C 互操作**（[tests/ffi/run_smoke.sh](../tests/ffi/run_smoke.sh)）：用 C 调用 Zeno 导出，也从 Zeno 调回 C，验证指针传递的内联数组布局和窄整数调用约定；双不动点门禁执行此测试。
 - **规格与示例测试**（[scripts/run_spec_tests.py](../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../tests/spec)、五套原生包测试与 [examples](../examples)。规格及示例的数量由脚本按当前源码发现，以当次报告为准。
-- **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler` 当前以内置 46 项白盒 `example` 为主。
+- **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler` 当前以内置白盒 `example` 为主；`lib/zeno/std/tests/test.zn` 是 `std.test` 框架自身的黑盒测试。
 - **跨平台 CI**（[.github/workflows/ci.yml](../.github/workflows/ci.yml)）：`ubuntu-24.04` 通过预置 Linux 种子（Actions 变量 `ZENO_SEED_URL` 的 tar.gz，或已缓存的 `zeno-linux-x86_64-seed-*`）执行完整双不动点与全量回归，成功后刷新种子缓存并交叉产出 Windows GNU 种子做 MSVC 对象编译门禁；`windows-latest`（MSYS2/MinGW-w64）原生重建运行时与编译器、运行编译器自测、全量规格/包测试/示例与 Windows 运行时符号+烟雾测试。
 
 - **双不动点门禁**（[verify_bootstrap.sh](../scripts/verify_bootstrap.sh)）：默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-Oz` 构建并发布优化产物或种子。复验运行时与编译器的 LLVM IR 字节一致、零 C++ 动态库依赖、运行时 ABI、[C ABI 烟雾测试](../tests/ffi/run_smoke.sh)、编译器自测与[真实构建及增量回归](../scripts/test_build_pipeline.py)。完整门禁还要求两代编译器分别通过全量规格、包测试与示例，并比较规格诊断的字节一致性。通过后发布 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
+
+## 单元测试框架
+
+### 测试放置
+
+| 位置 | 用途 | 约定 |
+| --- | --- | --- |
+| `<pkg>/src/**/*.zn` 的 `example` | 白盒单元测试：私有函数、内部不变量 | 保持少量、就近放置；`core`/`alloc` 等 freestanding 源码只使用内建 `expect`，不导入 `std.test`；生产构建与链接不包含 `example` |
+| `<pkg>/tests/**/*.zn` | 黑盒单元测试（默认位置） | `zeno test <pkg>` 自动发现为独立 `tests` 包，仅可访问目标包 `pub` 接口；一个测试模块一个文件；同目录内可通过 `use tests.<mod>` 复用辅助模块；文件必须为合法小驼峰；测试模式自动提供 `std.test` |
+| `<pkg>/tests/fixtures/*` | 静态数据夹具 | 仅 `.zn` 会被当作测试模块加载；数据文件使用其他扩展名 |
+| `tests/spec/**` | 语言、诊断、工具链契约 | 由 `scripts/run_spec_tests.py` 驱动，不是包内单元测试 |
+| `tests/runtime`、`tests/ffi` | 运行时 ABI 与 C 互操作烟雾测试 | 由 `run_smoke.sh` 驱动，保持独立 |
+
+测试全名为 `<modulePath>.<exampleName>`，执行与报告顺序固定按 `(modulePath, exampleName)` 字典序。`--filter <pattern>` 为子串匹配，`--exact` 匹配完整测试名。
+
+### `std.test` 与 `expect`
+
+- `example` 块仍是唯一测试声明；`expect expr` 是零依赖主断言，`expr` 必须为 `Bool`，失败由编译器写入带行号的消息。
+- `std.test`（`lib/zeno/std/src/test.zn`，纯 Zeno、hosted、无新增运行时 ABI）提供可选富断言：`assertEq<T: Eq + Debug>`、`assertNe<T: Eq + Debug>`、`assertTrue`、`assertFalse`、`assertApproxEq(F64, F64, epsilon)`、`fail(message)`。通过路径只比较不分配，仅失败时经 `Debug` 格式化 `actual`/`expected` 后 panic。
+- 断言函数不拥有测试运行器；测试发现、选择、构建、执行和报告均由 `zeno test` 内建驱动完成，不需要用户编写 `main`、注册测试或携带测试上下文参数。
+
+### 报告
+
+- 默认文本（`--diagnostic-format text`）输出逐条 `test <fullName> ... ok|FAILED`、失败详情汇总块（测试声明位置、失败首行、panic 源码位置、信号/退出码与 `replay: zeno test <input> --exact <fullName>`）以及 `test result: ok|FAILED. X passed; Y failed; Z skipped in Nms`；诊断输出到 stderr。
+- `--report-json <path>` 原子写出 `schemaVersion: 1` 报告：`package`、`status`（`ok`/`failed`）、`summary`（`total`/`passed`/`failed`/`skipped`/`durationMs`）与 `tests[]`（`name`/`module`/`file`/`line`/`status`，失败项含 `failure.kind`（`assertion`/`panic`/`signal`）、`failure.message`、`failure.detail`）。报告文件独立于 `--diagnostic-format json` 的诊断流。
+- 测试失败不会阻止后续测试：进程因 `expect`/panic/信号中止后，驱动记录失败项并从下一条测试继续执行，直至报告全部失败。
+- `--list` 仅执行前端发现并按稳定顺序输出完整测试名；`--filter` 零匹配报告诊断并退出 `1`。
+
+### 缓存与执行性能
+
+- 测试 harness 缓存在 `<buildRoot>/test/<package>.harness[.exe]`，同级 `.tests` 清单记录顺序测试名。快照回执覆盖清单/锁文件、`src/`、`tests/`、内建 `std.test`、工具链与选择参数（`--filter`/`--exact`）。
+- 快照命中时直接执行缓存二进制：不解析源码、不检查、不生成 LLVM IR、不调用 clang、不链接；测试失败后的续跑同样复用缓存二进制。
+- 运行期通过内部参数 `--zeno-test-start=<n>`/`--zeno-test-end=<n>` 选择测试序号区间（辅助直接读取 argv，零分配），正常路径不按测试创建子进程；每个测试仅写两条 stderr 事件标记。
+- 热缓存重复运行 `zeno test <pkg>` 的目标与结构门禁见 [性能验收](PERFORMANCE.md)。
 
 ## 规格测试分类
 

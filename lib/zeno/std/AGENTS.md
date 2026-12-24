@@ -2,7 +2,7 @@
 
 `std`（`Zeno.toml`：`profile = "hosted"`, `dependencies.alloc = "builtin"`, `allocator.default = true`, `panic.strategy = "abort"`, `trust.ffi = true`, `trust.threadSafety = true`）仅对 `hosted` 目标开放，提供同步 IO、文件系统、路径、环境、子进程、时间、线程、同步原语与任务运行时。
 
-## 模块清单（13 个 `.zn` 文件）
+## 模块清单（14 个 `.zn` 文件）
 
 | 文件 | 实现形态 | 核心导出与后端映射 |
 | --- | --- | --- |
@@ -19,6 +19,7 @@
 | `src/task.zn` | 混合 | 单一任务模型；`Executor`/`Task`/`Scope`/自由函数 `spawn`/`offload` 由纯 Zeno 实现（双 worker 池、单次分配 `TaskCell`、每任务原子状态、非泛型 `ScopeCompletionState` + chunked slot arena + 无锁 MPSC 完成队列、静默点复用、安全代际 Waker token 的 waiter 注册、任务内当前调度器解析），并调用 `runtime.task.*` 导出接口。 |
 | `src/os.zn` | 标准库实现 | `Handle.fromFile` 转移文件句柄所有权；`closeChecked` 和 `closeBestEffort` 均消费句柄。 |
 | `src/json.zn` | **纯 Zeno** | `JsonEventReader<R: Reader>`（复用 `core.json.JsonByteLexer`/`JsonStructureParser` 的增量事件流、`skipValue`、绝对行列位置与 `JsonStreamEvent`）、`JsonReader<R: Reader>`（在同一事件流上构建 DOM，支持空白分隔的 JSON Lines）、`readJson`/`readJsonWith`、泛型 `JsonEncode` 的 `writeJson`/`writeJsonWith`（经 `BufWriter` 流式输出并交还原 writer）与 `JsonIoError`。 |
+| `src/test.zn` | **纯 Zeno** | 黑盒测试可选断言 `fail`/`assertTrue`/`assertFalse`/`assertEq`/`assertNe`/`assertApproxEq`（快路径零分配，失败时经 `Debug` 格式化并 panic）与生成测试 harness 使用的 `pkg` 级区间选择辅助 `harnessShouldRun`（经 `core.raw.entryArgc/entryArgv` 零分配解析 `--zeno-test-start=`/`--zeno-test-end=`）。测试模式下 `zeno test` 为合成的 `tests` 包注入隐式 `std` 别名，因此 `tests/**` 可直接 `use std.test`。 |
 
 ## 修改注意点
 
