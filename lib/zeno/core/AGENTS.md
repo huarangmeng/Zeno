@@ -13,6 +13,7 @@
 | `src/char.zn` | 纯 Zeno（少量声明） | `Char` Unicode/ASCII 分类编码；零分配数值解析 `parseI64`/`parseU64`/`parseU64Radix`/`parseUSize`/`parseF64` |
 | `src/hash.zn` | 纯 Zeno | 零分配 FIPS 180-4 `Sha256` 与 `Digest32`（用于缓存键与锁文件指纹） |
 | `src/format.zn` | 纯声明 | `FormatSink`、`Format`（字符串插值 `{x}`）、`Debug`（`{x:debug}`） |
+| `src/json.zn` | 纯 Zeno（零分配） | `JsonNumber`（`Int`/`Uint`/`Float` 规范形式、最短往返浮点输出）、`JsonError`/`JsonPosition`、零分配 `JsonLexer`、`JsonSink`/`JsonWriter` 流式写入器与 `writeJsonString`/`writeJsonNumber` 原语 |
 | `src/alloc.zn` | 纯 Zeno + 运行时 ABI | 分配契约和句柄；`GlobalAllocator` 校验布局后调用运行时；`ArenaAllocator` 管理固定区域，`ArenaRef` 以原子游标分配 |
 | `src/mem.zn` | 纯声明（编译器降级） | `sizeOf`/`alignOf`/`offsetOf`、`swap`/`replace`、`CachePadded<T>`、`Interior<T>` |
 | `src/panic.zn` | 纯声明 | `panic`/`oom` 入口与 `PanicInfo`/`SourceLocation`/`StackFrame`/`StackFrames` |

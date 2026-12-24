@@ -1,0 +1,448 @@
+//! Streaming JSON integration for [Reader] and [Writer].
+//!
+//! [JsonReader] incrementally frames and parses whitespace-separated JSON values
+//! without copying the entire stream into memory. [writeJson] streams a value
+//! through a buffered writer and returns the original writer after flushing.
+
+use core.alloc.AllocError
+use core.format.{FormatError, FormatSink}
+use core.json.{JsonError, JsonErrorKind, JsonPosition, JsonWriteError, JsonWriter, WriteOptions}
+use core.traits.ErrorFrom
+use alloc.json.{JsonValue, ParseOptions, parseJsonPrefix}
+use alloc.string.String
+use alloc.vec.Vec
+use std.buffered.{BufReader, BufWriter}
+use std.io.{IoError, Reader, Writer}
+
+/// Error returned by streaming JSON reads and writes.
+@Derive(Eq, Debug)
+pub copy enum JsonIoError {
+    Io(IoError)
+    Syntax(JsonError)
+    Write(JsonWriteError)
+    Alloc(AllocError)
+}
+
+fun rebaseJsonError(error: JsonError, base: USize) -> JsonError {
+    if base == 0 {
+        return error
+    }
+    return JsonError {
+        kind: error.kind,
+        position: JsonPosition {
+            offset: base + error.position.offset,
+            line: error.position.line,
+            column: error.position.column,
+        },
+    }
+}
+
+const scanBeforeValue: U8 = 0
+const scanContainer: U8 = 1
+const scanString: U8 = 2
+const scanNumber: U8 = 3
+const scanLiteral: U8 = 4
+const scanAfterLiteral: U8 = 5
+
+fun isSpaceByte(byte: U8) -> Bool {
+    return byte == 32 || byte == 9 || byte == 10 || byte == 13
+}
+
+fun isDelimiterByte(byte: U8) -> Bool {
+    return isSpaceByte(byte) || byte == 44 || byte == 93 || byte == 125
+}
+
+/// Streaming JSON reader that frames and parses consecutive values.
+///
+/// The internal buffer holds only the unfinished value plus unread bytes; it does
+/// not retain the entire input stream.
+pub struct JsonReader<R: Reader> {
+    reader: BufReader<R>
+    pending: Buffer
+    filled: USize
+    start: USize
+    scanPos: USize
+    mode: U8
+    depth: USize
+    inString: Bool
+    escaped: Bool
+    literalTarget: USize
+    literalSeen: USize
+    eof: Bool
+    options: ParseOptions
+    discarded: USize
+}
+
+impl<R: Reader> JsonReader<R> {
+    /// Wraps `reader` with default parse options and an 8 KiB buffer.
+    pub fun new(move reader: R) -> JsonReader<R> {
+        return JsonReader::<R>.create(move reader, ParseOptions.default(), 8192)
+    }
+
+    /// Wraps `reader` with explicit parse options and an 8 KiB buffer.
+    pub fun withOptions(move reader: R, options: ParseOptions) -> JsonReader<R> {
+        return JsonReader::<R>.create(move reader, options, 8192)
+    }
+
+    /// Wraps `reader` with explicit parse options and buffer capacity.
+    pub fun withCapacity(move reader: R, capacity: USize, options: ParseOptions) -> JsonReader<R> {
+        return JsonReader::<R>.create(move reader, options, capacity)
+    }
+
+    fun create(move reader: R, options: ParseOptions, capacity: USize) -> JsonReader<R> {
+        return JsonReader::<R> {
+            reader: BufReader::<R>.withCapacity(move reader, capacity),
+            pending: Buffer.empty(),
+            filled: 0,
+            start: 0,
+            scanPos: 0,
+            mode: scanBeforeValue,
+            depth: 0,
+            inString: false,
+            escaped: false,
+            literalTarget: 0,
+            literalSeen: 0,
+            eof: false,
+            options: options,
+            discarded: 0,
+        }
+    }
+
+    /// Returns the underlying buffered reader after any unread bytes remain buffered.
+    pub fun intoInner(move self) -> BufReader<R> {
+        return move self.reader
+    }
+
+    fun compactPending(mut self) {
+        if self.start == 0 {
+            return
+        }
+        let remaining = self.filled - self.start
+        var i: USize = 0
+        while i < remaining {
+            let byte = self.pending.at(self.start + i)
+            self.pending.atMut(i) = byte
+            i += 1
+        }
+        self.pending.truncate(remaining)
+        self.filled = remaining
+        if self.scanPos >= self.start {
+            self.scanPos -= self.start
+        } else {
+            self.scanPos = 0
+        }
+        self.start = 0
+    }
+
+    fun readMore(mut self) -> Result<Bool, IoError> {
+        if self.eof {
+            return Ok(false)
+        }
+        self.compactPending()
+        match self.reader.fillBuf() {
+            Ok(bytes) => {
+                if bytes.len() == 0 {
+                    self.eof = true
+                    return Ok(false)
+                }
+                let count = bytes.len()
+                self.pending.extendFromSlice(bytes)
+                self.reader.consume(count)
+                self.filled += count
+                return Ok(true)
+            }
+            Err(error) => return Err(error)
+        }
+    }
+
+    /// Reads the next JSON value. Returns `Ok(None)` when only whitespace remains.
+    pub fun nextValue(mut self) -> Result<Option<JsonValue>, JsonIoError> {
+        loop {
+            if self.start >= self.filled {
+                match self.readMore() {
+                    Ok(_) => {}
+                    Err(error) => return Err(.Io(error)),
+                }
+                if self.start >= self.filled && self.eof {
+                    return Ok(None)
+                }
+            }
+            if self.start >= self.filled {
+                continue
+            }
+            let byte = self.pending.at(self.start)
+            if isSpaceByte(byte) {
+                self.start += 1
+                self.discarded += 1
+                continue
+            }
+            break
+        }
+
+        let valueStart = self.start
+        let valueBase = self.discarded
+        let first = self.pending.at(valueStart)
+        self.scanPos = valueStart
+        self.depth = 0
+        self.inString = false
+        self.escaped = false
+        self.literalTarget = 0
+        self.literalSeen = 0
+        if first == 123 || first == 91 {
+            self.mode = scanContainer
+        } else if first == 34 {
+            self.mode = scanString
+            self.inString = true
+            self.scanPos = valueStart + 1
+        } else if first == 45 || (first >= 48 && first <= 57) {
+            self.mode = scanNumber
+        } else if first == 116 {
+            self.mode = scanLiteral
+            self.literalTarget = 4
+        } else if first == 102 {
+            self.mode = scanLiteral
+            self.literalTarget = 5
+        } else if first == 110 {
+            self.mode = scanLiteral
+            self.literalTarget = 4
+        } else {
+            // Let the parser report the invalid first byte.
+            self.scanPos = valueStart + 1
+            self.mode = scanAfterLiteral
+            self.literalTarget = 1
+            self.literalSeen = 1
+        }
+
+        var valueEnd: USize = 0
+        var complete = false
+        loop {
+            if self.scanPos < self.filled {
+                if self.mode == scanContainer {
+                    let byte = self.pending.at(self.scanPos)
+                    self.scanPos += 1
+                    if self.escaped {
+                        self.escaped = false
+                    } else if self.inString {
+                        if byte == 92 {
+                            self.escaped = true
+                        } else if byte == 34 {
+                            self.inString = false
+                        }
+                    } else {
+                        if byte == 34 {
+                            self.inString = true
+                        } else if byte == 123 || byte == 91 {
+                            self.depth += 1
+                        } else if byte == 125 || byte == 93 {
+                            self.depth -= 1
+                            if self.depth == 0 {
+                                valueEnd = self.scanPos
+                                complete = true
+                            }
+                        }
+                    }
+                    if complete {
+                        break
+                    }
+                    continue
+                }
+                if self.mode == scanString {
+                    let byte = self.pending.at(self.scanPos)
+                    self.scanPos += 1
+                    if self.escaped {
+                        self.escaped = false
+                    } else if byte == 92 {
+                        self.escaped = true
+                    } else if byte == 34 {
+                        valueEnd = self.scanPos
+                        complete = true
+                    }
+                    if complete {
+                        break
+                    }
+                    continue
+                }
+                if self.mode == scanNumber {
+                    let byte = self.pending.at(self.scanPos)
+                    if isDelimiterByte(byte) {
+                        valueEnd = self.scanPos
+                        complete = true
+                        break
+                    }
+                    self.scanPos += 1
+                    continue
+                }
+                if self.mode == scanLiteral {
+                    self.scanPos += 1
+                    self.literalSeen += 1
+                    if self.literalSeen >= self.literalTarget {
+                        self.mode = scanAfterLiteral
+                    }
+                    continue
+                }
+                // scanAfterLiteral: wait for a delimiter or EOF.
+                let byte = self.pending.at(self.scanPos)
+                if isDelimiterByte(byte) {
+                    valueEnd = self.scanPos
+                    complete = true
+                } else {
+                    // Include the invalid byte so the parser reports LiteralMismatch.
+                    self.scanPos += 1
+                    valueEnd = self.scanPos
+                    complete = true
+                }
+                continue
+            }
+            if self.eof {
+                valueEnd = self.scanPos
+                complete = true
+                break
+            }
+            match self.readMore() {
+                Ok(_) => {}
+                Err(error) => return Err(.Io(error)),
+            }
+            if self.mode == scanBeforeValue {
+                self.mode = scanAfterLiteral
+            }
+        }
+        let currentStart = self.start
+        let consumed = valueEnd - currentStart
+        let bytes = self.pending.view().slice(currentStart, valueEnd)
+        match Text.fromUtf8(bytes) {
+            Ok(text) => {
+                match parseJsonPrefix(text, self.options) {
+                    Ok(pair) => {
+                        let (value, parsedLength) = move pair
+                        let used = parsedLength
+                        self.start = currentStart + used
+                        self.discarded = valueBase + used
+                        if used < consumed {
+                            // Only possible when the scanner included an invalid byte.
+                            self.start = valueEnd
+                            self.discarded = valueBase + consumed
+                        }
+                        return Ok(Some(move value))
+                    }
+                    Err(error) => {
+                        return Err(.Syntax(rebaseJsonError(error, valueBase)))
+                    }
+                }
+            }
+            Err(_) => {
+                return Err(.Syntax(JsonError {
+                    kind: .InvalidUtf8,
+                    position: JsonPosition { offset: valueBase, line: 1, column: 1 },
+                }))
+            }
+        }
+    }
+}
+
+/// Reads exactly one JSON value from `reader`, optionally followed by whitespace.
+pub fun readJson<R: Reader>(move reader: R) -> Result<JsonValue, JsonIoError> {
+    return readJsonWith(move reader, ParseOptions.default())
+}
+
+/// Reads exactly one JSON value using `options`.
+pub fun readJsonWith<R: Reader>(move reader: R, options: ParseOptions) -> Result<JsonValue, JsonIoError> {
+    var jsonReader = JsonReader::<R>.withOptions(move reader, options)
+    let first = jsonReader.nextValue()?
+    match move first {
+        None => {
+            return Err(.Syntax(JsonError {
+                kind: .UnexpectedEnd,
+                position: JsonPosition { offset: 0, line: 1, column: 1 },
+            }))
+        }
+        Some(value) => {
+            let next = jsonReader.nextValue()?
+            match next {
+                None => return Ok(move value),
+                Some(_) => {
+                    return Err(.Syntax(JsonError {
+                        kind: .TrailingData,
+                        position: JsonPosition { offset: 0, line: 1, column: 1 },
+                    }))
+                }
+            }
+        }
+    }
+}
+
+struct WriterSink<W: Writer> {
+    buffered: BufWriter<W>
+    failure: Option<IoError>
+}
+
+impl<W: Writer> WriterSink<W> {
+    fun new(move writer: W) -> WriterSink<W> {
+        let failure: Option<IoError> = None
+        return WriterSink::<W> {
+            buffered: BufWriter::<W>.new(move writer),
+            failure: move failure,
+        }
+    }
+
+    fun finish(move self) -> Result<W, JsonIoError> {
+        match self.failure {
+            Some(error) => return Err(.Io(move error)),
+            None => {}
+        }
+        match self.buffered.intoInner() {
+            Ok(writer) => return Ok(move writer),
+            Err(error) => return Err(.Io(error)),
+        }
+    }
+
+    fun takeFailure(self) -> Option<IoError> {
+        return self.failure
+    }
+}
+
+impl<W: Writer> FormatSink for WriterSink<W> {
+    fun writeText(mut self, text: Text) -> Result<Unit, FormatError> {
+        match self.buffered.writeAll(text.asBytes()) {
+            Ok(_) => return Ok(())
+            Err(error) => {
+                match self.failure {
+                    Some(_) => {}
+                    None => {
+                        let stored: Option<IoError> = Some(move error)
+                        self.failure = move stored
+                    }
+                }
+                return Err(.SinkFailed)
+            }
+        }
+    }
+}
+
+/// Writes `value` compactly to `writer` and returns the flushed writer.
+pub fun writeJson<W: Writer>(move writer: W, value: JsonValue) -> Result<W, JsonIoError> {
+    return writeJsonWith(move writer, value, WriteOptions.compact())
+}
+
+/// Writes `value` with `options` to `writer` and returns the flushed writer.
+pub fun writeJsonWith<W: Writer>(
+    move writer: W,
+    value: JsonValue,
+    options: WriteOptions,
+) -> Result<W, JsonIoError> {
+    var sink = WriterSink::<W>.new(move writer)
+    var jsonWriter = JsonWriter::<WriterSink<W>>.new(move sink, options)
+    match value.writeJson(mut jsonWriter) {
+        Ok(_) => {}
+        Err(error) => {
+            let failedSink = jsonWriter.intoInner()
+            match failedSink.takeFailure() {
+                Some(ioError) => return Err(.Io(move ioError)),
+                None => return Err(.Write(move error)),
+            }
+        }
+    }
+    match jsonWriter.finish() {
+        Ok(completed) => return completed.finish(),
+        Err(error) => return Err(.Write(move error)),
+    }
+}

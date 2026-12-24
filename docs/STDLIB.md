@@ -66,7 +66,9 @@
 | `core` | `slice` / `char` | `Text` UTF-8 校验与检索（`fromUtf8`/`find`/`trim`/`lines`/`split`/`chars`/`byteAt`）、`Char` ASCII 分类与编码、`parseI64`/`parseU64`/`parseU64Radix`/`parseF64`、`Slice.splitAt`、`MutSlice.sort`/`sortBy`/`copyFromSlice`、`Bytes` 16/32/64 位整型读取 | 词法分析、字面量解析、确定性诊断排序、二进制缓存解码 |
 | `core` | `hash` | `Sha256`、`Digest32` | 跨平台一致的 `Zeno.lock` / 源码指纹 / 共享缓存键 |
 | `core` | `option` / `result` / `format` | `okOr`/`map`/`andThen`/`unwrapOr`/`ok`/`err`、`FormatSink`/`Format`/`Debug` | 错误传播、零中间分配输出 JSON 诊断与 LLVM IR |
+| `core` | `json` | `JsonNumber`（规范 `Int`/`Uint`/`Float`、最短往返浮点输出）、`JsonError`/`JsonPosition`、零分配 `JsonLexer`、`JsonSink`/`JsonWriter` 流式写入器与字符串/数字输出原语 | 无堆环境下的 JSON 校验、转义与流式输出 |
 | `alloc` | `vec` / `string` / `map` / `set` / `box` / `shared` | `Vec`（`at`/`atMut`/`get`/`append`/`sort`/`sortBy`/`clear`/`truncate`）、`Buffer`（`writeU16Le`/`writeU32Le`/`writeU64Le`）、`String`（`withCapacity`/`pushChar`/`pushFormat`/`fromUtf8`/`intoBytes`）、`Map`（`find`/`at`/`atMut`/`keyAt`/`slots`/`swapValues`/`get`）、`Set`（`contains`/`insert`/`remove`/`take`）、`Box`/`Shared` | AST/HIR/MIR 符号表、IR 文本拼装、二进制缓存序列化 |
+| `alloc` | `json` | `JsonValue<A>`、保序 `JsonObject<A>`/`JsonObjectView`（`Text` 零分配查找、延迟哈希索引）、`parseJson`/`parseJsonWith`/`parseJsonIn`/`parseJsonBytes`/`parseJsonPrefix`（`ParseOptions` 控制深度、重复键、数字越界与 BOM）、`toJsonString`/`toJsonStringWith`、`JsonEncode`/`JsonDecode`/`JsonDecoder` | 配置文件、协议与工具输出的通用 DOM 读写与类型化解码 |
 | `std` | `io` | 同步 `print`/`println`/`eprint`/`eprintln`（忽略写入错误）、`writeStdout`/`writeStderr`（直接写入文本并报告写入错误）、`Reader`/`Writer`、同步 `File`、`Stdin.readBlocking`（实现 `Reader`）、异步 `Stdin.read`（通过 `std.task.offload` 在当前执行器阻塞池执行宿主读并返回 buffer）、`IoError`（含 `UnexpectedEof`/`LineTooLong`） | 诊断和协议输出、文件流读写、读取终端或重定向的标准输入 |
 | `std` | `buffered` | 纯 Zeno `BufReader`（`fillBuf` 零拷贝、`consume`、`readExact`、带 `maxBytes` 上限的 UTF-8 `readLine`、`intoInner`）、`BufWriter`（批量写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存读写游标）、`copy` | 批量读写降低系统调用、网络协议解析与序列化的零 IO 单测 |
 | `std` | `fs` / `path` | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`、`createDirAll`/`rename`/`removeFile`/`exists`/`tryExists`/`metadata`/`canonicalize`/`readDir`（稳定字典序）、`PathBuf` | 源码与清单加载、模块路径规范化、`Zeno.lock`/`Zeno.api`/缓存原子发布 |
@@ -74,6 +76,7 @@
 | `std` | `time` | `Duration`、`Instant`、`SystemTime`；`tryNow` 和 `Instant.tryElapsed` 区分读取错误和有效零值，`now`、`elapsed` 保留零值回退 | `--timings` 阶段计时、共享缓存 14 天过期淘汰 |
 | `std` | `thread` / `sync` / `task` | `Mutex`/`MutexGuard`、`Condvar`（`waitTimeout` 接收纳秒）、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`；`Thread.spawn`/`join`；`Executor`/`Scope`/`Task`/`spawn`/`offload`（双 worker 池、单次分配 `TaskCell`、无锁 worker 队列/工作窃取、idle 唤醒与首 poll 内联、节点级等待与安全 WakeSlot Waker、非泛型共享状态的无锁 Scope 完成队列、任务内当前调度器解析） | 同步、共享状态保护与异步任务调度 |
 | `std` | `os` | `Handle.fromFile`、`closeChecked`、`closeBestEffort` | 转移文件句柄所有权；两种关闭方式都消费句柄 |
+| `std` | `json` | `JsonReader<R: Reader>`（有界缓冲、增量定界、支持 JSON Lines）、`readJson`/`readJsonWith`、`writeJson`/`writeJsonWith`、`JsonIoError` | 大文件、管道与协议流的流式 JSON 读写 |
 
 `process.exit(code)` 不返回，不执行 Zeno 析构，也不会触发 Zeno 的 panic 或 OOM 处理；可从自定义 panic 或 OOM 处理器调用。
 

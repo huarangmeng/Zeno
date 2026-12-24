@@ -29,7 +29,8 @@ main.zn (CLI 解析与分发)
 | 文件 | 职责 | 关键导出 |
 | --- | --- | --- |
 | `main.zn` | CLI 参数解析与子命令分发（`check`/`build`/`test`/`api`/`stats`/`cache`/`manifest-check`/`package-check`/`layout-check`/`incremental-check`） | `main` |
-| `diag.zn` | `FileTable`、`Span`、`Diagnostic`、`ErrorCode`、文本/JSON Lines 渲染与稳定排序 | `makeError`, `sortDiagnostics`, `diagnosticToJson` |
+| `diag.zn` | `FileTable`、`Span`、`Diagnostic`、`ErrorCode`、基于标准 `core.json` 的文本/JSON Lines 渲染与稳定排序 | `makeError`, `sortDiagnostics`, `diagnosticToJson` |
+| `jsonOut.zn` | 基于标准 `core.json.JsonWriter` 的编译器 JSON 输出薄封装（统一转义、结构分隔、数字与字符串数组） | `JsonOut` |
 | `toml.zn` | 独立零依赖 TOML 解析器（供 `manifest`/`dependencyGraph`/`cli` 共用） | `parseToml`, `TomlDocument` |
 | `manifest.zn` | `Zeno.toml` 校验（target triple/profile、分配器、panic/oom、`[trust]`） | `parseManifestFile`, `Manifest` |
 | `lex.zn` | UTF-8 词法分析器（字节/行/列位置、字符串插值切分、`//!`/`///` 文档注释） | `lexSource`, `TokenKind` |
@@ -51,8 +52,9 @@ main.zn (CLI 解析与分发)
   - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、默认输出路径与文件读写辅助。
   - `checkState.zn`：`check --changed` 编排（接入 `driver/queryEngine.zn`，零外部 Python 子进程）。
   - `cacheCmd.zn`：`zeno cache status` 与 `zeno cache prune [--max-mb <N>]` 磁盘占用检查与 LRU 清理命令。
-  - `tomlHelpers.zn`：三引号 TOML 预处理、`expected-error` 标记提取与 JSON 组装。
+  - `tomlHelpers.zn`：三引号 TOML 预处理、`expected-error` 标记提取与 JSON 诊断数组组装。
   - `layoutCmd.zn` / `incrementalCmd.zn`：实现 `layout-check` 与 `incremental-check` 结构化检查命令（输出 `schemaVersion: 1` JSON）。
+  - `previewCmd.zn` 的 `edits.json` 解析使用标准 `alloc.json.parseJson`，全部 CLI JSON 输出经 `core.json.JsonWriter` 生成，不再维护手写 JSON 转义或扫描器。
 
 - **`src/parse/`**（门面 `parse.zn`）：
   - `cursor.zn`（`Parser` 状态、优先级表、Arena 写入与错误恢复）、`items.zn`（文件/`use`/顶层项）、`stmts.zn`（块/语句/模式）、`expr.zn`（Pratt 表达式/`await`/闭包/插值/`hole`/`match`/`loop`）、`types.zn`（类型/泛型/注解/`-> [mut] T from`）。

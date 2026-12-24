@@ -2,15 +2,17 @@
 // preview command: isolated patch preflight against a base snapshot.
 // ============================================================================
 
+use alloc.json.{JsonValue, parseJson}
 use core.traits.Ordering
 use std.io.println
 use std.fs.{FileKind, createDirAll, readDir, readToString, removeDirAll, writeText}
 use std.process.Command
 use zeno.cli.options.{
-    CliOptions, DiagnosticFormat, appendDiagnostics, appendQuotedText, cloneFileTable,
+    CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable,
     defaultCliOptions, formatPublicApi, readTextFile, usageError,
 }
-use zeno.cli.tomlHelpers.appendDiagnosticsJsonArray
+use zeno.cli.tomlHelpers.appendDiagnosticsJson
+use zeno.jsonOut.JsonOut
 use zeno.diag.{
     Diagnostic, ErrorCode, FileId, FileTable, Severity, hasErrorDiagnostic, makeError, sortDiagnostics,
 }
@@ -46,312 +48,54 @@ struct EditsDocument {
     error: String
 }
 
-fun jsonHexValue(byte: U8) -> U32 {
-    if byte >= 48 && byte <= 57 {
-        return (byte - 48) as U32
+fun parseEditValue(value: JsonValue) -> Option<PatchEditRecord> {
+    let obj = match value.asObject() {
+        Some(view) => view,
+        None => return None,
     }
-    if byte >= 65 && byte <= 70 {
-        return (byte - 65 + 10) as U32
+    var edit = PatchEditRecord {
+        path: String.empty(),
+        startByte: 0,
+        endByte: 0,
+        replacement: String.empty(),
     }
-    if byte >= 97 && byte <= 102 {
-        return (byte - 97 + 10) as U32
+    match obj.indexOf("path") {
+        Some(index) => {
+            match obj.at(index).asString() {
+                Some(text) => { edit.path = String.from(text) }
+                None => return None
+            }
+        }
+        None => {}
     }
-    return 16
-}
-
-struct JsonScan {
-    source: String
-    pos: USize
-    failed: Bool
-}
-
-impl JsonScan {
-    fun skipWhitespace(mut self) {
-        while self.pos < self.source.len() {
-            let b = self.source.view().byteAt(self.pos)
-            if b == 32 || b == 9 || b == 10 || b == 13 {
-                self.pos += 1
-            } else {
-                break
+    match obj.indexOf("startByte") {
+        Some(index) => {
+            match obj.at(index).asU64() {
+                Some(value) => { edit.startByte = value as USize }
+                None => return None
             }
         }
+        None => {}
     }
-
-    fun expectChar(mut self, expected: U8) -> Bool {
-        self.skipWhitespace()
-        if self.pos >= self.source.len() || self.source.view().byteAt(self.pos) != expected {
-            self.failed = true
-            return false
+    match obj.indexOf("endByte") {
+        Some(index) => {
+            match obj.at(index).asU64() {
+                Some(value) => { edit.endByte = value as USize }
+                None => return None
+            }
         }
-        self.pos += 1
-        return true
+        None => {}
     }
-
-    fun parseString(mut self) -> String {
-        var out = String.withCapacity(32)
-        self.skipWhitespace()
-        if self.pos >= self.source.len() || self.source.view().byteAt(self.pos) != 34 {
-            self.failed = true
-            return move out
-        }
-        self.pos += 1
-        var segStart = self.pos
-        while self.pos < self.source.len() {
-            let b = self.source.view().byteAt(self.pos)
-            if b == 34 {
-                if self.pos > segStart {
-                    out.push(self.source.view().slice(segStart, self.pos))
-                }
-                self.pos += 1
-                return move out
+    match obj.indexOf("replacement") {
+        Some(index) => {
+            match obj.at(index).asString() {
+                Some(text) => { edit.replacement = String.from(text) }
+                None => return None
             }
-            if b == 92 {
-                if self.pos > segStart {
-                    out.push(self.source.view().slice(segStart, self.pos))
-                }
-                self.pos += 1
-                if self.pos >= self.source.len() {
-                    self.failed = true
-                    return move out
-                }
-                let esc = self.source.view().byteAt(self.pos)
-                if esc == 34 {
-                    out.pushChar('"')
-                } else if esc == 92 {
-                    out.pushChar('\\')
-                } else if esc == 47 {
-                    out.pushChar('/')
-                } else if esc == 98 {
-                    out.pushChar(Char.fromU32(8).unwrapOr('?'))
-                } else if esc == 102 {
-                    out.pushChar(Char.fromU32(12).unwrapOr('?'))
-                } else if esc == 110 {
-                    out.pushChar('\n')
-                } else if esc == 114 {
-                    out.pushChar('\r')
-                } else if esc == 116 {
-                    out.pushChar('\t')
-                } else if esc == 117 {
-                    if self.pos + 4 >= self.source.len() {
-                        self.failed = true
-                        return move out
-                    }
-                    var code: U32 = 0
-                    var digit: USize = 1
-                    while digit < 5 {
-                        let hv = jsonHexValue(self.source.view().byteAt(self.pos + digit))
-                        if hv == 16 {
-                            self.failed = true
-                            return move out
-                        }
-                        code = (code << 4) | hv
-                        digit += 1
-                    }
-                    out.pushChar(Char.fromU32(code).unwrapOr('?'))
-                    self.pos += 4
-                } else {
-                    self.failed = true
-                    return move out
-                }
-                self.pos += 1
-                segStart = self.pos
-                continue
-            }
-            self.pos += 1
         }
-        self.failed = true
-        return move out
+        None => {}
     }
-
-    fun parseUnsigned(mut self) -> USize {
-        self.skipWhitespace()
-        if self.pos >= self.source.len() {
-            self.failed = true
-            return 0
-        }
-        var value: USize = 0
-        var digits: USize = 0
-        while self.pos < self.source.len() {
-            let b = self.source.view().byteAt(self.pos)
-            if b < 48 || b > 57 {
-                break
-            }
-            value = value * 10 + ((b - 48) as USize)
-            self.pos += 1
-            digits += 1
-        }
-        if digits == 0 {
-            self.failed = true
-        }
-        return value
-    }
-
-    fun skipValue(mut self, depth: USize) {
-        if depth > 32 || self.failed {
-            self.failed = true
-            return
-        }
-        self.skipWhitespace()
-        if self.pos >= self.source.len() {
-            self.failed = true
-            return
-        }
-        let b = self.source.view().byteAt(self.pos)
-        if b == 34 {
-            let ignored = self.parseString()
-            return
-        }
-        if b == 123 {
-            self.pos += 1
-            self.skipWhitespace()
-            if self.pos < self.source.len() && self.source.view().byteAt(self.pos) == 125 {
-                self.pos += 1
-                return
-            }
-            while !self.failed {
-                let key = self.parseString()
-                if !self.expectChar(58) {
-                    return
-                }
-                self.skipValue(depth + 1)
-                self.skipWhitespace()
-                if self.pos >= self.source.len() {
-                    self.failed = true
-                    return
-                }
-                let c = self.source.view().byteAt(self.pos)
-                if c == 44 {
-                    self.pos += 1
-                    continue
-                }
-                if c == 125 {
-                    self.pos += 1
-                    return
-                }
-                self.failed = true
-                return
-            }
-            return
-        }
-        if b == 91 {
-            self.pos += 1
-            self.skipWhitespace()
-            if self.pos < self.source.len() && self.source.view().byteAt(self.pos) == 93 {
-                self.pos += 1
-                return
-            }
-            while !self.failed {
-                self.skipValue(depth + 1)
-                self.skipWhitespace()
-                if self.pos >= self.source.len() {
-                    self.failed = true
-                    return
-                }
-                let c = self.source.view().byteAt(self.pos)
-                if c == 44 {
-                    self.pos += 1
-                    continue
-                }
-                if c == 93 {
-                    self.pos += 1
-                    return
-                }
-                self.failed = true
-                return
-            }
-            return
-        }
-        // Number, true, false, null.
-        while self.pos < self.source.len() {
-            let c = self.source.view().byteAt(self.pos)
-            if c == 44 || c == 93 || c == 125 || c == 32 || c == 9 || c == 10 || c == 13 {
-                break
-            }
-            self.pos += 1
-        }
-    }
-
-    fun parseEdit(mut self) -> PatchEditRecord {
-        var edit = PatchEditRecord {
-            path: String.empty(),
-            startByte: 0,
-            endByte: 0,
-            replacement: String.empty(),
-        }
-        if !self.expectChar(123) {
-            return move edit
-        }
-        self.skipWhitespace()
-        if self.pos < self.source.len() && self.source.view().byteAt(self.pos) == 125 {
-            self.pos += 1
-            return move edit
-        }
-        while !self.failed {
-            let key = self.parseString()
-            if !self.expectChar(58) {
-                return move edit
-            }
-            if key.view() == "path" {
-                edit.path = self.parseString()
-            } else if key.view() == "startByte" {
-                edit.startByte = self.parseUnsigned()
-            } else if key.view() == "endByte" {
-                edit.endByte = self.parseUnsigned()
-            } else if key.view() == "replacement" {
-                edit.replacement = self.parseString()
-            } else {
-                self.skipValue(1)
-            }
-            self.skipWhitespace()
-            if self.pos >= self.source.len() {
-                self.failed = true
-                return move edit
-            }
-            let c = self.source.view().byteAt(self.pos)
-            if c == 44 {
-                self.pos += 1
-                continue
-            }
-            if c == 125 {
-                self.pos += 1
-                return move edit
-            }
-            self.failed = true
-            return move edit
-        }
-        return move edit
-    }
-
-    fun parseEditsArray(mut self, mut edits: Vec<PatchEditRecord>) {
-        if !self.expectChar(91) {
-            return
-        }
-        self.skipWhitespace()
-        if self.pos < self.source.len() && self.source.view().byteAt(self.pos) == 93 {
-            self.pos += 1
-            return
-        }
-        while !self.failed {
-            let edit = self.parseEdit()
-            edits.push(move edit)
-            self.skipWhitespace()
-            if self.pos >= self.source.len() {
-                self.failed = true
-                return
-            }
-            let c = self.source.view().byteAt(self.pos)
-            if c == 44 {
-                self.pos += 1
-                continue
-            }
-            if c == 93 {
-                self.pos += 1
-                return
-            }
-            self.failed = true
-            return
-        }
-    }
+    return Some(move edit)
 }
 
 pub fun parseEditsDocument(text: Text) -> EditsDocument {
@@ -362,55 +106,61 @@ pub fun parseEditsDocument(text: Text) -> EditsDocument {
         valid: true,
         error: String.empty(),
     }
-    var scan = JsonScan {
-        source: String.from(text),
-        pos: 0,
-        failed: false,
-    }
-    scan.skipWhitespace()
-    if !scan.expectChar(123) {
-        doc.valid = false
-        doc.error = String.from("edits document must be a JSON object")
-        return move doc
-    }
-    scan.skipWhitespace()
-    if scan.pos < scan.source.len() && scan.source.view().byteAt(scan.pos) == 125 {
-        scan.pos += 1
-    } else {
-        while !scan.failed {
-            let key = scan.parseString()
-            if !scan.expectChar(58) {
-                break
-            }
-            if key.view() == "baseSnapshotId" {
-                doc.baseSnapshotId = scan.parseString()
-                doc.hasBase = true
-            } else if key.view() == "edits" {
-                scan.parseEditsArray(mut doc.edits)
-            } else {
-                scan.skipValue(1)
-            }
-            scan.skipWhitespace()
-            if scan.pos >= scan.source.len() {
-                scan.failed = true
-                break
-            }
-            let c = scan.source.view().byteAt(scan.pos)
-            if c == 44 {
-                scan.pos += 1
-                continue
-            }
-            if c == 125 {
-                scan.pos += 1
-                break
-            }
-            scan.failed = true
-            break
+    let root: JsonValue = match parseJson(text) {
+        Ok(value) => move value,
+        Err(_) => {
+            doc.valid = false
+            doc.error = String.from("invalid edits JSON")
+            return move doc
         }
     }
-    if scan.failed {
-        doc.valid = false
-        doc.error = String.from("invalid edits JSON")
+    let obj = match root.asObject() {
+        Some(view) => view,
+        None => {
+            doc.valid = false
+            doc.error = String.from("edits document must be a JSON object")
+            return move doc
+        }
+    }
+    match obj.indexOf("baseSnapshotId") {
+        Some(index) => {
+            match obj.at(index).asString() {
+                Some(value) => {
+                    doc.baseSnapshotId = String.from(value)
+                    doc.hasBase = true
+                }
+                None => {
+                    doc.valid = false
+                    doc.error = String.from("invalid edits JSON")
+                    return move doc
+                }
+            }
+        }
+        None => {}
+    }
+    match obj.indexOf("edits") {
+        Some(index) => {
+            match obj.at(index).asArray() {
+                Some(items) => {
+                    for i in 0..items.len() {
+                        match parseEditValue(items.at(i)) {
+                            Some(edit) => doc.edits.push(move edit)
+                            None => {
+                                doc.valid = false
+                                doc.error = String.from("invalid edits JSON")
+                                return move doc
+                            }
+                        }
+                    }
+                }
+                None => {
+                    doc.valid = false
+                    doc.error = String.from("invalid edits JSON")
+                    return move doc
+                }
+            }
+        }
+        None => {}
     }
     return move doc
 }
@@ -1167,98 +917,74 @@ fun analyzeImpact(
 // JSON output.
 // ============================================================================
 
-fun appendApiChangesJson(mut out: String, changes: Vec<ApiChange>) {
-    out.pushChar('[')
+fun appendApiChangesJson(mut out: JsonOut, changes: Vec<ApiChange>) {
+    out.beginArray()
     for i in 0..changes.len() {
-        if i != 0 {
-            out.pushChar(',')
-        }
         let item = changes.at(i)
-        out.push("{{\"symbol\":")
-        appendQuotedText(mut out, item.symbol.view())
-        out.push(",\"change\":")
-        appendQuotedText(mut out, item.change.view())
-        out.push(",\"fields\":")
-        appendQuotedText(mut out, item.fields.view())
-        out.push(",\"before\":")
-        appendQuotedText(mut out, item.before.view())
-        out.push(",\"after\":")
-        appendQuotedText(mut out, item.after.view())
-        out.pushChar('}')
+        out.beginObject()
+        out.putString("symbol", item.symbol.view())
+        out.putString("change", item.change.view())
+        out.putString("fields", item.fields.view())
+        out.putString("before", item.before.view())
+        out.putString("after", item.after.view())
+        out.endObject()
     }
-    out.pushChar(']')
+    out.endArray()
 }
 
-fun appendAffectedJson(mut out: String, items: Vec<AffectedCaller>, files: FileTable) {
-    out.pushChar('[')
+fun appendAffectedJson(mut out: JsonOut, items: Vec<AffectedCaller>, files: FileTable) {
+    out.beginArray()
     for i in 0..items.len() {
-        if i != 0 {
-            out.pushChar(',')
-        }
         let item = items.at(i)
-        out.push("{{\"symbol\":")
-        appendQuotedText(mut out, item.symbol.view())
-        out.push(",\"reason\":")
-        appendQuotedText(mut out, item.reason.view())
-        out.push(",\"file\":")
-        appendQuotedText(mut out, files.path(item.file))
-        out.push(",\"startByte\":")
-        out.pushFormat(item.startByte)
-        out.push(",\"endByte\":")
-        out.pushFormat(item.endByte)
-        out.pushChar('}')
+        out.beginObject()
+        out.putString("symbol", item.symbol.view())
+        out.putString("reason", item.reason.view())
+        out.putString("file", files.path(item.file))
+        out.putU64("startByte", item.startByte as U64)
+        out.putU64("endByte", item.endByte as U64)
+        out.endObject()
     }
-    out.pushChar(']')
+    out.endArray()
 }
 
-fun appendTestsJson(mut out: String, items: Vec<TestSuggestion>, files: FileTable) {
-    out.pushChar('[')
+fun appendTestsJson(mut out: JsonOut, items: Vec<TestSuggestion>, files: FileTable) {
+    out.beginArray()
     for i in 0..items.len() {
-        if i != 0 {
-            out.pushChar(',')
-        }
         let item = items.at(i)
-        out.push("{{\"name\":")
-        appendQuotedText(mut out, item.entry.name.view())
-        out.push(",\"module\":")
-        appendQuotedText(mut out, item.entry.modulePath.view())
-        out.push(",\"file\":")
-        appendQuotedText(mut out, files.path(item.entry.span.file))
-        out.push(",\"startByte\":")
-        out.pushFormat(item.entry.span.begin.byte)
-        out.push(",\"endByte\":")
-        out.pushFormat(item.entry.span.end.byte)
-        out.push(",\"reason\":")
-        appendQuotedText(mut out, item.reason.view())
-        out.push(",\"status\":")
-        appendQuotedText(mut out, item.status.view())
-        out.pushChar('}')
+        out.beginObject()
+        out.putString("name", item.entry.name.view())
+        out.putString("module", item.entry.modulePath.view())
+        out.putString("file", files.path(item.entry.span.file))
+        out.putU64("startByte", item.entry.span.begin.byte as U64)
+        out.putU64("endByte", item.entry.span.end.byte as U64)
+        out.putString("reason", item.reason.view())
+        out.putString("status", item.status.view())
+        out.endObject()
     }
-    out.pushChar(']')
-}
-
-fun appendStringArrayJson(mut out: String, values: Vec<String>) {
-    out.pushChar('[')
-    for i in 0..values.len() {
-        if i != 0 {
-            out.pushChar(',')
-        }
-        appendQuotedText(mut out, values.at(i).view())
-    }
-    out.pushChar(']')
+    out.endArray()
 }
 
 fun emitRejected(
     format: DiagnosticFormat, baseSnapshotId: Text, message: Text,
 ) -> I32 {
     if format == DiagnosticFormat.Json {
-        var out = String.withCapacity(256)
-        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-preview\",\"ok\":false,\"status\":\"rejected\",\"baseSnapshotId\":")
-        appendQuotedText(mut out, baseSnapshotId)
-        out.push(",\"message\":")
-        appendQuotedText(mut out, message)
-        out.push(",\"apiChanges\":[],\"affected\":[],\"tests\":[],\"unknowns\":[],\"checks\":{{}}}}")
-        println(out.view())
+        var out = JsonOut.compact(256)
+        out.beginObject()
+        out.putU64("schemaVersion", 1)
+        out.putString("tool", "zeno-preview")
+        out.putBool("ok", false)
+        out.putString("status", "rejected")
+        out.putString("baseSnapshotId", baseSnapshotId)
+        out.putString("message", message)
+        out.putStringArray("apiChanges", Vec::<String>.withCapacity(0))
+        out.putStringArray("affected", Vec::<String>.withCapacity(0))
+        out.putStringArray("tests", Vec::<String>.withCapacity(0))
+        out.putStringArray("unknowns", Vec::<String>.withCapacity(0))
+        out.field("checks")
+        out.beginObject()
+        out.endObject()
+        out.endObject()
+        println(out.finish().view())
     } else {
         println(message)
     }
@@ -1556,21 +1282,48 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         var failureUnknowns = Vec::<String>.withCapacity(2)
         failureUnknowns.push(String.from("candidate failed to resolve; public API differences and affected callers were not computed"))
         if format == DiagnosticFormat.Json {
-            var out = String.withCapacity(768)
-            out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-preview\",\"status\":\"failed\",\"ok\":false,\"baseSnapshotId\":")
-            appendQuotedText(mut out, baseSnapshotId.view())
-            out.push(",\"candidateSnapshotId\":\"\",\"changedModules\":[],\"apiChanges\":[],\"affected\":[],\"tests\":[],\"checks\":{{\"base\":{{\"ok\":")
-            out.push(if !hasErrorDiagnostic(baseDiagnostics) { "true" } else { "false" })
-            out.push(",\"diagnostics\":")
-            appendDiagnosticsJsonArray(mut out, baseDiagnostics, baseFiles)
-            out.push("}},\"candidate\":{{\"ok\":false,\"diagnostics\":")
-            appendDiagnosticsJsonArray(mut out, candDiagnostics, candidateFiles)
-            out.push("}},\"publicApi\":{{\"ok\":true,\"code\":null,\"message\":\"\"}},\"tests\":{{\"ok\":true}}}},\"unknowns\":")
-            appendStringArrayJson(mut out, failureUnknowns)
-            out.push(",\"diagnostics\":")
-            appendDiagnosticsJsonArray(mut out, candDiagnostics, candidateFiles)
-            out.pushChar('}')
-            println(out.view())
+            var out = JsonOut.compact(768)
+            out.beginObject()
+            out.putU64("schemaVersion", 1)
+            out.putString("tool", "zeno-preview")
+            out.putString("status", "failed")
+            out.putBool("ok", false)
+            out.putString("baseSnapshotId", baseSnapshotId.view())
+            out.putString("candidateSnapshotId", "")
+            out.putStringArray("changedModules", Vec::<String>.withCapacity(0))
+            out.putStringArray("apiChanges", Vec::<String>.withCapacity(0))
+            out.putStringArray("affected", Vec::<String>.withCapacity(0))
+            out.putStringArray("tests", Vec::<String>.withCapacity(0))
+            out.field("checks")
+            out.beginObject()
+            out.field("base")
+            out.beginObject()
+            out.putBool("ok", !hasErrorDiagnostic(baseDiagnostics))
+            out.field("diagnostics")
+            appendDiagnosticsJson(mut out, baseDiagnostics, baseFiles)
+            out.endObject()
+            out.field("candidate")
+            out.beginObject()
+            out.putBool("ok", false)
+            out.field("diagnostics")
+            appendDiagnosticsJson(mut out, candDiagnostics, candidateFiles)
+            out.endObject()
+            out.field("publicApi")
+            out.beginObject()
+            out.putBool("ok", true)
+            out.putNull("code")
+            out.putString("message", "")
+            out.endObject()
+            out.field("tests")
+            out.beginObject()
+            out.putBool("ok", true)
+            out.endObject()
+            out.endObject()
+            out.putStringArray("unknowns", failureUnknowns)
+            out.field("diagnostics")
+            appendDiagnosticsJson(mut out, candDiagnostics, candidateFiles)
+            out.endObject()
+            println(out.finish().view())
         } else {
             println("candidate failed to resolve")
         }
@@ -1640,49 +1393,55 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     }
     let exitCode = if finalOk { 0 } else { 1 }
     if format == DiagnosticFormat.Json {
-        var out = String.withCapacity(1024)
-        out.push("{{\"schemaVersion\":1,\"tool\":\"zeno-preview\",\"status\":")
-        appendQuotedText(mut out, if finalOk { "ok" } else { "failed" })
-        out.push(",\"ok\":")
-        out.push(if finalOk { "true" } else { "false" })
-        out.push(",\"baseSnapshotId\":")
-        appendQuotedText(mut out, baseSnapshotId.view())
-        out.push(",\"candidateSnapshotId\":")
-        appendQuotedText(mut out, candSnapshotId.view())
-        out.push(",\"changedModules\":")
-        appendStringArrayJson(mut out, changedModulePaths)
-        out.push(",\"apiChanges\":")
+        var out = JsonOut.compact(1024)
+        out.beginObject()
+        out.putU64("schemaVersion", 1)
+        out.putString("tool", "zeno-preview")
+        out.putString("status", if finalOk { "ok" } else { "failed" })
+        out.putBool("ok", finalOk)
+        out.putString("baseSnapshotId", baseSnapshotId.view())
+        out.putString("candidateSnapshotId", candSnapshotId.view())
+        out.putStringArray("changedModules", changedModulePaths)
+        out.field("apiChanges")
         appendApiChangesJson(mut out, apiChanges)
-        out.push(",\"affected\":")
+        out.field("affected")
         appendAffectedJson(mut out, impact.affected, candFiles)
-        out.push(",\"tests\":")
+        out.field("tests")
         appendTestsJson(mut out, impact.tests, candFiles)
-        out.push(",\"checks\":{{\"base\":{{\"ok\":")
-        out.push(if baseOk { "true" } else { "false" })
-        out.push(",\"diagnostics\":")
-        appendDiagnosticsJsonArray(mut out, baseDiagnostics, baseFiles)
-        out.push("}},\"candidate\":{{\"ok\":")
-        out.push(if !hasErrorDiagnostic(candDiagnostics) { "true" } else { "false" })
-        out.push(",\"diagnostics\":")
-        appendDiagnosticsJsonArray(mut out, candDiagnostics, candFiles)
-        out.push("}},\"publicApi\":{{\"ok\":")
-        out.push(if publicApiCheckOk { "true" } else { "false" })
-        out.push(",\"code\":")
+        out.field("checks")
+        out.beginObject()
+        out.field("base")
+        out.beginObject()
+        out.putBool("ok", baseOk)
+        out.field("diagnostics")
+        appendDiagnosticsJson(mut out, baseDiagnostics, baseFiles)
+        out.endObject()
+        out.field("candidate")
+        out.beginObject()
+        out.putBool("ok", !hasErrorDiagnostic(candDiagnostics))
+        out.field("diagnostics")
+        appendDiagnosticsJson(mut out, candDiagnostics, candFiles)
+        out.endObject()
+        out.field("publicApi")
+        out.beginObject()
+        out.putBool("ok", publicApiCheckOk)
         if publicApiCheckOk {
-            out.push("null")
+            out.putNull("code")
         } else {
-            appendQuotedText(mut out, "E0312")
+            out.putString("code", "E0312")
         }
-        out.push(",\"message\":")
-        appendQuotedText(mut out, publicApiCheckMessage.view())
-        out.push("}},\"tests\":{{\"ok\":")
-        out.push(if affectedTestsPassed { "true" } else { "false" })
-        out.push("}}}},\"unknowns\":")
-        appendStringArrayJson(mut out, impact.unknowns)
-        out.push(",\"diagnostics\":")
-        appendDiagnosticsJsonArray(mut out, candDiagnostics, candFiles)
-        out.pushChar('}')
-        println(out.view())
+        out.putString("message", publicApiCheckMessage.view())
+        out.endObject()
+        out.field("tests")
+        out.beginObject()
+        out.putBool("ok", affectedTestsPassed)
+        out.endObject()
+        out.endObject()
+        out.putStringArray("unknowns", impact.unknowns)
+        out.field("diagnostics")
+        appendDiagnosticsJson(mut out, candDiagnostics, candFiles)
+        out.endObject()
+        println(out.finish().view())
     } else {
         var summaryLine = String.from("preview: ")
         summaryLine.push(if finalOk { "ok" } else { "failed" })

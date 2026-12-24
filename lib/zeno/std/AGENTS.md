@@ -2,7 +2,7 @@
 
 `std`（`Zeno.toml`：`profile = "hosted"`, `dependencies.alloc = "builtin"`, `allocator.default = true`, `panic.strategy = "abort"`, `trust.ffi = true`, `trust.threadSafety = true`）仅对 `hosted` 目标开放，提供同步 IO、文件系统、路径、环境、子进程、时间、线程、同步原语与任务运行时。
 
-## 模块清单（11 个 `.zn` 文件）
+## 模块清单（12 个 `.zn` 文件）
 
 | 文件 | 实现形态 | 核心导出与后端映射 |
 | --- | --- | --- |
@@ -17,6 +17,7 @@
 | `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar`、`Once` 复用宿主同步 ABI；析构由后端生成。`Atomic<U64>` 降级为顺序一致的原子指令。 |
 | `src/task.zn` | 混合 | 单一任务模型；`Executor`/`Task`/`Scope`/自由函数 `spawn`/`offload` 由纯 Zeno 实现（双 worker 池、单次分配 `TaskCell`、每任务原子状态、非泛型 `ScopeCompletionState` + chunked slot arena + 无锁 MPSC 完成队列、静默点复用、安全代际 Waker token 的 waiter 注册、任务内当前调度器解析），并调用 `runtime.task.*` 导出接口。 |
 | `src/os.zn` | 标准库实现 | `Handle.fromFile` 转移文件句柄所有权；`closeChecked` 和 `closeBestEffort` 均消费句柄。 |
+| `src/json.zn` | **纯 Zeno** | `JsonReader<R: Reader>`（有界缓冲、增量定界并解析空白分隔的 JSON 值，不加载整份输入）、`readJson`/`readJsonWith`、`writeJson`/`writeJsonWith`（经 `BufWriter` 流式输出并交还原 writer）与 `JsonIoError`。 |
 
 ## 修改注意点
 

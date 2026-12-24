@@ -1,0 +1,1581 @@
+//! Owned JSON values, ordered objects, parsing, and serialization.
+//!
+//! `JsonValue<A>` embeds arrays and objects in place, is generic over the allocator,
+//! and serializes through the allocation-free [JsonSink] stream. Parsing validates
+//! RFC 8259 strictly and reports byte offset plus 1-based line/column positions.
+
+use core.alloc.{Allocator, GlobalAllocator}
+use core.char.parseF64
+use core.format.{Debug, Format, FormatError, FormatSink}
+use core.json.{
+    JsonError, JsonErrorKind, JsonNumber, JsonNumberError, JsonPosition, JsonSink, JsonWriteError,
+    JsonWriter, WriteOptions, writeJsonNumber, writeJsonString,
+}
+use core.mem.replace
+use core.slice.{Bytes, Slice, Text, validateUtf8}
+use core.traits.{Clone, Eq, Hash}
+use alloc.string.String
+use alloc.vec.Vec
+
+/// Policy applied when an object literal repeats a member name.
+@Derive(Eq, Debug)
+pub copy enum DuplicateKeyPolicy {
+    LastWins
+    FirstWins
+    Reject
+}
+
+/// Policy applied when an integer literal does not fit the canonical integer range.
+@Derive(Eq, Debug)
+pub copy enum NumberOverflowPolicy {
+    Reject
+    Approximate
+}
+
+/// Parser limits and policies.
+@Derive(Eq, Debug)
+pub copy struct ParseOptions {
+    pub maxDepth: USize
+    pub duplicateKeys: DuplicateKeyPolicy
+    pub numberOverflow: NumberOverflowPolicy
+    pub allowBom: Bool
+}
+
+impl ParseOptions {
+    /// Returns the default strict options.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun default() -> ParseOptions {
+        return ParseOptions {
+            maxDepth: 128,
+            duplicateKeys: DuplicateKeyPolicy.LastWins,
+            numberOverflow: NumberOverflowPolicy.Reject,
+            allowBom: false,
+        }
+    }
+}
+
+/// Kind tag for [JsonValue] inspection without matching.
+@Derive(Eq, Debug)
+pub copy enum JsonKind {
+    Null
+    Bool
+    Number
+    String
+    Array
+    Object
+}
+
+/// Error produced by consuming JSON value conversions and typed decoding.
+@Derive(Eq, Debug)
+pub copy enum JsonDecodeError {
+    TypeMismatch
+    NumberOutOfRange
+    MissingField
+    UnknownField
+}
+
+const indexThreshold: USize = 8
+
+fun mixJsonHash(value: U64) -> U64 {
+    var mixed = value
+    mixed = mixed ^ (mixed >> 30)
+    mixed = mixed *% 0xbf58476d1ce4e5b9
+    mixed = mixed ^ (mixed >> 27)
+    mixed = mixed *% 0x94d049bb133111eb
+    return mixed ^ (mixed >> 31)
+}
+
+/// One object member. Keys are borrowed as [Text] during lookup.
+pub struct JsonMember<A: Allocator + Copy = GlobalAllocator> {
+    pub key: String<A>
+    pub value: JsonValue<A>
+}
+
+fun lookupMember<A: Allocator + Copy>(
+    entries: Slice<JsonMember<A>>,
+    slots: Slice<U32>,
+    key: Text,
+) -> Option<USize> {
+    let length = entries.len()
+    if length == 0 {
+        return None
+    }
+    let slotCount = slots.len()
+    if slotCount == 0 {
+        var i: USize = 0
+        while i < length {
+            if entries.at(i).key.view() == key {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+    let mask = slotCount - 1
+    var position = (mixJsonHash(key.hash()) as USize) & mask
+    loop {
+        let slot = slots.at(position)
+        if slot == 0 {
+            return None
+        }
+        let index = (slot as USize) - 1
+        if entries.at(index).key.view() == key {
+            return Some(index)
+        }
+        position = (position + 1) & mask
+    }
+    return None
+}
+
+/// Ordered JSON object with zero-allocation [Text] lookup and a lazy hash index.
+pub struct JsonObject<A: Allocator + Copy = GlobalAllocator> {
+    entries: Vec<JsonMember<A>, A>
+    slots: Vec<U32, A>
+}
+
+impl JsonObject {
+    /// Creates an empty default-allocated object without allocating.
+    @NoAlloc @NoPanic @Total
+    pub fun empty() -> JsonObject {
+        return JsonObject::<GlobalAllocator>.emptyIn(GlobalAllocator {})
+    }
+
+    /// Creates an empty default-allocated object with space for `capacity` members.
+    pub fun withCapacity(capacity: USize) -> JsonObject {
+        return JsonObject::<GlobalAllocator>.withCapacityIn(capacity, GlobalAllocator {})
+    }
+}
+
+impl<A: Allocator + Copy> JsonObject<A> {
+    /// Creates an empty object backed by `allocator`.
+    @NoAlloc @NoPanic @Total
+    pub fun emptyIn(allocator: A) -> JsonObject<A> {
+        return JsonObject {
+            entries: Vec::<JsonMember<A>, A>.emptyIn(allocator),
+            slots: Vec::<U32, A>.emptyIn(allocator),
+        }
+    }
+
+    /// Creates an empty object backed by `allocator` with space for `capacity` members.
+    pub fun withCapacityIn(capacity: USize, allocator: A) -> JsonObject<A> {
+        return JsonObject {
+            entries: Vec::<JsonMember<A>, A>.withCapacityIn(capacity, allocator),
+            slots: Vec::<U32, A>.emptyIn(allocator),
+        }
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun len(self) -> USize {
+        return self.entries.len()
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun isEmpty(self) -> Bool {
+        return self.entries.len() == 0
+    }
+
+    /// Returns a read-only view borrowing this object.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun view(self) -> JsonObjectView<A> {
+        return JsonObjectView::<A> { entries: self.entries.view(), slots: self.slots.view() }
+    }
+
+    /// Returns the index of `key`, or `None`. Small objects scan linearly; larger
+    /// objects use the hash index. Average complexity: O(1).
+    @Pure @NoAlloc
+    pub fun indexOf(self, key: Text) -> Option<USize> {
+        return lookupMember::<A>(self.entries.view(), self.slots.view(), key)
+    }
+
+    /// Returns `true` if `key` is present.
+    @Pure @NoAlloc
+    pub fun containsKey(self, key: Text) -> Bool {
+        return self.indexOf(key).isSome()
+    }
+
+    /// Returns a shared borrow of the member value at `index`.
+    @Pure @NoAlloc @NoPanic
+    @Requires(index < self.len())
+    pub fun at(self, index: USize) -> JsonValue<A> from self {
+        return self.entries.at(index).value
+    }
+
+    /// Returns a unique mutable borrow of the member value at `index`.
+    @NoAlloc @NoPanic
+    @Requires(index < self.len())
+    pub fun atMut(mut self, index: USize) -> mut JsonValue<A> from self {
+        var entry = self.entries.atMut(index)
+        return mut entry.value
+    }
+
+    /// Returns the key text at `index`.
+    @Pure @NoAlloc
+    @Requires(index < self.len())
+    pub fun keyAt(self, index: USize) -> Text from self {
+        return self.entries.at(index).key.view()
+    }
+
+    /// Returns a read-only slice over members in insertion order.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun entries(self) -> Slice<JsonMember<A>> {
+        return self.entries.view()
+    }
+
+    @NoAlloc
+    fun insertIntoIndex(mut self, entryIndex: USize) {
+        let slotCount = self.slots.len()
+        if slotCount == 0 {
+            return
+        }
+        let mask = slotCount - 1
+        let hash = mixJsonHash(self.entries.at(entryIndex).key.view().hash())
+        var position = (hash as USize) & mask
+        loop {
+            let slot = self.slots.at(position)
+            if slot == 0 {
+                var target = self.slots.atMut(position)
+                target = U32.truncate(entryIndex + 1)
+                return
+            }
+            position = (position + 1) & mask
+        }
+    }
+
+    fun buildIndex(mut self, capacity: USize) {
+        var slots = Vec::<U32, A>.withCapacityIn(capacity, self.entries.copyAllocator())
+        var i: USize = 0
+        while i < capacity {
+            slots.push(0)
+            i += 1
+        }
+        self.slots = move slots
+        var entryIndex: USize = 0
+        while entryIndex < self.entries.len() {
+            self.insertIntoIndex(entryIndex)
+            entryIndex += 1
+        }
+    }
+
+    @NoAlloc
+    fun updateIndexAfterAppend(mut self) {
+        let length = self.entries.len()
+        if self.slots.len() == 0 {
+            if length > indexThreshold {
+                self.buildIndex(32)
+            }
+            return
+        }
+        if length * 2 > self.slots.len() {
+            self.buildIndex(self.slots.len() * 2)
+            return
+        }
+        self.insertIntoIndex(length - 1)
+    }
+
+    /// Inserts or replaces a member. Existing keys keep their position and return the old value.
+    pub fun insert(mut self, move key: String<A>, move value: JsonValue<A>) -> Option<JsonValue<A>> {
+        match self.indexOf(key.view()) {
+            Some(index) => {
+                var entry = self.entries.atMut(index)
+                return Some(replace(mut entry.value, move value))
+            }
+            None => {}
+        }
+        self.entries.push(JsonMember::<A> { key: move key, value: move value })
+        self.updateIndexAfterAppend()
+        return None
+    }
+
+    /// Inserts or replaces a member, copying `key` only when it is new.
+    pub fun set(mut self, key: Text, move value: JsonValue<A>) -> Option<JsonValue<A>> {
+        match self.indexOf(key) {
+            Some(index) => {
+                var entry = self.entries.atMut(index)
+                return Some(replace(mut entry.value, move value))
+            }
+            None => {}
+        }
+        let allocator = self.entries.copyAllocator()
+        let ownedKey = String::<A>.fromIn(key, allocator)
+        self.entries.push(JsonMember::<A> { key: move ownedKey, value: move value })
+        self.updateIndexAfterAppend()
+        return None
+    }
+
+    /// Removes the member at `index`, preserving the order of remaining members.
+    @Requires(index < self.len())
+    pub fun removeAt(mut self, index: USize) -> (String<A>, JsonValue<A>) {
+        let removed = self.entries.removeAt(index)
+        if self.slots.len() != 0 {
+            let capacity = self.slots.len()
+            self.buildIndex(capacity)
+        }
+        return (move removed.key, move removed.value)
+    }
+
+    /// Removes the member matching `key` and returns its value.
+    pub fun remove(mut self, key: Text) -> Option<JsonValue<A>> {
+        match self.indexOf(key) {
+            Some(index) => {
+                let removed = self.removeAt(index)
+                let (removedKey, removedValue) = move removed
+                let _ = removedKey
+                return Some(move removedValue)
+            }
+            None => return None
+        }
+    }
+
+    /// Removes all members while keeping allocated capacity.
+    @NoAlloc @NoPanic
+    pub fun clear(mut self) {
+        self.entries.clear()
+        self.slots.clear()
+    }
+
+    /// Consumes the object and returns its ordered member vector.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun intoEntries(move self) -> Vec<JsonMember<A>, A> {
+        return move self.entries
+    }
+}
+
+/// Read-only borrowed view of a [JsonObject].
+pub copy view struct JsonObjectView<A: Allocator + Copy = GlobalAllocator> {
+    entries: Slice<JsonMember<A>>
+    slots: Slice<U32>
+}
+
+impl<A: Allocator + Copy> JsonObjectView<A> {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun len(self) -> USize {
+        return self.entries.len()
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun isEmpty(self) -> Bool {
+        return self.entries.len() == 0
+    }
+
+    @Pure @NoAlloc
+    pub fun indexOf(self, key: Text) -> Option<USize> {
+        return lookupMember::<A>(self.entries, self.slots, key)
+    }
+
+    @Pure @NoAlloc
+    pub fun containsKey(self, key: Text) -> Bool {
+        return self.indexOf(key).isSome()
+    }
+
+    @Pure @NoAlloc
+    @Requires(index < self.len())
+    pub fun at(self, index: USize) -> JsonValue<A> from self {
+        return self.entries.at(index).value
+    }
+
+    @Pure @NoAlloc
+    @Requires(index < self.len())
+    pub fun keyAt(self, index: USize) -> Text from self {
+        return self.entries.at(index).key.view()
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun entries(self) -> Slice<JsonMember<A>> {
+        return self.entries
+    }
+}
+
+/// Owned JSON value tree. Arrays and objects store their children inline in vectors.
+pub enum JsonValue<A: Allocator + Copy = GlobalAllocator> {
+    Null
+    Bool(Bool)
+    Number(JsonNumber)
+    String(String<A>)
+    Array(Vec<JsonValue<A>, A>)
+    Object(JsonObject<A>)
+}
+
+impl JsonValue {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun null() -> JsonValue {
+        return JsonValue.Null
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun emptyArray() -> JsonValue {
+        return JsonValue.Array(Vec::<JsonValue<GlobalAllocator>, GlobalAllocator>.empty())
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun emptyObject() -> JsonValue {
+        return JsonValue.Object(JsonObject::<GlobalAllocator>.empty())
+    }
+}
+
+impl<A: Allocator + Copy> JsonValue<A> {
+    /// Returns the value kind without changing ownership.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun kind(self) -> JsonKind {
+        match self {
+            JsonValue.Null => return .Null
+            JsonValue.Bool(_) => return .Bool
+            JsonValue.Number(_) => return .Number
+            JsonValue.String(_) => return .String
+            JsonValue.Array(_) => return .Array
+            JsonValue.Object(_) => return .Object
+        }
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun isNull(self) -> Bool {
+        return self.kind() == .Null
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun asBool(self) -> Option<Bool> {
+        match self {
+            JsonValue.Bool(value) => return Some(value)
+            _ => return None
+        }
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun asNumber(self) -> Option<JsonNumber> {
+        match self {
+            JsonValue.Number(value) => return Some(value)
+            _ => return None
+        }
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun asI64(self) -> Option<I64> {
+        match self {
+            JsonValue.Number(value) => return value.asI64()
+            _ => return None
+        }
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun asU64(self) -> Option<U64> {
+        match self {
+            JsonValue.Number(value) => return value.asU64()
+            _ => return None
+        }
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun asF64(self) -> Option<F64> {
+        match self {
+            JsonValue.Number(value) => return Some(value.asF64())
+            _ => return None
+        }
+    }
+
+    /// Returns a borrowed text view when this value is a string.
+    @Pure @NoAlloc @NoPanic
+    pub fun asString(self) -> Option<Text> from self {
+        match self {
+            JsonValue.String(text) => {
+                let owned = text
+                return Some(owned.view())
+            }
+            _ => return None
+        }
+    }
+
+    /// Returns a borrowed slice view when this value is an array.
+    @Pure @NoAlloc @NoPanic
+    pub fun asArray(self) -> Option<Slice<JsonValue<A>>> from self {
+        match self {
+            JsonValue.Array(items) => {
+                let owned = items
+                return Some(owned.view())
+            }
+            _ => return None
+        }
+    }
+
+    /// Returns a borrowed object view when this value is an object.
+    @Pure @NoAlloc @NoPanic
+    pub fun asObject(self) -> Option<JsonObjectView<A>> from self {
+        match self {
+            JsonValue.Object(object) => {
+                let owned = object
+                return Some(owned.view())
+            }
+            _ => return None
+        }
+    }
+
+    /// Consumes the value and returns its string storage.
+    pub fun intoString(move self) -> Result<String<A>, JsonDecodeError> {
+        match move self {
+            JsonValue.String(text) => return Ok(move text)
+            _ => return Err(.TypeMismatch)
+        }
+    }
+
+    /// Consumes the value and returns its array storage.
+    pub fun intoArray(move self) -> Result<Vec<JsonValue<A>, A>, JsonDecodeError> {
+        match move self {
+            JsonValue.Array(items) => return Ok(move items)
+            _ => return Err(.TypeMismatch)
+        }
+    }
+
+    /// Consumes the value and returns its object storage.
+    pub fun intoObject(move self) -> Result<JsonObject<A>, JsonDecodeError> {
+        match move self {
+            JsonValue.Object(object) => return Ok(move object)
+            _ => return Err(.TypeMismatch)
+        }
+    }
+
+    pub fun intoBool(move self) -> Result<Bool, JsonDecodeError> {
+        match move self {
+            JsonValue.Bool(value) => return Ok(value)
+            _ => return Err(.TypeMismatch)
+        }
+    }
+
+    pub fun intoI64(move self) -> Result<I64, JsonDecodeError> {
+        match move self {
+            JsonValue.Number(value) => {
+                match value.asI64() {
+                    Some(integer) => return Ok(integer)
+                    None => {
+                        if value.isInteger() {
+                            return Err(.NumberOutOfRange)
+                        }
+                        return Err(.TypeMismatch)
+                    }
+                }
+            }
+            _ => return Err(.TypeMismatch)
+        }
+    }
+
+    pub fun intoU64(move self) -> Result<U64, JsonDecodeError> {
+        match move self {
+            JsonValue.Number(value) => {
+                match value.asU64() {
+                    Some(integer) => return Ok(integer)
+                    None => {
+                        if value.isInteger() {
+                            return Err(.NumberOutOfRange)
+                        }
+                        return Err(.TypeMismatch)
+                    }
+                }
+            }
+            _ => return Err(.TypeMismatch)
+        }
+    }
+
+    pub fun intoF64(move self) -> Result<F64, JsonDecodeError> {
+        match move self {
+            JsonValue.Number(value) => return Ok(value.asF64())
+            _ => return Err(.TypeMismatch)
+        }
+    }
+
+    /// Streams this value as JSON tokens into `out`.
+    pub fun writeJson<J: JsonSink>(self, mut out: J) -> Result<Unit, JsonWriteError> {
+        match self {
+            JsonValue.Null => return out.writeNull(),
+            JsonValue.Bool(value) => return out.writeBool(value),
+            JsonValue.Number(value) => return out.writeNumber(value),
+            JsonValue.String(text) => {
+                let owned = text
+                return out.writeString(owned.view())
+            }
+            JsonValue.Array(items) => {
+                let owned = items
+                let slice = owned.view()
+                out.beginArray()?
+                var i: USize = 0
+                while i < slice.len() {
+                    let item = slice.at(i)
+                    item.writeJson(mut out)?
+                    i += 1
+                }
+                return out.endArray()
+            }
+            JsonValue.Object(object) => {
+                let owned = object
+                let view = owned.view()
+                out.beginObject()?
+                let members = view.entries()
+                var i: USize = 0
+                while i < members.len() {
+                    let member = members.at(i)
+                    out.writeField(member.key.view())?
+                    member.value.writeJson(mut out)?
+                    i += 1
+                }
+                return out.endObject()
+            }
+        }
+    }
+
+    /// Formats this value with `options`, panicking only on internal write errors.
+    pub fun toJsonStringWith(self, options: WriteOptions) -> String {
+        match self.tryToJsonStringWith(options) {
+            Ok(text) => return move text
+            Err(_) => panic("json serialization failed")
+        }
+    }
+
+    /// Formats this value compactly.
+    pub fun toJsonString(self) -> String {
+        return self.toJsonStringWith(WriteOptions.compact())
+    }
+
+    /// Attempts to format this value with `options`, returning the sink error on failure.
+    pub fun tryToJsonStringWith(self, options: WriteOptions) -> Result<String, JsonWriteError> {
+        var buffer = String.withCapacity(64)
+        var writer = JsonWriter::<String>.new(move buffer, options)
+        self.writeJson(mut writer)?
+        return writer.finish()
+    }
+}
+
+impl<A: Allocator + Copy> Eq for JsonValue<A> {
+    fun eq(self, other: JsonValue<A>) -> Bool {
+        if self.kind() != other.kind() {
+            return false
+        }
+        match self {
+            JsonValue.Null => {
+                match other {
+                    JsonValue.Null => return true
+                    _ => return false
+                }
+            }
+            JsonValue.Bool(left) => {
+                match other {
+                    JsonValue.Bool(right) => return left == right
+                    _ => return false
+                }
+            }
+            JsonValue.Number(left) => {
+                match other {
+                    JsonValue.Number(right) => return left == right
+                    _ => return false
+                }
+            }
+            JsonValue.String(left) => {
+                match other {
+                    JsonValue.String(right) => {
+                        let leftOwned = left
+                        let rightOwned = right
+                        return leftOwned.view() == rightOwned.view()
+                    }
+                    _ => return false
+                }
+            }
+            JsonValue.Array(left) => {
+                match other {
+                    JsonValue.Array(right) => {
+                        let leftOwned = left
+                        let rightOwned = right
+                        let leftView = leftOwned.view()
+                        let rightView = rightOwned.view()
+                        if leftView.len() != rightView.len() {
+                            return false
+                        }
+                        var i: USize = 0
+                        while i < leftView.len() {
+                            let leftItem = leftView.at(i)
+                            let rightItem = rightView.at(i)
+                            if !leftItem.eq(rightItem) {
+                                return false
+                            }
+                            i += 1
+                        }
+                        return true
+                    }
+                    _ => return false
+                }
+            }
+            JsonValue.Object(left) => {
+                match other {
+                    JsonValue.Object(right) => {
+                        let leftOwned = left
+                        let rightOwned = right
+                        let leftView = leftOwned.view()
+                        let rightView = rightOwned.view()
+                        if leftView.len() != rightView.len() {
+                            return false
+                        }
+                        let leftMembers = leftView.entries()
+                        var i: USize = 0
+                        while i < leftMembers.len() {
+                            let member = leftMembers.at(i)
+                            match rightView.indexOf(member.key.view()) {
+                                Some(index) => {
+                                    let rightValue = rightView.at(index)
+                                    if !member.value.eq(rightValue) {
+                                        return false
+                                    }
+                                }
+                                None => return false
+                            }
+                            i += 1
+                        }
+                        return true
+                    }
+                    _ => return false
+                }
+            }
+        }
+    }
+}
+
+impl Clone for JsonValue {
+    fun clone(self) -> JsonValue {
+        match self {
+            JsonValue.Null => return JsonValue.Null,
+            JsonValue.Bool(value) => return JsonValue.Bool(value),
+            JsonValue.Number(value) => return JsonValue.Number(value),
+            JsonValue.String(text) => {
+                let owned = text
+                return JsonValue.String(owned.clone())
+            }
+            JsonValue.Array(items) => {
+                let owned = items
+                let slice = owned.view()
+                var copy = Vec::<JsonValue, GlobalAllocator>.withCapacityIn(
+                    slice.len(), owned.copyAllocator(),
+                )
+                var i: USize = 0
+                while i < slice.len() {
+                    let item = slice.at(i)
+                    copy.push(item.clone())
+                    i += 1
+                }
+                return JsonValue.Array(move copy)
+            }
+            JsonValue.Object(object) => {
+                let owned = object
+                let view = owned.view()
+                var copy = JsonObject::<GlobalAllocator>.withCapacityIn(
+                    view.len(), owned.entriesAllocator(),
+                )
+                let members = view.entries()
+                var i: USize = 0
+                while i < members.len() {
+                    let member = members.at(i)
+                    let keyCopy = member.key.clone()
+                    let valueCopy = member.value.clone()
+                    let _ = copy.insert(move keyCopy, move valueCopy)
+                    i += 1
+                }
+                return JsonValue.Object(move copy)
+            }
+        }
+    }
+}
+
+impl<A: Allocator + Copy> JsonObject<A> {
+    @Pure @NoAlloc @NoPanic @Total
+    pkg fun entriesAllocator(self) -> A {
+        return self.entries.copyAllocator()
+    }
+}
+
+impl<A: Allocator + Copy> Format for JsonValue<A> {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeCompactJson::<A, S>(self, mut sink)
+    }
+}
+
+impl<A: Allocator + Copy> Debug for JsonValue<A> {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeCompactJson::<A, S>(self, mut sink)
+    }
+}
+
+fun writeCompactJson<A: Allocator + Copy, S: FormatSink>(
+    value: JsonValue<A>,
+    mut sink: S,
+) -> Result<Unit, FormatError> {
+    match value {
+        JsonValue.Null => return sink.writeText("null"),
+        JsonValue.Bool(flag) => {
+            if flag {
+                return sink.writeText("true")
+            }
+            return sink.writeText("false")
+        }
+        JsonValue.Number(number) => return writeJsonNumber(mut sink, number),
+        JsonValue.String(text) => {
+            let owned = text
+            return writeJsonString(mut sink, owned.view(), false)
+        }
+        JsonValue.Array(items) => {
+            let owned = items
+            let slice = owned.view()
+            sink.writeText("[")?
+            var i: USize = 0
+            while i < slice.len() {
+                if i != 0 {
+                    sink.writeText(",")?
+                }
+                writeCompactJson::<A, S>(slice.at(i), mut sink)?
+                i += 1
+            }
+            return sink.writeText("]")
+        }
+        JsonValue.Object(object) => {
+            let owned = object
+            let view = owned.view()
+            sink.writeText("{{")?
+            let members = view.entries()
+            var i: USize = 0
+            while i < members.len() {
+                if i != 0 {
+                    sink.writeText(",")?
+                }
+                let member = members.at(i)
+                writeJsonString(mut sink, member.key.view(), false)?
+                sink.writeText(":")?
+                writeCompactJson::<A, S>(member.value, mut sink)?
+                i += 1
+            }
+            return sink.writeText("}}")
+        }
+    }
+}
+
+view struct JsonParser<A: Allocator + Copy> {
+    input: Text
+    pos: USize
+    options: ParseOptions
+    allocator: A
+    depth: USize
+}
+
+fun computePosition(input: Text, offset: USize) -> JsonPosition {
+    var line: USize = 1
+    var column: USize = 1
+    var i: USize = 0
+    let limit = if offset > input.len() { input.len() } else { offset }
+    while i < limit {
+        if input.byteAt(i) == 10 {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+        i += 1
+    }
+    return JsonPosition { offset: offset, line: line, column: column }
+}
+
+fun hexDigit(byte: U8) -> Option<U32> {
+    if byte >= 48 && byte <= 57 {
+        return Some((byte - 48) as U32)
+    }
+    if byte >= 65 && byte <= 70 {
+        return Some(((byte - 65) + 10) as U32)
+    }
+    if byte >= 97 && byte <= 102 {
+        return Some(((byte - 97) + 10) as U32)
+    }
+    return None
+}
+
+impl<A: Allocator + Copy> JsonParser<A> {
+    fun errorAt(self, offset: USize, kind: JsonErrorKind) -> JsonError {
+        return JsonError { kind: kind, position: computePosition(self.input, offset) }
+    }
+
+    fun error(self, kind: JsonErrorKind) -> JsonError {
+        return self.errorAt(self.pos, kind)
+    }
+
+    fun peek(self) -> Option<U8> {
+        if self.pos >= self.input.len() {
+            return None
+        }
+        return Some(self.input.byteAt(self.pos))
+    }
+
+    fun skipWhitespace(mut self) {
+        let length = self.input.len()
+        while self.pos < length {
+            let byte = self.input.byteAt(self.pos)
+            if byte != 32 && byte != 9 && byte != 10 && byte != 13 {
+                break
+            }
+            self.pos += 1
+        }
+    }
+
+    fun skipBom(mut self) -> Result<Unit, JsonError> {
+        let length = self.input.len()
+        if length < 3 {
+            return Ok(())
+        }
+        if self.input.byteAt(0) == 0xEF && self.input.byteAt(1) == 0xBB && self.input.byteAt(2) == 0xBF {
+            if !self.options.allowBom {
+                return Err(self.errorAt(0, .UnexpectedByte))
+            }
+            self.pos = 3
+        }
+        return Ok(())
+    }
+
+    fun readHex4(mut self) -> Result<U32, JsonError> {
+        let length = self.input.len()
+        var value: U32 = 0
+        var count: USize = 0
+        while count < 4 {
+            if self.pos >= length {
+                return Err(self.error(.UnexpectedEnd))
+            }
+            let digit = match hexDigit(self.input.byteAt(self.pos)) {
+                Some(found) => found
+                None => return Err(self.error(.InvalidUnicodeEscape))
+            }
+            value = value * 16 + digit
+            self.pos += 1
+            count += 1
+        }
+        return Ok(value)
+    }
+
+    fun parseStringRaw(mut self) -> Result<String<A>, JsonError> {
+        let length = self.input.len()
+        if self.pos >= length || self.input.byteAt(self.pos) != 34 {
+            return Err(self.error(.InvalidEscape))
+        }
+        self.pos += 1
+        let allocator = self.allocator
+        var out = String::<A>.withCapacityIn(16, allocator)
+        var runStart = self.pos
+        loop {
+            if self.pos >= length {
+                return Err(self.error(.UnexpectedEnd))
+            }
+            let byte = self.input.byteAt(self.pos)
+            if byte == 34 {
+                if self.pos > runStart {
+                    out.push(self.input.slice(runStart, self.pos))
+                }
+                self.pos += 1
+                return Ok(move out)
+            }
+            if byte < 0x20 {
+                return Err(self.error(.UnescapedControl))
+            }
+            if byte == 92 {
+                if self.pos > runStart {
+                    out.push(self.input.slice(runStart, self.pos))
+                }
+                let escapeOffset = self.pos
+                self.pos += 1
+                if self.pos >= length {
+                    return Err(self.error(.UnexpectedEnd))
+                }
+                let escape = self.input.byteAt(self.pos)
+                self.pos += 1
+                if escape == 117 {
+                    let code = match self.readHex4() {
+                        Ok(value) => value
+                        Err(error) => return Err(error)
+                    }
+                    var scalar = code
+                    if code >= 0xD800 && code <= 0xDBFF {
+                        if self.pos + 1 >= length || self.input.byteAt(self.pos) != 92 ||
+                            self.input.byteAt(self.pos + 1) != 117 {
+                            return Err(self.error(.UnpairedSurrogate))
+                        }
+                        self.pos += 2
+                        let low = match self.readHex4() {
+                            Ok(value) => value
+                            Err(error) => return Err(error)
+                        }
+                        if low < 0xDC00 || low > 0xDFFF {
+                            return Err(self.error(.UnpairedSurrogate))
+                        }
+                        scalar = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                    } else if code >= 0xDC00 && code <= 0xDFFF {
+                        return Err(self.error(.UnpairedSurrogate))
+                    }
+                    match Char.fromU32(scalar) {
+                        Some(ch) => out.pushChar(ch)
+                        None => return Err(self.errorAt(escapeOffset, .InvalidUnicodeEscape))
+                    }
+                } else {
+                    var code: U32 = 0
+                    if escape == 34 {
+                        code = 34
+                    } else if escape == 92 {
+                        code = 92
+                    } else if escape == 47 {
+                        code = 47
+                    } else if escape == 98 {
+                        code = 8
+                    } else if escape == 102 {
+                        code = 12
+                    } else if escape == 110 {
+                        code = 10
+                    } else if escape == 114 {
+                        code = 13
+                    } else if escape == 116 {
+                        code = 9
+                    } else {
+                        return Err(self.errorAt(escapeOffset, .InvalidEscape))
+                    }
+                    match Char.fromU32(code) {
+                        Some(ch) => out.pushChar(ch)
+                        None => return Err(self.errorAt(escapeOffset, .InvalidEscape))
+                    }
+                }
+                runStart = self.pos
+                continue
+            }
+            self.pos += 1
+        }
+        return Err(self.error(.UnexpectedEnd))
+    }
+
+    fun parseNumberRaw(mut self) -> Result<JsonValue<A>, JsonError> {
+        let length = self.input.len()
+        let start = self.pos
+        if self.pos < length && self.input.byteAt(self.pos) == 45 {
+            self.pos += 1
+        }
+        if self.pos >= length {
+            return Err(self.errorAt(start, .InvalidNumber))
+        }
+        let first = self.input.byteAt(self.pos)
+        if first == 48 {
+            self.pos += 1
+            if self.pos < length {
+                let next = self.input.byteAt(self.pos)
+                if next >= 48 && next <= 57 {
+                    return Err(self.errorAt(start, .InvalidNumber))
+                }
+            }
+        } else if first >= 49 && first <= 57 {
+            while self.pos < length {
+                let next = self.input.byteAt(self.pos)
+                if next < 48 || next > 57 {
+                    break
+                }
+                self.pos += 1
+            }
+        } else {
+            return Err(self.errorAt(start, .InvalidNumber))
+        }
+        if self.pos < length && self.input.byteAt(self.pos) == 46 {
+            self.pos += 1
+            if self.pos >= length {
+                return Err(self.errorAt(start, .InvalidNumber))
+            }
+            let digit = self.input.byteAt(self.pos)
+            if digit < 48 || digit > 57 {
+                return Err(self.errorAt(start, .InvalidNumber))
+            }
+            while self.pos < length {
+                let next = self.input.byteAt(self.pos)
+                if next < 48 || next > 57 {
+                    break
+                }
+                self.pos += 1
+            }
+        }
+        if self.pos < length {
+            let exponent = self.input.byteAt(self.pos)
+            if exponent == 101 || exponent == 69 {
+                self.pos += 1
+                if self.pos < length {
+                    let sign = self.input.byteAt(self.pos)
+                    if sign == 43 || sign == 45 {
+                        self.pos += 1
+                    }
+                }
+                if self.pos >= length {
+                    return Err(self.errorAt(start, .InvalidNumber))
+                }
+                let digit = self.input.byteAt(self.pos)
+                if digit < 48 || digit > 57 {
+                    return Err(self.errorAt(start, .InvalidNumber))
+                }
+                while self.pos < length {
+                    let next = self.input.byteAt(self.pos)
+                    if next < 48 || next > 57 {
+                        break
+                    }
+                    self.pos += 1
+                }
+            }
+        }
+        let raw = self.input.slice(start, self.pos)
+        match JsonNumber.parse(raw) {
+            Ok(number) => return Ok(JsonValue.Number(number)),
+            Err(JsonNumberError.InvalidSyntax) => return Err(self.errorAt(start, .InvalidNumber)),
+            Err(JsonNumberError.OutOfRange) => {
+                if self.options.numberOverflow == .Approximate {
+                    match parseF64(raw) {
+                        Ok(value) => {
+                            match JsonNumber.fromF64(value) {
+                                Some(number) => return Ok(JsonValue.Number(number)),
+                                None => return Err(self.errorAt(start, .NumberOutOfRange))
+                            }
+                        }
+                        Err(_) => return Err(self.errorAt(start, .NumberOutOfRange))
+                    }
+                }
+                return Err(self.errorAt(start, .NumberOutOfRange))
+            }
+        }
+    }
+
+    fun parseLiteral(mut self, expected: Text) -> Result<Unit, JsonError> {
+        let expectedBytes = expected.asBytes()
+        let length = self.input.len()
+        let start = self.pos
+        if length -% self.pos < expectedBytes.len() {
+            return Err(self.error(.UnexpectedEnd))
+        }
+        var i: USize = 0
+        while i < expectedBytes.len() {
+            if self.input.byteAt(self.pos) != expectedBytes[i] {
+                return Err(self.errorAt(start, .LiteralMismatch))
+            }
+            self.pos += 1
+            i += 1
+        }
+        if self.pos < length {
+            let next = self.input.byteAt(self.pos)
+            let isDelimiter = next == 32 || next == 9 || next == 10 || next == 13 ||
+                next == 44 || next == 93 || next == 125
+            if !isDelimiter {
+                return Err(self.errorAt(start, .LiteralMismatch))
+            }
+        }
+        return Ok(())
+    }
+
+    fun parseArray(mut self) -> Result<JsonValue<A>, JsonError> {
+        let openOffset = self.pos
+        self.pos += 1
+        self.depth += 1
+        if self.depth > self.options.maxDepth {
+            return Err(self.errorAt(openOffset, .NestingTooDeep))
+        }
+        let allocator = self.allocator
+        var items = Vec::<JsonValue<A>, A>.withCapacityIn(4, allocator)
+        self.skipWhitespace()
+        match self.peek() {
+            Some(93) => {
+                self.pos += 1
+                self.depth -= 1
+                return Ok(JsonValue.Array(move items))
+            }
+            None => return Err(self.error(.UnexpectedEnd))
+            _ => {}
+        }
+        loop {
+            let value = self.parseValue()?
+            items.push(move value)
+            self.skipWhitespace()
+            match self.peek() {
+                Some(44) => {
+                    self.pos += 1
+                    self.skipWhitespace()
+                    match self.peek() {
+                        Some(93) => return Err(self.error(.UnexpectedByte))
+                        None => return Err(self.error(.UnexpectedEnd))
+                        _ => {}
+                    }
+                }
+                Some(93) => {
+                    self.pos += 1
+                    break
+                }
+                None => return Err(self.error(.UnexpectedEnd)),
+                _ => return Err(self.error(.ExpectedComma)),
+            }
+        }
+        self.depth -= 1
+        return Ok(JsonValue.Array(move items))
+    }
+
+    fun parseObject(mut self) -> Result<JsonValue<A>, JsonError> {
+        let openOffset = self.pos
+        self.pos += 1
+        self.depth += 1
+        if self.depth > self.options.maxDepth {
+            return Err(self.errorAt(openOffset, .NestingTooDeep))
+        }
+        let allocator = self.allocator
+        var object = JsonObject::<A>.withCapacityIn(4, allocator)
+        self.skipWhitespace()
+        match self.peek() {
+            Some(125) => {
+                self.pos += 1
+                self.depth -= 1
+                return Ok(JsonValue.Object(move object))
+            }
+            None => return Err(self.error(.UnexpectedEnd))
+            _ => {}
+        }
+        loop {
+            self.skipWhitespace()
+            if self.peek().isNone() {
+                return Err(self.error(.UnexpectedEnd))
+            }
+            if self.input.byteAt(self.pos) != 34 {
+                return Err(self.error(.ExpectedValue))
+            }
+            let keyOffset = self.pos
+            let key = self.parseStringRaw()?
+            self.skipWhitespace()
+            if self.peek().isNone() {
+                return Err(self.error(.UnexpectedEnd))
+            }
+            if self.input.byteAt(self.pos) != 58 {
+                return Err(self.error(.ExpectedColon))
+            }
+            self.pos += 1
+            if self.options.duplicateKeys == .Reject && object.containsKey(key.view()) {
+                return Err(self.errorAt(keyOffset, .DuplicateKey))
+            }
+            let value = self.parseValue()?
+            if self.options.duplicateKeys == .FirstWins {
+                if !object.containsKey(key.view()) {
+                    let _ = object.insert(move key, move value)
+                }
+            } else {
+                let _ = object.insert(move key, move value)
+            }
+            self.skipWhitespace()
+            match self.peek() {
+                Some(44) => {
+                    self.pos += 1
+                    self.skipWhitespace()
+                    match self.peek() {
+                        Some(125) => return Err(self.error(.UnexpectedByte))
+                        None => return Err(self.error(.UnexpectedEnd))
+                        _ => {}
+                    }
+                }
+                Some(125) => {
+                    self.pos += 1
+                    break
+                }
+                None => return Err(self.error(.UnexpectedEnd)),
+                _ => return Err(self.error(.ExpectedComma)),
+            }
+        }
+        self.depth -= 1
+        return Ok(JsonValue.Object(move object))
+    }
+
+    fun parseValue(mut self) -> Result<JsonValue<A>, JsonError> {
+        self.skipWhitespace()
+        let byte = match self.peek() {
+            Some(value) => value
+            None => return Err(self.error(.UnexpectedEnd))
+        }
+        if byte == 123 {
+            return self.parseObject()
+        }
+        if byte == 91 {
+            return self.parseArray()
+        }
+        if byte == 34 {
+            let text = self.parseStringRaw()?
+            return Ok(JsonValue.String(move text))
+        }
+        if byte == 116 {
+            self.parseLiteral("true")?
+            return Ok(JsonValue.Bool(true))
+        }
+        if byte == 102 {
+            self.parseLiteral("false")?
+            return Ok(JsonValue.Bool(false))
+        }
+        if byte == 110 {
+            self.parseLiteral("null")?
+            return Ok(JsonValue.Null)
+        }
+        if byte == 45 || (byte >= 48 && byte <= 57) {
+            return self.parseNumberRaw()
+        }
+        return Err(self.error(.UnexpectedByte))
+    }
+
+    fun parseDocument(mut self) -> Result<JsonValue<A>, JsonError> {
+        self.skipBom()?
+        self.skipWhitespace()
+        if self.peek().isNone() {
+            return Err(self.error(.UnexpectedEnd))
+        }
+        let value = self.parseValue()?
+        self.skipWhitespace()
+        if self.pos < self.input.len() {
+            return Err(self.error(.TrailingData))
+        }
+        return Ok(move value)
+    }
+
+    fun parsePrefix(mut self) -> Result<(JsonValue<A>, USize), JsonError> {
+        self.skipBom()?
+        self.skipWhitespace()
+        if self.peek().isNone() {
+            return Err(self.error(.UnexpectedEnd))
+        }
+        let value = self.parseValue()?
+        let consumed = self.pos
+        return Ok((move value, consumed))
+    }
+}
+
+/// Parses one complete JSON document using default options.
+pub fun parseJson(text: Text) -> Result<JsonValue, JsonError> {
+    return parseJsonWith(text, ParseOptions.default())
+}
+
+/// Parses one complete JSON document using `options`.
+pub fun parseJsonWith(text: Text, options: ParseOptions) -> Result<JsonValue, JsonError> {
+    return parseJsonIn::<GlobalAllocator>(text, options, GlobalAllocator {})
+}
+
+/// Parses one complete JSON document into an allocator-specific value.
+pub fun parseJsonIn<A: Allocator + Copy>(
+    text: Text,
+    options: ParseOptions,
+    allocator: A,
+) -> Result<JsonValue<A>, JsonError> {
+    var parser = JsonParser::<A> {
+        input: text,
+        pos: 0,
+        options: options,
+        allocator: allocator,
+        depth: 0,
+    }
+    return parser.parseDocument()
+}
+
+/// Parses one complete JSON document from UTF-8 bytes.
+pub fun parseJsonBytes(bytes: Bytes) -> Result<JsonValue, JsonError> {
+    return parseJsonBytesWith(bytes, ParseOptions.default())
+}
+
+/// Parses one complete JSON document from UTF-8 bytes using `options`.
+pub fun parseJsonBytesWith(bytes: Bytes, options: ParseOptions) -> Result<JsonValue, JsonError> {
+    match validateUtf8(bytes) {
+        Ok(_) => {}
+        Err(_) => {
+            return Err(JsonError {
+                kind: .InvalidUtf8,
+                position: JsonPosition { offset: 0, line: 1, column: 1 },
+            })
+        }
+    }
+    match Text.fromUtf8(bytes) {
+        Ok(text) => return parseJsonWith(text, options),
+        Err(_) => {
+            return Err(JsonError {
+                kind: .InvalidUtf8,
+                position: JsonPosition { offset: 0, line: 1, column: 1 },
+            })
+        }
+    }
+}
+
+/// Parses one JSON value from the start of `text`, returning the value and the
+/// byte offset immediately after it (trailing bytes are not inspected).
+pub fun parseJsonPrefix(text: Text, options: ParseOptions) -> Result<(JsonValue, USize), JsonError> {
+    var parser = JsonParser::<GlobalAllocator> {
+        input: text,
+        pos: 0,
+        options: options,
+        allocator: GlobalAllocator {},
+        depth: 0,
+    }
+    return parser.parsePrefix()
+}
+
+/// Binary predicate used by comparison tests.
+pub fun jsonValuesEqual(left: JsonValue, right: JsonValue) -> Bool {
+    return left.eq(right)
+}
+
+/// Types that write themselves directly to a streaming JSON sink.
+pub interface JsonEncode {
+    @May(IO, Alloc, Block)
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError>
+}
+
+/// Types that can be decoded from an owned JSON value.
+pub interface JsonDecode {
+    fun decodeJson(move value: JsonValue) -> Result<Self, JsonDecodeError>
+}
+
+impl JsonEncode for JsonValue {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        return self.writeJson(mut out)
+    }
+}
+
+impl JsonEncode for Bool {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        return out.writeBool(self)
+    }
+}
+
+impl JsonEncode for I64 {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        return out.writeNumber(JsonNumber.fromI64(self))
+    }
+}
+
+impl JsonEncode for U64 {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        return out.writeNumber(JsonNumber.fromU64(self))
+    }
+}
+
+impl JsonEncode for F64 {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        match JsonNumber.fromF64(self) {
+            Some(number) => return out.writeNumber(number)
+            None => return Err(.NonFiniteNumber)
+        }
+    }
+}
+
+impl JsonEncode for Text {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        return out.writeString(self)
+    }
+}
+
+impl<A: Allocator + Copy> JsonEncode for String<A> {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        return out.writeString(self.view())
+    }
+}
+
+impl<T: JsonEncode> JsonEncode for Option<T> {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        match self {
+            Some(value) => return value.encodeJson(mut out)
+            None => return out.writeNull()
+        }
+    }
+}
+
+impl<T: JsonEncode> JsonEncode for Slice<T> {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        out.beginArray()?
+        var i: USize = 0
+        while i < self.len() {
+            let item = self.at(i)
+            item.encodeJson(mut out)?
+            i += 1
+        }
+        return out.endArray()
+    }
+}
+
+impl<T: JsonEncode, A: Allocator> JsonEncode for Vec<T, A> {
+    fun encodeJson<S: JsonSink>(self, mut out: S) -> Result<Unit, JsonWriteError> {
+        let items = self.view()
+        return items.encodeJson(mut out)
+    }
+}
+
+impl JsonDecode for JsonValue {
+    fun decodeJson(move value: JsonValue) -> Result<JsonValue, JsonDecodeError> {
+        return Ok(move value)
+    }
+}
+
+impl JsonDecode for Bool {
+    fun decodeJson(move value: JsonValue) -> Result<Bool, JsonDecodeError> {
+        return value.intoBool()
+    }
+}
+
+impl JsonDecode for I64 {
+    fun decodeJson(move value: JsonValue) -> Result<I64, JsonDecodeError> {
+        return value.intoI64()
+    }
+}
+
+impl JsonDecode for U64 {
+    fun decodeJson(move value: JsonValue) -> Result<U64, JsonDecodeError> {
+        return value.intoU64()
+    }
+}
+
+impl JsonDecode for F64 {
+    fun decodeJson(move value: JsonValue) -> Result<F64, JsonDecodeError> {
+        return value.intoF64()
+    }
+}
+
+impl JsonDecode for String {
+    fun decodeJson(move value: JsonValue) -> Result<String, JsonDecodeError> {
+        return value.intoString()
+    }
+}
+
+/// Formats an encodable value into a new [String] using `options`.
+pub fun encodeJsonString<E: JsonEncode>(value: E, options: WriteOptions) -> Result<String, JsonWriteError> {
+    var buffer = String.withCapacity(64)
+    var writer = JsonWriter::<String>.new(move buffer, options)
+    value.encodeJson(mut writer)?
+    return writer.finish()
+}
+
+/// Field-consuming helper for decoding object-shaped JSON into typed values.
+pub struct JsonDecoder<A: Allocator + Copy = GlobalAllocator> {
+    object: JsonObject<A>
+}
+
+impl<A: Allocator + Copy> JsonDecoder<A> {
+    /// Creates a decoder over `object`.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun new(move object: JsonObject<A>) -> JsonDecoder<A> {
+        return JsonDecoder::<A> { object: move object }
+    }
+
+    /// Consumes an object value into a decoder.
+    pub fun fromValue(move value: JsonValue<A>) -> Result<JsonDecoder<A>, JsonDecodeError> {
+        match move value {
+            JsonValue.Object(object) => return Ok(JsonDecoder::<A>.new(move object)),
+            _ => return Err(.TypeMismatch)
+        }
+    }
+
+    /// Removes and returns the value for `key`, or reports `MissingField`.
+    pub fun take(mut self, key: Text) -> Result<JsonValue<A>, JsonDecodeError> {
+        match self.object.remove(key) {
+            Some(value) => return Ok(move value)
+            None => return Err(.MissingField)
+        }
+    }
+
+    /// Removes and returns the value for `key` when present.
+    pub fun takeOptional(mut self, key: Text) -> Option<JsonValue<A>> {
+        return self.object.remove(key)
+    }
+
+    /// Succeeds only after all members have been consumed.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun finish(self) -> Result<Unit, JsonDecodeError> {
+        if !self.object.isEmpty() {
+            return Err(.UnknownField)
+        }
+        return Ok(())
+    }
+}

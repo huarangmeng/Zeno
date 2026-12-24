@@ -1,0 +1,1599 @@
+//! Zero-allocation RFC 8259 JSON numbers, lexical scanning, and streaming output.
+//!
+//! This module performs no heap allocation. It provides the shared number and error
+//! model, a pull [JsonLexer] over [Text], allocation-free string/number writers, and
+//! the [JsonSink] / [JsonWriter] streaming writer used by `alloc.json` and `std.json`.
+
+use core.char.parseF64
+use core.format.{Format, FormatError, FormatSink}
+use core.raw.{addressOfMut, ptrCast, ptrReadMut}
+
+const maxU64Value: U64 = 18446744073709551615
+const maxU64Div10: U64 = 1844674407370955161
+const maxI64Value: I64 = 9223372036854775807
+const maxSafePositive: U64 = 9223372036854775807
+
+@Derive(Eq, Debug)
+copy enum JsonNumberRepr {
+    Int(I64)
+    Uint(U64)
+    Float(F64)
+}
+
+/// Canonical finite JSON number: `Int(I64)`, `Uint(U64)` above `I64`'s range, or `Float(F64)`.
+@Derive(Eq, Debug)
+pub copy struct JsonNumber {
+    repr: JsonNumberRepr
+}
+
+/// Discriminates the canonical storage form of a [JsonNumber].
+@Derive(Eq, Debug)
+pub copy enum JsonNumberKind {
+    Int
+    Uint
+    Float
+}
+
+/// Error returned by [JsonNumber.parse].
+@Derive(Eq, Debug)
+pub copy enum JsonNumberError {
+    /// The text does not match the RFC 8259 number grammar.
+    InvalidSyntax
+    /// The number cannot be represented without overflowing the canonical range.
+    OutOfRange
+}
+
+impl JsonNumber {
+    /// Creates an integer number.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun fromI64(value: I64) -> JsonNumber {
+        return JsonNumber { repr: .Int(value) }
+    }
+
+    /// Creates an unsigned number, normalizing values inside `I64`'s range to `Int`.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun fromU64(value: U64) -> JsonNumber {
+        if value <= maxSafePositive {
+            return JsonNumber { repr: .Int(I64.truncate(value)) }
+        }
+        return JsonNumber { repr: .Uint(value) }
+    }
+
+    /// Creates a finite floating-point number, or `None` for NaN and infinities.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun fromF64(value: F64) -> Option<JsonNumber> {
+        var stored = value
+        let bits = ptrReadMut::<U64>(ptrCast::<F64, U64>(addressOfMut::<F64>(mut stored)))
+        if ((bits >> 52) & 0x7FF) == 0x7FF {
+            return None
+        }
+        return Some(JsonNumber { repr: .Float(value) })
+    }
+
+    /// Parses a complete RFC 8259 number literal without allocating.
+    @Pure @NoAlloc @NoPanic
+    pub fun parse(text: Text) -> Result<JsonNumber, JsonNumberError> {
+        let bytes = text.asBytes()
+        let length = bytes.len()
+        if length == 0 {
+            return Err(.InvalidSyntax)
+        }
+        var index: USize = 0
+        var negative = false
+        if bytes[0] == 45 {
+            negative = true
+            index = 1
+            if index >= length {
+                return Err(.InvalidSyntax)
+            }
+        }
+        let first = bytes[index]
+        var sawFractionOrExponent = false
+        var magnitude: U64 = 0
+        var overflowed = false
+        if first == 48 {
+            index += 1
+            if index < length && bytes[index] >= 48 && bytes[index] <= 57 {
+                return Err(.InvalidSyntax)
+            }
+        } else if first >= 49 && first <= 57 {
+            while index < length {
+                let byte = bytes[index]
+                if byte < 48 || byte > 57 {
+                    break
+                }
+                let digit = (byte - 48) as U64
+                if magnitude > maxU64Div10 || (magnitude == maxU64Div10 && digit > 5) {
+                    overflowed = true
+                } else {
+                    magnitude = magnitude *% 10 +% digit
+                }
+                index += 1
+            }
+        } else {
+            return Err(.InvalidSyntax)
+        }
+        if index < length && bytes[index] == 46 {
+            sawFractionOrExponent = true
+            index += 1
+            if index >= length || bytes[index] < 48 || bytes[index] > 57 {
+                return Err(.InvalidSyntax)
+            }
+            while index < length && bytes[index] >= 48 && bytes[index] <= 57 {
+                index += 1
+            }
+        }
+        if index < length && (bytes[index] == 101 || bytes[index] == 69) {
+            sawFractionOrExponent = true
+            index += 1
+            if index < length && (bytes[index] == 43 || bytes[index] == 45) {
+                index += 1
+            }
+            if index >= length || bytes[index] < 48 || bytes[index] > 57 {
+                return Err(.InvalidSyntax)
+            }
+            while index < length && bytes[index] >= 48 && bytes[index] <= 57 {
+                index += 1
+            }
+        }
+        if index != length {
+            return Err(.InvalidSyntax)
+        }
+        if sawFractionOrExponent {
+            match parseF64(text) {
+                Ok(value) => return Ok(JsonNumber { repr: .Float(value) })
+                Err(_) => return Err(.OutOfRange)
+            }
+        }
+        if overflowed {
+            return Err(.OutOfRange)
+        }
+        if negative {
+            if magnitude == 9223372036854775808 {
+                return Ok(JsonNumber { repr: .Int(-9223372036854775807 - 1) })
+            }
+            if magnitude > maxSafePositive {
+                return Err(.OutOfRange)
+            }
+            return Ok(JsonNumber { repr: .Int(0 - I64.truncate(magnitude)) })
+        }
+        if magnitude <= maxSafePositive {
+            return Ok(JsonNumber { repr: .Int(I64.truncate(magnitude)) })
+        }
+        return Ok(JsonNumber { repr: .Uint(magnitude) })
+    }
+
+    /// Returns the canonical representation kind.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun kind(self) -> JsonNumberKind {
+        match self.repr {
+            .Int(_) => return .Int
+            .Uint(_) => return .Uint
+            .Float(_) => return .Float
+        }
+    }
+
+    /// Returns `true` when this number is stored as an integer.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun isInteger(self) -> Bool {
+        return self.kind() != .Float
+    }
+
+    /// Returns the value as `I64` when it is an `Int` in range.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun asI64(self) -> Option<I64> {
+        match self.repr {
+            .Int(value) => return Some(value)
+            _ => return None
+        }
+    }
+
+    /// Returns the value as `U64` when it is a non-negative integer.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun asU64(self) -> Option<U64> {
+        match self.repr {
+            .Int(value) => {
+                if value < 0 {
+                    return None
+                }
+                return Some(value as U64)
+            }
+            .Uint(value) => return Some(value)
+            _ => return None
+        }
+    }
+
+    /// Returns the value as `F64`, rounding integers when necessary.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun asF64(self) -> F64 {
+        match self.repr {
+            .Int(value) => return F64.truncate(value)
+            .Uint(value) => return F64.truncate(value)
+            .Float(value) => return value
+        }
+    }
+}
+
+impl Format for JsonNumber {
+    fun format<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        return writeJsonNumber(mut sink, self)
+    }
+}
+
+/// Byte offset and 1-based line/column position inside a JSON text.
+@Derive(Eq, Debug)
+pub copy struct JsonPosition {
+    pub offset: USize
+    pub line: USize
+    pub column: USize
+}
+
+/// Classification of JSON syntax and range errors.
+@Derive(Eq, Debug)
+pub copy enum JsonErrorKind {
+    UnexpectedEnd
+    UnexpectedByte
+    ExpectedValue
+    ExpectedColon
+    ExpectedComma
+    ExpectedClosing
+    LiteralMismatch
+    InvalidNumber
+    NumberOutOfRange
+    InvalidEscape
+    InvalidUnicodeEscape
+    UnpairedSurrogate
+    UnescapedControl
+    DuplicateKey
+    NestingTooDeep
+    TrailingData
+    InvalidUtf8
+}
+
+/// Error with source location produced by JSON lexing and parsing.
+@Derive(Eq, Debug)
+pub copy struct JsonError {
+    pub kind: JsonErrorKind
+    pub position: JsonPosition
+}
+
+impl JsonError {
+    /// Returns a short static description of the error kind.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun message(self) -> Text {
+        match self.kind {
+            .UnexpectedEnd => return "unexpected end of input"
+            .UnexpectedByte => return "unexpected byte"
+            .ExpectedValue => return "expected a JSON value"
+            .ExpectedColon => return "expected ':' after object key"
+            .ExpectedComma => return "expected ',' or closing delimiter"
+            .ExpectedClosing => return "expected closing ']' or '}}'"
+            .LiteralMismatch => return "invalid literal"
+            .InvalidNumber => return "invalid number"
+            .NumberOutOfRange => return "number out of range"
+            .InvalidEscape => return "invalid string escape"
+            .InvalidUnicodeEscape => return "invalid unicode escape"
+            .UnpairedSurrogate => return "unpaired unicode surrogate"
+            .UnescapedControl => return "unescaped control character in string"
+            .DuplicateKey => return "duplicate object key"
+            .NestingTooDeep => return "nesting depth exceeds limit"
+            .TrailingData => return "trailing data after JSON value"
+            .InvalidUtf8 => return "invalid UTF-8"
+        }
+    }
+}
+
+/// Kind of a lexical JSON token.
+@Derive(Eq, Debug)
+pub copy enum JsonTokenKind {
+    Null
+    True
+    False
+    Number
+    String
+    ArrayStart
+    ArrayEnd
+    ObjectStart
+    ObjectEnd
+    Colon
+    Comma
+}
+
+/// A token borrowing a slice of the lexer input.
+///
+/// `raw` includes quotes for strings and preserves the literal spelling of numbers.
+@Derive(Eq, Debug)
+pub copy view struct JsonToken {
+    pub kind: JsonTokenKind
+    pub raw: Text
+    pub start: USize
+}
+
+/// Zero-allocation pull lexer over a UTF-8 JSON text.
+pub view struct JsonLexer {
+    input: Text
+    pos: USize
+    line: USize
+    column: USize
+}
+
+impl JsonLexer {
+    /// Creates a lexer positioned at the start of `input`.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun new(input: Text) -> JsonLexer {
+        return JsonLexer { input: input, pos: 0, line: 1, column: 1 }
+    }
+
+    /// Returns the current cursor position.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun position(self) -> JsonPosition {
+        return JsonPosition { offset: self.pos, line: self.line, column: self.column }
+    }
+
+    /// Advances past the current byte, updating line and column counters.
+    @NoAlloc @NoPanic
+    fun advance(mut self) {
+        let byte = self.input.byteAt(self.pos)
+        self.pos += 1
+        if byte == 10 {
+            self.line += 1
+            self.column = 1
+        } else {
+            self.column += 1
+        }
+    }
+
+    @NoAlloc @NoPanic
+    fun errorAt(self, kind: JsonErrorKind) -> JsonError {
+        return JsonError { kind: kind, position: self.position() }
+    }
+
+    @NoAlloc @NoPanic
+    fun skipWhitespace(mut self) {
+        let length = self.input.len()
+        while self.pos < length {
+            let byte = self.input.byteAt(self.pos)
+            if byte != 32 && byte != 9 && byte != 10 && byte != 13 {
+                break
+            }
+            self.advance()
+        }
+    }
+
+    @NoAlloc @NoPanic
+    fun hexDigitValue(byte: U8) -> Option<U32> {
+        if byte >= 48 && byte <= 57 {
+            return Some((byte - 48) as U32)
+        }
+        if byte >= 65 && byte <= 70 {
+            return Some(((byte - 65) + 10) as U32)
+        }
+        if byte >= 97 && byte <= 102 {
+            return Some(((byte - 97) + 10) as U32)
+        }
+        return None
+    }
+
+    @NoAlloc @NoPanic
+    fun readHex4(mut self) -> Result<U32, JsonError> {
+        let length = self.input.len()
+        var value: U32 = 0
+        var count: USize = 0
+        while count < 4 {
+            if self.pos >= length {
+                return Err(self.errorAt(.UnexpectedEnd))
+            }
+            let digit = match JsonLexer.hexDigitValue(self.input.byteAt(self.pos)) {
+                Some(value) => value
+                None => return Err(self.errorAt(.InvalidUnicodeEscape))
+            }
+            value = value * 16 + digit
+            self.advance()
+            count += 1
+        }
+        return Ok(value)
+    }
+
+    @NoAlloc @NoPanic
+    fun scanString(mut self) -> Result<Unit, JsonError> {
+        let length = self.input.len()
+        self.advance()
+        while true {
+            if self.pos >= length {
+                return Err(self.errorAt(.UnexpectedEnd))
+            }
+            let byte = self.input.byteAt(self.pos)
+            if byte == 34 {
+                self.advance()
+                return Ok(())
+            }
+            if byte < 0x20 {
+                return Err(self.errorAt(.UnescapedControl))
+            }
+            if byte == 92 {
+                self.advance()
+                if self.pos >= length {
+                    return Err(self.errorAt(.UnexpectedEnd))
+                }
+                let escape = self.input.byteAt(self.pos)
+                if escape == 34 || escape == 92 || escape == 47 || escape == 98 ||
+                    escape == 102 || escape == 110 || escape == 114 || escape == 116 {
+                    self.advance()
+                    continue
+                }
+                if escape == 117 {
+                    self.advance()
+                    let code = match self.readHex4() {
+                        Ok(value) => value
+                        Err(error) => return Err(error)
+                    }
+                    if code >= 0xD800 && code <= 0xDBFF {
+                        if self.pos >= length || self.input.byteAt(self.pos) != 92 {
+                            return Err(self.errorAt(.UnpairedSurrogate))
+                        }
+                        if self.pos + 1 >= length || self.input.byteAt(self.pos + 1) != 117 {
+                            return Err(self.errorAt(.UnpairedSurrogate))
+                        }
+                        if self.pos + 6 > length {
+                            return Err(self.errorAt(.UnexpectedEnd))
+                        }
+                        self.advance()
+                        self.advance()
+                        let low = match self.readHex4() {
+                            Ok(value) => value
+                            Err(error) => return Err(error)
+                        }
+                        if low < 0xDC00 || low > 0xDFFF {
+                            return Err(self.errorAt(.UnpairedSurrogate))
+                        }
+                    } else if code >= 0xDC00 && code <= 0xDFFF {
+                        return Err(self.errorAt(.UnpairedSurrogate))
+                    }
+                    continue
+                }
+                return Err(self.errorAt(.InvalidEscape))
+            }
+            self.advance()
+        }
+        return Ok(())
+    }
+
+    @NoAlloc @NoPanic
+    fun scanNumber(mut self) -> Result<Unit, JsonError> {
+        let length = self.input.len()
+        if self.input.byteAt(self.pos) == 45 {
+            self.advance()
+            if self.pos >= length {
+                return Err(self.errorAt(.UnexpectedEnd))
+            }
+        }
+        let first = self.input.byteAt(self.pos)
+        if first == 48 {
+            self.advance()
+            if self.pos < length {
+                let next = self.input.byteAt(self.pos)
+                if next >= 48 && next <= 57 {
+                    return Err(self.errorAt(.InvalidNumber))
+                }
+            }
+        } else if first >= 49 && first <= 57 {
+            while self.pos < length {
+                let next = self.input.byteAt(self.pos)
+                if next < 48 || next > 57 {
+                    break
+                }
+                self.advance()
+            }
+        } else {
+            return Err(self.errorAt(.InvalidNumber))
+        }
+        if self.pos < length && self.input.byteAt(self.pos) == 46 {
+            self.advance()
+            if self.pos >= length {
+                return Err(self.errorAt(.InvalidNumber))
+            }
+            let digit = self.input.byteAt(self.pos)
+            if digit < 48 || digit > 57 {
+                return Err(self.errorAt(.InvalidNumber))
+            }
+            while self.pos < length {
+                let next = self.input.byteAt(self.pos)
+                if next < 48 || next > 57 {
+                    break
+                }
+                self.advance()
+            }
+        }
+        if self.pos < length {
+            let expMarker = self.input.byteAt(self.pos)
+            if expMarker == 101 || expMarker == 69 {
+                self.advance()
+                if self.pos < length {
+                    let sign = self.input.byteAt(self.pos)
+                    if sign == 43 || sign == 45 {
+                        self.advance()
+                    }
+                }
+                if self.pos >= length {
+                    return Err(self.errorAt(.InvalidNumber))
+                }
+                let digit = self.input.byteAt(self.pos)
+                if digit < 48 || digit > 57 {
+                    return Err(self.errorAt(.InvalidNumber))
+                }
+                while self.pos < length {
+                    let next = self.input.byteAt(self.pos)
+                    if next < 48 || next > 57 {
+                        break
+                    }
+                    self.advance()
+                }
+            }
+        }
+        if self.pos < length {
+            let byte = self.input.byteAt(self.pos)
+            if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 44 ||
+                byte == 93 || byte == 125 {
+                return Ok(())
+            }
+            return Err(self.errorAt(.InvalidNumber))
+        }
+        return Ok(())
+    }
+
+    @NoAlloc @NoPanic
+    fun scanLiteral(mut self, expected: Text) -> Result<Unit, JsonError> {
+        let expectedBytes = expected.asBytes()
+        let length = self.input.len()
+        let available = length -% self.pos
+        if available < expectedBytes.len() {
+            var i: USize = 0
+            while i < available {
+                if self.input.byteAt(self.pos + i) != expectedBytes[i] {
+                    return Err(self.errorAt(.LiteralMismatch))
+                }
+                i += 1
+            }
+            return Err(self.errorAt(.UnexpectedEnd))
+        }
+        var i: USize = 0
+        while i < expectedBytes.len() {
+            if self.input.byteAt(self.pos) != expectedBytes[i] {
+                return Err(self.errorAt(.LiteralMismatch))
+            }
+            self.advance()
+            i += 1
+        }
+        if self.pos < length {
+            let byte = self.input.byteAt(self.pos)
+            if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 44 ||
+                byte == 93 || byte == 125 {
+                return Ok(())
+            }
+            return Err(self.errorAt(.LiteralMismatch))
+        }
+        return Ok(())
+    }
+
+    /// Skips whitespace and returns the next token, or `None` at end of input.
+    ///
+    /// Numbers are validated against the RFC 8259 grammar, strings validate escapes,
+    /// control bytes, and surrogate pairs, and literals must be followed by a delimiter.
+    @NoAlloc
+    pub fun next(mut self) -> Result<Option<JsonToken>, JsonError> {
+        self.skipWhitespace()
+        let length = self.input.len()
+        if self.pos >= length {
+            return Ok(None)
+        }
+        let start = self.pos
+        let byte = self.input.byteAt(self.pos)
+        if byte == 123 {
+            self.advance()
+            return Ok(Some(JsonToken { kind: .ObjectStart, raw: self.input.slice(start, self.pos), start: start }))
+        }
+        if byte == 125 {
+            self.advance()
+            return Ok(Some(JsonToken { kind: .ObjectEnd, raw: self.input.slice(start, self.pos), start: start }))
+        }
+        if byte == 91 {
+            self.advance()
+            return Ok(Some(JsonToken { kind: .ArrayStart, raw: self.input.slice(start, self.pos), start: start }))
+        }
+        if byte == 93 {
+            self.advance()
+            return Ok(Some(JsonToken { kind: .ArrayEnd, raw: self.input.slice(start, self.pos), start: start }))
+        }
+        if byte == 58 {
+            self.advance()
+            return Ok(Some(JsonToken { kind: .Colon, raw: self.input.slice(start, self.pos), start: start }))
+        }
+        if byte == 44 {
+            self.advance()
+            return Ok(Some(JsonToken { kind: .Comma, raw: self.input.slice(start, self.pos), start: start }))
+        }
+        if byte == 34 {
+            match self.scanString() {
+                Ok(_) => return Ok(Some(JsonToken { kind: .String, raw: self.input.slice(start, self.pos), start: start }))
+                Err(error) => return Err(error)
+            }
+        }
+        if byte == 116 {
+            match self.scanLiteral("true") {
+                Ok(_) => return Ok(Some(JsonToken { kind: .True, raw: self.input.slice(start, self.pos), start: start }))
+                Err(error) => return Err(error)
+            }
+        }
+        if byte == 102 {
+            match self.scanLiteral("false") {
+                Ok(_) => return Ok(Some(JsonToken { kind: .False, raw: self.input.slice(start, self.pos), start: start }))
+                Err(error) => return Err(error)
+            }
+        }
+        if byte == 110 {
+            match self.scanLiteral("null") {
+                Ok(_) => return Ok(Some(JsonToken { kind: .Null, raw: self.input.slice(start, self.pos), start: start }))
+                Err(error) => return Err(error)
+            }
+        }
+        if byte == 45 || (byte >= 48 && byte <= 57) {
+            match self.scanNumber() {
+                Ok(_) => return Ok(Some(JsonToken { kind: .Number, raw: self.input.slice(start, self.pos), start: start }))
+                Err(error) => return Err(error)
+            }
+        }
+        return Err(self.errorAt(.UnexpectedByte))
+    }
+}
+
+/// Writes `text` as a quoted JSON string to `sink` without allocating.
+///
+/// With `asciiOnly` false, valid UTF-8 outside escapes is copied in bulk. With
+/// `asciiOnly` true, non-ASCII scalars are emitted as `\uXXXX` escapes.
+pub fun writeJsonString<S: FormatSink>(mut sink: S, text: Text, asciiOnly: Bool) -> Result<Unit, FormatError> {
+    sink.writeText("\"")?
+    if asciiOnly {
+        return writeJsonStringAscii(mut sink, text)
+    }
+    let bytes = text.asBytes()
+    let length = bytes.len()
+    let hex = "0123456789abcdef"
+    var start: USize = 0
+    var index: USize = 0
+    while index < length {
+        let byte = bytes[index]
+        if byte >= 0x20 && byte != 34 && byte != 92 {
+            index += 1
+            continue
+        }
+        if index > start {
+            sink.writeText(text.slice(start, index))?
+        }
+        if byte == 34 {
+            sink.writeText("\\\"")?
+        } else if byte == 92 {
+            sink.writeText("\\\\")?
+        } else if byte == 8 {
+            sink.writeText("\\b")?
+        } else if byte == 9 {
+            sink.writeText("\\t")?
+        } else if byte == 10 {
+            sink.writeText("\\n")?
+        } else if byte == 12 {
+            sink.writeText("\\f")?
+        } else if byte == 13 {
+            sink.writeText("\\r")?
+        } else {
+            var escape: Array<U8, 6> = [92, 117, 48, 48, 0, 0]
+            escape[4] = hex.byteAt((byte >> 4) as USize)
+            escape[5] = hex.byteAt((byte & 15) as USize)
+            match Text.fromUtf8(escape.view().slice(0, 6)) {
+                Ok(value) => sink.writeText(value)?,
+                Err(_) => return Err(.SinkFailed),
+            }
+        }
+        index += 1
+        start = index
+    }
+    if start < length {
+        sink.writeText(text.slice(start, length))?
+    }
+    return sink.writeText("\"")
+}
+
+fun writeJsonStringAscii<S: FormatSink>(mut sink: S, text: Text) -> Result<Unit, FormatError> {
+    let hex = "0123456789abcdef"
+    for ch in text.chars() {
+        let code = ch.toU32()
+        if code == 34 {
+            sink.writeText("\\\"")?
+        } else if code == 92 {
+            sink.writeText("\\\\")?
+        } else if code == 8 {
+            sink.writeText("\\b")?
+        } else if code == 9 {
+            sink.writeText("\\t")?
+        } else if code == 10 {
+            sink.writeText("\\n")?
+        } else if code == 12 {
+            sink.writeText("\\f")?
+        } else if code == 13 {
+            sink.writeText("\\r")?
+        } else if code < 0x20 {
+            var escape: Array<U8, 6> = [92, 117, 48, 48, 0, 0]
+            escape[4] = hex.byteAt((code >> 4) as USize)
+            escape[5] = hex.byteAt((code & 15) as USize)
+            match Text.fromUtf8(escape.view().slice(0, 6)) {
+                Ok(value) => sink.writeText(value)?,
+                Err(_) => return Err(.SinkFailed),
+            }
+        } else if code < 0x7F {
+            var byteBuffer: Array<U8, 1> = [U8.truncate(code)]
+            match Text.fromUtf8(byteBuffer.view().slice(0, 1)) {
+                Ok(value) => sink.writeText(value)?,
+                Err(_) => return Err(.SinkFailed),
+            }
+        } else if code <= 0xFFFF {
+            let escape = hex4Escape(code, hex)
+            match Text.fromUtf8(escape.view().slice(0, 6)) {
+                Ok(value) => sink.writeText(value)?,
+                Err(_) => return Err(.SinkFailed),
+            }
+        } else {
+            let adjusted = code - 0x10000
+            let high: U32 = 0xD800 + (adjusted >> 10)
+            let low: U32 = 0xDC00 + (adjusted & 0x3FF)
+            let first = hex4Escape(high, hex)
+            let second = hex4Escape(low, hex)
+            match Text.fromUtf8(first.view().slice(0, 6)) {
+                Ok(value) => sink.writeText(value)?,
+                Err(_) => return Err(.SinkFailed),
+            }
+            match Text.fromUtf8(second.view().slice(0, 6)) {
+                Ok(value) => sink.writeText(value)?,
+                Err(_) => return Err(.SinkFailed),
+            }
+        }
+    }
+    return sink.writeText("\"")
+}
+
+fun hex4Escape(code: U32, hex: Text) -> Array<U8, 6> {
+    var escape: Array<U8, 6> = [92, 117, 0, 0, 0, 0]
+    escape[2] = hex.byteAt(((code >> 12) & 15) as USize)
+    escape[3] = hex.byteAt(((code >> 8) & 15) as USize)
+    escape[4] = hex.byteAt(((code >> 4) & 15) as USize)
+    escape[5] = hex.byteAt((code & 15) as USize)
+    return escape
+}
+
+/// Writes a canonical JSON number to `sink` without allocating.
+///
+/// Integers use decimal notation. Floats use the shortest decimal that round-trips
+/// to the same binary64 value, with a `.` or exponent so they reparse as floats.
+pub fun writeJsonNumber<S: FormatSink>(mut sink: S, value: JsonNumber) -> Result<Unit, FormatError> {
+    match value.repr {
+        .Int(number) => {
+            if number < 0 {
+                sink.writeText("-")?
+                let magnitude = ((0 -% (number +% 1)) as U64) +% 1
+                return writeUnsignedDecimal(mut sink, magnitude)
+            }
+            return writeUnsignedDecimal(mut sink, number as U64)
+        }
+        .Uint(number) => return writeUnsignedDecimal(mut sink, number),
+        .Float(number) => {
+            var buffer: Array<U8, 64> = [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]
+            let length = formatJsonFloat(number, mut buffer)
+            if length == 0 {
+                return Err(.SinkFailed)
+            }
+            match Text.fromUtf8(buffer.view().slice(0, length)) {
+                Ok(text) => return sink.writeText(text),
+                Err(_) => return Err(.SinkFailed),
+            }
+        }
+    }
+}
+
+fun writeUnsignedDecimal<S: FormatSink>(mut sink: S, value: U64) -> Result<Unit, FormatError> {
+    var buffer: Array<U8, 20> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    var remaining = value
+    var first: USize = 20
+    loop {
+        first -%= 1
+        buffer[first] = 48 +% U8.truncate(remaining % 10)
+        remaining /= 10
+        if remaining == 0 {
+            break
+        }
+    }
+    match Text.fromUtf8(buffer.view().slice(first, 20)) {
+        Ok(text) => return sink.writeText(text),
+        Err(_) => return Err(.SinkFailed),
+    }
+    return Ok(())
+}
+
+fun f64Bits(value: F64) -> U64 {
+    var stored = value
+    return ptrReadMut::<U64>(ptrCast::<F64, U64>(addressOfMut::<F64>(mut stored)))
+}
+
+struct DecimalBig {
+    limbs: Array<U32, 96>
+    used: USize
+}
+
+impl DecimalBig {
+    fun new(value: U64) -> DecimalBig {
+        let low = U32.truncate(value % 1000000000)
+        let high = U32.truncate(value / 1000000000)
+        var limbs: Array<U32, 96> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        limbs[0] = low
+        if high == 0 {
+            return DecimalBig { limbs: limbs, used: 1 }
+        }
+        limbs[1] = high
+        return DecimalBig { limbs: limbs, used: 2 }
+    }
+
+    fun mulSmall(mut self, factor: U32) {
+        var carry: U64 = 0
+        var index: USize = 0
+        while index < self.used {
+            let product: U64 = (self.limbs[index] as U64) * (factor as U64) + carry
+            self.limbs[index] = U32.truncate(product % 1000000000)
+            carry = product / 1000000000
+            index += 1
+        }
+        while carry != 0 {
+            self.limbs[self.used] = U32.truncate(carry % 1000000000)
+            self.used += 1
+            carry /= 1000000000
+        }
+    }
+
+    fun digitCount(self) -> USize {
+        var top = self.limbs[self.used - 1]
+        var digits: USize = 0
+        while top != 0 {
+            top /= 10
+            digits += 1
+        }
+        return digits + (self.used - 1) * 9
+    }
+}
+
+/// Formats a finite binary64 as the shortest decimal that round-trips to the same bits.
+/// Returns the written length, or 0 if `value` is not finite.
+fun formatJsonFloat(value: F64, mut buffer: Array<U8, 64>) -> USize {
+    let bits = f64Bits(value)
+    let exponentBits = (bits >> 52) & 0x7FF
+    let fraction = bits & 0xFFFFFFFFFFFFF
+    let negative = (bits >> 63) != 0
+    if exponentBits == 0x7FF {
+        return 0
+    }
+    if exponentBits == 0 && fraction == 0 {
+        var pos: USize = 0
+        if negative {
+            buffer[0] = 45
+            pos = 1
+        }
+        buffer[pos] = 48
+        buffer[pos + 1] = 46
+        buffer[pos + 2] = 48
+        return pos + 3
+    }
+    var mantissa: U64 = 0
+    var binaryExponent: I32 = 0
+    if exponentBits == 0 {
+        mantissa = fraction
+        binaryExponent = -1074
+    } else {
+        let implicitBit: U64 = 1 << 52
+        mantissa = implicitBit | fraction
+        binaryExponent = I32.truncate(exponentBits) - 1023 - 52
+    }
+    var big = DecimalBig.new(mantissa)
+    var decimalScale: I32 = 0
+    if binaryExponent >= 0 {
+        var remaining = binaryExponent
+        while remaining >= 29 {
+            big.mulSmall(536870912)
+            remaining -= 29
+        }
+        if remaining > 0 {
+            var factor: U32 = 1
+            while remaining > 0 {
+                factor = factor * 2
+                remaining -= 1
+            }
+            big.mulSmall(factor)
+        }
+    } else {
+        decimalScale = 0 - binaryExponent
+        var remaining = decimalScale
+        while remaining >= 13 {
+            big.mulSmall(1220703125)
+            remaining -= 13
+        }
+        if remaining > 0 {
+            var factor: U32 = 1
+            while remaining > 0 {
+                factor = factor * 5
+                remaining -= 1
+            }
+            big.mulSmall(factor)
+        }
+    }
+    let totalDigits = big.digitCount()
+    var leading: Array<U8, 18> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var stored: USize = 0
+    var restNonZero = false
+    var topLimb = big.limbs[big.used - 1]
+    var topDigits: USize = 0
+    while topLimb != 0 {
+        topLimb /= 10
+        topDigits += 1
+    }
+    var limbIndex = big.used
+    while limbIndex > 0 {
+        limbIndex -= 1
+        var limbValue = big.limbs[limbIndex]
+        var temp: Array<U8, 9> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var tempPos: USize = 9
+        while tempPos > 0 {
+            tempPos -= 1
+            temp[tempPos] = U8.truncate(limbValue % 10)
+            limbValue /= 10
+        }
+        var digitPos: USize = 0
+        if limbIndex == big.used - 1 {
+            digitPos = 9 - topDigits
+        }
+        while digitPos < 9 {
+            let digit = temp[digitPos]
+            if stored < 18 {
+                leading[stored] = digit
+                stored += 1
+            } else if digit != 0 {
+                restNonZero = true
+            }
+            digitPos += 1
+        }
+    }
+    var decimalExponent: I32 = I32.truncate(totalDigits) - 1
+    if decimalScale > 0 {
+        decimalExponent -= decimalScale
+    }
+    var limit = totalDigits
+    if limit > 17 {
+        limit = 17
+    }
+    var significant: USize = 1
+    while significant <= limit {
+        let candidateLength = buildFloatCandidate(
+            leading,
+            totalDigits,
+            significant,
+            decimalExponent,
+            negative,
+            restNonZero,
+            mut buffer,
+        )
+        if candidateLength > 0 {
+            match Text.fromUtf8(buffer.view().slice(0, candidateLength)) {
+                Ok(text) => {
+                    match parseF64(text) {
+                        Ok(parsed) => {
+                            if f64Bits(parsed) == bits {
+                                return candidateLength
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        significant += 1
+    }
+    return 0
+}
+
+fun buildFloatCandidate(
+    digits: Array<U8, 18>,
+    totalDigits: USize,
+    significant: USize,
+    exponent: I32,
+    negative: Bool,
+    restNonZero: Bool,
+    mut buffer: Array<U8, 64>,
+) -> USize {
+    var work: Array<U8, 18> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var index: USize = 0
+    while index < significant {
+        work[index] = digits[index]
+        index += 1
+    }
+    var roundUp = false
+    if significant < totalDigits {
+        let dropped = digits[significant]
+        if dropped > 5 {
+            roundUp = true
+        } else if dropped == 5 {
+            var tailNonZero = restNonZero
+            var tailIndex = significant + 1
+            while tailIndex < 18 && tailIndex < totalDigits {
+                if digits[tailIndex] != 0 {
+                    tailNonZero = true
+                }
+                tailIndex += 1
+            }
+            if tailNonZero {
+                roundUp = true
+            } else if (work[significant - 1] & 1) != 0 {
+                roundUp = true
+            }
+        }
+    }
+    var carry = roundUp
+    var position = significant
+    while carry && position > 0 {
+        position -= 1
+        if work[position] < 9 {
+            work[position] = work[position] + 1
+            carry = false
+        } else {
+            work[position] = 0
+        }
+    }
+    var outExponent = exponent
+    var outDigits = significant
+    if carry {
+        work[0] = 1
+        outDigits = 1
+        outExponent += 1
+    } else {
+        while outDigits > 1 && work[outDigits - 1] == 0 {
+            outDigits -= 1
+        }
+    }
+    var out: USize = 0
+    if negative {
+        buffer[out] = 45
+        out += 1
+    }
+    if outExponent >= -6 && outExponent < 21 {
+        let point: I32 = outExponent + 1
+        if point <= 0 {
+            buffer[out] = 48
+            buffer[out + 1] = 46
+            out += 2
+            var zeros = 0 - point
+            while zeros > 0 {
+                buffer[out] = 48
+                out += 1
+                zeros -= 1
+            }
+            var digitIndex: USize = 0
+            while digitIndex < outDigits {
+                buffer[out] = 48 + work[digitIndex]
+                out += 1
+                digitIndex += 1
+            }
+        } else if point >= I32.truncate(outDigits) {
+            var digitIndex: USize = 0
+            while digitIndex < outDigits {
+                buffer[out] = 48 + work[digitIndex]
+                out += 1
+                digitIndex += 1
+            }
+            var zeros = point - I32.truncate(outDigits)
+            while zeros > 0 {
+                buffer[out] = 48
+                out += 1
+                zeros -= 1
+            }
+            buffer[out] = 46
+            buffer[out + 1] = 48
+            out += 2
+        } else {
+            let split = point as USize
+            var digitIndex: USize = 0
+            while digitIndex < split {
+                buffer[out] = 48 + work[digitIndex]
+                out += 1
+                digitIndex += 1
+            }
+            buffer[out] = 46
+            out += 1
+            while digitIndex < outDigits {
+                buffer[out] = 48 + work[digitIndex]
+                out += 1
+                digitIndex += 1
+            }
+        }
+    } else {
+        buffer[out] = 48 + work[0]
+        out += 1
+        if outDigits > 1 {
+            buffer[out] = 46
+            out += 1
+            var digitIndex: USize = 1
+            while digitIndex < outDigits {
+                buffer[out] = 48 + work[digitIndex]
+                out += 1
+                digitIndex += 1
+            }
+        }
+        buffer[out] = 101
+        out += 1
+        var magnitude: U32 = 0
+        if outExponent < 0 {
+            buffer[out] = 45
+            out += 1
+            magnitude = U32.truncate(0 - outExponent)
+        } else {
+            magnitude = U32.truncate(outExponent)
+        }
+        if magnitude >= 100 {
+            buffer[out] = 48 + U8.truncate(magnitude / 100)
+            out += 1
+            buffer[out] = 48 + U8.truncate((magnitude / 10) % 10)
+            out += 1
+            buffer[out] = 48 + U8.truncate(magnitude % 10)
+            out += 1
+        } else if magnitude >= 10 {
+            buffer[out] = 48 + U8.truncate(magnitude / 10)
+            out += 1
+            buffer[out] = 48 + U8.truncate(magnitude % 10)
+            out += 1
+        } else {
+            buffer[out] = 48 + U8.truncate(magnitude)
+            out += 1
+        }
+    }
+    return out
+}
+
+/// Options controlling JSON text formatting.
+@Derive(Eq, Debug)
+pub copy struct WriteOptions {
+    pub pretty: Bool
+    pub indentSpaces: USize
+    pub asciiOnly: Bool
+}
+
+impl WriteOptions {
+    /// Compact output with no extra whitespace.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun compact() -> WriteOptions {
+        return WriteOptions { pretty: false, indentSpaces: 0, asciiOnly: false }
+    }
+
+    /// Indented output using `indentSpaces` spaces per level.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun pretty(indentSpaces: USize) -> WriteOptions {
+        return WriteOptions { pretty: true, indentSpaces: indentSpaces, asciiOnly: false }
+    }
+}
+
+/// Error returned by streaming JSON output.
+@Derive(Eq, Debug)
+pub copy enum JsonWriteError {
+    /// The underlying sink reported failure.
+    SinkFailed
+    /// A non-finite float cannot be represented in JSON.
+    NonFiniteNumber
+    /// A writer method was called in a position that would produce invalid JSON.
+    InvalidState
+    /// Nesting exceeded the writer's inline container stack.
+    DepthExceeded
+}
+
+/// Streaming JSON token sink with structural state validation.
+pub interface JsonSink {
+    fun writeNull(mut self) -> Result<Unit, JsonWriteError>
+    fun writeBool(mut self, value: Bool) -> Result<Unit, JsonWriteError>
+    fun writeNumber(mut self, value: JsonNumber) -> Result<Unit, JsonWriteError>
+    fun writeString(mut self, value: Text) -> Result<Unit, JsonWriteError>
+    fun beginArray(mut self) -> Result<Unit, JsonWriteError>
+    fun endArray(mut self) -> Result<Unit, JsonWriteError>
+    fun beginObject(mut self) -> Result<Unit, JsonWriteError>
+    fun writeField(mut self, name: Text) -> Result<Unit, JsonWriteError>
+    fun endObject(mut self) -> Result<Unit, JsonWriteError>
+}
+
+const writerMaxDepth: USize = 128
+
+/// Zero-allocation streaming JSON writer with structural validation.
+///
+/// The writer itself performs no heap allocation; only the underlying [FormatSink]
+/// may allocate or perform I/O. Each frame stores its container kind, whether it
+/// already has an item, and whether an object field awaits its value.
+pub struct JsonWriter<S: FormatSink> {
+    sink: S
+    options: WriteOptions
+    rootWritten: Bool
+    depth: USize
+    stack: Array<U64, 16>
+}
+
+impl<S: FormatSink> JsonWriter<S> {
+    /// Creates a writer emitting through `sink` with `options`.
+    @NoAlloc @NoPanic @Total
+    pub fun new(move sink: S, options: WriteOptions) -> JsonWriter<S> {
+        var stack: Array<U64, 16> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        return JsonWriter {
+            sink: move sink,
+            options: options,
+            rootWritten: false,
+            depth: 0,
+            stack: stack,
+        }
+    }
+
+    /// Returns the underlying sink without checking writer state.
+    @NoAlloc @NoPanic @Total
+    pub fun intoInner(move self) -> S {
+        let JsonWriter {
+            sink: movedSink,
+            options: ignoredOptions,
+            rootWritten: ignoredRoot,
+            depth: ignoredDepth,
+            stack: ignoredStack,
+        } = move self
+        return move movedSink
+    }
+
+    /// Writes an `I64` number in the current value position.
+    pub fun writeI64(mut self, value: I64) -> Result<Unit, JsonWriteError> {
+        return self.writeNumber(JsonNumber.fromI64(value))
+    }
+
+    /// Writes a `U64` number in the current value position.
+    pub fun writeU64(mut self, value: U64) -> Result<Unit, JsonWriteError> {
+        return self.writeNumber(JsonNumber.fromU64(value))
+    }
+
+    /// Writes a finite `F64` number, or returns `NonFiniteNumber`.
+    pub fun writeF64(mut self, value: F64) -> Result<Unit, JsonWriteError> {
+        match JsonNumber.fromF64(value) {
+            Some(number) => return self.writeNumber(number)
+            None => return Err(.NonFiniteNumber)
+        }
+    }
+
+    /// Verifies a complete single value was written and returns the underlying sink.
+    pub fun finish(move self) -> Result<S, JsonWriteError> {
+        if self.depth != 0 || !self.rootWritten {
+            return Err(.InvalidState)
+        }
+        let JsonWriter {
+            sink: movedSink,
+            options: ignoredOptions,
+            rootWritten: ignoredRoot,
+            depth: ignoredDepth,
+            stack: ignoredStack,
+        } = move self
+        return Ok(move movedSink)
+    }
+
+    @NoAlloc @NoPanic @Total
+    fun stateAt(self, index: USize) -> U64 {
+        let wordIndex = index / 16
+        let shift: U64 = ((index % 16) as U64) * 4
+        return (self.stack[wordIndex] >> shift) & 15
+    }
+
+    @NoAlloc @NoPanic @Total
+    fun setState(mut self, index: USize, value: U64) {
+        let wordIndex = index / 16
+        let shift: U64 = ((index % 16) as U64) * 4
+        let mask: U64 = 15 << shift
+        self.stack[wordIndex] = (self.stack[wordIndex] & ~mask) | ((value & 15) << shift)
+    }
+
+    fun writeTextRaw(mut self, text: Text) -> Result<Unit, JsonWriteError> {
+        match self.sink.writeText(text) {
+            Ok(_) => return Ok(())
+            Err(_) => return Err(.SinkFailed)
+        }
+    }
+
+    fun newlineIndent(mut self, depth: USize) -> Result<Unit, JsonWriteError> {
+        self.writeTextRaw("\n")?
+        var count = depth * self.options.indentSpaces
+        while count > 0 {
+            self.writeTextRaw(" ")?
+            count -= 1
+        }
+        return Ok(())
+    }
+
+    fun writeQuoted(mut self, text: Text) -> Result<Unit, JsonWriteError> {
+        match writeJsonString(mut self.sink, text, self.options.asciiOnly) {
+            Ok(_) => return Ok(())
+            Err(_) => return Err(.SinkFailed)
+        }
+    }
+
+    fun writeNumberRaw(mut self, value: JsonNumber) -> Result<Unit, JsonWriteError> {
+        match writeJsonNumber(mut self.sink, value) {
+            Ok(_) => return Ok(())
+            Err(_) => return Err(.SinkFailed)
+        }
+    }
+
+    fun prepareValue(mut self) -> Result<Unit, JsonWriteError> {
+        if self.depth == 0 {
+            if self.rootWritten {
+                return Err(.InvalidState)
+            }
+            self.rootWritten = true
+            return Ok(())
+        }
+        let top = self.depth - 1
+        let state = self.stateAt(top)
+        if (state & 1) != 0 {
+            if (state & 4) == 0 {
+                return Err(.InvalidState)
+            }
+            self.setState(top, state & ~4)
+            return Ok(())
+        }
+        if (state & 2) != 0 {
+            self.writeTextRaw(",")?
+            if self.options.pretty {
+                self.newlineIndent(self.depth)?
+            }
+        } else if self.options.pretty {
+            self.newlineIndent(self.depth)?
+        }
+        self.setState(top, state | 2)
+        return Ok(())
+    }
+}
+
+impl<S: FormatSink> JsonSink for JsonWriter<S> {
+    fun writeNull(mut self) -> Result<Unit, JsonWriteError> {
+        self.prepareValue()?
+        return self.writeTextRaw("null")
+    }
+
+    fun writeBool(mut self, value: Bool) -> Result<Unit, JsonWriteError> {
+        self.prepareValue()?
+        if value {
+            return self.writeTextRaw("true")
+        }
+        return self.writeTextRaw("false")
+    }
+
+    fun writeNumber(mut self, value: JsonNumber) -> Result<Unit, JsonWriteError> {
+        self.prepareValue()?
+        return self.writeNumberRaw(value)
+    }
+
+    fun writeString(mut self, value: Text) -> Result<Unit, JsonWriteError> {
+        self.prepareValue()?
+        return self.writeQuoted(value)
+    }
+
+    fun beginArray(mut self) -> Result<Unit, JsonWriteError> {
+        if self.depth >= writerMaxDepth {
+            return Err(.DepthExceeded)
+        }
+        self.prepareValue()?
+        self.writeTextRaw("[")?
+        self.setState(self.depth, 0)
+        self.depth += 1
+        return Ok(())
+    }
+
+    fun endArray(mut self) -> Result<Unit, JsonWriteError> {
+        if self.depth == 0 {
+            return Err(.InvalidState)
+        }
+        let top = self.depth - 1
+        let state = self.stateAt(top)
+        if (state & 1) != 0 {
+            return Err(.InvalidState)
+        }
+        if self.options.pretty && (state & 2) != 0 {
+            self.newlineIndent(top)?
+        }
+        self.writeTextRaw("]")?
+        self.setState(top, 0)
+        self.depth -= 1
+        return Ok(())
+    }
+
+    fun beginObject(mut self) -> Result<Unit, JsonWriteError> {
+        if self.depth >= writerMaxDepth {
+            return Err(.DepthExceeded)
+        }
+        self.prepareValue()?
+        self.writeTextRaw("{{")?
+        self.setState(self.depth, 1)
+        self.depth += 1
+        return Ok(())
+    }
+
+    fun writeField(mut self, name: Text) -> Result<Unit, JsonWriteError> {
+        if self.depth == 0 {
+            return Err(.InvalidState)
+        }
+        let top = self.depth - 1
+        let state = self.stateAt(top)
+        if (state & 1) == 0 || (state & 4) != 0 {
+            return Err(.InvalidState)
+        }
+        if (state & 2) != 0 {
+            self.writeTextRaw(",")?
+        }
+        if self.options.pretty {
+            self.newlineIndent(self.depth)?
+        }
+        self.writeQuoted(name)?
+        self.writeTextRaw(":")?
+        if self.options.pretty {
+            self.writeTextRaw(" ")?
+        }
+        self.setState(top, state | 2 | 4)
+        return Ok(())
+    }
+
+    fun endObject(mut self) -> Result<Unit, JsonWriteError> {
+        if self.depth == 0 {
+            return Err(.InvalidState)
+        }
+        let top = self.depth - 1
+        let state = self.stateAt(top)
+        if (state & 1) == 0 || (state & 4) != 0 {
+            return Err(.InvalidState)
+        }
+        if self.options.pretty && (state & 2) != 0 {
+            self.newlineIndent(top)?
+        }
+        self.writeTextRaw("}}")?
+        self.setState(top, 0)
+        self.depth -= 1
+        return Ok(())
+    }
+}
+
+fun utf8EncodeScalar(scalar: U32, mut buffer: Array<U8, 4>) -> USize {
+    if scalar < 0x80 {
+        buffer[0] = U8.truncate(scalar)
+        return 1
+    }
+    if scalar < 0x800 {
+        buffer[0] = U8.truncate(0xC0 | (scalar >> 6))
+        buffer[1] = U8.truncate(0x80 | (scalar & 0x3F))
+        return 2
+    }
+    if scalar < 0x10000 {
+        buffer[0] = U8.truncate(0xE0 | (scalar >> 12))
+        buffer[1] = U8.truncate(0x80 | ((scalar >> 6) & 0x3F))
+        buffer[2] = U8.truncate(0x80 | (scalar & 0x3F))
+        return 3
+    }
+    buffer[0] = U8.truncate(0xF0 | (scalar >> 18))
+    buffer[1] = U8.truncate(0x80 | ((scalar >> 12) & 0x3F))
+    buffer[2] = U8.truncate(0x80 | ((scalar >> 6) & 0x3F))
+    buffer[3] = U8.truncate(0x80 | (scalar & 0x3F))
+    return 4
+}
+
+/// Decodes a validated JSON string token (including its quotes) into `sink` without allocating.
+pub fun decodeJsonString<S: FormatSink>(raw: Text, mut sink: S) -> Result<Unit, FormatError> {
+    let bytes = raw.asBytes()
+    let length = bytes.len()
+    if length < 2 {
+        return Ok(())
+    }
+    let end = length - 1
+    var textStart: USize = 1
+    var index: USize = 1
+    while index < end {
+        let byte = bytes[index]
+        if byte != 92 {
+            index += 1
+            continue
+        }
+        if index > textStart {
+            sink.writeText(raw.slice(textStart, index))?
+        }
+        index += 1
+        let escape = bytes[index]
+        if escape == 117 {
+            var code: U32 = 0
+            var count: USize = 0
+            index += 1
+            while count < 4 {
+                let digit = match JsonLexer.hexDigitValue(bytes[index + count]) {
+                    Some(value) => value
+                    None => return Err(.SinkFailed),
+                }
+                code = code * 16 + digit
+                count += 1
+            }
+            index += 4
+            if code >= 0xD800 && code <= 0xDBFF {
+                index += 2
+                var low: U32 = 0
+                count = 0
+                while count < 4 {
+                    let digit = match JsonLexer.hexDigitValue(bytes[index + count]) {
+                        Some(value) => value
+                        None => return Err(.SinkFailed),
+                    }
+                    low = low * 16 + digit
+                    count += 1
+                }
+                index += 4
+                let scalar = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                var encoded: Array<U8, 4> = [0, 0, 0, 0]
+                let encodedLen = utf8EncodeScalar(scalar, mut encoded)
+                match Text.fromUtf8(encoded.view().slice(0, encodedLen)) {
+                    Ok(text) => sink.writeText(text)?,
+                    Err(_) => return Err(.SinkFailed),
+                }
+            } else {
+                var encoded: Array<U8, 4> = [0, 0, 0, 0]
+                let encodedLen = utf8EncodeScalar(code, mut encoded)
+                match Text.fromUtf8(encoded.view().slice(0, encodedLen)) {
+                    Ok(text) => sink.writeText(text)?,
+                    Err(_) => return Err(.SinkFailed),
+                }
+            }
+        } else {
+            var decoded: U8 = escape
+            if escape == 98 {
+                decoded = 8
+            } else if escape == 102 {
+                decoded = 12
+            } else if escape == 110 {
+                decoded = 10
+            } else if escape == 114 {
+                decoded = 13
+            } else if escape == 116 {
+                decoded = 9
+            } else if escape == 34 || escape == 92 || escape == 47 {
+                decoded = escape
+            } else {
+                return Err(.SinkFailed)
+            }
+            index += 1
+            var single: Array<U8, 1> = [decoded]
+            match Text.fromUtf8(single.view().slice(0, 1)) {
+                Ok(text) => sink.writeText(text)?,
+                Err(_) => return Err(.SinkFailed),
+            }
+        }
+        textStart = index
+    }
+    if textStart < end {
+        return sink.writeText(raw.slice(textStart, end))
+    }
+    return Ok(())
+}
