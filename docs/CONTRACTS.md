@@ -46,12 +46,12 @@ pub fun version(data: Bytes) -> Option<U16> {
 
 ## 3. 行为契约
 
-`@Requires` 和 `@Ensures` 是可终止、无副作用的布尔表达式，允许常量、已初始化参数、只读字段、比较、范围、布尔组合，以及：
+`@Requires` 和 `@Ensures` 是可终止、无副作用的布尔表达式，允许常量、已初始化参数、只读字段、比较、范围、布尔组合、`old(expr)`、`result` 与模式判断，以及：
 
 - 调用同时标有 `@Pure`、`@NoPanic` 和 `@Total` 的函数和方法，如 `self.len()`、`text.isCharBoundary(n)`；
 - 蕴含 `a ==> b`，优先级最低且右结合；
 - `@Ensures` 中的 `old(expr)`，表示进入函数时 `expr` 的值，用于为 `mut` 参数写后置条件；
-- 模式判断 `result is Ok(value)`，绑定的名字在同一蕴含的右侧可用。
+- 模式判断 `result is Some(value)` / `result is Ok(value)`，绑定的名字在同一蕴含的右侧可用；布尔结果条件可写 `result ==> ...`、`!result ==> ...` 或无前置分段 `true ==> ...`。标准库常以 `result is Ok(written) ==> ...` 等形式表达成功保证。
 
 契约中的整数运算按数学整数计算，不会溢出。禁止分配、IO、移动、隐式 panic、量词和其他函数调用。后置条件可读取返回值与仍有效参数，不能读取已转移资源。
 
@@ -79,8 +79,8 @@ pub fun push(mut self, move value: T)
 2. **分支细化**：`if`、`while` 和 `&&` 左侧条件在为真的分支中成立，为假时其否定成立。`return`、`break`、`continue` 和 `Never` 调用之后，导致提前退出的条件的否定在后续代码中成立。`is` 和 `?` 的成功分支得到相应的模式事实。
 3. **循环**：`for i in a..b` 在循环体内给出 `a <= i` 与 `i < b`，`..=` 给出 `i <= b`。其他循环只保留循环中未被修改的项的事实。
 4. **调用**：被调者的 `@Ensures` 在调用后成为事实，`@Requires` 须由当前事实蕴含才算静态证明。
-5. **失效**：对一个位置的赋值或 `mut` 访问使所有提及该位置或依赖其 `len()`/`hasSlot(...)` 的事实失效；随后立即套用该调用的 `@Ensures` 恢复不变式（例如 `Map.atMut(slot)` 仅改写槽位内元素值，其 `@Ensures` 保持 `self.hasSlot(slot)` 与 `self.len() == old(self.len())` 成立）。
-6. 跨函数推理只通过声明摘要中的契约进行，不展开被调函数体：调用点把被调者 `@Ensures` 的蕴含前提与结论按实参和返回值实例化，前提被当前事实蕴含时把结论加入调用方事实；整数常量按模块摘要中的字面值折叠。普通表达式检查复用同一线性边界引擎：`@NoPanic` 下的索引访问若被当前分支条件、范围循环边界或函数 `@Requires` 蕴含上下界，则不再计入 Panic 效果；`@NoPanic` 调用带 `@Requires` 的自由函数时必须证明前置条件，否则报告 `E0309`；任何调用者能静态证伪前置条件时也报告 `E0309`。调用规则实例化按绑定身份同时替换形参与常量，避免交换实参、改名形参或同名常量/参数遮蔽造成错误推导；常量表达式与局部别名在返回路径先折叠/追踪到具体构造（如 `Some(x)`）再匹配模式后置条件。不做非线性乘除推理、量词推理和堆形状推理，契约之外的调用结果没有事实。判定使用常量比较、线性项规范化与整数上下界推理。
+5. **失效**：对一个位置的赋值或 `mut` 访问使所有提及该位置或依赖其 `len()`/`hasSlot(...)` 的事实失效；随后立即套用该调用的 `@Ensures` 恢复不变式（例如 `Map.atMut(slot)` 仅改写槽位内元素值，其 `@Ensures` 保持 `self.hasSlot(slot)` 与 `self.len() == old(self.len())` 成立）。契约路径分析同步维护变量别名版本：赋值更新别名并失效提及旧值的事实；`if` 分支分别分析后只合并两边共同的事实、规则与相同别名，分支不一致的别名不再折叠初值或旧值。
+6. 跨函数推理只通过声明摘要中的契约进行，不展开被调函数体：调用点把被调者 `@Ensures` 的蕴含前提与结论按实参和返回值实例化，前提被当前事实蕴含时把结论加入调用方事实；整数常量按模块作用域可见绑定与声明身份解析字面值折叠（含通过 `use` 导入的常量，同时排除形参遮蔽）。普通表达式检查复用同一线性边界引擎：`@NoPanic` 下的索引访问若被当前分支条件、范围循环边界或函数 `@Requires` 蕴含上下界，则不再计入 Panic 效果；`@NoPanic` 调用带 `@Requires` 的自由函数或方法时必须证明前置条件，否则报告 `E0309`；任何调用者能静态证伪前置条件时也报告 `E0309`；未证明且非 `@NoPanic` 的调用保留运行时检查并给调用者加入可能的 `Panic` 效果，随调用图传播，间接调用链中的 `@NoPanic` 同样须证明。`context` 候选过滤与正式检查共享同一事实/契约判定：分支内由布尔调用后置条件（如 `startsWith` 蕴含长度和字符边界事实）及线性条件得到的事实也用于证明候选的 `@Requires`。调用规则实例化按绑定身份同时替换形参与常量，避免交换实参、改名形参或同名常量/参数遮蔽造成错误推导；常量表达式与局部别名在返回路径先折叠/追踪到具体构造（如 `Some(x)`）再匹配模式后置条件。不做非线性乘除推理、量词推理和堆形状推理，契约之外的调用结果没有事实。判定使用常量比较、线性项规范化与整数上下界推理。
 7. 可组合保证随声明摘要保存并在隐藏函数体（模块摘要/包产物复用）时继续生效。例如 `addLayoutSize` 的完整契约规定超过 `maxObjectBytes` 时返回 `invalidObjectSize`（上限加一），调用方据此只凭契约与常量即可证明对 `invalidObjectSize` 再累加任意非负尺寸仍返回该标记；若契约削弱为仅保证结果不超过标记，调用方缺失的保证必须报告为 `E0309`，不能静默通过。
 
 ## 5. 组合注解
@@ -159,10 +159,10 @@ example firstWord {
 - `queryStatus` 描述查询执行结果：`ok`、`ambiguous`、`noExpression`、`noTarget` 或 `error`；`sourceStatus` 描述源程序：`complete`、`incomplete`（存在合法 `hole` 草稿）或 `invalid`（其他错误）。正常 `check`/`build`/`test` 不放宽，仍对 `hole` 报 E0311。
 - `expected`/`actual` 区分上下文的唯一要求与原表达式实际类型；没有唯一上下文时 `expected` 为 `null`，并在 `expectedReason`/`unknowns` 说明原因。`--at <file>:<byte>` 选择包含该 UTF-8 字节的最内层表达式；没有表达式包含该字节时返回 `noExpression`。
 - `facts` 只包含当前查询位置确实成立的事实（分支条件与 `hasSlot` 槽位事实），每条带 `kind`、来源规则与源码位置；`move`、赋值或 `mut` 访问按绑定身份与字段路径使相关事实失效，失效记录进入 `lostFacts` 并保留建立位置、失效位置与原因，早退分支的否定在后续位置成立，变量遮蔽不会继承外层同名事实。`available` 区分读、写、消费和字段并给出权限原因，移动后、活跃借用冲突或不可见的名字与字段不列为可用。同一操作的权限判断与 `hasSlot` 前置条件由正式检查器和查询共享同一实现，诊断以 labels/notes 指向借用参数声明、视图声明、槽位事实的建立点与失效点。
-- `constraints` 聚合显式效果承诺与契约标注，`effects` 单独报告显式效果承诺，`derivedEffects` 报告推导效果，`returnSources` 报告返回来源约束。候选由期望类型、返回来源约束、可用值的权限与当前事实按正式类型合一和前置条件检查搜索得到：只接受权限允许、前置条件被当前事实蕴含、返回来源符合 `from` 且不违反调用方硬约束的调用链；不依赖特定方法名。`alternatives` 为每个候选附 `status`（待检查）、来源、所依赖事实、累计效果、导入与已用声明签名；`candidates` 是同一结果的表达式列表，均非穷尽且不声称通过行为示例。`examples` 按调用依赖裁剪，只保留直接或经有限调用边到达目标的断言；`--hole` 查询的 `behavior` 进一步按目标函数与断言变量反向裁剪 `setup` 行，去掉无关断言及其构造依赖；`--function` 同时解析自由函数与 `Type.method` 方法名，并纳入包级 `tests/**` 黑盒示例，方法查询无法证明直接依赖时保守回退到相关示例；`coverage` 标记核心上下文与搜索是否被预算截断；`evidence` 区分编译器已证明、示例实测和未运行。
+- `constraints` 聚合显式效果承诺与契约标注，`effects` 单独报告显式效果承诺，`derivedEffects` 报告推导效果，`returnSources` 报告返回来源约束。候选由期望类型、返回来源约束、可用值的权限与当前事实按正式类型合一和前置条件检查搜索得到：只接受权限允许、前置条件被当前事实蕴含、返回来源符合 `from` 且不违反调用方硬约束的调用链；不依赖特定方法名。`alternatives` 为每个候选附 `status`（待检查）、来源、所依赖事实、累计效果、导入与已用声明签名；`candidates` 是同一结果的表达式列表，均非穷尽且不声称通过行为示例。`examples` 按调用依赖裁剪，只保留直接或经有限调用边到达目标的断言；`--hole` 查询的 `behavior` 进一步按目标函数与断言变量反向裁剪 `setup` 行，去掉无关断言及其构造依赖；`--function` 同时解析自由函数与 `Type.method` 方法名，并纳入包级 `tests/**` 黑盒示例：先按完整限定名与限定后缀匹配，简单名优先查询包根内函数（方法同名时保留既有解析顺序）；多个同名自由函数或无法消除歧义时返回 `queryStatus: ambiguous` 与匹配列表；函数查询的 `behavior` 也按目标反向裁剪，无法直接裁剪时保守回退到相关示例；`coverage` 标记核心上下文与搜索是否被预算截断；`evidence` 区分编译器已证明、示例实测和未运行。
 - 未保存草稿通过只读覆盖层 `--overlay <project-relative-path>=<draft-file>` 生效，优先于磁盘内容；草稿检查不发布摘要缓存、不更新 `Zeno.api` 或已验证构建记录。`snapshotId` 覆盖影响语义的清单、目标、编译器版本、配置、生产源码哈希、`tests/**` 文件树与 `Zeno.api` 内容（含预检内存覆盖层），不含工作区绝对路径。
 
-补丁预检 `zeno preview <pkg> --edits edits.json --json` 使用同一快照模型：`edits.json` 含 `baseSnapshotId` 与 `edits`（工作区相对路径、原文件半开 UTF-8 字节区间、`replacement`）。拒绝过期基线、越界、无效 UTF-8 边界和重叠编辑，全部校验通过才一次性生成隔离候选，不覆写源文件、`Zeno.api` 或正式缓存。输出分列 `apiChanges`、`affected`（附调用原因与文件位置）、`checks`、`tests`、`behavior`、`unknowns` 与 `diagnostics`；只报告当前快照可见的调用方。`behavior` 独立比较基线与候选的示例 `expect` 断言与输入构造（`setupChanges`）及示例依赖函数（`dependencyChanges`），删除断言、改写期望、缩小输入域、修改示例调用的辅助函数或删除示例都使保护失败并可见；受保护执行同时恢复基线示例块及其基线依赖函数源码；默认不运行项目代码，未运行断言标 `not_run`；`--run-affected` 在隔离临时工作区运行受影响示例时使用恢复基线示例后的源码，候选改写验收条件不能掩盖回归。失败按 `failureKind` 区分业务差异（`behavior`）与安全失败（`safety`），并附反例断言、`detail` 与可重放的 `replay` 过滤命令；静态安全/契约诊断列入 `staticFailures`。`contractCompatibility` 对公开声明做语义比较：旧 `@Requires` 必须蕴含新前置（否则 `requires_strengthened` 阻断），新 `@Ensures` 必须蕴含旧后置（否则 `ensures_weakened` 阻断）；兼容的削弱前置或加强后置仅可见不阻断。`--run-affected` 还对变更的 `@Pure`、无契约、原生/Text 基本参数（至多 2 个）且无同模块辅助依赖的函数生成确定性边界输入，在隔离工作区将基线函数副本与候选并排执行，把区分输入、两侧结果与 `value_changed`/`candidate_panic` 分类写入 `behavior.differential`，并明确列出输入域与“相等不构成等价证明”的边界；发现差异使 `checks.differential.ok=false` 与预检失败；行为失败通过运行时 `expect failed at line N` 定位到具体基线断言并附 `failedLine`；示例复用同源克隆句柄时在 `evidenceLimits` 提示该证据无法区分返回句柄身份与互换句柄。公开摘要与 `Zeno.api` 不一致标记为 `E0312` 失败项，不自动更新摘要使其通过。
+补丁预检 `zeno preview <pkg> --edits edits.json --json` 使用同一快照模型：`edits.json` 含 `baseSnapshotId` 与 `edits`（工作区相对路径、原文件半开 UTF-8 字节区间、`replacement`）。拒绝过期基线、越界、无效 UTF-8 边界和重叠编辑，全部校验通过才一次性生成隔离候选，不覆写源文件、`Zeno.api` 或正式缓存。输出分列 `apiChanges`、`affected`（附调用原因与文件位置）、`checks`、`tests`、`behavior`、`unknowns` 与 `diagnostics`；只报告当前快照可见的调用方。`behavior` 独立比较基线与候选的示例 `expect` 断言与输入构造（`setupChanges`）及示例依赖函数（`dependencyChanges`）；依赖按真实解析调用图跨模块收集，包含 `expect` 内部嵌套调用产生的辅助函数，但不把直接断言目标函数当作依赖；删除断言、改写期望、缩小输入域、修改示例调用的辅助函数或删除示例都使保护失败并可见；受保护执行同时恢复基线示例块及其基线依赖函数源码（包括跨模块依赖所在模块）；默认不运行项目代码，未运行断言标 `not_run`；`--run-affected` 在隔离临时工作区运行受影响示例时使用恢复基线示例后的源码，候选改写验收条件不能掩盖回归。失败按 `failureKind` 区分业务差异（`behavior`）与安全失败（`safety`），并附反例断言、`detail` 与可重放的 `replay` 过滤命令；静态安全/契约诊断列入 `staticFailures`。`contractCompatibility` 对公开声明做语义比较：旧 `@Requires` 必须蕴含新前置（否则 `requires_strengthened` 阻断），新 `@Ensures` 必须蕴含旧后置（否则 `ensures_weakened` 阻断）；兼容的削弱前置或加强后置仅可见不阻断。`--run-affected` 还对变更的 `@Pure`、无契约、原生/Text 基本参数（至多 2 个）且无同模块辅助依赖的函数生成确定性边界输入，在隔离工作区将基线函数副本与候选并排执行，把区分输入、两侧结果与 `value_changed`/`candidate_panic` 分类写入 `behavior.differential`，并明确列出输入域与“相等不构成等价证明”的边界；发现差异使 `checks.differential.ok=false` 与预检失败；行为失败通过运行时 `expect failed at line N` 定位到具体基线断言并附 `failedLine`；示例复用同源克隆句柄时在 `evidenceLimits` 提示该证据无法区分返回句柄身份与互换句柄。公开摘要与 `Zeno.api` 不一致标记为 `E0312` 失败项，不自动更新摘要使其通过。
 
 两个端序都满足类型、长度与 `readU16Le` 的前置条件，第一条示例负责区分它们。填入 `data.readU16Le(0)` 后，重新检查整个函数及受影响的调用者，并运行对应示例。
 

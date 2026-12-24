@@ -57,6 +57,18 @@
 - `Map` 的位置遍历按未指定的顺序访问现有条目。`for (key, value) in map` 只读；`for (key, mut value) in mut map` 可原地替换值，键始终只读。遍历期间不能插入或删除条目。
 - 向量的 `for move value in move vec` 与 `for value in (move vec).intoIter()` 均按原顺序转移元素。提前退出会析构剩余元素并归还向量存储。切片只借用元素，不能用消费式遍历移走元素。
 
+### 形式契约覆盖
+
+`core`、`alloc` 与 `std` 的常用公开接口在文档之外同时声明机器可读的 `@Requires` / `@Ensures`，供 `check`、`context` 与 `preview` 共用：
+
+- `core.slice`：`Slice`/`MutSlice` 的 `get`、`view`、`startsWith`/`endsWith`、长度保持操作，以及 `Text` 的 `find`/`findByte`/`rfindByte`、`contains`、`trim*`、`isCharBoundary`、`fromUtf8`、`asBytes`、`slice` 的长度和结果约束。
+- `alloc.string` / `alloc.vec` / `alloc.deque`：`push`/`pushChar`/`truncate`、`tryPush`/`tryReserve`、`writeU16Le`/`writeU32Le`/`writeU64Le`、`pop`/`clear`、`setByteLength` 等操作的旧长度、增长量、容量和边界保证。
+- `alloc.map` / `alloc.set` / `alloc.orderedMap` / `alloc.bitSet`：`insert`/`remove`/`take`/`clear` 的长度变化、`hasSlot` 槽位保持、索引前置条件，以及 `BitSet`/`BitVec` 的位测试与增长边界。
+- `core.hex` / `core.base64`：`encode`/`decode` 成功时写出长度满足 `encodedLength`/`decodedCapacity` 的关系。
+- `std.buffered`：`BufReader.consume` 对缓冲长度的裁剪关系，以及 `ByteCursor` 的长度、位置、剩余量和 `setPosition`/`clear`/`writeAll` 状态约束。
+
+后置条件按结果形态使用布尔蕴含（`result ==>`、`!result ==>`）、选项/结果模式蕴含（`result is Some(value) ==> ...`、`result is Ok(written) ==> ...`）或无前置分段（`true ==> ...`、`old(...) == 0`/`> 0`）；`@Requires` 同时用于正式调用检查、`context` 候选过滤与 `preview` 契约兼容性比较。契约只表达纯查询项、线性关系、布尔谓词、`hasSlot` 与常量折叠可处理的性质；路径内容、序列顺序、成员关系和并发时序仍由文档与行为测试承担。
+
 ## 标准库核心能力分层
 
 内建库提供覆盖词法/语法分析、TOML/JSON 处理、确定性摘要、文件与进程操作以及线程并发的最小完备能力集合（声明见 [lib/zeno](../lib/zeno)）：

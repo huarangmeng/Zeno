@@ -1,0 +1,1034 @@
+// ============================================================================
+// Semantic analysis: runtime checks for unproven @Requires preconditions.
+// ============================================================================
+
+use zeno.diag.Span
+use zeno.hir.{
+    HirAnnotationKind, HirBinaryOp, HirCallKind, HirDeclId, HirDeclKind, HirExprId, HirExprKind,
+    HirTypeId, HirTypeKind, HirUnaryOp, ModuleId, ResolvedPackage, emptyHirExpr, noHirDecl,
+    noHirExpr, noHirType, nonnegativeIntegerValue,
+}
+use zeno.sema.method.resolveMethodOnReceiver
+use zeno.sema.state.{FnMeta, SemaState}
+use zeno.sema.support.enqueueMonoRequest
+use zeno.sema.symbols.resolveFieldOnType
+use zeno.sema.typeInfer.typeContainsInferred
+use zeno.sema.types.{primitiveHirTypeId, primitiveOfType, typeGenericTypeArgs, typeKindOf}
+
+pub copy struct RuntimeBinding {
+    pub name: String
+    pub exprId: HirExprId
+    pub typeId: HirTypeId
+}
+
+pub copy struct RuntimeTerm {
+    pub ok: Bool
+    pub exprId: HirExprId
+    pub typeId: HirTypeId
+    pub literal: Bool
+    pub literalValue: U64
+    pub pos: USize
+}
+
+fun runtimeFail(pos: USize) -> RuntimeTerm {
+    return RuntimeTerm {
+        ok: false,
+        exprId: noHirExpr,
+        typeId: noHirType,
+        literal: false,
+        literalValue: 0,
+        pos: pos,
+    }
+}
+
+fun skipRuntimeSpaces(text: Text, posIn: USize) -> USize {
+    var pos = posIn
+    while pos < text.len() && (text.byteAt(pos) == 32 || text.byteAt(pos) == 9 ||
+        text.byteAt(pos) == 10 || text.byteAt(pos) == 13) {
+        pos += 1
+    }
+    return pos
+}
+
+fun isRuntimeIdentStart(byte: U8) -> Bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fun isRuntimeIdentByte(byte: U8) -> Bool {
+    return isRuntimeIdentStart(byte) || (byte >= 48 && byte <= 57)
+}
+
+fun runtimeIntExpr(
+    mut state: SemaState,
+    value: U64,
+    typeIdIn: HirTypeId,
+    span: Span,
+) -> HirExprId {
+    var typeId = typeIdIn
+    if typeId == noHirType {
+        typeId = primitiveHirTypeId(mut state, .I32, span)
+    }
+    var expr = emptyHirExpr(noHirExpr, span, typeId, .Literal)
+    expr.literal.typeId = typeId
+    match primitiveOfType(state, typeId) {
+        Some(kind) => {
+            match kind {
+                .I8 | .I16 | .I32 | .I64 | .I128 | .ISize => {
+                    expr.literal.kind = .Int
+                    expr.literal.intValue = I64.truncate(value)
+                }
+                .U8 | .U16 | .U32 | .U64 | .U128 | .USize => {
+                    expr.literal.kind = .UInt
+                    expr.literal.uintValue = value
+                }
+                _ => {
+                    expr.literal.kind = .Int
+                    expr.literal.intValue = I64.truncate(value)
+                }
+            }
+        }
+        None => {
+            expr.literal.kind = .Int
+            expr.literal.intValue = I64.truncate(value)
+        }
+    }
+    return state.hir.addExpr(move expr)
+}
+
+fun runtimeBoolExpr(
+    mut state: SemaState,
+    value: Bool,
+    span: Span,
+) -> RuntimeTerm {
+    let typeId = primitiveHirTypeId(mut state, .Bool, span)
+    var expr = emptyHirExpr(noHirExpr, span, typeId, .Literal)
+    expr.literal.kind = .Bool
+    expr.literal.boolValue = value
+    expr.literal.typeId = typeId
+    let exprId = state.hir.addExpr(move expr)
+    return RuntimeTerm {
+        ok: true,
+        exprId: exprId,
+        typeId: typeId,
+        literal: false,
+        literalValue: 0,
+        pos: 0,
+    }
+}
+
+fun coerceRuntimeTerm(
+    mut state: SemaState,
+    term: RuntimeTerm,
+    targetType: HirTypeId,
+    span: Span,
+) -> RuntimeTerm {
+    if !term.ok || targetType == noHirType || term.typeId == targetType {
+        return term
+    }
+    if !term.literal {
+        return term
+    }
+    var isPrimitive = false
+    match primitiveOfType(state, targetType) {
+        Some(_) => {
+            isPrimitive = true
+        }
+        None => {}
+    }
+    if !isPrimitive {
+        return term
+    }
+    let exprId = runtimeIntExpr(mut state, term.literalValue, targetType, span)
+    return RuntimeTerm {
+        ok: true,
+        exprId: exprId,
+        typeId: targetType,
+        literal: true,
+        literalValue: term.literalValue,
+        pos: term.pos,
+    }
+}
+
+fun ensureRuntimeExpr(mut state: SemaState, term: RuntimeTerm, span: Span) -> RuntimeTerm {
+    if !term.ok || term.exprId != noHirExpr {
+        return term
+    }
+    if !term.literal {
+        return term
+    }
+    let exprId = runtimeIntExpr(mut state, term.literalValue, term.typeId, span)
+    let createdType = state.hir.exprs.at(exprId).typeId
+    return RuntimeTerm {
+        ok: true,
+        exprId: exprId,
+        typeId: createdType,
+        literal: true,
+        literalValue: term.literalValue,
+        pos: term.pos,
+    }
+}
+
+fun runtimeBinaryExpr(
+    mut state: SemaState,
+    op: HirBinaryOp,
+    lhs: HirExprId,
+    rhs: HirExprId,
+    resultType: HirTypeId,
+    span: Span,
+) -> HirExprId {
+    var expr = emptyHirExpr(noHirExpr, span, resultType, .Binary)
+    expr.binaryOp = op
+    expr.lhs = lhs
+    expr.rhs = rhs
+    return state.hir.addExpr(move expr)
+}
+
+fun runtimeUnaryExpr(
+    mut state: SemaState,
+    op: HirUnaryOp,
+    operand: HirExprId,
+    resultType: HirTypeId,
+    span: Span,
+) -> HirExprId {
+    var expr = emptyHirExpr(noHirExpr, span, resultType, .Unary)
+    expr.unaryOp = op
+    expr.lhs = operand
+    return state.hir.addExpr(move expr)
+}
+
+fun findRuntimeConstDecl(
+    state: SemaState,
+    moduleId: ModuleId,
+    name: Text,
+) -> HirDeclId {
+    if moduleId < state.moduleScopes.len() {
+        let scope = state.moduleScopes.at(moduleId)
+        for bi in 0..scope.bindings.len() {
+            let binding = scope.bindings.at(bi)
+            if binding.localName.view() != name {
+                continue
+            }
+            var declId = noHirDecl
+            if binding.symbolId < state.symbolDecls.len() {
+                declId = state.symbolDecls.at(binding.symbolId)
+            }
+            if declId == noHirDecl {
+                for di in 0..state.hir.decls.len() {
+                    if state.hir.decls.at(di).symbolId == binding.symbolId {
+                        declId = di
+                        break
+                    }
+                }
+            }
+            if declId != noHirDecl && declId < state.hir.decls.len() &&
+                state.hir.decls.at(declId).kind == HirDeclKind.Const {
+                return declId
+            }
+        }
+    }
+    for di in 0..state.hir.decls.len() {
+        let decl = state.hir.decls.at(di)
+        if decl.moduleId == moduleId && decl.kind == HirDeclKind.Const &&
+            decl.name.view() == name {
+            return di
+        }
+    }
+    return noHirDecl
+}
+
+fun runtimeConstTerm(
+    mut state: SemaState,
+    declId: HirDeclId,
+    pos: USize,
+    span: Span,
+) -> RuntimeTerm {
+    if declId == noHirDecl || declId >= state.hir.decls.len() {
+        return runtimeFail(pos)
+    }
+    let decl = state.hir.decls.at(declId)
+    if decl.initExpr == noHirExpr || decl.initExpr >= state.hir.exprs.len() {
+        return runtimeFail(pos)
+    }
+    let initExpr = state.hir.exprs.at(decl.initExpr)
+    if initExpr.kind != HirExprKind.Literal {
+        return runtimeFail(pos)
+    }
+    if initExpr.literal.kind == .Bool {
+        var term = runtimeBoolExpr(mut state, initExpr.literal.boolValue, span)
+        term.pos = pos
+        return move term
+    }
+    match nonnegativeIntegerValue(initExpr.literal) {
+        Some(value) => {
+            let exprId = runtimeIntExpr(mut state, value, decl.targetType, span)
+            let createdType = state.hir.exprs.at(exprId).typeId
+            return RuntimeTerm {
+                ok: true,
+                exprId: exprId,
+                typeId: createdType,
+                literal: true,
+                literalValue: value,
+                pos: pos,
+            }
+        }
+        None => return runtimeFail(pos),
+    }
+}
+
+fun makeRuntimeFieldExpr(
+    mut state: SemaState,
+    objectExpr: HirExprId,
+    ownerDecl: HirDeclId,
+    index: USize,
+    fieldType: HirTypeId,
+    projected: Bool,
+    objectType: HirTypeId,
+    name: Text,
+    span: Span,
+) -> HirExprId {
+    var expr = emptyHirExpr(noHirExpr, span, fieldType, .Field)
+    expr.lhs = objectExpr
+    expr.declId = ownerDecl
+    expr.indexValue = index
+    expr.name = String.from(name)
+    if projected {
+        expr.targetType = objectType
+    }
+    return state.hir.addExpr(move expr)
+}
+
+fun makeRuntimeMethodCall(
+    mut state: SemaState,
+    methodIndex: USize,
+    receiverExpr: HirExprId,
+    argExprs: Vec<HirExprId>,
+    returnType: HirTypeId,
+    span: Span,
+) -> HirExprId {
+    let mi = state.methods.at(methodIndex)
+    let meta = state.fnMetas.at(mi.fnId)
+    var ownerHasGenerics = false
+    if mi.ownerDecl != noHirDecl && mi.ownerDecl < state.hir.decls.len() {
+        ownerHasGenerics = state.hir.decls.at(mi.ownerDecl).genericParams.len() > 0
+    }
+    var methodHasInferred = false
+    if meta.receiverType != noHirType && typeContainsInferred(state, meta.receiverType) {
+        methodHasInferred = true
+    }
+    if !methodHasInferred {
+        for i in 0..meta.paramTypes.len() {
+            if typeContainsInferred(state, meta.paramTypes.at(i)) {
+                methodHasInferred = true
+                break
+            }
+        }
+    }
+    var monoIdx: USize = 18446744073709551615
+    if ownerHasGenerics || methodHasInferred {
+        let receiverType = state.hir.exprs.at(receiverExpr).typeId
+        let ownerArgs = typeGenericTypeArgs(state, receiverType)
+        monoIdx = enqueueMonoRequest(
+            mut state,
+            mi.fnId,
+            Vec::<HirTypeId>.withCapacity(0),
+            mi.ownerDecl,
+            ownerArgs,
+            receiverType,
+        )
+    }
+    var hirExpr = emptyHirExpr(noHirExpr, span, returnType, .Call)
+    hirExpr.callKind = .Method
+    hirExpr.fnId = mi.fnId
+    hirExpr.declId = mi.ownerDecl
+    hirExpr.name = String.from(meta.name.view())
+    hirExpr.lhs = receiverExpr
+    var argsCopy = Vec::<HirExprId>.withCapacity(argExprs.len())
+    for i in 0..argExprs.len() {
+        argsCopy.push(argExprs.at(i))
+    }
+    hirExpr.args = move argsCopy
+    let exprId = state.hir.addExpr(move hirExpr)
+    if monoIdx != 18446744073709551615 {
+        state.monoCallExprs.push(exprId)
+        state.monoCallTargets.push(monoIdx)
+    }
+    return exprId
+}
+
+fun parseRuntimeAtom(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    text: Text,
+    posIn: USize,
+    bindings: Vec<RuntimeBinding>,
+    moduleId: ModuleId,
+    span: Span,
+) -> RuntimeTerm {
+    var pos = skipRuntimeSpaces(text, posIn)
+    if pos >= text.len() {
+        return runtimeFail(pos)
+    }
+    let byte = text.byteAt(pos)
+    if byte == 40 {
+        let inner = parseRuntimeOr(
+            mut state, package, text, pos + 1, bindings, moduleId, span,
+        )
+        if !inner.ok {
+            return inner
+        }
+        let closePos = skipRuntimeSpaces(text, inner.pos)
+        if closePos >= text.len() || text.byteAt(closePos) != 41 {
+            return runtimeFail(closePos)
+        }
+        var result = inner
+        result.pos = closePos + 1
+        return result
+    }
+    if byte == 33 {
+        let operand = parseRuntimeAtom(
+            mut state, package, text, pos + 1, bindings, moduleId, span,
+        )
+        if !operand.ok {
+            return operand
+        }
+        let typed = ensureRuntimeExpr(mut state, operand, span)
+        let boolType = primitiveHirTypeId(mut state, .Bool, span)
+        let exprId = runtimeUnaryExpr(mut state, .LogicalNot, typed.exprId, boolType, span)
+        return RuntimeTerm {
+            ok: true,
+            exprId: exprId,
+            typeId: boolType,
+            literal: false,
+            literalValue: 0,
+            pos: typed.pos,
+        }
+    }
+    if byte == 45 {
+        let operand = parseRuntimeAtom(
+            mut state, package, text, pos + 1, bindings, moduleId, span,
+        )
+        if !operand.ok {
+            return operand
+        }
+        let typed = ensureRuntimeExpr(mut state, operand, span)
+        let exprId = runtimeUnaryExpr(mut state, .Negate, typed.exprId, typed.typeId, span)
+        return RuntimeTerm {
+            ok: true,
+            exprId: exprId,
+            typeId: typed.typeId,
+            literal: false,
+            literalValue: 0,
+            pos: typed.pos,
+        }
+    }
+    if byte >= 48 && byte <= 57 {
+        var value: U64 = 0
+        var end = pos
+        while end < text.len() && text.byteAt(end) >= 48 && text.byteAt(end) <= 57 {
+            value = value *% 10 +% ((text.byteAt(end) - 48) as U64)
+            end += 1
+        }
+        return RuntimeTerm {
+            ok: true,
+            exprId: noHirExpr,
+            typeId: noHirType,
+            literal: true,
+            literalValue: value,
+            pos: end,
+        }
+    }
+    if !isRuntimeIdentStart(byte) {
+        return runtimeFail(pos)
+    }
+    var identEnd = pos + 1
+    while identEnd < text.len() && isRuntimeIdentByte(text.byteAt(identEnd)) {
+        identEnd += 1
+    }
+    let ident = text.slice(pos, identEnd)
+    if ident == "true" {
+        var term = runtimeBoolExpr(mut state, true, span)
+        term.pos = identEnd
+        return move term
+    }
+    if ident == "false" {
+        var term = runtimeBoolExpr(mut state, false, span)
+        term.pos = identEnd
+        return move term
+    }
+    var current = runtimeFail(identEnd)
+    var foundBinding = false
+    for bi in 0..bindings.len() {
+        let binding = bindings.at(bi)
+        if binding.name.view() == ident {
+            current = RuntimeTerm {
+                ok: true,
+                exprId: binding.exprId,
+                typeId: binding.typeId,
+                literal: false,
+                literalValue: 0,
+                pos: identEnd,
+            }
+            foundBinding = true
+            break
+        }
+    }
+    if !foundBinding {
+        let constDecl = findRuntimeConstDecl(state, moduleId, ident)
+        if constDecl == noHirDecl {
+            return runtimeFail(identEnd)
+        }
+        current = runtimeConstTerm(mut state, constDecl, identEnd, span)
+        if !current.ok {
+            return current
+        }
+    }
+    while true {
+        let q = skipRuntimeSpaces(text, current.pos)
+        if q >= text.len() || text.byteAt(q) != 46 {
+            break
+        }
+        var memberStart = q + 1
+        memberStart = skipRuntimeSpaces(text, memberStart)
+        if memberStart >= text.len() || !isRuntimeIdentStart(text.byteAt(memberStart)) {
+            return runtimeFail(memberStart)
+        }
+        var memberEnd = memberStart + 1
+        while memberEnd < text.len() && isRuntimeIdentByte(text.byteAt(memberEnd)) {
+            memberEnd += 1
+        }
+        let member = text.slice(memberStart, memberEnd)
+        let after = skipRuntimeSpaces(text, memberEnd)
+        if after < text.len() && text.byteAt(after) == 40 {
+            let resolved = resolveMethodOnReceiver(
+                mut state, package, current.typeId, member, true,
+            )
+            var methodIndex: USize = 18446744073709551615
+            match resolved {
+                Some(index) => {
+                    methodIndex = index
+                }
+                None => return runtimeFail(memberEnd),
+            }
+            let mi = state.methods.at(methodIndex)
+            if mi.isInterfaceMethod {
+                return runtimeFail(memberEnd)
+            }
+            let meta = state.fnMetas.at(mi.fnId)
+            if meta.genericParams.len() > 0 || mi.genericParams.len() > 0 {
+                return runtimeFail(memberEnd)
+            }
+            var argExprs = Vec::<HirExprId>.withCapacity(2)
+            var argPos = after + 1
+            let paramOffset: USize = if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
+                1
+            } else {
+                0
+            }
+            var argIndex: USize = 0
+            var done = false
+            while !done {
+                argPos = skipRuntimeSpaces(text, argPos)
+                if argPos >= text.len() {
+                    return runtimeFail(argPos)
+                }
+                if text.byteAt(argPos) == 41 {
+                    argPos += 1
+                    done = true
+                    continue
+                }
+                var argTerm = parseRuntimeOr(
+                    mut state, package, text, argPos, bindings, moduleId, span,
+                )
+                if !argTerm.ok {
+                    return argTerm
+                }
+                let paramIndex = paramOffset + argIndex
+                if paramIndex < meta.paramTypes.len() {
+                    let expectedType = meta.paramTypes.at(paramIndex)
+                    if !typeContainsInferred(state, expectedType) {
+                        argTerm = coerceRuntimeTerm(mut state, argTerm, expectedType, span)
+                    }
+                }
+                argTerm = ensureRuntimeExpr(mut state, argTerm, span)
+                if argTerm.exprId == noHirExpr {
+                    return runtimeFail(argTerm.pos)
+                }
+                argExprs.push(argTerm.exprId)
+                argPos = skipRuntimeSpaces(text, argTerm.pos)
+                if argPos >= text.len() {
+                    return runtimeFail(argPos)
+                }
+                let sep = text.byteAt(argPos)
+                if sep == 44 {
+                    argIndex += 1
+                    argPos += 1
+                    continue
+                }
+                if sep == 41 {
+                    argPos += 1
+                    done = true
+                    continue
+                }
+                return runtimeFail(argPos)
+            }
+            var returnType = meta.returnType
+            if returnType == noHirType || returnType >= state.hir.types.len() {
+                return runtimeFail(memberEnd)
+            }
+            let kind = typeKindOf(state, returnType)
+            if kind == HirTypeKind.Inferred || kind == HirTypeKind.Error {
+                return runtimeFail(memberEnd)
+            }
+            if typeContainsInferred(state, returnType) {
+                return runtimeFail(memberEnd)
+            }
+            let callExprId = makeRuntimeMethodCall(
+                mut state, methodIndex, current.exprId, argExprs, returnType, span,
+            )
+            current = RuntimeTerm {
+                ok: true,
+                exprId: callExprId,
+                typeId: returnType,
+                literal: false,
+                literalValue: 0,
+                pos: argPos,
+            }
+        } else {
+            let lookup = resolveFieldOnType(mut state, package, current.typeId, member)
+            if !lookup.found {
+                return runtimeFail(memberEnd)
+            }
+            let fieldExprId = makeRuntimeFieldExpr(
+                mut state,
+                current.exprId,
+                lookup.ownerDecl,
+                lookup.index,
+                lookup.typeId,
+                lookup.projected,
+                current.typeId,
+                member,
+                span,
+            )
+            current = RuntimeTerm {
+                ok: true,
+                exprId: fieldExprId,
+                typeId: lookup.typeId,
+                literal: false,
+                literalValue: 0,
+                pos: memberEnd,
+            }
+        }
+    }
+    return current
+}
+
+fun parseRuntimeMul(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    text: Text,
+    posIn: USize,
+    bindings: Vec<RuntimeBinding>,
+    moduleId: ModuleId,
+    span: Span,
+) -> RuntimeTerm {
+    var left = parseRuntimeAtom(
+        mut state, package, text, posIn, bindings, moduleId, span,
+    )
+    if !left.ok {
+        return left
+    }
+    while true {
+        var pos = skipRuntimeSpaces(text, left.pos)
+        if pos >= text.len() {
+            break
+        }
+        let byte = text.byteAt(pos)
+        var op = HirBinaryOp.Multiply
+        if byte == 42 {
+            op = .Multiply
+        } else if byte == 47 {
+            op = .Divide
+        } else if byte == 37 {
+            op = .Remainder
+        } else {
+            break
+        }
+        var right = parseRuntimeAtom(
+            mut state, package, text, pos + 1, bindings, moduleId, span,
+        )
+        if !right.ok {
+            return right
+        }
+        if left.literal && !right.literal {
+            left = coerceRuntimeTerm(mut state, left, right.typeId, span)
+        } else if right.literal && !left.literal {
+            right = coerceRuntimeTerm(mut state, right, left.typeId, span)
+        }
+        left = ensureRuntimeExpr(mut state, left, span)
+        right = ensureRuntimeExpr(mut state, right, span)
+        if left.exprId == noHirExpr || right.exprId == noHirExpr ||
+            left.typeId != right.typeId {
+            return runtimeFail(pos)
+        }
+        let exprId = runtimeBinaryExpr(
+            mut state, op, left.exprId, right.exprId, left.typeId, span,
+        )
+        left = RuntimeTerm {
+            ok: true,
+            exprId: exprId,
+            typeId: left.typeId,
+            literal: false,
+            literalValue: 0,
+            pos: right.pos,
+        }
+    }
+    return left
+}
+
+fun parseRuntimeAdd(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    text: Text,
+    posIn: USize,
+    bindings: Vec<RuntimeBinding>,
+    moduleId: ModuleId,
+    span: Span,
+) -> RuntimeTerm {
+    var left = parseRuntimeMul(
+        mut state, package, text, posIn, bindings, moduleId, span,
+    )
+    if !left.ok {
+        return left
+    }
+    while true {
+        var pos = skipRuntimeSpaces(text, left.pos)
+        if pos >= text.len() {
+            break
+        }
+        let byte = text.byteAt(pos)
+        var op = HirBinaryOp.Add
+        if byte == 43 {
+            op = .Add
+        } else if byte == 45 {
+            op = .Subtract
+        } else {
+            break
+        }
+        var right = parseRuntimeMul(
+            mut state, package, text, pos + 1, bindings, moduleId, span,
+        )
+        if !right.ok {
+            return right
+        }
+        if left.literal && !right.literal {
+            left = coerceRuntimeTerm(mut state, left, right.typeId, span)
+        } else if right.literal && !left.literal {
+            right = coerceRuntimeTerm(mut state, right, left.typeId, span)
+        }
+        left = ensureRuntimeExpr(mut state, left, span)
+        right = ensureRuntimeExpr(mut state, right, span)
+        if left.exprId == noHirExpr || right.exprId == noHirExpr ||
+            left.typeId != right.typeId {
+            return runtimeFail(pos)
+        }
+        let exprId = runtimeBinaryExpr(
+            mut state, op, left.exprId, right.exprId, left.typeId, span,
+        )
+        left = RuntimeTerm {
+            ok: true,
+            exprId: exprId,
+            typeId: left.typeId,
+            literal: false,
+            literalValue: 0,
+            pos: right.pos,
+        }
+    }
+    return left
+}
+
+fun parseRuntimeComparison(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    text: Text,
+    posIn: USize,
+    bindings: Vec<RuntimeBinding>,
+    moduleId: ModuleId,
+    span: Span,
+) -> RuntimeTerm {
+    var left = parseRuntimeAdd(
+        mut state, package, text, posIn, bindings, moduleId, span,
+    )
+    if !left.ok {
+        return left
+    }
+    var pos = skipRuntimeSpaces(text, left.pos)
+    if pos >= text.len() {
+        return left
+    }
+    var op = HirBinaryOp.Equal
+    var opLen: USize = 0
+    if pos + 1 < text.len() {
+        let b0 = text.byteAt(pos)
+        let b1 = text.byteAt(pos + 1)
+        if b0 == 60 && b1 == 61 {
+            op = .LessEqual
+            opLen = 2
+        } else if b0 == 62 && b1 == 61 {
+            op = .GreaterEqual
+            opLen = 2
+        } else if b0 == 61 && b1 == 61 {
+            op = .Equal
+            opLen = 2
+        } else if b0 == 33 && b1 == 61 {
+            op = .NotEqual
+            opLen = 2
+        }
+    }
+    if opLen == 0 {
+        let b0 = text.byteAt(pos)
+        if b0 == 60 {
+            op = .Less
+            opLen = 1
+        } else if b0 == 62 {
+            op = .Greater
+            opLen = 1
+        }
+    }
+    if opLen == 0 {
+        return left
+    }
+    var right = parseRuntimeAdd(
+        mut state, package, text, pos + opLen, bindings, moduleId, span,
+    )
+    if !right.ok {
+        return right
+    }
+    if left.literal && !right.literal {
+        left = coerceRuntimeTerm(mut state, left, right.typeId, span)
+    } else if right.literal && !left.literal {
+        right = coerceRuntimeTerm(mut state, right, left.typeId, span)
+    }
+    left = ensureRuntimeExpr(mut state, left, span)
+    right = ensureRuntimeExpr(mut state, right, span)
+    if left.exprId == noHirExpr || right.exprId == noHirExpr ||
+        left.typeId != right.typeId {
+        return runtimeFail(pos)
+    }
+    let boolType = primitiveHirTypeId(mut state, .Bool, span)
+    let exprId = runtimeBinaryExpr(
+        mut state, op, left.exprId, right.exprId, boolType, span,
+    )
+    return RuntimeTerm {
+        ok: true,
+        exprId: exprId,
+        typeId: boolType,
+        literal: false,
+        literalValue: 0,
+        pos: right.pos,
+    }
+}
+
+fun parseRuntimeAnd(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    text: Text,
+    posIn: USize,
+    bindings: Vec<RuntimeBinding>,
+    moduleId: ModuleId,
+    span: Span,
+) -> RuntimeTerm {
+    var left = parseRuntimeComparison(
+        mut state, package, text, posIn, bindings, moduleId, span,
+    )
+    if !left.ok {
+        return left
+    }
+    while true {
+        var pos = skipRuntimeSpaces(text, left.pos)
+        if pos + 1 >= text.len() || text.byteAt(pos) != 38 || text.byteAt(pos + 1) != 38 {
+            break
+        }
+        var right = parseRuntimeComparison(
+            mut state, package, text, pos + 2, bindings, moduleId, span,
+        )
+        if !right.ok {
+            return right
+        }
+        left = ensureRuntimeExpr(mut state, left, span)
+        right = ensureRuntimeExpr(mut state, right, span)
+        if left.exprId == noHirExpr || right.exprId == noHirExpr {
+            return runtimeFail(pos)
+        }
+        let boolType = primitiveHirTypeId(mut state, .Bool, span)
+        let exprId = runtimeBinaryExpr(
+            mut state, .LogicalAnd, left.exprId, right.exprId, boolType, span,
+        )
+        left = RuntimeTerm {
+            ok: true,
+            exprId: exprId,
+            typeId: boolType,
+            literal: false,
+            literalValue: 0,
+            pos: right.pos,
+        }
+    }
+    return left
+}
+
+fun parseRuntimeOr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    text: Text,
+    posIn: USize,
+    bindings: Vec<RuntimeBinding>,
+    moduleId: ModuleId,
+    span: Span,
+) -> RuntimeTerm {
+    var left = parseRuntimeAnd(
+        mut state, package, text, posIn, bindings, moduleId, span,
+    )
+    if !left.ok {
+        return left
+    }
+    while true {
+        var pos = skipRuntimeSpaces(text, left.pos)
+        if pos + 1 >= text.len() || text.byteAt(pos) != 124 || text.byteAt(pos + 1) != 124 {
+            break
+        }
+        var right = parseRuntimeAnd(
+            mut state, package, text, pos + 2, bindings, moduleId, span,
+        )
+        if !right.ok {
+            return right
+        }
+        left = ensureRuntimeExpr(mut state, left, span)
+        right = ensureRuntimeExpr(mut state, right, span)
+        if left.exprId == noHirExpr || right.exprId == noHirExpr {
+            return runtimeFail(pos)
+        }
+        let boolType = primitiveHirTypeId(mut state, .Bool, span)
+        let exprId = runtimeBinaryExpr(
+            mut state, .LogicalOr, left.exprId, right.exprId, boolType, span,
+        )
+        left = RuntimeTerm {
+            ok: true,
+            exprId: exprId,
+            typeId: boolType,
+            literal: false,
+            literalValue: 0,
+            pos: right.pos,
+        }
+    }
+    return left
+}
+
+fun splitRuntimeConjuncts(text: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(4)
+    var depth: I32 = 0
+    var start: USize = 0
+    var i: USize = 0
+    while i < text.len() {
+        let byte = text.byteAt(i)
+        if byte == 40 {
+            depth += 1
+        } else if byte == 41 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && i + 1 < text.len() && byte == 38 &&
+            text.byteAt(i + 1) == 38 {
+            out.push(String.from(text.slice(start, i).trim()))
+            i += 2
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out.push(String.from(text.slice(start, text.len()).trim()))
+    return move out
+}
+
+fun isRuntimeBoolType(state: SemaState, typeId: HirTypeId) -> Bool {
+    match primitiveOfType(state, typeId) {
+        Some(kind) => return kind == .Bool,
+        None => return false,
+    }
+    return false
+}
+
+pub fun buildRequiresCheckHir(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    meta: FnMeta,
+    receiverExpr: HirExprId,
+    argExprs: Vec<HirExprId>,
+    span: Span,
+) -> HirExprId {
+    var bindings = Vec::<RuntimeBinding>.withCapacity(meta.paramNames.len())
+    let paramOffset: USize = if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
+        1
+    } else {
+        0
+    }
+    if paramOffset > 0 && receiverExpr != noHirExpr {
+        let receiverType = state.hir.exprs.at(receiverExpr).typeId
+        bindings.push(RuntimeBinding {
+            name: String.from("self"),
+            exprId: receiverExpr,
+            typeId: receiverType,
+        })
+    }
+    for pi in paramOffset..meta.paramNames.len() {
+        let argIndex = pi - paramOffset
+        if argIndex < argExprs.len() {
+            let exprId = argExprs.at(argIndex)
+            let typeId = state.hir.exprs.at(exprId).typeId
+            bindings.push(RuntimeBinding {
+                name: String.from(meta.paramNames.at(pi).view()),
+                exprId: exprId,
+                typeId: typeId,
+            })
+        }
+    }
+    var combined = noHirExpr
+    let boolType = primitiveHirTypeId(mut state, .Bool, span)
+    for ai in 0..meta.annotations.len() {
+        let annItem = meta.annotations.at(ai)
+        if annItem.kind != HirAnnotationKind.Requires {
+            continue
+        }
+        for a in 0..annItem.arguments.len() {
+            let text = annItem.arguments.at(a).view()
+            let conjuncts = splitRuntimeConjuncts(text)
+            for ci in 0..conjuncts.len() {
+                let conjunct = conjuncts.at(ci).view()
+                if conjunct.len() == 0 {
+                    continue
+                }
+                if conjunct.contains("hasSlot(") {
+                    continue
+                }
+                var parsed = parseRuntimeOr(
+                    mut state, package, conjunct, 0, bindings, meta.moduleId, span,
+                )
+                if !parsed.ok {
+                    return noHirExpr
+                }
+                let tail = skipRuntimeSpaces(conjunct, parsed.pos)
+                if tail != conjunct.len() {
+                    return noHirExpr
+                }
+                parsed = ensureRuntimeExpr(mut state, parsed, span)
+                if parsed.exprId == noHirExpr || !isRuntimeBoolType(state, parsed.typeId) {
+                    return noHirExpr
+                }
+                if combined == noHirExpr {
+                    combined = parsed.exprId
+                } else {
+                    combined = runtimeBinaryExpr(
+                        mut state, .LogicalAnd, combined, parsed.exprId, boolType, span,
+                    )
+                }
+            }
+        }
+    }
+    return combined
+}
