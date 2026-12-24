@@ -381,10 +381,12 @@ echo "==> [1/6] seed 编译 $COMPILER_ARG -> zeno1"
 BOOT_T1="$SECONDS"
 
 # 2. zeno1 -> runtime1.ll -> libzeno-runtime1.a (单趟发射 IR，直接 clang 编归档)
+# zeno1 由外部旧种子构建并链接旧 seed-runtime，这里固定 --jobs 1 避免旧运行时/旧代码生成影响第一代自举，
+# 同时与第 4/5 步 zeno2 默认并行模式做跨并发字节级不动点比对。
 echo "==> [2/6] zeno1 编译纯 Zeno 运行时 $RUNTIME_ARG -> runtime1.ll + libzeno-runtime1.a"
 (
     cd "$ROOT"
-    "$ZENO1_BIN" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$RT1_LL"
+    "$ZENO1_BIN" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$RT1_LL"
     compile_ir_to_archive "$RT1_LL" "$RT1_OBJ" "$RT1_LIB"
 )
 BOOT_T2="$SECONDS"
@@ -393,7 +395,7 @@ BOOT_T2="$SECONDS"
 echo "==> [3/6] zeno1 链接纯 Zeno 运行时编译 $COMPILER_ARG -> compiler2.ll + zeno2"
 (
     cd "$ROOT"
-    ZENO_RUNTIME_LIB="$RT1_LIB" "$ZENO1_BIN" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$COMP2_LL"
+    ZENO_RUNTIME_LIB="$RT1_LIB" "$ZENO1_BIN" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP2_LL"
     compile_ir_to_bin "$COMP2_LL" "$RT1_LIB" "$ZENO2_BIN"
 )
 BOOT_T3="$SECONDS"

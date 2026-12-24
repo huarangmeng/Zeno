@@ -1,0 +1,360 @@
+//! Process-level build scheduler and bounded concurrency primitives (P8).
+//!
+//! Owns a single shared `std.task.Executor` worker pool for the lifetime of one
+//! CLI invocation so package pipelining (P8.3), parallel semantic checking
+//! (P8.4), and overlapped LLVM IR / Clang compilation (P8.1 + P8.2) share one
+//! unified CPU and memory budget without spawning per-stage thread pools.
+
+use alloc.deque.VecDeque
+use alloc.shared.Shared
+use core.future.Future
+use std.sync.{Condvar, Mutex, MutexGuard}
+use std.task.{Executor, TaskError, offload}
+
+/// Normalized worker count (1..=32, default 8 when `requested == 0`).
+pub fun normalizedWorkerCount(requested: USize) -> USize {
+    if requested == 0 {
+        return 8
+    }
+    if requested > 32 {
+        return 32
+    }
+    return requested
+}
+
+struct BgPermitState {
+    available: USize
+}
+
+/// Process-level build scheduler managing one shared worker pool, bounded
+/// background package-object job permits (P8.3), and bounded in-flight IR queue
+/// budget (P8.1). Cheaply cloneable across stages via `Shared`.
+pub struct BuildScheduler {
+    pub workers: USize
+    pub maxQueuedIr: USize
+    pub hasPool: Bool
+    pool: Option<Shared<Executor>>
+    bgPermits: Option<Shared<Mutex<BgPermitState>>>
+    bgCv: Option<Shared<Condvar>>
+}
+
+impl BuildScheduler {
+    /// Creates a scheduler with one shared `Executor` sized to `requestedJobs`.
+    /// When `requestedJobs == 1`, runs inline without creating worker threads.
+    pub fun new(requestedJobs: USize) -> BuildScheduler {
+        let workers = normalizedWorkerCount(requestedJobs)
+        var queueBudget = workers * 2
+        if queueBudget < 4 {
+            queueBudget = 4
+        }
+        if queueBudget > 32 {
+            queueBudget = 32
+        }
+        if workers <= 1 {
+            return BuildScheduler {
+                workers: 1,
+                maxQueuedIr: queueBudget,
+                hasPool: false,
+                pool: None,
+                bgPermits: None,
+                bgCv: None,
+            }
+        }
+        // Async workers = 4: up to 2 background package ObjectReady coordinators
+        // + 1 main-thread coordinator (P8.3/P8.4/P8.1) = max 3 <= 4, guaranteeing
+        // coordinators never starve each other while sharing ONE `workers` blocking pool.
+        let maxBg: USize = if workers < 2 { 1 } else { 2 }
+        match Executor.withWorkerCounts(4, workers) {
+            Ok(exec) => {
+                let bgCvOpt: Option<Shared<Condvar>> = match Condvar.new() {
+                    Ok(cv) => Some(Shared.new(move cv))
+                    Err(_) => None
+                }
+                return BuildScheduler {
+                    workers: workers,
+                    maxQueuedIr: queueBudget,
+                    hasPool: true,
+                    pool: Some(Shared.new(move exec)),
+                    bgPermits: Some(Shared.new(Mutex.new(BgPermitState { available: maxBg }))),
+                    bgCv: move bgCvOpt,
+                }
+            }
+            Err(_) => {
+                return BuildScheduler {
+                    workers: 1,
+                    maxQueuedIr: queueBudget,
+                    hasPool: false,
+                    pool: None,
+                    bgPermits: None,
+                    bgCv: None,
+                }
+            }
+        }
+    }
+
+    /// Creates a single-threaded inline scheduler (zero background threads).
+    pub fun inline() -> BuildScheduler {
+        return BuildScheduler {
+            workers: 1,
+            maxQueuedIr: 4,
+            hasPool: false,
+            pool: None,
+            bgPermits: None,
+            bgCv: None,
+        }
+    }
+
+    /// Clones a lightweight handle referencing the exact same underlying pool.
+    pub fun share(self) -> BuildScheduler {
+        let clonedPool: Option<Shared<Executor>> = match self.pool {
+            Some(exec) => Some(exec.clone())
+            None => None
+        }
+        let clonedPermits: Option<Shared<Mutex<BgPermitState>>> = match self.bgPermits {
+            Some(p) => Some(p.clone())
+            None => None
+        }
+        let clonedCv: Option<Shared<Condvar>> = match self.bgCv {
+            Some(cv) => Some(cv.clone())
+            None => None
+        }
+        return BuildScheduler {
+            workers: self.workers,
+            maxQueuedIr: self.maxQueuedIr,
+            hasPool: self.hasPool,
+            pool: move clonedPool,
+            bgPermits: move clonedPermits,
+            bgCv: move clonedCv,
+        }
+    }
+
+    /// Acquires one bounded background package-object execution slot (max 2)
+    /// so overlapped P8.3 background backends never oversubscribe the shared
+    /// `Executor` or memory budget.
+    pub fun acquireBgSlot(self) {
+        match self.bgPermits {
+            Some(permits) => {
+                var guard = permits.lock()
+                while guard.available == 0 {
+                    match self.bgCv {
+                        Some(cv) => {
+                            match cv.wait(mut guard) {
+                                Ok(_) => {}
+                                Err(_) => {
+                                    MutexGuard.unlock(move guard)
+                                    return
+                                }
+                            }
+                        }
+                        None => {
+                            MutexGuard.unlock(move guard)
+                            return
+                        }
+                    }
+                }
+                guard.available -= 1
+                MutexGuard.unlock(move guard)
+            }
+            None => {}
+        }
+    }
+
+    /// Releases a previously acquired background package-object execution slot.
+    pub fun releaseBgSlot(self) {
+        match self.bgPermits {
+            Some(permits) => {
+                var guard = permits.lock()
+                guard.available += 1
+                MutexGuard.unlock(move guard)
+                match self.bgCv {
+                    Some(cv) => {
+                        let _ = cv.notifyOne()
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Runs an async orchestration future to completion on the shared `Executor`.
+    pub fun runAsync<T: Send + Escapable, F: Future<T> + Send + Escapable>(
+        self,
+        move future: F,
+    ) -> Result<T, TaskError> {
+        match self.pool {
+            Some(exec) => return exec.run(move future)
+            None => {
+                match Executor.withWorkerCounts(1, 1) {
+                    Ok(exec) => return exec.run(move future)
+                    Err(e) => return Err(e)
+                }
+            }
+        }
+    }
+}
+
+struct BoundedQueueInner<T> {
+    items: VecDeque<T>
+    capacity: USize
+    closed: Bool
+}
+
+/// Thread-safe bounded FIFO queue for producer-consumer pipelining (P8.1).
+/// Backpressures producers when `items.len() >= capacity` so IR emission never
+/// accumulates unbounded `.ll` files or memory ahead of Clang workers.
+pub struct BoundedQueue<T> {
+    state: Shared<Mutex<BoundedQueueInner<T>>>
+    notEmpty: Shared<Condvar>
+    notFull: Shared<Condvar>
+}
+
+impl<T: Send + Escapable> BoundedQueue<T> {
+    pub fun withCapacity(capacity: USize) -> Option<BoundedQueue<T>> {
+        let cap: USize = if capacity == 0 { 1 } else { capacity }
+        let notEmpty = match Condvar.new() {
+            Ok(cv) => move cv
+            Err(_) => return None
+        }
+        let notFull = match Condvar.new() {
+            Ok(cv) => move cv
+            Err(_) => return None
+        }
+        let inner = BoundedQueueInner<T> {
+            items: VecDeque::<T>.withCapacity(cap),
+            capacity: cap,
+            closed: false,
+        }
+        return Some(BoundedQueue<T> {
+            state: Shared.new(Mutex.new(move inner)),
+            notEmpty: Shared.new(move notEmpty),
+            notFull: Shared.new(move notFull),
+        })
+    }
+
+    pub fun share(self) -> BoundedQueue<T> {
+        return BoundedQueue<T> {
+            state: self.state.clone(),
+            notEmpty: self.notEmpty.clone(),
+            notFull: self.notFull.clone(),
+        }
+    }
+
+    /// Pushes `item`, blocking while full until space is available or closed.
+    /// Returns `false` if the queue was closed before `item` could be enqueued.
+    pub fun push(self, move item: T) -> Bool {
+        var guard = self.state.lock()
+        while !guard.closed && guard.items.len() >= guard.capacity {
+            match self.notFull.wait(mut guard) {
+                Ok(_) => {}
+                Err(_) => {
+                    MutexGuard.unlock(move guard)
+                    return false
+                }
+            }
+        }
+        if guard.closed {
+            MutexGuard.unlock(move guard)
+            return false
+        }
+        guard.items.pushBack(move item)
+        MutexGuard.unlock(move guard)
+        let _ = self.notEmpty.notifyOne()
+        return true
+    }
+
+    /// Pops the next item, blocking while empty until an item arrives or the
+    /// queue is closed and drained (`None`).
+    pub fun pop(self) -> Option<T> {
+        var guard = self.state.lock()
+        while guard.items.len() == 0 && !guard.closed {
+            match self.notEmpty.wait(mut guard) {
+                Ok(_) => {}
+                Err(_) => {
+                    MutexGuard.unlock(move guard)
+                    return None
+                }
+            }
+        }
+        let popped = guard.items.popFront()
+        MutexGuard.unlock(move guard)
+        if popped.isSome() {
+            let _ = self.notFull.notifyOne()
+        }
+        return move popped
+    }
+
+    /// Closes the queue and wakes all blocked producers and consumers.
+    pub fun close(self) {
+        var guard = self.state.lock()
+        guard.closed = true
+        MutexGuard.unlock(move guard)
+        let _ = self.notEmpty.notifyAll()
+        let _ = self.notFull.notifyAll()
+    }
+}
+
+fun runBoundedQueueTestProducer(q: BoundedQueue<USize>) -> USize {
+    var i: USize = 1
+    while i <= 20 {
+        let _ = q.push(i)
+        i += 1
+    }
+    q.close()
+    return 0 as USize
+}
+
+fun runBoundedQueueTestConsumer(q: BoundedQueue<USize>) -> USize {
+    var sum: USize = 0
+    loop {
+        match q.pop() {
+            Some(v) => { sum += v }
+            None => { break }
+        }
+    }
+    return sum
+}
+
+async fun boundedQueueTestRun(move q: BoundedQueue<USize>) -> USize {
+    let qProd = q.share()
+    let qCons1 = q.share()
+    let qCons2 = q.share()
+    var prodTask = offload(|| [move qProd] {
+        runBoundedQueueTestProducer(qProd)
+    })
+    var cons1Task = offload(|| [move qCons1] {
+        runBoundedQueueTestConsumer(qCons1)
+    })
+    var cons2Task = offload(|| [move qCons2] {
+        runBoundedQueueTestConsumer(qCons2)
+    })
+    let _ = await prodTask
+    let s1: USize = match await cons1Task {
+        Ok(v) => v
+        Err(_) => 0 as USize
+    }
+    let s2: USize = match await cons2Task {
+        Ok(v) => v
+        Err(_) => 0 as USize
+    }
+    return s1 + s2
+}
+
+example schedulerBoundedQueueRoundTrip {
+    let sched = BuildScheduler.new(3)
+    expect sched.workers == 3
+    expect sched.maxQueuedIr == 6
+    let q = match BoundedQueue::<USize>.withCapacity(3) {
+        Some(v) => move v
+        None => {
+            expect false
+            return
+        }
+    }
+    let total: USize = match sched.runAsync(boundedQueueTestRun(move q)) {
+        Ok(v) => v
+        Err(_) => 0 as USize
+    }
+    // Sum of 1..=20 is 210.
+    expect total == 210
+}

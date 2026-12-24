@@ -517,15 +517,16 @@ pub fun probeObjectCacheKeys(cache: Text, keys: Vec<String>) -> Vec<Bool> {
     return move hits
 }
 
-struct UnitCompileOutcome {
-    ok: Bool
-    restored: Bool
-    error: String
-    cacheRead: USize
-    cacheWrite: USize
+pub struct UnitCompileOutcome {
+    pub ok: Bool
+    pub restored: Bool
+    pub error: String
+    pub cacheRead: USize
+    pub cacheWrite: USize
+    pub compileMicros: U64
 }
 
-fun compileUnitJob(
+pub fun compileUnitJob(
     clangPath: Text,
     cache: Text,
     key: Text,
@@ -543,6 +544,7 @@ fun compileUnitJob(
                 error: String.empty(),
                 cacheRead: restoredBytes,
                 cacheWrite: 0,
+                compileMicros: 0,
             }
         }
         return UnitCompileOutcome {
@@ -551,6 +553,7 @@ fun compileUnitJob(
             error: String.from("cannot restore cached object for unit"),
             cacheRead: 0,
             cacheWrite: 0,
+            compileMicros: 0,
         }
     }
     if irPath.len() == 0 {
@@ -560,8 +563,10 @@ fun compileUnitJob(
             error: String.from("missing LLVM IR for codegen unit"),
             cacheRead: 0,
             cacheWrite: 0,
+            compileMicros: 0,
         }
     }
+    let jobStart = Instant.now()
     var command = Command.new(clangPath)
     command.arg("-x")
     command.arg("ir")
@@ -574,6 +579,7 @@ fun compileUnitJob(
     command.arg(objPath)
     match command.output() {
         Ok(result) => {
+            let elapsedMicros = jobStart.elapsed().nanos / 1000
             if result.status.code != 0 || result.status.signal.isSome() {
                 var message = String.from("clang invocation failed with exit code ")
                 message.pushFormat(result.status.code)
@@ -587,6 +593,7 @@ fun compileUnitJob(
                     error: move message,
                     cacheRead: 0,
                     cacheWrite: 0,
+                    compileMicros: elapsedMicros,
                 }
             }
             var cacheWrite: USize = 0
@@ -604,6 +611,7 @@ fun compileUnitJob(
                 error: String.empty(),
                 cacheRead: 0,
                 cacheWrite: cacheWrite,
+                compileMicros: elapsedMicros,
             }
         }
         Err(_) => {
@@ -613,6 +621,7 @@ fun compileUnitJob(
                 error: String.from("clang invocation failed: could not start process"),
                 cacheRead: 0,
                 cacheWrite: 0,
+                compileMicros: 0,
             }
         }
     }
@@ -622,6 +631,7 @@ fun compileUnitJob(
         error: String.from("codegen unit compilation failed"),
         cacheRead: 0,
         cacheWrite: 0,
+        compileMicros: 0,
     }
 }
 
@@ -711,6 +721,7 @@ async fun compileUnitBatch(
                             error: String.from("codegen unit task failed"),
                             cacheRead: 0,
                             cacheWrite: 0,
+                            compileMicros: 0,
                         })
                     }
                 }
@@ -1013,6 +1024,143 @@ pub fun runToolchainUnits(
 /// Compiles only dirty codegen units (`!hits[u]`) of an upstream library package directly into
 /// `<pkgStoreDir>/objects/<h2>/<key64>.zobj`, skipping clean units completely (0 restores, 0 clang).
 /// Uses a parallel `Executor` worker pool when 2+ units are dirty, or runs inline for 1 dirty unit.
+/// Links pre-compiled/restored unit objects in `tempDir` (`unit0.o..unitN-1.o`)
+/// together with verified upstream package objects, writing `ZLN3` and `ZLO1`
+/// receipts on success. Shared by both batch `runToolchainUnits` and P8.1
+/// overlapped producer-consumer builds.
+pub fun linkCompiledUnitObjects(
+    options: CliOptions,
+    cache: Text,
+    receipt: Text,
+    clangPath: Text,
+    actualOutput: Text,
+    linkArgs: Vec<String>,
+    linkInputHash: Text,
+    orderedStoreDirs: Vec<String>,
+    orderedObjectKeys: Vec<String>,
+    extraUpstreamObjectStoreDirs: Vec<String>,
+    extraUpstreamObjectKeys: Vec<String>,
+    tempDir: Text,
+    count: USize,
+    restored: USize,
+    compileNs: U64,
+    baseCacheRead: USize,
+    cacheWrite: USize,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ToolchainResult {
+    var cacheRead = baseCacheRead
+    let upstreamCount = extraUpstreamObjectKeys.len()
+    var upstreamPaths = Vec::<String>.withCapacity(upstreamCount)
+    for ui in 0..upstreamCount {
+        var pkgObjName = String.from("pkg")
+        pkgObjName.pushFormat(ui)
+        pkgObjName.push(".o")
+        let pkgObjPath = pathJoin(tempDir, pkgObjName.view())
+        let pkgStore = extraUpstreamObjectStoreDirs.at(ui).view()
+        let effectiveStore: Text = if pkgStore.len() > 0 { pkgStore } else { cache }
+        let restoredPkgBytes = restoreObjectBlob(
+            effectiveStore,
+            extraUpstreamObjectKeys.at(ui).view(),
+            pkgObjPath.view(),
+        )
+        if restoredPkgBytes == 0 {
+            diagnostics.push(makeToolchainDiagnostic("cannot restore precompiled upstream package object"))
+            return failedToolchainResult()
+        }
+        cacheRead += restoredPkgBytes
+        upstreamPaths.push(move pkgObjPath)
+    }
+    var linkCommand = Command.new(clangPath)
+    for ui in 0..upstreamPaths.len() {
+        linkCommand.arg(upstreamPaths.at(ui).view())
+    }
+    var objectIndex: USize = 0
+    while objectIndex < count {
+        var objName = String.from("unit")
+        objName.pushFormat(objectIndex)
+        objName.push(".o")
+        let objPath = pathJoin(tempDir, objName.view())
+        linkCommand.arg(objPath.view())
+        objectIndex += 1
+    }
+    for i in 0..linkArgs.len() {
+        linkCommand.arg(linkArgs.at(i).view())
+    }
+    let linkStart = Instant.now()
+    match linkCommand.output() {
+        Ok(result) => {
+            let linkNs = linkStart.elapsed().nanos
+            if result.status.code == 0 && result.status.signal.isNone() {
+                writeZln3LinkPlan(
+                    cache,
+                    receipt,
+                    clangPath,
+                    linkArgs,
+                    orderedStoreDirs,
+                    orderedObjectKeys,
+                )
+                writeLinkOutputReceipt(cache, actualOutput, linkInputHash)
+                if options.explain || options.timings {
+                    var summary = String.from("zeno toolchain objects=")
+                    summary.pushFormat(count - restored)
+                    summary.push(" links=1 reused=")
+                    summary.pushFormat(restored)
+                    summary.push(" compile_ns=")
+                    summary.pushFormat(compileNs)
+                    summary.push(" link_ns=")
+                    summary.pushFormat(linkNs)
+                    summary.push(" cache_read=")
+                    summary.pushFormat(cacheRead)
+                    summary.push(" cache_write=")
+                    summary.pushFormat(cacheWrite)
+                    eprintln(summary.view())
+                }
+                return ToolchainResult {
+                    ok: true,
+                    objectsCompiled: count - restored,
+                    objectsReused: restored,
+                    compileNs: compileNs,
+                    linkNs: linkNs,
+                    cacheBytesRead: cacheRead,
+                    cacheBytesWritten: cacheWrite,
+                }
+            }
+            var message = String.from("clang invocation failed with exit code ")
+            message.pushFormat(result.status.code)
+            if result.stderr.len() > 0 {
+                message.push(" - ")
+                message.push(processSummary(result.stderr.view()).view())
+            }
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            return failedToolchainResult()
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("clang invocation failed: could not start process"))
+            return failedToolchainResult()
+        }
+    }
+    return failedToolchainResult()
+}
+
+pub fun verifyLinkOutputMatchesForSkip(
+    cache: Text,
+    actualOutput: Text,
+    expectedLinkInputHash: Text,
+) -> Bool {
+    return verifyLinkOutputReceiptMatches(cache, actualOutput, expectedLinkInputHash)
+}
+
+pub fun persistZln3LinkPlan(
+    cache: Text,
+    receipt: Text,
+    clangPath: Text,
+    linkArgs: Vec<String>,
+    orderedStoreDirs: Vec<String>,
+    orderedObjectKeys: Vec<String>,
+) {
+    writeZln3LinkPlan(cache, receipt, clangPath, linkArgs, orderedStoreDirs, orderedObjectKeys)
+}
+
 pub fun compilePackageUnitsToObjectCache(
     options: CliOptions,
     pkgStoreDir: Text,

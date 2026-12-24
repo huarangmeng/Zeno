@@ -1,0 +1,299 @@
+//! Workload-estimated Codegen Unit (CGU) scheduling (P8.2).
+//!
+//! Estimates each dirty CGU's Clang compilation cost from MIR complexity
+//! (statements, basic blocks, aggregate operations, drop paths, and generic
+//! instance density) optionally calibrated with previous build unit compile
+//! timings, then orders dirty units heaviest-first so long-pole units launch
+//! immediately instead of straggling at the tail of parallel compilation.
+//!
+//! Only execution/submission order changes: CGU identities (`unitId`),
+//! object cache keys, and canonical link order remain 100% deterministic.
+
+use std.fs.{createDirAll, exists, readBytes}
+use zeno.cache.store.writeBytesAtomicSafe
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.hir.{HirModule, noHirFn}
+use zeno.mir.{MirFnId, MirModule, MirRvalueKind, MirStmtKind, MirTerminatorKind}
+
+pub copy struct UnitWorkEstimate {
+    pub unitId: USize
+    pub estimatedCost: U64
+    pub fnCount: USize
+    pub blockCount: USize
+    pub dropCount: USize
+    pub genericCount: USize
+}
+
+fun isMonoHirFn(hir: HirModule, hirFnId: USize) -> Bool {
+    if hirFnId == noHirFn || hirFnId >= hir.functions.len() {
+        return false
+    }
+    let f = hir.function(hirFnId)
+    return f.instanceId.len() > 0 && f.instanceId.view() != f.defId.view()
+}
+
+/// Estimates compile workload for every unit in `dirtyUnitIds` using MIR
+/// instructions, basic blocks, aggregate ops, drop paths, and generic density,
+/// blended with optional historical per-unit compile durations (`historyMicros`).
+pub fun estimateDirtyUnitWorkloads(
+    hir: HirModule,
+    mir: MirModule,
+    unitMirFunctions: Vec<Vec<MirFnId>>,
+    dirtyUnitIds: Vec<USize>,
+    historyMicros: Vec<U64>,
+) -> Vec<UnitWorkEstimate> {
+    var out = Vec::<UnitWorkEstimate>.withCapacity(dirtyUnitIds.len())
+    for di in 0..dirtyUnitIds.len() {
+        let uid = dirtyUnitIds.at(di)
+        var cost: U64 = 0
+        var fnCount: USize = 0
+        var blockCount: USize = 0
+        var dropCount: USize = 0
+        var genericCount: USize = 0
+        if uid == 0 {
+            // Unit 0 carries builtin shims, statics, vtables, and entry wrapper.
+            cost +%= 96
+        }
+        if uid < unitMirFunctions.len() {
+            let bucket = unitMirFunctions.at(uid)
+            fnCount = bucket.len()
+            for bi in 0..bucket.len() {
+                let mirIdx = bucket.at(bi)
+                if mirIdx >= mir.functions.len() {
+                    continue
+                }
+                let mirFn = mir.functions.at(mirIdx)
+                let fnBlocks = mirFn.blocks.len()
+                let fnDropsFlags = mirFn.dropFlags.len()
+                blockCount += fnBlocks
+                var fnInstrs: U64 = 0
+                var fnAggCost: U64 = 0
+                var fnDropPaths: U64 = 0
+                for b in 0..fnBlocks {
+                    let blk = mirFn.blocks.at(b)
+                    let stmtCount = blk.statements.len()
+                    fnInstrs +%= (stmtCount as U64) +% 1
+                    for s in 0..stmtCount {
+                        let st = blk.statements.at(s)
+                        if st.kind == MirStmtKind.Assign {
+                            if st.rvalue.kind == MirRvalueKind.Aggregate {
+                                fnAggCost +%= 4
+                            } else if st.rvalue.kind == MirRvalueKind.Use {
+                                fnAggCost +%= 1
+                            }
+                        } else if st.kind == MirStmtKind.SetDropFlag {
+                            fnDropPaths +%= 1
+                        }
+                    }
+                    let term = blk.terminator
+                    match term.kind {
+                        .Drop => {
+                            dropCount += 1
+                            fnDropPaths +%= 6
+                        }
+                        .Call | .IndirectCall | .DynamicCall => {
+                            fnAggCost +%= 3 +% (term.args.len() as U64)
+                        }
+                        .SwitchInt => {
+                            fnAggCost +%= 2 +% (term.targets.len() as U64)
+                        }
+                        .Panic | .Oom => {
+                            fnAggCost +%= 4
+                        }
+                        _ => {}
+                    }
+                }
+                let fnDropCost: U64 = (fnDropsFlags as U64) *% 2 +% fnDropPaths
+                var fnCost: U64 = fnInstrs +% (fnBlocks as U64) *% 2 +% fnAggCost +% fnDropCost
+                if isMonoHirFn(hir, mirFn.hirFn) {
+                    genericCount += 1
+                    // Monomorphized instances tend to carry deeper aggregate/drop glue.
+                    fnCost +%= (fnBlocks as U64) *% 2 +% (fnInstrs / 2) +% 8
+                }
+                cost +%= fnCost
+            }
+        }
+        // Blend historical Clang compilation microseconds when available for
+        // this `(unitCount, unitId)` layout.
+        if uid < historyMicros.len() {
+            let histUs = historyMicros.at(uid)
+            if histUs > 0 {
+                // Convert microseconds to rough cost units (~100us ≈ 10 cost) and blend.
+                let histCost = histUs / 10
+                if cost == 0 {
+                    cost = histCost
+                } else {
+                    cost = (cost +% histCost) / 2
+                }
+            }
+        }
+        out.push(UnitWorkEstimate {
+            unitId: uid,
+            estimatedCost: cost,
+            fnCount: fnCount,
+            blockCount: blockCount,
+            dropCount: dropCount,
+            genericCount: genericCount,
+        })
+    }
+    return move out
+}
+
+/// Returns dirty unit IDs sorted by descending `estimatedCost` (tie-breaking by
+/// ascending `unitId` for 100% deterministic scheduling).
+pub fun orderDirtyUnitsByEstimatedCost(estimates: Vec<UnitWorkEstimate>) -> Vec<USize> {
+    var sorted = Vec::<UnitWorkEstimate>.withCapacity(estimates.len())
+    for i in 0..estimates.len() {
+        sorted.push(estimates.at(i))
+    }
+    var i: USize = 1
+    while i < sorted.len() {
+        let cur = sorted.at(i)
+        var j = i
+        while j > 0 {
+            let prev = sorted.at(j - 1)
+            let shouldSwap = cur.estimatedCost > prev.estimatedCost ||
+                (cur.estimatedCost == prev.estimatedCost && cur.unitId < prev.unitId)
+            if !shouldSwap {
+                break
+            }
+            let _ = sorted.replaceAt(j, prev)
+            j -= 1
+        }
+        let _ = sorted.replaceAt(j, cur)
+        i += 1
+    }
+    var order = Vec::<USize>.withCapacity(sorted.len())
+    for k in 0..sorted.len() {
+        order.push(sorted.at(k).unitId)
+    }
+    return move order
+}
+
+fun parseU64Digits(text: Text) -> Option<U64> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return None
+    }
+    var acc: U64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        acc = acc *% 10 +% ((b - 48) as U64)
+    }
+    return Some(acc)
+}
+
+fun cguCostHistoryPath(buildRoot: Text) -> String {
+    let statsDir = pathJoin(buildRoot, "stats")
+    return pathJoin(statsDir.view(), "cgu-costs.txt")
+}
+
+/// Loads previous per-unit Clang compile microseconds when the recorded
+/// `unitCount` matches the current build's `unitCount`.
+pub fun loadCguCostHistoryMicros(buildRoot: Text, unitCount: USize) -> Vec<U64> {
+    var out = Vec::<U64>.withCapacity(unitCount)
+    for _ in 0..unitCount {
+        out.push(0)
+    }
+    if buildRoot.len() == 0 || unitCount == 0 {
+        return move out
+    }
+    let path = cguCostHistoryPath(buildRoot)
+    if !exists(path.view()) {
+        return move out
+    }
+    let raw = match readBytes(path.view()) {
+        Ok(b) => move b
+        Err(_) => return move out
+    }
+    let text = match String.fromUtf8(move raw) {
+        Ok(s) => move s
+        Err(_) => return move out
+    }
+    var lineIdx: USize = 0
+    for line in text.view().lines() {
+        if lineIdx == 0 {
+            let trimmed = line.trim()
+            if !trimmed.startsWith("CGUCOST1 ") {
+                return move out
+            }
+            match parseU64Digits(trimmed.dropFirst(9)) {
+                Some(recordedCount) => {
+                    if (recordedCount as USize) != unitCount {
+                        return move out
+                    }
+                }
+                None => return move out
+            }
+        } else {
+            let uid = lineIdx - 1
+            if uid < unitCount {
+                match parseU64Digits(line) {
+                    Some(v) => {
+                        let _ = out.replaceAt(uid, v)
+                    }
+                    None => {}
+                }
+            }
+        }
+        lineIdx += 1
+    }
+    return move out
+}
+
+/// Persists measured per-unit Clang compile microseconds (preserving prior
+/// measurements for clean/cached units whose `measuredMicros[u] == 0`).
+pub fun saveCguCostHistoryMicros(
+    buildRoot: Text,
+    unitCount: USize,
+    prevMicros: Vec<U64>,
+    measuredMicros: Vec<U64>,
+) {
+    if buildRoot.len() == 0 || unitCount == 0 {
+        return
+    }
+    let statsDir = pathJoin(buildRoot, "stats")
+    let _ = createDirAll(statsDir.view())
+    var out = String.withCapacity(unitCount * 12 + 32)
+    out.push("CGUCOST1 ")
+    out.pushFormat(unitCount)
+    out.push("\n")
+    for u in 0..unitCount {
+        var val: U64 = 0
+        if u < measuredMicros.len() && measuredMicros.at(u) > 0 {
+            val = measuredMicros.at(u)
+        } else if u < prevMicros.len() {
+            val = prevMicros.at(u)
+        }
+        out.pushFormat(val)
+        out.push("\n")
+    }
+    let path = cguCostHistoryPath(buildRoot)
+    let _ = writeBytesAtomicSafe(path.view(), out.asBytes())
+}
+
+example cguCostSchedulerPrioritizesHeavyUnitsDeterministically {
+    var estimates = Vec::<UnitWorkEstimate>.withCapacity(4)
+    estimates.push(UnitWorkEstimate {
+        unitId: 0, estimatedCost: 120, fnCount: 4, blockCount: 12, dropCount: 1, genericCount: 0,
+    })
+    estimates.push(UnitWorkEstimate {
+        unitId: 1, estimatedCost: 950, fnCount: 10, blockCount: 80, dropCount: 12, genericCount: 5,
+    })
+    estimates.push(UnitWorkEstimate {
+        unitId: 2, estimatedCost: 120, fnCount: 3, blockCount: 10, dropCount: 2, genericCount: 1,
+    })
+    estimates.push(UnitWorkEstimate {
+        unitId: 3, estimatedCost: 540, fnCount: 7, blockCount: 40, dropCount: 6, genericCount: 2,
+    })
+    let order = orderDirtyUnitsByEstimatedCost(estimates)
+    expect order.len() == 4
+    expect order.at(0) == 1
+    expect order.at(1) == 3
+    // Equal-cost tie-break is ascending unitId (0 before 2).
+    expect order.at(2) == 0
+    expect order.at(3) == 2
+}

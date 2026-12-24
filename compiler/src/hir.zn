@@ -17,6 +17,7 @@
 //       pub fun checkAndLowerPackage(package: ResolvedPackage, options: SemaOptions) -> SemaResult
 // ============================================================================
 
+use alloc.shared.Shared
 use zeno.diag.{Diagnostic, ErrorCode, FileId, FileTable, Position, Span, hasErrorDiagnostic}
 use zeno.ast.{
     AstArena, SourceFile, Visibility,
@@ -1066,6 +1067,21 @@ pub copy struct HirTypeComparison {
     pub kind: HirTypeComparisonKind
 }
 
+/// Zero-copy read-only snapshot of base HIR tables shared across parallel
+/// function-checking workers (P8.4). Moved into `Shared` before parallel body
+/// checking and moved back via `Shared.tryUnwrap` with zero copies.
+pub struct ImmutableHirBase {
+    pub decls: Vec<HirDecl>
+    pub impls: Vec<HirImplRecord>
+    pub types: Vec<HirType>
+    pub functions: Vec<HirFunction>
+    pub exprs: Vec<HirExpr>
+    pub bodies: Vec<HirBody>
+    pub patterns: Vec<HirPattern>
+    pub memberTypes: Vec<HirTypeMember>
+    pub memberTypeIndex: Vec<USize>
+}
+
 pub struct HirModule {
     pub packageName: String
     pub modulePath: String
@@ -1088,6 +1104,15 @@ pub struct HirModule {
     pub entryFnId: HirFnId
     pub panicHandler: HirFnId
     pub oomHandler: HirFnId
+    // P8.4 zero-copy read-only frozen overlay (empty outside parallel body checking).
+    pub sharedBase: Vec<Shared<ImmutableHirBase>>
+    pub baseTypeCount: USize
+    pub baseFnCount: USize
+    pub baseExprCount: USize
+    pub baseBodyCount: USize
+    pub basePatternCount: USize
+    pub activeFnId: HirFnId
+    pub activeFnBuf: Vec<HirFunction>
 }
 
 fun mixHirHash64(value: U64) -> U64 {
@@ -1144,6 +1169,14 @@ impl HirModule {
             entryFnId: noHirFn,
             panicHandler: noHirFn,
             oomHandler: noHirFn,
+            sharedBase: Vec::<Shared<ImmutableHirBase>>.withCapacity(0),
+            baseTypeCount: 0,
+            baseFnCount: 0,
+            baseExprCount: 0,
+            baseBodyCount: 0,
+            basePatternCount: 0,
+            activeFnId: noHirFn,
+            activeFnBuf: Vec::<HirFunction>.withCapacity(0),
         }
     }
 
@@ -1156,7 +1189,7 @@ impl HirModule {
     }
 
     pub fun addType(mut self, move ty: HirType) -> HirTypeId {
-        let id = self.types.len()
+        let id = self.baseTypeCount + self.types.len()
         var stored = move ty
         stored.id = id
         self.types.push(move stored)
@@ -1228,18 +1261,32 @@ impl HirModule {
     }
 
     pub fun typeMember(self, ownerTypeId: HirTypeId, memberTypeId: HirTypeId) -> HirTypeId {
-        if self.memberTypeIndex.len() == 0 {
-            return noHirType
-        }
-        let mask = self.memberTypeIndex.len() - 1
-        var slot = (hashTypeMemberKey(ownerTypeId, memberTypeId) as USize) & mask
-        while self.memberTypeIndex.at(slot) != noHirType {
-            let idx = self.memberTypeIndex.at(slot)
-            let entry = self.memberTypes.at(idx)
-            if entry.ownerTypeId == ownerTypeId && entry.memberTypeId == memberTypeId {
-                return entry.concreteTypeId
+        if self.memberTypeIndex.len() > 0 {
+            let mask = self.memberTypeIndex.len() - 1
+            var slot = (hashTypeMemberKey(ownerTypeId, memberTypeId) as USize) & mask
+            while self.memberTypeIndex.at(slot) != noHirType {
+                let idx = self.memberTypeIndex.at(slot)
+                let entry = self.memberTypes.at(idx)
+                if entry.ownerTypeId == ownerTypeId && entry.memberTypeId == memberTypeId {
+                    return entry.concreteTypeId
+                }
+                slot = (slot + 1) & mask
             }
-            slot = (slot + 1) & mask
+        }
+        if self.sharedBase.len() > 0 {
+            let base = self.sharedBase.at(0)
+            if base.memberTypeIndex.len() > 0 {
+                let mask = base.memberTypeIndex.len() - 1
+                var slot = (hashTypeMemberKey(ownerTypeId, memberTypeId) as USize) & mask
+                while base.memberTypeIndex.at(slot) != noHirType {
+                    let idx = base.memberTypeIndex.at(slot)
+                    let entry = base.memberTypes.at(idx)
+                    if entry.ownerTypeId == ownerTypeId && entry.memberTypeId == memberTypeId {
+                        return entry.concreteTypeId
+                    }
+                    slot = (slot + 1) & mask
+                }
+            }
         }
         return noHirType
     }
@@ -1315,7 +1362,7 @@ impl HirModule {
     }
 
     pub fun addPattern(mut self, move pattern: HirPattern) -> HirPatternId {
-        let id = self.patterns.len()
+        let id = self.basePatternCount + self.patterns.len()
         var stored = move pattern
         stored.id = id
         self.patterns.push(move stored)
@@ -1323,7 +1370,7 @@ impl HirModule {
     }
 
     pub fun addExpr(mut self, move expr: HirExpr) -> HirExprId {
-        let id = self.exprs.len()
+        let id = self.baseExprCount + self.exprs.len()
         var stored = move expr
         stored.id = id
         self.exprs.push(move stored)
@@ -1331,7 +1378,7 @@ impl HirModule {
     }
 
     pub fun addBody(mut self, move body: HirBody) -> HirBodyId {
-        let id = self.bodies.len()
+        let id = self.baseBodyCount + self.bodies.len()
         var stored = move body
         stored.id = id
         self.bodies.push(move stored)
@@ -1339,7 +1386,7 @@ impl HirModule {
     }
 
     pub fun addFunction(mut self, move func: HirFunction) -> HirFnId {
-        let id = self.functions.len()
+        let id = self.baseFnCount + self.functions.len()
         var stored = move func
         stored.id = id
         self.functions.push(move stored)
@@ -1352,7 +1399,17 @@ impl HirModule {
         return id
     }
 
+    pub fun declCount(self) -> USize {
+        if self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).decls.len()
+        }
+        return self.decls.len()
+    }
+
     pub fun decl(self, id: HirDeclId) -> HirDecl from self {
+        if self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).decls.at(id)
+        }
         return self.decls.at(id)
     }
 
@@ -1361,24 +1418,66 @@ impl HirModule {
         return mut item
     }
 
+    pub fun implCount(self) -> USize {
+        if self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).impls.len()
+        }
+        return self.impls.len()
+    }
+
+    pub fun implAt(self, id: USize) -> HirImplRecord from self {
+        if self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).impls.at(id)
+        }
+        return self.impls.at(id)
+    }
+
+    pub fun typeCount(self) -> USize {
+        return self.baseTypeCount + self.types.len()
+    }
+
     pub fun typeAt(self, id: HirTypeId) -> HirType from self {
-        return self.types.at(id)
+        if id < self.baseTypeCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).types.at(id)
+        }
+        return self.types.at(id - self.baseTypeCount)
+    }
+
+    pub fun patternCount(self) -> USize {
+        return self.basePatternCount + self.patterns.len()
     }
 
     pub fun pattern(self, id: HirPatternId) -> HirPattern from self {
-        return self.patterns.at(id)
+        if id < self.basePatternCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).patterns.at(id)
+        }
+        return self.patterns.at(id - self.basePatternCount)
+    }
+
+    pub fun patternMut(mut self, id: HirPatternId) -> mut HirPattern from self {
+        var item = self.patterns.atMut(id - self.basePatternCount)
+        return mut item
+    }
+
+    pub fun exprCount(self) -> USize {
+        return self.baseExprCount + self.exprs.len()
     }
 
     pub fun expr(self, id: HirExprId) -> HirExpr from self {
-        return self.exprs.at(id)
+        if id < self.baseExprCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).exprs.at(id)
+        }
+        return self.exprs.at(id - self.baseExprCount)
     }
 
     pub fun projectsPackedField(self, id: HirExprId) -> Bool {
         var current = id
-        while current < self.exprs.len() {
+        let eCount = self.exprCount()
+        let dCount = self.declCount()
+        while current < eCount {
             let expr = self.expr(current)
             if expr.kind == HirExprKind.Field {
-                if expr.declId < self.decls.len() &&
+                if expr.declId < dCount &&
                     self.decl(expr.declId).layoutKind == HirLayoutKind.Packed {
                     return true
                 }
@@ -1391,30 +1490,51 @@ impl HirModule {
     }
 
     pub fun exprMut(mut self, id: HirExprId) -> mut HirExpr from self {
-        var item = self.exprs.atMut(id)
+        var item = self.exprs.atMut(id - self.baseExprCount)
         return mut item
     }
 
+    pub fun bodyCount(self) -> USize {
+        return self.baseBodyCount + self.bodies.len()
+    }
+
     pub fun body(self, id: HirBodyId) -> HirBody from self {
-        return self.bodies.at(id)
+        if id < self.baseBodyCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).bodies.at(id)
+        }
+        return self.bodies.at(id - self.baseBodyCount)
+    }
+
+    pub fun functionCount(self) -> USize {
+        return self.baseFnCount + self.functions.len()
     }
 
     pub fun function(self, id: HirFnId) -> HirFunction from self {
-        return self.functions.at(id)
+        if id == self.activeFnId && self.activeFnBuf.len() > 0 {
+            return self.activeFnBuf.at(0)
+        }
+        if id < self.baseFnCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).functions.at(id)
+        }
+        return self.functions.at(id - self.baseFnCount)
     }
 
     pub fun functionMut(mut self, id: HirFnId) -> mut HirFunction from self {
-        var item = self.functions.atMut(id)
+        if id == self.activeFnId && self.activeFnBuf.len() > 0 {
+            var active = self.activeFnBuf.atMut(0)
+            return mut active
+        }
+        var item = self.functions.atMut(id - self.baseFnCount)
         return mut item
     }
 }
 
 fun appendHirCanonicalTypeDepth(hir: HirModule, typeId: HirTypeId, depth: USize, mut out: String) {
-    if depth > 16 || typeId == noHirType || typeId >= hir.types.len() {
+    if depth > 16 || typeId == noHirType || typeId >= hir.typeCount() {
         out.push("?")
         return
     }
-    let ty = hir.types.at(typeId)
+    let ty = hir.typeAt(typeId)
     match ty.kind {
         .Primitive => {
             match ty.primitive {
@@ -1443,8 +1563,27 @@ fun appendHirCanonicalTypeDepth(hir: HirModule, typeId: HirTypeId, depth: USize,
             if ty.kind == HirTypeKind.DynInterface {
                 out.push("dyn ")
             }
-            if ty.declId < hir.decls.len() {
-                let decl = hir.decls.at(ty.declId)
+            if ty.declId < hir.declCount() {
+                let decl = hir.decl(ty.declId)
+                if ty.kind == HirTypeKind.Named && decl.builtinRole == HirBuiltinTypeRole.Text &&
+                    ty.genericArgs.len() == 0 {
+                    out.push("Text")
+                    return
+                }
+                if ty.kind == HirTypeKind.Named &&
+                    (decl.builtinRole == HirBuiltinTypeRole.Slice ||
+                        decl.builtinRole == HirBuiltinTypeRole.MutSlice) &&
+                    ty.genericArgs.len() == 1 &&
+                    ty.genericArgs.at(0).kind == HirGenericArgKind.Type {
+                    out.push(if decl.builtinRole == HirBuiltinTypeRole.MutSlice {
+                        "MutSlice<"
+                    } else {
+                        "Slice<"
+                    })
+                    appendHirCanonicalTypeDepth(hir, ty.genericArgs.at(0).typeId, depth + 1, mut out)
+                    out.push(">")
+                    return
+                }
                 if decl.defId.len() > 0 {
                     out.push(decl.defId.view())
                 } else {

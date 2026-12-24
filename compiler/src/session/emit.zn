@@ -1,20 +1,24 @@
 // Session emission stage: typed HIR -> verified MIR -> LLVM IR -> object/binary.
 use std.fs.removeFile
 use std.time.Instant
-use zeno.driver.buildState.elapsed
+use zeno.driver.buildState.{elapsed, printTimingNanos}
+use zeno.driver.packageBuild.PendingUpstreamObjects
+use zeno.backend.emitPipeline.{
+    finishStagedOverlappedLink, runOverlappedUnitCodegen, runOverlappedUnitsAndLink,
+}
 use zeno.backend.link.{
     makeToolchainDiagnostic, resolveClangPath, resolveRuntimeLibrary, runToolchain,
-    runToolchainUnits,
 }
 use std.fs.writeText
 use zeno.cli.options.{CliOptions, appendDiagnostics, ensureParentDirectory}
-use zeno.diag.{Diagnostic, hasErrorDiagnostic, makeError}
+use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError}
 use zeno.driver.unitPlan.DevUnitPlan
-use zeno.emitLlvm.{emitLlvmIr, emitLlvmUnitsToFiles}
+use zeno.emitLlvm.{UnitLlvmSession, emitLlvmIr, prepareUnitLlvmSession}
 use zeno.hir.{ResolvedPackage, SemaResult}
 use zeno.lowerMir.{lowerHirSubsetToMirWithCache, lowerHirToMirWithCache}
 use zeno.manifest.{PanicStrategy, zeroSpan}
 use zeno.mir.{MirPrelowerCache, defaultLlvmEmitOptions, defaultMirLowerOptions}
+use zeno.scheduler.BuildScheduler
 use zeno.telemetry.CompileTelemetry
 
 fun writeOutputText(path: Text, text: Text, mut diagnostics: Vec<Diagnostic>) -> Bool {
@@ -135,12 +139,15 @@ pub fun compileProduct(
 }
 
 pub fun compileMultiUnitProduct(
+    scheduler: BuildScheduler,
     options: CliOptions,
     package: ResolvedPackage,
     move sema: SemaResult,
     move preloweredMir: MirPrelowerCache,
     move plan: DevUnitPlan,
+    mut pendingUpstream: PendingUpstreamObjects,
     mut diagnostics: Vec<Diagnostic>,
+    mut upstreamDiagnosticFiles: FileTable,
     output: Text,
     receipt: Text,
     buildRoot: Text,
@@ -148,11 +155,9 @@ pub fun compileMultiUnitProduct(
 ) -> Bool {
     let profile = package.rootManifest.target.profile
     let triple = package.rootManifest.target.triple.view()
-    var unitIrPaths = Vec::<String>.withCapacity(plan.unitCount)
-    for _ in 0..plan.unitCount {
-        unitIrPaths.push(String.empty())
-    }
-    if plan.dirtyUnitIds.len() > 0 {
+    var sessionOpt: Option<UnitLlvmSession> = None
+    let hasDirtyRootUnits = plan.dirtyUnitIds.len() > 0
+    if hasDirtyRootUnits {
         var mirOptions = defaultMirLowerOptions()
         mirOptions.buildTestHarness = false
         mirOptions.panicStrategy = package.rootManifest.panic.strategy
@@ -189,32 +194,91 @@ pub fun compileMultiUnitProduct(
             emitOptions.modulePackages.push(String.from(package.modules.at(mi).packageName.view()))
         }
         emitOptions.moduleFnCounts = plan.moduleFnCounts.clone()
-        let llvmStart = Instant.now()
-        let emitted = emitLlvmUnitsToFiles(
+        let prepStart = Instant.now()
+        let session = prepareUnitLlvmSession(
             move lowered.hir,
             move lowered.module,
             move emitOptions,
-            plan.dirtyUnitIds,
-            output,
         )
-        telemetry.llvmEmitNs += llvmStart.elapsed().nanos
-        elapsed(options, "llvm", llvmStart)
-        appendDiagnostics(mut diagnostics, emitted.diagnostics)
-        unitIrPaths = move emitted.unitIrPaths
-        if hasErrorDiagnostic(diagnostics) {
-            for j in 0..unitIrPaths.len() {
-                if unitIrPaths.at(j).len() > 0 {
-                    let _ = removeFile(unitIrPaths.at(j).view())
-                }
-            }
+        telemetry.llvmEmitNs += prepStart.elapsed().nanos
+        if !session.valid {
+            appendDiagnostics(mut diagnostics, session.emitter.diagnostics)
             return false
         }
+        sessionOpt = Some(move session)
     }
 
     let clangPath = resolveClangPath(options)
     let runtimePath = resolveRuntimeLibrary(profile, options.programPath.view())
     let toolStart = Instant.now()
-    let toolRes = runToolchainUnits(
+    if hasDirtyRootUnits {
+        // Phase A: overlap root P8.1/P8.2 object compilation with in-flight
+        // upstream package `ObjectReady` jobs (P8.3).
+        let staged = runOverlappedUnitCodegen(
+            scheduler,
+            options,
+            buildRoot,
+            clangPath.view(),
+            output,
+            triple,
+            profile,
+            runtimePath.view(),
+            move sessionOpt,
+            plan.dirtyUnitIds,
+            move plan.hits,
+            move plan.objectKeys,
+            move plan.upstreamObjectStoreDirs,
+            move plan.upstreamObjectKeys,
+        )
+        // Barrier: ensure every upstream `.zobj` is written & error-free before linking.
+        if !pendingUpstream.isEmpty() {
+            let waitStart = Instant.now()
+            var upBytes: USize = 0
+            let upOk = pendingUpstream.waitAll(mut diagnostics, mut upstreamDiagnosticFiles, mut upBytes)
+            telemetry.cacheBytesWritten += upBytes
+            telemetry.packageCompileNs += waitStart.elapsed().nanos
+            elapsed(options, "package-objects-wait", waitStart)
+            if !upOk {
+                return false
+            }
+        }
+        // Phase B: canonical deterministic link.
+        let pipeRes = finishStagedOverlappedLink(
+            options,
+            buildRoot,
+            receipt,
+            clangPath.view(),
+            move staged,
+        )
+        telemetry.llvmEmitNs += pipeRes.llvmEmitNs
+        printTimingNanos(options, "llvm", telemetry.llvmEmitNs)
+        elapsed(options, "toolchain", toolStart)
+        appendDiagnostics(mut diagnostics, pipeRes.diagnostics)
+        let toolRes = pipeRes.toolchain
+        telemetry.objectsCompiled += toolRes.objectsCompiled
+        telemetry.objectsReused += toolRes.objectsReused
+        telemetry.compileObjectsNs += toolRes.compileNs
+        telemetry.linkTimeNs += toolRes.linkNs
+        telemetry.cacheBytesRead += toolRes.cacheBytesRead
+        telemetry.cacheBytesWritten += toolRes.cacheBytesWritten
+        return toolRes.ok && !hasErrorDiagnostic(diagnostics)
+    }
+
+    // Root units are all cache hits: wait for any in-flight upstream package
+    // `ObjectReady` jobs BEFORE checking link-skip or relinking.
+    if !pendingUpstream.isEmpty() {
+        let waitStart = Instant.now()
+        var upBytes: USize = 0
+        let upOk = pendingUpstream.waitAll(mut diagnostics, mut upstreamDiagnosticFiles, mut upBytes)
+        telemetry.cacheBytesWritten += upBytes
+        telemetry.packageCompileNs += waitStart.elapsed().nanos
+        elapsed(options, "package-objects-wait", waitStart)
+        if !upOk {
+            return false
+        }
+    }
+    let pipeRes = runOverlappedUnitsAndLink(
+        scheduler,
         options,
         buildRoot,
         receipt,
@@ -223,24 +287,25 @@ pub fun compileMultiUnitProduct(
         triple,
         profile,
         runtimePath.view(),
+        move sessionOpt,
+        plan.dirtyUnitIds,
         move plan.hits,
         move plan.objectKeys,
-        unitIrPaths.clone(),
         move plan.upstreamObjectStoreDirs,
         move plan.upstreamObjectKeys,
-        mut diagnostics,
     )
+    telemetry.llvmEmitNs += pipeRes.llvmEmitNs
+    if telemetry.llvmEmitNs > 0 {
+        printTimingNanos(options, "llvm", telemetry.llvmEmitNs)
+    }
     elapsed(options, "toolchain", toolStart)
+    appendDiagnostics(mut diagnostics, pipeRes.diagnostics)
+    let toolRes = pipeRes.toolchain
     telemetry.objectsCompiled += toolRes.objectsCompiled
     telemetry.objectsReused += toolRes.objectsReused
     telemetry.compileObjectsNs += toolRes.compileNs
     telemetry.linkTimeNs += toolRes.linkNs
     telemetry.cacheBytesRead += toolRes.cacheBytesRead
     telemetry.cacheBytesWritten += toolRes.cacheBytesWritten
-    for j in 0..unitIrPaths.len() {
-        if unitIrPaths.at(j).len() > 0 {
-            let _ = removeFile(unitIrPaths.at(j).view())
-        }
-    }
-    return toolRes.ok
+    return toolRes.ok && !hasErrorDiagnostic(diagnostics)
 }

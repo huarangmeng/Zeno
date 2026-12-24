@@ -3,6 +3,7 @@
 // ============================================================================
 
 use std.fs.{createDirAll, removeFile, writeText}
+use zeno.backend.cguCost.{estimateDirtyUnitWorkloads, orderDirtyUnitsByEstimatedCost}
 use zeno.backend.codegenUnits.codegenUnitForHirFn
 use zeno.backend.layoutTable.LayoutTable
 use zeno.diag.{Diagnostic, makeError}
@@ -162,6 +163,78 @@ pub struct LlvmUnitsEmitResult {
 pub struct LlvmUnitFilesResult {
     pub unitIrPaths: Vec<String>
     pub diagnostics: Vec<Diagnostic>
+}
+
+/// Prepared multi-unit LLVM emitter session allowing units to be emitted one by
+/// one in cost-scheduled order and immediately handed to Clang workers (P8.1/P8.2).
+pub struct UnitLlvmSession {
+    pub valid: Bool
+    pub emitter: LlvmEmitter
+}
+
+pub fun prepareUnitLlvmSession(
+    move hir: HirModule,
+    move mir: MirModule,
+    move options: LlvmEmitOptions,
+) -> UnitLlvmSession {
+    var emitter = newUnitLlvmEmitter(move hir, move mir, move options)
+    emitter.prepareLayoutTable()
+    if !emitter.validateObjectLayouts() {
+        return UnitLlvmSession { valid: false, emitter: move emitter }
+    }
+    emitter.prepareGenericCodegenSharing()
+    emitter.indexPrecompiledSymbols()
+    emitter.indexDefinedExports()
+    emitter.indexUnitEmitStructures()
+    emitter.prepareUnitTypeDefCache()
+    return UnitLlvmSession { valid: true, emitter: move emitter }
+}
+
+/// Returns dirty unit IDs ordered heaviest-first by P8.2 MIR cost estimation
+/// (blended with optional historical Clang compile timings).
+pub fun scheduleDirtyUnitsForSession(
+    session: UnitLlvmSession,
+    dirtyUnitIds: Vec<USize>,
+    historyMicros: Vec<U64>,
+) -> Vec<USize> {
+    let estimates = estimateDirtyUnitWorkloads(
+        session.emitter.hir,
+        session.emitter.mir,
+        session.emitter.unitMirFunctions,
+        dirtyUnitIds,
+        historyMicros,
+    )
+    return orderDirtyUnitsByEstimatedCost(estimates)
+}
+
+/// Emits a single codegen unit `uid` directly into `irPath`, reusing `irBuf`.
+pub fun emitUnitIntoFile(
+    mut session: UnitLlvmSession,
+    uid: USize,
+    irPath: Text,
+    mut irBuf: String,
+) -> Bool {
+    emitSingleUnitToBuffer(mut session.emitter, uid, mut irBuf)
+    ensureParentDirForPath(irPath)
+    var ok = true
+    match writeText(irPath, irBuf.view()) {
+        Ok(_) => {}
+        Err(_) => {
+            var message = String.from("cannot write LLVM IR to '")
+            message.push(irPath)
+            message.push("'")
+            session.emitter.diagnostics.push(makeError(
+                .CodegenVerificationFailed,
+                message.view(),
+                "codegen",
+                "toolchain",
+                zeroSpan(0),
+            ))
+            ok = false
+        }
+    }
+    irBuf.clear()
+    return ok
 }
 
 fun ensureParentDirForPath(path: Text) {
@@ -946,4 +1019,34 @@ example emitLlvmIndependentCodegenUnits {
     expect !u1Ir.contains("define internal i1 @.zeno.text.eq")
     expect !u1Ir.contains("@.zeno.entry.argc")
     expect !u1Ir.contains("%zeno.panic.info")
+}
+
+example emitLlvmCostScheduledSessionMatchesIndexOrder {
+    let unitCount: USize = 4
+    let loweredA = lowerHirToMir(buildMultiUnitDemoHir(), defaultMirLowerOptions())
+    expect loweredA.accepted()
+    var optsA = defaultLlvmEmitOptions("aarch64-apple-darwin")
+    optsA.unitCount = unitCount
+    var dirty = Vec::<USize>.withCapacity(4)
+    dirty.push(0)
+    dirty.push(1)
+    dirty.push(2)
+    dirty.push(3)
+    let baseline = emitLlvmUnits(buildMultiUnitDemoHir(), move loweredA.module, move optsA, dirty)
+    expect baseline.diagnostics.len() == 0
+
+    let loweredB = lowerHirToMir(buildMultiUnitDemoHir(), defaultMirLowerOptions())
+    expect loweredB.accepted()
+    var optsB = defaultLlvmEmitOptions("aarch64-apple-darwin")
+    optsB.unitCount = unitCount
+    var session = prepareUnitLlvmSession(buildMultiUnitDemoHir(), move loweredB.module, move optsB)
+    expect session.valid
+    let scheduled = scheduleDirtyUnitsForSession(session, dirty, Vec::<U64>.withCapacity(0))
+    expect scheduled.len() == 4
+    var buf = String.withCapacity(4096)
+    for si in 0..scheduled.len() {
+        let uid = scheduled.at(si)
+        emitSingleUnitToBuffer(mut session.emitter, uid, mut buf)
+        expect buf.view() == baseline.units.at(uid).ir.view()
+    }
 }

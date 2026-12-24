@@ -324,20 +324,29 @@ fun setWorkerIdle(worker: CPointer<U8>, idle: Bool) {
 
 fun chooseWorker(sched: CPointer<U8>, kind: U64, count: USize) -> CPointer<U8> {
     let workers = poolArray(sched, kind)
-    let idle = atomicLoadU64(ptrAsConst(poolIdleSlot(sched, kind)))
+    let idleSlot = poolIdleSlot(sched, kind)
     var limitMask: U64 = 18446744073709551615
     if count < 64 {
         limitMask = ((1 as U64) << (count as U64)) - 1
     }
-    let candidates = idle & limitMask
-    if candidates != 0 {
+    while true {
+        let word = atomicLoadU64(ptrAsConst(idleSlot))
+        let candidates = word & limitMask
+        if candidates == 0 {
+            break
+        }
         var bitIndex: USize = 0
         var bits = candidates
         while (bits & 1) == 0 {
             bits = bits >> 1
             bitIndex += 1
         }
-        if bitIndex < count {
+        if bitIndex >= count {
+            break
+        }
+        let bit = (1 as U64) << (bitIndex as U64)
+        let claimed = atomicCompareExchangeU64(idleSlot, word, word & ~bit)
+        if claimed.0 {
             return workerAt(workers, bitIndex)
         }
     }
@@ -438,9 +447,43 @@ fun wakeWorkerIfParked(worker: CPointer<U8>) {
     let _ = unlockMutex(mutex)
 }
 
+fun wakeOneIdlePeer(sched: CPointer<U8>, kind: U64) {
+    let count = poolCount(sched, kind)
+    if count <= 1 {
+        return
+    }
+    let idleSlot = poolIdleSlot(sched, kind)
+    var limitMask: U64 = 18446744073709551615
+    if count < 64 {
+        limitMask = ((1 as U64) << (count as U64)) - 1
+    }
+    let word = atomicLoadU64(ptrAsConst(idleSlot))
+    let candidates = word & limitMask
+    if candidates == 0 {
+        return
+    }
+    var bitIndex: USize = 0
+    var bits = candidates
+    while (bits & 1) == 0 {
+        bits = bits >> 1
+        bitIndex += 1
+    }
+    if bitIndex < count {
+        let bit = (1 as U64) << (bitIndex as U64)
+        let claimed = atomicCompareExchangeU64(idleSlot, word, word & ~bit)
+        if claimed.0 {
+            wakeWorkerIfParked(workerAt(poolArray(sched, kind), bitIndex))
+        }
+    }
+}
+
 fun enqueueNodeToWorker(worker: CPointer<U8>, node: CPointer<U8>) {
     pushWorkerStack(worker, node)
-    wakeWorkerIfParked(worker)
+    if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) != 0 {
+        wakeWorkerIfParked(worker)
+    } else {
+        wakeOneIdlePeer(workerSched(worker), readU64(worker, workerKind))
+    }
 }
 
 fun enqueueNode(sched: CPointer<U8>, node: CPointer<U8>) {
@@ -468,8 +511,11 @@ fun releaseScheduler(sched: CPointer<U8>) {
     if previous != 1 {
         return
     }
+    // Keep scheduler and worker storage alive until wakeAllWorkers finishes.
+    let _ = atomicFetchAddU64(slotU64(sched, schedWorkersAlive), 1)
     atomicStoreU64(slotU64(sched, schedShutdown), 1)
     wakeAllWorkers(sched)
+    releaseWorkerRef(sched)
 }
 
 fun releaseWorkerRef(sched: CPointer<U8>) {
@@ -1071,6 +1117,9 @@ fun workerMain(workerArg: CPointer<U8>) -> Unit {
                 atomicStoreU64(slotU64(worker, workerParked), 1)
                 setWorkerIdle(worker, true)
                 node = popOwnWorker(worker)
+                if isNull::<U8>(node) {
+                    node = stealFromPeers(worker)
+                }
                 if isNull::<U8>(node) {
                     if atomicLoadU64(ptrAsConst(slotU64(sched, schedShutdown))) != 0 {
                         setWorkerIdle(worker, false)

@@ -1,0 +1,924 @@
+//! P8.1 + P8.2 Overlapped Producer-Consumer LLVM IR Emission & Clang Compilation.
+//!
+//! Orders dirty codegen units heaviest-first by P8.2 MIR cost estimation (plus
+//! optional historical Clang compile timings), emits each dirty unit's `.ll`
+//! into a bounded `BoundedQueue` on the coordinator, and immediately compiles it
+//! on the shared `BuildScheduler` Clang worker pool. Clean/cached unit object
+//! restores overlap on the exact same pool, and final linking runs strictly in
+//! canonical ascending `unit0.o..unitN-1.o` order.
+
+use alloc.shared.Shared
+use std.fs.{createDirAll, removeFile}
+use std.io.eprintln
+use std.path.PathBuf
+use std.sync.{AtomicBool, Mutex, MutexGuard}
+use std.task.{Task, TaskError, offload}
+use std.temp.TempDir
+use std.time.Instant
+use zeno.backend.cguCost.{loadCguCostHistoryMicros, saveCguCostHistoryMicros}
+use zeno.backend.link.{
+    ToolchainResult, UnitCompileOutcome, buildDevLinkArgs, clangTargetTriple, compileUnitJob,
+    computeDevLinkInputFingerprint, executableOutputPath, isWindowsTriple, linkCompiledUnitObjects,
+    makeToolchainDiagnostic, persistZln3LinkPlan, verifyLinkOutputMatchesForSkip,
+}
+use zeno.cache.store.{canonicalPathOrRaw, packageArtifactDir}
+use zeno.cli.options.{CliOptions, appendDiagnostics, ensureParentDirectory}
+use zeno.diag.{Diagnostic, hasErrorDiagnostic}
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.emitLlvm.{
+    UnitLlvmSession, emitUnitIntoFile, prepareUnitLlvmSession, scheduleDirtyUnitsForSession,
+}
+use zeno.hir.HirModule
+use zeno.manifest.TargetProfile
+use zeno.mir.{LlvmEmitOptions, MirModule}
+use zeno.scheduler.{BoundedQueue, BuildScheduler}
+
+struct PipelineUnitJob {
+    unitId: USize
+    key: String
+    irPath: String
+    objPath: String
+    hit: Bool
+    removeIr: Bool
+}
+
+struct PipelineSharedResults {
+    outcomes: Vec<Option<UnitCompileOutcome>>
+    measuredMicros: Vec<U64>
+}
+
+pub struct OverlappedPipelineOutcome {
+    pub toolchain: ToolchainResult
+    pub llvmEmitNs: U64
+    pub diagnostics: Vec<Diagnostic>
+}
+
+fun failedOverlappedOutcome(move diags: Vec<Diagnostic>, llvmNs: U64) -> OverlappedPipelineOutcome {
+    return OverlappedPipelineOutcome {
+        toolchain: ToolchainResult {
+            ok: false,
+            objectsCompiled: 0,
+            objectsReused: 0,
+            compileNs: 0,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: 0,
+        },
+        llvmEmitNs: llvmNs,
+        diagnostics: move diags,
+    }
+}
+
+fun runClangConsumerLoop(
+    queue: BoundedQueue<PipelineUnitJob>,
+    clangPath: Text,
+    cacheDir: Text,
+    compileFlags: Vec<String>,
+    aborted: Shared<AtomicBool>,
+    results: Shared<Mutex<PipelineSharedResults>>,
+) -> USize {
+    var processed: USize = 0
+    loop {
+        let nextJob = queue.pop()
+        match move nextJob {
+            None => break
+            Some(job) => {
+                if aborted.load() {
+                    if job.removeIr && job.irPath.len() > 0 {
+                        let _ = removeFile(job.irPath.view())
+                    }
+                    continue
+                }
+                let outcome = compileUnitJob(
+                    clangPath,
+                    cacheDir,
+                    job.key.view(),
+                    job.irPath.view(),
+                    job.objPath.view(),
+                    job.hit,
+                    compileFlags.clone(),
+                )
+                if job.removeIr && job.irPath.len() > 0 {
+                    let _ = removeFile(job.irPath.view())
+                }
+                let ok = outcome.ok
+                let micros = outcome.compileMicros
+                let uid = job.unitId
+                var guard = results.lock()
+                if uid < guard.outcomes.len() {
+                    let _ = guard.outcomes.replaceAt(uid, Some(move outcome))
+                }
+                if uid < guard.measuredMicros.len() && micros > 0 {
+                    let _ = guard.measuredMicros.replaceAt(uid, micros)
+                }
+                MutexGuard.unlock(move guard)
+                if !ok {
+                    aborted.store(true)
+                    queue.close()
+                }
+                processed += 1
+            }
+        }
+    }
+    return processed
+}
+
+struct AsyncPipelineOutput {
+    llvmEmitNs: U64
+    emitDiagnostics: Vec<Diagnostic>
+    outcomes: Vec<Option<UnitCompileOutcome>>
+    measuredMicros: Vec<U64>
+}
+
+async fun runProducerConsumerCodegen(
+    move sessionOpt: Option<UnitLlvmSession>,
+    move scheduledDirtyOrder: Vec<USize>,
+    move hits: Vec<Bool>,
+    move objectKeys: Vec<String>,
+    move clangPath: String,
+    move cacheDir: String,
+    move compileFlags: Vec<String>,
+    move tempDir: String,
+    includeHits: Bool,
+    workerCount: USize,
+    queueCapacity: USize,
+) -> Result<AsyncPipelineOutput, TaskError> {
+    let totalUnits = objectKeys.len()
+    var initialOutcomes = Vec::<Option<UnitCompileOutcome>>.withCapacity(totalUnits)
+    var initialMicros = Vec::<U64>.withCapacity(totalUnits)
+    for _ in 0..totalUnits {
+        initialOutcomes.push(None)
+        initialMicros.push(0)
+    }
+    let results = Shared.new(Mutex.new(PipelineSharedResults {
+        outcomes: move initialOutcomes,
+        measuredMicros: move initialMicros,
+    }))
+    let aborted = Shared.new(AtomicBool.new(false))
+    let queue = match BoundedQueue::<PipelineUnitJob>.withCapacity(queueCapacity) {
+        Some(q) => move q
+        None => return Err(TaskError.SpawnFailed)
+    }
+
+    // Launch `workerCount` blocking Clang/restore consumers on the shared Executor.
+    let effWorkers: USize = if workerCount == 0 { 1 } else { workerCount }
+    var consumerTasks = Vec::<Option<Task<USize>>>.withCapacity(effWorkers)
+    for _ in 0..effWorkers {
+        let qCons = queue.share()
+        let clangCopy = String.from(clangPath.view())
+        let cacheCopy = String.from(cacheDir.view())
+        let flagsCopy = compileFlags.clone()
+        let abortCopy = aborted.clone()
+        let resCopy = results.clone()
+        let task = offload(|| [move qCons, move clangCopy, move cacheCopy, move flagsCopy, move abortCopy, move resCopy] {
+            runClangConsumerLoop(
+                qCons,
+                clangCopy.view(),
+                cacheCopy.view(),
+                flagsCopy,
+                abortCopy,
+                resCopy,
+            )
+        })
+        consumerTasks.push(Some(move task))
+    }
+
+    // Producer runs directly on the async coordinator thread (never consuming a
+    // blocking pool slot -> deadlock-free!), emitting heaviest dirty units first.
+    var llvmEmitNs: U64 = 0
+    var emitDiagnostics = Vec::<Diagnostic>.withCapacity(0)
+    match move sessionOpt {
+        Some(rawSession) => {
+            var session = move rawSession
+            var irBuf = String.withCapacity(16384)
+            for si in 0..scheduledDirtyOrder.len() {
+                if aborted.load() {
+                    break
+                }
+                let uid = scheduledDirtyOrder.at(si)
+                var irName = String.from("unit")
+                irName.pushFormat(uid)
+                irName.push(".ll")
+                let irPath = pathJoin(tempDir.view(), irName.view())
+                var objName = String.from("unit")
+                objName.pushFormat(uid)
+                objName.push(".o")
+                let objPath = pathJoin(tempDir.view(), objName.view())
+                let emitStart = Instant.now()
+                let emittedOk = emitUnitIntoFile(mut session, uid, irPath.view(), mut irBuf)
+                llvmEmitNs +%= emitStart.elapsed().nanos
+                if !emittedOk {
+                    aborted.store(true)
+                    break
+                }
+                let pushed = queue.push(PipelineUnitJob {
+                    unitId: uid,
+                    key: String.from(objectKeys.at(uid).view()),
+                    irPath: move irPath,
+                    objPath: move objPath,
+                    hit: false,
+                    removeIr: true,
+                })
+                if !pushed {
+                    let _ = removeFile(pathJoin(tempDir.view(), irName.view()).view())
+                    break
+                }
+            }
+            emitDiagnostics = move session.emitter.diagnostics
+        }
+        None => {}
+    }
+
+    // Enqueue clean/cached object restores after dirty units so heavy Clang work
+    // has already launched and cached `.o` files restore in parallel.
+    if includeHits && !aborted.load() {
+        for uid in 0..totalUnits {
+            if aborted.load() {
+                break
+            }
+            if uid < hits.len() && hits.at(uid) {
+                var objName = String.from("unit")
+                objName.pushFormat(uid)
+                objName.push(".o")
+                let objPath = pathJoin(tempDir.view(), objName.view())
+                let pushed = queue.push(PipelineUnitJob {
+                    unitId: uid,
+                    key: String.from(objectKeys.at(uid).view()),
+                    irPath: String.empty(),
+                    objPath: move objPath,
+                    hit: true,
+                    removeIr: false,
+                })
+                if !pushed {
+                    break
+                }
+            }
+        }
+    }
+
+    queue.close()
+
+    var ci: USize = 0
+    while ci < consumerTasks.len() {
+        let taken = consumerTasks.replaceAt(ci, None::<Task<USize>>)
+        match move taken {
+            Some(rawTask) => {
+                var task = move rawTask
+                let _ = await task
+            }
+            None => {}
+        }
+        ci += 1
+    }
+
+    var finalOutcomes = Vec::<Option<UnitCompileOutcome>>.withCapacity(totalUnits)
+    var finalMicros = Vec::<U64>.withCapacity(totalUnits)
+    var guard = results.lock()
+    for i in 0..guard.outcomes.len() {
+        finalOutcomes.push(guard.outcomes.replaceAt(i, None))
+    }
+    for i in 0..guard.measuredMicros.len() {
+        finalMicros.push(guard.measuredMicros.at(i))
+    }
+    MutexGuard.unlock(move guard)
+
+    return Ok(AsyncPipelineOutput {
+        llvmEmitNs: llvmEmitNs,
+        emitDiagnostics: move emitDiagnostics,
+        outcomes: move finalOutcomes,
+        measuredMicros: move finalMicros,
+    })
+}
+
+pub struct StagedOverlappedUnits {
+    pub ok: Bool
+    pub llvmEmitNs: U64
+    pub compileWallNs: U64
+    pub restoredCount: USize
+    pub totalUnits: USize
+    pub cacheRead: USize
+    pub cacheWrite: USize
+    pub diagnostics: Vec<Diagnostic>
+    tempDirGuard: Option<TempDir>
+    tempDirPath: String
+    actualOutput: String
+    linkArgs: Vec<String>
+    linkInputHash: String
+    orderedStoreDirs: Vec<String>
+    orderedObjectKeys: Vec<String>
+    extraUpstreamObjectStoreDirs: Vec<String>
+    extraUpstreamObjectKeys: Vec<String>
+}
+
+fun failedStagedUnits(move diags: Vec<Diagnostic>, llvmNs: U64) -> StagedOverlappedUnits {
+    return StagedOverlappedUnits {
+        ok: false,
+        llvmEmitNs: llvmNs,
+        compileWallNs: 0,
+        restoredCount: 0,
+        totalUnits: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        diagnostics: move diags,
+        tempDirGuard: None,
+        tempDirPath: String.empty(),
+        actualOutput: String.empty(),
+        linkArgs: Vec::<String>.withCapacity(0),
+        linkInputHash: String.empty(),
+        orderedStoreDirs: Vec::<String>.withCapacity(0),
+        orderedObjectKeys: Vec::<String>.withCapacity(0),
+        extraUpstreamObjectStoreDirs: Vec::<String>.withCapacity(0),
+        extraUpstreamObjectKeys: Vec::<String>.withCapacity(0),
+    }
+}
+
+/// Phase A of root multi-unit compilation: runs P8.1 + P8.2 overlapped LLVM IR
+/// emission, parallel Clang compilation, and cached root object restoration into
+/// a staging directory WITHOUT linking yet, so background upstream package
+/// `ObjectReady` jobs (P8.3) continue overlapping until `finishStagedOverlappedLink`.
+pub fun runOverlappedUnitCodegen(
+    scheduler: BuildScheduler,
+    options: CliOptions,
+    buildRoot: Text,
+    clangPath: Text,
+    outputPath: Text,
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    move sessionOpt: Option<UnitLlvmSession>,
+    dirtyUnitIds: Vec<USize>,
+    hits: Vec<Bool>,
+    objectKeys: Vec<String>,
+    extraUpstreamObjectStoreDirs: Vec<String>,
+    extraUpstreamObjectKeys: Vec<String>,
+) -> StagedOverlappedUnits {
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    let count = objectKeys.len()
+    let upstreamCount = extraUpstreamObjectKeys.len()
+    if count == 0 || count + upstreamCount > 1024 || hits.len() < count ||
+        extraUpstreamObjectStoreDirs.len() < upstreamCount {
+        diagnostics.push(makeToolchainDiagnostic("invalid codegen unit plan"))
+        return failedStagedUnits(move diagnostics, 0)
+    }
+    let actualOutput = executableOutputPath(outputPath, triple, false)
+    ensureParentDirectory(actualOutput.view())
+    let linkArgs = buildDevLinkArgs(
+        triple,
+        profile,
+        runtimePath,
+        actualOutput.view(),
+        options.release,
+    )
+
+    let canonRootBuild = if buildRoot.len() > 0 { canonicalPathOrRaw(buildRoot) } else { String.empty() }
+    var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
+    var orderedObjectKeys = Vec::<String>.withCapacity(upstreamCount + count)
+    for ui in 0..upstreamCount {
+        let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
+        if upStore.len() > 0 {
+            orderedStoreDirs.push(String.from(upStore))
+        } else {
+            orderedStoreDirs.push(String.from(canonRootBuild.view()))
+        }
+        orderedObjectKeys.push(String.from(extraUpstreamObjectKeys.at(ui).view()))
+    }
+    for ki in 0..count {
+        orderedStoreDirs.push(String.from(canonRootBuild.view()))
+        orderedObjectKeys.push(String.from(objectKeys.at(ki).view()))
+    }
+
+    let linkInputHash = if buildRoot.len() > 0 {
+        computeDevLinkInputFingerprint(
+            buildRoot,
+            clangPath,
+            runtimePath,
+            linkArgs,
+            orderedStoreDirs,
+            orderedObjectKeys,
+        )
+    } else {
+        String.empty()
+    }
+
+    let outputPathBuf = PathBuf.from(actualOutput.view())
+    var parentDir = String.from(".")
+    match outputPathBuf.parent() {
+        Some(parent) => {
+            if parent.asText().len() > 0 {
+                parentDir = String.from(parent.asText())
+            }
+        }
+        None => {}
+    }
+    let temp = match TempDir.createIn(parentDir.view(), ".units") {
+        Ok(value) => move value,
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("cannot create codegen unit staging directory"))
+            return failedStagedUnits(move diagnostics, 0)
+        }
+    }
+    let tempDir = String.from(temp.path())
+    var compileFlags = Vec::<String>.withCapacity(4)
+    var flagIndex: USize = 0
+    while flagIndex < linkArgs.len() {
+        if linkArgs.at(flagIndex).view() == "-o" {
+            break
+        }
+        compileFlags.push(String.from(linkArgs.at(flagIndex).view()))
+        flagIndex += 1
+    }
+
+    let prevHistory = loadCguCostHistoryMicros(buildRoot, count)
+    var scheduledOrder = Vec::<USize>.withCapacity(dirtyUnitIds.len())
+    match sessionOpt {
+        Some(sess) => {
+            scheduledOrder = scheduleDirtyUnitsForSession(sess, dirtyUnitIds, prevHistory)
+        }
+        None => {
+            for di in 0..dirtyUnitIds.len() {
+                scheduledOrder.push(dirtyUnitIds.at(di))
+            }
+        }
+    }
+
+    var workers = scheduler.workers
+    if workers > count {
+        workers = count
+    }
+    if workers == 0 {
+        workers = 1
+    }
+
+    let wallStart = Instant.now()
+    let runRes = scheduler.runAsync(runProducerConsumerCodegen(
+        move sessionOpt,
+        move scheduledOrder,
+        hits.clone(),
+        objectKeys.clone(),
+        String.from(clangPath),
+        String.from(buildRoot),
+        move compileFlags,
+        String.from(tempDir.view()),
+        true,
+        workers,
+        scheduler.maxQueuedIr,
+    ))
+    let wallNs = wallStart.elapsed().nanos
+
+    let pipeOut: AsyncPipelineOutput = match move runRes {
+        Ok(inner) => {
+            match move inner {
+                Ok(v) => move v
+                Err(_) => {
+                    diagnostics.push(makeToolchainDiagnostic("overlapped codegen pipeline execution failed"))
+                    return failedStagedUnits(move diagnostics, 0)
+                }
+            }
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("overlapped codegen pipeline execution failed"))
+            return failedStagedUnits(move diagnostics, 0)
+        }
+    }
+    appendDiagnostics(mut diagnostics, pipeOut.emitDiagnostics)
+    if hasErrorDiagnostic(diagnostics) {
+        return failedStagedUnits(move diagnostics, pipeOut.llvmEmitNs)
+    }
+
+    var restored: USize = 0
+    var cacheRead: USize = 0
+    var cacheWrite: USize = 0
+    var failure = false
+    var firstError = String.empty()
+    for oi in 0..pipeOut.outcomes.len() {
+        match pipeOut.outcomes.at(oi) {
+            Some(o) => {
+                if o.ok {
+                    if o.restored {
+                        restored += 1
+                    }
+                    cacheRead += o.cacheRead
+                    cacheWrite += o.cacheWrite
+                } else if !failure {
+                    failure = true
+                    firstError = String.from(o.error.view())
+                }
+            }
+            None => {
+                if !failure {
+                    failure = true
+                    firstError = String.from("missing codegen unit compilation outcome")
+                }
+            }
+        }
+    }
+    if failure {
+        diagnostics.push(makeToolchainDiagnostic(firstError.view()))
+        return failedStagedUnits(move diagnostics, pipeOut.llvmEmitNs)
+    }
+
+    if dirtyUnitIds.len() > 0 && buildRoot.len() > 0 {
+        saveCguCostHistoryMicros(buildRoot, count, prevHistory, pipeOut.measuredMicros)
+    }
+
+    return StagedOverlappedUnits {
+        ok: true,
+        llvmEmitNs: pipeOut.llvmEmitNs,
+        compileWallNs: wallNs,
+        restoredCount: restored,
+        totalUnits: count,
+        cacheRead: cacheRead,
+        cacheWrite: cacheWrite,
+        diagnostics: move diagnostics,
+        tempDirGuard: Some(move temp),
+        tempDirPath: move tempDir,
+        actualOutput: move actualOutput,
+        linkArgs: move linkArgs,
+        linkInputHash: move linkInputHash,
+        orderedStoreDirs: move orderedStoreDirs,
+        orderedObjectKeys: move orderedObjectKeys,
+        extraUpstreamObjectStoreDirs: extraUpstreamObjectStoreDirs.clone(),
+        extraUpstreamObjectKeys: extraUpstreamObjectKeys.clone(),
+    }
+}
+
+/// Phase B of root multi-unit compilation: links staged root objects together
+/// with upstream package objects in canonical ascending order once all upstream
+/// `ObjectReady` jobs have completed.
+pub fun finishStagedOverlappedLink(
+    options: CliOptions,
+    buildRoot: Text,
+    receipt: Text,
+    clangPath: Text,
+    move staged: StagedOverlappedUnits,
+) -> OverlappedPipelineOutcome {
+    var diagnostics = move staged.diagnostics
+    let llvmNs = staged.llvmEmitNs
+    if !staged.ok {
+        return failedOverlappedOutcome(move diagnostics, llvmNs)
+    }
+    let linkRes = linkCompiledUnitObjects(
+        options,
+        buildRoot,
+        receipt,
+        clangPath,
+        staged.actualOutput.view(),
+        staged.linkArgs,
+        staged.linkInputHash.view(),
+        staged.orderedStoreDirs,
+        staged.orderedObjectKeys,
+        staged.extraUpstreamObjectStoreDirs,
+        staged.extraUpstreamObjectKeys,
+        staged.tempDirPath.view(),
+        staged.totalUnits,
+        staged.restoredCount,
+        staged.compileWallNs,
+        staged.cacheRead,
+        staged.cacheWrite,
+        mut diagnostics,
+    )
+    // Keep `staged.tempDirGuard` alive until `linkCompiledUnitObjects` returns.
+    let _ = move staged.tempDirGuard
+    return OverlappedPipelineOutcome {
+        toolchain: linkRes,
+        llvmEmitNs: llvmNs,
+        diagnostics: move diagnostics,
+    }
+}
+
+/// Runs overlapped P8.1 + P8.2 multi-unit LLVM IR emission, parallel Clang
+/// compilation, cached object restoration, and deterministic final linking
+/// for the root application on the shared `BuildScheduler`.
+pub fun runOverlappedUnitsAndLink(
+    scheduler: BuildScheduler,
+    options: CliOptions,
+    buildRoot: Text,
+    receipt: Text,
+    clangPath: Text,
+    outputPath: Text,
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    move sessionOpt: Option<UnitLlvmSession>,
+    dirtyUnitIds: Vec<USize>,
+    hits: Vec<Bool>,
+    objectKeys: Vec<String>,
+    extraUpstreamObjectStoreDirs: Vec<String>,
+    extraUpstreamObjectKeys: Vec<String>,
+) -> OverlappedPipelineOutcome {
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    let count = objectKeys.len()
+    let upstreamCount = extraUpstreamObjectKeys.len()
+    if count == 0 || count + upstreamCount > 1024 || hits.len() < count ||
+        extraUpstreamObjectStoreDirs.len() < upstreamCount {
+        diagnostics.push(makeToolchainDiagnostic("invalid codegen unit plan"))
+        return failedOverlappedOutcome(move diagnostics, 0)
+    }
+    var allHits = true
+    for hi in 0..count {
+        if !hits.at(hi) {
+            allHits = false
+            break
+        }
+    }
+    if allHits && buildRoot.len() > 0 {
+        let actualOutput = executableOutputPath(outputPath, triple, false)
+        ensureParentDirectory(actualOutput.view())
+        let linkArgs = buildDevLinkArgs(
+            triple,
+            profile,
+            runtimePath,
+            actualOutput.view(),
+            options.release,
+        )
+        let canonRootBuild = canonicalPathOrRaw(buildRoot)
+        var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
+        var orderedObjectKeys = Vec::<String>.withCapacity(upstreamCount + count)
+        for ui in 0..upstreamCount {
+            let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
+            if upStore.len() > 0 {
+                orderedStoreDirs.push(String.from(upStore))
+            } else {
+                orderedStoreDirs.push(String.from(canonRootBuild.view()))
+            }
+            orderedObjectKeys.push(String.from(extraUpstreamObjectKeys.at(ui).view()))
+        }
+        for ki in 0..count {
+            orderedStoreDirs.push(String.from(canonRootBuild.view()))
+            orderedObjectKeys.push(String.from(objectKeys.at(ki).view()))
+        }
+        let linkInputHash = computeDevLinkInputFingerprint(
+            buildRoot,
+            clangPath,
+            runtimePath,
+            linkArgs,
+            orderedStoreDirs,
+            orderedObjectKeys,
+        )
+        if verifyLinkOutputMatchesForSkip(buildRoot, actualOutput.view(), linkInputHash.view()) {
+            persistZln3LinkPlan(
+                buildRoot,
+                receipt,
+                clangPath,
+                linkArgs,
+                orderedStoreDirs,
+                orderedObjectKeys,
+            )
+            if options.explain || options.timings {
+                var summary = String.from("zeno toolchain objects=0 links=0 reused=")
+                summary.pushFormat(count)
+                summary.push(" compile_ns=0 link_ns=0 cache_read=0 cache_write=0")
+                eprintln(summary.view())
+            }
+            return OverlappedPipelineOutcome {
+                toolchain: ToolchainResult {
+                    ok: true,
+                    objectsCompiled: 0,
+                    objectsReused: count,
+                    compileNs: 0,
+                    linkNs: 0,
+                    cacheBytesRead: 0,
+                    cacheBytesWritten: 0,
+                },
+                llvmEmitNs: 0,
+                diagnostics: move diagnostics,
+            }
+        }
+    }
+
+    let staged = runOverlappedUnitCodegen(
+        scheduler,
+        options,
+        buildRoot,
+        clangPath,
+        outputPath,
+        triple,
+        profile,
+        runtimePath,
+        move sessionOpt,
+        dirtyUnitIds,
+        hits,
+        objectKeys,
+        extraUpstreamObjectStoreDirs,
+        extraUpstreamObjectKeys,
+    )
+    return finishStagedOverlappedLink(options, buildRoot, receipt, clangPath, move staged)
+}
+
+/// Runs overlapped P8.1 + P8.2 LLVM IR emission + parallel Clang compilation
+/// for dirty units of an upstream library package into `<pkgStoreDir>/objects/`.
+pub fun compilePackageUnitsOverlapped(
+    scheduler: BuildScheduler,
+    options: CliOptions,
+    pkgStoreDir: Text,
+    pkgName: Text,
+    clangPath: Text,
+    triple: Text,
+    move hir: HirModule,
+    move mir: MirModule,
+    move emitOptions: LlvmEmitOptions,
+    dirtyUnitIds: Vec<USize>,
+    hits: Vec<Bool>,
+    objectKeys: Vec<String>,
+) -> OverlappedPipelineOutcome {
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    let count = objectKeys.len()
+    let reusedCount = count - dirtyUnitIds.len()
+    if dirtyUnitIds.len() == 0 {
+        return OverlappedPipelineOutcome {
+            toolchain: ToolchainResult {
+                ok: true,
+                objectsCompiled: 0,
+                objectsReused: reusedCount,
+                compileNs: 0,
+                linkNs: 0,
+                cacheBytesRead: 0,
+                cacheBytesWritten: 0,
+            },
+            llvmEmitNs: 0,
+            diagnostics: move diagnostics,
+        }
+    }
+
+    let prepStart = Instant.now()
+    let session = prepareUnitLlvmSession(move hir, move mir, move emitOptions)
+    let prepNs = prepStart.elapsed().nanos
+    if !session.valid {
+        appendDiagnostics(mut diagnostics, session.emitter.diagnostics)
+        return failedOverlappedOutcome(move diagnostics, prepNs)
+    }
+
+    let tmpBase = pathJoin(packageArtifactDir(pkgStoreDir).view(), "tmp")
+    let _ = createDirAll(tmpBase.view())
+    var prefix = String.from("pkgu_")
+    prefix.push(pkgName)
+    prefix.push("_")
+    let firstKey = objectKeys.at(dirtyUnitIds.at(0)).view()
+    if firstKey.len() >= 12 {
+        prefix.push(firstKey.slice(0, 12))
+    } else {
+        prefix.push("u")
+    }
+    let temp = match TempDir.createIn(tmpBase.view(), prefix.view()) {
+        Ok(value) => move value
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("cannot create package unit staging directory"))
+            return failedOverlappedOutcome(move diagnostics, prepNs)
+        }
+    }
+    let tempDir = String.from(temp.path())
+
+    var compileFlags = Vec::<String>.withCapacity(4)
+    compileFlags.push(if options.release { String.from("-Oz") } else { String.from("-O0") })
+    if isWindowsTriple(triple) {
+        compileFlags.push(String.from("-Wno-override-module"))
+    }
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(clangTargetTriple(triple).view())
+        compileFlags.push(move targetArg)
+    }
+
+    let prevHistory = loadCguCostHistoryMicros(pkgStoreDir, count)
+    let scheduledOrder = scheduleDirtyUnitsForSession(session, dirtyUnitIds, prevHistory)
+
+    if dirtyUnitIds.len() == 1 || !scheduler.hasPool {
+        // Inline fast path for 1 dirty unit or --jobs 1 (zero async overhead).
+        var sess = move session
+        var irBuf = String.withCapacity(16384)
+        var llvmNs = prepNs
+        var cacheWrite: USize = 0
+        var measuredMicros = Vec::<U64>.withCapacity(count)
+        for _ in 0..count {
+            measuredMicros.push(0)
+        }
+        let wallStart = Instant.now()
+        for si in 0..scheduledOrder.len() {
+            let uid = scheduledOrder.at(si)
+            var irName = String.from("unit")
+            irName.pushFormat(uid)
+            irName.push(".ll")
+            let irPath = pathJoin(tempDir.view(), irName.view())
+            var objName = String.from("unit")
+            objName.pushFormat(uid)
+            objName.push(".o")
+            let objPath = pathJoin(tempDir.view(), objName.view())
+            let eStart = Instant.now()
+            let emittedOk = emitUnitIntoFile(mut sess, uid, irPath.view(), mut irBuf)
+            llvmNs +%= eStart.elapsed().nanos
+            if !emittedOk {
+                appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                return failedOverlappedOutcome(move diagnostics, llvmNs)
+            }
+            let out = compileUnitJob(
+                clangPath,
+                pkgStoreDir,
+                objectKeys.at(uid).view(),
+                irPath.view(),
+                objPath.view(),
+                false,
+                compileFlags.clone(),
+            )
+            let _ = removeFile(irPath.view())
+            if !out.ok {
+                diagnostics.push(makeToolchainDiagnostic(out.error.view()))
+                return failedOverlappedOutcome(move diagnostics, llvmNs)
+            }
+            cacheWrite += out.cacheWrite
+            if uid < measuredMicros.len() {
+                let _ = measuredMicros.replaceAt(uid, out.compileMicros)
+            }
+        }
+        let wallNs = wallStart.elapsed().nanos
+        saveCguCostHistoryMicros(pkgStoreDir, count, prevHistory, measuredMicros)
+        return OverlappedPipelineOutcome {
+            toolchain: ToolchainResult {
+                ok: true,
+                objectsCompiled: dirtyUnitIds.len(),
+                objectsReused: reusedCount,
+                compileNs: wallNs,
+                linkNs: 0,
+                cacheBytesRead: 0,
+                cacheBytesWritten: cacheWrite,
+            },
+            llvmEmitNs: llvmNs,
+            diagnostics: move diagnostics,
+        }
+    }
+
+    var workers = scheduler.workers
+    if workers > dirtyUnitIds.len() {
+        workers = dirtyUnitIds.len()
+    }
+    if workers == 0 {
+        workers = 1
+    }
+
+    let wallStart = Instant.now()
+    let runRes = scheduler.runAsync(runProducerConsumerCodegen(
+        Some(move session),
+        move scheduledOrder,
+        hits.clone(),
+        objectKeys.clone(),
+        String.from(clangPath),
+        String.from(pkgStoreDir),
+        move compileFlags,
+        String.from(tempDir.view()),
+        false,
+        workers,
+        scheduler.maxQueuedIr,
+    ))
+    let wallNs = wallStart.elapsed().nanos
+
+    let pipeOut: AsyncPipelineOutput = match move runRes {
+        Ok(inner) => {
+            match move inner {
+                Ok(v) => move v
+                Err(_) => {
+                    diagnostics.push(makeToolchainDiagnostic("overlapped package codegen failed"))
+                    return failedOverlappedOutcome(move diagnostics, prepNs)
+                }
+            }
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("overlapped package codegen failed"))
+            return failedOverlappedOutcome(move diagnostics, prepNs)
+        }
+    }
+    appendDiagnostics(mut diagnostics, pipeOut.emitDiagnostics)
+    if hasErrorDiagnostic(diagnostics) {
+        return failedOverlappedOutcome(move diagnostics, prepNs +% pipeOut.llvmEmitNs)
+    }
+
+    var cacheWrite: USize = 0
+    for di in 0..dirtyUnitIds.len() {
+        let uid = dirtyUnitIds.at(di)
+        match pipeOut.outcomes.at(uid) {
+            Some(o) => {
+                if !o.ok {
+                    diagnostics.push(makeToolchainDiagnostic(o.error.view()))
+                    return failedOverlappedOutcome(move diagnostics, prepNs +% pipeOut.llvmEmitNs)
+                }
+                cacheWrite += o.cacheWrite
+            }
+            None => {
+                diagnostics.push(makeToolchainDiagnostic("missing package codegen unit outcome"))
+                return failedOverlappedOutcome(move diagnostics, prepNs +% pipeOut.llvmEmitNs)
+            }
+        }
+    }
+    saveCguCostHistoryMicros(pkgStoreDir, count, prevHistory, pipeOut.measuredMicros)
+    return OverlappedPipelineOutcome {
+        toolchain: ToolchainResult {
+            ok: true,
+            objectsCompiled: dirtyUnitIds.len(),
+            objectsReused: reusedCount,
+            compileNs: wallNs,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: cacheWrite,
+        },
+        llvmEmitNs: prepNs +% pipeOut.llvmEmitNs,
+        diagnostics: move diagnostics,
+    }
+}

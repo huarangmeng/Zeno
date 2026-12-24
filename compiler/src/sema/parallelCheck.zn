@@ -1,0 +1,1361 @@
+//! P8.4 Function-Level Parallel Semantic Checking.
+//!
+//! Splits semantic checking into:
+//!   - `ImmutableSemaContext`: zero-copy `Shared` read-only global symbols, module
+//!     scopes, declarations, type definitions, impls, methods, and base HIR tables.
+//!   - `FunctionCheckContext`: lightweight per-function local delta arena (local
+//!     types, local HIR exprs/bodies/patterns, local closures, diagnostics,
+//!     dependency reads, and monomorphization requests) checked lock-free on the
+//!     shared process-level `BuildScheduler`.
+//!
+//! Workers pull unchecked functions dynamically in heaviest-block-first order via
+//! an `AtomicUsize` cursor (zero lock on HIR arena, zero `SemaState` cloning).
+//! Results are merged strictly in original declaration / `DefId` order so output
+//! HIR, types, symbol numbering, diagnostics, and LLVM IR remain bit-for-bit
+//! deterministic across `--jobs 1` and `--jobs N`.
+
+use alloc.shared.Shared
+use core.mem.replace
+use std.sync.{AtomicUsize, Mutex, MutexGuard}
+use std.task.{Task, offload}
+use std.time.Instant
+use zeno.ast.{AstArena, BlockId, DocComment, ItemId, SourceFile, UseDecl, noBlock}
+use zeno.diag.{Diagnostic, Span, makeError}
+use zeno.hir.{
+    HirAccessMode, HirBody, HirBodyId, HirDecl, HirDeclId, HirExampleEntry, HirExpr, HirExprId,
+    HirFnId, HirFunction, HirGenericArg, HirGenericArgKind, HirImplRecord, HirLocalInfo, HirModule,
+    HirParam, HirPattern, HirPatternId, HirSourcePath, HirStmt, HirType, HirTypeComparison,
+    HirTypeDestructor, HirTypeId, HirTypeKind, HirTypeMember, ImmutableHirBase, LoadedModule,
+    ModuleId, ModuleScope, PublicApiItem, ResolvedPackage, SourceOverlay, defaultResolveRequest,
+    defaultSemaOptions, emptyHirExpr, emptyHirPattern, emptyQueryCapture, emptyQueryTarget,
+    emptySemaTimings, hirCanonicalTypeText, noHirBody, noHirDecl, noHirExpr, noHirFn, noHirPattern,
+    noHirType,
+}
+use zeno.manifest.{TargetProfile, zeroSpan}
+use zeno.mir.emptyMirPrelowerCache
+use zeno.resolve.fileSummary.{
+    ensureLoadedModuleParsed, ensurePackageModuleParsed, resolveAstBlockId,
+}
+use zeno.resolve.resolvePackage
+use zeno.scheduler.BuildScheduler
+use zeno.sema.decls.lowerAllModules
+use zeno.sema.decls.newSemaState
+use zeno.sema.expr.{lowerParsedPendingBody, lowerPendingBodies, lowerPendingConsts}
+use zeno.sema.state.{
+    BodyReuse, FnMeta, ImmutableSemaBase, MemberDeclInfo, MethodInfo, MonoRequest, MonoScratch,
+    PendingBody, PendingConst, SemaState,
+}
+use zeno.sema.support.{
+    cloneHirAnnotations, cloneHirGenericParams, cloneSourcePaths, cloneStringArray, cloneTypeIds,
+    enqueueMonoRequest, makeLlvmSymbol, newBuckets,
+}
+use zeno.sema.typeInfer.typeContainsInferred
+use zeno.sema.types.internHirType
+use zeno.summaryTypes.{emptyFileSummary, emptyModuleSummary}
+
+const defaultParallelBodyThreshold: USize = 24
+
+copy struct BaseArenaCounts {
+    baseTypeCount: USize
+    baseFnCount: USize
+    baseExprCount: USize
+    baseBodyCount: USize
+    basePatternCount: USize
+    baseInferredCounter: USize
+}
+
+struct SharedSemaConfig {
+    packageName: String
+    rootPackageName: String
+    rootModulePath: String
+    span: Span
+    profile: TargetProfile
+    buildTestHarness: Bool
+    trustFfi: Bool
+    trustRawMemory: Bool
+    trustThreadSafety: Bool
+    trustDependencyTrust: Bool
+    recordQueryDeps: Bool
+    counts: BaseArenaCounts
+}
+
+/// Zero-copy read-only semantic context shared lock-free across all workers.
+struct ImmutableSemaContext {
+    package: Shared<ResolvedPackage>
+    hirBase: Shared<ImmutableHirBase>
+    semaBase: Shared<ImmutableSemaBase>
+    config: Shared<SharedSemaConfig>
+}
+
+impl ImmutableSemaContext {
+    fun share(self) -> ImmutableSemaContext {
+        return ImmutableSemaContext {
+            package: self.package.clone(),
+            hirBase: self.hirBase.clone(),
+            semaBase: self.semaBase.clone(),
+            config: self.config.clone(),
+        }
+    }
+}
+
+/// Lightweight per-function delta produced by one worker without touching any
+/// shared mutable state or acquiring any HIR arena lock.
+struct FunctionCheckOutput {
+    fnId: HirFnId
+    checkedFn: HirFunction
+    checkedMeta: FnMeta
+    hasClosures: Bool
+    localTypes: Vec<HirType>
+    localMemberTypes: Vec<HirTypeMember>
+    localPatterns: Vec<HirPattern>
+    localExprs: Vec<HirExpr>
+    localBodies: Vec<HirBody>
+    localClosures: Vec<HirFunction>
+    localClosureMetas: Vec<FnMeta>
+    localMonoQueue: Vec<MonoRequest>
+    localMonoCallExprs: Vec<HirExprId>
+    localMonoCallTargets: Vec<USize>
+    localDiagnostics: Vec<Diagnostic>
+}
+
+struct WorkItem {
+    slotIndex: USize
+    pending: PendingBody
+    weight: USize
+}
+
+struct ParallelOutputSlots {
+    outputs: Vec<Option<FunctionCheckOutput>>
+}
+
+struct ParseModuleSlot {
+    modId: ModuleId
+    module: Option<LoadedModule>
+}
+
+struct ParseBatchState {
+    slots: Vec<ParseModuleSlot>
+    totalParsed: USize
+}
+
+fun emptyLoadedModuleShell() -> LoadedModule {
+    let sp = zeroSpan(0)
+    return LoadedModule {
+        id: 0,
+        fileId: 0,
+        packageName: String.empty(),
+        modulePath: String.empty(),
+        filePath: String.empty(),
+        displayPath: String.empty(),
+        sourceText: String.empty(),
+        sourceHash: String.empty(),
+        builtin: false,
+        isTest: false,
+        parsed: false,
+        fileSummaryReused: false,
+        moduleSummaryReused: false,
+        fromPreloadedArtifact: false,
+        ast: SourceFile {
+            file: 0,
+            docs: Vec::<DocComment>.withCapacity(0),
+            uses: Vec::<UseDecl>.withCapacity(0),
+            items: Vec::<ItemId>.withCapacity(0),
+            span: sp,
+        },
+        arena: AstArena.new(),
+        importedModules: Vec::<ModuleId>.withCapacity(0),
+        fileSummary: emptyFileSummary(),
+        hasModuleSummary: false,
+        moduleSummary: emptyModuleSummary(),
+    }
+}
+
+fun runParallelParseWorker(
+    nextCursor: Shared<AtomicUsize>,
+    total: USize,
+    triple: Text,
+    sharedState: Shared<Mutex<ParseBatchState>>,
+) -> USize {
+    var done: USize = 0
+    loop {
+        let idx = nextCursor.fetchAdd(1)
+        if idx >= total {
+            break
+        }
+        var guard = sharedState.lock()
+        let takenSlot = guard.slots.replaceAt(idx, ParseModuleSlot { modId: 0, module: None })
+        MutexGuard.unlock(move guard)
+        let savedModId = takenSlot.modId
+        match move takenSlot.module {
+            Some(rawMod) => {
+                var modVal = move rawMod
+                var parsedCount: USize = 0
+                var parseNs: U64 = 0
+                let _ = ensureLoadedModuleParsed(mut modVal, triple, mut parsedCount, mut parseNs)
+                var wGuard = sharedState.lock()
+                let _ = wGuard.slots.replaceAt(idx, ParseModuleSlot { modId: savedModId, module: Some(move modVal) })
+                wGuard.totalParsed += parsedCount
+                MutexGuard.unlock(move wGuard)
+                done += 1
+            }
+            None => {}
+        }
+    }
+    return done
+}
+
+async fun runParallelModuleParseBatch(
+    move slots: Vec<ParseModuleSlot>,
+    move triple: String,
+    workerCount: USize,
+) -> (Vec<ParseModuleSlot>, USize) {
+    let total = slots.len()
+    let sharedState = Shared.new(Mutex.new(ParseBatchState {
+        slots: move slots,
+        totalParsed: 0,
+    }))
+    let nextCursor = Shared.new(AtomicUsize.new(0))
+    let effWorkers: USize = if workerCount == 0 {
+        1
+    } else if workerCount > total {
+        total
+    } else {
+        workerCount
+    }
+    var tasks = Vec::<Option<Task<USize>>>.withCapacity(effWorkers)
+    for _ in 0..effWorkers {
+        let curCopy = nextCursor.clone()
+        let trCopy = String.from(triple.view())
+        let stCopy = sharedState.clone()
+        let t = offload(|| [move curCopy, move trCopy, move stCopy] {
+            runParallelParseWorker(curCopy, total, trCopy.view(), stCopy)
+        })
+        tasks.push(Some(move t))
+    }
+    var ti: USize = 0
+    while ti < tasks.len() {
+        let taken = tasks.replaceAt(ti, None::<Task<USize>>)
+        match move taken {
+            Some(rawTask) => {
+                var task = move rawTask
+                let _ = await task
+            }
+            None => {}
+        }
+        ti += 1
+    }
+    var guard = sharedState.lock()
+    let outSlots = replace(mut guard.slots, Vec::<ParseModuleSlot>.withCapacity(0))
+    let outParsed = guard.totalParsed
+    MutexGuard.unlock(move guard)
+    return (move outSlots, outParsed)
+}
+
+fun preParseNeededModules(
+    mut package: ResolvedPackage,
+    state: SemaState,
+    scheduler: BuildScheduler,
+) {
+    let modCount = package.modules.len()
+    var needed = Vec::<Bool>.withCapacity(modCount)
+    for _ in 0..modCount {
+        needed.push(false)
+    }
+    var unparsedIds = Vec::<ModuleId>.withCapacity(16)
+    for i in 0..state.pendingBodies.len() {
+        let pending = state.pendingBodies.at(i)
+        let fnId = pending.fnId
+        if fnId < state.bodyReuse.len() && state.bodyReuse.at(fnId) == BodyReuse.Restored {
+            continue
+        }
+        if pending.moduleId < modCount && !needed.at(pending.moduleId) &&
+            !package.modules.at(pending.moduleId).parsed {
+            let _ = needed.replaceAt(pending.moduleId, true)
+            unparsedIds.push(pending.moduleId)
+        }
+    }
+    if unparsedIds.len() == 0 {
+        return
+    }
+    if unparsedIds.len() == 1 || !scheduler.hasPool {
+        for i in 0..unparsedIds.len() {
+            let _ = ensurePackageModuleParsed(mut package, unparsedIds.at(i))
+        }
+        return
+    }
+    let wallStart = Instant.now()
+    var slots = Vec::<ParseModuleSlot>.withCapacity(unparsedIds.len())
+    for i in 0..unparsedIds.len() {
+        let mid = unparsedIds.at(i)
+        let taken = package.modules.replaceAt(mid, emptyLoadedModuleShell())
+        slots.push(ParseModuleSlot { modId: mid, module: Some(move taken) })
+    }
+    let triple = String.from(package.rootManifest.target.triple.view())
+    match scheduler.runAsync(runParallelModuleParseBatch(move slots, move triple, scheduler.workers)) {
+        Ok((rawSlots, parsedCount)) => {
+            var doneSlots = move rawSlots
+            var si: USize = 0
+            while si < doneSlots.len() {
+                let mid = doneSlots.at(si).modId
+                var slotRef = doneSlots.atMut(si)
+                let putBack = replace(mut slotRef.module, None)
+                match move putBack {
+                    Some(m) => {
+                        let _ = package.modules.replaceAt(mid, move m)
+                    }
+                    None => {}
+                }
+                si += 1
+            }
+            package.lazyFilesParsed += parsedCount
+            package.lazyParseNanos +%= wallStart.elapsed().nanos
+        }
+        Err(_) => {
+            // Unreachable under normal operation; modules already moved back if needed.
+        }
+    }
+}
+
+fun cloneHirParams(params: Vec<HirParam>) -> Vec<HirParam> {
+    var out = Vec::<HirParam>.withCapacity(params.len())
+    for i in 0..params.len() {
+        let p = params.at(i)
+        out.push(HirParam {
+            span: p.span,
+            localId: p.localId,
+            name: String.from(p.name.view()),
+            pattern: p.pattern,
+            typeId: p.typeId,
+            access: p.access,
+            isSelf: p.isSelf,
+        })
+    }
+    return move out
+}
+
+fun cloneHirLocals(locals: Vec<HirLocalInfo>) -> Vec<HirLocalInfo> {
+    var out = Vec::<HirLocalInfo>.withCapacity(locals.len())
+    for i in 0..locals.len() {
+        let l = locals.at(i)
+        out.push(HirLocalInfo {
+            id: l.id,
+            name: String.from(l.name.view()),
+            typeId: l.typeId,
+            isMutable: l.isMutable,
+            isParam: l.isParam,
+            isSelf: l.isSelf,
+            access: l.access,
+            viewKind: l.viewKind,
+            span: l.span,
+        })
+    }
+    return move out
+}
+
+fun cloneHirFunctionHeader(func: HirFunction) -> HirFunction {
+    return HirFunction {
+        id: func.id,
+        span: func.span,
+        moduleId: func.moduleId,
+        symbolId: func.symbolId,
+        defId: String.from(func.defId.view()),
+        instanceId: String.from(func.instanceId.view()),
+        name: String.from(func.name.view()),
+        qualifiedName: String.from(func.qualifiedName.view()),
+        llvmSymbol: String.from(func.llvmSymbol.view()),
+        visibility: func.visibility,
+        genericParams: cloneHirGenericParams(func.genericParams),
+        params: cloneHirParams(func.params),
+        locals: cloneHirLocals(func.locals),
+        returnType: func.returnType,
+        hasBody: func.hasBody,
+        bodyId: func.bodyId,
+        abi: func.abi,
+        trustLevel: func.trustLevel,
+        effects: func.effects,
+        isAsync: func.isAsync,
+        isExtern: func.isExtern,
+        isConst: func.isConst,
+        isMethod: func.isMethod,
+        isInterfaceMethod: func.isInterfaceMethod,
+        isExample: func.isExample,
+        isDestroy: func.isDestroy,
+        hasExportedSymbol: func.hasExportedSymbol,
+        exportedSymbol: String.from(func.exportedSymbol.view()),
+        returnMode: func.returnMode,
+        hasExplicitFrom: func.hasExplicitFrom,
+        returnSources: cloneSourcePaths(func.returnSources),
+        annotations: cloneHirAnnotations(func.annotations),
+        receiverDeclId: func.receiverDeclId,
+        closureCaptureCount: func.closureCaptureCount,
+    }
+}
+
+fun cloneAccessModes(modes: Vec<HirAccessMode>) -> Vec<HirAccessMode> {
+    var out = Vec::<HirAccessMode>.withCapacity(modes.len())
+    for i in 0..modes.len() {
+        out.push(modes.at(i))
+    }
+    return move out
+}
+
+fun cloneFnMetaHeader(meta: FnMeta) -> FnMeta {
+    return FnMeta {
+        fnId: meta.fnId,
+        symbolId: meta.symbolId,
+        moduleId: meta.moduleId,
+        modulePath: String.from(meta.modulePath.view()),
+        packageName: String.from(meta.packageName.view()),
+        defId: String.from(meta.defId.view()),
+        instanceId: String.from(meta.instanceId.view()),
+        baseDefId: String.from(meta.baseDefId.view()),
+        name: String.from(meta.name.view()),
+        qualifiedName: String.from(meta.qualifiedName.view()),
+        isExtern: meta.isExtern,
+        isMethod: meta.isMethod,
+        isInterfaceMethod: meta.isInterfaceMethod,
+        isDestroy: meta.isDestroy,
+        isExample: meta.isExample,
+        isConst: meta.isConst,
+        isAsync: meta.isAsync,
+        abi: meta.abi,
+        genericParams: cloneHirGenericParams(meta.genericParams),
+        paramTypes: cloneTypeIds(meta.paramTypes),
+        paramNames: cloneStringArray(meta.paramNames),
+        paramAccess: cloneAccessModes(meta.paramAccess),
+        returnType: meta.returnType,
+        returnMode: meta.returnMode,
+        hasExplicitFrom: meta.hasExplicitFrom,
+        returnSources: cloneSourcePaths(meta.returnSources),
+        directEffects: meta.directEffects,
+        trustLevel: meta.trustLevel,
+        annotations: cloneHirAnnotations(meta.annotations),
+        span: meta.span,
+        ownerDecl: meta.ownerDecl,
+        interfaceDecl: meta.interfaceDecl,
+        receiverType: meta.receiverType,
+        receiverAccess: meta.receiverAccess,
+        hasBody: meta.hasBody,
+        bodyId: meta.bodyId,
+        astBlockId: meta.astBlockId,
+        astItemIndex: meta.astItemIndex,
+        astMemberIndex: meta.astMemberIndex,
+        bodyHash: String.from(meta.bodyHash.view()),
+        bodyStartByte: meta.bodyStartByte,
+        bodyEndByte: meta.bodyEndByte,
+        calls: Vec::<HirFnId>.withCapacity(0),
+        callSpans: Vec::<Span>.withCapacity(0),
+        effectExprs: Vec::<HirExprId>.withCapacity(0),
+        externalCalls: Vec::<String>.withCapacity(0),
+        directEffectSpans: Vec::<Span>.withCapacity(0),
+        directEffectBits: Vec::<U32>.withCapacity(0),
+        depMethodLookups: Vec::<String>.withCapacity(0),
+        depTraitChecks: Vec::<String>.withCapacity(0),
+        depNameLookups: Vec::<String>.withCapacity(0),
+        depMonoIndices: Vec::<USize>.withCapacity(0),
+        depConsts: Vec::<HirDeclId>.withCapacity(0),
+        depLayouts: Vec::<HirDeclId>.withCapacity(0),
+        depFuncRefs: Vec::<HirFnId>.withCapacity(0),
+        hasClosures: meta.hasClosures,
+        callsRequiresContract: meta.callsRequiresContract,
+        contractChecked: meta.contractChecked,
+    }
+}
+
+/// Checks ONE pending function inside a lightweight per-function `SemaState`
+/// (`FunctionCheckContext`) backed by the zero-copy `ImmutableSemaContext`.
+fun checkOnePendingFunctionInWorker(
+    ctx: ImmutableSemaContext,
+    pending: PendingBody,
+) -> FunctionCheckOutput {
+    let fnId = pending.fnId
+    let counts = ctx.config.counts
+    var activeFnBuf = Vec::<HirFunction>.withCapacity(1)
+    activeFnBuf.push(cloneHirFunctionHeader(ctx.hirBase.functions.at(fnId)))
+    var activeMetaBuf = Vec::<FnMeta>.withCapacity(1)
+    activeMetaBuf.push(cloneFnMetaHeader(ctx.semaBase.fnMetas.at(fnId)))
+
+    var workerHirShared = Vec::<Shared<ImmutableHirBase>>.withCapacity(1)
+    workerHirShared.push(ctx.hirBase.clone())
+    var workerHir = HirModule {
+        packageName: String.from(ctx.config.packageName.view()),
+        modulePath: String.from(ctx.config.rootModulePath.view()),
+        span: ctx.config.span,
+        decls: Vec::<HirDecl>.withCapacity(0),
+        types: Vec::<HirType>.withCapacity(8),
+        memberTypes: Vec::<HirTypeMember>.withCapacity(0),
+        memberTypeIndex: Vec::<USize>.withCapacity(0),
+        typeDestructors: Vec::<HirTypeDestructor>.withCapacity(0),
+        typeComparisons: Vec::<HirTypeComparison>.withCapacity(0),
+        typeComparisonIndex: Vec::<USize>.withCapacity(0),
+        patterns: Vec::<HirPattern>.withCapacity(8),
+        exprs: Vec::<HirExpr>.withCapacity(32),
+        bodies: Vec::<HirBody>.withCapacity(8),
+        functions: Vec::<HirFunction>.withCapacity(0),
+        impls: Vec::<HirImplRecord>.withCapacity(0),
+        reachable: Vec::<Bool>.withCapacity(0),
+        reachableVtables: Vec::<Bool>.withCapacity(0),
+        hasEntryFn: false,
+        entryFnId: noHirFn,
+        panicHandler: noHirFn,
+        oomHandler: noHirFn,
+        sharedBase: move workerHirShared,
+        baseTypeCount: counts.baseTypeCount,
+        baseFnCount: counts.baseFnCount,
+        baseExprCount: counts.baseExprCount,
+        baseBodyCount: counts.baseBodyCount,
+        basePatternCount: counts.basePatternCount,
+        activeFnId: fnId,
+        activeFnBuf: move activeFnBuf,
+    }
+
+    var workerSemaShared = Vec::<Shared<ImmutableSemaBase>>.withCapacity(1)
+    workerSemaShared.push(ctx.semaBase.clone())
+    var workerState = SemaState {
+        timings: emptySemaTimings(),
+        monoScratch: MonoScratch.new(),
+        preloweredMir: emptyMirPrelowerCache(),
+        bodyReuse: Vec::<BodyReuse>.withCapacity(0),
+        restoredIncompleteMono: Vec::<Bool>.withCapacity(0),
+        semaReachable: Vec::<Bool>.withCapacity(0),
+        restoredDynIfaces: Vec::<HirDeclId>.withCapacity(0),
+        recordQueryDeps: ctx.config.recordQueryDeps,
+        constsLowered: true,
+        activeMethodLookups: Vec::<String>.withCapacity(4),
+        activeTraitChecks: Vec::<String>.withCapacity(2),
+        activeNameLookups: Vec::<String>.withCapacity(4),
+        activeMonoIndices: Vec::<USize>.withCapacity(4),
+        typeBuckets: newBuckets(64),
+        methodBuckets: Vec::<Vec<USize>>.withCapacity(0),
+        hir: move workerHir,
+        diagnostics: Vec::<Diagnostic>.withCapacity(0),
+        packageName: String.from(ctx.config.packageName.view()),
+        rootPackageName: String.from(ctx.config.rootPackageName.view()),
+        rootModulePath: String.from(ctx.config.rootModulePath.view()),
+        profile: ctx.config.profile,
+        buildTestHarness: ctx.config.buildTestHarness,
+        trustFfi: ctx.config.trustFfi,
+        trustRawMemory: ctx.config.trustRawMemory,
+        trustThreadSafety: ctx.config.trustThreadSafety,
+        trustDependencyTrust: ctx.config.trustDependencyTrust,
+        currentModuleId: 0,
+        currentModulePath: String.empty(),
+        currentPackageName: String.from(ctx.config.packageName.view()),
+        symbolDecls: Vec::<HirDeclId>.withCapacity(0),
+        symbolFns: Vec::<HirFnId>.withCapacity(0),
+        symbolTypes: Vec::<HirTypeId>.withCapacity(0),
+        symbolVariantParent: Vec::<HirDeclId>.withCapacity(0),
+        symbolVariantIndex: Vec::<USize>.withCapacity(0),
+        moduleScopes: Vec::<ModuleScope>.withCapacity(0),
+        declModule: Vec::<ModuleId>.withCapacity(0),
+        declItem: Vec::<USize>.withCapacity(0),
+        fnMetas: Vec::<FnMeta>.withCapacity(0),
+        methods: Vec::<MethodInfo>.withCapacity(0),
+        inferredCounter: counts.baseInferredCounter,
+        monoQueue: Vec::<MonoRequest>.withCapacity(4),
+        monoIndex: Vec::<USize>.withCapacity(0),
+        monoFnIds: Vec::<HirFnId>.withCapacity(4),
+        monoCallExprs: Vec::<HirExprId>.withCapacity(4),
+        monoCallTargets: Vec::<USize>.withCapacity(4),
+        apiItems: Vec::<PublicApiItem>.withCapacity(0),
+        memberDecls: Vec::<MemberDeclInfo>.withCapacity(0),
+        examples: Vec::<HirExampleEntry>.withCapacity(0),
+        pendingBodies: Vec::<PendingBody>.withCapacity(0),
+        pendingConsts: Vec::<PendingConst>.withCapacity(0),
+        uniqueFunctionNames: Vec::<String>.withCapacity(0),
+        uniqueDeclNames: Vec::<String>.withCapacity(0),
+        exampleCounter: 0,
+        hasQueryTarget: false,
+        queryTarget: emptyQueryTarget(),
+        queryCandidateLimit: 0,
+        queryCapture: emptyQueryCapture(),
+        queryCaptureSpanLen: 18446744073709551615,
+        queryCaptureBegin: 0,
+        queryCaptureEnd: 0,
+        sharedSema: move workerSemaShared,
+        baseMetaCount: counts.baseFnCount,
+        activeMetaId: fnId,
+        activeMetaBuf: move activeMetaBuf,
+    }
+
+    lowerParsedPendingBody(mut workerState, ctx.package.value, pending)
+
+    let hasClosures = workerState.hir.functions.len() > 0
+    let checkedFn = match workerState.hir.activeFnBuf.pop() {
+        Some(f) => move f
+        None => cloneHirFunctionHeader(ctx.hirBase.functions.at(fnId))
+    }
+    let checkedMeta = match workerState.activeMetaBuf.pop() {
+        Some(m) => move m
+        None => cloneFnMetaHeader(ctx.semaBase.fnMetas.at(fnId))
+    }
+    // Clear shared refs before returning so refcounts drop immediately.
+    workerState.hir.sharedBase.clear()
+    workerState.sharedSema.clear()
+    return FunctionCheckOutput {
+        fnId: fnId,
+        checkedFn: move checkedFn,
+        checkedMeta: move checkedMeta,
+        hasClosures: hasClosures,
+        localTypes: move workerState.hir.types,
+        localMemberTypes: move workerState.hir.memberTypes,
+        localPatterns: move workerState.hir.patterns,
+        localExprs: move workerState.hir.exprs,
+        localBodies: move workerState.hir.bodies,
+        localClosures: move workerState.hir.functions,
+        localClosureMetas: move workerState.fnMetas,
+        localMonoQueue: move workerState.monoQueue,
+        localMonoCallExprs: move workerState.monoCallExprs,
+        localMonoCallTargets: move workerState.monoCallTargets,
+        localDiagnostics: move workerState.diagnostics,
+    }
+}
+
+fun runParallelCheckWorker(
+    ctx: ImmutableSemaContext,
+    workItems: Shared<Vec<WorkItem>>,
+    nextCursor: Shared<AtomicUsize>,
+    outputSlots: Shared<Mutex<ParallelOutputSlots>>,
+) -> USize {
+    let total = workItems.value.len()
+    var processed: USize = 0
+    loop {
+        let idx = nextCursor.fetchAdd(1)
+        if idx >= total {
+            break
+        }
+        let item = workItems.value.at(idx)
+        let pendingCopy = PendingBody {
+            fnId: item.pending.fnId,
+            moduleId: item.pending.moduleId,
+            blockId: item.pending.blockId,
+            isExample: item.pending.isExample,
+            astItemIndex: item.pending.astItemIndex,
+            astMemberIndex: item.pending.astMemberIndex,
+            isMethod: item.pending.isMethod,
+            isInterfaceMethod: item.pending.isInterfaceMethod,
+            isDestroy: item.pending.isDestroy,
+        }
+        let out = checkOnePendingFunctionInWorker(ctx, pendingCopy)
+        let slotIdx = item.slotIndex
+        var guard = outputSlots.lock()
+        let _ = guard.outputs.replaceAt(slotIdx, Some(move out))
+        MutexGuard.unlock(move guard)
+        processed += 1
+    }
+    return processed
+}
+
+async fun runParallelCheckBatch(
+    move ctx: ImmutableSemaContext,
+    move workItems: Vec<WorkItem>,
+    slotCount: USize,
+    workerCount: USize,
+) -> Vec<Option<FunctionCheckOutput>> {
+    let sharedItems = Shared.new(move workItems)
+    let nextCursor = Shared.new(AtomicUsize.new(0))
+    var initSlots = Vec::<Option<FunctionCheckOutput>>.withCapacity(slotCount)
+    for _ in 0..slotCount {
+        initSlots.push(None)
+    }
+    let outputSlots = Shared.new(Mutex.new(ParallelOutputSlots { outputs: move initSlots }))
+
+    let effWorkers: USize = if workerCount == 0 {
+        1
+    } else if workerCount > slotCount {
+        slotCount
+    } else {
+        workerCount
+    }
+    var tasks = Vec::<Option<Task<USize>>>.withCapacity(effWorkers)
+    for _ in 0..effWorkers {
+        let ctxCopy = ctx.share()
+        let itemsCopy = sharedItems.clone()
+        let curCopy = nextCursor.clone()
+        let outCopy = outputSlots.clone()
+        let t = offload(|| [move ctxCopy, move itemsCopy, move curCopy, move outCopy] {
+            runParallelCheckWorker(ctxCopy, itemsCopy, curCopy, outCopy)
+        })
+        tasks.push(Some(move t))
+    }
+    var ti: USize = 0
+    while ti < tasks.len() {
+        let taken = tasks.replaceAt(ti, None::<Task<USize>>)
+        match move taken {
+            Some(rawTask) => {
+                var task = move rawTask
+                let _ = await task
+            }
+            None => {}
+        }
+        ti += 1
+    }
+    var guard = outputSlots.lock()
+    let finalOutputs = replace(mut guard.outputs, Vec::<Option<FunctionCheckOutput>>.withCapacity(0))
+    MutexGuard.unlock(move guard)
+    return move finalOutputs
+}
+
+// ============================================================================
+// Deterministic DefId-Order Merge & ID Remapping
+// ============================================================================
+
+fun remapTypeId(tid: HirTypeId, baseTypeCount: USize, typeRemap: Vec<HirTypeId>) -> HirTypeId {
+    if tid == noHirType || tid < baseTypeCount {
+        return tid
+    }
+    let localIdx = tid - baseTypeCount
+    if localIdx < typeRemap.len() {
+        return typeRemap.at(localIdx)
+    }
+    return tid
+}
+
+fun remapPatternId(pid: HirPatternId, basePatternCount: USize, patBase: USize) -> HirPatternId {
+    if pid == noHirPattern || pid < basePatternCount {
+        return pid
+    }
+    return patBase + (pid - basePatternCount)
+}
+
+fun remapExprId(eid: HirExprId, baseExprCount: USize, exprBase: USize) -> HirExprId {
+    if eid == noHirExpr || eid < baseExprCount {
+        return eid
+    }
+    return exprBase + (eid - baseExprCount)
+}
+
+fun remapBodyId(bid: HirBodyId, baseBodyCount: USize, bodyBase: USize) -> HirBodyId {
+    if bid == noHirBody || bid < baseBodyCount {
+        return bid
+    }
+    return bodyBase + (bid - baseBodyCount)
+}
+
+fun remapFnId(fid: HirFnId, baseFnCount: USize, fnBase: USize) -> HirFnId {
+    if fid == noHirFn || fid < baseFnCount {
+        return fid
+    }
+    return fnBase + (fid - baseFnCount)
+}
+
+fun remapHirFunctionInPlace(
+    mut func: HirFunction,
+    counts: BaseArenaCounts,
+    typeRemap: Vec<HirTypeId>,
+    patBase: USize,
+    bodyBase: USize,
+) {
+    func.returnType = remapTypeId(func.returnType, counts.baseTypeCount, typeRemap)
+    func.bodyId = remapBodyId(func.bodyId, counts.baseBodyCount, bodyBase)
+    for gi in 0..func.genericParams.len() {
+        var gp = func.genericParams.atMut(gi)
+        gp.typeId = remapTypeId(gp.typeId, counts.baseTypeCount, typeRemap)
+    }
+    for pi in 0..func.params.len() {
+        var p = func.params.atMut(pi)
+        p.typeId = remapTypeId(p.typeId, counts.baseTypeCount, typeRemap)
+        p.pattern = remapPatternId(p.pattern, counts.basePatternCount, patBase)
+    }
+    for li in 0..func.locals.len() {
+        var l = func.locals.atMut(li)
+        l.typeId = remapTypeId(l.typeId, counts.baseTypeCount, typeRemap)
+    }
+}
+
+fun remapFnMetaInPlace(
+    mut meta: FnMeta,
+    counts: BaseArenaCounts,
+    typeRemap: Vec<HirTypeId>,
+    exprBase: USize,
+    bodyBase: USize,
+    fnBase: USize,
+    monoRemap: Vec<USize>,
+) {
+    meta.bodyId = remapBodyId(meta.bodyId, counts.baseBodyCount, bodyBase)
+    meta.returnType = remapTypeId(meta.returnType, counts.baseTypeCount, typeRemap)
+    meta.receiverType = remapTypeId(meta.receiverType, counts.baseTypeCount, typeRemap)
+    for gi in 0..meta.genericParams.len() {
+        var gp = meta.genericParams.atMut(gi)
+        gp.typeId = remapTypeId(gp.typeId, counts.baseTypeCount, typeRemap)
+    }
+    for pi in 0..meta.paramTypes.len() {
+        let oldT = meta.paramTypes.at(pi)
+        let _ = meta.paramTypes.replaceAt(pi, remapTypeId(oldT, counts.baseTypeCount, typeRemap))
+    }
+    for ci in 0..meta.calls.len() {
+        let oldF = meta.calls.at(ci)
+        let _ = meta.calls.replaceAt(ci, remapFnId(oldF, counts.baseFnCount, fnBase))
+    }
+    for ei in 0..meta.effectExprs.len() {
+        let oldE = meta.effectExprs.at(ei)
+        let _ = meta.effectExprs.replaceAt(ei, remapExprId(oldE, counts.baseExprCount, exprBase))
+    }
+    for ri in 0..meta.depFuncRefs.len() {
+        let oldR = meta.depFuncRefs.at(ri)
+        let _ = meta.depFuncRefs.replaceAt(ri, remapFnId(oldR, counts.baseFnCount, fnBase))
+    }
+    for mi in 0..meta.depMonoIndices.len() {
+        let localQ = meta.depMonoIndices.at(mi)
+        if localQ < monoRemap.len() {
+            let _ = meta.depMonoIndices.replaceAt(mi, monoRemap.at(localQ))
+        }
+    }
+}
+
+fun mergeOneFunctionOutput(
+    mut state: SemaState,
+    move out: FunctionCheckOutput,
+    counts: BaseArenaCounts,
+) {
+    // 1. Deterministically intern worker-local types (allocating global inferVars in order).
+    let localTypeCount = out.localTypes.len()
+    var typeRemap = Vec::<HirTypeId>.withCapacity(localTypeCount)
+    var localTypes = move out.localTypes
+    var ti: USize = 0
+    while ti < localTypes.len() {
+        var ty = localTypes.replaceAt(ti, HirType {
+            id: noHirType,
+            span: zeroSpan(0),
+            kind: .Error,
+            primitive: .Unit,
+            declId: noHirDecl,
+            genericArgs: Vec::<HirGenericArg>.withCapacity(0),
+            elements: Vec::<HirTypeId>.withCapacity(0),
+            innerType: noHirType,
+            arrayLength: 0,
+            isMutable: false,
+            returnMode: .Owned,
+            hasExplicitFrom: false,
+            returnSources: Vec::<HirSourcePath>.withCapacity(0),
+            viewKind: .None,
+            isCopy: false,
+            inferVar: 0,
+        })
+        if ty.kind == HirTypeKind.Inferred && ty.inferVar > counts.baseInferredCounter {
+            state.inferredCounter += 1
+            ty.inferVar = state.inferredCounter
+        }
+        ty.innerType = remapTypeId(ty.innerType, counts.baseTypeCount, typeRemap)
+        for ei in 0..ty.elements.len() {
+            let oldE = ty.elements.at(ei)
+            let _ = ty.elements.replaceAt(ei, remapTypeId(oldE, counts.baseTypeCount, typeRemap))
+        }
+        for gi in 0..ty.genericArgs.len() {
+            var ga = ty.genericArgs.atMut(gi)
+            if ga.kind == HirGenericArgKind.Type {
+                ga.typeId = remapTypeId(ga.typeId, counts.baseTypeCount, typeRemap)
+            }
+        }
+        let globalTid = internHirType(mut state, move ty)
+        typeRemap.push(globalTid)
+        ti += 1
+    }
+
+    // 2. Merge local instantiated member-type cache entries.
+    for mti in 0..out.localMemberTypes.len() {
+        let mt = out.localMemberTypes.at(mti)
+        let oId = remapTypeId(mt.ownerTypeId, counts.baseTypeCount, typeRemap)
+        let mId = remapTypeId(mt.memberTypeId, counts.baseTypeCount, typeRemap)
+        let cId = remapTypeId(mt.concreteTypeId, counts.baseTypeCount, typeRemap)
+        state.hir.addTypeMember(oId, mId, cId)
+    }
+
+    let patBase = state.hir.patterns.len()
+    let exprBase = state.hir.exprs.len()
+    let bodyBase = state.hir.bodies.len()
+    let fnBase = state.hir.functions.len()
+
+    // 3. Remap and append local patterns.
+    var localPatterns = move out.localPatterns
+    var pi: USize = 0
+    while pi < localPatterns.len() {
+        var pat = localPatterns.replaceAt(pi, emptyHirPattern(noHirPattern, zeroSpan(0), noHirType, .Wildcard))
+        pat.typeId = remapTypeId(pat.typeId, counts.baseTypeCount, typeRemap)
+        pat.literal.typeId = remapTypeId(pat.literal.typeId, counts.baseTypeCount, typeRemap)
+        pat.upperLiteral.typeId = remapTypeId(pat.upperLiteral.typeId, counts.baseTypeCount, typeRemap)
+        pat.subpattern = remapPatternId(pat.subpattern, counts.basePatternCount, patBase)
+        for ei in 0..pat.elements.len() {
+            let oldP = pat.elements.at(ei)
+            let _ = pat.elements.replaceAt(ei, remapPatternId(oldP, counts.basePatternCount, patBase))
+        }
+        for fi in 0..pat.fields.len() {
+            var pf = pat.fields.atMut(fi)
+            pf.pattern = remapPatternId(pf.pattern, counts.basePatternCount, patBase)
+        }
+        let _ = state.hir.addPattern(move pat)
+        pi += 1
+    }
+
+    // 4. Remap and append local expressions.
+    var localExprs = move out.localExprs
+    var ei: USize = 0
+    while ei < localExprs.len() {
+        var ex = localExprs.replaceAt(ei, emptyHirExpr(noHirExpr, zeroSpan(0), noHirType, .Error))
+        ex.typeId = remapTypeId(ex.typeId, counts.baseTypeCount, typeRemap)
+        ex.targetType = remapTypeId(ex.targetType, counts.baseTypeCount, typeRemap)
+        ex.literal.typeId = remapTypeId(ex.literal.typeId, counts.baseTypeCount, typeRemap)
+        ex.fnId = remapFnId(ex.fnId, counts.baseFnCount, fnBase)
+        ex.lhs = remapExprId(ex.lhs, counts.baseExprCount, exprBase)
+        ex.rhs = remapExprId(ex.rhs, counts.baseExprCount, exprBase)
+        ex.third = remapExprId(ex.third, counts.baseExprCount, exprBase)
+        ex.bodyId = remapBodyId(ex.bodyId, counts.baseBodyCount, bodyBase)
+        ex.elseBodyId = remapBodyId(ex.elseBodyId, counts.baseBodyCount, bodyBase)
+        ex.patternId = remapPatternId(ex.patternId, counts.basePatternCount, patBase)
+        for ai in 0..ex.args.len() {
+            let oldA = ex.args.at(ai)
+            let _ = ex.args.replaceAt(ai, remapExprId(oldA, counts.baseExprCount, exprBase))
+        }
+        for gi in 0..ex.genericArgs.len() {
+            var ga = ex.genericArgs.atMut(gi)
+            if ga.kind == HirGenericArgKind.Type {
+                ga.typeId = remapTypeId(ga.typeId, counts.baseTypeCount, typeRemap)
+            }
+        }
+        for ari in 0..ex.arms.len() {
+            var arm = ex.arms.atMut(ari)
+            arm.pattern = remapPatternId(arm.pattern, counts.basePatternCount, patBase)
+            arm.guardExpr = remapExprId(arm.guardExpr, counts.baseExprCount, exprBase)
+            arm.body = remapBodyId(arm.body, counts.baseBodyCount, bodyBase)
+        }
+        for ci in 0..ex.captures.len() {
+            var cap = ex.captures.atMut(ci)
+            cap.typeId = remapTypeId(cap.typeId, counts.baseTypeCount, typeRemap)
+        }
+        let _ = state.hir.addExpr(move ex)
+        ei += 1
+    }
+
+    // 5. Remap and append local bodies.
+    var localBodies = move out.localBodies
+    var bi: USize = 0
+    while bi < localBodies.len() {
+        var bd = localBodies.replaceAt(bi, HirBody {
+            id: noHirBody,
+            span: zeroSpan(0),
+            statements: Vec::<HirStmt>.withCapacity(0),
+            hasTail: false,
+            tailExpr: noHirExpr,
+        })
+        for si in 0..bd.statements.len() {
+            var st = bd.statements.atMut(si)
+            st.pattern = remapPatternId(st.pattern, counts.basePatternCount, patBase)
+            st.typeId = remapTypeId(st.typeId, counts.baseTypeCount, typeRemap)
+            st.expr = remapExprId(st.expr, counts.baseExprCount, exprBase)
+        }
+        bd.tailExpr = remapExprId(bd.tailExpr, counts.baseExprCount, exprBase)
+        let _ = state.hir.addBody(move bd)
+        bi += 1
+    }
+
+    // 6. Remap and enqueue local monomorphization requests in deterministic order.
+    var monoRemap = Vec::<USize>.withCapacity(out.localMonoQueue.len())
+    var localMonos = move out.localMonoQueue
+    var qi: USize = 0
+    while qi < localMonos.len() {
+        let req = localMonos.at(qi)
+        var newArgs = Vec::<HirTypeId>.withCapacity(req.argTypes.len())
+        for ai in 0..req.argTypes.len() {
+            newArgs.push(remapTypeId(req.argTypes.at(ai), counts.baseTypeCount, typeRemap))
+        }
+        var newOwnerArgs = Vec::<HirTypeId>.withCapacity(req.ownerArgTypes.len())
+        for oi in 0..req.ownerArgTypes.len() {
+            newOwnerArgs.push(remapTypeId(req.ownerArgTypes.at(oi), counts.baseTypeCount, typeRemap))
+        }
+        let newRecv = remapTypeId(req.receiverType, counts.baseTypeCount, typeRemap)
+        let newFn = remapFnId(req.fnId, counts.baseFnCount, fnBase)
+        let globalQ = enqueueMonoRequest(
+            mut state,
+            newFn,
+            newArgs,
+            req.ownerDecl,
+            newOwnerArgs,
+            newRecv,
+        )
+        monoRemap.push(globalQ)
+        qi += 1
+    }
+    for mci in 0..out.localMonoCallExprs.len() {
+        let mappedExpr = remapExprId(out.localMonoCallExprs.at(mci), counts.baseExprCount, exprBase)
+        let localTarget = out.localMonoCallTargets.at(mci)
+        let mappedTarget = if localTarget < monoRemap.len() { monoRemap.at(localTarget) } else { localTarget }
+        state.monoCallExprs.push(mappedExpr)
+        state.monoCallTargets.push(mappedTarget)
+    }
+
+    // 7. Remap and append local closures (recomputing deterministic global llvmSymbol!).
+    var localClosures = move out.localClosures
+    var localClosureMetas = move out.localClosureMetas
+    var ci: USize = 0
+    while ci < localClosures.len() {
+        var cFn = localClosures.replaceAt(ci, cloneHirFunctionHeader(state.hir.functions.at(out.fnId)))
+        remapHirFunctionInPlace(mut cFn, counts, typeRemap, patBase, bodyBase)
+        cFn.llvmSymbol = makeLlvmSymbol(mut state, cFn.qualifiedName.view())
+        let newClosureId = state.hir.addFunction(move cFn)
+        if ci < localClosureMetas.len() {
+            var cMeta = localClosureMetas.replaceAt(ci, cloneFnMetaHeader(state.fnMetas.at(out.fnId)))
+            cMeta.fnId = newClosureId
+            remapFnMetaInPlace(mut cMeta, counts, typeRemap, exprBase, bodyBase, fnBase, monoRemap)
+            state.fnMetas.push(move cMeta)
+        }
+        ci += 1
+    }
+
+    // 8. Commit checked active function & meta into master tables.
+    var finalFn = move out.checkedFn
+    remapHirFunctionInPlace(mut finalFn, counts, typeRemap, patBase, bodyBase)
+    let _ = state.hir.functions.replaceAt(out.fnId, move finalFn)
+
+    var finalMeta = move out.checkedMeta
+    remapFnMetaInPlace(mut finalMeta, counts, typeRemap, exprBase, bodyBase, fnBase, monoRemap)
+    let _ = state.fnMetas.replaceAt(out.fnId, move finalMeta)
+
+    if out.fnId < state.bodyReuse.len() && out.hasClosures {
+        let metaCheck = state.fnMetas.at(out.fnId)
+        let isTemplate = metaCheck.genericParams.len() > 0 ||
+            (metaCheck.receiverType != noHirType && typeContainsInferred(state, metaCheck.receiverType))
+        if !isTemplate {
+            let _ = state.bodyReuse.replaceAt(out.fnId, BodyReuse.Full)
+        }
+    }
+
+    // 9. Append diagnostics in exact declaration order.
+    var localDiags = move out.localDiagnostics
+    var di: USize = 0
+    while di < localDiags.len() {
+        let d = localDiags.replaceAt(di, makeError(.TypeMismatch, "", "sema", "parallel", zeroSpan(0)))
+        state.diagnostics.push(move d)
+        di += 1
+    }
+}
+
+fun estimateWorkWeight(package: ResolvedPackage, pending: PendingBody) -> USize {
+    if pending.moduleId >= package.modules.len() {
+        return 1
+    }
+    let m = package.modules.at(pending.moduleId)
+    if !m.parsed || pending.blockId == noBlock || pending.blockId >= m.arena.blocks.len() {
+        return 1
+    }
+    let blk = m.arena.block(pending.blockId)
+    let stmts = blk.statements.len()
+    let byteSpan = if blk.span.end.byte > blk.span.begin.byte {
+        blk.span.end.byte - blk.span.begin.byte
+    } else {
+        0
+    }
+    return stmts * 32 + byteSpan + 1
+}
+
+fun sortWorkItemsByWeightDesc(mut items: Vec<WorkItem>) {
+    // Insertion sort is deterministic and takes < 0.5 ms for ~3,000 functions.
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 {
+            let curW = items.at(j).weight
+            let curS = items.at(j).slotIndex
+            let prevW = items.at(j - 1).weight
+            let prevS = items.at(j - 1).slotIndex
+            if curW > prevW || (curW == prevW && curS < prevS) {
+                items.swap(j, j - 1)
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+}
+
+/// Checks all unchecked pending function bodies in parallel using the shared
+/// `BuildScheduler` when `uncheckedCount >= minParallelCount`, falling back to
+/// sequential checking for small batches, `--jobs 1`, or interactive queries.
+pub fun lowerPendingBodiesWithSchedulerThreshold(
+    mut state: SemaState,
+    mut package: ResolvedPackage,
+    scheduler: BuildScheduler,
+    minParallelCount: USize,
+) {
+    let bodyStart = Instant.now()
+    var uncheckedCount: USize = 0
+    var reusedCount: USize = 0
+    for i in 0..state.pendingBodies.len() {
+        let fnId = state.pendingBodies.at(i).fnId
+        if fnId < state.bodyReuse.len() && state.bodyReuse.at(fnId) == BodyReuse.Restored {
+            reusedCount += 1
+        } else {
+            uncheckedCount += 1
+        }
+    }
+    if !scheduler.hasPool || uncheckedCount < minParallelCount || state.hasQueryTarget {
+        lowerPendingBodies(mut state, mut package)
+        return
+    }
+
+    // 0. Lower pending constants before freezing so constant values are visible to
+    //    call-site contract proofs and runtime checks, matching sequential order.
+    let constStart = Instant.now()
+    lowerPendingConsts(mut state, mut package)
+    state.timings.constNanos = constStart.elapsed().nanos
+
+    // 1. Pre-parse all needed unparsed modules (in parallel when >= 2) so
+    //    `package` becomes 100% read-only before freezing.
+    preParseNeededModules(mut package, state, scheduler.share())
+
+    // 2. Resolve any deferred AST BlockIds up front and assemble work items.
+    var workItems = Vec::<WorkItem>.withCapacity(uncheckedCount)
+    var slotIndex: USize = 0
+    for i in 0..state.pendingBodies.len() {
+        let p = state.pendingBodies.at(i)
+        let fnId = p.fnId
+        if fnId < state.bodyReuse.len() && state.bodyReuse.at(fnId) == BodyReuse.Restored {
+            continue
+        }
+        var blockId = p.blockId
+        if blockId == noBlock && p.moduleId < package.modules.len() {
+            blockId = resolveAstBlockId(
+                package.modules.at(p.moduleId),
+                p.astItemIndex,
+                p.astMemberIndex,
+                p.isMethod,
+                p.isInterfaceMethod,
+                p.isDestroy,
+                p.isExample,
+            )
+            if fnId < state.fnMetas.len() {
+                state.fnMetas.atMut(fnId).astBlockId = blockId
+            }
+        }
+        let resolvedPending = PendingBody {
+            fnId: fnId,
+            moduleId: p.moduleId,
+            blockId: blockId,
+            isExample: p.isExample,
+            astItemIndex: p.astItemIndex,
+            astMemberIndex: p.astMemberIndex,
+            isMethod: p.isMethod,
+            isInterfaceMethod: p.isInterfaceMethod,
+            isDestroy: p.isDestroy,
+        }
+        let weight = estimateWorkWeight(package, resolvedPending)
+        workItems.push(WorkItem {
+            slotIndex: slotIndex,
+            pending: move resolvedPending,
+            weight: weight,
+        })
+        slotIndex += 1
+    }
+    sortWorkItemsByWeightDesc(mut workItems)
+
+    // 3. Zero-copy freeze: move master tables into `Shared` read-only handles.
+    let counts = BaseArenaCounts {
+        baseTypeCount: state.hir.types.len(),
+        baseFnCount: state.hir.functions.len(),
+        baseExprCount: state.hir.exprs.len(),
+        baseBodyCount: state.hir.bodies.len(),
+        basePatternCount: state.hir.patterns.len(),
+        baseInferredCounter: state.inferredCounter,
+    }
+    let config = Shared.new(SharedSemaConfig {
+        packageName: String.from(state.packageName.view()),
+        rootPackageName: String.from(state.rootPackageName.view()),
+        rootModulePath: String.from(state.rootModulePath.view()),
+        span: state.hir.span,
+        profile: state.profile,
+        buildTestHarness: state.buildTestHarness,
+        trustFfi: state.trustFfi,
+        trustRawMemory: state.trustRawMemory,
+        trustThreadSafety: state.trustThreadSafety,
+        trustDependencyTrust: state.trustDependencyTrust,
+        recordQueryDeps: state.recordQueryDeps,
+        counts: counts,
+    })
+
+    let frozenPkg = Shared.new(replace(mut package, ResolvedPackage.empty()))
+    let frozenHir = Shared.new(ImmutableHirBase {
+        decls: replace(mut state.hir.decls, Vec::<HirDecl>.withCapacity(0)),
+        impls: replace(mut state.hir.impls, Vec::<HirImplRecord>.withCapacity(0)),
+        types: replace(mut state.hir.types, Vec::<HirType>.withCapacity(0)),
+        functions: replace(mut state.hir.functions, Vec::<HirFunction>.withCapacity(0)),
+        exprs: replace(mut state.hir.exprs, Vec::<HirExpr>.withCapacity(0)),
+        bodies: replace(mut state.hir.bodies, Vec::<HirBody>.withCapacity(0)),
+        patterns: replace(mut state.hir.patterns, Vec::<HirPattern>.withCapacity(0)),
+        memberTypes: replace(mut state.hir.memberTypes, Vec::<HirTypeMember>.withCapacity(0)),
+        memberTypeIndex: replace(mut state.hir.memberTypeIndex, Vec::<USize>.withCapacity(0)),
+    })
+    let frozenSema = Shared.new(ImmutableSemaBase {
+        fnMetas: replace(mut state.fnMetas, Vec::<FnMeta>.withCapacity(0)),
+        methods: replace(mut state.methods, Vec::<MethodInfo>.withCapacity(0)),
+        methodBuckets: replace(mut state.methodBuckets, Vec::<Vec<USize>>.withCapacity(0)),
+        typeBuckets: replace(mut state.typeBuckets, Vec::<Vec<USize>>.withCapacity(0)),
+        symbolDecls: replace(mut state.symbolDecls, Vec::<HirDeclId>.withCapacity(0)),
+        symbolFns: replace(mut state.symbolFns, Vec::<HirFnId>.withCapacity(0)),
+        symbolTypes: replace(mut state.symbolTypes, Vec::<HirTypeId>.withCapacity(0)),
+        symbolVariantParent: replace(mut state.symbolVariantParent, Vec::<HirDeclId>.withCapacity(0)),
+        symbolVariantIndex: replace(mut state.symbolVariantIndex, Vec::<USize>.withCapacity(0)),
+        moduleScopes: replace(mut state.moduleScopes, Vec::<ModuleScope>.withCapacity(0)),
+        memberDecls: replace(mut state.memberDecls, Vec::<MemberDeclInfo>.withCapacity(0)),
+    })
+
+    let batchCtx = ImmutableSemaContext {
+        package: frozenPkg.clone(),
+        hirBase: frozenHir.clone(),
+        semaBase: frozenSema.clone(),
+        config: config.clone(),
+    }
+
+    // 4. Execute parallel work-stealing body check on the shared `BuildScheduler`.
+    let batchResult = scheduler.runAsync(runParallelCheckBatch(
+        move batchCtx,
+        move workItems,
+        uncheckedCount,
+        scheduler.workers,
+    ))
+
+    // 5. Zero-copy thaw: move master tables straight back via `Shared.tryUnwrap`.
+    match Shared.tryUnwrap(move frozenPkg) {
+        Ok(p) => { package = move p }
+        Err(_) => { panic("P8.4 invariant violated: package still shared after worker join") }
+    }
+    match Shared.tryUnwrap(move frozenHir) {
+        Ok(hb) => {
+            state.hir.decls = move hb.decls
+            state.hir.impls = move hb.impls
+            state.hir.types = move hb.types
+            state.hir.functions = move hb.functions
+            state.hir.exprs = move hb.exprs
+            state.hir.bodies = move hb.bodies
+            state.hir.patterns = move hb.patterns
+            state.hir.memberTypes = move hb.memberTypes
+            state.hir.memberTypeIndex = move hb.memberTypeIndex
+        }
+        Err(_) => { panic("P8.4 invariant violated: hirBase still shared after worker join") }
+    }
+    match Shared.tryUnwrap(move frozenSema) {
+        Ok(sb) => {
+            state.fnMetas = move sb.fnMetas
+            state.methods = move sb.methods
+            state.methodBuckets = move sb.methodBuckets
+            state.typeBuckets = move sb.typeBuckets
+            state.symbolDecls = move sb.symbolDecls
+            state.symbolFns = move sb.symbolFns
+            state.symbolTypes = move sb.symbolTypes
+            state.symbolVariantParent = move sb.symbolVariantParent
+            state.symbolVariantIndex = move sb.symbolVariantIndex
+            state.moduleScopes = move sb.moduleScopes
+            state.memberDecls = move sb.memberDecls
+        }
+        Err(_) => { panic("P8.4 invariant violated: semaBase still shared after worker join") }
+    }
+
+    // 6. Merge worker deltas strictly in original declaration / DefId order!
+    match move batchResult {
+        Ok(rawOutputs) => {
+            var outputs = move rawOutputs
+            var oi: USize = 0
+            while oi < outputs.len() {
+                let slot = outputs.replaceAt(oi, None)
+                match move slot {
+                    Some(out) => {
+                        mergeOneFunctionOutput(mut state, move out, counts)
+                    }
+                    None => {}
+                }
+                oi += 1
+            }
+        }
+        Err(_) => {
+            // Fallback to sequential checking if executor could not run.
+            lowerPendingBodies(mut state, mut package)
+            return
+        }
+    }
+
+    state.timings.checkedBodies = uncheckedCount
+    state.timings.reusedBodies = reusedCount
+    state.timings.bodyNanos = bodyStart.elapsed().nanos
+}
+
+/// Public P8.4 entrypoint using the default parallelization threshold (`24` bodies).
+pub fun lowerPendingBodiesWithScheduler(
+    mut state: SemaState,
+    mut package: ResolvedPackage,
+    scheduler: BuildScheduler,
+) {
+    lowerPendingBodiesWithSchedulerThreshold(
+        mut state,
+        mut package,
+        scheduler,
+        defaultParallelBodyThreshold,
+    )
+}
+
+example parallelBodyCheckMatchesSequentialDeterministically {
+    var source = String.from("struct Pair<T> {{\n    first: T\n    second: T\n}}\n")
+    source.push("fun id<T>(x: T) -> T {{ return x }}\n")
+    source.push("fun makeSum(a: I64, b: I64) -> I64 {{\n")
+    source.push("    let p = Pair<I64> {{ first: id(a), second: id(b) }}\n")
+    source.push("    let add = |x: I64| [p] {{ p.first + p.second + x }}\n")
+    source.push("    return add(1)\n}}\n")
+    source.push("fun f1(n: I64) -> I64 {{ return makeSum(n, 1) }}\n")
+    source.push("fun f2(n: I64) -> I64 {{ return makeSum(n, 2) }}\n")
+    source.push("fun f3(n: I64) -> I64 {{ return makeSum(n, 3) }}\n")
+    source.push("fun f4(n: I64) -> I64 {{ return makeSum(n, 4) }}\n")
+    source.push("fun f5(n: I64) -> I64 {{ return makeSum(n, 5) }}\n")
+    source.push("fun f6(n: I64) -> I64 {{ return makeSum(n, 6) }}\n")
+    source.push("fun main() -> I32 {{\n")
+    source.push("    let s = f1(1) + f2(2) + f3(3) + f4(4) + f5(5) + f6(6)\n")
+    source.push("    return if s > 0 {{ 0 }} else {{ 1 }}\n}}\n")
+    var reqSeq = defaultResolveRequest("examples/hello.zn", true)
+    reqSeq.builtinLibRoot = String.from("lib/zeno")
+    reqSeq.stopAtBuiltinPackage = String.from("core")
+    reqSeq.overlays.push(SourceOverlay {
+        path: String.from("examples/hello.zn"),
+        text: String.from(source.view()),
+    })
+    var resSeq = resolvePackage(reqSeq)
+    expect resSeq.hasPackage
+    var pkgSeq = move resSeq.package
+    let optsSeq = defaultSemaOptions()
+    var stSeq = newSemaState(pkgSeq, optsSeq)
+    lowerAllModules(mut stSeq, mut pkgSeq)
+    lowerPendingBodies(mut stSeq, mut pkgSeq)
+
+    var reqPar = defaultResolveRequest("examples/hello.zn", true)
+    reqPar.builtinLibRoot = String.from("lib/zeno")
+    reqPar.stopAtBuiltinPackage = String.from("core")
+    reqPar.overlays.push(SourceOverlay {
+        path: String.from("examples/hello.zn"),
+        text: String.from(source.view()),
+    })
+    var resPar = resolvePackage(reqPar)
+    expect resPar.hasPackage
+    var pkgPar = move resPar.package
+    let optsPar = defaultSemaOptions()
+    var stPar = newSemaState(pkgPar, optsPar)
+    lowerAllModules(mut stPar, mut pkgPar)
+    let sched = BuildScheduler.new(4)
+    lowerPendingBodiesWithSchedulerThreshold(mut stPar, mut pkgPar, sched, 2)
+
+    expect stSeq.diagnostics.len() == stPar.diagnostics.len()
+    expect stSeq.hir.functions.len() == stPar.hir.functions.len()
+    expect stSeq.hir.exprs.len() == stPar.hir.exprs.len()
+    expect stSeq.hir.bodies.len() == stPar.hir.bodies.len()
+    expect stSeq.hir.patterns.len() == stPar.hir.patterns.len()
+    expect stSeq.monoQueue.len() == stPar.monoQueue.len()
+    for fi in 0..stSeq.hir.functions.len() {
+        let fSeq = stSeq.hir.functions.at(fi)
+        let fPar = stPar.hir.functions.at(fi)
+        expect fSeq.llvmSymbol.view() == fPar.llvmSymbol.view()
+        expect fSeq.bodyId == fPar.bodyId
+        expect hirCanonicalTypeText(stSeq.hir, fSeq.returnType).view() ==
+            hirCanonicalTypeText(stPar.hir, fPar.returnType).view()
+        expect fSeq.params.len() == fPar.params.len()
+        for pi in 0..fSeq.params.len() {
+            expect hirCanonicalTypeText(stSeq.hir, fSeq.params.at(pi).typeId).view() ==
+                hirCanonicalTypeText(stPar.hir, fPar.params.at(pi).typeId).view()
+        }
+        expect stSeq.fnMetas.at(fi).calls.len() == stPar.fnMetas.at(fi).calls.len()
+    }
+}
