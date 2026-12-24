@@ -15,7 +15,7 @@
 | `src/hex.zn` | 纯 Zeno（零分配） | `HexError`、`hex.encode`/`decode`/`encodedLength`/`decodedLength`/`nibble`，输出小写 hex，解码接受大小写 |
 | `src/base64.zn` | 纯 Zeno（零分配） | `Base64Error`、标准 base64 `encode`/`decode`/`encodedLength`/`decodedCapacity`，严格校验长度、字符与 `=` 填充 |
 | `src/format.zn` | 纯声明 | `FormatSink`、`Format`（字符串插值 `{x}`）、`Debug`（`{x:debug}`） |
-| `src/json.zn` | 纯 Zeno（零分配） | `JsonNumber`（`Int`/`Uint`/`Float` 规范形式、最短往返浮点输出）、`JsonError`/`JsonPosition`、零分配 `JsonLexer`、`JsonSink`/`JsonWriter` 流式写入器与 `writeJsonString`/`writeJsonNumber` 原语 |
+| `src/json.zn` | 纯 Zeno（零分配） | `JsonNumber`（`Int`/`Uint`/`Float` 规范形式、最短往返浮点输出）、`JsonError`/`JsonPosition`、增量 `JsonByteLexer`（唯一词法状态机，驱动完整/流式解析与绝对位置）、`JsonStructureParser`/`JsonEvent` 结构事件状态机、`JsonLexer` 完整文本拉取封装、`JsonSink`/`JsonWriter` 流式写入器与 `writeJsonString`/`writeJsonNumber` 原语 |
 | `src/alloc.zn` | 纯 Zeno + 运行时 ABI | 分配契约和句柄；`GlobalAllocator` 校验布局后调用运行时；`ArenaAllocator` 管理固定区域，`ArenaRef` 以原子游标分配 |
 | `src/mem.zn` | 纯声明（编译器降级） | `sizeOf`/`alignOf`/`offsetOf`、`swap`/`replace`、`CachePadded<T>`、`Interior<T>` |
 | `src/panic.zn` | 纯声明 | `panic`/`oom` 入口与 `PanicInfo`/`SourceLocation`/`StackFrame`/`StackFrames` |

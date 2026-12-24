@@ -18,7 +18,7 @@
 | `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar`、`Once` 复用宿主同步 ABI；析构由后端生成。`Atomic<U64>`、`AtomicBool`、`AtomicU32`、`AtomicUsize` 是编译器内建原子类型并降级为顺序一致的原子指令；`AtomicBool` 为单字节存储，`AtomicU32`/`AtomicUsize` 为 4/8 字节存储。 |
 | `src/task.zn` | 混合 | 单一任务模型；`Executor`/`Task`/`Scope`/自由函数 `spawn`/`offload` 由纯 Zeno 实现（双 worker 池、单次分配 `TaskCell`、每任务原子状态、非泛型 `ScopeCompletionState` + chunked slot arena + 无锁 MPSC 完成队列、静默点复用、安全代际 Waker token 的 waiter 注册、任务内当前调度器解析），并调用 `runtime.task.*` 导出接口。 |
 | `src/os.zn` | 标准库实现 | `Handle.fromFile` 转移文件句柄所有权；`closeChecked` 和 `closeBestEffort` 均消费句柄。 |
-| `src/json.zn` | **纯 Zeno** | `JsonReader<R: Reader>`（有界缓冲、增量定界并解析空白分隔的 JSON 值，不加载整份输入）、`readJson`/`readJsonWith`、`writeJson`/`writeJsonWith`（经 `BufWriter` 流式输出并交还原 writer）与 `JsonIoError`。 |
+| `src/json.zn` | **纯 Zeno** | `JsonEventReader<R: Reader>`（复用 `core.json.JsonByteLexer`/`JsonStructureParser` 的增量事件流、`skipValue`、绝对行列位置与 `JsonStreamEvent`）、`JsonReader<R: Reader>`（在同一事件流上构建 DOM，支持空白分隔的 JSON Lines）、`readJson`/`readJsonWith`、泛型 `JsonEncode` 的 `writeJson`/`writeJsonWith`（经 `BufWriter` 流式输出并交还原 writer）与 `JsonIoError`。 |
 
 ## 修改注意点
 

@@ -15,7 +15,7 @@
 | `src/set.zn` | **纯 Zeno** 仅键稠密存储 `Set<T, A = GlobalAllocator>`，复用与 Map 相同的 control word/指纹/7/8 负载/tombstone/generation 设计与零分配 `KeyView<T>` 查询 | 无编译器 shim（纯 Zeno 泛型方法体） |
 | `src/box.zn` | 独占堆对象 `Box<T, A = GlobalAllocator>`；`Box.intoInner` 转移值并归还存储 | 编译器通过首字段指针实现 `.value` 投影 |
 | `src/shared.zn` | 引用计数共享堆对象 `Shared<T, A = GlobalAllocator>`；最后一个持有者先析构值，再把存储归还原分配器 | 编译器通过块头中的 payload 指针实现只读 `.value` 投影；`Shared.clone()` 优先于内层方法 |
-| `src/json.zn` | **纯 Zeno** `JsonValue<A>`（`Null`/`Bool`/`Number`/`String`/`Array`/`Object`）、保序 `JsonObject<A>`（小对象线性扫描、大对象延迟建哈希索引，支持 `Text` 零分配查找与 `JsonObjectView`）、严格 RFC 8259 解析器（`ParseOptions`：重复键、数字越界、深度、BOM）、`JsonEncode`/`JsonDecode`/`JsonDecoder`、面向内存 `String` 的高层构建器 `JsonTextWriter<A>`（包装 `core.json.JsonWriter<String<A>>`，结构非法立即 panic）与 `Format`/`Debug`/`Clone`/`Eq` | 无编译器 shim（纯 Zeno）；`Format` 输出紧凑 JSON，`Eq` 对对象忽略成员顺序 |
+| `src/json.zn` | **纯 Zeno** `JsonValue<A>`（`Null`/`Bool`/`Number`/`String`/`Array`/`Object` 与 `jsonBool`/`jsonI64`/`jsonString` 等构造器）、保序 `JsonObject<A>`（小对象线性扫描、大对象延迟建哈希索引，支持 `Text` 零分配查找与 `JsonObjectView`）、基于 `core.json` 事件状态机的严格 RFC 8259 DOM 解析器（`ParseOptions` 默认重复键 `Reject`，控制数字越界、深度、BOM）、`JsonEncode`/`JsonDecode`/`JsonDecoder` 与带 `.field`/`[index]` 路径的 `JsonDecodeError`、`JsonArrayDecoder<A>`、面向内存 `String` 的高层构建器 `JsonTextWriter<A>`（包装 `core.json.JsonWriter<String<A>>`，结构非法立即 panic）与 `Format`/`Debug`/`Clone`/`Eq` | 无编译器 shim（纯 Zeno）；`Format` 输出紧凑 JSON，`Eq` 对对象忽略成员顺序 |
 
 ## 修改注意点
 

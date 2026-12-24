@@ -8,8 +8,9 @@ use core.alloc.{Allocator, GlobalAllocator}
 use core.char.parseF64
 use core.format.{Debug, Format, FormatError, FormatSink}
 use core.json.{
-    JsonError, JsonErrorKind, JsonNumber, JsonNumberError, JsonPosition, JsonSink, JsonWriteError,
-    JsonWriter, WriteOptions, writeJsonNumber, writeJsonString,
+    JsonError, JsonErrorKind, JsonEvent, JsonEventKind, JsonLexer, JsonNumber, JsonNumberError,
+    JsonPosition, JsonSink, JsonStructureParser, JsonWriteError, JsonWriter, WriteOptions,
+    decodeJsonString, writeJsonNumber, writeJsonString,
 }
 use core.mem.replace
 use core.slice.{Bytes, Slice, Text, validateUtf8}
@@ -47,7 +48,7 @@ impl ParseOptions {
     pub fun default() -> ParseOptions {
         return ParseOptions {
             maxDepth: 128,
-            duplicateKeys: DuplicateKeyPolicy.LastWins,
+            duplicateKeys: DuplicateKeyPolicy.Reject,
             numberOverflow: NumberOverflowPolicy.Reject,
             allowBom: false,
         }
@@ -65,13 +66,66 @@ pub copy enum JsonKind {
     Object
 }
 
-/// Error produced by consuming JSON value conversions and typed decoding.
+/// Category of a typed JSON decoding failure.
 @Derive(Eq, Debug)
-pub copy enum JsonDecodeError {
+pub copy enum JsonDecodeErrorKind {
     TypeMismatch
     NumberOutOfRange
     MissingField
     UnknownField
+}
+
+/// Error produced by consuming JSON value conversions and typed decoding.
+///
+/// `path` is allocated only on the error path and uses `.field` for objects and
+/// `[index]` for arrays (for example `"items[2].name"`). Root errors have an empty path.
+@Derive(Eq, Debug)
+pub struct JsonDecodeError {
+    pub kind: JsonDecodeErrorKind
+    pub path: String
+}
+
+/// Creates a root decode error without path context.
+@Pure @NoAlloc @NoPanic @Total
+pub fun jsonDecodeError(kind: JsonDecodeErrorKind) -> JsonDecodeError {
+    return JsonDecodeError { kind: kind, path: String.empty() }
+}
+
+/// Appends a field segment to a JSON decode error path.
+pub fun appendJsonFieldPath(base: Text, field: Text) -> String {
+    var out = String.withCapacity(base.len() + field.len() + 1)
+    out.push(base)
+    if base.len() > 0 {
+        out.push(".")
+    }
+    out.push(field)
+    return move out
+}
+
+/// Appends an array index segment to a JSON decode error path.
+pub fun appendJsonIndexPath(base: Text, index: USize) -> String {
+    var out = String.withCapacity(base.len() + 16)
+    out.push(base)
+    out.push("[")
+    out.pushFormat(index)
+    out.push("]")
+    return move out
+}
+
+fun joinJsonDecodePath(base: Text, child: Text) -> String {
+    if base.len() == 0 {
+        return String.from(child)
+    }
+    if child.len() == 0 {
+        return String.from(base)
+    }
+    if child.byteAt(0) == 91 {
+        var out = String.withCapacity(base.len() + child.len())
+        out.push(base)
+        out.push(child)
+        return move out
+    }
+    return appendJsonFieldPath(base, child)
 }
 
 const indexThreshold: USize = 8
@@ -410,6 +464,45 @@ impl JsonValue {
     pub fun emptyObject() -> JsonValue {
         return JsonValue.Object(JsonObject::<GlobalAllocator>.empty())
     }
+
+}
+
+/// Creates a boolean JSON value.
+@Pure @NoAlloc @NoPanic @Total
+pub fun jsonBool(value: Bool) -> JsonValue {
+    return JsonValue.Bool(value)
+}
+
+/// Creates an integer JSON value.
+@Pure @NoAlloc @NoPanic @Total
+pub fun jsonI64(value: I64) -> JsonValue {
+    return JsonValue.Number(JsonNumber.fromI64(value))
+}
+
+/// Creates an unsigned JSON value.
+@Pure @NoAlloc @NoPanic @Total
+pub fun jsonU64(value: U64) -> JsonValue {
+    return JsonValue.Number(JsonNumber.fromU64(value))
+}
+
+/// Creates a finite floating-point JSON value, or `None` for NaN/infinity.
+@Pure @NoAlloc @NoPanic @Total
+pub fun jsonF64(value: F64) -> Option<JsonValue> {
+    match JsonNumber.fromF64(value) {
+        Some(number) => return Some(JsonValue.Number(number)),
+        None => return None,
+    }
+}
+
+/// Creates an owned string JSON value by copying `value`.
+pub fun jsonString(value: Text) -> JsonValue {
+    return JsonValue.String(String.from(value))
+}
+
+/// Creates a null JSON value.
+@Pure @NoAlloc @NoPanic @Total
+pub fun jsonNull() -> JsonValue {
+    return JsonValue.Null
 }
 
 impl<A: Allocator + Copy> JsonValue<A> {
@@ -511,7 +604,7 @@ impl<A: Allocator + Copy> JsonValue<A> {
     pub fun intoString(move self) -> Result<String<A>, JsonDecodeError> {
         match move self {
             JsonValue.String(text) => return Ok(move text)
-            _ => return Err(.TypeMismatch)
+            _ => return Err(jsonDecodeError(.TypeMismatch))
         }
     }
 
@@ -519,7 +612,7 @@ impl<A: Allocator + Copy> JsonValue<A> {
     pub fun intoArray(move self) -> Result<Vec<JsonValue<A>, A>, JsonDecodeError> {
         match move self {
             JsonValue.Array(items) => return Ok(move items)
-            _ => return Err(.TypeMismatch)
+            _ => return Err(jsonDecodeError(.TypeMismatch))
         }
     }
 
@@ -527,14 +620,14 @@ impl<A: Allocator + Copy> JsonValue<A> {
     pub fun intoObject(move self) -> Result<JsonObject<A>, JsonDecodeError> {
         match move self {
             JsonValue.Object(object) => return Ok(move object)
-            _ => return Err(.TypeMismatch)
+            _ => return Err(jsonDecodeError(.TypeMismatch))
         }
     }
 
     pub fun intoBool(move self) -> Result<Bool, JsonDecodeError> {
         match move self {
             JsonValue.Bool(value) => return Ok(value)
-            _ => return Err(.TypeMismatch)
+            _ => return Err(jsonDecodeError(.TypeMismatch))
         }
     }
 
@@ -545,13 +638,13 @@ impl<A: Allocator + Copy> JsonValue<A> {
                     Some(integer) => return Ok(integer)
                     None => {
                         if value.isInteger() {
-                            return Err(.NumberOutOfRange)
+                            return Err(jsonDecodeError(.NumberOutOfRange))
                         }
-                        return Err(.TypeMismatch)
+                        return Err(jsonDecodeError(.TypeMismatch))
                     }
                 }
             }
-            _ => return Err(.TypeMismatch)
+            _ => return Err(jsonDecodeError(.TypeMismatch))
         }
     }
 
@@ -562,20 +655,20 @@ impl<A: Allocator + Copy> JsonValue<A> {
                     Some(integer) => return Ok(integer)
                     None => {
                         if value.isInteger() {
-                            return Err(.NumberOutOfRange)
+                            return Err(jsonDecodeError(.NumberOutOfRange))
                         }
-                        return Err(.TypeMismatch)
+                        return Err(jsonDecodeError(.TypeMismatch))
                     }
                 }
             }
-            _ => return Err(.TypeMismatch)
+            _ => return Err(jsonDecodeError(.TypeMismatch))
         }
     }
 
     pub fun intoF64(move self) -> Result<F64, JsonDecodeError> {
         match move self {
             JsonValue.Number(value) => return Ok(value.asF64())
-            _ => return Err(.TypeMismatch)
+            _ => return Err(jsonDecodeError(.TypeMismatch))
         }
     }
 
@@ -633,8 +726,17 @@ impl<A: Allocator + Copy> JsonValue<A> {
 
     /// Attempts to format this value with `options`, returning the sink error on failure.
     pub fun tryToJsonStringWith(self, options: WriteOptions) -> Result<String, JsonWriteError> {
-        var buffer = String.withCapacity(64)
-        var writer = JsonWriter::<String>.new(move buffer, options)
+        return self.tryToJsonStringWithIn(options, GlobalAllocator {})
+    }
+
+    /// Attempts to format this value into a [String] backed by `allocator`.
+    pub fun tryToJsonStringWithIn(
+        self,
+        options: WriteOptions,
+        move allocator: A,
+    ) -> Result<String<A>, JsonWriteError> {
+        var buffer = String::<A>.withCapacityIn(64, move allocator)
+        var writer = JsonWriter::<String<A>>.new(move buffer, options)
         self.writeJson(mut writer)?
         return writer.finish()
     }
@@ -848,493 +950,187 @@ fun writeCompactJson<A: Allocator + Copy, S: FormatSink>(
     }
 }
 
-view struct JsonParser<A: Allocator + Copy> {
+view struct JsonDomParser<A: Allocator + Copy> {
     input: Text
-    pos: USize
     options: ParseOptions
     allocator: A
-    depth: USize
+    lexer: JsonLexer
+    structure: JsonStructureParser
 }
 
-fun computePosition(input: Text, offset: USize) -> JsonPosition {
-    var line: USize = 1
-    var column: USize = 1
-    var i: USize = 0
-    let limit = if offset > input.len() { input.len() } else { offset }
-    while i < limit {
-        if input.byteAt(i) == 10 {
-            line += 1
-            column = 1
-        } else {
-            column += 1
-        }
-        i += 1
-    }
-    return JsonPosition { offset: offset, line: line, column: column }
-}
-
-fun hexDigit(byte: U8) -> Option<U32> {
-    if byte >= 48 && byte <= 57 {
-        return Some((byte - 48) as U32)
-    }
-    if byte >= 65 && byte <= 70 {
-        return Some(((byte - 65) + 10) as U32)
-    }
-    if byte >= 97 && byte <= 102 {
-        return Some(((byte - 97) + 10) as U32)
-    }
-    return None
-}
-
-impl<A: Allocator + Copy> JsonParser<A> {
-    fun errorAt(self, offset: USize, kind: JsonErrorKind) -> JsonError {
-        return JsonError { kind: kind, position: computePosition(self.input, offset) }
-    }
-
-    fun error(self, kind: JsonErrorKind) -> JsonError {
-        return self.errorAt(self.pos, kind)
-    }
-
-    fun peek(self) -> Option<U8> {
-        if self.pos >= self.input.len() {
-            return None
-        }
-        return Some(self.input.byteAt(self.pos))
-    }
-
-    fun skipWhitespace(mut self) {
-        let length = self.input.len()
-        while self.pos < length {
-            let byte = self.input.byteAt(self.pos)
-            if byte != 32 && byte != 9 && byte != 10 && byte != 13 {
-                break
-            }
-            self.pos += 1
-        }
-    }
-
-    fun skipBom(mut self) -> Result<Unit, JsonError> {
-        let length = self.input.len()
-        if length < 3 {
-            return Ok(())
-        }
-        if self.input.byteAt(0) == 0xEF && self.input.byteAt(1) == 0xBB && self.input.byteAt(2) == 0xBF {
-            if !self.options.allowBom {
-                return Err(self.errorAt(0, .UnexpectedByte))
-            }
-            self.pos = 3
-        }
-        return Ok(())
-    }
-
-    fun readHex4(mut self) -> Result<U32, JsonError> {
-        let length = self.input.len()
-        var value: U32 = 0
-        var count: USize = 0
-        while count < 4 {
-            if self.pos >= length {
-                return Err(self.error(.UnexpectedEnd))
-            }
-            let digit = match hexDigit(self.input.byteAt(self.pos)) {
-                Some(found) => found
-                None => return Err(self.error(.InvalidUnicodeEscape))
-            }
-            value = value * 16 + digit
-            self.pos += 1
-            count += 1
-        }
-        return Ok(value)
-    }
-
-    fun parseStringRaw(mut self) -> Result<String<A>, JsonError> {
-        let length = self.input.len()
-        if self.pos >= length || self.input.byteAt(self.pos) != 34 {
-            return Err(self.error(.InvalidEscape))
-        }
-        self.pos += 1
-        let allocator = self.allocator
-        var out = String::<A>.withCapacityIn(16, allocator)
-        var runStart = self.pos
+impl<A: Allocator + Copy> JsonDomParser<A> {
+    fun nextEvent(mut self) -> Result<Option<JsonEvent>, JsonError> {
         loop {
-            if self.pos >= length {
-                return Err(self.error(.UnexpectedEnd))
-            }
-            let byte = self.input.byteAt(self.pos)
-            if byte == 34 {
-                if self.pos > runStart {
-                    out.push(self.input.slice(runStart, self.pos))
+            match self.lexer.next()? {
+                None => {
+                    if self.structure.isComplete() {
+                        return Ok(None)
+                    }
+                    return Err(JsonError {
+                        kind: .UnexpectedEnd,
+                        position: self.lexer.position(),
+                    })
                 }
-                self.pos += 1
-                return Ok(move out)
-            }
-            if byte < 0x20 {
-                return Err(self.error(.UnescapedControl))
-            }
-            if byte == 92 {
-                if self.pos > runStart {
-                    out.push(self.input.slice(runStart, self.pos))
-                }
-                let escapeOffset = self.pos
-                self.pos += 1
-                if self.pos >= length {
-                    return Err(self.error(.UnexpectedEnd))
-                }
-                let escape = self.input.byteAt(self.pos)
-                self.pos += 1
-                if escape == 117 {
-                    let code = match self.readHex4() {
-                        Ok(value) => value
-                        Err(error) => return Err(error)
-                    }
-                    var scalar = code
-                    if code >= 0xD800 && code <= 0xDBFF {
-                        if self.pos + 1 >= length || self.input.byteAt(self.pos) != 92 ||
-                            self.input.byteAt(self.pos + 1) != 117 {
-                            return Err(self.error(.UnpairedSurrogate))
-                        }
-                        self.pos += 2
-                        let low = match self.readHex4() {
-                            Ok(value) => value
-                            Err(error) => return Err(error)
-                        }
-                        if low < 0xDC00 || low > 0xDFFF {
-                            return Err(self.error(.UnpairedSurrogate))
-                        }
-                        scalar = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                    } else if code >= 0xDC00 && code <= 0xDFFF {
-                        return Err(self.error(.UnpairedSurrogate))
-                    }
-                    match Char.fromU32(scalar) {
-                        Some(ch) => out.pushChar(ch)
-                        None => return Err(self.errorAt(escapeOffset, .InvalidUnicodeEscape))
-                    }
-                } else {
-                    var code: U32 = 0
-                    if escape == 34 {
-                        code = 34
-                    } else if escape == 92 {
-                        code = 92
-                    } else if escape == 47 {
-                        code = 47
-                    } else if escape == 98 {
-                        code = 8
-                    } else if escape == 102 {
-                        code = 12
-                    } else if escape == 110 {
-                        code = 10
-                    } else if escape == 114 {
-                        code = 13
-                    } else if escape == 116 {
-                        code = 9
-                    } else {
-                        return Err(self.errorAt(escapeOffset, .InvalidEscape))
-                    }
-                    match Char.fromU32(code) {
-                        Some(ch) => out.pushChar(ch)
-                        None => return Err(self.errorAt(escapeOffset, .InvalidEscape))
+                Some(token) => {
+                    match self.structure.feedToken(token)? {
+                        Some(event) => return Ok(Some(event)),
+                        None => {}
                     }
                 }
-                runStart = self.pos
-                continue
             }
-            self.pos += 1
         }
-        return Err(self.error(.UnexpectedEnd))
     }
 
-    fun parseNumberRaw(mut self) -> Result<JsonValue<A>, JsonError> {
-        let length = self.input.len()
-        let start = self.pos
-        if self.pos < length && self.input.byteAt(self.pos) == 45 {
-            self.pos += 1
+    fun nextEventOrEnd(mut self) -> Result<JsonEvent, JsonError> {
+        match self.nextEvent()? {
+            Some(event) => return Ok(event),
+            None => return Err(JsonError {
+                kind: .UnexpectedEnd,
+                position: self.lexer.position(),
+            }),
         }
-        if self.pos >= length {
-            return Err(self.errorAt(start, .InvalidNumber))
+    }
+
+    fun parseDecodedString(self, event: JsonEvent) -> Result<String<A>, JsonError> {
+        var out = String::<A>.withCapacityIn(event.raw.len(), self.allocator)
+        match decodeJsonString(event.raw, mut out) {
+            Ok(_) => return Ok(move out),
+            Err(_) => return Err(JsonError { kind: .InvalidEscape, position: event.position }),
         }
-        let first = self.input.byteAt(self.pos)
-        if first == 48 {
-            self.pos += 1
-            if self.pos < length {
-                let next = self.input.byteAt(self.pos)
-                if next >= 48 && next <= 57 {
-                    return Err(self.errorAt(start, .InvalidNumber))
-                }
-            }
-        } else if first >= 49 && first <= 57 {
-            while self.pos < length {
-                let next = self.input.byteAt(self.pos)
-                if next < 48 || next > 57 {
-                    break
-                }
-                self.pos += 1
-            }
-        } else {
-            return Err(self.errorAt(start, .InvalidNumber))
-        }
-        if self.pos < length && self.input.byteAt(self.pos) == 46 {
-            self.pos += 1
-            if self.pos >= length {
-                return Err(self.errorAt(start, .InvalidNumber))
-            }
-            let digit = self.input.byteAt(self.pos)
-            if digit < 48 || digit > 57 {
-                return Err(self.errorAt(start, .InvalidNumber))
-            }
-            while self.pos < length {
-                let next = self.input.byteAt(self.pos)
-                if next < 48 || next > 57 {
-                    break
-                }
-                self.pos += 1
-            }
-        }
-        if self.pos < length {
-            let exponent = self.input.byteAt(self.pos)
-            if exponent == 101 || exponent == 69 {
-                self.pos += 1
-                if self.pos < length {
-                    let sign = self.input.byteAt(self.pos)
-                    if sign == 43 || sign == 45 {
-                        self.pos += 1
-                    }
-                }
-                if self.pos >= length {
-                    return Err(self.errorAt(start, .InvalidNumber))
-                }
-                let digit = self.input.byteAt(self.pos)
-                if digit < 48 || digit > 57 {
-                    return Err(self.errorAt(start, .InvalidNumber))
-                }
-                while self.pos < length {
-                    let next = self.input.byteAt(self.pos)
-                    if next < 48 || next > 57 {
-                        break
-                    }
-                    self.pos += 1
-                }
-            }
-        }
-        let raw = self.input.slice(start, self.pos)
-        match JsonNumber.parse(raw) {
+    }
+
+    fun parseNumberEvent(self, event: JsonEvent) -> Result<JsonValue<A>, JsonError> {
+        match JsonNumber.parse(event.raw) {
             Ok(number) => return Ok(JsonValue.Number(number)),
-            Err(JsonNumberError.InvalidSyntax) => return Err(self.errorAt(start, .InvalidNumber)),
+            Err(JsonNumberError.InvalidSyntax) => {
+                return Err(JsonError { kind: .InvalidNumber, position: event.position })
+            }
             Err(JsonNumberError.OutOfRange) => {
                 if self.options.numberOverflow == .Approximate {
-                    match parseF64(raw) {
+                    match parseF64(event.raw) {
                         Ok(value) => {
                             match JsonNumber.fromF64(value) {
                                 Some(number) => return Ok(JsonValue.Number(number)),
-                                None => return Err(self.errorAt(start, .NumberOutOfRange))
+                                None => {}
                             }
                         }
-                        Err(_) => return Err(self.errorAt(start, .NumberOutOfRange))
+                        Err(_) => {}
                     }
                 }
-                return Err(self.errorAt(start, .NumberOutOfRange))
+                return Err(JsonError { kind: .NumberOutOfRange, position: event.position })
             }
         }
     }
 
-    fun parseLiteral(mut self, expected: Text) -> Result<Unit, JsonError> {
-        let expectedBytes = expected.asBytes()
-        let length = self.input.len()
-        let start = self.pos
-        if length -% self.pos < expectedBytes.len() {
-            return Err(self.error(.UnexpectedEnd))
-        }
-        var i: USize = 0
-        while i < expectedBytes.len() {
-            if self.input.byteAt(self.pos) != expectedBytes[i] {
-                return Err(self.errorAt(start, .LiteralMismatch))
-            }
-            self.pos += 1
-            i += 1
-        }
-        if self.pos < length {
-            let next = self.input.byteAt(self.pos)
-            let isDelimiter = next == 32 || next == 9 || next == 10 || next == 13 ||
-                next == 44 || next == 93 || next == 125
-            if !isDelimiter {
-                return Err(self.errorAt(start, .LiteralMismatch))
-            }
-        }
-        return Ok(())
-    }
-
-    fun parseArray(mut self) -> Result<JsonValue<A>, JsonError> {
-        let openOffset = self.pos
-        self.pos += 1
-        self.depth += 1
-        if self.depth > self.options.maxDepth {
-            return Err(self.errorAt(openOffset, .NestingTooDeep))
-        }
-        let allocator = self.allocator
-        var items = Vec::<JsonValue<A>, A>.withCapacityIn(4, allocator)
-        self.skipWhitespace()
-        match self.peek() {
-            Some(93) => {
-                self.pos += 1
-                self.depth -= 1
+    fun parseArrayValue(mut self) -> Result<JsonValue<A>, JsonError> {
+        var items = Vec::<JsonValue<A>, A>.withCapacityIn(4, self.allocator)
+        loop {
+            let event = self.nextEventOrEnd()?
+            if event.kind == .ArrayEnd {
                 return Ok(JsonValue.Array(move items))
             }
-            None => return Err(self.error(.UnexpectedEnd))
-            _ => {}
-        }
-        loop {
-            let value = self.parseValue()?
+            let value = self.parseValueEvent(event)?
             items.push(move value)
-            self.skipWhitespace()
-            match self.peek() {
-                Some(44) => {
-                    self.pos += 1
-                    self.skipWhitespace()
-                    match self.peek() {
-                        Some(93) => return Err(self.error(.UnexpectedByte))
-                        None => return Err(self.error(.UnexpectedEnd))
-                        _ => {}
-                    }
-                }
-                Some(93) => {
-                    self.pos += 1
-                    break
-                }
-                None => return Err(self.error(.UnexpectedEnd)),
-                _ => return Err(self.error(.ExpectedComma)),
-            }
         }
-        self.depth -= 1
-        return Ok(JsonValue.Array(move items))
     }
 
-    fun parseObject(mut self) -> Result<JsonValue<A>, JsonError> {
-        let openOffset = self.pos
-        self.pos += 1
-        self.depth += 1
-        if self.depth > self.options.maxDepth {
-            return Err(self.errorAt(openOffset, .NestingTooDeep))
-        }
-        let allocator = self.allocator
-        var object = JsonObject::<A>.withCapacityIn(4, allocator)
-        self.skipWhitespace()
-        match self.peek() {
-            Some(125) => {
-                self.pos += 1
-                self.depth -= 1
+    fun parseObjectValue(mut self) -> Result<JsonValue<A>, JsonError> {
+        var object = JsonObject::<A>.withCapacityIn(4, self.allocator)
+        loop {
+            let event = self.nextEventOrEnd()?
+            if event.kind == .ObjectEnd {
                 return Ok(JsonValue.Object(move object))
             }
-            None => return Err(self.error(.UnexpectedEnd))
-            _ => {}
-        }
-        loop {
-            self.skipWhitespace()
-            if self.peek().isNone() {
-                return Err(self.error(.UnexpectedEnd))
+            if event.kind != .Field {
+                return Err(JsonError { kind: .UnexpectedByte, position: event.position })
             }
-            if self.input.byteAt(self.pos) != 34 {
-                return Err(self.error(.ExpectedValue))
-            }
-            let keyOffset = self.pos
-            let key = self.parseStringRaw()?
-            self.skipWhitespace()
-            if self.peek().isNone() {
-                return Err(self.error(.UnexpectedEnd))
-            }
-            if self.input.byteAt(self.pos) != 58 {
-                return Err(self.error(.ExpectedColon))
-            }
-            self.pos += 1
+            let key = self.parseDecodedString(event)?
             if self.options.duplicateKeys == .Reject && object.containsKey(key.view()) {
-                return Err(self.errorAt(keyOffset, .DuplicateKey))
+                return Err(JsonError { kind: .DuplicateKey, position: event.position })
             }
-            let value = self.parseValue()?
-            if self.options.duplicateKeys == .FirstWins {
-                if !object.containsKey(key.view()) {
-                    let _ = object.insert(move key, move value)
-                }
+            let valueEvent = self.nextEventOrEnd()?
+            let value = self.parseValueEvent(valueEvent)?
+            if self.options.duplicateKeys == .FirstWins && object.containsKey(key.view()) {
+                let _ = key
+                let _ = value
             } else {
                 let _ = object.insert(move key, move value)
             }
-            self.skipWhitespace()
-            match self.peek() {
-                Some(44) => {
-                    self.pos += 1
-                    self.skipWhitespace()
-                    match self.peek() {
-                        Some(125) => return Err(self.error(.UnexpectedByte))
-                        None => return Err(self.error(.UnexpectedEnd))
-                        _ => {}
-                    }
-                }
-                Some(125) => {
-                    self.pos += 1
-                    break
-                }
-                None => return Err(self.error(.UnexpectedEnd)),
-                _ => return Err(self.error(.ExpectedComma)),
-            }
         }
-        self.depth -= 1
-        return Ok(JsonValue.Object(move object))
     }
 
-    fun parseValue(mut self) -> Result<JsonValue<A>, JsonError> {
-        self.skipWhitespace()
-        let byte = match self.peek() {
-            Some(value) => value
-            None => return Err(self.error(.UnexpectedEnd))
-        }
-        if byte == 123 {
-            return self.parseObject()
-        }
-        if byte == 91 {
-            return self.parseArray()
-        }
-        if byte == 34 {
-            let text = self.parseStringRaw()?
-            return Ok(JsonValue.String(move text))
-        }
-        if byte == 116 {
-            self.parseLiteral("true")?
-            return Ok(JsonValue.Bool(true))
-        }
-        if byte == 102 {
-            self.parseLiteral("false")?
-            return Ok(JsonValue.Bool(false))
-        }
-        if byte == 110 {
-            self.parseLiteral("null")?
+    fun parseValueEvent(mut self, event: JsonEvent) -> Result<JsonValue<A>, JsonError> {
+        if event.kind == .Null {
             return Ok(JsonValue.Null)
         }
-        if byte == 45 || (byte >= 48 && byte <= 57) {
-            return self.parseNumberRaw()
+        if event.kind == .Bool {
+            return Ok(JsonValue.Bool(event.boolValue))
         }
-        return Err(self.error(.UnexpectedByte))
+        if event.kind == .Number {
+            return self.parseNumberEvent(event)
+        }
+        if event.kind == .String {
+            let text = self.parseDecodedString(event)?
+            return Ok(JsonValue.String(move text))
+        }
+        if event.kind == .ArrayStart {
+            return self.parseArrayValue()
+        }
+        if event.kind == .ObjectStart {
+            return self.parseObjectValue()
+        }
+        return Err(JsonError { kind: .UnexpectedByte, position: event.position })
     }
 
     fun parseDocument(mut self) -> Result<JsonValue<A>, JsonError> {
-        self.skipBom()?
-        self.skipWhitespace()
-        if self.peek().isNone() {
-            return Err(self.error(.UnexpectedEnd))
+        let first = self.nextEventOrEnd()?
+        let value = self.parseValueEvent(first)?
+        match self.nextEvent()? {
+            None => return Ok(move value),
+            Some(extra) => {
+                return Err(JsonError { kind: .TrailingData, position: extra.position })
+            }
         }
-        let value = self.parseValue()?
-        self.skipWhitespace()
-        if self.pos < self.input.len() {
-            return Err(self.error(.TrailingData))
-        }
-        return Ok(move value)
     }
 
     fun parsePrefix(mut self) -> Result<(JsonValue<A>, USize), JsonError> {
-        self.skipBom()?
-        self.skipWhitespace()
-        if self.peek().isNone() {
-            return Err(self.error(.UnexpectedEnd))
-        }
-        let value = self.parseValue()?
-        let consumed = self.pos
+        let first = self.nextEventOrEnd()?
+        let value = self.parseValueEvent(first)?
+        let consumed = self.structure.rootEnd()
         return Ok((move value, consumed))
     }
+}
+
+fun makeDomParser<A: Allocator + Copy>(
+    input: Text,
+    options: ParseOptions,
+    allocator: A,
+) -> Result<JsonDomParser<A>, JsonError> {
+    if input.len() >= 3 && input.byteAt(0) == 0xEF && input.byteAt(1) == 0xBB &&
+        input.byteAt(2) == 0xBF {
+        if !options.allowBom {
+            return Err(JsonError {
+                kind: .UnexpectedByte,
+                position: JsonPosition { offset: 0, line: 1, column: 1 },
+            })
+        }
+        let lexer = JsonLexer.newAt(input, 3, JsonPosition { offset: 3, line: 1, column: 1 })
+        return Ok(JsonDomParser::<A> {
+            input: input,
+            options: options,
+            allocator: allocator,
+            lexer: move lexer,
+            structure: JsonStructureParser.new(options.maxDepth),
+        })
+    }
+    let lexer = JsonLexer.new(input)
+    return Ok(JsonDomParser::<A> {
+        input: input,
+        options: options,
+        allocator: allocator,
+        lexer: move lexer,
+        structure: JsonStructureParser.new(options.maxDepth),
+    })
 }
 
 /// Parses one complete JSON document using default options.
@@ -1353,12 +1149,9 @@ pub fun parseJsonIn<A: Allocator + Copy>(
     options: ParseOptions,
     allocator: A,
 ) -> Result<JsonValue<A>, JsonError> {
-    var parser = JsonParser::<A> {
-        input: text,
-        pos: 0,
-        options: options,
-        allocator: allocator,
-        depth: 0,
+    var parser = match makeDomParser::<A>(text, options, allocator) {
+        Ok(value) => move value,
+        Err(error) => return Err(move error),
     }
     return parser.parseDocument()
 }
@@ -1393,12 +1186,9 @@ pub fun parseJsonBytesWith(bytes: Bytes, options: ParseOptions) -> Result<JsonVa
 /// Parses one JSON value from the start of `text`, returning the value and the
 /// byte offset immediately after it (trailing bytes are not inspected).
 pub fun parseJsonPrefix(text: Text, options: ParseOptions) -> Result<(JsonValue, USize), JsonError> {
-    var parser = JsonParser::<GlobalAllocator> {
-        input: text,
-        pos: 0,
-        options: options,
-        allocator: GlobalAllocator {},
-        depth: 0,
+    var parser = match makeDomParser::<GlobalAllocator>(text, options, GlobalAllocator {}) {
+        Ok(value) => move value,
+        Err(error) => return Err(move error),
     }
     return parser.parsePrefix()
 }
@@ -1529,10 +1319,21 @@ impl JsonDecode for String {
     }
 }
 
+
+
 /// Formats an encodable value into a new [String] using `options`.
 pub fun encodeJsonString<E: JsonEncode>(value: E, options: WriteOptions) -> Result<String, JsonWriteError> {
-    var buffer = String.withCapacity(64)
-    var writer = JsonWriter::<String>.new(move buffer, options)
+    return encodeJsonStringIn::<GlobalAllocator, E>(value, options, GlobalAllocator {})
+}
+
+/// Formats an encodable value into a [String] backed by `allocator`.
+pub fun encodeJsonStringIn<A: Allocator + Copy, E: JsonEncode>(
+    value: E,
+    options: WriteOptions,
+    move allocator: A,
+) -> Result<String<A>, JsonWriteError> {
+    var buffer = String::<A>.withCapacityIn(64, move allocator)
+    var writer = JsonWriter::<String<A>>.new(move buffer, options)
     value.encodeJson(mut writer)?
     return writer.finish()
 }
@@ -1720,48 +1521,178 @@ impl<A: Allocator + Copy> JsonTextWriter<A> {
         self.null()
     }
 
-    /// Writes a JSON array of strings.
-    pub fun stringArray(mut self, values: Vec<String>) {
+    /// Writes a JSON array of borrowed strings.
+    pub fun stringSlice(mut self, values: Slice<Text>) {
         self.beginArray()
-        for i in 0..values.len() {
-            self.string(values.at(i).view())
+        var i: USize = 0
+        while i < values.len() {
+            self.string(values.at(i))
+            i += 1
         }
         self.endArray()
     }
 
-    /// Writes a field with a JSON array of strings.
-    pub fun putStringArray(mut self, name: Text, values: Vec<String>) {
+    /// Writes a field with a JSON array of borrowed strings.
+    pub fun putStringSlice(mut self, name: Text, values: Slice<Text>) {
+        self.field(name)
+        self.stringSlice(values)
+    }
+
+    /// Writes a JSON array of owned strings from any allocator.
+    pub fun stringArray<B: Allocator + Copy>(mut self, values: Vec<String<B>, B>) {
+        self.beginArray()
+        var i: USize = 0
+        while i < values.len() {
+            self.string(values.at(i).view())
+            i += 1
+        }
+        self.endArray()
+    }
+
+    /// Writes a field with a JSON array of owned strings from any allocator.
+    pub fun putStringArray<B: Allocator + Copy>(mut self, name: Text, values: Vec<String<B>, B>) {
         self.field(name)
         self.stringArray(values)
     }
 }
 
 /// Field-consuming helper for decoding object-shaped JSON into typed values.
+///
+/// Error paths are allocated only on failure; nested decoders extend the path with
+/// `.field` and array decoding uses `[index]`.
 pub struct JsonDecoder<A: Allocator + Copy = GlobalAllocator> {
     object: JsonObject<A>
+    path: String
 }
 
 impl<A: Allocator + Copy> JsonDecoder<A> {
-    /// Creates a decoder over `object`.
-    @Pure @NoAlloc @NoPanic @Total
+    /// Creates a decoder over `object` at the root path.
     pub fun new(move object: JsonObject<A>) -> JsonDecoder<A> {
-        return JsonDecoder::<A> { object: move object }
+        return JsonDecoder::<A> { object: move object, path: String.empty() }
     }
 
-    /// Consumes an object value into a decoder.
+    /// Consumes an object value into a decoder at the root path.
     pub fun fromValue(move value: JsonValue<A>) -> Result<JsonDecoder<A>, JsonDecodeError> {
+        return JsonDecoder::<A>.fromValueAt(move value, String.empty())
+    }
+
+    /// Consumes an object value into a decoder at `path`.
+    pub fun fromValueAt(
+        move value: JsonValue<A>,
+        move path: String,
+    ) -> Result<JsonDecoder<A>, JsonDecodeError> {
         match move value {
-            JsonValue.Object(object) => return Ok(JsonDecoder::<A>.new(move object)),
-            _ => return Err(.TypeMismatch)
+            JsonValue.Object(object) => return Ok(JsonDecoder::<A> {
+                object: move object,
+                path: move path,
+            }),
+            _ => return Err(JsonDecodeError { kind: .TypeMismatch, path: move path }),
         }
     }
 
-    /// Removes and returns the value for `key`, or reports `MissingField`.
+    fun fieldPath(self, key: Text) -> String {
+        return appendJsonFieldPath(self.path.view(), key)
+    }
+
+    /// Removes and returns the value for `key`, or reports `MissingField` with path.
     pub fun take(mut self, key: Text) -> Result<JsonValue<A>, JsonDecodeError> {
         match self.object.remove(key) {
-            Some(value) => return Ok(move value)
-            None => return Err(.MissingField)
+            Some(value) => return Ok(move value),
+            None => {
+                let path = self.fieldPath(key)
+                return Err(JsonDecodeError { kind: .MissingField, path: move path })
+            }
         }
+    }
+
+    /// Removes the value for `key` and converts it to `I64` with field path context.
+    pub fun takeI64(mut self, key: Text) -> Result<I64, JsonDecodeError> {
+        let fieldPath = self.fieldPath(key)
+        let value = match self.object.remove(key) {
+            Some(value) => move value,
+            None => return Err(JsonDecodeError { kind: .MissingField, path: move fieldPath }),
+        }
+        match value.intoI64() {
+            Ok(decoded) => return Ok(decoded),
+            Err(error) => return Err(JsonDecodeError { kind: error.kind, path: move fieldPath }),
+        }
+    }
+
+    /// Removes the value for `key` and converts it to `U64` with field path context.
+    pub fun takeU64(mut self, key: Text) -> Result<U64, JsonDecodeError> {
+        let fieldPath = self.fieldPath(key)
+        let value = match self.object.remove(key) {
+            Some(value) => move value,
+            None => return Err(JsonDecodeError { kind: .MissingField, path: move fieldPath }),
+        }
+        match value.intoU64() {
+            Ok(decoded) => return Ok(decoded),
+            Err(error) => return Err(JsonDecodeError { kind: error.kind, path: move fieldPath }),
+        }
+    }
+
+    /// Removes the value for `key` and converts it to `F64` with field path context.
+    pub fun takeF64(mut self, key: Text) -> Result<F64, JsonDecodeError> {
+        let fieldPath = self.fieldPath(key)
+        let value = match self.object.remove(key) {
+            Some(value) => move value,
+            None => return Err(JsonDecodeError { kind: .MissingField, path: move fieldPath }),
+        }
+        match value.intoF64() {
+            Ok(decoded) => return Ok(decoded),
+            Err(error) => return Err(JsonDecodeError { kind: error.kind, path: move fieldPath }),
+        }
+    }
+
+    /// Removes the value for `key` and converts it to `Bool` with field path context.
+    pub fun takeBool(mut self, key: Text) -> Result<Bool, JsonDecodeError> {
+        let fieldPath = self.fieldPath(key)
+        let value = match self.object.remove(key) {
+            Some(value) => move value,
+            None => return Err(JsonDecodeError { kind: .MissingField, path: move fieldPath }),
+        }
+        match value.intoBool() {
+            Ok(decoded) => return Ok(decoded),
+            Err(error) => return Err(JsonDecodeError { kind: error.kind, path: move fieldPath }),
+        }
+    }
+
+    /// Removes the value for `key` and converts it to `String` with field path context.
+    pub fun takeString(mut self, key: Text) -> Result<String<A>, JsonDecodeError> {
+        let fieldPath = self.fieldPath(key)
+        let value = match self.object.remove(key) {
+            Some(value) => move value,
+            None => return Err(JsonDecodeError { kind: .MissingField, path: move fieldPath }),
+        }
+        match value.intoString() {
+            Ok(decoded) => return Ok(move decoded),
+            Err(error) => return Err(JsonDecodeError { kind: error.kind, path: move fieldPath }),
+        }
+    }
+
+    /// Removes the array value for `key` and returns an indexed array decoder.
+    pub fun takeArrayDecoder(mut self, key: Text) -> Result<JsonArrayDecoder<A>, JsonDecodeError> {
+        let fieldPath = self.fieldPath(key)
+        let value = match self.object.remove(key) {
+            Some(value) => move value,
+            None => return Err(JsonDecodeError { kind: .MissingField, path: move fieldPath }),
+        }
+        return JsonArrayDecoder::<A>.fromValueAt(move value, move fieldPath)
+    }
+
+    /// Removes and returns a nested object decoder whose path includes `key`.
+    pub fun takeDecoder(mut self, key: Text) -> Result<JsonDecoder<A>, JsonDecodeError> {
+        let fieldPath = self.fieldPath(key)
+        let value = match self.object.remove(key) {
+            Some(value) => move value,
+            None => {
+                return Err(JsonDecodeError {
+                    kind: .MissingField,
+                    path: move fieldPath,
+                })
+            }
+        }
+        return JsonDecoder::<A>.fromValueAt(move value, move fieldPath)
     }
 
     /// Removes and returns the value for `key` when present.
@@ -1770,11 +1701,99 @@ impl<A: Allocator + Copy> JsonDecoder<A> {
     }
 
     /// Succeeds only after all members have been consumed.
-    @Pure @NoAlloc @NoPanic @Total
     pub fun finish(self) -> Result<Unit, JsonDecodeError> {
         if !self.object.isEmpty() {
-            return Err(.UnknownField)
+            let path = self.fieldPath(self.object.keyAt(0))
+            return Err(JsonDecodeError { kind: .UnknownField, path: move path })
         }
         return Ok(())
+    }
+}
+
+/// Sequential decoder for JSON arrays with `[index]` error paths.
+pub struct JsonArrayDecoder<A: Allocator + Copy = GlobalAllocator> {
+    items: Vec<JsonValue<A>, A>
+    remaining: USize
+    nextIndex: USize
+    path: String
+}
+
+impl<A: Allocator + Copy> JsonArrayDecoder<A> {
+    /// Creates an array decoder at `path` from an owned JSON value.
+    pub fun fromValueAt(move value: JsonValue<A>, move path: String) -> Result<JsonArrayDecoder<A>, JsonDecodeError> {
+        match move value {
+            JsonValue.Array(items) => {
+                var source = move items
+                var count = source.len()
+                var reversed = Vec::<JsonValue<A>, A>.withCapacityIn(count, source.copyAllocator())
+                while source.len() > 0 {
+                    match source.pop() {
+                        Some(item) => reversed.push(move item)
+                        None => break
+                    }
+                }
+                return Ok(JsonArrayDecoder::<A> {
+                    items: move reversed,
+                    remaining: count,
+                    nextIndex: 0,
+                    path: move path,
+                })
+            }
+            _ => return Err(JsonDecodeError { kind: .TypeMismatch, path: move path }),
+        }
+    }
+
+    /// Creates an array decoder at the root path.
+    pub fun fromValue(move value: JsonValue<A>) -> Result<JsonArrayDecoder<A>, JsonDecodeError> {
+        return JsonArrayDecoder::<A>.fromValueAt(move value, String.empty())
+    }
+
+    fun elementPath(self) -> String {
+        return appendJsonIndexPath(self.path.view(), self.nextIndex)
+    }
+
+    fun popElement(mut self) -> Result<JsonValue<A>, JsonDecodeError> {
+        if self.remaining == 0 {
+            let path = appendJsonIndexPath(self.path.view(), self.nextIndex)
+            return Err(JsonDecodeError { kind: .MissingField, path: move path })
+        }
+        match self.items.pop() {
+            Some(value) => {
+                self.remaining -= 1
+                self.nextIndex += 1
+                return Ok(move value)
+            }
+            None => {
+                let path = appendJsonIndexPath(self.path.view(), self.nextIndex)
+                return Err(JsonDecodeError { kind: .MissingField, path: move path })
+            }
+        }
+    }
+
+    /// Removes the next element and decodes it as `I64`.
+    pub fun takeI64(mut self) -> Result<I64, JsonDecodeError> {
+        let path = self.elementPath()
+        let value = self.popElement()?
+        match value.intoI64() {
+            Ok(decoded) => return Ok(decoded),
+            Err(error) => return Err(JsonDecodeError { kind: error.kind, path: move path }),
+        }
+    }
+
+    /// Removes the next element and decodes it as `String`.
+    pub fun takeString(mut self) -> Result<String<A>, JsonDecodeError> {
+        let path = self.elementPath()
+        let value = self.popElement()?
+        match value.intoString() {
+            Ok(decoded) => return Ok(move decoded),
+            Err(error) => return Err(JsonDecodeError { kind: error.kind, path: move path }),
+        }
+    }
+
+    /// Removes the next element as a nested object decoder.
+    pub fun takeDecoder(mut self) -> Result<JsonDecoder<A>, JsonDecodeError> {
+        let path = self.elementPath()
+        let value = self.popElement()?
+        return JsonDecoder::<A>.fromValueAt(move value, move path)
     }
 }
