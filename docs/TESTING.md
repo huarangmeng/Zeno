@@ -29,6 +29,7 @@
 
 - `example` 块仍是唯一测试声明；`expect expr` 是零依赖主断言，`expr` 必须为 `Bool`，失败由编译器写入带行号的消息。
 - `std.test`（`lib/zeno/std/src/test.zn`，纯 Zeno、hosted、无新增运行时 ABI）提供可选富断言：`assertEq<T: Eq + Debug>`、`assertNe<T: Eq + Debug>`、`assertTrue`、`assertFalse`、`assertApproxEq(F64, F64, epsilon)`、`fail(message)`。通过路径只比较不分配，仅失败时经 `Debug` 格式化 `actual`/`expected` 后 panic。
+- 现有 `core`/`alloc`/`std`/`runtime` 黑盒测试已迁移为 `expect` 与 `std.test` 混合使用：可打印值比较优先使用 `assertEq`/`assertNe`，复杂布尔条件保留带确切行号的 `expect`。核心错误/策略/JSON 枚举、`Option<T>`、`Result<T, E>`、`Slice<T>` 及 `std` 错误/状态/时间类型提供显式 `Debug` 实现；`core/tests/format.zn`、`core/tests/optionResult.zn`、`alloc/tests/format.zn` 与扩充后的 `std/tests/test.zn` 覆盖基础库格式化、组合子与断言行为。
 - 断言函数不拥有测试运行器；测试发现、选择、构建、执行和报告均由 `zeno test` 内建驱动完成，不需要用户编写 `main`、注册测试或携带测试上下文参数。
 
 ### 报告

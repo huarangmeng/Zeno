@@ -40,6 +40,7 @@
 - 不要在 `tests/spec/package-fail/<case>/` 子目录中放入无关文档文件，因为驱动会扫描 `<case>/` 内全部文件提取 `expected-error` 标记。
 - `context-query` 与 `patch-preview` 用例目录包含 `case.json`，可用 `{case}` 占位符引用当前夹具目录；`unchanged` 列出的文件在步骤前后必须保持字节不变。
 - 所有 `tests/spec/` 用例在 `zeno2` 与 `zeno3` 间的 JSON 诊断 stdout 必须**字节级完全一致**。
+- 包级黑盒测试（`lib/zeno/*/tests/`、`runtime/tests/`）统一采用 `expect` + `std.test` 混合断言：相等/不等值比较用 `assertEq`/`assertNe`，复杂布尔条件保留 `expect`；新增基础库覆盖位于 `core/tests/format.zn`、`core/tests/optionResult.zn`、`alloc/tests/format.zn` 与 `std/tests/test.zn`。
 
 ## 2. `tests/runtime/` ABI 门禁与头文件机制
 
