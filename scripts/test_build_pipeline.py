@@ -481,19 +481,16 @@ def mutex_payload_oom(zeno, root):
         manifest.write_text(template.replace('[oom]\nstrategy = "abort"', config))
         output = pkg / f"{strategy}.ll"
         run([zeno, "build", pkg, "--emit", "llvm-ir", "-o", output])
-        failure = re.search(
-            r"%payload = call ptr @runtime\.alloc\.allocate\(i64 8, i64 8\)\n"
-            r"  %missing = icmp eq ptr %payload, null\n"
-            r"  br i1 %missing, label %oom, label %init\noom:\n"
-            r"(?P<cleanup>.*?)\n  unreachable\ninit:",
-            output.read_text(), re.S,
-        )
-        assert failure, output
-        body = failure["cleanup"]
-        release = "call i32 @runtime.sync.mutexDestroy(ptr %mh)"
+        ir = output.read_text()
+        fn_match = re.search(r"define[^\n]*@zeno_std_sync_Mutex_new_[0-9a-f]+\([^\n]*", ir)
+        assert fn_match, output
+        fn_start = fn_match.start()
+        fn_end = ir.index("\n}\n", fn_start)
+        body = ir[fn_start:fn_end]
+        assert "call i32 @runtime.sync.mutexCreate(ptr " in body, body
+        assert "call ptr @runtime.alloc.allocate(" in body, body
+        release = "call i32 @runtime.sync.mutexDestroy(ptr "
         assert release in body and target in body and body.index(release) < body.index(target), body
-        if strategy in ("abort", "handler"):
-            assert "{ i64 8, i64 8 }" in body, body
 
 
 def mutex_try_new_recovery(zeno, root):
@@ -519,17 +516,32 @@ def mutex_try_new_recovery(zeno, root):
     ir_path = root / "mutexRecovery.ll"
     run([zeno, "build", source, "--emit", "llvm-ir", "-o", ir_path])
     ir = ir_path.read_text()
-    create = "%cr = call i32 @runtime.sync.mutexCreate(ptr %mp)"
-    allocate = r"%payload = call ptr @runtime\.alloc\.allocate\(i64 \d+, i64 \d+\)"
-    destroy = "%destroyed = call i32 @runtime.sync.mutexDestroy(ptr %mh)"
-    assert ir.count(create) == ir.count(destroy) == len(re.findall(allocate, ir)) == 1
+    fn_match = re.search(r"define[^\n]*@zeno_std_sync_Mutex_tryNew_[0-9a-f]+\([^\n]*", ir)
+    assert fn_match, ir
+    fn_start = fn_match.start()
+    fn_end = ir.index("\n}\n", fn_start)
+    fn_body = ir[fn_start:fn_end]
+    create = re.search(r"%\w+ = call i32 @runtime\.sync\.mutexCreate\(ptr %[\w.]+\)", fn_body)
+    allocate = re.search(r"%\w+ = call ptr @runtime\.alloc\.allocate\([^)]*\)", fn_body)
+    destroy = re.search(r"%\w+ = call i32 @runtime\.sync\.mutexDestroy\(ptr %[\w.]+\)", fn_body)
+    assert create and allocate and destroy, fn_body
+    assert len(re.findall(r"@runtime\.sync\.mutexCreate\(", fn_body)) == 1
+    assert len(re.findall(r"@runtime\.alloc\.allocate\(", fn_body)) == 1
+    assert len(re.findall(r"@runtime\.sync\.mutexDestroy\(", fn_body)) == 1
     runtime = os.environ.get("ZENO_RUNTIME_LIB") or next(
         path for path in (zeno.parent / "libzeno-runtime.a", ROOT / "out/bootstrap/libzeno-runtime.a")
         if path.is_file()
     )
     clang = os.environ.get("ZENO_LLVM_CLANG", "clang")
-    # Count successful native destroys through the shim while leaving other allocations alone.
-    observed = ir.replace(destroy, "%destroyed = call i32 @test_mutex_destroy(ptr %mh)") + r'''
+    destroy_call = destroy.group(0)
+    destroy_result = destroy_call.split(" = ", 1)[0]
+    destroy_arg = re.search(r"ptr (%[\w.]+)\)$", destroy_call).group(1)
+    # Count successful native destroys through the migrated implementation while leaving other allocations alone.
+    observed = ir.replace(
+        destroy_call,
+        f"{destroy_result} = call i32 @test_mutex_destroy(ptr {destroy_arg})",
+        1,
+    ) + r'''
 @test_released = private constant [9 x i8] c"released\00"
 declare i32 @puts(ptr)
 define internal i32 @test_mutex_destroy(ptr %handle) {
@@ -544,9 +556,13 @@ done:
   ret i32 %status
 }
 '''
+    create_call = create.group(0)
+    create_result = create_call.split(" = ", 1)[0]
+    allocate_call = allocate.group(0)
+    allocate_result = allocate_call.split(" = ", 1)[0]
     for name, injected, output in (
-        ("host", observed.replace(create, "%cr = add i32 2, 0"), ""),
-        ("payload", re.sub(allocate, "%payload = freeze ptr null", observed), "released\n"),
+        ("host", observed.replace(create_call, f"{create_result} = add i32 2, 0", 1), ""),
+        ("payload", observed.replace(allocate_call, f"{allocate_result} = freeze ptr null", 1), "released\n"),
     ):
         ir_path.write_text(injected)
         exe = root / f"mutex-failure-{name}"

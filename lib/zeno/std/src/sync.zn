@@ -9,25 +9,27 @@
 //! MutexGuard.unlock(move guard)
 //! ```
 
-use core.alloc.GlobalAllocator
+use core.alloc.{GlobalAllocator, Layout}
 use core.ffi.{CFunction, CPointer}
-use core.raw.nullPtr
+use core.mem.{alignOf, sizeOf}
+use core.panic.oom
+use core.raw.{isNull, nullPtr, ptrAddr, ptrFromAddr, ptrWrite, trapNow}
 
 /// Mutual-exclusion lock protecting `T`.
 ///
 /// Implements `Sync` whenever `T: Send`, allowing shared ownership across threads via
 /// [alloc.shared.Shared].
 pub struct Mutex<T> {
-    // The backing storage is initialized by Mutex.new.
-    reserved: Unit
+    handle: CPointer<U8>
+    payload: CPointer<T>
 }
 
 /// Lexical lock guard auto-projecting to the protected `.value` (read-only on `let`, mutable on `var`).
 ///
 /// Automatically unlocks on scope exit; cannot escape its scope or be held across `await`.
 pub view struct MutexGuard<T> {
-    // Only lock operations can produce a guard with a live mutex.
-    reserved: Unit
+    handle: CPointer<U8>
+    payload: CPointer<T>
 }
 
 /// Lock-free atomic integer wrapper.
@@ -35,35 +37,120 @@ pub struct Atomic<T> {
     reserved: Unit
 }
 
+@Export("runtime.alloc.allocate") @May(Alloc) @NoPanic
+trust extern "C" fun hostMutexAlloc(size: USize, align: USize) -> CPointer<U8>
+
+@Export("runtime.alloc.deallocate") @May(State) @NoPanic
+trust extern "C" fun hostMutexDealloc(pointer: CPointer<U8>, size: USize, align: USize)
+
+@Export("runtime.sync.mutexCreate") @May(Alloc, State) @NoPanic @NoBlock
+trust extern "C" fun hostMutexCreate(mut outHandle: CPointer<U8>) -> I32
+
+@Export("runtime.sync.mutexDestroy") @May(State) @NoAlloc @NoPanic @NoBlock
+trust extern "C" fun hostMutexDestroy(handle: CPointer<U8>) -> I32
+
+@Export("runtime.sync.mutexLock") @May(Sync, State, Block) @NoAlloc @NoPanic
+trust extern "C" fun hostMutexLock(handle: CPointer<U8>) -> I32
+
+@Export("runtime.sync.mutexTryLock") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+trust extern "C" fun hostMutexTryLock(handle: CPointer<U8>) -> I32
+
+@Export("runtime.sync.mutexUnlock") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+trust extern "C" fun hostMutexUnlock(handle: CPointer<U8>) -> I32
+
+fun mutexPayloadSize<T>() -> USize {
+    let size = sizeOf::<T>()
+    if size == 0 {
+        return 1
+    }
+    return size
+}
+
 impl<T> Mutex<T> {
     /// Creates a new unlocked mutex protecting `value`.
     /// Failure to allocate storage for `value` uses the package OOM strategy.
     /// Failure to create the host mutex terminates the program. Use [Mutex.tryNew] to recover.
-    @May(Alloc, State)
-    pub fun new(move value: T) -> Mutex<T>
+    pub fun new(move value: T) -> Mutex<T> {
+        var handle = nullPtr::<U8>()
+        var status: I32 = 0
+        trust { status = hostMutexCreate(mut handle) }
+        if status != 0 || isNull::<U8>(handle) {
+            trust { trapNow() }
+        }
+        let layout = Layout { size: mutexPayloadSize::<T>(), align: alignOf::<T>() }
+        let payloadRaw: CPointer<U8> = trust { hostMutexAlloc(layout.size, layout.align) }
+        if isNull::<U8>(payloadRaw) {
+            trust { let _ = hostMutexDestroy(handle) }
+            oom(layout)
+        }
+        let payload: CPointer<T> = trust { ptrFromAddr::<T>(ptrAddr::<U8>(payloadRaw)) }
+        trust { ptrWrite::<T>(payload, move value) }
+        return Mutex { handle: handle, payload: payload }
+    }
 
     /// Creates an unlocked mutex or returns the original value unchanged on failure.
     /// Reports both host creation failure and payload allocation failure as `Err(value)`.
-    @May(Alloc, State) @NoPanic
-    pub fun tryNew(move value: T) -> Result<Mutex<T>, T>
+    @NoPanic
+    pub fun tryNew(move value: T) -> Result<Mutex<T>, T> {
+        var handle = nullPtr::<U8>()
+        var status: I32 = 0
+        trust { status = hostMutexCreate(mut handle) }
+        if status != 0 || isNull::<U8>(handle) {
+            return Err(move value)
+        }
+        let layout = Layout { size: mutexPayloadSize::<T>(), align: alignOf::<T>() }
+        let payloadRaw: CPointer<U8> = trust { hostMutexAlloc(layout.size, layout.align) }
+        if isNull::<U8>(payloadRaw) {
+            trust { let _ = hostMutexDestroy(handle) }
+            return Err(move value)
+        }
+        let payload: CPointer<T> = trust { ptrFromAddr::<T>(ptrAddr::<U8>(payloadRaw)) }
+        trust { ptrWrite::<T>(payload, move value) }
+        return Ok(Mutex { handle: handle, payload: payload })
+    }
 
     /// Blocks until the lock is acquired and returns a [MutexGuard].
-    @May(Sync, State, Block)
-    pub fun lock(self) -> MutexGuard<T>
+    pub fun lock(self) -> MutexGuard<T> {
+        var status: I32 = 0
+        trust { status = hostMutexLock(self.handle) }
+        if status != 0 {
+            trust { trapNow() }
+        }
+        return MutexGuard { handle: self.handle, payload: self.payload }
+    }
 
     /// Attempts to acquire the lock without blocking; returns `None` if already held.
     /// An unexpected host failure terminates the program.
-    @May(Sync, State) @NoBlock
-    pub fun tryLock(self) -> Option<MutexGuard<T>>
+    @NoBlock
+    pub fun tryLock(self) -> Option<MutexGuard<T>> {
+        var status: I32 = 0
+        trust { status = hostMutexTryLock(self.handle) }
+        if status == 3 {
+            return None
+        }
+        if status != 0 {
+            trust { trapNow() }
+        }
+        return Some(MutexGuard { handle: self.handle, payload: self.payload })
+    }
 }
 
 impl<T> MutexGuard<T> {
     /// Releases the lock early by consuming `guard`.
-    @May(Sync, State) @NoPanic @NoAlloc
-    pub fun unlock(move guard: MutexGuard<T>)
+    @NoPanic @NoAlloc
+    pub fun unlock(move guard: MutexGuard<T>) {
+        let MutexGuard { handle, payload: _ } = move guard
+        var status: I32 = 0
+        trust { status = hostMutexUnlock(handle) }
+        if status != 0 {
+            trust { trapNow() }
+        }
+    }
 
     @Pure @NoAlloc @NoPanic @NoBlock @Total
-    fun nativeMutex(self) -> CPointer<U8>
+    fun nativeMutex(self) -> CPointer<U8> {
+        return self.handle
+    }
 }
 
 trust impl<T: Send> Sync for Mutex<T> {}

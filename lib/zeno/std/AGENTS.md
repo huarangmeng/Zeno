@@ -14,8 +14,8 @@
 | `src/env.zn` | 标准库实现 + C ABI | `args`/`var`/`currentDir` 复用运行时宿主调用，在库内处理 UTF-8 与缓冲区所有权 |
 | `src/process.zn` | 标准库实现 + C ABI | `Command` 拥有参数、工作目录与环境覆盖，通过 `runtime.proc.run` 执行；`processId` 调用 `runtime.proc.processId`，`exit` 调用 `runtime.proc.exit` |
 | `src/time.zn` | 标准库实现 + C ABI | `Duration` 在库内计算，`Instant` 和 `SystemTime` 分别调用运行时单调时钟和墙钟 |
-| `src/thread.zn` | 纯声明 | `Thread.spawn` / `ThreadHandle.join` 由编译器 shim 接入运行时线程 ABI。 |
-| `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar`、`Once` 复用宿主同步 ABI；析构由后端生成。`Atomic<U64>`、`AtomicBool`、`AtomicU32`、`AtomicUsize` 是编译器内建原子类型并降级为顺序一致的原子指令；`AtomicBool` 为单字节存储，`AtomicU32`/`AtomicUsize` 为 4/8 字节存储。 |
+| `src/thread.zn` | 纯 Zeno + 运行时 ABI | `Thread.spawn` / `ThreadHandle.join` 使用宿主分配器与 `runtime.thread.spawn`/`join`，在 Zeno 层管理作业上下文与结果生命周期。 |
+| `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar` 在 Zeno 层通过宿主同步 ABI 实现；`MutexGuard` 析构由后端生成。`Once` 仍由编译器回调 shim 调用宿主 once ABI。`Atomic<U64>`、`AtomicBool`、`AtomicU32`、`AtomicUsize` 是编译器内建原子类型并降级为顺序一致的原子指令；`AtomicBool` 为单字节存储，`AtomicU32`/`AtomicUsize` 为 4/8 字节存储。 |
 | `src/task.zn` | 混合 | 单一任务模型；`Executor`/`Task`/`Scope`/自由函数 `spawn`/`offload` 由纯 Zeno 实现（双 worker 池、单次分配 `TaskCell`、每任务原子状态、非泛型 `ScopeCompletionState` + chunked slot arena + 无锁 MPSC 完成队列、静默点复用、安全代际 Waker token 的 waiter 注册、任务内当前调度器解析），并调用 `runtime.task.*` 导出接口。 |
 | `src/os.zn` | 标准库实现 | `Handle.fromFile` 转移文件句柄所有权；`closeChecked` 和 `closeBestEffort` 均消费句柄。 |
 | `src/json.zn` | **纯 Zeno** | `JsonEventReader<R: Reader>`（复用 `core.json.JsonByteLexer`/`JsonStructureParser` 的增量事件流、`skipValue`、绝对行列位置与 `JsonStreamEvent`）、`JsonReader<R: Reader>`（在同一事件流上构建 DOM，支持空白分隔的 JSON Lines）、`readJson`/`readJsonWith`、泛型 `JsonEncode` 的 `writeJson`/`writeJsonWith`（经 `BufWriter` 流式输出并交还原 writer）与 `JsonIoError`。 |

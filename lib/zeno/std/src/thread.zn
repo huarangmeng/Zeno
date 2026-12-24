@@ -1,8 +1,13 @@
 //! Native operating system thread spawning and joining.
 
+use core.ffi.{CFunction, CPointer}
+use core.mem.{alignOf, sizeOf}
+use core.raw.{isNull, nullPtr, ptrAddr, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite, trapNow}
+
 /// Uniquely owned handle to a spawned OS thread.
 pub struct ThreadHandle<T> {
-    reserved: Unit
+    handle: CPointer<U8>
+    context: CPointer<U8>
 }
 
 /// Entry point for spawning native OS threads.
@@ -17,12 +22,141 @@ pub copy enum ThreadError {
     JoinFailed
 }
 
+@Export("runtime.alloc.allocate") @May(Alloc) @NoPanic
+trust extern "C" fun hostThreadAlloc(size: USize, align: USize) -> CPointer<U8>
+
+@Export("runtime.alloc.deallocate") @May(State) @NoPanic
+trust extern "C" fun hostThreadDealloc(pointer: CPointer<U8>, size: USize, align: USize)
+
+@Export("runtime.thread.spawn") @May(Alloc, Sync, State, Block) @NoPanic
+trust extern "C" fun hostThreadSpawn(
+    entry: CFunction<fun(CPointer<U8>) -> Unit>,
+    context: CPointer<U8>,
+    mut outThread: CPointer<U8>,
+) -> I32
+
+@Export("runtime.thread.join") @May(Sync, State, Block) @NoAlloc @NoPanic
+trust extern "C" fun hostThreadJoin(thread: CPointer<U8>) -> I32
+
+struct ThreadCellHeader {
+    size: USize
+    align: USize
+}
+
+fun threadAlignUp(value: USize, alignment: USize) -> USize {
+    let mask = alignment -% 1
+    let rounded = value +% mask
+    if rounded < value {
+        trust { trapNow() }
+    }
+    return rounded & ~mask
+}
+
+fun threadResultOffset<T>() -> USize {
+    return threadAlignUp(sizeOf::<ThreadCellHeader>(), alignOf::<Option<T>>())
+}
+
+fun threadJobOffset<T, F>() -> USize {
+    let resultOffset = threadResultOffset::<T>()
+    let afterResult = resultOffset +% sizeOf::<Option<T>>()
+    return threadAlignUp(afterResult, alignOf::<Option<F>>())
+}
+
+fun threadContextSize<T, F>() -> USize {
+    let size = threadJobOffset::<T, F>() +% sizeOf::<Option<F>>()
+    if size == 0 {
+        return 1
+    }
+    return size
+}
+
+fun threadContextAlign<T, F>() -> USize {
+    var alignment = alignOf::<ThreadCellHeader>()
+    let resultAlign = alignOf::<Option<T>>()
+    if resultAlign > alignment {
+        alignment = resultAlign
+    }
+    let jobAlign = alignOf::<Option<F>>()
+    if jobAlign > alignment {
+        alignment = jobAlign
+    }
+    return alignment
+}
+
+fun threadResultSlot<T>(context: CPointer<U8>) -> CPointer<Option<T>> {
+    let offset = threadResultOffset::<T>()
+    return trust { ptrFromAddr::<Option<T>>(ptrAddr::<U8>(context) +% offset) }
+}
+
+fun threadJobSlot<T, F>(context: CPointer<U8>) -> CPointer<Option<F>> {
+    let offset = threadJobOffset::<T, F>()
+    return trust { ptrFromAddr::<Option<F>>(ptrAddr::<U8>(context) +% offset) }
+}
+
+@Abi(C)
+fun threadEntry<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(context: CPointer<U8>) {
+    let jobSlot = threadJobSlot::<T, F>(context)
+    let recovered: Option<F> = trust { ptrReadMut::<Option<F>>(jobSlot) }
+    let emptyJob: Option<F> = None
+    trust { ptrWrite::<Option<F>>(jobSlot, move emptyJob) }
+    match move recovered {
+        Some(job) => {
+            let value: T = job()
+            let resultSlot = threadResultSlot::<T>(context)
+            let stored: Option<T> = Some(move value)
+            trust { ptrWrite::<Option<T>>(resultSlot, move stored) }
+        }
+        None => {}
+    }
+}
+
 impl Thread {
     /// Spawns a new OS thread executing `job` and returns its [ThreadHandle].
-    pub fun spawn<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(move job: F) -> Result<ThreadHandle<T>, ThreadError>
+    pub fun spawn<T: Send + Escapable, F: OnceFn<fun() -> T> + Send + Escapable>(move job: F) -> Result<ThreadHandle<T>, ThreadError> {
+        let size = threadContextSize::<T, F>()
+        let alignment = threadContextAlign::<T, F>()
+        let raw: CPointer<U8> = trust { hostThreadAlloc(size, alignment) }
+        if isNull::<U8>(raw) {
+            return Err(.SpawnFailed)
+        }
+        let header: CPointer<ThreadCellHeader> = trust { ptrCast::<U8, ThreadCellHeader>(raw) }
+        trust { ptrWrite::<ThreadCellHeader>(header, ThreadCellHeader { size: size, align: alignment }) }
+        let resultSlot = threadResultSlot::<T>(raw)
+        let emptyResult: Option<T> = None
+        trust { ptrWrite::<Option<T>>(resultSlot, move emptyResult) }
+        let jobSlot = threadJobSlot::<T, F>(raw)
+        let storedJob: Option<F> = Some(move job)
+        trust { ptrWrite::<Option<F>>(jobSlot, move storedJob) }
+        let entry = threadEntry::<T, F> as CFunction<fun(CPointer<U8>) -> Unit>
+        var handle = nullPtr::<U8>()
+        let status: I32 = trust { hostThreadSpawn(entry, raw, mut handle) }
+        if status != 0 || isNull::<U8>(handle) {
+            if true {
+                let recovered: Option<F> = trust { ptrReadMut::<Option<F>>(jobSlot) }
+                let _ = recovered
+            }
+            trust { hostThreadDealloc(raw, size, alignment) }
+            return Err(.SpawnFailed)
+        }
+        return Ok(ThreadHandle<T> { handle: handle, context: raw })
+    }
 }
 
 impl<T> ThreadHandle<T> {
     /// Blocks until the thread finishes and returns its result.
-    pub fun join(move self) -> Result<T, ThreadError>
+    pub fun join(move self) -> Result<T, ThreadError> {
+        let status: I32 = trust { hostThreadJoin(self.handle) }
+        if status != 0 {
+            return Err(.JoinFailed)
+        }
+        let header: CPointer<ThreadCellHeader> = trust { ptrCast::<U8, ThreadCellHeader>(self.context) }
+        let metadata: ThreadCellHeader = trust { ptrReadMut::<ThreadCellHeader>(header) }
+        let resultSlot = threadResultSlot::<T>(self.context)
+        let stored: Option<T> = trust { ptrReadMut::<Option<T>>(resultSlot) }
+        trust { hostThreadDealloc(self.context, metadata.size, metadata.align) }
+        match move stored {
+            Some(value) => return Ok(move value)
+            None => return Err(.JoinFailed)
+        }
+    }
 }
