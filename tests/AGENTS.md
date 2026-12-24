@@ -1,15 +1,17 @@
 # `tests/` AI 指南（规格测试集与运行时 ABI 烟雾测试）
 
 `tests/` 包含两套互相独立但均被自举门禁强制执行的验收测试：
-1. `tests/spec/`：语言语义、诊断、清单、包图、布局与增量编译规格测试（共 **223 项**，配合 `package-tests` 5 项与 `examples/` 18 项合计 **246 项**，由 `scripts/run_spec_tests.py` 驱动）。
+1. `tests/spec/`：语言语义、诊断、清单、包图、布局与增量编译规格测试（共 **261 项**，配合 `package-tests` 5 项与 `examples/` 18 项合计 **284 项**，由 `scripts/run_spec_tests.py` 驱动）。
 2. `tests/runtime/`：纯 Zeno 运行时静态库（`libzeno-runtime*.a`）的符号导出门禁与 C++20 ABI 烟雾测试（由 `tests/runtime/run_smoke.sh` 驱动）。
 
 包级测试现已迁移至与 `src/` 同级的 `tests/` 目录，由 `zeno test <pkg>` 作为独立黑盒测试包 `tests` 自动发现（仅可访问目标包 `pub` 接口）：
-- `lib/zeno/core/tests/`：`charParse.zn`、`sha256.zn`、`textSlice.zn`、`sliceSort.zn`（原 `tests/spec/compile-pass/stdlib*.zn` 拆分迁入）。
-- `lib/zeno/alloc/tests/`：`vec.zn`、`string.zn`、`map.zn`、`set.zn`。
-- `lib/zeno/std/tests/`：`pathBuf.zn`、`timeProcess.zn`、`buffered.zn`、`test.zn`（`std.test` 断言框架自身黑盒测试）。
+- `lib/zeno/core/tests/`：`arenaAllocator.zn`、`charParse.zn`、`encoding.zn`、`format.zn`、`globalAllocator.zn`、`hashAlgorithms.zn`、`json.zn`、`memoryLayout.zn`、`optionResult.zn`、`sha256.zn`、`sliceSort.zn`、`textSlice.zn`（`stdlib*.zn` 拆分迁入；`hashAlgorithms.zn` 另覆盖浮点/Unit 的 `Hash` 语义）。
+- `lib/zeno/alloc/tests/`：`box.zn`、`boxAllocator.zn`、`containers.zn`、`customFormat.zn`、`format.zn`、`interior.zn`、`json.zn`、`map.zn`、`optionResult.zn`、`packedOwnership.zn`、`pageAllocator.zn`、`set.zn`、`shared.zn`、`sharedAllocator.zn`、`string.zn`、`tableLimits.zn`、`vec.zn`（`map.zn`/`vec.zn` 另覆盖 Map 位置遍历、负零键查找与 VecIntoIter 所有权转移）。
+- `lib/zeno/std/tests/`：`buffered.zn`、`cancellation.zn`、`environment.zn`、`floatParsing.zn`、`fsWalkTemp.zn`、`hostFiles.zn`、`json.zn`、`pathBuf.zn`、`sync.zn`、`task.zn`、`test.zn`（`std.test` 断言框架自身黑盒测试）、`timeProcess.zn`。
 - `runtime/tests/`：`hostRuntime.zn`（分配器对齐/realloc 与宿主时间黑盒测试）、`ownershipOrder.zn`（集合析构顺序回归）。
 - `compiler/`：保留 `src/` 内的白盒 `example` 单测；新增跨模块黑盒测试可置于 `compiler/tests/`。
+
+原 `tests/spec/compile-pass` 中偏标准库行为的 `vecIntoIter.zn`、`mapPositionIteration.zn`、`floatHash.zn` 已迁入上述 `alloc/tests/{vec,map}.zn` 与 `core/tests/hashAlgorithms.zn`；语言语义、契约、派生与工具链契约用例保留在 `tests/spec/`。
 
 `zeno test` 的单元测试框架口径见 [docs/TESTING.md](../docs/TESTING.md) 与 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md)：
 - `example` + `expect` 是零依赖主测试形式；黑盒测试（`tests/**/*.zn`）自动获得隐式 `std` 别名，可使用 `std.test` 的 `assertEq`/`assertNe`/`assertTrue`/`assertFalse`/`assertApproxEq`/`fail`。freestanding 的 `core`/`alloc` 源码白盒 `example` 不导入 `std.test`。
@@ -20,9 +22,9 @@
 
 | 目录 | 数量 | 调用子命令 | 判定规则与标记语法 |
 | --- | --- | --- | --- |
-| `spec/compile-pass/*.zn` | 63 | `zeno test --diagnostic-format json` | 退出码 `0`、零 error 诊断、所有 `example` 中 `expect` 通过 |
-| `spec/compile-fail/*.zn` | 101 | `zeno check --diagnostic-format json` | 退出码 `1`；每个 `// expected-error[E....]` 必须匹配**同文件、同行、同错误码**的 JSON 诊断，且**禁止**用 staged 诊断通过 |
-| `spec/panic/*.zn` | 13 |
+| `spec/compile-pass/*.zn` | 67 | `zeno test --diagnostic-format json` | 退出码 `0`、零 error 诊断、所有 `example` 中 `expect` 通过 |
+| `spec/compile-fail/*.zn` | 115 | `zeno check --diagnostic-format json` | 退出码 `1`；每个 `// expected-error[E....]` 必须匹配**同文件、同行、同错误码**的 JSON 诊断，且**禁止**用 staged 诊断通过 |
+| `spec/panic/*.zn` | 14 |
 | `spec/manifest-pass/*.toml` | 3 | `zeno manifest-check --diagnostic-format json` | 退出码 `0`、零 error 诊断 |
 | `spec/manifest-fail/*.toml` | 19 | `zeno manifest-check --diagnostic-format json` | 退出码 `1`；匹配 `# expected-error[E....]` 或 `# expected-error: ...` 同行诊断 |
 | `spec/package-fail/<case>/` | 6 | `zeno package-check --diagnostic-format json` | 退出码 `1`；扫描目录内 `Zeno.toml`/`Zeno.lock` 的 `# expected-error[...]` 标记（离线测试，不访问网络） |
@@ -30,8 +32,8 @@
 | `spec/codegen-fail/<case>/*.toml` | 1 | `zeno layout-check --format json` | 退出码 `1`；校验 `[expect].error`、`[badLayout].contains` 与 `# expected-error` |
 | `spec/incremental-pass/<case>/*.toml` | 5 | `zeno incremental-check --format json` | 校验 `[expect]` 中的 `recheck`/`recodegen`/`invalidateDownstream`/`keepValid`/`diagnosticOrderStable`/`reason` |
 | `spec/incremental-fail/<case>/*.toml` | 2 | `zeno incremental-check --format json` | 退出码 `1`；校验错误诊断匹配 `# expected-error` 文本 |
-| `spec/context-query/<case>/` | 5 | `zeno context` / `zeno check` | 按目录内 `case.json` 的步骤执行（`args`/`expectExit`/`json`/`expect`/`listContains`/`textContains`/`unchanged`），校验查询事实、草稿隔离与退出码 |
-| `spec/patch-preview/<case>/` | 4 | `zeno preview` | 按目录内 `case.json` 步骤执行，校验补丁预检、API/影响面、草稿隔离、`E0312` 与 `--run-affected` 结果 |
+| `spec/context-query/<case>/` | 18 | `zeno context` / `zeno check` | 按目录内 `case.json` 的步骤执行（`args`/`expectExit`/`json`/`expect`/`listContains`/`textContains`/`unchanged`），校验查询事实、草稿隔离与退出码 |
+| `spec/patch-preview/<case>/` | 10 | `zeno preview` | 按目录内 `case.json` 步骤执行，校验补丁预检、API/影响面、草稿隔离、`E0312` 与 `--run-affected` 结果 |
 | 包级 `tests/`（`package-tests`） | 5 包 | `zeno test <pkg> --diagnostic-format json` | `compiler`/`runtime`/`core`/`alloc`/`std` 均退出码 `0`、零 error 诊断（同时覆盖 `src/` 白盒 `example` 与同级 `tests/` 黑盒测试） |
 
 新增 `tests/spec/` 用例注意：
@@ -56,7 +58,7 @@
 ## 3. 常用运行命令
 
 ```sh
-# 运行全量规格 + 包级测试 + 示例（246/246）
+# 运行全量规格 + 包级测试 + 示例（284/284）
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 
 # 只运行包级测试或按分类与关键词过滤

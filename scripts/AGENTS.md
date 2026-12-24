@@ -62,7 +62,7 @@ scripts/dev_verify.sh --with-runtime
 
 默认按 `min(8, CPU 核数)` 自动并行运行独立用例（传 `--jobs 1` 可强制串行）；自举门禁可用 `--jobs N` 或 `ZENO_SPEC_JOBS=N` 覆盖。报告仍按用例发现顺序输出。
 
-按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（223 项，含 `context-query` 与 `patch-preview`）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（18 项）。
+按 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 驱动任意 `zeno` 二进制验收 `tests/spec/`（261 项，含 `context-query` 与 `patch-preview`）、包级测试（5 项：`compiler`/`runtime`/`core`/`alloc`/`std`）与 `examples/`（18 项）。
 
 常用参数：
 ```sh
