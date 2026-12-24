@@ -15,12 +15,12 @@
 //!   effects, or generic templates, only that package recompiles its `.o`, downstream packages
 //!   remain cache hits, and the root application simply relinks!
 
-use std.fs.{createDirAll, exists, readBytes, readToString, removeFile, writeText}
+use std.fs.{createDirAll, exists, readToString, removeFile}
 use std.io.eprintln
-use std.process.Command
 use std.time.Instant
 use zeno.ast.Visibility
-use zeno.backend.link.{clangTargetTriple, isWindowsTriple, resolveClangPath}
+use zeno.backend.codegenUnits.resolvedPackageUnitCount
+use zeno.backend.link.{compilePackageUnitsToObjectCache, resolveClangPath}
 use zeno.cache.packageArtifact.{
     clonePackageArtifact, computePackageCheckKey, computePackageInterfaceFingerprint,
     computePackageObjKey, computePackageSourceHash, savePackageArtifact, tryLoadPackageArtifact,
@@ -28,34 +28,42 @@ use zeno.cache.packageArtifact.{
 use zeno.cache.store.{
     CacheLayout, cachedToolContentDigest, packageArtifactDir, packageBuildFallbackDir,
     packageBuildPrimaryDir, queryPackageArtifactStore, resolvePackageWriteStoreDir,
-    verifyObjectBlob, writeObjectBlob,
 }
 use zeno.cli.options.{CliOptions, cloneFileTable}
-use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError}
+use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.{PackageGraph, pathJoin}
-use zeno.driver.queryEngine.{StringIndexTable, computeSignatureHash, sortStringsInPlace}
-use zeno.emitLlvm.{computePackageLayoutEntries, emitPackageLlvmIr}
+use zeno.driver.queryEngine.{
+    CachedUnitRow, StringIndexTable, beginQuerySessionInCache, commitPendingQueryIndex,
+    computeSignatureHash, sortStringsInPlace,
+}
+use zeno.driver.unitPlan.{
+    materializeDirtyDevUnits, planDevCodegenUnits, staticSymbolForDecl, vtableSymbolForImpl,
+}
+use zeno.emitLlvm.{computePackageLayoutEntries, emitLlvmUnitsToFiles}
 use zeno.hir.{
-    HirDeclKind, HirFnId, HirFunction, HirGenericArgKind, HirTypeId, HirTypeKind, ResolveRequest,
-    ResolvedPackage, defaultResolveRequest, defaultSemaOptions, hirCanonicalTypeText, noHirBody,
-    noHirDecl, noHirFn, noHirType,
+    HirAbi, HirDeclKind, HirFnId, HirFunction, HirGenericArgKind, HirTypeId, HirTypeKind,
+    ResolveRequest, ResolvedPackage, defaultResolveRequest, defaultSemaOptions,
+    hirCanonicalTypeText, noHirBody, noHirDecl, noHirFn, noHirType,
 }
 use zeno.lowerMir.lowerHirSubsetToMir
 use zeno.manifest.{
     Manifest, OomStrategy, PackageKind, PanicStack, PanicStrategy, TargetProfile, defaultManifest,
-    parseManifestFile, zeroSpan,
+    parseManifestFile,
 }
 use zeno.mir.{defaultLlvmEmitOptions, defaultMirLowerOptions}
 use zeno.packageArtifactTypes.{
     PackageArtifact, PackageDepFp, PackageExportEntry, PackageFnEffectEntry, PackageImplEntry,
     PackageInstEffectEntry, PackageLayoutEntry, PackageObjectManifest, PackageTemplateEntry,
-    emptyPackageArtifact, emptyPackageObjectManifest, templateKindConstExpr, templateKindGenericFn,
+    UpstreamLinkSummary, emptyPackageArtifact, emptyPackageObjectManifest, templateKindConstExpr,
+    templateKindGenericFn,
 }
 use zeno.resolve.fileSummary.cloneFileSummary
 use zeno.resolve.loader.{collectSourceFiles, computeModulePath, sortStrings, visitGraphNode}
+use zeno.resolve.moduleSummary.cloneModuleSummary
 use zeno.resolve.osFilter.targetOsFromTriple
 use zeno.resolve.resolvePackage
 use zeno.resolve.types.{cloneManifest, discoverBuiltinRoot, pathIsDirectory, pathIsFile}
+use zeno.sema.decls.persistModuleSummariesIfNeeded
 use zeno.sema.signatures.declarationSignature
 use zeno.sema.expr.lowerPendingBodies
 use zeno.sema.finalize.finalizeState
@@ -65,6 +73,7 @@ use zeno.sema.moduleSummarySema.{
 }
 use zeno.sema.prepareDeclarations
 use zeno.sema.state.{BodyReuse, SemaState}
+use zeno.sema.support.sanitizeSymbolPart
 use zeno.stableId.{Digest256, fingerprintText, shortFingerprintText}
 use zeno.summaryTypes.{FileSummary, ModuleSummary}
 
@@ -78,6 +87,9 @@ pub struct UpstreamBuildResult {
     pub artifacts: Vec<PackageArtifact>
     pub packagesCompiled: USize
     pub packagesReused: USize
+    pub packageFilesParsed: USize
+    pub packageFunctionsChecked: USize
+    pub packageFunctionsReused: USize
     pub packageObjectsCompiled: USize
     pub packageObjectsReused: USize
     pub bytesRead: USize
@@ -94,6 +106,9 @@ pub fun emptyUpstreamBuildResult() -> UpstreamBuildResult {
         artifacts: Vec::<PackageArtifact>.withCapacity(0),
         packagesCompiled: 0,
         packagesReused: 0,
+        packageFilesParsed: 0,
+        packageFunctionsChecked: 0,
+        packageFunctionsReused: 0,
         packageObjectsCompiled: 0,
         packageObjectsReused: 0,
         bytesRead: 0,
@@ -376,15 +391,6 @@ pub fun injectUpstreamArtifactEffects(
 
 /// Collects all precompiled object (storeDir, key) pairs and defined LLVM symbols from
 /// prepared upstream artifacts applicable to the target profile (excluding `std` for freestanding).
-pub struct UpstreamLinkSummary {
-    pub objectStoreDirs: Vec<String>
-    pub objectKeys: Vec<String>
-    pub definedSymbols: Vec<String>
-    pub definedDefIds: Vec<String>
-    pub definedInstIds: Vec<String>
-    pub referencesStdEnv: Bool
-}
-
 pub fun collectUpstreamLinkSummary(
     artifacts: Vec<PackageArtifact>,
     profile: TargetProfile,
@@ -635,7 +641,8 @@ fun collectDynAndDropRefsForFn(
     let typesLen = state.hir.types.len()
     let declsLen = state.hir.decls.len()
 
-    // Inspect parameter types and return type.
+    // Inspect parameter types and return type (signature-level interface types only, so cold
+    // builds and warm BodyReuse.Restored builds produce identical interfaceFingerprints).
     for p in 0..func.params.len() {
         let tid = func.params.at(p).typeId
         if tid < typesLen {
@@ -657,163 +664,62 @@ fun collectDynAndDropRefsForFn(
             pushUniqueString(mut destructorTypes, state.hir.decls.at(rty.declId).defId.view())
         }
     }
-    for li in 0..func.locals.len() {
-        let tid = func.locals.at(li).typeId
-        if tid < typesLen {
-            let ty = state.hir.typeAt(tid)
-            if ty.kind == HirTypeKind.DynInterface && ty.declId < declsLen {
-                pushUniqueString(mut refDefIds, state.hir.decls.at(ty.declId).defId.view())
-            } else if ty.kind == HirTypeKind.Named && ty.declId < declsLen &&
-                state.hir.decls.at(ty.declId).hasDestroyFn {
-                pushUniqueString(mut destructorTypes, state.hir.decls.at(ty.declId).defId.view())
+}
+
+fun qualifiedNameForCachedBaseDef(
+    state: SemaState,
+    defIdToFn: StringIndexTable,
+    baseDefId: Text,
+) -> String {
+    let directFn = defIdToFn.get(baseDefId)
+    if directFn != noIdxPa && directFn < state.hir.functions.len() {
+        return String.from(state.hir.function(directFn).qualifiedName.view())
+    }
+    // Monomorphized closure baseDefId has the form `<parentDefId>::closure#<n>[::closure#<m>...]`.
+    match baseDefId.find("::closure#") {
+        Some(pos) => {
+            let parentDef = baseDefId.slice(0, pos)
+            let parentFn = defIdToFn.get(parentDef)
+            if parentFn == noIdxPa || parentFn >= state.hir.functions.len() {
+                return String.empty()
             }
+            var qual = String.from(state.hir.function(parentFn).qualifiedName.view())
+            var i = pos
+            while i < baseDefId.len() {
+                let rem = baseDefId.slice(i, baseDefId.len())
+                if rem.startsWith("::closure#") {
+                    i += 10
+                    let numStart = i
+                    while i < baseDefId.len() {
+                        let b = baseDefId.byteAt(i)
+                        if b >= 48 && b <= 57 {
+                            i += 1
+                        } else {
+                            break
+                        }
+                    }
+                    qual.push(".__closure_")
+                    qual.push(baseDefId.slice(numStart, i))
+                } else {
+                    break
+                }
+            }
+            return move qual
         }
+        None => return String.empty()
     }
 }
 
-fun compilePackageIrToObjectBlob(
-    pkgStoreDir: Text,
-    clangPath: Text,
-    triple: Text,
-    release: Bool,
-    pkgName: Text,
-    compilerDigest: Text,
-    clangDigest: Text,
-    ir: Text,
-    mut diagnostics: Vec<Diagnostic>,
-) -> Option<String> {
-    var kd = Digest256.new()
-    kd.updateField("ZPA1_PKG_OBJ_V1")
-    kd.updateField(pkgName)
-    kd.updateField(compilerDigest)
-    kd.updateField(clangDigest)
-    kd.updateBool(release)
-    kd.updateField(triple)
-    kd.updateField(ir)
-    let objKey = kd.finishHex()
-    if verifyObjectBlob(pkgStoreDir, objKey.view()) {
-        return Some(move objKey)
-    }
-    let tmpDir = pathJoin(packageArtifactDir(pkgStoreDir).view(), "tmp")
-    match createDirAll(tmpDir.view()) {
-        Ok(_) => {}
-        Err(_) => {}
-    }
-    var basePath = String.empty()
-    var attempt: USize = 0
-    while attempt < 64 {
-        var name = String.from("pkg_")
-        name.push(pkgName)
-        name.push("_")
-        name.push(objKey.view().slice(0, 16))
-        name.push("_")
-        name.pushFormat(attempt)
-        let cand = pathJoin(tmpDir.view(), name.view())
-        var candLl = String.from(cand.view())
-        candLl.push(".ll")
-        if !exists(candLl.view()) {
-            basePath = move cand
-            break
-        }
-        attempt += 1
-    }
-    if basePath.len() == 0 {
-        basePath = pathJoin(tmpDir.view(), objKey.view().slice(0, 24))
-    }
-    var irPath = String.from(basePath.view())
-    irPath.push(".ll")
-    var objPath = String.from(basePath.view())
-    objPath.push(".o")
-
-    match writeText(irPath.view(), ir) {
-        Ok(_) => {}
-        Err(_) => {
-            diagnostics.push(makeError(
-                .CodegenVerificationFailed,
-                "cannot write package LLVM IR for separate compilation",
-                "codegen",
-                "toolchain",
-                zeroSpan(0),
-            ))
-            return None
-        }
-    }
-
-    var cmd = Command.new(clangPath)
-    cmd.arg("-x")
-    cmd.arg("ir")
-    cmd.arg(irPath.view())
-    if release {
-        cmd.arg("-Oz")
-    } else {
-        cmd.arg("-O0")
-    }
-    if isWindowsTriple(triple) {
-        cmd.arg("-Wno-override-module")
-    }
-    if triple.len() > 0 {
-        var targetArg = String.from("--target=")
-        targetArg.push(clangTargetTriple(triple).view())
-        cmd.arg(targetArg.view())
-    }
-    cmd.arg("-c")
-    cmd.arg("-o")
-    cmd.arg(objPath.view())
-
-    var runOk = false
-    match cmd.output() {
-        Ok(res) => {
-            if res.status.code == 0 && res.status.signal.isNone() {
-                runOk = true
-            } else {
-                var msg = String.from("package object compilation failed for '")
-                msg.push(pkgName)
-                msg.push("' with exit code ")
-                msg.pushFormat(res.status.code)
-                diagnostics.push(makeError(
-                    .CodegenVerificationFailed,
-                    msg.view(),
-                    "codegen",
-                    "toolchain",
-                    zeroSpan(0),
-                ))
-            }
-        }
-        Err(_) => {
-            diagnostics.push(makeError(
-                .CodegenVerificationFailed,
-                "cannot invoke clang for package separate compilation",
-                "codegen",
-                "toolchain",
-                zeroSpan(0),
-            ))
-        }
-    }
-    let _ = removeFile(irPath.view())
-    if !runOk {
-        let _ = removeFile(objPath.view())
-        return None
-    }
-    var storedOk = false
-    match readBytes(objPath.view()) {
-        Ok(objBytes) => {
-            let written = writeObjectBlob(pkgStoreDir, objKey.view(), objBytes.view())
-            storedOk = written > 0 || verifyObjectBlob(pkgStoreDir, objKey.view())
-        }
-        Err(_) => {}
-    }
-    let _ = removeFile(objPath.view())
-    if !storedOk {
-        diagnostics.push(makeError(
-            .CodegenVerificationFailed,
-            "cannot persist package object blob to object cache",
-            "codegen",
-            "toolchain",
-            zeroSpan(0),
-        ))
-        return None
-    }
-    return Some(move objKey)
+fun monoLlvmSymbolFromBase(baseQualifiedName: Text, instanceId: Text) -> String {
+    let tag = shortFingerprintText(instanceId)
+    var qn = String.withCapacity(baseQualifiedName.len() + tag.len() + 1)
+    qn.push(baseQualifiedName)
+    qn.push("$")
+    qn.push(tag.view())
+    var sym = String.withCapacity(qn.len() + 6)
+    sym.push("zeno_")
+    sym.push(sanitizeSymbolPart(qn.view()).view())
+    return move sym
 }
 
 struct SinglePackageCompileOutcome {
@@ -821,8 +727,13 @@ struct SinglePackageCompileOutcome {
     artifact: PackageArtifact
     diagnostics: Vec<Diagnostic>
     diagnosticFiles: FileTable
-    objectCompiled: Bool
-    objectReused: Bool
+    filesParsed: USize
+    functionsChecked: USize
+    functionsReused: USize
+    objectsCompiled: USize
+    objectsReused: USize
+    bytesRead: USize
+    bytesWritten: USize
 }
 
 fun compileSinglePackageArtifact(
@@ -844,8 +755,13 @@ fun compileSinglePackageArtifact(
         artifact: emptyPackageArtifact(),
         diagnostics: Vec::<Diagnostic>.withCapacity(4),
         diagnosticFiles: FileTable.new(),
-        objectCompiled: false,
-        objectReused: false,
+        filesParsed: 0,
+        functionsChecked: 0,
+        functionsReused: 0,
+        objectsCompiled: 0,
+        objectsReused: 0,
+        bytesRead: 0,
+        bytesWritten: 0,
     }
     // Scope preloaded artifacts strictly to this package's transitive upstream closure.
     var scopedUpstream = Vec::<PackageArtifact>.withCapacity(planned.transitiveDepNames.len())
@@ -883,8 +799,13 @@ fun compileSinglePackageArtifact(
     var req = defaultResolveRequest(planned.rootDir.view(), false)
     req.builtinLibRoot = String.from(builtinRoot)
     req.programPath = String.from(options.programPath.view())
-    req.cacheDir = String.empty()
-    req.enableSummaryCache = false
+    if pkgStoreDir.len() > 0 {
+        req.cacheDir = String.from(pkgStoreDir)
+        req.enableSummaryCache = true
+    } else {
+        req.cacheDir = String.empty()
+        req.enableSummaryCache = false
+    }
     req.hasManifest = true
     req.manifest = move pkgManifest
     req.includeExamples = false
@@ -900,6 +821,9 @@ fun compileSinglePackageArtifact(
     }
 
     var resolved = resolvePackage(req)
+    var pkgBytesRead = resolved.cacheBytesRead
+    var pkgBytesWritten = resolved.cacheBytesWritten
+    var pkgFilesParsed = resolved.filesParsed
     if !resolved.hasPackage || hasErrorDiagnostic(resolved.diagnostics) {
         emptyOut.diagnostics = move resolved.diagnostics
         emptyOut.diagnosticFiles = cloneFileTable(resolved.package.files)
@@ -912,18 +836,49 @@ fun compileSinglePackageArtifact(
     semaOptions.collectPublicApi = false
     semaOptions.profile = package.rootManifest.target.profile
 
+    // Intra-package continuous incremental frontend & function-level QuerySession stored in `pkgStoreDir`.
     var state = prepareDeclarations(mut package, semaOptions)
+    var pkgSession = beginQuerySessionInCache(
+        options,
+        req,
+        mut package,
+        mut state,
+        true,
+        pkgStoreDir,
+        planned.rootDir.view(),
+    )
+    var pkgBodyReused = pkgSession.probeCheckBodies(mut state, package)
     let _ = injectUpstreamArtifactEffects(mut state, package, scopedUpstream)
     lowerPendingBodies(mut state, mut package)
-    let _ = finalizeState(mut state, mut package, semaOptions)
+    var pkgSummary = finalizeState(mut state, mut package, semaOptions)
+    if pkgBodyReused > 0 && !pkgSummary.checkedCleanup {
+        state = prepareDeclarations(mut package, semaOptions)
+        pkgSession = beginQuerySessionInCache(
+            options,
+            req,
+            mut package,
+            mut state,
+            false,
+            pkgStoreDir,
+            planned.rootDir.view(),
+        )
+        pkgBodyReused = pkgSession.probeCheckBodies(mut state, package)
+        let _ = injectUpstreamArtifactEffects(mut state, package, scopedUpstream)
+        lowerPendingBodies(mut state, mut package)
+        pkgSummary = finalizeState(mut state, mut package, semaOptions)
+    }
+    let _ = pkgSession.analyzeEffectCutoffWithTarjanScc(state)
+    pkgBytesRead += pkgSession.cacheBytesRead
+    let pkgFnsChecked = state.timings.checkedBodies
+    let pkgFnsReused = pkgBodyReused
     if hasErrorDiagnostic(state.diagnostics) {
         emptyOut.diagnostics = move state.diagnostics
         emptyOut.diagnosticFiles = cloneFileTable(package.files)
         return move emptyOut
     }
 
-    let triple = package.rootManifest.target.triple.view()
-    let targetOs = targetOsFromTriple(triple)
+    let triple = String.from(package.rootManifest.target.triple.view())
+    let targetOs = targetOsFromTriple(triple.view())
     let modCount = package.modules.len()
     var modulePackages = Vec::<String>.withCapacity(modCount)
     for mi in 0..modCount {
@@ -952,13 +907,8 @@ fun compileSinglePackageArtifact(
         fileSummaries.push(cloneFileSummary(m.fileSummary, 0))
         moduleFilePaths.push(String.from(m.filePath.view()))
         if m.moduleSummaryReused && m.moduleSummary.valid {
-            var copied = captureModuleSummary(
-                state,
-                package,
-                mi,
-                typeSurfaceHashes.at(mi).view(),
-                depsHash.view(),
-            )
+            var copied = cloneModuleSummary(m.moduleSummary, 0)
+            copied.depsTypeSurfaceHash = move depsHash
             moduleSummaries.push(move copied)
         } else {
             moduleSummaries.push(captureModuleSummary(
@@ -991,7 +941,7 @@ fun compileSinglePackageArtifact(
             sigHash: fingerprintText(declSig.view()),
         })
     }
-    let stableFnCount = state.fnMetas.len()
+    let stableFnCount = state.bodyReuse.len()
     for fi in 0..stableFnCount {
         if fi >= state.hir.functions.len() {
             break
@@ -1020,7 +970,7 @@ fun compileSinglePackageArtifact(
     // 3. LayoutMetadata (per-target exact size/align + structural declaration layout hash)
     let layoutRes = computePackageLayoutEntries(
         move state.hir,
-        triple,
+        triple.view(),
         planned.name.view(),
         modulePackages,
     )
@@ -1072,7 +1022,7 @@ fun compileSinglePackageArtifact(
         }
     }
 
-    // 4a. EffectSummary — checkedFunctions
+    // 4a. EffectSummary — checkedFunctions (supporting BOTH freshly checked & QuerySession-restored bodies!)
     var checkedFunctions = Vec::<PackageFnEffectEntry>.withCapacity(64)
     // 5. GenericTemplates — generic fn/method & non-literal const templates
     var genericTemplates = Vec::<PackageTemplateEntry>.withCapacity(32)
@@ -1112,51 +1062,81 @@ fun compileSinglePackageArtifact(
                 }
             }
         }
+
+        let isRestored = fi < state.bodyReuse.len() && state.bodyReuse.at(fi) == BodyReuse.Restored
         var calls = Vec::<String>.withCapacity(meta.calls.len())
-        for ci in 0..meta.calls.len() {
-            let calleeId = meta.calls.at(ci)
-            if calleeId < state.hir.functions.len() {
-                let cFn = state.hir.function(calleeId)
-                if !planned.isBuiltin && cFn.qualifiedName.view().startsWith("std.env.") {
-                    refsStdEnv = true
-                }
-                if cFn.defId.len() > 0 && !isMonoInstanceFn(cFn) &&
-                    !cFn.name.view().startsWith("__closure_") {
-                    pushUniqueString(mut calls, cFn.defId.view())
-                }
-            }
-        }
-        sortStringsInPlace(mut calls)
-
         var refDefIds = Vec::<String>.withCapacity(meta.depFuncRefs.len() + 2)
-        for ri in 0..meta.depFuncRefs.len() {
-            let rFnId = meta.depFuncRefs.at(ri)
-            if rFnId < state.hir.functions.len() {
-                let rFn = state.hir.function(rFnId)
-                if rFn.defId.len() > 0 && !isMonoInstanceFn(rFn) &&
-                    !rFn.name.view().startsWith("__closure_") {
-                    pushUniqueString(mut refDefIds, rFn.defId.view())
-                }
-            }
-        }
-        var destructorTypes = Vec::<String>.withCapacity(4)
-        collectDynAndDropRefsForFn(state, fi, mut refDefIds, mut destructorTypes)
-        sortStringsInPlace(mut refDefIds)
-        sortStringsInPlace(mut destructorTypes)
-
         var depMonos = Vec::<String>.withCapacity(meta.depMonoIndices.len())
-        for mi in 0..meta.depMonoIndices.len() {
-            let qIdx = meta.depMonoIndices.at(mi)
-            if qIdx < state.monoFnIds.len() {
-                let mFnId = state.monoFnIds.at(qIdx)
-                if mFnId != noHirFn && mFnId < state.hir.functions.len() {
-                    let instId = state.hir.function(mFnId).instanceId.view()
-                    if instId.len() > 0 {
-                        pushUniqueString(mut depMonos, instId)
+        var destructorTypes = Vec::<String>.withCapacity(4)
+
+        var usedRestoredRow = false
+        if isRestored && fi < pkgSession.restoredBodyRowOfFn.len() {
+            let rIdx = pkgSession.restoredBodyRowOfFn.at(fi)
+            if rIdx != noIdxPa && rIdx < pkgSession.hotBodies.len() {
+                usedRestoredRow = true
+                let hb = pkgSession.hotBodies.at(rIdx)
+                if bHash.len() == 0 {
+                    bHash = String.from(hb.bodyHash.view())
+                }
+                for ci in 0..hb.calls.len() {
+                    let cd = hb.calls.at(ci).view()
+                    if !planned.isBuiltin && cd.startsWith("std::std.env::") {
+                        refsStdEnv = true
+                    }
+                    pushUniqueString(mut calls, cd)
+                }
+                for ri in 0..hb.refDefIds.len() {
+                    pushUniqueString(mut refDefIds, hb.refDefIds.at(ri).view())
+                }
+                for mi in 0..hb.depMonos.len() {
+                    let dm = hb.depMonos.at(mi).view()
+                    if dm.len() > 0 && dm != "<uninst>" {
+                        pushUniqueString(mut depMonos, dm)
                     }
                 }
             }
         }
+        if !usedRestoredRow {
+            for ci in 0..meta.calls.len() {
+                let calleeId = meta.calls.at(ci)
+                if calleeId < state.hir.functions.len() {
+                    let cFn = state.hir.function(calleeId)
+                    if !planned.isBuiltin && cFn.qualifiedName.view().startsWith("std.env.") {
+                        refsStdEnv = true
+                    }
+                    if cFn.defId.len() > 0 && !isMonoInstanceFn(cFn) &&
+                        !cFn.name.view().startsWith("__closure_") {
+                        pushUniqueString(mut calls, cFn.defId.view())
+                    }
+                }
+            }
+            for ri in 0..meta.depFuncRefs.len() {
+                let rFnId = meta.depFuncRefs.at(ri)
+                if rFnId < state.hir.functions.len() {
+                    let rFn = state.hir.function(rFnId)
+                    if rFn.defId.len() > 0 && !isMonoInstanceFn(rFn) &&
+                        !rFn.name.view().startsWith("__closure_") {
+                        pushUniqueString(mut refDefIds, rFn.defId.view())
+                    }
+                }
+            }
+            for mi in 0..meta.depMonoIndices.len() {
+                let qIdx = meta.depMonoIndices.at(mi)
+                if qIdx < state.monoFnIds.len() {
+                    let mFnId = state.monoFnIds.at(qIdx)
+                    if mFnId != noHirFn && mFnId < state.hir.functions.len() {
+                        let instId = state.hir.function(mFnId).instanceId.view()
+                        if instId.len() > 0 {
+                            pushUniqueString(mut depMonos, instId)
+                        }
+                    }
+                }
+            }
+        }
+        collectDynAndDropRefsForFn(state, fi, mut refDefIds, mut destructorTypes)
+        sortStringsInPlace(mut calls)
+        sortStringsInPlace(mut refDefIds)
+        sortStringsInPlace(mut destructorTypes)
         sortStringsInPlace(mut depMonos)
 
         var ufd = Digest256.new()
@@ -1200,10 +1180,10 @@ fun compileSinglePackageArtifact(
         }
     }
 
-    // Record non-literal const templates owned by this package.
+    // Record const/static templates owned by this package uniformly (cold & ModuleSummary-restored).
     for ci in 0..state.pendingConsts.len() {
         let pc = state.pendingConsts.at(ci)
-        if pc.hasCachedLiteral || pc.declId >= state.hir.decls.len() || pc.moduleId >= modCount {
+        if pc.declId >= state.hir.decls.len() || pc.moduleId >= modCount {
             continue
         }
         let modRef = package.modules.at(pc.moduleId)
@@ -1243,8 +1223,11 @@ fun compileSinglePackageArtifact(
         })
     }
 
-    // 4b. EffectSummary — precompiledInstances created by this package
-    var precompiledInstances = Vec::<PackageInstEffectEntry>.withCapacity(state.monoQueue.len())
+    // 4b. EffectSummary — precompiledInstances created by this package (both live & restored cached monos)
+    var precompiledInstances = Vec::<PackageInstEffectEntry>.withCapacity(
+        state.monoQueue.len() + pkgSession.hotInsts.len(),
+    )
+    var seenInstSet = StringIndexTable.new((state.monoQueue.len() + pkgSession.hotInsts.len()) * 2 + 16)
     for qIdx in 0..state.monoQueue.len() {
         if qIdx >= state.monoFnIds.len() {
             break
@@ -1260,6 +1243,9 @@ fun compileSinglePackageArtifact(
         }
         let mSym = effectiveLlvmSymbol(mFn)
         if upstreamSymSet.get(mSym.view()) != noIdxPa {
+            continue
+        }
+        if !seenInstSet.insert(mFn.instanceId.view(), precompiledInstances.len()) {
             continue
         }
         let monoReq = state.monoQueue.at(qIdx)
@@ -1343,6 +1329,77 @@ fun compileSinglePackageArtifact(
             isConcrete: true,
         })
     }
+    for ci in 0..pkgSession.hotInsts.len() {
+        if ci >= pkgSession.cachedInstValid.len() || !pkgSession.cachedInstValid.at(ci) {
+            continue
+        }
+        let hRow = pkgSession.hotInsts.at(ci)
+        if !hRow.isConcrete || hRow.instanceId.len() == 0 {
+            continue
+        }
+        if seenInstSet.get(hRow.instanceId.view()) != noIdxPa {
+            continue
+        }
+        let baseQual = qualifiedNameForCachedBaseDef(
+            state,
+            pkgSession.defIdToFn,
+            hRow.baseDefId.view(),
+        )
+        if baseQual.len() == 0 {
+            continue
+        }
+        let mSym = monoLlvmSymbolFromBase(
+            baseQual.view(),
+            hRow.instanceId.view(),
+        )
+        if upstreamSymSet.get(mSym.view()) != noIdxPa {
+            continue
+        }
+        let _ = seenInstSet.insert(hRow.instanceId.view(), precompiledInstances.len())
+        var calledDefIds = Vec::<String>.withCapacity(hRow.calledDefIds.len())
+        for cdi in 0..hRow.calledDefIds.len() {
+            let cd = hRow.calledDefIds.at(cdi).view()
+            if !planned.isBuiltin && cd.startsWith("std::std.env::") {
+                refsStdEnv = true
+            }
+            pushUniqueString(mut calledDefIds, cd)
+        }
+        sortStringsInPlace(mut calledDefIds)
+        var nestedInsts = Vec::<String>.withCapacity(hRow.nestedInstances.len())
+        for ni in 0..hRow.nestedInstances.len() {
+            pushUniqueString(mut nestedInsts, hRow.nestedInstances.at(ni).view())
+        }
+        sortStringsInPlace(mut nestedInsts)
+        var ownerDefId = String.empty()
+        var argSpecs = Vec::<String>.withCapacity(0)
+        var ownerArgSpecs = Vec::<String>.withCapacity(0)
+        var recvSpec = String.empty()
+        match pkgSession.loadCachedInstanceColdSpec(ci) {
+            Some(coldSpec) => {
+                ownerDefId = move coldSpec.ownerDeclDefId
+                argSpecs = move coldSpec.argTypeSpecs
+                ownerArgSpecs = move coldSpec.ownerArgTypeSpecs
+                recvSpec = move coldSpec.receiverTypeSpec
+            }
+            None => {}
+        }
+        precompiledInstances.push(PackageInstEffectEntry {
+            instanceId: String.from(hRow.instanceId.view()),
+            baseDefId: String.from(hRow.baseDefId.view()),
+            llvmSymbol: move mSym,
+            templateBodyHash: String.from(hRow.templateBodyHash.view()),
+            directEffects: hRow.directEffects,
+            inferredEffects: hRow.inferredEffects,
+            calledDefIds: move calledDefIds,
+            nestedInstances: move nestedInsts,
+            ownerDeclDefId: move ownerDefId,
+            argTypeSpecs: move argSpecs,
+            ownerArgTypeSpecs: move ownerArgSpecs,
+            receiverTypeSpec: move recvSpec,
+            unitFp: String.from(hRow.unitFp.view()),
+            isConcrete: true,
+        })
+    }
 
     // 6. ImplIndex
     var implIndex = Vec::<PackageImplEntry>.withCapacity(16)
@@ -1369,14 +1426,7 @@ fun compileSinglePackageArtifact(
         }
         var vtableSym = String.empty()
         if rec.hasInterface && rec.methods.len() > 0 && rec.genericParams.len() == 0 {
-            var vKey = String.withCapacity(64)
-            vKey.push(targetDefId.view())
-            vKey.push("::")
-            vKey.push(ifaceDefId.view())
-            vKey.push("::")
-            vKey.push(hirCanonicalTypeText(state.hir, rec.targetType).view())
-            vtableSym = String.from("zeno.vtable.")
-            vtableSym.push(shortFingerprintText(vKey.view()).view())
+            vtableSym = vtableSymbolForImpl(state, ii)
         }
         var methodDefIds = Vec::<String>.withCapacity(rec.methods.len())
         var imD = Digest256.new()
@@ -1408,32 +1458,28 @@ fun compileSinglePackageArtifact(
         })
     }
 
-    // 7. ObjectManifest (if needObjects == true, lower P's concrete functions/monos/vtables/statics to .zobj)
+    // 7. ObjectManifest & continuous incremental multi-unit object compilation
     var hasCompiledObjects = false
     var objManifest = emptyPackageObjectManifest()
     objManifest.referencesStdEnv = refsStdEnv
-    var compiledObj = false
-    var reusedObj = false
+    var compiledObjCount: USize = 0
+    var reusedObjCount: USize = 0
 
-    if needObjects {
-        let totalFns = state.hir.functions.len()
-        var reachableMask = Vec::<Bool>.withCapacity(totalFns)
-        for fi in 0..totalFns {
-            let r = fi < state.hir.reachable.len() && state.hir.reachable.at(fi)
-            reachableMask.push(r)
+    if !needObjects {
+        if pkgStoreDir.len() > 0 {
+            pkgBytesWritten += persistModuleSummariesIfNeeded(
+                state,
+                package,
+                pkgStoreDir,
+                planned.rootDir.view(),
+            )
+            let prevQRead = pkgSession.cacheBytesRead
+            pkgSession.publishQueries(state, package, Vec::<CachedUnitRow>.withCapacity(0))
+            pkgBytesRead += pkgSession.cacheBytesRead - prevQRead
+            pkgBytesWritten += pkgSession.cacheBytesWritten
         }
-        // Ensure every concrete non-generic function and trait-impl method owned by `P` is reachable
-        // so downstream consumers can call any exported/package-reachable function or vtable method.
-        for fi in 0..totalFns {
-            let func = state.hir.function(fi)
-            if func.isExample || func.isInterfaceMethod || isGenericTemplateFn(state, fi) {
-                continue
-            }
-            if func.moduleId < modCount &&
-                package.modules.at(func.moduleId).packageName.view() == planned.name.view() {
-                let _ = reachableMask.replaceAt(fi, true)
-            }
-        }
+    } else {
+        // Ensure all concrete non-generic trait impls owned by P have reachable vtables.
         if state.hir.reachableVtables.len() < state.hir.impls.len() {
             while state.hir.reachableVtables.len() < state.hir.impls.len() {
                 state.hir.reachableVtables.push(false)
@@ -1445,123 +1491,305 @@ fun compileSinglePackageArtifact(
                 rec.moduleId < modCount &&
                 package.modules.at(rec.moduleId).packageName.view() == planned.name.view() {
                 let _ = state.hir.reachableVtables.replaceAt(ii, true)
-                for mi in 0..rec.methods.len() {
-                    let mFn = rec.methods.at(mi)
-                    if mFn < totalFns && !isGenericTemplateFn(state, mFn) {
-                        let _ = reachableMask.replaceAt(mFn, true)
-                    }
-                }
             }
         }
 
-        var lowerMask = Vec::<Bool>.withCapacity(totalFns)
-        for fi in 0..totalFns {
-            var shouldLower = false
-            if reachableMask.at(fi) {
-                let func = state.hir.function(fi)
-                if func.hasBody && !func.isExtern && !func.isInterfaceMethod &&
-                    !isGenericTemplateFn(state, fi) {
-                    let sym = effectiveLlvmSymbol(func)
-                    let alreadyPrecompiled = upstreamSymSet.get(sym.view()) != noIdxPa
-                    if !alreadyPrecompiled {
-                        let ownedByPkg = func.moduleId < modCount &&
-                            package.modules.at(func.moduleId).packageName.view() == planned.name.view()
-                        if ownedByPkg || isMonoInstanceFn(func) ||
-                            func.name.view().startsWith("__closure_") {
-                            shouldLower = true
+        // Count concrete non-generic body functions owned by P to decide single vs multi-unit.
+        var pkgOwnedFnCount: USize = 0
+        for fi in 0..stableFnCount {
+            if fi >= state.hir.functions.len() {
+                break
+            }
+            let func = state.hir.function(fi)
+            if func.hasBody && !func.isExtern && !func.isExample && !func.isInterfaceMethod &&
+                !isGenericTemplateFn(state, fi) && func.moduleId < modCount &&
+                package.modules.at(func.moduleId).packageName.view() == planned.name.view() {
+                pkgOwnedFnCount += 1
+            }
+        }
+        let pkgUnitCount = resolvedPackageUnitCount(options.jobs, options.release, pkgOwnedFnCount)
+        let scopedUpLink = collectUpstreamLinkSummary(
+            scopedUpstream,
+            package.rootManifest.target.profile,
+        )
+        var pkgPlan = planDevCodegenUnits(
+            mut pkgSession,
+            state,
+            package,
+            options,
+            pkgUnitCount,
+            pkgStoreDir,
+            clangPath,
+            triple.view(),
+            true,
+            move scopedUpLink,
+            planned.name.view(),
+        )
+
+        // Prepare & persist per-package module summaries + query shards BEFORE dirty materialization
+        // so unchanged query shards stay untouched with 0 re-encoding.
+        let prevQRead = pkgSession.cacheBytesRead
+        let prevQWrite = pkgSession.cacheBytesWritten
+        let pendingQuery = pkgSession.prepareQueryPublish(state, package, pkgPlan.unitRows)
+        pkgBytesRead += pkgSession.cacheBytesRead - prevQRead
+        pkgBytesWritten += pkgSession.cacheBytesWritten - prevQWrite
+        if pkgStoreDir.len() > 0 {
+            pkgBytesWritten += persistModuleSummariesIfNeeded(
+                state,
+                package,
+                pkgStoreDir,
+                planned.rootDir.view(),
+            )
+        }
+
+        // Deterministically assemble complete defined-symbol manifest across ALL units (clean + dirty).
+        var defSymIndex = StringIndexTable.new(stableFnCount * 2 + 64)
+        var defDidIndex = StringIndexTable.new(stableFnCount * 2 + 32)
+        var defIidIndex = StringIndexTable.new(pkgPlan.reachableInstIds.len() * 2 + 16)
+        for fi in 0..stableFnCount {
+            if fi >= state.hir.functions.len() || fi >= pkgPlan.reachableNonGen.len() ||
+                !pkgPlan.reachableNonGen.at(fi) {
+                continue
+            }
+            let func = state.hir.function(fi)
+            if func.isExample || func.isInterfaceMethod || isGenericTemplateFn(state, fi) {
+                continue
+            }
+            if func.moduleId >= modCount ||
+                package.modules.at(func.moduleId).packageName.view() != planned.name.view() {
+                continue
+            }
+            if func.abi == HirAbi.C {
+                continue
+            }
+            let sym = effectiveLlvmSymbol(func)
+            if sym.len() == 0 || sym.view().startsWith("runtime.") ||
+                upstreamSymSet.get(sym.view()) != noIdxPa {
+                continue
+            }
+            if defSymIndex.insert(sym.view(), objManifest.definedSymbols.len()) {
+                objManifest.definedSymbols.push(String.from(sym.view()))
+            }
+            if func.hasBody && func.isAsync && func.abi == HirAbi.Zeno {
+                var ctorSym = String.from(sym.view())
+                ctorSym.push(".ctor")
+                if upstreamSymSet.get(ctorSym.view()) == noIdxPa &&
+                    defSymIndex.insert(ctorSym.view(), objManifest.definedSymbols.len()) {
+                    objManifest.definedSymbols.push(move ctorSym)
+                }
+            }
+            if func.hasBody && func.defId.len() > 0 &&
+                defDidIndex.insert(func.defId.view(), objManifest.definedDefIds.len()) {
+                objManifest.definedDefIds.push(String.from(func.defId.view()))
+            }
+        }
+        for di in 0..state.hir.decls.len() {
+            let decl = state.hir.decls.at(di)
+            if decl.kind != HirDeclKind.Static || decl.moduleId >= modCount ||
+                package.modules.at(decl.moduleId).packageName.view() != planned.name.view() {
+                continue
+            }
+            let sym = staticSymbolForDecl(decl)
+            if upstreamSymSet.get(sym.view()) == noIdxPa {
+                objManifest.definedStaticSymbols.push(String.from(sym.view()))
+                if defSymIndex.insert(sym.view(), objManifest.definedSymbols.len()) {
+                    objManifest.definedSymbols.push(move sym)
+                }
+            }
+        }
+        for ii in 0..state.hir.impls.len() {
+            let rec = state.hir.impls.at(ii)
+            if !rec.hasInterface || rec.methods.len() == 0 || rec.genericParams.len() > 0 ||
+                rec.moduleId >= modCount ||
+                package.modules.at(rec.moduleId).packageName.view() != planned.name.view() {
+                continue
+            }
+            let sym = vtableSymbolForImpl(state, ii)
+            if upstreamSymSet.get(sym.view()) == noIdxPa {
+                objManifest.definedVtableSymbols.push(String.from(sym.view()))
+                if defSymIndex.insert(sym.view(), objManifest.definedSymbols.len()) {
+                    objManifest.definedSymbols.push(move sym)
+                }
+            }
+        }
+        for ri in 0..pkgPlan.reachableInstIds.len() {
+            let instIdText = pkgPlan.reachableInstIds.at(ri).view()
+            if pkgPlan.precompiledInstSet.get(instIdText) != noIdxPa {
+                continue
+            }
+            var mSym = String.empty()
+            var isAsyncMono = false
+            let liveQ = pkgPlan.liveMonoByInstId.get(instIdText)
+            if liveQ != noIdxPa && liveQ < state.monoFnIds.len() {
+                let mFnId = state.monoFnIds.at(liveQ)
+                if mFnId != noHirFn && mFnId < state.hir.functions.len() {
+                    let mFn = state.hir.function(mFnId)
+                    mSym = effectiveLlvmSymbol(mFn)
+                    isAsyncMono = mFn.hasBody && mFn.isAsync && mFn.abi == HirAbi.Zeno
+                }
+            } else {
+                let ci = pkgSession.cachedInstIndex.get(instIdText)
+                if ci != noIdxPa && ci < pkgSession.hotInsts.len() {
+                    let hBase = pkgSession.hotInsts.at(ci).baseDefId.view()
+                    let baseQual = qualifiedNameForCachedBaseDef(
+                        state,
+                        pkgSession.defIdToFn,
+                        hBase,
+                    )
+                    if baseQual.len() > 0 {
+                        mSym = monoLlvmSymbolFromBase(baseQual.view(), instIdText)
+                        let baseFnId = pkgSession.defIdToFn.get(hBase)
+                        if baseFnId != noIdxPa && baseFnId < state.hir.functions.len() {
+                            let baseFn = state.hir.function(baseFnId)
+                            isAsyncMono = baseFn.hasBody && baseFn.isAsync && baseFn.abi == HirAbi.Zeno
                         }
                     }
                 }
             }
-            lowerMask.push(shouldLower)
+            if mSym.len() == 0 || upstreamSymSet.get(mSym.view()) != noIdxPa {
+                continue
+            }
+            if defIidIndex.insert(instIdText, objManifest.definedInstIds.len()) {
+                objManifest.definedInstIds.push(String.from(instIdText))
+            }
+            if defSymIndex.insert(mSym.view(), objManifest.definedSymbols.len()) {
+                objManifest.definedSymbols.push(String.from(mSym.view()))
+            }
+            if isAsyncMono {
+                var ctorSym = String.from(mSym.view())
+                ctorSym.push(".ctor")
+                if upstreamSymSet.get(ctorSym.view()) == noIdxPa &&
+                    defSymIndex.insert(ctorSym.view(), objManifest.definedSymbols.len()) {
+                    objManifest.definedSymbols.push(move ctorSym)
+                }
+            }
         }
-
-        var mirOptions = defaultMirLowerOptions()
-        mirOptions.buildTestHarness = false
-        mirOptions.panicStrategy = package.rootManifest.panic.strategy
-        let lowered = lowerHirSubsetToMir(
-            move state.hir,
-            move mirOptions,
-            lowerMask,
-            move reachableMask,
-        )
-        if hasErrorDiagnostic(lowered.diagnostics) {
-            emptyOut.diagnostics = move lowered.diagnostics
-            emptyOut.diagnosticFiles = cloneFileTable(package.files)
-            return move emptyOut
-        }
-
-        var emitOptions = defaultLlvmEmitOptions(triple)
-        for i in 0..package.files.len() {
-            let _ = emitOptions.sourceFiles.add(package.files.path(i))
-        }
-        emitOptions.profile = package.rootManifest.target.profile
-        emitOptions.abortOnPanic = package.rootManifest.panic.strategy == PanicStrategy.Abort
-        emitOptions.usePanicHandler = false
-        emitOptions.panicStack = package.rootManifest.panic.stack
-        emitOptions.oomStrategy = package.rootManifest.oom.strategy
-        emitOptions.releaseMode = options.release
-        emitOptions.packageEmitName = String.from(planned.name.view())
-        emitOptions.separatePackageLink = true
-        emitOptions.upstreamReferencesStdEnv = refsStdEnv
-        emitOptions.precompiledSymbols = move precompiledSymbols
-        emitOptions.modulePackages = move modulePackages
-
-        let emitted = emitPackageLlvmIr(move lowered.hir, move lowered.module, move emitOptions)
-        if hasErrorDiagnostic(emitted.diagnostics) {
-            emptyOut.diagnostics = move emitted.diagnostics
-            emptyOut.diagnosticFiles = cloneFileTable(package.files)
-            return move emptyOut
-        }
-        hasCompiledObjects = true
-        objManifest.definedSymbols = move emitted.definedSymbols
-        objManifest.definedDefIds = move emitted.definedDefIds
-        objManifest.definedInstIds = move emitted.definedInstIds
-        objManifest.definedVtableSymbols = move emitted.definedVtableSymbols
-        objManifest.definedStaticSymbols = move emitted.definedStaticSymbols
         objManifest.referencesStdEnv = refsStdEnv
 
         let hasAnyDefs = objManifest.definedSymbols.len() > 0 ||
             objManifest.definedVtableSymbols.len() > 0 ||
             objManifest.definedStaticSymbols.len() > 0
-        if hasAnyDefs && emitted.ir.len() > 0 {
-            var kdCheck = Digest256.new()
-            kdCheck.updateField("ZPA1_PKG_OBJ_V1")
-            kdCheck.updateField(planned.name.view())
-            kdCheck.updateField(compilerDigest)
-            kdCheck.updateField(clangDigest)
-            kdCheck.updateBool(options.release)
-            kdCheck.updateField(triple)
-            kdCheck.updateField(emitted.ir.view())
-            let preKey = kdCheck.finishHex()
-            let wasAlreadyCached = verifyObjectBlob(pkgStoreDir, preKey.view())
-            var compileDiags = Vec::<Diagnostic>.withCapacity(2)
-            match compilePackageIrToObjectBlob(
-                pkgStoreDir,
-                clangPath,
-                triple,
-                options.release,
-                planned.name.view(),
-                compilerDigest,
-                clangDigest,
-                emitted.ir.view(),
-                mut compileDiags,
-            ) {
-                Some(objKey) => {
-                    objManifest.objectKeys.push(move objKey)
-                    if wasAlreadyCached {
-                        reusedObj = true
-                    } else {
-                        compiledObj = true
-                    }
+        if hasAnyDefs {
+            // Materialize ONLY dirty codegen units on demand (0 materialization for clean units!).
+            let matPrevRead = pkgSession.cacheBytesRead
+            materializeDirtyDevUnits(mut pkgSession, mut state, mut package, mut pkgPlan)
+            pkgBytesRead += pkgSession.cacheBytesRead - matPrevRead
+            pkgFilesParsed += package.lazyFilesParsed
+
+            var unitIrPaths = Vec::<String>.withCapacity(pkgUnitCount)
+            for _ in 0..pkgUnitCount {
+                unitIrPaths.push(String.empty())
+            }
+            if pkgPlan.dirtyUnitIds.len() > 0 {
+                var mirOptions = defaultMirLowerOptions()
+                mirOptions.buildTestHarness = false
+                mirOptions.panicStrategy = package.rootManifest.panic.strategy
+                let lowered = lowerHirSubsetToMir(
+                    move state.hir,
+                    move mirOptions,
+                    pkgPlan.lowerMask,
+                    move pkgPlan.reachableMask,
+                )
+                if hasErrorDiagnostic(lowered.diagnostics) {
+                    emptyOut.diagnostics = move lowered.diagnostics
+                    emptyOut.diagnosticFiles = cloneFileTable(package.files)
+                    return move emptyOut
                 }
-                None => {
-                    emptyOut.diagnostics = move compileDiags
+
+                var emitOptions = defaultLlvmEmitOptions(triple.view())
+                for i in 0..package.files.len() {
+                    let _ = emitOptions.sourceFiles.add(package.files.path(i))
+                }
+                emitOptions.profile = package.rootManifest.target.profile
+                emitOptions.abortOnPanic = package.rootManifest.panic.strategy == PanicStrategy.Abort
+                emitOptions.usePanicHandler = false
+                emitOptions.panicStack = package.rootManifest.panic.stack
+                emitOptions.oomStrategy = package.rootManifest.oom.strategy
+                emitOptions.releaseMode = options.release
+                emitOptions.unitCount = pkgUnitCount
+                emitOptions.packageEmitName = String.from(planned.name.view())
+                emitOptions.separatePackageLink = true
+                emitOptions.upstreamReferencesStdEnv = refsStdEnv
+                emitOptions.precompiledSymbols = move precompiledSymbols
+                emitOptions.modulePackages = move modulePackages
+
+                let tmpDir = pathJoin(packageArtifactDir(pkgStoreDir).view(), "tmp")
+                let _ = createDirAll(tmpDir.view())
+                var irPrefix = String.empty()
+                var attempt: USize = 0
+                while attempt < 128 {
+                    var nm = String.from("pkg_")
+                    nm.push(planned.name.view())
+                    nm.push("_")
+                    nm.push(sourceImplHash.slice(0, 12))
+                    nm.push("_")
+                    nm.pushFormat(attempt)
+                    let cand = pathJoin(tmpDir.view(), nm.view())
+                    var probe = String.from(cand.view())
+                    probe.push(".unit0.ll")
+                    if !exists(probe.view()) {
+                        irPrefix = move cand
+                        break
+                    }
+                    attempt += 1
+                }
+                if irPrefix.len() == 0 {
+                    irPrefix = pathJoin(tmpDir.view(), planned.name.view())
+                }
+
+                let emitted = emitLlvmUnitsToFiles(
+                    move lowered.hir,
+                    move lowered.module,
+                    move emitOptions,
+                    pkgPlan.dirtyUnitIds,
+                    irPrefix.view(),
+                )
+                unitIrPaths = move emitted.unitIrPaths
+                if hasErrorDiagnostic(emitted.diagnostics) {
+                    for j in 0..unitIrPaths.len() {
+                        if unitIrPaths.at(j).len() > 0 {
+                            let _ = removeFile(unitIrPaths.at(j).view())
+                        }
+                    }
+                    emptyOut.diagnostics = move emitted.diagnostics
                     emptyOut.diagnosticFiles = cloneFileTable(package.files)
                     return move emptyOut
                 }
             }
+
+            var compileDiags = Vec::<Diagnostic>.withCapacity(2)
+            let toolRes = compilePackageUnitsToObjectCache(
+                options,
+                pkgStoreDir,
+                planned.name.view(),
+                clangPath,
+                triple.view(),
+                move pkgPlan.hits,
+                pkgPlan.objectKeys.clone(),
+                unitIrPaths.clone(),
+                mut compileDiags,
+            )
+            for j in 0..unitIrPaths.len() {
+                if unitIrPaths.at(j).len() > 0 {
+                    let _ = removeFile(unitIrPaths.at(j).view())
+                }
+            }
+            if !toolRes.ok {
+                emptyOut.diagnostics = move compileDiags
+                emptyOut.diagnosticFiles = cloneFileTable(package.files)
+                return move emptyOut
+            }
+            compiledObjCount = toolRes.objectsCompiled
+            reusedObjCount = toolRes.objectsReused
+            pkgBytesWritten += toolRes.cacheBytesWritten
+            for oi in 0..pkgPlan.objectKeys.len() {
+                objManifest.objectKeys.push(String.from(pkgPlan.objectKeys.at(oi).view()))
+            }
         }
+        if pendingQuery.indexPath.len() > 0 && pendingQuery.indexBytes.len() > 0 {
+            pkgBytesWritten += commitPendingQueryIndex(move pendingQuery)
+        }
+        hasCompiledObjects = true
     }
 
     var art = PackageArtifact {
@@ -1570,7 +1798,7 @@ fun compileSinglePackageArtifact(
         packageRootDir: String.from(planned.rootDir.view()),
         isBuiltin: planned.isBuiltin,
         targetOs: targetOs,
-        targetTriple: String.from(triple),
+        targetTriple: move triple,
         profileCode: profileCodeOf(package.rootManifest.target.profile),
         panicStrategyCode: panicStrategyCodeOf(package.rootManifest.panic.strategy),
         panicStackCode: panicStackCodeOf(package.rootManifest.panic.stack),
@@ -1601,8 +1829,13 @@ fun compileSinglePackageArtifact(
         artifact: move art,
         diagnostics: Vec::<Diagnostic>.withCapacity(0),
         diagnosticFiles: FileTable.new(),
-        objectCompiled: compiledObj,
-        objectReused: reusedObj,
+        filesParsed: pkgFilesParsed,
+        functionsChecked: pkgFnsChecked,
+        functionsReused: pkgFnsReused,
+        objectsCompiled: compiledObjCount,
+        objectsReused: reusedObjCount,
+        bytesRead: pkgBytesRead,
+        bytesWritten: pkgBytesWritten,
     }
 }
 
@@ -1807,17 +2040,22 @@ pub fun prepareUpstreamPackageArtifacts(
             compiled.artifact,
         )
         result.packagesCompiled += 1
-        if compiled.objectCompiled {
-            result.packageObjectsCompiled += 1
-        } else if compiled.objectReused {
-            result.packageObjectsReused += 1
-        }
-        result.bytesWritten += saved.bytesWritten
+        result.packageFilesParsed += compiled.filesParsed
+        result.packageFunctionsChecked += compiled.functionsChecked
+        result.packageFunctionsReused += compiled.functionsReused
+        result.packageObjectsCompiled += compiled.objectsCompiled
+        result.packageObjectsReused += compiled.objectsReused
+        result.bytesRead += compiled.bytesRead
+        result.bytesWritten += compiled.bytesWritten + saved.bytesWritten
         if options.explain {
             var msg = String.from("zeno package ")
             msg.push(planned.name.view())
             msg.push(" built (objects=")
-            msg.pushFormat(compiled.artifact.objectManifest.objectKeys.len())
+            msg.pushFormat(compiled.objectsCompiled)
+            if compiled.objectsReused > 0 {
+                msg.push(" reused=")
+                msg.pushFormat(compiled.objectsReused)
+            }
             msg.push(")")
             eprintln(msg.view())
         }

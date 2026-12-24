@@ -3,11 +3,14 @@
 //! object cache, and materializes only dirty codegen units on demand.
 
 use core.char.{parseI64, parseU64}
-use zeno.backend.codegenUnits.{codegenUnitForHirFn, codegenUnitForKey}
+use zeno.backend.codegenUnits.{
+    codegenUnitForHirFn, codegenUnitForKey, codegenUnitForPackageHirFn, codegenUnitForPackageKey,
+    stripClosureSegments,
+}
 use zeno.backend.link.probeUnitCacheKeys
 use zeno.cli.options.CliOptions
 use zeno.diag.Diagnostic
-use zeno.driver.packageBuild.UpstreamLinkSummary
+use zeno.packageArtifactTypes.UpstreamLinkSummary
 use zeno.driver.queryEngine.{
     CachedBodyRow, CachedInstanceRow, CachedMirRow, CachedUnitRow, QuerySession, StringIndexTable,
     StringValueTable, bodyUnitFingerprint, cloneCachedInstanceRow, instanceUnitFingerprint,
@@ -460,6 +463,7 @@ pub fun parseCanonicalTypeToHir(
 
 pub struct DevUnitPlan {
     pub unitCount: USize
+    pub packageEmitName: String
     pub separatePackageLink: Bool
     pub upstreamObjectStoreDirs: Vec<String>
     pub upstreamObjectKeys: Vec<String>
@@ -509,7 +513,26 @@ fun fnIsPrecompiledInUpstream(func: HirFunction, precompiledSymSet: StringIndexT
     return false
 }
 
-fun staticSymbolForDecl(decl: HirDecl) -> String {
+fun unitForKeyInPlan(key: Text, unitCount: USize, packageEmitName: Text) -> USize {
+    if packageEmitName.len() > 0 {
+        return codegenUnitForPackageKey(key, unitCount)
+    }
+    return codegenUnitForKey(key, unitCount)
+}
+
+fun unitForHirFnInPlan(
+    hir: HirModule,
+    fnId: HirFnId,
+    unitCount: USize,
+    packageEmitName: Text,
+) -> USize {
+    if packageEmitName.len() > 0 {
+        return codegenUnitForPackageHirFn(hir, fnId, unitCount)
+    }
+    return codegenUnitForHirFn(hir, fnId, unitCount)
+}
+
+pub fun staticSymbolForDecl(decl: HirDecl) -> String {
     var out = String.from("zeno.static.")
     if decl.defId.len() > 0 {
         out.push(shortFingerprintText(decl.defId.view()).view())
@@ -519,7 +542,7 @@ fun staticSymbolForDecl(decl: HirDecl) -> String {
     return move out
 }
 
-fun vtableSymbolForImpl(state: SemaState, implIndex: USize) -> String {
+pub fun vtableSymbolForImpl(state: SemaState, implIndex: USize) -> String {
     var out = String.from("zeno.vtable.")
     if implIndex < state.hir.impls.len() {
         let rec = state.hir.impls.at(implIndex)
@@ -701,7 +724,9 @@ pub fun planDevCodegenUnits(
     triple: Text,
     separatePackageLink: Bool,
     move upstreamLink: UpstreamLinkSummary,
+    packageEmitName: Text,
 ) -> DevUnitPlan {
+    let isPkgMode = packageEmitName.len() > 0
     let stableCount = state.bodyReuse.len()
     let totalFns = state.hir.functions.len()
     var precompiledSymSet = StringIndexTable.new(upstreamLink.definedSymbols.len() * 2 + 16)
@@ -734,8 +759,12 @@ pub fun planDevCodegenUnits(
     }
     var closureFnIds = Vec::<HirFnId>.withCapacity(8)
     for fnId in stableCount..totalFns {
-        if fnId < state.fnMetas.len() && isClosureDefId(state.fnMetas.at(fnId).defId.view()) {
-            closureFnIds.push(fnId)
+        if fnId < state.fnMetas.len() {
+            let cm = state.fnMetas.at(fnId)
+            if isClosureDefId(cm.defId.view()) &&
+                (cm.instanceId.len() == 0 || cm.instanceId.view() == cm.defId.view()) {
+                closureFnIds.push(fnId)
+            }
         }
     }
 
@@ -757,10 +786,17 @@ pub fun planDevCodegenUnits(
 
     let hasHirReachable = state.hir.reachable.len() == totalFns
     let hasVtableMask = state.hir.reachableVtables.len() == state.hir.impls.len()
-    let hasEntry = state.hir.hasEntryFn && state.hir.entryFnId < totalFns
+    let hasEntry = !isPkgMode && state.hir.hasEntryFn && state.hir.entryFnId < totalFns
     for fnId in 0..stableCount {
         let f = state.hir.function(fnId)
         if f.isExample || isGenericTemplateFn(state, fnId) || f.isInterfaceMethod {
+            continue
+        }
+        if isPkgMode {
+            if f.moduleId < package.modules.len() &&
+                package.modules.at(f.moduleId).packageName.view() == packageEmitName {
+                enqueueNonGen(fnId, stableCount, mut reachableNonGen, mut fnQueue)
+            }
             continue
         }
         if !hasEntry {
@@ -787,17 +823,24 @@ pub fun planDevCodegenUnits(
     if hasEntry {
         enqueueNonGen(state.hir.entryFnId, stableCount, mut reachableNonGen, mut fnQueue)
     }
-    if state.hir.panicHandler != noHirFn {
+    if !isPkgMode && state.hir.panicHandler != noHirFn {
         enqueueNonGen(state.hir.panicHandler, stableCount, mut reachableNonGen, mut fnQueue)
     }
-    if state.hir.oomHandler != noHirFn {
+    if !isPkgMode && state.hir.oomHandler != noHirFn {
         enqueueNonGen(state.hir.oomHandler, stableCount, mut reachableNonGen, mut fnQueue)
     }
     for i in 0..state.hir.impls.len() {
-        if hasVtableMask && !state.hir.reachableVtables.at(i) {
+        let rec = state.hir.impls.at(i)
+        if isPkgMode {
+            let ownedConcrete = rec.hasInterface && rec.methods.len() > 0 &&
+                rec.genericParams.len() == 0 && rec.moduleId < package.modules.len() &&
+                package.modules.at(rec.moduleId).packageName.view() == packageEmitName
+            if !ownedConcrete {
+                continue
+            }
+        } else if hasVtableMask && !state.hir.reachableVtables.at(i) {
             continue
         }
-        let rec = state.hir.impls.at(i)
         if rec.hasInterface {
             for m in 0..rec.methods.len() {
                 let mFn = rec.methods.at(m)
@@ -924,10 +967,13 @@ pub fun planDevCodegenUnits(
                     enqueueNonGen(rid, stableCount, mut reachableNonGen, mut fnQueue)
                 } else if rid < state.fnMetas.len() {
                     let rDef = state.fnMetas.at(rid).defId.view()
-                    if isClosureDefId(rDef) {
+                    let rInst = state.fnMetas.at(rid).instanceId.view()
+                    if rInst.len() > 0 && rInst != rDef {
+                        enqueueInst(rInst, mut reachableInstSet, mut reachableInstIds)
+                    } else if isClosureDefId(rDef) {
                         enqueueClosure(rid, mut reachableClosure, mut fnQueue)
                     } else {
-                        enqueueInst(state.fnMetas.at(rid).instanceId.view(), mut reachableInstSet, mut reachableInstIds)
+                        enqueueInst(rInst, mut reachableInstSet, mut reachableInstIds)
                     }
                 }
             }
@@ -1011,6 +1057,10 @@ pub fun planDevCodegenUnits(
         if isGenericTemplateFn(state, fnId) || func.isInterfaceMethod {
             continue
         }
+        if isPkgMode && (func.moduleId >= package.modules.len() ||
+            package.modules.at(func.moduleId).packageName.view() != packageEmitName) {
+            continue
+        }
         if separatePackageLink && fnIsPrecompiledInUpstream(func, precompiledSymSet) {
             continue
         }
@@ -1027,7 +1077,7 @@ pub fun planDevCodegenUnits(
             }
             continue
         }
-        let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
+        let u = unitForHirFnInPlan(state.hir, fnId, unitCount, packageEmitName)
         // Fast path: restored bodies carry precomputed `unitFp` in the Hot shard -> 0 Cold reads!
         var hotFp = String.empty()
         if state.bodyReuse.at(fnId) == BodyReuse.Restored {
@@ -1084,7 +1134,7 @@ pub fun planDevCodegenUnits(
             continue
         }
         let func = state.hir.function(cFn)
-        let u = codegenUnitForHirFn(state.hir, cFn, unitCount)
+        let u = unitForHirFnInPlan(state.hir, cFn, unitCount, packageEmitName)
         match session.buildBodyRowForFn(state, package, stableCount, cFn, true) {
             Some(row) => {
                 let fp = bodyUnitFingerprint(row, func.llvmSymbol.view(), false, "")
@@ -1160,7 +1210,7 @@ pub fun planDevCodegenUnits(
                     unitEntries.atMut(0).push(move entry)
                 }
             } else {
-                let u = codegenUnitForKey(row.instanceId.view(), unitCount)
+                let u = unitForKeyInPlan(row.instanceId.view(), unitCount, packageEmitName)
                 var entry = String.from("M:")
                 entry.push(row.instanceId.view())
                 entry.push("\t")
@@ -1188,7 +1238,7 @@ pub fun planDevCodegenUnits(
                     unitEntries.atMut(0).push(move entry)
                 }
             } else {
-                let u = codegenUnitForKey(hRow.instanceId.view(), unitCount)
+                let u = unitForKeyInPlan(hRow.instanceId.view(), unitCount, packageEmitName)
                 var entry = String.from("M:")
                 entry.push(hRow.instanceId.view())
                 entry.push("\t")
@@ -1198,23 +1248,29 @@ pub fun planDevCodegenUnits(
         }
     }
 
-    // 4. Unit 0 global items: entry wrapper, std.env init, static globals, and vtables.
-    var entryRow = String.from("G:entry\t")
-    if hasEntry {
-        let ef = state.hir.function(state.hir.entryFnId)
-        entryRow.push(ef.defId.view())
-        entryRow.push("|")
-        entryRow.push(ef.llvmSymbol.view())
-        entryRow.push("|")
-        entryRow.push(session.signatureFingerprint(state, ef.defId.view()).view())
+    // 4. Unit 0 global items: entry wrapper (root only), std.env init, static globals, and vtables.
+    if !isPkgMode {
+        var entryRow = String.from("G:entry\t")
+        if hasEntry {
+            let ef = state.hir.function(state.hir.entryFnId)
+            entryRow.push(ef.defId.view())
+            entryRow.push("|")
+            entryRow.push(ef.llvmSymbol.view())
+            entryRow.push("|")
+            entryRow.push(session.signatureFingerprint(state, ef.defId.view()).view())
+        }
+        entryRow.push("|env=")
+        entryRow.push(if usesStdEnv { "1" } else { "0" })
+        unitEntries.atMut(0).push(move entryRow)
     }
-    entryRow.push("|env=")
-    entryRow.push(if usesStdEnv { "1" } else { "0" })
-    unitEntries.atMut(0).push(move entryRow)
 
     for di in 0..state.hir.decls.len() {
         let decl = state.hir.decls.at(di)
         if decl.kind != HirDeclKind.Static {
+            continue
+        }
+        if isPkgMode && (decl.moduleId >= package.modules.len() ||
+            package.modules.at(decl.moduleId).packageName.view() != packageEmitName) {
             continue
         }
         if separatePackageLink && precompiledSymSet.get(staticSymbolForDecl(decl).view()) != noIdx {
@@ -1237,11 +1293,16 @@ pub fun planDevCodegenUnits(
     }
 
     for ii in 0..state.hir.impls.len() {
-        if hasVtableMask && !state.hir.reachableVtables.at(ii) {
-            continue
-        }
         let rec = state.hir.impls.at(ii)
         if !rec.hasInterface || rec.methods.len() == 0 {
+            continue
+        }
+        if isPkgMode {
+            if rec.genericParams.len() > 0 || rec.moduleId >= package.modules.len() ||
+                package.modules.at(rec.moduleId).packageName.view() != packageEmitName {
+                continue
+            }
+        } else if hasVtableMask && !state.hir.reachableVtables.at(ii) {
             continue
         }
         if separatePackageLink && precompiledSymSet.get(vtableSymbolForImpl(state, ii).view()) != noIdx {
@@ -1301,6 +1362,10 @@ pub fun planDevCodegenUnits(
         if separatePackageLink {
             d.updateField("ZENO_SEP_PKG_V1")
         }
+        if isPkgMode {
+            d.updateField("ZENO_PKG_UNIT_V1")
+            d.updateField(packageEmitName)
+        }
         d.updateU64(u as U64)
         d.updateU64(unitCount as U64)
         d.updateField(session.envFingerprint.view())
@@ -1331,6 +1396,7 @@ pub fun planDevCodegenUnits(
 
     return DevUnitPlan {
         unitCount: unitCount,
+        packageEmitName: String.from(packageEmitName),
         separatePackageLink: separatePackageLink,
         upstreamObjectStoreDirs: move upstreamLink.objectStoreDirs,
         upstreamObjectKeys: move upstreamLink.objectKeys,
@@ -1408,6 +1474,8 @@ pub fun materializeDirtyDevUnits(
         return
     }
     let unitCount = plan.unitCount
+    let pkgEmit = String.from(plan.packageEmitName.view())
+    let isPkgMode = pkgEmit.len() > 0
     var isDirty = Vec::<Bool>.withCapacity(unitCount)
     for _ in 0..unitCount {
         isDirty.push(false)
@@ -1434,10 +1502,14 @@ pub fun materializeDirtyDevUnits(
         if !f.hasBody || f.isExtern || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
             continue
         }
+        if isPkgMode && (f.moduleId >= package.modules.len() ||
+            package.modules.at(f.moduleId).packageName.view() != pkgEmit.view()) {
+            continue
+        }
         if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
             continue
         }
-        let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
+        let u = unitForHirFnInPlan(state.hir, fnId, unitCount, pkgEmit.view())
         if u < unitCount && isDirty.at(u) {
             if materializePendingBodyByFnId(mut state, mut package, fnId) {
                 dirtySeedFns.push(fnId)
@@ -1463,11 +1535,23 @@ pub fun materializeDirtyDevUnits(
         let baseDef = String.from(session.hotInsts.at(ci).baseDefId.view())
         let baseFnId = session.defIdToFn.get(baseDef.view())
         if baseFnId == noIdx || baseFnId >= state.hir.functions.len() {
+            if isClosureDefId(baseDef.view()) {
+                let parentInst = stripClosureSegments(instIdText)
+                if plan.reachableInstSet.get(parentInst.view()) != noIdx {
+                    // Enclosing monomorphized function sits in the same unit and will recreate
+                    // this monomorphized closure automatically when instantiated.
+                    continue
+                }
+            }
             fallbackNeeded = true
             continue
         }
         let isShim = !state.hir.function(baseFnId).hasBody || state.hir.function(baseFnId).isExtern
-        let u: USize = if isShim { 0 } else { codegenUnitForKey(instIdText, unitCount) }
+        let u: USize = if isShim {
+            0
+        } else {
+            unitForKeyInPlan(instIdText, unitCount, pkgEmit.view())
+        }
         if u < unitCount && isDirty.at(u) {
             match session.loadCachedInstanceColdSpec(ci) {
                 Some(coldSpec) => {
@@ -1488,8 +1572,12 @@ pub fun materializeDirtyDevUnits(
         for fnId in 0..stableCount {
             if fnId < plan.reachableNonGen.len() && plan.reachableNonGen.at(fnId) &&
                 state.bodyReuse.at(fnId) == BodyReuse.Restored {
-                if plan.separatePackageLink &&
-                    fnIsPrecompiledInUpstream(state.hir.function(fnId), plan.precompiledSymSet) {
+                let f = state.hir.function(fnId)
+                if isPkgMode && (f.moduleId >= package.modules.len() ||
+                    package.modules.at(f.moduleId).packageName.view() != pkgEmit.view()) {
+                    continue
+                }
+                if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
                     continue
                 }
                 if materializePendingBodyByFnId(mut state, mut package, fnId) {
@@ -1517,7 +1605,11 @@ pub fun materializeDirtyDevUnits(
             isSeed = fnId < plan.reachableNonGen.len() && plan.reachableNonGen.at(fnId)
         } else if !isSeed && fnId < state.fnMetas.len() {
             let meta = state.fnMetas.at(fnId)
-            if isClosureDefId(meta.defId.view()) {
+            if meta.instanceId.len() > 0 && meta.instanceId.view() != meta.defId.view() {
+                if plan.reachableInstSet.get(meta.instanceId.view()) != noIdx {
+                    isSeed = true
+                }
+            } else if isClosureDefId(meta.defId.view()) {
                 match meta.defId.view().find("::closure#") {
                     Some(pos) => {
                         let parentDef = meta.defId.view().slice(0, pos)
@@ -1603,10 +1695,14 @@ pub fun materializeDirtyDevUnits(
         if !f.hasBody || f.isExtern || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
             continue
         }
+        if isPkgMode && (f.moduleId >= package.modules.len() ||
+            package.modules.at(f.moduleId).packageName.view() != pkgEmit.view()) {
+            continue
+        }
         if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
             continue
         }
-        let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
+        let u = unitForHirFnInPlan(state.hir, fnId, unitCount, pkgEmit.view())
         if u < unitCount && isDirty.at(u) {
             if materializePendingBodyByFnId(mut state, mut package, fnId) {
                 extraSeedFns.push(fnId)
@@ -1663,10 +1759,18 @@ pub fun materializeDirtyDevUnits(
         if !f.hasBody || f.isExtern || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
             continue
         }
+        if isPkgMode {
+            let isMonoOrClosure = (f.instanceId.len() > 0 && f.instanceId.view() != f.defId.view()) ||
+                f.name.view().startsWith("__closure_")
+            if !isMonoOrClosure && (f.moduleId >= package.modules.len() ||
+                package.modules.at(f.moduleId).packageName.view() != pkgEmit.view()) {
+                continue
+            }
+        }
         if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
             continue
         }
-        let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
+        let u = unitForHirFnInPlan(state.hir, fnId, unitCount, pkgEmit.view())
         if u < unitCount && isDirty.at(u) {
             let _ = lowerMask.replaceAt(fnId, true)
         }

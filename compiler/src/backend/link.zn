@@ -7,8 +7,8 @@ use std.process.Command
 use std.task.{Executor, Task, TaskError, offload}
 use std.time.Instant
 use zeno.cache.store.{
-    cachedToolContentDigest, canonicalPathOrRaw, isValidHex64, linkPlanPath, restoreObjectBlob,
-    verifyObjectBlob, writeBytesAtomicSafe, writeObjectBlob,
+    cachedToolContentDigest, canonicalPathOrRaw, isValidHex64, linkPlanPath, packageArtifactDir,
+    restoreObjectBlob, verifyObjectBlob, writeBytesAtomicSafe, writeObjectBlob,
 }
 use zeno.cli.options.{CliOptions, ensureParentDirectory}
 use zeno.diag.{Diagnostic, makeError}
@@ -812,4 +812,204 @@ pub fun runToolchainUnits(
         }
     }
     return failedToolchainResult()
+}
+
+/// Compiles only dirty codegen units (`!hits[u]`) of an upstream library package directly into
+/// `<pkgStoreDir>/objects/<h2>/<key64>.zobj`, skipping clean units completely (0 restores, 0 clang).
+/// Uses a parallel `Executor` worker pool when 2+ units are dirty, or runs inline for 1 dirty unit.
+pub fun compilePackageUnitsToObjectCache(
+    options: CliOptions,
+    pkgStoreDir: Text,
+    pkgName: Text,
+    clangPath: Text,
+    triple: Text,
+    hits: Vec<Bool>,
+    objectKeys: Vec<String>,
+    unitIrPaths: Vec<String>,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ToolchainResult {
+    let count = objectKeys.len()
+    if count == 0 || hits.len() < count {
+        return ToolchainResult {
+            ok: true,
+            objectsCompiled: 0,
+            objectsReused: 0,
+            compileNs: 0,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: 0,
+        }
+    }
+    var dirtyIndices = Vec::<USize>.withCapacity(count)
+    for i in 0..count {
+        if !hits.at(i) {
+            dirtyIndices.push(i)
+        }
+    }
+    let reusedCount = count - dirtyIndices.len()
+    if dirtyIndices.len() == 0 {
+        return ToolchainResult {
+            ok: true,
+            objectsCompiled: 0,
+            objectsReused: reusedCount,
+            compileNs: 0,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: 0,
+        }
+    }
+
+    let unitStart = Instant.now()
+    let tmpBase = pathJoin(packageArtifactDir(pkgStoreDir).view(), "tmp")
+    let _ = createDirAll(tmpBase.view())
+    var tempDir = String.empty()
+    var attempt: USize = 0
+    while attempt < 512 {
+        var name = String.from("pkgu_")
+        name.push(pkgName)
+        name.push("_")
+        let firstKey = objectKeys.at(dirtyIndices.at(0)).view()
+        if firstKey.len() >= 12 {
+            name.push(firstKey.slice(0, 12))
+        } else {
+            name.push("u")
+        }
+        name.push("_")
+        name.pushFormat(attempt)
+        let candidate = pathJoin(tmpBase.view(), name.view())
+        if !exists(candidate.view()) {
+            match createDirAll(candidate.view()) {
+                Ok(_) => {
+                    tempDir = move candidate
+                    break
+                }
+                Err(_) => {}
+            }
+        }
+        attempt += 1
+    }
+    if tempDir.len() == 0 {
+        diagnostics.push(makeToolchainDiagnostic("cannot create package unit staging directory"))
+        return failedToolchainResult()
+    }
+
+    var compileFlags = Vec::<String>.withCapacity(4)
+    compileFlags.push(if options.release { String.from("-Oz") } else { String.from("-O0") })
+    if isWindowsTriple(triple) {
+        compileFlags.push(String.from("-Wno-override-module"))
+    }
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(clangTargetTriple(triple).view())
+        compileFlags.push(move targetArg)
+    }
+
+    if dirtyIndices.len() == 1 {
+        let u = dirtyIndices.at(0)
+        var objName = String.from("unit")
+        objName.pushFormat(u)
+        objName.push(".o")
+        let objPath = pathJoin(tempDir.view(), objName.view())
+        let irPath: Text = if u < unitIrPaths.len() { unitIrPaths.at(u).view() } else { "" }
+        let outcome = compileUnitJob(
+            clangPath,
+            pkgStoreDir,
+            objectKeys.at(u).view(),
+            irPath,
+            objPath.view(),
+            false,
+            move compileFlags,
+        )
+        let _ = removeDirAll(tempDir.view())
+        let compileNs = unitStart.elapsed().nanos
+        if !outcome.ok {
+            diagnostics.push(makeToolchainDiagnostic(outcome.error.view()))
+            return failedToolchainResult()
+        }
+        return ToolchainResult {
+            ok: true,
+            objectsCompiled: 1,
+            objectsReused: reusedCount,
+            compileNs: compileNs,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: outcome.cacheWrite,
+        }
+    }
+
+    var dirtyKeys = Vec::<String>.withCapacity(dirtyIndices.len())
+    var dirtyIrs = Vec::<String>.withCapacity(dirtyIndices.len())
+    var dirtyHits = Vec::<Bool>.withCapacity(dirtyIndices.len())
+    for di in 0..dirtyIndices.len() {
+        let u = dirtyIndices.at(di)
+        dirtyKeys.push(String.from(objectKeys.at(u).view()))
+        dirtyIrs.push(if u < unitIrPaths.len() {
+            String.from(unitIrPaths.at(u).view())
+        } else {
+            String.empty()
+        })
+        dirtyHits.push(false)
+    }
+    var workers = options.jobs
+    if workers == 0 {
+        workers = 8
+    }
+    if workers > dirtyIndices.len() {
+        workers = dirtyIndices.len()
+    }
+    if workers == 0 {
+        workers = 1
+    }
+    let executor = match Executor.withWorkerCounts(1, workers) {
+        Ok(pool) => move pool,
+        Err(_) => {
+            let _ = removeDirAll(tempDir.view())
+            diagnostics.push(makeToolchainDiagnostic("cannot create package unit worker pool"))
+            return failedToolchainResult()
+        }
+    }
+    let batchResult = executor.run(compileUnitBatch(
+        String.from(clangPath),
+        String.from(pkgStoreDir),
+        move compileFlags,
+        String.from(tempDir.view()),
+        move dirtyKeys,
+        move dirtyIrs,
+        move dirtyHits,
+    ))
+    let _ = removeDirAll(tempDir.view())
+    let outcomes: Vec<UnitCompileOutcome> = match move batchResult {
+        Ok(inner) => {
+            match move inner {
+                Ok(values) => move values,
+                Err(_) => {
+                    diagnostics.push(makeToolchainDiagnostic("package unit batch execution failed"))
+                    return failedToolchainResult()
+                }
+            }
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("package unit batch execution failed"))
+            return failedToolchainResult()
+        }
+    }
+    let compileNs = unitStart.elapsed().nanos
+    var cacheWrite: USize = 0
+    for oi in 0..outcomes.len() {
+        let o = outcomes.at(oi)
+        if !o.ok {
+            diagnostics.push(makeToolchainDiagnostic(o.error.view()))
+            return failedToolchainResult()
+        }
+        cacheWrite += o.cacheWrite
+    }
+    return ToolchainResult {
+        ok: true,
+        objectsCompiled: dirtyIndices.len(),
+        objectsReused: reusedCount,
+        compileNs: compileNs,
+        linkNs: 0,
+        cacheBytesRead: 0,
+        cacheBytesWritten: cacheWrite,
+    }
 }
