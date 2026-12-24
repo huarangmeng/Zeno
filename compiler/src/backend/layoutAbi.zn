@@ -1866,6 +1866,315 @@ impl LlvmEmitter {
         out.pushFormat(self.typeSize(typeId))
         return move out
     }
+}
+
+fun findCanonicalEntryIndex(entries: Vec<CanonicalTypeEntry>, targetId: USize) -> USize {
+    var lo: USize = 0
+    var hi: USize = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let midId = entries.at(mid).id
+        if midId == targetId {
+            return mid
+        }
+        if midId < targetId {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return entries.len()
+}
+
+fun findCanonicalUsizeIndex(values: Vec<USize>, targetId: USize) -> USize {
+    var lo: USize = 0
+    var hi: USize = values.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let midId = values.at(mid)
+        if midId == targetId {
+            return mid
+        }
+        if midId < targetId {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return values.len()
+}
+
+fun scanTextForUnitTypeRefs(
+    text: Text,
+    arrayEntries: Vec<CanonicalTypeEntry>,
+    namedEntries: Vec<CanonicalTypeEntry>,
+    ifaceIds: Vec<USize>,
+    mut usedArrays: Vec<Bool>,
+    mut usedArrayList: Vec<USize>,
+    mut usedNamed: Vec<Bool>,
+    mut usedNamedList: Vec<USize>,
+    mut usedIfaces: Vec<Bool>,
+    mut usedIfaceList: Vec<USize>,
+    mut workKind: Vec<U8>,
+    mut workIdx: Vec<USize>,
+    mut usedDyn: Bool,
+) {
+    let n = text.len()
+    var i: USize = 0
+    while i + 6 < n {
+        if text.byteAt(i) == 37 && text.byteAt(i + 1) == 122 && text.byteAt(i + 2) == 101 &&
+            text.byteAt(i + 3) == 110 && text.byteAt(i + 4) == 111 && text.byteAt(i + 5) == 46 {
+            let kindByte = text.byteAt(i + 6)
+            if kindByte == 100 && i + 9 <= n && text.byteAt(i + 7) == 121 && text.byteAt(i + 8) == 110 {
+                // `%zeno.dyn`
+                let nextOk = i + 9 == n || (
+                    !(text.byteAt(i + 9) >= 48 && text.byteAt(i + 9) <= 57) &&
+                    !(text.byteAt(i + 9) >= 65 && text.byteAt(i + 9) <= 90) &&
+                    !(text.byteAt(i + 9) >= 97 && text.byteAt(i + 9) <= 122) &&
+                    text.byteAt(i + 9) != 46 && text.byteAt(i + 9) != 95
+                )
+                if nextOk {
+                    usedDyn = true
+                    i += 9
+                    continue
+                }
+            }
+            if (kindByte == 97 || kindByte == 115 || kindByte == 101 || kindByte == 105) &&
+                i + 8 < n && text.byteAt(i + 7) == 46 {
+                var p = i + 8
+                var val: USize = 0
+                var hasDigits = false
+                while p < n {
+                    let b = text.byteAt(p)
+                    if b >= 48 && b <= 57 {
+                        val = val *% 10 +% ((b - 48) as USize)
+                        hasDigits = true
+                        p += 1
+                    } else {
+                        break
+                    }
+                }
+                if hasDigits {
+                    if kindByte == 97 {
+                        // `%zeno.a.<id>`
+                        let idx = findCanonicalEntryIndex(arrayEntries, val)
+                        if idx < usedArrays.len() && !usedArrays.at(idx) {
+                            let _ = usedArrays.replaceAt(idx, true)
+                            usedArrayList.push(idx)
+                            workKind.push(0)
+                            workIdx.push(idx)
+                        }
+                    } else if kindByte == 115 || kindByte == 101 {
+                        // `%zeno.s.<id>` or `%zeno.e.<id>`
+                        let idx = findCanonicalEntryIndex(namedEntries, val)
+                        if idx < usedNamed.len() && !usedNamed.at(idx) {
+                            let _ = usedNamed.replaceAt(idx, true)
+                            usedNamedList.push(idx)
+                            workKind.push(1)
+                            workIdx.push(idx)
+                        }
+                    } else if kindByte == 105 {
+                        // `%zeno.i.<id>`
+                        let idx = findCanonicalUsizeIndex(ifaceIds, val)
+                        if idx < usedIfaces.len() && !usedIfaces.at(idx) {
+                            let _ = usedIfaces.replaceAt(idx, true)
+                            usedIfaceList.push(idx)
+                        }
+                    }
+                    i = p
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+impl LlvmEmitter {
+    /// Pre-renders individual canonical array/struct/enum LLVM `= type` lines once per emitter
+    /// so each dirty codegen unit can assemble a minimal header containing only transitively
+    /// referenced types in O(|ReferencedTypes|).
+    pub fun prepareUnitTypeDefCache(mut self) {
+        self.cachedArrayTypeDefs.clear()
+        for ei in 0..self.canonicalArrayEntries.len() {
+            let entry = self.canonicalArrayEntries.at(ei)
+            let ty = self.hir.typeAt(entry.typeId)
+            let elementType = self.typeString(self.arrayElementType(entry.typeId))
+            var line = String.withCapacity(48)
+            line.push("%zeno.a.")
+            line.pushFormat(entry.id)
+            line.push(" = type [")
+            line.pushFormat(ty.arrayLength)
+            line.push(" x ")
+            line.push(elementType.view())
+            line.push("]\n")
+            self.cachedArrayTypeDefs.push(move line)
+        }
+        self.cachedNamedTypeDefs.clear()
+        for ni in 0..self.canonicalNamedEntries.len() {
+            let entry = self.canonicalNamedEntries.at(ni)
+            let ty = self.hir.typeAt(entry.typeId)
+            let prevLen = self.headerOut.len()
+            if ty.kind == HirTypeKind.Named && ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
+                let decl = self.hir.decl(ty.declId)
+                if decl.kind == HirDeclKind.Struct && decl.builtinRole != .Table {
+                    self.emitStructTypeDefinition(decl, entry.typeId)
+                } else if decl.kind == HirDeclKind.Enum ||
+                    ((decl.builtinRole == HirBuiltinTypeRole.Option || decl.builtinRole == HirBuiltinTypeRole.Result) && decl.variants.len() > 0) {
+                    self.emitEnumTypeDefinition(decl, entry.typeId)
+                }
+            }
+            if self.headerOut.len() > prevLen {
+                let defText = String.from(self.headerOut.view().slice(prevLen, self.headerOut.len()))
+                self.headerOut.truncate(prevLen)
+                self.cachedNamedTypeDefs.push(move defText)
+            } else {
+                self.cachedNamedTypeDefs.push(String.empty())
+            }
+        }
+    }
+
+    /// Builds a minimal LLVM module header (preamble + transitively referenced type definitions)
+    /// containing strictly the `%zeno.{a,dyn,i,s,e}.*` types referenced by this codegen unit.
+    pub fun buildUnitTypeDefsHeader(self, globalsText: Text, extraDecls: Vec<String>, bodyText: Text) -> String {
+        var usedArrays = Vec::<Bool>.withCapacity(self.canonicalArrayEntries.len())
+        for _ in 0..self.canonicalArrayEntries.len() {
+            usedArrays.push(false)
+        }
+        var usedNamed = Vec::<Bool>.withCapacity(self.canonicalNamedEntries.len())
+        for _ in 0..self.canonicalNamedEntries.len() {
+            usedNamed.push(false)
+        }
+        var usedIfaces = Vec::<Bool>.withCapacity(self.canonicalInterfaceIds.len())
+        for _ in 0..self.canonicalInterfaceIds.len() {
+            usedIfaces.push(false)
+        }
+        var usedArrayList = Vec::<USize>.withCapacity(8)
+        var usedNamedList = Vec::<USize>.withCapacity(32)
+        var usedIfaceList = Vec::<USize>.withCapacity(4)
+        var workKind = Vec::<U8>.withCapacity(32)
+        var workIdx = Vec::<USize>.withCapacity(32)
+        var usedDyn = false
+
+        scanTextForUnitTypeRefs(
+            globalsText,
+            self.canonicalArrayEntries,
+            self.canonicalNamedEntries,
+            self.canonicalInterfaceIds,
+            mut usedArrays,
+            mut usedArrayList,
+            mut usedNamed,
+            mut usedNamedList,
+            mut usedIfaces,
+            mut usedIfaceList,
+            mut workKind,
+            mut workIdx,
+            mut usedDyn,
+        )
+        for ei in 0..extraDecls.len() {
+            scanTextForUnitTypeRefs(
+                extraDecls.at(ei).view(),
+                self.canonicalArrayEntries,
+                self.canonicalNamedEntries,
+                self.canonicalInterfaceIds,
+                mut usedArrays,
+                mut usedArrayList,
+                mut usedNamed,
+                mut usedNamedList,
+                mut usedIfaces,
+                mut usedIfaceList,
+                mut workKind,
+                mut workIdx,
+                mut usedDyn,
+            )
+        }
+        scanTextForUnitTypeRefs(
+            bodyText,
+            self.canonicalArrayEntries,
+            self.canonicalNamedEntries,
+            self.canonicalInterfaceIds,
+            mut usedArrays,
+            mut usedArrayList,
+            mut usedNamed,
+            mut usedNamedList,
+            mut usedIfaces,
+            mut usedIfaceList,
+            mut workKind,
+            mut workIdx,
+            mut usedDyn,
+        )
+
+        var cursor: USize = 0
+        while cursor < workIdx.len() {
+            let k = workKind.at(cursor)
+            let idx = workIdx.at(cursor)
+            cursor += 1
+            let defLine: Text = if k == 0 && idx < self.cachedArrayTypeDefs.len() {
+                self.cachedArrayTypeDefs.at(idx).view()
+            } else if k == 1 && idx < self.cachedNamedTypeDefs.len() {
+                self.cachedNamedTypeDefs.at(idx).view()
+            } else {
+                ""
+            }
+            if defLine.len() > 0 {
+                scanTextForUnitTypeRefs(
+                    defLine,
+                    self.canonicalArrayEntries,
+                    self.canonicalNamedEntries,
+                    self.canonicalInterfaceIds,
+                    mut usedArrays,
+                    mut usedArrayList,
+                    mut usedNamed,
+                    mut usedNamedList,
+                    mut usedIfaces,
+                    mut usedIfaceList,
+                    mut workKind,
+                    mut workIdx,
+                    mut usedDyn,
+                )
+            }
+        }
+
+        sortUsizeValues(mut usedArrayList)
+        sortUsizeValues(mut usedIfaceList)
+        sortUsizeValues(mut usedNamedList)
+
+        var out = String.withCapacity(256 + usedNamedList.len() * 80 + usedArrayList.len() * 48)
+        out.push("; Zeno LLVM module\n")
+        out.push("source_filename = ")
+        out.push(llvmQuotedIdentifier("zeno").view())
+        out.push("\n")
+        out.push("target triple = ")
+        out.push(llvmQuotedIdentifier(self.options.targetTriple.view()).view())
+        out.push("\n\n")
+        for i in 0..usedArrayList.len() {
+            let idx = usedArrayList.at(i)
+            if idx < self.cachedArrayTypeDefs.len() {
+                out.push(self.cachedArrayTypeDefs.at(idx).view())
+            }
+        }
+        if usedDyn {
+            out.push("%zeno.dyn = type {{ ptr, ptr }}\n")
+        }
+        for i in 0..usedIfaceList.len() {
+            let idx = usedIfaceList.at(i)
+            if idx < self.canonicalInterfaceIds.len() {
+                out.push("%zeno.i.")
+                out.pushFormat(self.canonicalInterfaceIds.at(idx))
+                out.push(" = type {{ ptr, ptr }}\n")
+            }
+        }
+        for i in 0..usedNamedList.len() {
+            let idx = usedNamedList.at(i)
+            if idx < self.cachedNamedTypeDefs.len() {
+                out.push(self.cachedNamedTypeDefs.at(idx).view())
+            }
+        }
+        if usedArrayList.len() > 0 || usedDyn || usedIfaceList.len() > 0 || usedNamedList.len() > 0 {
+            out.push("\n")
+        }
+        return move out
+    }
 
     pub fun emitTypeDefinitions(mut self) {
         self.headerOut.push("; Zeno LLVM module\n")

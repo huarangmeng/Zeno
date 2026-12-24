@@ -1,11 +1,19 @@
-// Backend codegen-unit partitioning: stable DefId/InstanceId unit assignment,
-// pure stdlib unit isolation (when unitCount >= 4), and direct Dev multi-unit codegen.
+// Backend codegen-unit partitioning: decoupled logical CGU count vs worker concurrency,
+// module-first stable grouping (small/normal/large modules + generic instances + stdlib isolation),
+// and direct Dev multi-unit codegen.
 
-use zeno.hir.{HirFnId, HirModule}
+use zeno.hir.{HirFnId, HirModule, HirTypeId, HirTypeKind, noHirType}
 use zeno.stableId.stableUnitBucket
 
+/// Maximum concrete non-generic functions in a single module before splitting it into
+/// multiple stable sub-units. Small (<= 16) and normal (17..64) modules stay cohesive in
+/// one module-aligned unit; large (> 64) modules split into ceil(N / 48) stable sub-units.
+pub const smallModuleFnThreshold: USize = 16
+pub const normalModuleFnThreshold: USize = 64
+pub const largeModuleSubUnitTarget: USize = 48
+
 pub fun shouldEmitMultiUnit(
-    jobs: USize, release: Bool, emitKind: Text, nonBuiltinFnCount: USize,
+    jobs: USize, release: Bool, emitKind: Text, ownedFnCount: USize,
 ) -> Bool {
     if release || emitKind != "bin" {
         return false
@@ -13,28 +21,169 @@ pub fun shouldEmitMultiUnit(
     if jobs == 1 {
         return false
     }
-    return jobs > 1 || (jobs == 0 && nonBuiltinFnCount >= 128)
+    return jobs > 1 || (jobs == 0 && ownedFnCount >= 128)
 }
 
-pub fun resolvedUnitCount(jobs: USize) -> USize {
+/// Decouples logical CGU count from `--jobs` worker concurrency:
+/// - `--jobs 1`: single unit (serial mode).
+/// - Small apps (< 128 owned fns): honors explicit `--jobs N` (or 1 when default).
+/// - Medium/Large apps (>= 128 owned fns): scales logical CGUs to 16 / 32 / 64 / 128 / 256
+///   independent of worker count (typically 8..16), keeping each dirty unit small (~30-80 fns).
+pub fun resolvedUnitCount(jobs: USize, ownedFnCount: USize) -> USize {
+    if jobs == 1 {
+        return 1
+    }
+    if ownedFnCount >= 16384 {
+        return 256
+    }
+    if ownedFnCount >= 6144 {
+        return 128
+    }
+    if ownedFnCount >= 1536 {
+        return 64
+    }
+    if ownedFnCount >= 512 {
+        return 32
+    }
+    if ownedFnCount >= 128 {
+        return if jobs > 16 { jobs } else { 16 }
+    }
     if jobs > 1 {
         return jobs
     }
-    return 8
+    return 1
 }
 
-/// Selects the codegen unit count for a separately compiled upstream library package.
-/// Small packages (< 128 concrete body functions) emit a single `.zobj` to avoid extra clang
-/// overhead; large packages (>= 128 concrete body functions) split into 4..8 parallel
-/// incremental `.zobj` units so editing 1 function only recompiles 1 unit.
+/// Selects the logical CGU count for a separately compiled upstream library package,
+/// decoupled from worker concurrency (`--jobs` controls only clang worker threads).
 pub fun resolvedPackageUnitCount(jobs: USize, release: Bool, pkgOwnedFnCount: USize) -> USize {
     if release || jobs == 1 || pkgOwnedFnCount < 128 {
         return 1
     }
-    if jobs > 1 {
-        return if jobs > 8 { 8 } else { jobs }
+    if pkgOwnedFnCount >= 6144 {
+        return 128
     }
-    return if pkgOwnedFnCount >= 256 { 8 } else { 4 }
+    if pkgOwnedFnCount >= 2048 {
+        return 64
+    }
+    if pkgOwnedFnCount >= 768 {
+        return 32
+    }
+    if pkgOwnedFnCount >= 256 {
+        return 16
+    }
+    return 8
+}
+
+fun hirTypeHasInferredDepth(hir: HirModule, typeId: HirTypeId, depth: USize) -> Bool {
+    if typeId == noHirType || typeId >= hir.types.len() || depth > 8 {
+        return false
+    }
+    let ty = hir.typeAt(typeId)
+    if ty.kind == HirTypeKind.Inferred {
+        return true
+    }
+    if ty.innerType != noHirType && hirTypeHasInferredDepth(hir, ty.innerType, depth + 1) {
+        return true
+    }
+    for i in 0..ty.elements.len() {
+        if hirTypeHasInferredDepth(hir, ty.elements.at(i), depth + 1) {
+            return true
+        }
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.typeId != noHirType && hirTypeHasInferredDepth(hir, arg.typeId, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Counts declared concrete non-generic, non-mono, non-closure body functions per `moduleId`.
+/// Pure on `HirModule` alone so cold builds and warm ModuleSummary/QuerySession builds produce
+/// identical counts for module-first stable CGU grouping.
+pub fun computeModuleFnCounts(hir: HirModule) -> Vec<USize> {
+    var maxMod: USize = 0
+    for fi in 0..hir.functions.len() {
+        let f = hir.function(fi)
+        if f.moduleId + 1 > maxMod {
+            maxMod = f.moduleId + 1
+        }
+    }
+    var counts = Vec::<USize>.withCapacity(maxMod)
+    for _ in 0..maxMod {
+        counts.push(0)
+    }
+    for fi in 0..hir.functions.len() {
+        let f = hir.function(fi)
+        if !f.hasBody || f.isExtern || f.isExample || f.isInterfaceMethod {
+            continue
+        }
+        if f.name.view().startsWith("__closure_") {
+            continue
+        }
+        if f.instanceId.len() > 0 && f.instanceId.view() != f.defId.view() {
+            continue
+        }
+        if f.genericParams.len() > 0 || hirTypeHasInferredDepth(hir, f.returnType, 0) {
+            continue
+        }
+        var hasInfParam = false
+        for pi in 0..f.params.len() {
+            if hirTypeHasInferredDepth(hir, f.params.at(pi).typeId, 0) {
+                hasInfParam = true
+                break
+            }
+        }
+        if hasInfParam {
+            continue
+        }
+        let m = f.moduleId
+        if m < counts.len() {
+            let _ = counts.replaceAt(m, counts.at(m) + 1)
+        }
+    }
+    return move counts
+}
+
+/// Extracts `<pkg>::<modulePath>` (everything before the second `::`) from a canonical DefId.
+/// Returns `defId` unchanged if fewer than two `::` separators exist.
+pub fun moduleKeyFromDefId(defId: Text) -> Text {
+    let n = defId.len()
+    var found: USize = 0
+    var i: USize = 0
+    while i + 1 < n {
+        if defId.byteAt(i) == 58 && defId.byteAt(i + 1) == 58 {
+            found += 1
+            if found == 2 {
+                return defId.slice(0, i)
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return defId
+}
+
+fun isGenericInstanceKey(baseKey: Text) -> Bool {
+    return baseKey.contains("<") || baseKey.contains("[")
+}
+
+/// Returns how many dedicated trailing units are reserved for pure stdlib (`core`/`alloc`/`std`)
+/// in root-application multi-unit builds.
+pub fun stdlibReservedUnitCount(unitCount: USize) -> USize {
+    if unitCount >= 64 {
+        return 4
+    }
+    if unitCount >= 16 {
+        return 2
+    }
+    if unitCount >= 4 {
+        return 1
+    }
+    return 0
 }
 
 fun isBuiltinPkgPrefix(text: Text) -> Bool {
@@ -125,7 +274,22 @@ pub fun stripClosureSegments(stableKey: Text) -> String {
     return move out
 }
 
-pub fun codegenUnitForKey(stableKey: Text, unitCount: USize) -> USize {
+/// Unified 5-tier module-first stable CGU assignment:
+/// 1. Closures strip `::closure#<digits>` (keeping `<...>`) to co-locate with enclosing fn/instance.
+/// 2. Pure stdlib (`core`/`alloc`/`std` when `isolateStdlib && unitCount >= 4`) maps exclusively
+///    into trailing stdlib units `[appUnits .. unitCount - 1]`.
+/// 3. Generic instances (`isMono || contains('<'|'[')`) hash by stable `InstanceId` across `0..appUnits-1`.
+/// 4. Small (`<= 16` fns) & Normal (`17..64` fns) modules hash by `<pkg>::<modulePath>` so small
+///    modules merge cleanly and normal modules stay cohesive in one unit.
+/// 5. Large (`> 64` fns) modules split into `ceil(modFnCount / 48)` stable sub-units anchored at
+///    the module's base unit, limiting single-function edit blast radius inside giant files.
+pub fun codegenUnitForStableItem(
+    stableKey: Text,
+    isMono: Bool,
+    modFnCount: USize,
+    unitCount: USize,
+    isolateStdlib: Bool,
+) -> USize {
     if unitCount <= 1 {
         return 0
     }
@@ -135,20 +299,85 @@ pub fun codegenUnitForKey(stableKey: Text, unitCount: USize) -> USize {
         ownedBase = stripClosureSegments(stableKey)
         baseKey = ownedBase.view()
     }
-    if unitCount >= 4 {
-        if isPureBuiltinCodegenKey(baseKey) {
-            return unitCount - 1
-        }
-        return stableUnitBucket(baseKey, unitCount - 1)
+    let stdlibUnits: USize = if isolateStdlib { stdlibReservedUnitCount(unitCount) } else { 0 }
+    let appUnits = unitCount - stdlibUnits
+    if stdlibUnits > 0 && isPureBuiltinCodegenKey(baseKey) {
+        return appUnits + stableUnitBucket(baseKey, stdlibUnits)
     }
-    return stableUnitBucket(baseKey, unitCount)
+    if isMono || isGenericInstanceKey(baseKey) {
+        return stableUnitBucket(baseKey, appUnits)
+    }
+    let modKey = moduleKeyFromDefId(baseKey)
+    if modKey.len() < baseKey.len() {
+        let baseModUnit = stableUnitBucket(modKey, appUnits)
+        if modFnCount > normalModuleFnThreshold {
+            var subCount = (modFnCount + largeModuleSubUnitTarget - 1) / largeModuleSubUnitTarget
+            if subCount < 2 {
+                subCount = 2
+            }
+            if subCount > appUnits {
+                subCount = appUnits
+            }
+            let subOff = stableUnitBucket(baseKey, subCount)
+            return (baseModUnit + subOff) % appUnits
+        }
+        return baseModUnit
+    }
+    return stableUnitBucket(baseKey, appUnits)
+}
+
+pub fun codegenUnitForKey(stableKey: Text, unitCount: USize) -> USize {
+    return codegenUnitForStableItem(stableKey, isGenericInstanceKey(stableKey), 0, unitCount, true)
+}
+
+pub fun codegenUnitForHirFnWithCounts(
+    hir: HirModule,
+    fnId: HirFnId,
+    moduleFnCounts: Vec<USize>,
+    unitCount: USize,
+) -> USize {
+    if unitCount <= 1 || fnId >= hir.functions.len() {
+        return 0
+    }
+    let func = hir.function(fnId)
+    let isMono = func.instanceId.len() > 0 && func.instanceId.view() != func.defId.view()
+    let key: Text = if func.instanceId.len() > 0 {
+        func.instanceId.view()
+    } else if func.defId.len() > 0 {
+        func.defId.view()
+    } else {
+        func.llvmSymbol.view()
+    }
+    let modCnt: USize = if func.moduleId < moduleFnCounts.len() {
+        moduleFnCounts.at(func.moduleId)
+    } else {
+        0
+    }
+    return codegenUnitForStableItem(key, isMono, modCnt, unitCount, true)
 }
 
 pub fun codegenUnitForHirFn(hir: HirModule, fnId: HirFnId, unitCount: USize) -> USize {
+    let emptyCounts = Vec::<USize>.withCapacity(0)
+    return codegenUnitForHirFnWithCounts(hir, fnId, emptyCounts, unitCount)
+}
+
+/// Uniform module-first stable bucket assignment for functions/instances inside a separately
+/// compiled upstream package (does NOT reserve a dedicated stdlib bucket).
+pub fun codegenUnitForPackageKey(stableKey: Text, unitCount: USize) -> USize {
+    return codegenUnitForStableItem(stableKey, isGenericInstanceKey(stableKey), 0, unitCount, false)
+}
+
+pub fun codegenUnitForPackageHirFnWithCounts(
+    hir: HirModule,
+    fnId: HirFnId,
+    moduleFnCounts: Vec<USize>,
+    unitCount: USize,
+) -> USize {
     if unitCount <= 1 || fnId >= hir.functions.len() {
         return 0
     }
     let func = hir.function(fnId)
+    let isMono = func.instanceId.len() > 0 && func.instanceId.view() != func.defId.view()
     let key: Text = if func.instanceId.len() > 0 {
         func.instanceId.view()
     } else if func.defId.len() > 0 {
@@ -156,34 +385,81 @@ pub fun codegenUnitForHirFn(hir: HirModule, fnId: HirFnId, unitCount: USize) -> 
     } else {
         func.llvmSymbol.view()
     }
-    return codegenUnitForKey(key, unitCount)
-}
-
-/// Uniform stable bucket assignment for functions/instances inside a single separately-compiled
-/// package (does NOT reserve a dedicated stdlib bucket, so `std` and large library dependencies
-/// distribute evenly across all `0..unitCount-1` units).
-pub fun codegenUnitForPackageKey(stableKey: Text, unitCount: USize) -> USize {
-    if unitCount <= 1 {
-        return 0
+    let modCnt: USize = if func.moduleId < moduleFnCounts.len() {
+        moduleFnCounts.at(func.moduleId)
+    } else {
+        0
     }
-    if stableKey.contains("::closure#") {
-        let stripped = stripClosureSegments(stableKey)
-        return stableUnitBucket(stripped.view(), unitCount)
-    }
-    return stableUnitBucket(stableKey, unitCount)
+    return codegenUnitForStableItem(key, isMono, modCnt, unitCount, false)
 }
 
 pub fun codegenUnitForPackageHirFn(hir: HirModule, fnId: HirFnId, unitCount: USize) -> USize {
-    if unitCount <= 1 || fnId >= hir.functions.len() {
-        return 0
+    let emptyCounts = Vec::<USize>.withCapacity(0)
+    return codegenUnitForPackageHirFnWithCounts(hir, fnId, emptyCounts, unitCount)
+}
+
+example codegenUnitsDecoupledAndModuleFirst {
+    // 1. Logical CGU count is decoupled from worker concurrency (--jobs).
+    expect resolvedUnitCount(1, 5000) == 1
+    expect resolvedUnitCount(4, 16) == 4
+    expect resolvedUnitCount(8, 200) == 16
+    expect resolvedUnitCount(8, 800) == 32
+    expect resolvedUnitCount(8, 3000) == 64
+    expect resolvedUnitCount(8, 8000) == 128
+    expect resolvedUnitCount(8, 20000) == 256
+    expect resolvedPackageUnitCount(8, false, 80) == 1
+    expect resolvedPackageUnitCount(8, false, 160) == 8
+    expect resolvedPackageUnitCount(8, false, 350) == 16
+    expect resolvedPackageUnitCount(8, false, 1000) == 32
+    expect resolvedPackageUnitCount(8, false, 3000) == 64
+    expect resolvedPackageUnitCount(8, false, 8000) == 128
+    expect resolvedPackageUnitCount(8, true, 3000) == 1
+
+    // 2. Module-first grouping: small & normal modules stay cohesive in one unit.
+    let uSmall1 = codegenUnitForStableItem("app::app.smallA::fun:f1", false, 8, 64, true)
+    let uSmall2 = codegenUnitForStableItem("app::app.smallA::fun:f2", false, 8, 64, true)
+    expect uSmall1 == uSmall2
+    expect uSmall1 < 60
+
+    let uNorm1 = codegenUnitForStableItem("app::app.parser::fun:parseExpr", false, 40, 64, true)
+    let uNorm2 = codegenUnitForStableItem("app::app.parser::fun:parseStmt", false, 40, 64, true)
+    expect uNorm1 == uNorm2
+    expect uNorm1 < 60
+
+    // 3. Closures always co-locate with their enclosing function or generic instance.
+    let uClosure = codegenUnitForStableItem("app::app.parser::fun:parseExpr::closure#0", false, 40, 64, true)
+    expect uClosure == uNorm1
+    let uMono = codegenUnitForStableItem("app::app.util::fun:map<I32>", true, 40, 64, true)
+    let uMonoClosure = codegenUnitForStableItem("app::app.util::fun:map::closure#0<I32>", true, 40, 64, true)
+    expect uMonoClosure == uMono
+    expect uMono < 60
+
+    // 4. Large modules (> 64 fns) split across multiple stable sub-units strictly inside app range.
+    var seenGiant = Vec::<USize>.withCapacity(8)
+    for i in 0..32 {
+        var key = String.from("app::app.giant::fun:fn")
+        key.pushFormat(i)
+        let u = codegenUnitForStableItem(key.view(), false, 240, 64, true)
+        expect u < 60
+        var found = false
+        for j in 0..seenGiant.len() {
+            if seenGiant.at(j) == u {
+                found = true
+                break
+            }
+        }
+        if !found {
+            seenGiant.push(u)
+        }
     }
-    let func = hir.function(fnId)
-    let key: Text = if func.instanceId.len() > 0 {
-        func.instanceId.view()
-    } else if func.defId.len() > 0 {
-        func.defId.view()
-    } else {
-        func.llvmSymbol.view()
-    }
-    return codegenUnitForPackageKey(key, unitCount)
+    expect seenGiant.len() >= 2 && seenGiant.len() <= 5
+
+    // 5. Pure stdlib items are isolated in trailing reserved units [60..63] for 64-unit root apps.
+    let uCore = codegenUnitForStableItem("core::core.math::fun:add", false, 30, 64, true)
+    let uStd = codegenUnitForStableItem("std::std.io::fun:println", false, 30, 64, true)
+    expect uCore >= 60 && uCore < 64
+    expect uStd >= 60 && uStd < 64
+    // In separate package mode (isolateStdlib=false), stdlib distributes across all units.
+    let uPkgStd = codegenUnitForStableItem("std::std.io::fun:println", false, 30, 16, false)
+    expect uPkgStd < 16
 }

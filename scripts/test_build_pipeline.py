@@ -271,7 +271,9 @@ def builds(zeno, root):
     next((cache / "build" / "snapshots").glob("b_*.zsnap")).write_bytes(b"bad receipt")
     corrupt = run(args, env=env)
     assert "zeno rebuild: receipt-corrupt" in corrupt.stderr, corrupt
-    assert len(log.read_text().splitlines()) == calls_before_corrupt + 1
+    # 6.3: all objects hit cache and existing output binary matches verified link inputs -> 0 clang calls!
+    assert "objects=0 links=0" in corrupt.stderr, corrupt
+    assert len(log.read_text().splitlines()) == calls_before_corrupt
     assert run([dest]).stdout == "two\n"
     # The same reuse path covers non-executable emit products.
     ir = root / "app.ll"
@@ -812,13 +814,19 @@ def check_build_bridge(zeno, root):
     assert b2_sema_reused >= c1_sema_reused, b2
     assert "objects=1 links=1 reused=3" in b2.stderr, b2
     assert run([dest]).stdout == "155\n"
-    # 5. P1.3: Insert an uncalled function before the existing declarations.
-    # Stable DefId/InstanceId preserves all 4 unit content hashes -> 0 objects recompiled.
+    # 5. P1.3 + 6.3: Insert an uncalled function before the existing declarations.
+    # Stable DefId/InstanceId preserves all 4 unit content hashes -> 0 objects recompiled
+    # AND unchanged ordered link inputs + verified output skip final linking (objects=0 links=0)!
     src.write_text(src.read_text().replace(
         "fun alpha()", "fun topInserted() -> I32 { return 999 }\nfun alpha()", 1
     ))
     b3 = run(build_args)
-    assert "objects=0 links=1 reused=4" in b3.stderr, b3
+    assert "objects=0 links=0 reused=4" in b3.stderr, b3
+    assert run([dest]).stdout == "155\n"
+    # Verify 6.3 does NOT falsely skip linking when output binary is modified or deleted.
+    dest.write_bytes(b"corrupted output")
+    b4 = run(build_args)
+    assert "objects=0 links=1" in b4.stderr, b4
     assert run([dest]).stdout == "155\n"
 
 
@@ -1139,15 +1147,16 @@ def multi_package_direct_units(zeno, root):
     )
     args = [zeno, "build", pkg, "--cache-dir", cache, "--explain-rebuild", "--timings", "-o", dest]
     cold = run(args)
-    assert "objects=8 links=1 reused=0" in cold.stderr, cold
+    assert "zeno package bigDep built (objects=8)" in cold.stderr, cold
+    assert "objects=1 links=1 reused=0" in cold.stderr, cold
     assert "split_ns=" not in cold.stderr, cold
     assert run([dest]).stdout == "132\n"
     dep_file.write_text(dep_file.read_text().replace("return 131", "return 200"))
     inc = run(args)
-    # With package-level separate compilation, editing bigDep's private implementation
-    # rebuilds only bigDep's PackageArtifact object while thinApp reuses all 8 root units (pure relink!).
-    assert "zeno package bigDep built (objects=1 reused=3)" in inc.stderr, inc
-    assert "objects=0 links=1 reused=8" in inc.stderr, inc
+    # With package-level separate compilation & decoupled 8-unit bigDep, editing bigDep's private
+    # impl rebuilds only 1 of bigDep's 8 units while thinApp reuses its root object (pure relink!).
+    assert "zeno package bigDep built (objects=1 reused=7)" in inc.stderr, inc
+    assert "objects=0 links=1 reused=1" in inc.stderr, inc
     assert run([dest]).stdout == "201\n"
 
 
@@ -1187,13 +1196,13 @@ def p3_telemetry_and_stats(zeno, root):
         assert key in st1, (key, st1)
     assert st1["schema_version"] == 1
     assert st1["command"] == "build"
-    assert st1["objects_compiled"] == 4, st1
+    assert st1["objects_compiled"] == 16, st1
     assert st1["link_time"] > 0, st1
     assert st1["cache_bytes_written"] > 0, st1
 
     # `zeno stats` reads the persisted last run cleanly in both JSON and text format.
     st_cli = json.loads(run([zeno, "stats", "--cache-dir", cache, "--format", "json"]).stdout)
-    assert st_cli["command"] == "build" and st_cli["objects_compiled"] == 4, st_cli
+    assert st_cli["command"] == "build" and st_cli["objects_compiled"] == 16, st_cli
     st_txt = run([zeno, "stats", "--cache-dir", cache, "--format", "text"]).stdout
     assert "files:" in st_txt and "functions:" in st_txt, st_txt
 
@@ -1203,7 +1212,7 @@ def p3_telemetry_and_stats(zeno, root):
          "--stats-json", stats_inc, "-o", out_bin])
     st2 = json.loads(stats_inc.read_text())
     assert st2["files_parsed"] == 1, st2
-    assert st2["objects_compiled"] == 1 and st2["objects_reused"] == 3, st2
+    assert st2["objects_compiled"] == 1 and st2["objects_reused"] == 15, st2
     assert st2["functions_checked"] == 1, st2
     assert st2["functions_materialized"] > 0, st2
     assert st2["functions_reused"] > 500, st2
@@ -2219,23 +2228,26 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     s0 = json.loads(sj.read_text())
     assert s0["packages_compiled"] == 4 and s0["packages_reused"] == 0, s0
     big_objs = list((lib_dir / "build" / "objects").rglob("*.zobj"))
-    assert len(big_objs) == 4, f"expected 4 codegen units for 145-fn bigLib, got {len(big_objs)}"
-    stdlib_objs = s0["package_objects_compiled"] - 4
+    assert len(big_objs) == 8, f"expected 8 codegen units for 145-fn bigLib, got {len(big_objs)}"
+    stdlib_objs = s0["package_objects_compiled"] - 8
     assert stdlib_objs >= 3, s0
     for sub in ("file-index", "module-summaries", "query-index", "query-data", "dependency-index"):
         assert (lib_dir / "build" / sub).is_dir(), f"missing bigLib/build/{sub}"
     assert assert_run([out_bin]).stdout == f"{base_total}\n"
 
     # 2. Consecutive Edit #1: edit priv0 in m0.zn (+100)
+    #    Module-first grouping keeps m0.zn cohesive -> only m0.zn + at most a few sibling modules
+    #    sharing that unit are lazily parsed (far fewer than all 13 modules!).
     (lib_dir / "src" / "m0.zn").write_text(render_mod(0, bias0=100))
     r1 = assert_run([local_zeno, "build", app_dir, "--explain-rebuild", "--stats-json", sj, "-o", out_bin])
     s1 = json.loads(sj.read_text())
     assert s1["packages_compiled"] == 1 and s1["packages_reused"] == 3, s1
+    assert s1["package_files_parsed"] <= 5, s1
     assert s1["package_functions_checked"] == 1, s1
     assert s1["package_functions_reused"] >= 140, s1
     assert s1["package_objects_compiled"] == 1, s1
-    assert s1["package_objects_reused"] == stdlib_objs + 3, s1
-    assert "zeno package bigLib built (objects=1 reused=3)" in r1.stderr, r1.stderr
+    assert s1["package_objects_reused"] == stdlib_objs + 7, s1
+    assert "zeno package bigLib built (objects=1 reused=7)" in r1.stderr, r1.stderr
     assert s1["functions_checked"] == 0 and s1["objects_compiled"] == 0 and s1["objects_reused"] >= 1, s1
     assert assert_run([out_bin]).stdout == f"{base_total + 100}\n"
 
@@ -2244,25 +2256,28 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     r2 = assert_run([local_zeno, "build", app_dir, "--explain-rebuild", "--stats-json", sj, "-o", out_bin])
     s2 = json.loads(sj.read_text())
     assert s2["packages_compiled"] == 1 and s2["packages_reused"] == 3, s2
+    assert s2["package_files_parsed"] <= 5, s2
     assert s2["package_functions_checked"] == 1, s2
     assert s2["package_functions_reused"] >= 140, s2
     assert s2["package_objects_compiled"] == 1, s2
-    assert s2["package_objects_reused"] == stdlib_objs + 3, s2
-    assert "zeno package bigLib built (objects=1 reused=3)" in r2.stderr, r2.stderr
+    assert s2["package_objects_reused"] == stdlib_objs + 7, s2
+    assert "zeno package bigLib built (objects=1 reused=7)" in r2.stderr, r2.stderr
     assert s2["functions_checked"] == 0 and s2["objects_compiled"] == 0 and s2["objects_reused"] >= 1, s2
     assert assert_run([out_bin]).stdout == f"{base_total + 300}\n"
 
-    # 4. Consecutive Edit #3: comment-only edit in m11.zn -> 0 functions checked, 0 objects compiled!
+    # 4. Consecutive Edit #3: comment-only edit in m11.zn -> 0 functions checked, 0 objects compiled,
+    #    AND 6.3 skips final link (link_time == 0, objects=0 links=0)!
     m11 = lib_dir / "src" / "m11.zn"
     m11.write_text(m11.read_text() + "// comment-only continuous incremental edit\n")
-    assert_run([local_zeno, "build", app_dir, "--stats-json", sj, "-o", out_bin])
+    r3 = assert_run([local_zeno, "build", app_dir, "--explain-rebuild", "--stats-json", sj, "-o", out_bin])
     s3 = json.loads(sj.read_text())
     assert s3["packages_compiled"] == 1 and s3["packages_reused"] == 3, s3
     assert s3["package_files_parsed"] == 1, s3
     assert s3["package_functions_checked"] == 0, s3
     assert s3["package_functions_reused"] >= 144, s3
     assert s3["package_objects_compiled"] == 0, s3
-    assert s3["package_objects_reused"] == stdlib_objs + 4, s3
+    assert s3["package_objects_reused"] == stdlib_objs + 8, s3
+    assert "objects=0 links=0" in r3.stderr and s3["link_time"] == 0, (s3, r3.stderr)
     assert assert_run([out_bin]).stdout == f"{base_total + 300}\n"
 
     # 5. Consecutive `zeno check --changed` edits on bigLib (semantic-only mode in global query cache)
@@ -2279,6 +2294,99 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     assert sc["package_objects_compiled"] == 0, sc
 
 
+def decoupled_cgu_module_first_and_link_skip(zeno, root):
+    # End-to-end verification of 6.1 (decoupled logical CGU count + module-first grouping),
+    # 6.2 (unit-only LLVM IR declarations), and 6.3 (skip final link when ordered inputs & output
+    # are unchanged):
+    #   - 10 small modules (4 fns each = 40) + 2 normal modules (24 fns each = 48) +
+    #     1 large module (96 fns, splits into 2 sub-units) + main = 185 root fns >= 128 ->
+    #     16 logical CGUs even under `--jobs 4`!
+    cache = root / "cgu6Cache"
+    app = root / "cgu6App"
+    (app / "src").mkdir(parents=True)
+    (app / "Zeno.toml").write_text(
+        '[package]\nname = "cgu6App"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    for s in range(10):
+        lines = [f"fun sp{k}(x: I32) -> I32 {{ return x +% {s + k} }}" for k in range(3)]
+        lines.append("pub fun sSum(x: I32) -> I32 { return sp0(x) +% sp1(x) +% sp2(x) }")
+        (app / "src" / f"small{s}.zn").write_text("\n".join(lines) + "\n")
+
+    def render_norm(tag, bias):
+        lines = [f"fun np0(x: I32) -> I32 {{ return x +% {bias} }}"]
+        for k in range(1, 23):
+            lines.append(f"fun np{k}(x: I32) -> I32 {{ return x +% {k} }}")
+        call_sum = " +% ".join(f"np{k}(x)" for k in range(23))
+        lines.append(f"pub fun {tag}Sum(x: I32) -> I32 {{ return {call_sum} }}")
+        return "\n".join(lines) + "\n"
+
+    (app / "src" / "normA.zn").write_text(render_norm("normA", 10))
+    (app / "src" / "normB.zn").write_text(render_norm("normB", 20))
+
+    def render_giant(bias0):
+        lines = [f"fun gp0(x: I32) -> I32 {{ return x +% {bias0} }}"]
+        for k in range(1, 95):
+            lines.append(f"fun gp{k}(x: I32) -> I32 {{ return x +% {k} }}")
+        call_sum = " +% ".join(f"gp{k}(x)" for k in range(95))
+        lines.append(f"pub fun giantSum(x: I32) -> I32 {{ return {call_sum} }}")
+        return "\n".join(lines) + "\n"
+
+    (app / "src" / "giant.zn").write_text(render_giant(5))
+    small_uses = "\n".join(f"use cgu6App.small{s}" for s in range(10))
+    small_calls = " +% ".join(f"small{s}.sSum(1)" for s in range(10))
+    (app / "src" / "main.zn").write_text(
+        f"use std.io\n{small_uses}\n"
+        "use cgu6App.normA\nuse cgu6App.normB\nuse cgu6App.giant\n"
+        "pub fun main() {\n"
+        f"    let t = {small_calls} +% normA.normASum(1) +% normB.normBSum(1) +% giant.giantSum(1)\n"
+        '    io.println("{t}")\n'
+        "}\n"
+    )
+    out_bin = root / "cgu6Bin"
+    sj = root / "cgu6.stats.json"
+    args = [zeno, "build", app, "--jobs", "4", "--cache-dir", cache,
+            "--explain-rebuild", "--stats-json", sj, "-o", out_bin]
+
+    # 1. Cold build with --jobs 4 still produces 16 logical CGUs (decoupled from jobs=4!).
+    r0 = run(args)
+    s0 = json.loads(sj.read_text())
+    assert s0["objects_compiled"] == 16 and s0["objects_reused"] == 0, (s0, r0.stderr)
+    base_out = int(run([out_bin]).stdout.strip())
+
+    # 2. Edit 1 fn in normal module normA.zn (+100): compiles 1/16 unit, module-first cohesion
+    #    avoids lazily parsing unrelated modules!
+    (app / "src" / "normA.zn").write_text(render_norm("normA", 110))
+    r1 = run(args)
+    s1 = json.loads(sj.read_text())
+    assert s1["objects_compiled"] == 1 and s1["objects_reused"] == 15, (s1, r1.stderr)
+    assert s1["files_parsed"] <= 5, s1
+    assert int(run([out_bin]).stdout.strip()) == base_out + 100
+
+    # 3. Edit 1 fn in large module giant.zn (+50): compiles strictly 1 of giant's 2 sub-units!
+    (app / "src" / "giant.zn").write_text(render_giant(55))
+    r2 = run(args)
+    s2 = json.loads(sj.read_text())
+    assert s2["objects_compiled"] == 1 and s2["objects_reused"] == 15, (s2, r2.stderr)
+    assert int(run([out_bin]).stdout.strip()) == base_out + 150
+
+    # 4. 6.3 Link-skip: insert uncalled dead function in normB.zn -> objects=0 links=0 reused=16!
+    nb = app / "src" / "normB.zn"
+    nb.write_text(nb.read_text() + "\nfun deadHelperUnused() -> I32 { return 777 }\n")
+    r3 = run(args)
+    s3 = json.loads(sj.read_text())
+    assert "objects=0 links=0 reused=16" in r3.stderr, r3.stderr
+    assert s3["objects_compiled"] == 0 and s3["objects_reused"] == 16 and s3["link_time"] == 0, s3
+    assert int(run([out_bin]).stdout.strip()) == base_out + 150
+
+    # 5. Output tampering + comment edit must NOT skip link; re-links and repairs binary.
+    out_bin.write_bytes(b"tampered")
+    nb.write_text(nb.read_text() + "// touch after tamper\n")
+    r4 = run(args)
+    assert "objects=0 links=1 reused=16" in r4.stderr, r4.stderr
+    assert int(run([out_bin]).stdout.strip()) == base_out + 150
+
+
 def main():
     default_jobs = max(1, min(8, os.cpu_count() or 1))
     parser = argparse.ArgumentParser()
@@ -2289,6 +2397,7 @@ def main():
     jobs = max(1, args.jobs)
     suites = [
         # Start heavier suites first so small cases fill remaining workers cleanly.
+        decoupled_cgu_module_first_and_link_skip,
         upstream_package_continuous_incremental_and_multi_unit,
         dual_domain_package_local_build_and_global_query_cache,
         separate_package_dep_interface_cutoff_and_propagation,

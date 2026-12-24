@@ -8,8 +8,8 @@ use std.task.{Executor, Task, TaskError, offload}
 use std.temp.TempDir
 use std.time.Instant
 use zeno.cache.store.{
-    cachedToolContentDigest, canonicalPathOrRaw, isValidHex64, linkPlanPath, packageArtifactDir,
-    restoreObjectBlob, verifyObjectBlob, writeBytesAtomicSafe, writeObjectBlob,
+    cachedToolContentDigest, canonicalPathOrRaw, isValidHex64, linkOutputReceiptPath, linkPlanPath,
+    packageArtifactDir, restoreObjectBlob, verifyObjectBlob, writeBytesAtomicSafe, writeObjectBlob,
 }
 use zeno.cli.options.{CliOptions, ensureParentDirectory}
 use zeno.diag.{Diagnostic, makeError}
@@ -286,6 +286,161 @@ pub fun devLinkSignatureHex(clangPath: Text, linkArgs: Vec<String>) -> String {
         }
     }
     return hash256ToHex(fastDigestBytes(buf.view()))
+}
+
+fun parseUsizeStrict(text: Text) -> Option<USize> {
+    if text.len() == 0 {
+        return None
+    }
+    var val: USize = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        val = val *% 10 +% ((b - 48) as USize)
+    }
+    return Some(val)
+}
+
+/// Computes the complete 64-hex fingerprint of all final link inputs:
+/// clang path & content digest, runtime path & content digest, ordered link flags,
+/// and the exact ordered list of `(storeDir, objectKey64)` entries.
+pub fun computeDevLinkInputFingerprint(
+    cache: Text,
+    clangPath: Text,
+    runtimePath: Text,
+    linkArgs: Vec<String>,
+    orderedStoreDirs: Vec<String>,
+    orderedObjectKeys: Vec<String>,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZLO1_LINK_INPUT_V1")
+    d.updateField(clangPath)
+    d.updateField(cachedToolContentDigest(cache, clangPath).view())
+    d.updateField(runtimePath)
+    if runtimePath.len() > 0 {
+        d.updateField(cachedToolContentDigest(cache, runtimePath).view())
+    } else {
+        d.updateField("")
+    }
+    d.updateU64(linkArgs.len() as U64)
+    for i in 0..linkArgs.len() {
+        d.updateField(linkArgs.at(i).view())
+    }
+    d.updateU64(orderedObjectKeys.len() as U64)
+    for i in 0..orderedObjectKeys.len() {
+        let sd: Text = if i < orderedStoreDirs.len() {
+            orderedStoreDirs.at(i).view()
+        } else {
+            ""
+        }
+        d.updateField(sd)
+        d.updateField(orderedObjectKeys.at(i).view())
+    }
+    return d.finishHex()
+}
+
+/// Records the verified output receipt (`ZLO1`) for `actualOutput` after a successful link.
+pub fun writeLinkOutputReceipt(cache: Text, actualOutput: Text, linkInputHash: Text) {
+    if cache.len() == 0 || actualOutput.len() == 0 || !isValidHex64(linkInputHash) {
+        return
+    }
+    match readBytes(actualOutput) {
+        Ok(outBytes) => {
+            let outSize = outBytes.len()
+            let outDigest = hash256ToHex(fastDigestBytes(outBytes.view()))
+            var receiptText = String.from("ZLO1\n")
+            receiptText.push(linkInputHash)
+            receiptText.push("\n")
+            receiptText.pushFormat(outSize)
+            receiptText.push("\n")
+            receiptText.push(outDigest.view())
+            receiptText.push("\n")
+            let p = linkOutputReceiptPath(cache, actualOutput)
+            let _ = writeBytesAtomicSafe(p.view(), receiptText.asBytes())
+        }
+        Err(_) => {}
+    }
+}
+
+/// Returns true iff `<cache>/links/out_<hash>.zout` matches `expectedLinkInputHash` AND
+/// `actualOutput` exists on disk with exact matching byte size and content digest.
+fun verifyLinkOutputReceiptMatches(
+    cache: Text,
+    actualOutput: Text,
+    expectedLinkInputHash: Text,
+) -> Bool {
+    if cache.len() == 0 || actualOutput.len() == 0 || !isValidHex64(expectedLinkInputHash) {
+        return false
+    }
+    let p = linkOutputReceiptPath(cache, actualOutput)
+    if !exists(p.view()) || !exists(actualOutput) {
+        return false
+    }
+    let recBytes = match readBytes(p.view()) {
+        Ok(b) => move b
+        Err(_) => return false
+    }
+    let recText = match String.fromUtf8(move recBytes) {
+        Ok(t) => move t
+        Err(_) => return false
+    }
+    var lines = Vec::<Text>.withCapacity(4)
+    for line in recText.view().lines() {
+        if line.len() > 0 {
+            lines.push(line)
+        }
+    }
+    if lines.len() != 4 || lines.at(0) != "ZLO1" {
+        return false
+    }
+    if lines.at(1) != expectedLinkInputHash {
+        return false
+    }
+    let expectedSize = match parseUsizeStrict(lines.at(2)) {
+        Some(v) => v
+        None => return false
+    }
+    let expectedDigest = lines.at(3)
+    if !isValidHex64(expectedDigest) {
+        return false
+    }
+    match readBytes(actualOutput) {
+        Ok(outBytes) => {
+            if outBytes.len() != expectedSize {
+                return false
+            }
+            let actualDigest = hash256ToHex(fastDigestBytes(outBytes.view()))
+            return actualDigest.view() == expectedDigest
+        }
+        Err(_) => return false
+    }
+}
+
+fun writeZln3LinkPlan(
+    cache: Text,
+    receipt: Text,
+    clangPath: Text,
+    linkArgs: Vec<String>,
+    orderedStoreDirs: Vec<String>,
+    orderedObjectKeys: Vec<String>,
+) {
+    if cache.len() == 0 || receipt.len() != 64 {
+        return
+    }
+    let linkSignature = devLinkSignatureHex(clangPath, linkArgs)
+    var planText = String.from("ZLN3\n")
+    planText.push(linkSignature.view())
+    planText.push("\n")
+    for i in 0..orderedObjectKeys.len() {
+        planText.push(orderedStoreDirs.at(i).view())
+        planText.pushChar('\t')
+        planText.push(orderedObjectKeys.at(i).view())
+        planText.push("\n")
+    }
+    let planPath = linkPlanPath(cache, receipt)
+    let _ = writeBytesAtomicSafe(planPath.view(), planText.asBytes())
 }
 
 fun appendEnvVarToDigest(mut d: Digest256, name: Text) {
@@ -583,7 +738,7 @@ pub fun runToolchainUnits(
 ) -> ToolchainResult {
     let count = objectKeys.len()
     let upstreamCount = extraUpstreamObjectKeys.len()
-    if count == 0 || count + upstreamCount > 256 || hits.len() < count ||
+    if count == 0 || count + upstreamCount > 1024 || hits.len() < count ||
         extraUpstreamObjectStoreDirs.len() < upstreamCount {
         diagnostics.push(makeToolchainDiagnostic("invalid codegen unit plan"))
         return failedToolchainResult()
@@ -591,6 +746,81 @@ pub fun runToolchainUnits(
     let unitStart = Instant.now()
     let actualOutput = executableOutputPath(outputPath, triple, false)
     ensureParentDirectory(actualOutput.view())
+    let linkArgs = buildDevLinkArgs(
+        triple,
+        profile,
+        runtimePath,
+        actualOutput.view(),
+        options.release,
+    )
+
+    // Assemble canonical ordered link object list `(storeDir, key64)` once for link-skip
+    // verification and ZLN3 link plan persistence.
+    let canonRootBuild = if cache.len() > 0 { canonicalPathOrRaw(cache) } else { String.empty() }
+    var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
+    var orderedObjectKeys = Vec::<String>.withCapacity(upstreamCount + count)
+    for ui in 0..upstreamCount {
+        let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
+        if upStore.len() > 0 {
+            orderedStoreDirs.push(String.from(upStore))
+        } else {
+            orderedStoreDirs.push(String.from(canonRootBuild.view()))
+        }
+        orderedObjectKeys.push(String.from(extraUpstreamObjectKeys.at(ui).view()))
+    }
+    for ki in 0..count {
+        orderedStoreDirs.push(String.from(canonRootBuild.view()))
+        orderedObjectKeys.push(String.from(objectKeys.at(ki).view()))
+    }
+
+    var allHits = true
+    for hi in 0..count {
+        if !hits.at(hi) {
+            allHits = false
+            break
+        }
+    }
+    let linkInputHash = if cache.len() > 0 {
+        computeDevLinkInputFingerprint(
+            cache,
+            clangPath,
+            runtimePath,
+            linkArgs,
+            orderedStoreDirs,
+            orderedObjectKeys,
+        )
+    } else {
+        String.empty()
+    }
+    // 6.3 Fast-path: when every object hit cache and ordered link inputs + verified output
+    // binary are identical to the previous link, skip object restoration and clang link!
+    if allHits && cache.len() > 0 &&
+        verifyLinkOutputReceiptMatches(cache, actualOutput.view(), linkInputHash.view()) {
+        writeZln3LinkPlan(
+            cache,
+            receipt,
+            clangPath,
+            linkArgs,
+            orderedStoreDirs,
+            orderedObjectKeys,
+        )
+        if options.explain || options.timings {
+            var summary = String.from("zeno toolchain objects=0 links=0 reused=")
+            summary.pushFormat(count)
+            summary.push(" compile_ns=0 link_ns=0 cache_read=0 cache_write=0")
+            eprintln(summary.view())
+        }
+        return ToolchainResult {
+            ok: true,
+            objectsCompiled: 0,
+            objectsReused: count,
+            compileNs: 0,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: 0,
+        }
+    }
+
     let outputPathBuf = PathBuf.from(actualOutput.view())
     var parentDir = String.from(".")
     match outputPathBuf.parent() {
@@ -609,13 +839,6 @@ pub fun runToolchainUnits(
         }
     }
     let tempDir = String.from(temp.path())
-    let linkArgs = buildDevLinkArgs(
-        triple,
-        profile,
-        runtimePath,
-        actualOutput.view(),
-        options.release,
-    )
     var compileFlags = Vec::<String>.withCapacity(4)
     var flagIndex: USize = 0
     while flagIndex < linkArgs.len() {
@@ -734,34 +957,15 @@ pub fun runToolchainUnits(
         Ok(result) => {
             let linkNs = linkStart.elapsed().nanos
             if result.status.code == 0 && result.status.signal.isNone() {
-                if cache.len() > 0 && receipt.len() == 64 {
-                    let canonRootBuild = canonicalPathOrRaw(cache)
-                    let linkSignature = devLinkSignatureHex(clangPath, move linkArgs)
-                    var planText = String.from("ZLN3\n")
-                    planText.push(linkSignature.view())
-                    planText.push("\n")
-                    for ui in 0..extraUpstreamObjectKeys.len() {
-                        let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
-                        if upStore.len() > 0 {
-                            planText.push(upStore)
-                        } else {
-                            planText.push(canonRootBuild.view())
-                        }
-                        planText.pushChar('\t')
-                        planText.push(extraUpstreamObjectKeys.at(ui).view())
-                        planText.push("\n")
-                    }
-                    var keyIndex: USize = 0
-                    while keyIndex < objectKeys.len() {
-                        planText.push(canonRootBuild.view())
-                        planText.pushChar('\t')
-                        planText.push(objectKeys.at(keyIndex).view())
-                        planText.push("\n")
-                        keyIndex += 1
-                    }
-                    let planPath = linkPlanPath(cache, receipt)
-                    let _ = writeBytesAtomicSafe(planPath.view(), planText.asBytes())
-                }
+                writeZln3LinkPlan(
+                    cache,
+                    receipt,
+                    clangPath,
+                    linkArgs,
+                    orderedStoreDirs,
+                    orderedObjectKeys,
+                )
+                writeLinkOutputReceipt(cache, actualOutput.view(), linkInputHash.view())
                 if options.explain || options.timings {
                     var summary = String.from("zeno toolchain objects=")
                     summary.pushFormat(count - restored)

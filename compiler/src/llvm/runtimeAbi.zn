@@ -3,7 +3,9 @@
 // ============================================================================
 
 use core.hash.Wyhash64
-use zeno.backend.codegenUnits.{codegenUnitForHirFn, codegenUnitForPackageHirFn}
+use zeno.backend.codegenUnits.{
+    codegenUnitForHirFnWithCounts, codegenUnitForPackageHirFnWithCounts, computeModuleFnCounts,
+}
 use zeno.hir.{
     HirAbi, HirAccessMode, HirDeclId, HirDeclKind, HirExprId, HirExprKind, HirFnId, HirReturnMode,
     HirTypeId, HirUnaryOp, hirCanonicalTypeText, noHirExpr, noHirFn, noHirType,
@@ -11,6 +13,89 @@ use zeno.hir.{
 use zeno.llvm.state.{LlvmEmitter, hexUpperChar, llvmGlobalRef, noStringIndex, noSymbolIndex}
 use zeno.mir.{MirFnId, MirLocalId, MirLocalKind, noMirFn}
 use zeno.stableId.shortFingerprintText
+
+fun sortUsizeListInPlace(mut items: Vec<USize>) {
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    var gap = n / 2
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            let key = items.at(i)
+            var j = i
+            while j >= gap && items.at(j - gap) > key {
+                let _ = items.replaceAt(j, items.at(j - gap))
+                j -= gap
+            }
+            let _ = items.replaceAt(j, key)
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+fun scanTextForUnitRuntimeRefs(
+    body: Text,
+    mut refRtSyms: Vec<String>,
+    mut needPanicInfoType: Bool,
+    mut needPanicInfoGlobal: Bool,
+    mut needOomInfoType: Bool,
+) {
+    let bLen = body.len()
+    var pos: USize = 0
+    while pos < bLen {
+        let b = body.byteAt(pos)
+        if b == 64 {
+            // '@'
+            let rem = body.slice(pos, bLen)
+            if rem.startsWith("@runtime.") {
+                var end = pos + 9
+                while end < bLen {
+                    let ch = body.byteAt(end)
+                    let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) ||
+                        (ch >= 97 && ch <= 122) || ch == 46 || ch == 95
+                    if !ok {
+                        break
+                    }
+                    end += 1
+                }
+                let sym = body.slice(pos + 1, end)
+                var seen = false
+                for si in 0..refRtSyms.len() {
+                    if refRtSyms.at(si).view() == sym {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    refRtSyms.push(String.from(sym))
+                }
+                pos = end
+                continue
+            } else if rem.startsWith("@zeno.panic.info") {
+                needPanicInfoGlobal = true
+                needPanicInfoType = true
+                pos += 16
+                continue
+            }
+        } else if b == 37 {
+            // '%'
+            let rem = body.slice(pos, bLen)
+            if rem.startsWith("%zeno.panic.info") {
+                needPanicInfoType = true
+                pos += 16
+                continue
+            } else if rem.startsWith("%zeno.oom.info") {
+                needOomInfoType = true
+                pos += 14
+                continue
+            }
+        }
+        pos += 1
+    }
+}
 
 fun growStringIndexInto(strings: Vec<String>, mut index: Vec<USize>, minCapacity: USize) {
     var capacity: USize = 64
@@ -215,21 +300,22 @@ impl LlvmEmitter {
         return self.findDefinedExportFn(name) != noHirFn
     }
 
-    /// Single source of truth for whether `fnId` is defined (vs `declare`d) in the current emitted unit/package.
-    pub fun shouldDefineHirFnInCurrentUnit(self, fnId: HirFnId) -> Bool {
+    /// Returns the assigned codegen unit for `fnId` when owned by this compilation
+    /// (independent of `self.options.unitId`), or `noSymbolIndex` if skipped / precompiled.
+    pub fun targetUnitForHirFn(self, fnId: HirFnId) -> USize {
         if fnId == noHirFn || fnId >= self.hir.functions.len() {
-            return false
+            return noSymbolIndex
         }
         let func = self.hir.function(fnId)
         let sym = self.functionSymbolOfHir(fnId)
         if self.isPrecompiledSymbol(sym.view()) {
-            return false
+            return noSymbolIndex
         }
         if func.isAsync {
             var ctorSym = String.from(sym.view())
             ctorSym.push(".ctor")
             if self.isPrecompiledSymbol(ctorSym.view()) {
-                return false
+                return noSymbolIndex
             }
         }
         if self.options.packageEmitName.len() > 0 {
@@ -237,22 +323,96 @@ impl LlvmEmitter {
                 func.name.view().startsWith("__closure_") ||
                 self.packageNameOfFn(fnId) == self.options.packageEmitName.view()
             if !owned {
-                return false
+                return noSymbolIndex
             }
             if self.options.unitCount > 1 {
                 if !func.hasBody || func.isExtern {
-                    return self.options.unitId == 0
+                    return 0
                 }
-                return codegenUnitForPackageHirFn(self.hir, fnId, self.options.unitCount) ==
-                    self.options.unitId
+                return codegenUnitForPackageHirFnWithCounts(
+                    self.hir,
+                    fnId,
+                    self.options.moduleFnCounts,
+                    self.options.unitCount,
+                )
             }
-            return true
+            return 0
         }
         if self.options.unitCount > 1 {
             if !func.hasBody || func.isExtern {
-                return self.options.unitId == 0
+                return 0
             }
-            return codegenUnitForHirFn(self.hir, fnId, self.options.unitCount) == self.options.unitId
+            return codegenUnitForHirFnWithCounts(
+                self.hir,
+                fnId,
+                self.options.moduleFnCounts,
+                self.options.unitCount,
+            )
+        }
+        return 0
+    }
+
+    /// Pre-indexes statics, vtables, and per-unit MIR function buckets once per emitter
+    /// so emitting N dirty codegen units avoids repeating O(N_hir) scans per unit.
+    pub fun indexUnitEmitStructures(mut self) {
+        if self.options.unitCount > 1 && self.options.moduleFnCounts.len() == 0 {
+            self.options.moduleFnCounts = computeModuleFnCounts(self.hir)
+        }
+        self.staticDeclIds.clear()
+        for i in 0..self.hir.decls.len() {
+            if self.hir.decls.at(i).kind == HirDeclKind.Static {
+                self.staticDeclIds.push(i)
+            }
+        }
+        self.vtableImplIds.clear()
+        for i in 0..self.hir.impls.len() {
+            let rec = self.hir.impls.at(i)
+            if rec.hasInterface && rec.methods.len() > 0 {
+                self.vtableImplIds.push(i)
+            }
+        }
+        let bucketCount: USize = if self.options.unitCount > 1 { self.options.unitCount } else { 1 }
+        self.unitMirFunctions.clear()
+        for _ in 0..bucketCount {
+            self.unitMirFunctions.push(Vec::<MirFnId>.withCapacity(4))
+        }
+        let isMulti = self.options.unitCount > 1
+        let isSeparate = self.isSeparateMode()
+        for i in 0..self.mir.functions.len() {
+            let mirFn = self.mir.functions.at(i)
+            if mirFn.hirFn < self.mir.reachable.len() && !self.mir.reachable.at(mirFn.hirFn) {
+                continue
+            }
+            if mirFn.isExtern {
+                continue
+            }
+            if mirFn.hirFn != noHirFn && (self.hirFnIsGenericTemplate(mirFn.hirFn) ||
+                self.hir.function(mirFn.hirFn).isInterfaceMethod) {
+                continue
+            }
+            if isMulti || isSeparate {
+                if mirFn.hirFn != noHirFn {
+                    let u = self.targetUnitForHirFn(mirFn.hirFn)
+                    if u < bucketCount {
+                        self.unitMirFunctions.atMut(u).push(i)
+                    }
+                } else if self.options.packageEmitName.len() == 0 {
+                    self.unitMirFunctions.atMut(0).push(i)
+                }
+            } else {
+                self.unitMirFunctions.atMut(0).push(i)
+            }
+        }
+    }
+
+    /// Single source of truth for whether `fnId` is defined (vs `declare`d) in the current emitted unit/package.
+    pub fun shouldDefineHirFnInCurrentUnit(self, fnId: HirFnId) -> Bool {
+        let u = self.targetUnitForHirFn(fnId)
+        if u == noSymbolIndex {
+            return false
+        }
+        if self.options.unitCount > 1 {
+            return u == self.options.unitId
         }
         return true
     }
@@ -283,8 +443,8 @@ impl LlvmEmitter {
         return ""
     }
 
-    pub fun runtimeDeclarationLines(mut self) {
-        let lines: Array<Text, 33> = [
+    fun coreRuntimeDeclLines() -> Array<Text, 33> {
+        return [
             "declare ptr @runtime.alloc.allocate(i64, i64)",
             "declare void @runtime.alloc.deallocate(ptr, i64, i64)",
             "declare ptr @runtime.alloc.reallocate(ptr, i64, i64, i64, i64)",
@@ -319,22 +479,10 @@ impl LlvmEmitter {
             "declare i32 @runtime.sync.atomicU64FetchAdd(ptr, i64, i32, ptr)",
             "declare i32 @runtime.sync.atomicU64FetchSub(ptr, i64, i32, ptr)",
         ]
-        for i in 0..lines.len() {
-            let line = lines[i]
-            let symName = LlvmEmitter.declLineSymbolName(line)
-            if symName.len() > 0 {
-                if self.symbolIsDefinedExportInCurrentUnit(symName) || !self.recordDeclaredSymbol(symName) {
-                    continue
-                }
-            }
-            self.headerOut.push(line)
-            self.headerOut.push("\n")
-        }
-        self.headerOut.push("\n")
     }
 
-    pub fun runtimeHostOsDeclarationLines(mut self) {
-        let lines: Array<Text, 35> = [
+    fun hostOsRuntimeDeclLines() -> Array<Text, 35> {
+        return [
             "declare void @runtime.io.bufferFree(ptr)",
             "declare i32 @runtime.io.readStdin(ptr, i64, ptr)",
             "declare i32 @runtime.io.writeStdout(ptr, i64, ptr)",
@@ -371,6 +519,26 @@ impl LlvmEmitter {
             "declare i32 @runtime.time.monotonicNanos(ptr)",
             "declare i32 @runtime.time.wallUnixSecs(ptr)",
         ]
+    }
+
+    pub fun runtimeDeclarationLines(mut self) {
+        let lines = LlvmEmitter.coreRuntimeDeclLines()
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let symName = LlvmEmitter.declLineSymbolName(line)
+            if symName.len() > 0 {
+                if self.symbolIsDefinedExportInCurrentUnit(symName) || !self.recordDeclaredSymbol(symName) {
+                    continue
+                }
+            }
+            self.headerOut.push(line)
+            self.headerOut.push("\n")
+        }
+        self.headerOut.push("\n")
+    }
+
+    pub fun runtimeHostOsDeclarationLines(mut self) {
+        let lines = LlvmEmitter.hostOsRuntimeDeclLines()
         for i in 0..lines.len() {
             let line = lines[i]
             let symName = LlvmEmitter.declLineSymbolName(line)
@@ -392,6 +560,102 @@ impl LlvmEmitter {
         self.headerOut.pushFormat(self.panicStackPolicy())
         self.headerOut.push(", {{ ptr, i64 }} zeroinitializer, ")
         self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} zeroinitializer }}\n\n")
+    }
+
+    /// Emits only the `@runtime.*` declarations and `%zeno.{panic,oom}.info` types/globals
+    /// actually referenced by this codegen unit's emitted IR.
+    pub fun emitUnitRuntimeDeclarations(mut self) {
+        let coreLines = LlvmEmitter.coreRuntimeDeclLines()
+        let hostLines = LlvmEmitter.hostOsRuntimeDeclLines()
+        // Single linear pass over `functionOut` and any defined helper bodies in `extraDecls`
+        // to collect referenced `@runtime.*` names and panic/oom info usage.
+        var refRtSyms = Vec::<String>.withCapacity(8)
+        var needPanicInfoType = false
+        var needPanicInfoGlobal = false
+        var needOomInfoType = false
+        scanTextForUnitRuntimeRefs(
+            self.functionOut.view(),
+            mut refRtSyms,
+            mut needPanicInfoType,
+            mut needPanicInfoGlobal,
+            mut needOomInfoType,
+        )
+        for ei in 0..self.extraDecls.len() {
+            let entry = self.extraDecls.at(ei).view()
+            if !entry.startsWith("declare ") {
+                scanTextForUnitRuntimeRefs(
+                    entry,
+                    mut refRtSyms,
+                    mut needPanicInfoType,
+                    mut needPanicInfoGlobal,
+                    mut needOomInfoType,
+                )
+            }
+        }
+        if refRtSyms.len() > 0 {
+            var emittedAny = false
+            for i in 0..coreLines.len() {
+                let line = coreLines[i]
+                let symName = LlvmEmitter.declLineSymbolName(line)
+                var wanted = false
+                for si in 0..refRtSyms.len() {
+                    if refRtSyms.at(si).view() == symName {
+                        wanted = true
+                        break
+                    }
+                }
+                if !wanted {
+                    continue
+                }
+                if self.symbolIsDefinedExportInCurrentUnit(symName) || !self.recordDeclaredSymbol(symName) {
+                    continue
+                }
+                self.headerOut.push(line)
+                self.headerOut.push("\n")
+                emittedAny = true
+            }
+            for i in 0..hostLines.len() {
+                let line = hostLines[i]
+                let symName = LlvmEmitter.declLineSymbolName(line)
+                var wanted = false
+                for si in 0..refRtSyms.len() {
+                    if refRtSyms.at(si).view() == symName {
+                        wanted = true
+                        break
+                    }
+                }
+                if !wanted {
+                    continue
+                }
+                if self.symbolIsDefinedExportInCurrentUnit(symName) || !self.recordDeclaredSymbol(symName) {
+                    continue
+                }
+                self.headerOut.push(line)
+                self.headerOut.push("\n")
+                emittedAny = true
+            }
+            if emittedAny {
+                self.headerOut.push("\n")
+            }
+        }
+        if needPanicInfoType {
+            self.headerOut.push("%zeno.panic.info = type {{ i32, i32, {{ ptr, i64 }}, ")
+            self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} }}\n")
+        }
+        if needOomInfoType {
+            self.headerOut.push("%zeno.oom.info = type {{ i32, i32, {{ i64, i64 }}, ")
+            self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} }}\n")
+        }
+        if needPanicInfoGlobal {
+            self.headerOut.push("@zeno.panic.info = private constant %zeno.panic.info ")
+            self.headerOut.push("{{ i32 1, i32 ")
+            self.headerOut.pushFormat(self.panicStackPolicy())
+            self.headerOut.push(", {{ ptr, i64 }} zeroinitializer, ")
+            self.headerOut.push("{{ {{ ptr, i64 }}, {{ ptr, i64 }}, i32, i32 }} zeroinitializer }}\n")
+        }
+        if needPanicInfoType || needOomInfoType || needPanicInfoGlobal {
+            self.headerOut.push("\n")
+        }
     }
 
     pub fun functionSymbolOfHir(self, fnId: HirFnId) -> String {
@@ -512,12 +776,22 @@ impl LlvmEmitter {
     pub fun emitExternDeclarations(mut self) {
         let filterByUnit = (self.options.unitCount > 1 || self.isSeparateMode()) &&
             self.unitReferencedFns.len() == self.hir.functions.len()
-        for i in 0..self.hir.functions.len() {
-            if filterByUnit {
-                if !self.unitReferencedFns.at(i) {
+        if filterByUnit {
+            sortUsizeListInPlace(mut self.unitReferencedFnList)
+            for idx in 0..self.unitReferencedFnList.len() {
+                let i = self.unitReferencedFnList.at(idx)
+                let func = self.hir.functions.at(i)
+                if func.isInterfaceMethod || self.hirFnIsGenericTemplate(func.id) {
                     continue
                 }
-            } else if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
+                if func.isExtern || !func.hasBody {
+                    self.emitFunctionDeclarationForHir(i)
+                }
+            }
+            return
+        }
+        for i in 0..self.hir.functions.len() {
+            if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
                 continue
             }
             let func = self.hir.functions.at(i)
@@ -535,12 +809,28 @@ impl LlvmEmitter {
             return
         }
         let filterByUnit = self.unitReferencedFns.len() == self.hir.functions.len()
-        for i in 0..self.hir.functions.len() {
-            if filterByUnit {
-                if !self.unitReferencedFns.at(i) {
+        if filterByUnit {
+            sortUsizeListInPlace(mut self.unitReferencedFnList)
+            for idx in 0..self.unitReferencedFnList.len() {
+                let i = self.unitReferencedFnList.at(idx)
+                let func = self.hir.functions.at(i)
+                if func.isInterfaceMethod || self.hirFnIsGenericTemplate(func.id) {
                     continue
                 }
-            } else if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
+                if !func.isExtern && func.hasBody {
+                    if !self.shouldDefineHirFnInCurrentUnit(i) {
+                        if func.isAsync && func.abi == HirAbi.Zeno && self.mirFnUsesCoroutineForHir(func.id) {
+                            self.emitAsyncCtorDeclarationForHir(i)
+                        } else {
+                            self.emitFunctionDeclarationForHir(i)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        for i in 0..self.hir.functions.len() {
+            if i < self.mir.reachable.len() && !self.mir.reachable.at(i) {
                 continue
             }
             let func = self.hir.functions.at(i)
@@ -670,6 +960,97 @@ impl LlvmEmitter {
         return move out
     }
 
+    fun emitOneStaticGlobal(mut self, declId: HirDeclId, defineHere: Bool, isMulti: Bool, isSeparate: Bool, isPkgEmit: Bool) {
+        let decl = self.hir.decls.at(declId)
+        let ty = self.typeString(decl.targetType)
+        var align = self.typeAlign(decl.targetType)
+        if align == 0 {
+            align = 1
+        }
+        let sym = self.staticGlobalSymbol(decl.id)
+        self.headerOut.push("@")
+        self.headerOut.push(sym.view())
+        if !defineHere {
+            self.headerOut.push(" = external hidden global ")
+            self.headerOut.push(ty.view())
+            self.headerOut.push(", align ")
+            self.headerOut.pushFormat(align)
+            self.headerOut.push("\n")
+        } else {
+            let initTok = self.staticConstInitToken(decl.initExpr, decl.targetType)
+            self.headerOut.push(if isMulti || isSeparate { " = hidden global " } else { " = internal global " })
+            self.headerOut.push(ty.view())
+            self.headerOut.push(" ")
+            self.headerOut.push(initTok.view())
+            self.headerOut.push(", align ")
+            self.headerOut.pushFormat(align)
+            self.headerOut.push("\n")
+            if isPkgEmit {
+                self.emittedStaticSymbols.push(String.from(sym.view()))
+                self.emittedDefinedSymbols.push(String.from(sym.view()))
+            }
+        }
+    }
+
+    /// Emits owned static definitions (unit 0) and only external static declarations
+    /// actually referenced by this codegen unit.
+    pub fun emitUnitStaticGlobals(mut self) {
+        let isPkgEmit = self.options.packageEmitName.len() > 0
+        let isSeparate = self.isSeparateMode()
+        let isMulti = self.options.unitCount > 1
+        let isPrimary = !isPkgEmit && (!isMulti || self.options.unitId == 0)
+        var wroteAny = false
+        if isPrimary {
+            self.headerOut.push("@.zeno.entry.argc = hidden global i32 0, align 4\n")
+            self.headerOut.push("@.zeno.entry.argv = hidden global ptr null, align 8\n")
+            wroteAny = true
+        } else if self.unitUsesEntryArgs {
+            self.headerOut.push("@.zeno.entry.argc = external hidden global i32, align 4\n")
+            self.headerOut.push("@.zeno.entry.argv = external hidden global ptr, align 8\n")
+            wroteAny = true
+        }
+        let definesStatics = isPrimary || (isPkgEmit && (!isMulti || self.options.unitId == 0))
+        if definesStatics {
+            for si in 0..self.staticDeclIds.len() {
+                let declId = self.staticDeclIds.at(si)
+                let sym = self.staticGlobalSymbol(declId)
+                var defineHere = isPrimary && !self.isPrecompiledSymbol(sym.view())
+                if isPkgEmit {
+                    defineHere = !self.isPrecompiledSymbol(sym.view()) &&
+                        self.packageNameOfDecl(declId) == self.options.packageEmitName.view()
+                }
+                if defineHere {
+                    self.emitOneStaticGlobal(declId, true, isMulti, isSeparate, isPkgEmit)
+                    wroteAny = true
+                }
+            }
+        }
+        sortUsizeListInPlace(mut self.unitReferencedStaticList)
+        for ri in 0..self.unitReferencedStaticList.len() {
+            let declId = self.unitReferencedStaticList.at(ri)
+            if declId >= self.hir.decls.len() || self.hir.decls.at(declId).kind != HirDeclKind.Static {
+                continue
+            }
+            let sym = self.staticGlobalSymbol(declId)
+            var definedHere = false
+            if definesStatics {
+                if isPkgEmit {
+                    definedHere = !self.isPrecompiledSymbol(sym.view()) &&
+                        self.packageNameOfDecl(declId) == self.options.packageEmitName.view()
+                } else {
+                    definedHere = isPrimary && !self.isPrecompiledSymbol(sym.view())
+                }
+            }
+            if !definedHere {
+                self.emitOneStaticGlobal(declId, false, isMulti, isSeparate, isPkgEmit)
+                wroteAny = true
+            }
+        }
+        if wroteAny {
+            self.headerOut.push("\n")
+        }
+    }
+
     pub fun emitStaticGlobals(mut self) {
         let isPkgEmit = self.options.packageEmitName.len() > 0
         let isSeparate = self.isSeparateMode()
@@ -690,11 +1071,6 @@ impl LlvmEmitter {
             if decl.kind != HirDeclKind.Static {
                 continue
             }
-            let ty = self.typeString(decl.targetType)
-            var align = self.typeAlign(decl.targetType)
-            if align == 0 {
-                align = 1
-            }
             let sym = self.staticGlobalSymbol(decl.id)
             var defineHere = isPrimary
             if isPkgEmit {
@@ -704,30 +1080,123 @@ impl LlvmEmitter {
             } else if isSeparate {
                 defineHere = isPrimary && !self.isPrecompiledSymbol(sym.view())
             }
-            self.headerOut.push("@")
-            self.headerOut.push(sym.view())
-            if !defineHere {
-                self.headerOut.push(" = external hidden global ")
-                self.headerOut.push(ty.view())
-                self.headerOut.push(", align ")
-                self.headerOut.pushFormat(align)
-                self.headerOut.push("\n")
-            } else {
-                let initTok = self.staticConstInitToken(decl.initExpr, decl.targetType)
-                self.headerOut.push(if isMulti || isSeparate { " = hidden global " } else { " = internal global " })
-                self.headerOut.push(ty.view())
-                self.headerOut.push(" ")
-                self.headerOut.push(initTok.view())
-                self.headerOut.push(", align ")
-                self.headerOut.pushFormat(align)
-                self.headerOut.push("\n")
-                if isPkgEmit {
-                    self.emittedStaticSymbols.push(String.from(sym.view()))
-                    self.emittedDefinedSymbols.push(String.from(sym.view()))
-                }
-            }
+            self.emitOneStaticGlobal(decl.id, defineHere, isMulti, isSeparate, isPkgEmit)
         }
         self.headerOut.push("\n")
+    }
+
+    /// Emits owned vtable definitions for unit 0 (noting their method fn refs).
+    pub fun emitUnitVtableDefinitions(mut self) {
+        let isPkgEmit = self.options.packageEmitName.len() > 0
+        let isSeparate = self.isSeparateMode()
+        let isMulti = self.options.unitCount > 1
+        let isPrimary = !isPkgEmit && (!isMulti || self.options.unitId == 0)
+        let definesVtables = isPrimary || (isPkgEmit && (!isMulti || self.options.unitId == 0))
+        if !definesVtables {
+            return
+        }
+        let hasVtableMask = self.hir.reachableVtables.len() == self.hir.impls.len()
+        var wroteAny = false
+        for vi in 0..self.vtableImplIds.len() {
+            let i = self.vtableImplIds.at(vi)
+            let record = self.hir.impls.at(i)
+            let count = record.methods.len()
+            let sym = self.vtableSymbol(i)
+            let ownerPkg = self.packageNameOfModule(record.moduleId)
+            let pkgOwnedConcrete = isPkgEmit && ownerPkg == self.options.packageEmitName.view() &&
+                record.genericParams.len() == 0 && !self.isPrecompiledSymbol(sym.view())
+            if !pkgOwnedConcrete && hasVtableMask && !self.hir.reachableVtables.at(i) {
+                continue
+            }
+            let defineHere = if isPkgEmit {
+                pkgOwnedConcrete
+            } else if isSeparate {
+                isPrimary && !self.isPrecompiledSymbol(sym.view())
+            } else {
+                isPrimary
+            }
+            if !defineHere {
+                continue
+            }
+            self.headerOut.push("@")
+            self.headerOut.push(sym.view())
+            self.headerOut.push(if isMulti || isSeparate { " = hidden constant [" } else { " = private constant [" })
+            self.headerOut.pushFormat(count)
+            self.headerOut.push(" x ptr] [")
+            for m in 0..count {
+                if m != 0 {
+                    self.headerOut.push(", ")
+                }
+                let methodFnId = record.methods.at(m)
+                if self.hirFnIsGenericTemplate(methodFnId) {
+                    self.headerOut.push("ptr null")
+                } else {
+                    self.noteUnitFnReference(methodFnId)
+                    let methodSymbol = self.functionSymbolOfHir(methodFnId)
+                    let methodRef = llvmGlobalRef(methodSymbol.view())
+                    self.headerOut.push("ptr ")
+                    self.headerOut.push(methodRef.view())
+                }
+            }
+            self.headerOut.push("]\n")
+            if isPkgEmit {
+                self.emittedVtableSymbols.push(String.from(sym.view()))
+                self.emittedDefinedSymbols.push(String.from(sym.view()))
+            }
+            wroteAny = true
+        }
+        if wroteAny {
+            self.headerOut.push("\n")
+        }
+    }
+
+    /// Emits external vtable declarations only for vtables actually referenced by this unit.
+    pub fun emitUnitVtableExterns(mut self) {
+        if self.unitReferencedVtableList.len() == 0 {
+            return
+        }
+        let isPkgEmit = self.options.packageEmitName.len() > 0
+        let isSeparate = self.isSeparateMode()
+        let isMulti = self.options.unitCount > 1
+        let isPrimary = !isPkgEmit && (!isMulti || self.options.unitId == 0)
+        let definesVtables = isPrimary || (isPkgEmit && (!isMulti || self.options.unitId == 0))
+        sortUsizeListInPlace(mut self.unitReferencedVtableList)
+        var wroteAny = false
+        for ri in 0..self.unitReferencedVtableList.len() {
+            let i = self.unitReferencedVtableList.at(ri)
+            if i >= self.hir.impls.len() {
+                continue
+            }
+            let record = self.hir.impls.at(i)
+            let count = record.methods.len()
+            if !record.hasInterface || count == 0 {
+                continue
+            }
+            let sym = self.vtableSymbol(i)
+            var definedHere = false
+            if definesVtables {
+                if isPkgEmit {
+                    definedHere = self.packageNameOfModule(record.moduleId) == self.options.packageEmitName.view() &&
+                        record.genericParams.len() == 0 && !self.isPrecompiledSymbol(sym.view())
+                } else if isSeparate {
+                    definedHere = isPrimary && !self.isPrecompiledSymbol(sym.view())
+                } else {
+                    definedHere = isPrimary
+                }
+            }
+            if definedHere {
+                continue
+            }
+            self.headerOut.push("@")
+            self.headerOut.push(sym.view())
+            self.headerOut.push(" = external hidden constant [")
+            self.headerOut.pushFormat(count)
+            self.headerOut.push(" x ptr]\n")
+            wroteAny = true
+        }
+        if wroteAny {
+            self.headerOut.push("\n")
+        }
     }
 
     pub fun emitVtables(mut self) {
