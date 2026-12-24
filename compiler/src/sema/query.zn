@@ -1,263 +1,25 @@
 // ============================================================================
-// Semantic analysis: context query capture and path-sensitive fact tracking.
-// Only active when a query target is supplied; normal checking is unchanged.
+// Semantic analysis: context query capture.
+//
+// Query capture only reads the unified fact store (facts.zn) and the shared
+// place permission verdict (borrow.zn); it does not implement its own borrow
+// or contract rules.
 // ============================================================================
 
-use core.traits.Ordering
-use zeno.ast.{AstArena, BinaryOperator, NodeId, UnaryOperator, noNode}
+use zeno.ast.{AstArena, NodeId}
 use zeno.diag.{FileId, Span}
 use zeno.hir.{
-    HirAnnotationKind, HirBuiltinTypeRole, HirDeclKind, HirGenericArgKind, HirLocalId, HirPrimitiveKind,
-    HirTypeId, HirTypeKind, HirViewKind, QueryAvailable, QueryCapture,
-    QueryFact, QueryTarget, emptyQueryCapture, noHirFn, noHirLocal, noHirType,
+    HirDeclKind, HirBuiltinTypeRole, HirGenericArgKind, HirLocalId, HirPrimitiveKind,
+    HirTypeId, HirTypeKind, QueryAvailable, QueryCapture, QueryTarget, ResolvedPackage,
+    emptyQueryCapture, noHirFn, noHirLocal, noHirType,
 }
+use zeno.sema.borrow.evalPlaceAccess
 use zeno.sema.canonicalSummary.annotationSummaryText
-use zeno.sema.contractFacts.contractTermText
+use zeno.sema.facts.{collectLostFacts, collectQueryFacts}
+use zeno.sema.ownership.{ctxHasMovedField, ctxFindLocalById}
 use zeno.sema.signatures.inferredEffects
-use zeno.sema.state.{BodyContext, ExprResult, LocalBinding, SemaState}
-use zeno.sema.types.typeIsCopy
-
-pub fun copyQueryFacts(facts: Vec<QueryFact>) -> Vec<QueryFact> {
-    var out = Vec::<QueryFact>.withCapacity(facts.len())
-    for i in 0..facts.len() {
-        let fact = facts.at(i)
-        out.push(cloneQueryFact(fact))
-    }
-    return move out
-}
-
-fun cloneQueryFact(fact: QueryFact) -> QueryFact {
-    return QueryFact {
-        text: String.from(fact.text.view()),
-        subject: String.from(fact.subject.view()),
-        file: fact.file,
-        beginByte: fact.beginByte,
-        endByte: fact.endByte,
-    }
-}
-
-pub fun snapshotQueryFacts(ctx: BodyContext) -> Vec<QueryFact> {
-    return copyQueryFacts(ctx.queryFacts)
-}
-
-fun isIdentByte(byte: U8) -> Bool {
-    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
-        (byte >= 97 && byte <= 122) || byte == 95
-}
-
-fun rootIdentText(text: Text) -> String {
-    var start: USize = 0
-    while start < text.len() {
-        let b = text.byteAt(start)
-        if b == 32 || b == 9 {
-            start += 1
-        } else {
-            break
-        }
-    }
-    if start >= text.len() {
-        return String.empty()
-    }
-    let first = text.byteAt(start)
-    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) {
-        return String.empty()
-    }
-    var end = start
-    while end < text.len() && isIdentByte(text.byteAt(end)) {
-        end += 1
-    }
-    return String.from(text.slice(start, end))
-}
-
-fun comparisonOpText(op: BinaryOperator, truth: Bool) -> String {
-    if op == BinaryOperator.Equal {
-        return String.from(if truth { "==" } else { "!=" })
-    }
-    if op == BinaryOperator.NotEqual {
-        return String.from(if truth { "!=" } else { "==" })
-    }
-    if op == BinaryOperator.Less {
-        return String.from(if truth { "<" } else { ">=" })
-    }
-    if op == BinaryOperator.LessEqual {
-        return String.from(if truth { "<=" } else { ">" })
-    }
-    if op == BinaryOperator.Greater {
-        return String.from(if truth { ">" } else { "<=" })
-    }
-    if op == BinaryOperator.GreaterEqual {
-        return String.from(if truth { ">=" } else { "<" })
-    }
-    return String.empty()
-}
-
-fun isComparisonOperator(op: BinaryOperator) -> Bool {
-    return op == BinaryOperator.Equal || op == BinaryOperator.NotEqual ||
-        op == BinaryOperator.Less || op == BinaryOperator.LessEqual ||
-        op == BinaryOperator.Greater || op == BinaryOperator.GreaterEqual
-}
-
-fun addQueryFact(mut ctx: BodyContext, fact: QueryFact) {
-    for i in 0..ctx.queryFacts.len() {
-        let existing = ctx.queryFacts.at(i)
-        if existing.text.view() == fact.text.view() &&
-            existing.beginByte == fact.beginByte && existing.endByte == fact.endByte {
-            return
-        }
-    }
-    ctx.queryFacts.push(QueryFact {
-        text: String.from(fact.text.view()),
-        subject: String.from(fact.subject.view()),
-        file: fact.file,
-        beginByte: fact.beginByte,
-        endByte: fact.endByte,
-    })
-}
-
-pub fun queryFactsAddCondition(
-    mut ctx: BodyContext, arena: AstArena, nodeId: NodeId, truth: Bool,
-) {
-    if nodeId == noNode || nodeId >= arena.exprs.len() {
-        return
-    }
-    let expression = arena.exprs.at(nodeId)
-    match expression.kind {
-        .Paren(operand) => {
-            queryFactsAddCondition(mut ctx, arena, operand.operand, truth)
-        }
-        .Unary(unary) => {
-            if unary.op == UnaryOperator.LogicalNot {
-                queryFactsAddCondition(mut ctx, arena, unary.operand, !truth)
-            }
-        }
-        .Binary(binary) => {
-            if binary.op == BinaryOperator.LogicalAnd {
-                if truth {
-                    queryFactsAddCondition(mut ctx, arena, binary.left, true)
-                    queryFactsAddCondition(mut ctx, arena, binary.right, true)
-                }
-            } else if binary.op == BinaryOperator.LogicalOr {
-                if !truth {
-                    queryFactsAddCondition(mut ctx, arena, binary.left, false)
-                    queryFactsAddCondition(mut ctx, arena, binary.right, false)
-                }
-            } else if isComparisonOperator(binary.op) {
-                let lhs = contractTermText(arena, binary.left)
-                let rhs = contractTermText(arena, binary.right)
-                if lhs.len() == 0 || rhs.len() == 0 {
-                    return
-                }
-                let opText = comparisonOpText(binary.op, truth)
-                var subject = rootIdentText(lhs.view())
-                if subject.len() == 0 {
-                    subject = rootIdentText(rhs.view())
-                }
-                var text = String.withCapacity(lhs.len() + rhs.len() + opText.len() + 2)
-                text.push(lhs.view())
-                text.pushChar(' ')
-                text.push(opText.view())
-                text.pushChar(' ')
-                text.push(rhs.view())
-                addQueryFact(mut ctx, QueryFact {
-                    text: move text,
-                    subject: move subject,
-                    file: expression.span.file,
-                    beginByte: expression.span.begin.byte,
-                    endByte: expression.span.end.byte,
-                })
-            }
-        }
-        _ => {}
-    }
-}
-
-pub fun combineQueryFacts(
-    mut ctx: BodyContext, thenFacts: Vec<QueryFact>, elseFacts: Vec<QueryFact>,
-    thenDiverges: Bool, elseDiverges: Bool,
-) {
-    if thenDiverges && !elseDiverges {
-        ctx.queryFacts = copyQueryFacts(elseFacts)
-        return
-    }
-    if elseDiverges && !thenDiverges {
-        ctx.queryFacts = copyQueryFacts(thenFacts)
-        return
-    }
-    if thenDiverges && elseDiverges {
-        return
-    }
-    ctx.queryFacts = copyQueryFacts(thenFacts)
-    intersectQueryFacts(mut ctx, elseFacts)
-}
-
-pub fun intersectQueryFacts(mut ctx: BodyContext, other: Vec<QueryFact>) {
-    var i = ctx.queryFacts.len()
-    while i > 0 {
-        i -= 1
-        let fact = ctx.queryFacts.at(i)
-        var kept = false
-        for j in 0..other.len() {
-            let candidate = other.at(j)
-            if candidate.text.view() == fact.text.view() &&
-                candidate.subject.view() == fact.subject.view() {
-                kept = true
-                break
-            }
-        }
-        if !kept {
-            let _ = ctx.queryFacts.removeAt(i)
-        }
-    }
-}
-
-fun factMentionsName(fact: QueryFact, name: Text) -> Bool {
-    if fact.subject.view() == name {
-        return true
-    }
-    let text = fact.text.view()
-    var i: USize = 0
-    while i + name.len() <= text.len() {
-        if text.slice(i, i + name.len()) == name {
-            let beforeOk = i == 0 || !isIdentByte(text.byteAt(i - 1))
-            let afterIndex = i + name.len()
-            let afterOk = afterIndex >= text.len() ||
-                !isIdentByte(text.byteAt(afterIndex)) || text.byteAt(afterIndex) == 40 || text.byteAt(afterIndex) == 46
-            if beforeOk && afterOk {
-                return true
-            }
-        }
-        i += 1
-    }
-    return false
-}
-
-pub fun queryFactsInvalidateName(mut ctx: BodyContext, name: Text) {
-    if name.len() == 0 {
-        return
-    }
-    var i = ctx.queryFacts.len()
-    while i > 0 {
-        i -= 1
-        if factMentionsName(ctx.queryFacts.at(i), name) {
-            let _ = ctx.queryFacts.removeAt(i)
-        }
-    }
-}
-
-pub fun queryFactsInvalidateLocal(mut ctx: BodyContext, localId: HirLocalId) {
-    if localId == noHirLocal {
-        return
-    }
-    for s in 0..ctx.scopes.len() {
-        let scope = ctx.scopes.at(s)
-        for i in 0..scope.len() {
-            let binding = scope.at(i)
-            if binding.localId == localId {
-                queryFactsInvalidateName(mut ctx, binding.name.view())
-            }
-        }
-    }
-}
+use zeno.sema.state.{BodyContext, MovedField, SemaState}
+use zeno.sema.symbols.fieldIsVisible
 
 // ============================================================================
 // Deterministic type rendering for query responses.
@@ -413,79 +175,9 @@ pub fun prettyQueryType(state: SemaState, typeId: HirTypeId) -> String {
 // Query capture hooks invoked from lowerExpr.
 // ============================================================================
 
-fun queryNameUsedAfter(arena: AstArena, ctx: BodyContext, name: Text, afterByte: USize, file: FileId) -> Bool {
-    if name.len() == 0 {
-        return false
-    }
-    var hasLoop = ctx.loopSpans.len() > 0
-    for i in 0..arena.exprs.len() {
-        let expr = arena.exprs.at(i)
-        if expr.span.file != file {
-            continue
-        }
-        if !hasLoop && expr.span.begin.byte < afterByte {
-            continue
-        }
-        if ctx.bodyEndByte > 0 && expr.span.begin.byte > ctx.bodyEndByte {
-            continue
-        }
-        match expr.kind {
-            .Name(ident) => {
-                if ident.name.view() == name {
-                    return true
-                }
-            }
-            _ => {}
-        }
-    }
-    return false
-}
-
-fun bindingBorrowsRoot(binding: LocalBinding, rootLocal: HirLocalId) -> Bool {
-    if binding.borrowLocal == rootLocal {
-        return true
-    }
-    for i in 0..binding.otherBorrowSources.len() {
-        if binding.otherBorrowSources.at(i).localId == rootLocal {
-            return true
-        }
-    }
-    return false
-}
-
-fun activeBorrowOnRoot(
-    ctx: BodyContext,
-    arena: AstArena,
-    rootLocal: HirLocalId,
-    file: FileId,
-    queryEndByte: USize,
-) -> USize {
-    var result: USize = 0
-    for s in 0..ctx.scopes.len() {
-        let scope = ctx.scopes.at(s)
-        for b in 0..scope.len() {
-            let binding = scope.at(b)
-            if binding.localId == rootLocal || binding.moved || binding.viewKind == HirViewKind.None {
-                continue
-            }
-            if !bindingBorrowsRoot(binding, rootLocal) {
-                continue
-            }
-            if !queryNameUsedAfter(arena, ctx, binding.name.view(), queryEndByte, file) {
-                continue
-            }
-            if binding.viewKind == HirViewKind.Exclusive || binding.viewKind == HirViewKind.Guard {
-                result = 2
-            } else if result == 0 {
-                result = 1
-            }
-        }
-    }
-    return result
-}
-
 fun collectAvailable(
     state: SemaState,
+    package: ResolvedPackage,
     ctx: BodyContext,
     arena: AstArena,
     span: Span,
@@ -511,38 +203,35 @@ fun collectAvailable(
                 continue
             }
             seen.push(String.from(binding.name.view()))
-            var readable = binding.initialized && !binding.moved
-            var writable = readable && binding.isMutable
-            var movable = readable && !typeIsCopy(state, binding.typeId)
-            let borrowMode = activeBorrowOnRoot(ctx, arena, binding.localId, span.file, span.end.byte)
-            if borrowMode > 0 {
-                movable = false
-                if borrowMode >= 2 {
-                    readable = false
-                    writable = false
-                } else {
-                    writable = false
-                }
-            }
+            let verdict = evalPlaceAccess(
+                state,
+                ctx,
+                arena,
+                binding.localId,
+                Vec::<String>.empty(),
+                span,
+                true,
+            )
+            let readable = verdict.readable
+            let writable = verdict.writable
+            let movable = verdict.movable
             var fields = Vec::<String>.withCapacity(0)
-            if readable && binding.typeId < state.hir.types.len() {
+            if binding.initialized && !binding.moved && binding.typeId < state.hir.types.len() {
                 let ty = state.hir.types.at(binding.typeId)
                 if ty.kind == HirTypeKind.Named && ty.declId < state.hir.decls.len() {
                     let decl = state.hir.decls.at(ty.declId)
                     if decl.kind == HirDeclKind.Struct && decl.builtinRole == HirBuiltinTypeRole.None {
                         for fi in 0..decl.fields.len() {
-                            var fieldMoved = false
-                            for mi in 0..ctx.movedFields.len() {
-                                let moved = ctx.movedFields.at(mi)
-                                if moved.local == binding.localId && moved.path.len() > 0 &&
-                                    moved.path.at(moved.path.len() - 1) == fi {
-                                    fieldMoved = true
-                                    break
-                                }
+                            if !fieldIsVisible(state, package, ty.declId, fi) {
+                                continue
                             }
-                            if !fieldMoved {
-                                fields.push(String.from(decl.fields.at(fi).name.view()))
+                            var fieldPath = Vec::<USize>.withCapacity(1)
+                            fieldPath.push(fi)
+                            let place = MovedField { local: binding.localId, path: move fieldPath }
+                            if ctxHasMovedField(ctx, place) {
+                                continue
                             }
+                            fields.push(String.from(decl.fields.at(fi).name.view()))
                         }
                     }
                 }
@@ -559,6 +248,7 @@ fun collectAvailable(
                     name: String.from(binding.name.view()),
                     typeName: prettyQueryType(state, binding.typeId),
                     access: move access,
+                    reason: String.from(verdict.reason.view()),
                     readable: readable,
                     writable: writable,
                     movable: movable,
@@ -573,7 +263,7 @@ fun collectAvailable(
     while i < out.len() {
         var j = i
         while j > 0 {
-            if out.at(j).name.view().cmp(out.at(j - 1).name.view()) != Ordering.Less {
+            if out.at(j).name.view().cmp(out.at(j - 1).name.view()) != .Less {
                 break
             }
             out.swap(j, j - 1)
@@ -586,6 +276,7 @@ fun collectAvailable(
 
 pub fun queryBeginExpr(
     mut state: SemaState,
+    package: ResolvedPackage,
     ctx: BodyContext,
     arena: AstArena,
     exprId: NodeId,
@@ -645,8 +336,9 @@ pub fun queryBeginExpr(
         capture.expectedReason = String.from("no contextual expected type")
         capture.unknown.push(String.from("no contextual expected type"))
     }
-    capture.available = collectAvailable(state, ctx, arena, span)
-    capture.facts = copyQueryFacts(ctx.queryFacts)
+    capture.available = collectAvailable(state, package, ctx, arena, span)
+    capture.facts = collectQueryFacts(ctx, span)
+    capture.lostFacts = collectLostFacts(ctx)
     state.queryCapture = move capture
     state.queryCaptureSpanLen = span.end.byte - span.begin.byte
     state.queryCaptureBegin = span.begin.byte

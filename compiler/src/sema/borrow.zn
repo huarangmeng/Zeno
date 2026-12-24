@@ -3,12 +3,13 @@
 // ============================================================================
 
 use zeno.ast.AstArena
-use zeno.diag.Span
-use zeno.hir.{HirExprId, HirLocalId, HirPrimitiveKind, HirTypeKind, HirViewKind, noHirLocal}
+use zeno.diag.{Position, Span}
+use zeno.hir.{HirAccessMode, HirExprId, HirLocalId, HirPrimitiveKind, HirTypeKind, HirViewKind, noHirLocal}
 use zeno.sema.locals.ctxGetLocal
-use zeno.sema.ownership.ctxFindLocalById
-use zeno.sema.state.{BodyContext, SemaState}
+use zeno.sema.ownership.{ctxFindLocalById, ctxHasMovedField}
+use zeno.sema.state.{BodyContext, MovedField, SemaState}
 use zeno.sema.support.semaError
+use zeno.sema.types.typeIsCopy
 
 pub fun checkPackedBorrow(mut state: SemaState, exprId: HirExprId, span: Span) {
     if exprId >= state.hir.exprs.len() {
@@ -83,14 +84,34 @@ pub fun fieldPathsOverlap(left: Vec<String>, right: Vec<String>) -> Bool {
     }
     return true
 }
-pub fun activeViewConflict(
+pub copy struct ViewConflict {
+    pub conflicted: Bool
+    pub exclusive: Bool
+    pub hasSpan: Bool
+    pub span: Span
+}
+
+fun noConflict() -> ViewConflict {
+    return ViewConflict {
+        conflicted: false,
+        exclusive: false,
+        hasSpan: false,
+        span: Span {
+            file: 0,
+            begin: Position { byte: 0, line: 1, column: 1 },
+            end: Position { byte: 0, line: 1, column: 1 },
+        },
+    }
+}
+
+pub fun activeViewConflictDetail(
     arena: AstArena,
     ctx: BodyContext,
     rootLocal: HirLocalId,
     mutatedFieldPath: Vec<String>,
     atSpan: Span,
     includeBackEdges: Bool,
-) -> Bool {
+) -> ViewConflict {
     var exclusiveParent = noHirLocal
     match ctxFindLocalById(ctx, rootLocal) {
         Some(ref) => {
@@ -106,7 +127,9 @@ pub fun activeViewConflict(
         if (source.localId == rootLocal ||
             (exclusiveParent != noHirLocal && source.localId == exclusiveParent)) &&
             fieldPathsOverlap(source.fields, mutatedFieldPath) {
-            return true
+            var result = noConflict()
+            result.conflicted = true
+            return result
         }
     }
     for s in 0..ctx.scopes.len() {
@@ -129,10 +152,129 @@ pub fun activeViewConflict(
             }
             if overlaps {
                 if hasLaterNameUse(arena, ctx, binding.span, binding.name.view(), atSpan, includeBackEdges) {
-                    return true
+                    var result = noConflict()
+                    result.conflicted = true
+                    result.exclusive = binding.viewKind == HirViewKind.Exclusive ||
+                        binding.viewKind == HirViewKind.Guard
+                    result.hasSpan = true
+                    result.span = binding.span
+                    return result
                 }
             }
         }
     }
-    return false
+    return noConflict()
+}
+
+pub fun activeViewConflict(
+    arena: AstArena,
+    ctx: BodyContext,
+    rootLocal: HirLocalId,
+    mutatedFieldPath: Vec<String>,
+    atSpan: Span,
+    includeBackEdges: Bool,
+) -> Bool {
+    return activeViewConflictDetail(arena, ctx, rootLocal, mutatedFieldPath, atSpan, includeBackEdges).conflicted
+}
+
+pub struct PlaceAccessVerdict {
+    pub readable: Bool
+    pub writable: Bool
+    pub movable: Bool
+    pub reason: String
+    pub hasConflict: Bool
+    pub conflict: Span
+}
+
+fun zeroAccessSpan() -> Span {
+    return Span {
+        file: 0,
+        begin: Position { byte: 0, line: 1, column: 1 },
+        end: Position { byte: 0, line: 1, column: 1 },
+    }
+}
+
+// Single permission judgment shared by formal checks and context queries.
+pub fun evalPlaceAccess(
+    state: SemaState,
+    ctx: BodyContext,
+    arena: AstArena,
+    local: HirLocalId,
+    fieldPath: Vec<String>,
+    atSpan: Span,
+    includeBackEdges: Bool,
+) -> PlaceAccessVerdict {
+    var verdict = PlaceAccessVerdict {
+        readable: false,
+        writable: false,
+        movable: false,
+        reason: String.empty(),
+        hasConflict: false,
+        conflict: zeroAccessSpan(),
+    }
+    if local == noHirLocal {
+        return move verdict
+    }
+    match ctxFindLocalById(ctx, local) {
+        Some(ref) => {
+            let binding = ctxGetLocal(ctx, ref)
+            var readable = binding.initialized && !binding.moved
+            var writable = readable && binding.isMutable
+            var movable = readable && !typeIsCopy(state, binding.typeId)
+            var reason = String.empty()
+            if binding.moved {
+                reason = String.from("value was moved")
+            } else if !binding.initialized {
+                reason = String.from("value is not initialized")
+            } else if fieldPath.len() == 0 &&
+                ctxHasMovedField(ctx, MovedField { local: local, path: Vec::<USize>.withCapacity(0) }) {
+                readable = false
+                writable = false
+                movable = false
+                reason = String.from("a field of this value was moved; only unmoved fields remain accessible")
+            }
+            if readable && movable {
+                if binding.isParam && binding.access != HirAccessMode.Move {
+                    movable = false
+                    if reason.len() == 0 {
+                        reason = String.from("borrowed parameter cannot be moved")
+                    }
+                    verdict.hasConflict = true
+                    verdict.conflict = binding.span
+                } else if !binding.isParam && binding.access == HirAccessMode.BorrowMutable {
+                    movable = false
+                    if reason.len() == 0 {
+                        reason = String.from("mutable borrow binding cannot be moved")
+                    }
+                    verdict.hasConflict = true
+                    verdict.conflict = binding.span
+                } else if !binding.isParam && binding.access == HirAccessMode.BorrowShared {
+                    movable = false
+                    if reason.len() == 0 {
+                        reason = String.from("borrowed pattern binding cannot be moved")
+                    }
+                    verdict.hasConflict = true
+                    verdict.conflict = binding.span
+                }
+            }
+            let viewConflict = activeViewConflictDetail(arena, ctx, local, fieldPath, atSpan, includeBackEdges)
+            if viewConflict.conflicted {
+                movable = false
+                writable = false
+                if reason.len() == 0 {
+                    reason = String.from("a live view of this place is used after this position")
+                }
+                if viewConflict.hasSpan {
+                    verdict.hasConflict = true
+                    verdict.conflict = viewConflict.span
+                }
+            }
+            verdict.readable = readable
+            verdict.writable = writable
+            verdict.movable = movable
+            verdict.reason = move reason
+        }
+        None => {}
+    }
+    return move verdict
 }

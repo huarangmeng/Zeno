@@ -93,7 +93,7 @@ zeno context <file.zn | dir> --hole <name> --overlay <path>=<draft-file> --json
 - `--hole` 按名字定位命名占位符；同名多处返回 `queryStatus: "ambiguous"` 及 `matches`（符号与范围）供消歧，退出码 `1`。需要唯一消歧时改用 `--at`。
 - `--at` 的 `<file>` 是与包内模块路径后缀匹配的源码路径，`<byte>` 是从零开始的 UTF-8 字节偏移；选择包含该字节的最内层表达式，空白或越界处返回 `queryStatus: "noExpression"`，退出码 `1`。目标不存在返回 `noTarget`。
 - `--overlay <path>=<draft-file>` 用只读内存草稿替换一个源文件，优先于磁盘内容；可用于编辑器中尚未保存的修改。草稿不发布摘要缓存、不修改源文件或 `Zeno.api`。
-- `--json`（等价 `--format json`）输出单行协议对象，含 `schemaVersion`、`tool`、`queryStatus`、`sourceStatus`（`complete`/`incomplete`/`invalid`）、`snapshotId`、`target`、`symbol`、`expected`/`expectedReason`/`actual`、`available`、`facts`/`factTexts`、`constraints`/`effects`/`derivedEffects`/`returnSources`、`evidence`、`examples`、`candidates`、`unknowns`、`diagnostics`。正常源程序取得上下文退出码为 `0`；合法草稿但含 `hole` 时 `sourceStatus` 为 `incomplete` 且仍返回 `0`，正常 `check` 仍报 `E0311`。
+- `--json`（等价 `--format json`）输出单行协议对象，含 `schemaVersion`、`tool`、`queryStatus`、`sourceStatus`（`complete`/`incomplete`/`invalid`）、`snapshotId`、`target`、`symbol`、`expected`/`expectedReason`/`actual`、`available`（含权限与 `reason`）、`facts`/`factTexts`（每条含 `kind`、`reason` 与来源位置）、`lostFacts`（失效事实、失效原因与失效位置）、`constraints`/`effects`/`derivedEffects`/`returnSources`、`evidence`、`examples`、`candidates`、`unknowns`、`diagnostics`。`snapshotId` 由 `check`、`context`、`preview` 共用的快照入口计算，`check --stats-json` 的 `snapshot_id` 字段与之一致。正常源程序取得上下文退出码为 `0`；合法草稿但含 `hole` 时 `sourceStatus` 为 `incomplete` 且仍返回 `0`，正常 `check` 仍报 `E0311`。
 - 退出码：成功或合法草稿取得上下文 `0`；目标不存在/歧义/无表达式、解析失败等 `1`；选项用法错误 `2`；内部错误 `3`。
 
 ### 2.7 `zeno preview`
@@ -151,7 +151,7 @@ zeno cache prune [--cache-dir <dir>] [--max-mb <N>] [--format json|text]
 | `tests/spec/manifest-fail/*.toml` | `zeno manifest-check <file.toml> --diagnostic-format json` | 退出码 `1`；每个含 `# expected-error[E....]` 的行必须匹配同行同错误码的 JSON 诊断 |
 | `tests/spec/package-fail/<case>/` | `zeno package-check <case-dir> --diagnostic-format json` | 退出码 `1`；匹配目录内 `Zeno.toml` 或 `Zeno.lock` 中 `# expected-error[E....]` 标记的错误码与行号 |
 | `tests/spec/codegen-*`、`incremental-*` | `zeno layout-check --format json` / `zeno incremental-check --format json` | 校验 TOML 内 `[expect.layout]`、`[expect.mir]`、`[expect]` 断言 |
-| `tests/spec/context-query/<case>/` | 按目录内 `case.json` 的 `steps` 逐条运行 `zeno context ... --json` | 校验退出码、`queryStatus`/`sourceStatus`、目标类型与事实、可用性、候选、草稿覆盖与歧义/无目标结果；`unchanged` 列出的源文件保持字节不变 |
+| `tests/spec/context-query/<case>/` | 按目录内 `case.json` 的 `steps` 逐条运行 `zeno context ... --json`；`capture` 可保存某字段，后续步骤用 `sameAsCaptured` 断言一致 | 校验退出码、`queryStatus`/`sourceStatus`、目标类型与事实、失效事实、可用性、候选、草稿覆盖、跨命令快照一致性及歧义/无目标结果；`unchanged` 列出的源文件保持字节不变 |
 | `tests/spec/patch-preview/<case>/` | 按目录内 `case.json` 的 `steps` 运行 `zeno preview ... --json [--run-affected]` | 校验公开契约差异、受影响调用方、建议/执行测试、拒绝过期/重叠/越界/非 UTF-8 边界编辑、公开摘要 `E0312` 失败项及工作区文件不变 |
 | `compiler/`、`runtime/`、`lib/zeno/{core,alloc,std}/` | `zeno test <pkg> --diagnostic-format json` | 五个包的 `package-tests` 分类：运行 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试，退出码 `0`、零错误诊断 |
 | `examples/*.zn` | `zeno test <file.zn>`（`hello.zn` 额外执行 `zeno build` 并运行二进制核对 stdout） | 普通示例退出码 `0`；延期示例要求 `check` 通过、`test` 报告同行同码的延期诊断 |

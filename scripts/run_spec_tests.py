@@ -1105,6 +1105,7 @@ def run_protocol_case(
     steps = config.get("steps", [])
     if not steps:
         reasons.append(f"{case.category}: case.json 没有 steps")
+    captured: dict[str, Any] = {}
     for index, step in enumerate(steps):
         label = f"{case.category}/{case.name}[{index}]"
         args = [str(arg).replace("{case}", case_arg) for arg in step.get("args", [])]
@@ -1140,7 +1141,18 @@ def run_protocol_case(
                 continue
             if value.get("schemaVersion") != 1:
                 reasons.append(f"{label}: schemaVersion={value.get('schemaVersion')!r}，期望 1")
+            for field_path, capture_name in step.get("sameAsCaptured", {}).items():
+                if capture_name not in captured:
+                    reasons.append(f"{label}: 尚未捕获 {capture_name!r}")
+                    continue
+                actual = json_field_path(value, field_path)
+                if actual != captured[capture_name]:
+                    reasons.append(
+                        f"{label}: {field_path}={actual!r}，期望与已捕获 {capture_name}={captured[capture_name]!r} 一致"
+                    )
             check_protocol_expectations(value, step, reasons, label)
+            for capture_name, field_path in step.get("capture", {}).items():
+                captured[capture_name] = json_field_path(value, field_path)
         else:
             text = result.stdout.decode("utf-8", errors="replace")
             for needle in step.get("stdoutContains", []):

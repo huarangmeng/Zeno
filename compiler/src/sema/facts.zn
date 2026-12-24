@@ -1,0 +1,793 @@
+// ============================================================================
+// Semantic analysis: unified fact store for conditions and slot identities.
+//
+// Every fact is tied to binding identities (HirLocalId) and field paths, so
+// shadowing, aliases and field-level moves invalidate facts by identity rather
+// than by display text. Query capture reads this store directly; it does not
+// run a second rule set.
+// ============================================================================
+
+use zeno.ast.{AstArena, BinaryExpr, BinaryOperator, NodeId, UnaryOperator, noNode}
+use zeno.diag.{FileId, Position, Span}
+use zeno.hir.{
+    HirExprId, HirLocalId, QueryFact, QueryFactLoss, noHirExpr, noHirLocal,
+}
+use zeno.sema.contractFacts.contractTermText
+use zeno.sema.state.{
+    BodyContext, CondFact, ExprResult, FactRef, SlotFact, SlotFactLoss,
+}
+
+pub fun copyQueryFact(fact: QueryFact) -> QueryFact {
+    return QueryFact {
+        kind: String.from(fact.kind.view()),
+        text: String.from(fact.text.view()),
+        subject: String.from(fact.subject.view()),
+        reason: String.from(fact.reason.view()),
+        file: fact.file,
+        beginByte: fact.beginByte,
+        endByte: fact.endByte,
+    }
+}
+
+pub fun copyQueryFactLoss(loss: QueryFactLoss) -> QueryFactLoss {
+    return QueryFactLoss {
+        kind: String.from(loss.kind.view()),
+        text: String.from(loss.text.view()),
+        subject: String.from(loss.subject.view()),
+        reason: String.from(loss.reason.view()),
+        file: loss.file,
+        beginByte: loss.beginByte,
+        endByte: loss.endByte,
+        lostFile: loss.lostFile,
+        lostBeginByte: loss.lostBeginByte,
+        lostEndByte: loss.lostEndByte,
+    }
+}
+
+fun copyFactRef(ref: FactRef) -> FactRef {
+    return FactRef {
+        local: ref.local,
+        path: String.from(ref.path.view()),
+    }
+}
+
+pub fun copyCondFact(source: CondFact) -> CondFact {
+    var refs = Vec::<FactRef>.withCapacity(source.refs.len())
+    for i in 0..source.refs.len() {
+        refs.push(copyFactRef(source.refs.at(i)))
+    }
+    return CondFact {
+        fact: copyQueryFact(source.fact),
+        refs: move refs,
+    }
+}
+
+pub fun copyCondFacts(facts: Vec<CondFact>) -> Vec<CondFact> {
+    var out = Vec::<CondFact>.withCapacity(facts.len())
+    for i in 0..facts.len() {
+        out.push(copyCondFact(facts.at(i)))
+    }
+    return move out
+}
+
+pub fun snapshotCondFacts(ctx: BodyContext) -> Vec<CondFact> {
+    return copyCondFacts(ctx.condFacts)
+}
+
+pub fun snapshotSlotFacts(ctx: BodyContext) -> Vec<SlotFact> {
+    return copySlotFacts(ctx.hasSlotFacts)
+}
+
+pub fun copySlotFacts(source: Vec<SlotFact>) -> Vec<SlotFact> {
+    var facts = Vec::<SlotFact>.withCapacity(source.len())
+    for i in 0..source.len() {
+        facts.push(source.at(i))
+    }
+    return move facts
+}
+
+pub fun hasSlotFactEquals(left: SlotFact, right: SlotFact) -> Bool {
+    return left.receiver == right.receiver && left.slot == right.slot &&
+        left.matchExpr == right.matchExpr
+}
+
+pub fun containsSlotFact(facts: Vec<SlotFact>, expected: SlotFact) -> Bool {
+    for i in 0..facts.len() {
+        if hasSlotFactEquals(facts.at(i), expected) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fun intersectSlotFacts(mut ctx: BodyContext, other: Vec<SlotFact>) {
+    var i = ctx.hasSlotFacts.len()
+    while i > 0 {
+        i -= 1
+        let fact = ctx.hasSlotFacts.at(i)
+        if !containsSlotFact(other, fact) {
+            let _ = ctx.hasSlotFacts.removeAt(i)
+        }
+    }
+}
+
+pub fun ctxAddHasSlotFact(
+    mut ctx: BodyContext, receiver: HirLocalId, slot: HirLocalId, origin: Span, rule: U8,
+) {
+    if receiver == noHirLocal || slot == noHirLocal {
+        return
+    }
+    let fact = SlotFact {
+        receiver: receiver,
+        slot: slot,
+        matchExpr: noHirExpr,
+        hasOrigin: origin.end.byte > origin.begin.byte,
+        origin: origin,
+        originRule: rule,
+    }
+    if !containsSlotFact(ctx.hasSlotFacts, fact) {
+        ctx.hasSlotFacts.push(fact)
+    }
+}
+
+pub fun addSlotFactWithMatch(mut ctx: BodyContext, fact: SlotFact) {
+    if !containsSlotFact(ctx.hasSlotFacts, fact) {
+        ctx.hasSlotFacts.push(fact)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Condition facts parsed from control-flow conditions.
+// ----------------------------------------------------------------------------
+
+pub fun isIdentByte(byte: U8) -> Bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) || byte == 95
+}
+
+pub fun rootIdentText(text: Text) -> String {
+    var start: USize = 0
+    while start < text.len() {
+        let b = text.byteAt(start)
+        if b == 32 || b == 9 {
+            start += 1
+        } else {
+            break
+        }
+    }
+    if start >= text.len() {
+        return String.empty()
+    }
+    let first = text.byteAt(start)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) {
+        return String.empty()
+    }
+    var end = start
+    while end < text.len() && isIdentByte(text.byteAt(end)) {
+        end += 1
+    }
+    return String.from(text.slice(start, end))
+}
+
+fun comparisonOpText(op: BinaryOperator, truth: Bool) -> String {
+    if op == BinaryOperator.Equal {
+        return String.from(if truth { "==" } else { "!=" })
+    }
+    if op == BinaryOperator.NotEqual {
+        return String.from(if truth { "!=" } else { "==" })
+    }
+    if op == BinaryOperator.Less {
+        return String.from(if truth { "<" } else { ">=" })
+    }
+    if op == BinaryOperator.LessEqual {
+        return String.from(if truth { "<=" } else { ">" })
+    }
+    if op == BinaryOperator.Greater {
+        return String.from(if truth { ">" } else { "<=" })
+    }
+    if op == BinaryOperator.GreaterEqual {
+        return String.from(if truth { ">=" } else { "<" })
+    }
+    return String.empty()
+}
+
+fun isComparisonOperator(op: BinaryOperator) -> Bool {
+    return op == BinaryOperator.Equal || op == BinaryOperator.NotEqual ||
+        op == BinaryOperator.Less || op == BinaryOperator.LessEqual ||
+        op == BinaryOperator.Greater || op == BinaryOperator.GreaterEqual
+}
+
+fun resolveLocalByName(ctx: BodyContext, name: Text) -> HirLocalId {
+    var s = ctx.scopes.len()
+    while s > 0 {
+        s -= 1
+        let scope = ctx.scopes.at(s)
+        var b = scope.len()
+        while b > 0 {
+            b -= 1
+            if scope.at(b).name.view() == name {
+                return scope.at(b).localId
+            }
+        }
+    }
+    return noHirLocal
+}
+
+pub fun localBindingName(ctx: BodyContext, local: HirLocalId) -> String {
+    if local == noHirLocal {
+        return String.empty()
+    }
+    for s in 0..ctx.scopes.len() {
+        let scope = ctx.scopes.at(s)
+        for b in 0..scope.len() {
+            if scope.at(b).localId == local {
+                return String.from(scope.at(b).name.view())
+            }
+        }
+    }
+    if local < ctx.locals.len() {
+        return String.from(ctx.locals.at(local).name.view())
+    }
+    return String.empty()
+}
+
+struct RefPath {
+    hasRoot: Bool
+    root: String
+    path: String
+}
+
+fun termRefPath(arena: AstArena, nodeId: NodeId) -> RefPath {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return RefPath { hasRoot: false, root: String.empty(), path: String.empty() }
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Name(name) => {
+            return RefPath {
+                hasRoot: true,
+                root: String.from(name.name.view()),
+                path: String.empty(),
+            }
+        }
+        .Paren(operand) => {
+            return termRefPath(arena, operand.operand)
+        }
+        .Field(field) => {
+            let base = termRefPath(arena, field.object)
+            if !base.hasRoot {
+                return move base
+            }
+            var path = String.from(base.path.view())
+            path.pushChar('.')
+            path.push(field.name.name.view())
+            return RefPath { hasRoot: true, root: move base.root, path: move path }
+        }
+        _ => {
+            return RefPath { hasRoot: false, root: String.empty(), path: String.empty() }
+        }
+    }
+}
+
+pub fun zeroFactSpan() -> Span {
+    return Span {
+        file: 0,
+        begin: Position { byte: 0, line: 1, column: 1 },
+        end: Position { byte: 0, line: 1, column: 1 },
+    }
+}
+
+pub fun slotFactKey(receiver: HirLocalId, slot: HirLocalId, matchExpr: HirExprId) -> SlotFact {
+    return SlotFact {
+        receiver: receiver,
+        slot: slot,
+        matchExpr: matchExpr,
+        hasOrigin: false,
+        origin: zeroFactSpan(),
+        originRule: 0,
+    }
+}
+
+fun pushFactRef(mut refs: Vec<FactRef>, ctx: BodyContext, local: HirLocalId, path: Text) {
+    if local == noHirLocal {
+        return
+    }
+    for i in 0..refs.len() {
+        if refs.at(i).local == local && refs.at(i).path.view() == path {
+            return
+        }
+    }
+    refs.push(FactRef { local: local, path: String.from(path) })
+}
+
+pub fun collectTermRefs(arena: AstArena, ctx: BodyContext, nodeId: NodeId, mut refs: Vec<FactRef>) {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return
+    }
+    let resolved = termRefPath(arena, nodeId)
+    if resolved.hasRoot {
+        let local = resolveLocalByName(ctx, resolved.root.view())
+        pushFactRef(mut refs, ctx, local, resolved.path.view())
+        return
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Call(call) => {
+            let callee = arena.exprs.at(call.callee)
+            match callee.kind {
+                .Field(field) => {
+                    collectTermRefs(arena, ctx, field.object, mut refs)
+                }
+                _ => {
+                    collectTermRefs(arena, ctx, call.callee, mut refs)
+                }
+            }
+            for i in 0..call.arguments.len() {
+                collectTermRefs(arena, ctx, call.arguments.at(i), mut refs)
+            }
+        }
+        .Field(field) => {
+            collectTermRefs(arena, ctx, field.object, mut refs)
+        }
+        .Paren(operand) => collectTermRefs(arena, ctx, operand.operand, mut refs)
+        .Unary(unary) => collectTermRefs(arena, ctx, unary.operand, mut refs)
+        .Binary(binary) => {
+            collectTermRefs(arena, ctx, binary.left, mut refs)
+            collectTermRefs(arena, ctx, binary.right, mut refs)
+        }
+        .Index(index) => {
+            collectTermRefs(arena, ctx, index.object, mut refs)
+            collectTermRefs(arena, ctx, index.index, mut refs)
+        }
+        .Try(operand) => collectTermRefs(arena, ctx, operand.operand, mut refs)
+        .Cast(cast) => collectTermRefs(arena, ctx, cast.operand, mut refs)
+        .Access(access) => collectTermRefs(arena, ctx, access.place, mut refs)
+        .Is(isExpr) => collectTermRefs(arena, ctx, isExpr.expression, mut refs)
+        .Tuple(list) => {
+            for i in 0..list.items.len() {
+                collectTermRefs(arena, ctx, list.items.at(i), mut refs)
+            }
+        }
+        .Array(list) => {
+            for i in 0..list.items.len() {
+                collectTermRefs(arena, ctx, list.items.at(i), mut refs)
+            }
+        }
+        _ => {}
+    }
+}
+
+fun condFactsSame(left: CondFact, right: CondFact) -> Bool {
+    if left.fact.text.view() != right.fact.text.view() ||
+        left.fact.kind.view() != right.fact.kind.view() ||
+        left.fact.file != right.fact.file ||
+        left.fact.beginByte != right.fact.beginByte ||
+        left.fact.endByte != right.fact.endByte {
+        return false
+    }
+    if left.refs.len() != right.refs.len() {
+        return false
+    }
+    for i in 0..left.refs.len() {
+        let a = left.refs.at(i)
+        let b = right.refs.at(i)
+        if a.local != b.local || a.path.view() != b.path.view() {
+            return false
+        }
+    }
+    return true
+}
+
+fun addCondFact(mut ctx: BodyContext, source: CondFact) {
+    for i in 0..ctx.condFacts.len() {
+        if condFactsSame(ctx.condFacts.at(i), source) {
+            return
+        }
+    }
+    ctx.condFacts.push(copyCondFact(source))
+}
+
+fun addComparisonFact(
+    mut ctx: BodyContext, arena: AstArena, binary: BinaryExpr, span: Span, truth: Bool, rule: Text,
+) {
+    let lhs = contractTermText(arena, binary.left)
+    let rhs = contractTermText(arena, binary.right)
+    if lhs.len() == 0 || rhs.len() == 0 {
+        return
+    }
+    let opText = comparisonOpText(binary.op, truth)
+    if opText.len() == 0 {
+        return
+    }
+    var subject = rootIdentText(lhs.view())
+    if subject.len() == 0 {
+        subject = rootIdentText(rhs.view())
+    }
+    var text = String.withCapacity(lhs.len() + rhs.len() + opText.len() + 2)
+    text.push(lhs.view())
+    text.pushChar(' ')
+    text.push(opText.view())
+    text.pushChar(' ')
+    text.push(rhs.view())
+    var refs = Vec::<FactRef>.withCapacity(4)
+    collectTermRefs(arena, ctx, binary.left, mut refs)
+    collectTermRefs(arena, ctx, binary.right, mut refs)
+    let fact = QueryFact {
+        kind: String.from("condition"),
+        text: move text,
+        subject: move subject,
+        reason: String.from(rule),
+        file: span.file,
+        beginByte: span.begin.byte,
+        endByte: span.end.byte,
+    }
+    addCondFact(mut ctx, CondFact { fact: move fact, refs: move refs })
+}
+
+pub fun addConditionFacts(
+    mut ctx: BodyContext, arena: AstArena, nodeId: NodeId, truth: Bool, rule: Text,
+) {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Paren(operand) => {
+            addConditionFacts(mut ctx, arena, operand.operand, truth, rule)
+        }
+        .Unary(unary) => {
+            if unary.op == UnaryOperator.LogicalNot {
+                addConditionFacts(mut ctx, arena, unary.operand, !truth, rule)
+            }
+        }
+        .Binary(binary) => {
+            if binary.op == BinaryOperator.LogicalAnd {
+                if truth {
+                    addConditionFacts(mut ctx, arena, binary.left, true, rule)
+                    addConditionFacts(mut ctx, arena, binary.right, true, rule)
+                }
+            } else if binary.op == BinaryOperator.LogicalOr {
+                if !truth {
+                    addConditionFacts(mut ctx, arena, binary.left, false, rule)
+                    addConditionFacts(mut ctx, arena, binary.right, false, rule)
+                }
+            } else if isComparisonOperator(binary.op) {
+                addComparisonFact(mut ctx, arena, binary, expression.span, truth, rule)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fun intersectCondFacts(mut ctx: BodyContext, other: Vec<CondFact>) {
+    var i = ctx.condFacts.len()
+    while i > 0 {
+        i -= 1
+        let fact = ctx.condFacts.at(i)
+        var kept = false
+        for j in 0..other.len() {
+            if condFactsSame(fact, other.at(j)) {
+                kept = true
+                break
+            }
+        }
+        if !kept {
+            let _ = ctx.condFacts.removeAt(i)
+        }
+    }
+}
+
+pub fun combineCondFacts(
+    mut ctx: BodyContext, thenFacts: Vec<CondFact>, elseFacts: Vec<CondFact>,
+    thenDiverges: Bool, elseDiverges: Bool,
+) {
+    if thenDiverges && !elseDiverges {
+        ctx.condFacts = copyCondFacts(elseFacts)
+        return
+    }
+    if elseDiverges && !thenDiverges {
+        ctx.condFacts = copyCondFacts(thenFacts)
+        return
+    }
+    if thenDiverges && elseDiverges {
+        return
+    }
+    ctx.condFacts = copyCondFacts(thenFacts)
+    intersectCondFacts(mut ctx, elseFacts)
+}
+
+// ----------------------------------------------------------------------------
+// Invalidation by binding identity and field path.
+// ----------------------------------------------------------------------------
+
+fun pathsOverlap(left: Text, right: Text) -> Bool {
+    if left.len() == 0 || right.len() == 0 {
+        return true
+    }
+    if left == right {
+        return true
+    }
+    if left.len() > right.len() && left.startsWith(right) &&
+        left.byteAt(right.len()) == 46 {
+        return true
+    }
+    if right.len() > left.len() && right.startsWith(left) &&
+        right.byteAt(left.len()) == 46 {
+        return true
+    }
+    return false
+}
+
+fun condFactTouches(fact: CondFact, local: HirLocalId, path: Text) -> Bool {
+    for i in 0..fact.refs.len() {
+        let ref = fact.refs.at(i)
+        if ref.local == local && pathsOverlap(ref.path.view(), path) {
+            return true
+        }
+    }
+    return false
+}
+
+fun pushCondLoss(mut ctx: BodyContext, fact: QueryFact, span: Span, rule: Text) {
+    ctx.queryFactLosses.push(QueryFactLoss {
+        kind: String.from(fact.kind.view()),
+        text: String.from(fact.text.view()),
+        subject: String.from(fact.subject.view()),
+        reason: String.from(rule),
+        file: fact.file,
+        beginByte: fact.beginByte,
+        endByte: fact.endByte,
+        lostFile: span.file,
+        lostBeginByte: span.begin.byte,
+        lostEndByte: span.end.byte,
+    })
+}
+
+pub fun queryFactsInvalidatePlace(
+    mut ctx: BodyContext, local: HirLocalId, path: Text, span: Span, rule: Text,
+) {
+    if local == noHirLocal {
+        return
+    }
+    var i = ctx.condFacts.len()
+    while i > 0 {
+        i -= 1
+        let fact = ctx.condFacts.at(i)
+        if !condFactTouches(fact, local, path) {
+            continue
+        }
+        pushCondLoss(mut ctx, fact.fact, span, rule)
+        let _ = ctx.condFacts.removeAt(i)
+    }
+}
+
+pub fun queryFactsInvalidateLocal(
+    mut ctx: BodyContext, local: HirLocalId, span: Span, rule: Text,
+) {
+    queryFactsInvalidatePlace(mut ctx, local, "", span, rule)
+}
+
+fun pushSlotLoss(mut ctx: BodyContext, fact: SlotFact, span: Span, rule: U8) {
+    ctx.slotFactLosses.push(SlotFactLoss {
+        receiver: fact.receiver,
+        slot: fact.slot,
+        hasOrigin: fact.hasOrigin,
+        origin: fact.origin,
+        originRule: fact.originRule,
+        lost: span,
+        lostRule: rule,
+    })
+}
+
+pub fun invalidateSlotLocal(mut ctx: BodyContext, local: HirLocalId, span: Span, rule: U8) {
+    if local == noHirLocal {
+        return
+    }
+    var i = ctx.hasSlotFacts.len()
+    while i > 0 {
+        i -= 1
+        let fact = ctx.hasSlotFacts.at(i)
+        if fact.receiver == local || fact.slot == local {
+            pushSlotLoss(mut ctx, fact, span, rule)
+            let _ = ctx.hasSlotFacts.removeAt(i)
+        }
+    }
+}
+
+pub fun invalidateSlotPlace(mut ctx: BodyContext, place: ExprResult, span: Span, rule: U8) {
+    let local = place.placeLocal
+    invalidateSlotLocal(mut ctx, local, span, rule)
+    if local < ctx.locals.len() {
+        let typeId = ctx.locals.at(local).typeId
+        // A mutable alias of an entire Map or MapSlot can change its identity.
+        // A loan of a different type, such as Map.atMut's element, cannot.
+        let source = place.borrowLocal
+        if source < ctx.locals.len() && ctx.locals.at(source).typeId == typeId {
+            invalidateSlotLocal(mut ctx, source, span, rule)
+        }
+        for i in 0..place.otherBorrowSources.len() {
+            let other = place.otherBorrowSources.at(i).localId
+            if other < ctx.locals.len() && ctx.locals.at(other).typeId == typeId {
+                invalidateSlotLocal(mut ctx, other, span, rule)
+            }
+        }
+    }
+}
+
+pub fun queryFactsShadowName(mut ctx: BodyContext, name: Text, span: Span) {
+    if name.len() == 0 {
+        return
+    }
+    var i = ctx.condFacts.len()
+    while i > 0 {
+        i -= 1
+        let fact = ctx.condFacts.at(i)
+        var affected = fact.fact.subject.view() == name
+        if !affected {
+            for r in 0..fact.refs.len() {
+                if localBindingName(ctx, fact.refs.at(r).local).view() == name {
+                    affected = true
+                    break
+                }
+            }
+        }
+        if affected {
+            pushCondLoss(mut ctx, fact.fact, span, "shadowed")
+            let _ = ctx.condFacts.removeAt(i)
+        }
+    }
+    var si = ctx.hasSlotFacts.len()
+    while si > 0 {
+        si -= 1
+        let fact = ctx.hasSlotFacts.at(si)
+        if localBindingName(ctx, fact.receiver).view() == name ||
+            localBindingName(ctx, fact.slot).view() == name {
+            pushSlotLoss(mut ctx, fact, span, 5)
+            let _ = ctx.hasSlotFacts.removeAt(si)
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Presentation: unified facts and invalidation records for context queries.
+// ----------------------------------------------------------------------------
+
+fun slotOriginRuleText(rule: U8) -> String {
+    if rule == 1 {
+        return String.from("condition")
+    }
+    if rule == 2 {
+        return String.from("find-pattern")
+    }
+    if rule == 3 {
+        return String.from("ensures")
+    }
+    if rule == 4 {
+        return String.from("loop-condition")
+    }
+    return String.from("established")
+}
+
+fun lossRuleText(rule: U8) -> String {
+    if rule == 1 {
+        return String.from("mutable access")
+    }
+    if rule == 2 {
+        return String.from("assignment")
+    }
+    if rule == 3 {
+        return String.from("call receiver")
+    }
+    if rule == 4 {
+        return String.from("move")
+    }
+    if rule == 5 {
+        return String.from("shadowed")
+    }
+    return String.from("scope exit")
+}
+
+fun slotFactText(ctx: BodyContext, fact: SlotFact) -> String {
+    var recv = localBindingName(ctx, fact.receiver)
+    if recv.len() == 0 {
+        recv = String.from("?")
+    }
+    var slot = localBindingName(ctx, fact.slot)
+    if slot.len() == 0 {
+        slot = String.from("?")
+    }
+    var text = String.withCapacity(recv.len() + slot.len() + 11)
+    text.push(recv.view())
+    text.push(".hasSlot(")
+    text.push(slot.view())
+    text.pushChar(')')
+    return move text
+}
+
+pub fun collectQueryFacts(ctx: BodyContext, fallback: Span) -> Vec<QueryFact> {
+    var out = Vec::<QueryFact>.withCapacity(ctx.condFacts.len() + ctx.hasSlotFacts.len())
+    for i in 0..ctx.condFacts.len() {
+        out.push(copyQueryFact(ctx.condFacts.at(i).fact))
+    }
+    for i in 0..ctx.hasSlotFacts.len() {
+        let fact = ctx.hasSlotFacts.at(i)
+        if fact.slot == noHirLocal {
+            continue
+        }
+        var subject = localBindingName(ctx, fact.receiver)
+        if subject.len() == 0 {
+            subject = String.from("?")
+        }
+        let text = slotFactText(ctx, fact)
+        var file = fallback.file
+        var begin = fallback.begin.byte
+        var end = fallback.end.byte
+        if fact.hasOrigin {
+            file = fact.origin.file
+            begin = fact.origin.begin.byte
+            end = fact.origin.end.byte
+        }
+        out.push(QueryFact {
+            kind: String.from("has_slot"),
+            text: move text,
+            subject: move subject,
+            reason: slotOriginRuleText(fact.originRule),
+            file: file,
+            beginByte: begin,
+            endByte: end,
+        })
+    }
+    return move out
+}
+
+pub fun collectLostFacts(ctx: BodyContext) -> Vec<QueryFactLoss> {
+    var out = Vec::<QueryFactLoss>.withCapacity(ctx.queryFactLosses.len() + ctx.slotFactLosses.len())
+    for i in 0..ctx.queryFactLosses.len() {
+        out.push(copyQueryFactLoss(ctx.queryFactLosses.at(i)))
+    }
+    for i in 0..ctx.slotFactLosses.len() {
+        let loss = ctx.slotFactLosses.at(i)
+        var recv = localBindingName(ctx, loss.receiver)
+        if recv.len() == 0 {
+            recv = String.from("?")
+        }
+        var slot = localBindingName(ctx, loss.slot)
+        if slot.len() == 0 {
+            slot = String.from("?")
+        }
+        var text = String.withCapacity(recv.len() + slot.len() + 11)
+        text.push(recv.view())
+        text.push(".hasSlot(")
+        text.push(slot.view())
+        text.pushChar(')')
+        var file: FileId = 0
+        var begin: USize = 0
+        var end: USize = 0
+        if loss.hasOrigin {
+            file = loss.origin.file
+            begin = loss.origin.begin.byte
+            end = loss.origin.end.byte
+        }
+        out.push(QueryFactLoss {
+            kind: String.from("has_slot"),
+            text: move text,
+            subject: move recv,
+            reason: lossRuleText(loss.lostRule),
+            file: file,
+            beginByte: begin,
+            endByte: end,
+            lostFile: loss.lost.file,
+            lostBeginByte: loss.lost.begin.byte,
+            lostEndByte: loss.lost.end.byte,
+        })
+    }
+    return move out
+}
+
+pub fun slotLossReasonText(rule: U8) -> String {
+    return lossRuleText(rule)
+}
+
+pub fun slotOriginReasonText(rule: U8) -> String {
+    return slotOriginRuleText(rule)
+}

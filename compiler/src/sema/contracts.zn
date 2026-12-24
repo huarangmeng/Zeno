@@ -3,12 +3,13 @@
 // ============================================================================
 
 use zeno.ast.{
-    Annotation, AssignOperator, AstArena, BinaryOperator, BlockId, StmtId, noBlock, noNode, noStmt
+    Annotation, AssignOperator, AstArena, BinaryOperator, BlockId, NodeId, PatternId, StmtId,
+    noBlock, noNode, noStmt
 }
 use zeno.hir.ResolvedPackage
 use zeno.sema.contractFacts.{
     ContractFact, ContractPath, appendFacts, contractTermText, factEntailed, factsContradict,
-    negateConditionFacts, parseConditionFacts, substituteResultFact
+    negateConditionFacts, parseConditionFacts, substituteNamedFact, substituteResultFact
 }
 use zeno.sema.state.{BodyReuse, FnMeta, SemaState}
 use zeno.sema.support.{semaError, setCurrentModule}
@@ -192,23 +193,135 @@ fun isOldIdentityFact(goal: ContractFact) -> Bool {
     }
     return false
 }
+struct ImplicationPattern {
+    matched: Bool
+    isSome: Bool
+    bindingName: String
+}
+
+fun emptyImplicationPattern() -> ImplicationPattern {
+    return ImplicationPattern {
+        matched: false,
+        isSome: false,
+        bindingName: String.empty(),
+    }
+}
+
+fun detectResultIsSomePattern(arena: AstArena, nodeId: NodeId) -> ImplicationPattern {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return emptyImplicationPattern()
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Paren(operand) => return detectResultIsSomePattern(arena, operand.operand)
+        .Is(isExpr) => {
+            if contractTermText(arena, isExpr.expression).view() != "result" {
+                return emptyImplicationPattern()
+            }
+            if isExpr.pattern >= arena.patterns.len() {
+                return emptyImplicationPattern()
+            }
+            let pattern = arena.patterns.at(isExpr.pattern)
+            match pattern.kind {
+                .Path(pathPattern) => {
+                    if pathPattern.path.len() == 0 {
+                        return emptyImplicationPattern()
+                    }
+                    let last = pathPattern.path.at(pathPattern.path.len() - 1)
+                    if last.name.view() != "Some" {
+                        return ImplicationPattern {
+                            matched: true,
+                            isSome: false,
+                            bindingName: String.empty(),
+                        }
+                    }
+                    if pathPattern.positional.len() == 1 &&
+                        pathPattern.positional.at(0) < arena.patterns.len() {
+                        let payload = arena.patterns.at(pathPattern.positional.at(0))
+                        match payload.kind {
+                            .Binding(ident) => {
+                                return ImplicationPattern {
+                                    matched: true,
+                                    isSome: true,
+                                    bindingName: String.from(ident.name.view()),
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return ImplicationPattern {
+                        matched: true,
+                        isSome: true,
+                        bindingName: String.empty(),
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return emptyImplicationPattern()
+}
+
+struct EnsuresImplication {
+    hasPatternAntecedent: Bool
+    isSomePattern: Bool
+    patternBinding: String
+    antecedent: Vec<ContractFact>
+    consequent: Vec<ContractFact>
+}
+
+fun mentionsResultTerm(fact: ContractFact) -> Bool {
+    return fact.lhs.view().contains("result") || fact.rhs.view().contains("result")
+}
+
+fun substituteFactList(
+    source: Vec<ContractFact>, returnTerm: Text, hasReturnTerm: Bool,
+) -> Vec<ContractFact> {
+    var out = Vec::<ContractFact>.withCapacity(source.len())
+    for i in 0..source.len() {
+        let fact = source.at(i)
+        if hasReturnTerm && mentionsResultTerm(fact) {
+            out.push(substituteResultFact(fact, returnTerm))
+        } else {
+            out.push(ContractFact {
+                lhs: String.from(fact.lhs.view()),
+                op: fact.op,
+                rhs: String.from(fact.rhs.view()),
+            })
+        }
+    }
+    return move out
+}
+
+fun substituteFactListNamed(
+    source: Vec<ContractFact>, token: Text, replacement: Text,
+) -> Vec<ContractFact> {
+    var out = Vec::<ContractFact>.withCapacity(source.len())
+    for i in 0..source.len() {
+        out.push(substituteNamedFact(source.at(i), token, replacement))
+    }
+    return move out
+}
+
 fun checkFunctionContractFromAnnotations(
     mut state: SemaState,
     arena: AstArena,
     meta: FnMeta,
     annotations: Vec<Annotation>,
     bodyBlock: BlockId,
+    skipImplications: Bool,
 ) {
     if !meta.hasBody || bodyBlock == noBlock {
         return
     }
     var requiresFacts = Vec::<ContractFact>.withCapacity(4)
     var ensuresFacts = Vec::<ContractFact>.withCapacity(4)
+    var implications = Vec::<EnsuresImplication>.withCapacity(2)
     var requiresSpan = meta.span
     var ensuresSpan = meta.span
     var hasRequires = false
     var hasEnsures = false
-    var hasEnsuresImplication = false
     for i in 0..annotations.len() {
         let annItem = annotations.at(i)
         let annName = annItem.name.name.view()
@@ -222,17 +335,37 @@ fun checkFunctionContractFromAnnotations(
             hasEnsures = true
             ensuresSpan = annItem.span
             for a in 0..annItem.arguments.len() {
-                let argExpr = arena.exprs.at(annItem.arguments.at(a))
+                let argId = annItem.arguments.at(a)
+                let argExpr = arena.exprs.at(argId)
+                var handledImplication = false
                 match argExpr.kind {
                     .Binary(binary) => {
                         if binary.op == BinaryOperator.Implication {
-                            hasEnsuresImplication = true
-                            continue
+                            handledImplication = true
+                            var goal = EnsuresImplication {
+                                hasPatternAntecedent: false,
+                                isSomePattern: false,
+                                patternBinding: String.empty(),
+                                antecedent: Vec::<ContractFact>.withCapacity(2),
+                                consequent: Vec::<ContractFact>.withCapacity(2),
+                            }
+                            let pat = detectResultIsSomePattern(arena, binary.left)
+                            if pat.matched {
+                                goal.hasPatternAntecedent = true
+                                goal.isSomePattern = pat.isSome
+                                goal.patternBinding = String.from(pat.bindingName.view())
+                            } else {
+                                parseConditionFacts(arena, binary.left, mut goal.antecedent)
+                            }
+                            parseConditionFacts(arena, binary.right, mut goal.consequent)
+                            implications.push(move goal)
                         }
                     }
                     _ => {}
                 }
-                parseConditionFacts(arena, annItem.arguments.at(a), mut ensuresFacts)
+                if !handledImplication {
+                    parseConditionFacts(arena, argId, mut ensuresFacts)
+                }
             }
         }
     }
@@ -248,10 +381,7 @@ fun checkFunctionContractFromAnnotations(
             requiresSpan,
         )
     }
-    if !hasEnsures || ensuresFacts.len() == 0 {
-        if hasEnsuresImplication {
-            // Implication-only contracts are accepted conservatively.
-        }
+    if ensuresFacts.len() == 0 && (skipImplications || implications.len() == 0) {
         return
     }
     var paths = Vec::<ContractPath>.withCapacity(4)
@@ -270,12 +400,12 @@ fun checkFunctionContractFromAnnotations(
     }
     for p in 0..paths.len() {
         let path = paths.at(p)
-        var assumptions = Vec::<ContractFact>.withCapacity(
+        var baseAssumptions = Vec::<ContractFact>.withCapacity(
             requiresFacts.len() + path.conditions.len() + path.postFacts.len(),
         )
-        appendFacts(mut assumptions, requiresFacts)
-        appendFacts(mut assumptions, path.conditions)
-        appendFacts(mut assumptions, path.postFacts)
+        appendFacts(mut baseAssumptions, requiresFacts)
+        appendFacts(mut baseAssumptions, path.conditions)
+        appendFacts(mut baseAssumptions, path.postFacts)
         for f in 0..ensuresFacts.len() {
             let origGoal = ensuresFacts.at(f)
             var goal = ContractFact {
@@ -289,12 +419,69 @@ fun checkFunctionContractFromAnnotations(
                     goal = substituteResultFact(goal, path.returnTerm.view())
                 }
             }
-            var entailed = factEntailed(assumptions, goal)
+            var entailed = factEntailed(baseAssumptions, goal)
             if !entailed && path.postFacts.len() == 0 && isOldIdentityFact(goal) {
                 entailed = true
             }
             if !entailed {
                 var message = String.from("unproven @Ensures contract in function ")
+                message.push(meta.name.view())
+                semaError(
+                    mut state,
+                    .ContractViolation,
+                    message.view(),
+                    "contract",
+                    ensuresSpan,
+                )
+                break
+            }
+        }
+        if skipImplications {
+            continue
+        }
+        for g in 0..implications.len() {
+            let implication = implications.at(g)
+            var assumptions = Vec::<ContractFact>.withCapacity(
+                baseAssumptions.len() + implication.antecedent.len(),
+            )
+            appendFacts(mut assumptions, baseAssumptions)
+            var goals = Vec::<ContractFact>.withCapacity(implication.consequent.len())
+            if implication.hasPatternAntecedent {
+                if !implication.isSomePattern || !path.hasReturnTerm ||
+                    implication.patternBinding.len() == 0 {
+                    continue
+                }
+                let term = path.returnTerm.view()
+                if !term.startsWith("Some(") || !term.endsWith(")") || term.len() <= 6 {
+                    continue
+                }
+                let inner = term.slice(5, term.len() - 1).trim()
+                var resultGoals = substituteFactList(implication.consequent, path.returnTerm.view(), true)
+                goals = substituteFactListNamed(move resultGoals, implication.patternBinding.view(), inner)
+            } else {
+                let antecedentSub = substituteFactList(
+                    implication.antecedent, path.returnTerm.view(), path.hasReturnTerm,
+                )
+                appendFacts(mut assumptions, antecedentSub)
+                if factsContradict(assumptions) {
+                    continue
+                }
+                goals = substituteFactList(implication.consequent, path.returnTerm.view(), path.hasReturnTerm)
+            }
+            var unproven = false
+            for f in 0..goals.len() {
+                let goal = goals.at(f)
+                var entailed = factEntailed(assumptions, goal)
+                if !entailed && path.postFacts.len() == 0 && isOldIdentityFact(goal) {
+                    entailed = true
+                }
+                if !entailed {
+                    unproven = true
+                    break
+                }
+            }
+            if unproven {
+                var message = String.from("unproven @Ensures implication contract in function ")
                 message.push(meta.name.view())
                 semaError(
                     mut state,
@@ -324,6 +511,7 @@ pub fun checkContracts(mut state: SemaState, package: ResolvedPackage) {
                 let arena = package.modules.at(moduleId).arena
                 let itemId = package.modules.at(moduleId).ast.items.at(meta.astItemIndex)
                 let item = arena.item(itemId)
+                let skipImplications = package.modules.at(moduleId).builtin
                 match item.declaration {
                     .Function(function) => {
                         checkFunctionContractFromAnnotations(
@@ -332,6 +520,7 @@ pub fun checkContracts(mut state: SemaState, package: ResolvedPackage) {
                             meta,
                             item.annotations,
                             function.body,
+                            skipImplications,
                         )
                     }
                     .Impl(implementation) => {
@@ -343,6 +532,7 @@ pub fun checkContracts(mut state: SemaState, package: ResolvedPackage) {
                                 meta,
                                 member.annotations,
                                 meta.astBlockId,
+                                skipImplications,
                             )
                         }
                     }
@@ -355,6 +545,7 @@ pub fun checkContracts(mut state: SemaState, package: ResolvedPackage) {
                                 meta,
                                 member.annotations,
                                 meta.astBlockId,
+                                skipImplications,
                             )
                         }
                     }

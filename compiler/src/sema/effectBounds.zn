@@ -2,13 +2,17 @@
 // Semantic analysis: slot fact preconditions, postconditions, and bounds.
 // ============================================================================
 
-use zeno.diag.Span
+use zeno.diag.{DiagnosticLabel, Span}
 use zeno.hir.{
     HirAnnotationKind, HirDeclId, HirExprId, HirLocalId, HirPatternId, ResolvedPackage,
     noHirExpr, noHirLocal, noHirPattern
 }
+use zeno.sema.facts.{
+    addSlotFactWithMatch, containsSlotFact, copySlotFacts, ctxAddHasSlotFact, slotFactKey,
+    slotLossReasonText,
+}
 use zeno.sema.state.{BodyContext, ExprResult, FnMeta, SemaState, SlotFact}
-use zeno.sema.support.semaError
+use zeno.sema.support.{semaErrorWith}
 
 fun extractHasSlotTokens(text: Text) -> Vec<String> {
     var tokens = Vec::<String>.withCapacity(2)
@@ -51,6 +55,7 @@ fun extractHasSlotTokens(text: Text) -> Vec<String> {
     }
     return move tokens
 }
+
 pub fun checkSlotPrecondition(
     mut state: SemaState,
     ctx: BodyContext,
@@ -82,19 +87,128 @@ pub fun checkSlotPrecondition(
                         break
                     }
                 }
-                if !containsSlotFact(ctx.hasSlotFacts, SlotFact { receiver: receiver, slot: slot, matchExpr: noHirExpr }) {
-                    semaError(
-                        mut state,
-                        .ContractViolation,
-                        "call may violate @Requires hasSlot precondition",
-                        "contract",
-                        span,
-                    )
+                if containsSlotFact(ctx.hasSlotFacts, slotFactKey(receiver, slot, noHirExpr)) {
+                    continue
+                }
+                var labels = Vec::<DiagnosticLabel>.withCapacity(2)
+                var notes = Vec::<String>.withCapacity(2)
+                var foundLoss = false
+                var li = ctx.slotFactLosses.len()
+                while li > 0 {
+                    li -= 1
+                    let loss = ctx.slotFactLosses.at(li)
+                    if loss.receiver != receiver {
+                        continue
+                    }
+                    if slot != noHirLocal && loss.slot != slot {
+                        continue
+                    }
+                    foundLoss = true
+                    if loss.hasOrigin {
+                        labels.push(DiagnosticLabel {
+                            span: loss.origin,
+                            message: String.from("slot fact established here"),
+                        })
+                    }
+                    var lossText = String.from("slot fact invalidated here (")
+                    lossText.push(slotLossReasonText(loss.lostRule).view())
+                    lossText.pushChar(')')
+                    labels.push(DiagnosticLabel {
+                        span: loss.lost,
+                        message: move lossText,
+                    })
+                    notes.push(String.from("the required hasSlot fact is no longer valid on this path; re-check hasSlot before this call"))
+                    break
+                }
+                if !foundLoss {
+                    notes.push(String.from("no hasSlot fact is established on this path; unpack Map.find or check hasSlot first"))
+                }
+                semaErrorWith(
+                    mut state,
+                    .ContractViolation,
+                    "call may violate @Requires hasSlot precondition",
+                    "contract",
+                    span,
+                    move labels,
+                    move notes,
+                )
+            }
+        }
+    }
+}
+
+// A callee that states a hasSlot-preserving @Ensures implication promises that
+// slot identities survive the call; otherwise a mutable receiver invalidates
+// all facts tied to it.
+pub fun callPreservesSlotFacts(meta: FnMeta) -> Bool {
+    for i in 0..meta.annotations.len() {
+        let annItem = meta.annotations.at(i)
+        if annItem.kind != HirAnnotationKind.Ensures {
+            continue
+        }
+        for a in 0..annItem.arguments.len() {
+            let text = annItem.arguments.at(a).view()
+            if text.contains("hasSlot(") && text.contains("==>") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Re-establish slot facts guaranteed by callee @Ensures after a call invalidated
+// facts on its mutable receiver. Only facts that held before the call are kept
+// when the postcondition itself is an implication over hasSlot.
+pub fun applySlotPostconditions(
+    state: SemaState,
+    mut ctx: BodyContext,
+    meta: FnMeta,
+    receiver: HirLocalId,
+    args: Vec<HirExprId>,
+    preSlots: Vec<SlotFact>,
+    span: Span,
+) {
+    if receiver == noHirLocal {
+        return
+    }
+    var paramOffset: USize = 0
+    if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
+        paramOffset = 1
+    }
+    for i in 0..meta.annotations.len() {
+        let annItem = meta.annotations.at(i)
+        if annItem.kind != HirAnnotationKind.Ensures {
+            continue
+        }
+        for a in 0..annItem.arguments.len() {
+            let tokens = extractHasSlotTokens(annItem.arguments.at(a).view())
+            for t in 0..tokens.len() {
+                let formal = tokens.at(t)
+                var slot = noHirLocal
+                if formal.view() == "self" {
+                    slot = receiver
+                } else {
+                    for pi in paramOffset..meta.paramNames.len() {
+                        if meta.paramNames.at(pi).view() == formal.view() {
+                            let argIndex = pi - paramOffset
+                            if argIndex < args.len() {
+                                slot = directSlotLocal(state, args.at(argIndex))
+                            }
+                            break
+                        }
+                    }
+                }
+                if slot == noHirLocal {
+                    continue
+                }
+                if containsSlotFact(preSlots, slotFactKey(receiver, slot, noHirExpr)) {
+                    ctxAddHasSlotFact(mut ctx, receiver, slot, span, 3)
                 }
             }
         }
     }
 }
+
 pub fun directSlotLocal(state: SemaState, exprId: HirExprId) -> HirLocalId {
     if exprId != noHirExpr && state.hir.expr(exprId).kind == .Local {
         return state.hir.expr(exprId).localId
@@ -153,7 +267,7 @@ pub fun refineMapFindPattern(
     }
     let payload = state.hir.pattern(pattern.elements.at(0))
     if payload.kind == .Binding {
-        ctxAddHasSlotFact(mut ctx, receiver, payload.localId)
+        ctxAddHasSlotFact(mut ctx, receiver, payload.localId, pattern.span, 2)
     }
 }
 
@@ -175,8 +289,7 @@ pub fun refineSlotCondition(
             if edges.expr == exprId {
                 let facts = if truth { copySlotFacts(edges.whenTrue) } else { copySlotFacts(edges.whenFalse) }
                 for j in 0..facts.len() {
-                    let fact = facts.at(j)
-                    addSlotFact(mut ctx, fact)
+                    addSlotFactWithMatch(mut ctx, facts.at(j))
                 }
                 break
             }
@@ -187,91 +300,27 @@ pub fun refineSlotCondition(
         } else if expr.kind == .Call && expr.callKind == .Method && expr.args.len() == 1 &&
             expr.name.view() == "hasSlot" && isBuiltinMap(state, package, expr.declId) {
             ctxAddHasSlotFact(mut ctx, directSlotLocal(state, expr.lhs),
-                directSlotLocal(state, expr.args.at(0)))
+                directSlotLocal(state, expr.args.at(0)), expr.span, 1)
         }
-    }
-}
-
-pub fun snapshotSlotFacts(ctx: BodyContext) -> Vec<SlotFact> {
-    return copySlotFacts(ctx.hasSlotFacts)
-}
-
-pub fun copySlotFacts(source: Vec<SlotFact>) -> Vec<SlotFact> {
-    var facts = Vec::<SlotFact>.withCapacity(source.len())
-    for i in 0..source.len() {
-        facts.push(source.at(i))
-    }
-    return move facts
-}
-
-pub fun intersectSlotFacts(mut ctx: BodyContext, other: Vec<SlotFact>) {
-    var i = ctx.hasSlotFacts.len()
-    while i > 0 {
-        i -= 1
-        let fact = ctx.hasSlotFacts.at(i)
-        if !containsSlotFact(other, fact) {
-            let _ = ctx.hasSlotFacts.removeAt(i)
-        }
-    }
-}
-
-fun invalidateSlotLocal(mut ctx: BodyContext, local: HirLocalId) {
-    if local == noHirLocal {
-        return
-    }
-    var i = ctx.hasSlotFacts.len()
-    while i > 0 {
-        i -= 1
-        let fact = ctx.hasSlotFacts.at(i)
-        if fact.receiver == local || fact.slot == local {
-            let _ = ctx.hasSlotFacts.removeAt(i)
-        }
-    }
-}
-
-pub fun invalidateSlotPlace(mut ctx: BodyContext, place: ExprResult) {
-    let local = place.placeLocal
-    invalidateSlotLocal(mut ctx, local)
-    if local < ctx.locals.len() {
-        let typeId = ctx.locals.at(local).typeId
-        // A mutable alias of an entire Map or MapSlot can change its identity.
-        // A loan of a different type, such as Map.atMut's element, cannot.
-        let source = place.borrowLocal
-        if source < ctx.locals.len() && ctx.locals.at(source).typeId == typeId {
-            invalidateSlotLocal(mut ctx, source)
-        }
-        for i in 0..place.otherBorrowSources.len() {
-            let other = place.otherBorrowSources.at(i).localId
-            if other < ctx.locals.len() && ctx.locals.at(other).typeId == typeId {
-                invalidateSlotLocal(mut ctx, other)
-            }
-        }
-    }
-}
-
-pub fun ctxAddHasSlotFact(mut ctx: BodyContext, receiver: HirLocalId, slot: HirLocalId) {
-    if receiver != noHirLocal && slot != noHirLocal {
-        addSlotFact(mut ctx, SlotFact { receiver: receiver, slot: slot, matchExpr: noHirExpr })
-    }
-}
-
-fun addSlotFact(mut ctx: BodyContext, fact: SlotFact) {
-    if !containsSlotFact(ctx.hasSlotFacts, fact) {
-        ctx.hasSlotFacts.push(fact)
     }
 }
 
 // A match has already evaluated find(). Track whether its receiver can still
 // validate the cached result, independently of the bindings in individual arms.
-pub fun enterSlotMatch(mut ctx: BodyContext, receiver: HirLocalId, value: HirExprId) {
-    if receiver != noHirLocal {
-        addSlotFact(mut ctx, SlotFact { receiver: receiver, slot: noHirLocal, matchExpr: value })
+pub fun enterSlotMatch(mut ctx: BodyContext, receiver: HirLocalId, value: HirExprId, origin: Span) {
+    if receiver == noHirLocal {
+        return
     }
+    var fact = slotFactKey(receiver, noHirLocal, value)
+    fact.hasOrigin = origin.end.byte > origin.begin.byte
+    fact.origin = origin
+    fact.originRule = 2
+    addSlotFactWithMatch(mut ctx, fact)
 }
 
 pub fun canRefineSlotMatch(ctx: BodyContext, receiver: HirLocalId, value: HirExprId) -> Bool {
     return receiver != noHirLocal &&
-        containsSlotFact(ctx.hasSlotFacts, SlotFact { receiver: receiver, slot: noHirLocal, matchExpr: value })
+        containsSlotFact(ctx.hasSlotFacts, slotFactKey(receiver, noHirLocal, value))
 }
 
 pub fun leaveSlotMatch(mut ctx: BodyContext, value: HirExprId) {
@@ -285,14 +334,4 @@ pub fun leaveSlotMatch(mut ctx: BodyContext, value: HirExprId) {
             let _ = ctx.hasSlotFacts.removeAt(i)
         }
     }
-}
-
-fun containsSlotFact(facts: Vec<SlotFact>, expected: SlotFact) -> Bool {
-    for i in 0..facts.len() {
-        let fact = facts.at(i)
-        if fact.receiver == expected.receiver && fact.slot == expected.slot && fact.matchExpr == expected.matchExpr {
-            return true
-        }
-    }
-    return false
 }

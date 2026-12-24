@@ -138,8 +138,9 @@ example firstWord {
   "expected": "U16",
   "expectedReason": null,
   "actual": null,
-  "available": [{"name": "data", "type": "Bytes", "access": "read", "readable": true, "writable": false, "movable": false, "fields": []}],
-  "facts": [{"kind": "condition", "text": "data.len() >= 2", "subject": "data", "source": {"file": "src/protocol.zn", "startByte": 52, "endByte": 66}}],
+  "available": [{"name": "data", "type": "Bytes", "access": "read", "reason": "", "readable": true, "writable": false, "movable": false, "fields": []}],
+  "facts": [{"kind": "condition", "text": "data.len() >= 2", "subject": "data", "reason": "branch", "source": {"file": "src/protocol.zn", "startByte": 52, "endByte": 66}}],
+  "lostFacts": [],
   "constraints": ["Pure", "NoAlloc", "NoPanic"],
   "effects": ["Pure", "NoAlloc", "NoPanic"],
   "derivedEffects": [],
@@ -152,7 +153,7 @@ example firstWord {
 
 - `queryStatus` 描述查询执行结果：`ok`、`ambiguous`、`noExpression`、`noTarget` 或 `error`；`sourceStatus` 描述源程序：`complete`、`incomplete`（存在合法 `hole` 草稿）或 `invalid`（其他错误）。正常 `check`/`build`/`test` 不放宽，仍对 `hole` 报 E0311。
 - `expected`/`actual` 区分上下文的唯一要求与原表达式实际类型；没有唯一上下文时 `expected` 为 `null`，并在 `expectedReason`/`unknowns` 说明原因。`--at <file>:<byte>` 选择包含该 UTF-8 字节的最内层表达式；没有表达式包含该字节时返回 `noExpression`。
-- `facts` 只包含当前查询位置确实成立的分支事实，每条带源码位置；`move`、赋值或 `mut` 访问会使相关事实失效，早退分支的否定在后续位置成立，变量遮蔽不会继承外层同名事实。`available` 区分读、写、消费和字段，移动后、活跃借用冲突或不可见的名字不列为可用。
+- `facts` 只包含当前查询位置确实成立的事实（分支条件与 `hasSlot` 槽位事实），每条带 `kind`、来源规则与源码位置；`move`、赋值或 `mut` 访问按绑定身份与字段路径使相关事实失效，失效记录进入 `lostFacts` 并保留建立位置、失效位置与原因，早退分支的否定在后续位置成立，变量遮蔽不会继承外层同名事实。`available` 区分读、写、消费和字段并给出权限原因，移动后、活跃借用冲突或不可见的名字与字段不列为可用。同一操作的权限判断与 `hasSlot` 前置条件由正式检查器和查询共享同一实现，诊断以 labels/notes 指向借用参数声明、视图声明、槽位事实的建立点与失效点。
 - `constraints` 聚合显式效果承诺与契约标注，`effects` 单独报告显式效果承诺，`derivedEffects` 报告推导效果，`returnSources` 报告返回来源约束。`candidates` 是非穷尽的静态候选，不声称通过行为示例；`evidence` 区分编译器已证明、示例实测和未运行。
 - 未保存草稿通过只读覆盖层 `--overlay <project-relative-path>=<draft-file>` 生效，优先于磁盘内容；草稿检查不发布摘要缓存、不更新 `Zeno.api` 或已验证构建记录。`snapshotId` 覆盖影响语义的清单、目标、编译器版本、配置和源码哈希，不含工作区绝对路径。
 

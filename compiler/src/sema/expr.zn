@@ -15,13 +15,13 @@ use zeno.ast.{
     StringLiteralExpr, StructLiteralExpr, UnaryExpr, UnaryOperator, WhileStatement,
     noBlock, noNode, noPattern, noStmt, noType
 }
-use zeno.diag.{Span, makeError}
+use zeno.diag.{DiagnosticLabel, Span, makeError}
 use zeno.hir.{
     HirAbi, HirAccessMode, HirAnnotation, HirAssignOp, HirBinaryOp, HirBody, HirBodyId,
     HirBuiltinTypeRole, HirCallKind, HirCapture, HirDeclId, HirDeclKind, HirEffectBits, HirExprId,
     HirExprKind, HirFnId, HirFunction, HirGenericArg, HirGenericArgKind, HirGenericParam, HirLocalId, HirLocalInfo,
     HirMatchArm, HirParam, HirPatternId, HirPatternKind, HirPrimitiveKind, HirReturnMode, HirSourcePath, HirStmt, HirStmtKind,
-    HirTypeId, HirTypeKind, HirUnaryOp, HirViewKind, QueryFact, ResolvedPackage, ResolvedSymbolKind, SymbolId,
+    HirTypeId, HirTypeKind, HirUnaryOp, HirViewKind, ResolvedPackage, ResolvedSymbolKind, SymbolId,
     effectAllocates, effectAsync, effectMayPanic, effectNone, effectOom, emptyHirExpr, emptyHirPattern, mergeHirViewKinds,
     noHirBody, noHirDecl, noHirExpr, noHirFn, noHirLocal, noHirPattern, noHirType, noModule,
     noSymbol, nonnegativeIntegerValue
@@ -32,16 +32,21 @@ use zeno.sema.astTypes.{
     lowerNamedTypeNode, lowerTypeNode, makeFunctionRefExpr, makeStringConstValue,
     primitiveKindForSourceName
 }
-use zeno.sema.borrow.{activeViewConflict, checkPackedBorrow, fieldPathsOverlap}
+use zeno.sema.borrow.{activeViewConflict, activeViewConflictDetail, checkPackedBorrow, fieldPathsOverlap}
 use zeno.sema.builtins.{OptionalExprResult, isBuiltinCallName}
 use zeno.sema.call.{
     checkCallArgument, checkCallGenerics, checkCallableArgumentSignature, contributesToReturn, expectedFnArgType,
     isExplicitMoveArg, isLocalNameArg, recordCallEffects
 }
 use zeno.sema.effectBounds.{
-    canRefineSlotMatch, checkedMapFindReceiver, checkSlotPrecondition, copySlotFacts, ctxAddHasSlotFact,
-    directSlotLocal, enterSlotMatch, intersectSlotFacts, invalidateSlotPlace, isBuiltinMap,
-    leaveSlotMatch, mapFindReceiver, refineMapFindPattern, refineSlotCondition, snapshotSlotFacts
+    applySlotPostconditions, callPreservesSlotFacts, canRefineSlotMatch, checkedMapFindReceiver, checkSlotPrecondition,
+    directSlotLocal, enterSlotMatch, isBuiltinMap,
+    leaveSlotMatch, mapFindReceiver, refineMapFindPattern, refineSlotCondition
+}
+use zeno.sema.facts.{
+    addConditionFacts, combineCondFacts, copyCondFacts, copySlotFacts, ctxAddHasSlotFact,
+    intersectCondFacts, intersectSlotFacts, invalidateSlotPlace, queryFactsInvalidateLocal,
+    snapshotCondFacts, snapshotSlotFacts,
 }
 use zeno.sema.foreignAbi.isCValue
 use zeno.sema.instances.{declInstantiationBindings, enumVariantType}
@@ -62,19 +67,16 @@ use zeno.sema.ownership.{
     mergeOuterMoved, MoveSnapshot
 }
 use zeno.sema.patterns.lowerPattern
-use zeno.sema.query.{
-    combineQueryFacts, copyQueryFacts, intersectQueryFacts, queryBeginExpr,
-    queryFactsAddCondition, queryFactsInvalidateLocal, queryFinishExpr, snapshotQueryFacts,
-}
+use zeno.sema.query.{queryBeginExpr, queryFinishExpr}
 use zeno.sema.state.{
-    BodyContext, BodyReuse, BorrowSource, ClosureBodyRange, ExprResult, FnMeta, InferBinding, LocalBinding,
+    BodyContext, BodyReuse, BorrowSource, ClosureBodyRange, CondFact, ExprResult, FnMeta, InferBinding, LocalBinding,
     MovedField, PendingBody, SemaState, SlotConditionEdges, SlotFact
 }
 use zeno.sema.support.{
     addBorrowSource, appendBorrowSources, cloneBorrowSources, cloneHirAccessModes, cloneHirGenericArgValue, cloneHirGenericParams, cloneHirTypeIds,
     cloneInferBindings, cloneStringArray, cloneTypeIds,
     enqueueMonoRequest, makeEmptyExprResult, makeLlvmSymbol, recordMethodLookup, recordNameLookup, recordQualifiedNameLookup,
-    semaError, setCurrentModule, typeMayHaveComparison, zeroHirSpan
+    semaError, semaErrorWith, setCurrentModule, typeMayHaveComparison, zeroHirSpan
 }
 use zeno.sema.symbols.{
     fieldIsVisible, findFieldInDecl, findVariantInEnumSymbol, findVariantSymbolByName, lookupMethodMemberConstant,
@@ -321,7 +323,7 @@ fun lowerExpr(
     expectedType: HirTypeId,
 ) -> ExprResult {
     if state.hasQueryTarget && exprId != noNode {
-        queryBeginExpr(mut state, ctx, arena, exprId, expectedType, arena.exprs.at(exprId).span)
+        queryBeginExpr(mut state, package, ctx, arena, exprId, expectedType, arena.exprs.at(exprId).span)
     }
     let result = lowerExprInner(mut state, package, arena, mut ctx, exprId, expectedType)
     if state.hasQueryTarget && exprId != noNode {
@@ -1617,17 +1619,17 @@ fun lowerLogicalBinaryExpr(
     )
     let skippedRight = ctxSnapshotMoved(ctx)
     let afterLeft = snapshotSlotFacts(ctx)
-    let afterLeftQueryFacts = snapshotQueryFacts(ctx)
+    let afterLeftQueryFacts = snapshotCondFacts(ctx)
     let isAnd = op == .LogicalAnd
     if op != .Implication {
         refineSlotCondition(state, package, mut ctx, leftResult.exprId, !isAnd)
     }
     let skippedRightSlots = snapshotSlotFacts(ctx)
     ctx.hasSlotFacts = move afterLeft
-    ctx.queryFacts = copyQueryFacts(afterLeftQueryFacts)
+    ctx.condFacts = copyCondFacts(afterLeftQueryFacts)
     if op != .Implication {
         refineSlotCondition(state, package, mut ctx, leftResult.exprId, isAnd)
-        queryFactsAddCondition(mut ctx, arena, binary.left, isAnd)
+        addConditionFacts(mut ctx, arena, binary.left, isAnd, "short-circuit")
     }
     let rightResult = lowerExpr(
         mut state,
@@ -1647,7 +1649,7 @@ fun lowerLogicalBinaryExpr(
         ctxMergeMovedOr(mut ctx, skippedRight)
         intersectSlotFacts(mut ctx, skippedRightSlots)
     }
-    ctx.queryFacts = copyQueryFacts(afterLeftQueryFacts)
+    ctx.condFacts = copyCondFacts(afterLeftQueryFacts)
     if !isBoolType(state, leftResult.typeId) || !isBoolType(state, rightResult.typeId) {
         semaError(
             mut state,
@@ -2126,7 +2128,7 @@ fun lowerAwaitExpr(
                 Some(ref) => {
                     let binding = ctxGetLocal(ctx, ref)
                     let movedName = String.from(binding.name.view())
-                    ctxMarkMoved(mut ctx, movedName.view())
+                    ctxMarkMoved(mut ctx, movedName.view(), span)
                 }
                 None => {}
             }
@@ -2208,28 +2210,61 @@ fun checkMoveAgainstViews(
         Some(ref) => {
             let binding = ctxGetLocal(ctx, ref)
             if binding.isParam && binding.access != HirAccessMode.Move {
-                semaError(mut state, .AccessConflict,
+                var labels = Vec::<DiagnosticLabel>.withCapacity(1)
+                labels.push(DiagnosticLabel {
+                    span: binding.span,
+                    message: String.from("borrowed parameter declared here"),
+                })
+                var notes = Vec::<String>.withCapacity(2)
+                notes.push(String.from("parameters are borrowed unless declared with move"))
+                notes.push(String.from("copy the value or declare the parameter with move"))
+                semaErrorWith(mut state, .AccessConflict,
                     "cannot move a value out of a borrowed parameter",
-                    "ownership", span)
+                    "ownership", span, move labels, move notes)
                 return
             }
             if !binding.isParam && binding.access == HirAccessMode.BorrowMutable {
-                semaError(mut state, .AccessConflict,
+                var labels = Vec::<DiagnosticLabel>.withCapacity(1)
+                labels.push(DiagnosticLabel {
+                    span: binding.span,
+                    message: String.from("mutable borrow binding declared here"),
+                })
+                var notes = Vec::<String>.withCapacity(1)
+                notes.push(String.from("a mutable borrow binding does not own its stored value"))
+                semaErrorWith(mut state, .AccessConflict,
                     "cannot move a value out of a mutable borrow binding",
-                    "ownership", span)
+                    "ownership", span, move labels, move notes)
                 return
             }
             if !binding.isParam && binding.access == HirAccessMode.BorrowShared {
-                semaError(mut state, .AccessConflict,
+                var labels = Vec::<DiagnosticLabel>.withCapacity(1)
+                labels.push(DiagnosticLabel {
+                    span: binding.span,
+                    message: String.from("borrowed pattern binding declared here"),
+                })
+                var notes = Vec::<String>.withCapacity(1)
+                notes.push(String.from("use match move to transfer ownership of the matched value"))
+                semaErrorWith(mut state, .AccessConflict,
                     "cannot move out of a borrowed pattern binding; use match move to transfer ownership",
-                    "view", span)
+                    "view", span, move labels, move notes)
                 return
             }
         }
         None => {}
     }
-    if activeViewConflict(arena, ctx, root, fields, span, true) {
-        semaError(mut state, .AccessConflict, "cannot move a place while a view is active", "view", span)
+    let conflict = activeViewConflictDetail(arena, ctx, root, fields, span, true)
+    if conflict.conflicted {
+        var labels = Vec::<DiagnosticLabel>.withCapacity(1)
+        if conflict.hasSpan {
+            labels.push(DiagnosticLabel {
+                span: conflict.span,
+                message: String.from("view declared here and still used after this position"),
+            })
+        }
+        var notes = Vec::<String>.withCapacity(1)
+        notes.push(String.from("a view of this place is still live at the move"))
+        semaErrorWith(mut state, .AccessConflict, "cannot move a place while a view is active",
+            "view", span, move labels, move notes)
     }
 }
 
@@ -2315,7 +2350,7 @@ fun lowerAccessExpr(
                 Some(ref) => {
                     let binding = ctxGetLocal(ctx, ref)
                     if !typeIsCopy(state, binding.typeId) && !binding.moved {
-                        ctxMarkMoved(mut ctx, binding.name.view())
+                        ctxMarkMoved(mut ctx, binding.name.view(), span)
                     }
                 }
                 None => {}
@@ -2324,7 +2359,7 @@ fun lowerAccessExpr(
         if !isWholeLocalName && !typeIsCopy(state, placeResult.typeId) {
             let moved = fieldPlace(state.hir, placeResult.exprId)
             if moved.local != noHirLocal && moved.path.len() > 0 {
-                ctxRecordMovedField(mut ctx, move moved)
+                ctxRecordMovedField(mut ctx, move moved, span)
             }
         }
         if placeResult.exprId != noHirExpr {
@@ -2337,8 +2372,8 @@ fun lowerAccessExpr(
         return move moved
     }
     if access.access == AccessMode.Mut {
-        invalidateSlotPlace(mut ctx, placeResult)
-        queryFactsInvalidateLocal(mut ctx, placeResult.placeLocal)
+        invalidateSlotPlace(mut ctx, placeResult, span, 1)
+        queryFactsInvalidateLocal(mut ctx, placeResult.placeLocal, span, "mutable access")
         checkClosureCaptureWrite(mut state, ctx, placeResult.placeLocal, span)
         checkPackedBorrow(mut state, placeResult.exprId, span)
         var mutablePlace = placeResult.mutablePlace
@@ -2467,7 +2502,7 @@ fun lowerClosureExpr(
                             mut state, arena, ctx, binding.localId, Vec::<String>.empty(),
                             binding.typeId, capture.name.span,
                         )
-                        ctxMarkMoved(mut ctx, binding.name.view())
+                        ctxMarkMoved(mut ctx, binding.name.view(), capture.name.span)
                     }
                     movedCaptureBindings.push(LocalBinding {
                         name: String.from(binding.name.view()),
@@ -3624,7 +3659,7 @@ fun lowerDirectFunctionCall(
         )
         checkTemplateAccess(mut state, package, argResult, paramAccess, mut writes)
         if paramAccess == HirAccessMode.ReadWrite {
-            queryFactsInvalidateLocal(mut ctx, argResult.placeLocal)
+            queryFactsInvalidateLocal(mut ctx, argResult.placeLocal, argResult.span, "mutable argument")
         }
         recordCallBorrow(state, mut ctx, argResult)
         if contributesToReturn(meta, i) {
@@ -3782,12 +3817,31 @@ fun lowerMethodCallWithInfo(
                         false,
                     ) {
                         receiverBorrowConflicted = true
-                        semaError(
+                        let conflict = activeViewConflictDetail(
+                            arena,
+                            ctx,
+                            binding.localId,
+                            receiverResult.borrowFieldPath,
+                            span,
+                            false,
+                        )
+                        var labels = Vec::<DiagnosticLabel>.withCapacity(1)
+                        if conflict.hasSpan {
+                            labels.push(DiagnosticLabel {
+                                span: conflict.span,
+                                message: String.from("view declared here and still used after this position"),
+                            })
+                        }
+                        var notes = Vec::<String>.withCapacity(1)
+                        notes.push(String.from("wait until the view is no longer used, or restructure the borrow"))
+                        semaErrorWith(
                             mut state,
                             .AccessConflict,
                             "value is written while borrowed",
                             "ownership",
                             span,
+                            move labels,
+                            move notes,
                         )
                     }
                 }
@@ -3935,7 +3989,7 @@ fun lowerMethodCallWithInfo(
         )
         checkTemplateAccess(mut state, package, argResult, paramAccess, mut writes)
         if paramAccess == HirAccessMode.ReadWrite {
-            queryFactsInvalidateLocal(mut ctx, argResult.placeLocal)
+            queryFactsInvalidateLocal(mut ctx, argResult.placeLocal, argResult.span, "mutable argument")
         }
         recordCallBorrow(state, mut ctx, argResult)
         if contributesToReturn(meta, paramIndex) {
@@ -3947,6 +4001,7 @@ fun lowerMethodCallWithInfo(
         }
         argIds.push(argResult.exprId)
     }
+    let preCallSlots = snapshotSlotFacts(ctx)
     checkSlotPrecondition(
         mut state,
         ctx,
@@ -3956,12 +4011,15 @@ fun lowerMethodCallWithInfo(
         span,
     )
     if hasReceiver && mi.receiverAccess == .ReadWrite {
-        // These two Map operations change values without changing any slot identity.
-        if !isBuiltinMap(state, package, mi.ownerDecl) ||
-            (meta.name.view() != "atMut" && meta.name.view() != "swapValues") {
-            invalidateSlotPlace(mut ctx, receiverResult)
+        if !callPreservesSlotFacts(meta) {
+            invalidateSlotPlace(mut ctx, receiverResult, span, 3)
         }
-        queryFactsInvalidateLocal(mut ctx, receiverResult.placeLocal)
+        queryFactsInvalidateLocal(mut ctx, receiverResult.placeLocal, span, "call receiver")
+    }
+    if hasReceiver {
+        applySlotPostconditions(
+            state, mut ctx, meta, directSlotLocal(state, receiverResult.exprId), argIds, preCallSlots, span,
+        )
     }
     ctx.callBorrows.truncate(callStart)
     if hasReceiver && mi.isInterfaceMethod && mi.receiverType != noHirType {
@@ -5080,7 +5138,7 @@ struct IfChainFrame {
     beforeMoved: MoveSnapshot
     thenMoved: MoveSnapshot
     thenSlots: Vec<SlotFact>
-    thenQueryFacts: Vec<QueryFact>
+    thenQueryFacts: Vec<CondFact>
 }
 
 fun joinIfSlotFacts(mut ctx: BodyContext, move thenSlots: Vec<SlotFact>, thenDiverges: Bool, elseDiverges: Bool) {
@@ -5201,9 +5259,9 @@ fun lowerIfExpr(
                 }
                 let beforeMoved = ctxSnapshotMoved(ctx)
                 let beforeSlots = snapshotSlotFacts(ctx)
-                let beforeQueryFacts = snapshotQueryFacts(ctx)
+                let beforeQueryFacts = snapshotCondFacts(ctx)
                 refineSlotCondition(state, package, mut ctx, condResult.exprId, true)
-                queryFactsAddCondition(mut ctx, arena, ifExpr.condition, true)
+                addConditionFacts(mut ctx, arena, ifExpr.condition, true, "branch")
                 ctxPushScope(mut ctx)
                 let thenResult = lowerBlockToResult(
                     mut state,
@@ -5216,11 +5274,11 @@ fun lowerIfExpr(
                 ctxPopScope(mut ctx)
                 let thenMoved = ctxSnapshotMoved(ctx)
                 let thenSlots = snapshotSlotFacts(ctx)
-                let thenQueryFacts = snapshotQueryFacts(ctx)
+                let thenQueryFacts = snapshotCondFacts(ctx)
                 ctx.hasSlotFacts = move beforeSlots
-                ctx.queryFacts = copyQueryFacts(beforeQueryFacts)
+                ctx.condFacts = copyCondFacts(beforeQueryFacts)
                 refineSlotCondition(state, package, mut ctx, condResult.exprId, false)
-                queryFactsAddCondition(mut ctx, arena, ifExpr.condition, false)
+                addConditionFacts(mut ctx, arena, ifExpr.condition, false, "branch")
                 let thenDiverges = isNeverType(state, thenResult.typeId)
                 var elseExpected = branchExpected
                 if elseExpected != noHirType && typeKindOf(state, elseExpected) == HirTypeKind.Inferred && !thenDiverges {
@@ -5261,10 +5319,10 @@ fun lowerIfExpr(
                     elseValue = move elseResult.tail
                 }
                 let elseMoved = ctxSnapshotMoved(ctx)
-                let elseQueryFacts = snapshotQueryFacts(ctx)
+                let elseQueryFacts = snapshotCondFacts(ctx)
                 let elseDiverges = hasElse && isNeverType(state, elseType)
                 joinIfSlotFacts(mut ctx, move thenSlots, thenDiverges, elseDiverges)
-                combineQueryFacts(mut ctx, thenQueryFacts, elseQueryFacts, thenDiverges, elseDiverges)
+                combineCondFacts(mut ctx, thenQueryFacts, elseQueryFacts, thenDiverges, elseDiverges)
                 var result = finishIfExpr(
                     mut state,
                     mut ctx,
@@ -5292,10 +5350,10 @@ fun lowerIfExpr(
                             let parentElseMoved = ctxSnapshotMoved(ctx)
                             let parentThenDiverges = isNeverType(state, frame.thenResult.typeId)
                             let parentElseDiverges = isNeverType(state, result.typeId)
-                            let parentElseQueryFacts = snapshotQueryFacts(ctx)
+                            let parentElseQueryFacts = snapshotCondFacts(ctx)
                             joinIfSlotFacts(mut ctx, move frame.thenSlots,
                                 parentThenDiverges, parentElseDiverges)
-                            combineQueryFacts(mut ctx, frame.thenQueryFacts,
+                            combineCondFacts(mut ctx, frame.thenQueryFacts,
                                 parentElseQueryFacts, parentThenDiverges, parentElseDiverges)
                             let parentResult = finishIfExpr(
                                 mut state,
@@ -5362,7 +5420,7 @@ fun lowerMatchExpr(
                     Some(ref) => {
                         let binding = ctxGetLocal(ctx, ref)
                         if !typeIsCopy(state, binding.typeId) && !binding.moved {
-                            ctxMarkMoved(mut ctx, binding.name.view())
+                            ctxMarkMoved(mut ctx, binding.name.view(), arena.exprs.at(matchExpr.scrutinee).span)
                         }
                     }
                     None => {}
@@ -5371,7 +5429,7 @@ fun lowerMatchExpr(
             if !isWholeLocalName && !typeIsCopy(state, scrutineeResult.typeId) {
                 let moved = fieldPlace(state.hir, scrutineeResult.exprId)
                 if moved.local != noHirLocal && moved.path.len() > 0 {
-                    ctxRecordMovedField(mut ctx, move moved)
+                    ctxRecordMovedField(mut ctx, move moved, arena.exprs.at(matchExpr.scrutinee).span)
                 }
             }
             if scrutineeResult.exprId != noHirExpr {
@@ -5381,7 +5439,7 @@ fun lowerMatchExpr(
             scrutineeResult.access = .Move
             scrutineeResult.mutablePlace = false
         } else if matchExpr.access == AccessMode.Mut {
-            invalidateSlotPlace(mut ctx, scrutineeResult)
+            invalidateSlotPlace(mut ctx, scrutineeResult, span, 1)
             checkClosureCaptureWrite(mut state, ctx, scrutineeResult.placeLocal, span)
             var mutablePlace = scrutineeResult.mutablePlace
             if scrutineeResult.placeLocal != noHirLocal {
@@ -5417,7 +5475,7 @@ fun lowerMatchExpr(
     var nextArmMoved = ctxSnapshotMoved(ctx)
     var mergedArmMoved = ctxSnapshotMoved(ctx)
     let findReceiver = mapFindReceiver(state, package, scrutineeResult.exprId)
-    enterSlotMatch(mut ctx, findReceiver, scrutineeResult.exprId)
+    enterSlotMatch(mut ctx, findReceiver, scrutineeResult.exprId, scrutineeResult.span)
     var nextArmSlots = snapshotSlotFacts(ctx)
     var mergedArmSlots = Vec::<SlotFact>.empty()
     var anyNonDivergingArm = false
@@ -6174,11 +6232,11 @@ fun lowerAssignmentStatement(
             recordAssignedSources(mut state, mut ctx, rootLocal, valueResult)
         }
     }
-    invalidateSlotPlace(mut ctx, targetResult)
-    queryFactsInvalidateLocal(mut ctx, rootLocal)
+    invalidateSlotPlace(mut ctx, targetResult, span, 2)
+    queryFactsInvalidateLocal(mut ctx, rootLocal, span, "assignment")
     if isPlainLocalReinit && targetResult.returnMode != .MutableBorrow {
         let receiver = checkedMapFindReceiver(state, package, valueResult.exprId)
-        ctxAddHasSlotFact(mut ctx, receiver, rootLocal)
+        ctxAddHasSlotFact(mut ctx, receiver, rootLocal, span, 2)
     }
     let unitType = unitHirTypeId(mut state, span)
     var hirExpr = emptyHirExpr(noHirExpr, span, unitType, .Assign)
@@ -6326,7 +6384,7 @@ fun lowerBindingStatement(
                 pattern.localId = localId
                 let patternId = state.hir.addPattern(move pattern)
                 let findReceiver = checkedMapFindReceiver(state, package, initResult.exprId)
-                ctxAddHasSlotFact(mut ctx, findReceiver, localId)
+                ctxAddHasSlotFact(mut ctx, findReceiver, localId, span, 2)
                 statements.push(HirStmt {
                     span: span,
                     kind: .Let,
@@ -6766,8 +6824,8 @@ fun lowerWhileStatement(
     ctx.loopBreakTypes.push(unitHirTypeId(mut state, span))
     ctx.loopLabels.push(if whileStatement.hasLabel { String.from(whileStatement.label.name.view()) } else { String.empty() })
     refineSlotCondition(state, package, mut ctx, conditionResult.exprId, true)
-    let afterConditionQueryFacts = snapshotQueryFacts(ctx)
-    queryFactsAddCondition(mut ctx, arena, whileStatement.condition, true)
+    let afterConditionQueryFacts = snapshotCondFacts(ctx)
+    addConditionFacts(mut ctx, arena, whileStatement.condition, true, "loop-condition")
     ctxPushScope(mut ctx)
     let bodyResult = lowerBlockToResult(
         mut state,
@@ -6778,7 +6836,7 @@ fun lowerWhileStatement(
         noHirType,
     )
     ctxPopScope(mut ctx)
-    ctx.queryFacts = move afterConditionQueryFacts
+    ctx.condFacts = move afterConditionQueryFacts
     finishLoopMoves(mut state, mut ctx, .While, conditionResult.exprId, bodyResult.bodyId)
     let popped = ctx.loopBreakTypes.pop()
     let _ = ctx.loopLabels.pop()
