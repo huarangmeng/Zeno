@@ -297,7 +297,6 @@ fi
 echo "==> [L1] 单趟构建 $COMPILER_ARG -> $OUT_BIN"
 (cd "$ROOT" && ZENO_RUNTIME_LIB="$SEED_RUNTIME" "$SEED_BIN" "${BUILD_ARGS[@]}")
 
-cp "$ROOT/scripts/zeno_driver.py" "$ROOT/$(dirname "$OUT_BIN")/zeno_driver.py"
 ACTIVE_RT="$SEED_RUNTIME"
 if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     mkdir -p "$ROOT/$(dirname "$OUT_RT")"

@@ -1,13 +1,18 @@
 // Backend link stage: clang invocation, target flags, and direct multi-unit Dev codegen.
 use std.env
-use std.fs.exists
+use std.fs.{createDirAll, exists, readBytes, removeDirAll}
 use std.io.eprintln
 use std.path.PathBuf
 use std.process.Command
+use std.task.{Executor, Task, TaskError, offload}
 use std.time.Instant
-use zeno.cache.store.{cachedToolContentDigest, verifyObjectBlob}
-use zeno.cli.options.CliOptions
+use zeno.cache.store.{
+    cachedToolContentDigest, isValidHex64, linkPlanPath, restoreObjectBlob, verifyObjectBlob,
+    writeBytesAtomicSafe, writeObjectBlob,
+}
+use zeno.cli.options.{CliOptions, ensureParentDirectory}
 use zeno.diag.{Diagnostic, makeError}
+use zeno.driver.dependencyGraph.pathJoin
 use zeno.manifest.{TargetProfile, zeroSpan}
 use zeno.stableId.{Digest256, fastDigestBytes, hash256ToHex}
 
@@ -30,28 +35,6 @@ fun failedToolchainResult() -> ToolchainResult {
         linkNs: 0,
         cacheBytesRead: 0,
         cacheBytesWritten: 0,
-    }
-}
-
-fun parseNamedU64(text: Text, key: Text) -> U64 {
-    var needle = String.withCapacity(key.len() + 1)
-    needle.push(key)
-    needle.push("=")
-    match text.find(needle.view()) {
-        Some(pos) => {
-            var idx = pos + needle.len()
-            var acc: U64 = 0
-            while idx < text.len() {
-                let b = text.byteAt(idx)
-                if b < 48 || b > 57 {
-                    break
-                }
-                acc = acc * 10 + ((b - 48) as U64)
-                idx += 1
-            }
-            return acc
-        }
-        None => return 0
     }
 }
 
@@ -246,7 +229,7 @@ pub struct UnitCacheProbeResult {
     pub objectKeys: Vec<String>
 }
 
-/// Builds the exact link flag list shared between `runToolchainUnits` (zeno_driver.py)
+/// Builds the exact link flag list shared between `runToolchainUnits`
 /// and pure-Zeno `relinkFromLinkPlan` so their link-plan digests match bit-for-bit.
 pub fun buildDevLinkArgs(
     triple: Text,
@@ -286,7 +269,7 @@ pub fun buildDevLinkArgs(
 }
 
 /// Computes the canonical 64-hex link-plan signature for `[clangPath, *linkArgs]`
-/// using `fastDigestBytes("\0".join(...))` — identical to `zeno_driver.py`.
+/// using `fastDigestBytes("\0".join(...))`.
 pub fun devLinkSignatureHex(clangPath: Text, linkArgs: Vec<String>) -> String {
     var buf = Buffer.withCapacity(clangPath.len() + linkArgs.len() * 24 + 16)
     let cBytes = clangPath.asBytes()
@@ -321,13 +304,11 @@ fun appendEnvVarToDigest(mut d: Digest256, name: Text) {
 /// and authenticates `<cache>/objects/<h0h1>/<key64>.zobj` (`ZOB2`) directly.
 pub fun probeUnitCacheKeys(
     options: CliOptions,
-    driver: Text,
     cache: Text,
     clangPath: Text,
     triple: Text,
     contentHashes: Vec<String>,
 ) -> UnitCacheProbeResult {
-    let _ = driver
     var hits = Vec::<Bool>.withCapacity(contentHashes.len())
     var keys = Vec::<String>.withCapacity(contentHashes.len())
     for _ in 0..contentHashes.len() {
@@ -369,8 +350,7 @@ pub fun probeUnitCacheKeys(
     return UnitCacheProbeResult { hits: move hits, objectKeys: move keys }
 }
 
-pub fun probeObjectCacheKeys(driver: Text, cache: Text, keys: Vec<String>) -> Vec<Bool> {
-    let _ = driver
+pub fun probeObjectCacheKeys(cache: Text, keys: Vec<String>) -> Vec<Bool> {
     var hits = Vec::<Bool>.withCapacity(keys.len())
     for i in 0..keys.len() {
         hits.push(verifyObjectBlob(cache, keys.at(i).view()))
@@ -378,51 +358,391 @@ pub fun probeObjectCacheKeys(driver: Text, cache: Text, keys: Vec<String>) -> Ve
     return move hits
 }
 
+struct UnitCompileOutcome {
+    ok: Bool
+    restored: Bool
+    error: String
+    cacheRead: USize
+    cacheWrite: USize
+}
+
+fun compileUnitJob(
+    clangPath: Text,
+    cache: Text,
+    key: Text,
+    irPath: Text,
+    objPath: Text,
+    hit: Bool,
+    compileFlags: Vec<String>,
+) -> UnitCompileOutcome {
+    if hit {
+        let restoredBytes = restoreObjectBlob(cache, key, objPath)
+        if restoredBytes > 0 {
+            return UnitCompileOutcome {
+                ok: true,
+                restored: true,
+                error: String.empty(),
+                cacheRead: restoredBytes,
+                cacheWrite: 0,
+            }
+        }
+        return UnitCompileOutcome {
+            ok: false,
+            restored: false,
+            error: String.from("cannot restore cached object for unit"),
+            cacheRead: 0,
+            cacheWrite: 0,
+        }
+    }
+    if irPath.len() == 0 {
+        return UnitCompileOutcome {
+            ok: false,
+            restored: false,
+            error: String.from("missing LLVM IR for codegen unit"),
+            cacheRead: 0,
+            cacheWrite: 0,
+        }
+    }
+    var command = Command.new(clangPath)
+    command.arg("-x")
+    command.arg("ir")
+    command.arg(irPath)
+    for i in 0..compileFlags.len() {
+        command.arg(compileFlags.at(i).view())
+    }
+    command.arg("-c")
+    command.arg("-o")
+    command.arg(objPath)
+    match command.output() {
+        Ok(result) => {
+            if result.status.code != 0 || result.status.signal.isSome() {
+                var message = String.from("clang invocation failed with exit code ")
+                message.pushFormat(result.status.code)
+                if result.stderr.len() > 0 {
+                    message.push(" - ")
+                    message.push(processSummary(result.stderr.view()).view())
+                }
+                return UnitCompileOutcome {
+                    ok: false,
+                    restored: false,
+                    error: move message,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                }
+            }
+            var cacheWrite: USize = 0
+            if cache.len() > 0 && isValidHex64(key) {
+                match readBytes(objPath) {
+                    Ok(data) => {
+                        cacheWrite = writeObjectBlob(cache, key, data.view())
+                    }
+                    Err(_) => {}
+                }
+            }
+            return UnitCompileOutcome {
+                ok: true,
+                restored: false,
+                error: String.empty(),
+                cacheRead: 0,
+                cacheWrite: cacheWrite,
+            }
+        }
+        Err(_) => {
+            return UnitCompileOutcome {
+                ok: false,
+                restored: false,
+                error: String.from("clang invocation failed: could not start process"),
+                cacheRead: 0,
+                cacheWrite: 0,
+            }
+        }
+    }
+    return UnitCompileOutcome {
+        ok: false,
+        restored: false,
+        error: String.from("codegen unit compilation failed"),
+        cacheRead: 0,
+        cacheWrite: 0,
+    }
+}
+
+async fun compileUnitBatch(
+    move clangPath: String,
+    move cache: String,
+    move compileFlags: Vec<String>,
+    move tempDir: String,
+    move objectKeys: Vec<String>,
+    move unitIrPaths: Vec<String>,
+    move hits: Vec<Bool>,
+) -> Result<Vec<UnitCompileOutcome>, TaskError> {
+    let count = objectKeys.len()
+    var tasks = Vec::<Option<Task<UnitCompileOutcome>>>.withCapacity(count)
+    var index: USize = 0
+    while index < count {
+        let hit = hits.at(index)
+        let task = if hit {
+            let clangCopy = String.from(clangPath.view())
+            let cacheCopy = String.from(cache.view())
+            let keyCopy = String.from(objectKeys.at(index).view())
+            let irCopy = if index < unitIrPaths.len() {
+                String.from(unitIrPaths.at(index).view())
+            } else {
+                String.empty()
+            }
+            var objName = String.from("unit")
+            objName.pushFormat(index)
+            objName.push(".o")
+            let objCopy = pathJoin(tempDir.view(), objName.view())
+            let flagsCopy = compileFlags.clone()
+            offload(|| [move clangCopy, move cacheCopy, move keyCopy, move irCopy, move objCopy, move flagsCopy] {
+                compileUnitJob(
+                    clangCopy.view(),
+                    cacheCopy.view(),
+                    keyCopy.view(),
+                    irCopy.view(),
+                    objCopy.view(),
+                    true,
+                    flagsCopy.clone(),
+                )
+            })
+        } else {
+            let clangCopy = String.from(clangPath.view())
+            let cacheCopy = String.from(cache.view())
+            let keyCopy = String.from(objectKeys.at(index).view())
+            let irCopy = if index < unitIrPaths.len() {
+                String.from(unitIrPaths.at(index).view())
+            } else {
+                String.empty()
+            }
+            var objName = String.from("unit")
+            objName.pushFormat(index)
+            objName.push(".o")
+            let objCopy = pathJoin(tempDir.view(), objName.view())
+            let flagsCopy = compileFlags.clone()
+            offload(|| [move clangCopy, move cacheCopy, move keyCopy, move irCopy, move objCopy, move flagsCopy] {
+                compileUnitJob(
+                    clangCopy.view(),
+                    cacheCopy.view(),
+                    keyCopy.view(),
+                    irCopy.view(),
+                    objCopy.view(),
+                    false,
+                    flagsCopy.clone(),
+                )
+            })
+        }
+        tasks.push(Some(move task))
+        index += 1
+    }
+    var outcomes = Vec::<UnitCompileOutcome>.withCapacity(count)
+    var waitIndex: USize = 0
+    while waitIndex < tasks.len() {
+        let extracted = tasks.replaceAt(waitIndex, None::<Task<UnitCompileOutcome>>)
+        match move extracted {
+            Some(task) => {
+                var current = move task
+                match await current {
+                    Ok(outcome) => {
+                        outcomes.push(move outcome)
+                    }
+                    Err(_) => {
+                        outcomes.push(UnitCompileOutcome {
+                            ok: false,
+                            restored: false,
+                            error: String.from("codegen unit task failed"),
+                            cacheRead: 0,
+                            cacheWrite: 0,
+                        })
+                    }
+                }
+            }
+            None => {}
+        }
+        waitIndex += 1
+    }
+    return Ok(move outcomes)
+}
+
 pub fun runToolchainUnits(
     options: CliOptions,
-    driver: Text,
     cache: Text,
     receipt: Text,
     clangPath: Text,
-    manifestPath: Text,
     outputPath: Text,
     triple: Text,
     profile: TargetProfile,
     runtimePath: Text,
+    hits: Vec<Bool>,
+    objectKeys: Vec<String>,
+    unitIrPaths: Vec<String>,
     mut diagnostics: Vec<Diagnostic>,
 ) -> ToolchainResult {
-    var command = Command.new("python3")
-    command.arg("-I")
-    command.arg(driver)
-    command.arg("codegen-units")
-    command.arg(cache)
-    command.arg(options.programPath.view())
-    command.arg(receipt)
-    var count = String.empty()
-    count.pushFormat(options.jobs)
-    command.arg(count.view())
-    command.arg(clangPath)
-    command.arg(manifestPath)
-    let actualOutput = executableOutputPath(outputPath, triple, false)
-    let linkArgs = buildDevLinkArgs(triple, profile, runtimePath, actualOutput.view())
-    for i in 0..linkArgs.len() {
-        command.arg(linkArgs.at(i).view())
+    let count = objectKeys.len()
+    if count == 0 || count > 64 || hits.len() < count {
+        diagnostics.push(makeToolchainDiagnostic("invalid codegen unit plan"))
+        return failedToolchainResult()
     }
-    match command.output() {
+    let unitStart = Instant.now()
+    let actualOutput = executableOutputPath(outputPath, triple, false)
+    ensureParentDirectory(actualOutput.view())
+    var tempDir = String.empty()
+    var attempt: USize = 0
+    while attempt < 1024 {
+        var candidate = String.from(actualOutput.view())
+        candidate.push(".units.")
+        candidate.pushFormat(attempt)
+        if !exists(candidate.view()) {
+            match createDirAll(candidate.view()) {
+                Ok(_) => {
+                    tempDir = move candidate
+                    break
+                }
+                Err(_) => {}
+            }
+        }
+        attempt += 1
+    }
+    if tempDir.len() == 0 {
+        diagnostics.push(makeToolchainDiagnostic("cannot create codegen unit staging directory"))
+        return failedToolchainResult()
+    }
+    let linkArgs = buildDevLinkArgs(triple, profile, runtimePath, actualOutput.view())
+    var compileFlags = Vec::<String>.withCapacity(4)
+    var flagIndex: USize = 0
+    while flagIndex < linkArgs.len() {
+        if linkArgs.at(flagIndex).view() == "-o" {
+            break
+        }
+        compileFlags.push(String.from(linkArgs.at(flagIndex).view()))
+        flagIndex += 1
+    }
+    var workers = options.jobs
+    if workers == 0 {
+        workers = 8
+    }
+    if workers > count {
+        workers = count
+    }
+    if workers == 0 {
+        workers = 1
+    }
+    let executor = match Executor.withWorkerCounts(1, workers) {
+        Ok(pool) => move pool,
+        Err(_) => {
+            let _ = removeDirAll(tempDir.view())
+            diagnostics.push(makeToolchainDiagnostic("cannot create codegen unit worker pool"))
+            return failedToolchainResult()
+        }
+    }
+    let batchKeys = objectKeys.clone()
+    let batchResult = executor.run(compileUnitBatch(
+        String.from(clangPath),
+        String.from(cache),
+        move compileFlags,
+        String.from(tempDir.view()),
+        move batchKeys,
+        unitIrPaths.clone(),
+        hits.clone(),
+    ))
+    let outcomes: Vec<UnitCompileOutcome> = match move batchResult {
+        Ok(inner) => {
+            match move inner {
+                Ok(values) => move values,
+                Err(_) => {
+                    let _ = removeDirAll(tempDir.view())
+                    diagnostics.push(makeToolchainDiagnostic("codegen unit batch execution failed"))
+                    return failedToolchainResult()
+                }
+            }
+        }
+        Err(_) => {
+            let _ = removeDirAll(tempDir.view())
+            diagnostics.push(makeToolchainDiagnostic("codegen unit batch execution failed"))
+            return failedToolchainResult()
+        }
+    }
+    let compileNs = unitStart.elapsed().nanos
+    var restored: USize = 0
+    var cacheRead: USize = 0
+    var cacheWrite: USize = 0
+    var failure = false
+    var firstError = String.empty()
+    var outcomeIndex: USize = 0
+    while outcomeIndex < outcomes.len() {
+        let outcome = outcomes.at(outcomeIndex)
+        if outcome.ok {
+            if outcome.restored {
+                restored += 1
+            }
+            cacheRead += outcome.cacheRead
+            cacheWrite += outcome.cacheWrite
+        } else if !failure {
+            failure = true
+            firstError = String.from(outcome.error.view())
+        }
+        outcomeIndex += 1
+    }
+    if failure {
+        let _ = removeDirAll(tempDir.view())
+        diagnostics.push(makeToolchainDiagnostic(firstError.view()))
+        return failedToolchainResult()
+    }
+    var linkCommand = Command.new(clangPath)
+    var objectIndex: USize = 0
+    while objectIndex < count {
+        var objName = String.from("unit")
+        objName.pushFormat(objectIndex)
+        objName.push(".o")
+        let objPath = pathJoin(tempDir.view(), objName.view())
+        linkCommand.arg(objPath.view())
+        objectIndex += 1
+    }
+    for i in 0..linkArgs.len() {
+        linkCommand.arg(linkArgs.at(i).view())
+    }
+    let linkStart = Instant.now()
+    match linkCommand.output() {
         Ok(result) => {
+            let linkNs = linkStart.elapsed().nanos
             if result.status.code == 0 && result.status.signal.isNone() {
-                let summary = processSummary(result.stdout.view())
+                if cache.len() > 0 && receipt.len() == 64 {
+                    let linkSignature = devLinkSignatureHex(clangPath, move linkArgs)
+                    var planText = String.from("ZLN2\n")
+                    planText.push(linkSignature.view())
+                    planText.push("\n")
+                    var keyIndex: USize = 0
+                    while keyIndex < objectKeys.len() {
+                        planText.push(objectKeys.at(keyIndex).view())
+                        planText.push("\n")
+                        keyIndex += 1
+                    }
+                    let planPath = linkPlanPath(cache, receipt)
+                    let _ = writeBytesAtomicSafe(planPath.view(), planText.asBytes())
+                }
+                let _ = removeDirAll(tempDir.view())
                 if options.explain || options.timings {
+                    var summary = String.from("zeno toolchain objects=")
+                    summary.pushFormat(count - restored)
+                    summary.push(" links=1 reused=")
+                    summary.pushFormat(restored)
+                    summary.push(" compile_ns=")
+                    summary.pushFormat(compileNs)
+                    summary.push(" link_ns=")
+                    summary.pushFormat(linkNs)
+                    summary.push(" cache_read=")
+                    summary.pushFormat(cacheRead)
+                    summary.push(" cache_write=")
+                    summary.pushFormat(cacheWrite)
                     eprintln(summary.view())
                 }
                 return ToolchainResult {
                     ok: true,
-                    objectsCompiled: parseNamedU64(summary.view(), "objects") as USize,
-                    objectsReused: parseNamedU64(summary.view(), "reused") as USize,
-                    compileNs: parseNamedU64(summary.view(), "compile_ns"),
-                    linkNs: parseNamedU64(summary.view(), "link_ns"),
-                    cacheBytesRead: parseNamedU64(summary.view(), "cache_read") as USize,
-                    cacheBytesWritten: parseNamedU64(summary.view(), "cache_write") as USize,
+                    objectsCompiled: count - restored,
+                    objectsReused: restored,
+                    compileNs: compileNs,
+                    linkNs: linkNs,
+                    cacheBytesRead: cacheRead,
+                    cacheBytesWritten: cacheWrite,
                 }
             }
             var message = String.from("clang invocation failed with exit code ")
@@ -431,10 +751,12 @@ pub fun runToolchainUnits(
                 message.push(" - ")
                 message.push(processSummary(result.stderr.view()).view())
             }
+            let _ = removeDirAll(tempDir.view())
             diagnostics.push(makeToolchainDiagnostic(message.view()))
             return failedToolchainResult()
         }
         Err(_) => {
+            let _ = removeDirAll(tempDir.view())
             diagnostics.push(makeToolchainDiagnostic("clang invocation failed: could not start process"))
             return failedToolchainResult()
         }

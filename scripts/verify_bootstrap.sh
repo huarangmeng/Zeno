@@ -267,8 +267,6 @@ else
 fi
 STAGES_PATH="$OUT_PATH/stages"
 mkdir -p "$OUT_PATH" "$STAGES_PATH"
-# The build and check caches require the optional host driver beside the compiler.
-cp "$SCRIPT_DIR/zeno_driver.py" "$STAGES_PATH/zeno_driver.py"
 
 if [[ -z "$SEED_BIN" ]]; then
     for candidate in \
@@ -473,8 +471,6 @@ fi
 BOOT_T6="$SECONDS"
 
 publish_final_artifacts() {
-    cp "$SCRIPT_DIR/zeno_driver.py" "$OUT_PATH/zeno_driver.py.tmp"
-    mv "$OUT_PATH/zeno_driver.py.tmp" "$OUT_PATH/zeno_driver.py"
     cp "$ZENO2_BIN" "$FINAL_BIN.tmp"
     chmod +x "$FINAL_BIN.tmp"
     mv "$FINAL_BIN.tmp" "$FINAL_BIN"
@@ -491,8 +487,6 @@ install_bootstrap_seed() {
     fi
     local seed_dir="$HOME/.zeno/bootstrap"
     mkdir -p "$seed_dir"
-    cp "$SCRIPT_DIR/zeno_driver.py" "$seed_dir/zeno_driver.py.tmp"
-    mv "$seed_dir/zeno_driver.py.tmp" "$seed_dir/zeno_driver.py"
     cp "$FINAL_BIN" "$seed_dir/zeno.tmp"
     chmod +x "$seed_dir/zeno.tmp"
     mv "$seed_dir/zeno.tmp" "$seed_dir/zeno"
