@@ -426,6 +426,12 @@ def match_markers(
                 continue
             if not paths_equivalent(file_value, marker.file, root):
                 continue
+            help_lines = diag.get("help", [])
+            _, wants_help, fragment = marker.text.partition("expected-help:")
+            if wants_help and not any(fragment.strip() in line for line in help_lines):
+                continue
+            if "expected-no-help" in marker.text and help_lines:
+                continue
             used[idx] = True
             matched = True
             break
