@@ -8,7 +8,7 @@
 - `lib/zeno/core/tests/`：`arenaAllocator.zn`、`charParse.zn`、`encoding.zn`、`format.zn`、`globalAllocator.zn`、`hashAlgorithms.zn`、`json.zn`、`memoryLayout.zn`、`optionResult.zn`、`sha256.zn`、`sliceSort.zn`、`textSlice.zn`（`stdlib*.zn` 拆分迁入；`hashAlgorithms.zn` 另覆盖浮点/Unit 的 `Hash` 语义）。
 - `lib/zeno/alloc/tests/`：`box.zn`、`boxAllocator.zn`、`containers.zn`、`customFormat.zn`、`format.zn`、`interior.zn`、`json.zn`、`map.zn`、`optionResult.zn`、`packedOwnership.zn`、`pageAllocator.zn`、`set.zn`、`shared.zn`、`sharedAllocator.zn`、`string.zn`、`tableLimits.zn`、`vec.zn`（`map.zn`/`vec.zn` 另覆盖 Map 位置遍历、负零键查找与 VecIntoIter 所有权转移）。
 - `lib/zeno/std/tests/`：`buffered.zn`、`cancellation.zn`、`environment.zn`、`floatParsing.zn`、`fsWalkTemp.zn`、`hostFiles.zn`、`json.zn`、`pathBuf.zn`、`sync.zn`、`task.zn`、`test.zn`（`std.test` 断言框架自身黑盒测试）、`timeProcess.zn`。
-- `lib/zeno/runtime/tests/`：`hostRuntime.zn`（分配器对齐/realloc 与宿主时间黑盒测试）、`ownershipOrder.zn`（集合析构顺序回归）。
+- `lib/zeno/runtime/tests/`：`allocator.zn`（堆与页分配、对齐、零尺寸、扩容成功与失败后的内容）、`hostRuntime.zn`（宿主时间）、`ownershipOrder.zn`（集合析构顺序）。
 - `compiler/`：保留 `src/` 内的白盒 `example` 单测；新增跨模块黑盒测试可置于 `compiler/tests/`。
 
 原 `tests/spec/compile-pass` 中偏标准库行为的 `vecIntoIter.zn`、`mapPositionIteration.zn`、`floatHash.zn` 已迁入上述 `alloc/tests/{vec,map}.zn` 与 `core/tests/hashAlgorithms.zn`；语言语义、契约、派生与工具链契约用例保留在 `tests/spec/`。
@@ -50,7 +50,7 @@
 | --- | --- |
 | `runtime/run_smoke.sh` | 校验目标 `.a`：(1) `nm` 绝不含 `zeno_*` 旧符号；(2) 完整导出预期 `runtime.<mod>.<name>`；(3) 编译运行 `smoke`/`task_sync_smoke`/`host_os_smoke`（POSIX 额外运行 clock/io fault smoke）；Windows 运行 `smoke`/`task_sync_smoke`/`host_os_windows_smoke` |
 | `runtime/include/*.h` | C ABI 头文件（`zeno_runtime.h`、`sync.h`、`task.h`、`host_os.h`），通过 `ZENO_RUNTIME_ASM("runtime.<mod>.<name>")` 将 C 接口名重定向到纯 Zeno 真实链接符号 |
-| `runtime/smoke.cpp` | 分配器（含超对齐/realloc/零尺寸）、panic/OOM（含子进程 abort 与 trap 信号校验）与基础线程测试 |
+| `runtime/smoke.cpp` | 从 C++ 调用五个分配器导出函数，校验堆与页分配 ABI；另验 panic/OOM 的子进程信号与基础线程调用 |
 | `runtime/task_sync_smoke.cpp` | `Mutex`/`Condvar`/`Once`/`AtomicU64` 与任务调度器（固定 worker 池、挂起/唤醒、等待者注册、取消与引用计数生命周期）并发测试 |
 | `runtime/host_os_smoke.cpp` | POSIX 宿主测试：`io`/`fs`（含 `writeAtomic`、symlink `lstat`、`readDir` 字典序）/`env`/`proc`/`time` |
 | `runtime/host_os_windows_smoke.cpp` | Windows 宿主测试（Win32 实现）：`io`/`fs`/`env`/`proc`/`time` |

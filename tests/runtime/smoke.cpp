@@ -7,8 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <initializer_list>
-#include <limits>
 #include <string>
 #include <type_traits>
 
@@ -39,58 +37,17 @@ zeno_runtime_source_location testLocation() noexcept {
 #endif
 
 void testAllocator() {
-  for (const size_t alignment : {size_t{1}, size_t{16}, size_t{64},
-                                 size_t{4096}}) {
-    void *allocation = zeno_runtime_allocator_allocate(257, alignment);
-    assert(allocation != nullptr);
-    assert(reinterpret_cast<uintptr_t>(allocation) % alignment == 0);
-    zeno_runtime_allocator_deallocate(allocation, 257, alignment);
-  }
+  auto *block = static_cast<uint8_t *>(zeno_runtime_allocator_allocate(8, 8));
+  assert(block != nullptr);
+  block[0] = 42;
+  auto *grown = static_cast<uint8_t *>(
+      zeno_runtime_allocator_reallocate(block, 8, 8, 16, 16));
+  assert(grown != nullptr && grown[0] == 42);
+  zeno_runtime_allocator_deallocate(grown, 16, 16);
 
-  assert(zeno_runtime_allocator_allocate(8, 3) == nullptr);
-
-  auto *allocation = static_cast<uint8_t *>(
-      zeno_runtime_allocator_allocate(64, 64));
-  assert(allocation != nullptr);
-  for (size_t index = 0; index < 64; ++index) {
-    allocation[index] = static_cast<uint8_t>(index);
-  }
-
-  auto *grown = static_cast<uint8_t *>(zeno_runtime_allocator_reallocate(
-      allocation, 64, 64, 4096, 128));
-  assert(grown != nullptr);
-  assert(reinterpret_cast<uintptr_t>(grown) % 128 == 0);
-  for (size_t index = 0; index < 64; ++index) {
-    assert(grown[index] == static_cast<uint8_t>(index));
-  }
-
-  void *failed = zeno_runtime_allocator_reallocate(
-      grown, 4096, 128, std::numeric_limits<size_t>::max(), 128);
-  assert(failed == nullptr);
-  assert(grown[63] == 63);
-  zeno_runtime_allocator_deallocate(grown, 4096, 128);
-
-  void *zero = zeno_runtime_allocator_allocate(0, 8);
-  assert(zero != nullptr);
-  assert(zeno_runtime_allocator_reallocate(zero, 0, 8, 0, 8) == nullptr);
-
-  constexpr size_t mapped_size = 65537;
-  constexpr size_t mapped_alignment = 65536;
-  auto *mapped = static_cast<uint8_t *>(
-      zeno_runtime_allocator_allocate_pages(mapped_size, mapped_alignment));
-  assert(mapped != nullptr);
-  assert(reinterpret_cast<uintptr_t>(mapped) % mapped_alignment == 0);
-  assert(mapped[0] == 0 && mapped[mapped_size - 1] == 0);
-  mapped[0] = 17;
-  mapped[mapped_size - 1] = 23;
-  assert(mapped[0] == 17 && mapped[mapped_size - 1] == 23);
-  zeno_runtime_allocator_deallocate_pages(mapped);
-  assert(zeno_runtime_allocator_allocate_pages(8, 3) == nullptr);
-  assert(zeno_runtime_allocator_allocate_pages(
-             std::numeric_limits<size_t>::max(), 1) == nullptr);
-  void *mapped_zero = zeno_runtime_allocator_allocate_pages(0, 8);
-  assert(mapped_zero != nullptr);
-  zeno_runtime_allocator_deallocate_pages(mapped_zero);
+  void *pages = zeno_runtime_allocator_allocate_pages(1, 8);
+  assert(pages != nullptr);
+  zeno_runtime_allocator_deallocate_pages(pages);
 }
 
 extern "C" void increment(void *context) noexcept {
