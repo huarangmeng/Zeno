@@ -90,6 +90,8 @@ EXPECTED_SYMBOLS=(
     runtime.fs.readAll
     runtime.fs.writeAll
     runtime.fs.writeAtomic
+    runtime.fs.createDir
+    runtime.fs.tempDir
     runtime.fs.createDirAll
     runtime.fs.removeFile
     runtime.fs.removeDirAll
@@ -105,6 +107,7 @@ EXPECTED_SYMBOLS=(
     runtime.env.getVar
     runtime.env.currentDir
     runtime.proc.exit
+    runtime.proc.processId
     runtime.proc.run
     runtime.proc.resultFree
     runtime.time.monotonicNanos

@@ -1462,6 +1462,20 @@ void testTime() {
   assert(wall > 1577836800ULL);
 }
 
+void testTempDirExclusiveCreateAndProcessId(const std::string &root) {
+  zeno_runtime_host_buffer tempRoot{};
+  assert(zeno_runtime_fs_temp_dir(&tempRoot) == ZENO_RUNTIME_HOST_OK);
+  assert(tempRoot.data != nullptr && tempRoot.length > 0);
+  zeno_runtime_host_buffer_free(&tempRoot);
+  assert(zeno_runtime_fs_temp_dir(nullptr) == ZENO_RUNTIME_HOST_INVALID_ARGUMENT);
+  assert(zeno_runtime_proc_process_id() > 0);
+
+  const std::string directory = joinPath(root, "exclusive-dir");
+  assert(zeno_runtime_fs_create_dir(byteView(directory)) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_fs_create_dir(byteView(directory)) ==
+         ZENO_RUNTIME_HOST_ALREADY_EXISTS);
+}
+
 void testFileReadWithLimitedGrowth(const std::string &root) {
   const std::string path = joinPath(root, "limited-growth.txt");
   const std::string payload = std::string(8192, 'a') + "xyz";
@@ -1504,6 +1518,7 @@ int main() {
   testFileIo(root);
   testFileReadWithLimitedGrowth(root);
   testFilesystem(root);
+  testTempDirExclusiveCreateAndProcessId(root);
   testEnvironment(root);
   testProcess(root);
   testProcessWithClosedStandardDescriptors();

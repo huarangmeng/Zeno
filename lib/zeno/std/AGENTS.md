@@ -9,10 +9,10 @@
 | `src/path.zn` | **纯 Zeno**（~355 行，23 个实现） | `PathBuf`（纯词法 `/` 路径拼接、规范化、父目录与扩展名操作，不访问文件系统） |
 | `src/buffered.zn` | **纯 Zeno**（~680 行，零运行时改动） | `BufReader<R: Reader>`（`fillBuf` 零拷贝、`consume`、`readExact`、带上限的 `readLine`、`intoInner`）、`BufWriter<W: Writer>`（缓冲写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存游标）、`copy` |
 | `src/io.zn` | 标准库实现 + C ABI | 提供 `File`、控制台打印和 `Stdin.readBlocking`（实现 `Reader`）；`Stdin.read` 为纯 Zeno `async fun`，通过 `std.task.offload` 把阻塞宿主读提交到当前执行器的阻塞池 |
-| `src/fs.zn` | 标准库实现 + C ABI | 库内统一转换宿主错误、验证 UTF-8 并构造目录项；文件系统调用复用现有运行时 ABI；`walkDir`/`WalkDir` 提供确定性深度优先递归遍历，符号链接不跟随 |
-| `src/tmp.zn` | 纯 Zeno + `std.env`/`std.fs` | `TempDir` RAII 临时目录（`create`/`createIn`/`path`/`close`，析构尽力递归清理）与 `createTempDir`/`createTempDirIn`；临时根依次使用 `TMPDIR`/`TEMP`/`TMP`，回退当前目录 |
+| `src/fs.zn` | 标准库实现 + C ABI | 库内统一转换宿主错误、验证 UTF-8 并构造目录项；文件系统调用复用现有运行时 ABI；`createDir` 原子独占创建目录，`walkDir`/`WalkDir` 提供确定性深度优先递归遍历，符号链接不跟随 |
+| `src/temp.zn` | 纯 Zeno + `std.fs`/`std.process` | `TempDir` RAII 临时目录（`create`/`createIn`/`path`/`close`，析构尽力递归清理）；宿主临时根由运行时提供，`prefix` 校验为单个路径组件，名称包含 PID/时间/进程内序号并通过独占 `createDir` 重试 |
 | `src/env.zn` | 标准库实现 + C ABI | `args`/`var`/`currentDir` 复用运行时宿主调用，在库内处理 UTF-8 与缓冲区所有权 |
-| `src/process.zn` | 标准库实现 + C ABI | `Command` 拥有参数、工作目录与环境覆盖，通过 `runtime.proc.run` 执行；`exit` 调用 `runtime.proc.exit` |
+| `src/process.zn` | 标准库实现 + C ABI | `Command` 拥有参数、工作目录与环境覆盖，通过 `runtime.proc.run` 执行；`processId` 调用 `runtime.proc.processId`，`exit` 调用 `runtime.proc.exit` |
 | `src/time.zn` | 标准库实现 + C ABI | `Duration` 在库内计算，`Instant` 和 `SystemTime` 分别调用运行时单调时钟和墙钟 |
 | `src/thread.zn` | 纯声明 | `Thread.spawn` / `ThreadHandle.join` 由编译器 shim 接入运行时线程 ABI。 |
 | `src/sync.zn` | 混合 | `Mutex`、`MutexGuard`、`Condvar`、`Once` 复用宿主同步 ABI；析构由后端生成。`Atomic<U64>`、`AtomicBool`、`AtomicU32`、`AtomicUsize` 是编译器内建原子类型并降级为顺序一致的原子指令；`AtomicBool` 为单字节存储，`AtomicU32`/`AtomicUsize` 为 4/8 字节存储。 |

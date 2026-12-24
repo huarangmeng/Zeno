@@ -14,9 +14,9 @@
 | `src/sync.zn` | `runtime.sync.{mutex*,condvar*,once*,atomicU64*}`（底层走 `sys.sync`） |
 | `src/task.zn` | `runtime.task.{runtimeCreate,runtimeRelease,spawn,spawnBlocking,spawnLocal,wake,cancel,wait,isCompleted,registerWaiter,release,currentTask,currentCancelled,currentScheduler}`（双 worker 池、tagged 无锁 worker 队列与批量窃取、idle 唤醒/有限自旋、节点 slab、持久 WakeSlot 句柄表与代际 token、分片 bucket 节点级阻塞等待与等待记录池、无锁完成通知与任务内调度器查询） |
 | `src/io.zn` | `runtime.io.{bufferFree,readStdin,writeStdout,writeStderr,fileOpen,fileCreate,fileRead,fileWrite,fileFlush,fileClose}` |
-| `src/fs.zn` | `runtime.fs.{readAll,writeAll,writeAtomic,createDirAll,removeFile,removeDirAll,rename,exists,metadata,canonicalize,readDir,dirListFree}` |
+| `src/fs.zn` | `runtime.fs.{readAll,writeAll,writeAtomic,createDir,tempDir,createDirAll,removeFile,removeDirAll,rename,exists,metadata,canonicalize,readDir,dirListFree}` |
 | `src/env.zn` | `runtime.env.{init,argc,argvAt,getVar,currentDir}` |
-| `src/proc.zn` | `runtime.proc.{exit,run,resultFree}` |
+| `src/proc.zn` | `runtime.proc.{exit,processId,run,resultFree}` |
 | `src/time.zn` | `runtime.time.{monotonicNanos,wallUnixSecs}` |
 
 `src/sys/` 内部模块（包内 `pkg` 可见，不新增公开 API）：
@@ -32,7 +32,7 @@
 | `sys/cpath.zn` / `sys/wide.zn` | POSIX C 字符串 / Windows UTF-16 路径编码（栈缓冲快路径 + 长路径堆回退） |
 | `sys/io.zn` | 文件打开/创建/读写/刷盘/关闭、标准输入读取、stdout/stderr 写入 |
 | `sys/fs.zn` | 读全文件/写全文件/原子替换/目录树/重命名/存在/元数据/规范化/readDir 排序 |
-| `sys/env.zn` | 进程参数、环境变量、当前目录 |
+| `sys/env.zn` | 进程参数、环境变量、当前目录、进程 ID |
 | `sys/proc.zn` | POSIX `fork`/`execve`/`poll`；Windows `CreateProcessW` + 管道读取线程、PATH 搜索、环境块、命令行转义 |
 | `sys/thread.zn` | POSIX `pthread`；Windows `CreateThread` + 记录/引用计数 + TLS |
 | `sys/sync.zn` | POSIX `pthread_mutex/cond`；Windows `SRWLOCK` + `CONDITION_VARIABLE` + 所有权检查；共享 `Once` |

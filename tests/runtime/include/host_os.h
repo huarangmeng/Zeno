@@ -191,6 +191,24 @@ zeno_runtime_fs_write_atomic(
 }
 
 ZENO_RUNTIME_API int32_t
+zeno_runtime_fs_create_dir_parts(
+    const uint8_t *path_data, size_t path_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.createDir");
+static inline int32_t
+zeno_runtime_fs_create_dir(
+    zeno_runtime_bytes path) ZENO_RUNTIME_NOEXCEPT {
+  return zeno_runtime_fs_create_dir_parts(path.data, path.length);
+}
+
+/*
+ * Resolves the host temporary directory root into an owned UTF-8 buffer that
+ * must be released with `zeno_runtime_host_buffer_free`.
+ */
+ZENO_RUNTIME_API int32_t
+zeno_runtime_fs_temp_dir(
+    zeno_runtime_host_buffer *out_path) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.tempDir");
+
+ZENO_RUNTIME_API int32_t
 zeno_runtime_fs_create_dir_all_parts(
     const uint8_t *path_data, size_t path_length)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.createDirAll");
@@ -349,6 +367,9 @@ typedef struct zeno_runtime_proc_result {
 
 ZENO_RUNTIME_NORETURN ZENO_RUNTIME_API void
 zeno_runtime_proc_exit(int32_t code) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.exit");
+
+ZENO_RUNTIME_API uint64_t
+zeno_runtime_proc_process_id(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.processId");
 
 ZENO_RUNTIME_API int32_t
 zeno_runtime_proc_run(const zeno_runtime_proc_command *command,
