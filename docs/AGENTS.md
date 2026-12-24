@@ -10,7 +10,8 @@
 | 语法细节、优先级、换行、注解、文档注释 | [GRAMMAR.md](GRAMMAR.md) · [SPEC.md](SPEC.md) |
 | 所有权、`move`/`mut`、`view struct`、借用返回 `from`、容器视图失效、`Interior<T>` | [SAFETY.md](SAFETY.md) |
 | `@Pure`/`@NoAlloc`/`@NoPanic`/`@May`/`@Requires`/`@Ensures`、事实系统、`hole(name)`、`Zeno.api` | [CONTRACTS.md](CONTRACTS.md) |
-| AI 理解系统的目标架构、最小语义上下文、行为证据与补丁验收 | [AI_UNDERSTANDING.md](AI_UNDERSTANDING.md) |
+| 形式化验证目标：规格语言、验证义务、模块组合、归纳证明与可信边界 | [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md) |
+| AI 友好度目标：语言与库设计、任务上下文、行为证据、补丁验收与独立评测 | [AI_UNDERSTANDING.md](AI_UNDERSTANDING.md) |
 | 模块路径、小驼峰规则、`use`、可见性、接口/实现查重 | [MODULES.md](MODULES.md) |
 | `Zeno.toml` 字段、profile、`[trust]`、panic/oom 策略 | [MANIFEST.md](MANIFEST.md) |
 | 工作区、`Zeno.lock`、依赖图、离线/远程边界 | [PACKAGE.md](PACKAGE.md) |

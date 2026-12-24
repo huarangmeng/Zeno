@@ -12,7 +12,7 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 | `tests/` | 规格测试集与运行时 ABI 烟雾测试 | `tests/spec/` 261 项（12 类，含 `context-query`/`patch-preview`）+ `tests/runtime/` C++ ABI 烟雾测试与符号导出门禁；包级黑盒测试在各包同级 `tests/` | [tests/AGENTS.md](tests/AGENTS.md) |
 | `scripts/` | 构建、自验证与测试驱动脚本 | `dev_verify.sh`（日常快验）、`verify_bootstrap.sh`（双不动点门禁）、`run_spec_tests.py`（284 项规格+包级测试+示例看板） | [scripts/AGENTS.md](scripts/AGENTS.md) |
 | `examples/` | 可执行语言示例 | 18 个 `.zn` 示例；`run_spec_tests.py` 自动验收（`hello.zn` 额外校验 Dev/Release 二进制） | [examples/AGENTS.md](examples/AGENTS.md) |
-| `docs/` | 语言规范、冻结设计与工程文档 | 19 篇文档，设计决策与冻结规则的唯一权威来源 | [docs/AGENTS.md](docs/AGENTS.md) |
+| `docs/` | 语言规范、冻结设计与工程文档 | 现行规范与目标设计分列；形式化验证、AI 友好度各有独立设计入口 | [docs/AGENTS.md](docs/AGENTS.md) |
 
 ## 2. 常用构建与验证命令
 
