@@ -9,7 +9,7 @@ use std.fs.{FileKind, createDirAll, readDir, readToString, removeDirAll, writeTe
 use std.process.Command
 use zeno.behavior.{
     BehaviorDiff, BehaviorExample, BehaviorFailure, classifyTestFailure, collectBehaviorExamples,
-    diffBehavior, failureExcerpt, protectedModuleSource,
+    diffBehavior, evidenceLimits, failureExcerpt, protectedModuleSource,
 }
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable,
@@ -29,6 +29,7 @@ use zeno.manifest.zeroSpan
 use zeno.resolve.resolvePackage
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForInput}
 use zeno.sema.checkAndLowerPackage
+use zeno.sema.contracts.{ContractCompatFinding, collectConstSubstFromHir, collectContractFindings}
 use zeno.driver.dependencyGraph.{normalizePathText, pathJoin}
 use zeno.manifest.parseManifestFile
 
@@ -1092,6 +1093,43 @@ fun staticFailureKind(code: ErrorCode) -> String {
     return String.from("other")
 }
 
+fun extractFailedExpectLine(detail: Text) -> USize {
+    let marker = "expect failed at line "
+    if detail.len() < marker.len() {
+        return 0
+    }
+    var i: USize = 0
+    while i + marker.len() <= detail.len() {
+        var matched = true
+        for j in 0..marker.len() {
+            if detail.byteAt(i + j) != marker.byteAt(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            var pos = i + marker.len()
+            var value: USize = 0
+            var digits: USize = 0
+            while pos < detail.len() {
+                let byte = detail.byteAt(pos)
+                if byte >= 48 && byte <= 57 {
+                    value = value * 10 + (byte - 48) as USize
+                    digits += 1
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if digits > 0 {
+                return value
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
 fun appendBehaviorReportJson(
     mut out: JsonTextWriter,
     diff: BehaviorDiff,
@@ -1100,6 +1138,7 @@ fun appendBehaviorReportJson(
     files: FileTable,
     executed: Text,
     unknowns: Vec<String>,
+    limits: Vec<String>,
 ) {
     out.beginObject()
     out.putBool("ok", diff.ok)
@@ -1166,6 +1205,7 @@ fun appendBehaviorReportJson(
         out.putString("detail", item.detail.view())
         out.putString("assertion", item.assertion.view())
         out.putStringArray("assertions", item.assertions)
+        out.putU64("failedLine", item.failedLine as U64)
         var replay = String.from("zeno test <package> --filter ")
         replay.push(item.exampleSymbol.view())
         out.putString("replay", replay.view())
@@ -1191,8 +1231,26 @@ fun appendBehaviorReportJson(
         out.endObject()
     }
     out.endArray()
+    out.putStringArray("evidenceLimits", limits)
     out.putStringArray("unknowns", unknowns)
     out.endObject()
+}
+
+fun appendContractCompatibilityJson(
+    mut out: JsonTextWriter, findings: Vec<ContractCompatFinding>,
+) {
+    out.beginArray()
+    for i in 0..findings.len() {
+        let finding = findings.at(i)
+        out.beginObject()
+        out.putString("symbol", finding.symbol.view())
+        out.putString("kind", finding.kind.view())
+        out.putString("before", finding.before.view())
+        out.putString("after", finding.after.view())
+        out.putBool("blocking", finding.blocking)
+        out.endObject()
+    }
+    out.endArray()
 }
 
 fun emitRejected(
@@ -1639,6 +1697,33 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         }
     }
     let apiChanges = diffPublicApi(baseSema.publicApi, candSema.publicApi)
+    let baseConsts = collectConstSubstFromHir(baseSema.module)
+    let candConsts = collectConstSubstFromHir(candSema.module)
+    var contractFindings = Vec::<ContractCompatFinding>.withCapacity(4)
+    for bi in 0..baseSema.publicApi.items.len() {
+        let baseItem = baseSema.publicApi.items.at(bi)
+        let candIndex = findApiItem(candSema.publicApi, baseItem.symbol.view())
+        if candIndex == 18446744073709551615 {
+            continue
+        }
+        let candItem = candSema.publicApi.items.at(candIndex)
+        if joinTextList(baseItem.contracts).view() != joinTextList(candItem.contracts).view() {
+            collectContractFindings(
+                baseItem.symbol.view(),
+                baseItem.contracts,
+                candItem.contracts,
+                baseConsts,
+                candConsts,
+                mut contractFindings,
+            )
+        }
+    }
+    var contractsCompatible = true
+    for i in 0..contractFindings.len() {
+        if contractFindings.at(i).blocking {
+            contractsCompatible = false
+        }
+    }
     var impact = analyzeImpact(
         candSema, baseSema.module, baseSema.examples, baseFiles,
         apiChanges, changedModulePaths, applyResult.changedFiles, candFiles,
@@ -1687,6 +1772,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         symbol.push(testItem.entry.modulePath.view())
         symbol.pushChar('.')
         symbol.push(testItem.entry.name.view())
+        let failedLine = extractFailedExpectLine(testItem.detail.view())
         var assertionText = String.empty()
         var failureAssertions = Vec::<String>.withCapacity(2)
         var assertionFile: FileId = 0
@@ -1696,10 +1782,21 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         for bi in 0..baseBehavior.len() {
             let baseExample = baseBehavior.at(bi)
             if baseExample.symbol.view() == symbol.view() && baseExample.assertions.len() > 0 {
+                var matchedLineIndex: USize = 18446744073709551615
                 for ai in 0..baseExample.assertions.len() {
                     failureAssertions.push(String.from(baseExample.assertions.at(ai).condition.view()))
+                    if failedLine > 0 && baseExample.assertions.at(ai).line == failedLine {
+                        matchedLineIndex = ai
+                    }
                 }
-                if failureAssertions.len() == 1 {
+                if matchedLineIndex != 18446744073709551615 {
+                    let matchedAssertion = baseExample.assertions.at(matchedLineIndex)
+                    assertionText = String.from(matchedAssertion.condition.view())
+                    assertionFile = matchedAssertion.fileId
+                    assertionBegin = matchedAssertion.beginByte
+                    assertionEnd = matchedAssertion.endByte
+                    hasLocation = true
+                } else if failureAssertions.len() == 1 {
                     assertionText = String.from(baseExample.assertions.at(0).condition.view())
                     assertionFile = baseExample.assertions.at(0).fileId
                     assertionBegin = baseExample.assertions.at(0).beginByte
@@ -1719,6 +1816,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
             detail: String.from(testItem.detail.view()),
             assertion: move assertionText,
             assertions: move failureAssertions,
+            failedLine: failedLine,
             fileId: assertionFile,
             beginByte: assertionBegin,
             endByte: assertionEnd,
@@ -1740,6 +1838,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     if behaviorAssertionCount == 0 {
         behaviorUnknowns.push(String.from("no baseline example assertions were found; behavior has no executable evidence"))
     }
+    let behaviorLimits = evidenceLimits(baseBehavior)
     var behaviorExecuted = String.from("not_run")
     if options.runAffected {
         if behaviorFailures.len() > 0 {
@@ -1748,9 +1847,12 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
             behaviorExecuted = String.from("passed")
         }
     }
-    let finalOk = candOk && affectedTestsPassed && behaviorDiff.ok
+    let finalOk = candOk && affectedTestsPassed && behaviorDiff.ok && contractsCompatible
     if !affectedTestsPassed {
         impact.unknowns.push(String.from("one or more affected examples failed in the candidate snapshot"))
+    }
+    if !contractsCompatible {
+        impact.unknowns.push(String.from("candidate contract changes break existing requirements or guarantees"))
     }
     let exitCode = if finalOk { 0 } else { 1 }
     if format == DiagnosticFormat.Json {
@@ -1772,8 +1874,10 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         out.field("behavior")
         appendBehaviorReportJson(
             mut out, behaviorDiff, behaviorFailures, candDiagnostics, candFiles,
-            behaviorExecuted.view(), behaviorUnknowns,
+            behaviorExecuted.view(), behaviorUnknowns, behaviorLimits,
         )
+        out.field("contractCompatibility")
+        appendContractCompatibilityJson(mut out, contractFindings)
         out.field("checks")
         out.beginObject()
         out.field("base")
@@ -1805,6 +1909,10 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         out.field("behavior")
         out.beginObject()
         out.putBool("ok", behaviorDiff.ok)
+        out.endObject()
+        out.field("contracts")
+        out.beginObject()
+        out.putBool("ok", contractsCompatible)
         out.endObject()
         out.endObject()
         out.putStringArray("unknowns", impact.unknowns)
@@ -1841,6 +1949,17 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
             line.push(" (")
             line.push(impact.tests.at(i).reason.view())
             line.pushChar(')')
+            println(line.view())
+        }
+        for i in 0..contractFindings.len() {
+            var line = String.from("contracts: ")
+            line.push(contractFindings.at(i).symbol.view())
+            line.push(" [")
+            line.push(contractFindings.at(i).kind.view())
+            line.push("]")
+            if contractFindings.at(i).blocking {
+                line.push(" blocking")
+            }
             println(line.view())
         }
         if !behaviorDiff.ok {

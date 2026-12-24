@@ -7,7 +7,7 @@ use zeno.ast.{
     noBlock, noNode, noStmt,
 }
 use zeno.hir.{
-    HirAnnotationKind, HirDeclKind, HirExprKind, HirFnId, ModuleId, ResolvedPackage,
+    HirAnnotationKind, HirDeclKind, HirExprKind, HirFnId, HirModule, ModuleId, ResolvedPackage,
     nonnegativeIntegerValue, noHirExpr, noHirFn,
 }
 use zeno.sema.contractFacts.{
@@ -15,7 +15,7 @@ use zeno.sema.contractFacts.{
     factEntailed, factsContradict, negateConditionFacts, parseConditionFacts, substituteConstantsFact,
     substituteNamedFact, substituteResultFact,
 }
-use zeno.sema.state.{BodyReuse, FnMeta, SemaState}
+use zeno.sema.state.{BodyReuse, BodyContext, FnMeta, SemaState}
 use zeno.sema.support.{semaError, setCurrentModule}
 
 // ============================================================================
@@ -28,16 +28,16 @@ fun formatU64Const(value: U64) -> String {
     return move out
 }
 
-fun collectConstSubst(state: SemaState) -> ContractConsts {
+pub fun collectConstSubstFromHir(hir: HirModule) -> ContractConsts {
     var names = Vec::<String>.withCapacity(8)
     var values = Vec::<String>.withCapacity(8)
-    for di in 0..state.hir.decls.len() {
-        let decl = state.hir.decls.at(di)
+    for di in 0..hir.decls.len() {
+        let decl = hir.decls.at(di)
         if decl.kind != HirDeclKind.Const || decl.initExpr == noHirExpr ||
-            decl.initExpr >= state.hir.exprs.len() {
+            decl.initExpr >= hir.exprs.len() {
             continue
         }
-        let initExpr = state.hir.expr(decl.initExpr)
+        let initExpr = hir.expr(decl.initExpr)
         if initExpr.kind != HirExprKind.Literal {
             continue
         }
@@ -59,6 +59,10 @@ fun collectConstSubst(state: SemaState) -> ContractConsts {
         }
     }
     return ContractConsts { names: move names, values: move values }
+}
+
+fun collectConstSubst(state: SemaState) -> ContractConsts {
+    return collectConstSubstFromHir(state.hir)
 }
 
 fun normalizeFactWithConsts(fact: ContractFact, consts: ContractConsts) -> ContractFact {
@@ -261,6 +265,113 @@ fun findTopLevelCmpText(text: Text) -> TextCmpMatch {
     return TextCmpMatch { index: text.len(), length: 0, op: 0 }
 }
 
+pub fun parseConditionTextFacts(text: Text, mut facts: Vec<ContractFact>) {
+    parseTextFacts(text, mut facts)
+}
+
+fun addOwnRequiresAssumptions(
+    state: SemaState,
+    ctx: BodyContext,
+    consts: ContractConsts,
+    mut assumptions: Vec<ContractFact>,
+) {
+    if ctx.fnId >= state.fnMetas.len() {
+        return
+    }
+    let meta = state.fnMetas.at(ctx.fnId)
+    for ai in 0..meta.annotations.len() {
+        let annItem = meta.annotations.at(ai)
+        if annItem.kind != HirAnnotationKind.Requires {
+            continue
+        }
+        for a in 0..annItem.arguments.len() {
+            var facts = Vec::<ContractFact>.withCapacity(2)
+            parseTextFacts(annItem.arguments.at(a).view(), mut facts)
+            for fi in 0..facts.len() {
+                assumptions.push(normalizeFactWithConsts(facts.at(fi), consts))
+            }
+        }
+    }
+}
+
+pub fun collectCtxAssumptions(state: SemaState, ctx: BodyContext) -> Vec<ContractFact> {
+    let consts = collectConstSubst(state)
+    var raw = Vec::<ContractFact>.withCapacity(ctx.condFacts.len() + 4)
+    for i in 0..ctx.condFacts.len() {
+        parseTextFacts(ctx.condFacts.at(i).fact.text.view(), mut raw)
+    }
+    var assumptions = normalizeFactsWithConsts(raw, consts)
+    addOwnRequiresAssumptions(state, ctx, consts, mut assumptions)
+    return move assumptions
+}
+
+pub fun semaRequiresEntailed(
+    state: SemaState,
+    ctx: BodyContext,
+    meta: FnMeta,
+    receiverTerm: Text,
+    argTerms: Vec<String>,
+) -> Bool {
+    let consts = collectConstSubst(state)
+    let assumptions = collectCtxAssumptions(state, ctx)
+    let paramOffset: USize = if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
+        1
+    } else {
+        0
+    }
+    var hasRequires = false
+    for ai in 0..meta.annotations.len() {
+        let annItem = meta.annotations.at(ai)
+        if annItem.kind != HirAnnotationKind.Requires {
+            continue
+        }
+        hasRequires = true
+        for a in 0..annItem.arguments.len() {
+            let text = annItem.arguments.at(a).view()
+            let conjuncts = splitTopLevelAndText(stripOuterTextParens(text))
+            for ci in 0..conjuncts.len() {
+                let conjunct = stripOuterTextParens(conjuncts.at(ci).view())
+                if conjunct.len() == 0 {
+                    continue
+                }
+                let matchInfo = findTopLevelCmpText(conjunct)
+                if matchInfo.length == 0 {
+                    return false
+                }
+                let lhsText = trimContractText(conjunct.slice(0, matchInfo.index))
+                let rhsText = trimContractText(
+                    conjunct.slice(matchInfo.index + matchInfo.length, conjunct.len()),
+                )
+                if lhsText.len() == 0 || rhsText.len() == 0 {
+                    return false
+                }
+                var fact = ContractFact {
+                    lhs: String.from(lhsText),
+                    op: matchInfo.op,
+                    rhs: String.from(rhsText),
+                }
+                if receiverTerm.len() > 0 {
+                    fact = substituteNamedFact(fact, "self", receiverTerm)
+                }
+                for pi in paramOffset..meta.paramNames.len() {
+                    let argIndex = pi - paramOffset
+                    if argIndex < argTerms.len() {
+                        fact = substituteNamedFact(
+                            fact, meta.paramNames.at(pi).view(), argTerms.at(argIndex).view(),
+                        )
+                    }
+                }
+                fact = substituteConstantsFact(fact, consts)
+                if !factEntailed(assumptions, fact) {
+                    return false
+                }
+            }
+        }
+    }
+    let _ = hasRequires
+    return true
+}
+
 fun parseTextFacts(text: Text, mut facts: Vec<ContractFact>) {
     let stripped = stripOuterTextParens(text)
     if stripped.len() == 0 {
@@ -285,6 +396,209 @@ fun parseTextFacts(text: Text, mut facts: Vec<ContractFact>) {
             lhs: String.from(lhs),
             op: matchInfo.op,
             rhs: String.from(rhs),
+        })
+    }
+}
+
+pub struct ContractCompatFinding {
+    pub symbol: String
+    pub kind: String
+    pub before: String
+    pub after: String
+    pub blocking: Bool
+}
+
+fun contractOpText(op: U8) -> String {
+    if op == 0 {
+        return String.from("==")
+    }
+    if op == 1 {
+        return String.from("!=")
+    }
+    if op == 2 {
+        return String.from("<")
+    }
+    if op == 3 {
+        return String.from("<=")
+    }
+    if op == 4 {
+        return String.from(">")
+    }
+    return String.from(">=")
+}
+
+fun contractFactText(fact: ContractFact) -> String {
+    var out = String.withCapacity(fact.lhs.len() + fact.rhs.len() + 6)
+    out.push(fact.lhs.view())
+    out.pushChar(' ')
+    out.push(contractOpText(fact.op).view())
+    out.pushChar(' ')
+    out.push(fact.rhs.view())
+    return move out
+}
+
+fun joinContractFacts(facts: Vec<ContractFact>) -> String {
+    var out = String.withCapacity(32)
+    for i in 0..facts.len() {
+        if i != 0 {
+            out.push(" && ")
+        }
+        out.push(contractFactText(facts.at(i)).view())
+    }
+    return move out
+}
+
+fun contractRuleText(rule: ContractRule) -> String {
+    if rule.antecedent.len() == 0 {
+        return joinContractFacts(rule.consequent)
+    }
+    var out = joinContractFacts(rule.antecedent)
+    out.push(" ==> ")
+    out.push(joinContractFacts(rule.consequent).view())
+    return move out
+}
+
+fun joinContractStrings(items: Vec<String>) -> String {
+    var out = String.withCapacity(32)
+    for i in 0..items.len() {
+        if i != 0 {
+            out.push("; ")
+        }
+        out.push(items.at(i).view())
+    }
+    return move out
+}
+
+fun extractContractBody(summary: Text, prefix: Text) -> Text {
+    if summary.len() <= prefix.len() + 1 ||
+        !summary.startsWith(prefix) ||
+        summary.byteAt(summary.len() - 1) != 41 {
+        return summary.slice(0, 0)
+    }
+    return summary.slice(prefix.len(), summary.len() - 1)
+}
+
+fun parseContractRequiresFacts(
+    contracts: Vec<String>, consts: ContractConsts,
+) -> Vec<ContractFact> {
+    var raw = Vec::<ContractFact>.withCapacity(4)
+    for i in 0..contracts.len() {
+        let body = extractContractBody(contracts.at(i).view(), "Requires(")
+        if body.len() == 0 {
+            continue
+        }
+        parseTextFacts(body, mut raw)
+    }
+    return normalizeFactsWithConsts(raw, consts)
+}
+
+fun parseContractEnsuresRules(
+    contracts: Vec<String>, consts: ContractConsts,
+) -> Vec<ContractRule> {
+    var rules = Vec::<ContractRule>.withCapacity(4)
+    for i in 0..contracts.len() {
+        let body = extractContractBody(contracts.at(i).view(), "Ensures(")
+        if body.len() == 0 {
+            continue
+        }
+        var antecedent = Vec::<ContractFact>.withCapacity(2)
+        var consequent = Vec::<ContractFact>.withCapacity(2)
+        parseRuleText(body, mut antecedent, mut consequent)
+        if consequent.len() == 0 {
+            continue
+        }
+        rules.push(ContractRule {
+            antecedent: normalizeFactsWithConsts(antecedent, consts),
+            consequent: normalizeFactsWithConsts(consequent, consts),
+        })
+    }
+    return move rules
+}
+
+fun ensureRuleEntailedBy(clauses: Vec<ContractRule>, goal: ContractRule) -> Bool {
+    var assumptions = Vec::<ContractFact>.withCapacity(goal.antecedent.len() + 4)
+    appendFacts(mut assumptions, goal.antecedent)
+    applyContractRules(mut assumptions, clauses)
+    for i in 0..goal.consequent.len() {
+        if !factEntailed(assumptions, goal.consequent.at(i)) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fun collectContractFindings(
+    symbol: Text,
+    baseContracts: Vec<String>,
+    candContracts: Vec<String>,
+    baseConsts: ContractConsts,
+    candConsts: ContractConsts,
+    mut out: Vec<ContractCompatFinding>,
+) {
+    let baseReq = parseContractRequiresFacts(baseContracts, baseConsts)
+    let candReq = parseContractRequiresFacts(candContracts, candConsts)
+    var requiresStrengthened = false
+    var strengthenedFact = String.empty()
+    for i in 0..candReq.len() {
+        if !factEntailed(baseReq, candReq.at(i)) {
+            requiresStrengthened = true
+            strengthenedFact = contractFactText(candReq.at(i))
+            break
+        }
+    }
+    if requiresStrengthened {
+        out.push(ContractCompatFinding {
+            symbol: String.from(symbol),
+            kind: String.from("requires_strengthened"),
+            before: joinContractFacts(baseReq),
+            after: move strengthenedFact,
+            blocking: true,
+        })
+    }
+    var requiresWeakened = false
+    var weakenedFact = String.empty()
+    for i in 0..baseReq.len() {
+        if !factEntailed(candReq, baseReq.at(i)) {
+            requiresWeakened = true
+            weakenedFact = contractFactText(baseReq.at(i))
+            break
+        }
+    }
+    if requiresWeakened {
+        out.push(ContractCompatFinding {
+            symbol: String.from(symbol),
+            kind: String.from("requires_weakened"),
+            before: move weakenedFact,
+            after: joinContractFacts(candReq),
+            blocking: false,
+        })
+    }
+    let baseRules = parseContractEnsuresRules(baseContracts, baseConsts)
+    let candRules = parseContractEnsuresRules(candContracts, candConsts)
+    for i in 0..baseRules.len() {
+        if !ensureRuleEntailedBy(candRules, baseRules.at(i)) {
+            out.push(ContractCompatFinding {
+                symbol: String.from(symbol),
+                kind: String.from("ensures_weakened"),
+                before: contractRuleText(baseRules.at(i)),
+                after: joinContractStrings(candContracts),
+                blocking: true,
+            })
+        }
+    }
+    var strengthenedGuarantees = Vec::<String>.withCapacity(2)
+    for i in 0..candRules.len() {
+        if !ensureRuleEntailedBy(baseRules, candRules.at(i)) {
+            strengthenedGuarantees.push(contractRuleText(candRules.at(i)))
+        }
+    }
+    if strengthenedGuarantees.len() > 0 {
+        out.push(ContractCompatFinding {
+            symbol: String.from(symbol),
+            kind: String.from("ensures_strengthened"),
+            before: joinContractStrings(baseContracts),
+            after: joinContractStrings(strengthenedGuarantees),
+            blocking: false,
         })
     }
 }

@@ -27,6 +27,7 @@ use zeno.hir.{
     noSymbol, nonnegativeIntegerValue
 }
 use zeno.manifest.{OomStrategy, TargetProfile}
+use zeno.sema.annotations.hasAnnotationKind
 use zeno.sema.astTypes.{
     addHirExpr, errorExprResult, exprResultFromType, lowerGenericArgumentTypeList,
     lowerNamedTypeNode, lowerTypeNode, makeFunctionRefExpr, makeStringConstValue,
@@ -38,13 +39,15 @@ use zeno.sema.call.{
     checkCallArgument, checkCallGenerics, checkCallableArgumentSignature, contributesToReturn, expectedFnArgType,
     isExplicitMoveArg, isLocalNameArg, recordCallEffects
 }
+use zeno.sema.contractFacts.{ContractFact, contractTermText, factEntailed}
+use zeno.sema.contracts.{collectCtxAssumptions, semaRequiresEntailed}
 use zeno.sema.effectBounds.{
     applySlotPostconditions, callPreservesSlotFacts, canRefineSlotMatch, checkedMapFindReceiver, checkSlotPrecondition,
     directSlotLocal, enterSlotMatch, isBuiltinMap,
     leaveSlotMatch, mapFindReceiver, refineMapFindPattern, refineSlotCondition
 }
 use zeno.sema.facts.{
-    addConditionFacts, combineCondFacts, copyCondFacts, copySlotFacts, ctxAddHasSlotFact,
+    addConditionFacts, addConditionTextFact, combineCondFacts, copyCondFacts, copySlotFacts, ctxAddHasSlotFact,
     intersectCondFacts, intersectSlotFacts, invalidateSlotPlace, queryFactsInvalidateLocal,
     snapshotCondFacts, snapshotSlotFacts,
 }
@@ -784,6 +787,75 @@ fun lowerArrayExpr(
     return move result
 }
 
+fun isSignedIntegerTypeId(state: SemaState, typeId: HirTypeId) -> Bool {
+    if typeId == noHirType || typeId >= state.hir.types.len() {
+        return false
+    }
+    let ty = state.hir.types.at(typeId)
+    if ty.kind != HirTypeKind.Primitive {
+        return false
+    }
+    return ty.primitive == .I8 || ty.primitive == .I16 || ty.primitive == .I32 ||
+        ty.primitive == .I64 || ty.primitive == .I128 || ty.primitive == .ISize
+}
+
+fun indexBoundsProven(
+    state: SemaState,
+    ctx: BodyContext,
+    arena: AstArena,
+    index: IndexExpr,
+    indexResult: ExprResult,
+    objectType: HirTypeId,
+) -> Bool {
+    let indexText = contractTermText(arena, index.index)
+    if indexText.len() == 0 {
+        return false
+    }
+    let assumptions = collectCtxAssumptions(state, ctx)
+    if assumptions.len() == 0 {
+        return false
+    }
+    var upperRhs = String.empty()
+    if objectType != noHirType && objectType < state.hir.types.len() {
+        let objectTy = state.hir.types.at(objectType)
+        if objectTy.kind == HirTypeKind.Array {
+            var valueText = String.withCapacity(24)
+            valueText.pushFormat(objectTy.arrayLength)
+            upperRhs = move valueText
+        } else {
+            let objectTerm = contractTermText(arena, index.object)
+            if objectTerm.len() > 0 {
+                var valueText = String.withCapacity(objectTerm.len() + 6)
+                valueText.push(objectTerm.view())
+                valueText.push(".len()")
+                upperRhs = move valueText
+            }
+        }
+    }
+    if upperRhs.len() == 0 {
+        return false
+    }
+    let upperGoal = ContractFact {
+        lhs: String.from(indexText.view()),
+        op: 2,
+        rhs: move upperRhs,
+    }
+    if !factEntailed(assumptions, upperGoal) {
+        return false
+    }
+    if isSignedIntegerTypeId(state, indexResult.typeId) {
+        let lowerGoal = ContractFact {
+            lhs: String.from(indexText.view()),
+            op: 5,
+            rhs: String.from("0"),
+        }
+        if !factEntailed(assumptions, lowerGoal) {
+            return false
+        }
+    }
+    return true
+}
+
 fun lowerIndexExpr(
     mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
     index: IndexExpr, span: Span,
@@ -852,7 +924,8 @@ fun lowerIndexExpr(
         typeKindOf(state, indexResult.typeId) != .Error {
         semaError(mut state, .TypeMismatch, "index must have an integer type", "type", span)
     } else if tableKeyType == noHirType &&
-        !isInBoundsArrayLiteralIndex(state, objectType, indexResult.exprId) {
+        !isInBoundsArrayLiteralIndex(state, objectType, indexResult.exprId) &&
+        !indexBoundsProven(state, ctx, arena, index, indexResult, objectType) {
         ctxAddDirectEffect(mut ctx, effectMayPanic, span)
     }
     var hirExpr = emptyHirExpr(noHirExpr, span, elementType, .Index)
@@ -3671,6 +3744,25 @@ fun lowerDirectFunctionCall(
             }
         }
         argIds.push(argResult.exprId)
+    }
+    let callerInBuiltin = state.currentModuleId < package.modules.len() &&
+        package.modules.at(state.currentModuleId).builtin
+    let callerNoPanic = ctx.fnId < state.fnMetas.len() &&
+        hasAnnotationKind(state.fnMetas.at(ctx.fnId).annotations, .NoPanic)
+    if !callerInBuiltin && callerNoPanic && hasAnnotationKind(meta.annotations, .Requires) {
+        var argTerms = Vec::<String>.withCapacity(argNodes.len())
+        for i in 0..argNodes.len() {
+            argTerms.push(contractTermText(arena, argNodes.at(i)))
+        }
+        if !semaRequiresEntailed(state, ctx, meta, "", argTerms) {
+            semaError(
+                mut state,
+                .ContractViolation,
+                "call may violate @Requires precondition",
+                "contract",
+                span,
+            )
+        }
     }
     ctx.callBorrows.truncate(callStart)
     var returnType = substituteType(mut state, meta.returnType, bindings)
@@ -7075,6 +7167,40 @@ fun lowerForStatement(
             iterableResult.borrowParamIndex, iterableResult.borrowFieldPath)
         appendBorrowSources(mut ctx.exclusiveLoopSources, iterableResult.otherBorrowSources)
     }
+    let savedCondFacts = snapshotCondFacts(ctx)
+    if rangeLoop {
+        let loopPattern = arena.pattern(forStatement.pattern)
+        match loopPattern.kind {
+            .Binding(ident) => {
+                let varName = ident.name.view()
+                let rangeExpr = arena.expr(forStatement.iterable)
+                match rangeExpr.kind {
+                    .Binary(rangeBinary) => {
+                        let startText = contractTermText(arena, rangeBinary.left)
+                        let endText = contractTermText(arena, rangeBinary.right)
+                        if startText.len() > 0 && endText.len() > 0 {
+                            var lowerText = String.withCapacity(varName.len() + startText.len() + 5)
+                            lowerText.push(varName)
+                            lowerText.push(" >= ")
+                            lowerText.push(startText.view())
+                            addConditionTextFact(mut ctx, lowerText.view(), varName, "loop-range", span)
+                            var upperText = String.withCapacity(varName.len() + endText.len() + 5)
+                            upperText.push(varName)
+                            if rangeBinary.op == BinaryOperator.RangeInclusive {
+                                upperText.push(" <= ")
+                            } else {
+                                upperText.push(" < ")
+                            }
+                            upperText.push(endText.view())
+                            addConditionTextFact(mut ctx, upperText.view(), varName, "loop-range", span)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
     let bodyResult = lowerBlockToResult(
         mut state,
         package,
@@ -7083,6 +7209,7 @@ fun lowerForStatement(
         forStatement.body,
         noHirType,
     )
+    ctx.condFacts = move savedCondFacts
     ctx.exclusiveLoopSources.truncate(exclusiveStart)
     ctx.callBorrows.truncate(sharedStart)
     ctxPopScope(mut ctx)
