@@ -8,8 +8,10 @@ use std.io.println
 use std.fs.{FileKind, createDirAll, readDir, readToString, removeDirAll, writeText}
 use std.process.Command
 use zeno.behavior.{
-    BehaviorDiff, BehaviorExample, BehaviorFailure, classifyTestFailure, collectBehaviorExamples,
-    diffBehavior, evidenceLimits, failureExcerpt, protectedModuleSource,
+    BehaviorDiff, BehaviorDifferential, BehaviorExample, BehaviorFailure, BehaviorProbe,
+    BehaviorProbeResult, classifyTestFailure, collectBehaviorExamples,
+    collectDifferentialProbes, collectTopLevelFunctionSources, diffBehavior, evidenceLimits,
+    extractProbeValue, failureExcerpt, insertStdIoImport, protectedModuleSource,
 }
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable,
@@ -27,7 +29,7 @@ use zeno.hir.{
 }
 use zeno.manifest.zeroSpan
 use zeno.resolve.resolvePackage
-use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForInput}
+use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForInput, snapshotIdForInputWithOverlays}
 use zeno.sema.checkAndLowerPackage
 use zeno.sema.contracts.{ContractCompatFinding, collectConstSubstFromHir, collectContractFindings}
 use zeno.driver.dependencyGraph.{normalizePathText, pathJoin}
@@ -1139,6 +1141,7 @@ fun appendBehaviorReportJson(
     executed: Text,
     unknowns: Vec<String>,
     limits: Vec<String>,
+    differential: DifferentialOutput,
 ) {
     out.beginObject()
     out.putBool("ok", diff.ok)
@@ -1195,6 +1198,18 @@ fun appendBehaviorReportJson(
     out.endArray()
     out.putStringArray("examplesRemoved", diff.examplesRemoved)
     out.putStringArray("examplesAdded", diff.examplesAdded)
+    out.field("dependencyChanges")
+    out.beginArray()
+    for i in 0..diff.dependencyChanges.len() {
+        let item = diff.dependencyChanges.at(i)
+        out.beginObject()
+        out.putString("example", item.exampleSymbol.view())
+        out.putString("name", item.name.view())
+        out.putString("before", item.before.view())
+        out.putString("after", item.after.view())
+        out.endObject()
+    }
+    out.endArray()
     out.field("failures")
     out.beginArray()
     for i in 0..failures.len() {
@@ -1233,6 +1248,8 @@ fun appendBehaviorReportJson(
     out.endArray()
     out.putStringArray("evidenceLimits", limits)
     out.putStringArray("unknowns", unknowns)
+    out.field("differential")
+    appendDifferentialJson(mut out, differential)
     out.endObject()
 }
 
@@ -1498,6 +1515,306 @@ fun runAffectedTests(
     return allPassed
 }
 
+struct DifferentialOutput {
+    executed: String
+    checked: USize
+    inputsChecked: USize
+    differences: Vec<BehaviorDifferential>
+    results: Vec<BehaviorProbeResult>
+    boundaries: Vec<String>
+}
+
+fun emptyDifferentialOutput() -> DifferentialOutput {
+    return DifferentialOutput {
+        executed: String.from("not_run"),
+        checked: 0,
+        inputsChecked: 0,
+        differences: Vec::<BehaviorDifferential>.withCapacity(2),
+        results: Vec::<BehaviorProbeResult>.withCapacity(2),
+        boundaries: Vec::<String>.withCapacity(2),
+    }
+}
+
+fun appendDifferentialJson(mut out: JsonTextWriter, output: DifferentialOutput) {
+    out.beginObject()
+    out.putString("executed", output.executed.view())
+    out.putBool("ok", output.differences.len() == 0)
+    out.putU64("checked", output.checked as U64)
+    out.putU64("inputsChecked", output.inputsChecked as U64)
+    out.field("probes")
+    out.beginArray()
+    for i in 0..output.results.len() {
+        let item = output.results.at(i)
+        out.beginObject()
+        out.putString("function", item.function.view())
+        out.putString("example", item.exampleName.view())
+        out.putString("module", item.modulePath.view())
+        out.putU64("inputs", item.inputCount as U64)
+        out.putString("status", item.status.view())
+        out.putString("detail", item.detail.view())
+        out.endObject()
+    }
+    out.endArray()
+    out.field("differences")
+    out.beginArray()
+    for i in 0..output.differences.len() {
+        let item = output.differences.at(i)
+        out.beginObject()
+        out.putString("function", item.function.view())
+        out.putString("input", item.input.view())
+        out.putString("before", item.before.view())
+        out.putString("after", item.after.view())
+        out.putString("kind", item.kind.view())
+        out.putString("detail", item.detail.view())
+        out.endObject()
+    }
+    out.endArray()
+    out.putStringArray("boundaries", output.boundaries)
+    out.endObject()
+}
+
+fun runDifferentialProbes(
+    probes: Vec<BehaviorProbe>,
+    options: CliOptions,
+    snapshots: Vec<SourceOverlay>,
+    protectedOverlays: Vec<SourceOverlay>,
+    probeOverlays: Vec<SourceOverlay>,
+    candidateSnapshotId: Text,
+    candidateHasErrors: Bool,
+) -> DifferentialOutput {
+    var output = emptyDifferentialOutput()
+    if probes.len() == 0 {
+        return move output
+    }
+    if !options.runAffected || candidateHasErrors || options.programPath.len() == 0 {
+        for i in 0..probes.len() {
+            let probe = probes.at(i)
+            output.results.push(BehaviorProbeResult {
+                function: String.from(probe.function.view()),
+                exampleName: String.from(probe.exampleName.view()),
+                modulePath: String.from(probe.modulePath.view()),
+                inputCount: probe.inputCalls.len(),
+                status: String.from("not_run"),
+                detail: String.from("runAffected is not available or candidate checks failed"),
+            })
+        }
+        return move output
+    }
+    var workspace = String.from("out/preview-tmp/")
+    workspace.push(candidateSnapshotId)
+    workspace.push("-diff")
+    let _ = removeDirAll(workspace.view())
+    let rootDir = projectRootDir(options)
+    var treeRoot = String.from(workspace.view())
+    treeRoot.push("/pkg")
+    var ready = false
+    if isSingleSourceFile(options.input.view()) {
+        let created = createDirAll(workspace.view())
+        if created is Ok(_) {
+            let fileName = relativePathForOverlay(options.input.view(), rootDir.view())
+            let target = pathJoin(workspace.view(), fileName.view())
+            let content = match readTextFile(options.input.view()) {
+                Some(text) => move text
+                None => String.empty(),
+            }
+            let written = writeText(target.view(), content.view())
+            if written is Ok(_) {
+                treeRoot = String.from(workspace.view())
+                ready = true
+            }
+        }
+    } else {
+        if copyPackageTree(options.input.view(), treeRoot.view()) {
+            ready = true
+        }
+    }
+    if ready {
+        for i in 0..snapshots.len() {
+            if !writeOverlayToTree(treeRoot.view(), snapshots.at(i), rootDir.view()) {
+                ready = false
+                break
+            }
+        }
+    }
+    if ready {
+        for i in 0..protectedOverlays.len() {
+            if !writeOverlayToTree(treeRoot.view(), protectedOverlays.at(i), rootDir.view()) {
+                ready = false
+                break
+            }
+        }
+    }
+    if ready {
+        for i in 0..probeOverlays.len() {
+            if !writeOverlayToTree(treeRoot.view(), probeOverlays.at(i), rootDir.view()) {
+                ready = false
+                break
+            }
+        }
+    }
+    if !ready {
+        for i in 0..probes.len() {
+            let probe = probes.at(i)
+            output.results.push(BehaviorProbeResult {
+                function: String.from(probe.function.view()),
+                exampleName: String.from(probe.exampleName.view()),
+                modulePath: String.from(probe.modulePath.view()),
+                inputCount: probe.inputCalls.len(),
+                status: String.from("not_run"),
+                detail: String.from("cannot prepare isolated candidate workspace"),
+            })
+        }
+        let _ = removeDirAll(workspace.view())
+        return move output
+    }
+    var cacheDir = String.from(workspace.view())
+    cacheDir.push("/cache")
+    var ranAny = false
+    for pi in 0..probes.len() {
+        let probe = probes.at(pi)
+        var fullName = String.from(probe.modulePath.view())
+        fullName.pushChar('.')
+        fullName.push(probe.exampleName.view())
+        var command = Command.new(options.programPath.view())
+        command.arg("test")
+        command.arg(treeRoot.view())
+        command.arg("--filter")
+        command.arg(fullName.view())
+        command.arg("--cache-dir")
+        command.arg(cacheDir.view())
+        match command.output() {
+            Ok(probeOutput) => {
+                if probeOutput.status.success() {
+                    ranAny = true
+                    output.checked += 1
+                    output.inputsChecked += probe.inputCalls.len()
+                    output.results.push(BehaviorProbeResult {
+                        function: String.from(probe.function.view()),
+                        exampleName: String.from(probe.exampleName.view()),
+                        modulePath: String.from(probe.modulePath.view()),
+                        inputCount: probe.inputCalls.len(),
+                        status: String.from("passed"),
+                        detail: String.empty(),
+                    })
+                    continue
+                }
+                var outputText = decodeOutputText(probeOutput.stderr.view())
+                let stdoutText = decodeOutputText(probeOutput.stdout.view())
+                if stdoutText.len() > 0 {
+                    outputText.pushChar('\n')
+                    outputText.push(stdoutText.view())
+                }
+                var detected = false
+                var compared: USize = 0
+                var baselineStopped = false
+                for ii in 0..probe.inputCalls.len() {
+                    let beforeOpt = extractProbeValue(outputText.view(), pi, ii, "B")
+                    let afterOpt = extractProbeValue(outputText.view(), pi, ii, "C")
+                    match beforeOpt {
+                        Some(beforeValue) => {
+                            match afterOpt {
+                                Some(afterValue) => {
+                                    compared += 1
+                                    if beforeValue.view() != afterValue.view() {
+                                        output.differences.push(BehaviorDifferential {
+                                            function: String.from(probe.function.view()),
+                                            input: String.from(probe.inputCalls.at(ii).view()),
+                                            before: String.from(beforeValue.view()),
+                                            after: String.from(afterValue.view()),
+                                            kind: String.from("value_changed"),
+                                            detail: String.from("generated input distinguishes baseline and candidate; existing examples did not determine which result is required"),
+                                        })
+                                        detected = true
+                                    }
+                                }
+                                None => {
+                                    output.differences.push(BehaviorDifferential {
+                                        function: String.from(probe.function.view()),
+                                        input: String.from(probe.inputCalls.at(ii).view()),
+                                        before: String.from(beforeValue.view()),
+                                        after: String.from("panic"),
+                                        kind: String.from("candidate_panic"),
+                                        detail: failureExcerpt(outputText.view()),
+                                    })
+                                    detected = true
+                                    break
+                                }
+                            }
+                        }
+                        None => {
+                            baselineStopped = true
+                            break
+                        }
+                    }
+                }
+                output.checked += 1
+                output.inputsChecked += compared
+                ranAny = true
+                if detected {
+                    output.results.push(BehaviorProbeResult {
+                        function: String.from(probe.function.view()),
+                        exampleName: String.from(probe.exampleName.view()),
+                        modulePath: String.from(probe.modulePath.view()),
+                        inputCount: probe.inputCalls.len(),
+                        status: String.from("different"),
+                        detail: failureExcerpt(outputText.view()),
+                    })
+                } else if baselineStopped || compared == 0 {
+                    output.results.push(BehaviorProbeResult {
+                        function: String.from(probe.function.view()),
+                        exampleName: String.from(probe.exampleName.view()),
+                        modulePath: String.from(probe.modulePath.view()),
+                        inputCount: probe.inputCalls.len(),
+                        status: String.from("skipped"),
+                        detail: failureExcerpt(outputText.view()),
+                    })
+                    var boundary = String.from("differential probe for ")
+                    boundary.push(probe.function.view())
+                    boundary.push(" could not compare generated inputs: ")
+                    boundary.push(failureExcerpt(outputText.view()).view())
+                    output.boundaries.push(move boundary)
+                } else {
+                    output.results.push(BehaviorProbeResult {
+                        function: String.from(probe.function.view()),
+                        exampleName: String.from(probe.exampleName.view()),
+                        modulePath: String.from(probe.modulePath.view()),
+                        inputCount: probe.inputCalls.len(),
+                        status: String.from("skipped"),
+                        detail: failureExcerpt(outputText.view()),
+                    })
+                    var boundary = String.from("differential probe for ")
+                    boundary.push(probe.function.view())
+                    boundary.push(" failed without a parsed value difference: ")
+                    boundary.push(failureExcerpt(outputText.view()).view())
+                    output.boundaries.push(move boundary)
+                }
+            }
+            Err(_) => {
+                output.results.push(BehaviorProbeResult {
+                    function: String.from(probe.function.view()),
+                    exampleName: String.from(probe.exampleName.view()),
+                    modulePath: String.from(probe.modulePath.view()),
+                    inputCount: probe.inputCalls.len(),
+                    status: String.from("not_run"),
+                    detail: String.from("cannot start candidate test runner"),
+                })
+            }
+        }
+    }
+    let _ = removeDirAll(workspace.view())
+    if output.differences.len() > 0 {
+        output.executed = String.from("different")
+    } else if ranAny {
+        output.executed = String.from("passed")
+    }
+    if output.differences.len() > 0 {
+        var boundary = String.from("differential probes cover changed @Pure functions with primitive or Text parameters up to arity 2 and no intra-module helper dependencies; equal outputs do not prove equivalence")
+        output.boundaries.push(move boundary)
+        output.boundaries.push(String.from("generated inputs are deterministic boundary samples; a reported difference may be an intended specification change"))
+    }
+    return move output
+}
+
 pub fun runPreviewCommand(options: CliOptions) -> I32 {
     if !options.hasInput {
         return usageError("preview requires an input path")
@@ -1657,7 +1974,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     }
     var candPackage = move candResolved.package
     let candFiles = cloneFileTable(candPackage.files)
-    let candSnapshotId = snapshotIdForInput(candPackage, options)
+    let candSnapshotId = snapshotIdForInputWithOverlays(candPackage, options, applyResult.overlays)
     // Determine changed module paths from source hashes.
     var changedModulePaths = Vec::<String>.withCapacity(4)
     for i in 0..baseModules.len() {
@@ -1680,6 +1997,9 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     appendDiagnostics(mut candDiagnostics, candSema.diagnostics)
     let candBehavior = collectBehaviorExamples(mut candPackage)
     let behaviorDiff = diffBehavior(baseBehavior, candBehavior)
+    let baseFunctions = collectTopLevelFunctionSources(mut basePackage)
+    let candFunctions = collectTopLevelFunctionSources(mut candPackage)
+    let differentialProbes = collectDifferentialProbes(baseFunctions, candFunctions)
     var protectedOverlays = Vec::<SourceOverlay>.withCapacity(4)
     for mi in 0..candPackage.modules.len() {
         let module = candPackage.modules.at(mi)
@@ -1687,12 +2007,41 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
             continue
         }
         let protectedText = protectedModuleSource(
-            baseBehavior, candBehavior, module.modulePath.view(), module.sourceText.view(),
+            baseBehavior, candBehavior, baseFunctions, candFunctions,
+            module.modulePath.view(), module.sourceText.view(),
         )
         if protectedText.view() != module.sourceText.view() {
             protectedOverlays.push(SourceOverlay {
                 path: String.from(candFiles.path(module.fileId)),
                 text: move protectedText,
+            })
+        }
+    }
+    var probeOverlays = Vec::<SourceOverlay>.withCapacity(4)
+    if differentialProbes.len() > 0 {
+        for mi in 0..candPackage.modules.len() {
+            let module = candPackage.modules.at(mi)
+            if module.builtin {
+                continue
+            }
+            var moduleProbes = String.withCapacity(128)
+            for pi in 0..differentialProbes.len() {
+                if differentialProbes.at(pi).modulePath.view() == module.modulePath.view() {
+                    moduleProbes.push(differentialProbes.at(pi).block.view())
+                }
+            }
+            if moduleProbes.len() == 0 {
+                continue
+            }
+            let protectedText = protectedModuleSource(
+                baseBehavior, candBehavior, baseFunctions, candFunctions,
+                module.modulePath.view(), module.sourceText.view(),
+            )
+            var probeSource = insertStdIoImport(protectedText.view())
+            probeSource.push(moduleProbes.view())
+            probeOverlays.push(SourceOverlay {
+                path: String.from(candFiles.path(module.fileId)),
+                text: move probeSource,
             })
         }
     }
@@ -1760,6 +2109,14 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         mut impact, options, applyResult.overlays, protectedOverlays,
         candSnapshotId.view(), hasErrorDiagnostic(candDiagnostics),
     )
+    let differentialOutput = runDifferentialProbes(
+        differentialProbes, options, applyResult.overlays, protectedOverlays, probeOverlays,
+        candSnapshotId.view(), hasErrorDiagnostic(candDiagnostics),
+    )
+    let differentialOk = differentialOutput.differences.len() == 0
+    if !differentialOk {
+        impact.unknowns.push(String.from("candidate differs from baseline on generated differential inputs; decide whether this specification change is intended"))
+    }
     var behaviorFailures = Vec::<BehaviorFailure>.withCapacity(4)
     for i in 0..impact.tests.len() {
         let testItem = impact.tests.at(i)
@@ -1847,7 +2204,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
             behaviorExecuted = String.from("passed")
         }
     }
-    let finalOk = candOk && affectedTestsPassed && behaviorDiff.ok && contractsCompatible
+    let finalOk = candOk && affectedTestsPassed && behaviorDiff.ok && contractsCompatible && differentialOk
     if !affectedTestsPassed {
         impact.unknowns.push(String.from("one or more affected examples failed in the candidate snapshot"))
     }
@@ -1874,7 +2231,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         out.field("behavior")
         appendBehaviorReportJson(
             mut out, behaviorDiff, behaviorFailures, candDiagnostics, candFiles,
-            behaviorExecuted.view(), behaviorUnknowns, behaviorLimits,
+            behaviorExecuted.view(), behaviorUnknowns, behaviorLimits, differentialOutput,
         )
         out.field("contractCompatibility")
         appendContractCompatibilityJson(mut out, contractFindings)
@@ -1909,6 +2266,10 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         out.field("behavior")
         out.beginObject()
         out.putBool("ok", behaviorDiff.ok)
+        out.endObject()
+        out.field("differential")
+        out.beginObject()
+        out.putBool("ok", differentialOk)
         out.endObject()
         out.field("contracts")
         out.beginObject()
@@ -1972,6 +2333,21 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
             line.push(behaviorFailures.at(i).kind.view())
             line.push("] ")
             line.push(behaviorFailures.at(i).detail.view())
+            println(line.view())
+        }
+        for i in 0..differentialOutput.differences.len() {
+            let item = differentialOutput.differences.at(i)
+            var line = String.from("differential: ")
+            line.push(item.function.view())
+            line.pushChar(' ')
+            line.push(item.input.view())
+            line.push(" baseline=")
+            line.push(item.before.view())
+            line.push(" candidate=")
+            line.push(item.after.view())
+            line.push(" [")
+            line.push(item.kind.view())
+            line.pushChar(']')
             println(line.view())
         }
     }

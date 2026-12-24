@@ -1150,6 +1150,15 @@ def run_protocol_case(
                     reasons.append(
                         f"{label}: {field_path}={actual!r}，期望与已捕获 {capture_name}={captured[capture_name]!r} 一致"
                     )
+            for field_path, capture_name in step.get("notSameAsCaptured", {}).items():
+                if capture_name not in captured:
+                    reasons.append(f"{label}: 尚未捕获 {capture_name!r}")
+                    continue
+                actual = json_field_path(value, field_path)
+                if actual == captured[capture_name]:
+                    reasons.append(
+                        f"{label}: {field_path}={actual!r}，期望不同于已捕获 {capture_name}={captured[capture_name]!r}"
+                    )
             check_protocol_expectations(value, step, reasons, label)
             for capture_name, field_path in step.get("capture", {}).items():
                 captured[capture_name] = json_field_path(value, field_path)

@@ -40,7 +40,7 @@ use zeno.sema.call.{
     isExplicitMoveArg, isLocalNameArg, recordCallEffects
 }
 use zeno.sema.contractFacts.{ContractFact, contractTermText, factEntailed}
-use zeno.sema.contracts.{collectCtxAssumptions, semaRequiresEntailed}
+use zeno.sema.contracts.{collectCallConditionFactTexts, collectCtxAssumptions, semaRequiresEntailed, semaRequiresStatus}
 use zeno.sema.effectBounds.{
     applySlotPostconditions, callPreservesSlotFacts, canRefineSlotMatch, checkedMapFindReceiver, checkSlotPrecondition,
     directSlotLocal, enterSlotMatch, isBuiltinMap,
@@ -3749,12 +3749,13 @@ fun lowerDirectFunctionCall(
         package.modules.at(state.currentModuleId).builtin
     let callerNoPanic = ctx.fnId < state.fnMetas.len() &&
         hasAnnotationKind(state.fnMetas.at(ctx.fnId).annotations, .NoPanic)
-    if !callerInBuiltin && callerNoPanic && hasAnnotationKind(meta.annotations, .Requires) {
+    if !callerInBuiltin && hasAnnotationKind(meta.annotations, .Requires) {
         var argTerms = Vec::<String>.withCapacity(argNodes.len())
         for i in 0..argNodes.len() {
             argTerms.push(contractTermText(arena, argNodes.at(i)))
         }
-        if !semaRequiresEntailed(state, ctx, meta, "", argTerms) {
+        let obligationStatus = semaRequiresStatus(state, ctx, meta, "", argTerms)
+        if obligationStatus == 1 || (callerNoPanic && obligationStatus == 2) {
             semaError(
                 mut state,
                 .ContractViolation,
@@ -3824,6 +3825,7 @@ fun lowerMethodCallWithInfo(
     mut ctx: BodyContext,
     methodIndex: USize,
     hasReceiver: Bool,
+    receiverTerm: Text,
     receiverResult: ExprResult,
     argNodes: Vec<NodeId>,
     explicitTypes: Vec<HirTypeId>,
@@ -4092,6 +4094,32 @@ fun lowerMethodCallWithInfo(
             }
         }
         argIds.push(argResult.exprId)
+    }
+    let callerInBuiltin = state.currentModuleId < package.modules.len() &&
+        package.modules.at(state.currentModuleId).builtin
+    let callerNoPanic = ctx.fnId < state.fnMetas.len() &&
+        hasAnnotationKind(state.fnMetas.at(ctx.fnId).annotations, .NoPanic)
+    if !callerInBuiltin && hasAnnotationKind(meta.annotations, .Requires) {
+        var argTerms = Vec::<String>.withCapacity(argNodes.len())
+        for i in 0..argNodes.len() {
+            argTerms.push(contractTermText(arena, argNodes.at(i)))
+        }
+        var receiverText = String.empty()
+        if hasReceiver && receiverTerm.len() > 0 {
+            receiverText = String.from(receiverTerm)
+        }
+        let obligationStatus = semaRequiresStatus(
+            state, ctx, meta, receiverText.view(), argTerms,
+        )
+        if obligationStatus == 1 || (callerNoPanic && obligationStatus == 2) {
+            semaError(
+                mut state,
+                .ContractViolation,
+                "call may violate @Requires precondition",
+                "contract",
+                span,
+            )
+        }
     }
     let preCallSlots = snapshotSlotFacts(ctx)
     checkSlotPrecondition(
@@ -4795,6 +4823,7 @@ fun lowerQualifiedCallWithCalleeAndGenerics(
                         mut ctx,
                         methodIndex,
                         false,
+                        "",
                         noReceiver,
                         argNodes,
                         callExplicitTypes,
@@ -4911,6 +4940,7 @@ fun lowerQualifiedCallWithCalleeAndGenerics(
     }
     match methodFound {
         Some(methodIndex) => {
+            var receiverTermText = contractTermText(arena, field.object)
             return lowerMethodCallWithInfo(
                 mut state,
                 package,
@@ -4918,6 +4948,7 @@ fun lowerQualifiedCallWithCalleeAndGenerics(
                 mut ctx,
                 methodIndex,
                 true,
+                receiverTermText.view(),
                 receiverResult,
                 argNodes,
                 explicitTypes,
@@ -5318,6 +5349,66 @@ fun finishIfExpr(
     }
     return move result
 }
+fun addCallConditionFacts(
+    state: SemaState,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    condNode: NodeId,
+    condExprId: HirExprId,
+    truth: Bool,
+    rule: Text,
+) {
+    var node = condNode
+    var changed = true
+    while changed && node != noNode && node < arena.exprs.len() {
+        changed = false
+        match arena.exprs.at(node).kind {
+            .Paren(operand) => {
+                node = operand.operand
+                changed = true
+            }
+            _ => {}
+        }
+    }
+    if node == noNode || node >= arena.exprs.len() {
+        return
+    }
+    let expression = arena.expr(node)
+    match expression.kind {
+        .Call(call) => {
+            if condExprId >= state.hir.exprs.len() {
+                return
+            }
+            let hirExpr = state.hir.expr(condExprId)
+            if hirExpr.kind != HirExprKind.Call || hirExpr.fnId == noHirFn ||
+                hirExpr.fnId >= state.fnMetas.len() {
+                return
+            }
+            let meta = state.fnMetas.at(hirExpr.fnId)
+            var receiverTerm = String.empty()
+            let calleeExpr = arena.expr(call.callee)
+            match calleeExpr.kind {
+                .Field(field) => {
+                    receiverTerm = contractTermText(arena, field.object)
+                }
+                _ => {}
+            }
+            var argTerms = Vec::<String>.withCapacity(call.arguments.len())
+            for ai in 0..call.arguments.len() {
+                let term = contractTermText(arena, call.arguments.at(ai))
+                argTerms.push(move term)
+            }
+            let derived = collectCallConditionFactTexts(
+                state, ctx, meta, receiverTerm.view(), argTerms, truth,
+            )
+            for di in 0..derived.len() {
+                addConditionTextFact(mut ctx, derived.at(di).view(), "", rule, expression.span)
+            }
+        }
+        _ => {}
+    }
+}
+
 fun lowerIfExpr(
     mut state: SemaState,
     package: ResolvedPackage,
@@ -5354,6 +5445,9 @@ fun lowerIfExpr(
                 let beforeQueryFacts = snapshotCondFacts(ctx)
                 refineSlotCondition(state, package, mut ctx, condResult.exprId, true)
                 addConditionFacts(mut ctx, arena, ifExpr.condition, true, "branch")
+                addCallConditionFacts(
+                    state, arena, mut ctx, ifExpr.condition, condResult.exprId, true, "branch",
+                )
                 ctxPushScope(mut ctx)
                 let thenResult = lowerBlockToResult(
                     mut state,
@@ -5371,6 +5465,9 @@ fun lowerIfExpr(
                 ctx.condFacts = copyCondFacts(beforeQueryFacts)
                 refineSlotCondition(state, package, mut ctx, condResult.exprId, false)
                 addConditionFacts(mut ctx, arena, ifExpr.condition, false, "branch")
+                addCallConditionFacts(
+                    state, arena, mut ctx, ifExpr.condition, condResult.exprId, false, "branch",
+                )
                 let thenDiverges = isNeverType(state, thenResult.typeId)
                 var elseExpected = branchExpected
                 if elseExpected != noHirType && typeKindOf(state, elseExpected) == HirTypeKind.Inferred && !thenDiverges {
@@ -7002,7 +7099,7 @@ fun lowerForStatement(
         match resolveMethodForType(mut state, package, iterableResult.typeId, "intoIter") {
             Some(method) => {
                 iterableResult = lowerMethodCallWithInfo(mut state, package, arena, mut ctx, method, true,
-                    iterableResult, Vec::<NodeId>.empty(), Vec::<HirTypeId>.empty(), span, noHirType)
+                    "", iterableResult, Vec::<NodeId>.empty(), Vec::<HirTypeId>.empty(), span, noHirType)
             }
             None => {}
         }
