@@ -41,6 +41,7 @@
 - `Map.tryInsert` 和 `Set.tryInsert` 成功时返回普通插入的结果，内存不足或超过容量上限时返回 `AllocError` 和原始的键值对或元素。失败保留原有条目与有效的 `MapSlot`，已完成的预留可以保留。替换已有键或拒绝重复元素不分配存储。
 - `Map` 和 `Set` 用 `Eq.eq` 判定同类型的键是否相等；相等的键必须有相同的哈希值。异类型查找使用查询键的 `KeyView.matches`。
 - `Map.shrinkToFit` 和 `Set.shrinkToFit` 同时收紧稠密数组与哈希索引；空表会把所有存储归还给分配器，非空表可能需要先申请较小的替换块。已归还的空间能否立即复用取决于分配器。
+- `OrderedMap` 的查找和插入平均 O(1)，更新已有键保留原插入位置；`remove`/`removeAt` 为保持顺序为 O(n)。`VecDeque` 两端 push/pop 为 O(1) 摊销，`at`/`atMut`/`replaceAt` 按逻辑下标访问；`BitVec` 在下标越界写入时自动增长，`BitSet` 是不可分配的 64 位内联集合。
 - `Map.tryShrinkToFit` 和 `Set.tryShrinkToFit` 在分配失败时返回 `AllocError`，已有条目仍可查询；部分存储可能已经收缩。
 - `Box.newIn` 使用传入的分配器，`Box.tryNewIn` 将分配失败作为 `AllocError` 返回。析构先销毁内部值，再释放存储；`Box.intoInner` 只释放存储，把内部值交给调用方。
 - `Shared.newIn` 和 `Shared.tryNewIn` 使用传入的分配器，把引用计数和内部值放在同一块存储中；只在最后一个持有者离开时析构内部值并归还存储。分配失败时，`tryNewIn` 返回 `AllocError` 并清理传入的值。
@@ -64,17 +65,20 @@
 | --- | --- | --- | --- |
 | `core` | `mem` | `sizeOf`/`alignOf`/`offsetOf`、`swap`、`replace`、`Interior<T>` | 在不留空洞的前提下移出字段、底层布局计算 |
 | `core` | `slice` / `char` | `Text` UTF-8 校验与检索（`fromUtf8`/`find`/`trim`/`lines`/`split`/`chars`/`byteAt`）、`Char` ASCII 分类与编码、`parseI64`/`parseU64`/`parseU64Radix`/`parseF64`、`Slice.splitAt`、`MutSlice.sort`/`sortBy`/`copyFromSlice`、`Bytes` 16/32/64 位整型读取 | 词法分析、字面量解析、确定性诊断排序、二进制缓存解码 |
-| `core` | `hash` | `Sha256`、`Digest32` | 跨平台一致的 `Zeno.lock` / 源码指纹 / 共享缓存键 |
+| `core` | `hash` | `Sha256`、`Digest32`、具名非加密算法 `Fnv1a64`（流式 `update`/`updateText`/`finish` 与 `hash`/`hashText`）和 `Wyhash64`（标准 Wyhash 4.3 默认 secret） | 跨平台一致的 `Zeno.lock` / 源码指纹 / 哈希表与缓存键 |
+| `core` | `hex` / `base64` | 零分配 `hex.encode`/`decode`/`encodedLength`/`decodedLength`/`nibble` 与 `base64.encode`/`decode`/`encodedLength`/`decodedCapacity`；`HexError`/`Base64Error` 报告输出过小、非法长度、非法字符与填充 | 二进制缓存、协议文本、测试向量与命令行编码 |
 | `core` | `option` / `result` / `format` | `okOr`/`map`/`andThen`/`unwrapOr`/`ok`/`err`、`FormatSink`/`Format`/`Debug` | 错误传播、零中间分配输出 JSON 诊断与 LLVM IR |
 | `core` | `json` | `JsonNumber`（规范 `Int`/`Uint`/`Float`、最短往返浮点输出）、`JsonError`/`JsonPosition`、零分配 `JsonLexer`、`JsonSink`/`JsonWriter` 流式写入器与字符串/数字输出原语 | 无堆环境下的 JSON 校验、转义与流式输出 |
 | `alloc` | `vec` / `string` / `map` / `set` / `box` / `shared` | `Vec`（`at`/`atMut`/`get`/`append`/`sort`/`sortBy`/`clear`/`truncate`）、`Buffer`（`writeU16Le`/`writeU32Le`/`writeU64Le`）、`String`（`withCapacity`/`pushChar`/`pushFormat`/`fromUtf8`/`intoBytes`）、`Map`（`find`/`at`/`atMut`/`keyAt`/`slots`/`swapValues`/`get`）、`Set`（`contains`/`insert`/`remove`/`take`）、`Box`/`Shared` | AST/HIR/MIR 符号表、IR 文本拼装、二进制缓存序列化 |
+| `alloc` | `deque` / `orderedMap` / `bitSet` | `VecDeque<T, A = GlobalAllocator>`（环形双端队列，`pushBack`/`pushFront`/`popBack`/`popFront`/`at`/`atMut`/`replaceAt`/`clear`/`reserve`）、`OrderedMap<K, V, A = GlobalAllocator>`（保持插入顺序的哈希映射，零分配 `KeyView` 查找，`insert` 更新保留原位，`keyAt`/`valueAt`/`valueAtMut`/`remove`/`removeAt`）、定长 64 位 `BitSet` 与可增长 `BitVec<A>`（`set`/`clear`/`toggle`/`test`/`count`/`any`/`all`/`firstSet`/`lastSet`/`push`/`pop`/`resize`/`truncate`） | 确定性顺序映射、双端工作队列、位图集合与编译器/协议状态 |
 | `alloc` | `json` | `JsonValue<A>`、保序 `JsonObject<A>`/`JsonObjectView`（`Text` 零分配查找、延迟哈希索引）、`parseJson`/`parseJsonWith`/`parseJsonIn`/`parseJsonBytes`/`parseJsonPrefix`（`ParseOptions` 控制深度、重复键、数字越界与 BOM）、`toJsonString`/`toJsonStringWith`、面向内存 `String` 的 `JsonTextWriter<A>`（结构误用即 panic 的高层流式构建器，底层委托 `core.json.JsonWriter`）、`JsonEncode`/`JsonDecode`/`JsonDecoder` | 配置文件、协议与工具输出的通用 DOM 读写、类型化解码与保序内存 JSON 构建 |
 | `std` | `io` | 同步 `print`/`println`/`eprint`/`eprintln`（忽略写入错误）、`writeStdout`/`writeStderr`（直接写入文本并报告写入错误）、`Reader`/`Writer`、同步 `File`、`Stdin.readBlocking`（实现 `Reader`）、异步 `Stdin.read`（通过 `std.task.offload` 在当前执行器阻塞池执行宿主读并返回 buffer）、`IoError`（含 `UnexpectedEof`/`LineTooLong`） | 诊断和协议输出、文件流读写、读取终端或重定向的标准输入 |
 | `std` | `buffered` | 纯 Zeno `BufReader`（`fillBuf` 零拷贝、`consume`、`readExact`、带 `maxBytes` 上限的 UTF-8 `readLine`、`intoInner`）、`BufWriter`（批量写、`writeAll`、`flush`、`intoInner`）、`ByteCursor`（实现 `Reader`/`Writer`/`FormatSink` 的内存读写游标）、`copy` | 批量读写降低系统调用、网络协议解析与序列化的零 IO 单测 |
-| `std` | `fs` / `path` | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`、`createDirAll`/`rename`/`removeFile`/`exists`/`tryExists`/`metadata`/`canonicalize`/`readDir`（稳定字典序）、`PathBuf` | 源码与清单加载、模块路径规范化、`Zeno.lock`/`Zeno.api`/缓存原子发布 |
+| `std` | `fs` / `path` | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`、`createDirAll`/`rename`/`removeFile`/`exists`/`tryExists`/`metadata`/`canonicalize`/`readDir`（稳定字典序）、`walkDir`/`WalkDir`/`WalkEntry`（确定性深度优先遍历，不跟随符号链接）、`PathBuf` | 源码与清单加载、模块路径规范化、递归文件扫描、`Zeno.lock`/`Zeno.api`/缓存原子发布 |
+| `std` | `tmp` | `TempDir.create`/`createIn`/`path`/`close`（析构自动递归清理）、`createTempDir`/`createTempDirIn`；临时根依次读取 `TMPDIR`、`TEMP`、`TMP`，再回退当前目录；同名冲突自动追加序号 | 并发工具链、测试和临时工作目录 |
 | `std` | `env` / `process` | `env.args`/`tryArgs`/`var`/`tryVar`/`currentDir`；`tryArgs` 报告参数编码、读取或分配错误；`tryVar` 区分未设置、空值和查询错误；`process.exit`、`Command`（`arg`/`args`/`env`/`currentDir`/`status`/`output`）；`ProcessError` 区分无效输入、路径编码错误和宿主分配失败 | CLI 参数解析、环境变量配置、调用 `clang`/链接器与执行示例测试 |
 | `std` | `time` | `Duration`、`Instant`、`SystemTime`；`tryNow` 和 `Instant.tryElapsed` 区分读取错误和有效零值，`now`、`elapsed` 保留零值回退 | `--timings` 阶段计时、共享缓存 14 天过期淘汰 |
-| `std` | `thread` / `sync` / `task` | `Mutex`/`MutexGuard`、`Condvar`（`waitTimeout` 接收纳秒）、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`；`Thread.spawn`/`join`；`Executor`/`Scope`/`Task`/`spawn`/`offload`（双 worker 池、单次分配 `TaskCell`、无锁 worker 队列/工作窃取、idle 唤醒与首 poll 内联、节点级等待与安全 WakeSlot Waker、非泛型共享状态的无锁 Scope 完成队列、任务内当前调度器解析） | 同步、共享状态保护与异步任务调度 |
+| `std` | `thread` / `sync` / `task` | `Mutex`/`MutexGuard`、`Condvar`（`waitTimeout` 接收纳秒）、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`/`AtomicBool`/`AtomicU32`/`AtomicUsize`（顺序一致、无锁内联原子）；`Thread.spawn`/`join`；`Executor`/`Scope`/`Task`/`spawn`/`offload`（双 worker 池、单次分配 `TaskCell`、无锁 worker 队列/工作窃取、idle 唤醒与首 poll 内联、节点级等待与安全 WakeSlot Waker、非泛型共享状态的无锁 Scope 完成队列、任务内当前调度器解析） | 同步、共享状态保护与异步任务调度 |
 | `std` | `os` | `Handle.fromFile`、`closeChecked`、`closeBestEffort` | 转移文件句柄所有权；两种关闭方式都消费句柄 |
 | `std` | `json` | `JsonReader<R: Reader>`（有界缓冲、增量定界、支持 JSON Lines）、`readJson`/`readJsonWith`、`writeJson`/`writeJsonWith`、`JsonIoError` | 大文件、管道与协议流的流式 JSON 读写 |
 
@@ -119,6 +123,10 @@
 macOS 上，Zeno 的 `Command` 会协调并发启动，避免其他 `Command` 在内部管道尚未设置关闭继承标记时创建子进程。宿主应用若通过 C 接口自行并发创建子进程，需自行限制描述符继承。
 
 Windows 上，`Command.output()` 只向子进程传递捕获所需的 stdout、stderr 和可用的 stdin 句柄。它不会改变父进程 stdin 的继承标志，也不会把其他捕获命令的管道传给该子进程。宿主应用若自行并发创建子进程，也应限制句柄继承。
+
+`AtomicBool`、`AtomicU32` 与 `AtomicUsize` 是和 `Atomic<U64>` 同级的内建原子类型，分别占 1/4/8 字节并直接在内存上执行顺序一致原子操作；`AtomicBool` 使用单字节存储并对外保持 `Bool` 接口。所有原子类型都可用 `Shared` 跨线程共享，支持 `load`、`store`、`exchange`、`compareExchange`，整数类型另支持 `fetchAdd`/`fetchSub`，布尔类型支持 `fetchXor`。
+
+`TempDir` 采用 RAII：正常离开作用域时尽力递归删除目录，`close` 显式返回清理错误；`createIn` 允许指定父目录，`create` 使用宿主临时根。`walkDir` 返回按 `readDir` 字典序深度优先遍历的迭代器，每个 `WalkEntry` 带相对深度，符号链接作为条目返回但不继续进入。
 
 `std.task.isCancellationRequested()` 查询当前运行时任务的取消标记，普通线程中返回 `false`。查询通过线程局部当前任务指针 O(1) 读取任务原子状态，不分配内存也不加锁。`Executor.withWorkerCount`/`withWorkerCounts`/`run` 是唯一的同步入口与执行器构造方式；`std.task.spawn`/`offload` 在当前任务所属调度器上创建 `Task<T>`；`Task<T>` 实现 `Future<Result<T, TaskError>>` 并提供 `cancel`，析构时未完成任务会取消并收尾；`Scope<T>` 提供 `spawn`/`joinAll`/`next`/`cancelRemaining` 与作用域清理。所有 `async fun` 统一使用协程状态机并在首次 `poll` 执行函数体，`Stdin.read` 通过 `std.task.offload` 在当前执行器阻塞池异步执行宿主读。整体设计见 [并发与异步](CONCURRENCY.md)。诊断见 [CLI 契约](CLI_CONTRACT.md)。
 

@@ -23,7 +23,7 @@ pub fun count(move data: Buffer) -> Result<USize, ThreadError> {
 - `MutexGuard<T>` 自动投影内部 `T` 的字段和借用接收者的方法（`let` 绑定只读，`var` 绑定唯一可写），整体赋值或显式区分使用 `.value`。投影不转移载荷的所有权。`MutexGuard<T>` 是来源屏障：经 `guard` 派生的视图或借用只能锁住局部 `guard`，不能穿透继承 `Mutex`，因此无法逃出解锁边界。`MutexGuard<T>` 禁止跨越 `await` 挂起点（E0507），结构性保证禁止持锁挂起。
 - 使用 `Mutex.new`、`Mutex.tryNew` 和 `Atomic.new` 初始化同步对象；`MutexGuard` 只能由成功的加锁操作获得。这三种类型不能用结构体字面量构造。
 - `Mutex.new` 在宿主互斥量创建失败时终止程序；在受保护值的存储分配失败时，先释放已创建的宿主互斥量，再按根包配置的 OOM 策略处理。`Mutex.tryNew(move value)` 在任一阶段失败时返回 `Err(value)`，由调用方重新取得原值的所有权；成功时返回 `Ok(mutex)`。
-- `Atomic<U64>` 的 `load`、`store`、`fetchAdd`、`fetchSub`、`exchange` 和 `compareExchange` 都采用顺序一致性。读改写操作返回观察到的旧值；`compareExchange` 还返回比较是否成功。接口通过只读接收者操作内部状态，见 [内部可变性](SAFETY.md)。
+- `Atomic<U64>`、`AtomicBool`、`AtomicU32`、`AtomicUsize` 的 `load`、`store`、`exchange` 和 `compareExchange` 都采用顺序一致性；整数类型另支持 `fetchAdd`/`fetchSub`，`AtomicBool` 支持 `fetchXor`。读改写操作返回观察到的旧值；`compareExchange` 还返回比较是否成功。`AtomicBool` 使用单字节内联存储，`AtomicU32`/`AtomicUsize` 分别使用 4/8 字节，均可通过 `Shared` 跨线程共享。接口通过只读接收者操作内部状态，见 [内部可变性](SAFETY.md)。
 - `Once.call` 可能等待其他调用者完成初始化。`CFunction` 的签名不记录回调效果，因此调用保守地计入初始化器可能产生的 `Alloc`、`Panic` 和 `IO` 效果。
 - `Condvar.waitTimeout` 接收纳秒超时 `U64`，向宿主条件变量向上取整到毫秒；`std.sync` 不依赖 `std.time`，保持同步原语位于 `std.io`/`std.task` 之上的分层无环。
 - 同步操作计入 `Sync` 效果，经只读接收者修改内部状态计入 `State`。`@Pure` 禁止两者。可能等待的锁、`join`、`Executor.run` 和隐式同步收尾计入 `Block`，无法满足 `@NoBlock`。

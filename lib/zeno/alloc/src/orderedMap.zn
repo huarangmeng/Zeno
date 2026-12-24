@@ -1,0 +1,259 @@
+//! Insertion-ordered hash map [OrderedMap] with zero-allocation [KeyView] lookups.
+//!
+//! Lookup and insertion are O(1) average; removal is O(n) to preserve deterministic
+//! insertion order. Keys and values can be accessed by dense insertion index via
+//! [keyAt], [valueAt], and [valueAtMut].
+
+use core.alloc.{AllocError, Allocator, GlobalAllocator, Layout}
+use core.mem.replace
+use core.panic.oom
+use core.traits.{Hash, HashKey, KeyView}
+use alloc.vec.Vec
+
+const noSlot: USize = 18446744073709551615
+
+fun mixOrderedHash(value: U64) -> U64 {
+    var mixed = value
+    mixed = mixed ^ (mixed >> 30)
+    mixed = mixed *% 0xbf58476d1ce4e5b9
+    mixed = mixed ^ (mixed >> 27)
+    mixed = mixed *% 0x94d049bb133111eb
+    return mixed ^ (mixed >> 31)
+}
+
+/// Ordered hash map preserving insertion order.
+pub struct OrderedMap<K: HashKey, V, A: Allocator + Copy = GlobalAllocator> {
+    keys: Vec<K, A>,
+    values: Vec<V, A>,
+    slots: Vec<USize, A>,
+}
+
+impl<K: HashKey, V> OrderedMap<K, V> {
+    /// Creates an empty map without allocating.
+    @NoPanic @Total
+    pub fun empty() -> OrderedMap<K, V> {
+        return OrderedMap::<K, V, GlobalAllocator>.emptyIn(GlobalAllocator {})
+    }
+
+    /// Creates an empty map reserving space for at least `capacity` entries.
+    pub fun withCapacity(capacity: USize) -> OrderedMap<K, V> {
+        return OrderedMap::<K, V, GlobalAllocator>.withCapacityIn(capacity, GlobalAllocator {})
+    }
+}
+
+impl<K: HashKey, V, A: Allocator + Copy> OrderedMap<K, V, A> {
+    /// Creates an empty map using `allocator` without allocating.
+    @NoPanic @Total
+    pub fun emptyIn(allocator: A) -> OrderedMap<K, V, A> {
+        return OrderedMap<K, V, A> {
+            keys: Vec::<K, A>.emptyIn(allocator),
+            values: Vec::<V, A>.emptyIn(allocator),
+            slots: Vec::<USize, A>.emptyIn(allocator),
+        }
+    }
+
+    /// Creates an empty map using `allocator` with space for at least `capacity` entries.
+    pub fun withCapacityIn(capacity: USize, allocator: A) -> OrderedMap<K, V, A> {
+        var map = OrderedMap::<K, V, A>.emptyIn(allocator)
+        map.reserve(capacity)
+        return move map
+    }
+
+    /// Returns the number of entries.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun len(self) -> USize {
+        return self.keys.len()
+    }
+
+    /// Returns `true` when the map has no entries.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun isEmpty(self) -> Bool {
+        return self.keys.len() == 0
+    }
+
+    fun nextTableCapacity(entries: USize) -> USize {
+        var capacity: USize = 8
+        while capacity < entries * 2 {
+            if capacity > 18446744073709551615 / 2 {
+                return entries * 2
+            }
+            capacity = capacity * 2
+        }
+        return capacity
+    }
+
+    fun rebuildSlots(mut self, tableCapacity: USize) {
+        self.slots.clear()
+        var index: USize = 0
+        while index < tableCapacity {
+            self.slots.push(0)
+            index += 1
+        }
+        let mask = tableCapacity - 1
+        var entryIndex: USize = 0
+        while entryIndex < self.keys.len() {
+            let hash = mixOrderedHash(self.keys.at(entryIndex).hash())
+            var slot = (hash as USize) & mask
+            while self.slots.at(slot) != 0 {
+                slot = (slot + 1) & mask
+            }
+            var target = self.slots.atMut(slot)
+            target = entryIndex + 1
+            entryIndex += 1
+        }
+    }
+
+    /// Reserves space for at least `additional` more entries.
+    pub fun reserve(mut self, additional: USize) {
+        let required = self.keys.len() +% additional
+        if required < self.keys.len() {
+            oom(Layout { size: 0, align: 1 })
+        }
+        self.keys.reserve(additional)
+        self.values.reserve(additional)
+        let neededCapacity = OrderedMap::<K, V, A>.nextTableCapacity(required)
+        if neededCapacity > self.slots.len() {
+            self.rebuildSlots(neededCapacity)
+        }
+    }
+
+    fun findIndex<Q: KeyView<K>>(self, key: Q) -> Option<USize> {
+        if self.slots.len() == 0 {
+            return None
+        }
+        let mask = self.slots.len() - 1
+        let hash = mixOrderedHash(key.hash())
+        var slot = (hash as USize) & mask
+        while self.slots.at(slot) != 0 {
+            let index = self.slots.at(slot) - 1
+            if index < self.keys.len() && key.matches(self.keys.at(index)) {
+                return Some(index)
+            }
+            slot = (slot + 1) & mask
+        }
+        return None
+    }
+
+    /// Returns `true` when an entry matches `key`.
+    @Pure @NoAlloc
+    pub fun containsKey<Q: KeyView<K>>(self, key: Q) -> Bool {
+        return self.findIndex(key).isSome()
+    }
+
+    /// Returns the dense insertion-order index of `key`, if present.
+    @Pure @NoAlloc
+    pub fun indexOf<Q: KeyView<K>>(self, key: Q) -> Option<USize> {
+        return self.findIndex(key)
+    }
+
+    /// Returns the key at insertion-order position `index`.
+    @Requires(index < self.len())
+    pub fun keyAt(self, index: USize) -> K from self {
+        return self.keys.at(index)
+    }
+
+    /// Returns the value at insertion-order position `index`.
+    @Requires(index < self.len())
+    pub fun valueAt(self, index: USize) -> V from self {
+        return self.values.at(index)
+    }
+
+    /// Returns a mutable borrow of the value at insertion-order position `index`.
+    @Requires(index < self.len())
+    pub fun valueAtMut(mut self, index: USize) -> mut V from self {
+        var value = self.values.atMut(index)
+        return mut value
+    }
+
+    /// Inserts or updates `(key, value)`.
+    ///
+    /// Updating an existing key preserves its insertion position and original key storage.
+    pub fun insert(mut self, move key: K, move value: V) -> Option<V> {
+        if self.slots.len() > 0 {
+            let mask = self.slots.len() - 1
+            let hash = mixOrderedHash(key.hash())
+            var slot = (hash as USize) & mask
+            while self.slots.at(slot) != 0 {
+                let index = self.slots.at(slot) - 1
+                if index < self.keys.len() && key.eq(self.keys.at(index)) {
+                    let old = self.values.replaceAt(index, move value)
+                    return Some(move old)
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        self.keys.push(move key)
+        self.values.push(move value)
+        let entryCount = self.keys.len()
+        let neededCapacity = OrderedMap::<K, V, A>.nextTableCapacity(entryCount)
+        if neededCapacity > self.slots.len() {
+            self.rebuildSlots(neededCapacity)
+            return None
+        }
+        let mask = self.slots.len() - 1
+        let latestKey = self.keys.at(entryCount - 1)
+        let hash = mixOrderedHash(latestKey.hash())
+        var slot = (hash as USize) & mask
+        while self.slots.at(slot) != 0 {
+            slot = (slot + 1) & mask
+        }
+        var target = self.slots.atMut(slot)
+        target = entryCount
+        return None
+    }
+
+    fun removeAtEntry(mut self, index: USize) -> (K, V) {
+        let key = self.keys.removeAt(index)
+        let value = self.values.removeAt(index)
+        if self.keys.len() == 0 {
+            self.slots.clear()
+        } else {
+            self.rebuildSlots(self.slots.len())
+        }
+        return (move key, move value)
+    }
+
+    /// Removes `key` while preserving the order of remaining entries. Complexity: O(n).
+    pub fun remove<Q: KeyView<K>>(mut self, key: Q) -> Option<V> {
+        match self.findIndex(key) {
+            Some(index) => {
+                let removed = self.removeAtEntry(index)
+                let (_, removedValue) = move removed
+                return Some(move removedValue)
+            }
+            None => return None,
+        }
+    }
+
+    /// Removes and returns the entry at insertion-order position `index`.
+    pub fun removeAt(mut self, index: USize) -> (K, V) {
+        return self.removeAtEntry(index)
+    }
+
+    /// Removes all entries while retaining allocated capacity.
+    pub fun clear(mut self) {
+        self.keys.clear()
+        self.values.clear()
+        self.slots.clear()
+    }
+}
+
+impl<K: HashKey, V: Copy, A: Allocator + Copy> OrderedMap<K, V, A> {
+    /// Returns a copy of the value matching `key`.
+    @Pure @NoAlloc
+    pub fun get<Q: KeyView<K>>(self, key: Q) -> Option<V> {
+        match self.findIndex(key) {
+            Some(index) => return Some(self.values.at(index)),
+            None => return None,
+        }
+    }
+
+    /// Returns the value at insertion-order position `index`.
+    @Pure @NoAlloc @NoPanic
+    pub fun getAt(self, index: USize) -> Option<V> {
+        if index >= self.len() {
+            return None
+        }
+        return Some(self.values.at(index))
+    }
+}
