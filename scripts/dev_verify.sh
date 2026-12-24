@@ -29,6 +29,8 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/seed_store.sh
+source "$SCRIPT_DIR/seed_store.sh"
 
 SEED_BIN="${ZENO_SEED:-}"
 SEED_RUNTIME="${ZENO_SEED_RUNTIME:-}"
@@ -239,12 +241,17 @@ if [[ -z "$SEED_BIN" ]]; then
     for candidate in \
         "$ROOT/out/bootstrap/zeno" \
         "$HOME/.zeno/bootstrap/zeno" \
+        "$ROOT/out/seed-bootstrap/zeno" \
         "$ROOT/out/release/zeno"; do
         if [[ -x "$candidate" ]]; then
             SEED_BIN="$candidate"
             break
         fi
     done
+fi
+
+if [[ -z "$SEED_BIN" ]] && fetch_release_seed "$ROOT"; then
+    SEED_BIN="$ROOT/out/seed-bootstrap/zeno"
 fi
 
 if [[ -z "$SEED_BIN" || ! -x "$SEED_BIN" ]]; then
