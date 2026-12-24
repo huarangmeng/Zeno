@@ -1,0 +1,1106 @@
+//! Binary persistence, indexing, and fingerprint verification for reusable
+//! `PackageArtifact`s (`<cache>/package-artifacts/`, magic `ZPA1` / `ZPI1`).
+//!
+//! Layout:
+//!   <cache>/package-artifacts/idx/<lookupKey32>.zpi  # Lightweight pointer (ZPI1)
+//!   <cache>/package-artifacts/blk/<h2>/<hash32>.zpa  # Immutable authenticated artifact (ZPA1)
+//!
+//! Key invariance:
+//!   - `checkKey` depends ONLY on package sources + direct upstream `interfaceFingerprint`s
+//!     (NEVER upstream private implementation hashes or `cwd`).
+//!   - `objKey` extends `checkKey` with `(releaseMode, clangDigest)` and validates every
+//!     referenced `.zobj` blob in `<cache>/objects/` before declaring a hit.
+//!   - `interfaceFingerprint` excludes private non-generic function body hashes and object keys,
+//!     enabling true transitive interface-stability cutoff and link-only relinks!
+
+use core.traits.Ordering
+use std.fs.readBytes
+use zeno.cache.codec.{
+    BinReader, BinWriter, Hash16Pool, Hash16PoolBuilder, StrPool, StrPoolBuilder,
+    decodeDigestOrText, internDigestOrText, openAuthenticatedChunk,
+}
+use zeno.cache.store.{
+    packageArtifactsDir, putImmutableChunk, readImmutableChunkBytes, verifyObjectBlob,
+    writeBytesAtomicSafe,
+}
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.packageArtifactTypes.{
+    PackageArtifact, PackageDepFp, PackageExportEntry, PackageFnEffectEntry, PackageImplEntry,
+    PackageInstEffectEntry, PackageLayoutEntry, PackageObjectManifest, PackageTemplateEntry,
+    clonePackageDepFps, clonePackageExportEntries, clonePackageFnEffectEntries,
+    clonePackageImplEntries, clonePackageInstEffectEntries, clonePackageLayoutEntries,
+    clonePackageObjectManifest, clonePackageTemplateEntries, cloneStringListPa,
+    emptyPackageArtifact, emptyPackageObjectManifest, templateKindGenericFn,
+}
+use zeno.resolve.fileSummary.{cloneFileSummary, readFileSummaryBody, writeFileSummaryBody}
+use zeno.resolve.moduleSummary.{cloneModuleSummary, readModuleSummaryBody, writeModuleSummaryBody}
+use zeno.stableId.{Digest256, Hash128, hash128ToHex}
+use zeno.summaryTypes.{FileSummary, ModuleSummary}
+
+const pkgArtifactMagic: Text = "ZPA1"
+const pkgIndexMagic: Text = "ZPI1"
+const pkgArtifactVersion: U16 = 1
+
+pub struct LoadedPackageArtifact {
+    pub artifact: PackageArtifact
+    pub bytesRead: USize
+}
+
+pub struct SavedPackageArtifact {
+    pub bytesWritten: USize
+    pub reusedBlob: Bool
+}
+
+fun sortStringsPa(mut items: Vec<String>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j).view().cmp(items.at(j - 1).view()) == Ordering.Less {
+            items.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fun clonePackageArtifact(src: PackageArtifact) -> PackageArtifact {
+    var fSums = Vec::<FileSummary>.withCapacity(src.fileSummaries.len())
+    for i in 0..src.fileSummaries.len() {
+        fSums.push(cloneFileSummary(src.fileSummaries.at(i), src.fileSummaries.at(i).fileSpan.file))
+    }
+    var mSums = Vec::<ModuleSummary>.withCapacity(src.moduleSummaries.len())
+    for i in 0..src.moduleSummaries.len() {
+        mSums.push(cloneModuleSummary(src.moduleSummaries.at(i), 0))
+    }
+    return PackageArtifact {
+        valid: src.valid,
+        packageName: String.from(src.packageName.view()),
+        packageRootDir: String.from(src.packageRootDir.view()),
+        isBuiltin: src.isBuiltin,
+        targetOs: src.targetOs,
+        targetTriple: String.from(src.targetTriple.view()),
+        profileCode: src.profileCode,
+        panicStrategyCode: src.panicStrategyCode,
+        panicStackCode: src.panicStackCode,
+        oomStrategyCode: src.oomStrategyCode,
+        releaseMode: src.releaseMode,
+        compilerDigest: String.from(src.compilerDigest.view()),
+        clangDigest: String.from(src.clangDigest.view()),
+        interfaceFingerprint: String.from(src.interfaceFingerprint.view()),
+        implementationFingerprint: String.from(src.implementationFingerprint.view()),
+        fileSummaries: move fSums,
+        moduleFilePaths: cloneStringListPa(src.moduleFilePaths),
+        exportedSymbols: clonePackageExportEntries(src.exportedSymbols),
+        moduleSummaries: move mSums,
+        layouts: clonePackageLayoutEntries(src.layouts),
+        checkedFunctions: clonePackageFnEffectEntries(src.checkedFunctions),
+        precompiledInstances: clonePackageInstEffectEntries(src.precompiledInstances),
+        genericTemplates: clonePackageTemplateEntries(src.genericTemplates),
+        implIndex: clonePackageImplEntries(src.implIndex),
+        hasCompiledObjects: src.hasCompiledObjects,
+        objectManifest: clonePackageObjectManifest(src.objectManifest),
+        dependencyFingerprints: clonePackageDepFps(src.dependencyFingerprints),
+    }
+}
+
+// ============================================================================
+// Deterministic Package Artifact Lookup Keys & Interface Fingerprint
+// ============================================================================
+
+/// Computes the package's implementation source hash over sorted `(modulePath, sourceHash)`.
+pub fun computePackageSourceHash(modulePaths: Vec<String>, sourceHashes: Vec<String>) -> String {
+    let count = if modulePaths.len() < sourceHashes.len() {
+        modulePaths.len()
+    } else {
+        sourceHashes.len()
+    }
+    var rows = Vec::<String>.withCapacity(count)
+    for i in 0..count {
+        var row = String.withCapacity(modulePaths.at(i).len() + sourceHashes.at(i).len() + 2)
+        row.push(modulePaths.at(i).view())
+        row.pushChar('=')
+        row.push(sourceHashes.at(i).view())
+        rows.push(move row)
+    }
+    sortStringsPa(mut rows)
+    var d = Digest256.new()
+    d.updateField("ZPA1_SRC_V1")
+    d.updateU64(rows.len() as U64)
+    for i in 0..rows.len() {
+        d.updateField(rows.at(i).view())
+    }
+    let h = d.finishHash256()
+    return hash128ToHex(Hash128 { lo: h.w0, hi: h.w1 })
+}
+
+/// Computes the semantic lookup key (`checkKey`) for a package.
+/// Depends ONLY on this package's own sources, target/failure config, compiler digest,
+/// and direct upstream dependencies' `interfaceFingerprint`s (NOT upstream private impls!).
+pub fun computePackageCheckKey(
+    packageName: Text,
+    targetOs: U8,
+    targetTriple: Text,
+    profileCode: U8,
+    panicStrategyCode: U8,
+    panicStackCode: U8,
+    oomStrategyCode: U8,
+    compilerDigest: Text,
+    sourceImplHash: Text,
+    upstreamDeps: Vec<PackageDepFp>,
+) -> String {
+    var depRows = Vec::<String>.withCapacity(upstreamDeps.len())
+    for i in 0..upstreamDeps.len() {
+        let dep = upstreamDeps.at(i)
+        var row = String.withCapacity(dep.packageName.len() + dep.interfaceFingerprint.len() + 2)
+        row.push(dep.packageName.view())
+        row.pushChar('=')
+        row.push(dep.interfaceFingerprint.view())
+        depRows.push(move row)
+    }
+    sortStringsPa(mut depRows)
+
+    var d = Digest256.new()
+    d.updateField("ZPA1_CHECK_KEY_V1")
+    d.updateField(packageName)
+    d.updateU64(targetOs as U64)
+    d.updateField(targetTriple)
+    d.updateU64(profileCode as U64)
+    d.updateU64(panicStrategyCode as U64)
+    d.updateU64(panicStackCode as U64)
+    d.updateU64(oomStrategyCode as U64)
+    d.updateField(compilerDigest)
+    d.updateField(sourceImplHash)
+    d.updateU64(depRows.len() as U64)
+    for i in 0..depRows.len() {
+        d.updateField(depRows.at(i).view())
+    }
+    let h = d.finishHash256()
+    return hash128ToHex(Hash128 { lo: h.w0, hi: h.w1 })
+}
+
+/// Computes the compiled-object lookup key (`objKey`) extending `checkKey` with codegen mode & clang digest.
+pub fun computePackageObjKey(checkKey: Text, releaseMode: Bool, clangDigest: Text) -> String {
+    var d = Digest256.new()
+    d.updateField("ZPA1_OBJ_KEY_V1")
+    d.updateField(checkKey)
+    d.updateBool(releaseMode)
+    d.updateField(clangDigest)
+    let h = d.finishHash256()
+    return hash128ToHex(Hash128 { lo: h.w0, hi: h.w1 })
+}
+
+/// Computes the package's stable `interfaceFingerprint`:
+/// Covers PublicInterface, TypeMetadata, LayoutMetadata, public/reachable EffectSummary,
+/// GenericTemplates, ImplIndex, and upstream DependencyFingerprints — while intentionally
+/// EXCLUDING private non-generic function body hashes and compiled ObjectManifest keys!
+pub fun computePackageInterfaceFingerprint(art: PackageArtifact) -> String {
+    var d = Digest256.new()
+    d.updateField("ZPA1_IFACE_FP_V1")
+    d.updateField(art.packageName.view())
+    d.updateU64(art.targetOs as U64)
+    d.updateField(art.targetTriple.view())
+
+    // 1. Exported symbol surface
+    var expRows = Vec::<String>.withCapacity(art.exportedSymbols.len())
+    for i in 0..art.exportedSymbols.len() {
+        let e = art.exportedSymbols.at(i)
+        var r = String.withCapacity(e.modulePath.len() + e.defId.len() + e.sigHash.len() + 16)
+        r.push(e.modulePath.view())
+        r.push("|")
+        r.push(e.name.view())
+        r.push("|")
+        r.push(e.defId.view())
+        r.push("|")
+        r.pushFormat(e.kindCode)
+        r.push("|")
+        r.pushFormat(e.visCode)
+        r.push("|")
+        r.push(e.sigHash.view())
+        expRows.push(move r)
+    }
+    sortStringsPa(mut expRows)
+    d.updateU64(expRows.len() as U64)
+    for i in 0..expRows.len() {
+        d.updateField(expRows.at(i).view())
+    }
+
+    // 2. Module type & exported surface hashes (NOT module source contentHash!)
+    var modRows = Vec::<String>.withCapacity(art.moduleSummaries.len())
+    for i in 0..art.moduleSummaries.len() {
+        let ms = art.moduleSummaries.at(i)
+        var r = String.withCapacity(ms.modulePath.len() + 128)
+        r.push(ms.modulePath.view())
+        r.push("|")
+        r.push(ms.exportedHash.view())
+        r.push("|")
+        r.push(ms.typeSurfaceHash.view())
+        r.push("|")
+        for ci in 0..ms.topConsts.len() {
+            let c = ms.topConsts.at(ci)
+            if c.visibility == .Public {
+                r.push(c.defId.view())
+                r.push("=")
+                if c.hasLiteralValue {
+                    r.pushFormat(c.litKindCode)
+                    r.push(":")
+                    r.pushFormat(c.litInt)
+                    r.push(":")
+                    r.pushFormat(c.litUint)
+                    r.push(":")
+                    r.push(c.litString.view())
+                    r.push(":")
+                    r.push(c.litFloatText.view())
+                } else {
+                    r.push(c.exprHash.view())
+                }
+                r.push(";")
+            }
+        }
+        modRows.push(move r)
+    }
+    sortStringsPa(mut modRows)
+    d.updateU64(modRows.len() as U64)
+    for i in 0..modRows.len() {
+        d.updateField(modRows.at(i).view())
+    }
+
+    // 3. Frozen per-target layouts
+    var layRows = Vec::<String>.withCapacity(art.layouts.len())
+    for i in 0..art.layouts.len() {
+        let l = art.layouts.at(i)
+        var r = String.withCapacity(l.defId.len() + l.layoutHash.len() + 32)
+        r.push(l.defId.view())
+        r.push("|")
+        r.pushFormat(l.sizeBytes)
+        r.push("|")
+        r.pushFormat(l.alignBytes)
+        r.push("|")
+        r.push(l.layoutHash.view())
+        layRows.push(move r)
+    }
+    sortStringsPa(mut layRows)
+    d.updateU64(layRows.len() as U64)
+    for i in 0..layRows.len() {
+        d.updateField(layRows.at(i).view())
+    }
+
+    // 4. Function interface effects (signature + inferred effects + destructor deps; NOT private bodyHash!)
+    var effRows = Vec::<String>.withCapacity(art.checkedFunctions.len())
+    for i in 0..art.checkedFunctions.len() {
+        let f = art.checkedFunctions.at(i)
+        var r = String.withCapacity(f.defId.len() + f.selfSigHash.len() + 48)
+        r.push(f.defId.view())
+        r.push("|")
+        r.push(f.llvmSymbol.view())
+        r.push("|")
+        r.push(f.selfSigHash.view())
+        r.push("|")
+        r.pushFormat(f.inferredEffects)
+        r.push("|")
+        r.push(if f.isGenericTemplate { "G" } else { "N" })
+        for dt in 0..f.destructorTypes.len() {
+            r.push(",")
+            r.push(f.destructorTypes.at(dt).view())
+        }
+        effRows.push(move r)
+    }
+    sortStringsPa(mut effRows)
+    d.updateU64(effRows.len() as U64)
+    for i in 0..effRows.len() {
+        d.updateField(effRows.at(i).view())
+    }
+
+    // 5. Generic template & non-literal const bodies (changing a generic body DOES change interface!)
+    var tmplRows = Vec::<String>.withCapacity(art.genericTemplates.len())
+    for i in 0..art.genericTemplates.len() {
+        let t = art.genericTemplates.at(i)
+        var r = String.withCapacity(t.defId.len() + t.bodyHash.len() + 16)
+        r.push(t.defId.view())
+        r.push("|")
+        r.pushFormat(t.templateKind)
+        r.push("|")
+        r.push(t.bodyHash.view())
+        tmplRows.push(move r)
+    }
+    sortStringsPa(mut tmplRows)
+    d.updateU64(tmplRows.len() as U64)
+    for i in 0..tmplRows.len() {
+        d.updateField(tmplRows.at(i).view())
+    }
+
+    // 6. Impl index (trait impls, methods, destroy, vtable symbols)
+    var implRows = Vec::<String>.withCapacity(art.implIndex.len())
+    for i in 0..art.implIndex.len() {
+        let im = art.implIndex.at(i)
+        var r = String.withCapacity(im.implHash.len() + im.targetDefId.len() + im.vtableSymbol.len() + 32)
+        r.push(im.modulePath.view())
+        r.push("|")
+        r.push(im.implHash.view())
+        r.push("|")
+        r.push(im.targetDefId.view())
+        r.push("|")
+        r.push(im.interfaceDefId.view())
+        r.push("|")
+        r.push(im.vtableSymbol.view())
+        r.push("|")
+        r.push(im.destroyDefId.view())
+        implRows.push(move r)
+    }
+    sortStringsPa(mut implRows)
+    d.updateU64(implRows.len() as U64)
+    for i in 0..implRows.len() {
+        d.updateField(implRows.at(i).view())
+    }
+
+    // 7. Transitive std.env requirement + upstream dependency interface fingerprints
+    d.updateBool(art.objectManifest.referencesStdEnv)
+    var depRows = Vec::<String>.withCapacity(art.dependencyFingerprints.len())
+    for i in 0..art.dependencyFingerprints.len() {
+        let dep = art.dependencyFingerprints.at(i)
+        var r = String.withCapacity(dep.packageName.len() + dep.interfaceFingerprint.len() + 2)
+        r.push(dep.packageName.view())
+        r.pushChar('=')
+        r.push(dep.interfaceFingerprint.view())
+        depRows.push(move r)
+    }
+    sortStringsPa(mut depRows)
+    d.updateU64(depRows.len() as U64)
+    for i in 0..depRows.len() {
+        d.updateField(depRows.at(i).view())
+    }
+
+    let h = d.finishHash256()
+    return hash128ToHex(Hash128 { lo: h.w0, hi: h.w1 })
+}
+
+// ============================================================================
+// Compact Binary Codec (`ZPA1` Artifact Blob & `ZPI1` Index Entry)
+// ============================================================================
+
+fun writeStrVecPa(mut bw: BinWriter, mut spb: StrPoolBuilder, items: Vec<String>) {
+    bw.writeUsize(items.len())
+    for i in 0..items.len() {
+        bw.writeUvar(spb.intern(items.at(i).view()) as U64)
+    }
+}
+
+fun readStrVecPa(mut r: BinReader, sp: StrPool) -> Option<Vec<String>> {
+    let n = r.readUsize()
+    if !r.ok() || n > 200000 { return None }
+    var out = Vec::<String>.withCapacity(n)
+    for _ in 0..n {
+        let id = U32.truncate(r.readUvar())
+        if !r.ok() { return None }
+        out.push(sp.stringAt(id))
+    }
+    return Some(move out)
+}
+
+pub fun encodePackageArtifact(art: PackageArtifact) -> Buffer {
+    let modCount = art.fileSummaries.len() + art.moduleSummaries.len()
+    var spb = StrPoolBuilder.new(modCount * 48 + art.checkedFunctions.len() * 8 + 128)
+    var hpb = Hash16PoolBuilder.new(modCount * 16 + art.checkedFunctions.len() * 4 + 64)
+    var bw = BinWriter.new(modCount * 2048 + art.checkedFunctions.len() * 96 + 1024)
+
+    // Header metadata
+    bw.writeUvar(spb.intern(art.packageName.view()) as U64)
+    bw.writeUvar(spb.intern(art.packageRootDir.view()) as U64)
+    bw.writeBool(art.isBuiltin)
+    bw.writeU8(art.targetOs)
+    bw.writeUvar(spb.intern(art.targetTriple.view()) as U64)
+    bw.writeU8(art.profileCode)
+    bw.writeU8(art.panicStrategyCode)
+    bw.writeU8(art.panicStackCode)
+    bw.writeU8(art.oomStrategyCode)
+    bw.writeBool(art.releaseMode)
+    bw.writeDigestText(art.compilerDigest.view())
+    bw.writeDigestText(art.clangDigest.view())
+    bw.writeDigestText(art.interfaceFingerprint.view())
+    bw.writeDigestText(art.implementationFingerprint.view())
+
+    // 1. PublicInterface: FileSummaries + moduleFilePaths + exportedSymbols
+    bw.writeUsize(art.fileSummaries.len())
+    for i in 0..art.fileSummaries.len() {
+        writeFileSummaryBody(mut bw, mut spb, mut hpb, art.fileSummaries.at(i))
+    }
+    writeStrVecPa(mut bw, mut spb, art.moduleFilePaths)
+    bw.writeUsize(art.exportedSymbols.len())
+    for i in 0..art.exportedSymbols.len() {
+        let e = art.exportedSymbols.at(i)
+        bw.writeUvar(spb.intern(e.modulePath.view()) as U64)
+        bw.writeUvar(spb.intern(e.name.view()) as U64)
+        bw.writeUvar(spb.intern(e.defId.view()) as U64)
+        bw.writeU8(e.kindCode)
+        bw.writeU8(e.visCode)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, e.sigHash.view()) as U64)
+    }
+
+    // 2. TypeMetadata: ModuleSummaries
+    bw.writeUsize(art.moduleSummaries.len())
+    for i in 0..art.moduleSummaries.len() {
+        writeModuleSummaryBody(mut bw, mut spb, mut hpb, art.moduleSummaries.at(i))
+    }
+
+    // 3. LayoutMetadata
+    bw.writeUsize(art.layouts.len())
+    for i in 0..art.layouts.len() {
+        let l = art.layouts.at(i)
+        bw.writeUvar(spb.intern(l.defId.view()) as U64)
+        bw.writeUvar(l.sizeBytes)
+        bw.writeUvar(l.alignBytes)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, l.layoutHash.view()) as U64)
+    }
+
+    // 4. EffectSummary (checkedFunctions + precompiledInstances)
+    bw.writeUsize(art.checkedFunctions.len())
+    for i in 0..art.checkedFunctions.len() {
+        let f = art.checkedFunctions.at(i)
+        bw.writeUvar(spb.intern(f.defId.view()) as U64)
+        bw.writeUvar(spb.intern(f.llvmSymbol.view()) as U64)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, f.bodyHash.view()) as U64)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, f.selfSigHash.view()) as U64)
+        bw.writeUvar(f.directEffects as U64)
+        bw.writeUvar(f.inferredEffects as U64)
+        writeStrVecPa(mut bw, mut spb, f.calls)
+        writeStrVecPa(mut bw, mut spb, f.refDefIds)
+        writeStrVecPa(mut bw, mut spb, f.depMonos)
+        writeStrVecPa(mut bw, mut spb, f.destructorTypes)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, f.unitFp.view()) as U64)
+        var flags: U8 = 0
+        if f.isGenericTemplate { flags = flags | 1 }
+        if f.hasBody { flags = flags | 2 }
+        if f.isExtern { flags = flags | 4 }
+        if f.isMethod { flags = flags | 8 }
+        if f.hasClosures { flags = flags | 16 }
+        bw.writeU8(flags)
+    }
+
+    bw.writeUsize(art.precompiledInstances.len())
+    for i in 0..art.precompiledInstances.len() {
+        let ins = art.precompiledInstances.at(i)
+        bw.writeUvar(spb.intern(ins.instanceId.view()) as U64)
+        bw.writeUvar(spb.intern(ins.baseDefId.view()) as U64)
+        bw.writeUvar(spb.intern(ins.llvmSymbol.view()) as U64)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, ins.templateBodyHash.view()) as U64)
+        bw.writeUvar(ins.directEffects as U64)
+        bw.writeUvar(ins.inferredEffects as U64)
+        writeStrVecPa(mut bw, mut spb, ins.calledDefIds)
+        writeStrVecPa(mut bw, mut spb, ins.nestedInstances)
+        bw.writeUvar(spb.intern(ins.ownerDeclDefId.view()) as U64)
+        writeStrVecPa(mut bw, mut spb, ins.argTypeSpecs)
+        writeStrVecPa(mut bw, mut spb, ins.ownerArgTypeSpecs)
+        bw.writeUvar(spb.intern(ins.receiverTypeSpec.view()) as U64)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, ins.unitFp.view()) as U64)
+        bw.writeBool(ins.isConcrete)
+    }
+
+    // 5. GenericTemplates
+    bw.writeUsize(art.genericTemplates.len())
+    for i in 0..art.genericTemplates.len() {
+        let t = art.genericTemplates.at(i)
+        bw.writeUvar(spb.intern(t.defId.view()) as U64)
+        bw.writeUvar(spb.intern(t.modulePath.view()) as U64)
+        bw.writeUsize(t.itemIndex)
+        bw.writeUsize(t.memberIndex)
+        bw.writeUsize(t.bodyStartByte)
+        bw.writeUsize(t.bodyEndByte)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, t.bodyHash.view()) as U64)
+        bw.writeU8(t.templateKind)
+        bw.writeUvar(spb.intern(t.sourceSlice.view()) as U64)
+    }
+
+    // 6. ImplIndex
+    bw.writeUsize(art.implIndex.len())
+    for i in 0..art.implIndex.len() {
+        let im = art.implIndex.at(i)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, im.implHash.view()) as U64)
+        bw.writeUvar(spb.intern(im.modulePath.view()) as U64)
+        bw.writeUvar(spb.intern(im.targetDefId.view()) as U64)
+        bw.writeUvar(spb.intern(im.interfaceDefId.view()) as U64)
+        var iFlags: U8 = 0
+        if im.isGeneric { iFlags = iFlags | 1 }
+        if im.hasDestroy { iFlags = iFlags | 2 }
+        bw.writeU8(iFlags)
+        bw.writeUvar(spb.intern(im.destroyDefId.view()) as U64)
+        bw.writeUvar(spb.intern(im.vtableSymbol.view()) as U64)
+        writeStrVecPa(mut bw, mut spb, im.methodDefIds)
+    }
+
+    // 7. ObjectManifest
+    bw.writeBool(art.hasCompiledObjects)
+    let om = art.objectManifest
+    bw.writeUsize(om.objectKeys.len())
+    for i in 0..om.objectKeys.len() {
+        bw.writeDigestText(om.objectKeys.at(i).view())
+    }
+    writeStrVecPa(mut bw, mut spb, om.definedSymbols)
+    writeStrVecPa(mut bw, mut spb, om.definedDefIds)
+    writeStrVecPa(mut bw, mut spb, om.definedInstIds)
+    writeStrVecPa(mut bw, mut spb, om.definedVtableSymbols)
+    writeStrVecPa(mut bw, mut spb, om.definedStaticSymbols)
+    bw.writeBool(om.referencesStdEnv)
+
+    // 8. DependencyFingerprint
+    bw.writeUsize(art.dependencyFingerprints.len())
+    for i in 0..art.dependencyFingerprints.len() {
+        let dep = art.dependencyFingerprints.at(i)
+        bw.writeUvar(spb.intern(dep.packageName.view()) as U64)
+        bw.writeDigestText(dep.interfaceFingerprint.view())
+    }
+
+    var out = BinWriter.new(bw.len() + spb.slab.len() + hpb.items.len() * 16 + 128)
+    spb.writeTo(mut out)
+    hpb.writeTo(mut out)
+    out.writeBytesRaw(bw.buf.view())
+    return (move out).finishChunk(
+        pkgArtifactMagic,
+        pkgArtifactVersion,
+        0,
+        U32.truncate(art.moduleSummaries.len() as U64),
+    )
+}
+
+pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<PackageArtifact> {
+    let frame = match openAuthenticatedChunk(move data, pkgArtifactMagic, pkgArtifactVersion) {
+        Some(f) => move f
+        None => return None
+    }
+    var r = move frame.reader
+    let sp = match StrPool.readFrom(mut r) { Some(v) => move v, None => return None }
+    let hp = match Hash16Pool.readFrom(mut r) { Some(v) => move v, None => return None }
+
+    let pkgName = sp.stringAt(U32.truncate(r.readUvar()))
+    let rootDir = sp.stringAt(U32.truncate(r.readUvar()))
+    let isBuiltin = r.readBool()
+    let targetOs = r.readU8()
+    let targetTriple = sp.stringAt(U32.truncate(r.readUvar()))
+    let profileCode = r.readU8()
+    let panicStrategyCode = r.readU8()
+    let panicStackCode = r.readU8()
+    let oomStrategyCode = r.readU8()
+    let releaseMode = r.readBool()
+    let compilerDigest = r.readDigestText()
+    let clangDigest = r.readDigestText()
+    let ifaceFp = r.readDigestText()
+    let implFp = r.readDigestText()
+    if !r.ok() || (expectedPkg.len() > 0 && pkgName.view() != expectedPkg) {
+        return None
+    }
+
+    // 1. PublicInterface
+    let fCount = r.readUsize()
+    if !r.ok() || fCount > 65536 { return None }
+    var fileSummaries = Vec::<FileSummary>.withCapacity(fCount)
+    for _ in 0..fCount {
+        match readFileSummaryBody(mut r, sp, hp) {
+            Some(fs) => fileSummaries.push(move fs)
+            None => return None
+        }
+    }
+    let moduleFilePaths = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let eCount = r.readUsize()
+    if !r.ok() || eCount > 500000 { return None }
+    var exportedSymbols = Vec::<PackageExportEntry>.withCapacity(eCount)
+    for _ in 0..eCount {
+        let mp = sp.stringAt(U32.truncate(r.readUvar()))
+        let nm = sp.stringAt(U32.truncate(r.readUvar()))
+        let did = sp.stringAt(U32.truncate(r.readUvar()))
+        let kc = r.readU8()
+        let vc = r.readU8()
+        let sh = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        if !r.ok() { return None }
+        exportedSymbols.push(PackageExportEntry {
+            modulePath: move mp,
+            name: move nm,
+            defId: move did,
+            kindCode: kc,
+            visCode: vc,
+            sigHash: move sh,
+        })
+    }
+
+    // 2. TypeMetadata
+    let mCount = r.readUsize()
+    if !r.ok() || mCount > 65536 { return None }
+    var moduleSummaries = Vec::<ModuleSummary>.withCapacity(mCount)
+    for _ in 0..mCount {
+        match readModuleSummaryBody(mut r, sp, hp) {
+            Some(ms) => moduleSummaries.push(move ms)
+            None => return None
+        }
+    }
+
+    // 3. LayoutMetadata
+    let lCount = r.readUsize()
+    if !r.ok() || lCount > 200000 { return None }
+    var layouts = Vec::<PackageLayoutEntry>.withCapacity(lCount)
+    for _ in 0..lCount {
+        let did = sp.stringAt(U32.truncate(r.readUvar()))
+        let sz = r.readUvar()
+        let al = r.readUvar()
+        let lh = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        if !r.ok() { return None }
+        layouts.push(PackageLayoutEntry {
+            defId: move did,
+            sizeBytes: sz,
+            alignBytes: al,
+            layoutHash: move lh,
+        })
+    }
+
+    // 4. EffectSummary
+    let fnCount = r.readUsize()
+    if !r.ok() || fnCount > 500000 { return None }
+    var checkedFunctions = Vec::<PackageFnEffectEntry>.withCapacity(fnCount)
+    for _ in 0..fnCount {
+        let did = sp.stringAt(U32.truncate(r.readUvar()))
+        let lsym = sp.stringAt(U32.truncate(r.readUvar()))
+        let bh = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        let sh = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        let dEff = U32.truncate(r.readUvar())
+        let iEff = U32.truncate(r.readUvar())
+        let calls = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let refs = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let monos = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let dts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let ufp = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        let flags = r.readU8()
+        if !r.ok() { return None }
+        checkedFunctions.push(PackageFnEffectEntry {
+            defId: move did,
+            llvmSymbol: move lsym,
+            bodyHash: move bh,
+            selfSigHash: move sh,
+            directEffects: dEff,
+            inferredEffects: iEff,
+            calls: move calls,
+            refDefIds: move refs,
+            depMonos: move monos,
+            destructorTypes: move dts,
+            unitFp: move ufp,
+            isGenericTemplate: (flags & 1) != 0,
+            hasBody: (flags & 2) != 0,
+            isExtern: (flags & 4) != 0,
+            isMethod: (flags & 8) != 0,
+            hasClosures: (flags & 16) != 0,
+        })
+    }
+
+    let instCount = r.readUsize()
+    if !r.ok() || instCount > 500000 { return None }
+    var precompiledInstances = Vec::<PackageInstEffectEntry>.withCapacity(instCount)
+    for _ in 0..instCount {
+        let iid = sp.stringAt(U32.truncate(r.readUvar()))
+        let bdef = sp.stringAt(U32.truncate(r.readUvar()))
+        let lsym = sp.stringAt(U32.truncate(r.readUvar()))
+        let tbh = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        let dEff = U32.truncate(r.readUvar())
+        let iEff = U32.truncate(r.readUvar())
+        let cdefs = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let nested = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let odef = sp.stringAt(U32.truncate(r.readUvar()))
+        let args = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let oargs = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let rspec = sp.stringAt(U32.truncate(r.readUvar()))
+        let ufp = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        let conc = r.readBool()
+        if !r.ok() { return None }
+        precompiledInstances.push(PackageInstEffectEntry {
+            instanceId: move iid,
+            baseDefId: move bdef,
+            llvmSymbol: move lsym,
+            templateBodyHash: move tbh,
+            directEffects: dEff,
+            inferredEffects: iEff,
+            calledDefIds: move cdefs,
+            nestedInstances: move nested,
+            ownerDeclDefId: move odef,
+            argTypeSpecs: move args,
+            ownerArgTypeSpecs: move oargs,
+            receiverTypeSpec: move rspec,
+            unitFp: move ufp,
+            isConcrete: conc,
+        })
+    }
+
+    // 5. GenericTemplates
+    let tCount = r.readUsize()
+    if !r.ok() || tCount > 200000 { return None }
+    var genericTemplates = Vec::<PackageTemplateEntry>.withCapacity(tCount)
+    for _ in 0..tCount {
+        let did = sp.stringAt(U32.truncate(r.readUvar()))
+        let mp = sp.stringAt(U32.truncate(r.readUvar()))
+        let ii = r.readUsize()
+        let mi = r.readUsize()
+        let bs = r.readUsize()
+        let be = r.readUsize()
+        let bh = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        let tk = r.readU8()
+        let sl = sp.stringAt(U32.truncate(r.readUvar()))
+        if !r.ok() { return None }
+        genericTemplates.push(PackageTemplateEntry {
+            defId: move did,
+            modulePath: move mp,
+            itemIndex: ii,
+            memberIndex: mi,
+            bodyStartByte: bs,
+            bodyEndByte: be,
+            bodyHash: move bh,
+            templateKind: tk,
+            sourceSlice: move sl,
+        })
+    }
+
+    // 6. ImplIndex
+    let imCount = r.readUsize()
+    if !r.ok() || imCount > 200000 { return None }
+    var implIndex = Vec::<PackageImplEntry>.withCapacity(imCount)
+    for _ in 0..imCount {
+        let ih = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+        let mp = sp.stringAt(U32.truncate(r.readUvar()))
+        let tdef = sp.stringAt(U32.truncate(r.readUvar()))
+        let idef = sp.stringAt(U32.truncate(r.readUvar()))
+        let iFlags = r.readU8()
+        let ddef = sp.stringAt(U32.truncate(r.readUvar()))
+        let vsym = sp.stringAt(U32.truncate(r.readUvar()))
+        let mdefs = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        if !r.ok() { return None }
+        implIndex.push(PackageImplEntry {
+            implHash: move ih,
+            modulePath: move mp,
+            targetDefId: move tdef,
+            interfaceDefId: move idef,
+            isGeneric: (iFlags & 1) != 0,
+            hasDestroy: (iFlags & 2) != 0,
+            destroyDefId: move ddef,
+            vtableSymbol: move vsym,
+            methodDefIds: move mdefs,
+        })
+    }
+
+    // 7. ObjectManifest
+    let hasObj = r.readBool()
+    let okCount = r.readUsize()
+    if !r.ok() || okCount > 1024 { return None }
+    var objKeys = Vec::<String>.withCapacity(okCount)
+    for _ in 0..okCount {
+        let k = r.readDigestText()
+        if !r.ok() { return None }
+        objKeys.push(move k)
+    }
+    let defSyms = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let defDids = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let defIids = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let defVts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let defSts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let refEnv = r.readBool()
+
+    // 8. DependencyFingerprint
+    let depCount = r.readUsize()
+    if !r.ok() || depCount > 4096 { return None }
+    var deps = Vec::<PackageDepFp>.withCapacity(depCount)
+    for _ in 0..depCount {
+        let dn = sp.stringAt(U32.truncate(r.readUvar()))
+        let dfp = r.readDigestText()
+        if !r.ok() { return None }
+        deps.push(PackageDepFp { packageName: move dn, interfaceFingerprint: move dfp })
+    }
+
+    if !r.ok() || r.remaining() != 0 {
+        return None
+    }
+    return Some(PackageArtifact {
+        valid: true,
+        packageName: move pkgName,
+        packageRootDir: move rootDir,
+        isBuiltin: isBuiltin,
+        targetOs: targetOs,
+        targetTriple: move targetTriple,
+        profileCode: profileCode,
+        panicStrategyCode: panicStrategyCode,
+        panicStackCode: panicStackCode,
+        oomStrategyCode: oomStrategyCode,
+        releaseMode: releaseMode,
+        compilerDigest: move compilerDigest,
+        clangDigest: move clangDigest,
+        interfaceFingerprint: move ifaceFp,
+        implementationFingerprint: move implFp,
+        fileSummaries: move fileSummaries,
+        moduleFilePaths: move moduleFilePaths,
+        exportedSymbols: move exportedSymbols,
+        moduleSummaries: move moduleSummaries,
+        layouts: move layouts,
+        checkedFunctions: move checkedFunctions,
+        precompiledInstances: move precompiledInstances,
+        genericTemplates: move genericTemplates,
+        implIndex: move implIndex,
+        hasCompiledObjects: hasObj,
+        objectManifest: PackageObjectManifest {
+            objectKeys: move objKeys,
+            definedSymbols: move defSyms,
+            definedDefIds: move defDids,
+            definedInstIds: move defIids,
+            definedVtableSymbols: move defVts,
+            definedStaticSymbols: move defSts,
+            referencesStdEnv: refEnv,
+        },
+        dependencyFingerprints: move deps,
+    })
+}
+
+// ============================================================================
+// Index Pointer (`ZPI1`) & Verified Disk Load / Atomic Save
+// ============================================================================
+
+fun artifactIndexPath(cacheDir: Text, lookupKey: Text) -> String {
+    let idxDir = pathJoin(packageArtifactsDir(cacheDir).view(), "idx")
+    var name = String.withCapacity(lookupKey.len() + 5)
+    name.push(lookupKey)
+    name.push(".zpi")
+    return pathJoin(idxDir.view(), name.view())
+}
+
+fun encodeArtifactIndex(blobHash: Text, interfaceFp: Text, hasObjects: Bool) -> Buffer {
+    var w = BinWriter.new(80)
+    w.writeDigestText(blobHash)
+    w.writeDigestText(interfaceFp)
+    w.writeBool(hasObjects)
+    return (move w).finishChunk(pkgIndexMagic, pkgArtifactVersion, 0, 1)
+}
+
+struct DecodedArtifactIndex {
+    blobHash: String
+    interfaceFp: String
+    hasObjects: Bool
+}
+
+fun decodeArtifactIndex(move data: Buffer) -> Option<DecodedArtifactIndex> {
+    let frame = match openAuthenticatedChunk(move data, pkgIndexMagic, pkgArtifactVersion) {
+        Some(f) => move f
+        None => return None
+    }
+    var r = move frame.reader
+    let bh = r.readDigestText()
+    let ifp = r.readDigestText()
+    let ho = r.readBool()
+    if !r.ok() || r.remaining() != 0 || bh.len() < 8 {
+        return None
+    }
+    return Some(DecodedArtifactIndex {
+        blobHash: move bh,
+        interfaceFp: move ifp,
+        hasObjects: ho,
+    })
+}
+
+fun loadArtifactByIndexKey(
+    cacheDir: Text,
+    lookupKey: Text,
+    expectedPkg: Text,
+    verifyObjects: Bool,
+) -> Option<LoadedPackageArtifact> {
+    if cacheDir.len() == 0 || lookupKey.len() < 8 {
+        return None
+    }
+    let idxPath = artifactIndexPath(cacheDir, lookupKey)
+    let idxBytes = match readBytes(idxPath.view()) {
+        Ok(b) => move b
+        Err(_) => return None
+    }
+    var totalRead = idxBytes.len()
+    let idx = match decodeArtifactIndex(move idxBytes) {
+        Some(v) => move v
+        None => return None
+    }
+    if verifyObjects && !idx.hasObjects {
+        return None
+    }
+    let baseDir = packageArtifactsDir(cacheDir)
+    let blobBytes = match readImmutableChunkBytes(baseDir.view(), "blk", idx.blobHash.view(), "zpa") {
+        Some(b) => move b
+        None => return None
+    }
+    totalRead += blobBytes.len()
+    let art = match decodePackageArtifact(move blobBytes, expectedPkg) {
+        Some(a) => move a
+        None => return None
+    }
+    if art.interfaceFingerprint.view() != idx.interfaceFp.view() {
+        return None
+    }
+    if verifyObjects {
+        if !art.hasCompiledObjects {
+            return None
+        }
+        for i in 0..art.objectManifest.objectKeys.len() {
+            if !verifyObjectBlob(cacheDir, art.objectManifest.objectKeys.at(i).view()) {
+                return None
+            }
+        }
+    }
+    return Some(LoadedPackageArtifact {
+        artifact: move art,
+        bytesRead: totalRead,
+    })
+}
+
+/// Probes `<cache>/package-artifacts/` for a reusable `PackageArtifact`.
+/// - When `needObjects == true`: requires `objKey` hit with all `.zobj` blobs verified.
+/// - When `needObjects == false`: prefers `objKey` if present (built artifact is a strict superset
+///   of a check artifact!), falling back to `checkKey`.
+pub fun tryLoadPackageArtifact(
+    cacheDir: Text,
+    checkKey: Text,
+    objKey: Text,
+    expectedPkg: Text,
+    needObjects: Bool,
+) -> Option<LoadedPackageArtifact> {
+    if needObjects {
+        return loadArtifactByIndexKey(cacheDir, objKey, expectedPkg, true)
+    }
+    if objKey.len() >= 8 {
+        match loadArtifactByIndexKey(cacheDir, objKey, expectedPkg, false) {
+            Some(loaded) => return Some(move loaded)
+            None => {}
+        }
+    }
+    return loadArtifactByIndexKey(cacheDir, checkKey, expectedPkg, false)
+}
+
+/// Atomically persists an immutable `PackageArtifact` blob and publishes its index pointer(s).
+/// Always publishes `checkKey.zpi` (so `check` reuses `build` artifacts!), and also publishes
+/// `objKey.zpi` when `art.hasCompiledObjects == true`.
+pub fun savePackageArtifact(
+    cacheDir: Text,
+    checkKey: Text,
+    objKey: Text,
+    art: PackageArtifact,
+) -> SavedPackageArtifact {
+    if cacheDir.len() == 0 || checkKey.len() < 8 {
+        return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
+    }
+    let encoded = encodePackageArtifact(art)
+    let baseDir = packageArtifactsDir(cacheDir)
+    let stored = match putImmutableChunk(baseDir.view(), "blk", "zpa", encoded.view()) {
+        Some(s) => move s
+        None => return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
+    }
+    var totalWritten = stored.bytesWritten
+    let idxBuf = encodeArtifactIndex(
+        stored.chunkHex.view(),
+        art.interfaceFingerprint.view(),
+        art.hasCompiledObjects,
+    )
+    totalWritten += writeBytesAtomicSafe(artifactIndexPath(cacheDir, checkKey).view(), idxBuf.view())
+    if art.hasCompiledObjects && objKey.len() >= 8 {
+        totalWritten += writeBytesAtomicSafe(artifactIndexPath(cacheDir, objKey).view(), idxBuf.view())
+    }
+    return SavedPackageArtifact {
+        bytesWritten: totalWritten,
+        reusedBlob: stored.reusedExisting,
+    }
+}
+
+example packageArtifactBinaryRoundTripAndCorruption {
+    var art = emptyPackageArtifact()
+    art.valid = true
+    art.packageName = String.from("network")
+    art.packageRootDir = String.from("/ws/network")
+    art.targetOs = 1
+    art.targetTriple = String.from("arm64-apple-darwin")
+    art.compilerDigest = String.from("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    art.clangDigest = String.from("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+    art.implementationFingerprint = String.from("11112222333344445555666677778888")
+    art.exportedSymbols.push(PackageExportEntry {
+        modulePath: String.from("network.http"),
+        name: String.from("fetch"),
+        defId: String.from("network::network.http::fun:fetch"),
+        kindCode: 1,
+        visCode: 2,
+        sigHash: String.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    })
+    art.layouts.push(PackageLayoutEntry {
+        defId: String.from("network::network.http::struct:Client"),
+        sizeBytes: 32,
+        alignBytes: 8,
+        layoutHash: String.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+    })
+    art.checkedFunctions.push(PackageFnEffectEntry {
+        defId: String.from("network::network.http::fun:fetch"),
+        llvmSymbol: String.from("zeno.network.http.fetch"),
+        bodyHash: String.from("cccccccccccccccccccccccccccccccc"),
+        selfSigHash: String.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        directEffects: 2,
+        inferredEffects: 6,
+        calls: Vec::<String>.withCapacity(0),
+        refDefIds: Vec::<String>.withCapacity(0),
+        depMonos: Vec::<String>.withCapacity(0),
+        destructorTypes: Vec::<String>.withCapacity(0),
+        unitFp: String.from("dddddddddddddddddddddddddddddddd"),
+        isGenericTemplate: false,
+        hasBody: true,
+        isExtern: false,
+        isMethod: false,
+        hasClosures: false,
+    })
+    art.genericTemplates.push(PackageTemplateEntry {
+        defId: String.from("network::network.codec::fun:decode"),
+        modulePath: String.from("network.codec"),
+        itemIndex: 3,
+        memberIndex: 0,
+        bodyStartByte: 120,
+        bodyEndByte: 195,
+        bodyHash: String.from("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+        templateKind: templateKindGenericFn,
+        sourceSlice: String.from("{{ return x }}"),
+    })
+    art.hasCompiledObjects = true
+    art.objectManifest.objectKeys.push(
+        String.from("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+    )
+    art.objectManifest.definedSymbols.push(String.from("zeno.network.http.fetch"))
+    art.dependencyFingerprints.push(PackageDepFp {
+        packageName: String.from("std"),
+        interfaceFingerprint: String.from("99998888777766665555444433332222"),
+    })
+    art.interfaceFingerprint = computePackageInterfaceFingerprint(art)
+    let ifaceBefore = String.from(art.interfaceFingerprint.view())
+
+    // Mutating ONLY a private non-generic bodyHash must NOT change interfaceFingerprint!
+    art.checkedFunctions.atMut(0).bodyHash = String.from("ffffffffffffffffffffffffffffffff")
+    let ifaceAfterPriv = computePackageInterfaceFingerprint(art)
+    expect ifaceBefore.view() == ifaceAfterPriv.view()
+
+    // Mutating inferredEffects MUST change interfaceFingerprint!
+    art.checkedFunctions.atMut(0).inferredEffects = 14
+    let ifaceAfterEff = computePackageInterfaceFingerprint(art)
+    expect ifaceBefore.view() != ifaceAfterEff.view()
+
+    let encoded = encodePackageArtifact(art)
+    var tampered = Buffer.withCapacity(encoded.len())
+    for i in 0..encoded.len() {
+        tampered.push(encoded.at(i))
+    }
+    let tail = tampered.len() - 1
+    let _ = tampered.replaceAt(tail, tampered.at(tail) ^ 1)
+    match decodePackageArtifact(move tampered, "network") {
+        Some(_) => { expect false }
+        None => {}
+    }
+    match decodePackageArtifact(move encoded, "network") {
+        Some(dec) => {
+            expect dec.valid
+            expect dec.packageName.view() == "network"
+            expect dec.exportedSymbols.len() == 1
+            expect dec.layouts.len() == 1
+            expect dec.layouts.at(0).sizeBytes == 32
+            expect dec.checkedFunctions.len() == 1
+            expect dec.checkedFunctions.at(0).inferredEffects == 14
+            expect dec.genericTemplates.len() == 1
+            expect dec.hasCompiledObjects
+            expect dec.objectManifest.definedSymbols.len() == 1
+            expect dec.dependencyFingerprints.len() == 1
+        }
+        None => { expect false }
+    }
+}

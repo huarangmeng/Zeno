@@ -12,6 +12,7 @@ main.zn (CLI 解析与分发)
   └─ check / api / test / build ──▶ session/run.zn (Compilation Session)
        ├─ session/snapshot.zn (不可变输入快照：清单/锁文件/包图)
        ├─ driver/buildState.zn (P1.1 无变化构建快照提前探针，命中跳过 resolve)
+       ├─ driver/packageBuild.zn + cache/packageArtifact.zn (包级独立编译：core→alloc→std→依赖包→应用)
        ├─ driver/queryEngine.zn + cli/checkState.zn (P1.2 函数级查询系统与 check/build 共享缓存)
        ├─ driver/unitPlan.zn + backend/codegenUnits.zn (P1.2/P1.3 稳定单元划分与按需物化)
        1. lex.zn + parse.zn (+ parse/*)         ──▶ ast.zn (AstArena / SourceFile)
@@ -38,15 +39,16 @@ main.zn (CLI 解析与分发)
 | `hir.zn` | 跨阶段契约：`ResolvedPackage`、`HirModule`、效果位掩码、`PublicApiSummary`、`hirCanonicalTypeText` | `HirModule`, `ResolvedPackage`, `SemaResult` |
 | `stableId.zn` | 稳定跨进程声明/实例标识（`DefId`/`InstanceId`）、纯 Zeno 256 位摘要（`Digest256`）与稳定代码生成分桶 | `Digest256`, `formatDefId`, `formatInstanceId`, `stableUnitBucket` |
 | `summaryTypes.zn` | P3.1 `FileSummary` 与 P3.2 `ModuleSummary` 跨进程无 Arena 下标数据结构 | `FileSummary`, `ModuleSummary` |
+| `packageArtifactTypes.zn` | 包级独立编译 `PackageArtifact` 8 分节跨进程数据结构（位于模块 DAG 底层无环共享） | `PackageArtifact`, `PackageObjectManifest` |
 | `telemetry.zn` | P3.0 原生分阶段编译遥测、JSON/文本格式化与 `<cache>/stats-v1/last.{json,txt}` 原子落盘 | `CompileTelemetry`, `persistAndEmitTelemetry` |
 | `mir.zn` | 跨阶段契约：`MirModule`、`MirFunction`、`MirBlock`、Drop/CFG 与发射选项 | `MirModule`, `MirLowerResult`, `LlvmEmitResult` |
 | `parse.zn` / `resolve.zn` / `sema.zn` / `lowerMir.zn` / `emitLlvm.zn` | 各阶段对外门面（Facade）与内嵌 `example` 自测 | `parseSource`, `resolvePackage`, `checkAndLowerPackage`, `lowerHirToMir`, `emitLlvmIr` |
 
 ### 2.2 内部阶段目录速查（`src/<stage>/`）
 
-- **`src/cache/`**：`codec.zn`（紧凑二进制读写器 `BinWriter`/`BinReader`、48 字节自认证块头、LEB128 变长整数、单段 UTF-8 `StrPool` 与 16 字节 `Hash16Pool`）、`store.zn`（9 目录规范布局、256 路扇出不可变块存储、工具链内容摘要缓存 `tools.zbin`、`ZOB2` 对象块校验/恢复与 LRU 配额清理）、`packageSummary.zn`（跨工程共享闭包包摘要 `package-summaries/`，`ZPS2`）、`snapshotStore.zn`（统一纯 Zeno `build`/`check --changed` 二进制快照 `snapshots/*.zsnap` 与纯 Zeno `links/*.zlnk` 重链）。
-- **`src/session/`**：`snapshot.zn`（不可变输入快照：清单/锁文件/依赖图）、`run.zn`（`check`/`build`/`test`/`api` 会话编排、纯 Zeno 无变化构建与检查快照早退、Dev 多单元增量构建与 `parseUsizeDigits`）、`emit.zn`（`compileProduct` 与 `compileMultiUnitProduct`：子集 MIR → 多单元 LLVM 发射 → 工具链）。
-- **`src/driver/`**：`dependencyGraph.zn`（本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`depIndex.zn`（内存反向桶与迭代 Tarjan SCC 求解器）、`depStore.zn`（按 Key 哈希分桶的懒加载二进制反向依赖索引 `dependency-index/` 与 O(脏分片) delta 补丁）、`queryStore.zn`（`ZQI2` 根索引 + 热冷分离分片 `ZQH2`/`ZQC2` 编解码与按片依赖边提取）、`queryEngine.zn`（纯 Zeno 分片二进制函数级查询系统、受影响依赖传播、Tarjan SCC 效果早停与零变更 0 字节早退）、`unitPlan.zn`（规范类型反向解析、读取热分片预计算 `unitFp` 零冷读取规划单元、对象缓存探测与脏单元按需物化）、`buildState.zn`（阶段计时 `elapsed`、`explain`、纯目录遍历构建/检查快照输入发现与纯 Zeno 回执/重链入口）。
+- **`src/cache/`**：`codec.zn`（紧凑二进制读写器 `BinWriter`/`BinReader`、48 字节自认证块头、LEB128 变长整数、单段 UTF-8 `StrPool` 与 16 字节 `Hash16Pool`）、`store.zn`（10 目录规范布局、256 路扇出不可变块存储、工具链内容摘要缓存 `tools.zbin`、`ZOB2` 对象块校验/恢复与 LRU 配额清理）、`packageArtifact.zn`（可复用二进制包产物 `package-artifacts/`，`ZPA1`/`ZPI1` 编解码与接口稳定指纹）、`packageSummary.zn`（跨工程共享闭包包摘要 `package-summaries/`，`ZPS2`）、`snapshotStore.zn`（统一纯 Zeno `build`/`check --changed` 二进制快照 `snapshots/*.zsnap` 与纯 Zeno `links/*.zlnk` 重链）。
+- **`src/session/`**：`snapshot.zn`（不可变输入快照：清单/锁文件/依赖图）、`run.zn`（`check`/`build`/`test`/`api` 会话编排、纯 Zeno 无变化构建与检查快照早退、包级独立编译编排、Dev 多单元增量构建与 `parseUsizeDigits`）、`emit.zn`（`compileProduct` 与 `compileMultiUnitProduct`：子集 MIR → 独立包/多单元 LLVM 发射 → 工具链）。
+- **`src/driver/`**：`dependencyGraph.zn`（本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`packageBuild.zn`（自底向上包级独立编译 `core`→`alloc`→`std`→本地依赖包、8 分节 `PackageArtifact` 提取、`injectUpstreamArtifactEffects` 闭包包效果注入与独立 `.zobj` 编译）、`depIndex.zn`（内存反向桶与迭代 Tarjan SCC 求解器）、`depStore.zn`（按 Key 哈希分桶的懒加载二进制反向依赖索引 `dependency-index/` 与 O(脏分片) delta 补丁）、`queryStore.zn`（`ZQI2` 根索引 + 热冷分离分片 `ZQH2`/`ZQC2` 编解码与按片依赖边提取）、`queryEngine.zn`（纯 Zeno 分片二进制函数级查询系统、基于上游 `interfaceFingerprint` 的跨包接口早停、受影响依赖传播、Tarjan SCC 效果早停与零变更 0 字节早退）、`unitPlan.zn`（规范类型反向解析、剔除预编译上游符号、读取热分片预计算 `unitFp` 零冷读取规划单元、对象缓存探测与脏单元按需物化）、`buildState.zn`（阶段计时 `elapsed`、`explain`、纯目录遍历构建/检查快照输入发现与纯 Zeno 回执/重链入口）。
 - **`src/backend/`**：`reachability.zn`（入口/导出/析构/虚表 + MIR 操作数可达性）、`layoutAbi.zn`（原 `llvm/layout.zn`，类型尺寸/对齐/ABI 布局）、`link.zn`（`runToolchain`/`runToolchainUnits` 由纯 Zeno `Executor`/`offload` 并发恢复缓存 object 或运行 `clang -c` 并链接、公共 `buildDevLinkArgs` 与运行时库解析，绝不加 `-lc++`）、`codegenUnits.zn`（基于 `DefId`/`InstanceId` 的 Dev 多单元划分与 `unitCount >= 4` 纯标准库专属单元隔离）。
 - **`src/cli/`**：
   - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、默认输出路径与文件读写辅助。

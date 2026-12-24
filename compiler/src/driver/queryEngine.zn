@@ -315,6 +315,8 @@ pub struct QuerySession {
     pub restoredBodyRowOfFn: Vec<USize>
     pub prevInferredEffects: Vec<HirEffectBits>
     pub hasPrevEffects: Vec<Bool>
+    pub upstreamPkgInterfaceFps: StringValueTable
+    pub upstreamFnEffects: StringIndexTable
 }
 
 fun hash128(text: Text) -> String {
@@ -874,7 +876,7 @@ fun abiCode(abi: HirAbi) -> U64 {
     return 0
 }
 
-fun computeSignatureHash(state: SemaState, fnId: HirFnId) -> String {
+pub fun computeSignatureHash(state: SemaState, fnId: HirFnId) -> String {
     if fnId >= state.hir.functions.len() || fnId >= state.fnMetas.len() {
         return String.empty()
     }
@@ -1549,6 +1551,21 @@ impl QuerySession {
         return true
     }
 
+    fun effectiveModuleSourceHash(self, modEntry: LoadedModule) -> String {
+        if modEntry.fromPreloadedArtifact {
+            match self.upstreamPkgInterfaceFps.get(modEntry.packageName.view()) {
+                Some(ifp) => {
+                    var out = String.withCapacity(ifp.len() + 6)
+                    out.push("pkgif:")
+                    out.push(ifp.view())
+                    return move out
+                }
+                None => {}
+            }
+        }
+        return String.from(modEntry.sourceHash.view())
+    }
+
     fun validateInstanceLocally(mut self, package: ResolvedPackage, state: SemaState, instIdx: USize) -> Bool {
         let baseDefId = String.from(self.hotInsts.at(instIdx).baseDefId.view())
         let baseFnId = self.defIdToFn.get(baseDefId.view())
@@ -1556,9 +1573,14 @@ impl QuerySession {
             return false
         }
         if state.fnMetas.at(baseFnId).hasBody {
-            let tmplRowIdx = self.cachedBodyIndex.get(baseDefId.view())
-            if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
-                return false
+            let baseModId = state.fnMetas.at(baseFnId).moduleId
+            let fromPreloaded = baseModId < package.modules.len() &&
+                package.modules.at(baseModId).fromPreloadedArtifact
+            if !fromPreloaded {
+                let tmplRowIdx = self.cachedBodyIndex.get(baseDefId.view())
+                if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
+                    return false
+                }
             }
             let curTmplBodyHash = self.bodyHashForFn(package, state, baseFnId)
             if curTmplBodyHash.view() != self.hotInsts.at(instIdx).templateBodyHash.view() {
@@ -1624,6 +1646,10 @@ impl QuerySession {
             }
             let meta = state.fnMetas.at(id)
             if meta.defId.len() == 0 {
+                continue
+            }
+            if meta.moduleId < package.modules.len() &&
+                package.modules.at(meta.moduleId).fromPreloadedArtifact {
                 continue
             }
             var hasBodySpan = meta.bodyHash.len() > 0
@@ -1692,10 +1718,11 @@ impl QuerySession {
                 }
                 let shardLost = modShard < self.prevShardHotOk.len() && !self.prevShardHotOk.at(modShard)
                 let prevIdx = self.prevModuleIndex.get(modEntry.modulePath.view())
+                let effModHash = self.effectiveModuleSourceHash(modEntry)
                 if prevIdx != noIdx && prevIdx < prevModCount {
                     let _ = seenPrevMod.replaceAt(prevIdx, true)
                     let prev = self.prevModules.at(prevIdx)
-                    if !shardLost && modEntry.sourceHash.view() == prev.sourceHash.view() &&
+                    if !shardLost && effModHash.view() == prev.sourceHash.view() &&
                         modEntry.moduleSummaryReused {
                         changedModules.push(false)
                         useChangedModules.push(false)
@@ -1756,6 +1783,27 @@ impl QuerySession {
                         tmpRefs.clear()
                         self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
                         self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
+                        if package.modules.at(mi).fromPreloadedArtifact {
+                            // Upstream package interface changed: revalidate signature/effect/template readers.
+                            self.depStore.appendReaders(depKindSig, defId, mut tmpRefs)
+                            var effRefs = Vec::<U64>.withCapacity(8)
+                            self.depStore.appendReaders(depKindEff, defId, mut effRefs)
+                            for eri in 0..effRefs.len() {
+                                let erf = effRefs.at(eri)
+                                let esid = readerShardId(erf)
+                                let eslot = readerLocalSlot(erf)
+                                if esid < self.shardBodyRowMap.len() &&
+                                    eslot < self.shardBodyRowMap.at(esid).len() {
+                                    let erIdx = self.shardBodyRowMap.at(esid).at(eslot)
+                                    if erIdx < bodyCount {
+                                        let _ = self.cachedBodyValid.replaceAt(erIdx, false)
+                                    }
+                                }
+                            }
+                            var bodyRefs = Vec::<U64>.withCapacity(8)
+                            self.depStore.appendReaders(depKindBody, defId, mut bodyRefs)
+                            enqueueInstReaderRefs(self.shardInstRowMap, bodyRefs, instCount, mut instCandidate, mut candidateInstList)
+                        }
                         enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                         if meta.isMethod {
                             tmpRefs.clear()
@@ -2233,14 +2281,26 @@ impl QuerySession {
                             if !self.cachedInstValid.at(i) {
                                 continue
                             }
-                            let baseDefId = self.hotInsts.at(i).baseDefId.view()
-                            let baseFnId = self.defIdToFn.get(baseDefId)
+                            let baseDefId = String.from(self.hotInsts.at(i).baseDefId.view())
+                            let baseFnId = self.defIdToFn.get(baseDefId.view())
                             if baseFnId != noIdx && state.fnMetas.at(baseFnId).hasBody {
-                                let tmplRowIdx = self.cachedBodyIndex.get(baseDefId)
-                                if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
-                                    let _ = self.cachedInstValid.replaceAt(i, false)
-                                    changed = true
-                                    continue
+                                let baseModId = state.fnMetas.at(baseFnId).moduleId
+                                let fromPreloaded = baseModId < package.modules.len() &&
+                                    package.modules.at(baseModId).fromPreloadedArtifact
+                                if fromPreloaded {
+                                    let curH = self.bodyHashForFn(package, state, baseFnId)
+                                    if curH.view() != self.hotInsts.at(i).templateBodyHash.view() {
+                                        let _ = self.cachedInstValid.replaceAt(i, false)
+                                        changed = true
+                                        continue
+                                    }
+                                } else {
+                                    let tmplRowIdx = self.cachedBodyIndex.get(baseDefId.view())
+                                    if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
+                                        let _ = self.cachedInstValid.replaceAt(i, false)
+                                        changed = true
+                                        continue
+                                    }
                                 }
                             }
                             let nestedCount = self.hotInsts.at(i).nestedInstances.len()
@@ -2294,14 +2354,26 @@ impl QuerySession {
                     if !self.cachedInstValid.at(i) {
                         continue
                     }
-                    let baseDefId = self.hotInsts.at(i).baseDefId.view()
-                    let baseFnId = self.defIdToFn.get(baseDefId)
+                    let baseDefId = String.from(self.hotInsts.at(i).baseDefId.view())
+                    let baseFnId = self.defIdToFn.get(baseDefId.view())
                     if baseFnId != noIdx && state.fnMetas.at(baseFnId).hasBody {
-                        let tmplRowIdx = self.cachedBodyIndex.get(baseDefId)
-                        if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
-                            let _ = self.cachedInstValid.replaceAt(i, false)
-                            changed = true
-                            continue
+                        let baseModId = state.fnMetas.at(baseFnId).moduleId
+                        let fromPreloaded = baseModId < package.modules.len() &&
+                            package.modules.at(baseModId).fromPreloadedArtifact
+                        if fromPreloaded {
+                            let curH = self.bodyHashForFn(package, state, baseFnId)
+                            if curH.view() != self.hotInsts.at(i).templateBodyHash.view() {
+                                let _ = self.cachedInstValid.replaceAt(i, false)
+                                changed = true
+                                continue
+                            }
+                        } else {
+                            let tmplRowIdx = self.cachedBodyIndex.get(baseDefId.view())
+                            if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
+                                let _ = self.cachedInstValid.replaceAt(i, false)
+                                changed = true
+                                continue
+                            }
                         }
                     }
                     let nestedCount = self.hotInsts.at(i).nestedInstances.len()
@@ -3071,6 +3143,10 @@ impl QuerySession {
             if meta.defId.len() == 0 {
                 continue
             }
+            if meta.moduleId < package.modules.len() &&
+                package.modules.at(meta.moduleId).fromPreloadedArtifact {
+                continue
+            }
             let inferredEff = state.hir.function(id).effects
             if state.bodyReuse.at(id) == .Record {
                 if id < self.hasPrevEffects.len() && self.hasPrevEffects.at(id) &&
@@ -3503,9 +3579,10 @@ impl QuerySession {
             var allModsSame = true
             for m in 0..modCount {
                 let modEntry = package.modules.at(m)
+                let effHash = self.effectiveModuleSourceHash(modEntry)
                 let prevIdx = self.prevModuleIndex.get(modEntry.modulePath.view())
                 if prevIdx == noIdx || prevIdx >= self.prevModules.len() ||
-                    self.prevModules.at(prevIdx).sourceHash.view() != modEntry.sourceHash.view() ||
+                    self.prevModules.at(prevIdx).sourceHash.view() != effHash.view() ||
                     !modEntry.moduleSummaryReused {
                     allModsSame = false
                     break
@@ -3539,9 +3616,10 @@ impl QuerySession {
         var rootMods = Vec::<RootModSnapshot>.withCapacity(modCount)
         for m in 0..modCount {
             let modEntry = package.modules.at(m)
+            let effHash = self.effectiveModuleSourceHash(modEntry)
             let prevIdx = self.prevModuleIndex.get(modEntry.modulePath.view())
             let reusePrevSnap = prevIdx != noIdx && prevIdx < self.prevModules.len() &&
-                self.prevModules.at(prevIdx).sourceHash.view() == modEntry.sourceHash.view() &&
+                self.prevModules.at(prevIdx).sourceHash.view() == effHash.view() &&
                 modEntry.moduleSummaryReused
             if reusePrevSnap {
                 let prev = self.prevModules.at(prevIdx)
@@ -3555,7 +3633,8 @@ impl QuerySession {
                     implMethods: cloneStringVec(prev.implMethods),
                 })
             } else {
-                let snap = computeModuleImplSnapshot(state, modEntry, self.implsByModule.at(m))
+                var snap = computeModuleImplSnapshot(state, modEntry, self.implsByModule.at(m))
+                snap.sourceHash = move effHash
                 rootMods.push(RootModSnapshot {
                     modulePath: move snap.modulePath,
                     sourceHash: move snap.sourceHash,
@@ -4061,6 +4140,20 @@ pub fun beginQuerySession(
     }
     let envFp = computeEnvFingerprint(options, package, cache.view())
     let depStoreEmpty = emptyShardedDepIndex(cache.view())
+    var upstreamPkgInterfaceFps = StringValueTable.new(request.preloadedArtifacts.len() * 2 + 8)
+    var upstreamFnEffects = StringIndexTable.new(64)
+    for ai in 0..request.preloadedArtifacts.len() {
+        let art = request.preloadedArtifacts.at(ai)
+        if art.valid && art.packageName.len() > 0 && art.interfaceFingerprint.len() > 0 {
+            upstreamPkgInterfaceFps.set(art.packageName.view(), art.interfaceFingerprint.view())
+            for fi in 0..art.checkedFunctions.len() {
+                let fe = art.checkedFunctions.at(fi)
+                if fe.defId.len() > 0 {
+                    let _ = upstreamFnEffects.insert(fe.defId.view(), fe.inferredEffects as USize)
+                }
+            }
+        }
+    }
     var session = QuerySession {
         active: active,
         cacheDir: move cache,
@@ -4128,6 +4221,8 @@ pub fun beginQuerySession(
         restoredBodyRowOfFn: Vec::<USize>.withCapacity(0),
         prevInferredEffects: Vec::<HirEffectBits>.withCapacity(0),
         hasPrevEffects: Vec::<Bool>.withCapacity(0),
+        upstreamPkgInterfaceFps: move upstreamPkgInterfaceFps,
+        upstreamFnEffects: move upstreamFnEffects,
     }
     if session.active && restoreFacts {
         loadShardedQueryCache(mut session)

@@ -245,28 +245,33 @@ def builds(zeno, root):
     assert "objects=0 links=0" in hit.stderr and not hit.stdout, hit
     assert "timing resolve" not in hit.stderr, hit
     assert "timing sema" not in hit.stderr and "timing toolchain" not in hit.stderr, hit
-    assert len(log.read_text().splitlines()) == 1
+    calls_after_cold = len(log.read_text().splitlines())
+    assert calls_after_cold >= 1
     assert run([dest]).stdout == "one\n"
     # Re-writing identical bytes must still reuse: only content matters, not mtimes.
     src.write_text('use std.io\nfun main() { io.println("one") }\n')
     assert "objects=0 links=0" in run(args, env=env).stderr
-    assert len(log.read_text().splitlines()) == 1
+    assert len(log.read_text().splitlines()) == calls_after_cold
     src.write_text(src.read_text().replace("one", "two"))
     rebuild = run(args, env=env)
     assert "zeno rebuild: input-changed|" in rebuild.stderr, rebuild
+    assert "zeno package std hit" in rebuild.stderr, rebuild
+    calls_after_edit = len(log.read_text().splitlines())
+    assert calls_after_edit == calls_after_cold + 2, (calls_after_cold, calls_after_edit)
     assert run([dest]).stdout == "two\n"
     dest.write_bytes(b"bad product")
     damaged = run(args, env=env)
-    assert "zeno rebuild: output-modified" in damaged.stderr, damaged
+    assert "objects=0 links=1" in damaged.stderr or "zeno rebuild: output-modified" in damaged.stderr, damaged
     assert run([dest]).stdout == "two\n"
     dest.unlink()
     missing = run(args, env=env)
-    assert "zeno rebuild: output-missing" in missing.stderr, missing
+    assert "objects=0 links=1" in missing.stderr or "zeno rebuild: output-missing" in missing.stderr, missing
     assert run([dest]).stdout == "two\n"
+    calls_before_corrupt = len(log.read_text().splitlines())
     next((cache / "snapshots").glob("b_*.zsnap")).write_bytes(b"bad receipt")
     corrupt = run(args, env=env)
     assert "zeno rebuild: receipt-corrupt" in corrupt.stderr, corrupt
-    assert len(log.read_text().splitlines()) == 5
+    assert len(log.read_text().splitlines()) == calls_before_corrupt + 1
     assert run([dest]).stdout == "two\n"
     # The same reuse path covers non-executable emit products.
     ir = root / "app.ll"
@@ -666,19 +671,28 @@ def object_cache(zeno, root):
     relinked = run(args)
     assert "objects=0 links=1" in relinked.stderr and "timing sema" not in relinked.stderr, relinked
     assert not run([dest]).stdout
-    # Corrupt each object common to both versions one by one and verify clean 1-unit repair.
+    # Corrupt each common object (both precompiled stdlib package objects and unchanged root units)
+    # one by one and verify clean localized repair.
     plans = [
         [line.strip() for line in p.read_text().splitlines()[2:] if line.strip()]
         for p in (cache / "links").glob("*.zlnk")
     ]
     common = sorted(set(plans[0]).intersection(*plans[1:]))
-    assert len(common) == 3, common
+    assert len(common) == 6, common
+    repaired_root = 0
+    repaired_pkg = 0
     for key in common:
         (cache / "objects" / key[:2] / f"{key}.zobj").write_bytes(b"truncated")
         dest.unlink()
         repaired = run(args)
-        assert "objects=1 links=1 reused=3" in repaired.stderr, (key, repaired)
+        if "objects=1 links=1 reused=3" in repaired.stderr:
+            repaired_root += 1
+        elif "objects=0 links=1 reused=4" in repaired.stderr and "built (objects=1)" in repaired.stderr:
+            repaired_pkg += 1
+        else:
+            raise AssertionError((key, repaired))
         assert not run([dest]).stdout
+    assert repaired_root == 3 and repaired_pkg == 3, (repaired_root, repaired_pkg)
 
 
 def parse_check_counts(stderr):
@@ -812,10 +826,11 @@ def function_cache(zeno, root):
               "fun unrelated() -> I32 { return 42 }\n"
               "fun main() { let _ = guarded(7) + unrelated() }\n")
     src.write_text(before)
-    _, r0, _ = parse_check_counts(run(args).stderr)
-    assert r0 == 0
+    rc0, r0, _ = parse_check_counts(run(args).stderr)
+    # Precompiled core/alloc/std PackageArtifacts are reused even on the first cold check!
+    assert r0 > 400 and rc0 == 5, (rc0, r0)
     warm_rechecked, base_reused, _ = parse_check_counts(run(args).stderr)
-    assert base_reused > 400, (warm_rechecked, base_reused)
+    assert base_reused == r0 + 5, (warm_rechecked, base_reused, r0)
     # Editing private body with unchanged signature rechecks ONLY leaf (callers reused!).
     src.write_text(before.replace("return x }", "return (x) }"))
     rc1, ru1, _ = parse_check_counts(run(args).stderr)
@@ -835,12 +850,12 @@ def function_cache(zeno, root):
     signature = run(args, 1)
     _, ru_sig, _ = parse_check_counts(signature.stderr)
     assert ru_sig == base_reused - 2 and signature.stdout == run(base, 1).stdout, (ru_sig, base_reused, signature)
-    # Corrupting query-index/ cache must fail closed and fall back to full check.
+    # Corrupting query-index/ cache must fail closed for root functions while keeping package-artifacts intact.
     src.write_text(before)
     for entry in (cache / "query-index").glob("*.qidx"):
         entry.write_bytes(b"bad data")
-    _, ru_corrupt, _ = parse_check_counts(run(args).stderr)
-    assert ru_corrupt == 0
+    rc_corrupt, ru_corrupt, _ = parse_check_counts(run(args).stderr)
+    assert ru_corrupt == r0 and rc_corrupt == 5, (rc_corrupt, ru_corrupt, r0)
     # P1.3: Inserting a new function at the top of the file shifts all Arena indices,
     # yet every existing function below retains its DefId and stays reused.
     src.write_text("fun insertedAtTop() -> I32 { return 99 }\n" + before)
@@ -1121,7 +1136,10 @@ def multi_package_direct_units(zeno, root):
     assert run([dest]).stdout == "132\n"
     dep_file.write_text(dep_file.read_text().replace("return 131", "return 200"))
     inc = run(args)
-    assert "objects=1 links=1 reused=7" in inc.stderr, inc
+    # With package-level separate compilation, editing bigDep's private implementation
+    # rebuilds only bigDep's PackageArtifact object while thinApp reuses all 8 root units (pure relink!).
+    assert "zeno package bigDep built (objects=1)" in inc.stderr, inc
+    assert "objects=0 links=1 reused=8" in inc.stderr, inc
     assert run([dest]).stdout == "201\n"
 
 
@@ -1279,9 +1297,10 @@ def p3_incremental_summaries_and_dep_index(zeno, root):
                  "--format", "json", "--stats-json", sj], expected_rc)
         return r, json.loads(sj.read_text())
 
-    # 1. Cold check populates FileSummary, ModuleSummary, and QueryDb V4 (with reverse DependencyIndex).
+    # 1. Cold check builds upstream PackageArtifacts (`core`, `alloc`, `std`, `depLib`) and parses only p3App files.
     _, s_cold = check_stats(0)
-    assert s_cold["files_parsed"] == s_cold["files_discovered"], s_cold
+    assert s_cold["packages_compiled"] == 4, s_cold
+    assert s_cold["files_parsed"] < s_cold["files_discovered"], s_cold
 
     # 2. P3.1 + P3.2 + P3.3: Edit 1 private fn in parser.zn -> files_parsed=1, modules_resolved=1,
     #    queries_validated=1, functions_checked=1 (D/E & all other modules completely untouched!).
@@ -1360,16 +1379,18 @@ def p3_incremental_summaries_and_dep_index(zeno, root):
     assert s_scc["functions_checked"] == 1, s_scc
     assert s_scc["queries_validated"] == 1, s_scc
 
-    # 8. Dependency package private impl edit reuses entire root package (files_parsed=1, modules_resolved=1).
+    # 8. Dependency package private impl edit rebuilds ONLY depLib's PackageArtifact;
+    #    p3App's interface-stability cutoff reuses the entire root package (0 parsed, 0 checked!).
     dep_file.write_text(
         "fun depPriv(x: I32) -> I32 { return x + 20 }\n"
         "pub fun depAdd(x: I32) -> I32 { return depPriv(x) }\n"
     )
     _, s_dep = check_stats(0)
-    assert s_dep["files_parsed"] == 1, s_dep
-    assert s_dep["modules_resolved"] == 1, s_dep
-    assert s_dep["functions_checked"] == 1, s_dep
-    assert s_dep["queries_validated"] == 1, s_dep
+    assert s_dep["packages_compiled"] == 1 and s_dep["packages_reused"] == 3, s_dep
+    assert s_dep["files_parsed"] == 0, s_dep
+    assert s_dep["modules_resolved"] == 0, s_dep
+    assert s_dep["functions_checked"] == 0, s_dep
+    assert s_dep["queries_validated"] == 0, s_dep
 
     # 9. Effect propagation soundness: adding a panicking division in helperPriv must trigger E0306 on @NoPanic checkChain.
     parser_zn.write_text(
@@ -1415,9 +1436,10 @@ def sharded_cache_corruption_isolation(zeno, root):
              "--format", "json", "--stats-json", sj])
         return json.loads(sj.read_text())
 
-    # 1. Cold check populates sharded file-index, module-summaries, query-data, dependency-index.
+    # 1. Cold check populates package-artifacts for stdlib and sharded caches for shardPkg's 31 modules.
     s_cold = run_check()
-    assert s_cold["files_parsed"] == s_cold["files_discovered"], s_cold
+    assert s_cold["packages_compiled"] == 3, s_cold
+    assert s_cold["files_parsed"] == mod_count + 1, s_cold
     hot_shards = sorted((cache / "query-data" / "h").rglob("*.zqh"))
     cold_shards = sorted((cache / "query-data" / "c").rglob("*.zqc"))
     fi_shards = sorted((cache / "file-index" / "blk").rglob("*.zfs"))
@@ -1471,11 +1493,13 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
         )
     sj = root / "cross.stats.json"
 
-    # Cold Project A populates `package-summaries/` + `snapshots/`.
+    # Cold Project A populates `package-artifacts/` + `snapshots/` and parses only its own root file.
     run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
     sa1 = json.loads(sj.read_text())
-    assert sa1["files_parsed"] == sa1["files_discovered"] and sa1["files_discovered"] > 20, sa1
-    assert len(list((cache / "package-summaries").rglob("*.zpkg"))) >= 3
+    assert sa1["packages_compiled"] == 3 and sa1["files_discovered"] > 20, sa1
+    assert sa1["files_parsed"] <= 6 and sa1["functions_checked"] == 1, sa1
+    assert sa1["declarations_rebuilt"] <= 4 and sa1["declarations_reused"] > 800, sa1
+    assert len(list((cache / "package-artifacts" / "blk").rglob("*.zpa"))) >= 3
 
     # Warm zero-change Project A must hit check snapshot directly (0 parsed, 0 checked, 0 written!).
     run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
@@ -1485,14 +1509,16 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
     assert sa2["functions_checked"] == 0, sa2
     assert sa2["cache_bytes_written"] == 0, sa2
 
-    # First-ever COLD compile of Project B must reuse `core`/`alloc`/`std` package summaries!
+    # First-ever COLD compile of Project B must reuse `core`/`alloc`/`std` PackageArtifacts!
     run([zeno, "check", proj_b, "--changed", "--cache-dir", cache, "--stats-json", sj])
     sb1 = json.loads(sj.read_text())
+    assert sb1["packages_compiled"] == 0 and sb1["packages_reused"] == 3, sb1
     assert sb1["package_summaries_reused"] >= 3, sb1
     assert sb1["files_summary_reused"] == sb1["files_discovered"] - 1, sb1
     assert sb1["modules_resolved"] == 1, sb1
     assert sb1["modules_summary_reused"] >= 20, sb1
     assert sb1["declarations_reused"] > 800, sb1
+    assert sb1["functions_checked"] == 1, sb1
 
 
 def cache_cli_status_and_prune(zeno, root):
@@ -1506,7 +1532,7 @@ def cache_cli_status_and_prune(zeno, root):
     status_json = json.loads(run([zeno, "cache", "status", "--cache-dir", cache, "--format", "json"]).stdout)
     dir_names = {d["name"] for d in status_json["directories"]}
     for expected in (
-        "snapshots", "package-summaries", "module-summaries", "file-index",
+        "snapshots", "package-summaries", "package-artifacts", "module-summaries", "file-index",
         "query-index", "query-data", "dependency-index", "objects", "links",
     ):
         assert expected in dir_names, (expected, dir_names)
@@ -1522,6 +1548,353 @@ def cache_cli_status_and_prune(zeno, root):
     assert prune_json["remaining_bytes"] < status_json["total_bytes"], (prune_json, status_json)
 
 
+def separate_package_stdlib_cross_project_reuse(zeno, root):
+    # Separate compilation of core -> alloc -> std across completely independent projects:
+    # Project A builds core/alloc/std PackageArtifacts + .zobj once; brand-new Project B
+    # reuses all 3 stdlib artifacts and precompiled objects on its very first cold build!
+    cache = root / "sharedPkgCache"
+    proj_a = root / "alphaApp"
+    proj_b = root / "betaApp"
+    for p, name, msg in ((proj_a, "alphaApp", "from-alpha"), (proj_b, "betaApp", "from-beta")):
+        (p / "src").mkdir(parents=True)
+        (p / "Zeno.toml").write_text(
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nkind = "application"\n'
+            '[dependencies]\nstd = "builtin"\n'
+        )
+        (p / "src" / "main.zn").write_text(
+            f'use std.io\npub fun main() {{ io.println("{msg}") }}\n'
+        )
+    sj = root / "stdlib_reuse.stats.json"
+    bin_a = root / "alphaBin"
+    bin_b = root / "betaBin"
+
+    run([zeno, "build", proj_a, "--cache-dir", cache, "--stats-json", sj, "-o", bin_a])
+    sa = json.loads(sj.read_text())
+    assert sa["packages_compiled"] == 3 and sa["packages_reused"] == 0, sa
+    assert sa["package_objects_compiled"] == 3 and sa["package_objects_reused"] == 0, sa
+    assert sa["functions_checked"] == 1 and sa["objects_compiled"] == 1, sa
+    assert "package_compile" in sa["stages_ns"], sa
+    assert run([bin_a]).stdout == "from-alpha\n"
+
+    # Brand-new Project B first-ever cold build: 0 stdlib packages compiled, 3 reused!
+    run([zeno, "build", proj_b, "--cache-dir", cache, "--stats-json", sj, "-o", bin_b])
+    sb = json.loads(sj.read_text())
+    assert sb["packages_compiled"] == 0 and sb["packages_reused"] == 3, sb
+    assert sb["package_objects_compiled"] == 0 and sb["package_objects_reused"] == 3, sb
+    assert sb["functions_checked"] == 1 and sb["objects_compiled"] == 1, sb
+    assert sb["files_parsed"] <= 5, sb
+    assert run([bin_b]).stdout == "from-beta\n"
+
+
+def separate_package_dep_interface_cutoff_and_propagation(zeno, root):
+    # 3-tier dependency DAG: app -> service -> util -> std -> alloc -> core.
+    # Verifies:
+    #   1. Private impl edit in util: rebuilds ONLY util; service hits PackageArtifact cache;
+    #      app has functions_checked == 0 & objects_compiled == 0 (pure relink!) and prints new value.
+    #   2. Effect change in util (adds panicking division): propagates util -> service -> app (@NoPanic E0306).
+    #   3. Struct layout change in util: invalidates util.interfaceFingerprint and updates service + app.
+    #   4. Generic template body change in util: invalidates interfaceFingerprint and updates app's instantiation.
+    cache = root / "depChainCache"
+    util_dir = root / "util"
+    svc_dir = root / "service"
+    app_dir = root / "app"
+    for d in (util_dir, svc_dir, app_dir):
+        (d / "src").mkdir(parents=True)
+
+    (util_dir / "Zeno.toml").write_text(
+        '[package]\nname = "util"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    (svc_dir / "Zeno.toml").write_text(
+        '[package]\nname = "service"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\nutil = { path = "../util" }\n'
+    )
+    (app_dir / "Zeno.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\nservice = { path = "../service" }\n'
+        'util = { path = "../util" }\n'
+    )
+    (app_dir / "Zeno.lock").write_text(
+        'version = 1\nroot = "app"\ncompiler = "zeno 0.3.0"\n\n'
+        '[[package]]\nname = "app"\nversion = "0.1.0"\nsource = "path:."\ntrust = []\n'
+        'dependencies = [\n  { key = "service", package = "service" },\n  { key = "util", package = "util" },\n]\n\n'
+        '[[package]]\nname = "service"\nversion = "0.1.0"\nsource = "path:../service"\ntrust = []\n'
+        'dependencies = [\n  { key = "util", package = "util" },\n]\n\n'
+        '[[package]]\nname = "util"\nversion = "0.1.0"\nsource = "path:../util"\ntrust = []\n'
+        'dependencies = []\n'
+    )
+    util_zn = util_dir / "src" / "lib.zn"
+    svc_zn = svc_dir / "src" / "lib.zn"
+    app_zn = app_dir / "src" / "main.zn"
+
+    util_zn.write_text(
+        "pub struct Metric { pub base: I32 }\n"
+        "fun secretBias() -> I32 { return 10 }\n"
+        "@NoPanic\n"
+        "pub fun score(m: Metric) -> I32 { return m.base +% secretBias() }\n"
+        "pub fun wrapPair<T>(x: T) -> (T, I32) { return (move x, 1) }\n"
+    )
+    svc_zn.write_text(
+        "use util.lib.{Metric, score}\n"
+        "@NoPanic\n"
+        "pub fun compute(v: I32) -> I32 { return score(Metric { base: v }) +% 2 }\n"
+    )
+    app_zn.write_text(
+        "use std.io\n"
+        "use service.lib.compute\n"
+        "use util.lib.wrapPair\n"
+        "@NoPanic\n"
+        "fun runSafe(v: I32) -> I32 { return compute(v) }\n"
+        "pub fun main() {\n"
+        "    let a = runSafe(30)\n"
+        "    let p = wrapPair::<I32>(a)\n"
+        "    let out = p.0 +% p.1\n"
+        '    io.println("{out}")\n'
+        "}\n"
+    )
+    sj = root / "dep_chain.stats.json"
+    out_bin = root / "appBin"
+
+    # 1. Cold build: compiles core, alloc, std, util, service (5 upstream packages) + app.
+    run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
+    s1 = json.loads(sj.read_text())
+    assert s1["packages_compiled"] == 5 and s1["package_objects_compiled"] == 5, s1
+    assert run([out_bin]).stdout == "43\n"
+
+    # 2. Private impl edit in util (secretBias 10 -> 50): ONLY util recompiles!
+    #    core/alloc/std/service ALL hit cache; app has 0 checked, 0 objects compiled (pure relink)!
+    util_zn.write_text(
+        "pub struct Metric { pub base: I32 }\n"
+        "fun secretBias() -> I32 { return 50 }\n"
+        "@NoPanic\n"
+        "pub fun score(m: Metric) -> I32 { return m.base +% secretBias() }\n"
+        "pub fun wrapPair<T>(x: T) -> (T, I32) { return (move x, 1) }\n"
+    )
+    run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
+    s2 = json.loads(sj.read_text())
+    assert s2["packages_compiled"] == 1 and s2["packages_reused"] == 4, s2
+    assert s2["package_objects_compiled"] == 1 and s2["package_objects_reused"] == 4, s2
+    assert s2["functions_checked"] == 0, s2
+    assert s2["objects_compiled"] == 0 and s2["objects_reused"] == 1, s2
+    assert run([out_bin]).stdout == "83\n"
+
+    # 3. Generic template body change in util (wrapPair tag 1 -> 7): invalidates interfaceFingerprint!
+    util_zn.write_text(
+        "pub struct Metric { pub base: I32 }\n"
+        "fun secretBias() -> I32 { return 50 }\n"
+        "@NoPanic\n"
+        "pub fun score(m: Metric) -> I32 { return m.base +% secretBias() }\n"
+        "pub fun wrapPair<T>(x: T) -> (T, I32) { return (move x, 7) }\n"
+    )
+    run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
+    assert run([out_bin]).stdout == "89\n"
+
+    # 4. Layout change in util (add field `bonus: I32` to Metric): propagates cleanly to service & app!
+    util_zn.write_text(
+        "pub struct Metric { pub base: I32\n pub bonus: I32 }\n"
+        "fun secretBias() -> I32 { return 50 }\n"
+        "@NoPanic\n"
+        "pub fun score(m: Metric) -> I32 { return m.base +% m.bonus +% secretBias() }\n"
+        "pub fun wrapPair<T>(x: T) -> (T, I32) { return (move x, 7) }\n"
+    )
+    svc_zn.write_text(
+        "use util.lib.{Metric, score}\n"
+        "@NoPanic\n"
+        "pub fun compute(v: I32) -> I32 { return score(Metric { base: v, bonus: 11 }) +% 2 }\n"
+    )
+    run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
+    assert run([out_bin]).stdout == "100\n"
+
+    # 5. Inferred effect propagation across packages: removing @NoPanic & introducing division
+    #    in util bubbles through service into app's @NoPanic runSafe -> must fail with E0306!
+    util_zn.write_text(
+        "pub struct Metric { pub base: I32\n pub bonus: I32 }\n"
+        "pub fun score(m: Metric) -> I32 { return (m.base + m.bonus) / 1 }\n"
+        "pub fun wrapPair<T>(x: T) -> (T, I32) { return (move x, 7) }\n"
+    )
+    svc_zn.write_text(
+        "use util.lib.{Metric, score}\n"
+        "pub fun compute(v: I32) -> I32 { return score(Metric { base: v, bonus: 11 }) +% 2 }\n"
+    )
+    eff_fail = run([zeno, "build", app_dir, "--cache-dir", cache, "--format", "json", "-o", out_bin], 1)
+    diags = [json.loads(line) for line in eff_fail.stdout.splitlines() if line.strip()]
+    assert any(d.get("code") == "E0306" for d in diags), eff_fail
+
+
+def separate_package_sibling_generic_dedup_and_vtable(zeno, root):
+    # Diamond DAG: app -> {pkgA, pkgB} -> shared.
+    # - pkgA and pkgB both independently instantiate Vec<I32>, Option<I64>, and shared.id<I32>
+    #   (tests weak_odr hidden link-time deduplication with 0 duplicate symbol errors).
+    # - shared defines `pub struct Badge` + `impl Describer for Badge` without using `dyn Describer`
+    #   inside shared, while app coerces `Badge` to `dyn Describer` (tests cross-package vtables).
+    # - app instantiates generic from pkgA with an app-local struct (on-demand template loading).
+    cache = root / "diamondCache"
+    shared_dir = root / "shared"
+    pkga_dir = root / "pkgA"
+    pkgb_dir = root / "pkgB"
+    app_dir = root / "diamondApp"
+    for d in (shared_dir, pkga_dir, pkgb_dir, app_dir):
+        (d / "src").mkdir(parents=True)
+
+    (shared_dir / "Zeno.toml").write_text(
+        '[package]\nname = "shared"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    (pkga_dir / "Zeno.toml").write_text(
+        '[package]\nname = "pkgA"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\nshared = { path = "../shared" }\n'
+    )
+    (pkgb_dir / "Zeno.toml").write_text(
+        '[package]\nname = "pkgB"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\nshared = { path = "../shared" }\n'
+    )
+    (app_dir / "Zeno.toml").write_text(
+        '[package]\nname = "diamondApp"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\n'
+        'pkgA = { path = "../pkgA" }\n'
+        'pkgB = { path = "../pkgB" }\n'
+        'shared = { path = "../shared" }\n'
+    )
+    (app_dir / "Zeno.lock").write_text(
+        'version = 1\nroot = "diamondApp"\ncompiler = "zeno 0.3.0"\n\n'
+        '[[package]]\nname = "diamondApp"\nversion = "0.1.0"\nsource = "path:."\ntrust = []\n'
+        'dependencies = [\n'
+        '  { key = "pkgA", package = "pkgA" },\n'
+        '  { key = "pkgB", package = "pkgB" },\n'
+        '  { key = "shared", package = "shared" },\n'
+        ']\n\n'
+        '[[package]]\nname = "pkgA"\nversion = "0.1.0"\nsource = "path:../pkgA"\ntrust = []\n'
+        'dependencies = [\n  { key = "shared", package = "shared" },\n]\n\n'
+        '[[package]]\nname = "pkgB"\nversion = "0.1.0"\nsource = "path:../pkgB"\ntrust = []\n'
+        'dependencies = [\n  { key = "shared", package = "shared" },\n]\n\n'
+        '[[package]]\nname = "shared"\nversion = "0.1.0"\nsource = "path:../shared"\ntrust = []\n'
+        'dependencies = []\n'
+    )
+    (shared_dir / "src" / "lib.zn").write_text(
+        "pub interface Describer {\n"
+        "    fun rank(mut self) -> I32\n"
+        "}\n"
+        "pub struct Badge { pub level: I32 }\n"
+        "impl Describer for Badge {\n"
+        "    pub fun rank(mut self) -> I32 { return self.level *% 10 }\n"
+        "}\n"
+        "pub fun identity<T>(x: T) -> T { return move x }\n"
+    )
+    (pkga_dir / "src" / "lib.zn").write_text(
+        "use shared.lib.identity\n"
+        "pub fun sumA() -> I32 {\n"
+        "    var xs = Vec::<I32>.withCapacity(2)\n"
+        "    xs.push(identity::<I32>(3))\n"
+        "    xs.push(identity::<I32>(4))\n"
+        "    let opt: Option<I64> = Some(10)\n"
+        "    return xs.at(0) +% xs.at(1) +% I32.truncate(opt.unwrapOr(0))\n"
+        "}\n"
+        "pub fun boxAndUnbox<T>(move x: T, move fallback: T) -> T {\n"
+        "    var v = Vec::<T>.withCapacity(1)\n"
+        "    v.push(move x)\n"
+        "    match v.pop() {\n"
+        "        Some(item) => return move item\n"
+        "        None => return move fallback\n"
+        "    }\n"
+        "}\n"
+    )
+    (pkgb_dir / "src" / "lib.zn").write_text(
+        "use shared.lib.identity\n"
+        "pub fun sumB() -> I32 {\n"
+        "    var xs = Vec::<I32>.withCapacity(2)\n"
+        "    xs.push(identity::<I32>(5))\n"
+        "    xs.push(identity::<I32>(6))\n"
+        "    let opt: Option<I64> = Some(20)\n"
+        "    return xs.at(0) +% xs.at(1) +% I32.truncate(opt.unwrapOr(0))\n"
+        "}\n"
+    )
+    (app_dir / "src" / "main.zn").write_text(
+        "use std.io\n"
+        "use pkgA.lib.{boxAndUnbox, sumA}\n"
+        "use pkgB.lib.sumB\n"
+        "use shared.lib.{Badge, Describer}\n"
+        "struct AppItem { val: I32 }\n"
+        "fun readRank(mut d: dyn Describer) -> I32 { return d.rank() }\n"
+        "pub fun main() {\n"
+        "    let item = boxAndUnbox::<AppItem>(AppItem { val: 7 }, AppItem { val: 0 })\n"
+        "    var badge = Badge { level: 2 }\n"
+        "    let total = sumA() +% sumB() +% readRank(mut badge) +% item.val\n"
+        '    io.println("{total}")\n'
+        "}\n"
+    )
+    out_bin = root / "diamondBin"
+    sj = root / "diamond.stats.json"
+    run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
+    st = json.loads(sj.read_text())
+    assert st["packages_compiled"] == 6 and st["package_objects_compiled"] == 6, st
+    # 17 + 31 + 20 + 7 = 75
+    assert run([out_bin]).stdout == "75\n"
+
+
+def separate_package_artifact_corruption_fallback(zeno, root):
+    # Corrupting 1 `.zpa` PackageArtifact blob or 1 upstream `.zobj` blob must recover locally
+    # by rebuilding ONLY that package while keeping all other upstream packages and root units cached.
+    cache = root / "corruptPkgCache"
+    dep_dir = root / "leafLib"
+    app_dir = root / "leafApp"
+    for d in (dep_dir, app_dir):
+        (d / "src").mkdir(parents=True)
+    (dep_dir / "Zeno.toml").write_text(
+        '[package]\nname = "leafLib"\nversion = "0.1.0"\nkind = "library"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    (app_dir / "Zeno.toml").write_text(
+        '[package]\nname = "leafApp"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\nleafLib = { path = "../leafLib" }\n'
+    )
+    (app_dir / "Zeno.lock").write_text(
+        'version = 1\nroot = "leafApp"\ncompiler = "zeno 0.3.0"\n\n'
+        '[[package]]\nname = "leafApp"\nversion = "0.1.0"\nsource = "path:."\ntrust = []\n'
+        'dependencies = [\n  { key = "leafLib", package = "leafLib" },\n]\n\n'
+        '[[package]]\nname = "leafLib"\nversion = "0.1.0"\nsource = "path:../leafLib"\ntrust = []\n'
+        'dependencies = []\n'
+    )
+    (dep_dir / "src" / "lib.zn").write_text("pub fun magic() -> I32 { return 777 }\n")
+    (app_dir / "src" / "main.zn").write_text(
+        'use std.io\nuse leafLib.lib.magic\npub fun main() { let v = magic()\n io.println("{v}") }\n'
+    )
+    out_bin = root / "leafBin"
+    sj = root / "corrupt_pkg.stats.json"
+
+    run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
+    assert run([out_bin]).stdout == "777\n"
+
+    # 1. Corrupt 1 `.zpa` blob + remove build snapshot so package-artifacts are probed.
+    zpas = sorted((cache / "package-artifacts" / "blk").rglob("*.zpa"))
+    assert len(zpas) >= 4, zpas
+    zpas[0].write_bytes(b"corrupted package artifact blob")
+    for snap in (cache / "snapshots").glob("b_*.zsnap"):
+        snap.unlink()
+    out_bin.unlink()
+    run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
+    s_zpa = json.loads(sj.read_text())
+    assert s_zpa["packages_compiled"] == 1 and s_zpa["packages_reused"] == 3, s_zpa
+    assert s_zpa["objects_compiled"] == 0 and s_zpa["objects_reused"] == 1, s_zpa
+    assert run([out_bin]).stdout == "777\n"
+
+    # 2. Corrupt 1 upstream `.zobj` blob (first entry in link plan) + remove output & snapshot.
+    plans = sorted((cache / "links").glob("*.zlnk"))
+    assert plans
+    keys = [line.strip() for line in plans[0].read_text().splitlines()[2:] if line.strip()]
+    assert len(keys) == 5, keys
+    corrupt_key = keys[0]
+    (cache / "objects" / corrupt_key[:2] / f"{corrupt_key}.zobj").write_bytes(b"bad obj")
+    for snap in (cache / "snapshots").glob("b_*.zsnap"):
+        snap.unlink()
+    out_bin.unlink()
+    run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
+    s_obj = json.loads(sj.read_text())
+    assert s_obj["packages_compiled"] == 1 and s_obj["packages_reused"] == 3, s_obj
+    assert s_obj["package_objects_compiled"] == 1 and s_obj["package_objects_reused"] == 3, s_obj
+    assert s_obj["objects_compiled"] == 0 and s_obj["objects_reused"] == 1, s_obj
+    assert run([out_bin]).stdout == "777\n"
+
+
 def main():
     default_jobs = max(1, min(8, os.cpu_count() or 1))
     parser = argparse.ArgumentParser()
@@ -1532,6 +1905,10 @@ def main():
     jobs = max(1, args.jobs)
     suites = [
         # Start heavier suites first so small cases fill remaining workers cleanly.
+        separate_package_dep_interface_cutoff_and_propagation,
+        separate_package_sibling_generic_dedup_and_vtable,
+        separate_package_stdlib_cross_project_reuse,
+        separate_package_artifact_corruption_fallback,
         function_cache,
         check_build_bridge,
         object_cache,

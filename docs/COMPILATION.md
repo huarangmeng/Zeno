@@ -100,27 +100,32 @@
 泛型可调用约束会检查参数的访问方式，包括约束之间的转发。对于非 Copy 参数，只读回调和消费回调不可互换；Copy 值按值传递时，读取和移动等价。
 调用泛型回调时，消费形参要求显式移动具名非 Copy 值，拥有型临时值直接交给回调。只读回调借用临时值，由调用方销毁；可变参数的间接调用仍不支持。
 
-Dev 可执行文件在显式 `--jobs 2..32` 或全部非内建模块函数数达到阈值（`>= 128`，默认 8 组）时直接生成多个代码生成单元（`lowerHirSubsetToMir` + `emitLlvmUnitsToFiles`），已彻底移除外部 `llvm-split` 路径与工具依赖；`--jobs 1`、Release、`--emit obj` 和 `--emit llvm-ir` 保持单模块用于确定性校验与双不动点自举。发射阶段仅预计算一次公共类型定义头，按脏单元复用单块 IR 缓冲流式直写 `.unit<u>.ll` 以降低峰值内存，并按各单元实际引用的 HIR 函数集合裁剪 `declare` 外部/跨单元声明。每个声明与泛型实例使用稳定身份（`DefId = PackageIdentity + ModulePath + DeclarationPath`、`InstanceId = DefId + ConcreteGenericArguments + SelectedImplementation`）哈希分配代码生成单元，内部符号（单态实例、drop glue、序列比较、命名闭包环境、static、vtable）同样基于稳定指纹命名，在文件前部新增函数不会引起跨单元大规模失效。链接按单元号 `0..N-1` 排序。
+Dev 可执行文件在显式 `--jobs 2..32` 或全部非内建模块函数数达到阈值（`>= 128`，默认 8 组）时直接生成多个代码生成单元（`lowerHirSubsetToMir` + `emitLlvmUnitsToFiles`），已彻底移除外部 `llvm-split` 路径与工具依赖；所有常规可执行构建（非 `--jobs 1`、`--emit bin`、非自定义 `Handler`）均启用**包级独立编译**，将上游已编译包对象与根包单元（1 或 2..32 个）一并链接；`--jobs 1`、`--emit obj` 和 `--emit llvm-ir` 保持单模块用于确定性校验与双不动点自举。发射阶段仅预计算一次公共类型定义头，按脏单元复用单块 IR 缓冲流式直写 `.unit<u>.ll` 以降低峰值内存，并按各单元实际引用的 HIR 函数集合裁剪 `declare` 外部/跨单元声明。每个声明与泛型实例使用稳定身份（`DefId = PackageIdentity + ModulePath + DeclarationPath`、`InstanceId = DefId + ConcreteGenericArguments + SelectedImplementation`）哈希分配代码生成单元，内部符号（单态实例、drop glue、序列比较、命名闭包环境、static、vtable）同样基于稳定指纹命名，在文件前部新增函数不会引起跨单元大规模失效。链接按上游包拓扑序与根包单元号 `0..N-1` 排序。
 
-### 分片二进制磁盘缓存、摘要持久化、反向依赖索引与 `check`/`build` 互通
+### 包级独立编译（`PackageArtifact`）、分片二进制磁盘缓存与 `check`/`build` 互通
 
-共享磁盘缓存统一组织为 9 个规范目录（所有数据块采用不可变内容寻址 256 路扇出 + 48 字节自认证二进制帧 + 单次原子索引发布；任意单块损坏均局部隔离重建，不破坏其余干净分片）：
+共享磁盘缓存统一组织为 10 个规范目录（所有数据块采用不可变内容寻址 256 路扇出 + 48 字节自认证二进制帧 + 单次原子索引发布；任意单块损坏均局部隔离重建，不破坏其余干净分片）：
 
 ```text
 ~/.zeno/cache/
  ├── snapshots/          # 统一二进制构建/检查快照（ZSN2）与工具二进制内容摘要缓存（tools.zbin）
- ├── package-summaries/  # 跨工程共享的内容寻址闭包包摘要（ZPS2：core/alloc/std 与外部依赖包）
+ ├── package-artifacts/  # 可复用二进制包编译产物（ZPA1 不可变块 + ZPI1 索引：core/alloc/std 与本地依赖包）
+ ├── package-summaries/  # 跨工程共享的内容寻址闭包包摘要（ZPS2：回退/兼容摘要）
  ├── module-summaries/   # 分片二进制 ModuleSummary（ZMI2 索引 + ZMS2 不可变分片）
  ├── file-index/         # 分片二进制 FileSummary（ZFI2 索引 + ZFS2 不可变分片）
  ├── query-index/        # 轻量根查询索引（ZQI2：MS/DL/DT/CU + 分片目录 + depDirHash）
  ├── query-data/         # 热冷分离分片查询数据（Hot ZQH2 含预计算 unitFp；Cold ZQC2 按需懒加载）
  ├── dependency-index/   # 按键哈希分桶的持久化反向依赖索引（ZDD2/ZDB2/ZDW2，增量 delta 补丁）
- ├── objects/            # 256 路扇出内容寻址目标对象块（ZOB2）
+ ├── objects/            # 256 路扇出内容寻址目标对象块（ZOB2，含独立包对象与根包单元对象）
  ├── links/              # 紧凑链接计划（ZLN2）
  └── stats-v1/           # 内建编译遥测（last.json / last.txt）
 ```
 
-- **内建编译遥测（`telemetry.zn` / `zeno stats`）**：每次 `check`/`build`/`test` 自动采集完整分阶段耗时（`stages_ns`）与增量计数器（含 `files_parsed`、`modules_resolved`、`declarations_rebuilt`、`functions_checked` 与 `functions_materialized` 分离统计、`instances_created`/`reused`、`queries_loaded`/`validated`、`cache_bytes_read`/`written`、`cache_shards_read`/`written`、`cache_chunks_reused`、`package_summaries_reused`、`objects_compiled`/`reused`、`link_time`），并原子持久化到 `<cache>/stats-v1/last.json` 与 `last.txt`；可通过 `--stats`、`--stats-json <path>`、`ZENO_STATS_JSON` 或 `zeno stats --format json|text` 直接读取。
+- **包级独立编译与传递接口稳定早停（`packageArtifactTypes.zn` + `cache/packageArtifact.zn` + `driver/packageBuild.zn`）**：
+  - 按严格无环包拓扑序自底向上独立编译闭合上游包（`core` → `alloc` → `std` → 本地/三方依赖包 → 根应用）。每个包产出二进制 `PackageArtifact`（与人工审阅的 `Zeno.api` 独立维护），包含 8 个逻辑分节：`PublicInterface`、`TypeMetadata`（无 Arena 下标 `ModuleSummary`）、`LayoutMetadata`（目标固定尺寸/对齐/布局摘要）、`EffectSummary`（已验证函数推导效果与预编译实例）、`GenericTemplates`（按需泛型/常量模板索引）、`ImplIndex`（含析构与虚表符号）、`ObjectManifest`（已编译 `.zobj` 键与定义符号清单）与 `DependencyFingerprint`（直接上游 `interfaceFingerprint`）。
+  - 下游包消费上游普通跨包调用时直接注入接口、布局与闭包包效果不动点，跳过上游源码读取、词法/语法分析与函数体检查；泛型实例化、非常量字面值求值与跨包内联按需解析对应模板文件。独立包产物中的非泛型函数/static/vtable 以 `hidden` 发射，单态化泛型实例/泛型 shim/闭包与异步 `.ctor` 以 `weak_odr hidden` 发射，确保兄弟包各自实例化同一泛型时链接期无重复符号冲突。
+  - 每个包的 `checkKey` 仅依赖自身源码与直接上游的 `interfaceFingerprint`（排除上游私有非泛型函数体与对象键）。当上游依赖包仅修改私有实现且对外接口/布局/效果/泛型模板稳定时，仅重新编译该包自身 `.zobj`，下游依赖包直接命中 `PackageArtifact`，根应用 `functions_checked = 0` 且 `objects_compiled = 0`，直接重链生成新二进制。
+- **内建编译遥测（`telemetry.zn` / `zeno stats`）**：每次 `check`/`build`/`test` 自动采集完整分阶段耗时（`stages_ns`，含 `package_compile`）与增量计数器（含 `files_parsed`、`modules_resolved`、`declarations_rebuilt`、`functions_checked` 与 `functions_materialized` 分离统计、`instances_created`/`reused`、`queries_loaded`/`validated`、`cache_bytes_read`/`written`、`cache_shards_read`/`written`、`cache_chunks_reused`、`package_summaries_reused`、`packages_compiled`/`reused`、`package_objects_compiled`/`reused`、`objects_compiled`/`reused`、`link_time`），并原子持久化到 `<cache>/stats-v1/last.json` 与 `last.txt`；可通过 `--stats`、`--stats-json <path>`、`ZENO_STATS_JSON` 或 `zeno stats --format json|text` 直接读取。
 - **文件级解析增量与跨工程包摘要（`resolve/fileSummary.zn` + `cache/packageSummary.zn`）**：`core`/`alloc`/`std` 与无 overlay 的非根依赖包按内容键持久化至 `package-summaries/`（单份共享 `StrPool`/`Hash16Pool`），任意新工程首次冷编译即可直接跳过标准库 Lex/Parse 与声明构建；根包模块按约 16–24 模块/片存入 `file-index/`，仅写入脏分片，未变更文件完全跳过词法分析与语法分析（单函数修改仅 `files_parsed = 1`）。
 - **模块级声明与名字解析复用（`resolve/moduleSummary.zn` + `sema/moduleSummarySema.zn`）**：完全基于稳定身份（`DefId`/`ModulePath`/参数化规范类型 `$P<k>`，绝不持久化进程内 Arena 下标）分片二进制持久化至 `module-summaries/`，仅更新脏分片并消除重复读取。上游模块可见面未变时，未变更模块直接恢复名字解析结果与 Sema 声明，无需解析 AST。
 - **热冷分离分片查询系统与分桶反向依赖索引（`driver/queryEngine.zn` + `driver/queryStore.zn` + `driver/depStore.zn`）**：纯 Zeno 二进制实现（`ZQI2`/`ZQH2`/`ZQC2` + `ZDD2`/`ZDB2`/`ZDW2`），去除环境指纹中的 `cwd` 以支持跨工作树复用。冷查询数据（重型依赖表与泛型重放规格）仅对受影响候选或脏代码生成单元按需懒加载；热行预存 `unitFp` 与 `isConcrete` 供 `unitPlan.zn` 零冷读取直算单元指纹；发布时仅编码并写出脏分片，且对反向依赖索引按 `(ShardId, LocalSlot)` 稳定读端引用做 O(脏分片) 增量 delta 补丁，无变更时实现 0 字节写入早退。

@@ -214,15 +214,44 @@ impl LlvmEmitter {
         return self.findDefinedExportFn(name) != noHirFn
     }
 
+    /// Single source of truth for whether `fnId` is defined (vs `declare`d) in the current emitted unit/package.
+    pub fun shouldDefineHirFnInCurrentUnit(self, fnId: HirFnId) -> Bool {
+        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+            return false
+        }
+        let func = self.hir.function(fnId)
+        let sym = self.functionSymbolOfHir(fnId)
+        if self.isPrecompiledSymbol(sym.view()) {
+            return false
+        }
+        if func.isAsync {
+            var ctorSym = String.from(sym.view())
+            ctorSym.push(".ctor")
+            if self.isPrecompiledSymbol(ctorSym.view()) {
+                return false
+            }
+        }
+        if self.options.packageEmitName.len() > 0 {
+            if self.hirFnIsMonoInstance(fnId) || func.name.view().startsWith("__closure_") {
+                return true
+            }
+            return self.packageNameOfFn(fnId) == self.options.packageEmitName.view()
+        }
+        if self.options.unitCount > 1 {
+            if !func.hasBody || func.isExtern {
+                return self.options.unitId == 0
+            }
+            return codegenUnitForHirFn(self.hir, fnId, self.options.unitCount) == self.options.unitId
+        }
+        return true
+    }
+
     pub fun symbolIsDefinedExportInCurrentUnit(self, name: Text) -> Bool {
         let fnId = self.findDefinedExportFn(name)
         if fnId == noHirFn {
             return false
         }
-        if self.options.unitCount <= 1 {
-            return true
-        }
-        return codegenUnitForHirFn(self.hir, fnId, self.options.unitCount) == self.options.unitId
+        return self.shouldDefineHirFnInCurrentUnit(fnId)
     }
 
     pub fun declLineSymbolName(line: Text) -> Text {
@@ -467,7 +496,8 @@ impl LlvmEmitter {
     }
 
     pub fun emitExternDeclarations(mut self) {
-        let filterByUnit = self.options.unitCount > 1 && self.unitReferencedFns.len() == self.hir.functions.len()
+        let filterByUnit = (self.options.unitCount > 1 || self.isSeparateMode()) &&
+            self.unitReferencedFns.len() == self.hir.functions.len()
         for i in 0..self.hir.functions.len() {
             if filterByUnit {
                 if !self.unitReferencedFns.at(i) {
@@ -487,7 +517,7 @@ impl LlvmEmitter {
     }
 
     pub fun emitCrossUnitDeclarations(mut self) {
-        if self.options.unitCount <= 1 {
+        if self.options.unitCount <= 1 && !self.isSeparateMode() {
             return
         }
         let filterByUnit = self.unitReferencedFns.len() == self.hir.functions.len()
@@ -504,7 +534,7 @@ impl LlvmEmitter {
                 continue
             }
             if !func.isExtern && func.hasBody {
-                if codegenUnitForHirFn(self.hir, i, self.options.unitCount) != self.options.unitId {
+                if !self.shouldDefineHirFnInCurrentUnit(i) {
                     if func.isAsync && func.abi == HirAbi.Zeno && self.mirFnUsesCoroutineForHir(func.id) {
                         self.emitAsyncCtorDeclarationForHir(i)
                     } else {
@@ -627,12 +657,14 @@ impl LlvmEmitter {
     }
 
     pub fun emitStaticGlobals(mut self) {
+        let isPkgEmit = self.options.packageEmitName.len() > 0
+        let isSeparate = self.isSeparateMode()
         let isMulti = self.options.unitCount > 1
-        let isPrimary = !isMulti || self.options.unitId == 0
-        if isMulti && !isPrimary {
+        let isPrimary = !isPkgEmit && (!isMulti || self.options.unitId == 0)
+        if isPkgEmit || (isMulti && !isPrimary) {
             self.headerOut.push("@.zeno.entry.argc = external hidden global i32, align 4\n")
             self.headerOut.push("@.zeno.entry.argv = external hidden global ptr, align 8\n")
-        } else if isMulti {
+        } else if isMulti || isSeparate {
             self.headerOut.push("@.zeno.entry.argc = hidden global i32 0, align 4\n")
             self.headerOut.push("@.zeno.entry.argv = hidden global ptr null, align 8\n")
         } else {
@@ -650,9 +682,16 @@ impl LlvmEmitter {
                 align = 1
             }
             let sym = self.staticGlobalSymbol(decl.id)
+            var defineHere = isPrimary
+            if isPkgEmit {
+                defineHere = !self.isPrecompiledSymbol(sym.view()) &&
+                    self.packageNameOfDecl(decl.id) == self.options.packageEmitName.view()
+            } else if isSeparate {
+                defineHere = isPrimary && !self.isPrecompiledSymbol(sym.view())
+            }
             self.headerOut.push("@")
             self.headerOut.push(sym.view())
-            if isMulti && !isPrimary {
+            if !defineHere {
                 self.headerOut.push(" = external hidden global ")
                 self.headerOut.push(ty.view())
                 self.headerOut.push(", align ")
@@ -660,26 +699,29 @@ impl LlvmEmitter {
                 self.headerOut.push("\n")
             } else {
                 let initTok = self.staticConstInitToken(decl.initExpr, decl.targetType)
-                self.headerOut.push(if isMulti { " = hidden global " } else { " = internal global " })
+                self.headerOut.push(if isMulti || isSeparate { " = hidden global " } else { " = internal global " })
                 self.headerOut.push(ty.view())
                 self.headerOut.push(" ")
                 self.headerOut.push(initTok.view())
                 self.headerOut.push(", align ")
                 self.headerOut.pushFormat(align)
                 self.headerOut.push("\n")
+                if isPkgEmit {
+                    self.emittedStaticSymbols.push(String.from(sym.view()))
+                    self.emittedDefinedSymbols.push(String.from(sym.view()))
+                }
             }
         }
         self.headerOut.push("\n")
     }
 
     pub fun emitVtables(mut self) {
+        let isPkgEmit = self.options.packageEmitName.len() > 0
+        let isSeparate = self.isSeparateMode()
         let isMulti = self.options.unitCount > 1
-        let isPrimary = !isMulti || self.options.unitId == 0
+        let isPrimary = !isPkgEmit && (!isMulti || self.options.unitId == 0)
         let hasVtableMask = self.hir.reachableVtables.len() == self.hir.impls.len()
         for i in 0..self.hir.impls.len() {
-            if hasVtableMask && !self.hir.reachableVtables.at(i) {
-                continue
-            }
             let record = self.hir.impls.at(i)
             if !record.hasInterface {
                 continue
@@ -689,15 +731,27 @@ impl LlvmEmitter {
                 continue
             }
             let sym = self.vtableSymbol(i)
+            let ownerPkg = self.packageNameOfModule(record.moduleId)
+            let pkgOwnedConcrete = isPkgEmit && ownerPkg == self.options.packageEmitName.view() &&
+                record.genericParams.len() == 0 && !self.isPrecompiledSymbol(sym.view())
+            if !pkgOwnedConcrete && hasVtableMask && !self.hir.reachableVtables.at(i) {
+                continue
+            }
+            var defineHere = isPrimary
+            if isPkgEmit {
+                defineHere = pkgOwnedConcrete
+            } else if isSeparate {
+                defineHere = isPrimary && !self.isPrecompiledSymbol(sym.view())
+            }
             self.headerOut.push("@")
             self.headerOut.push(sym.view())
-            if isMulti && !isPrimary {
+            if !defineHere {
                 self.headerOut.push(" = external hidden constant [")
                 self.headerOut.pushFormat(count)
                 self.headerOut.push(" x ptr]\n")
                 continue
             }
-            self.headerOut.push(if isMulti { " = hidden constant [" } else { " = private constant [" })
+            self.headerOut.push(if isMulti || isSeparate { " = hidden constant [" } else { " = private constant [" })
             self.headerOut.pushFormat(count)
             self.headerOut.push(" x ptr] [")
             for m in 0..count {
@@ -716,6 +770,10 @@ impl LlvmEmitter {
                 }
             }
             self.headerOut.push("]\n")
+            if isPkgEmit {
+                self.emittedVtableSymbols.push(String.from(sym.view()))
+                self.emittedDefinedSymbols.push(String.from(sym.view()))
+            }
         }
         self.headerOut.push("\n")
     }

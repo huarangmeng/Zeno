@@ -7,6 +7,7 @@ use zeno.backend.codegenUnits.{codegenUnitForHirFn, codegenUnitForKey}
 use zeno.backend.link.probeUnitCacheKeys
 use zeno.cli.options.CliOptions
 use zeno.diag.Diagnostic
+use zeno.driver.packageBuild.UpstreamLinkSummary
 use zeno.driver.queryEngine.{
     CachedBodyRow, CachedInstanceRow, CachedMirRow, CachedUnitRow, QuerySession, StringIndexTable,
     StringValueTable, bodyUnitFingerprint, cloneCachedInstanceRow, instanceUnitFingerprint,
@@ -15,10 +16,10 @@ use zeno.driver.queryEngine.{
 use zeno.driver.queryStore.ColdInstanceRow
 use zeno.hir.{
     HirAbi, HirAnnotation, HirDecl, HirDeclId, HirDeclKind, HirExampleEntry, HirExprId,
-    HirFieldDecl, HirFnId, HirGenericArg, HirGenericArgKind, HirGenericParam, HirModule,
-    HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, HirVariantDecl, HirViewKind,
-    ModuleId, PublicApiItem, ResolvedPackage, emptyQueryCapture, emptyQueryTarget, emptySemaTimings,
-    hirCanonicalTypeText, noHirDecl, noHirExpr, noHirFn, noHirType,
+    HirFieldDecl, HirFnId, HirFunction, HirGenericArg, HirGenericArgKind, HirGenericParam,
+    HirModule, HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, HirVariantDecl,
+    HirViewKind, ModuleId, PublicApiItem, ResolvedPackage, emptyQueryCapture, emptyQueryTarget,
+    emptySemaTimings, hirCanonicalTypeText, noHirDecl, noHirExpr, noHirFn, noHirType,
 }
 use zeno.manifest.zeroSpan
 use zeno.sema.comparisonEffects.recordResolvedCallEffects
@@ -34,7 +35,7 @@ use zeno.sema.types.{
     arrayHirTypeId, dynHirTypeId, freshInferredType, internHirType, makeNamedType, makeTypeShell,
     primitiveHirTypeId, tupleHirTypeId,
 }
-use zeno.stableId.Digest256
+use zeno.stableId.{Digest256, shortFingerprintText}
 
 const noIdx: USize = 18446744073709551615
 
@@ -459,6 +460,12 @@ pub fun parseCanonicalTypeToHir(
 
 pub struct DevUnitPlan {
     pub unitCount: USize
+    pub separatePackageLink: Bool
+    pub upstreamObjectKeys: Vec<String>
+    pub precompiledSymbols: Vec<String>
+    pub precompiledSymSet: StringIndexTable
+    pub precompiledInstSet: StringIndexTable
+    pub upstreamReferencesStdEnv: Bool
     pub unitContentHashes: Vec<String>
     pub hits: Vec<Bool>
     pub objectKeys: Vec<String>
@@ -471,6 +478,67 @@ pub struct DevUnitPlan {
     pub unitRows: Vec<CachedUnitRow>
     pub lowerMask: Vec<Bool>
     pub reachableMask: Vec<Bool>
+}
+
+fun effectiveUnitLlvmSymbol(func: HirFunction) -> String {
+    if func.hasExportedSymbol && func.exportedSymbol.len() > 0 {
+        return String.from(func.exportedSymbol.view())
+    }
+    if func.llvmSymbol.len() > 0 {
+        return String.from(func.llvmSymbol.view())
+    }
+    if func.qualifiedName.len() > 0 {
+        return String.from(func.qualifiedName.view())
+    }
+    return String.from(func.name.view())
+}
+
+fun fnIsPrecompiledInUpstream(func: HirFunction, precompiledSymSet: StringIndexTable) -> Bool {
+    let sym = effectiveUnitLlvmSymbol(func)
+    if sym.len() > 0 && precompiledSymSet.get(sym.view()) != noIdx {
+        return true
+    }
+    if func.isAsync && sym.len() > 0 {
+        var ctor = String.from(sym.view())
+        ctor.push(".ctor")
+        if precompiledSymSet.get(ctor.view()) != noIdx {
+            return true
+        }
+    }
+    return false
+}
+
+fun staticSymbolForDecl(decl: HirDecl) -> String {
+    var out = String.from("zeno.static.")
+    if decl.defId.len() > 0 {
+        out.push(shortFingerprintText(decl.defId.view()).view())
+        return move out
+    }
+    out.pushFormat(decl.id)
+    return move out
+}
+
+fun vtableSymbolForImpl(state: SemaState, implIndex: USize) -> String {
+    var out = String.from("zeno.vtable.")
+    if implIndex < state.hir.impls.len() {
+        let rec = state.hir.impls.at(implIndex)
+        var key = String.withCapacity(64)
+        if rec.targetDecl < state.hir.decls.len() {
+            key.push(state.hir.decls.at(rec.targetDecl).defId.view())
+        } else {
+            key.push(rec.targetName.view())
+        }
+        key.push("::")
+        if rec.interfaceDecl < state.hir.decls.len() {
+            key.push(state.hir.decls.at(rec.interfaceDecl).defId.view())
+        }
+        key.push("::")
+        key.push(hirCanonicalTypeText(state.hir, rec.targetType).view())
+        out.push(shortFingerprintText(key.view()).view())
+        return move out
+    }
+    out.pushFormat(implIndex)
+    return move out
 }
 
 fun isAsciiIdentByte(b: U8) -> Bool {
@@ -630,9 +698,25 @@ pub fun planDevCodegenUnits(
     cache: Text,
     clangPath: Text,
     triple: Text,
+    separatePackageLink: Bool,
+    move upstreamLink: UpstreamLinkSummary,
 ) -> DevUnitPlan {
     let stableCount = state.bodyReuse.len()
     let totalFns = state.hir.functions.len()
+    var precompiledSymSet = StringIndexTable.new(upstreamLink.definedSymbols.len() * 2 + 16)
+    for si in 0..upstreamLink.definedSymbols.len() {
+        let s = upstreamLink.definedSymbols.at(si).view()
+        if s.len() > 0 {
+            let _ = precompiledSymSet.insert(s, si)
+        }
+    }
+    var precompiledInstSet = StringIndexTable.new(upstreamLink.definedInstIds.len() * 2 + 16)
+    for ii in 0..upstreamLink.definedInstIds.len() {
+        let iid = upstreamLink.definedInstIds.at(ii).view()
+        if iid.len() > 0 {
+            let _ = precompiledInstSet.insert(iid, ii)
+        }
+    }
 
     // 1. Index live monomorphized instances and closures.
     var liveMonoByInstId = StringIndexTable.new(state.monoQueue.len() + 16)
@@ -675,7 +759,7 @@ pub fun planDevCodegenUnits(
     let hasEntry = state.hir.hasEntryFn && state.hir.entryFnId < totalFns
     for fnId in 0..stableCount {
         let f = state.hir.function(fnId)
-        if isGenericTemplateFn(state, fnId) || f.isInterfaceMethod {
+        if f.isExample || isGenericTemplateFn(state, fnId) || f.isInterfaceMethod {
             continue
         }
         if !hasEntry {
@@ -813,8 +897,8 @@ pub fun planDevCodegenUnits(
                             enqueueInst(instId, mut reachableInstSet, mut reachableInstIds)
                         }
                     }
+                    continue
                 }
-                continue
             }
             if fnId >= state.fnMetas.len() {
                 continue
@@ -913,7 +997,7 @@ pub fun planDevCodegenUnits(
     }
     var mirRows = Vec::<CachedMirRow>.withCapacity(256)
     var baseTemplateFpMemo = StringValueTable.new(64)
-    var usesStdEnv = false
+    var usesStdEnv = upstreamLink.referencesStdEnv
 
     for fnId in 0..stableCount {
         if !reachableNonGen.at(fnId) {
@@ -924,6 +1008,9 @@ pub fun planDevCodegenUnits(
             usesStdEnv = true
         }
         if isGenericTemplateFn(state, fnId) || func.isInterfaceMethod {
+            continue
+        }
+        if separatePackageLink && fnIsPrecompiledInUpstream(func, precompiledSymSet) {
             continue
         }
         if !func.hasBody || func.isExtern {
@@ -1018,8 +1105,19 @@ pub fun planDevCodegenUnits(
 
     for i in 0..reachableInstIds.len() {
         let instIdText = reachableInstIds.at(i).view()
+        if separatePackageLink && precompiledInstSet.get(instIdText) != noIdx {
+            continue
+        }
         let liveR = liveInstRowByInstId.get(instIdText)
         if liveR != noIdx {
+            let liveQ = liveMonoByInstId.get(instIdText)
+            if separatePackageLink && liveQ != noIdx && liveQ < state.monoFnIds.len() {
+                let mFnId = state.monoFnIds.at(liveQ)
+                if mFnId != noHirFn && mFnId < state.hir.functions.len() &&
+                    fnIsPrecompiledInUpstream(state.hir.function(mFnId), precompiledSymSet) {
+                    continue
+                }
+            }
             let row = liveInstRows.at(liveR)
             let baseFnId = session.defIdToFn.get(row.baseDefId.view())
             let isShim = baseFnId != noIdx && baseFnId < state.hir.functions.len() &&
@@ -1118,6 +1216,9 @@ pub fun planDevCodegenUnits(
         if decl.kind != HirDeclKind.Static {
             continue
         }
+        if separatePackageLink && precompiledSymSet.get(staticSymbolForDecl(decl).view()) != noIdx {
+            continue
+        }
         var sRow = String.from("G:static:")
         sRow.push(decl.defId.view())
         sRow.push("\t")
@@ -1140,6 +1241,9 @@ pub fun planDevCodegenUnits(
         }
         let rec = state.hir.impls.at(ii)
         if !rec.hasInterface || rec.methods.len() == 0 {
+            continue
+        }
+        if separatePackageLink && precompiledSymSet.get(vtableSymbolForImpl(state, ii).view()) != noIdx {
             continue
         }
         var vRow = String.from("G:vtable:")
@@ -1193,6 +1297,9 @@ pub fun planDevCodegenUnits(
         sortStringsInPlace(mut entriesMut)
         var d = Digest256.new()
         d.updateField("ZENO_UNIT_V2")
+        if separatePackageLink {
+            d.updateField("ZENO_SEP_PKG_V1")
+        }
         d.updateU64(u as U64)
         d.updateU64(unitCount as U64)
         d.updateField(session.envFingerprint.view())
@@ -1223,6 +1330,12 @@ pub fun planDevCodegenUnits(
 
     return DevUnitPlan {
         unitCount: unitCount,
+        separatePackageLink: separatePackageLink,
+        upstreamObjectKeys: move upstreamLink.objectKeys,
+        precompiledSymbols: move upstreamLink.definedSymbols,
+        precompiledSymSet: move precompiledSymSet,
+        precompiledInstSet: move precompiledInstSet,
+        upstreamReferencesStdEnv: upstreamLink.referencesStdEnv,
         unitContentHashes: move unitContentHashes,
         hits: move probe.hits,
         objectKeys: move probe.objectKeys,
@@ -1319,6 +1432,9 @@ pub fun materializeDirtyDevUnits(
         if !f.hasBody || f.isExtern || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
             continue
         }
+        if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
+            continue
+        }
         let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
         if u < unitCount && isDirty.at(u) {
             if materializePendingBodyByFnId(mut state, mut package, fnId) {
@@ -1332,6 +1448,9 @@ pub fun materializeDirtyDevUnits(
     var fallbackNeeded = false
     for i in 0..plan.reachableInstIds.len() {
         let instIdText = plan.reachableInstIds.at(i).view()
+        if plan.separatePackageLink && plan.precompiledInstSet.get(instIdText) != noIdx {
+            continue
+        }
         if plan.liveMonoByInstId.get(instIdText) != noIdx {
             continue
         }
@@ -1367,6 +1486,10 @@ pub fun materializeDirtyDevUnits(
         for fnId in 0..stableCount {
             if fnId < plan.reachableNonGen.len() && plan.reachableNonGen.at(fnId) &&
                 state.bodyReuse.at(fnId) == BodyReuse.Restored {
+                if plan.separatePackageLink &&
+                    fnIsPrecompiledInUpstream(state.hir.function(fnId), plan.precompiledSymSet) {
+                    continue
+                }
                 if materializePendingBodyByFnId(mut state, mut package, fnId) {
                     dirtySeedFns.push(fnId)
                 }
@@ -1376,6 +1499,7 @@ pub fun materializeDirtyDevUnits(
 
     // 3. Process only monomorphization requests reachable from newly materialized dirty seeds,
     // never touching uninstantiated mono requests left over from dead functions.
+    let preMatFnCount = state.hir.functions.len()
     instantiateDemandMonosForSeeds(mut state, mut package, dirtySeedFns, dirtySeedMonos)
     recordResolvedCallEffects(mut state)
 
@@ -1386,10 +1510,10 @@ pub fun materializeDirtyDevUnits(
     var lowerMask = Vec::<Bool>.withCapacity(finalFnCount)
     var bfsQueue = Vec::<HirFnId>.withCapacity(finalFnCount)
     for fnId in 0..finalFnCount {
-        var isSeed = false
-        if fnId < stableCount {
+        var isSeed = fnId >= preMatFnCount
+        if !isSeed && fnId < stableCount {
             isSeed = fnId < plan.reachableNonGen.len() && plan.reachableNonGen.at(fnId)
-        } else if fnId < state.fnMetas.len() {
+        } else if !isSeed && fnId < state.fnMetas.len() {
             let meta = state.fnMetas.at(fnId)
             if isClosureDefId(meta.defId.view()) {
                 match meta.defId.view().find("::closure#") {
@@ -1452,6 +1576,17 @@ pub fun materializeDirtyDevUnits(
                 bfsQueue.push(rid)
             }
         }
+        let monoCount = state.fnMetas.at(fnId).depMonoIndices.len()
+        for m in 0..monoCount {
+            let qIdx = state.fnMetas.at(fnId).depMonoIndices.at(m)
+            if qIdx < state.monoFnIds.len() {
+                let mFn = state.monoFnIds.at(qIdx)
+                if mFn != noHirFn && mFn < finalFnCount && !reachableMask.at(mFn) {
+                    let _ = reachableMask.replaceAt(mFn, true)
+                    bfsQueue.push(mFn)
+                }
+            }
+        }
     }
     // Ensure any newly discovered reachable body in a dirty unit is materialized.
     var extraSeedFns = Vec::<HirFnId>.withCapacity(8)
@@ -1464,6 +1599,9 @@ pub fun materializeDirtyDevUnits(
         }
         let f = state.hir.function(fnId)
         if !f.hasBody || f.isExtern || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
+            continue
+        }
+        if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
             continue
         }
         let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
@@ -1502,6 +1640,16 @@ pub fun materializeDirtyDevUnits(
                     bfsQueue.push(rid)
                 }
             }
+            for m in 0..state.fnMetas.at(fnId).depMonoIndices.len() {
+                let qIdx = state.fnMetas.at(fnId).depMonoIndices.at(m)
+                if qIdx < state.monoFnIds.len() {
+                    let mFn = state.monoFnIds.at(qIdx)
+                    if mFn != noHirFn && mFn < reachableMask.len() && !reachableMask.at(mFn) {
+                        let _ = reachableMask.replaceAt(mFn, true)
+                        bfsQueue.push(mFn)
+                    }
+                }
+            }
         }
     }
     let totalAfter = state.hir.functions.len()
@@ -1511,6 +1659,9 @@ pub fun materializeDirtyDevUnits(
         }
         let f = state.hir.function(fnId)
         if !f.hasBody || f.isExtern || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
+            continue
+        }
+        if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
             continue
         }
         let u = codegenUnitForHirFn(state.hir, fnId, unitCount)
