@@ -45,13 +45,21 @@ zeno_runtime_task_spawn_blocking(zeno_runtime_task_scheduler *scheduler,
                                 void *context)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.spawnBlocking");
 
+/* Creates an async task and polls it once on the calling thread. */
+ZENO_RUNTIME_API zeno_runtime_task *
+zeno_runtime_task_spawn_local(zeno_runtime_task_scheduler *scheduler,
+                              zeno_runtime_task_entry entry,
+                              void *context)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.spawnLocal");
+
 /* Returns the scheduler owning the calling task, or null outside a task. */
 ZENO_RUNTIME_API void *
 zeno_runtime_task_current_scheduler(void) ZENO_RUNTIME_NOEXCEPT
     ZENO_RUNTIME_ASM("runtime.task.currentScheduler");
 
+/* Wakes the task identified by a generation-checked waker token. */
 ZENO_RUNTIME_API void
-zeno_runtime_task_wake(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT
+zeno_runtime_task_wake(uint64_t token) ZENO_RUNTIME_NOEXCEPT
     ZENO_RUNTIME_ASM("runtime.task.wake");
 
 /* Returns 0 when cancellation was requested, 1 when already completed or invalid. */
@@ -77,7 +85,7 @@ ZENO_RUNTIME_API void
 zeno_runtime_task_release(zeno_runtime_task *task) ZENO_RUNTIME_NOEXCEPT
     ZENO_RUNTIME_ASM("runtime.task.release");
 
-/* Returns the node id of the task executing on the calling thread, or 0. */
+/* Returns the generation-checked waker token of the current task, or 0. */
 ZENO_RUNTIME_API uint64_t
 zeno_runtime_task_current_task(void) ZENO_RUNTIME_NOEXCEPT
     ZENO_RUNTIME_ASM("runtime.task.currentTask");

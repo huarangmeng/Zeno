@@ -5,7 +5,7 @@ use alloc.vec.Vec
 use core.alloc.{Allocation, Allocator, GlobalAllocator, Layout}
 use core.ffi.{CFunction, CPointer}
 use core.future.{Context, Future, Poll, Waker}
-use core.mem.{alignOf, offsetOf, sizeOf}
+use core.mem.{alignOf, offsetOf, sizeOf, swap}
 use core.raw.{
     atomicFetchSubU64, isNull, nullPtr, ptrAddr, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut,
     ptrWrite,
@@ -27,6 +27,13 @@ trust extern "C" fun hostSpawn(
 
 @Export("runtime.task.spawnBlocking") @May(Alloc, Sync, State) @NoPanic
 trust extern "C" fun hostSpawnBlocking(
+    scheduler: CPointer<U8>,
+    entry: CFunction<fun(CPointer<U8>) -> I32>,
+    context: CPointer<U8>,
+) -> CPointer<U8>
+
+@Export("runtime.task.spawnLocal") @May(Alloc, Sync, State, Block) @NoPanic
+trust extern "C" fun hostSpawnLocal(
     scheduler: CPointer<U8>,
     entry: CFunction<fun(CPointer<U8>) -> I32>,
     context: CPointer<U8>,
@@ -369,6 +376,7 @@ fun spawnFutureInternal<T: Send + Escapable, F: Future<T> + Send + Escapable>(
     move group: Option<Shared<Mutex<ScopeQueue<T>>>>,
     groupIndex: USize,
     useBlockingPool: Bool,
+    localAsync: Bool,
 ) -> Result<Task<T>, TaskError> {
     if isNull::<U8>(scheduler) {
         return Err(TaskError.SpawnFailed)
@@ -407,6 +415,8 @@ fun spawnFutureInternal<T: Send + Escapable, F: Future<T> + Send + Escapable>(
     var node: CPointer<U8> = nullPtr::<U8>()
     if useBlockingPool {
         node = trust { hostSpawnBlocking(scheduler, entry, payload) }
+    } else if localAsync {
+        node = trust { hostSpawnLocal(scheduler, entry, payload) }
     } else {
         node = trust { hostSpawn(scheduler, entry, payload) }
     }
@@ -487,7 +497,7 @@ pub fun spawn<T: Send + Escapable, F: Future<T> + Send + Escapable>(move future:
         return emptyTask::<T>()
     }
     let noGroup: Option<Shared<Mutex<ScopeQueue<T>>>> = None
-    match spawnFutureInternal::<T, F>(scheduler, move future, move noGroup, 0, false) {
+    match spawnFutureInternal::<T, F>(scheduler, move future, move noGroup, 0, false, false) {
         Ok(task) => return move task,
         Err(_) => return emptyTask::<T>(),
     }
@@ -548,6 +558,7 @@ impl Executor {
             move noGroup,
             0,
             useBlockingPool,
+            !useBlockingPool,
         ) {
             Ok(created) => move created,
             Err(err) => return Err(move err),
@@ -582,10 +593,7 @@ impl<T> Task<T> {
 
     destroy {
         if !isNull::<U8>(self.reserved) {
-            let completed: I32 = trust { hostTaskIsCompleted(self.reserved) }
-            if completed == 0 {
-                let _ = trust { hostTaskCancel(self.reserved) }
-            }
+            let _ = trust { hostTaskCancel(self.reserved) }
             trust { hostTaskRelease(self.reserved) }
         }
         releaseTaskCell::<T>(self.cell)
@@ -598,13 +606,9 @@ impl<T> Future<Result<T, TaskError>> for Task<T> {
             let outcome: Result<T, TaskError> = Err(TaskError.SpawnFailed)
             return .Ready(move outcome)
         }
-        let completed: I32 = trust { hostTaskIsCompleted(self.reserved) }
+        let completed: I32 = trust { hostTaskRegisterWaiter(self.reserved, cx.waker().id()) }
         if completed == 0 {
-            let _ = trust { hostTaskRegisterWaiter(self.reserved, cx.waker().id()) }
-            let completedAfterWait: I32 = trust { hostTaskIsCompleted(self.reserved) }
-            if completedAfterWait == 0 {
-                return .Pending
-            }
+            return .Pending
         }
         match move takeCellResult::<T>(self.cell) {
             Some(result) => return .Ready(move result),
@@ -712,7 +716,7 @@ impl<T: Send + Escapable> Scope<T> {
             MutexGuard.unlock(move guard)
         }
         let groupState = self.reserved.clone()
-        match spawnFutureInternal::<T, F>(scheduler, move future, Some(move groupState), index, false) {
+        match spawnFutureInternal::<T, F>(scheduler, move future, Some(move groupState), index, false, false) {
             Ok(task) => {
                 var guard = self.reserved.lock()
                 let _ = guard.value.tasks.replaceAt(index, Some(move task))
@@ -726,24 +730,20 @@ impl<T: Send + Escapable> Scope<T> {
 
     /// Awaits all child tasks in the group and returns their results in spawn order.
     pub async fun joinAll(mut self) -> Result<Vec<T>, TaskError> {
-        var count: USize = 0
+        var tasks = Vec::<Option<Task<T>>>.withCapacity(0)
         if true {
-            let guard = self.reserved.lock()
-            count = guard.value.tasks.len()
+            var guard = self.reserved.lock()
+            let count = guard.value.tasks.len()
+            tasks = Vec::<Option<Task<T>>>.withCapacity(count)
+            swap(mut guard.value.tasks, mut tasks)
+            guard.value.remaining = 0
+            MutexGuard.unlock(move guard)
         }
-        var results = Vec::<T>.withCapacity(count)
+        var results = Vec::<T>.withCapacity(tasks.len())
         var firstError: Option<TaskError> = None
         var index: USize = 0
-        while index < count {
-            var extracted: Option<Task<T>> = None
-            if true {
-                var guard = self.reserved.lock()
-                extracted = guard.value.tasks.replaceAt(index, None::<Task<T>>)
-                if extracted.isSome() && guard.value.remaining > 0 {
-                    guard.value.remaining -= 1
-                }
-                MutexGuard.unlock(move guard)
-            }
+        while index < tasks.len() {
+            let extracted = tasks.replaceAt(index, None::<Task<T>>)
             match move extracted {
                 Some(task) => {
                     var current = move task
@@ -784,38 +784,36 @@ impl<T: Send + Escapable> Scope<T> {
 
     /// Requests cancellation of all remaining unfinished tasks in the group.
     pub fun cancelRemaining(mut self) {
-        var guard = self.reserved.lock()
+        var tasks = Vec::<Option<Task<T>>>.withCapacity(0)
+        if true {
+            var guard = self.reserved.lock()
+            swap(mut guard.value.tasks, mut tasks)
+            MutexGuard.unlock(move guard)
+        }
         var index: USize = 0
-        while index < guard.value.tasks.len() {
-            let extracted = guard.value.tasks.replaceAt(index, None::<Task<T>>)
+        while index < tasks.len() {
+            let extracted = tasks.replaceAt(index, None::<Task<T>>)
             match move extracted {
                 Some(task) => {
                     let _ = task.cancel()
-                    let _ = guard.value.tasks.replaceAt(index, Some(move task))
+                    let _ = tasks.replaceAt(index, Some(move task))
                 }
                 None => {}
             }
             index += 1
         }
-        MutexGuard.unlock(move guard)
+        if true {
+            var guard = self.reserved.lock()
+            swap(mut guard.value.tasks, mut tasks)
+            MutexGuard.unlock(move guard)
+        }
     }
 
     destroy {
         var pending = Vec::<Option<Task<T>>>.withCapacity(0)
         if true {
             var guard = self.reserved.lock()
-            var index: USize = 0
-            while index < guard.value.tasks.len() {
-                let extracted = guard.value.tasks.replaceAt(index, None::<Task<T>>)
-                match move extracted {
-                    Some(task) => {
-                        let _ = task.cancel()
-                        pending.push(Some(move task))
-                    }
-                    None => {}
-                }
-                index += 1
-            }
+            swap(mut guard.value.tasks, mut pending)
             guard.value.remaining = 0
             guard.value.waiter = 0
             MutexGuard.unlock(move guard)
@@ -825,6 +823,7 @@ impl<T: Send + Escapable> Scope<T> {
             let extracted = pending.replaceAt(waitIndex, None::<Task<T>>)
             match move extracted {
                 Some(task) => {
+                    let _ = task.cancel()
                     waitTask::<T>(move task)
                 }
                 None => {}

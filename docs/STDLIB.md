@@ -72,7 +72,7 @@
 | `std` | `fs` / `path` | `readToString`/`readBytes`/`writeText`/`writeBytes`/`writeAtomic`、`createDirAll`/`rename`/`removeFile`/`exists`/`tryExists`/`metadata`/`canonicalize`/`readDir`（稳定字典序）、`PathBuf` | 源码与清单加载、模块路径规范化、`Zeno.lock`/`Zeno.api`/缓存原子发布 |
 | `std` | `env` / `process` | `env.args`/`tryArgs`/`var`/`tryVar`/`currentDir`；`tryArgs` 报告参数编码、读取或分配错误；`tryVar` 区分未设置、空值和查询错误；`process.exit`、`Command`（`arg`/`args`/`env`/`currentDir`/`status`/`output`）；`ProcessError` 区分无效输入、路径编码错误和宿主分配失败 | CLI 参数解析、环境变量配置、调用 `clang`/链接器与执行示例测试 |
 | `std` | `time` | `Duration`、`Instant`、`SystemTime`；`tryNow` 和 `Instant.tryElapsed` 区分读取错误和有效零值，`now`、`elapsed` 保留零值回退 | `--timings` 阶段计时、共享缓存 14 天过期淘汰 |
-| `std` | `thread` / `sync` / `task` | `Mutex`/`MutexGuard`、`Condvar`（`waitTimeout` 接收纳秒）、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`；`Thread.spawn`/`join`；`Executor`/`Scope`/`Task`/`spawn`/`offload`（双 worker 池、单次分配 `TaskCell`、每 worker 队列与工作窃取、任务内当前调度器解析） | 同步、共享状态保护与异步任务调度 |
+| `std` | `thread` / `sync` / `task` | `Mutex`/`MutexGuard`、`Condvar`（`waitTimeout` 接收纳秒）、`Once`（不捕获变量的 C 回调）、`Atomic<U64>`；`Thread.spawn`/`join`；`Executor`/`Scope`/`Task`/`spawn`/`offload`（双 worker 池、单次分配 `TaskCell`、无锁 worker 队列/工作窃取、idle 唤醒与首 poll 内联、任务内当前调度器解析） | 同步、共享状态保护与异步任务调度 |
 | `std` | `os` | `Handle.fromFile`、`closeChecked`、`closeBestEffort` | 转移文件句柄所有权；两种关闭方式都消费句柄 |
 
 `process.exit(code)` 不返回，不执行 Zeno 析构，也不会触发 Zeno 的 panic 或 OOM 处理；可从自定义 panic 或 OOM 处理器调用。

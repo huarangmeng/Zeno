@@ -31,6 +31,8 @@ const schedFreeList: ISize = 56
 const schedSpin: ISize = 64
 const schedChunkCount: ISize = 72
 const schedChunks: ISize = 80
+const schedAsyncIdle: ISize = 88
+const schedBlockIdle: ISize = 96
 const schedLifeMutex: ISize = 128
 const schedWaitMutex: ISize = 192
 const schedWaitCond: ISize = 256
@@ -49,6 +51,7 @@ const nodeScheduler: ISize = 56
 const nodeEntry: ISize = 64
 const nodeContext: ISize = 72
 const nodePoolIndex: ISize = 80
+const nodeGeneration: ISize = 88
 const nodeSize: USize = 128
 
 // Per-worker scheduling cell layout.
@@ -62,14 +65,18 @@ const workerMutex: ISize = 64
 const workerCond: ISize = 128
 const workerSize: USize = 256
 
-// Node slab: chunks of 64 nodes are indexed with a 16-bit free-list slot and
-// guarded by a 48-bit monotonic tag packed into the same atomic word (ABA-safe).
+// Node slab: chunks of 64 nodes are indexed with an 18-bit slot and guarded
+// by a 46-bit monotonic tag packed into the same atomic word (ABA-safe).
+// Worker queues use the same index/tag token encoding.
 const poolChunkNodes: USize = 64
-const poolMaxChunks: USize = 256
-const poolChunksArraySize: USize = 2048
+const poolMaxChunks: USize = 4095
+const poolChunksArraySize: USize = 32768
 const poolIndexNone: U64 = 18446744073709551615
-const freeIndexMask: U64 = 65535
-const freeTagMask: U64 = 281474976710655
+const tokenIndexBits: U64 = 18
+const freeIndexMask: U64 = 262143
+const freeTagMask: U64 = 70368744177663
+const spinBeforePark: USize = 64
+const stealBatch: USize = 4
 
 const nodeQueued: U64 = 1
 const nodeRunning: U64 = 2
@@ -156,11 +163,11 @@ fun pushFreePoolIndex(sched: CPointer<U8>, index: USize) {
     let node = nodeFromPoolIndex(sched, index)
     while true {
         let word = atomicLoadU64(ptrAsConst(freeSlot))
-        let tag = word >> 16
+        let tag = word >> tokenIndexBits
         let nextPlus = word & freeIndexMask
         atomicStoreU64(slotU64(node, nodeNext), nextPlus)
         let newTag = (tag +% 1) & freeTagMask
-        let newWord = (newTag << 16) | ((index as U64) + 1)
+        let newWord = (newTag << tokenIndexBits) | ((index as U64) + 1)
         let update = atomicCompareExchangeU64(freeSlot, word, newWord)
         if update.0 {
             return
@@ -176,11 +183,11 @@ fun popFreePoolNode(sched: CPointer<U8>) -> CPointer<U8> {
         if indexPlus == 0 {
             return nullPtr::<U8>()
         }
-        let tag = word >> 16
+        let tag = word >> tokenIndexBits
         let node = nodeFromPoolIndex(sched, (indexPlus - 1) as USize)
         let nextPlus = atomicLoadU64(ptrAsConst(slotU64(node, nodeNext)))
         let newTag = (tag +% 1) & freeTagMask
-        let newWord = (newTag << 16) | nextPlus
+        let newWord = (newTag << tokenIndexBits) | nextPlus
         let update = atomicCompareExchangeU64(freeSlot, word, newWord)
         if update.0 {
             return node
@@ -230,55 +237,119 @@ fun allocNode(sched: CPointer<U8>) -> CPointer<U8> {
     if !isNull::<U8>(pooled) {
         return pooled
     }
-    let grown = growPool(sched)
-    if !isNull::<U8>(grown) {
-        return grown
-    }
-    let fresh = allocBytes(nodeSize)
-    if !isNull::<U8>(fresh) {
-        writeU64(fresh, nodePoolIndex, poolIndexNone)
-    }
-    return fresh
+    return growPool(sched)
 }
 
 fun pushFreeNode(sched: CPointer<U8>, node: CPointer<U8>) {
     let poolIndex = readU64(node, nodePoolIndex)
     if poolIndex == poolIndexNone {
-        freeBytes(node)
         return
     }
     pushFreePoolIndex(sched, poolIndex as USize)
 }
 
 // ============================================================================
-// 每 worker 队列、窃取与停放
+// 每 worker 无锁队列、窃取与停放
 // ============================================================================
 
-fun popQueueLocked(worker: CPointer<U8>) -> CPointer<U8> {
-    let head = readU64(worker, workerHead)
-    if head == 0 {
-        return nullPtr::<U8>()
+fun poolIdleSlot(sched: CPointer<U8>, kind: U64) -> CPointer<U64> {
+    if kind == kindBlocking {
+        return slotU64(sched, schedBlockIdle)
     }
-    let node = pointerFromU64(head)
-    let next = readU64(node, nodeNext)
-    if next == 0 {
-        writeU64(worker, workerHead, 0)
-        writeU64(worker, workerTail, 0)
-    } else {
-        writeU64(worker, workerHead, next)
+    return slotU64(sched, schedAsyncIdle)
+}
+
+fun setWorkerIdle(worker: CPointer<U8>, idle: Bool) {
+    let index = readU64(worker, workerIndex)
+    if index >= 64 {
+        return
     }
-    writeU64(node, nodeNext, 0)
-    return node
+    let bit = (1 as U64) << index
+    let idleSlot = poolIdleSlot(workerSched(worker), readU64(worker, workerKind))
+    while true {
+        let word = atomicLoadU64(ptrAsConst(idleSlot))
+        var next = word & ~bit
+        if idle {
+            next = word | bit
+        }
+        if next == word {
+            return
+        }
+        let update = atomicCompareExchangeU64(idleSlot, word, next)
+        if update.0 {
+            return
+        }
+    }
+}
+
+fun chooseWorker(sched: CPointer<U8>, kind: U64, count: USize) -> CPointer<U8> {
+    let workers = poolArray(sched, kind)
+    let idle = atomicLoadU64(ptrAsConst(poolIdleSlot(sched, kind)))
+    var limitMask: U64 = 18446744073709551615
+    if count < 64 {
+        limitMask = ((1 as U64) << (count as U64)) - 1
+    }
+    let candidates = idle & limitMask
+    if candidates != 0 {
+        var bitIndex: USize = 0
+        var bits = candidates
+        while (bits & 1) == 0 {
+            bits = bits >> 1
+            bitIndex += 1
+        }
+        if bitIndex < count {
+            return workerAt(workers, bitIndex)
+        }
+    }
+    let ticket = atomicFetchAddU64(slotU64(sched, schedSpin), 1)
+    return workerAt(workers, (ticket % (count as U64)) as USize)
+}
+
+fun pushWorkerStack(worker: CPointer<U8>, node: CPointer<U8>) {
+    let poolIndex = readU64(node, nodePoolIndex)
+    if poolIndex == poolIndexNone {
+        return
+    }
+    let indexPlus = poolIndex +% 1
+    let headSlot = slotU64(worker, workerHead)
+    while true {
+        let word = atomicLoadU64(ptrAsConst(headSlot))
+        atomicStoreU64(slotU64(node, nodeNext), word)
+        let tag = word >> tokenIndexBits
+        let newTag = (tag +% 1) & freeTagMask
+        let newWord = (newTag << tokenIndexBits) | indexPlus
+        let update = atomicCompareExchangeU64(headSlot, word, newWord)
+        if update.0 {
+            return
+        }
+    }
+}
+
+fun popWorkerStack(worker: CPointer<U8>) -> CPointer<U8> {
+    let sched = workerSched(worker)
+    let headSlot = slotU64(worker, workerHead)
+    while true {
+        let word = atomicLoadU64(ptrAsConst(headSlot))
+        let indexPlus = word & freeIndexMask
+        if indexPlus == 0 {
+            return nullPtr::<U8>()
+        }
+        let node = nodeFromPoolIndex(sched, (indexPlus - 1) as USize)
+        let nextToken = atomicLoadU64(ptrAsConst(slotU64(node, nodeNext)))
+        let tag = word >> tokenIndexBits
+        let newTag = (tag +% 1) & freeTagMask
+        let newWord = (newTag << tokenIndexBits) | (nextToken & freeIndexMask)
+        let update = atomicCompareExchangeU64(headSlot, word, newWord)
+        if update.0 {
+            atomicStoreU64(slotU64(node, nodeNext), 0)
+            return node
+        }
+    }
+    return nullPtr::<U8>()
 }
 
 fun popOwnWorker(worker: CPointer<U8>) -> CPointer<U8> {
-    let mutex = condOf(worker, workerMutex)
-    if lockMutex(mutex) != syncOk {
-        return nullPtr::<U8>()
-    }
-    let node = popQueueLocked(worker)
-    let _ = unlockMutex(mutex)
-    return node
+    return popWorkerStack(worker)
 }
 
 fun stealFromPeers(worker: CPointer<U8>) -> CPointer<U8> {
@@ -294,37 +365,42 @@ fun stealFromPeers(worker: CPointer<U8>) -> CPointer<U8> {
     while offset < count {
         let index = (selfIndex + offset) % count
         let peer = workerAt(workers, index)
-        let peerMutex = condOf(peer, workerMutex)
-        if lockMutex(peerMutex) == syncOk {
-            let node = popQueueLocked(peer)
-            let _ = unlockMutex(peerMutex)
-            if !isNull::<U8>(node) {
-                return node
+        let node = popWorkerStack(peer)
+        if !isNull::<U8>(node) {
+            var stolen: USize = 1
+            while stolen < stealBatch {
+                let extra = popWorkerStack(peer)
+                if isNull::<U8>(extra) {
+                    break
+                }
+                pushWorkerStack(worker, extra)
+                stolen += 1
             }
+            return node
         }
         offset += 1
     }
     return nullPtr::<U8>()
 }
 
-fun enqueueNodeToWorker(worker: CPointer<U8>, node: CPointer<U8>) {
+fun wakeWorkerIfParked(worker: CPointer<U8>) {
+    if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) == 0 {
+        return
+    }
     let mutex = condOf(worker, workerMutex)
     if lockMutex(mutex) != syncOk {
         return
     }
-    writeU64(node, nodeNext, 0)
-    let tail = readU64(worker, workerTail)
-    if tail == 0 {
-        writeU64(worker, workerHead, pointerToU64(node))
-    } else {
-        writeU64(pointerFromU64(tail), nodeNext, pointerToU64(node))
-    }
-    writeU64(worker, workerTail, pointerToU64(node))
-    if readU64(worker, workerParked) != 0 {
-        writeU64(worker, workerParked, 0)
+    if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) != 0 {
+        atomicStoreU64(slotU64(worker, workerParked), 0)
         let _ = signalCondvar(condOf(worker, workerCond))
     }
     let _ = unlockMutex(mutex)
+}
+
+fun enqueueNodeToWorker(worker: CPointer<U8>, node: CPointer<U8>) {
+    pushWorkerStack(worker, node)
+    wakeWorkerIfParked(worker)
 }
 
 fun enqueueNode(sched: CPointer<U8>, node: CPointer<U8>) {
@@ -336,10 +412,7 @@ fun enqueueNode(sched: CPointer<U8>, node: CPointer<U8>) {
     if count == 0 {
         return
     }
-    let workers = poolArray(sched, kind)
-    let ticket = atomicFetchAddU64(slotU64(sched, schedSpin), 1)
-    let index = (ticket % (count as U64)) as USize
-    let worker = workerAt(workers, index)
+    let worker = chooseWorker(sched, kind, count)
     enqueueNodeToWorker(worker, node)
 }
 
@@ -366,6 +439,29 @@ fun releaseWorkerRef(sched: CPointer<U8>) {
     }
 }
 
+fun nextGeneration(node: CPointer<U8>) -> U64 {
+    let slot = slotU64(node, nodeGeneration)
+    let current = atomicLoadU64(ptrAsConst(slot))
+    return (current +% 1) & 65535
+}
+
+fun nodeToken(node: CPointer<U8>) -> U64 {
+    let generation = atomicLoadU64(ptrAsConst(slotU64(node, nodeGeneration))) & 65535
+    return (pointerToU64(node) << 16) | generation
+}
+
+fun tokenPointer(token: U64) -> CPointer<U8> {
+    return pointerFromU64(token >> 16)
+}
+
+fun tokenMatchesNode(token: U64, node: CPointer<U8>) -> Bool {
+    if token == 0 || isNull::<U8>(node) {
+        return false
+    }
+    let generation = atomicLoadU64(ptrAsConst(slotU64(node, nodeGeneration))) & 65535
+    return (token & 65535) == generation
+}
+
 fun releaseNode(node: CPointer<U8>) {
     if isNull::<U8>(node) {
         return
@@ -375,6 +471,7 @@ fun releaseNode(node: CPointer<U8>) {
     if previous != 1 {
         return
     }
+    atomicStoreU64(slotU64(node, nodeGeneration), nextGeneration(node))
     let sched = nodeSched(node)
     pushFreeNode(sched, node)
     releaseScheduler(sched)
@@ -403,7 +500,8 @@ fun wakeWorkerPool(sched: CPointer<U8>, kind: U64) {
         let worker = workerAt(workers, index)
         let mutex = condOf(worker, workerMutex)
         if lockMutex(mutex) == syncOk {
-            writeU64(worker, workerParked, 0)
+            atomicStoreU64(slotU64(worker, workerParked), 0)
+            setWorkerIdle(worker, false)
             let _ = broadcastCondvar(condOf(worker, workerCond))
             let _ = unlockMutex(mutex)
         }
@@ -459,8 +557,10 @@ fun completeNode(node: CPointer<U8>) {
         }
     }
     if waiterId != 0 {
-        let waiter = pointerFromU64(waiterId)
-        wakeNode(waiter)
+        let waiter = tokenPointer(waiterId)
+        if tokenMatchesNode(waiterId, waiter) {
+            wakeNode(waiter)
+        }
         releaseNode(waiter)
     }
     // Releasing the scheduler-owned run reference may reclaim the node.
@@ -503,9 +603,10 @@ fun runNode(node: CPointer<U8>) {
     }
     let entry = pointerFromU64(readU64(node, nodeEntry))
     let context = pointerFromU64(readU64(node, nodeContext))
+    let previousTask = currentTaskPointer()
     setCurrentTaskPointer(node)
     let done = invokeIntCallback(entry, context)
-    setCurrentTaskPointer(nullPtr::<U8>())
+    setCurrentTaskPointer(previousTask)
     if done != 0 {
         completeNode(node)
     } else {
@@ -529,28 +630,50 @@ fun workerMain(workerArg: CPointer<U8>) -> Unit {
             node = stealFromPeers(worker)
         }
         if isNull::<U8>(node) {
+            var spun: USize = 0
+            while spun < spinBeforePark {
+                if atomicLoadU64(ptrAsConst(slotU64(sched, schedShutdown))) != 0 {
+                    break
+                }
+                node = popOwnWorker(worker)
+                if !isNull::<U8>(node) {
+                    break
+                }
+                spun += 1
+            }
+        }
+        if isNull::<U8>(node) {
+            if atomicLoadU64(ptrAsConst(slotU64(sched, schedShutdown))) != 0 {
+                break
+            }
             if lockMutex(mutex) != syncOk {
                 break
             }
-            let lockedNode = popQueueLocked(worker)
-            if !isNull::<U8>(lockedNode) {
-                let _ = unlockMutex(mutex)
-                node = lockedNode
-            } else {
-                if atomicLoadU64(ptrAsConst(slotU64(sched, schedShutdown))) != 0 {
+            node = popOwnWorker(worker)
+            if isNull::<U8>(node) {
+                atomicStoreU64(slotU64(worker, workerParked), 1)
+                setWorkerIdle(worker, true)
+                node = popOwnWorker(worker)
+                if isNull::<U8>(node) {
+                    if atomicLoadU64(ptrAsConst(slotU64(sched, schedShutdown))) != 0 {
+                        setWorkerIdle(worker, false)
+                        atomicStoreU64(slotU64(worker, workerParked), 0)
+                        let _ = unlockMutex(mutex)
+                        break
+                    }
+                    let waitStatus = waitCondvar(cond, mutex)
+                    setWorkerIdle(worker, false)
+                    atomicStoreU64(slotU64(worker, workerParked), 0)
                     let _ = unlockMutex(mutex)
-                    break
+                    if waitStatus != syncOk {
+                        break
+                    }
+                    continue
                 }
-                writeU64(worker, workerParked, 1)
-                let waitStatus = waitCondvar(cond, mutex)
-                writeU64(worker, workerParked, 0)
-                if waitStatus != syncOk {
-                    let _ = unlockMutex(mutex)
-                    break
-                }
-                let _ = unlockMutex(mutex)
-                continue
             }
+            setWorkerIdle(worker, false)
+            atomicStoreU64(slotU64(worker, workerParked), 0)
+            let _ = unlockMutex(mutex)
         }
         runNode(node)
     }
@@ -761,7 +884,7 @@ pub fun taskRuntimeRelease(sched: CPointer<U8>) {
     releaseScheduler(sched)
 }
 
-fun spawnNode(
+fun createNode(
     sched: CPointer<U8>,
     kind: U64,
     entry: CFunction<fun(CPointer<U8>) -> I32>,
@@ -791,7 +914,21 @@ fun spawnNode(
     writeU64(node, nodeWaiter, 0)
     writeU64(node, nodeBlockWaiters, 0)
     writeU64(node, nodeKind, kind)
+    atomicStoreU64(slotU64(node, nodeGeneration), nextGeneration(node))
     let _ = atomicFetchAddU64(slotU64(sched, schedRefs), 1)
+    return node
+}
+
+fun spawnNode(
+    sched: CPointer<U8>,
+    kind: U64,
+    entry: CFunction<fun(CPointer<U8>) -> I32>,
+    context: CPointer<U8>,
+) -> CPointer<U8> {
+    let node = createNode(sched, kind, entry, context)
+    if isNull::<U8>(node) {
+        return nullPtr::<U8>()
+    }
     enqueueNode(sched, node)
     return node
 }
@@ -804,6 +941,23 @@ pub fun taskSpawn(
     context: CPointer<U8>,
 ) -> CPointer<U8> {
     return spawnNode(sched, kindAsync, entry, context)
+}
+
+/// Creates an async task and polls it once on the calling thread before it can
+/// be handed off to the worker pool.
+@Export("runtime.task.spawnLocal")
+@Abi(C)
+pub fun taskSpawnLocal(
+    sched: CPointer<U8>,
+    entry: CFunction<fun(CPointer<U8>) -> I32>,
+    context: CPointer<U8>,
+) -> CPointer<U8> {
+    let node = createNode(sched, kindAsync, entry, context)
+    if isNull::<U8>(node) {
+        return nullPtr::<U8>()
+    }
+    runNode(node)
+    return node
 }
 
 @Export("runtime.task.spawnBlocking")
@@ -829,8 +983,14 @@ pub fun taskCurrentScheduler() -> CPointer<U8> {
 
 @Export("runtime.task.wake")
 @Abi(C)
-pub fun taskWake(task: CPointer<U8>) {
-    wakeNode(task)
+pub fun taskWake(token: U64) {
+    if token == 0 {
+        return
+    }
+    let node = tokenPointer(token)
+    if tokenMatchesNode(token, node) {
+        wakeNode(node)
+    }
 }
 
 @Export("runtime.task.cancel")
@@ -852,6 +1012,9 @@ pub fun taskCancel(task: CPointer<U8>) -> I32 {
 pub fun taskWait(task: CPointer<U8>) -> I32 {
     if isNull::<U8>(task) {
         return 1
+    }
+    if (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) != 0 {
+        return 0
     }
     let sched = nodeSched(task)
     let waitMutex = condOf(sched, schedWaitMutex)
@@ -896,9 +1059,15 @@ pub fun taskRegisterWaiter(task: CPointer<U8>, waiterId: U64) -> I32 {
         return 1
     }
     var waiterNode = nullPtr::<U8>()
+    var targetId = waiterId
     if waiterId != 0 {
-        waiterNode = pointerFromU64(waiterId)
-        retainNode(waiterNode)
+        let candidate = tokenPointer(waiterId)
+        if tokenMatchesNode(waiterId, candidate) {
+            waiterNode = candidate
+            retainNode(waiterNode)
+        } else {
+            targetId = 0
+        }
     }
     let waiterSlot = slotU64(task, nodeWaiter)
     let stateSlot = slotU64(task, nodeState)
@@ -909,19 +1078,19 @@ pub fun taskRegisterWaiter(task: CPointer<U8>, waiterId: U64) -> I32 {
     var previous: U64 = 0
     while true {
         let current = atomicLoadU64(ptrAsConst(waiterSlot))
-        let update = atomicCompareExchangeU64(waiterSlot, current, waiterId)
+        let update = atomicCompareExchangeU64(waiterSlot, current, targetId)
         if update.0 {
             previous = current
             break
         }
     }
     if previous != 0 {
-        releaseNode(pointerFromU64(previous))
+        releaseNode(tokenPointer(previous))
     }
     if (atomicLoadU64(ptrAsConst(stateSlot)) & nodeCompleted) != 0 {
         // Completion may have exchanged the slot first; only the winner of this
         // CAS owns the retained reference.
-        let claimed = atomicCompareExchangeU64(waiterSlot, waiterId, 0)
+        let claimed = atomicCompareExchangeU64(waiterSlot, targetId, 0)
         if claimed.0 {
             releaseNode(waiterNode)
         }
@@ -943,7 +1112,7 @@ pub fun taskCurrentTask() -> U64 {
     if isNull::<U8>(current) {
         return 0
     }
-    return pointerToU64(current)
+    return nodeToken(current)
 }
 
 @Export("runtime.task.currentCancelled")

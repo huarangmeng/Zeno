@@ -67,6 +67,7 @@ EXPECTED_SYMBOLS=(
     runtime.task.runtimeRelease
     runtime.task.spawn
     runtime.task.spawnBlocking
+    runtime.task.spawnLocal
     runtime.task.currentScheduler
     runtime.task.wake
     runtime.task.cancel
