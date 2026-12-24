@@ -4,11 +4,12 @@ use std.io.{eprintln, println}
 use std.process.Command
 use std.time.Instant
 use zeno.backend.codegenUnits.{resolvedUnitCount, shouldEmitMultiUnit}
+use zeno.cache.snapshotStore.{probeCheckSnapshot, publishCheckSnapshot}
 use zeno.driver.buildState.{
-    buildReceiptForSnapshot, cacheRoot, discoverBuildSnapshotInputs, driverPath, elapsed, explain,
-    printTimingNanos,
+    buildReceiptForSnapshot, cacheRoot, discoverBuildSnapshotInputs, discoverCheckSnapshotInputs,
+    driverPath, elapsed, explain, printTimingNanos, publishBuildReceiptWithPrune,
 }
-use zeno.driver.queryEngine.{beginQuerySession, writeQueryDbText}
+use zeno.driver.queryEngine.{beginQuerySession, commitPendingQueryIndex}
 use zeno.driver.unitPlan.{materializeDirtyDevUnits, planDevCodegenUnits}
 use zeno.cli.checkState.checkWithReuse
 use zeno.backend.link.{executableOutputPath, resolveClangPath}
@@ -91,6 +92,50 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
     var receipt = String.empty()
     var relinkFailed = false
     var snapshotInputs = Vec::<String>.withCapacity(0)
+    var checkSnapshotInputs = Vec::<String>.withCapacity(0)
+    if command == "check" && options.changed && !options.hasOverlay && !options.hasEdits {
+        let cacheDir = cacheRoot(options)
+        if cacheDir.len() > 0 {
+            let checkManifest = if request.singleFile {
+                prepareSingleFileManifest(request.manifest, request)
+            } else {
+                cloneManifest(request.manifest)
+            }
+            let rootDir = projectRootDir(options)
+            let cacheStart = Instant.now()
+            let discStart = Instant.now()
+            checkSnapshotInputs = discoverCheckSnapshotInputs(options, request, rootDir.view())
+            telemetry.discoverNs = discStart.elapsed().nanos
+            let probed = probeCheckSnapshot(
+                cacheDir.view(),
+                options,
+                checkManifest,
+                checkSnapshotInputs,
+            )
+            telemetry.cacheProbeNs = cacheStart.elapsed().nanos
+            telemetry.cacheBytesRead += probed.bytesRead
+            elapsed(options, "cache", cacheStart)
+            if probed.hit {
+                telemetry.filesDiscovered = probed.filesDiscovered
+                telemetry.cacheHitKind = String.from("check-hit")
+                telemetry.functionsTotal = probed.cachedBodyCount + probed.uncacheableCount
+                telemetry.functionsChecked = 0
+                telemetry.functionsReused = probed.cachedBodyCount
+                telemetry.instancesReused = probed.cachedInstCount
+                if options.explain {
+                    var msg = String.from("zeno check rechecked=")
+                    msg.pushFormat(probed.uncacheableCount)
+                    msg.push(" reused=")
+                    msg.pushFormat(probed.cachedBodyCount)
+                    msg.push(" instances=")
+                    msg.pushFormat(probed.cachedInstCount)
+                    eprintln(msg.view())
+                    eprintln("zeno reuse: verified check snapshot, files=0 rechecked=0")
+                }
+                return reportDiagnostics(mut projectDiagnostics, projectFiles, options.format)
+            }
+        }
+    }
     if command == "build" {
         let kind = options.emitKind.view()
         if kind != "bin" && kind != "obj" && kind != "llvm-ir" {
@@ -115,6 +160,8 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         let probe = buildReceiptForSnapshot(options, buildManifest, snapshotInputs, output.view(), "probe")
         relinkFailed = probe.relinkFailed
         receipt = move probe.token
+        telemetry.cacheBytesRead += probe.bytesRead
+        telemetry.cacheBytesWritten += probe.bytesWritten
         let cacheElapsedNs = cacheStart.elapsed().nanos
         telemetry.cacheProbeNs = cacheElapsedNs
         elapsed(options, "cache", cacheStart)
@@ -160,6 +207,7 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
     telemetry.filesSummaryReused = resolved.filesSummaryReused
     telemetry.modulesResolved = resolved.modulesResolved
     telemetry.modulesSummaryReused = resolved.modulesSummaryReused
+    telemetry.packageSummariesReused = resolved.packageSummariesReused
     telemetry.cacheBytesRead += resolved.cacheBytesRead
     telemetry.cacheBytesWritten += resolved.cacheBytesWritten
     appendDiagnostics(mut diagnostics, resolved.diagnostics)
@@ -224,6 +272,7 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         telemetry.queriesValidated = session.queriesValidated
         telemetry.instancesReused = session.reusedInstances
         telemetry.cacheBytesRead += session.cacheBytesRead
+        telemetry.cacheShardsRead += session.shardsRead
         elapsed(options, "query-probe", probeStart)
         lowerPendingBodies(mut state, mut package)
         var summary = finalizeState(mut state, mut package, semaOptions)
@@ -286,8 +335,15 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         telemetry.unitPlanNs = planStart.elapsed().nanos
         elapsed(options, "unit-plan", planStart)
         let qdbStart = Instant.now()
-        let qdbText = session.buildQueryDbText(state, package, plan.mirRows, plan.unitRows)
-        let qdbPath = String.from(session.cachePath.view())
+        let prevSessionRead = session.cacheBytesRead
+        let prevSessionWritten = session.cacheBytesWritten
+        let prevShardsRead = session.shardsRead
+        let pendingQuery = session.prepareQueryPublish(state, package, plan.unitRows)
+        telemetry.cacheBytesRead += session.cacheBytesRead - prevSessionRead
+        telemetry.cacheBytesWritten += session.cacheBytesWritten - prevSessionWritten
+        telemetry.cacheShardsRead += session.shardsRead - prevShardsRead
+        telemetry.cacheShardsWritten += session.shardsWritten
+        telemetry.cacheChunksReused += session.chunksReused
         if request.enableSummaryCache && request.cacheDir.len() > 0 {
             telemetry.cacheBytesWritten += persistModuleSummariesIfNeeded(
                 state,
@@ -299,7 +355,11 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         telemetry.queryBuildNs = qdbStart.elapsed().nanos
         elapsed(options, "query-build", qdbStart)
         let matStart = Instant.now()
+        let matPrevRead = session.cacheBytesRead
+        let matPrevShards = session.shardsRead
         materializeDirtyDevUnits(mut session, mut state, mut package, mut plan)
+        telemetry.cacheBytesRead += session.cacheBytesRead - matPrevRead
+        telemetry.cacheShardsRead += session.shardsRead - matPrevShards
         telemetry.unitMaterializeNs = matStart.elapsed().nanos
         telemetry.functionsMaterialized = state.timings.materializedBodies
         telemetry.filesParsed += package.lazyFilesParsed
@@ -313,15 +373,20 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         if !ok {
             return reportDiagnostics(mut diagnostics, files, options.format)
         }
-        if qdbPath.len() > 0 && qdbText.len() > 0 {
+        if pendingQuery.indexPath.len() > 0 && pendingQuery.indexBytes.len() > 0 {
             let qWriteStart = Instant.now()
-            telemetry.cacheBytesWritten += writeQueryDbText(qdbPath.view(), qdbText.view())
+            telemetry.cacheBytesWritten += commitPendingQueryIndex(move pendingQuery)
             telemetry.cachePublishNs += qWriteStart.elapsed().nanos
         }
         if receipt.len() == 64 {
             let publishStart = Instant.now()
-            let _ = buildReceiptForSnapshot(
-                options, package.rootManifest, snapshotInputs, output.view(), receipt.view(),
+            telemetry.cacheBytesWritten += publishBuildReceiptWithPrune(
+                options,
+                package.rootManifest,
+                snapshotInputs,
+                output.view(),
+                receipt.view(),
+                telemetry.objectsCompiled > 0,
             )
             telemetry.cachePublishNs += publishStart.elapsed().nanos
             elapsed(options, "cache-publish", publishStart)
@@ -333,7 +398,12 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
     }
 
     let semaStart = Instant.now()
-    var sema = checkWithReuse(options, request, mut package, semaOptions, command == "check", mut telemetry)
+    var checkOutcome = checkWithReuse(options, request, mut package, semaOptions, command == "check", mut telemetry)
+    var sema = move checkOutcome.sema
+    let checkQueryIndexPath = move checkOutcome.queryIndexPath
+    let checkCachedBodies = checkOutcome.cachedBodyCount
+    let checkUncacheable = checkOutcome.uncacheableCount
+    let checkCachedInsts = checkOutcome.cachedInstCount
     telemetry.filesParsed += package.lazyFilesParsed
     telemetry.lexParseNs += package.lazyParseNanos
     elapsed(options, "sema", semaStart)
@@ -381,6 +451,24 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
                 Err(_) => reportUnreadableApi(apiPath.view(), mut diagnostics)
             }
         }
+        if !hasErrorDiagnostic(diagnostics) && options.changed &&
+            !options.hasOverlay && !options.hasEdits && checkSnapshotInputs.len() > 0 {
+            let cacheDir = cacheRoot(options)
+            if cacheDir.len() > 0 {
+                let snapPubStart = Instant.now()
+                telemetry.cacheBytesWritten += publishCheckSnapshot(
+                    cacheDir.view(),
+                    options,
+                    package.rootManifest,
+                    checkSnapshotInputs,
+                    checkQueryIndexPath.view(),
+                    checkCachedBodies,
+                    checkUncacheable,
+                    checkCachedInsts,
+                )
+                telemetry.cachePublishNs += snapPubStart.elapsed().nanos
+            }
+        }
         return reportDiagnostics(mut diagnostics, files, options.format)
     }
     if command == "api" {
@@ -396,7 +484,14 @@ fun runSourceCommandInner(command: Text, options: CliOptions, mut telemetry: Com
         )
         if status == 0 && receipt.len() == 64 {
             let publishStart = Instant.now()
-            let _ = buildReceiptForSnapshot(options, package.rootManifest, snapshotInputs, output.view(), receipt.view())
+            telemetry.cacheBytesWritten += publishBuildReceiptWithPrune(
+                options,
+                package.rootManifest,
+                snapshotInputs,
+                output.view(),
+                receipt.view(),
+                telemetry.objectsCompiled > 0,
+            )
             telemetry.cachePublishNs += publishStart.elapsed().nanos
             elapsed(options, "cache-publish", publishStart)
         }

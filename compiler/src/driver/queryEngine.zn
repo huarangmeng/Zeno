@@ -1,21 +1,39 @@
-//! Function-level incremental query system (P1.2):
+//! Function-level incremental query system (P1.2 + P3.3 + Sharded Binary Cache):
 //! Models parseFile, resolveModule, resolveSignature, checkBody, inferEffects,
 //! instantiate, layoutOf, lowerMir, and emitCodegenUnit with stable DefId/InstanceId
-//! keys, fine-grained dependency tracking, early cutoff, and pure-Zeno authenticated
-//! persistence under <cache>/checks-v1/.
+//! keys, fine-grained dependency tracking, early cutoff, and sharded two-tier
+//! (Hot/Cold) binary persistence under `<cache>/query-index/`, `<cache>/query-data/`,
+//! and `<cache>/dependency-index/`.
 
 use core.traits.Ordering
 use std.env
-use std.fs.{createDirAll, metadata, readToString, writeAtomic}
+use std.fs.{canonicalize, readBytes}
 use std.time.Instant
 use zeno.ast.Visibility
+use zeno.cache.store.{
+    cachedToolContentDigest, computeShardCount, shardBucketForKey, writeBytesAtomicSafe,
+}
 use zeno.cli.options.CliOptions
 use zeno.driver.buildState.cacheRoot
 use zeno.driver.depIndex.{
-    DependencyIndex, ReverseBucketMap, computeTarjanSccs, emptyDependencyIndex,
-    expandTransitiveLayoutDecls, leafNameFromDefId, modulePathFromDefId, newDependencyIndex,
+    ReverseBucketMap, computeTarjanSccs, leafNameFromDefId, modulePathFromDefId,
+}
+use zeno.driver.depStore.{
+    DepEdge, ShardedDepIndex, depKindBody, depKindCon, depKindEff, depKindImpB, depKindImpI,
+    depKindInsB, depKindInsI, depKindLayB, depKindLayI, depKindMet, depKindNam, depKindSig,
+    diffSortedDepEdges, emptyShardedDepIndex, openShardedDepIndex, publishFullDepIndex,
+    readerLocalSlot, readerShardId,
 }
 use zeno.driver.dependencyGraph.pathJoin
+use zeno.driver.queryStore.{
+    ColdBodyRow, ColdInstanceRow, DecodedColdShard, HotBodyRow, HotInstanceRow, QueryDepPair,
+    QueryShardDirEntry, RootDeclSnapshot, RootModSnapshot, RootQueryIndex, RootTypeEdge,
+    RootUnitRow, cloneColdBodyRow, cloneColdInstanceRow, cloneHotBodyRow, cloneHotInstanceRow,
+    decodeColdQueryShard, decodeHotQueryShard, decodeRootQueryIndex, emptyColdBodyRow,
+    emptyColdInstanceRow, encodeColdQueryShard, encodeHotQueryShard, encodeRootQueryIndex,
+    extractShardDepEdges, loadColdShardFromDisk, loadHotShardFromDisk, queryIndexFilePath,
+    storeColdShard, storeHotShard,
+}
 use zeno.hir.{
     HirAbi, HirAnnotation, HirAnnotationKind, HirDecl, HirDeclId, HirDeclKind, HirEffectBits,
     HirFnId, HirFunction, HirLayoutKind, HirModule, HirReturnMode, HirTrustLevel, HirTypeId,
@@ -31,10 +49,10 @@ use zeno.sema.state.{BodyReuse, FnMeta, SemaState}
 use zeno.sema.support.{containsStringValue, methodBucket}
 use zeno.sema.symbols.{moduleTopLevelSymbolByName, scopeLookupSymbol}
 use zeno.sema.typeInfer.typeContainsInferred
-use zeno.stableId.{Digest256, fingerprintText, stableHashU64}
+use zeno.stableId.{Digest256, fastHash128Hex, fingerprintText, stableHashU64}
 
 const noIdx: USize = 18446744073709551615
-const queryFormatHeader: Text = "ZENO_QUERY_V4"
+const queryFormatHeader: Text = "ZENO_QUERY_BIN_V5"
 
 pub struct StringIndexTable {
     pub keys: Vec<String>
@@ -163,6 +181,7 @@ pub struct CachedBodyRow {
     pub directEffects: HirEffectBits
     pub inferredEffects: HirEffectBits
     pub outputHash: String
+    pub unitFp: String
     pub calls: Vec<String>
     pub refDefIds: Vec<String>
     pub depSigs: Vec<DepPair>
@@ -181,6 +200,8 @@ pub struct CachedInstanceRow {
     pub directEffects: HirEffectBits
     pub inferredEffects: HirEffectBits
     pub outputHash: String
+    pub unitFp: String
+    pub isConcrete: Bool
     pub argLayouts: Vec<DepPair>
     pub argTraits: Vec<DepPair>
     pub calledDefIds: Vec<String>
@@ -220,8 +241,15 @@ pub struct PrevDeclSnapshot {
     pub visCode: U64
 }
 
+pub struct PendingQueryCommit {
+    pub indexPath: String
+    pub indexBytes: Buffer
+    pub chunkBytesWritten: USize
+}
+
 pub struct QuerySession {
     pub active: Bool
+    pub cacheDir: String
     pub cachePath: String
     pub envFingerprint: String
     pub reusedBodies: USize
@@ -232,6 +260,11 @@ pub struct QuerySession {
     pub queriesValidated: USize
     pub cacheBytesRead: USize
     pub cacheBytesWritten: USize
+    pub shardsRead: USize
+    pub shardsWritten: USize
+    pub chunksReused: USize
+    pub publishedBodyCount: USize
+    pub publishedInstCount: USize
     pub queryLoadNanos: U64
     pub defIdToFn: StringIndexTable
     pub duplicateFnDefIds: Vec<Bool>
@@ -251,193 +284,37 @@ pub struct QuerySession {
     pub methodMemo: StringValueTable
     pub traitMemo: StringValueTable
     pub nameMemo: StringValueTable
-    pub cachedBodies: Vec<CachedBodyRow>
+    pub baseTemplateUnitFpMemo: StringValueTable
+    // Two-tier sharded query cache state (Hot loaded eagerly; Cold & DepIndex loaded lazily).
+    pub hotBodies: Vec<HotBodyRow>
     pub cachedBodyIndex: StringIndexTable
-    pub cachedInstances: Vec<CachedInstanceRow>
+    pub hotInsts: Vec<HotInstanceRow>
     pub cachedInstIndex: StringIndexTable
     pub cachedBodyValid: Vec<Bool>
     pub cachedInstValid: Vec<Bool>
-    pub cachedMirRows: Vec<CachedMirRow>
     pub cachedUnitRows: Vec<CachedUnitRow>
+    pub prevShardCount: USize
+    pub prevShardDirs: Vec<QueryShardDirEntry>
+    pub prevShardHotOk: Vec<Bool>
+    pub shardBodyRowMap: Vec<Vec<USize>>
+    pub shardInstRowMap: Vec<Vec<USize>>
+    pub coldShardsLoaded: Vec<Bool>
+    pub coldShardsOk: Vec<Bool>
+    pub coldShards: Vec<DecodedColdShard>
     pub prevModules: Vec<PrevModuleSnapshot>
     pub prevModuleIndex: StringIndexTable
     pub prevDecls: Vec<PrevDeclSnapshot>
     pub prevDeclIndex: StringIndexTable
-    pub depIndex: DependencyIndex
+    pub layoutTypeDeps: ReverseBucketMap
+    pub layoutTypeKeys: Vec<String>
+    pub bodiesByModule: ReverseBucketMap
+    pub depStore: ShardedDepIndex
+    pub prevIndexLoaded: Bool
+    pub prevRootIndexDigest: String
+    pub prevDepDirHash: String
     pub restoredBodyRowOfFn: Vec<USize>
     pub prevInferredEffects: Vec<HirEffectBits>
     pub hasPrevEffects: Vec<Bool>
-}
-
-fun hexDigitLower(value: U8) -> Char {
-    let v = (value & 15) as U32
-    if v < 10 {
-        return Char.fromU32(48 + v).unwrapOr('0')
-    }
-    return Char.fromU32(87 + v).unwrapOr('a')
-}
-
-fun parseHexNibble(byte: U8) -> Option<U8> {
-    if byte >= 48 && byte <= 57 {
-        return Some(byte - 48)
-    }
-    if byte >= 97 && byte <= 102 {
-        return Some(byte - 87)
-    }
-    if byte >= 65 && byte <= 70 {
-        return Some(byte - 55)
-    }
-    return None
-}
-
-pub fun escapeQueryField(text: Text) -> String {
-    var out = String.withCapacity(text.len() + 4)
-    let bytes = text.asBytes()
-    for i in 0..bytes.len() {
-        let b = bytes.at(i)
-        if b == 37 || b == 9 || b == 10 || b == 13 || b == 59 || b == 61 {
-            out.pushChar('%')
-            out.pushChar(hexDigitLower(b >> 4))
-            out.pushChar(hexDigitLower(b & 15))
-        } else {
-            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
-        }
-    }
-    return move out
-}
-
-pub fun unescapeQueryField(text: Text) -> Option<String> {
-    var out = String.withCapacity(text.len())
-    let bytes = text.asBytes()
-    var i: USize = 0
-    while i < bytes.len() {
-        let b = bytes.at(i)
-        if b == 37 {
-            if i + 2 >= bytes.len() {
-                return None
-            }
-            match parseHexNibble(bytes.at(i + 1)) {
-                Some(hi) => {
-                    match parseHexNibble(bytes.at(i + 2)) {
-                        Some(lo) => {
-                            let combined = (hi << 4) | lo
-                            out.pushChar(Char.fromU32(combined as U32).unwrapOr('?'))
-                            i += 3
-                        }
-                        None => return None
-                    }
-                }
-                None => return None
-            }
-        } else {
-            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
-            i += 1
-        }
-    }
-    return Some(move out)
-}
-
-fun parseU32Digits(text: Text) -> Option<U32> {
-    if text.len() == 0 || text.len() > 10 {
-        return None
-    }
-    var acc: U64 = 0
-    for i in 0..text.len() {
-        let b = text.byteAt(i)
-        if b < 48 || b > 57 {
-            return None
-        }
-        acc = acc * 10 + ((b - 48) as U64)
-        if acc > 4294967295 {
-            return None
-        }
-    }
-    return Some(U32.truncate(acc))
-}
-
-fun parseUsizeStrict(text: Text) -> Option<USize> {
-    if text.len() == 0 || text.len() > 20 {
-        return None
-    }
-    var acc: U64 = 0
-    for i in 0..text.len() {
-        let b = text.byteAt(i)
-        if b < 48 || b > 57 {
-            return None
-        }
-        acc = acc * 10 + ((b - 48) as U64)
-    }
-    return Some(acc as USize)
-}
-
-fun encodeStringList(items: Vec<String>) -> String {
-    var out = String.withCapacity(items.len() * 24)
-    for i in 0..items.len() {
-        if i != 0 {
-            out.pushChar(';')
-        }
-        out.push(escapeQueryField(items.at(i).view()).view())
-    }
-    return move out
-}
-
-fun decodeStringList(text: Text) -> Option<Vec<String>> {
-    var out = Vec::<String>.withCapacity(4)
-    if text.len() == 0 {
-        return Some(move out)
-    }
-    for part in text.split(";") {
-        match unescapeQueryField(part) {
-            Some(v) => out.push(move v)
-            None => return None
-        }
-    }
-    return Some(move out)
-}
-
-fun encodeDepPairs(pairs: Vec<DepPair>) -> String {
-    var out = String.withCapacity(pairs.len() * 48)
-    for i in 0..pairs.len() {
-        if i != 0 {
-            out.pushChar(';')
-        }
-        let pair = pairs.at(i)
-        out.push(escapeQueryField(pair.key.view()).view())
-        out.pushChar('=')
-        out.push(escapeQueryField(pair.hash.view()).view())
-    }
-    return move out
-}
-
-fun decodeDepPairs(text: Text) -> Option<Vec<DepPair>> {
-    var out = Vec::<DepPair>.withCapacity(4)
-    if text.len() == 0 {
-        return Some(move out)
-    }
-    for item in text.split(";") {
-        var eqPos = item.len()
-        for i in 0..item.len() {
-            if item.byteAt(i) == 61 {
-                eqPos = i
-                break
-            }
-        }
-        if eqPos == 0 || eqPos + 1 >= item.len() {
-            return None
-        }
-        let rawKey = item.slice(0, eqPos)
-        let rawVal = item.dropFirst(eqPos + 1)
-        match unescapeQueryField(rawKey) {
-            Some(k) => {
-                match unescapeQueryField(rawVal) {
-                    Some(v) => out.push(DepPair { key: move k, hash: move v })
-                    None => return None
-                }
-            }
-            None => return None
-        }
-    }
-    return Some(move out)
 }
 
 fun hash128(text: Text) -> String {
@@ -502,6 +379,7 @@ pub fun cloneCachedBodyRow(row: CachedBodyRow) -> CachedBodyRow {
         directEffects: row.directEffects,
         inferredEffects: row.inferredEffects,
         outputHash: String.from(row.outputHash.view()),
+        unitFp: String.from(row.unitFp.view()),
         calls: cloneStringVec(row.calls),
         refDefIds: cloneStringVec(row.refDefIds),
         depSigs: cloneDepPairs(row.depSigs),
@@ -522,6 +400,8 @@ pub fun cloneCachedInstanceRow(row: CachedInstanceRow) -> CachedInstanceRow {
         directEffects: row.directEffects,
         inferredEffects: row.inferredEffects,
         outputHash: String.from(row.outputHash.view()),
+        unitFp: String.from(row.unitFp.view()),
+        isConcrete: row.isConcrete,
         argLayouts: cloneDepPairs(row.argLayouts),
         argTraits: cloneDepPairs(row.argTraits),
         calledDefIds: cloneStringVec(row.calledDefIds),
@@ -604,10 +484,12 @@ fun pushUniqueString(mut items: Vec<String>, value: Text) {
     }
 }
 
-fun computeEnvFingerprint(options: CliOptions, package: ResolvedPackage, cwd: Text) -> String {
+fun computeEnvFingerprint(options: CliOptions, package: ResolvedPackage, cacheDir: Text) -> String {
     var d = Digest256.new()
     d.updateField(queryFormatHeader)
-    d.updateField(cwd)
+    // Intentionally omit `cwd` and `programPath` so cross-worktree builds and identical
+    // compiler binaries at different paths (e.g. out/dev/zeno vs ~/.zeno/bootstrap/zeno)
+    // share 100% of query shards and object caches.
     d.updateField(package.rootPackage.view())
     d.updateField(package.rootManifest.target.triple.view())
     d.updateU64(match package.rootManifest.target.profile {
@@ -645,16 +527,14 @@ fun computeEnvFingerprint(options: CliOptions, package: ResolvedPackage, cwd: Te
     for i in 0..trustCfg.allowedPackages.len() {
         d.updateField(trustCfg.allowedPackages.at(i).view())
     }
-    // Include fast compiler binary metadata identity (path + size + mtime) instead of
-    // re-reading/hashing the full multi-megabyte binary on every compile.
+    // Cached content digest of the compiler binary (<cache>/snapshots/tools.zbin):
+    // 0.05 ms on hit, and content-addressed across binary copies.
     if options.programPath.len() > 0 {
-        d.updateField(options.programPath.view())
-        match metadata(options.programPath.view()) {
-            Ok(info) => {
-                d.updateU64(info.size)
-                d.updateU64(info.modifiedUnixSecs)
-            }
-            Err(_) => {}
+        let toolDigest = cachedToolContentDigest(cacheDir, options.programPath.view())
+        if toolDigest.len() > 0 {
+            d.updateField(toolDigest.view())
+        } else {
+            d.updateField(options.programPath.view())
         }
     }
     return d.finishHex()
@@ -732,7 +612,7 @@ fun computeModuleImplSnapshot(
     }
 }
 
-fun findDepPairHash(pairs: Vec<DepPair>, key: Text) -> Option<Text> {
+fun findQueryDepPairHash(pairs: Vec<QueryDepPair>, key: Text) -> Option<Text> {
     for i in 0..pairs.len() {
         if pairs.at(i).key.view() == key {
             return Some(pairs.at(i).hash.view())
@@ -741,44 +621,104 @@ fun findDepPairHash(pairs: Vec<DepPair>, key: Text) -> Option<Text> {
     return None
 }
 
-fun encodeUsizeCsv(items: Vec<USize>) -> String {
-    var out = String.withCapacity(items.len() * 4)
-    for i in 0..items.len() {
-        if i != 0 {
-            out.pushChar(',')
-        }
-        out.pushFormat(items.at(i))
+fun depPairsToQuery(pairs: Vec<DepPair>) -> Vec<QueryDepPair> {
+    var out = Vec::<QueryDepPair>.withCapacity(pairs.len())
+    for i in 0..pairs.len() {
+        out.push(QueryDepPair {
+            key: String.from(pairs.at(i).key.view()),
+            hash: String.from(pairs.at(i).hash.view()),
+        })
     }
     return move out
 }
 
-fun decodeUsizeCsv(text: Text) -> Option<Vec<USize>> {
-    var out = Vec::<USize>.withCapacity(4)
-    if text.len() == 0 {
-        return Some(move out)
+fun queryPairsToDep(pairs: Vec<QueryDepPair>) -> Vec<DepPair> {
+    var out = Vec::<DepPair>.withCapacity(pairs.len())
+    for i in 0..pairs.len() {
+        out.push(DepPair {
+            key: String.from(pairs.at(i).key.view()),
+            hash: String.from(pairs.at(i).hash.view()),
+        })
     }
-    for part in text.split(",") {
-        match parseUsizeStrict(part) {
-            Some(v) => out.push(v)
-            None => return None
-        }
-    }
-    return Some(move out)
+    return move out
 }
 
-fun writeReverseBuckets(mut out: String, kind: Text, map: ReverseBucketMap) {
-    for i in 0..map.keys.len() {
-        let list = map.lists.at(i)
-        if list.len() == 0 {
+fun expandTransitiveLayoutDeclKeys(
+    layoutTypeDeps: ReverseBucketMap,
+    layoutTypeKeys: Vec<String>,
+    seedDeclDefIds: Vec<String>,
+) -> Vec<String> {
+    var result = Vec::<String>.withCapacity(seedDeclDefIds.len() * 2 + 4)
+    var visited = ReverseBucketMap.new(seedDeclDefIds.len() * 2 + 16)
+    var cursor: USize = 0
+    for i in 0..seedDeclDefIds.len() {
+        let key = seedDeclDefIds.at(i).view()
+        if key.len() > 0 && visited.bucketIndex(key) == noIdx {
+            visited.add(key, 1)
+            result.push(String.from(key))
+        }
+    }
+    while cursor < result.len() {
+        let curKey = String.from(result.at(cursor).view())
+        cursor += 1
+        let bIdx = layoutTypeDeps.bucketIndex(curKey.view())
+        if bIdx == noIdx {
             continue
         }
-        out.push("RD\t")
-        out.push(kind)
-        out.push("\t")
-        out.push(escapeQueryField(map.keys.at(i).view()).view())
-        out.push("\t")
-        out.push(encodeUsizeCsv(list).view())
-        out.push("\n")
+        let outers = layoutTypeDeps.lists.at(bIdx)
+        for j in 0..outers.len() {
+            let keyIdx = outers.at(j)
+            if keyIdx < layoutTypeKeys.len() {
+                let nextKey = layoutTypeKeys.at(keyIdx).view()
+                if nextKey.len() > 0 && visited.bucketIndex(nextKey) == noIdx {
+                    visited.add(nextKey, 1)
+                    result.push(String.from(nextKey))
+                }
+            }
+        }
+    }
+    return move result
+}
+
+fun enqueueBodyReaderRefs(
+    shardBodyRowMap: Vec<Vec<USize>>,
+    refs: Vec<U64>,
+    bodyCount: USize,
+    mut flags: Vec<Bool>,
+    mut queue: Vec<USize>,
+) {
+    for i in 0..refs.len() {
+        let r = refs.at(i)
+        let sid = readerShardId(r)
+        let slot = readerLocalSlot(r)
+        if sid < shardBodyRowMap.len() && slot < shardBodyRowMap.at(sid).len() {
+            let idx = shardBodyRowMap.at(sid).at(slot)
+            if idx < bodyCount && !flags.at(idx) {
+                let _ = flags.replaceAt(idx, true)
+                queue.push(idx)
+            }
+        }
+    }
+}
+
+fun enqueueInstReaderRefs(
+    shardInstRowMap: Vec<Vec<USize>>,
+    refs: Vec<U64>,
+    instCount: USize,
+    mut flags: Vec<Bool>,
+    mut queue: Vec<USize>,
+) {
+    for i in 0..refs.len() {
+        let r = refs.at(i)
+        let sid = readerShardId(r)
+        let slot = readerLocalSlot(r)
+        if sid < shardInstRowMap.len() && slot < shardInstRowMap.at(sid).len() {
+            let idx = shardInstRowMap.at(sid).at(slot)
+            if idx < instCount && !flags.at(idx) {
+                let _ = flags.replaceAt(idx, true)
+                queue.push(idx)
+            }
+        }
     }
 }
 
@@ -1471,10 +1411,65 @@ impl QuerySession {
         return move hash
     }
 
+    /// Lazily loads Cold shard `shardId` (`<cache>/query-data/c/...zqc`) on first access.
+    /// Returns `false` if missing or corrupted so only rows in `shardId` fall back cleanly.
+    pub fun ensureColdShardLoaded(mut self, shardId: USize) -> Bool {
+        if shardId >= self.prevShardCount || shardId >= self.prevShardHotOk.len() ||
+            !self.prevShardHotOk.at(shardId) {
+            return false
+        }
+        if shardId >= self.coldShardsLoaded.len() {
+            return false
+        }
+        if self.coldShardsLoaded.at(shardId) {
+            return self.coldShardsOk.at(shardId)
+        }
+        let _ = self.coldShardsLoaded.replaceAt(shardId, true)
+        let dir = self.prevShardDirs.at(shardId)
+        if dir.coldHash.len() == 0 {
+            let _ = self.coldShardsOk.replaceAt(shardId, false)
+            return false
+        }
+        match loadColdShardFromDisk(self.cacheDir.view(), dir.coldHash.view()) {
+            Some((decoded, sz)) => {
+                self.cacheBytesRead += sz
+                self.shardsRead += 1
+                if decoded.bodies.len() != dir.bodyCount || decoded.instances.len() != dir.instCount {
+                    let _ = self.coldShardsOk.replaceAt(shardId, false)
+                    return false
+                }
+                let _ = self.coldShards.replaceAt(shardId, move decoded)
+                let _ = self.coldShardsOk.replaceAt(shardId, true)
+                return true
+            }
+            None => {
+                let _ = self.coldShardsOk.replaceAt(shardId, false)
+                return false
+            }
+        }
+    }
+
+    /// Loads the Cold replay spec of cached instance `instIdx` on demand (dirty codegen units only).
+    pub fun loadCachedInstanceColdSpec(mut self, instIdx: USize) -> Option<ColdInstanceRow> {
+        if instIdx >= self.hotInsts.len() {
+            return None
+        }
+        let sid = self.hotInsts.at(instIdx).shardId as USize
+        let slot = self.hotInsts.at(instIdx).localSlot as USize
+        if !self.ensureColdShardLoaded(sid) {
+            return None
+        }
+        let coldShard = self.coldShards.at(sid)
+        if slot >= coldShard.instances.len() {
+            return None
+        }
+        return Some(cloneColdInstanceRow(coldShard.instances.at(slot)))
+    }
+
     fun validateBodyDepsWithoutMonos(
         mut self, package: ResolvedPackage, state: SemaState, rowIndex: USize,
     ) -> Bool {
-        let defId = String.from(self.cachedBodies.at(rowIndex).defId.view())
+        let defId = String.from(self.hotBodies.at(rowIndex).defId.view())
         let fnId = self.defIdToFn.get(defId.view())
         if fnId == noIdx || fnId >= state.bodyReuse.len() {
             return false
@@ -1486,58 +1481,67 @@ impl QuerySession {
             return false
         }
         let curBodyHash = self.bodyHashForFn(package, state, fnId)
-        if curBodyHash.len() == 0 || curBodyHash.view() != self.cachedBodies.at(rowIndex).bodyHash.view() {
+        if curBodyHash.len() == 0 || curBodyHash.view() != self.hotBodies.at(rowIndex).bodyHash.view() {
             return false
         }
         let curSigHash = self.signatureFingerprint(state, defId.view())
-        if curSigHash.view() != self.cachedBodies.at(rowIndex).selfSigHash.view() {
+        if curSigHash.view() != self.hotBodies.at(rowIndex).selfSigHash.view() {
             return false
         }
-        let sigCount = self.cachedBodies.at(rowIndex).depSigs.len()
+        // Only now lazily open the Cold shard for `rowIndex` to check fine-grained deps.
+        let sid = self.hotBodies.at(rowIndex).shardId as USize
+        let slot = self.hotBodies.at(rowIndex).localSlot as USize
+        if !self.ensureColdShardLoaded(sid) {
+            return false
+        }
+        if slot >= self.coldShards.at(sid).bodies.len() {
+            return false
+        }
+        let sigCount = self.coldShards.at(sid).bodies.at(slot).depSigs.len()
         for i in 0..sigCount {
-            let k = String.from(self.cachedBodies.at(rowIndex).depSigs.at(i).key.view())
-            let h = String.from(self.cachedBodies.at(rowIndex).depSigs.at(i).hash.view())
+            let k = String.from(self.coldShards.at(sid).bodies.at(slot).depSigs.at(i).key.view())
+            let h = String.from(self.coldShards.at(sid).bodies.at(slot).depSigs.at(i).hash.view())
             if self.signatureFingerprint(state, k.view()).view() != h.view() {
                 return false
             }
         }
-        let constCount = self.cachedBodies.at(rowIndex).depConsts.len()
+        let constCount = self.coldShards.at(sid).bodies.at(slot).depConsts.len()
         for i in 0..constCount {
-            let k = String.from(self.cachedBodies.at(rowIndex).depConsts.at(i).key.view())
-            let h = String.from(self.cachedBodies.at(rowIndex).depConsts.at(i).hash.view())
+            let k = String.from(self.coldShards.at(sid).bodies.at(slot).depConsts.at(i).key.view())
+            let h = String.from(self.coldShards.at(sid).bodies.at(slot).depConsts.at(i).hash.view())
             if self.constFingerprint(package, state, k.view()).view() != h.view() {
                 return false
             }
         }
-        let layoutCount = self.cachedBodies.at(rowIndex).depLayouts.len()
+        let layoutCount = self.coldShards.at(sid).bodies.at(slot).depLayouts.len()
         for i in 0..layoutCount {
-            let k = String.from(self.cachedBodies.at(rowIndex).depLayouts.at(i).key.view())
-            let h = String.from(self.cachedBodies.at(rowIndex).depLayouts.at(i).hash.view())
+            let k = String.from(self.coldShards.at(sid).bodies.at(slot).depLayouts.at(i).key.view())
+            let h = String.from(self.coldShards.at(sid).bodies.at(slot).depLayouts.at(i).hash.view())
             if self.layoutFingerprint(state, k.view()).view() != h.view() {
                 return false
             }
         }
-        let methodCount = self.cachedBodies.at(rowIndex).depMethods.len()
+        let methodCount = self.coldShards.at(sid).bodies.at(slot).depMethods.len()
         for i in 0..methodCount {
-            let k = String.from(self.cachedBodies.at(rowIndex).depMethods.at(i).key.view())
-            let h = String.from(self.cachedBodies.at(rowIndex).depMethods.at(i).hash.view())
+            let k = String.from(self.coldShards.at(sid).bodies.at(slot).depMethods.at(i).key.view())
+            let h = String.from(self.coldShards.at(sid).bodies.at(slot).depMethods.at(i).hash.view())
             if self.methodSetFingerprint(state, k.view()).view() != h.view() {
                 return false
             }
         }
-        let traitCount = self.cachedBodies.at(rowIndex).depTraits.len()
+        let traitCount = self.coldShards.at(sid).bodies.at(slot).depTraits.len()
         for i in 0..traitCount {
-            let k = String.from(self.cachedBodies.at(rowIndex).depTraits.at(i).key.view())
-            let h = String.from(self.cachedBodies.at(rowIndex).depTraits.at(i).hash.view())
+            let k = String.from(self.coldShards.at(sid).bodies.at(slot).depTraits.at(i).key.view())
+            let h = String.from(self.coldShards.at(sid).bodies.at(slot).depTraits.at(i).hash.view())
             if self.traitImplFingerprint(state, k.view()).view() != h.view() {
                 return false
             }
         }
         let moduleId = state.fnMetas.at(fnId).moduleId
-        let nameCount = self.cachedBodies.at(rowIndex).depNames.len()
+        let nameCount = self.coldShards.at(sid).bodies.at(slot).depNames.len()
         for i in 0..nameCount {
-            let k = String.from(self.cachedBodies.at(rowIndex).depNames.at(i).key.view())
-            let h = String.from(self.cachedBodies.at(rowIndex).depNames.at(i).hash.view())
+            let k = String.from(self.coldShards.at(sid).bodies.at(slot).depNames.at(i).key.view())
+            let h = String.from(self.coldShards.at(sid).bodies.at(slot).depNames.at(i).hash.view())
             if self.scopeBindingFingerprint(package, state, moduleId, k.view()).view() != h.view() {
                 return false
             }
@@ -1546,42 +1550,49 @@ impl QuerySession {
     }
 
     fun validateInstanceLocally(mut self, package: ResolvedPackage, state: SemaState, instIdx: USize) -> Bool {
-        let baseDefId = String.from(self.cachedInstances.at(instIdx).baseDefId.view())
+        let baseDefId = String.from(self.hotInsts.at(instIdx).baseDefId.view())
         let baseFnId = self.defIdToFn.get(baseDefId.view())
         if baseFnId == noIdx || baseFnId >= state.fnMetas.len() {
             return false
         }
-        // Template's own body and dependencies must be valid (or if extern/bodyless, signature must exist).
         if state.fnMetas.at(baseFnId).hasBody {
             let tmplRowIdx = self.cachedBodyIndex.get(baseDefId.view())
             if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
                 return false
             }
             let curTmplBodyHash = self.bodyHashForFn(package, state, baseFnId)
-            if curTmplBodyHash.view() != self.cachedInstances.at(instIdx).templateBodyHash.view() {
+            if curTmplBodyHash.view() != self.hotInsts.at(instIdx).templateBodyHash.view() {
                 return false
             }
         }
-        let layoutCount = self.cachedInstances.at(instIdx).argLayouts.len()
+        let callCount = self.hotInsts.at(instIdx).calledDefIds.len()
+        for i in 0..callCount {
+            let calleeDef = self.hotInsts.at(instIdx).calledDefIds.at(i).view()
+            if self.defIdToFn.get(calleeDef) == noIdx {
+                return false
+            }
+        }
+        let sid = self.hotInsts.at(instIdx).shardId as USize
+        let slot = self.hotInsts.at(instIdx).localSlot as USize
+        if !self.ensureColdShardLoaded(sid) {
+            return false
+        }
+        if slot >= self.coldShards.at(sid).instances.len() {
+            return false
+        }
+        let layoutCount = self.coldShards.at(sid).instances.at(slot).argLayouts.len()
         for i in 0..layoutCount {
-            let k = String.from(self.cachedInstances.at(instIdx).argLayouts.at(i).key.view())
-            let h = String.from(self.cachedInstances.at(instIdx).argLayouts.at(i).hash.view())
+            let k = String.from(self.coldShards.at(sid).instances.at(slot).argLayouts.at(i).key.view())
+            let h = String.from(self.coldShards.at(sid).instances.at(slot).argLayouts.at(i).hash.view())
             if self.layoutFingerprint(state, k.view()).view() != h.view() {
                 return false
             }
         }
-        let traitCount = self.cachedInstances.at(instIdx).argTraits.len()
+        let traitCount = self.coldShards.at(sid).instances.at(slot).argTraits.len()
         for i in 0..traitCount {
-            let k = String.from(self.cachedInstances.at(instIdx).argTraits.at(i).key.view())
-            let h = String.from(self.cachedInstances.at(instIdx).argTraits.at(i).hash.view())
+            let k = String.from(self.coldShards.at(sid).instances.at(slot).argTraits.at(i).key.view())
+            let h = String.from(self.coldShards.at(sid).instances.at(slot).argTraits.at(i).hash.view())
             if self.traitImplFingerprint(state, k.view()).view() != h.view() {
-                return false
-            }
-        }
-        let callCount = self.cachedInstances.at(instIdx).calledDefIds.len()
-        for i in 0..callCount {
-            let calleeDef = self.cachedInstances.at(instIdx).calledDefIds.at(i).view()
-            if self.defIdToFn.get(calleeDef) == noIdx {
                 return false
             }
         }
@@ -1602,8 +1613,6 @@ impl QuerySession {
             self.prevInferredEffects.push(effectNone)
             self.hasPrevEffects.push(false)
         }
-        // Mark all eligible functions (including pub/pkg/private, methods, annotated, non-primitive returns,
-        // generic callers, builtin stdlib, and generic templates) as cache candidates.
         for i in 0..state.pendingBodies.len() {
             let pending = state.pendingBodies.at(i)
             let id = pending.fnId
@@ -1630,23 +1639,23 @@ impl QuerySession {
             }
             state.bodyReuse.replaceAt(id, .Record)
         }
-        // Record previous inferred effects for early-cutoff observability.
-        for i in 0..self.cachedBodies.len() {
-            let row = self.cachedBodies.at(i)
+        for i in 0..self.hotBodies.len() {
+            let row = self.hotBodies.at(i)
             let fnId = self.defIdToFn.get(row.defId.view())
             if fnId != noIdx && fnId < fnCount {
                 let _ = self.prevInferredEffects.replaceAt(fnId, row.inferredEffects)
                 let _ = self.hasPrevEffects.replaceAt(fnId, true)
             }
         }
-        let bodyCount = self.cachedBodies.len()
-        let instCount = self.cachedInstances.len()
+        let bodyCount = self.hotBodies.len()
+        let instCount = self.hotInsts.len()
         self.cachedBodyValid.clear()
         self.cachedInstValid.clear()
         self.queriesValidated = 0
-        if self.depIndex.valid && bodyCount > 0 {
-            // P3.3 Affected-Set Propagation via Persistent Reverse DependencyIndex:
-            // Only seed & validate rows affected by changed/added/removed modules.
+        var runFullValidation = !(self.depStore.valid && bodyCount > 0)
+        if !runFullValidation {
+            // Affected-set propagation via lazily-loaded ShardedDepIndex:
+            // ONLY buckets matching changed keys & cold shards of affected candidates are read.
             for _ in 0..bodyCount {
                 self.cachedBodyValid.push(true)
             }
@@ -1676,11 +1685,18 @@ impl QuerySession {
             var curImplSnaps = Vec::<PrevModuleSnapshot>.withCapacity(modCount)
             for mi in 0..modCount {
                 let modEntry = package.modules.at(mi)
+                let modShard = if self.prevShardCount > 0 {
+                    shardBucketForKey(modEntry.modulePath.view(), self.prevShardCount)
+                } else {
+                    0
+                }
+                let shardLost = modShard < self.prevShardHotOk.len() && !self.prevShardHotOk.at(modShard)
                 let prevIdx = self.prevModuleIndex.get(modEntry.modulePath.view())
                 if prevIdx != noIdx && prevIdx < prevModCount {
                     let _ = seenPrevMod.replaceAt(prevIdx, true)
                     let prev = self.prevModules.at(prevIdx)
-                    if modEntry.sourceHash.view() == prev.sourceHash.view() && modEntry.moduleSummaryReused {
+                    if !shardLost && modEntry.sourceHash.view() == prev.sourceHash.view() &&
+                        modEntry.moduleSummaryReused {
                         changedModules.push(false)
                         useChangedModules.push(false)
                         implChangedModules.push(false)
@@ -1713,9 +1729,9 @@ impl QuerySession {
 
             var seedLayoutDefIds = Vec::<String>.withCapacity(16)
             var layoutChangedNames = Vec::<String>.withCapacity(8)
-            var tmpReaders = Vec::<USize>.withCapacity(16)
+            var tmpRefs = Vec::<U64>.withCapacity(16)
+            var tmpRows = Vec::<USize>.withCapacity(16)
 
-            // Seed from changed / added modules.
             for mi in 0..modCount {
                 if !changedModules.at(mi) {
                     continue
@@ -1737,74 +1753,73 @@ impl QuerySession {
                     qualLookup.push("::")
                     qualLookup.push(leaf)
                     if rowIdx == noIdx {
-                        // Newly added function: check name-lookup & method-lookup readers only.
-                        tmpReaders.clear()
-                        self.depIndex.nameLookupReaders.appendReaders(leaf, mut tmpReaders)
-                        self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut tmpReaders)
-                        enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                        tmpRefs.clear()
+                        self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
+                        self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
+                        enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                         if meta.isMethod {
-                            tmpReaders.clear()
+                            tmpRefs.clear()
                             var mKey = String.from("*::")
                             mKey.push(meta.name.view())
-                            self.depIndex.methodLookupReaders.appendReaders(mKey.view(), mut tmpReaders)
+                            self.depStore.appendReaders(depKindMet, mKey.view(), mut tmpRefs)
                             if meta.ownerDecl != noHirDecl && meta.ownerDecl < state.hir.decls.len() {
                                 var oKey = String.from(state.hir.decls.at(meta.ownerDecl).defId.view())
                                 oKey.push("::")
                                 oKey.push(meta.name.view())
-                                self.depIndex.methodLookupReaders.appendReaders(oKey.view(), mut tmpReaders)
+                                self.depStore.appendReaders(depKindMet, oKey.view(), mut tmpRefs)
                             }
-                            enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                            enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                         }
                     } else {
                         let isDup = fnId < self.duplicateFnDefIds.len() && self.duplicateFnDefIds.at(fnId)
                         let curBodyHash = self.bodyHashForFn(package, state, fnId)
                         let curSigHash = self.signatureFingerprint(state, defId)
                         let bodyChg = isDup || curBodyHash.len() == 0 ||
-                            curBodyHash.view() != self.cachedBodies.at(rowIdx).bodyHash.view()
-                        let sigChg = curSigHash.view() != self.cachedBodies.at(rowIdx).selfSigHash.view()
+                            curBodyHash.view() != self.hotBodies.at(rowIdx).bodyHash.view()
+                        let sigChg = curSigHash.view() != self.hotBodies.at(rowIdx).selfSigHash.view()
                         if bodyChg || sigChg {
                             if !bodyCandidate.at(rowIdx) {
                                 let _ = bodyCandidate.replaceAt(rowIdx, true)
                                 candidateBodyList.push(rowIdx)
                             }
-                            tmpReaders.clear()
-                            self.depIndex.bodyReaders.appendReaders(defId, mut tmpReaders)
-                            enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                            tmpRefs.clear()
+                            self.depStore.appendReaders(depKindBody, defId, mut tmpRefs)
+                            enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
                         }
                         if sigChg {
-                            tmpReaders.clear()
-                            self.depIndex.signatureReaders.appendReaders(defId, mut tmpReaders)
-                            self.depIndex.nameLookupReaders.appendReaders(leaf, mut tmpReaders)
-                            self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut tmpReaders)
+                            tmpRefs.clear()
+                            self.depStore.appendReaders(depKindSig, defId, mut tmpRefs)
+                            self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
+                            self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
                             if meta.isMethod {
                                 var mKey = String.from("*::")
                                 mKey.push(meta.name.view())
-                                self.depIndex.methodLookupReaders.appendReaders(mKey.view(), mut tmpReaders)
+                                self.depStore.appendReaders(depKindMet, mKey.view(), mut tmpRefs)
                                 if meta.ownerDecl != noHirDecl && meta.ownerDecl < state.hir.decls.len() {
                                     var oKey = String.from(state.hir.decls.at(meta.ownerDecl).defId.view())
                                     oKey.push("::")
                                     oKey.push(meta.name.view())
-                                    self.depIndex.methodLookupReaders.appendReaders(oKey.view(), mut tmpReaders)
+                                    self.depStore.appendReaders(depKindMet, oKey.view(), mut tmpRefs)
                                 }
                             }
-                            enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                            enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                         }
                     }
                 }
 
                 // 2. Removed cached functions that previously lived in `mi`.
-                tmpReaders.clear()
-                self.depIndex.bodiesByModule.appendReaders(modPath, mut tmpReaders)
-                var modPrevBodyRows = Vec::<USize>.withCapacity(tmpReaders.len())
-                for ri in 0..tmpReaders.len() {
-                    modPrevBodyRows.push(tmpReaders.at(ri))
+                tmpRows.clear()
+                self.bodiesByModule.appendReaders(modPath, mut tmpRows)
+                var modPrevBodyRows = Vec::<USize>.withCapacity(tmpRows.len())
+                for ri in 0..tmpRows.len() {
+                    modPrevBodyRows.push(tmpRows.at(ri))
                 }
                 for ri in 0..modPrevBodyRows.len() {
                     let rowIdx = modPrevBodyRows.at(ri)
                     if rowIdx >= bodyCount {
                         continue
                     }
-                    let defId = String.from(self.cachedBodies.at(rowIdx).defId.view())
+                    let defId = String.from(self.hotBodies.at(rowIdx).defId.view())
                     if self.defIdToFn.get(defId.view()) == noIdx {
                         if !bodyCandidate.at(rowIdx) {
                             let _ = bodyCandidate.replaceAt(rowIdx, true)
@@ -1816,16 +1831,16 @@ impl QuerySession {
                         qualLookup.push(leaf)
                         var mSuffix = String.from("::")
                         mSuffix.push(leaf)
-                        tmpReaders.clear()
-                        self.depIndex.signatureReaders.appendReaders(defId.view(), mut tmpReaders)
-                        self.depIndex.effectReaders.appendReaders(defId.view(), mut tmpReaders)
-                        self.depIndex.nameLookupReaders.appendReaders(leaf, mut tmpReaders)
-                        self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut tmpReaders)
-                        self.depIndex.methodLookupReaders.appendReadersWithSuffix(mSuffix.view(), mut tmpReaders)
-                        enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
-                        tmpReaders.clear()
-                        self.depIndex.bodyReaders.appendReaders(defId.view(), mut tmpReaders)
-                        enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                        tmpRefs.clear()
+                        self.depStore.appendReaders(depKindSig, defId.view(), mut tmpRefs)
+                        self.depStore.appendReaders(depKindEff, defId.view(), mut tmpRefs)
+                        self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
+                        self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
+                        self.depStore.appendWildcardSuffix(depKindMet, mSuffix.view(), mut tmpRefs)
+                        enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                        tmpRefs.clear()
+                        self.depStore.appendReaders(depKindBody, defId.view(), mut tmpRefs)
+                        enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
                     }
                 }
 
@@ -1843,28 +1858,38 @@ impl QuerySession {
                     }
                     if decl.kind == .Const || decl.kind == .Static {
                         let curConstHash = self.constFingerprint(package, state, defId.view())
-                        tmpReaders.clear()
-                        self.depIndex.constReaders.appendReaders(defId.view(), mut tmpReaders)
-                        if tmpReaders.len() == 0 {
-                            // Potentially newly added const: check name lookup readers for shadowing.
+                        tmpRefs.clear()
+                        self.depStore.appendReaders(depKindCon, defId.view(), mut tmpRefs)
+                        if tmpRefs.len() == 0 {
                             let leaf = decl.name.view()
                             var qualLookup = String.from(modPath)
                             qualLookup.push("::")
                             qualLookup.push(leaf)
-                            self.depIndex.nameLookupReaders.appendReaders(leaf, mut tmpReaders)
-                            self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut tmpReaders)
-                            enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                            self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
+                            self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
+                            enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                         } else {
-                            // Evaluated-const early cutoff: only enqueue readers whose recorded hash differs.
+                            // Evaluated-const early cutoff: check reader's stored const hash lazily.
                             var anyDiff = false
-                            for ci in 0..tmpReaders.len() {
-                                let rIdx = tmpReaders.at(ci)
+                            for ci in 0..tmpRefs.len() {
+                                let rf = tmpRefs.at(ci)
+                                let sid = readerShardId(rf)
+                                let slot = readerLocalSlot(rf)
+                                if sid >= self.shardBodyRowMap.len() || slot >= self.shardBodyRowMap.at(sid).len() {
+                                    continue
+                                }
+                                let rIdx = self.shardBodyRowMap.at(sid).at(slot)
                                 if rIdx >= bodyCount {
                                     continue
                                 }
-                                let differs = match findDepPairHash(self.cachedBodies.at(rIdx).depConsts, defId.view()) {
-                                    Some(prevH) => prevH != curConstHash.view()
-                                    None => true
+                                var differs = true
+                                if self.ensureColdShardLoaded(sid) && slot < self.coldShards.at(sid).bodies.len() {
+                                    match findQueryDepPairHash(self.coldShards.at(sid).bodies.at(slot).depConsts, defId.view()) {
+                                        Some(prevH) => {
+                                            differs = prevH != curConstHash.view()
+                                        }
+                                        None => {}
+                                    }
                                 }
                                 if differs {
                                     anyDiff = true
@@ -1879,10 +1904,10 @@ impl QuerySession {
                                 var qualLookup = String.from(modPath)
                                 qualLookup.push("::")
                                 qualLookup.push(leaf)
-                                var nameR = Vec::<USize>.withCapacity(4)
-                                self.depIndex.nameLookupReaders.appendReaders(leaf, mut nameR)
-                                self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut nameR)
-                                enqueueBodyCandidates(nameR, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                                var nameRefs = Vec::<U64>.withCapacity(4)
+                                self.depStore.appendReaders(depKindNam, leaf, mut nameRefs)
+                                self.depStore.appendReaders(depKindNam, qualLookup.view(), mut nameRefs)
+                                enqueueBodyReaderRefs(self.shardBodyRowMap, nameRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                             }
                         }
                     } else if decl.kind == .Struct || decl.kind == .Enum ||
@@ -1903,10 +1928,10 @@ impl QuerySession {
                             var qualLookup = String.from(modPath)
                             qualLookup.push("::")
                             qualLookup.push(leaf)
-                            tmpReaders.clear()
-                            self.depIndex.nameLookupReaders.appendReaders(leaf, mut tmpReaders)
-                            self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut tmpReaders)
-                            enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                            tmpRefs.clear()
+                            self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
+                            self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
+                            enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                         }
                     }
                 }
@@ -1921,15 +1946,15 @@ impl QuerySession {
                         var qualLookup = String.from(modPath)
                         qualLookup.push("::")
                         qualLookup.push(leaf)
-                        tmpReaders.clear()
-                        self.depIndex.constReaders.appendReaders(pd.defId.view(), mut tmpReaders)
-                        self.depIndex.nameLookupReaders.appendReaders(leaf, mut tmpReaders)
-                        self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut tmpReaders)
-                        enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                        tmpRefs.clear()
+                        self.depStore.appendReaders(depKindCon, pd.defId.view(), mut tmpRefs)
+                        self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
+                        self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
+                        enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                     }
                 }
 
-                // 5. Imports changed in `mi`: revalidate all cached bodies in `mi`.
+                // 5. Imports changed in `mi`: revalidate cached bodies in `mi`.
                 if useChangedModules.at(mi) {
                     enqueueBodyCandidates(modPrevBodyRows, bodyCount, mut bodyCandidate, mut candidateBodyList)
                 }
@@ -1958,30 +1983,30 @@ impl QuerySession {
                         pushUniqueString(mut seedLayoutDefIds, tDef)
                         var prefix = String.from(tDef)
                         prefix.push("::")
-                        tmpReaders.clear()
-                        self.depIndex.methodLookupReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                        self.depIndex.implBodyReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                        enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
-                        tmpReaders.clear()
-                        self.depIndex.implInstReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                        enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                        tmpRefs.clear()
+                        self.depStore.appendWildcardPrefix(depKindMet, prefix.view(), mut tmpRefs)
+                        self.depStore.appendWildcardPrefix(depKindImpB, prefix.view(), mut tmpRefs)
+                        enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                        tmpRefs.clear()
+                        self.depStore.appendWildcardPrefix(depKindImpI, prefix.view(), mut tmpRefs)
+                        enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
                     }
                     for ti in 0..affTraits.len() {
                         var suffix = String.from("::")
                         suffix.push(affTraits.at(ti).view())
-                        tmpReaders.clear()
-                        self.depIndex.implBodyReaders.appendReadersWithSuffix(suffix.view(), mut tmpReaders)
-                        enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
-                        tmpReaders.clear()
-                        self.depIndex.implInstReaders.appendReadersWithSuffix(suffix.view(), mut tmpReaders)
-                        enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                        tmpRefs.clear()
+                        self.depStore.appendWildcardSuffix(depKindImpB, suffix.view(), mut tmpRefs)
+                        enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                        tmpRefs.clear()
+                        self.depStore.appendWildcardSuffix(depKindImpI, suffix.view(), mut tmpRefs)
+                        enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
                     }
                     for ti in 0..affMethods.len() {
                         var suffix = String.from("::")
                         suffix.push(affMethods.at(ti).view())
-                        tmpReaders.clear()
-                        self.depIndex.methodLookupReaders.appendReadersWithSuffix(suffix.view(), mut tmpReaders)
-                        enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                        tmpRefs.clear()
+                        self.depStore.appendWildcardSuffix(depKindMet, suffix.view(), mut tmpRefs)
+                        enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                     }
                 }
             }
@@ -1993,11 +2018,11 @@ impl QuerySession {
                 }
                 let prev = self.prevModules.at(pmi)
                 let remPath = prev.modulePath.view()
-                tmpReaders.clear()
-                self.depIndex.bodiesByModule.appendReaders(remPath, mut tmpReaders)
-                var remBodies = Vec::<USize>.withCapacity(tmpReaders.len())
-                for ri in 0..tmpReaders.len() {
-                    remBodies.push(tmpReaders.at(ri))
+                tmpRows.clear()
+                self.bodiesByModule.appendReaders(remPath, mut tmpRows)
+                var remBodies = Vec::<USize>.withCapacity(tmpRows.len())
+                for ri in 0..tmpRows.len() {
+                    remBodies.push(tmpRows.at(ri))
                 }
                 enqueueBodyCandidates(remBodies, bodyCount, mut bodyCandidate, mut candidateBodyList)
                 for ri in 0..remBodies.len() {
@@ -2005,20 +2030,20 @@ impl QuerySession {
                     if rIdx >= bodyCount {
                         continue
                     }
-                    let defId = String.from(self.cachedBodies.at(rIdx).defId.view())
+                    let defId = String.from(self.hotBodies.at(rIdx).defId.view())
                     let leaf = leafNameFromDefId(defId.view())
                     var qualLookup = String.from(remPath)
                     qualLookup.push("::")
                     qualLookup.push(leaf)
-                    tmpReaders.clear()
-                    self.depIndex.signatureReaders.appendReaders(defId.view(), mut tmpReaders)
-                    self.depIndex.effectReaders.appendReaders(defId.view(), mut tmpReaders)
-                    self.depIndex.nameLookupReaders.appendReaders(leaf, mut tmpReaders)
-                    self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut tmpReaders)
-                    enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
-                    tmpReaders.clear()
-                    self.depIndex.bodyReaders.appendReaders(defId.view(), mut tmpReaders)
-                    enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                    tmpRefs.clear()
+                    self.depStore.appendReaders(depKindSig, defId.view(), mut tmpRefs)
+                    self.depStore.appendReaders(depKindEff, defId.view(), mut tmpRefs)
+                    self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
+                    self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
+                    enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                    tmpRefs.clear()
+                    self.depStore.appendReaders(depKindBody, defId.view(), mut tmpRefs)
+                    enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
                 }
                 for pdi in 0..self.prevDecls.len() {
                     let pd = self.prevDecls.at(pdi)
@@ -2029,139 +2054,229 @@ impl QuerySession {
                         var qualLookup = String.from(remPath)
                         qualLookup.push("::")
                         qualLookup.push(leaf)
-                        tmpReaders.clear()
-                        self.depIndex.constReaders.appendReaders(pd.defId.view(), mut tmpReaders)
-                        self.depIndex.nameLookupReaders.appendReaders(leaf, mut tmpReaders)
-                        self.depIndex.nameLookupReaders.appendReaders(qualLookup.view(), mut tmpReaders)
-                        enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                        tmpRefs.clear()
+                        self.depStore.appendReaders(depKindCon, pd.defId.view(), mut tmpRefs)
+                        self.depStore.appendReaders(depKindNam, leaf, mut tmpRefs)
+                        self.depStore.appendReaders(depKindNam, qualLookup.view(), mut tmpRefs)
+                        enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                     }
                 }
                 for ti in 0..prev.implTargets.len() {
                     pushUniqueString(mut seedLayoutDefIds, prev.implTargets.at(ti).view())
                     var prefix = String.from(prev.implTargets.at(ti).view())
                     prefix.push("::")
-                    tmpReaders.clear()
-                    self.depIndex.methodLookupReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                    self.depIndex.implBodyReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                    enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
-                    tmpReaders.clear()
-                    self.depIndex.implInstReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                    enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                    tmpRefs.clear()
+                    self.depStore.appendWildcardPrefix(depKindMet, prefix.view(), mut tmpRefs)
+                    self.depStore.appendWildcardPrefix(depKindImpB, prefix.view(), mut tmpRefs)
+                    enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                    tmpRefs.clear()
+                    self.depStore.appendWildcardPrefix(depKindImpI, prefix.view(), mut tmpRefs)
+                    enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
                 }
                 for ti in 0..prev.implTraits.len() {
                     var suffix = String.from("::")
                     suffix.push(prev.implTraits.at(ti).view())
-                    tmpReaders.clear()
-                    self.depIndex.implBodyReaders.appendReadersWithSuffix(suffix.view(), mut tmpReaders)
-                    enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
-                    tmpReaders.clear()
-                    self.depIndex.implInstReaders.appendReadersWithSuffix(suffix.view(), mut tmpReaders)
-                    enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                    tmpRefs.clear()
+                    self.depStore.appendWildcardSuffix(depKindImpB, suffix.view(), mut tmpRefs)
+                    enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                    tmpRefs.clear()
+                    self.depStore.appendWildcardSuffix(depKindImpI, suffix.view(), mut tmpRefs)
+                    enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
                 }
                 for ti in 0..prev.implMethods.len() {
                     var suffix = String.from("::")
                     suffix.push(prev.implMethods.at(ti).view())
-                    tmpReaders.clear()
-                    self.depIndex.methodLookupReaders.appendReadersWithSuffix(suffix.view(), mut tmpReaders)
-                    enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                    tmpRefs.clear()
+                    self.depStore.appendWildcardSuffix(depKindMet, suffix.view(), mut tmpRefs)
+                    enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
                 }
             }
 
-            // Expand changed type layouts transitively along inner -> outer edges.
             if seedLayoutDefIds.len() > 0 {
-                let expandedDecls = expandTransitiveLayoutDecls(self.depIndex, seedLayoutDefIds)
+                let expandedDecls = expandTransitiveLayoutDeclKeys(
+                    self.layoutTypeDeps,
+                    self.layoutTypeKeys,
+                    seedLayoutDefIds,
+                )
                 for ei in 0..expandedDecls.len() {
                     let dKey = expandedDecls.at(ei).view()
-                    tmpReaders.clear()
-                    self.depIndex.layoutBodyReaders.appendReaders(dKey, mut tmpReaders)
-                    enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
-                    tmpReaders.clear()
-                    self.depIndex.layoutInstReaders.appendReaders(dKey, mut tmpReaders)
-                    enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                    tmpRefs.clear()
+                    self.depStore.appendReaders(depKindLayB, dKey, mut tmpRefs)
+                    enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                    tmpRefs.clear()
+                    self.depStore.appendReaders(depKindLayI, dKey, mut tmpRefs)
+                    enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
                 }
             }
-            // Any directly modified type decl may also have changed @Derive / Copy traits.
             for li in 0..layoutChangedNames.len() {
                 var prefix = String.from(layoutChangedNames.at(li).view())
                 prefix.push("::")
-                tmpReaders.clear()
-                self.depIndex.methodLookupReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                self.depIndex.implBodyReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                enqueueBodyCandidates(tmpReaders, bodyCount, mut bodyCandidate, mut candidateBodyList)
-                tmpReaders.clear()
-                self.depIndex.implInstReaders.appendReadersWithPrefix(prefix.view(), mut tmpReaders)
-                enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
+                tmpRefs.clear()
+                self.depStore.appendWildcardPrefix(depKindMet, prefix.view(), mut tmpRefs)
+                self.depStore.appendWildcardPrefix(depKindImpB, prefix.view(), mut tmpRefs)
+                enqueueBodyReaderRefs(self.shardBodyRowMap, tmpRefs, bodyCount, mut bodyCandidate, mut candidateBodyList)
+                tmpRefs.clear()
+                self.depStore.appendWildcardPrefix(depKindImpI, prefix.view(), mut tmpRefs)
+                enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
             }
 
-            // Validate ONLY affected body candidates and propagate invalidations via reverse BFS.
-            var invalidBodyQueue = Vec::<USize>.withCapacity(16)
-            var invalidInstQueue = Vec::<USize>.withCapacity(16)
-            for ci in 0..candidateBodyList.len() {
-                let rowIdx = candidateBodyList.at(ci)
-                self.queriesValidated += 1
-                if !self.validateBodyDepsWithoutMonos(package, state, rowIdx) {
-                    let _ = self.cachedBodyValid.replaceAt(rowIdx, false)
-                    invalidBodyQueue.push(rowIdx)
-                }
-            }
-            var bodyQPos: USize = 0
-            while bodyQPos < invalidBodyQueue.len() {
-                let bIdx = invalidBodyQueue.at(bodyQPos)
-                bodyQPos += 1
-                let bDef = String.from(self.cachedBodies.at(bIdx).defId.view())
-                tmpReaders.clear()
-                self.depIndex.bodyReaders.appendReaders(bDef.view(), mut tmpReaders)
-                enqueueInstCandidates(tmpReaders, instCount, mut instCandidate, mut candidateInstList)
-            }
-            for ci in 0..candidateInstList.len() {
-                let instIdx = candidateInstList.at(ci)
-                self.queriesValidated += 1
-                if !self.validateInstanceLocally(package, state, instIdx) {
-                    let _ = self.cachedInstValid.replaceAt(instIdx, false)
-                    invalidInstQueue.push(instIdx)
-                }
-            }
-            // O(affected) transitive invalidation BFS over instanceInstReaders, instanceBodyReaders, bodyReaders.
-            var instQPos: USize = 0
-            while instQPos < invalidInstQueue.len() {
-                let instIdx = invalidInstQueue.at(instQPos)
-                instQPos += 1
-                let instId = String.from(self.cachedInstances.at(instIdx).instanceId.view())
-                tmpReaders.clear()
-                self.depIndex.instanceInstReaders.appendReaders(instId.view(), mut tmpReaders)
-                for ri in 0..tmpReaders.len() {
-                    let pInst = tmpReaders.at(ri)
-                    if pInst < instCount && self.cachedInstValid.at(pInst) {
-                        let _ = self.cachedInstValid.replaceAt(pInst, false)
-                        invalidInstQueue.push(pInst)
+            // If any lazily-read dependency-index bucket was corrupt/missing, fall back cleanly.
+            if !self.depStore.valid {
+                runFullValidation = true
+                self.cachedBodyValid.clear()
+                self.cachedInstValid.clear()
+                self.queriesValidated = 0
+            } else {
+                var invalidBodyQueue = Vec::<USize>.withCapacity(16)
+                var invalidInstQueue = Vec::<USize>.withCapacity(16)
+                for ci in 0..candidateBodyList.len() {
+                    let rowIdx = candidateBodyList.at(ci)
+                    self.queriesValidated += 1
+                    if !self.validateBodyDepsWithoutMonos(package, state, rowIdx) {
+                        let _ = self.cachedBodyValid.replaceAt(rowIdx, false)
+                        invalidBodyQueue.push(rowIdx)
                     }
                 }
-                tmpReaders.clear()
-                self.depIndex.instanceBodyReaders.appendReaders(instId.view(), mut tmpReaders)
-                for ri in 0..tmpReaders.len() {
-                    let callerBody = tmpReaders.at(ri)
-                    if callerBody < bodyCount && self.cachedBodyValid.at(callerBody) {
-                        let _ = self.cachedBodyValid.replaceAt(callerBody, false)
-                        invalidBodyQueue.push(callerBody)
-                    }
-                }
+                var bodyQPos: USize = 0
                 while bodyQPos < invalidBodyQueue.len() {
                     let bIdx = invalidBodyQueue.at(bodyQPos)
                     bodyQPos += 1
-                    let bDef = String.from(self.cachedBodies.at(bIdx).defId.view())
-                    tmpReaders.clear()
-                    self.depIndex.bodyReaders.appendReaders(bDef.view(), mut tmpReaders)
-                    for ri in 0..tmpReaders.len() {
-                        let depInst = tmpReaders.at(ri)
-                        if depInst < instCount && self.cachedInstValid.at(depInst) {
-                            let _ = self.cachedInstValid.replaceAt(depInst, false)
-                            invalidInstQueue.push(depInst)
+                    let bDef = String.from(self.hotBodies.at(bIdx).defId.view())
+                    tmpRefs.clear()
+                    self.depStore.appendReaders(depKindBody, bDef.view(), mut tmpRefs)
+                    enqueueInstReaderRefs(self.shardInstRowMap, tmpRefs, instCount, mut instCandidate, mut candidateInstList)
+                }
+                for ci in 0..candidateInstList.len() {
+                    let instIdx = candidateInstList.at(ci)
+                    self.queriesValidated += 1
+                    if !self.validateInstanceLocally(package, state, instIdx) {
+                        let _ = self.cachedInstValid.replaceAt(instIdx, false)
+                        invalidInstQueue.push(instIdx)
+                    }
+                }
+                var instQPos: USize = 0
+                while instQPos < invalidInstQueue.len() {
+                    let instIdx = invalidInstQueue.at(instQPos)
+                    instQPos += 1
+                    let instId = String.from(self.hotInsts.at(instIdx).instanceId.view())
+                    tmpRefs.clear()
+                    self.depStore.appendReaders(depKindInsI, instId.view(), mut tmpRefs)
+                    for ri in 0..tmpRefs.len() {
+                        let rf = tmpRefs.at(ri)
+                        let sid = readerShardId(rf)
+                        let slot = readerLocalSlot(rf)
+                        if sid < self.shardInstRowMap.len() && slot < self.shardInstRowMap.at(sid).len() {
+                            let pInst = self.shardInstRowMap.at(sid).at(slot)
+                            if pInst < instCount && self.cachedInstValid.at(pInst) {
+                                let _ = self.cachedInstValid.replaceAt(pInst, false)
+                                invalidInstQueue.push(pInst)
+                            }
+                        }
+                    }
+                    tmpRefs.clear()
+                    self.depStore.appendReaders(depKindInsB, instId.view(), mut tmpRefs)
+                    for ri in 0..tmpRefs.len() {
+                        let rf = tmpRefs.at(ri)
+                        let sid = readerShardId(rf)
+                        let slot = readerLocalSlot(rf)
+                        if sid < self.shardBodyRowMap.len() && slot < self.shardBodyRowMap.at(sid).len() {
+                            let callerBody = self.shardBodyRowMap.at(sid).at(slot)
+                            if callerBody < bodyCount && self.cachedBodyValid.at(callerBody) {
+                                let _ = self.cachedBodyValid.replaceAt(callerBody, false)
+                                invalidBodyQueue.push(callerBody)
+                            }
+                        }
+                    }
+                    while bodyQPos < invalidBodyQueue.len() {
+                        let bIdx = invalidBodyQueue.at(bodyQPos)
+                        bodyQPos += 1
+                        let bDef = String.from(self.hotBodies.at(bIdx).defId.view())
+                        tmpRefs.clear()
+                        self.depStore.appendReaders(depKindBody, bDef.view(), mut tmpRefs)
+                        for ri in 0..tmpRefs.len() {
+                            let rf = tmpRefs.at(ri)
+                            let sid = readerShardId(rf)
+                            let slot = readerLocalSlot(rf)
+                            if sid < self.shardInstRowMap.len() && slot < self.shardInstRowMap.at(sid).len() {
+                                let depInst = self.shardInstRowMap.at(sid).at(slot)
+                                if depInst < instCount && self.cachedInstValid.at(depInst) {
+                                    let _ = self.cachedInstValid.replaceAt(depInst, false)
+                                    invalidInstQueue.push(depInst)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !self.depStore.valid {
+                    runFullValidation = true
+                    self.cachedBodyValid.clear()
+                    self.cachedInstValid.clear()
+                    self.queriesValidated = 0
+                }
+            }
+            if !runFullValidation {
+                // If any Hot shard was locally corrupted and skipped during load, run a fast
+                // Hot-only fixpoint (zero Cold reads) to invalidate rows referencing missing
+                // instances/templates from the corrupt shard while preserving all clean shards.
+                var anyHotShardLost = false
+                for s in 0..self.prevShardHotOk.len() {
+                    if !self.prevShardHotOk.at(s) {
+                        anyHotShardLost = true
+                        break
+                    }
+                }
+                if anyHotShardLost {
+                    var changed = true
+                    while changed {
+                        changed = false
+                        for i in 0..instCount {
+                            if !self.cachedInstValid.at(i) {
+                                continue
+                            }
+                            let baseDefId = self.hotInsts.at(i).baseDefId.view()
+                            let baseFnId = self.defIdToFn.get(baseDefId)
+                            if baseFnId != noIdx && state.fnMetas.at(baseFnId).hasBody {
+                                let tmplRowIdx = self.cachedBodyIndex.get(baseDefId)
+                                if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
+                                    let _ = self.cachedInstValid.replaceAt(i, false)
+                                    changed = true
+                                    continue
+                                }
+                            }
+                            let nestedCount = self.hotInsts.at(i).nestedInstances.len()
+                            for n in 0..nestedCount {
+                                let nestedId = self.hotInsts.at(i).nestedInstances.at(n).view()
+                                let nestedIdx = self.cachedInstIndex.get(nestedId)
+                                if nestedIdx == noIdx || !self.cachedInstValid.at(nestedIdx) {
+                                    let _ = self.cachedInstValid.replaceAt(i, false)
+                                    changed = true
+                                    break
+                                }
+                            }
+                        }
+                        for i in 0..bodyCount {
+                            if !self.cachedBodyValid.at(i) {
+                                continue
+                            }
+                            let monoCount = self.hotBodies.at(i).depMonos.len()
+                            for m in 0..monoCount {
+                                let instId = self.hotBodies.at(i).depMonos.at(m).view()
+                                if instId == "<uninst>" {
+                                    continue
+                                }
+                                let instIdx = self.cachedInstIndex.get(instId)
+                                if instIdx == noIdx || !self.cachedInstValid.at(instIdx) {
+                                    let _ = self.cachedBodyValid.replaceAt(i, false)
+                                    changed = true
+                                    break
+                                }
+                            }
                         }
                     }
                 }
             }
-        } else {
-            // Fallback full validation when no reverse DependencyIndex was loaded.
+        }
+        if runFullValidation {
             for i in 0..bodyCount {
                 self.queriesValidated += 1
                 let ok = self.validateBodyDepsWithoutMonos(package, state, i)
@@ -2179,7 +2294,7 @@ impl QuerySession {
                     if !self.cachedInstValid.at(i) {
                         continue
                     }
-                    let baseDefId = self.cachedInstances.at(i).baseDefId.view()
+                    let baseDefId = self.hotInsts.at(i).baseDefId.view()
                     let baseFnId = self.defIdToFn.get(baseDefId)
                     if baseFnId != noIdx && state.fnMetas.at(baseFnId).hasBody {
                         let tmplRowIdx = self.cachedBodyIndex.get(baseDefId)
@@ -2189,9 +2304,9 @@ impl QuerySession {
                             continue
                         }
                     }
-                    let nestedCount = self.cachedInstances.at(i).nestedInstances.len()
+                    let nestedCount = self.hotInsts.at(i).nestedInstances.len()
                     for n in 0..nestedCount {
-                        let nestedId = self.cachedInstances.at(i).nestedInstances.at(n).view()
+                        let nestedId = self.hotInsts.at(i).nestedInstances.at(n).view()
                         let nestedIdx = self.cachedInstIndex.get(nestedId)
                         if nestedIdx == noIdx || !self.cachedInstValid.at(nestedIdx) {
                             let _ = self.cachedInstValid.replaceAt(i, false)
@@ -2204,9 +2319,9 @@ impl QuerySession {
                     if !self.cachedBodyValid.at(i) {
                         continue
                     }
-                    let monoCount = self.cachedBodies.at(i).depMonos.len()
+                    let monoCount = self.hotBodies.at(i).depMonos.len()
                     for m in 0..monoCount {
-                        let instId = self.cachedBodies.at(i).depMonos.at(m).view()
+                        let instId = self.hotBodies.at(i).depMonos.at(m).view()
                         if instId == "<uninst>" {
                             continue
                         }
@@ -2220,6 +2335,12 @@ impl QuerySession {
                 }
             }
         }
+        // Account for bytes/buckets read from depStore during probing.
+        self.cacheBytesRead += self.depStore.bytesRead
+        self.depStore.bytesRead = 0
+        self.shardsRead += self.depStore.bucketsRead
+        self.depStore.bucketsRead = 0
+
         var validInstCount: USize = 0
         for i in 0..self.cachedInstValid.len() {
             if self.cachedInstValid.at(i) {
@@ -2227,13 +2348,13 @@ impl QuerySession {
             }
         }
         self.reusedInstances = validInstCount
-        // Step D: Restore all validated bodies into SemaState.
+        // Step D: Restore all validated Hot bodies into SemaState (zero Cold reads!).
         var reused: USize = 0
-        for i in 0..self.cachedBodies.len() {
+        for i in 0..self.hotBodies.len() {
             if !self.cachedBodyValid.at(i) {
                 continue
             }
-            let row = self.cachedBodies.at(i)
+            let row = self.hotBodies.at(i)
             let fnId = self.defIdToFn.get(row.defId.view())
             if fnId == noIdx || fnId >= fnCount || state.bodyReuse.at(fnId) != BodyReuse.Record {
                 continue
@@ -2271,8 +2392,6 @@ impl QuerySession {
             for r in 0..mappedRefs.len() {
                 meta.depFuncRefs.push(mappedRefs.at(r))
             }
-            // Record any dyn-interface decls used by cached generic instances of restored bodies,
-            // and flag restored bodies whose generic callees were previously pruned as unreachable.
             for m in 0..row.depMonos.len() {
                 let monoKey = row.depMonos.at(m).view()
                 if monoKey == "<uninst>" {
@@ -2280,8 +2399,8 @@ impl QuerySession {
                     continue
                 }
                 let instIdx = self.cachedInstIndex.get(monoKey)
-                if instIdx != noIdx && instIdx < self.cachedInstances.len() {
-                    let instRow = self.cachedInstances.at(instIdx)
+                if instIdx != noIdx && instIdx < self.hotInsts.len() {
+                    let instRow = self.hotInsts.at(instIdx)
                     let baseFn = self.defIdToFn.get(instRow.baseDefId.view())
                     if baseFn != noIdx && baseFn < state.hir.functions.len() {
                         let bf = state.hir.function(baseFn)
@@ -2463,13 +2582,29 @@ impl QuerySession {
         outHashD.updateU64(extraEff as U64)
         outHashD.updateU64(inferredEff as U64)
         let outHash = String.from(outHashD.finishHex().view().slice(0, 32))
-        return Some(CachedInstanceRow {
+        var isConcrete = true
+        for a in 0..req.argTypes.len() {
+            if typeContainsInferred(state, req.argTypes.at(a)) {
+                isConcrete = false
+            }
+        }
+        for a in 0..req.ownerArgTypes.len() {
+            if typeContainsInferred(state, req.ownerArgTypes.at(a)) {
+                isConcrete = false
+            }
+        }
+        if req.receiverType != noHirType && typeContainsInferred(state, req.receiverType) {
+            isConcrete = false
+        }
+        var row = CachedInstanceRow {
             instanceId: move instIdText,
             baseDefId: move baseDefIdText,
             templateBodyHash: move tmplBodyHash,
             directEffects: extraEff,
             inferredEffects: inferredEff,
             outputHash: move outHash,
+            unitFp: String.empty(),
+            isConcrete: isConcrete,
             argLayouts: move argLayouts,
             argTraits: move argTraits,
             calledDefIds: move nonGenCalls,
@@ -2478,7 +2613,44 @@ impl QuerySession {
             argTypeSpecs: move argTypeSpecs,
             ownerArgTypeSpecs: move ownerArgTypeSpecs,
             receiverTypeSpec: move receiverTypeSpec,
-        })
+        }
+        // Precompute instanceUnitFingerprint so future builds skip all Cold reads and DepPair hashing!
+        let baseSigHash = self.signatureFingerprint(state, row.baseDefId.view())
+        let baseFnId = req.fnId
+        var baseBodyFp = String.empty()
+        if baseFnId != noIdx && baseFnId < state.hir.functions.len() {
+            let bf = state.hir.function(baseFnId)
+            if bf.hasBody && !bf.isExtern {
+                match self.baseTemplateUnitFpMemo.get(row.baseDefId.view()) {
+                    Some(cached) => {
+                        baseBodyFp = move cached
+                    }
+                    None => {
+                        if baseFnId < stableCount && baseFnId < state.bodyReuse.len() &&
+                            state.bodyReuse.at(baseFnId) == .Restored {
+                            let rIdx = self.restoredBodyRowOfFn.at(baseFnId)
+                            if rIdx != noIdx && rIdx < self.hotBodies.len() &&
+                                self.hotBodies.at(rIdx).unitFp.len() > 0 {
+                                baseBodyFp = String.from(self.hotBodies.at(rIdx).unitFp.view())
+                            }
+                        }
+                        if baseBodyFp.len() == 0 {
+                            match self.buildBodyRowForFn(state, package, stableCount, baseFnId, true) {
+                                Some(bRow) => {
+                                    baseBodyFp = String.from(bRow.unitFp.view())
+                                }
+                                None => {
+                                    baseBodyFp = String.from(row.templateBodyHash.view())
+                                }
+                            }
+                        }
+                        self.baseTemplateUnitFpMemo.set(row.baseDefId.view(), baseBodyFp.view())
+                    }
+                }
+            }
+        }
+        row.unitFp = instanceUnitFingerprint(row, baseSigHash.view(), baseBodyFp.view())
+        return Some(move row)
     }
 
     pub fun buildBodyRowForFn(
@@ -2500,17 +2672,50 @@ impl QuerySession {
         if id < stableCount && id < state.bodyReuse.len() {
             if state.bodyReuse.at(id) == .Restored {
                 let rowIdx = self.restoredBodyRowOfFn.at(id)
-                if rowIdx != noIdx && rowIdx < self.cachedBodies.len() {
-                    var cloned = cloneCachedBodyRow(self.cachedBodies.at(rowIdx))
-                    cloned.inferredEffects = inferredEff
-                    var outD = Digest256.new()
-                    outD.updateU64(cloned.directEffects as U64)
-                    outD.updateU64(inferredEff as U64)
-                    for ci in 0..cloned.calls.len() {
-                        outD.updateField(cloned.calls.at(ci).view())
+                if rowIdx != noIdx && rowIdx < self.hotBodies.len() {
+                    let hb = self.hotBodies.at(rowIdx)
+                    let sid = hb.shardId as USize
+                    let slot = hb.localSlot as USize
+                    var cold = emptyColdBodyRow()
+                    if self.ensureColdShardLoaded(sid) && slot < self.coldShards.at(sid).bodies.len() {
+                        cold = cloneColdBodyRow(self.coldShards.at(sid).bodies.at(slot))
+                    } else {
+                        return None
                     }
-                    cloned.outputHash = String.from(outD.finishHex().view().slice(0, 32))
-                    return Some(move cloned)
+                    var outD = Digest256.new()
+                    outD.updateU64(hb.directEffects as U64)
+                    outD.updateU64(inferredEff as U64)
+                    for ci in 0..hb.calls.len() {
+                        outD.updateField(hb.calls.at(ci).view())
+                    }
+                    var rebuilt = CachedBodyRow {
+                        defId: String.from(hb.defId.view()),
+                        bodyHash: String.from(hb.bodyHash.view()),
+                        selfSigHash: String.from(hb.selfSigHash.view()),
+                        directEffects: hb.directEffects,
+                        inferredEffects: inferredEff,
+                        outputHash: String.from(outD.finishHex().view().slice(0, 32)),
+                        unitFp: String.from(hb.unitFp.view()),
+                        calls: cloneStringVec(hb.calls),
+                        refDefIds: cloneStringVec(hb.refDefIds),
+                        depSigs: queryPairsToDep(cold.depSigs),
+                        depConsts: queryPairsToDep(cold.depConsts),
+                        depLayouts: queryPairsToDep(cold.depLayouts),
+                        depMethods: queryPairsToDep(cold.depMethods),
+                        depTraits: queryPairsToDep(cold.depTraits),
+                        depNames: queryPairsToDep(cold.depNames),
+                        depMonos: cloneStringVec(hb.depMonos),
+                    }
+                    if rebuilt.unitFp.len() == 0 {
+                        let func = state.hir.function(id)
+                        rebuilt.unitFp = bodyUnitFingerprint(
+                            rebuilt,
+                            func.llvmSymbol.view(),
+                            func.hasExportedSymbol,
+                            func.exportedSymbol.view(),
+                        )
+                    }
+                    return Some(move rebuilt)
                 }
                 return None
             }
@@ -2707,13 +2912,15 @@ impl QuerySession {
             outD.updateField(callDefIds.at(ci).view())
         }
         let outHash = String.from(outD.finishHex().view().slice(0, 32))
-        return Some(CachedBodyRow {
+        let func = state.hir.function(id)
+        var built = CachedBodyRow {
             defId: move defIdText,
             bodyHash: move bodyHash,
             selfSigHash: move selfSigHash,
             directEffects: combinedDirectEff,
             inferredEffects: inferredEff,
             outputHash: move outHash,
+            unitFp: String.empty(),
             calls: move callDefIds,
             refDefIds: move refDefIds,
             depSigs: move depSigs,
@@ -2723,7 +2930,14 @@ impl QuerySession {
             depTraits: move depTraits,
             depNames: move depNames,
             depMonos: move depMonos,
-        })
+        }
+        built.unitFp = bodyUnitFingerprint(
+            built,
+            func.llvmSymbol.view(),
+            func.hasExportedSymbol,
+            func.exportedSymbol.view(),
+        )
+        return Some(move built)
     }
 
     /// Bottom-up Tarjan SCC fixed-point early cutoff analysis over the function call graph.
@@ -2796,117 +3010,584 @@ impl QuerySession {
         return cutoffs
     }
 
-    pub fun buildQueryDbText(
+    /// Prepares sharded binary Hot/Cold query chunks + incremental dependency-index delta,
+    /// skipping clean shards completely (0 Cold reads, 0 encoding, 0 writes) and returning
+    /// the atomic root `.qidx` commit payload (empty if completely unchanged -> 0 bytes written!).
+    pub fun prepareQueryPublish(
         mut self,
         state: SemaState,
         package: ResolvedPackage,
-        mirRows: Vec<CachedMirRow>,
         unitRows: Vec<CachedUnitRow>,
-    ) -> String {
-        if !self.active || self.cachePath.len() == 0 || state.diagnostics.len() > 0 {
-            return String.empty()
+    ) -> PendingQueryCommit {
+        if !self.active || self.cachePath.len() == 0 || self.cacheDir.len() == 0 ||
+            state.diagnostics.len() > 0 {
+            return PendingQueryCommit {
+                indexPath: String.empty(),
+                indexBytes: Buffer.withCapacity(0),
+                chunkBytesWritten: 0,
+            }
         }
         let stableCount = state.bodyReuse.len()
-        var payload = String.withCapacity(65536)
+        let modCount = package.modules.len()
+        let shardCount = computeShardCount(modCount, 20, 256)
+        let depBucketCount: USize = if modCount >= 32 {
+            computeShardCount(modCount, 12, 64)
+        } else {
+            4
+        }
+        let sameTopology = self.prevIndexLoaded &&
+            self.prevShardCount == shardCount &&
+            self.prevShardDirs.len() == shardCount &&
+            self.prevShardHotOk.len() == shardCount
 
-        // 1. parseFile(FileId) query records
-        for m in 0..package.modules.len() {
-            let modEntry = package.modules.at(m)
-            let itemCount: USize = if modEntry.parsed {
-                modEntry.ast.items.len()
-            } else {
-                modEntry.fileSummary.decls.len()
-            }
-            var outD = Digest256.new()
-            outD.updateField(modEntry.sourceHash.view())
-            outD.updateU64(itemCount as U64)
-            outD.updateU64(modEntry.ast.uses.len() as U64)
-            payload.push("PF\t")
-            payload.push(escapeQueryField(modEntry.displayPath.view()).view())
-            payload.push("\t")
-            payload.push(String.from(modEntry.sourceHash.view().slice(0, 32)).view())
-            payload.push("\t")
-            payload.push(String.from(outD.finishHex().view().slice(0, 32)).view())
-            payload.push("\n")
+        // 1. Partition cacheable bodies and live/reused instances into shards and determine
+        //    which shards are clean vs dirty (clean shards require 0 Cold reads & 0 writes!).
+        var shardBodyFns = Vec::<Vec<HirFnId>>.withCapacity(shardCount)
+        var shardLiveMonos = Vec::<Vec<CachedInstanceRow>>.withCapacity(shardCount)
+        var shardKeptInsts = Vec::<Vec<USize>>.withCapacity(shardCount)
+        var unchangedBodyCount = Vec::<USize>.withCapacity(shardCount)
+        var dirtyBodyCount = Vec::<USize>.withCapacity(shardCount)
+        var keptValidInstCount = Vec::<USize>.withCapacity(shardCount)
+        var newOrChangedInstCount = Vec::<USize>.withCapacity(shardCount)
+        for _ in 0..shardCount {
+            shardBodyFns.push(Vec::<HirFnId>.withCapacity(32))
+            shardLiveMonos.push(Vec::<CachedInstanceRow>.withCapacity(8))
+            shardKeptInsts.push(Vec::<USize>.withCapacity(32))
+            unchangedBodyCount.push(0)
+            dirtyBodyCount.push(0)
+            keptValidInstCount.push(0)
+            newOrChangedInstCount.push(0)
         }
 
-        // 2. resolveModule(ModuleId) query records + P3.3 MS module snapshots
-        for m in 0..package.modules.len() {
-            let modEntry = package.modules.at(m)
-            var modD = Digest256.new()
-            modD.updateField(modEntry.modulePath.view())
-            if m < package.moduleScopes.len() {
-                let scope = package.moduleScopes.at(m)
-                modD.updateU64(scope.bindings.len() as U64)
+        var earlyCutoffs: USize = 0
+        for id in 0..stableCount {
+            if state.bodyReuse.at(id) == .Full {
+                continue
             }
-            payload.push("RM\t")
-            payload.push(escapeQueryField(modEntry.modulePath.view()).view())
-            payload.push("\t")
-            payload.push(String.from(modD.finishHex().view().slice(0, 32)).view())
-            payload.push("\n")
+            if id >= state.fnMetas.len() || id >= state.hir.functions.len() {
+                continue
+            }
+            let meta = state.fnMetas.at(id)
+            if meta.defId.len() == 0 {
+                continue
+            }
+            let inferredEff = state.hir.function(id).effects
+            if state.bodyReuse.at(id) == .Record {
+                if id < self.hasPrevEffects.len() && self.hasPrevEffects.at(id) &&
+                    self.prevInferredEffects.at(id) == inferredEff {
+                    earlyCutoffs += 1
+                }
+                if meta.hasClosures {
+                    let isTemplate = meta.genericParams.len() > 0 ||
+                        (meta.receiverType != noHirType && typeContainsInferred(state, meta.receiverType))
+                    if !isTemplate {
+                        continue
+                    }
+                }
+                let s = shardBucketForKey(modulePathFromDefId(meta.defId.view()), shardCount)
+                shardBodyFns.atMut(s).push(id)
+                let _ = dirtyBodyCount.replaceAt(s, dirtyBodyCount.at(s) + 1)
+                continue
+            }
+            // Restored function: verify it came from the same shard with unchanged inferredEffects & unitFp.
+            let rowIdx = self.restoredBodyRowOfFn.at(id)
+            if rowIdx == noIdx || rowIdx >= self.hotBodies.len() {
+                continue
+            }
+            let hb = self.hotBodies.at(rowIdx)
+            let s = shardBucketForKey(modulePathFromDefId(hb.defId.view()), shardCount)
+            shardBodyFns.atMut(s).push(id)
+            if sameTopology && (hb.shardId as USize) == s &&
+                hb.inferredEffects == inferredEff && hb.unitFp.len() > 0 {
+                let _ = unchangedBodyCount.replaceAt(s, unchangedBodyCount.at(s) + 1)
+            } else {
+                let _ = dirtyBodyCount.replaceAt(s, dirtyBodyCount.at(s) + 1)
+            }
+        }
+        self.earlyCutoffCount = earlyCutoffs
 
+        // Partition live monomorphizations and preserved valid cached instances.
+        var seenLiveInsts = StringIndexTable.new(state.monoQueue.len() + 16)
+        for q in 0..state.monoQueue.len() {
+            match self.buildInstanceRowForMono(state, package, stableCount, q) {
+                Some(row) => {
+                    if seenLiveInsts.insert(row.instanceId.view(), 1) {
+                        let s = shardBucketForKey(modulePathFromDefId(row.baseDefId.view()), shardCount)
+                        let prevIdx = self.cachedInstIndex.get(row.instanceId.view())
+                        var identicalToPrev = false
+                        if sameTopology && prevIdx != noIdx && prevIdx < self.cachedInstValid.len() &&
+                            self.cachedInstValid.at(prevIdx) {
+                            let prev = self.hotInsts.at(prevIdx)
+                            if (prev.shardId as USize) == s &&
+                                prev.outputHash.view() == row.outputHash.view() &&
+                                prev.unitFp.view() == row.unitFp.view() &&
+                                prev.templateBodyHash.view() == row.templateBodyHash.view() &&
+                                prev.directEffects == row.directEffects &&
+                                prev.inferredEffects == row.inferredEffects &&
+                                prev.isConcrete == row.isConcrete {
+                                identicalToPrev = true
+                            }
+                        }
+                        if identicalToPrev {
+                            shardKeptInsts.atMut(s).push(prevIdx)
+                            let _ = keptValidInstCount.replaceAt(s, keptValidInstCount.at(s) + 1)
+                        } else {
+                            shardLiveMonos.atMut(s).push(move row)
+                            let _ = newOrChangedInstCount.replaceAt(s, newOrChangedInstCount.at(s) + 1)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        for i in 0..self.hotInsts.len() {
+            if !self.cachedInstValid.at(i) {
+                continue
+            }
+            let hi = self.hotInsts.at(i)
+            if seenLiveInsts.get(hi.instanceId.view()) != noIdx {
+                continue
+            }
+            let s = shardBucketForKey(modulePathFromDefId(hi.baseDefId.view()), shardCount)
+            shardKeptInsts.atMut(s).push(i)
+            if sameTopology && (hi.shardId as USize) == s && hi.unitFp.len() > 0 {
+                let _ = keptValidInstCount.replaceAt(s, keptValidInstCount.at(s) + 1)
+            } else {
+                let _ = newOrChangedInstCount.replaceAt(s, newOrChangedInstCount.at(s) + 1)
+            }
+        }
+
+        // Determine per-shard dirty flags.
+        var shardDirty = Vec::<Bool>.withCapacity(shardCount)
+        var anyShardDirty = false
+        for s in 0..shardCount {
+            var clean = false
+            if sameTopology && self.prevShardHotOk.at(s) {
+                let prevDir = self.prevShardDirs.at(s)
+                let hashesReady = (prevDir.bodyCount == 0 && prevDir.instCount == 0) ||
+                    (prevDir.hotHash.len() > 0 && prevDir.coldHash.len() > 0)
+                if hashesReady &&
+                    dirtyBodyCount.at(s) == 0 &&
+                    unchangedBodyCount.at(s) == prevDir.bodyCount &&
+                    newOrChangedInstCount.at(s) == 0 &&
+                    keptValidInstCount.at(s) == prevDir.instCount {
+                    clean = true
+                }
+            }
+            shardDirty.push(!clean)
+            if !clean {
+                anyShardDirty = true
+            }
+        }
+
+        // 2. Write ONLY dirty shards and collect incremental dependency-index edges.
+        var newShardDirs = Vec::<QueryShardDirEntry>.withCapacity(shardCount)
+        var needFullDepRebuild = !sameTopology || !self.depStore.valid
+        var allRemovedEdges = Vec::<DepEdge>.withCapacity(64)
+        var allAddedEdges = Vec::<DepEdge>.withCapacity(64)
+        var chunkBytesWritten: USize = 0
+
+        for s in 0..shardCount {
+            if !shardDirty.at(s) {
+                let prevDir = self.prevShardDirs.at(s)
+                if prevDir.hotHash.len() > 0 {
+                    self.chunksReused += 2
+                }
+                newShardDirs.push(QueryShardDirEntry {
+                    hotHash: String.from(prevDir.hotHash.view()),
+                    coldHash: String.from(prevDir.coldHash.view()),
+                    bodyCount: prevDir.bodyCount,
+                    instCount: prevDir.instCount,
+                })
+                continue
+            }
+
+            // Build body rows for dirty shard `s`.
+            let fnIds = shardBodyFns.at(s)
+            var hotBodiesS = Vec::<HotBodyRow>.withCapacity(fnIds.len())
+            var coldBodiesS = Vec::<ColdBodyRow>.withCapacity(fnIds.len())
+            for fi in 0..fnIds.len() {
+                let id = fnIds.at(fi)
+                match self.buildBodyRowForFn(state, package, stableCount, id, false) {
+                    Some(row) => {
+                        hotBodiesS.push(HotBodyRow {
+                            defId: move row.defId,
+                            bodyHash: move row.bodyHash,
+                            selfSigHash: move row.selfSigHash,
+                            directEffects: row.directEffects,
+                            inferredEffects: row.inferredEffects,
+                            outputHash: move row.outputHash,
+                            unitFp: move row.unitFp,
+                            calls: move row.calls,
+                            refDefIds: move row.refDefIds,
+                            depMonos: move row.depMonos,
+                            shardId: U16.truncate(s as U64),
+                            localSlot: 0,
+                        })
+                        coldBodiesS.push(ColdBodyRow {
+                            depSigs: depPairsToQuery(row.depSigs),
+                            depConsts: depPairsToQuery(row.depConsts),
+                            depLayouts: depPairsToQuery(row.depLayouts),
+                            depMethods: depPairsToQuery(row.depMethods),
+                            depTraits: depPairsToQuery(row.depTraits),
+                            depNames: depPairsToQuery(row.depNames),
+                        })
+                    }
+                    None => {}
+                }
+            }
+            sortShardBodiesInPlace(mut hotBodiesS, mut coldBodiesS)
+            for slot in 0..hotBodiesS.len() {
+                hotBodiesS.atMut(slot).localSlot = U32.truncate(slot as U64)
+            }
+
+            // Build instance rows for dirty shard `s`.
+            let liveList = shardLiveMonos.at(s)
+            let keptList = shardKeptInsts.at(s)
+            var hotInstsS = Vec::<HotInstanceRow>.withCapacity(liveList.len() + keptList.len())
+            var coldInstsS = Vec::<ColdInstanceRow>.withCapacity(liveList.len() + keptList.len())
+            for li in 0..liveList.len() {
+                let row = liveList.at(li)
+                hotInstsS.push(HotInstanceRow {
+                    instanceId: String.from(row.instanceId.view()),
+                    baseDefId: String.from(row.baseDefId.view()),
+                    templateBodyHash: String.from(row.templateBodyHash.view()),
+                    directEffects: row.directEffects,
+                    inferredEffects: row.inferredEffects,
+                    outputHash: String.from(row.outputHash.view()),
+                    unitFp: String.from(row.unitFp.view()),
+                    isConcrete: row.isConcrete,
+                    calledDefIds: cloneStringVec(row.calledDefIds),
+                    nestedInstances: cloneStringVec(row.nestedInstances),
+                    shardId: U16.truncate(s as U64),
+                    localSlot: 0,
+                })
+                coldInstsS.push(ColdInstanceRow {
+                    argLayouts: depPairsToQuery(row.argLayouts),
+                    argTraits: depPairsToQuery(row.argTraits),
+                    ownerDeclDefId: String.from(row.ownerDeclDefId.view()),
+                    argTypeSpecs: cloneStringVec(row.argTypeSpecs),
+                    ownerArgTypeSpecs: cloneStringVec(row.ownerArgTypeSpecs),
+                    receiverTypeSpec: String.from(row.receiverTypeSpec.view()),
+                })
+            }
+            for ki in 0..keptList.len() {
+                let cachedIdx = keptList.at(ki)
+                if cachedIdx >= self.hotInsts.len() {
+                    continue
+                }
+                match self.loadCachedInstanceColdSpec(cachedIdx) {
+                    Some(coldSpec) => {
+                        var hCopy = cloneHotInstanceRow(self.hotInsts.at(cachedIdx))
+                        hCopy.shardId = U16.truncate(s as U64)
+                        if hCopy.unitFp.len() == 0 {
+                            let fullRow = CachedInstanceRow {
+                                instanceId: String.from(hCopy.instanceId.view()),
+                                baseDefId: String.from(hCopy.baseDefId.view()),
+                                templateBodyHash: String.from(hCopy.templateBodyHash.view()),
+                                directEffects: hCopy.directEffects,
+                                inferredEffects: hCopy.inferredEffects,
+                                outputHash: String.from(hCopy.outputHash.view()),
+                                unitFp: String.empty(),
+                                isConcrete: hCopy.isConcrete,
+                                argLayouts: queryPairsToDep(coldSpec.argLayouts),
+                                argTraits: queryPairsToDep(coldSpec.argTraits),
+                                calledDefIds: cloneStringVec(hCopy.calledDefIds),
+                                nestedInstances: cloneStringVec(hCopy.nestedInstances),
+                                ownerDeclDefId: String.from(coldSpec.ownerDeclDefId.view()),
+                                argTypeSpecs: cloneStringVec(coldSpec.argTypeSpecs),
+                                ownerArgTypeSpecs: cloneStringVec(coldSpec.ownerArgTypeSpecs),
+                                receiverTypeSpec: String.from(coldSpec.receiverTypeSpec.view()),
+                            }
+                            let baseSig = self.signatureFingerprint(state, hCopy.baseDefId.view())
+                            let baseFn = self.defIdToFn.get(hCopy.baseDefId.view())
+                            var baseBodyFp = String.empty()
+                            if baseFn != noIdx && baseFn < state.hir.functions.len() &&
+                                state.hir.function(baseFn).hasBody && !state.hir.function(baseFn).isExtern {
+                                match self.buildBodyRowForFn(state, package, stableCount, baseFn, true) {
+                                    Some(bRow) => {
+                                        baseBodyFp = String.from(bRow.unitFp.view())
+                                    }
+                                    None => {
+                                        baseBodyFp = String.from(hCopy.templateBodyHash.view())
+                                    }
+                                }
+                            }
+                            hCopy.unitFp = instanceUnitFingerprint(fullRow, baseSig.view(), baseBodyFp.view())
+                        }
+                        hotInstsS.push(move hCopy)
+                        coldInstsS.push(move coldSpec)
+                    }
+                    None => {}
+                }
+            }
+            sortShardInstsInPlace(mut hotInstsS, mut coldInstsS)
+            for slot in 0..hotInstsS.len() {
+                hotInstsS.atMut(slot).localSlot = U32.truncate(slot as U64)
+            }
+
+            // Persist immutable Hot & Cold chunks for dirty shard `s`.
+            var hotHash = String.empty()
+            var coldHash = String.empty()
+            if hotBodiesS.len() > 0 || hotInstsS.len() > 0 {
+                match storeHotShard(self.cacheDir.view(), hotBodiesS, hotInstsS) {
+                    Some((hh, bw, reused)) => {
+                        hotHash = move hh
+                        chunkBytesWritten += bw
+                        if reused {
+                            self.chunksReused += 1
+                        } else {
+                            self.shardsWritten += 1
+                        }
+                    }
+                    None => {
+                        return PendingQueryCommit {
+                            indexPath: String.empty(),
+                            indexBytes: Buffer.withCapacity(0),
+                            chunkBytesWritten: chunkBytesWritten,
+                        }
+                    }
+                }
+                match storeColdShard(self.cacheDir.view(), coldBodiesS, coldInstsS) {
+                    Some((ch, bw, reused)) => {
+                        coldHash = move ch
+                        chunkBytesWritten += bw
+                        if reused {
+                            self.chunksReused += 1
+                        } else {
+                            self.shardsWritten += 1
+                        }
+                    }
+                    None => {
+                        return PendingQueryCommit {
+                            indexPath: String.empty(),
+                            indexBytes: Buffer.withCapacity(0),
+                            chunkBytesWritten: chunkBytesWritten,
+                        }
+                    }
+                }
+            }
+            newShardDirs.push(QueryShardDirEntry {
+                hotHash: move hotHash,
+                coldHash: move coldHash,
+                bodyCount: hotBodiesS.len(),
+                instCount: hotInstsS.len(),
+            })
+
+            // Compute incremental dep-edge delta for dirty shard `s` if possible.
+            if !needFullDepRebuild {
+                let prevDir = self.prevShardDirs.at(s)
+                if !self.prevShardHotOk.at(s) {
+                    needFullDepRebuild = true
+                } else {
+                    var oldEdges = Vec::<DepEdge>.withCapacity(0)
+                    if prevDir.bodyCount > 0 || prevDir.instCount > 0 {
+                        if self.ensureColdShardLoaded(s) {
+                            let oldBodyRows = self.shardBodyRowMap.at(s)
+                            var oldHotB = Vec::<HotBodyRow>.withCapacity(oldBodyRows.len())
+                            for bi in 0..oldBodyRows.len() {
+                                let gIdx = oldBodyRows.at(bi)
+                                if gIdx < self.hotBodies.len() {
+                                    oldHotB.push(cloneHotBodyRow(self.hotBodies.at(gIdx)))
+                                }
+                            }
+                            let oldInstRows = self.shardInstRowMap.at(s)
+                            var oldHotI = Vec::<HotInstanceRow>.withCapacity(oldInstRows.len())
+                            for ii in 0..oldInstRows.len() {
+                                let gIdx = oldInstRows.at(ii)
+                                if gIdx < self.hotInsts.len() {
+                                    oldHotI.push(cloneHotInstanceRow(self.hotInsts.at(gIdx)))
+                                }
+                            }
+                            oldEdges = extractShardDepEdges(
+                                s,
+                                oldHotB,
+                                self.coldShards.at(s).bodies,
+                                oldHotI,
+                                self.coldShards.at(s).instances,
+                            )
+                        } else {
+                            needFullDepRebuild = true
+                        }
+                    }
+                    if !needFullDepRebuild {
+                        let newEdges = extractShardDepEdges(s, hotBodiesS, coldBodiesS, hotInstsS, coldInstsS)
+                        diffSortedDepEdges(oldEdges, newEdges, mut allRemovedEdges, mut allAddedEdges)
+                    }
+                }
+            }
+        }
+
+        // 3. Publish sharded dependency-index (incremental delta path vs full rebuild fallback).
+        var newDepDirHash = String.from(self.prevDepDirHash.view())
+        if !needFullDepRebuild && sameTopology && self.depStore.valid {
+            if anyShardDirty {
+                let preDepRead = self.depStore.bytesRead
+                let preDepWrite = self.depStore.bytesWritten
+                let preDepBWrite = self.depStore.bucketsWritten
+                let preDepBRead = self.depStore.bucketsRead
+                match self.depStore.applyDeltaAndPublish(move allRemovedEdges, move allAddedEdges) {
+                    Some(dh) => {
+                        newDepDirHash = move dh
+                        self.cacheBytesRead += self.depStore.bytesRead - preDepRead
+                        self.shardsRead += self.depStore.bucketsRead - preDepBRead
+                        chunkBytesWritten += self.depStore.bytesWritten - preDepWrite
+                        self.shardsWritten += self.depStore.bucketsWritten - preDepBWrite
+                        self.depStore.bytesRead = 0
+                        self.depStore.bytesWritten = 0
+                        self.depStore.bucketsRead = 0
+                        self.depStore.bucketsWritten = 0
+                    }
+                    None => {
+                        needFullDepRebuild = true
+                    }
+                }
+            }
+        } else {
+            needFullDepRebuild = true
+        }
+        if needFullDepRebuild {
+            var allEdges = Vec::<DepEdge>.withCapacity(stableCount * 8 + 64)
+            for s in 0..shardCount {
+                let dir = newShardDirs.at(s)
+                if dir.bodyCount == 0 && dir.instCount == 0 {
+                    continue
+                }
+                match loadHotShardFromDisk(self.cacheDir.view(), dir.hotHash.view(), s) {
+                    Some((dh, _)) => {
+                        match loadColdShardFromDisk(self.cacheDir.view(), dir.coldHash.view()) {
+                            Some((dc, _)) => {
+                                let se = extractShardDepEdges(s, dh.bodies, dc.bodies, dh.instances, dc.instances)
+                                for ei in 0..se.len() {
+                                    let e = se.at(ei)
+                                    allEdges.push(DepEdge {
+                                        kind: e.kind,
+                                        key: String.from(e.key.view()),
+                                        reader: e.reader,
+                                    })
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            match publishFullDepIndex(self.cacheDir.view(), depBucketCount, move allEdges) {
+                Some(res) => {
+                    newDepDirHash = move res.dirHash
+                    chunkBytesWritten += res.bytesWritten
+                    self.shardsWritten += res.bucketsWritten
+                }
+                None => {
+                    newDepDirHash = String.empty()
+                }
+            }
+        }
+
+        var totalPublishedBodies: USize = 0
+        var totalPublishedInsts: USize = 0
+        for s in 0..newShardDirs.len() {
+            totalPublishedBodies += newShardDirs.at(s).bodyCount
+            totalPublishedInsts += newShardDirs.at(s).instCount
+        }
+        self.publishedBodyCount = totalPublishedBodies
+        self.publishedInstCount = totalPublishedInsts
+
+        // Fast-path no-op check: if zero shards changed, depDirHash unchanged, all modules
+        // match prevModules via reused ModuleSummary, and unitRows unchanged, skip rebuilding
+        // rootDecls/rootEdges and skip writing `.qidx` completely (0 ms, 0 bytes written!).
+        if self.prevIndexLoaded && !anyShardDirty && !needFullDepRebuild &&
+            newDepDirHash.view() == self.prevDepDirHash.view() &&
+            modCount == self.prevModules.len() {
+            var allModsSame = true
+            for m in 0..modCount {
+                let modEntry = package.modules.at(m)
+                let prevIdx = self.prevModuleIndex.get(modEntry.modulePath.view())
+                if prevIdx == noIdx || prevIdx >= self.prevModules.len() ||
+                    self.prevModules.at(prevIdx).sourceHash.view() != modEntry.sourceHash.view() ||
+                    !modEntry.moduleSummaryReused {
+                    allModsSame = false
+                    break
+                }
+            }
+            var unitsSame = unitRows.len() == 0
+            if !unitsSame && unitRows.len() == self.cachedUnitRows.len() {
+                unitsSame = true
+                for ui in 0..unitRows.len() {
+                    let a = unitRows.at(ui)
+                    let b = self.cachedUnitRows.at(ui)
+                    if a.unitId != b.unitId ||
+                        a.unitInputHash.view() != b.unitInputHash.view() ||
+                        a.objectKey.view() != b.objectKey.view() {
+                        unitsSame = false
+                        break
+                    }
+                }
+            }
+            if allModsSame && unitsSame {
+                self.cacheBytesWritten += chunkBytesWritten
+                return PendingQueryCommit {
+                    indexPath: String.empty(),
+                    indexBytes: Buffer.withCapacity(0),
+                    chunkBytesWritten: chunkBytesWritten,
+                }
+            }
+        }
+
+        // 4. Build lightweight RootQueryIndex (ZQI2): MS / DL / DT / CU + shard directory.
+        var rootMods = Vec::<RootModSnapshot>.withCapacity(modCount)
+        for m in 0..modCount {
+            let modEntry = package.modules.at(m)
             let prevIdx = self.prevModuleIndex.get(modEntry.modulePath.view())
             let reusePrevSnap = prevIdx != noIdx && prevIdx < self.prevModules.len() &&
                 self.prevModules.at(prevIdx).sourceHash.view() == modEntry.sourceHash.view() &&
                 modEntry.moduleSummaryReused
             if reusePrevSnap {
                 let prev = self.prevModules.at(prevIdx)
-                payload.push("MS\t")
-                payload.push(escapeQueryField(prev.modulePath.view()).view())
-                payload.push("\t")
-                payload.push(prev.sourceHash.view())
-                payload.push("\t")
-                payload.push(prev.useHash.view())
-                payload.push("\t")
-                payload.push(prev.implSetHash.view())
-                payload.push("\t")
-                payload.push(encodeStringList(prev.implTargets).view())
-                payload.push("\t")
-                payload.push(encodeStringList(prev.implTraits).view())
-                payload.push("\t")
-                payload.push(encodeStringList(prev.implMethods).view())
-                payload.push("\n")
+                rootMods.push(RootModSnapshot {
+                    modulePath: String.from(prev.modulePath.view()),
+                    sourceHash: String.from(prev.sourceHash.view()),
+                    useHash: String.from(prev.useHash.view()),
+                    implSetHash: String.from(prev.implSetHash.view()),
+                    implTargets: cloneStringVec(prev.implTargets),
+                    implTraits: cloneStringVec(prev.implTraits),
+                    implMethods: cloneStringVec(prev.implMethods),
+                })
             } else {
                 let snap = computeModuleImplSnapshot(state, modEntry, self.implsByModule.at(m))
-                payload.push("MS\t")
-                payload.push(escapeQueryField(snap.modulePath.view()).view())
-                payload.push("\t")
-                payload.push(snap.sourceHash.view())
-                payload.push("\t")
-                payload.push(snap.useHash.view())
-                payload.push("\t")
-                payload.push(snap.implSetHash.view())
-                payload.push("\t")
-                payload.push(encodeStringList(snap.implTargets).view())
-                payload.push("\t")
-                payload.push(encodeStringList(snap.implTraits).view())
-                payload.push("\t")
-                payload.push(encodeStringList(snap.implMethods).view())
-                payload.push("\n")
+                rootMods.push(RootModSnapshot {
+                    modulePath: move snap.modulePath,
+                    sourceHash: move snap.sourceHash,
+                    useHash: move snap.useHash,
+                    implSetHash: move snap.implSetHash,
+                    implTargets: move snap.implTargets,
+                    implTraits: move snap.implTraits,
+                    implMethods: move snap.implMethods,
+                })
             }
         }
 
-        // 2b. P3.3 DL declaration layout snapshots & DT direct type dependency edges (inner -> outer)
-        var dtEdges = Vec::<String>.withCapacity(state.hir.decls.len() * 2)
+        var rootDecls = Vec::<RootDeclSnapshot>.withCapacity(state.hir.decls.len())
+        var rootEdges = Vec::<RootTypeEdge>.withCapacity(state.hir.decls.len() * 2)
+        var edgeDedup = StringIndexTable.new(state.hir.decls.len() * 2 + 16)
         for di in 0..state.hir.decls.len() {
             let decl = state.hir.decls.at(di)
             if decl.defId.len() == 0 {
                 continue
             }
-            if decl.kind != .Struct && decl.kind != .Enum && decl.kind != .Interface && decl.kind != .TypeAlias {
+            if decl.kind != .Struct && decl.kind != .Enum && decl.kind != .Interface &&
+                decl.kind != .TypeAlias {
                 continue
             }
             let modPath = modulePathFromDefId(decl.defId.view())
             let lHash = self.layoutFingerprint(state, decl.defId.view())
-            payload.push("DL\t")
-            payload.push(escapeQueryField(decl.defId.view()).view())
-            payload.push("\t")
-            payload.push(escapeQueryField(modPath).view())
-            payload.push("\t")
-            payload.push(lHash.view())
-            payload.push("\t")
-            payload.pushFormat(visibilityCode(decl.visibility))
-            payload.push("\n")
+            rootDecls.push(RootDeclSnapshot {
+                defId: String.from(decl.defId.view()),
+                modulePath: String.from(modPath),
+                layoutHash: move lHash,
+                visCode: visibilityCode(decl.visibility),
+            })
 
             var refs = Vec::<HirDeclId>.withCapacity(8)
             if decl.targetType != noHirType {
@@ -2934,202 +3615,122 @@ impl QuerySession {
                 }
                 let innerDef = state.hir.decls.at(innerId).defId.view()
                 if innerDef.len() > 0 {
-                    var edge = String.from("DT\t")
-                    edge.push(escapeQueryField(innerDef).view())
-                    edge.push("\t")
-                    edge.push(escapeQueryField(decl.defId.view()).view())
-                    pushUniqueString(mut dtEdges, edge.view())
-                }
-            }
-        }
-        sortStringsInPlace(mut dtEdges)
-        for ei in 0..dtEdges.len() {
-            payload.push(dtEdges.at(ei).view())
-            payload.push("\n")
-        }
-
-        // 3. instantiate(InstanceId) records: newly instantiated + preserved valid cached instances
-        var allInstRows = Vec::<CachedInstanceRow>.withCapacity(self.cachedInstances.len() + state.monoQueue.len())
-        var writtenInsts = StringIndexTable.new(self.cachedInstances.len() + state.monoQueue.len() + 16)
-        for q in 0..state.monoQueue.len() {
-            match self.buildInstanceRowForMono(state, package, stableCount, q) {
-                Some(row) => {
-                    if writtenInsts.insert(row.instanceId.view(), allInstRows.len()) {
-                        writeInstanceRow(mut payload, row)
-                        allInstRows.push(move row)
+                    var ek = String.withCapacity(innerDef.len() + decl.defId.len() + 1)
+                    ek.push(innerDef)
+                    ek.push("\t")
+                    ek.push(decl.defId.view())
+                    if edgeDedup.insert(ek.view(), 1) {
+                        rootEdges.push(RootTypeEdge {
+                            innerDef: String.from(innerDef),
+                            outerDef: String.from(decl.defId.view()),
+                        })
                     }
                 }
-                None => {}
             }
         }
-        // Preserve previously cached valid instances that were reused without re-instantiating.
-        for i in 0..self.cachedInstances.len() {
-            if !self.cachedInstValid.at(i) {
-                continue
-            }
-            let row = self.cachedInstances.at(i)
-            if !writtenInsts.insert(row.instanceId.view(), allInstRows.len()) {
-                continue
-            }
-            writeInstanceRow(mut payload, row)
-            allInstRows.push(cloneCachedInstanceRow(row))
-        }
+        sortRootTypeEdgesInPlace(mut rootEdges)
 
-        // 4. checkBody(DefId) + inferEffects(DefId) records
-        var allBodyRows = Vec::<CachedBodyRow>.withCapacity(stableCount)
-        var earlyCutoffs: USize = 0
-        for id in 0..stableCount {
-            if state.bodyReuse.at(id) == .Full {
-                continue
-            }
-            if state.bodyReuse.at(id) == .Record {
-                let inferredEff = state.hir.function(id).effects
-                if id < self.hasPrevEffects.len() && self.hasPrevEffects.at(id) &&
-                    self.prevInferredEffects.at(id) == inferredEff {
-                    earlyCutoffs += 1
-                }
-            }
-            match self.buildBodyRowForFn(state, package, stableCount, id, false) {
-                Some(row) => {
-                    writeBodyRow(mut payload, row)
-                    allBodyRows.push(move row)
-                }
-                None => {}
-            }
-        }
-        self.earlyCutoffCount = earlyCutoffs
-
-        // 4b. P3.3 Persistent Reverse DependencyIndex (RD records)
-        var rev = newDependencyIndex(allBodyRows.len(), allInstRows.len())
-        for bi in 0..allBodyRows.len() {
-            let row = allBodyRows.at(bi)
-            for si in 0..row.depSigs.len() {
-                rev.signatureReaders.add(row.depSigs.at(si).key.view(), bi)
-            }
-            for ri in 0..row.refDefIds.len() {
-                rev.signatureReaders.add(row.refDefIds.at(ri).view(), bi)
-            }
-            for ci in 0..row.calls.len() {
-                rev.effectReaders.add(row.calls.at(ci).view(), bi)
-            }
-            for ci in 0..row.depConsts.len() {
-                rev.constReaders.add(row.depConsts.at(ci).key.view(), bi)
-            }
-            for li in 0..row.depLayouts.len() {
-                rev.layoutBodyReaders.add(row.depLayouts.at(li).key.view(), bi)
-            }
-            for mi in 0..row.depMethods.len() {
-                rev.methodLookupReaders.add(row.depMethods.at(mi).key.view(), bi)
-            }
-            for ti in 0..row.depTraits.len() {
-                rev.implBodyReaders.add(row.depTraits.at(ti).key.view(), bi)
-            }
-            for ni in 0..row.depNames.len() {
-                rev.nameLookupReaders.add(row.depNames.at(ni).key.view(), bi)
-            }
-            for mi in 0..row.depMonos.len() {
-                let mk = row.depMonos.at(mi).view()
-                if mk != "<uninst>" {
-                    rev.instanceBodyReaders.add(mk, bi)
-                }
-            }
-        }
-        for ii in 0..allInstRows.len() {
-            let row = allInstRows.at(ii)
-            rev.bodyReaders.add(row.baseDefId.view(), ii)
-            for ci in 0..row.calledDefIds.len() {
-                rev.bodyReaders.add(row.calledDefIds.at(ci).view(), ii)
-            }
-            for li in 0..row.argLayouts.len() {
-                rev.layoutInstReaders.add(row.argLayouts.at(li).key.view(), ii)
-            }
-            for ti in 0..row.argTraits.len() {
-                rev.implInstReaders.add(row.argTraits.at(ti).key.view(), ii)
-            }
-            for ni in 0..row.nestedInstances.len() {
-                rev.instanceInstReaders.add(row.nestedInstances.at(ni).view(), ii)
-            }
-        }
-        writeReverseBuckets(mut payload, "SIG", rev.signatureReaders)
-        writeReverseBuckets(mut payload, "BODY", rev.bodyReaders)
-        writeReverseBuckets(mut payload, "EFF", rev.effectReaders)
-        writeReverseBuckets(mut payload, "LAYB", rev.layoutBodyReaders)
-        writeReverseBuckets(mut payload, "LAYI", rev.layoutInstReaders)
-        writeReverseBuckets(mut payload, "CON", rev.constReaders)
-        writeReverseBuckets(mut payload, "MET", rev.methodLookupReaders)
-        writeReverseBuckets(mut payload, "IMPB", rev.implBodyReaders)
-        writeReverseBuckets(mut payload, "IMPI", rev.implInstReaders)
-        writeReverseBuckets(mut payload, "NAM", rev.nameLookupReaders)
-        writeReverseBuckets(mut payload, "INSB", rev.instanceBodyReaders)
-        writeReverseBuckets(mut payload, "INSI", rev.instanceInstReaders)
-
-        // 5. lowerMir(InstanceId) & emitCodegenUnit(UnitId) records
-        let activeMir = if mirRows.len() > 0 { mirRows } else { self.cachedMirRows }
-        for i in 0..activeMir.len() {
-            let mr = activeMir.at(i)
-            payload.push("LM\t")
-            payload.push(escapeQueryField(mr.instanceId.view()).view())
-            payload.push("\t")
-            payload.push(mr.inputHash.view())
-            payload.push("\t")
-            payload.push(mr.outputHash.view())
-            payload.push("\n")
-        }
         let activeUnits = if unitRows.len() > 0 { unitRows } else { self.cachedUnitRows }
+        var rootUnits = Vec::<RootUnitRow>.withCapacity(activeUnits.len())
         for i in 0..activeUnits.len() {
             let ur = activeUnits.at(i)
-            payload.push("CU\t")
-            payload.pushFormat(ur.unitId)
-            payload.push("\t")
-            payload.push(ur.unitInputHash.view())
-            payload.push("\t")
-            payload.push(ur.objectKey.view())
-            payload.push("\n")
+            rootUnits.push(RootUnitRow {
+                unitId: ur.unitId,
+                unitInputHash: String.from(ur.unitInputHash.view()),
+                objectKey: String.from(ur.objectKey.view()),
+            })
         }
 
-        let digestHex = fingerprintText(payload.view())
-        var full = String.withCapacity(payload.len() + 160)
-        full.push(queryFormatHeader)
-        full.push("\nDIGEST ")
-        full.push(digestHex.view())
-        full.push("\nENV ")
-        full.push(self.envFingerprint.view())
-        full.push("\n")
-        full.push(payload.view())
-        return move full
+        let root = RootQueryIndex {
+            envFingerprint: String.from(self.envFingerprint.view()),
+            shardCount: shardCount,
+            shards: move newShardDirs,
+            depDirHash: move newDepDirHash,
+            prevModules: move rootMods,
+            prevDecls: move rootDecls,
+            typeEdges: move rootEdges,
+            unitRows: move rootUnits,
+        }
+        let encoded = encodeRootQueryIndex(root)
+        let newDigest = fastHash128Hex(encoded.view())
+        self.cacheBytesWritten += chunkBytesWritten
+        if self.prevIndexLoaded && !anyShardDirty &&
+            newDigest.view() == self.prevRootIndexDigest.view() {
+            // Exact byte-identical root index: 0-byte no-op publish!
+            return PendingQueryCommit {
+                indexPath: String.empty(),
+                indexBytes: Buffer.withCapacity(0),
+                chunkBytesWritten: chunkBytesWritten,
+            }
+        }
+        return PendingQueryCommit {
+            indexPath: String.from(self.cachePath.view()),
+            indexBytes: move encoded,
+            chunkBytesWritten: chunkBytesWritten,
+        }
     }
 
     pub fun publishQueries(
         mut self,
         state: SemaState,
         package: ResolvedPackage,
-        mirRows: Vec<CachedMirRow>,
         unitRows: Vec<CachedUnitRow>,
     ) {
-        let full = self.buildQueryDbText(state, package, mirRows, unitRows)
-        if full.len() > 0 {
-            self.cacheBytesWritten += writeQueryDbText(self.cachePath.view(), full.view())
-        }
+        let pending = self.prepareQueryPublish(state, package, unitRows)
+        self.cacheBytesWritten += commitPendingQueryIndex(move pending)
     }
 }
 
-pub fun writeQueryDbText(cachePath: Text, full: Text) -> USize {
-    if cachePath.len() == 0 || full.len() == 0 {
+pub fun commitPendingQueryIndex(move commit: PendingQueryCommit) -> USize {
+    if commit.indexPath.len() == 0 || commit.indexBytes.len() == 0 {
         return 0
     }
-    var lastSlash = cachePath.len()
-    for i in 0..cachePath.len() {
-        if cachePath.byteAt(i) == 47 {
-            lastSlash = i
+    return writeBytesAtomicSafe(commit.indexPath.view(), commit.indexBytes.view())
+}
+
+fun sortShardBodiesInPlace(mut hot: Vec<HotBodyRow>, mut cold: Vec<ColdBodyRow>) {
+    var i: USize = 1
+    while i < hot.len() {
+        var j = i
+        while j > 0 && hot.at(j - 1).defId.view().cmp(hot.at(j).defId.view()) == Ordering.Greater {
+            hot.swap(j - 1, j)
+            cold.swap(j - 1, j)
+            j -= 1
         }
+        i += 1
     }
-    if lastSlash < cachePath.len() && lastSlash > 0 {
-        let parent = cachePath.slice(0, lastSlash)
-        let _ = createDirAll(parent)
+}
+
+fun sortShardInstsInPlace(mut hot: Vec<HotInstanceRow>, mut cold: Vec<ColdInstanceRow>) {
+    var i: USize = 1
+    while i < hot.len() {
+        var j = i
+        while j > 0 &&
+            hot.at(j - 1).instanceId.view().cmp(hot.at(j).instanceId.view()) == Ordering.Greater {
+            hot.swap(j - 1, j)
+            cold.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
     }
-    match writeAtomic(cachePath, full.asBytes()) {
-        Ok(_) => return full.len()
-        Err(_) => return 0
+}
+
+fun sortRootTypeEdgesInPlace(mut edges: Vec<RootTypeEdge>) {
+    var i: USize = 1
+    while i < edges.len() {
+        var j = i
+        while j > 0 {
+            let cmpIn = edges.at(j - 1).innerDef.view().cmp(edges.at(j).innerDef.view())
+            let swap = cmpIn == Ordering.Greater ||
+                (cmpIn == Ordering.Equal &&
+                    edges.at(j - 1).outerDef.view().cmp(edges.at(j).outerDef.view()) == Ordering.Greater)
+            if !swap {
+                break
+            }
+            edges.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
     }
 }
 
@@ -3164,81 +3765,15 @@ fun collectMonoArgDecls(state: SemaState, typeId: HirTypeId, depth: USize, mut o
     }
 }
 
-fun writeInstanceRow(mut out: String, row: CachedInstanceRow) {
-    out.push("IN\t")
-    out.push(escapeQueryField(row.instanceId.view()).view())
-    out.push("\t")
-    out.push(escapeQueryField(row.baseDefId.view()).view())
-    out.push("\t")
-    out.push(row.templateBodyHash.view())
-    out.push("\t")
-    out.pushFormat(row.directEffects)
-    out.push("\t")
-    out.pushFormat(row.inferredEffects)
-    out.push("\t")
-    out.push(row.outputHash.view())
-    out.push("\t")
-    out.push(encodeDepPairs(row.argLayouts).view())
-    out.push("\t")
-    out.push(encodeDepPairs(row.argTraits).view())
-    out.push("\t")
-    out.push(encodeStringList(row.calledDefIds).view())
-    out.push("\t")
-    out.push(encodeStringList(row.nestedInstances).view())
-    out.push("\t")
-    out.push(escapeQueryField(row.ownerDeclDefId.view()).view())
-    out.push("\t")
-    out.push(encodeStringList(row.argTypeSpecs).view())
-    out.push("\t")
-    out.push(encodeStringList(row.ownerArgTypeSpecs).view())
-    out.push("\t")
-    out.push(escapeQueryField(row.receiverTypeSpec.view()).view())
-    out.push("\n")
-}
-
-fun writeBodyRow(mut out: String, row: CachedBodyRow) {
-    out.push("CB\t")
-    out.push(escapeQueryField(row.defId.view()).view())
-    out.push("\t")
-    out.push(row.bodyHash.view())
-    out.push("\t")
-    out.push(row.selfSigHash.view())
-    out.push("\t")
-    out.pushFormat(row.directEffects)
-    out.push("\t")
-    out.pushFormat(row.inferredEffects)
-    out.push("\t")
-    out.push(row.outputHash.view())
-    out.push("\t")
-    out.push(encodeStringList(row.calls).view())
-    out.push("\t")
-    out.push(encodeStringList(row.refDefIds).view())
-    out.push("\t")
-    out.push(encodeDepPairs(row.depSigs).view())
-    out.push("\t")
-    out.push(encodeDepPairs(row.depConsts).view())
-    out.push("\t")
-    out.push(encodeDepPairs(row.depLayouts).view())
-    out.push("\t")
-    out.push(encodeDepPairs(row.depMethods).view())
-    out.push("\t")
-    out.push(encodeDepPairs(row.depTraits).view())
-    out.push("\t")
-    out.push(encodeDepPairs(row.depNames).view())
-    out.push("\t")
-    out.push(encodeStringList(row.depMonos).view())
-    out.push("\n")
-}
-
-fun loadQueryDbFile(mut session: QuerySession) {
-    if session.cachePath.len() == 0 {
+fun loadShardedQueryCache(mut session: QuerySession) {
+    if session.cachePath.len() == 0 || session.cacheDir.len() == 0 {
         return
     }
     let loadStart = Instant.now()
-    var raw = String.empty()
-    match readToString(session.cachePath.view()) {
-        Ok(text) => {
-            raw = move text
+    var raw = Buffer.withCapacity(0)
+    match readBytes(session.cachePath.view()) {
+        Ok(buf) => {
+            raw = move buf
         }
         Err(_) => {
             session.queryLoadNanos = loadStart.elapsed().nanos
@@ -3246,369 +3781,172 @@ fun loadQueryDbFile(mut session: QuerySession) {
         }
     }
     session.cacheBytesRead += raw.len()
-    // Parse 3-line header: magic, DIGEST, ENV, then authenticate payload.
-    var nl1 = raw.len()
-    var nl2 = raw.len()
-    var nl3 = raw.len()
-    var pos: USize = 0
-    while pos < raw.len() {
-        if raw.view().byteAt(pos) == 10 {
-            if nl1 == raw.len() {
-                nl1 = pos
-            } else if nl2 == raw.len() {
-                nl2 = pos
-            } else {
-                nl3 = pos
-                break
-            }
+    let rootDigest = fastHash128Hex(raw.view())
+    let root = match decodeRootQueryIndex(move raw, session.envFingerprint.view()) {
+        Some(r) => move r
+        None => {
+            session.queryLoadNanos = loadStart.elapsed().nanos
+            return
         }
-        pos += 1
     }
-    if nl3 >= raw.len() {
+    if root.envFingerprint.view() != session.envFingerprint.view() {
+        session.queryLoadNanos = loadStart.elapsed().nanos
         return
     }
-    let line1 = raw.view().slice(0, nl1)
-    let line2 = raw.view().slice(nl1 + 1, nl2)
-    let line3 = raw.view().slice(nl2 + 1, nl3)
-    if line1 != queryFormatHeader || !line2.startsWith("DIGEST ") || !line3.startsWith("ENV ") {
-        return
+
+    // Restore root module/decl snapshots, type-dependency graph, and cached unit rows.
+    var prevMods = Vec::<PrevModuleSnapshot>.withCapacity(root.prevModules.len())
+    var prevModIdx = StringIndexTable.new(root.prevModules.len() + 8)
+    for i in 0..root.prevModules.len() {
+        let rm = root.prevModules.at(i)
+        let _ = prevModIdx.insert(rm.modulePath.view(), prevMods.len())
+        prevMods.push(PrevModuleSnapshot {
+            modulePath: String.from(rm.modulePath.view()),
+            sourceHash: String.from(rm.sourceHash.view()),
+            useHash: String.from(rm.useHash.view()),
+            implSetHash: String.from(rm.implSetHash.view()),
+            implTargets: cloneStringVec(rm.implTargets),
+            implTraits: cloneStringVec(rm.implTraits),
+            implMethods: cloneStringVec(rm.implMethods),
+        })
     }
-    let expectedDigest = line2.dropFirst(7)
-    let storedEnv = line3.dropFirst(4)
-    if storedEnv != session.envFingerprint.view() {
-        return
+    var prevDecls = Vec::<PrevDeclSnapshot>.withCapacity(root.prevDecls.len())
+    var prevDeclIdx = StringIndexTable.new(root.prevDecls.len() + 16)
+    for i in 0..root.prevDecls.len() {
+        let rd = root.prevDecls.at(i)
+        let _ = prevDeclIdx.insert(rd.defId.view(), prevDecls.len())
+        prevDecls.push(PrevDeclSnapshot {
+            defId: String.from(rd.defId.view()),
+            modulePath: String.from(rd.modulePath.view()),
+            layoutHash: String.from(rd.layoutHash.view()),
+            visCode: rd.visCode,
+        })
     }
-    let payload = raw.view().dropFirst(nl3 + 1)
-    if fingerprintText(payload).view() != expectedDigest {
-        return
+    var layoutTypeDeps = ReverseBucketMap.new(root.typeEdges.len() + 16)
+    var layoutTypeKeys = Vec::<String>.withCapacity(root.typeEdges.len() + 8)
+    var layoutKeyTable = StringIndexTable.new(root.typeEdges.len() + 16)
+    for i in 0..root.typeEdges.len() {
+        let e = root.typeEdges.at(i)
+        var outerKeyIdx = layoutKeyTable.get(e.outerDef.view())
+        if outerKeyIdx == noIdx {
+            outerKeyIdx = layoutTypeKeys.len()
+            let _ = layoutKeyTable.insert(e.outerDef.view(), outerKeyIdx)
+            layoutTypeKeys.push(String.from(e.outerDef.view()))
+        }
+        layoutTypeDeps.add(e.innerDef.view(), outerKeyIdx)
     }
-    var bodies = Vec::<CachedBodyRow>.withCapacity(256)
-    var bodyIdx = StringIndexTable.new(256)
-    var insts = Vec::<CachedInstanceRow>.withCapacity(256)
-    var instIdx = StringIndexTable.new(256)
-    var mirs = Vec::<CachedMirRow>.withCapacity(32)
-    var units = Vec::<CachedUnitRow>.withCapacity(16)
-    var prevMods = Vec::<PrevModuleSnapshot>.withCapacity(64)
-    var prevModIdx = StringIndexTable.new(64)
-    var prevDecls = Vec::<PrevDeclSnapshot>.withCapacity(256)
-    var prevDeclIdx = StringIndexTable.new(256)
-    var depIdx = newDependencyIndex(256, 128)
-    var layoutKeyTable = StringIndexTable.new(128)
-    var hasMs = false
-    for line in payload.lines() {
-        if line.len() == 0 {
-            continue
+    var units = Vec::<CachedUnitRow>.withCapacity(root.unitRows.len())
+    for i in 0..root.unitRows.len() {
+        let ru = root.unitRows.at(i)
+        units.push(CachedUnitRow {
+            unitId: ru.unitId,
+            unitInputHash: String.from(ru.unitInputHash.view()),
+            objectKey: String.from(ru.objectKey.view()),
+        })
+    }
+
+    // Open ONLY the tiny dependency-index directory (~500 B); zero buckets loaded yet!
+    var depStore = openShardedDepIndex(session.cacheDir.view(), root.depDirHash.view())
+    session.cacheBytesRead += depStore.bytesRead
+    depStore.bytesRead = 0
+
+    // Load Hot shards (`ZQH2`) with per-shard local corruption isolation; ZERO Cold shards loaded!
+    let sc = root.shardCount
+    var totalExpectedBodies: USize = 0
+    var totalExpectedInsts: USize = 0
+    for s in 0..sc {
+        if s < root.shards.len() {
+            totalExpectedBodies += root.shards.at(s).bodyCount
+            totalExpectedInsts += root.shards.at(s).instCount
         }
-        var cols = Vec::<Text>.withCapacity(16)
-        for col in line.split("\t") {
-            cols.push(col)
-        }
-        if cols.len() == 0 {
-            continue
-        }
-        let tag = cols.at(0)
-        if tag == "MS" {
-            if cols.len() != 8 {
-                return
-            }
-            let modPath = match unescapeQueryField(cols.at(1)) {
-                Some(v) => move v
-                None => return
-            }
-            let targets = match decodeStringList(cols.at(5)) {
-                Some(v) => move v
-                None => return
-            }
-            let traits = match decodeStringList(cols.at(6)) {
-                Some(v) => move v
-                None => return
-            }
-            let methods = match decodeStringList(cols.at(7)) {
-                Some(v) => move v
-                None => return
-            }
-            let mIdx = prevMods.len()
-            let _ = prevModIdx.insert(modPath.view(), mIdx)
-            prevMods.push(PrevModuleSnapshot {
-                modulePath: move modPath,
-                sourceHash: String.from(cols.at(2)),
-                useHash: String.from(cols.at(3)),
-                implSetHash: String.from(cols.at(4)),
-                implTargets: move targets,
-                implTraits: move traits,
-                implMethods: move methods,
-            })
-            hasMs = true
-        } else if tag == "DL" {
-            if cols.len() != 5 {
-                return
-            }
-            let defId = match unescapeQueryField(cols.at(1)) {
-                Some(v) => move v
-                None => return
-            }
-            let modPath = match unescapeQueryField(cols.at(2)) {
-                Some(v) => move v
-                None => return
-            }
-            let vis = match parseUsizeStrict(cols.at(4)) {
-                Some(v) => v as U64
-                None => return
-            }
-            let dIdx = prevDecls.len()
-            let _ = prevDeclIdx.insert(defId.view(), dIdx)
-            prevDecls.push(PrevDeclSnapshot {
-                defId: move defId,
-                modulePath: move modPath,
-                layoutHash: String.from(cols.at(3)),
-                visCode: vis,
-            })
-        } else if tag == "DT" {
-            if cols.len() != 3 {
-                return
-            }
-            let innerDef = match unescapeQueryField(cols.at(1)) {
-                Some(v) => move v
-                None => return
-            }
-            let outerDef = match unescapeQueryField(cols.at(2)) {
-                Some(v) => move v
-                None => return
-            }
-            var outerKeyIdx = layoutKeyTable.get(outerDef.view())
-            if outerKeyIdx == noIdx {
-                outerKeyIdx = depIdx.layoutTypeKeys.len()
-                let _ = layoutKeyTable.insert(outerDef.view(), outerKeyIdx)
-                depIdx.layoutTypeKeys.push(move outerDef)
-            }
-            depIdx.layoutTypeDeps.add(innerDef.view(), outerKeyIdx)
-        } else if tag == "RD" {
-            if cols.len() != 4 {
-                return
-            }
-            let kind = cols.at(1)
-            let key = match unescapeQueryField(cols.at(2)) {
-                Some(v) => move v
-                None => return
-            }
-            let readers = match decodeUsizeCsv(cols.at(3)) {
-                Some(v) => move v
-                None => return
-            }
-            if kind == "SIG" {
-                depIdx.signatureReaders.addList(key.view(), readers)
-            } else if kind == "BODY" {
-                depIdx.bodyReaders.addList(key.view(), readers)
-            } else if kind == "EFF" {
-                depIdx.effectReaders.addList(key.view(), readers)
-            } else if kind == "LAYB" {
-                depIdx.layoutBodyReaders.addList(key.view(), readers)
-            } else if kind == "LAYI" {
-                depIdx.layoutInstReaders.addList(key.view(), readers)
-            } else if kind == "CON" {
-                depIdx.constReaders.addList(key.view(), readers)
-            } else if kind == "MET" {
-                depIdx.methodLookupReaders.addList(key.view(), readers)
-            } else if kind == "IMPB" {
-                depIdx.implBodyReaders.addList(key.view(), readers)
-            } else if kind == "IMPI" {
-                depIdx.implInstReaders.addList(key.view(), readers)
-            } else if kind == "NAM" {
-                depIdx.nameLookupReaders.addList(key.view(), readers)
-            } else if kind == "INSB" {
-                depIdx.instanceBodyReaders.addList(key.view(), readers)
-            } else if kind == "INSI" {
-                depIdx.instanceInstReaders.addList(key.view(), readers)
-            }
-        } else if tag == "CB" {
-            if cols.len() != 16 {
-                return
-            }
-            let defId = match unescapeQueryField(cols.at(1)) {
-                Some(v) => move v
-                None => return
-            }
-            let dirEff = match parseU32Digits(cols.at(4)) {
-                Some(v) => v
-                None => return
-            }
-            let infEff = match parseU32Digits(cols.at(5)) {
-                Some(v) => v
-                None => return
-            }
-            let calls = match decodeStringList(cols.at(7)) {
-                Some(v) => move v
-                None => return
-            }
-            let refDefIds = match decodeStringList(cols.at(8)) {
-                Some(v) => move v
-                None => return
-            }
-            let depSigs = match decodeDepPairs(cols.at(9)) {
-                Some(v) => move v
-                None => return
-            }
-            let depConsts = match decodeDepPairs(cols.at(10)) {
-                Some(v) => move v
-                None => return
-            }
-            let depLayouts = match decodeDepPairs(cols.at(11)) {
-                Some(v) => move v
-                None => return
-            }
-            let depMethods = match decodeDepPairs(cols.at(12)) {
-                Some(v) => move v
-                None => return
-            }
-            let depTraits = match decodeDepPairs(cols.at(13)) {
-                Some(v) => move v
-                None => return
-            }
-            let depNames = match decodeDepPairs(cols.at(14)) {
-                Some(v) => move v
-                None => return
-            }
-            let depMonos = match decodeStringList(cols.at(15)) {
-                Some(v) => move v
-                None => return
-            }
-            let rowIndex = bodies.len()
-            let _ = bodyIdx.insert(defId.view(), rowIndex)
-            let bModPath = modulePathFromDefId(defId.view())
-            if bModPath.len() > 0 {
-                depIdx.bodiesByModule.add(bModPath, rowIndex)
-            }
-            bodies.push(CachedBodyRow {
-                defId: move defId,
-                bodyHash: String.from(cols.at(2)),
-                selfSigHash: String.from(cols.at(3)),
-                directEffects: dirEff,
-                inferredEffects: infEff,
-                outputHash: String.from(cols.at(6)),
-                calls: move calls,
-                refDefIds: move refDefIds,
-                depSigs: move depSigs,
-                depConsts: move depConsts,
-                depLayouts: move depLayouts,
-                depMethods: move depMethods,
-                depTraits: move depTraits,
-                depNames: move depNames,
-                depMonos: move depMonos,
-            })
-        } else if tag == "IN" {
-            if cols.len() != 15 {
-                return
-            }
-            let instId = match unescapeQueryField(cols.at(1)) {
-                Some(v) => move v
-                None => return
-            }
-            let baseDefId = match unescapeQueryField(cols.at(2)) {
-                Some(v) => move v
-                None => return
-            }
-            let dirEff = match parseU32Digits(cols.at(4)) {
-                Some(v) => v
-                None => return
-            }
-            let infEff = match parseU32Digits(cols.at(5)) {
-                Some(v) => v
-                None => return
-            }
-            let argLayouts = match decodeDepPairs(cols.at(7)) {
-                Some(v) => move v
-                None => return
-            }
-            let argTraits = match decodeDepPairs(cols.at(8)) {
-                Some(v) => move v
-                None => return
-            }
-            let calledDefIds = match decodeStringList(cols.at(9)) {
-                Some(v) => move v
-                None => return
-            }
-            let nestedInstances = match decodeStringList(cols.at(10)) {
-                Some(v) => move v
-                None => return
-            }
-            let ownerDeclDefId = match unescapeQueryField(cols.at(11)) {
-                Some(v) => move v
-                None => return
-            }
-            let argTypeSpecs = match decodeStringList(cols.at(12)) {
-                Some(v) => move v
-                None => return
-            }
-            let ownerArgTypeSpecs = match decodeStringList(cols.at(13)) {
-                Some(v) => move v
-                None => return
-            }
-            let receiverTypeSpec = match unescapeQueryField(cols.at(14)) {
-                Some(v) => move v
-                None => return
-            }
-            let rowIndex = insts.len()
-            let _ = instIdx.insert(instId.view(), rowIndex)
-            insts.push(CachedInstanceRow {
-                instanceId: move instId,
-                baseDefId: move baseDefId,
-                templateBodyHash: String.from(cols.at(3)),
-                directEffects: dirEff,
-                inferredEffects: infEff,
-                outputHash: String.from(cols.at(6)),
-                argLayouts: move argLayouts,
-                argTraits: move argTraits,
-                calledDefIds: move calledDefIds,
-                nestedInstances: move nestedInstances,
-                ownerDeclDefId: move ownerDeclDefId,
-                argTypeSpecs: move argTypeSpecs,
-                ownerArgTypeSpecs: move ownerArgTypeSpecs,
-                receiverTypeSpec: move receiverTypeSpec,
-            })
-        } else if tag == "LM" {
-            if cols.len() != 4 {
-                return
-            }
-            match unescapeQueryField(cols.at(1)) {
-                Some(instId) => {
-                    mirs.push(CachedMirRow {
-                        instanceId: move instId,
-                        inputHash: String.from(cols.at(2)),
-                        outputHash: String.from(cols.at(3)),
-                    })
+    }
+    var hotBodies = Vec::<HotBodyRow>.withCapacity(totalExpectedBodies)
+    var bodyIdx = StringIndexTable.new(totalExpectedBodies + 16)
+    var bodiesByMod = ReverseBucketMap.new(root.prevModules.len() + 16)
+    var hotInsts = Vec::<HotInstanceRow>.withCapacity(totalExpectedInsts)
+    var instIdx = StringIndexTable.new(totalExpectedInsts + 16)
+    var shardHotOk = Vec::<Bool>.withCapacity(sc)
+    var shardBodyMap = Vec::<Vec<USize>>.withCapacity(sc)
+    var shardInstMap = Vec::<Vec<USize>>.withCapacity(sc)
+    var coldLoaded = Vec::<Bool>.withCapacity(sc)
+    var coldOk = Vec::<Bool>.withCapacity(sc)
+    var coldShards = Vec::<DecodedColdShard>.withCapacity(sc)
+
+    for s in 0..sc {
+        let entry = root.shards.at(s)
+        var bMap = Vec::<USize>.withCapacity(entry.bodyCount)
+        var iMap = Vec::<USize>.withCapacity(entry.instCount)
+        var ok = false
+        if entry.bodyCount == 0 && entry.instCount == 0 {
+            ok = true
+        } else if entry.hotHash.len() > 0 {
+            match loadHotShardFromDisk(session.cacheDir.view(), entry.hotHash.view(), s) {
+                Some((decoded, sz)) => {
+                    session.cacheBytesRead += sz
+                    session.shardsRead += 1
+                    if decoded.bodies.len() == entry.bodyCount &&
+                        decoded.instances.len() == entry.instCount {
+                        ok = true
+                        for bi in 0..decoded.bodies.len() {
+                            let row = cloneHotBodyRow(decoded.bodies.at(bi))
+                            let gIdx = hotBodies.len()
+                            let _ = bodyIdx.insert(row.defId.view(), gIdx)
+                            let bMod = modulePathFromDefId(row.defId.view())
+                            if bMod.len() > 0 {
+                                bodiesByMod.add(bMod, gIdx)
+                            }
+                            bMap.push(gIdx)
+                            hotBodies.push(move row)
+                        }
+                        for ii in 0..decoded.instances.len() {
+                            let row = cloneHotInstanceRow(decoded.instances.at(ii))
+                            let gIdx = hotInsts.len()
+                            let _ = instIdx.insert(row.instanceId.view(), gIdx)
+                            iMap.push(gIdx)
+                            hotInsts.push(move row)
+                        }
+                    }
                 }
-                None => return
-            }
-        } else if tag == "CU" {
-            if cols.len() != 4 {
-                return
-            }
-            match parseUsizeStrict(cols.at(1)) {
-                Some(unitId) => {
-                    units.push(CachedUnitRow {
-                        unitId: unitId,
-                        unitInputHash: String.from(cols.at(2)),
-                        objectKey: String.from(cols.at(3)),
-                    })
-                }
-                None => return
+                None => {}
             }
         }
+        shardHotOk.push(ok)
+        shardBodyMap.push(move bMap)
+        shardInstMap.push(move iMap)
+        coldLoaded.push(false)
+        coldOk.push(false)
+        coldShards.push(DecodedColdShard {
+            bodies: Vec::<ColdBodyRow>.withCapacity(0),
+            instances: Vec::<ColdInstanceRow>.withCapacity(0),
+        })
     }
-    depIdx.valid = hasMs
-    session.cachedBodies = move bodies
+
+    session.hotBodies = move hotBodies
     session.cachedBodyIndex = move bodyIdx
-    session.cachedInstances = move insts
+    session.hotInsts = move hotInsts
     session.cachedInstIndex = move instIdx
-    session.cachedMirRows = move mirs
     session.cachedUnitRows = move units
+    session.prevShardCount = sc
+    session.prevShardDirs = move root.shards
+    session.prevShardHotOk = move shardHotOk
+    session.shardBodyRowMap = move shardBodyMap
+    session.shardInstRowMap = move shardInstMap
+    session.coldShardsLoaded = move coldLoaded
+    session.coldShardsOk = move coldOk
+    session.coldShards = move coldShards
     session.prevModules = move prevMods
     session.prevModuleIndex = move prevModIdx
     session.prevDecls = move prevDecls
     session.prevDeclIndex = move prevDeclIdx
-    session.depIndex = move depIdx
-    session.queriesLoaded = session.cachedBodies.len() + session.cachedInstances.len() +
-        session.cachedMirRows.len() + session.cachedUnitRows.len()
+    session.layoutTypeDeps = move layoutTypeDeps
+    session.layoutTypeKeys = move layoutTypeKeys
+    session.bodiesByModule = move bodiesByMod
+    session.depStore = move depStore
+    session.prevIndexLoaded = true
+    session.prevRootIndexDigest = move rootDigest
+    session.prevDepDirHash = move root.depDirHash
+    session.queriesLoaded = session.hotBodies.len() + session.hotInsts.len() +
+        session.cachedUnitRows.len()
     session.queryLoadNanos = loadStart.elapsed().nanos
 }
 
@@ -3695,31 +4033,37 @@ pub fun beginQuerySession(
     for _ in 0..fnCount {
         bodyHashMemo.push(String.empty())
     }
-    var cwdText = String.empty()
-    match env.currentDir() {
-        Ok(dir) => {
-            cwdText = String.from(dir.asText())
-        }
-        Err(_) => {}
-    }
     let cache = cacheRoot(options)
     var cachePath = String.empty()
     var active = false
     if cache.len() > 0 {
+        var canonicalInput = String.from(options.input.view())
+        match canonicalize(options.input.view()) {
+            Ok(p) => {
+                canonicalInput = String.from(p.asText())
+            }
+            Err(_) => {
+                match env.currentDir() {
+                    Ok(dir) => {
+                        canonicalInput = pathJoin(dir.asText(), options.input.view())
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         var keyD = Digest256.new()
-        keyD.updateField(cwdText.view())
-        keyD.updateField(options.input.view())
+        keyD.updateField("ZENO_QIDX_V2")
+        keyD.updateField(canonicalInput.view())
         keyD.updateField(package.rootPackage.view())
         let projectKey = keyD.finishHex()
-        let checksDir = pathJoin(cache.view(), "checks-v1")
-        var fileName = String.from(projectKey.view())
-        fileName.push(".qdb")
-        cachePath = pathJoin(checksDir.view(), fileName.view())
+        cachePath = queryIndexFilePath(cache.view(), projectKey.view())
         active = true
     }
-    let envFp = computeEnvFingerprint(options, package, cwdText.view())
+    let envFp = computeEnvFingerprint(options, package, cache.view())
+    let depStoreEmpty = emptyShardedDepIndex(cache.view())
     var session = QuerySession {
         active: active,
+        cacheDir: move cache,
         cachePath: move cachePath,
         envFingerprint: move envFp,
         reusedBodies: 0,
@@ -3730,6 +4074,11 @@ pub fun beginQuerySession(
         queriesValidated: 0,
         cacheBytesRead: 0,
         cacheBytesWritten: 0,
+        shardsRead: 0,
+        shardsWritten: 0,
+        chunksReused: 0,
+        publishedBodyCount: 0,
+        publishedInstCount: 0,
         queryLoadNanos: 0,
         defIdToFn: move defIdToFn,
         duplicateFnDefIds: move duplicateFnDefIds,
@@ -3749,25 +4098,39 @@ pub fun beginQuerySession(
         methodMemo: StringValueTable.new(128),
         traitMemo: StringValueTable.new(64),
         nameMemo: StringValueTable.new(256),
-        cachedBodies: Vec::<CachedBodyRow>.withCapacity(0),
+        baseTemplateUnitFpMemo: StringValueTable.new(64),
+        hotBodies: Vec::<HotBodyRow>.withCapacity(0),
         cachedBodyIndex: StringIndexTable.new(0),
-        cachedInstances: Vec::<CachedInstanceRow>.withCapacity(0),
+        hotInsts: Vec::<HotInstanceRow>.withCapacity(0),
         cachedInstIndex: StringIndexTable.new(0),
         cachedBodyValid: Vec::<Bool>.withCapacity(0),
         cachedInstValid: Vec::<Bool>.withCapacity(0),
-        cachedMirRows: Vec::<CachedMirRow>.withCapacity(0),
         cachedUnitRows: Vec::<CachedUnitRow>.withCapacity(0),
+        prevShardCount: 0,
+        prevShardDirs: Vec::<QueryShardDirEntry>.withCapacity(0),
+        prevShardHotOk: Vec::<Bool>.withCapacity(0),
+        shardBodyRowMap: Vec::<Vec<USize>>.withCapacity(0),
+        shardInstRowMap: Vec::<Vec<USize>>.withCapacity(0),
+        coldShardsLoaded: Vec::<Bool>.withCapacity(0),
+        coldShardsOk: Vec::<Bool>.withCapacity(0),
+        coldShards: Vec::<DecodedColdShard>.withCapacity(0),
         prevModules: Vec::<PrevModuleSnapshot>.withCapacity(0),
         prevModuleIndex: StringIndexTable.new(0),
         prevDecls: Vec::<PrevDeclSnapshot>.withCapacity(0),
         prevDeclIndex: StringIndexTable.new(0),
-        depIndex: emptyDependencyIndex(),
+        layoutTypeDeps: ReverseBucketMap.new(0),
+        layoutTypeKeys: Vec::<String>.withCapacity(0),
+        bodiesByModule: ReverseBucketMap.new(0),
+        depStore: move depStoreEmpty,
+        prevIndexLoaded: false,
+        prevRootIndexDigest: String.empty(),
+        prevDepDirHash: String.empty(),
         restoredBodyRowOfFn: Vec::<USize>.withCapacity(0),
         prevInferredEffects: Vec::<HirEffectBits>.withCapacity(0),
         hasPrevEffects: Vec::<Bool>.withCapacity(0),
     }
     if session.active && restoreFacts {
-        loadQueryDbFile(mut session)
+        loadShardedQueryCache(mut session)
     }
     return move session
 }
@@ -3788,18 +4151,66 @@ example queryEngineEncodingAndIndex {
     expect tbl.get("key_42") == 142
     expect tbl.get("key_79") == 179
 
-    let tricky = "alloc::alloc.vec::impl:Vec::push<I32>[impl=Vec];a=b\t%\n"
-    let escaped = escapeQueryField(tricky)
-    expect !escaped.view().contains("\t")
-    expect !escaped.view().contains("\n")
-    expect !escaped.view().contains(";")
-    expect !escaped.view().contains("=")
-    match unescapeQueryField(escaped.view()) {
-        Some(decoded) => {
-            expect decoded.view() == tricky
+    // Verify Hot & Cold binary shard round-trip + corruption detection.
+    var hb = Vec::<HotBodyRow>.withCapacity(1)
+    var calls = Vec::<String>.withCapacity(1)
+    calls.push(String.from("demo::demo.main::fun:helper"))
+    hb.push(HotBodyRow {
+        defId: String.from("demo::demo.main::fun:main"),
+        bodyHash: String.from("0123456789abcdef0123456789abcdef"),
+        selfSigHash: String.from("fedcba9876543210fedcba9876543210"),
+        directEffects: 0,
+        inferredEffects: 3,
+        outputHash: String.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        unitFp: String.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        calls: move calls,
+        refDefIds: Vec::<String>.withCapacity(0),
+        depMonos: Vec::<String>.withCapacity(0),
+        shardId: 2,
+        localSlot: 0,
+    })
+    let encHot = encodeHotQueryShard(hb, Vec::<HotInstanceRow>.withCapacity(0))
+    var tampered = Buffer.withCapacity(encHot.len())
+    for ti in 0..encHot.len() {
+        tampered.push(encHot.at(ti))
+    }
+    let lastPos = tampered.len() - 1
+    let _ = tampered.replaceAt(lastPos, tampered.at(lastPos) ^ 1)
+    match decodeHotQueryShard(move tampered, 2) {
+        Some(_) => { expect false }
+        None => {}
+    }
+    match decodeHotQueryShard(move encHot, 2) {
+        Some(dec) => {
+            expect dec.bodies.len() == 1
+            expect dec.bodies.at(0).defId.view() == "demo::demo.main::fun:main"
+            expect dec.bodies.at(0).unitFp.view() == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            expect dec.bodies.at(0).shardId == 2
         }
-        None => {
-            expect false
+        None => { expect false }
+    }
+
+    var cb = Vec::<ColdBodyRow>.withCapacity(1)
+    var sigs = Vec::<QueryDepPair>.withCapacity(1)
+    sigs.push(QueryDepPair {
+        key: String.from("demo::demo.main::fun:helper"),
+        hash: String.from("11112222333344445555666677778888"),
+    })
+    cb.push(ColdBodyRow {
+        depSigs: move sigs,
+        depConsts: Vec::<QueryDepPair>.withCapacity(0),
+        depLayouts: Vec::<QueryDepPair>.withCapacity(0),
+        depMethods: Vec::<QueryDepPair>.withCapacity(0),
+        depTraits: Vec::<QueryDepPair>.withCapacity(0),
+        depNames: Vec::<QueryDepPair>.withCapacity(0),
+    })
+    let encCold = encodeColdQueryShard(cb, Vec::<ColdInstanceRow>.withCapacity(0))
+    match decodeColdQueryShard(move encCold) {
+        Some(dec) => {
+            expect dec.bodies.len() == 1
+            expect dec.bodies.at(0).depSigs.len() == 1
+            expect dec.bodies.at(0).depSigs.at(0).hash.view() == "11112222333344445555666677778888"
         }
+        None => { expect false }
     }
 }

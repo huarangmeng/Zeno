@@ -10,13 +10,117 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import tempfile
 
 
+_MASK64 = 0xFFFFFFFFFFFFFFFF
 _DIGEST_CACHE: dict[str, str] = {}
+
+
+def _rotl64(v: int, s: int) -> int:
+    return ((v << s) & _MASK64) | (v >> (64 - s))
+
+
+def _zeno_permute(s0: int, s1: int, s2: int, s3: int):
+    m = _MASK64
+    a, b, c, d = s0, s1, s2, s3
+    for rnd in (1, 2, 3, 4):
+        a = (a + b) & m
+        x = d ^ a
+        d = ((x << 32) & m) | (x >> 32)
+        c = (c + d) & m
+        x = b ^ c
+        b = ((x << 24) & m) | (x >> 40)
+        a = (a + b) & m
+        x = d ^ a
+        d = ((x << 16) & m) | (x >> 48)
+        c = (c + d) & m
+        x = b ^ c
+        b = ((x << 63) & m) | (x >> 1)
+
+        a = (a + c + rnd) & m
+        x = b ^ d
+        b = ((x << 19) & m) | (x >> 45)
+        d = (d + a) & m
+        x = c ^ b
+        c = ((x << 41) & m) | (x >> 23)
+    return a, b, c, d
+
+
+def zeno_fast_digest_parts(*parts: bytes) -> tuple[int, int, int, int]:
+    """Bit-exact mirror of Zeno's `Digest256.updateBytesFast` (stableId.zn)."""
+    m = _MASK64
+    s0 = 0x243F6A8885A308D3
+    s1 = 0x13198A2E03707344
+    s2 = 0xA4093822299F31D0
+    s3 = 0x082EFA98EC4E6C89
+    total = 0
+    unpack3 = struct.Struct("<QQQ").unpack_from
+    unpack1 = struct.Struct("<Q").unpack_from
+    for data in parts:
+        mv = memoryview(data)
+        n = len(mv)
+        s3 ^= 0x9E3779B97F4A7C15
+        total = (total + n) & m
+        i = 0
+        limit24 = n - (n % 24)
+        while i < limit24:
+            w0, w1, w2 = unpack3(mv, i)
+            s0, s1, s2, s3 = _zeno_permute(s0 ^ w0, s1 ^ w1, s2 ^ w2, s3)
+            i += 24
+        while i + 8 <= n:
+            (w0,) = unpack1(mv, i)
+            s0, s1, s2, s3 = _zeno_permute(s0 ^ w0, s1, s2, s3)
+            i += 8
+        if i < n:
+            tail = 0
+            shift = 0
+            while i < n:
+                tail |= mv[i] << shift
+                shift += 8
+                i += 1
+            tail |= 1 << shift
+            s0, s1, s2, s3 = _zeno_permute(s0 ^ tail, s1, s2, s3)
+    s0 ^= total
+    s2 ^= 0xFF
+    s0, s1, s2, s3 = _zeno_permute(s0, s1, s2, s3)
+    s0, s1, s2, s3 = _zeno_permute(s0, s1, s2, s3)
+    return s0, s1, s2, s3
+
+
+def zeno_fast_digest_hex(*parts: bytes) -> str:
+    w0, w1, w2, w3 = zeno_fast_digest_parts(*parts)
+    return f"{w0:016x}{w1:016x}{w2:016x}{w3:016x}"
+
+
+def object_blob_path(cache: Path, key: str) -> Path:
+    return cache / "objects" / key[:2] / f"{key}.zobj"
+
+
+def link_plan_path(cache: Path, request: str) -> Path:
+    return cache / "links" / f"{request}.zlnk"
+
+
+def encode_object_blob(key: str, data: bytes) -> bytes:
+    w0, w1, w2, w3 = zeno_fast_digest_parts(key.encode("ascii"), data)
+    header = struct.pack("<4sQQQQQ", b"ZOB2", len(data), w0, w1, w2, w3)
+    return header + data
+
+
+def verify_and_extract_object_blob(key: str, blob: bytes) -> bytes | None:
+    if len(blob) <= 44 or blob[:4] != b"ZOB2":
+        return None
+    payload_len, w0, w1, w2, w3 = struct.unpack_from("<QQQQQ", blob, 4)
+    if payload_len == 0 or payload_len != len(blob) - 44:
+        return None
+    payload = blob[44:]
+    if zeno_fast_digest_parts(key.encode("ascii"), payload) != (w0, w1, w2, w3):
+        return None
+    return payload
 
 
 def digest(path: Path) -> str:
@@ -155,7 +259,7 @@ def receipt(action, cache, compiler, clang, runtime, target, mode, output, *sour
     # A miss reports the first concrete difference after the 64 byte token.
     dest = Path(output)
     key = fingerprint([str(Path.cwd()), output])
-    path = Path(cache) / "receipts-v1" / key
+    path = Path(cache) / "snapshots" / (key + ".json")
     identity = tool_identity(compiler, clang, runtime, target, mode)
     inputs = []
     seen = set()
@@ -166,7 +270,7 @@ def receipt(action, cache, compiler, clang, runtime, target, mode, output, *sour
         seen.add(name)
         inputs.append((name, digest(Path(name)) if Path(name).is_file() else None))
     request = fingerprint([key, identity, inputs])
-    plan = Path(cache) / "links-v1" / request
+    plan = link_plan_path(Path(cache), request)
     if action == "probe":
         prior = None
         reason = "receipt-missing"
@@ -265,7 +369,7 @@ def check_facts(cache, compiler, action, ranges, facts, count, *inputs):
         context.append((path, parts, hashlib.sha256(data[offset:]).hexdigest()))
 
     key = fingerprint([str(Path.cwd()), identity, context])
-    path = Path(cache) / "checks-v1" / key
+    path = Path(cache) / "query-index" / (key + ".legacy")
     request = fingerprint([key, bodies])
     if action == "probe":
         try:
@@ -300,10 +404,11 @@ def restore_object(cache, key, obj):
     if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
         return 0
     try:
-        blob = (cache / "objects-v1" / key).read_bytes()
-        if len(blob) <= 64 or blob[:64] != hashlib.sha256(key.encode() + blob[64:]).hexdigest().encode():
+        blob = object_blob_path(cache, key).read_bytes()
+        payload = verify_and_extract_object_blob(key, blob)
+        if payload is None:
             return 0
-        obj.write_bytes(blob[64:])
+        obj.write_bytes(payload)
         return len(blob)
     except OSError:
         return 0
@@ -311,11 +416,12 @@ def restore_object(cache, key, obj):
 
 def relink(cache, plan, clang, target, dest, runtime):
     # Reconstruct arguments from the new request. Cached data is never argv.
-    info = json.loads(plan.read_bytes())
-    if not isinstance(info, dict):
+    lines = plan.read_text().splitlines()
+    if len(lines) < 3 or lines[0] != "ZLN2":
         return False
-    keys = info.get("objects")
-    if not isinstance(keys, list) or not 1 <= len(keys) <= 64:
+    expected_link = lines[1]
+    keys = lines[2:]
+    if not 1 <= len(keys) <= 64:
         return False
     flags = ["-O0"]
     if target:
@@ -326,7 +432,7 @@ def relink(cache, plan, clang, target, dest, runtime):
     flags.append("-pthread")
     if "linux" in target:
         flags.extend(["-ldl", "-lm"])
-    if info.get("link") != fingerprint([clang, *flags]):
+    if expected_link != zeno_fast_digest_hex("\0".join([clang, *flags]).encode("utf-8")):
         return False
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
@@ -355,9 +461,8 @@ def probe_units(cache_dir, compiler, clang, unit_count, *rest):
         ok = False
         if cache and len(key) == 64:
             try:
-                blob = (cache / "objects-v1" / key).read_bytes()
-                if (len(blob) > 64
-                        and blob[:64] == hashlib.sha256(key.encode() + blob[64:]).hexdigest().encode()):
+                blob = object_blob_path(cache, key).read_bytes()
+                if verify_and_extract_object_blob(key, blob) is not None:
                     ok = True
             except OSError:
                 pass
@@ -373,9 +478,8 @@ def probe_objects(cache_dir, *keys):
         if (cache and isinstance(key, str) and len(key) == 64
                 and all(c in "0123456789abcdef" for c in key)):
             try:
-                blob = (cache / "objects-v1" / key).read_bytes()
-                if (len(blob) > 64
-                        and blob[:64] == hashlib.sha256(key.encode() + blob[64:]).hexdigest().encode()):
+                blob = object_blob_path(cache, key).read_bytes()
+                if verify_and_extract_object_blob(key, blob) is not None:
                     ok = True
             except OSError:
                 pass
@@ -423,9 +527,8 @@ def codegen_units(cache_dir, compiler, request, jobs, clang, manifest_path, *arg
             if cache and len(key) == 64:
                 try:
                     data = obj.read_bytes()
-                    checksum = hashlib.sha256(key.encode() + data).hexdigest().encode()
-                    payload = checksum + data
-                    atomic_write(cache / "objects-v1" / key, payload)
+                    payload = encode_object_blob(key, data)
+                    atomic_write(object_blob_path(cache, key), payload)
                     written_bytes = len(payload)
                 except OSError:
                     pass
@@ -438,9 +541,10 @@ def codegen_units(cache_dir, compiler, request, jobs, clang, manifest_path, *arg
         subprocess.run([clang, *objects, *args], check=True, stderr=subprocess.PIPE)
         linked = time.monotonic_ns()
         if cache and len(request) == 64:
-            plan = dict(objects=list(keys), link=fingerprint([clang, *args]))
+            link_sig = zeno_fast_digest_hex("\0".join([clang, *args]).encode("utf-8"))
+            plan_text = "ZLN2\n" + link_sig + "\n" + "\n".join(keys) + "\n"
             try:
-                atomic_write(cache / "links-v1" / request, json.dumps(plan).encode())
+                atomic_write(link_plan_path(cache, request), plan_text.encode("utf-8"))
             except OSError:
                 pass
         return (f"zeno toolchain objects={count - sum(hits)} links=1 "

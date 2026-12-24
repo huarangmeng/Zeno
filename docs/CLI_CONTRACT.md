@@ -110,16 +110,19 @@ zeno preview <pkg-dir> --edits <edits.json> [--json | --format json] [--run-affe
 - 默认 `tests[].status` 为 `not_run`。加 `--run-affected` 时在隔离临时工作区（`out/preview-tmp/<candidateSnapshotId>`，运行后清理）执行受影响示例，状态为 `passed`/`failed`/`not_run` 并附原因；任一受影响示例失败使预检 `status: "failed"`、退出码 `1`。无法创建临时工作区或启动测试时保留 `not_run` 并说明原因。
 - 退出码：预检通过（含 `--run-affected` 全部通过）`0`；拒绝编辑、候选检查失败、公开摘要不一致或受影响示例失败 `1`；用法错误 `2`；内部错误 `3`。
 
-### 2.8 `zeno stats` 与内建编译遥测
+### 2.8 `zeno stats`、`zeno cache` 与内建编译遥测
 
 每次执行 `check`/`build`/`test` 时，编译器都会原生采集分阶段纳秒耗时与增量复用计数器，并自动写入 `<cache>/stats-v1/last.json` 与 `last.txt`：
 
 ```sh
 zeno stats [--cache-dir <dir>] [--format json|text]
+zeno cache status [--cache-dir <dir>] [--format json|text]
+zeno cache prune [--cache-dir <dir>] [--max-mb <N>] [--format json|text]
 ```
 
 - 任意编译命令均可附加 `--stats`（在 `stderr` 输出简洁文本摘要）、`--stats-json <path>`（或环境变量 `ZENO_STATS_JSON`）写出完整 `schema_version: 1` JSON，或 `--timings` 输出分阶段耗时与单行 `zeno stats <json>`；均不污染 `--diagnostic-format json` 的 `stdout` 诊断流。
-- 关键指标涵盖 `files_discovered`、`files_parsed`、`files_summary_reused`、`modules_resolved`、`modules_summary_reused`、`declarations_rebuilt`、`declarations_reused`、`functions_checked`、`functions_reused`、`functions_materialized`（与语义检查数严格区分）、`instances_created`、`instances_reused`、`queries_loaded`、`queries_validated`、`cache_bytes_read`、`cache_bytes_written`、`objects_compiled`、`objects_reused`、`link_time` 以及完整 `stages_ns`。
+- 关键指标涵盖 `files_discovered`、`files_parsed`、`files_summary_reused`、`modules_resolved`、`modules_summary_reused`、`declarations_rebuilt`、`declarations_reused`、`functions_checked`、`functions_reused`、`functions_materialized`（与语义检查数严格区分）、`instances_created`、`instances_reused`、`queries_loaded`、`queries_validated`、`cache_bytes_read`、`cache_bytes_written`、`cache_shards_read`、`cache_shards_written`、`cache_chunks_reused`、`package_summaries_reused`、`objects_compiled`、`objects_reused`、`link_time` 以及完整 `stages_ns`。
+- `zeno cache status` 按 9 个规范缓存目录（`snapshots`、`package-summaries`、`module-summaries`、`file-index`、`query-index`、`query-data`、`dependency-index`、`objects`、`links` 及 `stats-v1`）报告文件数与磁盘占用；`zeno cache prune` 按配额（默认 2048 MB，可通过 `--max-mb` 或 `ZENO_CACHE_MAX_MB` 配置）从最旧不可变数据块开始执行 LRU 清理。
 
 ---
 

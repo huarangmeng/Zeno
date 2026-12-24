@@ -1,20 +1,32 @@
 //! P3.2 Module-level declaration summary persistence:
-//! Authenticated serialization/deserialization of Arena-index-free ModuleSummary
-//! records under <cache>/modules-v1/<projectKey>.msum.
+//! Sharded, content-addressed binary ModuleSummary blocks (`ZMS2`) + compact index
+//! (`ZMI2`) under `<cache>/module-summaries/`. Zero Arena indices persisted; single-slab
+//! interned String & Hash16 pools eliminate string bloat; unchanged shards are never
+//! re-encoded or rewritten, and corrupted shards fall back locally.
 
 use std.env
-use std.fs.{createDirAll, readToString, writeAtomic}
+use std.fs.{canonicalize, readBytes}
 use zeno.ast.Visibility
-use zeno.diag.{FileId, Position, Span}
+use zeno.cache.codec.{
+    BinReader, BinWriter, Hash16Pool, Hash16PoolBuilder, StrPool, StrPoolBuilder,
+    decodeDigestOrText, internDigestOrText, openAuthenticatedChunk,
+}
+use zeno.cache.store.{
+    computeShardCount, moduleSummariesDir, putImmutableChunk, readImmutableChunkBytes,
+    shardBucketForKey, writeBytesAtomicSafe,
+}
+use zeno.diag.{FileId, Span}
 use zeno.driver.dependencyGraph.pathJoin
-use zeno.stableId.{Digest256, fingerprintText, stableHashU64}
+use zeno.stableId.{Digest256, stableHashU64}
 use zeno.summaryTypes.{
     ModAnnotationSummary, ModAssocTypeSummary, ModConstSummary, ModFieldSummary, ModFnSummary,
     ModGenericParamSummary, ModImplSummary, ModParamSummary, ModSourcePathSummary,
-    ModTypeDeclSummary, ModVariantSummary, ModuleSummary, emptyModuleSummary, summaryZeroSpan,
+    ModTypeDeclSummary, ModVariantSummary, ModuleSummary, emptyModuleSummary,
 }
 
-const moduleSummaryHeader: Text = "ZENO_MSUM_V1"
+const modIndexMagic: Text = "ZMI2"
+const modShardMagic: Text = "ZMS2"
+const modFormatVersion: U16 = 1
 const noIdx: USize = 18446744073709551615
 
 struct ModPathIndex {
@@ -97,12 +109,30 @@ impl ModPathIndex {
     }
 }
 
+pub struct ModuleSummaryIndex {
+    pub active: Bool
+    pub cacheDir: String
+    pub indexPath: String
+    pub targetTriple: String
+    pub shardCount: USize
+    pub shardHashes: Vec<String>
+    pub shardCounts: Vec<USize>
+    pub bytesRead: USize
+}
+
 pub struct ModuleSummaryCache {
     pub active: Bool
-    pub cachePath: String
+    pub cacheDir: String
+    pub indexPath: String
     pub targetTriple: String
     pub bytesRead: USize
     pub bytesWritten: USize
+    pub shardsRead: USize
+    pub shardsWritten: USize
+    pub chunksReused: USize
+    pub prevShardCount: USize
+    pub prevShardHashes: Vec<String>
+    pub prevShardCounts: Vec<USize>
     pub summaries: Vec<ModuleSummary>
     index: ModPathIndex
 }
@@ -110,10 +140,17 @@ pub struct ModuleSummaryCache {
 pub fun emptyModuleSummaryCache() -> ModuleSummaryCache {
     return ModuleSummaryCache {
         active: false,
-        cachePath: String.empty(),
+        cacheDir: String.empty(),
+        indexPath: String.empty(),
         targetTriple: String.empty(),
         bytesRead: 0,
         bytesWritten: 0,
+        shardsRead: 0,
+        shardsWritten: 0,
+        chunksReused: 0,
+        prevShardCount: 0,
+        prevShardHashes: Vec::<String>.withCapacity(0),
+        prevShardCounts: Vec::<USize>.withCapacity(0),
         summaries: Vec::<ModuleSummary>.withCapacity(0),
         index: ModPathIndex.new(0),
     }
@@ -142,113 +179,6 @@ impl ModuleSummaryCache {
     }
 }
 
-// ============================================================================
-// Encoding helpers
-// ============================================================================
-
-fun hexNib(v: U8) -> Char {
-    let n = (v & 15) as U32
-    if n < 10 {
-        return Char.fromU32(48 + n).unwrapOr('0')
-    }
-    return Char.fromU32(87 + n).unwrapOr('a')
-}
-
-fun parseHexNib(b: U8) -> Option<U8> {
-    if b >= 48 && b <= 57 { return Some(b - 48) }
-    if b >= 97 && b <= 102 { return Some(b - 87) }
-    if b >= 65 && b <= 70 { return Some(b - 55) }
-    return None
-}
-
-fun esc(text: Text) -> String {
-    var out = String.withCapacity(text.len() + 4)
-    let bytes = text.asBytes()
-    for i in 0..bytes.len() {
-        let b = bytes.at(i)
-        if b == 37 || b == 9 || b == 10 || b == 13 || b == 59 || b == 44 || b == 124 || b == 61 {
-            out.pushChar('%')
-            out.pushChar(hexNib(b >> 4))
-            out.pushChar(hexNib(b & 15))
-        } else {
-            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
-        }
-    }
-    return move out
-}
-
-fun unesc(text: Text) -> Option<String> {
-    var out = String.withCapacity(text.len())
-    let bytes = text.asBytes()
-    var i: USize = 0
-    while i < bytes.len() {
-        let b = bytes.at(i)
-        if b == 37 {
-            if i + 2 >= bytes.len() {
-                return None
-            }
-            let hi = match parseHexNib(bytes.at(i + 1)) {
-                Some(v) => v
-                None => return None
-            }
-            let lo = match parseHexNib(bytes.at(i + 2)) {
-                Some(v) => v
-                None => return None
-            }
-            let val = ((hi as U32) << 4) | (lo as U32)
-            out.pushChar(Char.fromU32(val).unwrapOr('?'))
-            i += 3
-        } else {
-            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
-            i += 1
-        }
-    }
-    return Some(move out)
-}
-
-fun parseU64(text: Text) -> Option<U64> {
-    if text.len() == 0 {
-        return None
-    }
-    var acc: U64 = 0
-    for i in 0..text.len() {
-        let b = text.byteAt(i)
-        if b < 48 || b > 57 {
-            return None
-        }
-        acc = acc * 10 + ((b - 48) as U64)
-    }
-    return Some(acc)
-}
-
-fun parseI64(text: Text) -> Option<I64> {
-    if text.len() == 0 {
-        return None
-    }
-    var neg = false
-    var start: USize = 0
-    if text.byteAt(0) == 45 {
-        neg = true
-        start = 1
-    }
-    match parseU64(text.dropFirst(start)) {
-        Some(mag) => {
-            if neg {
-                return Some(0 -% (mag as I64))
-            }
-            return Some(mag as I64)
-        }
-        None => return None
-    }
-}
-
-fun parseUsize(text: Text) -> Option<USize> {
-    match parseU64(text) {
-        Some(v) => return Some(v as USize)
-        None => return None
-    }
-}
-
 fun visCode(v: Visibility) -> U8 {
     match v {
         .Private => return 0
@@ -264,501 +194,355 @@ fun codeToVis(c: U8) -> Visibility {
     return .Private
 }
 
-fun pushSpan(mut out: String, sp: Span) {
-    out.pushFormat(sp.begin.byte)
-    out.pushChar(',')
-    out.pushFormat(sp.begin.line)
-    out.pushChar(',')
-    out.pushFormat(sp.begin.column)
-    out.pushChar(',')
-    out.pushFormat(sp.end.byte)
-    out.pushChar(',')
-    out.pushFormat(sp.end.line)
-    out.pushChar(',')
-    out.pushFormat(sp.end.column)
-}
-
-fun parseSpan(text: Text, fileId: FileId) -> Option<Span> {
-    var nums = Vec::<USize>.withCapacity(6)
-    for part in text.split(",") {
-        match parseUsize(part) {
-            Some(v) => nums.push(v)
-            None => return None
-        }
+pub fun moduleSummaryIndexPath(cacheDir: Text, inputPath: Text, targetTriple: Text) -> String {
+    if cacheDir.len() == 0 {
+        return String.empty()
     }
-    if nums.len() != 6 {
-        return None
-    }
-    return Some(Span {
-        file: fileId,
-        begin: Position { byte: nums.at(0), line: nums.at(1), column: nums.at(2) },
-        end: Position { byte: nums.at(3), line: nums.at(4), column: nums.at(5) },
-    })
-}
-
-fun pushStrList(mut out: String, items: Vec<String>) {
-    for i in 0..items.len() {
-        if i != 0 {
-            out.pushChar(';')
+    var canonicalInput = String.empty()
+    match canonicalize(inputPath) {
+        Ok(p) => {
+            canonicalInput = String.from(p.asText())
         }
-        out.push(esc(items.at(i).view()).view())
-    }
-}
-
-fun parseStrList(text: Text) -> Option<Vec<String>> {
-    var out = Vec::<String>.withCapacity(4)
-    if text.len() == 0 {
-        return Some(move out)
-    }
-    for part in text.split(";") {
-        match unesc(part) {
-            Some(s) => out.push(move s)
-            None => return None
-        }
-    }
-    return Some(move out)
-}
-
-fun pushU8List(mut out: String, items: Vec<U8>) {
-    for i in 0..items.len() {
-        if i != 0 {
-            out.pushChar(',')
-        }
-        out.pushFormat(items.at(i))
-    }
-}
-
-fun parseU8List(text: Text) -> Option<Vec<U8>> {
-    var out = Vec::<U8>.withCapacity(4)
-    if text.len() == 0 {
-        return Some(move out)
-    }
-    for part in text.split(",") {
-        match parseUsize(part) {
-            Some(v) => out.push(U8.truncate(v as U64))
-            None => return None
-        }
-    }
-    return Some(move out)
-}
-
-fun pushUsizeList(mut out: String, items: Vec<USize>) {
-    for i in 0..items.len() {
-        if i != 0 {
-            out.pushChar(',')
-        }
-        out.pushFormat(items.at(i))
-    }
-}
-
-fun parseUsizeList(text: Text) -> Option<Vec<USize>> {
-    var out = Vec::<USize>.withCapacity(4)
-    if text.len() == 0 {
-        return Some(move out)
-    }
-    for part in text.split(",") {
-        match parseUsize(part) {
-            Some(v) => out.push(v)
-            None => return None
-        }
-    }
-    return Some(move out)
-}
-
-fun pushAnnotations(mut out: String, list: Vec<ModAnnotationSummary>) {
-    for i in 0..list.len() {
-        if i != 0 {
-            out.pushChar(';')
-        }
-        let a = list.at(i)
-        out.pushFormat(a.kindCode)
-        out.pushChar('|')
-        pushSpan(mut out, a.span)
-        out.pushChar('|')
-        out.push(esc(a.name.view()).view())
-        out.pushChar('|')
-        for k in 0..a.arguments.len() {
-            if k != 0 {
-                out.pushChar('=')
-            }
-            out.push(esc(a.arguments.at(k).view()).view())
-        }
-    }
-}
-
-fun parseAnnotations(text: Text, fileId: FileId) -> Option<Vec<ModAnnotationSummary>> {
-    var out = Vec::<ModAnnotationSummary>.withCapacity(2)
-    if text.len() == 0 {
-        return Some(move out)
-    }
-    for entry in text.split(";") {
-        if entry.len() == 0 {
-            continue
-        }
-        var parts = Vec::<Text>.withCapacity(4)
-        for p in entry.split("|") {
-            parts.push(p)
-        }
-        if parts.len() != 4 {
-            return None
-        }
-        let kCode = match parseUsize(parts.at(0)) {
-            Some(v) => U8.truncate(v as U64)
-            None => return None
-        }
-        let sp = match parseSpan(parts.at(1), fileId) {
-            Some(v) => v
-            None => return None
-        }
-        let name = match unesc(parts.at(2)) {
-            Some(v) => move v
-            None => return None
-        }
-        var args = Vec::<String>.withCapacity(2)
-        if parts.at(3).len() > 0 {
-            for a in parts.at(3).split("=") {
-                match unesc(a) {
-                    Some(v) => args.push(move v)
-                    None => return None
+        Err(_) => {
+            match env.currentDir() {
+                Ok(dir) => {
+                    canonicalInput = pathJoin(dir.asText(), inputPath)
+                }
+                Err(_) => {
+                    canonicalInput = String.from(inputPath)
                 }
             }
         }
+    }
+    var d = Digest256.new()
+    d.updateField("zmi2")
+    d.updateField(canonicalInput.view())
+    d.updateField(targetTriple)
+    let key = d.finishHex()
+    let dir = pathJoin(moduleSummariesDir(cacheDir).view(), "idx")
+    var fileName = String.from(key.view())
+    fileName.push(".zmi")
+    return pathJoin(dir.view(), fileName.view())
+}
+
+// ============================================================================
+// Compact binary encoding/decoding (shared by module-summaries & package-summaries)
+// ============================================================================
+
+fun writeStrVecBin(mut bw: BinWriter, mut spb: StrPoolBuilder, items: Vec<String>) {
+    bw.writeUsize(items.len())
+    for i in 0..items.len() {
+        bw.writeUvar(spb.intern(items.at(i).view()) as U64)
+    }
+}
+
+fun readStrVecBin(mut r: BinReader, sp: StrPool) -> Option<Vec<String>> {
+    let n = r.readUsize()
+    if !r.ok() || n > 65536 {
+        r.failed = true
+        return None
+    }
+    var out = Vec::<String>.withCapacity(n)
+    for _ in 0..n {
+        let id = U32.truncate(r.readUvar())
+        if !r.ok() { return None }
+        out.push(sp.stringAt(id))
+    }
+    return Some(move out)
+}
+
+fun writeAnnsBin(mut bw: BinWriter, mut spb: StrPoolBuilder, list: Vec<ModAnnotationSummary>) {
+    bw.writeUsize(list.len())
+    for i in 0..list.len() {
+        let a = list.at(i)
+        bw.writeU8(a.kindCode)
+        bw.writeSpan(a.span)
+        bw.writeUvar(spb.intern(a.name.view()) as U64)
+        writeStrVecBin(mut bw, mut spb, a.arguments)
+    }
+}
+
+fun readAnnsBin(mut r: BinReader, sp: StrPool) -> Option<Vec<ModAnnotationSummary>> {
+    let n = r.readUsize()
+    if !r.ok() || n > 4096 {
+        r.failed = true
+        return None
+    }
+    var out = Vec::<ModAnnotationSummary>.withCapacity(n)
+    for _ in 0..n {
+        let kc = r.readU8()
+        let spn = r.readSpan(0)
+        let nameId = U32.truncate(r.readUvar())
+        let args = match readStrVecBin(mut r, sp) {
+            Some(v) => move v
+            None => return None
+        }
+        if !r.ok() { return None }
         out.push(ModAnnotationSummary {
-            kindCode: kCode,
-            span: sp,
-            name: move name,
+            kindCode: kc,
+            span: spn,
+            name: sp.stringAt(nameId),
             arguments: move args,
         })
     }
     return Some(move out)
 }
 
-fun writeGenericParamLine(mut out: String, tag: Text, g: ModGenericParamSummary) {
-    out.push(tag)
-    out.push("\t")
-    pushSpan(mut out, g.span)
-    out.push("\t")
-    out.push(esc(g.name.view()).view())
-    out.push("\t")
-    out.pushFormat(g.kindCode)
-    out.push("\t")
-    out.push(if g.hasType { "1" } else { "0" })
-    out.push("\t")
-    out.push(esc(g.typeSpec.view()).view())
-    out.push("\t")
-    out.push(if g.hasDefault { "1" } else { "0" })
-    out.push("\t")
-    out.push(esc(g.defaultTypeSpec.view()).view())
-    out.push("\t")
-    pushStrList(mut out, g.bounds)
-    out.push("\t")
-    pushStrList(mut out, g.boundTypeSpecs)
-    out.push("\t")
-    out.push(esc(g.fnSignatureTypeSpec.view()).view())
-    out.push("\t")
-    pushU8List(mut out, g.fnParamAccess)
-    out.push("\n")
-}
-
-fun parseGenericParamCols(cols: Vec<Text>, fileId: FileId) -> Option<ModGenericParamSummary> {
-    if cols.len() != 12 {
-        return None
-    }
-    let sp = match parseSpan(cols.at(1), fileId) { Some(v) => v
-                None => return None }
-    let name = match unesc(cols.at(2)) { Some(v) => move v
-                None => return None }
-    let kindCode = match parseUsize(cols.at(3)) { Some(v) => U8.truncate(v as U64)
-                None => return None }
-    let typeSpec = match unesc(cols.at(5)) { Some(v) => move v
-                None => return None }
-    let defSpec = match unesc(cols.at(7)) { Some(v) => move v
-                None => return None }
-    let bounds = match parseStrList(cols.at(8)) { Some(v) => move v
-                None => return None }
-    let boundTypes = match parseStrList(cols.at(9)) { Some(v) => move v
-                None => return None }
-    let fnSig = match unesc(cols.at(10)) { Some(v) => move v
-                None => return None }
-    let fnAccess = match parseU8List(cols.at(11)) { Some(v) => move v
-                None => return None }
-    return Some(ModGenericParamSummary {
-        span: sp,
-        name: move name,
-        kindCode: kindCode,
-        hasType: cols.at(4) == "1",
-        typeSpec: move typeSpec,
-        hasDefault: cols.at(6) == "1",
-        defaultTypeSpec: move defSpec,
-        bounds: move bounds,
-        boundTypeSpecs: move boundTypes,
-        fnSignatureTypeSpec: move fnSig,
-        fnParamAccess: move fnAccess,
-    })
-}
-
-fun writeFieldLine(mut out: String, tag: Text, f: ModFieldSummary) {
-    out.push(tag)
-    out.push("\t")
-    pushSpan(mut out, f.span)
-    out.push("\t")
-    out.push(esc(f.name.view()).view())
-    out.push("\t")
-    out.push(esc(f.typeSpec.view()).view())
-    out.push("\t")
-    out.pushFormat(f.index)
-    out.push("\t")
-    out.pushFormat(visCode(f.visibility))
-    out.push("\n")
-}
-
-fun parseFieldCols(cols: Vec<Text>, fileId: FileId) -> Option<ModFieldSummary> {
-    if cols.len() != 6 {
-        return None
-    }
-    let sp = match parseSpan(cols.at(1), fileId) { Some(v) => v
-                None => return None }
-    let name = match unesc(cols.at(2)) { Some(v) => move v
-                None => return None }
-    let typeSpec = match unesc(cols.at(3)) { Some(v) => move v
-                None => return None }
-    let idx = match parseUsize(cols.at(4)) { Some(v) => v
-                None => return None }
-    let vis = match parseUsize(cols.at(5)) { Some(v) => codeToVis(U8.truncate(v as U64))
-                None => return None }
-    return Some(ModFieldSummary {
-        span: sp,
-        name: move name,
-        typeSpec: move typeSpec,
-        index: idx,
-        visibility: vis,
-    })
-}
-
-fun pushParams(mut out: String, params: Vec<ModParamSummary>) {
-    for i in 0..params.len() {
-        if i != 0 {
-            out.pushChar(';')
-        }
-        let p = params.at(i)
-        pushSpan(mut out, p.span)
-        out.pushChar('|')
-        out.push(esc(p.name.view()).view())
-        out.pushChar('|')
-        out.push(esc(p.typeSpec.view()).view())
-        out.pushChar('|')
-        out.pushFormat(p.accessCode)
-        out.pushChar('|')
-        out.push(if p.isSelf { "1" } else { "0" })
-    }
-}
-
-fun parseParams(text: Text, fileId: FileId) -> Option<Vec<ModParamSummary>> {
-    var out = Vec::<ModParamSummary>.withCapacity(4)
-    if text.len() == 0 {
-        return Some(move out)
-    }
-    for entry in text.split(";") {
-        if entry.len() == 0 {
-            continue
-        }
-        var parts = Vec::<Text>.withCapacity(5)
-        for p in entry.split("|") {
-            parts.push(p)
-        }
-        if parts.len() != 5 {
-            return None
-        }
-        let sp = match parseSpan(parts.at(0), fileId) { Some(v) => v
-                None => return None }
-        let name = match unesc(parts.at(1)) { Some(v) => move v
-                None => return None }
-        let typeSpec = match unesc(parts.at(2)) { Some(v) => move v
-                None => return None }
-        let acc = match parseUsize(parts.at(3)) { Some(v) => U8.truncate(v as U64)
-                None => return None }
-        out.push(ModParamSummary {
-            span: sp,
-            name: move name,
-            typeSpec: move typeSpec,
-            accessCode: acc,
-            isSelf: parts.at(4) == "1",
-        })
-    }
-    return Some(move out)
-}
-
-fun pushSourcePaths(mut out: String, list: Vec<ModSourcePathSummary>) {
+fun writeGenParamsBin(mut bw: BinWriter, mut spb: StrPoolBuilder, list: Vec<ModGenericParamSummary>) {
+    bw.writeUsize(list.len())
     for i in 0..list.len() {
-        if i != 0 {
-            out.pushChar(';')
+        let g = list.at(i)
+        bw.writeSpan(g.span)
+        bw.writeUvar(spb.intern(g.name.view()) as U64)
+        bw.writeU8(g.kindCode)
+        var flags: U8 = 0
+        if g.hasType { flags = flags | 1 }
+        if g.hasDefault { flags = flags | 2 }
+        bw.writeU8(flags)
+        bw.writeUvar(spb.intern(g.typeSpec.view()) as U64)
+        bw.writeUvar(spb.intern(g.defaultTypeSpec.view()) as U64)
+        writeStrVecBin(mut bw, mut spb, g.bounds)
+        writeStrVecBin(mut bw, mut spb, g.boundTypeSpecs)
+        bw.writeUvar(spb.intern(g.fnSignatureTypeSpec.view()) as U64)
+        bw.writeUsize(g.fnParamAccess.len())
+        for k in 0..g.fnParamAccess.len() {
+            bw.writeU8(g.fnParamAccess.at(k))
         }
-        let s = list.at(i)
-        out.push(if s.hasParameter { "1" } else { "0" })
-        out.pushChar('|')
-        out.pushFormat(s.parameterIndex)
-        out.pushChar('|')
-        out.push(if s.isSelf { "1" } else { "0" })
-        out.pushChar('|')
-        for k in 0..s.fieldNames.len() {
-            if k != 0 {
-                out.pushChar('=')
-            }
-            out.push(esc(s.fieldNames.at(k).view()).view())
-        }
-        out.pushChar('|')
-        pushUsizeList(mut out, s.fieldIndices)
-        out.pushChar('|')
-        pushSpan(mut out, s.span)
     }
 }
 
-fun parseSourcePaths(text: Text, fileId: FileId) -> Option<Vec<ModSourcePathSummary>> {
-    var out = Vec::<ModSourcePathSummary>.withCapacity(1)
-    if text.len() == 0 {
-        return Some(move out)
+fun readGenParamsBin(mut r: BinReader, sp: StrPool) -> Option<Vec<ModGenericParamSummary>> {
+    let n = r.readUsize()
+    if !r.ok() || n > 4096 {
+        r.failed = true
+        return None
     }
-    for entry in text.split(";") {
-        if entry.len() == 0 {
-            continue
-        }
-        var parts = Vec::<Text>.withCapacity(6)
-        for p in entry.split("|") {
-            parts.push(p)
-        }
-        if parts.len() != 6 {
+    var out = Vec::<ModGenericParamSummary>.withCapacity(n)
+    for _ in 0..n {
+        let spn = r.readSpan(0)
+        let nameId = U32.truncate(r.readUvar())
+        let kc = r.readU8()
+        let flags = r.readU8()
+        let tyId = U32.truncate(r.readUvar())
+        let defId = U32.truncate(r.readUvar())
+        let bounds = match readStrVecBin(mut r, sp) { Some(v) => move v, None => return None }
+        let bTypes = match readStrVecBin(mut r, sp) { Some(v) => move v, None => return None }
+        let fnSigId = U32.truncate(r.readUvar())
+        let accLen = r.readUsize()
+        if !r.ok() || accLen > 4096 {
+            r.failed = true
             return None
         }
-        let pIdx = match parseUsize(parts.at(1)) { Some(v) => v
-                None => return None }
-        var fNames = Vec::<String>.withCapacity(2)
-        if parts.at(3).len() > 0 {
-            for fnPart in parts.at(3).split("=") {
-                match unesc(fnPart) { Some(v) => fNames.push(move v)
-                    None => return None }
-            }
+        var acc = Vec::<U8>.withCapacity(accLen)
+        for _ in 0..accLen {
+            acc.push(r.readU8())
         }
-        let fIndices = match parseUsizeList(parts.at(4)) { Some(v) => move v
-                None => return None }
-        let sp = match parseSpan(parts.at(5), fileId) { Some(v) => v
-                None => return None }
-        out.push(ModSourcePathSummary {
-            hasParameter: parts.at(0) == "1",
-            parameterIndex: pIdx,
-            isSelf: parts.at(2) == "1",
-            fieldNames: move fNames,
-            fieldIndices: move fIndices,
-            span: sp,
+        if !r.ok() { return None }
+        out.push(ModGenericParamSummary {
+            span: spn,
+            name: sp.stringAt(nameId),
+            kindCode: kc,
+            hasType: (flags & 1) != 0,
+            typeSpec: sp.stringAt(tyId),
+            hasDefault: (flags & 2) != 0,
+            defaultTypeSpec: sp.stringAt(defId),
+            bounds: move bounds,
+            boundTypeSpecs: move bTypes,
+            fnSignatureTypeSpec: sp.stringAt(fnSigId),
+            fnParamAccess: move acc,
         })
     }
     return Some(move out)
 }
 
-fun writeFnBlock(mut out: String, tag: Text, f: ModFnSummary) {
-    out.push(tag)
-    out.push("\t")
-    out.pushFormat(f.itemIndex)
-    out.push("\t")
-    out.pushFormat(f.memberIndex)
-    out.push("\t")
-    out.push(esc(f.defId.view()).view())
-    out.push("\t")
-    out.push(esc(f.name.view()).view())
-    out.push("\t")
-    out.push(esc(f.qualifiedName.view()).view())
-    out.push("\t")
-    out.push(esc(f.llvmSymbol.view()).view())
-    out.push("\t")
-    out.pushFormat(visCode(f.visibility))
-    out.push("\t")
-    pushSpan(mut out, f.span)
-    out.push("\t")
-    out.pushFormat(f.abiCode)
-    out.push("\t")
-    out.pushFormat(f.trustCode)
-    out.push("\t")
-    out.push(if f.isExtern { "1" } else { "0" })
-    out.push(if f.isMethod { "1" } else { "0" })
-    out.push(if f.isInterfaceMethod { "1" } else { "0" })
-    out.push(if f.isDestroy { "1" } else { "0" })
-    out.push(if f.isExample { "1" } else { "0" })
-    out.push(if f.isConst { "1" } else { "0" })
-    out.push(if f.isAsync { "1" } else { "0" })
-    out.push(if f.hasBody { "1" } else { "0" })
-    out.push(if f.hasExportedSymbol { "1" } else { "0" })
-    out.push(if f.hasExplicitFrom { "1" } else { "0" })
-    out.push("\t")
-    out.pushFormat(f.bodyStartByte)
-    out.push("\t")
-    out.pushFormat(f.bodyEndByte)
-    out.push("\t")
-    out.push(f.bodyHash.view())
-    out.push("\t")
-    out.push(esc(f.exportedSymbol.view()).view())
-    out.push("\t")
-    pushParams(mut out, f.params)
-    out.push("\t")
-    out.push(esc(f.returnTypeSpec.view()).view())
-    out.push("\t")
-    out.pushFormat(f.returnModeCode)
-    out.push("\t")
-    pushSourcePaths(mut out, f.returnSources)
-    out.push("\t")
-    pushAnnotations(mut out, f.annotations)
-    out.push("\t")
-    out.pushFormat(f.receiverAccessCode)
-    out.push("\n")
-    for gi in 0..f.genericParams.len() {
-        writeGenericParamLine(mut out, "FG", f.genericParams.at(gi))
+fun writeFieldsBin(mut bw: BinWriter, mut spb: StrPoolBuilder, list: Vec<ModFieldSummary>) {
+    bw.writeUsize(list.len())
+    for i in 0..list.len() {
+        let f = list.at(i)
+        bw.writeSpan(f.span)
+        bw.writeUvar(spb.intern(f.name.view()) as U64)
+        bw.writeUvar(spb.intern(f.typeSpec.view()) as U64)
+        bw.writeUsize(f.index)
+        bw.writeU8(visCode(f.visibility))
     }
 }
 
-fun parseFnCols(cols: Vec<Text>, fileId: FileId) -> Option<ModFnSummary> {
-    if cols.len() != 22 {
+fun readFieldsBin(mut r: BinReader, sp: StrPool) -> Option<Vec<ModFieldSummary>> {
+    let n = r.readUsize()
+    if !r.ok() || n > 65536 {
+        r.failed = true
         return None
     }
-    let flags = cols.at(11)
-    if flags.len() != 10 {
+    var out = Vec::<ModFieldSummary>.withCapacity(n)
+    for _ in 0..n {
+        let spn = r.readSpan(0)
+        let nameId = U32.truncate(r.readUvar())
+        let tyId = U32.truncate(r.readUvar())
+        let idx = r.readUsize()
+        let vis = codeToVis(r.readU8())
+        if !r.ok() { return None }
+        out.push(ModFieldSummary {
+            span: spn,
+            name: sp.stringAt(nameId),
+            typeSpec: sp.stringAt(tyId),
+            index: idx,
+            visibility: vis,
+        })
+    }
+    return Some(move out)
+}
+
+fun writeFnBin(
+    mut bw: BinWriter,
+    mut spb: StrPoolBuilder,
+    mut hpb: Hash16PoolBuilder,
+    f: ModFnSummary,
+) {
+    bw.writeUsize(f.itemIndex)
+    bw.writeUsize(f.memberIndex)
+    bw.writeUvar(spb.intern(f.defId.view()) as U64)
+    bw.writeUvar(spb.intern(f.name.view()) as U64)
+    bw.writeUvar(spb.intern(f.qualifiedName.view()) as U64)
+    bw.writeUvar(spb.intern(f.llvmSymbol.view()) as U64)
+    bw.writeU8(visCode(f.visibility))
+    bw.writeSpan(f.span)
+    bw.writeU8(f.abiCode)
+    bw.writeU8(f.trustCode)
+    var flags: U16 = 0
+    if f.isExtern { flags = flags | 1 }
+    if f.isMethod { flags = flags | 2 }
+    if f.isInterfaceMethod { flags = flags | 4 }
+    if f.isDestroy { flags = flags | 8 }
+    if f.isExample { flags = flags | 16 }
+    if f.isConst { flags = flags | 32 }
+    if f.isAsync { flags = flags | 64 }
+    if f.hasBody { flags = flags | 128 }
+    if f.hasExportedSymbol { flags = flags | 256 }
+    if f.hasExplicitFrom { flags = flags | 512 }
+    bw.writeU16(flags)
+    if f.hasBody {
+        bw.writeUsize(f.bodyStartByte)
+        bw.writeUsize(f.bodyEndByte)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, f.bodyHash.view()) as U64)
+    }
+    if f.hasExportedSymbol {
+        bw.writeUvar(spb.intern(f.exportedSymbol.view()) as U64)
+    }
+    writeGenParamsBin(mut bw, mut spb, f.genericParams)
+    bw.writeUsize(f.params.len())
+    for pi in 0..f.params.len() {
+        let p = f.params.at(pi)
+        bw.writeSpan(p.span)
+        bw.writeUvar(spb.intern(p.name.view()) as U64)
+        bw.writeUvar(spb.intern(p.typeSpec.view()) as U64)
+        bw.writeU8(p.accessCode)
+        bw.writeBool(p.isSelf)
+    }
+    bw.writeUvar(spb.intern(f.returnTypeSpec.view()) as U64)
+    bw.writeU8(f.returnModeCode)
+    bw.writeUsize(f.returnSources.len())
+    for si in 0..f.returnSources.len() {
+        let src = f.returnSources.at(si)
+        var sFlags: U8 = 0
+        if src.hasParameter { sFlags = sFlags | 1 }
+        if src.isSelf { sFlags = sFlags | 2 }
+        bw.writeU8(sFlags)
+        bw.writeUsize(src.parameterIndex)
+        writeStrVecBin(mut bw, mut spb, src.fieldNames)
+        bw.writeUsize(src.fieldIndices.len())
+        for fi in 0..src.fieldIndices.len() {
+            bw.writeUsize(src.fieldIndices.at(fi))
+        }
+        bw.writeSpan(src.span)
+    }
+    writeAnnsBin(mut bw, mut spb, f.annotations)
+    bw.writeU8(f.receiverAccessCode)
+}
+
+fun readFnBin(mut r: BinReader, sp: StrPool, hp: Hash16Pool) -> Option<ModFnSummary> {
+    let itemIdx = r.readUsize()
+    let memIdx = r.readUsize()
+    let defId = sp.stringAt(U32.truncate(r.readUvar()))
+    let name = sp.stringAt(U32.truncate(r.readUvar()))
+    let qn = sp.stringAt(U32.truncate(r.readUvar()))
+    let llvmSym = sp.stringAt(U32.truncate(r.readUvar()))
+    let vis = codeToVis(r.readU8())
+    let spn = r.readSpan(0)
+    let abiC = r.readU8()
+    let trustC = r.readU8()
+    let flags = r.readU16()
+    if !r.ok() { return None }
+    let hasBody = (flags & 128) != 0
+    let hasExported = (flags & 256) != 0
+    var bStart: USize = 0
+    var bEnd: USize = 0
+    var bHash = String.empty()
+    if hasBody {
+        bStart = r.readUsize()
+        bEnd = r.readUsize()
+        bHash = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+    }
+    var expSym = String.empty()
+    if hasExported {
+        expSym = sp.stringAt(U32.truncate(r.readUvar()))
+    }
+    let gParams = match readGenParamsBin(mut r, sp) { Some(v) => move v, None => return None }
+    let pCount = r.readUsize()
+    if !r.ok() || pCount > 4096 {
+        r.failed = true
         return None
     }
-    let itemIdx = match parseUsize(cols.at(1)) { Some(v) => v
-                None => return None }
-    let memIdx = match parseUsize(cols.at(2)) { Some(v) => v
-                None => return None }
-    let defId = match unesc(cols.at(3)) { Some(v) => move v
-                None => return None }
-    let name = match unesc(cols.at(4)) { Some(v) => move v
-                None => return None }
-    let qn = match unesc(cols.at(5)) { Some(v) => move v
-                None => return None }
-    let llvmSym = match unesc(cols.at(6)) { Some(v) => move v
-                None => return None }
-    let vis = match parseUsize(cols.at(7)) { Some(v) => codeToVis(U8.truncate(v as U64))
-                None => return None }
-    let sp = match parseSpan(cols.at(8), fileId) { Some(v) => v
-                None => return None }
-    let abiC = match parseUsize(cols.at(9)) { Some(v) => U8.truncate(v as U64)
-                None => return None }
-    let trustC = match parseUsize(cols.at(10)) { Some(v) => U8.truncate(v as U64)
-                None => return None }
-    let bStart = match parseUsize(cols.at(12)) { Some(v) => v
-                None => return None }
-    let bEnd = match parseUsize(cols.at(13)) { Some(v) => v
-                None => return None }
-    let expSym = match unesc(cols.at(15)) { Some(v) => move v
-                None => return None }
-    let params = match parseParams(cols.at(16), fileId) { Some(v) => move v
-                None => return None }
-    let retSpec = match unesc(cols.at(17)) { Some(v) => move v
-                None => return None }
-    let retMode = match parseUsize(cols.at(18)) { Some(v) => U8.truncate(v as U64)
-                None => return None }
-    let retSrcs = match parseSourcePaths(cols.at(19), fileId) { Some(v) => move v
-                None => return None }
-    let anns = match parseAnnotations(cols.at(20), fileId) { Some(v) => move v
-                None => return None }
-    let recvAcc = match parseUsize(cols.at(21)) { Some(v) => U8.truncate(v as U64)
-                None => return None }
+    var params = Vec::<ModParamSummary>.withCapacity(pCount)
+    for _ in 0..pCount {
+        let pSpn = r.readSpan(0)
+        let pName = sp.stringAt(U32.truncate(r.readUvar()))
+        let pTy = sp.stringAt(U32.truncate(r.readUvar()))
+        let pAcc = r.readU8()
+        let pSelf = r.readBool()
+        if !r.ok() { return None }
+        params.push(ModParamSummary {
+            span: pSpn,
+            name: move pName,
+            typeSpec: move pTy,
+            accessCode: pAcc,
+            isSelf: pSelf,
+        })
+    }
+    let retSpec = sp.stringAt(U32.truncate(r.readUvar()))
+    let retMode = r.readU8()
+    let srcCount = r.readUsize()
+    if !r.ok() || srcCount > 1024 {
+        r.failed = true
+        return None
+    }
+    var retSrcs = Vec::<ModSourcePathSummary>.withCapacity(srcCount)
+    for _ in 0..srcCount {
+        let sFlags = r.readU8()
+        let pIdx = r.readUsize()
+        let fNames = match readStrVecBin(mut r, sp) { Some(v) => move v, None => return None }
+        let fiLen = r.readUsize()
+        if !r.ok() || fiLen > 1024 {
+            r.failed = true
+            return None
+        }
+        var fIdxs = Vec::<USize>.withCapacity(fiLen)
+        for _ in 0..fiLen {
+            fIdxs.push(r.readUsize())
+        }
+        let sSpn = r.readSpan(0)
+        if !r.ok() { return None }
+        retSrcs.push(ModSourcePathSummary {
+            hasParameter: (sFlags & 1) != 0,
+            parameterIndex: pIdx,
+            isSelf: (sFlags & 2) != 0,
+            fieldNames: move fNames,
+            fieldIndices: move fIdxs,
+            span: sSpn,
+        })
+    }
+    let anns = match readAnnsBin(mut r, sp) { Some(v) => move v, None => return None }
+    let recvAcc = r.readU8()
+    if !r.ok() { return None }
     return Some(ModFnSummary {
         itemIndex: itemIdx,
         memberIndex: memIdx,
@@ -767,134 +551,112 @@ fun parseFnCols(cols: Vec<Text>, fileId: FileId) -> Option<ModFnSummary> {
         qualifiedName: move qn,
         llvmSymbol: move llvmSym,
         visibility: vis,
-        span: sp,
+        span: spn,
         abiCode: abiC,
         trustCode: trustC,
-        isExtern: flags.byteAt(0) == 49,
-        isMethod: flags.byteAt(1) == 49,
-        isInterfaceMethod: flags.byteAt(2) == 49,
-        isDestroy: flags.byteAt(3) == 49,
-        isExample: flags.byteAt(4) == 49,
-        isConst: flags.byteAt(5) == 49,
-        isAsync: flags.byteAt(6) == 49,
-        hasBody: flags.byteAt(7) == 49,
+        isExtern: (flags & 1) != 0,
+        isMethod: (flags & 2) != 0,
+        isInterfaceMethod: (flags & 4) != 0,
+        isDestroy: (flags & 8) != 0,
+        isExample: (flags & 16) != 0,
+        isConst: (flags & 32) != 0,
+        isAsync: (flags & 64) != 0,
+        hasBody: hasBody,
         bodyStartByte: bStart,
         bodyEndByte: bEnd,
-        bodyHash: String.from(cols.at(14)),
-        hasExportedSymbol: flags.byteAt(8) == 49,
+        bodyHash: move bHash,
+        hasExportedSymbol: hasExported,
         exportedSymbol: move expSym,
-        genericParams: Vec::<ModGenericParamSummary>.withCapacity(0),
+        genericParams: move gParams,
         params: move params,
         returnTypeSpec: move retSpec,
         returnModeCode: retMode,
-        hasExplicitFrom: flags.byteAt(9) == 49,
+        hasExplicitFrom: (flags & 512) != 0,
         returnSources: move retSrcs,
         annotations: move anns,
         receiverAccessCode: recvAcc,
     })
 }
 
-fun writeConstLine(mut out: String, tag: Text, c: ModConstSummary) {
-    out.push(tag)
-    out.push("\t")
-    out.pushFormat(c.itemIndex)
-    out.push("\t")
-    out.pushFormat(c.memberIndex)
-    out.push("\t")
-    out.push(if c.isImplConst { "1" } else { "0" })
-    out.push(if c.isStatic { "1" } else { "0" })
-    out.push(if c.hasLiteralValue { "1" } else { "0" })
-    out.push("\t")
-    out.push(esc(c.defId.view()).view())
-    out.push("\t")
-    out.push(esc(c.name.view()).view())
-    out.push("\t")
-    out.push(esc(c.qualifiedName.view()).view())
-    out.push("\t")
-    out.pushFormat(visCode(c.visibility))
-    out.push("\t")
-    pushSpan(mut out, c.span)
-    out.push("\t")
-    out.push(esc(c.typeSpec.view()).view())
-    out.push("\t")
-    pushAnnotations(mut out, c.annotations)
-    out.push("\t")
-    out.push(c.exprHash.view())
-    out.push("\t")
-    out.pushFormat(c.litKindCode)
-    out.push("\t")
-    out.push(if c.litBool { "1" } else { "0" })
-    out.push("\t")
-    out.pushFormat(c.litInt)
-    out.push("\t")
-    out.pushFormat(c.litUint)
-    out.push("\t")
-    out.push(esc(c.litFloatText.view()).view())
-    out.push("\t")
-    out.pushFormat(c.litChar)
-    out.push("\t")
-    out.push(esc(c.litString.view()).view())
-    out.push("\t")
-    out.push(esc(c.litTypeSpec.view()).view())
-    out.push("\n")
+fun writeConstBin(
+    mut bw: BinWriter,
+    mut spb: StrPoolBuilder,
+    mut hpb: Hash16PoolBuilder,
+    c: ModConstSummary,
+) {
+    bw.writeUsize(c.itemIndex)
+    bw.writeUsize(c.memberIndex)
+    var flags: U8 = 0
+    if c.isImplConst { flags = flags | 1 }
+    if c.isStatic { flags = flags | 2 }
+    if c.hasLiteralValue { flags = flags | 4 }
+    if c.litBool { flags = flags | 8 }
+    bw.writeU8(flags)
+    bw.writeUvar(spb.intern(c.defId.view()) as U64)
+    bw.writeUvar(spb.intern(c.name.view()) as U64)
+    bw.writeUvar(spb.intern(c.qualifiedName.view()) as U64)
+    bw.writeU8(visCode(c.visibility))
+    bw.writeSpan(c.span)
+    bw.writeUvar(spb.intern(c.typeSpec.view()) as U64)
+    writeAnnsBin(mut bw, mut spb, c.annotations)
+    bw.writeUvar(internDigestOrText(mut hpb, mut spb, c.exprHash.view()) as U64)
+    if c.hasLiteralValue {
+        bw.writeU8(c.litKindCode)
+        bw.writeI64(c.litInt)
+        bw.writeU64(c.litUint)
+        bw.writeUvar(spb.intern(c.litFloatText.view()) as U64)
+        bw.writeU32(c.litChar)
+        bw.writeUvar(spb.intern(c.litString.view()) as U64)
+        bw.writeUvar(spb.intern(c.litTypeSpec.view()) as U64)
+    }
 }
 
-fun parseConstCols(cols: Vec<Text>, fileId: FileId) -> Option<ModConstSummary> {
-    if cols.len() != 20 {
-        return None
+fun readConstBin(mut r: BinReader, sp: StrPool, hp: Hash16Pool) -> Option<ModConstSummary> {
+    let itemIdx = r.readUsize()
+    let memIdx = r.readUsize()
+    let flags = r.readU8()
+    let defId = sp.stringAt(U32.truncate(r.readUvar()))
+    let name = sp.stringAt(U32.truncate(r.readUvar()))
+    let qn = sp.stringAt(U32.truncate(r.readUvar()))
+    let vis = codeToVis(r.readU8())
+    let spn = r.readSpan(0)
+    let tySpec = sp.stringAt(U32.truncate(r.readUvar()))
+    let anns = match readAnnsBin(mut r, sp) { Some(v) => move v, None => return None }
+    let exprHash = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+    let hasLit = (flags & 4) != 0
+    var litKind: U8 = 0
+    var litInt: I64 = 0
+    var litUint: U64 = 0
+    var litFloat = String.empty()
+    var litChar: U32 = 0
+    var litStr = String.empty()
+    var litTy = String.empty()
+    if hasLit {
+        litKind = r.readU8()
+        litInt = r.readI64()
+        litUint = r.readU64()
+        litFloat = sp.stringAt(U32.truncate(r.readUvar()))
+        litChar = r.readU32()
+        litStr = sp.stringAt(U32.truncate(r.readUvar()))
+        litTy = sp.stringAt(U32.truncate(r.readUvar()))
     }
-    let flags = cols.at(3)
-    if flags.len() != 3 {
-        return None
-    }
-    let itemIdx = match parseUsize(cols.at(1)) { Some(v) => v
-                None => return None }
-    let memIdx = match parseUsize(cols.at(2)) { Some(v) => v
-                None => return None }
-    let defId = match unesc(cols.at(4)) { Some(v) => move v
-                None => return None }
-    let name = match unesc(cols.at(5)) { Some(v) => move v
-                None => return None }
-    let qn = match unesc(cols.at(6)) { Some(v) => move v
-                None => return None }
-    let vis = match parseUsize(cols.at(7)) { Some(v) => codeToVis(U8.truncate(v as U64))
-                None => return None }
-    let sp = match parseSpan(cols.at(8), fileId) { Some(v) => v
-                None => return None }
-    let typeSpec = match unesc(cols.at(9)) { Some(v) => move v
-                None => return None }
-    let anns = match parseAnnotations(cols.at(10), fileId) { Some(v) => move v
-                None => return None }
-    let litKind = match parseUsize(cols.at(12)) { Some(v) => U8.truncate(v as U64)
-                None => return None }
-    let litInt = match parseI64(cols.at(14)) { Some(v) => v
-                None => return None }
-    let litUint = match parseU64(cols.at(15)) { Some(v) => v
-                None => return None }
-    let litFloat = match unesc(cols.at(16)) { Some(v) => move v
-                None => return None }
-    let litChar = match parseU64(cols.at(17)) { Some(v) => U32.truncate(v)
-                None => return None }
-    let litStr = match unesc(cols.at(18)) { Some(v) => move v
-                None => return None }
-    let litTy = match unesc(cols.at(19)) { Some(v) => move v
-                None => return None }
+    if !r.ok() { return None }
     return Some(ModConstSummary {
         itemIndex: itemIdx,
         memberIndex: memIdx,
-        isImplConst: flags.byteAt(0) == 49,
-        isStatic: flags.byteAt(1) == 49,
+        isImplConst: (flags & 1) != 0,
+        isStatic: (flags & 2) != 0,
         defId: move defId,
         name: move name,
         qualifiedName: move qn,
         visibility: vis,
-        span: sp,
-        typeSpec: move typeSpec,
+        span: spn,
+        typeSpec: move tySpec,
         annotations: move anns,
-        exprHash: String.from(cols.at(11)),
-        hasLiteralValue: flags.byteAt(2) == 49,
+        exprHash: move exprHash,
+        hasLiteralValue: hasLit,
         litKindCode: litKind,
-        litBool: cols.at(13) == "1",
+        litBool: (flags & 8) != 0,
         litInt: litInt,
         litUint: litUint,
         litFloatText: move litFloat,
@@ -904,797 +666,478 @@ fun parseConstCols(cols: Vec<Text>, fileId: FileId) -> Option<ModConstSummary> {
     })
 }
 
-// ============================================================================
-// Serialize / deserialize ModuleSummary list
-// ============================================================================
+pub fun writeModuleSummaryBody(
+    mut bw: BinWriter,
+    mut spb: StrPoolBuilder,
+    mut hpb: Hash16PoolBuilder,
+    m: ModuleSummary,
+) {
+    bw.writeUvar(spb.intern(m.modulePath.view()) as U64)
+    bw.writeUvar(spb.intern(m.packageName.view()) as U64)
+    bw.writeDigestText(m.contentHash.view())
+    bw.writeUvar(spb.intern(m.targetTriple.view()) as U64)
+    bw.writeUvar(internDigestOrText(mut hpb, mut spb, m.exportedHash.view()) as U64)
+    bw.writeUvar(internDigestOrText(mut hpb, mut spb, m.packageVisibleHash.view()) as U64)
+    bw.writeUvar(internDigestOrText(mut hpb, mut spb, m.typeSurfaceHash.view()) as U64)
+    bw.writeUvar(internDigestOrText(mut hpb, mut spb, m.depsTypeSurfaceHash.view()) as U64)
+    writeStrVecBin(mut bw, mut spb, m.imports)
+    writeStrVecBin(mut bw, mut spb, m.exportedSymbols)
+    writeStrVecBin(mut bw, mut spb, m.packageVisibleSymbols)
+    writeStrVecBin(mut bw, mut spb, m.privateSymbols)
 
-pub fun serializeModuleSummaries(summaries: Vec<ModuleSummary>, targetTriple: Text) -> String {
-    var payload = String.withCapacity(summaries.len() * 2048 + 256)
-    for si in 0..summaries.len() {
-        let m = summaries.at(si)
+    bw.writeUsize(m.itemOrderKind.len())
+    for i in 0..m.itemOrderKind.len() {
+        bw.writeU8(m.itemOrderKind.at(i))
+    }
+    bw.writeUsize(m.itemOrderIdx.len())
+    for i in 0..m.itemOrderIdx.len() {
+        bw.writeUsize(m.itemOrderIdx.at(i))
+    }
+
+    bw.writeUsize(m.typeDecls.len())
+    for ti in 0..m.typeDecls.len() {
+        let td = m.typeDecls.at(ti)
+        bw.writeUsize(td.itemIndex)
+        bw.writeU8(td.kindCode)
+        bw.writeUvar(spb.intern(td.defId.view()) as U64)
+        bw.writeUvar(spb.intern(td.name.view()) as U64)
+        bw.writeUvar(spb.intern(td.qualifiedName.view()) as U64)
+        bw.writeU8(visCode(td.visibility))
+        bw.writeSpan(td.span)
+        bw.writeU8(td.viewKindCode)
+        bw.writeBool(td.isCopy)
+        bw.writeU8(td.layoutKindCode)
+        bw.writeUsize(td.alignBytes)
+        writeGenParamsBin(mut bw, mut spb, td.genericParams)
+        writeFieldsBin(mut bw, mut spb, td.fields)
+        bw.writeUsize(td.variants.len())
+        for vi in 0..td.variants.len() {
+            let v = td.variants.at(vi)
+            bw.writeSpan(v.span)
+            bw.writeUvar(spb.intern(v.name.view()) as U64)
+            bw.writeUsize(v.index)
+            writeFieldsBin(mut bw, mut spb, v.fields)
+        }
+        bw.writeUsize(td.interfaceMethods.len())
+        for mi in 0..td.interfaceMethods.len() {
+            writeFnBin(mut bw, mut spb, mut hpb, td.interfaceMethods.at(mi))
+        }
+        writeStrVecBin(mut bw, mut spb, td.supertraitDefIds)
+        bw.writeUvar(spb.intern(td.targetTypeSpec.view()) as U64)
+        writeAnnsBin(mut bw, mut spb, td.annotations)
+    }
+
+    bw.writeUsize(m.topFunctions.len())
+    for fi in 0..m.topFunctions.len() {
+        writeFnBin(mut bw, mut spb, mut hpb, m.topFunctions.at(fi))
+    }
+
+    bw.writeUsize(m.impls.len())
+    for ii in 0..m.impls.len() {
+        let imp = m.impls.at(ii)
+        bw.writeUsize(imp.itemIndex)
+        var iFlags: U8 = 0
+        if imp.trusted { iFlags = iFlags | 1 }
+        if imp.hasInterface { iFlags = iFlags | 2 }
+        if imp.hasDestroy { iFlags = iFlags | 4 }
+        bw.writeU8(iFlags)
+        bw.writeUvar(spb.intern(imp.interfaceDefId.view()) as U64)
+        bw.writeUvar(spb.intern(imp.targetDefId.view()) as U64)
+        bw.writeUvar(spb.intern(imp.targetName.view()) as U64)
+        writeGenParamsBin(mut bw, mut spb, imp.genericParams)
+        bw.writeUvar(spb.intern(imp.targetTypeSpec.view()) as U64)
+        bw.writeUvar(spb.intern(imp.interfaceTypeSpec.view()) as U64)
+        bw.writeUsize(imp.methods.len())
+        for mi in 0..imp.methods.len() {
+            writeFnBin(mut bw, mut spb, mut hpb, imp.methods.at(mi))
+        }
+        bw.writeUsize(imp.consts.len())
+        for ci in 0..imp.consts.len() {
+            writeConstBin(mut bw, mut spb, mut hpb, imp.consts.at(ci))
+        }
+        bw.writeUsize(imp.assocTypes.len())
+        for ai in 0..imp.assocTypes.len() {
+            let a = imp.assocTypes.at(ai)
+            bw.writeUsize(a.memberIndex)
+            bw.writeUvar(spb.intern(a.name.view()) as U64)
+            bw.writeUvar(spb.intern(a.typeSpec.view()) as U64)
+        }
+        bw.writeUsize(imp.destroyFn.len())
+        for di in 0..imp.destroyFn.len() {
+            writeFnBin(mut bw, mut spb, mut hpb, imp.destroyFn.at(di))
+        }
+    }
+
+    bw.writeUsize(m.topConsts.len())
+    for ci in 0..m.topConsts.len() {
+        writeConstBin(mut bw, mut spb, mut hpb, m.topConsts.at(ci))
+    }
+}
+
+pub fun readModuleSummaryBody(
+    mut r: BinReader,
+    sp: StrPool,
+    hp: Hash16Pool,
+) -> Option<ModuleSummary> {
+    let modPath = sp.stringAt(U32.truncate(r.readUvar()))
+    let pkgName = sp.stringAt(U32.truncate(r.readUvar()))
+    let contentHash = r.readDigestText()
+    let targetTriple = sp.stringAt(U32.truncate(r.readUvar()))
+    let expHash = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+    let pkgVisHash = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+    let tySurfHash = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+    let depsTyHash = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
+    if !r.ok() { return None }
+    let imports = match readStrVecBin(mut r, sp) { Some(v) => move v, None => return None }
+    let expSyms = match readStrVecBin(mut r, sp) { Some(v) => move v, None => return None }
+    let pkgSyms = match readStrVecBin(mut r, sp) { Some(v) => move v, None => return None }
+    let privSyms = match readStrVecBin(mut r, sp) { Some(v) => move v, None => return None }
+
+    let ordKLen = r.readUsize()
+    if !r.ok() || ordKLen > 65536 {
+        r.failed = true
+        return None
+    }
+    var ordK = Vec::<U8>.withCapacity(ordKLen)
+    for _ in 0..ordKLen {
+        ordK.push(r.readU8())
+    }
+    let ordILen = r.readUsize()
+    if !r.ok() || ordILen > 65536 {
+        r.failed = true
+        return None
+    }
+    var ordI = Vec::<USize>.withCapacity(ordILen)
+    for _ in 0..ordILen {
+        ordI.push(r.readUsize())
+    }
+
+    let tdCount = r.readUsize()
+    if !r.ok() || tdCount > 65536 {
+        r.failed = true
+        return None
+    }
+    var typeDecls = Vec::<ModTypeDeclSummary>.withCapacity(tdCount)
+    for _ in 0..tdCount {
+        let itemIdx = r.readUsize()
+        let kc = r.readU8()
+        let defId = sp.stringAt(U32.truncate(r.readUvar()))
+        let name = sp.stringAt(U32.truncate(r.readUvar()))
+        let qn = sp.stringAt(U32.truncate(r.readUvar()))
+        let vis = codeToVis(r.readU8())
+        let spn = r.readSpan(0)
+        let vk = r.readU8()
+        let isCopy = r.readBool()
+        let lk = r.readU8()
+        let alignB = r.readUsize()
+        let gParams = match readGenParamsBin(mut r, sp) { Some(v) => move v, None => return None }
+        let fields = match readFieldsBin(mut r, sp) { Some(v) => move v, None => return None }
+        let vCount = r.readUsize()
+        if !r.ok() || vCount > 65536 {
+            r.failed = true
+            return None
+        }
+        var variants = Vec::<ModVariantSummary>.withCapacity(vCount)
+        for _ in 0..vCount {
+            let vSpn = r.readSpan(0)
+            let vName = sp.stringAt(U32.truncate(r.readUvar()))
+            let vIdx = r.readUsize()
+            let vFields = match readFieldsBin(mut r, sp) { Some(v) => move v, None => return None }
+            if !r.ok() { return None }
+            variants.push(ModVariantSummary {
+                span: vSpn,
+                name: move vName,
+                index: vIdx,
+                fields: move vFields,
+            })
+        }
+        let imCount = r.readUsize()
+        if !r.ok() || imCount > 4096 {
+            r.failed = true
+            return None
+        }
+        var ims = Vec::<ModFnSummary>.withCapacity(imCount)
+        for _ in 0..imCount {
+            match readFnBin(mut r, sp, hp) { Some(v) => ims.push(move v), None => return None }
+        }
+        let supers = match readStrVecBin(mut r, sp) { Some(v) => move v, None => return None }
+        let targetSpec = sp.stringAt(U32.truncate(r.readUvar()))
+        let anns = match readAnnsBin(mut r, sp) { Some(v) => move v, None => return None }
+        if !r.ok() { return None }
+        typeDecls.push(ModTypeDeclSummary {
+            itemIndex: itemIdx,
+            kindCode: kc,
+            defId: move defId,
+            name: move name,
+            qualifiedName: move qn,
+            visibility: vis,
+            span: spn,
+            viewKindCode: vk,
+            isCopy: isCopy,
+            layoutKindCode: lk,
+            alignBytes: alignB,
+            genericParams: move gParams,
+            fields: move fields,
+            variants: move variants,
+            interfaceMethods: move ims,
+            supertraitDefIds: move supers,
+            targetTypeSpec: move targetSpec,
+            annotations: move anns,
+        })
+    }
+
+    let fnCount = r.readUsize()
+    if !r.ok() || fnCount > 65536 {
+        r.failed = true
+        return None
+    }
+    var topFns = Vec::<ModFnSummary>.withCapacity(fnCount)
+    for _ in 0..fnCount {
+        match readFnBin(mut r, sp, hp) { Some(v) => topFns.push(move v), None => return None }
+    }
+
+    let impCount = r.readUsize()
+    if !r.ok() || impCount > 65536 {
+        r.failed = true
+        return None
+    }
+    var impls = Vec::<ModImplSummary>.withCapacity(impCount)
+    for _ in 0..impCount {
+        let itemIdx = r.readUsize()
+        let iFlags = r.readU8()
+        let ifaceDef = sp.stringAt(U32.truncate(r.readUvar()))
+        let targetDef = sp.stringAt(U32.truncate(r.readUvar()))
+        let targetName = sp.stringAt(U32.truncate(r.readUvar()))
+        let gParams = match readGenParamsBin(mut r, sp) { Some(v) => move v, None => return None }
+        let targetSpec = sp.stringAt(U32.truncate(r.readUvar()))
+        let ifaceSpec = sp.stringAt(U32.truncate(r.readUvar()))
+        let mCount = r.readUsize()
+        if !r.ok() || mCount > 4096 {
+            r.failed = true
+            return None
+        }
+        var methods = Vec::<ModFnSummary>.withCapacity(mCount)
+        for _ in 0..mCount {
+            match readFnBin(mut r, sp, hp) { Some(v) => methods.push(move v), None => return None }
+        }
+        let cCount = r.readUsize()
+        if !r.ok() || cCount > 4096 {
+            r.failed = true
+            return None
+        }
+        var consts = Vec::<ModConstSummary>.withCapacity(cCount)
+        for _ in 0..cCount {
+            match readConstBin(mut r, sp, hp) { Some(v) => consts.push(move v), None => return None }
+        }
+        let aCount = r.readUsize()
+        if !r.ok() || aCount > 4096 {
+            r.failed = true
+            return None
+        }
+        var assocs = Vec::<ModAssocTypeSummary>.withCapacity(aCount)
+        for _ in 0..aCount {
+            let mIdx = r.readUsize()
+            let aName = sp.stringAt(U32.truncate(r.readUvar()))
+            let aTy = sp.stringAt(U32.truncate(r.readUvar()))
+            if !r.ok() { return None }
+            assocs.push(ModAssocTypeSummary {
+                memberIndex: mIdx,
+                name: move aName,
+                typeSpec: move aTy,
+            })
+        }
+        let dCount = r.readUsize()
+        if !r.ok() || dCount > 16 {
+            r.failed = true
+            return None
+        }
+        var dfns = Vec::<ModFnSummary>.withCapacity(dCount)
+        for _ in 0..dCount {
+            match readFnBin(mut r, sp, hp) { Some(v) => dfns.push(move v), None => return None }
+        }
+        if !r.ok() { return None }
+        impls.push(ModImplSummary {
+            itemIndex: itemIdx,
+            trusted: (iFlags & 1) != 0,
+            hasInterface: (iFlags & 2) != 0,
+            interfaceDefId: move ifaceDef,
+            targetDefId: move targetDef,
+            targetName: move targetName,
+            genericParams: move gParams,
+            targetTypeSpec: move targetSpec,
+            interfaceTypeSpec: move ifaceSpec,
+            methods: move methods,
+            consts: move consts,
+            assocTypes: move assocs,
+            hasDestroy: (iFlags & 4) != 0,
+            destroyFn: move dfns,
+        })
+    }
+
+    let tcCount = r.readUsize()
+    if !r.ok() || tcCount > 65536 {
+        r.failed = true
+        return None
+    }
+    var topConsts = Vec::<ModConstSummary>.withCapacity(tcCount)
+    for _ in 0..tcCount {
+        match readConstBin(mut r, sp, hp) { Some(v) => topConsts.push(move v), None => return None }
+    }
+    if !r.ok() { return None }
+    return Some(ModuleSummary {
+        valid: true,
+        modulePath: move modPath,
+        packageName: move pkgName,
+        contentHash: move contentHash,
+        targetTriple: move targetTriple,
+        exportedHash: move expHash,
+        packageVisibleHash: move pkgVisHash,
+        typeSurfaceHash: move tySurfHash,
+        depsTypeSurfaceHash: move depsTyHash,
+        imports: move imports,
+        exportedSymbols: move expSyms,
+        packageVisibleSymbols: move pkgSyms,
+        privateSymbols: move privSyms,
+        typeDecls: move typeDecls,
+        topFunctions: move topFns,
+        impls: move impls,
+        topConsts: move topConsts,
+        itemOrderKind: move ordK,
+        itemOrderIdx: move ordI,
+    })
+}
+
+pub fun encodeModuleSummaryChunk(summaries: Vec<ModuleSummary>, targetTriple: Text) -> Buffer {
+    var spb = StrPoolBuilder.new(summaries.len() * 64 + 64)
+    var hpb = Hash16PoolBuilder.new(summaries.len() * 24 + 32)
+    var bw = BinWriter.new(summaries.len() * 2048 + 256)
+    bw.writeUvar(spb.intern(targetTriple) as U64)
+    var validCount: USize = 0
+    for i in 0..summaries.len() {
+        if summaries.at(i).valid {
+            validCount += 1
+        }
+    }
+    bw.writeUsize(validCount)
+    for i in 0..summaries.len() {
+        let m = summaries.at(i)
         if !m.valid {
             continue
         }
-        payload.push("MOD\t")
-        payload.push(esc(m.modulePath.view()).view())
-        payload.push("\t")
-        payload.push(esc(m.packageName.view()).view())
-        payload.push("\t")
-        payload.push(m.contentHash.view())
-        payload.push("\t")
-        payload.push(esc(m.targetTriple.view()).view())
-        payload.push("\t")
-        payload.push(m.exportedHash.view())
-        payload.push("\t")
-        payload.push(m.packageVisibleHash.view())
-        payload.push("\t")
-        payload.push(m.typeSurfaceHash.view())
-        payload.push("\t")
-        payload.push(m.depsTypeSurfaceHash.view())
-        payload.push("\t")
-        pushStrList(mut payload, m.imports)
-        payload.push("\t")
-        pushStrList(mut payload, m.exportedSymbols)
-        payload.push("\t")
-        pushStrList(mut payload, m.packageVisibleSymbols)
-        payload.push("\t")
-        pushStrList(mut payload, m.privateSymbols)
-        payload.push("\t")
-        pushU8List(mut payload, m.itemOrderKind)
-        payload.push("\t")
-        pushUsizeList(mut payload, m.itemOrderIdx)
-        payload.push("\n")
+        writeModuleSummaryBody(mut bw, mut spb, mut hpb, m)
+    }
+    var out = BinWriter.new(bw.len() + spb.slab.len() + hpb.items.len() * 16 + 128)
+    spb.writeTo(mut out)
+    hpb.writeTo(mut out)
+    out.writeBytesRaw(bw.buf.view())
+    return (move out).finishChunk(modShardMagic, modFormatVersion, 0, U32.truncate(validCount as U64))
+}
 
-        for ti in 0..m.typeDecls.len() {
-            let td = m.typeDecls.at(ti)
-            payload.push("TD\t")
-            payload.pushFormat(td.itemIndex)
-            payload.push("\t")
-            payload.pushFormat(td.kindCode)
-            payload.push("\t")
-            payload.push(esc(td.defId.view()).view())
-            payload.push("\t")
-            payload.push(esc(td.name.view()).view())
-            payload.push("\t")
-            payload.push(esc(td.qualifiedName.view()).view())
-            payload.push("\t")
-            payload.pushFormat(visCode(td.visibility))
-            payload.push("\t")
-            pushSpan(mut payload, td.span)
-            payload.push("\t")
-            payload.pushFormat(td.viewKindCode)
-            payload.push("\t")
-            payload.push(if td.isCopy { "1" } else { "0" })
-            payload.push("\t")
-            payload.pushFormat(td.layoutKindCode)
-            payload.push("\t")
-            payload.pushFormat(td.alignBytes)
-            payload.push("\t")
-            pushStrList(mut payload, td.supertraitDefIds)
-            payload.push("\t")
-            payload.push(esc(td.targetTypeSpec.view()).view())
-            payload.push("\t")
-            pushAnnotations(mut payload, td.annotations)
-            payload.push("\n")
-            for gi in 0..td.genericParams.len() {
-                writeGenericParamLine(mut payload, "TG", td.genericParams.at(gi))
-            }
-            for fi in 0..td.fields.len() {
-                writeFieldLine(mut payload, "TF", td.fields.at(fi))
-            }
-            for vi in 0..td.variants.len() {
-                let v = td.variants.at(vi)
-                payload.push("TV\t")
-                pushSpan(mut payload, v.span)
-                payload.push("\t")
-                outPushEsc(mut payload, v.name.view())
-                payload.push("\t")
-                payload.pushFormat(v.index)
-                payload.push("\n")
-                for vfi in 0..v.fields.len() {
-                    writeFieldLine(mut payload, "VF", v.fields.at(vfi))
-                }
-            }
-            for imi in 0..td.interfaceMethods.len() {
-                writeFnBlock(mut payload, "IF", td.interfaceMethods.at(imi))
-            }
-        }
-
-        for fi in 0..m.topFunctions.len() {
-            writeFnBlock(mut payload, "FN", m.topFunctions.at(fi))
-        }
-
-        for ii in 0..m.impls.len() {
-            let imp = m.impls.at(ii)
-            payload.push("IM\t")
-            payload.pushFormat(imp.itemIndex)
-            payload.push("\t")
-            payload.push(if imp.trusted { "1" } else { "0" })
-            payload.push(if imp.hasInterface { "1" } else { "0" })
-            payload.push(if imp.hasDestroy { "1" } else { "0" })
-            payload.push("\t")
-            payload.push(esc(imp.interfaceDefId.view()).view())
-            payload.push("\t")
-            payload.push(esc(imp.targetDefId.view()).view())
-            payload.push("\t")
-            payload.push(esc(imp.targetName.view()).view())
-            payload.push("\t")
-            payload.push(esc(imp.targetTypeSpec.view()).view())
-            payload.push("\t")
-            payload.push(esc(imp.interfaceTypeSpec.view()).view())
-            payload.push("\n")
-            for gi in 0..imp.genericParams.len() {
-                writeGenericParamLine(mut payload, "IG", imp.genericParams.at(gi))
-            }
-            for mi in 0..imp.methods.len() {
-                writeFnBlock(mut payload, "MF", imp.methods.at(mi))
-            }
-            for ci in 0..imp.consts.len() {
-                writeConstLine(mut payload, "IC", imp.consts.at(ci))
-            }
-            for ai in 0..imp.assocTypes.len() {
-                let a = imp.assocTypes.at(ai)
-                payload.push("AT\t")
-                payload.pushFormat(a.memberIndex)
-                payload.push("\t")
-                payload.push(esc(a.name.view()).view())
-                payload.push("\t")
-                payload.push(esc(a.typeSpec.view()).view())
-                payload.push("\n")
-            }
-            for di in 0..imp.destroyFn.len() {
-                writeFnBlock(mut payload, "DF", imp.destroyFn.at(di))
-            }
-        }
-
-        for ci in 0..m.topConsts.len() {
-            writeConstLine(mut payload, "TC", m.topConsts.at(ci))
+pub fun decodeModuleSummaryChunk(
+    move data: Buffer,
+    expectedTriple: Text,
+) -> Option<Vec<ModuleSummary>> {
+    let frame = match openAuthenticatedChunk(move data, modShardMagic, modFormatVersion) {
+        Some(f) => move f
+        None => return None
+    }
+    var r = move frame.reader
+    let sp = match StrPool.readFrom(mut r) {
+        Some(v) => move v
+        None => return None
+    }
+    let hp = match Hash16Pool.readFrom(mut r) {
+        Some(v) => move v
+        None => return None
+    }
+    let tripleId = U32.truncate(r.readUvar())
+    if !r.ok() || sp.textAt(tripleId) != expectedTriple {
+        return None
+    }
+    let count = r.readUsize()
+    if !r.ok() || count > 65536 {
+        return None
+    }
+    var out = Vec::<ModuleSummary>.withCapacity(count)
+    for _ in 0..count {
+        match readModuleSummaryBody(mut r, sp, hp) {
+            Some(m) => out.push(move m)
+            None => return None
         }
     }
-
-    let digest = fingerprintText(payload.view())
-    var full = String.withCapacity(payload.len() + 160)
-    full.push(moduleSummaryHeader)
-    full.push("\nDIGEST ")
-    full.push(digest.view())
-    full.push("\nTRIPLE ")
-    full.push(targetTriple)
-    full.push("\n")
-    full.push(payload.view())
-    return move full
-}
-
-fun outPushEsc(mut out: String, text: Text) {
-    out.push(esc(text).view())
-}
-
-// Helpers to append nested records without nested mutable borrows.
-fun addTdGeneric(mut out: Vec<ModuleSummary>, mIdx: USize, move g: ModGenericParamSummary) {
-    var m = out.atMut(mIdx)
-    let tdIdx = m.typeDecls.len() - 1
-    m.typeDecls.atMut(tdIdx).genericParams.push(move g)
-}
-
-fun addTdField(mut out: Vec<ModuleSummary>, mIdx: USize, move f: ModFieldSummary) {
-    var m = out.atMut(mIdx)
-    let tdIdx = m.typeDecls.len() - 1
-    m.typeDecls.atMut(tdIdx).fields.push(move f)
-}
-
-fun addTdVariant(mut out: Vec<ModuleSummary>, mIdx: USize, move v: ModVariantSummary) {
-    var m = out.atMut(mIdx)
-    let tdIdx = m.typeDecls.len() - 1
-    m.typeDecls.atMut(tdIdx).variants.push(move v)
-}
-
-fun addVariantField(mut out: Vec<ModuleSummary>, mIdx: USize, move f: ModFieldSummary) {
-    var m = out.atMut(mIdx)
-    let tdIdx = m.typeDecls.len() - 1
-    var td = m.typeDecls.atMut(tdIdx)
-    let vIdx = td.variants.len() - 1
-    td.variants.atMut(vIdx).fields.push(move f)
-}
-
-fun addTdIfaceMethod(mut out: Vec<ModuleSummary>, mIdx: USize, move f: ModFnSummary) {
-    var m = out.atMut(mIdx)
-    let tdIdx = m.typeDecls.len() - 1
-    m.typeDecls.atMut(tdIdx).interfaceMethods.push(move f)
-}
-
-fun addImplGeneric(mut out: Vec<ModuleSummary>, mIdx: USize, move g: ModGenericParamSummary) {
-    var m = out.atMut(mIdx)
-    let iIdx = m.impls.len() - 1
-    m.impls.atMut(iIdx).genericParams.push(move g)
-}
-
-fun addImplMethod(mut out: Vec<ModuleSummary>, mIdx: USize, move f: ModFnSummary) {
-    var m = out.atMut(mIdx)
-    let iIdx = m.impls.len() - 1
-    m.impls.atMut(iIdx).methods.push(move f)
-}
-
-fun addImplConst(mut out: Vec<ModuleSummary>, mIdx: USize, move c: ModConstSummary) {
-    var m = out.atMut(mIdx)
-    let iIdx = m.impls.len() - 1
-    m.impls.atMut(iIdx).consts.push(move c)
-}
-
-fun addImplAssoc(mut out: Vec<ModuleSummary>, mIdx: USize, move a: ModAssocTypeSummary) {
-    var m = out.atMut(mIdx)
-    let iIdx = m.impls.len() - 1
-    m.impls.atMut(iIdx).assocTypes.push(move a)
-}
-
-fun addImplDestroy(mut out: Vec<ModuleSummary>, mIdx: USize, move f: ModFnSummary) {
-    var m = out.atMut(mIdx)
-    let iIdx = m.impls.len() - 1
-    m.impls.atMut(iIdx).destroyFn.push(move f)
-}
-
-fun pushTdIfaceMethodGeneric(mut td: ModTypeDeclSummary, move g: ModGenericParamSummary) {
-    if td.interfaceMethods.len() > 0 {
-        let idx = td.interfaceMethods.len() - 1
-        td.interfaceMethods.atMut(idx).genericParams.push(move g)
+    if !r.ok() || r.remaining() != 0 {
+        return None
     }
+    return Some(move out)
 }
 
-fun pushImplMethodGeneric(mut imp: ModImplSummary, move g: ModGenericParamSummary) {
-    if imp.methods.len() > 0 {
-        let idx = imp.methods.len() - 1
-        imp.methods.atMut(idx).genericParams.push(move g)
+fun encodeModIndex(targetTriple: Text, shardHashes: Vec<String>, shardCounts: Vec<USize>) -> Buffer {
+    var w = BinWriter.new(shardHashes.len() * 24 + targetTriple.len() + 32)
+    w.writeTextInline(targetTriple)
+    w.writeUsize(shardHashes.len())
+    for i in 0..shardHashes.len() {
+        w.writeDigestText(shardHashes.at(i).view())
+        w.writeUsize(shardCounts.at(i))
     }
+    return (move w).finishChunk(modIndexMagic, modFormatVersion, 0, U32.truncate(shardHashes.len() as U64))
 }
 
-fun pushImplDestroyGeneric(mut imp: ModImplSummary, move g: ModGenericParamSummary) {
-    if imp.destroyFn.len() > 0 {
-        let idx = imp.destroyFn.len() - 1
-        imp.destroyFn.atMut(idx).genericParams.push(move g)
+/// Reads ONLY the tiny `.zmi` shard directory index (~300 B) without touching any shard blocks.
+pub fun loadModuleSummaryIndexOnly(
+    cacheDir: Text,
+    inputPath: Text,
+    targetTriple: Text,
+) -> ModuleSummaryIndex {
+    let idxPath = moduleSummaryIndexPath(cacheDir, inputPath, targetTriple)
+    var res = ModuleSummaryIndex {
+        active: idxPath.len() > 0,
+        cacheDir: String.from(cacheDir),
+        indexPath: move idxPath,
+        targetTriple: String.from(targetTriple),
+        shardCount: 0,
+        shardHashes: Vec::<String>.withCapacity(0),
+        shardCounts: Vec::<USize>.withCapacity(0),
+        bytesRead: 0,
     }
-}
-
-fun pushModTopFnGeneric(mut m: ModuleSummary, move g: ModGenericParamSummary) {
-    if m.topFunctions.len() > 0 {
-        let idx = m.topFunctions.len() - 1
-        m.topFunctions.atMut(idx).genericParams.push(move g)
+    if !res.active {
+        return move res
     }
-}
-
-fun pushModIfaceMethodGeneric(mut m: ModuleSummary, move g: ModGenericParamSummary) {
-    if m.typeDecls.len() > 0 {
-        let tdIdx = m.typeDecls.len() - 1
-        var td = m.typeDecls.atMut(tdIdx)
-        pushTdIfaceMethodGeneric(mut td, move g)
+    let raw = match readBytes(res.indexPath.view()) {
+        Ok(b) => move b
+        Err(_) => return move res
     }
-}
-
-fun pushModImplMethodGeneric(mut m: ModuleSummary, move g: ModGenericParamSummary) {
-    if m.impls.len() > 0 {
-        let iIdx = m.impls.len() - 1
-        var imp = m.impls.atMut(iIdx)
-        pushImplMethodGeneric(mut imp, move g)
+    res.bytesRead = raw.len()
+    let frame = match openAuthenticatedChunk(move raw, modIndexMagic, modFormatVersion) {
+        Some(f) => move f
+        None => return move res
     }
-}
-
-fun pushModImplDestroyGeneric(mut m: ModuleSummary, move g: ModGenericParamSummary) {
-    if m.impls.len() > 0 {
-        let iIdx = m.impls.len() - 1
-        var imp = m.impls.atMut(iIdx)
-        pushImplDestroyGeneric(mut imp, move g)
+    var r = move frame.reader
+    let storedTriple = r.readTextInline()
+    if !r.ok() || storedTriple.view() != targetTriple {
+        return move res
     }
-}
-
-// fnOwnerKind: 1=topFn, 2=ifaceMethod, 3=implMethod, 4=destroyFn
-fun addFnGeneric(mut out: Vec<ModuleSummary>, mIdx: USize, fnOwnerKind: U8, move g: ModGenericParamSummary) {
-    var m = out.atMut(mIdx)
-    if fnOwnerKind == 1 {
-        pushModTopFnGeneric(mut m, move g)
-    } else if fnOwnerKind == 2 {
-        pushModIfaceMethodGeneric(mut m, move g)
-    } else if fnOwnerKind == 3 {
-        pushModImplMethodGeneric(mut m, move g)
-    } else if fnOwnerKind == 4 {
-        pushModImplDestroyGeneric(mut m, move g)
+    let shardCount = r.readUsize()
+    if !r.ok() || shardCount == 0 || shardCount > 512 {
+        return move res
     }
-}
-
-pub fun deserializeModuleSummaries(raw: Text, expectedTriple: Text) -> Vec<ModuleSummary> {
-    var out = Vec::<ModuleSummary>.withCapacity(32)
-    var nl1 = raw.len()
-    var nl2 = raw.len()
-    var nl3 = raw.len()
-    var pos: USize = 0
-    while pos < raw.len() {
-        if raw.byteAt(pos) == 10 {
-            if nl1 == raw.len() {
-                nl1 = pos
-            } else if nl2 == raw.len() {
-                nl2 = pos
-            } else {
-                nl3 = pos
-                break
-            }
+    var hashes = Vec::<String>.withCapacity(shardCount)
+    var counts = Vec::<USize>.withCapacity(shardCount)
+    for _ in 0..shardCount {
+        let h = r.readDigestText()
+        let c = r.readUsize()
+        if !r.ok() {
+            return move res
         }
-        pos += 1
+        hashes.push(move h)
+        counts.push(c)
     }
-    if nl3 >= raw.len() {
-        return move out
-    }
-    let line1 = raw.slice(0, nl1)
-    let line2 = raw.slice(nl1 + 1, nl2)
-    let line3 = raw.slice(nl2 + 1, nl3)
-    if line1 != moduleSummaryHeader || !line2.startsWith("DIGEST ") || !line3.startsWith("TRIPLE ") {
-        return move out
-    }
-    if line3.dropFirst(7) != expectedTriple {
-        return move out
-    }
-    let payload = raw.dropFirst(nl3 + 1)
-    if fingerprintText(payload).view() != line2.dropFirst(7) {
-        return move out
-    }
-
-    var lastFnOwnerKind: U8 = 0
-    for line in payload.lines() {
-        if line.len() == 0 {
-            continue
-        }
-        var cols = Vec::<Text>.withCapacity(24)
-        for col in line.split("\t") {
-            cols.push(col)
-        }
-        if cols.len() == 0 {
-            continue
-        }
-        let tag = cols.at(0)
-        if tag == "MOD" {
-            if cols.len() != 15 {
-                out.clear()
-                return move out
-            }
-            let modPath = match unesc(cols.at(1)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let pkgName = match unesc(cols.at(2)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let triple = match unesc(cols.at(4)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let imports = match parseStrList(cols.at(9)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let expSyms = match parseStrList(cols.at(10)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let pkgSyms = match parseStrList(cols.at(11)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let prvSyms = match parseStrList(cols.at(12)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let ordKind = match parseU8List(cols.at(13)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let ordIdx = match parseUsizeList(cols.at(14)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            out.push(ModuleSummary {
-                valid: true,
-                modulePath: move modPath,
-                packageName: move pkgName,
-                contentHash: String.from(cols.at(3)),
-                targetTriple: move triple,
-                exportedHash: String.from(cols.at(5)),
-                packageVisibleHash: String.from(cols.at(6)),
-                typeSurfaceHash: String.from(cols.at(7)),
-                depsTypeSurfaceHash: String.from(cols.at(8)),
-                imports: move imports,
-                exportedSymbols: move expSyms,
-                packageVisibleSymbols: move pkgSyms,
-                privateSymbols: move prvSyms,
-                typeDecls: Vec::<ModTypeDeclSummary>.withCapacity(4),
-                topFunctions: Vec::<ModFnSummary>.withCapacity(8),
-                impls: Vec::<ModImplSummary>.withCapacity(4),
-                topConsts: Vec::<ModConstSummary>.withCapacity(2),
-                itemOrderKind: move ordKind,
-                itemOrderIdx: move ordIdx,
-            })
-            lastFnOwnerKind = 0
-        } else if tag == "TD" {
-            if cols.len() != 15 || out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let itemIdx = match parseUsize(cols.at(1)) { Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let kCode = match parseUsize(cols.at(2)) { Some(v) => U8.truncate(v as U64)
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let defId = match unesc(cols.at(3)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let name = match unesc(cols.at(4)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let qn = match unesc(cols.at(5)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let vis = match parseUsize(cols.at(6)) { Some(v) => codeToVis(U8.truncate(v as U64))
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let sp = match parseSpan(cols.at(7), 0) { Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let viewC = match parseUsize(cols.at(8)) { Some(v) => U8.truncate(v as U64)
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let layC = match parseUsize(cols.at(10)) { Some(v) => U8.truncate(v as U64)
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let alignB = match parseUsize(cols.at(11)) { Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let supers = match parseStrList(cols.at(12)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let tgtSpec = match unesc(cols.at(13)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let anns = match parseAnnotations(cols.at(14), 0) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let mIdx = out.len() - 1
-            out.atMut(mIdx).typeDecls.push(ModTypeDeclSummary {
-                itemIndex: itemIdx,
-                kindCode: kCode,
-                defId: move defId,
-                name: move name,
-                qualifiedName: move qn,
-                visibility: vis,
-                span: sp,
-                viewKindCode: viewC,
-                isCopy: cols.at(9) == "1",
-                layoutKindCode: layC,
-                alignBytes: alignB,
-                genericParams: Vec::<ModGenericParamSummary>.withCapacity(0),
-                fields: Vec::<ModFieldSummary>.withCapacity(0),
-                variants: Vec::<ModVariantSummary>.withCapacity(0),
-                interfaceMethods: Vec::<ModFnSummary>.withCapacity(0),
-                supertraitDefIds: move supers,
-                targetTypeSpec: move tgtSpec,
-                annotations: move anns,
-            })
-            lastFnOwnerKind = 0
-        } else if tag == "TG" {
-            if out.len() == 0 || out.at(out.len() - 1).typeDecls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseGenericParamCols(cols, 0) {
-                Some(g) => addTdGeneric(mut out, out.len() - 1, move g)
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "TF" {
-            if out.len() == 0 || out.at(out.len() - 1).typeDecls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseFieldCols(cols, 0) {
-                Some(f) => addTdField(mut out, out.len() - 1, move f)
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "TV" {
-            if cols.len() != 4 || out.len() == 0 || out.at(out.len() - 1).typeDecls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let sp = match parseSpan(cols.at(1), 0) { Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let name = match unesc(cols.at(2)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let idx = match parseUsize(cols.at(3)) { Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            addTdVariant(mut out, out.len() - 1, ModVariantSummary {
-                span: sp,
-                name: move name,
-                index: idx,
-                fields: Vec::<ModFieldSummary>.withCapacity(0),
-            })
-        } else if tag == "VF" {
-            if out.len() == 0 || out.at(out.len() - 1).typeDecls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseFieldCols(cols, 0) {
-                Some(f) => addVariantField(mut out, out.len() - 1, move f)
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "IF" {
-            if out.len() == 0 || out.at(out.len() - 1).typeDecls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseFnCols(cols, 0) {
-                Some(f) => {
-                    addTdIfaceMethod(mut out, out.len() - 1, move f)
-                    lastFnOwnerKind = 2
-                }
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "FN" {
-            if out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseFnCols(cols, 0) {
-                Some(f) => {
-                    let mIdx = out.len() - 1
-                    out.atMut(mIdx).topFunctions.push(move f)
-                    lastFnOwnerKind = 1
-                }
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "IM" {
-            if cols.len() != 8 || out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let flags = cols.at(2)
-            if flags.len() != 3 {
-                out.clear()
-                return move out
-            }
-            let itemIdx = match parseUsize(cols.at(1)) { Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let ifaceDef = match unesc(cols.at(3)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let tgtDef = match unesc(cols.at(4)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let tgtName = match unesc(cols.at(5)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let tgtSpec = match unesc(cols.at(6)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let ifSpec = match unesc(cols.at(7)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let mIdx = out.len() - 1
-            out.atMut(mIdx).impls.push(ModImplSummary {
-                itemIndex: itemIdx,
-                trusted: flags.byteAt(0) == 49,
-                hasInterface: flags.byteAt(1) == 49,
-                interfaceDefId: move ifaceDef,
-                targetDefId: move tgtDef,
-                targetName: move tgtName,
-                genericParams: Vec::<ModGenericParamSummary>.withCapacity(0),
-                targetTypeSpec: move tgtSpec,
-                interfaceTypeSpec: move ifSpec,
-                methods: Vec::<ModFnSummary>.withCapacity(0),
-                consts: Vec::<ModConstSummary>.withCapacity(0),
-                assocTypes: Vec::<ModAssocTypeSummary>.withCapacity(0),
-                hasDestroy: flags.byteAt(2) == 49,
-                destroyFn: Vec::<ModFnSummary>.withCapacity(0),
-            })
-            lastFnOwnerKind = 0
-        } else if tag == "IG" {
-            if out.len() == 0 || out.at(out.len() - 1).impls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseGenericParamCols(cols, 0) {
-                Some(g) => addImplGeneric(mut out, out.len() - 1, move g)
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "MF" {
-            if out.len() == 0 || out.at(out.len() - 1).impls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseFnCols(cols, 0) {
-                Some(f) => {
-                    addImplMethod(mut out, out.len() - 1, move f)
-                    lastFnOwnerKind = 3
-                }
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "DF" {
-            if out.len() == 0 || out.at(out.len() - 1).impls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseFnCols(cols, 0) {
-                Some(f) => {
-                    addImplDestroy(mut out, out.len() - 1, move f)
-                    lastFnOwnerKind = 4
-                }
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "FG" {
-            if out.len() == 0 || lastFnOwnerKind == 0 {
-                out.clear()
-                return move out
-            }
-            match parseGenericParamCols(cols, 0) {
-                Some(g) => addFnGeneric(mut out, out.len() - 1, lastFnOwnerKind, move g)
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "IC" {
-            if out.len() == 0 || out.at(out.len() - 1).impls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseConstCols(cols, 0) {
-                Some(c) => addImplConst(mut out, out.len() - 1, move c)
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        } else if tag == "AT" {
-            if cols.len() != 4 || out.len() == 0 || out.at(out.len() - 1).impls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let mIdx = match parseUsize(cols.at(1)) { Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let name = match unesc(cols.at(2)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            let tySpec = match unesc(cols.at(3)) { Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                } }
-            addImplAssoc(mut out, out.len() - 1, ModAssocTypeSummary {
-                memberIndex: mIdx,
-                name: move name,
-                typeSpec: move tySpec,
-            })
-        } else if tag == "TC" {
-            if out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            match parseConstCols(cols, 0) {
-                Some(c) => {
-                    let mIdx = out.len() - 1
-                    out.atMut(mIdx).topConsts.push(move c)
-                }
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-        }
-    }
-    return move out
+    res.shardCount = shardCount
+    res.shardHashes = move hashes
+    res.shardCounts = move counts
+    return move res
 }
 
-pub fun moduleSummaryCachePath(cacheDir: Text, inputPath: Text, targetTriple: Text) -> String {
-    if cacheDir.len() == 0 {
-        return String.empty()
-    }
-    var cwdText = String.empty()
-    match env.currentDir() {
-        Ok(dir) => {
-            cwdText = String.from(dir.asText())
-        }
-        Err(_) => {}
-    }
-    var d = Digest256.new()
-    d.updateField("msum-v1")
-    d.updateField(cwdText.view())
-    d.updateField(inputPath)
-    d.updateField(targetTriple)
-    let key = d.finishHex()
-    let dir = pathJoin(cacheDir, "modules-v1")
-    var fileName = String.from(key.view())
-    fileName.push(".msum")
-    return pathJoin(dir.view(), fileName.view())
-}
-
+/// Loads module summary shards for modules that actually need them (`neededShards` empty = load all).
 pub fun loadModuleSummaryCache(
     cacheDir: Text,
     inputPath: Text,
@@ -1705,50 +1148,148 @@ pub fun loadModuleSummaryCache(
     if cacheDir.len() == 0 {
         return move cache
     }
-    cache.cachePath = moduleSummaryCachePath(cacheDir, inputPath, targetTriple)
-    cache.active = cache.cachePath.len() > 0
-    if !cache.active {
+    let idxInfo = loadModuleSummaryIndexOnly(cacheDir, inputPath, targetTriple)
+    cache.active = idxInfo.active
+    cache.cacheDir = String.from(cacheDir)
+    cache.indexPath = String.from(idxInfo.indexPath.view())
+    cache.bytesRead = idxInfo.bytesRead
+    if idxInfo.shardCount == 0 {
         return move cache
     }
-    match readToString(cache.cachePath.view()) {
-        Ok(raw) => {
-            cache.bytesRead = raw.len()
-            var loaded = deserializeModuleSummaries(raw.view(), targetTriple)
-            cache.index = ModPathIndex.new(loaded.len() + 16)
-            for i in 0..loaded.len() {
-                cache.index.insert(loaded.at(i).modulePath.view(), i)
-            }
-            cache.summaries = move loaded
+    let baseDir = moduleSummariesDir(cacheDir)
+    var loaded = Vec::<ModuleSummary>.withCapacity(idxInfo.shardCount * 20)
+    var validHashes = Vec::<String>.withCapacity(idxInfo.shardCount)
+    var validCounts = Vec::<USize>.withCapacity(idxInfo.shardCount)
+    for si in 0..idxInfo.shardCount {
+        let h = idxInfo.shardHashes.at(si).view()
+        if h.len() == 0 {
+            validHashes.push(String.empty())
+            validCounts.push(0)
+            continue
         }
-        Err(_) => {}
+        match readImmutableChunkBytes(baseDir.view(), "blk", h, "zms") {
+            Some(buf) => {
+                cache.bytesRead += buf.len()
+                cache.shardsRead += 1
+                match decodeModuleSummaryChunk(move buf, targetTriple) {
+                    Some(items) => {
+                        let cnt = items.len()
+                        for k in 0..cnt {
+                            loaded.push(cloneModuleSummary(items.at(k), 0))
+                        }
+                        validHashes.push(String.from(h))
+                        validCounts.push(cnt)
+                    }
+                    None => {
+                        // Local corruption isolation: drop ONLY this corrupted shard.
+                        validHashes.push(String.empty())
+                        validCounts.push(0)
+                    }
+                }
+            }
+            None => {
+                validHashes.push(String.empty())
+                validCounts.push(0)
+            }
+        }
     }
+    cache.prevShardCount = idxInfo.shardCount
+    cache.prevShardHashes = move validHashes
+    cache.prevShardCounts = move validCounts
+    cache.index = ModPathIndex.new(loaded.len() + 16)
+    for i in 0..loaded.len() {
+        cache.index.insert(loaded.at(i).modulePath.view(), i)
+    }
+    cache.summaries = move loaded
     return move cache
 }
 
-pub fun saveModuleSummaryCache(mut cache: ModuleSummaryCache, summaries: Vec<ModuleSummary>) -> USize {
-    if !cache.active || cache.cachePath.len() == 0 {
+/// Incrementally persists ONLY dirty ModuleSummary shards by consulting the tiny `.zmi`
+/// directory index (never reloading unchanged shard payloads).
+pub fun saveModuleSummaryShards(
+    cacheDir: Text,
+    inputPath: Text,
+    targetTriple: Text,
+    summaries: Vec<ModuleSummary>,
+    dirtyFlags: Vec<Bool>,
+) -> USize {
+    if cacheDir.len() == 0 || summaries.len() == 0 {
         return 0
     }
-    let text = serializeModuleSummaries(summaries, cache.targetTriple.view())
-    if text.len() == 0 {
+    let idxInfo = loadModuleSummaryIndexOnly(cacheDir, inputPath, targetTriple)
+    if !idxInfo.active || idxInfo.indexPath.len() == 0 {
         return 0
     }
-    var lastSlash = cache.cachePath.len()
-    for i in 0..cache.cachePath.len() {
-        if cache.cachePath.view().byteAt(i) == 47 {
-            lastSlash = i
+    let shardCount = computeShardCount(summaries.len(), 20, 256)
+    var bucketIndices = Vec::<Vec<USize>>.withCapacity(shardCount)
+    var shardDirty = Vec::<Bool>.withCapacity(shardCount)
+    for _ in 0..shardCount {
+        bucketIndices.push(Vec::<USize>.withCapacity(24))
+        shardDirty.push(false)
+    }
+    for i in 0..summaries.len() {
+        let m = summaries.at(i)
+        if !m.valid {
+            continue
+        }
+        let sid = shardBucketForKey(m.modulePath.view(), shardCount)
+        bucketIndices.atMut(sid).push(i)
+        if i >= dirtyFlags.len() || dirtyFlags.at(i) {
+            let _ = shardDirty.replaceAt(sid, true)
         }
     }
-    if lastSlash < cache.cachePath.len() && lastSlash > 0 {
-        let _ = createDirAll(cache.cachePath.view().slice(0, lastSlash))
-    }
-    match writeAtomic(cache.cachePath.view(), text.asBytes()) {
-        Ok(_) => {
-            cache.bytesWritten += text.len()
-            return text.len()
+    let canReusePrev = idxInfo.shardCount == shardCount &&
+        idxInfo.shardHashes.len() == shardCount &&
+        idxInfo.shardCounts.len() == shardCount
+    let baseDir = moduleSummariesDir(cacheDir)
+    var nextHashes = Vec::<String>.withCapacity(shardCount)
+    var nextCounts = Vec::<USize>.withCapacity(shardCount)
+    var anyIndexChange = !canReusePrev
+    var totalWritten: USize = 0
+    for sid in 0..shardCount {
+        let idxs = bucketIndices.at(sid)
+        let count = idxs.len()
+        if count == 0 {
+            if canReusePrev && idxInfo.shardHashes.at(sid).len() > 0 {
+                anyIndexChange = true
+            }
+            nextHashes.push(String.empty())
+            nextCounts.push(0)
+            continue
         }
-        Err(_) => return 0
+        let reuseThis = canReusePrev && !shardDirty.at(sid) &&
+            idxInfo.shardCounts.at(sid) == count &&
+            idxInfo.shardHashes.at(sid).len() > 0
+        if reuseThis {
+            nextHashes.push(String.from(idxInfo.shardHashes.at(sid).view()))
+            nextCounts.push(count)
+            continue
+        }
+        var shardItems = Vec::<ModuleSummary>.withCapacity(count)
+        for k in 0..count {
+            shardItems.push(cloneModuleSummary(summaries.at(idxs.at(k)), 0))
+        }
+        let chunkBuf = encodeModuleSummaryChunk(shardItems, targetTriple)
+        match putImmutableChunk(baseDir.view(), "blk", "zms", chunkBuf.view()) {
+            Some(stored) => {
+                totalWritten += stored.bytesWritten
+                if !canReusePrev || idxInfo.shardHashes.at(sid).view() != stored.chunkHex.view() {
+                    anyIndexChange = true
+                }
+                nextHashes.push(move stored.chunkHex)
+                nextCounts.push(count)
+            }
+            None => {
+                nextHashes.push(String.empty())
+                nextCounts.push(0)
+            }
+        }
     }
+    if anyIndexChange {
+        let idxBuf = encodeModIndex(targetTriple, nextHashes, nextCounts)
+        totalWritten += writeBytesAtomicSafe(idxInfo.indexPath.view(), idxBuf.view())
+    }
+    return totalWritten
 }
 
 // ============================================================================

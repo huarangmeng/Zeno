@@ -1,13 +1,22 @@
 //! P3.1 File-level incremental parsing: FileSummary extraction, token-normalized
-//! body/declaration hashing (comment-invariant), authenticated disk persistence
-//! under <cache>/files-v1/, and lazy on-demand AST parsing.
+//! body/declaration hashing (comment-invariant), sharded binary disk persistence
+//! under `<cache>/file-index/` (`ZFI2` index + immutable `ZFS2` chunks), and lazy
+//! on-demand AST parsing.
 
 use std.env
-use std.fs.{createDirAll, readToString, writeAtomic}
+use std.fs.{canonicalize, readBytes, readToString}
 use std.time.Instant
 use zeno.ast.{
     AstArena, BlockId, DocComment, GenericParameter, Identifier, ItemId, NodeId, SourceFile,
     TypeId, UseDecl, Visibility, noBlock, noNode, noType,
+}
+use zeno.cache.codec.{
+    BinReader, BinWriter, Hash16Pool, Hash16PoolBuilder, StrPool, StrPoolBuilder,
+    decodeDigestOrText, internDigestOrText, openAuthenticatedChunk,
+}
+use zeno.cache.store.{
+    computeShardCount, fileIndexDir, putImmutableChunk, readImmutableChunkBytes,
+    shardBucketForKey, writeBytesAtomicSafe,
 }
 use zeno.diag.{Diagnostic, FileId, Position, Span}
 use zeno.driver.dependencyGraph.pathJoin
@@ -22,7 +31,9 @@ use zeno.summaryTypes.{
     FileSummary, emptyFileSummary, emptyModuleSummary, summaryZeroSpan,
 }
 
-const fileSummaryHeader: Text = "ZENO_FSUM_V1"
+const fileIndexMagic: Text = "ZFI2"
+const fileShardMagic: Text = "ZFS2"
+const fileFormatVersion: U16 = 1
 const noIdx: USize = 18446744073709551615
 
 // ============================================================================
@@ -888,10 +899,17 @@ impl SummaryPathIndex {
 
 pub struct FileSummaryCache {
     pub active: Bool
-    pub cachePath: String
+    pub cacheDir: String
+    pub indexPath: String
     pub targetOs: U8
     pub bytesRead: USize
     pub bytesWritten: USize
+    pub shardsRead: USize
+    pub shardsWritten: USize
+    pub chunksReused: USize
+    pub prevShardCount: USize
+    pub prevShardHashes: Vec<String>
+    pub prevShardCounts: Vec<USize>
     pub summaries: Vec<FileSummary>
     index: SummaryPathIndex
 }
@@ -899,88 +917,20 @@ pub struct FileSummaryCache {
 pub fun emptyFileSummaryCache() -> FileSummaryCache {
     return FileSummaryCache {
         active: false,
-        cachePath: String.empty(),
+        cacheDir: String.empty(),
+        indexPath: String.empty(),
         targetOs: 0,
         bytesRead: 0,
         bytesWritten: 0,
+        shardsRead: 0,
+        shardsWritten: 0,
+        chunksReused: 0,
+        prevShardCount: 0,
+        prevShardHashes: Vec::<String>.withCapacity(0),
+        prevShardCounts: Vec::<USize>.withCapacity(0),
         summaries: Vec::<FileSummary>.withCapacity(0),
         index: SummaryPathIndex.new(0),
     }
-}
-
-fun hexNib(v: U8) -> Char {
-    let n = (v & 15) as U32
-    if n < 10 {
-        return Char.fromU32(48 + n).unwrapOr('0')
-    }
-    return Char.fromU32(87 + n).unwrapOr('a')
-}
-
-fun parseHexNib(b: U8) -> Option<U8> {
-    if b >= 48 && b <= 57 { return Some(b - 48) }
-    if b >= 97 && b <= 102 { return Some(b - 87) }
-    if b >= 65 && b <= 70 { return Some(b - 55) }
-    return None
-}
-
-fun escField(text: Text) -> String {
-    var out = String.withCapacity(text.len() + 4)
-    let bytes = text.asBytes()
-    for i in 0..bytes.len() {
-        let b = bytes.at(i)
-        if b == 37 || b == 9 || b == 10 || b == 13 || b == 59 || b == 44 || b == 124 {
-            out.pushChar('%')
-            out.pushChar(hexNib(b >> 4))
-            out.pushChar(hexNib(b & 15))
-        } else {
-            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
-        }
-    }
-    return move out
-}
-
-fun unescField(text: Text) -> Option<String> {
-    var out = String.withCapacity(text.len())
-    let bytes = text.asBytes()
-    var i: USize = 0
-    while i < bytes.len() {
-        let b = bytes.at(i)
-        if b == 37 {
-            if i + 2 >= bytes.len() {
-                return None
-            }
-            let hi = match parseHexNib(bytes.at(i + 1)) {
-                Some(v) => v
-                None => return None
-            }
-            let lo = match parseHexNib(bytes.at(i + 2)) {
-                Some(v) => v
-                None => return None
-            }
-            let val = ((hi as U32) << 4) | (lo as U32)
-            out.pushChar(Char.fromU32(val).unwrapOr('?'))
-            i += 3
-        } else {
-            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
-            i += 1
-        }
-    }
-    return Some(move out)
-}
-
-fun parseUsizeField(text: Text) -> Option<USize> {
-    if text.len() == 0 {
-        return None
-    }
-    var acc: USize = 0
-    for i in 0..text.len() {
-        let b = text.byteAt(i)
-        if b < 48 || b > 57 {
-            return None
-        }
-        acc = acc * 10 + ((b - 48) as USize)
-    }
-    return Some(acc)
 }
 
 fun visToU8(v: Visibility) -> U8 {
@@ -998,590 +948,464 @@ fun u8ToVis(code: U8) -> Visibility {
     return .Private
 }
 
-fun pushSpanText(mut out: String, sp: Span) {
-    out.pushFormat(sp.begin.byte)
-    out.pushChar(',')
-    out.pushFormat(sp.begin.line)
-    out.pushChar(',')
-    out.pushFormat(sp.begin.column)
-    out.pushChar(',')
-    out.pushFormat(sp.end.byte)
-    out.pushChar(',')
-    out.pushFormat(sp.end.line)
-    out.pushChar(',')
-    out.pushFormat(sp.end.column)
-}
-
-fun parseSpanText(text: Text, fileId: FileId) -> Option<Span> {
-    var nums = Vec::<USize>.withCapacity(6)
-    for part in text.split(",") {
-        match parseUsizeField(part) {
-            Some(v) => nums.push(v)
-            None => return None
+pub fun fileSummaryIndexPath(cacheDir: Text, inputPath: Text, targetOs: U8) -> String {
+    if cacheDir.len() == 0 {
+        return String.empty()
+    }
+    var canonicalInput = String.empty()
+    match canonicalize(inputPath) {
+        Ok(p) => {
+            canonicalInput = String.from(p.asText())
+        }
+        Err(_) => {
+            match env.currentDir() {
+                Ok(dir) => {
+                    canonicalInput = pathJoin(dir.asText(), inputPath)
+                }
+                Err(_) => {
+                    canonicalInput = String.from(inputPath)
+                }
+            }
         }
     }
-    if nums.len() != 6 {
-        return None
-    }
-    return Some(Span {
-        file: fileId,
-        begin: Position { byte: nums.at(0), line: nums.at(1), column: nums.at(2) },
-        end: Position { byte: nums.at(3), line: nums.at(4), column: nums.at(5) },
-    })
+    var d = Digest256.new()
+    d.updateField("zfi2")
+    d.updateField(canonicalInput.view())
+    d.updateU64(targetOs as U64)
+    let key = d.finishHex()
+    let dir = pathJoin(fileIndexDir(cacheDir).view(), "idx")
+    var fileName = String.from(key.view())
+    fileName.push(".zfi")
+    return pathJoin(dir.view(), fileName.view())
 }
 
-fun pushNameSpanList(mut out: String, names: Vec<String>, spans: Vec<Span>) {
+// ============================================================================
+// Binary encoding / decoding of FileSummary (shared by file-index & package-summaries)
+// ============================================================================
+
+fun writeNameSpanListBin(
+    mut bw: BinWriter,
+    mut spb: StrPoolBuilder,
+    names: Vec<String>,
+    spans: Vec<Span>,
+) {
+    bw.writeUsize(names.len())
     for i in 0..names.len() {
-        if i != 0 {
-            out.pushChar(';')
-        }
-        out.push(escField(names.at(i).view()).view())
-        out.pushChar('|')
+        bw.writeUvar(spb.intern(names.at(i).view()) as U64)
         if i < spans.len() {
-            pushSpanText(mut out, spans.at(i))
+            bw.writeSpan(spans.at(i))
         } else {
-            pushSpanText(mut out, summaryZeroSpan(0))
+            bw.writeSpan(summaryZeroSpan(0))
         }
     }
 }
 
-fun parseNameSpanList(
-    text: Text,
+fun readNameSpanListBin(
+    mut r: BinReader,
+    sp: StrPool,
     fileId: FileId,
     mut names: Vec<String>,
     mut spans: Vec<Span>,
 ) -> Bool {
-    if text.len() == 0 {
-        return true
+    let count = r.readUsize()
+    if !r.ok() || count > 65536 {
+        r.failed = true
+        return false
     }
-    for entry in text.split(";") {
-        if entry.len() == 0 {
-            continue
-        }
-        var pipePos = entry.len()
-        for ci in 0..entry.len() {
-            if entry.byteAt(ci) == 124 {
-                pipePos = ci
-                break
-            }
-        }
-        if pipePos >= entry.len() {
+    for _ in 0..count {
+        let sid = U32.truncate(r.readUvar())
+        let spn = r.readSpan(fileId)
+        if !r.ok() {
             return false
         }
-        match unescField(entry.slice(0, pipePos)) {
-            Some(n) => names.push(move n)
-            None => return false
-        }
-        match parseSpanText(entry.dropFirst(pipePos + 1), fileId) {
-            Some(sp) => spans.push(sp)
-            None => return false
-        }
+        names.push(sp.stringAt(sid))
+        spans.push(spn)
     }
     return true
 }
 
-pub fun fileSummaryCachePath(cacheDir: Text, inputPath: Text, targetOs: U8) -> String {
-    if cacheDir.len() == 0 {
-        return String.empty()
+pub fun writeFileSummaryBody(
+    mut bw: BinWriter,
+    mut spb: StrPoolBuilder,
+    mut hpb: Hash16PoolBuilder,
+    s: FileSummary,
+) {
+    bw.writeUvar(spb.intern(s.modulePath.view()) as U64)
+    bw.writeUvar(spb.intern(s.displayPath.view()) as U64)
+    bw.writeDigestText(s.contentHash.view())
+    bw.writeU8(s.targetOs)
+    bw.writeSpan(s.fileSpan)
+    bw.writeUvar(internDigestOrText(mut hpb, mut spb, s.validatedDepsHash.view()) as U64)
+    bw.writeBool(s.hasCompositions)
+
+    bw.writeUsize(s.imports.len())
+    for ii in 0..s.imports.len() {
+        let imp = s.imports.at(ii)
+        writeNameSpanListBin(mut bw, mut spb, imp.pathNames, imp.pathSpans)
+        bw.writeBool(imp.hasGroup)
+        writeNameSpanListBin(mut bw, mut spb, imp.groupNames, imp.groupSpans)
+        bw.writeSpan(imp.span)
     }
-    var cwdText = String.empty()
-    match env.currentDir() {
-        Ok(dir) => {
-            cwdText = String.from(dir.asText())
+
+    bw.writeUsize(s.decls.len())
+    for di in 0..s.decls.len() {
+        let d = s.decls.at(di)
+        bw.writeUsize(d.itemIndex)
+        bw.writeU8(d.kind)
+        bw.writeUvar(spb.intern(d.name.view()) as U64)
+        bw.writeU8(visToU8(d.visibility))
+        bw.writeSpan(d.span)
+        bw.writeSpan(d.itemSpan)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, d.declHash.view()) as U64)
+        var flags: U8 = 0
+        if d.hasBody { flags = flags | 1 }
+        if d.isTrust { flags = flags | 2 }
+        if d.hasInterface { flags = flags | 4 }
+        if d.targetIsGenericParam { flags = flags | 8 }
+        if d.hasDestroy { flags = flags | 16 }
+        bw.writeU8(flags)
+        if d.hasBody {
+            bw.writeUsize(d.bodyStartByte)
+            bw.writeUsize(d.bodyEndByte)
+            bw.writeUvar(internDigestOrText(mut hpb, mut spb, d.bodyHash.view()) as U64)
         }
-        Err(_) => {}
+        if d.hasInterface {
+            writeNameSpanListBin(mut bw, mut spb, d.traitPathNames, d.traitPathSpans)
+            bw.writeSpan(d.traitSpan)
+        }
+        writeNameSpanListBin(mut bw, mut spb, d.targetPathNames, d.targetPathSpans)
+        if d.targetPathNames.len() > 0 {
+            bw.writeSpan(d.targetSpan)
+            bw.writeUvar(spb.intern(d.targetLastSegment.view()) as U64)
+        }
+        bw.writeUsize(d.variants.len())
+        for vi in 0..d.variants.len() {
+            let v = d.variants.at(vi)
+            bw.writeUvar(spb.intern(v.name.view()) as U64)
+            bw.writeSpan(v.span)
+        }
+        bw.writeUsize(d.members.len())
+        for mi in 0..d.members.len() {
+            let m = d.members.at(mi)
+            bw.writeUsize(m.memberIndex)
+            bw.writeU8(m.kind)
+            bw.writeUvar(spb.intern(m.name.view()) as U64)
+            bw.writeU8(visToU8(m.visibility))
+            bw.writeSpan(m.span)
+            bw.writeBool(m.hasBody)
+            if m.hasBody {
+                bw.writeUsize(m.bodyStartByte)
+                bw.writeUsize(m.bodyEndByte)
+                bw.writeUvar(internDigestOrText(mut hpb, mut spb, m.bodyHash.view()) as U64)
+            }
+        }
     }
-    var d = Digest256.new()
-    d.updateField("fsum-v1")
-    d.updateField(cwdText.view())
-    d.updateField(inputPath)
-    d.updateU64(targetOs as U64)
-    let key = d.finishHex()
-    let dir = pathJoin(cacheDir, "files-v1")
-    var fileName = String.from(key.view())
-    fileName.push(".fsum")
-    return pathJoin(dir.view(), fileName.view())
+
+    bw.writeUsize(s.examples.len())
+    for ei in 0..s.examples.len() {
+        let ex = s.examples.at(ei)
+        bw.writeUsize(ex.itemIndex)
+        bw.writeUvar(spb.intern(ex.name.view()) as U64)
+        bw.writeSpan(ex.span)
+        bw.writeUsize(ex.bodyStartByte)
+        bw.writeUsize(ex.bodyEndByte)
+        bw.writeUvar(internDigestOrText(mut hpb, mut spb, ex.bodyHash.view()) as U64)
+    }
 }
 
-pub fun serializeFileSummaries(summaries: Vec<FileSummary>, targetOs: U8) -> String {
-    var payload = String.withCapacity(summaries.len() * 512 + 256)
-    for si in 0..summaries.len() {
-        let s = summaries.at(si)
+pub fun readFileSummaryBody(
+    mut r: BinReader,
+    sp: StrPool,
+    hp: Hash16Pool,
+) -> Option<FileSummary> {
+    let modPathId = U32.truncate(r.readUvar())
+    let dispPathId = U32.truncate(r.readUvar())
+    let contentHash = r.readDigestText()
+    let targetOs = r.readU8()
+    let fileSpan = r.readSpan(0)
+    let valDepsCode = U32.truncate(r.readUvar())
+    let hasCompositions = r.readBool()
+    if !r.ok() {
+        return None
+    }
+
+    let impCount = r.readUsize()
+    if !r.ok() || impCount > 65536 {
+        r.failed = true
+        return None
+    }
+    var imports = Vec::<FileImportSummary>.withCapacity(impCount)
+    for _ in 0..impCount {
+        var pNames = Vec::<String>.withCapacity(4)
+        var pSpans = Vec::<Span>.withCapacity(4)
+        if !readNameSpanListBin(mut r, sp, 0, mut pNames, mut pSpans) {
+            return None
+        }
+        let hasGroup = r.readBool()
+        var gNames = Vec::<String>.withCapacity(2)
+        var gSpans = Vec::<Span>.withCapacity(2)
+        if !readNameSpanListBin(mut r, sp, 0, mut gNames, mut gSpans) {
+            return None
+        }
+        let impSpan = r.readSpan(0)
+        if !r.ok() {
+            return None
+        }
+        imports.push(FileImportSummary {
+            pathNames: move pNames,
+            pathSpans: move pSpans,
+            hasGroup: hasGroup,
+            groupNames: move gNames,
+            groupSpans: move gSpans,
+            span: impSpan,
+        })
+    }
+
+    let declCount = r.readUsize()
+    if !r.ok() || declCount > 65536 {
+        r.failed = true
+        return None
+    }
+    var decls = Vec::<FileDeclSummary>.withCapacity(declCount)
+    for _ in 0..declCount {
+        let itemIdx = r.readUsize()
+        let kind = r.readU8()
+        let nameId = U32.truncate(r.readUvar())
+        let vis = u8ToVis(r.readU8())
+        let spn = r.readSpan(0)
+        let itemSpn = r.readSpan(0)
+        let declHashCode = U32.truncate(r.readUvar())
+        let flags = r.readU8()
+        if !r.ok() {
+            return None
+        }
+        let hasBody = (flags & 1) != 0
+        let isTrust = (flags & 2) != 0
+        let hasInterface = (flags & 4) != 0
+        let targetIsGenericParam = (flags & 8) != 0
+        let hasDestroy = (flags & 16) != 0
+        var bStart: USize = 0
+        var bEnd: USize = 0
+        var bHash = String.empty()
+        if hasBody {
+            bStart = r.readUsize()
+            bEnd = r.readUsize()
+            let bhCode = U32.truncate(r.readUvar())
+            bHash = decodeDigestOrText(hp, sp, bhCode)
+        }
+        var trNames = Vec::<String>.withCapacity(0)
+        var trSpans = Vec::<Span>.withCapacity(0)
+        var trSpan = summaryZeroSpan(0)
+        if hasInterface {
+            if !readNameSpanListBin(mut r, sp, 0, mut trNames, mut trSpans) {
+                return None
+            }
+            trSpan = r.readSpan(0)
+        }
+        var tgNames = Vec::<String>.withCapacity(0)
+        var tgSpans = Vec::<Span>.withCapacity(0)
+        var tgSpan = summaryZeroSpan(0)
+        var tgLast = String.empty()
+        if !readNameSpanListBin(mut r, sp, 0, mut tgNames, mut tgSpans) {
+            return None
+        }
+        if tgNames.len() > 0 {
+            tgSpan = r.readSpan(0)
+            tgLast = sp.stringAt(U32.truncate(r.readUvar()))
+        }
+        let varCount = r.readUsize()
+        if !r.ok() || varCount > 65536 {
+            r.failed = true
+            return None
+        }
+        var variants = Vec::<FilePlanName>.withCapacity(varCount)
+        for _ in 0..varCount {
+            let vnId = U32.truncate(r.readUvar())
+            let vSpn = r.readSpan(0)
+            if !r.ok() {
+                return None
+            }
+            variants.push(FilePlanName { name: sp.stringAt(vnId), span: vSpn })
+        }
+        let memCount = r.readUsize()
+        if !r.ok() || memCount > 65536 {
+            r.failed = true
+            return None
+        }
+        var members = Vec::<FilePlanMember>.withCapacity(memCount)
+        for _ in 0..memCount {
+            let mIdx = r.readUsize()
+            let mKind = r.readU8()
+            let mNameId = U32.truncate(r.readUvar())
+            let mVis = u8ToVis(r.readU8())
+            let mSpn = r.readSpan(0)
+            let mHasBody = r.readBool()
+            var mStart: USize = 0
+            var mEnd: USize = 0
+            var mBodyHash = String.empty()
+            if mHasBody {
+                mStart = r.readUsize()
+                mEnd = r.readUsize()
+                let mbCode = U32.truncate(r.readUvar())
+                mBodyHash = decodeDigestOrText(hp, sp, mbCode)
+            }
+            if !r.ok() {
+                return None
+            }
+            members.push(FilePlanMember {
+                memberIndex: mIdx,
+                kind: mKind,
+                name: sp.stringAt(mNameId),
+                visibility: mVis,
+                span: mSpn,
+                hasBody: mHasBody,
+                bodyStartByte: mStart,
+                bodyEndByte: mEnd,
+                bodyHash: move mBodyHash,
+            })
+        }
+        if !r.ok() {
+            return None
+        }
+        decls.push(FileDeclSummary {
+            itemIndex: itemIdx,
+            kind: kind,
+            name: sp.stringAt(nameId),
+            visibility: vis,
+            span: spn,
+            itemSpan: itemSpn,
+            declHash: decodeDigestOrText(hp, sp, declHashCode),
+            hasBody: hasBody,
+            bodyStartByte: bStart,
+            bodyEndByte: bEnd,
+            bodyHash: move bHash,
+            isTrust: isTrust,
+            hasInterface: hasInterface,
+            traitPathNames: move trNames,
+            traitPathSpans: move trSpans,
+            traitSpan: trSpan,
+            targetPathNames: move tgNames,
+            targetPathSpans: move tgSpans,
+            targetSpan: tgSpan,
+            targetIsGenericParam: targetIsGenericParam,
+            targetLastSegment: move tgLast,
+            hasDestroy: hasDestroy,
+            variants: move variants,
+            members: move members,
+        })
+    }
+
+    let exCount = r.readUsize()
+    if !r.ok() || exCount > 65536 {
+        r.failed = true
+        return None
+    }
+    var examples = Vec::<FileExampleSummary>.withCapacity(exCount)
+    for _ in 0..exCount {
+        let eIdx = r.readUsize()
+        let eNameId = U32.truncate(r.readUvar())
+        let eSpn = r.readSpan(0)
+        let eStart = r.readUsize()
+        let eEnd = r.readUsize()
+        let ehCode = U32.truncate(r.readUvar())
+        if !r.ok() {
+            return None
+        }
+        examples.push(FileExampleSummary {
+            itemIndex: eIdx,
+            name: sp.stringAt(eNameId),
+            span: eSpn,
+            bodyStartByte: eStart,
+            bodyEndByte: eEnd,
+            bodyHash: decodeDigestOrText(hp, sp, ehCode),
+        })
+    }
+
+    return Some(FileSummary {
+        valid: true,
+        modulePath: sp.stringAt(modPathId),
+        displayPath: sp.stringAt(dispPathId),
+        contentHash: move contentHash,
+        targetOs: targetOs,
+        fileSpan: fileSpan,
+        validatedDepsHash: decodeDigestOrText(hp, sp, valDepsCode),
+        hasCompositions: hasCompositions,
+        imports: move imports,
+        decls: move decls,
+        examples: move examples,
+    })
+}
+
+pub fun encodeFileSummaryChunk(summaries: Vec<FileSummary>, targetOs: U8) -> Buffer {
+    var spb = StrPoolBuilder.new(summaries.len() * 16 + 32)
+    var hpb = Hash16PoolBuilder.new(summaries.len() * 12 + 16)
+    var bw = BinWriter.new(summaries.len() * 512 + 128)
+    bw.writeU8(targetOs)
+    var validCount: USize = 0
+    for i in 0..summaries.len() {
+        if summaries.at(i).valid {
+            validCount += 1
+        }
+    }
+    bw.writeUsize(validCount)
+    for i in 0..summaries.len() {
+        let s = summaries.at(i)
         if !s.valid {
             continue
         }
-        payload.push("F\t")
-        payload.push(escField(s.modulePath.view()).view())
-        payload.push("\t")
-        payload.push(escField(s.displayPath.view()).view())
-        payload.push("\t")
-        payload.push(s.contentHash.view())
-        payload.push("\t")
-        payload.pushFormat(s.targetOs)
-        payload.push("\t")
-        pushSpanText(mut payload, s.fileSpan)
-        payload.push("\t")
-        payload.push(s.validatedDepsHash.view())
-        payload.push("\t")
-        payload.push(if s.hasCompositions { "1" } else { "0" })
-        payload.push("\n")
-
-        for ii in 0..s.imports.len() {
-            let imp = s.imports.at(ii)
-            payload.push("I\t")
-            pushNameSpanList(mut payload, imp.pathNames, imp.pathSpans)
-            payload.push("\t")
-            payload.push(if imp.hasGroup { "1" } else { "0" })
-            payload.push("\t")
-            pushNameSpanList(mut payload, imp.groupNames, imp.groupSpans)
-            payload.push("\t")
-            pushSpanText(mut payload, imp.span)
-            payload.push("\n")
-        }
-
-        for di in 0..s.decls.len() {
-            let d = s.decls.at(di)
-            payload.push("D\t")
-            payload.pushFormat(d.itemIndex)
-            payload.push("\t")
-            payload.pushFormat(d.kind)
-            payload.push("\t")
-            payload.push(escField(d.name.view()).view())
-            payload.push("\t")
-            payload.pushFormat(visToU8(d.visibility))
-            payload.push("\t")
-            pushSpanText(mut payload, d.span)
-            payload.push("\t")
-            pushSpanText(mut payload, d.itemSpan)
-            payload.push("\t")
-            payload.push(d.declHash.view())
-            payload.push("\t")
-            payload.push(if d.hasBody { "1" } else { "0" })
-            payload.push("\t")
-            payload.pushFormat(d.bodyStartByte)
-            payload.push("\t")
-            payload.pushFormat(d.bodyEndByte)
-            payload.push("\t")
-            payload.push(d.bodyHash.view())
-            payload.push("\t")
-            payload.push(if d.isTrust { "1" } else { "0" })
-            payload.push("\t")
-            payload.push(if d.hasInterface { "1" } else { "0" })
-            payload.push("\t")
-            pushNameSpanList(mut payload, d.traitPathNames, d.traitPathSpans)
-            payload.push("\t")
-            pushSpanText(mut payload, d.traitSpan)
-            payload.push("\t")
-            pushNameSpanList(mut payload, d.targetPathNames, d.targetPathSpans)
-            payload.push("\t")
-            pushSpanText(mut payload, d.targetSpan)
-            payload.push("\t")
-            payload.push(if d.targetIsGenericParam { "1" } else { "0" })
-            payload.push("\t")
-            payload.push(escField(d.targetLastSegment.view()).view())
-            payload.push("\t")
-            payload.push(if d.hasDestroy { "1" } else { "0" })
-            payload.push("\n")
-
-            for vi in 0..d.variants.len() {
-                let v = d.variants.at(vi)
-                payload.push("V\t")
-                payload.push(escField(v.name.view()).view())
-                payload.push("\t")
-                pushSpanText(mut payload, v.span)
-                payload.push("\n")
-            }
-            for mi in 0..d.members.len() {
-                let m = d.members.at(mi)
-                payload.push("M\t")
-                payload.pushFormat(m.memberIndex)
-                payload.push("\t")
-                payload.pushFormat(m.kind)
-                payload.push("\t")
-                payload.push(escField(m.name.view()).view())
-                payload.push("\t")
-                payload.pushFormat(visToU8(m.visibility))
-                payload.push("\t")
-                pushSpanText(mut payload, m.span)
-                payload.push("\t")
-                payload.push(if m.hasBody { "1" } else { "0" })
-                payload.push("\t")
-                payload.pushFormat(m.bodyStartByte)
-                payload.push("\t")
-                payload.pushFormat(m.bodyEndByte)
-                payload.push("\t")
-                payload.push(m.bodyHash.view())
-                payload.push("\n")
-            }
-        }
-
-        for ei in 0..s.examples.len() {
-            let ex = s.examples.at(ei)
-            payload.push("E\t")
-            payload.pushFormat(ex.itemIndex)
-            payload.push("\t")
-            payload.push(escField(ex.name.view()).view())
-            payload.push("\t")
-            pushSpanText(mut payload, ex.span)
-            payload.push("\t")
-            payload.pushFormat(ex.bodyStartByte)
-            payload.push("\t")
-            payload.pushFormat(ex.bodyEndByte)
-            payload.push("\t")
-            payload.push(ex.bodyHash.view())
-            payload.push("\n")
-        }
+        writeFileSummaryBody(mut bw, mut spb, mut hpb, s)
     }
-
-    let digest = fingerprintText(payload.view())
-    var full = String.withCapacity(payload.len() + 128)
-    full.push(fileSummaryHeader)
-    full.push("\nDIGEST ")
-    full.push(digest.view())
-    full.push("\nOS ")
-    full.pushFormat(targetOs)
-    full.push("\n")
-    full.push(payload.view())
-    return move full
+    var out = BinWriter.new(bw.len() + spb.slab.len() + hpb.items.len() * 16 + 128)
+    spb.writeTo(mut out)
+    hpb.writeTo(mut out)
+    out.writeBytesRaw(bw.buf.view())
+    return (move out).finishChunk(fileShardMagic, fileFormatVersion, 0, U32.truncate(validCount as U64))
 }
 
-fun appendDeclVariant(mut out: Vec<FileSummary>, lastIdx: USize, declIdx: USize, move item: FilePlanName) {
-    var summary = out.atMut(lastIdx)
-    summary.decls.atMut(declIdx).variants.push(move item)
+pub fun decodeFileSummaryChunk(move data: Buffer, expectedTargetOs: U8) -> Option<Vec<FileSummary>> {
+    let frame = match openAuthenticatedChunk(move data, fileShardMagic, fileFormatVersion) {
+        Some(f) => move f
+        None => return None
+    }
+    var r = move frame.reader
+    let sp = match StrPool.readFrom(mut r) {
+        Some(v) => move v
+        None => return None
+    }
+    let hp = match Hash16Pool.readFrom(mut r) {
+        Some(v) => move v
+        None => return None
+    }
+    let storedOs = r.readU8()
+    if !r.ok() || storedOs != expectedTargetOs {
+        return None
+    }
+    let count = r.readUsize()
+    if !r.ok() || count > 65536 {
+        return None
+    }
+    var out = Vec::<FileSummary>.withCapacity(count)
+    for _ in 0..count {
+        match readFileSummaryBody(mut r, sp, hp) {
+            Some(s) => out.push(move s)
+            None => return None
+        }
+    }
+    if !r.ok() || r.remaining() != 0 {
+        return None
+    }
+    return Some(move out)
 }
 
-fun appendDeclMember(mut out: Vec<FileSummary>, lastIdx: USize, declIdx: USize, move item: FilePlanMember) {
-    var summary = out.atMut(lastIdx)
-    summary.decls.atMut(declIdx).members.push(move item)
-}
-
-pub fun deserializeFileSummaries(raw: Text, expectedTargetOs: U8) -> Vec<FileSummary> {
-    var out = Vec::<FileSummary>.withCapacity(32)
-    var nl1 = raw.len()
-    var nl2 = raw.len()
-    var nl3 = raw.len()
-    var pos: USize = 0
-    while pos < raw.len() {
-        if raw.byteAt(pos) == 10 {
-            if nl1 == raw.len() {
-                nl1 = pos
-            } else if nl2 == raw.len() {
-                nl2 = pos
-            } else {
-                nl3 = pos
-                break
-            }
-        }
-        pos += 1
+fun encodeFileIndex(targetOs: U8, shardHashes: Vec<String>, shardCounts: Vec<USize>) -> Buffer {
+    var w = BinWriter.new(shardHashes.len() * 24 + 32)
+    w.writeU8(targetOs)
+    w.writeUsize(shardHashes.len())
+    for i in 0..shardHashes.len() {
+        w.writeDigestText(shardHashes.at(i).view())
+        w.writeUsize(shardCounts.at(i))
     }
-    if nl3 >= raw.len() {
-        return move out
-    }
-    let line1 = raw.slice(0, nl1)
-    let line2 = raw.slice(nl1 + 1, nl2)
-    let line3 = raw.slice(nl2 + 1, nl3)
-    if line1 != fileSummaryHeader || !line2.startsWith("DIGEST ") || !line3.startsWith("OS ") {
-        return move out
-    }
-    let expectedDigest = line2.dropFirst(7)
-    let storedOs = parseUsizeField(line3.dropFirst(3)).unwrapOr(999)
-    if storedOs != (expectedTargetOs as USize) {
-        return move out
-    }
-    let payload = raw.dropFirst(nl3 + 1)
-    if fingerprintText(payload).view() != expectedDigest {
-        return move out
-    }
-
-    for line in payload.lines() {
-        if line.len() == 0 {
-            continue
-        }
-        var cols = Vec::<Text>.withCapacity(24)
-        for col in line.split("\t") {
-            cols.push(col)
-        }
-        if cols.len() == 0 {
-            continue
-        }
-        let tag = cols.at(0)
-        if tag == "F" {
-            if cols.len() != 8 {
-                out.clear()
-                return move out
-            }
-            let modPath = match unescField(cols.at(1)) {
-                Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let dispPath = match unescField(cols.at(2)) {
-                Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let tOs = parseUsizeField(cols.at(4)).unwrapOr(999)
-            let fSpan = match parseSpanText(cols.at(5), 0) {
-                Some(sp) => sp
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            out.push(FileSummary {
-                valid: true,
-                modulePath: move modPath,
-                displayPath: move dispPath,
-                contentHash: String.from(cols.at(3)),
-                targetOs: U8.truncate(tOs as U64),
-                fileSpan: fSpan,
-                validatedDepsHash: String.from(cols.at(6)),
-                hasCompositions: cols.at(7) == "1",
-                imports: Vec::<FileImportSummary>.withCapacity(4),
-                decls: Vec::<FileDeclSummary>.withCapacity(8),
-                examples: Vec::<FileExampleSummary>.withCapacity(0),
-            })
-        } else if tag == "I" {
-            if cols.len() != 5 || out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            var pNames = Vec::<String>.withCapacity(4)
-            var pSpans = Vec::<Span>.withCapacity(4)
-            var gNames = Vec::<String>.withCapacity(2)
-            var gSpans = Vec::<Span>.withCapacity(2)
-            if !parseNameSpanList(cols.at(1), 0, mut pNames, mut pSpans) ||
-                !parseNameSpanList(cols.at(3), 0, mut gNames, mut gSpans) {
-                out.clear()
-                return move out
-            }
-            let sp = match parseSpanText(cols.at(4), 0) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let lastIdx = out.len() - 1
-            var cur = out.atMut(lastIdx)
-            cur.imports.push(FileImportSummary {
-                pathNames: move pNames,
-                pathSpans: move pSpans,
-                hasGroup: cols.at(2) == "1",
-                groupNames: move gNames,
-                groupSpans: move gSpans,
-                span: sp,
-            })
-        } else if tag == "D" {
-            if cols.len() != 21 || out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let itemIdx = match parseUsizeField(cols.at(1)) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let kindVal = match parseUsizeField(cols.at(2)) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let name = match unescField(cols.at(3)) {
-                Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let visVal = parseUsizeField(cols.at(4)).unwrapOr(0)
-            let sp = match parseSpanText(cols.at(5), 0) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let itemSp = match parseSpanText(cols.at(6), 0) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let bStart = parseUsizeField(cols.at(9)).unwrapOr(0)
-            let bEnd = parseUsizeField(cols.at(10)).unwrapOr(0)
-            var trNames = Vec::<String>.withCapacity(2)
-            var trSpans = Vec::<Span>.withCapacity(2)
-            if !parseNameSpanList(cols.at(14), 0, mut trNames, mut trSpans) {
-                out.clear()
-                return move out
-            }
-            let trSpan = match parseSpanText(cols.at(15), 0) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            var tgNames = Vec::<String>.withCapacity(2)
-            var tgSpans = Vec::<Span>.withCapacity(2)
-            if !parseNameSpanList(cols.at(16), 0, mut tgNames, mut tgSpans) {
-                out.clear()
-                return move out
-            }
-            let tgSpan = match parseSpanText(cols.at(17), 0) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let tgLast = match unescField(cols.at(19)) {
-                Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let lastIdx = out.len() - 1
-            var cur = out.atMut(lastIdx)
-            cur.decls.push(FileDeclSummary {
-                itemIndex: itemIdx,
-                kind: U8.truncate(kindVal as U64),
-                name: move name,
-                visibility: u8ToVis(U8.truncate(visVal as U64)),
-                span: sp,
-                itemSpan: itemSp,
-                declHash: String.from(cols.at(7)),
-                hasBody: cols.at(8) == "1",
-                bodyStartByte: bStart,
-                bodyEndByte: bEnd,
-                bodyHash: String.from(cols.at(11)),
-                isTrust: cols.at(12) == "1",
-                hasInterface: cols.at(13) == "1",
-                traitPathNames: move trNames,
-                traitPathSpans: move trSpans,
-                traitSpan: trSpan,
-                targetPathNames: move tgNames,
-                targetPathSpans: move tgSpans,
-                targetSpan: tgSpan,
-                targetIsGenericParam: cols.at(18) == "1",
-                targetLastSegment: move tgLast,
-                hasDestroy: cols.at(20) == "1",
-                variants: Vec::<FilePlanName>.withCapacity(0),
-                members: Vec::<FilePlanMember>.withCapacity(0),
-            })
-        } else if tag == "V" {
-            if cols.len() != 3 || out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let lastIdx = out.len() - 1
-            if out.at(lastIdx).decls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let vName = match unescField(cols.at(1)) {
-                Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let vSpan = match parseSpanText(cols.at(2), 0) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let declIdx = out.at(lastIdx).decls.len() - 1
-            appendDeclVariant(mut out, lastIdx, declIdx, FilePlanName { name: move vName, span: vSpan })
-        } else if tag == "M" {
-            if cols.len() != 10 || out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let lastIdx = out.len() - 1
-            if out.at(lastIdx).decls.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let mIdx = parseUsizeField(cols.at(1)).unwrapOr(0)
-            let mKind = parseUsizeField(cols.at(2)).unwrapOr(0)
-            let mName = match unescField(cols.at(3)) {
-                Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let mVis = parseUsizeField(cols.at(4)).unwrapOr(0)
-            let mSpan = match parseSpanText(cols.at(5), 0) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let mStart = parseUsizeField(cols.at(7)).unwrapOr(0)
-            let mEnd = parseUsizeField(cols.at(8)).unwrapOr(0)
-            let declIdx = out.at(lastIdx).decls.len() - 1
-            appendDeclMember(mut out, lastIdx, declIdx, FilePlanMember {
-                memberIndex: mIdx,
-                kind: U8.truncate(mKind as U64),
-                name: move mName,
-                visibility: u8ToVis(U8.truncate(mVis as U64)),
-                span: mSpan,
-                hasBody: cols.at(6) == "1",
-                bodyStartByte: mStart,
-                bodyEndByte: mEnd,
-                bodyHash: String.from(cols.at(9)),
-            })
-        } else if tag == "E" {
-            if cols.len() != 7 || out.len() == 0 {
-                out.clear()
-                return move out
-            }
-            let eIdx = parseUsizeField(cols.at(1)).unwrapOr(0)
-            let eName = match unescField(cols.at(2)) {
-                Some(v) => move v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let eSpan = match parseSpanText(cols.at(3), 0) {
-                Some(v) => v
-                None => {
-                    out.clear()
-                    return move out
-                }
-            }
-            let eStart = parseUsizeField(cols.at(4)).unwrapOr(0)
-            let eEnd = parseUsizeField(cols.at(5)).unwrapOr(0)
-            let lastIdx = out.len() - 1
-            var cur = out.atMut(lastIdx)
-            cur.examples.push(FileExampleSummary {
-                itemIndex: eIdx,
-                name: move eName,
-                span: eSpan,
-                bodyStartByte: eStart,
-                bodyEndByte: eEnd,
-                bodyHash: String.from(cols.at(6)),
-            })
-        }
-    }
-    return move out
+    return (move w).finishChunk(fileIndexMagic, fileFormatVersion, 0, U32.truncate(shardHashes.len() as U64))
 }
 
 pub fun loadFileSummaryCache(cacheDir: Text, inputPath: Text, targetOs: U8) -> FileSummaryCache {
@@ -1590,50 +1414,174 @@ pub fun loadFileSummaryCache(cacheDir: Text, inputPath: Text, targetOs: U8) -> F
     if cacheDir.len() == 0 {
         return move cache
     }
-    cache.cachePath = fileSummaryCachePath(cacheDir, inputPath, targetOs)
-    cache.active = cache.cachePath.len() > 0
+    cache.cacheDir = String.from(cacheDir)
+    cache.indexPath = fileSummaryIndexPath(cacheDir, inputPath, targetOs)
+    cache.active = cache.indexPath.len() > 0
     if !cache.active {
         return move cache
     }
-    match readToString(cache.cachePath.view()) {
-        Ok(raw) => {
-            cache.bytesRead = raw.len()
-            var loaded = deserializeFileSummaries(raw.view(), targetOs)
-            cache.index = SummaryPathIndex.new(loaded.len() + 16)
-            for i in 0..loaded.len() {
-                cache.index.insert(loaded.at(i).modulePath.view(), i)
-            }
-            cache.summaries = move loaded
-        }
-        Err(_) => {}
+    let idxBytes = match readBytes(cache.indexPath.view()) {
+        Ok(b) => move b
+        Err(_) => return move cache
     }
+    cache.bytesRead += idxBytes.len()
+    let frame = match openAuthenticatedChunk(move idxBytes, fileIndexMagic, fileFormatVersion) {
+        Some(f) => move f
+        None => return move cache
+    }
+    var r = move frame.reader
+    let storedOs = r.readU8()
+    if !r.ok() || storedOs != targetOs {
+        return move cache
+    }
+    let shardCount = r.readUsize()
+    if !r.ok() || shardCount == 0 || shardCount > 512 {
+        return move cache
+    }
+    var shardHashes = Vec::<String>.withCapacity(shardCount)
+    var shardCounts = Vec::<USize>.withCapacity(shardCount)
+    for _ in 0..shardCount {
+        let h = r.readDigestText()
+        let cnt = r.readUsize()
+        if !r.ok() {
+            return move cache
+        }
+        shardHashes.push(move h)
+        shardCounts.push(cnt)
+    }
+    let baseDir = fileIndexDir(cacheDir)
+    var loaded = Vec::<FileSummary>.withCapacity(shardCount * 20)
+    var validHashes = Vec::<String>.withCapacity(shardCount)
+    var validCounts = Vec::<USize>.withCapacity(shardCount)
+    for si in 0..shardCount {
+        let h = shardHashes.at(si).view()
+        if h.len() == 0 {
+            validHashes.push(String.empty())
+            validCounts.push(0)
+            continue
+        }
+        match readImmutableChunkBytes(baseDir.view(), "blk", h, "zfs") {
+            Some(buf) => {
+                cache.bytesRead += buf.len()
+                cache.shardsRead += 1
+                match decodeFileSummaryChunk(move buf, targetOs) {
+                    Some(shardItems) => {
+                        let cnt = shardItems.len()
+                        for k in 0..cnt {
+                            loaded.push(cloneFileSummary(shardItems.at(k), 0))
+                        }
+                        validHashes.push(String.from(h))
+                        validCounts.push(cnt)
+                    }
+                    None => {
+                        // Local corruption isolation: drop ONLY this corrupted shard.
+                        validHashes.push(String.empty())
+                        validCounts.push(0)
+                    }
+                }
+            }
+            None => {
+                validHashes.push(String.empty())
+                validCounts.push(0)
+            }
+        }
+    }
+    cache.prevShardCount = shardCount
+    cache.prevShardHashes = move validHashes
+    cache.prevShardCounts = move validCounts
+    cache.index = SummaryPathIndex.new(loaded.len() + 16)
+    for i in 0..loaded.len() {
+        cache.index.insert(loaded.at(i).modulePath.view(), i)
+    }
+    cache.summaries = move loaded
     return move cache
 }
 
-pub fun saveFileSummaryCache(mut cache: FileSummaryCache, summaries: Vec<FileSummary>) -> USize {
-    if !cache.active || cache.cachePath.len() == 0 {
+/// Persists only dirty FileSummary shards as immutable content-addressed blocks,
+/// then atomically updates the tiny `.zfi` shard directory index if any shard changed.
+pub fun saveFileSummaryCache(
+    mut cache: FileSummaryCache,
+    summaries: Vec<FileSummary>,
+    dirtyFlags: Vec<Bool>,
+) -> USize {
+    if !cache.active || cache.indexPath.len() == 0 || summaries.len() == 0 {
         return 0
     }
-    let text = serializeFileSummaries(summaries, cache.targetOs)
-    if text.len() == 0 {
-        return 0
+    let shardCount = computeShardCount(summaries.len(), 20, 256)
+    var buckets = Vec::<Vec<FileSummary>>.withCapacity(shardCount)
+    var shardDirty = Vec::<Bool>.withCapacity(shardCount)
+    for _ in 0..shardCount {
+        buckets.push(Vec::<FileSummary>.withCapacity(24))
+        shardDirty.push(false)
     }
-    var lastSlash = cache.cachePath.len()
-    for i in 0..cache.cachePath.len() {
-        if cache.cachePath.view().byteAt(i) == 47 {
-            lastSlash = i
+    for i in 0..summaries.len() {
+        let s = summaries.at(i)
+        if !s.valid {
+            continue
+        }
+        let sid = shardBucketForKey(s.modulePath.view(), shardCount)
+        buckets.atMut(sid).push(cloneFileSummary(s, 0))
+        if i >= dirtyFlags.len() || dirtyFlags.at(i) {
+            let _ = shardDirty.replaceAt(sid, true)
         }
     }
-    if lastSlash < cache.cachePath.len() && lastSlash > 0 {
-        let _ = createDirAll(cache.cachePath.view().slice(0, lastSlash))
-    }
-    match writeAtomic(cache.cachePath.view(), text.asBytes()) {
-        Ok(_) => {
-            cache.bytesWritten += text.len()
-            return text.len()
+    let canReusePrev = cache.prevShardCount == shardCount &&
+        cache.prevShardHashes.len() == shardCount &&
+        cache.prevShardCounts.len() == shardCount
+    let baseDir = fileIndexDir(cache.cacheDir.view())
+    var nextHashes = Vec::<String>.withCapacity(shardCount)
+    var nextCounts = Vec::<USize>.withCapacity(shardCount)
+    var anyIndexChange = !canReusePrev
+    var totalWritten: USize = 0
+    for sid in 0..shardCount {
+        let count = buckets.at(sid).len()
+        if count == 0 {
+            if canReusePrev && cache.prevShardHashes.at(sid).len() > 0 {
+                anyIndexChange = true
+            }
+            nextHashes.push(String.empty())
+            nextCounts.push(0)
+            continue
         }
-        Err(_) => return 0
+        let reuseThis = canReusePrev && !shardDirty.at(sid) &&
+            cache.prevShardCounts.at(sid) == count &&
+            cache.prevShardHashes.at(sid).len() > 0
+        if reuseThis {
+            nextHashes.push(String.from(cache.prevShardHashes.at(sid).view()))
+            nextCounts.push(count)
+            cache.chunksReused += 1
+            continue
+        }
+        let chunkBuf = encodeFileSummaryChunk(buckets.at(sid), cache.targetOs)
+        match putImmutableChunk(baseDir.view(), "blk", "zfs", chunkBuf.view()) {
+            Some(stored) => {
+                totalWritten += stored.bytesWritten
+                if stored.reusedExisting {
+                    cache.chunksReused += 1
+                } else {
+                    cache.shardsWritten += 1
+                }
+                if !canReusePrev || cache.prevShardHashes.at(sid).view() != stored.chunkHex.view() {
+                    anyIndexChange = true
+                }
+                nextHashes.push(move stored.chunkHex)
+                nextCounts.push(count)
+            }
+            None => {
+                nextHashes.push(String.empty())
+                nextCounts.push(0)
+            }
+        }
     }
+    if anyIndexChange {
+        let idxBuf = encodeFileIndex(cache.targetOs, nextHashes, nextCounts)
+        totalWritten += writeBytesAtomicSafe(cache.indexPath.view(), idxBuf.view())
+    }
+    cache.prevShardCount = shardCount
+    cache.prevShardHashes = move nextHashes
+    cache.prevShardCounts = move nextCounts
+    cache.bytesWritten += totalWritten
+    return totalWritten
 }
 
 impl FileSummaryCache {
@@ -1848,11 +1796,15 @@ example fileSummaryRoundTripAndCommentInvariance {
 
     var list = Vec::<FileSummary>.withCapacity(1)
     list.push(move summary)
-    let encoded = serializeFileSummaries(list, 1)
-    let decoded = deserializeFileSummaries(encoded.view(), 1)
-    expect decoded.len() == 1
-    expect decoded.at(0).modulePath.view() == "demo.main"
-    expect decoded.at(0).imports.len() == 1
-    expect decoded.at(0).decls.len() == 2
-    expect decoded.at(0).decls.at(1).bodyHash.view() == list.at(0).decls.at(1).bodyHash.view()
+    let encoded = encodeFileSummaryChunk(list, 1)
+    match decodeFileSummaryChunk(move encoded, 1) {
+        Some(decoded) => {
+            expect decoded.len() == 1
+            expect decoded.at(0).modulePath.view() == "demo.main"
+            expect decoded.at(0).imports.len() == 1
+            expect decoded.at(0).decls.len() == 2
+            expect decoded.at(0).decls.at(1).bodyHash.view() == list.at(0).decls.at(1).bodyHash.view()
+        }
+        None => { expect false }
+    }
 }

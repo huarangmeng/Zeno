@@ -1,0 +1,1181 @@
+//! Unified pure-Zeno binary snapshot store (`<cache>/snapshots/*.zsnap`, magic `ZSN2`).
+//!
+//! Serves BOTH `build` and `check --changed` no-op fast paths without spawning Python
+//! or re-hashing 150+ MB tool binaries (tool digests come from `snapshots/tools.zbin`).
+//! Every source/manifest/lockfile input is ALWAYS content-hashed (never skipping on 1s mtime).
+//! When a `build` output is missing/modified but a verified link plan (`links/<req>.zlnk`)
+//! and sharded object blobs (`objects/<h2>/<key>.zobj`) exist, relinks directly via `clang`.
+
+use core.traits.Ordering
+use std.env
+use std.fs.{
+    FileKind, canonicalize, createDirAll, metadata, readBytes, removeDirAll,
+}
+use std.path.PathBuf
+use std.process.Command
+use zeno.backend.link.{
+    buildDevLinkArgs, devLinkSignatureHex, executableOutputPath, resolveClangPath,
+    resolveRuntimeLibrary,
+}
+use zeno.cache.codec.{
+    BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk,
+}
+use zeno.cache.store.{
+    cachedToolContentDigest, isValidHex64, linkPlanPath, maybeAutoPruneCache, restoreObjectBlob,
+    snapshotsDir, writeBytesAtomicSafe,
+}
+use zeno.cli.options.CliOptions
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.manifest.{Manifest, TargetProfile}
+use zeno.stableId.{Digest256, fastDigestBytes, fastHash128Hex, hash256ToHex}
+
+const snapshotMagic: Text = "ZSN2"
+const snapshotVersion: U16 = 1
+
+const snapKindBuild: U8 = 1
+const snapKindCheck: U8 = 2
+
+struct SnapshotInputEntry {
+    path: String
+    present: Bool
+    hash128: String
+}
+
+struct SnapshotRecord {
+    kind: U8
+    requestKey: String
+    envIdentity: String
+    target: String
+    mode: String
+    compilerDigest: String
+    clangPath: String
+    clangDigest: String
+    runtimePath: String
+    runtimeDigest: String
+    outputDigest: String
+    linkPlanDigest: String
+    queryIndexPath: String
+    queryIndexHash128: String
+    cachedBodyCount: USize
+    uncacheableCount: USize
+    cachedInstCount: USize
+    inputs: Vec<SnapshotInputEntry>
+}
+
+pub struct BuildSnapshotProbe {
+    pub hit: Bool
+    pub relinked: Bool
+    pub relinkFailed: Bool
+    pub token: String
+    pub reason: String
+    pub bytesRead: USize
+    pub bytesWritten: USize
+    pub inputsHashed: USize
+}
+
+pub struct CheckSnapshotProbe {
+    pub hit: Bool
+    pub filesDiscovered: USize
+    pub cachedBodyCount: USize
+    pub uncacheableCount: USize
+    pub cachedInstCount: USize
+    pub bytesRead: USize
+}
+
+fun profileTagSnap(profile: TargetProfile) -> Text {
+    match profile {
+        .Hosted => return "hosted"
+        .Freestanding => return "freestanding"
+    }
+    return "hosted"
+}
+
+fun buildModeTag(options: CliOptions, manifest: Manifest) -> String {
+    var mode = String.from(if options.release { "release-" } else { "dev-" })
+    mode.pushFormat(options.jobs)
+    mode.push("-")
+    mode.push(profileTagSnap(manifest.target.profile))
+    mode.push("-")
+    mode.push(options.emitKind.view())
+    return move mode
+}
+
+fun safeReasonField(text: Text) -> String {
+    var out = String.withCapacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b == 10 || b == 13 || b == 124 {
+            out.pushChar('_')
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('_'))
+        }
+    }
+    return move out
+}
+
+fun appendEnvVar(mut d: Digest256, name: Text) {
+    d.updateField(name)
+    match env.var(name) {
+        Some(val) => {
+            d.updateBool(true)
+            d.updateField(val.view())
+        }
+        None => {
+            d.updateBool(false)
+        }
+    }
+}
+
+fun computeEnvIdentity(
+    kind: U8,
+    target: Text,
+    mode: Text,
+    compilerDig: Text,
+    clangPath: Text,
+    clangDig: Text,
+    runtimePath: Text,
+    runtimeDig: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZSN2_ENV_V1")
+    d.updateU64(kind as U64)
+    d.updateField(target)
+    d.updateField(mode)
+    d.updateField(compilerDig)
+    d.updateField(clangPath)
+    d.updateField(clangDig)
+    d.updateField(runtimePath)
+    d.updateField(runtimeDig)
+    appendEnvVar(mut d, "ZENO_LLVM_CLANG")
+    appendEnvVar(mut d, "ZENO_RUNTIME_LIB")
+    appendEnvVar(mut d, "SDKROOT")
+    appendEnvVar(mut d, "MACOSX_DEPLOYMENT_TARGET")
+    appendEnvVar(mut d, "IPHONEOS_DEPLOYMENT_TARGET")
+    appendEnvVar(mut d, "DEVELOPER_DIR")
+    appendEnvVar(mut d, "LDFLAGS")
+    appendEnvVar(mut d, "LIBRARY_PATH")
+    appendEnvVar(mut d, "DYLD_LIBRARY_PATH")
+    appendEnvVar(mut d, "LD_LIBRARY_PATH")
+    appendEnvVar(mut d, "COMPILER_PATH")
+    appendEnvVar(mut d, "PATH")
+    return d.finishHex()
+}
+
+fun sortSnapshotInputs(mut items: Vec<SnapshotInputEntry>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j - 1).path.view().cmp(items.at(j).path.view()) == Ordering.Greater {
+            items.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+/// Deduplicates, sorts, and content-hashes every discovered input path.
+/// Never trusts 1-second `mtime`: every existing regular file is read and hashed via fastDigestBytes.
+fun hashAllSnapshotInputs(rawPaths: Vec<String>) -> Vec<SnapshotInputEntry> {
+    var unique = Vec::<String>.withCapacity(rawPaths.len())
+    for i in 0..rawPaths.len() {
+        unique.push(String.from(rawPaths.at(i).view()))
+    }
+    var i: USize = 1
+    while i < unique.len() {
+        var j = i
+        while j > 0 && unique.at(j - 1).view().cmp(unique.at(j).view()) == Ordering.Greater {
+            unique.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    var entries = Vec::<SnapshotInputEntry>.withCapacity(unique.len())
+    for k in 0..unique.len() {
+        let p = unique.at(k).view()
+        if p.len() == 0 {
+            continue
+        }
+        if k > 0 && unique.at(k - 1).view() == p {
+            continue
+        }
+        var present = false
+        var hash128 = String.empty()
+        match metadata(p) {
+            Ok(info) => {
+                if info.kind == FileKind.File {
+                    match readBytes(p) {
+                        Ok(buf) => {
+                            present = true
+                            hash128 = fastHash128Hex(buf.view())
+                        }
+                        Err(_) => {}
+                    }
+                } else if info.kind == FileKind.Directory {
+                    present = true
+                    hash128 = String.from("dir")
+                } else {
+                    present = true
+                    hash128 = String.from("other")
+                }
+            }
+            Err(_) => {}
+        }
+        entries.push(SnapshotInputEntry {
+            path: String.from(p),
+            present: present,
+            hash128: move hash128,
+        })
+    }
+    return move entries
+}
+
+fun computeRequestKey(wsKey: Text, envIdentity: Text, inputs: Vec<SnapshotInputEntry>) -> String {
+    var d = Digest256.new()
+    d.updateField("ZSN2_REQ_V1")
+    d.updateField(wsKey)
+    d.updateField(envIdentity)
+    d.updateU64(inputs.len() as U64)
+    for i in 0..inputs.len() {
+        let e = inputs.at(i)
+        d.updateField(e.path.view())
+        d.updateBool(e.present)
+        d.updateField(e.hash128.view())
+    }
+    return d.finishHex()
+}
+
+fun buildSnapshotKeyAndPath(cacheDir: Text, output: Text) -> (String, String) {
+    var cwdText = String.empty()
+    match env.currentDir() {
+        Ok(dir) => {
+            cwdText = String.from(dir.asText())
+        }
+        Err(_) => {}
+    }
+    var d = Digest256.new()
+    d.updateField("ZSN2_WS_BUILD")
+    d.updateField(cwdText.view())
+    d.updateField(output)
+    let wsKey = d.finishHex()
+    var name = String.from("b_")
+    name.push(wsKey.view().slice(0, 32))
+    name.push(".zsnap")
+    return (move wsKey, pathJoin(snapshotsDir(cacheDir).view(), name.view()))
+}
+
+fun checkSnapshotKeyAndPath(cacheDir: Text, inputPath: Text) -> (String, String) {
+    var canonicalInput = String.from(inputPath)
+    match canonicalize(inputPath) {
+        Ok(p) => {
+            canonicalInput = String.from(p.asText())
+        }
+        Err(_) => {
+            match env.currentDir() {
+                Ok(dir) => {
+                    canonicalInput = pathJoin(dir.asText(), inputPath)
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    var d = Digest256.new()
+    d.updateField("ZSN2_WS_CHECK")
+    d.updateField(canonicalInput.view())
+    let wsKey = d.finishHex()
+    var name = String.from("c_")
+    name.push(wsKey.view().slice(0, 32))
+    name.push(".zsnap")
+    return (move wsKey, pathJoin(snapshotsDir(cacheDir).view(), name.view()))
+}
+
+// ============================================================================
+// Binary ZSN2 Codec
+// ============================================================================
+
+fun encodeSnapshotRecord(rec: SnapshotRecord) -> Buffer {
+    var spb = StrPoolBuilder.new(rec.inputs.len() + 12)
+    var bw = BinWriter.new(rec.inputs.len() * 24 + 512)
+    bw.writeU8(rec.kind)
+    bw.writeDigestText(rec.requestKey.view())
+    bw.writeDigestText(rec.envIdentity.view())
+    bw.writeUvar(spb.intern(rec.target.view()) as U64)
+    bw.writeUvar(spb.intern(rec.mode.view()) as U64)
+    bw.writeDigestText(rec.compilerDigest.view())
+    bw.writeUvar(spb.intern(rec.clangPath.view()) as U64)
+    bw.writeDigestText(rec.clangDigest.view())
+    bw.writeUvar(spb.intern(rec.runtimePath.view()) as U64)
+    bw.writeDigestText(rec.runtimeDigest.view())
+    bw.writeDigestText(rec.outputDigest.view())
+    bw.writeDigestText(rec.linkPlanDigest.view())
+    bw.writeUvar(spb.intern(rec.queryIndexPath.view()) as U64)
+    bw.writeDigestText(rec.queryIndexHash128.view())
+    bw.writeUsize(rec.cachedBodyCount)
+    bw.writeUsize(rec.uncacheableCount)
+    bw.writeUsize(rec.cachedInstCount)
+    bw.writeUsize(rec.inputs.len())
+    for i in 0..rec.inputs.len() {
+        let inp = rec.inputs.at(i)
+        bw.writeUvar(spb.intern(inp.path.view()) as U64)
+        bw.writeBool(inp.present)
+        bw.writeDigestText(inp.hash128.view())
+    }
+    var out = BinWriter.new(bw.len() + spb.slab.len() + 64)
+    spb.writeTo(mut out)
+    out.writeBytesRaw(bw.buf.view())
+    return (move out).finishChunk(
+        snapshotMagic,
+        snapshotVersion,
+        0,
+        U32.truncate(rec.inputs.len() as U64),
+    )
+}
+
+fun decodeSnapshotRecord(move data: Buffer) -> Option<SnapshotRecord> {
+    let frame = match openAuthenticatedChunk(move data, snapshotMagic, snapshotVersion) {
+        Some(f) => move f
+        None => return None
+    }
+    var r = move frame.reader
+    let sp = match StrPool.readFrom(mut r) {
+        Some(v) => move v
+        None => return None
+    }
+    let kind = r.readU8()
+    let reqKey = r.readDigestText()
+    let envId = r.readDigestText()
+    let target = sp.stringAt(U32.truncate(r.readUvar()))
+    let mode = sp.stringAt(U32.truncate(r.readUvar()))
+    let compDig = r.readDigestText()
+    let clangPath = sp.stringAt(U32.truncate(r.readUvar()))
+    let clangDig = r.readDigestText()
+    let runtimePath = sp.stringAt(U32.truncate(r.readUvar()))
+    let runtimeDig = r.readDigestText()
+    let outDig = r.readDigestText()
+    let planDig = r.readDigestText()
+    let qPath = sp.stringAt(U32.truncate(r.readUvar()))
+    let qHash = r.readDigestText()
+    let cachedBodies = r.readUsize()
+    let uncacheable = r.readUsize()
+    let cachedInsts = r.readUsize()
+    let nInputs = r.readUsize()
+    if !r.ok() || nInputs > 500000 {
+        return None
+    }
+    var inputs = Vec::<SnapshotInputEntry>.withCapacity(nInputs)
+    for _ in 0..nInputs {
+        let p = sp.stringAt(U32.truncate(r.readUvar()))
+        let pres = r.readBool()
+        let h = r.readDigestText()
+        if !r.ok() {
+            return None
+        }
+        inputs.push(SnapshotInputEntry {
+            path: move p,
+            present: pres,
+            hash128: move h,
+        })
+    }
+    if !r.ok() || r.remaining() != 0 {
+        return None
+    }
+    return Some(SnapshotRecord {
+        kind: kind,
+        requestKey: move reqKey,
+        envIdentity: move envId,
+        target: move target,
+        mode: move mode,
+        compilerDigest: move compDig,
+        clangPath: move clangPath,
+        clangDigest: move clangDig,
+        runtimePath: move runtimePath,
+        runtimeDigest: move runtimeDig,
+        outputDigest: move outDig,
+        linkPlanDigest: move planDig,
+        queryIndexPath: move qPath,
+        queryIndexHash128: move qHash,
+        cachedBodyCount: cachedBodies,
+        uncacheableCount: uncacheable,
+        cachedInstCount: cachedInsts,
+        inputs: move inputs,
+    })
+}
+
+// ============================================================================
+// Concrete Rebuild-Reason Diffing (exact parity with CLI contract)
+// ============================================================================
+
+fun diffInputReason(oldInputs: Vec<SnapshotInputEntry>, newInputs: Vec<SnapshotInputEntry>) -> String {
+    // Both vectors are sorted by `path` ascending.
+    var oi: USize = 0
+    var ni: USize = 0
+    while oi < oldInputs.len() || ni < newInputs.len() {
+        if oi >= oldInputs.len() {
+            let p = newInputs.at(ni).path.view()
+            var r = String.from("input-added|")
+            r.push(safeReasonField(p).view())
+            return move r
+        }
+        if ni >= newInputs.len() {
+            let p = oldInputs.at(oi).path.view()
+            var r = String.from("input-removed|")
+            r.push(safeReasonField(p).view())
+            return move r
+        }
+        let o = oldInputs.at(oi)
+        let n = newInputs.at(ni)
+        let cmp = o.path.view().cmp(n.path.view())
+        if cmp == Ordering.Less {
+            var r = String.from("input-removed|")
+            r.push(safeReasonField(o.path.view()).view())
+            return move r
+        }
+        if cmp == Ordering.Greater {
+            var r = String.from("input-added|")
+            r.push(safeReasonField(n.path.view()).view())
+            return move r
+        }
+        if o.present != n.present || o.hash128.view() != n.hash128.view() {
+            let p = n.path.view()
+            var prefix: Text = "input-changed|"
+            if p.endsWith("Zeno.toml") {
+                prefix = "manifest-changed|"
+            } else if p.endsWith("Zeno.lock") {
+                prefix = "lockfile-changed|"
+            }
+            var r = String.from(prefix)
+            r.push(safeReasonField(p).view())
+            return move r
+        }
+        oi += 1
+        ni += 1
+    }
+    return String.empty()
+}
+
+fun explainBuildMismatch(
+    prior: SnapshotRecord,
+    curInputs: Vec<SnapshotInputEntry>,
+    curEnvId: Text,
+    curTarget: Text,
+    curMode: Text,
+    curCompDig: Text,
+    curClangPath: Text,
+    curClangDig: Text,
+    curRuntimePath: Text,
+    curRuntimeDig: Text,
+) -> String {
+    if prior.compilerDigest.view() != curCompDig {
+        return String.from("compiler-changed")
+    }
+    if prior.clangPath.view() != curClangPath || prior.clangDigest.view() != curClangDig {
+        return String.from("toolchain-changed")
+    }
+    if prior.runtimePath.view() != curRuntimePath || prior.runtimeDigest.view() != curRuntimeDig {
+        return String.from("runtime-changed")
+    }
+    if prior.target.view() != curTarget {
+        return String.from("target-changed")
+    }
+    if prior.mode.view() != curMode {
+        return String.from("mode-changed")
+    }
+    let inpDiff = diffInputReason(prior.inputs, curInputs)
+    if inpDiff.len() > 0 {
+        return move inpDiff
+    }
+    if prior.envIdentity.view() != curEnvId {
+        return String.from("environment-changed")
+    }
+    return String.from("request-changed")
+}
+
+// ============================================================================
+// Pure-Zeno Relink from `<cache>/links/<req64>.zlnk` + `objects/<h2>/<k>.zobj`
+// ============================================================================
+
+fun relinkFromLinkPlan(
+    cacheDir: Text,
+    requestKey: Text,
+    planBytes: Bytes,
+    clangPath: Text,
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    dest: Text,
+) -> Bool {
+    var planBuf = Buffer.withCapacity(planBytes.len())
+    for i in 0..planBytes.len() {
+        planBuf.push(planBytes.at(i))
+    }
+    let planText = match String.fromUtf8(move planBuf) {
+        Ok(t) => move t
+        Err(_) => return false
+    }
+    var lines = Vec::<Text>.withCapacity(12)
+    for line in planText.view().lines() {
+        if line.len() > 0 {
+            lines.push(line)
+        }
+    }
+    if lines.len() < 3 || lines.at(0) != "ZLN2" {
+        return false
+    }
+    let storedLinkSig = lines.at(1)
+    let objCount = lines.len() - 2
+    if objCount == 0 || objCount > 64 {
+        return false
+    }
+    let actualDest = executableOutputPath(dest, triple, false)
+    let linkArgs = buildDevLinkArgs(triple, profile, runtimePath, actualDest.view())
+    let expectedLinkSig = devLinkSignatureHex(clangPath, linkArgs)
+    if storedLinkSig != expectedLinkSig.view() {
+        return false
+    }
+
+    let destPb = PathBuf.from(actualDest.view())
+    var parentDir = String.from(".")
+    match destPb.parent() {
+        Some(p) => {
+            if p.asText().len() > 0 {
+                parentDir = String.from(p.asText())
+            }
+        }
+        None => {}
+    }
+    let _ = createDirAll(parentDir.view())
+    var tmpName = String.from(".zeno-relink-")
+    tmpName.push(requestKey.slice(0, 16))
+    let tmpDir = pathJoin(parentDir.view(), tmpName.view())
+    let _ = removeDirAll(tmpDir.view())
+    match createDirAll(tmpDir.view()) {
+        Ok(_) => {}
+        Err(_) => return false
+    }
+
+    var objPaths = Vec::<String>.withCapacity(objCount)
+    for i in 0..objCount {
+        let key = lines.at(i + 2)
+        if !isValidHex64(key) {
+            let _ = removeDirAll(tmpDir.view())
+            return false
+        }
+        var partName = String.from("part")
+        partName.pushFormat(i)
+        partName.push(".o")
+        let partPath = pathJoin(tmpDir.view(), partName.view())
+        if restoreObjectBlob(cacheDir, key, partPath.view()) == 0 {
+            let _ = removeDirAll(tmpDir.view())
+            return false
+        }
+        objPaths.push(move partPath)
+    }
+
+    var cmd = Command.new(clangPath)
+    for i in 0..objPaths.len() {
+        cmd.arg(objPaths.at(i).view())
+    }
+    for i in 0..linkArgs.len() {
+        cmd.arg(linkArgs.at(i).view())
+    }
+    var ok = false
+    match cmd.output() {
+        Ok(res) => {
+            ok = res.status.code == 0 && res.status.signal.isNone()
+        }
+        Err(_) => {
+            ok = false
+        }
+    }
+    let _ = removeDirAll(tmpDir.view())
+    return ok
+}
+
+// ============================================================================
+// Public Build Snapshot Probe & Publish
+// ============================================================================
+
+pub fun probeBuildSnapshot(
+    cacheDir: Text,
+    options: CliOptions,
+    manifest: Manifest,
+    rawInputs: Vec<String>,
+    output: Text,
+) -> BuildSnapshotProbe {
+    if cacheDir.len() == 0 {
+        return BuildSnapshotProbe {
+            hit: false,
+            relinked: false,
+            relinkFailed: false,
+            token: String.empty(),
+            reason: String.empty(),
+            bytesRead: 0,
+            bytesWritten: 0,
+            inputsHashed: 0,
+        }
+    }
+    let kind = options.emitKind.view()
+    let clangPath = if kind == "llvm-ir" { String.empty() } else { resolveClangPath(options) }
+    let runtimePath = if kind == "bin" {
+        resolveRuntimeLibrary(manifest.target.profile, options.programPath.view())
+    } else {
+        String.empty()
+    }
+    let compDig = cachedToolContentDigest(cacheDir, options.programPath.view())
+    let clangDig = if clangPath.len() > 0 {
+        cachedToolContentDigest(cacheDir, clangPath.view())
+    } else {
+        String.empty()
+    }
+    let runtimeDig = if runtimePath.len() > 0 {
+        cachedToolContentDigest(cacheDir, runtimePath.view())
+    } else {
+        String.empty()
+    }
+    let target = manifest.target.triple.view()
+    let mode = buildModeTag(options, manifest)
+    let envId = computeEnvIdentity(
+        snapKindBuild,
+        target,
+        mode.view(),
+        compDig.view(),
+        clangPath.view(),
+        clangDig.view(),
+        runtimePath.view(),
+        runtimeDig.view(),
+    )
+    let inputs = hashAllSnapshotInputs(rawInputs)
+    let (wsKey, snapPath) = buildSnapshotKeyAndPath(cacheDir, output)
+    let reqKey = computeRequestKey(wsKey.view(), envId.view(), inputs)
+    let inputCount = inputs.len()
+
+    var bytesRead: USize = 0
+    var priorOpt: Option<SnapshotRecord> = None
+    var loadReason = String.from("receipt-missing")
+    match readBytes(snapPath.view()) {
+        Ok(buf) => {
+            bytesRead += buf.len()
+            match decodeSnapshotRecord(move buf) {
+                Some(rec) => {
+                    if rec.kind == snapKindBuild {
+                        priorOpt = Some(move rec)
+                    } else {
+                        loadReason = String.from("receipt-corrupt")
+                    }
+                }
+                None => {
+                    loadReason = String.from("receipt-corrupt")
+                }
+            }
+        }
+        Err(_) => {}
+    }
+
+    var prior = match move priorOpt {
+        Some(p) => move p
+        None => {
+            return BuildSnapshotProbe {
+                hit: false,
+                relinked: false,
+                relinkFailed: false,
+                token: move reqKey,
+                reason: move loadReason,
+                bytesRead: bytesRead,
+                bytesWritten: 0,
+                inputsHashed: inputCount,
+            }
+        }
+    }
+
+    if prior.requestKey.view() == reqKey.view() {
+        // Check output file with lstat semantics (never trust or overwrite symlinks).
+        var isSymlink = false
+        var isRegular = false
+        var existsOnDisk = false
+        match metadata(output) {
+            Ok(info) => {
+                existsOnDisk = true
+                if info.kind == FileKind.Symlink {
+                    isSymlink = true
+                } else if info.kind == FileKind.File {
+                    isRegular = true
+                }
+            }
+            Err(_) => {}
+        }
+        if isSymlink {
+            return BuildSnapshotProbe {
+                hit: false,
+                relinked: false,
+                relinkFailed: false,
+                token: move reqKey,
+                reason: String.from("output-symlink"),
+                bytesRead: bytesRead,
+                bytesWritten: 0,
+                inputsHashed: inputCount,
+            }
+        }
+        if isRegular {
+            match readBytes(output) {
+                Ok(outBuf) => {
+                    let curOutDig = hash256ToHex(fastDigestBytes(outBuf.view()))
+                    if curOutDig.view() == prior.outputDigest.view() {
+                        return BuildSnapshotProbe {
+                            hit: true,
+                            relinked: false,
+                            relinkFailed: false,
+                            token: String.from("hit"),
+                            reason: String.empty(),
+                            bytesRead: bytesRead,
+                            bytesWritten: 0,
+                            inputsHashed: inputCount,
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        // Output missing or modified: attempt pure-Zeno relink from verified link plan + objects.
+        let canRelink = mode.view().startsWith("dev-") && mode.view().endsWith("-bin") && !isSymlink
+        if canRelink && prior.linkPlanDigest.len() == 64 {
+            let lpPath = linkPlanPath(cacheDir, reqKey.view())
+            match readBytes(lpPath.view()) {
+                Ok(planBuf) => {
+                    bytesRead += planBuf.len()
+                    let actualPlanDig = hash256ToHex(fastDigestBytes(planBuf.view()))
+                    if actualPlanDig.view() == prior.linkPlanDigest.view() {
+                        if relinkFromLinkPlan(
+                            cacheDir,
+                            reqKey.view(),
+                            planBuf.view(),
+                            clangPath.view(),
+                            target,
+                            manifest.target.profile,
+                            runtimePath.view(),
+                            output,
+                        ) {
+                            // Update stored outputDigest after successful relink.
+                            var bytesWritten: USize = 0
+                            match readBytes(output) {
+                                Ok(newOut) => {
+                                    prior.outputDigest = hash256ToHex(fastDigestBytes(newOut.view()))
+                                    let encoded = encodeSnapshotRecord(prior)
+                                    bytesWritten = writeBytesAtomicSafe(snapPath.view(), encoded.view())
+                                }
+                                Err(_) => {}
+                            }
+                            return BuildSnapshotProbe {
+                                hit: false,
+                                relinked: true,
+                                relinkFailed: false,
+                                token: String.from("relinked"),
+                                reason: String.empty(),
+                                bytesRead: bytesRead,
+                                bytesWritten: bytesWritten,
+                                inputsHashed: inputCount,
+                            }
+                        }
+                        return BuildSnapshotProbe {
+                            hit: false,
+                            relinked: false,
+                            relinkFailed: true,
+                            token: move reqKey,
+                            reason: String.from("relink-failed"),
+                            bytesRead: bytesRead,
+                            bytesWritten: 0,
+                            inputsHashed: inputCount,
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            return BuildSnapshotProbe {
+                hit: false,
+                relinked: false,
+                relinkFailed: true,
+                token: move reqKey,
+                reason: String.from("relink-failed"),
+                bytesRead: bytesRead,
+                bytesWritten: 0,
+                inputsHashed: inputCount,
+            }
+        }
+        let problem: Text = if !existsOnDisk {
+            "output-missing"
+        } else if !isRegular {
+            "output-unreadable"
+        } else {
+            "output-modified"
+        }
+        return BuildSnapshotProbe {
+            hit: false,
+            relinked: false,
+            relinkFailed: false,
+            token: move reqKey,
+            reason: String.from(problem),
+            bytesRead: bytesRead,
+            bytesWritten: 0,
+            inputsHashed: inputCount,
+        }
+    }
+
+    let reason = explainBuildMismatch(
+        prior,
+        inputs,
+        envId.view(),
+        target,
+        mode.view(),
+        compDig.view(),
+        clangPath.view(),
+        clangDig.view(),
+        runtimePath.view(),
+        runtimeDig.view(),
+    )
+    return BuildSnapshotProbe {
+        hit: false,
+        relinked: false,
+        relinkFailed: false,
+        token: move reqKey,
+        reason: move reason,
+        bytesRead: bytesRead,
+        bytesWritten: 0,
+        inputsHashed: inputCount,
+    }
+}
+
+pub fun publishBuildSnapshot(
+    cacheDir: Text,
+    options: CliOptions,
+    manifest: Manifest,
+    rawInputs: Vec<String>,
+    output: Text,
+    expectedToken: Text,
+    triggerAutoPrune: Bool,
+) -> USize {
+    if cacheDir.len() == 0 || expectedToken.len() != 64 {
+        return 0
+    }
+    var outMtime: U64 = 0
+    match metadata(output) {
+        Ok(info) => {
+            if info.kind != FileKind.File {
+                return 0
+            }
+            outMtime = info.modifiedUnixSecs
+        }
+        Err(_) => return 0
+    }
+    let outBytes = match readBytes(output) {
+        Ok(b) => move b
+        Err(_) => return 0
+    }
+    let outDig = hash256ToHex(fastDigestBytes(outBytes.view()))
+
+    let kind = options.emitKind.view()
+    let clangPath = if kind == "llvm-ir" { String.empty() } else { resolveClangPath(options) }
+    let runtimePath = if kind == "bin" {
+        resolveRuntimeLibrary(manifest.target.profile, options.programPath.view())
+    } else {
+        String.empty()
+    }
+    let compDig = cachedToolContentDigest(cacheDir, options.programPath.view())
+    let clangDig = if clangPath.len() > 0 {
+        cachedToolContentDigest(cacheDir, clangPath.view())
+    } else {
+        String.empty()
+    }
+    let runtimeDig = if runtimePath.len() > 0 {
+        cachedToolContentDigest(cacheDir, runtimePath.view())
+    } else {
+        String.empty()
+    }
+    let target = manifest.target.triple.view()
+    let mode = buildModeTag(options, manifest)
+    let envId = computeEnvIdentity(
+        snapKindBuild,
+        target,
+        mode.view(),
+        compDig.view(),
+        clangPath.view(),
+        clangDig.view(),
+        runtimePath.view(),
+        runtimeDig.view(),
+    )
+    let inputs = hashAllSnapshotInputs(rawInputs)
+    let (wsKey, snapPath) = buildSnapshotKeyAndPath(cacheDir, output)
+    let reqKey = computeRequestKey(wsKey.view(), envId.view(), inputs)
+    if reqKey.view() != expectedToken {
+        // Inputs mutated concurrently during build: refuse to publish stale snapshot.
+        return 0
+    }
+
+    var planDig = String.empty()
+    let lpPath = linkPlanPath(cacheDir, reqKey.view())
+    match readBytes(lpPath.view()) {
+        Ok(pb) => {
+            planDig = hash256ToHex(fastDigestBytes(pb.view()))
+        }
+        Err(_) => {}
+    }
+
+    let rec = SnapshotRecord {
+        kind: snapKindBuild,
+        requestKey: move reqKey,
+        envIdentity: move envId,
+        target: String.from(target),
+        mode: move mode,
+        compilerDigest: move compDig,
+        clangPath: move clangPath,
+        clangDigest: move clangDig,
+        runtimePath: move runtimePath,
+        runtimeDigest: move runtimeDig,
+        outputDigest: move outDig,
+        linkPlanDigest: move planDig,
+        queryIndexPath: String.empty(),
+        queryIndexHash128: String.empty(),
+        cachedBodyCount: 0,
+        uncacheableCount: 0,
+        cachedInstCount: 0,
+        inputs: move inputs,
+    }
+    let encoded = encodeSnapshotRecord(rec)
+    let written = writeBytesAtomicSafe(snapPath.view(), encoded.view())
+    if triggerAutoPrune && outMtime > 0 {
+        maybeAutoPruneCache(cacheDir, outMtime)
+    }
+    return written
+}
+
+// ============================================================================
+// Public Check Snapshot Probe & Publish (zero-change `check --changed` fast path)
+// ============================================================================
+
+pub fun probeCheckSnapshot(
+    cacheDir: Text,
+    options: CliOptions,
+    manifest: Manifest,
+    rawInputs: Vec<String>,
+) -> CheckSnapshotProbe {
+    if cacheDir.len() == 0 || options.hasOverlay || options.hasEdits {
+        return CheckSnapshotProbe {
+            hit: false,
+            filesDiscovered: 0,
+            cachedBodyCount: 0,
+            uncacheableCount: 0,
+            cachedInstCount: 0,
+            bytesRead: 0,
+        }
+    }
+    let (wsKey, snapPath) = checkSnapshotKeyAndPath(cacheDir, options.input.view())
+    var bytesRead: USize = 0
+    var priorOpt: Option<SnapshotRecord> = None
+    match readBytes(snapPath.view()) {
+        Ok(buf) => {
+            bytesRead += buf.len()
+            match decodeSnapshotRecord(move buf) {
+                Some(rec) => {
+                    if rec.kind == snapKindCheck {
+                        priorOpt = Some(move rec)
+                    }
+                }
+                None => {}
+            }
+        }
+        Err(_) => {}
+    }
+    let prior = match move priorOpt {
+        Some(rec) => move rec
+        None => {
+            return CheckSnapshotProbe {
+                hit: false,
+                filesDiscovered: 0,
+                cachedBodyCount: 0,
+                uncacheableCount: 0,
+                cachedInstCount: 0,
+                bytesRead: bytesRead,
+            }
+        }
+    }
+    let compDig = cachedToolContentDigest(cacheDir, options.programPath.view())
+    let target = manifest.target.triple.view()
+    var mode = String.from("check-")
+    mode.push(profileTagSnap(manifest.target.profile))
+    let envId = computeEnvIdentity(
+        snapKindCheck,
+        target,
+        mode.view(),
+        compDig.view(),
+        "",
+        "",
+        "",
+        "",
+    )
+    let inputs = hashAllSnapshotInputs(rawInputs)
+    let reqKey = computeRequestKey(wsKey.view(), envId.view(), inputs)
+    if prior.requestKey.view() != reqKey.view() {
+        return CheckSnapshotProbe {
+            hit: false,
+            filesDiscovered: inputs.len(),
+            cachedBodyCount: 0,
+            uncacheableCount: 0,
+            cachedInstCount: 0,
+            bytesRead: bytesRead,
+        }
+    }
+    // Verify the referenced root `.qidx` still exists and matches its hash (catches corruption/deletion).
+    if prior.queryIndexPath.len() > 0 && prior.queryIndexHash128.len() == 32 {
+        match readBytes(prior.queryIndexPath.view()) {
+            Ok(qBuf) => {
+                bytesRead += qBuf.len()
+                if fastHash128Hex(qBuf.view()).view() != prior.queryIndexHash128.view() {
+                    return CheckSnapshotProbe {
+                        hit: false,
+                        filesDiscovered: inputs.len(),
+                        cachedBodyCount: 0,
+                        uncacheableCount: 0,
+                        cachedInstCount: 0,
+                        bytesRead: bytesRead,
+                    }
+                }
+            }
+            Err(_) => {
+                return CheckSnapshotProbe {
+                    hit: false,
+                    filesDiscovered: inputs.len(),
+                    cachedBodyCount: 0,
+                    uncacheableCount: 0,
+                    cachedInstCount: 0,
+                    bytesRead: bytesRead,
+                }
+            }
+        }
+    }
+    return CheckSnapshotProbe {
+        hit: true,
+        filesDiscovered: inputs.len(),
+        cachedBodyCount: prior.cachedBodyCount,
+        uncacheableCount: prior.uncacheableCount,
+        cachedInstCount: prior.cachedInstCount,
+        bytesRead: bytesRead,
+    }
+}
+
+pub fun publishCheckSnapshot(
+    cacheDir: Text,
+    options: CliOptions,
+    manifest: Manifest,
+    rawInputs: Vec<String>,
+    queryIndexPath: Text,
+    cachedBodyCount: USize,
+    uncacheableCount: USize,
+    cachedInstCount: USize,
+) -> USize {
+    if cacheDir.len() == 0 || options.hasOverlay || options.hasEdits {
+        return 0
+    }
+    var qHash128 = String.empty()
+    if queryIndexPath.len() > 0 {
+        match readBytes(queryIndexPath) {
+            Ok(qBuf) => {
+                qHash128 = fastHash128Hex(qBuf.view())
+            }
+            Err(_) => {}
+        }
+    }
+    let compDig = cachedToolContentDigest(cacheDir, options.programPath.view())
+    let target = manifest.target.triple.view()
+    var mode = String.from("check-")
+    mode.push(profileTagSnap(manifest.target.profile))
+    let envId = computeEnvIdentity(
+        snapKindCheck,
+        target,
+        mode.view(),
+        compDig.view(),
+        "",
+        "",
+        "",
+        "",
+    )
+    let inputs = hashAllSnapshotInputs(rawInputs)
+    let (wsKey, snapPath) = checkSnapshotKeyAndPath(cacheDir, options.input.view())
+    let reqKey = computeRequestKey(wsKey.view(), envId.view(), inputs)
+    let rec = SnapshotRecord {
+        kind: snapKindCheck,
+        requestKey: move reqKey,
+        envIdentity: move envId,
+        target: String.from(target),
+        mode: move mode,
+        compilerDigest: move compDig,
+        clangPath: String.empty(),
+        clangDigest: String.empty(),
+        runtimePath: String.empty(),
+        runtimeDigest: String.empty(),
+        outputDigest: String.empty(),
+        linkPlanDigest: String.empty(),
+        queryIndexPath: String.from(queryIndexPath),
+        queryIndexHash128: move qHash128,
+        cachedBodyCount: cachedBodyCount,
+        uncacheableCount: uncacheableCount,
+        cachedInstCount: cachedInstCount,
+        inputs: move inputs,
+    }
+    let encoded = encodeSnapshotRecord(rec)
+    return writeBytesAtomicSafe(snapPath.view(), encoded.view())
+}
+
+example snapshotBinaryRoundTripAndCorruption {
+    var inputs = Vec::<SnapshotInputEntry>.withCapacity(2)
+    inputs.push(SnapshotInputEntry {
+        path: String.from("src/a.zn"),
+        present: true,
+        hash128: String.from("0123456789abcdef0123456789abcdef"),
+    })
+    inputs.push(SnapshotInputEntry {
+        path: String.from("src/b.zn"),
+        present: false,
+        hash128: String.empty(),
+    })
+    let rec = SnapshotRecord {
+        kind: snapKindCheck,
+        requestKey: String.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        envIdentity: String.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        target: String.from("arm64-apple-darwin"),
+        mode: String.from("check-hosted"),
+        compilerDigest: String.from("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+        clangPath: String.empty(),
+        clangDigest: String.empty(),
+        runtimePath: String.empty(),
+        runtimeDigest: String.empty(),
+        outputDigest: String.empty(),
+        linkPlanDigest: String.empty(),
+        queryIndexPath: String.from("/tmp/c/query-index/abc.qidx"),
+        queryIndexHash128: String.from("dddddddddddddddddddddddddddddddd"),
+        cachedBodyCount: 512,
+        uncacheableCount: 1,
+        cachedInstCount: 120,
+        inputs: move inputs,
+    }
+    let encoded = encodeSnapshotRecord(rec)
+    var tampered = Buffer.withCapacity(encoded.len())
+    for i in 0..encoded.len() {
+        tampered.push(encoded.at(i))
+    }
+    let last = tampered.len() - 1
+    let _ = tampered.replaceAt(last, tampered.at(last) ^ 1)
+    match decodeSnapshotRecord(move tampered) {
+        Some(_) => { expect false }
+        None => {}
+    }
+    match decodeSnapshotRecord(move encoded) {
+        Some(dec) => {
+            expect dec.kind == snapKindCheck
+            expect dec.cachedBodyCount == 512
+            expect dec.uncacheableCount == 1
+            expect dec.cachedInstCount == 120
+            expect dec.inputs.len() == 2
+            expect dec.inputs.at(0).path.view() == "src/a.zn"
+            expect dec.inputs.at(0).present
+            expect !dec.inputs.at(1).present
+        }
+        None => { expect false }
+    }
+}

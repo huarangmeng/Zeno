@@ -1,0 +1,699 @@
+//! Sharded binary disk cache directory topology, immutable content-addressed
+//! chunk storage, tool-digest metadata cache, and cache hygiene/pruning.
+//!
+//! Layout under `<cacheRoot>`:
+//!   snapshots/
+//!   package-summaries/
+//!   module-summaries/
+//!   file-index/
+//!   query-index/
+//!   query-data/
+//!   dependency-index/
+//!   objects/
+//!   links/
+
+use std.env
+use std.fs.{
+    FileKind, canonicalize, createDirAll, exists, metadata, readBytes, readDir, removeFile,
+    writeAtomic, writeBytes,
+}
+use zeno.cache.codec.{BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk}
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.stableId.{
+    Hash128, Hash256, fastDigestBytes, fastDigestTwoParts, hash128ToHex, hash256ToHex,
+    stableHashU64,
+}
+
+const toolCacheMagic: Text = "ZTL2"
+const toolCacheVersion: U16 = 1
+
+// ============================================================================
+// Canonical 9-directory cache topology helpers
+// ============================================================================
+
+pub fun snapshotsDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "snapshots")
+}
+
+pub fun packageSummariesDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "package-summaries")
+}
+
+pub fun moduleSummariesDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "module-summaries")
+}
+
+pub fun fileIndexDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "file-index")
+}
+
+pub fun queryIndexDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "query-index")
+}
+
+pub fun queryDataDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "query-data")
+}
+
+pub fun dependencyIndexDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "dependency-index")
+}
+
+pub fun objectsDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "objects")
+}
+
+pub fun linksDir(cacheRoot: Text) -> String {
+    return pathJoin(cacheRoot, "links")
+}
+
+pub fun ensureParentDir(path: Text) {
+    var lastSlash = path.len()
+    for i in 0..path.len() {
+        if path.byteAt(i) == 47 {
+            lastSlash = i
+        }
+    }
+    if lastSlash < path.len() && lastSlash > 0 {
+        let _ = createDirAll(path.slice(0, lastSlash))
+    }
+}
+
+/// Returns `<baseDir>/<subDir>/<h0h1>/<hexHash>.<ext>` (256-way fanout avoids flat mega-dirs).
+pub fun shardedBlobPath(baseDir: Text, subDir: Text, hexHash: Text, ext: Text) -> String {
+    let dir1 = if subDir.len() > 0 { pathJoin(baseDir, subDir) } else { String.from(baseDir) }
+    let prefix: Text = if hexHash.len() >= 2 { hexHash.slice(0, 2) } else { "00" }
+    let dir2 = pathJoin(dir1.view(), prefix)
+    var fileName = String.withCapacity(hexHash.len() + ext.len() + 2)
+    fileName.push(hexHash)
+    if ext.len() > 0 {
+        fileName.push(".")
+        fileName.push(ext)
+    }
+    return pathJoin(dir2.view(), fileName.view())
+}
+
+pub fun writeBytesAtomicSafe(path: Text, data: Bytes) -> USize {
+    if path.len() == 0 || data.len() == 0 {
+        return 0
+    }
+    ensureParentDir(path)
+    match writeAtomic(path, data) {
+        Ok(_) => return data.len()
+        Err(_) => return 0
+    }
+}
+
+pub struct StoredChunk {
+    pub chunkHex: String
+    pub bytesWritten: USize
+    pub reusedExisting: Bool
+}
+
+/// Persists an immutable content-addressed chunk under `<baseDir>/<subDir>/<h0h1>/<hash32>.<ext>`.
+/// If an existing immutable blob with matching length already exists on disk, skips the write
+/// (0 bytes written) for maximum deduplication and minimal write amplification.
+pub fun putImmutableChunk(
+    baseDir: Text,
+    subDir: Text,
+    ext: Text,
+    data: Bytes,
+) -> Option<StoredChunk> {
+    if baseDir.len() == 0 || data.len() == 0 {
+        return None
+    }
+    let fullHash = fastDigestBytes(data)
+    let hex = hash128ToHex(Hash128 { lo: fullHash.w0, hi: fullHash.w1 })
+    let path = shardedBlobPath(baseDir, subDir, hex.view(), ext)
+    match metadata(path.view()) {
+        Ok(info) => {
+            if info.kind == FileKind.File && info.size == (data.len() as U64) {
+                return Some(StoredChunk {
+                    chunkHex: move hex,
+                    bytesWritten: 0,
+                    reusedExisting: true,
+                })
+            }
+        }
+        Err(_) => {}
+    }
+    let written = writeBytesAtomicSafe(path.view(), data)
+    if written == 0 {
+        return None
+    }
+    return Some(StoredChunk {
+        chunkHex: move hex,
+        bytesWritten: written,
+        reusedExisting: false,
+    })
+}
+
+pub fun readImmutableChunkBytes(
+    baseDir: Text,
+    subDir: Text,
+    hexHash: Text,
+    ext: Text,
+) -> Option<Buffer> {
+    if baseDir.len() == 0 || hexHash.len() < 4 {
+        return None
+    }
+    let path = shardedBlobPath(baseDir, subDir, hexHash, ext)
+    match readBytes(path.view()) {
+        Ok(buf) => return Some(move buf)
+        Err(_) => return None
+    }
+}
+
+// ============================================================================
+// Adaptive power-of-2 sharding (~16-24 modules per chunk; never 1 file/function)
+// ============================================================================
+
+pub fun computeShardCount(itemCount: USize, targetPerShard: USize, maxShards: USize) -> USize {
+    let per: USize = if targetPerShard == 0 { 20 } else { targetPerShard }
+    if itemCount <= per {
+        return 1
+    }
+    let desired = (itemCount + per - 1) / per
+    var p: USize = 1
+    while p < desired && p < maxShards {
+        p = p * 2
+    }
+    return p
+}
+
+pub fun shardBucketForKey(key: Text, shardCount: USize) -> USize {
+    if shardCount <= 1 {
+        return 0
+    }
+    return (stableHashU64(key) as USize) & (shardCount - 1)
+}
+
+// ============================================================================
+// Fast Tool Binary Content Digest Cache (<cache>/snapshots/tools.zbin)
+// ============================================================================
+
+struct ToolDigestEntry {
+    path: String
+    size: U64
+    mtime: U64
+    digestHex: String
+}
+
+fun loadToolDigestEntries(cacheRoot: Text) -> Vec<ToolDigestEntry> {
+    var out = Vec::<ToolDigestEntry>.withCapacity(8)
+    if cacheRoot.len() == 0 {
+        return move out
+    }
+    let path = pathJoin(snapshotsDir(cacheRoot).view(), "tools.zbin")
+    let raw = match readBytes(path.view()) {
+        Ok(b) => move b
+        Err(_) => return move out
+    }
+    let frame = match openAuthenticatedChunk(move raw, toolCacheMagic, toolCacheVersion) {
+        Some(f) => move f
+        None => return move out
+    }
+    var r = move frame.reader
+    let sp = match StrPool.readFrom(mut r) {
+        Some(v) => move v
+        None => return move out
+    }
+    let count = r.readUsize()
+    if !r.ok() || count > 1024 {
+        return move out
+    }
+    for _ in 0..count {
+        let pId = r.readU32()
+        let sz = r.readU64()
+        let mt = r.readU64()
+        let dig = r.readDigestText()
+        if !r.ok() {
+            return Vec::<ToolDigestEntry>.withCapacity(0)
+        }
+        out.push(ToolDigestEntry {
+            path: sp.stringAt(pId),
+            size: sz,
+            mtime: mt,
+            digestHex: move dig,
+        })
+    }
+    return move out
+}
+
+fun saveToolDigestEntries(cacheRoot: Text, entries: Vec<ToolDigestEntry>) {
+    if cacheRoot.len() == 0 || entries.len() == 0 {
+        return
+    }
+    var spb = StrPoolBuilder.new(entries.len() + 2)
+    var pathIds = Vec::<U32>.withCapacity(entries.len())
+    for i in 0..entries.len() {
+        pathIds.push(spb.intern(entries.at(i).path.view()))
+    }
+    var w = BinWriter.new(entries.len() * 64 + 64)
+    spb.writeTo(mut w)
+    w.writeUsize(entries.len())
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        w.writeU32(pathIds.at(i))
+        w.writeU64(e.size)
+        w.writeU64(e.mtime)
+        w.writeDigestText(e.digestHex.view())
+    }
+    let frame = (move w).finishChunk(toolCacheMagic, toolCacheVersion, 0, U32.truncate(entries.len() as U64))
+    let path = pathJoin(snapshotsDir(cacheRoot).view(), "tools.zbin")
+    let _ = writeBytesAtomicSafe(path.view(), frame.view())
+}
+
+/// Resolves an executable path (either explicit path or bare command name via `PATH`)
+/// and canonicalizes symlinks so tool digests operate on the underlying binary file.
+pub fun resolveExecutableOnPath(name: Text) -> String {
+    if name.len() == 0 {
+        return String.empty()
+    }
+    if name.contains("/") {
+        match canonicalize(name) {
+            Ok(p) => return String.from(p.asText())
+            Err(_) => return String.from(name)
+        }
+    }
+    match env.var("PATH") {
+        Some(pathEnv) => {
+            for dir in pathEnv.view().split(":") {
+                if dir.len() == 0 {
+                    continue
+                }
+                let candidate = pathJoin(dir, name)
+                if exists(candidate.view()) {
+                    match canonicalize(candidate.view()) {
+                        Ok(p) => return String.from(p.asText())
+                        Err(_) => return move candidate
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    return String.from(name)
+}
+
+/// Returns a content-based 256-bit digest for a tool binary (`zeno`, `clang`, `libzeno-runtime.a`),
+/// cached by `(canonicalPath, size, modifiedUnixSecs)` in `<cache>/snapshots/tools.zbin`.
+/// Two copies of an identical binary at different paths resolve to the SAME content digest,
+/// enabling full cross-worktree and seed-vs-dev cache hits without re-reading 30+ MB per run.
+pub fun cachedToolContentDigest(cacheRoot: Text, toolPath: Text) -> String {
+    if toolPath.len() == 0 {
+        return String.empty()
+    }
+    let resolved = resolveExecutableOnPath(toolPath)
+    if resolved.len() == 0 {
+        return String.empty()
+    }
+    let info = match metadata(resolved.view()) {
+        Ok(m) => m
+        Err(_) => return String.empty()
+    }
+    if info.kind != FileKind.File {
+        return String.empty()
+    }
+    var entries = loadToolDigestEntries(cacheRoot)
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        if e.path.view() == resolved.view() && e.size == info.size && e.mtime == info.modifiedUnixSecs &&
+            e.digestHex.len() == 64 {
+            return String.from(e.digestHex.view())
+        }
+    }
+    let bytes = match readBytes(resolved.view()) {
+        Ok(b) => move b
+        Err(_) => return String.empty()
+    }
+    let dig = hash256ToHex(fastDigestBytes(bytes.view()))
+    var updated = false
+    for i in 0..entries.len() {
+        if entries.at(i).path.view() == resolved.view() {
+            let _ = entries.replaceAt(i, ToolDigestEntry {
+                path: String.from(resolved.view()),
+                size: info.size,
+                mtime: info.modifiedUnixSecs,
+                digestHex: String.from(dig.view()),
+            })
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        if entries.len() >= 128 {
+            let _ = entries.removeAt(0)
+        }
+        entries.push(ToolDigestEntry {
+            path: move resolved,
+            size: info.size,
+            mtime: info.modifiedUnixSecs,
+            digestHex: String.from(dig.view()),
+        })
+    }
+    saveToolDigestEntries(cacheRoot, entries)
+    return move dig
+}
+
+// ============================================================================
+// Sharded Object Blobs (`objects/<h2>/<key64>.zobj`, ZOB2) & Link Plans
+// ============================================================================
+
+pub fun isValidHex64(key: Text) -> Bool {
+    if key.len() != 64 {
+        return false
+    }
+    var i: USize = 0
+    while i < 64 {
+        let b = key.byteAt(i)
+        let isHex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !isHex {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Returns `<cache>/objects/<h0h1>/<key64>.zobj`.
+pub fun objectBlobPath(cacheRoot: Text, key64: Text) -> String {
+    return shardedBlobPath(objectsDir(cacheRoot).view(), "", key64, "zobj")
+}
+
+/// Returns `<cache>/links/<req64>.zlnk`.
+pub fun linkPlanPath(cacheRoot: Text, req64: Text) -> String {
+    var name = String.withCapacity(req64.len() + 5)
+    name.push(req64)
+    name.push(".zlnk")
+    return pathJoin(linksDir(cacheRoot).view(), name.view())
+}
+
+fun readLeU64At(bytes: Bytes, off: USize) -> U64 {
+    return (bytes.at(off) as U64)
+        | ((bytes.at(off + 1) as U64) << 8)
+        | ((bytes.at(off + 2) as U64) << 16)
+        | ((bytes.at(off + 3) as U64) << 24)
+        | ((bytes.at(off + 4) as U64) << 32)
+        | ((bytes.at(off + 5) as U64) << 40)
+        | ((bytes.at(off + 6) as U64) << 48)
+        | ((bytes.at(off + 7) as U64) << 56)
+}
+
+fun verifyObjectBlobBytes(key64: Text, blob: Bytes) -> Bool {
+    // Format: "ZOB2" (4B) + payloadLen (8B LE) + Hash256(w0..w3, 32B LE) + raw `.o` payload.
+    if blob.len() <= 44 {
+        return false
+    }
+    if blob.at(0) != 90 || blob.at(1) != 79 || blob.at(2) != 66 || blob.at(3) != 50 {
+        return false
+    }
+    let payloadLen = readLeU64At(blob, 4)
+    if payloadLen == 0 || payloadLen != ((blob.len() - 44) as U64) {
+        return false
+    }
+    let expW0 = readLeU64At(blob, 12)
+    let expW1 = readLeU64At(blob, 20)
+    let expW2 = readLeU64At(blob, 28)
+    let expW3 = readLeU64At(blob, 36)
+    let payload = blob.slice(44, blob.len())
+    let actual = fastDigestTwoParts(key64.asBytes(), payload)
+    return actual.w0 == expW0 && actual.w1 == expW1 && actual.w2 == expW2 && actual.w3 == expW3
+}
+
+/// Authenticates `<cache>/objects/<h0h1>/<key64>.zobj` completely in pure Zeno (0 Python startup).
+pub fun verifyObjectBlob(cacheRoot: Text, key64: Text) -> Bool {
+    if cacheRoot.len() == 0 || !isValidHex64(key64) {
+        return false
+    }
+    let path = objectBlobPath(cacheRoot, key64)
+    match readBytes(path.view()) {
+        Ok(buf) => return verifyObjectBlobBytes(key64, buf.view())
+        Err(_) => return false
+    }
+}
+
+/// Authenticates and extracts an object blob from `objects/` to `destObjPath`; returns bytes read (0 on error).
+pub fun restoreObjectBlob(cacheRoot: Text, key64: Text, destObjPath: Text) -> USize {
+    if cacheRoot.len() == 0 || !isValidHex64(key64) || destObjPath.len() == 0 {
+        return 0
+    }
+    let path = objectBlobPath(cacheRoot, key64)
+    let buf = match readBytes(path.view()) {
+        Ok(b) => move b
+        Err(_) => return 0
+    }
+    if !verifyObjectBlobBytes(key64, buf.view()) {
+        return 0
+    }
+    let payload = buf.view().slice(44, buf.len())
+    match writeBytes(destObjPath, payload) {
+        Ok(_) => return buf.len()
+        Err(_) => return 0
+    }
+}
+
+// ============================================================================
+// Cache Directory Inspection & LRU Quota Pruning
+// ============================================================================
+
+pub struct CacheDirSummary {
+    pub name: String
+    pub files: USize
+    pub bytes: U64
+}
+
+pub struct CacheDiskReport {
+    pub dirs: Vec<CacheDirSummary>
+    pub totalFiles: USize
+    pub totalBytes: U64
+}
+
+struct PruneCandidate {
+    path: String
+    size: U64
+    mtime: U64
+}
+
+fun walkDirStats(dirPath: Text, depth: USize, mut files: USize, mut totalBytes: U64) {
+    if depth > 6 {
+        return
+    }
+    match readDir(dirPath) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                let entry = entries.at(i)
+                if entry.kind == FileKind.Directory {
+                    walkDirStats(entry.path.asText(), depth + 1, mut files, mut totalBytes)
+                } else if entry.kind == FileKind.File {
+                    files += 1
+                    match metadata(entry.path.asText()) {
+                        Ok(info) => {
+                            totalBytes = totalBytes +% info.size
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fun collectPruneCandidates(dirPath: Text, depth: USize, mut out: Vec<PruneCandidate>) {
+    if depth > 6 {
+        return
+    }
+    match readDir(dirPath) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                let entry = entries.at(i)
+                if entry.kind == FileKind.Directory {
+                    collectPruneCandidates(entry.path.asText(), depth + 1, mut out)
+                } else if entry.kind == FileKind.File {
+                    match metadata(entry.path.asText()) {
+                        Ok(info) => {
+                            out.push(PruneCandidate {
+                                path: String.from(entry.path.asText()),
+                                size: info.size,
+                                mtime: info.modifiedUnixSecs,
+                            })
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fun sortCandidatesOldestFirst(mut items: Vec<PruneCandidate>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j).mtime < items.at(j - 1).mtime {
+            items.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fun inspectCacheDisk(cacheRoot: Text) -> CacheDiskReport {
+    let names: Array<Text, 10> = [
+        "snapshots",
+        "package-summaries",
+        "module-summaries",
+        "file-index",
+        "query-index",
+        "query-data",
+        "dependency-index",
+        "objects",
+        "links",
+        "stats-v1",
+    ]
+    var dirs = Vec::<CacheDirSummary>.withCapacity(10)
+    var totalFiles: USize = 0
+    var totalBytes: U64 = 0
+    for i in 0..names.len() {
+        let sub = pathJoin(cacheRoot, names[i])
+        var f: USize = 0
+        var b: U64 = 0
+        if exists(sub.view()) {
+            walkDirStats(sub.view(), 0, mut f, mut b)
+        }
+        totalFiles += f
+        totalBytes = totalBytes +% b
+        dirs.push(CacheDirSummary {
+            name: String.from(names[i]),
+            files: f,
+            bytes: b,
+        })
+    }
+    return CacheDiskReport {
+        dirs: move dirs,
+        totalFiles: totalFiles,
+        totalBytes: totalBytes,
+    }
+}
+
+pub copy struct PruneResult {
+    pub removedFiles: USize
+    pub removedBytes: U64
+    pub remainingBytes: U64
+}
+
+/// Evicts oldest files in `targetDir` until total size is at or below `maxBytes`,
+/// sparing files newer than `minAgeCutoffUnix` (grace window prevents racing active readers).
+pub fun pruneDirToBudget(
+    targetDir: Text,
+    maxBytes: U64,
+    minAgeCutoffUnix: U64,
+) -> PruneResult {
+    if !exists(targetDir) {
+        return PruneResult { removedFiles: 0, removedBytes: 0, remainingBytes: 0 }
+    }
+    var items = Vec::<PruneCandidate>.withCapacity(64)
+    collectPruneCandidates(targetDir, 0, mut items)
+    var total: U64 = 0
+    for i in 0..items.len() {
+        total = total +% items.at(i).size
+    }
+    if total <= maxBytes {
+        return PruneResult { removedFiles: 0, removedBytes: 0, remainingBytes: total }
+    }
+    sortCandidatesOldestFirst(mut items)
+    var removedFiles: USize = 0
+    var removedBytes: U64 = 0
+    for i in 0..items.len() {
+        if total <= maxBytes {
+            break
+        }
+        let item = items.at(i)
+        if minAgeCutoffUnix > 0 && item.mtime > minAgeCutoffUnix {
+            continue
+        }
+        match removeFile(item.path.view()) {
+            Ok(_) => {
+                removedFiles += 1
+                removedBytes = removedBytes +% item.size
+                if total >= item.size {
+                    total -= item.size
+                } else {
+                    total = 0
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return PruneResult {
+        removedFiles: removedFiles,
+        removedBytes: removedBytes,
+        remainingBytes: total,
+    }
+}
+
+fun parsePositiveU64(text: Text) -> U64 {
+    if text.len() == 0 || text.len() > 16 {
+        return 0
+    }
+    var acc: U64 = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return 0
+        }
+        acc = acc * 10 + ((b - 48) as U64)
+    }
+    return acc
+}
+
+/// Opportunistic, throttled LRU quota enforcement (default 2 GB soft cap on `objects/`
+/// with a 10-minute grace window so concurrent builds never race). Runs at most once every 300s.
+pub fun maybeAutoPruneCache(cacheRoot: Text, nowUnix: U64) {
+    if cacheRoot.len() == 0 || nowUnix == 0 {
+        return
+    }
+    let stampPath = pathJoin(snapshotsDir(cacheRoot).view(), "prune.stamp")
+    match metadata(stampPath.view()) {
+        Ok(info) => {
+            if nowUnix >= info.modifiedUnixSecs && (nowUnix - info.modifiedUnixSecs) < 300 {
+                return
+            }
+        }
+        Err(_) => {}
+    }
+    var maxMb: U64 = 2048
+    match env.var("ZENO_CACHE_MAX_MB") {
+        Some(v) => {
+            let parsed = parsePositiveU64(v.view())
+            if parsed > 0 {
+                maxMb = parsed
+            }
+        }
+        None => {}
+    }
+    let maxBytes = maxMb * 1048576
+    let graceCutoff: U64 = if nowUnix > 600 { nowUnix - 600 } else { 0 }
+    let _ = pruneDirToBudget(objectsDir(cacheRoot).view(), maxBytes, graceCutoff)
+    let stamp = "1"
+    let _ = writeBytesAtomicSafe(stampPath.view(), stamp.asBytes())
+}
+
+example cacheStoreShardingAndPaths {
+    expect computeShardCount(1, 20, 256) == 1
+    expect computeShardCount(20, 20, 256) == 1
+    expect computeShardCount(21, 20, 256) == 2
+    expect computeShardCount(147, 20, 256) == 8
+    expect computeShardCount(2000, 20, 256) == 128
+    expect computeShardCount(10000, 20, 256) == 256
+    let b1 = shardBucketForKey("zeno.sema.expr", 8)
+    let b2 = shardBucketForKey("zeno.sema.expr", 8)
+    expect b1 == b2
+    expect b1 < 8
+    expect shardedBlobPath("/tmp/c", "h", "abcdef0123456789", "zqh").view() == "/tmp/c/h/ab/abcdef0123456789.zqh"
+    expect snapshotsDir("/tmp/c").view() == "/tmp/c/snapshots"
+    expect packageSummariesDir("/tmp/c").view() == "/tmp/c/package-summaries"
+    expect dependencyIndexDir("/tmp/c").view() == "/tmp/c/dependency-index"
+}

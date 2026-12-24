@@ -1,0 +1,959 @@
+//! Compact authenticated binary cache codec.
+//!
+//! Format invariants:
+//! - Every on-disk chunk starts with a fixed 48-byte authenticated header:
+//!     [0..4]   magic (4 ASCII bytes)
+//!     [4..6]   version (u16 LE)
+//!     [6..8]   flags (u16 LE)
+//!     [8..12]  payloadLen (u32 LE)
+//!     [12..16] recordCount (u32 LE)
+//!     [16..48] fastDigestBytes(payload) (32 raw bytes)
+//! - Strings are deduplicated into a contiguous UTF-8 slab (`StrPool`) so decoding
+//!   validates UTF-8 once per chunk and reads strings as zero-allocation `Text` views.
+//! - Repeated 128-bit digests are deduplicated into a raw 16-byte `Hash16Pool`.
+
+use zeno.diag.{FileId, Position, Span}
+use zeno.stableId.{
+    Hash128, Hash256, fastDigestBytes, hash128FromHex, hash128ToHex, hash256FromHex, hash256ToHex,
+    stableHashU64, zeroHash128, zeroHash256,
+}
+
+pub const chunkHeaderSize: USize = 48
+const noSlot: USize = 18446744073709551615
+
+// ============================================================================
+// Binary Writer (little-endian + LEB128 varint)
+// ============================================================================
+
+pub struct BinWriter {
+    pub buf: Buffer
+}
+
+impl BinWriter {
+    pub fun new(cap: USize) -> BinWriter {
+        return BinWriter { buf: Buffer.withCapacity(cap) }
+    }
+
+    pub fun len(self) -> USize {
+        return self.buf.len()
+    }
+
+    pub fun writeU8(mut self, v: U8) {
+        self.buf.push(v)
+    }
+
+    pub fun writeBool(mut self, v: Bool) {
+        self.buf.push(if v { 1 } else { 0 })
+    }
+
+    pub fun writeU16(mut self, v: U16) {
+        self.buf.push(U8.truncate(v as U64))
+        self.buf.push(U8.truncate((v >> 8) as U64))
+    }
+
+    pub fun writeU32(mut self, v: U32) {
+        let x = v as U64
+        self.buf.push(U8.truncate(x))
+        self.buf.push(U8.truncate(x >> 8))
+        self.buf.push(U8.truncate(x >> 16))
+        self.buf.push(U8.truncate(x >> 24))
+    }
+
+    pub fun writeU64(mut self, v: U64) {
+        self.buf.push(U8.truncate(v))
+        self.buf.push(U8.truncate(v >> 8))
+        self.buf.push(U8.truncate(v >> 16))
+        self.buf.push(U8.truncate(v >> 24))
+        self.buf.push(U8.truncate(v >> 32))
+        self.buf.push(U8.truncate(v >> 40))
+        self.buf.push(U8.truncate(v >> 48))
+        self.buf.push(U8.truncate(v >> 56))
+    }
+
+    pub fun writeI64(mut self, v: I64) {
+        self.writeU64(v as U64)
+    }
+
+    pub fun writeUvar(mut self, value: U64) {
+        var v = value
+        loop {
+            let low = U8.truncate(v & 127)
+            v = v >> 7
+            if v == 0 {
+                self.buf.push(low)
+                break
+            }
+            self.buf.push(low | 128)
+        }
+    }
+
+    pub fun writeUsize(mut self, v: USize) {
+        self.writeUvar(v as U64)
+    }
+
+    pub fun writeBytesRaw(mut self, data: Bytes) {
+        if data.len() > 0 {
+            self.buf.extendFromSlice(data)
+        }
+    }
+
+    pub fun writeLenBytes(mut self, data: Bytes) {
+        self.writeUsize(data.len())
+        self.writeBytesRaw(data)
+    }
+
+    pub fun writeTextInline(mut self, text: Text) {
+        self.writeLenBytes(text.asBytes())
+    }
+
+    pub fun writeHash128(mut self, h: Hash128) {
+        self.writeU64(h.lo)
+        self.writeU64(h.hi)
+    }
+
+    pub fun writeHash256(mut self, h: Hash256) {
+        self.writeU64(h.w0)
+        self.writeU64(h.w1)
+        self.writeU64(h.w2)
+        self.writeU64(h.w3)
+    }
+
+    /// Encodes a hex digest string losslessly in raw binary form:
+    /// tag 0 = empty, tag 1 = 16-byte raw Hash128, tag 2 = 32-byte raw Hash256,
+    /// tag 3 = inline text fallback (e.g. sentinel strings).
+    pub fun writeDigestText(mut self, text: Text) {
+        if text.len() == 0 {
+            self.writeU8(0)
+            return
+        }
+        if text.len() == 32 {
+            match hash128FromHex(text) {
+                Some(h128) => {
+                    self.writeU8(1)
+                    self.writeHash128(h128)
+                    return
+                }
+                None => {}
+            }
+        } else if text.len() == 64 {
+            match hash256FromHex(text) {
+                Some(h256) => {
+                    self.writeU8(2)
+                    self.writeHash256(h256)
+                    return
+                }
+                None => {}
+            }
+        }
+        self.writeU8(3)
+        self.writeTextInline(text)
+    }
+
+    /// Delta-encoded span (typically 6-10 bytes vs 25+ bytes in text).
+    pub fun writeSpan(mut self, sp: Span) {
+        self.writeUsize(sp.begin.byte)
+        self.writeUsize(sp.begin.line)
+        self.writeUsize(sp.begin.column)
+        let byteDelta: USize = if sp.end.byte >= sp.begin.byte {
+            sp.end.byte - sp.begin.byte
+        } else {
+            0
+        }
+        let lineDelta: USize = if sp.end.line >= sp.begin.line {
+            sp.end.line - sp.begin.line
+        } else {
+            0
+        }
+        self.writeUsize(byteDelta)
+        self.writeUsize(lineDelta)
+        self.writeUsize(sp.end.column)
+    }
+
+    /// Wraps the accumulated payload in a 48-byte authenticated chunk frame.
+    pub fun finishChunk(
+        move self,
+        magic: Text,
+        version: U16,
+        flags: U16,
+        recordCount: U32,
+    ) -> Buffer {
+        let payloadLen = self.buf.len()
+        let digest = fastDigestBytes(self.buf.view())
+        var out = BinWriter.new(chunkHeaderSize + payloadLen)
+        let mBytes = magic.asBytes()
+        var i: USize = 0
+        while i < 4 {
+            let b: U8 = if i < mBytes.len() { mBytes.at(i) } else { 0 }
+            out.writeU8(b)
+            i += 1
+        }
+        out.writeU16(version)
+        out.writeU16(flags)
+        out.writeU32(U32.truncate(payloadLen as U64))
+        out.writeU32(recordCount)
+        out.writeHash256(digest)
+        out.writeBytesRaw(self.buf.view())
+        return move out.buf
+    }
+}
+
+// ============================================================================
+// Binary Reader (bounds-checked, zero-panic on corrupt input)
+// ============================================================================
+
+pub struct BinReader {
+    pub data: Buffer
+    pub pos: USize
+    pub end: USize
+    pub failed: Bool
+}
+
+pub struct ChunkFrame {
+    pub flags: U16
+    pub recordCount: U32
+    pub digest: Hash256
+    pub reader: BinReader
+}
+
+impl BinReader {
+    pub fun fromBuffer(move data: Buffer, startPos: USize, endPos: USize) -> BinReader {
+        let clampedEnd = if endPos <= data.len() { endPos } else { data.len() }
+        let clampedStart = if startPos <= clampedEnd { startPos } else { clampedEnd }
+        return BinReader {
+            data: move data,
+            pos: clampedStart,
+            end: clampedEnd,
+            failed: false,
+        }
+    }
+
+    pub fun remaining(self) -> USize {
+        if self.failed || self.pos > self.end {
+            return 0
+        }
+        return self.end - self.pos
+    }
+
+    pub fun ok(self) -> Bool {
+        return !self.failed
+    }
+
+    pub fun readU8(mut self) -> U8 {
+        if self.failed || self.pos >= self.end {
+            self.failed = true
+            return 0
+        }
+        let b = self.data.at(self.pos)
+        self.pos += 1
+        return b
+    }
+
+    pub fun readBool(mut self) -> Bool {
+        let b = self.readU8()
+        if b > 1 {
+            self.failed = true
+            return false
+        }
+        return b == 1
+    }
+
+    pub fun readU16(mut self) -> U16 {
+        if self.failed || self.pos + 2 > self.end {
+            self.failed = true
+            return 0
+        }
+        let v = (self.data.at(self.pos) as U16) | ((self.data.at(self.pos + 1) as U16) << 8)
+        self.pos += 2
+        return v
+    }
+
+    pub fun readU32(mut self) -> U32 {
+        if self.failed || self.pos + 4 > self.end {
+            self.failed = true
+            return 0
+        }
+        let v = (self.data.at(self.pos) as U64)
+            | ((self.data.at(self.pos + 1) as U64) << 8)
+            | ((self.data.at(self.pos + 2) as U64) << 16)
+            | ((self.data.at(self.pos + 3) as U64) << 24)
+        self.pos += 4
+        return U32.truncate(v)
+    }
+
+    pub fun readU64(mut self) -> U64 {
+        if self.failed || self.pos + 8 > self.end {
+            self.failed = true
+            return 0
+        }
+        let v = (self.data.at(self.pos) as U64)
+            | ((self.data.at(self.pos + 1) as U64) << 8)
+            | ((self.data.at(self.pos + 2) as U64) << 16)
+            | ((self.data.at(self.pos + 3) as U64) << 24)
+            | ((self.data.at(self.pos + 4) as U64) << 32)
+            | ((self.data.at(self.pos + 5) as U64) << 40)
+            | ((self.data.at(self.pos + 6) as U64) << 48)
+            | ((self.data.at(self.pos + 7) as U64) << 56)
+        self.pos += 8
+        return v
+    }
+
+    pub fun readI64(mut self) -> I64 {
+        return self.readU64() as I64
+    }
+
+    pub fun readUvar(mut self) -> U64 {
+        var result: U64 = 0
+        var shift: U64 = 0
+        loop {
+            if self.failed || self.pos >= self.end || shift >= 64 {
+                self.failed = true
+                return 0
+            }
+            let b = self.data.at(self.pos)
+            self.pos += 1
+            result = result | (((b & 127) as U64) << shift)
+            if (b & 128) == 0 {
+                return result
+            }
+            shift += 7
+        }
+    }
+
+    pub fun readUsize(mut self) -> USize {
+        return self.readUvar() as USize
+    }
+
+    pub fun readBytesCopy(mut self, count: USize) -> Buffer {
+        if self.failed || count > self.remaining() {
+            self.failed = true
+            return Buffer.empty()
+        }
+        var out = Buffer.withCapacity(count)
+        if count > 0 {
+            out.extendFromSlice(self.data.view().slice(self.pos, self.pos + count))
+            self.pos += count
+        }
+        return move out
+    }
+
+    pub fun readTextInline(mut self) -> String {
+        let len = self.readUsize()
+        if self.failed || len > self.remaining() {
+            self.failed = true
+            return String.empty()
+        }
+        if len == 0 {
+            return String.empty()
+        }
+        let raw = self.readBytesCopy(len)
+        match String.fromUtf8(move raw) {
+            Ok(s) => return move s
+            Err(_) => {
+                self.failed = true
+                return String.empty()
+            }
+        }
+    }
+
+    pub fun readHash128(mut self) -> Hash128 {
+        let lo = self.readU64()
+        let hi = self.readU64()
+        if self.failed {
+            return zeroHash128()
+        }
+        return Hash128 { lo: lo, hi: hi }
+    }
+
+    pub fun readHash256(mut self) -> Hash256 {
+        let w0 = self.readU64()
+        let w1 = self.readU64()
+        let w2 = self.readU64()
+        let w3 = self.readU64()
+        if self.failed {
+            return zeroHash256()
+        }
+        return Hash256 { w0: w0, w1: w1, w2: w2, w3: w3 }
+    }
+
+    pub fun readDigestText(mut self) -> String {
+        let tag = self.readU8()
+        if self.failed {
+            return String.empty()
+        }
+        if tag == 0 {
+            return String.empty()
+        }
+        if tag == 1 {
+            let h = self.readHash128()
+            if self.failed { return String.empty() }
+            return hash128ToHex(h)
+        }
+        if tag == 2 {
+            let h = self.readHash256()
+            if self.failed { return String.empty() }
+            return hash256ToHex(h)
+        }
+        if tag == 3 {
+            return self.readTextInline()
+        }
+        self.failed = true
+        return String.empty()
+    }
+
+    pub fun readSpan(mut self, fileId: FileId) -> Span {
+        let bByte = self.readUsize()
+        let bLine = self.readUsize()
+        let bCol = self.readUsize()
+        let byteDelta = self.readUsize()
+        let lineDelta = self.readUsize()
+        let eCol = self.readUsize()
+        return Span {
+            file: fileId,
+            begin: Position { byte: bByte, line: bLine, column: bCol },
+            end: Position { byte: bByte +% byteDelta, line: bLine +% lineDelta, column: eCol },
+        }
+    }
+}
+
+/// Verifies magic, version, exact length, and 256-bit payload integrity digest.
+/// Returns `None` on any corruption, truncation, or version mismatch.
+pub fun openAuthenticatedChunk(
+    move data: Buffer,
+    expectedMagic: Text,
+    expectedVersion: U16,
+) -> Option<ChunkFrame> {
+    if data.len() < chunkHeaderSize {
+        return None
+    }
+    let mBytes = expectedMagic.asBytes()
+    if mBytes.len() != 4 {
+        return None
+    }
+    var i: USize = 0
+    while i < 4 {
+        if data.at(i) != mBytes.at(i) {
+            return None
+        }
+        i += 1
+    }
+    let version = (data.at(4) as U16) | ((data.at(5) as U16) << 8)
+    if version != expectedVersion {
+        return None
+    }
+    let flags = (data.at(6) as U16) | ((data.at(7) as U16) << 8)
+    let payloadLen = ((data.at(8) as U64)
+        | ((data.at(9) as U64) << 8)
+        | ((data.at(10) as U64) << 16)
+        | ((data.at(11) as U64) << 24)) as USize
+    let recordCount = U32.truncate((data.at(12) as U64)
+        | ((data.at(13) as U64) << 8)
+        | ((data.at(14) as U64) << 16)
+        | ((data.at(15) as U64) << 24))
+    if chunkHeaderSize + payloadLen != data.len() {
+        return None
+    }
+    let stored = Hash256 {
+        w0: readU64Raw(data.view(), 16),
+        w1: readU64Raw(data.view(), 24),
+        w2: readU64Raw(data.view(), 32),
+        w3: readU64Raw(data.view(), 40),
+    }
+    let computed = fastDigestBytes(data.view().slice(chunkHeaderSize, data.len()))
+    if stored != computed {
+        return None
+    }
+    let totalLen = data.len()
+    let reader = BinReader.fromBuffer(move data, chunkHeaderSize, totalLen)
+    return Some(ChunkFrame {
+        flags: flags,
+        recordCount: recordCount,
+        digest: stored,
+        reader: move reader,
+    })
+}
+
+fun readU64Raw(bytes: Bytes, off: USize) -> U64 {
+    return (bytes.at(off) as U64)
+        | ((bytes.at(off + 1) as U64) << 8)
+        | ((bytes.at(off + 2) as U64) << 16)
+        | ((bytes.at(off + 3) as U64) << 24)
+        | ((bytes.at(off + 4) as U64) << 32)
+        | ((bytes.at(off + 5) as U64) << 40)
+        | ((bytes.at(off + 6) as U64) << 48)
+        | ((bytes.at(off + 7) as U64) << 56)
+}
+
+// ============================================================================
+// Single-slab Interned String Pool (StrPoolBuilder / StrPool)
+// ============================================================================
+
+fun bytesEqualRange(slab: Bytes, off: USize, len: USize, target: Bytes) -> Bool {
+    if len != target.len() || off + len > slab.len() {
+        return false
+    }
+    for i in 0..len {
+        if slab.at(off + i) != target.at(i) {
+            return false
+        }
+    }
+    return true
+}
+
+fun hashBytesSlice(bytes: Bytes) -> U64 {
+    var h: U64 = 14695981039346656037
+    for i in 0..bytes.len() {
+        h = (h ^ (bytes.at(i) as U64)) *% 1099511628211
+    }
+    return h
+}
+
+/// Builds a deduplicated UTF-8 string pool backed by ONE contiguous byte buffer.
+/// ID 0 is always the empty string `""`.
+pub struct StrPoolBuilder {
+    pub offsets: Vec<U32>
+    pub lengths: Vec<U32>
+    pub hashes: Vec<U64>
+    pub slab: Buffer
+    slots: Vec<USize>
+}
+
+impl StrPoolBuilder {
+    pub fun new(expectedStrings: USize) -> StrPoolBuilder {
+        var offsets = Vec::<U32>.withCapacity(expectedStrings + 1)
+        var lengths = Vec::<U32>.withCapacity(expectedStrings + 1)
+        var hashes = Vec::<U64>.withCapacity(expectedStrings + 1)
+        offsets.push(0)
+        lengths.push(0)
+        hashes.push(hashBytesSlice("".asBytes()))
+        var b = StrPoolBuilder {
+            offsets: move offsets,
+            lengths: move lengths,
+            hashes: move hashes,
+            slab: Buffer.withCapacity(expectedStrings * 24 + 64),
+            slots: Vec::<USize>.withCapacity(0),
+        }
+        b.grow(if expectedStrings < 32 { 64 } else { expectedStrings * 2 })
+        return move b
+    }
+
+    fun grow(mut self, minCap: USize) {
+        var cap: USize = 64
+        while cap < minCap {
+            cap = cap * 2
+        }
+        var next = Vec::<USize>.withCapacity(cap)
+        for _ in 0..cap {
+            next.push(noSlot)
+        }
+        let mask = cap - 1
+        for i in 0..self.offsets.len() {
+            var slot = (self.hashes.at(i) as USize) & mask
+            while next.at(slot) != noSlot {
+                slot = (slot + 1) & mask
+            }
+            let _ = next.replaceAt(slot, i)
+        }
+        self.slots = move next
+    }
+
+    pub fun intern(mut self, text: Text) -> U32 {
+        if text.len() == 0 {
+            return 0
+        }
+        let target = text.asBytes()
+        let h = hashBytesSlice(target)
+        let mask = self.slots.len() - 1
+        var slot = (h as USize) & mask
+        while self.slots.at(slot) != noSlot {
+            let idx = self.slots.at(slot)
+            if self.hashes.at(idx) == h {
+                let off = self.offsets.at(idx) as USize
+                let len = self.lengths.at(idx) as USize
+                if bytesEqualRange(self.slab.view(), off, len, target) {
+                    return U32.truncate(idx as U64)
+                }
+            }
+            slot = (slot + 1) & mask
+        }
+        if (self.offsets.len() + 1) * 2 > self.slots.len() {
+            self.grow(self.slots.len() * 2)
+        }
+        let mask2 = self.slots.len() - 1
+        var slot2 = (h as USize) & mask2
+        while self.slots.at(slot2) != noSlot {
+            slot2 = (slot2 + 1) & mask2
+        }
+        let idx = self.offsets.len()
+        let off = self.slab.len()
+        self.slab.extendFromSlice(target)
+        self.offsets.push(U32.truncate(off as U64))
+        self.lengths.push(U32.truncate(target.len() as U64))
+        self.hashes.push(h)
+        let _ = self.slots.replaceAt(slot2, idx)
+        return U32.truncate(idx as U64)
+    }
+
+    pub fun writeTo(self, mut w: BinWriter) {
+        let count = self.offsets.len()
+        w.writeUsize(count)
+        w.writeUsize(self.slab.len())
+        for i in 0..count {
+            w.writeUvar(self.lengths.at(i) as U64)
+        }
+        w.writeBytesRaw(self.slab.view())
+    }
+}
+
+/// Decoded single-slab UTF-8 string pool.
+/// Validates UTF-8 once for the whole chunk and yields O(1) zero-allocation `Text` views.
+pub struct StrPool {
+    pub offsets: Vec<U32>
+    pub lengths: Vec<U32>
+    pub slab: String
+}
+
+impl StrPool {
+    pub fun empty() -> StrPool {
+        var offsets = Vec::<U32>.withCapacity(1)
+        var lengths = Vec::<U32>.withCapacity(1)
+        offsets.push(0)
+        lengths.push(0)
+        return StrPool {
+            offsets: move offsets,
+            lengths: move lengths,
+            slab: String.empty(),
+        }
+    }
+
+    pub fun readFrom(mut r: BinReader) -> Option<StrPool> {
+        let count = r.readUsize()
+        let slabLen = r.readUsize()
+        if !r.ok() || count == 0 || slabLen > r.remaining() {
+            r.failed = true
+            return None
+        }
+        var offsets = Vec::<U32>.withCapacity(count)
+        var lengths = Vec::<U32>.withCapacity(count)
+        var curOff: USize = 0
+        for _ in 0..count {
+            let l = r.readUsize()
+            if !r.ok() || curOff + l > slabLen {
+                r.failed = true
+                return None
+            }
+            offsets.push(U32.truncate(curOff as U64))
+            lengths.push(U32.truncate(l as U64))
+            curOff += l
+        }
+        if curOff != slabLen {
+            r.failed = true
+            return None
+        }
+        let rawSlab = r.readBytesCopy(slabLen)
+        if !r.ok() {
+            return None
+        }
+        match String.fromUtf8(move rawSlab) {
+            Ok(slabStr) => {
+                return Some(StrPool {
+                    offsets: move offsets,
+                    lengths: move lengths,
+                    slab: move slabStr,
+                })
+            }
+            Err(_) => {
+                r.failed = true
+                return None
+            }
+        }
+    }
+
+    pub fun len(self) -> USize {
+        return self.offsets.len()
+    }
+
+    pub fun textAt(self, id: U32) -> Text from self {
+        let idx = id as USize
+        if idx >= self.offsets.len() {
+            return ""
+        }
+        let start = self.offsets.at(idx) as USize
+        let end = start + (self.lengths.at(idx) as USize)
+        if end > self.slab.len() {
+            return ""
+        }
+        return self.slab.view().slice(start, end)
+    }
+
+    pub fun stringAt(self, id: U32) -> String {
+        return String.from(self.textAt(id))
+    }
+}
+
+// ============================================================================
+// Raw 16-byte Hash128 Deduplication Pool (Hash16PoolBuilder / Hash16Pool)
+// ============================================================================
+
+/// Deduplicates repeated 128-bit digests (stored as raw 16 bytes instead of 32-byte hex).
+/// ID 0 is always zeroHash128().
+pub struct Hash16PoolBuilder {
+    pub items: Vec<Hash128>
+    slots: Vec<USize>
+}
+
+impl Hash16PoolBuilder {
+    pub fun new(expected: USize) -> Hash16PoolBuilder {
+        var items = Vec::<Hash128>.withCapacity(expected + 1)
+        items.push(zeroHash128())
+        var b = Hash16PoolBuilder {
+            items: move items,
+            slots: Vec::<USize>.withCapacity(0),
+        }
+        b.grow(if expected < 32 { 64 } else { expected * 2 })
+        return move b
+    }
+
+    fun grow(mut self, minCap: USize) {
+        var cap: USize = 64
+        while cap < minCap {
+            cap = cap * 2
+        }
+        var next = Vec::<USize>.withCapacity(cap)
+        for _ in 0..cap {
+            next.push(noSlot)
+        }
+        let mask = cap - 1
+        for i in 0..self.items.len() {
+            let h = self.items.at(i)
+            var slot = ((h.lo ^ h.hi) as USize) & mask
+            while next.at(slot) != noSlot {
+                slot = (slot + 1) & mask
+            }
+            let _ = next.replaceAt(slot, i)
+        }
+        self.slots = move next
+    }
+
+    pub fun intern(mut self, h: Hash128) -> U32 {
+        if h.lo == 0 && h.hi == 0 {
+            return 0
+        }
+        let mask = self.slots.len() - 1
+        var slot = ((h.lo ^ h.hi) as USize) & mask
+        while self.slots.at(slot) != noSlot {
+            let idx = self.slots.at(slot)
+            if self.items.at(idx) == h {
+                return U32.truncate(idx as U64)
+            }
+            slot = (slot + 1) & mask
+        }
+        if (self.items.len() + 1) * 2 > self.slots.len() {
+            self.grow(self.slots.len() * 2)
+        }
+        let mask2 = self.slots.len() - 1
+        var slot2 = ((h.lo ^ h.hi) as USize) & mask2
+        while self.slots.at(slot2) != noSlot {
+            slot2 = (slot2 + 1) & mask2
+        }
+        let idx = self.items.len()
+        self.items.push(h)
+        let _ = self.slots.replaceAt(slot2, idx)
+        return U32.truncate(idx as U64)
+    }
+
+    pub fun writeTo(self, mut w: BinWriter) {
+        w.writeUsize(self.items.len())
+        for i in 0..self.items.len() {
+            w.writeHash128(self.items.at(i))
+        }
+    }
+}
+
+pub struct Hash16Pool {
+    pub items: Vec<Hash128>
+}
+
+impl Hash16Pool {
+    pub fun empty() -> Hash16Pool {
+        var items = Vec::<Hash128>.withCapacity(1)
+        items.push(zeroHash128())
+        return Hash16Pool { items: move items }
+    }
+
+    pub fun readFrom(mut r: BinReader) -> Option<Hash16Pool> {
+        let count = r.readUsize()
+        if !r.ok() || count == 0 || count * 16 > r.remaining() {
+            r.failed = true
+            return None
+        }
+        var items = Vec::<Hash128>.withCapacity(count)
+        for _ in 0..count {
+            items.push(r.readHash128())
+            if !r.ok() {
+                return None
+            }
+        }
+        return Some(Hash16Pool { items: move items })
+    }
+
+    pub fun get(self, id: U32) -> Hash128 {
+        let idx = id as USize
+        if idx >= self.items.len() {
+            return zeroHash128()
+        }
+        return self.items.at(idx)
+    }
+
+    pub fun hexAt(self, id: U32) -> String {
+        let h = self.get(id)
+        if h.lo == 0 && h.hi == 0 {
+            return String.empty()
+        }
+        return hash128ToHex(h)
+    }
+}
+
+/// Convenience helper: intern a 32-char hex digest into `Hash16PoolBuilder`, or fall back
+/// to `StrPoolBuilder` if non-hex/sentinel (encoded via MSB bit 31 = 1).
+pub fun internDigestOrText(
+    mut hp: Hash16PoolBuilder,
+    mut sp: StrPoolBuilder,
+    text: Text,
+) -> U32 {
+    if text.len() == 0 {
+        return 0
+    }
+    if text.len() == 32 {
+        match hash128FromHex(text) {
+            Some(h) => return hp.intern(h)
+            None => {}
+        }
+    }
+    let sid = sp.intern(text)
+    return sid | 2147483648
+}
+
+pub fun decodeDigestOrText(hp: Hash16Pool, sp: StrPool, code: U32) -> String {
+    if code == 0 {
+        return String.empty()
+    }
+    if (code & 2147483648) != 0 {
+        return sp.stringAt(code & 2147483647)
+    }
+    return hp.hexAt(code)
+}
+
+example binaryCodecRoundTripAndCorruption {
+    var spb = StrPoolBuilder.new(8)
+    let idEmpty = spb.intern("")
+    let idA = spb.intern("alloc::alloc.vec::struct:Vec<I32>")
+    let idB = spb.intern("zeno::zeno.hir::fun:lowerExpr\twith;special=chars%\n")
+    let idA2 = spb.intern("alloc::alloc.vec::struct:Vec<I32>")
+    expect idEmpty == 0
+    expect idA == idA2
+    expect idA != idB
+
+    var hpb = Hash16PoolBuilder.new(4)
+    let hex1 = "0123456789abcdef0123456789abcdef"
+    let c1 = internDigestOrText(mut hpb, mut spb, hex1)
+    let c2 = internDigestOrText(mut hpb, mut spb, hex1)
+    let c3 = internDigestOrText(mut hpb, mut spb, "closure")
+    expect c1 == c2
+    expect (c1 & 2147483648) == 0
+    expect (c3 & 2147483648) != 0
+
+    var w = BinWriter.new(128)
+    spb.writeTo(mut w)
+    hpb.writeTo(mut w)
+    w.writeU8(42)
+    w.writeBool(true)
+    w.writeU16(65001)
+    w.writeU32(305419896)
+    w.writeU64(9876543210123456789)
+    w.writeI64(-123456789)
+    w.writeUvar(0)
+    w.writeUvar(127)
+    w.writeUvar(128)
+    w.writeUvar(16384)
+    w.writeUvar(1000000000000)
+    w.writeU32(idA)
+    w.writeU32(idB)
+    w.writeU32(c1)
+    w.writeU32(c3)
+    w.writeSpan(Span {
+        file: 0,
+        begin: Position { byte: 120, line: 10, column: 4 },
+        end: Position { byte: 165, line: 12, column: 9 },
+    })
+    let frameBytes = (move w).finishChunk("ZTS2", 1, 7, 3)
+
+    // Corrupt copy: flip 1 payload byte -> must reject.
+    var bad = Buffer.withCapacity(frameBytes.len())
+    bad.extendFromSlice(frameBytes.view())
+    let last = bad.len() - 1
+    let flipped = bad.at(last) ^ 1
+    let _ = bad.replaceAt(last, flipped)
+    expect openAuthenticatedChunk(move bad, "ZTS2", 1).isNone()
+
+    // Truncated copy -> must reject.
+    var trunc = Buffer.withCapacity(chunkHeaderSize + 2)
+    trunc.extendFromSlice(frameBytes.view().slice(0, chunkHeaderSize + 2))
+    expect openAuthenticatedChunk(move trunc, "ZTS2", 1).isNone()
+
+    // Wrong magic / version -> must reject.
+    var wrongVer = Buffer.withCapacity(frameBytes.len())
+    wrongVer.extendFromSlice(frameBytes.view())
+    expect openAuthenticatedChunk(move wrongVer, "ZTS2", 2).isNone()
+
+    // Valid round-trip.
+    match openAuthenticatedChunk(move frameBytes, "ZTS2", 1) {
+        Some(frame) => {
+            expect frame.flags == 7
+            expect frame.recordCount == 3
+            var r = move frame.reader
+            let sp = match StrPool.readFrom(mut r) {
+                Some(v) => move v
+                None => {
+                    expect false
+                    return
+                }
+            }
+            let hp = match Hash16Pool.readFrom(mut r) {
+                Some(v) => move v
+                None => {
+                    expect false
+                    return
+                }
+            }
+            expect r.readU8() == 42
+            expect r.readBool()
+            expect r.readU16() == 65001
+            expect r.readU32() == 305419896
+            expect r.readU64() == 9876543210123456789
+            expect r.readI64() == -123456789
+            expect r.readUvar() == 0
+            expect r.readUvar() == 127
+            expect r.readUvar() == 128
+            expect r.readUvar() == 16384
+            expect r.readUvar() == 1000000000000
+            let rA = r.readU32()
+            let rB = r.readU32()
+            let rC1 = r.readU32()
+            let rC3 = r.readU32()
+            let spn = r.readSpan(5)
+            expect r.ok()
+            expect r.remaining() == 0
+            expect sp.textAt(rA) == "alloc::alloc.vec::struct:Vec<I32>"
+            expect sp.textAt(rB) == "zeno::zeno.hir::fun:lowerExpr\twith;special=chars%\n"
+            expect decodeDigestOrText(hp, sp, rC1).view() == hex1
+            expect decodeDigestOrText(hp, sp, rC3).view() == "closure"
+            expect spn.file == 5
+            expect spn.begin.byte == 120
+            expect spn.end.byte == 165
+            expect spn.begin.line == 10
+            expect spn.end.line == 12
+            expect spn.end.column == 9
+        }
+        None => { expect false }
+    }
+}

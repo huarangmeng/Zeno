@@ -5,9 +5,11 @@ use std.io.eprintln
 use std.path.PathBuf
 use std.process.Command
 use std.time.Instant
+use zeno.cache.store.{cachedToolContentDigest, verifyObjectBlob}
 use zeno.cli.options.CliOptions
 use zeno.diag.{Diagnostic, makeError}
 use zeno.manifest.{TargetProfile, zeroSpan}
+use zeno.stableId.{Digest256, fastDigestBytes, hash256ToHex}
 
 pub copy struct ToolchainResult {
     pub ok: Bool
@@ -244,6 +246,79 @@ pub struct UnitCacheProbeResult {
     pub objectKeys: Vec<String>
 }
 
+/// Builds the exact link flag list shared between `runToolchainUnits` (zeno_driver.py)
+/// and pure-Zeno `relinkFromLinkPlan` so their link-plan digests match bit-for-bit.
+pub fun buildDevLinkArgs(
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    actualOutput: Text,
+) -> Vec<String> {
+    var args = Vec::<String>.withCapacity(10)
+    args.push(String.from("-O0"))
+    if isWindowsTriple(triple) {
+        args.push(String.from("-Wno-override-module"))
+    }
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(clangTargetTriple(triple).view())
+        args.push(move targetArg)
+    }
+    args.push(String.from("-o"))
+    args.push(String.from(actualOutput))
+    if runtimePath.len() > 0 {
+        args.push(String.from(runtimePath))
+    }
+    if profile == TargetProfile.Hosted {
+        if isWindowsTriple(triple) {
+            args.push(String.from("-lshell32"))
+        } else {
+            args.push(String.from("-pthread"))
+            if triple.contains("linux") {
+                args.push(String.from("-ldl"))
+            }
+        }
+    }
+    if triple.contains("linux") {
+        args.push(String.from("-lm"))
+    }
+    return move args
+}
+
+/// Computes the canonical 64-hex link-plan signature for `[clangPath, *linkArgs]`
+/// using `fastDigestBytes("\0".join(...))` — identical to `zeno_driver.py`.
+pub fun devLinkSignatureHex(clangPath: Text, linkArgs: Vec<String>) -> String {
+    var buf = Buffer.withCapacity(clangPath.len() + linkArgs.len() * 24 + 16)
+    let cBytes = clangPath.asBytes()
+    for i in 0..cBytes.len() {
+        buf.push(cBytes.at(i))
+    }
+    for ai in 0..linkArgs.len() {
+        buf.push(0)
+        let aBytes = linkArgs.at(ai).view().asBytes()
+        for j in 0..aBytes.len() {
+            buf.push(aBytes.at(j))
+        }
+    }
+    return hash256ToHex(fastDigestBytes(buf.view()))
+}
+
+fun appendEnvVarToDigest(mut d: Digest256, name: Text) {
+    d.updateField(name)
+    match env.var(name) {
+        Some(v) => {
+            d.updateBool(true)
+            d.updateField(v.view())
+        }
+        None => {
+            d.updateBool(false)
+        }
+    }
+}
+
+/// Pure-Zeno object probe (0 Python startup, 0 repeated 150MB tool binary reads):
+/// computes stable 64-hex object keys using cached tool digests (`snapshots/tools.zbin`)
+/// and authenticates `<cache>/objects/<h0h1>/<key64>.zobj` (`ZOB2`) directly.
 pub fun probeUnitCacheKeys(
     options: CliOptions,
     driver: Text,
@@ -252,107 +327,53 @@ pub fun probeUnitCacheKeys(
     triple: Text,
     contentHashes: Vec<String>,
 ) -> UnitCacheProbeResult {
+    let _ = driver
     var hits = Vec::<Bool>.withCapacity(contentHashes.len())
     var keys = Vec::<String>.withCapacity(contentHashes.len())
     for _ in 0..contentHashes.len() {
         hits.push(false)
         keys.push(String.empty())
     }
-    if driver.len() == 0 || cache.len() == 0 || contentHashes.len() == 0 {
+    if cache.len() == 0 || contentHashes.len() == 0 {
         return UnitCacheProbeResult { hits: move hits, objectKeys: move keys }
     }
-    var command = Command.new("python3")
-    command.arg("-I")
-    command.arg(driver)
-    command.arg("probe-units")
-    command.arg(cache)
-    command.arg(options.programPath.view())
-    command.arg(clangPath)
-    var countStr = String.empty()
-    countStr.pushFormat(contentHashes.len())
-    command.arg(countStr.view())
-    command.arg("-O0")
+    let compilerDig = cachedToolContentDigest(cache, options.programPath.view())
+    let clangDig = cachedToolContentDigest(cache, clangPath)
+    var idD = Digest256.new()
+    idD.updateField("ZENO_DEV_UNIT_OBJ_V3")
+    idD.updateU64(contentHashes.len() as U64)
+    idD.updateField(compilerDig.view())
+    idD.updateField(clangDig.view())
+    idD.updateField("-O0")
     if isWindowsTriple(triple) {
-        command.arg("-Wno-override-module")
+        idD.updateField("-Wno-override-module")
     }
     if triple.len() > 0 {
-        var targetArg = String.from("--target=")
-        targetArg.push(clangTargetTriple(triple).view())
-        command.arg(targetArg.view())
+        idD.updateField(clangTargetTriple(triple).view())
     }
-    command.arg("--")
+    appendEnvVarToDigest(mut idD, "SDKROOT")
+    appendEnvVarToDigest(mut idD, "MACOSX_DEPLOYMENT_TARGET")
+    appendEnvVarToDigest(mut idD, "DEVELOPER_DIR")
+    let unitIdentity = idD.finishHex()
+
     for i in 0..contentHashes.len() {
-        command.arg(contentHashes.at(i).view())
-    }
-    match command.output() {
-        Ok(result) => {
-            if result.status.code == 0 && result.status.signal.isNone() {
-                var outText = String.withCapacity(result.stdout.len())
-                for i in 0..result.stdout.len() {
-                    outText.pushChar(Char.fromU32(result.stdout.at(i) as U32).unwrapOr('0'))
-                }
-                var idx: USize = 0
-                for line in outText.view().lines() {
-                    if idx >= hits.len() {
-                        break
-                    }
-                    var tabPos = line.len()
-                    for ci in 0..line.len() {
-                        if line.byteAt(ci) == 9 {
-                            tabPos = ci
-                            break
-                        }
-                    }
-                    if tabPos < line.len() {
-                        if line.slice(0, tabPos) == "1" {
-                            let _ = hits.replaceAt(idx, true)
-                        }
-                        let _ = keys.replaceAt(idx, String.from(line.dropFirst(tabPos + 1)))
-                    }
-                    idx += 1
-                }
-            }
-        }
-        Err(_) => {}
+        var kd = Digest256.new()
+        kd.updateField(unitIdentity.view())
+        kd.updateU64(i as U64)
+        kd.updateField(contentHashes.at(i).view())
+        let objKey = kd.finishHex()
+        let hit = verifyObjectBlob(cache, objKey.view())
+        let _ = hits.replaceAt(i, hit)
+        let _ = keys.replaceAt(i, move objKey)
     }
     return UnitCacheProbeResult { hits: move hits, objectKeys: move keys }
 }
 
 pub fun probeObjectCacheKeys(driver: Text, cache: Text, keys: Vec<String>) -> Vec<Bool> {
+    let _ = driver
     var hits = Vec::<Bool>.withCapacity(keys.len())
-    for _ in 0..keys.len() {
-        hits.push(false)
-    }
-    if driver.len() == 0 || cache.len() == 0 || keys.len() == 0 {
-        return move hits
-    }
-    var command = Command.new("python3")
-    command.arg("-I")
-    command.arg(driver)
-    command.arg("probe-objects")
-    command.arg(cache)
     for i in 0..keys.len() {
-        command.arg(keys.at(i).view())
-    }
-    match command.output() {
-        Ok(result) => {
-            if result.status.code == 0 && result.status.signal.isNone() {
-                var outText = String.withCapacity(result.stdout.len())
-                for i in 0..result.stdout.len() {
-                    outText.pushChar(Char.fromU32(result.stdout.at(i) as U32).unwrapOr('0'))
-                }
-                var idx: USize = 0
-                for line in outText.view().lines() {
-                    if idx < hits.len() {
-                        if line == "1" {
-                            let _ = hits.replaceAt(idx, true)
-                        }
-                        idx += 1
-                    }
-                }
-            }
-        }
-        Err(_) => {}
+        hits.push(verifyObjectBlob(cache, keys.at(i).view()))
     }
     return move hits
 }
@@ -382,33 +403,10 @@ pub fun runToolchainUnits(
     command.arg(count.view())
     command.arg(clangPath)
     command.arg(manifestPath)
-    command.arg("-O0")
-    if isWindowsTriple(triple) {
-        command.arg("-Wno-override-module")
-    }
-    if triple.len() > 0 {
-        var targetArg = String.from("--target=")
-        targetArg.push(clangTargetTriple(triple).view())
-        command.arg(targetArg.view())
-    }
     let actualOutput = executableOutputPath(outputPath, triple, false)
-    command.arg("-o")
-    command.arg(actualOutput.view())
-    if runtimePath.len() > 0 {
-        command.arg(runtimePath)
-    }
-    if profile == TargetProfile.Hosted {
-        if isWindowsTriple(triple) {
-            command.arg("-lshell32")
-        } else {
-            command.arg("-pthread")
-            if triple.contains("linux") {
-                command.arg("-ldl")
-            }
-        }
-    }
-    if triple.contains("linux") {
-        command.arg("-lm")
+    let linkArgs = buildDevLinkArgs(triple, profile, runtimePath, actualOutput.view())
+    for i in 0..linkArgs.len() {
+        command.arg(linkArgs.at(i).view())
     }
     match command.output() {
         Ok(result) => {

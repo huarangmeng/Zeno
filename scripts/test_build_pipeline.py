@@ -263,7 +263,7 @@ def builds(zeno, root):
     missing = run(args, env=env)
     assert "zeno rebuild: output-missing" in missing.stderr, missing
     assert run([dest]).stdout == "two\n"
-    next((cache / "receipts-v1").iterdir()).write_bytes(b"bad receipt")
+    next((cache / "snapshots").glob("b_*.zsnap")).write_bytes(b"bad receipt")
     corrupt = run(args, env=env)
     assert "zeno rebuild: receipt-corrupt" in corrupt.stderr, corrupt
     assert len(log.read_text().splitlines()) == 5
@@ -667,11 +667,14 @@ def object_cache(zeno, root):
     assert "objects=0 links=1" in relinked.stderr and "timing sema" not in relinked.stderr, relinked
     assert not run([dest]).stdout
     # Corrupt each object common to both versions one by one and verify clean 1-unit repair.
-    plans = [json.loads(p.read_bytes())["objects"] for p in (cache / "links-v1").iterdir()]
+    plans = [
+        [line.strip() for line in p.read_text().splitlines()[2:] if line.strip()]
+        for p in (cache / "links").glob("*.zlnk")
+    ]
     common = sorted(set(plans[0]).intersection(*plans[1:]))
     assert len(common) == 3, common
     for key in common:
-        (cache / "objects-v1" / key).write_bytes(b"truncated")
+        (cache / "objects" / key[:2] / f"{key}.zobj").write_bytes(b"truncated")
         dest.unlink()
         repaired = run(args)
         assert "objects=1 links=1 reused=3" in repaired.stderr, (key, repaired)
@@ -767,7 +770,7 @@ def check_build_bridge(zeno, root):
                   "--explain-rebuild", "--timings", "--format", "json", "-o", dest]
     check_args = [zeno, "check", src, "--changed", "--cache-dir", cache,
                   "--explain-rebuild", "--format", "json"]
-    # 1. Cold Dev multi-unit build populates both objects-v1 and checks-v1 (.qdb).
+    # 1. Cold Dev multi-unit build populates both objects/ and query-index/ + query-data/.
     b1 = run(build_args)
     assert "objects=4 links=1 reused=0" in b1.stderr, b1
     assert run([dest]).stdout == "66\n"
@@ -832,9 +835,9 @@ def function_cache(zeno, root):
     signature = run(args, 1)
     _, ru_sig, _ = parse_check_counts(signature.stderr)
     assert ru_sig == base_reused - 2 and signature.stdout == run(base, 1).stdout, (ru_sig, base_reused, signature)
-    # Corrupting checks-v1 cache must fail closed and fall back to full check.
+    # Corrupting query-index/ cache must fail closed and fall back to full check.
     src.write_text(before)
-    for entry in (cache / "checks-v1").iterdir():
+    for entry in (cache / "query-index").glob("*.qidx"):
         entry.write_bytes(b"bad data")
     _, ru_corrupt, _ = parse_check_counts(run(args).stderr)
     assert ru_corrupt == 0
@@ -1132,7 +1135,8 @@ def p3_telemetry_and_stats(zeno, root):
         '[dependencies]\nstd = "builtin"\n'
     )
     fn_lines = [f"pub fun f{i}(x: I32) -> I32 {{ return x + {i} }}" for i in range(132)]
-    fn_lines.append("pub fun main() -> I32 { return f0(1) + f1(2) + f131(3) }")
+    live_calls = " + ".join([f"f{i}({i})" for i in range(12)] + ["f131(3)"])
+    fn_lines.append(f"pub fun main() -> I32 {{ return {live_calls} }}")
     main_zn = src / "src" / "main.zn"
     main_zn.write_text("\n".join(fn_lines) + "\n")
     cache = root / "telCache"
@@ -1378,6 +1382,146 @@ def p3_incremental_summaries_and_dep_index(zeno, root):
     assert any(d.get("code") == "E0306" for d in diags), r_eff
 
 
+def sharded_cache_corruption_isolation(zeno, root):
+    # Verify local shard corruption isolation across query-data/h, query-data/c,
+    # file-index/blk, and module-summaries/blk: corrupting 1 shard must fall back
+    # ONLY for that shard while clean shards stay reused and the corrupt shard heals.
+    pkg = root / "shardPkg"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "Zeno.toml").write_text(
+        '[package]\nname = "shardPkg"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\n'
+    )
+    mod_count = 30
+    imports = []
+    calls = []
+    for i in range(mod_count):
+        mfile = pkg / "src" / f"mod{i}.zn"
+        mfile.write_text(
+            f"pub fun calc{i}(x: I32) -> I32 {{ return x +% {i} }}\n"
+        )
+        imports.append(f"use shardPkg.mod{i}.calc{i}")
+        calls.append(f"calc{i}({i})")
+    main_zn = pkg / "src" / "main.zn"
+    main_zn.write_text(
+        "\n".join(imports) + "\n"
+        "pub fun main() -> I32 { return " + " +% ".join(calls) + " }\n"
+    )
+    cache = root / "shardCache"
+    sj = root / "shard.stats.json"
+
+    def run_check():
+        run([zeno, "check", pkg, "--changed", "--cache-dir", cache,
+             "--format", "json", "--stats-json", sj])
+        return json.loads(sj.read_text())
+
+    # 1. Cold check populates sharded file-index, module-summaries, query-data, dependency-index.
+    s_cold = run_check()
+    assert s_cold["files_parsed"] == s_cold["files_discovered"], s_cold
+    hot_shards = sorted((cache / "query-data" / "h").rglob("*.zqh"))
+    cold_shards = sorted((cache / "query-data" / "c").rglob("*.zqc"))
+    fi_shards = sorted((cache / "file-index" / "blk").rglob("*.zfs"))
+    ms_shards = sorted((cache / "module-summaries" / "blk").rglob("*.zms"))
+    assert len(hot_shards) >= 2 and len(cold_shards) >= 2, (len(hot_shards), len(cold_shards))
+    assert len(fi_shards) >= 2 and len(ms_shards) >= 2, (len(fi_shards), len(ms_shards))
+
+    # 2. Corrupt 1 Hot query shard (+ clear check snapshot so query-data is actually loaded).
+    for snap in (cache / "snapshots").glob("c_*.zsnap"):
+        snap.unlink()
+    hot_shards[0].write_bytes(b"corrupted hot shard")
+    s_hot_corrupt = run_check()
+    assert s_hot_corrupt["functions_reused"] > 200, s_hot_corrupt
+    assert s_hot_corrupt["functions_checked"] > 0, s_hot_corrupt
+    assert s_hot_corrupt["cache_shards_written"] > 0, s_hot_corrupt
+
+    # 3. Corrupt 1 file-index shard (+ clear check snapshot): only affected shard re-parses!
+    for snap in (cache / "snapshots").glob("c_*.zsnap"):
+        snap.unlink()
+    fi_shards[0].write_bytes(b"corrupted file summary shard")
+    s_fi_corrupt = run_check()
+    assert s_fi_corrupt["files_summary_reused"] > 10, s_fi_corrupt
+    assert 0 < s_fi_corrupt["files_parsed"] < s_fi_corrupt["files_discovered"], s_fi_corrupt
+
+    # 4. Corrupt 1 module-summaries shard (+ clear check snapshot): only affected shard rebuilds decls!
+    for snap in (cache / "snapshots").glob("c_*.zsnap"):
+        snap.unlink()
+    ms_shards[0].write_bytes(b"corrupted module summary shard")
+    s_ms_corrupt = run_check()
+    assert s_ms_corrupt["declarations_reused"] > 800, s_ms_corrupt
+    assert 0 < s_ms_corrupt["declarations_rebuilt"] < 100, s_ms_corrupt
+    assert 0 < s_ms_corrupt["files_parsed"] < s_ms_corrupt["files_discovered"], s_ms_corrupt
+
+
+def cross_project_package_summaries_and_check_snapshot(zeno, root):
+    # Verify:
+    # 1. Zero-change `check --changed` hits `snapshots/c_*.zsnap` with 0 parsed & 0 bytes written.
+    # 2. Brand-new Project B sharing the same cache immediately reuses `package-summaries/`
+    #    for `core`/`alloc`/`std` on its very first cold compile (`files_parsed == 1`)!
+    cache = root / "sharedCache"
+    proj_a = root / "projA"
+    proj_b = root / "projB"
+    for p, name, msg in ((proj_a, "projA", "hello A"), (proj_b, "projB", "hello B")):
+        (p / "src").mkdir(parents=True)
+        (p / "Zeno.toml").write_text(
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nkind = "application"\n'
+            '[dependencies]\nstd = "builtin"\n'
+        )
+        (p / "src" / "main.zn").write_text(
+            f'use std.io\npub fun main() {{ io.println("{msg}") }}\n'
+        )
+    sj = root / "cross.stats.json"
+
+    # Cold Project A populates `package-summaries/` + `snapshots/`.
+    run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
+    sa1 = json.loads(sj.read_text())
+    assert sa1["files_parsed"] == sa1["files_discovered"] and sa1["files_discovered"] > 20, sa1
+    assert len(list((cache / "package-summaries").rglob("*.zpkg"))) >= 3
+
+    # Warm zero-change Project A must hit check snapshot directly (0 parsed, 0 checked, 0 written!).
+    run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
+    sa2 = json.loads(sj.read_text())
+    assert sa2["cache_hit_kind"] == "check-hit", sa2
+    assert sa2["files_parsed"] == 0, sa2
+    assert sa2["functions_checked"] == 0, sa2
+    assert sa2["cache_bytes_written"] == 0, sa2
+
+    # First-ever COLD compile of Project B must reuse `core`/`alloc`/`std` package summaries!
+    run([zeno, "check", proj_b, "--changed", "--cache-dir", cache, "--stats-json", sj])
+    sb1 = json.loads(sj.read_text())
+    assert sb1["package_summaries_reused"] >= 3, sb1
+    assert sb1["files_summary_reused"] == sb1["files_discovered"] - 1, sb1
+    assert sb1["modules_resolved"] == 1, sb1
+    assert sb1["modules_summary_reused"] >= 20, sb1
+    assert sb1["declarations_reused"] > 800, sb1
+
+
+def cache_cli_status_and_prune(zeno, root):
+    # Verify `zeno cache status` and `zeno cache prune --max-mb`.
+    cache = root / "cliCache"
+    src = root / "cliApp.zn"
+    dest = root / "cliAppBin"
+    src.write_text('use std.io\nfun main() { io.println("cache cli") }\n')
+    run([zeno, "build", src, "--jobs", "4", "--cache-dir", cache, "-o", dest])
+
+    status_json = json.loads(run([zeno, "cache", "status", "--cache-dir", cache, "--format", "json"]).stdout)
+    dir_names = {d["name"] for d in status_json["directories"]}
+    for expected in (
+        "snapshots", "package-summaries", "module-summaries", "file-index",
+        "query-index", "query-data", "dependency-index", "objects", "links",
+    ):
+        assert expected in dir_names, (expected, dir_names)
+    assert status_json["total_files"] > 0 and status_json["total_bytes"] > 0, status_json
+
+    status_text = run([zeno, "cache", "status", "--cache-dir", cache]).stdout
+    assert "zeno cache status:" in status_text and "objects" in status_text, status_text
+
+    prune_json = json.loads(
+        run([zeno, "cache", "prune", "--cache-dir", cache, "--max-mb", "0", "--format", "json"]).stdout
+    )
+    assert prune_json["removed_files"] > 0 and prune_json["removed_bytes"] > 0, prune_json
+    assert prune_json["remaining_bytes"] < status_json["total_bytes"], (prune_json, status_json)
+
+
 def main():
     default_jobs = max(1, min(8, os.cpu_count() or 1))
     parser = argparse.ArgumentParser()
@@ -1391,6 +1535,9 @@ def main():
         function_cache,
         check_build_bridge,
         object_cache,
+        sharded_cache_corruption_isolation,
+        cross_project_package_summaries_and_check_snapshot,
+        cache_cli_status_and_prune,
         hir_reachability_pruning,
         multi_package_direct_units,
         p3_telemetry_and_stats,
