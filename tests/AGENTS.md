@@ -8,7 +8,7 @@
 - `lib/zeno/core/tests/`：`arenaAllocator.zn`、`charParse.zn`、`encoding.zn`、`format.zn`、`globalAllocator.zn`、`hashAlgorithms.zn`、`json.zn`、`memoryLayout.zn`、`optionResult.zn`、`sha256.zn`、`sliceSort.zn`、`textSlice.zn`（`stdlib*.zn` 拆分迁入；`hashAlgorithms.zn` 另覆盖浮点/Unit 的 `Hash` 语义）。
 - `lib/zeno/alloc/tests/`：`box.zn`、`boxAllocator.zn`、`containers.zn`、`customFormat.zn`、`format.zn`、`interior.zn`、`json.zn`、`map.zn`、`optionResult.zn`、`packedOwnership.zn`、`pageAllocator.zn`、`set.zn`、`shared.zn`、`sharedAllocator.zn`、`string.zn`、`tableLimits.zn`、`vec.zn`（`map.zn`/`vec.zn` 另覆盖 Map 位置遍历、负零键查找与 VecIntoIter 所有权转移）。
 - `lib/zeno/std/tests/`：`buffered.zn`、`cancellation.zn`、`environment.zn`、`floatParsing.zn`、`fsWalkTemp.zn`、`hostFiles.zn`、`json.zn`、`pathBuf.zn`、`sync.zn`、`task.zn`、`test.zn`（`std.test` 断言框架自身黑盒测试）、`timeProcess.zn`。
-- `runtime/tests/`：`hostRuntime.zn`（分配器对齐/realloc 与宿主时间黑盒测试）、`ownershipOrder.zn`（集合析构顺序回归）。
+- `lib/zeno/runtime/tests/`：`hostRuntime.zn`（分配器对齐/realloc 与宿主时间黑盒测试）、`ownershipOrder.zn`（集合析构顺序回归）。
 - `compiler/`：保留 `src/` 内的白盒 `example` 单测；新增跨模块黑盒测试可置于 `compiler/tests/`。
 
 原 `tests/spec/compile-pass` 中偏标准库行为的 `vecIntoIter.zn`、`mapPositionIteration.zn`、`floatHash.zn` 已迁入上述 `alloc/tests/{vec,map}.zn` 与 `core/tests/hashAlgorithms.zn`；语言语义、契约、派生与工具链契约用例保留在 `tests/spec/`。
@@ -42,7 +42,7 @@
 - 不要在 `tests/spec/package-fail/<case>/` 子目录中放入无关文档文件，因为驱动会扫描 `<case>/` 内全部文件提取 `expected-error` 标记。
 - `context-query` 与 `patch-preview` 用例目录包含 `case.json`，可用 `{case}` 占位符引用当前夹具目录；`unchanged` 列出的文件在步骤前后必须保持字节不变。
 - 所有 `tests/spec/` 用例在 `zeno2` 与 `zeno3` 间的 JSON 诊断 stdout 必须**字节级完全一致**。
-- 包级黑盒测试（`lib/zeno/*/tests/`、`runtime/tests/`）统一采用 `expect` + `std.test` 混合断言：相等/不等值比较用 `assertEq`/`assertNe`，复杂布尔条件保留 `expect`；新增基础库覆盖位于 `core/tests/format.zn`、`core/tests/optionResult.zn`、`alloc/tests/format.zn` 与 `std/tests/test.zn`。
+- 包级黑盒测试（`lib/zeno/*/tests/`）统一采用 `expect` + `std.test` 混合断言：相等/不等值比较用 `assertEq`/`assertNe`，复杂布尔条件保留 `expect`；`runtime` 位于 `std` 依赖之下，其黑盒测试只使用 `expect`；新增基础库覆盖位于 `core/tests/format.zn`、`core/tests/optionResult.zn`、`alloc/tests/format.zn` 与 `std/tests/test.zn`。
 
 ## 2. `tests/runtime/` ABI 门禁与头文件机制
 

@@ -21,11 +21,11 @@
 | `src/panic.zn` | 纯声明 | `panic`/`oom` 入口与 `PanicInfo`/`SourceLocation`/`StackFrame`/`StackFrames` |
 | `src/ffi.zn` | 纯声明 | `CPointer<T>`/`CConstPointer<T>`/`CFunction<S>`/`CArray<T, N>`/`CStr`/`CHandle<T>`/`CBuffer<T>`/`CErrorCode` |
 | `src/future.zn` | 混合 | 执行器无关异步轮询原语：`Future<T>`、`Poll<T>`、`Context`、`Waker`（`wake` 直接唤醒对应任务节点并入队） |
-| `src/raw.zn` | 纯声明（42 个编译器原语） | 供 `runtime/` 使用的裸指针算术/读写/拷贝、切片/文本原始构造、`addressOfMut`、`entryArgc`/`entryArgv`、`trapNow` 与 64 位原子原语 |
+| `src/raw.zn` | 纯声明（编译器原语 + bootstrap extern） | 供 `lib/zeno/runtime/` 使用的裸指针算术/读写/拷贝、切片/文本原始构造、`addressOfMut`、`entryArgc`/`entryArgv`、`trapNow`、64 位原子原语与 `runtime.env.init` bootstrap 绑定 |
 
 ## 修改注意点
 
 1. **`freestanding` 铁律**：禁止隐式堆分配以及依赖 `alloc` 或 `std`。显式调用 `GlobalAllocator` 的产物需要链接分配器运行时。
-2. **`core.raw` 改动**：`src/raw.zn` 的所有函数均在 `compiler/src/llvm/shimsRaw.zn` 与 `compiler/src/llvm/terminators.zn` 中直接降级为 LLVM 指令，增删函数必须同步后端，且注意不要破坏 `runtime/` 对这些原语的调用。
+2. **`core.raw` 改动**：`src/raw.zn` 的所有函数均在 `compiler/src/llvm/shimsRaw.zn` 与 `compiler/src/llvm/terminators.zn` 中直接降级为 LLVM 指令，增删函数必须同步后端，且注意不要破坏 `lib/zeno/runtime/` 对这些原语的调用。
 3. **契约驱动优化与安全**：`slice.zn` 中 `len()`、`startsWith`、`dropFirst`、`at`/`atMut` 的 `@Requires`/`@Ensures` 被 `compiler/src/sema/effects.zn` 直接用于证明不越界与 `@NoPanic`。
 4. **快速测试**：`out/bootstrap/zeno test lib/zeno/core`（覆盖同级 `tests/` 下的 `charParse.zn`、`sha256.zn`、`encoding.zn`、`hashAlgorithms.zn`、`textSlice.zn`、`sliceSort.zn`）或 `python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno --category package-tests --filter core`。

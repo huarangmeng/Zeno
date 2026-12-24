@@ -7,8 +7,7 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 | 目录 | 角色 | 关键信息 | 模块指南 |
 | --- | --- | --- | --- |
 | `compiler/` | Zeno 编译器（包名 `zeno`） | `session`/`driver`/`backend` 分层与 6 阶段流水线，直出文本 LLVM IR 并调用 `clang` | [compiler/AGENTS.md](compiler/AGENTS.md) |
-| `runtime/` | Zeno 宿主运行时（包名 `runtime`） | 含 `sys/` 平台适配层 | [runtime/AGENTS.md](runtime/AGENTS.md) |
-| `lib/zeno/` | 内建标准库（`core` / `alloc` / `std`） | 混合纯 Zeno 实现与编译器/运行时降级声明 | [lib/zeno/AGENTS.md](lib/zeno/AGENTS.md) |
+| `lib/zeno/` | 内建标准库与运行时（`core` / `runtime` / `alloc` / `std`） | 混合纯 Zeno 实现、编译器原语与 `runtime` 宿主适配层 | [lib/zeno/AGENTS.md](lib/zeno/AGENTS.md) |
 | `tests/` | 规格测试集与运行时 ABI 烟雾测试 | `tests/spec/` 261 项（12 类，含 `context-query`/`patch-preview`）+ `tests/runtime/` C++ ABI 烟雾测试与符号导出门禁；包级黑盒测试在各包同级 `tests/` | [tests/AGENTS.md](tests/AGENTS.md) |
 | `scripts/` | 构建、自验证与测试驱动脚本 | `dev_verify.sh`（日常快验）、`verify_bootstrap.sh`（双不动点门禁）、`run_spec_tests.py`（284 项规格+包级测试+示例看板） | [scripts/AGENTS.md](scripts/AGENTS.md) |
 | `examples/` | 可执行语言示例 | 18 个 `.zn` 示例；`run_spec_tests.py` 自动验收（`hello.zn` 额外校验 Dev/Release 二进制） | [examples/AGENTS.md](examples/AGENTS.md) |
@@ -59,17 +58,17 @@ out/bootstrap/zeno build compiler -o out/dev/zeno        # 本地默认 -O0；�
   └─ lex.zn ──▶ parse/ (AST Arena) ──▶ resolve/ (包图/模块拓扑/符号表/可见性)
       ──▶ sema/ (类型/借用NLL/来源from/效果不动点/契约事实/单态化/HIR)
       ──▶ lowerMir/ (CFG/Drop作用域/MIR/example测试入口)
-      ──▶ llvm/ (确定性文本 .ll + 内建 shim + runtime.<mod>.<name> 声明)
+      ──▶ llvm/ (确定性文本 .ll + 内建 shim + 从 runtime 接口 HIR 生成的 declare)
       ──▶ clang (-x ir) + libzeno-runtime.a ──▶ 原生二进制 / .o
 ```
 
 ### 3.2 四方 ABI 同步铁律
 修改任何标准库容器布局、宿主能力签名或底层运行时符号时，**必须同步核对以下 4 处**，否则会破坏链接、布局或双不动点：
-1. **标准库声明**：`lib/zeno/{core,alloc,std}/src/*.zn`（公共 API 签名与效果/契约）。
+1. **标准库声明**：`lib/zeno/{core,runtime,alloc,std}/src/*.zn`（公共 API 签名、`@May` 效果与契约）。
 2. **编译器降级与布局常量**：
    - `compiler/src/llvm/state.zn`（`vectorLlvm`、`boxLlvm`、`commandStateLlvm` 等硬编码结构体 LLVM 类型）；
-   - `compiler/src/llvm/shims{Collections,Host,Raw,Helpers}.zn` 与 `compiler/src/llvm/runtimeAbi.zn`（shim 生成与外部符号声明）。
-3. **纯 Zeno 运行时实现**：`runtime/src/*.zn` 与 `runtime/src/sys/*.zn`（`@Layout(C)` 结构体字段顺序、`@Export("runtime.<mod>.<name>")` 精确符号名；OS 差异只能通过 `@Os(...)` 在 `sys/` 适配层编译期选择）。
+   - `compiler/src/llvm/shims{Collections,Host,Raw,Helpers}.zn`（内建集合/原语 shim）与 `compiler/src/llvm/runtimeAbi.zn`（从 runtime 接口 HIR 生成 `emitExternDeclarations`/多单元 declare 与 panic/oom info）。
+3. **纯 Zeno 运行时实现**：`lib/zeno/runtime/src/*.zn` 与 `lib/zeno/runtime/src/sys/*.zn`（`@Layout(C)` 结构体字段顺序、`@Export("runtime.<mod>.<name>")` 精确符号名与 `@May` 接口效果；OS 差异只能通过 `@Os(...)` 在 `sys/` 适配层编译期选择）。
 4. **运行时 ABI 门禁**：`tests/runtime/include/*.h`（通过 `ZENO_RUNTIME_ASM("runtime.*")` 绑定符号）与 `tests/runtime/run_smoke.sh`（符号白名单与烟雾测试）。
 
 ## 4. 编写与修改 Zeno 代码的硬约束（避坑清单）
@@ -78,7 +77,7 @@ out/bootstrap/zeno build compiler -o out/dev/zeno        # 本地默认 -O0；�
 2. **显式导入与可见性**：默认文件私有，`pkg` 同包可见，`pub` 外部可见。禁止通配符导入（无 `use foo.*`）。
 3. **所有权与视图**：`let` 深不可变，`var` 可变；写入形参标 `mut`；转移具名非 `Copy` 拥有者必须显式写 `move`（消费接收者写 `(move x).f()`）；返回视图在签名中写 `-> [mut] T from x`；视图类型不能放入普通可逸出结构体字段。
 4. **文档注释位置**：`//!` 只能写在文件顶部（`use` 与声明之前）；`///` 必须写在 `@Annotation` **之前**，不能夹在注解与声明之间（见 `tests/spec/compile-pass/docComments.zn` 与 `compiler/src/parse.zn` 示例）。
-5. **整数溢出与数值转换**：普通 `+`/`-`/`*` 默认做溢出检查（`@NoPanic` 下需事实证明不溢出）；底层指针/位运算需显式使用回绕运算符 `+%`、`-%`、`*%`（参见 `runtime/src/*.zn`）。
+5. **整数溢出与数值转换**：普通 `+`/`-`/`*` 默认做溢出检查（`@NoPanic` 下需事实证明不溢出）；底层指针/位运算需显式使用回绕运算符 `+%`、`-%`、`*%`（参见 `lib/zeno/runtime/src/*.zn`）。
 6. **字符串插值与大括号**：Zeno 字符串字面量支持 `{expr}` 插值，因此字面量中的字面 `{` / `}` 必须双写为 `{{` / `}}`（尤其在 `compiler/src/llvm/*.zn` 拼接 LLVM IR 时特别容易漏写）。
 7. **确定性与不动点**：编译器产出的 `.ll`、JSON 诊断（按 `(package, file, startByte, code)` 排序）与 `Zeno.api` 必须 100% 确定性；禁止依赖哈希遍历顺序或系统时间/路径差异，否则 `compiler2.ll == compiler3.ll` 或 `runtime1.ll == runtime2.ll` 门禁会失败。
 8. **延后特性显式诊断**：延后实现项必须显式报对应诊断码，见 [CLI 契约](docs/CLI_CONTRACT.md)；`compile-fail` 用例禁止用 staged 诊断蒙混通过。

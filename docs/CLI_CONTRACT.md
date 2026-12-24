@@ -163,7 +163,7 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 | `tests/spec/codegen-*`、`incremental-*` | `zeno layout-check --format json` / `zeno incremental-check --format json` | 校验 TOML 内 `[expect.layout]`、`[expect.mir]`、`[expect]` 断言 |
 | `tests/spec/context-query/<case>/` | 按目录内 `case.json` 的 `steps` 逐条运行 `zeno context ... --json`；`capture` 可保存某字段，后续步骤用 `sameAsCaptured` 断言一致 | 校验退出码、`queryStatus`/`sourceStatus`、目标类型与事实、失效事实、可用性、候选、草稿覆盖、跨命令快照一致性及歧义/无目标结果；`unchanged` 列出的源文件保持字节不变 |
 | `tests/spec/patch-preview/<case>/` | 按目录内 `case.json` 的 `steps` 运行 `zeno preview ... --json [--run-affected]`；支持 `capture`、`sameAsCaptured` 与 `notSameAsCaptured` | 校验公开契约差异、受影响调用方、建议/执行测试、示例依赖与差分发现、拒绝过期/重叠/越界/非 UTF-8 边界编辑、公开摘要 `E0312` 失败项及工作区文件不变 |
-| `compiler/`、`runtime/`、`lib/zeno/{core,alloc,std}/` | `zeno test <pkg> --diagnostic-format json` | 五个包的 `package-tests` 分类：运行 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试，退出码 `0`、零错误诊断 |
+| `compiler/`、`lib/zeno/{core,runtime,alloc,std}/` | `zeno test <pkg> --diagnostic-format json` | 五个包的 `package-tests` 分类：运行 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试，退出码 `0`、零错误诊断 |
 | `examples/*.zn` | `zeno test <file.zn>`（`hello.zn` 额外执行 `zeno build` 并运行二进制核对 stdout） | 普通示例退出码 `0`；延期示例要求 `check` 通过、`test` 报告同行同码的延期诊断 |
 
 ---

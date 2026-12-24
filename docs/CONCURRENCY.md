@@ -130,7 +130,7 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 4. 若 `offload` 创建失败，闭包被销毁但原始 `holder` 仍持有 buffer，read 返回 `Err(IoError.Other)` 并交还 buffer；若调用方丢弃未完成的 read future，协程帧清理会同时取消/等待其作用域内的子任务，buffer 不会提前释放。
 5. `Vec<U8>` 提供窄接口：`spareCapacityMutBytes` 返回覆盖整个已分配容量的原始可变字节视图，`setByteLength` 在确认 `length <= capacity` 后发布已初始化长度，不暴露 `Vec` 内部存储布局。
 
-## 6. 运行时调度器（`runtime/src/task.zn`）
+## 6. 运行时调度器（`lib/zeno/runtime/src/task.zn`）
 
 调度器完全由纯 Zeno 实现，不依赖 C++ 或宿主线程池，所有导出符号为 `runtime.task.<name>`。
 

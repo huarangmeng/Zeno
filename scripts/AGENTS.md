@@ -54,7 +54,7 @@ scripts/dev_verify.sh --test compiler --filter zeno.resolve
 # 指定分类测试（package-tests 会依次运行 compiler/runtime/core/alloc/std 包级测试）
 scripts/dev_verify.sh --spec --category package-tests --filter core
 
-# 改了 runtime/ 时顺带重编纯 Zeno 运行时并跑 4/4 烟雾测试
+# 改了 lib/zeno/runtime/ 时顺带重编纯 Zeno 运行时并跑 4/4 烟雾测试
 scripts/dev_verify.sh --with-runtime
 ```
 

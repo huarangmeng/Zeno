@@ -80,6 +80,9 @@ ZENO_RUNTIME_API int32_t
 zeno_runtime_once_call(zeno_runtime_once *once,
                       zeno_runtime_once_function function,
                       void *context) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.sync.onceCall");
+ZENO_RUNTIME_API int32_t
+zeno_runtime_once_call_no_arg(zeno_runtime_once *once,
+                             void (*function)(void)) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.sync.onceCallNoArg");
 
 enum zeno_runtime_memory_order {
   ZENO_RUNTIME_MEMORY_ORDER_RELAXED = 0,

@@ -1,6 +1,6 @@
-# `runtime/` AI 指南（纯 Zeno 宿主运行时 `runtime`）
+# `lib/zeno/runtime/` AI 指南（纯 Zeno 宿主运行时 `runtime`）
 
-`runtime/` 是正式的纯 Zeno 宿主运行时库（`Zeno.toml`：`name = "runtime"`, `kind = "library"`, `profile = "hosted"`, `panic.strategy = "trap"`, `trust.ffi = true`, `trust.rawMemory = true`）。含 `src/sys/` 平台适配层，通过 `core.raw` 与 `trust extern "C"` 直调 OS 系统库，导出 `runtime.<mod>.<name>` C ABI 符号，**零 C++ 源码、零 `libc++`/`libstdc++` 依赖**。支持目标：`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu`、`x86_64-pc-windows-msvc`。
+`lib/zeno/runtime/` 是第四个内建包（`runtime`）中的纯 Zeno 宿主运行时库（`Zeno.toml`：`name = "runtime"`, `kind = "library"`, `profile = "hosted"`, `panic.strategy = "trap"`, `trust.ffi = true`, `trust.rawMemory = true`）。含 `src/sys/` 平台适配层，通过 `core.raw` 与 `trust extern "C"` 直调 OS 系统库，导出 `runtime.<mod>.<name>` C ABI 符号，**零 C++ 源码、零 `libc++`/`libstdc++` 依赖**。支持目标：`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu`、`x86_64-pc-windows-msvc`。
 
 ## 1. 分层：顶层宿主模块 + `sys/` 适配层
 
@@ -11,7 +11,7 @@
 | `src/alloc.zn` | `runtime.alloc.{allocate,deallocate,reallocate,allocatePages,deallocatePages}`（底层由 `sys.mem` 管理堆分配和页映射） |
 | `src/panic.zn` | `runtime.panic.{abort,trap,oomAbort,oomTrap,captureStack}`（诊断和帧缓冲使用栈存储，平台能力由 `sys.panic` 提供） |
 | `src/thread.zn` | `runtime.thread.{spawn,join,detach}`（不透明句柄，底层走 `sys.thread`） |
-| `src/sync.zn` | `runtime.sync.{mutex*,condvar*,once*,atomicU64*}`（底层走 `sys.sync`） |
+| `src/sync.zn` | `runtime.sync.{mutex*,condvar*,once*,atomicU64*}`（底层走 `sys.sync`；`onceCallNoArg` 通过 `sys/callback.zn` 适配零参 C 回调） |
 | `src/task.zn` | `runtime.task.{runtimeCreate,runtimeRelease,spawn,spawnBlocking,spawnLocal,wake,cancel,wait,isCompleted,registerWaiter,release,currentTask,currentCancelled,currentScheduler}`（双 worker 池、tagged 无锁 worker 队列与批量窃取、idle 唤醒/有限自旋、节点 slab、持久 WakeSlot 句柄表与代际 token、分片 bucket 节点级阻塞等待与等待记录池、无锁完成通知与任务内调度器查询） |
 | `src/io.zn` | `runtime.io.{bufferFree,readStdin,writeStdout,writeStderr,fileOpen,fileCreate,fileRead,fileWrite,fileFlush,fileClose}` |
 | `src/fs.zn` | `runtime.fs.{readAll,writeAll,writeAtomic,createDir,tempDir,createDirAll,removeFile,removeDirAll,rename,exists,metadata,canonicalize,readDir,dirListFree}` |
@@ -51,8 +51,9 @@
    - Win32 `HANDLE` 以 `U64` 传输；互斥量/条件变量槽固定 64B（`SRWLOCK` 8B 在偏移 0，owner/waiter 计数在偏移 16）；线程记录用引用计数管理 owner 与线程双所有权，`detachSelf` 通过 TLS 定位当前记录。
    - 符号名保持 `runtime.*` 含点号；COFF/MSVC 与 MinGW GNU 目标均由 `clang` 直出对象。
 8. **底层地址计算一律使用回绕运算**：指针地址算术必须使用 `+%`/`-%`/`*%`；`panic` 路径禁止堆分配。
-9. **四方同步**：修改任何 `@Layout(C)` 结构体字段或导出符号签名时，必须同步更新：
-   - `compiler/src/llvm/state.zn` 与 `compiler/src/llvm/{runtimeAbi,shimsCollections,shimsHost}.zn`；
+9. **四方同步**：修改任何 `@Layout(C)` 结构体字段、导出符号签名或 `@May` 接口效果时，必须同步更新：
+   - `lib/zeno/std/src/*.zn` 的直接 `use runtime.*` 调用与 `runtime.sys.types` 共享类型；
+   - `compiler/src/llvm/state.zn` 与 `compiler/src/llvm/{runtimeAbi,shimsCollections}.zn`（后端从 runtime 接口 HIR 生成 declare）；
    - `tests/runtime/include/*.h`（`ZENO_RUNTIME_ASM("runtime.*")`）与 `tests/runtime/run_smoke.sh`。
 
 ## 3. 构建与验证命令
@@ -62,20 +63,20 @@
 scripts/dev_verify.sh --with-runtime --no-self
 
 # 2. 手动单独编译纯 Zeno 运行时为静态库并校验（本地默认 -O0；发布优化时显式加 --release）
-out/bootstrap/zeno build runtime --emit llvm-ir -o out/dev/runtime.ll
-out/bootstrap/zeno build runtime --emit obj -o out/dev/runtime.o
+out/bootstrap/zeno build lib/zeno/runtime --emit llvm-ir -o out/dev/runtime.ll
+out/bootstrap/zeno build lib/zeno/runtime --emit obj -o out/dev/runtime.o
 rm -f out/dev/libzeno-runtime.a && ar rcs out/dev/libzeno-runtime.a out/dev/runtime.o
 tests/runtime/run_smoke.sh out/dev/libzeno-runtime.a
 
 # 2.5 运行 runtime 包级黑盒测试（tests/）
-out/bootstrap/zeno test runtime
+out/bootstrap/zeno test lib/zeno/runtime
 
 # 3. 完整纯 Zeno 双不动点验证（产出 out/bootstrap/zeno 与 out/bootstrap/libzeno-runtime.a）
 scripts/verify_bootstrap.sh
 
 # 4. Windows 目标类型检查/IR 编译（跨平台时设置三元组）
-ZENO_HOST_TRIPLE=x86_64-pc-windows-gnu out/bootstrap/zeno check runtime
-ZENO_HOST_TRIPLE=x86_64-pc-windows-msvc out/bootstrap/zeno check runtime
+ZENO_HOST_TRIPLE=x86_64-pc-windows-gnu out/bootstrap/zeno check lib/zeno/runtime
+ZENO_HOST_TRIPLE=x86_64-pc-windows-msvc out/bootstrap/zeno check lib/zeno/runtime
 ```
 
 CI：`.github/workflows/ci.yml` 包含 Linux 使用预置种子执行双不动点自举 + 89 项回归（成功后刷新种子缓存）、Windows GNU 原生重建/自测/89 项及 4 套运行时烟雾测试，并附带 MSVC 目标对象编译门禁。

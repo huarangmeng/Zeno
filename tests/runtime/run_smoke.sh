@@ -56,6 +56,7 @@ EXPECTED_SYMBOLS=(
     runtime.sync.onceCreate
     runtime.sync.onceDestroy
     runtime.sync.onceCall
+    runtime.sync.onceCallNoArg
     runtime.sync.atomicU64Init
     runtime.sync.atomicU64Load
     runtime.sync.atomicU64Store

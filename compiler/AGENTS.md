@@ -47,7 +47,7 @@ main.zn (CLI 解析与分发)
 
 - **`src/cache/`**：`codec.zn`（紧凑二进制读写器 `BinWriter`/`BinReader`、48 字节自认证块头、LEB128 变长整数、单段 UTF-8 `StrPool` 与 16 字节 `Hash16Pool`）、`store.zn`（双域 `CacheLayout`：按包 `<pkg>/build/` 增量构建域 + 全局 `~/.zeno/cache/` CLI 查询域、只读上游回退、256 路扇出不可变块存储、`tools.zbin`、`ZOB2` 对象块校验/恢复与 LRU 配额清理）、`packageArtifact.zn`（可复用二进制包产物 `<pkgBuild>/artifact/`，`ZPA1`/`ZPI1` 编解码与接口稳定指纹）、`snapshotStore.zn`（统一纯 Zeno `build`/`check --changed` 二进制快照 `snapshots/*.zsnap` 与跨包多对象库 `ZLN3` 重链）。
 - **`src/session/`**：`snapshot.zn`（不可变输入快照：清单/锁文件/依赖图）、`run.zn`（`check`/`build`/`test`/`api` 会话编排、纯 Zeno 无变化构建与检查快照早退、包级独立编译编排、Dev 多单元增量构建、`zeno test` 快照命中早退/失败续跑/报告输出与 `parseUsizeDigits`）、`emit.zn`（`compileProduct` 与 `compileMultiUnitProduct`：子集 MIR → 独立包/多单元 LLVM 发射 → 工具链）。
-- **`src/driver/`**：`dependencyGraph.zn`（本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`packageBuild.zn`（自底向上包级独立编译 `core`→`alloc`→`std`→本地依赖包、8 分节 `PackageArtifact` 提取、`injectUpstreamArtifactEffects` 闭包包效果注入、包内连续多编辑 `file-index`/`module-summaries`/`query-*`/`dependency-index` 增量复用与大包多单元 `.zobj` 并行增量编译）、`depIndex.zn`（内存反向桶与迭代 Tarjan SCC 求解器）、`depStore.zn`（按 Key 哈希分桶的懒加载二进制反向依赖索引 `dependency-index/` 与 O(脏分片) delta 补丁）、`queryStore.zn`（`ZQI2` 根索引 + 热冷分离分片 `ZQH2`/`ZQC2` 编解码与按片依赖边提取）、`queryEngine.zn`（纯 Zeno 分片二进制函数级查询系统与 `beginQuerySessionInCache` 包级入口、基于上游 `interfaceFingerprint` 的跨包接口早停、受影响依赖传播、Tarjan SCC 效果早停与零变更 0 字节早退）、`unitPlan.zn`（规范类型反向解析、剔除预编译上游符号、统一支撑根应用与上游库包的单元规划 `planDevCodegenUnits` 与脏单元按需物化 `materializeDirtyDevUnits`）、`buildState.zn`（阶段计时 `elapsed`、`explain`、纯目录遍历构建/检查快照输入发现与纯 Zeno 回执/重链入口）。
+- **`src/driver/`**：`dependencyGraph.zn`（本地包依赖图、`Zeno.lock` 解析/序列化与传递授权校验，远程依赖报 `E9002`）、`packageBuild.zn`（自底向上包级独立编译 `core`→`runtime`→`alloc`/`std`→本地依赖包；`runtime` 生成接口产物不产对象、链接仍用 `libzeno-runtime.a`；8 分节 `PackageArtifact` 提取、`injectUpstreamArtifactEffects` 闭包包效果注入（含 runtime `@May` 接口效果）、包内连续多编辑 `file-index`/`module-summaries`/`query-*`/`dependency-index` 增量复用与大包多单元 `.zobj` 并行增量编译）、`depIndex.zn`（内存反向桶与迭代 Tarjan SCC 求解器）、`depStore.zn`（按 Key 哈希分桶的懒加载二进制反向依赖索引 `dependency-index/` 与 O(脏分片) delta 补丁）、`queryStore.zn`（`ZQI2` 根索引 + 热冷分离分片 `ZQH2`/`ZQC2` 编解码与按片依赖边提取）、`queryEngine.zn`（纯 Zeno 分片二进制函数级查询系统与 `beginQuerySessionInCache` 包级入口、基于上游 `interfaceFingerprint` 的跨包接口早停、受影响依赖传播、Tarjan SCC 效果早停与零变更 0 字节早退）、`unitPlan.zn`（规范类型反向解析、剔除预编译上游符号、统一支撑根应用与上游库包的单元规划 `planDevCodegenUnits` 与脏单元按需物化 `materializeDirtyDevUnits`）、`buildState.zn`（阶段计时 `elapsed`、`explain`、纯目录遍历构建/检查快照输入发现与纯 Zeno 回执/重链入口）。
 - **`src/backend/`**：`reachability.zn`（入口/导出/析构/虚表 + MIR 操作数可达性）、`layoutAbi.zn`（原 `llvm/layout.zn`，类型尺寸/对齐/ABI 布局与 6.2 单元按需传递类型定义头 `prepareUnitTypeDefCache`/`buildUnitTypeDefsHeader`）、`link.zn`（`runToolchain`/`runToolchainUnits`/`compilePackageUnitsToObjectCache` 由纯 Zeno `Executor`/`offload` 并发恢复缓存 object 或运行 `clang -c` 并链接/写入包对象缓存，含 6.3 有序链接输入与产物摘要一致时跳过最终链接 `ZLO1` 回执，绝不加 `-lc++`）、`codegenUnits.zn`（6.1 逻辑 CGU 数量 `16/32/64/128/256` 与 `--jobs` 并发数解耦、模块优先五层稳定分组、大模块子单元拆分、`stripClosureSegments` 闭包同单元归属与纯标准库专属尾单元隔离）。
 - **`src/cli/`**：
   - `options.zn`：`CliOptions`、`reportDiagnostics`（`json`→stdout、`text`→stderr）、`formatPublicApi`（`zeno-api 1` 确定性排序）、默认输出路径与文件读写辅助。
@@ -63,7 +63,7 @@ main.zn (CLI 解析与分发)
   - **关键规则**：`//!` 只能位于文件顶部；`///` 必须写在 `@Annotation` 之前且不能挂在 `use`/块内/文件尾。
 
 - **`src/resolve/`**（门面 `resolve.zn`）：
-  - 执行序：`types.zn::discoverBuiltinRoot`（向上最多 16 层找 `lib/zeno/{core,alloc,std}`）→ `fileSummary.zn`/`moduleSummary.zn`（`<queryRoot>` 下分片二进制 `file-index/` 与 `module-summaries/` 摘要缓存加载与延迟解析；上游包统一通过 `PackageArtifact` 注入）→ `loader.zn`（仅收集 `.zn`、校验小驼峰与大小写冲突、未变更文件跳过 Lex/Parse；`zeno test <dir>` 时额外递归发现同级 `tests/**/*.zn` 作为独立黑盒测试包 `tests`）→ `declIndex.zn`（模块无关声明计划 `collectItemPlans`）→ `imports.zn`（`use` 解析、环检测 `E0103`、拓扑排序）→ `symbols.zn`（全局符号表、`builtinRoleFor`、Prelude、`impl` 目标）→ `scopes.zn`（模块作用域、入口 `main.main` 与 `example`）→ `verify.zn`（`E0201`/`E0202` 名称与可见性，未变更依赖面直接复用 `FileSummary`）。
+  - 执行序：`types.zn::discoverBuiltinRoot`（向上最多 16 层找 `lib/zeno/{core,runtime,alloc,std}`）→ `fileSummary.zn`/`moduleSummary.zn`（`<queryRoot>` 下分片二进制 `file-index/` 与 `module-summaries/` 摘要缓存加载与延迟解析；上游包统一通过 `PackageArtifact` 注入）→ `loader.zn`（仅收集 `.zn`、校验小驼峰与大小写冲突、未变更文件跳过 Lex/Parse；`zeno test <dir>` 时额外递归发现同级 `tests/**/*.zn` 作为独立黑盒测试包 `tests`）→ `declIndex.zn`（模块无关声明计划 `collectItemPlans`）→ `imports.zn`（`use` 解析、环检测 `E0103`、拓扑排序）→ `symbols.zn`（全局符号表、`builtinRoleFor`、Prelude、`impl` 目标）→ `scopes.zn`（模块作用域、入口 `main.main` 与 `example`）→ `verify.zn`（`E0201`/`E0202` 名称与可见性，未变更依赖面直接复用 `FileSummary`）。
 
 - **`src/sema/`**（门面 `sema.zn`，依赖图无环，按层收敛）：
   - **状态与基础**：`state.zn`（`SemaState`/`MonoScratch` 代次映射表、`MirPrelowerCache`、`BodyContext`/`FnMeta`/`MethodInfo`/`EffectBound` 等结构）、`support.zn`（诊断、克隆、llvm 符号命名、效果位与模块切换辅助）。
@@ -79,7 +79,7 @@ main.zn (CLI 解析与分发)
   - **关键标记**：`MirLocal.borrowPosition` 与 `MirLocal.passByPtr` 由本阶段设置并由 `llvm/` 消费。
 
 - **`src/llvm/`**（门面 `emitLlvm.zn`）：
-  - `state.zn`（`LlvmEmitter` 与符号/声明缓存；标准库容器为纯 Zeno 实现）、`genericShare.zn`（P7.4 泛型代码膨胀优化：`Vec<T>` 轻量访问器直降分类与基于 `GenericCodegenKey` 的布局/对齐/ABI/析构/结构填充等价代码共享 `zeno.gshare.<hash>`）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、`Vec<T>.{len,isEmpty,capacity,view,viewMut}` 调用点直降、Drop 与原生 `@main` + `@runtime.env.init`）。
+  - `state.zn`（`LlvmEmitter` 与符号/声明缓存；标准库容器为纯 Zeno 实现）、`genericShare.zn`（P7.4 泛型代码膨胀优化：`Vec<T>` 轻量访问器直降分类与基于 `GenericCodegenKey` 的布局/对齐/ABI/析构/结构填充等价代码共享 `zeno.gshare.<hash>`）、`runtimeAbi.zn`（`@.str.N` 池、`static`、从 runtime 接口 HIR 生成 `declare`（单一模块与多单元）与 panic/oom info、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建集合与 `core.raw` 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、`Vec<T>.{len,isEmpty,capacity,view,viewMut}` 调用点直降、Drop 与原生 `@main` + `@runtime.env.init`）。
 
 ## 3. 诊断错误码速查（权威定义见 `src/diag.zn`）
 
@@ -101,7 +101,7 @@ main.zn (CLI 解析与分发)
 ## 4. 架构不变量与高频避坑点
 
 1. **扁平 Arena 重分配安全**：向 `Vec` 扩容前必须先拷贝读取出的字段值，切勿跨 `addExpr`/`addPattern`/`push` 保持对旧槽位的借用（参见 `sema/mono.zn`）。
-2. **硬编码结构体布局四方同步**：`llvm/state.zn` 中的集合/宿主 LLVM 结构体常量必须与 `runtime/src/*.zn` 的 `@Layout(C)` 字段顺序及 `tests/runtime/include/*.h` 逐字段一致；所有运行时符号均为 `runtime.<mod>.<name>`。
+2. **硬编码结构体布局四方同步**：`llvm/state.zn` 中的集合 LLVM 结构体常量必须与 `lib/zeno/runtime/src/*.zn` 的 `@Layout(C)` 字段顺序（`runtime.sys.types` 与 `std` 共享）及 `tests/runtime/include/*.h` 逐字段一致；所有运行时符号均为 `runtime.<mod>.<name>`。
 3. **绝对确定性（双不动点）**：所有模块遍历、符号/API 输出、临时寄存器与诊断排序必须确定性；禁止依赖哈希顺序或绝对路径；LLVM IR 使用 opaque pointers（`ptr`）。
 4. **字符串字面量双大括号**：在 `.zn` 中拼写 LLVM IR 或 JSON 时，字面 `{` / `}` 必须双写为 `{{` / `}}`。
 5. **CLI 退出码契约**：`0` 成功、`1` 检查/构建/测试失败、`2` CLI 参数错误、`3` ICE（见 [docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md)）。

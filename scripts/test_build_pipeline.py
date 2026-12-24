@@ -1332,7 +1332,7 @@ def p3_incremental_summaries_and_dep_index(zeno, root):
 
     # 1. Cold check builds upstream PackageArtifacts (`core`, `alloc`, `std`, `depLib`) and parses only p3App files.
     _, s_cold = check_stats(0)
-    assert s_cold["packages_compiled"] == 4, s_cold
+    assert s_cold["packages_compiled"] == 5, s_cold
     assert s_cold["files_parsed"] < s_cold["files_discovered"], s_cold
 
     # 2. P3.1 + P3.2 + P3.3: Edit 1 private fn in parser.zn -> files_parsed=1, modules_resolved=1,
@@ -1419,7 +1419,7 @@ def p3_incremental_summaries_and_dep_index(zeno, root):
         "pub fun depAdd(x: I32) -> I32 { return depPriv(x) }\n"
     )
     _, s_dep = check_stats(0)
-    assert s_dep["packages_compiled"] == 1 and s_dep["packages_reused"] == 3, s_dep
+    assert s_dep["packages_compiled"] == 1 and s_dep["packages_reused"] == 4, s_dep
     assert s_dep["files_parsed"] == 0, s_dep
     assert s_dep["modules_resolved"] == 0, s_dep
     assert s_dep["functions_checked"] == 0, s_dep
@@ -1471,7 +1471,7 @@ def sharded_cache_corruption_isolation(zeno, root):
 
     # 1. Cold check populates semantic package-artifacts in query store and sharded caches for shardPkg's 31 modules.
     s_cold = run_check()
-    assert s_cold["packages_compiled"] == 3, s_cold
+    assert s_cold["packages_compiled"] == 4, s_cold
     assert s_cold["files_parsed"] == mod_count + 1, s_cold
     q_cache = cache / "query"
     hot_shards = sorted((q_cache / "query-data" / "h").rglob("*.zqh"))
@@ -1530,10 +1530,10 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
     # Cold Project A populates `query/package-artifacts/` + `query/snapshots/` without touching `build/`.
     run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
     sa1 = json.loads(sj.read_text())
-    assert sa1["packages_compiled"] == 3 and sa1["files_discovered"] > 20, sa1
+    assert sa1["packages_compiled"] == 4 and sa1["files_discovered"] > 20, sa1
     assert sa1["files_parsed"] <= 6 and sa1["functions_checked"] == 1, sa1
     assert sa1["declarations_rebuilt"] <= 4 and sa1["declarations_reused"] > 800, sa1
-    assert len(list((cache / "query" / "package-artifacts").rglob("*.zpa"))) >= 3
+    assert len(list((cache / "query" / "package-artifacts").rglob("*.zpa"))) >= 4
     assert not (cache / "build").exists()
 
     # Warm zero-change Project A must hit check snapshot directly (0 parsed, 0 checked, 0 written!).
@@ -1547,8 +1547,8 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
     # First-ever COLD compile of Project B must reuse `core`/`alloc`/`std` PackageArtifacts!
     run([zeno, "check", proj_b, "--changed", "--cache-dir", cache, "--stats-json", sj])
     sb1 = json.loads(sj.read_text())
-    assert sb1["packages_compiled"] == 0 and sb1["packages_reused"] == 3, sb1
-    assert sb1["package_summaries_reused"] >= 3, sb1
+    assert sb1["packages_compiled"] == 0 and sb1["packages_reused"] == 4, sb1
+    assert sb1["package_summaries_reused"] >= 4, sb1
     assert sb1["files_summary_reused"] == sb1["files_discovered"] - 1, sb1
     assert sb1["modules_resolved"] == 1, sb1
     assert sb1["modules_summary_reused"] >= 20, sb1
@@ -1618,7 +1618,7 @@ def separate_package_stdlib_cross_project_reuse(zeno, root):
 
     run([zeno, "build", proj_a, "--cache-dir", cache, "--stats-json", sj, "-o", bin_a])
     sa = json.loads(sj.read_text())
-    assert sa["packages_compiled"] == 3 and sa["packages_reused"] == 0, sa
+    assert sa["packages_compiled"] == 4 and sa["packages_reused"] == 0, sa
     stdlib_objs = sa["package_objects_compiled"]
     assert stdlib_objs >= 3 and sa["package_objects_reused"] == 0, sa
     assert sa["functions_checked"] == 1 and sa["objects_compiled"] == 1, sa
@@ -1628,7 +1628,7 @@ def separate_package_stdlib_cross_project_reuse(zeno, root):
     # Brand-new Project B first-ever cold build: 0 stdlib packages compiled, 3 reused!
     run([zeno, "build", proj_b, "--cache-dir", cache, "--stats-json", sj, "-o", bin_b])
     sb = json.loads(sj.read_text())
-    assert sb["packages_compiled"] == 0 and sb["packages_reused"] == 3, sb
+    assert sb["packages_compiled"] == 0 and sb["packages_reused"] == 4, sb
     assert sb["package_objects_compiled"] == 0 and sb["package_objects_reused"] == stdlib_objs, sb
     assert sb["functions_checked"] == 1 and sb["objects_compiled"] == 1, sb
     assert sb["files_parsed"] <= 5, sb
@@ -1708,7 +1708,7 @@ def separate_package_dep_interface_cutoff_and_propagation(zeno, root):
     run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
     s1 = json.loads(sj.read_text())
     total_pkg_objs = s1["package_objects_compiled"]
-    assert s1["packages_compiled"] == 5 and total_pkg_objs >= 5, s1
+    assert s1["packages_compiled"] == 6 and total_pkg_objs >= 5, s1
     assert run([out_bin]).stdout == "43\n"
 
     # 2. Private impl edit in util (secretBias 10 -> 50): ONLY util recompiles!
@@ -1722,7 +1722,7 @@ def separate_package_dep_interface_cutoff_and_propagation(zeno, root):
     )
     run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
     s2 = json.loads(sj.read_text())
-    assert s2["packages_compiled"] == 1 and s2["packages_reused"] == 4, s2
+    assert s2["packages_compiled"] == 1 and s2["packages_reused"] == 5, s2
     assert s2["package_objects_compiled"] == 1 and s2["package_objects_reused"] == total_pkg_objs - 1, s2
     assert s2["functions_checked"] == 0, s2
     assert s2["objects_compiled"] == 0 and s2["objects_reused"] == 1, s2
@@ -1876,7 +1876,7 @@ def separate_package_sibling_generic_dedup_and_vtable(zeno, root):
     sj = root / "diamond.stats.json"
     run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
     st = json.loads(sj.read_text())
-    assert st["packages_compiled"] == 6 and st["package_objects_compiled"] >= 6, st
+    assert st["packages_compiled"] == 7 and st["package_objects_compiled"] >= 6, st
     # 17 + 31 + 20 + 7 = 75
     assert run([out_bin]).stdout == "75\n"
 
@@ -1914,7 +1914,7 @@ def separate_package_artifact_corruption_fallback(zeno, root):
     run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
     s0 = json.loads(sj.read_text())
     total_pkg_objs = s0["package_objects_compiled"]
-    assert s0["packages_compiled"] == 4 and total_pkg_objs >= 4, s0
+    assert s0["packages_compiled"] == 5 and total_pkg_objs >= 4, s0
     assert run([out_bin]).stdout == "777\n"
 
     # 1. Corrupt 1 `.zpa` blob + remove build snapshot so package-artifacts are probed.
@@ -1926,7 +1926,7 @@ def separate_package_artifact_corruption_fallback(zeno, root):
     out_bin.unlink()
     run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
     s_zpa = json.loads(sj.read_text())
-    assert s_zpa["packages_compiled"] == 1 and s_zpa["packages_reused"] == 3, s_zpa
+    assert s_zpa["packages_compiled"] == 1 and s_zpa["packages_reused"] == 4, s_zpa
     assert s_zpa["objects_compiled"] == 0 and s_zpa["objects_reused"] == 1, s_zpa
     assert run([out_bin]).stdout == "777\n"
 
@@ -1943,7 +1943,7 @@ def separate_package_artifact_corruption_fallback(zeno, root):
     out_bin.unlink()
     run([zeno, "build", app_dir, "--cache-dir", cache, "--stats-json", sj, "-o", out_bin])
     s_obj = json.loads(sj.read_text())
-    assert s_obj["packages_compiled"] == 1 and s_obj["packages_reused"] == 3, s_obj
+    assert s_obj["packages_compiled"] == 1 and s_obj["packages_reused"] == 4, s_obj
     assert s_obj["package_objects_compiled"] == 1 and s_obj["package_objects_reused"] == total_pkg_objs - 1, s_obj
     assert s_obj["objects_compiled"] == 0 and s_obj["objects_reused"] == 1, s_obj
     assert run([out_bin]).stdout == "777\n"
@@ -1970,7 +1970,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     # Copy stdlib sources into isolated workspace so discoverBuiltinRoot finds ws/lib/zeno.
     repo_stdlib = Path(__file__).resolve().parent.parent / "lib" / "zeno"
     ws_stdlib = ws / "lib" / "zeno"
-    for pkg in ("core", "alloc", "std"):
+    for pkg in ("core", "runtime", "alloc", "std"):
         shutil.copytree(repo_stdlib / pkg / "src", ws_stdlib / pkg / "src")
         for meta in ("Zeno.toml", "Zeno.lock"):
             src_meta = repo_stdlib / pkg / meta
@@ -2029,7 +2029,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
     assert (global_query / "query-index").is_dir()
     assert (global_query / "stats" / "query-last.json").is_file()
-    assert len(list((global_query / "package-artifacts").rglob("*.zpa"))) >= 4
+    assert len(list((global_query / "package-artifacts").rglob("*.zpa"))) >= 5
     for pkg in ("core", "alloc", "std"):
         assert not (ws_stdlib / pkg / "build").exists(), f"check must not create {pkg}/build"
     assert not (dep_dir / "build").exists(), "check must not create dep/build"
@@ -2040,7 +2040,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     assert_run([local_zeno, "build", app_dir, "--stats-json", sj, "-o", out_bin])
     sb = json.loads(sj.read_text())
     total_pkg_objs = sb["package_objects_compiled"]
-    assert sb["packages_compiled"] == 4 and total_pkg_objs >= 4, sb
+    assert sb["packages_compiled"] == 4 and sb["packages_reused"] == 1 and total_pkg_objs >= 4, sb
     assert assert_run([out_bin]).stdout == "42\n"
     for pkg in ("core", "alloc", "std"):
         pkg_build = ws_stdlib / pkg / "build"
@@ -2092,7 +2092,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     out_bin.unlink()
     assert_run([local_zeno, "build", app_dir, "--stats-json", sj, "-o", out_bin])
     sd = json.loads(sj.read_text())
-    assert sd["packages_compiled"] == 1 and sd["packages_reused"] == 3, sd
+    assert sd["packages_compiled"] == 1 and sd["packages_reused"] == 4, sd
     assert sd["package_objects_compiled"] == 1 and sd["package_objects_reused"] == total_pkg_objs - 1, sd
     assert sd["objects_compiled"] == 0 and sd["objects_reused"] == 1, sd
     assert (dep_dir / "build" / "objects").is_dir()
@@ -2126,7 +2126,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     try:
         assert_run([local_zeno, "build", ro_app, "--stats-json", sj, "-o", ro_bin])
         s_ro1 = json.loads(sj.read_text())
-        assert s_ro1["packages_compiled"] == 1 and s_ro1["packages_reused"] == 3, s_ro1
+        assert s_ro1["packages_compiled"] == 1 and s_ro1["packages_reused"] == 4, s_ro1
         assert not (ro_dep / "build").exists(), "read-only dep must not have build/"
         assert len(list((ro_app / "build" / "deps" / "roDep" / "objects").rglob("*.zobj"))) == 1
         assert assert_run([ro_bin]).stdout == "99\n"
@@ -2164,7 +2164,7 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
         (ws / "bin" / "libzeno-runtime.a").symlink_to(rt_src)
     repo_stdlib = Path(__file__).resolve().parent.parent / "lib" / "zeno"
     ws_stdlib = ws / "lib" / "zeno"
-    for pkg in ("core", "alloc", "std"):
+    for pkg in ("core", "runtime", "alloc", "std"):
         shutil.copytree(repo_stdlib / pkg / "src", ws_stdlib / pkg / "src")
         for meta in ("Zeno.toml", "Zeno.lock"):
             src_meta = repo_stdlib / pkg / meta
@@ -2242,7 +2242,7 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     # 1. Cold build
     assert_run([local_zeno, "build", app_dir, "--explain-rebuild", "--stats-json", sj, "-o", out_bin])
     s0 = json.loads(sj.read_text())
-    assert s0["packages_compiled"] == 4 and s0["packages_reused"] == 0, s0
+    assert s0["packages_compiled"] == 5 and s0["packages_reused"] == 0, s0
     big_objs = list((lib_dir / "build" / "objects").rglob("*.zobj"))
     assert len(big_objs) == 8, f"expected 8 codegen units for 145-fn bigLib, got {len(big_objs)}"
     stdlib_objs = s0["package_objects_compiled"] - 8
@@ -2257,7 +2257,7 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     (lib_dir / "src" / "m0.zn").write_text(render_mod(0, bias0=100))
     r1 = assert_run([local_zeno, "build", app_dir, "--explain-rebuild", "--stats-json", sj, "-o", out_bin])
     s1 = json.loads(sj.read_text())
-    assert s1["packages_compiled"] == 1 and s1["packages_reused"] == 3, s1
+    assert s1["packages_compiled"] == 1 and s1["packages_reused"] == 4, s1
     assert s1["package_files_parsed"] <= 5, s1
     assert s1["package_functions_checked"] == 1, s1
     assert s1["package_functions_reused"] >= 140, s1
@@ -2271,7 +2271,7 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     (lib_dir / "src" / "m5.zn").write_text(render_mod(5, bias0=205))
     r2 = assert_run([local_zeno, "build", app_dir, "--explain-rebuild", "--stats-json", sj, "-o", out_bin])
     s2 = json.loads(sj.read_text())
-    assert s2["packages_compiled"] == 1 and s2["packages_reused"] == 3, s2
+    assert s2["packages_compiled"] == 1 and s2["packages_reused"] == 4, s2
     assert s2["package_files_parsed"] <= 5, s2
     assert s2["package_functions_checked"] == 1, s2
     assert s2["package_functions_reused"] >= 140, s2
@@ -2287,7 +2287,7 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     m11.write_text(m11.read_text() + "// comment-only continuous incremental edit\n")
     r3 = assert_run([local_zeno, "build", app_dir, "--explain-rebuild", "--stats-json", sj, "-o", out_bin])
     s3 = json.loads(sj.read_text())
-    assert s3["packages_compiled"] == 1 and s3["packages_reused"] == 3, s3
+    assert s3["packages_compiled"] == 1 and s3["packages_reused"] == 4, s3
     assert s3["package_files_parsed"] == 1, s3
     assert s3["package_functions_checked"] == 0, s3
     assert s3["package_functions_reused"] >= 144, s3
@@ -2303,7 +2303,7 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     (lib_dir / "src" / "m8.zn").write_text(render_mod(8, bias0=88))
     assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
     sc = json.loads(sj.read_text())
-    assert sc["packages_compiled"] == 1 and sc["packages_reused"] == 3, sc
+    assert sc["packages_compiled"] == 1 and sc["packages_reused"] == 4, sc
     assert sc["package_files_parsed"] == 1, sc
     assert sc["package_functions_checked"] == 1, sc
     assert sc["package_functions_reused"] >= 140, sc
@@ -2376,7 +2376,7 @@ def decoupled_cgu_module_first_and_link_skip(zeno, root):
     r1 = run(args)
     s1 = json.loads(sj.read_text())
     assert s1["objects_compiled"] == 1 and s1["objects_reused"] == 15, (s1, r1.stderr)
-    assert s1["files_parsed"] <= 5, s1
+    assert s1["files_parsed"] <= 6, s1
     assert int(run([out_bin]).stdout.strip()) == base_out + 100
 
     # 3. Edit 1 fn in large module giant.zn (+50): compiles strictly 1 of giant's 2 sub-units!
