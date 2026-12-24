@@ -1,82 +1,216 @@
 //! Records effects from the cleanup paths shared with native code generation.
+//!
+//! Uses a cached per-type destructor & drop-summary table (`DropTypeSummaryCache`)
+//! plus batch BitSet drop-flag flow (`analyzeDropFlow`), and retains lowered
+//! MIR functions in `state.preloweredMir` during builds so backend lowering does
+//! not re-lower the same function bodies twice.
 
 use core.mem.replace
 use zeno.diag.Span
 use zeno.hir.{
-    HirEffectBits, HirFnId, HirModule, HirTypeId, effectForeignCall, effectMayBlock,
-    effectReadsMemory, effectWritesMemory, noHirFn, noHirType,
+    HirBodyId, HirEffectBits, HirFnId, HirModule, HirTypeId, effectForeignCall, effectMayBlock,
+    effectReadsMemory, effectWritesMemory, noHirBody, noHirFn, noHirType,
 }
 use zeno.lowerMir.newMirLowerContext
-use zeno.lowerMir.dropFlow.dropFlagMayBeSet
-use zeno.mir.{MirFunction, MirPlace, defaultMirLowerOptions, noMirDropFlag}
+use zeno.lowerMir.dropFlow.{DropFlowAnalysis, analyzeDropFlow}
+use zeno.manifest.PanicStrategy
+use zeno.mir.{
+    MirFunction, MirPlace, defaultMirLowerOptions, emptyMirPrelowerCache, noMirDropFlag,
+}
 use zeno.sema.state.{FnMeta, SemaState}
 
-fun visitMember(hir: HirModule, owner: HirTypeId, member: HirTypeId,
-    mut seen: Vec<HirTypeId>, mut calls: Vec<HirFnId>) -> HirEffectBits {
-    let concrete = hir.typeMember(owner, member)
-    return visitDrop(hir, if concrete == noHirType { member } else { concrete }, mut seen, mut calls)
+struct DropTypeSummaryCache {
+    destructorByType: Vec<HirFnId>
+    // 0 = unvisited, 1 = visiting (cycle guard), 2 = cached
+    state: Vec<U8>
+    effects: Vec<HirEffectBits>
+    callsStart: Vec<USize>
+    callsLen: Vec<USize>
+    callsPool: Vec<HirFnId>
 }
 
-fun visitDrop(hir: HirModule, typeId: HirTypeId, mut seen: Vec<HirTypeId>,
-    mut calls: Vec<HirFnId>) -> HirEffectBits {
-    if typeId >= hir.types.len() { return 0 }
-    let ty = hir.typeAt(typeId)
-    if ty.isCopy { return 0 }
-    for i in 0..seen.len() {
-        if seen.at(i) == typeId { return 0 }
+fun newDropTypeSummaryCache(hir: HirModule) -> DropTypeSummaryCache {
+    let typeCount = hir.types.len()
+    var destructorByType = Vec::<HirFnId>.withCapacity(typeCount)
+    var state = Vec::<U8>.withCapacity(typeCount)
+    var effects = Vec::<HirEffectBits>.withCapacity(typeCount)
+    var callsStart = Vec::<USize>.withCapacity(typeCount)
+    var callsLen = Vec::<USize>.withCapacity(typeCount)
+    for _ in 0..typeCount {
+        destructorByType.push(noHirFn)
+        state.push(0)
+        effects.push(0)
+        callsStart.push(0)
+        callsLen.push(0)
     }
-    seen.push(typeId)
+    for i in 0..hir.typeDestructors.len() {
+        let item = hir.typeDestructors.at(i)
+        if item.typeId < typeCount && destructorByType.at(item.typeId) == noHirFn {
+            let _ = destructorByType.replaceAt(item.typeId, item.fnId)
+        }
+    }
+    return DropTypeSummaryCache {
+        destructorByType: move destructorByType,
+        state: move state,
+        effects: move effects,
+        callsStart: move callsStart,
+        callsLen: move callsLen,
+        callsPool: Vec::<HirFnId>.withCapacity(64),
+    }
+}
+
+fun pushUniqueDropCall(mut calls: Vec<HirFnId>, start: USize, fnId: HirFnId) {
+    for i in start..calls.len() {
+        if calls.at(i) == fnId {
+            return
+        }
+    }
+    calls.push(fnId)
+}
+
+fun visitMemberCached(
+    hir: HirModule,
+    owner: HirTypeId,
+    member: HirTypeId,
+    mut cache: DropTypeSummaryCache,
+    mut calls: Vec<HirFnId>,
+    rootStart: USize,
+) -> (HirEffectBits, Bool) {
+    let concrete = hir.typeMember(owner, member)
+    return visitDropCached(
+        hir,
+        if concrete == noHirType { member } else { concrete },
+        mut cache,
+        mut calls,
+        rootStart,
+    )
+}
+
+fun visitDropCached(
+    hir: HirModule,
+    typeId: HirTypeId,
+    mut cache: DropTypeSummaryCache,
+    mut calls: Vec<HirFnId>,
+    rootStart: USize,
+) -> (HirEffectBits, Bool) {
+    if typeId >= hir.types.len() || typeId >= cache.state.len() {
+        return (0, false)
+    }
+    let st = cache.state.at(typeId)
+    if st == 2 {
+        let start = cache.callsStart.at(typeId)
+        let count = cache.callsLen.at(typeId)
+        for i in 0..count {
+            pushUniqueDropCall(mut calls, rootStart, cache.callsPool.at(start + i))
+        }
+        return (cache.effects.at(typeId), false)
+    }
+    if st == 1 {
+        return (0, true)
+    }
+    let ty = hir.typeAt(typeId)
+    if ty.isCopy {
+        let _ = cache.state.replaceAt(typeId, 2)
+        let _ = cache.effects.replaceAt(typeId, 0)
+        let _ = cache.callsLen.replaceAt(typeId, 0)
+        return (0, false)
+    }
+    let _ = cache.state.replaceAt(typeId, 1)
+    var localCalls = Vec::<HirFnId>.withCapacity(2)
     var bits: HirEffectBits = 0
+    var hitCycle = false
     if ty.kind == .Tuple {
         for i in 0..ty.elements.len() {
-            bits = bits | visitDrop(hir, ty.elements.at(i), mut seen, mut calls)
+            let sub = visitDropCached(hir, ty.elements.at(i), mut cache, mut localCalls, 0)
+            bits = bits | sub.0
+            if sub.1 { hitCycle = true }
         }
     } else if ty.kind == .Array && ty.arrayLength != 0 {
-        bits = visitDrop(hir, ty.innerType, mut seen, mut calls)
+        let sub = visitDropCached(hir, ty.innerType, mut cache, mut localCalls, 0)
+        bits = sub.0
+        hitCycle = sub.1
     } else if ty.kind == .Named && ty.declId < hir.decls.len() {
         let decl = hir.decl(ty.declId)
         if decl.kind == .TypeAlias {
-            return visitMember(hir, typeId, decl.targetType, mut seen, mut calls)
-        }
-        if decl.builtinRole != .Interior && decl.hasDestroyFn && decl.destroyFnId != noHirFn {
-            var callee = decl.destroyFnId
-            for i in 0..hir.typeDestructors.len() {
-                let instance = hir.typeDestructors.at(i)
-                if instance.typeId == typeId {
-                    callee = instance.fnId
-                    break
+            let sub = visitMemberCached(hir, typeId, decl.targetType, mut cache, mut localCalls, 0)
+            bits = sub.0
+            hitCycle = sub.1
+        } else if decl.builtinRole != .Interior && decl.hasDestroyFn && decl.destroyFnId != noHirFn {
+            let mapped = cache.destructorByType.at(typeId)
+            let callee = if mapped != noHirFn { mapped } else { decl.destroyFnId }
+            pushUniqueDropCall(mut localCalls, 0, callee)
+            bits = 0
+        } else {
+            let role = decl.builtinRole
+            if role == .File {
+                bits = effectReadsMemory | effectWritesMemory | effectMayBlock | effectForeignCall
+            } else {
+                if role == .MutexGuard || role == .Mutex || decl.qualifiedName.view() == "std.sync.Once" ||
+                    decl.qualifiedName.view() == "std.sync.Condvar" {
+                    bits = effectReadsMemory | effectWritesMemory
                 }
-            }
-            calls.push(callee)
-            return 0
-        }
-        let role = decl.builtinRole
-        if role == .File {
-            return effectReadsMemory | effectWritesMemory | effectMayBlock | effectForeignCall
-        }
-        if role == .MutexGuard || role == .Mutex || decl.qualifiedName.view() == "std.sync.Once" ||
-            decl.qualifiedName.view() == "std.sync.Condvar" {
-            bits = effectReadsMemory | effectWritesMemory
-        }
-        if role == .Interior || role == .Vec || role == .Buffer || role == .Box ||
-            role == .Mutex || role == .Shared || role == .Table {
-            let index: USize = if role == .Table { 1 } else { 0 }
-            if ty.genericArgs.len() > index {
-                bits = bits | visitDrop(hir, ty.genericArgs.at(index).typeId, mut seen, mut calls)
-            }
-            return bits
-        }
-        for i in 0..decl.fields.len() {
-            bits = bits | visitMember(hir, typeId, decl.fields.at(i).typeId, mut seen, mut calls)
-        }
-        for i in 0..decl.variants.len() {
-            let variant = decl.variants.at(i)
-            for j in 0..variant.fields.len() {
-                bits = bits | visitMember(hir, typeId, variant.fields.at(j).typeId, mut seen, mut calls)
+                if role == .Interior || role == .Vec || role == .Buffer || role == .Box ||
+                    role == .Mutex || role == .Shared || role == .Table {
+                    let index: USize = if role == .Table { 1 } else { 0 }
+                    if ty.genericArgs.len() > index {
+                        let sub = visitDropCached(
+                            hir,
+                            ty.genericArgs.at(index).typeId,
+                            mut cache,
+                            mut localCalls,
+                            0,
+                        )
+                        bits = bits | sub.0
+                        if sub.1 { hitCycle = true }
+                    }
+                } else {
+                    for i in 0..decl.fields.len() {
+                        let sub = visitMemberCached(
+                            hir,
+                            typeId,
+                            decl.fields.at(i).typeId,
+                            mut cache,
+                            mut localCalls,
+                            0,
+                        )
+                        bits = bits | sub.0
+                        if sub.1 { hitCycle = true }
+                    }
+                    for i in 0..decl.variants.len() {
+                        let variant = decl.variants.at(i)
+                        for j in 0..variant.fields.len() {
+                            let sub = visitMemberCached(
+                                hir,
+                                typeId,
+                                variant.fields.at(j).typeId,
+                                mut cache,
+                                mut localCalls,
+                                0,
+                            )
+                            bits = bits | sub.0
+                            if sub.1 { hitCycle = true }
+                        }
+                    }
+                }
             }
         }
     }
-    return bits
+    if !hitCycle {
+        let poolStart = cache.callsPool.len()
+        for i in 0..localCalls.len() {
+            cache.callsPool.push(localCalls.at(i))
+        }
+        let _ = cache.effects.replaceAt(typeId, bits)
+        let _ = cache.callsStart.replaceAt(typeId, poolStart)
+        let _ = cache.callsLen.replaceAt(typeId, localCalls.len())
+        let _ = cache.state.replaceAt(typeId, 2)
+    } else {
+        let _ = cache.state.replaceAt(typeId, 0)
+    }
+    for i in 0..localCalls.len() {
+        pushUniqueDropCall(mut calls, rootStart, localCalls.at(i))
+    }
+    return (bits, hitCycle)
 }
 
 fun dropPlaceType(fnItem: MirFunction, place: MirPlace) -> HirTypeId {
@@ -110,20 +244,31 @@ fun recordFunctionDrops(
     fnItem: MirFunction,
     mut meta: FnMeta,
     isCodegenLive: Bool,
+    mut cache: DropTypeSummaryCache,
 ) {
-    var seen = Vec::<HirTypeId>.empty()
-    var calls = Vec::<HirFnId>.empty()
+    var calls = Vec::<HirFnId>.withCapacity(4)
+    var hasFlow = false
+    var flow = DropFlowAnalysis {
+        blockCount: 0,
+        flagCount: 0,
+        wordsPerBlock: 0,
+        reachable: Vec::<Bool>.withCapacity(0),
+        beforeTermBits: Vec::<U64>.withCapacity(0),
+    }
     for i in 0..fnItem.blocks.len() {
         let term = fnItem.block(i).terminator
         if term.kind != .Drop { continue }
         let typeId = dropPlaceType(fnItem, term.dropPlace)
-        seen.clear()
         calls.clear()
-        let bits = visitDrop(hir, typeId, mut seen, mut calls)
+        let summary = visitDropCached(hir, typeId, mut cache, mut calls, 0)
+        let bits = summary.0
         if bits == 0 && calls.len() == 0 { continue }
+        if !hasFlow {
+            flow = analyzeDropFlow(fnItem)
+            hasFlow = true
+        }
         let flag = if term.hasDropFlag { term.dropFlag } else { noMirDropFlag }
-        let possible = dropFlagMayBeSet(fnItem, flag)
-        if possible.at(i) {
+        if flow.mayBeSetAt(i, flag) {
             addDropEffects(mut meta, calls, bits, term.span)
             if isCodegenLive {
                 for c in 0..calls.len() {
@@ -137,22 +282,65 @@ fun recordFunctionDrops(
     }
 }
 
-pub fun recordDropEffects(mut state: SemaState) {
+pub fun recordDropEffects(
+    mut state: SemaState,
+    panicStrategy: PanicStrategy,
+    retainMir: Bool,
+) {
     let span = state.hir.span
+    let fnCount = state.fnMetas.len()
+    if retainMir {
+        if !state.preloweredMir.hasCache || state.preloweredMir.panicStrategy != panicStrategy {
+            state.preloweredMir = emptyMirPrelowerCache()
+            state.preloweredMir.hasCache = true
+            state.preloweredMir.panicStrategy = panicStrategy
+        }
+        if state.preloweredMir.functions.len() < fnCount {
+            state.preloweredMir.functions.reserve(fnCount - state.preloweredMir.functions.len())
+            state.preloweredMir.bodyIds.reserve(fnCount - state.preloweredMir.bodyIds.len())
+            while state.preloweredMir.functions.len() < fnCount {
+                state.preloweredMir.functions.push(None)
+                state.preloweredMir.bodyIds.push(noHirBody)
+            }
+        }
+    } else if state.preloweredMir.hasCache {
+        state.preloweredMir = emptyMirPrelowerCache()
+    }
     let hir = replace(mut state.hir, HirModule.new("", "", span))
-    var ctx = newMirLowerContext(move hir, defaultMirLowerOptions())
-    let hasSemaReachable = state.semaReachable.len() == state.fnMetas.len()
-    for i in 0..state.fnMetas.len() {
+    var mirOptions = defaultMirLowerOptions()
+    mirOptions.panicStrategy = panicStrategy
+    var ctx = newMirLowerContext(move hir, move mirOptions)
+    var dropCache = newDropTypeSummaryCache(ctx.hir)
+    let hasSemaReachable = state.semaReachable.len() == fnCount
+    for i in 0..fnCount {
         // Restored private bodies already carry their inferred effect edges.
         if i < state.bodyReuse.len() && state.bodyReuse.at(i) == .Restored { continue }
         if hasSemaReachable && !state.semaReachable.at(i) { continue }
         let fnItem = ctx.hir.function(i)
         if fnItem.isExtern || !fnItem.hasBody || fnItem.isAsync ||
             fnItem.genericParams.len() > 0 || fnItem.bodyId >= ctx.hir.bodies.len() { continue }
-        ctx.lowerFunctionBody(i)
+        let bodyId = fnItem.bodyId
         let isCodegenLive = i < ctx.hir.reachable.len() && ctx.hir.reachable.at(i)
+        if retainMir && bodyId != noHirBody && i < state.preloweredMir.bodyIds.len() &&
+            state.preloweredMir.bodyIds.at(i) == bodyId {
+            match state.preloweredMir.functions.at(i) {
+                Some(cachedFn) => {
+                    var meta = state.fnMetas.atMut(i)
+                    recordFunctionDrops(mut ctx.hir, cachedFn, mut meta, isCodegenLive, mut dropCache)
+                    continue
+                }
+                None => {}
+            }
+        }
+        let diagBefore = ctx.diagnostics.len()
+        ctx.lowerFunctionBody(i)
         var meta = state.fnMetas.atMut(i)
-        recordFunctionDrops(mut ctx.hir, ctx.currentFn, mut meta, isCodegenLive)
+        recordFunctionDrops(mut ctx.hir, ctx.currentFn, mut meta, isCodegenLive, mut dropCache)
+        if retainMir && ctx.diagnostics.len() == diagBefore && bodyId != noHirBody {
+            let loweredFn = replace(mut ctx.currentFn, MirFunction.new(noHirFn, span, "", ""))
+            let _ = state.preloweredMir.functions.replaceAt(i, Some(move loweredFn))
+            let _ = state.preloweredMir.bodyIds.replaceAt(i, bodyId)
+        }
     }
     state.hir = move ctx.hir
 }

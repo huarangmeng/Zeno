@@ -1,0 +1,1162 @@
+//! Generic codegen deduplication (`GenericCodegenKey`) and trivial `Vec<T>`
+//! direct-lowering classification (P7.4).
+//!
+//! Only monomorphized instances whose generated machine code is provably
+//! behavior-identical (matching template, required layout/alignment, exact
+//! calling convention ABI, drop behavior, allocator/impl selection, and
+//! structural padding layout where values are loaded/stored) share a single
+//! canonical LLVM symbol (`zeno.gshare.<hash>`). Semantic type checking,
+//! contracts, effect inference, and distinct `InstanceId`s remain untouched.
+
+use core.hash.Wyhash64
+use core.traits.Ordering
+use zeno.backend.layoutAbi.{AbiParamMode, AbiReturnMode, abiAggregateDirectLimit}
+use zeno.backend.layoutTable.LayoutTable
+use zeno.diag.Diagnostic
+use zeno.hir.{
+    HirAbi, HirAccessMode, HirAnnotation, HirBody, HirBuiltinTypeRole, HirDecl, HirDeclId,
+    HirDeclKind, HirExprKind, HirFieldDecl, HirFnId, HirFunction, HirGenericArg, HirGenericArgKind,
+    HirGenericParam, HirLayoutKind, HirLocalInfo, HirModule, HirParam, HirPrimitiveKind,
+    HirSourcePath, HirStmt, HirType, HirTypeDestructor, HirTypeId, HirTypeKind, HirVariantDecl,
+    effectNone, hirCanonicalTypeText, makePrimitiveHirType, noHirBody, noHirDecl, noHirExpr,
+    noHirFn, noHirType,
+}
+use zeno.llvm.state.{
+    CanonicalTypeEntry, EmittedFunctionState, LlvmEmitter, SequenceComparison, noSymbolIndex,
+}
+use zeno.manifest.zeroSpan
+use zeno.mir.{MirFnId, MirModule, defaultLlvmEmitOptions, noMirBlock, noMirFn, noMirLocal}
+use zeno.stableId.shortFingerprintText
+
+/// Canonical codegen equivalence key for a monomorphized generic instance.
+pub struct GenericCodegenKey {
+    pub eligible: Bool
+    pub templateId: String
+    pub keyText: String
+    pub sharedSymbol: String
+}
+
+fun ineligibleGenericKey() -> GenericCodegenKey {
+    return GenericCodegenKey {
+        eligible: false,
+        templateId: String.empty(),
+        keyText: String.empty(),
+        sharedSymbol: String.empty(),
+    }
+}
+
+struct SharedKeyBucket {
+    keyText: String
+    sharedSymbol: String
+    canonFnId: HirFnId
+    canonInstanceId: String
+}
+
+struct SharedKeyMap {
+    buckets: Vec<SharedKeyBucket>
+    slots: Vec<USize>
+}
+
+impl SharedKeyMap {
+    fun new(initialCap: USize) -> SharedKeyMap {
+        var cap: USize = 64
+        while cap < initialCap * 2 {
+            cap = cap * 2
+        }
+        var slots = Vec::<USize>.withCapacity(cap)
+        for _ in 0..cap {
+            slots.push(noSymbolIndex)
+        }
+        return SharedKeyMap {
+            buckets: Vec::<SharedKeyBucket>.withCapacity(initialCap),
+            slots: move slots,
+        }
+    }
+
+    fun grow(mut self) {
+        let nextCap = self.slots.len() * 2
+        var nextSlots = Vec::<USize>.withCapacity(nextCap)
+        for _ in 0..nextCap {
+            nextSlots.push(noSymbolIndex)
+        }
+        let mask = nextCap - 1
+        for i in 0..self.buckets.len() {
+            let h = Wyhash64.hashText(self.buckets.at(i).keyText.view(), 0)
+            var slot = (h as USize) & mask
+            while nextSlots.at(slot) != noSymbolIndex {
+                slot = (slot + 1) & mask
+            }
+            let _ = nextSlots.replaceAt(slot, i)
+        }
+        self.slots = move nextSlots
+    }
+
+    fun findOrInsert(
+        mut self,
+        keyText: Text,
+        sharedSymbol: Text,
+        fnId: HirFnId,
+        instanceId: Text,
+    ) -> USize {
+        if (self.buckets.len() + 1) * 2 > self.slots.len() {
+            self.grow()
+        }
+        let mask = self.slots.len() - 1
+        var slot = (Wyhash64.hashText(keyText, 0) as USize) & mask
+        while self.slots.at(slot) != noSymbolIndex {
+            let idx = self.slots.at(slot)
+            if self.buckets.at(idx).keyText.view() == keyText {
+                // Keep a deterministic canonical representative (smallest instanceId).
+                let cmp = instanceId.cmp(self.buckets.at(idx).canonInstanceId.view())
+                if cmp == Ordering.Less {
+                    var b = self.buckets.atMut(idx)
+                    b.canonFnId = fnId
+                    b.canonInstanceId = String.from(instanceId)
+                }
+                return idx
+            }
+            slot = (slot + 1) & mask
+        }
+        let idx = self.buckets.len()
+        self.buckets.push(SharedKeyBucket {
+            keyText: String.from(keyText),
+            sharedSymbol: String.from(sharedSymbol),
+            canonFnId: fnId,
+            canonInstanceId: String.from(instanceId),
+        })
+        let _ = self.slots.replaceAt(slot, idx)
+        return idx
+    }
+}
+
+fun stripMonoSuffix(name: Text) -> Text {
+    match name.find("$") {
+        Some(idx) => return name.slice(0, idx)
+        None => return name
+    }
+}
+
+impl LlvmEmitter {
+    /// Returns a non-zero code when `fnId` is a trivial `Vec<T, A>` accessor
+    /// eligible for direct inline LLVM lowering at call sites:
+    /// 1 = `len`, 2 = `isEmpty`, 3 = `capacity`, 4 = `view`/`viewMut`, 0 = none.
+    pub fun directLoweredVecMethodKind(self, fnId: HirFnId) -> U8 {
+        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+            return 0
+        }
+        let func = self.hir.function(fnId)
+        if func.isExtern || !func.hasBody || func.isAsync || func.hasExportedSymbol ||
+            func.isInterfaceMethod || func.params.len() != 1 || self.usesDirectCAbi(fnId) {
+            return 0
+        }
+        let baseQn = stripMonoSuffix(func.qualifiedName.view())
+        if !baseQn.startsWith("alloc.vec.Vec.") {
+            return 0
+        }
+        let recvType = self.resolveAliasType(func.params.at(0).typeId)
+        if recvType == noHirType || self.typeRoleOf(recvType) != .Vec {
+            return 0
+        }
+        if self.typeSize(recvType) <= abiAggregateDirectLimit {
+            return 0
+        }
+        if baseQn == "alloc.vec.Vec.len" {
+            if self.typeString(func.returnType).view() == "i64" {
+                return 1
+            }
+            return 0
+        }
+        if baseQn == "alloc.vec.Vec.isEmpty" {
+            if self.typeString(func.returnType).view() == "i1" {
+                return 2
+            }
+            return 0
+        }
+        if baseQn == "alloc.vec.Vec.capacity" {
+            let storageType = self.structFieldType(recvType, 2)
+            if storageType == noHirType {
+                return 0
+            }
+            let capFieldType = self.structFieldType(storageType, 0)
+            if capFieldType != noHirType && self.typeString(capFieldType).view() == "i64" &&
+                self.typeString(func.returnType).view() == "i64" {
+                return 3
+            }
+            return 0
+        }
+        if baseQn == "alloc.vec.Vec.view" || baseQn == "alloc.vec.Vec.viewMut" {
+            if self.typeString(func.returnType).view() == "{{ ptr, i64 }}" {
+                return 4
+            }
+            return 0
+        }
+        return 0
+    }
+
+    pub fun isDirectInlineSkippedFn(self, fnId: HirFnId) -> Bool {
+        return fnId != noHirFn && fnId < self.directInlineSkippedFns.len() &&
+            self.directInlineSkippedFns.at(fnId)
+    }
+
+    pub fun isSharedGenericFn(self, fnId: HirFnId) -> Bool {
+        return fnId != noHirFn && fnId < self.sharedSymbolByFn.len() &&
+            self.sharedSymbolByFn.at(fnId).len() > 0
+    }
+
+    pub fun canonicalSharedFn(self, fnId: HirFnId) -> HirFnId {
+        if fnId != noHirFn && fnId < self.sharedCanonFn.len() {
+            let canon = self.sharedCanonFn.at(fnId)
+            if canon != noHirFn {
+                return canon
+            }
+        }
+        return fnId
+    }
+
+    pub fun sharedSymbolForFn(self, fnId: HirFnId) -> Text {
+        if fnId != noHirFn && fnId < self.sharedSymbolByFn.len() {
+            return self.sharedSymbolByFn.at(fnId).view()
+        }
+        return ""
+    }
+
+    /// Returns the return type to use in LLVM `sret(...)` attributes so the
+    /// canonical shared definition, cross-unit declarations, and call sites
+    /// agree on the exact `sret` attribute type (same byte size & alignment).
+    pub fun abiReturnTypeForFn(self, fnId: HirFnId, fallback: HirTypeId) -> HirTypeId {
+        if self.isSharedGenericFn(fnId) {
+            let canon = self.canonicalSharedFn(fnId)
+            if canon != noHirFn && canon < self.hir.functions.len() {
+                return self.hir.function(canon).returnType
+            }
+        }
+        return fallback
+    }
+
+    fun dropBehaviorKey(self, typeId: HirTypeId) -> String {
+        if !self.typeNeedsDrop(typeId) {
+            return String.from("nodrop")
+        }
+        var out = String.from("drop:")
+        out.push(self.dropGlueSymbol(typeId).view())
+        return move out
+    }
+
+    /// Encodes the exact byte-for-byte LLVM structural layout (including field
+    /// offsets and padding holes) so aggregate load/store sharing never drops
+    /// live bytes due to differing struct padding.
+    fun structuralLayoutKeyDepth(self, typeId: HirTypeId, depth: USize) -> String {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || resolved >= self.hir.types.len() {
+            return String.from("void")
+        }
+        let ty = self.hir.typeAt(resolved)
+        if ty.kind == .Primitive || ty.kind == .Pointer || ty.kind == .Slice ||
+            ty.kind == .MutSlice || ty.kind == .Function || ty.kind == .DynInterface {
+            return self.typeString(resolved)
+        }
+        if depth >= 3 {
+            return self.typeString(resolved)
+        }
+        if ty.kind == .Array {
+            var out = String.from("[")
+            out.pushFormat(ty.arrayLength)
+            out.push("x")
+            out.push(self.structuralLayoutKeyDepth(self.arrayElementType(resolved), depth + 1).view())
+            out.push("]")
+            return move out
+        }
+        if ty.kind == .Tuple {
+            var out = String.from("T(")
+            out.pushFormat(self.typeSize(resolved))
+            out.push(",")
+            out.pushFormat(self.typeAlign(resolved))
+            for i in 0..ty.elements.len() {
+                out.push(";")
+                out.push(self.structuralLayoutKeyDepth(ty.elements.at(i), depth + 1).view())
+            }
+            out.push(")")
+            return move out
+        }
+        if ty.kind == .Named && ty.declId != noHirDecl && ty.declId < self.hir.decls.len() {
+            let decl = self.hir.decl(ty.declId)
+            let role = decl.builtinRole
+            if role == .Text || role == .Slice || role == .MutSlice || role == .ForeignPointer ||
+                role == .Atomic || role == .AtomicBool || role == .AtomicU32 || role == .AtomicUsize {
+                return self.typeString(resolved)
+            }
+            if decl.kind == .Enum {
+                // Enums lower in LLVM as { i64, [payloadBytes x i8] } (no per-field LLVM holes).
+                var out = String.from("E(")
+                out.pushFormat(self.typeSize(resolved))
+                out.push(",")
+                out.pushFormat(self.typeAlign(resolved))
+                out.push(",")
+                out.pushFormat(self.enumPayloadBaseOffset(resolved))
+                out.push(")")
+                return move out
+            }
+            if decl.kind == .Struct {
+                var out = String.from("S(")
+                out.pushFormat(self.typeSize(resolved))
+                out.push(",")
+                out.pushFormat(self.typeAlign(resolved))
+                if decl.layoutKind == .Packed {
+                    out.push(",P")
+                }
+                for f in 0..decl.fields.len() {
+                    out.push(";")
+                    if resolved < self.layout.entries.len() &&
+                        f < self.layout.entries.at(resolved).fieldOffsets.len() {
+                        out.pushFormat(self.layout.entries.at(resolved).fieldOffsets.at(f))
+                        out.push("@")
+                    }
+                    let ft = self.concreteFieldTypeAt(resolved, f)
+                    out.push(self.structuralLayoutKeyDepth(ft, depth + 1).view())
+                }
+                out.push(")")
+                return move out
+            }
+        }
+        return self.typeString(resolved)
+    }
+
+    fun abiSignatureKey(self, fnId: HirFnId) -> String {
+        let func = self.hir.function(fnId)
+        let returnsPtr = self.hirReturnsPointer(fnId)
+        let retMode = self.returnAbiMode(func.returnType, returnsPtr, false)
+        var out = String.withCapacity(96)
+        match retMode {
+            .Ptr => out.push("r:ptr")
+            .Sret => {
+                out.push("r:sret:")
+                out.pushFormat(self.typeSize(func.returnType))
+                out.push(":")
+                out.pushFormat(self.typeAlign(func.returnType))
+            }
+            .Direct => {
+                out.push("r:dir:")
+                out.push(self.returnTypeString(func.returnType).view())
+            }
+        }
+        for i in 0..func.params.len() {
+            let p = func.params.at(i)
+            let mode = self.paramAbiMode(p.access, p.typeId, false)
+            out.push("|p")
+            out.pushFormat(i)
+            out.push(":")
+            match mode {
+                .Ptr => out.push("ptr")
+                .Indirect => {
+                    out.push("ind:")
+                    out.pushFormat(self.typeSize(p.typeId))
+                    out.push(":")
+                    out.pushFormat(self.typeAlign(p.typeId))
+                }
+                .ByVal => {
+                    out.push("byval:")
+                    out.pushFormat(self.typeSize(p.typeId))
+                    out.push(":")
+                    out.pushFormat(self.typeAlign(p.typeId))
+                }
+                .Direct => {
+                    out.push("dir:")
+                    out.push(self.typeString(p.typeId).view())
+                }
+            }
+        }
+        return move out
+    }
+
+    fun allocatorArgKey(self, containerType: HirTypeId, allocArgIndex: USize) -> String {
+        let resolved = self.resolveAliasType(containerType)
+        if resolved != noHirType && resolved < self.hir.types.len() {
+            let ty = self.hir.typeAt(resolved)
+            if ty.genericArgs.len() > allocArgIndex &&
+                ty.genericArgs.at(allocArgIndex).kind == HirGenericArgKind.Type {
+                return hirCanonicalTypeText(self.hir, ty.genericArgs.at(allocArgIndex).typeId)
+            }
+        }
+        return String.from("default")
+    }
+
+    fun makeGenericShareKey(templateId: Text, keyText: Text) -> GenericCodegenKey {
+        var sym = String.from("zeno.gshare.")
+        sym.push(shortFingerprintText(keyText).view())
+        return GenericCodegenKey {
+            eligible: true,
+            templateId: String.from(templateId),
+            keyText: String.from(keyText),
+            sharedSymbol: move sym,
+        }
+    }
+
+    /// Computes a provably sound `GenericCodegenKey` for a monomorphized instance.
+    /// Returns `eligible = false` whenever the instance depends on type-specific
+    /// trait implementations, unchecked fields, or uncertified templates.
+    pub fun computeGenericCodegenKey(self, fnId: HirFnId) -> GenericCodegenKey {
+        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+            return ineligibleGenericKey()
+        }
+        if !self.hirFnIsMonoInstance(fnId) {
+            return ineligibleGenericKey()
+        }
+        let func = self.hir.function(fnId)
+        if func.isAsync || func.hasExportedSymbol || func.isInterfaceMethod ||
+            self.usesDirectCAbi(fnId) {
+            return ineligibleGenericKey()
+        }
+        if func.abi == HirAbi.C || func.abi == HirAbi.BridgeC {
+            return ineligibleGenericKey()
+        }
+        let baseQn = stripMonoSuffix(func.qualifiedName.view())
+        let templateId: Text = if func.defId.len() > 0 { func.defId.view() } else { baseQn }
+        let leaf = self.leafNameOf(func)
+        let leafView = leaf.view()
+
+        // --------------------------------------------------------------------
+        // Category 1: Builtin / bodyless shims (`core.raw.*`, `core.slice.*`, `core.mem.*`)
+        // --------------------------------------------------------------------
+        if func.isExtern || !func.hasBody {
+            if baseQn.startsWith("core.raw.") {
+                if leafView == "nullPtr" || leafView == "nullConstPtr" ||
+                    leafView == "isNull" || leafView == "isNullConst" ||
+                    leafView == "ptrFromAddr" || leafView == "constPtrFromAddr" ||
+                    leafView == "ptrAddr" || leafView == "constPtrAddr" ||
+                    leafView == "ptrCast" || leafView == "constPtrCast" ||
+                    leafView == "ptrAsConst" || leafView == "ptrAsMut" ||
+                    leafView == "addressOfMut" || leafView == "ptrByteAdd" ||
+                    leafView == "constPtrByteAdd" || leafView == "sliceAsPtr" ||
+                    leafView == "mutSliceAsPtr" || leafView == "sliceFromRawParts" ||
+                    leafView == "mutSliceFromRawParts" {
+                    var k = String.from("v1|raw_erased|")
+                    k.push(templateId)
+                    k.push("|")
+                    k.push(self.abiSignatureKey(fnId).view())
+                    return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                }
+                if (leafView == "ptrAdd" || leafView == "ptrSub" ||
+                    leafView == "constPtrAdd" || leafView == "constPtrSub" ||
+                    leafView == "ptrCopyNonOverlapping" || leafView == "ptrCopyOverlapping") &&
+                    func.params.len() >= 2 {
+                    let elemType = self.containerElementType(func.params.at(0).typeId)
+                    if elemType == noHirType {
+                        return ineligibleGenericKey()
+                    }
+                    var k = String.from("v1|raw_stride|")
+                    k.push(templateId)
+                    k.push("|sz=")
+                    k.pushFormat(self.typeSize(elemType))
+                    k.push("|")
+                    k.push(self.abiSignatureKey(fnId).view())
+                    return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                }
+                if (leafView == "ptrRead" || leafView == "ptrReadMut") && func.params.len() == 1 {
+                    var k = String.from("v1|raw_read|")
+                    k.push(templateId)
+                    k.push("|sz=")
+                    k.pushFormat(self.typeSize(func.returnType))
+                    k.push("|al=")
+                    k.pushFormat(self.typeAlign(func.returnType))
+                    k.push("|st=")
+                    k.push(self.structuralLayoutKeyDepth(func.returnType, 0).view())
+                    k.push("|")
+                    k.push(self.abiSignatureKey(fnId).view())
+                    return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                }
+                if leafView == "ptrWrite" && func.params.len() == 2 {
+                    let vt = func.params.at(1).typeId
+                    var k = String.from("v1|raw_write|")
+                    k.push(templateId)
+                    k.push("|sz=")
+                    k.pushFormat(self.typeSize(vt))
+                    k.push("|al=")
+                    k.pushFormat(self.typeAlign(vt))
+                    k.push("|st=")
+                    k.push(self.structuralLayoutKeyDepth(vt, 0).view())
+                    k.push("|")
+                    k.push(self.abiSignatureKey(fnId).view())
+                    return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                }
+                return ineligibleGenericKey()
+            }
+            if baseQn.startsWith("core.slice.Slice.") || baseQn.startsWith("core.slice.MutSlice.") {
+                if func.params.len() == 0 {
+                    return ineligibleGenericKey()
+                }
+                let role = self.typeRoleOf(func.params.at(0).typeId)
+                if role != .Slice && role != .MutSlice {
+                    return ineligibleGenericKey()
+                }
+                if leafView == "len" || leafView == "isEmpty" || leafView == "view" {
+                    var k = String.from("v1|slice_erased|")
+                    k.push(templateId)
+                    k.push("|")
+                    k.push(self.abiSignatureKey(fnId).view())
+                    return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                }
+                let elemType = self.containerElementType(func.params.at(0).typeId)
+                if elemType == noHirType {
+                    return ineligibleGenericKey()
+                }
+                if leafView == "slice" || leafView == "dropFirst" || leafView == "swap" ||
+                    ((leafView == "at" || leafView == "atMut") && self.hirReturnsPointer(fnId)) {
+                    var k = String.from("v1|slice_stride|")
+                    k.push(templateId)
+                    k.push("|sz=")
+                    k.pushFormat(self.typeSize(elemType))
+                    k.push("|al=")
+                    k.pushFormat(self.typeAlign(elemType))
+                    k.push("|")
+                    k.push(self.abiSignatureKey(fnId).view())
+                    return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                }
+                return ineligibleGenericKey()
+            }
+            if baseQn == "core.mem.replace" && func.params.len() == 2 {
+                let vt = func.returnType
+                var k = String.from("v1|mem_replace|")
+                k.push(templateId)
+                k.push("|sz=")
+                k.pushFormat(self.typeSize(vt))
+                k.push("|al=")
+                k.pushFormat(self.typeAlign(vt))
+                k.push("|st=")
+                k.push(self.structuralLayoutKeyDepth(vt, 0).view())
+                k.push("|")
+                k.push(self.abiSignatureKey(fnId).view())
+                return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+            }
+            if baseQn == "core.mem.swap" && func.params.len() == 2 {
+                let vt = func.params.at(0).typeId
+                var k = String.from("v1|mem_swap|")
+                k.push(templateId)
+                k.push("|sz=")
+                k.pushFormat(self.typeSize(vt))
+                k.push("|al=")
+                k.pushFormat(self.typeAlign(vt))
+                k.push("|st=")
+                k.push(self.structuralLayoutKeyDepth(vt, 0).view())
+                k.push("|")
+                k.push(self.abiSignatureKey(fnId).view())
+                return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+            }
+            return ineligibleGenericKey()
+        }
+
+        // --------------------------------------------------------------------
+        // Category 2: `alloc.vec.Vec<T, A>` methods with HIR bodies
+        // --------------------------------------------------------------------
+        if baseQn.startsWith("alloc.vec.Vec.") {
+            var vecType = noHirType
+            if func.params.len() >= 1 && self.typeRoleOf(func.params.at(0).typeId) == .Vec {
+                vecType = self.resolveAliasType(func.params.at(0).typeId)
+            } else if self.typeRoleOf(func.returnType) == .Vec {
+                vecType = self.resolveAliasType(func.returnType)
+            }
+            if vecType == noHirType {
+                return ineligibleGenericKey()
+            }
+            let elemType = self.containerElementType(vecType)
+            if elemType == noHirType {
+                return ineligibleGenericKey()
+            }
+            let elemSize = self.typeSize(elemType)
+            let elemAlign = self.typeAlign(elemType)
+            let vecSize = self.typeSize(vecType)
+            let vecAlign = self.typeAlign(vecType)
+            let allocKey = self.allocatorArgKey(vecType, 1)
+
+            // 2a. Alignment + Allocator only (size- and drop-independent):
+            if leafView == "empty" || leafView == "emptyIn" {
+                var k = String.from("v1|vec_align|")
+                k.push(templateId)
+                k.push("|al=")
+                k.pushFormat(elemAlign)
+                k.push("|vsz=")
+                k.pushFormat(vecSize)
+                k.push("|val=")
+                k.pushFormat(vecAlign)
+                k.push("|alloc=")
+                k.push(allocKey.view())
+                k.push("|")
+                k.push(self.abiSignatureKey(fnId).view())
+                return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+            }
+
+            // 2b. Layout (size, align) + Allocator only (drop-independent!):
+            if leafView == "withCapacity" || leafView == "withCapacityIn" ||
+                leafView == "reserve" || leafView == "tryReserve" ||
+                leafView == "reserveStorage" || leafView == "tryShrinkToFit" ||
+                leafView == "shrinkToLength" || leafView == "swap" ||
+                ((leafView == "at" || leafView == "atMut") && self.hirReturnsPointer(fnId)) {
+                var k = String.from("v1|vec_layout|")
+                k.push(templateId)
+                k.push("|sz=")
+                k.pushFormat(elemSize)
+                k.push("|al=")
+                k.pushFormat(elemAlign)
+                k.push("|vsz=")
+                k.pushFormat(vecSize)
+                k.push("|val=")
+                k.pushFormat(vecAlign)
+                k.push("|alloc=")
+                k.push(allocKey.view())
+                k.push("|")
+                k.push(self.abiSignatureKey(fnId).view())
+                return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+            }
+
+            // 2c. Layout + Drop behavior + Allocator (no direct T load/store value return):
+            if leafView == "clear" || leafView == "truncate" || leafView == "destroy" ||
+                leafView == "intoIter" || leafView == "append" || leafView == "tryAppend" ||
+                leafView == "appendReserved" || leafView == "extendFromSlice" ||
+                leafView == "tryExtendFromSlice" {
+                let dropKey = self.dropBehaviorKey(elemType)
+                var k = String.from("v1|vec_drop|")
+                k.push(templateId)
+                k.push("|sz=")
+                k.pushFormat(elemSize)
+                k.push("|al=")
+                k.pushFormat(elemAlign)
+                k.push("|vsz=")
+                k.pushFormat(vecSize)
+                k.push("|val=")
+                k.pushFormat(vecAlign)
+                k.push("|drop=")
+                k.push(dropKey.view())
+                k.push("|alloc=")
+                k.push(allocKey.view())
+                k.push("|")
+                k.push(self.abiSignatureKey(fnId).view())
+                return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+            }
+
+            // 2d. Value-moving methods (full layout + structural padding + drop + ABI + return enum offsets):
+            if leafView == "push" || leafView == "tryPush" || leafView == "pop" ||
+                leafView == "replaceAt" || leafView == "removeAt" {
+                let dropKey = self.dropBehaviorKey(elemType)
+                let elemStructKey = self.structuralLayoutKeyDepth(elemType, 0)
+                var k = String.from("v1|vec_val|")
+                k.push(templateId)
+                k.push("|sz=")
+                k.pushFormat(elemSize)
+                k.push("|al=")
+                k.pushFormat(elemAlign)
+                k.push("|st=")
+                k.push(elemStructKey.view())
+                k.push("|vsz=")
+                k.pushFormat(vecSize)
+                k.push("|val=")
+                k.pushFormat(vecAlign)
+                k.push("|drop=")
+                k.push(dropKey.view())
+                k.push("|alloc=")
+                k.push(allocKey.view())
+                k.push("|")
+                k.push(self.abiSignatureKey(fnId).view())
+                if leafView == "pop" || leafView == "tryPush" {
+                    k.push("|retst=")
+                    k.push(self.structuralLayoutKeyDepth(func.returnType, 0).view())
+                    k.push("|p1off=")
+                    k.pushFormat(self.enumPayloadFieldOffset(func.returnType, 1, 0))
+                }
+                return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+            }
+            return ineligibleGenericKey()
+        }
+
+        // --------------------------------------------------------------------
+        // Category 3: `core.slice.MutSlice.reverse` (layout-only in-place reverse)
+        // --------------------------------------------------------------------
+        if baseQn == "core.slice.MutSlice.reverse" && func.params.len() == 1 {
+            let elemType = self.containerElementType(func.params.at(0).typeId)
+            if elemType == noHirType {
+                return ineligibleGenericKey()
+            }
+            var k = String.from("v1|mslice_rev|")
+            k.push(templateId)
+            k.push("|sz=")
+            k.pushFormat(self.typeSize(elemType))
+            k.push("|al=")
+            k.pushFormat(self.typeAlign(elemType))
+            k.push("|")
+            k.push(self.abiSignatureKey(fnId).view())
+            return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+        }
+
+        // --------------------------------------------------------------------
+        // Category 4: `core.option.Option.{isSome,isNone}` and `core.result.Result.{isOk,isErr}`
+        // --------------------------------------------------------------------
+        if (baseQn == "core.option.Option.isSome" || baseQn == "core.option.Option.isNone" ||
+            baseQn == "core.result.Result.isOk" || baseQn == "core.result.Result.isErr") &&
+            func.params.len() == 1 {
+            let enumType = self.resolveAliasType(func.params.at(0).typeId)
+            var k = String.from("v1|enum_tag|")
+            k.push(templateId)
+            k.push("|sz=")
+            k.pushFormat(self.typeSize(enumType))
+            k.push("|al=")
+            k.pushFormat(self.typeAlign(enumType))
+            k.push("|")
+            k.push(self.abiSignatureKey(fnId).view())
+            return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+        }
+
+        // --------------------------------------------------------------------
+        // Category 5: `alloc.box.Box.{new,newIn,intoInner,destroy}`
+        // --------------------------------------------------------------------
+        if baseQn.startsWith("alloc.box.Box.") &&
+            (leafView == "new" || leafView == "newIn" || leafView == "intoInner" || leafView == "destroy") {
+            var boxType = noHirType
+            if func.params.len() >= 1 && self.typeRoleOf(func.params.at(0).typeId) == .Box {
+                boxType = self.resolveAliasType(func.params.at(0).typeId)
+            } else if self.typeRoleOf(func.returnType) == .Box {
+                boxType = self.resolveAliasType(func.returnType)
+            }
+            if boxType == noHirType {
+                return ineligibleGenericKey()
+            }
+            let elemType = self.containerElementType(boxType)
+            if elemType == noHirType {
+                return ineligibleGenericKey()
+            }
+            let allocKey = self.allocatorArgKey(boxType, 1)
+            let dropKey = self.dropBehaviorKey(elemType)
+            var k = String.from("v1|box|")
+            k.push(templateId)
+            k.push("|sz=")
+            k.pushFormat(self.typeSize(elemType))
+            k.push("|al=")
+            k.pushFormat(self.typeAlign(elemType))
+            k.push("|st=")
+            k.push(self.structuralLayoutKeyDepth(elemType, 0).view())
+            k.push("|drop=")
+            k.push(dropKey.view())
+            k.push("|alloc=")
+            k.push(allocKey.view())
+            k.push("|")
+            k.push(self.abiSignatureKey(fnId).view())
+            return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+        }
+
+        return ineligibleGenericKey()
+    }
+
+    /// Populates `addrTakenFns`, `directInlineSkippedFns`, `sharedCanonFn`, and
+    /// `sharedSymbolByFn` deterministically once per emitter after layout computation.
+    pub fun prepareGenericCodegenSharing(mut self) {
+        let fnCount = self.hir.functions.len()
+        self.addrTakenFns.clear()
+        self.directInlineSkippedFns.clear()
+        self.sharedCanonFn.clear()
+        self.sharedSymbolByFn.clear()
+        self.addrTakenFns.reserve(fnCount)
+        self.directInlineSkippedFns.reserve(fnCount)
+        self.sharedCanonFn.reserve(fnCount)
+        self.sharedSymbolByFn.reserve(fnCount)
+        for i in 0..fnCount {
+            self.addrTakenFns.push(false)
+            self.directInlineSkippedFns.push(false)
+            self.sharedCanonFn.push(i)
+            self.sharedSymbolByFn.push(String.empty())
+        }
+
+        // 1. Identify any function whose address is taken via FuncRef or vtable.
+        for ei in 0..self.hir.exprs.len() {
+            let ex = self.hir.exprs.at(ei)
+            if ex.kind == HirExprKind.FuncRef && ex.fnId != noHirFn && ex.fnId < fnCount {
+                let _ = self.addrTakenFns.replaceAt(ex.fnId, true)
+            }
+        }
+        for ii in 0..self.hir.impls.len() {
+            let rec = self.hir.impls.at(ii)
+            if rec.hasInterface {
+                for mi in 0..rec.methods.len() {
+                    let mFn = rec.methods.at(mi)
+                    if mFn != noHirFn && mFn < fnCount {
+                        let _ = self.addrTakenFns.replaceAt(mFn, true)
+                    }
+                }
+            }
+        }
+
+        // 2. Mark direct-inline-lowered Vec accessors and group shared generics.
+        var keyMap = SharedKeyMap.new(256)
+        var fnToBucket = Vec::<USize>.withCapacity(fnCount)
+        for _ in 0..fnCount {
+            fnToBucket.push(noSymbolIndex)
+        }
+        let hasReachable = self.mir.reachable.len() == fnCount
+        for fnId in 0..fnCount {
+            if hasReachable && !self.mir.reachable.at(fnId) {
+                continue
+            }
+            if !self.addrTakenFns.at(fnId) && self.directLoweredVecMethodKind(fnId) != 0 {
+                let _ = self.directInlineSkippedFns.replaceAt(fnId, true)
+                continue
+            }
+            let key = self.computeGenericCodegenKey(fnId)
+            if !key.eligible {
+                continue
+            }
+            let instId = self.hir.function(fnId).instanceId.view()
+            let bucketIdx = keyMap.findOrInsert(
+                key.keyText.view(),
+                key.sharedSymbol.view(),
+                fnId,
+                instId,
+            )
+            let _ = fnToBucket.replaceAt(fnId, bucketIdx)
+        }
+
+        // 3. Assign each member of an equivalence class to its canonical representative.
+        //    Only rewrite symbols when the bucket has >= 2 members OR in separate-package
+        //    mode (so upstream packages export canonical shared symbols for reuse).
+        let shareSingletons = self.isSeparateMode()
+        var bucketCounts = Vec::<USize>.withCapacity(keyMap.buckets.len())
+        for _ in 0..keyMap.buckets.len() {
+            bucketCounts.push(0)
+        }
+        for fnId in 0..fnCount {
+            let bi = fnToBucket.at(fnId)
+            if bi != noSymbolIndex {
+                let _ = bucketCounts.replaceAt(bi, bucketCounts.at(bi) + 1)
+            }
+        }
+        for fnId in 0..fnCount {
+            let bi = fnToBucket.at(fnId)
+            if bi == noSymbolIndex {
+                continue
+            }
+            if !shareSingletons && bucketCounts.at(bi) < 2 {
+                continue
+            }
+            let bucket = keyMap.buckets.at(bi)
+            let _ = self.sharedCanonFn.replaceAt(fnId, bucket.canonFnId)
+            let _ = self.sharedSymbolByFn.replaceAt(fnId, String.from(bucket.sharedSymbol.view()))
+        }
+    }
+}
+
+fun makeTestNamedType(mut hir: HirModule, declId: HirDeclId, isCopy: Bool, move args: Vec<HirGenericArg>) -> HirTypeId {
+    let span = zeroSpan(0)
+    return hir.addType(HirType {
+        id: noHirType,
+        span: span,
+        kind: .Named,
+        primitive: .Unit,
+        declId: declId,
+        genericArgs: move args,
+        elements: Vec::<HirTypeId>.withCapacity(0),
+        innerType: noHirType,
+        arrayLength: 0,
+        isMutable: false,
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        viewKind: .None,
+        isCopy: isCopy,
+        inferVar: 0,
+    })
+}
+
+fun makeTestVecType(mut hir: HirModule, vecDecl: HirDeclId, elemTy: HirTypeId, allocTy: HirTypeId) -> HirTypeId {
+    var args = Vec::<HirGenericArg>.withCapacity(2)
+    args.push(HirGenericArg { kind: .Type, typeId: elemTy, intValue: 0, boolValue: false, stringValue: String.empty() })
+    args.push(HirGenericArg { kind: .Type, typeId: allocTy, intValue: 0, boolValue: false, stringValue: String.empty() })
+    return makeTestNamedType(mut hir, vecDecl, false, move args)
+}
+
+fun makeTestStructDecl(
+    mut hir: HirModule,
+    name: Text,
+    role: HirBuiltinTypeRole,
+    isCopy: Bool,
+    hasDestroy: Bool,
+    destroyFn: HirFnId,
+    move fields: Vec<HirFieldDecl>,
+) -> HirDeclId {
+    let span = zeroSpan(0)
+    var qn = String.from("demo.")
+    qn.push(name)
+    var defId = String.from("demo::demo::struct:")
+    defId.push(name)
+    return hir.addDecl(HirDecl {
+        id: noHirDecl,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        defId: move defId,
+        name: String.from(name),
+        qualifiedName: move qn,
+        visibility: .Public,
+        kind: .Struct,
+        fnId: noHirFn,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        fields: move fields,
+        variants: Vec::<HirVariantDecl>.withCapacity(0),
+        interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        supertraits: Vec::<HirDeclId>.withCapacity(0),
+        viewKind: .None,
+        isCopy: isCopy,
+        builtinRole: role,
+        autoProjectValue: false,
+        layoutKind: .C,
+        alignBytes: 0,
+        hasDestroyFn: hasDestroy,
+        destroyFnId: destroyFn,
+        targetType: noHirType,
+        initExpr: noHirExpr,
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+    })
+}
+
+fun makeTestMonoFn(
+    mut hir: HirModule,
+    defId: Text,
+    instId: Text,
+    qn: Text,
+    name: Text,
+    move params: Vec<HirParam>,
+    retType: HirTypeId,
+) -> HirFnId {
+    let span = zeroSpan(0)
+    let bodyId = hir.addBody(HirBody {
+        id: noHirBody,
+        span: span,
+        statements: Vec::<HirStmt>.withCapacity(0),
+        hasTail: false,
+        tailExpr: noHirExpr,
+    })
+    return hir.addFunction(HirFunction {
+        id: noHirFn,
+        span: span,
+        moduleId: 0,
+        symbolId: 0,
+        defId: String.from(defId),
+        instanceId: String.from(instId),
+        name: String.from(name),
+        qualifiedName: String.from(qn),
+        llvmSymbol: String.from(qn),
+        visibility: .Public,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: move params,
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        returnType: retType,
+        hasBody: true,
+        bodyId: bodyId,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: true,
+        isInterfaceMethod: false,
+        isExample: false,
+        isDestroy: false,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+        closureCaptureCount: 0,
+    })
+}
+
+example genericCodegenKeySoundnessAndSharing {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    let unitTy = hir.addType(makePrimitiveHirType(noHirType, span, .Unit, true, .None))
+    let u8Ty = hir.addType(makePrimitiveHirType(noHirType, span, .U8, true, .None))
+    let i32Ty = hir.addType(makePrimitiveHirType(noHirType, span, .I32, true, .None))
+    let i64Ty = hir.addType(makePrimitiveHirType(noHirType, span, .I64, true, .None))
+    let u64Ty = hir.addType(makePrimitiveHirType(noHirType, span, .U64, true, .None))
+    let usizeTy = hir.addType(makePrimitiveHirType(noHirType, span, .USize, true, .None))
+
+    // Dense 16B struct { i64, i64 } vs padded 16B struct { u8, i64 } vs dropping 16B struct
+    var denseFields = Vec::<HirFieldDecl>.withCapacity(2)
+    denseFields.push(HirFieldDecl { span: span, name: String.from("a"), typeId: i64Ty, index: 0, visibility: .Public })
+    denseFields.push(HirFieldDecl { span: span, name: String.from("b"), typeId: i64Ty, index: 1, visibility: .Public })
+    let denseDecl = makeTestStructDecl(mut hir, "Dense16", .None, true, false, noHirFn, move denseFields)
+
+    var padFields = Vec::<HirFieldDecl>.withCapacity(2)
+    padFields.push(HirFieldDecl { span: span, name: String.from("a"), typeId: u8Ty, index: 0, visibility: .Public })
+    padFields.push(HirFieldDecl { span: span, name: String.from("b"), typeId: i64Ty, index: 1, visibility: .Public })
+    let padDecl = makeTestStructDecl(mut hir, "Pad16", .None, true, false, noHirFn, move padFields)
+
+    var dropFields = Vec::<HirFieldDecl>.withCapacity(2)
+    dropFields.push(HirFieldDecl { span: span, name: String.from("a"), typeId: i64Ty, index: 0, visibility: .Public })
+    dropFields.push(HirFieldDecl { span: span, name: String.from("b"), typeId: i64Ty, index: 1, visibility: .Public })
+    let dropDecl = makeTestStructDecl(mut hir, "Drop16", .None, false, true, 0, move dropFields)
+
+    let allocDecl = makeTestStructDecl(
+        mut hir, "GlobalAllocator", .None, true, false, noHirFn, Vec::<HirFieldDecl>.withCapacity(0),
+    )
+    var vecFields = Vec::<HirFieldDecl>.withCapacity(3)
+    vecFields.push(HirFieldDecl { span: span, name: String.from("data"), typeId: usizeTy, index: 0, visibility: .Private })
+    vecFields.push(HirFieldDecl { span: span, name: String.from("length"), typeId: usizeTy, index: 1, visibility: .Private })
+    vecFields.push(HirFieldDecl { span: span, name: String.from("cap"), typeId: usizeTy, index: 2, visibility: .Private })
+    let vecDecl = makeTestStructDecl(mut hir, "Vec", .Vec, false, false, noHirFn, move vecFields)
+
+    let denseTy = makeTestNamedType(mut hir, denseDecl, true, Vec::<HirGenericArg>.withCapacity(0))
+    let padTy = makeTestNamedType(mut hir, padDecl, true, Vec::<HirGenericArg>.withCapacity(0))
+    let dropTy = makeTestNamedType(mut hir, dropDecl, false, Vec::<HirGenericArg>.withCapacity(0))
+    let allocTy = makeTestNamedType(mut hir, allocDecl, true, Vec::<HirGenericArg>.withCapacity(0))
+
+    let vecI64 = makeTestVecType(mut hir, vecDecl, i64Ty, allocTy)
+    let vecU64 = makeTestVecType(mut hir, vecDecl, u64Ty, allocTy)
+    let vecI32 = makeTestVecType(mut hir, vecDecl, i32Ty, allocTy)
+    let vecU8 = makeTestVecType(mut hir, vecDecl, u8Ty, allocTy)
+    let vecDense = makeTestVecType(mut hir, vecDecl, denseTy, allocTy)
+    let vecPad = makeTestVecType(mut hir, vecDecl, padTy, allocTy)
+    let vecDrop = makeTestVecType(mut hir, vecDecl, dropTy, allocTy)
+
+    // Reserve functions: same (size, align) share even across Copy vs Drop; different size diverges.
+    var pResI64 = Vec::<HirParam>.withCapacity(2)
+    pResI64.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecI64, access: .BorrowMutable, isSelf: true })
+    pResI64.push(HirParam { span: span, localId: 1, name: String.from("n"), pattern: 0, typeId: usizeTy, access: .Read, isSelf: false })
+    let fnResI64 = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:reserve", "inst:res:I64", "alloc.vec.Vec.reserve$1", "reserve$1", move pResI64, unitTy)
+
+    var pResU64 = Vec::<HirParam>.withCapacity(2)
+    pResU64.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecU64, access: .BorrowMutable, isSelf: true })
+    pResU64.push(HirParam { span: span, localId: 1, name: String.from("n"), pattern: 0, typeId: usizeTy, access: .Read, isSelf: false })
+    let fnResU64 = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:reserve", "inst:res:U64", "alloc.vec.Vec.reserve$2", "reserve$2", move pResU64, unitTy)
+
+    var pResI32 = Vec::<HirParam>.withCapacity(2)
+    pResI32.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecI32, access: .BorrowMutable, isSelf: true })
+    pResI32.push(HirParam { span: span, localId: 1, name: String.from("n"), pattern: 0, typeId: usizeTy, access: .Read, isSelf: false })
+    let fnResI32 = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:reserve", "inst:res:I32", "alloc.vec.Vec.reserve$3", "reserve$3", move pResI32, unitTy)
+
+    var pResDense = Vec::<HirParam>.withCapacity(2)
+    pResDense.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecDense, access: .BorrowMutable, isSelf: true })
+    pResDense.push(HirParam { span: span, localId: 1, name: String.from("n"), pattern: 0, typeId: usizeTy, access: .Read, isSelf: false })
+    let fnResDense = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:reserve", "inst:res:Dense", "alloc.vec.Vec.reserve$4", "reserve$4", move pResDense, unitTy)
+
+    var pResDrop = Vec::<HirParam>.withCapacity(2)
+    pResDrop.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecDrop, access: .BorrowMutable, isSelf: true })
+    pResDrop.push(HirParam { span: span, localId: 1, name: String.from("n"), pattern: 0, typeId: usizeTy, access: .Read, isSelf: false })
+    let fnResDrop = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:reserve", "inst:res:Drop", "alloc.vec.Vec.reserve$5", "reserve$5", move pResDrop, unitTy)
+
+    // Empty functions: align=8 shares across size 8 vs 16; align=1 diverges.
+    let fnEmpI64 = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:empty", "inst:emp:I64", "alloc.vec.Vec.empty$1", "empty$1", Vec::<HirParam>.withCapacity(0), vecI64)
+    let fnEmpDense = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:empty", "inst:emp:Dense", "alloc.vec.Vec.empty$2", "empty$2", Vec::<HirParam>.withCapacity(0), vecDense)
+    let fnEmpU8 = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:empty", "inst:emp:U8", "alloc.vec.Vec.empty$3", "empty$3", Vec::<HirParam>.withCapacity(0), vecU8)
+
+    // Destroy functions: Copy vs Drop MUST NOT share.
+    var pDesDense = Vec::<HirParam>.withCapacity(1)
+    pDesDense.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecDense, access: .BorrowMutable, isSelf: true })
+    let fnDesDense = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:destroy", "inst:des:Dense", "alloc.vec.Vec.destroy$1", "destroy$1", move pDesDense, unitTy)
+
+    var pDesDrop = Vec::<HirParam>.withCapacity(1)
+    pDesDrop.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecDrop, access: .BorrowMutable, isSelf: true })
+    let fnDesDrop = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:destroy", "inst:des:Drop", "alloc.vec.Vec.destroy$2", "destroy$2", move pDesDrop, unitTy)
+
+    // Push functions: padded { u8, i64 } vs dense { i64, i64 } MUST NOT share.
+    var pPushDense = Vec::<HirParam>.withCapacity(2)
+    pPushDense.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecDense, access: .BorrowMutable, isSelf: true })
+    pPushDense.push(HirParam { span: span, localId: 1, name: String.from("v"), pattern: 0, typeId: denseTy, access: .Move, isSelf: false })
+    let fnPushDense = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:push", "inst:push:Dense", "alloc.vec.Vec.push$1", "push$1", move pPushDense, unitTy)
+
+    var pPushPad = Vec::<HirParam>.withCapacity(2)
+    pPushPad.push(HirParam { span: span, localId: 0, name: String.from("self"), pattern: 0, typeId: vecPad, access: .BorrowMutable, isSelf: true })
+    pPushPad.push(HirParam { span: span, localId: 1, name: String.from("v"), pattern: 0, typeId: padTy, access: .Move, isSelf: false })
+    let fnPushPad = makeTestMonoFn(mut hir, "alloc::alloc.vec::impl:Vec::fun:push", "inst:push:Pad", "alloc.vec.Vec.push$2", "push$2", move pPushPad, unitTy)
+
+    let typeCount = hir.types.len()
+    var dropCache = Vec::<String>.withCapacity(typeCount)
+    for _ in 0..typeCount {
+        dropCache.push(String.empty())
+    }
+    var emitter = LlvmEmitter {
+        hir: move hir,
+        mir: MirModule.new("demo", span),
+        options: defaultLlvmEmitOptions("arm64-apple-darwin"),
+        layout: LayoutTable.new(typeCount),
+        diagnostics: Vec::<Diagnostic>.withCapacity(0),
+        headerOut: String.empty(),
+        functionOut: String.empty(),
+        strings: Vec::<String>.withCapacity(0),
+        stringIndex: Vec::<USize>.withCapacity(0),
+        exprStringIndex: Vec::<USize>.withCapacity(0),
+        extraDecls: Vec::<String>.withCapacity(0),
+        declaredSymbols: Vec::<String>.withCapacity(0),
+        declaredSymbolIndex: Vec::<USize>.withCapacity(0),
+        precompiledSymbolIndex: Vec::<USize>.withCapacity(0),
+        emittedDefinedSymbols: Vec::<String>.withCapacity(0),
+        emittedDefinedDefIds: Vec::<String>.withCapacity(0),
+        emittedDefinedInstIds: Vec::<String>.withCapacity(0),
+        emittedVtableSymbols: Vec::<String>.withCapacity(0),
+        emittedStaticSymbols: Vec::<String>.withCapacity(0),
+        definedExportIndex: Vec::<USize>.withCapacity(0),
+        unitReferencedFns: Vec::<Bool>.withCapacity(0),
+        unitReferencedFnList: Vec::<HirFnId>.withCapacity(0),
+        unitReferencedStatics: Vec::<Bool>.withCapacity(0),
+        unitReferencedStaticList: Vec::<USize>.withCapacity(0),
+        unitReferencedVtables: Vec::<Bool>.withCapacity(0),
+        unitReferencedVtableList: Vec::<USize>.withCapacity(0),
+        unitUsesEntryArgs: false,
+        staticDeclIds: Vec::<USize>.withCapacity(0),
+        vtableImplIds: Vec::<USize>.withCapacity(0),
+        unitMirFunctions: Vec::<Vec<MirFnId>>.withCapacity(0),
+        cachedArrayTypeDefs: Vec::<String>.withCapacity(0),
+        cachedNamedTypeDefs: Vec::<String>.withCapacity(0),
+        addrTakenFns: Vec::<Bool>.withCapacity(0),
+        directInlineSkippedFns: Vec::<Bool>.withCapacity(0),
+        sharedCanonFn: Vec::<HirFnId>.withCapacity(0),
+        sharedSymbolByFn: Vec::<String>.withCapacity(0),
+        dropGlueTypes: Vec::<HirTypeId>.withCapacity(0),
+        dropGlueSymbols: Vec::<String>.withCapacity(0),
+        dropGlueSymbolCache: move dropCache,
+        unalignedDropTypes: Vec::<HirTypeId>.withCapacity(0),
+        unalignedDropSymbols: Vec::<String>.withCapacity(0),
+        sequenceComparisons: Vec::<SequenceComparison>.withCapacity(0),
+        canonicalTypeIds: Vec::<USize>.withCapacity(0),
+        canonicalArrayEntries: Vec::<CanonicalTypeEntry>.withCapacity(0),
+        canonicalNamedEntries: Vec::<CanonicalTypeEntry>.withCapacity(0),
+        canonicalInterfaceIds: Vec::<USize>.withCapacity(0),
+        tempCounter: 0,
+        splitCounter: 0,
+        state: EmittedFunctionState {
+            mirFnId: noMirFn,
+            hirFnId: noHirFn,
+            returnLocal: noMirLocal,
+            returnType: noHirType,
+            currentBlock: noMirBlock,
+            paramIndices: Vec::<USize>.withCapacity(0),
+            pointerParams: Vec::<Bool>.withCapacity(0),
+            returnsPtr: false,
+            returnsSret: false,
+        },
+    }
+    emitter.prepareLayoutTable()
+    emitter.prepareGenericCodegenSharing()
+
+    let kResI64 = emitter.computeGenericCodegenKey(fnResI64)
+    let kResU64 = emitter.computeGenericCodegenKey(fnResU64)
+    let kResI32 = emitter.computeGenericCodegenKey(fnResI32)
+    let kResDense = emitter.computeGenericCodegenKey(fnResDense)
+    let kResDrop = emitter.computeGenericCodegenKey(fnResDrop)
+    expect kResI64.eligible && kResU64.eligible && kResI32.eligible
+    expect kResI64.sharedSymbol.view() == kResU64.sharedSymbol.view()
+    expect kResI64.sharedSymbol.view() != kResI32.sharedSymbol.view()
+    expect kResDense.sharedSymbol.view() == kResDrop.sharedSymbol.view()
+    expect emitter.canonicalSharedFn(fnResU64) == fnResI64
+
+    let kEmpI64 = emitter.computeGenericCodegenKey(fnEmpI64)
+    let kEmpDense = emitter.computeGenericCodegenKey(fnEmpDense)
+    let kEmpU8 = emitter.computeGenericCodegenKey(fnEmpU8)
+    expect kEmpI64.sharedSymbol.view() == kEmpDense.sharedSymbol.view()
+    expect kEmpI64.sharedSymbol.view() != kEmpU8.sharedSymbol.view()
+
+    let kDesDense = emitter.computeGenericCodegenKey(fnDesDense)
+    let kDesDrop = emitter.computeGenericCodegenKey(fnDesDrop)
+    expect kDesDense.sharedSymbol.view() != kDesDrop.sharedSymbol.view()
+
+    let kPushDense = emitter.computeGenericCodegenKey(fnPushDense)
+    let kPushPad = emitter.computeGenericCodegenKey(fnPushPad)
+    expect kPushDense.sharedSymbol.view() != kPushPad.sharedSymbol.view()
+}

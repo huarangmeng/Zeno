@@ -1,92 +1,325 @@
-//! Tracks whether a MIR drop flag can be set at each reachable terminator.
+//! Tracks whether MIR drop flags can be set at each reachable terminator.
+//!
+//! Uses a batch BitSet dataflow analysis (`DropFlowAnalysis`) so all drop flags
+//! in a function are solved together in a single CFG fixed-point pass while
+//! preserving reachability, constant-Bool `SwitchInt` pruning, and distinct
+//! normal vs cleanup edge semantics on `.Drop` terminators.
 
-use alloc.deque.VecDeque
 use zeno.lowerMir.context.makeNopStmt
 use zeno.manifest.zeroSpan
-use zeno.mir.{MirBlockId, MirDropFlagId, MirFunction, MirSwitchTarget, noMirDropFlag, normalEdge}
-
-copy struct FlagState {
-    block: MirBlockId
-    set: Bool
+use zeno.mir.{
+    MirBlockId, MirDropFlagId, MirFunction, MirSwitchTarget, MirTerminator, noMirBlock,
+    noMirDropFlag, normalEdge,
 }
 
-fun enqueue(block: MirBlockId, set: Bool, mut seen: Vec<U8>, mut queue: VecDeque<FlagState>) {
-    if block >= seen.len() { return }
-    let bit: U8 = if set { 2 } else { 1 }
-    let old = seen.at(block)
-    if (old & bit) == 0 {
-        seen.replaceAt(block, old | bit)
-        queue.pushBack(FlagState { block: block, set: set })
+const allOnesU64: U64 = 18446744073709551615
+
+pub struct DropFlowAnalysis {
+    pub blockCount: USize
+    pub flagCount: USize
+    pub wordsPerBlock: USize
+    pub reachable: Vec<Bool>
+    pub beforeTermBits: Vec<U64>
+}
+
+impl DropFlowAnalysis {
+    /// Returns true if `flag` may be set immediately before `block`'s terminator.
+    /// Pass `noMirDropFlag` to query ordinary block reachability.
+    pub fun mayBeSetAt(self, block: MirBlockId, flag: MirDropFlagId) -> Bool {
+        if block >= self.blockCount || !self.reachable.at(block) {
+            return false
+        }
+        if flag == noMirDropFlag {
+            return true
+        }
+        if flag >= self.flagCount || self.wordsPerBlock == 0 {
+            return false
+        }
+        let wordIdx = flag / 64
+        let bitMask: U64 = (1 as U64) << ((flag % 64) as U64)
+        return (self.beforeTermBits.at(block * self.wordsPerBlock + wordIdx) & bitMask) != 0
+    }
+}
+
+fun switchConstBoolTarget(term: MirTerminator) -> MirBlockId {
+    let discriminant = term.discriminant
+    if discriminant.kind == .Constant && discriminant.constant.kind == .Bool {
+        var target = term.otherwise.target
+        for i in 0..term.targets.len() {
+            let arm = term.targets.at(i)
+            if (arm.value != 0) == discriminant.constant.boolValue {
+                target = arm.target.target
+                break
+            }
+        }
+        return target
+    }
+    return noMirBlock
+}
+
+fun markReachableBlock(
+    target: MirBlockId,
+    mut reachable: Vec<Bool>,
+    mut order: Vec<MirBlockId>,
+) {
+    if target >= reachable.len() || reachable.at(target) {
+        return
+    }
+    let _ = reachable.replaceAt(target, true)
+    order.push(target)
+}
+
+fun propagateBitsToSucc(
+    succ: MirBlockId,
+    srcBlock: MirBlockId,
+    words: USize,
+    clearFlag: MirDropFlagId,
+    beforeTermBits: Vec<U64>,
+    reachable: Vec<Bool>,
+    mut inBits: Vec<U64>,
+    mut inQueue: Vec<Bool>,
+    mut worklist: Vec<MirBlockId>,
+) {
+    if succ >= reachable.len() || !reachable.at(succ) {
+        return
+    }
+    let srcOff = srcBlock * words
+    let dstOff = succ * words
+    let hasClear = clearFlag != noMirDropFlag
+    let clearWord: USize = if hasClear { clearFlag / 64 } else { 0 }
+    let clearMask: U64 = if hasClear {
+        (((1 as U64) << ((clearFlag % 64) as U64)) ^ allOnesU64)
+    } else {
+        allOnesU64
+    }
+    var changed = false
+    for w in 0..words {
+        var bits = beforeTermBits.at(srcOff + w)
+        if hasClear && w == clearWord {
+            bits = bits & clearMask
+        }
+        let old = inBits.at(dstOff + w)
+        let merged = old | bits
+        if merged != old {
+            let _ = inBits.replaceAt(dstOff + w, merged)
+            changed = true
+        }
+    }
+    if changed && !inQueue.at(succ) {
+        let _ = inQueue.replaceAt(succ, true)
+        worklist.push(succ)
+    }
+}
+
+/// Computes reachability and per-block drop-flag may-be-set BitSets across all
+/// drop flags in `fnItem` in a single batch dataflow pass.
+pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
+    let blockCount = fnItem.blocks.len()
+    let flagCount = fnItem.dropFlags.len()
+    var reachable = Vec::<Bool>.withCapacity(blockCount)
+    for _ in 0..blockCount {
+        reachable.push(false)
+    }
+    if blockCount == 0 || fnItem.entryBlock >= blockCount {
+        return DropFlowAnalysis {
+            blockCount: blockCount,
+            flagCount: flagCount,
+            wordsPerBlock: 0,
+            reachable: move reachable,
+            beforeTermBits: Vec::<U64>.withCapacity(0),
+        }
+    }
+
+    // Pass 1: Reachability BFS from entryBlock (pruning constant Bool SwitchInt).
+    var bfsOrder = Vec::<MirBlockId>.withCapacity(blockCount)
+    markReachableBlock(fnItem.entryBlock, mut reachable, mut bfsOrder)
+    var bfsCursor: USize = 0
+    while bfsCursor < bfsOrder.len() {
+        let blockId = bfsOrder.at(bfsCursor)
+        bfsCursor += 1
+        let term = fnItem.block(blockId).terminator
+        match term.kind {
+            .SwitchInt => {
+                let disc = term.discriminant
+                if disc.kind == .Constant && disc.constant.kind == .Bool {
+                    let target = switchConstBoolTarget(term)
+                    markReachableBlock(target, mut reachable, mut bfsOrder)
+                } else {
+                    for i in 0..term.targets.len() {
+                        markReachableBlock(term.targets.at(i).target.target, mut reachable, mut bfsOrder)
+                    }
+                    markReachableBlock(term.otherwise.target, mut reachable, mut bfsOrder)
+                }
+            }
+            .Drop | .Goto | .Call | .IndirectCall | .DynamicCall => {
+                markReachableBlock(term.next.target, mut reachable, mut bfsOrder)
+            }
+            .AwaitCheck => {
+                markReachableBlock(term.next.target, mut reachable, mut bfsOrder)
+                markReachableBlock(term.otherwise.target, mut reachable, mut bfsOrder)
+            }
+            .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+        }
+        if term.hasCleanup {
+            markReachableBlock(term.cleanup.target, mut reachable, mut bfsOrder)
+        }
+    }
+
+    if flagCount == 0 {
+        return DropFlowAnalysis {
+            blockCount: blockCount,
+            flagCount: 0,
+            wordsPerBlock: 0,
+            reachable: move reachable,
+            beforeTermBits: Vec::<U64>.withCapacity(0),
+        }
+    }
+
+    let words: USize = (flagCount + 63) / 64
+    let totalWords = blockCount * words
+    var genBits = Vec::<U64>.withCapacity(totalWords)
+    var killBits = Vec::<U64>.withCapacity(totalWords)
+    var inBits = Vec::<U64>.withCapacity(totalWords)
+    var beforeTermBits = Vec::<U64>.withCapacity(totalWords)
+    for _ in 0..totalWords {
+        genBits.push(0)
+        killBits.push(0)
+        inBits.push(0)
+        beforeTermBits.push(0)
+    }
+
+    // Pass 2: Compute per-block GEN and KILL BitSets for all reachable blocks.
+    for oi in 0..bfsOrder.len() {
+        let blockId = bfsOrder.at(oi)
+        let block = fnItem.block(blockId)
+        let base = blockId * words
+        for s in 0..block.statements.len() {
+            let stmt = block.statements.at(s)
+            if stmt.kind == .SetDropFlag && stmt.dropFlag < flagCount {
+                let w = stmt.dropFlag / 64
+                let bit: U64 = (1 as U64) << ((stmt.dropFlag % 64) as U64)
+                let inv: U64 = bit ^ allOnesU64
+                let slot = base + w
+                if stmt.flagValue {
+                    let _ = genBits.replaceAt(slot, genBits.at(slot) | bit)
+                    let _ = killBits.replaceAt(slot, killBits.at(slot) & inv)
+                } else {
+                    let _ = genBits.replaceAt(slot, genBits.at(slot) & inv)
+                    let _ = killBits.replaceAt(slot, killBits.at(slot) | bit)
+                }
+            }
+        }
+    }
+
+    // Seed entryBlock IN bits from each flag's initial state.
+    let entryBase = fnItem.entryBlock * words
+    for f in 0..flagCount {
+        if fnItem.dropFlags.at(f).initiallySet {
+            let slot = entryBase + (f / 64)
+            let bit: U64 = (1 as U64) << ((f % 64) as U64)
+            let _ = inBits.replaceAt(slot, inBits.at(slot) | bit)
+        }
+    }
+
+    // Pass 3: Worklist fixed-point over reachable blocks in BFS order.
+    var inQueue = Vec::<Bool>.withCapacity(blockCount)
+    for _ in 0..blockCount {
+        inQueue.push(false)
+    }
+    var worklist = Vec::<MirBlockId>.withCapacity(bfsOrder.len() * 2)
+    for oi in 0..bfsOrder.len() {
+        let b = bfsOrder.at(oi)
+        let _ = inQueue.replaceAt(b, true)
+        worklist.push(b)
+    }
+    var head: USize = 0
+    while head < worklist.len() {
+        let blockId = worklist.at(head)
+        head += 1
+        let _ = inQueue.replaceAt(blockId, false)
+        let base = blockId * words
+        for w in 0..words {
+            let slot = base + w
+            let outWord = (inBits.at(slot) & (killBits.at(slot) ^ allOnesU64)) | genBits.at(slot)
+            let _ = beforeTermBits.replaceAt(slot, outWord)
+        }
+        let term = fnItem.block(blockId).terminator
+        match term.kind {
+            .SwitchInt => {
+                let disc = term.discriminant
+                if disc.kind == .Constant && disc.constant.kind == .Bool {
+                    let target = switchConstBoolTarget(term)
+                    propagateBitsToSucc(
+                        target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
+                        mut inBits, mut inQueue, mut worklist,
+                    )
+                } else {
+                    for i in 0..term.targets.len() {
+                        propagateBitsToSucc(
+                            term.targets.at(i).target.target, blockId, words, noMirDropFlag,
+                            beforeTermBits, reachable, mut inBits, mut inQueue, mut worklist,
+                        )
+                    }
+                    propagateBitsToSucc(
+                        term.otherwise.target, blockId, words, noMirDropFlag, beforeTermBits,
+                        reachable, mut inBits, mut inQueue, mut worklist,
+                    )
+                }
+            }
+            .Drop => {
+                let clearFlag = if term.hasDropFlag && term.dropFlag < flagCount {
+                    term.dropFlag
+                } else {
+                    noMirDropFlag
+                }
+                propagateBitsToSucc(
+                    term.next.target, blockId, words, clearFlag, beforeTermBits, reachable,
+                    mut inBits, mut inQueue, mut worklist,
+                )
+            }
+            .Goto | .Call | .IndirectCall | .DynamicCall => {
+                propagateBitsToSucc(
+                    term.next.target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
+                    mut inBits, mut inQueue, mut worklist,
+                )
+            }
+            .AwaitCheck => {
+                propagateBitsToSucc(
+                    term.next.target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
+                    mut inBits, mut inQueue, mut worklist,
+                )
+                propagateBitsToSucc(
+                    term.otherwise.target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
+                    mut inBits, mut inQueue, mut worklist,
+                )
+            }
+            .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+        }
+        if term.hasCleanup {
+            propagateBitsToSucc(
+                term.cleanup.target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
+                mut inBits, mut inQueue, mut worklist,
+            )
+        }
+    }
+
+    return DropFlowAnalysis {
+        blockCount: blockCount,
+        flagCount: flagCount,
+        wordsPerBlock: words,
+        reachable: move reachable,
+        beforeTermBits: move beforeTermBits,
     }
 }
 
 /// A true entry means the flag can be set just before that block's terminator.
 /// Pass noMirDropFlag for ordinary block reachability.
-/// The two states at a join remain distinct, and each state visits a block at most once.
 pub fun dropFlagMayBeSet(fnItem: MirFunction, flag: MirDropFlagId) -> Vec<Bool> {
+    let flow = analyzeDropFlow(fnItem)
     let count = fnItem.blocks.len()
     var result = Vec::<Bool>.withCapacity(count)
-    var seen = Vec::<U8>.withCapacity(count)
     for i in 0..count {
-        result.push(false)
-        seen.push(0)
-    }
-    if flag != noMirDropFlag && flag >= fnItem.dropFlags.len() {
-        return move result
-    }
-    var queue = VecDeque::<FlagState>.empty()
-    let initiallySet = flag == noMirDropFlag || fnItem.dropFlags.at(flag).initiallySet
-    enqueue(fnItem.entryBlock, initiallySet, mut seen, mut queue)
-    loop {
-        let state = match queue.popFront() {
-            Some(value) => value,
-            None => { break }
-        }
-        let block = fnItem.block(state.block)
-        var set = state.set
-        for i in 0..block.statements.len() {
-            let stmt = block.statements.at(i)
-            if stmt.kind == .SetDropFlag && stmt.dropFlag == flag {
-                set = stmt.flagValue
-            }
-        }
-        if set {
-            result.replaceAt(state.block, true)
-        }
-        let term = block.terminator
-        match term.kind {
-            .SwitchInt => {
-                let discriminant = term.discriminant
-                if discriminant.kind == .Constant && discriminant.constant.kind == .Bool {
-                    var target = term.otherwise.target
-                    for i in 0..term.targets.len() {
-                        let arm = term.targets.at(i)
-                        if (arm.value != 0) == discriminant.constant.boolValue {
-                            target = arm.target.target
-                            break
-                        }
-                    }
-                    enqueue(target, set, mut seen, mut queue)
-                } else {
-                    for i in 0..term.targets.len() {
-                        enqueue(term.targets.at(i).target.target, set, mut seen, mut queue)
-                    }
-                    enqueue(term.otherwise.target, set, mut seen, mut queue)
-                }
-            }
-            .Drop => enqueue(term.next.target, set && !(term.hasDropFlag && term.dropFlag == flag),
-                mut seen, mut queue)
-            .Goto | .Call | .IndirectCall | .DynamicCall =>
-                enqueue(term.next.target, set, mut seen, mut queue)
-            .AwaitCheck => {
-                enqueue(term.next.target, set, mut seen, mut queue)
-                enqueue(term.otherwise.target, set, mut seen, mut queue)
-            }
-            .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
-        }
-        if term.hasCleanup {
-            enqueue(term.cleanup.target, set, mut seen, mut queue)
-        }
+        result.push(flow.mayBeSetAt(i, flag))
     }
     return move result
 }
@@ -121,4 +354,49 @@ example dropFlagFlowDistinguishesMovedAndConditionalValues {
     expect possible.at(cleanup)
     expect !possible.at(after)
     expect !possible.at(unreachable)
+}
+
+example dropFlowBatchBitSetHandlesMultiWordFlagsAndCleanupEdge {
+    let span = zeroSpan(0)
+    var fnItem = MirFunction.new(0, span, "multiFlag", "")
+    let entry = fnItem.addBlock(span, false)
+    let dropBlk = fnItem.addBlock(span, false)
+    let normalNext = fnItem.addBlock(span, false)
+    let unwindBlk = fnItem.addBlock(span, true)
+    // Add 70 flags (> 1 U64 word) to exercise multi-word BitSet logic.
+    var lastFlag: MirDropFlagId = 0
+    var fi: USize = 0
+    while fi < 70 {
+        lastFlag = fnItem.addDropFlag(span, fi, fi == 0 || fi == 69)
+        fi += 1
+    }
+    let midFlag: MirDropFlagId = 33
+    var setMid = makeNopStmt(span)
+    setMid.kind = .SetDropFlag
+    setMid.dropFlag = midFlag
+    setMid.flagValue = true
+    fnItem.blockMut(entry).statements.push(move setMid)
+    fnItem.blockMut(entry).terminator.kind = .Goto
+    fnItem.blockMut(entry).terminator.next = normalEdge(dropBlk)
+
+    fnItem.blockMut(dropBlk).terminator.kind = .Drop
+    fnItem.blockMut(dropBlk).terminator.hasDropFlag = true
+    fnItem.blockMut(dropBlk).terminator.dropFlag = lastFlag
+    fnItem.blockMut(dropBlk).terminator.next = normalEdge(normalNext)
+    fnItem.blockMut(dropBlk).terminator.hasCleanup = true
+    fnItem.blockMut(dropBlk).terminator.cleanup = normalEdge(unwindBlk)
+
+    let flow = analyzeDropFlow(fnItem)
+    expect flow.wordsPerBlock == 2
+    expect flow.mayBeSetAt(dropBlk, 0)
+    expect flow.mayBeSetAt(dropBlk, midFlag)
+    expect flow.mayBeSetAt(dropBlk, lastFlag)
+    expect !flow.mayBeSetAt(dropBlk, 5)
+    // Normal edge after Drop clears lastFlag, keeps 0 and midFlag.
+    expect flow.mayBeSetAt(normalNext, 0)
+    expect flow.mayBeSetAt(normalNext, midFlag)
+    expect !flow.mayBeSetAt(normalNext, lastFlag)
+    // Cleanup edge preserves lastFlag.
+    expect flow.mayBeSetAt(unwindBlk, lastFlag)
+    expect flow.mayBeSetAt(unwindBlk, midFlag)
 }

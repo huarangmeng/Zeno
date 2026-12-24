@@ -65,20 +65,20 @@ main.zn (CLI 解析与分发)
   - 执行序：`types.zn::discoverBuiltinRoot`（向上最多 16 层找 `lib/zeno/{core,alloc,std}`）→ `fileSummary.zn`/`moduleSummary.zn`（`<queryRoot>` 下分片二进制 `file-index/` 与 `module-summaries/` 摘要缓存加载与延迟解析；上游包统一通过 `PackageArtifact` 注入）→ `loader.zn`（仅收集 `.zn`、校验小驼峰与大小写冲突、未变更文件跳过 Lex/Parse；`zeno test <dir>` 时额外递归发现同级 `tests/**/*.zn` 作为独立黑盒测试包 `tests`）→ `declIndex.zn`（模块无关声明计划 `collectItemPlans`）→ `imports.zn`（`use` 解析、环检测 `E0103`、拓扑排序）→ `symbols.zn`（全局符号表、`builtinRoleFor`、Prelude、`impl` 目标）→ `scopes.zn`（模块作用域、入口 `main.main` 与 `example`）→ `verify.zn`（`E0201`/`E0202` 名称与可见性，未变更依赖面直接复用 `FileSummary`）。
 
 - **`src/sema/`**（门面 `sema.zn`，依赖图无环，按层收敛）：
-  - **状态与基础**：`state.zn`（`SemaState`/`BodyContext`/`FnMeta`/`MethodInfo`/`EffectBound` 等结构）、`support.zn`（诊断、克隆、llvm 符号命名、效果位与模块切换辅助）。
+  - **状态与基础**：`state.zn`（`SemaState`/`MonoScratch` 代次映射表、`MirPrelowerCache`、`BodyContext`/`FnMeta`/`MethodInfo`/`EffectBound` 等结构）、`support.zn`（诊断、克隆、llvm 符号命名、效果位与模块切换辅助）。
   - **类型层**：`types.zn`（类型驻留/构造/查询与基础类型判断）、`typeOps.zn`（类型替换与泛型成员物化）、`typeInfer.zn`（推导绑定/合一/兼容性）、`typeBounds.zn`（泛型约束与结构化类型模式）、`literals.zn`（字面量降级与数值等级/窄化判断）。
   - **符号与声明辅助**：`symbols.zn`（符号/字段/命名空间查找）、`astTypes.zn`（AST 类型与泛型参数降级、HIR 常量/表达式构造）、`annotations.zn`（注解降级/查询/渲染）、`declChecks.zn`（注解与 `@Layout` 声明校验）、`provenance.zn`（返回来源与 `from`/`returnMode`）。
   - **声明阶段**：`declTypes.zn`（原语合成、类型壳、结构体/枚举/类型别名填充）、`declMembers.zn`（函数/接口方法/`impl`/外部函数/常量/`example` 注册）、`moduleSummarySema.zn`（P3.2 无 Arena 下标 `ModuleSummary` 捕获/恢复与常量求值缓存）、`decls.zn`（`newSemaState`、Pass 1/1.5/2 声明复用编排与 `persistModuleSummariesIfNeeded`）。
   - **函数体与检查**：`expr.zn`（唯一递归 AST→HIR 表达式/语句降级核心，保留全部 `lower*` 入口）、`locals.zn`（作用域、局部绑定与 `BodyContext`）、`ownership.zn`（move 状态快照与局部 place 命名）、`borrow.zn`（视图冲突/NLL）、`method.zn`（方法/接口层次解析、错误转换与迭代元素类型）、`call.zn`（调用参数/泛型检查、move 实参与调用效果记录）、`effectBounds.zn`（`hasSlot` 前后置事实）、`builtins.zn`（内建调用名识别与结果封装）、`patterns.zn`（模式降级）。
-  - **单态化、前置可达性与收尾**：`instances.zn`（泛型实例绑定、枚举变体类型与单态实例创建）、`cloneHir.zn`（重分配安全 HIR 克隆）、`mono.zn`（单态化与比较/Clone 辅助）、`hirReachability.zn`（P2.2 HIR 前置可达性 `codegenLive`/`semaLive`、按需单态化、可达虚表与只读死代码 `Clone`/`Hash` 校验）、`dropEffects.zn`（仅对 `semaLive` 函数执行清理效果降级）、`effects.zn`（调用图效果不动点与接口 `@May` 上界）、`contractFacts.zn`（线性合同事实规范化/蕴含/冲突证明）、`contracts.zn`（合同语句遍历与 `@Requires`/`@Ensures` 检查）、`signatures.zn`（规范签名与效果文本）、`canonicalSummary.zn`（`PublicApiSummary` 构造）、`finalize.zn`（`completePackage`、`example` 收尾与诊断排序）。
+  - **单态化、前置可达性与收尾**：`instances.zn`（泛型实例绑定、枚举变体类型与单态实例创建）、`cloneHir.zn`（基于可复用代次映射表 `MonoScratch` 的重分配安全 HIR 克隆，摊销 O(1) 映射重置）、`mono.zn`（单态化与比较/Clone 辅助）、`hirReachability.zn`（P2.2 HIR 前置可达性 `codegenLive`/`semaLive`、按需单态化、可达虚表与只读死代码 `Clone`/`Hash` 校验）、`dropEffects.zn`（仅对 `semaLive` 函数执行清理效果降级，结合 `DropTypeSummaryCache` 析构类型索引/摘要缓存与 `analyzeDropFlow` 批量 BitSet 数据流分析，并在 build 模式下通过 `MirPrelowerCache` 复用已降级 MIR 给后端）、`effects.zn`（调用图效果不动点与接口 `@May` 上界）、`contractFacts.zn`（线性合同事实规范化/蕴含/冲突证明）、`contracts.zn`（合同语句遍历与 `@Requires`/`@Ensures` 检查）、`signatures.zn`（规范签名与效果文本）、`canonicalSummary.zn`（`PublicApiSummary` 构造）、`finalize.zn`（`completePackage`、`example` 收尾与诊断排序）。
   - **重要约束**：跨阶段契约仍由 `sema.zn` 只导出 `checkAndLowerPackage`/`prepareDeclarations`/`finishPackage`；`expr.zn` 之外模块不得调用递归降级函数，新增依赖须保持上述分层方向无环。
 
-- **`src/lowerMir/`**（门面 `lowerMir.zn`）：
-  - `context.zn`（`MirLowerContext`、Drop 作用域栈、CFG 原语）、`driver.zn`（单函数降级与 `zeno test` 入口 `synthesizeTestHarness`）、`control.zn`（`let`/控制流/3 种 `for` 形态/`?` 与退出清理边）、`expr.zn`（运算/短路/调用/聚合）、`places.zn`（`MirPlace` 自动投影、操作数与模式匹配）、`verify.zn`（CFG/调用边验证；可达性在 `backend/reachability.zn`）。
+- **`src/lowerMir/`**（门面 `lowerMir.zn`，含 `lowerHirToMirWithCache`/`lowerHirSubsetToMirWithCache` 复用预降级 MIR）：
+  - `context.zn`（`MirLowerContext`、Drop 作用域栈、CFG 原语）、`driver.zn`（单函数降级与 `zeno test` 入口 `synthesizeTestHarness`）、`dropFlow.zn`（`DropFlowAnalysis` 批量 BitSet 多 Flag 数据流分析，保留常量 Bool 分支裁剪与 `.Drop` 正常边/cleanup 边差异）、`control.zn`（`let`/控制流/3 种 `for` 形态/`?` 与退出清理边）、`expr.zn`（运算/短路/调用/聚合）、`places.zn`（`MirPlace` 自动投影、操作数与模式匹配）、`verify.zn`（CFG/调用边验证；可达性在 `backend/reachability.zn`）。
   - **关键标记**：`MirLocal.borrowPosition` 与 `MirLocal.passByPtr` 由本阶段设置并由 `llvm/` 消费。
 
 - **`src/llvm/`**（门面 `emitLlvm.zn`）：
-  - `state.zn`（`LlvmEmitter` 与符号/声明缓存；标准库容器为纯 Zeno 实现）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、Drop 与原生 `@main` + `@runtime.env.init`）。
+  - `state.zn`（`LlvmEmitter` 与符号/声明缓存；标准库容器为纯 Zeno 实现）、`genericShare.zn`（P7.4 泛型代码膨胀优化：`Vec<T>` 轻量访问器直降分类与基于 `GenericCodegenKey` 的布局/对齐/ABI/析构/结构填充等价代码共享 `zeno.gshare.<hash>`）、`runtimeAbi.zn`（`@.str.N` 池、`static`、`runtime.*` 声明、`extern "C"` 与 `@Export` 去重、vtable）、`shimsHelpers.zn` / `shimsCollections.zn` / `shimsHost.zn` / `shimsRaw.zn`（内建标准库与 `core.raw` 42 原语 IR shim）、`operands.zn` / `statements.zn` / `terminators.zn` / `functions.zn`（IR 指令、溢出检查、`Vec<T>.{len,isEmpty,capacity,view,viewMut}` 调用点直降、Drop 与原生 `@main` + `@runtime.env.init`）。
 
 ## 3. 诊断错误码速查（权威定义见 `src/diag.zn`）
 
