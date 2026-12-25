@@ -65,6 +65,8 @@ def main():
                    help="one jobs value per --compiler, overriding --jobs for that slot")
     p.add_argument("--stdlib", choices=("installed", "source"), default="installed")
     p.add_argument("--trace", action="store_true", help="also collect --timings stderr events")
+    p.add_argument("--edit-site", choices=("ordinary", "shim-unit"), default="ordinary",
+                   help="edit a function body or a static initializer owned by root unit zero")
     p.add_argument("--probe-host", action="store_true",
                    help="sample parent wakeup delay and child CPU/OS counters (Unix only)")
     p.add_argument("--output", type=Path, required=True)
@@ -89,6 +91,14 @@ def main():
         marker = "unknown option '"
         if original.count(marker) != 1:
             raise ValueError("expected exactly one diagnostic to edit in src/main.zn")
+        if args.edit_site == "shim-unit":
+            # A referenced static is owned by root unit zero. All measured
+            # edits change just its initializer; the caller body stays fixed.
+            original = original.replace('String.from("unknown option \'")',
+                'String.from("unknown option ")\n            message.pushFormat(benchRootValue)\n'
+                '            message.push(" \'")')
+            original += '\nstatic benchRootValue: U64 = 100000\n'
+            source.write_text(original)
 
         def build(slot, phase, iteration, directory, expected=None):
             directory.mkdir(exist_ok=True)
@@ -119,6 +129,10 @@ def main():
             elif stats["packages_reused"] != 4 or stats["package_objects_compiled"]:
                 raise RuntimeError("benchmark needs four matching SDK packages")
             if expected:
+                if args.trace and phase == "edit":
+                    ids = set(re.findall(r"zeno root-unit id=(\d+) ", r.stderr))
+                    if not ids or (("0" in ids) != (args.edit_site == "shim-unit")):
+                        raise RuntimeError(f"wrong recompiled units for {args.edit_site}: {ids}")
                 diagnostic = subprocess.run([dest, "build", "--bench-invalid"], cwd=directory,
                                        capture_output=True, text=True)
                 if diagnostic.returncode == 0 or expected not in diagnostic.stderr + diagnostic.stdout:
@@ -140,8 +154,13 @@ def main():
                 build(k, "cold", i, w)
                 build(k, "noop", i, w)
         for i in range(args.runs + 1):
-            label = f"unknown option {i:06d}"
-            source.write_text(original.replace(marker, label + " '"))
+            if args.edit_site == "shim-unit":
+                number = str(100001 + i)
+                label = "unknown option " + number
+                source.write_text(original.replace("benchRootValue: U64 = 100000", "benchRootValue: U64 = " + number))
+            else:
+                label = f"unknown option {i:06d}"
+                source.write_text(original.replace(marker, label + " '"))
             for k in order(i):
                 build(k, "warmup" if i == 0 else "edit", i,
                       root / f"cold-{args.cold_runs - 1}-{k}", label)
@@ -155,7 +174,7 @@ def main():
     report = dict(compilers=list(map(str, exes)), jobs=args.jobs, variant_jobs=jobs, system=platform.platform(),
                   host_probe=args.probe_host,
                   compiler_sha256=[hashlib.sha256(x.read_bytes()).hexdigest() for x in exes],
-                  stdlib=args.stdlib, timings=args.trace, summary=summary, samples=samples)
+                  stdlib=args.stdlib, edit_site=args.edit_site, timings=args.trace, summary=summary, samples=samples)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
 
 

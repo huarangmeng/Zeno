@@ -75,7 +75,8 @@ use zeno.resolve.moduleSummary.{
     StagedModuleSummaryJob, cloneModuleSummary, emptyStagedModuleSummaryJob,
 }
 use zeno.resolve.osFilter.targetOsFromTriple
-use zeno.resolve.resolvePackage
+use zeno.resolve.resolvePackageWithStage
+use zeno.session.sourceStage.SourceStage
 use zeno.resolve.types.{cloneManifest, discoverBuiltinRoot, pathIsDirectory, pathIsFile}
 use zeno.scheduler.BuildScheduler
 use zeno.sema.annotations.hasAnnotationKind
@@ -680,7 +681,7 @@ struct PlannedUpstreamPackage {
     transitiveDepNames: Vec<String>
 }
 
-fun discoverPackageSourceFingerprint(packageName: Text, rootDir: Text) -> Option<String> {
+fun discoverPackageSourceFingerprint(packageName: Text, rootDir: Text, stage: SourceStage) -> Option<String> {
     let sourceDir = pathJoin(rootDir, "src")
     if !pathIsDirectory(sourceDir.view()) {
         return None
@@ -697,6 +698,14 @@ fun discoverPackageSourceFingerprint(packageName: Text, rootDir: Text) -> Option
             continue
         }
         let full = pathJoin(sourceDir.view(), rel)
+        match stage.fingerprint(full.view()) {
+            Some(hash) => {
+                modPaths.push(move mp)
+                srcHashes.push(move hash)
+                continue
+            }
+            None => {}
+        }
         match readToString(full.view()) {
             Ok(text) => {
                 modPaths.push(move mp)
@@ -1155,6 +1164,7 @@ fun capturePackageBodies(mut state: SemaState, mut package: ResolvedPackage, nam
 
 fun compilePackageInterfaceStage(
     bodyScheduler: BuildScheduler,
+    move sources: SourceStage,
     planned: PlannedUpstreamPackage,
     allUpstreamArtifacts: Vec<PackageArtifact>,
     move directDepFps: Vec<PackageDepFp>,
@@ -1244,7 +1254,7 @@ fun compilePackageInterfaceStage(
     }
     req.preloadedArtifacts = move scopedUpstream
 
-    var resolved = resolvePackage(req)
+    var resolved = resolvePackageWithStage(req, move sources)
     var pkgBytesRead = resolved.cacheBytesRead
     var pkgBytesWritten = resolved.cacheBytesWritten
     var pkgFilesParsed = resolved.filesParsed
@@ -2327,6 +2337,7 @@ fun compilePackageInterfaceStage(
 }
 
 struct ParallelInterfaceBatchItem {
+    sources: Shared<Mutex<SourceStage>>
     slotIndex: USize
     planned: PlannedUpstreamPackage
     directDepFps: Vec<PackageDepFp>
@@ -2347,6 +2358,7 @@ struct PackageObjectJobSlot {
 
 fun runParallelInterfaceTask(
     pos: USize,
+    sources: Shared<Mutex<SourceStage>>,
     planned: PlannedUpstreamPackage,
     directDepFps: Vec<PackageDepFp>,
     sourceImplHash: Text,
@@ -2367,8 +2379,12 @@ fun runParallelInterfaceTask(
     for ui in 0..sharedUpstream.len() {
         upVec.push(clonePackageArtifact(sharedUpstream.at(ui)))
     }
+    var lock = sources.lock()
+    let stage = replace(mut lock.value, SourceStage.new(0))
+    MutexGuard.unlock(move lock)
     let outcome = compilePackageInterfaceStage(
         BuildScheduler.inline(),
+        move stage,
         planned,
         upVec,
         cloneDepFpList(directDepFps),
@@ -2434,6 +2450,7 @@ async fun runParallelInterfaceLevel(
         let item = items.at(idx)
         let pos = idx
         let pClone = clonePlannedPackage(item.planned)
+        let sources = item.sources.clone()
         let depClone = cloneDepFpList(item.directDepFps)
         let srcHash = String.from(item.sourceImplHash.view())
         let storeDir = String.from(item.writeStoreDir.view())
@@ -2451,10 +2468,11 @@ async fun runParallelInterfaceLevel(
         let t = offload(|| [
             move pClone, move depClone, move srcHash, move storeDir, move cKey, move oKey,
             move upCopy, move optCopy, move manCopy, move biCopy, move cdCopy, move clCopy,
-            move cldCopy, move outCopy,
+            move cldCopy, move outCopy, move sources,
         ] {
             runParallelInterfaceTask(
                 pos,
+                sources,
                 pClone,
                 depClone,
                 srcHash.view(),
@@ -2509,6 +2527,7 @@ pub fun prepareUpstreamPackageArtifacts(
     needObjects: Bool,
     layout: CacheLayout,
 ) -> UpstreamBuildResult {
+    var stage = SourceStage.new(0)
     return prepareUpstreamPackageArtifactsWithDigests(
         scheduler,
         command,
@@ -2519,6 +2538,7 @@ pub fun prepareUpstreamPackageArtifacts(
         layout,
         "",
         "",
+        mut stage,
     )
 }
 
@@ -2532,6 +2552,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
     layout: CacheLayout,
     precomputedCompilerDigest: Text,
     precomputedClangDigest: Text,
+    mut stage: SourceStage,
 ) -> UpstreamBuildResult {
     var result = emptyUpstreamBuildResult()
     if rootManifest.package.name.view() == "runtime" {
@@ -2660,6 +2681,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             } else { match discoverPackageSourceFingerprint(
                 planned.name.view(),
                 planned.rootDir.view(),
+                stage,
             ) {
                 Some(h) => move h
                 None => {
@@ -2684,7 +2706,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                     }
                     None => {
                         let depDir = pathJoin(builtinRoot.view(), depName)
-                        match discoverPackageSourceFingerprint(depName, depDir.view()) {
+                        match discoverPackageSourceFingerprint(depName, depDir.view(), stage) {
                             Some(depHash) => {
                                 directDepFps.push(PackageDepFp {
                                     packageName: String.from(depName),
@@ -2845,7 +2867,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             }
             if !loadedHit {
                 if installedStore.len() > 0 {
-                    let sourceHash = discoverPackageSourceFingerprint(planned.name.view(), planned.rootDir.view())
+                    let sourceHash = discoverPackageSourceFingerprint(planned.name.view(), planned.rootDir.view(), stage)
                     match sourceHash {
                         Some(h) => {
                             if h.view() != sourceImplHash.view() {
@@ -2879,6 +2901,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                 slotHitObjCount.push(0)
                 slotHitBytes.push(0)
                 missedItems.push(ParallelInterfaceBatchItem {
+                    sources: Shared.new(Mutex.new(stage.partition(pathJoin(planned.rootDir.view(), "src").view()))),
                     slotIndex: si,
                     planned: clonePlannedPackage(planned),
                     directDepFps: move directDepFps,
@@ -2939,8 +2962,12 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             var mi: USize = 0
             while mi < missedItems.len() {
                 let item = missedItems.at(mi)
+                var lock = item.sources.lock()
+                let sources = replace(mut lock.value, SourceStage.new(0))
+                MutexGuard.unlock(move lock)
                 let compiled = compilePackageInterfaceStage(
                     scheduler.share(),
+                    move sources,
                     item.planned,
                     result.artifacts,
                     cloneDepFpList(item.directDepFps),
