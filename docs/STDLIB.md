@@ -4,6 +4,8 @@
 
 ## 可见性与成本
 
+`BufReader.readExactWithProgress` 在大块读取时可复用至多 64 KiB 的额外读取批量，分配失败则按原缓冲大小继续。普通 `fillBuf` 的读取批量保持不变。保留中转缓冲可以保证错误时输出中尚未成功读取的部分不被底层 reader 改写。
+
 内存和流式 JSON 解析器只在读到首个成员时为数组或对象预留条目存储。`JsonObject.ensureMember(key)` 返回（索引，是否新建）；键不存在时追加一个 null 成员，已存在时保留值和顺序。与其他位置索引一样，删除成员后须重新查询。默认重复键错误在读取重复字段的值之前报告；`FirstWins` 忽略其值但仍校验完整语法。
 
 从借用文本构造规范路径用 `PathBuf.fromNormalized(text)`，结果等同于 `PathBuf.from(text).normalize()`，省去中间的拥有型副本。两个入口均只做词法处理，不解析符号链接。
