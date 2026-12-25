@@ -54,10 +54,10 @@ SPEC_CATEGORIES=()
 SPEC_FILTERS=()
 detect_default_jobs() {
     local n=1
-    if command -v sysctl >/dev/null 2>&1; then
-        n="$(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
-    elif command -v nproc >/dev/null 2>&1; then
+    if command -v nproc >/dev/null 2>&1; then
         n="$(nproc 2>/dev/null || echo 1)"
+    elif command -v sysctl >/dev/null 2>&1; then
+        n="$(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
     fi
     if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
         n=1
