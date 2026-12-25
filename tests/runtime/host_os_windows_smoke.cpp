@@ -16,7 +16,8 @@ namespace {
 static_assert(sizeof(STARTUPINFOW) == 104);
 static_assert(sizeof(STARTUPINFOEXW) == 112);
 static_assert(offsetof(STARTUPINFOEXW, lpAttributeList) == 104);
-static_assert(sizeof(PROCESS_INFORMATION) == 32);
+static_assert(sizeof(PROCESS_INFORMATION) == 24);
+static_assert(offsetof(PROCESS_INFORMATION, dwProcessId) == 16);
 
 void testConcurrentArgumentLookup() {
   std::thread readers[16];
