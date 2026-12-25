@@ -27,7 +27,8 @@
 # 用法：
 #   scripts/verify_bootstrap.sh [--seed PATH] [--seed-runtime-dir DIR]
 #                               [--compiler DIR] [--runtime DIR] [--out DIR] [--skip-spec]
-#                               [--release] [--verify-binary] [--compare-spec] [--install-seed]
+#                               [--release] [--single-generation] [--verify-binary]
+#                               [--compare-spec] [--install-seed]
 
 set -euo pipefail
 
@@ -47,6 +48,7 @@ SEED_BIN="${ZENO_SEED:-}"
 SEED_RUNTIME_DIR="${ZENO_SEED_RUNTIME_DIR:-}"
 INSTALL_SEED=0
 RELEASE_MODE=0
+SINGLE_GEN=0
 COMPARE_SPEC=0
 VERIFY_BINARY=0
 COMPILER_ARG="compiler"
@@ -103,6 +105,7 @@ usage() {
   --skip-spec          只执行双不动点、零 C++ 校验、运行时测试与编译器自测，跳过 tests/spec 回归
   --compare-spec       在双不动点基础上额外用 zeno3 再跑一遍全量 tests/spec 并做跨代 JSON 字节差分
   --verify-binary      在 --release 模式下额外链接 gen3/zeno 并校验 gen2/zeno == gen3/zeno 二进制字节一致
+  --single-generation  单代验证：只用种子编译当前源码一代并运行全部门禁，跳过双不动点复编（用于 CI 快速验证）
   --release            走方案 C 多单元并行 ThinLTO (-O3 + 链接期缓存 + 可重现链接) 与跨代跨并发 IR 清单不动点
   --install-seed       验收通过后将无后缀 zeno、libzeno-runtime.a 与 libzeno-runtime.bc 安装到 ~/.zeno/bootstrap/
   -h, --help           显示本帮助
@@ -246,6 +249,10 @@ while [[ $# -gt 0 ]]; do
             RELEASE_MODE=1
             shift
             ;;
+        --single-generation)
+            SINGLE_GEN=1
+            shift
+            ;;
         --install-seed)
             INSTALL_SEED=1
             shift
@@ -268,6 +275,10 @@ if ! [[ "$SPEC_JOBS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if ! [[ "$SPEC_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
     echo "错误: --spec-timeout 必须为正整数" >&2
+    exit 2
+fi
+if [[ "$SINGLE_GEN" -eq 1 && ( "$COMPARE_SPEC" -eq 1 || "$VERIFY_BINARY" -eq 1 ) ]]; then
+    echo "错误: --single-generation 不构建 zeno3，不能与 --compare-spec / --verify-binary 同时使用" >&2
     exit 2
 fi
 
@@ -370,6 +381,9 @@ if [[ "$RELEASE_MODE" -eq 1 ]]; then
     MODE_LABEL="release (-O3 + ThinLTO)"
     CLANG_OPT="-O3"
 fi
+if [[ "$SINGLE_GEN" -eq 1 ]]; then
+    MODE_LABEL="$MODE_LABEL, single-generation"
+fi
 
 LINK_LIBS=(-pthread)
 LTO_LINK_ARGS=()
@@ -414,22 +428,7 @@ echo "  jobs:         $SPEC_JOBS"
 
 BOOT_T0="$SECONDS"
 
-# 1. seed -> zeno1 (优先走原生多单元并发编译与缓存；若种子运行时缺少新符号或未含 .bc，
-#    自动先用 seed 编译当前运行时到 rt0 再链接 zeno1)
-echo "==> [1/6] seed 编译 $COMPILER_ARG -> zeno1"
-rm -rf "$STAGE1_CACHE" "$STAGE2_CACHE" "$STAGE3_CACHE"
-if ! (
-    cd "$ROOT"
-    if [[ -n "$SEED_RUNTIME_DIR" ]]; then
-        ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" \
-            "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
-            --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
-    else
-        "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
-            --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
-    fi
-); then
-    echo "==> [1/6] 种子直接链接未通过，改用 seed 先编译当前运行时再链接 zeno1"
+build_zeno1_with_rt0() {
     (
         cd "$ROOT"
         "$SEED_ABS" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$RT0_LL"
@@ -442,6 +441,28 @@ if ! (
             compile_ir_to_bin "$COMP1_LL" "$RT0_LIB" "$RT0_BC" "$ZENO1_BIN"
         fi
     )
+}
+
+# 1. seed -> zeno1 (优先走原生多单元并发编译与缓存；若种子运行时缺少新符号或未含 .bc，
+#    自动先用 seed 编译当前运行时到 rt0 再链接 zeno1)
+echo "==> [1/6] seed 编译 $COMPILER_ARG -> zeno1"
+rm -rf "$STAGE1_CACHE" "$STAGE2_CACHE" "$STAGE3_CACHE"
+if [[ "$SINGLE_GEN" -eq 1 ]]; then
+    echo "==> [1/6] 单代验证：seed 编译当前运行时 $RUNTIME_ARG -> rt0，再编译 $COMPILER_ARG -> zeno1"
+    build_zeno1_with_rt0
+elif ! (
+    cd "$ROOT"
+    if [[ -n "$SEED_RUNTIME_DIR" ]]; then
+        ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" \
+            "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+            --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
+    else
+        "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+            --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
+    fi
+); then
+    echo "==> [1/6] 种子直接链接未通过，改用 seed 先编译当前运行时再链接 zeno1"
+    build_zeno1_with_rt0
 fi
 BOOT_T1="$SECONDS"
 
@@ -468,6 +489,18 @@ if [[ "$STAGE3_JOBS" -eq 2 ]]; then
 fi
 BUILT_ZENO3=0
 
+if [[ "$SINGLE_GEN" -eq 1 ]]; then
+    echo "==> [3-5/6] 单代验证：跳过双不动点复编，直接以 zeno1 + rt1 作为验证与发布产物"
+    ZENO2_BIN="$ZENO1_BIN"
+    RT2_LL="$RT1_LL"
+    RT2_DIR="$RT1_DIR"
+    RT2_LIB="$RT1_LIB"
+    RT2_BC="$RT1_BC"
+    BUILT_ZENO3=0
+    BOOT_T3="$SECONDS"
+    BOOT_T4="$SECONDS"
+    BOOT_T5="$SECONDS"
+else
 # 3. zeno1 + rt1 -> 零 C++ zeno2 (+ IR 不动点基线)
 if [[ "$RELEASE_MODE" -eq 1 ]]; then
     echo "==> [3/6] zeno1 多单元并行 ThinLTO 编译 $COMPILER_ARG -> gen2/zeno + compiler2.ir-manifest.txt (jobs=$STAGE3_JOBS)"
@@ -575,6 +608,7 @@ else
     fi
 fi
 BOOT_T5="$SECONDS"
+fi
 
 # 6. 零 C++ 链接 + 并行运行运行时/FFI/编译器单测/端到端流水线门禁
 echo "==> [6/6] 零 C++ 依赖、运行时烟雾、FFI、编译器自测与流水线并发门禁"
@@ -686,7 +720,11 @@ if [[ "$SKIP_SPEC" -eq 1 ]]; then
     publish_final_artifacts
     install_bootstrap_seed
     print_bootstrap_timings
-    echo "PASS: 零 C++ 双不动点、运行时测试与编译器自测门禁全部通过"
+    if [[ "$SINGLE_GEN" -eq 1 ]]; then
+        echo "PASS: 零 C++ 单代验证、运行时测试与编译器自测门禁全部通过"
+    else
+        echo "PASS: 零 C++ 双不动点、运行时测试与编译器自测门禁全部通过"
+    fi
     exit 0
 fi
 
@@ -757,4 +795,8 @@ fi
 publish_final_artifacts
 install_bootstrap_seed
 print_bootstrap_timings
-echo "PASS: Zeno 零 C++ 双不动点自举、4/4 运行时测试、编译器自测与全量规格验收全部通过！"
+if [[ "$SINGLE_GEN" -eq 1 ]]; then
+    echo "PASS: Zeno 零 C++ 单代验证（Release 种子编译当前源码）、4/4 运行时测试、编译器自测与全量规格验收全部通过！"
+else
+    echo "PASS: Zeno 零 C++ 双不动点自举、4/4 运行时测试、编译器自测与全量规格验收全部通过！"
+fi

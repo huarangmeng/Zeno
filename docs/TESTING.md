@@ -7,9 +7,9 @@
 - **原生 C 互操作**（[tests/ffi/run_smoke.sh](../tests/ffi/run_smoke.sh)）：用 C 调用 Zeno 导出，也从 Zeno 调回 C，验证指针传递的内联数组布局和窄整数调用约定；双不动点门禁执行此测试。
 - **规格与示例测试**（[scripts/run_spec_tests.py](../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../tests/spec)、五套原生包测试与 [examples](../examples)。规格及示例的数量由脚本按当前源码发现，以当次报告为准。
 - **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler` 当前以内置白盒 `example` 为主；`lib/zeno/std/tests/test.zn` 是 `std.test` 框架自身的黑盒测试。
-- **跨平台 CI**（[工作流](../.github/workflows/ci.yml)）：Linux x86_64 与 macOS arm64 从 GitHub 最新正式 Release 下载本机 SDK 并校验资产摘要，分别执行双不动点、全量回归、SDK 搬迁和无源码库验收。Windows GNU 使用同一 Release 的原生种子重建编译器，并保留 Linux 交叉编译检查。三个平台全部通过后，只有当前 `master` 的发布作业可将 `sdk-<完整提交 SHA>` 草稿连同资产及校验和一起设为正式的最新 Release。旧的 `bootstrap-seed` 仅用于首次迁移，不用于下载失败时兜底。
+- **跨平台 CI**（[工作流](../.github/workflows/ci.yml)）：Linux x86_64、macOS arm64 与 Windows GNU 都从 GitHub 最新 Release 下载已校验的种子 SDK，并利用该种子编译当前源码后执行全量回归、SDK 搬迁和无源码库验收；Linux 额外执行 Windows MSVC 编译检查。三个平台全部通过后，仅当前 `master` 的发布作业会覆盖滚动种子 Release `sdk-seed` 的三个平台资产与 `SHA256SUMS`（不逐提交新建 Release）；历史版本可用 `--tag sdk-<完整提交 SHA>` 固定。完整双不动点门禁由 `bootstrap-fixed-point` 作业每日定时或手动 `workflow_dispatch`（`full_bootstrap=true`）运行。旧的 `bootstrap-seed` 仅用于首次迁移，不用于下载失败时兜底。
 
-- **双不动点门禁**（[verify_bootstrap.sh](../scripts/verify_bootstrap.sh)）：默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。复验运行时与编译器的 LLVM IR 字节一致、零 C++ 动态库依赖、运行时 ABI、[C ABI 烟雾测试](../tests/ffi/run_smoke.sh)、编译器自测与[真实构建及增量回归](../scripts/test_build_pipeline.py)。通过后发布 `out/bootstrap/zeno`、`out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。
+- **双不动点门禁**（[verify_bootstrap.sh](../scripts/verify_bootstrap.sh)）：默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。复验运行时与编译器的 LLVM IR 字节一致、零 C++ 动态库依赖、运行时 ABI、[C ABI 烟雾测试](../tests/ffi/run_smoke.sh)、编译器自测与[真实构建及增量回归](../scripts/test_build_pipeline.py)。通过后发布 `out/bootstrap/zeno`、`out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。`--single-generation` 仅用种子编译当前源码一代并跳过双不动点复编，供 CI 快速验证使用。
 
 ## 单元测试框架
 
