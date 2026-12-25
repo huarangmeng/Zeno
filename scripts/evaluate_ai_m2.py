@@ -72,9 +72,9 @@ def package(path, impl, t, *, hidden=False):
         f"example {'independent' if hidden else 'compatibility'} {{ expect {t.name}{check} }}\n")
 
 
-def native(exe, root, *args):
+def native(exe, root, *args, timeout=120):
     return subprocess.run([exe, *args], text=True, capture_output=True, cwd=root,
-                          env={**os.environ, "ZENO_CACHE_DIR": str(root/"cache")}, timeout=120)
+                          env={**os.environ, "ZENO_CACHE_DIR": str(root/"cache")}, timeout=timeout)
 
 
 def passes(p):

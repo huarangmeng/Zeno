@@ -18,13 +18,14 @@ def cases(exe, root, t):
     package(work/"base", good, t)
     cases = []
     for wrong in (False, True):
-        impl = mutate(t, good) if wrong else good.replace("{", "{\n    // Preserve the existing contract.", 1)
+        impl = (mutate(t, good) if wrong else good).replace("{", "{\n", 1)
         pkg = work/("p" if wrong else "q")
         package(pkg, impl, t)
         # The private grader is a separate package: no oracle text, values
         # or results are copied to the subject's prompt.
         package(work/"oracle", impl, t, hidden=True)
-        assert passes(native(exe,work,"test",work/"oracle")) != wrong
+        grade = native(exe,work,"test",work/"oracle")
+        assert passes(grade) != wrong and (not wrong or "1 failed" in grade.stdout), (t.name,wrong,grade)
         assert passes(native(exe,work,"test",pkg))
         search = json.loads(native(exe,work,"search",pkg,t.name).stdout)
         report = json.loads(native(exe,work,"preview",pkg,"--against",work/"base","--run-affected","--json").stdout)

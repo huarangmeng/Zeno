@@ -114,6 +114,13 @@ def main():
         edits = json.loads(patch.read_bytes())["edits"]
         assert {Path(e["path"]).resolve() for e in edits} == {f.resolve() for f in before}, edits
         assert all(f.read_bytes() == content for f,content in before.items())
+        # A valid source at the very same path is still a different revision.
+        for f,content in before.items():
+            f.write_bytes(content.replace(b";",b"\n"))
+        stale = run("preview",app,"--edits",patch,"--json")
+        rejected = json.loads(stale.stdout)
+        assert stale.returncode == 1 and rejected["status"] == "rejected" and "sourceFingerprint" in rejected["message"], stale
+        for f,content in before.items(): f.write_bytes(content)
         patch.unlink()
         if hasattr(os, "mkfifo"):
             concurrent_edit(exe,root,app,other,patch,api_bytes)
