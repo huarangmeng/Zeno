@@ -47,7 +47,7 @@
 - `Map.tryInsert` 和 `Set.tryInsert` 成功时返回普通插入的结果，内存不足或超过容量上限时返回 `AllocError` 和原始的键值对或元素。失败保留原有条目与有效的 `MapSlot`，已完成的预留可以保留。替换已有键或拒绝重复元素不分配存储。
 - `Map` 和 `Set` 用 `Eq.eq` 判定同类型的键是否相等；相等的键必须有相同的哈希值。异类型查找使用查询键的 `KeyView.matches`。
 - `Map.shrinkToFit` 和 `Set.shrinkToFit` 同时收紧稠密数组与哈希索引；空表会把所有存储归还给分配器，非空表可能需要先申请较小的替换块。已归还的空间能否立即复用取决于分配器。
-- `OrderedMap` 的查找和插入平均 O(1)，更新已有键保留原插入位置；`remove`/`removeAt` 为保持顺序为 O(n)。`VecDeque` 两端 push/pop 为 O(1) 摊销，`at`/`atMut`/`replaceAt` 按逻辑下标访问；`BitVec` 在下标越界写入时自动增长，`BitSet` 是不可分配的 64 位内联集合。
+- `OrderedMap` 的查找和插入平均 O(1)，更新已有键保留原插入位置；`remove`/`removeAt` 为保持顺序为 O(n)。`VecDeque` 两端 push/pop 为 O(1) 摊销，`at`/`atMut`/`replaceAt` 按逻辑下标访问。队列扩容按逻辑顺序迁移已初始化的连续区段（最多两段），不克隆或析构元素；容量换算为字节数溢出时在分配前 panic。`BitVec` 在下标越界写入时自动增长，`BitSet` 是不可分配的 64 位内联集合。
 - `Map.tryShrinkToFit` 和 `Set.tryShrinkToFit` 在分配失败时返回 `AllocError`，已有条目仍可查询；部分存储可能已经收缩。
 - `Box.newIn` 使用传入的分配器，`Box.tryNewIn` 将分配失败作为 `AllocError` 返回。析构先销毁内部值，再释放存储；`Box.intoInner` 只释放存储，把内部值交给调用方。
 - `Shared.newIn` 和 `Shared.tryNewIn` 使用传入的分配器，把引用计数和内部值放在同一块存储中；只在最后一个持有者离开时析构内部值并归还存储。分配失败时，`tryNewIn` 返回 `AllocError` 并清理传入的值。
@@ -70,7 +70,7 @@
 - `core.slice`：`Slice`/`MutSlice` 的 `get`、`view`、`startsWith`/`endsWith`、长度保持操作，以及 `Text` 的 `find`/`findByte`/`rfindByte`、`contains`、`trim*`、`isCharBoundary`、`fromUtf8`、`asBytes`、`slice` 的长度和结果约束。
 - `alloc.string` / `alloc.vec` / `alloc.deque`：`push`/`pushChar`/`truncate`、`tryPush`/`tryReserve`、`writeU16Le`/`writeU32Le`/`writeU64Le`、`pop`/`clear`、`setByteLength` 等操作的旧长度、增长量、容量和边界保证。
 - `alloc.map` / `alloc.set` / `alloc.orderedMap` / `alloc.bitSet`：`insert`/`remove`/`take`/`clear` 的长度变化、`hasSlot` 槽位保持、索引前置条件，以及 `BitSet`/`BitVec` 的位测试与增长边界。
-- `core.hex` / `core.base64`：`encode`/`decode` 成功时写出长度满足 `encodedLength`/`decodedCapacity` 的关系。
+- `core.hex` / `core.base64`：`encode`/`decode` 成功时写出长度满足 `encodedLength`/`decodedCapacity` 的关系。Base64 的 `decodedCapacity` 给出上界；解码带填充的合法输入只需容纳实际结果，目标过小时在写入前返回 `OutputTooSmall`。
 - `std.buffered`：`BufReader.consume` 对缓冲长度的裁剪关系，以及 `ByteCursor` 的长度、位置、剩余量和 `setPosition`/`clear`/`writeAll` 状态约束。
 
 后置条件按结果形态使用布尔蕴含（`result ==>`、`!result ==>`）、选项/结果模式蕴含（`result is Some(value) ==> ...`、`result is Ok(written) ==> ...`）或无前置分段（`true ==> ...`、`old(...) == 0`/`> 0`）；`@Requires` 同时用于正式调用检查、`context` 候选过滤与 `preview` 契约兼容性比较。契约只表达纯查询项、线性关系、布尔谓词、`hasSlot` 与常量折叠可处理的性质；路径内容、序列顺序、成员关系和并发时序仍由文档与行为测试承担。
