@@ -32,7 +32,7 @@ use zeno.cache.packageArtifact.{
     computePackageObjKey, computePackageSourceHash, savePackageArtifact, tryLoadPackageArtifact,
 }
 use zeno.cache.store.{
-    CacheLayout, cachedToolContentDigest, packageBuildFallbackDir,
+    CacheLayout, cachedToolContentDigestOr, packageBuildFallbackDir,
     packageBuildPrimaryDir, queryPackageArtifactStore, readObjectIrHash,
     resolvePackageWriteStoreDir,
 }
@@ -40,11 +40,13 @@ use zeno.cli.options.{CliOptions, appendDiagnostics, cloneCliOptions, cloneFileT
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.{PackageGraph, pathJoin}
 use zeno.driver.queryEngine.{
-    CachedUnitRow, PendingQueryCommit, StringIndexTable, beginQuerySessionInCache,
-    commitPendingQueryIndex, computeSignatureHash, sortStringsInPlace,
+    CachedUnitRow, PendingAsyncCacheBuild, StagedQueryPublishJob, StringIndexTable,
+    beginQuerySessionInCacheWithDigest, emptyStagedQueryPublishJob, sortStringsInPlace,
+    spawnAsyncCacheBuild,
 }
 use zeno.driver.unitPlan.{
-    materializeDirtyDevUnits, planDevCodegenUnits, staticSymbolForDecl, vtableSymbolForImpl,
+    materializeDirtyDevUnits, planDevCodegenUnitsWithDigests, staticSymbolForDecl,
+    vtableSymbolForImpl,
 }
 use zeno.emitLlvm.computePackageLayoutEntries
 use zeno.hir.{
@@ -66,19 +68,22 @@ use zeno.packageArtifactTypes.{
 }
 use zeno.resolve.fileSummary.cloneFileSummary
 use zeno.resolve.loader.{collectSourceFiles, computeModulePath, sortStrings, visitGraphNode}
-use zeno.resolve.moduleSummary.cloneModuleSummary
+use zeno.resolve.moduleSummary.{
+    StagedModuleSummaryJob, cloneModuleSummary, emptyStagedModuleSummaryJob,
+}
 use zeno.resolve.osFilter.targetOsFromTriple
 use zeno.resolve.resolvePackage
 use zeno.resolve.types.{cloneManifest, discoverBuiltinRoot, pathIsDirectory, pathIsFile}
 use zeno.scheduler.BuildScheduler
 use zeno.sema.annotations.hasAnnotationKind
-use zeno.sema.decls.persistModuleSummariesIfNeeded
+use zeno.sema.decls.stageModuleSummaryPublish
 use zeno.sema.signatures.declarationSignature
 use zeno.sema.parallelCheck.lowerPendingBodiesWithScheduler
 use zeno.sema.finalize.finalizeState
 use zeno.sema.hirReachability.isGenericTemplateFn
 use zeno.sema.moduleSummarySema.{
-    captureModuleSummary, computeDepsTypeSurfaceHash, computeTypeSurfaceHashFromState,
+    buildModuleSummaryCaptureIndex, captureModuleSummaryWithIndex, computeDepsTypeSurfaceHash,
+    computeTypeSurfaceHashWithIndex,
 }
 use zeno.sema.prepareDeclarations
 use zeno.sema.state.{BodyReuse, SemaState}
@@ -109,7 +114,8 @@ pub struct PackageObjectJob {
     dirtyUnitIds: Vec<USize>
     hits: Vec<Bool>
     objectKeys: Vec<String>
-    pendingQuery: PendingQueryCommit
+    stagedQuery: StagedQueryPublishJob
+    stagedModSummary: StagedModuleSummaryJob
     artifactForSave: PackageArtifact
     diagnosticFiles: FileTable
 }
@@ -986,6 +992,16 @@ fun runPackageObjectJob(
     scheduler: BuildScheduler,
 ) -> PackageObjectOutcome {
     scheduler.acquireBgSlot()
+    let manifestOnly = job.options.emitKind.view() == "ir-manifest"
+    var asyncCache = if manifestOnly {
+        PendingAsyncCacheBuild.empty()
+    } else {
+        spawnAsyncCacheBuild(
+            move job.stagedQuery,
+            move job.stagedModSummary,
+            scheduler.hasPool,
+        )
+    }
     var mirOptions = defaultMirLowerOptions()
     mirOptions.buildTestHarness = false
     mirOptions.panicStrategy = job.panicStrategy
@@ -997,6 +1013,7 @@ fun runPackageObjectJob(
         move job.preloweredMir,
     )
     if hasErrorDiagnostic(lowered.diagnostics) {
+        asyncCache.discard()
         scheduler.releaseBgSlot()
         return PackageObjectOutcome {
             ok: false,
@@ -1009,7 +1026,6 @@ fun runPackageObjectJob(
     }
     lowered.hir.releaseFunctionBodies()
 
-    let manifestOnly = job.options.emitKind.view() == "ir-manifest"
     let pipeRes = compilePackageUnitsOverlapped(
         scheduler.share(),
         job.options,
@@ -1026,6 +1042,7 @@ fun runPackageObjectJob(
         manifestOnly,
     )
     if !pipeRes.toolchain.ok || hasErrorDiagnostic(pipeRes.diagnostics) {
+        asyncCache.discard()
         scheduler.releaseBgSlot()
         return PackageObjectOutcome {
             ok: false,
@@ -1039,9 +1056,7 @@ fun runPackageObjectJob(
 
     var written = pipeRes.toolchain.cacheBytesWritten
     if !manifestOnly {
-        if job.pendingQuery.indexPath.len() > 0 && job.pendingQuery.indexBytes.len() > 0 {
-            written += commitPendingQueryIndex(move job.pendingQuery)
-        }
+        // Priority 1: Persist essential PackageArtifact first.
         let saved = savePackageArtifact(
             job.pkgStoreDir.view(),
             job.checkKey.view(),
@@ -1049,6 +1064,11 @@ fun runPackageObjectJob(
             job.artifactForSave,
         )
         written += saved.bytesWritten
+        // Priority 2: Wait for background shard encoding & atomically commit `.qidx` + `.zmi`.
+        if asyncCache.isActive() {
+            let asyncStats = asyncCache.finishAndCommit()
+            written += asyncStats.bytesWritten
+        }
     }
     scheduler.releaseBgSlot()
     return PackageObjectOutcome {
@@ -1177,7 +1197,7 @@ fun compilePackageInterfaceStage(
 
     // Intra-package continuous incremental frontend & function-level QuerySession stored in `pkgStoreDir`.
     var state = prepareDeclarations(mut package, semaOptions)
-    var pkgSession = beginQuerySessionInCache(
+    var pkgSession = beginQuerySessionInCacheWithDigest(
         options,
         req,
         mut package,
@@ -1185,6 +1205,7 @@ fun compilePackageInterfaceStage(
         true,
         pkgStoreDir,
         planned.rootDir.view(),
+        compilerDigest,
     )
     var pkgBodyReused = pkgSession.probeCheckBodies(mut state, package)
     let _ = injectUpstreamArtifactEffects(mut state, package, scopedUpstream)
@@ -1192,7 +1213,7 @@ fun compilePackageInterfaceStage(
     var pkgSummary = finalizeState(mut state, mut package, semaOptions)
     if pkgBodyReused > 0 && !pkgSummary.checkedCleanup {
         state = prepareDeclarations(mut package, semaOptions)
-        pkgSession = beginQuerySessionInCache(
+        pkgSession = beginQuerySessionInCacheWithDigest(
             options,
             req,
             mut package,
@@ -1200,6 +1221,7 @@ fun compilePackageInterfaceStage(
             false,
             pkgStoreDir,
             planned.rootDir.view(),
+            compilerDigest,
         )
         pkgBodyReused = pkgSession.probeCheckBodies(mut state, package)
         let _ = injectUpstreamArtifactEffects(mut state, package, scopedUpstream)
@@ -1225,13 +1247,14 @@ fun compilePackageInterfaceStage(
     }
 
     // 1 & 2. PublicInterface (FileSummaries + moduleFilePaths + exportedSymbols) & TypeMetadata (ModuleSummaries)
+    var capIndex = buildModuleSummaryCaptureIndex(state, package)
     var typeSurfaceHashes = Vec::<String>.withCapacity(modCount)
     for mi in 0..modCount {
         let m = package.modules.at(mi)
         if m.moduleSummaryReused && m.moduleSummary.valid {
             typeSurfaceHashes.push(String.from(m.moduleSummary.typeSurfaceHash.view()))
         } else {
-            typeSurfaceHashes.push(computeTypeSurfaceHashFromState(state, mi))
+            typeSurfaceHashes.push(computeTypeSurfaceHashWithIndex(state, capIndex, mi))
         }
     }
     var fileSummaries = Vec::<FileSummary>.withCapacity(16)
@@ -1250,9 +1273,10 @@ fun compilePackageInterfaceStage(
             copied.depsTypeSurfaceHash = move depsHash
             moduleSummaries.push(move copied)
         } else {
-            moduleSummaries.push(captureModuleSummary(
+            moduleSummaries.push(captureModuleSummaryWithIndex(
                 state,
                 package,
+                mut capIndex,
                 mi,
                 typeSurfaceHashes.at(mi).view(),
                 depsHash.view(),
@@ -1296,7 +1320,7 @@ fun compilePackageInterfaceStage(
             package.modules.at(func.moduleId).packageName.view() != planned.name.view() {
             continue
         }
-        let sigH = computeSignatureHash(state, fnId)
+        let sigH = pkgSession.signatureFingerprintByFn(state, fnId)
         exportedSymbols.push(PackageExportEntry {
             modulePath: String.from(package.modules.at(func.moduleId).modulePath.view()),
             name: String.from(func.name.view()),
@@ -1383,7 +1407,7 @@ fun compilePackageInterfaceStage(
             continue
         }
         let isGen = isGenericTemplateFn(state, fnId)
-        let sigH = computeSignatureHash(state, fnId)
+        let sigH = pkgSession.signatureFingerprintByFn(state, fnId)
         var bHash = String.from(meta.bodyHash.view())
         var bStart = meta.bodyStartByte
         var bEnd = meta.bodyEndByte
@@ -1790,7 +1814,7 @@ fun compilePackageInterfaceStage(
                 let mDef = state.hir.function(mFnId).defId.view()
                 methodDefIds.push(String.from(mDef))
                 imD.updateField(mDef)
-                imD.updateField(computeSignatureHash(state, mFnId).view())
+                imD.updateField(pkgSession.signatureFingerprintByFn(state, mFnId).view())
             }
         }
         let implHash = String.from(imD.finishHex().view().slice(0, 32))
@@ -1814,18 +1838,30 @@ fun compilePackageInterfaceStage(
     var compiledObjCount: USize = 0
     var reusedObjCount: USize = 0
 
+    let isManifestOnly = options.emitKind.view() == "ir-manifest"
     if !needObjects {
-        if pkgStoreDir.len() > 0 {
-            pkgBytesWritten += persistModuleSummariesIfNeeded(
+        if !isManifestOnly && pkgStoreDir.len() > 0 {
+            let prevQRead = pkgSession.cacheBytesRead
+            let stagedQuery = pkgSession.stageQueryPublish(
+                state,
+                package,
+                Vec::<CachedUnitRow>.withCapacity(0),
+            )
+            let stagedModSummary = stageModuleSummaryPublish(
                 state,
                 package,
                 pkgStoreDir,
                 planned.rootDir.view(),
             )
-            let prevQRead = pkgSession.cacheBytesRead
-            pkgSession.publishQueries(state, package, Vec::<CachedUnitRow>.withCapacity(0))
             pkgBytesRead += pkgSession.cacheBytesRead - prevQRead
-            pkgBytesWritten += pkgSession.cacheBytesWritten
+            var inlineAsync = spawnAsyncCacheBuild(
+                move stagedQuery,
+                move stagedModSummary,
+                false,
+            )
+            let stats = inlineAsync.finishAndCommit()
+            pkgBytesRead += stats.bytesRead
+            pkgBytesWritten += stats.bytesWritten
         }
     } else {
         // Ensure all concrete non-generic trait impls owned by P have reachable vtables.
@@ -1862,7 +1898,7 @@ fun compilePackageInterfaceStage(
             scopedUpstream,
             package.rootManifest.target.profile,
         )
-        var pkgPlan = planDevCodegenUnits(
+        var pkgPlan = planDevCodegenUnitsWithDigests(
             mut pkgSession,
             state,
             package,
@@ -1874,23 +1910,30 @@ fun compilePackageInterfaceStage(
             true,
             move scopedUpLink,
             planned.name.view(),
+            compilerDigest,
+            clangDigest,
         )
 
-        // Prepare & persist per-package module summaries + query shards BEFORE dirty materialization
-        // so unchanged query shards stay untouched with 0 re-encoding.
+        // Stage per-package query shards & module summaries in memory BEFORE dirty materialization
+        // (zero encoding, zero disk I/O on the InterfaceReady critical path!). Encoding & writes
+        // execute asynchronously inside `PackageObjectJob` overlapping MIR -> LLVM -> Clang.
         let prevQRead = pkgSession.cacheBytesRead
-        let prevQWrite = pkgSession.cacheBytesWritten
-        let pendingQuery = pkgSession.prepareQueryPublish(state, package, pkgPlan.unitRows)
-        pkgBytesRead += pkgSession.cacheBytesRead - prevQRead
-        pkgBytesWritten += pkgSession.cacheBytesWritten - prevQWrite
-        if pkgStoreDir.len() > 0 {
-            pkgBytesWritten += persistModuleSummariesIfNeeded(
+        var stagedQuery = if isManifestOnly {
+            emptyStagedQueryPublishJob()
+        } else {
+            pkgSession.stageQueryPublish(state, package, pkgPlan.unitRows)
+        }
+        var stagedModSummary = if !isManifestOnly && pkgStoreDir.len() > 0 {
+            stageModuleSummaryPublish(
                 state,
                 package,
                 pkgStoreDir,
                 planned.rootDir.view(),
             )
+        } else {
+            emptyStagedModuleSummaryJob()
         }
+        pkgBytesRead += pkgSession.cacheBytesRead - prevQRead
 
         // Deterministically assemble complete defined-symbol manifest across ALL units (clean + dirty).
         var defSymIndex = StringIndexTable.new(stableFnCount * 2 + 64)
@@ -2110,7 +2153,8 @@ fun compilePackageInterfaceStage(
                     dirtyUnitIds: move pkgPlan.dirtyUnitIds,
                     hits: move pkgPlan.hits,
                     objectKeys: move pkgPlan.objectKeys,
-                    pendingQuery: move pendingQuery,
+                    stagedQuery: move stagedQuery,
+                    stagedModSummary: move stagedModSummary,
                     artifactForSave: move artForSave,
                     diagnosticFiles: cloneFileTable(package.files),
                 })
@@ -2130,9 +2174,15 @@ fun compilePackageInterfaceStage(
                 }
             }
         }
-        if options.emitKind.view() != "ir-manifest" &&
-            pendingQuery.indexPath.len() > 0 && pendingQuery.indexBytes.len() > 0 {
-            pkgBytesWritten += commitPendingQueryIndex(move pendingQuery)
+        if !isManifestOnly {
+            var inlineAsync = spawnAsyncCacheBuild(
+                move stagedQuery,
+                move stagedModSummary,
+                false,
+            )
+            let stats = inlineAsync.finishAndCommit()
+            pkgBytesRead += stats.bytesRead
+            pkgBytesWritten += stats.bytesWritten
         }
         hasCompiledObjects = true
     }
@@ -2372,6 +2422,30 @@ pub fun prepareUpstreamPackageArtifacts(
     needObjects: Bool,
     layout: CacheLayout,
 ) -> UpstreamBuildResult {
+    return prepareUpstreamPackageArtifactsWithDigests(
+        scheduler,
+        command,
+        options,
+        request,
+        rootManifest,
+        needObjects,
+        layout,
+        "",
+        "",
+    )
+}
+
+pub fun prepareUpstreamPackageArtifactsWithDigests(
+    scheduler: BuildScheduler,
+    command: Text,
+    options: CliOptions,
+    request: ResolveRequest,
+    rootManifest: Manifest,
+    needObjects: Bool,
+    layout: CacheLayout,
+    precomputedCompilerDigest: Text,
+    precomputedClangDigest: Text,
+) -> UpstreamBuildResult {
     var result = emptyUpstreamBuildResult()
     if rootManifest.package.name.view() == "runtime" {
         return move result
@@ -2431,10 +2505,14 @@ pub fun prepareUpstreamPackageArtifacts(
     } else {
         layout.buildRoot.view()
     }
-    let compilerDigest = cachedToolContentDigest(toolCacheDir, options.programPath.view())
+    let compilerDigest = cachedToolContentDigestOr(
+        toolCacheDir,
+        options.programPath.view(),
+        precomputedCompilerDigest,
+    )
     let clangPath = resolveClangPath(options)
     let clangDigest = if needObjectsEffective {
-        cachedToolContentDigest(toolCacheDir, clangPath.view())
+        cachedToolContentDigestOr(toolCacheDir, clangPath.view(), precomputedClangDigest)
     } else {
         String.empty()
     }

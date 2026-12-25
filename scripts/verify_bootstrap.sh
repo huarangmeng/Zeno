@@ -595,6 +595,21 @@ PID_CTEST=$!
 (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
     "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$ZENO2_BIN" --jobs "$SPEC_JOBS") >"$LOGS_DIR/pipeline.log" 2>&1 &
 PID_PIPE=$!
+(
+    set -euo pipefail
+    cd "$ROOT"
+    for triple in \
+        aarch64-apple-darwin \
+        x86_64-unknown-linux-gnu \
+        x86_64-pc-windows-gnu \
+        x86_64-pc-windows-msvc; do
+        echo "==> check $RUNTIME_ARG ($triple)"
+        ZENO_HOST_TRIPLE="$triple" "$ZENO2_BIN" check "$RUNTIME_ARG"
+        echo "==> check lib/zeno/std ($triple)"
+        ZENO_HOST_TRIPLE="$triple" "$ZENO2_BIN" check lib/zeno/std
+    done
+) >"$LOGS_DIR/cross_os_check.log" 2>&1 &
+PID_CROSS_OS=$!
 
 STAGE6_FAIL=0
 STAGE6_FAILED_SUITES=()
@@ -618,6 +633,7 @@ wait_suite "$PID_RT" "纯 Zeno 运行时符号校验与烟雾测试" "$LOGS_DIR/
 wait_suite "$PID_FFI" "C FFI 烟雾测试" "$LOGS_DIR/ffi_smoke.log"
 wait_suite "$PID_CTEST" "编译器自身单元测试 (zeno test $COMPILER_ARG)" "$LOGS_DIR/compiler_test.log"
 wait_suite "$PID_PIPE" "真实增量、构建复用与公开摘要回归" "$LOGS_DIR/pipeline.log"
+wait_suite "$PID_CROSS_OS" "跨平台语义检查 (Darwin/Linux/Windows-gnu/Windows-msvc)" "$LOGS_DIR/cross_os_check.log"
 if [[ "$STAGE6_FAIL" -ne 0 ]]; then
     for entry in "${STAGE6_FAILED_LOGS[@]}"; do
         failed_title="${entry%%::*}"

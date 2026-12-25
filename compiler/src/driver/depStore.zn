@@ -254,13 +254,26 @@ impl DepBucketMap {
             return
         }
         let idx = self.ensureEntry(kind, key)
-        let len = self.lists.at(idx).len()
+        var list = self.lists.atMut(idx)
+        let len = list.len()
+        if len == 0 {
+            list.push(reader)
+            return
+        }
+        let last = list.at(len - 1)
+        if last == reader {
+            return
+        }
+        if last < reader {
+            list.push(reader)
+            return
+        }
         for i in 0..len {
-            if self.lists.at(idx).at(i) == reader {
+            if list.at(i) == reader {
                 return
             }
         }
-        self.lists.atMut(idx).push(reader)
+        list.push(reader)
     }
 
     pub fun remove(mut self, kind: U8, key: Text, reader: U64) {
@@ -328,34 +341,76 @@ fun sortU64Asc(mut items: Vec<U64>) {
     items.sortBy(|a, b| a.cmp(b))
 }
 
+fun depBucketEntryLess(map: DepBucketMap, a: USize, b: USize) -> Bool {
+    let ka = map.kinds.at(a)
+    let kb = map.kinds.at(b)
+    if ka != kb {
+        return ka < kb
+    }
+    return map.keys.at(a).view().cmp(map.keys.at(b).view()) == Ordering.Less
+}
+
+fun siftDownDepBucketOrder(map: DepBucketMap, mut order: Vec<USize>, start: USize, end: USize) {
+    var root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        var largest = root
+        if depBucketEntryLess(map, order.at(largest), order.at(left)) {
+            largest = left
+        }
+        if left + 1 < end && depBucketEntryLess(map, order.at(largest), order.at(left + 1)) {
+            largest = left + 1
+        }
+        if largest == root {
+            return
+        }
+        order.swap(root, largest)
+        root = largest
+    }
+}
+
+fun sortDepBucketOrder(map: DepBucketMap, mut order: Vec<USize>) {
+    let n = order.len()
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownDepBucketOrder(map, mut order, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        order.swap(0, end)
+        siftDownDepBucketOrder(map, mut order, 0, end)
+    }
+}
+
+fun isU64SortedAsc(items: Vec<U64>) -> Bool {
+    if items.len() <= 1 {
+        return true
+    }
+    var i: USize = 1
+    while i < items.len() {
+        if items.at(i - 1) > items.at(i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 fun encodeDepBucketMap(map: DepBucketMap, magic: Text) -> Buffer {
-    // Deterministic ordering: sort non-empty entries by (kind, key) and readers ascending.
+    // Deterministic ordering: sort non-empty entries by (kind, key) using O(n log n) heapsort
+    // and emit readers ascending (zero-copy fast path when already monotonic).
     var order = Vec::<USize>.withCapacity(map.keys.len())
     for i in 0..map.keys.len() {
         if map.lists.at(i).len() > 0 {
             order.push(i)
         }
     }
-    var i: USize = 1
-    while i < order.len() {
-        var j = i
-        while j > 0 {
-            let a = order.at(j - 1)
-            let b = order.at(j)
-            var gt = false
-            if map.kinds.at(a) > map.kinds.at(b) {
-                gt = true
-            } else if map.kinds.at(a) == map.kinds.at(b) {
-                gt = map.keys.at(a).view().cmp(map.keys.at(b).view()) == Ordering.Greater
-            }
-            if !gt {
-                break
-            }
-            order.swap(j - 1, j)
-            j -= 1
-        }
-        i += 1
-    }
+    sortDepBucketOrder(map, mut order)
     var spb = StrPoolBuilder.new(order.len() + 8)
     var bw = BinWriter.new(order.len() * 24 + 64)
     bw.writeUsize(order.len())
@@ -363,14 +418,22 @@ fun encodeDepBucketMap(map: DepBucketMap, magic: Text) -> Buffer {
         let idx = order.at(oi)
         bw.writeU8(map.kinds.at(idx))
         bw.writeUvar(spb.intern(map.keys.at(idx).view()) as U64)
-        var readers = Vec::<U64>.withCapacity(map.lists.at(idx).len())
-        for ri in 0..map.lists.at(idx).len() {
-            readers.push(map.lists.at(idx).at(ri))
-        }
-        sortU64Asc(mut readers)
-        bw.writeUsize(readers.len())
-        for ri in 0..readers.len() {
-            bw.writeUvar(readers.at(ri))
+        let list = map.lists.at(idx)
+        if isU64SortedAsc(list) {
+            bw.writeUsize(list.len())
+            for ri in 0..list.len() {
+                bw.writeUvar(list.at(ri))
+            }
+        } else {
+            var readers = Vec::<U64>.withCapacity(list.len())
+            for ri in 0..list.len() {
+                readers.push(list.at(ri))
+            }
+            sortU64Asc(mut readers)
+            bw.writeUsize(readers.len())
+            for ri in 0..readers.len() {
+                bw.writeUvar(readers.at(ri))
+            }
         }
     }
     var out = BinWriter.new(bw.len() + spb.slab.len() + 64)
@@ -741,6 +804,92 @@ pub struct FullDepPublishResult {
     pub bucketsWritten: USize
 }
 
+pub struct FullDepIndexBuilder {
+    bucketCount: USize
+    exactMaps: Vec<DepBucketMap>
+    wildMap: DepBucketMap
+}
+
+impl FullDepIndexBuilder {
+    pub fun new(bucketCount: USize) -> FullDepIndexBuilder {
+        let count: USize = if bucketCount == 0 { 1 } else { bucketCount }
+        var exactMaps = Vec::<DepBucketMap>.withCapacity(count)
+        for _ in 0..count {
+            exactMaps.push(DepBucketMap.new(64))
+        }
+        return FullDepIndexBuilder {
+            bucketCount: count,
+            exactMaps: move exactMaps,
+            wildMap: DepBucketMap.new(64),
+        }
+    }
+
+    pub fun addEdge(mut self, kind: U8, key: Text, reader: U64) {
+        if key.len() == 0 {
+            return
+        }
+        if isWildcardDepKind(kind) {
+            self.wildMap.add(kind, key, reader)
+        } else {
+            let b = shardBucketForKey(key, self.bucketCount)
+            self.exactMaps.atMut(b).add(kind, key, reader)
+        }
+    }
+
+    pub fun publish(self, cacheDir: Text) -> Option<FullDepPublishResult> {
+        if cacheDir.len() == 0 || self.bucketCount == 0 {
+            return None
+        }
+        let baseDir = dependencyIndexDir(cacheDir)
+        var exactHashes = Vec::<String>.withCapacity(self.bucketCount)
+        var totalWritten: USize = 0
+        var bucketsWritten: USize = 0
+        for b in 0..self.bucketCount {
+            if self.exactMaps.at(b).keys.len() == 0 {
+                exactHashes.push(String.empty())
+                continue
+            }
+            let buf = encodeDepBucketMap(self.exactMaps.at(b), depBucketMagic)
+            match putImmutableChunk(baseDir.view(), "b", "zdb", buf.view()) {
+                Some(stored) => {
+                    totalWritten += stored.bytesWritten
+                    if !stored.reusedExisting {
+                        bucketsWritten += 1
+                    }
+                    exactHashes.push(move stored.chunkHex)
+                }
+                None => return None
+            }
+        }
+        var wildHash = String.empty()
+        if self.wildMap.keys.len() > 0 {
+            let wBuf = encodeDepBucketMap(self.wildMap, depWildMagic)
+            match putImmutableChunk(baseDir.view(), "w", "zdw", wBuf.view()) {
+                Some(stored) => {
+                    totalWritten += stored.bytesWritten
+                    if !stored.reusedExisting {
+                        bucketsWritten += 1
+                    }
+                    wildHash = move stored.chunkHex
+                }
+                None => return None
+            }
+        }
+        let dirBuf = encodeDepDir(exactHashes, wildHash.view())
+        match putImmutableChunk(baseDir.view(), "dir", "zdd", dirBuf.view()) {
+            Some(stored) => {
+                totalWritten += stored.bytesWritten
+                return Some(FullDepPublishResult {
+                    dirHash: move stored.chunkHex,
+                    bytesWritten: totalWritten,
+                    bucketsWritten: bucketsWritten,
+                })
+            }
+            None => return None
+        }
+    }
+}
+
 /// Builds and publishes a fresh sharded binary dependency-index from all shard edge lists.
 pub fun publishFullDepIndex(
     cacheDir: Text,
@@ -750,67 +899,12 @@ pub fun publishFullDepIndex(
     if cacheDir.len() == 0 || bucketCount == 0 {
         return None
     }
-    var exactMaps = Vec::<DepBucketMap>.withCapacity(bucketCount)
-    for _ in 0..bucketCount {
-        exactMaps.push(DepBucketMap.new(32))
-    }
-    var wildMap = DepBucketMap.new(32)
+    var builder = FullDepIndexBuilder.new(bucketCount)
     for i in 0..edges.len() {
         let e = edges.at(i)
-        if isWildcardDepKind(e.kind) {
-            wildMap.add(e.kind, e.key.view(), e.reader)
-        } else {
-            let b = shardBucketForKey(e.key.view(), bucketCount)
-            exactMaps.atMut(b).add(e.kind, e.key.view(), e.reader)
-        }
+        builder.addEdge(e.kind, e.key.view(), e.reader)
     }
-    let baseDir = dependencyIndexDir(cacheDir)
-    var exactHashes = Vec::<String>.withCapacity(bucketCount)
-    var totalWritten: USize = 0
-    var bucketsWritten: USize = 0
-    for b in 0..bucketCount {
-        if exactMaps.at(b).keys.len() == 0 {
-            exactHashes.push(String.empty())
-            continue
-        }
-        let buf = encodeDepBucketMap(exactMaps.at(b), depBucketMagic)
-        match putImmutableChunk(baseDir.view(), "b", "zdb", buf.view()) {
-            Some(stored) => {
-                totalWritten += stored.bytesWritten
-                if !stored.reusedExisting {
-                    bucketsWritten += 1
-                }
-                exactHashes.push(move stored.chunkHex)
-            }
-            None => return None
-        }
-    }
-    var wildHash = String.empty()
-    if wildMap.keys.len() > 0 {
-        let wBuf = encodeDepBucketMap(wildMap, depWildMagic)
-        match putImmutableChunk(baseDir.view(), "w", "zdw", wBuf.view()) {
-            Some(stored) => {
-                totalWritten += stored.bytesWritten
-                if !stored.reusedExisting {
-                    bucketsWritten += 1
-                }
-                wildHash = move stored.chunkHex
-            }
-            None => return None
-        }
-    }
-    let dirBuf = encodeDepDir(exactHashes, wildHash.view())
-    match putImmutableChunk(baseDir.view(), "dir", "zdd", dirBuf.view()) {
-        Some(stored) => {
-            totalWritten += stored.bytesWritten
-            return Some(FullDepPublishResult {
-                dirHash: move stored.chunkHex,
-                bytesWritten: totalWritten,
-                bucketsWritten: bucketsWritten,
-            })
-        }
-        None => return None
-    }
+    return builder.publish(cacheDir)
 }
 
 example depStorePackAndDeltaDiff {

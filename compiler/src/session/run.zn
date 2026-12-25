@@ -12,16 +12,18 @@ use zeno.cache.snapshotStore.{probeCheckSnapshot, publishCheckSnapshot}
 use zeno.cache.store.CacheLayout
 use zeno.driver.buildState.{
     buildReceiptForSnapshot, discoverBuildSnapshotInputs, discoverCheckSnapshotInputs,
-    discoverTestSnapshotInputs, elapsed, explain, printTimingNanos, publishBuildReceiptWithPrune,
-    resolveCacheLayoutForOptions,
+    discoverTestSnapshotInputs, elapsed, explain, printTimingNanos, publishBuildReceiptWithHint,
+    publishBuildReceiptWithPrune, resolveCacheLayoutForOptions,
 }
 use zeno.driver.packageBuild.{
     canUseSeparatePackageObjects, collectUpstreamLinkSummary, injectUpstreamArtifactEffects,
-    prepareUpstreamPackageArtifacts,
+    prepareUpstreamPackageArtifactsWithDigests,
 }
 use zeno.packageArtifactTypes.UpstreamLinkSummary
-use zeno.driver.queryEngine.{beginQuerySession, commitPendingQueryIndex}
-use zeno.driver.unitPlan.{materializeDirtyDevUnits, planDevCodegenUnits}
+use zeno.driver.queryEngine.{
+    PendingAsyncCacheBuild, beginQuerySessionWithDigest, spawnAsyncCacheBuild,
+}
+use zeno.driver.unitPlan.{materializeDirtyDevUnits, planDevCodegenUnitsWithDigests}
 use zeno.cli.checkState.checkWithReuse
 use zeno.cli.testReport.{
     TestCaseEntry, TestRunReport, collectTestCaseEntries, findTestIndexByName, parseTestMetadata,
@@ -43,9 +45,10 @@ use zeno.mir.{MirPrelowerCache, emptyMirPrelowerCache}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.resolve.resolvePackage
 use zeno.resolve.loader.prepareSingleFileManifest
+use zeno.resolve.moduleSummary.emptyStagedModuleSummaryJob
 use zeno.resolve.types.cloneManifest
 use zeno.scheduler.BuildScheduler
-use zeno.sema.decls.persistModuleSummariesIfNeeded
+use zeno.sema.decls.stageModuleSummaryPublish
 use zeno.sema.parallelCheck.lowerPendingBodiesWithScheduler
 use zeno.sema.finalize.{finalizeState, packageSemaResult}
 use zeno.sema.prepareDeclarations
@@ -168,6 +171,10 @@ fun runSourceCommandInner(
     var output = String.empty()
     var receipt = String.empty()
     var relinkFailed = false
+    var preCompDigest = String.empty()
+    var preClangDigest = String.empty()
+    var preRuntimeDigest = String.empty()
+    var freshColdBuild = false
     var snapshotInputs = Vec::<String>.withCapacity(0)
     var checkSnapshotInputs = Vec::<String>.withCapacity(0)
     if command == "check" && options.changed && !options.hasOverlay && !options.hasEdits {
@@ -247,6 +254,10 @@ fun runSourceCommandInner(
             )
             relinkFailed = probe.relinkFailed
             receipt = move probe.token
+            preCompDigest = move probe.compilerDigest
+            preClangDigest = move probe.clangDigest
+            preRuntimeDigest = move probe.runtimeDigest
+            freshColdBuild = probe.freshColdCache
             telemetry.cacheBytesRead += probe.bytesRead
             telemetry.cacheBytesWritten += probe.bytesWritten
             let cacheElapsedNs = cacheStart.elapsed().nanos
@@ -287,7 +298,7 @@ fun runSourceCommandInner(
     }
     let scheduler = BuildScheduler.new(options.jobs)
     let needPkgObjects = canUseSeparatePackageObjects(command, options, effectiveManifest)
-    var upstream = prepareUpstreamPackageArtifacts(
+    var upstream = prepareUpstreamPackageArtifactsWithDigests(
         scheduler.share(),
         command,
         options,
@@ -295,6 +306,8 @@ fun runSourceCommandInner(
         effectiveManifest,
         needPkgObjects,
         layout,
+        preCompDigest.view(),
+        preClangDigest.view(),
     )
     telemetry.packagesCompiled = upstream.packagesCompiled
     telemetry.packagesReused = upstream.packagesReused
@@ -407,7 +420,14 @@ fun runSourceCommandInner(
         let probeStart = Instant.now()
         // Reconstruct concrete instances from source when repairing cached objects.
         // The saved check facts do not retain every specialization needed for codegen.
-        var session = beginQuerySession(options, request, mut package, mut state, !relinkFailed)
+        var session = beginQuerySessionWithDigest(
+            options,
+            request,
+            mut package,
+            mut state,
+            !relinkFailed,
+            preCompDigest.view(),
+        )
         let reused = session.probeCheckBodies(mut state, package)
         let _ = injectUpstreamArtifactEffects(mut state, package, request.preloadedArtifacts)
         let probeNs = probeStart.elapsed().nanos
@@ -431,7 +451,14 @@ fun runSourceCommandInner(
         if reused > 0 && !summary.checkedCleanup {
             // Re-run clean without restored root facts, keeping verified upstream package artifacts.
             state = prepareDeclarations(mut package, semaOptions)
-            session = beginQuerySession(options, request, mut package, mut state, false)
+            session = beginQuerySessionWithDigest(
+                options,
+                request,
+                mut package,
+                mut state,
+                false,
+                preCompDigest.view(),
+            )
             let _ = session.probeCheckBodies(mut state, package)
             let _ = injectUpstreamArtifactEffects(mut state, package, request.preloadedArtifacts)
             lowerPendingBodiesWithScheduler(mut state, mut package, scheduler.share())
@@ -495,7 +522,7 @@ fun runSourceCommandInner(
             }
         }
         let planStart = Instant.now()
-        var plan = planDevCodegenUnits(
+        var plan = planDevCodegenUnitsWithDigests(
             mut session,
             state,
             package,
@@ -507,25 +534,36 @@ fun runSourceCommandInner(
             separatePackageLink,
             move upstreamLink,
             "",
+            preCompDigest.view(),
+            preClangDigest.view(),
         )
         telemetry.unitPlanNs = planStart.elapsed().nanos
         elapsed(options, "unit-plan", planStart)
+        let isManifestOnly = options.emitKind.view() == "ir-manifest"
         let qdbStart = Instant.now()
         let prevSessionRead = session.cacheBytesRead
-        let prevSessionWritten = session.cacheBytesWritten
         let prevShardsRead = session.shardsRead
-        let pendingQuery = session.prepareQueryPublish(state, package, plan.unitRows)
-        telemetry.cacheBytesRead += session.cacheBytesRead - prevSessionRead
-        telemetry.cacheBytesWritten += session.cacheBytesWritten - prevSessionWritten
-        telemetry.cacheShardsRead += session.shardsRead - prevShardsRead
-        telemetry.cacheShardsWritten += session.shardsWritten
-        telemetry.cacheChunksReused += session.chunksReused
-        if request.enableSummaryCache && request.cacheDir.len() > 0 {
-            telemetry.cacheBytesWritten += persistModuleSummariesIfNeeded(
-                state,
-                package,
-                request.cacheDir.view(),
-                request.inputPath.view(),
+        let prevChunksReused = session.chunksReused
+        var asyncCache = PendingAsyncCacheBuild.empty()
+        if !isManifestOnly {
+            let stagedQuery = session.stageQueryPublish(state, package, plan.unitRows)
+            let stagedModSummary = if request.enableSummaryCache && request.cacheDir.len() > 0 {
+                stageModuleSummaryPublish(
+                    state,
+                    package,
+                    request.cacheDir.view(),
+                    request.inputPath.view(),
+                )
+            } else {
+                emptyStagedModuleSummaryJob()
+            }
+            telemetry.cacheBytesRead += session.cacheBytesRead - prevSessionRead
+            telemetry.cacheShardsRead += session.shardsRead - prevShardsRead
+            telemetry.cacheChunksReused += session.chunksReused - prevChunksReused
+            asyncCache = spawnAsyncCacheBuild(
+                move stagedQuery,
+                move stagedModSummary,
+                scheduler.hasPool,
             )
         }
         telemetry.queryBuildNs = qdbStart.elapsed().nanos
@@ -558,20 +596,16 @@ fun runSourceCommandInner(
             output.view(), receipt.view(), layout.buildRoot.view(), mut telemetry,
         )
         if !ok {
+            asyncCache.discard()
             if upstreamDiagFiles.len() > 0 {
                 return reportDiagnostics(mut diagnostics, upstreamDiagFiles, options.format)
             }
             return reportDiagnostics(mut diagnostics, files, options.format)
         }
-        if options.emitKind.view() != "ir-manifest" &&
-            pendingQuery.indexPath.len() > 0 && pendingQuery.indexBytes.len() > 0 {
-            let qWriteStart = Instant.now()
-            telemetry.cacheBytesWritten += commitPendingQueryIndex(move pendingQuery)
-            telemetry.cachePublishNs += qWriteStart.elapsed().nanos
-        }
-        if options.emitKind.view() != "ir-manifest" && receipt.len() == 64 {
+        // Priority 1: Publish essential build receipt before committing auxiliary query/module indexes.
+        if !isManifestOnly && receipt.len() == 64 {
             let publishStart = Instant.now()
-            telemetry.cacheBytesWritten += publishBuildReceiptWithPrune(
+            telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
                 layout.buildRoot.view(),
                 options,
                 package.rootManifest,
@@ -579,9 +613,25 @@ fun runSourceCommandInner(
                 output.view(),
                 receipt.view(),
                 telemetry.objectsCompiled > 0,
+                preCompDigest.view(),
+                preClangDigest.view(),
+                preRuntimeDigest.view(),
+                freshColdBuild,
+                telemetry.cacheBytesWritten as U64,
             )
             telemetry.cachePublishNs += publishStart.elapsed().nanos
             elapsed(options, "cache-publish", publishStart)
+        }
+        // Priority 2: Wait for in-process background cache worker and atomically commit `.qidx` & `.zmi`.
+        if !isManifestOnly && asyncCache.isActive() {
+            let qWriteStart = Instant.now()
+            let asyncStats = asyncCache.finishAndCommit()
+            telemetry.cacheBytesRead += asyncStats.bytesRead
+            telemetry.cacheBytesWritten += asyncStats.bytesWritten
+            telemetry.cacheShardsRead += asyncStats.shardsRead
+            telemetry.cacheShardsWritten += asyncStats.shardsWritten
+            telemetry.cacheChunksReused += asyncStats.chunksReused
+            telemetry.cachePublishNs += qWriteStart.elapsed().nanos
         }
         if options.format == DiagnosticFormat.Text {
             println(output.view())
@@ -684,7 +734,7 @@ fun runSourceCommandInner(
         )
         if status == 0 && receipt.len() == 64 {
             let publishStart = Instant.now()
-            telemetry.cacheBytesWritten += publishBuildReceiptWithPrune(
+            telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
                 layout.buildRoot.view(),
                 options,
                 package.rootManifest,
@@ -692,6 +742,11 @@ fun runSourceCommandInner(
                 output.view(),
                 receipt.view(),
                 telemetry.objectsCompiled > 0,
+                preCompDigest.view(),
+                preClangDigest.view(),
+                preRuntimeDigest.view(),
+                freshColdBuild,
+                telemetry.cacheBytesWritten as U64,
             )
             telemetry.cachePublishNs += publishStart.elapsed().nanos
             elapsed(options, "cache-publish", publishStart)
@@ -1156,7 +1211,7 @@ fun runTestCommand(
             return reportDiagnostics(mut diagnostics, files, options.format)
         }
         if layout.buildRoot.len() > 0 && probe.token.len() == 64 {
-            telemetry.cacheBytesWritten += publishBuildReceiptWithPrune(
+            telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
                 layout.buildRoot.view(),
                 options,
                 testManifest,
@@ -1164,6 +1219,11 @@ fun runTestCommand(
                 outputPath.view(),
                 probe.token.view(),
                 telemetry.objectsCompiled > 0,
+                probe.compilerDigest.view(),
+                probe.clangDigest.view(),
+                probe.runtimeDigest.view(),
+                probe.freshColdCache,
+                telemetry.cacheBytesWritten as U64,
             )
         }
     }

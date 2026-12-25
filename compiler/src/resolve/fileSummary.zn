@@ -8,8 +8,8 @@ use std.env
 use std.fs.{canonicalize, readBytes, readToString}
 use std.time.Instant
 use zeno.ast.{
-    AstArena, BlockId, DocComment, GenericParameter, Identifier, ItemId, NodeId, SourceFile,
-    TypeId, UseDecl, Visibility, noBlock, noNode, noType,
+    Annotation, AstArena, BlockId, DocComment, GenericParameter, Identifier, ItemId, NodeId,
+    SourceFile, TypeId, UseDecl, Visibility, noBlock, noNode, noType,
 }
 use zeno.cache.codec.{
     BinReader, BinWriter, Hash16Pool, Hash16PoolBuilder, StrPool, StrPoolBuilder,
@@ -34,7 +34,7 @@ use zeno.summaryTypes.{
 
 const fileIndexMagic: Text = "ZFI2"
 const fileShardMagic: Text = "ZFS2"
-const fileFormatVersion: U16 = 1
+const fileFormatVersion: U16 = 2
 const noIdx: USize = 18446744073709551615
 
 // ============================================================================
@@ -495,6 +495,7 @@ pub fun extractFileSummary(module: LoadedModule, targetOs: U8) -> FileSummary {
         displayPath: String.from(module.displayPath.view()),
         contentHash: String.from(module.sourceHash.view()),
         targetOs: targetOs,
+        osExcluded: module.osExcluded,
         fileSpan: ast.span,
         validatedDepsHash: String.empty(),
         hasCompositions: hasCompositions,
@@ -533,6 +534,7 @@ pub fun rebuildUsesFromSummary(imports: Vec<FileImportSummary>, fileId: FileId) 
         var declSpan = imp.span
         declSpan.file = fileId
         uses.push(UseDecl {
+            annotations: Vec::<Annotation>.withCapacity(0),
             path: move path,
             hasGroup: imp.hasGroup,
             group: move group,
@@ -955,6 +957,7 @@ pub fun writeFileSummaryBody(
     bw.writeUvar(spb.intern(s.displayPath.view()) as U64)
     bw.writeDigestText(s.contentHash.view())
     bw.writeU8(s.targetOs)
+    bw.writeBool(s.osExcluded)
     bw.writeSpan(s.fileSpan)
     bw.writeUvar(internDigestOrText(mut hpb, mut spb, s.validatedDepsHash.view()) as U64)
     bw.writeBool(s.hasCompositions)
@@ -1043,6 +1046,7 @@ pub fun readFileSummaryBody(
     let dispPathId = U32.truncate(r.readUvar())
     let contentHash = r.readDigestText()
     let targetOs = r.readU8()
+    let osExcluded = r.readBool()
     let fileSpan = r.readSpan(0)
     let valDepsCode = U32.truncate(r.readUvar())
     let hasCompositions = r.readBool()
@@ -1248,6 +1252,7 @@ pub fun readFileSummaryBody(
         displayPath: sp.stringAt(dispPathId),
         contentHash: move contentHash,
         targetOs: targetOs,
+        osExcluded: osExcluded,
         fileSpan: fileSpan,
         validatedDepsHash: decodeDigestOrText(hp, sp, valDepsCode),
         hasCompositions: hasCompositions,
@@ -1255,6 +1260,41 @@ pub fun readFileSummaryBody(
         decls: move decls,
         examples: move examples,
     })
+}
+
+pub fun encodeFileSummaryChunkByIndices(
+    summaries: Vec<FileSummary>,
+    indices: Vec<USize>,
+    targetOs: U8,
+) -> Buffer {
+    var spb = StrPoolBuilder.new(indices.len() * 16 + 32)
+    var hpb = Hash16PoolBuilder.new(indices.len() * 12 + 16)
+    var bw = BinWriter.new(indices.len() * 512 + 128)
+    bw.writeU8(targetOs)
+    var validCount: USize = 0
+    for i in 0..indices.len() {
+        let idx = indices.at(i)
+        if idx < summaries.len() && summaries.at(idx).valid {
+            validCount += 1
+        }
+    }
+    bw.writeUsize(validCount)
+    for i in 0..indices.len() {
+        let idx = indices.at(i)
+        if idx >= summaries.len() {
+            continue
+        }
+        let s = summaries.at(idx)
+        if !s.valid {
+            continue
+        }
+        writeFileSummaryBody(mut bw, mut spb, mut hpb, s)
+    }
+    var out = BinWriter.new(bw.len() + spb.slab.len() + hpb.items.len() * 16 + 128)
+    spb.writeTo(mut out)
+    hpb.writeTo(mut out)
+    out.writeBytesRaw(bw.buf.view())
+    return (move out).finishChunk(fileShardMagic, fileFormatVersion, 0, U32.truncate(validCount as U64))
 }
 
 pub fun encodeFileSummaryChunk(summaries: Vec<FileSummary>, targetOs: U8) -> Buffer {
@@ -1429,10 +1469,10 @@ pub fun saveFileSummaryCache(
         return 0
     }
     let shardCount = computeShardCount(summaries.len(), 20, 256)
-    var buckets = Vec::<Vec<FileSummary>>.withCapacity(shardCount)
+    var bucketIndices = Vec::<Vec<USize>>.withCapacity(shardCount)
     var shardDirty = Vec::<Bool>.withCapacity(shardCount)
     for _ in 0..shardCount {
-        buckets.push(Vec::<FileSummary>.withCapacity(24))
+        bucketIndices.push(Vec::<USize>.withCapacity(24))
         shardDirty.push(false)
     }
     for i in 0..summaries.len() {
@@ -1441,7 +1481,7 @@ pub fun saveFileSummaryCache(
             continue
         }
         let sid = shardBucketForKey(s.modulePath.view(), shardCount)
-        buckets.atMut(sid).push(cloneFileSummary(s, 0))
+        bucketIndices.atMut(sid).push(i)
         if i >= dirtyFlags.len() || dirtyFlags.at(i) {
             let _ = shardDirty.replaceAt(sid, true)
         }
@@ -1455,7 +1495,8 @@ pub fun saveFileSummaryCache(
     var anyIndexChange = !canReusePrev
     var totalWritten: USize = 0
     for sid in 0..shardCount {
-        let count = buckets.at(sid).len()
+        let idxs = bucketIndices.at(sid)
+        let count = idxs.len()
         if count == 0 {
             if canReusePrev && cache.prevShardHashes.at(sid).len() > 0 {
                 anyIndexChange = true
@@ -1473,7 +1514,7 @@ pub fun saveFileSummaryCache(
             cache.chunksReused += 1
             continue
         }
-        let chunkBuf = encodeFileSummaryChunk(buckets.at(sid), cache.targetOs)
+        let chunkBuf = encodeFileSummaryChunkByIndices(summaries, idxs, cache.targetOs)
         match putImmutableChunk(baseDir.view(), "blk", "zfs", chunkBuf.view()) {
             Some(stored) => {
                 totalWritten += stored.bytesWritten
@@ -1668,6 +1709,7 @@ pub fun cloneFileSummary(s: FileSummary, fileId: FileId) -> FileSummary {
         displayPath: String.from(s.displayPath.view()),
         contentHash: String.from(s.contentHash.view()),
         targetOs: s.targetOs,
+        osExcluded: s.osExcluded,
         fileSpan: fSpan,
         validatedDepsHash: String.from(s.validatedDepsHash.view()),
         hasCompositions: s.hasCompositions,
@@ -1702,6 +1744,7 @@ example fileSummaryRoundTripAndCommentInvariance {
         builtin: false,
         isTest: false,
         parsed: true,
+        osExcluded: false,
         fileSummaryReused: false,
         moduleSummaryReused: false,
         fromPreloadedArtifact: false,

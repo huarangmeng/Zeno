@@ -7,14 +7,13 @@ use zeno.backend.codegenUnits.{
     codegenUnitForHirFnWithCounts, codegenUnitForPackageHirFnWithCounts, codegenUnitForPackageKey,
     codegenUnitForKey, computeModuleFnCounts, stripClosureSegments,
 }
-use zeno.backend.link.probeUnitCacheKeys
+use zeno.backend.link.probeUnitCacheKeysWithDigests
 use zeno.cache.store.readObjectIrHash
 use zeno.cli.options.CliOptions
 use zeno.diag.Diagnostic
 use zeno.packageArtifactTypes.UpstreamLinkSummary
 use zeno.driver.queryEngine.{
-    CachedBodyRow, CachedInstanceRow, CachedMirRow, CachedUnitRow, QuerySession, StringIndexTable,
-    StringValueTable, bodyUnitFingerprint, cloneCachedInstanceRow, instanceUnitFingerprint,
+    CachedInstanceRow, CachedMirRow, CachedUnitRow, QuerySession, StringIndexTable,
     isStructuralComparisonTrait, sortStringsInPlace,
 }
 use zeno.driver.queryStore.ColdInstanceRow
@@ -23,7 +22,7 @@ use zeno.hir.{
     HirFieldDecl, HirFnId, HirFunction, HirGenericArg, HirGenericArgKind, HirGenericParam,
     HirModule, HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, HirVariantDecl,
     HirViewKind, ModuleId, ModuleScope, PublicApiItem, ResolvedPackage, emptyQueryCapture, emptyQueryTarget,
-    emptySemaTimings, hirCanonicalTypeText, noHirDecl, noHirExpr, noHirFn, noHirType,
+    emptySemaTimings, hirCanonicalTypeText, hirCanonicalTypeTextRef, noHirDecl, noHirExpr, noHirFn, noHirType,
 }
 use zeno.manifest.zeroSpan
 use zeno.mir.emptyMirPrelowerCache
@@ -720,6 +719,13 @@ fun isClosureDefId(defId: Text) -> Bool {
     return defId.contains("::closure#")
 }
 
+fun pushCanonicalTypePlan(mut out: String, hir: HirModule, typeId: HirTypeId) {
+    match hirCanonicalTypeTextRef(hir, typeId) {
+        Some(text) => out.push(text)
+        None => out.push(hirCanonicalTypeText(hir, typeId).view())
+    }
+}
+
 pub fun planDevCodegenUnits(
     mut session: QuerySession,
     state: SemaState,
@@ -733,10 +739,43 @@ pub fun planDevCodegenUnits(
     move upstreamLink: UpstreamLinkSummary,
     packageEmitName: Text,
 ) -> DevUnitPlan {
+    return planDevCodegenUnitsWithDigests(
+        mut session,
+        state,
+        package,
+        options,
+        unitCount,
+        cache,
+        clangPath,
+        triple,
+        separatePackageLink,
+        move upstreamLink,
+        packageEmitName,
+        "",
+        "",
+    )
+}
+
+pub fun planDevCodegenUnitsWithDigests(
+    mut session: QuerySession,
+    state: SemaState,
+    package: ResolvedPackage,
+    options: CliOptions,
+    unitCount: USize,
+    cache: Text,
+    clangPath: Text,
+    triple: Text,
+    separatePackageLink: Bool,
+    move upstreamLink: UpstreamLinkSummary,
+    packageEmitName: Text,
+    precomputedCompilerDigest: Text,
+    precomputedClangDigest: Text,
+) -> DevUnitPlan {
     let isPkgMode = packageEmitName.len() > 0
     let moduleFnCounts = computeModuleFnCounts(state.hir)
     let stableCount = state.bodyReuse.len()
     let totalFns = state.hir.functions.len()
+    session.ensureClosuresIndexBuilt(state, stableCount)
     var precompiledSymSet = StringIndexTable.new(upstreamLink.definedSymbols.len() * 2 + 16)
     for si in 0..upstreamLink.definedSymbols.len() {
         let s = upstreamLink.definedSymbols.at(si).view()
@@ -777,7 +816,7 @@ pub fun planDevCodegenUnits(
     }
 
     // 2. Reachability BFS matching backend/reachability.zn roots, traversing both
-    // live FnMeta edges and restored CachedBodyRow/CachedInstanceRow edges.
+    // live FnMeta edges and restored HotBodyRow/HotInstanceRow edges.
     var reachableNonGen = Vec::<Bool>.withCapacity(stableCount)
     for _ in 0..stableCount {
         reachableNonGen.push(false)
@@ -789,8 +828,6 @@ pub fun planDevCodegenUnits(
     var fnQueue = Vec::<HirFnId>.withCapacity(stableCount)
     var reachableInstSet = StringIndexTable.new(state.monoQueue.len() + session.hotInsts.len() + 16)
     var reachableInstIds = Vec::<String>.withCapacity(state.monoQueue.len() + 32)
-    var liveInstRows = Vec::<CachedInstanceRow>.withCapacity(state.monoQueue.len() + 16)
-    var liveInstRowByInstId = StringIndexTable.new(state.monoQueue.len() + 16)
 
     let hasHirReachable = state.hir.reachable.len() == totalFns
     let hasVtableMask = state.hir.reachableVtables.len() == state.hir.impls.len()
@@ -930,7 +967,8 @@ pub fun planDevCodegenUnits(
         while fnCursor < fnQueue.len() {
             let fnId = fnQueue.at(fnCursor)
             fnCursor += 1
-            if (fnId as USize) < stableCount && state.bodyReuse.at(fnId as USize) == BodyReuse.Restored {
+            if (fnId as USize) < stableCount && state.bodyReuse.at(fnId as USize) == BodyReuse.Restored &&
+                (fnId as USize) < session.restoredBodyRowOfFn.len() {
                 let rowIdx = session.restoredBodyRowOfFn.at(fnId as USize)
                 if rowIdx != noIdx && rowIdx < session.hotBodies.len() {
                     let row = session.hotBodies.at(rowIdx)
@@ -997,14 +1035,10 @@ pub fun planDevCodegenUnits(
                     }
                 }
             }
-            if meta.hasClosures && meta.defId.len() > 0 {
-                var prefix = String.from(meta.defId.view())
-                prefix.push("::closure#")
-                for ci in 0..closureFnIds.len() {
-                    let cFn = closureFnIds.at(ci)
-                    if state.fnMetas.at(cFn as USize).defId.view().startsWith(prefix.view()) {
-                        enqueueClosure(cFn, mut reachableClosure, mut fnQueue)
-                    }
+            if meta.hasClosures && (fnId as USize) < session.closuresByParentFn.len() {
+                let children = session.closuresByParentFn.at(fnId as USize)
+                for ci in 0..children.len() {
+                    enqueueClosure(children.at(ci), mut reachableClosure, mut fnQueue)
                 }
             }
         }
@@ -1013,22 +1047,22 @@ pub fun planDevCodegenUnits(
             instCursor += 1
             let liveQ = liveMonoByInstId.get(instIdText.view())
             if liveQ != noIdx {
-                match session.buildInstanceRowForMono(state, package, stableCount, liveQ) {
-                    Some(row) => {
-                        for c in 0..row.calledDefIds.len() {
-                            let cid = session.defIdToFn.get(row.calledDefIds.at(c).view())
-                            if cid != noIdx {
-                                enqueueNonGen(U32.truncate(cid as U64), stableCount, mut reachableNonGen, mut fnQueue)
+                if session.ensureInstanceSummaryForMono(state, package, stableCount, liveQ) {
+                    match session.monoSummaries.at(liveQ) {
+                        Some(instSum) => {
+                            let row = instSum.hot
+                            for c in 0..row.calledDefIds.len() {
+                                let cid = session.defIdToFn.get(row.calledDefIds.at(c).view())
+                                if cid != noIdx {
+                                    enqueueNonGen(U32.truncate(cid as U64), stableCount, mut reachableNonGen, mut fnQueue)
+                                }
+                            }
+                            for n in 0..row.nestedInstances.len() {
+                                enqueueInst(row.nestedInstances.at(n).view(), mut reachableInstSet, mut reachableInstIds)
                             }
                         }
-                        for n in 0..row.nestedInstances.len() {
-                            enqueueInst(row.nestedInstances.at(n).view(), mut reachableInstSet, mut reachableInstIds)
-                        }
-                        let rIdx = liveInstRows.len()
-                        let _ = liveInstRowByInstId.insert(row.instanceId.view(), rIdx)
-                        liveInstRows.push(move row)
+                        None => {}
                     }
-                    None => {}
                 }
                 continue
             }
@@ -1048,13 +1082,12 @@ pub fun planDevCodegenUnits(
         }
     }
 
-    // 3. Assign every reachable item to its stable unit and compute canonical fingerprints.
+    // 3. Assign every reachable item to its stable unit and consume unified summaries.
     var unitEntries = Vec::<Vec<String>>.withCapacity(unitCount)
     for _ in 0..unitCount {
         unitEntries.push(Vec::<String>.withCapacity(64))
     }
     var mirRows = Vec::<CachedMirRow>.withCapacity(256)
-    var baseTemplateFpMemo = StringValueTable.new(64)
     var usesStdEnv = upstreamLink.referencesStdEnv
 
     for fi in 0..stableCount {
@@ -1078,7 +1111,7 @@ pub fun planDevCodegenUnits(
         }
         if !func.hasBody || func.isExtern {
             if func.abi != HirAbi.C && !func.llvmSymbol.view().startsWith("runtime.") {
-                let sigFp = session.signatureFingerprint(state, func.defId.view())
+                let sigFp = session.signatureFingerprintByFn(state, fnId)
                 var entry = String.from("S:")
                 entry.push(func.defId.view())
                 entry.push("\t")
@@ -1092,7 +1125,8 @@ pub fun planDevCodegenUnits(
         let u = unitForHirFnInPlan(state.hir, fnId, moduleFnCounts, unitCount, packageEmitName)
         // Fast path: restored bodies carry precomputed `unitFp` in the Hot shard -> 0 Cold reads!
         var hotFp = String.empty()
-        if state.bodyReuse.at(fi) == BodyReuse.Restored {
+        if state.bodyReuse.at(fi) == BodyReuse.Restored &&
+            fi < session.restoredBodyRowOfFn.len() {
             let rowIdx = session.restoredBodyRowOfFn.at(fi)
             if rowIdx != noIdx && rowIdx < session.hotBodies.len() &&
                 session.hotBodies.at(rowIdx).unitFp.len() > 0 {
@@ -1105,38 +1139,28 @@ pub fun planDevCodegenUnits(
             entry.push("\t")
             entry.push(hotFp.view())
             unitEntries.atMut(u).push(move entry)
-        } else {
-            match session.buildBodyRowForFn(state, package, stableCount, fnId, true) {
-                Some(row) => {
-                    let fp = if row.unitFp.len() > 0 {
-                        String.from(row.unitFp.view())
-                    } else {
-                        bodyUnitFingerprint(
-                            row,
-                            func.llvmSymbol.view(),
-                            func.hasExportedSymbol,
-                            func.exportedSymbol.view(),
-                        )
-                    }
+        } else if session.ensureFunctionSummary(state, package, stableCount, fnId, true) {
+            match session.fnSummaries.at(fi) {
+                Some(fnSum) => {
                     var entry = String.from("F:")
                     entry.push(func.defId.view())
                     entry.push("\t")
-                    entry.push(fp.view())
+                    entry.push(fnSum.hot.unitFp.view())
                     unitEntries.atMut(u).push(move entry)
                 }
-                None => {
-                    // Fallback for non-cacheable edge functions: hash body + signature directly.
-                    let sigFp = session.signatureFingerprint(state, func.defId.view())
-                    let bHash = session.bodyHashForFn(package, state, fnId)
-                    var entry = String.from("F:")
-                    entry.push(func.defId.view())
-                    entry.push("\t")
-                    entry.push(sigFp.view())
-                    entry.push(":")
-                    entry.push(bHash.view())
-                    unitEntries.atMut(u).push(move entry)
-                }
+                None => {}
             }
+        } else {
+            // Fallback for non-cacheable edge functions: hash body + signature directly.
+            let sigFp = session.signatureFingerprintByFn(state, fnId)
+            let bHash = session.bodyHashForFn(package, state, fnId)
+            var entry = String.from("F:")
+            entry.push(func.defId.view())
+            entry.push("\t")
+            entry.push(sigFp.view())
+            entry.push(":")
+            entry.push(bHash.view())
+            unitEntries.atMut(u).push(move entry)
         }
     }
 
@@ -1147,22 +1171,23 @@ pub fun planDevCodegenUnits(
         }
         let func = state.hir.function(cFn)
         let u = unitForHirFnInPlan(state.hir, cFn, moduleFnCounts, unitCount, packageEmitName)
-        match session.buildBodyRowForFn(state, package, stableCount, cFn, true) {
-            Some(row) => {
-                let fp = bodyUnitFingerprint(row, func.llvmSymbol.view(), false, "")
-                var entry = String.from("C:")
-                entry.push(func.defId.view())
-                entry.push("\t")
-                entry.push(fp.view())
-                unitEntries.atMut(u).push(move entry)
+        if session.ensureFunctionSummary(state, package, stableCount, cFn, true) {
+            match session.fnSummaries.at(cFn as USize) {
+                Some(fnSum) => {
+                    var entry = String.from("C:")
+                    entry.push(func.defId.view())
+                    entry.push("\t")
+                    entry.push(fnSum.hot.unitFp.view())
+                    unitEntries.atMut(u).push(move entry)
+                }
+                None => {}
             }
-            None => {
-                var entry = String.from("C:")
-                entry.push(func.defId.view())
-                entry.push("\t")
-                entry.push(func.llvmSymbol.view())
-                unitEntries.atMut(u).push(move entry)
-            }
+        } else {
+            var entry = String.from("C:")
+            entry.push(func.defId.view())
+            entry.push("\t")
+            entry.push(func.llvmSymbol.view())
+            unitEntries.atMut(u).push(move entry)
         }
     }
 
@@ -1171,63 +1196,42 @@ pub fun planDevCodegenUnits(
         if separatePackageLink && precompiledInstSet.get(instIdText) != noIdx {
             continue
         }
-        let liveR = liveInstRowByInstId.get(instIdText)
-        if liveR != noIdx {
-            let liveQ = liveMonoByInstId.get(instIdText)
-            if separatePackageLink && liveQ != noIdx && liveQ < state.monoFnIds.len() {
+        let liveQ = liveMonoByInstId.get(instIdText)
+        if liveQ != noIdx {
+            if separatePackageLink && liveQ < state.monoFnIds.len() {
                 let mFnId = state.monoFnIds.at(liveQ)
                 if mFnId != noHirFn && (mFnId as USize) < state.hir.functions.len() &&
                     fnIsPrecompiledInUpstream(state.hir.function(mFnId), precompiledSymSet) {
                     continue
                 }
             }
-            let row = liveInstRows.at(liveR)
-            let baseFnIdx = session.defIdToFn.get(row.baseDefId.view())
-            let isShim = baseFnIdx != noIdx && baseFnIdx < state.hir.functions.len() &&
-                (!state.hir.functions.at(baseFnIdx).hasBody || state.hir.functions.at(baseFnIdx).isExtern)
-            let fp = if row.unitFp.len() > 0 {
-                String.from(row.unitFp.view())
-            } else {
-                let baseSigHash = session.signatureFingerprint(state, row.baseDefId.view())
-                var baseBodyFp = String.empty()
-                if !isShim && baseFnIdx != noIdx && baseFnIdx < state.hir.functions.len() {
-                    match baseTemplateFpMemo.get(row.baseDefId.view()) {
-                        Some(cached) => {
-                            baseBodyFp = move cached
-                        }
-                        None => {
-                            match session.buildBodyRowForFn(state, package, stableCount, U32.truncate(baseFnIdx as U64), true) {
-                                Some(bRow) => {
-                                    let computed = String.from(bRow.unitFp.view())
-                                    baseTemplateFpMemo.set(row.baseDefId.view(), computed.view())
-                                    baseBodyFp = move computed
-                                }
-                                None => {
-                                    baseTemplateFpMemo.set(row.baseDefId.view(), row.templateBodyHash.view())
-                                    baseBodyFp = String.from(row.templateBodyHash.view())
-                                }
+            if session.ensureInstanceSummaryForMono(state, package, stableCount, liveQ) {
+                match session.monoSummaries.at(liveQ) {
+                    Some(instSum) => {
+                        let row = instSum.hot
+                        let baseFnIdx = session.defIdToFn.get(row.baseDefId.view())
+                        let isShim = baseFnIdx != noIdx && baseFnIdx < state.hir.functions.len() &&
+                            (!state.hir.functions.at(baseFnIdx).hasBody || state.hir.functions.at(baseFnIdx).isExtern)
+                        if isShim {
+                            let baseFn = state.hir.functions.at(baseFnIdx)
+                            if baseFn.abi != HirAbi.C && !baseFn.llvmSymbol.view().startsWith("runtime.") {
+                                var entry = String.from("MS:")
+                                entry.push(row.instanceId.view())
+                                entry.push("\t")
+                                entry.push(row.unitFp.view())
+                                unitEntries.atMut(0).push(move entry)
                             }
+                        } else {
+                            let u = unitForKeyInPlan(row.instanceId.view(), unitCount, packageEmitName)
+                            var entry = String.from("M:")
+                            entry.push(row.instanceId.view())
+                            entry.push("\t")
+                            entry.push(row.unitFp.view())
+                            unitEntries.atMut(u).push(move entry)
                         }
                     }
+                    None => {}
                 }
-                instanceUnitFingerprint(row, baseSigHash.view(), baseBodyFp.view())
-            }
-            if isShim {
-                let baseFn = state.hir.functions.at(baseFnIdx)
-                if baseFn.abi != HirAbi.C && !baseFn.llvmSymbol.view().startsWith("runtime.") {
-                    var entry = String.from("MS:")
-                    entry.push(row.instanceId.view())
-                    entry.push("\t")
-                    entry.push(fp.view())
-                    unitEntries.atMut(0).push(move entry)
-                }
-            } else {
-                let u = unitForKeyInPlan(row.instanceId.view(), unitCount, packageEmitName)
-                var entry = String.from("M:")
-                entry.push(row.instanceId.view())
-                entry.push("\t")
-                entry.push(fp.view())
-                unitEntries.atMut(u).push(move entry)
             }
             continue
         }
@@ -1269,7 +1273,7 @@ pub fun planDevCodegenUnits(
             entryRow.push("|")
             entryRow.push(ef.llvmSymbol.view())
             entryRow.push("|")
-            entryRow.push(session.signatureFingerprint(state, ef.defId.view()).view())
+            entryRow.push(session.signatureFingerprintByFn(state, state.hir.entryFnId).view())
         }
         entryRow.push("|env=")
         entryRow.push(if usesStdEnv { "1" } else { "0" })
@@ -1291,14 +1295,14 @@ pub fun planDevCodegenUnits(
         var sRow = String.from("G:static:")
         sRow.push(decl.defId.view())
         sRow.push("\t")
-        sRow.push(session.constFingerprint(package, state, decl.defId.view()).view())
+        sRow.push(session.constFingerprintByDecl(package, state, U32.truncate(di as U64)).view())
         sRow.push("|")
-        sRow.push(hirCanonicalTypeText(state.hir, decl.targetType).view())
+        pushCanonicalTypePlan(mut sRow, state.hir, decl.targetType)
         if decl.targetType != noHirType && (decl.targetType as USize) < state.hir.types.len() {
             let td = state.hir.types.at(decl.targetType as USize).declId
             if td != noHirDecl && (td as USize) < state.hir.decls.len() {
                 sRow.push("|")
-                sRow.push(session.layoutFingerprint(state, state.hir.decls.at(td as USize).defId.view()).view())
+                sRow.push(session.layoutFingerprintByDecl(state, td).view())
             }
         }
         unitEntries.atMut(0).push(move sRow)
@@ -1329,7 +1333,7 @@ pub fun planDevCodegenUnits(
             vRow.push(state.hir.decls.at(rec.interfaceDecl as USize).defId.view())
         }
         vRow.push("::")
-        vRow.push(hirCanonicalTypeText(state.hir, rec.targetType).view())
+        pushCanonicalTypePlan(mut vRow, state.hir, rec.targetType)
         vRow.push("\t")
         for m in 0..rec.methods.len() {
             if m != 0 {
@@ -1354,7 +1358,7 @@ pub fun planDevCodegenUnits(
         panicDesc.push("|")
         panicDesc.push(pf.llvmSymbol.view())
         panicDesc.push("|")
-        panicDesc.push(session.signatureFingerprint(state, pf.defId.view()).view())
+        panicDesc.push(session.signatureFingerprintByFn(state, state.hir.panicHandler).view())
     }
     var oomDesc = String.empty()
     if state.hir.oomHandler != noHirFn && (state.hir.oomHandler as USize) < state.hir.functions.len() {
@@ -1363,7 +1367,7 @@ pub fun planDevCodegenUnits(
         oomDesc.push("|")
         oomDesc.push(of.llvmSymbol.view())
         oomDesc.push("|")
-        oomDesc.push(session.signatureFingerprint(state, of.defId.view()).view())
+        oomDesc.push(session.signatureFingerprintByFn(state, state.hir.oomHandler).view())
     }
     var unitContentHashes = Vec::<String>.withCapacity(unitCount)
     for u in 0..unitCount {
@@ -1392,7 +1396,15 @@ pub fun planDevCodegenUnits(
     }
 
     // 6. Probe objects-v1 for each unit content hash.
-    var probe = probeUnitCacheKeys(options, cache, clangPath, triple, unitContentHashes)
+    var probe = probeUnitCacheKeysWithDigests(
+        options,
+        cache,
+        clangPath,
+        triple,
+        unitContentHashes,
+        precomputedCompilerDigest,
+        precomputedClangDigest,
+    )
     let forceManifestOnly = options.emitKind.view() == "ir-manifest"
     let needIrHashes = forceManifestOnly || options.hasIrManifest
     var dirtyUnitIds = Vec::<USize>.withCapacity(unitCount)

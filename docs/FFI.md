@@ -33,7 +33,7 @@ pub fun add(left: I32, right: I32) -> I32 {
 
 ## 目标平台
 
-支持的目标三元组为 `aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu` 与 `x86_64-pc-windows-msvc`；默认宿主三元组由清单 `[target] triple` 或环境变量 `ZENO_HOST_TRIPLE` 指定。平台差异声明使用 `@Os(Darwin, Linux, Windows)`（见 [注解与契约](CONTRACTS.md)）在名字解析前过滤，不匹配目标的声明不会进入符号表或生成代码。Windows 目标遵循 Win64 C ABI 与 `.exe` 产物后缀，运行时直接调用 Win32 API。
+支持的目标三元组为 `aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu` 与 `x86_64-pc-windows-msvc`；默认宿主三元组由清单 `[target] triple` 或环境变量 `ZENO_HOST_TRIPLE` 指定。平台差异可通过文件级 `@!Os(...)`、条件 `@Os(...) use` 及顶层声明 `@Os(Darwin, Linux, Windows)`（见 [注解与契约](CONTRACTS.md)）在导入与名字解析前过滤，不匹配目标的模块、导入与声明不会进入符号表或生成代码。Windows 目标遵循 Win64 C ABI 与 `.exe` 产物后缀，运行时直接调用 Win32 API。
 
 ## 显式桥接（延期）
 

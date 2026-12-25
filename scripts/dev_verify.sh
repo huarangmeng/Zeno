@@ -330,6 +330,16 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     )
     ACTIVE_RT_DIR="$(cd "$ROOT/$(dirname "$OUT_RT")" && pwd)"
     bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT_DIR/libzeno-runtime.a"
+    echo "==> 跨平台语义检查 (Darwin / Linux / Windows-gnu / Windows-msvc)"
+    for triple in \
+        aarch64-apple-darwin \
+        x86_64-unknown-linux-gnu \
+        x86_64-pc-windows-gnu \
+        x86_64-pc-windows-msvc; do
+        echo "  -> check runtime & std ($triple)"
+        (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" "$ROOT/$OUT_BIN" check "$RUNTIME_ARG")
+        (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" "$ROOT/$OUT_BIN" check lib/zeno/std)
+    done
 fi
 
 DEV_LOGS="$ROOT/out/dev/.verify-logs"

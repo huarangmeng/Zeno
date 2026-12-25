@@ -13,7 +13,10 @@ use zeno.hir.{
 use zeno.manifest.zeroSpan
 use zeno.mir.emptyMirPrelowerCache
 use zeno.resolve.fileSummary.ensurePackageModuleParsed
-use zeno.resolve.moduleSummary.{cloneModuleSummary, saveModuleSummaryShards}
+use zeno.resolve.moduleSummary.{
+    StagedModuleSummaryJob, cloneModuleSummary, commitPendingModuleSummaryIndex,
+    emptyStagedModuleSummaryJob, executeStagedModuleSummaryPublish,
+}
 use zeno.sema.foreignAbi.validateForeignSignatures
 use zeno.sema.declMembers.{
     fillInterfaceDecl, registerConstantDecl, registerExampleDecl, registerForeignDecl,
@@ -24,9 +27,10 @@ use zeno.sema.declTypes.{
     fillTypeAliasDecl
 }
 use zeno.sema.moduleSummarySema.{
-    buildDeclDefIdIndex, canRestoreModuleDetailsFromSummary, captureModuleSummary,
-    computeDepsTypeSurfaceHash, computeTypeSurfaceHashFromState, prefillSummaryTypeHeaders,
-    restoreModuleDetailsFromSummary, restoreModuleTypeShellsFromSummary,
+    buildDeclDefIdIndex, buildModuleSummaryCaptureIndex, canRestoreModuleDetailsFromSummary,
+    captureModuleSummaryWithIndex, computeDepsTypeSurfaceHash, computeTypeSurfaceHashFromState,
+    computeTypeSurfaceHashWithIndex, prefillSummaryTypeHeaders, restoreModuleDetailsFromSummary,
+    restoreModuleTypeShellsFromSummary,
 }
 use zeno.sema.state.{
     BodyReuse, FnMeta, ImmutableSemaBase, MemberDeclInfo, MethodInfo, MonoRequest, MonoScratch,
@@ -370,25 +374,37 @@ pub fun lowerAllModules(mut state: SemaState, mut package: ResolvedPackage) {
     state.timings.reusedDecls = reusedDecls
 }
 
-pub fun persistModuleSummariesIfNeeded(
+/// Stages dirty ModuleSummaries in O(N) using a single shared capture index and non-generic
+/// type-spec memoizer, leaving binary encoding and disk persistence for background execution.
+pub fun stageModuleSummaryPublish(
     state: SemaState,
     package: ResolvedPackage,
     cacheDir: Text,
     inputPath: Text,
-) -> USize {
+) -> StagedModuleSummaryJob {
     if cacheDir.len() == 0 || state.diagnostics.len() > 0 {
-        return 0
+        return emptyStagedModuleSummaryJob()
     }
     let modCount = package.modules.len()
+    var anyNeedCapture = false
+    for mi in 0..modCount {
+        let m = package.modules.at(mi)
+        if !m.moduleSummaryReused || !m.moduleSummary.valid {
+            anyNeedCapture = true
+            break
+        }
+    }
+    var capIndex = buildModuleSummaryCaptureIndex(state, package)
     var typeSurfaceHashes = Vec::<String>.withCapacity(modCount)
     for mi in 0..modCount {
         let m = package.modules.at(mi)
         if m.moduleSummaryReused && m.moduleSummary.valid {
             typeSurfaceHashes.push(String.from(m.moduleSummary.typeSurfaceHash.view()))
         } else {
-            typeSurfaceHashes.push(computeTypeSurfaceHashFromState(state, mi))
+            typeSurfaceHashes.push(computeTypeSurfaceHashWithIndex(state, capIndex, mi))
         }
     }
+    let _ = anyNeedCapture
     var summaries = Vec::<ModuleSummary>.withCapacity(modCount)
     var dirtyFlags = Vec::<Bool>.withCapacity(modCount)
     var anyDirty = false
@@ -410,9 +426,10 @@ pub fun persistModuleSummariesIfNeeded(
                 anyDirty = true
             }
         } else {
-            summaries.push(captureModuleSummary(
+            summaries.push(captureModuleSummaryWithIndex(
                 state,
                 package,
+                mut capIndex,
                 mi,
                 typeSurfaceHashes.at(mi).view(),
                 depsHash.view(),
@@ -422,8 +439,25 @@ pub fun persistModuleSummariesIfNeeded(
         }
     }
     if !anyDirty || summaries.len() == 0 {
-        return 0
+        return emptyStagedModuleSummaryJob()
     }
-    let triple = package.rootManifest.target.triple.view()
-    return saveModuleSummaryShards(cacheDir, inputPath, triple, summaries, dirtyFlags)
+    return StagedModuleSummaryJob {
+        active: true,
+        cacheDir: String.from(cacheDir),
+        inputPath: String.from(inputPath),
+        targetTriple: String.from(package.rootManifest.target.triple.view()),
+        summaries: move summaries,
+        dirtyFlags: move dirtyFlags,
+    }
+}
+
+pub fun persistModuleSummariesIfNeeded(
+    state: SemaState,
+    package: ResolvedPackage,
+    cacheDir: Text,
+    inputPath: Text,
+) -> USize {
+    let job = stageModuleSummaryPublish(state, package, cacheDir, inputPath)
+    let executed = executeStagedModuleSummaryPublish(move job)
+    return executed.chunkBytesWritten + commitPendingModuleSummaryIndex(move executed.commit)
 }

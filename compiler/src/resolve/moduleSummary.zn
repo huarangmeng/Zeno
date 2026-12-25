@@ -931,6 +931,41 @@ pub fun readModuleSummaryBody(
     })
 }
 
+pub fun encodeModuleSummaryChunkByIndices(
+    summaries: Vec<ModuleSummary>,
+    indices: Vec<USize>,
+    targetTriple: Text,
+) -> Buffer {
+    var spb = StrPoolBuilder.new(indices.len() * 64 + 64)
+    var hpb = Hash16PoolBuilder.new(indices.len() * 24 + 32)
+    var bw = BinWriter.new(indices.len() * 2048 + 256)
+    bw.writeUvar(spb.intern(targetTriple) as U64)
+    var validCount: USize = 0
+    for i in 0..indices.len() {
+        let idx = indices.at(i)
+        if idx < summaries.len() && summaries.at(idx).valid {
+            validCount += 1
+        }
+    }
+    bw.writeUsize(validCount)
+    for i in 0..indices.len() {
+        let idx = indices.at(i)
+        if idx >= summaries.len() {
+            continue
+        }
+        let m = summaries.at(idx)
+        if !m.valid {
+            continue
+        }
+        writeModuleSummaryBody(mut bw, mut spb, mut hpb, m)
+    }
+    var out = BinWriter.new(bw.len() + spb.slab.len() + hpb.items.len() * 16 + 128)
+    spb.writeTo(mut out)
+    hpb.writeTo(mut out)
+    out.writeBytesRaw(bw.buf.view())
+    return (move out).finishChunk(modShardMagic, modFormatVersion, 0, U32.truncate(validCount as U64))
+}
+
 pub fun encodeModuleSummaryChunk(summaries: Vec<ModuleSummary>, targetTriple: Text) -> Buffer {
     var spb = StrPoolBuilder.new(summaries.len() * 64 + 64)
     var hpb = Hash16PoolBuilder.new(summaries.len() * 24 + 32)
@@ -1128,44 +1163,88 @@ pub fun loadModuleSummaryCache(
     return move cache
 }
 
-/// Incrementally persists ONLY dirty ModuleSummary shards by consulting the tiny `.zmi`
-/// directory index (never reloading unchanged shard payloads).
-pub fun saveModuleSummaryShards(
-    cacheDir: Text,
-    inputPath: Text,
-    targetTriple: Text,
-    summaries: Vec<ModuleSummary>,
-    dirtyFlags: Vec<Bool>,
-) -> USize {
-    if cacheDir.len() == 0 || summaries.len() == 0 {
-        return 0
+pub struct PendingModuleSummaryCommit {
+    pub indexPath: String
+    pub indexBytes: Buffer
+}
+
+pub struct StagedModuleSummaryJob {
+    pub active: Bool
+    pub cacheDir: String
+    pub inputPath: String
+    pub targetTriple: String
+    pub summaries: Vec<ModuleSummary>
+    pub dirtyFlags: Vec<Bool>
+}
+
+pub struct ExecutedModuleSummaryPublish {
+    pub commit: PendingModuleSummaryCommit
+    pub chunkBytesWritten: USize
+}
+
+pub fun emptyStagedModuleSummaryJob() -> StagedModuleSummaryJob {
+    return StagedModuleSummaryJob {
+        active: false,
+        cacheDir: String.empty(),
+        inputPath: String.empty(),
+        targetTriple: String.empty(),
+        summaries: Vec::<ModuleSummary>.withCapacity(0),
+        dirtyFlags: Vec::<Bool>.withCapacity(0),
     }
-    let idxInfo = loadModuleSummaryIndexOnly(cacheDir, inputPath, targetTriple)
+}
+
+pub fun emptyPendingModuleSummaryCommit() -> PendingModuleSummaryCommit {
+    return PendingModuleSummaryCommit {
+        indexPath: String.empty(),
+        indexBytes: Buffer.withCapacity(0),
+    }
+}
+
+/// Encodes and writes dirty ModuleSummary chunks (`ZMS2`) to immutable content-addressed blobs
+/// (zero deep clones!) and returns the uncommitted `.zmi` root index payload so it can run
+/// asynchronously in a background thread and commit atomically ONLY after the build succeeds.
+pub fun executeStagedModuleSummaryPublish(
+    move job: StagedModuleSummaryJob,
+) -> ExecutedModuleSummaryPublish {
+    if !job.active || job.cacheDir.len() == 0 || job.summaries.len() == 0 {
+        return ExecutedModuleSummaryPublish {
+            commit: emptyPendingModuleSummaryCommit(),
+            chunkBytesWritten: 0,
+        }
+    }
+    let idxInfo = loadModuleSummaryIndexOnly(
+        job.cacheDir.view(),
+        job.inputPath.view(),
+        job.targetTriple.view(),
+    )
     if !idxInfo.active || idxInfo.indexPath.len() == 0 {
-        return 0
+        return ExecutedModuleSummaryPublish {
+            commit: emptyPendingModuleSummaryCommit(),
+            chunkBytesWritten: 0,
+        }
     }
-    let shardCount = computeShardCount(summaries.len(), 20, 256)
+    let shardCount = computeShardCount(job.summaries.len(), 20, 256)
     var bucketIndices = Vec::<Vec<USize>>.withCapacity(shardCount)
     var shardDirty = Vec::<Bool>.withCapacity(shardCount)
     for _ in 0..shardCount {
         bucketIndices.push(Vec::<USize>.withCapacity(24))
         shardDirty.push(false)
     }
-    for i in 0..summaries.len() {
-        let m = summaries.at(i)
+    for i in 0..job.summaries.len() {
+        let m = job.summaries.at(i)
         if !m.valid {
             continue
         }
         let sid = shardBucketForKey(m.modulePath.view(), shardCount)
         bucketIndices.atMut(sid).push(i)
-        if i >= dirtyFlags.len() || dirtyFlags.at(i) {
+        if i >= job.dirtyFlags.len() || job.dirtyFlags.at(i) {
             let _ = shardDirty.replaceAt(sid, true)
         }
     }
     let canReusePrev = idxInfo.shardCount == shardCount &&
         idxInfo.shardHashes.len() == shardCount &&
         idxInfo.shardCounts.len() == shardCount
-    let baseDir = moduleSummariesDir(cacheDir)
+    let baseDir = moduleSummariesDir(job.cacheDir.view())
     var nextHashes = Vec::<String>.withCapacity(shardCount)
     var nextCounts = Vec::<USize>.withCapacity(shardCount)
     var anyIndexChange = !canReusePrev
@@ -1189,11 +1268,12 @@ pub fun saveModuleSummaryShards(
             nextCounts.push(count)
             continue
         }
-        var shardItems = Vec::<ModuleSummary>.withCapacity(count)
-        for k in 0..count {
-            shardItems.push(cloneModuleSummary(summaries.at(idxs.at(k)), 0))
-        }
-        let chunkBuf = encodeModuleSummaryChunk(shardItems, targetTriple)
+        // Encode directly by index without cloning every ModuleSummary!
+        let chunkBuf = encodeModuleSummaryChunkByIndices(
+            job.summaries,
+            idxs,
+            job.targetTriple.view(),
+        )
         match putImmutableChunk(baseDir.view(), "blk", "zms", chunkBuf.view()) {
             Some(stored) => {
                 totalWritten += stored.bytesWritten
@@ -1210,10 +1290,50 @@ pub fun saveModuleSummaryShards(
         }
     }
     if anyIndexChange {
-        let idxBuf = encodeModIndex(targetTriple, nextHashes, nextCounts)
-        totalWritten += writeBytesAtomicSafe(idxInfo.indexPath.view(), idxBuf.view())
+        let idxBuf = encodeModIndex(job.targetTriple.view(), nextHashes, nextCounts)
+        return ExecutedModuleSummaryPublish {
+            commit: PendingModuleSummaryCommit {
+                indexPath: String.from(idxInfo.indexPath.view()),
+                indexBytes: move idxBuf,
+            },
+            chunkBytesWritten: totalWritten,
+        }
     }
-    return totalWritten
+    return ExecutedModuleSummaryPublish {
+        commit: emptyPendingModuleSummaryCommit(),
+        chunkBytesWritten: totalWritten,
+    }
+}
+
+pub fun commitPendingModuleSummaryIndex(move commit: PendingModuleSummaryCommit) -> USize {
+    if commit.indexPath.len() == 0 || commit.indexBytes.len() == 0 {
+        return 0
+    }
+    return writeBytesAtomicSafe(commit.indexPath.view(), commit.indexBytes.view())
+}
+
+/// Incrementally persists ONLY dirty ModuleSummary shards by consulting the tiny `.zmi`
+/// directory index (never reloading unchanged shard payloads).
+pub fun saveModuleSummaryShards(
+    cacheDir: Text,
+    inputPath: Text,
+    targetTriple: Text,
+    move summaries: Vec<ModuleSummary>,
+    move dirtyFlags: Vec<Bool>,
+) -> USize {
+    if cacheDir.len() == 0 || summaries.len() == 0 {
+        return 0
+    }
+    let job = StagedModuleSummaryJob {
+        active: true,
+        cacheDir: String.from(cacheDir),
+        inputPath: String.from(inputPath),
+        targetTriple: String.from(targetTriple),
+        summaries: move summaries,
+        dirtyFlags: move dirtyFlags,
+    }
+    let executed = executeStagedModuleSummaryPublish(move job)
+    return executed.chunkBytesWritten + commitPendingModuleSummaryIndex(move executed.commit)
 }
 
 // ============================================================================

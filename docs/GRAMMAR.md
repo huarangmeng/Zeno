@@ -25,10 +25,12 @@ path      = ident ("." ident)* ;
 ## 2. 声明和类型
 
 ```ebnf
-file        = moduleDocLine* useDecl* item* ;
+file        = moduleDocLine* fileAnnotationLine* useDecl* item* ;
 moduleDocLine = MODULE_DOC NEWLINE ;
+fileAnnotationLine = fileAnnotation+ NEWLINE ;
+fileAnnotation = "@!" ident ("(" list(expression) ")")? ;
 docLine     = DOC_COMMENT NEWLINE ;
-useDecl     = "use" path ("." "{" list(ident) "}")? ;
+useDecl     = annotationLine* "use" path ("." "{" list(ident) "}")? ;
 item        = docLine* annotationLine* visibility? (function | record | enumeration | interface
             | implementation | typeAlias | constant | staticItem | foreign | composition)
             | docLine* example ;
@@ -67,7 +69,7 @@ staticItem  = "static" ident ":" type "=" expression ;
 example     = "example" ident block ;
 ```
 
-`self` 只能为首参，`destroy` 仅用于固有实现。接口方法可以给出默认函数体，外部声明不带函数体。编译器发行包中的内建声明还允许顶层函数及实现方法只给签名。`impl` 自身无可见性前缀。`//!` 模块文档注释只能出现在文件顶部，位于所有 `use` 与顶层声明之前；`///` 声明文档注释绑定紧随其后的顶层声明、结构体字段、枚举成员、接口成员或实现成员，且必须位于 `@Annotation` 之前，不得附着于 `use` 声明、悬空在文件尾/右花括号前或出现在代码块内部。多个泛型约束用 `+` 表示同时满足，效果约束（`NoAlloc`、`NoPanic`、`NoBlock`、`Pure`）可以出现在约束位置。类型实参位置的标识符按声明的类型或常量形参解析。路径来自文件或显式导入。`from` 后的字段路径必须从参数或 `self` 开始，且对调用方可见。返回位 `-> mut type` 必须带有 `from`，且只允许出现在顶层返回位。`mut view struct` 声明允许包含独占视图字段的结构体，不可与 `copy` 同时使用。
+`self` 只能为首参，`destroy` 仅用于固有实现。接口方法可以给出默认函数体，外部声明不带函数体。编译器发行包中的内建声明还允许顶层函数及实现方法只给签名。`impl` 自身无可见性前缀。`//!` 模块文档注释只能出现在文件顶部，位于所有文件级注解、`use` 与顶层声明之前；`@!...` 文件级注解只能出现在 `//!` 之后、所有 `use` 与顶层声明之前（当前仅允许 `@!Os(...)`）；`///` 声明文档注释绑定紧随其后的顶层声明、结构体字段、枚举成员、接口成员或实现成员，且必须位于 `@Annotation` 之前，不得附着于 `use` 声明、悬空在文件尾/右花括号前或出现在代码块内部。`use` 声明之前仅允许 `@Os(...)` 注解行。多个泛型约束用 `+` 表示同时满足，效果约束（`NoAlloc`、`NoPanic`、`NoBlock`、`Pure`）可以出现在约束位置。类型实参位置的标识符按声明的类型或常量形参解析。路径来自文件或显式导入。`from` 后的字段路径必须从参数或 `self` 开始，且对调用方可见。返回位 `-> mut type` 必须带有 `from`，且只允许出现在顶层返回位。`mut view struct` 声明允许包含独占视图字段的结构体，不可与 `copy` 同时使用。
 
 ## 3. 控制流和表达式
 

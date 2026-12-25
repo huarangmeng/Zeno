@@ -438,6 +438,96 @@ pub fun resolveExecutableOnPath(name: Text) -> String {
     return String.from(name)
 }
 
+/// Resolves content digests for multiple tool binaries in a single `tools.zbin` load/save cycle.
+pub fun batchCachedToolContentDigests(cacheRoot: Text, toolPaths: Vec<Text>) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(toolPaths.len())
+    var entries = loadToolDigestEntries(cacheRoot)
+    var dirty = false
+    for pi in 0..toolPaths.len() {
+        let toolPath = toolPaths.at(pi)
+        if toolPath.len() == 0 {
+            out.push(String.empty())
+            continue
+        }
+        let resolved = resolveExecutableOnPath(toolPath)
+        if resolved.len() == 0 {
+            out.push(String.empty())
+            continue
+        }
+        let info = match metadata(resolved.view()) {
+            Ok(m) => m
+            Err(_) => {
+                out.push(String.empty())
+                continue
+            }
+        }
+        if info.kind != FileKind.File {
+            out.push(String.empty())
+            continue
+        }
+        var found = String.empty()
+        for i in 0..entries.len() {
+            let e = entries.at(i)
+            if e.path.view() == resolved.view() && e.size == info.size &&
+                e.mtime == info.modifiedUnixSecs && e.digestHex.len() == 64 {
+                found = String.from(e.digestHex.view())
+                break
+            }
+        }
+        if found.len() == 64 {
+            out.push(move found)
+            continue
+        }
+        let bytes = match readBytes(resolved.view()) {
+            Ok(b) => move b
+            Err(_) => {
+                out.push(String.empty())
+                continue
+            }
+        }
+        let dig = hash256ToHex(fastDigestBytes(bytes.view()))
+        var updated = false
+        for i in 0..entries.len() {
+            if entries.at(i).path.view() == resolved.view() {
+                let _ = entries.replaceAt(i, ToolDigestEntry {
+                    path: String.from(resolved.view()),
+                    size: info.size,
+                    mtime: info.modifiedUnixSecs,
+                    digestHex: String.from(dig.view()),
+                })
+                updated = true
+                break
+            }
+        }
+        if !updated {
+            if entries.len() >= 128 {
+                let _ = entries.removeAt(0)
+            }
+            entries.push(ToolDigestEntry {
+                path: move resolved,
+                size: info.size,
+                mtime: info.modifiedUnixSecs,
+                digestHex: String.from(dig.view()),
+            })
+        }
+        dirty = true
+        out.push(move dig)
+    }
+    if dirty {
+        saveToolDigestEntries(cacheRoot, entries)
+    }
+    return move out
+}
+
+/// Returns `precomputed` if it is already a 64-hex digest, avoiding redundant binary reads
+/// across cache domains during a single CLI invocation.
+pub fun cachedToolContentDigestOr(cacheRoot: Text, toolPath: Text, precomputed: Text) -> String {
+    if precomputed.len() == 64 {
+        return String.from(precomputed)
+    }
+    return cachedToolContentDigest(cacheRoot, toolPath)
+}
+
 /// Returns a content-based 256-bit digest for a tool binary (`zeno`, `clang`, `libzeno-runtime.a`),
 /// cached by `(canonicalPath, size, modifiedUnixSecs)` in `<cache>/snapshots/tools.zbin`.
 /// Two copies of an identical binary at different paths resolve to the SAME content digest,
@@ -935,7 +1025,14 @@ fun parsePositiveU64(text: Text) -> U64 {
 
 /// Opportunistic, throttled LRU quota enforcement (default 2 GB soft cap on `objects/`
 /// with a 10-minute grace window so concurrent builds never race). Runs at most once every 300s.
-pub fun maybeAutoPruneCache(cacheRoot: Text, nowUnix: U64) {
+/// When `freshColdBuild` is true and no custom `ZENO_CACHE_MAX_MB` cap is configured, skips
+/// walking the freshly-created `objects/` directory if `writtenBytes <= defaultMaxBytes`.
+pub fun maybeAutoPruneCacheWithHint(
+    cacheRoot: Text,
+    nowUnix: U64,
+    freshColdBuild: Bool,
+    writtenBytes: U64,
+) {
     if cacheRoot.len() == 0 || nowUnix == 0 {
         return
     }
@@ -949,20 +1046,31 @@ pub fun maybeAutoPruneCache(cacheRoot: Text, nowUnix: U64) {
         Err(_) => {}
     }
     var maxMb: U64 = 2048
+    var hasCustomCap = false
     match env.var("ZENO_CACHE_MAX_MB") {
         Some(v) => {
             let parsed = parsePositiveU64(v.view())
             if parsed > 0 {
                 maxMb = parsed
+                hasCustomCap = true
             }
         }
         None => {}
     }
     let maxBytes = maxMb * 1048576
+    if freshColdBuild && !hasCustomCap && writtenBytes <= maxBytes {
+        let stamp = "1"
+        let _ = writeBytesAtomicSafe(stampPath.view(), stamp.asBytes())
+        return
+    }
     let graceCutoff: U64 = if nowUnix > 600 { nowUnix - 600 } else { 0 }
     let _ = pruneDirToBudget(objectsDir(cacheRoot).view(), maxBytes, graceCutoff)
     let stamp = "1"
     let _ = writeBytesAtomicSafe(stampPath.view(), stamp.asBytes())
+}
+
+pub fun maybeAutoPruneCache(cacheRoot: Text, nowUnix: U64) {
+    maybeAutoPruneCacheWithHint(cacheRoot, nowUnix, false, 0)
 }
 
 example cacheStoreShardingAndPaths {

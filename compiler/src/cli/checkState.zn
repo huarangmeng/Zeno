@@ -5,12 +5,16 @@ use std.time.Instant
 use zeno.cli.options.CliOptions
 use zeno.driver.buildState.elapsed
 use zeno.driver.packageBuild.injectUpstreamArtifactEffects
-use zeno.driver.queryEngine.{CachedUnitRow, beginQuerySession}
+use zeno.driver.queryEngine.{
+    CachedUnitRow, PendingAsyncCacheBuild, beginQuerySession, commitPendingQueryIndex,
+    emptyStagedQueryPublishJob, executeStagedQueryPublish, spawnAsyncCacheBuild,
+}
 use zeno.hir.{ResolveRequest, ResolvedPackage, SemaOptions, SemaResult}
 use zeno.mir.{MirPrelowerCache, emptyMirPrelowerCache}
+use zeno.resolve.moduleSummary.emptyStagedModuleSummaryJob
 use zeno.scheduler.BuildScheduler
 use zeno.sema.{checkAndLowerPackage, prepareDeclarations}
-use zeno.sema.decls.persistModuleSummariesIfNeeded
+use zeno.sema.decls.{persistModuleSummariesIfNeeded, stageModuleSummaryPublish}
 use zeno.sema.finalize.{finalizeState, packageSemaResult}
 use zeno.sema.parallelCheck.lowerPendingBodiesWithScheduler
 use zeno.telemetry.CompileTelemetry
@@ -104,35 +108,65 @@ pub fun checkWithReuse(
     var pubInsts: USize = 0
     if state.diagnostics.len() == 0 {
         let pubStart = Instant.now()
-        if request.enableSummaryCache && request.cacheDir.len() > 0 {
-            telemetry.cacheBytesWritten += persistModuleSummariesIfNeeded(
+        let prevShardsRead = session.shardsRead
+        let prevBytesRead = session.cacheBytesRead
+        let prevChunksReused = session.chunksReused
+        let stagedQuery = session.stageQueryPublish(
+            state,
+            package,
+            Vec::<CachedUnitRow>.withCapacity(0),
+        )
+        let stagedModSummary = if request.enableSummaryCache && request.cacheDir.len() > 0 {
+            stageModuleSummaryPublish(
                 state,
                 package,
                 request.cacheDir.view(),
                 request.inputPath.view(),
             )
+        } else {
+            emptyStagedModuleSummaryJob()
         }
-        let prevShardsRead = session.shardsRead
-        let prevBytesRead = session.cacheBytesRead
-        session.publishQueries(
-            state,
-            package,
-            Vec::<CachedUnitRow>.withCapacity(0),
-        )
-        telemetry.cachePublishNs += pubStart.elapsed().nanos
         telemetry.cacheBytesRead += session.cacheBytesRead - prevBytesRead
-        telemetry.cacheBytesWritten += session.cacheBytesWritten
         telemetry.cacheShardsRead += session.shardsRead - prevShardsRead
-        telemetry.cacheShardsWritten += session.shardsWritten
-        telemetry.cacheChunksReused += session.chunksReused
+        telemetry.cacheChunksReused += session.chunksReused - prevChunksReused
+        // Overlap auxiliary ModuleSummary encoding/writing in the background while
+        // executing essential query shard persistence on the current thread.
+        var bgModSummary = if stagedModSummary.active {
+            spawnAsyncCacheBuild(
+                emptyStagedQueryPublishJob(),
+                move stagedModSummary,
+                scheduler.hasPool,
+            )
+        } else {
+            PendingAsyncCacheBuild.empty()
+        }
+        let executedQuery = executeStagedQueryPublish(move stagedQuery)
+        let qIdxBytes = commitPendingQueryIndex(move executedQuery.commit)
+        let modStats = bgModSummary.finishAndCommit()
+        telemetry.cachePublishNs += pubStart.elapsed().nanos
+        telemetry.cacheBytesRead += executedQuery.bytesRead + modStats.bytesRead
+        telemetry.cacheBytesWritten += executedQuery.bytesWritten + qIdxBytes + modStats.bytesWritten
+        telemetry.cacheShardsRead += executedQuery.shardsRead
+        telemetry.cacheShardsWritten += executedQuery.shardsWritten
+        telemetry.cacheChunksReused += executedQuery.chunksReused
+        let finalPubBodies = if executedQuery.publishedBodyCount > 0 || executedQuery.publishedInstCount > 0 {
+            executedQuery.publishedBodyCount
+        } else {
+            session.publishedBodyCount
+        }
+        let finalPubInsts = if executedQuery.publishedBodyCount > 0 || executedQuery.publishedInstCount > 0 {
+            executedQuery.publishedInstCount
+        } else {
+            session.publishedInstCount
+        }
         qIndexPath = String.from(session.cachePath.view())
-        pubBodies = session.publishedBodyCount + pkgReused
+        pubBodies = finalPubBodies + pkgReused
         pubUncacheable = if state.pendingBodies.len() >= pubBodies {
             state.pendingBodies.len() - pubBodies
         } else {
             0
         }
-        pubInsts = session.publishedInstCount
+        pubInsts = finalPubInsts
         elapsed(options, "query-publish", pubStart)
     }
     session.releaseMemory()
