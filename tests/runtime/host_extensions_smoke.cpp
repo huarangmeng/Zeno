@@ -271,6 +271,23 @@ void testFileIO(const std::string &temp_dir) {
   assert(zeno_runtime_io_poll(&item, 1, 0, &ready) == ZENO_RUNTIME_HOST_OK);
   assert(ready == 1);
   assert((item.revents & 1) != 0);
+  zeno_runtime_poll_item many[33];
+  uint64_t scratch[33];
+  zeno_runtime_file *opened[33]{};
+  for (size_t i = 0; i < 33; ++i) {
+    assert(zeno_runtime_io_file_open_mode(
+        reinterpret_cast<const uint8_t *>(path.data()), path.size(), 1, &opened[i]) ==
+        ZENO_RUNTIME_HOST_OK);
+    many[i] = {opened[i], 1, 0};
+  }
+  for (size_t n : {32u, 33u}) {
+    assert(zeno_runtime_io_poll(many, n, 0, &ready) == ZENO_RUNTIME_HOST_OK && ready == n);
+    assert(zeno_runtime_io_poll_with_scratch(many, n, 0, scratch, n, &ready) ==
+           ZENO_RUNTIME_HOST_OK && ready == n);
+  }
+  assert(zeno_runtime_io_poll_with_scratch(many, 33, 0, scratch, 32, &ready) !=
+         ZENO_RUNTIME_HOST_OK && ready == 0);
+  for (auto *f : opened) assert(zeno_runtime_io_file_close(f) == ZENO_RUNTIME_HOST_OK);
   assert(zeno_runtime_io_file_close(file) == ZENO_RUNTIME_HOST_OK);
 
   assert(zeno_runtime_io_file_open_mode(

@@ -286,6 +286,11 @@ ZENO_RUNTIME_API int32_t
 zeno_runtime_fs_read_dir_parts(
     const uint8_t *path_data, size_t path_length, zeno_runtime_dir_list *out_list)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.readDir");
+/* Sorted names and kinds only; release with dir_list_free. */
+ZENO_RUNTIME_API int32_t
+zeno_runtime_fs_read_dir_names_parts(
+    const uint8_t *path_data, size_t path_length, zeno_runtime_dir_list *out_list)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.readDirNames");
 static inline int32_t
 zeno_runtime_fs_read_dir(
     zeno_runtime_bytes path, zeno_runtime_dir_list *out_list) ZENO_RUNTIME_NOEXCEPT {

@@ -141,7 +141,7 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 每个 worker 是独立的 256 字节结构：热字段包括所属调度器、无锁栈头 token、是否停放、池类型和编号（偏移 0–47），另有独立缓存行上的互斥量（64）和条件变量（128），互斥量只用于停放/唤醒慢路径。
 
 - **入队**：`enqueueNode` 先读取该池的 idle 位图（`schedAsyncIdle` / `schedBlockIdle`，覆盖前 64 个 worker）；存在空闲 worker 时优先选择空闲位，否则用原子票据 `schedSpin` 轮转。节点压入目标 worker 的侵入式无锁栈：`workerHead` 与节点 `nodeNext` 存 `(tag << 18) | (index + 1)`，低 18 位是 slab 槽索引，高 46 位是单调 tag；多生产者用 CAS 同时更新 tag，零额外分配且避免 ABA。
-- **工作窃取**：worker 优先弹自己的无锁栈；为空时按 `(selfIndex + 1) % count` 顺序 CAS 弹出同伴节点，一次窃取最多 `stealBatch = 4` 个节点（第一个直接执行，其余压入本地栈），窃取路径不获取同伴互斥量。
+- **批次与工作窃取**：每个 worker 有两个同样编码的栈头，生产者压入当前接收栈。只有 owner 切换接收栈：上一批耗尽后，从接收栈取一个节点，若仍有积压便切换，使后续入队不能持续盖住旧批。切换前已开始的入队仍可能落在旧栈；不承诺严格 FIFO。本地为空时按同伴顺序窃取，先试旧批再试接收栈；一次最多取四个节点，第一个直接执行，其余入本地接收栈。
 - **自旋/停放/唤醒**：所有队列为空时 worker 先有限自旋最多 `spinBeforePark = 64` 次检查队列与关闭标志，再进入停放慢路径；停放前在该 worker 互斥量下设置 `parked` 原子标志和 idle 位并再次检查队列，避免停放窗口丢任务。`enqueueNodeToWorker` 压栈后若观察到目标 `parked != 0`，才获取目标互斥量清除标志并 signal；关闭时 `wakeAllWorkers` 清除所有 worker 的停放/idle 状态并广播。
 - **池隔离**：async 池与 blocking 池各有独立 worker 数组、计数、队列与 idle 位图。`createNode`/`spawnNode` 在目标池计数为 0 时返回空；这保留了 FFI 失败注入语义（`runtime.task.runtimeCreate(2,0)`/`(0,1)` 仍返回有效调度器，线程创建失败时整体清理并返回空）。
 

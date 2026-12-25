@@ -60,6 +60,7 @@ EXPECTED_SYMBOLS=(
     runtime.fs.metadata
     runtime.fs.readAll
     runtime.fs.readDir
+    runtime.fs.readDirNames
     runtime.fs.readLink
     runtime.fs.removeDirAll
     runtime.fs.removeFile
@@ -86,6 +87,7 @@ EXPECTED_SYMBOLS=(
     runtime.io.fileTruncate
     runtime.io.fileWrite
     runtime.io.poll
+    runtime.io.pollWithScratch
     runtime.io.readStdin
     runtime.io.writeStderr
     runtime.io.writeStdout
@@ -205,7 +207,7 @@ else
     EXE_SUFFIX=""
 fi
 
-for suite in $SUITES; do
+for suite in $SUITES task_fairness_bench poll_pipe_bench; do
     echo "==> 编译并运行运行时测试: $suite"
     "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/$suite.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/$suite$EXE_SUFFIX"
     "$BUILD_DIR/$suite$EXE_SUFFIX"

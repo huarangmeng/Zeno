@@ -113,7 +113,13 @@
 
 `BufReader.tryWithCapacity` 和 `BufWriter.tryWithCapacity` 分配失败时返回 I/O 错误和原始流，调用方可以继续使用原始流或以较小容量重试。容量为零时按一字节处理。
 
-`BufWriter.tryIntoInner` 在排空缓冲区失败时返回错误和原适配器，调用方可用它继续写出剩余字节。成功时返回底层 writer，不调用其 `flush`。
+`BufWriter.drain()` 只把当前缓冲写给底层 writer，可继续使用同一个适配器；出错时仅保留未写出的后缀。`BufWriter.flush()` 还调用底层 `flush`：文件的 `flush` 等价于 `sync`，要求持久化。`tryIntoInner` 排空成功后交出底层 writer，不调用其 `flush`；排空失败则返回错误和原适配器。
+
+`JsonReader.intoInner()` 和 `JsonEventReader.intoInner()` 交回包含尚未解析后缀的缓冲 reader；读取一个完整值后，可继续读取同批预读的分隔空白和下一条记录。
+
+`runtime.io.pollWithScratch` 与 `poll` 返回相同就绪信息；前者接收与输入输出不重叠、至少每项一个 `U64` 的临时存储，可跨调用复用，不分配堆内存。原 `poll` 在 POSIX 超过 32 项时可分配临时存储。Windows 的同步管道仍通过定时探测等待；提供 scratch 时每次等待只在首轮查询句柄类型。
+
+`walkDir` 按当前目录保存已排序的名称和类型，产出条目时再构造路径。POSIX 直接使用目录记录中已知的类型，未知类型才调用 `lstat`；目录枚举不是原子快照，已被并发删除的条目仍可能出现在结果中。
 
 `BufReader.readLine` 返回 `IoError.LineTooLong` 时保留完整的已读前缀，调用方可以增大上限重试。输出可以是使用自定义分配器的 `String<A>`；输出无法扩容时，字符串保持不变，完整的行留在读缓冲区，可换一个输出重试。跨缓冲区的长行可能扩大内部存储；格式无效的 UTF-8 行仍会被消费。
 

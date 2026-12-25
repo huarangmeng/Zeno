@@ -647,6 +647,17 @@ void testFilesystem(const std::string &root) {
   zeno_runtime_fs_dir_list_free(&list);
   zeno_runtime_fs_dir_list_free(nullptr);
 
+  assert(zeno_runtime_fs_read_dir_names_parts(
+             reinterpret_cast<const uint8_t *>(entriesDirectory.data()),
+             entriesDirectory.size(), &list) == ZENO_RUNTIME_HOST_OK);
+  assert(list.count == 6);
+  for (size_t i = 0; i < list.count; ++i) {
+    assert(textOf(list.entries[i].name) == expectedNames[i]);
+    assert(list.entries[i].kind == expectedKinds[i]);
+    assert(list.entries[i].path.data == nullptr && list.entries[i].path.length == 0);
+  }
+  zeno_runtime_fs_dir_list_free(&list);
+
   const std::string entriesWithSlash = entriesDirectory + "/";
   assert(zeno_runtime_fs_read_dir(byteView(entriesWithSlash), &list) ==
          ZENO_RUNTIME_HOST_OK);

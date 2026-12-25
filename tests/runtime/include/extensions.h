@@ -52,6 +52,12 @@ ZENO_RUNTIME_API int32_t zeno_runtime_io_poll(
     zeno_runtime_poll_item *items, size_t count, uint64_t timeout_nanos, size_t *out_ready)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.poll");
 
+/* Non-overlapping caller storage: one uint64_t per item, reusable across waits. */
+ZENO_RUNTIME_API int32_t zeno_runtime_io_poll_with_scratch(
+    zeno_runtime_poll_item *items, size_t count, uint64_t timeout_nanos,
+    uint64_t *scratch, size_t scratch_count, size_t *out_ready)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.pollWithScratch");
+
 typedef struct zeno_runtime_file_stat {
   uint32_t kind;
   uint32_t mode;
