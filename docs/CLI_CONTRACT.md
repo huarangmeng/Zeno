@@ -160,6 +160,8 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 对当前包公开类型的固有方法，结果还提供 `receiverImportPath`：例如 `alloc.vec.Vec.tryPush` 的接收者可通过 `use alloc.vec.Vec` 导入。此路径来自解析后的实现目标；接口实现、无可导入目标或非方法项不提供该字段。
 
+解析到的函数和方法附带声明签名 `signature`。当直接依赖已发布为仅含产物的 `.zpkg` 时，按当前目标和编译器身份读取接口摘要；不用还原生产者源码，临时接口计算不会写入用户查询缓存。
+
 ## 3. 输出流与诊断 JSON Lines 契约
 
 诊断的 `suggestions[]` 给出可复查的下一步。当前建议为 `applicability: "needs_review"`，`reason` 引用本次错误，`evidence` 先列主位置再列相关标签的位置，`action` 描述要检查的操作，`edits: []` 表示没有可自动应用的替换。没有相应建议时返回空数组。未解析的裸函数调用可在标签中列出根包内全部同名公开函数，不自动选择导入。

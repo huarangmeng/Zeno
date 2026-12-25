@@ -1,12 +1,20 @@
 use alloc.json.JsonTextWriter
 use std.io.println
+use std.temp.TempDir
+use zeno.cache.packageArtifact.clonePackageArtifact
 use zeno.ast.Visibility
-use zeno.cli.options.{CliOptions, usageError}
+use zeno.cli.options.{CliOptions, cloneCliOptions, usageError}
 use zeno.cli.tomlHelpers.appendDiagnosticsJson
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use zeno.driver.buildState.resolveCacheLayoutForOptions
 use zeno.driver.dependencyGraph.{PackageGraph, pathJoin}
-use zeno.hir.{ResolvedPackage, ResolvedSymbolKind, SymbolId, noSymbol}
+use zeno.hir.{ResolvedPackage, ResolvedSymbolKind, SymbolId, noSymbol, defaultSemaOptions}
+use zeno.driver.packageBuild.prepareUpstreamPackageArtifacts
+use zeno.scheduler.BuildScheduler
+use zeno.toolchain.{installedRoot, preferInstalledPackages}
+use zeno.sema.prepareDeclarations
+use zeno.sema.state.SemaState
+use zeno.sema.signatures.functionSignature
 use zeno.manifest.parseManifestFile
 use zeno.resolve.resolvePackage
 use zeno.sema.canonicalSummary.symbolKindText
@@ -18,7 +26,7 @@ fun importSpelling(qualified: Text, identity: Text, alias: Text) -> String {
     return move result
 }
 
-fun appendEntries(mut out: JsonTextWriter, package: ResolvedPackage, command: Text, query: Text,
+fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPackage, command: Text, query: Text,
     graph: PackageGraph, deps: Bool, mut indexed: Vec<String>, mut missing: Vec<String>) {
     // Resolve membership once per module. A transitive package may be loaded
     // for name resolution without being a declared import of the root.
@@ -89,6 +97,12 @@ fun appendEntries(mut out: JsonTextWriter, package: ResolvedPackage, command: Te
         out.putString("symbol", symbol.qualifiedName.view())
         out.putString("kind", symbolKindText(symbol.kind).view())
         out.putString("module", source.modulePath.view())
+        if symbol.kind == .Function || symbol.kind == .Method {
+            let id = state.symbolFnAt(symbol.id)
+            if (id as USize) < state.hir.functionCount() {
+                out.putString("signature", functionSignature(state, state.hir.function(id)).view())
+            }
+        }
         if deps { out.putString("package", symbol.packageName.view()) }
         // Members are accessed through their owner. Only top-level declarations
         // have a directly usable declaration import.
@@ -136,10 +150,42 @@ pub fun runDiscoveryCommand(command: Text, options: CliOptions) -> I32 {
             request.cacheDir = String.from(layout.queryRoot.view())
             request.enableSummaryCache = request.cacheDir.len() > 0
             request.readOnlySummaryCache = true
+            var needsArtifacts = preferInstalledPackages() && installedRoot(options.programPath.view()).len() > 0
+            for i in 0..request.packageGraph.packages.len() {
+                if request.packageGraph.packages.at(i).root.view().endsWith(".zpkg") { needsArtifacts = true }
+            }
+            var artifactOk = true
+            var scratch: Option<TempDir> = None
+            if needsArtifacts {
+                // The upstream planner may need to derive a builtin interface
+                // before it can validate a source-free package. Keep any such
+                // cache writes outside the project and the user's query cache.
+                match TempDir.create("zeno-discovery") {
+                    Ok(temp) => {
+                        var isolated = cloneCliOptions(options)
+                        isolated.cacheDir = String.from(temp.path())
+                        let privateLayout = resolveCacheLayoutForOptions(isolated)
+                        let scheduler = BuildScheduler.new(options.jobs)
+                        var upstream = prepareUpstreamPackageArtifacts(scheduler.share(), "check", isolated,
+                            request, request.manifest, false, privateLayout)
+                        artifactOk = upstream.ok
+                        if !artifactOk { diagnostics.append(move upstream.diagnostics) }
+                        for j in 0..upstream.artifacts.len() {
+                            request.preloadedArtifacts.push(clonePackageArtifact(upstream.artifacts.at(j)))
+                        }
+                        scratch = Some(move temp)
+                    }
+                    Err(_) => { artifactOk = false }
+                }
+            }
             var resolved = resolvePackage(request)
-            ok = resolved.hasPackage && !hasErrorDiagnostic(resolved.diagnostics)
+            ok = artifactOk && resolved.hasPackage && !hasErrorDiagnostic(resolved.diagnostics)
             if ok {
-                appendEntries(mut out, resolved.package, command, options.secondaryInput.view(),
+                var semaOptions = defaultSemaOptions()
+                semaOptions.checkOnly = true
+                semaOptions.profile = resolved.package.rootManifest.target.profile
+                let state = prepareDeclarations(mut resolved.package, semaOptions)
+                appendEntries(mut out, state, resolved.package, command, options.secondaryInput.view(),
                     request.packageGraph, options.discoveryDeps, mut indexed, mut missing)
             } else if options.discoveryDeps {
                 for i in 0..request.manifest.dependencies.len() {
@@ -149,7 +195,8 @@ pub fun runDiscoveryCommand(command: Text, options: CliOptions) -> I32 {
             if resolved.package.files.len() > 0 {
                 files = move resolved.package.files
             }
-            diagnostics = move resolved.diagnostics
+            diagnostics.append(move resolved.diagnostics)
+            let _ = move scratch
         }
         None => {
             // Graph validation can fail before a request is available. Report

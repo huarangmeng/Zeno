@@ -1,5 +1,6 @@
 """Integration test for publishing and consuming third-party compiled packages."""
 import argparse
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -71,6 +72,14 @@ def verify(exe):
         # Every new instance must use HIR; the publisher ships no parser input.
         assert not list(vendor.rglob("*.zti"))
         assert not list(vendor.rglob("*.zn"))
+        search_cache = root / "discovery-cache"
+        query = json.loads(subprocess.check_output(
+            [exe, "search", app, "kit.lib", "--deps", "--cache-dir", search_cache], cwd=root))
+        assert query["coverage"]["status"] == "complete", query["coverage"]
+        assert any(row["importPath"] == "kit.lib.pair" and "pair<" in row["signature"]
+                   for row in query["items"]), query["items"]
+        assert not any(row["symbol"] == "kit.lib.helper" for row in query["items"])
+        assert not any(p.is_file() for p in search_cache.rglob("*"))
         subprocess.run([exe, "check", app, "--cache-dir", root / "check"], cwd=root, check=True)
         for release in (False, True):
             _, stats, binary = build(exe, app, root / ("release" if release else "dev"), release, False)
