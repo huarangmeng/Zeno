@@ -1,6 +1,6 @@
 # Zeno 语义查询与补丁预检：实现与验收提案
 
-本文保留语义查询与补丁预检的原始提案。系统目标与验收边界见 [Zeno AI 理解系统](docs/AI_UNDERSTANDING.md)，已发布的命令和字段见 [CLI 契约](docs/CLI_CONTRACT.md)。
+本文保留语义查询与补丁预检的原始提案。当前目标见 [AI 友好度总体设计](docs/AI_UNDERSTANDING.md)，查询和审查分别见[最小上下文](docs/ai/CONTEXT.md)与[补丁验收](docs/ai/REVIEW.md)。已发布的命令和字段见 [CLI 契约](docs/CLI_CONTRACT.md)。
 
 ## 1. 用户最终能做什么
 
