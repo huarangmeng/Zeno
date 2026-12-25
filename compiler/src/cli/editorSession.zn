@@ -1,0 +1,134 @@
+//! Dedicated, serial editor connection. Each request is rebuilt from saved
+//! inputs plus its own optional overlay; only file summaries survive a request.
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use std.buffered.BufReader
+use std.io.{println, stdin}
+use std.process.exit
+use std.sync.AtomicU32
+use std.thread.Thread
+use std.time.{Duration, Instant, sleep}
+use zeno.cli.contextCmd.editorContext
+use zeno.cli.options.{CliOptions, cloneCliOptions, usageError}
+use zeno.hir.SourceOverlay
+use zeno.resolve.fileSummary.{FileSummaryCache, emptyFileSummaryCache}
+use zeno.session.run.editorCheck
+
+fun textField(value: JsonValue, key: Text) -> Option<String> {
+    let obj = match value.asObject() { Some(o) => o, None => return None }
+    let index = match obj.indexOf(key) { Some(i) => i, None => return None }
+    match obj.at(index).asString() {
+        Some(s) => return Some(String.from(s))
+        None => return None
+    }
+}
+
+fun done(version: U64, status: I32, reason: Text) {
+    var out = JsonTextWriter.compact(96)
+    out.beginObject()
+    out.putString("event", "done")
+    out.putU64("version", version)
+    out.putI64("status", status as I64)
+    if reason.len() > 0 { out.putString("reason", reason) }
+    out.endObject()
+    println(out.finish().view())
+}
+
+fun respond(base: CliOptions, value: JsonValue, mut previous: U64, mut memo: FileSummaryCache) {
+    let obj = match value.asObject() { Some(o) => o, None => { done(0, 2, "invalid request")
+        return } }
+    let key = match obj.indexOf("version") { Some(i) => i, None => { done(0, 2, "missing version")
+        return } }
+    let version = match obj.at(key).asU64() { Some(v) => v, None => { done(0, 2, "invalid version")
+        return } }
+    if version == 0 || version < previous { done(version, 2, "stale version")
+        return }
+    if version - previous > 1 { memo = emptyFileSummaryCache() }
+    previous = version
+    let method = textField(value, "method").unwrapOr(String.empty())
+    var options = cloneCliOptions(base)
+    options.format = .Json
+    options.changed = true
+    var overlays = Vec::<SourceOverlay>.empty()
+    if obj.indexOf("text").isSome() || obj.indexOf("path").isSome() {
+        let path = match textField(value, "path") { Some(p) => move p, None => { done(version, 2, "missing overlay path")
+            return } }
+        let text = match textField(value, "text") { Some(s) => move s, None => { done(version, 2, "missing overlay text")
+            return } }
+        if path.len() == 0 { done(version, 2, "empty overlay path")
+            return }
+        options.hasOverlay = true
+        overlays.push(SourceOverlay { path: move path, text: move text })
+    }
+    if method.view() == "check" {
+        let code = editorCheck(options, move overlays, mut memo)
+        done(version, code, "")
+        return
+    }
+    if method.view() == "context" {
+        options.queryAt = textField(value, "at").unwrapOr(String.empty())
+        options.hasQueryAt = options.queryAt.len() > 0
+        options.queryFunction = textField(value, "function").unwrapOr(String.empty())
+        options.hasQueryFunction = options.queryFunction.len() > 0
+        options.queryHole = textField(value, "hole").unwrapOr(String.empty())
+        options.hasQueryHole = options.queryHole.len() > 0
+        let code = editorContext(options, move overlays, true, mut memo)
+        done(version, code, "")
+        return
+    }
+    done(version, 2, "unknown method")
+}
+
+fun watchIdle(state: Shared<AtomicU32>) -> USize {
+    var observed: U32 = 0
+    var since = Instant.now()
+    loop {
+        let mark = state.load()
+        if mark == 0 { break }
+        if mark != observed {
+            observed = mark
+            since = Instant.now()
+        } else if mark % 2 == 1 && since.elapsed().asSecs() >= 60 {
+            let (won, _) = state.compareExchange(mark, 0)
+            if won { exit(0) }
+        }
+        let _ = sleep(Duration.fromMillis(100))
+    }
+    return 0
+}
+
+pub fun runEditorSession(options: CliOptions) -> I32 {
+    if !options.hasInput || options.hasOverlay || options.hasEdits {
+        return usageError("editor-session requires a workspace; send overlays per request")
+    }
+    var reader = BufReader.new(stdin())
+    let state = Shared.new(AtomicU32.new(1))
+    let watched = state.clone()
+    let watcher = match Thread.spawn(|| [move watched] { watchIdle(watched) }) {
+        Ok(thread) => move thread
+        Err(_) => return usageError("cannot start session idle timer")
+    }
+    var memo = emptyFileSummaryCache()
+    var previous: U64 = 0
+    var count: U32 = 0
+    var status: I32 = 0
+    while count < 512 {
+        var line = String.empty()
+        match reader.readLine(mut line, 1024 * 1024) {
+            Ok(false) => break
+            Ok(true) => {}
+            Err(_) => { done(0, 2, "invalid or oversized frame")
+                status = 2
+                break }
+        }
+        count += 1
+        state.store(count * 2)
+        match parseJson(line.view()) {
+            Ok(value) => respond(options, value, mut previous, mut memo)
+            Err(_) => done(0, 2, "invalid JSON")
+        }
+        state.store(count * 2 + 1)
+    }
+    state.store(0)
+    let _ = (move watcher).join()
+    return status
+}
