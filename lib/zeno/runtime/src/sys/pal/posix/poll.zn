@@ -1,0 +1,150 @@
+//! POSIX 多路就绪等待后端（`poll`，`PollBackend`）。
+@!Os(Darwin, Linux)
+
+use core.ffi.CPointer
+use core.raw.{addressOfMut, isNull, nullPtr, ptrAdd, ptrCast, ptrReadMut, ptrWrite, ptrWriteBytes}
+
+use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.PollBackend
+use runtime.sys.pal.posix.abi.pollTimeout
+use runtime.sys.pal.posix.abiTypes.PosixPollFd
+use runtime.sys.status.{statusInvalidArgument, statusOk, statusSystemError, statusWouldBlock}
+use runtime.sys.types.RuntimePollItem
+
+const pollMaxTimeoutMs: U64 = 2147483647
+
+fun pollTimeoutMillis(timeoutNanos: U64) -> I32 {
+    if timeoutNanos == 18446744073709551615 {
+        return -1
+    }
+    let millis = (timeoutNanos +% 999999) / 1000000
+    if millis > pollMaxTimeoutMs {
+        return 2147483647
+    }
+    return I32.truncate(millis)
+}
+
+fun pollEventsToNative(events: U32) -> I16 {
+    var native: I32 = 0
+    if (events & 1u32) != 0 {
+        native |= 1 // POLLIN
+    }
+    if (events & 2u32) != 0 {
+        native |= 4 // POLLOUT
+    }
+    return I16.truncate(native)
+}
+
+fun pollEventsFromNative(revents: I16) -> U32 {
+    let native: I32 = revents as I32
+    var events: U32 = 0
+    if (native & 1) != 0 || (native & 16) != 0 {
+        events |= 1u32 // readable / hangup readable
+    }
+    if (native & 4) != 0 {
+        events |= 2u32 // writable
+    }
+    if (native & 8) != 0 || (native & 16) != 0 || (native & 32) != 0 {
+        events |= 4u32 // error / hangup / invalid
+    }
+    return events
+}
+
+pkg copy struct OsPoll {}
+
+impl PollBackend for OsPoll {
+    fun pollHandles(
+        items: CPointer<RuntimePollItem>,
+        count: USize,
+        timeoutNanos: U64,
+        outReady: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outReady) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<USize>(outReady, 0)
+        if count != 0 && isNull::<RuntimePollItem>(items) {
+            return statusInvalidArgument
+        }
+        if count > 18446744073709551615 / 8 {
+            return statusInvalidArgument
+        }
+        var stackBuf: Array<U64, 32> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        var heapStorage: CPointer<U8> = nullPtr::<U8>()
+        let native: CPointer<PosixPollFd> = if count == 0 {
+            nullPtr::<PosixPollFd>()
+        } else if count <= 32 {
+            trust {
+                ptrCast::<Array<U64, 32>, PosixPollFd>(addressOfMut::<Array<U64, 32>>(mut stackBuf))
+            }
+        } else {
+            heapStorage = allocBytes(count * 8)
+            if isNull::<U8>(heapStorage) {
+                return statusSystemError
+            }
+            ptrWriteBytes(heapStorage, 0, count * 8)
+            trust { ptrCast::<U8, PosixPollFd>(heapStorage) }
+        }
+        var index: USize = 0
+        while index < count {
+            let item = ptrReadMut::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index))
+            if isNull::<U8>(item.handle) {
+                if !isNull::<U8>(heapStorage) {
+                    freeBytes(heapStorage)
+                }
+                return statusInvalidArgument
+            }
+            let handleValue = ptrReadMut::<U64>(ptrCast::<U8, U64>(item.handle))
+            if handleValue == 0 || handleValue > 2147483648 {
+                if !isNull::<U8>(heapStorage) {
+                    freeBytes(heapStorage)
+                }
+                return statusInvalidArgument
+            }
+            let fd: I32 = I32.truncate(handleValue -% 1)
+            trust {
+                ptrWrite::<PosixPollFd>(
+                    ptrAdd::<PosixPollFd>(native, index),
+                    PosixPollFd {
+                        fd: fd,
+                        events: pollEventsToNative(item.events),
+                        revents: 0,
+                    },
+                )
+            }
+            index += 1
+        }
+        let timeoutMs = pollTimeoutMillis(timeoutNanos)
+        let ready: I32 = pollTimeout(native, count, timeoutMs)
+        if ready < 0 {
+            let error = lastError()
+            if !isNull::<U8>(heapStorage) {
+                freeBytes(heapStorage)
+            }
+            if isInterruptedError(error) {
+                return statusWouldBlock
+            }
+            return statusFromError(error)
+        }
+        index = 0
+        while index < count {
+            let entry = ptrReadMut::<PosixPollFd>(ptrAdd::<PosixPollFd>(native, index))
+            let item = ptrReadMut::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index))
+            ptrWrite::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index), RuntimePollItem {
+                handle: item.handle,
+                events: item.events,
+                revents: pollEventsFromNative(entry.revents),
+            })
+            index += 1
+        }
+        if !isNull::<U8>(heapStorage) {
+            freeBytes(heapStorage)
+        }
+        ptrWrite::<USize>(outReady, USize.truncate(ready))
+        return statusOk
+    }
+}

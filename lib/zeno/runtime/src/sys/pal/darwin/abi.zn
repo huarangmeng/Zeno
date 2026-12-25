@@ -1,0 +1,415 @@
+//! Darwin POSIX ABI 差异实现（`PosixAbi` 契约）。
+@!Os(Darwin)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, isNull, nullPtr, ptrAdd, ptrAsConst, ptrCast, ptrReadMut, ptrWrite, ptrWriteBytes,
+}
+
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.SyncDeadline
+use runtime.sys.pal.posix.abiContract.PosixAbi
+use runtime.sys.pal.posix.abiTypes.{PosixIntPair, PosixPollFd, PosixSignalSet, PosixTimespec}
+use runtime.sys.status.{
+    statusAlreadyExists, statusClosed, statusInterrupted, statusInvalidArgument, statusInvalidUtf8,
+    statusNotFound, statusOk, statusOutOfMemory, statusPermissionDenied, statusSystemError,
+    statusWouldBlock,
+}
+use runtime.sys.types.{RuntimeBytes, RuntimeHostBuffer}
+use runtime.sys.util.{cStringLength, copyToHostBuffer, validateUtf8Text, zeroHostBuffer}
+
+const maxTimeSeconds: U64 = 9223372036854775807
+const condvarStorageSize: USize = 64
+const signalPipe: I32 = 13
+const posixFSetNoSigpipe: I32 = 73
+
+const syncOk: I32 = 0
+const syncResourceUnavailable: I32 = 2
+const syncBusy: I32 = 3
+const syncTimeout: I32 = 4
+const syncNotOwner: I32 = 5
+const syncSystemError: I32 = 6
+
+@Export("__error")
+trust extern "C" fun cErrnoLocation() -> CPointer<I32>
+
+@Export("clock_gettime")
+trust extern "C" fun cClockGettime(clockId: I32, outTime: CPointer<PosixTimespec>) -> I32
+
+@Export("pthread_cond_init")
+trust extern "C" fun cPthreadCondInit(cond: CPointer<U8>, attributes: CPointer<U8>) -> I32
+
+@Export("pthread_cond_timedwait_relative_np")
+trust extern "C" fun cPthreadCondTimedwaitRelative(
+    cond: CPointer<U8>,
+    mutex: CPointer<U8>,
+    interval: CPointer<PosixTimespec>,
+) -> I32
+
+// On Darwin arm64, open's variadic mode is passed on the stack.
+@Export("open")
+trust extern "C" fun cOpenDarwin(
+    path: CPointer<U8>, flags: I32,
+    pad0: I32, pad1: I32, pad2: I32, pad3: I32, pad4: I32, pad5: I32,
+    mode: I32,
+) -> I32
+
+@Export("fcntl")
+trust extern "C" fun cFcntlDarwin(
+    fd: I32,
+    command: I32,
+    pad0: I32, pad1: I32, pad2: I32, pad3: I32, pad4: I32, pad5: I32,
+    argument: I32,
+) -> I32
+
+@Export("sigpending")
+trust extern "C" fun cSigPending(set: CPointer<PosixSignalSet>) -> I32
+
+@Export("sigismember")
+trust extern "C" fun cSigIsMember(set: CConstPointer<PosixSignalSet>, signal: I32) -> I32
+
+@Export("sigwait")
+trust extern "C" fun cSigWait(set: CConstPointer<PosixSignalSet>, signal: CPointer<I32>) -> I32
+
+@Export("poll")
+trust extern "C" fun cPollDarwin(fds: CPointer<PosixPollFd>, count: U32, timeout: I32) -> I32
+
+@Export("_NSGetExecutablePath")
+trust extern "C" fun cGetExecutablePath(buffer: CPointer<U8>, size: CPointer<U32>) -> I32
+
+// Match the Darwin SDK's realpath binding, including its NULL output buffer
+// and current-directory handling. The legacy symbol can hang on relative paths.
+@Export("realpath$DARWIN_EXTSN")
+trust extern "C" fun cRealpathDarwin(path: CPointer<U8>, resolved: CPointer<U8>) -> CPointer<U8>
+
+@Export("renamex_np")
+trust extern "C" fun cRenameNoReplace(
+    oldPath: CPointer<U8>,
+    newPath: CPointer<U8>,
+    flags: U32,
+) -> I32
+
+@Export("fcopyfile")
+trust extern "C" fun cFcopyfile(fromFd: I32, toFd: I32, state: CPointer<U8>, flags: U32) -> I32
+
+// Darwin before macOS 27 has no pipe2. Serialize Zeno launches across
+// pipe creation, FD_CLOEXEC setup and fork. Foreign launchers do not use this lock.
+static darwinLaunchLock: U32 = 0
+
+@Export("os_unfair_lock_lock")
+trust extern "C" fun cLockLaunch(lock: CPointer<U32>)
+
+@Export("os_unfair_lock_unlock")
+trust extern "C" fun cUnlockLaunch(lock: CPointer<U32>)
+
+@Export("pipe")
+trust extern "C" fun cPipeDarwin(fds: CPointer<PosixIntPair>) -> I32
+
+fun currentErrno() -> I32 {
+    return trust {
+        let slot = cErrnoLocation()
+        if isNull::<I32>(slot) {
+            return 0
+        }
+        return ptrReadMut::<I32>(slot)
+    }
+}
+
+fun readWaitClock() -> Option<PosixTimespec> {
+    return trust {
+        var now = PosixTimespec { seconds: 0, nanos: 0 }
+        let status = cClockGettime(6, addressOfMut::<PosixTimespec>(mut now))
+        if status != 0 || now.seconds > maxTimeSeconds || now.nanos >= 1000000000 {
+            return None
+        }
+        return Some(now)
+    }
+}
+
+fun mapMutexStatus(error: I32) -> I32 {
+    if error == 0 {
+        return syncOk
+    }
+    if error == 16 || error == 11 || error == 35 {
+        return syncBusy
+    }
+    if error == 1 {
+        return syncNotOwner
+    }
+    return syncSystemError
+}
+
+pkg copy struct OsAbi {}
+
+impl PosixAbi for OsAbi {
+    fun errnoLocation() -> CPointer<I32> {
+        return trust { cErrnoLocation() }
+    }
+
+    fun statusFromErrno(error: I32) -> I32 {
+        if error == 35 { // EAGAIN / EWOULDBLOCK
+            return statusWouldBlock
+        }
+        if error == 2 {
+            return statusNotFound
+        }
+        if error == 13 || error == 1 {
+            return statusPermissionDenied
+        }
+        if error == 17 || error == 66 {
+            return statusAlreadyExists
+        }
+        if error == 92 {
+            return statusInvalidUtf8
+        }
+        if error == 4 {
+            return statusInterrupted
+        }
+        if error == 9 {
+            return statusClosed
+        }
+        if error == 12 {
+            return statusOutOfMemory
+        }
+        if error == 22 {
+            return statusInvalidArgument
+        }
+        return statusSystemError
+    }
+
+    fun mmapAnonymousPrivate() -> I32 {
+        return 0x1002
+    }
+
+    fun monotonicClockId() -> I32 {
+        return 6
+    }
+
+    fun errorCheckMutexType() -> I32 {
+        return 1
+    }
+
+    fun initCondStorage(storage: CPointer<U8>) -> I32 {
+        return trust {
+            ptrWriteBytes(storage, 0, condvarStorageSize)
+            let error = cPthreadCondInit(storage, nullPtr::<U8>())
+            if error != 0 {
+                if error == 12 || error == 11 || error == 35 {
+                    return syncResourceUnavailable
+                }
+                return syncSystemError
+            }
+            return syncOk
+        }
+    }
+
+    fun condTimedWait(
+        condvar: CPointer<U8>,
+        mutex: CPointer<U8>,
+        deadline: SyncDeadline,
+    ) -> I32 {
+        let now = match readWaitClock() {
+            Some(value) => value
+            None => return syncSystemError
+        }
+        var interval = PosixTimespec { seconds: 0, nanos: 0 }
+        if !(now.seconds > deadline.first ||
+            (now.seconds == deadline.first && now.nanos >= deadline.second)) {
+            let seconds = deadline.first - now.seconds
+            if deadline.second < now.nanos {
+                interval = PosixTimespec {
+                    seconds: seconds - 1,
+                    nanos: 1000000000 - now.nanos + deadline.second,
+                }
+            } else {
+                interval = PosixTimespec {
+                    seconds: seconds,
+                    nanos: deadline.second - now.nanos,
+                }
+            }
+        }
+        let error: I32 = trust {
+            cPthreadCondTimedwaitRelative(condvar, mutex, addressOfMut::<PosixTimespec>(mut interval))
+        }
+        if error == 60 || error == 110 {
+            return syncTimeout
+        }
+        return mapMutexStatus(error)
+    }
+
+    fun openCloexec() -> I32 {
+        return 0x01000000
+    }
+
+    fun openCreate() -> I32 {
+        return 0x200
+    }
+
+    fun openTruncate() -> I32 {
+        return 0x400
+    }
+
+    fun openAppend() -> I32 {
+        return 0x8
+    }
+
+    fun openExclusive() -> I32 {
+        return 0x800
+    }
+
+    fun openPrivate(path: CPointer<U8>, flags: I32, mode: I32) -> I32 {
+        return trust { cOpenDarwin(path, flags | 0x01000000, 0, 0, 0, 0, 0, 0, mode) }
+    }
+
+    fun signalBlock() -> I32 {
+        return 1
+    }
+
+    fun signalSetMask() -> I32 {
+        return 3
+    }
+
+    fun discardWriteSigpipe(set: CConstPointer<PosixSignalSet>, pending: CPointer<PosixSignalSet>) {
+        // A process that ignores SIGPIPE may have no signal to consume.
+        trust {
+            if cSigPending(pending) == 0 && cSigIsMember(ptrAsConst::<PosixSignalSet>(pending), signalPipe) == 1 {
+                var signal: I32 = 0
+                while cSigWait(set, addressOfMut::<I32>(mut signal)) == 4 {}
+            }
+        }
+    }
+
+    fun markFdNoSigpipe(fd: I32) -> I32 {
+        let rc: I32 = trust { cFcntlDarwin(fd, posixFSetNoSigpipe, 0, 0, 0, 0, 0, 0, 1) }
+        if rc == 0 {
+            return 1
+        }
+        return 0
+    }
+
+    fun pollTimeout(fds: CPointer<PosixPollFd>, count: USize, timeoutMilliseconds: I32) -> I32 {
+        return trust { cPollDarwin(fds, U32.truncate(count), timeoutMilliseconds) }
+    }
+
+    fun executablePath(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+        if isNull::<RuntimeHostBuffer>(outPath) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<RuntimeHostBuffer>(outPath, zeroHostBuffer())
+        var capacity: U32 = 4096
+        var buffer = allocBytes(USize.truncate(capacity))
+        if isNull::<U8>(buffer) {
+            return statusOutOfMemory
+        }
+        var rc: I32 = trust { cGetExecutablePath(buffer, addressOfMut::<U32>(mut capacity)) }
+        if rc != 0 {
+            let required = capacity
+            freeBytes(buffer)
+            if required == 0 || required > 1048576u32 {
+                return statusSystemError
+            }
+            capacity = required + 1
+            buffer = allocBytes(USize.truncate(capacity))
+            if isNull::<U8>(buffer) {
+                return statusOutOfMemory
+            }
+            rc = trust { cGetExecutablePath(buffer, addressOfMut::<U32>(mut capacity)) }
+        }
+        if rc != 0 {
+            freeBytes(buffer)
+            return statusSystemError
+        }
+        let length = cStringLength(ptrAsConst::<U8>(buffer))
+        let view = RuntimeBytes { data: ptrAsConst::<U8>(buffer), length: length }
+        var status = validateUtf8Text(view)
+        if status == statusOk {
+            status = copyToHostBuffer(view.data, view.length, outPath)
+        }
+        freeBytes(buffer)
+        return status
+    }
+
+    fun realpath(path: CPointer<U8>, resolved: CPointer<U8>) -> CPointer<U8> {
+        return trust { cRealpathDarwin(path, resolved) }
+    }
+
+    fun direntNameOffset() -> USize {
+        return 21
+    }
+
+    fun readModeFromStat(buffer: CPointer<U8>) -> U32 {
+        let slot: CPointer<U16> = ptrCast::<U8, U16>(ptrAdd::<U8>(buffer, 4))
+        let value: U16 = ptrReadMut::<U16>(slot)
+        return value as U32
+    }
+
+    fun readSizeFromStat(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 96)))
+    }
+
+    fun readMtimeFromStat(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 48)))
+    }
+
+    fun statUid(buffer: CPointer<U8>) -> U32 {
+        return ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrAdd::<U8>(buffer, 16)))
+    }
+
+    fun statGid(buffer: CPointer<U8>) -> U32 {
+        return ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrAdd::<U8>(buffer, 20)))
+    }
+
+    fun statNlink(buffer: CPointer<U8>) -> U32 {
+        return U32.truncate(ptrReadMut::<U16>(ptrCast::<U8, U16>(ptrAdd::<U8>(buffer, 6))))
+    }
+
+    fun statAtime(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 32)))
+    }
+
+    fun statCtime(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 64)))
+    }
+
+    fun statBirthTime(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 80)))
+    }
+
+    fun renameNoReplaceRaw(fromPath: CPointer<U8>, toPath: CPointer<U8>) -> I32 {
+        return trust { cRenameNoReplace(fromPath, toPath, 4u32) }
+    }
+
+    fun tryFastCopyFds(srcFd: I32, dstFd: I32) -> I32 {
+        // COPYFILE_DATA = (1 << 3) = 8; uses APFS cloning / kernel copy when available.
+        let rc: I32 = trust { cFcopyfile(srcFd, dstFd, nullPtr::<U8>(), 8u32) }
+        if rc == 0 {
+            return statusOk
+        }
+        let error = currentErrno()
+        // Fall back to user-space loop for non-regular descriptors or cross-device quirks.
+        if error == 45 || error == 22 || error == 18 {
+            return -1
+        }
+        return OsAbi.statusFromErrno(error)
+    }
+
+    fun lockLaunch() {
+        trust { cLockLaunch(addressOfMut::<U32>(mut darwinLaunchLock)) }
+    }
+
+    fun unlockLaunch() {
+        trust { cUnlockLaunch(addressOfMut::<U32>(mut darwinLaunchLock)) }
+    }
+
+    fun openPipe(fds: CPointer<PosixIntPair>) -> I32 {
+        return trust { cPipeDarwin(fds) }
+    }
+
+    fun applyCloseOnExec(fd: I32) -> I32 {
+        return trust { cFcntlDarwin(fd, 2, 0, 0, 0, 0, 0, 0, 1) }
+    }
+
+    fun duplicatePipeEnd(fd: I32) -> I32 {
+        return trust { cFcntlDarwin(fd, 67, 0, 0, 0, 0, 0, 0, 3) } // F_DUPFD_CLOEXEC
+    }
+}

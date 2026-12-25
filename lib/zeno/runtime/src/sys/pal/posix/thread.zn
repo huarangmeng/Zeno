@@ -1,0 +1,336 @@
+//! POSIX 线程与 TLS 后端（`pthread`，`ThreadBackend`）。
+@!Os(Darwin, Linux)
+
+use core.ffi.{CFunction, CPointer}
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, atomicStoreU64, isNull, nullPtr,
+    ptrAddr, ptrAsConst, ptrCast, ptrWrite,
+}
+
+use runtime.sys.pal.contract.ThreadBackend
+
+const threadOk: I32 = 0
+const threadInvalidArgument: I32 = 1
+const threadResourceUnavailable: I32 = 2
+const threadNotJoinable: I32 = 3
+const threadSelfJoin: I32 = 4
+const threadSystemError: I32 = 5
+
+@Layout(C)
+copy struct PosixThreadAttr {
+    words0: U64
+    words1: U64
+    words2: U64
+    words3: U64
+    words4: U64
+    words5: U64
+    words6: U64
+    words7: U64
+    words8: U64
+    words9: U64
+    words10: U64
+    words11: U64
+    words12: U64
+    words13: U64
+    words14: U64
+    words15: U64
+}
+
+// 16 MiB virtual stack (demand-paged by the OS) so secondary worker threads
+// on Darwin do not hit the 512 KiB default stack limit on deep recursion.
+const posixWorkerStackBytes: USize = 16777216
+const taskTlsFailed: U64 = 18446744073709551615
+
+static posixTaskTlsState: U64 = 0
+
+@Export("pthread_attr_init")
+trust extern "C" fun cThreadAttrInit(attr: CPointer<U8>) -> I32
+
+@Export("pthread_attr_setstacksize")
+trust extern "C" fun cThreadAttrSetStackSize(attr: CPointer<U8>, stackSize: USize) -> I32
+
+@Export("pthread_attr_destroy")
+trust extern "C" fun cThreadAttrDestroy(attr: CPointer<U8>) -> I32
+
+@Export("pthread_create")
+trust extern "C" fun cThreadCreate(
+    thread: CPointer<U64>,
+    attr: CPointer<U8>,
+    startRoutine: CPointer<U8>,
+    arg: CPointer<U8>,
+) -> I32
+
+@Export("pthread_join")
+trust extern "C" fun cThreadJoin(thread: U64, retval: CPointer<CPointer<U8>>) -> I32
+
+@Export("pthread_detach")
+trust extern "C" fun cThreadDetach(thread: U64) -> I32
+
+@Export("pthread_self")
+trust extern "C" fun cThreadSelf() -> U64
+
+@Export("pthread_key_create")
+trust extern "C" fun cThreadKeyCreate(key: CPointer<U64>, destructor: CPointer<U8>) -> I32
+
+@Export("pthread_getspecific")
+trust extern "C" fun cThreadGetSpecific(key: U64) -> CPointer<U8>
+
+@Export("pthread_setspecific")
+trust extern "C" fun cThreadSetSpecific(key: U64, value: CPointer<U8>) -> I32
+
+@Export("pthread_key_delete")
+trust extern "C" fun cThreadKeyDelete(key: U64) -> I32
+
+@Export("sched_yield")
+trust extern "C" fun cSchedYield() -> I32
+
+fun posixCreateWithLargeStack(
+    thread: CPointer<U64>,
+    entryPointer: CPointer<U8>,
+    context: CPointer<U8>,
+) -> I32 {
+    return trust {
+        var attr = PosixThreadAttr {
+            words0: 0, words1: 0, words2: 0, words3: 0,
+            words4: 0, words5: 0, words6: 0, words7: 0,
+            words8: 0, words9: 0, words10: 0, words11: 0,
+            words12: 0, words13: 0, words14: 0, words15: 0,
+        }
+        let attrPtr = ptrCast::<PosixThreadAttr, U8>(addressOfMut::<PosixThreadAttr>(mut attr))
+        let initErr = cThreadAttrInit(attrPtr)
+        if initErr == 0 {
+            let stackErr = cThreadAttrSetStackSize(attrPtr, posixWorkerStackBytes)
+            let createErr = if stackErr == 0 {
+                cThreadCreate(thread, attrPtr, entryPointer, context)
+            } else {
+                cThreadCreate(thread, nullPtr::<U8>(), entryPointer, context)
+            }
+            let _ = cThreadAttrDestroy(attrPtr)
+            return createErr
+        }
+        return cThreadCreate(thread, nullPtr::<U8>(), entryPointer, context)
+    }
+}
+
+fun threadCreateStatus(error: I32) -> I32 {
+    if error == 0 {
+        return threadOk
+    }
+    if error == 12 || error == 11 || error == 35 {
+        return threadResourceUnavailable
+    }
+    return threadSystemError
+}
+
+fun threadJoinStatus(error: I32) -> I32 {
+    if error == 0 {
+        return threadOk
+    }
+    if error == 11 || error == 35 {
+        return threadSelfJoin
+    }
+    if error == 22 || error == 3 {
+        return threadNotJoinable
+    }
+    return threadSystemError
+}
+
+fun ensurePosixTaskTlsKey() -> U64 {
+    let statePtr = addressOfMut::<U64>(mut posixTaskTlsState)
+    while true {
+        let current = atomicLoadU64(ptrAsConst(statePtr))
+        if current != 0 && current != 1 && current != taskTlsFailed {
+            return current - 2
+        }
+        if current == taskTlsFailed {
+            return taskTlsFailed
+        }
+        if current == 0 {
+            let exchange = atomicCompareExchangeU64(statePtr, 0, 1)
+            if exchange.0 {
+                var key: U64 = 0
+                let error: I32 = trust {
+                    cThreadKeyCreate(addressOfMut::<U64>(mut key), nullPtr::<U8>())
+                }
+                if error != 0 {
+                    atomicStoreU64(statePtr, taskTlsFailed)
+                    return taskTlsFailed
+                }
+                atomicStoreU64(statePtr, key + 2)
+                return key
+            }
+        }
+    }
+    return taskTlsFailed
+}
+
+pkg copy struct OsThread {}
+
+impl ThreadBackend for OsThread {
+    fun currentThreadIdentity() -> U64 {
+        return trust { cThreadSelf() }
+    }
+
+    fun spawnUnit(
+        entry: CFunction<fun(CPointer<U8>) -> Unit>,
+        context: CPointer<U8>,
+        outThread: CPointer<U64>,
+    ) -> I32 {
+        if isNull::<U64>(outThread) {
+            return threadInvalidArgument
+        }
+        ptrWrite::<U64>(outThread, 0)
+        let entryPointer = entry as CPointer<U8>
+        if isNull::<U8>(entryPointer) {
+            return threadInvalidArgument
+        }
+        var threadId: U64 = 0
+        let error: I32 = posixCreateWithLargeStack(
+            addressOfMut::<U64>(mut threadId),
+            entryPointer,
+            context,
+        )
+        if error != 0 {
+            return threadCreateStatus(error)
+        }
+        ptrWrite::<U64>(outThread, threadId)
+        return threadOk
+    }
+
+    fun spawnTask(
+        entry: CFunction<fun(CPointer<U8>) -> I32>,
+        context: CPointer<U8>,
+        outThread: CPointer<U64>,
+    ) -> I32 {
+        if isNull::<U64>(outThread) {
+            return threadInvalidArgument
+        }
+        ptrWrite::<U64>(outThread, 0)
+        let entryPointer = entry as CPointer<U8>
+        if isNull::<U8>(entryPointer) {
+            return threadInvalidArgument
+        }
+        var threadId: U64 = 0
+        let error: I32 = posixCreateWithLargeStack(
+            addressOfMut::<U64>(mut threadId),
+            entryPointer,
+            context,
+        )
+        if error != 0 {
+            return threadCreateStatus(error)
+        }
+        ptrWrite::<U64>(outThread, threadId)
+        return threadOk
+    }
+
+    fun join(thread: U64, outResult: CPointer<I32>) -> I32 {
+        if thread == 0 {
+            return threadNotJoinable
+        }
+        let selfId: U64 = trust { cThreadSelf() }
+        if thread == selfId {
+            return threadSelfJoin
+        }
+        var returnPointer: CPointer<U8> = nullPtr::<U8>()
+        let error: I32 = trust { cThreadJoin(thread, addressOfMut::<CPointer<U8>>(mut returnPointer)) }
+        if error != 0 {
+            return threadJoinStatus(error)
+        }
+        if !isNull::<I32>(outResult) {
+            let rawBits = ptrAddr::<U8>(returnPointer) as U64
+            ptrWrite::<I32>(outResult, I32.truncate(rawBits))
+        }
+        return threadOk
+    }
+
+    fun detach(thread: U64) -> I32 {
+        if thread == 0 {
+            return threadNotJoinable
+        }
+        let error: I32 = trust { cThreadDetach(thread) }
+        if error != 0 {
+            return threadJoinStatus(error)
+        }
+        return threadOk
+    }
+
+    fun detachSelf() -> I32 {
+        let selfId: U64 = trust { cThreadSelf() }
+        let error: I32 = trust { cThreadDetach(selfId) }
+        if error != 0 {
+            return threadSystemError
+        }
+        return threadOk
+    }
+
+    fun isCurrent(thread: U64) -> Bool {
+        if thread == 0 {
+            return false
+        }
+        let selfId: U64 = trust { cThreadSelf() }
+        return thread == selfId
+    }
+
+    fun setCurrentTaskPointer(task: CPointer<U8>) {
+        let key = ensurePosixTaskTlsKey()
+        if key != taskTlsFailed {
+            let _ = trust { cThreadSetSpecific(key, task) }
+        }
+    }
+
+    fun currentTaskPointer() -> CPointer<U8> {
+        let state = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut posixTaskTlsState)))
+        if state == 0 || state == 1 || state == taskTlsFailed {
+            return nullPtr::<U8>()
+        }
+        return trust { cThreadGetSpecific(state - 2) }
+    }
+
+    fun yieldThread() -> I32 {
+        let rc: I32 = trust { cSchedYield() }
+        if rc != 0 {
+            return threadSystemError
+        }
+        return threadOk
+    }
+
+    fun tlsCreate(outKey: CPointer<U64>) -> I32 {
+        if isNull::<U64>(outKey) {
+            return threadInvalidArgument
+        }
+        ptrWrite::<U64>(outKey, 0)
+        var key: U64 = 0
+        let error: I32 = trust { cThreadKeyCreate(addressOfMut::<U64>(mut key), nullPtr::<U8>()) }
+        if error != 0 {
+            return threadCreateStatus(error)
+        }
+        ptrWrite::<U64>(outKey, key)
+        return threadOk
+    }
+
+    fun tlsGet(key: U64) -> CPointer<U8> {
+        return trust { cThreadGetSpecific(key) }
+    }
+
+    fun tlsSet(key: U64, value: CPointer<U8>) -> I32 {
+        let error: I32 = trust { cThreadSetSpecific(key, value) }
+        if error != 0 {
+            if error == 22 {
+                return threadInvalidArgument
+            }
+            return threadSystemError
+        }
+        return threadOk
+    }
+
+    fun tlsDelete(key: U64) -> I32 {
+        let error: I32 = trust { cThreadKeyDelete(key) }
+        if error != 0 {
+            if error == 22 {
+                return threadInvalidArgument
+            }
+            return threadSystemError
+        }
+        return threadOk
+    }
+}

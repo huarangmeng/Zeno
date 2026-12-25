@@ -1,0 +1,557 @@
+//! Windows 同步原语后端（SRWLock / ConditionVariable / Semaphore，`SyncBackend`）。
+@!Os(Windows)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, atomicFetchAddU64, atomicFetchSubU64, atomicLoadU64, atomicStoreU64, isNull,
+    nullPtr, ptrAsConst, ptrByteAdd, ptrCast, ptrReadMut, ptrWrite, ptrWriteBytes,
+}
+
+use runtime.sys.error.lastError
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.{SyncBackend, SyncDeadline}
+
+const syncOk: I32 = 0
+const syncInvalidArgument: I32 = 1
+const syncResourceUnavailable: I32 = 2
+const syncBusy: I32 = 3
+const syncTimeout: I32 = 4
+const syncNotOwner: I32 = 5
+const syncSystemError: I32 = 6
+
+const mutexStorageSize: USize = 64
+const ownedMutexStorageSize: USize = 72
+const condvarStorageSize: USize = 64
+const rwlockStorageSize: USize = 16
+const semaphoreNativeSize: USize = 64
+const windowsOwnerOffset: ISize = 16
+const windowsWaitersOffset: ISize = 16
+
+@Export("InitializeSRWLock")
+trust extern "C" fun cInitializeSRWLock(lock: CPointer<U8>)
+
+@Export("AcquireSRWLockExclusive")
+trust extern "C" fun cAcquireSRWLockExclusive(lock: CPointer<U8>)
+
+@Export("ReleaseSRWLockExclusive")
+trust extern "C" fun cReleaseSRWLockExclusive(lock: CPointer<U8>)
+
+@Export("TryAcquireSRWLockExclusive")
+trust extern "C" fun cTryAcquireSRWLockExclusive(lock: CPointer<U8>) -> U8
+
+@Export("AcquireSRWLockShared")
+trust extern "C" fun cAcquireSRWLockShared(lock: CPointer<U8>)
+
+@Export("ReleaseSRWLockShared")
+trust extern "C" fun cReleaseSRWLockShared(lock: CPointer<U8>)
+
+@Export("TryAcquireSRWLockShared")
+trust extern "C" fun cTryAcquireSRWLockShared(lock: CPointer<U8>) -> U8
+
+@Export("InitializeConditionVariable")
+trust extern "C" fun cInitializeConditionVariable(cond: CPointer<U8>)
+
+@Export("SleepConditionVariableSRW")
+trust extern "C" fun cSleepConditionVariableSRW(
+    cond: CPointer<U8>,
+    lock: CPointer<U8>,
+    milliseconds: U32,
+    flags: U32,
+) -> I32
+
+@Export("WakeConditionVariable")
+trust extern "C" fun cWakeConditionVariable(cond: CPointer<U8>)
+
+@Export("WakeAllConditionVariable")
+trust extern "C" fun cWakeAllConditionVariable(cond: CPointer<U8>)
+
+@Export("GetCurrentThreadId")
+trust extern "C" fun cGetCurrentThreadId() -> U32
+
+@Export("GetTickCount64")
+trust extern "C" fun cGetTickCount64() -> U64
+
+@Export("CreateSemaphoreW")
+trust extern "C" fun cCreateSemaphoreW(
+    attributes: CPointer<U8>,
+    initial: I32,
+    maximum: I32,
+    name: CConstPointer<U16>,
+) -> CPointer<U8>
+
+@Export("ReleaseSemaphore")
+trust extern "C" fun cReleaseSemaphore(
+    semaphore: CPointer<U8>,
+    releaseCount: I32,
+    previousCount: CPointer<I32>,
+) -> I32
+
+@Export("WaitForSingleObject")
+trust extern "C" fun cWaitForSingleObject(handle: CPointer<U8>, milliseconds: U32) -> U32
+
+@Export("CloseHandle")
+trust extern "C" fun cSyncCloseHandle(handle: CPointer<U8>) -> I32
+
+// Windows 专属：供 windows/env.zn 懒初始化命令行参数时保护静态锁（零 POSIX 空桩）。
+pkg fun acquireArgInitLock(lock: CPointer<U8>) {
+    trust { cAcquireSRWLockExclusive(lock) }
+}
+
+pkg fun releaseArgInitLock(lock: CPointer<U8>) {
+    trust { cReleaseSRWLockExclusive(lock) }
+}
+
+fun windowsOwnerSlot(storage: CPointer<U8>) -> CPointer<U64> {
+    return ptrCast::<U8, U64>(ptrByteAdd(storage, windowsOwnerOffset))
+}
+
+fun windowsOwner(storage: CPointer<U8>) -> U64 {
+    // Contenders check for same-thread reentry before acquiring the SRW lock.
+    return atomicLoadU64(ptrAsConst(windowsOwnerSlot(storage)))
+}
+
+fun windowsWaitersSlot(storage: CPointer<U8>) -> CPointer<U64> {
+    return ptrCast::<U8, U64>(ptrByteAdd(storage, windowsWaitersOffset))
+}
+
+fun windowsSetOwner(storage: CPointer<U8>, owner: U32) {
+    atomicStoreU64(windowsOwnerSlot(storage), owner as U64)
+}
+
+fun windowsClearOwner(storage: CPointer<U8>) {
+    atomicStoreU64(windowsOwnerSlot(storage), 0)
+}
+
+fun windowsCurrentThreadId() -> U32 {
+    return trust { cGetCurrentThreadId() }
+}
+
+pkg copy struct OsSync {}
+
+impl SyncBackend for OsSync {
+    fun initMutexStorage(storage: CPointer<U8>) -> I32 {
+        ptrWriteBytes(storage, 0, mutexStorageSize)
+        trust { cInitializeSRWLock(storage) }
+        return syncOk
+    }
+
+    fun destroyMutexStorage(storage: CPointer<U8>) -> I32 {
+        let owner = windowsOwner(storage)
+        if owner != 0 {
+            return syncBusy
+        }
+        return syncOk
+    }
+
+    fun initCondStorage(storage: CPointer<U8>) -> I32 {
+        ptrWriteBytes(storage, 0, condvarStorageSize)
+        trust { cInitializeConditionVariable(storage) }
+        return syncOk
+    }
+
+    fun destroyCondStorage(storage: CPointer<U8>) -> I32 {
+        let waiters = atomicLoadU64(ptrAsConst(windowsWaitersSlot(storage)))
+        if waiters != 0 {
+            return syncBusy
+        }
+        return syncOk
+    }
+
+    fun createMutex(outMutex: CPointer<CPointer<U8>>) -> I32 {
+        if isNull::<CPointer<U8>>(outMutex) {
+            return syncInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outMutex, nullPtr::<U8>())
+        let storage = allocBytes(ownedMutexStorageSize)
+        if isNull::<U8>(storage) {
+            return syncResourceUnavailable
+        }
+        let initStatus = OsSync.initMutexStorage(storage)
+        if initStatus != syncOk {
+            freeBytes(storage)
+            return initStatus
+        }
+        ptrWrite::<CPointer<U8>>(outMutex, storage)
+        return syncOk
+    }
+
+    fun destroyMutex(mutex: CPointer<U8>) -> I32 {
+        if isNull::<U8>(mutex) {
+            return syncInvalidArgument
+        }
+        let status = OsSync.destroyMutexStorage(mutex)
+        if status != syncOk {
+            return status
+        }
+        freeBytes(mutex)
+        return syncOk
+    }
+
+    fun lockMutex(mutex: CPointer<U8>) -> I32 {
+        if isNull::<U8>(mutex) {
+            return syncInvalidArgument
+        }
+        let acquired: U8 = trust { cTryAcquireSRWLockExclusive(mutex) }
+        if acquired != 0 {
+            windowsSetOwner(mutex, windowsCurrentThreadId())
+            return syncOk
+        }
+        let selfId = windowsCurrentThreadId()
+        if windowsOwner(mutex) == (selfId as U64) {
+            return syncBusy
+        }
+        trust { cAcquireSRWLockExclusive(mutex) }
+        windowsSetOwner(mutex, selfId)
+        return syncOk
+    }
+
+    fun tryLockMutex(mutex: CPointer<U8>) -> I32 {
+        if isNull::<U8>(mutex) {
+            return syncInvalidArgument
+        }
+        let acquired: U8 = trust { cTryAcquireSRWLockExclusive(mutex) }
+        if acquired == 0 {
+            return syncBusy
+        }
+        windowsSetOwner(mutex, windowsCurrentThreadId())
+        return syncOk
+    }
+
+    fun unlockMutex(mutex: CPointer<U8>) -> I32 {
+        if isNull::<U8>(mutex) {
+            return syncInvalidArgument
+        }
+        let selfId = windowsCurrentThreadId()
+        if windowsOwner(mutex) != (selfId as U64) {
+            return syncNotOwner
+        }
+        windowsClearOwner(mutex)
+        trust { cReleaseSRWLockExclusive(mutex) }
+        return syncOk
+    }
+
+    fun createCondvar(outCondvar: CPointer<CPointer<U8>>) -> I32 {
+        if isNull::<CPointer<U8>>(outCondvar) {
+            return syncInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outCondvar, nullPtr::<U8>())
+        let storage = allocBytes(condvarStorageSize)
+        if isNull::<U8>(storage) {
+            return syncResourceUnavailable
+        }
+        let initStatus = OsSync.initCondStorage(storage)
+        if initStatus != syncOk {
+            freeBytes(storage)
+            return initStatus
+        }
+        ptrWrite::<CPointer<U8>>(outCondvar, storage)
+        return syncOk
+    }
+
+    fun destroyCondvar(condvar: CPointer<U8>) -> I32 {
+        if isNull::<U8>(condvar) {
+            return syncInvalidArgument
+        }
+        let status = OsSync.destroyCondStorage(condvar)
+        if status != syncOk {
+            return status
+        }
+        freeBytes(condvar)
+        return syncOk
+    }
+
+    fun waitCondvar(condvar: CPointer<U8>, mutex: CPointer<U8>) -> I32 {
+        if isNull::<U8>(condvar) || isNull::<U8>(mutex) {
+            return syncInvalidArgument
+        }
+        let selfId = windowsCurrentThreadId()
+        if windowsOwner(mutex) != (selfId as U64) {
+            return syncNotOwner
+        }
+        let waiters = windowsWaitersSlot(condvar)
+        let _ = atomicFetchAddU64(waiters, 1)
+        windowsClearOwner(mutex)
+        let ok: I32 = trust { cSleepConditionVariableSRW(condvar, mutex, 4294967295, 0) }
+        let _ = atomicFetchSubU64(waiters, 1)
+        windowsSetOwner(mutex, selfId)
+        if ok == 0 {
+            return syncSystemError
+        }
+        return syncOk
+    }
+
+    fun deadlineAfter(milliseconds: U64) -> Option<SyncDeadline> {
+        let start: U64 = trust { cGetTickCount64() }
+        return Some(SyncDeadline { first: start, second: milliseconds })
+    }
+
+    fun waitCondvarUntil(
+        condvar: CPointer<U8>,
+        mutex: CPointer<U8>,
+        deadline: SyncDeadline,
+    ) -> I32 {
+        if isNull::<U8>(condvar) || isNull::<U8>(mutex) {
+            return syncInvalidArgument
+        }
+        let selfId = windowsCurrentThreadId()
+        if windowsOwner(mutex) != (selfId as U64) {
+            return syncNotOwner
+        }
+        let waiters = windowsWaitersSlot(condvar)
+        // DWORD's largest value is INFINITE, so long finite waits use chunks.
+        let maxFiniteWait: U64 = 4294967294
+        var firstWait = true
+        while true {
+            let now: U64 = trust { cGetTickCount64() }
+            let elapsed = now -% deadline.first
+            // Match the POSIX wait path: an expired deadline still gets one
+            // zero-duration wait, which releases and reacquires the mutex.
+            if !firstWait && elapsed >= deadline.second {
+                return syncTimeout
+            }
+            firstWait = false
+            let remaining: U64 = if elapsed >= deadline.second { 0 } else { deadline.second - elapsed }
+            var chunk = remaining
+            if remaining > maxFiniteWait {
+                chunk = maxFiniteWait
+            }
+            let _ = atomicFetchAddU64(waiters, 1)
+            windowsClearOwner(mutex)
+            let ok: I32 = trust { cSleepConditionVariableSRW(condvar, mutex, U32.truncate(chunk), 0) }
+            var error: I32 = 0
+            if ok == 0 {
+                error = lastError()
+            }
+            let _ = atomicFetchSubU64(waiters, 1)
+            windowsSetOwner(mutex, selfId)
+            if ok != 0 {
+                return syncOk
+            }
+            if error != 1460 {
+                return syncSystemError
+            }
+            if chunk == remaining {
+                return syncTimeout
+            }
+        }
+        return syncSystemError
+    }
+
+    fun signalCondvar(condvar: CPointer<U8>) -> I32 {
+        if isNull::<U8>(condvar) {
+            return syncInvalidArgument
+        }
+        trust { cWakeConditionVariable(condvar) }
+        return syncOk
+    }
+
+    fun broadcastCondvar(condvar: CPointer<U8>) -> I32 {
+        if isNull::<U8>(condvar) {
+            return syncInvalidArgument
+        }
+        trust { cWakeAllConditionVariable(condvar) }
+        return syncOk
+    }
+
+    fun createRwlock(outRwlock: CPointer<CPointer<U8>>) -> I32 {
+        if isNull::<CPointer<U8>>(outRwlock) {
+            return syncInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outRwlock, nullPtr::<U8>())
+        let storage = allocBytes(rwlockStorageSize)
+        if isNull::<U8>(storage) {
+            return syncResourceUnavailable
+        }
+        ptrWriteBytes(storage, 0, rwlockStorageSize)
+        trust { cInitializeSRWLock(storage) }
+        ptrWrite::<CPointer<U8>>(outRwlock, storage)
+        return syncOk
+    }
+
+    fun destroyRwlock(rwlock: CPointer<U8>) -> I32 {
+        if isNull::<U8>(rwlock) {
+            return syncInvalidArgument
+        }
+        freeBytes(rwlock)
+        return syncOk
+    }
+
+    fun lockRwlockRead(rwlock: CPointer<U8>) -> I32 {
+        if isNull::<U8>(rwlock) {
+            return syncInvalidArgument
+        }
+        trust { cAcquireSRWLockShared(rwlock) }
+        return syncOk
+    }
+
+    fun tryLockRwlockRead(rwlock: CPointer<U8>) -> I32 {
+        if isNull::<U8>(rwlock) {
+            return syncInvalidArgument
+        }
+        let acquired: U8 = trust { cTryAcquireSRWLockShared(rwlock) }
+        if acquired == 0 {
+            return syncBusy
+        }
+        return syncOk
+    }
+
+    fun lockRwlockWrite(rwlock: CPointer<U8>) -> I32 {
+        if isNull::<U8>(rwlock) {
+            return syncInvalidArgument
+        }
+        trust { cAcquireSRWLockExclusive(rwlock) }
+        return syncOk
+    }
+
+    fun tryLockRwlockWrite(rwlock: CPointer<U8>) -> I32 {
+        if isNull::<U8>(rwlock) {
+            return syncInvalidArgument
+        }
+        let acquired: U8 = trust { cTryAcquireSRWLockExclusive(rwlock) }
+        if acquired == 0 {
+            return syncBusy
+        }
+        return syncOk
+    }
+
+    fun unlockRwlock(rwlock: CPointer<U8>) -> I32 {
+        if isNull::<U8>(rwlock) {
+            return syncInvalidArgument
+        }
+        trust { cReleaseSRWLockExclusive(rwlock) }
+        return syncOk
+    }
+
+    fun unlockRwlockRead(rwlock: CPointer<U8>) -> I32 {
+        if isNull::<U8>(rwlock) {
+            return syncInvalidArgument
+        }
+        trust { cReleaseSRWLockShared(rwlock) }
+        return syncOk
+    }
+
+    fun unlockRwlockWrite(rwlock: CPointer<U8>) -> I32 {
+        if isNull::<U8>(rwlock) {
+            return syncInvalidArgument
+        }
+        trust { cReleaseSRWLockExclusive(rwlock) }
+        return syncOk
+    }
+
+    fun createSemaphore(
+        outSemaphore: CPointer<CPointer<U8>>,
+        initial: U32,
+        maximum: U32,
+    ) -> I32 {
+        if isNull::<CPointer<U8>>(outSemaphore) {
+            return syncInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outSemaphore, nullPtr::<U8>())
+        if maximum == 0 || initial > maximum || maximum > 2147483647u32 {
+            return syncInvalidArgument
+        }
+        let native: CPointer<U8> = trust {
+            cCreateSemaphoreW(
+                nullPtr::<U8>(),
+                I32.truncate(initial),
+                I32.truncate(maximum),
+                ptrAsConst::<U16>(nullPtr::<U16>()),
+            )
+        }
+        if isNull::<U8>(native) {
+            return syncResourceUnavailable
+        }
+        let storage = allocBytes(semaphoreNativeSize)
+        if isNull::<U8>(storage) {
+            let _ = trust { cSyncCloseHandle(native) }
+            return syncResourceUnavailable
+        }
+        ptrWriteBytes(storage, 0, semaphoreNativeSize)
+        ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(storage), native)
+        ptrWrite::<CPointer<U8>>(outSemaphore, storage)
+        return syncOk
+    }
+
+    fun destroySemaphore(semaphore: CPointer<U8>) -> I32 {
+        if isNull::<U8>(semaphore) {
+            return syncInvalidArgument
+        }
+        let native = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semaphore))
+        if !isNull::<U8>(native) {
+            let _ = trust { cSyncCloseHandle(native) }
+        }
+        freeBytes(semaphore)
+        return syncOk
+    }
+
+    fun semaphorePost(semaphore: CPointer<U8>) -> I32 {
+        if isNull::<U8>(semaphore) {
+            return syncInvalidArgument
+        }
+        let native = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semaphore))
+        let ok: I32 = trust { cReleaseSemaphore(native, 1, nullPtr::<I32>()) }
+        if ok == 0 {
+            return syncResourceUnavailable
+        }
+        return syncOk
+    }
+
+    fun semaphoreWait(semaphore: CPointer<U8>) -> I32 {
+        if isNull::<U8>(semaphore) {
+            return syncInvalidArgument
+        }
+        let native = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semaphore))
+        let result: U32 = trust { cWaitForSingleObject(native, 4294967295u32) }
+        if result == 0 {
+            return syncOk
+        }
+        return syncSystemError
+    }
+
+    fun semaphoreTryWait(semaphore: CPointer<U8>) -> I32 {
+        if isNull::<U8>(semaphore) {
+            return syncInvalidArgument
+        }
+        let native = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semaphore))
+        let result: U32 = trust { cWaitForSingleObject(native, 0u32) }
+        if result == 0 {
+            return syncOk
+        }
+        if result == 258u32 {
+            return syncBusy
+        }
+        return syncSystemError
+    }
+
+    fun semaphoreWaitTimeout(semaphore: CPointer<U8>, timeoutMilliseconds: U64) -> I32 {
+        if isNull::<U8>(semaphore) {
+            return syncInvalidArgument
+        }
+        let native = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semaphore))
+        var waitMs: U32 = 4294967295u32
+        if timeoutMilliseconds < 4294967294u64 {
+            waitMs = U32.truncate(timeoutMilliseconds)
+        }
+        let result: U32 = trust { cWaitForSingleObject(native, waitMs) }
+        if result == 0 {
+            return syncOk
+        }
+        if result == 258u32 {
+            return syncTimeout
+        }
+        return syncSystemError
+    }
+}
+
+example windowsCondvarRejectsUnownedMutex {
+    var mutex = nullPtr::<U8>()
+    var condition = nullPtr::<U8>()
+    expect OsSync.createMutex(addressOfMut(mut mutex)) == syncOk
+    expect OsSync.createCondvar(addressOfMut(mut condition)) == syncOk
+    expect OsSync.waitCondvar(condition, mutex) == syncNotOwner
+    expect OsSync.waitCondvarUntil(condition, mutex, SyncDeadline { first: 0, second: 0 }) == syncNotOwner
+    expect OsSync.tryLockMutex(mutex) == syncOk
+    expect OsSync.unlockMutex(mutex) == syncOk
+    expect OsSync.destroyCondvar(condition) == syncOk
+    expect OsSync.destroyMutex(mutex) == syncOk
+}
