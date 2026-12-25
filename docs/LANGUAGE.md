@@ -8,4 +8,21 @@ Zeno 让接口描述调用者真正需要知道的事：传入的值会不会被
 
 **内部表示可以演进，外部表示必须明确。** 普通值的布局由目标和编译器决定；跨 C ABI 时显式选择兼容表示和调用约定。低层授权标出需要人工负责的边界，不能替代证明。语法、布局与调用规则因此由一套规范定义，再由前后端共同兑现。
 
+## 从一个返回值读懂调用成本
+
+[去前缀示例](../examples/removePrefix.zn)的关键是返回类型：
+
+```zeno
+pub fun removePrefix(text: Text, prefix: Text) -> Text from text {
+    if text.startsWith(prefix) {
+        return text.dropFirst(prefix.len())
+    }
+    return text
+}
+```
+
+无论是否匹配，返回值都借用 `text` 的字节，不需要复制前缀之后的内容。`from text` 排除了 `prefix` 作为来源；调用方可以先结束前缀的生命周期，但结果仍在使用时，不能销毁其底层文本。若 API 真要让结果在输入销毁后继续存在，就应返回拥有型值，并让分配成本在接口上可见。
+
+同一原则也解释了为什么不能一边持有向量元素的借用，一边调用可能重分配的 `push`，再去读旧借用。若最后一次读取发生在 `push` 之前，则不必把借用人为延长到函数末尾。写接口时先问“谁拥有、借到何时”，通常比看后端会生成几次复制更有用。
+
 详见[语言规范](reference/SPEC.md)、[所有权与来源](reference/SAFETY.md)、[契约](reference/CONTRACTS.md)、[常量求值](reference/COMPTIME.md)和 [FFI](reference/FFI.md)。

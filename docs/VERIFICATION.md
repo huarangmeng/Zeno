@@ -12,4 +12,17 @@
 
 日常修改先运行紧邻行为的检查；跨包接口、ABI 或编译器契约变化再扩大范围。通过一台机器上的性能测量不等于获得跨平台承诺；历史数据应能追溯实验条件，不能替代当前测试。
 
+## 怎样为一次改动选第一条检查
+
+改了位向量的截断逻辑，最小的有意义用例是“截断后再增长，原先被丢弃的位不会复活”。在仓库根目录运行：
+
+```sh
+zeno test lib/zeno/alloc --filter tests.bitSet.bitVecTruncateThenRegrowClearsDiscardedBits --exact
+zeno test lib/zeno/alloc --filter tests.bitSet.
+```
+
+第一条检验具体承诺，第二条覆盖同一模块共享实现。若修改的是缓冲读取器，JSON 解码器也依赖其行为，就应再跑对应消费者。若修改的是运行时导出或布局，则先重编运行时并让测试链接新归档，再运行原生 ABI 烟测；使用旧归档的绿灯不能验证新实现。
+
+确定性与速度也要分开检查。相同源码从热缓存恢复后，IR 应与空缓存重编一致；这是可断言的正确性。一次热构建更快则是经验结果，需要记录缓存起点、工作量和重复测量。不能把某一台机器上的毫秒数当作对所有平台的语言承诺。
+
 详见[测试范围与命令](reference/TESTING.md)、[CLI 与自举契约](reference/CLI_CONTRACT.md)、[性能验收办法](reference/PERFORMANCE.md)和[实测证据](reports/README.md)。

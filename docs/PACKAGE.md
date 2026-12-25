@@ -6,4 +6,24 @@
 
 交付已经编译的库时，语义接口、泛型模板和目标代码有不同的消费者。接口用于类型检查，模板用于实例化，代码变体用于目标链接；匹配一个接口不代表某段机器码可以在当前目标执行。SDK 的安装位置不是包身份，目标能力也不能由执行编译器的那台机器代替。
 
+## 一份清单，三个导入范围
+
+这是 [alloc 清单](../lib/zeno/alloc/Zeno.toml)中与依赖有关的部分：
+
+```toml
+[dependencies]
+core = "builtin"
+
+[tests.dependencies]
+core = "builtin"
+std = "builtin"
+
+[benchmark.dependencies]
+std = "builtin"
+```
+
+`src/` 可以显式导入 `core`，不能因为测试要用断言就导入 `std.test`。`tests/` 自动获得被测包的公开接口，但若测试直接导入 `core`，仍须在自己的表里写出它。`benchmark/` 则能用 `std.time` 测量 `alloc`。这不会形成循环：基准依赖的是生产版 `std`，生产版 `alloc` 没有依赖自己的基准。
+
+普通包也遵循相同规则。`platform = { path = "../platform" }` 中，左边是源码的导入根，右边相对于**声明依赖的那份清单**解析。把两个包都列为 workspace 成员只会让工具统一管理它们，并不授权互相导入。发布消费者只需满足生产依赖，因此即使没有检出维护者的基准工具，仍可使用库。
+
 详见[包解析](reference/PACKAGE.md)、[清单](reference/MANIFEST.md)、[模块](reference/MODULES.md)及[编译包设计与实现状态](reference/COMPILED_PACKAGES.md)。

@@ -170,7 +170,7 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
   - 人类可读诊断输出到 **`stderr`**；
   - 正常命令输出（如 `zeno api --update` 变更摘要、编译产物路径）输出到 `stdout`。
 - **`--diagnostic-format json`**：
-  - 每条诊断为单行 JSON 对象（JSON Lines），按 [COMPILATION.md](COMPILATION.md#L41-L65) 的 `schemaVersion: 1` 格式输出到 **`stdout`**；
+  - 每条诊断为单行 JSON 对象（JSON Lines），按[诊断协议](COMPILATION.md#诊断协议)的 `schemaVersion: 1` 格式输出到 **`stdout`**；
   - 严格按 `(package, file, primarySpan.startByte, code)` 稳定排序；
   - 零诊断时 `stdout` 为空且退出码为 `0`；
   - 相同输入在相同逻辑路径映射下产生的 JSON Lines 必须确定性且逐字节一致。
