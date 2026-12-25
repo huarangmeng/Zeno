@@ -162,6 +162,8 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 ## 3. 输出流与诊断 JSON Lines 契约
 
+诊断的 `suggestions[]` 给出可复查的下一步。当前建议为 `applicability: "needs_review"`，`reason` 引用本次错误，`evidence` 先列主位置再列相关标签的位置，`action` 描述要检查的操作，`edits: []` 表示没有可自动应用的替换。没有相应建议时返回空数组。未解析的裸函数调用可在标签中列出根包内全部同名公开函数，不自动选择导入。
+
 - **`--diagnostic-format text`（默认）**：
   - 人类可读诊断输出到 **`stderr`**；
   - 正常命令输出（如 `zeno api --update` 变更摘要、编译产物路径）输出到 `stdout`。
