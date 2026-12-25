@@ -72,4 +72,6 @@ python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 
 macOS 上验证脚本会把进程栈的软限制提高到已有硬限制。直接用未优化的编译器检查或构建较大包时，若遇到栈耗尽，可先在当前 shell 运行 `ulimit -S -s "$(ulimit -H -s)"`。
 
+从 [GitHub Release](https://github.com/huarangmeng/Zeno/releases/latest) 获取 macOS arm64 或 Linux x86_64 的完整 SDK；Windows GNU 资产是原生自举种子。CI 和无本地种子的新工作区共用下载入口：`python3 scripts/fetch_sdk_seed.py out/seed-bootstrap`。需要复现历史构建时，加 `--tag sdk-<完整提交 SHA>` 并指定新的目标目录。
+
 SDK 含按目标分发的四个标准包、Dev/Release 对象与运行时。打包及使用时可通过 `ZENO_LLVM_CLANG` 指定同一个 clang，以命中代码变体。两种冷构建的复测命令和格式边界见[可发布编译包](docs/COMPILED_PACKAGES.md)。
