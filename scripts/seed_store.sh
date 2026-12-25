@@ -15,7 +15,8 @@ prepare_seed_sources() {
     if probe=$("$seed" manifest-check "$ROOT/lib/zeno/alloc/Zeno.toml" 2>&1); then
         return 0
     fi
-    if [[ "$probe" != *"unknown manifest section 'tests.dependencies'"* ]]; then
+    if [[ "$probe" != *"unknown manifest section 'tests.dependencies'"* &&
+          "$probe" != *"unknown manifest section 'benchmark.dependencies'"* ]]; then
         echo "$probe" >&2
         return 1
     fi

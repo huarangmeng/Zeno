@@ -24,7 +24,7 @@ def copy_package(source, dest):
 if __name__ == "__main__":
     root, seed, compiler, runtime, view = map(Path, sys.argv[1:])
     (view / "bin").mkdir()
-    shutil.copy2(seed, view / "bin/zeno")
+    shutil.copy2(seed, view / "bin" / seed.name)
     copy_package(root / compiler, view / "compiler")
     for name in ("core", "alloc", "runtime", "std"):
         source = root / runtime if name == "runtime" else root / "lib/zeno" / name
