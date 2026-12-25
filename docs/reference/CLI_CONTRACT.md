@@ -153,6 +153,8 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 ### 2.9 `zeno outline` 与 `zeno search`
 
+`outline --module-graph` 额外输出 `rootModules`。成功时按编译器模块顺序给出当前目标纳入的根包模块（包括没有公开声明的模块），字段为 `module`、`file`、`hasImpls`（是否存在已解析的实现记录）和 `imports`。后者只含解析成功的根包内直接 `use` 边，去重。失败时为 `null`。位置参数和 `--deps` 不改变这张根包图。它不描述类型推导、实现选择或所有语义依赖，不能单凭缺少导入边判定缓存一定有效。
+
 搜索可用 `--returns <规范类型>`、`--effect <声明的效果标注>`、`--failure option|result|plain` 取交集；使用任一过滤器时可省略名称。类型和标注精确匹配返回的 `returnType`、`declaredEffects` 拼写。失败策略依据返回类型的内建身份，`plain` 仅指非 Option/Result，不保证不会 panic；未声明的效果不作为承诺。
 
 `zeno outline <path> [qualified-module]` 列出当前包的公开声明；给定模块限定名时只列该模块。`zeno search <path> <name-fragment>` 在同一范围按区分大小写的限定名子串搜索，包括类型名、方法名与模块路径。例如在 `lib/zeno/alloc` 中搜索 `Vec.tryPush`。同名保留各个位置。
