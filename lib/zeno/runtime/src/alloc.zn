@@ -1,4 +1,7 @@
-//! 纯 Zeno 实现的 Stage 0 分配器 C ABI。
+//! Pure-Zeno Stage 0 allocator C ABI: aligned, zeroed, and page-backed blocks.
+//!
+//! Exports the stable `runtime.alloc.*` symbols consumed by `core`, `alloc`,
+//! and hosted programs through the compiler's runtime declarations.
 
 use core.ffi.CPointer
 use core.mem.{alignOf, sizeOf}
@@ -11,20 +14,36 @@ use runtime.sys.mem.{
     unmapBytes, unmapMemory,
 }
 
+/// Largest alignment served by the host byte allocator fast path.
 const fastAllocMaxAlign: USize = 16
+/// Maximum `USize` value used as the overflow ceiling for request sizing.
 const maxUsize: USize = 18446744073709551615
 
 // Keep core.alloc.hostAllocationOverflows aligned with this header and padding.
+/// Header stored just before an over-aligned payload to recover the base pointer.
+///
+/// C ABI layout; must stay in sync with the compiler's allocation declarations
+/// and the padding arithmetic in `allocateAlignedBlock`.
 @Layout(C)
 pub copy struct AllocationHeader {
+    /// Underlying allocation base returned to the host allocator or mapping primitive.
     pub base: CPointer<U8>
+    /// Recorded payload size for the byte allocator, or total mapped size for page-backed blocks.
     pub size: USize
 }
 
+/// Returns `true` when `value` is a nonzero power of two.
+@Pure @NoAlloc @NoPanic @Total
 fun isPowerOfTwo(value: USize) -> Bool {
     return value != 0 && (value & (value -% 1)) == 0
 }
 
+/// Computes the byte-allocator request size for payload `size` and `alignment`.
+///
+/// Empty payloads reserve one byte and alignments larger than the payload round
+/// the request up to the alignment. Returns `0` when the request would overflow
+/// the `AllocationHeader` overhead budget.
+@Pure @NoAlloc @NoPanic @Total
 fun fastRequestSize(size: USize, alignment: USize) -> USize {
     let payload: USize = if size == 0 { 1 } else { size }
     // Keep overflow rejection consistent with AllocationHeader overhead.
@@ -37,6 +56,11 @@ fun fastRequestSize(size: USize, alignment: USize) -> USize {
     return payload
 }
 
+/// Allocates a block of at least `size` bytes aligned to `alignment`.
+///
+/// Uses the host byte allocator when `alignment` fits in `fastAllocMaxAlign` and
+/// an over-aligned header block otherwise. Returns null when `alignment` is not
+/// a power of two, the request size overflows, or allocation fails.
 fun allocateBlock(size: USize, alignment: USize) -> CPointer<U8> {
     if !isPowerOfTwo(alignment) {
         return nullPtr::<U8>()
@@ -51,6 +75,12 @@ fun allocateBlock(size: USize, alignment: USize) -> CPointer<U8> {
     return allocateAlignedBlock(size, alignment, false)
 }
 
+/// Allocates an over-aligned block with an `AllocationHeader` placed before the payload.
+///
+/// When `mapped` is `true` the block is backed by page mapping and the header
+/// records the full mapped size; otherwise the header records `size`. Returns
+/// null when `alignment` is not a power of two, size arithmetic overflows, or
+/// allocation fails.
 fun allocateAlignedBlock(size: USize, alignment: USize, mapped: Bool) -> CPointer<U8> {
     return trust {
         if !isPowerOfTwo(alignment) {
@@ -66,6 +96,7 @@ fun allocateAlignedBlock(size: USize, alignment: USize, mapped: Bool) -> CPointe
         if payloadSize == 0 {
             payloadSize = 1
         }
+        // Reserve the header plus worst-case alignment padding, rejecting wrap-around.
         let overhead = headerSize +% (effectiveAlignment -% 1)
         if overhead < headerSize {
             return nullPtr::<U8>()
@@ -81,9 +112,11 @@ fun allocateAlignedBlock(size: USize, alignment: USize, mapped: Bool) -> CPointe
         let baseAddress = ptrAddr::<U8>(base)
         let first = baseAddress +% headerSize
         let mask = ~(effectiveAlignment -% 1)
+        // Round the address above the header up to `effectiveAlignment`.
         let alignedAddress = (first +% (effectiveAlignment -% 1)) & mask
         let headerAddress = alignedAddress -% headerSize
         let headerPointer = ptrFromAddr::<AllocationHeader>(headerAddress)
+        // Mapped blocks record the whole region so the page deallocator can unmap it.
         let recordedSize = if mapped { allocationSize } else { size }
         let header = AllocationHeader {
             base: base,
@@ -94,12 +127,21 @@ fun allocateAlignedBlock(size: USize, alignment: USize, mapped: Bool) -> CPointe
     }
 }
 
+/// C ABI `runtime.alloc.allocatePages`: maps pages for `size` bytes aligned to `alignment`.
+///
+/// Returns a page-backed pointer aligned to `alignment`, or null when
+/// `alignment` is not a power of two, size arithmetic overflows, or the mapping
+/// fails. Release the block with `runtimeAllocatorDeallocatePages`.
 @Export("runtime.alloc.allocatePages") @May(Alloc, State) @NoPanic
 @Abi(C)
 pub fun runtimeAllocatorAllocatePages(size: USize, alignment: USize) -> CPointer<U8> {
     return allocateAlignedBlock(size, alignment, true)
 }
 
+/// C ABI `runtime.alloc.deallocatePages`: unmaps a block from `runtimeAllocatorAllocatePages`.
+///
+/// Null pointers are ignored. The header preceding the payload supplies the
+/// base address and mapped size passed to `unmapBytes`.
 @Export("runtime.alloc.deallocatePages") @May(State) @NoPanic
 @Abi(C)
 pub fun runtimeAllocatorDeallocatePages(pointer: CPointer<U8>) {
@@ -113,6 +155,10 @@ pub fun runtimeAllocatorDeallocatePages(pointer: CPointer<U8>) {
     }
 }
 
+/// Releases a block created by `allocateBlock`.
+///
+/// Null pointers are ignored. `size` is unused; `alignment` selects between a
+/// direct byte free and reading the over-aligned header.
 fun deallocateBlock(pointer: CPointer<U8>, size: USize, alignment: USize) {
     let _ = size
     if isNull::<U8>(pointer) {
@@ -130,6 +176,11 @@ fun deallocateBlock(pointer: CPointer<U8>, size: USize, alignment: USize) {
     }
 }
 
+/// Resizes a block from `(oldSize, oldAlignment)` to `(newSize, newAlignment)`.
+///
+/// Returns null when the new alignment is not a power of two, allocation fails,
+/// or `newSize` is zero (the old block is freed first). Copies the overlapping
+/// prefix into the replacement block and frees the old block.
 fun reallocateBlock(
     pointer: CPointer<U8>,
     oldSize: USize,
@@ -162,6 +213,8 @@ fun reallocateBlock(
         return nullPtr::<U8>()
     }
     trust {
+        // Prefer the recorded payload size for over-aligned blocks because
+        // `oldSize` may exceed the rounded allocation.
         var copySize = oldSize
         if oldAlignment > fastAllocMaxAlign {
             let headerSize = sizeOf::<AllocationHeader>()
@@ -182,18 +235,33 @@ fun reallocateBlock(
     }
 }
 
+/// C ABI `runtime.alloc.allocate`: allocates `size` bytes aligned to `alignment`.
+///
+/// Returns a heap pointer owned by the caller, or null when `alignment` is not
+/// a power of two or allocation fails. Release the block with
+/// `runtimeAllocatorDeallocate` using the same `size` and `alignment`.
 @Export("runtime.alloc.allocate") @May(Alloc, State) @NoPanic
 @Abi(C)
 pub fun runtimeAllocatorAllocate(size: USize, alignment: USize) -> CPointer<U8> {
     return allocateBlock(size, alignment)
 }
 
+/// C ABI `runtime.alloc.deallocate`: releases a block from `runtimeAllocatorAllocate`.
+///
+/// Null pointers are ignored. Pass the same `size` and `alignment` used at
+/// allocation so the matching free path is selected.
 @Export("runtime.alloc.deallocate") @May(State) @NoPanic
 @Abi(C)
 pub fun runtimeAllocatorDeallocate(pointer: CPointer<U8>, size: USize, alignment: USize) {
     deallocateBlock(pointer, size, alignment)
 }
 
+/// C ABI `runtime.alloc.reallocate`: resizes a block from `runtimeAllocatorAllocate`.
+///
+/// Returns the replacement pointer or null on failure; a null `pointer` behaves
+/// like `runtimeAllocatorAllocate(newSize, newAlignment)`. On success the old
+/// allocation is released and the returned block must be freed with
+/// `runtimeAllocatorDeallocate`.
 @Export("runtime.alloc.reallocate") @May(Alloc, State) @NoPanic
 @Abi(C)
 pub fun runtimeAllocatorReallocate(
@@ -206,6 +274,11 @@ pub fun runtimeAllocatorReallocate(
     return reallocateBlock(pointer, oldSize, oldAlignment, newSize, newAlignment)
 }
 
+/// C ABI `runtime.alloc.allocateZeroed`: allocates `size` zero-initialized bytes at `alignment`.
+///
+/// Returns a heap pointer owned by the caller, or null when `alignment` is not
+/// a power of two or allocation fails. Release the block with
+/// `runtimeAllocatorDeallocate`.
 @Export("runtime.alloc.allocateZeroed") @May(Alloc, State) @NoPanic
 @Abi(C)
 pub fun runtimeAllocatorAllocateZeroed(size: USize, alignment: USize) -> CPointer<U8> {
@@ -221,23 +294,34 @@ pub fun runtimeAllocatorAllocateZeroed(size: USize, alignment: USize) -> CPointe
     }
     let pointer = allocateAlignedBlock(size, alignment, false)
     if !isNull::<U8>(pointer) && size != 0 {
+        // The aligned path returns raw bytes, so clear the requested payload explicitly.
         trust { ptrWriteBytes(pointer, 0, size) }
     }
     return pointer
 }
 
+/// C ABI `runtime.alloc.mapMemory`: maps `size` bytes with host protection flags `protection`.
+///
+/// Returns the mapping base owned by the caller, or null on failure. Release
+/// the mapping with `runtimeMemoryUnmap`.
 @Export("runtime.alloc.mapMemory") @May(Alloc, State, IO) @NoPanic
 @Abi(C)
 pub fun runtimeMemoryMap(size: USize, protection: I32) -> CPointer<U8> {
     return mapMemory(size, protection)
 }
 
+/// C ABI `runtime.alloc.protectMemory`: updates protection flags of a `size`-byte mapping at `base`.
+///
+/// Returns `0` on success or a nonzero host status code on failure.
 @Export("runtime.alloc.protectMemory") @May(State, IO) @NoPanic
 @Abi(C)
 pub fun runtimeMemoryProtect(base: CPointer<U8>, size: USize, protection: I32) -> I32 {
     return protectMemory(base, size, protection)
 }
 
+/// C ABI `runtime.alloc.unmapMemory`: releases a mapping from `runtimeMemoryMap`.
+///
+/// Returns `0` on success or a nonzero host status code on failure.
 @Export("runtime.alloc.unmapMemory") @May(State, IO) @NoPanic
 @Abi(C)
 pub fun runtimeMemoryUnmap(base: CPointer<U8>, size: USize) -> I32 {

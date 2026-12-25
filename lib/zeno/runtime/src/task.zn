@@ -1,4 +1,9 @@
-//! 纯 Zeno 任务调度器：每 worker 本地队列 + 工作窃取、原子状态机与无锁完成通知。
+//! Pure-Zeno task scheduler: per-worker local queues with work stealing, an
+//! atomic task state machine, and lock-free completion wakeups.
+//!
+//! Exposes the stable `runtime.task.*` C ABI used by `std.task` and hosted
+//! programs. Scheduler and task handles are opaque heap pointers owned by the
+//! caller until released with `taskRuntimeRelease` or `taskRelease`.
 
 use core.ffi.{CFunction, CPointer}
 use core.raw.{
@@ -127,42 +132,62 @@ const nodeWakePending: U64 = 8
 const kindAsync: U64 = 0
 const kindBlocking: U64 = 1
 
+/// Returns a `U64`-typed pointer at byte `offset` from `base`.
+@Pure @NoAlloc @NoPanic @Total
 fun slotU64(base: CPointer<U8>, offset: ISize) -> CPointer<U64> {
     return ptrCast::<U8, U64>(ptrByteAdd(base, offset))
 }
 
+/// Reads a non-atomic `U64` at byte `offset` in `base`.
+@NoAlloc @NoPanic @Total
 fun readU64(base: CPointer<U8>, offset: ISize) -> U64 {
     return ptrReadMut::<U64>(slotU64(base, offset))
 }
 
+/// Writes `value` as a non-atomic `U64` at byte `offset` in `base`.
+@NoAlloc @NoPanic @Total
 fun writeU64(base: CPointer<U8>, offset: ISize, value: U64) {
     ptrWrite::<U64>(slotU64(base, offset), value)
 }
 
+/// Atomically loads a `U64` at byte `offset` in `base` with sequential consistency.
+@NoAlloc @NoPanic @Total
 fun readAtomicU64(base: CPointer<U8>, offset: ISize) -> U64 {
     return atomicLoadU64(ptrAsConst(slotU64(base, offset)))
 }
 
+/// Converts a raw address word back into a byte pointer.
+@Pure @NoAlloc @NoPanic @Total
 fun pointerFromU64(value: U64) -> CPointer<U8> {
     return ptrFromAddr::<U8>(value as USize)
 }
 
+/// Converts a byte pointer into a raw address word.
+@Pure @NoAlloc @NoPanic @Total
 fun pointerToU64(pointer: CPointer<U8>) -> U64 {
     return ptrAddr::<U8>(pointer) as U64
 }
 
+/// Returns a byte pointer at `offset` within `base` for an inline sync primitive.
+@Pure @NoAlloc @NoPanic @Total
 fun condOf(base: CPointer<U8>, offset: ISize) -> CPointer<U8> {
     return ptrByteAdd(base, offset)
 }
 
+/// Returns the scheduler that owns `node`.
+@NoAlloc @NoPanic @Total
 fun nodeSched(node: CPointer<U8>) -> CPointer<U8> {
     return pointerFromU64(readU64(node, nodeScheduler))
 }
 
+/// Returns the scheduler that owns `worker`.
+@NoAlloc @NoPanic @Total
 fun workerSched(worker: CPointer<U8>) -> CPointer<U8> {
     return pointerFromU64(readU64(worker, workerScheduler))
 }
 
+/// Returns the worker-pointer array for `kind` (`kindAsync` or `kindBlocking`).
+@NoAlloc @NoPanic @Total
 fun poolArray(sched: CPointer<U8>, kind: U64) -> CPointer<U8> {
     if kind == kindBlocking {
         return pointerFromU64(readU64(sched, schedBlockWorkers))
@@ -170,6 +195,8 @@ fun poolArray(sched: CPointer<U8>, kind: U64) -> CPointer<U8> {
     return pointerFromU64(readU64(sched, schedAsyncWorkers))
 }
 
+/// Returns the worker count for `kind`.
+@NoAlloc @NoPanic @Total
 fun poolCount(sched: CPointer<U8>, kind: U64) -> USize {
     if kind == kindBlocking {
         return readU64(sched, schedBlockCount) as USize
@@ -177,18 +204,22 @@ fun poolCount(sched: CPointer<U8>, kind: U64) -> USize {
     return readU64(sched, schedAsyncCount) as USize
 }
 
+/// Returns the worker pointer stored at `index` in the `workers` array.
 fun workerAt(workers: CPointer<U8>, index: USize) -> CPointer<U8> {
     return pointerFromU64(readU64(workers, (index as ISize) * 8))
 }
 
 // ============================================================================
-// 节点 slab 与无锁复用
+// Node slab and lock-free reuse
 // ============================================================================
 
+/// Returns the node chunk pointer table for `sched`.
+@NoAlloc @NoPanic @Total
 fun chunksArray(sched: CPointer<U8>) -> CPointer<U8> {
     return pointerFromU64(readU64(sched, schedChunks))
 }
 
+/// Maps a slab `index` to its node address.
 fun nodeFromPoolIndex(sched: CPointer<U8>, index: USize) -> CPointer<U8> {
     let chunkIndex = index / poolChunkNodes
     let slot = index % poolChunkNodes
@@ -199,8 +230,11 @@ fun nodeFromPoolIndex(sched: CPointer<U8>, index: USize) -> CPointer<U8> {
     return ptrFromAddr::<U8>(address)
 }
 
+/// Pushes slab `index` onto the scheduler's tagged free list.
 fun pushFreePoolIndex(sched: CPointer<U8>, index: USize) {
     let freeSlot = slotU64(sched, schedFreeList)
+    // The free-list head packs a 46-bit ABA tag above the 18-bit index (stored
+    // as `index + 1` so zero means empty). Every push/pop advances the tag.
     let node = nodeFromPoolIndex(sched, index)
     while true {
         let word = atomicLoadU64(ptrAsConst(freeSlot))
@@ -216,6 +250,7 @@ fun pushFreePoolIndex(sched: CPointer<U8>, index: USize) {
     }
 }
 
+/// Pops one free node from the tagged free list, or null when the list is empty.
 fun popFreePoolNode(sched: CPointer<U8>) -> CPointer<U8> {
     let freeSlot = slotU64(sched, schedFreeList)
     while true {
@@ -237,6 +272,7 @@ fun popFreePoolNode(sched: CPointer<U8>) -> CPointer<U8> {
     return nullPtr::<U8>()
 }
 
+/// Grows the node slab by one chunk under the lifecycle mutex and returns a free node.
 fun growPool(sched: CPointer<U8>) -> CPointer<U8> {
     let lifeMutex = condOf(sched, schedLifeMutex)
     if lockMutex(lifeMutex) != syncOk {
@@ -261,6 +297,8 @@ fun growPool(sched: CPointer<U8>) -> CPointer<U8> {
         i += 1
     }
     let chunks = chunksArray(sched)
+    // Publish the chunk before inserting its nodes, so concurrent popCAS
+    // lookups can always resolve every index present in the free list.
     writeU64(chunks, (countNow as ISize) * 8, pointerToU64(chunk))
     writeU64(sched, schedChunkCount, countNow + 1)
     let _ = unlockMutex(lifeMutex)
@@ -273,6 +311,7 @@ fun growPool(sched: CPointer<U8>) -> CPointer<U8> {
     return popFreePoolNode(sched)
 }
 
+/// Allocates a node from the slab, growing the slab when the free list is empty.
 fun allocNode(sched: CPointer<U8>) -> CPointer<U8> {
     let pooled = popFreePoolNode(sched)
     if !isNull::<U8>(pooled) {
@@ -281,6 +320,7 @@ fun allocNode(sched: CPointer<U8>) -> CPointer<U8> {
     return growPool(sched)
 }
 
+/// Returns `node` to the slab free list; nodes outside the slab are ignored.
 fun pushFreeNode(sched: CPointer<U8>, node: CPointer<U8>) {
     let poolIndex = readU64(node, nodePoolIndex)
     if poolIndex == poolIndexNone {
@@ -290,9 +330,11 @@ fun pushFreeNode(sched: CPointer<U8>, node: CPointer<U8>) {
 }
 
 // ============================================================================
-// 每 worker 无锁队列、窃取与停放
+// Per-worker lock-free queues, stealing, and parking
 // ============================================================================
 
+/// Returns the idle-bitmap word for the worker pool `kind`.
+@Pure @NoAlloc @NoPanic @Total
 fun poolIdleSlot(sched: CPointer<U8>, kind: U64) -> CPointer<U64> {
     if kind == kindBlocking {
         return slotU64(sched, schedBlockIdle)
@@ -300,6 +342,8 @@ fun poolIdleSlot(sched: CPointer<U8>, kind: U64) -> CPointer<U64> {
     return slotU64(sched, schedAsyncIdle)
 }
 
+/// Sets or clears `worker`'s idle bit in its pool bitmap.
+@NoAlloc @NoPanic
 fun setWorkerIdle(worker: CPointer<U8>, idle: Bool) {
     let index = readU64(worker, workerIndex)
     if index >= 64 {
@@ -323,6 +367,7 @@ fun setWorkerIdle(worker: CPointer<U8>, idle: Bool) {
     }
 }
 
+/// Selects a worker of `kind`, preferring an idle lane and falling back to round-robin.
 fun chooseWorker(sched: CPointer<U8>, kind: U64, count: USize) -> CPointer<U8> {
     let workers = poolArray(sched, kind)
     let idleSlot = poolIdleSlot(sched, kind)
@@ -351,10 +396,13 @@ fun chooseWorker(sched: CPointer<U8>, kind: U64, count: USize) -> CPointer<U8> {
             return workerAt(workers, bitIndex)
         }
     }
+    // No idle worker was claimed; spread work with a round-robin ticket instead.
     let ticket = atomicFetchAddU64(slotU64(sched, schedSpin), 1)
     return workerAt(workers, (ticket % (count as U64)) as USize)
 }
 
+/// Pushes `node` onto the worker's current ingress lane.
+@NoAlloc @NoPanic
 fun pushWorkerStack(worker: CPointer<U8>, node: CPointer<U8>) {
     let poolIndex = readU64(node, nodePoolIndex)
     if poolIndex == poolIndexNone {
@@ -375,10 +423,13 @@ fun pushWorkerStack(worker: CPointer<U8>, node: CPointer<U8>) {
     }
 }
 
+/// Returns the queue head word for `lane` (`0` or `1`).
+@Pure @NoAlloc @NoPanic @Total
 fun laneSlot(worker: CPointer<U8>, lane: U64) -> CPointer<U64> {
     return slotU64(worker, if lane == 0 { workerHead } else { workerTail })
 }
 
+/// Pops the head node from `lane`, or null when the lane is empty.
 fun popLane(worker: CPointer<U8>, lane: U64) -> CPointer<U8> {
     let sched = workerSched(worker)
     let headSlot = laneSlot(worker, lane)
@@ -402,6 +453,7 @@ fun popLane(worker: CPointer<U8>, lane: U64) -> CPointer<U8> {
     return nullPtr::<U8>()
 }
 
+/// Pops a task from the worker's own lanes, flipping the ingress epoch when a backlog remains.
 fun popOwnWorker(worker: CPointer<U8>) -> CPointer<U8> {
     let incoming = readAtomicU64(worker, workerIngress)
     let old = popLane(worker, incoming ^ 1)
@@ -417,6 +469,7 @@ fun popOwnWorker(worker: CPointer<U8>) -> CPointer<U8> {
     return next
 }
 
+/// Attempts to steal up to `stealBatch` tasks from another worker of the same kind.
 fun stealFromPeers(worker: CPointer<U8>) -> CPointer<U8> {
     let sched = workerSched(worker)
     let kind = readU64(worker, workerKind)
@@ -430,6 +483,7 @@ fun stealFromPeers(worker: CPointer<U8>) -> CPointer<U8> {
     while offset < count {
         let index = (selfIndex + offset) % count
         let peer = workerAt(workers, index)
+        // Prefer the peer's frozen lane, then its active ingress lane.
         var lane = readAtomicU64(peer, workerIngress) ^ 1
         var node = popLane(peer, lane)
         if isNull::<U8>(node) {
@@ -453,6 +507,8 @@ fun stealFromPeers(worker: CPointer<U8>) -> CPointer<U8> {
     return nullPtr::<U8>()
 }
 
+/// Signals `worker`'s condition variable when it is marked parked.
+@NoAlloc @NoPanic
 fun wakeWorkerIfParked(worker: CPointer<U8>) {
     if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) == 0 {
         return
@@ -461,6 +517,7 @@ fun wakeWorkerIfParked(worker: CPointer<U8>) {
     if lockMutex(mutex) != syncOk {
         return
     }
+    // Recheck under the mutex so a wake concurrent with parking is not lost.
     if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) != 0 {
         atomicStoreU64(slotU64(worker, workerParked), 0)
         let _ = signalCondvar(condOf(worker, workerCond))
@@ -468,6 +525,7 @@ fun wakeWorkerIfParked(worker: CPointer<U8>) {
     let _ = unlockMutex(mutex)
 }
 
+/// Claims one idle peer of `kind` from the idle bitmap and wakes it when parked.
 fun wakeOneIdlePeer(sched: CPointer<U8>, kind: U64) {
     let count = poolCount(sched, kind)
     if count <= 1 {
@@ -498,6 +556,7 @@ fun wakeOneIdlePeer(sched: CPointer<U8>, kind: U64) {
     }
 }
 
+/// Enqueues `node` on `worker` and wakes that worker or an idle peer.
 fun enqueueNodeToWorker(worker: CPointer<U8>, node: CPointer<U8>) {
     pushWorkerStack(worker, node)
     if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) != 0 {
@@ -507,6 +566,7 @@ fun enqueueNodeToWorker(worker: CPointer<U8>, node: CPointer<U8>) {
     }
 }
 
+/// Chooses a worker for `node` and enqueues it; null schedulers or empty pools are ignored.
 fun enqueueNode(sched: CPointer<U8>, node: CPointer<U8>) {
     if isNull::<U8>(sched) {
         return
@@ -521,9 +581,10 @@ fun enqueueNode(sched: CPointer<U8>, node: CPointer<U8>) {
 }
 
 // ============================================================================
-// 调度器引用与生命周期
+// Scheduler references and lifecycle
 // ============================================================================
 
+/// Drops one scheduler reference and shuts down the scheduler when it reaches zero.
 fun releaseScheduler(sched: CPointer<U8>) {
     if isNull::<U8>(sched) {
         return
@@ -539,6 +600,7 @@ fun releaseScheduler(sched: CPointer<U8>) {
     releaseWorkerRef(sched)
 }
 
+/// Drops one worker/shutdown reference and destroys the scheduler when it reaches zero.
 fun releaseWorkerRef(sched: CPointer<U8>) {
     let previous = atomicFetchSubU64(slotU64(sched, schedWorkersAlive), 1)
     if previous == 1 {
@@ -546,6 +608,8 @@ fun releaseWorkerRef(sched: CPointer<U8>) {
     }
 }
 
+/// Acquires the global wake-table spin lock.
+@NoAlloc @NoPanic
 fun wakeTableLockAcquire() {
     let lock = addressOfMut::<U64>(mut wakeTableLock)
     while true {
@@ -556,31 +620,44 @@ fun wakeTableLockAcquire() {
     }
 }
 
+/// Releases the global wake-table spin lock.
+@NoAlloc @NoPanic @Total
 fun wakeTableLockRelease() {
     atomicStoreU64(addressOfMut::<U64>(mut wakeTableLock), 0)
 }
 
+/// Returns the wake-slot directory pointer, or null before allocation.
+@NoAlloc @NoPanic @Total
 fun wakeDirectoryPointer() -> CPointer<U8> {
     let word = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut wakeDirectoryWord)))
     return pointerFromU64(word)
 }
 
+/// Returns the address of the gate word in a wake slot.
+@Pure @NoAlloc @NoPanic @Total
 fun wakeSlotGateSlot(slot: CPointer<U8>) -> CPointer<U64> {
     return slotU64(slot, wakeSlotGate)
 }
 
+/// Returns the address of the reader-count word in a wake slot.
+@Pure @NoAlloc @NoPanic @Total
 fun wakeSlotReadersSlot(slot: CPointer<U8>) -> CPointer<U64> {
     return slotU64(slot, wakeSlotReaders)
 }
 
+/// Returns the address of the node-pointer word in a wake slot.
+@Pure @NoAlloc @NoPanic @Total
 fun wakeSlotNodeSlot(slot: CPointer<U8>) -> CPointer<U64> {
     return slotU64(slot, wakeSlotNode)
 }
 
+/// Returns the address of the free-list link word in a wake slot.
+@Pure @NoAlloc @NoPanic @Total
 fun wakeSlotNextFreeSlot(slot: CPointer<U8>) -> CPointer<U64> {
     return slotU64(slot, wakeSlotNextFree)
 }
 
+/// Returns the wake slot for `index`, or null when out of range or not yet allocated.
 fun wakeSlotForIndex(index: USize) -> CPointer<U8> {
     if (index as U64) >= wakeMaxSlots {
         return nullPtr::<U8>()
@@ -602,6 +679,7 @@ fun wakeSlotForIndex(index: USize) -> CPointer<U8> {
     return ptrFromAddr::<U8>((ptrAddr::<U8>(base) as USize) +% offset)
 }
 
+/// Resolves a wake token to its slot, or null for zero or out-of-range tokens.
 fun wakeSlotFromToken(token: U64) -> CPointer<U8> {
     let indexPlus = token & wakeIndexMask
     if indexPlus == 0 || indexPlus > wakeMaxSlots {
@@ -610,16 +688,19 @@ fun wakeSlotFromToken(token: U64) -> CPointer<U8> {
     return wakeSlotForIndex((indexPlus - 1) as USize)
 }
 
+/// Returns the zero-based slot index encoded in `token`.
 fun wakeTokenIndex(token: U64) -> USize {
     return ((token & wakeIndexMask) - 1) as USize
 }
 
+/// Pushes wake-slot `index` onto the tagged free list.
 fun pushWakeFreeIndex(index: U64) {
     let freeHead = addressOfMut::<U64>(mut wakeFreeHead)
     let slot = wakeSlotForIndex(index as USize)
     if isNull::<U8>(slot) {
         return
     }
+    // The free-head word stores a 32-bit generation above `index + 1` for ABA safety.
     let indexPlus = index + 1
     while true {
         let word = atomicLoadU64(ptrAsConst(freeHead))
@@ -635,6 +716,7 @@ fun pushWakeFreeIndex(index: U64) {
     }
 }
 
+/// Pops a free wake-slot index, returning `0` when the free list is empty.
 fun popWakeFreeIndex() -> U64 {
     let freeHead = addressOfMut::<U64>(mut wakeFreeHead)
     while true {
@@ -662,6 +744,7 @@ fun popWakeFreeIndex() -> U64 {
     return 0
 }
 
+/// Grows the wake-slot table by one chunk while the wake-table lock is held.
 fun wakeGrowChunkLocked() -> Bool {
     if isNull::<U8>(wakeDirectoryPointer()) {
         let directory = allocBytes(wakeDirectoryBytes)
@@ -696,6 +779,7 @@ fun wakeGrowChunkLocked() -> Bool {
     return true
 }
 
+/// Allocates a wake slot for `node` and returns its generation-tagged token, or `0` on failure.
 fun allocateWakeSlot(node: CPointer<U8>) -> U64 {
     while true {
         var indexPlus = popWakeFreeIndex()
@@ -730,8 +814,10 @@ fun allocateWakeSlot(node: CPointer<U8>) -> U64 {
     return 0
 }
 
+/// Finalizes a slot with a pending release: frees the node when still owned and recycles the slot.
 fun wakeFinalizeSlot(slot: CPointer<U8>, index: USize) {
     let gateSlot = wakeSlotGateSlot(slot)
+    // Clearing the pending bit wins the right to free the node and recycle the slot.
     while true {
         let gate = atomicLoadU64(ptrAsConst(gateSlot))
         if (gate & wakePendingBit) == 0 {
@@ -754,6 +840,7 @@ fun wakeFinalizeSlot(slot: CPointer<U8>, index: USize) {
     }
 }
 
+/// Attempts to finalize `slot` only when no readers are active.
 fun wakeTryFinalizeSlot(slot: CPointer<U8>, index: USize) {
     if atomicLoadU64(ptrAsConst(wakeSlotReadersSlot(slot))) != 0 {
         return
@@ -761,6 +848,7 @@ fun wakeTryFinalizeSlot(slot: CPointer<U8>, index: USize) {
     wakeFinalizeSlot(slot, index)
 }
 
+/// Drops a reader from `slot` and finalizes it when a release is pending and this was the last reader.
 fun wakeLeaveReaders(slot: CPointer<U8>, index: USize) {
     let previous = atomicFetchSubU64(wakeSlotReadersSlot(slot), 1)
     if previous == 1 {
@@ -771,6 +859,7 @@ fun wakeLeaveReaders(slot: CPointer<U8>, index: USize) {
     }
 }
 
+/// Drops one owner reference to `node`, finalizing its wake slot when the last owner leaves.
 fun releaseNode(node: CPointer<U8>) {
     if isNull::<U8>(node) {
         return
@@ -791,6 +880,8 @@ fun releaseNode(node: CPointer<U8>) {
             return
         }
         let owners = gate & wakeOwnersMask
+        // The last owner clears the active bit and leaves finalization to the
+        // pending bit, which waits until all slot readers have left.
         if owners <= 1 {
             let newGate = (gate & ~wakeOwnersMask) & ~wakeActiveBit
             let withPending = newGate | wakePendingBit
@@ -809,6 +900,7 @@ fun releaseNode(node: CPointer<U8>) {
     }
 }
 
+/// Retains the node referenced by `token` and returns it, or null when the token is stale or invalid.
 fun retainNodeByToken(token: U64) -> CPointer<U8> {
     if token == 0 {
         return nullPtr::<U8>()
@@ -841,6 +933,7 @@ fun retainNodeByToken(token: U64) -> CPointer<U8> {
     return nullPtr::<U8>()
 }
 
+/// Wakes the task referenced by `token` while pinning its wake slot with a reader count.
 fun wakeByToken(token: U64) {
     if token == 0 {
         return
@@ -851,6 +944,8 @@ fun wakeByToken(token: U64) {
     }
     let index = wakeTokenIndex(token)
     let generation = token >> wakeGenShift
+    // Pin the slot with a reader count before validating the generation so the
+    // slot cannot be recycled and the node freed while we read its pointer.
     let _ = atomicFetchAddU64(wakeSlotReadersSlot(slot), 1)
     let gate = atomicLoadU64(ptrAsConst(wakeSlotGateSlot(slot)))
     if (gate & wakeActiveBit) != 0 && (gate >> wakeGenShift) == generation {
@@ -862,11 +957,14 @@ fun wakeByToken(token: U64) {
     wakeLeaveReaders(slot, index)
 }
 
+/// Returns the sharded wait-bucket index for `node`.
+@NoAlloc @NoPanic @Total
 fun waitBucketIndex(node: CPointer<U8>) -> USize {
     let poolIndex = readU64(node, nodePoolIndex)
     return (poolIndex & ((waitBucketCount - 1) as U64)) as USize
 }
 
+/// Returns the wait-bucket mutex address for `node`, or null when buckets are unavailable.
 fun waitBucketPointer(sched: CPointer<U8>, node: CPointer<U8>) -> CPointer<U8> {
     let bucketsWord = readU64(sched, schedWaitBuckets)
     if bucketsWord == 0 {
@@ -877,11 +975,14 @@ fun waitBucketPointer(sched: CPointer<U8>, node: CPointer<U8>) -> CPointer<U8> {
     return ptrFromAddr::<U8>((ptrAddr::<U8>(base) as USize) +% offset)
 }
 
+/// Returns the `index`-th wait record within a wait chunk.
+@Pure @NoAlloc @NoPanic @Total
 fun waitRecordAt(chunk: CPointer<U8>, index: USize) -> CPointer<U8> {
     let offset = waitChunkHeaderSize +% (index *% waitRecordSize)
     return ptrFromAddr::<U8>((ptrAddr::<U8>(chunk) as USize) +% offset)
 }
 
+/// Allocates and initializes a wait-record chunk under the lifecycle mutex.
 fun waitPoolGrowLocked(sched: CPointer<U8>) -> CPointer<U8> {
     let chunk = allocBytes(waitChunkSize)
     if isNull::<U8>(chunk) {
@@ -917,6 +1018,7 @@ fun waitPoolGrowLocked(sched: CPointer<U8>) -> CPointer<U8> {
     return pointerFromU64(first)
 }
 
+/// Acquires a pooled wait record for a blocking waiter.
 fun acquireWaitRecord(sched: CPointer<U8>) -> CPointer<U8> {
     let lifeMutex = condOf(sched, schedLifeMutex)
     if lockMutex(lifeMutex) != syncOk {
@@ -938,6 +1040,7 @@ fun acquireWaitRecord(sched: CPointer<U8>) -> CPointer<U8> {
     return record
 }
 
+/// Returns a wait record to the scheduler's wait-record free list.
 fun returnWaitRecord(sched: CPointer<U8>, record: CPointer<U8>) {
     let lifeMutex = condOf(sched, schedLifeMutex)
     if lockMutex(lifeMutex) != syncOk {
@@ -948,6 +1051,7 @@ fun returnWaitRecord(sched: CPointer<U8>, record: CPointer<U8>) {
     let _ = unlockMutex(lifeMutex)
 }
 
+/// Destroys all wait-record chunks and their condition variables.
 fun destroyWaitPool(sched: CPointer<U8>) {
     var chunk = pointerFromU64(readU64(sched, schedWaitChunks))
     while !isNull::<U8>(chunk) {
@@ -965,11 +1069,13 @@ fun destroyWaitPool(sched: CPointer<U8>) {
     writeU64(sched, schedWaitFree, 0)
 }
 
+/// Wakes every worker in both pools, typically during shutdown.
 fun wakeAllWorkers(sched: CPointer<U8>) {
     wakeWorkerPool(sched, kindAsync)
     wakeWorkerPool(sched, kindBlocking)
 }
 
+/// Clears the parked/idle state of every worker in one pool and broadcasts its condition variable.
 fun wakeWorkerPool(sched: CPointer<U8>, kind: U64) {
     let workers = poolArray(sched, kind)
     if isNull::<U8>(workers) {
@@ -991,9 +1097,10 @@ fun wakeWorkerPool(sched: CPointer<U8>, kind: U64) {
 }
 
 // ============================================================================
-// 任务状态机
+// Task state machine
 // ============================================================================
 
+/// Marks `node` runnable, enqueuing it if idle or setting `nodeWakePending` if running.
 fun wakeNode(node: CPointer<U8>) {
     if isNull::<U8>(node) {
         return
@@ -1001,6 +1108,8 @@ fun wakeNode(node: CPointer<U8>) {
     let stateSlot = slotU64(node, nodeState)
     while true {
         let state = atomicLoadU64(ptrAsConst(stateSlot))
+        // Completed or already queued nodes need no wakeup. A running node sets
+        // `nodeWakePending` so `finishPending` requeues it after the callback returns.
         if (state & nodeCompleted) != 0 {
             return
         }
@@ -1026,6 +1135,8 @@ fun wakeNode(node: CPointer<U8>) {
     }
 }
 
+/// Transitions `node` to completed, wakes blocking waiters and any registered waiter,
+/// and releases its run reference.
 fun completeNode(node: CPointer<U8>) {
     let sched = nodeSched(node)
     atomicStoreU64(slotU64(node, nodeState), nodeCompleted)
@@ -1042,6 +1153,8 @@ fun completeNode(node: CPointer<U8>) {
             let _ = unlockMutex(bucket)
         }
     }
+    // Completion was published above; any waiter that registered concurrently
+    // either observes the completed bit or is signaled by the waiter exchange.
     if waiterNode != 0 {
         let waiter = pointerFromU64(waiterNode)
         wakeNode(waiter)
@@ -1051,8 +1164,11 @@ fun completeNode(node: CPointer<U8>) {
     releaseNode(node)
 }
 
+/// Finishes a task invocation: clears running or requeues when a wake became pending.
 fun finishPending(node: CPointer<U8>) {
     let stateSlot = slotU64(node, nodeState)
+    // If a wake arrived while the node was running, move it atomically back to
+    // queued and enqueue it again; otherwise just clear the running bit.
     while true {
         let state = atomicLoadU64(ptrAsConst(stateSlot))
         if (state & nodeCompleted) != 0 {
@@ -1075,6 +1191,7 @@ fun finishPending(node: CPointer<U8>) {
     }
 }
 
+/// Runs one invocation of `node`'s callback and updates its state on return.
 fun runNode(node: CPointer<U8>) {
     let stateSlot = slotU64(node, nodeState)
     while true {
@@ -1091,6 +1208,8 @@ fun runNode(node: CPointer<U8>) {
     setCurrentTaskPointer(node)
     let done = invokeIntCallback(entry, context)
     setCurrentTaskPointer(previousTask)
+    // A nonzero callback result completes the task; zero means it yields and
+    // will only run again if a wakeup arrived while it was running.
     if done != 0 {
         completeNode(node)
     } else {
@@ -1098,6 +1217,7 @@ fun runNode(node: CPointer<U8>) {
     }
 }
 
+/// Worker thread entry point: pops, steals, spins, parks, and runs tasks until shutdown.
 @Abi(C)
 fun workerMain(workerArg: CPointer<U8>) -> Unit {
     let worker = workerArg
@@ -1133,6 +1253,9 @@ fun workerMain(workerArg: CPointer<U8>) -> Unit {
             if lockMutex(mutex) != syncOk {
                 break
             }
+            // Publish the parked flag and idle bit under the mutex, then recheck
+            // own lanes, peers, and shutdown before waiting. Enqueuers lock the
+            // same mutex to signal, so no task can be stranded after parking.
             node = popOwnWorker(worker)
             if isNull::<U8>(node) {
                 atomicStoreU64(slotU64(worker, workerParked), 1)
@@ -1168,9 +1291,10 @@ fun workerMain(workerArg: CPointer<U8>) -> Unit {
 }
 
 // ============================================================================
-// 初始化与销毁
+// Initialization and teardown
 // ============================================================================
 
+/// Frees all workers and their synchronization storage for one pool.
 fun destroyWorkerPool(sched: CPointer<U8>, kind: U64) {
     let workers = poolArray(sched, kind)
     if isNull::<U8>(workers) {
@@ -1190,6 +1314,7 @@ fun destroyWorkerPool(sched: CPointer<U8>, kind: U64) {
     freeBytes(workers)
 }
 
+/// Frees the node slab, worker pools, wait pool, and wait buckets owned by `sched`.
 fun destroyScheduler(sched: CPointer<U8>) {
     if isNull::<U8>(sched) {
         return
@@ -1227,6 +1352,7 @@ fun destroyScheduler(sched: CPointer<U8>) {
     freeBytes(sched)
 }
 
+/// Allocates a worker pool of `count` workers for `kind` and records it in `sched`.
 fun initWorkerPool(sched: CPointer<U8>, kind: U64, count: USize) -> Bool {
     if count == 0 {
         if kind == kindBlocking {
@@ -1276,6 +1402,7 @@ fun initWorkerPool(sched: CPointer<U8>, kind: U64, count: USize) -> Bool {
     return true
 }
 
+/// Allocates and initializes the scheduler and its shared tables before workers are started.
 fun initSchedulerStorage(asyncWorkers: USize, blockingWorkers: USize) -> CPointer<U8> {
     let sched = allocBytes(schedSize)
     if isNull::<U8>(sched) {
@@ -1343,12 +1470,15 @@ fun initSchedulerStorage(asyncWorkers: USize, blockingWorkers: USize) -> CPointe
     return sched
 }
 
+/// Starts one host thread per worker in the pool for `kind`.
 fun spawnPoolWorkers(sched: CPointer<U8>, kind: U64) -> Bool {
     let workers = poolArray(sched, kind)
     let count = poolCount(sched, kind)
     var index: USize = 0
     while index < count {
         let worker = workerAt(workers, index)
+        // Account for the worker reference before spawning so a fast-exiting
+        // thread cannot drop `workersAlive` to zero while the creator is still here.
         let aliveSlot = slotU64(sched, schedWorkersAlive)
         let _ = atomicFetchAddU64(aliveSlot, 1)
         var threadId: U64 = 0
@@ -1366,6 +1496,7 @@ fun spawnPoolWorkers(sched: CPointer<U8>, kind: U64) -> Bool {
     return true
 }
 
+/// Shuts down a partially created scheduler, drops the setup reference, and returns null.
 fun failSchedulerCreate(sched: CPointer<U8>) -> CPointer<U8> {
     atomicStoreU64(slotU64(sched, schedShutdown), 1)
     wakeAllWorkers(sched)
@@ -1374,9 +1505,13 @@ fun failSchedulerCreate(sched: CPointer<U8>) -> CPointer<U8> {
 }
 
 // ============================================================================
-// 导出接口
+// Exported interface
 // ============================================================================
 
+/// Creates a scheduler with `asyncWorkers` async lanes and `blockingWorkers` blocking lanes.
+///
+/// Both counts zero is rejected. Returns a scheduler handle owned by the caller, or null
+/// when initialization or worker thread creation fails. Release it with `taskRuntimeRelease`.
 @Export("runtime.task.runtimeCreate") @May(Alloc, Sync, State, Block) @NoPanic
 @Abi(C)
 pub fun taskRuntimeCreate(asyncWorkers: USize, blockingWorkers: USize) -> CPointer<U8> {
@@ -1397,12 +1532,18 @@ pub fun taskRuntimeCreate(asyncWorkers: USize, blockingWorkers: USize) -> CPoint
     return sched
 }
 
+/// Releases one owned reference to `sched`; a null pointer is a no-op.
+///
+/// Dropping the last reference signals every worker to stop and frees the scheduler once
+/// all workers have exited.
 @Export("runtime.task.runtimeRelease") @May(Sync, State) @NoAlloc @NoPanic
 @Abi(C)
 pub fun taskRuntimeRelease(sched: CPointer<U8>) {
     releaseScheduler(sched)
 }
 
+/// Allocates, initializes, and registers a wake slot for a new task node.
+/// Returns null when the scheduler, entry function, or pool is unavailable.
 fun createNode(
     sched: CPointer<U8>,
     kind: U64,
@@ -1444,6 +1585,7 @@ fun createNode(
     return node
 }
 
+/// Creates a task node and enqueues it on `sched`.
 fun spawnNode(
     sched: CPointer<U8>,
     kind: U64,
@@ -1458,6 +1600,11 @@ fun spawnNode(
     return node
 }
 
+/// Spawns an async task on `sched` that invokes `entry(context)`.
+///
+/// `entry` must be non-null and `context` is passed through unchanged, staying caller-owned.
+/// Returns a task handle owned by the caller (release with `taskRelease`), or null when the
+/// scheduler, entry, async pool, or allocation is unavailable.
 @Export("runtime.task.spawn") @May(Alloc, Sync, State) @NoPanic
 @Abi(C)
 pub fun taskSpawn(
@@ -1470,6 +1617,9 @@ pub fun taskSpawn(
 
 /// Creates an async task and polls it once on the calling thread before it can
 /// be handed off to the worker pool.
+///
+/// `entry` must be non-null and `context` stays caller-owned. Returns a task handle owned by
+/// the caller (release with `taskRelease`), or null on creation failure.
 @Export("runtime.task.spawnLocal") @May(Alloc, Sync, State, Block) @NoPanic
 @Abi(C)
 pub fun taskSpawnLocal(
@@ -1485,6 +1635,11 @@ pub fun taskSpawnLocal(
     return node
 }
 
+/// Spawns a blocking task on `sched` that invokes `entry(context)`.
+///
+/// `entry` must be non-null and `context` stays caller-owned. Returns a task handle owned
+/// by the caller (release with `taskRelease`), or null when the scheduler, entry, blocking
+/// pool, or allocation is unavailable.
 @Export("runtime.task.spawnBlocking") @May(Alloc, Sync, State) @NoPanic
 @Abi(C)
 pub fun taskSpawnBlocking(
@@ -1496,6 +1651,8 @@ pub fun taskSpawnBlocking(
 }
 
 /// Returns the scheduler of the currently executing task, or null outside a task.
+///
+/// The returned pointer is borrowed and must not be released by the caller.
 @Export("runtime.task.currentScheduler") @May(Sync) @NoAlloc @NoPanic @NoBlock
 @Abi(C)
 pub fun taskCurrentScheduler() -> CPointer<U8> {
@@ -1506,12 +1663,20 @@ pub fun taskCurrentScheduler() -> CPointer<U8> {
     return nodeSched(current)
 }
 
+/// Wakes the task identified by `token`, a nonzero value obtained from `taskCurrentTask`.
+///
+/// Zero or stale tokens are ignored. Waking a running task sets a pending wakeup so it runs
+/// again after its current invocation returns.
 @Export("runtime.task.wake") @May(Sync, State, Block) @NoAlloc @NoPanic
 @Abi(C)
 pub fun taskWake(token: U64) {
     wakeByToken(token)
 }
 
+/// Requests cooperative cancellation of `task`.
+///
+/// Returns `0` when the cancellation flag was set, or `1` when `task` is null or already
+/// completed. The task observes the request through `taskCurrentCancelled`.
 @Export("runtime.task.cancel") @May(Sync, State) @NoAlloc @NoPanic
 @Abi(C)
 pub fun taskCancel(task: CPointer<U8>) -> I32 {
@@ -1526,6 +1691,11 @@ pub fun taskCancel(task: CPointer<U8>) -> I32 {
     return 0
 }
 
+/// Blocks until `task` completes.
+///
+/// Returns `0` when the task is completed (including already completed at entry), or `1`
+/// when `task` is null, has no wait bucket, cannot acquire a wait record, or the wait
+/// itself fails before completion.
 @Export("runtime.task.wait") @May(Sync, State, Block) @NoAlloc @NoPanic
 @Abi(C)
 pub fun taskWait(task: CPointer<U8>) -> I32 {
@@ -1548,6 +1718,8 @@ pub fun taskWait(task: CPointer<U8>) -> I32 {
         returnWaitRecord(sched, record)
         return 1
     }
+    // Recheck completion under the bucket lock before linking the wait record;
+    // completeNode signals waiters under the same lock.
     if (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) != 0 {
         let _ = unlockMutex(bucket)
         returnWaitRecord(sched, record)
@@ -1565,6 +1737,7 @@ pub fun taskWait(task: CPointer<U8>) -> I32 {
         }
     }
     let _ = atomicFetchSubU64(waitersSlot, 1)
+    // Unlink the wait record from the task's waiter list before returning it to the pool.
     var previous: U64 = 0
     var current = readU64(task, nodeWaitHead)
     let target = pointerToU64(record)
@@ -1590,6 +1763,10 @@ pub fun taskWait(task: CPointer<U8>) -> I32 {
     return 0
 }
 
+/// Reports whether `task` has completed.
+///
+/// Returns `1` when `task` is non-null and completed, or `0` otherwise including a null
+/// pointer. The check is a single atomic load and does not consume the handle.
 @Export("runtime.task.isCompleted") @May(Sync) @NoAlloc @NoPanic @NoBlock
 @Abi(C)
 pub fun taskIsCompleted(task: CPointer<U8>) -> I32 {
@@ -1602,12 +1779,18 @@ pub fun taskIsCompleted(task: CPointer<U8>) -> I32 {
     return 0
 }
 
+/// Registers `waiterId` to be woken when `task` completes.
+///
+/// `waiterId` is a task token from `taskCurrentTask`; `0` clears the waiter. The previous
+/// waiter reference is released. Returns `0` on success, or `1` when `task` is null or
+/// already completed, in which case the new waiter is not registered.
 @Export("runtime.task.registerWaiter") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
 @Abi(C)
 pub fun taskRegisterWaiter(task: CPointer<U8>, waiterId: U64) -> I32 {
     if isNull::<U8>(task) {
         return 1
     }
+    // Retain the waiter node from its token so completion cannot free it while we link it.
     var waiterNode = nullPtr::<U8>()
     if waiterId != 0 {
         waiterNode = retainNodeByToken(waiterId)
@@ -1619,6 +1802,7 @@ pub fun taskRegisterWaiter(task: CPointer<U8>, waiterId: U64) -> I32 {
         releaseNode(waiterNode)
         return 1
     }
+    // Publish the new waiter; the previous waiter's retained reference is released below.
     var previous: U64 = 0
     while true {
         let current = atomicLoadU64(ptrAsConst(waiterSlot))
@@ -1643,12 +1827,18 @@ pub fun taskRegisterWaiter(task: CPointer<U8>, waiterId: U64) -> I32 {
     return 0
 }
 
+/// Releases one task handle reference previously returned by a spawn function.
+///
+/// A null pointer or zero token is a no-op. When the last reference is released, the task
+/// node returns to the scheduler pool.
 @Export("runtime.task.release") @May(Sync, State) @NoAlloc @NoPanic
 @Abi(C)
 pub fun taskRelease(task: CPointer<U8>) {
     releaseNode(task)
 }
 
+/// Returns the wake token of the currently executing task, or `0` outside a task or when
+/// no token is assigned.
 @Export("runtime.task.currentTask") @May(Sync) @NoAlloc @NoPanic @NoBlock
 @Abi(C)
 pub fun taskCurrentTask() -> U64 {
@@ -1659,6 +1849,9 @@ pub fun taskCurrentTask() -> U64 {
     return readU64(current, nodeSlotToken)
 }
 
+/// Reports whether the currently executing task has a cancellation request.
+///
+/// Returns `1` when cancellation was requested, or `0` otherwise (including outside a task).
 @Export("runtime.task.currentCancelled") @May(Sync) @NoAlloc @NoPanic @NoBlock
 @Abi(C)
 pub fun taskCurrentCancelled() -> I32 {

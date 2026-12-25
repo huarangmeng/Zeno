@@ -1,4 +1,8 @@
-//! 运行时 sys 进程原语门面：流式运行编排与平台后端分派。
+//! Process primitive facade: streaming spawn dispatch and captured-output run orchestration.
+//!
+//! Low-level spawn, wait, signal, and release operations dispatch through
+//! `OsProc` to the PAL backend selected for the target platform. `run` and its
+//! helpers build on those primitives plus `sys.poll` to capture child output.
 
 use core.ffi.CPointer
 use core.raw.{addressOfMut, isNull, nullPtr, ptrAdd, ptrAsConst, ptrCast, ptrReadMut, ptrWrite}
@@ -19,14 +23,29 @@ use runtime.sys.pal.posix.proc.OsProc
 @Os(Windows)
 use runtime.sys.pal.windows.proc.OsProc
 
+/// Terminates the calling process with exit status `code`, running host cleanup handlers.
+///
+/// Never returns; dispatches to `OsProc.exitProcess`.
 pkg fun exitProcess(code: I32) -> Never {
     return OsProc.exitProcess(code)
 }
 
+/// Terminates the calling process immediately with exit status `code` without running cleanup handlers.
+///
+/// Dispatches to `OsProc.exitImmediate`.
 pkg fun exitImmediate(code: I32) {
     OsProc.exitImmediate(code)
 }
 
+/// Starts `command` and returns the child process handle plus optional cleaned pipe handles.
+///
+/// `flags` selects standard stream wiring: bit 0 pipe stdin, bit 1 pipe stdout,
+/// bit 2 pipe stderr, bit 3 null stdin, bit 4 null stdout, bit 5 null stderr;
+/// other bits or piping and nulling the same stream are invalid. `outProcess`
+/// receives the backend process state pointer, and `outStdin`, `outStdout`, and
+/// `outStderr` receive pipe tokens (`0` when the stream is not piped). All out
+/// parameters must be non-null and are zeroed on failure. Returns `statusOk` or
+/// a status code; dispatches to `OsProc.spawnStreaming`.
 pkg fun spawnStreaming(
     command: RuntimeProcCommand,
     flags: U32,
@@ -38,10 +57,22 @@ pkg fun spawnStreaming(
     return OsProc.spawnStreaming(command, flags, outProcess, outStdin, outStdout, outStderr)
 }
 
+/// Attempts to reap `process` without blocking.
+///
+/// Writes the exit information to `outExit` when the child has exited and
+/// returns `statusOk`, or returns `statusWouldBlock` while it is still running.
+/// Dispatches to `OsProc.tryWaitChild`.
 pkg fun tryWaitChild(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I32 {
     return OsProc.tryWaitChild(process, outExit)
 }
 
+/// Waits for `process` to exit, optionally with a timeout.
+///
+/// When `waitForever` is true this ignores `timeoutMilliseconds` and waits
+/// indefinitely. Otherwise waits up to `timeoutMilliseconds` and returns
+/// `statusWouldBlock` on timeout. Writes exit information to `outExit` when it
+/// is non-null. Returns `statusOk`, `statusWouldBlock`, or another status code;
+/// dispatches to `OsProc.waitChild`.
 pkg fun waitChild(
     process: CPointer<U8>,
     timeoutMilliseconds: U64,
@@ -51,28 +82,42 @@ pkg fun waitChild(
     return OsProc.waitChild(process, timeoutMilliseconds, waitForever, outExit)
 }
 
+/// Sends `signalNumber` to the child `process`.
+///
+/// Returns `statusOk` when the signal was delivered or the child had already
+/// exited, or a status code; dispatches to `OsProc.killChild`.
 pkg fun killChild(process: CPointer<U8>, signalNumber: I32) -> I32 {
     return OsProc.killChild(process, signalNumber)
 }
 
+/// Releases `process` without waiting and arranges reaping of a still-running child.
+///
+/// Dispatches to `OsProc.abandonChild`.
 pkg fun abandonChild(process: CPointer<U8>) {
     OsProc.abandonChild(process)
 }
 
+/// Reaps `process` if it has exited and frees its state, returning `statusWouldBlock` while still running.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsProc.releaseChild`.
 pkg fun releaseChild(process: CPointer<U8>) -> I32 {
     return OsProc.releaseChild(process)
 }
 
+/// Infinite wait timeout sentinel passed to `waitChild` by `run`.
 const maxRunWaitMillis: U64 = 18446744073709551615
 
+/// Size in bytes of the reusable read chunk used when draining captured pipes.
 const runPipeChunkSize: USize = 8192
 
+/// Closes a captured pipe token, treating `0` as already closed and ignoring close errors.
 fun closeRunStream(handle: U64) {
     if handle != 0 {
         let _ = io.closeHandle(handle)
     }
 }
 
+/// Frees any non-null storage owned by the two captured output buffers.
 fun freeRunBuffers(stdoutBuffer: RuntimeHostBuffer, stderrBuffer: RuntimeHostBuffer) {
     if stdoutBuffer.data != nullPtr::<U8>() {
         freeBytes(stdoutBuffer.data)
@@ -82,6 +127,12 @@ fun freeRunBuffers(stdoutBuffer: RuntimeHostBuffer, stderrBuffer: RuntimeHostBuf
     }
 }
 
+/// Drains both captured pipe tokens until EOF, polling them together and appending chunks to new host buffers.
+///
+/// `outStdout` and `outStderr` are zeroed first and receive host-owned buffers on
+/// success (non-null storage even for empty streams); the caller releases them.
+/// Pipes are closed when EOF is reached or on error. Returns `statusOk` or a
+/// status code; on failure partial buffers are freed and outputs stay zeroed.
 fun drainRunStreams(
     stdoutToken: U64,
     stderrToken: U64,
@@ -100,6 +151,7 @@ fun drainRunStreams(
     var stderrBuffer = zeroHostBuffer()
     var activeStdout = stdoutToken != 0
     var activeStderr = stderrToken != 0
+    // Poll item handles point at these copies so each item can carry its own handle storage.
     var stdoutHandle: U64 = stdoutToken
     var stderrHandle: U64 = stderrToken
     var status: I32 = statusOk
@@ -121,6 +173,7 @@ fun drainRunStreams(
             let handlePtr: CPointer<U8> = trust {
                 ptrCast::<U64, U8>(addressOfMut::<U64>(mut stdoutHandle))
             }
+            // Event bit 1 requests readability.
             ptrWrite::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(itemsPtr, itemCount), RuntimePollItem {
                 handle: handlePtr,
                 events: 1u32,
@@ -133,6 +186,7 @@ fun drainRunStreams(
             let handlePtr: CPointer<U8> = trust {
                 ptrCast::<U64, U8>(addressOfMut::<U64>(mut stderrHandle))
             }
+            // Event bit 1 requests readability.
             ptrWrite::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(itemsPtr, itemCount), RuntimePollItem {
                 handle: handlePtr,
                 events: 1u32,
@@ -141,6 +195,7 @@ fun drainRunStreams(
             itemCount += 1
         }
         var ready: USize = 0
+        // Passing the max U64 timeout makes the poll wait until a pipe becomes ready.
         let pollStatus = pollHandles(
             itemsPtr,
             itemCount,
@@ -165,10 +220,12 @@ fun drainRunStreams(
                 var count: USize = 0
                 let readStatus = io.readHandle(stdoutToken, chunk, runPipeChunkSize, addressOfMut::<USize>(mut count))
                 if readStatus == statusInterrupted || readStatus == statusWouldBlock {
+                    // Transient failure: retry on the next poll iteration.
                 } else if readStatus != statusOk {
                     status = readStatus
                     stop = true
                 } else if count == 0 {
+                    // EOF on stdout closes the stream and stops polling it.
                     activeStdout = false
                     closeRunStream(stdoutToken)
                 } else if count <= runPipeChunkSize && status == statusOk {
@@ -177,6 +234,7 @@ fun drainRunStreams(
                         status = appendStatus
                     }
                 } else if count > runPipeChunkSize {
+                    // The backend reported more bytes than the chunk buffer can hold.
                     status = statusInvalidArgument
                     stop = true
                 }
@@ -188,10 +246,12 @@ fun drainRunStreams(
                 var count: USize = 0
                 let readStatus = io.readHandle(stderrToken, chunk, runPipeChunkSize, addressOfMut::<USize>(mut count))
                 if readStatus == statusInterrupted || readStatus == statusWouldBlock {
+                    // Transient failure: retry on the next poll iteration.
                 } else if readStatus != statusOk {
                     status = readStatus
                     stop = true
                 } else if count == 0 {
+                    // EOF on stderr closes the stream and stops polling it.
                     activeStderr = false
                     closeRunStream(stderrToken)
                 } else if count <= runPipeChunkSize && status == statusOk {
@@ -200,6 +260,7 @@ fun drainRunStreams(
                         status = appendStatus
                     }
                 } else if count > runPipeChunkSize {
+                    // The backend reported more bytes than the chunk buffer can hold.
                     status = statusInvalidArgument
                     stop = true
                 }
@@ -211,6 +272,7 @@ fun drainRunStreams(
     }
     freeBytes(chunk)
     if status != statusOk {
+        // Close any pipe that never reached EOF and release partially captured data.
         if activeStdout {
             closeRunStream(stdoutToken)
         }
@@ -235,11 +297,19 @@ fun drainRunStreams(
     return statusOk
 }
 
+/// Runs `command` to completion, optionally capturing its stdout and stderr.
+///
+/// When `command.captureOutput` is nonzero both streams are piped and captured
+/// into host-owned buffers stored in `outResult`. On success `outResult` owns
+/// those buffers and the caller frees them through `runtime.proc.resultFree` or
+/// `hostBufferFree`. The child state is released on every path; failures kill
+/// and reap the child before returning without writing `outResult`. Returns
+/// `statusOk` or a status code.
 pkg fun run(command: RuntimeProcCommand, outResult: CPointer<RuntimeProcResult>) -> I32 {
     let capture = command.captureOutput != 0
     var flags: U32 = 0
     if capture {
-        flags = 6u32 // pipe stdout and stderr
+        flags = 6u32 // 6 = pipe stdout (2) | pipe stderr (4)
     }
     var process: CPointer<U8> = nullPtr::<U8>()
     var stdinToken: U64 = 0
@@ -266,6 +336,7 @@ pkg fun run(command: RuntimeProcCommand, outResult: CPointer<RuntimeProcResult>)
             addressOfMut::<RuntimeHostBuffer>(mut stderrBytes),
         )
         if drainStatus != statusOk {
+            // Kill and reap the child so the pipe readers cannot hang or leave a zombie.
             let _ = killChild(process, 9)
             var ignoredExit = RuntimeProcExit {
                 exitCode: 0, hasSignal: 0, signalNumber: 0, reserved: 0,
@@ -278,6 +349,7 @@ pkg fun run(command: RuntimeProcCommand, outResult: CPointer<RuntimeProcResult>)
     var exit = RuntimeProcExit { exitCode: 0, hasSignal: 0, signalNumber: 0, reserved: 0 }
     let waitStatus = waitChild(process, maxRunWaitMillis, true, addressOfMut::<RuntimeProcExit>(mut exit))
     if waitStatus != statusOk {
+        // Kill, reap, and release the child before returning the wait failure.
         let _ = killChild(process, 9)
         var cleanupExit = RuntimeProcExit {
             exitCode: 0, hasSignal: 0, signalNumber: 0, reserved: 0,
@@ -289,6 +361,7 @@ pkg fun run(command: RuntimeProcCommand, outResult: CPointer<RuntimeProcResult>)
     }
     let releaseStatus = releaseChild(process)
     if releaseStatus != statusOk {
+        // Release failure leaves the child state unfreed; captured buffers are ours to free.
         freeRunBuffers(stdoutBytes, stderrBytes)
         return releaseStatus
     }

@@ -1,4 +1,8 @@
-//! Windows 单调时钟、墙钟、睡眠与本地时区偏移后端（`TimeBackend`）。
+//! Windows monotonic clock, wall clock, sleep, and local timezone offset backend (`TimeBackend`).
+//!
+//! Uses `QueryPerformanceCounter`/`QueryPerformanceFrequency` for monotonic time,
+//! `GetSystemTimePreciseAsFileTime` for wall time, `SleepEx` for sleeping, and
+//! `GetTimeZoneInformation` for the current local offset.
 @!Os(Windows)
 
 use core.ffi.CPointer
@@ -8,39 +12,73 @@ use runtime.sys.error.{lastError, statusFromError}
 use runtime.sys.pal.contract.TimeBackend
 use runtime.sys.status.{statusInvalidArgument, statusOk, statusSystemError}
 
+/// Largest value representable by `U64`; also the "infinite wait" sentinel in this module.
 const maxU64: U64 = 18446744073709551615
+/// Nanoseconds per second.
 const nanosPerSecond: U64 = 1000000000
 
+/// `QueryPerformanceCounter`: writes the current high-resolution performance counter value
+/// (in ticks) to `counter`.
+///
+/// Returns a nonzero value on success or `0` on failure.
 @Export("QueryPerformanceCounter")
 trust extern "C" fun cQueryPerformanceCounter(counter: CPointer<U64>) -> I32
 
+/// `QueryPerformanceFrequency`: writes the performance counter frequency (ticks per second)
+/// to `frequency`.
+///
+/// Returns a nonzero value on success or `0` on failure.
 @Export("QueryPerformanceFrequency")
 trust extern "C" fun cQueryPerformanceFrequency(frequency: CPointer<U64>) -> I32
 
+/// `GetSystemTimePreciseAsFileTime`: writes the current UTC system time as a `FILETIME`
+/// value (100-nanosecond intervals since 1601-01-01 UTC) to `fileTime`.
 @Export("GetSystemTimePreciseAsFileTime")
 trust extern "C" fun cGetSystemTimePreciseAsFileTime(fileTime: CPointer<U64>)
 
+/// `GetTimeZoneInformation`: fills the `TIME_ZONE_INFORMATION` structure at `outInfo` and
+/// returns the time zone state (`0` unknown, `1` standard, `2` daylight).
+///
+/// `outInfo` must provide at least 172 bytes of writable storage; returns `0xFFFFFFFF`
+/// (`TIME_ZONE_ID_INVALID`) on failure with the last error set.
 @Export("GetTimeZoneInformation")
 trust extern "C" fun cWinGetTimeZoneInformation(outInfo: CPointer<U8>) -> U32
 
+/// `SleepEx`: suspends the calling thread for `milliseconds` or until an I/O completion
+/// callback runs when `alertable` is nonzero.
+///
+/// A value of `0` yields the remainder of the time slice. Returns `0` when the full interval
+/// elapsed or the alertable wait was interrupted.
 @Export("SleepEx")
 trust extern "C" fun cWinSleepEx(milliseconds: U32, alertable: I32) -> U32
 
+/// Computes `remainder * nanosPerSecond / frequency` without overflowing `U64`.
+///
+/// When `remainder * nanosPerSecond` fits in `U64` the direct multiply-then-divide path is
+/// used. Otherwise the product is formed bit by bit (binary long multiplication against
+/// `nanosPerSecond`) while maintaining a fractional remainder modulo `frequency`, which keeps
+/// every intermediate value below `2 * frequency`. `remainder` must be less than `frequency`
+/// and `frequency` must be nonzero.
+@Pure @NoAlloc @NoPanic
 fun scaleCounterRemainder(remainder: U64, frequency: U64) -> U64 {
     if remainder <= maxU64 / nanosPerSecond {
         return (remainder *% nanosPerSecond) / frequency
     }
     var quotient: U64 = 0
     var fraction: U64 = 0
+    // Bit 29 down to 0 covers the 30-bit value of `nanosPerSecond` (1e9 < 2^30).
     var bit: U64 = 536870912
     while bit != 0 {
         quotient *%= 2
+        // Double the fraction and reduce modulo `frequency`, avoiding overflow by comparing
+        // `fraction` against `frequency - fraction`.
         if fraction >= frequency -% fraction {
             fraction -%= frequency -% fraction
             quotient +%= 1
         } else {
             fraction *%= 2
         }
+        // Add `remainder` for every set bit of `nanosPerSecond`, reducing modulo `frequency`.
         if (nanosPerSecond & bit) != 0 {
             if fraction >= frequency -% remainder {
                 fraction -%= frequency -% remainder
@@ -54,9 +92,15 @@ fun scaleCounterRemainder(remainder: U64, frequency: U64) -> U64 {
     return quotient
 }
 
+/// Windows implementation of `TimeBackend`.
 pkg copy struct OsTime {}
 
 impl TimeBackend for OsTime {
+    /// Writes the monotonic clock reading in nanoseconds to `outNanos`.
+    ///
+    /// Converts performance counter ticks through the counter frequency and rejects a result
+    /// that would overflow `U64`. Returns `statusInvalidArgument` for a null output,
+    /// `statusSystemError` when a Win32 query fails or the conversion overflows, or `statusOk`.
     fun monotonicNanos(outNanos: CPointer<U64>) -> I32 {
         return trust {
             if isNull::<U64>(outNanos) {
@@ -74,6 +118,7 @@ impl TimeBackend for OsTime {
             let seconds = ticks / frequency
             let remainder = ticks % frequency
             let subsecNanos = scaleCounterRemainder(remainder, frequency)
+            // Reject readings whose nanosecond representation would wrap.
             if seconds > (maxU64 - subsecNanos) / nanosPerSecond {
                 return statusSystemError
             }
@@ -82,6 +127,10 @@ impl TimeBackend for OsTime {
         }
     }
 
+    /// Writes the wall-clock time in Unix seconds to `outSecs`.
+    ///
+    /// Times before the Unix epoch are clamped to `0`. Returns `statusInvalidArgument` for a
+    /// null output or `statusOk`.
     fun wallUnixSecs(outSecs: CPointer<U64>) -> I32 {
         return trust {
             if isNull::<U64>(outSecs) {
@@ -90,17 +139,23 @@ impl TimeBackend for OsTime {
             ptrWrite::<U64>(outSecs, 0)
             var fileTime: U64 = 0
             cGetSystemTimePreciseAsFileTime(addressOfMut::<U64>(mut fileTime))
+            // 100-nanosecond intervals between 1601-01-01 and 1970-01-01.
             const windowsToUnix100ns: U64 = 116444736000000000
             if fileTime <= windowsToUnix100ns {
                 ptrWrite::<U64>(outSecs, 0)
             } else {
                 let unix100ns = fileTime - windowsToUnix100ns
+                // 10,000,000 units of 100 ns per second.
                 ptrWrite::<U64>(outSecs, unix100ns / 10000000)
             }
             return statusOk
         }
     }
 
+    /// Writes the wall-clock time in Unix nanoseconds to `outNanos`.
+    ///
+    /// Times before the Unix epoch or conversions that would overflow saturate to `0` or
+    /// `U64` max respectively. Returns `statusInvalidArgument` for a null output or `statusOk`.
     fun wallUnixNanos(outNanos: CPointer<U64>) -> I32 {
         return trust {
             if isNull::<U64>(outNanos) {
@@ -109,11 +164,13 @@ impl TimeBackend for OsTime {
             ptrWrite::<U64>(outNanos, 0)
             var fileTime: U64 = 0
             cGetSystemTimePreciseAsFileTime(addressOfMut::<U64>(mut fileTime))
+            // 100-nanosecond intervals between 1601-01-01 and 1970-01-01.
             const windowsToUnix100ns: U64 = 116444736000000000
             if fileTime <= windowsToUnix100ns {
                 return statusOk
             }
             let unix100ns = fileTime - windowsToUnix100ns
+            // Converting 100 ns units to nanoseconds multiplies by 100; saturate on overflow.
             if unix100ns > maxU64 / 100 {
                 ptrWrite::<U64>(outNanos, maxU64)
                 return statusOk
@@ -123,16 +180,23 @@ impl TimeBackend for OsTime {
         }
     }
 
+    /// Suspends the calling thread for at least `nanosIn` nanoseconds.
+    ///
+    /// Rounds up to whole milliseconds and sleeps in chunks that fit `DWORD` millisecond
+    /// counts (the largest finite wait is `4294967294`; `4294967295` is `INFINITE`).
+    /// Returns `statusOk`.
     fun sleepNanos(nanosIn: U64) -> I32 {
         let maxFiniteMs: U64 = 4294967294
         var remaining = nanosIn
         while remaining != 0 {
+            // Round up so the sleep is never shorter than requested.
             let millis = (remaining +% 999999) / 1000000
             var chunk = millis
             if chunk > maxFiniteMs {
                 chunk = maxFiniteMs
             }
             let sleepMilliseconds: U32 = if chunk == 0 { 0 } else { U32.truncate(chunk) }
+            // Non-alertable sleep; the return value carries no error status.
             let _ = trust { cWinSleepEx(sleepMilliseconds, 0) }
             if chunk >= millis {
                 return statusOk
@@ -142,25 +206,36 @@ impl TimeBackend for OsTime {
         return statusOk
     }
 
+    /// Writes the current local timezone offset in seconds east of UTC to `outOffset`.
+    ///
+    /// Reads `GetTimeZoneInformation`, adds the daylight bias when daylight saving time is
+    /// active, and negates the Win32 bias (which is UTC minus local time). Returns
+    /// `statusInvalidArgument` for a null output, a mapped host status on query failure,
+    /// `statusSystemError` when the result lies outside `[-86400, 86400]`, or `statusOk`.
     fun localOffsetSecs(outOffset: CPointer<I32>) -> I32 {
         return trust {
             if isNull::<I32>(outOffset) {
                 return statusInvalidArgument
             }
             ptrWrite::<I32>(outOffset, 0)
+            // 256 bytes covers `TIME_ZONE_INFORMATION` (172 bytes) with alignment headroom.
             var infoBuf: Array<U64, 32> = [
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ]
             let info: CPointer<U8> = ptrCast::<Array<U64, 32>, U8>(addressOfMut::<Array<U64, 32>>(mut infoBuf))
             let zoneId = cWinGetTimeZoneInformation(info)
+            // 0xFFFFFFFF is `TIME_ZONE_ID_INVALID`.
             if zoneId == 4294967295 {
                 return statusFromError(lastError())
             }
+            // `Bias` is the first `LONG` (offset 0), in minutes.
             var bias: I64 = ptrReadMut::<I32>(ptrCast::<U8, I32>(info)) as I64
+            // `DaylightBias` sits at offset 168; add it when zoneId is `TIME_ZONE_ID_DAYLIGHT` (2).
             if zoneId == 2 {
                 bias += ptrReadMut::<I32>(ptrCast::<U8, I32>(ptrAdd::<U8>(info, 168))) as I64
             }
+            // Win32 bias is minutes west of UTC, so the east-positive offset is negated.
             let offset = -bias * 60
             if offset < -86400 || offset > 86400 {
                 return statusSystemError

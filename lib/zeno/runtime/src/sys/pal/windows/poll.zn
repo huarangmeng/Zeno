@@ -1,4 +1,7 @@
-//! Windows 多路就绪等待后端（管道与文件探测，`PollBackend`）。
+//! Windows multi-handle readiness backend (pipe and file probing, `PollBackend`).
+//!
+//! Windows has no general `poll` equivalent, so readiness is probed per handle with
+//! `GetFileType` and `PeekNamedPipe` while the calling thread polls or sleeps.
 @!Os(Windows)
 
 use core.ffi.CPointer
@@ -10,9 +13,16 @@ use runtime.sys.status.{statusInvalidArgument, statusOk}
 use runtime.sys.time.{monotonicNanos, sleepNanos}
 use runtime.sys.types.RuntimePollItem
 
+/// `GetFileType`: returns the type of file backing `handle` (`1` disk, `2` character device,
+/// `3` pipe, `0` unknown).
 @Export("GetFileType")
 trust extern "C" fun cGetFileType(handle: CPointer<U8>) -> U32
 
+/// `PeekNamedPipe`: copies or inspects data available on pipe `handle` without removing it.
+///
+/// Passing a null `buffer` with `bufferSize` `0` only queries availability through
+/// `outAvailable`; the other out parameters may be null. Returns a nonzero value on success or
+/// `0` on failure with the last error set.
 @Export("PeekNamedPipe")
 trust extern "C" fun cPeekNamedPipe(
     handle: CPointer<U8>,
@@ -23,6 +33,14 @@ trust extern "C" fun cPeekNamedPipe(
     outLeft: CPointer<U32>,
 ) -> I32
 
+/// Computes the ready event bits for one handle from `events`.
+///
+/// `handleValue` is the raw Win32 handle encoded as an integer; `events` uses runtime bits `1`
+/// (read), `2` (write), and `4` (error). `typeSlot` optionally caches the file type across
+/// polls: on the first pass (`first` true) the type is queried and stored, later passes reuse
+/// it. Disk files and character devices are always reported ready for every requested event.
+/// For pipes, available input reports bit `1`, requested output requests report bit `2`, and
+/// closed/broken pipes report bits `1 | 4`.
 fun windowsHandleReady(handleValue: U64, events: U32, typeSlot: CPointer<U64>, first: Bool) -> U32 {
     if handleValue == 0 {
         return 0
@@ -37,11 +55,12 @@ fun windowsHandleReady(handleValue: U64, events: U32, typeSlot: CPointer<U64>, f
     } else {
         fileType = U32.truncate(ptrReadMut::<U64>(typeSlot))
     }
+    // FILE_TYPE_DISK (1) and FILE_TYPE_CHAR (2) are always readable and writable.
     if fileType == 1 || fileType == 2 {
-        // 磁盘文件与字符设备始终可读写。
         return events
     }
     if fileType == 3 {
+        // FILE_TYPE_PIPE (3): query bytes buffered without consuming them.
         var available: U32 = 0
         let ok: I32 = trust {
             cPeekNamedPipe(handle, nullPtr::<U8>(), 0u32, nullPtr::<U32>(),
@@ -49,6 +68,8 @@ fun windowsHandleReady(handleValue: U64, events: U32, typeSlot: CPointer<U64>, f
         }
         if ok == 0 {
             let error = lastError()
+            // ERROR_BROKEN_PIPE (109), ERROR_NO_DATA (232), ERROR_PIPE_NOT_CONNECTED (233):
+            // the write end is gone, so surface readable plus error.
             if error == 109 || error == 232 || error == 233 {
                 return 1u32 | 4u32
             }
@@ -57,6 +78,7 @@ fun windowsHandleReady(handleValue: U64, events: U32, typeSlot: CPointer<U64>, f
         if (events & 1u32) != 0 && available > 0 {
             return 1u32
         }
+        // A pipe is assumed writable whenever output was requested.
         if (events & 2u32) != 0 {
             return 2u32
         }
@@ -65,9 +87,17 @@ fun windowsHandleReady(handleValue: U64, events: U32, typeSlot: CPointer<U64>, f
     return 0
 }
 
+/// Windows implementation of `PollBackend`.
 pkg copy struct OsPoll {}
 
 impl PollBackend for OsPoll {
+    /// Probes `count` poll items for readiness, waiting up to `timeoutNanos`.
+    ///
+    /// `U64` max is the infinite-wait sentinel; `0` performs a single non-blocking pass.
+    /// `scratch`, when non-null, must hold one `U64` slot per item and caches each handle's
+    /// file type across passes. Writes the number of ready items to `outReady`. Returns
+    /// `statusInvalidArgument` for null `outReady` or non-empty `items`, a clock status when
+    /// `monotonicNanos` fails, or `statusOk` on completion or timeout.
     fun pollHandles(
         items: CPointer<RuntimePollItem>,
         count: USize,
@@ -98,10 +128,12 @@ impl PollBackend for OsPoll {
                 let item = ptrReadMut::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index))
                 var revents: U32 = 0
                 if !isNull::<U8>(item.handle) {
+                    // Handles are stored as pointers to the raw Win32 handle value.
                     let handleValue = ptrReadMut::<U64>(ptrCast::<U8, U64>(item.handle))
                     let slot = if isNull::<U64>(scratch) { nullPtr::<U64>() } else { ptrAdd::<U64>(scratch, index) }
                     revents = windowsHandleReady(handleValue, item.events, slot, first)
                 }
+                // Write back both the preserved request and the computed readiness bits.
                 ptrWrite::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index), RuntimePollItem {
                     handle: item.handle,
                     events: item.events,
@@ -127,11 +159,13 @@ impl PollBackend for OsPoll {
                     return statusOk
                 }
                 var remaining = timeoutNanos - (now - start)
+                // Poll in short slices (1 ms) so readiness is noticed promptly.
                 if remaining > 1000000 {
                     remaining = 1000000
                 }
                 let _ = sleepNanos(remaining)
             } else {
+                // Infinite wait: sleep one millisecond between probe passes.
                 let _ = sleepNanos(1000000)
             }
         }

@@ -1,4 +1,7 @@
-//! POSIX 进程与流式管道后端（Darwin 与 Linux 共享，`ProcBackend`）。
+//! POSIX process and streaming-pipe backend shared by Darwin and Linux (`ProcBackend`).
+//!
+//! Owns `fork`/`execve` launch buffers, close-on-exec pipe setup, environment override
+//! merging, and child wait/reap bookkeeping.
 @!Os(Darwin, Linux)
 
 use core.ffi.{CConstPointer, CFunction, CPointer}
@@ -30,44 +33,69 @@ use runtime.sys.time.{monotonicNanos, sleepNanos}
 use runtime.sys.types.{RuntimeBytes, RuntimeProcCommand, RuntimeProcEnvEntry, RuntimeProcExit}
 use runtime.sys.util.{cStringLength, containsByte}
 
+/// Largest value representable by `USize`, used for overflow guards.
 const maxUsize: USize = 18446744073709551615
 
-// 共享进程 API
-
+/// libc `exit`: flushes stdio, runs `atexit` handlers, and terminates with `code`.
 @Export("exit")
 trust extern "C" fun cExit(code: I32) -> Never
 
+/// libc `_exit`: terminates immediately with `code` without flushing streams or running handlers.
 @Export("_exit")
 trust extern "C" fun cExitImmediate(code: I32)
 
+/// Descriptor pair returned by pipe creation.
+///
+/// `-1` marks an end that was already closed or never created.
 copy struct PosixPipePair {
+    /// Read end descriptor, or `-1` when unused.
     readFd: I32
+    /// Write end descriptor, or `-1` when unused.
     writeFd: I32
 }
 
+/// Owned pointer vector plus backing string storage for `argv`/`envp` arrays.
+///
+/// Both `values` and `storage` are heap allocations from `allocBytes` released with
+/// `freeBytes`; entries in `values` point into `storage` strings rather than owning them.
 copy struct PosixPointerArray {
+    /// NUL-terminated array of C string pointers.
     values: CPointer<CPointer<U8>>
+    /// Flat heap block holding the NUL-terminated strings referenced by `values`.
     storage: CPointer<U8>
 }
 
+/// libc `close`: closes descriptor `fd`; returns `0` on success or `-1` with `errno` set.
 @Export("close")
 trust extern "C" fun cPosixClose(fd: I32) -> I32
 
+/// libc `read`: reads up to `count` bytes from `fd` into `buffer`; returns bytes read,
+/// `0` at end of file, or `-1` with `errno` set.
 @Export("read")
 trust extern "C" fun cPosixRead(fd: I32, buffer: CPointer<U8>, count: USize) -> ISize
 
+/// libc `write`: writes up to `count` bytes from `buffer` to `fd`; returns bytes written
+/// or `-1` with `errno` set.
 @Export("write")
 trust extern "C" fun cPosixWrite(fd: I32, buffer: CConstPointer<U8>, count: USize) -> ISize
 
+/// libc `fork`: duplicates the process; returns the child `pid` in the parent, `0` in the
+/// child, or `-1` with `errno` set.
 @Export("fork")
 trust extern "C" fun cPosixFork() -> I32
 
+/// libc `dup2`: makes `newFd` refer to the same open file as `oldFd`, closing `newFd`
+/// first when necessary; returns `newFd` or `-1` with `errno` set.
 @Export("dup2")
 trust extern "C" fun cPosixDup2(oldFd: I32, newFd: I32) -> I32
 
+/// libc `chdir`: changes the working directory to NUL-terminated `path`; returns `0` or `-1`.
 @Export("chdir")
 trust extern "C" fun cPosixChdir(path: CPointer<U8>) -> I32
 
+/// libc `execve`: replaces the process image with NUL-terminated `path`, `argv`, and `envp`.
+///
+/// Returns only on failure, with `-1` and `errno` set.
 @Export("execve")
 trust extern "C" fun cPosixExecve(
     path: CPointer<U8>,
@@ -75,22 +103,40 @@ trust extern "C" fun cPosixExecve(
     envp: CPointer<CPointer<U8>>,
 ) -> I32
 
+/// libc `waitpid`: waits for child `pid` with `options` (for example `WNOHANG`); stores
+/// the raw wait status in `status` when non-null and returns the child `pid`, `0` when
+/// `WNOHANG` finds no exited child, or `-1` with `errno` set.
 @Export("waitpid")
 trust extern "C" fun cPosixWaitpid(pid: I32, status: CPointer<I32>, options: I32) -> I32
 
+/// libc `kill`: sends `signal` to `pid`; returns `0` on success or `-1` with `errno` set.
 @Export("kill")
 trust extern "C" fun cPosixKill(pid: I32, signal: I32) -> I32
 
+/// libc `getenv`: returns a borrowed pointer to the value of NUL-terminated `name`, or null.
+///
+/// The returned string belongs to libc environment storage and must not be freed.
 @Export("getenv")
 trust extern "C" fun cPosixGetenv(name: CConstPointer<U8>) -> CConstPointer<U8>
 
+/// Binding for the libc `environ` global symbol.
+///
+/// The symbol address is read as `&environ`; dereferencing that slot yields a
+/// null-terminated array of `key=value` C strings owned by libc.
 @Export("environ")
 trust extern "C" fun cPosixEnviron() -> CPointer<CPointer<U8>>
 
+/// Signal number for `SIGKILL`.
 const posixSigKill: I32 = 9
 
+/// Length in bytes of the fallback `PATH` value `"/bin:/usr/bin"`.
 const posixDefaultPathLength: USize = 13
 
+/// Maps a `fork`/`execve` errno value to a runtime status code.
+///
+/// `ENOENT` (2) and `ENOTDIR` (20) become `statusNotFound`; `EACCES` (13) and `EPERM` (1)
+/// become `statusPermissionDenied`; every other error becomes `statusSpawnFailed`.
+@Pure @NoAlloc @NoPanic @Total
 fun spawnStatusFromError(error: I32) -> I32 {
     if error == 2 || error == 20 {
         return statusNotFound
@@ -101,10 +147,13 @@ fun spawnStatusFromError(error: I32) -> I32 {
     return statusSpawnFailed
 }
 
+/// Returns a descriptor pair with both pipe ends marked unused.
+@Pure @NoAlloc @NoPanic @Total
 fun posixZeroPipe() -> PosixPipePair {
     return PosixPipePair { readFd: -1, writeFd: -1 }
 }
 
+/// Closes both valid ends of `pipe`, ignoring close errors.
 fun posixClosePipe(pipe: PosixPipePair) {
     if pipe.readFd >= 0 {
         let _ = trust { cPosixClose(pipe.readFd) }
@@ -114,6 +163,7 @@ fun posixClosePipe(pipe: PosixPipePair) {
     }
 }
 
+/// Closes the read end of `pipe` and resets it to `-1`.
 fun posixClosePipeRead(mut pipe: PosixPipePair) {
     if pipe.readFd >= 0 {
         let _ = trust { cPosixClose(pipe.readFd) }
@@ -121,6 +171,7 @@ fun posixClosePipeRead(mut pipe: PosixPipePair) {
     }
 }
 
+/// Closes the write end of `pipe` and resets it to `-1`.
 fun posixClosePipeWrite(mut pipe: PosixPipePair) {
     if pipe.writeFd >= 0 {
         let _ = trust { cPosixClose(pipe.writeFd) }
@@ -128,6 +179,9 @@ fun posixClosePipeWrite(mut pipe: PosixPipePair) {
     }
 }
 
+/// Moves a fresh pipe end at or above descriptor `3` and sets close-on-exec.
+///
+/// Returns `statusOk` on success or a mapped host status code; interrupted calls are retried.
 fun posixPreparePipeEnd(mut fd: I32) -> I32 {
     while true {
         // A closed standard stream lets pipe() allocate 0, 1, or 2.
@@ -151,6 +205,10 @@ fun posixPreparePipeEnd(mut fd: I32) -> I32 {
     return statusOk
 }
 
+/// Creates a close-on-exec pipe pair and stores it in `outPipe`.
+///
+/// `outPipe` is set to a zeroed pair first, so every failure path leaves it safe to
+/// pass to `posixClosePipe`. Returns `statusOk` or a mapped host status code.
 fun posixCreateCloexecPipe(outPipe: CPointer<PosixPipePair>) -> I32 {
     ptrWrite::<PosixPipePair>(outPipe, posixZeroPipe())
     var fds = PosixIntPair { first: -1, second: -1 }
@@ -176,10 +234,15 @@ fun posixCreateCloexecPipe(outPipe: CPointer<PosixPipePair>) -> I32 {
     return statusOk
 }
 
+/// Reports a failed child `execve` to the parent through `errorFd` and exits with code `127`.
+///
+/// Writes `error` as four raw native-endian bytes, retrying partial writes and `EINTR`.
+/// Only runs in the post-fork child and never returns.
 fun posixFailChildExec(errorFd: I32, error: I32) {
     var value: I32 = 0
     let valueSlot = addressOfMut::<I32>(mut value)
     ptrWrite::<I32>(valueSlot, error)
+    // Encode the errno value as four raw bytes so the parent can read it from the pipe.
     let valuePtr = ptrFromAddr::<U8>(ptrAddr::<I32>(valueSlot))
     var offset: USize = 0
     while offset < 4 {
@@ -197,9 +260,15 @@ fun posixFailChildExec(errorFd: I32, error: I32) {
         }
         offset += USize.truncate(count)
     }
+    // 127 mirrors a shell command-not-found exit status.
     OsProc.exitImmediate(127)
 }
 
+/// Builds a null-terminated `argv` array and string storage for `execve`.
+///
+/// Slot 0 holds `argv0`, followed by the `argCount` arguments and a trailing null pointer.
+/// On success `out.values` and `out.storage` are heap allocations owned by the caller and
+/// must be freed with `freeBytes`. Returns `statusOk` or `statusOutOfMemory`.
 fun posixBuildArgv(
     argv0: CPointer<U8>,
     args: CConstPointer<RuntimeBytes>,
@@ -208,6 +277,7 @@ fun posixBuildArgv(
 ) -> I32 {
     out.values = nullPtr::<CPointer<U8>>()
     out.storage = nullPtr::<U8>()
+    // Reject counts whose slot layout or total storage size would overflow `USize`.
     if argCount > maxUsize - 2 {
         return statusOutOfMemory
     }
@@ -252,19 +322,27 @@ fun posixBuildArgv(
         offset += arg.length + 1
         index += 1
     }
+    // Trailing null pointer terminates the argument vector for `execve`.
     ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, argCount + 1), nullPtr::<U8>())
     out.values = values
     out.storage = storage
     return statusOk
 }
 
+/// Reads the process environment vector through the libc `environ` symbol slot.
+///
+/// Returns null when `environ` is null. The returned array and strings are borrowed from
+/// libc and must not be freed.
 fun posixLookupEnviron() -> CPointer<CPointer<U8>> {
+    // The address of `cPosixEnviron` is the `environ` variable slot itself.
     let symbolPointer = cPosixEnviron as CPointer<U8>
     let slot: CPointer<CPointer<U8>> = ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(symbolPointer))
     let rawPointer: CPointer<U8> = ptrReadMut::<CPointer<U8>>(slot)
     return ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(rawPointer))
 }
 
+/// Returns `true` when two environment override keys are equal byte for byte.
+@Pure @NoAlloc @NoPanic
 fun posixOverrideKeyEqual(left: RuntimeBytes, right: RuntimeBytes) -> Bool {
     if left.length != right.length {
         return false
@@ -275,6 +353,10 @@ fun posixOverrideKeyEqual(left: RuntimeBytes, right: RuntimeBytes) -> Bool {
     return ptrCompareBytes(left.data, right.data, left.length) == 0
 }
 
+/// Returns `true` when a later override repeats the key at `index`.
+///
+/// Later entries win during environment merging, so shadowed earlier entries are skipped.
+@Pure @NoAlloc @NoPanic
 fun posixOverrideIsShadowed(
     overrides: CConstPointer<RuntimeProcEnvEntry>,
     count: USize,
@@ -292,8 +374,11 @@ fun posixOverrideIsShadowed(
     return false
 }
 
+/// Returns `true` when a borrowed `KEY=VALUE` C string begins with `key`.
+@Pure @NoAlloc @NoPanic
 fun posixEnvironmentEntryMatchesKey(entry: CConstPointer<U8>, key: RuntimeBytes) -> Bool {
     var length: USize = 0
+    // Scan until the first `=` (61) or the NUL terminator to isolate the inherited key.
     while true {
         let byte = ptrRead::<U8>(constPtrAdd::<U8>(entry, length))
         if byte == 0 || byte == 61 {
@@ -310,6 +395,12 @@ fun posixEnvironmentEntryMatchesKey(entry: CConstPointer<U8>, key: RuntimeBytes)
     return ptrCompareBytes(entry, key.data, key.length) == 0
 }
 
+/// Builds `envp` from the inherited environment plus `overrides`.
+///
+/// Overrides shadow inherited variables with the same key and later overrides win over
+/// earlier duplicates. On success `out.values` and `out.storage` are heap allocations
+/// owned by the caller and must be freed with `freeBytes`. Returns `statusOk` or
+/// `statusOutOfMemory`.
 fun posixBuildEnvironmentWithOverrides(
     overrides: CConstPointer<RuntimeProcEnvEntry>,
     overrideCount: USize,
@@ -317,6 +408,7 @@ fun posixBuildEnvironmentWithOverrides(
 ) -> I32 {
     out.values = nullPtr::<CPointer<U8>>()
     out.storage = nullPtr::<U8>()
+    // Count distinct override keys that survive last-wins shadowing.
     var uniqueOverrides: USize = 0
     var index: USize = 0
     while index < overrideCount {
@@ -326,6 +418,7 @@ fun posixBuildEnvironmentWithOverrides(
         index += 1
     }
     let environ = posixLookupEnviron()
+    // Count inherited entries whose key is not replaced by any override.
     var inheritedCount: USize = 0
     if !isNull::<CPointer<U8>>(environ) {
         var entryIndex: USize = 0
@@ -357,6 +450,7 @@ fun posixBuildEnvironmentWithOverrides(
     if entryCount >= maxUsize / 8 {
         return statusOutOfMemory
     }
+    // Compute the exact byte budget for `KEY=VALUE\0` override strings.
     var storageSize: USize = 0
     index = 0
     while index < overrideCount {
@@ -410,6 +504,7 @@ fun posixBuildEnvironmentWithOverrides(
                 overrideIndex += 1
             }
             if !overridden {
+                // Inherited entries are borrowed from libc `environ`; no copy is made.
                 ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, outputIndex), entryPtr)
                 outputIndex += 1
             }
@@ -439,12 +534,19 @@ fun posixBuildEnvironmentWithOverrides(
         }
         index += 1
     }
+    // Terminate the pointer vector; `storage` stays owned by the caller.
     ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, outputIndex), nullPtr::<U8>())
     out.values = values
     out.storage = storage
     return statusOk
 }
 
+/// Resolves `programPtr` against `PATH` into NUL-separated candidate paths.
+///
+/// A `PATH` override from the command environment wins over the host `PATH`; when neither
+/// exists the default `"/bin:/usr/bin"` is used. Candidates are allocated as one heap
+/// block stored in `outCandidates` and must be freed by the caller with `freeBytes`.
+/// Returns `statusOk` or `statusOutOfMemory`.
 fun posixBuildExecCandidates(
     programPtr: CPointer<U8>,
     programLength: USize,
@@ -479,6 +581,7 @@ fun posixBuildExecCandidates(
     // handling run in the child, after it has changed working directory.
     var needed: USize = 1
     var start: USize = 0
+    // First pass: size every candidate string plus terminator and the trailing empty entry.
     while true {
         let end = posixPathComponentEnd(pathData, pathLength, start)
         let prefix = posixPathPrefixLength(pathData, start, end)
@@ -497,6 +600,7 @@ fun posixBuildExecCandidates(
     }
     start = 0
     var cursor: USize = 0
+    // Second pass: copy each PATH component followed by `/` (47) and the program name.
     while true {
         let end = posixPathComponentEnd(pathData, pathLength, start)
         let component = end - start
@@ -518,11 +622,14 @@ fun posixBuildExecCandidates(
         }
         start = end + 1
     }
+    // Empty candidate terminates the NUL-separated list.
     ptrWrite::<U8>(ptrAdd(candidates, cursor), 0)
     ptrWrite::<CPointer<U8>>(outCandidates, candidates)
     return statusOk
 }
 
+/// Returns the index of the next `:` (58) separator or the end of the `PATH` value.
+@Pure @NoAlloc @NoPanic
 fun posixPathComponentEnd(path: CConstPointer<U8>, length: USize, start: USize) -> USize {
     var end = start
     while end < length && ptrRead::<U8>(constPtrAdd(path, end)) != 58 {
@@ -531,6 +638,9 @@ fun posixPathComponentEnd(path: CConstPointer<U8>, length: USize, start: USize) 
     return end
 }
 
+/// Returns the candidate prefix length contributed by one `PATH` component, including the
+/// trailing `/` unless the component is empty or already ends with one.
+@Pure @NoAlloc @NoPanic @Total
 fun posixPathPrefixLength(path: CConstPointer<U8>, start: USize, end: USize) -> USize {
     if end == start || ptrRead::<U8>(constPtrAdd(path, end - 1)) == 47 {
         return end - start
@@ -538,6 +648,12 @@ fun posixPathPrefixLength(path: CConstPointer<U8>, start: USize, end: USize) -> 
     return end - start + 1
 }
 
+/// Executes the first working candidate in the post-fork child.
+///
+/// When `candidates` is null, `program` is passed directly to `execve`. Otherwise every
+/// candidate is tried in order; `EACCES` (13) is remembered while later candidates are
+/// still attempted, and any error besides `ENOENT` (2) or `ENOTDIR` (20) fails immediately.
+/// Never returns: a failure is reported to the parent and the child exits with `127`.
 fun posixExecChild(
     program: CPointer<U8>,
     candidates: CPointer<U8>,
@@ -561,11 +677,17 @@ fun posixExecChild(
             posixFailChildExec(errorFd, error)
             return
         }
+        // Candidates are NUL-terminated and packed back to back.
         candidate = ptrAdd(candidate, cStringLength(ptrAsConst(candidate)) + 1)
     }
+    // Report permission denied if any candidate was denied, otherwise not found.
     posixFailChildExec(errorFd, if denied { 13 } else { 2 })
 }
 
+/// Detached-thread entry point that reaps `process` and frees its state block.
+///
+/// Detaches the calling thread, waits for the child without a timeout, and releases the
+/// heap allocation passed as the thread argument.
 @Abi(C)
 fun reapDetached(process: CPointer<U8>) {
     let _ = detachSelf()
@@ -573,6 +695,9 @@ fun reapDetached(process: CPointer<U8>) {
     freeBytes(process)
 }
 
+/// Kills a freshly forked child with `SIGKILL` and reaps it synchronously.
+///
+/// Kill and wait errors are ignored; `waitpid` is retried while interrupted.
 fun posixAbortChild(child: I32) {
     let _ = trust { cPosixKill(child, posixSigKill) }
     var ignoredStatus: I32 = 0
@@ -586,6 +711,11 @@ fun posixAbortChild(child: I32) {
     }
 }
 
+/// Decodes a raw `waitpid` status into the process state block.
+///
+/// Bits 0..6 are zero for a normal exit and `127` marks a stopped child, which is left
+/// unrecorded; otherwise the low bits are the terminating signal. Bits 8..15 hold the
+/// exit code. Marks the process as exited in every case.
 fun posixRecordWaitStatus(process: CPointer<U8>, waitStatus: I32) {
     let lowBits = waitStatus & 127
     if lowBits == 0 {
@@ -598,20 +728,32 @@ fun posixRecordWaitStatus(process: CPointer<U8>, waitStatus: I32) {
     procStateWriteI32(process, procExitedOffset, 1)
 }
 
+/// libc `open`: opens NUL-terminated `path` with `flags` and creation `mode`; returns a
+/// descriptor or `-1` with `errno` set.
 @Export("open")
 trust extern "C" fun cProcOpen(path: CConstPointer<U8>, flags: I32, mode: I32) -> I32
 
+/// POSIX process backend selector; carries no state.
 pkg copy struct OsProc {}
 
 impl ProcBackend for OsProc {
+    /// Terminates the process with `code` after libc cleanup.
     fun exitProcess(code: I32) -> Never {
         return trust { cExit(code) }
     }
 
+    /// Terminates the process immediately with `code`, skipping libc cleanup.
     fun exitImmediate(code: I32) {
         trust { cExitImmediate(code) }
     }
 
+    /// Forks and execs `command`, optionally wiring pipe or `/dev/null` standard streams.
+    ///
+    /// `flags` bits select stdin/stdout/stderr pipes (`1`, `2`, `4`) and null redirections
+    /// (`8`, `16`, `32`); combining a pipe and null bit for the same stream is invalid.
+    /// On success `outProcess` receives a heap-allocated state block owned by the caller,
+    /// and each output handle receives an encoded pipe descriptor for the requested stream.
+    /// Returns `statusOk` or a runtime status code.
     fun spawnStreaming(
         command: RuntimeProcCommand,
         flags: U32,
@@ -624,10 +766,12 @@ impl ProcBackend for OsProc {
             isNull::<U64>(outStdout) || isNull::<U64>(outStderr) {
             return statusInvalidArgument
         }
+        // Clear outputs up front so early failures never leak stale handles.
         ptrWrite::<CPointer<U8>>(outProcess, nullPtr::<U8>())
         ptrWrite::<U64>(outStdin, 0)
         ptrWrite::<U64>(outStdout, 0)
         ptrWrite::<U64>(outStderr, 0)
+        // Only the six defined bits are allowed in `flags`.
         if (flags & (~63u32)) != 0 {
             return statusInvalidArgument
         }
@@ -653,6 +797,7 @@ impl ProcBackend for OsProc {
             }
         }
         var candidates: CPointer<U8> = nullPtr::<U8>()
+        // A program containing `/` (47) is passed to execve verbatim; otherwise search PATH.
         if !containsByte(command.program.data, command.program.length, 47) {
             let candidateSlot = addressOfMut::<CPointer<U8>>(mut candidates)
             let resolveStatus = posixBuildExecCandidates(
@@ -713,7 +858,10 @@ impl ProcBackend for OsProc {
         var stdoutPipe = posixZeroPipe()
         var stderrPipe = posixZeroPipe()
         var errorPipe = posixZeroPipe()
+        // Hold the process-wide launch lock across pipe creation and fork (needed on Darwin,
+        // where pipe2 is unavailable, so close-on-exec is applied with fcntl separately).
         lockLaunch()
+        // The error pipe carries a 4-byte exec errno from child to parent, or closes on exec.
         var setupStatus = posixCreateCloexecPipe(addressOfMut::<PosixPipePair>(mut errorPipe))
         if setupStatus == statusOk && pipeStdin {
             setupStatus = posixCreateCloexecPipe(addressOfMut::<PosixPipePair>(mut stdinPipe))
@@ -740,8 +888,10 @@ impl ProcBackend for OsProc {
             freeBytes(programCString)
             return setupStatus
         }
+        // Fork while still holding the launch lock so pipe setup and fork are atomic.
         let child: I32 = trust { cPosixFork() }
         if child < 0 {
+            // Fork failed: close every created pipe and release all launch buffers.
             posixClosePipe(stderrPipe)
             posixClosePipe(stdoutPipe)
             posixClosePipe(stdinPipe)
@@ -758,9 +908,11 @@ impl ProcBackend for OsProc {
             return statusSpawnFailed
         }
         if child == 0 {
+            // Child path: rebind standard descriptors, close unused pipe ends, then exec.
             if errorPipe.readFd >= 0 {
                 let _ = trust { cPosixClose(errorPipe.readFd) }
             }
+            // `/dev/null` is opened lazily once and reused for every null-redirected stream.
             var devNullFd: I32 = -1
             if pipeStdin {
                 let rc: I32 = trust { cPosixDup2(stdinPipe.readFd, 0) }
@@ -814,7 +966,7 @@ impl ProcBackend for OsProc {
             if devNullFd >= 3 {
                 let _ = trust { cPosixClose(devNullFd) }
             }
-            // 关闭所有原始管道端；已复制的标准描述符不受影响。
+            // Close every original pipe end; the duplicated standard descriptors stay valid.
             let _ = trust { cPosixClose(stdinPipe.readFd) }
             let _ = trust { cPosixClose(stdinPipe.writeFd) }
             let _ = trust { cPosixClose(stdoutPipe.readFd) }
@@ -822,6 +974,7 @@ impl ProcBackend for OsProc {
             let _ = trust { cPosixClose(stderrPipe.readFd) }
             let _ = trust { cPosixClose(stderrPipe.writeFd) }
             if !isNull::<U8>(workingDirectory) {
+                // chdir before execve so a failure can still be reported through the error pipe.
                 let chdirRc: I32 = trust { cPosixChdir(workingDirectory) }
                 if chdirRc != 0 {
                     posixFailChildExec(errorPipe.writeFd, lastError())
@@ -830,6 +983,7 @@ impl ProcBackend for OsProc {
             posixExecChild(programCString, candidates, arguments.values, environment, errorPipe.writeFd)
             OsProc.exitImmediate(127)
         }
+        // Parent path: release the launch lock, then free buffers copied into the child.
         unlockLaunch()
         freeBytes(programCString)
         freeBytes(candidates)
@@ -840,6 +994,7 @@ impl ProcBackend for OsProc {
         freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(environmentStorage.values)))
         freeBytes(ownedEmptyEnvironment)
         let _ = trust { cPosixClose(errorPipe.writeFd) }
+        // Close child-owned pipe ends so EOF and broken-pipe errors reach the child correctly.
         if pipeStdin {
             let _ = trust { cPosixClose(stdinPipe.readFd) }
             stdinPipe.readFd = -1
@@ -857,6 +1012,7 @@ impl ProcBackend for OsProc {
         let errorBytes = ptrCast::<I32, U8>(errorSlot)
         var childErrorBytes: USize = 0
         var errorReadError: I32 = 0
+        // On successful execve the close-on-exec write end closes and this read returns EOF.
         while childErrorBytes < 4 {
             let count: ISize = trust {
                 cPosixRead(errorPipe.readFd, ptrAdd::<U8>(errorBytes, childErrorBytes), 4 - childErrorBytes)
@@ -877,6 +1033,7 @@ impl ProcBackend for OsProc {
         let childExecError = ptrReadMut::<I32>(errorSlot)
         posixClosePipeRead(mut errorPipe)
         if errorReadError != 0 || childErrorBytes != 0 {
+            // Error pipe data or a read failure means the child did not exec successfully.
             posixAbortChild(child)
             if pipeStdin {
                 let _ = trust { cPosixClose(stdinPipe.writeFd) }
@@ -897,6 +1054,7 @@ impl ProcBackend for OsProc {
         }
         let state = procAllocState(child)
         if isNull::<U8>(state) {
+            // Out of memory after fork: terminate the started child before reporting failure.
             posixAbortChild(child)
             if pipeStdin {
                 let _ = trust { cPosixClose(stdinPipe.writeFd) }
@@ -922,10 +1080,15 @@ impl ProcBackend for OsProc {
         return statusOk
     }
 
+    /// Checks whether `process` has exited without blocking and fills `outExit`.
+    ///
+    /// Returns `statusOk` when the child has exited, `statusWouldBlock` while it is still
+    /// running, `statusInvalidArgument` for a null process, or `statusWaitFailed`.
     fun tryWaitChild(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I32 {
         if isNull::<U8>(process) {
             return statusInvalidArgument
         }
+        // A previously recorded exit is returned from the cached state without calling waitpid.
         if procStateReadI32(process, procExitedOffset) != 0 {
             procFillExit(process, outExit)
             return statusOk
@@ -934,6 +1097,7 @@ impl ProcBackend for OsProc {
         var waitStatus: I32 = 0
         let waitStatusPtr = addressOfMut::<I32>(mut waitStatus)
         var waited: I32 = -1
+        // WNOHANG (1) returns 0 immediately when the child has not exited yet.
         while true {
             waited = trust { cPosixWaitpid(pid, waitStatusPtr, 1) }
             if waited < 0 && isInterruptedError(lastError()) {
@@ -952,6 +1116,11 @@ impl ProcBackend for OsProc {
         return statusOk
     }
 
+    /// Waits for `process` to exit, either forever or up to `timeoutMilliseconds`.
+    ///
+    /// Fills `outExit` when the child is reaped. Timed waits poll with `WNOHANG` and sleep
+    /// in slices of at most one millisecond. Returns `statusOk`, `statusWouldBlock` when
+    /// the timeout elapses, `statusInvalidArgument` for a null process, or an error status.
     fun waitChild(
         process: CPointer<U8>,
         timeoutMilliseconds: U64,
@@ -984,7 +1153,9 @@ impl ProcBackend for OsProc {
             procFillExit(process, outExit)
             return statusOk
         }
+        // Timed waits convert the relative timeout to an absolute monotonic deadline.
         let maxTimeoutMillis: U64 = 18446744073709
+        // Saturate instead of overflowing when converting milliseconds to nanoseconds.
         let timeoutNanos: U64 = if timeoutMilliseconds > maxTimeoutMillis {
             18446744073709551615
         } else {
@@ -1005,11 +1176,13 @@ impl ProcBackend for OsProc {
             if nowStatus != statusOk {
                 return nowStatus
             }
+            // Clamp non-monotonic readings to zero elapsed time.
             let elapsed: U64 = if now >= start { now - start } else { 0 }
             if elapsed >= timeoutNanos {
                 return statusWouldBlock
             }
             var remaining = timeoutNanos - elapsed
+            // Cap each sleep at 1 ms so a newly exited child is observed promptly.
             if remaining > 1000000 {
                 remaining = 1000000
             }
@@ -1018,10 +1191,15 @@ impl ProcBackend for OsProc {
         return statusWouldBlock
     }
 
+    /// Sends `signalNumber` (`0..64`) to the child process.
+    ///
+    /// Returns `statusOk` when the signal was delivered or the child already exited, or a
+    /// runtime status code when the pid is invalid or `kill` fails.
     fun killChild(process: CPointer<U8>, signalNumber: I32) -> I32 {
         if isNull::<U8>(process) || signalNumber < 0 || signalNumber > 64 {
             return statusInvalidArgument
         }
+        // Signaling an already-reaped child is a no-op in this backend.
         if procStateReadI32(process, procExitedOffset) != 0 {
             return statusOk
         }
@@ -1033,9 +1211,14 @@ impl ProcBackend for OsProc {
         return statusOk
     }
 
+    /// Releases ownership of `process`, reaping it in the background when still running.
+    ///
+    /// Tries a non-blocking wait first; otherwise hands the state block to a detached
+    /// reaper thread, falling back to a blocking wait when thread creation fails.
     fun abandonChild(process: CPointer<U8>) {
         if OsProc.tryWaitChild(process, nullPtr::<RuntimeProcExit>()) == statusWouldBlock {
             var id: U64 = 0
+            // Hand the block to a detached thread that waits for the child and frees it.
             if spawnUnit(reapDetached as CFunction<fun(CPointer<U8>) -> Unit>, process, addressOfMut(mut id)) == 0 {
                 return
             }
@@ -1045,10 +1228,15 @@ impl ProcBackend for OsProc {
         freeBytes(process)
     }
 
+    /// Frees `process` after ensuring the child has exited.
+    ///
+    /// Returns `statusWouldBlock` while the child is still running, `statusInvalidArgument`
+    /// for null input, `statusOk` after the state block is freed, or another wait error.
     fun releaseChild(process: CPointer<U8>) -> I32 {
         if isNull::<U8>(process) {
             return statusInvalidArgument
         }
+        // Only free the block once the child is known to have exited or been reaped.
         if procStateReadI32(process, procExitedOffset) == 0 {
             let status = OsProc.tryWaitChild(process, nullPtr::<RuntimeProcExit>())
             if status == statusWouldBlock {

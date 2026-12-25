@@ -1,4 +1,8 @@
-//! Windows 线程与 TLS 后端（Win32，`ThreadBackend`）。
+//! Windows thread and TLS backend built on Win32 threads and TLS slots (`ThreadBackend`).
+//!
+//! Each spawned thread owns a heap-allocated record shared between the spawning handle and the
+//! thread trampoline; the record is reference-counted and freed by the last party to release it.
+//! Process-wide TLS slots for the thread record and current task pointer are allocated lazily.
 @!Os(Windows)
 
 use core.ffi.{CFunction, CPointer}
@@ -13,28 +17,55 @@ use runtime.sys.error.lastError
 use runtime.sys.heap.{allocBytes, freeBytes}
 use runtime.sys.pal.contract.ThreadBackend
 
+/// Thread call succeeded.
 const threadOk: I32 = 0
+/// Invalid argument such as a null output pointer, entry function, or TLS key.
 const threadInvalidArgument: I32 = 1
+/// Host resource exhaustion while creating a thread or TLS index.
 const threadResourceUnavailable: I32 = 2
+/// Thread handle is zero or the target is not joinable (detached or already joined).
 const threadNotJoinable: I32 = 3
+/// A thread attempted to join itself.
 const threadSelfJoin: I32 = 4
+/// Unexpected host error.
 const threadSystemError: I32 = 5
 
+/// Byte offset of the `U64` slot holding the owning thread handle.
 const winRecHandleOffset: ISize = 0
+/// Byte offset of the `U32` Win32 thread identifier.
 const winRecThreadIdOffset: ISize = 8
+/// Byte offset of the `U32` detached flag (`0` joinable, nonzero detached).
 const winRecDetachedOffset: ISize = 12
+/// Byte offset of the `U64` reference count; starts at `2` for owner plus trampoline.
 const winRecRefsOffset: ISize = 16
+/// Byte offset of the `U64` callback entry function pointer.
 const winRecEntryOffset: ISize = 24
+/// Byte offset of the `U64` opaque callback context pointer.
 const winRecContextOffset: ISize = 32
+/// Byte offset of the `I32` task result written by the trampoline.
 const winRecResultOffset: ISize = 40
+/// Byte offset of the `I32` callback kind (`0` unit callback, `1` task callback).
 const winRecKindOffset: ISize = 44
+/// Byte offset of the `U64` ready flag; set to `1` after the handle fields are published.
 const winRecReadyOffset: ISize = 48
+/// Size in bytes of a thread record block; covers all fields above with padding.
 const winRecSize: USize = 64
+/// Sentinel stored in a TLS state word when the key could not be created (`U64` max).
 const maxTlsState: U64 = 18446744073709551615
 
+/// Process-wide TLS key state for mapping threads to their record.
+///
+/// Values: `0` uninitialized, `1` being initialized by one thread, `key + 2` ready (the
+/// offset keeps keys `0` and `1` unambiguous), and `maxTlsState` for permanent failure.
 static tlsState: U64 = 0
+/// Process-wide TLS key state for the current task pointer, using the same encoding as `tlsState`.
 static taskTlsState: U64 = 0
 
+/// `CreateThread`: starts a thread at `startAddress(parameter)` with optional `attributes` and
+/// `stackSize` (null/`0` select the defaults).
+///
+/// `creationFlags` `0` starts the thread immediately; `threadId` (may be null) receives the
+/// thread identifier. Returns a thread handle or null on failure with the last error set.
 @Export("CreateThread")
 trust extern "C" fun cCreateThread(
     attributes: CPointer<U8>,
@@ -45,53 +76,84 @@ trust extern "C" fun cCreateThread(
     threadId: CPointer<U32>,
 ) -> CPointer<U8>
 
+/// `WaitForSingleObject`: waits up to `milliseconds` (`4294967295` is `INFINITE`) for `handle`
+/// to become signaled.
+///
+/// Returns `0` (`WAIT_OBJECT_0`) on success, `258` (`WAIT_TIMEOUT`), or another wait result.
 @Export("WaitForSingleObject")
 trust extern "C" fun cWaitForSingleObject(handle: CPointer<U8>, milliseconds: U32) -> U32
 
+/// `CloseHandle`: closes `handle`; returns a nonzero value on success or `0` on failure.
 @Export("CloseHandle")
 trust extern "C" fun cCloseHandle(handle: CPointer<U8>) -> I32
 
+/// `GetCurrentThreadId`: returns the Win32 thread identifier of the calling thread.
 @Export("GetCurrentThreadId")
 trust extern "C" fun cGetCurrentThreadId() -> U32
 
+/// `GetThreadId`: returns the Win32 thread identifier for an open thread `handle`.
 @Export("GetThreadId")
 trust extern "C" fun cGetThreadId(handle: CPointer<U8>) -> U32
 
+/// `TlsAlloc`: allocates a process-wide TLS slot index; returns `4294967295`
+/// (`TLS_OUT_OF_INDEXES`) when no slot is available.
 @Export("TlsAlloc")
 trust extern "C" fun cTlsAlloc() -> U32
 
+/// `TlsSetValue`: stores `value` in TLS slot `index` for the calling thread; returns a nonzero
+/// value on success or `0` on failure.
 @Export("TlsSetValue")
 trust extern "C" fun cTlsSetValue(index: U32, value: CPointer<U8>) -> I32
 
+/// `TlsGetValue`: returns the calling thread's value stored in TLS slot `index`, or null.
 @Export("TlsGetValue")
 trust extern "C" fun cTlsGetValue(index: U32) -> CPointer<U8>
 
+/// `TlsFree`: releases TLS slot `index` for reuse by the process; returns a nonzero value on
+/// success or `0` on failure.
 @Export("TlsFree")
 trust extern "C" fun cTlsFree(index: U32) -> I32
 
+/// `SwitchToThread`: yields the remainder of the calling thread's time slice; returns a nonzero
+/// value when another thread was scheduled or `0` otherwise.
 @Export("SwitchToThread")
 trust extern "C" fun cSwitchToThread() -> I32
 
+/// Returns the `U64` slot at byte `offset` inside thread record `rec`.
+@Pure @NoAlloc @NoPanic @Total
 fun winRecU64Slot(rec: CPointer<U8>, offset: ISize) -> CPointer<U64> {
     return ptrCast::<U8, U64>(ptrByteAdd(rec, offset))
 }
 
+/// Returns the `U32` slot at byte `offset` inside thread record `rec`.
+@Pure @NoAlloc @NoPanic @Total
 fun winRecU32Slot(rec: CPointer<U8>, offset: ISize) -> CPointer<U32> {
     return ptrCast::<U8, U32>(ptrByteAdd(rec, offset))
 }
 
+/// Returns the `I32` slot at byte `offset` inside thread record `rec`.
+@Pure @NoAlloc @NoPanic @Total
 fun winRecI32Slot(rec: CPointer<U8>, offset: ISize) -> CPointer<I32> {
     return ptrCast::<U8, I32>(ptrByteAdd(rec, offset))
 }
 
+/// Converts a public thread handle token back into its record pointer.
+@Pure @NoAlloc @NoPanic @Total
 fun winRecFromToken(token: U64) -> CPointer<U8> {
     return ptrFromAddr::<U8>(token as USize)
 }
 
+/// Encodes a thread record pointer as the opaque `U64` handle token returned to callers.
+@Pure @NoAlloc @NoPanic @Total
 fun winTokenFromRec(rec: CPointer<U8>) -> U64 {
     return ptrAddr::<U8>(rec) as U64
 }
 
+/// Lazily allocates the process-wide TLS slot used to map threads to their record.
+///
+/// Returns the TLS index, or `4294967295` when allocation fails (the failure is cached in
+/// `tlsState`). The lock-free fast path reads `tlsState`; one thread claims initialization with
+/// a compare-exchange from `0` to `1`.
 fun ensureTlsIndex() -> U32 {
     let statePtr = addressOfMut::<U64>(mut tlsState)
     while true {
@@ -103,10 +165,12 @@ fun ensureTlsIndex() -> U32 {
             return 4294967295
         }
         if current == 0 {
+            // Claim the initialization slot; only the winning thread calls `TlsAlloc`.
             let exchange = atomicCompareExchangeU64(statePtr, 0, 1)
             if exchange.0 {
                 let index: U32 = trust { cTlsAlloc() }
                 if index == 4294967295 {
+                    // Cache permanent failure so later callers skip retrying.
                     atomicStoreU64(statePtr, maxTlsState)
                     return 4294967295
                 }
@@ -118,6 +182,9 @@ fun ensureTlsIndex() -> U32 {
     return 4294967295
 }
 
+/// Lazily allocates the process-wide TLS slot storing the current task pointer.
+///
+/// Uses the same state encoding and lock-free initialization protocol as `ensureTlsIndex`.
 fun ensureTaskTlsIndex() -> U32 {
     let statePtr = addressOfMut::<U64>(mut taskTlsState)
     while true {
@@ -129,10 +196,12 @@ fun ensureTaskTlsIndex() -> U32 {
             return 4294967295
         }
         if current == 0 {
+            // Claim the initialization slot; only the winning thread calls `TlsAlloc`.
             let exchange = atomicCompareExchangeU64(statePtr, 0, 1)
             if exchange.0 {
                 let index: U32 = trust { cTlsAlloc() }
                 if index == 4294967295 {
+                    // Cache permanent failure so later callers skip retrying.
                     atomicStoreU64(statePtr, maxTlsState)
                     return 4294967295
                 }
@@ -144,6 +213,7 @@ fun ensureTaskTlsIndex() -> U32 {
     return 4294967295
 }
 
+/// Invokes the task-style callback (`I32` result) stored in record `rec`.
 fun winInvokeTask(rec: CPointer<U8>) -> I32 {
     let entryValue = ptrReadMut::<U64>(winRecU64Slot(rec, winRecEntryOffset))
     let entryPointer = ptrFromAddr::<U8>(entryValue as USize)
@@ -152,6 +222,7 @@ fun winInvokeTask(rec: CPointer<U8>) -> I32 {
     return invokeIntCallback(entryPointer, contextPointer)
 }
 
+/// Invokes the unit-style callback stored in record `rec`.
 fun winInvokeUnit(rec: CPointer<U8>) {
     let entryValue = ptrReadMut::<U64>(winRecU64Slot(rec, winRecEntryOffset))
     let entryPointer = ptrFromAddr::<U8>(entryValue as USize)
@@ -160,10 +231,18 @@ fun winInvokeUnit(rec: CPointer<U8>) {
     invokeUnitCallback(entryPointer, contextPointer)
 }
 
+/// Win32 thread entry point (`DWORD WINAPI` signature) for spawned threads.
+///
+/// `param` is the pointer to the thread record created by `allocateWinRecord`. The trampoline
+/// waits for `winRecReadyOffset` so the spawning thread can finish publishing the handle and
+/// thread id, installs the record in the thread TLS slot, runs the callback selected by
+/// `winRecKindOffset`, records any task result, clears TLS, and drops the trampoline's reference
+/// (freeing the record when no owner reference remains).
 @Abi(C)
 fun winThreadTrampoline(param: CPointer<U8>) -> U32 {
     let rec = param
     let readySlot = winRecU64Slot(rec, winRecReadyOffset)
+    // Spin until the spawning thread publishes the record fields with a release store.
     while atomicLoadU64(ptrAsConst(readySlot)) == 0 {
     }
     let tlsIndex = ensureTlsIndex()
@@ -172,6 +251,7 @@ fun winThreadTrampoline(param: CPointer<U8>) -> U32 {
     }
     let kind = ptrReadMut::<I32>(winRecI32Slot(rec, winRecKindOffset))
     var result: I32 = 0
+    // Kind `1` is a task entry returning `I32`; anything else is a unit entry.
     if kind == 1 {
         result = winInvokeTask(rec)
     } else {
@@ -181,6 +261,7 @@ fun winThreadTrampoline(param: CPointer<U8>) -> U32 {
     if tlsIndex != 4294967295 {
         let _ = trust { cTlsSetValue(tlsIndex, nullPtr::<U8>()) }
     }
+    // Drop the trampoline reference; free when the owner already released its reference.
     let refsSlot = winRecU64Slot(rec, winRecRefsOffset)
     let previous = atomicFetchSubU64(refsSlot, 1)
     if previous == 1 {
@@ -189,6 +270,10 @@ fun winThreadTrampoline(param: CPointer<U8>) -> U32 {
     return 0
 }
 
+/// Allocates and initializes a thread record with two references (owner and trampoline).
+///
+/// Returns null when allocation fails; the callback fields are stored as raw addresses so the
+/// record stays independent of the callback pointer types.
 fun allocateWinRecord(
     entry: CPointer<U8>,
     context: CPointer<U8>,
@@ -204,10 +289,15 @@ fun allocateWinRecord(
     let contextValue: U64 = ptrAddr::<U8>(context) as U64
     ptrWrite::<U64>(winRecU64Slot(rec, winRecContextOffset), contextValue)
     ptrWrite::<I32>(winRecI32Slot(rec, winRecKindOffset), kind)
+    // One reference for the owner handle token and one for the running trampoline.
     ptrWrite::<U64>(winRecU64Slot(rec, winRecRefsOffset), 2)
     return rec
 }
 
+/// Maps a failed `CreateThread` call to a thread status and frees the unused record.
+///
+/// Reads the last error first; `ERROR_NOT_ENOUGH_MEMORY` (8) and `ERROR_OUT_OF_MEMORY` (14)
+/// become `threadResourceUnavailable`, and every other failure becomes `threadSystemError`.
 fun winCreateStatus(rec: CPointer<U8>) -> I32 {
     let error = lastError()
     freeBytes(rec)
@@ -217,6 +307,7 @@ fun winCreateStatus(rec: CPointer<U8>) -> I32 {
     return threadSystemError
 }
 
+/// Drops the owner reference to `rec`, freeing the record when the trampoline has also finished.
 fun releaseOwnerRef(rec: CPointer<U8>) {
     let refsSlot = winRecU64Slot(rec, winRecRefsOffset)
     let previous = atomicFetchSubU64(refsSlot, 1)
@@ -225,6 +316,9 @@ fun releaseOwnerRef(rec: CPointer<U8>) {
     }
 }
 
+/// Marks `rec` detached, closes its thread handle if still open, and drops the owner reference.
+///
+/// Returns `threadNotJoinable` when the thread was already detached or joined, or `threadOk`.
 fun detachRecord(rec: CPointer<U8>) -> I32 {
     let detached = ptrReadMut::<U32>(winRecU32Slot(rec, winRecDetachedOffset))
     if detached != 0 {
@@ -241,13 +335,21 @@ fun detachRecord(rec: CPointer<U8>) -> I32 {
     return threadOk
 }
 
+/// Windows implementation of `ThreadBackend`.
 pkg copy struct OsThread {}
 
 impl ThreadBackend for OsThread {
+    /// Returns the calling thread's Win32 thread identifier as a `U64`.
     fun currentThreadIdentity() -> U64 {
         return trust { cGetCurrentThreadId() as U64 }
     }
 
+    /// Spawns an OS thread that runs the unit callback `entry(context)`.
+    ///
+    /// Writes the record token to `outThread` on success and returns `threadOk`; returns
+    /// `threadInvalidArgument` for null arguments, `threadResourceUnavailable` when allocation
+    /// fails, or `threadSystemError` when `CreateThread` fails. The caller joins or detaches
+    /// the returned token.
     fun spawnUnit(
         entry: CFunction<fun(CPointer<U8>) -> Unit>,
         context: CPointer<U8>,
@@ -267,6 +369,7 @@ impl ThreadBackend for OsThread {
         }
         ptrWrite::<U64>(outThread, winTokenFromRec(rec))
         var threadId: U32 = 0
+        // Null attributes and stack size 0 select defaults; creation flags 0 start immediately.
         let handle: CPointer<U8> = trust {
             cCreateThread(
                 nullPtr::<U8>(),
@@ -285,10 +388,15 @@ impl ThreadBackend for OsThread {
         ptrWrite::<U64>(winRecU64Slot(rec, winRecHandleOffset), ptrAddr::<U8>(handle) as U64)
         let resolvedId: U32 = trust { cGetThreadId(handle) }
         ptrWrite::<U32>(winRecU32Slot(rec, winRecThreadIdOffset), resolvedId)
+        // Publish the fully initialized record last; this releases the trampoline's spin.
         atomicStoreU64(winRecU64Slot(rec, winRecReadyOffset), 1)
         return threadOk
     }
 
+    /// Spawns an OS thread that runs the task callback `entry(context) -> I32`.
+    ///
+    /// Writes the record token to `outThread` on success and returns `threadOk`; errors mirror
+    /// `spawnUnit`. The task's `I32` result is available through `join`.
     fun spawnTask(
         entry: CFunction<fun(CPointer<U8>) -> I32>,
         context: CPointer<U8>,
@@ -308,6 +416,7 @@ impl ThreadBackend for OsThread {
         }
         ptrWrite::<U64>(outThread, winTokenFromRec(rec))
         var threadId: U32 = 0
+        // Null attributes and stack size 0 select defaults; creation flags 0 start immediately.
         let handle: CPointer<U8> = trust {
             cCreateThread(
                 nullPtr::<U8>(),
@@ -326,10 +435,16 @@ impl ThreadBackend for OsThread {
         ptrWrite::<U64>(winRecU64Slot(rec, winRecHandleOffset), ptrAddr::<U8>(handle) as U64)
         let resolvedId: U32 = trust { cGetThreadId(handle) }
         ptrWrite::<U32>(winRecU32Slot(rec, winRecThreadIdOffset), resolvedId)
+        // Publish the fully initialized record last; this releases the trampoline's spin.
         atomicStoreU64(winRecU64Slot(rec, winRecReadyOffset), 1)
         return threadOk
     }
 
+    /// Waits for `thread` to finish and optionally copies its task result into `outResult`.
+    ///
+    /// Returns `threadNotJoinable` for a zero, detached, or already joined handle, `threadSelfJoin`
+    /// when joining the calling thread, `threadSystemError` when the wait fails, or `threadOk`.
+    /// On success the thread handle is closed and the owner reference is released.
     fun join(thread: U64, outResult: CPointer<I32>) -> I32 {
         if thread == 0 {
             return threadNotJoinable
@@ -337,6 +452,7 @@ impl ThreadBackend for OsThread {
         let rec = winRecFromToken(thread)
         let selfId: U32 = trust { cGetCurrentThreadId() }
         let threadId = ptrReadMut::<U32>(winRecU32Slot(rec, winRecThreadIdOffset))
+        // Reject self-join before reading handle state so a thread cannot block on itself.
         if threadId != 0 && threadId == selfId {
             return threadSelfJoin
         }
@@ -349,6 +465,7 @@ impl ThreadBackend for OsThread {
             return threadNotJoinable
         }
         let handle = ptrFromAddr::<U8>(handleValue as USize)
+        // 4294967295 is `INFINITE`; the result is `0` (`WAIT_OBJECT_0`) on success.
         let waitResult: U32 = trust { cWaitForSingleObject(handle, 4294967295) }
         if waitResult != 0 {
             return threadSystemError
@@ -363,6 +480,9 @@ impl ThreadBackend for OsThread {
         return threadOk
     }
 
+    /// Detaches `thread` so its record is released when the thread exits.
+    ///
+    /// Returns `threadNotJoinable` for a zero handle or an already detached/joined thread.
     fun detach(thread: U64) -> I32 {
         if thread == 0 {
             return threadNotJoinable
@@ -370,6 +490,7 @@ impl ThreadBackend for OsThread {
         return detachRecord(winRecFromToken(thread))
     }
 
+    /// Detaches the calling thread using the record stored in the thread TLS slot.
     fun detachSelf() -> I32 {
         let tlsIndex = ensureTlsIndex()
         if tlsIndex == 4294967295 {
@@ -382,6 +503,7 @@ impl ThreadBackend for OsThread {
         return detachRecord(rec)
     }
 
+    /// Returns `true` when `thread` is the calling thread.
     fun isCurrent(thread: U64) -> Bool {
         if thread == 0 {
             return false
@@ -395,6 +517,7 @@ impl ThreadBackend for OsThread {
         return threadId == selfId
     }
 
+    /// Stores `task` in the calling thread's task TLS slot, creating the slot if needed.
     fun setCurrentTaskPointer(task: CPointer<U8>) {
         let index = ensureTaskTlsIndex()
         if index != 4294967295 {
@@ -402,6 +525,7 @@ impl ThreadBackend for OsThread {
         }
     }
 
+    /// Returns the calling thread's stored task pointer, or null when no slot or value exists.
     fun currentTaskPointer() -> CPointer<U8> {
         let state = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut taskTlsState)))
         if state == 0 || state == 1 || state == maxTlsState {
@@ -410,12 +534,17 @@ impl ThreadBackend for OsThread {
         return trust { cTlsGetValue(U32.truncate(state - 2)) }
     }
 
+    /// Yields the calling thread's remaining time slice; always returns `threadOk`.
     fun yieldThread() -> I32 {
         let switched: I32 = trust { cSwitchToThread() }
         let _ = switched
         return threadOk
     }
 
+    /// Allocates a new TLS key and writes its index to `outKey`.
+    ///
+    /// Returns `threadInvalidArgument` for null `outKey`, `threadResourceUnavailable` when no
+    /// slot is available, or `threadOk`.
     fun tlsCreate(outKey: CPointer<U64>) -> I32 {
         if isNull::<U64>(outKey) {
             return threadInvalidArgument
@@ -429,6 +558,7 @@ impl ThreadBackend for OsThread {
         return threadOk
     }
 
+    /// Returns the calling thread's value for TLS `key`, or null when the key is invalid.
     fun tlsGet(key: U64) -> CPointer<U8> {
         if key > 4294967295 {
             return nullPtr::<U8>()
@@ -436,6 +566,10 @@ impl ThreadBackend for OsThread {
         return trust { cTlsGetValue(U32.truncate(key)) }
     }
 
+    /// Stores `value` in the calling thread's TLS slot `key`.
+    ///
+    /// Returns `threadInvalidArgument` when `key` exceeds the `U32` index range,
+    /// `threadSystemError` when `TlsSetValue` fails, or `threadOk`.
     fun tlsSet(key: U64, value: CPointer<U8>) -> I32 {
         if key > 4294967295 {
             return threadInvalidArgument
@@ -447,6 +581,10 @@ impl ThreadBackend for OsThread {
         return threadOk
     }
 
+    /// Releases TLS slot `key` for reuse by the process.
+    ///
+    /// Returns `threadInvalidArgument` when `key` exceeds the `U32` index range or `TlsFree`
+    /// fails, or `threadOk`.
     fun tlsDelete(key: U64) -> I32 {
         if key > 4294967295 {
             return threadInvalidArgument

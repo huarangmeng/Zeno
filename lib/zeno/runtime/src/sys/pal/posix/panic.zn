@@ -1,4 +1,7 @@
-//! POSIX 失败路径后端：stderr 写入、backtrace 与符号解析（`PanicBackend`）。
+//! POSIX failure-path backend: stderr writes, stack backtraces, and symbol lookup (`PanicBackend`).
+//!
+//! Used by panic reporting and must stay allocation-free: symbol resolution works on
+//! borrowed libc buffers and stderr writing loops until all bytes are written.
 @!Os(Darwin, Linux)
 
 use core.ffi.{CConstPointer, CPointer}
@@ -10,31 +13,52 @@ use runtime.sys.status.statusOk
 use runtime.sys.types.RuntimeBytes
 use runtime.sys.util.{cStringLength, validateUtf8Text}
 
+/// Writes up to `count` bytes from `data` to file descriptor `fd` via libc `write`.
+///
+/// Returns the number of bytes written, or `-1` with `errno` set.
 @Export("write")
 trust extern "C" fun cWrite(fd: I32, data: CConstPointer<U8>, count: USize) -> ISize
 
+/// Captures up to `size` return addresses from the current call stack via libc `backtrace`.
+///
+/// `buffer` must point to `size` writable `USize` slots. Returns the number of addresses
+/// actually captured, at most `size`.
 @Export("backtrace")
 trust extern "C" fun cBacktrace(buffer: CPointer<USize>, size: I32) -> I32
 
+/// C ABI layout of `Dl_info`, filled by `dladdr`.
+///
+/// Must match the native `Dl_info` layout of glibc and Darwin libc.
 @Layout(C)
 copy struct DlInfo {
+    /// NUL-terminated path name of the shared object, or null when unknown.
     imageName: CConstPointer<U8>
+    /// Load base address of the shared object, or null when unknown.
     imageBase: CConstPointer<U8>
+    /// NUL-terminated symbol name, or null when unknown.
     symbol: CConstPointer<U8>
+    /// Resolved address of the symbol, or null when unknown.
     symbolAddress: CConstPointer<U8>
 }
 
+/// Resolves `address` to symbol information via libc `dladdr`.
+///
+/// Returns `0` when no information is available and a nonzero value on success; in that
+/// case fields in `info` point to libc-owned strings.
 @Export("dladdr")
 trust extern "C" fun cDladdr(address: USize, info: CPointer<DlInfo>) -> I32
 
+/// POSIX implementation of `PanicBackend`.
 pkg copy struct OsPanic {}
 
 impl PanicBackend for OsPanic {
+    /// Resolves `address` to a UTF-8 symbol name, or an empty view when unavailable.
     fun frameSymbol(address: USize) -> RuntimeBytes {
         let empty = nullConstPtr::<U8>()
         var info = DlInfo { imageName: empty, imageBase: empty, symbol: empty, symbolAddress: empty }
         let found: I32 = trust { cDladdr(address, addressOfMut(mut info)) }
         if found != 0 && !isNullConst(info.symbol) {
+            // `info.symbol` is a libc-owned NUL-terminated string; the view borrows it.
             let name = RuntimeBytes { data: info.symbol, length: cStringLength(info.symbol) }
             if validateUtf8Text(name) == statusOk {
                 return name
@@ -43,6 +67,7 @@ impl PanicBackend for OsPanic {
         return RuntimeBytes { data: empty, length: 0 }
     }
 
+    /// Writes all `length` bytes of `data` to standard error, retrying short writes and `EINTR`.
     fun writeStderr(data: CConstPointer<U8>, length: USize) {
         if isNullConst::<U8>(data) || length == 0 {
             return
@@ -51,11 +76,13 @@ impl PanicBackend for OsPanic {
         while offset < length {
             let remaining = length - offset
             let current: CConstPointer<U8> = constPtrAdd::<U8>(data, offset)
+            // File descriptor 2 is standard error.
             let written: ISize = trust { cWrite(2, current, remaining) }
             if written > 0 {
                 offset += USize.truncate(written)
             } else {
                 let error = lastError()
+                // Retry only when interrupted by a signal before any progress.
                 if written < 0 && isInterruptedError(error) {
                     continue
                 }
@@ -64,6 +91,7 @@ impl PanicBackend for OsPanic {
         }
     }
 
+    /// Captures up to `maxFrames` return addresses into `outFrames`, returning the count.
     fun backtraceFrames(outFrames: CPointer<USize>, maxFrames: I32) -> I32 {
         if isNull::<USize>(outFrames) || maxFrames <= 0 {
             return 0

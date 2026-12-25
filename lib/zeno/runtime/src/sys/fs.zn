@@ -1,4 +1,10 @@
-//! 运行时 sys 文件系统门面：共享文件编排与平台原语分派。
+//! File system sys facade: shared file orchestration and platform dispatch.
+//!
+//! Shared helpers compose the file IO primitives in `sys.io` with backend
+//! metadata primitives; the remaining functions forward to `OsFs` in the PAL
+//! backend selected for the target platform. Buffers written through out
+//! parameters are host-allocator owned unless stated otherwise and must be
+//! released by the caller.
 
 use core.ffi.CPointer
 use core.raw.{
@@ -22,9 +28,14 @@ use runtime.sys.pal.posix.fs.OsFs
 use runtime.sys.pal.windows.fs.OsFs
 
 // ============================================================================
-// 共享文件编排（基于 sys.io 与平台最小原语）
+// Shared file orchestration (built on sys.io and minimal platform primitives)
 // ============================================================================
 
+/// Reads the entire file at `path` into a newly allocated host buffer stored in `outBytes`.
+///
+/// `outBytes` must be non-null; it is zeroed on every failure path. On success
+/// the caller owns the buffer and releases it with `freeHostBuffer`. Empty
+/// files still yield non-null storage. Returns `statusOk` or a status code.
 pkg fun readAll(path: RuntimeBytes, outBytes: CPointer<RuntimeHostBuffer>) -> I32 {
     if isNull::<RuntimeHostBuffer>(outBytes) {
         return statusInvalidArgument
@@ -35,6 +46,7 @@ pkg fun readAll(path: RuntimeBytes, outBytes: CPointer<RuntimeHostBuffer>) -> I3
     if openStatus != statusOk {
         return openStatus
     }
+    // Keep the 8192-byte read chunk on the stack so the loop does not allocate per call.
     var chunkBuf: Array<Array<U64, 16>, 64> = [
         zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow,
         zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow, zeroChunkRow,
@@ -58,6 +70,7 @@ pkg fun readAll(path: RuntimeBytes, outBytes: CPointer<RuntimeHostBuffer>) -> I3
             break
         }
         if count == 0 {
+            // EOF ends the read loop.
             break
         }
         let appendStatus = appendToHostBuffer(mut buffer, ptrAsConst::<U8>(chunk), count)
@@ -89,6 +102,11 @@ pkg fun readAll(path: RuntimeBytes, outBytes: CPointer<RuntimeHostBuffer>) -> I3
     return statusOk
 }
 
+/// Creates or truncates `path` and writes all bytes of `data` to it.
+///
+/// Uses the no-sigpipe write path when the handle supports it. On write failure
+/// the handle is closed and the error status is returned. Returns `statusOk` or
+/// a status code.
 pkg fun writeAll(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
     if data.length != 0 && isNullConst::<U8>(data.data) {
         return statusInvalidArgument
@@ -99,6 +117,7 @@ pkg fun writeAll(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
         return createStatus
     }
     var written: USize = 0
+    // Prefer the no-sigpipe write path so closed pipes report an error instead of SIGPIPE.
     let writeStatus = if io.markHandleNoSigpipe(handle) != 0 {
         io.writeHandleNoSigpipe(handle, data.data, data.length, addressOfMut::<USize>(mut written), .All)
     } else {
@@ -111,8 +130,13 @@ pkg fun writeAll(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
     return io.closeHandle(handle)
 }
 
+/// Monotonic counter for unique temporary path suffixes; incremented atomically.
 static tempExtCounter: U64 = 0
 
+/// Appends a unique suffix (`<sep>.zeno-<pid>-<16 hex digits>`) to `path`.
+///
+/// Creates buffer storage when `path` is empty and returns a status code. The
+/// separator is `pathSepByte()` unless `path` already ends with `/` or `\`.
 fun tempPathAppendUnique(mut path: RuntimeHostBuffer) -> I32 {
     var suffixBuf: Array<U8, 64> = zeroSmallScratch
     let suffix: CPointer<U8> = trust {
@@ -122,6 +146,7 @@ fun tempPathAppendUnique(mut path: RuntimeHostBuffer) -> I32 {
     var needsSep = true
     if path.length != 0 && !isNull::<U8>(path.data) {
         let last = ptrReadMut::<U8>(ptrAdd::<U8>(path.data, path.length - 1))
+        // 47 is '/' and 92 is '\\'.
         if last == 47 || last == 92 {
             needsSep = false
         }
@@ -130,6 +155,7 @@ fun tempPathAppendUnique(mut path: RuntimeHostBuffer) -> I32 {
         ptrWrite::<U8>(ptrAdd::<U8>(suffix, offset), OsFs.pathSepByte())
         offset += 1
     }
+    // Spell out ".zeno-" as raw ASCII bytes so the suffix needs no formatting helpers.
     ptrWrite::<U8>(ptrAdd::<U8>(suffix, offset), 46)
     ptrWrite::<U8>(ptrAdd::<U8>(suffix, offset + 1), 122)
     ptrWrite::<U8>(ptrAdd::<U8>(suffix, offset + 2), 101)
@@ -139,6 +165,7 @@ fun tempPathAppendUnique(mut path: RuntimeHostBuffer) -> I32 {
     offset += 6
     let counter = atomicFetchAddU64(addressOfMut::<U64>(mut tempExtCounter), 1)
     offset += writeDecimal(ptrAdd::<U8>(suffix, offset), processId())
+    // 45 is '-'.
     ptrWrite::<U8>(ptrAdd::<U8>(suffix, offset), 45)
     offset += 1
     writeHex16(ptrAdd::<U8>(suffix, offset), counter)
@@ -146,6 +173,11 @@ fun tempPathAppendUnique(mut path: RuntimeHostBuffer) -> I32 {
     return appendToHostBuffer(mut path, ptrAsConst::<U8>(suffix), offset)
 }
 
+/// Creates a new unique temporary file under the host temporary directory.
+///
+/// Writes the host-buffer path to `outPath` on success; the caller frees it with
+/// `freeHostBuffer`. Retries up to 32 suffixes on `statusAlreadyExists`; any
+/// failure zeroes `outPath`. Returns `statusOk` or a status code.
 pkg fun tempFile(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
     if isNull::<RuntimeHostBuffer>(outPath) {
         return statusInvalidArgument
@@ -168,11 +200,13 @@ pkg fun tempFile(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
         ptrWrite::<RuntimeHostBuffer>(outPath, buffer)
         let path = RuntimeBytes { data: ptrAsConst::<U8>(buffer.data), length: buffer.length }
         var handle: U64 = 0
+        // Flags: write (2) | create-new (32); the file must not exist yet.
         let openStatus = io.openMode(path, 2u32 | 32u32, addressOfMut::<U64>(mut handle))
         if openStatus == statusOk {
             let _ = io.closeHandle(handle)
             return statusOk
         }
+        // Drop the attempted suffix and retry with the next counter value.
         buffer.length = baseLength
         ptrWrite::<RuntimeHostBuffer>(outPath, buffer)
         if openStatus != statusAlreadyExists {
@@ -188,6 +222,11 @@ pkg fun tempFile(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
     return statusSystemError
 }
 
+/// Creates a new unique temporary directory under the host temporary directory.
+///
+/// Writes the host-buffer path to `outPath` on success; the caller frees it with
+/// `freeHostBuffer`. Retries up to 32 suffixes on `statusAlreadyExists`; any
+/// failure zeroes `outPath`. Returns `statusOk` or a status code.
 pkg fun tempDirectory(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
     if isNull::<RuntimeHostBuffer>(outPath) {
         return statusInvalidArgument
@@ -213,6 +252,7 @@ pkg fun tempDirectory(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
         if created == statusOk {
             return statusOk
         }
+        // Drop the attempted suffix and retry with the next counter value.
         buffer.length = baseLength
         ptrWrite::<RuntimeHostBuffer>(outPath, buffer)
         if created != statusAlreadyExists {
@@ -229,85 +269,148 @@ pkg fun tempDirectory(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
 }
 
 // ============================================================================
-// 平台后端分派
+// Platform backend dispatch
 // ============================================================================
 
+/// Atomically replaces `path` with `data`, typically by writing a sibling temporary file and renaming it.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.writeAtomic`.
 pkg fun writeAtomic(path: RuntimeBytes, data: RuntimeBytes) -> I32 {
     return OsFs.writeAtomic(path, data)
 }
 
+/// Creates directory `path`, failing with `statusAlreadyExists` when it is already present.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.createDir`.
 pkg fun createDir(path: RuntimeBytes) -> I32 {
     return OsFs.createDir(path)
 }
 
+/// Writes the host temporary directory path into `outPath` as a host-owned buffer.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.tempDir`.
 pkg fun tempDir(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
     return OsFs.tempDir(outPath)
 }
 
+/// Creates `path` and any missing parent directories.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.createDirAll`.
 pkg fun createDirAll(path: RuntimeBytes) -> I32 {
     return OsFs.createDirAll(path)
 }
 
+/// Removes the file at `path`.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.removeFile`.
 pkg fun removeFile(path: RuntimeBytes) -> I32 {
     return OsFs.removeFile(path)
 }
 
+/// Recursively removes the directory at `path` and all of its contents.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.removeDirAll`.
 pkg fun removeDirAll(path: RuntimeBytes) -> I32 {
     return OsFs.removeDirAll(path)
 }
 
+/// Renames or moves `fromPath` to `toPath`, replacing an existing destination.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.renamePath`.
 pkg fun renamePath(fromPath: RuntimeBytes, toPath: RuntimeBytes) -> I32 {
     return OsFs.renamePath(fromPath, toPath)
 }
 
+/// Writes `1` to `outExists` when `path` exists and `0` otherwise.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.exists`.
 pkg fun exists(path: RuntimeBytes, outExists: CPointer<I32>) -> I32 {
     return OsFs.exists(path, outExists)
 }
 
+/// Writes lightweight metadata for `path` into `outMetadata`.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.metadata`.
 pkg fun metadata(path: RuntimeBytes, outMetadata: CPointer<RuntimeFileMetadata>) -> I32 {
     return OsFs.metadata(path, outMetadata)
 }
 
+/// Resolves `path` to an absolute canonical path and writes it to `outPath` as a host-owned buffer.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.canonicalize`.
 pkg fun canonicalize(path: RuntimeBytes, outPath: CPointer<RuntimeHostBuffer>) -> I32 {
     return OsFs.canonicalize(path, outPath)
 }
 
+/// Lists directory `path` into `outList`, sorted deterministically by entry name.
+///
+/// When `namesOnly` is true the entries leave `path` zeroed; otherwise each
+/// entry receives a heap-owned joined path. The caller owns `outList` and frees
+/// it through `runtime.fs.dirListFree`. Returns `statusOk` or a status code;
+/// dispatches to `OsFs.readDir`.
 pkg fun readDir(path: RuntimeBytes, namesOnly: Bool, outList: CPointer<RuntimeDirList>) -> I32 {
     return OsFs.readDir(path, namesOnly, outList)
 }
 
+/// Writes extended metadata (mode, timestamps, uid/gid, link count) for `path` into `outStat`.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.statExtended`.
 pkg fun statExtended(path: RuntimeBytes, outStat: CPointer<RuntimeFileStat>) -> I32 {
     return OsFs.statExtended(path, outStat)
 }
 
+/// Creates a symbolic link at `linkPath` pointing to `target`.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.symlinkPath`.
 pkg fun symlinkPath(target: RuntimeBytes, linkPath: RuntimeBytes) -> I32 {
     return OsFs.symlinkPath(target, linkPath)
 }
 
+/// Reads the symbolic link target of `path` into a host-owned buffer stored in `outTarget`.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.readLinkPath`.
 pkg fun readLinkPath(path: RuntimeBytes, outTarget: CPointer<RuntimeHostBuffer>) -> I32 {
     return OsFs.readLinkPath(path, outTarget)
 }
 
+/// Creates a hard link at `newPath` referring to existing file `oldPath`.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.hardLinkPath`.
 pkg fun hardLinkPath(oldPath: RuntimeBytes, newPath: RuntimeBytes) -> I32 {
     return OsFs.hardLinkPath(oldPath, newPath)
 }
 
+/// Changes the permission bits of `path` to `mode`.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.chmodPath`.
 pkg fun chmodPath(path: RuntimeBytes, mode: U32) -> I32 {
     return OsFs.chmodPath(path, mode)
 }
 
+/// Sets the access and modification times of `path` to Unix epoch seconds.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.setTimesPath`.
 pkg fun setTimesPath(path: RuntimeBytes, accessedUnixSecs: I64, modifiedUnixSecs: I64) -> I32 {
     return OsFs.setTimesPath(path, accessedUnixSecs, modifiedUnixSecs)
 }
 
+/// Renames `fromPath` to `toPath`, failing with `statusAlreadyExists` when the destination exists.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.renameNoReplacePath`.
 pkg fun renameNoReplacePath(fromPath: RuntimeBytes, toPath: RuntimeBytes) -> I32 {
     return OsFs.renameNoReplacePath(fromPath, toPath)
 }
 
+/// Copies file contents from `fromPath` to `toPath`; `overwrite` controls replacing an existing target.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.copyFilePath`.
 pkg fun copyFilePath(fromPath: RuntimeBytes, toPath: RuntimeBytes, overwrite: Bool) -> I32 {
     return OsFs.copyFilePath(fromPath, toPath, overwrite)
 }
 
+/// Flushes directory metadata for `path` to host storage.
+///
+/// Returns `statusOk` or a status code; dispatches to `OsFs.syncDirPath`.
 pkg fun syncDirPath(path: RuntimeBytes) -> I32 {
     return OsFs.syncDirPath(path)
 }

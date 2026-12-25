@@ -1,4 +1,7 @@
-//! POSIX 单调时钟、墙钟、睡眠与本地时区偏移后端（`TimeBackend`）。
+//! POSIX monotonic clock, wall clock, sleep, and local timezone offset backend (`TimeBackend`).
+//!
+//! Uses `clock_gettime` with the platform monotonic clock identifier or `CLOCK_REALTIME`,
+//! `nanosleep` for interruptible sleeps, and `localtime_r` to recover the UTC offset.
 @!Os(Darwin, Linux)
 
 use core.ffi.{CConstPointer, CPointer}
@@ -12,30 +15,49 @@ use runtime.sys.status.{
     statusInterrupted, statusInvalidArgument, statusOk, statusSystemError,
 }
 
+/// Largest value representable by `U64`; used for nanosecond-range overflow checks.
 const maxU64: U64 = 18446744073709551615
+/// Platform clock identifier for `CLOCK_REALTIME` (`0` on POSIX).
 const realtimeClockId: I32 = 0
 
+/// Reads the time of `clockId` into `timestamp` via libc `clock_gettime`.
+///
+/// `timestamp` is caller-owned and receives seconds and nanoseconds. Returns `0` on success
+/// or `-1` with `errno` set.
 @Export("clock_gettime")
 trust extern "C" fun cClockGetTime(clockId: I32, timestamp: CPointer<PosixSignedTimespec>) -> I32
 
+/// Suspends the thread for `request` via libc `nanosleep`.
+///
+/// When interrupted by a signal, `remaining` receives the unslept duration (if non-null).
+/// Returns `0` when the full request elapsed or `-1` with `errno` set (for example `EINTR`).
 @Export("nanosleep")
 trust extern "C" fun cNanosleep(
     request: CConstPointer<PosixSignedTimespec>,
     remaining: CPointer<PosixSignedTimespec>,
 ) -> I32
 
+/// Returns seconds since the Unix epoch via libc `time`, also storing them into `outSeconds`.
+///
+/// `outSeconds` may be null; a return value of `-1` indicates failure with `errno` set.
 @Export("time")
 trust extern "C" fun cPosixTime(outSeconds: CPointer<I64>) -> I64
 
+/// Converts `seconds` since the Unix epoch into local broken-down time via `localtime_r`.
+///
+/// `outTm` must point to a writable native `struct tm` buffer. Returns `outTm` on success
+/// or null with `errno` set.
 @Export("localtime_r")
 trust extern "C" fun cLocalTimeR(
     seconds: CConstPointer<I64>,
     outTm: CPointer<U8>,
 ) -> CPointer<U8>
 
+/// POSIX implementation of `TimeBackend`.
 pkg copy struct OsTime {}
 
 impl TimeBackend for OsTime {
+    /// Stores the monotonic clock reading in nanoseconds into `outNanos`.
     fun monotonicNanos(outNanos: CPointer<U64>) -> I32 {
         return trust {
             if isNull::<U64>(outNanos) {
@@ -49,11 +71,13 @@ impl TimeBackend for OsTime {
                 return statusFromError(lastError())
             }
             timestamp = ptrReadMut::<PosixSignedTimespec>(timestampPtr)
+            // Reject negative values or a nanoseconds field outside [0, 1e9).
             if timestamp.seconds < 0 || timestamp.nanos < 0 || timestamp.nanos >= 1000000000 {
                 return statusSystemError
             }
             let seconds = U64.truncate(timestamp.seconds)
             let nanos = U64.truncate(timestamp.nanos)
+            // Reject readings that would overflow a 64-bit nanosecond count.
             if seconds > (maxU64 - nanos) / 1000000000 {
                 return statusSystemError
             }
@@ -63,6 +87,7 @@ impl TimeBackend for OsTime {
         }
     }
 
+    /// Stores the wall-clock time in Unix seconds into `outSecs`; negative times clamp to `0`.
     fun wallUnixSecs(outSecs: CPointer<U64>) -> I32 {
         return trust {
             if isNull::<U64>(outSecs) {
@@ -88,6 +113,7 @@ impl TimeBackend for OsTime {
         }
     }
 
+    /// Stores the wall-clock time in Unix nanoseconds into `outNanos`; pre-epoch times yield `0`.
     fun wallUnixNanos(outNanos: CPointer<U64>) -> I32 {
         return trust {
             if isNull::<U64>(outNanos) {
@@ -109,6 +135,7 @@ impl TimeBackend for OsTime {
             }
             let seconds = U64.truncate(timestamp.seconds)
             let nanos = U64.truncate(timestamp.nanos)
+            // Reject readings that would overflow a 64-bit nanosecond count.
             if seconds > (maxU64 - nanos) / 1000000000 {
                 return statusSystemError
             }
@@ -117,11 +144,13 @@ impl TimeBackend for OsTime {
         }
     }
 
+    /// Sleeps for at least `nanosIn` nanoseconds, resuming after `EINTR` with the remaining time.
     fun sleepNanos(nanosIn: U64) -> I32 {
         var remainingNanos = nanosIn
         while remainingNanos != 0 {
             let seconds = remainingNanos / 1000000000
             let nanos = remainingNanos % 1000000000
+            // `tv_sec` is a signed 64-bit value; reject durations beyond its range.
             if seconds > 9223372036854775807 {
                 return statusInvalidArgument
             }
@@ -143,6 +172,7 @@ impl TimeBackend for OsTime {
             if !isInterruptedError(error) {
                 return statusFromError(error)
             }
+            // On `EINTR`, `remaining` holds the unslept portion; resume sleeping for it.
             remaining = ptrReadMut::<PosixSignedTimespec>(addressOfMut::<PosixSignedTimespec>(mut remaining))
             if remaining.seconds <= 0 || remaining.seconds > 9223372036854775807 {
                 return statusOk
@@ -158,6 +188,7 @@ impl TimeBackend for OsTime {
         return statusOk
     }
 
+    /// Stores the local timezone offset east of UTC in seconds into `outOffset`.
     fun localOffsetSecs(outOffset: CPointer<I32>) -> I32 {
         return trust {
             if isNull::<I32>(outOffset) {
@@ -170,7 +201,7 @@ impl TimeBackend for OsTime {
                 return statusFromError(lastError())
             }
             nowSeconds = ptrReadMut::<I64>(secondsPtr)
-            // struct tm 在 Darwin/Linux 64 位下的 tm_gmtoff 位于偏移 40。
+            // On 64-bit Darwin and Linux, `tm_gmtoff` sits at offset 40 inside `struct tm`.
             var tmBuf: Array<U64, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             let tmStorage: CPointer<U8> = ptrCast::<Array<U64, 16>, U8>(addressOfMut::<Array<U64, 16>>(mut tmBuf))
             let tmPtr = cLocalTimeR(ptrAsConst::<I64>(secondsPtr), tmStorage)
@@ -179,6 +210,7 @@ impl TimeBackend for OsTime {
             }
             let offsetSlot: CPointer<I64> = ptrCast::<U8, I64>(ptrAdd::<U8>(tmStorage, 40))
             let offset = ptrReadMut::<I64>(offsetSlot)
+            // Real UTC offsets stay within [-24h, +24h]; anything else is corrupt.
             if offset < -86400 || offset > 86400 {
                 return statusSystemError
             }

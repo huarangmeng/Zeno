@@ -1,4 +1,8 @@
-//! 纯 Zeno 宿主进程运行时：退出、命令执行、输出捕获与结果清理。
+//! Pure-Zeno host process runtime: exit, command execution, output capture, and result cleanup.
+//!
+//! Exposes the stable `runtime.proc.*` C ABI. Command views are borrowed for
+//! the duration of a call, process handles are opaque, and captured output
+//! buffers are released through `runtime.proc.resultFree`.
 
 use core.ffi.{CConstPointer, CPointer}
 use core.raw.{
@@ -18,12 +22,17 @@ use runtime.sys.types.{
 }
 use runtime.sys.util.{containsByte, validateCStringText}
 
+/// Command ABI version accepted in `RuntimeProcCommand.abiVersion`.
 const hostOsAbiVersion: U32 = 1
 
+/// Returns an empty host buffer with null data, zero length, and zero capacity.
+@Pure @NoAlloc @NoPanic @Total
 fun zeroHostBuffer() -> RuntimeHostBuffer {
     return RuntimeHostBuffer { data: nullPtr::<U8>(), length: 0, capacity: 0 }
 }
 
+/// Returns a zeroed process result record with empty output buffers.
+@Pure @NoAlloc @NoPanic @Total
 fun zeroProcResult() -> RuntimeProcResult {
     return RuntimeProcResult {
         exitCode: 0,
@@ -35,18 +44,25 @@ fun zeroProcResult() -> RuntimeProcResult {
     }
 }
 
+/// C ABI `runtime.proc.exit`: terminates the calling process with exit status `code`.
+///
+/// Runs host cleanup handlers and never returns.
 @Export("runtime.proc.exit") @May(IO, State, Block) @NoAlloc @NoPanic
 @Abi(C)
 pub fun procExit(code: I32) -> Never {
     return exitProcess(code)
 }
 
+/// C ABI `runtime.proc.processId`: returns the current process identifier.
 @Export("runtime.proc.processId") @May(State) @NoAlloc @NoBlock @NoPanic
 @Abi(C)
 pub fun procProcessId() -> U64 {
     return processId()
 }
 
+/// C ABI `runtime.proc.resultFree`: frees captured output buffers owned by `*result` and zeroes it.
+///
+/// Null results are ignored, so the export is safe to call on an already-freed slot.
 @Export("runtime.proc.resultFree") @May(State) @NoAlloc @NoBlock @NoPanic
 @Abi(C)
 pub fun procResultFree(result: CPointer<RuntimeProcResult>) {
@@ -63,6 +79,13 @@ pub fun procResultFree(result: CPointer<RuntimeProcResult>) {
     ptrWrite::<RuntimeProcResult>(result, zeroProcResult())
 }
 
+/// C ABI `runtime.proc.run`: runs `command` to completion and writes its result to `outResult`.
+///
+/// `outResult` is required and zeroed first. When `command.captureOutput` is
+/// nonzero both output streams are captured into heap-owned buffers stored in
+/// `outResult`; the caller releases them with `runtime.proc.resultFree`.
+/// All command views are borrowed for the duration of the call. Returns `0` on
+/// success or a nonzero status code.
 @Export("runtime.proc.run") @May(IO, Block, Alloc)
 @Abi(C)
 pub fun procRun(
@@ -107,6 +130,7 @@ pub fun procRun(
         if status != statusOk {
             return status
         }
+        // '=' (byte 61) cannot appear in an environment variable name.
         if containsByte(entry.key.data, entry.key.length, 61) {
             return statusInvalidArgument
         }
@@ -125,8 +149,14 @@ pub fun procRun(
     return run(command, outResult)
 }
 
+/// Infinite wait sentinel for wait operations that block until the child exits.
 const maxProcWaitNanos: U64 = 18446744073709551615
 
+/// Validates `command` and returns `statusOk` or an invalid-argument status.
+///
+/// Checks the ABI version, reserved fields, program path, argument views,
+/// environment override entries, and optional working directory. Borrowed views
+/// must remain valid while referenced by `command`.
 fun validateProcCommand(command: RuntimeProcCommand) -> I32 {
     if command.abiVersion != hostOsAbiVersion || command.reserved != 0 || command.reserved2 != 0 {
         return statusInvalidArgument
@@ -159,6 +189,7 @@ fun validateProcCommand(command: RuntimeProcCommand) -> I32 {
         if status != statusOk {
             return status
         }
+        // '=' (byte 61) cannot appear in an environment variable name.
         if containsByte(entry.key.data, entry.key.length, 61) {
             return statusInvalidArgument
         }
@@ -177,6 +208,15 @@ fun validateProcCommand(command: RuntimeProcCommand) -> I32 {
     return statusOk
 }
 
+/// C ABI `runtime.proc.spawn`: starts `command` with stream wiring selected by `flags`.
+///
+/// `flags` bit 0 pipes stdin, bit 1 pipes stdout, bit 2 pipes stderr, bit 3
+/// nulls stdin, bit 4 nulls stdout, and bit 5 nulls stderr; other bits or
+/// conflicting stream wiring are invalid. All four out parameters are required
+/// and receive null on failure. On success `outProcess` receives an opaque
+/// process handle; `outStdin`, `outStdout`, and `outStderr` receive heap-owned
+/// file handles for piped streams (close with `runtime.io.fileClose`) or stay
+/// null otherwise. Returns `0` on success or a nonzero status code.
 @Export("runtime.proc.spawn") @May(IO, Block, Alloc)
 @Abi(C)
 pub fun procSpawn(
@@ -222,6 +262,7 @@ pub fun procSpawn(
     if stdinToken != 0 {
         stdinFile = publishNativeFileHandle(stdinToken, 1)
         if isNull::<U8>(stdinFile) {
+            // Tear down the child so a failed publication does not leak a running process.
             let _ = killChild(process, 9)
             let _ = waitChild(process, 0, true, nullPtr::<RuntimeProcExit>())
             let _ = releaseChild(process)
@@ -261,6 +302,10 @@ pub fun procSpawn(
     return statusOk
 }
 
+/// C ABI `runtime.proc.wait`: waits indefinitely for `process` to exit.
+///
+/// Writes termination information into `outExit`. Both arguments are required.
+/// Returns `0` on success or a nonzero status code.
 @Export("runtime.proc.wait") @May(IO, Block)
 @Abi(C)
 pub fun procWait(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I32 {
@@ -270,6 +315,11 @@ pub fun procWait(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I
     return waitChild(process, maxProcWaitNanos, true, outExit)
 }
 
+/// C ABI `runtime.proc.waitTimeout`: waits up to `timeoutMilliseconds` for `process` to exit.
+///
+/// Writes termination information into `outExit` on success. Returns `0` on
+/// success, the would-block status when the timeout elapses, or another nonzero
+/// status code.
 @Export("runtime.proc.waitTimeout") @May(IO, Block)
 @Abi(C)
 pub fun procWaitTimeout(
@@ -283,6 +333,10 @@ pub fun procWaitTimeout(
     return waitChild(process, timeoutMilliseconds, false, outExit)
 }
 
+/// C ABI `runtime.proc.tryWait`: reaps `process` without blocking.
+///
+/// Writes termination information into `outExit` when the child has exited and
+/// returns `0`, or returns the would-block status while it is still running.
 @Export("runtime.proc.tryWait") @May(IO, Block)
 @Abi(C)
 pub fun procTryWait(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I32 {
@@ -292,6 +346,10 @@ pub fun procTryWait(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -
     return tryWaitChild(process, outExit)
 }
 
+/// C ABI `runtime.proc.kill`: sends `signalNumber` to the child `process`.
+///
+/// Returns `0` on success, including when the child had already exited, or a
+/// nonzero status code.
 @Export("runtime.proc.kill") @May(IO, Block) @NoAlloc @NoPanic
 @Abi(C)
 pub fun procKill(process: CPointer<U8>, signalNumber: I32) -> I32 {
@@ -301,12 +359,20 @@ pub fun procKill(process: CPointer<U8>, signalNumber: I32) -> I32 {
     return killChild(process, signalNumber)
 }
 
+/// C ABI `runtime.proc.abandon`: releases `process` without waiting.
+///
+/// A still-running child is arranged to be reaped by the host. Null handles are
+/// ignored.
 @Export("runtime.proc.abandon") @May(IO, Block, Alloc, State)
 @Abi(C)
 pub fun procAbandon(process: CPointer<U8>) {
     if !isNull::<U8>(process) { abandonChild(process) }
 }
 
+/// C ABI `runtime.proc.release`: reaps `process` if it has exited and frees its state.
+///
+/// Returns `0` on success, the would-block status while the child is still
+/// running, or another nonzero status code.
 @Export("runtime.proc.release") @May(IO, Block, Alloc)
 @Abi(C)
 pub fun procRelease(process: CPointer<U8>) -> I32 {

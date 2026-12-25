@@ -1,4 +1,9 @@
-//! Windows 进程与流式管道后端（Win32，`ProcBackend`）。
+//! Windows process and streaming pipe backend (`ProcBackend`).
+//!
+//! Spawns child processes with `CreateProcessW`, wiring standard streams to anonymous pipes, the
+//! `NUL` device, or duplicated standard handles, and records raw Win32 handles in `ProcState`
+//! native slots. Created handles are owned by the returned state and closed by `releaseChild` or
+//! `abandonChild`, or during failure cleanup in `spawnStreaming`.
 @!Os(Windows)
 
 use core.ffi.{CConstPointer, CPointer}
@@ -28,11 +33,19 @@ use runtime.sys.status.{
 use runtime.sys.types.{RuntimeBytes, RuntimeProcCommand, RuntimeProcEnvEntry, RuntimeProcExit}
 use runtime.sys.util.containsByte
 
+/// Maximum value of `USize` on 64-bit targets, used for overflow guards.
 const maxUsize: USize = 18446744073709551615
 
+/// Terminates the current process with `code` via `ExitProcess`; never returns.
 @Export("ExitProcess")
 trust extern "C" fun cExitProcess(code: U32) -> Never
 
+/// Maps a Win32 `CreateProcessW` error code to a spawn status.
+///
+/// Errors `2`/`3` (`FILE_NOT_FOUND`/`PATH_NOT_FOUND`) become `statusNotFound`, `5`
+/// (`ACCESS_DENIED`) becomes `statusPermissionDenied`, and every other error becomes
+/// `statusSpawnFailed`.
+@Pure @NoAlloc @NoPanic @Total
 fun spawnStatusFromError(error: I32) -> I32 {
     if error == 2 || error == 3 {
         return statusNotFound
@@ -43,8 +56,16 @@ fun spawnStatusFromError(error: I32) -> I32 {
     return statusSpawnFailed
 }
 
-// Windows 后端
+// Windows backend
 
+/// Creates a child process via `CreateProcessW`.
+///
+/// `applicationName` and `currentDirectory` are optional NUL-terminated UTF-16 strings.
+/// `commandLine` is a mutable NUL-terminated UTF-16 string because the API may rewrite it in
+/// place. `environment` is an optional UTF-16 double-NUL-terminated block when
+/// `CREATE_UNICODE_ENVIRONMENT` is passed. `startupInfo` points to `STARTUPINFOW` or
+/// `STARTUPINFOEXW`, and `processInformation` receives a `PROCESS_INFORMATION`. Returns nonzero on
+/// success or `0` on failure with the last error set.
 @Export("CreateProcessW")
 trust extern "C" fun cCreateProcessW(
     applicationName: CConstPointer<U16>,
@@ -59,15 +80,29 @@ trust extern "C" fun cCreateProcessW(
     processInformation: CPointer<U8>,
 ) -> I32
 
+/// Waits on `handle` for up to `milliseconds` via `WaitForSingleObject`.
+///
+/// Returns `WAIT_OBJECT_0` (`0`) when the object is signaled, `WAIT_TIMEOUT` (`258`) when the
+/// timeout elapses, or another wait result on failure.
 @Export("WaitForSingleObject")
 trust extern "C" fun cWinWaitForSingleObject(handle: CPointer<U8>, milliseconds: U32) -> U32
 
+/// Reads the exit code of `handle` into `outCode` via `GetExitCodeProcess`.
+///
+/// The process handle must already be signaled. Returns nonzero on success or `0` on failure.
 @Export("GetExitCodeProcess")
 trust extern "C" fun cGetExitCodeProcess(handle: CPointer<U8>, outCode: CPointer<U32>) -> I32
 
+/// Closes a kernel handle via `CloseHandle`.
+///
+/// Returns nonzero on success or `0` on failure.
 @Export("CloseHandle")
 trust extern "C" fun cWinCloseHandle(handle: CPointer<U8>) -> I32
 
+/// Creates an anonymous pipe via `CreatePipe`.
+///
+/// Writes the read end to `readOut` and the write end to `writeOut`. Handles are non-inheritable
+/// unless the handle information is changed later. Returns nonzero on success.
 @Export("CreatePipe")
 trust extern "C" fun cCreatePipe(
     readOut: CPointer<CPointer<U8>>,
@@ -76,83 +111,150 @@ trust extern "C" fun cCreatePipe(
     size: U32,
 ) -> I32
 
+/// Updates handle flags via `SetHandleInformation`.
+///
+/// Used to set or clear `HANDLE_FLAG_INHERIT` on child stdio ends. Returns nonzero on success.
 @Export("SetHandleInformation")
 trust extern "C" fun cSetHandleInformation(handle: CPointer<U8>, mask: U32, flags: U32) -> I32
 
+/// Returns the current standard handle for `stdHandle` via `GetStdHandle`.
+///
+/// May return null or `INVALID_HANDLE_VALUE` when the stream is not attached.
 @Export("GetStdHandle")
 trust extern "C" fun cWinGetStdHandle(stdHandle: U32) -> CPointer<U8>
 
+/// Returns the pseudo-handle for the current process via `GetCurrentProcess`.
+///
+/// The pseudo-handle is always valid and must not be closed.
 @Export("GetCurrentProcess")
 trust extern "C" fun cWinCurrentProcess() -> CPointer<U8>
 
+/// Duplicates `source` into the current process via `DuplicateHandle`.
+///
+/// `source`, `handle`, and `target` use the current-process pseudo-handle. On success the new
+/// handle is written to `outHandle`; it is inheritable when `inherit` is nonzero. Returns nonzero
+/// on success or `0` on failure.
 @Export("DuplicateHandle")
 trust extern "C" fun cWinDuplicateHandle(source: CPointer<U8>, handle: CPointer<U8>, target: CPointer<U8>, outHandle: CPointer<CPointer<U8>>, access: U32, inherit: I32, options: U32) -> I32
 
+/// Initializes a `PROC_THREAD_ATTRIBUTE_LIST` via `InitializeProcThreadAttributeList`.
+///
+/// When `list` is null the call only writes the required byte size to `size`. Returns nonzero on
+/// success or `0` on failure.
 @Export("InitializeProcThreadAttributeList")
 trust extern "C" fun cWinInitProcAttributes(list: CPointer<U8>, count: U32, flags: U32, size: CPointer<USize>) -> I32
 
+/// Adds or replaces an attribute in a proc thread attribute list via
+/// `UpdateProcThreadAttribute`.
+///
+/// For `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `value` points to an array of handles and `size` is
+/// the array's byte length. Returns nonzero on success or `0` on failure.
 @Export("UpdateProcThreadAttribute")
 trust extern "C" fun cWinUpdateProcAttribute(list: CPointer<U8>, flags: U32, attribute: USize, value: CPointer<U8>, size: USize, previous: CPointer<U8>, returnedSize: CPointer<USize>) -> I32
 
+/// Releases storage owned by a proc thread attribute list via
+/// `DeleteProcThreadAttributeList`.
+///
+/// Must be called before freeing the list memory it initialized.
 @Export("DeleteProcThreadAttributeList")
 trust extern "C" fun cWinDeleteProcAttributes(list: CPointer<U8>)
 
+/// Returns the process environment block via `GetEnvironmentStringsW`.
+///
+/// The block contains NUL-separated UTF-16 `KEY=VALUE` entries terminated by an extra NUL. The
+/// caller must release it with `FreeEnvironmentStringsW`; returns null on failure.
 @Export("GetEnvironmentStringsW")
 trust extern "C" fun cGetEnvironmentStringsW() -> CPointer<U16>
 
+/// Releases a block returned by `GetEnvironmentStringsW`.
+///
+/// Returns nonzero on success or `0` on failure.
 @Export("FreeEnvironmentStringsW")
 trust extern "C" fun cFreeEnvironmentStringsW(block: CPointer<U16>) -> I32
 
+/// Queries file attributes of the UTF-16 `name` via `GetFileAttributesW`.
+///
+/// Returns the attribute bitmask or `INVALID_FILE_ATTRIBUTES` on failure.
 @Export("GetFileAttributesW")
 trust extern "C" fun cWinGetFileAttributesW(name: CConstPointer<U16>) -> U32
 
+/// Byte size of `STARTUPINFOW` for a non-extended startup structure.
 const winStartupSize: USize = 104
 
+/// Byte offset of `STARTUPINFOW.cb`.
 const winStartupCbOffset: ISize = 0
 
+/// Byte offset of `STARTUPINFOW.dwFlags`.
 const winStartupFlagsOffset: ISize = 60
 
+/// Byte offset of `STARTUPINFOW.hStdInput`.
 const winStartupStdInputOffset: ISize = 80
 
+/// Byte offset of `STARTUPINFOW.hStdOutput`.
 const winStartupStdOutputOffset: ISize = 88
 
+/// Byte offset of `STARTUPINFOW.hStdError`.
 const winStartupStdErrorOffset: ISize = 96
 
+/// Byte size of `STARTUPINFOEXW`: `STARTUPINFOW` plus `lpAttributeList`.
 const winStartupExSize: USize = 112
 
+/// Byte offset of `STARTUPINFOEXW.lpAttributeList`.
 const winStartupAttributesOffset: ISize = 104
 
+/// `EXTENDED_STARTUPINFO_PRESENT` creation flag (`0x00080000`).
 const winExtendedStartupInfo: U32 = 524288
 
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` attribute identifier (`0x00020002`).
 const winHandleListAttribute: USize = 131074
 
+/// `DUPLICATE_SAME_ACCESS` option for `DuplicateHandle`.
 const winDuplicateSameAccess: U32 = 2
 
+/// Byte offset of `PROCESS_INFORMATION.hProcess`.
 const winProcessHandleOffset: ISize = 0
 
+/// Byte offset of `PROCESS_INFORMATION.hThread`.
 const winThreadHandleOffset: ISize = 8
 
+/// `HANDLE_FLAG_INHERIT` flag for `SetHandleInformation`.
 const winHandleInheritFlag: U32 = 1
 
+/// `STARTF_USESTDHANDLES` flag enabling explicit standard handles.
 const winStartfUseStdHandles: U32 = 256
 
+/// `CREATE_UNICODE_ENVIRONMENT` flag for a UTF-16 environment block.
 const winCreateUnicodeEnvironment: U32 = 1024
 
+/// `INVALID_FILE_ATTRIBUTES` sentinel returned by `GetFileAttributesW`.
 const winInvalidAttributes: U32 = 4294967295
 
+/// `FILE_ATTRIBUTE_DIRECTORY` bit in file attributes.
 const winAttrDirectory: U32 = 16
 
+/// Growable UTF-16 buffer used while assembling command lines and environment blocks.
 copy struct WideDynamic {
+    /// Heap allocation from `allocBytes`/`reallocBytes`, or null when empty.
     data: CPointer<U16>
+    /// Number of UTF-16 code units currently used, excluding any terminator.
     length: USize
+    /// Allocated capacity in UTF-16 code units.
     capacity: USize
 }
 
+/// Creates an empty, unallocated wide buffer.
+@Pure @NoAlloc @NoPanic @Total
 fun wideDynamicInit() -> WideDynamic {
     return WideDynamic { data: nullPtr::<U16>(), length: 0, capacity: 0 }
 }
 
+/// Ensures capacity for `extra` additional UTF-16 code units.
+///
+/// Growth starts at 64 code units and doubles until the requirement is met, falling back to the
+/// exact requirement on large sizes. Returns `false` on length overflow, capacity overflow, or
+/// allocation failure; the builder is left intact on failure.
 fun wideDynamicReserve(mut builder: WideDynamic, extra: USize) -> Bool {
+    // Reject lengths that would overflow the `USize` addition.
     if extra > maxUsize - builder.length {
         return false
     }
@@ -169,6 +271,7 @@ fun wideDynamicReserve(mut builder: WideDynamic, extra: USize) -> Bool {
             }
             newCapacity = newCapacity * 2
         }
+        // Each unit is two bytes, so `newCapacity * 2` must also fit in `USize`.
         if newCapacity > maxUsize / 2 {
             return false
         }
@@ -182,6 +285,9 @@ fun wideDynamicReserve(mut builder: WideDynamic, extra: USize) -> Bool {
     return true
 }
 
+/// Appends one UTF-16 code unit to `builder`.
+///
+/// Returns `false` on length overflow or allocation failure.
 fun wideDynamicPush(mut builder: WideDynamic, code: U16) -> Bool {
     if !wideDynamicReserve(mut builder, 1) {
         return false
@@ -191,6 +297,9 @@ fun wideDynamicPush(mut builder: WideDynamic, code: U16) -> Bool {
     return true
 }
 
+/// Appends `count` UTF-16 code units from `source` to `builder`.
+///
+/// Returns `false` on length overflow or allocation failure.
 fun wideDynamicAppend(mut builder: WideDynamic, source: CConstPointer<U16>, count: USize) -> Bool {
     if !wideDynamicReserve(mut builder, count) {
         return false
@@ -202,6 +311,9 @@ fun wideDynamicAppend(mut builder: WideDynamic, source: CConstPointer<U16>, coun
     return true
 }
 
+/// Writes a NUL terminator at `builder.length` without advancing the length.
+///
+/// Returns `false` if the terminator slot cannot be reserved.
 fun wideDynamicTerminate(mut builder: WideDynamic) -> Bool {
     if !wideDynamicReserve(mut builder, 1) {
         return false
@@ -210,13 +322,21 @@ fun wideDynamicTerminate(mut builder: WideDynamic) -> Bool {
     return true
 }
 
+/// Frees the heap storage owned by `builder`, if any.
+///
+/// The builder fields are not reset; callers must not reuse it after freeing.
 fun wideDynamicFree(builder: WideDynamic) {
     if !isNull::<U16>(builder.data) {
         freeBytes(ptrFromAddr::<U8>(ptrAddr::<U16>(builder.data)))
     }
 }
 
+/// Copies `length` UTF-16 code units from `source` into a new NUL-terminated heap string.
+///
+/// Returns null on length overflow or allocation failure. The caller frees the result with
+/// `freeBytes`.
 fun winCopyWideString(source: CConstPointer<U16>, length: USize) -> CPointer<U16> {
+    // Reject lengths whose byte size plus terminator would overflow `USize`.
     if length > maxUsize / 2 - 2 {
         return nullPtr::<U16>()
     }
@@ -232,6 +352,12 @@ fun winCopyWideString(source: CConstPointer<U16>, length: USize) -> CPointer<U16
     return result
 }
 
+/// Appends one UTF-8 argument to `builder`, encoded as UTF-16 and quoted for Win32.
+///
+/// Quoting follows the `CommandLineToArgvW` rules: empty arguments or arguments containing
+/// spaces, tabs, or quotes are wrapped in double quotes, backslashes before a quote are doubled,
+/// and quotes are escaped. Returns `statusOk`, `statusOutOfMemory`, or an encoding status from
+/// `encodeWideText`.
 fun winAppendQuotedArg(
     mut builder: WideDynamic,
     argument: RuntimeBytes,
@@ -242,6 +368,7 @@ fun winAppendQuotedArg(
         return encoded.status
     }
     let wideLength = winWideLength(ptrAsConst::<U16>(encoded.data))
+    // An empty argument or one containing space (32), tab (9), or quote (34) needs quoting.
     var needsQuotes = wideLength == 0
     var scan: USize = 0
     while !needsQuotes && scan < wideLength {
@@ -256,6 +383,7 @@ fun winAppendQuotedArg(
         freeEncodedWide(encoded)
         return if appended { statusOk } else { statusOutOfMemory }
     }
+    // Quoted form starts with a double quote (34).
     if !wideDynamicPush(mut builder, 34) {
         freeEncodedWide(encoded)
         return statusOutOfMemory
@@ -265,8 +393,10 @@ fun winAppendQuotedArg(
     while index < wideLength {
         let code = ptrRead::<U16>(constPtrAdd::<U16>(ptrAsConst::<U16>(encoded.data), index))
         if code == 92 {
+            // Count pending backslashes; their escaping depends on the following code unit.
             backslashes += 1
         } else if code == 34 {
+            // Escape N backslashes as 2N, then double the quote itself.
             var count = backslashes * 2 + 1
             while count > 0 {
                 if !wideDynamicPush(mut builder, 92) {
@@ -281,6 +411,7 @@ fun winAppendQuotedArg(
             }
             backslashes = 0
         } else {
+            // Backslashes not followed by a quote are emitted verbatim.
             while backslashes > 0 {
                 if !wideDynamicPush(mut builder, 92) {
                     freeEncodedWide(encoded)
@@ -295,6 +426,7 @@ fun winAppendQuotedArg(
         }
         index += 1
     }
+    // Trailing backslashes are doubled so they do not escape the closing quote.
     var trailing = backslashes * 2
     while trailing > 0 {
         if !wideDynamicPush(mut builder, 92) {
@@ -310,6 +442,8 @@ fun winAppendQuotedArg(
     return statusOk
 }
 
+/// Returns the number of UTF-16 code units before the NUL terminator at `ptr`.
+@NoAlloc @NoPanic
 fun winWideLength(ptr: CConstPointer<U16>) -> USize {
     var length: USize = 0
     while ptrRead::<U16>(constPtrAdd::<U16>(ptr, length)) != 0 {
@@ -318,6 +452,8 @@ fun winWideLength(ptr: CConstPointer<U16>) -> USize {
     return length
 }
 
+/// Compares two UTF-16 code units case-insensitively for ASCII letters.
+@Pure @NoAlloc @NoPanic @Total
 fun winKeyCharEquals(left: U16, right: U16) -> Bool {
     var a = left
     var b = right
@@ -330,6 +466,8 @@ fun winKeyCharEquals(left: U16, right: U16) -> Bool {
     return a == b
 }
 
+/// Compares two UTF-8 keys case-insensitively for ASCII letters.
+@NoAlloc @NoPanic
 fun winOverrideKeyEqual(left: RuntimeBytes, right: RuntimeBytes) -> Bool {
     if left.length != right.length {
         return false
@@ -354,6 +492,11 @@ fun winOverrideKeyEqual(left: RuntimeBytes, right: RuntimeBytes) -> Bool {
     return true
 }
 
+/// Returns `true` when a later override entry has the same key as entry `index`.
+///
+/// Later entries win, so an earlier entry with a duplicated key is shadowed and must not be
+/// emitted into a child environment block.
+@NoAlloc @NoPanic
 fun winOverrideIsShadowed(
     overrides: CConstPointer<RuntimeProcEnvEntry>,
     count: USize,
@@ -371,6 +514,10 @@ fun winOverrideIsShadowed(
     return false
 }
 
+/// Returns whether a UTF-16 environment entry matches the UTF-8 override `key`.
+///
+/// The comparison is ASCII case-insensitive and stops at the entry's `=` or NUL; a prefix match
+/// without a following `=` is not a match. Returns `Err(status)` when encoding `key` fails.
 fun winEnvEntryMatchesKey(
     entry: CConstPointer<U16>,
     key: RuntimeBytes,
@@ -385,6 +532,7 @@ fun winEnvEntryMatchesKey(
     var index: USize = 0
     while index < keyLength {
         let entryChar = ptrRead::<U16>(constPtrAdd::<U16>(entry, index))
+        // A NUL or `=` before the key ends means the names differ.
         if entryChar == 0 || entryChar == 61 {
             matched = false
             break
@@ -399,10 +547,17 @@ fun winEnvEntryMatchesKey(
     if !matched {
         return Ok(false)
     }
+    // A real match must be followed by `=` (61), not by the end of a longer key.
     let separator = ptrRead::<U16>(constPtrAdd::<U16>(entry, keyLength))
     return Ok(separator == 61)
 }
 
+/// Builds a UTF-16 environment block for `CreateProcessW` with `overrides` applied.
+///
+/// Copies the current process environment minus overridden keys, then appends the surviving
+/// override entries using the last entry for any duplicate key. The block is NUL-separated and
+/// double-NUL-terminated. Releases the temporary Win32 environment block and frees `outBlock` on
+/// every error path. Returns `statusOk` or a host status.
 fun winBuildEnvironmentBlock(
     overrides: CConstPointer<RuntimeProcEnvEntry>,
     overrideCount: USize,
@@ -413,6 +568,7 @@ fun winBuildEnvironmentBlock(
     let scratchPtr: CPointer<U16> = trust {
         ptrCast::<Array<U16, 260>, U16>(addressOfMut::<Array<U16, 260>>(mut scratch))
     }
+    // The process environment block is a Win32 allocation released with FreeEnvironmentStringsW.
     let original: CPointer<U16> = trust { cGetEnvironmentStringsW() }
     if isNull::<U16>(original) {
         return statusFromError(lastError())
@@ -443,6 +599,7 @@ fun winBuildEnvironmentBlock(
             }
             index += 1
         }
+        // Copy surviving entries together with their terminating NUL.
         if !overridden && !wideDynamicAppend(mut outBlock, ptrAsConst::<U16>(entryPtr), entryLength + 1) {
             let _ = trust { cFreeEnvironmentStringsW(original) }
             wideDynamicFree(outBlock)
@@ -451,6 +608,7 @@ fun winBuildEnvironmentBlock(
         offset += entryLength + 1
     }
     let _ = trust { cFreeEnvironmentStringsW(original) }
+    // Append only the last occurrence of each override key; earlier duplicates are shadowed.
     var index: USize = 0
     while index < overrideCount {
         if !winOverrideIsShadowed(overrides, overrideCount, index) {
@@ -490,6 +648,7 @@ fun winBuildEnvironmentBlock(
         }
         index += 1
     }
+    // The extra NUL terminates the environment block for CREATE_UNICODE_ENVIRONMENT.
     if !wideDynamicPush(mut outBlock, 0) {
         wideDynamicFree(outBlock)
         return statusOutOfMemory
@@ -497,12 +656,19 @@ fun winBuildEnvironmentBlock(
     return statusOk
 }
 
+/// Returns `true` if `program` contains `/` (47), `\\` (92), or a drive colon (58).
 fun winLooksLikePath(program: RuntimeBytes) -> Bool {
     return containsByte(program.data, program.length, 47) ||
         containsByte(program.data, program.length, 92) ||
         containsByte(program.data, program.length, 58)
 }
 
+/// Finds the effective `PATH` override in `overrides`.
+///
+/// Compares keys ASCII case-insensitively against `PATH`; the last matching entry wins and is
+/// written as a borrowed `RuntimeBytes` to `outValue`, with `*outFound` set to `1`. Returns
+/// `statusOk`.
+@NoAlloc @NoPanic
 fun winGetPathOverride(
     overrides: CConstPointer<RuntimeProcEnvEntry>,
     count: USize,
@@ -524,11 +690,16 @@ fun winGetPathOverride(
     return statusOk
 }
 
+/// Reads the `PATH` environment variable as UTF-16 for executable lookup.
+///
+/// `scratch` must provide at least 260 `U16` slots. A missing `PATH` yields an empty string
+/// instead of an error; otherwise returns the `readWideEnvironment` result.
 fun winGetEnvironmentPath(scratch: CPointer<U16>) -> EncodedWide {
     var nameScratch: Array<U16, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
     let namePtr: CPointer<U16> = trust {
         ptrCast::<Array<U16, 8>, U16>(addressOfMut::<Array<U16, 8>>(mut nameScratch))
     }
+    // UTF-16 "PATH" with its NUL terminator (80, 65, 84, 72, 0).
     ptrWrite::<U16>(ptrAdd::<U16>(namePtr, 0), 80)
     ptrWrite::<U16>(ptrAdd::<U16>(namePtr, 1), 65)
     ptrWrite::<U16>(ptrAdd::<U16>(namePtr, 2), 84)
@@ -536,12 +707,15 @@ fun winGetEnvironmentPath(scratch: CPointer<U16>) -> EncodedWide {
     ptrWrite::<U16>(ptrAdd::<U16>(namePtr, 4), 0)
     let value = readWideEnvironment(ptrAsConst::<U16>(namePtr), scratch)
     if value.status == statusNotFound {
+        // A missing PATH is treated as an empty search path.
         ptrWrite::<U16>(scratch, 0)
         return EncodedWide { data: scratch, owned: nullPtr::<U16>(), status: statusOk }
     }
     return value
 }
 
+/// Returns `true` when the UTF-16 program name ends with `.exe` (ASCII case-insensitive).
+@NoAlloc @NoPanic
 fun winEndsWithExe(program: CConstPointer<U16>, length: USize) -> Bool {
     if length < 4 {
         return false
@@ -554,10 +728,19 @@ fun winEndsWithExe(program: CConstPointer<U16>, length: USize) -> Bool {
         winKeyCharEquals(c3, 101)
 }
 
+/// Returns `true` for the Windows path separators `/` (47) and `\\` (92).
+@Pure @NoAlloc @NoPanic @Total
 fun winProcIsSeparator(code: U16) -> Bool {
     return code == 92 || code == 47
 }
 
+/// Tests one `PATH` candidate built from `component` and `program`.
+///
+/// An empty `component` denotes the current directory and is emitted as `.`. A backslash is added
+/// between the component and program when needed, and `.exe` is appended when `appendExtension`
+/// is set. Directories are rejected. On success returns an owned `EncodedWide` whose `data` and
+/// `owned` both point at the candidate allocation; errors return `statusOutOfMemory`,
+/// `statusNotFound`, or a status mapped from `GetFileAttributesW`.
 fun winTryCandidate(
     component: CConstPointer<U16>,
     componentLength: USize,
@@ -568,17 +751,21 @@ fun winTryCandidate(
     var prefixLength = componentLength
     var useDotPrefix = false
     if componentLength == 0 {
+        // An empty PATH component means the current directory; use "." as the prefix.
         prefixLength = 1
         useDotPrefix = true
     }
     var extraSlash: USize = 0
+    // Add a separator unless the component is empty or already ends with one.
     if componentLength == 0 || !winProcIsSeparator(ptrRead::<U16>(constPtrAdd::<U16>(component, componentLength - 1))) {
         extraSlash = 1
     }
     var exeExtra: USize = 0
     if appendExtension {
+        // ".exe" is four UTF-16 code units.
         exeExtra = 4
     }
+    // Leave headroom for the separator, NUL terminator, and byte-size multiplication.
     let limit = maxUsize / 2 - 8
     if prefixLength > limit || programLength > limit - prefixLength {
         return winPathFailure(statusOutOfMemory)
@@ -606,6 +793,7 @@ fun winTryCandidate(
         cursor += programLength
     }
     if appendExtension {
+        // Append ".exe" (46, 101, 120, 101).
         ptrWrite::<U16>(ptrAdd::<U16>(candidate, cursor), 46)
         cursor += 1
         ptrWrite::<U16>(ptrAdd::<U16>(candidate, cursor), 101)
@@ -618,10 +806,12 @@ fun winTryCandidate(
     ptrWrite::<U16>(ptrAdd::<U16>(candidate, cursor), 0)
     let attributes: U32 = trust { cWinGetFileAttributesW(ptrAsConst::<U16>(candidate)) }
     if attributes == winInvalidAttributes {
+        // Preserve the Win32 error for missing or inaccessible candidates.
         let status = statusFromError(lastError())
         freeBytes(allocation)
         return winPathFailure(status)
     }
+    // A directory cannot be executed directly by CreateProcessW.
     if (attributes & winAttrDirectory) != 0 {
         freeBytes(allocation)
         return winPathFailure(statusNotFound)
@@ -629,10 +819,19 @@ fun winTryCandidate(
     return EncodedWide { data: candidate, owned: candidate, status: statusOk }
 }
 
+/// Builds a failed `EncodedWide` with no data and no owned allocation.
+@Pure @NoAlloc @NoPanic @Total
 fun winPathFailure(status: I32) -> EncodedWide {
     return EncodedWide { data: nullPtr::<U16>(), owned: nullPtr::<U16>(), status: status }
 }
 
+/// Resolves `command.program` against the effective `PATH`.
+///
+/// A `PATH` entry in `command.envOverrides` takes precedence over the process environment. Each
+/// semicolon-separated component is tried exact first, then with `.exe` appended when the program
+/// does not already end with it. Returns an owned `EncodedWide` on success, `statusNotFound` when
+/// nothing matched, or `statusPermissionDenied` when at least one candidate was denied and none
+/// resolved.
 fun winResolveProgramOnPath(
     command: RuntimeProcCommand,
     scratch: CPointer<U16>,
@@ -646,6 +845,7 @@ fun winResolveProgramOnPath(
     var pathLength: USize = 0
     var overrideValue = RuntimeBytes { data: nullConstPtr::<U8>(), length: 0 }
     var overrideFound: I32 = 0
+    // Override lookup cannot fail; the returned status is always `statusOk`.
     let _ = winGetPathOverride(
         command.envOverrides,
         command.envOverrideCount,
@@ -683,6 +883,7 @@ fun winResolveProgramOnPath(
     var start: USize = 0
     while true {
         var end = start
+        // PATH components are separated by `;` (59).
         while end < pathLength && ptrRead::<U16>(constPtrAdd::<U16>(ptrAsConst::<U16>(pathWide), end)) != 59 {
             end += 1
         }
@@ -690,6 +891,7 @@ fun winResolveProgramOnPath(
         let component = constPtrAdd::<U16>(ptrAsConst::<U16>(pathWide), start)
         var exact = winTryCandidate(component, componentLength, programWide, programLength, false)
         if exact.status == statusPermissionDenied {
+            // Remember denied candidates but keep searching for a usable one.
             permissionDenied = true
             exact = winPathFailure(statusNotFound)
         }
@@ -709,18 +911,24 @@ fun winResolveProgramOnPath(
         if end == pathLength {
             break
         }
+        // Skip past the `;` separator before the next component.
         start = end + 1
     }
     freeEncodedWide(programEncoded)
     if !isNull::<U16>(pathOwned) {
         freeBytes(ptrFromAddr::<U8>(ptrAddr::<U16>(pathOwned)))
     }
+    // Report permission denied only when no candidate succeeded and one was denied.
     if resolved.status == statusNotFound && permissionDenied {
         return winPathFailure(statusPermissionDenied)
     }
     return resolved
 }
 
+/// Records the child exit code from `GetExitCodeProcess` into `ProcState`.
+///
+/// Marks the process as exited with signal `0`. If the query fails, the exit code field is left
+/// unchanged while the exited flags are still updated.
 fun winRecordExit(process: CPointer<U8>) {
     let handle = ptrFromAddr::<U8>(procStateReadU64(process, procNativeOffset) as USize)
     var exitCode: U32 = 0
@@ -732,6 +940,10 @@ fun winRecordExit(process: CPointer<U8>) {
     procStateWriteI32(process, procExitedOffset, 1)
 }
 
+/// Opens or creates a file or device via `CreateFileW`.
+///
+/// `path` is NUL-terminated UTF-16; `access`, `share`, `disposition`, and `flags` are Win32
+/// constants; `security` and `template` may be null. Returns `INVALID_HANDLE_VALUE` on failure.
 @Export("CreateFileW")
 trust extern "C" fun cProcCreateFileW(
     path: CConstPointer<U16>,
@@ -743,20 +955,31 @@ trust extern "C" fun cProcCreateFileW(
     template: CPointer<U8>,
 ) -> CPointer<U8>
 
+/// Forcibly terminates `handle` with `exitCode` via `TerminateProcess`.
+///
+/// Returns nonzero on success or `0` on failure.
 @Export("TerminateProcess")
 trust extern "C" fun cTerminateProcess(handle: CPointer<U8>, exitCode: U32) -> I32
 
+/// Returns `true` when `handle` is neither null nor `INVALID_HANDLE_VALUE`.
+@Pure @NoAlloc @NoPanic @Total
 fun winIndexValid(handle: CPointer<U8>) -> Bool {
     return !isNull::<U8>(handle) && ptrAddr::<U8>(handle) != 18446744073709551615
 }
 
+/// Duplicates standard handle `stdId` of the current process for child inheritance.
+///
+/// Returns an owned inheritable handle, or null when the standard handle is absent or duplication
+/// fails.
 fun winDupStdHandle(stdId: U32) -> CPointer<U8> {
     let source: CPointer<U8> = trust { cWinGetStdHandle(stdId) }
+    // Reject null and INVALID_HANDLE_VALUE standard handles.
     if !winIndexValid(source) {
         return nullPtr::<U8>()
     }
     var duplicated: CPointer<U8> = nullPtr::<U8>()
     let process: CPointer<U8> = trust { cWinCurrentProcess() }
+    // Duplicate into the same process; `inherit = 1` makes the duplicate inheritable.
     let ok: I32 = trust {
         cWinDuplicateHandle(
             process,
@@ -774,13 +997,18 @@ fun winDupStdHandle(stdId: U32) -> CPointer<U8> {
     return duplicated
 }
 
+/// Closes `handle` with `CloseHandle` when it is not null or `INVALID_HANDLE_VALUE`.
 fun winCloseIfValid(handle: CPointer<U8>) {
     if !isNull::<U8>(handle) && ptrAddr::<U8>(handle) != 18446744073709551615 {
         let _ = trust { cWinCloseHandle(handle) }
     }
 }
 
+/// Opens the `NUL` device read/write and marks the handle inheritable.
+///
+/// Returns the owned inheritable handle, or null when opening or setting inheritance fails.
 fun winOpenNulHandle() -> CPointer<U8> {
+    // UTF-16 "NUL" with its NUL terminator (78, 85, 76, 0).
     var name: Array<U16, 4> = [78, 85, 76, 0]
     let namePtr: CPointer<U16> = trust {
         ptrCast::<Array<U16, 4>, U16>(addressOfMut::<Array<U16, 4>>(mut name))
@@ -799,14 +1027,19 @@ fun winOpenNulHandle() -> CPointer<U8> {
     if !winIndexValid(handle) {
         return nullPtr::<U8>()
     }
+    // The handle must be inheritable to serve as a child's stdin/stdout/stderr.
     let inheritOk: I32 = trust { cSetHandleInformation(handle, winHandleInheritFlag, winHandleInheritFlag) }
     if inheritOk == 0 {
+        // Release the handle when inheritance cannot be enabled.
         winCloseIfValid(handle)
         return nullPtr::<U8>()
     }
     return handle
 }
 
+/// Marks `handle` inheritable so a child process can inherit it.
+///
+/// Returns `false` for invalid handles or when `SetHandleInformation` fails.
 fun winMarkInheritable(handle: CPointer<U8>) -> Bool {
     if !winIndexValid(handle) {
         return false
@@ -815,17 +1048,31 @@ fun winMarkInheritable(handle: CPointer<U8>) -> Bool {
     return ok != 0
 }
 
+/// Windows `ProcBackend` implementation backed by `CreateProcessW` and Win32 handles.
 pkg copy struct OsProc {}
 
 impl ProcBackend for OsProc {
+    /// Terminates the process immediately with `code` truncated to a `DWORD`.
+    ///
+    /// Never returns.
     fun exitProcess(code: I32) -> Never {
         return trust { cExitProcess(U32.truncate(code)) }
     }
 
+    /// Terminates the process immediately with `code`, without unwinding or flushing state.
     fun exitImmediate(code: I32) {
         trust { cExitProcess(U32.truncate(code)) }
     }
 
+    /// Starts a child process with flags controlling streaming pipes and `NUL` redirection.
+    ///
+    /// Flag bits: `1` creates a stdin pipe, `2` a stdout pipe, `4` a stderr pipe, `8` redirects
+    /// stdin to `NUL`, `16` stdout to `NUL`, and `32` stderr to `NUL`. Bits outside `0..5` and
+    /// pipe/NUL combinations on the same stream are rejected. On success, `outProcess` receives an
+    /// owned `ProcState` holding the process handle, and `outStdin`/`outStdout`/`outStderr`
+    /// receive encoded parent pipe handles (or `0` when the stream is not piped). The caller owns
+    /// those pipe ends and the process state. On failure all outputs are zeroed, every intermediate
+    /// handle and buffer is released, and a host status is returned.
     fun spawnStreaming(
         command: RuntimeProcCommand,
         flags: U32,
@@ -842,15 +1089,18 @@ impl ProcBackend for OsProc {
         ptrWrite::<U64>(outStdin, 0)
         ptrWrite::<U64>(outStdout, 0)
         ptrWrite::<U64>(outStderr, 0)
+        // Only bits 0..5 are defined; reject unknown flags.
         if (flags & (~63u32)) != 0 {
             return statusInvalidArgument
         }
+        // Decode per-stream redirection flags: pipe bits 0..2, NUL bits 3..5.
         let pipeStdin = (flags & 1u32) != 0
         let pipeStdout = (flags & 2u32) != 0
         let pipeStderr = (flags & 4u32) != 0
         let nullStdin = (flags & 8u32) != 0
         let nullStdout = (flags & 16u32) != 0
         let nullStderr = (flags & 32u32) != 0
+        // A stream cannot be both piped and redirected to NUL.
         if (pipeStdin && nullStdin) || (pipeStdout && nullStdout) || (pipeStderr && nullStderr) {
             return statusInvalidArgument
         }
@@ -876,13 +1126,16 @@ impl ProcBackend for OsProc {
         var dupOut: CPointer<U8> = nullPtr::<U8>()
         var dupErr: CPointer<U8> = nullPtr::<U8>()
         var attributes: CPointer<U8> = nullPtr::<U8>()
+        // PROCESS_INFORMATION is two handles followed by two 32-bit IDs; 4 x U64 provides room.
         var processInfo: Array<U64, 4> = [0, 0, 0, 0]
         let processInfoPtr = ptrCast::<Array<U64, 4>, U8>(addressOfMut::<Array<U64, 4>>(mut processInfo))
         var setupStatus = statusOk
         var launched = false
         var processHandle: CPointer<U8> = nullPtr::<U8>()
+        // Setup runs in a breakable block so every failure reaches the shared cleanup below.
         while true {
             if winLooksLikePath(command.program) {
+                // A program with a separator or drive colon is passed directly to CreateProcessW.
                 let encodedProgram = encodeWideText(command.program, scratchPtr)
                 if encodedProgram.status != statusOk {
                     setupStatus = encodedProgram.status
@@ -899,6 +1152,7 @@ impl ProcBackend for OsProc {
                 }
                 appOwned = ptrFromAddr::<U8>(ptrAddr::<U16>(appWide))
             } else {
+                // Otherwise search PATH, preferring an override from the command environment.
                 let resolved = winResolveProgramOnPath(command, scratchPtr)
                 if resolved.status != statusOk {
                     setupStatus = resolved.status
@@ -907,6 +1161,7 @@ impl ProcBackend for OsProc {
                 appWide = resolved.data
                 appOwned = ptrCast::<U16, U8>(resolved.owned)
             }
+            // Build the command line by quoting the program and every argument per Win32 rules.
             let programStatus = winAppendQuotedArg(mut commandLine, command.program, scratchPtr)
             if programStatus != statusOk {
                 setupStatus = programStatus
@@ -915,6 +1170,7 @@ impl ProcBackend for OsProc {
             var argIndex: USize = 0
             while argIndex < command.argCount {
                 let arg = ptrRead::<RuntimeBytes>(constPtrAdd::<RuntimeBytes>(command.args, argIndex))
+                // Arguments are separated by a single space (32).
                 if !wideDynamicPush(mut commandLine, 32) {
                     setupStatus = statusOutOfMemory
                     break
@@ -934,6 +1190,7 @@ impl ProcBackend for OsProc {
                 break
             }
             if command.currentDir.length != 0 {
+                // An explicit working directory must stay alive through the CreateProcessW call.
                 let encodedCwd = encodeWideText(command.currentDir, scratchPtr)
                 if encodedCwd.status != statusOk {
                     setupStatus = encodedCwd.status
@@ -951,6 +1208,7 @@ impl ProcBackend for OsProc {
                 cwdOwned = ptrFromAddr::<U8>(ptrAddr::<U16>(cwdWide))
             }
             if command.envOverrideCount != 0 {
+                // Build a custom UTF-16 environment block only when overrides are present.
                 let envStatus = winBuildEnvironmentBlock(
                     command.envOverrides,
                     command.envOverrideCount,
@@ -963,6 +1221,7 @@ impl ProcBackend for OsProc {
                 hasEnvironment = true
             }
             if pipeStdin {
+                // stdin pipe: the child inherits the read end; the parent keeps the write end.
                 let ok: I32 = trust {
                     cCreatePipe(addressOfMut::<CPointer<U8>>(mut stdinRead), addressOfMut::<CPointer<U8>>(mut stdinWrite), nullPtr::<U8>(), 0u32)
                 }
@@ -972,6 +1231,7 @@ impl ProcBackend for OsProc {
                 }
             }
             if pipeStdout {
+                // stdout pipe: the child inherits the write end; the parent keeps the read end.
                 let ok: I32 = trust {
                     cCreatePipe(addressOfMut::<CPointer<U8>>(mut stdoutRead), addressOfMut::<CPointer<U8>>(mut stdoutWrite), nullPtr::<U8>(), 0u32)
                 }
@@ -981,6 +1241,7 @@ impl ProcBackend for OsProc {
                 }
             }
             if pipeStderr {
+                // stderr pipe: the child inherits the write end; the parent keeps the read end.
                 let ok: I32 = trust {
                     cCreatePipe(addressOfMut::<CPointer<U8>>(mut stderrRead), addressOfMut::<CPointer<U8>>(mut stderrWrite), nullPtr::<U8>(), 0u32)
                 }
@@ -996,10 +1257,12 @@ impl ProcBackend for OsProc {
                 nulHandle = winOpenNulHandle()
                 childIn = nulHandle
             } else {
+                // STD_INPUT_HANDLE is -10, encoded as 4294967286 in a U32.
                 dupIn = winDupStdHandle(4294967286u32)
                 childIn = dupIn
             }
             if (nullStdin || nullStdout || nullStderr) && !winIndexValid(nulHandle) {
+                // Open the NUL device lazily and reuse it for every stream redirected to NUL.
                 nulHandle = winOpenNulHandle()
             }
             var childOut: CPointer<U8> = nullPtr::<U8>()
@@ -1008,6 +1271,7 @@ impl ProcBackend for OsProc {
             } else if nullStdout {
                 childOut = nulHandle
             } else {
+                // STD_OUTPUT_HANDLE is -11, encoded as 4294967285 in a U32.
                 dupOut = winDupStdHandle(4294967285u32)
                 childOut = dupOut
             }
@@ -1017,15 +1281,18 @@ impl ProcBackend for OsProc {
             } else if nullStderr {
                 childErr = nulHandle
             } else {
+                // STD_ERROR_HANDLE is -12, encoded as 4294967284 in a U32.
                 dupErr = winDupStdHandle(4294967284u32)
                 childErr = dupErr
             }
+            // Fail before CreateProcessW if a requested stream has no valid child handle.
             if (pipeStdin && !winIndexValid(childIn)) || (nullStdin && !winIndexValid(childIn)) ||
                 (pipeStdout && !winIndexValid(childOut)) || (nullStdout && !winIndexValid(childOut)) ||
                 (pipeStderr && !winIndexValid(childErr)) || (nullStderr && !winIndexValid(childErr)) {
                 setupStatus = statusFromError(lastError())
                 break
             }
+            // Deduplicate the child stdio handles for the inheritance list below.
             var handles: Array<CPointer<U8>, 3> = [childOut, childErr, childIn]
             var handleCount: USize = 0
             if winIndexValid(childOut) {
@@ -1061,13 +1328,16 @@ impl ProcBackend for OsProc {
                     handleCount += 1
                 }
             }
+            // STARTUPINFOEXW is 112 bytes, which fits in 14 x U64.
             var startup: Array<U64, 14> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             let startupPtr = ptrCast::<Array<U64, 14>, U8>(addressOfMut::<Array<U64, 14>>(mut startup))
             var creationFlags: U32 = 0
             if hasEnvironment {
+                // CREATE_UNICODE_ENVIRONMENT is required for a UTF-16 environment block.
                 creationFlags |= winCreateUnicodeEnvironment
             }
             if handleCount != 0 {
+                // Query the required attribute-list size, allocate it, then initialize it.
                 var size: USize = 0
                 let sizeSlot = addressOfMut::<USize>(mut size)
                 let _ = trust { cWinInitProcAttributes(nullPtr::<U8>(), 1, 0, sizeSlot) }
@@ -1087,6 +1357,7 @@ impl ProcBackend for OsProc {
                     break
                 }
                 let list = ptrCast::<Array<CPointer<U8>, 3>, U8>(addressOfMut::<Array<CPointer<U8>, 3>>(mut handles))
+                // The handle list attribute takes an array of handles and its byte length.
                 let updated: I32 = trust {
                     cWinUpdateProcAttribute(
                         attributes,
@@ -1102,18 +1373,22 @@ impl ProcBackend for OsProc {
                     setupStatus = statusFromError(lastError())
                     break
                 }
+                // Attach the attribute list to STARTUPINFOEXW and request the extended layout.
                 ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(startupPtr, winStartupCbOffset)), U32.truncate(winStartupExSize))
                 creationFlags |= winExtendedStartupInfo
                 ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(startupPtr, winStartupAttributesOffset)), attributes)
             } else {
                 ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(startupPtr, winStartupCbOffset)), U32.truncate(winStartupSize))
             }
+            // STARTF_USESTDHANDLES makes CreateProcessW use the three handles below.
             ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(startupPtr, winStartupFlagsOffset)), winStartfUseStdHandles)
             ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(startupPtr, winStartupStdInputOffset)), childIn)
             ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(startupPtr, winStartupStdOutputOffset)), childOut)
             ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(startupPtr, winStartupStdErrorOffset)), childErr)
+            // Null environment or directory inherits the parent's value.
             let environment = if hasEnvironment { ptrAsConst::<U16>(environmentBlock.data) } else { nullConstPtr::<U16>() }
             let directory = if isNull::<U16>(cwdWide) { nullConstPtr::<U16>() } else { ptrAsConst::<U16>(cwdWide) }
+            // With an explicit handle list, inheritance must be enabled for only listed handles.
             let inheritHandles: I32 = if handleCount != 0 { 1 } else { 0 }
             let created: I32 = trust {
                 cCreateProcessW(
@@ -1130,6 +1405,7 @@ impl ProcBackend for OsProc {
                 )
             }
             if created == 0 {
+                // Map Win32 spawn errors to portable statuses and fall through to cleanup.
                 setupStatus = spawnStatusFromError(lastError())
                 break
             }
@@ -1138,11 +1414,13 @@ impl ProcBackend for OsProc {
             let threadValue = ptrReadMut::<U64>(ptrCast::<U8, U64>(ptrByteAdd(processInfoPtr, winThreadHandleOffset)))
             processHandle = ptrFromAddr::<U8>(processValue as USize)
             if threadValue != 0 {
+                // Close the primary thread handle immediately; only the process handle is kept.
                 let threadHandle = ptrFromAddr::<U8>(threadValue as USize)
                 let _ = trust { cWinCloseHandle(threadHandle) }
             }
             break
         }
+        // Shared cleanup: release attribute storage and setup buffers before closing handles.
         if !isNull::<U8>(attributes) {
             trust { cWinDeleteProcAttributes(attributes) }
             freeBytes(attributes)
@@ -1153,6 +1431,7 @@ impl ProcBackend for OsProc {
         }
         wideDynamicFree(commandLine)
         freeBytes(appOwned)
+        // Close parent-side duplicates and child pipe ends; the launched child owns its copies.
         winCloseIfValid(nulHandle)
         winCloseIfValid(dupIn)
         winCloseIfValid(dupOut)
@@ -1167,6 +1446,7 @@ impl ProcBackend for OsProc {
             winCloseIfValid(stderrWrite)
         }
         if !launched || setupStatus != statusOk {
+            // Launch failed: close parent pipe ends as well so no handles leak.
             if pipeStdin {
                 winCloseIfValid(stdinWrite)
             }
@@ -1178,9 +1458,11 @@ impl ProcBackend for OsProc {
             }
             return setupStatus
         }
+        // PROCESS_INFORMATION.dwProcessId is a 32-bit field at offset 16.
         let pidValue = ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrByteAdd(processInfoPtr, 16)))
         let state = procAllocState(I32.truncate(pidValue))
         if isNull::<U8>(state) {
+            // Terminate and reap the launched child if state allocation fails.
             let _ = trust { cTerminateProcess(processHandle, 1u32) }
             winCloseIfValid(processHandle)
             if pipeStdin {
@@ -1194,6 +1476,7 @@ impl ProcBackend for OsProc {
             }
             return statusOutOfMemory
         }
+        // Store the raw process handle and return encoded handles for the parent pipe ends.
         procStateWriteU64(state, procNativeOffset, encodeWindowsHandle(processHandle))
         ptrWrite::<CPointer<U8>>(outProcess, state)
         if pipeStdin {
@@ -1208,16 +1491,23 @@ impl ProcBackend for OsProc {
         return statusOk
     }
 
+    /// Performs a non-blocking check for a child exit through `WaitForSingleObject`.
+    ///
+    /// Returns `statusOk` and fills `outExit` when the child has already exited or the exit was
+    /// previously recorded, `statusWouldBlock` while it is still running, `statusWaitFailed` on a
+    /// wait error, or `statusInvalidArgument` for a null state.
     fun tryWaitChild(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I32 {
         if isNull::<U8>(process) {
             return statusInvalidArgument
         }
+        // Already recorded exits need no wait syscall.
         if procStateReadI32(process, procExitedOffset) != 0 {
             procFillExit(process, outExit)
             return statusOk
         }
         let handle = ptrFromAddr::<U8>(procStateReadU64(process, procNativeOffset) as USize)
         let result: U32 = trust { cWinWaitForSingleObject(handle, 0u32) }
+        // WAIT_TIMEOUT (258) means the child is still running.
         if result == 258u32 {
             return statusWouldBlock
         }
@@ -1229,6 +1519,12 @@ impl ProcBackend for OsProc {
         return statusOk
     }
 
+    /// Waits for a child process up to a timeout or indefinitely.
+    ///
+    /// Waits forever when `waitForever` is true; otherwise caps `timeoutMilliseconds` at
+    /// `0xFFFFFFFD` and passes it to `WaitForSingleObject`. Returns `statusOk` after recording the
+    /// exit and filling `outExit`, `statusWouldBlock` on timeout, `statusWaitFailed` on failure,
+    /// or `statusInvalidArgument` for a null state.
     fun waitChild(
         process: CPointer<U8>,
         timeoutMilliseconds: U64,
@@ -1243,8 +1539,10 @@ impl ProcBackend for OsProc {
             return statusOk
         }
         let handle = ptrFromAddr::<U8>(procStateReadU64(process, procNativeOffset) as USize)
+        // INFINITE is 0xFFFFFFFF when waiting forever.
         var waitMs: U32 = 4294967295u32
         if !waitForever {
+            // Cap finite timeouts at 0xFFFFFFFD, reserving 0xFFFFFFFF for INFINITE.
             if timeoutMilliseconds < 4294967293u64 {
                 waitMs = U32.truncate(timeoutMilliseconds)
             } else {
@@ -1252,6 +1550,7 @@ impl ProcBackend for OsProc {
             }
         }
         let result: U32 = trust { cWinWaitForSingleObject(handle, waitMs) }
+        // WAIT_TIMEOUT (258) indicates the timeout elapsed.
         if result == 258u32 {
             return statusWouldBlock
         }
@@ -1263,6 +1562,13 @@ impl ProcBackend for OsProc {
         return statusOk
     }
 
+    /// Terminates a child process or probes its liveness.
+    ///
+    /// A `signalNumber` of `0` only checks for exit and records it if the child has finished.
+    /// Signals `9` (SIGKILL) and `15` (SIGTERM) call `TerminateProcess` with exit code
+    /// `128 + signalNumber`. Returns `statusInvalidArgument` for a null state, negative signal, or
+    /// unsupported signal, `statusOk` on success or if the child already exited, or a mapped host
+    /// error.
     fun killChild(process: CPointer<U8>, signalNumber: I32) -> I32 {
         if isNull::<U8>(process) || signalNumber < 0 {
             return statusInvalidArgument
@@ -1272,6 +1578,7 @@ impl ProcBackend for OsProc {
         }
         let handle = ptrFromAddr::<U8>(procStateReadU64(process, procNativeOffset) as USize)
         if signalNumber == 0 {
+            // Signal 0 only probes liveness without terminating the child.
             let result: U32 = trust { cWinWaitForSingleObject(handle, 0u32) }
             if result == 0 {
                 winRecordExit(process)
@@ -1281,6 +1588,7 @@ impl ProcBackend for OsProc {
         if signalNumber != 9 && signalNumber != 15 {
             return statusInvalidArgument
         }
+        // Both SIGKILL and SIGTERM map to TerminateProcess with code 128 + signal.
         let code: U32 = 128u32 + U32.truncate(signalNumber)
         let ok: I32 = trust { cTerminateProcess(handle, code) }
         if ok == 0 {
@@ -1289,11 +1597,18 @@ impl ProcBackend for OsProc {
         return statusOk
     }
 
+    /// Closes the native process handle and frees the `ProcState` without waiting.
     fun abandonChild(process: CPointer<U8>) {
         winCloseIfValid(ptrFromAddr::<U8>(procStateReadU64(process, procNativeOffset) as USize))
         freeBytes(process)
     }
 
+    /// Releases a child after confirming it has exited.
+    ///
+    /// If exit has not been recorded yet, performs a non-blocking wait and returns
+    /// `statusWouldBlock` while the child is still running. On exit closes the native process
+    /// handle and frees `process`. Returns `statusInvalidArgument` for a null state or a wait
+    /// failure status.
     fun releaseChild(process: CPointer<U8>) -> I32 {
         if isNull::<U8>(process) {
             return statusInvalidArgument

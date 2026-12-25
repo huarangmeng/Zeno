@@ -1,4 +1,9 @@
-//! POSIX 文件与标准流 IO 后端（`IoBackend` + POSIX 句柄编码与目录同步）。
+//! Shared POSIX file and standard-stream IO backend (`IoBackend`) for Darwin and Linux,
+//! including POSIX descriptor handle encoding and directory sync helpers.
+//!
+//! Descriptors are encoded as nonzero `U64` handles (`descriptor + 1`) so `0` can represent
+//! "no handle"; writes either block `SIGPIPE` per thread around `write` or require a handle
+//! already marked SIGPIPE-safe.
 @!Os(Darwin, Linux)
 
 use core.ffi.{CConstPointer, CPointer}
@@ -19,41 +24,88 @@ use runtime.sys.status.{
 }
 use runtime.sys.types.RuntimeBytes
 
+/// Maximum byte count for a single `read` or `write` request (`SSIZE_MAX` on 64-bit targets).
 const maxSsize: USize = 9223372036854775807
+
+/// File creation mode `0666` passed to `open` when creating files; the umask removes bits.
 const fileCreateMode: I32 = 438
+
+/// `SIGPIPE` signal number.
 const signalPipe: I32 = 13
+
+/// `EPIPE` error number returned when writing to a pipe without a reader.
 const errorBrokenPipe: I32 = 32
 
+/// Closes the file descriptor `fd`.
+///
+/// Returns `0` on success, or `-1` with `errno` set.
 @Export("close")
 trust extern "C" fun cClose(fd: I32) -> I32
 
+/// Reads up to `count` bytes from `fd` into the caller-provided `buffer`.
+///
+/// `buffer` must point to at least `count` writable bytes. Returns the number of bytes read
+/// (possibly fewer than requested, or `0` at end-of-file), or `-1` with `errno` set.
 @Export("read")
 trust extern "C" fun cRead(fd: I32, buffer: CPointer<U8>, count: USize) -> ISize
 
+/// Writes up to `count` bytes from the read-only `buffer` to `fd`.
+///
+/// `buffer` must point to at least `count` readable bytes. Returns the number of bytes
+/// written (possibly a partial write), or `-1` with `errno` set.
 @Export("write")
 trust extern "C" fun cWrite(fd: I32, buffer: CConstPointer<U8>, count: USize) -> ISize
 
+/// Flushes file data and metadata for `fd` to stable storage.
+///
+/// Returns `0` on success, or `-1` with `errno` set.
 @Export("fsync")
 trust extern "C" fun cFsync(fd: I32) -> I32
 
+/// Repositions the file offset of `fd` by `offset` according to `whence`.
+///
+/// `whence` is `0` (`SEEK_SET`, offset from start), `1` (`SEEK_CUR`, current position), or
+/// `2` (`SEEK_END`, end of file). Returns the resulting byte offset on success, or `-1` with
+/// `errno` set.
 @Export("lseek")
 trust extern "C" fun cLseek(fd: I32, offset: I64, whence: I32) -> I64
 
+/// Sets the length of the file behind `fd` to `length` bytes, truncating or zero-extending.
+///
+/// Returns `0` on success, or `-1` with `errno` set.
 @Export("ftruncate")
 trust extern "C" fun cFtruncate(fd: I32, length: I64) -> I32
 
+/// Clears the caller-owned `sigset_t` pointed to by `set`.
+///
+/// Returns `0` on success, or `-1` with `errno` set.
 @Export("sigemptyset")
 trust extern "C" fun cSigEmptySet(set: CPointer<PosixSignalSet>) -> I32
 
+/// Adds `signal` to the caller-owned signal set `set`.
+///
+/// Returns `0` on success, or `-1` with `errno` set (for example `EINVAL`).
 @Export("sigaddset")
 trust extern "C" fun cSigAddSet(set: CPointer<PosixSignalSet>, signal: I32) -> I32
 
+/// Tests membership of `signal` in the caller-owned signal set `set`.
+///
+/// Returns `1` when present, `0` when absent, or `-1` with `errno` set. Does not modify `set`.
 @Export("sigismember")
 trust extern "C" fun cSigIsMember(set: CConstPointer<PosixSignalSet>, signal: I32) -> I32
 
+/// Stores the signals pending for the calling thread/process into the caller-owned `set`.
+///
+/// Returns `0` on success, or `-1` with `errno` set.
 @Export("sigpending")
 trust extern "C" fun cSigPending(set: CPointer<PosixSignalSet>) -> I32
 
+/// Changes or reads the calling thread's signal mask.
+///
+/// `how` is the platform mask operation constant (`SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK`,
+/// provided by `signalBlock()` and `signalSetMask()`). `set` may be null to ignore it; `oldSet`
+/// may be null to discard the previous mask, otherwise it receives the prior mask. Returns `0`
+/// on success or a positive error number (this call does not use `errno`).
 @Export("pthread_sigmask")
 trust extern "C" fun cPthreadSigmask(
     how: I32,
@@ -61,14 +113,23 @@ trust extern "C" fun cPthreadSigmask(
     oldSet: CPointer<PosixSignalSet>,
 ) -> I32
 
+/// Encodes a POSIX descriptor as a nonzero handle (`descriptor + 1`) for `U64` handle APIs.
+@Pure @NoAlloc @NoPanic @Total
 pkg fun encodePosixHandle(descriptor: I32) -> U64 {
+    // Shift by one so descriptor `0` (stdin) never looks like the empty handle `0`.
     return (descriptor as U64) +% 1
 }
 
+/// Decodes a handle produced by `encodePosixHandle` back to its POSIX descriptor.
+@Pure @NoAlloc @NoPanic @Total
 pkg fun decodePosixHandle(handle: U64) -> I32 {
     return I32.truncate(handle -% 1)
 }
 
+/// Flushes the directory at `path` so recent entry changes are durable.
+///
+/// Opens the directory read-only with close-on-exec, calls `fsync`, and closes it again.
+/// Returns `statusOk` on success or a runtime status code.
 pkg fun syncDirPath(path: RuntimeBytes) -> I32 {
     var scratch: Array<U8, 256> = zeroPathScratch
     let scratchPtr: CPointer<U8> = trust {
@@ -78,9 +139,11 @@ pkg fun syncDirPath(path: RuntimeBytes) -> I32 {
     if encoded.status != statusOk {
         return encoded.status
     }
+    // openPrivate ORs in close-on-exec; flags 0 and mode 0 open read-only.
     let descriptor = openPrivate(encoded.data, 0, 0)
     let error = if descriptor < 0 { lastError() } else { 0 }
     freeEncodedPath(encoded)
+    // Check `< 0` because descriptor `0` is a valid (if unusual) directory descriptor.
     if descriptor < 0 {
         return statusFromError(error)
     }
@@ -93,6 +156,13 @@ pkg fun syncDirPath(path: RuntimeBytes) -> I32 {
     return statusOk
 }
 
+/// Writes `data` directly, assuming the descriptor cannot raise `SIGPIPE`.
+///
+/// Splits long writes into `maxSsize` chunks, retries on `EINTR`, and records the number of
+/// bytes transferred so far into `outWritten` on every exit path. `EPIPE` maps to
+/// `statusClosed`; a zero-byte return or a count larger than requested maps to
+/// `statusSystemError`.
+/// Returns `statusOk` when all bytes (or one chunk for `.Once`) were written.
 fun writeDescriptorDirect(
     fd: I32,
     data: CConstPointer<U8>,
@@ -106,6 +176,7 @@ fun writeDescriptorDirect(
     var offset: USize = 0
     while offset < length {
         let remaining = length - offset
+        // Linux write requests above SSIZE_MAX are undefined; cap each syscall.
         var request = remaining
         if request > maxSsize {
             request = maxSsize
@@ -123,6 +194,8 @@ fun writeDescriptorDirect(
             }
             return statusFromError(error)
         }
+        // `write` returning more bytes than requested (or zero with progress expected) violates
+        // the POSIX contract; treat it as a system error instead of looping forever.
         if count == 0 || count > (request as ISize) {
             ptrWrite::<USize>(outWritten, offset)
             return statusSystemError
@@ -136,6 +209,12 @@ fun writeDescriptorDirect(
     return statusOk
 }
 
+/// Writes `data` while `SIGPIPE` is blocked on the calling thread.
+///
+/// `blocked` is the signal set containing `SIGPIPE`, `pending` receives `sigpending` results,
+/// and `wasPending` tells whether `SIGPIPE` was already pending before this write. On `EPIPE`
+/// only a newly generated `SIGPIPE` is consumed so a pre-existing pending signal survives.
+/// Returns `statusOk` on success, `statusClosed` for a broken pipe, or another runtime status.
 fun writeBlockedDescriptor(
     fd: I32,
     data: CConstPointer<U8>,
@@ -184,6 +263,12 @@ fun writeBlockedDescriptor(
     return statusOk
 }
 
+/// Writes `data` while temporarily blocking `SIGPIPE` on the calling thread.
+///
+/// A broken pipe becomes `statusClosed` instead of terminating the process. If `SIGPIPE` was
+/// already blocked by the caller, the caller's mask is left untouched; otherwise it is restored
+/// with `SIG_SETMASK` after the write. Returns `statusOk` on success, `statusClosed` on a
+/// broken pipe, or another runtime status code.
 fun writeDescriptor(
     fd: I32,
     data: CConstPointer<U8>,
@@ -201,6 +286,7 @@ fun writeDescriptor(
     let oldPtr = addressOfMut::<PosixSignalSet>(mut oldMask)
     let pendingPtr = addressOfMut::<PosixSignalSet>(mut pending)
     let blocked = ptrAsConst::<PosixSignalSet>(maskPtr)
+    // Build the singleton `{SIGPIPE}` set and block it on this thread, saving the old mask.
     trust {
         if cSigEmptySet(maskPtr) != 0 || cSigAddSet(maskPtr, signalPipe) != 0 {
             return statusSystemError
@@ -213,6 +299,8 @@ fun writeDescriptor(
     trust {
         let wasBlocked = cSigIsMember(ptrAsConst::<PosixSignalSet>(oldPtr), signalPipe)
         if wasBlocked == 1 {
+            // Caller already blocked SIGPIPE: keep its mask as-is, but record whether a signal
+            // was already pending so writes only consume SIGPIPE generated by this call.
             if cSigPending(pendingPtr) == 0 {
                 let wasPending = cSigIsMember(ptrAsConst::<PosixSignalSet>(pendingPtr), signalPipe)
                 if wasPending >= 0 {
@@ -222,6 +310,7 @@ fun writeDescriptor(
                 }
             }
         } else if wasBlocked == 0 {
+            // We changed the mask: write, then restore the caller's original mask.
             status = writeBlockedDescriptor(
                 fd, data, length, outWritten, mode, blocked, pendingPtr, false,
             )
@@ -229,15 +318,21 @@ fun writeDescriptor(
                 return statusSystemError
             }
         } else {
+            // `sigismember` failed; best-effort restore of the previous mask and report error.
             let _ = cPthreadSigmask(signalSetMask(), ptrAsConst::<PosixSignalSet>(oldPtr), nullPtr::<PosixSignalSet>())
         }
     }
     return status
 }
 
+/// POSIX IO backend implementing `IoBackend` for Darwin and Linux.
 pkg copy struct OsIo {}
 
 impl IoBackend for OsIo {
+    /// Returns `1` when the descriptor behind `handle` is guaranteed not to raise `SIGPIPE`.
+    ///
+    /// Linux reports `1` only for regular files; Darwin sets `F_SETNOSIGPIPE` and reports `1` on
+    /// success. Handle `0` (no handle) reports `0`.
     fun markHandleNoSigpipe(handle: U64) -> I32 {
         if handle == 0 {
             return 0
@@ -245,14 +340,25 @@ impl IoBackend for OsIo {
         return markFdNoSigpipe(decodePosixHandle(handle))
     }
 
+    /// Opens `path` read-only and writes the encoded handle to `outHandle`.
+    ///
+    /// Uses `openMode` flag `1` (read). Returns `statusOk` on success or a runtime status code.
     fun openRead(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
         return OsIo.openMode(path, 1u32, outHandle)
     }
 
+    /// Opens `path` for writing, creating or truncating it, and writes the encoded handle.
+    ///
+    /// Flags `14` are `2` (write) | `4` (create) | `8` (truncate). Returns `statusOk` on
+    /// success or a runtime status code.
     fun createWrite(path: RuntimeBytes, outHandle: CPointer<U64>) -> I32 {
         return OsIo.openMode(path, 14u32, outHandle)
     }
 
+    /// Closes the descriptor behind `handle` and returns it to the OS.
+    ///
+    /// Handle `0` returns `statusInvalidArgument`. Returns `statusOk` on success or a runtime
+    /// status code.
     fun closeHandle(handle: U64) -> I32 {
         if handle == 0 {
             return statusInvalidArgument
@@ -265,6 +371,11 @@ impl IoBackend for OsIo {
         return statusOk
     }
 
+    /// Reads up to `capacity` bytes from `handle` into `buffer` and writes the count to `outRead`.
+    ///
+    /// `outRead` is always initialized to `0` first. A zero `capacity` succeeds without a
+    /// syscall; `capacity != 0` requires a non-null `buffer`. The request is capped at
+    /// `maxSsize` and retried on `EINTR`. Returns `statusOk` on success or a runtime status code.
     fun readHandle(
         handle: U64,
         buffer: CPointer<U8>,
@@ -304,6 +415,11 @@ impl IoBackend for OsIo {
         return statusOk
     }
 
+    /// Writes `data` to `handle`, temporarily blocking `SIGPIPE`, and writes the count to
+    /// `outWritten`.
+    ///
+    /// `outWritten` is initialized to `0` first. `length != 0` requires a non-null `data`.
+    /// Returns `statusOk` on success, `statusClosed` on a broken pipe, or a runtime status code.
     fun writeHandle(
         handle: U64,
         data: CConstPointer<U8>,
@@ -324,6 +440,11 @@ impl IoBackend for OsIo {
         return writeDescriptor(decodePosixHandle(handle), data, length, outWritten, mode)
     }
 
+    /// Writes `data` to `handle` without touching the `SIGPIPE` mask.
+    ///
+    /// The caller must have marked the handle SIGPIPE-safe (see `markHandleNoSigpipe`);
+    /// `outWritten` is initialized to `0` first. Returns `statusOk` on success or a runtime
+    /// status code.
     fun writeHandleNoSigpipe(
         handle: U64,
         data: CConstPointer<U8>,
@@ -344,6 +465,10 @@ impl IoBackend for OsIo {
         return writeDescriptorDirect(decodePosixHandle(handle), data, length, outWritten, mode)
     }
 
+    /// Flushes file data and metadata for `handle` to stable storage, retrying on `EINTR`.
+    ///
+    /// Handle `0` returns `statusInvalidArgument`. Returns `statusOk` on success or a runtime
+    /// status code.
     fun syncHandle(handle: U64) -> I32 {
         if handle == 0 {
             return statusInvalidArgument
@@ -363,10 +488,16 @@ impl IoBackend for OsIo {
         return statusOk
     }
 
+    /// Reads from standard input (descriptor `0`) via `readHandle`.
+    ///
+    /// Returns `statusOk` on success or a runtime status code.
     fun readStdin(buffer: CPointer<U8>, capacity: USize, outRead: CPointer<USize>) -> I32 {
         return OsIo.readHandle(encodePosixHandle(0), buffer, capacity, outRead)
     }
 
+    /// Writes all of `data` to standard output (descriptor `1`), blocking `SIGPIPE`.
+    ///
+    /// Returns `statusOk` on success, `statusClosed` on a broken pipe, or a runtime status code.
     fun writeStdout(data: CConstPointer<U8>, length: USize, outWritten: CPointer<USize>) -> I32 {
         if isNull::<USize>(outWritten) {
             return statusInvalidArgument
@@ -378,6 +509,9 @@ impl IoBackend for OsIo {
         return writeDescriptor(1, data, length, outWritten, .All)
     }
 
+    /// Writes all of `data` to standard error (descriptor `2`), blocking `SIGPIPE`.
+    ///
+    /// Returns `statusOk` on success, `statusClosed` on a broken pipe, or a runtime status code.
     fun writeStderr(data: CConstPointer<U8>, length: USize, outWritten: CPointer<USize>) -> I32 {
         if isNull::<USize>(outWritten) {
             return statusInvalidArgument
@@ -389,6 +523,11 @@ impl IoBackend for OsIo {
         return writeDescriptor(2, data, length, outWritten, .All)
     }
 
+    /// Opens `path` according to the bitmask `flags` and writes the encoded handle to `outHandle`.
+    ///
+    /// Flag bits: `1` read, `2` write, `4` create, `8` truncate, `16` append, `32` create-new
+    /// (exclusive). At least one of read/write is required, and truncate requires write. The
+    /// descriptor is opened with close-on-exec. Returns `statusOk` on success or a runtime status.
     fun openMode(path: RuntimeBytes, flags: U32, outHandle: CPointer<U64>) -> I32 {
         if isNull::<U64>(outHandle) {
             return statusInvalidArgument
@@ -406,6 +545,7 @@ impl IoBackend for OsIo {
         if truncate && !canWrite {
             return statusInvalidArgument
         }
+        // O_RDONLY (0) is the fallback access mode when only read is requested.
         var accessFlags: I32 = 0
         if canRead && canWrite {
             accessFlags = 2 // O_RDWR
@@ -434,6 +574,7 @@ impl IoBackend for OsIo {
             return encoded.status
         }
         var descriptor: I32 = -1
+        // Retry open when interrupted by a signal; descriptor `0` is valid, so test `< 0`.
         while true {
             descriptor = openPrivate(encoded.data, flagsValue, fileCreateMode)
             if descriptor < 0 && isInterruptedError(lastError()) {
@@ -450,6 +591,10 @@ impl IoBackend for OsIo {
         return statusOk
     }
 
+    /// Repositions the file offset of `handle` and writes the new position to `outPosition`.
+    ///
+    /// `whence` must be `0` (set), `1` (current), or `2` (end); larger values are rejected.
+    /// Returns `statusOk` on success or a runtime status code.
     fun seekHandle(handle: U64, offset: I64, whence: U32, outPosition: CPointer<U64>) -> I32 {
         if outPosition == nullPtr::<U64>() {
             return statusInvalidArgument
@@ -467,7 +612,12 @@ impl IoBackend for OsIo {
         return statusOk
     }
 
+    /// Sets the length of the file behind `handle` to `size` bytes.
+    ///
+    /// Rejects handle `0` and sizes above `I64` maximum. Returns `statusOk` on success or a
+    /// runtime status code.
     fun truncateHandle(handle: U64, size: U64) -> I32 {
+        // Host `off_t` is signed 64-bit on the supported targets.
         if handle == 0 || size > 9223372036854775807 {
             return statusInvalidArgument
         }

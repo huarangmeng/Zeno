@@ -1,4 +1,8 @@
-//! 纯 Zeno panic 与 OOM 失败处理 C ABI。
+//! Pure-Zeno panic and out-of-memory failure C ABI: payload formatting, stack capture, and abort.
+//!
+//! Exposes the stable `runtime.panic.*` symbols used by the compiler's generated
+//! panic and allocation-failure paths. Formatting writes directly to stderr and
+//! never allocates, so failure reporting stays usable when the heap is exhausted.
 
 use core.ffi.{CConstPointer, CPointer}
 use core.raw.{
@@ -9,47 +13,86 @@ use core.raw.{
 use runtime.sys.panic.{abortProcess, backtraceFrames, frameSymbol, writeStderr}
 use runtime.sys.types.RuntimeBytes
 
+/// Current panic and OOM payload ABI version.
 const runtimeAbiVersion: U32 = 1
 // Runtime ABI v1 used zero in this field, meaning addresses for older callers.
+/// Stack capture policy value that disables stack capture entirely.
 const noStack: U32 = 1
+/// Stack capture policy value that captures frames and resolves symbol names.
 const stackSymbols: U32 = 3
 
+/// Source location attached to a panic or out-of-memory payload.
+///
+/// Both byte views are borrowed from the generated call site and are not owned.
+/// C ABI layout; must stay in sync with the compiler's runtime declarations.
 @Layout(C)
 pub copy struct SourceLocation {
+    /// Borrowed file path bytes, or null/empty when unknown.
     pub file: RuntimeBytes
+    /// Borrowed function name bytes, or null/empty when unknown.
     pub function: RuntimeBytes
+    /// Source line number, or `0` when unavailable.
     pub line: U32
+    /// Source column number, or `0` when unavailable.
     pub column: U32
 }
 
+/// Allocation layout recorded in an out-of-memory payload.
+///
+/// C ABI layout; must stay in sync with the compiler's runtime declarations.
 @Layout(C)
 pub copy struct MemoryLayout {
+    /// Requested allocation size in bytes.
     pub size: USize
+    /// Requested allocation alignment in bytes.
     pub alignment: USize
 }
 
+/// Panic payload passed to `runtimePanicAbort` and `runtimePanicTrap`.
+///
+/// `message` and `location` strings are borrowed for the duration of the call.
+/// C ABI layout; must stay in sync with the compiler's runtime declarations.
 @Layout(C)
 pub copy struct PanicInfo {
+    /// Payload ABI version; compared against `runtimeAbiVersion` when reported.
     pub abiVersion: U32
+    /// Stack capture policy from the `noStack` / `stackSymbols` constants.
     pub reserved: U32
+    /// Borrowed panic message bytes; null prints `<no message>`.
     pub message: RuntimeBytes
+    /// Source location of the panic.
     pub location: SourceLocation
 }
 
+/// Out-of-memory payload passed to `runtimeOomAbort` and `runtimeOomTrap`.
+///
+/// C ABI layout; must stay in sync with the compiler's runtime declarations.
 @Layout(C)
 pub copy struct OomInfo {
+    /// Payload ABI version; compared against `runtimeAbiVersion` when reported.
     pub abiVersion: U32
+    /// Stack capture policy from the `noStack` / `stackSymbols` constants.
     pub reserved: U32
+    /// Requested allocation layout that failed.
     pub layout: MemoryLayout
+    /// Source location of the failing allocation.
     pub location: SourceLocation
 }
 
+/// One captured stack frame returned by `captureStack`.
+///
+/// `symbol` borrows host loader memory when symbols were requested and is null
+/// otherwise. C ABI layout; must stay in sync with the compiler's runtime
+/// declarations.
 @Layout(C)
 pub copy struct RuntimeStackFrame {
+    /// Return address of the frame.
     pub address: USize
+    /// Borrowed resolved symbol name, or null/empty when symbols were not resolved.
     pub symbol: RuntimeBytes
 }
 
+/// Writes UTF-8 `text` to standard error without allocating.
 fun writeText(text: Text) {
     trust {
         let pointer = textAsPtr(text)
@@ -58,10 +101,12 @@ fun writeText(text: Text) {
     }
 }
 
+/// Writes the borrowed bytes of `bytes` to standard error.
 fun writeBytes(bytes: RuntimeBytes) {
     writeStderr(bytes.data, bytes.length)
 }
 
+/// Writes a single byte to standard error through a local stack cell.
 fun writeSingleByte(value: U8) {
     var cell: U8 = value
     trust {
@@ -70,8 +115,10 @@ fun writeSingleByte(value: U8) {
     }
 }
 
+/// Writes `value` in decimal to standard error without allocating.
 fun writeUnsigned(value: USize) {
     var divisor: USize = 1
+    // Find the highest power of ten not exceeding `value`.
     while divisor <= value / 10 {
         divisor = divisor *% 10
     }
@@ -80,6 +127,7 @@ fun writeUnsigned(value: USize) {
         let digit = remaining / divisor
         writeSingleByte(U8.truncate(48 +% digit))
         remaining = remaining % divisor
+        // Stop after the ones digit instead of dividing by ten again.
         if divisor == 1 {
             divisor = 0
         } else {
@@ -88,17 +136,22 @@ fun writeUnsigned(value: USize) {
     }
 }
 
+/// Converts `value` modulo 16 to its lowercase ASCII hexadecimal digit.
+@Pure @NoAlloc @NoPanic @Total
 fun hexDigit(value: USize) -> U8 {
     let digit = value % 16
     if digit < 10 {
         return U8.truncate(48 +% digit)
     }
+    // 10..15 map to 'a'..'f' (ASCII 97..102), so 87 + digit yields the code.
     return U8.truncate(87 +% digit)
 }
 
+/// Writes `value` in lowercase hexadecimal prefixed with `0x` to standard error.
 fun writeHex(value: USize) {
     writeText("0x")
     var divisor: USize = 1
+    // Find the highest power of sixteen not exceeding `value`.
     while divisor <= value / 16 {
         divisor = divisor *% 16
     }
@@ -107,6 +160,7 @@ fun writeHex(value: USize) {
         let digit = remaining / divisor
         writeSingleByte(hexDigit(digit))
         remaining = remaining % divisor
+        // Stop after the lowest nibble instead of dividing by sixteen again.
         if divisor == 1 {
             divisor = 0
         } else {
@@ -115,6 +169,10 @@ fun writeHex(value: USize) {
     }
 }
 
+/// Writes the formatted source location line for `location` to standard error.
+///
+/// Prints `<unknown>` when the file view is missing and appends `:line[:column]`
+/// only for nonzero line or column values.
 fun writeLocation(location: SourceLocation) {
     writeText("  at ")
     if !isNullConst::<U8>(location.file.data) && location.file.length != 0 {
@@ -137,6 +195,7 @@ fun writeLocation(location: SourceLocation) {
     writeText("\n")
 }
 
+/// Writes the observed and expected panic payload ABI version line to standard error.
 fun writeAbiVersion(actual: U32) {
     writeText("  PanicInfo ABI: ")
     writeUnsigned(actual as USize)
@@ -148,6 +207,13 @@ fun writeAbiVersion(actual: U32) {
     writeText("\n")
 }
 
+/// C ABI `runtime.panic.captureStack`: captures up to `capacity` stack frames into `outFrames`.
+///
+/// Respects `policy`: `noStack` disables capture, `stackSymbols` resolves symbol
+/// names, and other values (including the legacy v1 zero) record addresses only.
+/// At most 32 frames are written because the backend backtrace buffer is fixed.
+/// Resolved symbol views borrow host loader memory and must not be freed.
+/// Returns the number of frames written, or `0` when capture is disabled or fails.
 @Export("runtime.panic.captureStack") @May(IO, State) @NoAlloc @NoPanic
 @Abi(C)
 pub fun captureStack(outFrames: CPointer<RuntimeStackFrame>, capacity: USize, policy: U32) -> USize {
@@ -178,6 +244,10 @@ pub fun captureStack(outFrames: CPointer<RuntimeStackFrame>, capacity: USize, po
     return limit
 }
 
+/// Captures and writes up to 32 stack frames to standard error according to `policy`.
+///
+/// `noStack` prints nothing; `stackSymbols` appends resolved symbol names when
+/// available. Prints `<unavailable>` when no frames can be captured.
 fun writeStackFrames(policy: U32) {
     if policy == noStack {
         return
@@ -212,6 +282,12 @@ fun writeStackFrames(policy: U32) {
     }
 }
 
+/// C ABI `runtime.panic.abort`: reports a panic to standard error and aborts the process.
+///
+/// Writes the panic message, ABI version, source location, and optional stack
+/// frames according to `info.reserved`, then terminates the process without
+/// returning. A null `info` prints `<no message>` and no location; the message
+/// and location views are borrowed for the duration of the call.
 @Export("runtime.panic.abort") @May(IO, State, Block) @NoAlloc @NoPanic
 @Abi(C)
 pub fun runtimePanicAbort(info: CConstPointer<PanicInfo>) -> Never {
@@ -229,6 +305,7 @@ pub fun runtimePanicAbort(info: CConstPointer<PanicInfo>) -> Never {
     writeText("\n")
     var policy: U32 = 0
     if !isNullConst::<PanicInfo>(info) {
+        // Re-read the payload to recover the stack policy, ABI version, and location.
         let payload: PanicInfo = trust { ptrRead::<PanicInfo>(info) }
         policy = payload.reserved
         writeAbiVersion(payload.abiVersion)
@@ -238,12 +315,20 @@ pub fun runtimePanicAbort(info: CConstPointer<PanicInfo>) -> Never {
     return abortProcess()
 }
 
+/// C ABI `runtime.panic.trap`: traps immediately for a panic without formatting `info`.
+///
+/// `info` is accepted for ABI symmetry and is not read. Never returns.
 @Export("runtime.panic.trap") @May(IO, State, Block) @NoAlloc @NoPanic
 @Abi(C)
 pub fun runtimePanicTrap(info: CConstPointer<PanicInfo>) -> Never {
     return trust { trapNow() }
 }
 
+/// C ABI `runtime.panic.oomAbort`: reports an out-of-memory failure to standard error and aborts.
+///
+/// Writes the requested size and alignment, source location, and optional stack
+/// frames when `info` is non-null, then terminates the process without returning.
+/// A null `info` prints only the base message. Never returns.
 @Export("runtime.panic.oomAbort") @May(IO, State, Block) @NoAlloc @NoPanic
 @Abi(C)
 pub fun runtimeOomAbort(info: CConstPointer<OomInfo>) -> Never {
@@ -266,6 +351,9 @@ pub fun runtimeOomAbort(info: CConstPointer<OomInfo>) -> Never {
     return abortProcess()
 }
 
+/// C ABI `runtime.panic.oomTrap`: traps immediately for an out-of-memory failure without formatting `info`.
+///
+/// `info` is accepted for ABI symmetry and is not read. Never returns.
 @Export("runtime.panic.oomTrap") @May(IO, State, Block) @NoAlloc @NoPanic
 @Abi(C)
 pub fun runtimeOomTrap(info: CConstPointer<OomInfo>) -> Never {
