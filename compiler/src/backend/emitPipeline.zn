@@ -13,7 +13,7 @@ use std.fs.{createDirAll, removeFile}
 use std.io.eprintln
 use std.path.PathBuf
 use std.sync.{AtomicBool, Mutex, MutexGuard}
-use std.task.{Task, TaskError, offload}
+use std.task.{Task, TaskError, offload, spawn}
 use std.temp.TempDir
 use std.time.Instant
 use zeno.arena.CodegenUnitArena
@@ -32,6 +32,7 @@ use zeno.cli.options.{CliOptions, appendDiagnostics, ensureParentDirectory}
 use zeno.diag.{Diagnostic, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.emitLlvm.{
+    emitUnitMeasured, forkUnitLane, joinUnitLane,
     UnitLlvmSession, emitUnitIntoFileHashed, prepareUnitLlvmSession, scheduleDirtyUnitsForSession,
 }
 use zeno.hir.HirModule
@@ -314,6 +315,23 @@ struct AsyncPipelineOutput {
     unitIrHashes: Vec<String>
 }
 
+struct LaneResult {
+    ok: Bool
+    bytes: USize
+    hash: String
+    diagnostics: Vec<Diagnostic>
+}
+
+async fun runSecondLane(move lane: UnitLlvmSession, uid: USize, move path: String) -> LaneResult {
+    var session = move lane
+    var buffer = String.withCapacity(16384)
+    var hash = String.empty()
+    var bytes: USize = 0
+    let wrote = emitUnitMeasured(mut session, uid, path.view(), mut buffer, mut hash, mut bytes)
+    return LaneResult { ok: wrote && !hasErrorDiagnostic(session.emitter.diagnostics),
+        bytes: bytes, hash: move hash, diagnostics: move session.emitter.diagnostics }
+}
+
 async fun runProducerConsumerCodegen(
     move sessionOpt: Option<UnitLlvmSession>,
     move scheduledDirtyOrder: Vec<USize>,
@@ -344,13 +362,14 @@ async fun runProducerConsumerCodegen(
         measuredMicros: move initialMicros,
     }))
     let aborted = Shared.new(AtomicBool.new(false))
-    let queue = match BoundedQueue::<PipelineUnitJob>.withCapacity(queueCapacity) {
+    let queue = match BoundedQueue::<PipelineUnitJob>.withLimits(queueCapacity, 32 * 1024 * 1024) {
         Some(q) => move q
         None => return Err(TaskError.SpawnFailed)
     }
 
     // Launch `workerCount` blocking Clang/restore consumers on the shared Executor.
-    let effWorkers: USize = if workerCount == 0 { 1 } else { workerCount }
+    let paired = includeHits && workerCount >= 4 && scheduledDirtyOrder.len() >= 4
+    let effWorkers: USize = if paired { workerCount - 1 } else if workerCount == 0 { 1 } else { workerCount }
     var consumerTasks = Vec::<Option<Task<USize>>>.withCapacity(effWorkers)
     for _ in 0..effWorkers {
         let qCons = queue.share()
@@ -386,11 +405,31 @@ async fun runProducerConsumerCodegen(
         Some(rawSession) => {
             var session = move rawSession
             var cguArena = CodegenUnitArena.new(16384)
-            for si in 0..scheduledDirtyOrder.len() {
+            var si: USize = 0
+            while si < scheduledDirtyOrder.len() {
                 if aborted.load() {
                     break
                 }
                 let uid = scheduledDirtyOrder.at(si)
+                let emitStart = Instant.now()
+                si += 1
+                let two = paired && si < scheduledDirtyOrder.len()
+                var other: USize = 0
+                var pending: Option<Task<LaneResult>> = None
+                var otherPath = String.empty()
+                if two {
+                    other = scheduledDirtyOrder.at(si)
+                    si += 1
+                    var name = String.from("unit")
+                    name.pushFormat(other)
+                    name.push(".ll")
+                    otherPath = pathJoin(tempDir.view(), name.view())
+                    let ownedPath = String.from(otherPath.view())
+                    let lane = forkUnitLane(mut session, uid, other)
+                    let id = other
+                    let task = spawn(runSecondLane(move lane, id, move ownedPath))
+                    pending = Some(move task)
+                }
                 var irName = String.from("unit")
                 irName.pushFormat(uid)
                 irName.push(".ll")
@@ -399,18 +438,33 @@ async fun runProducerConsumerCodegen(
                 objName.pushFormat(objIndexOffset + uid)
                 objName.push(".o")
                 let objPath = pathJoin(tempDir.view(), objName.view())
-                let emitStart = Instant.now()
                 var irHash = String.empty()
-                let emittedOk = emitUnitIntoFileHashed(
+                var bytes: USize = 0
+                let emittedOk = emitUnitMeasured(
                     mut session,
                     uid,
                     irPath.view(),
                     mut cguArena.unitIrBuf,
-                    mut irHash,
+                    mut irHash, mut bytes,
                 )
                 cguArena.resetForNextUnit()
+                // Drain a started lane before handling any error or dropping
+                // the shared tables. No task can outlive its staging directory.
+                var extra = LaneResult { ok: false, bytes: 0, hash: String.empty(), diagnostics: Vec::<Diagnostic>.empty() }
+                match move pending {
+                    Some(t) => {
+                        var task = move t
+                        match await task {
+                            Ok(result) => { extra = move result }
+                            Err(_) => {}
+                        }
+                        session.emitter.diagnostics.append(move extra.diagnostics)
+                        if !joinUnitLane(mut session, uid, other) || !extra.ok { aborted.store(true) }
+                    }
+                    None => {}
+                }
                 llvmEmitNs +%= emitStart.elapsed().nanos
-                if !emittedOk {
+                if !emittedOk || aborted.load() {
                     aborted.store(true)
                     break
                 }
@@ -421,7 +475,7 @@ async fun runProducerConsumerCodegen(
                     let _ = unitIrHashes.replaceAt(uid, move irHash)
                 }
                 let readyNs = if traceUnits { origin.elapsed().nanos } else { 0 }
-                let pushed = queue.push(PipelineUnitJob {
+                let pushed = queue.pushWeighted(PipelineUnitJob {
                     unitId: uid,
                     readyNs: readyNs,
                     verified: None,
@@ -430,10 +484,26 @@ async fun runProducerConsumerCodegen(
                     objPath: move objPath,
                     hit: false,
                     removeIr: true,
-                })
+                }, bytes)
                 if !pushed {
                     let _ = removeFile(pathJoin(tempDir.view(), irName.view()).view())
                     break
+                }
+                if two {
+                    if cacheDir.len() > 0 {
+                        writeObjectIrHash(cacheDir.view(), objectKeys.at(other).view(), extra.hash.view())
+                    }
+                    let _ = unitIrHashes.replaceAt(other, move extra.hash)
+                    var obj = String.from("obj")
+                    obj.pushFormat(objIndexOffset + other)
+                    obj.push(".o")
+                    if !queue.pushWeighted(PipelineUnitJob { unitId: other,
+                        readyNs: if traceUnits { origin.elapsed().nanos } else { 0 },
+                        verified: None, key: String.from(objectKeys.at(other).view()),
+                        irPath: move otherPath, objPath: pathJoin(tempDir.view(), obj.view()), hit: false, removeIr: true }, extra.bytes) {
+                        aborted.store(true)
+                        break
+                    }
                 }
                 if traceUnits {
                     let pushNs = origin.elapsed().nanos - readyNs
