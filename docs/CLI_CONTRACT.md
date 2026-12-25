@@ -128,6 +128,10 @@ zeno preview <pkg-dir> --edits <edits.json> [--json | --format json] [--run-affe
 - 行为基线独立保护：对比基线与候选的示例断言（含顶层与嵌套控制流内的 `expect` 及 `std.test` 断言）、`setup` 与示例依赖函数（按解析后的语义调用图跨模块收集，含断言内部嵌套调用且排除直接断言目标函数）；删除或改写原断言、缩小输入构造、修改或移除示例依赖、删除示例均使 `behavior.ok=false` 与预检 `status: "failed"`。默认 `tests[].status` 为 `not_run`；加 `--run-affected` 时在隔离临时工作区（`out/preview-tmp/<candidateSnapshotId>`，运行后清理）通过单次 `zeno test --report-json` 复用单一测试 harness 执行受影响示例，并在运行前把候选模块中被改写或删除的基线示例块及其基线依赖函数（包括跨模块依赖所在模块）恢复为基线版本，因此候选改写验收条件或辅助函数不能掩盖回归。失败按 `failureKind` 区分 `behavior`（`expect failed` / `assertion failed` 业务差异）与 `safety`（panic/前置条件等安全失败），附 `detail` 与可重放的 `replay` 示例过滤命令。预检对基线与候选以只读方式复用摘要缓存与未受覆盖的上游包产物，对带 `tests/**` 的 `freestanding` 包按 hosted profile 检查，不写正式缓存。任一受影响示例失败、基线断言保护失败、差分发现候选与基线在生成输入上结果不同（`behavior.differential`）或阻断性契约不兼容（加强前置条件、削弱后置保证）使预检 `status: "failed"`、退出码 `1`；差分探针只覆盖变更的无契约 `@Pure` 函数（基本/Text 参数至多 2 个、无同模块辅助依赖），未发现差异不代表等价；兼容的契约变化（削弱前置、加强后置）可见但不阻断。包级 `tests/**` 中的示例断言同样纳入基线保护与受保护执行。无法创建临时工作区或启动测试时保留 `not_run` 并说明原因。
 - 退出码：预检通过（含 `--run-affected` 全部通过）`0`；拒绝编辑、候选检查失败、公开摘要不一致或受影响示例失败 `1`；用法错误 `2`；内部错误 `3`。
 
+`zeno preview <当前包目录> --against <基线包目录或Git提交> [--json] [--run-affected]` 与 `--edits` 互斥。Git 版本先解析为提交，再在临时目录中读取相同相对路径的基线包；目录形式适合保存任务开始时的快照。两边分别解析和检查，新增、删除及未跟踪的源码均按模块内容比较。原始断言保护、语义 API 比较与受影响示例沿用编辑预检。
+
+额外的 `workspace` 对象列出模块增删、清单／锁／公开摘要文件变化、信任授权的改变，以及两侧发生变化且含有 `trust` 或 `extern` 的模块（提示人工复核，不等同于证明权限已扩大）。`testSelection: "none_found"` 表示没找到关联测试。无法判定完整兼容性时返回 `compatibility: "unknown"`。两份快照只能证明总差异，因此 `attribution: "unknown"`，不把已有改动归因给本次任务。
+
 ### 2.8 `zeno stats`、`zeno cache` 与内建编译遥测
 
 每次执行 `build`/`check`/`api`/`test` 时，编译器都会原生采集分阶段纳秒耗时与增量复用计数器，并按缓存域自动落盘：`build` 写入 `<buildRoot>/stats/build-last.{json,txt}`（默认 `<root>/build/stats/`），`check`/`api`/`test` 写入 `<queryRoot>/stats/query-last.{json,txt}`（默认全局 `~/.zeno/cache/stats/`）：

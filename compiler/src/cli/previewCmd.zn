@@ -7,6 +7,7 @@ use core.traits.Ordering
 use std.io.println
 use std.fs.{FileKind, createDirAll, readDir, readToString, removeDirAll, writeText}
 use std.process.Command
+use std.temp.TempDir
 use zeno.behavior.{
     BehaviorDiff, BehaviorDifferential, BehaviorExample, BehaviorFailure, BehaviorProbe,
     BehaviorProbeResult, classifyTestFailure, collectBehaviorExamples,
@@ -16,7 +17,7 @@ use zeno.behavior.{
 use zeno.cache.packageArtifact.clonePackageArtifact
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable,
-    defaultCliOptions, formatPublicApi, readTextFile, usageError,
+    cloneCliOptions, defaultCliOptions, formatPublicApi, readTextFile, usageError,
 }
 use zeno.cli.tomlHelpers.appendDiagnosticsJson
 use zeno.diag.{
@@ -43,6 +44,55 @@ use zeno.sema.parallelCheck.lowerPendingBodiesWithScheduler
 use zeno.sema.contracts.{ContractCompatFinding, collectConstSubstFromHir, collectContractFindings}
 use zeno.driver.dependencyGraph.{normalizePathText, pathJoin}
 use zeno.manifest.parseManifestFile
+use zeno.lex.lexSource
+use zeno.manifest.TrustConfig
+
+fun trustChanges(mut out: JsonTextWriter, before: TrustConfig, after: TrustConfig) {
+    out.beginObject()
+    if before.ffi != after.ffi { out.putBool("ffi", after.ffi) }
+    if before.rawMemory != after.rawMemory { out.putBool("rawMemory", after.rawMemory) }
+    if before.hardware != after.hardware { out.putBool("hardware", after.hardware) }
+    if before.inlineAsm != after.inlineAsm { out.putBool("inlineAsm", after.inlineAsm) }
+    if before.interrupts != after.interrupts { out.putBool("interrupts", after.interrupts) }
+    if before.threadSafety != after.threadSafety { out.putBool("threadSafety", after.threadSafety) }
+    if before.dependencyTrust != after.dependencyTrust { out.putBool("dependencyTrust", after.dependencyTrust) }
+    if before.requireReport != after.requireReport { out.putBool("requireReport", after.requireReport) }
+    out.putBool("allowedPackagesChanged", before.allowedPackagesSpecified != after.allowedPackagesSpecified ||
+        joinTextList(before.allowedPackages).view() != joinTextList(after.allowedPackages).view())
+    out.endObject()
+}
+
+fun markBoundaryModules(package: ResolvedPackage, changes: Vec<String>,
+    mut trusts: Vec<String>, mut foreign: Vec<String>) {
+    for i in 0..package.modules.len() {
+        let module = package.modules.at(i)
+        if !containsText(changes, module.modulePath.view()) { continue }
+        let tokens = lexSource(module.fileId, module.sourceText.view())
+        for j in 0..tokens.tokens.len() {
+            let kind = tokens.tokens.at(j).kind
+            if kind == .KwTrust && !containsText(trusts, module.modulePath.view()) {
+                trusts.push(String.from(module.modulePath.view()))
+            }
+            if kind == .KwExtern && !containsText(foreign, module.modulePath.view()) {
+                foreign.push(String.from(module.modulePath.view()))
+            }
+        }
+    }
+}
+
+fun reviewFileDiff(base: Text, current: Text, file: Text) -> Bool {
+    let a = readTextFile(pathJoin(base, file).view())
+    let b = readTextFile(pathJoin(current, file).view())
+    match a {
+        Some(old) => {
+            match b {
+                Some(newText) => return old.view() != newText.view()
+                None => return true
+            }
+        }
+        None => return b.isSome()
+    }
+}
 
 // ============================================================================
 // Minimal JSON reader for the edits document.
@@ -2057,21 +2107,90 @@ fun runPreviewSema(
     return packageSemaResult(move state, move summary)
 }
 
+fun commandLine(command: Command) -> Option<String> {
+    match command.output() {
+        Ok(output) => {
+            if !output.status.success() { return None }
+            let line = decodeOutputText(output.stdout.view())
+            var end = line.len()
+            while end > 0 && (line.view().byteAt(end-1) == 10 || line.view().byteAt(end-1) == 13) { end -= 1 }
+            return Some(String.from(line.view().slice(0, end)))
+        }
+        Err(_) => return None
+    }
+}
+
 pub fun runPreviewCommand(options: CliOptions) -> I32 {
+    if options.against.len() == 0 || pathIsDirectory(options.against.view()) {
+        return compareSnapshots(options, "")
+    }
+    if options.hasEdits || !options.hasInput || !pathIsDirectory(options.input.view()) || options.hasManifest {
+        return usageError("--against requires a package directory and a baseline revision or directory")
+    }
+    var verify = Command.new("git")
+    verify.currentDir(options.input.view())
+    verify.args(["rev-parse", "--verify", "--end-of-options"].view())
+    var revision = String.from(options.against.view())
+    revision.push("^{{commit}}")
+    verify.arg(revision.view())
+    let commit = match commandLine(verify) {
+        Some(value) => move value,
+        None => return emitRejected(options.format, "", "cannot resolve Git baseline commit"),
+    }
+    var root = Command.new("git")
+    root.currentDir(options.input.view())
+    root.args(["rev-parse", "--show-toplevel"].view())
+    let repository = match commandLine(root) {
+        Some(value) => move value,
+        None => return emitRejected(options.format, "", "cannot resolve Git worktree"),
+    }
+    var relative = Command.new("git")
+    relative.currentDir(options.input.view())
+    relative.args(["rev-parse", "--show-prefix"].view())
+    let prefix = match commandLine(relative) {
+        Some(value) => move value,
+        None => return emitRejected(options.format, "", "cannot locate package in Git worktree"),
+    }
+    let temp = match TempDir.create("zeno-against") {
+        Ok(value) => move value,
+        Err(_) => return emitRejected(options.format, "", "cannot create isolated baseline directory"),
+    }
+    let checkout = pathJoin(temp.path(), "repo")
+    var copy = Command.new("git")
+    copy.args(["clone", "--local", "--shared", "--no-checkout", "--no-tags", "--"].view())
+    copy.arg(repository.view())
+    copy.arg(checkout.view())
+    if commandLine(copy).isNone() { return emitRejected(options.format, "", "cannot open local Git baseline") }
+    var select = Command.new("git")
+    select.currentDir(checkout.view())
+    select.args(["-c", "advice.detachedHead=false", "checkout", "--detach"].view())
+    select.arg(commit.view())
+    if commandLine(select).isNone() { return emitRejected(options.format, "", "cannot materialize Git baseline") }
+    var compared = cloneCliOptions(options)
+    compared.against = pathJoin(checkout.view(), prefix.view())
+    return compareSnapshots(compared, commit.view())
+}
+
+fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
     if !options.hasInput {
         return usageError("preview requires an input path")
     }
-    if !options.hasEdits {
-        return usageError("preview requires --edits <edits.json>")
+    let comparing = options.against.len() > 0
+    if options.hasEdits == comparing {
+        return usageError("preview requires exactly one of --edits or --against")
     }
     let format = options.format
-    var editsText = String.empty()
-    match readTextFile(options.editsPath.view()) {
-        Some(text) => {
-            editsText = move text
+    var baseline = cloneCliOptions(options)
+    var editsText = String.from("{{\"edits\":[]}}")
+    if comparing {
+        if options.hasManifest || !pathIsDirectory(options.against.view()) || !pathIsDirectory(options.input.view()) {
+            return usageError("--against requires two package directories with their own manifests")
         }
-        None => {
-            return usageError("cannot read edits file")
+        baseline.input = String.from(options.against.view())
+    } else {
+        match readTextFile(options.editsPath.view()) {
+            Some(text) => { editsText = move text }
+            None => { return usageError("cannot read edits file") }
         }
     }
     let doc = parseEditsDocument(editsText.view())
@@ -2082,7 +2201,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     var projectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
     var projectFiles = FileTable.new()
     var request = defaultResolveRequest(options.input.view(), isSingleSourceFile(options.input.view()))
-    match loadProjectRequest(options, "preview", mut projectDiagnostics, mut projectFiles) {
+    match loadProjectRequest(baseline, "preview", mut projectDiagnostics, mut projectFiles) {
         Some(value) => {
             request = move value
         }
@@ -2108,14 +2227,14 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         cloneManifest(request.manifest)
     }
     if request.includeTests && !request.singleFile {
-        let rootDir = projectRootDir(options)
+        let rootDir = projectRootDir(baseline)
         let testsDir = pathJoin(rootDir.view(), "tests")
         if pathIsDirectory(testsDir.view()) {
             effectiveManifest.target.profile = .Hosted
         }
     }
     let upstream = prepareUpstreamPackageArtifacts(
-        scheduler.share(), "preview", options, request, effectiveManifest, false, layout,
+        scheduler.share(), "preview", baseline, request, effectiveManifest, false, layout,
     )
     if upstream.ok && upstream.artifacts.len() > 0 {
         for ai in 0..upstream.artifacts.len() {
@@ -2131,7 +2250,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     }
     var basePackage = move baseResolved.package
     let baseFiles = cloneFileTable(basePackage.files)
-    let baseSnapshotId = snapshotIdForInput(basePackage, options)
+    let baseSnapshotId = snapshotIdForInput(basePackage, baseline)
     if doc.hasBase && doc.baseSnapshotId.view() != baseSnapshotId.view() {
         return emitRejected(format, baseSnapshotId.view(), "stale baseSnapshotId; source changed since the edit was prepared")
     }
@@ -2189,7 +2308,7 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
             text: String.from(overlay.text.view()),
         })
     }
-    if upstream.ok && upstream.artifacts.len() > 0 {
+    if !comparing && upstream.ok && upstream.artifacts.len() > 0 {
         for ai in 0..upstream.artifacts.len() {
             let art = upstream.artifacts.at(ai)
             if !previewArtifactOverlapsOverlays(art, candRequest.overlays) {
@@ -2263,14 +2382,38 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     let candSnapshotId = snapshotIdForInputWithOverlays(candPackage, options, applyResult.overlays)
     // Determine changed module paths from source hashes.
     var changedModulePaths = Vec::<String>.withCapacity(4)
+    var removedModules = Vec::<String>.withCapacity(2)
+    var addedModules = Vec::<String>.withCapacity(2)
     for i in 0..baseModules.len() {
         let info = baseModules.at(i)
+        var exists = false
         for j in 0..candPackage.modules.len() {
             let module = candPackage.modules.at(j)
-            if module.modulePath.view() == info.modulePath.view() &&
-                module.sourceHash.view() != info.sourceHash.view() {
-                changedModulePaths.push(String.from(info.modulePath.view()))
+            if module.modulePath.view() == info.modulePath.view() {
+                exists = true
+                if module.sourceHash.view() != info.sourceHash.view() {
+                    changedModulePaths.push(String.from(info.modulePath.view()))
+                    if comparing { applyResult.changedFiles.push(String.from(module.displayPath.view())) }
+                }
                 break
+            }
+        }
+        if comparing && !exists {
+            removedModules.push(String.from(info.modulePath.view()))
+            changedModulePaths.push(String.from(info.modulePath.view()))
+        }
+    }
+    if comparing {
+        for j in 0..candPackage.modules.len() {
+            let module = candPackage.modules.at(j)
+            var exists = false
+            for i in 0..baseModules.len() {
+                if baseModules.at(i).modulePath.view() == module.modulePath.view() { exists = true }
+            }
+            if !exists {
+                addedModules.push(String.from(module.modulePath.view()))
+                changedModulePaths.push(String.from(module.modulePath.view()))
+                applyResult.changedFiles.push(String.from(module.displayPath.view()))
             }
         }
     }
@@ -2489,7 +2632,11 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         if behaviorFailures.len() > 0 {
             behaviorExecuted = String.from("failed")
         } else if impact.tests.len() > 0 {
-            behaviorExecuted = String.from("passed")
+            var allRan = true
+            for i in 0..impact.tests.len() {
+                if impact.tests.at(i).status.view() != "passed" { allRan = false }
+            }
+            if allRan { behaviorExecuted = String.from("passed") }
         }
     }
     let finalOk = candOk && affectedTestsPassed && behaviorDiff.ok && contractsCompatible && differentialOk
@@ -2510,6 +2657,28 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
         out.putString("baseSnapshotId", baseSnapshotId.view())
         out.putString("candidateSnapshotId", candSnapshotId.view())
         out.putStringArray("changedModules", changedModulePaths)
+        if comparing {
+            out.field("workspace")
+            out.beginObject()
+            out.putString("attribution", "unknown")
+            if revision.len() > 0 { out.putString("baseCommit", revision) }
+            out.field("trustChanges")
+            trustChanges(mut out, basePackage.rootManifest.trustConfig, candPackage.rootManifest.trustConfig)
+            var trustModules = Vec::<String>.withCapacity(2)
+            var externModules = Vec::<String>.withCapacity(2)
+            markBoundaryModules(basePackage, changedModulePaths, mut trustModules, mut externModules)
+            markBoundaryModules(candPackage, changedModulePaths, mut trustModules, mut externModules)
+            out.putStringArray("changedModulesContainingTrust", trustModules)
+            out.putStringArray("changedModulesContainingExtern", externModules)
+            out.putBool("manifestChanged", reviewFileDiff(baseline.input.view(), options.input.view(), "Zeno.toml"))
+            out.putBool("lockChanged", reviewFileDiff(baseline.input.view(), options.input.view(), "Zeno.lock"))
+            out.putBool("apiFileChanged", reviewFileDiff(baseline.input.view(), options.input.view(), "Zeno.api"))
+            out.putStringArray("addedModules", addedModules)
+            out.putStringArray("removedModules", removedModules)
+            out.putString("testSelection", if impact.tests.len() == 0 { "none_found" } else { "affected" })
+            out.putString("compatibility", if !contractsCompatible || !behaviorDiff.ok { "incompatible" } else { "unknown" })
+            out.endObject()
+        }
         out.field("apiChanges")
         appendApiChangesJson(mut out, apiChanges)
         out.field("affected")
