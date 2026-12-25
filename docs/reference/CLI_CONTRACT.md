@@ -73,7 +73,7 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 
 ### 2.4 `zeno manifest-check` 与 `zeno package-check`
 
-用于直接校验 [tests/spec/manifest-*](../tests/spec) 与 [tests/spec/package-fail](../tests/spec/package-fail)：
+用于直接校验 [tests/spec/manifest-*](../../tests/spec) 与 [tests/spec/package-fail](../../tests/spec/package-fail)：
 
 ```sh
 zeno manifest-check <path/to/Manifest.toml> [--diagnostic-format text|json]

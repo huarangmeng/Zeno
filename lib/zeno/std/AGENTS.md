@@ -10,7 +10,7 @@
 - **任务与并发**：执行器、任务、作用域取消和阻塞操作卸载，构成单线程友好的异步任务模型。
 - **测试支持**：`std.test` 为托管测试提供断言工具。
 
-本包行为优先在 `tests/` 回归，例如 `zeno test lib/zeno/std --filter tests.json.`。跨模块范围见[测试指南](../../../reference/TESTING.md)。
+本包行为优先在 `tests/` 回归，例如 `zeno test lib/zeno/std --filter tests.json.`。跨模块范围见[测试指南](../../../docs/reference/TESTING.md)。
 
 ## 设计原则
 
@@ -19,4 +19,4 @@
 - 资源句柄与守卫遵循确定性析构和所有权转移；`MutexGuard` 等特殊视图具有语言级不可逃逸/不可跨 `await` 语义，修改其接口时要核对编译器的类型与检查逻辑。
 - 错误在库边界统一为 Zeno 错误类型；UTF-8、缓冲区和参数所有权在进入或离开宿主边界时明确处理。
 
-API 与语义见 [reference/STDLIB.md](../../../reference/STDLIB.md)，并发约束见 [reference/CONCURRENCY.md](../../../reference/CONCURRENCY.md)。
+API 与语义见 [reference/STDLIB.md](../../../docs/reference/STDLIB.md)，并发约束见 [reference/CONCURRENCY.md](../../../docs/reference/CONCURRENCY.md)。

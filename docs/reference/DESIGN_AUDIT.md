@@ -20,7 +20,7 @@
 ## 语法和 API 的唯一入口
 
 - [语法](GRAMMAR.md) 定义 `fun`、`let`、`var`、`copy`、`view struct`、`mut view struct`、借用返回模式 `-> [mut] T from`、函数类型、前缀 `await`、`use`、`dyn`、换行、注解、闭包捕获列表和表达式。源码标识符区分大小写。包、目录、源码文件、模块、函数和其他值使用小驼峰，类型、枚举成员与注解使用大驼峰。除 `self` 与 `Self` 外，保留关键字可作为 `fun` 声明名与 `.` 后的成员名；普通标识符位置仍不能使用保留关键字。
-- [核心库](STDLIB.md) 定义 `Text` / `String`、`Bytes` / `MutBytes` / `Buffer`、`Slice<T>` / `MutSlice<T>` / `Vec<T, A>`、`Box<T>` / `Shared<T>` / `MutexGuard<T>`、`Map<K, V>`（`MapSlot` + `at`/`atMut`）、`Array<T, N>` 和穷尽 `Table<K, V>`。主题系统是普通用户代码，见 [theme.zn](../examples/theme.zn)。
+- [核心库](STDLIB.md) 定义 `Text` / `String`、`Bytes` / `MutBytes` / `Buffer`、`Slice<T>` / `MutSlice<T>` / `Vec<T, A>`、`Box<T>` / `Shared<T>` / `MutexGuard<T>`、`Map<K, V>`（`MapSlot` + `at`/`atMut`）、`Array<T, N>` 和穷尽 `Table<K, V>`。主题系统是普通用户代码，见 [theme.zn](../../examples/theme.zn)。
 - [运行时安全](SAFETY.md)、[并发](CONCURRENCY.md) 与 [ABI](FFI.md) 共同约束后端。任何注解、优化等级和缓存命中都不能放宽这些条件。
 - [测试计划](TESTING.md) 区分可运行测试和待前端接入的规格。时间和空间指标是验收目标，不能当成实测结果。
 

@@ -10,14 +10,14 @@
 
 | 能力 | 对照场景 | 通过条件 |
 | --- | --- | --- |
-| 身份与隔离 | [同一快照](../../tests/spec/context-query/snapshotConsistency)、未保存覆盖层、[过期编辑](../../tests/spec/patch-preview/privateBody) | 相同输入跨查询和预检可复用。过期或非法编辑整组拒绝。磁盘源码、摘要和正式缓存保持不变 |
-| 访问与来源 | [移动、遮蔽和活跃借用](../../tests/spec/context-query/movesShadowBorrow)、[借用参数](../../tests/spec/compile-fail/moveBorrowedParameter.zn)、[跨挂起点的局部视图](../../tests/spec/compile-fail/asyncLocalView.zn) | 每项确定权限与正式检查一致，不展示不可见字段。错误解释指向冲突双方 |
-| 事实与失败路径 | [槽位身份](../../tests/spec/compile-fail/mapSlotIdentity.zn)、[赋值后失效](../../tests/spec/compile-fail/contractAssignedStale.zn)、[间接调用](../../tests/spec/compile-fail/noPanicIndirectRequires.zn)、[缺少边界条件](../../tests/spec/compile-fail/unprovedIndexNoPanic.zn) | 建立点与失效点可见。查询与正式检查对能否调用、是否仍有失败路径的判断一致 |
-| 名称与声明 | [函数消歧](../../tests/spec/context-query/functionQueryDisambiguation)、[调用条件](../../tests/spec/context-query/requiresFacts)、[跨模块常量](../../tests/spec/context-query/importedContractConstants) | 重名保留多项。实例、导入来源和约束可追溯，缺失依赖不伪装成无约束 |
-| 上下文与搜索 | [标签查找](../../tests/spec/context-query/lookupLabel)、[端序选择](../../tests/spec/context-query/holeWord)、[自定义类型](../../tests/spec/context-query/customSearch) | 不依赖专用方法名也能检索。删掉端序要求后保留歧义。缩小候选预算不丢硬约束 |
-| 行为证据 | [断言裁剪](../../tests/spec/context-query/behaviorSlicing)、[句柄身份](../../tests/spec/context-query/behaviorLimits)、[安全失败](../../tests/spec/patch-preview/behaviorSafety) | 区分安全失败和业务差异。反例可回放，未执行保持未执行，不能把同一资源的两次克隆当成可区分样本 |
-| 修改保护 | [跨模块输入](../../tests/spec/patch-preview/behaviorCrossModule)、[测试依赖](../../tests/spec/patch-preview/behaviorDependencies)、[黑盒测试](../../tests/spec/patch-preview/blackBoxProtection) | 同时改变实现和验收依据仍能发现回归。恢复测试辅助函数时不得把被测候选替换回旧实现 |
-| 接口变化 | [私有实现](../../tests/spec/patch-preview/privateBody)、[来源扩大](../../tests/spec/incremental-pass/fromWidened)、[兼容性](../../tests/spec/patch-preview/contractCompatibility) | 分开选择静态重检与行为测试。变更已提交的接口文件不能抹掉语义差异，无法比较的部分可见 |
+| 身份与隔离 | [同一快照](../../../tests/spec/context-query/snapshotConsistency)、未保存覆盖层、[过期编辑](../../../tests/spec/patch-preview/privateBody) | 相同输入跨查询和预检可复用。过期或非法编辑整组拒绝。磁盘源码、摘要和正式缓存保持不变 |
+| 访问与来源 | [移动、遮蔽和活跃借用](../../../tests/spec/context-query/movesShadowBorrow)、[借用参数](../../../tests/spec/compile-fail/moveBorrowedParameter.zn)、[跨挂起点的局部视图](../../../tests/spec/compile-fail/asyncLocalView.zn) | 每项确定权限与正式检查一致，不展示不可见字段。错误解释指向冲突双方 |
+| 事实与失败路径 | [槽位身份](../../../tests/spec/compile-fail/mapSlotIdentity.zn)、[赋值后失效](../../../tests/spec/compile-fail/contractAssignedStale.zn)、[间接调用](../../../tests/spec/compile-fail/noPanicIndirectRequires.zn)、[缺少边界条件](../../../tests/spec/compile-fail/unprovedIndexNoPanic.zn) | 建立点与失效点可见。查询与正式检查对能否调用、是否仍有失败路径的判断一致 |
+| 名称与声明 | [函数消歧](../../../tests/spec/context-query/functionQueryDisambiguation)、[调用条件](../../../tests/spec/context-query/requiresFacts)、[跨模块常量](../../../tests/spec/context-query/importedContractConstants) | 重名保留多项。实例、导入来源和约束可追溯，缺失依赖不伪装成无约束 |
+| 上下文与搜索 | [标签查找](../../../tests/spec/context-query/lookupLabel)、[端序选择](../../../tests/spec/context-query/holeWord)、[自定义类型](../../../tests/spec/context-query/customSearch) | 不依赖专用方法名也能检索。删掉端序要求后保留歧义。缩小候选预算不丢硬约束 |
+| 行为证据 | [断言裁剪](../../../tests/spec/context-query/behaviorSlicing)、[句柄身份](../../../tests/spec/context-query/behaviorLimits)、[安全失败](../../../tests/spec/patch-preview/behaviorSafety) | 区分安全失败和业务差异。反例可回放，未执行保持未执行，不能把同一资源的两次克隆当成可区分样本 |
+| 修改保护 | [跨模块输入](../../../tests/spec/patch-preview/behaviorCrossModule)、[测试依赖](../../../tests/spec/patch-preview/behaviorDependencies)、[黑盒测试](../../../tests/spec/patch-preview/blackBoxProtection) | 同时改变实现和验收依据仍能发现回归。恢复测试辅助函数时不得把被测候选替换回旧实现 |
+| 接口变化 | [私有实现](../../../tests/spec/patch-preview/privateBody)、[来源扩大](../../../tests/spec/incremental-pass/fromWidened)、[兼容性](../../../tests/spec/patch-preview/contractCompatibility) | 分开选择静态重检与行为测试。变更已提交的接口文件不能抹掉语义差异，无法比较的部分可见 |
 | 确定性与成本 | 冷热缓存、不同路径和线程数、两代自举编译器 | 等价输入的静态结果一致，查询开关不影响生产语义和[双不动点](../TESTING.md)。按[性能验收](../PERFORMANCE.md)分别报告查询、展开、预检延迟及空间成本 |
 
 错误事实、丢失保护条件、修改用户未授权的文件或把未运行说成通过，都需要先修复。更高的平均任务成功率不能抵消这些错误。

@@ -8,4 +8,4 @@ Zeno 让接口描述调用者真正需要知道的事：传入的值会不会被
 
 **内部表示可以演进，外部表示必须明确。** 普通值的布局由目标和编译器决定；跨 C ABI 时显式选择兼容表示和调用约定。低层授权标出需要人工负责的边界，不能替代证明。语法、布局与调用规则因此由一套规范定义，再由前后端共同兑现。
 
-详见[语言规范](../reference/SPEC.md)、[所有权与来源](../reference/SAFETY.md)、[契约](../reference/CONTRACTS.md)、[常量求值](../reference/COMPTIME.md)和 [FFI](../reference/FFI.md)。
+详见[语言规范](reference/SPEC.md)、[所有权与来源](reference/SAFETY.md)、[契约](reference/CONTRACTS.md)、[常量求值](reference/COMPTIME.md)和 [FFI](reference/FFI.md)。

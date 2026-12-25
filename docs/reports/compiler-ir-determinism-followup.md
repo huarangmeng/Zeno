@@ -59,6 +59,6 @@
 
 ## 复现与平台边界
 
-使用[大工程回归](../scripts/test_compiler_incremental_ir.py)；加 `--stats-out out/ir-samples.json` 可以导出原生平台样本。CI 的手动 `collect_ir_samples` 输入在 Linux/macOS SDK 和 Windows GNU 自举运行时上分别运行同一正确性断言并留存原始数据（关闭 `full_bootstrap` 以启用三个宿主任务）。本次没有触发远程 CI，也没有将交叉语义检查冒充其他平台的耗时。
+使用[大工程回归](../../scripts/test_compiler_incremental_ir.py)；加 `--stats-out out/ir-samples.json` 可以导出原生平台样本。CI 的手动 `collect_ir_samples` 输入在 Linux/macOS SDK 和 Windows GNU 自举运行时上分别运行同一正确性断言并留存原始数据（关闭 `full_bootstrap` 以启用三个宿主任务）。本次没有触发远程 CI，也没有将交叉语义检查冒充其他平台的耗时。
 
 完整逐次样本、诊断编译器与运行时补丁、双生产者实验及复现步骤见[实验材料](compiler-ir-trace-evidence.zip)。上述计时探针只存在于实验版本，不改变普通构建输出或运行时 ABI。

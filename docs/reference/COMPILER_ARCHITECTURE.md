@@ -47,9 +47,9 @@ Dev 通常用 clang `-O0` 编译，宿主程序链接运行时静态库。Releas
 
 一次 CLI 请求内的调度器协调上游包、函数体检查和后端任务，不依赖常驻服务。上游的“接口就绪”和“对象就绪”是两个时点；下游只在真正要链接时等待所需对象。根包后端按单元流式发射文本 LLVM IR，交给有界队列中的 clang 工作者，发射和编译可以重叠。
 
-调度可以因工作量或历史耗时改变，产物身份不能随之改变。例如，Dev 根包有至少 16 个单元、全部待编译且没有 0 号单元的有效历史耗时时，优先提交负责入口、静态数据和虚表的 0 号单元。此规则不会改变成员分组、对象键、IR 清单或链接顺序。并行语义结果也按稳定顺序合并；[自举门禁](../scripts/verify_bootstrap.sh)通过跨代比较运行时 IR 和编译器 IR 或多单元清单检验确定性。
+调度可以因工作量或历史耗时改变，产物身份不能随之改变。例如，Dev 根包有至少 16 个单元、全部待编译且没有 0 号单元的有效历史耗时时，优先提交负责入口、静态数据和虚表的 0 号单元。此规则不会改变成员分组、对象键、IR 清单或链接顺序。并行语义结果也按稳定顺序合并；[自举门禁](../../scripts/verify_bootstrap.sh)通过跨代比较运行时 IR 和编译器 IR 或多单元清单检验确定性。
 
-根包多单元发射时，编译器按稳定的函数符号、实例和声明身份顺序处理待发射定义，额外声明也按固定顺序输出。这样同一份源码从查询缓存恢复时，即使 MIR 的物化顺序不同，函数定义及其首次引用的字符串仍按相同次序出现。[大工程回归](../scripts/test_compiler_incremental_ir.py)在真实局部编辑后用空缓存重编，逐项比较完整 IR 清单。
+根包多单元发射时，编译器按稳定的函数符号、实例和声明身份顺序处理待发射定义，额外声明也按固定顺序输出。这样同一份源码从查询缓存恢复时，即使 MIR 的物化顺序不同，函数定义及其首次引用的字符串仍按相同次序出现。[大工程回归](../../scripts/test_compiler_incremental_ir.py)在真实局部编辑后用空缓存重编，逐项比较完整 IR 清单。
 
 ## 同一框架如何服务不同命令
 
@@ -60,4 +60,4 @@ Dev 通常用 clang `-O0` 编译，宿主程序链接运行时静态库。Releas
 | `test` | 选择示例并编译测试入口（harness），然后执行。测试快照命中可免重新编译，但仍要运行测试程序。 |
 | `context` / `preview` | 只读复用解析和语义事实，分别查询上下文或检查候选编辑；请求执行受影响测试时在隔离位置运行，不发布候选到生产缓存。 |
 
-**从代码读起：** [CLI 分派](../compiler/src/main.zn) → [会话与快照分支](../compiler/src/session/run.zn) → [上游包驱动](../compiler/src/driver/packageBuild.zn) → [模块解析](../compiler/src/resolve.zn)与[语义检查](../compiler/src/sema.zn) → [查询复用](../compiler/src/driver/queryEngine.zn)与[单元规划](../compiler/src/driver/unitPlan.zn) → [MIR 降级](../compiler/src/lowerMir.zn) → [LLVM 发射](../compiler/src/emitLlvm.zn)、[并行对象编译](../compiler/src/backend/emitPipeline.zn)与[链接](../compiler/src/backend/link.zn)。查询与调度贯穿多个阶段，这个阅读顺序不是固定执行顺序。
+**从代码读起：** [CLI 分派](../../compiler/src/main.zn) → [会话与快照分支](../../compiler/src/session/run.zn) → [上游包驱动](../../compiler/src/driver/packageBuild.zn) → [模块解析](../../compiler/src/resolve.zn)与[语义检查](../../compiler/src/sema.zn) → [查询复用](../../compiler/src/driver/queryEngine.zn)与[单元规划](../../compiler/src/driver/unitPlan.zn) → [MIR 降级](../../compiler/src/lowerMir.zn) → [LLVM 发射](../../compiler/src/emitLlvm.zn)、[并行对象编译](../../compiler/src/backend/emitPipeline.zn)与[链接](../../compiler/src/backend/link.zn)。查询与调度贯穿多个阶段，这个阅读顺序不是固定执行顺序。

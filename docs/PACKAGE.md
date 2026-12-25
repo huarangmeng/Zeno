@@ -6,4 +6,4 @@
 
 交付已经编译的库时，语义接口、泛型模板和目标代码有不同的消费者。接口用于类型检查，模板用于实例化，代码变体用于目标链接；匹配一个接口不代表某段机器码可以在当前目标执行。SDK 的安装位置不是包身份，目标能力也不能由执行编译器的那台机器代替。
 
-详见[包解析](../reference/PACKAGE.md)、[清单](../reference/MANIFEST.md)、[模块](../reference/MODULES.md)及[编译包设计与实现状态](../reference/COMPILED_PACKAGES.md)。
+详见[包解析](reference/PACKAGE.md)、[清单](reference/MANIFEST.md)、[模块](reference/MODULES.md)及[编译包设计与实现状态](reference/COMPILED_PACKAGES.md)。

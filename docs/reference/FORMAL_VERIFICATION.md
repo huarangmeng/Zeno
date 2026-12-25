@@ -57,7 +57,7 @@ pub fun clear(mut self)
 
 标准库优先建三种模型：序列的长度与元素（Slice、Vec）、键值关系与槽位有效性（Map）、字节序列与字符边界（Text）。先写用户可观察的操作规律，再分别证明构造建立表示不变式、每个公开操作保持它、错误出口符合承诺。不能仅凭方法名硬编码公理。若依赖 runtime 原语，则为该原语建立窄规格并列入可信清单。ABI 烟测提供互操作证据，不是表示精化证明。
 
-跨包对照使用 [addLayoutSize 强契约](../tests/spec/compile-pass/contractComposition.zn)与[弱契约](../tests/spec/compile-fail/contractCompositionWeak.zn)。隐藏函数体后，前者仍支持调用者推导超限标记继续累加不变；后者只给结果上界，不能靠偷看实现补足保证。公开契约变化触发依赖重检；仅实现变更先重验实现，公开保证及其信任条件不变时可复用调用方结论。
+跨包对照使用 [addLayoutSize 强契约](../../tests/spec/compile-pass/contractComposition.zn)与[弱契约](../../tests/spec/compile-fail/contractCompositionWeak.zn)。隐藏函数体后，前者仍支持调用者推导超限标记继续累加不变；后者只给结果上界，不能靠偷看实现补足保证。公开契约变化触发依赖重检；仅实现变更先重验实现，公开保证及其信任条件不变时可复用调用方结论。
 
 ## 5. 循环、递归与证明检查器
 

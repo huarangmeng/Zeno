@@ -9,4 +9,4 @@
 - 预期诊断类示例明确标注错误码或 panic 文本，供验收驱动核对；普通示例不应依赖特定平台或本机环境。
 - 修改示例时保持输出与文档一致，尤其是用于构建运行对比的示例入口。
 
-示例由规格测试驱动的 `examples` 分类统一验收，具体运行方式见 [reference/TESTING.md](../reference/TESTING.md)。
+示例由规格测试驱动的 `examples` 分类统一验收，具体运行方式见 [reference/TESTING.md](../docs/reference/TESTING.md)。

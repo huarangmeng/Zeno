@@ -14,7 +14,7 @@
 - `env.vars()` 从一次批量枚举构造拥有型键值对，保持宿主顺序，在首个等号处分割。Windows 只取一次环境块；POSIX 不承诺与外部并发修改环境形成原子快照。
 - `Vec.intoIter()` 以 O(1) 创建并按原序移出元素，提前退出仍析构剩余元素。JSON 数组解码复用这一所有权迭代器；对象解码按原始索引记录已消费字段，`finish()` 仍按输入顺序报告首个未知字段。
 
-`core` 提供不依赖操作系统和堆的值、操作与接口。`runtime` 以纯 Zeno 实现宿主运行时并导出稳定 C ABI；`alloc` 提供拥有容器，`std` 提供宿主 IO、同步和调度并通过常规 `use runtime.*` 调用宿主能力。内建声明见 [lib/zeno](../lib/zeno)。可见类型不自动带入实现代码或运行时。`std` 仅对 hosted 开放。
+`core` 提供不依赖操作系统和堆的值、操作与接口。`runtime` 以纯 Zeno 实现宿主运行时并导出稳定 C ABI；`alloc` 提供拥有容器，`std` 提供宿主 IO、同步和调度并通过常规 `use runtime.*` 调用宿主能力。内建声明见 [lib/zeno](../../lib/zeno)。可见类型不自动带入实现代码或运行时。`std` 仅对 hosted 开放。
 
 固定预导入包括基础类型、`Copy`、`Send`、`Sync`、`Escapable`、`Eq`、`Ord`、`Hash`、`Clone`、`Format`、`Iterator`、`ErrorFrom`、调用能力 `Fn`、`MutFn`、`OnceFn`、`Option`、`Some`、`None`、`Result`、`Ok`、`Err`、`Array`、`Table`、`Slice`、`MutSlice`、`Text`、`Bytes`、`MutBytes`、`panic`。提供 `alloc` 的目标另有 `String`、`Vec`、`Buffer`、`Box` 和 `Shared`。其他名字显式 `use`。预导入是编译器解析的固定身份，内建声明之间无需互相导入这些项。
 
@@ -83,7 +83,7 @@
 
 ## 标准库核心能力分层
 
-内建库提供覆盖词法/语法分析、TOML/JSON 处理、确定性摘要、文件与进程操作以及线程并发的最小完备能力集合（声明见 [lib/zeno](../lib/zeno)）：
+内建库提供覆盖词法/语法分析、TOML/JSON 处理、确定性摘要、文件与进程操作以及线程并发的最小完备能力集合（声明见 [lib/zeno](../../lib/zeno)）：
 
 | 层级 | 模块 | 核心能力 | 典型用途 |
 | --- | --- | --- | --- |
@@ -167,7 +167,7 @@ Windows 上，`Command.output()` 只向子进程传递捕获所需的 stdout、s
 
 ## 主题 API
 
-[theme.zn](../examples/theme.zn) 完整定义了按钮的四种状态、浅色主题和品牌主题。在应用中将该文件放在 `src/ui/theme.zn`，调用者只依赖主题、状态和查询函数。
+[theme.zn](../../examples/theme.zn) 完整定义了按钮的四种状态、浅色主题和品牌主题。在应用中将该文件放在 `src/ui/theme.zn`，调用者只依赖主题、状态和查询函数。
 
 ```zeno
 use app.ui.theme.{brandTheme, ButtonState, styleFor}

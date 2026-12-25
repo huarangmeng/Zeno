@@ -34,13 +34,13 @@ fun useOffsets(byte: ByteOffset, char: CharOffset) -> I32 {
 }
 ```
 
-现在把最后一行改为 `return take(char, byte)` 就会产生类型错误。这个[小实验](../../scripts/probe_ai_candidates.py)只说明交换已经带单位的值会被发现。若调用方到处手写 `ByteOffset { n: char.n }`，错误就转移到了构造点。应一并检查生产者、转换路径、迁移量和调用成本。跨 FFI 还应核对[布局](../LAYOUT.md)与 [ABI](../FFI.md)。
+现在把最后一行改为 `return take(char, byte)` 就会产生类型错误。这个[小实验](../../../scripts/probe_ai_candidates.py)只说明交换已经带单位的值会被发现。若调用方到处手写 `ByteOffset { n: char.n }`，错误就转移到了构造点。应一并检查生产者、转换路径、迁移量和调用成本。跨 FFI 还应核对[布局](../LAYOUT.md)与 [ABI](../FFI.md)。
 
 若两个实参只是这一次调用中的不同角色，先试更清晰的操作名、参数次序与示例。`copy(from: src, to: dst)` 是**待评估的参数标签语法**，现行代码不能据此编写。只有在常见误用仍然存在时才进入[语言与工具的对照实验](EVALUATION.md#怎样区分语言和工具的收益)。评估标签必须包含改名兼容、格式化、调用点迁移和接口差异的成本。
 
 ## 同类型的行为选择交给例子
 
-[`removePrefix`](../../README.md) 返回 `Text from text`。从签名可以知道结果的来源，不能知道前缀不匹配时应返回什么。下面三组输入分别负责一件事。
+[`removePrefix`](../../../README.md) 返回 `Text from text`。从签名可以知道结果的来源，不能知道前缀不匹配时应返回什么。下面三组输入分别负责一件事。
 
 | 输入 | 期望 | 能发现的错误 |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ fun useOffsets(byte: ByteOffset, char: CharOffset) -> I32 {
 | `("abc", "x")` | `"abc"` | 仅按长度删除 |
 | `("中", "x")` | `"中"` | 未匹配就尝试从多字节字符中间切分 |
 
-实现可使用 [`Text.startsWith` 与 `Text.dropFirst`](../../lib/zeno/core/src/slice.zn)。只看字节数够不够，会遗漏 UTF-8 边界。工具应在调用处指出条件和来源。至于不匹配时保留原文，直接写一个输入能区分两种行为的示例最清楚。
+实现可使用 [`Text.startsWith` 与 `Text.dropFirst`](../../../lib/zeno/core/src/slice.zn)。只看字节数够不够，会遗漏 UTF-8 边界。工具应在调用处指出条件和来源。至于不匹配时保留原文，直接写一个输入能区分两种行为的示例最清楚。
 
 ## 新 API 需要交付什么
 

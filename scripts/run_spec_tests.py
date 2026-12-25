@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """跨代统一规格测试驱动（Stage 0 / Stage 1 / Stage 2 共用）。
 
-按 reference/CLI_CONTRACT.md 的退出码、JSON Lines 诊断协议与 tests/spec 标记格式，
+按 docs/reference/CLI_CONTRACT.md 的退出码、JSON Lines 诊断协议与 tests/spec 标记格式，
 通过 `--compiler <path>` 驱动任意一代 `zeno` 驱动执行：
 
   - tests/spec/compile-pass/*.zn          zeno test   --diagnostic-format json

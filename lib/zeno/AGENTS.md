@@ -9,7 +9,7 @@
 | `alloc` | 使用显式分配器的拥有型容器与文本/JSON 值 | `core` | [alloc/AGENTS.md](alloc/AGENTS.md) |
 | `std` | 面向宿主程序的标准库：IO、文件系统、进程、时间、同步与任务 | `core` + `alloc` + `runtime` | [std/AGENTS.md](std/AGENTS.md) |
 
-标准库日常以所属包的单元测试为入口；涉及共享实现或契约时覆盖下游调用方。验证命令和扩大范围的条件统一见[测试指南](../../reference/TESTING.md)。
+标准库日常以所属包的单元测试为入口；涉及共享实现或契约时覆盖下游调用方。验证命令和扩大范围的条件统一见[测试指南](../../docs/reference/TESTING.md)。
 
 ## 设计原则
 
@@ -19,4 +19,4 @@
 - **运行时是 ABI 边界**：`runtime` 用 `runtime.<mod>.<name>` 导出宿主能力，`std` 直接使用这些接口和共享的 C 布局类型；宿主能力变化时，库实现、编译器声明生成和 C ABI 测试要同步更新。
 - **错误与所有权清晰**：失败操作返回错误或保持原状态，拥有型数据按作用域析构，视图的生命周期受来源约束。
 
-语言层面的标准库行为见 [reference/STDLIB.md](../../reference/STDLIB.md)，并发与异步模型见 [reference/CONCURRENCY.md](../../reference/CONCURRENCY.md)。
+语言层面的标准库行为见 [reference/STDLIB.md](../../docs/reference/STDLIB.md)，并发与异步模型见 [reference/CONCURRENCY.md](../../docs/reference/CONCURRENCY.md)。

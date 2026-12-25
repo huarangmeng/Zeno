@@ -8,4 +8,4 @@
 
 并行调度改变工作的先后，不改变声明身份、诊断顺序、目标选择或最终 IR。验证这一点需要让不同路径产生相同结果，包括缓存恢复后重新构建、跨代自举。Dev 和 Release 可选择不同的后端优化成本，但不另设语言语义。
 
-详见[流水线与实现导览](../reference/COMPILER_ARCHITECTURE.md)、[编译与缓存契约](../reference/COMPILATION.md)、[IR 验证](../reference/IR.md)。
+详见[流水线与实现导览](reference/COMPILER_ARCHITECTURE.md)、[编译与缓存契约](reference/COMPILATION.md)、[IR 验证](reference/IR.md)。

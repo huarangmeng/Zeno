@@ -8,11 +8,11 @@
 - **规格测试 `tests/spec/`**：验证语言语义、诊断、清单与包图、布局/增量检查、语义查询和补丁预检等工具链契约。每种用例目录定义自己的输入形态和预期结果（通过、明确错误码、panic 消息或 JSON 断言）。
 - **原生边界测试 `tests/runtime/`、`tests/ffi/`**：验证运行时静态库导出的 C ABI、C/C++ 调用约定、退出信号和宿主环境交互。这些场景需要外部调用方或独立进程，保留为原生烟雾测试。
 
-标准库功能回归放在包内，优先运行受影响模块；宿主 ABI、工具链和语言语义的验证边界见[测试指南](../reference/TESTING.md)。
+标准库功能回归放在包内，优先运行受影响模块；宿主 ABI、工具链和语言语义的验证边界见[测试指南](../docs/reference/TESTING.md)。
 
 ## 设计原则
 
 - 语言特性、诊断和工具链规则的变化应落到 `tests/spec/` 正反用例；包的行为回归应落到对应包的 `tests/`；不要用包测试替代语言契约测试。
 - 规格测试以跨代一致性为前提：同一输入在不同编译器代上应产生相同的诊断与结果，错误用例必须命中指定位置和错误码，而不是被其他失败掩盖。
 - `tests/runtime` 的 C 头文件描述对外 ABI；运行时符号或布局变化时，头文件、导出符号校验和烟雾测试要一起更新。
-- 测试驱动脚本负责发现与执行，不在用例中硬编码环境；具体目录约定和分类见 [reference/TESTING.md](../reference/TESTING.md) 与 [reference/CLI_CONTRACT.md](../reference/CLI_CONTRACT.md)。
+- 测试驱动脚本负责发现与执行，不在用例中硬编码环境；具体目录约定和分类见 [reference/TESTING.md](../docs/reference/TESTING.md) 与 [reference/CLI_CONTRACT.md](../docs/reference/CLI_CONTRACT.md)。

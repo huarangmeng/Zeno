@@ -12,4 +12,4 @@
 
 日常修改先运行紧邻行为的检查；跨包接口、ABI 或编译器契约变化再扩大范围。通过一台机器上的性能测量不等于获得跨平台承诺；历史数据应能追溯实验条件，不能替代当前测试。
 
-详见[测试范围与命令](../reference/TESTING.md)、[CLI 与自举契约](../reference/CLI_CONTRACT.md)、[性能验收办法](../reference/PERFORMANCE.md)和[实测证据](../reports/README.md)。
+详见[测试范围与命令](reference/TESTING.md)、[CLI 与自举契约](reference/CLI_CONTRACT.md)、[性能验收办法](reference/PERFORMANCE.md)和[实测证据](reports/README.md)。

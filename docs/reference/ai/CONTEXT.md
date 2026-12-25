@@ -16,7 +16,7 @@
 | 知道出错位置或缺口 | `context --at` 或 `--hole` | 该处的期望、实际类型、可用值、有效和失效的事实、候选及缺失条件 |
 | 看到一个理由，想确认依据 | 按当前结果中的引用展开 | 精确的声明、相关调用边、控制流位置或测试原文 |
 
-搜索从[模块摘要](../../compiler/src/summaryTypes.zn)、上游包产物和[查询依赖](../../compiler/src/driver/queryEngine.zn)建立索引。按[模块规则](../MODULES.md)区分已在作用域内、需导入和不可见。文档和全文搜索可补充项目术语，不能提供静态判断。同名时返回匹配项和位置，等待限定名或位置消歧。缺少依赖包时标出检索范围。
+搜索从[模块摘要](../../../compiler/src/summaryTypes.zn)、上游包产物和[查询依赖](../../../compiler/src/driver/queryEngine.zn)建立索引。按[模块规则](../MODULES.md)区分已在作用域内、需导入和不可见。文档和全文搜索可补充项目术语，不能提供静态判断。同名时返回匹配项和位置，等待限定名或位置消歧。缺少依赖包时标出检索范围。
 
 ### 一跳需要多少信息
 
@@ -26,7 +26,7 @@
 
 ## 用一次查找看首屏
 
-以 [`lookupLabel`](../../tests/spec/context-query/lookupLabel/src/main.zn) 为例。任务是查找计数器的标签，找不到时返回 `None`。编辑范围只有 `hole(label)`。
+以 [`lookupLabel`](../../../tests/spec/context-query/lookupLabel/src/main.zn) 为例。任务是查找计数器的标签，找不到时返回 `None`。编辑范围只有 `hole(label)`。
 
 ```zeno
 fun lookupLabel(counters: Map<String, Counter>, name: Text) -> Option<Text> from counters {
@@ -43,14 +43,14 @@ fun lookupLabel(counters: Map<String, Counter>, name: Text) -> Option<Text> from
 | 能用什么 | `counters` 是只读借用，不可写、不可消费。`slot` 是可复制的 `MapSlot`。`name` 可读，不能作为结果来源 |
 | 为什么能读这个槽位 | **F1** · `counters.hasSlot(slot)`。来自上一行 `find(name)?` 的成功分支，此后没有使槽位失效的操作 |
 | 哪些声明有用 | `counters.at(slot) -> Counter from counters` 要求 F1，得到只读借用位置。`Counter.labelView(self) -> Text from self` 继承该来源 |
-| 如何区分键和标签 | [示例中的相关断言](../../tests/spec/context-query/lookupLabel/src/main.zn)设置键为 `"a"`、标签为 `"alpha"`，要求查询 `"a"` 得到 `Some("alpha")`。候选尚未运行 |
+| 如何区分键和标签 | [示例中的相关断言](../../../tests/spec/context-query/lookupLabel/src/main.zn)设置键为 `"a"`、标签为 `"alpha"`，要求查询 `"a"` 得到 `Some("alpha")`。候选尚未运行 |
 | 可比较的两个候选 | `counters.at(slot).labelView()` 和 `counters.keyAt(slot).view()` 均待复查。还有其他写法 |
 
 只看返回类型，`name` 也是候选。加入来源限制可以排除它，但 `counters.keyAt(slot).view()` 仍能满足类型和来源。**真正区分键与标签的是那条行为断言。** 因此首屏保留断言及必要的输入构造，折叠同一示例中的互斥锁操作、Map 的实现和分配器细节。
 
-选择 F1 可以查看 [`Map.find` 的后置条件](../../lib/zeno/alloc/src/map.zn)、成功解包位置和 [`Map.at` 的前置条件](../../lib/zeno/alloc/src/map.zn)。在另一个允许修改映射的函数中，若两次操作之间出现 [`map.clear()`](../../tests/spec/compile-fail/staleMapSlot.zn)，同一个查询必须显示原事实的建立点、失效点和仍需满足的条件。旧事实只能解释失败，不能继续支持调用。
+选择 F1 可以查看 [`Map.find` 的后置条件](../../../lib/zeno/alloc/src/map.zn)、成功解包位置和 [`Map.at` 的前置条件](../../../lib/zeno/alloc/src/map.zn)。在另一个允许修改映射的函数中，若两次操作之间出现 [`map.clear()`](../../../tests/spec/compile-fail/staleMapSlot.zn)，同一个查询必须显示原事实的建立点、失效点和仍需满足的条件。旧事实只能解释失败，不能继续支持调用。
 
-可在仓库根目录用[现有用例](../../tests/spec/context-query/lookupLabel/case.json)对照函数与缺口两种查询。
+可在仓库根目录用[现有用例](../../../tests/spec/context-query/lookupLabel/case.json)对照函数与缺口两种查询。
 
 ```sh
 zeno context tests/spec/context-query/lookupLabel --function lookupLabel --json
@@ -113,7 +113,7 @@ zeno context tests/spec/context-query/lookupLabel --hole label --max-candidates 
 3. 赋值、移动、重叠的可写访问或别名写入撤销依赖旧值的事实。调用正常退出后，按出口应用已证明或在该路径实际检查的后置条件。`old` 引用入口状态。仅写在文档中的保证不能恢复事实。
 4. 泛型调用使用实例约束和实际回调效果，动态派发只依赖接口承诺。外部承诺标明 `trust` 来源。推导效果包含隐式清理、失败和回调，不能将缺失的效果信息解释为无效果。
 
-例如 [`Text.startsWith`](../../lib/zeno/core/src/slice.zn) 的结果为真时，若其后置条件已经兑现，则同时得到 `prefix.len() <= text.len()` 和 `text.isCharBoundary(prefix.len())`。它们恰好满足 [`Text.dropFirst`](../../lib/zeno/core/src/slice.zn) 的两项要求。仅比较长度时，第二项仍然缺失。在 `@NoPanic` 下必须拒绝未能排除的失败路径。普通路径依照[契约规则](../CONTRACTS.md)保留必要的运行时检查。
+例如 [`Text.startsWith`](../../../lib/zeno/core/src/slice.zn) 的结果为真时，若其后置条件已经兑现，则同时得到 `prefix.len() <= text.len()` 和 `text.isCharBoundary(prefix.len())`。它们恰好满足 [`Text.dropFirst`](../../../lib/zeno/core/src/slice.zn) 的两项要求。仅比较长度时，第二项仍然缺失。在 `@NoPanic` 下必须拒绝未能排除的失败路径。普通路径依照[契约规则](../CONTRACTS.md)保留必要的运行时检查。
 
 ## 从编辑边界双向分析
 
