@@ -9,6 +9,8 @@
 | `alloc` | 使用显式分配器的拥有型容器与文本/JSON 值 | `core` | [alloc/AGENTS.md](alloc/AGENTS.md) |
 | `std` | 面向宿主程序的标准库：IO、文件系统、进程、时间、同步与任务 | `core` + `alloc` + `runtime` | [std/AGENTS.md](std/AGENTS.md) |
 
+标准库日常以所属包的单元测试为入口；涉及共享实现或契约时覆盖下游调用方。验证命令和扩大范围的条件统一见[测试指南](../../docs/TESTING.md)。
+
 ## 设计原则
 
 - **纯库实现与编译器原语分离**：大部分功能由普通 Zeno 代码实现；`core` 中的内存、裸指针、FFI 等声明由编译器直接降级，修改这些声明必须同时核对后端。

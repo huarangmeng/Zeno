@@ -47,7 +47,10 @@ example removePrefix {
 只需 `clang` 与 Python 3（无需 CMake）：
 
 ```sh
-# 日常快速自验证（单趟构建 + 反向 check + 编译器自测）
+# 标准库日常修改：复用已有编译器，只跑相关模块（此例为流式 JSON）
+out/dev/zeno test lib/zeno/std --filter tests.json.
+
+# 编译器日常自验证（单趟构建 + 反向 check + 编译器自测）
 scripts/dev_verify.sh
 
 # 完整双不动点与全量回归验证（产出 out/bootstrap/{zeno,libzeno-runtime.a,libzeno-runtime.bc}）

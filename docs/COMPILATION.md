@@ -7,7 +7,7 @@
 | `zeno check` | 解析、名字解析、类型和契约检查、访问与必要的控制流验证，比对 `Zeno.api` | 摘要与诊断，无目标代码或链接 |
 | `zeno build` | Dev 模式按需生成变更单元、复用不变对象、必要时链接 | `out/dev/` 下的最终产物 |
 | `zeno build --release` | 使用 clang `-O3` + ThinLTO（macOS/Linux 并行多单元 + 链接 `libzeno-runtime.bc`）优化可达代码、跨包内联 `std -> runtime`、检查目标 ABI | `out/release/` 下的最终产物 |
-| `zeno test --affected` | 计算测试与示例的受影响闭包，独立构建测试入口 | 测试结果，不混入生产对象 |
+| `zeno test --filter <pattern>` | 按测试名选择用例，独立构建测试入口；当前 `--affected` 不会自动按改动筛选 | 测试结果，不混入生产对象 |
 
 命令为前端与驱动的接口约定。Dev 优先低延迟生成代码（`-O0` + `libzeno-runtime.a`），保持 `std -> runtime` 清晰隔离与极速增量缓存。Release 使用 LLVM `-O3` 并在 macOS/Linux 启用 ThinLTO（`-flto=thin`）与运行时 LLVM Bitcode（`libzeno-runtime.bc`），跨包自动内联消除 `std -> runtime` 薄 C ABI 包装层，同时按 8–32 个平行 ThinLTO 单元并行加速链接期代码生成。两种模式共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
 

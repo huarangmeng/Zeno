@@ -194,7 +194,7 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 - `lib/zeno/alloc/tests/vec.zn`：`spareCapacityMutBytes` 容量视图与 `setByteLength` 长度发布。
 - `tests/runtime/task_sync_smoke.cpp`：并发计数、挂起/唤醒、waiter 注册、取消与释放生命周期、同一节点多阻塞等待者、失效/伪造 Waker token 注册与唤醒、池隔离（async-only 拒绝 `spawnBlocking`，blocking-only 拒绝 `spawn`）、32 任务并发调度与 `runtime.task.currentScheduler()` 任务内/外查询。
 - `tests/runtime/run_smoke.sh` 与 `tests/runtime/include/task.h`：同步 `runtime.task.currentScheduler`、`runtime.task.spawnLocal` 符号与 C ABI 声明，`wake`/`registerWaiter` 使用代际 token，移除 `runtime.task.offload`。
-- 编译器回归通过 `scripts/dev_verify.sh`、包级 `zeno test lib/zeno/std`/`lib/zeno/alloc`、全量 `scripts/run_spec_tests.py` 与双不动点 `scripts/verify_bootstrap.sh` 验证；运行时符号门禁与烟雾测试通过 `tests/runtime/run_smoke.sh` 验证。
+- 日常按行为选择 `std` 的 `tests.task.`、`tests.cancellation.`、`tests.sync.` 或 `tests.typedAtomics.`；涉及共享同步协议时运行相关调用方与 runtime 用例。运行时 ABI、工作窃取及宿主唤醒变化另跑原生烟测；自举与全量回归保留在 CI/发布门禁。范围见[测试指南](TESTING.md)。
 
 ## 8. 运行时任务 ABI 摘要
 

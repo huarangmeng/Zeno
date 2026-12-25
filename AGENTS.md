@@ -27,4 +27,4 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 - **测试贴近职责**：包行为测试放在各包同级 `tests/`，语言与工具链契约测试放在 `tests/spec/`，宿主 ABI 验证保留在独立测试中。
 - **隔离构建产物**：临时产物只写入 `out/` 或 `build/`，不要污染源码目录。
 
-日常验证从 `scripts/dev_verify.sh` 开始，完整自举门禁是 `scripts/verify_bootstrap.sh`；测试组织见 [docs/TESTING.md](docs/TESTING.md)，命令行契约见 [docs/CLI_CONTRACT.md](docs/CLI_CONTRACT.md)。
+标准库日常修改优先补所属包的单元测试，用 `zeno test <pkg> --filter tests.<模块>.` 验证受影响行为；跨包契约和运行时 ABI 变化按[测试范围](docs/TESTING.md#标准库日常改动按行为选测)扩大验证。编译器日常验证使用 `scripts/dev_verify.sh`，完整自举门禁是 `scripts/verify_bootstrap.sh`；命令行见 [CLI 契约](docs/CLI_CONTRACT.md)。

@@ -1,5 +1,35 @@
 # 测试与准入
 
+## 标准库日常改动：按行为选测
+
+从仓库根目录，用已有的仓库编译器和与当前源码兼容的宿主运行时执行 `zeno test`。例如，修改 `BitVec.truncate` 后先复现截断再增长的边界，再运行同一模块的其他用例：
+
+```sh
+out/dev/zeno test lib/zeno/alloc --filter tests.bitSet.bitVecTruncateThenRegrowClearsDiscardedBits --exact
+out/dev/zeno test lib/zeno/alloc --filter tests.bitSet.
+```
+
+| 改了什么 | 日常最小验证范围 |
+| --- | --- |
+| 只改说明文字 | 核对命令、示例名和链接；无需执行行为测试。 |
+| 一个回归用例、一个模块的私有实现 | 在所属包的 `tests/` 新增或更新行为用例，运行该用例或相关模块。共用测试夹具的变更须包含使用它的用例。 |
+| 公开行为、错误、所有权或共享实现 | 运行该模块及直接或间接受影响的调用方用例。例如，修改 `BufReader.fillBuf` 除 `tests.buffered.` 外还运行 `tests.json.`；无法界定影响时运行有关包。 |
+| runtime 实现、平台后端或 C ABI | **先重编当前 runtime**，通过 `ZENO_RUNTIME_DIR` 指向新归档，再运行对应包用例。导出、布局、宿主行为或平台分支变化时，加跑相关原生烟测或目标平台验证；旧归档通过不能证明新实现正确。 |
+| 编译器内建语义、测试运行器或发布工具链 | 按变更增加编译器、规格、流水线或自举门禁。CI 和发布仍执行下述矩阵。 |
+
+按测试文件定位：`lib/zeno/alloc/tests/deque.zn` 对应过滤串 `tests.deque.`，源码白盒用例使用生产模块名，例如 `std.buffered.`。不确定全名时先运行 `zeno test <pkg> --list`。过滤限制**执行的用例**；前端仍可能读取、检查其他模块。`--affected` 当前不根据 Git 差异或调用图自动选择普通包测试。
+
+用例断言外部可观察的结果：正常输入、空和边界输入、失败后的状态，以及后续能否重试或继续读取。按行为模块放置；不要为测试数量而复制实现、要求随机值非零或把性能数字作为功能断言。新增一个用例不需要维护用例数量清单。
+
+修改 runtime 后，在仓库根目录可只重建宿主 Dev 归档并运行相应模块，不必先自举编译器。例如（POSIX shell，需兼容的本地编译器、clang 和 ar）：
+
+```sh
+mkdir -p out/unit-runtime &&
+out/dev/zeno build lib/zeno/runtime --emit obj -o out/unit-runtime/runtime.o &&
+ar rcs out/unit-runtime/libzeno-runtime.a out/unit-runtime/runtime.o &&
+ZENO_RUNTIME_DIR="$PWD/out/unit-runtime" out/dev/zeno test lib/zeno/runtime --filter tests.poll.
+```
+
 ## 当前测试矩阵
 
 - **日常快速自验证**（[dev_verify.sh](../scripts/dev_verify.sh)）：默认以 `-O0` 单趟构建 `out/dev/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部内置 `example` 单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物。
