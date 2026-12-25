@@ -25,4 +25,4 @@ zeno test lib/zeno/alloc --filter tests.bitSet.
 
 确定性与速度也要分开检查。相同源码从热缓存恢复后，IR 应与空缓存重编一致；这是可断言的正确性。一次热构建更快则是经验结果，需要记录缓存起点、工作量和重复测量。不能把某一台机器上的毫秒数当作对所有平台的语言承诺。
 
-详见[测试范围与命令](reference/TESTING.md)、[CLI 与自举契约](reference/CLI_CONTRACT.md)、[性能验收办法](reference/PERFORMANCE.md)和[实测证据](reports/README.md)。
+详见[测试范围与命令](reference/TESTING.md)、[CLI 与自举契约](reference/CLI_CONTRACT.md)和[性能验收办法](reference/PERFORMANCE.md)。

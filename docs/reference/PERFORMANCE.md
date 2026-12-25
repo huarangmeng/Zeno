@@ -1,6 +1,6 @@
 # 性能验收
 
-大工程冷/热 IR 对照、回执原子写分段、函数物化原因、Dev/Release 进程树内存和双生产者实验见[补充实测](../reports/compiler-ir-determinism-followup.md)。其中双会话结果只计准备完成后的 IR 发射，不能用作完整构建的加速比。
+比较后端发射策略时，须区分 IR 发射耗时和端到端构建耗时。仅计准备完成后的发射过程，不能据此推算完整构建的加速比。
 
 以下为编译时延与磁盘缓存的目标预算。
 
@@ -25,9 +25,7 @@
 
 ### 开发构建延迟的定位与复测
 
-编译器自编译的控制组、已验证的优化和后续实验见[编译延迟实测与方案](../reports/compile-latency-study.md)。
-
-单独比较调度和摘要改动的方法与结果见[编译延迟复测](../reports/compile-latency-followup.md)。需要估计尾延迟的自然波动时，可给两个槽指定同一编译器，使用独立缓存，并用 `--probe-host` 对照父进程唤醒延迟与子进程 CPU 消耗。比较并行度时用 `--variant-jobs`，同时核对逻辑单元总数，以免把不同的编译粒度误作并行度收益。
+需要估计尾延迟的自然波动时，可给两个槽指定同一编译器，使用独立缓存，并用 `--probe-host` 对照父进程唤醒延迟与子进程 CPU 消耗。比较并行度时用 `--variant-jobs`，同时核对逻辑单元总数，以免把不同的编译粒度误作并行度收益。
 
 用 `python3 scripts/bench_compiler_edits.py --compiler /path/to/baseline/bin/zeno --compiler /path/to/candidate/bin/zeno --runs 30 --cold-runs 30 --output samples.json` 对照两个安装版 SDK，固定 `ZENO_LLVM_CLANG` 为两套 SDK 打包时使用的 clang。脚本在临时目录复制编译器源码，依次测空项目缓存、原样重复构建和同长度的函数体编辑；对照组交替先跑，每个编辑都会执行产物并检查新的诊断。若项目源码不在当前仓库，可用 `--project` 指向对应版本的编译器包。操作系统页缓存不清理；冷样本表示已有 SDK 的新工程，另用 `scripts/toolchain_sdk.py bench` 区分标准库源码冷构建。默认冷样本数只用于快速诊断，不作为 p95 验收。
 

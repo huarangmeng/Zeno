@@ -46,7 +46,7 @@ zeno build examples/hello.zn -o out/hello
 
 ## 延伸阅读
 
-- [系统设计总览](docs/README.md) · [规范与手册](docs/reference/README.md) · [实测报告](docs/reports/README.md)
+- [系统设计总览](docs/README.md) · [规范与手册](docs/reference/README.md)
 - [语言规范](docs/reference/SPEC.md) · [所有权与视图](docs/reference/SAFETY.md) · [契约与效果](docs/reference/CONTRACTS.md) · [更多示例](examples/)
 - [增量编译](docs/reference/COMPILATION.md) · [自举与测试](docs/reference/TESTING.md) · [SDK 与编译包](docs/reference/COMPILED_PACKAGES.md)
 - [形式化验证](docs/FORMAL_VERIFICATION.md) · [AI 友好度](docs/AI_UNDERSTANDING.md)（长期设计目标）
