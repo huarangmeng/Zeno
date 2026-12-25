@@ -5,12 +5,52 @@ use zeno.cli.options.{CliOptions, usageError}
 use zeno.cli.tomlHelpers.appendDiagnosticsJson
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use zeno.driver.buildState.resolveCacheLayoutForOptions
+use zeno.driver.dependencyGraph.{PackageGraph, pathJoin}
 use zeno.hir.{ResolvedPackage, ResolvedSymbolKind, SymbolId, noSymbol}
+use zeno.manifest.parseManifestFile
 use zeno.resolve.resolvePackage
 use zeno.sema.canonicalSummary.symbolKindText
-use zeno.session.snapshot.loadProjectRequest
+use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir}
 
-fun appendEntries(mut out: JsonTextWriter, package: ResolvedPackage, command: Text, query: Text) {
+fun importSpelling(qualified: Text, identity: Text, alias: Text) -> String {
+    var result = String.from(alias)
+    result.push(qualified.dropFirst(identity.len()))
+    return move result
+}
+
+fun appendEntries(mut out: JsonTextWriter, package: ResolvedPackage, command: Text, query: Text,
+    graph: PackageGraph, deps: Bool, mut indexed: Vec<String>, mut missing: Vec<String>) {
+    // Resolve membership once per module. A transitive package may be loaded
+    // for name resolution without being a declared import of the root.
+    var aliases = Vec::<String>.withCapacity(package.modules.len())
+    for i in 0..package.modules.len() {
+        let source = package.modules.at(i)
+        if !source.osExcluded && source.packageName.view() == package.rootPackage.view() {
+            aliases.push(String.from(package.rootPackage.view()))
+        } else {
+            aliases.push(String.empty())
+        }
+    }
+    if deps {
+        for i in 0..graph.packages.len() {
+            let node = graph.packages.at(i)
+            if node.name.view() != package.rootPackage.view() { continue }
+            for j in 0..node.edges.len() {
+                let edge = node.edges.at(j)
+                var found = false
+                for m in 0..package.modules.len() {
+                    let source = package.modules.at(m)
+                    if source.osExcluded || source.packageName.view() != edge.packageName.view() { continue }
+                    found = true
+                    if aliases.at(m).len() == 0 {
+                        let _ = aliases.replaceAt(m, String.from(edge.key.view()))
+                    }
+                }
+                if found { indexed.push(String.from(edge.key.view())) }
+                else { missing.push(String.from(edge.key.view())) }
+            }
+        }
+    }
     // An impl's source module need not own its receiver. Use the resolved
     // target identity instead of stripping the last part of the method name.
     var owners = Vec::<SymbolId>.withCapacity(package.symbols.len())
@@ -20,11 +60,11 @@ fun appendEntries(mut out: JsonTextWriter, package: ResolvedPackage, command: Te
     for i in 0..package.impls.len() {
         let record = package.impls.at(i)
         if record.hasInterface || record.targetSymbol == noSymbol ||
-            package.modules.at(record.moduleId).packageName.view() != package.rootPackage.view() {
+            aliases.at(record.moduleId).len() == 0 {
             continue
         }
         let target = package.symbols.at(record.targetSymbol as USize)
-        if target.visibility != Visibility.Public || target.packageName.view() != package.rootPackage.view() {
+        if target.visibility != Visibility.Public || aliases.at(target.moduleId).len() == 0 {
             continue
         }
         for j in 0..record.methods.len() {
@@ -33,7 +73,8 @@ fun appendEntries(mut out: JsonTextWriter, package: ResolvedPackage, command: Te
     }
     for i in 0..package.symbols.len() {
         let symbol = package.symbols.at(i)
-        if symbol.packageName.view() != package.rootPackage.view() || symbol.visibility != Visibility.Public ||
+        let alias = aliases.at(symbol.moduleId).view()
+        if alias.len() == 0 || symbol.visibility != Visibility.Public ||
             symbol.kind == ResolvedSymbolKind.Module || symbol.kind == ResolvedSymbolKind.Composition {
             continue
         }
@@ -48,16 +89,18 @@ fun appendEntries(mut out: JsonTextWriter, package: ResolvedPackage, command: Te
         out.putString("symbol", symbol.qualifiedName.view())
         out.putString("kind", symbolKindText(symbol.kind).view())
         out.putString("module", source.modulePath.view())
+        if deps { out.putString("package", symbol.packageName.view()) }
         // Members are accessed through their owner. Only top-level declarations
         // have a directly usable declaration import.
         if !symbol.hasMemberIndex {
-            out.putString("importPath", symbol.qualifiedName.view())
+            out.putString("importPath", importSpelling(symbol.qualifiedName.view(), symbol.packageName.view(), alias).view())
         } else {
             out.putNull("importPath")
         }
         let owner = owners.at(i)
         if owner != noSymbol {
-            out.putString("receiverImportPath", package.symbols.at(owner as USize).qualifiedName.view())
+            let target = package.symbols.at(owner as USize)
+            out.putString("receiverImportPath", importSpelling(target.qualifiedName.view(), target.packageName.view(), aliases.at(target.moduleId).view()).view())
         }
         out.putString("file", source.displayPath.view())
         out.putU64("startByte", symbol.span.begin.byte as U64)
@@ -75,12 +118,14 @@ pub fun runDiscoveryCommand(command: Text, options: CliOptions) -> I32 {
         return usageError("discovery queries accept saved source and a positional filter")
     }
     var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var indexed = Vec::<String>.withCapacity(4)
+    var missing = Vec::<String>.withCapacity(4)
     var files = FileTable.new()
     var out = JsonTextWriter.compact(1024)
     out.beginObject()
     out.putU64("schemaVersion", 1)
     out.putString("tool", if command == "search" { "zeno-search" } else { "zeno-outline" })
-    out.putString("scope", "root-public")
+    out.putString("scope", if options.discoveryDeps { "root-and-direct-public" } else { "root-public" })
     out.field("items")
     out.beginArray()
     var ok = false
@@ -94,16 +139,42 @@ pub fun runDiscoveryCommand(command: Text, options: CliOptions) -> I32 {
             var resolved = resolvePackage(request)
             ok = resolved.hasPackage && !hasErrorDiagnostic(resolved.diagnostics)
             if ok {
-                appendEntries(mut out, resolved.package, command, options.secondaryInput.view())
+                appendEntries(mut out, resolved.package, command, options.secondaryInput.view(),
+                    request.packageGraph, options.discoveryDeps, mut indexed, mut missing)
+            } else if options.discoveryDeps {
+                for i in 0..request.manifest.dependencies.len() {
+                    missing.push(String.from(request.manifest.dependencies.at(i).key.view()))
+                }
             }
             if resolved.package.files.len() > 0 {
                 files = move resolved.package.files
             }
             diagnostics = move resolved.diagnostics
         }
-        None => {}
+        None => {
+            // Graph validation can fail before a request is available. Report
+            // declared keys when the root manifest itself is still readable.
+            if options.discoveryDeps && !isSingleSourceFile(options.input.view()) {
+                let path = if options.hasManifest { String.from(options.manifestPath.view()) }
+                    else { pathJoin(projectRootDir(options).view(), "Zeno.toml") }
+                let parsed = parseManifestFile(0, path.view())
+                if parsed.hasManifest && !hasErrorDiagnostic(parsed.diagnostics) {
+                    for i in 0..parsed.manifest.dependencies.len() {
+                        missing.push(String.from(parsed.manifest.dependencies.at(i).key.view()))
+                    }
+                }
+            }
+        }
     }
     out.endArray()
+    if options.discoveryDeps {
+        out.field("coverage")
+        out.beginObject()
+        out.putString("status", if !ok { "unavailable" } else if missing.len() > 0 { "partial" } else { "complete" })
+        out.putStringArray("indexedDependencies", indexed)
+        out.putStringArray("unindexedDependencies", missing)
+        out.endObject()
+    }
     out.putString("queryStatus", if ok { "ok" } else { "error" })
     out.field("diagnostics")
     appendDiagnosticsJson(mut out, diagnostics, files)
