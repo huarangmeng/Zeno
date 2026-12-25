@@ -19,7 +19,7 @@ LINK_FLAGS=()
 if [[ "$(uname -s)" == Linux ]]; then
     LINK_FLAGS+=(-ldl -pthread -lm)
 fi
-ZENO_RUNTIME_LIB="$RUNTIME_LIB" "$COMPILER" build "$SCRIPT_DIR" --emit obj \
+ZENO_RUNTIME_DIR="$(dirname "$RUNTIME_LIB")" "$COMPILER" build "$SCRIPT_DIR" --emit obj \
     --clang "$CLANG_BIN" --cache-dir "$BUILD_DIR/cache" -o "$BUILD_DIR/api.o"
 "$CLANG_BIN" -std=c11 -O2 "$SCRIPT_DIR/caller.c" "$BUILD_DIR/api.o" "$RUNTIME_LIB" \
     ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} -o "$BUILD_DIR/test.exe"

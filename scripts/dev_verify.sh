@@ -33,7 +33,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/seed_store.sh"
 
 SEED_BIN="${ZENO_SEED:-}"
-SEED_RUNTIME="${ZENO_SEED_RUNTIME:-}"
+SEED_RUNTIME_DIR="${ZENO_SEED_RUNTIME_DIR:-}"
 COMPILER_ARG="compiler"
 RUNTIME_ARG="lib/zeno/runtime"
 OUT_BIN="out/dev/zeno"
@@ -74,8 +74,12 @@ if [[ -n "${ZENO_LLVM_CLANG:-}" ]]; then
     CLANG_BIN="$ZENO_LLVM_CLANG"
 elif [[ -x /opt/homebrew/opt/llvm@23/bin/clang ]]; then
     CLANG_BIN="/opt/homebrew/opt/llvm@23/bin/clang"
+elif [[ -x /opt/homebrew/opt/llvm/bin/clang ]]; then
+    CLANG_BIN="/opt/homebrew/opt/llvm/bin/clang"
 elif [[ -x /usr/local/opt/llvm@23/bin/clang ]]; then
     CLANG_BIN="/usr/local/opt/llvm@23/bin/clang"
+elif [[ -x /usr/local/opt/llvm/bin/clang ]]; then
+    CLANG_BIN="/usr/local/opt/llvm/bin/clang"
 elif command -v clang-23 >/dev/null 2>&1; then
     CLANG_BIN="$(command -v clang-23)"
 else
@@ -90,14 +94,14 @@ usage() {
 选项:
   --seed PATH          已有种子编译器（默认依次探测 ZENO_SEED、out/bootstrap/zeno、
                        ~/.zeno/bootstrap/zeno、out/release/zeno）
-  --seed-runtime PATH  种子链接用运行时静态库（未指定时自动探测 libzeno-runtime.a）
+  --seed-runtime-dir DIR   种子链接用运行时目录（含 libzeno-runtime.{a,bc}，未指定时自动探测）
   --check-only         L0：只用种子执行 `check compiler`，不生成二进制
   --release            以 --release (-O3 + ThinLTO) 构建 out/dev/zeno（默认 -O0 更快）
   --self-check         强制执行新编译器反向 `check compiler`（无 --test/--spec 时默认开启）
   --self-test          强制执行新编译器 `test compiler`（无 --test/--spec 时默认开启）
   --self-build         让新编译器自编译发射一次 `out/dev/self.ll`，快速验证 codegen 路径
   --no-self            只构建 out/dev/zeno，不运行反向自查与编译器自测
-  --with-runtime       同步重编纯 Zeno 运行时到 out/dev/libzeno-runtime.a 并跑 4/4 烟雾测试
+  --with-runtime       同步重编纯 Zeno 运行时到 out/dev/libzeno-runtime.{a,bc} 并跑 4/4 烟雾测试
   --test PATH          构建后用新编译器运行 `zeno test PATH`（可重复指定多个目标）
   --filter PATTERN     透传给 `--test` 与 `--spec` 的过滤关键字
   --spec               构建后运行 scripts/run_spec_tests.py
@@ -125,13 +129,13 @@ while [[ $# -gt 0 ]]; do
             SEED_BIN="${1#*=}"
             shift
             ;;
-        --seed-runtime)
-            [[ $# -ge 2 ]] || { echo "错误: --seed-runtime 需要路径参数" >&2; exit 2; }
-            SEED_RUNTIME="$2"
+        --seed-runtime-dir)
+            [[ $# -ge 2 ]] || { echo "错误: --seed-runtime-dir 需要目录参数" >&2; exit 2; }
+            SEED_RUNTIME_DIR="$2"
             shift 2
             ;;
-        --seed-runtime=*)
-            SEED_RUNTIME="${1#*=}"
+        --seed-runtime-dir=*)
+            SEED_RUNTIME_DIR="${1#*=}"
             shift
             ;;
         --check-only)
@@ -261,21 +265,23 @@ if [[ -z "$SEED_BIN" || ! -x "$SEED_BIN" ]]; then
     exit 2
 fi
 
-if [[ -z "$SEED_RUNTIME" ]]; then
+if [[ -z "$SEED_RUNTIME_DIR" ]]; then
     SEED_DIR="$(cd "$(dirname "$SEED_BIN")" && pwd)"
-    for rt_candidate in \
-        "$SEED_DIR/libzeno-runtime.a" \
-        "$ROOT/out/bootstrap/libzeno-runtime.a" \
-        "$HOME/.zeno/bootstrap/libzeno-runtime.a"; do
-        if [[ -f "$rt_candidate" ]]; then
-            SEED_RUNTIME="$rt_candidate"
+    for rt_dir in \
+        "$SEED_DIR" \
+        "$ROOT/out/bootstrap" \
+        "$HOME/.zeno/bootstrap"; do
+        if [[ -f "$rt_dir/libzeno-runtime.a" ]]; then
+            SEED_RUNTIME_DIR="$rt_dir"
             break
         fi
     done
+elif [[ -d "$SEED_RUNTIME_DIR" ]]; then
+    SEED_RUNTIME_DIR="$(cd "$SEED_RUNTIME_DIR" && pwd)"
 fi
 
-if [[ -z "$SEED_RUNTIME" || ! -f "$SEED_RUNTIME" ]]; then
-    echo "错误: 未找到纯 Zeno 运行时静态库；请通过 --seed-runtime 指定或运行 scripts/verify_bootstrap.sh --install-seed" >&2
+if [[ -z "$SEED_RUNTIME_DIR" || ! -f "$SEED_RUNTIME_DIR/libzeno-runtime.a" ]]; then
+    echo "错误: 未找到纯 Zeno 运行时目录（缺少 libzeno-runtime.a）；请通过 --seed-runtime-dir 指定或运行 scripts/verify_bootstrap.sh --install-seed" >&2
     exit 2
 fi
 
@@ -286,8 +292,8 @@ if [[ "$NO_SELF" -eq 0 && "${#TEST_TARGETS[@]}" -eq 0 && "$RUN_SPEC" -eq 0 && "$
 fi
 
 echo "Zeno 快速自验证"
-echo "  seed:    $SEED_BIN"
-echo "  runtime: $SEED_RUNTIME"
+echo "  seed:        $SEED_BIN"
+echo "  runtime dir: $SEED_RUNTIME_DIR"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
     echo "==> [L0] check $COMPILER_ARG"
@@ -302,9 +308,9 @@ if [[ "$RELEASE_MODE" -eq 1 ]]; then
 fi
 
 echo "==> [L1] 单趟构建 $COMPILER_ARG -> $OUT_BIN"
-(cd "$ROOT" && ZENO_RUNTIME_LIB="$SEED_RUNTIME" "$SEED_BIN" "${BUILD_ARGS[@]}")
+(cd "$ROOT" && ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" "$SEED_BIN" "${BUILD_ARGS[@]}")
 
-ACTIVE_RT="$SEED_RUNTIME"
+ACTIVE_RT_DIR="$SEED_RUNTIME_DIR"
 if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     mkdir -p "$ROOT/$(dirname "$OUT_RT")"
     OUT_RT_OBJ="${OUT_RT%.a}.o"
@@ -322,8 +328,8 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
         ar rcs "$OUT_RT" "$OUT_RT_OBJ"
         "$ROOT/$OUT_BIN" build "$RUNTIME_ARG" --release --emit bc -o "$OUT_RT_BC"
     )
-    ACTIVE_RT="$ROOT/$OUT_RT"
-    bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT"
+    ACTIVE_RT_DIR="$(cd "$ROOT/$(dirname "$OUT_RT")" && pwd)"
+    bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT_DIR/libzeno-runtime.a"
 fi
 
 DEV_LOGS="$ROOT/out/dev/.verify-logs"
@@ -344,7 +350,7 @@ if [[ "$SELF_TEST" -eq 1 ]]; then
     if [[ -n "$TEST_FILTER" ]]; then
         SELF_TEST_ARGS+=("--filter" "$TEST_FILTER")
     fi
-    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" "${SELF_TEST_ARGS[@]}") >"$DEV_LOGS/self_test.log" 2>&1 &
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ROOT/$OUT_BIN" "${SELF_TEST_ARGS[@]}") >"$DEV_LOGS/self_test.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 运行编译器内置单元测试 (zeno test $COMPILER_ARG)")
     DEV_LOGFILES+=("$DEV_LOGS/self_test.log")
@@ -352,14 +358,14 @@ fi
 
 if [[ "$SELF_BUILD" -eq 1 ]]; then
     SELF_LL="out/dev/self.ll"
-    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL") >"$DEV_LOGS/self_build.log" 2>&1 &
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ROOT/$OUT_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL") >"$DEV_LOGS/self_build.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 新编译器自编译发射 LLVM IR -> $SELF_LL")
     DEV_LOGFILES+=("$DEV_LOGS/self_build.log")
 fi
 
 if [[ "$RUN_PIPELINE" -eq 1 ]]; then
-    (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_LIB="$ACTIVE_RT" \
+    (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" \
         "$PYTHON_BIN" "$ROOT/scripts/test_build_pipeline.py" --compiler "$ROOT/$OUT_BIN" --jobs "$SPEC_JOBS") >"$DEV_LOGS/pipeline.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 真实增量、构建复用与公开摘要端到端回归 (jobs=$SPEC_JOBS)")
@@ -389,7 +395,7 @@ if [[ "${#TEST_TARGETS[@]}" -gt 0 ]]; then
         if [[ -n "$TEST_FILTER" ]]; then
             TEST_ARGS+=("--filter" "$TEST_FILTER")
         fi
-        (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$ROOT/$OUT_BIN" "${TEST_ARGS[@]}")
+        (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ROOT/$OUT_BIN" "${TEST_ARGS[@]}")
     done
 fi
 
@@ -405,7 +411,7 @@ if [[ "$RUN_SPEC" -eq 1 ]]; then
         SPEC_ARGS+=("--no-examples")
     fi
     echo "==> 运行规格测试"
-    (cd "$ROOT" && ZENO_RUNTIME_LIB="$ACTIVE_RT" "$PYTHON_BIN" "${SPEC_ARGS[@]}")
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$PYTHON_BIN" "${SPEC_ARGS[@]}")
 fi
 
 echo "PASS: 快速自验证完成 ($OUT_BIN)"

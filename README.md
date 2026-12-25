@@ -50,14 +50,14 @@ example removePrefix {
 # 日常快速自验证（单趟构建 + 反向 check + 编译器自测）
 scripts/dev_verify.sh
 
-# 完整双不动点与全量回归验证（产出 out/bootstrap/zeno 与 out/bootstrap/libzeno-runtime.a）
+# 完整双不动点与全量回归验证（产出 out/bootstrap/{zeno,libzeno-runtime.a,libzeno-runtime.bc}）
 scripts/verify_bootstrap.sh
 
 # 验收通过后把当前成品刷新为本地种子（~/.zeno/bootstrap/）
 scripts/verify_bootstrap.sh --install-seed
 
-# 全新环境无本地种子时，显式指定已有纯 Zeno 种子与运行时静态库
-scripts/verify_bootstrap.sh --seed /path/to/zeno --seed-runtime /path/to/libzeno-runtime.a --install-seed
+# 全新环境无本地种子时，显式指定已有纯 Zeno 种子与运行时目录
+scripts/verify_bootstrap.sh --seed /path/to/zeno --seed-runtime-dir /path/to/runtime-dir --install-seed
 
 # 单独运行全量规格、包级测试与示例看板（89/89 = 100%）
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno

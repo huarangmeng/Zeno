@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 从 GitHub Release 获取/生成当前宿主平台的引导种子。
-# 产物写入 <root>/out/seed-bootstrap/{zeno,libzeno-runtime.a}。
+# 产物写入 <root>/out/seed-bootstrap/{zeno,libzeno-runtime.a,libzeno-runtime.bc}。
 
 seed_store_release_url() {
     local asset="$1"
@@ -12,7 +12,7 @@ fetch_release_seed() {
     local target=""
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64) target="aarch64-darwin" ;;
-        Linux-x86_64) target="x86_64-linux" ;;
+        Linux-x86_64) target="linux-x86_64" ;;
         *) return 1 ;;
     esac
     local dest="$root/out/seed-bootstrap"
@@ -22,7 +22,7 @@ fetch_release_seed() {
     local seed_url
     seed_url="$(seed_store_release_url "zeno-${target}.tar.gz")"
     if curl -fsSL --retry 2 "$seed_url" -o "$dest/seed.tar.gz" >/dev/null 2>&1; then
-        rm -f "$dest/zeno" "$dest/libzeno-runtime.a"
+        rm -f "$dest/zeno" "$dest/libzeno-runtime.a" "$dest/libzeno-runtime.bc"
         if tar -xzf "$dest/seed.tar.gz" -C "$dest"; then
             rm -f "$dest/seed.tar.gz"
             if [[ -x "$dest/zeno" && -f "$dest/libzeno-runtime.a" ]]; then
@@ -32,7 +32,7 @@ fetch_release_seed() {
         rm -f "$dest/seed.tar.gz"
     fi
 
-    if [[ "$target" == "x86_64-linux" ]]; then
+    if [[ "$target" == "linux-x86_64" ]]; then
         local ir_url clang_bin
         ir_url="$(seed_store_release_url "bootstrap-linux-x86_64-ir.tar.xz")"
         clang_bin="${ZENO_LLVM_CLANG:-clang}"
