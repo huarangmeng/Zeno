@@ -146,6 +146,8 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 两条命令都输出单行 JSON，可显式加 `--json`。结果含 `schemaVersion: 1`、`tool`、`scope: "root-public"`、`queryStatus`、`items` 与 `diagnostics`。每项给出 `symbol`、`kind`、`module`、文件和字节范围；顶层声明带可用于 `use` 的 `importPath`，成员的该字段为 `null`。不输出实现体或私有项。查无匹配返回空数组与退出码 0；清单或名称解析失败返回 `queryStatus: "error"` 与退出码 1。这里的成功仅指名称解析，不替代 `check`。当前不索引上游包，也不支持按参数或返回类型检索。
 
+对当前包公开类型的固有方法，结果还提供 `receiverImportPath`：例如 `alloc.vec.Vec.tryPush` 的接收者可通过 `use alloc.vec.Vec` 导入。此路径来自解析后的实现目标；接口实现、无可导入目标或非方法项不提供该字段。
+
 ## 3. 输出流与诊断 JSON Lines 契约
 
 - **`--diagnostic-format text`（默认）**：
