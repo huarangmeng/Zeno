@@ -1,5 +1,7 @@
 # 编译、增量与缓存
 
+整体结构与代码入口见[编译器架构](COMPILER_ARCHITECTURE.md)。本文展开各请求的复用边界和后端规则。
+
 ## 工作模式
 
 | 请求 | 必须完成 | 默认产物 |
@@ -9,7 +11,7 @@
 | `zeno build --release` | 使用 clang `-O3` + ThinLTO（macOS/Linux 并行多单元 + 链接 `libzeno-runtime.bc`）优化可达代码、跨包内联 `std -> runtime`、检查目标 ABI | `out/release/` 下的最终产物 |
 | `zeno test --filter <pattern>` | 按测试名选择用例，独立构建测试入口；当前 `--affected` 不会自动按改动筛选 | 测试结果，不混入生产对象 |
 
-命令为前端与驱动的接口约定。Dev 优先低延迟生成代码（`-O0` + `libzeno-runtime.a`），保持 `std -> runtime` 清晰隔离与极速增量缓存。Release 使用 LLVM `-O3` 并在 macOS/Linux 启用 ThinLTO（`-flto=thin`）与运行时 LLVM Bitcode（`libzeno-runtime.bc`），跨包自动内联消除 `std -> runtime` 薄 C ABI 包装层，同时按 8–32 个平行 ThinLTO 单元并行加速链接期代码生成。两种模式共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
+命令为前端与驱动的接口约定。Dev 优先低延迟生成代码（`-O0` + `libzeno-runtime.a`），保持 `std -> runtime` 清晰隔离与极速增量缓存。Release 使用 LLVM `-O3` 并在 macOS/Linux 启用 ThinLTO（`-flto=thin`）与运行时 LLVM Bitcode（`libzeno-runtime.bc`），允许跨包内联以消除 `std -> runtime` 薄 C ABI 包装层；较大的根包可拆为 8、16 或 32 个 ThinLTO 单元，小包或显式 `--jobs 1` 保持单单元。两种模式共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
 
 ## 按读取关系失效
 
@@ -86,6 +88,8 @@
 
 ### Dev 后端、HIR 前置可达性与验证
 
+根包 Dev 构建中，若至少 16 个单元全部待编译且无 0 号单元历史耗时，优先提交负责入口、静态数据和虚表的 0 号单元；这只改变任务提交顺序，链接与 IR 清单仍按单元编号排列。缓存格式和失效规则不变。
+
 `build` 与 `test` 共用 `session/emit.zn`。测试入口仍用 Hosted、Abort 和原有过滤条件（`SemaOptions.testFilter` 在语义可达性阶段即按过滤条件剪枝未选中示例）。所有函数先通过完整语义检查（类型、借用、所有权、来源 `from`、契约与只读 `Hash`/`Clone` 校验），随后由 `sema/hirReachability.zn` 在单态化前构建 HIR 调用与类型引用图并区分 `codegenLive`（`hir.reachable`）与 `semaLive`（`state.semaReachable`）：
 - 按需仅对可达调用与类型执行单态化、成员类型物化、析构/比较特化与 `dropEffects` 清理降级；保留函数指针、闭包、可达 `dyn Interface` 虚表、析构函数、导出符号、失败处理入口、静态初始化器与过滤后的测试入口；无入口库保留全部非内建与根包定义。
 - 不可达用户代码中的类型/借用/契约/效果（`@NoAlloc`/`@NoPanic`/`@NoBlock`/`@Pure`/`@Total`、接口 `@May` 上界、根包 `pub` API 摘要）、`Hash`/`Clone` 约束及 `async`/`BridgeC` 延后诊断仍完整保留；MIR 降级（`lowerHirToMir`）仅降级 `hir.reachable` 集合，随后做 CFG/调用验证与 `backend/reachability.zn` 收敛。
@@ -100,9 +104,11 @@
 泛型可调用约束会检查参数的访问方式，包括约束之间的转发。对于非 Copy 参数，只读回调和消费回调不可互换；Copy 值按值传递时，读取和移动等价。
 调用泛型回调时，消费形参要求显式移动具名非 Copy 值，拥有型临时值直接交给回调。只读回调借用临时值，由调用方销毁；可变参数的间接调用仍不支持。
 
-Dev 可执行文件在显式 `--jobs 2..32` 或全部非内建模块函数数达到阈值（`>= 128`，默认 8 组）时直接生成多个代码生成单元（`lowerHirSubsetToMir` + `emitLlvmUnitsToFiles`），已彻底移除外部 `llvm-split` 路径与工具依赖；所有常规可执行构建（非 `--jobs 1`、`--emit bin`、非自定义 `Handler`）均启用**包级独立编译**，将上游已编译包对象与根包单元（1 或 2..32 个）一并链接；`--jobs 1`、`--emit obj` 和 `--emit llvm-ir` 保持单模块用于确定性校验与双不动点自举。发射阶段仅预计算一次公共类型定义头，按脏单元复用单块 IR 缓冲流式直写 `.unit<u>.ll` 以降低峰值内存，并按各单元实际引用的 HIR 函数集合裁剪 `declare` 外部/跨单元声明。每个声明与泛型实例使用稳定身份（`DefId = PackageIdentity + ModulePath + DeclarationPath`、`InstanceId = DefId + ConcreteGenericArguments + SelectedImplementation`）哈希分配代码生成单元，内部符号（单态实例、drop glue、序列比较、命名闭包环境、static、vtable）同样基于稳定指纹命名，在文件前部新增函数不会引起跨单元大规模失效。链接按上游包拓扑序与根包单元号 `0..N-1` 排序。
+Dev 根包直接生成逻辑代码生成单元（CGU），不依赖 `llvm-split`。显式 `--jobs 1` 或请求单模块 `--emit obj` / `--emit llvm-ir` 时不走多单元发射。常规并行可执行构建可以分别编译上游包和根包，再按上游包拓扑序与根包单元号链接。发射器预计算类型定义，按脏单元的实际引用生成所需类型头与跨单元声明。声明和泛型实例依据稳定身份（`DefId`、`InstanceId`）分组；调度顺序不参与单元身份。具体分组规则见下文。
 
 ### 包级独立编译（`PackageArtifact`）、双域分离磁盘缓存与 `check`/`build` 互通
+
+文件和模块摘要从磁盘分片解码时，源码位置已统一为占位文件编号 0。载入缓存直接接收解码结果，不再复制所有声明、导入和泛型元数据；挂接到当前模块时仍重绑定实际文件编号。因此只改变会话内的数据所有权，不改变分片格式、失效判断或诊断位置。
 
 可搬迁安装目录与无需源码的模板消费契约见[可发布编译包目标设计](COMPILED_PACKAGES.md)。
 
@@ -139,7 +145,7 @@ lib/zeno/{core,runtime,alloc,std}/build/   # 内建库各包独立编译产物�
 ```
 
 - **包级独立编译、包内连续增量与多单元对象复用（`packageArtifactTypes.zn` + `cache/packageArtifact.zn` + `driver/packageBuild.zn`）**：
-  - 按严格无环包拓扑序自底向上独立编译闭合上游包（`core` → `runtime` → `alloc`/`std` → 本地/三方依赖包 → 根应用）。每个包产出二进制 `PackageArtifact`（与人工审阅的 `Zeno.api` 独立维护）；其中 `runtime` 是预编译接口包，从 runtime 接口 HIR 固化公开声明与效果上界但不产 `.zobj`，`std` 通过常规 `use runtime.*` 调用，后端从 runtime 接口 HIR 生成 LLVM `declare`，统一按 `ZENO_RUNTIME_DIR` 定位运行时目录，Dev/Windows 严格链接 `libzeno-runtime.a`，macOS/Linux Release ThinLTO 严格链接 `libzeno-runtime.bc` 以实现跨包内联（不做静默回退）。`PackageArtifact` 包含 8 个逻辑分节：`PublicInterface`、`TypeMetadata`（无 Arena 下标 `ModuleSummary`）、`LayoutMetadata`（目标固定尺寸/对齐/布局摘要）、`EffectSummary`（已验证函数推导效果与预编译实例）、`GenericTemplates`（按需泛型/常量模板索引）、`ImplIndex`（含析构与虚表符号）、`ObjectManifest`（全部单元 `.zobj` 键与定义符号清单）与 `DependencyFingerprint`（直接上游 `interfaceFingerprint`）。
+  - 按严格无环包拓扑序自底向上独立编译闭合上游包（`core` → `runtime` → `alloc`/`std` → 本地/三方依赖包 → 根应用）。每个包产出二进制 `PackageArtifact`（与人工审阅的 `Zeno.api` 独立维护）；其中 `runtime` 是预编译接口包，从 runtime 接口 HIR 固化公开声明与效果上界但不产 `.zobj`，`std` 通过常规 `use runtime.*` 调用，后端从 runtime 接口 HIR 生成 LLVM `declare`，安装版只从所选 SDK 的 `targets/<triple>/runtime/` 定位运行时；非安装版可通过 `ZENO_RUNTIME_DIR` 指定目录，Dev/Windows 严格链接 `libzeno-runtime.a`，macOS/Linux Release ThinLTO 严格链接 `libzeno-runtime.bc` 以实现跨包内联（不做静默回退）。`PackageArtifact` 包含 8 个逻辑分节：`PublicInterface`、`TypeMetadata`（无 Arena 下标 `ModuleSummary`）、`LayoutMetadata`（目标固定尺寸/对齐/布局摘要）、`EffectSummary`（已验证函数推导效果与预编译实例）、`GenericTemplates`（按需泛型/常量模板索引）、`ImplIndex`（含析构与虚表符号）、`ObjectManifest`（全部单元 `.zobj` 键与定义符号清单）与 `DependencyFingerprint`（直接上游 `interfaceFingerprint`）。
   - **包内连续多编辑增量与大包多单元 `.zobj` 拆分**：每个上游包在其自身缓存目录（`<pkg>/build/` 或回退/查询包目录）内持久化独立的 `file-index/`、`module-summaries/`、`query-index/`、`query-data/` 与 `dependency-index/`，每次修改都在上次分片的基础上按脏分片增量更新（`zeno check` 与 `zeno build` 均生效）。在 Dev 模式下（`jobs != 1`），具体非泛型函数数 `>= 128` 的上游包自动按规模划分为 `8 / 16 / 32 / 64 / 128` 个逻辑代码生成单元（与 `--jobs` 并发工作线程解耦，采用模块优先五层稳定分组；闭包去掉 `::closure#<n>` 段但保留 `<...>` 泛型后缀以保证与外层函数/单态实例落入同一单元），通过 `planDevCodegenUnits` + `materializeDirtyDevUnits` + `compilePackageUnitsToObjectCache` 仅对脏单元按需物化、生成 IR 并行编译 `.zobj`，其余干净单元零物化、零 `clang` 直接复用；单次编辑 1 个私有函数时仅重查 1 个函数并重编 1 个 `.zobj` 单元。
   - 下游包消费上游普通跨包调用时直接注入接口、布局与闭包包效果不动点，跳过上游源码读取、词法/语法分析与函数体检查；泛型实例化、非常量字面值求值与跨包内联按需解析对应模板文件。独立包产物中的非泛型函数/static/vtable 以 `hidden` 发射，单态化泛型实例/泛型 shim/闭包与异步 `.ctor` 以 `weak_odr hidden` 发射，确保兄弟包各自实例化同一泛型时链接期无重复符号冲突。
   - 每个包的 `checkKey` 仅依赖自身源码与直接上游的 `interfaceFingerprint`（排除上游私有非泛型函数体与对象键）。当上游依赖包仅修改私有实现且对外接口/布局/效果/泛型模板稳定时，仅增量重编该包受影响单元 `.zobj`，下游依赖包直接命中 `PackageArtifact`，根应用 `functions_checked = 0` 且 `objects_compiled = 0`，直接重链生成新二进制。
@@ -149,7 +155,7 @@ lib/zeno/{core,runtime,alloc,std}/build/   # 内建库各包独立编译产物�
 - **热冷分离分片查询系统与分桶反向依赖索引（`driver/queryEngine.zn` + `driver/queryStore.zn` + `driver/depStore.zn`）**：纯 Zeno 二进制实现（`ZQI2`/`ZQH2`/`ZQC2` + `ZDD2`/`ZDB2`/`ZDW2`），去除环境指纹中的 `cwd` 以支持跨工作树复用。冷查询数据（重型依赖表与泛型重放规格）仅对受影响候选或脏代码生成单元按需懒加载；热行预存 `unitFp` 与 `isConcrete` 供 `unitPlan.zn` 零冷读取直算单元指纹；发布时仅编码并写出脏分片，且对反向依赖索引按 `(ShardId, LocalSlot)` 稳定读端引用做 O(脏分片) 增量 delta 补丁，无变更时实现 0 字节写入早退。
 - **受影响依赖传播与 Tarjan SCC 早停**：增量验证从变更/删除模块出发沿分桶反向索引按需加载对应桶并做 O(受影响集合) BFS 传播，无关模块与无关函数零验证直接复用；支持注释无关、常量求值同值早停、新增未使用公开函数零无关失效、结构体布局传递展开，以及基于迭代 Tarjan 强连通分量的递归函数组不动点早停。
 - **逻辑代码生成单元解耦、模块优先稳定分组与单元极简 LLVM IR（`backend/codegenUnits.zn` + `llvm/runtimeAbi.zn` + `backend/layoutAbi.zn` + `driver/unitPlan.zn`）**：
-  - **逻辑 CGU 数量与并发数解耦**：`--jobs` 仅控制后端并行编译工作线程池大小（默认 8，上限 32）；逻辑 CGU 数量按当前根包（分离链接模式下仅计根包自有函数）规模自动扩展至 `16 / 32 / 64 / 128 / 256`（小工程 `< 128` 保留显式 `--jobs`）。
+  - **逻辑 CGU 数量与并发数**：`--jobs` 控制进程内构建调度器的工作线程数（默认 8、上限 32）。Dev 根包 `<128` 个自有函数时，显式并行度可决定单元数；从 128 个函数起通常按规模选择 16、32、64、128 或 256 个单元（首档显式并行度超过 16 时取该并行度）。例如，2,000 个自有函数的根包在 `--jobs 4` 和 `--jobs 8` 下都是 64 个单元。上游包和 Release ThinLTO 使用各自的分组规则。
   - **模块优先五层稳定分组**：小模块（`<= 16` 函数）与普通模块（`17..64` 函数）按 `<pkg>::<modulePath>` 稳定哈希保持模块内聚（编辑普通模块不再跨全工程懒解析无关文件）；大型模块（`> 64` 函数）内部拆分为 `ceil(N / 48)` 个稳定子单元以收敛大文件修改影响半径；泛型实例按稳定 `InstanceId` 分组；纯 `core`/`runtime`/`alloc`/`std` 项隔离在专属末尾单元（4..15 单元保留 1 个，16..63 保留 2 个，>=64 保留 4 个），修改业务代码绝不重编标准库 `.o`。
   - **单元级按需 LLVM IR 声明（`UnitDependencies`）**：多单元与独立包发射按单元维护实际依赖集合（`ReferencedFunctions`、`ReferencedTypes`、`ReferencedStatics`、`ReferencedVtables`、`RequiredDropGlue`、`RequiredRuntimeSymbols` 与内建辅助函数），预分桶 `unitMirFunctions` 与类型定义缓存，仅输出本单元实际引用的类型定义（传递闭包）、跨单元函数声明、静态变量外部声明、虚表外部声明、运行时符号声明与 `@.zeno.*` 内部辅助函数，将每单元扫描复杂度从 O(N_hir) 降至 O(|UnitDeps|)，单模块 `--emit llvm-ir` 路径保持不变以确保自举双不动点确定性。
 - **按单元对象复用与链接输入零变化跳过（`backend/link.zn` + `cache/snapshotStore.zn`）**：`probeUnitCacheKeys` 纯 Zeno 直探 `<buildRoot>/objects/<h2>/<key>.zobj`，仅对未命中的脏单元按需物化 HIR、按需实例化脏单元所需泛型实例、执行子集 MIR 降级；若全部对象均命中缓存且有序对象清单、链接参数、运行时与工具链摘要以及现有目标产物内容校验与 `links/out_<hash>.zout`（`ZLO1`）完全一致，则直接跳过对象恢复与最终 `clang` 链接（`objects=0 links=0`），否则由 `std.task.Executor`/`offload` 固定 worker 池并发恢复/编译并链接，成功后原子发布 `ZLN3` 链接计划与 `ZLO1` 输出回执。

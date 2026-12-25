@@ -23,6 +23,7 @@ example removePrefix {
 
 | 关注点 | 入口 |
 | --- | --- |
+| 编译器怎样工作 | [编译器架构：流水线、增量复用与并行调度](docs/COMPILER_ARCHITECTURE.md) |
 | 冻结范围和验收 | [设计决策](docs/DESIGN_AUDIT.md) · [测试计划](docs/TESTING.md) |
 | 代码风格和语法 | [语言规范](docs/SPEC.md) · [语法](docs/GRAMMAR.md) · [源码示例](examples) |
 | 编译器怎样证明程序性质 | [形式化验证总体设计](docs/FORMAL_VERIFICATION.md) · [现行契约与事实系统](docs/CONTRACTS.md) · [所有权与来源](docs/SAFETY.md) |
@@ -36,7 +37,7 @@ example removePrefix {
 
 | 目录 | 说明 |
 | --- | --- |
-| `compiler/` | 编译器源码（包名 `zeno`，63 个 `.zn` 文件），直出文本 LLVM IR 并调用 `clang` 链接 |
+| `compiler/` | 自举编译器（包名 `zeno`），按需将类型化程序降级为 MIR，发射文本 LLVM IR 并调用 clang 构建原生产物 |
 | `lib/zeno/runtime/` | 宿主运行时（内建包 `runtime`，含 `sys/` 适配层） |
 | `lib/zeno/` | 内建库分层（`core` / `runtime` / `alloc` / `std`） |
 | `tests/` | `tests/spec/` 规格测试集与 `tests/runtime/` 运行时 ABI 烟雾测试；各包同级 `tests/` 存放包级黑盒测试 |
@@ -69,7 +70,7 @@ out/host-sdk/bin/zeno-package --project path/to/myLib --dest vendor/myLib.zpkg
 # 全新环境无本地种子时，显式指定已有纯 Zeno 种子与运行时目录
 scripts/verify_bootstrap.sh --seed /path/to/zeno --seed-runtime-dir /path/to/runtime-dir --install-seed
 
-# 单独运行全量规格、包级测试与示例看板（89/89 = 100%）
+# 单独运行全量规格、包级测试与示例
 python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 ```
 

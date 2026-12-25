@@ -4,6 +4,8 @@
 
 ## 分层设计
 
+先读[编译器架构](../docs/COMPILER_ARCHITECTURE.md)：它用一次构建串起下面各层，并说明快照命中、包接口就绪、函数复用和对象链接分别发生在哪里。
+
 - **驱动与会话层**：解析命令行，通过进程内统一构建调度器（`scheduler.zn`）协同包级流水线并行（`InterfaceReady` / `ObjectReady`）、函数级并行语义检查、按工作量调度的流水线后端与编译会话，统一处理 `check`/`build`/`test`/`api` 等入口、输入快照、产物发布与增量更新。
 - **前端**：词法与语法分析构造扁平 AST（支持按需多模块并行懒解析）；模块与包解析建立依赖拓扑、可见性和符号表；语义分析通过只读冻结上下文与每函数轻量局部增量槽并行检查函数体（按 `DefId` 稳定序合并），负责类型推导、所有权与借用、返回来源、效果与契约、泛型单态化，并产出 HIR。
 - **中端与后端**：从 HIR 可达子集生成 MIR，计算批量 `mayBeSet`/`mustBeSet` Drop 数据流并执行 MIR 优化（DropFlag 静态化与压缩、CFG 简化与 RPO 压缩、大型聚合就地构造与 NRVO）；后端根据布局与 ABI 规则规划稳定代码生成单元并按估算工作量优先调度，对标量与借用指针直接发射近 SSA LLVM IR（大聚合 copy/zero 走 `llvm.memcpy`/`llvm.memset`），经有界生产者-消费者队列将 IR 发射与 `clang` 并发编译重叠执行（Dev `-O0` 链接 `libzeno-runtime.a`；Release `-O3` 在 macOS/Linux 启用并行 ThinLTO 并优先链接 `libzeno-runtime.bc`）、缓存对象并按稳定序链接。运行时声明由运行时接口生成，而不是手工复制的清单。
