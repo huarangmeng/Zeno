@@ -25,10 +25,12 @@
 
 ```sh
 zeno check <file.zn | dir> [--manifest <Zeno.toml>] [--diagnostic-format text|json] [--changed]
+zeno check <dir> --benchmark
 ```
 
 - 传入 `.zn` 文件时：将其视为单文件隔离模块（默认 hosted，自动挂接内建 `core`/`runtime`/`alloc`/`std`），不要求目录内存在 `Zeno.toml`。
 - 传入目录或 `--manifest` 时：按 [MANIFEST.md](MANIFEST.md) 与 [PACKAGE.md](PACKAGE.md) 加载包图，并在存在 `Zeno.api` 时执行一致性比对（不一致报 `E0312`）。
+- `--benchmark` 递归检查包内 `benchmark/**/*.zn` 和生产源码，不加载 `tests/`，不执行用户代码。基准模块使用 `[benchmark.dependencies]`，无需入口函数。
 
 ### 2.2 `zeno build`
 
@@ -60,7 +62,7 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 - `--affected` 当前可解析，但不为普通包测试计算受影响用例集合。日常按[测试范围](TESTING.md#标准库日常改动按行为选测)选用 `--filter` / `--exact`。
 - 传入单文件 `.zn` 时：执行该文件内的所有 `example` 块。
 - 传入包目录（或 `--manifest`）时：自动加载目标包 `src/` 中的 `example`（白盒单元测试），并递归发现与 `src/` 同级的 `tests/**/*.zn`（按独立黑盒测试包 `tests` 加载，仅可访问目标包 `pub` 接口，同目录内测试文件可通过 `use tests.<mod>` 复用辅助模块；`src/` 不能反向导入 `tests`）。不执行依赖包或无关内建包的 `example`。
-- 对 `freestanding` / 非 hosted 目标配置的库包（如 `lib/zeno/core`、`lib/zeno/alloc`），`zeno test` 自动以宿主 hosted + abort 模式构建并执行测试 harness，同时 `zeno check` / `zeno build` 仍严格遵守清单原目标配置。测试模式为合成的 `tests` 包注入隐式 `std` 依赖，因此黑盒测试可直接 `use std.test`；生产 `check`/`build` 不受影响。
+- 测试 harness 在宿主上执行；被测源码保留生产包的导入边界。黑盒测试使用 `[tests.dependencies]` 声明自己的依赖，例如导入 `std.test` 时声明 `std = "builtin"`（测试 `std` 包自身时除外）。
 - `--filter <pattern>` 按 `<modulePath>.<exampleName>` 子串过滤待执行的测试；`--exact` 改为匹配完整测试名。指定过滤器但零个测试匹配时报告诊断并以退出码 `1` 失败。测试顺序固定按 `(modulePath, exampleName)` 字典序。
 - `--list` 只运行到测试发现阶段，按稳定顺序每行输出一个完整测试名；不生成 LLVM IR、不调用 clang/链接器，退出码 `0`。
 - 测试 harness 是独立构建产物：缓存在 `<buildRoot>/test/<package>.harness[.exe]`，并配套记录顺序测试清单 `<harness>.tests`。快照回执覆盖清单、锁文件、`src/`、`tests/`、内建 `std.test`、编译器/工具链/运行时身份以及 `--filter`/`--exact` 选择。快照未变且 harness 校验通过时，直接执行缓存二进制（零解析/检查/代码生成/链接任务）；源码或选择变化时重新构建 harness。

@@ -59,7 +59,7 @@ use zeno.hir.{
 }
 use zeno.lowerMir.lowerHirSubsetToMirWithCache
 use zeno.manifest.{
-    Manifest, OomStrategy, PackageKind, PanicStack, PanicStrategy, TargetProfile, defaultManifest,
+    DependencySource, Manifest, OomStrategy, PackageKind, PanicStack, PanicStrategy, TargetProfile, defaultManifest,
     parseManifestFile,
 }
 use zeno.mir.{LlvmEmitOptions, MirPrelowerCache, defaultLlvmEmitOptions, defaultMirLowerOptions}
@@ -300,7 +300,7 @@ pub fun shouldUsePackageArtifacts(command: Text, options: CliOptions) -> Bool {
     if options.hasOverlay || options.hasEdits {
         return false
     }
-    if command == "check" || command == "api" {
+    if command == "check" || command == "check-benchmark" || command == "api" {
         return true
     }
     if command == "build" {
@@ -711,79 +711,83 @@ fun discoverPackageSourceFingerprint(packageName: Text, rootDir: Text) -> Option
     return Some(computePackageSourceHash(modPaths, srcHashes))
 }
 
+fun planBuiltin(name: Text, root: Text, installed: Text, mut plan: Vec<PlannedUpstreamPackage>,
+    mut visiting: Vec<String>, mut diagnostics: Vec<Diagnostic>) {
+    for i in 0..plan.len() {
+        if plan.at(i).name.view() == name { return }
+    }
+    for i in 0..visiting.len() {
+        if visiting.at(i).view() == name {
+            diagnostics.push(makeToolchainDiagnostic("cyclic SDK package dependencies"))
+            return
+        }
+    }
+    let dir = pathJoin(root, name)
+    var path = pathJoin(dir.view(), "Zeno.toml")
+    if installed.len() > 0 {
+        var file = String.from(name)
+        file.push(".zpkg")
+        path = pathJoin(pathJoin(pathJoin(installed, "packages").view(), file.view()).view(), "Zeno.toml")
+    }
+    var parsed = parseManifestFile(0, path.view())
+    if !parsed.hasManifest {
+        diagnostics.append(move parsed.diagnostics)
+        return
+    }
+    visiting.push(String.from(name))
+    var direct = Vec::<String>.withCapacity(parsed.manifest.dependencies.len())
+    var trans = Vec::<String>.withCapacity(4)
+    for i in 0..parsed.manifest.dependencies.len() {
+        let dep = parsed.manifest.dependencies.at(i)
+        let key = dep.key.view()
+        if dep.source != DependencySource.Builtin {
+            diagnostics.push(makeToolchainDiagnostic("SDK library requires a non-builtin package"))
+            break
+        }
+        planBuiltin(key, root, installed, mut plan, mut visiting, mut diagnostics)
+        direct.push(String.from(key))
+        pushUniqueString(mut trans, key)
+        for j in 0..plan.len() {
+            if plan.at(j).name.view() == key {
+                for k in 0..plan.at(j).transitiveDepNames.len() {
+                    pushUniqueString(mut trans, plan.at(j).transitiveDepNames.at(k).view())
+                }
+            }
+        }
+    }
+    let unused = visiting.removeAt(visiting.len() - 1)
+    plan.push(PlannedUpstreamPackage {
+        name: String.from(name), rootDir: move dir, isBuiltin: true, noObjects: name == "runtime",
+        directDepNames: move direct, transitiveDepNames: move trans,
+    })
+}
+
 fun buildUpstreamPlan(
     request: ResolveRequest,
     rootManifest: Manifest,
     builtinRoot: Text,
-    hasInstalledPackages: Bool,
+    installedTargetDir: Text,
+    mut diagnostics: Vec<Diagnostic>,
 ) -> Vec<PlannedUpstreamPackage> {
     var plan = Vec::<PlannedUpstreamPackage>.withCapacity(8)
     let rootName = rootManifest.package.name.view()
-    let hosted = rootManifest.target.profile == TargetProfile.Hosted
-    let coreDir = pathJoin(builtinRoot, "core")
-    let allocDir = pathJoin(builtinRoot, "alloc")
-    let stdDir = pathJoin(builtinRoot, "std")
-
-    if rootName != "core" && (hasInstalledPackages || pathIsDirectory(pathJoin(coreDir.view(), "src").view())) {
-        plan.push(PlannedUpstreamPackage {
-            name: String.from("core"),
-            rootDir: move coreDir,
-            isBuiltin: true,
-            noObjects: false,
-            directDepNames: Vec::<String>.withCapacity(0),
-            transitiveDepNames: Vec::<String>.withCapacity(0),
-        })
-    }
-    if rootName != "runtime" {
-        let runtimeDir = pathJoin(builtinRoot, "runtime")
-        if hasInstalledPackages || pathIsDirectory(pathJoin(runtimeDir.view(), "src").view()) {
-            var deps = Vec::<String>.withCapacity(1)
-            deps.push(String.from("core"))
-            var trans = Vec::<String>.withCapacity(1)
-            trans.push(String.from("core"))
-            plan.push(PlannedUpstreamPackage {
-                name: String.from("runtime"),
-                rootDir: move runtimeDir,
-                isBuiltin: true,
-                noObjects: true,
-                directDepNames: move deps,
-                transitiveDepNames: move trans,
-            })
+    let names: Array<Text, 4> = ["core", "runtime", "alloc", "std"]
+    var visiting = Vec::<String>.withCapacity(4)
+    for i in 0..names.len() {
+        let name = names[i]
+        if name == rootName { continue }
+        var needed = request.singleFile || name == "core"
+        if rootName == "core" || rootName == "alloc" || rootName == "runtime" || rootName == "std" {
+            for di in 0..rootManifest.dependencies.len() {
+                if rootManifest.dependencies.at(di).key.view() == name { needed = true }
+            }
+        } else {
+            // Prelude types and the host ABI can require SDK artifacts without exposing import roots.
+            needed = name != "std" || rootManifest.target.profile == TargetProfile.Hosted
         }
-    }
-    if rootName != "core" && rootName != "alloc" && rootName != "runtime" &&
-        (hasInstalledPackages || pathIsDirectory(pathJoin(allocDir.view(), "src").view())) {
-        var deps = Vec::<String>.withCapacity(1)
-        deps.push(String.from("core"))
-        var trans = Vec::<String>.withCapacity(1)
-        trans.push(String.from("core"))
-        plan.push(PlannedUpstreamPackage {
-            name: String.from("alloc"),
-            rootDir: move allocDir,
-            isBuiltin: true,
-            noObjects: false,
-            directDepNames: move deps,
-            transitiveDepNames: move trans,
-        })
-    }
-    if hosted && rootName != "core" && rootName != "alloc" && rootName != "runtime" &&
-        rootName != "std" && (hasInstalledPackages || pathIsDirectory(pathJoin(stdDir.view(), "src").view())) {
-        var deps = Vec::<String>.withCapacity(3)
-        deps.push(String.from("core"))
-        deps.push(String.from("alloc"))
-        deps.push(String.from("runtime"))
-        var trans = Vec::<String>.withCapacity(3)
-        trans.push(String.from("core"))
-        trans.push(String.from("alloc"))
-        trans.push(String.from("runtime"))
-        plan.push(PlannedUpstreamPackage {
-            name: String.from("std"),
-            rootDir: move stdDir,
-            isBuiltin: true,
-            noObjects: false,
-            directDepNames: move deps,
-            transitiveDepNames: move trans,
-        })
+        if needed {
+            planBuiltin(name, builtinRoot, installedTargetDir, mut plan, mut visiting, mut diagnostics)
+        }
     }
 
     if !request.singleFile && request.hasPackageGraph && request.packageGraph.packages.len() > 0 {
@@ -801,9 +805,10 @@ fun buildUpstreamPlan(
         }
         var order = Vec::<USize>.withCapacity(graph.packages.len())
         visitGraphNode(graph, rootIdx, mut visited, mut order)
+        if graph.hasUnitNode { visitGraphNode(graph, graph.unitNode, mut visited, mut order) }
         for oi in 0..order.len() {
             let idx = order.at(oi)
-            if idx == rootIdx || idx >= graph.packages.len() {
+            if idx == rootIdx || (graph.hasUnitNode && idx == graph.unitNode) || idx >= graph.packages.len() {
                 continue
             }
             let node = graph.packages.at(idx)
@@ -824,17 +829,10 @@ fun buildUpstreamPlan(
             }
             var direct = Vec::<String>.withCapacity(node.edges.len() + 3)
             var trans = Vec::<String>.withCapacity(plan.len())
-            // All non-builtin packages implicitly see all planned builtins (core/runtime/alloc, plus std when hosted).
-            for bi in 0..plan.len() {
-                if plan.at(bi).isBuiltin {
-                    pushUniqueString(mut direct, plan.at(bi).name.view())
-                    pushUniqueString(mut trans, plan.at(bi).name.view())
-                }
-            }
             for ei in 0..node.edges.len() {
                 let edge = node.edges.at(ei)
-                if edge.hasTarget && edge.target < graph.packages.len() && edge.target != idx {
-                    let depName = graph.packages.at(edge.target).name.view()
+                if edge.builtin || (edge.hasTarget && edge.target < graph.packages.len() && edge.target != idx) {
+                    let depName = edge.packageName.view()
                     pushUniqueString(mut direct, depName)
                     pushUniqueString(mut trans, depName)
                     // Pull transitive deps of `depName` already planned earlier in topological order.
@@ -2555,7 +2553,11 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
     if builtinRoot.len() == 0 || (!useInstalled && !pathIsDirectory(builtinRoot.view())) {
         return move result
     }
-    var plan = buildUpstreamPlan(request, rootManifest, builtinRoot.view(), useInstalled)
+    var plan = buildUpstreamPlan(request, rootManifest, builtinRoot.view(), if useInstalled { targetDir.view() } else { "" }, mut result.diagnostics)
+    if hasErrorDiagnostic(result.diagnostics) {
+        result.ok = false
+        return move result
+    }
     if !fullMode {
         var interfacePlan = Vec::<PlannedUpstreamPackage>.withCapacity(2)
         for pi in 0..plan.len() {

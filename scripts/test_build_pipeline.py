@@ -30,6 +30,64 @@ def run(args, expected=0, env=None):
     return proc
 
 
+def package_unit_dependencies(zeno, root):
+    """Exercise all three scopes using distinct package names and local aliases."""
+    pkg, helper = root / "subject", root / "helper"
+    for directory in (pkg / "src", pkg / "tests", pkg / "benchmark", helper / "src"):
+        directory.mkdir(parents=True)
+    owner = '[package]\nname = "subject"\nkind = "library"\n'
+    prod = '[dependencies]\ncore = "builtin"\n'
+    test = '[tests.dependencies]\nfixture = { path = "../helper" }\n'
+    bench = '[benchmark.dependencies]\ninputs = { path = "../helper" }\n'
+    manifest = pkg / "Zeno.toml"
+    manifest.write_text(owner + prod + test + bench)
+    (helper / "Zeno.toml").write_text('[package]\nname = "dataset"\nkind = "library"\n')
+    (helper / "src/data.zn").write_text('pub fun length() -> I32 { return 3 }\n')
+    src = pkg / "src/data.zn"
+    original = 'pub fun count() -> I32 { return 3 }\n'
+    src.write_text(original)
+    tests = pkg / "tests/data.zn"
+    tests.write_text('use subject.data.count\nuse fixture.data.length\nexample sizes { expect count() == length() }\n')
+    workload = pkg / "benchmark/size.zn"
+    workload.write_text('use inputs.data.length\npub fun size() -> I32 { return length() }\n')
+    (pkg / "benchmark/nested").mkdir()
+    (pkg / "benchmark/nested/read.zn").write_text('use benchmark.size.size\npub fun read() -> I32 { return size() }\n')
+    cache = ["--cache-dir", root / "cache"]
+
+    def check(args, error=None):
+        proc = run([zeno, *args, *cache], 1 if error else 0)
+        if error:
+            assert error in proc.stderr, proc
+
+    check(["test", pkg])
+    check(["check", pkg, "--benchmark"])
+    manifest.write_text(owner + prod + test + bench.replace("../helper", "../missing"))
+    check(["check", pkg])
+    check(["test", pkg])
+    check(["check", pkg, "--benchmark"], "dependency path does not exist")
+    manifest.write_text(owner + prod + test + bench)
+    for cmd, file, alias in ((["test", pkg], tests, "inputs"),
+                             (["check", pkg, "--benchmark"], workload, "fixture"),
+                             (["test", pkg], tests, "core"),
+                             (["test", pkg], src, "fixture"),
+                             (["check", pkg, "--benchmark"], src, "inputs")):
+        before = file.read_text()
+        file.write_text(f"use {alias}.data\n" + before)
+        check(cmd, f"unknown package or dependency '{alias}'")
+        file.write_text(before)
+    # Production consumers never follow an upstream library's development edges.
+    manifest.write_text(owner + prod + test.replace("../helper", "../missing") + bench)
+    consumer = root / "consumer"
+    (consumer / "src").mkdir(parents=True)
+    (consumer / "Zeno.toml").write_text('[package]\nname = "client"\n[dependencies]\nlib = { path = "../subject" }\n')
+    (consumer / "src/main.zn").write_text('use lib.data.count\npub fun main() -> I32 { return count() }\n')
+    check(["build", consumer, "-o", root / "client"])
+    stats = root / "warm.json"
+    manifest.write_text(owner + prod + test.replace("../helper", "../stillMissing") + bench)
+    check(["build", consumer, "-o", root / "client", "--stats-json", stats])
+    assert json.loads(stats.read_text())["cache_hit_kind"] == "build-hit", stats.read_text()
+
+
 def api_cases(zeno, root):
     pkg = root / "api"
     (pkg / "src").mkdir(parents=True)
@@ -724,6 +782,31 @@ def object_cache(zeno, root):
             raise AssertionError((entry, repaired))
         assert not run([dest]).stdout
     assert repaired_root == 3 and repaired_pkg == 3, (repaired_root, repaired_pkg)
+
+
+def incremental_ir_matches_clean(zeno, root):
+    """Object reuse must agree with a clean build when the reachable graph or layout changes."""
+    src = root / "main.zn"
+    for i, (fields, init, expr, expected) in enumerate((
+        ("x: I32", "x: 1", "s.x", 1),
+        ("x: I32", "x: 2", "s.x", 2),
+        ("x: I32", "x: 2", "inc(s.x)", 3),
+        ("x: I32", "x: 3", "ident::<I32>(inc(s.x))", 4),
+        ("pad: I64, x: I32", "pad: 0, x: 4", "ident::<I32>(inc(s.x))", 5),
+        ("pad: I64, x: I32", "pad: 0, x: 6", "s.x", 6),
+    )):
+        src.write_text("use std.io\nfun inc(x: I32) -> I32 { return x + 1 }\n"
+                       "fun ident<T>(x: T) -> T { return x }\n"
+                       f"struct S {{ {fields} }}\nfun main() {{\nlet s = S {{ {init} }}\n"
+                       f"let v = {expr}\nio.println(\"{{v}}\")\n}}\n")
+        manifests = []
+        for name in ("incremental", f"clean-{i}"):
+            dest, manifest = root / name, root / (name + ".ir")
+            run([zeno, "build", src, "--jobs", "4", "--cache-dir", root / (name + "-cache"),
+                 "--ir-manifest", manifest, "-o", dest])
+            assert run([dest]).stdout.strip() == str(expected)
+            manifests.append(manifest.read_bytes())
+        assert manifests[0] == manifests[1], f"incremental IR differs after edit {i}"
 
 
 def parse_check_counts(stderr):
@@ -2497,6 +2580,7 @@ def main():
         function_cache,
         check_build_bridge,
         object_cache,
+        incremental_ir_matches_clean,
         sharded_cache_corruption_isolation,
         cross_project_package_summaries_and_check_snapshot,
         cache_cli_status_and_prune,
@@ -2505,6 +2589,7 @@ def main():
         p3_telemetry_and_stats,
         p3_incremental_summaries_and_dep_index,
         early_build_snapshot,
+        package_unit_dependencies,
         builds,
         failure_handlers,
         api_cases,

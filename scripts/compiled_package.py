@@ -88,7 +88,7 @@ def publish(args, build):
                 manifest["dependencies"][alias] = {"path": os.path.relpath(outputs[target], out)}
             lines = []
             for table, values in manifest.items():
-                if table == "workspace":
+                if table in ("workspace", "tests", "benchmark"):
                     continue
                 lines.append(f"[{table}]")
                 lines.extend(f"{k} = {literal(v)}" for k, v in values.items())

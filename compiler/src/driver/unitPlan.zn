@@ -3,6 +3,9 @@
 //! object cache, and materializes only dirty codegen units on demand.
 
 use zeno.cache.codec.ImageSlice
+use std.time.Instant
+use std.env
+use zeno.driver.buildState.elapsed
 use zeno.sema.imageBindings.{ImageBindings, StringIndexTable}
 use core.char.{parseI64, parseU64}
 use zeno.backend.codegenUnits.{
@@ -10,7 +13,7 @@ use zeno.backend.codegenUnits.{
     codegenUnitForKey, computeModuleFnCounts, stripClosureSegments,
 }
 use zeno.backend.link.probeUnitCacheKeysWithDigests
-use zeno.cache.store.readObjectIrHash
+use zeno.cache.store.{VerifiedObject, readObjectIrHash}
 use zeno.cli.options.CliOptions
 use zeno.diag.Diagnostic
 use zeno.packageArtifactTypes.UpstreamLinkSummary
@@ -45,6 +48,16 @@ use zeno.sema.types.{
 use zeno.stableId.{Digest256, shortFingerprintText}
 
 const noIdx: USize = 18446744073709551615
+
+// Opt-in until the reduced rereads translate into an end-to-end edit-latency win.
+fun rootObjectRetentionBudget(options: CliOptions, isPkgMode: Bool) -> USize {
+    if isPkgMode || options.release || options.emitKind.view() != "bin" { return 0 }
+    match env.var("ZENO_EXPERIMENT_REUSE_OBJECTS") {
+        Some(v) => { if v.view() == "1" { return 16 * 1024 * 1024 } }
+        None => {}
+    }
+    return 0
+}
 
 // ============================================================================
 // Part 1: Canonical type string parser (inverse of hirCanonicalTypeText)
@@ -479,6 +492,8 @@ pub struct DevUnitPlan {
     pub unitContentHashes: Vec<String>
     pub hits: Vec<Bool>
     pub objectKeys: Vec<String>
+    pub verified: Vec<Option<VerifiedObject>>
+    pub verifiedBytes: USize
     pub dirtyUnitIds: Vec<USize>
     pub reachableNonGen: Vec<Bool>
     pub reachableInstSet: StringIndexTable
@@ -490,26 +505,26 @@ pub struct DevUnitPlan {
     pub reachableMask: Vec<Bool>
 }
 
-fun effectiveUnitLlvmSymbol(func: HirFunction) -> String {
+fun effectiveUnitLlvmSymbol(func: HirFunction) -> Text from func {
     if func.hasExportedSymbol && func.exportedSymbol.len() > 0 {
-        return String.from(func.exportedSymbol.view())
+        return func.exportedSymbol.view()
     }
     if func.llvmSymbol.len() > 0 {
-        return String.from(func.llvmSymbol.view())
+        return func.llvmSymbol.view()
     }
     if func.qualifiedName.len() > 0 {
-        return String.from(func.qualifiedName.view())
+        return func.qualifiedName.view()
     }
-    return String.from(func.name.view())
+    return func.name.view()
 }
 
 fun fnIsPrecompiledInUpstream(func: HirFunction, precompiledSymSet: StringIndexTable) -> Bool {
     let sym = effectiveUnitLlvmSymbol(func)
-    if sym.len() > 0 && precompiledSymSet.get(sym.view()) != noIdx {
+    if sym.len() > 0 && precompiledSymSet.get(sym) != noIdx {
         return true
     }
     if func.isAsync && sym.len() > 0 {
-        var ctor = String.from(sym.view())
+        var ctor = String.from(sym)
         ctor.push(".ctor")
         if precompiledSymSet.get(ctor.view()) != noIdx {
             return true
@@ -774,6 +789,7 @@ pub fun planDevCodegenUnitsWithDigests(
     precomputedClangDigest: Text,
 ) -> DevUnitPlan {
     let isPkgMode = packageEmitName.len() > 0
+    var stageStart = Instant.now()
     let moduleFnCounts = computeModuleFnCounts(state.hir)
     let stableCount = state.bodyReuse.len()
     let totalFns = state.hir.functions.len()
@@ -817,6 +833,8 @@ pub fun planDevCodegenUnitsWithDigests(
         }
     }
 
+    elapsed(options, "unit-index", stageStart)
+    stageStart = Instant.now()
     // 2. Reachability BFS matching backend/reachability.zn roots, traversing both
     // live FnMeta edges and restored HotBodyRow/HotInstanceRow edges.
     var reachableNonGen = Vec::<Bool>.withCapacity(stableCount)
@@ -837,12 +855,13 @@ pub fun planDevCodegenUnitsWithDigests(
     for fi in 0..stableCount {
         let fnId = U32.truncate(fi as U64)
         let f = state.hir.function(fnId)
-        if f.isExample || isGenericTemplateFn(state, fnId) || f.isInterfaceMethod {
+        if f.isExample || f.isInterfaceMethod {
             continue
         }
         if isPkgMode {
             if f.moduleId < package.modules.len() &&
-                package.modules.at(f.moduleId).packageName.view() == packageEmitName {
+                package.modules.at(f.moduleId).packageName.view() == packageEmitName &&
+                !isGenericTemplateFn(state, fnId) {
                 enqueueNonGen(fnId, stableCount, mut reachableNonGen, mut fnQueue)
             }
             continue
@@ -858,13 +877,14 @@ pub fun planDevCodegenUnitsWithDigests(
                     keep = false
                 }
             }
-            if keep {
+            if keep && !isGenericTemplateFn(state, fnId) {
                 enqueueNonGen(fnId, stableCount, mut reachableNonGen, mut fnQueue)
             }
             continue
         }
-        if f.hasExportedSymbol ||
-            (f.isDestroy && (!hasHirReachable || state.hir.reachable.at(fi))) {
+        if (f.hasExportedSymbol ||
+            (f.isDestroy && (!hasHirReachable || state.hir.reachable.at(fi)))) &&
+            !isGenericTemplateFn(state, fnId) {
             enqueueNonGen(fnId, stableCount, mut reachableNonGen, mut fnQueue)
         }
     }
@@ -1045,9 +1065,11 @@ pub fun planDevCodegenUnitsWithDigests(
             }
         }
         while instCursor < reachableInstIds.len() {
-            let instIdText = String.from(reachableInstIds.at(instCursor).view())
+            let liveQ = liveMonoByInstId.get(reachableInstIds.at(instCursor).view())
+            let cachedIdx = if liveQ == noIdx {
+                session.cachedInstIndex.get(reachableInstIds.at(instCursor).view())
+            } else { noIdx }
             instCursor += 1
-            let liveQ = liveMonoByInstId.get(instIdText.view())
             if liveQ != noIdx {
                 if session.ensureInstanceSummaryForMono(state, package, stableCount, liveQ) {
                     match session.monoSummaries.at(liveQ) {
@@ -1068,7 +1090,6 @@ pub fun planDevCodegenUnitsWithDigests(
                 }
                 continue
             }
-            let cachedIdx = session.cachedInstIndex.get(instIdText.view())
             if cachedIdx != noIdx && cachedIdx < session.cachedInstValid.len() && session.cachedInstValid.at(cachedIdx) {
                 let row = session.hotInsts.at(cachedIdx)
                 for c in 0..row.calledDefIds.len() {
@@ -1086,6 +1107,8 @@ pub fun planDevCodegenUnitsWithDigests(
 
     // 3. Assign every reachable item to its stable unit and consume unified summaries.
     var unitEntries = Vec::<Vec<String>>.withCapacity(unitCount)
+    elapsed(options, "unit-reachability", stageStart)
+    stageStart = Instant.now()
     for _ in 0..unitCount {
         unitEntries.push(Vec::<String>.withCapacity(64))
     }
@@ -1353,6 +1376,8 @@ pub fun planDevCodegenUnitsWithDigests(
     }
 
     // 5. Compute deterministic unitContentHashes[0..unitCount-1].
+    elapsed(options, "unit-members", stageStart)
+    stageStart = Instant.now()
     var panicDesc = String.empty()
     if state.hir.panicHandler != noHirFn && (state.hir.panicHandler as USize) < state.hir.functions.len() {
         let pf = state.hir.function(state.hir.panicHandler)
@@ -1398,6 +1423,8 @@ pub fun planDevCodegenUnitsWithDigests(
     }
 
     // 6. Probe objects-v1 for each unit content hash.
+    elapsed(options, "unit-hash", stageStart)
+    stageStart = Instant.now()
     var probe = probeUnitCacheKeysWithDigests(
         options,
         cache,
@@ -1406,6 +1433,7 @@ pub fun planDevCodegenUnitsWithDigests(
         unitContentHashes,
         precomputedCompilerDigest,
         precomputedClangDigest,
+        rootObjectRetentionBudget(options, isPkgMode),
     )
     let forceManifestOnly = options.emitKind.view() == "ir-manifest"
     let needIrHashes = forceManifestOnly || options.hasIrManifest
@@ -1433,6 +1461,7 @@ pub fun planDevCodegenUnitsWithDigests(
         })
     }
 
+    elapsed(options, "unit-probe", stageStart)
     return DevUnitPlan {
         unitCount: unitCount,
         packageEmitName: String.from(packageEmitName),
@@ -1447,6 +1476,8 @@ pub fun planDevCodegenUnitsWithDigests(
         unitContentHashes: move unitContentHashes,
         hits: move probe.hits,
         objectKeys: move probe.objectKeys,
+        verified: move probe.verified,
+        verifiedBytes: probe.verifiedBytes,
         dirtyUnitIds: move dirtyUnitIds,
         reachableNonGen: move reachableNonGen,
         reachableInstSet: move reachableInstSet,

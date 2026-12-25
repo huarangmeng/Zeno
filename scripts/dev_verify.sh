@@ -294,21 +294,22 @@ fi
 echo "Zeno 快速自验证"
 echo "  seed:        $SEED_BIN"
 echo "  runtime dir: $SEED_RUNTIME_DIR"
+prepare_seed_sources "$SEED_BIN"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
     echo "==> [L0] check $COMPILER_ARG"
-    (cd "$ROOT" && "$SEED_BIN" check "$COMPILER_ARG")
+    (cd "$ROOT" && "$SEED_PROD_BIN" check "$SEED_PROD_COMPILER")
     echo "PASS: check $COMPILER_ARG 通过"
     exit 0
 fi
 
-BUILD_ARGS=("build" "$COMPILER_ARG" "-o" "$OUT_BIN")
+BUILD_ARGS=("build" "$SEED_PROD_COMPILER" "-o" "$OUT_BIN")
 if [[ "$RELEASE_MODE" -eq 1 ]]; then
     BUILD_ARGS+=("--release")
 fi
 
 echo "==> [L1] 单趟构建 $COMPILER_ARG -> $OUT_BIN"
-(cd "$ROOT" && ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" "$SEED_BIN" "${BUILD_ARGS[@]}")
+(cd "$ROOT" && ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" "$SEED_PROD_BIN" "${BUILD_ARGS[@]}")
 
 ACTIVE_RT_DIR="$SEED_RUNTIME_DIR"
 if [[ "$WITH_RUNTIME" -eq 1 ]]; then

@@ -25,6 +25,7 @@ use zeno.backend.link.{
     verifyLinkOutputMatchesForSkip,
 }
 use zeno.cache.store.{
+    VerifiedObject,
     canonicalPathOrRaw, packageArtifactDir, readObjectIrHash, writeObjectIrHash,
 }
 use zeno.cli.options.{CliOptions, appendDiagnostics, ensureParentDirectory}
@@ -187,7 +188,9 @@ pub fun emitUnitsManifestOnly(
 }
 
 struct PipelineUnitJob {
+    verified: Option<VerifiedObject>
     unitId: USize
+    readyNs: U64
     key: String
     irPath: String
     objPath: String
@@ -224,7 +227,17 @@ fun failedOverlappedOutcome(move diags: Vec<Diagnostic>, llvmNs: U64) -> Overlap
     }
 }
 
+fun stageVerifiedUnit(obj: VerifiedObject, path: Text) -> UnitCompileOutcome {
+    let ok = obj.restore(path) > 0
+    return UnitCompileOutcome {
+        ok: ok, restored: ok,
+        error: if ok { String.empty() } else { String.from("cannot stage verified object") },
+        cacheRead: 0, cacheWrite: 0, compileMicros: 0,
+    }
+}
+
 fun runClangConsumerLoop(
+    origin: Instant,
     queue: BoundedQueue<PipelineUnitJob>,
     clangPath: Text,
     cacheDir: Text,
@@ -244,15 +257,26 @@ fun runClangConsumerLoop(
                     }
                     continue
                 }
-                let outcome = compileUnitJob(
-                    clangPath,
-                    cacheDir,
-                    job.key.view(),
-                    job.irPath.view(),
-                    job.objPath.view(),
-                    job.hit,
-                    compileFlags.clone(),
-                )
+                let startNs = if job.readyNs > 0 { origin.elapsed().nanos } else { 0 }
+                let outcome = match job.verified {
+                    Some(obj) => stageVerifiedUnit(obj, job.objPath.view())
+                    None => compileUnitJob(
+                        clangPath, cacheDir, job.key.view(), job.irPath.view(),
+                        job.objPath.view(), job.hit, compileFlags.clone(),
+                    )
+                }
+                if job.readyNs > 0 {
+                    let endNs = origin.elapsed().nanos
+                    var line = String.from("zeno root-unit id=")
+                    line.pushFormat(job.unitId)
+                    line.push(" ready_ns=")
+                    line.pushFormat(job.readyNs)
+                    line.push(" start_ns=")
+                    line.pushFormat(startNs)
+                    line.push(" end_ns=")
+                    line.pushFormat(endNs)
+                    eprintln(line.view())
+                }
                 if job.removeIr && job.irPath.len() > 0 {
                     let _ = removeFile(job.irPath.view())
                 }
@@ -299,7 +323,11 @@ async fun runProducerConsumerCodegen(
     includeHits: Bool,
     workerCount: USize,
     queueCapacity: USize,
+    traceUnits: Bool,
+    move probedObjects: Vec<Option<VerifiedObject>>,
 ) -> Result<AsyncPipelineOutput, TaskError> {
+    var verified = move probedObjects
+    let origin = Instant.now()
     let totalUnits = objectKeys.len()
     var initialOutcomes = Vec::<Option<UnitCompileOutcome>>.withCapacity(totalUnits)
     var initialMicros = Vec::<U64>.withCapacity(totalUnits)
@@ -327,8 +355,9 @@ async fun runProducerConsumerCodegen(
         let flagsCopy = compileFlags.clone()
         let abortCopy = aborted.clone()
         let resCopy = results.clone()
-        let task = offload(|| [move qCons, move clangCopy, move cacheCopy, move flagsCopy, move abortCopy, move resCopy] {
+        let task = offload(|| [origin, move qCons, move clangCopy, move cacheCopy, move flagsCopy, move abortCopy, move resCopy] {
             runClangConsumerLoop(
+                origin,
                 qCons,
                 clangCopy.view(),
                 cacheCopy.view(),
@@ -388,6 +417,8 @@ async fun runProducerConsumerCodegen(
                 }
                 let pushed = queue.push(PipelineUnitJob {
                     unitId: uid,
+                    readyNs: if traceUnits { origin.elapsed().nanos } else { 0 },
+                    verified: None,
                     key: String.from(objectKeys.at(uid).view()),
                     irPath: move irPath,
                     objPath: move objPath,
@@ -420,6 +451,8 @@ async fun runProducerConsumerCodegen(
                 let objPath = pathJoin(tempDir.view(), objName.view())
                 let pushed = queue.push(PipelineUnitJob {
                     unitId: uid,
+                    readyNs: 0,
+                    verified: if uid < verified.len() { verified.replaceAt(uid, None) } else { None },
                     key: String.from(objectKeys.at(uid).view()),
                     irPath: String.empty(),
                     objPath: move objPath,
@@ -531,6 +564,7 @@ pub fun runOverlappedUnitCodegen(
     objectKeys: Vec<String>,
     extraUpstreamObjectStoreDirs: Vec<String>,
     extraUpstreamObjectKeys: Vec<String>,
+    move verified: Vec<Option<VerifiedObject>>,
 ) -> StagedOverlappedUnits {
     var diagnostics = Vec::<Diagnostic>.withCapacity(4)
     let count = objectKeys.len()
@@ -651,6 +685,8 @@ pub fun runOverlappedUnitCodegen(
         true,
         workers,
         scheduler.maxQueuedIr,
+        options.timings,
+        move verified,
     ))
     let wallNs = wallStart.elapsed().nanos
 
@@ -805,6 +841,7 @@ pub fun runOverlappedUnitsAndLink(
     objectKeys: Vec<String>,
     extraUpstreamObjectStoreDirs: Vec<String>,
     extraUpstreamObjectKeys: Vec<String>,
+    move verified: Vec<Option<VerifiedObject>>,
 ) -> OverlappedPipelineOutcome {
     var diagnostics = Vec::<Diagnostic>.withCapacity(4)
     let count = objectKeys.len()
@@ -907,6 +944,7 @@ pub fun runOverlappedUnitsAndLink(
         objectKeys,
         extraUpstreamObjectStoreDirs,
         extraUpstreamObjectKeys,
+        move verified,
     )
     return finishStagedOverlappedLink(options, buildRoot, receipt, clangPath, move staged)
 }
@@ -1107,6 +1145,8 @@ pub fun compilePackageUnitsOverlapped(
         false,
         workers,
         scheduler.maxQueuedIr,
+        false,
+        Vec::<Option<VerifiedObject>>.empty(),
     ))
     let wallNs = wallStart.elapsed().nanos
 

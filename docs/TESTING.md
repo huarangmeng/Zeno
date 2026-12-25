@@ -48,7 +48,8 @@ ZENO_RUNTIME_DIR="$PWD/out/unit-runtime" out/dev/zeno test lib/zeno/runtime --fi
 | 位置 | 用途 | 约定 |
 | --- | --- | --- |
 | `<pkg>/src/**/*.zn` 的 `example` | 白盒单元测试：私有函数、内部不变量 | 保持少量、就近放置；`core`/`alloc` 等 freestanding 源码只使用内建 `expect`，不导入 `std.test`；生产构建与链接不包含 `example` |
-| `<pkg>/tests/**/*.zn` | 黑盒单元测试（默认位置） | `zeno test <pkg>` 自动发现为独立 `tests` 包，仅可访问目标包 `pub` 接口；一个测试模块一个文件；同目录内可通过 `use tests.<mod>` 复用辅助模块；文件必须为合法小驼峰；测试模式自动提供 `std.test` |
+| `<pkg>/tests/**/*.zn` | 黑盒单元测试（默认位置） | `zeno test <pkg>` 自动发现为独立 `tests` 包，仅可访问目标包 `pub` 接口；同目录可通过 `use tests.<mod>` 复用辅助模块；外部包放在 `[tests.dependencies]` |
+| `<pkg>/benchmark/**/*.zn` | 黑盒基准模块 | `zeno check <pkg> --benchmark` 单独检查；可导入被测包、同单元模块和 `[benchmark.dependencies]` 中的包；不参与普通构建或测试 |
 | `<pkg>/tests/fixtures/*` | 静态数据夹具 | 仅 `.zn` 会被当作测试模块加载；数据文件使用其他扩展名 |
 | `tests/spec/**` | 语言、诊断、工具链契约 | 由 `scripts/run_spec_tests.py` 驱动，不是包内单元测试 |
 | `tests/runtime`、`tests/ffi` | 运行时 ABI 与 C 互操作烟雾测试 | 由 `run_smoke.sh` 驱动，保持独立 |

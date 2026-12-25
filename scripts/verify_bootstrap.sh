@@ -427,17 +427,18 @@ echo "  mode:         $MODE_LABEL"
 echo "  jobs:         $SPEC_JOBS"
 
 BOOT_T0="$SECONDS"
+prepare_seed_sources "$SEED_ABS"
 
 build_zeno1_with_rt0() {
     (
         cd "$ROOT"
-        "$SEED_ABS" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$RT0_LL"
+        "$SEED_PROD_BIN" build "$SEED_PROD_RUNTIME" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$RT0_LL"
         compile_ir_to_archive "$RT0_LL" "$RT0_OBJ" "$RT0_LIB" "$RT0_BC"
         if [[ "$RELEASE_MODE" -eq 1 ]]; then
             ZENO_RUNTIME_DIR="$RT0_DIR" \
-                "$SEED_ABS" build "$COMPILER_ARG" --release --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
+                "$SEED_PROD_BIN" build "$SEED_PROD_COMPILER" --release --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
         else
-            "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP1_LL"
+            "$SEED_PROD_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP1_LL"
             compile_ir_to_bin "$COMP1_LL" "$RT0_LIB" "$RT0_BC" "$ZENO1_BIN"
         fi
     )
@@ -451,10 +452,10 @@ if ! (
     cd "$ROOT"
     if [[ -n "$SEED_RUNTIME_DIR" ]]; then
         ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" \
-            "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+            "$SEED_PROD_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
             --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
     else
-        "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+        "$SEED_PROD_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
             --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
     fi
 ); then
@@ -674,6 +675,14 @@ if [[ "$STAGE6_FAIL" -ne 0 ]]; then
     done
     echo "FAIL: 阶段 6 失败项: ${STAGE6_FAILED_SUITES[*]}" >&2
     exit 1
+fi
+# The full bootstrap checks cross-generation determinism above. Also check the
+# different invariant that edits to this compiler reproduce a clean Dev build.
+if [[ "$SINGLE_GEN" -eq 0 && "$COMPILER_ARG" == "compiler" ]]; then
+    echo "==> 大工程增量与干净 Dev 构建 IR 清单对照"
+    (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
+        "$PYTHON_BIN" "$SCRIPT_DIR/test_compiler_incremental_ir.py" \
+        --compiler "$ZENO2_BIN" --project "$ROOT/compiler")
 fi
 BOOT_T6="$SECONDS"
 
