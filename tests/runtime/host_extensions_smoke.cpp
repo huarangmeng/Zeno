@@ -309,6 +309,17 @@ void thread_body(void *raw) noexcept {
   assert(context->seen_inside == context->thread_value);
 }
 
+struct BarrierContext {
+  zeno_runtime_barrier *barrier;
+  int32_t serial;
+};
+
+void barrier_thread_body(void *raw) noexcept {
+  auto *context = static_cast<BarrierContext *>(raw);
+  assert(zeno_runtime_barrier_wait(context->barrier, &context->serial) ==
+         ZENO_RUNTIME_SYNC_OK);
+}
+
 void testThreadAndSync() {
   uint64_t identity = 0;
   assert(zeno_runtime_thread_current_id(&identity) == ZENO_RUNTIME_THREAD_OK);
@@ -359,6 +370,19 @@ void testThreadAndSync() {
   assert(zeno_runtime_barrier_wait(barrier, &serial) == ZENO_RUNTIME_SYNC_OK);
   assert(serial == 1);
   assert(zeno_runtime_barrier_destroy(barrier) == ZENO_RUNTIME_SYNC_OK);
+
+  zeno_runtime_barrier *pair_barrier = nullptr;
+  assert(zeno_runtime_barrier_create(&pair_barrier, 2) == ZENO_RUNTIME_SYNC_OK);
+  BarrierContext barrier_ctx{pair_barrier, -1};
+  zeno_runtime_thread *barrier_thread = nullptr;
+  assert(zeno_runtime_thread_spawn(&barrier_thread_body, &barrier_ctx, &barrier_thread) ==
+         ZENO_RUNTIME_THREAD_OK);
+  int32_t main_serial = -1;
+  assert(zeno_runtime_barrier_wait(pair_barrier, &main_serial) == ZENO_RUNTIME_SYNC_OK);
+  assert(zeno_runtime_thread_join(barrier_thread) == ZENO_RUNTIME_THREAD_OK);
+  assert((main_serial == 1 && barrier_ctx.serial == 0) ||
+         (main_serial == 0 && barrier_ctx.serial == 1));
+  assert(zeno_runtime_barrier_destroy(pair_barrier) == ZENO_RUNTIME_SYNC_OK);
 }
 
 #ifndef _WIN32

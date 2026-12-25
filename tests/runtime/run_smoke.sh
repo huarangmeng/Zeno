@@ -20,9 +20,10 @@ trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 ulimit -c 0 2>/dev/null || true
 
 echo "==> 检查纯 Zeno 运行时符号导出 (runtime.<mod>.<name>)"
-SYMBOLS="$(nm -g --defined-only "$RUNTIME_LIB" | awk '{print $NF}' | sed 's/^_//' | sort -u)"
+SYMBOLS_FILE="$BUILD_DIR/symbols.txt"
+nm -g --defined-only "$RUNTIME_LIB" | tr -d '\r' | awk '{print $NF}' | sed 's/^_//' | sort -u > "$SYMBOLS_FILE"
 
-if printf '%s\n' "$SYMBOLS" | grep -q '^zeno_'; then
+if grep -q '^zeno_' "$SYMBOLS_FILE"; then
     echo "错误: 运行时静态库中残留 zeno_* 旧符号" >&2
     exit 1
 fi
@@ -179,7 +180,7 @@ EXPECTED_SYMBOLS=(
 )
 
 for symbol in "${EXPECTED_SYMBOLS[@]}"; do
-    if ! printf '%s\n' "$SYMBOLS" | grep -qx "$symbol"; then
+    if ! grep -Fqx "$symbol" "$SYMBOLS_FILE"; then
         echo "错误: 运行时缺少导出符号: $symbol" >&2
         exit 1
     fi

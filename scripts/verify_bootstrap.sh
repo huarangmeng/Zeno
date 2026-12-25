@@ -153,7 +153,7 @@ check_zero_cpp_linkage() {
     fi
     echo "==> 检查 $label 零 C++ 依赖:"
     printf '%s\n' "$libs"
-    if printf '%s\n' "$libs" | grep -Eq 'libc\+\+|libstdc\+\+'; then
+    if grep -Eq 'libc\+\+|libstdc\+\+' <<<"$libs"; then
         echo "FAIL: $label 仍链接了 C++ 运行时库！" >&2
         exit 1
     fi
@@ -495,6 +495,7 @@ PID_PIPE=$!
 
 STAGE6_FAIL=0
 STAGE6_FAILED_SUITES=()
+STAGE6_FAILED_LOGS=()
 wait_suite() {
     local pid="$1"
     local title="$2"
@@ -507,6 +508,7 @@ wait_suite() {
         echo "FAIL: $title (exit $rc)" >&2
         STAGE6_FAIL=1
         STAGE6_FAILED_SUITES+=("$title (exit $rc)")
+        STAGE6_FAILED_LOGS+=("$title::$logfile")
     fi
 }
 wait_suite "$PID_RT" "纯 Zeno 运行时符号校验与烟雾测试" "$LOGS_DIR/runtime_smoke.log"
@@ -514,6 +516,12 @@ wait_suite "$PID_FFI" "C FFI 烟雾测试" "$LOGS_DIR/ffi_smoke.log"
 wait_suite "$PID_CTEST" "编译器自身单元测试 (zeno test $COMPILER_ARG)" "$LOGS_DIR/compiler_test.log"
 wait_suite "$PID_PIPE" "真实增量、构建复用与公开摘要回归" "$LOGS_DIR/pipeline.log"
 if [[ "$STAGE6_FAIL" -ne 0 ]]; then
+    for entry in "${STAGE6_FAILED_LOGS[@]}"; do
+        failed_title="${entry%%::*}"
+        failed_log="${entry#*::}"
+        echo "----- 失败日志尾部: $failed_title -----" >&2
+        tail -n 40 "$failed_log" >&2 || true
+    done
     echo "FAIL: 阶段 6 失败项: ${STAGE6_FAILED_SUITES[*]}" >&2
     exit 1
 fi
