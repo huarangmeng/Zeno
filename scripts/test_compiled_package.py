@@ -23,6 +23,9 @@ def verify(exe):
         write(src / "kit", "kit", "library", 'leaf = { path = "../leaf" }',
               "use leaf.lib.number\nfun helper() -> I32 { return number() +% 1 }\n"
               "pub fun pair<T>(x: T) -> (T, I32) { return (move x, helper()) }\n")
+        with (src / "kit/Zeno.toml").open("a") as manifest:
+            manifest.write('[tests.dependencies]\nfixture = { path = "../testOnly" }\n'
+                           '[benchmark.dependencies]\ninputs = { path = "../benchmarkOnly" }\n')
         (src / "kit/src/project.zn").write_text(
             'use std.io\nfun first() -> I32 { io.println("first")\nreturn 1 }\n'
             'fun second() -> I32 { io.println("second")\nreturn 2 }\n'
@@ -40,6 +43,8 @@ def verify(exe):
         command = ([launcher] if launcher.is_file() else
                    [sys.executable, Path(__file__).with_name("toolchain_sdk.py"), "package", "--compiler", exe])
         subprocess.run([*command, "--project", src / "kit", "--dest", published], check=True)
+        published_manifest = (published / "Zeno.toml").read_text()
+        assert "testOnly" not in published_manifest and "benchmarkOnly" not in published_manifest
         app = root / "user"
         write(app, "consumer", "application", 'kit = { path = "vendor/kit.zpkg" }',
               "use kit.lib.pair\nuse kit.project.{choose, counted}\nuse std.io\nstruct Fruit { n: I32 }\n"
