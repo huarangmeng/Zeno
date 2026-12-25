@@ -3,12 +3,13 @@
 // ============================================================================
 
 use core.hash.Wyhash64
+use zeno.arena.SsaScratch
 use zeno.backend.layoutTable.LayoutTable
 use zeno.diag.Diagnostic
-use zeno.hir.{HirFnId, HirModule, HirPrimitiveKind, HirTypeId, noHirDecl, noHirFn, noHirType}
+use zeno.hir.{HirDeclId, HirFnId, HirModule, HirPrimitiveKind, HirTypeId, noHirDecl, noHirFn, noHirType}
 use zeno.mir.{
     LlvmEmitOptions, MirBlockId, MirFnId, MirFunction, MirLocalId, MirModule, MirPlace,
-    MirProjection, MirTerminatorKind, noMirBlock, noMirFn, noMirLocal,
+    MirTerminatorKind, noMirBlock, noMirFn, noMirLocal,
 }
 
 pub const noStringIndex: USize = 18446744073709551615
@@ -101,13 +102,14 @@ pub struct LlvmEmitter {
     pub emittedStaticSymbols: Vec<String>
     pub definedExportIndex: Vec<USize>
     pub unitReferencedFns: Vec<Bool>
-    pub unitReferencedFnList: Vec<HirFnId>
+    pub unitReferencedFnList: Vec<USize>
     pub unitReferencedStatics: Vec<Bool>
     pub unitReferencedStaticList: Vec<USize>
     pub unitReferencedVtables: Vec<Bool>
     pub unitReferencedVtableList: Vec<USize>
     pub unitUsesEntryArgs: Bool
     pub staticDeclIds: Vec<USize>
+    pub cachedStaticInitTokens: Vec<String>
     pub vtableImplIds: Vec<USize>
     pub unitMirFunctions: Vec<Vec<MirFnId>>
     pub cachedArrayTypeDefs: Vec<String>
@@ -129,6 +131,7 @@ pub struct LlvmEmitter {
     pub tempCounter: USize
     pub splitCounter: USize
     pub state: EmittedFunctionState
+    pub ssaScratch: SsaScratch
 }
 
 pub fun hexUpperChar(value: U32) -> Char {
@@ -248,42 +251,6 @@ pub fun isIntegerPrimitive(primitive: HirPrimitiveKind) -> Bool {
     return false
 }
 
-pub fun clonePlace(source: MirPlace) -> MirPlace {
-    var projections = Vec::<MirProjection>.withCapacity(source.projections.len())
-    for i in 0..source.projections.len() {
-        let item = source.projections.at(i)
-        projections.push(MirProjection {
-            kind: item.kind,
-            fieldIndex: item.fieldIndex,
-            typeId: item.typeId,
-            indexLocal: item.indexLocal,
-            constOffset: item.constOffset,
-            variantDecl: item.variantDecl,
-            variantIndex: item.variantIndex,
-        })
-    }
-    return MirPlace {
-        span: source.span,
-        local: source.local,
-        projections: move projections,
-        access: source.access,
-    }
-}
-
-pub fun projectFieldPlace(source: MirPlace, fieldIndex: USize, typeId: HirTypeId) -> MirPlace {
-    var out = clonePlace(source)
-    out.projections.push(MirProjection {
-        kind: .Field,
-        fieldIndex: fieldIndex,
-        typeId: typeId,
-        indexLocal: noMirLocal,
-        constOffset: 0,
-        variantDecl: noHirDecl,
-        variantIndex: 0,
-    })
-    return move out
-}
-
 impl LlvmEmitter {
     // Async functions without an await point can run synchronously and return
     // an already-completed future, avoiding coroutine frame allocation entirely.
@@ -299,8 +266,8 @@ impl LlvmEmitter {
             }
         }
         if (self.isSeparateMode() || self.options.unitCount > 1) &&
-            hirFnId != noHirFn && hirFnId < self.hir.functions.len() {
-            let func = self.hir.functions.at(hirFnId)
+            hirFnId != noHirFn && (hirFnId as USize) < self.hir.functions.len() {
+            let func = self.hir.functions.at(hirFnId as USize)
             if func.isAsync && func.hasBody && !func.isExtern {
                 return true
             }
@@ -314,44 +281,56 @@ impl LlvmEmitter {
     }
 
     pkg fun mirReachableBlocks(self, mirFn: MirFunction) -> Vec<Bool> {
-        var reachable = Vec::<Bool>.withCapacity(mirFn.blocks.len())
-        for _ in 0..mirFn.blocks.len() {
+        let blockCount = mirFn.blocks.len()
+        var reachable = Vec::<Bool>.withCapacity(blockCount)
+        for _ in 0..blockCount {
             reachable.push(false)
         }
         let entry = mirFn.entryBlock
-        if entry == noMirBlock || entry >= mirFn.blocks.len() {
+        if entry == noMirBlock || (entry as USize) >= blockCount {
             return move reachable
         }
-        reachable.replaceAt(entry, true)
-        var work = Vec::<MirBlockId>.withCapacity(mirFn.blocks.len())
+        let _ = reachable.replaceAt(entry as USize, true)
+        var work = Vec::<MirBlockId>.withCapacity(blockCount)
         work.push(entry)
         while work.len() > 0 {
             let current = match work.pop() {
                 Some(value) => value,
                 None => { break }
             }
-            let term = mirFn.blocks.at(current).terminator
-            if term.next.target != noMirBlock && term.next.target < mirFn.blocks.len() &&
-                !reachable.at(term.next.target) {
-                reachable.replaceAt(term.next.target, true)
-                work.push(term.next.target)
+            let term = mirFn.blocks.at(current as USize).terminator
+            if term.next != noMirBlock && (term.next as USize) < blockCount &&
+                !reachable.at(term.next as USize) {
+                let _ = reachable.replaceAt(term.next as USize, true)
+                work.push(term.next)
             }
-            if term.hasCleanup && term.cleanup.target != noMirBlock &&
-                term.cleanup.target < mirFn.blocks.len() &&
-                !reachable.at(term.cleanup.target) {
-                reachable.replaceAt(term.cleanup.target, true)
-                work.push(term.cleanup.target)
+            if term.hasCleanup && term.cleanup != noMirBlock &&
+                (term.cleanup as USize) < blockCount &&
+                !reachable.at(term.cleanup as USize) {
+                let _ = reachable.replaceAt(term.cleanup as USize, true)
+                work.push(term.cleanup)
             }
-            if term.otherwise.target != noMirBlock && term.otherwise.target < mirFn.blocks.len() &&
-                !reachable.at(term.otherwise.target) {
-                reachable.replaceAt(term.otherwise.target, true)
-                work.push(term.otherwise.target)
-            }
-            for i in 0..term.targets.len() {
-                let target = term.targets.at(i).target.target
-                if target != noMirBlock && target < mirFn.blocks.len() && !reachable.at(target) {
-                    reachable.replaceAt(target, true)
-                    work.push(target)
+            if term.kind == MirTerminatorKind.SwitchInt {
+                let sp = mirFn.switchPayload(term.payloadId)
+                if sp.otherwise != noMirBlock && (sp.otherwise as USize) < blockCount &&
+                    !reachable.at(sp.otherwise as USize) {
+                    let _ = reachable.replaceAt(sp.otherwise as USize, true)
+                    work.push(sp.otherwise)
+                }
+                for i in 0..sp.targetCount() {
+                    let target = mirFn.switchTargetAt(sp, i).target
+                    if target != noMirBlock && (target as USize) < blockCount &&
+                        !reachable.at(target as USize) {
+                        let _ = reachable.replaceAt(target as USize, true)
+                        work.push(target)
+                    }
+                }
+            } else if term.kind == MirTerminatorKind.AwaitCheck {
+                let ap = mirFn.awaitPayload(term.payloadId)
+                if ap.otherwise != noMirBlock && (ap.otherwise as USize) < blockCount &&
+                    !reachable.at(ap.otherwise as USize) {
+                    let _ = reachable.replaceAt(ap.otherwise as USize, true)
+                    work.push(ap.otherwise)
                 }
             }
         }
@@ -447,7 +426,7 @@ impl LlvmEmitter {
         }
         var slots = Vec::<USize>.withCapacity(capacity)
         for _ in 0..capacity {
-            slots.push(noHirFn)
+            slots.push(noSymbolIndex)
         }
         let mask = capacity - 1
         for i in 0..self.hir.functions.len() {
@@ -457,7 +436,7 @@ impl LlvmEmitter {
                 let hash = Wyhash64.hashText(func.exportedSymbol.view(), 0)
                 var slot = (hash as USize) & mask
                 var exists = false
-                while slots.at(slot) != noHirFn {
+                while slots.at(slot) != noSymbolIndex {
                     let existing = self.hir.functions.at(slots.at(slot))
                     if existing.exportedSymbol.view() == func.exportedSymbol.view() {
                         exists = true
@@ -479,10 +458,10 @@ impl LlvmEmitter {
         }
         let mask = self.definedExportIndex.len() - 1
         var slot = (Wyhash64.hashText(symbolName, 0) as USize) & mask
-        while self.definedExportIndex.at(slot) != noHirFn {
-            let fnId = self.definedExportIndex.at(slot)
-            if self.hir.functions.at(fnId).exportedSymbol.view() == symbolName {
-                return fnId
+        while self.definedExportIndex.at(slot) != noSymbolIndex {
+            let fnIdx = self.definedExportIndex.at(slot)
+            if self.hir.functions.at(fnIdx).exportedSymbol.view() == symbolName {
+                return U32.truncate(fnIdx as U64)
             }
             slot = (slot + 1) & mask
         }
@@ -543,23 +522,24 @@ impl LlvmEmitter {
 
     pub fun noteUnitFnReference(mut self, fnId: HirFnId) {
         let trackRefs = self.options.unitCount > 1 || self.isSeparateMode()
-        if !trackRefs || fnId == noHirFn || fnId >= self.unitReferencedFns.len() {
+        if !trackRefs || fnId == noHirFn || (fnId as USize) >= self.unitReferencedFns.len() {
             return
         }
-        if !self.unitReferencedFns.at(fnId) {
-            let _ = self.unitReferencedFns.replaceAt(fnId, true)
-            self.unitReferencedFnList.push(fnId)
+        if !self.unitReferencedFns.at(fnId as USize) {
+            let _ = self.unitReferencedFns.replaceAt(fnId as USize, true)
+            self.unitReferencedFnList.push(fnId as USize)
         }
     }
 
-    pub fun noteUnitStaticReference(mut self, declId: USize) {
+    pub fun noteUnitStaticReference(mut self, declId: HirDeclId) {
         let trackRefs = self.options.unitCount > 1 || self.isSeparateMode()
-        if !trackRefs || declId == noHirDecl || declId >= self.unitReferencedStatics.len() {
+        if !trackRefs || declId == noHirDecl || (declId as USize) >= self.unitReferencedStatics.len() {
             return
         }
-        if !self.unitReferencedStatics.at(declId) {
-            let _ = self.unitReferencedStatics.replaceAt(declId, true)
-            self.unitReferencedStaticList.push(declId)
+        let declIdx = declId as USize
+        if !self.unitReferencedStatics.at(declIdx) {
+            let _ = self.unitReferencedStatics.replaceAt(declIdx, true)
+            self.unitReferencedStaticList.push(declIdx)
         }
     }
 
@@ -599,7 +579,7 @@ impl LlvmEmitter {
     }
 
     pub fun packageNameOfFn(self, fnId: HirFnId) -> Text {
-        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+        if fnId == noHirFn || (fnId as USize) >= self.hir.functions.len() {
             return ""
         }
         let func = self.hir.function(fnId)
@@ -610,11 +590,11 @@ impl LlvmEmitter {
         return LlvmEmitter.packageNameFromDefIdText(func.defId.view())
     }
 
-    pub fun packageNameOfDecl(self, declId: USize) -> Text {
-        if declId >= self.hir.decls.len() {
+    pub fun packageNameOfDecl(self, declId: HirDeclId) -> Text {
+        if declId == noHirDecl || (declId as USize) >= self.hir.decls.len() {
             return ""
         }
-        let decl = self.hir.decls.at(declId)
+        let decl = self.hir.decls.at(declId as USize)
         let byMod = self.packageNameOfModule(decl.moduleId)
         if byMod.len() > 0 {
             return byMod
@@ -675,7 +655,7 @@ impl LlvmEmitter {
     }
 
     pub fun hirFnIsMonoInstance(self, fnId: HirFnId) -> Bool {
-        if fnId == noHirFn || fnId >= self.hir.functions.len() {
+        if fnId == noHirFn || (fnId as USize) >= self.hir.functions.len() {
             return false
         }
         let f = self.hir.function(fnId)
@@ -687,7 +667,7 @@ impl LlvmEmitter {
             return
         }
         self.emittedDefinedSymbols.push(String.from(symbolName))
-        if fnId != noHirFn && fnId < self.hir.functions.len() {
+        if fnId != noHirFn && (fnId as USize) < self.hir.functions.len() {
             let f = self.hir.function(fnId)
             if f.instanceId.len() > 0 && f.instanceId.view() != f.defId.view() {
                 self.emittedDefinedInstIds.push(String.from(f.instanceId.view()))
@@ -753,8 +733,9 @@ impl LlvmEmitter {
     }
 
     pub fun localSsaKind(self, local: MirLocalId) -> U8 {
-        if local < self.state.ssaKind.len() {
-            return self.state.ssaKind.at(local)
+        let idx = local as USize
+        if local != noMirLocal && idx < self.state.ssaKind.len() {
+            return self.state.ssaKind.at(idx)
         }
         return ssaNone
     }
@@ -763,10 +744,11 @@ impl LlvmEmitter {
         if local == noMirLocal || self.localSsaKind(local) == ssaNone {
             return false
         }
-        if self.state.mirFnId < self.mir.functions.len() {
+        let idx = local as USize
+        if self.state.mirFnId != noMirFn && (self.state.mirFnId as USize) < self.mir.functions.len() {
             let func = self.mir.function(self.state.mirFnId)
-            if local < func.locals.len() &&
-                (func.locals.at(local).borrowPosition || func.locals.at(local).passByPtr) {
+            if idx < func.locals.len() &&
+                (func.locals.at(idx).borrowPosition || func.locals.at(idx).passByPtr) {
                 return false
             }
         }
@@ -778,8 +760,9 @@ impl LlvmEmitter {
         if kind == ssaUnit {
             return String.from("zeroinitializer")
         }
-        if local < self.state.ssaValues.len() {
-            let tok = self.state.ssaValues.at(local).view()
+        let idx = local as USize
+        if local != noMirLocal && idx < self.state.ssaValues.len() {
+            let tok = self.state.ssaValues.at(idx).view()
             if tok.len() > 0 {
                 return String.from(tok)
             }
@@ -789,27 +772,28 @@ impl LlvmEmitter {
 
     pub fun recordSsaDef(mut self, local: MirLocalId, valueToken: Text) {
         let kind = self.localSsaKind(local)
-        if kind == ssaNone || kind == ssaUnit || local >= self.state.ssaValues.len() {
+        let idx = local as USize
+        if kind == ssaNone || kind == ssaUnit || local == noMirLocal || idx >= self.state.ssaValues.len() {
             return
         }
-        let _ = self.state.ssaValues.replaceAt(local, String.from(valueToken))
-        if kind == ssaDiamondPhi && local < self.state.phiIncomingBlocks.len() {
+        let _ = self.state.ssaValues.replaceAt(idx, String.from(valueToken))
+        if kind == ssaDiamondPhi && idx < self.state.phiIncomingBlocks.len() {
             let cur = self.state.currentBlock
             var foundIdx: USize = 0
             var found = false
-            let existingLen = self.state.phiIncomingBlocks.at(local).len()
+            let existingLen = self.state.phiIncomingBlocks.at(idx).len()
             for i in 0..existingLen {
-                if self.state.phiIncomingBlocks.at(local).at(i) == cur {
+                if self.state.phiIncomingBlocks.at(idx).at(i) == cur {
                     found = true
                     foundIdx = i
                     break
                 }
             }
             if found {
-                let _ = self.state.phiIncomingVals.atMut(local).replaceAt(foundIdx, String.from(valueToken))
+                let _ = self.state.phiIncomingVals.atMut(idx).replaceAt(foundIdx, String.from(valueToken))
             } else {
-                self.state.phiIncomingBlocks.atMut(local).push(cur)
-                self.state.phiIncomingVals.atMut(local).push(String.from(valueToken))
+                self.state.phiIncomingBlocks.atMut(idx).push(cur)
+                self.state.phiIncomingVals.atMut(idx).push(String.from(valueToken))
             }
         }
     }
@@ -819,32 +803,38 @@ impl LlvmEmitter {
             return noHirType
         }
         let func = self.mir.function(self.state.mirFnId)
-        if local >= func.locals.len() {
+        let idx = local as USize
+        if idx >= func.locals.len() {
             return noHirType
         }
-        return func.locals.at(local).typeId
+        return func.locals.at(idx).typeId()
     }
 
     pub fun localPassByPtr(self, local: MirLocalId) -> Bool {
-        let func = self.mir.function(self.state.mirFnId)
-        if local >= func.locals.len() {
+        if local == noMirLocal {
             return false
         }
-        return func.locals.at(local).passByPtr
+        let func = self.mir.function(self.state.mirFnId)
+        let idx = local as USize
+        if idx >= func.locals.len() {
+            return false
+        }
+        return func.locals.at(idx).passByPtr
     }
 
     pub fun localPointerParam(self, local: MirLocalId) -> Bool {
-        if local >= self.state.pointerParams.len() {
+        let idx = local as USize
+        if local == noMirLocal || idx >= self.state.pointerParams.len() {
             return false
         }
-        return self.state.pointerParams.at(local)
+        return self.state.pointerParams.at(idx)
     }
 
     pub fun localAllocaName(self, local: MirLocalId) -> String {
         if self.state.returnsSret && local == self.state.returnLocal {
             return String.from("%sret")
         }
-        let index = self.state.paramIndices.at(local)
+        let index = self.state.paramIndices.at(local as USize)
         if index != noParamIndex && self.localPointerParam(local) {
             var out = String.from("%arg")
             out.pushFormat(index)

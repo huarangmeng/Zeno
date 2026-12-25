@@ -1,15 +1,16 @@
 //! Tracks whether MIR drop flags can be set at each reachable terminator.
 //!
-//! Uses a batch BitSet dataflow analysis (`DropFlowAnalysis`) so all drop flags
-//! in a function are solved together in a single CFG fixed-point pass while
-//! preserving reachability, constant-Bool `SwitchInt` pruning, and distinct
-//! normal vs cleanup edge semantics on `.Drop` terminators.
+//! Uses a batch BitSet dataflow analysis (`DropFlowAnalysis`) with a reusable
+//! `DropFlowScratch` workspace (P10.4) so all drop flags in a function are
+//! solved together in a single CFG fixed-point pass with zero per-function
+//! Vec reallocations across the module.
 
-use zeno.lowerMir.context.makeNopStmt
+use zeno.arena.DropFlowScratch
+use zeno.index.allocIndexU32
 use zeno.manifest.zeroSpan
 use zeno.mir.{
-    MirBlockId, MirDropFlagId, MirFunction, MirSwitchTarget, MirTerminator, noMirBlock,
-    noMirDropFlag, normalEdge,
+    MirBlockId, MirDropFlagId, MirFunction, MirSwitchTarget, MirTerminator, emptyMirConstValue,
+    noMirBlock, noMirDropFlag, setDropFlagStmtId,
 }
 
 const allOnesU64: U64 = 18446744073709551615
@@ -27,47 +28,101 @@ impl DropFlowAnalysis {
     /// Returns true if `flag` may be set immediately before `block`'s terminator.
     /// Pass `noMirDropFlag` to query ordinary block reachability.
     pub fun mayBeSetAt(self, block: MirBlockId, flag: MirDropFlagId) -> Bool {
-        if block >= self.blockCount || !self.reachable.at(block) {
+        let bIdx = block as USize
+        if bIdx >= self.blockCount || !self.reachable.at(bIdx) {
             return false
         }
         if flag == noMirDropFlag {
             return true
         }
-        if flag >= self.flagCount || self.wordsPerBlock == 0 {
+        let fIdx = flag as USize
+        if fIdx >= self.flagCount || self.wordsPerBlock == 0 {
             return false
         }
-        let wordIdx = flag / 64
-        let bitMask: U64 = (1 as U64) << ((flag % 64) as U64)
-        return (self.beforeTermBits.at(block * self.wordsPerBlock + wordIdx) & bitMask) != 0
+        let wordIdx = fIdx / 64
+        let bitMask: U64 = (1 as U64) << ((fIdx % 64) as U64)
+        return (self.beforeTermBits.at(bIdx * self.wordsPerBlock + wordIdx) & bitMask) != 0
     }
 
     /// Returns true if `flag` is guaranteed to be set on every reachable path
     /// immediately before `block`'s terminator.
     pub fun mustBeSetAt(self, block: MirBlockId, flag: MirDropFlagId) -> Bool {
-        if block >= self.blockCount || !self.reachable.at(block) {
+        let bIdx = block as USize
+        if bIdx >= self.blockCount || !self.reachable.at(bIdx) {
             return false
         }
-        if flag == noMirDropFlag || flag >= self.flagCount || self.wordsPerBlock == 0 {
+        if flag == noMirDropFlag {
             return false
         }
-        let wordIdx = flag / 64
-        let bitMask: U64 = (1 as U64) << ((flag % 64) as U64)
-        return (self.beforeTermMustBits.at(block * self.wordsPerBlock + wordIdx) & bitMask) != 0
+        let fIdx = flag as USize
+        if fIdx >= self.flagCount || self.wordsPerBlock == 0 {
+            return false
+        }
+        let wordIdx = fIdx / 64
+        let bitMask: U64 = (1 as U64) << ((fIdx % 64) as U64)
+        return (self.beforeTermMustBits.at(bIdx * self.wordsPerBlock + wordIdx) & bitMask) != 0
     }
 }
 
-fun switchConstBoolTarget(term: MirTerminator) -> MirBlockId {
-    let discriminant = term.discriminant
-    if discriminant.kind == .Constant && discriminant.constant.kind == .Bool {
-        var target = term.otherwise.target
-        for i in 0..term.targets.len() {
-            let arm = term.targets.at(i)
-            if (arm.value != 0) == discriminant.constant.boolValue {
-                target = arm.target.target
-                break
-            }
+/// Zero-copy query view over `DropFlowScratch` populated by `analyzeDropFlowInto`.
+pub copy struct DropFlowScratchView {
+    pub blockCount: USize
+    pub flagCount: USize
+    pub wordsPerBlock: USize
+}
+
+impl DropFlowScratchView {
+    pub fun mayBeSetAt(self, scratch: DropFlowScratch, block: MirBlockId, flag: MirDropFlagId) -> Bool {
+        let bIdx = block as USize
+        if bIdx >= self.blockCount || !scratch.reachable.at(bIdx) {
+            return false
         }
-        return target
+        if flag == noMirDropFlag {
+            return true
+        }
+        let fIdx = flag as USize
+        if fIdx >= self.flagCount || self.wordsPerBlock == 0 {
+            return false
+        }
+        let wordIdx = fIdx / 64
+        let bitMask: U64 = (1 as U64) << ((fIdx % 64) as U64)
+        return (scratch.beforeTermBits.at(bIdx * self.wordsPerBlock + wordIdx) & bitMask) != 0
+    }
+
+    pub fun mustBeSetAt(self, scratch: DropFlowScratch, block: MirBlockId, flag: MirDropFlagId) -> Bool {
+        let bIdx = block as USize
+        if bIdx >= self.blockCount || !scratch.reachable.at(bIdx) {
+            return false
+        }
+        if flag == noMirDropFlag {
+            return false
+        }
+        let fIdx = flag as USize
+        if fIdx >= self.flagCount || self.wordsPerBlock == 0 {
+            return false
+        }
+        let wordIdx = fIdx / 64
+        let bitMask: U64 = (1 as U64) << ((fIdx % 64) as U64)
+        return (scratch.beforeTermMustBits.at(bIdx * self.wordsPerBlock + wordIdx) & bitMask) != 0
+    }
+}
+
+fun switchConstBoolTarget(fnItem: MirFunction, term: MirTerminator) -> MirBlockId {
+    let sp = fnItem.switchPayload(term.payloadId)
+    let disc = fnItem.operandAt(sp.discriminant)
+    if disc.kind == .Constant {
+        let cv = fnItem.constValue(disc.constId())
+        if cv.kind == .Bool {
+            var target = sp.otherwise
+            for i in 0..sp.targetCount() {
+                let arm = fnItem.switchTargetAt(sp, i)
+                if (arm.value != 0) == cv.boolValue {
+                    target = arm.target
+                    break
+                }
+            }
+            return target
+        }
     }
     return noMirBlock
 }
@@ -75,12 +130,13 @@ fun switchConstBoolTarget(term: MirTerminator) -> MirBlockId {
 fun markReachableBlock(
     target: MirBlockId,
     mut reachable: Vec<Bool>,
-    mut order: Vec<MirBlockId>,
+    mut order: Vec<U32>,
 ) {
-    if target >= reachable.len() || reachable.at(target) {
+    let idx = target as USize
+    if target == noMirBlock || idx >= reachable.len() || reachable.at(idx) {
         return
     }
-    let _ = reachable.replaceAt(target, true)
+    let _ = reachable.replaceAt(idx, true)
     order.push(target)
 }
 
@@ -89,273 +145,254 @@ fun propagateBitsToSucc(
     srcBlock: MirBlockId,
     words: USize,
     clearFlag: MirDropFlagId,
-    beforeTermBits: Vec<U64>,
-    beforeTermMustBits: Vec<U64>,
-    reachable: Vec<Bool>,
-    mut inBits: Vec<U64>,
-    mut inMustBits: Vec<U64>,
-    mut inQueue: Vec<Bool>,
-    mut worklist: Vec<MirBlockId>,
+    mut scratch: DropFlowScratch,
 ) {
-    if succ >= reachable.len() || !reachable.at(succ) {
+    let sIdx = succ as USize
+    if succ == noMirBlock || sIdx >= scratch.reachable.len() || !scratch.reachable.at(sIdx) {
         return
     }
-    let srcOff = srcBlock * words
-    let dstOff = succ * words
+    let srcOff = (srcBlock as USize) * words
+    let dstOff = sIdx * words
     let hasClear = clearFlag != noMirDropFlag
-    let clearWord: USize = if hasClear { clearFlag / 64 } else { 0 }
+    let clearF = clearFlag as USize
+    let clearWord: USize = if hasClear { clearF / 64 } else { 0 }
     let clearMask: U64 = if hasClear {
-        (((1 as U64) << ((clearFlag % 64) as U64)) ^ allOnesU64)
+        (((1 as U64) << ((clearF % 64) as U64)) ^ allOnesU64)
     } else {
         allOnesU64
     }
     var changed = false
     for w in 0..words {
-        var mayBits = beforeTermBits.at(srcOff + w)
-        var mustBits = beforeTermMustBits.at(srcOff + w)
+        var mayBits = scratch.beforeTermBits.at(srcOff + w)
+        var mustBits = scratch.beforeTermMustBits.at(srcOff + w)
         if hasClear && w == clearWord {
             mayBits = mayBits & clearMask
             mustBits = mustBits & clearMask
         }
-        let oldMay = inBits.at(dstOff + w)
+        let oldMay = scratch.inBits.at(dstOff + w)
         let mergedMay = oldMay | mayBits
         if mergedMay != oldMay {
-            let _ = inBits.replaceAt(dstOff + w, mergedMay)
+            let _ = scratch.inBits.replaceAt(dstOff + w, mergedMay)
             changed = true
         }
-        let oldMust = inMustBits.at(dstOff + w)
+        let oldMust = scratch.inMustBits.at(dstOff + w)
         let mergedMust = oldMust & mustBits
         if mergedMust != oldMust {
-            let _ = inMustBits.replaceAt(dstOff + w, mergedMust)
+            let _ = scratch.inMustBits.replaceAt(dstOff + w, mergedMust)
             changed = true
         }
     }
-    if changed && !inQueue.at(succ) {
-        let _ = inQueue.replaceAt(succ, true)
-        worklist.push(succ)
+    if changed && !scratch.inQueue.at(sIdx) {
+        let _ = scratch.inQueue.replaceAt(sIdx, true)
+        scratch.worklist.push(succ)
     }
 }
 
-/// Computes reachability and per-block drop-flag may-be-set and must-be-set
-/// BitSets across all drop flags in `fnItem` in a single batch dataflow pass.
-pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
+/// Runs batch drop-flag dataflow directly inside a caller-owned reusable
+/// `DropFlowScratch` (P10.4), eliminating per-function Vec allocations.
+pub fun analyzeDropFlowInto(fnItem: MirFunction, mut scratch: DropFlowScratch) -> DropFlowScratchView {
+    scratch.reset()
     let blockCount = fnItem.blocks.len()
     let flagCount = fnItem.dropFlags.len()
-    var reachable = Vec::<Bool>.withCapacity(blockCount)
+    scratch.reachable.reserve(blockCount)
     for _ in 0..blockCount {
-        reachable.push(false)
+        scratch.reachable.push(false)
     }
-    if blockCount == 0 || fnItem.entryBlock >= blockCount {
-        return DropFlowAnalysis {
+    if blockCount == 0 || fnItem.entryBlock == noMirBlock || (fnItem.entryBlock as USize) >= blockCount {
+        return DropFlowScratchView {
             blockCount: blockCount,
             flagCount: flagCount,
             wordsPerBlock: 0,
-            reachable: move reachable,
-            beforeTermBits: Vec::<U64>.withCapacity(0),
-            beforeTermMustBits: Vec::<U64>.withCapacity(0),
         }
     }
 
     // Pass 1: Reachability BFS from entryBlock (pruning constant Bool SwitchInt).
-    var bfsOrder = Vec::<MirBlockId>.withCapacity(blockCount)
-    markReachableBlock(fnItem.entryBlock, mut reachable, mut bfsOrder)
+    scratch.bfsOrder.reserve(blockCount)
+    markReachableBlock(fnItem.entryBlock, mut scratch.reachable, mut scratch.bfsOrder)
     var bfsCursor: USize = 0
-    while bfsCursor < bfsOrder.len() {
-        let blockId = bfsOrder.at(bfsCursor)
+    while bfsCursor < scratch.bfsOrder.len() {
+        let blockId = scratch.bfsOrder.at(bfsCursor)
         bfsCursor += 1
         let term = fnItem.block(blockId).terminator
         match term.kind {
             .SwitchInt => {
-                let disc = term.discriminant
-                if disc.kind == .Constant && disc.constant.kind == .Bool {
-                    let target = switchConstBoolTarget(term)
-                    markReachableBlock(target, mut reachable, mut bfsOrder)
+                let sp = fnItem.switchPayload(term.payloadId)
+                let disc = fnItem.operandAt(sp.discriminant)
+                if disc.kind == .Constant && fnItem.constValue(disc.constId()).kind == .Bool {
+                    let target = switchConstBoolTarget(fnItem, term)
+                    markReachableBlock(target, mut scratch.reachable, mut scratch.bfsOrder)
                 } else {
-                    for i in 0..term.targets.len() {
-                        markReachableBlock(term.targets.at(i).target.target, mut reachable, mut bfsOrder)
+                    for i in 0..sp.targetCount() {
+                        markReachableBlock(fnItem.switchTargetAt(sp, i).target, mut scratch.reachable, mut scratch.bfsOrder)
                     }
-                    markReachableBlock(term.otherwise.target, mut reachable, mut bfsOrder)
+                    markReachableBlock(sp.otherwise, mut scratch.reachable, mut scratch.bfsOrder)
                 }
             }
             .Drop | .Goto | .Call | .IndirectCall | .DynamicCall => {
-                markReachableBlock(term.next.target, mut reachable, mut bfsOrder)
+                markReachableBlock(term.next, mut scratch.reachable, mut scratch.bfsOrder)
             }
             .AwaitCheck => {
-                markReachableBlock(term.next.target, mut reachable, mut bfsOrder)
-                markReachableBlock(term.otherwise.target, mut reachable, mut bfsOrder)
+                let ap = fnItem.awaitPayload(term.payloadId)
+                markReachableBlock(term.next, mut scratch.reachable, mut scratch.bfsOrder)
+                markReachableBlock(ap.otherwise, mut scratch.reachable, mut scratch.bfsOrder)
             }
             .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
         }
         if term.hasCleanup {
-            markReachableBlock(term.cleanup.target, mut reachable, mut bfsOrder)
+            markReachableBlock(term.cleanup, mut scratch.reachable, mut scratch.bfsOrder)
         }
     }
 
     if flagCount == 0 {
-        return DropFlowAnalysis {
+        return DropFlowScratchView {
             blockCount: blockCount,
             flagCount: 0,
             wordsPerBlock: 0,
-            reachable: move reachable,
-            beforeTermBits: Vec::<U64>.withCapacity(0),
-            beforeTermMustBits: Vec::<U64>.withCapacity(0),
         }
     }
 
     let words: USize = (flagCount + 63) / 64
     let totalWords = blockCount * words
-    var genBits = Vec::<U64>.withCapacity(totalWords)
-    var killBits = Vec::<U64>.withCapacity(totalWords)
-    var inBits = Vec::<U64>.withCapacity(totalWords)
-    var inMustBits = Vec::<U64>.withCapacity(totalWords)
-    var beforeTermBits = Vec::<U64>.withCapacity(totalWords)
-    var beforeTermMustBits = Vec::<U64>.withCapacity(totalWords)
+    scratch.genBits.reserve(totalWords)
+    scratch.killBits.reserve(totalWords)
+    scratch.inBits.reserve(totalWords)
+    scratch.inMustBits.reserve(totalWords)
+    scratch.beforeTermBits.reserve(totalWords)
+    scratch.beforeTermMustBits.reserve(totalWords)
     for _ in 0..totalWords {
-        genBits.push(0)
-        killBits.push(0)
-        inBits.push(0)
-        inMustBits.push(allOnesU64)
-        beforeTermBits.push(0)
-        beforeTermMustBits.push(0)
+        scratch.genBits.push(0)
+        scratch.killBits.push(0)
+        scratch.inBits.push(0)
+        scratch.inMustBits.push(allOnesU64)
+        scratch.beforeTermBits.push(0)
+        scratch.beforeTermMustBits.push(0)
     }
 
     // Pass 2: Compute per-block GEN and KILL BitSets for all reachable blocks.
-    for oi in 0..bfsOrder.len() {
-        let blockId = bfsOrder.at(oi)
+    for oi in 0..scratch.bfsOrder.len() {
+        let blockId = scratch.bfsOrder.at(oi)
         let block = fnItem.block(blockId)
-        let base = blockId * words
+        let base = (blockId as USize) * words
         for s in 0..block.statements.len() {
             let stmt = block.statements.at(s)
-            if stmt.kind == .SetDropFlag && stmt.dropFlag < flagCount {
-                let w = stmt.dropFlag / 64
-                let bit: U64 = (1 as U64) << ((stmt.dropFlag % 64) as U64)
-                let inv: U64 = bit ^ allOnesU64
-                let slot = base + w
-                if stmt.flagValue {
-                    let _ = genBits.replaceAt(slot, genBits.at(slot) | bit)
-                    let _ = killBits.replaceAt(slot, killBits.at(slot) & inv)
-                } else {
-                    let _ = genBits.replaceAt(slot, genBits.at(slot) & inv)
-                    let _ = killBits.replaceAt(slot, killBits.at(slot) | bit)
+            if stmt.kind == .SetDropFlag {
+                let df = stmt.dropFlag()
+                let fIdx = df as USize
+                if df != noMirDropFlag && fIdx < flagCount {
+                    let w = fIdx / 64
+                    let bit: U64 = (1 as U64) << ((fIdx % 64) as U64)
+                    let inv: U64 = bit ^ allOnesU64
+                    let slot = base + w
+                    if stmt.flagValue() {
+                        let _ = scratch.genBits.replaceAt(slot, scratch.genBits.at(slot) | bit)
+                        let _ = scratch.killBits.replaceAt(slot, scratch.killBits.at(slot) & inv)
+                    } else {
+                        let _ = scratch.genBits.replaceAt(slot, scratch.genBits.at(slot) & inv)
+                        let _ = scratch.killBits.replaceAt(slot, scratch.killBits.at(slot) | bit)
+                    }
                 }
             }
         }
     }
 
     // Seed entryBlock IN bits (both may and must) from each flag's initial state.
-    let entryBase = fnItem.entryBlock * words
+    let entryBase = (fnItem.entryBlock as USize) * words
     for w in 0..words {
-        let _ = inMustBits.replaceAt(entryBase + w, 0)
+        let _ = scratch.inMustBits.replaceAt(entryBase + w, 0)
     }
     for f in 0..flagCount {
         if fnItem.dropFlags.at(f).initiallySet {
             let slot = entryBase + (f / 64)
             let bit: U64 = (1 as U64) << ((f % 64) as U64)
-            let _ = inBits.replaceAt(slot, inBits.at(slot) | bit)
-            let _ = inMustBits.replaceAt(slot, inMustBits.at(slot) | bit)
+            let _ = scratch.inBits.replaceAt(slot, scratch.inBits.at(slot) | bit)
+            let _ = scratch.inMustBits.replaceAt(slot, scratch.inMustBits.at(slot) | bit)
         }
     }
 
     // Pass 3: Worklist fixed-point over reachable blocks in BFS order.
-    var inQueue = Vec::<Bool>.withCapacity(blockCount)
+    scratch.inQueue.reserve(blockCount)
     for _ in 0..blockCount {
-        inQueue.push(false)
+        scratch.inQueue.push(false)
     }
-    var worklist = Vec::<MirBlockId>.withCapacity(bfsOrder.len() * 2)
-    for oi in 0..bfsOrder.len() {
-        let b = bfsOrder.at(oi)
-        let _ = inQueue.replaceAt(b, true)
-        worklist.push(b)
+    scratch.worklist.reserve(scratch.bfsOrder.len() * 2)
+    for oi in 0..scratch.bfsOrder.len() {
+        let b = scratch.bfsOrder.at(oi)
+        let _ = scratch.inQueue.replaceAt(b as USize, true)
+        scratch.worklist.push(b)
     }
     var head: USize = 0
-    while head < worklist.len() {
-        let blockId = worklist.at(head)
+    while head < scratch.worklist.len() {
+        let blockId = scratch.worklist.at(head)
         head += 1
-        let _ = inQueue.replaceAt(blockId, false)
-        let base = blockId * words
+        let _ = scratch.inQueue.replaceAt(blockId as USize, false)
+        let base = (blockId as USize) * words
         for w in 0..words {
             let slot = base + w
-            let notKill = killBits.at(slot) ^ allOnesU64
-            let genW = genBits.at(slot)
-            let outMay = (inBits.at(slot) & notKill) | genW
-            let outMust = (inMustBits.at(slot) & notKill) | genW
-            let _ = beforeTermBits.replaceAt(slot, outMay)
-            let _ = beforeTermMustBits.replaceAt(slot, outMust)
+            let notKill = scratch.killBits.at(slot) ^ allOnesU64
+            let genW = scratch.genBits.at(slot)
+            let outMay = (scratch.inBits.at(slot) & notKill) | genW
+            let outMust = (scratch.inMustBits.at(slot) & notKill) | genW
+            let _ = scratch.beforeTermBits.replaceAt(slot, outMay)
+            let _ = scratch.beforeTermMustBits.replaceAt(slot, outMust)
         }
         let term = fnItem.block(blockId).terminator
         match term.kind {
             .SwitchInt => {
-                let disc = term.discriminant
-                if disc.kind == .Constant && disc.constant.kind == .Bool {
-                    let target = switchConstBoolTarget(term)
-                    propagateBitsToSucc(
-                        target, blockId, words, noMirDropFlag, beforeTermBits, beforeTermMustBits,
-                        reachable, mut inBits, mut inMustBits, mut inQueue, mut worklist,
-                    )
+                let sp = fnItem.switchPayload(term.payloadId)
+                let disc = fnItem.operandAt(sp.discriminant)
+                if disc.kind == .Constant && fnItem.constValue(disc.constId()).kind == .Bool {
+                    let target = switchConstBoolTarget(fnItem, term)
+                    propagateBitsToSucc(target, blockId, words, noMirDropFlag, mut scratch)
                 } else {
-                    for i in 0..term.targets.len() {
-                        propagateBitsToSucc(
-                            term.targets.at(i).target.target, blockId, words, noMirDropFlag,
-                            beforeTermBits, beforeTermMustBits, reachable,
-                            mut inBits, mut inMustBits, mut inQueue, mut worklist,
-                        )
+                    for i in 0..sp.targetCount() {
+                        propagateBitsToSucc(fnItem.switchTargetAt(sp, i).target, blockId, words, noMirDropFlag, mut scratch)
                     }
-                    propagateBitsToSucc(
-                        term.otherwise.target, blockId, words, noMirDropFlag, beforeTermBits,
-                        beforeTermMustBits, reachable,
-                        mut inBits, mut inMustBits, mut inQueue, mut worklist,
-                    )
+                    propagateBitsToSucc(sp.otherwise, blockId, words, noMirDropFlag, mut scratch)
                 }
             }
             .Drop => {
-                let clearFlag = if term.hasDropFlag && term.dropFlag < flagCount {
-                    term.dropFlag
+                let dp = fnItem.dropPayload(term.payloadId)
+                let clearFlag = if dp.hasDropFlag && (dp.dropFlag as USize) < flagCount {
+                    dp.dropFlag
                 } else {
                     noMirDropFlag
                 }
-                propagateBitsToSucc(
-                    term.next.target, blockId, words, clearFlag, beforeTermBits,
-                    beforeTermMustBits, reachable,
-                    mut inBits, mut inMustBits, mut inQueue, mut worklist,
-                )
+                propagateBitsToSucc(term.next, blockId, words, clearFlag, mut scratch)
             }
             .Goto | .Call | .IndirectCall | .DynamicCall => {
-                propagateBitsToSucc(
-                    term.next.target, blockId, words, noMirDropFlag, beforeTermBits,
-                    beforeTermMustBits, reachable,
-                    mut inBits, mut inMustBits, mut inQueue, mut worklist,
-                )
+                propagateBitsToSucc(term.next, blockId, words, noMirDropFlag, mut scratch)
             }
             .AwaitCheck => {
-                propagateBitsToSucc(
-                    term.next.target, blockId, words, noMirDropFlag, beforeTermBits,
-                    beforeTermMustBits, reachable,
-                    mut inBits, mut inMustBits, mut inQueue, mut worklist,
-                )
-                propagateBitsToSucc(
-                    term.otherwise.target, blockId, words, noMirDropFlag, beforeTermBits,
-                    beforeTermMustBits, reachable,
-                    mut inBits, mut inMustBits, mut inQueue, mut worklist,
-                )
+                let ap = fnItem.awaitPayload(term.payloadId)
+                propagateBitsToSucc(term.next, blockId, words, noMirDropFlag, mut scratch)
+                propagateBitsToSucc(ap.otherwise, blockId, words, noMirDropFlag, mut scratch)
             }
             .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
         }
         if term.hasCleanup {
-            propagateBitsToSucc(
-                term.cleanup.target, blockId, words, noMirDropFlag, beforeTermBits,
-                beforeTermMustBits, reachable,
-                mut inBits, mut inMustBits, mut inQueue, mut worklist,
-            )
+            propagateBitsToSucc(term.cleanup, blockId, words, noMirDropFlag, mut scratch)
         }
     }
 
-    return DropFlowAnalysis {
+    return DropFlowScratchView {
         blockCount: blockCount,
         flagCount: flagCount,
         wordsPerBlock: words,
-        reachable: move reachable,
-        beforeTermBits: move beforeTermBits,
-        beforeTermMustBits: move beforeTermMustBits,
+    }
+}
+
+/// Computes reachability and per-block drop-flag may-be-set and must-be-set
+/// BitSets across all drop flags in `fnItem` in a single batch dataflow pass.
+pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
+    var scratch = DropFlowScratch.new()
+    let view = analyzeDropFlowInto(fnItem, mut scratch)
+    return DropFlowAnalysis {
+        blockCount: view.blockCount,
+        flagCount: view.flagCount,
+        wordsPerBlock: view.wordsPerBlock,
+        reachable: move scratch.reachable,
+        beforeTermBits: move scratch.beforeTermBits,
+        beforeTermMustBits: move scratch.beforeTermMustBits,
     }
 }
 
@@ -366,7 +403,7 @@ pub fun dropFlagMayBeSet(fnItem: MirFunction, flag: MirDropFlagId) -> Vec<Bool> 
     let count = fnItem.blocks.len()
     var result = Vec::<Bool>.withCapacity(count)
     for i in 0..count {
-        result.push(flow.mayBeSetAt(i, flag))
+        result.push(flow.mayBeSetAt(allocIndexU32(i, "MirBlockId"), flag))
     }
     return move result
 }
@@ -381,26 +418,26 @@ example dropFlagFlowDistinguishesMovedAndConditionalValues {
     let after = fnItem.addBlock(span, false)
     let unreachable = fnItem.addBlock(span, false)
     let flag = fnItem.addDropFlag(span, 0, true)
+    let sid = fnItem.internSpan(span)
+    let disc = fnItem.constOperandCompact(sid, emptyMirConstValue())
+    let swPid = fnItem.addSingleSwitchPayload(disc, 1, kept, moved)
     fnItem.blockMut(entry).terminator.kind = .SwitchInt
-    fnItem.blockMut(entry).terminator.otherwise = normalEdge(moved)
-    fnItem.blockMut(entry).terminator.targets.push(MirSwitchTarget { value: 1, target: normalEdge(kept) })
-    var clear = makeNopStmt(span)
-    clear.kind = .SetDropFlag
-    clear.dropFlag = flag
-    fnItem.blockMut(moved).statements.push(move clear)
+    fnItem.blockMut(entry).terminator.payloadId = swPid
+    fnItem.blockMut(moved).statements.push(setDropFlagStmtId(sid, 0, flag, false))
     fnItem.blockMut(moved).terminator.kind = .Goto
-    fnItem.blockMut(moved).terminator.next = normalEdge(cleanup)
+    fnItem.blockMut(moved).terminator.next = cleanup
     fnItem.blockMut(kept).terminator.kind = .Goto
-    fnItem.blockMut(kept).terminator.next = normalEdge(cleanup)
+    fnItem.blockMut(kept).terminator.next = cleanup
+    let dropPlace = fnItem.localPlace(span, 0, .Move)
+    let dropPid = fnItem.addDropPayload(dropPlace, true, flag)
     fnItem.blockMut(cleanup).terminator.kind = .Drop
-    fnItem.blockMut(cleanup).terminator.hasDropFlag = true
-    fnItem.blockMut(cleanup).terminator.dropFlag = flag
-    fnItem.blockMut(cleanup).terminator.next = normalEdge(after)
+    fnItem.blockMut(cleanup).terminator.payloadId = dropPid
+    fnItem.blockMut(cleanup).terminator.next = after
     let possible = dropFlagMayBeSet(fnItem, flag)
-    expect !possible.at(moved)
-    expect possible.at(cleanup)
-    expect !possible.at(after)
-    expect !possible.at(unreachable)
+    expect !possible.at(moved as USize)
+    expect possible.at(cleanup as USize)
+    expect !possible.at(after as USize)
+    expect !possible.at(unreachable as USize)
 }
 
 example dropFlowBatchBitSetHandlesMultiWordFlagsAndCleanupEdge {
@@ -410,28 +447,25 @@ example dropFlowBatchBitSetHandlesMultiWordFlagsAndCleanupEdge {
     let dropBlk = fnItem.addBlock(span, false)
     let normalNext = fnItem.addBlock(span, false)
     let unwindBlk = fnItem.addBlock(span, true)
-    // Add 70 flags (> 1 U64 word) to exercise multi-word BitSet logic.
+    let sid = fnItem.internSpan(span)
     var lastFlag: MirDropFlagId = 0
-    var fi: USize = 0
+    var fi: U32 = 0
     while fi < 70 {
         lastFlag = fnItem.addDropFlag(span, fi, fi == 0 || fi == 69)
         fi += 1
     }
     let midFlag: MirDropFlagId = 33
-    var setMid = makeNopStmt(span)
-    setMid.kind = .SetDropFlag
-    setMid.dropFlag = midFlag
-    setMid.flagValue = true
-    fnItem.blockMut(entry).statements.push(move setMid)
+    fnItem.blockMut(entry).statements.push(setDropFlagStmtId(sid, 0, midFlag, true))
     fnItem.blockMut(entry).terminator.kind = .Goto
-    fnItem.blockMut(entry).terminator.next = normalEdge(dropBlk)
+    fnItem.blockMut(entry).terminator.next = dropBlk
 
+    let dropPlace = fnItem.localPlace(span, 0, .Move)
+    let dropPid = fnItem.addDropPayload(dropPlace, true, lastFlag)
     fnItem.blockMut(dropBlk).terminator.kind = .Drop
-    fnItem.blockMut(dropBlk).terminator.hasDropFlag = true
-    fnItem.blockMut(dropBlk).terminator.dropFlag = lastFlag
-    fnItem.blockMut(dropBlk).terminator.next = normalEdge(normalNext)
+    fnItem.blockMut(dropBlk).terminator.payloadId = dropPid
+    fnItem.blockMut(dropBlk).terminator.next = normalNext
     fnItem.blockMut(dropBlk).terminator.hasCleanup = true
-    fnItem.blockMut(dropBlk).terminator.cleanup = normalEdge(unwindBlk)
+    fnItem.blockMut(dropBlk).terminator.cleanup = unwindBlk
 
     let flow = analyzeDropFlow(fnItem)
     expect flow.wordsPerBlock == 2
@@ -439,11 +473,9 @@ example dropFlowBatchBitSetHandlesMultiWordFlagsAndCleanupEdge {
     expect flow.mayBeSetAt(dropBlk, midFlag)
     expect flow.mayBeSetAt(dropBlk, lastFlag)
     expect !flow.mayBeSetAt(dropBlk, 5)
-    // Normal edge after Drop clears lastFlag, keeps 0 and midFlag.
     expect flow.mayBeSetAt(normalNext, 0)
     expect flow.mayBeSetAt(normalNext, midFlag)
     expect !flow.mayBeSetAt(normalNext, lastFlag)
-    // Cleanup edge preserves lastFlag.
     expect flow.mayBeSetAt(unwindBlk, lastFlag)
     expect flow.mayBeSetAt(unwindBlk, midFlag)
     expect flow.mustBeSetAt(dropBlk, 0)
@@ -461,45 +493,30 @@ example dropFlowMustAndMayDistinguishesStaticAndConditionalDrops {
     let lhs = fnItem.addBlock(span, false)
     let rhs = fnItem.addBlock(span, false)
     let join = fnItem.addBlock(span, false)
+    let sid = fnItem.internSpan(span)
     let alwaysFlag = fnItem.addDropFlag(span, 0, true)
     let condFlag = fnItem.addDropFlag(span, 1, false)
     let movedFlag = fnItem.addDropFlag(span, 2, true)
 
+    let disc = fnItem.constOperandCompact(sid, emptyMirConstValue())
+    let swPid = fnItem.addSingleSwitchPayload(disc, 1, lhs, rhs)
     fnItem.blockMut(entry).terminator.kind = .SwitchInt
-    fnItem.blockMut(entry).terminator.otherwise = normalEdge(rhs)
-    fnItem.blockMut(entry).terminator.targets.push(MirSwitchTarget { value: 1, target: normalEdge(lhs) })
+    fnItem.blockMut(entry).terminator.payloadId = swPid
 
-    // lhs: condFlag = true, movedFlag = false
-    var s1 = makeNopStmt(span)
-    s1.kind = .SetDropFlag
-    s1.dropFlag = condFlag
-    s1.flagValue = true
-    fnItem.blockMut(lhs).statements.push(move s1)
-    var s2 = makeNopStmt(span)
-    s2.kind = .SetDropFlag
-    s2.dropFlag = movedFlag
-    s2.flagValue = false
-    fnItem.blockMut(lhs).statements.push(move s2)
+    fnItem.blockMut(lhs).statements.push(setDropFlagStmtId(sid, 1, condFlag, true))
+    fnItem.blockMut(lhs).statements.push(setDropFlagStmtId(sid, 2, movedFlag, false))
     fnItem.blockMut(lhs).terminator.kind = .Goto
-    fnItem.blockMut(lhs).terminator.next = normalEdge(join)
+    fnItem.blockMut(lhs).terminator.next = join
 
-    // rhs: movedFlag = false (condFlag stays false)
-    var s3 = makeNopStmt(span)
-    s3.kind = .SetDropFlag
-    s3.dropFlag = movedFlag
-    s3.flagValue = false
-    fnItem.blockMut(rhs).statements.push(move s3)
+    fnItem.blockMut(rhs).statements.push(setDropFlagStmtId(sid, 2, movedFlag, false))
     fnItem.blockMut(rhs).terminator.kind = .Goto
-    fnItem.blockMut(rhs).terminator.next = normalEdge(join)
+    fnItem.blockMut(rhs).terminator.next = join
 
     let flow = analyzeDropFlow(fnItem)
-    // alwaysFlag is set on BOTH paths: may=true, must=true.
     expect flow.mayBeSetAt(join, alwaysFlag)
     expect flow.mustBeSetAt(join, alwaysFlag)
-    // condFlag is set only on lhs: may=true, must=false.
     expect flow.mayBeSetAt(join, condFlag)
     expect !flow.mustBeSetAt(join, condFlag)
-    // movedFlag is cleared on BOTH paths: may=false, must=false.
     expect !flow.mayBeSetAt(join, movedFlag)
     expect !flow.mustBeSetAt(join, movedFlag)
 }

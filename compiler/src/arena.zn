@@ -1,0 +1,453 @@
+//! P10.4 Phased Compilation Arena & Reusable Scratch Buffers.
+//!
+//! Models compiler memory in explicit lifetime phases so bulk memory is freed
+//! immediately when a phase completes instead of staying resident through link:
+//!
+//!   CompilationArena
+//!    ├── SourceArena       (raw file source text; released after parse/hash)
+//!    ├── ParseArena        (per-module AST arenas & summaries; released before MIR)
+//!    ├── DeclarationArena  (symbols, scopes, decls, types, interners)
+//!    ├── FunctionArena     (HIR bodies/patterns/exprs; released after MIR/prep)
+//!    ├── MonoScratchArena  (compact U32 generational mono clone map & infer scratch)
+//!    └── CodegenUnitArena  (reusable MIR dataflow/SSA scratch & LLVM IR buffers)
+
+use zeno.index.{allocIndexU32, indexSentinelU32}
+
+/// P10.4 Reusable SSA dominance & liveness scratch workspace shared across all
+/// functions emitted by an `LlvmEmitter`, eliminating ~15 Vec allocations per function.
+pub struct SsaScratch {
+    pub eligible: Vec<Bool>
+    pub isUnitLocal: Vec<Bool>
+    pub disqualified: Vec<Bool>
+    pub referenced: Vec<Bool>
+    pub writeCount: Vec<USize>
+    pub readCount: Vec<USize>
+    pub lastDefStamp: Vec<USize>
+    pub everReadBeforeDef: Vec<Bool>
+    pub readBeforeDefInDefBlock: Vec<Bool>
+    pub hasCallWrite: Vec<Bool>
+    pub firstWriteBlock: Vec<U32>
+    pub writeBlocks: Vec<Vec<U32>>
+    pub readBlocks: Vec<Vec<U32>>
+    pub predLists: Vec<Vec<U32>>
+    pub predCounts: Vec<USize>
+    pub domBits: Vec<U64>
+}
+
+impl SsaScratch {
+    pub fun new() -> SsaScratch {
+        return SsaScratch {
+            eligible: Vec::<Bool>.withCapacity(0),
+            isUnitLocal: Vec::<Bool>.withCapacity(0),
+            disqualified: Vec::<Bool>.withCapacity(0),
+            referenced: Vec::<Bool>.withCapacity(0),
+            writeCount: Vec::<USize>.withCapacity(0),
+            readCount: Vec::<USize>.withCapacity(0),
+            lastDefStamp: Vec::<USize>.withCapacity(0),
+            everReadBeforeDef: Vec::<Bool>.withCapacity(0),
+            readBeforeDefInDefBlock: Vec::<Bool>.withCapacity(0),
+            hasCallWrite: Vec::<Bool>.withCapacity(0),
+            firstWriteBlock: Vec::<U32>.withCapacity(0),
+            writeBlocks: Vec::<Vec<U32>>.withCapacity(0),
+            readBlocks: Vec::<Vec<U32>>.withCapacity(0),
+            predLists: Vec::<Vec<U32>>.withCapacity(0),
+            predCounts: Vec::<USize>.withCapacity(0),
+            domBits: Vec::<U64>.withCapacity(0),
+        }
+    }
+
+    pub fun resetFor(mut self, localCount: USize, blockCount: USize) {
+        self.eligible.clear()
+        self.isUnitLocal.clear()
+        self.disqualified.clear()
+        self.referenced.clear()
+        self.writeCount.clear()
+        self.readCount.clear()
+        self.lastDefStamp.clear()
+        self.everReadBeforeDef.clear()
+        self.readBeforeDefInDefBlock.clear()
+        self.hasCallWrite.clear()
+        self.firstWriteBlock.clear()
+        let clearWb = if localCount < self.writeBlocks.len() { localCount } else { self.writeBlocks.len() }
+        for i in 0..clearWb {
+            self.writeBlocks.atMut(i).clear()
+        }
+        while self.writeBlocks.len() < localCount {
+            self.writeBlocks.push(Vec::<U32>.withCapacity(0))
+        }
+        let clearRb = if localCount < self.readBlocks.len() { localCount } else { self.readBlocks.len() }
+        for i in 0..clearRb {
+            self.readBlocks.atMut(i).clear()
+        }
+        while self.readBlocks.len() < localCount {
+            self.readBlocks.push(Vec::<U32>.withCapacity(0))
+        }
+        let clearPl = if blockCount < self.predLists.len() { blockCount } else { self.predLists.len() }
+        for i in 0..clearPl {
+            self.predLists.atMut(i).clear()
+        }
+        while self.predLists.len() < blockCount {
+            self.predLists.push(Vec::<U32>.withCapacity(2))
+        }
+        self.predCounts.clear()
+        for _ in 0..blockCount {
+            self.predCounts.push(0)
+        }
+        self.domBits.clear()
+    }
+
+    pub fun release(mut self) {
+        self.eligible = Vec::<Bool>.withCapacity(0)
+        self.isUnitLocal = Vec::<Bool>.withCapacity(0)
+        self.disqualified = Vec::<Bool>.withCapacity(0)
+        self.referenced = Vec::<Bool>.withCapacity(0)
+        self.writeCount = Vec::<USize>.withCapacity(0)
+        self.readCount = Vec::<USize>.withCapacity(0)
+        self.lastDefStamp = Vec::<USize>.withCapacity(0)
+        self.everReadBeforeDef = Vec::<Bool>.withCapacity(0)
+        self.readBeforeDefInDefBlock = Vec::<Bool>.withCapacity(0)
+        self.hasCallWrite = Vec::<Bool>.withCapacity(0)
+        self.firstWriteBlock = Vec::<U32>.withCapacity(0)
+        self.writeBlocks = Vec::<Vec<U32>>.withCapacity(0)
+        self.readBlocks = Vec::<Vec<U32>>.withCapacity(0)
+        self.predLists = Vec::<Vec<U32>>.withCapacity(0)
+        self.predCounts = Vec::<USize>.withCapacity(0)
+        self.domBits = Vec::<U64>.withCapacity(0)
+    }
+}
+
+/// Compact 8-byte generational slot (half the 16-byte U64/USize layout).
+pub copy struct CompactMonoSlot {
+    pub gen: U32
+    pub val: U32
+}
+
+/// P10.4 `MonoScratchArena`: reusable generational mapping table for generic HIR
+/// cloning during monomorphization, using 8-byte `(U32 gen, U32 val)` slots.
+/// Incrementing `generation` invalidates all prior mappings in O(1) without
+/// reallocating or clearing; `release()` frees all backing buffers as soon as
+/// monomorphization finishes.
+pub struct MonoScratchArena {
+    pub generation: U32
+    pub exprSlots: Vec<CompactMonoSlot>
+    pub bodySlots: Vec<CompactMonoSlot>
+    pub patternSlots: Vec<CompactMonoSlot>
+}
+
+impl MonoScratchArena {
+    pub fun new() -> MonoScratchArena {
+        return MonoScratchArena {
+            generation: 0,
+            exprSlots: Vec::<CompactMonoSlot>.withCapacity(0),
+            bodySlots: Vec::<CompactMonoSlot>.withCapacity(0),
+            patternSlots: Vec::<CompactMonoSlot>.withCapacity(0),
+        }
+    }
+
+    pub fun beginInstance(mut self) {
+        self.generation = self.generation +% 1
+        if self.generation == 0 {
+            self.exprSlots.clear()
+            self.bodySlots.clear()
+            self.patternSlots.clear()
+            self.generation = 1
+        }
+    }
+
+    pub fun getExpr(self, index: USize, sentinel: USize) -> USize {
+        if index < self.exprSlots.len() {
+            let slot = self.exprSlots.at(index)
+            if slot.gen == self.generation {
+                return slot.val as USize
+            }
+        }
+        return sentinel
+    }
+
+    pub fun setExpr(mut self, index: USize, value: USize) {
+        if self.generation == 0 {
+            self.generation = 1
+        }
+        if index >= self.exprSlots.len() {
+            self.exprSlots.reserve(index + 1 - self.exprSlots.len())
+            let empty = CompactMonoSlot { gen: 0, val: indexSentinelU32 }
+            while self.exprSlots.len() <= index {
+                self.exprSlots.push(empty)
+            }
+        }
+        let compactVal = allocIndexU32(value, "MonoScratchArena.expr")
+        let _ = self.exprSlots.replaceAt(index, CompactMonoSlot { gen: self.generation, val: compactVal })
+    }
+
+    pub fun getBody(self, index: USize, sentinel: USize) -> USize {
+        if index < self.bodySlots.len() {
+            let slot = self.bodySlots.at(index)
+            if slot.gen == self.generation {
+                return slot.val as USize
+            }
+        }
+        return sentinel
+    }
+
+    pub fun setBody(mut self, index: USize, value: USize) {
+        if self.generation == 0 {
+            self.generation = 1
+        }
+        if index >= self.bodySlots.len() {
+            self.bodySlots.reserve(index + 1 - self.bodySlots.len())
+            let empty = CompactMonoSlot { gen: 0, val: indexSentinelU32 }
+            while self.bodySlots.len() <= index {
+                self.bodySlots.push(empty)
+            }
+        }
+        let compactVal = allocIndexU32(value, "MonoScratchArena.body")
+        let _ = self.bodySlots.replaceAt(index, CompactMonoSlot { gen: self.generation, val: compactVal })
+    }
+
+    pub fun getPattern(self, index: USize, sentinel: USize) -> USize {
+        if index < self.patternSlots.len() {
+            let slot = self.patternSlots.at(index)
+            if slot.gen == self.generation {
+                return slot.val as USize
+            }
+        }
+        return sentinel
+    }
+
+    pub fun setPattern(mut self, index: USize, value: USize) {
+        if self.generation == 0 {
+            self.generation = 1
+        }
+        if index >= self.patternSlots.len() {
+            self.patternSlots.reserve(index + 1 - self.patternSlots.len())
+            let empty = CompactMonoSlot { gen: 0, val: indexSentinelU32 }
+            while self.patternSlots.len() <= index {
+                self.patternSlots.push(empty)
+            }
+        }
+        let compactVal = allocIndexU32(value, "MonoScratchArena.pattern")
+        let _ = self.patternSlots.replaceAt(index, CompactMonoSlot { gen: self.generation, val: compactVal })
+    }
+
+    /// Bulk-releases all monomorphization scratch buffers back to the allocator.
+    pub fun release(mut self) {
+        self.generation = 0
+        self.exprSlots = Vec::<CompactMonoSlot>.withCapacity(0)
+        self.bodySlots = Vec::<CompactMonoSlot>.withCapacity(0)
+        self.patternSlots = Vec::<CompactMonoSlot>.withCapacity(0)
+    }
+}
+
+/// P10.4 Reusable MIR drop-flag dataflow workspace shared across all functions
+/// in a pass (`recordDropEffects`, `optimizeMirModule`), avoiding 10+ heap
+/// allocations per function across 10,000+ functions.
+pub struct DropFlowScratch {
+    pub reachable: Vec<Bool>
+    pub bfsOrder: Vec<U32>
+    pub genBits: Vec<U64>
+    pub killBits: Vec<U64>
+    pub inBits: Vec<U64>
+    pub inMustBits: Vec<U64>
+    pub beforeTermBits: Vec<U64>
+    pub beforeTermMustBits: Vec<U64>
+    pub inQueue: Vec<Bool>
+    pub worklist: Vec<U32>
+}
+
+impl DropFlowScratch {
+    pub fun new() -> DropFlowScratch {
+        return DropFlowScratch {
+            reachable: Vec::<Bool>.withCapacity(0),
+            bfsOrder: Vec::<U32>.withCapacity(0),
+            genBits: Vec::<U64>.withCapacity(0),
+            killBits: Vec::<U64>.withCapacity(0),
+            inBits: Vec::<U64>.withCapacity(0),
+            inMustBits: Vec::<U64>.withCapacity(0),
+            beforeTermBits: Vec::<U64>.withCapacity(0),
+            beforeTermMustBits: Vec::<U64>.withCapacity(0),
+            inQueue: Vec::<Bool>.withCapacity(0),
+            worklist: Vec::<U32>.withCapacity(0),
+        }
+    }
+
+    /// Resets all lengths to 0 while keeping backing capacities hot for the next function.
+    pub fun reset(mut self) {
+        self.reachable.clear()
+        self.bfsOrder.clear()
+        self.genBits.clear()
+        self.killBits.clear()
+        self.inBits.clear()
+        self.inMustBits.clear()
+        self.beforeTermBits.clear()
+        self.beforeTermMustBits.clear()
+        self.inQueue.clear()
+        self.worklist.clear()
+    }
+
+    /// Frees all backing memory when MIR analysis/optimization finishes.
+    pub fun release(mut self) {
+        self.reachable = Vec::<Bool>.withCapacity(0)
+        self.bfsOrder = Vec::<U32>.withCapacity(0)
+        self.genBits = Vec::<U64>.withCapacity(0)
+        self.killBits = Vec::<U64>.withCapacity(0)
+        self.inBits = Vec::<U64>.withCapacity(0)
+        self.inMustBits = Vec::<U64>.withCapacity(0)
+        self.beforeTermBits = Vec::<U64>.withCapacity(0)
+        self.beforeTermMustBits = Vec::<U64>.withCapacity(0)
+        self.inQueue = Vec::<Bool>.withCapacity(0)
+        self.worklist = Vec::<U32>.withCapacity(0)
+    }
+}
+
+/// P10.4 Reusable codegen unit emission buffer set (`CodegenUnitArena`),
+/// reset between codegen units and trimmed/released when codegen completes.
+pub struct CodegenUnitArena {
+    pub unitIrBuf: String
+    pub unitsEmitted: USize
+    pub unitsReleased: USize
+}
+
+impl CodegenUnitArena {
+    pub fun new(initialIrCap: USize) -> CodegenUnitArena {
+        return CodegenUnitArena {
+            unitIrBuf: String.withCapacity(initialIrCap),
+            unitsEmitted: 0,
+            unitsReleased: 0,
+        }
+    }
+
+    pub fun resetForNextUnit(mut self) {
+        // If one outlier unit grew the IR buffer above 16 MiB, release the spike
+        // so subsequent smaller units do not pin an oversized buffer.
+        if self.unitIrBuf.len() > 16777216 {
+            self.unitIrBuf = String.withCapacity(65536)
+        } else {
+            self.unitIrBuf.clear()
+        }
+    }
+
+    pub fun release(mut self) {
+        self.unitIrBuf = String.empty()
+    }
+}
+
+/// Phase lifecycle state for `CompilationArena` (P10.4).
+@Derive(Eq, Debug)
+pub copy enum ArenaPhaseState {
+    Inactive
+    Active
+    Released
+}
+
+/// P10.4 Top-level phased arena lifecycle coordinator tracking the 6 compilation
+/// memory regions and ensuring bulk release at phase boundaries:
+///   SourceArena -> ParseArena -> DeclarationArena -> FunctionArena
+///     -> MonoScratchArena -> CodegenUnitArena
+pub copy struct CompilationArena {
+    pub sourceArena: ArenaPhaseState
+    pub parseArena: ArenaPhaseState
+    pub declarationArena: ArenaPhaseState
+    pub functionArena: ArenaPhaseState
+    pub monoScratchArena: ArenaPhaseState
+    pub codegenUnitArena: ArenaPhaseState
+    pub releasedModules: USize
+    pub releasedHirBodies: USize
+    pub releasedMirFunctions: USize
+}
+
+impl CompilationArena {
+    pub fun new() -> CompilationArena {
+        return CompilationArena {
+            sourceArena: .Active,
+            parseArena: .Active,
+            declarationArena: .Active,
+            functionArena: .Inactive,
+            monoScratchArena: .Inactive,
+            codegenUnitArena: .Inactive,
+            releasedModules: 0,
+            releasedHirBodies: 0,
+            releasedMirFunctions: 0,
+        }
+    }
+
+    pub fun enterFunctionPhase(mut self) {
+        self.functionArena = .Active
+    }
+
+    pub fun enterMonoPhase(mut self) {
+        self.monoScratchArena = .Active
+    }
+
+    pub fun markMonoScratchReleased(mut self) {
+        self.monoScratchArena = .Released
+    }
+
+    pub fun markParseArenaEarlyReleased(mut self, moduleCount: USize) {
+        self.parseArena = .Released
+        self.releasedModules += moduleCount
+    }
+
+    pub fun markSourceAndParseReleased(mut self, moduleCount: USize) {
+        self.sourceArena = .Released
+        self.parseArena = .Released
+        self.releasedModules += moduleCount
+    }
+
+    pub fun markFunctionArenaReleased(mut self, bodyCount: USize) {
+        self.functionArena = .Released
+        self.releasedHirBodies += bodyCount
+    }
+
+    pub fun enterCodegenUnitPhase(mut self) {
+        self.codegenUnitArena = .Active
+    }
+
+    pub fun noteMirFunctionReleased(mut self) {
+        self.releasedMirFunctions += 1
+    }
+
+    pub fun markCodegenUnitReleased(mut self) {
+        self.codegenUnitArena = .Released
+    }
+}
+
+example phasedArenaLifecycleAndScratchReuse {
+    var arena = CompilationArena.new()
+    expect arena.sourceArena == .Active
+    expect arena.parseArena == .Active
+    expect arena.declarationArena == .Active
+
+    arena.enterFunctionPhase()
+    arena.enterMonoPhase()
+    var mono = MonoScratchArena.new()
+    mono.beginInstance()
+    mono.setExpr(1024, 77)
+    expect mono.getExpr(1024, 999999) == 77
+    mono.beginInstance()
+    expect mono.getExpr(1024, 999999) == 999999
+    mono.release()
+    expect mono.exprSlots.len() == 0
+    arena.markMonoScratchReleased()
+    expect arena.monoScratchArena == .Released
+
+    var flow = DropFlowScratch.new()
+    flow.reachable.push(true)
+    flow.bfsOrder.push(0)
+    flow.reset()
+    expect flow.reachable.len() == 0
+    expect flow.bfsOrder.len() == 0
+    flow.release()
+
+    arena.markSourceAndParseReleased(12)
+    arena.markFunctionArenaReleased(50)
+    arena.enterCodegenUnitPhase()
+    arena.noteMirFunctionReleased()
+    arena.markCodegenUnitReleased()
+    expect arena.sourceArena == .Released
+    expect arena.parseArena == .Released
+    expect arena.functionArena == .Released
+    expect arena.codegenUnitArena == .Released
+    expect arena.releasedModules == 12
+    expect arena.releasedHirBodies == 50
+    expect arena.releasedMirFunctions == 1
+}

@@ -9,10 +9,12 @@
 //! `float`, `double`, `ptr`, `{}` Unit, and non-projected Copy `{ ptr, i64 }` Text/Slice)
 //! are eligible. Large aggregates stay in memory and are optimized in-place by P9.4.
 
+use core.mem.replace
+use zeno.arena.SsaScratch
 use zeno.hir.{
-    HirAccessMode, HirBody, HirBodyId, HirExprId, HirExprKind, HirFnId, HirFunction,
+    HirAccessMode, HirBodyId, HirExprId, HirExprKind, HirFnId, HirFunction,
     HirGenericParam, HirLocalInfo, HirModule, HirParam, HirSourcePath, HirStmt, HirTypeId,
-    HirTypeKind, HirAnnotation, effectNone, emptyHirExpr, makePrimitiveHirType, noHirBody,
+    HirTypeKind, HirAnnotation, effectNone, makePrimitiveHirType, noHirBody,
     noHirDecl, noHirExpr, noHirFn, noHirPattern, noHirType,
 }
 use zeno.llvm.state.{
@@ -21,9 +23,10 @@ use zeno.llvm.state.{
 use zeno.lowerMir.lowerHirToMir
 use zeno.manifest.zeroSpan
 use zeno.mir.{
-    MirBlockId, MirBuiltin, MirFnId, MirFunction, MirLocal, MirLocalId, MirLocalKind, MirOperand,
-    MirOperandKind, MirPlace, MirProjectionKind, MirRvalueKind, MirStmtKind, MirTerminator,
-    MirTerminatorKind, defaultLlvmEmitOptions, defaultMirLowerOptions, noMirBlock, noMirLocal,
+    MirBlockId, MirBuiltin, MirCallPayload, MirFnId, MirFunction, MirLocal, MirLocalId,
+    MirLocalKind, MirOperand, MirOperandKind, MirPlace, MirProjectionKind, MirRvalueKind,
+    MirStmtKind, MirTerminator, MirTerminatorKind, defaultLlvmEmitOptions, defaultMirLowerOptions,
+    noMirBlock, noMirLocal,
 }
 
 const ssaAllOnesU64: U64 = 18446744073709551615
@@ -41,17 +44,22 @@ fun noteDomBitSetPred(
     mut predLists: Vec<Vec<MirBlockId>>,
     mut predCounts: Vec<USize>,
 ) {
-    if succ >= blockCount || pred >= blockCount {
+    if succ == noMirBlock || pred == noMirBlock {
         return
     }
-    let _ = predCounts.replaceAt(succ, predCounts.at(succ) + 1)
-    let existing = predLists.at(succ)
+    let sIdx = succ as USize
+    let pIdx = pred as USize
+    if sIdx >= blockCount || pIdx >= blockCount {
+        return
+    }
+    let _ = predCounts.replaceAt(sIdx, predCounts.at(sIdx) + 1)
+    let existing = predLists.at(sIdx)
     for i in 0..existing.len() {
         if existing.at(i) == pred {
             return
         }
     }
-    predLists.atMut(succ).push(pred)
+    predLists.atMut(sIdx).push(pred)
 }
 
 fun blockDominates(domBits: Vec<U64>, words: USize, domBlock: MirBlockId, targetBlock: MirBlockId) -> Bool {
@@ -61,9 +69,11 @@ fun blockDominates(domBits: Vec<U64>, words: USize, domBlock: MirBlockId, target
     if words == 0 {
         return false
     }
-    let w = domBlock / 64
-    let mask: U64 = (1 as U64) << ((domBlock % 64) as U64)
-    return (domBits.at(targetBlock * words + w) & mask) != 0
+    let dIdx = domBlock as USize
+    let tIdx = targetBlock as USize
+    let w = dIdx / 64
+    let mask: U64 = (1 as U64) << ((dIdx % 64) as U64)
+    return (domBits.at(tIdx * words + w) & mask) != 0
 }
 
 fun pushUniqueBlock(mut list: Vec<MirBlockId>, blockId: MirBlockId) {
@@ -96,7 +106,9 @@ impl LlvmEmitter {
         isAsync: Bool,
         directC: Bool,
     ) {
-        let plan = self.computeSsaPlan(mirFnId, returnLocal, returnsSret, isAsync, directC)
+        var scratch = replace(mut self.ssaScratch, SsaScratch.new())
+        let plan = self.computeSsaPlan(mirFnId, returnLocal, returnsSret, isAsync, directC, mut scratch)
+        self.ssaScratch = move scratch
         self.state.unusedLocals = move plan.unusedLocals
         self.state.ssaKind = move plan.ssaKind
         self.state.ssaValues = move plan.ssaValues
@@ -113,6 +125,7 @@ impl LlvmEmitter {
         returnsSret: Bool,
         isAsync: Bool,
         directC: Bool,
+        mut scratch: SsaScratch,
     ) -> SsaFunctionPlan {
         let mirFn = self.mir.function(mirFnId)
         let localCount = mirFn.locals.len()
@@ -150,23 +163,11 @@ impl LlvmEmitter {
         }
 
         // 1. Initial type eligibility per local (Guardrail #1: scalar / small register types only).
-        var eligible = Vec::<Bool>.withCapacity(localCount)
-        var isUnitLocal = Vec::<Bool>.withCapacity(localCount)
-        var disqualified = Vec::<Bool>.withCapacity(localCount)
-        var referenced = Vec::<Bool>.withCapacity(localCount)
-        var writeCount = Vec::<USize>.withCapacity(localCount)
-        var readCount = Vec::<USize>.withCapacity(localCount)
-        var lastDefStamp = Vec::<USize>.withCapacity(localCount)
-        var everReadBeforeDef = Vec::<Bool>.withCapacity(localCount)
-        var readBeforeDefInDefBlock = Vec::<Bool>.withCapacity(localCount)
-        var hasCallWrite = Vec::<Bool>.withCapacity(localCount)
-        var firstWriteBlock = Vec::<MirBlockId>.withCapacity(localCount)
-        var writeBlocks = Vec::<Vec<MirBlockId>>.withCapacity(localCount)
-        var readBlocks = Vec::<Vec<MirBlockId>>.withCapacity(localCount)
+        scratch.resetFor(localCount, blockCount)
 
         var capStart: USize = 0
         var capEnd: USize = 0
-        if mirFn.hirFn != noHirFn && mirFn.hirFn < self.hir.functions.len() {
+        if mirFn.hirFn != noHirFn && (mirFn.hirFn as USize) < self.hir.functions.len() {
             let hf = self.hir.function(mirFn.hirFn)
             if hf.closureCaptureCount > 0 {
                 capStart = hf.params.len() + 1
@@ -175,51 +176,47 @@ impl LlvmEmitter {
         }
 
         for l in 0..localCount {
+            let lId: MirLocalId = U32.truncate(l as U64)
             let info = mirFn.locals.at(l)
             var ok = false
             var unitOk = false
             let isCapture = capEnd > capStart && l >= capStart && l < capEnd
-            let isPtrParam = info.kind == .Parameter && self.localPointerParam(l)
+            let isPtrParam = info.kind == .Parameter && self.localPointerParam(lId)
             if !isCapture && !info.passByPtr && !isPtrParam && !info.hasDropFlag &&
-                !(returnsSret && l == returnLocal) {
+                !(returnsSret && lId == returnLocal) {
                 if info.borrowPosition {
                     ok = true
-                } else if !self.typeNeedsDrop(info.typeId) && !self.typeMayOwn(info.typeId) {
-                    let tyText = self.typeString(info.typeId)
-                    if tyText.view() == "{{}}" {
-                        ok = true
-                        unitOk = true
-                    } else if isEligibleSsaTypeText(tyText.view()) {
-                        if !(directC && info.kind == .Parameter) {
+                } else {
+                    let infoTy = info.typeId()
+                    if !self.typeNeedsDrop(infoTy) && !self.typeMayOwn(infoTy) {
+                        let tyText = self.typeString(infoTy)
+                        if tyText.view() == "{{}}" {
                             ok = true
+                            unitOk = true
+                        } else if isEligibleSsaTypeText(tyText.view()) {
+                            if !(directC && info.kind == .Parameter) {
+                                ok = true
+                            }
                         }
                     }
                 }
             }
-            eligible.push(ok)
-            isUnitLocal.push(unitOk)
-            disqualified.push(!ok)
-            referenced.push(isCapture)
-            writeCount.push(0)
-            readCount.push(0)
-            lastDefStamp.push(0)
-            everReadBeforeDef.push(false)
-            readBeforeDefInDefBlock.push(false)
-            hasCallWrite.push(false)
-            firstWriteBlock.push(noMirBlock)
-            writeBlocks.push(Vec::<MirBlockId>.withCapacity(0))
-            readBlocks.push(Vec::<MirBlockId>.withCapacity(0))
+            scratch.eligible.push(ok)
+            scratch.isUnitLocal.push(unitOk)
+            scratch.disqualified.push(!ok)
+            scratch.referenced.push(isCapture)
+            scratch.writeCount.push(0)
+            scratch.readCount.push(0)
+            scratch.lastDefStamp.push(0)
+            scratch.everReadBeforeDef.push(false)
+            scratch.readBeforeDefInDefBlock.push(false)
+            scratch.hasCallWrite.push(false)
+            scratch.firstWriteBlock.push(noMirBlock)
         }
 
         // 2. Single linear scan over all blocks: collect uses, defs, disqualifiers, and CFG preds.
-        var predLists = Vec::<Vec<MirBlockId>>.withCapacity(blockCount)
-        var predCounts = Vec::<USize>.withCapacity(blockCount)
-        for _ in 0..blockCount {
-            predLists.push(Vec::<MirBlockId>.withCapacity(2))
-            predCounts.push(0)
-        }
-
         for b in 0..blockCount {
+            let bId: MirBlockId = U32.truncate(b as U64)
             let blk = mirFn.blocks.at(b)
             let stamp = b + 1
             for s in 0..blk.statements.len() {
@@ -227,52 +224,28 @@ impl LlvmEmitter {
                 match st.kind {
                     .Assign => {
                         // A) Scan RHS reads and address-takes BEFORE LHS write.
-                        let rv = st.rvalue
-                        match rv.kind {
+                        match st.rvalueKind {
                             .Use | .Unary | .Cast => {
-                                self.ssaScanOperandRead(
-                                    mirFn, rv.operand, b, stamp, false,
-                                    mut referenced, mut disqualified, mut readCount,
-                                    lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                                )
+                                let op = mirFn.operandAt(st.payloadId)
+                                self.ssaScanOperandRead(mirFn, op, bId, stamp, false, mut scratch)
                             }
                             .Binary => {
-                                self.ssaScanOperandRead(
-                                    mirFn, rv.operand, b, stamp, false,
-                                    mut referenced, mut disqualified, mut readCount,
-                                    lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                                )
-                                self.ssaScanOperandRead(
-                                    mirFn, rv.rhsOperand, b, stamp, false,
-                                    mut referenced, mut disqualified, mut readCount,
-                                    lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                                )
+                                let bp = mirFn.binaryPayload(st.payloadId)
+                                self.ssaScanOperandRead(mirFn, mirFn.operandAt(bp.lhs), bId, stamp, false, mut scratch)
+                                self.ssaScanOperandRead(mirFn, mirFn.operandAt(bp.rhs), bId, stamp, false, mut scratch)
                             }
                             .Borrow | .SingletonView => {
-                                self.ssaScanPlaceRead(
-                                    mirFn, rv.place, b, stamp, true,
-                                    mut referenced, mut disqualified, mut readCount,
-                                    lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                                )
+                                let srcPlace = mirFn.placePayload(st.payloadId)
+                                self.ssaScanPlaceRead(mirFn, srcPlace, bId, stamp, true, mut scratch)
                             }
                             .Len | .Discriminant => {
-                                self.ssaScanOperandRead(
-                                    mirFn, rv.operand, b, stamp, true,
-                                    mut referenced, mut disqualified, mut readCount,
-                                    lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                                )
-                                if rv.place.local < localCount {
-                                    let _ = referenced.replaceAt(rv.place.local, true)
-                                    let _ = disqualified.replaceAt(rv.place.local, true)
-                                }
+                                let op = mirFn.operandAt(st.payloadId)
+                                self.ssaScanOperandRead(mirFn, op, bId, stamp, true, mut scratch)
                             }
                             .Aggregate => {
-                                for fi in 0..rv.fields.len() {
-                                    self.ssaScanOperandRead(
-                                        mirFn, rv.fields.at(fi), b, stamp, false,
-                                        mut referenced, mut disqualified, mut readCount,
-                                        lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                                    )
+                                let agg = mirFn.aggregatePayload(st.payloadId)
+                                for fi in 0..agg.fieldCount() {
+                                    self.ssaScanOperandRead(mirFn, mirFn.aggregateFieldAt(agg, fi), bId, stamp, false, mut scratch)
                                 }
                             }
                             .SizeOf | .AlignOf | .OffsetOf | .StaticAddr => {}
@@ -280,76 +253,68 @@ impl LlvmEmitter {
 
                         // B) Scan LHS destination write (or write-through for projections / borrowPosition ReadWrite).
                         let dst = st.destination
-                        self.ssaScanPlaceProjections(
-                            mirFn, dst, b, stamp,
-                            mut referenced, mut disqualified, mut readCount,
-                            lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                        )
-                        if dst.local < localCount {
+                        self.ssaScanPlaceProjections(mirFn, dst, bId, stamp, mut scratch)
+                        if dst.local != noMirLocal && (dst.local as USize) < localCount {
                             let dl = dst.local
-                            let _ = referenced.replaceAt(dl, true)
-                            let dInfo = mirFn.locals.at(dl)
-                            if dst.projections.len() > 0 {
+                            let dlIdx = dl as USize
+                            let _ = scratch.referenced.replaceAt(dlIdx, true)
+                            let dInfo = mirFn.locals.at(dlIdx)
+                            if dst.projLen > 0 {
                                 if dInfo.borrowPosition {
                                     // Writing to `r.field` reads the pointer register `r`.
-                                    self.ssaNoteRead(
-                                        dl, b, stamp, mut readCount, lastDefStamp,
-                                        mut everReadBeforeDef, mut readBlocks,
-                                    )
+                                    self.ssaNoteRead(dl, bId, stamp, mut scratch)
                                 } else {
-                                    let _ = disqualified.replaceAt(dl, true)
+                                    let _ = scratch.disqualified.replaceAt(dlIdx, true)
                                 }
                             } else if dInfo.borrowPosition && dst.access == .ReadWrite {
                                 // Writing `*r = val` reads the pointer register `r`.
-                                self.ssaNoteRead(
-                                    dl, b, stamp, mut readCount, lastDefStamp,
-                                    mut everReadBeforeDef, mut readBlocks,
-                                )
+                                self.ssaNoteRead(dl, bId, stamp, mut scratch)
                             } else {
                                 // Whole-local definition of `dl`.
-                                if rv.kind == .Aggregate {
-                                    let _ = disqualified.replaceAt(dl, true)
+                                if st.rvalueKind == .Aggregate {
+                                    let _ = scratch.disqualified.replaceAt(dlIdx, true)
                                 } else if dInfo.borrowPosition {
                                     // Only handle clean pointer-binding forms in emitAssign.
-                                    let isPtrBind = rv.kind == .StaticAddr || rv.kind == .Borrow ||
-                                        (rv.kind == .Use &&
-                                            (rv.operand.kind == .Copy || rv.operand.kind == .Move) &&
-                                            rv.operand.place.local < localCount &&
-                                            rv.operand.place.projections.len() == 0 &&
-                                            (mirFn.locals.at(rv.operand.place.local).borrowPosition ||
-                                             mirFn.locals.at(rv.operand.place.local).passByPtr))
+                                    var isPtrBind = st.rvalueKind == .StaticAddr || st.rvalueKind == .Borrow
+                                    if !isPtrBind && st.rvalueKind == .Use {
+                                        let op = mirFn.operandAt(st.payloadId)
+                                        if (op.kind == .Copy || op.kind == .Move) &&
+                                            op.place.local != noMirLocal &&
+                                            (op.place.local as USize) < localCount &&
+                                            op.place.projLen == 0 {
+                                            let srcInfo = mirFn.locals.at(op.place.local as USize)
+                                            isPtrBind = srcInfo.borrowPosition || srcInfo.passByPtr
+                                        }
+                                    }
                                     if !isPtrBind {
-                                        let _ = disqualified.replaceAt(dl, true)
+                                        let _ = scratch.disqualified.replaceAt(dlIdx, true)
                                     }
                                 }
-                                if lastDefStamp.at(dl) != stamp && readCount.at(dl) > 0 {
+                                if scratch.lastDefStamp.at(dlIdx) != stamp && scratch.readCount.at(dlIdx) > 0 {
                                     // Check if `dl` was read earlier in THIS block before this write.
-                                    let rblks = readBlocks.at(dl)
-                                    if rblks.len() > 0 && rblks.at(rblks.len() - 1) == b {
-                                        let _ = readBeforeDefInDefBlock.replaceAt(dl, true)
+                                    let rblks = scratch.readBlocks.at(dlIdx)
+                                    if rblks.len() > 0 && rblks.at(rblks.len() - 1) == bId {
+                                        let _ = scratch.readBeforeDefInDefBlock.replaceAt(dlIdx, true)
                                     }
                                 }
-                                let _ = lastDefStamp.replaceAt(dl, stamp)
-                                let wc = writeCount.at(dl)
+                                let _ = scratch.lastDefStamp.replaceAt(dlIdx, stamp)
+                                let wc = scratch.writeCount.at(dlIdx)
                                 if wc == 0 {
-                                    let _ = firstWriteBlock.replaceAt(dl, b)
+                                    let _ = scratch.firstWriteBlock.replaceAt(dlIdx, bId)
                                 }
-                                let _ = writeCount.replaceAt(dl, wc + 1)
+                                let _ = scratch.writeCount.replaceAt(dlIdx, wc + 1)
                                 if wc < 18 {
-                                    writeBlocks.atMut(dl).push(b)
+                                    scratch.writeBlocks.atMut(dlIdx).push(bId)
                                 }
                             }
                         }
                     }
                     .Deinit => {
-                        self.ssaScanPlaceProjections(
-                            mirFn, st.destination, b, stamp,
-                            mut referenced, mut disqualified, mut readCount,
-                            lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                        )
-                        if st.destination.local < localCount {
-                            let _ = referenced.replaceAt(st.destination.local, true)
-                            let _ = disqualified.replaceAt(st.destination.local, true)
+                        self.ssaScanPlaceProjections(mirFn, st.destination, bId, stamp, mut scratch)
+                        if st.destination.local != noMirLocal && (st.destination.local as USize) < localCount {
+                            let dlIdx = st.destination.local as USize
+                            let _ = scratch.referenced.replaceAt(dlIdx, true)
+                            let _ = scratch.disqualified.replaceAt(dlIdx, true)
                         }
                     }
                     .StorageLive | .StorageDead | .SetDropFlag | .Suspend | .Nop => {}
@@ -360,173 +325,150 @@ impl LlvmEmitter {
             let term = blk.terminator
             match term.kind {
                 .Goto => {
-                    noteDomBitSetPred(b, term.next.target, blockCount, mut predLists, mut predCounts)
+                    noteDomBitSetPred(bId, term.next, blockCount, mut scratch.predLists, mut scratch.predCounts)
                 }
                 .SwitchInt => {
-                    self.ssaScanOperandRead(
-                        mirFn, term.discriminant, b, stamp, false,
-                        mut referenced, mut disqualified, mut readCount,
-                        lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                    )
-                    noteDomBitSetPred(b, term.otherwise.target, blockCount, mut predLists, mut predCounts)
-                    for ti in 0..term.targets.len() {
+                    let sp = mirFn.switchPayload(term.payloadId)
+                    self.ssaScanOperandRead(mirFn, mirFn.operandAt(sp.discriminant), bId, stamp, false, mut scratch)
+                    noteDomBitSetPred(bId, sp.otherwise, blockCount, mut scratch.predLists, mut scratch.predCounts)
+                    for ti in 0..sp.targetCount() {
                         noteDomBitSetPred(
-                            b, term.targets.at(ti).target.target, blockCount,
-                            mut predLists, mut predCounts,
+                            bId, mirFn.switchTargetAt(sp, ti).target, blockCount,
+                            mut scratch.predLists, mut scratch.predCounts,
                         )
                     }
                 }
                 .Call | .IndirectCall | .DynamicCall => {
-                    self.ssaScanOperandRead(
-                        mirFn, term.callee, b, stamp, false,
-                        mut referenced, mut disqualified, mut readCount,
-                        lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                    )
-                    for a in 0..term.args.len() {
-                        let arg = term.args.at(a)
-                        let takeAddr = self.ssaCallArgTakesAddress(term, a, arg)
-                        self.ssaScanOperandRead(
-                            mirFn, arg, b, stamp, takeAddr,
-                            mut referenced, mut disqualified, mut readCount,
-                            lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                        )
+                    let cp = mirFn.callPayload(term.payloadId)
+                    self.ssaScanOperandRead(mirFn, mirFn.operandAt(cp.callee), bId, stamp, false, mut scratch)
+                    for a in 0..cp.argCount() {
+                        let arg = mirFn.callArgAt(cp, a)
+                        let takeAddr = self.ssaCallArgTakesAddress(mirFn, term, cp, a, arg)
+                        self.ssaScanOperandRead(mirFn, arg, bId, stamp, takeAddr, mut scratch)
                     }
-                    if term.hasDestination && term.destination.local < localCount {
-                        let dst = term.destination
-                        self.ssaScanPlaceProjections(
-                            mirFn, dst, b, stamp,
-                            mut referenced, mut disqualified, mut readCount,
-                            lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                        )
+                    if cp.hasDestination && cp.destination.local != noMirLocal &&
+                        (cp.destination.local as USize) < localCount {
+                        let dst = cp.destination
+                        self.ssaScanPlaceProjections(mirFn, dst, bId, stamp, mut scratch)
                         let dl = dst.local
-                        let _ = referenced.replaceAt(dl, true)
-                        let dInfo = mirFn.locals.at(dl)
-                        if dst.projections.len() > 0 {
+                        let dlIdx = dl as USize
+                        let _ = scratch.referenced.replaceAt(dlIdx, true)
+                        let dInfo = mirFn.locals.at(dlIdx)
+                        if dst.projLen > 0 {
                             if dInfo.borrowPosition {
-                                self.ssaNoteRead(
-                                    dl, b, stamp, mut readCount, lastDefStamp,
-                                    mut everReadBeforeDef, mut readBlocks,
-                                )
+                                self.ssaNoteRead(dl, bId, stamp, mut scratch)
                             } else {
-                                let _ = disqualified.replaceAt(dl, true)
+                                let _ = scratch.disqualified.replaceAt(dlIdx, true)
                             }
                         } else if dInfo.borrowPosition && dst.access == .ReadWrite {
-                            self.ssaNoteRead(
-                                dl, b, stamp, mut readCount, lastDefStamp,
-                                mut everReadBeforeDef, mut readBlocks,
-                            )
+                            self.ssaNoteRead(dl, bId, stamp, mut scratch)
                         } else {
-                            if !self.ssaCallDestEligible(term, dInfo) || term.hasCleanup {
-                                let _ = disqualified.replaceAt(dl, true)
+                            if !self.ssaCallDestEligible(mirFn, term, cp, dInfo) || term.hasCleanup {
+                                let _ = scratch.disqualified.replaceAt(dlIdx, true)
                             }
-                            if lastDefStamp.at(dl) != stamp && readCount.at(dl) > 0 {
-                                let rblks = readBlocks.at(dl)
-                                if rblks.len() > 0 && rblks.at(rblks.len() - 1) == b {
-                                    let _ = readBeforeDefInDefBlock.replaceAt(dl, true)
+                            if scratch.lastDefStamp.at(dlIdx) != stamp && scratch.readCount.at(dlIdx) > 0 {
+                                let rblks = scratch.readBlocks.at(dlIdx)
+                                if rblks.len() > 0 && rblks.at(rblks.len() - 1) == bId {
+                                    let _ = scratch.readBeforeDefInDefBlock.replaceAt(dlIdx, true)
                                 }
                             }
-                            let _ = lastDefStamp.replaceAt(dl, stamp)
-                            let _ = hasCallWrite.replaceAt(dl, true)
-                            let wc = writeCount.at(dl)
+                            let _ = scratch.lastDefStamp.replaceAt(dlIdx, stamp)
+                            let _ = scratch.hasCallWrite.replaceAt(dlIdx, true)
+                            let wc = scratch.writeCount.at(dlIdx)
                             if wc == 0 {
-                                let _ = firstWriteBlock.replaceAt(dl, b)
+                                let _ = scratch.firstWriteBlock.replaceAt(dlIdx, bId)
                             }
-                            let _ = writeCount.replaceAt(dl, wc + 1)
+                            let _ = scratch.writeCount.replaceAt(dlIdx, wc + 1)
                             if wc < 18 {
-                                writeBlocks.atMut(dl).push(b)
+                                scratch.writeBlocks.atMut(dlIdx).push(bId)
                             }
                         }
                     }
-                    noteDomBitSetPred(b, term.next.target, blockCount, mut predLists, mut predCounts)
+                    noteDomBitSetPred(bId, term.next, blockCount, mut scratch.predLists, mut scratch.predCounts)
                 }
                 .Return => {
-                    if !returnsSret && returnLocal < localCount {
-                        let _ = referenced.replaceAt(returnLocal, true)
-                        let retStr = self.returnTypeString(mirFn.locals.at(returnLocal).typeId)
+                    if !returnsSret && returnLocal != noMirLocal && (returnLocal as USize) < localCount {
+                        let rIdx = returnLocal as USize
+                        let _ = scratch.referenced.replaceAt(rIdx, true)
+                        let retStr = self.returnTypeString(mirFn.locals.at(rIdx).typeId())
                         if self.state.returnsPtr || retStr.view() != "void" {
-                            self.ssaNoteRead(
-                                returnLocal, b, stamp, mut readCount, lastDefStamp,
-                                mut everReadBeforeDef, mut readBlocks,
-                            )
+                            self.ssaNoteRead(returnLocal, bId, stamp, mut scratch)
                         }
                     }
                 }
                 .Drop => {
-                    self.ssaScanPlaceProjections(
-                        mirFn, term.dropPlace, b, stamp,
-                        mut referenced, mut disqualified, mut readCount,
-                        lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                    )
-                    if term.dropPlace.local < localCount {
-                        let _ = referenced.replaceAt(term.dropPlace.local, true)
-                        let _ = disqualified.replaceAt(term.dropPlace.local, true)
+                    let dp = mirFn.dropPayload(term.payloadId)
+                    self.ssaScanPlaceProjections(mirFn, dp.dropPlace, bId, stamp, mut scratch)
+                    if dp.dropPlace.local != noMirLocal && (dp.dropPlace.local as USize) < localCount {
+                        let dlIdx = dp.dropPlace.local as USize
+                        let _ = scratch.referenced.replaceAt(dlIdx, true)
+                        let _ = scratch.disqualified.replaceAt(dlIdx, true)
                     }
-                    noteDomBitSetPred(b, term.next.target, blockCount, mut predLists, mut predCounts)
+                    noteDomBitSetPred(bId, term.next, blockCount, mut scratch.predLists, mut scratch.predCounts)
                 }
                 .AwaitCheck => {
-                    if term.dropPlace.local < localCount {
-                        let _ = referenced.replaceAt(term.dropPlace.local, true)
-                        let _ = disqualified.replaceAt(term.dropPlace.local, true)
+                    let ap = mirFn.awaitPayload(term.payloadId)
+                    if ap.dropPlace.local != noMirLocal && (ap.dropPlace.local as USize) < localCount {
+                        let idx = ap.dropPlace.local as USize
+                        let _ = scratch.referenced.replaceAt(idx, true)
+                        let _ = scratch.disqualified.replaceAt(idx, true)
                     }
-                    if term.resultPlace.local < localCount {
-                        let _ = referenced.replaceAt(term.resultPlace.local, true)
-                        let _ = disqualified.replaceAt(term.resultPlace.local, true)
+                    if ap.resultPlace.local != noMirLocal && (ap.resultPlace.local as USize) < localCount {
+                        let idx = ap.resultPlace.local as USize
+                        let _ = scratch.referenced.replaceAt(idx, true)
+                        let _ = scratch.disqualified.replaceAt(idx, true)
                     }
-                    noteDomBitSetPred(b, term.next.target, blockCount, mut predLists, mut predCounts)
-                    noteDomBitSetPred(b, term.otherwise.target, blockCount, mut predLists, mut predCounts)
+                    noteDomBitSetPred(bId, term.next, blockCount, mut scratch.predLists, mut scratch.predCounts)
+                    noteDomBitSetPred(bId, ap.otherwise, blockCount, mut scratch.predLists, mut scratch.predCounts)
                 }
                 .Panic | .Oom => {
-                    for a in 0..term.args.len() {
-                        self.ssaScanOperandRead(
-                            mirFn, term.args.at(a), b, stamp, false,
-                            mut referenced, mut disqualified, mut readCount,
-                            lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-                        )
+                    let pp = mirFn.panicPayload(term.payloadId)
+                    for a in 0..pp.argCount() {
+                        self.ssaScanOperandRead(mirFn, mirFn.panicArgAt(pp, a), bId, stamp, false, mut scratch)
                     }
                 }
                 .Unreachable | .AsyncFinish => {}
             }
             if term.hasCleanup {
-                noteDomBitSetPred(b, term.cleanup.target, blockCount, mut predLists, mut predCounts)
+                noteDomBitSetPred(bId, term.cleanup, blockCount, mut scratch.predLists, mut scratch.predCounts)
             }
         }
 
         // 3. Fast RPO BitSet dominators (only needed if blockCount > 1 and <= ssaMaxDomBlocks).
         var domWords: USize = 0
-        var domBits = Vec::<U64>.withCapacity(0)
         if blockCount > 1 && blockCount <= ssaMaxDomBlocks {
             domWords = (blockCount + 63) / 64
             let total = blockCount * domWords
-            domBits = Vec::<U64>.withCapacity(total)
+            scratch.domBits.reserve(total)
             for _ in 0..total {
-                domBits.push(ssaAllOnesU64)
+                scratch.domBits.push(ssaAllOnesU64)
             }
             // Entry block 0 is dominated only by {0}.
             for w in 0..domWords {
-                let _ = domBits.replaceAt(w, if w == 0 { 1 as U64 } else { 0 as U64 })
+                let _ = scratch.domBits.replaceAt(w, if w == 0 { 1 as U64 } else { 0 as U64 })
             }
             var iter: USize = 0
             while iter < 16 {
                 var domChanged = false
                 for b in 1..blockCount {
-                    let preds = predLists.at(b)
+                    let preds = scratch.predLists.at(b)
                     if preds.len() == 0 {
                         continue
                     }
                     let base = b * domWords
-                    let p0Base = preds.at(0) * domWords
+                    let p0Base = (preds.at(0) as USize) * domWords
                     let selfWord = b / 64
                     let selfMask: U64 = (1 as U64) << ((b % 64) as U64)
                     for w in 0..domWords {
-                        var inter = domBits.at(p0Base + w)
+                        var inter = scratch.domBits.at(p0Base + w)
                         for pi in 1..preds.len() {
-                            inter = inter & domBits.at(preds.at(pi) * domWords + w)
+                            inter = inter & scratch.domBits.at((preds.at(pi) as USize) * domWords + w)
                         }
                         if w == selfWord {
                             inter = inter | selfMask
                         }
-                        if inter != domBits.at(base + w) {
-                            let _ = domBits.replaceAt(base + w, inter)
+                        if inter != scratch.domBits.at(base + w) {
+                            let _ = scratch.domBits.replaceAt(base + w, inter)
                             domChanged = true
                         }
                     }
@@ -540,23 +482,24 @@ impl LlvmEmitter {
 
         // 4. Classify each local into unused / ssaUnit / ssaParam / ssaBlockLocal / ssaSingleDef / ssaDiamondPhi.
         for l in 0..localCount {
+            let lId: MirLocalId = U32.truncate(l as U64)
             let info = mirFn.locals.at(l)
             let isCapture = capEnd > capStart && l >= capStart && l < capEnd
-            if !referenced.at(l) && !isCapture && !info.hasDropFlag &&
-                !(returnsSret && l == returnLocal) {
+            if !scratch.referenced.at(l) && !isCapture && !info.hasDropFlag &&
+                !(returnsSret && lId == returnLocal) {
                 let _ = unusedLocals.replaceAt(l, true)
                 continue
             }
-            if disqualified.at(l) || !eligible.at(l) {
+            if scratch.disqualified.at(l) || !scratch.eligible.at(l) {
                 continue
             }
-            if isUnitLocal.at(l) {
+            if scratch.isUnitLocal.at(l) {
                 let _ = ssaKind.replaceAt(l, ssaUnit)
                 continue
             }
-            let wc = writeCount.at(l)
+            let wc = scratch.writeCount.at(l)
             if info.kind == .Parameter {
-                if wc == 0 && !self.localPointerParam(l) && !directC {
+                if wc == 0 && !self.localPointerParam(lId) && !directC {
                     let _ = ssaKind.replaceAt(l, ssaParam)
                 }
                 continue
@@ -567,25 +510,25 @@ impl LlvmEmitter {
             }
 
             // A) Block-local SSA: every read is preceded by a write in the SAME block (no phi needed!).
-            if !everReadBeforeDef.at(l) && !hasCallWrite.at(l) {
+            if !scratch.everReadBeforeDef.at(l) && !scratch.hasCallWrite.at(l) {
                 let _ = ssaKind.replaceAt(l, ssaBlockLocal)
                 continue
             }
 
             // B) Single-def dominating SSA: unique write in defB dominates all reads & defB <= useB.
             if wc == 1 {
-                let defB = firstWriteBlock.at(l)
-                if defB < blockCount && !readBeforeDefInDefBlock.at(l) {
+                let defB = scratch.firstWriteBlock.at(l)
+                if defB != noMirBlock && (defB as USize) < blockCount && !scratch.readBeforeDefInDefBlock.at(l) {
                     var allDom = true
-                    let rblks = readBlocks.at(l)
+                    let rblks = scratch.readBlocks.at(l)
                     for ri in 0..rblks.len() {
                         let ub = rblks.at(ri)
                         if ub == defB {
-                            if hasCallWrite.at(l) {
+                            if scratch.hasCallWrite.at(l) {
                                 allDom = false
                                 break
                             }
-                        } else if defB > ub || !blockDominates(domBits, domWords, defB, ub) {
+                        } else if defB > ub || !blockDominates(scratch.domBits, domWords, defB, ub) {
                             allDom = false
                             break
                         }
@@ -601,8 +544,8 @@ impl LlvmEmitter {
             //    of a single merge block M (covering all predCount[M] incoming edges), and M
             //    dominates every external read.
             if wc >= 2 && wc <= 16 && blockCount <= ssaMaxDomBlocks &&
-                writeBlocks.at(l).len() == wc && !readBeforeDefInDefBlock.at(l) {
-                let wbs = writeBlocks.at(l)
+                scratch.writeBlocks.at(l).len() == wc && !scratch.readBeforeDefInDefBlock.at(l) {
+                let wbs = scratch.writeBlocks.at(l)
                 var mergeBlock: MirBlockId = noMirBlock
                 var validDiamond = true
                 for wi in 0..wc {
@@ -616,18 +559,19 @@ impl LlvmEmitter {
                     if !validDiamond {
                         break
                     }
-                    let term = mirFn.blocks.at(wb).terminator
-                    let target: MirBlockId = if term.kind == .Goto && !term.hasCleanup {
-                        term.next.target
+                    let term = mirFn.blocks.at(wb as USize).terminator
+                    var target: MirBlockId = noMirBlock
+                    if term.kind == .Goto && !term.hasCleanup {
+                        target = term.next
                     } else if (term.kind == .Call || term.kind == .IndirectCall ||
-                        term.kind == .DynamicCall) && !term.hasCleanup &&
-                        term.hasDestination && term.destination.local == l &&
-                        term.destination.projections.len() == 0 {
-                        term.next.target
-                    } else {
-                        noMirBlock
+                        term.kind == .DynamicCall) && !term.hasCleanup {
+                        let cp = mirFn.callPayload(term.payloadId)
+                        if cp.hasDestination && cp.destination.local == lId &&
+                            cp.destination.projLen == 0 {
+                            target = term.next
+                        }
                     }
-                    if target >= blockCount || target <= wb {
+                    if target == noMirBlock || (target as USize) >= blockCount || target <= wb {
                         validDiamond = false
                         break
                     }
@@ -638,8 +582,9 @@ impl LlvmEmitter {
                         break
                     }
                 }
-                if validDiamond && mergeBlock < blockCount && predCounts.at(mergeBlock) == wc {
-                    let rblks = readBlocks.at(l)
+                if validDiamond && mergeBlock != noMirBlock && (mergeBlock as USize) < blockCount &&
+                    scratch.predCounts.at(mergeBlock as USize) == wc {
+                    let rblks = scratch.readBlocks.at(l)
                     for ri in 0..rblks.len() {
                         let ub = rblks.at(ri)
                         var inWriteSet = false
@@ -650,20 +595,20 @@ impl LlvmEmitter {
                             }
                         }
                         if inWriteSet {
-                            if mirFn.blocks.at(ub).terminator.kind != .Goto {
+                            if mirFn.blocks.at(ub as USize).terminator.kind != .Goto {
                                 validDiamond = false
                                 break
                             }
                             continue
                         }
-                        if ub < mergeBlock || !blockDominates(domBits, domWords, mergeBlock, ub) {
+                        if ub < mergeBlock || !blockDominates(scratch.domBits, domWords, mergeBlock, ub) {
                             validDiamond = false
                             break
                         }
                     }
                     if validDiamond {
                         let _ = ssaKind.replaceAt(l, ssaDiamondPhi)
-                        blockPhiLocals.atMut(mergeBlock).push(l)
+                        blockPhiLocals.atMut(mergeBlock as USize).push(lId)
                     }
                 }
             }
@@ -684,16 +629,14 @@ impl LlvmEmitter {
         local: MirLocalId,
         blockId: MirBlockId,
         stamp: USize,
-        mut readCount: Vec<USize>,
-        lastDefStamp: Vec<USize>,
-        mut everReadBeforeDef: Vec<Bool>,
-        mut readBlocks: Vec<Vec<MirBlockId>>,
+        mut scratch: SsaScratch,
     ) {
-        let _ = readCount.replaceAt(local, readCount.at(local) + 1)
-        if lastDefStamp.at(local) != stamp {
-            let _ = everReadBeforeDef.replaceAt(local, true)
+        let lIdx = local as USize
+        let _ = scratch.readCount.replaceAt(lIdx, scratch.readCount.at(lIdx) + 1)
+        if scratch.lastDefStamp.at(lIdx) != stamp {
+            let _ = scratch.everReadBeforeDef.replaceAt(lIdx, true)
         }
-        var rblks = readBlocks.atMut(local)
+        var rblks = scratch.readBlocks.atMut(lIdx)
         pushUniqueBlock(mut rblks, blockId)
     }
 
@@ -703,26 +646,18 @@ impl LlvmEmitter {
         place: MirPlace,
         blockId: MirBlockId,
         stamp: USize,
-        mut referenced: Vec<Bool>,
-        mut disqualified: Vec<Bool>,
-        mut readCount: Vec<USize>,
-        lastDefStamp: Vec<USize>,
-        mut everReadBeforeDef: Vec<Bool>,
-        mut readBlocks: Vec<Vec<MirBlockId>>,
+        mut scratch: SsaScratch,
     ) {
         let localCount = mirFn.locals.len()
-        for pi in 0..place.projections.len() {
-            let proj = place.projections.at(pi)
-            if proj.kind == .Index && proj.indexLocal < localCount {
+        for pi in 0..place.projectionCount() {
+            let proj = mirFn.projectionAt(place, pi)
+            if proj.kind == .Index && proj.indexLocal != noMirLocal &&
+                (proj.indexLocal as USize) < localCount {
                 let il = proj.indexLocal
-                let _ = referenced.replaceAt(il, true)
-                self.ssaNoteRead(
-                    il, blockId, stamp, mut readCount, lastDefStamp,
-                    mut everReadBeforeDef, mut readBlocks,
-                )
+                let _ = scratch.referenced.replaceAt(il as USize, true)
+                self.ssaNoteRead(il, blockId, stamp, mut scratch)
             }
         }
-        let _ = disqualified
     }
 
     fun ssaScanPlaceRead(
@@ -732,32 +667,21 @@ impl LlvmEmitter {
         blockId: MirBlockId,
         stamp: USize,
         takesAddress: Bool,
-        mut referenced: Vec<Bool>,
-        mut disqualified: Vec<Bool>,
-        mut readCount: Vec<USize>,
-        lastDefStamp: Vec<USize>,
-        mut everReadBeforeDef: Vec<Bool>,
-        mut readBlocks: Vec<Vec<MirBlockId>>,
+        mut scratch: SsaScratch,
     ) {
-        self.ssaScanPlaceProjections(
-            mirFn, place, blockId, stamp,
-            mut referenced, mut disqualified, mut readCount,
-            lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-        )
+        self.ssaScanPlaceProjections(mirFn, place, blockId, stamp, mut scratch)
         let localCount = mirFn.locals.len()
-        if place.local >= localCount {
+        if place.local == noMirLocal || (place.local as USize) >= localCount {
             return
         }
         let l = place.local
-        let _ = referenced.replaceAt(l, true)
-        let info = mirFn.locals.at(l)
-        if !info.borrowPosition && (takesAddress || place.projections.len() > 0) {
-            let _ = disqualified.replaceAt(l, true)
+        let lIdx = l as USize
+        let _ = scratch.referenced.replaceAt(lIdx, true)
+        let info = mirFn.locals.at(lIdx)
+        if !info.borrowPosition && (takesAddress || place.projLen > 0) {
+            let _ = scratch.disqualified.replaceAt(lIdx, true)
         }
-        self.ssaNoteRead(
-            l, blockId, stamp, mut readCount, lastDefStamp,
-            mut everReadBeforeDef, mut readBlocks,
-        )
+        self.ssaNoteRead(l, blockId, stamp, mut scratch)
     }
 
     fun ssaScanOperandRead(
@@ -767,23 +691,21 @@ impl LlvmEmitter {
         blockId: MirBlockId,
         stamp: USize,
         takesAddress: Bool,
-        mut referenced: Vec<Bool>,
-        mut disqualified: Vec<Bool>,
-        mut readCount: Vec<USize>,
-        lastDefStamp: Vec<USize>,
-        mut everReadBeforeDef: Vec<Bool>,
-        mut readBlocks: Vec<Vec<MirBlockId>>,
+        mut scratch: SsaScratch,
     ) {
         if op.kind == .Copy || op.kind == .Move {
-            self.ssaScanPlaceRead(
-                mirFn, op.place, blockId, stamp, takesAddress,
-                mut referenced, mut disqualified, mut readCount,
-                lastDefStamp, mut everReadBeforeDef, mut readBlocks,
-            )
+            self.ssaScanPlaceRead(mirFn, op.place, blockId, stamp, takesAddress, mut scratch)
         }
     }
 
-    fun ssaCallArgTakesAddress(self, term: MirTerminator, argIndex: USize, arg: MirOperand) -> Bool {
+    fun ssaCallArgTakesAddress(
+        self,
+        mirFn: MirFunction,
+        term: MirTerminator,
+        cp: MirCallPayload,
+        argIndex: USize,
+        arg: MirOperand,
+    ) -> Bool {
         if arg.kind != .Copy && arg.kind != .Move {
             return false
         }
@@ -793,28 +715,32 @@ impl LlvmEmitter {
         if arg.place.access == .BorrowMutable || arg.place.access == .ReadWrite {
             return true
         }
-        if term.kind == .Call && term.callee.kind == .Function &&
-            term.callee.fnId != noHirFn && term.callee.fnId < self.hir.functions.len() {
-            let callee = self.hir.function(term.callee.fnId)
-            if argIndex >= callee.params.len() {
-                return true
+        let calleeOp = mirFn.operandAt(cp.callee)
+        if term.kind == .Call && calleeOp.kind == .Function {
+            let calleeFnId = calleeOp.fnId()
+            if calleeFnId != noHirFn && (calleeFnId as USize) < self.hir.functions.len() {
+                let callee = self.hir.function(calleeFnId)
+                if argIndex >= callee.params.len() {
+                    return true
+                }
+                let p = callee.params.at(argIndex)
+                let pResolved = self.resolveAliasType(p.typeId)
+                if (pResolved as USize) < self.hir.types.len() && self.hir.typeAt(pResolved).kind == .DynInterface {
+                    return true
+                }
+                let mode = self.paramAbiMode(p.access, p.typeId, self.usesDirectCAbi(calleeFnId))
+                return mode != .Direct
             }
-            let p = callee.params.at(argIndex)
-            let pResolved = self.resolveAliasType(p.typeId)
-            if pResolved < self.hir.types.len() && self.hir.typeAt(pResolved).kind == .DynInterface {
-                return true
-            }
-            let mode = self.paramAbiMode(p.access, p.typeId, self.usesDirectCAbi(term.callee.fnId))
-            return mode != .Direct
         }
         if term.kind == .DynamicCall {
-            if term.dispatchFn != noHirFn && term.dispatchFn < self.hir.functions.len() {
-                let df = self.hir.function(term.dispatchFn)
+            let dispatchFn = cp.dispatchFn()
+            if dispatchFn != noHirFn && (dispatchFn as USize) < self.hir.functions.len() {
+                let df = self.hir.function(dispatchFn)
                 let pIdx = argIndex + 1
                 if pIdx < df.params.len() {
                     let p = df.params.at(pIdx)
                     let pResolved = self.resolveAliasType(p.typeId)
-                    if pResolved < self.hir.types.len() && self.hir.typeAt(pResolved).kind == .DynInterface {
+                    if (pResolved as USize) < self.hir.types.len() && self.hir.typeAt(pResolved).kind == .DynInterface {
                         return true
                     }
                     let mode = self.paramAbiMode(p.access, p.typeId, false)
@@ -834,37 +760,48 @@ impl LlvmEmitter {
         return false
     }
 
-    fun ssaCallDestEligible(self, term: MirTerminator, destInfo: MirLocal) -> Bool {
-        let destTyText = self.typeString(destInfo.typeId)
-        if term.kind == .Call && term.callee.kind == .Function &&
-            term.callee.fnId != noHirFn && term.callee.fnId < self.hir.functions.len() {
-            let callee = self.hir.function(term.callee.fnId)
-            let cRet = callee.returnType
-            let cReturnsPtr = self.hirReturnsPointer(term.callee.fnId)
-            let cDirectC = self.usesDirectCAbi(term.callee.fnId)
-            let cMode = self.returnAbiMode(cRet, cReturnsPtr, cDirectC)
-            if cMode == .Sret {
-                return false
-            }
-            if cReturnsPtr != destInfo.borrowPosition {
-                return false
-            }
-            if !cReturnsPtr {
-                let cRetText = if cDirectC {
-                    self.directCAbiReturnType(cRet)
-                } else {
-                    self.returnTypeString(cRet)
-                }
-                if cRetText.view() == "void" && destTyText.view() != "{{}}" {
+    fun ssaCallDestEligible(
+        self,
+        mirFn: MirFunction,
+        term: MirTerminator,
+        cp: MirCallPayload,
+        destInfo: MirLocal,
+    ) -> Bool {
+        let destType = destInfo.typeId()
+        let destTyText = self.typeString(destType)
+        let calleeOp = mirFn.operandAt(cp.callee)
+        if term.kind == .Call && calleeOp.kind == .Function {
+            let calleeFnId = calleeOp.fnId()
+            if calleeFnId != noHirFn && (calleeFnId as USize) < self.hir.functions.len() {
+                let callee = self.hir.function(calleeFnId)
+                let cRet = callee.returnType
+                let cReturnsPtr = self.hirReturnsPointer(calleeFnId)
+                let cDirectC = self.usesDirectCAbi(calleeFnId)
+                let cMode = self.returnAbiMode(cRet, cReturnsPtr, cDirectC)
+                if cMode == .Sret {
                     return false
                 }
+                if cReturnsPtr != destInfo.borrowPosition {
+                    return false
+                }
+                if !cReturnsPtr {
+                    let cRetText = if cDirectC {
+                        self.directCAbiReturnType(cRet)
+                    } else {
+                        self.returnTypeString(cRet)
+                    }
+                    if cRetText.view() == "void" && destTyText.view() != "{{}}" {
+                        return false
+                    }
+                }
+                return true
             }
-            return true
         }
-        if term.kind == .DynamicCall && term.dispatchFn != noHirFn &&
-            term.dispatchFn < self.hir.functions.len() {
-            let df = self.hir.function(term.dispatchFn)
-            let cReturnsPtr = self.hirReturnsPointer(term.dispatchFn)
+        let dispatchFn = cp.dispatchFn()
+        if term.kind == .DynamicCall && dispatchFn != noHirFn &&
+            (dispatchFn as USize) < self.hir.functions.len() {
+            let df = self.hir.function(dispatchFn)
+            let cReturnsPtr = self.hirReturnsPointer(dispatchFn)
             let cMode = self.returnAbiMode(df.returnType, cReturnsPtr, false)
             if cMode == .Sret || cReturnsPtr != destInfo.borrowPosition {
                 return false
@@ -879,7 +816,7 @@ impl LlvmEmitter {
             if destInfo.borrowPosition {
                 return false
             }
-            let cMode = self.returnAbiMode(destInfo.typeId, false, false)
+            let cMode = self.returnAbiMode(destType, false, false)
             if cMode == .Sret {
                 return false
             }
@@ -904,29 +841,23 @@ example emitLlvmDirectSsaAndDiamondPhiEliminatesScalarAllocas {
         id: 1, name: String.from("b"), typeId: i32Ty, isMutable: false,
         isParam: true, isSelf: false, access: .Read, viewKind: .None, span: span,
     }
-    var refA = emptyHirExpr(noHirExpr, span, i32Ty, .Local)
+    var refA = hir.newExpr(span, i32Ty, .Local)
     refA.localId = 0
-    let idA = hir.addExpr(move refA)
-    var refB = emptyHirExpr(noHirExpr, span, i32Ty, .Local)
+    let idA = hir.addExpr(refA)
+    var refB = hir.newExpr(span, i32Ty, .Local)
     refB.localId = 1
-    let idB = hir.addExpr(move refB)
-    var addExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Binary)
+    let idB = hir.addExpr(refB)
+    var addExpr = hir.newExpr(span, i32Ty, .Binary)
     addExpr.binaryOp = .AddWrapping
     addExpr.lhs = idA
     addExpr.rhs = idB
-    let idAdd = hir.addExpr(move addExpr)
-    var retExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    let idAdd = hir.addExpr(addExpr)
+    var retExpr = hir.newExpr(span, i32Ty, .Return)
     retExpr.lhs = idAdd
-    let idRet = hir.addExpr(move retExpr)
-    var body = HirBody {
-        id: noHirBody, span: span, statements: Vec::<HirStmt>.withCapacity(1),
-        hasTail: false, tailExpr: noHirExpr,
-    }
-    body.statements.push(HirStmt {
-        span: span, kind: .Expr, pattern: noHirPattern, hasTypeAnnotation: false,
-        typeId: i32Ty, expr: idRet, isMutable: false,
-    })
-    let bodyId = hir.addBody(move body)
+    let idRet = hir.addExpr(retExpr)
+    var stmts = Vec::<HirStmt>.withCapacity(1)
+    stmts.push(hir.makeStmt(span, .Expr, noHirPattern, false, i32Ty, idRet, false))
+    let bodyId = hir.addBodyWithStmts(span, stmts, false, noHirExpr)
     var func = HirFunction {
         id: noHirFn, span: span, moduleId: 0, symbolId: 0,
         defId: String.from("demo::demo.ssa::fun:add"),

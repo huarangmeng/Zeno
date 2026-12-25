@@ -1,5 +1,5 @@
 // ============================================================================
-// Backend contract: MIR and LLVM IR emission interface
+// Backend contract: Compact MIR and LLVM IR emission interface (P10.1 + P10.3)
 // ----------------------------------------------------------------------------
 // Entry points for MIR lowering and LLVM IR emission:
 //   - lowerMir.zn:
@@ -9,28 +9,42 @@
 //   - cli/options.zn:
 //       pub fun formatPublicApi(summary: PublicApiSummary) -> String
 //
-// MIR functions, locals, drop flags, and basic blocks live in index-ordered
-// Vec arenas to guarantee byte-identical LLVM IR across bootstrap generations.
+// P10.1/P10.3 compact representation:
+//   - All MIR local/block/fn/dropFlag/operand/payload/span handles are 32-bit U32.
+//   - MirStmt (32 B), MirTerminator (20 B), MirPlace (16 B), MirOperand (24 B),
+//     MirLocal (36 B), and MirDropFlag (16 B) are `copy struct` values with zero
+//     embedded heap containers.
+//   - Variable-sized / operation-specific data live in specialized per-function
+//     side tables: `callPayloads`, `aggregatePayloads`, `switchPayloads`,
+//     `dropPayloads`, `awaitPayloads`, `panicPayloads`, `binaryPayloads`,
+//     `placePayloads`, `projections`, `operands`, `constPool`, `spans`, `strings`.
 // ============================================================================
 
 use zeno.diag.{Diagnostic, FileId, FileTable, Position, Span, hasErrorDiagnostic}
 use zeno.hir.{
-    HirAccessMode, HirBinaryOp, HirBodyId, HirConstValue, HirDeclId, HirEffectBits, HirFnId,
-    HirGenericArg, HirModule, HirTrustLevel, HirTypeId, HirUnaryOp, HirViewKind,
-    effectNone, emptyHirConstValue, noHirDecl, noHirFn, noHirType,
+    HirAccessMode, HirBinaryOp, HirBodyId, HirConstKind, HirConstValue, HirDeclId, HirEffectBits,
+    HirFnId, HirModule, HirTrustLevel, HirTypeId, HirUnaryOp, HirViewKind, effectNone,
+    emptyHirConstValue, noHirDecl, noHirFn, noHirType,
 }
+use zeno.index.{
+    InternStrId, MirPayloadId, SpanId, SpanTable, allocIndexU32, indexSentinelU32, noInternStr,
+    noMirPayload, noSpan,
+}
+use zeno.intern.StringInterner
 use zeno.manifest.{OomStrategy, PanicStack, PanicStrategy, TargetProfile, zeroSpan}
 
-/// MIR flat arena index handle.
-pub type MirLocalId = USize
-pub type MirBlockId = USize
-pub type MirFnId = USize
-pub type MirDropFlagId = USize
+/// Compact 32-bit MIR flat arena index handles (P10.3).
+pub type MirLocalId = U32
+pub type MirBlockId = U32
+pub type MirFnId = U32
+pub type MirDropFlagId = U32
+pub type MirOperandId = U32
 
-pub const noMirLocal: MirLocalId = 18446744073709551615
-pub const noMirBlock: MirBlockId = 18446744073709551615
-pub const noMirFn: MirFnId = 18446744073709551615
-pub const noMirDropFlag: MirDropFlagId = 18446744073709551615
+pub const noMirLocal: MirLocalId = indexSentinelU32
+pub const noMirBlock: MirBlockId = indexSentinelU32
+pub const noMirFn: MirFnId = indexSentinelU32
+pub const noMirDropFlag: MirDropFlagId = indexSentinelU32
+pub const noMirOperand: MirOperandId = indexSentinelU32
 
 @Derive(Eq, Debug)
 pub copy enum MirLocalKind {
@@ -59,75 +73,123 @@ pub copy enum MirProjectionKind {
     Downcast
 }
 
-pub struct MirProjection {
+/// Compact `copy struct` projection step stored in `MirFunction.projections`.
+pub copy struct MirProjection {
     pub kind: MirProjectionKind
-    pub fieldIndex: USize
-    pub typeId: HirTypeId
+    pub fieldIndex: U32
+    pub typeIdCompact: U32
     pub indexLocal: MirLocalId
-    pub constOffset: U64
-    pub variantDecl: HirDeclId
+    pub variantDeclCompact: U32
     pub variantIndex: U32
+    pub constOffset: U64
+}
+
+impl MirProjection {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun typeId(self) -> HirTypeId {
+        return self.typeIdCompact
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun variantDecl(self) -> HirDeclId {
+        return self.variantDeclCompact
+    }
 }
 
 pub fun fieldProjection(fieldIndex: USize, typeId: HirTypeId) -> MirProjection {
     return MirProjection {
         kind: .Field,
-        fieldIndex: fieldIndex,
-        typeId: typeId,
+        fieldIndex: allocIndexU32(fieldIndex, "MirProjection.fieldIndex"),
+        typeIdCompact: typeId,
         indexLocal: noMirLocal,
-        constOffset: 0,
-        variantDecl: noHirDecl,
+        variantDeclCompact: indexSentinelU32,
         variantIndex: 0,
+        constOffset: 0,
     }
 }
 
-pub struct MirSourcePlace {
-    pub local: MirLocalId
-    pub projections: Vec<MirProjection>
-    /// Guard views act as source barriers: derived views lock only the guard itself, not the underlying container or lock.
-    pub guardBarrier: Bool
+pub fun makeMirProjection(
+    kind: MirProjectionKind,
+    fieldIndex: USize,
+    typeId: HirTypeId,
+    indexLocal: MirLocalId,
+    constOffset: U64,
+    variantDecl: HirDeclId,
+    variantIndex: U32,
+) -> MirProjection {
+    return MirProjection {
+        kind: kind,
+        fieldIndex: allocIndexU32(fieldIndex, "MirProjection.fieldIndex"),
+        typeIdCompact: typeId,
+        indexLocal: indexLocal,
+        variantDeclCompact: variantDecl,
+        variantIndex: variantIndex,
+        constOffset: constOffset,
+    }
 }
 
-pub struct MirPlace {
-    pub span: Span
+/// Compact 16-byte `copy struct` place; projections are sliced from `MirFunction.projections`.
+pub copy struct MirPlace {
+    pub spanId: SpanId
     pub local: MirLocalId
-    pub projections: Vec<MirProjection>
+    pub projStart: U32
+    pub projLen: U16
     pub access: HirAccessMode
 }
 
-pub fun localPlace(span: Span, local: MirLocalId, access: HirAccessMode) -> MirPlace {
+impl MirPlace {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun projectionCount(self) -> USize {
+        return self.projLen as USize
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun hasProjections(self) -> Bool {
+        return self.projLen != 0
+    }
+}
+
+pub fun localPlaceId(spanId: SpanId, local: MirLocalId, access: HirAccessMode) -> MirPlace {
     return MirPlace {
-        span: span,
+        spanId: spanId,
         local: local,
-        projections: Vec::<MirProjection>.withCapacity(0),
+        projStart: 0,
+        projLen: 0,
         access: access,
     }
 }
 
-pub struct MirLocal {
+/// Compact 36-byte `copy struct` MIR local metadata. Anonymous temporaries store
+/// `nameId = noInternStr` without heap string allocation.
+pub copy struct MirLocal {
     pub id: MirLocalId
-    pub span: Span
-    pub name: String
-    pub typeId: HirTypeId
+    pub spanId: SpanId
+    pub nameId: InternStrId
+    pub typeIdCompact: U32
+    pub dropFlag: MirDropFlagId
+    pub fieldDropStart: U32
+    pub fieldDropEnd: U32
     pub kind: MirLocalKind
     pub ownership: MirOwnershipKind
+    pub viewKind: HirViewKind
     pub mutableStorage: Bool
     /// `mut self` and `mut x: T` parameters are passed as ptr in the LLVM ABI.
     pub passByPtr: Bool
     pub hasDropFlag: Bool
-    pub dropFlag: MirDropFlagId
-    pub fieldDropStart: USize
-    pub fieldDropEnd: USize
-    pub viewKind: HirViewKind
-    pub viewSources: Vec<MirSourcePlace>
     pub borrowPosition: Bool
-    pub guardConsumed: Bool
 }
 
-pub fun makeMirLocal(
+impl MirLocal {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun typeId(self) -> HirTypeId {
+        return self.typeIdCompact
+    }
+}
+
+pub fun makeMirLocalCompact(
     id: MirLocalId,
-    span: Span,
-    name: Text,
+    spanId: SpanId,
+    nameId: InternStrId,
     typeId: HirTypeId,
     kind: MirLocalKind,
     ownership: MirOwnershipKind,
@@ -135,21 +197,52 @@ pub fun makeMirLocal(
 ) -> MirLocal {
     return MirLocal {
         id: id,
-        span: span,
-        name: String.from(name),
-        typeId: typeId,
-        kind: kind,
-        ownership: ownership,
-        mutableStorage: mutableStorage,
-        passByPtr: false,
-        hasDropFlag: false,
+        spanId: spanId,
+        nameId: nameId,
+        typeIdCompact: typeId,
         dropFlag: noMirDropFlag,
         fieldDropStart: 0,
         fieldDropEnd: 0,
+        kind: kind,
+        ownership: ownership,
         viewKind: .None,
-        viewSources: Vec::<MirSourcePlace>.withCapacity(0),
+        mutableStorage: mutableStorage,
+        passByPtr: false,
+        hasDropFlag: false,
         borrowPosition: false,
-        guardConsumed: false,
+    }
+}
+
+/// Compact `copy struct` constant stored in `MirFunction.constPool` only when a
+/// constant operand exists. String literal payloads are interned into `MirFunction.strings`.
+pub copy struct MirConstValue {
+    pub kind: HirConstKind
+    pub boolValue: Bool
+    pub typeIdCompact: U32
+    pub charValue: U32
+    pub stringId: InternStrId
+    pub intValue: I64
+    pub uintValue: U64
+    pub floatValue: F64
+}
+
+impl MirConstValue {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun typeId(self) -> HirTypeId {
+        return self.typeIdCompact
+    }
+}
+
+pub fun emptyMirConstValue() -> MirConstValue {
+    return MirConstValue {
+        kind: .Unit,
+        boolValue: false,
+        typeIdCompact: indexSentinelU32,
+        charValue: 0,
+        stringId: noInternStr,
+        intValue: 0,
+        uintValue: 0,
+        floatValue: 0.0,
     }
 }
 
@@ -161,51 +254,57 @@ pub copy enum MirOperandKind {
     Function
 }
 
-pub struct MirOperand {
+/// Compact 24-byte `copy struct` operand:
+/// - `Copy`/`Move`: reads `place`
+/// - `Constant`: `payloadId` indexes `MirFunction.constPool`; `place.spanId` carries span
+/// - `Function`: `payloadId` stores compact `HirFnId`; `place.spanId` carries span
+pub copy struct MirOperand {
     pub kind: MirOperandKind
+    pub payloadId: U32
     pub place: MirPlace
-    pub constant: HirConstValue
-    pub fnId: HirFnId
-    pub genericArgs: Vec<HirGenericArg>
 }
 
-pub fun copyOperand(move place: MirPlace) -> MirOperand {
+impl MirOperand {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun fnId(self) -> HirFnId {
+        return self.payloadId
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun constId(self) -> U32 {
+        return self.payloadId
+    }
+}
+
+pub fun copyOperand(place: MirPlace) -> MirOperand {
     return MirOperand {
         kind: .Copy,
-        place: move place,
-        constant: emptyHirConstValue(),
-        fnId: noHirFn,
-        genericArgs: Vec::<HirGenericArg>.withCapacity(0),
+        payloadId: indexSentinelU32,
+        place: place,
     }
 }
 
-pub fun moveOperand(move place: MirPlace) -> MirOperand {
+pub fun moveOperand(place: MirPlace) -> MirOperand {
     return MirOperand {
         kind: .Move,
-        place: move place,
-        constant: emptyHirConstValue(),
-        fnId: noHirFn,
-        genericArgs: Vec::<HirGenericArg>.withCapacity(0),
+        payloadId: indexSentinelU32,
+        place: place,
     }
 }
 
-pub fun constOperand(span: Span, move value: HirConstValue) -> MirOperand {
+pub fun constOperandId(spanId: SpanId, constId: U32) -> MirOperand {
     return MirOperand {
         kind: .Constant,
-        place: localPlace(span, noMirLocal, .Read),
-        constant: move value,
-        fnId: noHirFn,
-        genericArgs: Vec::<HirGenericArg>.withCapacity(0),
+        payloadId: constId,
+        place: localPlaceId(spanId, noMirLocal, .Read),
     }
 }
 
-pub fun fnOperand(span: Span, fnId: HirFnId) -> MirOperand {
+pub fun fnOperandId(spanId: SpanId, fnId: HirFnId) -> MirOperand {
     return MirOperand {
         kind: .Function,
-        place: localPlace(span, noMirLocal, .Read),
-        constant: emptyHirConstValue(),
-        fnId: fnId,
-        genericArgs: Vec::<HirGenericArg>.withCapacity(0),
+        payloadId: fnId,
+        place: localPlaceId(spanId, noMirLocal, .Read),
     }
 }
 
@@ -238,40 +337,6 @@ pub copy enum MirRvalueKind {
     StaticAddr
 }
 
-pub struct MirRvalue {
-    pub kind: MirRvalueKind
-    pub operand: MirOperand
-    pub rhsOperand: MirOperand
-    pub unaryOp: HirUnaryOp
-    pub binaryOp: HirBinaryOp
-    pub borrowAccess: HirAccessMode
-    pub place: MirPlace
-    pub aggregateKind: MirAggregateKind
-    pub declId: HirDeclId
-    pub variantIndex: U32
-    pub discriminant: U32
-    pub fields: Vec<MirOperand>
-    pub targetType: HirTypeId
-}
-
-pub fun useRvalue(span: Span, move operand: MirOperand) -> MirRvalue {
-    return MirRvalue {
-        kind: .Use,
-        operand: move operand,
-        rhsOperand: constOperand(span, emptyHirConstValue()),
-        unaryOp: .Negate,
-        binaryOp: .Add,
-        borrowAccess: .BorrowShared,
-        place: localPlace(span, noMirLocal, .Read),
-        aggregateKind: .Tuple,
-        declId: noHirDecl,
-        variantIndex: 0,
-        discriminant: 0,
-        fields: Vec::<MirOperand>.withCapacity(0),
-        targetType: noHirType,
-    }
-}
-
 @Derive(Eq, Debug)
 pub copy enum MirStmtKind {
     Assign
@@ -283,58 +348,281 @@ pub copy enum MirStmtKind {
     Nop
 }
 
-pub struct MirStmt {
-    pub span: Span
+// Compact 1-byte op code encoders/decoders for MirStmt.subOp.
+@Pure @NoAlloc @NoPanic @Total
+pub fun encodeUnaryOp(op: HirUnaryOp) -> U8 {
+    match op {
+        .Negate => return 0
+        .LogicalNot => return 1
+        .BitwiseNot => return 2
+        .Dereference => return 3
+    }
+    return 0
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun decodeUnaryOp(code: U8) -> HirUnaryOp {
+    if code == 1 { return .LogicalNot }
+    if code == 2 { return .BitwiseNot }
+    if code == 3 { return .Dereference }
+    return .Negate
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun encodeBinaryOp(op: HirBinaryOp) -> U8 {
+    match op {
+        .Add => return 0
+        .Subtract => return 1
+        .Multiply => return 2
+        .Divide => return 3
+        .Remainder => return 4
+        .AddWrapping => return 5
+        .SubtractWrapping => return 6
+        .MultiplyWrapping => return 7
+        .LogicalAnd => return 8
+        .LogicalOr => return 9
+        .BitAnd => return 10
+        .BitOr => return 11
+        .BitXor => return 12
+        .ShiftLeft => return 13
+        .ShiftRight => return 14
+        .Equal => return 15
+        .NotEqual => return 16
+        .Less => return 17
+        .LessEqual => return 18
+        .Greater => return 19
+        .GreaterEqual => return 20
+        .RangeExclusive => return 21
+        .RangeInclusive => return 22
+    }
+    return 0
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun decodeBinaryOp(code: U8) -> HirBinaryOp {
+    if code == 1 { return .Subtract }
+    if code == 2 { return .Multiply }
+    if code == 3 { return .Divide }
+    if code == 4 { return .Remainder }
+    if code == 5 { return .AddWrapping }
+    if code == 6 { return .SubtractWrapping }
+    if code == 7 { return .MultiplyWrapping }
+    if code == 8 { return .LogicalAnd }
+    if code == 9 { return .LogicalOr }
+    if code == 10 { return .BitAnd }
+    if code == 11 { return .BitOr }
+    if code == 12 { return .BitXor }
+    if code == 13 { return .ShiftLeft }
+    if code == 14 { return .ShiftRight }
+    if code == 15 { return .Equal }
+    if code == 16 { return .NotEqual }
+    if code == 17 { return .Less }
+    if code == 18 { return .LessEqual }
+    if code == 19 { return .Greater }
+    if code == 20 { return .GreaterEqual }
+    if code == 21 { return .RangeExclusive }
+    if code == 22 { return .RangeInclusive }
+    return .Add
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun encodeAccessMode(mode: HirAccessMode) -> U8 {
+    match mode {
+        .Read => return 0
+        .Write => return 1
+        .ReadWrite => return 2
+        .Move => return 3
+        .BorrowShared => return 4
+        .BorrowMutable => return 5
+    }
+    return 0
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun decodeAccessMode(code: U8) -> HirAccessMode {
+    if code == 1 { return .Write }
+    if code == 2 { return .ReadWrite }
+    if code == 3 { return .Move }
+    if code == 4 { return .BorrowShared }
+    if code == 5 { return .BorrowMutable }
+    return .Read
+}
+
+/// P10.1 Compact 32-byte MIR instruction/statement header (down from ~768 bytes).
+/// - `Assign`:
+///     * `Use`           -> `payloadId = MirOperandId`
+///     * `Unary`         -> `subOp = unaryOp`, `payloadId = MirOperandId`, `aux = targetType`
+///     * `Binary`        -> `subOp = binaryOp`, `payloadId = MirBinaryPayload id`, `aux = targetType`
+///     * `Borrow` / `SingletonView` -> `subOp = borrowAccess`, `payloadId = placePayload id`, `aux = targetType`
+///     * `Aggregate`     -> `payloadId = MirAggregatePayload id`
+///     * `Cast`/`Len`/`Discriminant` -> `payloadId = MirOperandId`, `aux = targetType`
+///     * `SizeOf`/`AlignOf` -> `aux = targetType`
+///     * `OffsetOf`      -> `payloadId = fieldIndex`, `aux = targetType`
+///     * `StaticAddr`    -> `payloadId = compact HirDeclId`
+/// - `StorageLive` / `StorageDead` -> `destination.local = local`
+/// - `SetDropFlag`   -> `destination.local = local`, `payloadId = dropFlag`, `subOp = 0|1`
+/// - `Deinit`        -> `destination = place`
+/// - `Suspend` / `Nop` -> header only
+pub copy struct MirStmt {
     pub kind: MirStmtKind
+    pub rvalueKind: MirRvalueKind
+    pub subOp: U8
+    pub spanId: SpanId
     pub destination: MirPlace
-    pub rvalue: MirRvalue
-    pub local: MirLocalId
-    pub dropFlag: MirDropFlagId
-    pub flagValue: Bool
+    pub payloadId: MirPayloadId
+    pub aux: U32
 }
 
-pub fun assignStmt(span: Span, move destination: MirPlace, move rvalue: MirRvalue) -> MirStmt {
+impl MirStmt {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun local(self) -> MirLocalId {
+        return self.destination.local
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun dropFlag(self) -> MirDropFlagId {
+        return self.payloadId
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun flagValue(self) -> Bool {
+        return self.subOp != 0
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun unaryOp(self) -> HirUnaryOp {
+        return decodeUnaryOp(self.subOp)
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun binaryOp(self) -> HirBinaryOp {
+        return decodeBinaryOp(self.subOp)
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun borrowAccess(self) -> HirAccessMode {
+        return decodeAccessMode(self.subOp)
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun targetType(self) -> HirTypeId {
+        return self.aux
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun declId(self) -> HirDeclId {
+        return self.payloadId
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun offsetFieldIndex(self) -> USize {
+        return self.payloadId as USize
+    }
+}
+
+pub fun nopStmtId(spanId: SpanId) -> MirStmt {
     return MirStmt {
-        span: span,
-        kind: .Assign,
-        destination: move destination,
-        rvalue: move rvalue,
-        local: noMirLocal,
-        dropFlag: noMirDropFlag,
-        flagValue: false,
+        kind: .Nop,
+        rvalueKind: .Use,
+        subOp: 0,
+        spanId: spanId,
+        destination: localPlaceId(spanId, noMirLocal, .Write),
+        payloadId: noMirPayload,
+        aux: indexSentinelU32,
     }
 }
 
-@Derive(Eq, Debug)
-pub copy enum MirEdgeKind {
-    Normal
-    Cleanup
-}
-
-@Derive(Eq, Debug)
-pub copy struct MirEdge {
-    pub target: MirBlockId
-    pub kind: MirEdgeKind
-}
-
-pub fun normalEdge(target: MirBlockId) -> MirEdge {
-    return MirEdge {
-        target: target,
-        kind: .Normal,
+pub fun storageLiveStmtId(spanId: SpanId, local: MirLocalId) -> MirStmt {
+    return MirStmt {
+        kind: .StorageLive,
+        rvalueKind: .Use,
+        subOp: 0,
+        spanId: spanId,
+        destination: localPlaceId(spanId, local, .Write),
+        payloadId: noMirPayload,
+        aux: indexSentinelU32,
     }
 }
 
-pub fun cleanupEdge(target: MirBlockId) -> MirEdge {
-    return MirEdge {
-        target: target,
-        kind: .Cleanup,
+pub fun storageDeadStmtId(spanId: SpanId, local: MirLocalId) -> MirStmt {
+    return MirStmt {
+        kind: .StorageDead,
+        rvalueKind: .Use,
+        subOp: 0,
+        spanId: spanId,
+        destination: localPlaceId(spanId, local, .Write),
+        payloadId: noMirPayload,
+        aux: indexSentinelU32,
+    }
+}
+
+pub fun setDropFlagStmtId(
+    spanId: SpanId,
+    local: MirLocalId,
+    dropFlag: MirDropFlagId,
+    value: Bool,
+) -> MirStmt {
+    return MirStmt {
+        kind: .SetDropFlag,
+        rvalueKind: .Use,
+        subOp: if value { 1 } else { 0 },
+        spanId: spanId,
+        destination: localPlaceId(spanId, local, .Write),
+        payloadId: dropFlag,
+        aux: indexSentinelU32,
+    }
+}
+
+pub fun deinitStmtId(spanId: SpanId, place: MirPlace) -> MirStmt {
+    return MirStmt {
+        kind: .Deinit,
+        rvalueKind: .Use,
+        subOp: 0,
+        spanId: spanId,
+        destination: place,
+        payloadId: noMirPayload,
+        aux: indexSentinelU32,
+    }
+}
+
+/// P10.1 Binary rvalue payload (8 bytes).
+pub copy struct MirBinaryPayload {
+    pub lhs: MirOperandId
+    pub rhs: MirOperandId
+}
+
+/// P10.1 Aggregate rvalue payload (28 bytes); fields slice `MirFunction.operands`.
+pub copy struct MirAggregatePayload {
+    pub kind: MirAggregateKind
+    pub declIdCompact: U32
+    pub variantIndex: U32
+    pub discriminant: U32
+    pub targetTypeCompact: U32
+    pub fieldStart: U32
+    pub fieldLen: U32
+}
+
+impl MirAggregatePayload {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun declId(self) -> HirDeclId {
+        return self.declIdCompact
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun targetType(self) -> HirTypeId {
+        return self.targetTypeCompact
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun fieldCount(self) -> USize {
+        return self.fieldLen as USize
     }
 }
 
 @Derive(Eq, Debug)
 pub copy struct MirSwitchTarget {
     pub value: I64
-    pub target: MirEdge
+    pub target: MirBlockId
 }
 
 @Derive(Eq, Debug)
@@ -366,75 +654,135 @@ pub copy enum MirBuiltin {
     AtomicCompareExchange
 }
 
-pub struct MirTerminator {
-    pub builtin: MirBuiltin
-    pub span: Span
-    pub kind: MirTerminatorKind
-    pub next: MirEdge
-    pub hasCleanup: Bool
-    pub cleanup: MirEdge
-    pub discriminant: MirOperand
-    pub targets: Vec<MirSwitchTarget>
-    pub otherwise: MirEdge
-    pub callee: MirOperand
-    pub calleeType: HirTypeId
-    pub dispatchFn: HirFnId
-    pub args: Vec<MirOperand>
+/// P10.1 Call / IndirectCall / DynamicCall terminator payload (44 bytes).
+pub copy struct MirCallPayload {
+    pub callee: MirOperandId
+    pub calleeTypeCompact: U32
+    pub dispatchFnCompact: U32
+    pub argStart: U32
+    pub argLen: U32
     pub hasDestination: Bool
     pub destination: MirPlace
-    pub vtableSlot: USize
-    pub dropPlace: MirPlace
-    pub resultPlace: MirPlace
-    pub hasDropFlag: Bool
-    pub dropFlag: MirDropFlagId
-    pub panicMessage: String
+    pub vtableSlot: U32
 }
 
-pub fun returnTerminator(span: Span) -> MirTerminator {
-    let emptyEdge = normalEdge(noMirBlock)
-    return MirTerminator {
-        builtin: .None,
-        span: span,
-        kind: .Return,
-        next: emptyEdge,
-        hasCleanup: false,
-        cleanup: emptyEdge,
-        discriminant: constOperand(span, emptyHirConstValue()),
-        targets: Vec::<MirSwitchTarget>.withCapacity(0),
-        otherwise: emptyEdge,
-        callee: constOperand(span, emptyHirConstValue()),
-        calleeType: noHirType,
-        dispatchFn: noHirFn,
-        args: Vec::<MirOperand>.withCapacity(0),
-        hasDestination: false,
-        destination: localPlace(span, noMirLocal, .Write),
-        vtableSlot: 0,
-        dropPlace: localPlace(span, noMirLocal, .Move),
-        resultPlace: localPlace(span, noMirLocal, .Write),
-        hasDropFlag: false,
-        dropFlag: noMirDropFlag,
-        panicMessage: String.empty(),
+impl MirCallPayload {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun calleeType(self) -> HirTypeId {
+        return self.calleeTypeCompact
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun dispatchFn(self) -> HirFnId {
+        return self.dispatchFnCompact
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun argCount(self) -> USize {
+        return self.argLen as USize
     }
 }
 
-pub fun gotoTerminator(span: Span, target: MirBlockId) -> MirTerminator {
-    var term = returnTerminator(span)
-    term.kind = .Goto
-    term.next = normalEdge(target)
-    return move term
+/// P10.1 SwitchInt terminator payload (16 bytes); targets slice `MirFunction.switchTargets`.
+pub copy struct MirSwitchPayload {
+    pub discriminant: MirOperandId
+    pub targetStart: U32
+    pub targetLen: U32
+    pub otherwise: MirBlockId
+}
+
+impl MirSwitchPayload {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun targetCount(self) -> USize {
+        return self.targetLen as USize
+    }
+}
+
+/// P10.1 Drop terminator payload (24 bytes).
+pub copy struct MirDropPayload {
+    pub dropPlace: MirPlace
+    pub hasDropFlag: Bool
+    pub dropFlag: MirDropFlagId
+}
+
+/// P10.1 AwaitCheck terminator payload (64 bytes, only allocated for async awaits).
+pub copy struct MirAwaitPayload {
+    pub pollPlace: MirPlace
+    pub resultPlace: MirPlace
+    pub dropPlace: MirPlace
+    pub hasDropFlag: Bool
+    pub dropFlag: MirDropFlagId
+    pub dispatchFnCompact: U32
+    pub otherwise: MirBlockId
+}
+
+impl MirAwaitPayload {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun dispatchFn(self) -> HirFnId {
+        return self.dispatchFnCompact
+    }
+}
+
+/// P10.1 Panic / Oom terminator payload (12 bytes).
+pub copy struct MirPanicPayload {
+    pub argStart: U32
+    pub argLen: U32
+    pub messageId: InternStrId
+}
+
+impl MirPanicPayload {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun argCount(self) -> USize {
+        return self.argLen as USize
+    }
+}
+
+/// P10.1 Compact 20-byte MIR terminator header (down from ~960 bytes).
+pub copy struct MirTerminator {
+    pub kind: MirTerminatorKind
+    pub builtin: MirBuiltin
+    pub hasCleanup: Bool
+    pub spanId: SpanId
+    pub next: MirBlockId
+    pub cleanup: MirBlockId
+    pub payloadId: MirPayloadId
+}
+
+pub fun returnTerminatorId(spanId: SpanId) -> MirTerminator {
+    return MirTerminator {
+        kind: .Return,
+        builtin: .None,
+        hasCleanup: false,
+        spanId: spanId,
+        next: noMirBlock,
+        cleanup: noMirBlock,
+        payloadId: noMirPayload,
+    }
+}
+
+pub fun gotoTerminatorId(spanId: SpanId, target: MirBlockId) -> MirTerminator {
+    return MirTerminator {
+        kind: .Goto,
+        builtin: .None,
+        hasCleanup: false,
+        spanId: spanId,
+        next: target,
+        cleanup: noMirBlock,
+        payloadId: noMirPayload,
+    }
 }
 
 pub struct MirBasicBlock {
     pub id: MirBlockId
-    pub span: Span
+    pub spanId: SpanId
     pub isCleanup: Bool
     pub statements: Vec<MirStmt>
     pub terminator: MirTerminator
 }
 
-pub struct MirDropFlag {
+pub copy struct MirDropFlag {
     pub id: MirDropFlagId
-    pub span: Span
+    pub spanId: SpanId
     pub local: MirLocalId
     pub initiallySet: Bool
 }
@@ -444,7 +792,7 @@ pub struct MirFunction {
     pub hirFn: HirFnId
     pub defId: String
     pub instanceId: String
-    pub span: Span
+    pub spanId: SpanId
     pub name: String
     pub llvmSymbol: String
     pub isExtern: Bool
@@ -457,44 +805,664 @@ pub struct MirFunction {
     pub entryBlock: MirBlockId
     pub asyncCleanupBlock: MirBlockId
     pub asyncContextLocal: MirLocalId
+    // P10.1 / P10.2 / P10.3 per-function compact side tables:
+    pub spans: SpanTable
+    pub strings: StringInterner
+    pub projections: Vec<MirProjection>
+    pub operands: Vec<MirOperand>
+    pub constPool: Vec<MirConstValue>
+    pub placePayloads: Vec<MirPlace>
+    pub binaryPayloads: Vec<MirBinaryPayload>
+    pub aggregatePayloads: Vec<MirAggregatePayload>
+    pub callPayloads: Vec<MirCallPayload>
+    pub switchPayloads: Vec<MirSwitchPayload>
+    pub switchTargets: Vec<MirSwitchTarget>
+    pub dropPayloads: Vec<MirDropPayload>
+    pub awaitPayloads: Vec<MirAwaitPayload>
+    pub panicPayloads: Vec<MirPanicPayload>
 }
 
 impl MirFunction {
     pub fun new(hirFn: HirFnId, span: Span, name: Text, llvmSymbol: Text) -> MirFunction {
+        var spans = SpanTable.empty()
+        let spanId = spans.intern(span)
         return MirFunction {
             id: noMirFn,
             hirFn: hirFn,
             defId: String.empty(),
             instanceId: String.empty(),
-            span: span,
+            spanId: spanId,
             name: String.from(name),
             llvmSymbol: String.from(llvmSymbol),
             isExtern: false,
             isAsync: false,
             effects: effectNone,
             trustLevel: .Safe,
-            locals: Vec::<MirLocal>.withCapacity(16),
-            dropFlags: Vec::<MirDropFlag>.withCapacity(4),
-            blocks: Vec::<MirBasicBlock>.withCapacity(8),
+            locals: Vec::<MirLocal>.withCapacity(0),
+            dropFlags: Vec::<MirDropFlag>.withCapacity(0),
+            blocks: Vec::<MirBasicBlock>.withCapacity(0),
             entryBlock: noMirBlock,
             asyncCleanupBlock: noMirBlock,
             asyncContextLocal: noMirLocal,
+            spans: move spans,
+            strings: StringInterner.empty(),
+            projections: Vec::<MirProjection>.withCapacity(0),
+            operands: Vec::<MirOperand>.withCapacity(0),
+            constPool: Vec::<MirConstValue>.withCapacity(0),
+            placePayloads: Vec::<MirPlace>.withCapacity(0),
+            binaryPayloads: Vec::<MirBinaryPayload>.withCapacity(0),
+            aggregatePayloads: Vec::<MirAggregatePayload>.withCapacity(0),
+            callPayloads: Vec::<MirCallPayload>.withCapacity(0),
+            switchPayloads: Vec::<MirSwitchPayload>.withCapacity(0),
+            switchTargets: Vec::<MirSwitchTarget>.withCapacity(0),
+            dropPayloads: Vec::<MirDropPayload>.withCapacity(0),
+            awaitPayloads: Vec::<MirAwaitPayload>.withCapacity(0),
+            panicPayloads: Vec::<MirPanicPayload>.withCapacity(0),
         }
     }
 
-    pub fun addLocal(mut self, move local: MirLocal) -> MirLocalId {
-        let id = self.locals.len()
-        var stored = move local
-        stored.id = id
-        self.locals.push(move stored)
+    pub fun internSpan(mut self, span: Span) -> SpanId {
+        return self.spans.intern(span)
+    }
+
+    pub fun spanOf(self, spanId: SpanId) -> Span {
+        return self.spans.get(spanId)
+    }
+
+    pub fun fnSpan(self) -> Span {
+        return self.spans.get(self.spanId)
+    }
+
+    pub fun internText(mut self, text: Text) -> InternStrId {
+        if text.len() == 0 {
+            return noInternStr
+        }
+        return self.strings.intern(text)
+    }
+
+    pub fun resolveText(self, id: InternStrId) -> Text {
+        return self.strings.resolve(id)
+    }
+
+    pub fun localPlace(mut self, span: Span, local: MirLocalId, access: HirAccessMode) -> MirPlace {
+        let sid = self.spans.intern(span)
+        return localPlaceId(sid, local, access)
+    }
+
+    pub fun projectionAt(self, place: MirPlace, index: USize) -> MirProjection {
+        return self.projections.at((place.projStart as USize) + index)
+    }
+
+    pub fun appendProjection(mut self, place: MirPlace, projection: MirProjection) -> MirPlace {
+        let count = place.projLen as USize
+        if count == 0 {
+            let start = allocIndexU32(self.projections.len(), "MirFunction.projections")
+            self.projections.push(projection)
+            return MirPlace {
+                spanId: place.spanId,
+                local: place.local,
+                projStart: start,
+                projLen: 1,
+                access: place.access,
+            }
+        }
+        let oldStart = place.projStart as USize
+        // Fast path: if `place` sits at the tail of `self.projections` and nothing
+        // else was appended after it, extend in place only when unshared; copying
+        // keeps `MirPlace` slices strictly alias-free.
+        let newStart = allocIndexU32(self.projections.len(), "MirFunction.projections")
+        for i in 0..count {
+            let p = self.projections.at(oldStart + i)
+            self.projections.push(p)
+        }
+        self.projections.push(projection)
+        let newLen = U16.truncate((count + 1) as U64)
+        return MirPlace {
+            spanId: place.spanId,
+            local: place.local,
+            projStart: newStart,
+            projLen: newLen,
+            access: place.access,
+        }
+    }
+
+    pub fun appendFieldProjection(
+        mut self,
+        place: MirPlace,
+        fieldIndex: USize,
+        typeId: HirTypeId,
+    ) -> MirPlace {
+        return self.appendProjection(place, fieldProjection(fieldIndex, typeId))
+    }
+
+    pub fun addConst(mut self, value: MirConstValue) -> U32 {
+        let id = allocIndexU32(self.constPool.len(), "MirFunction.constPool")
+        self.constPool.push(value)
         return id
     }
 
+    pub fun addHirConst(mut self, value: HirConstValue) -> U32 {
+        let strId = if value.kind == .String && value.stringValue.len() > 0 {
+            self.strings.intern(value.stringValue.view())
+        } else {
+            noInternStr
+        }
+        return self.addConst(MirConstValue {
+            kind: value.kind,
+            boolValue: value.boolValue,
+            typeIdCompact: value.typeId,
+            charValue: value.charValue,
+            stringId: strId,
+            intValue: value.intValue,
+            uintValue: value.uintValue,
+            floatValue: value.floatValue,
+        })
+    }
+
+    pub fun constValue(self, constId: U32) -> MirConstValue {
+        let idx = constId as USize
+        if constId != indexSentinelU32 && idx < self.constPool.len() {
+            return self.constPool.at(idx)
+        }
+        return emptyMirConstValue()
+    }
+
+    pub fun constString(self, value: MirConstValue) -> Text {
+        if value.stringId == noInternStr {
+            return ""
+        }
+        return self.strings.resolve(value.stringId)
+    }
+
+    pub fun constOperand(mut self, span: Span, value: HirConstValue) -> MirOperand {
+        let sid = self.spans.intern(span)
+        let cid = self.addHirConst(value)
+        return constOperandId(sid, cid)
+    }
+
+    pub fun constOperandCompact(mut self, spanId: SpanId, value: MirConstValue) -> MirOperand {
+        let cid = self.addConst(value)
+        return constOperandId(spanId, cid)
+    }
+
+    pub fun fnOperand(mut self, span: Span, fnId: HirFnId) -> MirOperand {
+        let sid = self.spans.intern(span)
+        return fnOperandId(sid, fnId)
+    }
+
+    pub fun addOperand(mut self, op: MirOperand) -> MirOperandId {
+        let id = allocIndexU32(self.operands.len(), "MirFunction.operands")
+        self.operands.push(op)
+        return id
+    }
+
+    pub fun addOperands(mut self, ops: Vec<MirOperand>) -> (U32, U32) {
+        let len = ops.len()
+        if len == 0 {
+            return (0, 0)
+        }
+        let start = allocIndexU32(self.operands.len(), "MirFunction.operands")
+        self.operands.reserve(len)
+        for i in 0..len {
+            self.operands.push(ops.at(i))
+        }
+        return (start, allocIndexU32(len, "MirFunction.operands.len"))
+    }
+
+    pub fun operandAt(self, id: MirOperandId) -> MirOperand {
+        return self.operands.at(id as USize)
+    }
+
+    pub fun operandMut(mut self, id: MirOperandId) -> mut MirOperand from self {
+        var item = self.operands.atMut(id as USize)
+        return mut item
+    }
+
+    pub fun addPlacePayload(mut self, place: MirPlace) -> MirPayloadId {
+        let id = allocIndexU32(self.placePayloads.len(), "MirFunction.placePayloads")
+        self.placePayloads.push(place)
+        return id
+    }
+
+    pub fun placePayload(self, id: MirPayloadId) -> MirPlace {
+        return self.placePayloads.at(id as USize)
+    }
+
+    pub fun placePayloadMut(mut self, id: MirPayloadId) -> mut MirPlace from self {
+        var item = self.placePayloads.atMut(id as USize)
+        return mut item
+    }
+
+    pub fun addBinaryPayload(mut self, lhs: MirOperand, rhs: MirOperand) -> MirPayloadId {
+        let lhsId = self.addOperand(lhs)
+        let rhsId = self.addOperand(rhs)
+        let id = allocIndexU32(self.binaryPayloads.len(), "MirFunction.binaryPayloads")
+        self.binaryPayloads.push(MirBinaryPayload { lhs: lhsId, rhs: rhsId })
+        return id
+    }
+
+    pub fun binaryPayload(self, id: MirPayloadId) -> MirBinaryPayload {
+        return self.binaryPayloads.at(id as USize)
+    }
+
+    pub fun addAggregatePayload(
+        mut self,
+        kind: MirAggregateKind,
+        declId: HirDeclId,
+        variantIndex: U32,
+        discriminant: U32,
+        targetType: HirTypeId,
+        fields: Vec<MirOperand>,
+    ) -> MirPayloadId {
+        let (start, len) = self.addOperands(fields)
+        let id = allocIndexU32(self.aggregatePayloads.len(), "MirFunction.aggregatePayloads")
+        self.aggregatePayloads.push(MirAggregatePayload {
+            kind: kind,
+            declIdCompact: declId,
+            variantIndex: variantIndex,
+            discriminant: discriminant,
+            targetTypeCompact: targetType,
+            fieldStart: start,
+            fieldLen: len,
+        })
+        return id
+    }
+
+    pub fun aggregatePayload(self, id: MirPayloadId) -> MirAggregatePayload {
+        return self.aggregatePayloads.at(id as USize)
+    }
+
+    pub fun aggregatePayloadMut(mut self, id: MirPayloadId) -> mut MirAggregatePayload from self {
+        var item = self.aggregatePayloads.atMut(id as USize)
+        return mut item
+    }
+
+    pub fun aggregateFieldAt(self, payload: MirAggregatePayload, index: USize) -> MirOperand {
+        return self.operands.at((payload.fieldStart as USize) + index)
+    }
+
+    pub fun addCallPayload(
+        mut self,
+        callee: MirOperand,
+        calleeType: HirTypeId,
+        dispatchFn: HirFnId,
+        args: Vec<MirOperand>,
+        hasDestination: Bool,
+        destination: MirPlace,
+        vtableSlot: USize,
+    ) -> MirPayloadId {
+        let calleeId = self.addOperand(callee)
+        let (argStart, argLen) = self.addOperands(args)
+        let id = allocIndexU32(self.callPayloads.len(), "MirFunction.callPayloads")
+        self.callPayloads.push(MirCallPayload {
+            callee: calleeId,
+            calleeTypeCompact: calleeType,
+            dispatchFnCompact: dispatchFn,
+            argStart: argStart,
+            argLen: argLen,
+            hasDestination: hasDestination,
+            destination: destination,
+            vtableSlot: allocIndexU32(vtableSlot, "MirCallPayload.vtableSlot"),
+        })
+        return id
+    }
+
+    pub fun callPayload(self, id: MirPayloadId) -> MirCallPayload {
+        return self.callPayloads.at(id as USize)
+    }
+
+    pub fun callPayloadMut(mut self, id: MirPayloadId) -> mut MirCallPayload from self {
+        var item = self.callPayloads.atMut(id as USize)
+        return mut item
+    }
+
+    pub fun callArgAt(self, payload: MirCallPayload, index: USize) -> MirOperand {
+        return self.operands.at((payload.argStart as USize) + index)
+    }
+
+    pub fun addSwitchPayload(
+        mut self,
+        discriminant: MirOperand,
+        targets: Vec<MirSwitchTarget>,
+        otherwise: MirBlockId,
+    ) -> MirPayloadId {
+        let discId = self.addOperand(discriminant)
+        let targetLen = targets.len()
+        var targetStart: U32 = 0
+        if targetLen > 0 {
+            targetStart = allocIndexU32(self.switchTargets.len(), "MirFunction.switchTargets")
+            self.switchTargets.reserve(targetLen)
+            for i in 0..targetLen {
+                self.switchTargets.push(targets.at(i))
+            }
+        }
+        let id = allocIndexU32(self.switchPayloads.len(), "MirFunction.switchPayloads")
+        self.switchPayloads.push(MirSwitchPayload {
+            discriminant: discId,
+            targetStart: targetStart,
+            targetLen: allocIndexU32(targetLen, "MirFunction.switchTargets.len"),
+            otherwise: otherwise,
+        })
+        return id
+    }
+
+    pub fun addSingleSwitchPayload(
+        mut self,
+        discriminant: MirOperand,
+        matchValue: I64,
+        matchBlock: MirBlockId,
+        otherwise: MirBlockId,
+    ) -> MirPayloadId {
+        let discId = self.addOperand(discriminant)
+        let targetStart = allocIndexU32(self.switchTargets.len(), "MirFunction.switchTargets")
+        self.switchTargets.push(MirSwitchTarget { value: matchValue, target: matchBlock })
+        let id = allocIndexU32(self.switchPayloads.len(), "MirFunction.switchPayloads")
+        self.switchPayloads.push(MirSwitchPayload {
+            discriminant: discId,
+            targetStart: targetStart,
+            targetLen: 1,
+            otherwise: otherwise,
+        })
+        return id
+    }
+
+    pub fun switchPayload(self, id: MirPayloadId) -> MirSwitchPayload {
+        return self.switchPayloads.at(id as USize)
+    }
+
+    pub fun switchPayloadMut(mut self, id: MirPayloadId) -> mut MirSwitchPayload from self {
+        var item = self.switchPayloads.atMut(id as USize)
+        return mut item
+    }
+
+    pub fun switchTargetAt(self, payload: MirSwitchPayload, index: USize) -> MirSwitchTarget {
+        return self.switchTargets.at((payload.targetStart as USize) + index)
+    }
+
+    pub fun switchTargetMut(mut self, payload: MirSwitchPayload, index: USize) -> mut MirSwitchTarget from self {
+        var item = self.switchTargets.atMut((payload.targetStart as USize) + index)
+        return mut item
+    }
+
+    pub fun addDropPayload(
+        mut self,
+        dropPlace: MirPlace,
+        hasDropFlag: Bool,
+        dropFlag: MirDropFlagId,
+    ) -> MirPayloadId {
+        let id = allocIndexU32(self.dropPayloads.len(), "MirFunction.dropPayloads")
+        self.dropPayloads.push(MirDropPayload {
+            dropPlace: dropPlace,
+            hasDropFlag: hasDropFlag,
+            dropFlag: dropFlag,
+        })
+        return id
+    }
+
+    pub fun dropPayload(self, id: MirPayloadId) -> MirDropPayload {
+        return self.dropPayloads.at(id as USize)
+    }
+
+    pub fun dropPayloadMut(mut self, id: MirPayloadId) -> mut MirDropPayload from self {
+        var item = self.dropPayloads.atMut(id as USize)
+        return mut item
+    }
+
+    pub fun addAwaitPayload(
+        mut self,
+        pollPlace: MirPlace,
+        resultPlace: MirPlace,
+        dropPlace: MirPlace,
+        hasDropFlag: Bool,
+        dropFlag: MirDropFlagId,
+        dispatchFn: HirFnId,
+        otherwise: MirBlockId,
+    ) -> MirPayloadId {
+        let id = allocIndexU32(self.awaitPayloads.len(), "MirFunction.awaitPayloads")
+        self.awaitPayloads.push(MirAwaitPayload {
+            pollPlace: pollPlace,
+            resultPlace: resultPlace,
+            dropPlace: dropPlace,
+            hasDropFlag: hasDropFlag,
+            dropFlag: dropFlag,
+            dispatchFnCompact: dispatchFn,
+            otherwise: otherwise,
+        })
+        return id
+    }
+
+    pub fun awaitPayload(self, id: MirPayloadId) -> MirAwaitPayload {
+        return self.awaitPayloads.at(id as USize)
+    }
+
+    pub fun awaitPayloadMut(mut self, id: MirPayloadId) -> mut MirAwaitPayload from self {
+        var item = self.awaitPayloads.atMut(id as USize)
+        return mut item
+    }
+
+    pub fun addPanicPayload(mut self, args: Vec<MirOperand>, message: Text) -> MirPayloadId {
+        let (argStart, argLen) = self.addOperands(args)
+        let msgId = self.internText(message)
+        let id = allocIndexU32(self.panicPayloads.len(), "MirFunction.panicPayloads")
+        self.panicPayloads.push(MirPanicPayload {
+            argStart: argStart,
+            argLen: argLen,
+            messageId: msgId,
+        })
+        return id
+    }
+
+    pub fun panicPayload(self, id: MirPayloadId) -> MirPanicPayload {
+        return self.panicPayloads.at(id as USize)
+    }
+
+    pub fun panicArgAt(self, payload: MirPanicPayload, index: USize) -> MirOperand {
+        return self.operands.at((payload.argStart as USize) + index)
+    }
+
+    pub fun panicMessageText(self, payload: MirPanicPayload) -> Text {
+        return self.strings.resolve(payload.messageId)
+    }
+
+    // Compact statement builders.
+    pub fun makeAssignUseStmt(mut self, span: Span, destination: MirPlace, operand: MirOperand) -> MirStmt {
+        let sid = self.spans.intern(span)
+        let opId = self.addOperand(operand)
+        return MirStmt {
+            kind: .Assign,
+            rvalueKind: .Use,
+            subOp: 0,
+            spanId: sid,
+            destination: destination,
+            payloadId: opId,
+            aux: indexSentinelU32,
+        }
+    }
+
+    pub fun makeAssignUnaryStmt(
+        mut self,
+        span: Span,
+        destination: MirPlace,
+        op: HirUnaryOp,
+        operand: MirOperand,
+        targetType: HirTypeId,
+    ) -> MirStmt {
+        let sid = self.spans.intern(span)
+        let opId = self.addOperand(operand)
+        return MirStmt {
+            kind: .Assign,
+            rvalueKind: .Unary,
+            subOp: encodeUnaryOp(op),
+            spanId: sid,
+            destination: destination,
+            payloadId: opId,
+            aux: targetType,
+        }
+    }
+
+    pub fun makeAssignBinaryStmt(
+        mut self,
+        span: Span,
+        destination: MirPlace,
+        op: HirBinaryOp,
+        lhs: MirOperand,
+        rhs: MirOperand,
+        targetType: HirTypeId,
+    ) -> MirStmt {
+        let sid = self.spans.intern(span)
+        let pid = self.addBinaryPayload(lhs, rhs)
+        return MirStmt {
+            kind: .Assign,
+            rvalueKind: .Binary,
+            subOp: encodeBinaryOp(op),
+            spanId: sid,
+            destination: destination,
+            payloadId: pid,
+            aux: targetType,
+        }
+    }
+
+    pub fun makeAssignPlaceRvalueStmt(
+        mut self,
+        span: Span,
+        destination: MirPlace,
+        rvalueKind: MirRvalueKind,
+        borrowAccess: HirAccessMode,
+        place: MirPlace,
+        targetType: HirTypeId,
+    ) -> MirStmt {
+        let sid = self.spans.intern(span)
+        let pid = self.addPlacePayload(place)
+        return MirStmt {
+            kind: .Assign,
+            rvalueKind: rvalueKind,
+            subOp: encodeAccessMode(borrowAccess),
+            spanId: sid,
+            destination: destination,
+            payloadId: pid,
+            aux: targetType,
+        }
+    }
+
+    pub fun makeAssignAggregateStmt(
+        mut self,
+        span: Span,
+        destination: MirPlace,
+        kind: MirAggregateKind,
+        declId: HirDeclId,
+        variantIndex: U32,
+        discriminant: U32,
+        targetType: HirTypeId,
+        fields: Vec<MirOperand>,
+    ) -> MirStmt {
+        let sid = self.spans.intern(span)
+        let pid = self.addAggregatePayload(kind, declId, variantIndex, discriminant, targetType, fields)
+        return MirStmt {
+            kind: .Assign,
+            rvalueKind: .Aggregate,
+            subOp: 0,
+            spanId: sid,
+            destination: destination,
+            payloadId: pid,
+            aux: targetType,
+        }
+    }
+
+    pub fun makeAssignOperandRvalueStmt(
+        mut self,
+        span: Span,
+        destination: MirPlace,
+        rvalueKind: MirRvalueKind,
+        operand: MirOperand,
+        targetType: HirTypeId,
+    ) -> MirStmt {
+        let sid = self.spans.intern(span)
+        let opId = self.addOperand(operand)
+        return MirStmt {
+            kind: .Assign,
+            rvalueKind: rvalueKind,
+            subOp: 0,
+            spanId: sid,
+            destination: destination,
+            payloadId: opId,
+            aux: targetType,
+        }
+    }
+
+    pub fun makeAssignTypeQueryStmt(
+        mut self,
+        span: Span,
+        destination: MirPlace,
+        rvalueKind: MirRvalueKind,
+        targetType: HirTypeId,
+        fieldIndex: U32,
+    ) -> MirStmt {
+        let sid = self.spans.intern(span)
+        return MirStmt {
+            kind: .Assign,
+            rvalueKind: rvalueKind,
+            subOp: 0,
+            spanId: sid,
+            destination: destination,
+            payloadId: fieldIndex,
+            aux: targetType,
+        }
+    }
+
+    pub fun makeAssignStaticAddrStmt(
+        mut self,
+        span: Span,
+        destination: MirPlace,
+        declId: HirDeclId,
+    ) -> MirStmt {
+        let sid = self.spans.intern(span)
+        return MirStmt {
+            kind: .Assign,
+            rvalueKind: .StaticAddr,
+            subOp: 0,
+            spanId: sid,
+            destination: destination,
+            payloadId: declId,
+            aux: indexSentinelU32,
+        }
+    }
+
+    pub fun addLocal(mut self, local: MirLocal) -> MirLocalId {
+        let id = allocIndexU32(self.locals.len(), "MirFunction.locals")
+        var stored = local
+        stored.id = id
+        self.locals.push(stored)
+        return id
+    }
+
+    pub fun addNamedLocal(
+        mut self,
+        span: Span,
+        name: Text,
+        typeId: HirTypeId,
+        kind: MirLocalKind,
+        ownership: MirOwnershipKind,
+        mutableStorage: Bool,
+    ) -> MirLocalId {
+        let sid = self.spans.intern(span)
+        let nid = if kind == .Temporary { noInternStr } else { self.internText(name) }
+        return self.addLocal(makeMirLocalCompact(
+            noMirLocal,
+            sid,
+            nid,
+            typeId,
+            kind,
+            ownership,
+            mutableStorage,
+        ))
+    }
+
     pub fun addDropFlag(mut self, span: Span, local: MirLocalId, initiallySet: Bool) -> MirDropFlagId {
-        let id = self.dropFlags.len()
+        let id = allocIndexU32(self.dropFlags.len(), "MirFunction.dropFlags")
+        let sid = self.spans.intern(span)
         self.dropFlags.push(MirDropFlag {
             id: id,
-            span: span,
+            spanId: sid,
             local: local,
             initiallySet: initiallySet,
         })
@@ -502,13 +1470,14 @@ impl MirFunction {
     }
 
     pub fun addBlock(mut self, span: Span, isCleanup: Bool) -> MirBlockId {
-        let id = self.blocks.len()
+        let id = allocIndexU32(self.blocks.len(), "MirFunction.blocks")
+        let sid = self.spans.intern(span)
         self.blocks.push(MirBasicBlock {
             id: id,
-            span: span,
+            spanId: sid,
             isCleanup: isCleanup,
-            statements: Vec::<MirStmt>.withCapacity(8),
-            terminator: returnTerminator(span),
+            statements: Vec::<MirStmt>.withCapacity(0),
+            terminator: returnTerminatorId(sid),
         })
         if self.entryBlock == noMirBlock && !isCleanup {
             self.entryBlock = id
@@ -516,22 +1485,44 @@ impl MirFunction {
         return id
     }
 
-    pub fun local(self, id: MirLocalId) -> MirLocal from self {
-        return self.locals.at(id)
+    pub fun local(self, id: MirLocalId) -> MirLocal {
+        return self.locals.at(id as USize)
     }
 
     pub fun localMut(mut self, id: MirLocalId) -> mut MirLocal from self {
-        var item = self.locals.atMut(id)
+        var item = self.locals.atMut(id as USize)
         return mut item
     }
 
     pub fun block(self, id: MirBlockId) -> MirBasicBlock from self {
-        return self.blocks.at(id)
+        return self.blocks.at(id as USize)
     }
 
     pub fun blockMut(mut self, id: MirBlockId) -> mut MirBasicBlock from self {
-        var item = self.blocks.atMut(id)
+        var item = self.blocks.atMut(id as USize)
         return mut item
+    }
+
+    /// P10.4 Releases all body/side-table memory after this function's CGU has been emitted,
+    /// retaining only header metadata (`id`, `hirFn`, `isExtern`, `isAsync`, `effects`, `llvmSymbol`).
+    pub fun releaseBody(mut self) {
+        self.locals = Vec::<MirLocal>.withCapacity(0)
+        self.dropFlags = Vec::<MirDropFlag>.withCapacity(0)
+        self.blocks = Vec::<MirBasicBlock>.withCapacity(0)
+        self.spans.release()
+        self.strings.release()
+        self.projections = Vec::<MirProjection>.withCapacity(0)
+        self.operands = Vec::<MirOperand>.withCapacity(0)
+        self.constPool = Vec::<MirConstValue>.withCapacity(0)
+        self.placePayloads = Vec::<MirPlace>.withCapacity(0)
+        self.binaryPayloads = Vec::<MirBinaryPayload>.withCapacity(0)
+        self.aggregatePayloads = Vec::<MirAggregatePayload>.withCapacity(0)
+        self.callPayloads = Vec::<MirCallPayload>.withCapacity(0)
+        self.switchPayloads = Vec::<MirSwitchPayload>.withCapacity(0)
+        self.switchTargets = Vec::<MirSwitchTarget>.withCapacity(0)
+        self.dropPayloads = Vec::<MirDropPayload>.withCapacity(0)
+        self.awaitPayloads = Vec::<MirAwaitPayload>.withCapacity(0)
+        self.panicPayloads = Vec::<MirPanicPayload>.withCapacity(0)
     }
 }
 
@@ -557,7 +1548,7 @@ impl MirModule {
     }
 
     pub fun addFunction(mut self, move func: MirFunction) -> MirFnId {
-        let id = self.functions.len()
+        let id = allocIndexU32(self.functions.len(), "MirModule.functions")
         var stored = move func
         stored.id = id
         self.functions.push(move stored)
@@ -565,11 +1556,11 @@ impl MirModule {
     }
 
     pub fun function(self, id: MirFnId) -> MirFunction from self {
-        return self.functions.at(id)
+        return self.functions.at(id as USize)
     }
 
     pub fun functionMut(mut self, id: MirFnId) -> mut MirFunction from self {
-        var item = self.functions.atMut(id)
+        var item = self.functions.atMut(id as USize)
         return mut item
     }
 }
@@ -681,13 +1672,15 @@ example mirArenaRoundTrip {
     let span = zeroSpan(0)
     var mir = MirModule.new("demo", span)
     var fnItem = MirFunction.new(0, span, "main", "demo.main")
-    let retLocal = fnItem.addLocal(makeMirLocal(noMirLocal, span, "_0", 0, .Return, .Copy, true))
+    let retLocal = fnItem.addNamedLocal(span, "_0", 0, .Return, .Copy, true)
     let bb0 = fnItem.addBlock(span, false)
     var val = emptyHirConstValue()
     val.kind = .Int
     val.intValue = 0
-    let stmt = assignStmt(span, localPlace(span, retLocal, .Write), useRvalue(span, constOperand(span, move val)))
-    fnItem.blockMut(bb0).statements.push(move stmt)
+    let op = fnItem.constOperand(span, move val)
+    let dst = fnItem.localPlace(span, retLocal, .Write)
+    let stmt = fnItem.makeAssignUseStmt(span, dst, op)
+    fnItem.blockMut(bb0).statements.push(stmt)
     let fnId = mir.addFunction(move fnItem)
 
     expect fnId == 0

@@ -1,0 +1,282 @@
+//! P10.3 Compact 32-bit in-process arena indices, capacity limits, reserved
+//! sentinel ranges, overflow diagnostics, and deduplicated `SpanTable`.
+//!
+//! All process-local arena tables use `U32` indices instead of 8-byte `USize`
+//! handles. The top 16 values (`0xFFFF_FFF0..=0xFFFF_FFFF`) are permanently
+//! reserved for sentinels and internal tags, giving a hard capacity ceiling of
+//! `4,294,967,280` (`0xFFFF_FFF0`) entries per table with explicit overflow
+//! checking and diagnostics.
+
+use zeno.diag.{Diagnostic, ErrorCode, Position, Span, makeError}
+use zeno.manifest.zeroSpan
+
+/// First reserved U32 value (`0xFFFF_FFF0`). All indices `>= indexReservedStartU32`
+/// are reserved for sentinels and special tags and must never be allocated as live
+/// arena entries.
+pub const indexReservedStartU32: U32 = 4294967280
+
+/// Hard maximum number of entries in any U32-indexed compiler arena table.
+pub const indexMaxCapacity: USize = 4294967280
+
+/// Canonical "none / absent" sentinel across all U32-indexed compiler tables (`0xFFFF_FFFF`).
+pub const indexSentinelU32: U32 = 4294967295
+
+/// Secondary reserved tag for "in-progress / cycle guard" (`0xFFFF_FFFE`).
+pub const indexVisitingU32: U32 = 4294967294
+
+/// Compact in-process handle types (4 bytes each on 64-bit platforms).
+pub type SpanId = U32
+pub type InternStrId = U32
+pub type ModulePathId = U32
+pub type NameId = U32
+pub type TypeKey = U32
+pub type HirPayloadId = U32
+pub type MirPayloadId = U32
+
+pub const noSpan: SpanId = indexSentinelU32
+pub const noInternStr: InternStrId = indexSentinelU32
+pub const noModulePath: ModulePathId = indexSentinelU32
+pub const noNameId: NameId = indexSentinelU32
+pub const noTypeKey: TypeKey = indexSentinelU32
+pub const noHirPayload: HirPayloadId = indexSentinelU32
+pub const noMirPayload: MirPayloadId = indexSentinelU32
+
+/// Returns true if `id` falls within the reserved sentinel range (`0xFFFF_FFF0..=0xFFFF_FFFF`).
+@Pure @NoAlloc @NoPanic @Total
+pub fun isReservedIndexU32(id: U32) -> Bool {
+    return id >= indexReservedStartU32
+}
+
+/// Widens a compact U32 arena index to `USize` for `Vec` indexing.
+@Pure @NoAlloc @NoPanic @Total
+pub fun indexToUsize(id: U32) -> USize {
+    return id as USize
+}
+
+/// Formats a deterministic capacity-overflow message naming the table, attempted
+/// index, and hard capacity ceiling.
+pub fun formatIndexOverflowMessage(tableName: Text, attemptedLen: USize, limit: USize) -> String {
+    var msg = String.withCapacity(tableName.len() + 96)
+    msg.push("compiler index arena '")
+    msg.push(tableName)
+    msg.push("' exceeded 32-bit index capacity limit (index ")
+    msg.pushFormat(attemptedLen)
+    msg.push(" >= max ")
+    msg.pushFormat(limit)
+    msg.push("; reserved sentinel range starts at 0xFFFFFFF0)")
+    return move msg
+}
+
+/// Builds a structured compiler diagnostic for a 32-bit arena capacity overflow.
+pub fun makeIndexOverflowDiagnostic(
+    tableName: Text,
+    attemptedLen: USize,
+    limit: USize,
+    span: Span,
+) -> Diagnostic {
+    let message = formatIndexOverflowMessage(tableName, attemptedLen, limit)
+    return makeError(.CodegenVerificationFailed, message.view(), "arena", "capacity", span)
+}
+
+/// Checks whether `currentLen` can be allocated within `limit` (clamped by `indexMaxCapacity`)
+/// and returns the resulting compact `U32` index, or a formatted overflow error message.
+pub fun checkIndexCapacityWithLimit(
+    currentLen: USize,
+    limit: USize,
+    tableName: Text,
+) -> Result<U32, String> {
+    let effectiveLimit = if limit < indexMaxCapacity { limit } else { indexMaxCapacity }
+    if currentLen >= effectiveLimit {
+        return Err(formatIndexOverflowMessage(tableName, currentLen, effectiveLimit))
+    }
+    return Ok(U32.truncate(currentLen as U64))
+}
+
+/// Checks whether `currentLen` fits inside the U32 arena capacity ceiling
+/// (`0 .. indexMaxCapacity`).
+pub fun checkIndexCapacity(currentLen: USize, tableName: Text) -> Result<U32, String> {
+    return checkIndexCapacityWithLimit(currentLen, indexMaxCapacity, tableName)
+}
+
+/// Converts a verified arena length to `U32`, panicking with an explicit capacity
+/// diagnostic if the 32-bit arena limit is ever exceeded.
+pub fun allocIndexU32(currentLen: USize, tableName: Text) -> U32 {
+    if currentLen < indexMaxCapacity {
+        return U32.truncate(currentLen as U64)
+    }
+    let message = formatIndexOverflowMessage(tableName, currentLen, indexMaxCapacity)
+    panic(message.view())
+}
+
+/// Checked arena overflow collector attached to compilation phases that emit
+/// structured diagnostics instead of aborting.
+pub struct ArenaOverflowTracker {
+    pub diagnostics: Vec<Diagnostic>
+}
+
+impl ArenaOverflowTracker {
+    pub fun new() -> ArenaOverflowTracker {
+        return ArenaOverflowTracker {
+            diagnostics: Vec::<Diagnostic>.withCapacity(0),
+        }
+    }
+
+    pub fun tryAllocWithLimit(
+        mut self,
+        currentLen: USize,
+        limit: USize,
+        tableName: Text,
+        span: Span,
+    ) -> Option<U32> {
+        let effectiveLimit = if limit < indexMaxCapacity { limit } else { indexMaxCapacity }
+        if currentLen >= effectiveLimit {
+            self.diagnostics.push(makeIndexOverflowDiagnostic(
+                tableName,
+                currentLen,
+                effectiveLimit,
+                span,
+            ))
+            return None
+        }
+        return Some(U32.truncate(currentLen as U64))
+    }
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun spanEquals(left: Span, right: Span) -> Bool {
+    return left.file == right.file &&
+        left.begin.byte == right.begin.byte &&
+        left.begin.line == right.begin.line &&
+        left.begin.column == right.begin.column &&
+        left.end.byte == right.end.byte &&
+        left.end.line == right.end.line &&
+        left.end.column == right.end.column
+}
+
+/// Compact side-table mapping 56-byte `Span` structs to 4-byte `SpanId` (`U32`).
+/// Performs O(1) last-span and zero-span deduplication so consecutive lowered
+/// expressions, statements, places, and temps share a single `Span` entry.
+pub struct SpanTable {
+    pub spans: Vec<Span>
+}
+
+impl SpanTable {
+    /// Creates an empty `SpanTable` without allocating heap memory until the first
+    /// non-zero span is interned.
+    pub fun empty() -> SpanTable {
+        return SpanTable {
+            spans: Vec::<Span>.withCapacity(0),
+        }
+    }
+
+    pub fun withCapacity(cap: USize) -> SpanTable {
+        return SpanTable {
+            spans: Vec::<Span>.withCapacity(cap),
+        }
+    }
+
+    pub fun len(self) -> USize {
+        return self.spans.len()
+    }
+
+    pub fun clear(mut self) {
+        self.spans.clear()
+    }
+
+    pub fun release(mut self) {
+        self.spans = Vec::<Span>.withCapacity(0)
+    }
+
+    /// Interns `span` into a 4-byte `SpanId`. Adjacent identical spans reuse the
+    /// immediately preceding ID in O(1) without growing the table.
+    pub fun intern(mut self, span: Span) -> SpanId {
+        let n = self.spans.len()
+        if n > 0 {
+            let lastIdx = n - 1
+            if spanEquals(self.spans.at(lastIdx), span) {
+                return U32.truncate(lastIdx as U64)
+            }
+            if n > 1 && spanEquals(self.spans.at(0), span) {
+                return 0
+            }
+        }
+        let id = allocIndexU32(n, "SpanTable")
+        self.spans.push(span)
+        return id
+    }
+
+    /// Resolves `id` back to its full `Span`, falling back to `zeroSpan(0)` for
+    /// `noSpan` or out-of-range handles.
+    pub fun get(self, id: SpanId) -> Span {
+        if id == noSpan {
+            return zeroSpan(0)
+        }
+        let idx = id as USize
+        if idx < self.spans.len() {
+            return self.spans.at(idx)
+        }
+        return zeroSpan(0)
+    }
+}
+
+example indexCapacityAndSentinels {
+    expect isReservedIndexU32(indexSentinelU32)
+    expect isReservedIndexU32(indexVisitingU32)
+    expect isReservedIndexU32(indexReservedStartU32)
+    expect !isReservedIndexU32(0)
+    expect !isReservedIndexU32(indexReservedStartU32 - 1)
+
+    match checkIndexCapacity(0, "HirExpr") {
+        Ok(id) => { expect id == 0 }
+        Err(_) => { expect false }
+    }
+    match checkIndexCapacityWithLimit(4, 4, "MirBlock") {
+        Ok(_) => { expect false }
+        Err(msg) => {
+            expect msg.view().contains("MirBlock")
+            expect msg.view().contains("4 >= max 4")
+            expect msg.view().contains("0xFFFFFFF0")
+        }
+    }
+
+    var tracker = ArenaOverflowTracker.new()
+    let ok = tracker.tryAllocWithLimit(2, 3, "HirType", zeroSpan(0))
+    expect ok is Some(v) && v == 2
+    let fail = tracker.tryAllocWithLimit(3, 3, "HirType", zeroSpan(0))
+    expect fail is None
+    expect tracker.diagnostics.len() == 1
+    expect tracker.diagnostics.at(0).code == ErrorCode.CodegenVerificationFailed
+    expect tracker.diagnostics.at(0).stage.view() == "arena"
+    expect tracker.diagnostics.at(0).message.view().contains("HirType")
+}
+
+example spanTableDeduplicatesAdjacentAndZeroSpans {
+    var table = SpanTable.empty()
+    expect table.len() == 0
+    expect table.get(noSpan).begin.byte == 0
+
+    let s0 = Span {
+        file: 1,
+        begin: Position { byte: 10, line: 2, column: 3 },
+        end: Position { byte: 14, line: 2, column: 7 },
+    }
+    let s1 = Span {
+        file: 1,
+        begin: Position { byte: 20, line: 3, column: 1 },
+        end: Position { byte: 25, line: 3, column: 6 },
+    }
+    let id0 = table.intern(s0)
+    let id0Dup = table.intern(s0)
+    let id1 = table.intern(s1)
+    let id1Dup = table.intern(s1)
+    let id0Again = table.intern(s0)
+
+    expect id0 == 0
+    expect id0Dup == 0
+    expect id1 == 1
+    expect id1Dup == 1
+    expect id0Again == 0
+    expect table.len() == 2
+    expect table.get(id0).begin.byte == 10
+    expect table.get(id1).end.column == 6
+}

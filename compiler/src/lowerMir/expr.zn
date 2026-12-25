@@ -1,25 +1,22 @@
 // ============================================================================
-// MIR lowering for expressions, calls, and aggregates.
+// MIR lowering for expressions, calls, and aggregates (P10.1 compact MIR).
 // ============================================================================
 
 use zeno.diag.Span
 use zeno.hir.{
-    HirAbi, HirAccessMode, HirAssignOp, HirBinaryOp, HirBuiltinOp, HirCallKind, HirConstKind, HirDeclId,
-    HirDeclKind, HirExprId, HirExprKind, HirFnId, HirTypeId, HirUnaryOp, emptyHirConstValue, noHirDecl,
-    noHirExpr, noHirFn, noHirType,
+    HirAbi, HirAccessMode, HirAssignOp, HirBinaryOp, HirBuiltinOp, HirCallKind, HirConstKind,
+    HirDeclId, HirDeclKind, HirExprId, HirExprKind, HirFnId, HirTypeId, HirUnaryOp,
+    emptyHirConstValue, noHirDecl, noHirExpr, noHirFn, noHirType,
 }
-use zeno.lowerMir.context.{
-    MirLowerContext, appendPlaceProjection, assignOpToBinary, baseRvalue,
-    cloneMirPlace,
-}
+use zeno.lowerMir.context.{MirLowerContext, assignOpToBinary}
 use zeno.mir.{
-    MirAggregateKind, MirLocalId, MirOperand, MirOwnershipKind, MirPlace, constOperand, copyOperand,
-    fieldProjection, fnOperand, localPlace, moveOperand, noMirBlock, noMirLocal, normalEdge, returnTerminator, useRvalue,
+    MirAggregateKind, MirLocalId, MirOperand, MirOwnershipKind, MirPlace, copyOperand,
+    fieldProjection, moveOperand, noMirDropFlag, noMirLocal,
 }
 
 impl MirLowerContext {
     pub fun rejectUnavailableFunctionValue(mut self, fnId: HirFnId, span: Span) -> Bool {
-        if fnId < self.hir.functions.len() {
+        if (fnId as USize) < self.hir.functions.len() {
             let name = self.hir.function(fnId).qualifiedName.view()
             if name == "core.panic.panic" || name == "core.panic.oom" {
                 self.pushStagedError(
@@ -48,8 +45,8 @@ impl MirLowerContext {
     }
 
     pub fun lowerExpr(mut self, exprId: HirExprId) -> MirLocalId {
-        let fallback = self.currentFn.span
-        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+        let fallback = self.currentFn.fnSpan()
+        if exprId == noHirExpr || (exprId as USize) >= self.hir.exprs.len() {
             self.pushError(.MirVerificationFailed, "missing HIR expression during MIR lowering", "lower", fallback)
             return self.newTemp(fallback, noHirType)
         }
@@ -57,15 +54,16 @@ impl MirLowerContext {
         if overrideLocal != noMirLocal {
             return overrideLocal
         }
-        let span = self.hir.expr(exprId).span
-        let typeId = self.hir.expr(exprId).typeId
-        let kind = self.hir.expr(exprId).kind
+        let ex = self.hir.expr(exprId)
+        let span = self.hir.spanOf(ex.spanId)
+        let typeId = ex.typeId
+        let kind = ex.kind
         match kind {
             .Literal => {
                 let temp = self.newTemp(span, typeId)
                 let value = self.literalOf(exprId)
-                let operand = constOperand(span, move value)
-                self.emitAssignOperand(span, temp, move operand)
+                let operand = self.currentFn.constOperand(span, value)
+                self.emitAssignOperand(span, temp, operand)
                 return temp
             }
             .Local => {
@@ -76,7 +74,7 @@ impl MirLowerContext {
                 }
                 let temp = self.newTemp(span, typeId)
                 let fallbackValue = self.defaultConstOperand(span, typeId)
-                self.emitAssignOperand(span, temp, move fallbackValue)
+                self.emitAssignOperand(span, temp, fallbackValue)
                 return temp
             }
             .GlobalConst => {
@@ -86,10 +84,8 @@ impl MirLowerContext {
                 let declId = self.hir.expr(exprId).declId
                 let temp = self.newTemp(span, typeId)
                 self.markBorrowLocal(temp)
-                var rv = baseRvalue(span)
-                rv.kind = .StaticAddr
-                rv.declId = declId
-                self.emitAssign(span, localPlace(span, temp, .Write), move rv)
+                let dst = self.localPlace(span, temp, .Write)
+                self.emitAssignStaticAddr(span, dst, declId)
                 return temp
             }
             .FuncRef => {
@@ -97,12 +93,9 @@ impl MirLowerContext {
                 if self.rejectUnavailableFunctionValue(fnId, span) {
                     return self.newTemp(span, typeId)
                 }
-                var rvalue = baseRvalue(span)
-                rvalue.kind = .Aggregate
-                rvalue.aggregateKind = .NamedCallable
-                rvalue.fields.push(fnOperand(span, fnId))
-                rvalue.targetType = typeId
-                return self.emitRvalueToTemp(span, typeId, move rvalue)
+                var fields = Vec::<MirOperand>.withCapacity(1)
+                fields.push(self.currentFn.fnOperand(span, fnId))
+                return self.emitAssignAggregateToTemp(span, typeId, .NamedCallable, noHirDecl, 0, 0, fields)
             }
             .Unary => {
                 return self.lowerUnaryExpr(exprId, span, typeId)
@@ -127,51 +120,39 @@ impl MirLowerContext {
             }
             .Cast => {
                 let inner = self.hir.expr(exprId).lhs
-                // An explicit CFunction conversion uses the foreign code pointer,
-                // not the Zeno indirect-call environment.
-                if typeId < self.hir.types.len() && self.hir.expr(inner).kind == HirExprKind.FuncRef {
+                if (typeId as USize) < self.hir.types.len() && self.hir.expr(inner).kind == HirExprKind.FuncRef {
                     let declId = self.hir.typeAt(typeId).declId
-                    if declId < self.hir.decls.len() {
+                    if (declId as USize) < self.hir.decls.len() {
                         let name = String.from(self.hir.decl(declId).qualifiedName.view())
                         let fnId = self.hir.expr(inner).fnId
                         if name.view() == "core.ffi.CFunction" {
                             if self.rejectUnavailableFunctionValue(fnId, span) {
                                 return self.newTemp(span, typeId)
                             }
-                            var rv = baseRvalue(span)
-                            rv.kind = .Aggregate
-                            rv.aggregateKind = .ForeignCallable
-                            rv.fields.push(fnOperand(span, fnId))
-                            rv.targetType = typeId
-                            return self.emitRvalueToTemp(span, typeId, move rv)
+                            var fields = Vec::<MirOperand>.withCapacity(1)
+                            fields.push(self.currentFn.fnOperand(span, fnId))
+                            return self.emitAssignAggregateToTemp(span, typeId, .ForeignCallable, noHirDecl, 0, 0, fields)
                         }
                         if (name.view() == "core.ffi.CPointer" || name.view() == "core.ffi.CConstPointer") &&
-                            fnId < self.hir.functions.len() && self.hir.function(fnId).abi == HirAbi.C {
+                            (fnId as USize) < self.hir.functions.len() && self.hir.function(fnId).abi == HirAbi.C {
                             let temp = self.newTemp(span, typeId)
                             if !self.rejectUnavailableFunctionValue(fnId, span) {
-                                self.emitAssignOperand(span, temp, fnOperand(span, fnId))
+                                let op = self.currentFn.fnOperand(span, fnId)
+                                self.emitAssignOperand(span, temp, op)
                             }
                             return temp
                         }
                     }
                 }
                 let operand = self.readExprOperand(inner)
-                var rv = baseRvalue(span)
-                rv.kind = .Cast
-                rv.operand = move operand
-                rv.targetType = typeId
-                return self.emitRvalueToTemp(span, typeId, move rv)
+                return self.emitAssignOperandRvalueToTemp(span, typeId, .Cast, operand)
             }
             .Borrow => {
                 let inner = self.hir.expr(exprId).lhs
                 let access = self.hir.expr(exprId).access
                 let target = self.lowerExpr(inner)
-                var rv = baseRvalue(span)
-                rv.kind = .Borrow
-                rv.borrowAccess = access
-                rv.place = localPlace(span, target, access)
-                rv.targetType = typeId
-                return self.emitRvalueToTemp(span, typeId, move rv)
+                let place = self.localPlace(span, target, access)
+                return self.emitAssignBorrowToTemp(span, typeId, access, place)
             }
             .Block => {
                 let bodyId = self.hir.expr(exprId).bodyId
@@ -199,11 +180,11 @@ impl MirLowerContext {
             }
             .Break => {
                 let valueExpr = self.hir.expr(exprId).lhs
-                self.lowerBreakExpr(span, valueExpr, self.hir.expr(exprId).indexValue)
+                self.lowerBreakExpr(span, valueExpr, self.hir.expr(exprId).indexValue as USize)
                 return noMirLocal
             }
             .Continue => {
-                self.lowerContinueExpr(span, self.hir.expr(exprId).indexValue)
+                self.lowerContinueExpr(span, self.hir.expr(exprId).indexValue as USize)
                 return noMirLocal
             }
             .Return => {
@@ -219,15 +200,12 @@ impl MirLowerContext {
                 let futureLocal = self.lowerExpr(inner)
                 let result = self.newTemp(span, typeId)
                 let nextBlock = self.currentFn.addBlock(span, false)
-                var term = returnTerminator(span)
-                term.kind = .IndirectCall
-                term.callee = copyOperand(localPlace(span, futureLocal, .Read))
-                term.calleeType = noHirType
-                term.args = Vec::<MirOperand>.withCapacity(0)
-                term.hasDestination = true
-                term.destination = localPlace(span, result, .Write)
-                term.next = normalEdge(nextBlock)
-                self.terminateCurrent(span, move term)
+                let callee = copyOperand(self.localPlace(span, futureLocal, .Read))
+                let dst = self.localPlace(span, result, .Write)
+                self.terminateCall(
+                    span, .IndirectCall, callee, noHirType, noHirFn,
+                    Vec::<MirOperand>.withCapacity(0), true, dst, 0, nextBlock,
+                )
                 self.enterBlock(nextBlock)
                 self.emitSetDropFlag(span, result, true)
                 return result
@@ -237,16 +215,13 @@ impl MirLowerContext {
             }
             .SingletonView => {
                 let source = self.hir.expr(exprId).lhs
-                var rv = baseRvalue(span)
-                rv.kind = .SingletonView
-                rv.place = self.lowerPlace(source)
-                rv.targetType = typeId
-                return self.emitRvalueToTemp(span, typeId, move rv)
+                let place = self.lowerPlace(source)
+                return self.emitAssignSingletonViewToTemp(span, typeId, place)
             }
             .Error => {
                 let temp = self.newTemp(span, typeId)
                 let operand = self.defaultConstOperand(span, typeId)
-                self.emitAssignOperand(span, temp, move operand)
+                self.emitAssignOperand(span, temp, operand)
                 return temp
             }
         }
@@ -255,7 +230,7 @@ impl MirLowerContext {
 
     pub fun lowerDeclValue(mut self, span: Span, typeId: HirTypeId, exprId: HirExprId) -> MirLocalId {
         let declId = self.hir.expr(exprId).declId
-        if declId != noHirDecl && declId < self.hir.decls.len() {
+        if declId != noHirDecl && (declId as USize) < self.hir.decls.len() {
             let decl = self.hir.decl(declId)
             if decl.kind == HirDeclKind.Const && decl.initExpr != noHirExpr && decl.initExpr != exprId {
                 let initId = decl.initExpr
@@ -267,7 +242,7 @@ impl MirLowerContext {
         }
         let temp = self.newTemp(span, typeId)
         let operand = self.defaultConstOperand(span, typeId)
-        self.emitAssignOperand(span, temp, move operand)
+        self.emitAssignOperand(span, temp, operand)
         return temp
     }
 
@@ -275,12 +250,7 @@ impl MirLowerContext {
         let operandExpr = self.hir.expr(exprId).lhs
         let op = self.hir.expr(exprId).unaryOp
         let operand = self.readExprOperand(operandExpr)
-        var rv = baseRvalue(span)
-        rv.kind = .Unary
-        rv.unaryOp = op
-        rv.operand = move operand
-        rv.targetType = typeId
-        return self.emitRvalueToTemp(span, typeId, move rv)
+        return self.emitAssignUnaryToTemp(span, typeId, op, operand)
     }
 
     pub fun lowerBinaryExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
@@ -292,7 +262,7 @@ impl MirLowerContext {
         }
         let left = self.readExprOperand(leftExpr)
         let right = self.readExprOperand(rightExpr)
-        return self.emitBinaryOp(span, typeId, op, move left, move right)
+        return self.emitBinaryOp(span, typeId, op, left, right)
     }
 
     pub fun lowerShortCircuit(mut self, span: Span, typeId: HirTypeId, isOr: Bool, leftExpr: HirExprId, rightExpr: HirExprId) -> MirLocalId {
@@ -308,21 +278,21 @@ impl MirLowerContext {
         trueValue.kind = .Bool
         trueValue.boolValue = true
         if isOr {
-            self.terminateSwitchBool(span, move left, shortBlock, rightBlock)
+            self.terminateSwitchBool(span, left, shortBlock, rightBlock)
             self.enterBlock(shortBlock)
-            let shortOperand = constOperand(span, move trueValue)
-            self.emitAssignOperand(span, result, move shortOperand)
+            let shortOperand = self.currentFn.constOperand(span, trueValue)
+            self.emitAssignOperand(span, result, shortOperand)
             self.terminateGoto(span, endBlock)
         } else {
-            self.terminateSwitchBool(span, move left, rightBlock, shortBlock)
+            self.terminateSwitchBool(span, left, rightBlock, shortBlock)
             self.enterBlock(shortBlock)
-            let shortOperand = constOperand(span, move falseValue)
-            self.emitAssignOperand(span, result, move shortOperand)
+            let shortOperand = self.currentFn.constOperand(span, falseValue)
+            self.emitAssignOperand(span, result, shortOperand)
             self.terminateGoto(span, endBlock)
         }
         self.enterBlock(rightBlock)
         let right = self.readExprOperand(rightExpr)
-        self.emitAssignOperand(span, result, move right)
+        self.emitAssignOperand(span, result, right)
         self.terminateGoto(span, endBlock)
         self.enterBlock(endBlock)
         return result
@@ -333,19 +303,17 @@ impl MirLowerContext {
         let rhsExpr = self.hir.expr(exprId).rhs
         let op = self.hir.expr(exprId).assignOp
         var place = self.lowerPlace(lhsExpr)
-        // This is a write to the resolved place, including when its address
-        // is held by a local binding for a mutable borrow return.
         place.access = .ReadWrite
         if op == HirAssignOp.Assign {
             let operand = self.readExprOperand(rhsExpr)
-            if !self.currentTerminated && place.local < self.currentFn.locals.len() {
+            if !self.currentTerminated && (place.local as USize) < self.currentFn.locals.len() {
                 let handledFields = self.emitDestroyFieldDrops(span, place)
                 let info = self.currentFn.local(place.local)
                 let borrowed = info.borrowPosition || info.ownership == MirOwnershipKind.MutableBorrow
-                let flaggedLocal = !handledFields && place.projections.len() == 0 && info.hasDropFlag
+                let flaggedLocal = !handledFields && place.projLen == 0 && info.hasDropFlag
                 var indexed = false
-                for i in 0..place.projections.len() {
-                    let kind = place.projections.at(i).kind
+                for i in 0..place.projectionCount() {
+                    let kind = self.currentFn.projectionAt(place, i).kind
                     if kind == .Index || kind == .ConstantIndex {
                         indexed = true
                         break
@@ -354,35 +322,28 @@ impl MirLowerContext {
                 let initializedSlot = (borrowed || indexed) && !handledFields &&
                     self.needsDropType(self.typeOfExpr(lhsExpr))
                 if flaggedLocal || initializedSlot {
-                    // Owned locals can be empty after a move. Mutable borrows
-                    // and indexing refer to initialized storage.
                     let next = self.currentFn.addBlock(span, false)
-                    var drop = self.makeDropTerminator(span, place.local)
-                    drop.dropPlace = cloneMirPlace(place)
-                    drop.hasDropFlag = flaggedLocal
-                    drop.next = normalEdge(next)
-                    self.terminateCurrent(span, move drop)
+                    let flag = if flaggedLocal && info.hasDropFlag { info.dropFlag } else { noMirDropFlag }
+                    self.terminateDropPlace(span, place, flaggedLocal, flag, next)
                     self.enterBlock(next)
                 }
             }
-            let rvalue = useRvalue(span, move operand)
-            self.emitAssign(span, cloneMirPlace(place), move rvalue)
+            self.emitAssignUse(span, place, operand)
             return self.newTemp(span, typeId)
         }
-        let current = copyOperand(cloneMirPlace(place))
+        let current = copyOperand(place)
         let rhs = self.readExprOperand(rhsExpr)
         let binaryOp = assignOpToBinary(op)
         let lhsType = self.typeOfExpr(lhsExpr)
-        let valueLocal = self.emitBinaryOp(span, lhsType, binaryOp, move current, move rhs)
+        let valueLocal = self.emitBinaryOp(span, lhsType, binaryOp, current, rhs)
         self.markMoved(span, valueLocal)
-        let resultOperand = moveOperand(localPlace(span, valueLocal, .Move))
-        let rvalue = useRvalue(span, move resultOperand)
-        self.emitAssign(span, cloneMirPlace(place), move rvalue)
+        let resultOperand = moveOperand(self.localPlace(span, valueLocal, .Move))
+        self.emitAssignUse(span, place, resultOperand)
         return self.newTemp(span, typeId)
     }
 
     fun exprIsStableContractPlace(self, exprId: HirExprId) -> Bool {
-        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+        if exprId == noHirExpr || (exprId as USize) >= self.hir.exprs.len() {
             return false
         }
         let kind = self.hir.expr(exprId).kind
@@ -397,7 +358,7 @@ impl MirLowerContext {
         }
         if kind == HirExprKind.Index {
             let indexExpr = self.hir.expr(exprId).rhs
-            if indexExpr == noHirExpr || indexExpr >= self.hir.exprs.len() {
+            if indexExpr == noHirExpr || (indexExpr as USize) >= self.hir.exprs.len() {
                 return false
             }
             let indexKind = self.hir.expr(indexExpr).kind
@@ -410,7 +371,7 @@ impl MirLowerContext {
     }
 
     fun preEvaluateContractOperand(mut self, exprId: HirExprId) {
-        if exprId == noHirExpr || exprId >= self.hir.exprs.len() {
+        if exprId == noHirExpr || (exprId as USize) >= self.hir.exprs.len() {
             return
         }
         let kind = self.hir.expr(exprId).kind
@@ -425,17 +386,18 @@ impl MirLowerContext {
     }
 
     pub fun lowerCallExpr(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
-        let callKind = self.hir.expr(exprId).callKind
-        let fnId = self.hir.expr(exprId).fnId
-        let builtinOp = self.hir.expr(exprId).builtinOp
-        let receiverExpr = self.hir.expr(exprId).lhs
-        if fnId != noHirFn && fnId < self.hir.functions.len() &&
+        let ex = self.hir.expr(exprId)
+        let callKind = ex.callKind
+        let fnId = ex.fnId
+        let builtinOp = ex.builtinOp
+        let receiverExpr = ex.lhs
+        if fnId != noHirFn && (fnId as USize) < self.hir.functions.len() &&
             self.hir.function(fnId).qualifiedName.view().startsWith("core.future.pollFuture") &&
-            self.hir.expr(exprId).args.len() >= 2 {
+            self.hir.exprArgCount(exprId) >= 2 {
             return self.lowerAwaitCall(exprId, span, typeId)
         }
-        let declId = self.hir.expr(exprId).declId
-        let variantIndex = self.hir.expr(exprId).indexValue
+        let declId = ex.declId
+        let variantIndex = ex.indexValue as USize
         if callKind == HirCallKind.StructCtor || callKind == HirCallKind.EnumVariantCtor {
             return self.lowerConstructorCall(span, typeId, callKind, declId, variantIndex, exprId)
         }
@@ -447,16 +409,10 @@ impl MirLowerContext {
             let receiver = self.readExprOperand(receiverExpr)
             let arguments = self.lowerCallArgs(exprId)
             let nextBlock = self.currentFn.addBlock(span, false)
-            var term = returnTerminator(span)
-            term.kind = .DynamicCall
-            term.callee = move receiver
-            term.dispatchFn = fnId
-            term.args = move arguments
-            term.vtableSlot = variantIndex
-            term.hasDestination = true
-            term.destination = localPlace(span, result, .Write)
-            term.next = normalEdge(nextBlock)
-            self.terminateCurrent(span, move term)
+            let dst = self.localPlace(span, result, .Write)
+            self.terminateCall(
+                span, .DynamicCall, receiver, noHirType, fnId, arguments, true, dst, variantIndex, nextBlock,
+            )
             self.enterBlock(nextBlock)
             self.emitSetDropFlag(span, result, true)
             return result
@@ -468,20 +424,16 @@ impl MirLowerContext {
                 if self.exprIsPlaceLike(receiverExpr) {
                     callee = copyOperand(self.lowerPlace(receiverExpr))
                 } else {
-                    callee = copyOperand(localPlace(span, self.lowerExpr(receiverExpr), .Read))
+                    callee = copyOperand(self.localPlace(span, self.lowerExpr(receiverExpr), .Read))
                 }
             }
             let arguments = self.lowerIndirectArguments(exprId)
             let nextBlock = self.currentFn.addBlock(span, false)
-            var term = returnTerminator(span)
-            term.kind = .IndirectCall
-            term.callee = move callee
-            term.calleeType = self.typeOfExpr(receiverExpr)
-            term.args = move arguments
-            term.hasDestination = true
-            term.destination = localPlace(span, result, .Write)
-            term.next = normalEdge(nextBlock)
-            self.terminateCurrent(span, move term)
+            let dst = self.localPlace(span, result, .Write)
+            self.terminateCall(
+                span, .IndirectCall, callee, self.typeOfExpr(receiverExpr), noHirFn,
+                arguments, true, dst, 0, nextBlock,
+            )
             self.enterBlock(nextBlock)
             self.emitSetDropFlag(span, result, true)
             return result
@@ -491,15 +443,11 @@ impl MirLowerContext {
             let callee = self.readExprOperand(receiverExpr)
             let arguments = self.lowerCallArgs(exprId)
             let nextBlock = self.currentFn.addBlock(span, false)
-            var term = returnTerminator(span)
-            term.kind = .IndirectCall
-            term.callee = move callee
-            term.calleeType = self.typeOfExpr(receiverExpr)
-            term.args = move arguments
-            term.hasDestination = true
-            term.destination = localPlace(span, result, .Write)
-            term.next = normalEdge(nextBlock)
-            self.terminateCurrent(span, move term)
+            let dst = self.localPlace(span, result, .Write)
+            self.terminateCall(
+                span, .IndirectCall, callee, self.typeOfExpr(receiverExpr), noHirFn,
+                arguments, true, dst, 0, nextBlock,
+            )
             self.enterBlock(nextBlock)
             self.emitSetDropFlag(span, result, true)
             return result
@@ -510,20 +458,18 @@ impl MirLowerContext {
             if callKind == HirCallKind.Method && receiverExpr != noHirExpr {
                 self.preEvaluateContractOperand(receiverExpr)
             }
-            let preCount = self.hir.expr(exprId).args.len()
+            let preCount = self.hir.exprArgCount(exprId)
             for pi in 0..preCount {
-                let preArg = self.hir.expr(exprId).args.at(pi)
+                let preArg = self.hir.exprArgAt(exprId, pi)
                 self.preEvaluateContractOperand(preArg)
             }
             let okBlock = self.currentFn.addBlock(span, false)
             let failBlock = self.currentFn.addBlock(span, false)
             let condition = self.readExprOperand(contractCheck)
-            self.terminateSwitchBool(span, move condition, okBlock, failBlock)
+            self.terminateSwitchBool(span, condition, okBlock, failBlock)
             self.enterBlock(failBlock)
-            var panicTerm = returnTerminator(span)
-            panicTerm.kind = .Panic
             var panicMessage = String.from("collection precondition failed")
-            if fnId != noHirFn && fnId < self.hir.functions.len() {
+            if fnId != noHirFn && (fnId as USize) < self.hir.functions.len() {
                 let qualified = self.hir.function(fnId).qualifiedName.view()
                 if !qualified.startsWith("core.") && !qualified.startsWith("alloc.") &&
                     !qualified.startsWith("std.") {
@@ -531,15 +477,15 @@ impl MirLowerContext {
                     panicMessage.push(qualified)
                 }
             }
-            panicTerm.panicMessage = move panicMessage
-            self.terminateCurrent(span, move panicTerm)
+            self.terminatePanicOrOom(span, false, Vec::<MirOperand>.withCapacity(0), panicMessage.view())
             self.enterBlock(okBlock)
         }
         let result = self.newTemp(span, typeId)
         if self.calleeReturnsPointer(fnId) {
             self.markBorrowLocal(result)
         }
-        var arguments = Vec::<MirOperand>.withCapacity(self.hir.expr(exprId).args.len() + 1)
+        let argCount = self.hir.exprArgCount(exprId)
+        var arguments = Vec::<MirOperand>.withCapacity(argCount + 1)
         var argOffset: USize = 0
         if callKind == HirCallKind.Method && receiverExpr != noHirExpr {
             let projectedType = self.hir.expr(exprId).targetType
@@ -547,41 +493,36 @@ impl MirLowerContext {
                 let base = if self.exprIsPlaceLike(receiverExpr) {
                     self.lowerPlace(receiverExpr)
                 } else {
-                    localPlace(span, self.lowerExpr(receiverExpr), .Read)
+                    self.localPlace(span, self.lowerExpr(receiverExpr), .Read)
                 }
                 var payload = fieldProjection(0, projectedType)
                 payload.kind = .ContainerValue
-                arguments.push(copyOperand(appendPlaceProjection(move base, move payload)))
+                arguments.push(copyOperand(self.appendPlaceProjection(base, payload)))
             } else {
                 arguments.push(self.lowerCallArgument(receiverExpr, fnId, 0))
             }
             argOffset = 1
         }
-        let argCount = self.hir.expr(exprId).args.len()
         for i in 0..argCount {
-            let argExpr = self.hir.expr(exprId).args.at(i)
+            let argExpr = self.hir.exprArgAt(exprId, i)
             arguments.push(self.lowerCallArgument(argExpr, fnId, argOffset + i))
         }
         let nextBlock = self.currentFn.addBlock(span, false)
-        var term = returnTerminator(span)
-        term.kind = .Call
-        term.callee = fnOperand(span, fnId)
-        term.args = move arguments
-        term.hasDestination = true
-        term.destination = localPlace(span, result, .Write)
-        term.next = normalEdge(nextBlock)
-        self.terminateCurrent(span, move term)
+        let calleeOp = self.currentFn.fnOperand(span, fnId)
+        let dst = self.localPlace(span, result, .Write)
+        self.terminateCall(
+            span, .Call, calleeOp, noHirType, noHirFn, arguments, true, dst, 0, nextBlock,
+        )
         self.enterBlock(nextBlock)
         self.emitSetDropFlag(span, result, true)
         self.truncateExprOverrides(overrideStart)
         return result
     }
 
-
     fun lowerAwaitCall(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId) -> MirLocalId {
         let helperFnId = self.hir.expr(exprId).fnId
-        let futureExpr = self.hir.expr(exprId).args.at(0)
-        let contextExpr = self.hir.expr(exprId).args.at(1)
+        let futureExpr = self.hir.exprArgAt(exprId, 0)
+        let contextExpr = self.hir.exprArgAt(exprId, 1)
         let futureType = self.typeOfExpr(futureExpr)
         let pollType = self.hir.function(helperFnId).returnType
         let contextHirLocal = self.hir.expr(contextExpr).localId
@@ -591,7 +532,7 @@ impl MirLowerContext {
         }
         let futureTemp = self.newTemp(span, futureType)
         let futureOperand = self.readExprOperand(futureExpr)
-        self.emitAssignOperand(span, futureTemp, move futureOperand)
+        self.emitAssignOperand(span, futureTemp, futureOperand)
         let pollTemp = self.newTemp(span, pollType)
         self.disableDropFor(pollTemp)
         let result = self.newTemp(span, typeId)
@@ -599,48 +540,43 @@ impl MirLowerContext {
         self.terminateGoto(span, loopBlock)
         self.enterBlock(loopBlock)
         var callArgs = Vec::<MirOperand>.withCapacity(2)
-        callArgs.push(copyOperand(localPlace(span, futureTemp, .ReadWrite)))
-        callArgs.push(copyOperand(localPlace(span, contextLocal, .ReadWrite)))
+        callArgs.push(copyOperand(self.localPlace(span, futureTemp, .ReadWrite)))
+        callArgs.push(copyOperand(self.localPlace(span, contextLocal, .ReadWrite)))
         let checkBlock = self.currentFn.addBlock(span, false)
-        var callTerm = returnTerminator(span)
-        callTerm.kind = .Call
-        callTerm.callee = fnOperand(span, helperFnId)
-        callTerm.args = move callArgs
-        callTerm.hasDestination = true
-        callTerm.destination = localPlace(span, pollTemp, .Write)
-        callTerm.next = normalEdge(checkBlock)
-        self.terminateCurrent(span, move callTerm)
+        let helperCallee = self.currentFn.fnOperand(span, helperFnId)
+        let pollDst = self.localPlace(span, pollTemp, .Write)
+        self.terminateCall(
+            span, .Call, helperCallee, noHirType, noHirFn, callArgs, true, pollDst, 0, checkBlock,
+        )
         self.enterBlock(checkBlock)
         let nextBlock = self.currentFn.addBlock(span, false)
-        var checkTerm = returnTerminator(span)
-        checkTerm.kind = .AwaitCheck
-        checkTerm.destination = localPlace(span, pollTemp, .Read)
-        checkTerm.resultPlace = localPlace(span, result, .Write)
-        checkTerm.dropPlace = localPlace(span, futureTemp, .Move)
         let futureInfo = self.currentFn.local(futureTemp)
-        if futureInfo.hasDropFlag {
-            checkTerm.hasDropFlag = true
-            checkTerm.dropFlag = futureInfo.dropFlag
-        }
-        checkTerm.dispatchFn = helperFnId
-        checkTerm.next = normalEdge(nextBlock)
-        checkTerm.otherwise = normalEdge(loopBlock)
+        let pollPlace = self.localPlace(span, pollTemp, .Read)
+        let resultPlace = self.localPlace(span, result, .Write)
+        let dropPlace = self.localPlace(span, futureTemp, .Move)
         let cleanup = self.currentFn.asyncCleanupBlock
-        if cleanup != noMirBlock {
-            checkTerm.hasCleanup = true
-            checkTerm.cleanup = normalEdge(cleanup)
-        }
-        self.terminateCurrent(span, move checkTerm)
+        self.terminateAwaitCheck(
+            span,
+            pollPlace,
+            resultPlace,
+            dropPlace,
+            futureInfo.hasDropFlag,
+            if futureInfo.hasDropFlag { futureInfo.dropFlag } else { noMirDropFlag },
+            helperFnId,
+            nextBlock,
+            loopBlock,
+            cleanup,
+        )
         self.enterBlock(nextBlock)
         return result
     }
 
     pub fun lowerCallArgs(mut self, exprId: HirExprId) -> Vec<MirOperand> {
-        let count = self.hir.expr(exprId).args.len()
+        let count = self.hir.exprArgCount(exprId)
         var operands = Vec::<MirOperand>.withCapacity(count)
         var i: USize = 0
         while i < count {
-            let argExpr = self.hir.expr(exprId).args.at(i)
+            let argExpr = self.hir.exprArgAt(exprId, i)
             operands.push(self.readExprOperand(argExpr))
             i += 1
         }
@@ -648,20 +584,23 @@ impl MirLowerContext {
     }
 
     fun lowerIndirectArguments(mut self, exprId: HirExprId) -> Vec<MirOperand> {
-        let count = self.hir.expr(exprId).args.len()
+        let count = self.hir.exprArgCount(exprId)
         var operands = Vec::<MirOperand>.withCapacity(count)
         for i in 0..count {
-            let argument = self.hir.expr(exprId).args.at(i)
-            let expr = self.hir.expr(argument)
-            if expr.access == HirAccessMode.Move || expr.kind == HirExprKind.Literal {
+            let argument = self.hir.exprArgAt(exprId, i)
+            let argEx = self.hir.expr(argument)
+            let access = argEx.access
+            let kind = argEx.kind
+            let argSpan = self.hir.spanOf(argEx.spanId)
+            if access == HirAccessMode.Move || kind == HirExprKind.Literal {
                 operands.push(self.readExprOperand(argument))
             } else {
                 let place = if self.exprIsPlaceLike(argument) {
                     self.lowerPlace(argument)
                 } else {
-                    localPlace(expr.span, self.lowerExpr(argument), .Read)
+                    self.localPlace(argSpan, self.lowerExpr(argument), .Read)
                 }
-                operands.push(copyOperand(move place))
+                operands.push(copyOperand(place))
             }
         }
         return move operands
@@ -669,116 +608,86 @@ impl MirLowerContext {
 
     pub fun lowerConstructorCall(mut self, span: Span, typeId: HirTypeId, callKind: HirCallKind, declId: HirDeclId, variantIndex: USize, exprId: HirExprId) -> MirLocalId {
         let operands = self.lowerCallArgs(exprId)
-        var rv = baseRvalue(span)
-        rv.kind = .Aggregate
-        rv.aggregateKind = .Struct
+        var aggKind: MirAggregateKind = .Struct
+        var vIdx: U32 = 0
+        var disc: U32 = 0
         if callKind == HirCallKind.EnumVariantCtor {
-            rv.aggregateKind = .EnumVariant
-            rv.variantIndex = U32.truncate(variantIndex)
-            rv.discriminant = U32.truncate(variantIndex)
+            aggKind = .EnumVariant
+            vIdx = U32.truncate(variantIndex as U64)
+            disc = U32.truncate(variantIndex as U64)
         }
-        rv.declId = declId
-        rv.fields = move operands
-        rv.targetType = typeId
-        return self.emitRvalueToTemp(span, typeId, move rv)
+        return self.emitAssignAggregateToTemp(span, typeId, aggKind, declId, vIdx, disc, operands)
     }
 
     pub fun lowerBuiltinCall(mut self, span: Span, typeId: HirTypeId, builtinOp: HirBuiltinOp, exprId: HirExprId) -> MirLocalId {
         if builtinOp == HirBuiltinOp.SizeOf || builtinOp == HirBuiltinOp.AlignOf || builtinOp == HirBuiltinOp.OffsetOf {
             var queriedType = self.hir.expr(exprId).targetType
-            if self.hir.expr(exprId).genericArgs.len() > 0 {
-                queriedType = self.hir.expr(exprId).genericArgs.at(0).typeId
+            if self.hir.exprGenericArgCount(exprId) > 0 {
+                queriedType = self.hir.exprGenericArgAt(exprId, 0).typeId
             }
-            var rv = baseRvalue(span)
-            rv.kind = .SizeOf
-            rv.targetType = queriedType
             if builtinOp == HirBuiltinOp.OffsetOf {
-                rv.kind = .OffsetOf
-                rv.variantIndex = U32.truncate(self.hir.expr(exprId).indexValue)
-            } else if builtinOp == HirBuiltinOp.AlignOf {
-                rv.kind = .AlignOf
+                let fIdx = self.hir.expr(exprId).indexValue
+                return self.emitAssignTypeQueryToTemp(span, typeId, .OffsetOf, queriedType, fIdx)
             }
-            return self.emitRvalueToTemp(span, typeId, move rv)
+            if builtinOp == HirBuiltinOp.AlignOf {
+                return self.emitAssignTypeQueryToTemp(span, typeId, .AlignOf, queriedType, 0)
+            }
+            return self.emitAssignTypeQueryToTemp(span, typeId, .SizeOf, queriedType, 0)
         }
         if builtinOp == HirBuiltinOp.Panic || builtinOp == HirBuiltinOp.Oom {
             let temp = self.newTemp(span, typeId)
-            var term = returnTerminator(span)
-            term.kind = .Panic
-            if builtinOp == HirBuiltinOp.Oom {
-                term.kind = .Oom
+            var args = Vec::<MirOperand>.withCapacity(1)
+            if self.hir.exprArgCount(exprId) > 0 {
+                args.push(self.readExprOperand(self.hir.exprArgAt(exprId, 0)))
             }
-            if self.hir.expr(exprId).args.len() > 0 {
-                let message = self.readExprOperand(self.hir.expr(exprId).args.at(0))
-                term.args.push(move message)
-            }
-            term.panicMessage = String.from("panic")
-            self.terminateCurrent(span, move term)
+            self.terminatePanicOrOom(span, builtinOp == HirBuiltinOp.Oom, args, "panic")
             return temp
         }
         if builtinOp == HirBuiltinOp.Expect || builtinOp == HirBuiltinOp.Assert {
-            let argCount = self.hir.expr(exprId).args.len()
+            let argCount = self.hir.exprArgCount(exprId)
             let result = self.newTemp(span, typeId)
             if argCount == 0 {
                 return result
             }
-            let conditionExpr = self.hir.expr(exprId).args.at(0)
+            let conditionExpr = self.hir.exprArgAt(exprId, 0)
             let condition = self.readExprOperand(conditionExpr)
             let okBlock = self.currentFn.addBlock(span, false)
             let failBlock = self.currentFn.addBlock(span, false)
-            self.terminateSwitchBool(span, move condition, okBlock, failBlock)
+            self.terminateSwitchBool(span, condition, okBlock, failBlock)
             self.enterBlock(failBlock)
             var message = String.from("expect failed")
-            let expectSpan = self.hir.expr(exprId).span
+            let expectSpan = self.hir.exprSpan(exprId)
             if expectSpan.begin.line > 0 {
                 message.push(" at line ")
                 message.pushFormat(expectSpan.begin.line)
             }
-            var term = returnTerminator(span)
-            term.kind = .Panic
-            term.panicMessage = String.from(message.view())
-            self.terminateCurrent(span, move term)
+            self.terminatePanicOrOom(span, false, Vec::<MirOperand>.withCapacity(0), message.view())
             self.enterBlock(okBlock)
             return result
         }
-        let builtinName = String.from(self.hir.expr(exprId).name.view())
-        let argCount = self.hir.expr(exprId).args.len()
+        let builtinName = String.from(self.hir.exprName(exprId))
+        let argCount = self.hir.exprArgCount(exprId)
         if argCount == 1 && (builtinName.view().endsWith(".truncate") ||
             builtinName.view().endsWith(".from") ||
             builtinName.view().endsWith(".saturatingFrom")) {
-            let argExpr = self.hir.expr(exprId).args.at(0)
+            let argExpr = self.hir.exprArgAt(exprId, 0)
             let argOp = self.readExprOperand(argExpr)
-            var rv = baseRvalue(span)
-            rv.kind = .Cast
-            rv.operand = move argOp
-            rv.targetType = typeId
-            return self.emitRvalueToTemp(span, typeId, move rv)
+            return self.emitAssignOperandRvalueToTemp(span, typeId, .Cast, argOp)
         }
         if argCount == 1 && (builtinName.view().endsWith(".fromChecked") ||
             builtinName.view().endsWith(".tryFrom")) {
-            let argExpr = self.hir.expr(exprId).args.at(0)
+            let argExpr = self.hir.exprArgAt(exprId, 0)
             let argOp = self.readExprOperand(argExpr)
             let optDecl = self.declarationIdOfType(typeId)
             var payloadType = self.typeOfExpr(argExpr)
-            if typeId != noHirType && typeId < self.hir.types.len() &&
+            if typeId != noHirType && (typeId as USize) < self.hir.types.len() &&
                 self.hir.typeAt(typeId).genericArgs.len() > 0 {
                 payloadType = self.hir.typeAt(typeId).genericArgs.at(0).typeId
             }
-            var castRv = baseRvalue(span)
-            castRv.kind = .Cast
-            castRv.operand = move argOp
-            castRv.targetType = payloadType
-            let castedLocal = self.emitRvalueToTemp(span, payloadType, move castRv)
+            let castedLocal = self.emitAssignOperandRvalueToTemp(span, payloadType, .Cast, argOp)
             var fields = Vec::<MirOperand>.withCapacity(1)
-            fields.push(copyOperand(localPlace(span, castedLocal, .Read)))
-            var rv = baseRvalue(span)
-            rv.kind = .Aggregate
-            rv.aggregateKind = .EnumVariant
-            rv.declId = optDecl
-            rv.variantIndex = 0
-            rv.discriminant = 0
-            rv.fields = move fields
-            rv.targetType = typeId
-            return self.emitRvalueToTemp(span, typeId, move rv)
+            fields.push(copyOperand(self.localPlace(span, castedLocal, .Read)))
+            return self.emitAssignAggregateToTemp(span, typeId, .EnumVariant, optDecl, 0, 0, fields)
         }
         let fnId = self.hir.expr(exprId).fnId
         if fnId != noHirFn {
@@ -788,26 +697,23 @@ impl MirLowerContext {
             }
             let arguments = self.lowerCallArgs(exprId)
             let nextBlock = self.currentFn.addBlock(span, false)
-            var term = returnTerminator(span)
-            term.kind = .Call
-            term.callee = fnOperand(span, fnId)
-            term.args = move arguments
-            term.hasDestination = true
-            term.destination = localPlace(span, result, .Write)
-            term.next = normalEdge(nextBlock)
-            self.terminateCurrent(span, move term)
+            let calleeOp = self.currentFn.fnOperand(span, fnId)
+            let dst = self.localPlace(span, result, .Write)
+            self.terminateCall(
+                span, .Call, calleeOp, noHirType, noHirFn, arguments, true, dst, 0, nextBlock,
+            )
             self.enterBlock(nextBlock)
             self.emitSetDropFlag(span, result, true)
             return result
         }
         let result = self.newTemp(span, typeId)
         let operand = self.defaultConstOperand(span, typeId)
-        self.emitAssignOperand(span, result, move operand)
+        self.emitAssignOperand(span, result, operand)
         return result
     }
 
     pub fun callMessageText(self, exprId: HirExprId, fallback: Text) -> String {
-        let count = self.hir.expr(exprId).args.len()
+        let count = self.hir.exprArgCount(exprId)
         var start: USize = 0
         let builtinOp = self.hir.expr(exprId).builtinOp
         if builtinOp == HirBuiltinOp.Panic && count > 0 {
@@ -817,11 +723,11 @@ impl MirLowerContext {
         } else {
             return String.from(fallback)
         }
-        let messageExpr = self.hir.expr(exprId).args.at(start)
+        let messageExpr = self.hir.exprArgAt(exprId, start)
         if self.hir.expr(messageExpr).kind == HirExprKind.Literal {
-            let literal = self.hir.expr(messageExpr).literal
+            let literal = self.hir.exprConst(messageExpr)
             if literal.kind == HirConstKind.String {
-                return String.from(literal.stringValue.view())
+                return String.from(self.hir.constString(literal))
             }
         }
         return String.from(fallback)
@@ -832,18 +738,13 @@ impl MirLowerContext {
         if !self.isCopyType(typeId) {
             let temp = self.newTemp(span, typeId)
             self.markBorrowLocal(temp)
-            var rv = baseRvalue(span)
-            rv.kind = .Borrow
-            rv.borrowAccess = .BorrowShared
-            rv.place = move place
-            rv.targetType = typeId
-            self.emitAssign(span, localPlace(span, temp, .Write), move rv)
+            let dst = self.localPlace(span, temp, .Write)
+            self.emitAssignBorrow(span, dst, .BorrowShared, place, typeId)
             return temp
         }
         let temp = self.newTemp(span, typeId)
-        let operand = copyOperand(move place)
-        let rvalue = useRvalue(span, move operand)
-        self.emitAssign(span, localPlace(span, temp, .Write), move rvalue)
+        let dst = self.localPlace(span, temp, .Write)
+        self.emitAssignUse(span, dst, copyOperand(place))
         return temp
     }
 
@@ -852,18 +753,13 @@ impl MirLowerContext {
         if !self.isCopyType(typeId) {
             let temp = self.newTemp(span, typeId)
             self.markBorrowLocal(temp)
-            var rv = baseRvalue(span)
-            rv.kind = .Borrow
-            rv.borrowAccess = .BorrowShared
-            rv.place = move place
-            rv.targetType = typeId
-            self.emitAssign(span, localPlace(span, temp, .Write), move rv)
+            let dst = self.localPlace(span, temp, .Write)
+            self.emitAssignBorrow(span, dst, .BorrowShared, place, typeId)
             return temp
         }
         let temp = self.newTemp(span, typeId)
-        let operand = copyOperand(move place)
-        let rvalue = useRvalue(span, move operand)
-        self.emitAssign(span, localPlace(span, temp, .Write), move rvalue)
+        let dst = self.localPlace(span, temp, .Write)
+        self.emitAssignUse(span, dst, copyOperand(place))
         return temp
     }
 
@@ -889,38 +785,30 @@ impl MirLowerContext {
         if kind == HirExprKind.Closure {
             let closureFnId = self.hir.expr(exprId).fnId
             if closureFnId != noHirFn {
-                fields.push(fnOperand(span, closureFnId))
+                fields.push(self.currentFn.fnOperand(span, closureFnId))
             }
-            let captureCount = self.hir.expr(exprId).captures.len()
+            let captureCount = self.hir.exprCaptureCount(exprId)
             for i in 0..captureCount {
-                let captureLocal = self.hir.expr(exprId).captures.at(i).localId
-                let mirLocal = self.lookupHirLocal(captureLocal)
+                let cap = self.hir.exprCaptureAt(exprId, i)
+                let mirLocal = self.lookupHirLocal(cap.localId)
                 if mirLocal != noMirLocal {
-                    let access = self.hir.expr(exprId).captures.at(i).access
-                    fields.push(self.operandForLocal(span, mirLocal, access == HirAccessMode.Move))
+                    fields.push(self.operandForLocal(span, mirLocal, cap.access == HirAccessMode.Move))
                 }
             }
         } else {
             fields = self.lowerCallArgs(exprId)
         }
-        var rv = baseRvalue(span)
-        rv.kind = .Aggregate
-        rv.aggregateKind = aggregateKind
-        rv.declId = declId
-        rv.variantIndex = U32.truncate(variantIndex)
-        rv.discriminant = U32.truncate(variantIndex)
-        rv.fields = move fields
-        rv.targetType = typeId
-        return self.emitRvalueToTemp(span, typeId, move rv)
+        return self.emitAssignAggregateToTemp(span, typeId, aggregateKind, declId, variantIndex, variantIndex, fields)
     }
 
-    fun aggregateUpdateSlot(span: Span, local: MirLocalId, index: USize, typeId: HirTypeId, table: Bool) -> MirPlace {
+    fun aggregateUpdateSlot(mut self, span: Span, local: MirLocalId, index: USize, typeId: HirTypeId, table: Bool) -> MirPlace {
         var projection = fieldProjection(index, typeId)
         if table {
             projection.kind = .ConstantIndex
             projection.constOffset = index as U64
         }
-        return appendPlaceProjection(localPlace(span, local, .Read), move projection)
+        let base = self.localPlace(span, local, .Read)
+        return self.appendPlaceProjection(base, projection)
     }
 
     fun lowerAggregateUpdate(mut self, exprId: HirExprId, span: Span, typeId: HirTypeId, table: Bool) -> MirLocalId {
@@ -928,92 +816,83 @@ impl MirLowerContext {
         let baseType = self.typeOfExpr(baseExpr)
         let baseLocal = self.newTemp(span, baseType)
         let baseOperand = self.readExprOperand(baseExpr)
-        self.emitAssignOperand(span, baseLocal, move baseOperand)
+        self.emitAssignOperand(span, baseLocal, baseOperand)
 
-        let count = self.hir.expr(exprId).args.len()
+        let count = self.hir.exprArgCount(exprId)
         var explicitTemps = Vec::<MirLocalId>.withCapacity(count)
         var inherited = Vec::<Bool>.withCapacity(count)
         let inheritedKind = if table { HirExprKind.Index } else { HirExprKind.Field }
         for i in 0..count {
-            let fieldExpr = self.hir.expr(self.hir.expr(exprId).args.at(i))
+            let fieldExpr = self.hir.expr(self.hir.exprArgAt(exprId, i))
             inherited.push(fieldExpr.kind == inheritedKind && fieldExpr.lhs == baseExpr)
             explicitTemps.push(noMirLocal)
         }
-        // HIR keeps fields in layout order; evaluate the explicit entries in source order.
-        // Keep the base intact through any early exit while evaluating those entries.
         for _ in 0..count {
             var next = count
             var nextByte: USize = 0
             for i in 0..count {
                 if !inherited.at(i) && explicitTemps.at(i) == noMirLocal {
-                    let fieldExpr = self.hir.expr(self.hir.expr(exprId).args.at(i))
-                    if next == count || fieldExpr.span.begin.byte < nextByte {
+                    let fieldExprId = self.hir.exprArgAt(exprId, i)
+                    let fBegin = self.hir.exprSpan(fieldExprId).begin.byte
+                    if next == count || fBegin < nextByte {
                         next = i
-                        nextByte = fieldExpr.span.begin.byte
+                        nextByte = fBegin
                     }
                 }
             }
             if next == count {
                 break
             }
-            let fieldExpr = self.hir.expr(exprId).args.at(next)
-            let fieldSpan = self.hir.expr(fieldExpr).span
+            let fieldExpr = self.hir.exprArgAt(exprId, next)
+            let fieldSpan = self.hir.exprSpan(fieldExpr)
             let temp = self.newTemp(fieldSpan, self.typeOfExpr(fieldExpr))
             let value = self.readExprOperand(fieldExpr)
-            self.emitAssignOperand(fieldSpan, temp, move value)
+            self.emitAssignOperand(fieldSpan, temp, value)
             explicitTemps.atMut(next) = temp
         }
 
-        var rv = baseRvalue(span)
-        rv.kind = .Aggregate
-        rv.aggregateKind = if table { .Array } else { .Struct }
-        rv.declId = self.hir.expr(exprId).declId
-        rv.targetType = typeId
+        let aggKind: MirAggregateKind = if table { .Array } else { .Struct }
+        let declId = self.hir.expr(exprId).declId
+        var fields = Vec::<MirOperand>.withCapacity(count)
         var splitBase = false
         for i in 0..count {
-            let fieldExpr = self.hir.expr(exprId).args.at(i)
+            let fieldExpr = self.hir.exprArgAt(exprId, i)
             let fieldType = self.typeOfExpr(fieldExpr)
             if inherited.at(i) {
-                let place = MirLowerContext.aggregateUpdateSlot(span, baseLocal, i, fieldType, table)
+                let place = self.aggregateUpdateSlot(span, baseLocal, i, fieldType, table)
                 if self.isCopyType(fieldType) {
-                    rv.fields.push(copyOperand(move place))
+                    fields.push(copyOperand(place))
                 } else {
                     splitBase = true
-                    rv.fields.push(moveOperand(move place))
+                    fields.push(moveOperand(place))
                 }
             } else {
-                rv.fields.push(self.operandForLocal(span, explicitTemps.at(i), !self.isCopyType(fieldType)))
+                fields.push(self.operandForLocal(span, explicitTemps.at(i), !self.isCopyType(fieldType)))
             }
         }
 
-        let result = self.emitRvalueToTemp(span, typeId, move rv)
+        let result = self.emitAssignAggregateToTemp(span, typeId, aggKind, declId, 0, 0, fields)
         if self.currentTerminated || !self.needsDropType(baseType) {
             return result
         }
         if splitBase {
             self.markMoved(span, baseLocal)
-            // The inherited fields belong to the result. Drop only overwritten fields.
             var i = count
             while i > 0 {
                 i -= 1
                 if !inherited.at(i) {
-                    let fieldType = self.typeOfExpr(self.hir.expr(exprId).args.at(i))
+                    let fieldType = self.typeOfExpr(self.hir.exprArgAt(exprId, i))
                     if self.needsDropType(fieldType) {
                         let next = self.currentFn.addBlock(span, false)
-                        var drop = returnTerminator(span)
-                        drop.kind = .Drop
-                        drop.dropPlace = MirLowerContext.aggregateUpdateSlot(span, baseLocal, i, fieldType, table)
-                        drop.next = normalEdge(next)
-                        self.terminateCurrent(span, move drop)
+                        let dropPlace = self.aggregateUpdateSlot(span, baseLocal, i, fieldType, table)
+                        self.terminateDropPlace(span, dropPlace, false, noMirDropFlag, next)
                         self.enterBlock(next)
                     }
                 }
             }
         } else {
             let next = self.currentFn.addBlock(span, false)
-            var drop = self.makeDropTerminator(span, baseLocal)
-            drop.next = normalEdge(next)
-            self.terminateCurrent(span, move drop)
+            self.terminateDropLocal(span, baseLocal, next)
             self.enterBlock(next)
             self.markMoved(span, baseLocal)
         }

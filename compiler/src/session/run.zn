@@ -4,6 +4,7 @@ use std.fs.{removeFile, tryExists, writeAtomic}
 use std.io.{eprintln, print, println}
 use std.process.Command
 use std.time.Instant
+use zeno.arena.CompilationArena
 use zeno.backend.codegenUnits.{
     resolvedReleaseThinLtoUnitCount, resolvedUnitCount, shouldEmitMultiUnit,
 }
@@ -395,6 +396,7 @@ fun runSourceCommandInner(
         options.jobs, options.release, options.emitKind.view(), ownedFnCount,
     ))
     if multiUnitBuild || separatePackageLink {
+        var arenas = CompilationArena.new()
         let semaStart = Instant.now()
         var state = prepareDeclarations(mut package, semaOptions)
         let probeStart = Instant.now()
@@ -412,8 +414,15 @@ fun runSourceCommandInner(
         telemetry.cacheBytesRead += session.cacheBytesRead
         telemetry.cacheShardsRead += session.shardsRead
         elapsed(options, "query-probe", probeStart)
+        arenas.enterFunctionPhase()
         lowerPendingBodiesWithScheduler(mut state, mut package, scheduler.share())
+        semaOptions.releaseParseArenaEarly = reused == 0 && !semaOptions.hasQueryTarget
+        arenas.enterMonoPhase()
         var summary = finalizeState(mut state, mut package, semaOptions)
+        arenas.markMonoScratchReleased()
+        if semaOptions.releaseParseArenaEarly {
+            arenas.markParseArenaEarlyReleased(package.modules.len())
+        }
         if reused > 0 && !summary.checkedCleanup {
             // Re-run clean without restored root facts, keeping verified upstream package artifacts.
             state = prepareDeclarations(mut package, semaOptions)
@@ -421,7 +430,9 @@ fun runSourceCommandInner(
             let _ = session.probeCheckBodies(mut state, package)
             let _ = injectUpstreamArtifactEffects(mut state, package, request.preloadedArtifacts)
             lowerPendingBodiesWithScheduler(mut state, mut package, scheduler.share())
+            semaOptions.releaseParseArenaEarly = !semaOptions.hasQueryTarget
             summary = finalizeState(mut state, mut package, semaOptions)
+            arenas.markMonoScratchReleased()
         }
         let _ = session.analyzeEffectCutoffWithTarjanScc(state)
         elapsed(options, "sema", semaStart)
@@ -525,6 +536,12 @@ fun runSourceCommandInner(
         telemetry.filesParsed += package.lazyFilesParsed
         telemetry.lexParseNs += package.lazyParseNanos
         elapsed(options, "unit-materialize", matStart)
+        // P10.4 bulk release: QuerySession, SourceArena, ParseArena, and frontend symbol tables
+        // are no longer needed once dirty units are materialized before MIR/LLVM codegen.
+        session.releaseMemory()
+        let releasedFrontendMods = package.releaseSourceAndParseArenas()
+        arenas.markSourceAndParseReleased(releasedFrontendMods)
+        arenas.enterCodegenUnitPhase()
         let prelowered = replace(mut state.preloweredMir, emptyMirPrelowerCache())
         var sema = packageSemaResult(move state, move summary)
         var upstreamDiagFiles = FileTable.new()
@@ -566,7 +583,7 @@ fun runSourceCommandInner(
     }
 
     let semaStart = Instant.now()
-    var checkOutcome = checkWithReuse(scheduler.share(), options, request, mut package, semaOptions, command == "check" || command == "api", mut telemetry)
+    var checkOutcome = checkWithReuse(scheduler.share(), options, request, mut package, mut semaOptions, command == "check" || command == "api", mut telemetry)
     var sema = move checkOutcome.sema
     var preloweredMir = move checkOutcome.preloweredMir
     let checkQueryIndexPath = move checkOutcome.queryIndexPath
@@ -646,12 +663,14 @@ fun runSourceCommandInner(
     if command == "test" {
         let testRootDir = if request.singleFile { String.empty() } else { projectRootDir(options) }
         let testInputs = discoverTestSnapshotInputs(options, request, testRootDir.view())
+        let _ = package.releaseSourceAndParseArenas()
         return runTestCommand(
             options, layout, package, move sema, move preloweredMir, testInputs, files,
             mut diagnostics, mut telemetry,
         )
     }
     if command == "build" {
+        let _ = package.releaseSourceAndParseArenas()
         let status = runBuildCommand(
             options, package, move sema, move preloweredMir, files, mut diagnostics, output.view(),
             receipt.view(), mut telemetry,

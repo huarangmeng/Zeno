@@ -1,0 +1,360 @@
+//! P10.2 Deterministic UTF-8 slab string interner and typed compiler intern tables.
+//!
+//! Maps high-frequency compiler strings to compact 4-byte `U32` handles:
+//! - `String            -> InternStrId`
+//! - `ModulePath        -> ModulePathId`
+//! - `QualifiedName     -> NameId`
+//! - `CanonicalTypeText -> TypeKey`
+//!
+//! All interned bytes live in a single contiguous UTF-8 `String` slab with
+//! `(offset: U32, len: U32)` descriptors and an open-addressing `U32` hash table.
+//! Resolving an ID returns a zero-allocation `Text` slice; IDs are assigned
+//! strictly in insertion order for bit-for-bit bootstrap determinism.
+
+use core.hash.Wyhash64
+use zeno.index.{
+    InternStrId, ModulePathId, NameId, TypeKey, allocIndexU32, noInternStr, noModulePath, noNameId,
+    noTypeKey,
+}
+
+/// Reserved ID `0` is always the empty string `""` when initialized via `withEmpty`.
+pub const emptyInternStr: InternStrId = 0
+
+/// Contiguous UTF-8 slab string interner with compact 32-bit handles.
+pub struct StringInterner {
+    slab: String
+    offsets: Vec<U32>
+    lengths: Vec<U32>
+    slots: Vec<U32>
+}
+
+impl StringInterner {
+    /// Creates an empty interner with zero heap allocations.
+    pub fun empty() -> StringInterner {
+        return StringInterner {
+            slab: String.empty(),
+            offsets: Vec::<U32>.withCapacity(0),
+            lengths: Vec::<U32>.withCapacity(0),
+            slots: Vec::<U32>.withCapacity(0),
+        }
+    }
+
+    pub fun withCapacity(entryCap: USize, byteCap: USize) -> StringInterner {
+        var slotCap: USize = 0
+        if entryCap > 0 {
+            slotCap = 64
+            while slotCap < entryCap * 2 {
+                slotCap = slotCap * 2
+            }
+        }
+        var slots = Vec::<U32>.withCapacity(slotCap)
+        for _ in 0..slotCap {
+            slots.push(noInternStr)
+        }
+        return StringInterner {
+            slab: String.withCapacity(byteCap),
+            offsets: Vec::<U32>.withCapacity(entryCap),
+            lengths: Vec::<U32>.withCapacity(entryCap),
+            slots: move slots,
+        }
+    }
+
+    pub fun len(self) -> USize {
+        return self.offsets.len()
+    }
+
+    pub fun byteLen(self) -> USize {
+        return self.slab.len()
+    }
+
+    pub fun clear(mut self) {
+        self.slab.clear()
+        self.offsets.clear()
+        self.lengths.clear()
+        for i in 0..self.slots.len() {
+            let _ = self.slots.replaceAt(i, noInternStr)
+        }
+    }
+
+    pub fun release(mut self) {
+        self.slab = String.empty()
+        self.offsets = Vec::<U32>.withCapacity(0)
+        self.lengths = Vec::<U32>.withCapacity(0)
+        self.slots = Vec::<U32>.withCapacity(0)
+    }
+
+    pub fun clone(self) -> StringInterner {
+        var offsets = Vec::<U32>.withCapacity(self.offsets.len())
+        for i in 0..self.offsets.len() {
+            offsets.push(self.offsets.at(i))
+        }
+        var lengths = Vec::<U32>.withCapacity(self.lengths.len())
+        for i in 0..self.lengths.len() {
+            lengths.push(self.lengths.at(i))
+        }
+        var slots = Vec::<U32>.withCapacity(self.slots.len())
+        for i in 0..self.slots.len() {
+            slots.push(self.slots.at(i))
+        }
+        return StringInterner {
+            slab: String.from(self.slab.view()),
+            offsets: move offsets,
+            lengths: move lengths,
+            slots: move slots,
+        }
+    }
+
+    /// Resolves `id` to a zero-copy `Text` view inside the contiguous slab.
+    pub fun resolve(self, id: InternStrId) -> Text {
+        if id == noInternStr {
+            return ""
+        }
+        let idx = id as USize
+        if idx >= self.offsets.len() {
+            return ""
+        }
+        let start = self.offsets.at(idx) as USize
+        let len = self.lengths.at(idx) as USize
+        if len == 0 {
+            return ""
+        }
+        return self.slab.view().slice(start, start + len)
+    }
+
+    fun entryText(self, idx: USize) -> Text {
+        let start = self.offsets.at(idx) as USize
+        let len = self.lengths.at(idx) as USize
+        if len == 0 {
+            return ""
+        }
+        return self.slab.view().slice(start, start + len)
+    }
+
+    fun growSlots(mut self, minCap: USize) {
+        var cap: USize = 64
+        while cap < minCap {
+            cap = cap * 2
+        }
+        var nextSlots = Vec::<U32>.withCapacity(cap)
+        for _ in 0..cap {
+            nextSlots.push(noInternStr)
+        }
+        let mask = cap - 1
+        let count = self.offsets.len()
+        for i in 0..count {
+            let text = self.entryText(i)
+            var slot = (Wyhash64.hashText(text, 0) as USize) & mask
+            while nextSlots.at(slot) != noInternStr {
+                slot = (slot + 1) & mask
+            }
+            let _ = nextSlots.replaceAt(slot, U32.truncate(i as U64))
+        }
+        self.slots = move nextSlots
+    }
+
+    /// Looks up `text` without inserting; returns `noInternStr` if not interned.
+    pub fun lookup(self, text: Text) -> InternStrId {
+        if self.slots.len() == 0 {
+            return noInternStr
+        }
+        let mask = self.slots.len() - 1
+        var slot = (Wyhash64.hashText(text, 0) as USize) & mask
+        while self.slots.at(slot) != noInternStr {
+            let id = self.slots.at(slot)
+            if self.entryText(id as USize) == text {
+                return id
+            }
+            slot = (slot + 1) & mask
+        }
+        return noInternStr
+    }
+
+    /// Interns `text` and returns its deterministic 4-byte `InternStrId`.
+    pub fun intern(mut self, text: Text) -> InternStrId {
+        let hash = Wyhash64.hashText(text, 0)
+        if self.slots.len() > 0 {
+            let mask = self.slots.len() - 1
+            var slot = (hash as USize) & mask
+            while self.slots.at(slot) != noInternStr {
+                let id = self.slots.at(slot)
+                if self.entryText(id as USize) == text {
+                    return id
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        if self.slots.len() == 0 || (self.offsets.len() + 1) * 2 > self.slots.len() {
+            let nextCap: USize = if self.slots.len() == 0 { 64 } else { self.slots.len() * 2 }
+            self.growSlots(nextCap)
+        }
+        let id = allocIndexU32(self.offsets.len(), "StringInterner")
+        let byteOffset = allocIndexU32(self.slab.len(), "StringInterner.slab")
+        let byteLen = allocIndexU32(text.len(), "StringInterner.len")
+        if text.len() > 0 {
+            let _ = allocIndexU32(self.slab.len() + text.len(), "StringInterner.slab")
+            self.slab.push(text)
+        }
+        self.offsets.push(byteOffset)
+        self.lengths.push(byteLen)
+        let mask = self.slots.len() - 1
+        var slot = (hash as USize) & mask
+        while self.slots.at(slot) != noInternStr {
+            slot = (slot + 1) & mask
+        }
+        let _ = self.slots.replaceAt(slot, id)
+        return id
+    }
+}
+
+/// Typed compiler-wide string interning tables for P10.2:
+/// - `symbols`: identifiers, field/local/method names (`String -> InternStrId`)
+/// - `modulePaths`: module path strings (`ModulePath -> ModulePathId`)
+/// - `qualifiedNames`: qualified symbol/declaration/function names (`QualifiedName -> NameId`)
+/// - `canonicalTypes`: canonical structural type keys (`CanonicalTypeText -> TypeKey`)
+pub struct CompilerInterners {
+    pub symbols: StringInterner
+    pub modulePaths: StringInterner
+    pub qualifiedNames: StringInterner
+    pub canonicalTypes: StringInterner
+}
+
+impl CompilerInterners {
+    pub fun empty() -> CompilerInterners {
+        return CompilerInterners {
+            symbols: StringInterner.empty(),
+            modulePaths: StringInterner.empty(),
+            qualifiedNames: StringInterner.empty(),
+            canonicalTypes: StringInterner.empty(),
+        }
+    }
+
+    pub fun new() -> CompilerInterners {
+        var interners = CompilerInterners {
+            symbols: StringInterner.withCapacity(128, 2048),
+            modulePaths: StringInterner.withCapacity(32, 512),
+            qualifiedNames: StringInterner.withCapacity(128, 4096),
+            canonicalTypes: StringInterner.withCapacity(128, 4096),
+        }
+        let _ = interners.symbols.intern("")
+        let _ = interners.modulePaths.intern("")
+        let _ = interners.qualifiedNames.intern("")
+        let _ = interners.canonicalTypes.intern("")
+        return move interners
+    }
+
+    pub fun internSymbol(mut self, text: Text) -> InternStrId {
+        if text.len() == 0 && self.symbols.len() > 0 {
+            return emptyInternStr
+        }
+        return self.symbols.intern(text)
+    }
+
+    pub fun resolveSymbol(self, id: InternStrId) -> Text {
+        return self.symbols.resolve(id)
+    }
+
+    pub fun internModulePath(mut self, path: Text) -> ModulePathId {
+        if path.len() == 0 && self.modulePaths.len() > 0 {
+            return 0
+        }
+        return self.modulePaths.intern(path)
+    }
+
+    pub fun resolveModulePath(self, id: ModulePathId) -> Text {
+        if id == noModulePath {
+            return ""
+        }
+        return self.modulePaths.resolve(id)
+    }
+
+    pub fun internQualifiedName(mut self, name: Text) -> NameId {
+        if name.len() == 0 && self.qualifiedNames.len() > 0 {
+            return 0
+        }
+        return self.qualifiedNames.intern(name)
+    }
+
+    pub fun resolveQualifiedName(self, id: NameId) -> Text {
+        if id == noNameId {
+            return ""
+        }
+        return self.qualifiedNames.resolve(id)
+    }
+
+    pub fun internTypeKey(mut self, canonicalText: Text) -> TypeKey {
+        if canonicalText.len() == 0 && self.canonicalTypes.len() > 0 {
+            return 0
+        }
+        return self.canonicalTypes.intern(canonicalText)
+    }
+
+    pub fun resolveTypeKey(self, key: TypeKey) -> Text {
+        if key == noTypeKey {
+            return ""
+        }
+        return self.canonicalTypes.resolve(key)
+    }
+
+    pub fun releaseAll(mut self) {
+        self.symbols.release()
+        self.modulePaths.release()
+        self.qualifiedNames.release()
+        self.canonicalTypes.release()
+    }
+
+    pub fun clone(self) -> CompilerInterners {
+        return CompilerInterners {
+            symbols: self.symbols.clone(),
+            modulePaths: self.modulePaths.clone(),
+            qualifiedNames: self.qualifiedNames.clone(),
+            canonicalTypes: self.canonicalTypes.clone(),
+        }
+    }
+}
+
+example stringInternerDeduplicationAndRehash {
+    var pool = StringInterner.empty()
+    let e0 = pool.intern("")
+    let a = pool.intern("alpha")
+    let b = pool.intern("beta")
+    let a2 = pool.intern("alpha")
+    expect e0 == 0
+    expect a == 1
+    expect b == 2
+    expect a2 == 1
+    expect pool.resolve(e0) == ""
+    expect pool.resolve(a) == "alpha"
+    expect pool.resolve(b) == "beta"
+    expect pool.lookup("gamma") == noInternStr
+    expect pool.lookup("beta") == b
+
+    // Exercise table growth beyond the initial 64-slot bucket table.
+    var i: USize = 0
+    while i < 120 {
+        var key = String.from("sym_")
+        key.pushFormat(i)
+        let id = pool.intern(key.view())
+        expect pool.resolve(id) == key.view()
+        expect pool.lookup(key.view()) == id
+        i += 1
+    }
+    expect pool.len() == 123
+    expect pool.resolve(a) == "alpha"
+    expect pool.resolve(b) == "beta"
+}
+
+example compilerInternersTypedDomains {
+    var interners = CompilerInterners.new()
+    let s1 = interners.internSymbol("main")
+    let s2 = interners.internSymbol("main")
+    let m1 = interners.internModulePath("zeno.sema.expr")
+    let q1 = interners.internQualifiedName("zeno.sema.expr.lowerExpr")
+    let t1 = interners.internTypeKey("alloc.vec.Vec<I64>")
+    let t2 = interners.internTypeKey("alloc.vec.Vec<I64>")
+    expect s1 == s2
+    expect t1 == t2
+    expect interners.resolveSymbol(s1) == "main"
+    expect interners.resolveModulePath(m1) == "zeno.sema.expr"
+    expect interners.resolveQualifiedName(q1) == "zeno.sema.expr.lowerExpr"
+    expect interners.resolveTypeKey(t1) == "alloc.vec.Vec<I64>"
+}

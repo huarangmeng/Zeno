@@ -1,21 +1,24 @@
 //! Records effects from the cleanup paths shared with native code generation.
 //!
 //! Uses a cached per-type destructor & drop-summary table (`DropTypeSummaryCache`)
-//! plus batch BitSet drop-flag flow (`analyzeDropFlow`), and retains lowered
-//! MIR functions in `state.preloweredMir` during builds so backend lowering does
-//! not re-lower the same function bodies twice.
+//! plus reusable batch BitSet drop-flag flow (`DropFlowScratch` + `analyzeDropFlowInto`),
+//! and retains compact lowered MIR functions in `state.preloweredMir` during builds
+//! so backend lowering does not re-lower the same function bodies twice.
 
 use core.mem.replace
+use zeno.arena.DropFlowScratch
 use zeno.diag.Span
 use zeno.hir.{
     HirBodyId, HirEffectBits, HirFnId, HirModule, HirTypeId, effectForeignCall, effectMayBlock,
     effectReadsMemory, effectWritesMemory, noHirBody, noHirFn, noHirType,
 }
+use zeno.index.allocIndexU32
 use zeno.lowerMir.newMirLowerContext
-use zeno.lowerMir.dropFlow.{DropFlowAnalysis, analyzeDropFlow}
+use zeno.lowerMir.dropFlow.{DropFlowScratchView, analyzeDropFlowInto}
 use zeno.manifest.PanicStrategy
 use zeno.mir.{
     MirFunction, MirPlace, defaultMirLowerOptions, emptyMirPrelowerCache, noMirDropFlag,
+    noMirLocal,
 }
 use zeno.sema.state.{FnMeta, SemaState}
 
@@ -45,8 +48,8 @@ fun newDropTypeSummaryCache(hir: HirModule) -> DropTypeSummaryCache {
     }
     for i in 0..hir.typeDestructors.len() {
         let item = hir.typeDestructors.at(i)
-        if item.typeId < typeCount && destructorByType.at(item.typeId) == noHirFn {
-            let _ = destructorByType.replaceAt(item.typeId, item.fnId)
+        if (item.typeId as USize) < typeCount && destructorByType.at(item.typeId as USize) == noHirFn {
+            let _ = destructorByType.replaceAt(item.typeId as USize, item.fnId)
         }
     }
     return DropTypeSummaryCache {
@@ -93,29 +96,30 @@ fun visitDropCached(
     mut calls: Vec<HirFnId>,
     rootStart: USize,
 ) -> (HirEffectBits, Bool) {
-    if typeId >= hir.types.len() || typeId >= cache.state.len() {
+    let tIdx = typeId as USize
+    if typeId == noHirType || tIdx >= hir.types.len() || tIdx >= cache.state.len() {
         return (0, false)
     }
-    let st = cache.state.at(typeId)
+    let st = cache.state.at(tIdx)
     if st == 2 {
-        let start = cache.callsStart.at(typeId)
-        let count = cache.callsLen.at(typeId)
+        let start = cache.callsStart.at(tIdx)
+        let count = cache.callsLen.at(tIdx)
         for i in 0..count {
             pushUniqueDropCall(mut calls, rootStart, cache.callsPool.at(start + i))
         }
-        return (cache.effects.at(typeId), false)
+        return (cache.effects.at(tIdx), false)
     }
     if st == 1 {
         return (0, true)
     }
     let ty = hir.typeAt(typeId)
     if ty.isCopy {
-        let _ = cache.state.replaceAt(typeId, 2)
-        let _ = cache.effects.replaceAt(typeId, 0)
-        let _ = cache.callsLen.replaceAt(typeId, 0)
+        let _ = cache.state.replaceAt(tIdx, 2)
+        let _ = cache.effects.replaceAt(tIdx, 0)
+        let _ = cache.callsLen.replaceAt(tIdx, 0)
         return (0, false)
     }
-    let _ = cache.state.replaceAt(typeId, 1)
+    let _ = cache.state.replaceAt(tIdx, 1)
     var localCalls = Vec::<HirFnId>.withCapacity(2)
     var bits: HirEffectBits = 0
     var hitCycle = false
@@ -129,14 +133,14 @@ fun visitDropCached(
         let sub = visitDropCached(hir, ty.innerType, mut cache, mut localCalls, 0)
         bits = sub.0
         hitCycle = sub.1
-    } else if ty.kind == .Named && ty.declId < hir.decls.len() {
+    } else if ty.kind == .Named && (ty.declId as USize) < hir.decls.len() {
         let decl = hir.decl(ty.declId)
         if decl.kind == .TypeAlias {
             let sub = visitMemberCached(hir, typeId, decl.targetType, mut cache, mut localCalls, 0)
             bits = sub.0
             hitCycle = sub.1
         } else if decl.builtinRole != .Interior && decl.hasDestroyFn && decl.destroyFnId != noHirFn {
-            let mapped = cache.destructorByType.at(typeId)
+            let mapped = cache.destructorByType.at(tIdx)
             let callee = if mapped != noHirFn { mapped } else { decl.destroyFnId }
             pushUniqueDropCall(mut localCalls, 0, callee)
             bits = 0
@@ -200,12 +204,12 @@ fun visitDropCached(
         for i in 0..localCalls.len() {
             cache.callsPool.push(localCalls.at(i))
         }
-        let _ = cache.effects.replaceAt(typeId, bits)
-        let _ = cache.callsStart.replaceAt(typeId, poolStart)
-        let _ = cache.callsLen.replaceAt(typeId, localCalls.len())
-        let _ = cache.state.replaceAt(typeId, 2)
+        let _ = cache.effects.replaceAt(tIdx, bits)
+        let _ = cache.callsStart.replaceAt(tIdx, poolStart)
+        let _ = cache.callsLen.replaceAt(tIdx, localCalls.len())
+        let _ = cache.state.replaceAt(tIdx, 2)
     } else {
-        let _ = cache.state.replaceAt(typeId, 0)
+        let _ = cache.state.replaceAt(tIdx, 0)
     }
     for i in 0..localCalls.len() {
         pushUniqueDropCall(mut calls, rootStart, localCalls.at(i))
@@ -214,14 +218,16 @@ fun visitDropCached(
 }
 
 fun dropPlaceType(fnItem: MirFunction, place: MirPlace) -> HirTypeId {
-    if place.local >= fnItem.locals.len() { return noHirType }
-    let local = fnItem.local(place.local)
-    if place.projections.len() == 0 && local.borrowPosition && place.access != .ReadWrite {
+    if place.local == noMirLocal || (place.local as USize) >= fnItem.locals.len() {
         return noHirType
     }
-    var typeId = local.typeId
-    for i in 0..place.projections.len() {
-        let projected = place.projections.at(i).typeId
+    let local = fnItem.local(place.local)
+    if place.projLen == 0 && local.borrowPosition && place.access != .ReadWrite {
+        return noHirType
+    }
+    var typeId = local.typeId()
+    for i in 0..place.projectionCount() {
+        let projected = fnItem.projectionAt(place, i).typeId()
         if projected != noHirType { typeId = projected }
     }
     return typeId
@@ -245,37 +251,37 @@ fun recordFunctionDrops(
     mut meta: FnMeta,
     isCodegenLive: Bool,
     mut cache: DropTypeSummaryCache,
+    mut flowScratch: DropFlowScratch,
+    mut calls: Vec<HirFnId>,
 ) {
-    var calls = Vec::<HirFnId>.withCapacity(4)
     var hasFlow = false
-    var flow = DropFlowAnalysis {
+    var flow = DropFlowScratchView {
         blockCount: 0,
         flagCount: 0,
         wordsPerBlock: 0,
-        reachable: Vec::<Bool>.withCapacity(0),
-        beforeTermBits: Vec::<U64>.withCapacity(0),
-        beforeTermMustBits: Vec::<U64>.withCapacity(0),
     }
     for i in 0..fnItem.blocks.len() {
-        let term = fnItem.block(i).terminator
+        let blockId = allocIndexU32(i, "MirBlockId")
+        let term = fnItem.block(blockId).terminator
         if term.kind != .Drop { continue }
-        let typeId = dropPlaceType(fnItem, term.dropPlace)
+        let dp = fnItem.dropPayload(term.payloadId)
+        let typeId = dropPlaceType(fnItem, dp.dropPlace)
         calls.clear()
         let summary = visitDropCached(hir, typeId, mut cache, mut calls, 0)
         let bits = summary.0
         if bits == 0 && calls.len() == 0 { continue }
         if !hasFlow {
-            flow = analyzeDropFlow(fnItem)
+            flow = analyzeDropFlowInto(fnItem, mut flowScratch)
             hasFlow = true
         }
-        let flag = if term.hasDropFlag { term.dropFlag } else { noMirDropFlag }
-        if flow.mayBeSetAt(i, flag) {
-            addDropEffects(mut meta, calls, bits, term.span)
+        let flag = if dp.hasDropFlag { dp.dropFlag } else { noMirDropFlag }
+        if flow.mayBeSetAt(flowScratch, blockId, flag) {
+            addDropEffects(mut meta, calls, bits, fnItem.spanOf(term.spanId))
             if isCodegenLive {
                 for c in 0..calls.len() {
                     let callee = calls.at(c)
-                    if callee < hir.reachable.len() {
-                        let _ = hir.reachable.replaceAt(callee, true)
+                    if (callee as USize) < hir.reachable.len() {
+                        let _ = hir.reachable.replaceAt(callee as USize, true)
                     }
                 }
             }
@@ -312,14 +318,16 @@ pub fun recordDropEffects(
     mirOptions.panicStrategy = panicStrategy
     var ctx = newMirLowerContext(move hir, move mirOptions)
     var dropCache = newDropTypeSummaryCache(ctx.hir)
+    var flowScratch = DropFlowScratch.new()
+    var callsScratch = Vec::<HirFnId>.withCapacity(8)
     let hasSemaReachable = state.semaReachable.len() == fnCount
     for i in 0..fnCount {
-        // Restored private bodies already carry their inferred effect edges.
         if i < state.bodyReuse.len() && state.bodyReuse.at(i) == .Restored { continue }
         if hasSemaReachable && !state.semaReachable.at(i) { continue }
-        let fnItem = ctx.hir.function(i)
+        let fid = U32.truncate(i as U64)
+        let fnItem = ctx.hir.function(fid)
         if fnItem.isExtern || !fnItem.hasBody || fnItem.isAsync ||
-            fnItem.genericParams.len() > 0 || fnItem.bodyId >= ctx.hir.bodies.len() { continue }
+            fnItem.genericParams.len() > 0 || (fnItem.bodyId as USize) >= ctx.hir.bodies.len() { continue }
         let bodyId = fnItem.bodyId
         let isCodegenLive = i < ctx.hir.reachable.len() && ctx.hir.reachable.at(i)
         if retainMir && bodyId != noHirBody && i < state.preloweredMir.bodyIds.len() &&
@@ -327,21 +335,28 @@ pub fun recordDropEffects(
             match state.preloweredMir.functions.at(i) {
                 Some(cachedFn) => {
                     var meta = state.fnMetas.atMut(i)
-                    recordFunctionDrops(mut ctx.hir, cachedFn, mut meta, isCodegenLive, mut dropCache)
+                    recordFunctionDrops(
+                        mut ctx.hir, cachedFn, mut meta, isCodegenLive,
+                        mut dropCache, mut flowScratch, mut callsScratch,
+                    )
                     continue
                 }
                 None => {}
             }
         }
         let diagBefore = ctx.diagnostics.len()
-        ctx.lowerFunctionBody(i)
+        ctx.lowerFunctionBody(fid)
         var meta = state.fnMetas.atMut(i)
-        recordFunctionDrops(mut ctx.hir, ctx.currentFn, mut meta, isCodegenLive, mut dropCache)
+        recordFunctionDrops(
+            mut ctx.hir, ctx.currentFn, mut meta, isCodegenLive,
+            mut dropCache, mut flowScratch, mut callsScratch,
+        )
         if retainMir && ctx.diagnostics.len() == diagBefore && bodyId != noHirBody {
             let loweredFn = replace(mut ctx.currentFn, MirFunction.new(noHirFn, span, "", ""))
             let _ = state.preloweredMir.functions.replaceAt(i, Some(move loweredFn))
             let _ = state.preloweredMir.bodyIds.replaceAt(i, bodyId)
         }
     }
+    flowScratch.release()
     state.hir = move ctx.hir
 }

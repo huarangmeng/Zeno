@@ -20,35 +20,41 @@
 use alloc.shared.Shared
 use zeno.diag.{Diagnostic, ErrorCode, FileId, FileTable, Position, Span, hasErrorDiagnostic}
 use zeno.ast.{
-    AstArena, SourceFile, Visibility,
+    AstArena, ItemId, SourceFile, UseDecl, Visibility,
 }
+use zeno.index.{
+    HirPayloadId, InternStrId, ModulePathId, NameId, SpanId, SpanTable, TypeKey, allocIndexU32,
+    indexSentinelU32, noHirPayload, noInternStr, noModulePath, noNameId, noSpan, noTypeKey,
+}
+use zeno.intern.CompilerInterners
 use zeno.manifest.{Manifest, TargetProfile, defaultManifest, zeroSpan}
 use zeno.driver.dependencyGraph.{PackageGraph, defaultPackageGraph}
 use zeno.packageArtifactTypes.PackageArtifact
 use zeno.summaryTypes.{FileSummary, ModuleSummary, emptyFileSummary, emptyModuleSummary}
 
 /// Flat arena index handle. Cross-node references use contiguous indices, avoiding recursive ownership and hash-order dependence.
+/// P10.3: SymbolId, HirTypeId, HirDeclId, HirFnId, HirBodyId, HirExprId, HirPatternId, and HirLocalId use compact 32-bit U32 indices.
 pub type ModuleId = USize
-pub type SymbolId = USize
+pub type SymbolId = U32
 pub type ImplId = USize
-pub type HirTypeId = USize
-pub type HirDeclId = USize
-pub type HirFnId = USize
-pub type HirBodyId = USize
-pub type HirExprId = USize
-pub type HirPatternId = USize
-pub type HirLocalId = USize
+pub type HirTypeId = U32
+pub type HirDeclId = U32
+pub type HirFnId = U32
+pub type HirBodyId = U32
+pub type HirExprId = U32
+pub type HirPatternId = U32
+pub type HirLocalId = U32
 
 pub const noModule: ModuleId = 18446744073709551615
-pub const noSymbol: SymbolId = 18446744073709551615
+pub const noSymbol: SymbolId = indexSentinelU32
 pub const noImpl: ImplId = 18446744073709551615
-pub const noHirType: HirTypeId = 18446744073709551615
-pub const noHirDecl: HirDeclId = 18446744073709551615
-pub const noHirFn: HirFnId = 18446744073709551615
-pub const noHirBody: HirBodyId = 18446744073709551615
-pub const noHirExpr: HirExprId = 18446744073709551615
-pub const noHirPattern: HirPatternId = 18446744073709551615
-pub const noHirLocal: HirLocalId = 18446744073709551615
+pub const noHirType: HirTypeId = indexSentinelU32
+pub const noHirDecl: HirDeclId = indexSentinelU32
+pub const noHirFn: HirFnId = indexSentinelU32
+pub const noHirBody: HirBodyId = indexSentinelU32
+pub const noHirExpr: HirExprId = indexSentinelU32
+pub const noHirPattern: HirPatternId = indexSentinelU32
+pub const noHirLocal: HirLocalId = indexSentinelU32
 
 // ============================================================================
 // Part 1: Effect bitmasks, view kinds, access modes, and builtin type roles
@@ -333,8 +339,9 @@ pub struct ResolvedImpl {
     pub hasDestroy: Bool
 }
 
-pub struct ScopeBinding {
-    pub localName: String
+/// P10.2 interned scope binding (zero per-binding String heap allocation).
+pub copy struct ScopeBinding {
+    pub localNameId: InternStrId
     pub symbolId: SymbolId
     pub viaPrelude: Bool
 }
@@ -348,6 +355,8 @@ pub struct ResolvedPackage {
     pub rootPackage: String
     pub rootManifest: Manifest
     pub files: FileTable
+    /// P10.2 deterministic UTF-8 string interners for scope names, module paths, and qualified names.
+    pub interners: CompilerInterners
     /// Ordered topologically (builtins -> dependencies -> root modules).
     pub modules: Vec<LoadedModule>
     /// Indexed contiguously by SymbolId.
@@ -369,6 +378,7 @@ impl ResolvedPackage {
             rootPackage: String.empty(),
             rootManifest: defaultManifest(0),
             files: FileTable.new(),
+            interners: CompilerInterners.empty(),
             modules: Vec::<LoadedModule>.withCapacity(8),
             symbols: Vec::<ResolvedSymbol>.withCapacity(32),
             impls: Vec::<ResolvedImpl>.withCapacity(16),
@@ -387,6 +397,61 @@ impl ResolvedPackage {
 
     pub fun symbolCount(self) -> USize {
         return self.symbols.len()
+    }
+
+    pub fun scopeBindingName(self, binding: ScopeBinding) -> Text {
+        return self.interners.resolveSymbol(binding.localNameId)
+    }
+
+    /// P10.4 ParseArena + SourceArena early bulk release:
+    /// Frees AST arenas and raw source text for every parsed module where
+    /// `keepMask[m]` is false, while retaining lightweight `ast.items` / `ast.uses`
+    /// metadata needed by ModuleSummary and QuerySession.
+    pub fun releaseParseArenaForModules(mut self, keepMask: Vec<Bool>) -> USize {
+        var released: USize = 0
+        for m in 0..self.modules.len() {
+            if m < keepMask.len() && keepMask.at(m) {
+                continue
+            }
+            var modMut = self.modules.atMut(m)
+            if modMut.parsed &&
+                (modMut.arena.exprs.len() > 0 || modMut.arena.items.len() > 0 ||
+                    modMut.sourceText.len() > 0) {
+                modMut.arena = AstArena.empty()
+                modMut.sourceText = String.empty()
+                released += 1
+            }
+        }
+        return released
+    }
+
+    /// P10.4 Full SourceArena + ParseArena + Frontend-Scope bulk release:
+    /// Called once semantic analysis & dirty unit materialization have finished,
+    /// keeping only `rootPackage`, `rootManifest`, `files`, and module `packageName`/`modulePath`.
+    pub fun releaseSourceAndParseArenas(mut self) -> USize {
+        var released: USize = 0
+        for m in 0..self.modules.len() {
+            var modMut = self.modules.atMut(m)
+            if modMut.arena.exprs.len() > 0 || modMut.arena.items.len() > 0 ||
+                modMut.sourceText.len() > 0 || modMut.ast.items.len() > 0 ||
+                modMut.ast.uses.len() > 0 || modMut.fileSummary.valid ||
+                modMut.hasModuleSummary {
+                released += 1
+            }
+            modMut.sourceText = String.empty()
+            modMut.arena = AstArena.empty()
+            modMut.ast.items = Vec::<ItemId>.withCapacity(0)
+            modMut.ast.uses = Vec::<UseDecl>.withCapacity(0)
+            modMut.fileSummary = emptyFileSummary()
+            modMut.hasModuleSummary = false
+            modMut.moduleSummary = emptyModuleSummary()
+            modMut.importedModules = Vec::<ModuleId>.withCapacity(0)
+        }
+        self.symbols = Vec::<ResolvedSymbol>.withCapacity(0)
+        self.impls = Vec::<ResolvedImpl>.withCapacity(0)
+        self.moduleScopes = Vec::<ModuleScope>.withCapacity(0)
+        self.interners = CompilerInterners.empty()
+        return released
     }
 }
 
@@ -485,6 +550,42 @@ pub struct HirConstValue {
     pub charValue: U32
     pub stringValue: String
     pub typeId: HirTypeId
+}
+
+/// P10.1 / P10.2 compact `copy struct` constant stored in `HirModule.constPool`.
+/// String literal bytes live in `HirModule.interners.symbols` (`stringId`).
+pub copy struct HirConstCompact {
+    pub kind: HirConstKind
+    pub boolValue: Bool
+    pub charValue: U32
+    pub stringId: InternStrId
+    pub intValue: I64
+    pub uintValue: U64
+    pub floatValue: F64
+    pub typeId: HirTypeId
+}
+
+pub fun emptyHirConstCompact() -> HirConstCompact {
+    return HirConstCompact {
+        kind: .Unit,
+        boolValue: false,
+        charValue: 0,
+        stringId: noInternStr,
+        intValue: 0,
+        uintValue: 0,
+        floatValue: 0.0,
+        typeId: noHirType,
+    }
+}
+
+pub fun nonnegativeIntegerCompact(value: HirConstCompact) -> Option<U64> {
+    if value.kind == .UInt {
+        return Some(value.uintValue)
+    }
+    if value.kind == .Int && value.intValue >= 0 {
+        return Some(value.intValue as U64)
+    }
+    return None
 }
 
 pub fun nonnegativeIntegerValue(value: HirConstValue) -> Option<U64> {
@@ -666,53 +767,72 @@ pub copy enum HirPatternKind {
     Or
 }
 
-pub struct HirPatternField {
-    pub span: Span
-    pub name: String
-    pub fieldIndex: USize
+/// P10.1 compact 20-byte `copy struct` pattern field stored in `HirModule.patternFields`.
+pub copy struct HirPatternField {
+    pub spanId: SpanId
+    pub nameId: InternStrId
+    pub fieldIndex: U32
     pub pattern: HirPatternId
     pub shorthand: Bool
 }
 
-pub struct HirPattern {
+/// P10.1 compact `copy struct` pattern (down from 344 bytes + 2 heap Vecs + String).
+/// Elements, fields, spans, names, and const literals live in flat `HirModule` side tables.
+pub copy struct HirPattern {
     pub id: HirPatternId
-    pub span: Span
+    pub spanId: SpanId
     pub typeId: HirTypeId
-    pub kind: HirPatternKind
-    pub name: String
-    pub isMutable: Bool
+    pub nameId: InternStrId
     pub localId: HirLocalId
     pub subpattern: HirPatternId
-    pub literal: HirConstValue
-    pub upperLiteral: HirConstValue
-    pub inclusive: Bool
     pub declId: HirDeclId
-    pub variantIndex: USize
+    pub variantIndex: U32
+    pub restIndex: U32
+    pub literalId: U32
+    pub upperLiteralId: U32
+    pub elemStart: U32
+    pub elemLen: U32
+    pub fieldStart: U32
+    pub fieldLen: U32
+    pub kind: HirPatternKind
+    pub isMutable: Bool
+    pub inclusive: Bool
     pub hasRest: Bool
-    pub restIndex: USize
-    pub elements: Vec<HirPatternId>
-    pub fields: Vec<HirPatternField>
 }
 
-pub fun emptyHirPattern(id: HirPatternId, span: Span, typeId: HirTypeId, kind: HirPatternKind) -> HirPattern {
+impl HirPattern {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun elemCount(self) -> USize {
+        return self.elemLen as USize
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun fieldCount(self) -> USize {
+        return self.fieldLen as USize
+    }
+}
+
+pub fun emptyHirPatternId(id: HirPatternId, spanId: SpanId, typeId: HirTypeId, kind: HirPatternKind) -> HirPattern {
     return HirPattern {
         id: id,
-        span: span,
+        spanId: spanId,
         typeId: typeId,
-        kind: kind,
-        name: String.empty(),
-        isMutable: false,
+        nameId: noInternStr,
         localId: noHirLocal,
         subpattern: noHirPattern,
-        literal: emptyHirConstValue(),
-        upperLiteral: emptyHirConstValue(),
-        inclusive: false,
         declId: noHirDecl,
         variantIndex: 0,
-        hasRest: false,
         restIndex: 0,
-        elements: Vec::<HirPatternId>.withCapacity(0),
-        fields: Vec::<HirPatternField>.withCapacity(0),
+        literalId: indexSentinelU32,
+        upperLiteralId: indexSentinelU32,
+        elemStart: 0,
+        elemLen: 0,
+        fieldStart: 0,
+        fieldLen: 0,
+        kind: kind,
+        isMutable: false,
+        inclusive: false,
+        hasRest: false,
     }
 }
 
@@ -740,19 +860,48 @@ pub copy enum HirCallKind {
     Closure
 }
 
-pub struct HirMatchArm {
-    pub span: Span
+/// P10.1 compact 20-byte `copy struct` match arm stored in `HirModule.exprArms`.
+pub copy struct HirMatchArm {
+    pub spanId: SpanId
     pub pattern: HirPatternId
-    pub hasGuard: Bool
     pub guardExpr: HirExprId
     pub body: HirBodyId
+    pub hasGuard: Bool
 }
 
-pub struct HirCapture {
+/// P10.1 compact `copy struct` closure capture stored in `HirModule.exprCaptures`.
+pub copy struct HirCapture {
     pub localId: HirLocalId
-    pub access: HirAccessMode
     pub typeId: HirTypeId
-    pub name: String
+    pub nameId: InternStrId
+    pub access: HirAccessMode
+}
+
+/// P10.1 32-byte `copy struct` side-table payload for expressions with variable-sized
+/// child slices (`args`, `genericArgs`, `arms`, `captures`). Only allocated when an
+/// expression actually has at least one non-empty list.
+pub copy struct HirExprExtra {
+    pub argStart: U32
+    pub argLen: U32
+    pub genArgStart: U32
+    pub genArgLen: U32
+    pub armStart: U32
+    pub armLen: U32
+    pub capStart: U32
+    pub capLen: U32
+}
+
+pub fun emptyHirExprExtra() -> HirExprExtra {
+    return HirExprExtra {
+        argStart: 0,
+        argLen: 0,
+        genArgStart: 0,
+        genArgLen: 0,
+        armStart: 0,
+        armLen: 0,
+        capStart: 0,
+        capLen: 0,
+    }
 }
 
 @Derive(Eq, Debug)
@@ -792,67 +941,64 @@ pub copy enum HirExprKind {
     Error
 }
 
-pub struct HirExpr {
+/// P10.1 compact `copy struct` HIR expression (down from ~360 bytes + 4 heap Vecs + String).
+/// - `spanId` indexes `HirModule.spans`.
+/// - `nameId` indexes `HirModule.interners.symbols`.
+/// - For `kind == .Literal`, `payloadId` indexes `HirModule.constPool`.
+/// - Otherwise `payloadId` indexes `HirModule.exprExtras` (`noHirPayload` when empty).
+pub copy struct HirExpr {
     pub id: HirExprId
-    pub span: Span
+    pub spanId: SpanId
     pub typeId: HirTypeId
-    pub access: HirAccessMode
-    pub kind: HirExprKind
-    pub literal: HirConstValue
-    pub localId: HirLocalId
-    pub declId: HirDeclId
-    pub fnId: HirFnId
-    pub callKind: HirCallKind
-    pub builtinOp: HirBuiltinOp
-    pub unaryOp: HirUnaryOp
-    pub binaryOp: HirBinaryOp
-    pub assignOp: HirAssignOp
     pub lhs: HirExprId
     pub rhs: HirExprId
     pub third: HirExprId
     pub bodyId: HirBodyId
     pub elseBodyId: HirBodyId
     pub patternId: HirPatternId
-    pub name: String
-    pub indexValue: USize
-    pub mutableFlag: Bool
-    pub args: Vec<HirExprId>
-    pub genericArgs: Vec<HirGenericArg>
-    pub arms: Vec<HirMatchArm>
-    pub captures: Vec<HirCapture>
     pub targetType: HirTypeId
+    pub localId: HirLocalId
+    pub declId: HirDeclId
+    pub fnId: HirFnId
+    pub nameId: InternStrId
+    pub indexValue: U32
+    pub payloadId: HirPayloadId
+    pub kind: HirExprKind
+    pub access: HirAccessMode
+    pub callKind: HirCallKind
+    pub builtinOp: HirBuiltinOp
+    pub unaryOp: HirUnaryOp
+    pub binaryOp: HirBinaryOp
+    pub assignOp: HirAssignOp
+    pub mutableFlag: Bool
 }
 
-pub fun emptyHirExpr(id: HirExprId, span: Span, typeId: HirTypeId, kind: HirExprKind) -> HirExpr {
+pub fun emptyHirExprId(id: HirExprId, spanId: SpanId, typeId: HirTypeId, kind: HirExprKind) -> HirExpr {
     return HirExpr {
         id: id,
-        span: span,
+        spanId: spanId,
         typeId: typeId,
-        access: .Read,
-        kind: kind,
-        literal: emptyHirConstValue(),
-        localId: noHirLocal,
-        declId: noHirDecl,
-        fnId: noHirFn,
-        callKind: .Direct,
-        builtinOp: .None,
-        unaryOp: .Negate,
-        binaryOp: .Add,
-        assignOp: .Assign,
         lhs: noHirExpr,
         rhs: noHirExpr,
         third: noHirExpr,
         bodyId: noHirBody,
         elseBodyId: noHirBody,
         patternId: noHirPattern,
-        name: String.empty(),
-        indexValue: 0,
-        mutableFlag: false,
-        args: Vec::<HirExprId>.withCapacity(0),
-        genericArgs: Vec::<HirGenericArg>.withCapacity(0),
-        arms: Vec::<HirMatchArm>.withCapacity(0),
-        captures: Vec::<HirCapture>.withCapacity(0),
         targetType: noHirType,
+        localId: noHirLocal,
+        declId: noHirDecl,
+        fnId: noHirFn,
+        nameId: noInternStr,
+        indexValue: 0,
+        payloadId: noHirPayload,
+        kind: kind,
+        access: .Read,
+        callKind: .Direct,
+        builtinOp: .None,
+        unaryOp: .Negate,
+        binaryOp: .Add,
+        assignOp: .Assign,
+        mutableFlag: false,
     }
 }
 
@@ -863,22 +1009,32 @@ pub copy enum HirStmtKind {
     Const
 }
 
-pub struct HirStmt {
-    pub span: Span
-    pub kind: HirStmtKind
+/// P10.1 compact `copy struct` HIR statement stored in flat `HirModule.bodyStmts` (down from 96 bytes).
+pub copy struct HirStmt {
+    pub spanId: SpanId
     pub pattern: HirPatternId
-    pub hasTypeAnnotation: Bool
     pub typeId: HirTypeId
     pub expr: HirExprId
+    pub kind: HirStmtKind
+    pub hasTypeAnnotation: Bool
     pub isMutable: Bool
 }
 
-pub struct HirBody {
+/// P10.1 compact 24-byte `copy struct` HIR body slicing `HirModule.bodyStmts` (down from 96 bytes + heap Vec).
+pub copy struct HirBody {
     pub id: HirBodyId
-    pub span: Span
-    pub statements: Vec<HirStmt>
-    pub hasTail: Bool
+    pub spanId: SpanId
+    pub stmtStart: U32
+    pub stmtLen: U32
     pub tailExpr: HirExprId
+    pub hasTail: Bool
+}
+
+impl HirBody {
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun stmtCount(self) -> USize {
+        return self.stmtLen as USize
+    }
 }
 
 pub struct HirLocalInfo {
@@ -1081,7 +1237,19 @@ pub struct ImmutableHirBase {
     pub bodies: Vec<HirBody>
     pub patterns: Vec<HirPattern>
     pub memberTypes: Vec<HirTypeMember>
-    pub memberTypeIndex: Vec<USize>
+    pub memberTypeIndex: Vec<U32>
+    // P10.1 / P10.2 / P10.3 compact HIR side tables:
+    pub spans: SpanTable
+    pub interners: CompilerInterners
+    pub constPool: Vec<HirConstCompact>
+    pub bodyStmts: Vec<HirStmt>
+    pub patternElems: Vec<HirPatternId>
+    pub patternFields: Vec<HirPatternField>
+    pub exprExtras: Vec<HirExprExtra>
+    pub exprArgs: Vec<HirExprId>
+    pub exprGenericArgs: Vec<HirGenericArg>
+    pub exprArms: Vec<HirMatchArm>
+    pub exprCaptures: Vec<HirCapture>
 }
 
 pub struct HirModule {
@@ -1091,10 +1259,10 @@ pub struct HirModule {
     pub decls: Vec<HirDecl>
     pub types: Vec<HirType>
     pub memberTypes: Vec<HirTypeMember>
-    pub memberTypeIndex: Vec<USize>
+    pub memberTypeIndex: Vec<U32>
     pub typeDestructors: Vec<HirTypeDestructor>
     pub typeComparisons: Vec<HirTypeComparison>
-    pub typeComparisonIndex: Vec<USize>
+    pub typeComparisonIndex: Vec<U32>
     pub patterns: Vec<HirPattern>
     pub exprs: Vec<HirExpr>
     pub bodies: Vec<HirBody>
@@ -1106,6 +1274,19 @@ pub struct HirModule {
     pub entryFnId: HirFnId
     pub panicHandler: HirFnId
     pub oomHandler: HirFnId
+    // P10.1 / P10.2 / P10.3 compact HIR side tables & interners:
+    pub spans: SpanTable
+    pub interners: CompilerInterners
+    pub typeKeys: Vec<TypeKey>
+    pub constPool: Vec<HirConstCompact>
+    pub bodyStmts: Vec<HirStmt>
+    pub patternElems: Vec<HirPatternId>
+    pub patternFields: Vec<HirPatternField>
+    pub exprExtras: Vec<HirExprExtra>
+    pub exprArgs: Vec<HirExprId>
+    pub exprGenericArgs: Vec<HirGenericArg>
+    pub exprArms: Vec<HirMatchArm>
+    pub exprCaptures: Vec<HirCapture>
     // P8.4 zero-copy read-only frozen overlay (empty outside parallel body checking).
     pub sharedBase: Vec<Shared<ImmutableHirBase>>
     pub baseTypeCount: USize
@@ -1113,6 +1294,17 @@ pub struct HirModule {
     pub baseExprCount: USize
     pub baseBodyCount: USize
     pub basePatternCount: USize
+    pub baseSpanCount: USize
+    pub baseSymbolCount: USize
+    pub baseConstCount: USize
+    pub baseBodyStmtCount: USize
+    pub basePatElemCount: USize
+    pub basePatFieldCount: USize
+    pub baseExprExtraCount: USize
+    pub baseExprArgCount: USize
+    pub baseExprGenArgCount: USize
+    pub baseExprArmCount: USize
+    pub baseExprCapCount: USize
     pub activeFnId: HirFnId
     pub activeFnBuf: Vec<HirFunction>
 }
@@ -1149,6 +1341,10 @@ fun hashTypeComparisonKey(typeId: HirTypeId, kind: HirTypeComparisonKind) -> U64
 
 impl HirModule {
     pub fun new(packageName: Text, modulePath: Text, span: Span) -> HirModule {
+        var spans = SpanTable.withCapacity(32)
+        let _ = spans.intern(span)
+        var interners = CompilerInterners.new()
+        let _ = interners.internModulePath(modulePath)
         return HirModule {
             packageName: String.from(packageName),
             modulePath: String.from(modulePath),
@@ -1156,10 +1352,10 @@ impl HirModule {
             decls: Vec::<HirDecl>.withCapacity(32),
             types: Vec::<HirType>.withCapacity(64),
             memberTypes: Vec::<HirTypeMember>.withCapacity(32),
-            memberTypeIndex: Vec::<USize>.withCapacity(0),
+            memberTypeIndex: Vec::<U32>.withCapacity(0),
             typeDestructors: Vec::<HirTypeDestructor>.withCapacity(0),
             typeComparisons: Vec::<HirTypeComparison>.empty(),
-            typeComparisonIndex: Vec::<USize>.withCapacity(0),
+            typeComparisonIndex: Vec::<U32>.withCapacity(0),
             patterns: Vec::<HirPattern>.withCapacity(32),
             exprs: Vec::<HirExpr>.withCapacity(128),
             bodies: Vec::<HirBody>.withCapacity(32),
@@ -1171,19 +1367,622 @@ impl HirModule {
             entryFnId: noHirFn,
             panicHandler: noHirFn,
             oomHandler: noHirFn,
+            spans: move spans,
+            interners: move interners,
+            typeKeys: Vec::<TypeKey>.withCapacity(0),
+            constPool: Vec::<HirConstCompact>.withCapacity(0),
+            bodyStmts: Vec::<HirStmt>.withCapacity(64),
+            patternElems: Vec::<HirPatternId>.withCapacity(0),
+            patternFields: Vec::<HirPatternField>.withCapacity(0),
+            exprExtras: Vec::<HirExprExtra>.withCapacity(32),
+            exprArgs: Vec::<HirExprId>.withCapacity(64),
+            exprGenericArgs: Vec::<HirGenericArg>.withCapacity(0),
+            exprArms: Vec::<HirMatchArm>.withCapacity(0),
+            exprCaptures: Vec::<HirCapture>.withCapacity(0),
             sharedBase: Vec::<Shared<ImmutableHirBase>>.withCapacity(0),
             baseTypeCount: 0,
             baseFnCount: 0,
             baseExprCount: 0,
             baseBodyCount: 0,
             basePatternCount: 0,
+            baseSpanCount: 0,
+            baseSymbolCount: 0,
+            baseConstCount: 0,
+            baseBodyStmtCount: 0,
+            basePatElemCount: 0,
+            basePatFieldCount: 0,
+            baseExprExtraCount: 0,
+            baseExprArgCount: 0,
+            baseExprGenArgCount: 0,
+            baseExprArmCount: 0,
+            baseExprCapCount: 0,
             activeFnId: noHirFn,
             activeFnBuf: Vec::<HirFunction>.withCapacity(0),
         }
     }
 
+    // ------------------------------------------------------------------------
+    // P10.1 / P10.2 / P10.3 compact HIR side-table helpers (sharedBase-aware)
+    // ------------------------------------------------------------------------
+
+    pub fun internSpan(mut self, span: Span) -> SpanId {
+        let localId = self.spans.intern(span)
+        return allocIndexU32(self.baseSpanCount + (localId as USize), "HirModule.spans")
+    }
+
+    pub fun spanOf(self, id: SpanId) -> Span {
+        if id == noSpan {
+            return zeroSpan(0)
+        }
+        let idx = id as USize
+        if idx < self.baseSpanCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).spans.get(id)
+        }
+        let localIdx = idx - self.baseSpanCount
+        if localIdx < self.spans.len() {
+            return self.spans.get(U32.truncate(localIdx as U64))
+        }
+        return zeroSpan(0)
+    }
+
+    pub fun internSymbol(mut self, text: Text) -> InternStrId {
+        if text.len() == 0 {
+            return noInternStr
+        }
+        if self.baseSymbolCount > 0 && self.sharedBase.len() > 0 {
+            let existing = self.sharedBase.at(0).interners.symbols.lookup(text)
+            if existing != noInternStr {
+                return existing
+            }
+        }
+        let localId = self.interners.symbols.intern(text)
+        return allocIndexU32(self.baseSymbolCount + (localId as USize), "HirModule.symbols")
+    }
+
+    pub fun lookupSymbol(self, text: Text) -> InternStrId {
+        if text.len() == 0 {
+            return noInternStr
+        }
+        if self.baseSymbolCount > 0 && self.sharedBase.len() > 0 {
+            let existing = self.sharedBase.at(0).interners.symbols.lookup(text)
+            if existing != noInternStr {
+                return existing
+            }
+        }
+        let localId = self.interners.symbols.lookup(text)
+        if localId == noInternStr {
+            return noInternStr
+        }
+        return allocIndexU32(self.baseSymbolCount + (localId as USize), "HirModule.symbols")
+    }
+
+    pub fun resolveSymbol(self, id: InternStrId) -> Text {
+        if id == noInternStr {
+            return ""
+        }
+        let idx = id as USize
+        if idx < self.baseSymbolCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).interners.symbols.resolve(id)
+        }
+        let localIdx = idx - self.baseSymbolCount
+        if localIdx < self.interners.symbols.len() {
+            return self.interners.symbols.resolve(U32.truncate(localIdx as U64))
+        }
+        return ""
+    }
+
+    pub fun addConstCompact(mut self, value: HirConstCompact) -> U32 {
+        let id = allocIndexU32(self.baseConstCount + self.constPool.len(), "HirModule.constPool")
+        self.constPool.push(value)
+        return id
+    }
+
+    pub fun addConstValue(mut self, value: HirConstValue) -> U32 {
+        let strId = if value.kind == .String && value.stringValue.len() > 0 {
+            self.internSymbol(value.stringValue.view())
+        } else {
+            noInternStr
+        }
+        return self.addConstCompact(HirConstCompact {
+            kind: value.kind,
+            boolValue: value.boolValue,
+            charValue: value.charValue,
+            stringId: strId,
+            intValue: value.intValue,
+            uintValue: value.uintValue,
+            floatValue: value.floatValue,
+            typeId: value.typeId,
+        })
+    }
+
+    pub fun constAt(self, id: U32) -> HirConstCompact {
+        if id == indexSentinelU32 {
+            return emptyHirConstCompact()
+        }
+        let idx = id as USize
+        if idx < self.baseConstCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).constPool.at(idx)
+        }
+        let localIdx = idx - self.baseConstCount
+        if localIdx < self.constPool.len() {
+            return self.constPool.at(localIdx)
+        }
+        return emptyHirConstCompact()
+    }
+
+    pub fun constString(self, value: HirConstCompact) -> Text {
+        return self.resolveSymbol(value.stringId)
+    }
+
+    pub fun materializeConstValue(self, id: U32) -> HirConstValue {
+        let c = self.constAt(id)
+        return HirConstValue {
+            kind: c.kind,
+            boolValue: c.boolValue,
+            intValue: c.intValue,
+            uintValue: c.uintValue,
+            floatValue: c.floatValue,
+            charValue: c.charValue,
+            stringValue: String.from(self.resolveSymbol(c.stringId)),
+            typeId: c.typeId,
+        }
+    }
+
+    pub fun exprSpan(self, exprId: HirExprId) -> Span {
+        return self.spanOf(self.expr(exprId).spanId)
+    }
+
+    pub fun exprName(self, exprId: HirExprId) -> Text {
+        return self.resolveSymbol(self.expr(exprId).nameId)
+    }
+
+    pub fun exprConst(self, exprId: HirExprId) -> HirConstCompact {
+        let ex = self.expr(exprId)
+        if ex.kind != HirExprKind.Literal {
+            return emptyHirConstCompact()
+        }
+        return self.constAt(ex.payloadId)
+    }
+
+    pub fun exprConstValue(self, exprId: HirExprId) -> HirConstValue {
+        let ex = self.expr(exprId)
+        if ex.kind != HirExprKind.Literal {
+            return emptyHirConstValue()
+        }
+        return self.materializeConstValue(ex.payloadId)
+    }
+
+    pub fun exprConstString(self, exprId: HirExprId) -> Text {
+        let c = self.exprConst(exprId)
+        return self.resolveSymbol(c.stringId)
+    }
+
+    pub fun exprExtraAt(self, payloadId: HirPayloadId) -> HirExprExtra {
+        if payloadId == noHirPayload {
+            return emptyHirExprExtra()
+        }
+        let idx = payloadId as USize
+        if idx < self.baseExprExtraCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).exprExtras.at(idx)
+        }
+        let localIdx = idx - self.baseExprExtraCount
+        if localIdx < self.exprExtras.len() {
+            return self.exprExtras.at(localIdx)
+        }
+        return emptyHirExprExtra()
+    }
+
+    fun ensureExprExtraMut(mut self, exprId: HirExprId) -> USize {
+        let ex = self.expr(exprId)
+        if ex.kind != HirExprKind.Literal && ex.payloadId != noHirPayload {
+            let idx = ex.payloadId as USize
+            if idx >= self.baseExprExtraCount {
+                return idx - self.baseExprExtraCount
+            }
+        }
+        let globalId = allocIndexU32(
+            self.baseExprExtraCount + self.exprExtras.len(),
+            "HirModule.exprExtras",
+        )
+        let localIdx = self.exprExtras.len()
+        self.exprExtras.push(emptyHirExprExtra())
+        self.exprMut(exprId).payloadId = globalId
+        return localIdx
+    }
+
+    pub fun exprArgCount(self, exprId: HirExprId) -> USize {
+        let ex = self.expr(exprId)
+        if ex.kind == HirExprKind.Literal || ex.payloadId == noHirPayload {
+            return 0
+        }
+        return self.exprExtraAt(ex.payloadId).argLen as USize
+    }
+
+    pub fun exprArgAt(self, exprId: HirExprId, index: USize) -> HirExprId {
+        let extra = self.exprExtraAt(self.expr(exprId).payloadId)
+        let globalIdx = (extra.argStart as USize) + index
+        if globalIdx < self.baseExprArgCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).exprArgs.at(globalIdx)
+        }
+        return self.exprArgs.at(globalIdx - self.baseExprArgCount)
+    }
+
+    pub fun setExprArgs(mut self, exprId: HirExprId, args: Vec<HirExprId>) {
+        if args.len() == 0 {
+            return
+        }
+        let start = allocIndexU32(self.baseExprArgCount + self.exprArgs.len(), "HirModule.exprArgs")
+        self.exprArgs.reserve(args.len())
+        for i in 0..args.len() {
+            self.exprArgs.push(args.at(i))
+        }
+        let len = allocIndexU32(args.len(), "HirModule.exprArgs.len")
+        let localExtra = self.ensureExprExtraMut(exprId)
+        var extra = self.exprExtras.atMut(localExtra)
+        extra.argStart = start
+        extra.argLen = len
+    }
+
+    pub fun exprGenericArgCount(self, exprId: HirExprId) -> USize {
+        let ex = self.expr(exprId)
+        if ex.kind == HirExprKind.Literal || ex.payloadId == noHirPayload {
+            return 0
+        }
+        return self.exprExtraAt(ex.payloadId).genArgLen as USize
+    }
+
+    pub fun exprGenericArgAt(self, exprId: HirExprId, index: USize) -> HirGenericArg from self {
+        let extra = self.exprExtraAt(self.expr(exprId).payloadId)
+        let globalIdx = (extra.genArgStart as USize) + index
+        if globalIdx < self.baseExprGenArgCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).exprGenericArgs.at(globalIdx)
+        }
+        return self.exprGenericArgs.at(globalIdx - self.baseExprGenArgCount)
+    }
+
+    pub fun setExprGenericArgs(mut self, exprId: HirExprId, move args: Vec<HirGenericArg>) {
+        let count = args.len()
+        if count == 0 {
+            return
+        }
+        let start = allocIndexU32(
+            self.baseExprGenArgCount + self.exprGenericArgs.len(),
+            "HirModule.exprGenericArgs",
+        )
+        self.exprGenericArgs.reserve(count)
+        var movedArgs = move args
+        var i: USize = 0
+        while i < count {
+            let item = movedArgs.replaceAt(i, HirGenericArg {
+                kind: .Type,
+                typeId: noHirType,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+            self.exprGenericArgs.push(move item)
+            i += 1
+        }
+        let len = allocIndexU32(count, "HirModule.exprGenericArgs.len")
+        let localExtra = self.ensureExprExtraMut(exprId)
+        var extra = self.exprExtras.atMut(localExtra)
+        extra.genArgStart = start
+        extra.genArgLen = len
+    }
+
+    pub fun exprArmCount(self, exprId: HirExprId) -> USize {
+        let ex = self.expr(exprId)
+        if ex.kind == HirExprKind.Literal || ex.payloadId == noHirPayload {
+            return 0
+        }
+        return self.exprExtraAt(ex.payloadId).armLen as USize
+    }
+
+    pub fun exprArmAt(self, exprId: HirExprId, index: USize) -> HirMatchArm {
+        let extra = self.exprExtraAt(self.expr(exprId).payloadId)
+        let globalIdx = (extra.armStart as USize) + index
+        if globalIdx < self.baseExprArmCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).exprArms.at(globalIdx)
+        }
+        return self.exprArms.at(globalIdx - self.baseExprArmCount)
+    }
+
+    pub fun setExprArms(mut self, exprId: HirExprId, arms: Vec<HirMatchArm>) {
+        if arms.len() == 0 {
+            return
+        }
+        let start = allocIndexU32(self.baseExprArmCount + self.exprArms.len(), "HirModule.exprArms")
+        self.exprArms.reserve(arms.len())
+        for i in 0..arms.len() {
+            self.exprArms.push(arms.at(i))
+        }
+        let len = allocIndexU32(arms.len(), "HirModule.exprArms.len")
+        let localExtra = self.ensureExprExtraMut(exprId)
+        var extra = self.exprExtras.atMut(localExtra)
+        extra.armStart = start
+        extra.armLen = len
+    }
+
+    pub fun exprCaptureCount(self, exprId: HirExprId) -> USize {
+        let ex = self.expr(exprId)
+        if ex.kind == HirExprKind.Literal || ex.payloadId == noHirPayload {
+            return 0
+        }
+        return self.exprExtraAt(ex.payloadId).capLen as USize
+    }
+
+    pub fun exprCaptureAt(self, exprId: HirExprId, index: USize) -> HirCapture {
+        let extra = self.exprExtraAt(self.expr(exprId).payloadId)
+        let globalIdx = (extra.capStart as USize) + index
+        if globalIdx < self.baseExprCapCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).exprCaptures.at(globalIdx)
+        }
+        return self.exprCaptures.at(globalIdx - self.baseExprCapCount)
+    }
+
+    pub fun setExprCaptures(mut self, exprId: HirExprId, captures: Vec<HirCapture>) {
+        if captures.len() == 0 {
+            return
+        }
+        let start = allocIndexU32(self.baseExprCapCount + self.exprCaptures.len(), "HirModule.exprCaptures")
+        self.exprCaptures.reserve(captures.len())
+        for i in 0..captures.len() {
+            self.exprCaptures.push(captures.at(i))
+        }
+        let len = allocIndexU32(captures.len(), "HirModule.exprCaptures.len")
+        let localExtra = self.ensureExprExtraMut(exprId)
+        var extra = self.exprExtras.atMut(localExtra)
+        extra.capStart = start
+        extra.capLen = len
+    }
+
+    pub fun setExprCaptureLocalId(mut self, exprId: HirExprId, index: USize, localId: HirLocalId) {
+        let extra = self.exprExtraAt(self.expr(exprId).payloadId)
+        let globalIdx = (extra.capStart as USize) + index
+        self.exprCaptures.atMut(globalIdx - self.baseExprCapCount).localId = localId
+    }
+
+    pub fun setExprConst(mut self, exprId: HirExprId, value: HirConstValue) {
+        let cid = self.addConstValue(value)
+        self.exprMut(exprId).payloadId = cid
+    }
+
+    pub fun setExprConstCompact(mut self, exprId: HirExprId, value: HirConstCompact) {
+        let cid = self.addConstCompact(value)
+        self.exprMut(exprId).payloadId = cid
+    }
+
+    pub fun setExprName(mut self, exprId: HirExprId, name: Text) {
+        let nid = self.internSymbol(name)
+        self.exprMut(exprId).nameId = nid
+    }
+
+    pub fun newExpr(mut self, span: Span, typeId: HirTypeId, kind: HirExprKind) -> HirExpr {
+        let sid = self.internSpan(span)
+        return emptyHirExprId(noHirExpr, sid, typeId, kind)
+    }
+
+    pub fun newPattern(mut self, span: Span, typeId: HirTypeId, kind: HirPatternKind) -> HirPattern {
+        let sid = self.internSpan(span)
+        return emptyHirPatternId(noHirPattern, sid, typeId, kind)
+    }
+
+    pub fun patternSpan(self, patId: HirPatternId) -> Span {
+        return self.spanOf(self.pattern(patId).spanId)
+    }
+
+    pub fun patternName(self, patId: HirPatternId) -> Text {
+        return self.resolveSymbol(self.pattern(patId).nameId)
+    }
+
+    pub fun patternLiteral(self, patId: HirPatternId) -> HirConstCompact {
+        return self.constAt(self.pattern(patId).literalId)
+    }
+
+    pub fun patternUpperLiteral(self, patId: HirPatternId) -> HirConstCompact {
+        return self.constAt(self.pattern(patId).upperLiteralId)
+    }
+
+    pub fun patternLiteralValue(self, patId: HirPatternId) -> HirConstValue {
+        return self.materializeConstValue(self.pattern(patId).literalId)
+    }
+
+    pub fun patternUpperLiteralValue(self, patId: HirPatternId) -> HirConstValue {
+        return self.materializeConstValue(self.pattern(patId).upperLiteralId)
+    }
+
+    pub fun patternElemCount(self, patId: HirPatternId) -> USize {
+        return self.pattern(patId).elemLen as USize
+    }
+
+    pub fun patternElemAt(self, patId: HirPatternId, index: USize) -> HirPatternId {
+        let pat = self.pattern(patId)
+        let globalIdx = (pat.elemStart as USize) + index
+        if globalIdx < self.basePatElemCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).patternElems.at(globalIdx)
+        }
+        return self.patternElems.at(globalIdx - self.basePatElemCount)
+    }
+
+    pub fun patternFieldCount(self, patId: HirPatternId) -> USize {
+        return self.pattern(patId).fieldLen as USize
+    }
+
+    pub fun patternFieldAt(self, patId: HirPatternId, index: USize) -> HirPatternField {
+        let pat = self.pattern(patId)
+        let globalIdx = (pat.fieldStart as USize) + index
+        if globalIdx < self.basePatFieldCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).patternFields.at(globalIdx)
+        }
+        return self.patternFields.at(globalIdx - self.basePatFieldCount)
+    }
+
+    pub fun patternFieldName(self, field: HirPatternField) -> Text {
+        return self.resolveSymbol(field.nameId)
+    }
+
+    pub fun addPatternElems(mut self, elems: Vec<HirPatternId>) -> (U32, U32) {
+        if elems.len() == 0 {
+            return (0, 0)
+        }
+        let start = allocIndexU32(self.basePatElemCount + self.patternElems.len(), "HirModule.patternElems")
+        self.patternElems.reserve(elems.len())
+        for i in 0..elems.len() {
+            self.patternElems.push(elems.at(i))
+        }
+        return (start, allocIndexU32(elems.len(), "HirModule.patternElems.len"))
+    }
+
+    pub fun addPatternFields(mut self, fields: Vec<HirPatternField>) -> (U32, U32) {
+        if fields.len() == 0 {
+            return (0, 0)
+        }
+        let start = allocIndexU32(self.basePatFieldCount + self.patternFields.len(), "HirModule.patternFields")
+        self.patternFields.reserve(fields.len())
+        for i in 0..fields.len() {
+            self.patternFields.push(fields.at(i))
+        }
+        return (start, allocIndexU32(fields.len(), "HirModule.patternFields.len"))
+    }
+
+    pub fun makeStmt(
+        mut self,
+        span: Span,
+        kind: HirStmtKind,
+        pattern: HirPatternId,
+        hasTypeAnnotation: Bool,
+        typeId: HirTypeId,
+        expr: HirExprId,
+        isMutable: Bool,
+    ) -> HirStmt {
+        return HirStmt {
+            spanId: self.internSpan(span),
+            pattern: pattern,
+            typeId: typeId,
+            expr: expr,
+            kind: kind,
+            hasTypeAnnotation: hasTypeAnnotation,
+            isMutable: isMutable,
+        }
+    }
+
+    pub fun bodySpan(self, bodyId: HirBodyId) -> Span {
+        return self.spanOf(self.body(bodyId).spanId)
+    }
+
+    pub fun bodyStmtCount(self, bodyId: HirBodyId) -> USize {
+        return self.body(bodyId).stmtLen as USize
+    }
+
+    pub fun bodyStmtAt(self, bodyId: HirBodyId, index: USize) -> HirStmt {
+        let bd = self.body(bodyId)
+        let globalIdx = (bd.stmtStart as USize) + index
+        if globalIdx < self.baseBodyStmtCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).bodyStmts.at(globalIdx)
+        }
+        return self.bodyStmts.at(globalIdx - self.baseBodyStmtCount)
+    }
+
+    pub fun addBodyWithStmts(
+        mut self,
+        span: Span,
+        stmts: Vec<HirStmt>,
+        hasTail: Bool,
+        tailExpr: HirExprId,
+    ) -> HirBodyId {
+        let sid = self.internSpan(span)
+        var stmtStart: U32 = 0
+        var stmtLen: U32 = 0
+        if stmts.len() > 0 {
+            stmtStart = allocIndexU32(self.baseBodyStmtCount + self.bodyStmts.len(), "HirModule.bodyStmts")
+            self.bodyStmts.reserve(stmts.len())
+            for i in 0..stmts.len() {
+                self.bodyStmts.push(stmts.at(i))
+            }
+            stmtLen = allocIndexU32(stmts.len(), "HirModule.bodyStmts.len")
+        }
+        return self.addBody(HirBody {
+            id: noHirBody,
+            spanId: sid,
+            stmtStart: stmtStart,
+            stmtLen: stmtLen,
+            tailExpr: tailExpr,
+            hasTail: hasTail,
+        })
+    }
+
+    /// P10.2: interns `CanonicalTypeText -> TypeKey` for `typeId` and caches it.
+    pub fun typeKeyOf(mut self, typeId: HirTypeId) -> TypeKey {
+        if typeId == noHirType {
+            return noTypeKey
+        }
+        let idx = typeId as USize
+        if idx >= self.typeCount() {
+            return noTypeKey
+        }
+        if idx < self.typeKeys.len() {
+            let cached = self.typeKeys.at(idx)
+            if cached != noTypeKey {
+                return cached
+            }
+        }
+        let text = hirCanonicalTypeText(self, typeId)
+        let key = self.interners.internTypeKey(text.view())
+        if idx >= self.typeKeys.len() {
+            self.typeKeys.reserve(idx + 1 - self.typeKeys.len())
+            while self.typeKeys.len() <= idx {
+                self.typeKeys.push(noTypeKey)
+            }
+        }
+        let _ = self.typeKeys.replaceAt(idx, key)
+        return key
+    }
+
+    /// P10.2: pre-populates `typeKeys` for all interned types in deterministic order
+    /// so later phases (`unitPlan`, `queryEngine`, `packageBuild`, `llvm`) reuse
+    /// interned `TypeKey` slices without re-formatting type trees.
+    pub fun precacheTypeKeys(mut self) {
+        let count = self.typeCount()
+        if self.typeKeys.len() < count {
+            self.typeKeys.reserve(count - self.typeKeys.len())
+            while self.typeKeys.len() < count {
+                self.typeKeys.push(noTypeKey)
+            }
+        }
+        for ti in 0..count {
+            if self.typeKeys.at(ti) == noTypeKey {
+                let text = hirCanonicalTypeText(self, U32.truncate(ti as U64))
+                let key = self.interners.internTypeKey(text.view())
+                let _ = self.typeKeys.replaceAt(ti, key)
+            }
+        }
+    }
+
+    /// P10.4 FunctionArena phase release: frees HIR body/statement tables once MIR lowering completes.
+    pub fun releaseFunctionBodies(mut self) {
+        self.bodies = Vec::<HirBody>.withCapacity(0)
+        self.bodyStmts = Vec::<HirStmt>.withCapacity(0)
+    }
+
+    /// P10.4 FunctionArena phase release: frees HIR expr/pattern/const side tables once
+    /// generic codegen sharing and static initializers no longer inspect HIR expressions.
+    pub fun releaseFunctionExpressions(mut self) {
+        self.bodies = Vec::<HirBody>.withCapacity(0)
+        self.bodyStmts = Vec::<HirStmt>.withCapacity(0)
+        self.exprs = Vec::<HirExpr>.withCapacity(0)
+        self.exprExtras = Vec::<HirExprExtra>.withCapacity(0)
+        self.exprArgs = Vec::<HirExprId>.withCapacity(0)
+        self.exprGenericArgs = Vec::<HirGenericArg>.withCapacity(0)
+        self.exprArms = Vec::<HirMatchArm>.withCapacity(0)
+        self.exprCaptures = Vec::<HirCapture>.withCapacity(0)
+        self.patterns = Vec::<HirPattern>.withCapacity(0)
+        self.patternElems = Vec::<HirPatternId>.withCapacity(0)
+        self.patternFields = Vec::<HirPatternField>.withCapacity(0)
+        self.constPool = Vec::<HirConstCompact>.withCapacity(0)
+    }
+
     pub fun addDecl(mut self, move decl: HirDecl) -> HirDeclId {
-        let id = self.decls.len()
+        let id = allocIndexU32(self.decls.len(), "HirModule.decls")
         var stored = move decl
         stored.id = id
         self.decls.push(move stored)
@@ -1191,7 +1990,7 @@ impl HirModule {
     }
 
     pub fun addType(mut self, move ty: HirType) -> HirTypeId {
-        let id = self.baseTypeCount + self.types.len()
+        let id = allocIndexU32(self.baseTypeCount + self.types.len(), "HirModule.types")
         var stored = move ty
         stored.id = id
         self.types.push(move stored)
@@ -1203,18 +2002,18 @@ impl HirModule {
         while capacity < minCapacity {
             capacity = capacity * 2
         }
-        var slots = Vec::<USize>.withCapacity(capacity)
+        var slots = Vec::<U32>.withCapacity(capacity)
         for _ in 0..capacity {
-            slots.push(noHirType)
+            slots.push(indexSentinelU32)
         }
         let mask = capacity - 1
         for i in 0..self.memberTypes.len() {
             let entry = self.memberTypes.at(i)
             var slot = (hashTypeMemberKey(entry.ownerTypeId, entry.memberTypeId) as USize) & mask
-            while slots.at(slot) != noHirType {
+            while slots.at(slot) != indexSentinelU32 {
                 slot = (slot + 1) & mask
             }
-            let _ = slots.replaceAt(slot, i)
+            let _ = slots.replaceAt(slot, allocIndexU32(i, "HirModule.memberTypes"))
         }
         self.memberTypeIndex = move slots
     }
@@ -1228,8 +2027,8 @@ impl HirModule {
         if self.memberTypeIndex.len() > 0 {
             let mask = self.memberTypeIndex.len() - 1
             var slot = (hashTypeMemberKey(ownerTypeId, memberTypeId) as USize) & mask
-            while self.memberTypeIndex.at(slot) != noHirType {
-                let idx = self.memberTypeIndex.at(slot)
+            while self.memberTypeIndex.at(slot) != indexSentinelU32 {
+                let idx = self.memberTypeIndex.at(slot) as USize
                 let entry = self.memberTypes.at(idx)
                 if entry.ownerTypeId == ownerTypeId && entry.memberTypeId == memberTypeId {
                     var target = self.memberTypes.atMut(idx)
@@ -1250,10 +2049,10 @@ impl HirModule {
         }
         let mask = self.memberTypeIndex.len() - 1
         var slot = (hashTypeMemberKey(ownerTypeId, memberTypeId) as USize) & mask
-        while self.memberTypeIndex.at(slot) != noHirType {
+        while self.memberTypeIndex.at(slot) != indexSentinelU32 {
             slot = (slot + 1) & mask
         }
-        let newIdx = self.memberTypes.len()
+        let newIdx = allocIndexU32(self.memberTypes.len(), "HirModule.memberTypes")
         self.memberTypes.push(HirTypeMember {
             ownerTypeId: ownerTypeId,
             memberTypeId: memberTypeId,
@@ -1266,8 +2065,8 @@ impl HirModule {
         if self.memberTypeIndex.len() > 0 {
             let mask = self.memberTypeIndex.len() - 1
             var slot = (hashTypeMemberKey(ownerTypeId, memberTypeId) as USize) & mask
-            while self.memberTypeIndex.at(slot) != noHirType {
-                let idx = self.memberTypeIndex.at(slot)
+            while self.memberTypeIndex.at(slot) != indexSentinelU32 {
+                let idx = self.memberTypeIndex.at(slot) as USize
                 let entry = self.memberTypes.at(idx)
                 if entry.ownerTypeId == ownerTypeId && entry.memberTypeId == memberTypeId {
                     return entry.concreteTypeId
@@ -1280,8 +2079,8 @@ impl HirModule {
             if base.memberTypeIndex.len() > 0 {
                 let mask = base.memberTypeIndex.len() - 1
                 var slot = (hashTypeMemberKey(ownerTypeId, memberTypeId) as USize) & mask
-                while base.memberTypeIndex.at(slot) != noHirType {
-                    let idx = base.memberTypeIndex.at(slot)
+                while base.memberTypeIndex.at(slot) != indexSentinelU32 {
+                    let idx = base.memberTypeIndex.at(slot) as USize
                     let entry = base.memberTypes.at(idx)
                     if entry.ownerTypeId == ownerTypeId && entry.memberTypeId == memberTypeId {
                         return entry.concreteTypeId
@@ -1298,17 +2097,17 @@ impl HirModule {
         while capacity < minCapacity {
             capacity = capacity * 2
         }
-        var slots = Vec::<USize>.withCapacity(capacity)
+        var slots = Vec::<U32>.withCapacity(capacity)
         for _ in 0..capacity {
-            slots.push(noHirType)
+            slots.push(indexSentinelU32)
         }
         let mask = capacity - 1
         for i in 0..self.typeComparisons.len() {
             let entry = self.typeComparisons.at(i)
             var slot = (hashTypeComparisonKey(entry.typeId, entry.kind) as USize) & mask
             var exists = false
-            while slots.at(slot) != noHirType {
-                let existing = self.typeComparisons.at(slots.at(slot))
+            while slots.at(slot) != indexSentinelU32 {
+                let existing = self.typeComparisons.at(slots.at(slot) as USize)
                 if existing.typeId == entry.typeId && existing.kind == entry.kind {
                     exists = true
                     break
@@ -1316,14 +2115,14 @@ impl HirModule {
                 slot = (slot + 1) & mask
             }
             if !exists {
-                let _ = slots.replaceAt(slot, i)
+                let _ = slots.replaceAt(slot, allocIndexU32(i, "HirModule.typeComparisons"))
             }
         }
         self.typeComparisonIndex = move slots
     }
 
     pub fun addTypeComparison(mut self, entry: HirTypeComparison) {
-        let newIdx = self.typeComparisons.len()
+        let newIdx = allocIndexU32(self.typeComparisons.len(), "HirModule.typeComparisons")
         self.typeComparisons.push(entry)
         if self.typeComparisonIndex.len() == 0 ||
             (self.typeComparisons.len() + 1) * 2 > self.typeComparisonIndex.len() {
@@ -1337,8 +2136,8 @@ impl HirModule {
         }
         let mask = self.typeComparisonIndex.len() - 1
         var slot = (hashTypeComparisonKey(entry.typeId, entry.kind) as USize) & mask
-        while self.typeComparisonIndex.at(slot) != noHirType {
-            let existing = self.typeComparisons.at(self.typeComparisonIndex.at(slot))
+        while self.typeComparisonIndex.at(slot) != indexSentinelU32 {
+            let existing = self.typeComparisons.at(self.typeComparisonIndex.at(slot) as USize)
             if existing.typeId == entry.typeId && existing.kind == entry.kind {
                 return
             }
@@ -1353,8 +2152,8 @@ impl HirModule {
         }
         let mask = self.typeComparisonIndex.len() - 1
         var slot = (hashTypeComparisonKey(typeId, kind) as USize) & mask
-        while self.typeComparisonIndex.at(slot) != noHirType {
-            let entry = self.typeComparisons.at(self.typeComparisonIndex.at(slot))
+        while self.typeComparisonIndex.at(slot) != indexSentinelU32 {
+            let entry = self.typeComparisons.at(self.typeComparisonIndex.at(slot) as USize)
             if entry.typeId == typeId && entry.kind == kind {
                 return entry.fnId
             }
@@ -1363,32 +2162,32 @@ impl HirModule {
         return noHirFn
     }
 
-    pub fun addPattern(mut self, move pattern: HirPattern) -> HirPatternId {
-        let id = self.basePatternCount + self.patterns.len()
-        var stored = move pattern
+    pub fun addPattern(mut self, pattern: HirPattern) -> HirPatternId {
+        let id = allocIndexU32(self.basePatternCount + self.patterns.len(), "HirModule.patterns")
+        var stored = pattern
         stored.id = id
-        self.patterns.push(move stored)
+        self.patterns.push(stored)
         return id
     }
 
-    pub fun addExpr(mut self, move expr: HirExpr) -> HirExprId {
-        let id = self.baseExprCount + self.exprs.len()
-        var stored = move expr
+    pub fun addExpr(mut self, expr: HirExpr) -> HirExprId {
+        let id = allocIndexU32(self.baseExprCount + self.exprs.len(), "HirModule.exprs")
+        var stored = expr
         stored.id = id
-        self.exprs.push(move stored)
+        self.exprs.push(stored)
         return id
     }
 
-    pub fun addBody(mut self, move body: HirBody) -> HirBodyId {
-        let id = self.baseBodyCount + self.bodies.len()
-        var stored = move body
+    pub fun addBody(mut self, body: HirBody) -> HirBodyId {
+        let id = allocIndexU32(self.baseBodyCount + self.bodies.len(), "HirModule.bodies")
+        var stored = body
         stored.id = id
-        self.bodies.push(move stored)
+        self.bodies.push(stored)
         return id
     }
 
     pub fun addFunction(mut self, move func: HirFunction) -> HirFnId {
-        let id = self.baseFnCount + self.functions.len()
+        let id = allocIndexU32(self.baseFnCount + self.functions.len(), "HirModule.functions")
         var stored = move func
         stored.id = id
         self.functions.push(move stored)
@@ -1410,13 +2209,13 @@ impl HirModule {
 
     pub fun decl(self, id: HirDeclId) -> HirDecl from self {
         if self.sharedBase.len() > 0 {
-            return self.sharedBase.at(0).decls.at(id)
+            return self.sharedBase.at(0).decls.at(id as USize)
         }
-        return self.decls.at(id)
+        return self.decls.at(id as USize)
     }
 
     pub fun declMut(mut self, id: HirDeclId) -> mut HirDecl from self {
-        var item = self.decls.atMut(id)
+        var item = self.decls.atMut(id as USize)
         return mut item
     }
 
@@ -1439,25 +2238,27 @@ impl HirModule {
     }
 
     pub fun typeAt(self, id: HirTypeId) -> HirType from self {
-        if id < self.baseTypeCount && self.sharedBase.len() > 0 {
-            return self.sharedBase.at(0).types.at(id)
+        let idx = id as USize
+        if idx < self.baseTypeCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).types.at(idx)
         }
-        return self.types.at(id - self.baseTypeCount)
+        return self.types.at(idx - self.baseTypeCount)
     }
 
     pub fun patternCount(self) -> USize {
         return self.basePatternCount + self.patterns.len()
     }
 
-    pub fun pattern(self, id: HirPatternId) -> HirPattern from self {
-        if id < self.basePatternCount && self.sharedBase.len() > 0 {
-            return self.sharedBase.at(0).patterns.at(id)
+    pub fun pattern(self, id: HirPatternId) -> HirPattern {
+        let idx = id as USize
+        if idx < self.basePatternCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).patterns.at(idx)
         }
-        return self.patterns.at(id - self.basePatternCount)
+        return self.patterns.at(idx - self.basePatternCount)
     }
 
     pub fun patternMut(mut self, id: HirPatternId) -> mut HirPattern from self {
-        var item = self.patterns.atMut(id - self.basePatternCount)
+        var item = self.patterns.atMut((id as USize) - self.basePatternCount)
         return mut item
     }
 
@@ -1465,21 +2266,22 @@ impl HirModule {
         return self.baseExprCount + self.exprs.len()
     }
 
-    pub fun expr(self, id: HirExprId) -> HirExpr from self {
-        if id < self.baseExprCount && self.sharedBase.len() > 0 {
-            return self.sharedBase.at(0).exprs.at(id)
+    pub fun expr(self, id: HirExprId) -> HirExpr {
+        let idx = id as USize
+        if idx < self.baseExprCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).exprs.at(idx)
         }
-        return self.exprs.at(id - self.baseExprCount)
+        return self.exprs.at(idx - self.baseExprCount)
     }
 
     pub fun projectsPackedField(self, id: HirExprId) -> Bool {
         var current = id
         let eCount = self.exprCount()
         let dCount = self.declCount()
-        while current < eCount {
+        while current != noHirExpr && (current as USize) < eCount {
             let expr = self.expr(current)
             if expr.kind == HirExprKind.Field {
-                if expr.declId < dCount &&
+                if (expr.declId as USize) < dCount &&
                     self.decl(expr.declId).layoutKind == HirLayoutKind.Packed {
                     return true
                 }
@@ -1492,7 +2294,7 @@ impl HirModule {
     }
 
     pub fun exprMut(mut self, id: HirExprId) -> mut HirExpr from self {
-        var item = self.exprs.atMut(id - self.baseExprCount)
+        var item = self.exprs.atMut((id as USize) - self.baseExprCount)
         return mut item
     }
 
@@ -1500,11 +2302,12 @@ impl HirModule {
         return self.baseBodyCount + self.bodies.len()
     }
 
-    pub fun body(self, id: HirBodyId) -> HirBody from self {
-        if id < self.baseBodyCount && self.sharedBase.len() > 0 {
-            return self.sharedBase.at(0).bodies.at(id)
+    pub fun body(self, id: HirBodyId) -> HirBody {
+        let idx = id as USize
+        if idx < self.baseBodyCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).bodies.at(idx)
         }
-        return self.bodies.at(id - self.baseBodyCount)
+        return self.bodies.at(idx - self.baseBodyCount)
     }
 
     pub fun functionCount(self) -> USize {
@@ -1515,10 +2318,11 @@ impl HirModule {
         if id == self.activeFnId && self.activeFnBuf.len() > 0 {
             return self.activeFnBuf.at(0)
         }
-        if id < self.baseFnCount && self.sharedBase.len() > 0 {
-            return self.sharedBase.at(0).functions.at(id)
+        let idx = id as USize
+        if idx < self.baseFnCount && self.sharedBase.len() > 0 {
+            return self.sharedBase.at(0).functions.at(idx)
         }
-        return self.functions.at(id - self.baseFnCount)
+        return self.functions.at(idx - self.baseFnCount)
     }
 
     pub fun functionMut(mut self, id: HirFnId) -> mut HirFunction from self {
@@ -1526,13 +2330,13 @@ impl HirModule {
             var active = self.activeFnBuf.atMut(0)
             return mut active
         }
-        var item = self.functions.atMut(id - self.baseFnCount)
+        var item = self.functions.atMut((id as USize) - self.baseFnCount)
         return mut item
     }
 }
 
 fun appendHirCanonicalTypeDepth(hir: HirModule, typeId: HirTypeId, depth: USize, mut out: String) {
-    if depth > 16 || typeId == noHirType || typeId >= hir.typeCount() {
+    if depth > 16 || typeId == noHirType || (typeId as USize) >= hir.typeCount() {
         out.push("?")
         return
     }
@@ -1565,7 +2369,7 @@ fun appendHirCanonicalTypeDepth(hir: HirModule, typeId: HirTypeId, depth: USize,
             if ty.kind == HirTypeKind.DynInterface {
                 out.push("dyn ")
             }
-            if ty.declId < hir.declCount() {
+            if (ty.declId as USize) < hir.declCount() {
                 let decl = hir.decl(ty.declId)
                 if ty.kind == HirTypeKind.Named && decl.builtinRole == HirBuiltinTypeRole.Text &&
                     ty.genericArgs.len() == 0 {
@@ -1673,6 +2477,12 @@ fun appendHirCanonicalTypeDepth(hir: HirModule, typeId: HirTypeId, depth: USize,
 }
 
 pub fun hirCanonicalTypeText(hir: HirModule, typeId: HirTypeId) -> String {
+    if typeId != noHirType && (typeId as USize) < hir.typeKeys.len() {
+        let key = hir.typeKeys.at(typeId as USize)
+        if key != noTypeKey {
+            return String.from(hir.interners.resolveTypeKey(key))
+        }
+    }
     var out = String.withCapacity(32)
     appendHirCanonicalTypeDepth(hir, typeId, 0, mut out)
     return move out
@@ -1824,6 +2634,9 @@ pub struct SemaOptions {
     pub hasQueryTarget: Bool
     pub queryTarget: QueryTarget
     pub queryCandidateLimit: USize
+    /// P10.4: enables releasing ParseArena + SourceArena right after body/const lowering
+    /// for modules without Restored bodies (and after contract checks for contract modules).
+    pub releaseParseArenaEarly: Bool
 }
 
 pub fun defaultSemaOptions() -> SemaOptions {
@@ -1838,6 +2651,7 @@ pub fun defaultSemaOptions() -> SemaOptions {
         hasQueryTarget: false,
         queryTarget: emptyQueryTarget(),
         queryCandidateLimit: 8,
+        releaseParseArenaEarly: false,
     }
 }
 
@@ -1901,12 +2715,20 @@ example hirArenaRoundTrip {
     expect hir.typeAt(i32Ty).primitive == .I32
     expect hir.typeAt(i32Ty).isCopy
 
-    var litExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Literal)
-    litExpr.literal.kind = .Int
-    litExpr.literal.intValue = 42
-    let exprId = hir.addExpr(move litExpr)
+    let litExpr = hir.newExpr(span, i32Ty, .Literal)
+    let exprId = hir.addExpr(litExpr)
+    var cv = emptyHirConstValue()
+    cv.kind = .Int
+    cv.intValue = 42
+    cv.typeId = i32Ty
+    hir.setExprConst(exprId, move cv)
     expect exprId == 0
-    expect hir.expr(exprId).literal.intValue == 42
+    expect hir.exprConst(exprId).intValue == 42
+
+    let key0 = hir.typeKeyOf(i32Ty)
+    expect key0 != noTypeKey
+    expect hir.typeKeyOf(i32Ty) == key0
+    expect hirCanonicalTypeText(hir, i32Ty).view() == "I32"
 
     let combined = mergeHirViewKinds(.Shared, .Guard)
     expect combined == .Guard
@@ -1921,7 +2743,7 @@ example hirIndexedLookups {
     expect hir.typeComparison(1, .Eq) == noHirFn
 
     // Exceed the initial 64-slot table to exercise rehashing while preserving insertion order.
-    var i: USize = 0
+    var i: U32 = 0
     while i < 80 {
         hir.addTypeMember(i, i + 100, i + 1000)
         i += 1

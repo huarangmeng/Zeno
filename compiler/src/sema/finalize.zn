@@ -22,6 +22,7 @@ use zeno.sema.query.fillQueryCaptureFinal
 use zeno.sema.state.{BodyReuse, SemaState}
 use zeno.sema.support.semaError
 use zeno.sema.types.{declOfNamedType, isNeverType}
+use zeno.stableId.fingerprintText
 
 fun encodeBodyFacts(state: SemaState) -> String {
     var facts = String.empty()
@@ -33,7 +34,7 @@ fun encodeBodyFacts(state: SemaState) -> String {
         // cannot be restored against the next declaration-only snapshot.
         var stable = true
         for c in 0..meta.calls.len() {
-            if meta.calls.at(c) >= stableCount {
+            if (meta.calls.at(c) as USize) >= stableCount {
                 stable = false
                 break
             }
@@ -57,11 +58,11 @@ fun resolveFailureHandler(mut state: SemaState, package: ResolvedPackage, path: 
     qualified.push(".")
     qualified.push(path)
     for i in 0..state.hir.functions.len() {
-        let fnItem = state.hir.function(i)
+        let fnItem = state.hir.functions.at(i)
         if fnItem.moduleId >= package.modules.len() ||
             package.modules.at(fnItem.moduleId).packageName.view() != package.rootPackage.view() ||
             (fnItem.qualifiedName.view() != path && fnItem.qualifiedName.view() != qualified.view()) ||
-            fnItem.isMethod || fnItem.symbolId >= package.symbols.len() {
+            fnItem.isMethod || (fnItem.symbolId as USize) >= package.symbols.len() {
             continue
         }
         let span = fnItem.span
@@ -70,7 +71,7 @@ fun resolveFailureHandler(mut state: SemaState, package: ResolvedPackage, path: 
             fnItem.genericParams.len() == 0 && isNeverType(state, fnItem.returnType) &&
             fnItem.params.len() == 1 && fnItem.params.at(0).access == HirAccessMode.Read {
             let decl = declOfNamedType(state, fnItem.params.at(0).typeId)
-            valid = decl < state.hir.decls.len() && state.hir.decl(decl).qualifiedName.view() == payload
+            valid = (decl as USize) < state.hir.decls.len() && state.hir.decl(decl).qualifiedName.view() == payload
         }
         if !valid {
             semaError(mut state, .TypeMismatch,
@@ -85,7 +86,7 @@ fun resolveFailureHandler(mut state: SemaState, package: ResolvedPackage, path: 
                 "effect", span)
             return noHirFn
         }
-        return i
+        return U32.truncate(i as U64)
     }
     var message = String.from("failure handler not found in the root package: ")
     message.push(path)
@@ -152,7 +153,7 @@ fun materializeRestoredEffectViolations(mut state: SemaState, mut package: Resol
             hasAnnotationKind(meta.annotations, .Total) ||
             meta.interfaceDecl != noHirDecl
         if constrained {
-            if materializePendingBodyByFnId(mut state, mut package, fnId) {
+            if materializePendingBodyByFnId(mut state, mut package, U32.truncate(fnId as U64)) {
                 rematerialized = true
             }
         }
@@ -166,14 +167,84 @@ pub struct FinalizedStateSummary {
     pub publicApi: PublicApiSummary
 }
 
+/// P10.4 ParseArena + SourceArena early release helper:
+/// Ensures `meta.bodyHash` and `pc.exprHash` are populated before freeing
+/// AST arenas and raw source buffers for modules without Restored bodies
+/// (and, before `checkContracts`, without `@Requires`/`@Ensures` contracts).
+fun releaseSafeParseArenas(
+    mut state: SemaState,
+    mut package: ResolvedPackage,
+    releaseContractModules: Bool,
+) -> USize {
+    let modCount = package.modules.len()
+    if modCount == 0 {
+        return 0
+    }
+    var keepMask = Vec::<Bool>.withCapacity(modCount)
+    for _ in 0..modCount {
+        keepMask.push(false)
+    }
+    for pi in 0..state.pendingBodies.len() {
+        let p = state.pendingBodies.at(pi)
+        let fnIdx = p.fnId as USize
+        if p.moduleId < modCount && fnIdx < state.bodyReuse.len() &&
+            state.bodyReuse.at(fnIdx) == BodyReuse.Restored {
+            let _ = keepMask.replaceAt(p.moduleId, true)
+        }
+    }
+    if !releaseContractModules {
+        for fi in 0..state.fnMetas.len() {
+            let meta = state.fnMetas.at(fi)
+            if meta.hasBody && !meta.isExample && !meta.isDestroy && meta.moduleId < modCount &&
+                (hasAnnotationKind(meta.annotations, .Requires) ||
+                    hasAnnotationKind(meta.annotations, .Ensures)) {
+                let _ = keepMask.replaceAt(meta.moduleId, true)
+            }
+        }
+    }
+    // Backfill any missing bodyHash / exprHash from AST + sourceText before freeing.
+    for fi in 0..state.fnMetas.len() {
+        let metaRef = state.fnMetas.at(fi)
+        if metaRef.hasBody && metaRef.bodyHash.len() == 0 && metaRef.moduleId < modCount &&
+            !keepMask.at(metaRef.moduleId) {
+            let modRef = package.modules.at(metaRef.moduleId)
+            if modRef.parsed && metaRef.astBlockId < modRef.arena.blocks.len() {
+                let sp = modRef.arena.block(metaRef.astBlockId).span
+                if sp.begin.byte < sp.end.byte && sp.end.byte <= modRef.sourceText.len() {
+                    let slice = modRef.sourceText.view().slice(sp.begin.byte, sp.end.byte)
+                    let digest = fingerprintText(slice)
+                    state.fnMetas.atMut(fi).bodyHash = String.from(digest.view().slice(0, 32))
+                }
+            }
+        }
+    }
+    for ci in 0..state.pendingConsts.len() {
+        let pcRef = state.pendingConsts.at(ci)
+        if pcRef.exprHash.len() == 0 && pcRef.moduleId < modCount && !keepMask.at(pcRef.moduleId) {
+            let modRef = package.modules.at(pcRef.moduleId)
+            if modRef.parsed && pcRef.exprNode < modRef.arena.exprs.len() {
+                let sp = modRef.arena.exprs.at(pcRef.exprNode).span
+                if sp.begin.byte < sp.end.byte && sp.end.byte <= modRef.sourceText.len() {
+                    let slice = modRef.sourceText.view().slice(sp.begin.byte, sp.end.byte)
+                    state.pendingConsts.atMut(ci).exprHash = String.from(slice)
+                }
+            }
+        }
+    }
+    return package.releaseParseArenaForModules(keepMask)
+}
+
 pub fun finalizeState(mut state: SemaState, mut package: ResolvedPackage, options: SemaOptions) -> FinalizedStateSummary {
     if !state.constsLowered {
         let constStart = Instant.now()
         lowerPendingConsts(mut state, mut package)
         state.timings.constNanos = constStart.elapsed().nanos
     }
-    if package.hasEntryFunction && package.entryFunctionSymbol < state.symbolFns.len() {
-        let entryFnId = state.symbolFns.at(package.entryFunctionSymbol)
+    if options.releaseParseArenaEarly && !options.hasQueryTarget {
+        let _ = releaseSafeParseArenas(mut state, mut package, false)
+    }
+    if package.hasEntryFunction && (package.entryFunctionSymbol as USize) < state.symbolFns.len() {
+        let entryFnId = state.symbolFns.at(package.entryFunctionSymbol as USize)
         if entryFnId != noHirFn {
             state.hir.hasEntryFn = true
             state.hir.entryFnId = entryFnId
@@ -181,6 +252,7 @@ pub fun finalizeState(mut state: SemaState, mut package: ResolvedPackage, option
     }
     let monoStart = Instant.now()
     runDemandMonomorphizationAndReachability(mut state, mut package, options)
+    state.monoScratch.release()
     state.timings.monoNanos = monoStart.elapsed().nanos
     var instances: USize = 0
     for i in 0..state.monoFnIds.len() {
@@ -219,6 +291,7 @@ pub fun finalizeState(mut state: SemaState, mut package: ResolvedPackage, option
         if materializeRestoredEffectViolations(mut state, mut package) {
             state.diagnostics.truncate(diagBeforeEffects)
             runDemandMonomorphizationAndReachability(mut state, mut package, options)
+            state.monoScratch.release()
             recordResolvedCallEffects(mut state)
             if state.diagnostics.len() == 0 {
                 recordDropEffects(mut state, mirPanicStrategy, retainMir)
@@ -240,6 +313,12 @@ pub fun finalizeState(mut state: SemaState, mut package: ResolvedPackage, option
     let contractStart = Instant.now()
     checkContracts(mut state, package)
     state.timings.contractNanos = contractStart.elapsed().nanos
+    if options.releaseParseArenaEarly && !options.hasQueryTarget {
+        let _ = releaseSafeParseArenas(mut state, mut package, true)
+    }
+    // P10.2: populate interned TypeKey table once all HIR types are finalized so
+    // unit-plan, query-build, packageBuild, and llvm avoid reformatting type strings.
+    state.hir.precacheTypeKeys()
     let apiStart = Instant.now()
     finalizeExamples(mut state, options)
     var publicApi = emptyPublicApiSummary(package.rootPackage.view())

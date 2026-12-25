@@ -3,15 +3,16 @@
 // ============================================================================
 
 use std.fs.{createDirAll, removeFile, writeText}
+use zeno.arena.{CodegenUnitArena, SsaScratch}
 use zeno.backend.cguCost.{estimateDirtyUnitWorkloads, orderDirtyUnitsByEstimatedCost}
 use zeno.backend.codegenUnits.codegenUnitForHirFn
 use zeno.backend.layoutTable.LayoutTable
 use zeno.diag.{Diagnostic, makeError}
 use zeno.hir.{
-    HirAnnotation, HirBody, HirBodyId, HirDeclKind, HirFnId, HirFunction, HirGenericParam,
+    HirAnnotation, HirBodyId, HirDeclKind, HirFnId, HirFunction, HirGenericParam,
     HirLocalInfo, HirModule, HirParam, HirSourcePath, HirStmt, HirTypeId, HirTypeKind, effectNone,
-    emptyHirExpr, makePrimitiveHirType, noHirBody, noHirDecl, noHirExpr, noHirFn, noHirPattern,
-    noHirType,
+    emptyHirConstValue, makePrimitiveHirType, noHirBody, noHirDecl, noHirExpr, noHirFn,
+    noHirPattern, noHirType,
 }
 use zeno.llvm.state.{
     CanonicalTypeEntry, EmittedFunctionState, LlvmEmitter, SequenceComparison,
@@ -31,7 +32,7 @@ pub fun emitLlvmIr(move hir: HirModule, move mir: MirModule, move options: LlvmE
     var blocks: USize = 0
     for i in 0..mir.functions.len() {
         let fn = mir.functions.at(i)
-        if fn.hirFn >= mir.reachable.len() || mir.reachable.at(fn.hirFn) {
+        if (fn.hirFn as USize) >= mir.reachable.len() || mir.reachable.at(fn.hirFn as USize) {
             blocks += fn.blocks.len()
         }
     }
@@ -74,6 +75,7 @@ pub fun emitLlvmIr(move hir: HirModule, move mir: MirModule, move options: LlvmE
         unitReferencedVtableList: Vec::<USize>.withCapacity(0),
         unitUsesEntryArgs: false,
         staticDeclIds: Vec::<USize>.withCapacity(0),
+        cachedStaticInitTokens: Vec::<String>.withCapacity(0),
         vtableImplIds: Vec::<USize>.withCapacity(0),
         unitMirFunctions: Vec::<Vec<MirFnId>>.withCapacity(0),
         cachedArrayTypeDefs: Vec::<String>.withCapacity(0),
@@ -82,10 +84,10 @@ pub fun emitLlvmIr(move hir: HirModule, move mir: MirModule, move options: LlvmE
         directInlineSkippedFns: Vec::<Bool>.withCapacity(0),
         sharedCanonFn: Vec::<HirFnId>.withCapacity(0),
         sharedSymbolByFn: Vec::<String>.withCapacity(0),
-        dropGlueTypes: Vec::<USize>.withCapacity(16),
+        dropGlueTypes: Vec::<HirTypeId>.withCapacity(16),
         dropGlueSymbols: Vec::<String>.withCapacity(16),
         dropGlueSymbolCache: move dropSymbolCache,
-        unalignedDropTypes: Vec::<USize>.withCapacity(4),
+        unalignedDropTypes: Vec::<HirTypeId>.withCapacity(4),
         unalignedDropSymbols: Vec::<String>.withCapacity(4),
         sequenceComparisons: Vec::<SequenceComparison>.empty(),
         canonicalTypeIds: Vec::<USize>.withCapacity(0),
@@ -95,6 +97,7 @@ pub fun emitLlvmIr(move hir: HirModule, move mir: MirModule, move options: LlvmE
         tempCounter: 0,
         splitCounter: 0,
         state: move placeholderState,
+        ssaScratch: SsaScratch.new(),
     }
     emitter.prepareLayoutTable()
     if !emitter.validateObjectLayouts() {
@@ -127,6 +130,7 @@ pub fun emitLlvmIr(move hir: HirModule, move mir: MirModule, move options: LlvmE
             ir.push("\n")
         }
         ir.push(emitter.functionOut.view())
+        emitter.ssaScratch.release()
         return LlvmEmitResult {
             ir: move ir,
             diagnostics: move emitter.diagnostics,
@@ -134,9 +138,11 @@ pub fun emitLlvmIr(move hir: HirModule, move mir: MirModule, move options: LlvmE
     } else {
         emitter.indexUnitEmitStructures()
         emitter.prepareUnitTypeDefCache()
+        emitter.hir.releaseFunctionExpressions()
         let uid = emitter.options.unitId
         var ir = String.withCapacity(8192)
-        emitSingleUnitToBuffer(mut emitter, uid, mut ir)
+        emitSingleUnitToBuffer(mut emitter, uid, mut ir, true)
+        emitter.ssaScratch.release()
         return LlvmEmitResult {
             ir: move ir,
             diagnostics: move emitter.diagnostics,
@@ -181,6 +187,9 @@ pub fun prepareUnitLlvmSession(
     emitter.indexDefinedExports()
     emitter.indexUnitEmitStructures()
     emitter.prepareUnitTypeDefCache()
+    // P10.4 FunctionArena bulk release: generic sharing & static init tokens are cached,
+    // so HIR expr/pattern/const tables are no longer needed during per-unit emission.
+    emitter.hir.releaseFunctionExpressions()
     return UnitLlvmSession { valid: true, emitter: move emitter }
 }
 
@@ -208,7 +217,7 @@ pub fun emitUnitIntoFile(
     irPath: Text,
     mut irBuf: String,
 ) -> Bool {
-    emitSingleUnitToBuffer(mut session.emitter, uid, mut irBuf)
+    emitSingleUnitToBuffer(mut session.emitter, uid, mut irBuf, true)
     ensureParentDirForPath(irPath)
     var ok = true
     match writeText(irPath, irBuf.view()) {
@@ -284,6 +293,7 @@ fun newUnitLlvmEmitter(
         unitReferencedVtableList: Vec::<USize>.withCapacity(0),
         unitUsesEntryArgs: false,
         staticDeclIds: Vec::<USize>.withCapacity(0),
+        cachedStaticInitTokens: Vec::<String>.withCapacity(0),
         vtableImplIds: Vec::<USize>.withCapacity(0),
         unitMirFunctions: Vec::<Vec<MirFnId>>.withCapacity(0),
         cachedArrayTypeDefs: Vec::<String>.withCapacity(0),
@@ -292,10 +302,10 @@ fun newUnitLlvmEmitter(
         directInlineSkippedFns: Vec::<Bool>.withCapacity(0),
         sharedCanonFn: Vec::<HirFnId>.withCapacity(0),
         sharedSymbolByFn: Vec::<String>.withCapacity(0),
-        dropGlueTypes: Vec::<USize>.withCapacity(16),
+        dropGlueTypes: Vec::<HirTypeId>.withCapacity(16),
         dropGlueSymbols: Vec::<String>.withCapacity(16),
         dropGlueSymbolCache: move dropSymbolCache,
-        unalignedDropTypes: Vec::<USize>.withCapacity(4),
+        unalignedDropTypes: Vec::<HirTypeId>.withCapacity(4),
         unalignedDropSymbols: Vec::<String>.withCapacity(4),
         sequenceComparisons: Vec::<SequenceComparison>.empty(),
         canonicalTypeIds: Vec::<USize>.withCapacity(0),
@@ -305,6 +315,7 @@ fun newUnitLlvmEmitter(
         tempCounter: 0,
         splitCounter: 0,
         state: move placeholderState,
+        ssaScratch: SsaScratch.new(),
     }
 }
 
@@ -312,6 +323,7 @@ fun emitSingleUnitToBuffer(
     mut emitter: LlvmEmitter,
     uid: USize,
     mut outBuf: String,
+    releaseMirBodies: Bool,
 ) {
     emitter.options.unitId = uid
     emitter.headerOut.clear()
@@ -366,6 +378,18 @@ fun emitSingleUnitToBuffer(
         outBuf.push("\n")
     }
     outBuf.push(emitter.functionOut.view())
+    // P10.4 CodegenUnitArena per-unit MIR body release: once unit `uid` has emitted its IR,
+    // free block/statement/payload tables of non-async, non-entry MIR functions owned by `uid`.
+    if releaseMirBodies && uid < emitter.unitMirFunctions.len() {
+        let bucketLen = emitter.unitMirFunctions.at(uid).len()
+        for bi in 0..bucketLen {
+            let mirIdx = emitter.unitMirFunctions.at(uid).at(bi)
+            if mirIdx != emitter.mir.entryFn && (mirIdx as USize) < emitter.mir.functions.len() &&
+                !emitter.mir.functions.at(mirIdx as USize).isAsync {
+                emitter.mir.functionMut(mirIdx).releaseBody()
+            }
+        }
+    }
 }
 
 pub fun emitLlvmUnits(
@@ -387,14 +411,16 @@ pub fun emitLlvmUnits(
     emitter.indexDefinedExports()
     emitter.indexUnitEmitStructures()
     emitter.prepareUnitTypeDefCache()
+    emitter.hir.releaseFunctionExpressions()
 
     var results = Vec::<EmittedCodegenUnit>.withCapacity(dirtyUnitIds.len())
     for idx in 0..dirtyUnitIds.len() {
         let uid = dirtyUnitIds.at(idx)
         var ir = String.withCapacity(8192)
-        emitSingleUnitToBuffer(mut emitter, uid, mut ir)
+        emitSingleUnitToBuffer(mut emitter, uid, mut ir, true)
         results.push(EmittedCodegenUnit { unitId: uid, ir: move ir })
     }
+    emitter.ssaScratch.release()
     return LlvmUnitsEmitResult {
         units: move results,
         diagnostics: move emitter.diagnostics,
@@ -402,7 +428,7 @@ pub fun emitLlvmUnits(
 }
 
 /// Streams each dirty codegen unit directly to `<outputPrefix>.unit<uid>.ll`
-/// using a single reused IR buffer so peak memory stays proportional to one unit.
+/// using a single reused `CodegenUnitArena` IR buffer so peak memory stays proportional to one unit.
 pub fun emitLlvmUnitsToFiles(
     move hir: HirModule,
     move mir: MirModule,
@@ -428,17 +454,18 @@ pub fun emitLlvmUnitsToFiles(
     emitter.indexDefinedExports()
     emitter.indexUnitEmitStructures()
     emitter.prepareUnitTypeDefCache()
+    emitter.hir.releaseFunctionExpressions()
 
-    var irBuf = String.withCapacity(16384)
+    var cguArena = CodegenUnitArena.new(16384)
     for idx in 0..dirtyUnitIds.len() {
         let uid = dirtyUnitIds.at(idx)
-        emitSingleUnitToBuffer(mut emitter, uid, mut irBuf)
+        emitSingleUnitToBuffer(mut emitter, uid, mut cguArena.unitIrBuf, true)
         var irPath = String.from(outputPrefix)
         irPath.push(".unit")
         irPath.pushFormat(uid)
         irPath.push(".ll")
         ensureParentDirForPath(irPath.view())
-        match writeText(irPath.view(), irBuf.view()) {
+        match writeText(irPath.view(), cguArena.unitIrBuf.view()) {
             Ok(_) => {
                 if uid < unitIrPaths.len() {
                     let _ = unitIrPaths.replaceAt(uid, move irPath)
@@ -461,15 +488,18 @@ pub fun emitLlvmUnitsToFiles(
                         let _ = unitIrPaths.replaceAt(j, String.empty())
                     }
                 }
-                irBuf.clear()
+                cguArena.release()
+                emitter.ssaScratch.release()
                 return LlvmUnitFilesResult {
                     unitIrPaths: move unitIrPaths,
                     diagnostics: move emitter.diagnostics,
                 }
             }
         }
-        irBuf.clear()
+        cguArena.resetForNextUnit()
     }
+    cguArena.release()
+    emitter.ssaScratch.release()
     return LlvmUnitFilesResult {
         unitIrPaths: move unitIrPaths,
         diagnostics: move emitter.diagnostics,
@@ -504,8 +534,8 @@ pub fun computePackageLayoutEntries(
     for ti in 0..emitter.hir.types.len() {
         let ty = emitter.hir.types.at(ti)
         if ty.kind == HirTypeKind.Named && ty.genericArgs.len() == 0 &&
-            ty.declId < declToType.len() && declToType.at(ty.declId) == noHirType {
-            let _ = declToType.replaceAt(ty.declId, ti)
+            (ty.declId as USize) < declToType.len() && declToType.at(ty.declId as USize) == noHirType {
+            let _ = declToType.replaceAt(ty.declId as USize, U32.truncate(ti as U64))
         }
     }
     var entries = Vec::<PackageLayoutEntry>.withCapacity(32)
@@ -518,7 +548,7 @@ pub fun computePackageLayoutEntries(
             decl.kind != HirDeclKind.TypeAlias {
             continue
         }
-        if emitter.packageNameOfDecl(di) != packageName {
+        if emitter.packageNameOfDecl(U32.truncate(di as U64)) != packageName {
             continue
         }
         var sizeBytes: U64 = 0
@@ -590,8 +620,10 @@ pub fun emitPackageLlvmIr(
     emitter.indexDefinedExports()
     emitter.indexUnitEmitStructures()
     emitter.prepareUnitTypeDefCache()
+    emitter.hir.releaseFunctionExpressions()
     var ir = String.withCapacity(8192)
-    emitSingleUnitToBuffer(mut emitter, 0, mut ir)
+    emitSingleUnitToBuffer(mut emitter, 0, mut ir, true)
+    emitter.ssaScratch.release()
     let refsEnv = emitter.mirReferencesStdEnv()
     return PackageLlvmEmitResult {
         ir: move ir,
@@ -612,40 +644,29 @@ pub fun buildEmitDemoHir() -> HirModule {
     let _ = hir.addType(makePrimitiveHirType(noHirType, span, .Bool, true, .None))
     let textTy = hir.addType(makePrimitiveHirType(noHirType, span, .Text, true, .None))
 
-    var stringLit = emptyHirExpr(noHirExpr, span, textTy, .Literal)
-    stringLit.literal.kind = .String
-    stringLit.literal.stringValue = String.from("hello")
-    stringLit.literal.typeId = textTy
-    let _ = hir.addExpr(move stringLit)
+    let stringLit = hir.newExpr(span, textTy, .Literal)
+    let stringLitId = hir.addExpr(stringLit)
+    var strVal = emptyHirConstValue()
+    strVal.kind = .String
+    strVal.stringValue = String.from("hello")
+    strVal.typeId = textTy
+    hir.setExprConst(stringLitId, move strVal)
 
-    var literal = emptyHirExpr(noHirExpr, span, i32Ty, .Literal)
-    literal.literal.kind = .Int
-    literal.literal.intValue = 7
-    literal.literal.typeId = i32Ty
-    let literalId = hir.addExpr(move literal)
+    let literal = hir.newExpr(span, i32Ty, .Literal)
+    let literalId = hir.addExpr(literal)
+    var intVal = emptyHirConstValue()
+    intVal.kind = .Int
+    intVal.intValue = 7
+    intVal.typeId = i32Ty
+    hir.setExprConst(literalId, move intVal)
 
-    var returnExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    var returnExpr = hir.newExpr(span, i32Ty, .Return)
     returnExpr.lhs = literalId
-    let returnId = hir.addExpr(move returnExpr)
+    let returnId = hir.addExpr(returnExpr)
 
-    var returnStmt = HirStmt {
-        span: span,
-        kind: .Expr,
-        pattern: noHirPattern,
-        hasTypeAnnotation: false,
-        typeId: i32Ty,
-        expr: returnId,
-        isMutable: false,
-    }
-    var body = HirBody {
-        id: noHirBody,
-        span: span,
-        statements: Vec::<HirStmt>.withCapacity(1),
-        hasTail: false,
-        tailExpr: noHirExpr,
-    }
-    body.statements.push(move returnStmt)
-    let bodyId = hir.addBody(move body)
+    var stmts = Vec::<HirStmt>.withCapacity(1)
+    stmts.push(hir.makeStmt(span, .Expr, noHirPattern, false, i32Ty, returnId, false))
+    let bodyId = hir.addBodyWithStmts(span, stmts, false, noHirExpr)
 
     var func = HirFunction {
         id: noHirFn,
@@ -727,29 +748,23 @@ fun buildAddSsaHir() -> HirModule {
     let span = zeroSpan(0)
     var hir = HirModule.new("demo", "demo.ssa", span)
     let i32Ty = hir.addType(makePrimitiveHirType(noHirType, span, .I32, true, .None))
-    var refA = emptyHirExpr(noHirExpr, span, i32Ty, .Local)
+    var refA = hir.newExpr(span, i32Ty, .Local)
     refA.localId = 0
-    let idA = hir.addExpr(move refA)
-    var refB = emptyHirExpr(noHirExpr, span, i32Ty, .Local)
+    let idA = hir.addExpr(refA)
+    var refB = hir.newExpr(span, i32Ty, .Local)
     refB.localId = 1
-    let idB = hir.addExpr(move refB)
-    var addExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Binary)
+    let idB = hir.addExpr(refB)
+    var addExpr = hir.newExpr(span, i32Ty, .Binary)
     addExpr.binaryOp = .AddWrapping
     addExpr.lhs = idA
     addExpr.rhs = idB
-    let idAdd = hir.addExpr(move addExpr)
-    var retExpr = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    let idAdd = hir.addExpr(addExpr)
+    var retExpr = hir.newExpr(span, i32Ty, .Return)
     retExpr.lhs = idAdd
-    let idRet = hir.addExpr(move retExpr)
-    var body = HirBody {
-        id: noHirBody, span: span, statements: Vec::<HirStmt>.withCapacity(1),
-        hasTail: false, tailExpr: noHirExpr,
-    }
-    body.statements.push(HirStmt {
-        span: span, kind: .Expr, pattern: noHirPattern, hasTypeAnnotation: false,
-        typeId: i32Ty, expr: idRet, isMutable: false,
-    })
-    let bodyId = hir.addBody(move body)
+    let idRet = hir.addExpr(retExpr)
+    var stmts = Vec::<HirStmt>.withCapacity(1)
+    stmts.push(hir.makeStmt(span, .Expr, noHirPattern, false, i32Ty, idRet, false))
+    let bodyId = hir.addBodyWithStmts(span, stmts, false, noHirExpr)
     var func = HirFunction {
         id: noHirFn, span: span, moduleId: 0, symbolId: 0,
         defId: String.from("demo::demo.ssa::fun:add"),
@@ -826,6 +841,7 @@ example emitLlvmStringAndSymbolIndexes {
         unitReferencedVtableList: Vec::<USize>.withCapacity(0),
         unitUsesEntryArgs: false,
         staticDeclIds: Vec::<USize>.withCapacity(0),
+        cachedStaticInitTokens: Vec::<String>.withCapacity(0),
         vtableImplIds: Vec::<USize>.withCapacity(0),
         unitMirFunctions: Vec::<Vec<MirFnId>>.withCapacity(0),
         cachedArrayTypeDefs: Vec::<String>.withCapacity(0),
@@ -834,10 +850,10 @@ example emitLlvmStringAndSymbolIndexes {
         directInlineSkippedFns: Vec::<Bool>.withCapacity(0),
         sharedCanonFn: Vec::<HirFnId>.withCapacity(0),
         sharedSymbolByFn: Vec::<String>.withCapacity(0),
-        dropGlueTypes: Vec::<USize>.withCapacity(0),
+        dropGlueTypes: Vec::<HirTypeId>.withCapacity(0),
         dropGlueSymbols: Vec::<String>.withCapacity(0),
         dropGlueSymbolCache: Vec::<String>.withCapacity(0),
-        unalignedDropTypes: Vec::<USize>.withCapacity(0),
+        unalignedDropTypes: Vec::<HirTypeId>.withCapacity(0),
         unalignedDropSymbols: Vec::<String>.withCapacity(0),
         sequenceComparisons: Vec::<SequenceComparison>.empty(),
         canonicalTypeIds: Vec::<USize>.withCapacity(0),
@@ -847,6 +863,7 @@ example emitLlvmStringAndSymbolIndexes {
         tempCounter: 0,
         splitCounter: 0,
         state: move placeholderState,
+        ssaScratch: SsaScratch.new(),
     }
     emitter.collectStringLiterals()
     expect emitter.strings.len() == 1
@@ -886,34 +903,22 @@ example emitLlvmStringAndSymbolIndexes {
 
 fun makeDemoRetBody(val: I64, i32Ty: HirTypeId, mut h: HirModule) -> HirBodyId {
     let span = zeroSpan(0)
-    var lit = emptyHirExpr(noHirExpr, span, i32Ty, .Literal)
-    lit.literal.kind = .Int
-    lit.literal.intValue = val
-    lit.literal.typeId = i32Ty
-    let litId = h.addExpr(move lit)
-    var ret = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    let lit = h.newExpr(span, i32Ty, .Literal)
+    let litId = h.addExpr(lit)
+    var lv = emptyHirConstValue()
+    lv.kind = .Int
+    lv.intValue = val
+    lv.typeId = i32Ty
+    h.setExprConst(litId, move lv)
+    var ret = h.newExpr(span, i32Ty, .Return)
     ret.lhs = litId
-    let retId = h.addExpr(move ret)
-    var body = HirBody {
-        id: noHirBody,
-        span: span,
-        statements: Vec::<HirStmt>.withCapacity(1),
-        hasTail: false,
-        tailExpr: noHirExpr,
-    }
-    body.statements.push(HirStmt {
-        span: span,
-        kind: .Expr,
-        pattern: noHirPattern,
-        hasTypeAnnotation: false,
-        typeId: i32Ty,
-        expr: retId,
-        isMutable: false,
-    })
-    return h.addBody(move body)
+    let retId = h.addExpr(ret)
+    var stmts = Vec::<HirStmt>.withCapacity(1)
+    stmts.push(h.makeStmt(span, .Expr, noHirPattern, false, i32Ty, retId, false))
+    return h.addBodyWithStmts(span, stmts, false, noHirExpr)
 }
 
-fun addDemoUnitFn(name: Text, bodyId: HirBodyId, i32Ty: HirTypeId, exported: Bool, mut h: HirModule) -> USize {
+fun addDemoUnitFn(name: Text, bodyId: HirBodyId, i32Ty: HirTypeId, exported: Bool, mut h: HirModule) -> HirFnId {
     let span = zeroSpan(0)
     var qn = String.from("demo.")
     qn.push(name)
@@ -968,29 +973,15 @@ fun buildMultiUnitDemoHir() -> HirModule {
     let bodyC = makeDemoRetBody(33, i32Ty, mut hir)
 
     // Function 0: main calls function 1 (helperA)
-    var callA = emptyHirExpr(noHirExpr, span, i32Ty, .Call)
+    var callA = hir.newExpr(span, i32Ty, .Call)
     callA.fnId = 1
-    let callAId = hir.addExpr(move callA)
-    var retMain = emptyHirExpr(noHirExpr, span, i32Ty, .Return)
+    let callAId = hir.addExpr(callA)
+    var retMain = hir.newExpr(span, i32Ty, .Return)
     retMain.lhs = callAId
-    let retMainId = hir.addExpr(move retMain)
-    var mainBody = HirBody {
-        id: noHirBody,
-        span: span,
-        statements: Vec::<HirStmt>.withCapacity(1),
-        hasTail: false,
-        tailExpr: noHirExpr,
-    }
-    mainBody.statements.push(HirStmt {
-        span: span,
-        kind: .Expr,
-        pattern: noHirPattern,
-        hasTypeAnnotation: false,
-        typeId: i32Ty,
-        expr: retMainId,
-        isMutable: false,
-    })
-    let bodyMain = hir.addBody(move mainBody)
+    let retMainId = hir.addExpr(retMain)
+    var mainStmts = Vec::<HirStmt>.withCapacity(1)
+    mainStmts.push(hir.makeStmt(span, .Expr, noHirPattern, false, i32Ty, retMainId, false))
+    let bodyMain = hir.addBodyWithStmts(span, mainStmts, false, noHirExpr)
 
     let mainFn = addDemoUnitFn("main", bodyMain, i32Ty, false, mut hir)
     let _ = addDemoUnitFn("helperA", bodyA, i32Ty, false, mut hir)
@@ -1090,7 +1081,7 @@ example emitLlvmCostScheduledSessionMatchesIndexOrder {
     var buf = String.withCapacity(4096)
     for si in 0..scheduled.len() {
         let uid = scheduled.at(si)
-        emitSingleUnitToBuffer(mut session.emitter, uid, mut buf)
+        emitSingleUnitToBuffer(mut session.emitter, uid, mut buf, true)
         expect buf.view() == baseline.units.at(uid).ir.view()
     }
 }
