@@ -8,6 +8,7 @@
 //! canonical ascending `unit0.o..unitN-1.o` order.
 
 use alloc.shared.Shared
+use core.traits.Ordering
 use std.fs.{createDirAll, removeFile}
 use std.io.eprintln
 use std.path.PathBuf
@@ -23,17 +24,167 @@ use zeno.backend.link.{
     isWindowsTriple, linkCompiledUnitObjects, makeToolchainDiagnostic, persistZln3LinkPlan,
     verifyLinkOutputMatchesForSkip,
 }
-use zeno.cache.store.{canonicalPathOrRaw, packageArtifactDir}
+use zeno.cache.store.{
+    canonicalPathOrRaw, packageArtifactDir, readObjectIrHash, writeObjectIrHash,
+}
 use zeno.cli.options.{CliOptions, appendDiagnostics, ensureParentDirectory}
 use zeno.diag.{Diagnostic, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.emitLlvm.{
-    UnitLlvmSession, emitUnitIntoFile, prepareUnitLlvmSession, scheduleDirtyUnitsForSession,
+    UnitLlvmSession, emitUnitIntoFileHashed, prepareUnitLlvmSession, scheduleDirtyUnitsForSession,
 }
 use zeno.hir.HirModule
 use zeno.manifest.TargetProfile
 use zeno.mir.{LlvmEmitOptions, MirModule}
 use zeno.scheduler.{BoundedQueue, BuildScheduler}
+use zeno.stableId.{fastDigestBytes, hash256ToHex}
+
+/// Per-package multi-unit IR content digests included in `--ir-manifest` / `--emit ir-manifest`.
+pub struct PackageIrManifestEntry {
+    pub packageName: String
+    pub unitIrHashes: Vec<String>
+}
+
+pub fun clonePackageIrManifestEntries(
+    entries: Vec<PackageIrManifestEntry>,
+) -> Vec<PackageIrManifestEntry> {
+    var out = Vec::<PackageIrManifestEntry>.withCapacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        var hashes = Vec::<String>.withCapacity(e.unitIrHashes.len())
+        for j in 0..e.unitIrHashes.len() {
+            hashes.push(String.from(e.unitIrHashes.at(j).view()))
+        }
+        out.push(PackageIrManifestEntry {
+            packageName: String.from(e.packageName.view()),
+            unitIrHashes: move hashes,
+        })
+    }
+    return move out
+}
+
+/// Formats a canonical, path-free multi-unit IR manifest covering every upstream
+/// package unit (sorted by package name + unit ID) and every root unit `0..N-1`,
+/// ending with a top-level `manifest_sha256` digest over all preceding lines.
+pub fun formatIrManifest(
+    rootPackage: Text,
+    triple: Text,
+    release: Bool,
+    separatePackages: Bool,
+    pkgEntries: Vec<PackageIrManifestEntry>,
+    rootUnitIrHashes: Vec<String>,
+) -> String {
+    let pkgCount = pkgEntries.len()
+    var order = Vec::<USize>.withCapacity(pkgCount)
+    for i in 0..pkgCount {
+        order.push(i)
+    }
+    var i: USize = 1
+    while i < pkgCount {
+        var j = i
+        while j > 0 {
+            let leftName = pkgEntries.at(order.at(j)).packageName.view()
+            let rightName = pkgEntries.at(order.at(j - 1)).packageName.view()
+            if leftName.cmp(rightName) != Ordering.Less {
+                break
+            }
+            order.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+
+    var out = String.withCapacity(512 + (pkgCount + rootUnitIrHashes.len()) * 96)
+    out.push("zeno-ir-manifest 1\n")
+    out.push("root ")
+    out.push(rootPackage)
+    out.push("\ntriple ")
+    out.push(triple)
+    out.push("\nmode ")
+    out.push(if release { "release" } else { "dev" })
+    out.push("\nseparate_packages ")
+    out.push(if separatePackages { "true" } else { "false" })
+    out.push("\n")
+    for oi in 0..order.len() {
+        let entry = pkgEntries.at(order.at(oi))
+        let uCount = entry.unitIrHashes.len()
+        for uid in 0..uCount {
+            out.push("pkg ")
+            out.push(entry.packageName.view())
+            out.push(" unit ")
+            out.pushFormat(uid)
+            out.push("/")
+            out.pushFormat(uCount)
+            out.push(" ir_sha256 ")
+            out.push(entry.unitIrHashes.at(uid).view())
+            out.push("\n")
+        }
+    }
+    let rootCount = rootUnitIrHashes.len()
+    for uid in 0..rootCount {
+        out.push("root_unit ")
+        out.pushFormat(uid)
+        out.push("/")
+        out.pushFormat(rootCount)
+        out.push(" ir_sha256 ")
+        out.push(rootUnitIrHashes.at(uid).view())
+        out.push("\n")
+    }
+    let overall = hash256ToHex(fastDigestBytes(out.asBytes()))
+    out.push("manifest_sha256 ")
+    out.push(overall.view())
+    out.push("\n")
+    return move out
+}
+
+pub struct ManifestOnlyEmitOutcome {
+    pub ok: Bool
+    pub llvmEmitNs: U64
+    pub unitIrHashes: Vec<String>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+/// Emits every codegen unit `0..unitCount-1` into a reused `CodegenUnitArena`
+/// buffer and hashes each unit's IR in memory with zero disk I/O and zero Clang work.
+pub fun emitUnitsManifestOnly(
+    move rawSession: UnitLlvmSession,
+    unitCount: USize,
+) -> ManifestOnlyEmitOutcome {
+    var session = move rawSession
+    var hashes = Vec::<String>.withCapacity(unitCount)
+    for _ in 0..unitCount {
+        hashes.push(String.empty())
+    }
+    var cguArena = CodegenUnitArena.new(16384)
+    var llvmNs: U64 = 0
+    for uid in 0..unitCount {
+        let start = Instant.now()
+        var irHash = String.empty()
+        let ok = emitUnitIntoFileHashed(mut session, uid, "", mut cguArena.unitIrBuf, mut irHash)
+        cguArena.resetForNextUnit()
+        llvmNs +%= start.elapsed().nanos
+        if !ok {
+            cguArena.release()
+            session.emitter.ssaScratch.release()
+            return ManifestOnlyEmitOutcome {
+                ok: false,
+                llvmEmitNs: llvmNs,
+                unitIrHashes: move hashes,
+                diagnostics: move session.emitter.diagnostics,
+            }
+        }
+        let _ = hashes.replaceAt(uid, move irHash)
+    }
+    cguArena.release()
+    session.emitter.ssaScratch.release()
+    let diags = move session.emitter.diagnostics
+    return ManifestOnlyEmitOutcome {
+        ok: !hasErrorDiagnostic(diags),
+        llvmEmitNs: llvmNs,
+        unitIrHashes: move hashes,
+        diagnostics: move diags,
+    }
+}
 
 struct PipelineUnitJob {
     unitId: USize
@@ -52,6 +203,7 @@ struct PipelineSharedResults {
 pub struct OverlappedPipelineOutcome {
     pub toolchain: ToolchainResult
     pub llvmEmitNs: U64
+    pub unitIrHashes: Vec<String>
     pub diagnostics: Vec<Diagnostic>
 }
 
@@ -67,6 +219,7 @@ fun failedOverlappedOutcome(move diags: Vec<Diagnostic>, llvmNs: U64) -> Overlap
             cacheBytesWritten: 0,
         },
         llvmEmitNs: llvmNs,
+        unitIrHashes: Vec::<String>.withCapacity(0),
         diagnostics: move diags,
     }
 }
@@ -130,6 +283,7 @@ struct AsyncPipelineOutput {
     emitDiagnostics: Vec<Diagnostic>
     outcomes: Vec<Option<UnitCompileOutcome>>
     measuredMicros: Vec<U64>
+    unitIrHashes: Vec<String>
 }
 
 async fun runProducerConsumerCodegen(
@@ -141,6 +295,7 @@ async fun runProducerConsumerCodegen(
     move cacheDir: String,
     move compileFlags: Vec<String>,
     move tempDir: String,
+    objIndexOffset: USize,
     includeHits: Bool,
     workerCount: USize,
     queueCapacity: USize,
@@ -189,6 +344,10 @@ async fun runProducerConsumerCodegen(
     // blocking pool slot -> deadlock-free!), emitting heaviest dirty units first.
     var llvmEmitNs: U64 = 0
     var emitDiagnostics = Vec::<Diagnostic>.withCapacity(0)
+    var unitIrHashes = Vec::<String>.withCapacity(totalUnits)
+    for _ in 0..totalUnits {
+        unitIrHashes.push(String.empty())
+    }
     match move sessionOpt {
         Some(rawSession) => {
             var session = move rawSession
@@ -202,17 +361,30 @@ async fun runProducerConsumerCodegen(
                 irName.pushFormat(uid)
                 irName.push(".ll")
                 let irPath = pathJoin(tempDir.view(), irName.view())
-                var objName = String.from("unit")
-                objName.pushFormat(uid)
+                var objName = String.from("obj")
+                objName.pushFormat(objIndexOffset + uid)
                 objName.push(".o")
                 let objPath = pathJoin(tempDir.view(), objName.view())
                 let emitStart = Instant.now()
-                let emittedOk = emitUnitIntoFile(mut session, uid, irPath.view(), mut cguArena.unitIrBuf)
+                var irHash = String.empty()
+                let emittedOk = emitUnitIntoFileHashed(
+                    mut session,
+                    uid,
+                    irPath.view(),
+                    mut cguArena.unitIrBuf,
+                    mut irHash,
+                )
                 cguArena.resetForNextUnit()
                 llvmEmitNs +%= emitStart.elapsed().nanos
                 if !emittedOk {
                     aborted.store(true)
                     break
+                }
+                if uid < unitIrHashes.len() {
+                    if cacheDir.len() > 0 && uid < objectKeys.len() {
+                        writeObjectIrHash(cacheDir.view(), objectKeys.at(uid).view(), irHash.view())
+                    }
+                    let _ = unitIrHashes.replaceAt(uid, move irHash)
                 }
                 let pushed = queue.push(PipelineUnitJob {
                     unitId: uid,
@@ -242,8 +414,8 @@ async fun runProducerConsumerCodegen(
                 break
             }
             if uid < hits.len() && hits.at(uid) {
-                var objName = String.from("unit")
-                objName.pushFormat(uid)
+                var objName = String.from("obj")
+                objName.pushFormat(objIndexOffset + uid)
                 objName.push(".o")
                 let objPath = pathJoin(tempDir.view(), objName.view())
                 let pushed = queue.push(PipelineUnitJob {
@@ -292,6 +464,7 @@ async fun runProducerConsumerCodegen(
         emitDiagnostics: move emitDiagnostics,
         outcomes: move finalOutcomes,
         measuredMicros: move finalMicros,
+        unitIrHashes: move unitIrHashes,
     })
 }
 
@@ -303,6 +476,7 @@ pub struct StagedOverlappedUnits {
     pub totalUnits: USize
     pub cacheRead: USize
     pub cacheWrite: USize
+    pub unitIrHashes: Vec<String>
     pub diagnostics: Vec<Diagnostic>
     tempDirGuard: Option<TempDir>
     tempDirPath: String
@@ -324,6 +498,7 @@ fun failedStagedUnits(move diags: Vec<Diagnostic>, llvmNs: U64) -> StagedOverlap
         totalUnits: 0,
         cacheRead: 0,
         cacheWrite: 0,
+        unitIrHashes: Vec::<String>.withCapacity(0),
         diagnostics: move diags,
         tempDirGuard: None,
         tempDirPath: String.empty(),
@@ -373,6 +548,7 @@ pub fun runOverlappedUnitCodegen(
         runtimePath,
         actualOutput.view(),
         options.release,
+        buildRoot,
     )
 
     let canonRootBuild = if buildRoot.len() > 0 { canonicalPathOrRaw(buildRoot) } else { String.empty() }
@@ -456,6 +632,7 @@ pub fun runOverlappedUnitCodegen(
         String.from(buildRoot),
         move compileFlags,
         String.from(tempDir.view()),
+        upstreamCount,
         true,
         workers,
         scheduler.maxQueuedIr,
@@ -517,6 +694,15 @@ pub fun runOverlappedUnitCodegen(
     if dirtyUnitIds.len() > 0 && buildRoot.len() > 0 {
         saveCguCostHistoryMicros(buildRoot, count, prevHistory, pipeOut.measuredMicros)
     }
+    var unitIrHashes = move pipeOut.unitIrHashes
+    for uid in 0..count {
+        if uid < unitIrHashes.len() && unitIrHashes.at(uid).len() == 0 && buildRoot.len() > 0 {
+            let cachedHash = readObjectIrHash(buildRoot, objectKeys.at(uid).view())
+            if cachedHash.len() == 64 {
+                let _ = unitIrHashes.replaceAt(uid, move cachedHash)
+            }
+        }
+    }
 
     return StagedOverlappedUnits {
         ok: true,
@@ -526,6 +712,7 @@ pub fun runOverlappedUnitCodegen(
         totalUnits: count,
         cacheRead: cacheRead,
         cacheWrite: cacheWrite,
+        unitIrHashes: move unitIrHashes,
         diagnostics: move diagnostics,
         tempDirGuard: Some(move temp),
         tempDirPath: move tempDir,
@@ -579,6 +766,7 @@ pub fun finishStagedOverlappedLink(
     return OverlappedPipelineOutcome {
         toolchain: linkRes,
         llvmEmitNs: llvmNs,
+        unitIrHashes: move staged.unitIrHashes,
         diagnostics: move diagnostics,
     }
 }
@@ -627,6 +815,7 @@ pub fun runOverlappedUnitsAndLink(
             runtimePath,
             actualOutput.view(),
             options.release,
+            buildRoot,
         )
         let canonRootBuild = canonicalPathOrRaw(buildRoot)
         var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
@@ -667,6 +856,10 @@ pub fun runOverlappedUnitsAndLink(
                 summary.push(" compile_ns=0 link_ns=0 cache_read=0 cache_write=0")
                 eprintln(summary.view())
             }
+            var cachedHashes = Vec::<String>.withCapacity(count)
+            for uid in 0..count {
+                cachedHashes.push(readObjectIrHash(buildRoot, objectKeys.at(uid).view()))
+            }
             return OverlappedPipelineOutcome {
                 toolchain: ToolchainResult {
                     ok: true,
@@ -678,6 +871,7 @@ pub fun runOverlappedUnitsAndLink(
                     cacheBytesWritten: 0,
                 },
                 llvmEmitNs: 0,
+                unitIrHashes: move cachedHashes,
                 diagnostics: move diagnostics,
             }
         }
@@ -717,11 +911,16 @@ pub fun compilePackageUnitsOverlapped(
     dirtyUnitIds: Vec<USize>,
     hits: Vec<Bool>,
     objectKeys: Vec<String>,
+    manifestOnly: Bool,
 ) -> OverlappedPipelineOutcome {
     var diagnostics = Vec::<Diagnostic>.withCapacity(4)
     let count = objectKeys.len()
     let reusedCount = count - dirtyUnitIds.len()
-    if dirtyUnitIds.len() == 0 {
+    if !manifestOnly && dirtyUnitIds.len() == 0 {
+        var cachedHashes = Vec::<String>.withCapacity(count)
+        for uid in 0..count {
+            cachedHashes.push(readObjectIrHash(pkgStoreDir, objectKeys.at(uid).view()))
+        }
         return OverlappedPipelineOutcome {
             toolchain: ToolchainResult {
                 ok: true,
@@ -733,6 +932,7 @@ pub fun compilePackageUnitsOverlapped(
                 cacheBytesWritten: 0,
             },
             llvmEmitNs: 0,
+            unitIrHashes: move cachedHashes,
             diagnostics: move diagnostics,
         }
     }
@@ -743,6 +943,24 @@ pub fun compilePackageUnitsOverlapped(
     if !session.valid {
         appendDiagnostics(mut diagnostics, session.emitter.diagnostics)
         return failedOverlappedOutcome(move diagnostics, prepNs)
+    }
+    if manifestOnly {
+        let manOut = emitUnitsManifestOnly(move session, count)
+        appendDiagnostics(mut diagnostics, manOut.diagnostics)
+        return OverlappedPipelineOutcome {
+            toolchain: ToolchainResult {
+                ok: manOut.ok && !hasErrorDiagnostic(diagnostics),
+                objectsCompiled: 0,
+                objectsReused: 0,
+                compileNs: 0,
+                linkNs: 0,
+                cacheBytesRead: 0,
+                cacheBytesWritten: 0,
+            },
+            llvmEmitNs: prepNs +% manOut.llvmEmitNs,
+            unitIrHashes: move manOut.unitIrHashes,
+            diagnostics: move diagnostics,
+        }
     }
 
     let tmpBase = pathJoin(packageArtifactDir(pkgStoreDir).view(), "tmp")
@@ -777,8 +995,10 @@ pub fun compilePackageUnitsOverlapped(
         var llvmNs = prepNs
         var cacheWrite: USize = 0
         var measuredMicros = Vec::<U64>.withCapacity(count)
+        var unitIrHashes = Vec::<String>.withCapacity(count)
         for _ in 0..count {
             measuredMicros.push(0)
+            unitIrHashes.push(String.empty())
         }
         let wallStart = Instant.now()
         for si in 0..scheduledOrder.len() {
@@ -792,11 +1012,18 @@ pub fun compilePackageUnitsOverlapped(
             objName.push(".o")
             let objPath = pathJoin(tempDir.view(), objName.view())
             let eStart = Instant.now()
-            let emittedOk = emitUnitIntoFile(mut sess, uid, irPath.view(), mut irBuf)
+            var irHash = String.empty()
+            let emittedOk = emitUnitIntoFileHashed(mut sess, uid, irPath.view(), mut irBuf, mut irHash)
             llvmNs +%= eStart.elapsed().nanos
             if !emittedOk {
                 appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
                 return failedOverlappedOutcome(move diagnostics, llvmNs)
+            }
+            if uid < unitIrHashes.len() {
+                if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
+                    writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
+                }
+                let _ = unitIrHashes.replaceAt(uid, move irHash)
             }
             let out = compileUnitJob(
                 clangPath,
@@ -817,6 +1044,14 @@ pub fun compilePackageUnitsOverlapped(
                 let _ = measuredMicros.replaceAt(uid, out.compileMicros)
             }
         }
+        for uid in 0..count {
+            if unitIrHashes.at(uid).len() == 0 && pkgStoreDir.len() > 0 {
+                let cachedHash = readObjectIrHash(pkgStoreDir, objectKeys.at(uid).view())
+                if cachedHash.len() == 64 {
+                    let _ = unitIrHashes.replaceAt(uid, move cachedHash)
+                }
+            }
+        }
         let wallNs = wallStart.elapsed().nanos
         saveCguCostHistoryMicros(pkgStoreDir, count, prevHistory, measuredMicros)
         return OverlappedPipelineOutcome {
@@ -830,6 +1065,7 @@ pub fun compilePackageUnitsOverlapped(
                 cacheBytesWritten: cacheWrite,
             },
             llvmEmitNs: llvmNs,
+            unitIrHashes: move unitIrHashes,
             diagnostics: move diagnostics,
         }
     }
@@ -852,6 +1088,7 @@ pub fun compilePackageUnitsOverlapped(
         String.from(pkgStoreDir),
         move compileFlags,
         String.from(tempDir.view()),
+        0,
         false,
         workers,
         scheduler.maxQueuedIr,
@@ -895,6 +1132,15 @@ pub fun compilePackageUnitsOverlapped(
             }
         }
     }
+    var unitIrHashes = move pipeOut.unitIrHashes
+    for uid in 0..count {
+        if uid < unitIrHashes.len() && unitIrHashes.at(uid).len() == 0 && pkgStoreDir.len() > 0 {
+            let cachedHash = readObjectIrHash(pkgStoreDir, objectKeys.at(uid).view())
+            if cachedHash.len() == 64 {
+                let _ = unitIrHashes.replaceAt(uid, move cachedHash)
+            }
+        }
+    }
     saveCguCostHistoryMicros(pkgStoreDir, count, prevHistory, pipeOut.measuredMicros)
     return OverlappedPipelineOutcome {
         toolchain: ToolchainResult {
@@ -907,6 +1153,41 @@ pub fun compilePackageUnitsOverlapped(
             cacheBytesWritten: cacheWrite,
         },
         llvmEmitNs: prepNs +% pipeOut.llvmEmitNs,
+        unitIrHashes: move unitIrHashes,
         diagnostics: move diagnostics,
     }
+}
+
+example irManifestFormatIsSortedAndDeterministic {
+    var pkgsA = Vec::<PackageIrManifestEntry>.withCapacity(2)
+    var stdHashes = Vec::<String>.withCapacity(1)
+    stdHashes.push(String.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    var coreHashes = Vec::<String>.withCapacity(1)
+    coreHashes.push(String.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    pkgsA.push(PackageIrManifestEntry { packageName: String.from("std"), unitIrHashes: move stdHashes })
+    pkgsA.push(PackageIrManifestEntry { packageName: String.from("core"), unitIrHashes: move coreHashes })
+
+    var pkgsB = Vec::<PackageIrManifestEntry>.withCapacity(2)
+    var coreHashes2 = Vec::<String>.withCapacity(1)
+    coreHashes2.push(String.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    var stdHashes2 = Vec::<String>.withCapacity(1)
+    stdHashes2.push(String.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    pkgsB.push(PackageIrManifestEntry { packageName: String.from("core"), unitIrHashes: move coreHashes2 })
+    pkgsB.push(PackageIrManifestEntry { packageName: String.from("std"), unitIrHashes: move stdHashes2 })
+
+    var roots = Vec::<String>.withCapacity(2)
+    roots.push(String.from("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"))
+    roots.push(String.from("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"))
+    var roots2 = Vec::<String>.withCapacity(2)
+    roots2.push(String.from("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"))
+    roots2.push(String.from("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"))
+
+    let mA = formatIrManifest("compiler", "aarch64-apple-darwin", true, true, pkgsA, roots)
+    let mB = formatIrManifest("compiler", "aarch64-apple-darwin", true, true, pkgsB, roots2)
+    expect mA.view() == mB.view()
+    expect mA.view().contains("zeno-ir-manifest 1\n")
+    expect mA.view().contains("pkg core unit 0/1 ir_sha256 bbbb")
+    expect mA.view().contains("pkg std unit 0/1 ir_sha256 aaaa")
+    expect mA.view().contains("root_unit 1/2 ir_sha256 dddd")
+    expect mA.view().contains("manifest_sha256 ")
 }

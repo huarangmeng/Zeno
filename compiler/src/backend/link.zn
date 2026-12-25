@@ -243,8 +243,13 @@ pub fun runToolchain(
         if runtimePath.len() > 0 {
             command.arg(runtimePath)
         }
-        if thinLto && triple.contains("linux") {
-            command.arg("-fuse-ld=lld")
+        if thinLto {
+            if triple.contains("darwin") || triple.contains("apple") {
+                command.arg("-Wl,-reproducible")
+            } else if triple.contains("linux") {
+                command.arg("-fuse-ld=lld")
+                command.arg("-Wl,--build-id=none")
+            }
         }
         if profile == TargetProfile.Hosted {
             if isWindowsTriple(triple) {
@@ -304,17 +309,88 @@ pub struct UnitCacheProbeResult {
     pub objectKeys: Vec<String>
 }
 
-/// Builds the exact link flag list shared between `runToolchainUnits`
-/// and pure-Zeno `relinkFromLinkPlan` so their link-plan digests match bit-for-bit.
+/// Resolves `path` to an absolute path by canonicalizing its parent directory
+/// (works identically whether the target file already exists or not), so
+/// `Command.currentDir(tempDir)` links resolve `-o` and runtime artifacts stably.
+pub fun stableAbsoluteLinkPath(path: Text) -> String {
+    if path.len() == 0 {
+        return String.empty()
+    }
+    let pb = PathBuf.from(path)
+    match pb.fileName() {
+        Some(name) => {
+            match pb.parent() {
+                Some(parent) => {
+                    if parent.asText().len() > 0 {
+                        let canonParent = canonicalPathOrRaw(parent.asText())
+                        return pathJoin(canonParent.view(), name)
+                    }
+                }
+                None => {}
+            }
+            let canonCwd = canonicalPathOrRaw(".")
+            return pathJoin(canonCwd.view(), name)
+        }
+        None => return canonicalPathOrRaw(path)
+    }
+}
+
+pub fun resolveLinkCommandBinary(clangPath: Text) -> String {
+    if clangPath.contains("/") || clangPath.contains("\\") {
+        return canonicalPathOrRaw(clangPath)
+    }
+    return String.from(clangPath)
+}
+
+/// Returns the ThinLTO incremental linker cache directory `<canonBuildRoot>/thinlto-cache`
+/// (or empty when `buildRoot` is empty).
+pub fun thinLtoCacheDir(buildRoot: Text) -> String {
+    if buildRoot.len() == 0 {
+        return String.empty()
+    }
+    let canon = canonicalPathOrRaw(buildRoot)
+    return pathJoin(canon.view(), "thinlto-cache")
+}
+
+fun appendThinLtoLinkFlags(mut args: Vec<String>, triple: Text, buildRoot: Text) {
+    if triple.contains("darwin") || triple.contains("apple") {
+        args.push(String.from("-Wl,-reproducible"))
+        if buildRoot.len() > 0 {
+            let cacheDir = thinLtoCacheDir(buildRoot)
+            let _ = createDirAll(cacheDir.view())
+            var flag = String.from("-Wl,-cache_path_lto,")
+            flag.push(cacheDir.view())
+            args.push(move flag)
+        }
+    } else if triple.contains("linux") {
+        args.push(String.from("-fuse-ld=lld"))
+        args.push(String.from("-Wl,--build-id=none"))
+        if buildRoot.len() > 0 {
+            let cacheDir = thinLtoCacheDir(buildRoot)
+            let _ = createDirAll(cacheDir.view())
+            var flag = String.from("-Wl,--thinlto-cache-dir=")
+            flag.push(cacheDir.view())
+            args.push(move flag)
+            args.push(String.from(
+                "-Wl,--thinlto-cache-policy=cache_size_bytes=2g:prune_after=14d:prune_interval=1h",
+            ))
+        }
+    }
+}
+
+/// Builds the exact link flag list shared between `runToolchainUnits`,
+/// `emitPipeline`, and pure-Zeno `relinkFromLinkPlan` so their link-plan digests
+/// match bit-for-bit and Release ThinLTO builds reuse the linker LTO cache.
 pub fun buildDevLinkArgs(
     triple: Text,
     profile: TargetProfile,
     runtimePath: Text,
     actualOutput: Text,
     release: Bool,
+    buildRoot: Text,
 ) -> Vec<String> {
     let thinLto = releaseUsesThinLto(release, triple)
-    var args = Vec::<String>.withCapacity(12)
+    var args = Vec::<String>.withCapacity(16)
     args.push(if release { String.from("-O3") } else { String.from("-O0") })
     if thinLto {
         args.push(String.from("-flto=thin"))
@@ -328,12 +404,12 @@ pub fun buildDevLinkArgs(
         args.push(move targetArg)
     }
     args.push(String.from("-o"))
-    args.push(String.from(actualOutput))
+    args.push(stableAbsoluteLinkPath(actualOutput))
     if runtimePath.len() > 0 {
-        args.push(String.from(runtimePath))
+        args.push(stableAbsoluteLinkPath(runtimePath))
     }
-    if thinLto && triple.contains("linux") {
-        args.push(String.from("-fuse-ld=lld"))
+    if thinLto {
+        appendThinLtoLinkFlags(mut args, triple, buildRoot)
     }
     if profile == TargetProfile.Hosted {
         if isWindowsTriple(triple) {
@@ -729,6 +805,7 @@ async fun compileUnitBatch(
     move objectKeys: Vec<String>,
     move unitIrPaths: Vec<String>,
     move hits: Vec<Bool>,
+    objIndexOffset: USize,
 ) -> Result<Vec<UnitCompileOutcome>, TaskError> {
     let count = objectKeys.len()
     var tasks = Vec::<Option<Task<UnitCompileOutcome>>>.withCapacity(count)
@@ -744,8 +821,8 @@ async fun compileUnitBatch(
             } else {
                 String.empty()
             }
-            var objName = String.from("unit")
-            objName.pushFormat(index)
+            var objName = String.from("obj")
+            objName.pushFormat(objIndexOffset + index)
             objName.push(".o")
             let objCopy = pathJoin(tempDir.view(), objName.view())
             let flagsCopy = compileFlags.clone()
@@ -769,8 +846,8 @@ async fun compileUnitBatch(
             } else {
                 String.empty()
             }
-            var objName = String.from("unit")
-            objName.pushFormat(index)
+            var objName = String.from("obj")
+            objName.pushFormat(objIndexOffset + index)
             objName.push(".o")
             let objCopy = pathJoin(tempDir.view(), objName.view())
             let flagsCopy = compileFlags.clone()
@@ -851,6 +928,7 @@ pub fun runToolchainUnits(
         runtimePath,
         actualOutput.view(),
         options.release,
+        cache,
     )
 
     // Assemble canonical ordered link object list `(storeDir, key64)` once for link-skip
@@ -965,6 +1043,7 @@ pub fun runToolchainUnits(
         move batchKeys,
         unitIrPaths.clone(),
         hits.clone(),
+        upstreamCount,
     ))
     let outcomes: Vec<UnitCompileOutcome> = match move batchResult {
         Ok(inner) => {
@@ -1006,10 +1085,11 @@ pub fun runToolchainUnits(
         diagnostics.push(makeToolchainDiagnostic(firstError.view()))
         return failedToolchainResult()
     }
-    // Restore verified precompiled upstream package objects from each package's build store.
-    var upstreamPaths = Vec::<String>.withCapacity(upstreamCount)
+    // Restore verified precompiled upstream package objects into `tempDir` as `obj0.o..obj<U-1>.o`
+    // and link from `currentDir(tempDir)` with stable relative names `obj0.o..obj<U+N-1>.o`
+    // so ThinLTO linker cache keys never vary with random temp directory names.
     for ui in 0..upstreamCount {
-        var pkgObjName = String.from("pkg")
+        var pkgObjName = String.from("obj")
         pkgObjName.pushFormat(ui)
         pkgObjName.push(".o")
         let pkgObjPath = pathJoin(tempDir.view(), pkgObjName.view())
@@ -1025,20 +1105,16 @@ pub fun runToolchainUnits(
             return failedToolchainResult()
         }
         cacheRead += restoredPkgBytes
-        upstreamPaths.push(move pkgObjPath)
     }
-    var linkCommand = Command.new(clangPath)
-    for ui in 0..upstreamPaths.len() {
-        linkCommand.arg(upstreamPaths.at(ui).view())
-    }
-    var objectIndex: USize = 0
-    while objectIndex < count {
-        var objName = String.from("unit")
-        objName.pushFormat(objectIndex)
+    let linkBin = resolveLinkCommandBinary(clangPath)
+    var linkCommand = Command.new(linkBin.view())
+    linkCommand.currentDir(tempDir.view())
+    let totalObjs = upstreamCount + count
+    for oi in 0..totalObjs {
+        var objName = String.from("obj")
+        objName.pushFormat(oi)
         objName.push(".o")
-        let objPath = pathJoin(tempDir.view(), objName.view())
-        linkCommand.arg(objPath.view())
-        objectIndex += 1
+        linkCommand.arg(objName.view())
     }
     for i in 0..linkArgs.len() {
         linkCommand.arg(linkArgs.at(i).view())
@@ -1128,9 +1204,8 @@ pub fun linkCompiledUnitObjects(
 ) -> ToolchainResult {
     var cacheRead = baseCacheRead
     let upstreamCount = extraUpstreamObjectKeys.len()
-    var upstreamPaths = Vec::<String>.withCapacity(upstreamCount)
     for ui in 0..upstreamCount {
-        var pkgObjName = String.from("pkg")
+        var pkgObjName = String.from("obj")
         pkgObjName.pushFormat(ui)
         pkgObjName.push(".o")
         let pkgObjPath = pathJoin(tempDir, pkgObjName.view())
@@ -1146,20 +1221,16 @@ pub fun linkCompiledUnitObjects(
             return failedToolchainResult()
         }
         cacheRead += restoredPkgBytes
-        upstreamPaths.push(move pkgObjPath)
     }
-    var linkCommand = Command.new(clangPath)
-    for ui in 0..upstreamPaths.len() {
-        linkCommand.arg(upstreamPaths.at(ui).view())
-    }
-    var objectIndex: USize = 0
-    while objectIndex < count {
-        var objName = String.from("unit")
-        objName.pushFormat(objectIndex)
+    let linkBin = resolveLinkCommandBinary(clangPath)
+    var linkCommand = Command.new(linkBin.view())
+    linkCommand.currentDir(tempDir)
+    let totalObjs = upstreamCount + count
+    for oi in 0..totalObjs {
+        var objName = String.from("obj")
+        objName.pushFormat(oi)
         objName.push(".o")
-        let objPath = pathJoin(tempDir, objName.view())
-        linkCommand.arg(objPath.view())
-        objectIndex += 1
+        linkCommand.arg(objName.view())
     }
     for i in 0..linkArgs.len() {
         linkCommand.arg(linkArgs.at(i).view())
@@ -1374,6 +1445,7 @@ pub fun compilePackageUnitsToObjectCache(
         move dirtyKeys,
         move dirtyIrs,
         move dirtyHits,
+        0,
     ))
     let outcomes: Vec<UnitCompileOutcome> = match move batchResult {
         Ok(inner) => {
@@ -1409,4 +1481,64 @@ pub fun compilePackageUnitsToObjectCache(
         cacheBytesRead: 0,
         cacheBytesWritten: cacheWrite,
     }
+}
+
+example thinLtoLinkFlagsIncludeCacheAndReproducible {
+    let darwinArgs = buildDevLinkArgs(
+        "aarch64-apple-darwin",
+        TargetProfile.Hosted,
+        "libzeno-runtime.bc",
+        "out/zeno",
+        true,
+        "",
+    )
+    var hasThin = false
+    var hasRepro = false
+    for i in 0..darwinArgs.len() {
+        let a = darwinArgs.at(i).view()
+        if a == "-flto=thin" {
+            hasThin = true
+        }
+        if a == "-Wl,-reproducible" {
+            hasRepro = true
+        }
+    }
+    expect hasThin && hasRepro
+
+    let linuxArgs = buildDevLinkArgs(
+        "x86_64-unknown-linux-gnu",
+        TargetProfile.Hosted,
+        "libzeno-runtime.bc",
+        "out/zeno",
+        true,
+        "",
+    )
+    var hasLld = false
+    var hasNoBuildId = false
+    for i in 0..linuxArgs.len() {
+        let a = linuxArgs.at(i).view()
+        if a == "-fuse-ld=lld" {
+            hasLld = true
+        }
+        if a == "-Wl,--build-id=none" {
+            hasNoBuildId = true
+        }
+    }
+    expect hasLld && hasNoBuildId
+
+    let winArgs = buildDevLinkArgs(
+        "x86_64-pc-windows-gnu",
+        TargetProfile.Hosted,
+        "libzeno-runtime.a",
+        "out/zeno.exe",
+        true,
+        "",
+    )
+    var winThin = false
+    for i in 0..winArgs.len() {
+        if winArgs.at(i).view() == "-flto=thin" {
+            winThin = true
+        }
+    }
+    expect !winThin
 }

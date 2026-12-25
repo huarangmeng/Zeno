@@ -4,7 +4,8 @@ use std.time.Instant
 use zeno.driver.buildState.{elapsed, printTimingNanos}
 use zeno.driver.packageBuild.PendingUpstreamObjects
 use zeno.backend.emitPipeline.{
-    finishStagedOverlappedLink, runOverlappedUnitCodegen, runOverlappedUnitsAndLink,
+    PackageIrManifestEntry, emitUnitsManifestOnly, finishStagedOverlappedLink, formatIrManifest,
+    runOverlappedUnitCodegen, runOverlappedUnitsAndLink,
 }
 use zeno.backend.link.{
     makeToolchainDiagnostic, requireRuntimeArtifactForLink, resolveClangPath,
@@ -20,6 +21,7 @@ use zeno.lowerMir.{lowerHirSubsetToMirWithCache, lowerHirToMirWithCache}
 use zeno.manifest.{PanicStrategy, zeroSpan}
 use zeno.mir.{MirPrelowerCache, defaultLlvmEmitOptions, defaultMirLowerOptions}
 use zeno.scheduler.BuildScheduler
+use zeno.stableId.{fastDigestBytes, hash256ToHex}
 use zeno.telemetry.CompileTelemetry
 
 fun writeOutputText(path: Text, text: Text, mut diagnostics: Vec<Diagnostic>) -> Bool {
@@ -97,6 +99,28 @@ pub fun compileProduct(
     if emitKind == "llvm-ir" {
         return writeOutputText(output, emitted.ir.view(), mut diagnostics)
     }
+    if emitKind == "ir-manifest" {
+        var rootHashes = Vec::<String>.withCapacity(1)
+        rootHashes.push(hash256ToHex(fastDigestBytes(emitted.ir.asBytes())))
+        let emptyPkgs = Vec::<PackageIrManifestEntry>.withCapacity(0)
+        let manifestText = formatIrManifest(
+            package.rootPackage.view(),
+            package.rootManifest.target.triple.view(),
+            options.release,
+            false,
+            emptyPkgs,
+            rootHashes,
+        )
+        if !writeOutputText(output, manifestText.view(), mut diagnostics) {
+            return false
+        }
+        if options.hasIrManifest && options.irManifestPath.view() != output {
+            if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+                return false
+            }
+        }
+        return true
+    }
     var irPath = String.from(output)
     irPath.push(".ll")
     ensureParentDirectory(irPath.view())
@@ -156,6 +180,22 @@ pub fun compileProduct(
         Ok(_) => {}
         Err(_) => {}
     }
+    if toolRes.ok && !test && options.hasIrManifest {
+        var rootHashes = Vec::<String>.withCapacity(1)
+        rootHashes.push(hash256ToHex(fastDigestBytes(emitted.ir.asBytes())))
+        let emptyPkgs = Vec::<PackageIrManifestEntry>.withCapacity(0)
+        let manifestText = formatIrManifest(
+            package.rootPackage.view(),
+            triple,
+            releaseMode,
+            false,
+            emptyPkgs,
+            rootHashes,
+        )
+        if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+            return false
+        }
+    }
     return toolRes.ok
 }
 
@@ -167,6 +207,7 @@ pub fun compileMultiUnitProduct(
     move preloweredMir: MirPrelowerCache,
     move plan: DevUnitPlan,
     mut pendingUpstream: PendingUpstreamObjects,
+    move cachedPkgManifests: Vec<PackageIrManifestEntry>,
     mut diagnostics: Vec<Diagnostic>,
     mut upstreamDiagnosticFiles: FileTable,
     output: Text,
@@ -231,6 +272,69 @@ pub fun compileMultiUnitProduct(
         sessionOpt = Some(move session)
     }
 
+    var pkgManifests = move cachedPkgManifests
+    if options.emitKind.view() == "ir-manifest" {
+        var rootHashes = Vec::<String>.withCapacity(plan.unitCount)
+        match move sessionOpt {
+            Some(sess) => {
+                let manOut = emitUnitsManifestOnly(move sess, plan.unitCount)
+                telemetry.llvmEmitNs += manOut.llvmEmitNs
+                printTimingNanos(options, "llvm", telemetry.llvmEmitNs)
+                appendDiagnostics(mut diagnostics, manOut.diagnostics)
+                if !manOut.ok || hasErrorDiagnostic(diagnostics) {
+                    if !pendingUpstream.isEmpty() {
+                        var upBytes: USize = 0
+                        let _ = pendingUpstream.waitAll(
+                            mut diagnostics,
+                            mut upstreamDiagnosticFiles,
+                            mut upBytes,
+                            mut pkgManifests,
+                        )
+                    }
+                    return false
+                }
+                rootHashes = move manOut.unitIrHashes
+            }
+            None => {
+                diagnostics.push(makeToolchainDiagnostic("missing LLVM session for ir-manifest"))
+                return false
+            }
+        }
+        if !pendingUpstream.isEmpty() {
+            let waitStart = Instant.now()
+            var upBytes: USize = 0
+            let upOk = pendingUpstream.waitAll(
+                mut diagnostics,
+                mut upstreamDiagnosticFiles,
+                mut upBytes,
+                mut pkgManifests,
+            )
+            telemetry.cacheBytesWritten += upBytes
+            telemetry.packageCompileNs += waitStart.elapsed().nanos
+            elapsed(options, "package-objects-wait", waitStart)
+            if !upOk {
+                return false
+            }
+        }
+        let manifestText = formatIrManifest(
+            package.rootPackage.view(),
+            triple,
+            options.release,
+            plan.separatePackageLink,
+            pkgManifests,
+            rootHashes,
+        )
+        if !writeOutputText(output, manifestText.view(), mut diagnostics) {
+            return false
+        }
+        if options.hasIrManifest && options.irManifestPath.view() != output {
+            if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+                return false
+            }
+        }
+        return true
+    }
+
     let clangPath = resolveClangPath(options)
     let runtimePath = resolveRuntimeArtifact(
         profile,
@@ -241,7 +345,12 @@ pub fun compileMultiUnitProduct(
     if !requireRuntimeArtifactForLink(profile, options.release, triple, runtimePath.view(), mut diagnostics) {
         if !pendingUpstream.isEmpty() {
             var upBytes: USize = 0
-            let _ = pendingUpstream.waitAll(mut diagnostics, mut upstreamDiagnosticFiles, mut upBytes)
+            let _ = pendingUpstream.waitAll(
+                mut diagnostics,
+                mut upstreamDiagnosticFiles,
+                mut upBytes,
+                mut pkgManifests,
+            )
         }
         return false
     }
@@ -269,7 +378,12 @@ pub fun compileMultiUnitProduct(
         if !pendingUpstream.isEmpty() {
             let waitStart = Instant.now()
             var upBytes: USize = 0
-            let upOk = pendingUpstream.waitAll(mut diagnostics, mut upstreamDiagnosticFiles, mut upBytes)
+            let upOk = pendingUpstream.waitAll(
+                mut diagnostics,
+                mut upstreamDiagnosticFiles,
+                mut upBytes,
+                mut pkgManifests,
+            )
             telemetry.cacheBytesWritten += upBytes
             telemetry.packageCompileNs += waitStart.elapsed().nanos
             elapsed(options, "package-objects-wait", waitStart)
@@ -296,7 +410,23 @@ pub fun compileMultiUnitProduct(
         telemetry.linkTimeNs += toolRes.linkNs
         telemetry.cacheBytesRead += toolRes.cacheBytesRead
         telemetry.cacheBytesWritten += toolRes.cacheBytesWritten
-        return toolRes.ok && !hasErrorDiagnostic(diagnostics)
+        if !toolRes.ok || hasErrorDiagnostic(diagnostics) {
+            return false
+        }
+        if options.hasIrManifest {
+            let manifestText = formatIrManifest(
+                package.rootPackage.view(),
+                triple,
+                options.release,
+                plan.separatePackageLink,
+                pkgManifests,
+                pipeRes.unitIrHashes,
+            )
+            if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+                return false
+            }
+        }
+        return true
     }
 
     // Root units are all cache hits: wait for any in-flight upstream package
@@ -304,7 +434,12 @@ pub fun compileMultiUnitProduct(
     if !pendingUpstream.isEmpty() {
         let waitStart = Instant.now()
         var upBytes: USize = 0
-        let upOk = pendingUpstream.waitAll(mut diagnostics, mut upstreamDiagnosticFiles, mut upBytes)
+        let upOk = pendingUpstream.waitAll(
+            mut diagnostics,
+            mut upstreamDiagnosticFiles,
+            mut upBytes,
+            mut pkgManifests,
+        )
         telemetry.cacheBytesWritten += upBytes
         telemetry.packageCompileNs += waitStart.elapsed().nanos
         elapsed(options, "package-objects-wait", waitStart)
@@ -342,5 +477,21 @@ pub fun compileMultiUnitProduct(
     telemetry.linkTimeNs += toolRes.linkNs
     telemetry.cacheBytesRead += toolRes.cacheBytesRead
     telemetry.cacheBytesWritten += toolRes.cacheBytesWritten
-    return toolRes.ok && !hasErrorDiagnostic(diagnostics)
+    if !toolRes.ok || hasErrorDiagnostic(diagnostics) {
+        return false
+    }
+    if options.hasIrManifest {
+        let manifestText = formatIrManifest(
+            package.rootPackage.view(),
+            triple,
+            options.release,
+            plan.separatePackageLink,
+            pkgManifests,
+            pipeRes.unitIrHashes,
+        )
+        if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+            return false
+        }
+    }
+    return true
 }

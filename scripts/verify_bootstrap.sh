@@ -20,11 +20,14 @@
 #     out/bootstrap/libzeno-runtime.a
 #     out/bootstrap/libzeno-runtime.bc
 #
-# 默认使用 -O0 构建以加快本地验证；只有显式 --release 时才使用 -O3 + ThinLTO 构建并发布优化产物。
+# 默认使用 -O0 单模块不动点；传 --release 时走方案 C：
+#   - 多单元并行 ThinLTO (-O3 -flto=thin + 链接期 ThinLTO 缓存 + 可重现链接)
+#   - 跨代跨并发流式多单元 IR 清单不动点（覆盖全部上游包与根包 CGU，零巨型单模块 LTO）
+#   - 可选 --verify-binary / --compare-spec 额外复编 gen3/zeno 并校验最终可执行文件字节一致
 # 用法：
 #   scripts/verify_bootstrap.sh [--seed PATH] [--seed-runtime-dir DIR]
 #                               [--compiler DIR] [--runtime DIR] [--out DIR] [--skip-spec]
-#                               [--release] [--install-seed]
+#                               [--release] [--verify-binary] [--compare-spec] [--install-seed]
 
 set -euo pipefail
 
@@ -45,6 +48,7 @@ SEED_RUNTIME_DIR="${ZENO_SEED_RUNTIME_DIR:-}"
 INSTALL_SEED=0
 RELEASE_MODE=0
 COMPARE_SPEC=0
+VERIFY_BINARY=0
 COMPILER_ARG="compiler"
 RUNTIME_ARG="lib/zeno/runtime"
 OUT_ARG="out/bootstrap"
@@ -98,7 +102,8 @@ usage() {
   --jobs N             规格与回归并发数（默认 min(8, CPU 核数)，亦可用 ZENO_SPEC_JOBS 覆盖）
   --skip-spec          只执行双不动点、零 C++ 校验、运行时测试与编译器自测，跳过 tests/spec 回归
   --compare-spec       在双不动点基础上额外用 zeno3 再跑一遍全量 tests/spec 并做跨代 JSON 字节差分
-  --release            全部阶段使用 --release (-O3 + ThinLTO) 构建，用于发布优化产物或种子（默认 -O0）
+  --verify-binary      在 --release 模式下额外链接 gen3/zeno 并校验 gen2/zeno == gen3/zeno 二进制字节一致
+  --release            走方案 C 多单元并行 ThinLTO (-O3 + 链接期缓存 + 可重现链接) 与跨代跨并发 IR 清单不动点
   --install-seed       验收通过后将无后缀 zeno、libzeno-runtime.a 与 libzeno-runtime.bc 安装到 ~/.zeno/bootstrap/
   -h, --help           显示本帮助
 
@@ -233,6 +238,10 @@ while [[ $# -gt 0 ]]; do
             COMPARE_SPEC=1
             shift
             ;;
+        --verify-binary)
+            VERIFY_BINARY=1
+            shift
+            ;;
         --release)
             RELEASE_MODE=1
             shift
@@ -317,8 +326,19 @@ elif [[ -d "$SEED_RUNTIME_DIR" ]]; then
 fi
 
 ZENO1_BIN="$STAGES_PATH/zeno1"
-ZENO2_BIN="$STAGES_PATH/zeno2"
-ZENO3_BIN="$STAGES_PATH/zeno3"
+if [[ "$RELEASE_MODE" -eq 1 ]]; then
+    mkdir -p "$STAGES_PATH/gen2" "$STAGES_PATH/gen3"
+    ZENO2_BIN="$STAGES_PATH/gen2/zeno"
+    ZENO3_BIN="$STAGES_PATH/gen3/zeno"
+else
+    ZENO2_BIN="$STAGES_PATH/zeno2"
+    ZENO3_BIN="$STAGES_PATH/zeno3"
+fi
+COMP2_MANIFEST="$STAGES_PATH/compiler2.ir-manifest.txt"
+COMP3_MANIFEST="$STAGES_PATH/compiler3.ir-manifest.txt"
+STAGE1_CACHE="$STAGES_PATH/cache1"
+STAGE2_CACHE="$STAGES_PATH/cache2"
+STAGE3_CACHE="$STAGES_PATH/cache3"
 RT0_LL="$STAGES_PATH/runtime0.ll"
 RT0_OBJ="$STAGES_PATH/runtime0.o"
 RT0_DIR="$STAGES_PATH/rt0"
@@ -397,13 +417,16 @@ BOOT_T0="$SECONDS"
 # 1. seed -> zeno1 (优先走原生多单元并发编译与缓存；若种子运行时缺少新符号或未含 .bc，
 #    自动先用 seed 编译当前运行时到 rt0 再链接 zeno1)
 echo "==> [1/6] seed 编译 $COMPILER_ARG -> zeno1"
+rm -rf "$STAGE1_CACHE" "$STAGE2_CACHE" "$STAGE3_CACHE"
 if ! (
     cd "$ROOT"
     if [[ -n "$SEED_RUNTIME_DIR" ]]; then
         ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" \
-            "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} -o "$ZENO1_BIN"
+            "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+            --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
     else
-        "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} -o "$ZENO1_BIN"
+        "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+            --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
     fi
 ); then
     echo "==> [1/6] 种子直接链接未通过，改用 seed 先编译当前运行时再链接 zeno1"
@@ -411,15 +434,20 @@ if ! (
         cd "$ROOT"
         "$SEED_ABS" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$RT0_LL"
         compile_ir_to_archive "$RT0_LL" "$RT0_OBJ" "$RT0_LIB" "$RT0_BC"
-        "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP1_LL"
-        compile_ir_to_bin "$COMP1_LL" "$RT0_LIB" "$RT0_BC" "$ZENO1_BIN"
+        if [[ "$RELEASE_MODE" -eq 1 ]]; then
+            ZENO_RUNTIME_DIR="$RT0_DIR" \
+                "$SEED_ABS" build "$COMPILER_ARG" --release --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
+        else
+            "$SEED_ABS" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP1_LL"
+            compile_ir_to_bin "$COMP1_LL" "$RT0_LIB" "$RT0_BC" "$ZENO1_BIN"
+        fi
     )
 fi
 BOOT_T1="$SECONDS"
 
 # 2. zeno1 -> runtime1.ll -> rt1/{libzeno-runtime.a,libzeno-runtime.bc}
 # zeno1 由外部旧种子构建并链接旧 seed-runtime，这里固定 --jobs 1 避免旧运行时/旧代码生成影响第一代自举，
-# 同时与第 4/5 步 zeno2 默认并行模式做跨并发字节级不动点比对。
+# 同时与第 4/5 步 zeno2 并行模式做跨并发字节级不动点比对。
 echo "==> [2/6] zeno1 编译纯 Zeno 运行时 $RUNTIME_ARG -> runtime1.ll + rt1/libzeno-runtime.{a,bc}"
 (
     cd "$ROOT"
@@ -428,13 +456,38 @@ echo "==> [2/6] zeno1 编译纯 Zeno 运行时 $RUNTIME_ARG -> runtime1.ll + rt1
 )
 BOOT_T2="$SECONDS"
 
-# 3. zeno1 + rt1 -> compiler2.ll -> 零 C++ zeno2 (避免重复前端/MIR/IR)
-echo "==> [3/6] zeno1 链接纯 Zeno 运行时编译 $COMPILER_ARG -> compiler2.ll + zeno2"
-(
-    cd "$ROOT"
-    ZENO_RUNTIME_DIR="$RT1_DIR" "$ZENO1_BIN" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP2_LL"
-    compile_ir_to_bin "$COMP2_LL" "$RT1_LIB" "$RT1_BC" "$ZENO2_BIN"
-)
+STAGE3_JOBS="$SPEC_JOBS"
+if [[ "$STAGE3_JOBS" -lt 2 ]]; then
+    STAGE3_JOBS=2
+elif [[ "$STAGE3_JOBS" -gt 16 ]]; then
+    STAGE3_JOBS=16
+fi
+STAGE5_JOBS=2
+if [[ "$STAGE3_JOBS" -eq 2 ]]; then
+    STAGE5_JOBS=4
+fi
+BUILT_ZENO3=0
+
+# 3. zeno1 + rt1 -> 零 C++ zeno2 (+ IR 不动点基线)
+if [[ "$RELEASE_MODE" -eq 1 ]]; then
+    echo "==> [3/6] zeno1 多单元并行 ThinLTO 编译 $COMPILER_ARG -> gen2/zeno + compiler2.ir-manifest.txt (jobs=$STAGE3_JOBS)"
+    (
+        cd "$ROOT"
+        ZENO_RUNTIME_DIR="$RT1_DIR" "$ZENO1_BIN" build "$COMPILER_ARG" --release \
+            --jobs "$STAGE3_JOBS" \
+            --cache-dir "$STAGE2_CACHE" \
+            --ir-manifest "$COMP2_MANIFEST" \
+            -o "$ZENO2_BIN"
+    )
+    ln -sf "gen2/zeno" "$STAGES_PATH/zeno2"
+else
+    echo "==> [3/6] zeno1 链接纯 Zeno 运行时编译 $COMPILER_ARG -> compiler2.ll + zeno2"
+    (
+        cd "$ROOT"
+        ZENO_RUNTIME_DIR="$RT1_DIR" "$ZENO1_BIN" build "$COMPILER_ARG" --jobs 1 --emit llvm-ir -o "$COMP2_LL"
+        compile_ir_to_bin "$COMP2_LL" "$RT1_LIB" "$RT1_BC" "$ZENO2_BIN"
+    )
+fi
 BOOT_T3="$SECONDS"
 
 # 4. zeno2 -> runtime2.ll -> 立即校验运行时不动点 -> rt2/{libzeno-runtime.a,libzeno-runtime.bc}
@@ -456,29 +509,79 @@ else
 fi
 BOOT_T4="$SECONDS"
 
-# 5. zeno2 + rt2 -> compiler3.ll -> 立即校验编译器不动点 -> 零 C++ zeno3
-echo "==> [5/6] zeno2 链接纯 Zeno 运行时复编 $COMPILER_ARG -> compiler3.ll + zeno3"
-(
-    cd "$ROOT"
-    ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$COMP3_LL"
-    compile_ir_to_bin "$COMP3_LL" "$RT2_LIB" "$RT2_BC" "$ZENO3_BIN"
-)
-COMP2_SHA="$(sha256_file "$COMP2_LL")"
-COMP3_SHA="$(sha256_file "$COMP3_LL")"
-if cmp -s "$COMP2_LL" "$COMP3_LL"; then
-    echo "PASS: 编译器不动点达成 (compiler2.ll == compiler3.ll, sha256=$COMP2_SHA)"
+# 5. zeno2 + rt2 -> 编译器跨代跨并发不动点校验 (+ 可选 zeno3)
+if [[ "$RELEASE_MODE" -eq 1 ]]; then
+    if [[ "$COMPARE_SPEC" -eq 1 || "$VERIFY_BINARY" -eq 1 ]]; then
+        echo "==> [5/6] zeno2 多单元并行 ThinLTO 复编 $COMPILER_ARG -> gen3/zeno + compiler3.ir-manifest.txt (jobs=$STAGE5_JOBS)"
+        (
+            cd "$ROOT"
+            ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build "$COMPILER_ARG" --release \
+                --jobs "$STAGE5_JOBS" \
+                --cache-dir "$STAGE3_CACHE" \
+                --ir-manifest "$COMP3_MANIFEST" \
+                -o "$ZENO3_BIN"
+        )
+        ln -sf "gen3/zeno" "$STAGES_PATH/zeno3"
+        BUILT_ZENO3=1
+    else
+        echo "==> [5/6] zeno2 流式发射多单元 IR 清单验证跨代跨并发不动点 -> compiler3.ir-manifest.txt (jobs=$STAGE5_JOBS)"
+        (
+            cd "$ROOT"
+            ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build "$COMPILER_ARG" --release \
+                --jobs "$STAGE5_JOBS" \
+                --emit ir-manifest \
+                --cache-dir "$STAGE3_CACHE" \
+                -o "$COMP3_MANIFEST"
+        )
+    fi
+    COMP2_SHA="$(sha256_file "$COMP2_MANIFEST")"
+    COMP3_SHA="$(sha256_file "$COMP3_MANIFEST")"
+    if cmp -s "$COMP2_MANIFEST" "$COMP3_MANIFEST"; then
+        echo "PASS: 多单元编译器不动点达成 (compiler2.ir-manifest == compiler3.ir-manifest, jobs $STAGE3_JOBS vs $STAGE5_JOBS, sha256=$COMP2_SHA)"
+    else
+        echo "FAIL: 多单元编译器不动点失败 (compiler2.ir-manifest != compiler3.ir-manifest)" >&2
+        diff -u "$COMP2_MANIFEST" "$COMP3_MANIFEST" >&2 || true
+        exit 1
+    fi
+    if [[ "$BUILT_ZENO3" -eq 1 ]]; then
+        BIN2_SHA="$(sha256_file "$ZENO2_BIN")"
+        BIN3_SHA="$(sha256_file "$ZENO3_BIN")"
+        if cmp -s "$ZENO2_BIN" "$ZENO3_BIN"; then
+            echo "PASS: 可重现二进制不动点达成 (gen2/zeno == gen3/zeno, sha256=$BIN2_SHA)"
+        else
+            echo "FAIL: 可重现二进制不动点失败 (gen2/zeno != gen3/zeno)" >&2
+            echo "  gen2/zeno: $BIN2_SHA" >&2
+            echo "  gen3/zeno: $BIN3_SHA" >&2
+            exit 1
+        fi
+    fi
 else
-    echo "FAIL: 编译器不动点失败 (compiler2.ll != compiler3.ll)" >&2
-    echo "  compiler2.ll: $COMP2_SHA" >&2
-    echo "  compiler3.ll: $COMP3_SHA" >&2
-    exit 1
+    echo "==> [5/6] zeno2 链接纯 Zeno 运行时复编 $COMPILER_ARG -> compiler3.ll + zeno3"
+    (
+        cd "$ROOT"
+        ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$COMP3_LL"
+        compile_ir_to_bin "$COMP3_LL" "$RT2_LIB" "$RT2_BC" "$ZENO3_BIN"
+    )
+    BUILT_ZENO3=1
+    COMP2_SHA="$(sha256_file "$COMP2_LL")"
+    COMP3_SHA="$(sha256_file "$COMP3_LL")"
+    if cmp -s "$COMP2_LL" "$COMP3_LL"; then
+        echo "PASS: 编译器不动点达成 (compiler2.ll == compiler3.ll, sha256=$COMP2_SHA)"
+    else
+        echo "FAIL: 编译器不动点失败 (compiler2.ll != compiler3.ll)" >&2
+        echo "  compiler2.ll: $COMP2_SHA" >&2
+        echo "  compiler3.ll: $COMP3_SHA" >&2
+        exit 1
+    fi
 fi
 BOOT_T5="$SECONDS"
 
 # 6. 零 C++ 链接 + 并行运行运行时/FFI/编译器单测/端到端流水线门禁
 echo "==> [6/6] 零 C++ 依赖、运行时烟雾、FFI、编译器自测与流水线并发门禁"
 check_zero_cpp_linkage "$ZENO2_BIN" "zeno2"
-check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
+if [[ "$BUILT_ZENO3" -eq 1 ]]; then
+    check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
+fi
 
 LOGS_DIR="$STAGES_PATH/logs"
 mkdir -p "$LOGS_DIR"
