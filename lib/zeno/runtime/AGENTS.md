@@ -5,7 +5,11 @@
 ## 分层设计
 
 - **顶层能力模块**：按领域提供分配器、panic/OOM、线程与同步、任务调度、控制台与文件 IO、文件系统、环境变量、子进程、时钟、随机数和信号等接口；对外以 `runtime.<mod>.<name>` 导出稳定 C ABI，并声明接口效果。
-- **平台适配层 `sys/`**：集中封装 POSIX 与 Win32 的系统差异，包括内存映射、文件与进程 API、线程/互斥量/条件变量、路径编码和错误码映射。平台差异在编译期通过 `@Os(...)` 选择，不在运行期探测。
+- **平台门面 `sys/` 与抽象层 `sys/pal/`**：
+  - `sys/<domain>.zn` 是跨平台稳定门面与共享辅助（如 `heap.zn`、`fsCommon.zn`、`procCommon.zn`、`status.zn`、`types.zn`、`util.zn`），每个领域门面只通过两条条件 `@Os(...) use` 选择后端实现，不包含平台分支和项级 `@Os(...)`。
+  - `sys/pal/contract.zn` 以 `pkg interface <Domain>Backend` 静态约定各领域后端必须实现的完整方法集，防止新增平台能力时遗漏某一操作系统。
+  - `sys/pal/posix/`（文件头 `@!Os(Darwin, Linux)`）实现 POSIX 共享逻辑、`cpath.zn` 与 `PosixAbi` 契约（`abiContract.zn` / `abiTypes.zn` / `abi.zn`）；Darwin 与 Linux 的结构体偏移、错误码和系统调用差异集中隔离在 `sys/pal/darwin/abi.zn`（`@!Os(Darwin)`）和 `sys/pal/linux/abi.zn`（`@!Os(Linux)`）。
+  - `sys/pal/windows/`（文件头 `@!Os(Windows)`）实现完整的 Win32 后端与 UTF-16 编码辅助（`wide.zn`），不再在 POSIX/Windows 之间保留跨平台空桩。
 - **共享 ABI 视图**：`sys` 中定义跨语言的结构布局和缓冲区协议，供 `std` 及 C 测试头文件共同引用。
 
 ## 设计原则

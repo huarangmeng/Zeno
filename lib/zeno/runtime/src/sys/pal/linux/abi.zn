@@ -1,0 +1,410 @@
+//! Linux POSIX ABI 差异实现（`PosixAbi` 契约）。
+@!Os(Linux)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, isNull, nullPtr, ptrAdd, ptrAsConst, ptrCast, ptrReadMut, ptrWrite,
+    ptrWriteBytes, textAsPtr,
+}
+
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.SyncDeadline
+use runtime.sys.pal.posix.abiContract.PosixAbi
+use runtime.sys.pal.posix.abiTypes.{PosixIntPair, PosixPollFd, PosixSignalSet, PosixTimespec}
+use runtime.sys.status.{
+    statusAlreadyExists, statusClosed, statusInterrupted, statusInvalidArgument, statusInvalidUtf8,
+    statusNotFound, statusOk, statusOutOfMemory, statusPermissionDenied, statusSystemError,
+    statusWouldBlock,
+}
+use runtime.sys.types.{RuntimeBytes, RuntimeHostBuffer}
+use runtime.sys.util.{copyToHostBuffer, validateUtf8Text, zeroHostBuffer}
+
+const condvarStorageSize: USize = 64
+
+const syncOk: I32 = 0
+const syncResourceUnavailable: I32 = 2
+const syncBusy: I32 = 3
+const syncTimeout: I32 = 4
+const syncNotOwner: I32 = 5
+const syncSystemError: I32 = 6
+
+@Layout(C)
+copy struct SignalWaitTimeout {
+    seconds: I64
+    nanos: I64
+}
+
+@Export("__errno_location")
+trust extern "C" fun cErrnoLocation() -> CPointer<I32>
+
+@Export("pthread_cond_init")
+trust extern "C" fun cPthreadCondInit(cond: CPointer<U8>, attributes: CPointer<U8>) -> I32
+
+@Export("pthread_condattr_init")
+trust extern "C" fun cCondattrInit(attributes: CPointer<U8>) -> I32
+
+@Export("pthread_condattr_setclock")
+trust extern "C" fun cCondattrSetclock(attributes: CPointer<U8>, clock: I32) -> I32
+
+@Export("pthread_condattr_destroy")
+trust extern "C" fun cCondattrDestroy(attributes: CPointer<U8>) -> I32
+
+@Export("pthread_cond_timedwait")
+trust extern "C" fun cPthreadCondTimedwait(
+    cond: CPointer<U8>,
+    mutex: CPointer<U8>,
+    deadline: CPointer<PosixTimespec>,
+) -> I32
+
+@Export("open")
+trust extern "C" fun cOpenLinux(path: CPointer<U8>, flags: I32, mode: I32) -> I32
+
+@Export("fcntl")
+trust extern "C" fun cFcntlLinux(fd: I32, command: I32, argument: I32) -> I32
+
+@Export("fstat")
+trust extern "C" fun cFstatLinux(fd: I32, buffer: CPointer<U8>) -> I32
+
+@Export("sigtimedwait")
+trust extern "C" fun cSigTimedWait(
+    set: CConstPointer<PosixSignalSet>,
+    info: CPointer<U8>,
+    timeout: CConstPointer<SignalWaitTimeout>,
+) -> I32
+
+@Export("poll")
+trust extern "C" fun cPollLinux(fds: CPointer<PosixPollFd>, count: USize, timeout: I32) -> I32
+
+@Export("readlink")
+trust extern "C" fun cEnvReadLink(path: CConstPointer<U8>, buffer: CPointer<U8>, capacity: USize) -> ISize
+
+@Export("realpath")
+trust extern "C" fun cRealpathLinux(path: CPointer<U8>, resolved: CPointer<U8>) -> CPointer<U8>
+
+@Export("renameat2")
+trust extern "C" fun cRenameAt2(
+    oldDirFd: I32,
+    oldPath: CPointer<U8>,
+    newDirFd: I32,
+    newPath: CPointer<U8>,
+    flags: U32,
+) -> I32
+
+@Export("copy_file_range")
+trust extern "C" fun cCopyFileRange(
+    inFd: I32,
+    inOff: CPointer<I64>,
+    outFd: I32,
+    outOff: CPointer<I64>,
+    length: USize,
+    flags: U32,
+) -> ISize
+
+@Export("pipe2")
+trust extern "C" fun cPipe2Linux(fds: CPointer<PosixIntPair>, flags: I32) -> I32
+
+fun currentErrno() -> I32 {
+    return trust {
+        let slot = cErrnoLocation()
+        if isNull::<I32>(slot) {
+            return 0
+        }
+        return ptrReadMut::<I32>(slot)
+    }
+}
+
+fun mapMutexStatus(error: I32) -> I32 {
+    if error == 0 {
+        return syncOk
+    }
+    if error == 16 || error == 11 || error == 35 {
+        return syncBusy
+    }
+    if error == 1 {
+        return syncNotOwner
+    }
+    return syncSystemError
+}
+
+pkg copy struct OsAbi {}
+
+impl PosixAbi for OsAbi {
+    fun errnoLocation() -> CPointer<I32> {
+        return trust { cErrnoLocation() }
+    }
+
+    fun statusFromErrno(error: I32) -> I32 {
+        if error == 11 { // EAGAIN / EWOULDBLOCK
+            return statusWouldBlock
+        }
+        if error == 2 {
+            return statusNotFound
+        }
+        if error == 13 || error == 1 {
+            return statusPermissionDenied
+        }
+        if error == 17 || error == 39 {
+            return statusAlreadyExists
+        }
+        if error == 84 {
+            return statusInvalidUtf8
+        }
+        if error == 4 {
+            return statusInterrupted
+        }
+        if error == 9 {
+            return statusClosed
+        }
+        if error == 12 {
+            return statusOutOfMemory
+        }
+        if error == 22 {
+            return statusInvalidArgument
+        }
+        return statusSystemError
+    }
+
+    fun mmapAnonymousPrivate() -> I32 {
+        return 0x22
+    }
+
+    fun monotonicClockId() -> I32 {
+        return 1
+    }
+
+    fun errorCheckMutexType() -> I32 {
+        return 2
+    }
+
+    fun initCondStorage(storage: CPointer<U8>) -> I32 {
+        return trust {
+            ptrWriteBytes(storage, 0, condvarStorageSize)
+            var attributes: U64 = 0
+            let pointer = ptrCast::<U64, U8>(addressOfMut::<U64>(mut attributes))
+            let init = cCondattrInit(pointer)
+            if init != 0 {
+                if init == 12 || init == 11 || init == 35 {
+                    return syncResourceUnavailable
+                }
+                return syncSystemError
+            }
+            var error = cCondattrSetclock(pointer, 1)
+            if error == 0 {
+                error = cPthreadCondInit(storage, pointer)
+            }
+            let _ = cCondattrDestroy(pointer)
+            if error != 0 {
+                if error == 12 || error == 11 || error == 35 {
+                    return syncResourceUnavailable
+                }
+                return syncSystemError
+            }
+            return syncOk
+        }
+    }
+
+    fun condTimedWait(
+        condvar: CPointer<U8>,
+        mutex: CPointer<U8>,
+        deadline: SyncDeadline,
+    ) -> I32 {
+        var timespec = PosixTimespec { seconds: deadline.first, nanos: deadline.second }
+        let error: I32 = trust {
+            cPthreadCondTimedwait(condvar, mutex, addressOfMut::<PosixTimespec>(mut timespec))
+        }
+        if error == 60 || error == 110 {
+            return syncTimeout
+        }
+        return mapMutexStatus(error)
+    }
+
+    fun openCloexec() -> I32 {
+        return 0x80000
+    }
+
+    fun openCreate() -> I32 {
+        return 0x40
+    }
+
+    fun openTruncate() -> I32 {
+        return 0x200
+    }
+
+    fun openAppend() -> I32 {
+        return 0x400
+    }
+
+    fun openExclusive() -> I32 {
+        return 0x80
+    }
+
+    fun openPrivate(path: CPointer<U8>, flags: I32, mode: I32) -> I32 {
+        return trust { cOpenLinux(path, flags | 0x80000, mode) }
+    }
+
+    fun signalBlock() -> I32 {
+        return 0
+    }
+
+    fun signalSetMask() -> I32 {
+        return 2
+    }
+
+    fun discardWriteSigpipe(set: CConstPointer<PosixSignalSet>, pending: CPointer<PosixSignalSet>) {
+        let _ = pending
+        var timeout = SignalWaitTimeout { seconds: 0, nanos: 0 }
+        trust {
+            let deadline = ptrAsConst::<SignalWaitTimeout>(addressOfMut::<SignalWaitTimeout>(mut timeout))
+            while cSigTimedWait(set, nullPtr::<U8>(), deadline) < 0 && currentErrno() == 4 {}
+        }
+    }
+
+    fun markFdNoSigpipe(fd: I32) -> I32 {
+        var statBuf: Array<U64, 32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let bufPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 32>, U8>(addressOfMut::<Array<U64, 32>>(mut statBuf))
+        }
+        let rc: I32 = trust { cFstatLinux(fd, bufPtr) }
+        if rc != 0 {
+            return 0
+        }
+        let modeSlot: CPointer<U32> = ptrCast::<U8, U32>(ptrAdd::<U8>(bufPtr, 24))
+        let mode = ptrReadMut::<U32>(modeSlot)
+        if (mode & 61440u32) == 32768u32 {
+            return 1
+        }
+        return 0
+    }
+
+    fun pollTimeout(fds: CPointer<PosixPollFd>, count: USize, timeoutMilliseconds: I32) -> I32 {
+        return trust { cPollLinux(fds, count, timeoutMilliseconds) }
+    }
+
+    fun executablePath(outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+        if isNull::<RuntimeHostBuffer>(outPath) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<RuntimeHostBuffer>(outPath, zeroHostBuffer())
+        var capacity: USize = 4096
+        while capacity <= 1048576 {
+            let buffer = allocBytes(capacity)
+            if isNull::<U8>(buffer) {
+                return statusOutOfMemory
+            }
+            let count: ISize = trust {
+                cEnvReadLink(textAsPtr("/proc/self/exe"), buffer, capacity)
+            }
+            if count < 0 {
+                let status = OsAbi.statusFromErrno(currentErrno())
+                freeBytes(buffer)
+                return status
+            }
+            if USize.truncate(count) < capacity {
+                let view = RuntimeBytes { data: ptrAsConst::<U8>(buffer), length: USize.truncate(count) }
+                var status = validateUtf8Text(view)
+                if status == statusOk {
+                    status = copyToHostBuffer(view.data, view.length, outPath)
+                }
+                freeBytes(buffer)
+                return status
+            }
+            freeBytes(buffer)
+            if capacity > 524288 {
+                break
+            }
+            capacity = capacity * 2
+        }
+        return statusSystemError
+    }
+
+    fun realpath(path: CPointer<U8>, resolved: CPointer<U8>) -> CPointer<U8> {
+        return trust { cRealpathLinux(path, resolved) }
+    }
+
+    fun direntNameOffset() -> USize {
+        return 19
+    }
+
+    fun readModeFromStat(buffer: CPointer<U8>) -> U32 {
+        return ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrAdd::<U8>(buffer, 24)))
+    }
+
+    fun readSizeFromStat(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 48)))
+    }
+
+    fun readMtimeFromStat(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 88)))
+    }
+
+    fun statUid(buffer: CPointer<U8>) -> U32 {
+        return ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrAdd::<U8>(buffer, 28)))
+    }
+
+    fun statGid(buffer: CPointer<U8>) -> U32 {
+        return ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrAdd::<U8>(buffer, 32)))
+    }
+
+    fun statNlink(buffer: CPointer<U8>) -> U32 {
+        return U32.truncate(ptrReadMut::<U64>(ptrCast::<U8, U64>(ptrAdd::<U8>(buffer, 16))))
+    }
+
+    fun statAtime(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 72)))
+    }
+
+    fun statCtime(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 104)))
+    }
+
+    fun statBirthTime(buffer: CPointer<U8>) -> I64 {
+        return ptrReadMut::<I64>(ptrCast::<U8, I64>(ptrAdd::<U8>(buffer, 104)))
+    }
+
+    fun renameNoReplaceRaw(fromPath: CPointer<U8>, toPath: CPointer<U8>) -> I32 {
+        return trust { cRenameAt2(-100, fromPath, -100, toPath, 1u32) }
+    }
+
+    fun tryFastCopyFds(srcFd: I32, dstFd: I32) -> I32 {
+        var copiedAny = false
+        while true {
+            let count: ISize = trust {
+                cCopyFileRange(srcFd, nullPtr::<I64>(), dstFd, nullPtr::<I64>(), 1073741824, 0u32)
+            }
+            if count == 0 {
+                return statusOk
+            }
+            if count > 0 {
+                copiedAny = true
+                continue
+            }
+            let error = currentErrno()
+            if error == 4 {
+                continue
+            }
+            if !copiedAny && (error == 18 || error == 38 || error == 22 || error == 95 || error == 9) {
+                return -1
+            }
+            return OsAbi.statusFromErrno(error)
+        }
+        return statusOk
+    }
+
+    fun lockLaunch() {}
+
+    fun unlockLaunch() {}
+
+    fun openPipe(fds: CPointer<PosixIntPair>) -> I32 {
+        return trust { cPipe2Linux(fds, 0x80000) }
+    }
+
+    fun applyCloseOnExec(fd: I32) -> I32 {
+        let _ = fd
+        // pipe2 already set FD_CLOEXEC.
+        return 0
+    }
+
+    fun duplicatePipeEnd(fd: I32) -> I32 {
+        return trust { cFcntlLinux(fd, 1030, 3) } // F_DUPFD_CLOEXEC
+    }
+}

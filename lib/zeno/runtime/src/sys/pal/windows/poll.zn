@@ -1,0 +1,126 @@
+//! Windows 多路就绪等待后端（管道与文件探测，`PollBackend`）。
+@!Os(Windows)
+
+use core.ffi.CPointer
+use core.raw.{addressOfMut, isNull, nullPtr, ptrAdd, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite}
+
+use runtime.sys.error.lastError
+use runtime.sys.pal.contract.PollBackend
+use runtime.sys.status.{statusInvalidArgument, statusOk}
+use runtime.sys.time.{monotonicNanos, sleepNanos}
+use runtime.sys.types.RuntimePollItem
+
+@Export("GetFileType")
+trust extern "C" fun cGetFileType(handle: CPointer<U8>) -> U32
+
+@Export("PeekNamedPipe")
+trust extern "C" fun cPeekNamedPipe(
+    handle: CPointer<U8>,
+    buffer: CPointer<U8>,
+    bufferSize: U32,
+    outRead: CPointer<U32>,
+    outAvailable: CPointer<U32>,
+    outLeft: CPointer<U32>,
+) -> I32
+
+fun windowsHandleReady(handleValue: U64, events: U32) -> U32 {
+    if handleValue == 0 {
+        return 0
+    }
+    let handle = ptrFromAddr::<U8>(handleValue as USize)
+    let fileType: U32 = trust { cGetFileType(handle) }
+    if fileType == 1 || fileType == 2 {
+        // 磁盘文件与字符设备始终可读写。
+        return events
+    }
+    if fileType == 3 {
+        var available: U32 = 0
+        let ok: I32 = trust {
+            cPeekNamedPipe(handle, nullPtr::<U8>(), 0u32, nullPtr::<U32>(),
+                addressOfMut::<U32>(mut available), nullPtr::<U32>())
+        }
+        if ok == 0 {
+            let error = lastError()
+            if error == 109 || error == 232 || error == 233 {
+                return 1u32 | 4u32
+            }
+            return 4u32
+        }
+        if (events & 1u32) != 0 && available > 0 {
+            return 1u32
+        }
+        if (events & 2u32) != 0 {
+            return 2u32
+        }
+        return 0
+    }
+    return 0
+}
+
+pkg copy struct OsPoll {}
+
+impl PollBackend for OsPoll {
+    fun pollHandles(
+        items: CPointer<RuntimePollItem>,
+        count: USize,
+        timeoutNanos: U64,
+        outReady: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outReady) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<USize>(outReady, 0)
+        if count != 0 && isNull::<RuntimePollItem>(items) {
+            return statusInvalidArgument
+        }
+        var start: U64 = 0
+        let startStatus = monotonicNanos(addressOfMut::<U64>(mut start))
+        if startStatus != statusOk {
+            return startStatus
+        }
+        let infinite = timeoutNanos == 18446744073709551615
+        while true {
+            var readyCount: USize = 0
+            var index: USize = 0
+            while index < count {
+                let item = ptrReadMut::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index))
+                var revents: U32 = 0
+                if !isNull::<U8>(item.handle) {
+                    let handleValue = ptrReadMut::<U64>(ptrCast::<U8, U64>(item.handle))
+                    revents = windowsHandleReady(handleValue, item.events)
+                }
+                ptrWrite::<RuntimePollItem>(ptrAdd::<RuntimePollItem>(items, index), RuntimePollItem {
+                    handle: item.handle,
+                    events: item.events,
+                    revents: revents,
+                })
+                if revents != 0 {
+                    readyCount += 1
+                }
+                index += 1
+            }
+            if readyCount != 0 {
+                ptrWrite::<USize>(outReady, readyCount)
+                return statusOk
+            }
+            if !infinite {
+                var now: U64 = 0
+                let nowStatus = monotonicNanos(addressOfMut::<U64>(mut now))
+                if nowStatus != statusOk {
+                    return nowStatus
+                }
+                if now >= start && now - start >= timeoutNanos {
+                    return statusOk
+                }
+                var remaining = timeoutNanos - (now - start)
+                if remaining > 1000000 {
+                    remaining = 1000000
+                }
+                let _ = sleepNanos(remaining)
+            } else {
+                let _ = sleepNanos(1000000)
+            }
+        }
+        return statusOk
+    }
+}

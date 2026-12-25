@@ -1,0 +1,1045 @@
+//! POSIX 进程与流式管道后端（Darwin 与 Linux 共享，`ProcBackend`）。
+@!Os(Darwin, Linux)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, constPtrAdd, isNull, isNullConst, nullConstPtr, nullPtr, ptrAdd, ptrAddr,
+    ptrAsConst, ptrCast, ptrCompareBytes, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut,
+    ptrWrite, textAsPtr,
+}
+
+use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
+use runtime.sys.heap.{allocBytes, allocateCString, freeBytes}
+use runtime.sys.pal.contract.ProcBackend
+use runtime.sys.pal.posix.abi.{
+    applyCloseOnExec, duplicatePipeEnd, lockLaunch, openCloexec, openPipe, unlockLaunch,
+}
+use runtime.sys.pal.posix.abiTypes.PosixIntPair
+use runtime.sys.pal.posix.io.encodePosixHandle
+use runtime.sys.procCommon.{
+    hostOsAbiVersion, procAllocState, procExitCodeOffset, procExitedOffset, procFillExit,
+    procPidOffset, procSignalOffset, procStateReadI32, procStateWriteI32,
+}
+use runtime.sys.status.{
+    statusInterrupted, statusInvalidArgument, statusNotFound, statusOk, statusOutOfMemory,
+    statusPermissionDenied, statusSpawnFailed, statusSystemError, statusWaitFailed,
+    statusWouldBlock,
+}
+use runtime.sys.time.{monotonicNanos, sleepNanos}
+use runtime.sys.types.{RuntimeBytes, RuntimeProcCommand, RuntimeProcEnvEntry, RuntimeProcExit}
+use runtime.sys.util.{cStringLength, containsByte}
+
+const maxUsize: USize = 18446744073709551615
+
+// 共享进程 API
+
+@Export("exit")
+trust extern "C" fun cExit(code: I32) -> Never
+
+@Export("_exit")
+trust extern "C" fun cExitImmediate(code: I32)
+
+copy struct PosixPipePair {
+    readFd: I32
+    writeFd: I32
+}
+
+copy struct PosixPointerArray {
+    values: CPointer<CPointer<U8>>
+    storage: CPointer<U8>
+}
+
+@Export("close")
+trust extern "C" fun cPosixClose(fd: I32) -> I32
+
+@Export("read")
+trust extern "C" fun cPosixRead(fd: I32, buffer: CPointer<U8>, count: USize) -> ISize
+
+@Export("write")
+trust extern "C" fun cPosixWrite(fd: I32, buffer: CConstPointer<U8>, count: USize) -> ISize
+
+@Export("fork")
+trust extern "C" fun cPosixFork() -> I32
+
+@Export("dup2")
+trust extern "C" fun cPosixDup2(oldFd: I32, newFd: I32) -> I32
+
+@Export("chdir")
+trust extern "C" fun cPosixChdir(path: CPointer<U8>) -> I32
+
+@Export("execve")
+trust extern "C" fun cPosixExecve(
+    path: CPointer<U8>,
+    argv: CPointer<CPointer<U8>>,
+    envp: CPointer<CPointer<U8>>,
+) -> I32
+
+@Export("waitpid")
+trust extern "C" fun cPosixWaitpid(pid: I32, status: CPointer<I32>, options: I32) -> I32
+
+@Export("kill")
+trust extern "C" fun cPosixKill(pid: I32, signal: I32) -> I32
+
+@Export("getenv")
+trust extern "C" fun cPosixGetenv(name: CConstPointer<U8>) -> CConstPointer<U8>
+
+@Export("environ")
+trust extern "C" fun cPosixEnviron() -> CPointer<CPointer<U8>>
+
+const posixSigKill: I32 = 9
+
+const posixDefaultPathLength: USize = 13
+
+fun spawnStatusFromError(error: I32) -> I32 {
+    if error == 2 || error == 20 {
+        return statusNotFound
+    }
+    if error == 13 || error == 1 {
+        return statusPermissionDenied
+    }
+    return statusSpawnFailed
+}
+
+fun posixZeroPipe() -> PosixPipePair {
+    return PosixPipePair { readFd: -1, writeFd: -1 }
+}
+
+fun posixClosePipe(pipe: PosixPipePair) {
+    if pipe.readFd >= 0 {
+        let _ = trust { cPosixClose(pipe.readFd) }
+    }
+    if pipe.writeFd >= 0 {
+        let _ = trust { cPosixClose(pipe.writeFd) }
+    }
+}
+
+fun posixClosePipeRead(mut pipe: PosixPipePair) {
+    if pipe.readFd >= 0 {
+        let _ = trust { cPosixClose(pipe.readFd) }
+        pipe.readFd = -1
+    }
+}
+
+fun posixClosePipeWrite(mut pipe: PosixPipePair) {
+    if pipe.writeFd >= 0 {
+        let _ = trust { cPosixClose(pipe.writeFd) }
+        pipe.writeFd = -1
+    }
+}
+
+fun posixPreparePipeEnd(mut fd: I32) -> I32 {
+    while true {
+        // A closed standard stream lets pipe() allocate 0, 1, or 2.
+        // Keep internal pipe ends away from the child's dup2 destinations.
+        if fd < 3 {
+            let copyFd = duplicatePipeEnd(fd)
+            if copyFd >= 0 {
+                let _ = trust { cPosixClose(fd) }
+                fd = copyFd
+                return statusOk
+            }
+        } else if applyCloseOnExec(fd) == 0 {
+            return statusOk
+        }
+        let error = lastError()
+        if isInterruptedError(error) {
+            continue
+        }
+        return statusFromError(error)
+    }
+    return statusOk
+}
+
+fun posixCreateCloexecPipe(outPipe: CPointer<PosixPipePair>) -> I32 {
+    ptrWrite::<PosixPipePair>(outPipe, posixZeroPipe())
+    var fds = PosixIntPair { first: -1, second: -1 }
+    let fdsPtr = addressOfMut::<PosixIntPair>(mut fds)
+    let rc = openPipe(fdsPtr)
+    if rc != 0 {
+        return statusFromError(lastError())
+    }
+    let values = ptrReadMut::<PosixIntPair>(fdsPtr)
+    var readFd = values.first
+    var writeFd = values.second
+    let firstStatus = posixPreparePipeEnd(mut readFd)
+    if firstStatus != statusOk {
+        posixClosePipe(PosixPipePair { readFd: readFd, writeFd: writeFd })
+        return firstStatus
+    }
+    let secondStatus = posixPreparePipeEnd(mut writeFd)
+    if secondStatus != statusOk {
+        posixClosePipe(PosixPipePair { readFd: readFd, writeFd: writeFd })
+        return secondStatus
+    }
+    ptrWrite::<PosixPipePair>(outPipe, PosixPipePair { readFd: readFd, writeFd: writeFd })
+    return statusOk
+}
+
+fun posixFailChildExec(errorFd: I32, error: I32) {
+    var value: I32 = 0
+    let valueSlot = addressOfMut::<I32>(mut value)
+    ptrWrite::<I32>(valueSlot, error)
+    let valuePtr = ptrFromAddr::<U8>(ptrAddr::<I32>(valueSlot))
+    var offset: USize = 0
+    while offset < 4 {
+        let count: ISize = trust {
+            cPosixWrite(errorFd, constPtrAdd::<U8>(ptrAsConst::<U8>(valuePtr), offset), 4 - offset)
+        }
+        if count < 0 {
+            if isInterruptedError(lastError()) {
+                continue
+            }
+            break
+        }
+        if count == 0 {
+            break
+        }
+        offset += USize.truncate(count)
+    }
+    OsProc.exitImmediate(127)
+}
+
+fun posixBuildArgv(
+    argv0: CPointer<U8>,
+    args: CConstPointer<RuntimeBytes>,
+    argCount: USize,
+    mut out: PosixPointerArray,
+) -> I32 {
+    out.values = nullPtr::<CPointer<U8>>()
+    out.storage = nullPtr::<U8>()
+    if argCount > maxUsize - 2 {
+        return statusOutOfMemory
+    }
+    let slotCount = argCount + 2
+    if slotCount > maxUsize / 8 {
+        return statusOutOfMemory
+    }
+    var storageSize: USize = 0
+    var index: USize = 0
+    while index < argCount {
+        let arg = ptrRead::<RuntimeBytes>(constPtrAdd::<RuntimeBytes>(args, index))
+        if arg.length == maxUsize || storageSize > maxUsize - (arg.length + 1) {
+            return statusOutOfMemory
+        }
+        storageSize += arg.length + 1
+        index += 1
+    }
+    let rawValues = allocBytes(slotCount * 8)
+    if isNull::<U8>(rawValues) {
+        return statusOutOfMemory
+    }
+    let values = ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(rawValues))
+    var storage: CPointer<U8> = nullPtr::<U8>()
+    if storageSize != 0 {
+        storage = allocBytes(storageSize)
+        if isNull::<U8>(storage) {
+            freeBytes(rawValues)
+            return statusOutOfMemory
+        }
+    }
+    ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, 0), argv0)
+    var offset: USize = 0
+    index = 0
+    while index < argCount {
+        let arg = ptrRead::<RuntimeBytes>(constPtrAdd::<RuntimeBytes>(args, index))
+        if arg.length != 0 {
+            ptrCopyNonOverlapping::<U8>(arg.data, ptrAdd::<U8>(storage, offset), arg.length)
+        }
+        ptrWrite::<U8>(ptrAdd::<U8>(storage, offset + arg.length), 0)
+        let argPtr = ptrAdd::<U8>(storage, offset)
+        ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, index + 1), argPtr)
+        offset += arg.length + 1
+        index += 1
+    }
+    ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, argCount + 1), nullPtr::<U8>())
+    out.values = values
+    out.storage = storage
+    return statusOk
+}
+
+fun posixLookupEnviron() -> CPointer<CPointer<U8>> {
+    let symbolPointer = cPosixEnviron as CPointer<U8>
+    let slot: CPointer<CPointer<U8>> = ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(symbolPointer))
+    let rawPointer: CPointer<U8> = ptrReadMut::<CPointer<U8>>(slot)
+    return ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(rawPointer))
+}
+
+fun posixOverrideKeyEqual(left: RuntimeBytes, right: RuntimeBytes) -> Bool {
+    if left.length != right.length {
+        return false
+    }
+    if left.length == 0 {
+        return true
+    }
+    return ptrCompareBytes(left.data, right.data, left.length) == 0
+}
+
+fun posixOverrideIsShadowed(
+    overrides: CConstPointer<RuntimeProcEnvEntry>,
+    count: USize,
+    index: USize,
+) -> Bool {
+    let entry = ptrRead::<RuntimeProcEnvEntry>(constPtrAdd::<RuntimeProcEnvEntry>(overrides, index))
+    var later = index + 1
+    while later < count {
+        let other = ptrRead::<RuntimeProcEnvEntry>(constPtrAdd::<RuntimeProcEnvEntry>(overrides, later))
+        if posixOverrideKeyEqual(entry.key, other.key) {
+            return true
+        }
+        later += 1
+    }
+    return false
+}
+
+fun posixEnvironmentEntryMatchesKey(entry: CConstPointer<U8>, key: RuntimeBytes) -> Bool {
+    var length: USize = 0
+    while true {
+        let byte = ptrRead::<U8>(constPtrAdd::<U8>(entry, length))
+        if byte == 0 || byte == 61 {
+            break
+        }
+        length += 1
+    }
+    if length != key.length {
+        return false
+    }
+    if key.length == 0 {
+        return true
+    }
+    return ptrCompareBytes(entry, key.data, key.length) == 0
+}
+
+fun posixBuildEnvironmentWithOverrides(
+    overrides: CConstPointer<RuntimeProcEnvEntry>,
+    overrideCount: USize,
+    mut out: PosixPointerArray,
+) -> I32 {
+    out.values = nullPtr::<CPointer<U8>>()
+    out.storage = nullPtr::<U8>()
+    var uniqueOverrides: USize = 0
+    var index: USize = 0
+    while index < overrideCount {
+        if !posixOverrideIsShadowed(overrides, overrideCount, index) {
+            uniqueOverrides += 1
+        }
+        index += 1
+    }
+    let environ = posixLookupEnviron()
+    var inheritedCount: USize = 0
+    if !isNull::<CPointer<U8>>(environ) {
+        var entryIndex: USize = 0
+        while true {
+            let entryPtr: CPointer<U8> = ptrReadMut::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(environ, entryIndex))
+            if isNull::<U8>(entryPtr) {
+                break
+            }
+            var overridden = false
+            var overrideIndex: USize = 0
+            while overrideIndex < overrideCount {
+                let overrideEntry = ptrRead::<RuntimeProcEnvEntry>(constPtrAdd::<RuntimeProcEnvEntry>(overrides, overrideIndex))
+                if posixEnvironmentEntryMatchesKey(ptrAsConst::<U8>(entryPtr), overrideEntry.key) {
+                    overridden = true
+                    break
+                }
+                overrideIndex += 1
+            }
+            if !overridden {
+                inheritedCount += 1
+            }
+            entryIndex += 1
+        }
+    }
+    if inheritedCount > maxUsize - uniqueOverrides {
+        return statusOutOfMemory
+    }
+    let entryCount = inheritedCount + uniqueOverrides
+    if entryCount >= maxUsize / 8 {
+        return statusOutOfMemory
+    }
+    var storageSize: USize = 0
+    index = 0
+    while index < overrideCount {
+        if !posixOverrideIsShadowed(overrides, overrideCount, index) {
+            let entry = ptrRead::<RuntimeProcEnvEntry>(constPtrAdd::<RuntimeProcEnvEntry>(overrides, index))
+            let keyLength = entry.key.length
+            let valueLength = entry.value.length
+            if keyLength >= maxUsize || valueLength >= maxUsize {
+                return statusOutOfMemory
+            }
+            if keyLength + 1 > maxUsize - valueLength {
+                return statusOutOfMemory
+            }
+            let entrySize = keyLength + 1 + valueLength + 1
+            if entrySize < keyLength || storageSize > maxUsize - entrySize {
+                return statusOutOfMemory
+            }
+            storageSize += entrySize
+        }
+        index += 1
+    }
+    let rawValues = allocBytes((entryCount + 1) * 8)
+    if isNull::<U8>(rawValues) {
+        return statusOutOfMemory
+    }
+    let values = ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(rawValues))
+    var storage: CPointer<U8> = nullPtr::<U8>()
+    if storageSize != 0 {
+        storage = allocBytes(storageSize)
+        if isNull::<U8>(storage) {
+            freeBytes(rawValues)
+            return statusOutOfMemory
+        }
+    }
+    var outputIndex: USize = 0
+    if !isNull::<CPointer<U8>>(environ) {
+        var entryIndex: USize = 0
+        while true {
+            let entryPtr: CPointer<U8> = ptrReadMut::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(environ, entryIndex))
+            if isNull::<U8>(entryPtr) {
+                break
+            }
+            var overridden = false
+            var overrideIndex: USize = 0
+            while overrideIndex < overrideCount {
+                let overrideEntry = ptrRead::<RuntimeProcEnvEntry>(constPtrAdd::<RuntimeProcEnvEntry>(overrides, overrideIndex))
+                if posixEnvironmentEntryMatchesKey(ptrAsConst::<U8>(entryPtr), overrideEntry.key) {
+                    overridden = true
+                    break
+                }
+                overrideIndex += 1
+            }
+            if !overridden {
+                ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, outputIndex), entryPtr)
+                outputIndex += 1
+            }
+            entryIndex += 1
+        }
+    }
+    var offset: USize = 0
+    index = 0
+    while index < overrideCount {
+        if !posixOverrideIsShadowed(overrides, overrideCount, index) {
+            let entry = ptrRead::<RuntimeProcEnvEntry>(constPtrAdd::<RuntimeProcEnvEntry>(overrides, index))
+            let start = ptrAdd::<U8>(storage, offset)
+            if entry.key.length != 0 {
+                ptrCopyNonOverlapping::<U8>(entry.key.data, start, entry.key.length)
+            }
+            var cursor = offset + entry.key.length
+            ptrWrite::<U8>(ptrAdd::<U8>(storage, cursor), 61)
+            cursor += 1
+            if entry.value.length != 0 {
+                ptrCopyNonOverlapping::<U8>(entry.value.data, ptrAdd::<U8>(storage, cursor), entry.value.length)
+            }
+            cursor += entry.value.length
+            ptrWrite::<U8>(ptrAdd::<U8>(storage, cursor), 0)
+            ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, outputIndex), start)
+            outputIndex += 1
+            offset = cursor + 1
+        }
+        index += 1
+    }
+    ptrWrite::<CPointer<U8>>(ptrAdd::<CPointer<U8>>(values, outputIndex), nullPtr::<U8>())
+    out.values = values
+    out.storage = storage
+    return statusOk
+}
+
+fun posixBuildExecCandidates(
+    programPtr: CPointer<U8>,
+    programLength: USize,
+    overrides: CConstPointer<RuntimeProcEnvEntry>,
+    overrideCount: USize,
+    outCandidates: CPointer<CPointer<U8>>,
+) -> I32 {
+    var pathData: CConstPointer<U8> = nullConstPtr::<U8>()
+    var pathLength: USize = 0
+    var foundOverride = false
+    var overrideIndex: USize = 0
+    while overrideIndex < overrideCount {
+        let entry = ptrRead::<RuntimeProcEnvEntry>(constPtrAdd::<RuntimeProcEnvEntry>(overrides, overrideIndex))
+        if entry.key.length == 4 && ptrCompareBytes(entry.key.data, textAsPtr("PATH"), 4) == 0 {
+            pathData = entry.value.data
+            pathLength = entry.value.length
+            foundOverride = true
+        }
+        overrideIndex += 1
+    }
+    if !foundOverride {
+        let environmentPath: CConstPointer<U8> = trust { cPosixGetenv(textAsPtr("PATH")) }
+        if !isNullConst::<U8>(environmentPath) {
+            pathData = environmentPath
+            pathLength = cStringLength(environmentPath)
+        } else {
+            pathData = textAsPtr("/bin:/usr/bin")
+            pathLength = posixDefaultPathLength
+        }
+    }
+    // Prepare NUL-terminated candidates before fork. Only execve and error
+    // handling run in the child, after it has changed working directory.
+    var needed: USize = 1
+    var start: USize = 0
+    while true {
+        let end = posixPathComponentEnd(pathData, pathLength, start)
+        let prefix = posixPathPrefixLength(pathData, start, end)
+        if prefix >= maxUsize - needed || programLength > maxUsize - needed - prefix - 1 {
+            return statusOutOfMemory
+        }
+        needed += prefix + programLength + 1
+        if end == pathLength {
+            break
+        }
+        start = end + 1
+    }
+    let candidates = allocBytes(needed)
+    if isNull::<U8>(candidates) {
+        return statusOutOfMemory
+    }
+    start = 0
+    var cursor: USize = 0
+    while true {
+        let end = posixPathComponentEnd(pathData, pathLength, start)
+        let component = end - start
+        let prefix = posixPathPrefixLength(pathData, start, end)
+        if component != 0 {
+            ptrCopyNonOverlapping::<U8>(constPtrAdd(pathData, start), ptrAdd(candidates, cursor), component)
+            cursor += component
+            if prefix != component {
+                ptrWrite::<U8>(ptrAdd(candidates, cursor), 47)
+                cursor += 1
+            }
+        }
+        ptrCopyNonOverlapping::<U8>(ptrAsConst(programPtr), ptrAdd(candidates, cursor), programLength)
+        cursor += programLength
+        ptrWrite::<U8>(ptrAdd(candidates, cursor), 0)
+        cursor += 1
+        if end == pathLength {
+            break
+        }
+        start = end + 1
+    }
+    ptrWrite::<U8>(ptrAdd(candidates, cursor), 0)
+    ptrWrite::<CPointer<U8>>(outCandidates, candidates)
+    return statusOk
+}
+
+fun posixPathComponentEnd(path: CConstPointer<U8>, length: USize, start: USize) -> USize {
+    var end = start
+    while end < length && ptrRead::<U8>(constPtrAdd(path, end)) != 58 {
+        end += 1
+    }
+    return end
+}
+
+fun posixPathPrefixLength(path: CConstPointer<U8>, start: USize, end: USize) -> USize {
+    if end == start || ptrRead::<U8>(constPtrAdd(path, end - 1)) == 47 {
+        return end - start
+    }
+    return end - start + 1
+}
+
+fun posixExecChild(
+    program: CPointer<U8>,
+    candidates: CPointer<U8>,
+    arguments: CPointer<CPointer<U8>>,
+    environment: CPointer<CPointer<U8>>,
+    errorFd: I32,
+) {
+    if isNull::<U8>(candidates) {
+        let _ = trust { cPosixExecve(program, arguments, environment) }
+        posixFailChildExec(errorFd, lastError())
+        return
+    }
+    var candidate = candidates
+    var denied = false
+    while ptrReadMut::<U8>(candidate) != 0 {
+        let _ = trust { cPosixExecve(candidate, arguments, environment) }
+        let error = lastError()
+        if error == 13 { // EACCES: a later PATH entry may still succeed.
+            denied = true
+        } else if error != 2 && error != 20 { // ENOENT, ENOTDIR
+            posixFailChildExec(errorFd, error)
+            return
+        }
+        candidate = ptrAdd(candidate, cStringLength(ptrAsConst(candidate)) + 1)
+    }
+    posixFailChildExec(errorFd, if denied { 13 } else { 2 })
+}
+
+fun posixAbortChild(child: I32) {
+    let _ = trust { cPosixKill(child, posixSigKill) }
+    var ignoredStatus: I32 = 0
+    let statusPtr = addressOfMut::<I32>(mut ignoredStatus)
+    while true {
+        let waited: I32 = trust { cPosixWaitpid(child, statusPtr, 0) }
+        if waited < 0 && isInterruptedError(lastError()) {
+            continue
+        }
+        break
+    }
+}
+
+fun posixRecordWaitStatus(process: CPointer<U8>, waitStatus: I32) {
+    let lowBits = waitStatus & 127
+    if lowBits == 0 {
+        procStateWriteI32(process, procExitCodeOffset, (waitStatus >> 8) & 255)
+        procStateWriteI32(process, procSignalOffset, 0)
+    } else if lowBits != 127 {
+        procStateWriteI32(process, procExitCodeOffset, 0)
+        procStateWriteI32(process, procSignalOffset, lowBits)
+    }
+    procStateWriteI32(process, procExitedOffset, 1)
+}
+
+@Export("open")
+trust extern "C" fun cProcOpen(path: CConstPointer<U8>, flags: I32, mode: I32) -> I32
+
+pkg copy struct OsProc {}
+
+impl ProcBackend for OsProc {
+    fun exitProcess(code: I32) -> Never {
+        return trust { cExit(code) }
+    }
+
+    fun exitImmediate(code: I32) {
+        trust { cExitImmediate(code) }
+    }
+
+    fun spawnStreaming(
+        command: RuntimeProcCommand,
+        flags: U32,
+        outProcess: CPointer<CPointer<U8>>,
+        outStdin: CPointer<U64>,
+        outStdout: CPointer<U64>,
+        outStderr: CPointer<U64>,
+    ) -> I32 {
+        if isNull::<CPointer<U8>>(outProcess) || isNull::<U64>(outStdin) ||
+            isNull::<U64>(outStdout) || isNull::<U64>(outStderr) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outProcess, nullPtr::<U8>())
+        ptrWrite::<U64>(outStdin, 0)
+        ptrWrite::<U64>(outStdout, 0)
+        ptrWrite::<U64>(outStderr, 0)
+        if (flags & (~63u32)) != 0 {
+            return statusInvalidArgument
+        }
+        let pipeStdin = (flags & 1u32) != 0
+        let pipeStdout = (flags & 2u32) != 0
+        let pipeStderr = (flags & 4u32) != 0
+        let nullStdin = (flags & 8u32) != 0
+        let nullStdout = (flags & 16u32) != 0
+        let nullStderr = (flags & 32u32) != 0
+        if (pipeStdin && nullStdin) || (pipeStdout && nullStdout) || (pipeStderr && nullStderr) {
+            return statusInvalidArgument
+        }
+        let programCString = allocateCString(command.program)
+        if isNull::<U8>(programCString) {
+            return statusOutOfMemory
+        }
+        var workingDirectory: CPointer<U8> = nullPtr::<U8>()
+        if command.currentDir.length != 0 {
+            workingDirectory = allocateCString(command.currentDir)
+            if isNull::<U8>(workingDirectory) {
+                freeBytes(programCString)
+                return statusOutOfMemory
+            }
+        }
+        var candidates: CPointer<U8> = nullPtr::<U8>()
+        if !containsByte(command.program.data, command.program.length, 47) {
+            let candidateSlot = addressOfMut::<CPointer<U8>>(mut candidates)
+            let resolveStatus = posixBuildExecCandidates(
+                programCString,
+                command.program.length,
+                command.envOverrides,
+                command.envOverrideCount,
+                candidateSlot,
+            )
+            if resolveStatus != statusOk {
+                freeBytes(workingDirectory)
+                freeBytes(programCString)
+                return resolveStatus
+            }
+        }
+        var arguments = PosixPointerArray { values: nullPtr::<CPointer<U8>>(), storage: nullPtr::<U8>() }
+        let argvStatus = posixBuildArgv(programCString, command.args, command.argCount, mut arguments)
+        if argvStatus != statusOk {
+            freeBytes(candidates)
+            freeBytes(workingDirectory)
+            freeBytes(programCString)
+            return argvStatus
+        }
+        var environmentStorage = PosixPointerArray { values: nullPtr::<CPointer<U8>>(), storage: nullPtr::<U8>() }
+        var environment: CPointer<CPointer<U8>> = nullPtr::<CPointer<U8>>()
+        var ownedEmptyEnvironment: CPointer<U8> = nullPtr::<U8>()
+        if command.envOverrideCount != 0 {
+            let envStatus = posixBuildEnvironmentWithOverrides(
+                command.envOverrides, command.envOverrideCount, mut environmentStorage,
+            )
+            if envStatus != statusOk {
+                freeBytes(arguments.storage)
+                freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(arguments.values)))
+                freeBytes(candidates)
+                freeBytes(workingDirectory)
+                freeBytes(programCString)
+                return envStatus
+            }
+            environment = environmentStorage.values
+        } else {
+            environment = posixLookupEnviron()
+            if isNull::<CPointer<U8>>(environment) {
+                let emptyMemory = allocBytes(8)
+                if isNull::<U8>(emptyMemory) {
+                    freeBytes(arguments.storage)
+                    freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(arguments.values)))
+                    freeBytes(candidates)
+                    freeBytes(workingDirectory)
+                    freeBytes(programCString)
+                    return statusOutOfMemory
+                }
+                ptrWrite::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(emptyMemory)), nullPtr::<U8>())
+                ownedEmptyEnvironment = emptyMemory
+                environment = ptrFromAddr::<CPointer<U8>>(ptrAddr::<U8>(emptyMemory))
+            }
+        }
+        var stdinPipe = posixZeroPipe()
+        var stdoutPipe = posixZeroPipe()
+        var stderrPipe = posixZeroPipe()
+        var errorPipe = posixZeroPipe()
+        lockLaunch()
+        var setupStatus = posixCreateCloexecPipe(addressOfMut::<PosixPipePair>(mut errorPipe))
+        if setupStatus == statusOk && pipeStdin {
+            setupStatus = posixCreateCloexecPipe(addressOfMut::<PosixPipePair>(mut stdinPipe))
+        }
+        if setupStatus == statusOk && pipeStdout {
+            setupStatus = posixCreateCloexecPipe(addressOfMut::<PosixPipePair>(mut stdoutPipe))
+        }
+        if setupStatus == statusOk && pipeStderr {
+            setupStatus = posixCreateCloexecPipe(addressOfMut::<PosixPipePair>(mut stderrPipe))
+        }
+        if setupStatus != statusOk {
+            posixClosePipe(stderrPipe)
+            posixClosePipe(stdoutPipe)
+            posixClosePipe(stdinPipe)
+            posixClosePipe(errorPipe)
+            unlockLaunch()
+            freeBytes(ownedEmptyEnvironment)
+            freeBytes(environmentStorage.storage)
+            freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(environmentStorage.values)))
+            freeBytes(arguments.storage)
+            freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(arguments.values)))
+            freeBytes(candidates)
+            freeBytes(workingDirectory)
+            freeBytes(programCString)
+            return setupStatus
+        }
+        let child: I32 = trust { cPosixFork() }
+        if child < 0 {
+            posixClosePipe(stderrPipe)
+            posixClosePipe(stdoutPipe)
+            posixClosePipe(stdinPipe)
+            posixClosePipe(errorPipe)
+            unlockLaunch()
+            freeBytes(ownedEmptyEnvironment)
+            freeBytes(environmentStorage.storage)
+            freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(environmentStorage.values)))
+            freeBytes(arguments.storage)
+            freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(arguments.values)))
+            freeBytes(candidates)
+            freeBytes(workingDirectory)
+            freeBytes(programCString)
+            return statusSpawnFailed
+        }
+        if child == 0 {
+            if errorPipe.readFd >= 0 {
+                let _ = trust { cPosixClose(errorPipe.readFd) }
+            }
+            var devNullFd: I32 = -1
+            if pipeStdin {
+                let rc: I32 = trust { cPosixDup2(stdinPipe.readFd, 0) }
+                if rc < 0 {
+                    posixFailChildExec(errorPipe.writeFd, lastError())
+                }
+            } else if nullStdin {
+                devNullFd = trust { cProcOpen(textAsPtr("/dev/null"), 2, 0) }
+                if devNullFd < 0 {
+                    posixFailChildExec(errorPipe.writeFd, lastError())
+                }
+                let rc: I32 = trust { cPosixDup2(devNullFd, 0) }
+                if rc < 0 {
+                    posixFailChildExec(errorPipe.writeFd, lastError())
+                }
+            }
+            if pipeStdout {
+                let rc: I32 = trust { cPosixDup2(stdoutPipe.writeFd, 1) }
+                if rc < 0 {
+                    posixFailChildExec(errorPipe.writeFd, lastError())
+                }
+            } else if nullStdout {
+                if devNullFd < 0 {
+                    devNullFd = trust { cProcOpen(textAsPtr("/dev/null"), 2, 0) }
+                    if devNullFd < 0 {
+                        posixFailChildExec(errorPipe.writeFd, lastError())
+                    }
+                }
+                let rc: I32 = trust { cPosixDup2(devNullFd, 1) }
+                if rc < 0 {
+                    posixFailChildExec(errorPipe.writeFd, lastError())
+                }
+            }
+            if pipeStderr {
+                let rc: I32 = trust { cPosixDup2(stderrPipe.writeFd, 2) }
+                if rc < 0 {
+                    posixFailChildExec(errorPipe.writeFd, lastError())
+                }
+            } else if nullStderr {
+                if devNullFd < 0 {
+                    devNullFd = trust { cProcOpen(textAsPtr("/dev/null"), 2, 0) }
+                    if devNullFd < 0 {
+                        posixFailChildExec(errorPipe.writeFd, lastError())
+                    }
+                }
+                let rc: I32 = trust { cPosixDup2(devNullFd, 2) }
+                if rc < 0 {
+                    posixFailChildExec(errorPipe.writeFd, lastError())
+                }
+            }
+            if devNullFd >= 3 {
+                let _ = trust { cPosixClose(devNullFd) }
+            }
+            // 关闭所有原始管道端；已复制的标准描述符不受影响。
+            let _ = trust { cPosixClose(stdinPipe.readFd) }
+            let _ = trust { cPosixClose(stdinPipe.writeFd) }
+            let _ = trust { cPosixClose(stdoutPipe.readFd) }
+            let _ = trust { cPosixClose(stdoutPipe.writeFd) }
+            let _ = trust { cPosixClose(stderrPipe.readFd) }
+            let _ = trust { cPosixClose(stderrPipe.writeFd) }
+            if !isNull::<U8>(workingDirectory) {
+                let chdirRc: I32 = trust { cPosixChdir(workingDirectory) }
+                if chdirRc != 0 {
+                    posixFailChildExec(errorPipe.writeFd, lastError())
+                }
+            }
+            posixExecChild(programCString, candidates, arguments.values, environment, errorPipe.writeFd)
+            OsProc.exitImmediate(127)
+        }
+        unlockLaunch()
+        freeBytes(programCString)
+        freeBytes(candidates)
+        freeBytes(workingDirectory)
+        freeBytes(arguments.storage)
+        freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(arguments.values)))
+        freeBytes(environmentStorage.storage)
+        freeBytes(ptrFromAddr::<U8>(ptrAddr::<CPointer<U8>>(environmentStorage.values)))
+        freeBytes(ownedEmptyEnvironment)
+        let _ = trust { cPosixClose(errorPipe.writeFd) }
+        if pipeStdin {
+            let _ = trust { cPosixClose(stdinPipe.readFd) }
+            stdinPipe.readFd = -1
+        }
+        if pipeStdout {
+            let _ = trust { cPosixClose(stdoutPipe.writeFd) }
+            stdoutPipe.writeFd = -1
+        }
+        if pipeStderr {
+            let _ = trust { cPosixClose(stderrPipe.writeFd) }
+            stderrPipe.writeFd = -1
+        }
+        var execError: I32 = 0
+        let errorSlot = addressOfMut::<I32>(mut execError)
+        let errorBytes = ptrCast::<I32, U8>(errorSlot)
+        var childErrorBytes: USize = 0
+        var errorReadError: I32 = 0
+        while childErrorBytes < 4 {
+            let count: ISize = trust {
+                cPosixRead(errorPipe.readFd, ptrAdd::<U8>(errorBytes, childErrorBytes), 4 - childErrorBytes)
+            }
+            if count < 0 {
+                let error = lastError()
+                if isInterruptedError(error) {
+                    continue
+                }
+                errorReadError = error
+                break
+            }
+            if count == 0 {
+                break
+            }
+            childErrorBytes += USize.truncate(count)
+        }
+        let childExecError = ptrReadMut::<I32>(errorSlot)
+        posixClosePipeRead(mut errorPipe)
+        if errorReadError != 0 || childErrorBytes != 0 {
+            posixAbortChild(child)
+            if pipeStdin {
+                let _ = trust { cPosixClose(stdinPipe.writeFd) }
+            }
+            if pipeStdout {
+                let _ = trust { cPosixClose(stdoutPipe.readFd) }
+            }
+            if pipeStderr {
+                let _ = trust { cPosixClose(stderrPipe.readFd) }
+            }
+            if errorReadError != 0 {
+                return statusSpawnFailed
+            }
+            if childErrorBytes == 4 {
+                return spawnStatusFromError(childExecError)
+            }
+            return statusSpawnFailed
+        }
+        let state = procAllocState(child)
+        if isNull::<U8>(state) {
+            posixAbortChild(child)
+            if pipeStdin {
+                let _ = trust { cPosixClose(stdinPipe.writeFd) }
+            }
+            if pipeStdout {
+                let _ = trust { cPosixClose(stdoutPipe.readFd) }
+            }
+            if pipeStderr {
+                let _ = trust { cPosixClose(stderrPipe.readFd) }
+            }
+            return statusOutOfMemory
+        }
+        ptrWrite::<CPointer<U8>>(outProcess, state)
+        if pipeStdin {
+            ptrWrite::<U64>(outStdin, encodePosixHandle(stdinPipe.writeFd))
+        }
+        if pipeStdout {
+            ptrWrite::<U64>(outStdout, encodePosixHandle(stdoutPipe.readFd))
+        }
+        if pipeStderr {
+            ptrWrite::<U64>(outStderr, encodePosixHandle(stderrPipe.readFd))
+        }
+        return statusOk
+    }
+
+    fun tryWaitChild(process: CPointer<U8>, outExit: CPointer<RuntimeProcExit>) -> I32 {
+        if isNull::<U8>(process) {
+            return statusInvalidArgument
+        }
+        if procStateReadI32(process, procExitedOffset) != 0 {
+            procFillExit(process, outExit)
+            return statusOk
+        }
+        let pid = procStateReadI32(process, procPidOffset)
+        var waitStatus: I32 = 0
+        let waitStatusPtr = addressOfMut::<I32>(mut waitStatus)
+        var waited: I32 = -1
+        while true {
+            waited = trust { cPosixWaitpid(pid, waitStatusPtr, 1) }
+            if waited < 0 && isInterruptedError(lastError()) {
+                continue
+            }
+            break
+        }
+        if waited == 0 {
+            return statusWouldBlock
+        }
+        if waited != pid {
+            return statusWaitFailed
+        }
+        posixRecordWaitStatus(process, waitStatus)
+        procFillExit(process, outExit)
+        return statusOk
+    }
+
+    fun waitChild(
+        process: CPointer<U8>,
+        timeoutMilliseconds: U64,
+        waitForever: Bool,
+        outExit: CPointer<RuntimeProcExit>,
+    ) -> I32 {
+        if isNull::<U8>(process) {
+            return statusInvalidArgument
+        }
+        if procStateReadI32(process, procExitedOffset) != 0 {
+            procFillExit(process, outExit)
+            return statusOk
+        }
+        if waitForever {
+            let pid = procStateReadI32(process, procPidOffset)
+            var waitStatus: I32 = 0
+            let waitStatusPtr = addressOfMut::<I32>(mut waitStatus)
+            var waited: I32 = -1
+            while true {
+                waited = trust { cPosixWaitpid(pid, waitStatusPtr, 0) }
+                if waited < 0 && isInterruptedError(lastError()) {
+                    continue
+                }
+                break
+            }
+            if waited != pid {
+                return statusWaitFailed
+            }
+            posixRecordWaitStatus(process, waitStatus)
+            procFillExit(process, outExit)
+            return statusOk
+        }
+        let maxTimeoutMillis: U64 = 18446744073709
+        let timeoutNanos: U64 = if timeoutMilliseconds > maxTimeoutMillis {
+            18446744073709551615
+        } else {
+            timeoutMilliseconds * 1000000
+        }
+        var start: U64 = 0
+        let startStatus = monotonicNanos(addressOfMut::<U64>(mut start))
+        if startStatus != statusOk {
+            return startStatus
+        }
+        while true {
+            let status = OsProc.tryWaitChild(process, outExit)
+            if status != statusWouldBlock {
+                return status
+            }
+            var now: U64 = 0
+            let nowStatus = monotonicNanos(addressOfMut::<U64>(mut now))
+            if nowStatus != statusOk {
+                return nowStatus
+            }
+            let elapsed: U64 = if now >= start { now - start } else { 0 }
+            if elapsed >= timeoutNanos {
+                return statusWouldBlock
+            }
+            var remaining = timeoutNanos - elapsed
+            if remaining > 1000000 {
+                remaining = 1000000
+            }
+            let _ = sleepNanos(remaining)
+        }
+        return statusWouldBlock
+    }
+
+    fun killChild(process: CPointer<U8>, signalNumber: I32) -> I32 {
+        if isNull::<U8>(process) || signalNumber < 0 || signalNumber > 64 {
+            return statusInvalidArgument
+        }
+        if procStateReadI32(process, procExitedOffset) != 0 {
+            return statusOk
+        }
+        let pid = procStateReadI32(process, procPidOffset)
+        let rc: I32 = trust { cPosixKill(pid, signalNumber) }
+        if rc != 0 {
+            return statusFromError(lastError())
+        }
+        return statusOk
+    }
+
+    fun releaseChild(process: CPointer<U8>) -> I32 {
+        if isNull::<U8>(process) {
+            return statusInvalidArgument
+        }
+        if procStateReadI32(process, procExitedOffset) == 0 {
+            let status = OsProc.tryWaitChild(process, nullPtr::<RuntimeProcExit>())
+            if status == statusWouldBlock {
+                return statusWouldBlock
+            }
+            if status != statusOk {
+                return status
+            }
+        }
+        freeBytes(process)
+        return statusOk
+    }
+
+}

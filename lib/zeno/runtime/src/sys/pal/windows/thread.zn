@@ -1,0 +1,460 @@
+//! Windows 线程与 TLS 后端（Win32，`ThreadBackend`）。
+@!Os(Windows)
+
+use core.ffi.{CFunction, CPointer}
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicFetchSubU64, atomicLoadU64, atomicStoreU64,
+    isNull, nullPtr, ptrAddr, ptrAsConst, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
+    ptrWriteBytes,
+}
+
+use runtime.sys.callback.{invokeIntCallback, invokeUnitCallback}
+use runtime.sys.error.lastError
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.ThreadBackend
+
+const threadOk: I32 = 0
+const threadInvalidArgument: I32 = 1
+const threadResourceUnavailable: I32 = 2
+const threadNotJoinable: I32 = 3
+const threadSelfJoin: I32 = 4
+const threadSystemError: I32 = 5
+
+const winRecHandleOffset: ISize = 0
+const winRecThreadIdOffset: ISize = 8
+const winRecDetachedOffset: ISize = 12
+const winRecRefsOffset: ISize = 16
+const winRecEntryOffset: ISize = 24
+const winRecContextOffset: ISize = 32
+const winRecResultOffset: ISize = 40
+const winRecKindOffset: ISize = 44
+const winRecReadyOffset: ISize = 48
+const winRecSize: USize = 64
+const maxTlsState: U64 = 18446744073709551615
+
+static tlsState: U64 = 0
+static taskTlsState: U64 = 0
+
+@Export("CreateThread")
+trust extern "C" fun cCreateThread(
+    attributes: CPointer<U8>,
+    stackSize: USize,
+    startAddress: CPointer<U8>,
+    parameter: CPointer<U8>,
+    creationFlags: U32,
+    threadId: CPointer<U32>,
+) -> CPointer<U8>
+
+@Export("WaitForSingleObject")
+trust extern "C" fun cWaitForSingleObject(handle: CPointer<U8>, milliseconds: U32) -> U32
+
+@Export("CloseHandle")
+trust extern "C" fun cCloseHandle(handle: CPointer<U8>) -> I32
+
+@Export("GetCurrentThreadId")
+trust extern "C" fun cGetCurrentThreadId() -> U32
+
+@Export("GetThreadId")
+trust extern "C" fun cGetThreadId(handle: CPointer<U8>) -> U32
+
+@Export("TlsAlloc")
+trust extern "C" fun cTlsAlloc() -> U32
+
+@Export("TlsSetValue")
+trust extern "C" fun cTlsSetValue(index: U32, value: CPointer<U8>) -> I32
+
+@Export("TlsGetValue")
+trust extern "C" fun cTlsGetValue(index: U32) -> CPointer<U8>
+
+@Export("TlsFree")
+trust extern "C" fun cTlsFree(index: U32) -> I32
+
+@Export("SwitchToThread")
+trust extern "C" fun cSwitchToThread() -> I32
+
+fun winRecU64Slot(rec: CPointer<U8>, offset: ISize) -> CPointer<U64> {
+    return ptrCast::<U8, U64>(ptrByteAdd(rec, offset))
+}
+
+fun winRecU32Slot(rec: CPointer<U8>, offset: ISize) -> CPointer<U32> {
+    return ptrCast::<U8, U32>(ptrByteAdd(rec, offset))
+}
+
+fun winRecI32Slot(rec: CPointer<U8>, offset: ISize) -> CPointer<I32> {
+    return ptrCast::<U8, I32>(ptrByteAdd(rec, offset))
+}
+
+fun winRecFromToken(token: U64) -> CPointer<U8> {
+    return ptrFromAddr::<U8>(token as USize)
+}
+
+fun winTokenFromRec(rec: CPointer<U8>) -> U64 {
+    return ptrAddr::<U8>(rec) as U64
+}
+
+fun ensureTlsIndex() -> U32 {
+    let statePtr = addressOfMut::<U64>(mut tlsState)
+    while true {
+        let current = atomicLoadU64(ptrAsConst(statePtr))
+        if current != 0 && current != 1 && current != maxTlsState {
+            return U32.truncate(current - 2)
+        }
+        if current == maxTlsState {
+            return 4294967295
+        }
+        if current == 0 {
+            let exchange = atomicCompareExchangeU64(statePtr, 0, 1)
+            if exchange.0 {
+                let index: U32 = trust { cTlsAlloc() }
+                if index == 4294967295 {
+                    atomicStoreU64(statePtr, maxTlsState)
+                    return 4294967295
+                }
+                atomicStoreU64(statePtr, (index as U64) + 2)
+                return index
+            }
+        }
+    }
+    return 4294967295
+}
+
+fun ensureTaskTlsIndex() -> U32 {
+    let statePtr = addressOfMut::<U64>(mut taskTlsState)
+    while true {
+        let current = atomicLoadU64(ptrAsConst(statePtr))
+        if current != 0 && current != 1 && current != maxTlsState {
+            return U32.truncate(current - 2)
+        }
+        if current == maxTlsState {
+            return 4294967295
+        }
+        if current == 0 {
+            let exchange = atomicCompareExchangeU64(statePtr, 0, 1)
+            if exchange.0 {
+                let index: U32 = trust { cTlsAlloc() }
+                if index == 4294967295 {
+                    atomicStoreU64(statePtr, maxTlsState)
+                    return 4294967295
+                }
+                atomicStoreU64(statePtr, (index as U64) + 2)
+                return index
+            }
+        }
+    }
+    return 4294967295
+}
+
+fun winInvokeTask(rec: CPointer<U8>) -> I32 {
+    let entryValue = ptrReadMut::<U64>(winRecU64Slot(rec, winRecEntryOffset))
+    let entryPointer = ptrFromAddr::<U8>(entryValue as USize)
+    let contextValue = ptrReadMut::<U64>(winRecU64Slot(rec, winRecContextOffset))
+    let contextPointer = ptrFromAddr::<U8>(contextValue as USize)
+    return invokeIntCallback(entryPointer, contextPointer)
+}
+
+fun winInvokeUnit(rec: CPointer<U8>) {
+    let entryValue = ptrReadMut::<U64>(winRecU64Slot(rec, winRecEntryOffset))
+    let entryPointer = ptrFromAddr::<U8>(entryValue as USize)
+    let contextValue = ptrReadMut::<U64>(winRecU64Slot(rec, winRecContextOffset))
+    let contextPointer = ptrFromAddr::<U8>(contextValue as USize)
+    invokeUnitCallback(entryPointer, contextPointer)
+}
+
+@Abi(C)
+fun winThreadTrampoline(param: CPointer<U8>) -> U32 {
+    let rec = param
+    let readySlot = winRecU64Slot(rec, winRecReadyOffset)
+    while atomicLoadU64(ptrAsConst(readySlot)) == 0 {
+    }
+    let tlsIndex = ensureTlsIndex()
+    if tlsIndex != 4294967295 {
+        let _ = trust { cTlsSetValue(tlsIndex, rec) }
+    }
+    let kind = ptrReadMut::<I32>(winRecI32Slot(rec, winRecKindOffset))
+    var result: I32 = 0
+    if kind == 1 {
+        result = winInvokeTask(rec)
+    } else {
+        winInvokeUnit(rec)
+    }
+    ptrWrite::<I32>(winRecI32Slot(rec, winRecResultOffset), result)
+    if tlsIndex != 4294967295 {
+        let _ = trust { cTlsSetValue(tlsIndex, nullPtr::<U8>()) }
+    }
+    let refsSlot = winRecU64Slot(rec, winRecRefsOffset)
+    let previous = atomicFetchSubU64(refsSlot, 1)
+    if previous == 1 {
+        freeBytes(rec)
+    }
+    return 0
+}
+
+fun allocateWinRecord(
+    entry: CPointer<U8>,
+    context: CPointer<U8>,
+    kind: I32,
+) -> CPointer<U8> {
+    let rec = allocBytes(winRecSize)
+    if isNull::<U8>(rec) {
+        return nullPtr::<U8>()
+    }
+    ptrWriteBytes(rec, 0, winRecSize)
+    let entryValue: U64 = ptrAddr::<U8>(entry) as U64
+    ptrWrite::<U64>(winRecU64Slot(rec, winRecEntryOffset), entryValue)
+    let contextValue: U64 = ptrAddr::<U8>(context) as U64
+    ptrWrite::<U64>(winRecU64Slot(rec, winRecContextOffset), contextValue)
+    ptrWrite::<I32>(winRecI32Slot(rec, winRecKindOffset), kind)
+    ptrWrite::<U64>(winRecU64Slot(rec, winRecRefsOffset), 2)
+    return rec
+}
+
+fun winCreateStatus(rec: CPointer<U8>) -> I32 {
+    let error = lastError()
+    freeBytes(rec)
+    if error == 8 || error == 14 {
+        return threadResourceUnavailable
+    }
+    return threadSystemError
+}
+
+fun releaseOwnerRef(rec: CPointer<U8>) {
+    let refsSlot = winRecU64Slot(rec, winRecRefsOffset)
+    let previous = atomicFetchSubU64(refsSlot, 1)
+    if previous == 1 {
+        freeBytes(rec)
+    }
+}
+
+fun detachRecord(rec: CPointer<U8>) -> I32 {
+    let detached = ptrReadMut::<U32>(winRecU32Slot(rec, winRecDetachedOffset))
+    if detached != 0 {
+        return threadNotJoinable
+    }
+    ptrWrite::<U32>(winRecU32Slot(rec, winRecDetachedOffset), 1)
+    let handleValue = ptrReadMut::<U64>(winRecU64Slot(rec, winRecHandleOffset))
+    if handleValue != 0 {
+        let handle = ptrFromAddr::<U8>(handleValue as USize)
+        let _ = trust { cCloseHandle(handle) }
+        ptrWrite::<U64>(winRecU64Slot(rec, winRecHandleOffset), 0)
+    }
+    releaseOwnerRef(rec)
+    return threadOk
+}
+
+pkg copy struct OsThread {}
+
+impl ThreadBackend for OsThread {
+    fun currentThreadIdentity() -> U64 {
+        return trust { cGetCurrentThreadId() as U64 }
+    }
+
+    fun spawnUnit(
+        entry: CFunction<fun(CPointer<U8>) -> Unit>,
+        context: CPointer<U8>,
+        outThread: CPointer<U64>,
+    ) -> I32 {
+        if isNull::<U64>(outThread) {
+            return threadInvalidArgument
+        }
+        ptrWrite::<U64>(outThread, 0)
+        let entryPointer = entry as CPointer<U8>
+        if isNull::<U8>(entryPointer) {
+            return threadInvalidArgument
+        }
+        let rec = allocateWinRecord(entryPointer, context, 0)
+        if isNull::<U8>(rec) {
+            return threadResourceUnavailable
+        }
+        ptrWrite::<U64>(outThread, winTokenFromRec(rec))
+        var threadId: U32 = 0
+        let handle: CPointer<U8> = trust {
+            cCreateThread(
+                nullPtr::<U8>(),
+                0,
+                winThreadTrampoline as CPointer<U8>,
+                rec,
+                0,
+                addressOfMut::<U32>(mut threadId),
+            )
+        }
+        if isNull::<U8>(handle) {
+            let status = winCreateStatus(rec)
+            ptrWrite::<U64>(outThread, 0)
+            return status
+        }
+        ptrWrite::<U64>(winRecU64Slot(rec, winRecHandleOffset), ptrAddr::<U8>(handle) as U64)
+        let resolvedId: U32 = trust { cGetThreadId(handle) }
+        ptrWrite::<U32>(winRecU32Slot(rec, winRecThreadIdOffset), resolvedId)
+        atomicStoreU64(winRecU64Slot(rec, winRecReadyOffset), 1)
+        return threadOk
+    }
+
+    fun spawnTask(
+        entry: CFunction<fun(CPointer<U8>) -> I32>,
+        context: CPointer<U8>,
+        outThread: CPointer<U64>,
+    ) -> I32 {
+        if isNull::<U64>(outThread) {
+            return threadInvalidArgument
+        }
+        ptrWrite::<U64>(outThread, 0)
+        let entryPointer = entry as CPointer<U8>
+        if isNull::<U8>(entryPointer) {
+            return threadInvalidArgument
+        }
+        let rec = allocateWinRecord(entryPointer, context, 1)
+        if isNull::<U8>(rec) {
+            return threadResourceUnavailable
+        }
+        ptrWrite::<U64>(outThread, winTokenFromRec(rec))
+        var threadId: U32 = 0
+        let handle: CPointer<U8> = trust {
+            cCreateThread(
+                nullPtr::<U8>(),
+                0,
+                winThreadTrampoline as CPointer<U8>,
+                rec,
+                0,
+                addressOfMut::<U32>(mut threadId),
+            )
+        }
+        if isNull::<U8>(handle) {
+            let status = winCreateStatus(rec)
+            ptrWrite::<U64>(outThread, 0)
+            return status
+        }
+        ptrWrite::<U64>(winRecU64Slot(rec, winRecHandleOffset), ptrAddr::<U8>(handle) as U64)
+        let resolvedId: U32 = trust { cGetThreadId(handle) }
+        ptrWrite::<U32>(winRecU32Slot(rec, winRecThreadIdOffset), resolvedId)
+        atomicStoreU64(winRecU64Slot(rec, winRecReadyOffset), 1)
+        return threadOk
+    }
+
+    fun join(thread: U64, outResult: CPointer<I32>) -> I32 {
+        if thread == 0 {
+            return threadNotJoinable
+        }
+        let rec = winRecFromToken(thread)
+        let selfId: U32 = trust { cGetCurrentThreadId() }
+        let threadId = ptrReadMut::<U32>(winRecU32Slot(rec, winRecThreadIdOffset))
+        if threadId != 0 && threadId == selfId {
+            return threadSelfJoin
+        }
+        let detached = ptrReadMut::<U32>(winRecU32Slot(rec, winRecDetachedOffset))
+        if detached != 0 {
+            return threadNotJoinable
+        }
+        let handleValue = ptrReadMut::<U64>(winRecU64Slot(rec, winRecHandleOffset))
+        if handleValue == 0 {
+            return threadNotJoinable
+        }
+        let handle = ptrFromAddr::<U8>(handleValue as USize)
+        let waitResult: U32 = trust { cWaitForSingleObject(handle, 4294967295) }
+        if waitResult != 0 {
+            return threadSystemError
+        }
+        let _ = trust { cCloseHandle(handle) }
+        ptrWrite::<U64>(winRecU64Slot(rec, winRecHandleOffset), 0)
+        if !isNull::<I32>(outResult) {
+            let result = ptrReadMut::<I32>(winRecI32Slot(rec, winRecResultOffset))
+            ptrWrite::<I32>(outResult, result)
+        }
+        releaseOwnerRef(rec)
+        return threadOk
+    }
+
+    fun detach(thread: U64) -> I32 {
+        if thread == 0 {
+            return threadNotJoinable
+        }
+        return detachRecord(winRecFromToken(thread))
+    }
+
+    fun detachSelf() -> I32 {
+        let tlsIndex = ensureTlsIndex()
+        if tlsIndex == 4294967295 {
+            return threadNotJoinable
+        }
+        let rec: CPointer<U8> = trust { cTlsGetValue(tlsIndex) }
+        if isNull::<U8>(rec) {
+            return threadNotJoinable
+        }
+        return detachRecord(rec)
+    }
+
+    fun isCurrent(thread: U64) -> Bool {
+        if thread == 0 {
+            return false
+        }
+        let rec = winRecFromToken(thread)
+        let threadId = ptrReadMut::<U32>(winRecU32Slot(rec, winRecThreadIdOffset))
+        if threadId == 0 {
+            return false
+        }
+        let selfId: U32 = trust { cGetCurrentThreadId() }
+        return threadId == selfId
+    }
+
+    fun setCurrentTaskPointer(task: CPointer<U8>) {
+        let index = ensureTaskTlsIndex()
+        if index != 4294967295 {
+            let _ = trust { cTlsSetValue(index, task) }
+        }
+    }
+
+    fun currentTaskPointer() -> CPointer<U8> {
+        let state = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut taskTlsState)))
+        if state == 0 || state == 1 || state == maxTlsState {
+            return nullPtr::<U8>()
+        }
+        return trust { cTlsGetValue(U32.truncate(state - 2)) }
+    }
+
+    fun yieldThread() -> I32 {
+        let switched: I32 = trust { cSwitchToThread() }
+        let _ = switched
+        return threadOk
+    }
+
+    fun tlsCreate(outKey: CPointer<U64>) -> I32 {
+        if isNull::<U64>(outKey) {
+            return threadInvalidArgument
+        }
+        ptrWrite::<U64>(outKey, 0)
+        let index: U32 = trust { cTlsAlloc() }
+        if index == 4294967295u32 {
+            return threadResourceUnavailable
+        }
+        ptrWrite::<U64>(outKey, index as U64)
+        return threadOk
+    }
+
+    fun tlsGet(key: U64) -> CPointer<U8> {
+        if key > 4294967295 {
+            return nullPtr::<U8>()
+        }
+        return trust { cTlsGetValue(U32.truncate(key)) }
+    }
+
+    fun tlsSet(key: U64, value: CPointer<U8>) -> I32 {
+        if key > 4294967295 {
+            return threadInvalidArgument
+        }
+        let ok: I32 = trust { cTlsSetValue(U32.truncate(key), value) }
+        if ok == 0 {
+            return threadSystemError
+        }
+        return threadOk
+    }
+
+    fun tlsDelete(key: U64) -> I32 {
+        if key > 4294967295 {
+            return threadInvalidArgument
+        }
+        let ok: I32 = trust { cTlsFree(U32.truncate(key)) }
+        if ok == 0 {
+            return threadInvalidArgument
+        }
+        return threadOk
+    }
+}
