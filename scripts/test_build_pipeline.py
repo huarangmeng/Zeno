@@ -2503,6 +2503,7 @@ def release_o3_thinlto_runtime_bitcode(zeno: Path, root: Path):
     (app / "src").mkdir(parents=True)
     (app / "Zeno.toml").write_text(
         '[package]\nname = "relApp"\nversion = "0.1.0"\n'
+        '[dependencies]\nstd = "builtin"\n'
         '[target]\nprofile = "hosted"\n'
     )
     (app / "src" / "main.zn").write_text(
