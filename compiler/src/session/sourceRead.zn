@@ -1,0 +1,79 @@
+//! Speculative file reads on the existing blocking pool. Oversized or changing
+//! files fall back to the ordinary serial snapshot reader.
+use std.fs.{FileKind, metadata}
+use std.io.OwnedFile
+use std.task.{Task, offload}
+
+fun readSmall(path: Text, remaining: USize) -> Option<Buffer> {
+    if !path.endsWith(".zn") || remaining == 0 { return None }
+    let info = match metadata(path) { Ok(m) => m, Err(_) => return None }
+    if info.kind != FileKind.File || info.size >= (remaining as U64) { return None }
+    var file = match OwnedFile.open(path) { Ok(f) => move f, Err(_) => return None }
+    let limit = USize.truncate(info.size) + 1
+    var buf = Buffer.withCapacity(limit)
+    var count: USize = 0
+    while count < limit {
+        let raw = buf.spareCapacityMutBytes()
+        let (_, tail) = (move raw).splitAt(count)
+        let (part, _) = (move tail).splitAt(limit - count)
+        var dst = move part
+        match file.read(mut dst) {
+            Ok(n) => {
+                if n == 0 {
+                    buf.setByteLength(count)
+                    match (move file).close() {
+                        Ok(_) => return Some(move buf)
+                        Err(_) => return None
+                    }
+                }
+                count += n
+            }
+            Err(.Interrupted) => {}
+            Err(_) => return None
+        }
+    }
+    return None
+}
+
+fun readGroup(paths: Vec<String>, budget: USize) -> Vec<Option<Buffer>> {
+    var remaining = budget
+    var out = Vec::<Option<Buffer>>.withCapacity(paths.len())
+    for i in 0..paths.len() {
+        var value = readSmall(paths.at(i).view(), remaining)
+        match value {
+            Some(b) => { remaining -= b.capacity() }
+            None => {}
+        }
+        out.push(move value)
+    }
+    return move out
+}
+
+pub async fun readBatch(move paths: Vec<String>, workers: USize) -> Vec<Option<Buffer>> {
+    let groupSize = (paths.len() + workers - 1) / workers
+    var tasks = Vec::<Option<Task<Vec<Option<Buffer>>>>>.withCapacity(workers)
+    var begin: USize = 0
+    while begin < paths.len() {
+        var group = Vec::<String>.withCapacity(groupSize)
+        let end = if paths.len() - begin < groupSize { paths.len() } else { begin + groupSize }
+        for i in begin..end { group.push(String.from(paths.at(i).view())) }
+        let budget: USize = 4194304 / workers
+        let task = offload(|| [move group, budget] { readGroup(group, budget) })
+        tasks.push(Some(move task))
+        begin = end
+    }
+    var out = Vec::<Option<Buffer>>.withCapacity(paths.len())
+    for item in (move tasks).intoIter() {
+        match move item {
+            Some(t) => {
+                var task = move t
+                match await task {
+                    Ok(batch) => out.append(move batch)
+                    Err(_) => return Vec::<Option<Buffer>>.empty()
+                }
+            }
+            None => return Vec::<Option<Buffer>>.empty()
+        }
+    }
+    return move out
+}
