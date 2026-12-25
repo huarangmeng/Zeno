@@ -132,11 +132,16 @@ void testEnvironment(const std::string &temp_dir) {
 }
 
 void testFilesystem(const std::string &temp_dir) {
-  const std::string first = temp_dir + "/first.txt";
-  const std::string second = temp_dir + "/second.txt";
-  const std::string third = temp_dir + "/third.txt";
-  const std::string symlink_path = temp_dir + "/link.txt";
-  const std::string hardlink_path = temp_dir + "/hard.txt";
+#ifdef _WIN32
+  const std::string sep = "\\";
+#else
+  const std::string sep = "/";
+#endif
+  const std::string first = temp_dir + sep + "first.txt";
+  const std::string second = temp_dir + sep + "second.txt";
+  const std::string third = temp_dir + sep + "third.txt";
+  const std::string symlink_path = temp_dir + sep + "link.txt";
+  const std::string hardlink_path = temp_dir + sep + "hard.txt";
 
   const std::string payload = "hello";
   assert(zeno_runtime_fs_write_all(bytes_of(first), bytes_of(payload)) ==
