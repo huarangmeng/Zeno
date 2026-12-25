@@ -15,8 +15,11 @@
 //!   effects, or generic templates, only that package recompiles its `.o`, downstream packages
 //!   remain cache hits, and the root application simply relinks!
 
+use zeno.cache.codec.ImageSlice
 use alloc.shared.Shared
 use core.mem.replace
+use std.env
+use zeno.cache.store.writeBytesAtomicSafe
 use std.fs.readToString
 use std.io.eprintln
 use std.sync.{Mutex, MutexGuard}
@@ -40,7 +43,7 @@ use zeno.cli.options.{CliOptions, appendDiagnostics, cloneCliOptions, cloneFileT
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.{PackageGraph, pathJoin}
 use zeno.driver.queryEngine.{
-    CachedUnitRow, PendingAsyncCacheBuild, StagedQueryPublishJob, StringIndexTable,
+    CachedUnitRow, PendingAsyncCacheBuild, StagedQueryPublishJob,
     beginQuerySessionInCacheWithDigest, emptyStagedQueryPublishJob, sortStringsInPlace,
     spawnAsyncCacheBuild,
 }
@@ -76,6 +79,11 @@ use zeno.resolve.resolvePackage
 use zeno.resolve.types.{cloneManifest, discoverBuiltinRoot, pathIsDirectory, pathIsFile}
 use zeno.scheduler.BuildScheduler
 use zeno.sema.annotations.hasAnnotationKind
+use zeno.sema.hirImage.{captureTypedBody, importTypedBody, captureClosureHeader, restoreClosureHeader, captureInitializer, importInitializer}
+use zeno.sema.imageBindings.{ImageBindings, StringIndexTable}
+use zeno.packageArtifactTypes.templateKindClosureHeader
+use zeno.sema.expr.materializePendingBodyByFnId
+use zeno.sema.moduleSummarySema.buildDeclDefIdIndex
 use zeno.sema.decls.stageModuleSummaryPublish
 use zeno.sema.signatures.declarationSignature
 use zeno.sema.parallelCheck.lowerPendingBodiesWithScheduler
@@ -90,6 +98,7 @@ use zeno.sema.state.{BodyReuse, SemaState}
 use zeno.sema.support.{cExternEffects, cloneHirAnnotations, sanitizeSymbolPart}
 use zeno.stableId.{Digest256, fingerprintText, shortFingerprintText}
 use zeno.summaryTypes.{FileSummary, ModuleSummary}
+use zeno.toolchain.{installedRoot, installedTarget, preferInstalledPackages}
 
 const noIdxPa: USize = 18446744073709551615
 
@@ -436,7 +445,7 @@ pub fun injectUpstreamArtifactEffects(
     if artifacts.len() == 0 {
         return 0
     }
-    let fnCount = state.fnMetas.len()
+    var fnCount = state.fnMetas.len()
     if state.bodyReuse.len() < fnCount {
         while state.bodyReuse.len() < fnCount {
             state.bodyReuse.push(.Full)
@@ -454,18 +463,56 @@ pub fun injectUpstreamArtifactEffects(
             let _ = defIdToFn.insert(defId, fi)
         }
     }
-    var defIdToDecl = StringIndexTable.new(state.hir.decls.len() * 2 + 16)
-    for di in 0..state.hir.decls.len() {
-        let defId = state.hir.decls.at(di).defId.view()
-        if defId.len() > 0 {
-            let _ = defIdToDecl.insert(defId, di)
+    let typeIndex = buildDeclDefIdIndex(state)
+    // Closure declarations are lexical children, not module exports. A nested
+    // closure may precede its parent in the producer's function arena.
+    var added = true
+    while added {
+        added = false
+        for ai in 0..artifacts.len() {
+            let art = artifacts.at(ai)
+            if !art.valid { continue }
+            for ti in 0..art.genericTemplates.len() {
+                let t = art.genericTemplates.at(ti)
+                if t.templateKind != templateKindClosureHeader || defIdToFn.get(t.defId.view()) != noIdxPa { continue }
+                let id = restoreClosureHeader(mut state, package, t.hirBody, t.defId.view(), t.memberIndex, defIdToFn, typeIndex)
+                if id != noHirFn {
+                    let _ = defIdToFn.insert(t.defId.view(), id as USize)
+                    added = true
+                }
+            }
         }
     }
+    fnCount = state.fnMetas.len()
+    while state.bodyReuse.len() < fnCount { state.bodyReuse.push(.Restored) }
+    while state.restoredIncompleteMono.len() < fnCount { state.restoredIncompleteMono.push(false) }
     var restored: USize = 0
     for ai in 0..artifacts.len() {
         let art = artifacts.at(ai)
         if !art.valid {
             continue
+        }
+        for ti in 0..art.genericTemplates.len() {
+            let t = art.genericTemplates.at(ti)
+            if t.hirBody.len() == 0 || t.templateKind == templateKindClosureHeader { continue }
+            if t.templateKind == templateKindConstExpr {
+                let di = typeIndex.get(t.defId.view())
+                if di != noHirDecl { let _ = importInitializer(mut state, di, t.hirBody, defIdToFn, typeIndex) }
+                continue
+            }
+            let fi = defIdToFn.get(t.defId.view())
+            if fi < fnCount && state.fnMetas.at(fi).packageName.view() == art.packageName.view() {
+                if state.fnMetas.at(fi).name.view().startsWith("__closure_") {
+                    // Concrete hidden closures may be reached without a mono request.
+                    if importTypedBody(mut state, U32.truncate(fi as U64), t.hirBody, defIdToFn, typeIndex) {
+                        while state.hasImportedTypedBody.len() <= fi { state.hasImportedTypedBody.push(false) }
+                        let _ = state.hasImportedTypedBody.replaceAt(fi, true)
+                    }
+                } else {
+                    while state.pendingHirImages.len() <= fi { state.pendingHirImages.push(ImageSlice.empty()) }
+                    let _ = state.pendingHirImages.replaceAt(fi, t.hirBody.retain())
+                }
+            }
         }
         for fi in 0..art.checkedFunctions.len() {
             let entry = art.checkedFunctions.at(fi)
@@ -524,10 +571,10 @@ pub fun injectUpstreamArtifactEffects(
                     mappedFuncRefs.push(U32.truncate(rFn as U64))
                     continue
                 }
-                let rDecl = defIdToDecl.get(rDef)
-                if rDecl != noIdxPa && rDecl < state.hir.decls.len() &&
-                    state.hir.decls.at(rDecl).kind == HirDeclKind.Interface {
-                    mappedDynIfaces.push(U32.truncate(rDecl as U64))
+                let rDecl = typeIndex.get(rDef)
+                if rDecl != noHirDecl && (rDecl as USize) < state.hir.decls.len() &&
+                    state.hir.decls.at(rDecl as USize).kind == HirDeclKind.Interface {
+                    mappedDynIfaces.push(rDecl)
                 }
             }
             // Fold the upstream closed-package fixed-point `inferredEffects` directly into
@@ -548,6 +595,8 @@ pub fun injectUpstreamArtifactEffects(
             restored += 1
         }
     }
+    state.imageBindings.clear()
+    state.imageBindings.push(ImageBindings { functions: move defIdToFn, declarations: move typeIndex })
     return restored
 }
 
@@ -666,6 +715,7 @@ fun buildUpstreamPlan(
     request: ResolveRequest,
     rootManifest: Manifest,
     builtinRoot: Text,
+    hasInstalledPackages: Bool,
 ) -> Vec<PlannedUpstreamPackage> {
     var plan = Vec::<PlannedUpstreamPackage>.withCapacity(8)
     let rootName = rootManifest.package.name.view()
@@ -674,7 +724,7 @@ fun buildUpstreamPlan(
     let allocDir = pathJoin(builtinRoot, "alloc")
     let stdDir = pathJoin(builtinRoot, "std")
 
-    if rootName != "core" && pathIsDirectory(pathJoin(coreDir.view(), "src").view()) {
+    if rootName != "core" && (hasInstalledPackages || pathIsDirectory(pathJoin(coreDir.view(), "src").view())) {
         plan.push(PlannedUpstreamPackage {
             name: String.from("core"),
             rootDir: move coreDir,
@@ -686,7 +736,7 @@ fun buildUpstreamPlan(
     }
     if rootName != "runtime" {
         let runtimeDir = pathJoin(builtinRoot, "runtime")
-        if pathIsDirectory(pathJoin(runtimeDir.view(), "src").view()) {
+        if hasInstalledPackages || pathIsDirectory(pathJoin(runtimeDir.view(), "src").view()) {
             var deps = Vec::<String>.withCapacity(1)
             deps.push(String.from("core"))
             var trans = Vec::<String>.withCapacity(1)
@@ -702,7 +752,7 @@ fun buildUpstreamPlan(
         }
     }
     if rootName != "core" && rootName != "alloc" && rootName != "runtime" &&
-        pathIsDirectory(pathJoin(allocDir.view(), "src").view()) {
+        (hasInstalledPackages || pathIsDirectory(pathJoin(allocDir.view(), "src").view())) {
         var deps = Vec::<String>.withCapacity(1)
         deps.push(String.from("core"))
         var trans = Vec::<String>.withCapacity(1)
@@ -717,7 +767,7 @@ fun buildUpstreamPlan(
         })
     }
     if hosted && rootName != "core" && rootName != "alloc" && rootName != "runtime" &&
-        rootName != "std" && pathIsDirectory(pathJoin(stdDir.view(), "src").view()) {
+        rootName != "std" && (hasInstalledPackages || pathIsDirectory(pathJoin(stdDir.view(), "src").view())) {
         var deps = Vec::<String>.withCapacity(3)
         deps.push(String.from("core"))
         deps.push(String.from("alloc"))
@@ -1085,6 +1135,26 @@ fun runPackageObjectJob(
 /// extraction, unit planning, and dirty-unit materialization. Immediately returns
 /// the complete `PackageArtifact` (unblocking downstream packages) plus an
 /// optional deferred `PackageObjectJob` when dirty objects need compilation.
+fun needsPackageBody(state: SemaState, id: HirFnId) -> Bool {
+    let owner = state.fnMetaAt(id).ownerDecl
+    return state.hir.function(id).name.view().startsWith("__closure_") || isGenericTemplateFn(state, id) ||
+        (owner != noHirDecl && state.hir.decl(owner).genericParams.len() != 0)
+}
+
+fun capturePackageBodies(mut state: SemaState, mut package: ResolvedPackage, name: Text) -> Vec<Buffer> {
+    let n = state.hir.functions.len()
+    var out = Vec::<Buffer>.withCapacity(n)
+    for i in 0..n {
+        let id = U32.truncate(i as U64)
+        let f = state.hir.function(id)
+        if f.hasBody && state.fnMetaAt(id).packageName.view() == name && needsPackageBody(state, id) {
+            let _ = materializePendingBodyByFnId(mut state, mut package, id)
+            out.push(captureTypedBody(state, id))
+        } else { out.push(Buffer.empty()) }
+    }
+    return move out
+}
+
 fun compilePackageInterfaceStage(
     bodyScheduler: BuildScheduler,
     planned: PlannedUpstreamPackage,
@@ -1174,10 +1244,7 @@ fun compilePackageInterfaceStage(
     } else {
         String.empty()
     }
-    req.preloadedArtifacts = Vec::<PackageArtifact>.withCapacity(scopedUpstream.len())
-    for i in 0..scopedUpstream.len() {
-        req.preloadedArtifacts.push(clonePackageArtifact(scopedUpstream.at(i)))
-    }
+    req.preloadedArtifacts = move scopedUpstream
 
     var resolved = resolvePackage(req)
     var pkgBytesRead = resolved.cacheBytesRead
@@ -1197,6 +1264,10 @@ fun compilePackageInterfaceStage(
 
     // Intra-package continuous incremental frontend & function-level QuerySession stored in `pkgStoreDir`.
     var state = prepareDeclarations(mut package, semaOptions)
+    let publishing = match env.var("ZENO_EXPORT_TEMPLATES") {
+        Some(v) => v.view() == "1"
+        None => false
+    }
     var pkgSession = beginQuerySessionInCacheWithDigest(
         options,
         req,
@@ -1208,8 +1279,9 @@ fun compilePackageInterfaceStage(
         compilerDigest,
     )
     var pkgBodyReused = pkgSession.probeCheckBodies(mut state, package)
-    let _ = injectUpstreamArtifactEffects(mut state, package, scopedUpstream)
+    let _ = injectUpstreamArtifactEffects(mut state, package, req.preloadedArtifacts)
     lowerPendingBodiesWithScheduler(mut state, mut package, bodyScheduler.share())
+    var templateBodies = if publishing { capturePackageBodies(mut state, mut package, planned.name.view()) } else { Vec::<Buffer>.withCapacity(0) }
     var pkgSummary = finalizeState(mut state, mut package, semaOptions)
     if pkgBodyReused > 0 && !pkgSummary.checkedCleanup {
         state = prepareDeclarations(mut package, semaOptions)
@@ -1224,8 +1296,9 @@ fun compilePackageInterfaceStage(
             compilerDigest,
         )
         pkgBodyReused = pkgSession.probeCheckBodies(mut state, package)
-        let _ = injectUpstreamArtifactEffects(mut state, package, scopedUpstream)
+        let _ = injectUpstreamArtifactEffects(mut state, package, req.preloadedArtifacts)
         lowerPendingBodiesWithScheduler(mut state, mut package, bodyScheduler.share())
+        if publishing { templateBodies = capturePackageBodies(mut state, mut package, planned.name.view()) }
         pkgSummary = finalizeState(mut state, mut package, semaOptions)
     }
     let _ = pkgSession.analyzeEffectCutoffWithTarjanScc(state)
@@ -1259,6 +1332,12 @@ fun compilePackageInterfaceStage(
     }
     var fileSummaries = Vec::<FileSummary>.withCapacity(16)
     var moduleFilePaths = Vec::<String>.withCapacity(16)
+    if publishing {
+        if sourceImplHash.len() == 0 || writeBytesAtomicSafe(pathJoin(pkgStoreDir, "source.id").view(), sourceImplHash.asBytes()) != sourceImplHash.len() {
+            emptyOut.diagnostics.push(makeToolchainDiagnostic("could not publish package source.id"))
+            return move emptyOut
+        }
+    }
     var moduleSummaries = Vec::<ModuleSummary>.withCapacity(16)
     for mi in 0..modCount {
         let m = package.modules.at(mi)
@@ -1372,8 +1451,8 @@ fun compilePackageInterfaceStage(
     var upstreamSymSet = StringIndexTable.new(512)
     var precompiledSymbols = Vec::<String>.withCapacity(256)
     var refsStdEnv = false
-    for ui in 0..scopedUpstream.len() {
-        let up = scopedUpstream.at(ui)
+    for ui in 0..req.preloadedArtifacts.len() {
+        let up = req.preloadedArtifacts.at(ui)
         if !planned.isBuiltin && up.objectManifest.referencesStdEnv {
             refsStdEnv = true
         }
@@ -1391,7 +1470,8 @@ fun compilePackageInterfaceStage(
     // 5. GenericTemplates — generic fn/method & non-literal const templates
     var genericTemplates = Vec::<PackageTemplateEntry>.withCapacity(32)
 
-    for fi in 0..stableFnCount {
+    let exportedFnCount = if publishing { templateBodies.len() } else { stableFnCount }
+    for fi in 0..exportedFnCount {
         if fi >= state.hir.functions.len() {
             break
         }
@@ -1399,7 +1479,7 @@ fun compilePackageInterfaceStage(
         let func = state.hir.function(fnId)
         let meta = state.fnMetas.at(fi)
         if func.defId.len() == 0 || isMonoInstanceFn(func) || func.isExample ||
-            func.name.view().startsWith("__closure_") {
+            (!publishing && func.name.view().startsWith("__closure_")) {
             continue
         }
         if func.moduleId >= modCount ||
@@ -1411,7 +1491,6 @@ fun compilePackageInterfaceStage(
         var bHash = String.from(meta.bodyHash.view())
         var bStart = meta.bodyStartByte
         var bEnd = meta.bodyEndByte
-        var srcSlice = String.empty()
         let modRef = package.modules.at(func.moduleId)
         if meta.hasBody && modRef.parsed && meta.astBlockId < modRef.arena.blocks.len() {
             let sp = modRef.arena.block(meta.astBlockId).span
@@ -1421,9 +1500,6 @@ fun compilePackageInterfaceStage(
                 let sliceText = modRef.sourceText.view().slice(bStart, bEnd)
                 if bHash.len() == 0 {
                     bHash = fingerprintText(sliceText)
-                }
-                if isGen {
-                    srcSlice = String.from(sliceText)
                 }
             }
         }
@@ -1538,7 +1614,22 @@ fun compilePackageInterfaceStage(
             hasClosures: meta.hasClosures,
         })
 
-        if isGen && meta.hasBody {
+        if func.name.view().startsWith("__closure_") {
+            genericTemplates.push(PackageTemplateEntry {
+                defId: String.from(func.defId.view()), modulePath: String.from(modRef.modulePath.view()),
+                itemIndex: 0, memberIndex: func.closureCaptureCount, bodyStartByte: 0, bodyEndByte: 0,
+                bodyHash: String.empty(), templateKind: templateKindClosureHeader,
+                hirBody: ImageSlice.fromBuffer(captureClosureHeader(state, package, fnId)),
+            })
+        }
+        if needsPackageBody(state, fnId) && meta.hasBody {
+            let body = if fi < templateBodies.len() { templateBodies.replaceAt(fi, Buffer.empty()) } else { Buffer.empty() }
+            if publishing && body.len() == 0 {
+                var msg = String.from("cannot publish checked HIR for ")
+                msg.push(func.qualifiedName.view())
+                emptyOut.diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                return move emptyOut
+            }
             genericTemplates.push(PackageTemplateEntry {
                 defId: String.from(func.defId.view()),
                 modulePath: String.from(modRef.modulePath.view()),
@@ -1548,7 +1639,7 @@ fun compilePackageInterfaceStage(
                 bodyEndByte: bEnd,
                 bodyHash: move bHash,
                 templateKind: templateKindGenericFn,
-                sourceSlice: move srcSlice,
+                hirBody: ImageSlice.fromBuffer(move body),
             })
         }
     }
@@ -1570,7 +1661,6 @@ fun compilePackageInterfaceStage(
         var cHash = String.from(pc.exprHash.view())
         var cStart: USize = 0
         var cEnd: USize = 0
-        var cSlice = String.empty()
         if modRef.parsed && pc.exprNode < modRef.arena.exprs.len() {
             let sp = modRef.arena.exprs.at(pc.exprNode).span
             if sp.begin.byte < sp.end.byte && sp.end.byte <= modRef.sourceText.len() {
@@ -1580,7 +1670,6 @@ fun compilePackageInterfaceStage(
                 if cHash.len() == 0 {
                     cHash = fingerprintText(sliceText)
                 }
-                cSlice = String.from(sliceText)
             }
         }
         genericTemplates.push(PackageTemplateEntry {
@@ -1592,7 +1681,7 @@ fun compilePackageInterfaceStage(
             bodyEndByte: cEnd,
             bodyHash: move cHash,
             templateKind: templateKindConstExpr,
-            sourceSlice: move cSlice,
+            hirBody: if publishing { ImageSlice.fromBuffer(captureInitializer(state, pc.declId)) } else { ImageSlice.empty() },
         })
     }
 
@@ -1895,7 +1984,7 @@ fun compilePackageInterfaceStage(
         }
         let pkgUnitCount = resolvedPackageUnitCount(options.jobs, options.release, pkgOwnedFnCount)
         let scopedUpLink = collectUpstreamLinkSummary(
-            scopedUpstream,
+            req.preloadedArtifacts,
             package.rootManifest.target.profile,
         )
         var pkgPlan = planDevCodegenUnitsWithDigests(
@@ -2459,10 +2548,14 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
         return move result
     }
     let builtinRoot = discoverBuiltinRoot(request)
-    if builtinRoot.len() == 0 || !pathIsDirectory(builtinRoot.view()) {
+    let sdk = installedRoot(options.programPath.view())
+    let targetDir = installedTarget(sdk.view(), rootManifest.target.triple.view())
+    let useInstalled = targetDir.len() > 0 && preferInstalledPackages() &&
+        rootManifest.target.cpu.len() == 0 && rootManifest.target.features.len() == 0
+    if builtinRoot.len() == 0 || (!useInstalled && !pathIsDirectory(builtinRoot.view())) {
         return move result
     }
-    var plan = buildUpstreamPlan(request, rootManifest, builtinRoot.view())
+    var plan = buildUpstreamPlan(request, rootManifest, builtinRoot.view(), useInstalled)
     if !fullMode {
         var interfacePlan = Vec::<PlannedUpstreamPackage>.withCapacity(2)
         for pi in 0..plan.len() {
@@ -2537,7 +2630,32 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             let planned = plan.at(pi)
             let pkgNoObjects = planned.noObjects || !needObjectsEffective
             let pkgNeedObjects = !pkgNoObjects
-            let sourceImplHash = match discoverPackageSourceFingerprint(
+            var installedStore = String.empty()
+            var installedId = String.empty()
+            let compiledDep = !planned.isBuiltin && planned.rootDir.view().endsWith(".zpkg")
+            if compiledDep {
+                installedStore = String.from(planned.rootDir.view())
+            } else if useInstalled && planned.isBuiltin {
+                var filename = String.from(planned.name.view())
+                filename.push(".zpkg")
+                installedStore = pathJoin(pathJoin(targetDir.view(), "packages").view(), filename.view())
+            }
+            if installedStore.len() > 0 {
+                match readToString(pathJoin(installedStore.view(), "source.id").view()) {
+                    Ok(id) => { if id.len() == 32 { installedId = move id } }
+                    Err(_) => {}
+                }
+            }
+            if compiledDep && installedId.len() == 0 {
+                result.ok = false
+                var msg = String.from("invalid compiled package identity: ")
+                msg.push(planned.name.view())
+                result.diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                return move result
+            }
+            let sourceImplHash = if installedId.len() > 0 {
+                move installedId
+            } else { match discoverPackageSourceFingerprint(
                 planned.name.view(),
                 planned.rootDir.view(),
             ) {
@@ -2548,6 +2666,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                     result.elapsedNs = start.elapsed().nanos
                     return move result
                 }
+            }
             }
             var directDepFps = Vec::<PackageDepFp>.withCapacity(planned.directDepNames.len())
             for di in 0..planned.directDepNames.len() {
@@ -2588,7 +2707,8 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                 (planned.isBuiltin &&
                     (rootManifest.panic.strategy == PanicStrategy.Handler ||
                         rootManifest.oom.strategy == OomStrategy.Handler)) {
-                let mPath = pathJoin(planned.rootDir.view(), "Zeno.toml")
+                let mPath = pathJoin(if installedStore.len() > 0 { installedStore.view() }
+                    else { planned.rootDir.view() }, "Zeno.toml")
                 if pathIsFile(mPath.view()) {
                     let parsedRuntime = parseManifestFile(0, mPath.view())
                     if parsedRuntime.hasManifest {
@@ -2617,7 +2737,12 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             }
 
             var readStores = Vec::<String>.withCapacity(3)
-            if !layout.isolatedOverride {
+            if installedStore.len() > 0 {
+                if rootManifest.target.cpu.len() == 0 && rootManifest.target.features.len() == 0 {
+                    readStores.push(String.from(installedStore.view()))
+                }
+            }
+            if !layout.isolatedOverride && !compiledDep && !(planned.isBuiltin && sdk.len() > 0) {
                 let primary = packageBuildPrimaryDir(planned.rootDir.view())
                 if primary.len() > 0 {
                     readStores.push(move primary)
@@ -2647,6 +2772,17 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                         pkgNeedObjects,
                     ) {
                         Some(loaded) => {
+                            if compiledDep {
+                                let a = loaded.artifact
+                                let actual = computePackageCheckKey(a.packageName.view(), a.targetOs,
+                                    a.targetTriple.view(), a.profileCode, a.panicStrategyCode,
+                                    a.panicStackCode, a.oomStrategyCode, a.compilerDigest.view(),
+                                    a.implementationFingerprint.view(), a.dependencyFingerprints)
+                                if actual.view() != checkKey.view() || (pkgNeedObjects &&
+                                    (a.releaseMode != options.release || a.clangDigest.view() != clangDigest.view())) {
+                                    continue
+                                }
+                            }
                             var irHashesOk = true
                             var hitHashes = Vec::<String>.withCapacity(0)
                             if options.hasIrManifest && pkgNeedObjects {
@@ -2679,7 +2815,23 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                                 })
                             }
                             slotIsHit.push(true)
-                            slotHitArtifacts.push(Some(move loaded.artifact))
+                            var artifact = move loaded.artifact
+                            if artifact.fileSummaries.len() > 0 {
+                                // Diagnostic paths are logical; rebind source fallback to this installation.
+                                var prefix = String.from("lib/zeno/")
+                                prefix.push(planned.name.view())
+                                prefix.push("/")
+                                artifact.moduleFilePaths.clear()
+                                for fi in 0..artifact.fileSummaries.len() {
+                                    let display = artifact.fileSummaries.at(fi).displayPath.view()
+                                    let rel = if display.startsWith(prefix.view()) {
+                                        display.dropFirst(prefix.len())
+                                    } else { display }
+                                    artifact.moduleFilePaths.push(pathJoin(planned.rootDir.view(), rel))
+                                }
+                                artifact.packageRootDir = String.from(planned.rootDir.view())
+                            }
+                            slotHitArtifacts.push(Some(move artifact))
                             slotHitObjCount.push(objCount)
                             slotHitBytes.push(loaded.bytesRead)
                             loadedHit = true
@@ -2690,12 +2842,36 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                 }
             }
             if !loadedHit {
-                let writeStoreDir = resolvePackageWriteStoreDir(
+                if installedStore.len() > 0 {
+                    let sourceHash = discoverPackageSourceFingerprint(planned.name.view(), planned.rootDir.view())
+                    match sourceHash {
+                        Some(h) => {
+                            if h.view() != sourceImplHash.view() {
+                                result.ok = false
+                                result.diagnostics.push(makeToolchainDiagnostic(
+                                    "installed standard package and fallback sources have different identities"))
+                                return move result
+                            }
+                        }
+                        None => {
+                            var msg = String.from("no matching installed package or fallback sources: ")
+                            msg.push(planned.name.view())
+                            msg.push(" for ")
+                            msg.push(triple)
+                            result.ok = false
+                            result.diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                            return move result
+                        }
+                    }
+                }
+                let writeStoreDir = if (compiledDep || (planned.isBuiltin && sdk.len() > 0)) && pkgNeedObjects {
+                    packageBuildFallbackDir(layout, planned.name.view())
+                } else { resolvePackageWriteStoreDir(
                     layout,
                     planned.name.view(),
                     planned.rootDir.view(),
                     pkgNeedObjects,
-                )
+                ) }
                 slotIsHit.push(false)
                 slotHitArtifacts.push(None)
                 slotHitObjCount.push(0)

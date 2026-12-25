@@ -1,0 +1,598 @@
+//! Native pre-monomorphization HIR image. Node references are body-local;
+//! nominal types and callees are rebound against the consumer's declarations.
+use zeno.cache.codec.ImageSlice
+use core.char.parseF64
+use zeno.cache.codec.{BinWriter, BinReader, StrPoolBuilder, Hash16PoolBuilder, StrPool, Hash16Pool}
+use zeno.resolve.moduleSummary.{writeFnBin, readFnBin, cloneFnSummary}
+use zeno.sema.moduleSummarySema.{captureFnSummaryMemo, restoreFnSummaryIntoState}
+use zeno.sema.support.{cloneHirGenericParams, setCurrentModule}
+use zeno.hir.{ResolvedPackage, noSymbol}
+use zeno.packageArtifactTypes.{PackageArtifact, templateKindConstExpr}
+use zeno.sema.moduleSummarySema.buildDeclDefIdIndex
+use zeno.cache.hirTags.{putExprKind, getExprKind, putStmtKind, getStmtKind, putAccessMode, getAccessMode, putViewKind, getViewKind, putCallKind, getCallKind, putBuiltinOp, getBuiltinOp, putUnaryOp, getUnaryOp, putBinaryOp, getBinaryOp, putAssignOp, getAssignOp, putPatternKind, getPatternKind, putGenericArgKind, getGenericArgKind, putConstKind, getConstKind}
+use zeno.hir.{HirModule, HirBodyId, HirFnId, HirTypeId, HirExprId, HirStmt, HirLocalInfo, HirPatternField, HirMatchArm, HirGenericArg, HirCapture, noHirBody, noHirDecl, noHirFn, noHirExpr, noHirPattern, noHirType, noHirLocal, emptyHirConstCompact, emptyHirPatternId}
+use zeno.diag.Span
+use zeno.index.indexSentinelU32
+use zeno.sema.state.SemaState
+use zeno.sema.moduleSummarySema.{encodeTypeWithParams, decodeTypeWithParams}
+use zeno.sema.types.typeGenericTypeArgs
+use zeno.sema.imageBindings.{DeclDefIdIndex, StringIndexTable}
+
+
+struct ImageWriter {
+    w: BinWriter
+    slots: Vec<HirTypeId>
+    exprs: Vec<U32>
+    bodies: Vec<U32>
+    pats: Vec<U32>
+    failed: Bool
+}
+struct ImageReader {
+    r: BinReader
+    slots: Vec<HirTypeId>
+    exprs: Vec<U32>
+    bodies: Vec<U32>
+    pats: Vec<U32>
+    span: Span
+    localCount: USize
+}
+
+fun typeSlots(state: SemaState, id: HirFnId) -> Vec<HirTypeId> {
+    var slots = typeGenericTypeArgs(state, state.fnMetaAt(id).receiverType)
+    for i in 0..state.fnMetaAt(id).genericParams.len() { slots.push(state.fnMetaAt(id).genericParams.at(i).typeId) }
+    return move slots
+}
+
+fun putType(mut a: ImageWriter, h: HirModule, ty: HirTypeId) {
+    a.w.writeTextInline(encodeTypeWithParams(h, ty, a.slots).view())
+}
+fun getType(mut a: ImageReader, mut s: SemaState, ds: DeclDefIdIndex) -> Option<HirTypeId> {
+    let text = a.r.readTextInline()
+    return decodeTypeWithParams(mut s, ds, text.view(), a.slots, a.span)
+}
+fun putDef(mut a: ImageWriter, h: HirModule, id: U32, func: Bool) {
+    if id == indexSentinelU32 { a.w.writeTextInline("")
+    } else if func {
+        let f = h.function(id)
+        if f.defId.len() == 0 || (f.instanceId.len() > 0 && f.instanceId.view() != f.defId.view()) { a.failed = true }
+        a.w.writeTextInline(f.defId.view())
+    } else {
+        if h.decl(id).defId.len() == 0 { a.failed = true }
+        a.w.writeTextInline(h.decl(id).defId.view())
+    }
+}
+fun getDef(mut a: ImageReader, fs: StringIndexTable, ds: DeclDefIdIndex, func: Bool) -> Option<U32> {
+    let key = a.r.readTextInline()
+    if key.len() == 0 { return Some(indexSentinelU32) }
+    if func {
+        let idx = fs.get(key.view())
+        if idx >= indexSentinelU32 as USize { return None }
+        return Some(U32.truncate(idx as U64))
+    }
+    let id = ds.get(key.view())
+    if id == noHirDecl { return None }
+    return Some(id)
+}
+fun getLocal(mut a: ImageReader) -> Option<U32> {
+    let id = a.r.readU32()
+    if id != noHirLocal && (id as USize) >= a.localCount { return None }
+    return Some(id)
+}
+fun count(mut a: ImageReader) -> Option<USize> {
+    let n = a.r.readUsize()
+    if !a.r.ok() || n > a.r.remaining() { return None }
+    return Some(n)
+}
+fun putConst(mut a: ImageWriter, h: HirModule, id: U32) {
+    a.w.writeBool(id != indexSentinelU32)
+    if id == indexSentinelU32 { return }
+    let v = h.constAt(id)
+    putConstKind(mut a.w, v.kind)
+    putType(mut a, h, v.typeId)
+    match v.kind {
+        .Unit => {}
+        .Int => a.w.writeI64(v.intValue)
+        .UInt => a.w.writeU64(v.uintValue)
+        .Char => a.w.writeU32(v.charValue)
+        .Bool => a.w.writeBool(v.boolValue)
+        .String => a.w.writeTextInline(h.resolveSymbol(v.stringId))
+        .Float => { var t = String.empty()
+            t.pushFormat(v.floatValue)
+            a.w.writeTextInline(t.view())
+        }
+    }
+}
+fun getConst(mut a: ImageReader, mut s: SemaState, ds: DeclDefIdIndex) -> Option<U32> {
+    if !a.r.readBool() { return Some(indexSentinelU32) }
+    var v = emptyHirConstCompact()
+    v.kind = getConstKind(mut a.r)?
+    v.typeId = getType(mut a, mut s, ds)?
+    match v.kind {
+        .Unit => {}
+        .Int => { v.intValue = a.r.readI64() }
+        .UInt => { v.uintValue = a.r.readU64() }
+        .Char => { v.charValue = a.r.readU32() }
+        .Bool => { v.boolValue = a.r.readBool() }
+        .String => { v.stringId = s.hir.internSymbol(a.r.readTextInline().view()) }
+        .Float => { v.floatValue = match parseF64(a.r.readTextInline().view()) { Ok(x) => x, Err(_) => return None } }
+    }
+    return Some(s.hir.addConstCompact(v))
+}
+
+fun putBody(mut a: ImageWriter, h: HirModule, id: U32, depth: USize) {
+    if a.failed || depth > 256 { a.failed = true
+        return }
+    if id == indexSentinelU32 { a.w.writeU8(0)
+        return }
+    for i in 0..a.bodies.len() {
+        if a.bodies.at(i) == id { a.w.writeU8(1)
+            a.w.writeUsize(i)
+            return }
+    }
+    a.w.writeU8(2)
+    let x = h.body(id)
+    a.w.writeSpan(h.spanOf(x.spanId))
+    a.w.writeBool(x.hasTail)
+    putExpr(mut a, h, x.tailExpr, depth + 1)
+    a.w.writeUsize(x.stmtCount())
+    for j in 0..x.stmtCount() {
+        let row = h.bodyStmtAt(id, j)
+        a.w.writeSpan(h.spanOf(row.spanId))
+        putStmtKind(mut a.w, row.kind)
+        putPat(mut a, h, row.pattern, depth + 1)
+        a.w.writeBool(row.isMutable)
+        putType(mut a, h, row.typeId)
+        putExpr(mut a, h, row.expr, depth + 1)
+        a.w.writeBool(row.hasTypeAnnotation)
+    }
+    a.bodies.push(id)
+}
+
+fun getBody(mut a: ImageReader, mut s: SemaState, fs: StringIndexTable, ds: DeclDefIdIndex, depth: USize) -> Option<U32> {
+    if depth > 256 || !a.r.ok() { return None }
+    let tag = a.r.readU8()
+    if tag == 0 { return Some(indexSentinelU32) }
+    if tag == 1 {
+        let i = a.r.readUsize()
+        if i >= a.bodies.len() { return None }
+        return Some(a.bodies.at(i))
+    }
+    if tag != 2 { return None }
+    let vspanId = s.hir.internSpan(a.r.readSpan(a.span.file))
+    let vhasTail = a.r.readBool()
+    let vtailExpr = getExpr(mut a, mut s, fs, ds, depth + 1)?
+    let nstmts = count(mut a)?
+    var stmts = Vec::<HirStmt>.withCapacity(nstmts)
+    for _ in 0..nstmts {
+        let vspanId = s.hir.internSpan(a.r.readSpan(a.span.file))
+        let vkind = getStmtKind(mut a.r)?
+        let vpattern = getPat(mut a, mut s, fs, ds, depth + 1)?
+        let visMutable = a.r.readBool()
+        let vtypeId = getType(mut a, mut s, ds)?
+        let vexpr = getExpr(mut a, mut s, fs, ds, depth + 1)?
+        let vhasTypeAnnotation = a.r.readBool()
+        stmts.push(HirStmt { spanId: vspanId, kind: vkind, pattern: vpattern, isMutable: visMutable, typeId: vtypeId, expr: vexpr, hasTypeAnnotation: vhasTypeAnnotation })
+    }
+    if !a.r.ok() { return None }
+    let result = s.hir.addBodyWithStmts(s.hir.spanOf(vspanId), move stmts, vhasTail, vtailExpr)
+    a.bodies.push(result)
+    return Some(result)
+}
+
+fun putPat(mut a: ImageWriter, h: HirModule, id: U32, depth: USize) {
+    if a.failed || depth > 256 { a.failed = true
+        return }
+    if id == indexSentinelU32 { a.w.writeU8(0)
+        return }
+    for i in 0..a.pats.len() {
+        if a.pats.at(i) == id { a.w.writeU8(1)
+            a.w.writeUsize(i)
+            return }
+    }
+    a.w.writeU8(2)
+    let x = h.pattern(id)
+    a.w.writeSpan(h.spanOf(x.spanId))
+    putType(mut a, h, x.typeId)
+    putPatternKind(mut a.w, x.kind)
+    a.w.writeTextInline(h.resolveSymbol(x.nameId))
+    a.w.writeU32(x.localId)
+    putDef(mut a, h, x.declId, false)
+    a.w.writeU32(x.variantIndex)
+    a.w.writeU32(x.restIndex)
+    putConst(mut a, h, x.literalId)
+    putConst(mut a, h, x.upperLiteralId)
+    a.w.writeBool(x.isMutable)
+    a.w.writeBool(x.inclusive)
+    a.w.writeBool(x.hasRest)
+    putPat(mut a, h, x.subpattern, depth + 1)
+    a.w.writeUsize(x.elemCount())
+    for j in 0..x.elemCount() {
+        let row = h.patternElemAt(id, j)
+        putPat(mut a, h, row, depth + 1)
+    }
+    a.w.writeUsize(x.fieldCount())
+    for j in 0..x.fieldCount() {
+        let row = h.patternFieldAt(id, j)
+        a.w.writeSpan(h.spanOf(row.spanId))
+        a.w.writeTextInline(h.resolveSymbol(row.nameId))
+        a.w.writeU32(row.fieldIndex)
+        putPat(mut a, h, row.pattern, depth + 1)
+        a.w.writeBool(row.shorthand)
+    }
+    a.pats.push(id)
+}
+
+fun getPat(mut a: ImageReader, mut s: SemaState, fs: StringIndexTable, ds: DeclDefIdIndex, depth: USize) -> Option<U32> {
+    if depth > 256 || !a.r.ok() { return None }
+    let tag = a.r.readU8()
+    if tag == 0 { return Some(indexSentinelU32) }
+    if tag == 1 {
+        let i = a.r.readUsize()
+        if i >= a.pats.len() { return None }
+        return Some(a.pats.at(i))
+    }
+    if tag != 2 { return None }
+    let vspanId = s.hir.internSpan(a.r.readSpan(a.span.file))
+    let vtypeId = getType(mut a, mut s, ds)?
+    let vkind = getPatternKind(mut a.r)?
+    let vnameId = s.hir.internSymbol(a.r.readTextInline().view())
+    let vlocalId = getLocal(mut a)?
+    let vdeclId = getDef(mut a, fs, ds, false)?
+    let vvariantIndex = a.r.readU32()
+    let vrestIndex = a.r.readU32()
+    let vliteralId = getConst(mut a, mut s, ds)?
+    let vupperLiteralId = getConst(mut a, mut s, ds)?
+    let visMutable = a.r.readBool()
+    let vinclusive = a.r.readBool()
+    let vhasRest = a.r.readBool()
+    let vsubpattern = getPat(mut a, mut s, fs, ds, depth + 1)?
+    let nelems = count(mut a)?
+    var elems = Vec::<U32>.withCapacity(nelems)
+    for _ in 0..nelems {
+        elems.push(getPat(mut a, mut s, fs, ds, depth + 1)?)
+    }
+    let nfields = count(mut a)?
+    var fields = Vec::<HirPatternField>.withCapacity(nfields)
+    for _ in 0..nfields {
+        let vspanId = s.hir.internSpan(a.r.readSpan(a.span.file))
+        let vnameId = s.hir.internSymbol(a.r.readTextInline().view())
+        let vfieldIndex = a.r.readU32()
+        let vpattern = getPat(mut a, mut s, fs, ds, depth + 1)?
+        let vshorthand = a.r.readBool()
+        fields.push(HirPatternField { spanId: vspanId, nameId: vnameId, fieldIndex: vfieldIndex, pattern: vpattern, shorthand: vshorthand })
+    }
+    if !a.r.ok() { return None }
+    var p = emptyHirPatternId(noHirPattern, vspanId, vtypeId, vkind)
+    p.nameId = vnameId
+    p.localId = vlocalId
+    p.declId = vdeclId
+    p.variantIndex = vvariantIndex
+    p.restIndex = vrestIndex
+    p.literalId = vliteralId
+    p.upperLiteralId = vupperLiteralId
+    p.isMutable = visMutable
+    p.inclusive = vinclusive
+    p.hasRest = vhasRest
+    p.subpattern = vsubpattern
+    let (es, el) = s.hir.addPatternElems(move elems)
+    let (fs0, fl) = s.hir.addPatternFields(move fields)
+    p.elemStart = es
+    p.elemLen = el
+    p.fieldStart = fs0
+    p.fieldLen = fl
+    let result = s.hir.addPattern(p)
+    a.pats.push(result)
+    return Some(result)
+}
+
+fun putExpr(mut a: ImageWriter, h: HirModule, id: U32, depth: USize) {
+    if a.failed || depth > 256 { a.failed = true
+        return }
+    if id == indexSentinelU32 { a.w.writeU8(0)
+        return }
+    for i in 0..a.exprs.len() {
+        if a.exprs.at(i) == id { a.w.writeU8(1)
+            a.w.writeUsize(i)
+            return }
+    }
+    a.w.writeU8(2)
+    let x = h.expr(id)
+    a.w.writeSpan(h.spanOf(x.spanId))
+    putType(mut a, h, x.typeId)
+    putExprKind(mut a.w, x.kind)
+    putAccessMode(mut a.w, x.access)
+    putCallKind(mut a.w, x.callKind)
+    putBuiltinOp(mut a.w, x.builtinOp)
+    putUnaryOp(mut a.w, x.unaryOp)
+    putBinaryOp(mut a.w, x.binaryOp)
+    putAssignOp(mut a.w, x.assignOp)
+    a.w.writeBool(x.mutableFlag)
+    a.w.writeTextInline(h.resolveSymbol(x.nameId))
+    a.w.writeU32(x.indexValue)
+    a.w.writeU32(x.localId)
+    putDef(mut a, h, x.declId, false)
+    putDef(mut a, h, x.fnId, true)
+    putType(mut a, h, x.targetType)
+    putExpr(mut a, h, x.lhs, depth + 1)
+    putExpr(mut a, h, x.rhs, depth + 1)
+    putExpr(mut a, h, x.third, depth + 1)
+    putPat(mut a, h, x.patternId, depth + 1)
+    putBody(mut a, h, x.bodyId, depth + 1)
+    putBody(mut a, h, x.elseBodyId, depth + 1)
+    if x.kind == .Literal { putConst(mut a, h, x.payloadId) }
+    a.w.writeUsize(h.exprArgCount(id))
+    for j in 0..h.exprArgCount(id) {
+        let row = h.exprArgAt(id, j)
+        putExpr(mut a, h, row, depth + 1)
+    }
+    a.w.writeUsize(h.exprGenericArgCount(id))
+    for j in 0..h.exprGenericArgCount(id) {
+        let row = h.exprGenericArgAt(id, j)
+        putGenericArgKind(mut a.w, row.kind)
+        putType(mut a, h, row.typeId)
+        a.w.writeI64(row.intValue)
+        a.w.writeBool(row.boolValue)
+        a.w.writeTextInline(row.stringValue.view())
+    }
+    a.w.writeUsize(h.exprArmCount(id))
+    for j in 0..h.exprArmCount(id) {
+        let row = h.exprArmAt(id, j)
+        a.w.writeSpan(h.spanOf(row.spanId))
+        putPat(mut a, h, row.pattern, depth + 1)
+        putExpr(mut a, h, row.guardExpr, depth + 1)
+        putBody(mut a, h, row.body, depth + 1)
+        a.w.writeBool(row.hasGuard)
+    }
+    a.w.writeUsize(h.exprCaptureCount(id))
+    for j in 0..h.exprCaptureCount(id) {
+        let row = h.exprCaptureAt(id, j)
+        a.w.writeU32(row.localId)
+        putType(mut a, h, row.typeId)
+        a.w.writeTextInline(h.resolveSymbol(row.nameId))
+        putAccessMode(mut a.w, row.access)
+    }
+    a.exprs.push(id)
+}
+
+fun getExpr(mut a: ImageReader, mut s: SemaState, fs: StringIndexTable, ds: DeclDefIdIndex, depth: USize) -> Option<U32> {
+    if depth > 256 || !a.r.ok() { return None }
+    let tag = a.r.readU8()
+    if tag == 0 { return Some(indexSentinelU32) }
+    if tag == 1 {
+        let i = a.r.readUsize()
+        if i >= a.exprs.len() { return None }
+        return Some(a.exprs.at(i))
+    }
+    if tag != 2 { return None }
+    let vspanId = s.hir.internSpan(a.r.readSpan(a.span.file))
+    let vtypeId = getType(mut a, mut s, ds)?
+    let vkind = getExprKind(mut a.r)?
+    let vaccess = getAccessMode(mut a.r)?
+    let vcallKind = getCallKind(mut a.r)?
+    let vbuiltinOp = getBuiltinOp(mut a.r)?
+    let vunaryOp = getUnaryOp(mut a.r)?
+    let vbinaryOp = getBinaryOp(mut a.r)?
+    let vassignOp = getAssignOp(mut a.r)?
+    let vmutableFlag = a.r.readBool()
+    let vnameId = s.hir.internSymbol(a.r.readTextInline().view())
+    let vindexValue = a.r.readU32()
+    let vlocalId = getLocal(mut a)?
+    let vdeclId = getDef(mut a, fs, ds, false)?
+    let vfnId = getDef(mut a, fs, ds, true)?
+    let vtargetType = getType(mut a, mut s, ds)?
+    let vlhs = getExpr(mut a, mut s, fs, ds, depth + 1)?
+    let vrhs = getExpr(mut a, mut s, fs, ds, depth + 1)?
+    let vthird = getExpr(mut a, mut s, fs, ds, depth + 1)?
+    let vpatternId = getPat(mut a, mut s, fs, ds, depth + 1)?
+    let vbodyId = getBody(mut a, mut s, fs, ds, depth + 1)?
+    let velseBodyId = getBody(mut a, mut s, fs, ds, depth + 1)?
+    var lit = indexSentinelU32
+    if vkind == .Literal { lit = getConst(mut a, mut s, ds)? }
+    let nargs = count(mut a)?
+    var args = Vec::<U32>.withCapacity(nargs)
+    for _ in 0..nargs {
+        args.push(getExpr(mut a, mut s, fs, ds, depth + 1)?)
+    }
+    let ngenerics = count(mut a)?
+    var generics = Vec::<HirGenericArg>.withCapacity(ngenerics)
+    for _ in 0..ngenerics {
+        let vkind = getGenericArgKind(mut a.r)?
+        let vtypeId = getType(mut a, mut s, ds)?
+        let vintValue = a.r.readI64()
+        let vboolValue = a.r.readBool()
+        let vstringValue = a.r.readTextInline()
+        generics.push(HirGenericArg { kind: vkind, typeId: vtypeId, intValue: vintValue, boolValue: vboolValue, stringValue: move vstringValue })
+    }
+    let narms = count(mut a)?
+    var arms = Vec::<HirMatchArm>.withCapacity(narms)
+    for _ in 0..narms {
+        let vspanId = s.hir.internSpan(a.r.readSpan(a.span.file))
+        let vpattern = getPat(mut a, mut s, fs, ds, depth + 1)?
+        let vguardExpr = getExpr(mut a, mut s, fs, ds, depth + 1)?
+        let vbody = getBody(mut a, mut s, fs, ds, depth + 1)?
+        let vhasGuard = a.r.readBool()
+        arms.push(HirMatchArm { spanId: vspanId, pattern: vpattern, guardExpr: vguardExpr, body: vbody, hasGuard: vhasGuard })
+    }
+    let ncaps = count(mut a)?
+    var caps = Vec::<HirCapture>.withCapacity(ncaps)
+    for _ in 0..ncaps {
+        let vlocalId = getLocal(mut a)?
+        let vtypeId = getType(mut a, mut s, ds)?
+        let vnameId = s.hir.internSymbol(a.r.readTextInline().view())
+        let vaccess = getAccessMode(mut a.r)?
+        caps.push(HirCapture { localId: vlocalId, typeId: vtypeId, nameId: vnameId, access: vaccess })
+    }
+    if !a.r.ok() { return None }
+    var e = s.hir.newExpr(s.hir.spanOf(vspanId), vtypeId, vkind)
+    e.access = vaccess
+    e.callKind = vcallKind
+    e.builtinOp = vbuiltinOp
+    e.unaryOp = vunaryOp
+    e.binaryOp = vbinaryOp
+    e.assignOp = vassignOp
+    e.mutableFlag = vmutableFlag
+    e.nameId = vnameId
+    e.indexValue = vindexValue
+    e.localId = vlocalId
+    e.declId = vdeclId
+    e.fnId = vfnId
+    e.targetType = vtargetType
+    e.lhs = vlhs
+    e.rhs = vrhs
+    e.third = vthird
+    e.patternId = vpatternId
+    e.bodyId = vbodyId
+    e.elseBodyId = velseBodyId
+    if vkind == .Literal { e.payloadId = lit }
+    let result = s.hir.addExpr(e)
+    if args.len() > 0 { s.hir.setExprArgs(result, move args) }
+    if generics.len() > 0 { s.hir.setExprGenericArgs(result, move generics) }
+    if arms.len() > 0 { s.hir.setExprArms(result, move arms) }
+    if caps.len() > 0 { s.hir.setExprCaptures(result, move caps) }
+    a.exprs.push(result)
+    return Some(result)
+}
+
+pub fun captureTypedBody(state: SemaState, fnId: HirFnId) -> Buffer {
+    let f = state.hir.function(fnId)
+    if f.bodyId == noHirBody { return Buffer.empty() }
+    var a = ImageWriter { w: BinWriter.new(512), slots: typeSlots(state, fnId), exprs: Vec::<U32>.withCapacity(16), pats: Vec::<U32>.withCapacity(4), bodies: Vec::<U32>.withCapacity(4), failed: false }
+    a.w.writeUsize(f.locals.len())
+    for i in 0..f.locals.len() {
+        let l = f.locals.at(i)
+        if l.id as USize != i { return Buffer.empty() }
+        a.w.writeTextInline(l.name.view())
+        putType(mut a, state.hir, l.typeId)
+        a.w.writeSpan(l.span)
+        a.w.writeBool(l.isMutable)
+        a.w.writeBool(l.isParam)
+        a.w.writeBool(l.isSelf)
+        putAccessMode(mut a.w, l.access)
+        putViewKind(mut a.w, l.viewKind)
+    }
+    putBody(mut a, state.hir, f.bodyId, 0)
+    if a.failed { return Buffer.empty() }
+    return move a.w.buf
+}
+
+pub fun importTypedBody(mut s: SemaState, fnId: HirFnId, bytes: ImageSlice, fs: StringIndexTable, ds: DeclDefIdIndex) -> Bool {
+    let reader = match bytes.reader() { Some(r) => move r, None => return false }
+    var a = ImageReader { r: move reader, slots: typeSlots(s, fnId), span: s.hir.function(fnId).span, localCount: 0, exprs: Vec::<U32>.withCapacity(16), pats: Vec::<U32>.withCapacity(4), bodies: Vec::<U32>.withCapacity(4) }
+    let n = match count(mut a) { Some(i) => i, None => return false }
+    if n < s.hir.function(fnId).params.len() { return false }
+    a.localCount = n
+    var locals = Vec::<HirLocalInfo>.withCapacity(n)
+    for i in 0..n {
+        let name = a.r.readTextInline()
+        let ty = match getType(mut a, mut s, ds) { Some(t) => t, None => return false }
+        let span = a.r.readSpan(a.span.file)
+        let mutable = a.r.readBool()
+        let param = a.r.readBool()
+        let selfParam = a.r.readBool()
+        let acc = match getAccessMode(mut a.r) { Some(v) => v, None => return false }
+        let view = match getViewKind(mut a.r) { Some(v) => v, None => return false }
+        locals.push(HirLocalInfo { id: U32.truncate(i as U64), name: move name, typeId: ty, span: span, isMutable: mutable, isParam: param, isSelf: selfParam, access: acc, viewKind: view })
+    }
+    let body = match getBody(mut a, mut s, fs, ds, 0) { Some(b) => b, None => return false }
+    if !a.r.ok() || a.r.remaining() != 0 || body == noHirBody { return false }
+    s.hir.functionMut(fnId).locals = move locals
+    s.hir.functionMut(fnId).bodyId = body
+    s.fnMetaMut(fnId).bodyId = body
+    return true
+}
+
+pub fun captureClosureHeader(s: SemaState, package: ResolvedPackage, id: HirFnId) -> Buffer {
+    var memo = Vec::<String>.withCapacity(0)
+    var signature = captureFnSummaryMemo(s, package, id, typeSlots(s, id), mut memo)
+    // The hidden function shares its parent's placeholders; don't mint new ones.
+    signature.genericParams.clear()
+    var sp = StrPoolBuilder.new(16)
+    var hp = Hash16PoolBuilder.new(4)
+    var payload = BinWriter.new(128)
+    writeFnBin(mut payload, mut sp, mut hp, signature)
+    var w = BinWriter.new(256)
+    sp.writeTo(mut w)
+    hp.writeTo(mut w)
+    w.writeBytesRaw(payload.buf.view())
+    return move w.buf
+}
+
+pub fun restoreClosureHeader(mut s: SemaState, package: ResolvedPackage, bytes: ImageSlice, key: Text, captures: USize, fs: StringIndexTable, ds: DeclDefIdIndex) -> HirFnId {
+    var cut = key.len()
+    while cut > 0 {
+        cut -= 1
+        if key.dropFirst(cut).startsWith("::closure#") { break }
+    }
+    if cut == 0 { return noHirFn }
+    let parentIdx = fs.get(key.slice(0, cut))
+    if parentIdx >= s.fnMetas.len() { return noHirFn }
+    let parent = U32.truncate(parentIdx as U64)
+    let mid = s.fnMetaAt(parent).moduleId
+    var r = match bytes.reader() { Some(reader) => move reader, None => return noHirFn }
+    let sp = match StrPool.readFrom(mut r) { Some(x) => move x, None => return noHirFn }
+    let hp = match Hash16Pool.readFrom(mut r) { Some(x) => move x, None => return noHirFn }
+    let sig = match readFnBin(mut r, sp, hp) { Some(x) => move x, None => return noHirFn }
+    if !r.ok() || r.remaining() != 0 || sig.defId.view() != key || sig.isMethod { return noHirFn }
+    let rebound = cloneFnSummary(sig, package.modules.at(mid).fileId)
+    let slots = typeSlots(s, parent)
+    let owner = s.fnMetaAt(parent).ownerDecl
+    let recv = s.fnMetaAt(parent).receiverType
+    let prev = s.currentModuleId
+    let pending = s.pendingBodies.len()
+    setCurrentModule(mut s, package, mid)
+    let id = restoreFnSummaryIntoState(mut s, package, ds, mid, rebound, noSymbol, owner, noHirDecl, recv, slots)
+    s.pendingBodies.truncate(pending)
+    if prev < package.modules.len() { setCurrentModule(mut s, package, prev) }
+    s.hir.functionMut(id).closureCaptureCount = captures
+    s.hir.functionMut(id).llvmSymbol = String.from(sig.llvmSymbol.view())
+    let gen = cloneHirGenericParams(s.fnMetaAt(parent).genericParams)
+    s.hir.functionMut(id).genericParams = cloneHirGenericParams(gen)
+    s.fnMetaMut(id).genericParams = move gen
+    return id
+}
+
+pub fun captureInitializer(s: SemaState, di: U32) -> Buffer {
+    let d = s.hir.decl(di)
+    if d.initExpr == noHirExpr { return Buffer.empty() }
+    var a = ImageWriter { w: BinWriter.new(64), slots: Vec::<U32>.withCapacity(0), exprs: Vec::<U32>.withCapacity(4), pats: Vec::<U32>.withCapacity(0), bodies: Vec::<U32>.withCapacity(0), failed: false }
+    putExpr(mut a, s.hir, d.initExpr, 0)
+    if a.failed { return Buffer.empty() }
+    return move a.w.buf
+}
+
+pub fun importInitializer(mut s: SemaState, di: U32, bytes: ImageSlice, fs: StringIndexTable, ds: DeclDefIdIndex) -> Bool {
+    let reader = match bytes.reader() { Some(r) => move r, None => return false }
+    var a = ImageReader { r: move reader, slots: Vec::<U32>.withCapacity(0), span: s.hir.decl(di).span, localCount: 0, exprs: Vec::<U32>.withCapacity(4), pats: Vec::<U32>.withCapacity(0), bodies: Vec::<U32>.withCapacity(0) }
+    let id = match getExpr(mut a, mut s, fs, ds, 0) { Some(e) => e, None => return false }
+    if id == noHirExpr || !a.r.ok() || a.r.remaining() != 0 { return false }
+    s.hir.declMut(di).initExpr = id
+    s.hir.declMut(di).targetType = s.hir.expr(id).typeId
+    return true
+}
+
+// The query session hashes constants before probing function body facts. Install
+// nonliteral initializers before that probe can ask the parser for their ASTs.
+pub fun preparePackagedConsts(mut s: SemaState, artifacts: Vec<PackageArtifact>) {
+    if artifacts.len() == 0 { return }
+    var needed = false
+    for i in 0..s.pendingConsts.len() {
+        if !s.pendingConsts.at(i).hasCachedLiteral { needed = true
+            break }
+    }
+    if !needed { return }
+    let ds = buildDeclDefIdIndex(s)
+    var fs = StringIndexTable.new(s.fnMetas.len() + 8)
+    for fi in 0..s.fnMetas.len() {
+        let _ = fs.insert(s.fnMetas.at(fi).defId.view(), fi)
+    }
+    for ai in 0..artifacts.len() {
+        let art = artifacts.at(ai)
+        for i in 0..art.genericTemplates.len() {
+            let t = art.genericTemplates.at(i)
+            if t.templateKind == templateKindConstExpr && t.hirBody.len() > 0 {
+                let di = ds.get(t.defId.view())
+                if di != noHirDecl { let _ = importInitializer(mut s, di, t.hirBody, fs, ds) }
+            }
+        }
+    }
+}

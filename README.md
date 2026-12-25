@@ -56,6 +56,13 @@ scripts/verify_bootstrap.sh
 # 验收通过后把当前成品刷新为本地种子（~/.zeno/bootstrap/）
 scripts/verify_bootstrap.sh --install-seed
 
+# 生成可搬迁的本机 SDK；打包时自动验证移除标准库源码后的首次构建
+python3 scripts/toolchain_sdk.py pack --compiler out/bootstrap/zeno --dest out/host-sdk
+out/host-sdk/bin/zeno build examples/hello.zn -o out/hello
+
+# 将自己的库发布成可搬迁的编译包（Python 3.11+）
+out/host-sdk/bin/zeno-package --project path/to/myLib --dest vendor/myLib.zpkg
+
 # 全新环境无本地种子时，显式指定已有纯 Zeno 种子与运行时目录
 scripts/verify_bootstrap.sh --seed /path/to/zeno --seed-runtime-dir /path/to/runtime-dir --install-seed
 
@@ -64,3 +71,5 @@ python3 scripts/run_spec_tests.py --compiler out/bootstrap/zeno
 ```
 
 macOS 上验证脚本会把进程栈的软限制提高到已有硬限制。直接用未优化的编译器检查或构建较大包时，若遇到栈耗尽，可先在当前 shell 运行 `ulimit -S -s "$(ulimit -H -s)"`。
+
+SDK 含按目标分发的四个标准包、Dev/Release 对象与运行时。打包及使用时可通过 `ZENO_LLVM_CLANG` 指定同一个 clang，以命中代码变体。两种冷构建的复测命令和格式边界见[可发布编译包](docs/COMPILED_PACKAGES.md)。

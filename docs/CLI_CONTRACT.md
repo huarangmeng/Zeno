@@ -44,7 +44,8 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 - `--emit llvm-ir` 输出确定性文本 `.ll`（Dev 双不动点门禁直接比对 `.ll` 的 SHA-256）；
 - `--emit ir-manifest` / `--ir-manifest <path>` 走与 `--emit bin` 相同的多单元与独立包流水线，流式计算全部上游包及根包 CGU 的纯 LLVM IR 256 位摘要并输出无路径依赖的 `zeno-ir-manifest 1` 清单（`--emit ir-manifest` 不调用 `clang` 或链接器，供 Release ThinLTO 跨代跨并发多单元不动点门禁使用）；
 - `--emit obj` 输出原生目标文件（`-O0` / Release `-O3`，不带 ThinLTO，适配静态归档 `libzeno-runtime.a` 与 C FFI）；`--emit bc` 输出 ThinLTO LLVM Bitcode（`.bc`，用于运行时 `libzeno-runtime.bc` 等跨包内联产物）；
-- Dev（及 Windows）使用 LLVM 低延迟配置（`-O0` / Windows `--release` 使用 `-O3`）并严格链接 `libzeno-runtime.a`；macOS/Linux `--release` 使用 `-O3` + ThinLTO（`-flto=thin`）、链接期 ThinLTO 增量缓存（`<buildRoot>/thinlto-cache`，配合稳定相对对象路径 `obj0.o..objN-1.o` 避免临时目录名破坏缓存键）、可重现链接标志（macOS `-Wl,-reproducible` / Linux `-Wl,--build-id=none`）并严格链接 `libzeno-runtime.bc` 以跨包内联消除 `std -> runtime` 薄 C ABI 包装层，不做静默降级（缺失对应运行时产物时直接以 `E0902` 失败）；运行时目录统一由环境变量 `ZENO_RUNTIME_DIR` 指定（未设置时自动按 `zeno` 同级目录、`../lib`、`out/{bootstrap,release,dev}` 探测）；
+- Dev（及 Windows）使用 LLVM 低延迟配置（`-O0` / Windows `--release` 使用 `-O3`）并严格链接 `libzeno-runtime.a`；macOS/Linux `--release` 使用 `-O3` + ThinLTO（`-flto=thin`）、链接期 ThinLTO 增量缓存（`<buildRoot>/thinlto-cache`，配合稳定相对对象路径 `obj0.o..objN-1.o` 避免临时目录名破坏缓存键）、可重现链接标志（macOS `-Wl,-reproducible` / Linux `-Wl,--build-id=none`）并严格链接 `libzeno-runtime.bc` 以跨包内联消除 `std -> runtime` 薄 C ABI 包装层，不做静默降级（缺失对应运行时产物时直接以 `E0902` 失败）；种子与源码树模式的运行时目录由环境变量 `ZENO_RUNTIME_DIR` 指定（未设置时自动按 `zeno` 同级目录、`../lib`、`out/{bootstrap,release,dev}` 探测）；
+- 安装版从可执行文件定位 `toolchain.toml`，只使用所选 `targets/<triple>/runtime/`；不跨目标搜索宿主运行时。常规 `build` 与 `check` 可直接读取 `targets/<triple>/packages/`，`--cache-dir` 只改变可写缓存位置。`ZENO_STDLIB_FROM_SOURCE=1` 禁用已安装的标准包以验证源码构建；配合新建的空缓存可测量完全冷编译。
 - 编译器可通过 `--clang` 或环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径。
 
 ### 2.3 `zeno test`

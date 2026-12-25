@@ -104,13 +104,15 @@ Dev 可执行文件在显式 `--jobs 2..32` 或全部非内建模块函数数达
 
 ### 包级独立编译（`PackageArtifact`）、双域分离磁盘缓存与 `check`/`build` 互通
 
+可搬迁安装目录与无需源码的模板消费契约见[可发布编译包目标设计](COMPILED_PACKAGES.md)。
+
 磁盘缓存按职责物理拆分为**增量编译域（按包本地 `<pkg>/build/`）**与**CLI 探测查询域（全局 `~/.zeno/cache/`）**（显式 `--cache-dir <dir>` / `ZENO_CACHE_DIR` 隔离为 `<dir>/build/` 与 `<dir>/query/`；所有数据块均采用不可变内容寻址 256 路扇出 + 48 字节自认证二进制帧 + 单次原子索引发布；任意单块损坏均局部隔离重建，不破坏其余干净分片）：
 
 ```text
 # 域 A：增量编译缓存（按包本地；build/ 已在 .gitignore 中）
 lib/zeno/{core,runtime,alloc,std}/build/   # 内建库各包独立编译产物与连续增量缓存（runtime 仅接口产物，同下结构）
 <dep>/build/                       # 本地路径依赖包独立编译产物与连续增量缓存
- ├── artifact/                     # 二进制 PackageArtifact（ZPA1 / ZPI1）
+ ├── artifact/                     # 编译包格式 1：产物 ZPKA / 索引 ZPKI
  ├── objects/                      # 256 路扇出单元对象块（ZOB2；>=128 函数自动 4..8 单元并行增量）
  ├── file-index/                   # 包内分片二进制 FileSummary（ZFI2 + ZFS2）
  ├── module-summaries/             # 包内分片二进制 ModuleSummary（ZMI2 + ZMS2）
