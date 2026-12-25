@@ -52,6 +52,37 @@ fun hashKeyOf<T: Hash>(value: T) -> U64 {
     return value.hash()
 }
 
+/// Computed lookup hash. A mismatched query hash can miss; equality is still checked.
+pub copy struct MapHash {
+    bits: U64
+}
+
+impl MapHash {
+    pub fun of<Q: Hash>(key: Q) -> MapHash {
+        return MapHash { bits: mixHash(hashKeyOf(key)) }
+    }
+
+    /// Low bits of the result select typical shards without reusing bucket or fingerprint bits.
+    pub fun partition(self) -> USize {
+        return (self.bits >> 32) as USize
+    }
+}
+
+/// Moves a key together with its hash so insertion cannot use another key's hash.
+pub struct PreparedMapKey<K> {
+    key: K
+    hash: MapHash
+}
+
+impl<K: HashKey> PreparedMapKey<K> {
+    pub fun new(move key: K) -> PreparedMapKey<K> {
+        let hash = MapHash.of(key)
+        return PreparedMapKey { key: move key, hash: hash }
+    }
+
+    pub fun partition(self) -> USize { return self.hash.partition() }
+}
+
 fun zeroByteMask(word: U64) -> U64 {
     let low = word & lowSevenMask
     let sum = low +% lowSevenMask
@@ -255,15 +286,7 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     @Ensures(true ==> self.len() <= old(self.len()) + 1)
     @Ensures(result is Some(value) ==> self.len() == old(self.len()))
     pub fun insert(mut self, move key: K, move value: V) -> Option<V> {
-        match self.insertEntry(move key, move value) {
-            Ok(old) => return move old
-            Err((error, layout, _, _)) => {
-                if error == AllocError.OutOfMemory {
-                    oom(layout)
-                }
-                panic("map allocation failed")
-            }
-        }
+        return self.insertPrepared(PreparedMapKey::<K>.new(move key), move value)
     }
 
     /// Inserts or replaces an entry, returning the error and original key and value
@@ -272,20 +295,37 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     @Ensures(result is Ok(value) ==> self.len() >= old(self.len()))
     @Ensures(result is Ok(value) ==> self.len() <= old(self.len()) + 1)
     pub fun tryInsert(mut self, move key: K, move value: V) -> Result<Option<V>, (AllocError, K, V)> {
-        match self.insertEntry(move key, move value) {
+        return self.tryInsertPrepared(PreparedMapKey::<K>.new(move key), move value)
+    }
+
+    /// Like tryInsert, reusing the hash already computed for routing.
+    pub fun tryInsertPrepared(mut self, move prepared: PreparedMapKey<K>, move value: V) -> Result<Option<V>, (AllocError, K, V)> {
+        let hash = prepared.hash.bits
+        match self.insertHashedEntry(hash, move prepared.key, move value) {
             Ok(old) => return Ok(move old)
-            Err((error, _, key, value)) => return Err((error, move key, move value))
+            Err((error, _, key, old)) => return Err((error, move key, move old))
         }
     }
 
-    fun insertEntry(mut self, move key: K, move value: V) -> Result<Option<V>, (AllocError, Layout, K, V)> {
+    /// Like insert, reusing the hash already computed for routing.
+    pub fun insertPrepared(mut self, move prepared: PreparedMapKey<K>, move value: V) -> Option<V> {
+        let hash = prepared.hash.bits
+        match self.insertHashedEntry(hash, move prepared.key, move value) {
+            Ok(old) => return move old
+            Err((error, layout, _, _)) => {
+                if error == AllocError.OutOfMemory { oom(layout) }
+                panic("map allocation failed")
+            }
+        }
+    }
+
+    fun insertHashedEntry(mut self, hash: U64, move key: K, move value: V) -> Result<Option<V>, (AllocError, Layout, K, V)> {
         if self.control.len() == 0 {
             match self.tryRebuildTable(minimumTableCapacity) {
                 Ok(_) => {}
                 Err((error, layout)) => return Err((error, layout, move key, move value))
             }
         }
-        let hash = mixHash(hashKeyOf(key))
         let fingerprint = fingerprintOf(hash)
         let capacity = self.control.len() * 8
         let mask = capacity - 1
@@ -435,9 +475,16 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     @Ensures(true ==> self.len() <= old(self.len()))
     @Ensures(result is Some(value) ==> self.len() == old(self.len()) - 1)
     pub fun remove<Q: KeyView<K>>(mut self, key: Q) -> Option<V> {
-        match self.findIndex(key) {
-            Some(dense) => {
-                let removed = self.removeAtDense(dense)
+        if self.keys.len() == 0 { return None }
+        return self.removeHashed(key, MapHash.of(key))
+    }
+
+    /// Remove a matching key with its previously computed lookup hash.
+    @NoAlloc
+    pub fun removeHashed<Q: KeyView<K>>(mut self, key: Q, hash: MapHash) -> Option<V> {
+        match self.probe(key, hash.bits) {
+            Some((dense, slot)) => {
+                let removed = self.removeLocated(dense, slot)
                 let (removedKey, removedValue) = move removed
                 let _ = removedKey
                 return Some(move removedValue)
@@ -452,9 +499,10 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     @NoAlloc
     @Ensures(true ==> self.len() <= old(self.len()))
     pub fun removeEntry<Q: KeyView<K>>(mut self, key: Q) -> Option<(K, V)> {
-        match self.findIndex(key) {
-            Some(dense) => {
-                let removed = self.removeAtDense(dense)
+        if self.keys.len() == 0 { return None }
+        match self.probe(key, mixHash(hashKeyOf(key))) {
+            Some((dense, slot)) => {
+                let removed = self.removeLocated(dense, slot)
                 return Some(move removed)
             }
             None => {
@@ -555,11 +603,30 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     }
 
     fun findIndex<Q: KeyView<K>>(self, key: Q) -> Option<USize> {
+        if self.keys.len() == 0 { return None }
+        return self.findIndexHashed(key, mixHash(hashKeyOf(key)))
+    }
+
+    /// Run a reader on the matched borrow and return only an owned result.
+    pub fun readHashed<Q: KeyView<K>, R: Escapable, F: Fn<fun(V) -> R>>(self, key: Q, hash: MapHash, f: F) -> Option<R> {
+        match self.findIndexHashed(key, hash.bits) {
+            Some(i) => return Some(f(self.values.at(i)))
+            None => return None
+        }
+    }
+
+    fun findIndexHashed<Q: KeyView<K>>(self, key: Q, hash: U64) -> Option<USize> {
+        match self.probe(key, hash) {
+            Some((dense, _)) => return Some(dense)
+            None => return None
+        }
+    }
+
+    fun probe<Q: KeyView<K>>(self, key: Q, hash: U64) -> Option<(USize, USize)> {
         let groupCount = self.control.len()
         if groupCount == 0 || self.keys.len() == 0 {
             return None
         }
-        let hash = mixHash(hashKeyOf(key))
         let fingerprint = fingerprintOf(hash)
         let capacity = groupCount * 8
         let mask = capacity - 1
@@ -578,7 +645,7 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
                         let slot = wordIndex * 8 + lane
                         let dense = self.indices.at(slot) as USize
                         if dense < self.keys.len() && key.matches(self.keys.at(dense)) {
-                            return Some(dense)
+                            return Some((dense, slot))
                         }
                     }
                     lane += 1
@@ -667,9 +734,7 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
         word = (word & mask) | bits
     }
 
-    fun removeAtDense(mut self, denseIndex: USize) -> (K, V) {
-        let foundHash = mixHash(hashKeyOf(self.keys.at(denseIndex)))
-        let foundSlot = self.findSlotOfDense(foundHash, denseIndex)
+    fun removeLocated(mut self, denseIndex: USize, foundSlot: USize) -> (K, V) {
         let last = self.keys.len() - 1
         if denseIndex != last {
             self.keys.swap(denseIndex, last)
@@ -779,6 +844,26 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
 }
 
 impl<K: HashKey, V: Copy, A: Allocator + Copy> Map<K, V, A> {
+    /// Copy a matching value with its previously computed lookup hash.
+    @Pure @NoAlloc
+    pub fun getHashed<Q: KeyView<K>>(self, key: Q, hash: MapHash) -> Option<V> {
+        match self.findIndexHashed(key, hash.bits) {
+            Some(i) => return Some(self.values.at(i))
+            None => return None
+        }
+    }
+
+    /// Transform a present value using a single key probe. A miss never calls f.
+    pub fun updateHashed<Q: KeyView<K>, F: Fn<fun(V) -> V>>(mut self, key: Q, hash: MapHash, f: F) -> Bool {
+        if self.findIndexHashed(key, hash.bits) is Some(i) {
+            var entry = self.values.atMut(i)
+            let next = f(entry)
+            entry = next
+            return true
+        }
+        return false
+    }
+
     /// Returns a copy of the value matching `key`, or `None` if absent. Complexity: O(1) average.
     @Pure @NoAlloc
     pub fun get<Q: KeyView<K>>(self, key: Q) -> Option<V> {

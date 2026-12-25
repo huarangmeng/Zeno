@@ -28,6 +28,20 @@ pub fun count(move data: Buffer) -> Result<USize, ThreadError> {
 - `Condvar.waitTimeout` 接收纳秒超时 `U64`，向宿主条件变量向上取整到毫秒；`std.sync` 不依赖 `std.time`，保持同步原语位于 `std.io`/`std.task` 之上的分层无环。
 - 同步操作计入 `Sync` 效果，经只读接收者修改内部状态计入 `State`。`@Pure` 禁止两者。可能等待的锁、`join`、`Executor.run` 和隐式同步收尾计入 `Block`，无法满足 `@NoBlock`。
 
+### 2.1 并发 Map
+
+`std.concurrentMap.ConcurrentMap<K,V>` 对单键操作提供线性化语义。使用 `Shared.new(ConcurrentMap::<K,V>.empty())` 取得共享所有权，工作线程在启动时克隆句柄，无需为每次查询克隆。跨线程能力沿用值、锁和分配器的既有规则。只需偶尔共享，或必须原子地同时修改多个键时，使用 `Mutex<Map<K,V>>`。
+
+- `empty()` 默认 64 片；`withCapacity(total, shardCount)` 要求正的二次幂，否则 panic。总预留按片平分，余数分给前面的片，并非任意键分布下都不会扩容。每片一个宿主锁和一张独立增长的表；片越多，锁和小表的常驻开销越大。
+- `insert` 返回被替换的拥有值，`tryInsert` 在存储分配失败时返回原键和值；`remove` 交还拥有值。`get` 只复制 `Copy` 值。查找、删除和更新支持 `KeyView`（如用 `Text` 查 `String`）。
+- `update(key, f)` 对存在的 `Copy` 值在同一临界区读、变换、写回，返回 true；缺键返回 false 且不调用 f。`withValue(key, f)` 可读取非 Copy 值，但返回结果必须是 `Escapable`。回调是同步调用，应短小；不要在回调中重入本表或等待需要这把锁的工作。锁内调用用户定义的键比较时也遵守相同规则。
+- 查询键在加锁前计算混合哈希，使用从位 32 起的位选择分片；片内复用同一哈希的低位与高七位探测。底层 `alloc.map.MapHash.of(query)` 可复用在等价查询上，错误的查询哈希可能未命中；仍检查键相等。插入用 `PreparedMapKey.new(move key)` 将键与哈希绑定。键留在表内期间必须保持哈希与相等关系稳定。
+- 不提供跨片事务、全局长度、迭代器或能离开锁的槽位。不同片的操作可以并行，同一热键仍串行。分片锁可能阻塞线程，没有无锁或公平性保证。
+
+吞吐调优可用 `zeno build lib/zeno/std/benchmark/concurrentMap.zn --release -o out/map-bench` 后运行该程序。用 `ZENO_BENCH_STRIPED_FIRST=1` 交换测量顺序。输出单锁及分片版本的总耗时与每 256 次操作采样一次的 P99（纳秒）；每行在计时后核对结果。分片数应结合实际线程数、键分布和内存预算选择。
+
+若所有写入只需在工作线程汇合后可见，另用同目录的 `mapBulk.zn` 比较。分别传 `single`、`striped` 和 `local`，加 `reserve` 测预留容量；该程序计入构造、线程启动与本地表的最终归并，可逐进程比较峰值内存。
+
 ## 3. Future 与 async
 
 ```zeno

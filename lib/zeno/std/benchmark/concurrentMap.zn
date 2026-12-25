@@ -1,0 +1,191 @@
+//! Build this file with --release. Outputs elapsed ns for a fixed operation count.
+use alloc.map.Map
+use core.traits.{HashKey, KeyView}
+use std.concurrentMap.ConcurrentMap
+use std.env
+use std.io.println
+use std.sync.{Barrier, Mutex}
+use std.thread.{Thread, ThreadHandle}
+use std.time.Instant
+
+const keys: USize = 4096
+const iterations: USize = 60000
+
+fun bump(n: U64) -> U64 { return n + 1 }
+
+fun lockedAdd<K: HashKey, Q: KeyView<K>>(map: Mutex<Map<K, U64>>, key: Q) {
+    var g = map.lock()
+    if g.find(key) is Some(slot) {
+        var n = g.atMut(slot)
+        n += 1
+    } else { panic("missing counter") }
+}
+
+enum Counters {
+    Single(Mutex<Map<USize, U64>>)
+    Striped(ConcurrentMap<USize, U64>)
+    LongSingle(Mutex<Map<String, U64>>, Vec<String>)
+    LongStriped(ConcurrentMap<String, U64>, Vec<String>)
+}
+
+impl Counters {
+    fun add(self, key: USize) {
+        match self {
+            .Single(map) => lockedAdd(map, key)
+            .Striped(map) => { if !map.update(key, bump) { panic("missing counter") } }
+            .LongSingle(map, names) => lockedAdd(map, names.at(key).view())
+            .LongStriped(map, names) => {
+                if !map.update(names.at(key).view(), bump) { panic("missing counter") }
+            }
+        }
+    }
+    fun get(self, key: USize) -> U64 {
+        match self {
+            .Single(map) => {
+                let g = map.lock()
+                return g.get(key).unwrapOr(0)
+            }
+            .Striped(map) => return map.get(key).unwrapOr(0)
+            .LongSingle(map, names) => {
+                let name = names.at(key).view()
+                let g = map.lock()
+                return g.get(name).unwrapOr(0)
+            }
+            .LongStriped(map, names) => return map.get(names.at(key).view()).unwrapOr(0)
+        }
+    }
+
+    fun step(self, key: USize, reads: Bool) -> U64 {
+        if reads { return self.get(key) }
+        self.add(key)
+        return 0
+    }
+}
+
+struct Samples { sum: U64, latencies: Vec<U64> }
+
+fun run(c: Shared<Counters>, threads: USize, hot: Bool, reads: Bool) -> (U64, U64) {
+    var workers = Vec::<ThreadHandle<Samples>>.withCapacity(threads)
+    let gate = match Barrier.new(U32.truncate(threads + 1)) {
+        Ok(b) => Shared.new(move b)
+        Err(_) => panic("barrier creation failed")
+    }
+    var id: USize = 0
+    while id < threads {
+        let table = c.clone()
+        let start = gate.clone()
+        let seed = id + 1
+        match Thread.spawn(|| [move table, move start, seed, hot, reads] {
+            let local = table.clone()
+            var samples = Vec::<U64>.withCapacity(iterations / 256 + 1)
+            if start.wait().isErr() { panic("barrier failed") }
+            var state = seed
+            var sum: U64 = 0
+            var i: USize = 0
+            while i < iterations {
+                state = state *% 1664525 +% 1013904223
+                var key = (state >> 12) & (keys - 1)
+                if hot { key = 0 }
+                if ((i + seed) & 255) == 0 {
+                    let t = Instant.now()
+                    sum += local.step(key, reads)
+                    samples.push(t.elapsed().nanos)
+                } else { sum += local.step(key, reads) }
+                i += 1
+            }
+            Samples { sum: sum, latencies: move samples }
+        }) {
+            Ok(w) => workers.push(move w)
+            Err(_) => panic("spawn failed")
+        }
+        id += 1
+    }
+    let timer = Instant.now()
+    if gate.wait().isErr() { panic("barrier failed") }
+    var sum: U64 = 0
+    var latencies = Vec::<U64>.withCapacity(threads * (iterations / 256 + 1))
+    while workers.pop() is Some(w) {
+        match w.join() {
+            Ok(sample) => {
+                sum += sample.sum
+                for n in sample.latencies.view() { latencies.push(n) }
+            }
+            Err(_) => panic("join failed")
+        }
+    }
+    let elapsed = timer.elapsed().nanos
+    var observed: U64 = 0
+    for k in 0..keys { observed += c.get(k) }
+    let ops = (threads * iterations) as U64
+    if reads {
+        if sum != ops || observed != keys as U64 { panic("incorrect reads") }
+    } else if observed != ops + keys as U64 { panic("lost increments") }
+    latencies.sort()
+    return (elapsed, latencies.at((latencies.len() * 99 + 99) / 100 - 1))
+}
+
+fun compare(threads: USize, hot: Bool, reads: Bool, shards: USize) {
+    var single = Map::<USize, U64>.withCapacity(keys)
+    let striped = ConcurrentMap::<USize, U64>.withCapacity(keys, shards)
+    for k in 0..keys {
+        let _ = single.insert(k, 1)
+        let _ = striped.insert(k, 1)
+    }
+    pair("integer", threads, hot, reads, shards, Counters.Single(Mutex.new(move single)), Counters.Striped(move striped))
+}
+
+fun pair(kind: Text, threads: USize, hot: Bool, reads: Bool, shards: USize, move left: Counters, move right: Counters) {
+    let single = Shared.new(move left)
+    let striped = Shared.new(move right)
+    if env.var("ZENO_BENCH_STRIPED_FIRST").isSome() {
+        let b = run(striped, threads, hot, reads)
+        let a = run(single, threads, hot, reads)
+        show(kind, threads, hot, reads, shards, a, b)
+    } else {
+        let a = run(single, threads, hot, reads)
+        let b = run(striped, threads, hot, reads)
+        show(kind, threads, hot, reads, shards, a, b)
+    }
+}
+
+fun show(kind: Text, threads: USize, hot: Bool, reads: Bool, shards: USize, a: (U64,U64), b: (U64,U64)) {
+    let (at, ap) = a
+    let (bt, bp) = b
+    println("{kind} {threads} {hot} {reads} {shards} {at} {bt} {ap} {bp}")
+}
+
+fun longKeys() {
+    let threads: USize = 8
+    let shards: USize = 64
+    var names = Vec::<String>.withCapacity(keys)
+    var single = Map::<String, U64>.withCapacity(keys)
+    let striped = ConcurrentMap::<String, U64>.withCapacity(keys, shards)
+    for k in 0..keys {
+        var name = String.from("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        name.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        name.pushFormat("{k}")
+        let _ = single.insert(name.clone(), 1)
+        let _ = striped.insert(name.clone(), 1)
+        names.push(move name)
+    }
+    pair("text", threads, false, true, shards, Counters.LongSingle(Mutex.new(move single), names.clone()), Counters.LongStriped(move striped, move names))
+}
+
+pub fun main() {
+    println("key threads hot reads shards single_ns striped_ns single_p99_ns striped_p99_ns")
+    compare(1, false, false, 16)
+    compare(4, false, false, 16)
+    compare(8, false, false, 8)
+    compare(8, false, false, 16)
+    compare(8, false, false, 32)
+    compare(8, false, false, 64)
+    compare(8, false, false, 128)
+    compare(8, false, false, 256)
+    compare(8, false, false, 512)
+    compare(8, false, false, 1024)
+    compare(1, false, false, 64)
+    compare(4, false, false, 64)
+    compare(8, false, true, 64)
+    compare(8, true, false, 64)
+    longKeys()
+}
