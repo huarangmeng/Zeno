@@ -447,10 +447,7 @@ build_zeno1_with_rt0() {
 #    自动先用 seed 编译当前运行时到 rt0 再链接 zeno1)
 echo "==> [1/6] seed 编译 $COMPILER_ARG -> zeno1"
 rm -rf "$STAGE1_CACHE" "$STAGE2_CACHE" "$STAGE3_CACHE"
-if [[ "$SINGLE_GEN" -eq 1 ]]; then
-    echo "==> [1/6] 单代验证：seed 编译当前运行时 $RUNTIME_ARG -> rt0，再编译 $COMPILER_ARG -> zeno1"
-    build_zeno1_with_rt0
-elif ! (
+if ! (
     cd "$ROOT"
     if [[ -n "$SEED_RUNTIME_DIR" ]]; then
         ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" \
