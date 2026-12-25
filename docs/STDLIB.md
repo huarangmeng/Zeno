@@ -4,6 +4,10 @@
 
 ## 可见性与成本
 
+- `Child.tryRelease(mut self)` 和 `release(mut self)` 成功后关闭管道，重复释放成功；返回 `WouldBlock` 时保留子进程和全部管道，可继续 IO、等待并重试。旧代码若使用不可变绑定调用 `release`，需改用可变绑定。析构先关闭管道，不杀子进程：Windows 关闭进程句柄，POSIX 对尚在运行的子进程安排后台回收，后台线程无法创建时在当前线程等待。
+- `env.vars()` 从一次批量枚举构造拥有型键值对，保持宿主顺序，在首个等号处分割。Windows 只取一次环境块；POSIX 不承诺与外部并发修改环境形成原子快照。
+- `Vec.intoIter()` 以 O(1) 创建并按原序移出元素，提前退出仍析构剩余元素。JSON 数组解码复用这一所有权迭代器；对象解码按原始索引记录已消费字段，`finish()` 仍按输入顺序报告首个未知字段。
+
 `core` 提供不依赖操作系统和堆的值、操作与接口。`runtime` 以纯 Zeno 实现宿主运行时并导出稳定 C ABI；`alloc` 提供拥有容器，`std` 提供宿主 IO、同步和调度并通过常规 `use runtime.*` 调用宿主能力。内建声明见 [lib/zeno](../lib/zeno)。可见类型不自动带入实现代码或运行时。`std` 仅对 hosted 开放。
 
 固定预导入包括基础类型、`Copy`、`Send`、`Sync`、`Escapable`、`Eq`、`Ord`、`Hash`、`Clone`、`Format`、`Iterator`、`ErrorFrom`、调用能力 `Fn`、`MutFn`、`OnceFn`、`Option`、`Some`、`None`、`Result`、`Ok`、`Err`、`Array`、`Table`、`Slice`、`MutSlice`、`Text`、`Bytes`、`MutBytes`、`panic`。提供 `alloc` 的目标另有 `String`、`Vec`、`Buffer`、`Box` 和 `Shared`。其他名字显式 `use`。预导入是编译器解析的固定身份，内建声明之间无需互相导入这些项。

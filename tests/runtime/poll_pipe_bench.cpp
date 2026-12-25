@@ -55,6 +55,13 @@ int main(int argc, char **argv) {
     const double before = cpu_ms();
     assert(wait(250000000) == ZENO_RUNTIME_HOST_OK && ready == 0);
     const double idle = cpu_ms() - before;
+    // The child cannot exit until we send input. Nonblocking release must be
+    // retryable; abandoning the process handle must not terminate the child.
+    assert(zeno_runtime_proc_release(proc) == ZENO_RUNTIME_HOST_WOULD_BLOCK);
+    if (reuse) {
+      zeno_runtime_proc_abandon(proc);
+      proc = nullptr;
+    }
     size_t written;
     auto start = Clock::now();
     assert(zeno_runtime_io_file_write_parts(in, bytes("x").data, 1, &written) == ZENO_RUNTIME_HOST_OK && written == 1);
@@ -66,8 +73,10 @@ int main(int argc, char **argv) {
     assert(zeno_runtime_io_file_close(in) == ZENO_RUNTIME_HOST_OK);
     assert(zeno_runtime_io_file_close(out) == ZENO_RUNTIME_HOST_OK);
     zeno_runtime_proc_exit_status_status status{};
-    assert(zeno_runtime_proc_wait(proc, &status) == ZENO_RUNTIME_HOST_OK && status.exit_code == 0);
-    assert(zeno_runtime_proc_release(proc) == ZENO_RUNTIME_HOST_OK);
+    if (proc) {
+      assert(zeno_runtime_proc_wait(proc, &status) == ZENO_RUNTIME_HOST_OK && status.exit_code == 0);
+      assert(zeno_runtime_proc_release(proc) == ZENO_RUNTIME_HOST_OK);
+    }
     std::printf("scratch=%d idle_250ms_cpu_ms=%.3f pipe_roundtrip_us=%lld\n", int(reuse), idle,
                 static_cast<long long>(usec));
   }

@@ -6,6 +6,13 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#ifndef _WIN32
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <sys/wait.h>
+#include <thread>
+#endif
 
 namespace {
 
@@ -107,6 +114,20 @@ void testEnvironment(const std::string &temp_dir) {
     free_buffer(&entry_value);
   }
   assert(matched);
+
+  zeno_runtime_host_buffer snapshot{};
+  assert(zeno_runtime_env_snapshot(&snapshot) == ZENO_RUNTIME_HOST_OK);
+  std::string records = buffer_string(snapshot);
+  free_buffer(&snapshot);
+  size_t seen = 0;
+  bool snapshot_matched = false;
+  for (size_t pos = 0; pos < records.size(); ++seen) {
+    auto end = records.find('\0', pos);
+    assert(end != std::string::npos);
+    snapshot_matched |= records.substr(pos, end - pos) == name + "=" + value;
+    pos = end + 1;
+  }
+  assert(snapshot_matched && seen == count);
 
   assert(zeno_runtime_env_unset_var_parts(
              reinterpret_cast<const uint8_t *>(name.data()), name.size()) ==
@@ -409,6 +430,40 @@ void testPosixProcesses() {
   zeno_runtime_file *stdin_file = nullptr;
   zeno_runtime_file *stdout_file = nullptr;
   zeno_runtime_file *stderr_file = nullptr;
+  // Observe reaping without reaping the child ourselves. Hold stdin open
+  // until after abandon so a running child must take the background path.
+  const zeno_runtime_bytes gated_args[] = {bytes_of("-c"), bytes_of("echo $$; read line")};
+  zeno_runtime_proc_command gated{};
+  gated.abi_version = ZENO_RUNTIME_HOST_OS_ABI_VERSION;
+  gated.program = bytes_of("/bin/sh");
+  gated.args = gated_args;
+  gated.arg_count = 2;
+  assert(zeno_runtime_proc_spawn(&gated, 1 | 2, &process, &stdin_file, &stdout_file,
+                                 &stderr_file) == ZENO_RUNTIME_HOST_OK);
+  std::string pid_text;
+  while (pid_text.size() < 32) {
+    uint8_t ch;
+    size_t received = 0;
+    assert(zeno_runtime_io_file_read(stdout_file, &ch, 1, &received) == ZENO_RUNTIME_HOST_OK && received == 1);
+    if (ch == '\n') break;
+    pid_text.push_back(static_cast<char>(ch));
+  }
+  auto pid = static_cast<pid_t>(std::stol(pid_text));
+  assert(pid > 0 && zeno_runtime_proc_release(process) == ZENO_RUNTIME_HOST_WOULD_BLOCK);
+  zeno_runtime_proc_abandon(process);
+  assert(zeno_runtime_io_file_close(stdin_file) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_close(stdout_file) == ZENO_RUNTIME_HOST_OK);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  for (;;) {
+    siginfo_t info{};
+    int result = waitid(P_PID, pid, &info, WNOHANG | WEXITED | WNOWAIT);
+    if (result == -1 && errno == ECHILD) break;
+    assert(result == 0 || (result == -1 && errno == EINTR));
+    assert(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  process = nullptr;
+  stdin_file = stdout_file = stderr_file = nullptr;
   const zeno_runtime_bytes args[] = {bytes_of("-c"), bytes_of("cat")};
   const zeno_runtime_proc_command cat_command = {
       ZENO_RUNTIME_HOST_OS_ABI_VERSION,

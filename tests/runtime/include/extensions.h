@@ -115,6 +115,9 @@ ZENO_RUNTIME_API int32_t zeno_runtime_env_set_var_parts(
 ZENO_RUNTIME_API int32_t zeno_runtime_env_unset_var_parts(
     const uint8_t *name_data, size_t name_length)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.env.unsetVar");
+/* NUL-terminated UTF-8 records in host order. Release with host_buffer_free. */
+ZENO_RUNTIME_API int32_t zeno_runtime_env_snapshot(zeno_runtime_host_buffer *out)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.env.snapshot");
 ZENO_RUNTIME_API int32_t zeno_runtime_env_count(size_t *out_count)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.env.count");
 ZENO_RUNTIME_API int32_t zeno_runtime_env_entry(
@@ -213,6 +216,9 @@ ZENO_RUNTIME_API int32_t zeno_runtime_proc_kill(zeno_runtime_process *process, i
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.kill");
 ZENO_RUNTIME_API int32_t zeno_runtime_proc_release(zeno_runtime_process *process)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.release");
+/* Transfers sole ownership; the child may continue running. */
+ZENO_RUNTIME_API void zeno_runtime_proc_abandon(zeno_runtime_process *process)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.abandon");
 
 ZENO_RUNTIME_API int32_t zeno_runtime_signal_set_default(int32_t signal_number)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.setDefault");

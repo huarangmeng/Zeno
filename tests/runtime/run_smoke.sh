@@ -40,6 +40,7 @@ EXPECTED_SYMBOLS=(
     runtime.alloc.unmapMemory
     runtime.env.argc
     runtime.env.argvAt
+    runtime.env.snapshot
     runtime.env.count
     runtime.env.currentDir
     runtime.env.entry
@@ -99,6 +100,7 @@ EXPECTED_SYMBOLS=(
     runtime.proc.exit
     runtime.proc.kill
     runtime.proc.processId
+    runtime.proc.abandon
     runtime.proc.release
     runtime.proc.resultFree
     runtime.proc.run
