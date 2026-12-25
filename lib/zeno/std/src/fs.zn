@@ -5,20 +5,20 @@
 use core.ffi.CPointer
 use core.format.{Debug, FormatError, FormatSink}
 use core.raw.{
-    addressOfMut, isNull, nullPtr, ptrAdd, ptrAsConst, ptrReadMut, sliceAsPtr, sliceFromRawParts,
-    textAsPtr,
+    addressOfMut, isNull, mutSliceAsPtr, mutSliceFromRawParts, nullPtr, ptrAdd, ptrAsConst,
+    ptrCast, ptrReadMut, sliceAsPtr, sliceFromRawParts, textAsPtr,
 }
 use runtime.fs.{
     fsCanonicalize, fsChmod, fsCopyFile, fsCreateDir, fsCreateDirAll, fsDirListFree, fsExists,
-    fsHardLink, fsMetadata, fsReadAll, fsReadDir, fsReadLink, fsRemoveDirAll, fsRemoveFile,
-    fsRename, fsRenameNoReplace, fsSetTimes, fsStat, fsSymlink, fsSyncDir, fsTempDir, fsTempDirectory,
+    fsHardLink, fsMetadata, fsReadDir, fsReadLink, fsRemoveDirAll, fsRemoveFile, fsRename,
+    fsRenameNoReplace, fsSetTimes, fsStat, fsSymlink, fsSyncDir, fsTempDir, fsTempDirectory,
     fsTempFile, fsWriteAll, fsWriteAtomic,
 }
 use runtime.io.hostBufferFree
 use runtime.sys.types.{
     RuntimeDirEntry, RuntimeDirList, RuntimeFileMetadata, RuntimeFileStat, RuntimeHostBuffer,
 }
-use std.io.{IoError, hostIoError}
+use std.io.{IoError, OwnedFile, SeekWhence, hostIoError}
 use std.path.PathBuf
 
 pkg fun emptyHostBuffer() -> RuntimeHostBuffer {
@@ -136,16 +136,109 @@ pkg fun decodeUtf8(move bytes: Buffer) -> Result<String, IoError> {
     }
 }
 
+const maxReadBufferSize: USize = 18446744073709551615
+const readProbeBytes: USize = 512
+
+fun readChunkRetry(mut file: OwnedFile, mut dst: MutBytes) -> Result<USize, IoError> {
+    loop {
+        match file.read(mut dst) {
+            Ok(count) => return Ok(count)
+            Err(.Interrupted) => continue
+            Err(error) => return Err(error)
+        }
+    }
+}
+
+fun reserveForRead(mut buffer: Buffer, additional: USize) -> Result<Unit, IoError> {
+    if buffer.tryReserve(additional) is Ok(_) {
+        return Ok(())
+    }
+    if additional > 4096 && buffer.tryReserve(4096) is Ok(_) {
+        return Ok(())
+    }
+    if additional > 1 && buffer.tryReserve(1) is Ok(_) {
+        return Ok(())
+    }
+    return Err(.OutOfMemory)
+}
+
 /// Reads an entire file into a raw byte [Buffer].
 pub fun readBytes(path: Text) -> Result<Buffer, IoError> {
-    var host = emptyHostBuffer()
-    var status: I32 = 0
-    status = fsReadAll(textAsPtr(path), path.len(), addressOfMut::<RuntimeHostBuffer>(mut host))
-    if status != 0 {
-        hostBufferFree(addressOfMut::<RuntimeHostBuffer>(mut host))
-        return Err(hostIoError(status))
+    var file = OwnedFile.open(path)?
+    var probe: Array<U64, 64> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let probePtr: CPointer<U8> = ptrCast::<Array<U64, 64>, U8>(addressOfMut::<Array<U64, 64>>(mut probe))
+    var probeSlice = mutSliceFromRawParts(probePtr, readProbeBytes)
+    let first = readChunkRetry(mut file, mut probeSlice)?
+    if first == 0 {
+        (move file).close()?
+        return Ok(Buffer.empty())
     }
-    return copyAndFreeHostBuffer(mut host)
+
+    var result = Buffer.empty()
+    if first < readProbeBytes {
+        if result.tryReserve(first) is Err(_) {
+            return Err(.OutOfMemory)
+        }
+        let firstBytes = sliceFromRawParts(ptrAsConst(probePtr), first)
+        result.extendFromSlice(firstBytes)
+        let second = readChunkRetry(mut file, mut probeSlice)?
+        if second == 0 {
+            (move file).close()?
+            return Ok(move result)
+        }
+        if result.tryReserve(second) is Err(_) {
+            return Err(.OutOfMemory)
+        }
+        let secondBytes = sliceFromRawParts(ptrAsConst(probePtr), second)
+        result.extendFromSlice(secondBytes)
+    } else {
+        // First read succeeded (so this is not a directory). Probe size via seek to
+        // reserve the exact buffer (+1 byte so the final EOF read does not grow).
+        var initialCap: USize = 8192
+        match file.seek(0, SeekWhence.End) {
+            Ok(endPos) => {
+                if endPos >= (readProbeBytes as U64) && endPos < (maxReadBufferSize as U64) {
+                    let _ = file.seek(readProbeBytes as I64, SeekWhence.Start)?
+                    initialCap = USize.truncate(endPos) +% 1
+                } else {
+                    let _ = file.seek(readProbeBytes as I64, SeekWhence.Start)?
+                }
+            }
+            Err(_) => {}
+        }
+        if result.tryReserve(initialCap) is Err(_) {
+            return Err(.OutOfMemory)
+        }
+        let firstBytes = sliceFromRawParts(ptrAsConst(probePtr), first)
+        result.extendFromSlice(firstBytes)
+    }
+
+    loop {
+        let len = result.len()
+        let cap = result.capacity()
+        if len == cap {
+            let step: USize = if cap < 8192 { 8192 } else { cap }
+            reserveForRead(mut result, step)?
+        }
+        let curLen = result.len()
+        let curCap = result.capacity()
+        let spare = result.spareCapacityMutBytes()
+        let dstPtr = ptrAdd::<U8>(mutSliceAsPtr(spare), curLen)
+        var dst = mutSliceFromRawParts(dstPtr, curCap - curLen)
+        let readCount = readChunkRetry(mut file, mut dst)?
+        if readCount == 0 {
+            break
+        }
+        result.setByteLength(curLen + readCount)
+    }
+
+    (move file).close()?
+    return Ok(move result)
 }
 
 /// Creates or truncates `path` and writes all bytes of `text`.

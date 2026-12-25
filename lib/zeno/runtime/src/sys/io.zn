@@ -146,6 +146,27 @@ fun discardWriteSigpipe(set: CConstPointer<SignalSet>, pending: CPointer<SignalS
     }
 }
 
+@Os(Darwin)
+@Export("fcntl")
+trust extern "C" fun cFcntlDarwin(
+    fd: I32,
+    command: I32,
+    pad0: I32,
+    pad1: I32,
+    pad2: I32,
+    pad3: I32,
+    pad4: I32,
+    pad5: I32,
+    argument: I32,
+) -> I32
+
+@Os(Darwin)
+const posixFSetNoSigpipe: I32 = 73
+
+@Os(Linux)
+@Export("fstat")
+trust extern "C" fun cFstatLinux(fd: I32, buffer: CPointer<U8>) -> I32
+
 @Os(Darwin, Linux)
 @Export("fsync")
 trust extern "C" fun cFsync(fd: I32) -> I32
@@ -156,8 +177,87 @@ pkg fun encodePosixHandle(descriptor: I32) -> U64 {
 }
 
 @Os(Darwin, Linux)
-fun decodePosixHandle(handle: U64) -> I32 {
+pkg fun decodePosixHandle(handle: U64) -> I32 {
     return I32.truncate(handle -% 1)
+}
+
+@Os(Darwin)
+pkg fun markHandleNoSigpipe(handle: U64) -> I32 {
+    if handle == 0 {
+        return 0
+    }
+    let fd = decodePosixHandle(handle)
+    let rc: I32 = trust { cFcntlDarwin(fd, posixFSetNoSigpipe, 0, 0, 0, 0, 0, 0, 1) }
+    if rc == 0 {
+        return 1
+    }
+    return 0
+}
+
+@Os(Linux)
+pkg fun markHandleNoSigpipe(handle: U64) -> I32 {
+    if handle == 0 {
+        return 0
+    }
+    let fd = decodePosixHandle(handle)
+    var statBuf: Array<U64, 32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let bufPtr: CPointer<U8> = trust {
+        ptrCast::<Array<U64, 32>, U8>(addressOfMut::<Array<U64, 32>>(mut statBuf))
+    }
+    let rc: I32 = trust { cFstatLinux(fd, bufPtr) }
+    if rc != 0 {
+        return 0
+    }
+    let modeSlot: CPointer<U32> = ptrCast::<U8, U32>(ptrAdd::<U8>(bufPtr, 24))
+    let mode = ptrReadMut::<U32>(modeSlot)
+    if (mode & 61440u32) == 32768u32 {
+        return 1
+    }
+    return 0
+}
+
+@Os(Darwin, Linux)
+fun writeDescriptorDirect(
+    fd: I32,
+    data: CConstPointer<U8>,
+    length: USize,
+    outWritten: CPointer<USize>,
+    mode: WriteMode,
+) -> I32 {
+    if length == 0 {
+        return statusOk
+    }
+    var offset: USize = 0
+    while offset < length {
+        let remaining = length - offset
+        var request = remaining
+        if request > maxSsize {
+            request = maxSsize
+        }
+        let piece: CConstPointer<U8> = constPtrAdd::<U8>(data, offset)
+        let count: ISize = trust { cWrite(fd, piece, request) }
+        if count < 0 {
+            let error = lastError()
+            if isInterruptedError(error) {
+                continue
+            }
+            ptrWrite::<USize>(outWritten, offset)
+            if error == errorBrokenPipe {
+                return statusClosed
+            }
+            return statusFromError(error)
+        }
+        if count == 0 || count > (request as ISize) {
+            ptrWrite::<USize>(outWritten, offset)
+            return statusSystemError
+        }
+        offset += USize.truncate(count)
+        if mode is .Once {
+            break
+        }
+    }
+    ptrWrite::<USize>(outWritten, offset)
+    return statusOk
 }
 
 @Os(Darwin, Linux)
@@ -188,14 +288,24 @@ fun writeDescriptor(
     }
     var status: I32 = statusSystemError
     trust {
-        if cSigPending(pendingPtr) == 0 {
-            let wasPending = cSigIsMember(ptrAsConst::<SignalSet>(pendingPtr), signalPipe)
-            if wasPending >= 0 {
-                status = writeBlockedDescriptor(fd, data, length, outWritten, mode, blocked, pendingPtr, wasPending == 1)
+        let wasBlocked = cSigIsMember(ptrAsConst::<SignalSet>(oldPtr), signalPipe)
+        if wasBlocked == 1 {
+            // SIGPIPE was already blocked on entry: check if it was already pending,
+            // and skip restoring the mask since SIGPIPE stays blocked.
+            if cSigPending(pendingPtr) == 0 {
+                let wasPending = cSigIsMember(ptrAsConst::<SignalSet>(pendingPtr), signalPipe)
+                if wasPending >= 0 {
+                    status = writeBlockedDescriptor(fd, data, length, outWritten, mode, blocked, pendingPtr, wasPending == 1)
+                }
             }
-        }
-        if cPthreadSigmask(signalSetMask, ptrAsConst::<SignalSet>(oldPtr), nullPtr::<SignalSet>()) != 0 {
-            return statusSystemError
+        } else if wasBlocked == 0 {
+            // SIGPIPE was unblocked on entry so it cannot already be pending; skip sigpending.
+            status = writeBlockedDescriptor(fd, data, length, outWritten, mode, blocked, pendingPtr, false)
+            if cPthreadSigmask(signalSetMask, ptrAsConst::<SignalSet>(oldPtr), nullPtr::<SignalSet>()) != 0 {
+                return statusSystemError
+            }
+        } else {
+            let _ = cPthreadSigmask(signalSetMask, ptrAsConst::<SignalSet>(oldPtr), nullPtr::<SignalSet>())
         }
     }
     return status
@@ -333,6 +443,28 @@ pkg fun writeHandle(
     }
     let descriptor = decodePosixHandle(handle)
     return writeDescriptor(descriptor, data, length, outWritten, mode)
+}
+
+@Os(Darwin, Linux)
+pkg fun writeHandleNoSigpipe(
+    handle: U64,
+    data: CConstPointer<U8>,
+    length: USize,
+    outWritten: CPointer<USize>,
+    mode: WriteMode,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if handle == 0 {
+        return statusInvalidArgument
+    }
+    if length != 0 && isNullConst::<U8>(data) {
+        return statusInvalidArgument
+    }
+    let descriptor = decodePosixHandle(handle)
+    return writeDescriptorDirect(descriptor, data, length, outWritten, mode)
 }
 
 @Os(Darwin, Linux)
@@ -568,6 +700,23 @@ pkg fun readHandle(
     }
     ptrWrite::<USize>(outRead, USize.truncate(count))
     return statusOk
+}
+
+@Os(Windows)
+pkg fun markHandleNoSigpipe(handle: U64) -> I32 {
+    let _ = handle
+    return 1
+}
+
+@Os(Windows)
+pkg fun writeHandleNoSigpipe(
+    handle: U64,
+    data: CConstPointer<U8>,
+    length: USize,
+    outWritten: CPointer<USize>,
+    mode: WriteMode,
+) -> I32 {
+    return writeHandle(handle, data, length, outWritten, mode)
 }
 
 @Os(Windows)

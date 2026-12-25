@@ -841,7 +841,7 @@ pkg fun createOnce(outOnce: CPointer<CPointer<U8>>) -> I32 {
         freeBytes(storage)
         return condStatus
     }
-    ptrWrite::<U64>(statePointerOfOnce(storage), 0)
+    atomicStoreU64(statePointerOfOnce(storage), 0)
     ptrWrite::<CPointer<U8>>(outOnce, storage)
     return syncOk
 }
@@ -854,7 +854,7 @@ pkg fun destroyOnce(once: CPointer<U8>) -> I32 {
     if lockError != syncOk {
         return syncSystemError
     }
-    let state = ptrReadMut::<U64>(statePointerOfOnce(once))
+    let state = atomicLoadU64(ptrAsConst(statePointerOfOnce(once)))
     let unlockError = unlockMutex(once)
     if state == 1 {
         return syncBusy
@@ -885,14 +885,17 @@ pkg fun callOnce(
     if isNull::<U8>(functionPointer) {
         return syncInvalidArgument
     }
+    let statePointer = statePointerOfOnce(once)
+    if atomicLoadU64(ptrAsConst(statePointer)) == 2 {
+        return syncOk
+    }
     let lockError = lockMutex(once)
     if lockError != syncOk {
         return syncSystemError
     }
-    let statePointer = statePointerOfOnce(once)
     let ownerPointer = ptrCast::<U8, U64>(ptrByteAdd(once, onceOwnerOffset))
     let current = currentThreadIdentity()
-    while ptrReadMut::<U64>(statePointer) == 1 {
+    while atomicLoadU64(ptrAsConst(statePointer)) == 1 {
         if ptrReadMut::<U64>(ownerPointer) == current {
             if unlockMutex(once) != syncOk {
                 return syncSystemError
@@ -905,11 +908,11 @@ pkg fun callOnce(
             return syncSystemError
         }
     }
-    if ptrReadMut::<U64>(statePointer) == 2 {
+    if atomicLoadU64(ptrAsConst(statePointer)) == 2 {
         return unlockMutex(once)
     }
     ptrWrite::<U64>(ownerPointer, current)
-    ptrWrite::<U64>(statePointer, 1)
+    atomicStoreU64(statePointer, 1)
     if unlockMutex(once) != syncOk {
         return syncSystemError
     }
@@ -922,7 +925,7 @@ pkg fun callOnce(
         return syncSystemError
     }
     ptrWrite::<U64>(ownerPointer, 0)
-    ptrWrite::<U64>(statePointer, 2)
+    atomicStoreU64(statePointer, 2)
     let broadcastError = broadcastCondvar(condvarPointerOfOnce(once))
     let finalUnlockError = unlockMutex(once)
     if broadcastError != syncOk || finalUnlockError != syncOk {
@@ -935,20 +938,21 @@ pkg fun callOnce(
 // 扩展同步原语：读写锁、信号量与屏障
 // ============================================================================
 
+@Os(Darwin, Linux)
 const rwlockStorageSize: USize = 256
-// 共享同步对象头：mutex 指针、condvar 指针、计数与代数。
-const semaphoreComboSize: USize = 64
-const semaphoreComboMutexOffset: ISize = 0
-const semaphoreComboCondOffset: ISize = 8
-const semaphoreComboCountOffset: ISize = 16
-const semaphoreComboMaximumOffset: ISize = 20
+@Os(Windows)
+const rwlockStorageSize: USize = 16
+// 单次分配内联布局：0..64 内联 mutex，64..128 内联 condvar，128+ 元数据。
+const semaphoreComboSize: USize = 144
+const semaphoreComboCondOffset: ISize = 64
+const semaphoreComboCountOffset: ISize = 128
+const semaphoreComboMaximumOffset: ISize = 132
 const semaphoreNativeSize: USize = 64
-const barrierStorageSize: USize = 64
-const barrierMutexOffset: ISize = 0
-const barrierCondOffset: ISize = 8
-const barrierCountOffset: ISize = 16
-const barrierWaitingOffset: ISize = 20
-const barrierGenerationOffset: ISize = 24
+const barrierStorageSize: USize = 144
+const barrierCondOffset: ISize = 64
+const barrierCountOffset: ISize = 128
+const barrierWaitingOffset: ISize = 132
+const barrierGenerationOffset: ISize = 136
 
 @Os(Darwin, Linux)
 @Export("pthread_rwlock_init")
@@ -1194,21 +1198,17 @@ pkg fun createSemaphore(
         return syncResourceUnavailable
     }
     ptrWriteBytes(storage, 0, semaphoreComboSize)
-    var mutex: CPointer<U8> = nullPtr::<U8>()
-    var condvar: CPointer<U8> = nullPtr::<U8>()
-    let mutexStatus = createMutex(addressOfMut::<CPointer<U8>>(mut mutex))
+    let mutexStatus = initMutexStorage(storage)
     if mutexStatus != syncOk {
         freeBytes(storage)
         return mutexStatus
     }
-    let condStatus = createCondvar(addressOfMut::<CPointer<U8>>(mut condvar))
+    let condStatus = initCondStorage(semComboSlot(storage, semaphoreComboCondOffset))
     if condStatus != syncOk {
-        let _ = destroyMutex(mutex)
+        let _ = destroyMutexStorage(storage)
         freeBytes(storage)
         return condStatus
     }
-    ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(storage, semaphoreComboMutexOffset)), mutex)
-    ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(storage, semaphoreComboCondOffset)), condvar)
     ptrWrite::<U32>(ptrCast::<U8, U32>(semComboSlot(storage, semaphoreComboCountOffset)), initial)
     ptrWrite::<U32>(ptrCast::<U8, U32>(semComboSlot(storage, semaphoreComboMaximumOffset)), maximum)
     ptrWrite::<CPointer<U8>>(outSemaphore, storage)
@@ -1220,19 +1220,14 @@ pkg fun destroySemaphore(semaphore: CPointer<U8>) -> I32 {
     if isNull::<U8>(semaphore) {
         return syncInvalidArgument
     }
-    let mutex = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboMutexOffset)))
-    let condvar = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboCondOffset)))
-    let lockStatus = lockMutex(mutex)
+    let condvar = semComboSlot(semaphore, semaphoreComboCondOffset)
+    let lockStatus = lockMutex(semaphore)
     if lockStatus != syncOk {
         return lockStatus
     }
-    let waiting = ptrReadMut::<U32>(ptrCast::<U8, U32>(semComboSlot(semaphore, semaphoreComboCountOffset)))
-    let _ = unlockMutex(mutex)
-    if waiting > 0 {
-        // 仍可能有线程在等待，保守认为忙。
-    }
-    let condStatus = destroyCondvar(condvar)
-    let mutexStatus = destroyMutex(mutex)
+    let _ = unlockMutex(semaphore)
+    let condStatus = destroyCondStorage(condvar)
+    let mutexStatus = destroyMutexStorage(semaphore)
     if condStatus == syncOk && mutexStatus == syncOk {
         freeBytes(semaphore)
         return syncOk
@@ -1245,9 +1240,8 @@ pkg fun semaphorePost(semaphore: CPointer<U8>) -> I32 {
     if isNull::<U8>(semaphore) {
         return syncInvalidArgument
     }
-    let mutex = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboMutexOffset)))
-    let condvar = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboCondOffset)))
-    let lockStatus = lockMutex(mutex)
+    let condvar = semComboSlot(semaphore, semaphoreComboCondOffset)
+    let lockStatus = lockMutex(semaphore)
     if lockStatus != syncOk {
         return lockStatus
     }
@@ -1255,12 +1249,12 @@ pkg fun semaphorePost(semaphore: CPointer<U8>) -> I32 {
     let count = ptrReadMut::<U32>(countSlot)
     let maximum = ptrReadMut::<U32>(ptrCast::<U8, U32>(semComboSlot(semaphore, semaphoreComboMaximumOffset)))
     if count >= maximum {
-        let _ = unlockMutex(mutex)
+        let _ = unlockMutex(semaphore)
         return syncResourceUnavailable
     }
     ptrWrite::<U32>(countSlot, count + 1)
     let signalStatus = signalCondvar(condvar)
-    let unlockStatus = unlockMutex(mutex)
+    let unlockStatus = unlockMutex(semaphore)
     if signalStatus != syncOk {
         return signalStatus
     }
@@ -1272,23 +1266,22 @@ pkg fun semaphoreWait(semaphore: CPointer<U8>) -> I32 {
     if isNull::<U8>(semaphore) {
         return syncInvalidArgument
     }
-    let mutex = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboMutexOffset)))
-    let condvar = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboCondOffset)))
-    let lockStatus = lockMutex(mutex)
+    let condvar = semComboSlot(semaphore, semaphoreComboCondOffset)
+    let lockStatus = lockMutex(semaphore)
     if lockStatus != syncOk {
         return lockStatus
     }
     let countSlot = ptrCast::<U8, U32>(semComboSlot(semaphore, semaphoreComboCountOffset))
     while ptrReadMut::<U32>(countSlot) == 0 {
-        let waitStatus = waitCondvar(condvar, mutex)
+        let waitStatus = waitCondvar(condvar, semaphore)
         if waitStatus != syncOk {
-            let _ = unlockMutex(mutex)
+            let _ = unlockMutex(semaphore)
             return waitStatus
         }
     }
     let count = ptrReadMut::<U32>(countSlot)
     ptrWrite::<U32>(countSlot, count - 1)
-    let unlockStatus = unlockMutex(mutex)
+    let unlockStatus = unlockMutex(semaphore)
     if unlockStatus != syncOk {
         return unlockStatus
     }
@@ -1300,19 +1293,18 @@ pkg fun semaphoreTryWait(semaphore: CPointer<U8>) -> I32 {
     if isNull::<U8>(semaphore) {
         return syncInvalidArgument
     }
-    let mutex = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboMutexOffset)))
-    let lockStatus = lockMutex(mutex)
+    let lockStatus = lockMutex(semaphore)
     if lockStatus != syncOk {
         return lockStatus
     }
     let countSlot = ptrCast::<U8, U32>(semComboSlot(semaphore, semaphoreComboCountOffset))
     let count = ptrReadMut::<U32>(countSlot)
     if count == 0 {
-        let _ = unlockMutex(mutex)
+        let _ = unlockMutex(semaphore)
         return syncBusy
     }
     ptrWrite::<U32>(countSlot, count - 1)
-    let unlockStatus = unlockMutex(mutex)
+    let unlockStatus = unlockMutex(semaphore)
     if unlockStatus != syncOk {
         return unlockStatus
     }
@@ -1328,23 +1320,22 @@ pkg fun semaphoreWaitTimeout(semaphore: CPointer<U8>, timeoutMilliseconds: U64) 
         Some(value) => value
         None => return syncSystemError
     }
-    let mutex = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboMutexOffset)))
-    let condvar = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(semComboSlot(semaphore, semaphoreComboCondOffset)))
-    let lockStatus = lockMutex(mutex)
+    let condvar = semComboSlot(semaphore, semaphoreComboCondOffset)
+    let lockStatus = lockMutex(semaphore)
     if lockStatus != syncOk {
         return lockStatus
     }
     let countSlot = ptrCast::<U8, U32>(semComboSlot(semaphore, semaphoreComboCountOffset))
     while ptrReadMut::<U32>(countSlot) == 0 {
-        let waitStatus = waitCondvarUntil(condvar, mutex, deadline)
+        let waitStatus = waitCondvarUntil(condvar, semaphore, deadline)
         if waitStatus != syncOk {
-            let _ = unlockMutex(mutex)
+            let _ = unlockMutex(semaphore)
             return waitStatus
         }
     }
     let count = ptrReadMut::<U32>(countSlot)
     ptrWrite::<U32>(countSlot, count - 1)
-    let unlockStatus = unlockMutex(mutex)
+    let unlockStatus = unlockMutex(semaphore)
     if unlockStatus != syncOk {
         return unlockStatus
     }
@@ -1481,7 +1472,7 @@ pkg fun semaphoreWaitTimeout(semaphore: CPointer<U8>, timeoutMilliseconds: U64) 
     return syncSystemError
 }
 
-// 屏障在所有平台使用互斥量 + 条件变量实现，避免 macOS 缺失 pthread_barrier_t。
+// 屏障在所有平台使用单次分配的内联互斥量 + 条件变量实现，避免 macOS 缺失 pthread_barrier_t。
 pkg fun createBarrier(outBarrier: CPointer<CPointer<U8>>, count: U32) -> I32 {
     if isNull::<CPointer<U8>>(outBarrier) {
         return syncInvalidArgument
@@ -1495,21 +1486,17 @@ pkg fun createBarrier(outBarrier: CPointer<CPointer<U8>>, count: U32) -> I32 {
         return syncResourceUnavailable
     }
     ptrWriteBytes(storage, 0, barrierStorageSize)
-    var mutex: CPointer<U8> = nullPtr::<U8>()
-    var condvar: CPointer<U8> = nullPtr::<U8>()
-    let mutexStatus = createMutex(addressOfMut::<CPointer<U8>>(mut mutex))
+    let mutexStatus = initMutexStorage(storage)
     if mutexStatus != syncOk {
         freeBytes(storage)
         return mutexStatus
     }
-    let condStatus = createCondvar(addressOfMut::<CPointer<U8>>(mut condvar))
+    let condStatus = initCondStorage(ptrByteAdd(storage, barrierCondOffset))
     if condStatus != syncOk {
-        let _ = destroyMutex(mutex)
+        let _ = destroyMutexStorage(storage)
         freeBytes(storage)
         return condStatus
     }
-    ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(storage, barrierMutexOffset)), mutex)
-    ptrWrite::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(storage, barrierCondOffset)), condvar)
     ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(storage, barrierCountOffset)), count)
     ptrWrite::<CPointer<U8>>(outBarrier, storage)
     return syncOk
@@ -1519,19 +1506,18 @@ pkg fun destroyBarrier(barrier: CPointer<U8>) -> I32 {
     if isNull::<U8>(barrier) {
         return syncInvalidArgument
     }
-    let mutex = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(barrier, barrierMutexOffset)))
-    let condvar = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(barrier, barrierCondOffset)))
-    let lockStatus = lockMutex(mutex)
+    let condvar = ptrByteAdd(barrier, barrierCondOffset)
+    let lockStatus = lockMutex(barrier)
     if lockStatus != syncOk {
         return lockStatus
     }
     let waiting = ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrByteAdd(barrier, barrierWaitingOffset)))
-    let _ = unlockMutex(mutex)
+    let _ = unlockMutex(barrier)
     if waiting != 0 {
         return syncBusy
     }
-    let condStatus = destroyCondvar(condvar)
-    let mutexStatus = destroyMutex(mutex)
+    let condStatus = destroyCondStorage(condvar)
+    let mutexStatus = destroyMutexStorage(barrier)
     if condStatus == syncOk && mutexStatus == syncOk {
         freeBytes(barrier)
         return syncOk
@@ -1544,9 +1530,8 @@ pkg fun barrierWait(barrier: CPointer<U8>, outSerial: CPointer<I32>) -> I32 {
         return syncInvalidArgument
     }
     ptrWrite::<I32>(outSerial, 0)
-    let mutex = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(barrier, barrierMutexOffset)))
-    let condvar = ptrReadMut::<CPointer<U8>>(ptrCast::<U8, CPointer<U8>>(ptrByteAdd(barrier, barrierCondOffset)))
-    let lockStatus = lockMutex(mutex)
+    let condvar = ptrByteAdd(barrier, barrierCondOffset)
+    let lockStatus = lockMutex(barrier)
     if lockStatus != syncOk {
         return lockStatus
     }
@@ -1559,7 +1544,7 @@ pkg fun barrierWait(barrier: CPointer<U8>, outSerial: CPointer<I32>) -> I32 {
         ptrWrite::<U32>(waitingSlot, 0)
         ptrWrite::<U64>(generationSlot, generation + 1)
         let broadcastStatus = broadcastCondvar(condvar)
-        let unlockStatus = unlockMutex(mutex)
+        let unlockStatus = unlockMutex(barrier)
         if broadcastStatus != syncOk {
             return broadcastStatus
         }
@@ -1571,14 +1556,14 @@ pkg fun barrierWait(barrier: CPointer<U8>, outSerial: CPointer<I32>) -> I32 {
     }
     ptrWrite::<U32>(waitingSlot, waiting + 1)
     while generation == ptrReadMut::<U64>(generationSlot) {
-        let waitStatus = waitCondvar(condvar, mutex)
+        let waitStatus = waitCondvar(condvar, barrier)
         if waitStatus != syncOk {
-            let _ = unlockMutex(mutex)
+            let _ = unlockMutex(barrier)
             return waitStatus
         }
         generation = ptrReadMut::<U64>(generationSlot)
     }
-    let unlockStatus = unlockMutex(mutex)
+    let unlockStatus = unlockMutex(barrier)
     if unlockStatus != syncOk {
         return unlockStatus
     }
