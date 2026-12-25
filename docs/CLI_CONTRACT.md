@@ -140,6 +140,12 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 ---
 
+### 2.9 `zeno outline` 与 `zeno search`
+
+`zeno outline <path> [qualified-module]` 列出当前包的公开声明；给定模块限定名时只列该模块。`zeno search <path> <name-fragment>` 在同一范围按区分大小写的限定名子串搜索，包括类型名、方法名与模块路径。例如在 `lib/zeno/alloc` 中搜索 `Vec.tryPush`。同名保留各个位置。
+
+两条命令都输出单行 JSON，可显式加 `--json`。结果含 `schemaVersion: 1`、`tool`、`scope: "root-public"`、`queryStatus`、`items` 与 `diagnostics`。每项给出 `symbol`、`kind`、`module`、文件和字节范围；顶层声明带可用于 `use` 的 `importPath`，成员的该字段为 `null`。不输出实现体或私有项。查无匹配返回空数组与退出码 0；清单或名称解析失败返回 `queryStatus: "error"` 与退出码 1。这里的成功仅指名称解析，不替代 `check`。当前不索引上游包，也不支持按参数或返回类型检索。
+
 ## 3. 输出流与诊断 JSON Lines 契约
 
 - **`--diagnostic-format text`（默认）**：
