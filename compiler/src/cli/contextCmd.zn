@@ -10,6 +10,7 @@ use zeno.behavior.{
     BehaviorExample, collectBehaviorExamples, evidenceLimits, selectAssertionsForExamples,
     sliceBehaviorExamples,
 }
+use zeno.cache.packageArtifact.clonePackageArtifact
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable, defaultCliOptions,
     readTextFile, usageError,
@@ -18,15 +19,27 @@ use zeno.cli.tomlHelpers.appendDiagnosticsJson
 use zeno.diag.{
     Diagnostic, ErrorCode, FileId, FileTable, Severity, hasErrorDiagnostic, makeError, sortDiagnostics,
 }
+use zeno.driver.buildState.resolveCacheLayoutForOptions
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.driver.packageBuild.{injectUpstreamArtifactEffects, prepareUpstreamPackageArtifacts}
+use zeno.driver.queryEngine.beginQuerySession
 use zeno.hir.{
-    HirExampleEntry, QueryAvailable, QueryCapture, QueryCandidate, QueryFact, QueryFactLoss, QueryTarget,
-    SourceOverlay, defaultResolveRequest, defaultSemaOptions, emptyQueryTarget,
+    HirExampleEntry, QueryAvailable, QueryCapture, QueryCandidate, QueryFact, QueryFactLoss,
+    QueryTarget, ResolvedPackage, SourceOverlay, defaultResolveRequest, defaultSemaOptions,
+    emptyQueryCapture, emptyQueryTarget,
 }
-use zeno.manifest.zeroSpan
+use zeno.manifest.{TargetProfile, zeroSpan}
+use zeno.packageArtifactTypes.PackageArtifact
 use zeno.resolve.resolvePackage
 use zeno.resolve.fileSummary.ensurePackageModuleParsed
-use zeno.sema.checkAndLowerPackage
-use zeno.sema.query.{captureFunctionQuery, resolveFunctionQuery}
+use zeno.resolve.loader.{overlayTextFor, prepareSingleFileManifest}
+use zeno.resolve.types.{cloneManifest, pathIsDirectory}
+use zeno.scheduler.BuildScheduler
+use zeno.sema.prepareDeclarations
+use zeno.sema.finalize.{finalizeState, packageSemaResult}
+use zeno.sema.parallelCheck.lowerPendingBodiesWithScheduler
+use zeno.sema.query.{captureFunctionQueryWithMetas, resolveFunctionQuery}
+use zeno.sema.state.{BodyReuse, FnMeta}
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForInput}
 
 struct AtSpec {
@@ -336,6 +349,38 @@ fun emitContextNoTarget(
     }
 }
 
+fun effectiveQueryProfile(package: ResolvedPackage) -> TargetProfile {
+    for i in 0..package.modules.len() {
+        if package.modules.at(i).isTest {
+            return TargetProfile.Hosted
+        }
+    }
+    return package.rootManifest.target.profile
+}
+
+fun artifactOverlapsOverlays(artifact: PackageArtifact, overlays: Vec<SourceOverlay>) -> Bool {
+    if overlays.len() == 0 {
+        return false
+    }
+    for fi in 0..artifact.fileSummaries.len() {
+        let fSum = artifact.fileSummaries.at(fi)
+        let filePath = if fi < artifact.moduleFilePaths.len() && artifact.moduleFilePaths.at(fi).len() > 0 {
+            artifact.moduleFilePaths.at(fi).view()
+        } else {
+            fSum.displayPath.view()
+        }
+        let displayPath = if fSum.displayPath.len() > 0 {
+            fSum.displayPath.view()
+        } else {
+            filePath
+        }
+        if overlayTextFor(overlays, filePath, displayPath).isSome() {
+            return true
+        }
+    }
+    return false
+}
+
 pub fun runContextCommand(options: CliOptions) -> I32 {
     if !options.hasInput {
         return usageError("context requires an input path")
@@ -375,8 +420,15 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
     }
     request.includeExamples = true
     request.includeTests = options.hasQueryFunction
-    request.enableSummaryCache = false
-    request.cacheDir = String.empty()
+    let layout = resolveCacheLayoutForOptions(options)
+    if layout.queryRoot.len() > 0 {
+        request.cacheDir = String.from(layout.queryRoot.view())
+        request.enableSummaryCache = true
+        request.readOnlySummaryCache = true
+    } else {
+        request.enableSummaryCache = false
+        request.cacheDir = String.empty()
+    }
     if options.hasOverlay {
         var overlayPath = String.from(options.input.view())
         var overlayFile = String.from(options.overlayPath.view())
@@ -397,6 +449,34 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
             None => {
                 return usageError("cannot read overlay file")
             }
+        }
+    }
+    let scheduler = BuildScheduler.new(options.jobs)
+    var effectiveManifest = if request.singleFile {
+        prepareSingleFileManifest(request.manifest, request)
+    } else {
+        cloneManifest(request.manifest)
+    }
+    if request.includeTests && !request.singleFile {
+        let rootDir = projectRootDir(options)
+        let testsDir = pathJoin(rootDir.view(), "tests")
+        if pathIsDirectory(testsDir.view()) {
+            effectiveManifest.target.profile = .Hosted
+        }
+    }
+    let upstream = prepareUpstreamPackageArtifacts(
+        scheduler.share(), "context", options, request, effectiveManifest, false, layout,
+    )
+    if upstream.ok && upstream.artifacts.len() > 0 {
+        for ai in 0..upstream.artifacts.len() {
+            let art = upstream.artifacts.at(ai)
+            if artifactOverlapsOverlays(art, request.overlays) {
+                continue
+            }
+            if (options.hasQueryHole || options.hasQueryAt) && !art.isBuiltin {
+                continue
+            }
+            request.preloadedArtifacts.push(clonePackageArtifact(art))
         }
     }
     var resolved = resolvePackage(request)
@@ -550,7 +630,7 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
     semaOptions.checkOnly = true
     semaOptions.buildTestHarness = true
     semaOptions.collectPublicApi = true
-    semaOptions.profile = package.rootManifest.target.profile
+    semaOptions.profile = effectiveQueryProfile(package)
     semaOptions.queryCandidateLimit = options.maxCandidates
     if !options.hasQueryFunction {
         semaOptions.hasQueryTarget = true
@@ -563,7 +643,66 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
             hasHoleName: target.hasHoleName,
         }
     }
-    var sema = checkAndLowerPackage(mut package, semaOptions)
+    var semaState = prepareDeclarations(mut package, semaOptions)
+    var queryReused: USize = 0
+    if layout.queryRoot.len() > 0 && !request.singleFile {
+        var querySession = beginQuerySession(options, request, mut package, mut semaState, true)
+        queryReused = querySession.probeCheckBodies(mut semaState, package)
+        if semaOptions.hasQueryTarget {
+            // Ensure functions in the queried file are lowered fresh so query capture runs.
+            for pi in 0..semaState.pendingBodies.len() {
+                let pending = semaState.pendingBodies.at(pi)
+                if pending.moduleId < package.modules.len() &&
+                    package.modules.at(pending.moduleId).fileId == target.fileId {
+                    if pending.fnId < semaState.bodyReuse.len() {
+                        let _ = semaState.bodyReuse.replaceAt(pending.fnId, BodyReuse.Full)
+                    }
+                    if pending.fnId < semaState.fnMetas.len() {
+                        semaState.fnMetas.atMut(pending.fnId).calls.clear()
+                        semaState.fnMetas.atMut(pending.fnId).depFuncRefs.clear()
+                    }
+                }
+            }
+        }
+    }
+    if request.preloadedArtifacts.len() > 0 {
+        let _ = injectUpstreamArtifactEffects(mut semaState, package, request.preloadedArtifacts)
+    }
+    lowerPendingBodiesWithScheduler(mut semaState, mut package, scheduler.share())
+    var semaSummary = finalizeState(mut semaState, mut package, semaOptions)
+    var hasNonHoleSemaError = false
+    for di in 0..semaState.diagnostics.len() {
+        let d = semaState.diagnostics.at(di)
+        if d.severity == Severity.Error && d.code != ErrorCode.IncompleteExpression {
+            hasNonHoleSemaError = true
+            break
+        }
+    }
+    if queryReused > 0 && hasNonHoleSemaError {
+        // Re-run cleanly without restored bodies when non-hole errors occur to match cold diagnostics.
+        semaState = prepareDeclarations(mut package, semaOptions)
+        if request.preloadedArtifacts.len() > 0 {
+            let _ = injectUpstreamArtifactEffects(mut semaState, package, request.preloadedArtifacts)
+        }
+        lowerPendingBodiesWithScheduler(mut semaState, mut package, scheduler.share())
+        semaSummary = finalizeState(mut semaState, mut package, semaOptions)
+    }
+    var fnQueryCapture = emptyQueryCapture()
+    var fnQueryResolutionFound = true
+    var fnQueryAmbiguous = false
+    var fnQueryMatches = Vec::<String>.withCapacity(0)
+    if options.hasQueryFunction {
+        let resolution = resolveFunctionQuery(semaState.hir, package, options.queryFunction.view())
+        fnQueryResolutionFound = resolution.found
+        fnQueryAmbiguous = resolution.ambiguous
+        fnQueryMatches = move resolution.matches
+        if resolution.found {
+            fnQueryCapture = captureFunctionQueryWithMetas(
+                semaState.hir, semaState.fnMetas, resolution.fnId, semaState.examples,
+            )
+        }
+    }
+    var sema = packageSemaResult(move semaState, move semaSummary)
     appendDiagnostics(mut allDiagnostics, sema.diagnostics)
     sortDiagnostics(mut allDiagnostics, files)
     var hasOtherError = false
@@ -584,24 +723,20 @@ pub fun runContextCommand(options: CliOptions) -> I32 {
     } else if hasHoleDiag {
         sourceStatus = String.from("incomplete")
     }
-    var capture = sema.queryCapture
-    if options.hasQueryFunction {
-        let resolution = resolveFunctionQuery(sema.module, package, options.queryFunction.view())
-        if !resolution.found {
-            var out = String.withCapacity(512)
-            var status = String.from("noTarget")
-            var message = String.from("function query target was not found")
-            if resolution.ambiguous {
-                status = String.from("ambiguous")
-                message = String.from("multiple functions share this name; qualify by module or type")
-            }
-            emitContextNoTarget(
-                mut out, snapshotId.view(), status.view(), sourceStatus.view(), message.view(), format,
-                resolution.matches, allDiagnostics, files,
-            )
-            return 1
+    var capture = if options.hasQueryFunction { move fnQueryCapture } else { move sema.queryCapture }
+    if options.hasQueryFunction && !fnQueryResolutionFound {
+        var out = String.withCapacity(512)
+        var status = String.from("noTarget")
+        var message = String.from("function query target was not found")
+        if fnQueryAmbiguous {
+            status = String.from("ambiguous")
+            message = String.from("multiple functions share this name; qualify by module or type")
         }
-        capture = captureFunctionQuery(sema.module, resolution.fnId, sema.examples)
+        emitContextNoTarget(
+            mut out, snapshotId.view(), status.view(), sourceStatus.view(), message.view(), format,
+            fnQueryMatches, allDiagnostics, files,
+        )
+        return 1
     }
     if !capture.found {
         var out = String.withCapacity(512)

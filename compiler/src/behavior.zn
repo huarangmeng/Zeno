@@ -777,6 +777,302 @@ fun sliceTrimmed(source: Text, begin: USize, end: USize) -> String {
     return String.from(source.slice(begin, clampedEnd).trim())
 }
 
+fun isStdTestAssertionName(name: Text) -> Bool {
+    return name == "assertEq" || name == "assertNe" || name == "assertTrue" ||
+        name == "assertFalse" || name == "assertApproxEq" || name == "fail"
+}
+
+fun isStdTestAssertionExpr(arena: AstArena, nodeIdIn: NodeId) -> Bool {
+    let nodeId = unwrapBehaviorExpr(arena, nodeIdIn)
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return false
+    }
+    match arena.expr(nodeId).kind {
+        .Call(call) => {
+            let calleeNode = unwrapBehaviorExpr(arena, call.callee)
+            if calleeNode == noNode || calleeNode >= arena.exprs.len() {
+                return false
+            }
+            match arena.expr(calleeNode).kind {
+                .Name(ident) => return isStdTestAssertionName(ident.name.view())
+                .Field(field) => return isStdTestAssertionName(field.name.name.view())
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    return false
+}
+
+fun collectNestedAssertionsInExpr(
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    arena: AstArena,
+    source: Text,
+    exampleSymbol: Text,
+    nodeIdIn: NodeId,
+    allFunctions: Vec<BehaviorFunctionSource>,
+    depth: USize,
+    mut assertions: Vec<BehaviorAssertion>,
+    mut callRoots: Vec<USize>,
+) {
+    if nodeIdIn == noNode || nodeIdIn >= arena.exprs.len() || depth > 24 {
+        return
+    }
+    let nodeId = unwrapBehaviorExpr(arena, nodeIdIn)
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return
+    }
+    let expr = arena.expr(nodeId)
+    match expr.kind {
+        .If(ifExpr) => {
+            var ignoredSetup = Vec::<String>.withCapacity(0)
+            collectExampleBlock(
+                package, moduleId, arena, source, exampleSymbol, ifExpr.thenBlock, allFunctions,
+                false, depth + 1, mut assertions, mut ignoredSetup, mut callRoots,
+            )
+            if ifExpr.hasElseBlock {
+                collectExampleBlock(
+                    package, moduleId, arena, source, exampleSymbol, ifExpr.elseBlock,
+                    allFunctions, false, depth + 1, mut assertions,
+                    mut ignoredSetup, mut callRoots,
+                )
+            }
+            if ifExpr.hasElseIf {
+                collectNestedAssertionsInExpr(
+                    package, moduleId, arena, source, exampleSymbol, ifExpr.elseIf, allFunctions,
+                    depth + 1, mut assertions, mut callRoots,
+                )
+            }
+        }
+        .Match(matchExpr) => {
+            var ignoredSetup = Vec::<String>.withCapacity(0)
+            for i in 0..matchExpr.arms.len() {
+                let arm = matchExpr.arms.at(i)
+                if arm.body != noNode {
+                    collectNestedAssertionsInExpr(
+                        package, moduleId, arena, source, exampleSymbol, arm.body, allFunctions,
+                        depth + 1, mut assertions, mut callRoots,
+                    )
+                }
+                if arm.hasStatementBody && arm.statementBody != noStmt {
+                    collectExampleStatement(
+                        package, moduleId, arena, source, exampleSymbol, arm.statementBody,
+                        allFunctions, false, depth + 1, mut assertions,
+                        mut ignoredSetup, mut callRoots,
+                    )
+                }
+            }
+        }
+        .Loop(loopExpr) => {
+            var ignoredSetup = Vec::<String>.withCapacity(0)
+            collectExampleBlock(
+                package, moduleId, arena, source, exampleSymbol, loopExpr.body, allFunctions,
+                false, depth + 1, mut assertions, mut ignoredSetup, mut callRoots,
+            )
+        }
+        .TrustBlock(blockRef) => {
+            var ignoredSetup = Vec::<String>.withCapacity(0)
+            collectExampleBlock(
+                package, moduleId, arena, source, exampleSymbol, blockRef.block, allFunctions,
+                false, depth + 1, mut assertions, mut ignoredSetup, mut callRoots,
+            )
+        }
+        .Block(blockRef) => {
+            var ignoredSetup = Vec::<String>.withCapacity(0)
+            collectExampleBlock(
+                package, moduleId, arena, source, exampleSymbol, blockRef.block, allFunctions,
+                false, depth + 1, mut assertions, mut ignoredSetup, mut callRoots,
+            )
+        }
+        _ => {}
+    }
+}
+
+fun collectExampleStatement(
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    arena: AstArena,
+    source: Text,
+    exampleSymbol: Text,
+    statementId: StmtId,
+    allFunctions: Vec<BehaviorFunctionSource>,
+    topLevel: Bool,
+    depth: USize,
+    mut assertions: Vec<BehaviorAssertion>,
+    mut setupParts: Vec<String>,
+    mut callRoots: Vec<USize>,
+) {
+    if statementId == noStmt || depth > 24 {
+        return
+    }
+    let statement = arena.statement(statementId)
+    match statement.kind {
+        .Expect(expectStmt) => {
+            let conditionExpr = arena.expr(expectStmt.expression)
+            let exprSpan = conditionExpr.span
+            let condition = sliceTrimmed(
+                source, exprSpan.begin.byte, exprSpan.end.byte,
+            )
+            if condition.len() == 0 {
+                return
+            }
+            assertions.push(BehaviorAssertion {
+                exampleSymbol: String.from(exampleSymbol),
+                condition: move condition,
+                fileId: exprSpan.file,
+                beginByte: exprSpan.begin.byte,
+                endByte: exprSpan.end.byte,
+                line: exprSpan.begin.line as USize,
+            })
+            let primaryNode = findPrimaryCallNode(arena, expectStmt.expression)
+            collectCallsInExpr(
+                package, moduleId, arena, expectStmt.expression, allFunctions,
+                primaryNode, 0, mut callRoots,
+            )
+        }
+        .Expression(operand) => {
+            if isStdTestAssertionExpr(arena, operand.operand) {
+                let exprNode = arena.expr(operand.operand)
+                let exprSpan = exprNode.span
+                let condition = sliceTrimmed(
+                    source, exprSpan.begin.byte, exprSpan.end.byte,
+                )
+                if condition.len() > 0 {
+                    assertions.push(BehaviorAssertion {
+                        exampleSymbol: String.from(exampleSymbol),
+                        condition: move condition,
+                        fileId: exprSpan.file,
+                        beginByte: exprSpan.begin.byte,
+                        endByte: exprSpan.end.byte,
+                        line: exprSpan.begin.line as USize,
+                    })
+                }
+                let primaryNode = findPrimaryCallNode(arena, operand.operand)
+                collectCallsInExpr(
+                    package, moduleId, arena, operand.operand, allFunctions,
+                    primaryNode, 0, mut callRoots,
+                )
+            } else {
+                if topLevel {
+                    let part = sliceTrimmed(
+                        source, statement.span.begin.byte, statement.span.end.byte,
+                    )
+                    if part.len() > 0 {
+                        setupParts.push(move part)
+                    }
+                    collectCallsInStatement(
+                        package, moduleId, arena, statementId, allFunctions,
+                        noNode, 0, mut callRoots,
+                    )
+                }
+                collectNestedAssertionsInExpr(
+                    package, moduleId, arena, source, exampleSymbol, operand.operand,
+                    allFunctions, depth + 1, mut assertions, mut callRoots,
+                )
+            }
+        }
+        .While(whileStmt) => {
+            if topLevel {
+                let part = sliceTrimmed(
+                    source, statement.span.begin.byte, statement.span.end.byte,
+                )
+                if part.len() > 0 {
+                    setupParts.push(move part)
+                }
+                collectCallsInStatement(
+                    package, moduleId, arena, statementId, allFunctions,
+                    noNode, 0, mut callRoots,
+                )
+            }
+            var ignoredSetup = Vec::<String>.withCapacity(0)
+            collectExampleBlock(
+                package, moduleId, arena, source, exampleSymbol, whileStmt.body, allFunctions,
+                false, depth + 1, mut assertions, mut ignoredSetup, mut callRoots,
+            )
+        }
+        .For(forStmt) => {
+            if topLevel {
+                let part = sliceTrimmed(
+                    source, statement.span.begin.byte, statement.span.end.byte,
+                )
+                if part.len() > 0 {
+                    setupParts.push(move part)
+                }
+                collectCallsInStatement(
+                    package, moduleId, arena, statementId, allFunctions,
+                    noNode, 0, mut callRoots,
+                )
+            }
+            var ignoredSetup = Vec::<String>.withCapacity(0)
+            collectExampleBlock(
+                package, moduleId, arena, source, exampleSymbol, forStmt.body, allFunctions,
+                false, depth + 1, mut assertions, mut ignoredSetup, mut callRoots,
+            )
+        }
+        .Binding(binding) => {
+            if topLevel {
+                let part = sliceTrimmed(
+                    source, statement.span.begin.byte, statement.span.end.byte,
+                )
+                if part.len() > 0 {
+                    setupParts.push(move part)
+                }
+                collectCallsInStatement(
+                    package, moduleId, arena, statementId, allFunctions,
+                    noNode, 0, mut callRoots,
+                )
+            }
+            if binding.hasInitializer && binding.initializer != noNode {
+                collectNestedAssertionsInExpr(
+                    package, moduleId, arena, source, exampleSymbol, binding.initializer,
+                    allFunctions, depth + 1, mut assertions, mut callRoots,
+                )
+            }
+        }
+        _ => {
+            if topLevel {
+                let part = sliceTrimmed(
+                    source, statement.span.begin.byte, statement.span.end.byte,
+                )
+                if part.len() > 0 {
+                    setupParts.push(move part)
+                }
+                collectCallsInStatement(
+                    package, moduleId, arena, statementId, allFunctions,
+                    noNode, 0, mut callRoots,
+                )
+            }
+        }
+    }
+}
+
+fun collectExampleBlock(
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    arena: AstArena,
+    source: Text,
+    exampleSymbol: Text,
+    blockId: BlockId,
+    allFunctions: Vec<BehaviorFunctionSource>,
+    topLevel: Bool,
+    depth: USize,
+    mut assertions: Vec<BehaviorAssertion>,
+    mut setupParts: Vec<String>,
+    mut callRoots: Vec<USize>,
+) {
+    if blockId == noBlock || blockId >= arena.blocks.len() || depth > 24 {
+        return
+    }
+    let block = arena.block(blockId)
+    for si in 0..block.statements.len() {
+        collectExampleStatement(
+            package, moduleId, arena, source, exampleSymbol, block.statements.at(si),
+            allFunctions, topLevel, depth + 1, mut assertions, mut setupParts, mut callRoots,
+        )
+    }
+}
+
 pub fun collectBehaviorExamples(mut package: ResolvedPackage) -> Vec<BehaviorExample> {
     var out = Vec::<BehaviorExample>.withCapacity(8)
     let allFunctions = collectTopLevelFunctionSources(mut package)
@@ -802,7 +1098,6 @@ pub fun collectBehaviorExamples(mut package: ResolvedPackage) -> Vec<BehaviorExa
                     if blockId >= arena.blocks.len() {
                         continue
                     }
-                    let block = arena.block(blockId)
                     var assertions = Vec::<BehaviorAssertion>.withCapacity(2)
                     var setupParts = Vec::<String>.withCapacity(4)
                     var callRoots = Vec::<USize>.withCapacity(4)
@@ -812,47 +1107,10 @@ pub fun collectBehaviorExamples(mut package: ResolvedPackage) -> Vec<BehaviorExa
                     exampleSymbol.push(module.modulePath.view())
                     exampleSymbol.pushChar('.')
                     exampleSymbol.push(exampleDecl.name.name.view())
-                    for si in 0..block.statements.len() {
-                        let statementId = block.statements.at(si)
-                        let statement = arena.statement(statementId)
-                        match statement.kind {
-                            .Expect(expectStmt) => {
-                                let conditionExpr = arena.expr(expectStmt.expression)
-                                let exprSpan = conditionExpr.span
-                                let condition = sliceTrimmed(
-                                    source, exprSpan.begin.byte, exprSpan.end.byte,
-                                )
-                                if condition.len() == 0 {
-                                    continue
-                                }
-                                assertions.push(BehaviorAssertion {
-                                    exampleSymbol: String.from(exampleSymbol.view()),
-                                    condition: move condition,
-                                    fileId: exprSpan.file,
-                                    beginByte: exprSpan.begin.byte,
-                                    endByte: exprSpan.end.byte,
-                                    line: exprSpan.begin.line as USize,
-                                })
-                                let primaryNode = findPrimaryCallNode(arena, expectStmt.expression)
-                                collectCallsInExpr(
-                                    package, mi, arena, expectStmt.expression, allFunctions,
-                                    primaryNode, 0, mut callRoots,
-                                )
-                            }
-                            _ => {
-                                let part = sliceTrimmed(
-                                    source, statement.span.begin.byte, statement.span.end.byte,
-                                )
-                                if part.len() > 0 {
-                                    setupParts.push(move part)
-                                }
-                                collectCallsInStatement(
-                                    package, mi, arena, statementId, allFunctions,
-                                    noNode, 0, mut callRoots,
-                                )
-                            }
-                        }
-                    }
+                    collectExampleBlock(
+                        package, mi, arena, source, exampleSymbol.view(), blockId, allFunctions,
+                        true, 0, mut assertions, mut setupParts, mut callRoots,
+                    )
                     var setupText = String.withCapacity(64)
                     for pi in 0..setupParts.len() {
                         if pi != 0 {
@@ -1263,10 +1521,60 @@ pub fun sliceBehaviorExamples(
                 setupLines.push(String.from(trimmed))
             }
         }
-        var relevantVars = Vec::<String>.withCapacity(2)
+        var relevantVars = Vec::<String>.withCapacity(4)
+        var afterTargetMatch = false
         for li in 0..setupLines.len() {
             let line = setupLines.at(li).view()
+            if afterTargetMatch {
+                if line.contains("=>") {
+                    match line.find("=>") {
+                        Some(arrowPos) => {
+                            let patPart = line.slice(0, arrowPos)
+                            var patTokens = Vec::<String>.withCapacity(4)
+                            collectIdentifierTokens(patPart, mut patTokens)
+                            for pi in 0..patTokens.len() {
+                                let tok = patTokens.at(pi).view()
+                                if tok.len() > 0 && tok.byteAt(0) >= 97 && tok.byteAt(0) <= 122 &&
+                                    tok != "mut" && tok != "move" && tok != "if" {
+                                    relevantVars.push(String.from(tok))
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                if line.len() > 0 && line.byteAt(0) == 125 {
+                    afterTargetMatch = false
+                }
+            }
             if textContainsToken(line, targetName) {
+                if line.startsWith("match ") {
+                    afterTargetMatch = true
+                }
+                // Capture receiver variable immediately preceding `.<targetName>(`.
+                var methodNeedle = String.from(".")
+                methodNeedle.push(targetName)
+                methodNeedle.pushChar('(')
+                match line.find(methodNeedle.view()) {
+                    Some(dotPos) => {
+                        var end = dotPos
+                        var start = end
+                        while start > 0 {
+                            let b = line.byteAt(start - 1)
+                            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                                (b >= 48 && b <= 57) || b == 95 {
+                                start -= 1
+                            } else {
+                                break
+                            }
+                        }
+                        let recv = line.slice(start, end)
+                        if recv.len() > 0 && isSimpleBehaviorName(recv) {
+                            relevantVars.push(String.from(recv))
+                        }
+                    }
+                    None => {}
+                }
                 // Capture `let x = ...` / `var x = ...` bound from the target.
                 var pos: USize = 0
                 if line.startsWith("let ") {
@@ -1849,15 +2157,68 @@ pub fun extractProbeValue(
     return None
 }
 
+fun collectClonedReceivers(text: Text, mut receivers: Vec<String>) {
+    let needle = ".clone("
+    if text.len() < needle.len() + 1 {
+        return
+    }
+    var i: USize = 1
+    while i + needle.len() <= text.len() {
+        var matched = true
+        for j in 0..needle.len() {
+            if text.byteAt(i + j) != needle.byteAt(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            var end = i
+            while end > 0 && (text.byteAt(end - 1) == 32 || text.byteAt(end - 1) == 9) {
+                end -= 1
+            }
+            var start = end
+            while start > 0 {
+                let b = text.byteAt(start - 1)
+                let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                    (b >= 48 && b <= 57) || b == 95 || b == 46
+                if ok {
+                    start -= 1
+                } else {
+                    break
+                }
+            }
+            if start < end {
+                receivers.push(String.from(text.slice(start, end)))
+            }
+            i += needle.len()
+        } else {
+            i += 1
+        }
+    }
+}
+
+fun hasRepeatedCloneReceiver(receivers: Vec<String>) -> Bool {
+    for i in 0..receivers.len() {
+        let cur = receivers.at(i).view()
+        for j in (i + 1)..receivers.len() {
+            if receivers.at(j).view() == cur {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 pub fun evidenceLimits(examples: Vec<BehaviorExample>) -> Vec<String> {
     var limits = Vec::<String>.withCapacity(2)
     for ei in 0..examples.len() {
         let behaviorExample = examples.at(ei)
-        var cloneCount = countSubstring(behaviorExample.setup.view(), "clone(")
+        var receivers = Vec::<String>.withCapacity(4)
+        collectClonedReceivers(behaviorExample.setup.view(), mut receivers)
         for ai in 0..behaviorExample.assertions.len() {
-            cloneCount += countSubstring(behaviorExample.assertions.at(ai).condition.view(), "clone(")
+            collectClonedReceivers(behaviorExample.assertions.at(ai).condition.view(), mut receivers)
         }
-        if cloneCount >= 2 {
+        if hasRepeatedCloneReceiver(receivers) {
             var message = String.from("example ")
             message.push(behaviorExample.symbol.view())
             message.push(" reuses cloned handles; evidence may not distinguish returned handle identity from swapped handles; add two independent resources")
@@ -1868,7 +2229,7 @@ pub fun evidenceLimits(examples: Vec<BehaviorExample>) -> Vec<String> {
 }
 
 pub fun classifyTestFailure(outputText: Text) -> String {
-    if outputText.contains("expect failed") {
+    if outputText.contains("expect failed") || outputText.contains("assertion failed") {
         return String.from("behavior")
     }
     if outputText.contains("panic") || outputText.contains("trap") ||
@@ -1886,9 +2247,9 @@ pub fun failureExcerpt(outputText: Text) -> String {
         if trimmed.len() == 0 {
             continue
         }
-        if trimmed.contains("expect failed") || trimmed.contains("panic") ||
-            trimmed.contains("precondition") || trimmed.contains("out of bounds") ||
-            trimmed.contains("bounds") {
+        if trimmed.contains("expect failed") || trimmed.contains("assertion failed") ||
+            trimmed.contains("panic") || trimmed.contains("precondition") ||
+            trimmed.contains("out of bounds") || trimmed.contains("bounds") {
             if trimmed.len() > 240 {
                 return String.from(trimmed.slice(0, 240))
             }

@@ -13,6 +13,7 @@ use zeno.behavior.{
     collectDifferentialProbes, collectTopLevelFunctionSources, diffBehavior, evidenceLimits,
     extractProbeValue, failureExcerpt, insertStdIoImport, protectedModuleSource,
 }
+use zeno.cache.packageArtifact.clonePackageArtifact
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable,
     defaultCliOptions, formatPublicApi, readTextFile, usageError,
@@ -21,16 +22,24 @@ use zeno.cli.tomlHelpers.appendDiagnosticsJson
 use zeno.diag.{
     Diagnostic, ErrorCode, FileId, FileTable, Severity, hasErrorDiagnostic, makeError, sortDiagnostics,
 }
+use zeno.driver.buildState.resolveCacheLayoutForOptions
+use zeno.driver.packageBuild.{injectUpstreamArtifactEffects, prepareUpstreamPackageArtifacts}
 use zeno.hir.{
     HirBodyId, HirDeclKind, HirExampleEntry, HirExprId, HirExprKind, HirFnId, HirFunction, HirModule,
     PublicApiItem, PublicApiSummary, ResolveRequest, ResolvedPackage, SemaOptions, SemaResult,
     SourceOverlay, defaultResolveRequest, defaultSemaOptions, noHirBody, noHirExpr, noHirFn,
     noHirType,
 }
-use zeno.manifest.zeroSpan
+use zeno.manifest.{TargetProfile, zeroSpan}
+use zeno.packageArtifactTypes.PackageArtifact
 use zeno.resolve.resolvePackage
+use zeno.resolve.loader.{overlayTextFor, prepareSingleFileManifest}
+use zeno.resolve.types.{cloneManifest, pathIsDirectory}
+use zeno.scheduler.BuildScheduler
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForInput, snapshotIdForInputWithOverlays}
-use zeno.sema.checkAndLowerPackage
+use zeno.sema.prepareDeclarations
+use zeno.sema.finalize.{finalizeState, packageSemaResult}
+use zeno.sema.parallelCheck.lowerPendingBodiesWithScheduler
 use zeno.sema.contracts.{ContractCompatFinding, collectConstSubstFromHir, collectContractFindings}
 use zeno.driver.dependencyGraph.{normalizePathText, pathJoin}
 use zeno.manifest.parseManifestFile
@@ -1387,6 +1396,121 @@ fun decodeOutputText(bytes: Bytes) -> String {
     return move out
 }
 
+struct ParsedTestReportItem {
+    name: String
+    status: String
+    failureKind: String
+    failureText: String
+}
+
+fun parseTestReportItems(reportText: Text) -> Option<Vec<ParsedTestReportItem>> {
+    let root: JsonValue = match parseJson(reportText) {
+        Ok(value) => move value
+        Err(_) => return None
+    }
+    let obj = match root.asObject() {
+        Some(view) => view
+        None => return None
+    }
+    let testsIdx = match obj.indexOf("tests") {
+        Some(idx) => idx
+        None => return None
+    }
+    let arr = match obj.at(testsIdx).asArray() {
+        Some(items) => items
+        None => return None
+    }
+    var out = Vec::<ParsedTestReportItem>.withCapacity(arr.len())
+    for i in 0..arr.len() {
+        let entryObj = match arr.at(i).asObject() {
+            Some(view) => view
+            None => continue
+        }
+        var name = String.empty()
+        match entryObj.indexOf("name") {
+            Some(idx) => {
+                match entryObj.at(idx).asString() {
+                    Some(text) => { name = String.from(text) }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        var status = String.empty()
+        match entryObj.indexOf("status") {
+            Some(idx) => {
+                match entryObj.at(idx).asString() {
+                    Some(text) => { status = String.from(text) }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        var failureKind = String.empty()
+        var failureText = String.empty()
+        match entryObj.indexOf("failure") {
+            Some(fidx) => {
+                match entryObj.at(fidx).asObject() {
+                    Some(fobj) => {
+                        match fobj.indexOf("kind") {
+                            Some(kidx) => {
+                                match fobj.at(kidx).asString() {
+                                    Some(text) => { failureKind = String.from(text) }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                        match fobj.indexOf("message") {
+                            Some(midx) => {
+                                match fobj.at(midx).asString() {
+                                    Some(text) => { failureText.push(text) }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                        match fobj.indexOf("detail") {
+                            Some(didx) => {
+                                match fobj.at(didx).asString() {
+                                    Some(text) => {
+                                        if text.len() > 0 {
+                                            if failureText.len() > 0 {
+                                                failureText.pushChar('\n')
+                                            }
+                                            failureText.push(text)
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        out.push(ParsedTestReportItem {
+            name: move name,
+            status: move status,
+            failureKind: move failureKind,
+            failureText: move failureText,
+        })
+    }
+    return Some(move out)
+}
+
+fun findParsedReportItem(items: Vec<ParsedTestReportItem>, fullName: Text) -> USize {
+    for i in 0..items.len() {
+        if items.at(i).name.view() == fullName {
+            return i
+        }
+    }
+    return 18446744073709551615
+}
+
 fun runAffectedTests(
     mut impact: PreviewAnalysis,
     options: CliOptions,
@@ -1469,43 +1593,106 @@ fun runAffectedTests(
     }
     var cacheDir = String.from(workspace.view())
     cacheDir.push("/cache")
-    for i in 0..impact.tests.len() {
-        let entry = impact.tests.at(i)
-        var fullName = String.from(entry.entry.modulePath.view())
-        fullName.pushChar('.')
-        fullName.push(entry.entry.name.view())
-        var command = Command.new(options.programPath.view())
-        command.arg("test")
-        command.arg(treeRoot.view())
+    var reportPath = String.from(workspace.view())
+    reportPath.push("/report.json")
+    // Execute candidate tests in a single harness compilation & run using --report-json.
+    var command = Command.new(options.programPath.view())
+    command.arg("test")
+    command.arg(treeRoot.view())
+    if impact.tests.len() == 1 {
+        let only = impact.tests.at(0)
+        var onlyName = String.from(only.entry.modulePath.view())
+        onlyName.pushChar('.')
+        onlyName.push(only.entry.name.view())
         command.arg("--filter")
-        command.arg(fullName.view())
-        command.arg("--cache-dir")
-        command.arg(cacheDir.view())
-        match command.output() {
-            Ok(output) => {
-                if output.status.success() {
-                    var target = impact.tests.atMut(i)
-                    target.status = String.from("passed")
-                    target.failureKind = String.empty()
-                    target.detail = String.empty()
-                } else {
-                    var outputText = decodeOutputText(output.stderr.view())
-                    let stdoutText = decodeOutputText(output.stdout.view())
-                    if stdoutText.len() > 0 {
-                        outputText.pushChar('\n')
-                        outputText.push(stdoutText.view())
+        command.arg(onlyName.view())
+        command.arg("--exact")
+    }
+    command.arg("--report-json")
+    command.arg(reportPath.view())
+    command.arg("--cache-dir")
+    command.arg(cacheDir.view())
+    match command.output() {
+        Ok(output) => {
+            var parsedOk = false
+            match readTextFile(reportPath.view()) {
+                Some(reportText) => {
+                    match parseTestReportItems(reportText.view()) {
+                        Some(items) => {
+                            parsedOk = true
+                            for i in 0..impact.tests.len() {
+                                let entry = impact.tests.at(i)
+                                var fullName = String.from(entry.entry.modulePath.view())
+                                fullName.pushChar('.')
+                                fullName.push(entry.entry.name.view())
+                                let foundIdx = findParsedReportItem(items, fullName.view())
+                                if foundIdx == 18446744073709551615 {
+                                    impact.tests.atMut(i).status = String.from("not_run")
+                                    impact.tests.atMut(i).reason.push("; test was not present in candidate report")
+                                    continue
+                                }
+                                let item = items.at(foundIdx)
+                                if item.status.view() == "passed" {
+                                    var target = impact.tests.atMut(i)
+                                    target.status = String.from("passed")
+                                    target.failureKind = String.empty()
+                                    target.detail = String.empty()
+                                } else if item.status.view() == "skipped" {
+                                    impact.tests.atMut(i).status = String.from("not_run")
+                                    impact.tests.atMut(i).reason.push("; test skipped")
+                                } else {
+                                    var kind = classifyTestFailure(item.failureText.view())
+                                    if kind.view() == "unknown" {
+                                        if item.failureKind.view() == "assertion" {
+                                            kind = String.from("behavior")
+                                        } else if item.failureKind.view() == "panic" ||
+                                            item.failureKind.view() == "signal" {
+                                            kind = String.from("safety")
+                                        }
+                                    }
+                                    let detail = failureExcerpt(item.failureText.view())
+                                    var target = impact.tests.atMut(i)
+                                    target.status = String.from("failed")
+                                    target.failureKind = move kind
+                                    target.detail = move detail
+                                    target.reason.push("; affected example failed")
+                                    allPassed = false
+                                }
+                            }
+                        }
+                        None => {}
                     }
-                    let kind = classifyTestFailure(outputText.view())
-                    let detail = failureExcerpt(outputText.view())
-                    var target = impact.tests.atMut(i)
-                    target.status = String.from("failed")
-                    target.failureKind = move kind
-                    target.detail = move detail
-                    target.reason.push("; affected example failed")
-                    allPassed = false
+                }
+                None => {}
+            }
+            if !parsedOk {
+                var outputText = decodeOutputText(output.stderr.view())
+                let stdoutText = decodeOutputText(output.stdout.view())
+                if stdoutText.len() > 0 {
+                    outputText.pushChar('\n')
+                    outputText.push(stdoutText.view())
+                }
+                let kind = classifyTestFailure(outputText.view())
+                let detail = failureExcerpt(outputText.view())
+                for i in 0..impact.tests.len() {
+                    if output.status.success() {
+                        var target = impact.tests.atMut(i)
+                        target.status = String.from("passed")
+                        target.failureKind = String.empty()
+                        target.detail = String.empty()
+                    } else {
+                        var target = impact.tests.atMut(i)
+                        target.status = String.from("failed")
+                        target.failureKind = String.from(kind.view())
+                        target.detail = String.from(detail.view())
+                        target.reason.push("; affected example failed")
+                        allPassed = false
+                    }
                 }
             }
-            Err(_) => {
+        }
+        Err(_) => {
+            for i in 0..impact.tests.len() {
                 impact.tests.atMut(i).status = String.from("not_run")
                 impact.tests.atMut(i).reason.push("; cannot start candidate test runner")
             }
@@ -1815,6 +2002,55 @@ fun runDifferentialProbes(
     return move output
 }
 
+fun previewEffectiveProfile(package: ResolvedPackage) -> TargetProfile {
+    for i in 0..package.modules.len() {
+        if package.modules.at(i).isTest {
+            return TargetProfile.Hosted
+        }
+    }
+    return package.rootManifest.target.profile
+}
+
+fun previewArtifactOverlapsOverlays(
+    artifact: PackageArtifact, overlays: Vec<SourceOverlay>,
+) -> Bool {
+    if overlays.len() == 0 {
+        return false
+    }
+    for fi in 0..artifact.fileSummaries.len() {
+        let fSum = artifact.fileSummaries.at(fi)
+        let filePath = if fi < artifact.moduleFilePaths.len() && artifact.moduleFilePaths.at(fi).len() > 0 {
+            artifact.moduleFilePaths.at(fi).view()
+        } else {
+            fSum.displayPath.view()
+        }
+        let displayPath = if fSum.displayPath.len() > 0 {
+            fSum.displayPath.view()
+        } else {
+            filePath
+        }
+        if overlayTextFor(overlays, filePath, displayPath).isSome() {
+            return true
+        }
+    }
+    return false
+}
+
+fun runPreviewSema(
+    scheduler: BuildScheduler,
+    mut package: ResolvedPackage,
+    options: SemaOptions,
+    preloadedArtifacts: Vec<PackageArtifact>,
+) -> SemaResult {
+    var state = prepareDeclarations(mut package, options)
+    if preloadedArtifacts.len() > 0 {
+        let _ = injectUpstreamArtifactEffects(mut state, package, preloadedArtifacts)
+    }
+    lowerPendingBodiesWithScheduler(mut state, mut package, scheduler)
+    let summary = finalizeState(mut state, mut package, options)
+    return packageSemaResult(move state, move summary)
+}
+
 pub fun runPreviewCommand(options: CliOptions) -> I32 {
     if !options.hasInput {
         return usageError("preview requires an input path")
@@ -1850,8 +2086,36 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     }
     request.includeExamples = true
     request.includeTests = true
-    request.enableSummaryCache = false
-    request.cacheDir = String.empty()
+    let layout = resolveCacheLayoutForOptions(options)
+    if layout.queryRoot.len() > 0 {
+        request.cacheDir = String.from(layout.queryRoot.view())
+        request.enableSummaryCache = true
+        request.readOnlySummaryCache = true
+    } else {
+        request.enableSummaryCache = false
+        request.cacheDir = String.empty()
+    }
+    let scheduler = BuildScheduler.new(options.jobs)
+    var effectiveManifest = if request.singleFile {
+        prepareSingleFileManifest(request.manifest, request)
+    } else {
+        cloneManifest(request.manifest)
+    }
+    if request.includeTests && !request.singleFile {
+        let rootDir = projectRootDir(options)
+        let testsDir = pathJoin(rootDir.view(), "tests")
+        if pathIsDirectory(testsDir.view()) {
+            effectiveManifest.target.profile = .Hosted
+        }
+    }
+    let upstream = prepareUpstreamPackageArtifacts(
+        scheduler.share(), "preview", options, request, effectiveManifest, false, layout,
+    )
+    if upstream.ok && upstream.artifacts.len() > 0 {
+        for ai in 0..upstream.artifacts.len() {
+            request.preloadedArtifacts.push(clonePackageArtifact(upstream.artifacts.at(ai)))
+        }
+    }
     var baseResolved = resolvePackage(request)
     var baseDiagnostics = Vec::<Diagnostic>.withCapacity(8)
     appendDiagnostics(mut baseDiagnostics, projectDiagnostics)
@@ -1884,8 +2148,10 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     baseOptions.checkOnly = true
     baseOptions.buildTestHarness = true
     baseOptions.collectPublicApi = true
-    baseOptions.profile = basePackage.rootManifest.target.profile
-    var baseSema = checkAndLowerPackage(mut basePackage, baseOptions)
+    baseOptions.profile = previewEffectiveProfile(basePackage)
+    var baseSema = runPreviewSema(
+        scheduler.share(), mut basePackage, baseOptions, request.preloadedArtifacts,
+    )
     appendDiagnostics(mut baseDiagnostics, baseSema.diagnostics)
     let baseBehavior = collectBehaviorExamples(mut basePackage)
     // Candidate load + resolve as an isolated overlay. No workspace files are written.
@@ -1902,14 +2168,28 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     }
     candRequest.includeExamples = true
     candRequest.includeTests = true
-    candRequest.enableSummaryCache = false
-    candRequest.cacheDir = String.empty()
+    if layout.queryRoot.len() > 0 {
+        candRequest.cacheDir = String.from(layout.queryRoot.view())
+        candRequest.enableSummaryCache = true
+        candRequest.readOnlySummaryCache = true
+    } else {
+        candRequest.enableSummaryCache = false
+        candRequest.cacheDir = String.empty()
+    }
     for i in 0..applyResult.overlays.len() {
         let overlay = applyResult.overlays.at(i)
         candRequest.overlays.push(SourceOverlay {
             path: String.from(overlay.path.view()),
             text: String.from(overlay.text.view()),
         })
+    }
+    if upstream.ok && upstream.artifacts.len() > 0 {
+        for ai in 0..upstream.artifacts.len() {
+            let art = upstream.artifacts.at(ai)
+            if !previewArtifactOverlapsOverlays(art, candRequest.overlays) {
+                candRequest.preloadedArtifacts.push(clonePackageArtifact(art))
+            }
+        }
     }
     var candResolved = resolvePackage(candRequest)
     var candDiagnostics = Vec::<Diagnostic>.withCapacity(8)
@@ -1992,8 +2272,10 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     candOptions.checkOnly = true
     candOptions.buildTestHarness = true
     candOptions.collectPublicApi = true
-    candOptions.profile = candPackage.rootManifest.target.profile
-    var candSema = checkAndLowerPackage(mut candPackage, candOptions)
+    candOptions.profile = previewEffectiveProfile(candPackage)
+    var candSema = runPreviewSema(
+        scheduler.share(), mut candPackage, candOptions, candRequest.preloadedArtifacts,
+    )
     appendDiagnostics(mut candDiagnostics, candSema.diagnostics)
     let candBehavior = collectBehaviorExamples(mut candPackage)
     let behaviorDiff = diffBehavior(baseBehavior, candBehavior)
