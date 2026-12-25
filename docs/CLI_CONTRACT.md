@@ -110,6 +110,8 @@ zeno context <file.zn | dir> --hole <name> --overlay <path>=<draft-file> --json
 - `--json`（等价 `--format json`）输出单行协议对象，含 `schemaVersion`、`tool`、`queryStatus`、`sourceStatus`（`complete`/`incomplete`/`invalid`）、`snapshotId`、`target`、`symbol`、`expected`/`expectedReason`/`actual`、`available`（含权限与 `reason`）、`facts`/`factTexts`（每条含 `kind`、`reason` 与来源位置）、`lostFacts`（失效事实、失效原因与失效位置）、`constraints`/`effects`/`derivedEffects`/`returnSources`、`evidence`、`examples`（按解析后的 `defId` 反向调用图线性裁剪到确实到达目标或其单态实例的示例）、`behavior`（逐条列出相关示例的断言条件——覆盖顶层与 `match`/`if`/`for`/`while` 嵌套块中的 `expect` 及 `std.test` 的 `assertEq`/`assertNe`/`assertTrue`/`assertFalse`/`assertApproxEq`/`fail`——以及按目标、接收者与匹配绑定裁剪后的构造输入 `setup`、依赖函数、源码位置、`line` 与 `status: "not_run"`；函数查询同样按目标裁剪相关断言与构造输入，`--function` 同名歧义返回 `queryStatus: "ambiguous"` 与 `matches`；查询不执行项目代码，未运行与未证明不会标成通过，缺少断言时在 `unknowns` 说明）、`behaviorLimits`（证据边界提示，例如示例中同一接收者重复 `.clone()` 时提示增加两个独立资源才能区分返回句柄身份）、`candidates`/`alternatives`（后者含 `expression`、`status`、`source`、`requires`、`effects`、`imports`、`calls` 声明摘要）、`coverage`、`unknowns`、`diagnostics`。候选由目标类型、返回来源、可用值与事实按正式类型合一和前置条件推导，不依赖方法名特例。`snapshotId` 由 `check`、`context`、`preview` 共用的快照入口计算，覆盖生产源码、`tests/**` 内容与 `Zeno.api`（预检还纳入候选内存覆盖层），`check --stats-json` 的 `snapshot_id` 字段与之一致。正常源程序取得上下文退出码为 `0`；合法草稿但含 `hole` 时 `sourceStatus` 为 `incomplete` 且仍返回 `0`，正常 `check` 仍报 `E0311`。
 - 退出码：成功或合法草稿取得上下文 `0`；目标不存在/歧义/无表达式、解析失败等 `1`；选项用法错误 `2`；内部错误 `3`。
 
+`--function` 与 `--at` 的 JSON 结果还提供 `declarations`：参数、返回类型与泛型约束引用的具名类型（含枚举分支），以及实际调用的函数或方法签名。位置查询按调用位置过滤。每项带实例身份、限定名、文件和字节范围，可据此展开源码；不会递归列出整个接收者的方法表。
+
 ### 2.7 `zeno preview`
 
 在隔离快照中预检一组补丁“会影响到谁”，默认不运行项目代码：
