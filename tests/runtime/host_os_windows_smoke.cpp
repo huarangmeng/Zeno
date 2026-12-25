@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #define WIN32_LEAN_AND_MEAN
@@ -32,7 +33,7 @@ void testConcurrentArgumentLookup() {
   for (auto &reader : readers) reader.join();
 }
 
-zeno_runtime_bytes byteView(const std::string &text) noexcept {
+zeno_runtime_bytes byteView(std::string_view text) noexcept {
   return zeno_runtime_bytes{
       reinterpret_cast<const uint8_t *>(text.data()), text.size()};
 }

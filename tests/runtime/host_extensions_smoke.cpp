@@ -5,10 +5,11 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 namespace {
 
-zeno_runtime_bytes bytes_of(const std::string &value) noexcept {
+zeno_runtime_bytes bytes_of(std::string_view value) noexcept {
   return zeno_runtime_bytes{
       reinterpret_cast<const uint8_t *>(value.data()), value.size()};
 }
