@@ -8,7 +8,7 @@ use zeno.diag.Diagnostic
 use zeno.hir.{HirFnId, HirModule, HirPrimitiveKind, HirTypeId, noHirDecl, noHirFn, noHirType}
 use zeno.mir.{
     LlvmEmitOptions, MirBlockId, MirFnId, MirFunction, MirLocalId, MirModule, MirPlace,
-    MirProjection, MirTerminatorKind, noMirBlock, noMirLocal,
+    MirProjection, MirTerminatorKind, noMirBlock, noMirFn, noMirLocal,
 }
 
 pub const noStringIndex: USize = 18446744073709551615
@@ -17,6 +17,12 @@ pub const noSymbolIndex: USize = 18446744073709551615
 
 pub const noParamIndex: USize = 18446744073709551615
 
+pub const ssaNone: U8 = 0
+pub const ssaParam: U8 = 1
+pub const ssaSingleDef: U8 = 2
+pub const ssaDiamondPhi: U8 = 3
+pub const ssaUnit: U8 = 4
+pub const ssaBlockLocal: U8 = 5
 
 pub struct EmittedFunctionState {
     pub mirFnId: MirFnId
@@ -28,6 +34,36 @@ pub struct EmittedFunctionState {
     pub pointerParams: Vec<Bool>
     pub returnsPtr: Bool
     pub returnsSret: Bool
+    pub unusedLocals: Vec<Bool>
+    pub ssaKind: Vec<U8>
+    pub ssaValues: Vec<String>
+    pub blockPhiLocals: Vec<Vec<MirLocalId>>
+    pub phiIncomingBlocks: Vec<Vec<MirBlockId>>
+    pub phiIncomingVals: Vec<Vec<String>>
+    pub currentLlvmLabel: String
+    pub blockExitLabels: Vec<String>
+}
+
+pub fun emptyEmittedFunctionState() -> EmittedFunctionState {
+    return EmittedFunctionState {
+        mirFnId: noMirFn,
+        hirFnId: noHirFn,
+        returnLocal: noMirLocal,
+        returnType: noHirType,
+        currentBlock: noMirBlock,
+        paramIndices: Vec::<USize>.withCapacity(0),
+        pointerParams: Vec::<Bool>.withCapacity(0),
+        returnsPtr: false,
+        returnsSret: false,
+        unusedLocals: Vec::<Bool>.withCapacity(0),
+        ssaKind: Vec::<U8>.withCapacity(0),
+        ssaValues: Vec::<String>.withCapacity(0),
+        blockPhiLocals: Vec::<Vec<MirLocalId>>.withCapacity(0),
+        phiIncomingBlocks: Vec::<Vec<MirBlockId>>.withCapacity(0),
+        phiIncomingVals: Vec::<Vec<String>>.withCapacity(0),
+        currentLlvmLabel: String.empty(),
+        blockExitLabels: Vec::<String>.withCapacity(0),
+    }
 }
 
 pub struct SequenceComparison {
@@ -667,15 +703,114 @@ impl LlvmEmitter {
         return move name
     }
 
+    pub fun emitLabel(mut self, label: Text) {
+        self.functionOut.push(label)
+        self.functionOut.push(":\n")
+        self.state.currentLlvmLabel = String.from(label)
+    }
+
     pub fun emitLine(mut self, text: Text) {
         self.functionOut.push(text)
         self.functionOut.push("\n")
+        let bytes = text.asBytes()
+        let len = bytes.len()
+        if len == 0 {
+            return
+        }
+        // Fast path: single indented instruction line without embedded labels.
+        var hasNewline = false
+        for i in 0..len {
+            if bytes.at(i) == 10 {
+                hasNewline = true
+                break
+            }
+        }
+        if !hasNewline {
+            if bytes.at(0) != 32 && bytes.at(len - 1) == 58 && len > 1 {
+                self.state.currentLlvmLabel = String.from(text.slice(0, len - 1))
+            }
+            return
+        }
+        var lineStart: USize = 0
+        var i: USize = 0
+        while i <= len {
+            if i == len || bytes.at(i) == 10 {
+                let segLen = i - lineStart
+                if segLen > 1 && bytes.at(lineStart) != 32 && bytes.at(i - 1) == 58 {
+                    self.state.currentLlvmLabel = String.from(text.slice(lineStart, i - 1))
+                }
+                lineStart = i + 1
+            }
+            i += 1
+        }
     }
 
     pub fun emitIndented(mut self, text: Text) {
         self.functionOut.push("  ")
         self.functionOut.push(text)
         self.functionOut.push("\n")
+    }
+
+    pub fun localSsaKind(self, local: MirLocalId) -> U8 {
+        if local < self.state.ssaKind.len() {
+            return self.state.ssaKind.at(local)
+        }
+        return ssaNone
+    }
+
+    pub fun localIsSsaValue(self, local: MirLocalId) -> Bool {
+        if local == noMirLocal || self.localSsaKind(local) == ssaNone {
+            return false
+        }
+        if self.state.mirFnId < self.mir.functions.len() {
+            let func = self.mir.function(self.state.mirFnId)
+            if local < func.locals.len() &&
+                (func.locals.at(local).borrowPosition || func.locals.at(local).passByPtr) {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fun readSsaValue(self, local: MirLocalId) -> String {
+        let kind = self.localSsaKind(local)
+        if kind == ssaUnit {
+            return String.from("zeroinitializer")
+        }
+        if local < self.state.ssaValues.len() {
+            let tok = self.state.ssaValues.at(local).view()
+            if tok.len() > 0 {
+                return String.from(tok)
+            }
+        }
+        return String.from("zeroinitializer")
+    }
+
+    pub fun recordSsaDef(mut self, local: MirLocalId, valueToken: Text) {
+        let kind = self.localSsaKind(local)
+        if kind == ssaNone || kind == ssaUnit || local >= self.state.ssaValues.len() {
+            return
+        }
+        let _ = self.state.ssaValues.replaceAt(local, String.from(valueToken))
+        if kind == ssaDiamondPhi && local < self.state.phiIncomingBlocks.len() {
+            let cur = self.state.currentBlock
+            var foundIdx: USize = 0
+            var found = false
+            let existingLen = self.state.phiIncomingBlocks.at(local).len()
+            for i in 0..existingLen {
+                if self.state.phiIncomingBlocks.at(local).at(i) == cur {
+                    found = true
+                    foundIdx = i
+                    break
+                }
+            }
+            if found {
+                let _ = self.state.phiIncomingVals.atMut(local).replaceAt(foundIdx, String.from(valueToken))
+            } else {
+                self.state.phiIncomingBlocks.atMut(local).push(cur)
+                self.state.phiIncomingVals.atMut(local).push(String.from(valueToken))
+            }
+        }
     }
 
     pub fun localType(self, local: MirLocalId) -> HirTypeId {

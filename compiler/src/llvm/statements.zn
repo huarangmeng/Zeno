@@ -7,7 +7,7 @@ use zeno.diag.Span
 use zeno.hir.{
     HirBinaryOp, HirDeclId, HirDeclKind, HirTypeComparisonKind, HirTypeId, HirTypeKind, HirUnaryOp, noHirDecl, noHirFn, noHirType,
 }
-use zeno.llvm.state.{LlvmEmitter, clonePlace, intWidthOfPrimitive, llvmGlobalRef}
+use zeno.llvm.state.{LlvmEmitter, clonePlace, intWidthOfPrimitive, llvmGlobalRef, ssaNone}
 use zeno.mir.{
     MirAggregateKind, MirOperand, MirOperandKind, MirPlace, MirRvalue, MirRvalueKind, MirStmt,
     MirStmtKind, noMirLocal,
@@ -55,6 +55,12 @@ impl LlvmEmitter {
             if rvalue.kind == MirRvalueKind.StaticAddr {
                 self.noteUnitStaticReference(rvalue.declId)
                 let sym = self.staticGlobalSymbol(rvalue.declId)
+                if self.localSsaKind(destination.local) != ssaNone {
+                    var refTok = String.from("@")
+                    refTok.push(sym.view())
+                    self.recordSsaDef(destination.local, refTok.view())
+                    return
+                }
                 var line = String.from("  store ptr @")
                 line.push(sym.view())
                 line.push(", ptr %local.")
@@ -64,6 +70,10 @@ impl LlvmEmitter {
             }
             if rvalue.kind == MirRvalueKind.Borrow {
                 let ptrToken = self.emitPlacePointer(clonePlace(rvalue.place))
+                if self.localSsaKind(destination.local) != ssaNone {
+                    self.recordSsaDef(destination.local, ptrToken.view())
+                    return
+                }
                 var line = String.from("  store ptr ")
                 line.push(ptrToken.view())
                 line.push(", ptr %local.")
@@ -76,6 +86,10 @@ impl LlvmEmitter {
                 rvalue.operand.place.local != noMirLocal && self.localIsPointer(rvalue.operand.place.local) &&
                 rvalue.operand.place.projections.len() == 0 {
                 let ptrToken = self.emitPlacePointer(clonePlace(rvalue.operand.place))
+                if self.localSsaKind(destination.local) != ssaNone {
+                    self.recordSsaDef(destination.local, ptrToken.view())
+                    return
+                }
                 var line = String.from("  store ptr ")
                 line.push(ptrToken.view())
                 line.push(", ptr %local.")
@@ -93,6 +107,27 @@ impl LlvmEmitter {
             return
         }
         let destType = self.placeType(destination)
+        if rvalue.kind == MirRvalueKind.Use &&
+            (rvalue.operand.kind == MirOperandKind.Copy || rvalue.operand.kind == MirOperandKind.Move) {
+            let srcType = self.operandTypeId(rvalue.operand, destType)
+            let copySize = self.typeSize(destType)
+            if srcType == destType && copySize > 32 {
+                let srcPtr = self.emitPlacePointer(clonePlace(rvalue.operand.place))
+                let dstPtr = self.emitPlacePointer(clonePlace(destination))
+                let srcAlign = self.placeAlignment(rvalue.operand.place, destType)
+                let dstAlign = self.placeAlignment(destination, destType)
+                let mayOverlap = rvalue.operand.place.local == destination.local ||
+                    rvalue.operand.place.projections.len() > 0 ||
+                    destination.projections.len() > 0 ||
+                    self.localIsPointer(rvalue.operand.place.local) ||
+                    self.localIsPointer(destination.local)
+                self.emitMemCopy(dstPtr.view(), dstAlign, srcPtr.view(), srcAlign, copySize, mayOverlap)
+                if rvalue.operand.kind == MirOperandKind.Move && self.typeMayOwn(destType) {
+                    self.emitMemZero(srcPtr.view(), copySize, srcAlign)
+                }
+                return
+            }
+        }
         var valueToken = String.from("0")
         var valueType = destType
         if rvalue.kind == MirRvalueKind.Use {
@@ -349,8 +384,7 @@ impl LlvmEmitter {
                     brLine.push(", label %")
                     brLine.push(doneLabel.view())
                     self.emitLine(brLine.view())
-                    self.functionOut.push(swLabel.view())
-                    self.functionOut.push(":\n")
+                    self.emitLabel(swLabel.view())
                     var swLine = String.from("  switch i64 ")
                     swLine.push(lt.view())
                     swLine.push(", label %")
@@ -386,8 +420,7 @@ impl LlvmEmitter {
                         vLabel.pushFormat(sp)
                         vLabel.pushChar('.')
                         vLabel.pushFormat(v)
-                        self.functionOut.push(vLabel.view())
-                        self.functionOut.push(":\n")
+                        self.emitLabel(vLabel.view())
                         let vacc = self.emitComparedFields(ls.view(), rs.view(), ty.view(), resolved, fCount, Some(v), true)
                         var st = String.from("  store i1 ")
                         st.push(vacc.view())
@@ -398,16 +431,14 @@ impl LlvmEmitter {
                         jDone.push(doneLabel.view())
                         self.emitLine(jDone.view())
                     }
-                    self.functionOut.push(trueLabel.view())
-                    self.functionOut.push(":\n")
+                    self.emitLabel(trueLabel.view())
                     var stT = String.from("  store i1 true, ptr ")
                     stT.push(eqRes.view())
                     self.emitLine(stT.view())
                     var jDone2 = String.from("  br label %")
                     jDone2.push(doneLabel.view())
                     self.emitLine(jDone2.view())
-                    self.functionOut.push(doneLabel.view())
-                    self.functionOut.push(":\n")
+                    self.emitLabel(doneLabel.view())
                     let res = self.newValue()
                     var ld = String.from("  ")
                     ld.push(res.view())
@@ -644,8 +675,7 @@ impl LlvmEmitter {
             branchLine.push(", label %")
             branchLine.push(okLabel.view())
             self.emitLine(branchLine.view())
-            self.functionOut.push(panicLabel.view())
-            self.functionOut.push(":\n")
+            self.emitLabel(panicLabel.view())
             if self.options.usePanicHandler && self.hir.panicHandler != noHirFn {
                 self.emitPanicText(rvalue.operand.place.span, "integer overflow")
             } else if self.options.abortOnPanic {
@@ -655,8 +685,7 @@ impl LlvmEmitter {
                 self.emitLine("  call void @llvm.trap()")
             }
             self.functionOut.push("  unreachable\n")
-            self.functionOut.push(okLabel.view())
-            self.functionOut.push(":\n")
+            self.emitLabel(okLabel.view())
             return move resultTemp
         }
         if op == HirBinaryOp.AddWrapping || op == HirBinaryOp.SubtractWrapping || op == HirBinaryOp.MultiplyWrapping {
@@ -1700,13 +1729,39 @@ impl LlvmEmitter {
                 if fieldType == noHirType {
                     fieldType = self.operandTypeId(rvalue.fields.at(i), noHirType)
                 }
+                let srcOp = rvalue.fields.at(i)
+                let srcType = self.operandTypeId(srcOp, fieldType)
+                let offset = self.enumPayloadFieldOffset(destType, rvalue.variantIndex as USize, i)
+                let fieldSize = self.typeSize(fieldType)
+                let dstAlign = if alignment == 1 { 1 as USize } else { self.typeAlign(fieldType) }
+                if (srcOp.kind == MirOperandKind.Copy || srcOp.kind == MirOperandKind.Move) &&
+                    srcType == fieldType && fieldSize > 32 {
+                    let srcPtr = self.emitPlacePointer(clonePlace(srcOp.place))
+                    let srcAlign = self.placeAlignment(srcOp.place, fieldType)
+                    let payloadPtr = self.newValue()
+                    var payloadLine = String.from("  ")
+                    payloadLine.push(payloadPtr.view())
+                    payloadLine.push(" = getelementptr inbounds i8, ptr ")
+                    payloadLine.push(destPtr.view())
+                    payloadLine.push(", i64 ")
+                    payloadLine.pushFormat(offset)
+                    self.emitLine(payloadLine.view())
+                    let mayOverlap = srcOp.place.local == destination.local ||
+                        srcOp.place.projections.len() > 0 ||
+                        destination.projections.len() > 0 ||
+                        self.localIsPointer(srcOp.place.local) ||
+                        self.localIsPointer(destination.local)
+                    self.emitMemCopy(payloadPtr.view(), dstAlign, srcPtr.view(), srcAlign, fieldSize, mayOverlap)
+                    if srcOp.kind == MirOperandKind.Move && self.typeMayOwn(fieldType) {
+                        self.emitMemZero(srcPtr.view(), fieldSize, srcAlign)
+                    }
+                    continue
+                }
                 let fieldText = self.typeString(fieldType)
-                let srcType = self.operandTypeId(rvalue.fields.at(i), fieldType)
-                var fieldToken = self.emitOperandValue(rvalue.fields.at(i), srcType)
+                var fieldToken = self.emitOperandValue(srcOp, srcType)
                 if srcType != fieldType {
                     fieldToken = self.emitCastValue(fieldToken.view(), srcType, fieldType)
                 }
-                let offset = self.enumPayloadFieldOffset(destType, rvalue.variantIndex as USize, i)
                 let payloadPtr = self.newValue()
                 var payloadLine = String.from("  ")
                 payloadLine.push(payloadPtr.view())
@@ -1722,7 +1777,7 @@ impl LlvmEmitter {
                 fieldStore.push(", ptr ")
                 fieldStore.push(payloadPtr.view())
                 fieldStore.push(", align ")
-                fieldStore.pushFormat(if alignment == 1 { 1 as USize } else { self.typeAlign(fieldType) })
+                fieldStore.pushFormat(dstAlign)
                 self.emitLine(fieldStore.view())
             }
             return
@@ -1798,9 +1853,8 @@ impl LlvmEmitter {
             storeDrop.push(dropSlot.view())
             self.emitLine(storeDrop.view())
             for ci in 1..rvalue.fields.len() {
-                let capType = self.operandTypeId(rvalue.fields.at(ci), noHirType)
-                let capTyStr = self.typeString(capType)
-                let capToken = self.emitOperandValue(rvalue.fields.at(ci), capType)
+                let capOp = rvalue.fields.at(ci)
+                let capType = self.operandTypeId(capOp, noHirType)
                 let capGep = self.newValue()
                 var gepLine = String.from("  ")
                 gepLine.push(capGep.view())
@@ -1811,6 +1865,18 @@ impl LlvmEmitter {
                 gepLine.push(", i32 0, i32 ")
                 gepLine.pushFormat(ci + 1)
                 self.emitLine(gepLine.view())
+                let capSize = self.typeSize(capType)
+                if (capOp.kind == MirOperandKind.Copy || capOp.kind == MirOperandKind.Move) && capSize > 32 {
+                    let srcPtr = self.emitPlacePointer(clonePlace(capOp.place))
+                    let srcAlign = self.placeAlignment(capOp.place, capType)
+                    self.emitMemCopy(capGep.view(), self.typeAlign(capType), srcPtr.view(), srcAlign, capSize, false)
+                    if capOp.kind == MirOperandKind.Move && self.typeMayOwn(capType) {
+                        self.emitMemZero(srcPtr.view(), capSize, srcAlign)
+                    }
+                    continue
+                }
+                let capTyStr = self.typeString(capType)
+                let capToken = self.emitOperandValue(capOp, capType)
                 var stLine = String.from("  store ")
                 stLine.push(capTyStr.view())
                 stLine.push(" ")
@@ -1837,8 +1903,36 @@ impl LlvmEmitter {
         let unaligned = alignment == 1 || self.typeHasPackedFields(destType)
         for i in 0..fieldCount {
             let fieldType = self.aggregateFieldType(destType, kind, rvalue.declId, i)
-            let srcType = self.operandTypeId(rvalue.fields.at(i), fieldType)
-            var fieldToken = self.emitOperandValue(rvalue.fields.at(i), srcType)
+            let srcOp = rvalue.fields.at(i)
+            let srcType = self.operandTypeId(srcOp, fieldType)
+            let fieldSize = self.typeSize(fieldType)
+            let dstAlign = if unaligned { 1 as USize } else { self.typeAlign(fieldType) }
+            if (srcOp.kind == MirOperandKind.Copy || srcOp.kind == MirOperandKind.Move) &&
+                srcType == fieldType && fieldSize > 32 {
+                let srcPtr = self.emitPlacePointer(clonePlace(srcOp.place))
+                let srcAlign = self.placeAlignment(srcOp.place, fieldType)
+                let gep = self.newValue()
+                var line = String.from("  ")
+                line.push(gep.view())
+                line.push(" = getelementptr inbounds ")
+                line.push(aggregateTy.view())
+                line.push(", ptr ")
+                line.push(destPtr.view())
+                line.push(", i32 0, i32 ")
+                line.pushFormat(i)
+                self.emitLine(line.view())
+                let mayOverlap = srcOp.place.local == destination.local ||
+                    srcOp.place.projections.len() > 0 ||
+                    destination.projections.len() > 0 ||
+                    self.localIsPointer(srcOp.place.local) ||
+                    self.localIsPointer(destination.local)
+                self.emitMemCopy(gep.view(), dstAlign, srcPtr.view(), srcAlign, fieldSize, mayOverlap)
+                if srcOp.kind == MirOperandKind.Move && self.typeMayOwn(fieldType) {
+                    self.emitMemZero(srcPtr.view(), fieldSize, srcAlign)
+                }
+                continue
+            }
+            var fieldToken = self.emitOperandValue(srcOp, srcType)
             if srcType != fieldType {
                 fieldToken = self.emitCastValue(fieldToken.view(), srcType, fieldType)
             }
@@ -1860,7 +1954,7 @@ impl LlvmEmitter {
             storeLine.push(", ptr ")
             storeLine.push(gep.view())
             storeLine.push(", align ")
-            storeLine.pushFormat(if unaligned { 1 as USize } else { self.typeAlign(fieldType) })
+            storeLine.pushFormat(dstAlign)
             self.emitLine(storeLine.view())
         }
     }

@@ -36,13 +36,14 @@ zeno check <file.zn | dir> [--manifest <Zeno.toml>] [--diagnostic-format text|js
 
 ```sh
 zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
-  [--emit llvm-ir|obj|bin] [-o <output-path>] \
+  [--emit llvm-ir|obj|bc|bin] [-o <output-path>] \
   [--clang <clang-path>] [--diagnostic-format text|json]
 ```
 
 - 默认 `--emit bin`（生成可执行文件或库产物）；
 - `--emit llvm-ir` 输出确定性文本 `.ll`（双不动点门禁直接比对 `.ll` 的 SHA-256）；
-- Dev 默认使用 LLVM 低延迟配置（`-O0`）；`--release` 启用优化（`-Oz`）；
+- `--emit obj` 输出原生目标文件（`-O0` / Release `-O3`，不带 ThinLTO，适配静态归档 `libzeno-runtime.a` 与 C FFI）；`--emit bc` 输出 ThinLTO LLVM Bitcode（`.bc`，用于运行时 `libzeno-runtime.bc` 等跨包内联产物）；
+- Dev 默认使用 LLVM 低延迟配置（`-O0`）并链接 `libzeno-runtime.a`；`--release` 使用 `-O3` 并在 macOS/Linux 启用 ThinLTO（`-flto=thin`），自动优先解析并链接 `libzeno-runtime.bc`（可通过 `ZENO_RUNTIME_BC` 指定，缺失时回退 `libzeno-runtime.a`）以跨包内联消除 `std -> runtime` 薄 C ABI 包装层；
 - 编译器可通过 `--clang` 或环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径。
 
 ### 2.3 `zeno test`
@@ -170,6 +171,6 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 ## 5. 验证脚本契约（`scripts/dev_verify.sh` 与 `scripts/verify_bootstrap.sh`）
 
-- 日常快速自验证：`scripts/dev_verify.sh` 默认以 `-O0` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）；显式 `--release` 时改用 `-Oz` 构建优化产物。
-- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-Oz` 构建并发布优化产物或种子。门禁验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、运行时与 C ABI 烟雾测试、编译器自测与真实构建及增量回归。两代编译器分别运行全量规格、包测试和示例，并逐字节比较规格的 JSON 诊断。通过后发布 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。详见[验收文档](TESTING.md)。
+- 日常快速自验证：`scripts/dev_verify.sh` 默认以 `-O0` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物，`--with-runtime` 同时产出 `libzeno-runtime.a` 与 `libzeno-runtime.bc`。
+- 完整双不动点门禁：`scripts/verify_bootstrap.sh` 默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。门禁验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、运行时与 C ABI 烟雾测试、编译器自测与真实构建及增量回归。通过后发布 `out/bootstrap/zeno`、`out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。详见[验收文档](TESTING.md)。
 - 当前仍以显式诊断门控的延后特性：远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、调用自动派生的 `Debug.debug`（`E9008`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）。

@@ -47,7 +47,7 @@ fetch_release_seed() {
             return 1
         fi
         if ! "$clang_bin" -Wno-override-module -x ir "$ir_dir/runtime.ll" \
-            -c -Oz -o "$dest/runtime.o"; then
+            -c -O3 -o "$dest/runtime.o"; then
             rm -rf "$ir_dir" "$dest/bootstrap-ir.tar.xz"
             return 1
         fi
@@ -55,8 +55,10 @@ fetch_release_seed() {
             rm -rf "$ir_dir" "$dest/bootstrap-ir.tar.xz"
             return 1
         fi
+        "$clang_bin" -Wno-override-module -x ir "$ir_dir/runtime.ll" \
+            -c -O3 -flto=thin -o "$dest/libzeno-runtime.bc" || true
         if ! "$clang_bin" -Wno-override-module -x ir "$ir_dir/compiler.ll" \
-            -c -Oz -o "$dest/compiler.o"; then
+            -c -O3 -o "$dest/compiler.o"; then
             rm -rf "$ir_dir" "$dest/bootstrap-ir.tar.xz"
             return 1
         fi

@@ -342,8 +342,10 @@ def foreign_callback_abi(zeno, root):
         r"define internal zeroext i1 (@\.zeno\.c\.invoke\.\d+)\(i1 zeroext %a0\) \{"
         r"\n  %r = call i1 @\S+\(i1 %a0\)\n  ret i1 %r\n\}", ir,
     )
-    assert adapter and f"store ptr {adapter[1]}," in ir, output
-    assert "store ptr @foreign_slot," in ir, output
+    assert adapter and (
+        f"ret ptr {adapter[1]}" in ir or f"store ptr {adapter[1]}," in ir
+    ), output
+    assert "ret ptr @foreign_slot" in ir or "store ptr @foreign_slot," in ir, output
 
 
 def aligned_closure_environment(zeno, root):
@@ -1967,6 +1969,9 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     rt_src = zeno.parent / "libzeno-runtime.a"
     if rt_src.is_file():
         (ws / "bin" / "libzeno-runtime.a").symlink_to(rt_src)
+    rt_bc_src = zeno.parent / "libzeno-runtime.bc"
+    if rt_bc_src.is_file():
+        (ws / "bin" / "libzeno-runtime.bc").symlink_to(rt_bc_src)
     # Copy stdlib sources into isolated workspace so discoverBuiltinRoot finds ws/lib/zeno.
     repo_stdlib = Path(__file__).resolve().parent.parent / "lib" / "zeno"
     ws_stdlib = ws / "lib" / "zeno"
@@ -2162,6 +2167,9 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     rt_src = zeno.parent / "libzeno-runtime.a"
     if rt_src.is_file():
         (ws / "bin" / "libzeno-runtime.a").symlink_to(rt_src)
+    rt_bc_src = zeno.parent / "libzeno-runtime.bc"
+    if rt_bc_src.is_file():
+        (ws / "bin" / "libzeno-runtime.bc").symlink_to(rt_bc_src)
     repo_stdlib = Path(__file__).resolve().parent.parent / "lib" / "zeno"
     ws_stdlib = ws / "lib" / "zeno"
     for pkg in ("core", "runtime", "alloc", "std"):
@@ -2403,6 +2411,48 @@ def decoupled_cgu_module_first_and_link_skip(zeno, root):
     assert int(run([out_bin]).stdout.strip()) == base_out + 150
 
 
+def release_o3_thinlto_runtime_bitcode(zeno: Path, root: Path):
+    """Verify Release -O3 + ThinLTO + runtime .bc emission/linking and native --emit obj."""
+    app = root / "relApp"
+    (app / "src").mkdir(parents=True)
+    (app / "Zeno.toml").write_text(
+        '[package]\nname = "relApp"\nversion = "0.1.0"\n'
+        '[target]\nprofile = "hosted"\n'
+    )
+    (app / "src" / "main.zn").write_text(
+        "use std.io.println\n"
+        "fun add(a: I32, b: I32) -> I32 {\n"
+        "    return a +% b\n"
+        "}\n"
+        "pub fun main() -> I32 {\n"
+        "    let sum = add(19, 23)\n"
+        "    println(\"thinlto-ok\")\n"
+        "    return sum -% 42\n"
+        "}\n"
+    )
+    # 1. --emit bc emits LLVM bitcode (raw BC\xc0\xde or Darwin bitcode wrapper \xde\xc0\x17\x0b).
+    bc_path = root / "relApp.bc"
+    run([zeno, "build", app, "--release", "--emit", "bc", "-o", bc_path])
+    bc_hdr = bc_path.read_bytes()[:4]
+    assert bc_hdr in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b"), f"unexpected bitcode header: {bc_hdr!r}"
+
+    # 2. --emit obj in --release still emits a native object (never ThinLTO bitcode).
+    obj_path = root / "relApp.o"
+    run([zeno, "build", app, "--release", "--emit", "obj", "-o", obj_path])
+    obj_hdr = obj_path.read_bytes()[:4]
+    assert obj_hdr not in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b"), f"--emit obj must be native, got {obj_hdr!r}"
+
+    # 3. Release binary links cleanly (using sibling libzeno-runtime.bc on macOS/Linux) and runs.
+    out_bin = root / "relApp.bin"
+    run([zeno, "build", app, "--release", "-o", out_bin])
+    res = run([out_bin])
+    assert res.stdout.strip() == "thinlto-ok", res.stdout
+
+    # 4. Repeated identical Release build hits early snapshot with 0 objects and 0 links.
+    r2 = run([zeno, "build", app, "--release", "-o", out_bin, "--explain-rebuild", "--stats"])
+    assert "rechecked=0 objects=0 links=0" in r2.stderr and "cache=build-hit" in r2.stderr, r2.stderr
+
+
 def main():
     default_jobs = max(1, min(8, os.cpu_count() or 1))
     parser = argparse.ArgumentParser()
@@ -2420,6 +2470,7 @@ def main():
         separate_package_sibling_generic_dedup_and_vtable,
         separate_package_stdlib_cross_project_reuse,
         separate_package_artifact_corruption_fallback,
+        release_o3_thinlto_runtime_bitcode,
         function_cache,
         check_build_bridge,
         object_cache,

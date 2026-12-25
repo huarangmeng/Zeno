@@ -1,0 +1,2082 @@
+//! MIR optimization passes executed between MIR lowering verification and LLVM IR emission.
+//!
+//! Implements:
+//! - P9.3: DropFlag staticization using batch `mayBeSet` + `mustBeSet` dataflow analysis,
+//!   converting dead drops to `Goto`, unconditional drops to flagless `.Drop`, and compacting
+//!   away unused drop flags and `SetDropFlag` statements.
+//! - P9.2: MIR CFG simplification (constant/degenerate `SwitchInt` folding, `Nop`/`Storage*`
+//!   stripping, empty jump-chain folding, deterministic RPO reachability compaction, linear
+//!   single-pred/single-succ block merging, constant propagation, and dead pure temp elimination).
+//! - P9.4: Direct in-place aggregate construction (same-block rvalue-to-temp forwarding,
+//!   single-use call-to-temp destination retargeting for `sret`, nested single-payload enum
+//!   construction directly into payload memory, and alias-free NRVO onto `returnLocal`).
+
+use zeno.diag.Span
+use zeno.hir.{
+    HirBinaryOp, HirConstKind, HirConstValue, HirDeclId, HirDeclKind, HirLayoutKind, HirModule,
+    HirTypeId, HirTypeKind, HirUnaryOp, emptyHirConstValue, noHirDecl, noHirFn, noHirType,
+}
+use zeno.lowerMir.context.makeNopStmt
+use zeno.lowerMir.dropFlow.analyzeDropFlow
+use zeno.manifest.zeroSpan
+use zeno.mir.{
+    MirAggregateKind, MirBasicBlock, MirBlockId, MirBuiltin, MirDropFlag, MirDropFlagId,
+    MirEdge, MirFunction, MirLocal, MirLocalId, MirLocalKind, MirModule, MirOperand,
+    MirOperandKind, MirPlace, MirProjection, MirProjectionKind, MirRvalue, MirRvalueKind,
+    MirStmt, MirStmtKind, MirSwitchTarget, MirTerminator, MirTerminatorKind, assignStmt,
+    constOperand, copyOperand, gotoTerminator, localPlace, makeMirLocal, moveOperand,
+    noMirBlock, noMirDropFlag, noMirLocal, normalEdge, returnTerminator, useRvalue,
+}
+
+// ============================================================================
+// Shared MIR cloning, inspection, and place helpers
+// ============================================================================
+
+fun emptyBlockPlaceholder(span: Span) -> MirBasicBlock {
+    return MirBasicBlock {
+        id: 0,
+        span: span,
+        isCleanup: false,
+        statements: Vec::<MirStmt>.withCapacity(0),
+        terminator: returnTerminator(span),
+    }
+}
+
+fun cloneConstValue(src: HirConstValue) -> HirConstValue {
+    return HirConstValue {
+        kind: src.kind,
+        boolValue: src.boolValue,
+        intValue: src.intValue,
+        uintValue: src.uintValue,
+        floatValue: src.floatValue,
+        charValue: src.charValue,
+        stringValue: String.from(src.stringValue.view()),
+        typeId: src.typeId,
+    }
+}
+
+fun clonePlace(src: MirPlace) -> MirPlace {
+    var projs = Vec::<MirProjection>.withCapacity(src.projections.len())
+    for i in 0..src.projections.len() {
+        let p = src.projections.at(i)
+        projs.push(MirProjection {
+            kind: p.kind,
+            fieldIndex: p.fieldIndex,
+            typeId: p.typeId,
+            indexLocal: p.indexLocal,
+            constOffset: p.constOffset,
+            variantDecl: p.variantDecl,
+            variantIndex: p.variantIndex,
+        })
+    }
+    return MirPlace {
+        span: src.span,
+        local: src.local,
+        projections: move projs,
+        access: src.access,
+    }
+}
+
+fun mirPlaceType(fnItem: MirFunction, place: MirPlace) -> HirTypeId {
+    if place.local == noMirLocal || place.local >= fnItem.locals.len() {
+        return noHirType
+    }
+    var currentType = fnItem.locals.at(place.local).typeId
+    for i in 0..place.projections.len() {
+        let proj = place.projections.at(i)
+        if proj.typeId != noHirType {
+            currentType = proj.typeId
+        }
+    }
+    return currentType
+}
+
+fun placeHasOnlyStaticProjections(place: MirPlace) -> Bool {
+    for i in 0..place.projections.len() {
+        let k = place.projections.at(i).kind
+        if k != .Field && k != .Downcast && k != .ConstantIndex {
+            return false
+        }
+    }
+    return true
+}
+
+fun placeReferencesLocal(place: MirPlace, target: MirLocalId) -> Bool {
+    if place.local == target {
+        return true
+    }
+    for i in 0..place.projections.len() {
+        let proj = place.projections.at(i)
+        if proj.kind == .Index && proj.indexLocal == target {
+            return true
+        }
+    }
+    return false
+}
+
+fun operandReferencesLocal(op: MirOperand, target: MirLocalId) -> Bool {
+    if op.kind == .Copy || op.kind == .Move {
+        return placeReferencesLocal(op.place, target)
+    }
+    return false
+}
+
+fun rvalueReferencesLocal(rv: MirRvalue, target: MirLocalId) -> Bool {
+    match rv.kind {
+        .Use | .Unary | .Cast => {
+            return operandReferencesLocal(rv.operand, target)
+        }
+        .Binary => {
+            return operandReferencesLocal(rv.operand, target) ||
+                operandReferencesLocal(rv.rhsOperand, target)
+        }
+        .Borrow | .SingletonView => {
+            return placeReferencesLocal(rv.place, target)
+        }
+        .Len | .Discriminant => {
+            return operandReferencesLocal(rv.operand, target) ||
+                placeReferencesLocal(rv.place, target)
+        }
+        .Aggregate => {
+            for i in 0..rv.fields.len() {
+                if operandReferencesLocal(rv.fields.at(i), target) {
+                    return true
+                }
+            }
+            return false
+        }
+        .SizeOf | .AlignOf | .OffsetOf | .StaticAddr => {
+            return false
+        }
+    }
+    return false
+}
+
+fun stmtReferencesLocal(stmt: MirStmt, target: MirLocalId) -> Bool {
+    match stmt.kind {
+        .Assign => {
+            return placeReferencesLocal(stmt.destination, target) ||
+                rvalueReferencesLocal(stmt.rvalue, target)
+        }
+        .Deinit => {
+            return placeReferencesLocal(stmt.destination, target)
+        }
+        .StorageLive | .StorageDead => {
+            return stmt.local == target
+        }
+        .SetDropFlag | .Suspend | .Nop => {
+            return false
+        }
+    }
+    return false
+}
+
+fun terminatorReferencesLocal(term: MirTerminator, target: MirLocalId) -> Bool {
+    match term.kind {
+        .SwitchInt => {
+            return operandReferencesLocal(term.discriminant, target)
+        }
+        .Call | .IndirectCall | .DynamicCall => {
+            if operandReferencesLocal(term.callee, target) {
+                return true
+            }
+            for i in 0..term.args.len() {
+                if operandReferencesLocal(term.args.at(i), target) {
+                    return true
+                }
+            }
+            if term.hasDestination && placeReferencesLocal(term.destination, target) {
+                return true
+            }
+            return false
+        }
+        .Drop => {
+            return placeReferencesLocal(term.dropPlace, target)
+        }
+        .AwaitCheck => {
+            return placeReferencesLocal(term.dropPlace, target) ||
+                placeReferencesLocal(term.resultPlace, target)
+        }
+        .Panic | .Oom => {
+            for i in 0..term.args.len() {
+                if operandReferencesLocal(term.args.at(i), target) {
+                    return true
+                }
+            }
+            return false
+        }
+        .Goto | .Return | .Unreachable | .AsyncFinish => {
+            return false
+        }
+    }
+    return false
+}
+
+fun blockReferencesLocal(block: MirBasicBlock, target: MirLocalId) -> Bool {
+    for i in 0..block.statements.len() {
+        if stmtReferencesLocal(block.statements.at(i), target) {
+            return true
+        }
+    }
+    return terminatorReferencesLocal(block.terminator, target)
+}
+
+fun rewritePlaceLocal(mut place: MirPlace, fromLocal: MirLocalId, toLocal: MirLocalId) {
+    if place.local == fromLocal {
+        place.local = toLocal
+    }
+    for i in 0..place.projections.len() {
+        if place.projections.at(i).kind == .Index && place.projections.at(i).indexLocal == fromLocal {
+            place.projections.atMut(i).indexLocal = toLocal
+        }
+    }
+}
+
+fun rewriteOperandLocal(mut op: MirOperand, fromLocal: MirLocalId, toLocal: MirLocalId) {
+    if op.kind == .Copy || op.kind == .Move {
+        rewritePlaceLocal(mut op.place, fromLocal, toLocal)
+    }
+}
+
+fun rewriteRvalueLocal(mut rv: MirRvalue, fromLocal: MirLocalId, toLocal: MirLocalId) {
+    match rv.kind {
+        .Use | .Unary | .Cast => {
+            rewriteOperandLocal(mut rv.operand, fromLocal, toLocal)
+        }
+        .Binary => {
+            rewriteOperandLocal(mut rv.operand, fromLocal, toLocal)
+            rewriteOperandLocal(mut rv.rhsOperand, fromLocal, toLocal)
+        }
+        .Borrow | .SingletonView => {
+            rewritePlaceLocal(mut rv.place, fromLocal, toLocal)
+        }
+        .Len | .Discriminant => {
+            rewriteOperandLocal(mut rv.operand, fromLocal, toLocal)
+            rewritePlaceLocal(mut rv.place, fromLocal, toLocal)
+        }
+        .Aggregate => {
+            for i in 0..rv.fields.len() {
+                var fieldOp = rv.fields.atMut(i)
+                rewriteOperandLocal(mut fieldOp, fromLocal, toLocal)
+            }
+        }
+        .SizeOf | .AlignOf | .OffsetOf | .StaticAddr => {}
+    }
+}
+
+fun rewriteStmtLocal(mut stmt: MirStmt, fromLocal: MirLocalId, toLocal: MirLocalId) {
+    match stmt.kind {
+        .Assign => {
+            rewritePlaceLocal(mut stmt.destination, fromLocal, toLocal)
+            rewriteRvalueLocal(mut stmt.rvalue, fromLocal, toLocal)
+        }
+        .Deinit => {
+            rewritePlaceLocal(mut stmt.destination, fromLocal, toLocal)
+        }
+        .StorageLive | .StorageDead => {
+            if stmt.local == fromLocal {
+                stmt.local = toLocal
+            }
+        }
+        .SetDropFlag | .Suspend | .Nop => {}
+    }
+}
+
+fun rewriteTerminatorLocal(mut term: MirTerminator, fromLocal: MirLocalId, toLocal: MirLocalId) {
+    match term.kind {
+        .SwitchInt => {
+            rewriteOperandLocal(mut term.discriminant, fromLocal, toLocal)
+        }
+        .Call | .IndirectCall | .DynamicCall => {
+            rewriteOperandLocal(mut term.callee, fromLocal, toLocal)
+            let argCount = term.args.len()
+            for a in 0..argCount {
+                var argOp = term.args.atMut(a)
+                rewriteOperandLocal(mut argOp, fromLocal, toLocal)
+            }
+            if term.hasDestination {
+                rewritePlaceLocal(mut term.destination, fromLocal, toLocal)
+            }
+        }
+        .Drop => {
+            rewritePlaceLocal(mut term.dropPlace, fromLocal, toLocal)
+        }
+        .AwaitCheck => {
+            rewritePlaceLocal(mut term.dropPlace, fromLocal, toLocal)
+            rewritePlaceLocal(mut term.resultPlace, fromLocal, toLocal)
+        }
+        .Panic | .Oom => {
+            let argCount = term.args.len()
+            for a in 0..argCount {
+                var argOp = term.args.atMut(a)
+                rewriteOperandLocal(mut argOp, fromLocal, toLocal)
+            }
+        }
+        .Goto | .Return | .Unreachable | .AsyncFinish => {}
+    }
+}
+
+fun rewriteFunctionLocal(mut fnItem: MirFunction, fromLocal: MirLocalId, toLocal: MirLocalId) {
+    for b in 0..fnItem.blocks.len() {
+        let stmtLen = fnItem.blocks.at(b).statements.len()
+        for s in 0..stmtLen {
+            var blkS = fnItem.blocks.atMut(b)
+            var stmt = blkS.statements.atMut(s)
+            rewriteStmtLocal(mut stmt, fromLocal, toLocal)
+        }
+        var blkT = fnItem.blocks.atMut(b)
+        rewriteTerminatorLocal(mut blkT.terminator, fromLocal, toLocal)
+    }
+}
+
+fun resolveAliasTypeId(hir: HirModule, typeId: HirTypeId) -> HirTypeId {
+    var current = typeId
+    var guard: USize = 0
+    while current != noHirType && current < hir.types.len() && guard < 16 {
+        let ty = hir.typeAt(current)
+        if ty.kind == .Named && ty.declId != noHirDecl && ty.declId < hir.decls.len() {
+            let decl = hir.decl(ty.declId)
+            if decl.kind == .TypeAlias && decl.targetType != noHirType && decl.targetType != current {
+                current = decl.targetType
+                guard += 1
+                continue
+            }
+        }
+        break
+    }
+    return current
+}
+
+fun isNonPackedSingleFieldEnumVariant(
+    hir: HirModule,
+    enumTypeId: HirTypeId,
+    variantIndex: USize,
+) -> (Bool, HirDeclId) {
+    let resolved = resolveAliasTypeId(hir, enumTypeId)
+    if resolved == noHirType || resolved >= hir.types.len() {
+        return (false, noHirDecl)
+    }
+    let ty = hir.typeAt(resolved)
+    if ty.kind != .Named || ty.declId == noHirDecl || ty.declId >= hir.decls.len() {
+        return (false, noHirDecl)
+    }
+    let decl = hir.decl(ty.declId)
+    if decl.kind != .Enum || decl.layoutKind == .Packed {
+        return (false, noHirDecl)
+    }
+    if variantIndex >= decl.variants.len() {
+        return (false, noHirDecl)
+    }
+    if decl.variants.at(variantIndex).fields.len() != 1 {
+        return (false, noHirDecl)
+    }
+    return (true, ty.declId)
+}
+
+// ============================================================================
+// Pass 1: Constant/Degenerate SwitchInt folding & Nop/Storage stripping
+// ============================================================================
+
+fun constantSwitchTarget(term: MirTerminator) -> MirBlockId {
+    let disc = term.discriminant
+    if disc.kind != .Constant {
+        return noMirBlock
+    }
+    match disc.constant.kind {
+        .Bool => {
+            let flag = disc.constant.boolValue
+            for i in 0..term.targets.len() {
+                let arm = term.targets.at(i)
+                if (arm.value != 0) == flag {
+                    return arm.target.target
+                }
+            }
+            return term.otherwise.target
+        }
+        .Int => {
+            let v = disc.constant.intValue
+            for i in 0..term.targets.len() {
+                let arm = term.targets.at(i)
+                if arm.value == v {
+                    return arm.target.target
+                }
+            }
+            return term.otherwise.target
+        }
+        .UInt => {
+            let v = disc.constant.uintValue
+            for i in 0..term.targets.len() {
+                let arm = term.targets.at(i)
+                if arm.value >= 0 && (arm.value as U64) == v {
+                    return arm.target.target
+                }
+            }
+            return term.otherwise.target
+        }
+        .Char => {
+            let v = disc.constant.charValue as I64
+            for i in 0..term.targets.len() {
+                let arm = term.targets.at(i)
+                if arm.value == v {
+                    return arm.target.target
+                }
+            }
+            return term.otherwise.target
+        }
+        .Unit | .Float | .String => {
+            return noMirBlock
+        }
+    }
+    return noMirBlock
+}
+
+fun stripNoOpStatementsAndFoldSwitches(mut fnItem: MirFunction) -> Bool {
+    var changed = false
+    let blockCount = fnItem.blocks.len()
+    for b in 0..blockCount {
+        // Strip Nop, StorageLive, StorageDead (unused by LLVM emission).
+        var hasDeadStmt = false
+        let stmtLen = fnItem.blocks.at(b).statements.len()
+        for s in 0..stmtLen {
+            let k = fnItem.blocks.at(b).statements.at(s).kind
+            if k == .Nop || k == .StorageLive || k == .StorageDead {
+                hasDeadStmt = true
+                break
+            }
+        }
+        if hasDeadStmt {
+            let blkSpan = fnItem.blocks.at(b).span
+            let oldBlock = fnItem.blocks.replaceAt(b, emptyBlockPlaceholder(blkSpan))
+            var kept = Vec::<MirStmt>.withCapacity(oldBlock.statements.len())
+            var oldStmts = move oldBlock.statements
+            for s in 0..oldStmts.len() {
+                let st = oldStmts.replaceAt(s, makeNopStmt(blkSpan))
+                if st.kind != .Nop && st.kind != .StorageLive && st.kind != .StorageDead {
+                    kept.push(move st)
+                }
+            }
+            let _ = fnItem.blocks.replaceAt(b, MirBasicBlock {
+                id: oldBlock.id,
+                span: oldBlock.span,
+                isCleanup: oldBlock.isCleanup,
+                statements: move kept,
+                terminator: move oldBlock.terminator,
+            })
+            changed = true
+        }
+
+        // Fold constant SwitchInt and degenerate all-same-target SwitchInt.
+        let term = fnItem.blocks.at(b).terminator
+        if term.kind == .SwitchInt {
+            var foldedTarget = constantSwitchTarget(term)
+            if foldedTarget == noMirBlock {
+                let otherwiseTarget = term.otherwise.target
+                var allSame = otherwiseTarget != noMirBlock && otherwiseTarget < blockCount
+                for i in 0..term.targets.len() {
+                    if term.targets.at(i).target.target != otherwiseTarget {
+                        allSame = false
+                        break
+                    }
+                }
+                if allSame {
+                    foldedTarget = otherwiseTarget
+                }
+            }
+            if foldedTarget != noMirBlock && foldedTarget < blockCount {
+                let tSpan = term.span
+                fnItem.blocks.atMut(b).terminator = gotoTerminator(tSpan, foldedTarget)
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+// ============================================================================
+// Pass 2 (P9.3): DropFlag Staticization & Dead Flag Compaction
+// ============================================================================
+
+fun compactDeadDropFlags(mut fnItem: MirFunction) -> Bool {
+    let flagCount = fnItem.dropFlags.len()
+    if flagCount == 0 {
+        return false
+    }
+    var flagUsed = Vec::<Bool>.withCapacity(flagCount)
+    for _ in 0..flagCount {
+        flagUsed.push(false)
+    }
+    for b in 0..fnItem.blocks.len() {
+        let term = fnItem.blocks.at(b).terminator
+        if term.kind == .Drop && term.hasDropFlag && term.dropFlag < flagCount {
+            let _ = flagUsed.replaceAt(term.dropFlag, true)
+        }
+    }
+
+    var liveCount: USize = 0
+    var remap = Vec::<MirDropFlagId>.withCapacity(flagCount)
+    for f in 0..flagCount {
+        if flagUsed.at(f) {
+            remap.push(liveCount)
+            liveCount += 1
+        } else {
+            remap.push(noMirDropFlag)
+        }
+    }
+    if liveCount == flagCount {
+        return false
+    }
+
+    // Rebuild compact dropFlags table.
+    var newFlags = Vec::<MirDropFlag>.withCapacity(liveCount)
+    for f in 0..flagCount {
+        if flagUsed.at(f) {
+            let old = fnItem.dropFlags.at(f)
+            newFlags.push(MirDropFlag {
+                id: remap.at(f),
+                span: old.span,
+                local: old.local,
+                initiallySet: old.initiallySet,
+            })
+        }
+    }
+    fnItem.dropFlags = move newFlags
+
+    // Remap or clear local dropFlag metadata.
+    for l in 0..fnItem.locals.len() {
+        if fnItem.locals.at(l).hasDropFlag {
+            let oldId = fnItem.locals.at(l).dropFlag
+            if oldId < flagCount && remap.at(oldId) != noMirDropFlag {
+                fnItem.locals.atMut(l).dropFlag = remap.at(oldId)
+            } else {
+                fnItem.locals.atMut(l).hasDropFlag = false
+                fnItem.locals.atMut(l).dropFlag = noMirDropFlag
+            }
+        }
+    }
+
+    // Rewrite SetDropFlag statements (drop dead ones) and Drop terminators.
+    for b in 0..fnItem.blocks.len() {
+        let stmtLen = fnItem.blocks.at(b).statements.len()
+        for s in 0..stmtLen {
+            let st = fnItem.blocks.at(b).statements.at(s)
+            if st.kind == .SetDropFlag {
+                if st.dropFlag < flagCount && remap.at(st.dropFlag) != noMirDropFlag {
+                    fnItem.blocks.atMut(b).statements.atMut(s).dropFlag = remap.at(st.dropFlag)
+                } else {
+                    fnItem.blocks.atMut(b).statements.atMut(s).kind = .Nop
+                }
+            }
+        }
+        let term = fnItem.blocks.at(b).terminator
+        if term.kind == .Drop && term.hasDropFlag && term.dropFlag < flagCount {
+            let mapped = remap.at(term.dropFlag)
+            if mapped != noMirDropFlag {
+                fnItem.blocks.atMut(b).terminator.dropFlag = mapped
+            } else {
+                fnItem.blocks.atMut(b).terminator.hasDropFlag = false
+                fnItem.blocks.atMut(b).terminator.dropFlag = noMirDropFlag
+            }
+        }
+    }
+    return true
+}
+
+fun staticizeDropFlags(mut fnItem: MirFunction) -> Bool {
+    if fnItem.dropFlags.len() == 0 {
+        return false
+    }
+    let flow = analyzeDropFlow(fnItem)
+    var changed = false
+    for b in 0..fnItem.blocks.len() {
+        if !flow.reachable.at(b) {
+            continue
+        }
+        let term = fnItem.blocks.at(b).terminator
+        if term.kind != .Drop || !term.hasDropFlag || term.dropFlag >= fnItem.dropFlags.len() {
+            continue
+        }
+        let flag = term.dropFlag
+        if !flow.mayBeSetAt(b, flag) {
+            // Guaranteed already moved/uninitialized: skip drop completely.
+            let target = term.next.target
+            let span = term.span
+            if target != noMirBlock && target < fnItem.blocks.len() {
+                fnItem.blocks.atMut(b).terminator = gotoTerminator(span, target)
+                changed = true
+            }
+        } else if flow.mustBeSetAt(b, flag) && !term.hasCleanup {
+            // Guaranteed initialized with no unwind cleanup edge: drop unconditionally.
+            // Emit SetDropFlag(flag, false) before the drop so any later conditional Drop
+            // of the same flag (e.g. loop exit) remains sound; if no conditional reader
+            // survives, compactDeadDropFlags deletes both the flag and this statement.
+            var clearStmt = makeNopStmt(term.span)
+            clearStmt.kind = .SetDropFlag
+            clearStmt.dropFlag = flag
+            clearStmt.flagValue = false
+            fnItem.blocks.atMut(b).statements.push(move clearStmt)
+            fnItem.blocks.atMut(b).terminator.hasDropFlag = false
+            fnItem.blocks.atMut(b).terminator.dropFlag = noMirDropFlag
+            changed = true
+        }
+    }
+    if compactDeadDropFlags(mut fnItem) {
+        changed = true
+    }
+    if changed {
+        let _ = stripNoOpStatementsAndFoldSwitches(mut fnItem)
+    }
+    return changed
+}
+
+// ============================================================================
+// Pass 3 (P9.2): CFG Simplification (Jump chains, RPO compaction, Block merge)
+// ============================================================================
+
+fun foldEmptyJumpChains(mut fnItem: MirFunction) -> Bool {
+    let blockCount = fnItem.blocks.len()
+    if blockCount <= 1 {
+        return false
+    }
+    var directNext = Vec::<MirBlockId>.withCapacity(blockCount)
+    for b in 0..blockCount {
+        let blk = fnItem.blocks.at(b)
+        if b != fnItem.entryBlock && blk.statements.len() == 0 &&
+            blk.terminator.kind == .Goto && !blk.terminator.hasCleanup &&
+            blk.terminator.next.target < blockCount && blk.terminator.next.target != b &&
+            blk.isCleanup == fnItem.blocks.at(blk.terminator.next.target).isCleanup {
+            directNext.push(blk.terminator.next.target)
+        } else {
+            directNext.push(b)
+        }
+    }
+    var resolved = Vec::<MirBlockId>.withCapacity(blockCount)
+    for b in 0..blockCount {
+        var cur = b
+        var steps: USize = 0
+        while directNext.at(cur) != cur && steps < blockCount {
+            cur = directNext.at(cur)
+            steps += 1
+        }
+        resolved.push(cur)
+    }
+    var changed = false
+    for b in 0..blockCount {
+        let term = fnItem.blocks.at(b).terminator
+        match term.kind {
+            .Goto | .Call | .IndirectCall | .DynamicCall | .Drop => {
+                let t = term.next.target
+                if t < blockCount && resolved.at(t) != t {
+                    fnItem.blocks.atMut(b).terminator.next.target = resolved.at(t)
+                    changed = true
+                }
+            }
+            .SwitchInt => {
+                let ow = term.otherwise.target
+                if ow < blockCount && resolved.at(ow) != ow {
+                    fnItem.blocks.atMut(b).terminator.otherwise.target = resolved.at(ow)
+                    changed = true
+                }
+                for i in 0..term.targets.len() {
+                    let t = term.targets.at(i).target.target
+                    if t < blockCount && resolved.at(t) != t {
+                        fnItem.blocks.atMut(b).terminator.targets.atMut(i).target.target = resolved.at(t)
+                        changed = true
+                    }
+                }
+            }
+            .AwaitCheck => {
+                let t = term.next.target
+                if t < blockCount && resolved.at(t) != t {
+                    fnItem.blocks.atMut(b).terminator.next.target = resolved.at(t)
+                    changed = true
+                }
+                let ow = term.otherwise.target
+                if ow < blockCount && resolved.at(ow) != ow {
+                    fnItem.blocks.atMut(b).terminator.otherwise.target = resolved.at(ow)
+                    changed = true
+                }
+            }
+            .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+        }
+        if term.hasCleanup {
+            let ct = term.cleanup.target
+            if ct < blockCount && resolved.at(ct) != ct {
+                fnItem.blocks.atMut(b).terminator.cleanup.target = resolved.at(ct)
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+fun pushUnvisitedDfs(
+    target: MirBlockId,
+    blockCount: USize,
+    visited: Vec<Bool>,
+    mut stackBlock: Vec<MirBlockId>,
+    mut stackPost: Vec<Bool>,
+) {
+    if target < blockCount && !visited.at(target) {
+        stackBlock.push(target)
+        stackPost.push(false)
+    }
+}
+
+/// Computes deterministic Reverse Post-Order (RPO) from `entryBlock`, drops all
+/// unreachable blocks, and compacts `fnItem.blocks` so `entryBlock == 0` and
+/// every dominator strictly precedes every block it dominates (`dom < blk`).
+fun compactReachableRpo(mut fnItem: MirFunction) -> Bool {
+    let blockCount = fnItem.blocks.len()
+    if blockCount == 0 || fnItem.entryBlock >= blockCount {
+        return false
+    }
+    var visited = Vec::<Bool>.withCapacity(blockCount)
+    for _ in 0..blockCount {
+        visited.push(false)
+    }
+    var postOrder = Vec::<MirBlockId>.withCapacity(blockCount)
+    var stackBlock = Vec::<MirBlockId>.withCapacity(blockCount * 2)
+    var stackPost = Vec::<Bool>.withCapacity(blockCount * 2)
+    stackBlock.push(fnItem.entryBlock)
+    stackPost.push(false)
+
+    while stackBlock.len() > 0 {
+        let b = stackBlock.pop().unwrapOr(noMirBlock)
+        let isPost = stackPost.pop().unwrapOr(false)
+        if isPost {
+            postOrder.push(b)
+            continue
+        }
+        if b >= blockCount || visited.at(b) {
+            continue
+        }
+        let _ = visited.replaceAt(b, true)
+        stackBlock.push(b)
+        stackPost.push(true)
+
+        // Push successors in reverse canonical order so DFS visits primary edges first.
+        let term = fnItem.blocks.at(b).terminator
+        if term.hasCleanup {
+            pushUnvisitedDfs(term.cleanup.target, blockCount, visited, mut stackBlock, mut stackPost)
+        }
+        match term.kind {
+            .SwitchInt => {
+                pushUnvisitedDfs(term.otherwise.target, blockCount, visited, mut stackBlock, mut stackPost)
+                var ti = term.targets.len()
+                while ti > 0 {
+                    ti -= 1
+                    pushUnvisitedDfs(
+                        term.targets.at(ti).target.target,
+                        blockCount,
+                        visited,
+                        mut stackBlock,
+                        mut stackPost,
+                    )
+                }
+            }
+            .AwaitCheck => {
+                pushUnvisitedDfs(term.otherwise.target, blockCount, visited, mut stackBlock, mut stackPost)
+                pushUnvisitedDfs(term.next.target, blockCount, visited, mut stackBlock, mut stackPost)
+            }
+            .Goto | .Call | .IndirectCall | .DynamicCall | .Drop => {
+                pushUnvisitedDfs(term.next.target, blockCount, visited, mut stackBlock, mut stackPost)
+            }
+            .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+        }
+    }
+
+    let rpoCount = postOrder.len()
+    var rpoOrder = Vec::<MirBlockId>.withCapacity(rpoCount)
+    var pi = rpoCount
+    while pi > 0 {
+        pi -= 1
+        rpoOrder.push(postOrder.at(pi))
+    }
+
+    var alreadyCompactRpo = rpoCount == blockCount && fnItem.entryBlock == 0
+    if alreadyCompactRpo {
+        for i in 0..rpoCount {
+            if rpoOrder.at(i) != i || fnItem.blocks.at(i).id != i {
+                alreadyCompactRpo = false
+                break
+            }
+        }
+    }
+    if alreadyCompactRpo {
+        return false
+    }
+
+    var oldToNew = Vec::<MirBlockId>.withCapacity(blockCount)
+    for _ in 0..blockCount {
+        oldToNew.push(noMirBlock)
+    }
+    for newId in 0..rpoCount {
+        let _ = oldToNew.replaceAt(rpoOrder.at(newId), newId)
+    }
+
+    let fnSpan = fnItem.span
+    var newBlocks = Vec::<MirBasicBlock>.withCapacity(rpoCount)
+    for newId in 0..rpoCount {
+        let oldId = rpoOrder.at(newId)
+        var blk = fnItem.blocks.replaceAt(oldId, emptyBlockPlaceholder(fnSpan))
+        blk.id = newId
+        match blk.terminator.kind {
+            .Goto | .Call | .IndirectCall | .DynamicCall | .Drop => {
+                let t = blk.terminator.next.target
+                if t < blockCount {
+                    blk.terminator.next.target = oldToNew.at(t)
+                }
+            }
+            .SwitchInt => {
+                let ow = blk.terminator.otherwise.target
+                if ow < blockCount {
+                    blk.terminator.otherwise.target = oldToNew.at(ow)
+                }
+                for ti in 0..blk.terminator.targets.len() {
+                    let t = blk.terminator.targets.at(ti).target.target
+                    if t < blockCount {
+                        blk.terminator.targets.atMut(ti).target.target = oldToNew.at(t)
+                    }
+                }
+            }
+            .AwaitCheck => {
+                let t = blk.terminator.next.target
+                if t < blockCount {
+                    blk.terminator.next.target = oldToNew.at(t)
+                }
+                let ow = blk.terminator.otherwise.target
+                if ow < blockCount {
+                    blk.terminator.otherwise.target = oldToNew.at(ow)
+                }
+            }
+            .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+        }
+        if blk.terminator.hasCleanup {
+            let ct = blk.terminator.cleanup.target
+            if ct < blockCount {
+                blk.terminator.cleanup.target = oldToNew.at(ct)
+            }
+        }
+        newBlocks.push(move blk)
+    }
+    fnItem.blocks = move newBlocks
+    fnItem.entryBlock = 0
+    if fnItem.asyncCleanupBlock < blockCount {
+        fnItem.asyncCleanupBlock = oldToNew.at(fnItem.asyncCleanupBlock)
+    }
+    return true
+}
+
+fun computePredCounts(fnItem: MirFunction) -> Vec<USize> {
+    let blockCount = fnItem.blocks.len()
+    var preds = Vec::<USize>.withCapacity(blockCount)
+    for _ in 0..blockCount {
+        preds.push(0)
+    }
+    for b in 0..blockCount {
+        let term = fnItem.blocks.at(b).terminator
+        match term.kind {
+            .Goto | .Call | .IndirectCall | .DynamicCall | .Drop => {
+                let t = term.next.target
+                if t < blockCount {
+                    let _ = preds.replaceAt(t, preds.at(t) + 1)
+                }
+            }
+            .SwitchInt => {
+                let ow = term.otherwise.target
+                if ow < blockCount {
+                    let _ = preds.replaceAt(ow, preds.at(ow) + 1)
+                }
+                for ti in 0..term.targets.len() {
+                    let t = term.targets.at(ti).target.target
+                    if t < blockCount {
+                        let _ = preds.replaceAt(t, preds.at(t) + 1)
+                    }
+                }
+            }
+            .AwaitCheck => {
+                let t = term.next.target
+                if t < blockCount {
+                    let _ = preds.replaceAt(t, preds.at(t) + 1)
+                }
+                let ow = term.otherwise.target
+                if ow < blockCount {
+                    let _ = preds.replaceAt(ow, preds.at(ow) + 1)
+                }
+            }
+            .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+        }
+        if term.hasCleanup {
+            let ct = term.cleanup.target
+            if ct < blockCount {
+                let _ = preds.replaceAt(ct, preds.at(ct) + 1)
+            }
+        }
+    }
+    return move preds
+}
+
+fun mergeLinearBlocks(mut fnItem: MirFunction) -> Bool {
+    let blockCount = fnItem.blocks.len()
+    if blockCount <= 1 {
+        return false
+    }
+    var predCounts = computePredCounts(fnItem)
+    var absorbed = Vec::<Bool>.withCapacity(blockCount)
+    for _ in 0..blockCount {
+        absorbed.push(false)
+    }
+    var changed = false
+    let fnSpan = fnItem.span
+    for a in 0..blockCount {
+        if absorbed.at(a) {
+            continue
+        }
+        while fnItem.blocks.at(a).terminator.kind == .Goto &&
+            !fnItem.blocks.at(a).terminator.hasCleanup {
+            let b = fnItem.blocks.at(a).terminator.next.target
+            if b >= blockCount || b == a || b == fnItem.entryBlock || absorbed.at(b) ||
+                predCounts.at(b) != 1 ||
+                fnItem.blocks.at(a).isCleanup != fnItem.blocks.at(b).isCleanup {
+                break
+            }
+            let _ = absorbed.replaceAt(b, true)
+            let _ = predCounts.replaceAt(b, 0)
+            var blkB = fnItem.blocks.replaceAt(b, emptyBlockPlaceholder(fnSpan))
+            for s in 0..blkB.statements.len() {
+                let st = blkB.statements.replaceAt(s, makeNopStmt(fnSpan))
+                fnItem.blocks.atMut(a).statements.push(move st)
+            }
+            fnItem.blocks.atMut(a).terminator = move blkB.terminator
+            changed = true
+        }
+    }
+    if changed {
+        let _ = compactReachableRpo(mut fnItem)
+    }
+    return changed
+}
+
+fun simplifyCfg(mut fnItem: MirFunction) {
+    let _ = stripNoOpStatementsAndFoldSwitches(mut fnItem)
+    var iter: USize = 0
+    while iter < 3 {
+        var changed = false
+        if foldEmptyJumpChains(mut fnItem) {
+            changed = true
+        }
+        if compactReachableRpo(mut fnItem) {
+            changed = true
+        }
+        if mergeLinearBlocks(mut fnItem) {
+            changed = true
+            let _ = stripNoOpStatementsAndFoldSwitches(mut fnItem)
+        }
+        if !changed {
+            break
+        }
+        iter += 1
+    }
+}
+
+// ============================================================================
+// Local use-def statistics for P9.2 & P9.4
+// ============================================================================
+
+struct LocalUseStats {
+    writeCount: Vec<USize>
+    bareWriteCount: Vec<USize>
+    projectedWriteCount: Vec<USize>
+    callWriteCount: Vec<USize>
+    readCount: Vec<USize>
+    addrTakenCount: Vec<USize>
+    dropCount: Vec<USize>
+    indexLocalCount: Vec<USize>
+}
+
+fun noteProjectionReads(place: MirPlace, mut stats: LocalUseStats) {
+    let n = stats.readCount.len()
+    for i in 0..place.projections.len() {
+        let proj = place.projections.at(i)
+        if proj.kind == .Index && proj.indexLocal < n {
+            let idx = proj.indexLocal
+            let _ = stats.readCount.replaceAt(idx, stats.readCount.at(idx) + 1)
+            let _ = stats.indexLocalCount.replaceAt(idx, stats.indexLocalCount.at(idx) + 1)
+        }
+    }
+}
+
+fun noteOperandReads(op: MirOperand, mut stats: LocalUseStats) {
+    let n = stats.readCount.len()
+    if op.kind == .Copy || op.kind == .Move {
+        if op.place.local < n {
+            let l = op.place.local
+            let _ = stats.readCount.replaceAt(l, stats.readCount.at(l) + 1)
+        }
+        noteProjectionReads(op.place, mut stats)
+    }
+}
+
+fun collectLocalUseStats(fnItem: MirFunction) -> LocalUseStats {
+    let n = fnItem.locals.len()
+    var stats = LocalUseStats {
+        writeCount: Vec::<USize>.withCapacity(n),
+        bareWriteCount: Vec::<USize>.withCapacity(n),
+        projectedWriteCount: Vec::<USize>.withCapacity(n),
+        callWriteCount: Vec::<USize>.withCapacity(n),
+        readCount: Vec::<USize>.withCapacity(n),
+        addrTakenCount: Vec::<USize>.withCapacity(n),
+        dropCount: Vec::<USize>.withCapacity(n),
+        indexLocalCount: Vec::<USize>.withCapacity(n),
+    }
+    for _ in 0..n {
+        stats.writeCount.push(0)
+        stats.bareWriteCount.push(0)
+        stats.projectedWriteCount.push(0)
+        stats.callWriteCount.push(0)
+        stats.readCount.push(0)
+        stats.addrTakenCount.push(0)
+        stats.dropCount.push(0)
+        stats.indexLocalCount.push(0)
+    }
+    for b in 0..fnItem.blocks.len() {
+        let blk = fnItem.blocks.at(b)
+        for s in 0..blk.statements.len() {
+            let stmt = blk.statements.at(s)
+            match stmt.kind {
+                .Assign => {
+                    let dst = stmt.destination
+                    if dst.local < n {
+                        let _ = stats.writeCount.replaceAt(dst.local, stats.writeCount.at(dst.local) + 1)
+                        if dst.projections.len() == 0 {
+                            let _ = stats.bareWriteCount.replaceAt(dst.local, stats.bareWriteCount.at(dst.local) + 1)
+                        } else {
+                            let _ = stats.projectedWriteCount.replaceAt(dst.local, stats.projectedWriteCount.at(dst.local) + 1)
+                        }
+                    }
+                    noteProjectionReads(dst, mut stats)
+                    let rv = stmt.rvalue
+                    match rv.kind {
+                        .Use | .Unary | .Cast => {
+                            noteOperandReads(rv.operand, mut stats)
+                        }
+                        .Binary => {
+                            noteOperandReads(rv.operand, mut stats)
+                            noteOperandReads(rv.rhsOperand, mut stats)
+                        }
+                        .Borrow | .SingletonView => {
+                            if rv.place.local < n {
+                                let l = rv.place.local
+                                let _ = stats.addrTakenCount.replaceAt(l, stats.addrTakenCount.at(l) + 1)
+                                let _ = stats.readCount.replaceAt(l, stats.readCount.at(l) + 1)
+                            }
+                            noteProjectionReads(rv.place, mut stats)
+                        }
+                        .Len | .Discriminant => {
+                            noteOperandReads(rv.operand, mut stats)
+                            if (rv.operand.kind == .Copy || rv.operand.kind == .Move) &&
+                                rv.operand.place.local < n {
+                                let l = rv.operand.place.local
+                                let _ = stats.addrTakenCount.replaceAt(l, stats.addrTakenCount.at(l) + 1)
+                            }
+                            if rv.place.local < n {
+                                let l = rv.place.local
+                                let _ = stats.readCount.replaceAt(l, stats.readCount.at(l) + 1)
+                                let _ = stats.addrTakenCount.replaceAt(l, stats.addrTakenCount.at(l) + 1)
+                            }
+                            noteProjectionReads(rv.place, mut stats)
+                        }
+                        .Aggregate => {
+                            for fi in 0..rv.fields.len() {
+                                noteOperandReads(rv.fields.at(fi), mut stats)
+                            }
+                        }
+                        .SizeOf | .AlignOf | .OffsetOf | .StaticAddr => {}
+                    }
+                }
+                .Deinit => {
+                    if stmt.destination.local < n {
+                        let l = stmt.destination.local
+                        let _ = stats.dropCount.replaceAt(l, stats.dropCount.at(l) + 1)
+                    }
+                    noteProjectionReads(stmt.destination, mut stats)
+                }
+                .StorageLive | .StorageDead | .SetDropFlag | .Suspend | .Nop => {}
+            }
+        }
+        let term = blk.terminator
+        match term.kind {
+            .SwitchInt => {
+                noteOperandReads(term.discriminant, mut stats)
+            }
+            .Call | .IndirectCall | .DynamicCall => {
+                noteOperandReads(term.callee, mut stats)
+                for a in 0..term.args.len() {
+                    noteOperandReads(term.args.at(a), mut stats)
+                }
+                if term.hasDestination && term.destination.local < n {
+                    let dl = term.destination.local
+                    let _ = stats.writeCount.replaceAt(dl, stats.writeCount.at(dl) + 1)
+                    let _ = stats.callWriteCount.replaceAt(dl, stats.callWriteCount.at(dl) + 1)
+                    if term.destination.projections.len() == 0 {
+                        let _ = stats.bareWriteCount.replaceAt(dl, stats.bareWriteCount.at(dl) + 1)
+                    } else {
+                        let _ = stats.projectedWriteCount.replaceAt(dl, stats.projectedWriteCount.at(dl) + 1)
+                    }
+                    noteProjectionReads(term.destination, mut stats)
+                }
+            }
+            .Drop => {
+                if term.dropPlace.local < n {
+                    let l = term.dropPlace.local
+                    let _ = stats.dropCount.replaceAt(l, stats.dropCount.at(l) + 1)
+                }
+                noteProjectionReads(term.dropPlace, mut stats)
+            }
+            .AwaitCheck => {
+                if term.dropPlace.local < n {
+                    let l = term.dropPlace.local
+                    let _ = stats.readCount.replaceAt(l, stats.readCount.at(l) + 1)
+                }
+                if term.resultPlace.local < n {
+                    let l = term.resultPlace.local
+                    let _ = stats.writeCount.replaceAt(l, stats.writeCount.at(l) + 1)
+                }
+            }
+            .Panic | .Oom => {
+                for a in 0..term.args.len() {
+                    noteOperandReads(term.args.at(a), mut stats)
+                }
+            }
+            .Goto | .Return | .Unreachable | .AsyncFinish => {}
+        }
+    }
+    return move stats
+}
+
+fun isSingleUseTemp(fnItem: MirFunction, stats: LocalUseStats, local: MirLocalId) -> Bool {
+    if local == noMirLocal || local >= fnItem.locals.len() {
+        return false
+    }
+    let info = fnItem.locals.at(local)
+    if info.kind != .Temporary || info.borrowPosition || info.passByPtr {
+        return false
+    }
+    return stats.writeCount.at(local) == 1 &&
+        stats.bareWriteCount.at(local) == 1 &&
+        stats.readCount.at(local) == 1 &&
+        stats.addrTakenCount.at(local) == 0 &&
+        stats.dropCount.at(local) == 0 &&
+        stats.indexLocalCount.at(local) == 0
+}
+
+fun isTriviallyPureOperand(op: MirOperand) -> Bool {
+    match op.kind {
+        .Constant | .Function => return true
+        .Copy => return placeHasOnlyStaticProjections(op.place)
+        .Move => return false
+    }
+    return false
+}
+
+fun isTriviallyPureRvalue(rv: MirRvalue) -> Bool {
+    match rv.kind {
+        .Use => return isTriviallyPureOperand(rv.operand)
+        .Unary => {
+            if rv.unaryOp == .LogicalNot || rv.unaryOp == .BitwiseNot {
+                return isTriviallyPureOperand(rv.operand)
+            }
+            return false
+        }
+        .Binary => {
+            match rv.binaryOp {
+                .AddWrapping | .SubtractWrapping | .MultiplyWrapping |
+                .BitAnd | .BitOr | .BitXor |
+                .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual |
+                .LogicalAnd | .LogicalOr => {
+                    return isTriviallyPureOperand(rv.operand) &&
+                        isTriviallyPureOperand(rv.rhsOperand)
+                }
+                _ => return false
+            }
+        }
+        .Borrow | .SingletonView => {
+            return placeHasOnlyStaticProjections(rv.place)
+        }
+        .Len | .Discriminant => {
+            return isTriviallyPureOperand(rv.operand) && placeHasOnlyStaticProjections(rv.place)
+        }
+        .SizeOf | .AlignOf | .OffsetOf | .StaticAddr => return true
+        .Aggregate => {
+            if rv.aggregateKind == .Closure || rv.aggregateKind == .NamedCallable ||
+                rv.aggregateKind == .ForeignCallable {
+                return false
+            }
+            for i in 0..rv.fields.len() {
+                if !isTriviallyPureOperand(rv.fields.at(i)) {
+                    return false
+                }
+            }
+            return true
+        }
+        .Cast => return false
+    }
+    return false
+}
+
+fun rvalueCannotUnwind(rv: MirRvalue) -> Bool {
+    match rv.kind {
+        .Aggregate => {
+            return rv.aggregateKind == .Tuple || rv.aggregateKind == .Array ||
+                rv.aggregateKind == .Struct || rv.aggregateKind == .EnumVariant ||
+                rv.aggregateKind == .DynFatPtr
+        }
+        .Use | .SizeOf | .AlignOf | .OffsetOf | .StaticAddr | .Borrow | .SingletonView | .Len | .Discriminant => {
+            return true
+        }
+        _ => return isTriviallyPureRvalue(rv)
+    }
+    return false
+}
+
+// ============================================================================
+// Pass 4 (P9.2 + P9.4): Constant Prop, Direct Construction, Call Retarget, NRVO
+// ============================================================================
+
+fun findReturnLocal(fnItem: MirFunction) -> MirLocalId {
+    for l in 0..fnItem.locals.len() {
+        if fnItem.locals.at(l).kind == .Return {
+            return l
+        }
+    }
+    return noMirLocal
+}
+
+fun captureRange(hir: HirModule, fnItem: MirFunction) -> (USize, USize) {
+    if fnItem.hirFn == noHirFn || fnItem.hirFn >= hir.functions.len() {
+        return (0, 0)
+    }
+    let hfn = hir.function(fnItem.hirFn)
+    let capCount = hfn.closureCaptureCount
+    if capCount == 0 {
+        return (0, 0)
+    }
+    let start = hfn.params.len() + 1
+    return (start, start + capCount)
+}
+
+fun isClosureCaptureLocal(local: MirLocalId, capStart: USize, capEnd: USize) -> Bool {
+    return capEnd > capStart && local >= capStart && local < capEnd
+}
+
+fun trySubstituteConstOperand(
+    mut op: MirOperand,
+    hasConst: Vec<Bool>,
+    constVals: Vec<HirConstValue>,
+) -> Bool {
+    if (op.kind == .Copy || op.kind == .Move) &&
+        op.place.projections.len() == 0 && op.place.local < hasConst.len() &&
+        hasConst.at(op.place.local) {
+        op.kind = .Constant
+        op.constant = cloneConstValue(constVals.at(op.place.local))
+        op.place.local = noMirLocal
+        return true
+    }
+    return false
+}
+
+fun substituteConstInStmt(
+    mut stmt: MirStmt,
+    hasConst: Vec<Bool>,
+    constVals: Vec<HirConstValue>,
+) -> Bool {
+    if stmt.kind != .Assign {
+        return false
+    }
+    var changed = false
+    match stmt.rvalue.kind {
+        .Use | .Unary | .Cast => {
+            if trySubstituteConstOperand(mut stmt.rvalue.operand, hasConst, constVals) {
+                changed = true
+            }
+        }
+        .Binary => {
+            if trySubstituteConstOperand(mut stmt.rvalue.operand, hasConst, constVals) {
+                changed = true
+            }
+            if trySubstituteConstOperand(mut stmt.rvalue.rhsOperand, hasConst, constVals) {
+                changed = true
+            }
+        }
+        .Aggregate => {
+            let ak = stmt.rvalue.aggregateKind
+            if ak == .Tuple || ak == .Array || ak == .Struct || ak == .EnumVariant {
+                let fCount = stmt.rvalue.fields.len()
+                for fi in 0..fCount {
+                    var fOp = stmt.rvalue.fields.atMut(fi)
+                    if trySubstituteConstOperand(mut fOp, hasConst, constVals) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return changed
+}
+
+/// Propagates single-def scalar constant temporaries into `SwitchInt` discriminants
+/// and pure rvalue operands (never into `Call` args so `emitOperandPointer` is unaffected).
+fun propagateScalarConstTemps(mut fnItem: MirFunction, stats: LocalUseStats) -> Bool {
+    let n = fnItem.locals.len()
+    var hasConst = Vec::<Bool>.withCapacity(n)
+    var constVals = Vec::<HirConstValue>.withCapacity(n)
+    for _ in 0..n {
+        hasConst.push(false)
+        constVals.push(emptyHirConstValue())
+    }
+    var foundAny = false
+    for b in 0..fnItem.blocks.len() {
+        let blk = fnItem.blocks.at(b)
+        for s in 0..blk.statements.len() {
+            let st = blk.statements.at(s)
+            if st.kind == .Assign && st.destination.projections.len() == 0 &&
+                st.destination.local < n && st.rvalue.kind == .Use &&
+                st.rvalue.operand.kind == .Constant {
+                let l = st.destination.local
+                let info = fnItem.locals.at(l)
+                if info.kind == .Temporary && !info.borrowPosition && !info.passByPtr &&
+                    stats.writeCount.at(l) == 1 && stats.bareWriteCount.at(l) == 1 &&
+                    stats.addrTakenCount.at(l) == 0 && stats.dropCount.at(l) == 0 &&
+                    stats.indexLocalCount.at(l) == 0 {
+                    let ck = st.rvalue.operand.constant.kind
+                    if ck == .Bool || ck == .Int || ck == .UInt || ck == .Char {
+                        var cv = cloneConstValue(st.rvalue.operand.constant)
+                        if cv.typeId == noHirType {
+                            cv.typeId = info.typeId
+                        }
+                        if cv.typeId == info.typeId {
+                            let _ = hasConst.replaceAt(l, true)
+                            let _ = constVals.replaceAt(l, move cv)
+                            foundAny = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !foundAny {
+        return false
+    }
+
+    var changed = false
+    for b in 0..fnItem.blocks.len() {
+        let stmtLen = fnItem.blocks.at(b).statements.len()
+        for s in 0..stmtLen {
+            var blkS = fnItem.blocks.atMut(b)
+            var stmt = blkS.statements.atMut(s)
+            if substituteConstInStmt(mut stmt, hasConst, constVals) {
+                changed = true
+            }
+        }
+        if fnItem.blocks.at(b).terminator.kind == .SwitchInt {
+            var blkT = fnItem.blocks.atMut(b)
+            if trySubstituteConstOperand(mut blkT.terminator.discriminant, hasConst, constVals) {
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+/// P9.4 Pattern A + Nested Enum Payload Construction:
+/// 1) `_t = Rvalue; [SetDropFlag...]; dest = Use(Copy|Move(_t))` -> `dest = Rvalue`
+/// 2) `_t = Aggregate(Struct|Tuple|Array|EnumVariant); [SetDropFlag...];
+///     dest = Aggregate(EnumVariant(v), [Copy|Move(_t)])`
+///    -> `dest.(Downcast(v)).Field(0) = Aggregate(...); [SetDropFlag...];
+///        dest = Aggregate(EnumVariant(v), [])`
+fun optimizeSameBlockTempForwarding(
+    hir: HirModule,
+    mut fnItem: MirFunction,
+    stats: LocalUseStats,
+    returnLocal: MirLocalId,
+) -> Bool {
+    var changed = false
+    let fnHasCleanup = blockListHasCleanup(fnItem)
+    for b in 0..fnItem.blocks.len() {
+        let stmtLen = fnItem.blocks.at(b).statements.len()
+        if stmtLen < 2 {
+            continue
+        }
+        var i: USize = 0
+        while i + 1 < stmtLen {
+            let stI = fnItem.blocks.at(b).statements.at(i)
+            if stI.kind != .Assign || stI.destination.projections.len() != 0 {
+                i += 1
+                continue
+            }
+            let tmp = stI.destination.local
+            if !isSingleUseTemp(fnItem, stats, tmp) {
+                i += 1
+                continue
+            }
+            // Scan across pure SetDropFlag statements (and Nop) to find immediate consumer.
+            var j = i + 1
+            while j < stmtLen {
+                let jk = fnItem.blocks.at(b).statements.at(j).kind
+                if jk == .SetDropFlag || jk == .Nop {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if j >= stmtLen {
+                i += 1
+                continue
+            }
+            let stJ = fnItem.blocks.at(b).statements.at(j)
+            if stJ.kind != .Assign {
+                i += 1
+                continue
+            }
+
+            // Case 1: dest = Use(Copy/Move(tmp))
+            if stJ.rvalue.kind == .Use &&
+                (stJ.rvalue.operand.kind == .Copy || stJ.rvalue.operand.kind == .Move) &&
+                stJ.rvalue.operand.place.projections.len() == 0 &&
+                stJ.rvalue.operand.place.local == tmp {
+                let destLocal = stJ.destination.local
+                if destLocal != noMirLocal && destLocal < fnItem.locals.len() && destLocal != tmp {
+                    let destInfo = fnItem.locals.at(destLocal)
+                    let destType = mirPlaceType(fnItem, stJ.destination)
+                    let tmpType = fnItem.locals.at(tmp).typeId
+                    let safeDestProj = placeHasOnlyStaticProjections(stJ.destination)
+                    let safeOrder = !rvalueReferencesLocal(stI.rvalue, destLocal)
+                    let safeUnwind = !fnHasCleanup || rvalueCannotUnwind(stI.rvalue) ||
+                        destLocal == returnLocal || stats.writeCount.at(destLocal) == 1
+                    if !destInfo.borrowPosition && !destInfo.passByPtr &&
+                        destType == tmpType && safeDestProj && safeOrder && safeUnwind {
+                        let newDest = clonePlace(stJ.destination)
+                        fnItem.blocks.atMut(b).statements.atMut(i).destination = move newDest
+                        fnItem.blocks.atMut(b).statements.atMut(j).kind = .Nop
+                        changed = true
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+
+            // Case 2: Nested single-payload EnumVariant direct construction
+            //   tmp = Aggregate(Struct|Tuple|Array|EnumVariant)
+            //   dest = Aggregate(EnumVariant(v), [Copy|Move(tmp)])
+            if stI.rvalue.kind == .Aggregate &&
+                (stI.rvalue.aggregateKind == .Struct || stI.rvalue.aggregateKind == .Tuple ||
+                 stI.rvalue.aggregateKind == .Array || stI.rvalue.aggregateKind == .EnumVariant) &&
+                stJ.rvalue.kind == .Aggregate && stJ.rvalue.aggregateKind == .EnumVariant &&
+                stJ.rvalue.fields.len() == 1 && stJ.destination.projections.len() == 0 {
+                let payloadOp = stJ.rvalue.fields.at(0)
+                if (payloadOp.kind == .Copy || payloadOp.kind == .Move) &&
+                    payloadOp.place.projections.len() == 0 && payloadOp.place.local == tmp {
+                    let destLocal = stJ.destination.local
+                    if destLocal != noMirLocal && destLocal < fnItem.locals.len() && destLocal != tmp {
+                        let destInfo = fnItem.locals.at(destLocal)
+                        let enumType = destInfo.typeId
+                        let variantIdx = stJ.rvalue.variantIndex
+                        let (okEnum, enumDeclId) = isNonPackedSingleFieldEnumVariant(
+                            hir,
+                            enumType,
+                            variantIdx as USize,
+                        )
+                        if okEnum && !destInfo.borrowPosition && !destInfo.passByPtr &&
+                            !rvalueReferencesLocal(stI.rvalue, destLocal) {
+                            let tmpType = fnItem.locals.at(tmp).typeId
+                            var payloadPlace = clonePlace(stJ.destination)
+                            payloadPlace.projections.push(MirProjection {
+                                kind: .Downcast,
+                                fieldIndex: 0,
+                                typeId: enumType,
+                                indexLocal: noMirLocal,
+                                constOffset: 0,
+                                variantDecl: enumDeclId,
+                                variantIndex: variantIdx,
+                            })
+                            payloadPlace.projections.push(MirProjection {
+                                kind: .Field,
+                                fieldIndex: 0,
+                                typeId: tmpType,
+                                indexLocal: noMirLocal,
+                                constOffset: 0,
+                                variantDecl: noHirDecl,
+                                variantIndex: 0,
+                            })
+                            fnItem.blocks.atMut(b).statements.atMut(i).destination = move payloadPlace
+                            fnItem.blocks.atMut(b).statements.atMut(j).rvalue.fields =
+                                Vec::<MirOperand>.withCapacity(0)
+                            changed = true
+                            i = j + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    return changed
+}
+
+fun blockListHasCleanup(fnItem: MirFunction) -> Bool {
+    for b in 0..fnItem.blocks.len() {
+        if fnItem.blocks.at(b).isCleanup || fnItem.blocks.at(b).terminator.hasCleanup {
+            return true
+        }
+    }
+    return false
+}
+
+/// P9.4 Pattern B: Call-to-temp destination retargeting (enables direct `sret` construction).
+///   bbA: Call/IndirectCall/DynamicCall -> _t (next: bbB)
+///   bbB (predCount == 1): [SetDropFlag...]; dest = Use(Copy|Move(_t))
+///   => Call -> dest; delete `dest = Use(_t)`.
+fun optimizeCallResultRetargeting(
+    hir: HirModule,
+    mut fnItem: MirFunction,
+    stats: LocalUseStats,
+    returnLocal: MirLocalId,
+) -> Bool {
+    let blockCount = fnItem.blocks.len()
+    if blockCount < 2 {
+        return false
+    }
+    let predCounts = computePredCounts(fnItem)
+    let (capStart, capEnd) = captureRange(hir, fnItem)
+    var changed = false
+
+    for bbA in 0..blockCount {
+        let term = fnItem.blocks.at(bbA).terminator
+        if term.kind != .Call && term.kind != .IndirectCall && term.kind != .DynamicCall {
+            continue
+        }
+        if term.builtin != .None || !term.hasDestination || term.destination.projections.len() != 0 {
+            continue
+        }
+        let tmp = term.destination.local
+        if !isSingleUseTemp(fnItem, stats, tmp) {
+            continue
+        }
+        let bbB = term.next.target
+        if bbB >= blockCount || bbB == bbA || bbB == fnItem.entryBlock || predCounts.at(bbB) != 1 {
+            continue
+        }
+        let bStmtsLen = fnItem.blocks.at(bbB).statements.len()
+        var j: USize = 0
+        while j < bStmtsLen {
+            let jk = fnItem.blocks.at(bbB).statements.at(j).kind
+            if jk == .SetDropFlag || jk == .Nop {
+                j += 1
+            } else {
+                break
+            }
+        }
+        if j >= bStmtsLen {
+            continue
+        }
+        let stJ = fnItem.blocks.at(bbB).statements.at(j)
+        if stJ.kind != .Assign || stJ.destination.projections.len() != 0 {
+            continue
+        }
+        if stJ.rvalue.kind != .Use ||
+            (stJ.rvalue.operand.kind != .Copy && stJ.rvalue.operand.kind != .Move) ||
+            stJ.rvalue.operand.place.projections.len() != 0 ||
+            stJ.rvalue.operand.place.local != tmp {
+            continue
+        }
+        let destLocal = stJ.destination.local
+        if destLocal == noMirLocal || destLocal >= fnItem.locals.len() || destLocal == tmp {
+            continue
+        }
+        let destInfo = fnItem.locals.at(destLocal)
+        if destInfo.borrowPosition || destInfo.passByPtr ||
+            destInfo.typeId != fnItem.locals.at(tmp).typeId {
+            continue
+        }
+        if terminatorReferencesLocal(term, destLocal) {
+            continue
+        }
+        let canRetarget = if destLocal == returnLocal {
+            stats.readCount.at(destLocal) == 0 && stats.addrTakenCount.at(destLocal) == 0 &&
+                stats.dropCount.at(destLocal) == 0
+        } else {
+            destInfo.kind != .Parameter && !isClosureCaptureLocal(destLocal, capStart, capEnd) &&
+                stats.writeCount.at(destLocal) == 1 && stats.bareWriteCount.at(destLocal) == 1
+        }
+        if !canRetarget {
+            continue
+        }
+        let newDest = clonePlace(stJ.destination)
+        fnItem.blocks.atMut(bbA).terminator.destination = move newDest
+        fnItem.blocks.atMut(bbB).statements.atMut(j).kind = .Nop
+        changed = true
+    }
+    return changed
+}
+
+fun anyReachableSuccessorReferencesLocal(
+    fnItem: MirFunction,
+    startBlock: MirBlockId,
+    targetLocal: MirLocalId,
+) -> Bool {
+    let blockCount = fnItem.blocks.len()
+    var visited = Vec::<Bool>.withCapacity(blockCount)
+    for _ in 0..blockCount {
+        visited.push(false)
+    }
+    var queue = Vec::<MirBlockId>.withCapacity(8)
+    let term0 = fnItem.blocks.at(startBlock).terminator
+    let enqueue = fnItem.blocks.len()
+    let _ = enqueue
+    match term0.kind {
+        .Goto | .Call | .IndirectCall | .DynamicCall | .Drop => {
+            let t = term0.next.target
+            if t < blockCount && !visited.at(t) {
+                let _ = visited.replaceAt(t, true)
+                queue.push(t)
+            }
+        }
+        .SwitchInt => {
+            let ow = term0.otherwise.target
+            if ow < blockCount && !visited.at(ow) {
+                let _ = visited.replaceAt(ow, true)
+                queue.push(ow)
+            }
+            for ti in 0..term0.targets.len() {
+                let t = term0.targets.at(ti).target.target
+                if t < blockCount && !visited.at(t) {
+                    let _ = visited.replaceAt(t, true)
+                    queue.push(t)
+                }
+            }
+        }
+        .AwaitCheck => {
+            let t = term0.next.target
+            if t < blockCount && !visited.at(t) {
+                let _ = visited.replaceAt(t, true)
+                queue.push(t)
+            }
+            let ow = term0.otherwise.target
+            if ow < blockCount && !visited.at(ow) {
+                let _ = visited.replaceAt(ow, true)
+                queue.push(ow)
+            }
+        }
+        .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+    }
+    if term0.hasCleanup {
+        let ct = term0.cleanup.target
+        if ct < blockCount && !visited.at(ct) {
+            let _ = visited.replaceAt(ct, true)
+            queue.push(ct)
+        }
+    }
+    var head: USize = 0
+    while head < queue.len() {
+        let cur = queue.at(head)
+        head += 1
+        if blockReferencesLocal(fnItem.blocks.at(cur), targetLocal) {
+            return true
+        }
+        let term = fnItem.blocks.at(cur).terminator
+        match term.kind {
+            .Goto | .Call | .IndirectCall | .DynamicCall | .Drop => {
+                let t = term.next.target
+                if t < blockCount && !visited.at(t) {
+                    let _ = visited.replaceAt(t, true)
+                    queue.push(t)
+                }
+            }
+            .SwitchInt => {
+                let ow = term.otherwise.target
+                if ow < blockCount && !visited.at(ow) {
+                    let _ = visited.replaceAt(ow, true)
+                    queue.push(ow)
+                }
+                for ti in 0..term.targets.len() {
+                    let t = term.targets.at(ti).target.target
+                    if t < blockCount && !visited.at(t) {
+                        let _ = visited.replaceAt(t, true)
+                        queue.push(t)
+                    }
+                }
+            }
+            .AwaitCheck => {
+                let t = term.next.target
+                if t < blockCount && !visited.at(t) {
+                    let _ = visited.replaceAt(t, true)
+                    queue.push(t)
+                }
+                let ow = term.otherwise.target
+                if ow < blockCount && !visited.at(ow) {
+                    let _ = visited.replaceAt(ow, true)
+                    queue.push(ow)
+                }
+            }
+            .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+        }
+        if term.hasCleanup {
+            let ct = term.cleanup.target
+            if ct < blockCount && !visited.at(ct) {
+                let _ = visited.replaceAt(ct, true)
+                queue.push(ct)
+            }
+        }
+    }
+    return false
+}
+
+/// P9.4 NRVO: coalesces a single returned local `U` (`var out = ...; return move out`)
+/// directly onto `returnLocal` (`%sret` for large aggregates) whenever every write to
+/// `returnLocal` is a bare move/copy from `U`, `returnLocal` is write-only, `U` has no
+/// remaining drop/deinit, and `U` is never referenced after any `_0 = Use(U)`.
+fun optimizeNrvo(
+    hir: HirModule,
+    mut fnItem: MirFunction,
+    stats: LocalUseStats,
+    returnLocal: MirLocalId,
+) -> Bool {
+    if returnLocal == noMirLocal || returnLocal >= fnItem.locals.len() {
+        return false
+    }
+    let retInfo = fnItem.locals.at(returnLocal)
+    if retInfo.borrowPosition || retInfo.passByPtr {
+        return false
+    }
+    if stats.writeCount.at(returnLocal) == 0 ||
+        stats.projectedWriteCount.at(returnLocal) > 0 ||
+        stats.callWriteCount.at(returnLocal) > 0 ||
+        stats.readCount.at(returnLocal) > 0 ||
+        stats.addrTakenCount.at(returnLocal) > 0 ||
+        stats.dropCount.at(returnLocal) > 0 {
+        return false
+    }
+
+    var candidate: MirLocalId = noMirLocal
+    for b in 0..fnItem.blocks.len() {
+        let blk = fnItem.blocks.at(b)
+        for s in 0..blk.statements.len() {
+            let st = blk.statements.at(s)
+            if st.kind == .Assign && st.destination.local == returnLocal {
+                if st.destination.projections.len() != 0 || st.rvalue.kind != .Use {
+                    return false
+                }
+                let op = st.rvalue.operand
+                if (op.kind != .Copy && op.kind != .Move) || op.place.projections.len() != 0 {
+                    return false
+                }
+                let src = op.place.local
+                if src == noMirLocal || src >= fnItem.locals.len() || src == returnLocal {
+                    return false
+                }
+                if candidate == noMirLocal {
+                    candidate = src
+                } else if candidate != src {
+                    return false
+                }
+            }
+        }
+    }
+    if candidate == noMirLocal {
+        return false
+    }
+
+    let (capStart, capEnd) = captureRange(hir, fnItem)
+    let candInfo = fnItem.locals.at(candidate)
+    if (candInfo.kind != .User && candInfo.kind != .Temporary) ||
+        candInfo.borrowPosition || candInfo.passByPtr ||
+        candInfo.typeId != retInfo.typeId ||
+        isClosureCaptureLocal(candidate, capStart, capEnd) ||
+        stats.dropCount.at(candidate) > 0 {
+        return false
+    }
+
+    // Verify candidate is never referenced after any `_0 = Use(candidate)` statement.
+    for b in 0..fnItem.blocks.len() {
+        let blk = fnItem.blocks.at(b)
+        for s in 0..blk.statements.len() {
+            let st = blk.statements.at(s)
+            if st.kind == .Assign && st.destination.local == returnLocal {
+                var k = s + 1
+                while k < blk.statements.len() {
+                    if stmtReferencesLocal(blk.statements.at(k), candidate) {
+                        return false
+                    }
+                    k += 1
+                }
+                if terminatorReferencesLocal(blk.terminator, candidate) {
+                    return false
+                }
+                if anyReachableSuccessorReferencesLocal(fnItem, b, candidate) {
+                    return false
+                }
+            }
+        }
+    }
+
+    // Delete all `_0 = Use(candidate)` statements and rewrite candidate -> returnLocal.
+    for b in 0..fnItem.blocks.len() {
+        let stmtLen = fnItem.blocks.at(b).statements.len()
+        for s in 0..stmtLen {
+            let st = fnItem.blocks.at(b).statements.at(s)
+            if st.kind == .Assign && st.destination.local == returnLocal {
+                fnItem.blocks.atMut(b).statements.atMut(s).kind = .Nop
+            }
+        }
+    }
+    rewriteFunctionLocal(mut fnItem, candidate, returnLocal)
+    return true
+}
+
+/// P9.2: Removes assignments to `.Temporary` locals that have zero reads, zero
+/// address-takes, zero drops, and a trivially pure (infallible) rvalue.
+fun eliminateDeadPureTemps(mut fnItem: MirFunction, stats: LocalUseStats) -> Bool {
+    var changed = false
+    for b in 0..fnItem.blocks.len() {
+        let stmtLen = fnItem.blocks.at(b).statements.len()
+        for s in 0..stmtLen {
+            let st = fnItem.blocks.at(b).statements.at(s)
+            if st.kind != .Assign || st.destination.projections.len() != 0 {
+                continue
+            }
+            let l = st.destination.local
+            if l >= fnItem.locals.len() {
+                continue
+            }
+            let info = fnItem.locals.at(l)
+            if info.kind == .Temporary && !info.borrowPosition && !info.passByPtr &&
+                stats.readCount.at(l) == 0 && stats.addrTakenCount.at(l) == 0 &&
+                stats.dropCount.at(l) == 0 && isTriviallyPureRvalue(st.rvalue) {
+                fnItem.blocks.atMut(b).statements.atMut(s).kind = .Nop
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+// ============================================================================
+// Top-level MIR function & module optimization pipeline
+// ============================================================================
+
+pub fun optimizeMirFunction(hir: HirModule, mut fnItem: MirFunction) {
+    if fnItem.isExtern || fnItem.blocks.len() == 0 {
+        return
+    }
+    if fnItem.isAsync {
+        // Keep async coroutine state-machine blocks and drop flags untouched.
+        let _ = stripNoOpStatementsAndFoldSwitches(mut fnItem)
+        return
+    }
+
+    // 1. Initial cleanup + P9.3 DropFlag staticization & compaction.
+    let _ = stripNoOpStatementsAndFoldSwitches(mut fnItem)
+    let _ = staticizeDropFlags(mut fnItem)
+
+    // 2. P9.2 CFG simplification & RPO compaction.
+    simplifyCfg(mut fnItem)
+
+    // 3. P9.2 + P9.4 dataflow & direct aggregate construction (up to 2 rounds
+    //    for cascading Call -> EnumVariant -> let -> return chains).
+    let returnLocal = findReturnLocal(fnItem)
+    var anyDataflowChanged = false
+    var stats = collectLocalUseStats(fnItem)
+    var round: USize = 0
+    while round < 2 {
+        var changed = false
+        if propagateScalarConstTemps(mut fnItem, stats) {
+            changed = true
+        }
+        if optimizeSameBlockTempForwarding(hir, mut fnItem, stats, returnLocal) {
+            changed = true
+        }
+        if optimizeCallResultRetargeting(hir, mut fnItem, stats, returnLocal) {
+            changed = true
+        }
+        if eliminateDeadPureTemps(mut fnItem, stats) {
+            changed = true
+        }
+        if !changed {
+            break
+        }
+        anyDataflowChanged = true
+        let _ = stripNoOpStatementsAndFoldSwitches(mut fnItem)
+        stats = collectLocalUseStats(fnItem)
+        round += 1
+    }
+
+    // 4. P9.4 NRVO coalescing onto returnLocal (%sret).
+    if optimizeNrvo(hir, mut fnItem, stats, returnLocal) {
+        anyDataflowChanged = true
+        let _ = stripNoOpStatementsAndFoldSwitches(mut fnItem)
+        let statsAfterNrvo = collectLocalUseStats(fnItem)
+        var postNrvoChanged = false
+        if optimizeSameBlockTempForwarding(hir, mut fnItem, statsAfterNrvo, returnLocal) {
+            postNrvoChanged = true
+        }
+        if optimizeCallResultRetargeting(hir, mut fnItem, statsAfterNrvo, returnLocal) {
+            postNrvoChanged = true
+        }
+        if eliminateDeadPureTemps(mut fnItem, statsAfterNrvo) {
+            postNrvoChanged = true
+        }
+        if postNrvoChanged {
+            let _ = stripNoOpStatementsAndFoldSwitches(mut fnItem)
+        }
+    }
+
+    // 5. Final cleanup only if dataflow/NRVO modified the function.
+    if anyDataflowChanged {
+        if fnItem.dropFlags.len() > 0 {
+            let _ = staticizeDropFlags(mut fnItem)
+        }
+        simplifyCfg(mut fnItem)
+    }
+}
+
+pub fun optimizeMirModule(hir: HirModule, mut module: MirModule) {
+    for i in 0..module.functions.len() {
+        var fnItem = module.functions.atMut(i)
+        optimizeMirFunction(hir, mut fnItem)
+    }
+}
+
+// ============================================================================
+// Unit examples
+// ============================================================================
+
+example mirOptFoldsCfgBranchesAndMergesLinearBlocks {
+    let span = zeroSpan(0)
+    let hir = HirModule.new("demo", "demo.main", span)
+    var fnItem = MirFunction.new(noHirFn, span, "cfgFold", "demo.cfgFold")
+    let retLocal = fnItem.addLocal(makeMirLocal(noMirLocal, span, "_0", 0, .Return, .Copy, true))
+    let bb0 = fnItem.addBlock(span, false)
+    let bbTrue = fnItem.addBlock(span, false)
+    let bbFalse = fnItem.addBlock(span, false)
+    let bbJump = fnItem.addBlock(span, false)
+    let bbExit = fnItem.addBlock(span, false)
+
+    // bb0: SwitchInt(const true) -> bbTrue (bbFalse unreachable!)
+    var cTrue = emptyHirConstValue()
+    cTrue.kind = .Bool
+    cTrue.boolValue = true
+    fnItem.blockMut(bb0).terminator.kind = .SwitchInt
+    fnItem.blockMut(bb0).terminator.discriminant = constOperand(span, move cTrue)
+    fnItem.blockMut(bb0).terminator.otherwise = normalEdge(bbFalse)
+    fnItem.blockMut(bb0).terminator.targets.push(MirSwitchTarget { value: 1, target: normalEdge(bbTrue) })
+
+    // bbTrue: _0 = 7; goto bbJump (empty trampoline) -> bbExit (Return)
+    var c7 = emptyHirConstValue()
+    c7.kind = .Int
+    c7.intValue = 7
+    fnItem.blockMut(bbTrue).statements.push(assignStmt(
+        span,
+        localPlace(span, retLocal, .Write),
+        useRvalue(span, constOperand(span, move c7)),
+    ))
+    fnItem.blockMut(bbTrue).terminator = gotoTerminator(span, bbJump)
+    fnItem.blockMut(bbJump).terminator = gotoTerminator(span, bbExit)
+    fnItem.blockMut(bbFalse).terminator = gotoTerminator(span, bbExit)
+    fnItem.blockMut(bbExit).terminator = returnTerminator(span)
+
+    optimizeMirFunction(hir, mut fnItem)
+    // Entire 5-block CFG collapses into 1 single Return block!
+    expect fnItem.entryBlock == 0
+    expect fnItem.blocks.len() == 1
+    expect fnItem.block(0).terminator.kind == .Return
+    expect fnItem.block(0).statements.len() == 1
+}
+
+example mirOptStaticizesDropFlagsAndCompactsDeadFlags {
+    let span = zeroSpan(0)
+    let hir = HirModule.new("demo", "demo.main", span)
+    var fnItem = MirFunction.new(noHirFn, span, "dropOpt", "demo.dropOpt")
+    let localAlways = fnItem.addLocal(makeMirLocal(noMirLocal, span, "a", 0, .User, .Owned, false))
+    let localMoved = fnItem.addLocal(makeMirLocal(noMirLocal, span, "m", 0, .User, .Owned, false))
+    let flagAlways = fnItem.addDropFlag(span, localAlways, true)
+    let flagMoved = fnItem.addDropFlag(span, localMoved, true)
+    fnItem.localMut(localAlways).hasDropFlag = true
+    fnItem.localMut(localAlways).dropFlag = flagAlways
+    fnItem.localMut(localMoved).hasDropFlag = true
+    fnItem.localMut(localMoved).dropFlag = flagMoved
+
+    let bb0 = fnItem.addBlock(span, false)
+    let bb1 = fnItem.addBlock(span, false)
+    let bb2 = fnItem.addBlock(span, false)
+
+    // Clear flagMoved before Drop(localMoved); keep flagAlways set.
+    var clearMoved = makeNopStmt(span)
+    clearMoved.kind = .SetDropFlag
+    clearMoved.dropFlag = flagMoved
+    clearMoved.flagValue = false
+    fnItem.blockMut(bb0).statements.push(move clearMoved)
+    fnItem.blockMut(bb0).terminator.kind = .Drop
+    fnItem.blockMut(bb0).terminator.dropPlace = localPlace(span, localMoved, .Move)
+    fnItem.blockMut(bb0).terminator.hasDropFlag = true
+    fnItem.blockMut(bb0).terminator.dropFlag = flagMoved
+    fnItem.blockMut(bb0).terminator.next = normalEdge(bb1)
+
+    fnItem.blockMut(bb1).terminator.kind = .Drop
+    fnItem.blockMut(bb1).terminator.dropPlace = localPlace(span, localAlways, .Move)
+    fnItem.blockMut(bb1).terminator.hasDropFlag = true
+    fnItem.blockMut(bb1).terminator.dropFlag = flagAlways
+    fnItem.blockMut(bb1).terminator.next = normalEdge(bb2)
+    fnItem.blockMut(bb2).terminator = returnTerminator(span)
+
+    optimizeMirFunction(hir, mut fnItem)
+    // Both drop flags are completely compacted away!
+    expect fnItem.dropFlags.len() == 0
+    // bb0 (dead Drop) collapsed into unconditional Drop(localAlways) -> bb1 (Return).
+    expect fnItem.blocks.len() == 2
+    expect fnItem.block(0).terminator.kind == .Drop
+    expect !fnItem.block(0).terminator.hasDropFlag
+    expect fnItem.block(0).terminator.dropPlace.local == localAlways
+    expect fnItem.block(0).statements.len() == 0
+    expect fnItem.block(1).terminator.kind == .Return
+}
+
+example mirOptDirectAggregateAndNrvoEliminatesCopies {
+    let span = zeroSpan(0)
+    let hir = HirModule.new("demo", "demo.main", span)
+    var fnItem = MirFunction.new(noHirFn, span, "nrvoTest", "demo.nrvoTest")
+    let retLocal = fnItem.addLocal(makeMirLocal(noMirLocal, span, "_0", 0, .Return, .Owned, true))
+    let userOut = fnItem.addLocal(makeMirLocal(noMirLocal, span, "out", 0, .User, .Owned, true))
+    let tempAgg = fnItem.addLocal(makeMirLocal(noMirLocal, span, "_t1", 0, .Temporary, .Owned, true))
+    let bb0 = fnItem.addBlock(span, false)
+
+    // _t1 = Aggregate(Struct, []); out = Move(_t1); _0 = Move(out); return
+    var aggRv = useRvalue(span, constOperand(span, emptyHirConstValue()))
+    aggRv.kind = .Aggregate
+    aggRv.aggregateKind = .Struct
+    aggRv.targetType = 0
+    fnItem.blockMut(bb0).statements.push(assignStmt(
+        span,
+        localPlace(span, tempAgg, .Write),
+        move aggRv,
+    ))
+    fnItem.blockMut(bb0).statements.push(assignStmt(
+        span,
+        localPlace(span, userOut, .Write),
+        useRvalue(span, moveOperand(localPlace(span, tempAgg, .Move))),
+    ))
+    fnItem.blockMut(bb0).statements.push(assignStmt(
+        span,
+        localPlace(span, retLocal, .Write),
+        useRvalue(span, moveOperand(localPlace(span, userOut, .Move))),
+    ))
+    fnItem.blockMut(bb0).terminator = returnTerminator(span)
+
+    optimizeMirFunction(hir, mut fnItem)
+    // Both intermediate copies vanish: Aggregate writes directly into _0 (returnLocal)!
+    expect fnItem.blocks.len() == 1
+    expect fnItem.block(0).statements.len() == 1
+    expect fnItem.block(0).statements.at(0).destination.local == retLocal
+    expect fnItem.block(0).statements.at(0).rvalue.kind == .Aggregate
+}

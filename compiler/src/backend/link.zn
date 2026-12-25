@@ -94,6 +94,110 @@ pub fun resolveRuntimeLibrary(profile: TargetProfile, programPath: Text) -> Stri
     }
     return String.empty()
 }
+pub fun resolveRuntimeBitcode(programPath: Text) -> String {
+    match env.var("ZENO_RUNTIME_BC") {
+        Some(value) => {
+            if value.len() > 0 && exists(value.view()) {
+                return move value
+            }
+        }
+        None => {}
+    }
+    match env.var("ZENO_RUNTIME_LIB") {
+        Some(value) => {
+            if value.len() > 0 {
+                if value.view().endsWith(".bc") && exists(value.view()) {
+                    return move value
+                }
+                if value.view().endsWith(".a") {
+                    var stemBc = String.from(value.view().slice(0, value.len() - 2))
+                    stemBc.push(".bc")
+                    if exists(stemBc.view()) {
+                        return move stemBc
+                    }
+                    let libPath = PathBuf.from(value.view()).normalize()
+                    match libPath.parent() {
+                        Some(dir) => {
+                            let sibling = dir.join("libzeno-runtime.bc")
+                            if exists(sibling.asText()) {
+                                return String.from(sibling.asText())
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    if programPath.len() > 0 {
+        let exePath = PathBuf.from(programPath).normalize()
+        match exePath.parent() {
+            Some(exeDir) => {
+                let c1 = exeDir.join("libzeno-runtime.bc")
+                if exists(c1.asText()) {
+                    return String.from(c1.asText())
+                }
+                let c2 = exeDir.join("../lib/libzeno-runtime.bc").normalize()
+                if exists(c2.asText()) {
+                    return String.from(c2.asText())
+                }
+                let c3 = exeDir.join("../libzeno-runtime.bc").normalize()
+                if exists(c3.asText()) {
+                    return String.from(c3.asText())
+                }
+            }
+            None => {}
+        }
+    }
+    if exists("out/bootstrap/libzeno-runtime.bc") {
+        return String.from("out/bootstrap/libzeno-runtime.bc")
+    }
+    if exists("out/release/libzeno-runtime.bc") {
+        return String.from("out/release/libzeno-runtime.bc")
+    }
+    if exists("out/dev/libzeno-runtime.bc") {
+        return String.from("out/dev/libzeno-runtime.bc")
+    }
+    return String.empty()
+}
+
+pub fun releaseUsesThinLto(release: Bool, triple: Text) -> Bool {
+    return release && !isWindowsTriple(triple)
+}
+
+pub fun resolveRuntimeLibraryForMode(
+    profile: TargetProfile,
+    programPath: Text,
+    release: Bool,
+    triple: Text,
+) -> String {
+    if releaseUsesThinLto(release, triple) {
+        let bc = resolveRuntimeBitcode(programPath)
+        if bc.len() > 0 {
+            return move bc
+        }
+    }
+    return resolveRuntimeLibrary(profile, programPath)
+}
+
+pub fun buildUnitCompileFlags(release: Bool, triple: Text) -> Vec<String> {
+    var flags = Vec::<String>.withCapacity(5)
+    flags.push(if release { String.from("-O3") } else { String.from("-O0") })
+    if releaseUsesThinLto(release, triple) {
+        flags.push(String.from("-flto=thin"))
+    }
+    if isWindowsTriple(triple) {
+        flags.push(String.from("-Wno-override-module"))
+    }
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(clangTargetTriple(triple).view())
+        flags.push(move targetArg)
+    }
+    return move flags
+}
+
 pub fun makeToolchainDiagnostic(message: Text) -> Diagnostic {
     return makeError(.CodegenVerificationFailed, message, "codegen", "toolchain", zeroSpan(0))
 }
@@ -137,6 +241,7 @@ pub fun runToolchain(
     irPath: Text,
     outputPath: Text,
     objectOnly: Bool,
+    bitcodeOnly: Bool,
     release: Bool,
     triple: Text,
     profile: TargetProfile,
@@ -144,19 +249,24 @@ pub fun runToolchain(
     mut diagnostics: Vec<Diagnostic>,
 ) -> ToolchainResult {
     let start = Instant.now()
+    let emitObjectOrBc = objectOnly || bitcodeOnly
+    let thinLto = bitcodeOnly || (!objectOnly && releaseUsesThinLto(release, triple))
     var command = Command.new(clangPath)
     command.arg("-x")
     command.arg("ir")
     command.arg(irPath)
     command.arg("-x")
     command.arg("none")
-    if objectOnly {
+    if emitObjectOrBc {
         command.arg("-c")
     }
     if release {
-        command.arg("-Oz")
+        command.arg("-O3")
     } else {
         command.arg("-O0")
+    }
+    if thinLto {
+        command.arg("-flto=thin")
     }
     if isWindowsTriple(triple) {
         command.arg("-Wno-override-module")
@@ -166,12 +276,15 @@ pub fun runToolchain(
         targetArg.push(clangTargetTriple(triple).view())
         command.arg(targetArg.view())
     }
-    let actualOutput = executableOutputPath(outputPath, triple, objectOnly)
+    let actualOutput = executableOutputPath(outputPath, triple, emitObjectOrBc)
     command.arg("-o")
     command.arg(actualOutput.view())
-    if !objectOnly {
+    if !emitObjectOrBc {
         if runtimePath.len() > 0 {
             command.arg(runtimePath)
+        }
+        if thinLto && triple.contains("linux") {
+            command.arg("-fuse-ld=lld")
         }
         if profile == TargetProfile.Hosted {
             if isWindowsTriple(triple) {
@@ -193,7 +306,7 @@ pub fun runToolchain(
             let elapsedNs = start.elapsed().nanos
             if result.status.code == 0 && result.status.signal.isNone() {
                 if options.explain || options.timings {
-                    if objectOnly {
+                    if emitObjectOrBc {
                         eprintln("zeno toolchain objects=1 links=0")
                     } else {
                         eprintln("zeno toolchain objects=1 links=1")
@@ -203,8 +316,8 @@ pub fun runToolchain(
                     ok: true,
                     objectsCompiled: 1,
                     objectsReused: 0,
-                    compileNs: if objectOnly { elapsedNs } else { 0 },
-                    linkNs: if objectOnly { 0 } else { elapsedNs },
+                    compileNs: if emitObjectOrBc { elapsedNs } else { 0 },
+                    linkNs: if emitObjectOrBc { 0 } else { elapsedNs },
                     cacheBytesRead: 0,
                     cacheBytesWritten: 0,
                 }
@@ -240,8 +353,12 @@ pub fun buildDevLinkArgs(
     actualOutput: Text,
     release: Bool,
 ) -> Vec<String> {
-    var args = Vec::<String>.withCapacity(10)
-    args.push(if release { String.from("-Oz") } else { String.from("-O0") })
+    let thinLto = releaseUsesThinLto(release, triple)
+    var args = Vec::<String>.withCapacity(12)
+    args.push(if release { String.from("-O3") } else { String.from("-O0") })
+    if thinLto {
+        args.push(String.from("-flto=thin"))
+    }
     if isWindowsTriple(triple) {
         args.push(String.from("-Wno-override-module"))
     }
@@ -254,6 +371,9 @@ pub fun buildDevLinkArgs(
     args.push(String.from(actualOutput))
     if runtimePath.len() > 0 {
         args.push(String.from(runtimePath))
+    }
+    if thinLto && triple.contains("linux") {
+        args.push(String.from("-fuse-ld=lld"))
     }
     if profile == TargetProfile.Hosted {
         if isWindowsTriple(triple) {
@@ -484,7 +604,13 @@ pub fun probeUnitCacheKeys(
     idD.updateU64(contentHashes.len() as U64)
     idD.updateField(compilerDig.view())
     idD.updateField(clangDig.view())
-    idD.updateField(if options.release { "-Oz" } else { "-O0" })
+    idD.updateField(if releaseUsesThinLto(options.release, triple) {
+        "-O3-flto-thin"
+    } else if options.release {
+        "-O3"
+    } else {
+        "-O0"
+    })
     if isWindowsTriple(triple) {
         idD.updateField("-Wno-override-module")
     }
@@ -852,15 +978,7 @@ pub fun runToolchainUnits(
         }
     }
     let tempDir = String.from(temp.path())
-    var compileFlags = Vec::<String>.withCapacity(4)
-    var flagIndex: USize = 0
-    while flagIndex < linkArgs.len() {
-        if linkArgs.at(flagIndex).view() == "-o" {
-            break
-        }
-        compileFlags.push(String.from(linkArgs.at(flagIndex).view()))
-        flagIndex += 1
-    }
+    let compileFlags = buildUnitCompileFlags(options.release, triple)
     var workers = options.jobs
     if workers == 0 {
         workers = 8
@@ -1224,16 +1342,7 @@ pub fun compilePackageUnitsToObjectCache(
     }
     let tempDir = String.from(temp.path())
 
-    var compileFlags = Vec::<String>.withCapacity(4)
-    compileFlags.push(if options.release { String.from("-Oz") } else { String.from("-O0") })
-    if isWindowsTriple(triple) {
-        compileFlags.push(String.from("-Wno-override-module"))
-    }
-    if triple.len() > 0 {
-        var targetArg = String.from("--target=")
-        targetArg.push(clangTargetTriple(triple).view())
-        compileFlags.push(move targetArg)
-    }
+    let compileFlags = buildUnitCompileFlags(options.release, triple)
 
     if dirtyIndices.len() == 1 {
         let u = dirtyIndices.at(0)

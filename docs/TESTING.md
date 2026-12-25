@@ -2,14 +2,14 @@
 
 ## 当前测试矩阵
 
-- **日常快速自验证**（[dev_verify.sh](../scripts/dev_verify.sh)）：默认以 `-O0` 单趟构建 `out/dev/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部 46 项内置 `example` 单元测试）；显式 `--release` 时改用 `-Oz` 构建优化产物。
+- **日常快速自验证**（[dev_verify.sh](../scripts/dev_verify.sh)）：默认以 `-O0` 单趟构建 `out/dev/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部内置 `example` 单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物。
 - **运行时 ABI 烟雾测试**（[tests/runtime/run_smoke.sh](../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出预期的 `runtime.<mod>.<name>` 符号，并编译运行烟雾测试（分配器与 panic/OOM、同步与任务、宿主 OS，以及扩展能力：随机数、高精度时钟、内存映射、扩展文件/IO/环境、TLS/读写锁/信号量/屏障、流式进程与信号）。
 - **原生 C 互操作**（[tests/ffi/run_smoke.sh](../tests/ffi/run_smoke.sh)）：用 C 调用 Zeno 导出，也从 Zeno 调回 C，验证指针传递的内联数组布局和窄整数调用约定；双不动点门禁执行此测试。
 - **规格与示例测试**（[scripts/run_spec_tests.py](../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../tests/spec)、五套原生包测试与 [examples](../examples)。规格及示例的数量由脚本按当前源码发现，以当次报告为准。
 - **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler` 当前以内置白盒 `example` 为主；`lib/zeno/std/tests/test.zn` 是 `std.test` 框架自身的黑盒测试。
 - **跨平台 CI**（[.github/workflows/ci.yml](../.github/workflows/ci.yml)）：`ubuntu-24.04` 安装 LLVM 23（`clang-23`），从 GitHub Release `bootstrap-seed` 下载 Linux 种子（尚未发布二进制种子时回退到该 Release 的 Linux 引导 IR 现场编译），执行完整双不动点与全量回归，并把刷新后的 Linux/Windows GNU 种子回传到该 Release 供后续流水线与本地新机器复用；`windows-latest`（MSYS2/MinGW-w64）原生重建运行时与编译器、运行编译器自测、全量规格/包测试/示例与 Windows 运行时符号+烟雾测试。
 
-- **双不动点门禁**（[verify_bootstrap.sh](../scripts/verify_bootstrap.sh)）：默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-Oz` 构建并发布优化产物或种子。复验运行时与编译器的 LLVM IR 字节一致、零 C++ 动态库依赖、运行时 ABI、[C ABI 烟雾测试](../tests/ffi/run_smoke.sh)、编译器自测与[真实构建及增量回归](../scripts/test_build_pipeline.py)。完整门禁还要求两代编译器分别通过全量规格、包测试与示例，并比较规格诊断的字节一致性。通过后发布 `out/bootstrap/zeno` 与 `out/bootstrap/libzeno-runtime.a`。
+- **双不动点门禁**（[verify_bootstrap.sh](../scripts/verify_bootstrap.sh)）：默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。复验运行时与编译器的 LLVM IR 字节一致、零 C++ 动态库依赖、运行时 ABI、[C ABI 烟雾测试](../tests/ffi/run_smoke.sh)、编译器自测与[真实构建及增量回归](../scripts/test_build_pipeline.py)。通过后发布 `out/bootstrap/zeno`、`out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。
 
 ## 单元测试框架
 

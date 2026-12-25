@@ -18,8 +18,9 @@
 #   最终发布无后缀产物：
 #     out/bootstrap/zeno
 #     out/bootstrap/libzeno-runtime.a
+#     out/bootstrap/libzeno-runtime.bc
 #
-# 默认使用 -O0 构建以加快本地验证；只有显式 --release 时才使用 -Oz 构建并发布优化产物。
+# 默认使用 -O0 构建以加快本地验证；只有显式 --release 时才使用 -O3 + ThinLTO 构建并发布优化产物。
 # 用法：
 #   scripts/verify_bootstrap.sh [--seed PATH] [--seed-runtime PATH]
 #                               [--compiler DIR] [--runtime DIR] [--out DIR] [--skip-spec]
@@ -93,8 +94,8 @@ usage() {
   --jobs N             规格与回归并发数（默认 min(8, CPU 核数)，亦可用 ZENO_SPEC_JOBS 覆盖）
   --skip-spec          只执行双不动点、零 C++ 校验、运行时测试与编译器自测，跳过 tests/spec 回归
   --compare-spec       在双不动点基础上额外用 zeno3 再跑一遍全量 tests/spec 并做跨代 JSON 字节差分
-  --release            全部阶段使用 --release (-Oz) 构建，用于发布优化产物或种子（默认 -O0）
-  --install-seed       验收通过后将无后缀 zeno 与 libzeno-runtime.a 安装到 ~/.zeno/bootstrap/
+  --release            全部阶段使用 --release (-O3 + ThinLTO) 构建，用于发布优化产物或种子（默认 -O0）
+  --install-seed       验收通过后将无后缀 zeno、libzeno-runtime.a 与 libzeno-runtime.bc 安装到 ~/.zeno/bootstrap/
   -h, --help           显示本帮助
 
 退出码: 0 通过；1 构建/不动点/测试失败；2 参数或前置条件缺失。
@@ -320,39 +321,52 @@ RT1_OBJ="$STAGES_PATH/runtime1.o"
 RT2_OBJ="$STAGES_PATH/runtime2.o"
 RT1_LIB="$STAGES_PATH/libzeno-runtime1.a"
 RT2_LIB="$STAGES_PATH/libzeno-runtime2.a"
+RT1_BC="$STAGES_PATH/libzeno-runtime1.bc"
+RT2_BC="$STAGES_PATH/libzeno-runtime2.bc"
 COMP2_LL="$STAGES_PATH/compiler2.ll"
 COMP3_LL="$STAGES_PATH/compiler3.ll"
 FINAL_BIN="$OUT_PATH/zeno"
 FINAL_RT="$OUT_PATH/libzeno-runtime.a"
+FINAL_RT_BC="$OUT_PATH/libzeno-runtime.bc"
 
 MODE_ARGS=()
 MODE_LABEL="dev (-O0)"
 CLANG_OPT="-O0"
 if [[ "$RELEASE_MODE" -eq 1 ]]; then
     MODE_ARGS=(--release)
-    MODE_LABEL="release (-Oz)"
-    CLANG_OPT="-Oz"
+    MODE_LABEL="release (-O3 + ThinLTO)"
+    CLANG_OPT="-O3"
 fi
 
 LINK_LIBS=(-pthread)
+LTO_LINK_ARGS=()
 if [[ "$(uname -s)" == Linux ]]; then
     LINK_LIBS+=(-ldl -lm)
+    LTO_LINK_ARGS=(-fuse-ld=lld)
 fi
 
 compile_ir_to_archive() {
     local ir_path="$1"
     local obj_path="$2"
     local lib_path="$3"
+    local bc_path="$4"
     "$CLANG_BIN" -Wno-override-module -x ir "$ir_path" -c "$CLANG_OPT" -o "$obj_path"
     rm -f "$lib_path"
     ar rcs "$lib_path" "$obj_path"
+    "$CLANG_BIN" -Wno-override-module -x ir "$ir_path" -c -O3 -flto=thin -o "$bc_path"
 }
 
 compile_ir_to_bin() {
     local ir_path="$1"
     local rt_lib="$2"
-    local out_bin="$3"
-    "$CLANG_BIN" -Wno-override-module -x ir "$ir_path" -x none "$CLANG_OPT" -o "$out_bin" "$rt_lib" "${LINK_LIBS[@]}"
+    local rt_bc="$3"
+    local out_bin="$4"
+    if [[ "$RELEASE_MODE" -eq 1 ]]; then
+        "$CLANG_BIN" -Wno-override-module -x ir "$ir_path" -x none -O3 -flto=thin \
+            ${LTO_LINK_ARGS[@]+"${LTO_LINK_ARGS[@]}"} -o "$out_bin" "$rt_bc" "${LINK_LIBS[@]}"
+    else
+        "$CLANG_BIN" -Wno-override-module -x ir "$ir_path" -x none "$CLANG_OPT" -o "$out_bin" "$rt_lib" "${LINK_LIBS[@]}"
+    fi
 }
 
 echo "Zeno 零 C++ 双不动点自举验证"
@@ -383,11 +397,11 @@ BOOT_T1="$SECONDS"
 # 2. zeno1 -> runtime1.ll -> libzeno-runtime1.a (单趟发射 IR，直接 clang 编归档)
 # zeno1 由外部旧种子构建并链接旧 seed-runtime，这里固定 --jobs 1 避免旧运行时/旧代码生成影响第一代自举，
 # 同时与第 4/5 步 zeno2 默认并行模式做跨并发字节级不动点比对。
-echo "==> [2/6] zeno1 编译纯 Zeno 运行时 $RUNTIME_ARG -> runtime1.ll + libzeno-runtime1.a"
+echo "==> [2/6] zeno1 编译纯 Zeno 运行时 $RUNTIME_ARG -> runtime1.ll + libzeno-runtime1.a + libzeno-runtime1.bc"
 (
     cd "$ROOT"
     "$ZENO1_BIN" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$RT1_LL"
-    compile_ir_to_archive "$RT1_LL" "$RT1_OBJ" "$RT1_LIB"
+    compile_ir_to_archive "$RT1_LL" "$RT1_OBJ" "$RT1_LIB" "$RT1_BC"
 )
 BOOT_T2="$SECONDS"
 
@@ -396,16 +410,16 @@ echo "==> [3/6] zeno1 链接纯 Zeno 运行时编译 $COMPILER_ARG -> compiler2.
 (
     cd "$ROOT"
     ZENO_RUNTIME_LIB="$RT1_LIB" "$ZENO1_BIN" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP2_LL"
-    compile_ir_to_bin "$COMP2_LL" "$RT1_LIB" "$ZENO2_BIN"
+    compile_ir_to_bin "$COMP2_LL" "$RT1_LIB" "$RT1_BC" "$ZENO2_BIN"
 )
 BOOT_T3="$SECONDS"
 
-# 4. zeno2 -> runtime2.ll -> 立即校验运行时不动点 -> libzeno-runtime2.a
-echo "==> [4/6] zeno2 复编纯 Zeno 运行时 $RUNTIME_ARG -> runtime2.ll + libzeno-runtime2.a"
+# 4. zeno2 -> runtime2.ll -> 立即校验运行时不动点 -> libzeno-runtime2.a + libzeno-runtime2.bc
+echo "==> [4/6] zeno2 复编纯 Zeno 运行时 $RUNTIME_ARG -> runtime2.ll + libzeno-runtime2.a + libzeno-runtime2.bc"
 (
     cd "$ROOT"
     "$ZENO2_BIN" build "$RUNTIME_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$RT2_LL"
-    compile_ir_to_archive "$RT2_LL" "$RT2_OBJ" "$RT2_LIB"
+    compile_ir_to_archive "$RT2_LL" "$RT2_OBJ" "$RT2_LIB" "$RT2_BC"
 )
 RT1_SHA="$(sha256_file "$RT1_LL")"
 RT2_SHA="$(sha256_file "$RT2_LL")"
@@ -424,7 +438,7 @@ echo "==> [5/6] zeno2 链接纯 Zeno 运行时复编 $COMPILER_ARG -> compiler3.
 (
     cd "$ROOT"
     ZENO_RUNTIME_LIB="$RT2_LIB" "$ZENO2_BIN" build "$COMPILER_ARG" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --emit llvm-ir -o "$COMP3_LL"
-    compile_ir_to_bin "$COMP3_LL" "$RT2_LIB" "$ZENO3_BIN"
+    compile_ir_to_bin "$COMP3_LL" "$RT2_LIB" "$RT2_BC" "$ZENO3_BIN"
 )
 COMP2_SHA="$(sha256_file "$COMP2_LL")"
 COMP3_SHA="$(sha256_file "$COMP3_LL")"
@@ -485,9 +499,12 @@ publish_final_artifacts() {
     mv "$FINAL_BIN.tmp" "$FINAL_BIN"
     cp "$RT2_LIB" "$FINAL_RT.tmp"
     mv "$FINAL_RT.tmp" "$FINAL_RT"
+    cp "$RT2_BC" "$FINAL_RT_BC.tmp"
+    mv "$FINAL_RT_BC.tmp" "$FINAL_RT_BC"
     echo "PASS: 已发布成品产物:"
     echo "  $FINAL_BIN"
     echo "  $FINAL_RT"
+    echo "  $FINAL_RT_BC"
 }
 
 install_bootstrap_seed() {
@@ -501,7 +518,9 @@ install_bootstrap_seed() {
     mv "$seed_dir/zeno.tmp" "$seed_dir/zeno"
     cp "$FINAL_RT" "$seed_dir/libzeno-runtime.a.tmp"
     mv "$seed_dir/libzeno-runtime.a.tmp" "$seed_dir/libzeno-runtime.a"
-    echo "PASS: 已固化种子到 $seed_dir/zeno 与 $seed_dir/libzeno-runtime.a"
+    cp "$FINAL_RT_BC" "$seed_dir/libzeno-runtime.bc.tmp"
+    mv "$seed_dir/libzeno-runtime.bc.tmp" "$seed_dir/libzeno-runtime.bc"
+    echo "PASS: 已固化种子到 $seed_dir/{zeno,libzeno-runtime.a,libzeno-runtime.bc}"
 }
 
 print_bootstrap_timings() {

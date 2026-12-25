@@ -5,7 +5,10 @@
 use zeno.backend.codegenUnits.codegenUnitForHirFn
 use zeno.backend.layoutAbi.AbiParamMode
 use zeno.hir.{HirAccessMode, HirFnId, HirTypeId, noHirFn, noHirType}
-use zeno.llvm.state.{EmittedFunctionState, LlvmEmitter, llvmGlobalRef, noParamIndex}
+use zeno.llvm.state.{
+    EmittedFunctionState, LlvmEmitter, emptyEmittedFunctionState, llvmGlobalRef, noParamIndex,
+    ssaNone, ssaParam,
+}
 use zeno.mir.{
     MirBlockId, MirFnId, MirFunction, MirLocalId, MirLocalKind, MirOperandKind, MirTerminatorKind,
     noMirBlock, noMirFn, noMirLocal,
@@ -539,17 +542,16 @@ impl LlvmEmitter {
             retText = String.from("ptr")
         }
 
-        self.state = EmittedFunctionState {
-            mirFnId: mirFnId,
-            hirFnId: mirFn.hirFn,
-            returnLocal: returnLocal,
-            returnType: returnType,
-            currentBlock: mirFn.entryBlock,
-            paramIndices: Vec::<USize>.withCapacity(mirFn.locals.len()),
-            pointerParams: Vec::<Bool>.withCapacity(mirFn.locals.len()),
-            returnsPtr: returnsPtr,
-            returnsSret: returnsSret,
-        }
+        self.state = emptyEmittedFunctionState()
+        self.state.mirFnId = mirFnId
+        self.state.hirFnId = mirFn.hirFn
+        self.state.returnLocal = returnLocal
+        self.state.returnType = returnType
+        self.state.currentBlock = mirFn.entryBlock
+        self.state.paramIndices = Vec::<USize>.withCapacity(mirFn.locals.len())
+        self.state.pointerParams = Vec::<Bool>.withCapacity(mirFn.locals.len())
+        self.state.returnsPtr = returnsPtr
+        self.state.returnsSret = returnsSret
         for i in 0..mirFn.locals.len() {
             self.state.paramIndices.push(noParamIndex)
             self.state.pointerParams.push(false)
@@ -641,9 +643,10 @@ impl LlvmEmitter {
             self.functionOut.push("  ret void\n}}\n\n")
             return
         }
-        self.functionOut.push("bb")
-        self.functionOut.pushFormat(entryId)
-        self.functionOut.push(":\n")
+        self.setupFunctionSsa(mirFnId, returnLocal, returnsSret, isAsync, directC)
+        var entryLabel = String.from("bb")
+        entryLabel.pushFormat(entryId)
+        self.emitLabel(entryLabel.view())
 
         for i in 0..mirFn.locals.len() {
             let local = mirFn.locals.at(i)
@@ -651,6 +654,12 @@ impl LlvmEmitter {
                 continue
             }
             if returnsSret && local.id == returnLocal {
+                continue
+            }
+            if i < self.state.unusedLocals.len() && self.state.unusedLocals.at(i) {
+                continue
+            }
+            if self.localSsaKind(local.id) != ssaNone {
                 continue
             }
             if local.borrowPosition {
@@ -697,14 +706,22 @@ impl LlvmEmitter {
             let local = mirFn.locals.at(i)
             if local.kind == MirLocalKind.Parameter {
                 if !self.localPointerParam(local.id) {
-                    let ty = self.typeString(local.typeId)
-                    var line = String.from("  store ")
-                    line.push(ty.view())
-                    line.push(" %arg")
-                    line.pushFormat(argIndex)
-                    line.push(", ptr %local.")
-                    line.pushFormat(local.id)
-                    self.emitLine(line.view())
+                    if i < self.state.unusedLocals.len() && self.state.unusedLocals.at(i) {
+                        // Unused direct parameter: no stack slot needed.
+                    } else if self.localSsaKind(local.id) == ssaParam {
+                        var argTok = String.from("%arg")
+                        argTok.pushFormat(argIndex)
+                        let _ = self.state.ssaValues.replaceAt(local.id, move argTok)
+                    } else if self.localSsaKind(local.id) == ssaNone {
+                        let ty = self.typeString(local.typeId)
+                        var line = String.from("  store ")
+                        line.push(ty.view())
+                        line.push(" %arg")
+                        line.pushFormat(argIndex)
+                        line.push(", ptr %local.")
+                        line.pushFormat(local.id)
+                        self.emitLine(line.view())
+                    }
                 }
                 argIndex += 1
             }
@@ -793,14 +810,62 @@ impl LlvmEmitter {
         let block = mirFn.blocks.at(blockId)
         self.state.currentBlock = blockId
         if !entryAlreadyOpened {
-            self.functionOut.push("bb")
-            self.functionOut.pushFormat(blockId)
-            self.functionOut.push(":\n")
+            var bbLabel = String.from("bb")
+            bbLabel.pushFormat(blockId)
+            self.emitLabel(bbLabel.view())
+        }
+        if blockId < self.state.blockPhiLocals.len() {
+            let phiCount = self.state.blockPhiLocals.at(blockId).len()
+            for pi in 0..phiCount {
+                let phiLocal = self.state.blockPhiLocals.at(blockId).at(pi)
+                let inCount = self.state.phiIncomingBlocks.at(phiLocal).len()
+                if inCount > 0 {
+                    let localInfo = mirFn.locals.at(phiLocal)
+                    let phiTy = if localInfo.borrowPosition {
+                        String.from("ptr")
+                    } else {
+                        self.typeString(localInfo.typeId)
+                    }
+                    var phiName = String.from("%ssa.phi.")
+                    phiName.pushFormat(phiLocal)
+                    var line = String.from("  ")
+                    line.push(phiName.view())
+                    line.push(" = phi ")
+                    line.push(phiTy.view())
+                    line.push(" ")
+                    for ii in 0..inCount {
+                        if ii > 0 {
+                            line.push(", ")
+                        }
+                        let predBlk = self.state.phiIncomingBlocks.at(phiLocal).at(ii)
+                        let predVal = self.state.phiIncomingVals.at(phiLocal).at(ii).view()
+                        line.push("[ ")
+                        line.push(predVal)
+                        line.push(", %")
+                        if predBlk < self.state.blockExitLabels.len() &&
+                            self.state.blockExitLabels.at(predBlk).len() > 0 {
+                            line.push(self.state.blockExitLabels.at(predBlk).view())
+                        } else {
+                            line.push("bb")
+                            line.pushFormat(predBlk)
+                        }
+                        line.push(" ]")
+                    }
+                    self.emitLine(line.view())
+                    let _ = self.state.ssaValues.replaceAt(phiLocal, move phiName)
+                }
+            }
         }
         for s in 0..block.statements.len() {
             self.emitStatement(block.statements.at(s))
         }
         self.emitTerminator(block.terminator, blockId)
+        if blockId < self.state.blockExitLabels.len() {
+            let _ = self.state.blockExitLabels.replaceAt(
+                blockId,
+                String.from(self.state.currentLlvmLabel.view()),
+            )
+        }
         self.functionOut.push("\n")
     }
 

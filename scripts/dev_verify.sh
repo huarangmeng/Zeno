@@ -92,7 +92,7 @@ usage() {
                        ~/.zeno/bootstrap/zeno、out/release/zeno）
   --seed-runtime PATH  种子链接用运行时静态库（未指定时自动探测 libzeno-runtime.a）
   --check-only         L0：只用种子执行 `check compiler`，不生成二进制
-  --release            以 --release (-Oz) 构建 out/dev/zeno（默认 -O0 更快）
+  --release            以 --release (-O3 + ThinLTO) 构建 out/dev/zeno（默认 -O0 更快）
   --self-check         强制执行新编译器反向 `check compiler`（无 --test/--spec 时默认开启）
   --self-test          强制执行新编译器 `test compiler`（无 --test/--spec 时默认开启）
   --self-build         让新编译器自编译发射一次 `out/dev/self.ll`，快速验证 codegen 路径
@@ -308,7 +308,8 @@ ACTIVE_RT="$SEED_RUNTIME"
 if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     mkdir -p "$ROOT/$(dirname "$OUT_RT")"
     OUT_RT_OBJ="${OUT_RT%.a}.o"
-    echo "==> 重编纯 Zeno 运行时 $RUNTIME_ARG -> $OUT_RT"
+    OUT_RT_BC="${OUT_RT%.a}.bc"
+    echo "==> 重编纯 Zeno 运行时 $RUNTIME_ARG -> $OUT_RT + $OUT_RT_BC"
     (
         cd "$ROOT"
         RUNTIME_BUILD_ARGS=("build" "$RUNTIME_ARG")
@@ -319,6 +320,7 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
         "$ROOT/$OUT_BIN" "${RUNTIME_BUILD_ARGS[@]}"
         rm -f "$OUT_RT"
         ar rcs "$OUT_RT" "$OUT_RT_OBJ"
+        "$ROOT/$OUT_BIN" build "$RUNTIME_ARG" --release --emit bc -o "$OUT_RT_BC"
     )
     ACTIVE_RT="$ROOT/$OUT_RT"
     bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT"

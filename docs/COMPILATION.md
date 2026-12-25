@@ -6,10 +6,10 @@
 | --- | --- | --- |
 | `zeno check` | 解析、名字解析、类型和契约检查、访问与必要的控制流验证，比对 `Zeno.api` | 摘要与诊断，无目标代码或链接 |
 | `zeno build` | Dev 模式按需生成变更单元、复用不变对象、必要时链接 | `out/dev/` 下的最终产物 |
-| `zeno build --release` | 使用 clang `-Oz` 优化可达代码、消除不可达项、检查目标 ABI | `out/release/` 下的最终产物 |
+| `zeno build --release` | 使用 clang `-O3` + ThinLTO（macOS/Linux 并行多单元 + 链接 `libzeno-runtime.bc`）优化可达代码、跨包内联 `std -> runtime`、检查目标 ABI | `out/release/` 下的最终产物 |
 | `zeno test --affected` | 计算测试与示例的受影响闭包，独立构建测试入口 | 测试结果，不混入生产对象 |
 
-命令为前端与驱动的接口约定。Dev 优先低延迟生成代码，限制内联和重复特化，默认关闭全程序优化。Release 使用 LLVM `-Oz` 做优化，跨模块优化必须能解释构建代价。两种模式共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
+命令为前端与驱动的接口约定。Dev 优先低延迟生成代码（`-O0` + `libzeno-runtime.a`），保持 `std -> runtime` 清晰隔离与极速增量缓存。Release 使用 LLVM `-O3` 并在 macOS/Linux 启用 ThinLTO（`-flto=thin`）与运行时 LLVM Bitcode（`libzeno-runtime.bc`），跨包自动内联消除 `std -> runtime` 薄 C ABI 包装层，同时按 8–32 个平行 ThinLTO 单元并行加速链接期代码生成。两种模式共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
 
 ## 按读取关系失效
 
@@ -137,7 +137,7 @@ lib/zeno/{core,runtime,alloc,std}/build/   # 内建库各包独立编译产物�
 ```
 
 - **包级独立编译、包内连续增量与多单元对象复用（`packageArtifactTypes.zn` + `cache/packageArtifact.zn` + `driver/packageBuild.zn`）**：
-  - 按严格无环包拓扑序自底向上独立编译闭合上游包（`core` → `runtime` → `alloc`/`std` → 本地/三方依赖包 → 根应用）。每个包产出二进制 `PackageArtifact`（与人工审阅的 `Zeno.api` 独立维护）；其中 `runtime` 是预编译接口包，从 runtime 接口 HIR 固化公开声明与效果上界但不产 `.zobj`，`std` 通过常规 `use runtime.*` 调用，后端从 runtime 接口 HIR 生成 LLVM `declare`，最终链接仍由预构建 `libzeno-runtime.a` 提供符号。`PackageArtifact` 包含 8 个逻辑分节：`PublicInterface`、`TypeMetadata`（无 Arena 下标 `ModuleSummary`）、`LayoutMetadata`（目标固定尺寸/对齐/布局摘要）、`EffectSummary`（已验证函数推导效果与预编译实例）、`GenericTemplates`（按需泛型/常量模板索引）、`ImplIndex`（含析构与虚表符号）、`ObjectManifest`（全部单元 `.zobj` 键与定义符号清单）与 `DependencyFingerprint`（直接上游 `interfaceFingerprint`）。
+  - 按严格无环包拓扑序自底向上独立编译闭合上游包（`core` → `runtime` → `alloc`/`std` → 本地/三方依赖包 → 根应用）。每个包产出二进制 `PackageArtifact`（与人工审阅的 `Zeno.api` 独立维护）；其中 `runtime` 是预编译接口包，从 runtime 接口 HIR 固化公开声明与效果上界但不产 `.zobj`，`std` 通过常规 `use runtime.*` 调用，后端从 runtime 接口 HIR 生成 LLVM `declare`，Dev 模式链接预构建 `libzeno-runtime.a`，Release ThinLTO 模式自动优先链接预构建 `libzeno-runtime.bc` 以实现跨包内联。`PackageArtifact` 包含 8 个逻辑分节：`PublicInterface`、`TypeMetadata`（无 Arena 下标 `ModuleSummary`）、`LayoutMetadata`（目标固定尺寸/对齐/布局摘要）、`EffectSummary`（已验证函数推导效果与预编译实例）、`GenericTemplates`（按需泛型/常量模板索引）、`ImplIndex`（含析构与虚表符号）、`ObjectManifest`（全部单元 `.zobj` 键与定义符号清单）与 `DependencyFingerprint`（直接上游 `interfaceFingerprint`）。
   - **包内连续多编辑增量与大包多单元 `.zobj` 拆分**：每个上游包在其自身缓存目录（`<pkg>/build/` 或回退/查询包目录）内持久化独立的 `file-index/`、`module-summaries/`、`query-index/`、`query-data/` 与 `dependency-index/`，每次修改都在上次分片的基础上按脏分片增量更新（`zeno check` 与 `zeno build` 均生效）。在 Dev 模式下（`jobs != 1`），具体非泛型函数数 `>= 128` 的上游包自动按规模划分为 `8 / 16 / 32 / 64 / 128` 个逻辑代码生成单元（与 `--jobs` 并发工作线程解耦，采用模块优先五层稳定分组；闭包去掉 `::closure#<n>` 段但保留 `<...>` 泛型后缀以保证与外层函数/单态实例落入同一单元），通过 `planDevCodegenUnits` + `materializeDirtyDevUnits` + `compilePackageUnitsToObjectCache` 仅对脏单元按需物化、生成 IR 并行编译 `.zobj`，其余干净单元零物化、零 `clang` 直接复用；单次编辑 1 个私有函数时仅重查 1 个函数并重编 1 个 `.zobj` 单元。
   - 下游包消费上游普通跨包调用时直接注入接口、布局与闭包包效果不动点，跳过上游源码读取、词法/语法分析与函数体检查；泛型实例化、非常量字面值求值与跨包内联按需解析对应模板文件。独立包产物中的非泛型函数/static/vtable 以 `hidden` 发射，单态化泛型实例/泛型 shim/闭包与异步 `.ctor` 以 `weak_odr hidden` 发射，确保兄弟包各自实例化同一泛型时链接期无重复符号冲突。
   - 每个包的 `checkKey` 仅依赖自身源码与直接上游的 `interfaceFingerprint`（排除上游私有非泛型函数体与对象键）。当上游依赖包仅修改私有实现且对外接口/布局/效果/泛型模板稳定时，仅增量重编该包受影响单元 `.zobj`，下游依赖包直接命中 `PackageArtifact`，根应用 `functions_checked = 0` 且 `objects_compiled = 0`，直接重链生成新二进制。
@@ -162,4 +162,10 @@ lib/zeno/{core,runtime,alloc,std}/build/   # 内建库各包独立编译产物�
   - **按工作量估算与历史耗时调度 CGU（P8.2，`backend/cguCost.zn` + `emitLlvm.zn`）**：基于各脏单元的 MIR 指令数、基本块数、聚合操作、Drop 清理边与泛型实例密度估算编译工作量，并结合 `<buildRoot>/stats/cgu-costs.txt` 中上次实测的单元编译微秒数降序排程，优先启动最重单元以消除长尾；CGU 稳定身份与最终链接序（`unit0.o..unitN-1.o`）完全保持不变。
   - **包级流水线并行（P8.3，`driver/packageBuild.zn`）**：上游依赖包按拓扑分层（`computePackageLevels`），同层无依赖的兄弟包在共享调度器上并行构建；每个上游包拆分为 `InterfaceReady`（前端解析、语义检查、布局/效果元数据与对象键就绪后立即解锁下游包）与 `ObjectReady`（后台并行执行 MIR/LLVM/Clang 对象编译、查询索引提交与 `PackageArtifact` 落盘，与下游包及根包前端编译重叠，仅在最终链接前统一汇合，并通过 `zeno timing package-objects-wait` 报告汇合等待时间）。
   - **函数级并行语义检查（P8.4，`sema/parallelCheck.zn` + `hir.zn` + `sema/state.zn` + `alloc/src/shared.zn`）**：当待检函数数达到阈值且 `--jobs > 1` 时，先并行懒解析所需未解析模块并前置降级常量，随后零拷贝冻结 `ResolvedPackage`、`ImmutableHirBase` 与 `ImmutableSemaBase` 到只读 `Shared`（绝不复制完整 `SemaState`、绝不对 HIR Arena 加全局锁）；工作线程通过 `AtomicUsize` 游标按体量降序动态窃取待检函数并在每函数轻量局部增量槽中独立检查，结束后经 `Shared.tryUnwrap` O(1) 零拷贝归还主表并严格按原声明 / `DefId` 顺序重映射合并类型、表达式、体、模式、闭包、单态队列与诊断，确保 `--jobs 1` 与 `--jobs N` 产出位级完全一致的 LLVM IR。
+- **MIR 优化、近 SSA LLVM IR 发射与 Release `-O3` ThinLTO（P9）**：
+  - **DropFlag 静态化（P9.3，`lowerMir/dropFlow.zn` + `lowerMir/opt.zn`）**：`DropFlowAnalysis` 在同一次批量 BitSet 不动点中同时计算 `mayBeSet`（并集）与 `mustBeSet`（交集）；不可达/已移动（`!mayBeSet`）的 `.Drop` 改写为 `.Goto`，必初始化且无 unwind 边（`mustBeSet && !hasCleanup`）的 `.Drop` 去标志化为无条件析构，最后压缩移除全部死 `MirDropFlag` 及其 `SetDropFlag` 语句（编译器自身 drop 栈槽减少 ~98%）。
+  - **MIR CFG 简化与清理（P9.2，`lowerMir/opt.zn`）**：折叠常量/退化 `SwitchInt`、剥离 `Nop`/`StorageLive`/`StorageDead`、折叠空 `Goto` 跳转链、执行确定性逆后序（RPO）可达块压缩（保证 `entryBlock == 0` 且支配者严格先于被支配块）、合并单一前驱/后继线性块、传播单定义标量常量临时变量并消除无副作用死临时赋值。
+  - **大型聚合值直接就地构造与块拷贝（P9.4，`lowerMir/opt.zn` + `llvm/{operands,statements,terminators}.zn` + `backend/layoutAbi.zn`）**：支持同块单用临时值转发至最终目标、单用 `Call` 返回值直接重定向目标（直接命中 `sret`）、单字段非 packed 枚举载荷（如 `Ok(BigStruct)`/`Some(BigStruct)`）经 `Downcast + Field(0)` 直写载荷区并仅补写 tag、以及无别名 NRVO 直接合并至 `returnLocal`/`%sret`；超过 32 字节的聚合复制/移动清零统一发射 `llvm.memcpy`/`llvm.memmove` 与 `llvm.memset`，避免 SelectionDAG 将大聚合拆成数千条逐字节 `store` 导致 `-O3` 编译退化。
+  - **标量与借用指针直接 SSA 发射（P9.1，`llvm/ssa.zn` + `llvm/{state,functions,operands,statements,terminators}.zn`）**：仅对寄存器宽度的 Copy 标量（`i1..i128`/`float`/`double`/`ptr`/`{ ptr, i64 }`）、零大小 `{}`（Unit）与 `borrowPosition` 指针寄存器启用直接 SSA（大型聚合保留内存语义交由 P9.4 优化），涵盖未取地址参数直用 `%arg<k>`、块内局部标量（含多 `return` 函数 `_0`）、单定义支配标量、菱形汇合 `phi`（追踪 `currentLlvmLabel` 精确匹配内联拆分块后的出口标签）及跳过无引用局部变量的 `alloca`，在不引入额外 `opt` 进程的前提下将全量 LLVM IR 缩减超 50%（同时加速 Dev `-O0` 与 Release `-O3` 运行时性能）。
+  - **Release `-O3` + 运行时 Bitcode ThinLTO（`backend/link.zn` + `backend/codegenUnits.zn` + `backend/emitPipeline.zn`）**：Dev 构建保持 `-O0` + `libzeno-runtime.a` 隔离与高命中缓存；Release 构建升级为 `-O3` 并在 macOS/Linux 启用 ThinLTO（`-flto=thin`，Linux 自动追加 `-fuse-ld=lld`）、8–32 单元并行 ThinLTO 与运行时 `libzeno-runtime.bc` 自动解析，链接期自动跨包内联 `std -> runtime` 薄 C ABI 包装层。
 - 如果仅缺少最终可执行文件（或成品内容被改坏），驱动在 `resolve` 之前校验快照、链接计划（`links/*.zlnk`）和各包所属 `objects/` 中的全部对象块，匹配后由纯 Zeno 直接调用 `clang` 重链并刷新 `ZLO1` 回执；重复完全相同输入保持零解析、零后端、零新对象。任意分片或单包缓存损坏/删除均局部隔离并自动修复。

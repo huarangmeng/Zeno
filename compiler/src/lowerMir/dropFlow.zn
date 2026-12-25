@@ -20,6 +20,7 @@ pub struct DropFlowAnalysis {
     pub wordsPerBlock: USize
     pub reachable: Vec<Bool>
     pub beforeTermBits: Vec<U64>
+    pub beforeTermMustBits: Vec<U64>
 }
 
 impl DropFlowAnalysis {
@@ -38,6 +39,20 @@ impl DropFlowAnalysis {
         let wordIdx = flag / 64
         let bitMask: U64 = (1 as U64) << ((flag % 64) as U64)
         return (self.beforeTermBits.at(block * self.wordsPerBlock + wordIdx) & bitMask) != 0
+    }
+
+    /// Returns true if `flag` is guaranteed to be set on every reachable path
+    /// immediately before `block`'s terminator.
+    pub fun mustBeSetAt(self, block: MirBlockId, flag: MirDropFlagId) -> Bool {
+        if block >= self.blockCount || !self.reachable.at(block) {
+            return false
+        }
+        if flag == noMirDropFlag || flag >= self.flagCount || self.wordsPerBlock == 0 {
+            return false
+        }
+        let wordIdx = flag / 64
+        let bitMask: U64 = (1 as U64) << ((flag % 64) as U64)
+        return (self.beforeTermMustBits.at(block * self.wordsPerBlock + wordIdx) & bitMask) != 0
     }
 }
 
@@ -75,8 +90,10 @@ fun propagateBitsToSucc(
     words: USize,
     clearFlag: MirDropFlagId,
     beforeTermBits: Vec<U64>,
+    beforeTermMustBits: Vec<U64>,
     reachable: Vec<Bool>,
     mut inBits: Vec<U64>,
+    mut inMustBits: Vec<U64>,
     mut inQueue: Vec<Bool>,
     mut worklist: Vec<MirBlockId>,
 ) {
@@ -94,14 +111,22 @@ fun propagateBitsToSucc(
     }
     var changed = false
     for w in 0..words {
-        var bits = beforeTermBits.at(srcOff + w)
+        var mayBits = beforeTermBits.at(srcOff + w)
+        var mustBits = beforeTermMustBits.at(srcOff + w)
         if hasClear && w == clearWord {
-            bits = bits & clearMask
+            mayBits = mayBits & clearMask
+            mustBits = mustBits & clearMask
         }
-        let old = inBits.at(dstOff + w)
-        let merged = old | bits
-        if merged != old {
-            let _ = inBits.replaceAt(dstOff + w, merged)
+        let oldMay = inBits.at(dstOff + w)
+        let mergedMay = oldMay | mayBits
+        if mergedMay != oldMay {
+            let _ = inBits.replaceAt(dstOff + w, mergedMay)
+            changed = true
+        }
+        let oldMust = inMustBits.at(dstOff + w)
+        let mergedMust = oldMust & mustBits
+        if mergedMust != oldMust {
+            let _ = inMustBits.replaceAt(dstOff + w, mergedMust)
             changed = true
         }
     }
@@ -111,8 +136,8 @@ fun propagateBitsToSucc(
     }
 }
 
-/// Computes reachability and per-block drop-flag may-be-set BitSets across all
-/// drop flags in `fnItem` in a single batch dataflow pass.
+/// Computes reachability and per-block drop-flag may-be-set and must-be-set
+/// BitSets across all drop flags in `fnItem` in a single batch dataflow pass.
 pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
     let blockCount = fnItem.blocks.len()
     let flagCount = fnItem.dropFlags.len()
@@ -127,6 +152,7 @@ pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
             wordsPerBlock: 0,
             reachable: move reachable,
             beforeTermBits: Vec::<U64>.withCapacity(0),
+            beforeTermMustBits: Vec::<U64>.withCapacity(0),
         }
     }
 
@@ -172,6 +198,7 @@ pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
             wordsPerBlock: 0,
             reachable: move reachable,
             beforeTermBits: Vec::<U64>.withCapacity(0),
+            beforeTermMustBits: Vec::<U64>.withCapacity(0),
         }
     }
 
@@ -180,12 +207,16 @@ pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
     var genBits = Vec::<U64>.withCapacity(totalWords)
     var killBits = Vec::<U64>.withCapacity(totalWords)
     var inBits = Vec::<U64>.withCapacity(totalWords)
+    var inMustBits = Vec::<U64>.withCapacity(totalWords)
     var beforeTermBits = Vec::<U64>.withCapacity(totalWords)
+    var beforeTermMustBits = Vec::<U64>.withCapacity(totalWords)
     for _ in 0..totalWords {
         genBits.push(0)
         killBits.push(0)
         inBits.push(0)
+        inMustBits.push(allOnesU64)
         beforeTermBits.push(0)
+        beforeTermMustBits.push(0)
     }
 
     // Pass 2: Compute per-block GEN and KILL BitSets for all reachable blocks.
@@ -211,13 +242,17 @@ pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
         }
     }
 
-    // Seed entryBlock IN bits from each flag's initial state.
+    // Seed entryBlock IN bits (both may and must) from each flag's initial state.
     let entryBase = fnItem.entryBlock * words
+    for w in 0..words {
+        let _ = inMustBits.replaceAt(entryBase + w, 0)
+    }
     for f in 0..flagCount {
         if fnItem.dropFlags.at(f).initiallySet {
             let slot = entryBase + (f / 64)
             let bit: U64 = (1 as U64) << ((f % 64) as U64)
             let _ = inBits.replaceAt(slot, inBits.at(slot) | bit)
+            let _ = inMustBits.replaceAt(slot, inMustBits.at(slot) | bit)
         }
     }
 
@@ -240,8 +275,12 @@ pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
         let base = blockId * words
         for w in 0..words {
             let slot = base + w
-            let outWord = (inBits.at(slot) & (killBits.at(slot) ^ allOnesU64)) | genBits.at(slot)
-            let _ = beforeTermBits.replaceAt(slot, outWord)
+            let notKill = killBits.at(slot) ^ allOnesU64
+            let genW = genBits.at(slot)
+            let outMay = (inBits.at(slot) & notKill) | genW
+            let outMust = (inMustBits.at(slot) & notKill) | genW
+            let _ = beforeTermBits.replaceAt(slot, outMay)
+            let _ = beforeTermMustBits.replaceAt(slot, outMust)
         }
         let term = fnItem.block(blockId).terminator
         match term.kind {
@@ -250,19 +289,21 @@ pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
                 if disc.kind == .Constant && disc.constant.kind == .Bool {
                     let target = switchConstBoolTarget(term)
                     propagateBitsToSucc(
-                        target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
-                        mut inBits, mut inQueue, mut worklist,
+                        target, blockId, words, noMirDropFlag, beforeTermBits, beforeTermMustBits,
+                        reachable, mut inBits, mut inMustBits, mut inQueue, mut worklist,
                     )
                 } else {
                     for i in 0..term.targets.len() {
                         propagateBitsToSucc(
                             term.targets.at(i).target.target, blockId, words, noMirDropFlag,
-                            beforeTermBits, reachable, mut inBits, mut inQueue, mut worklist,
+                            beforeTermBits, beforeTermMustBits, reachable,
+                            mut inBits, mut inMustBits, mut inQueue, mut worklist,
                         )
                     }
                     propagateBitsToSucc(
                         term.otherwise.target, blockId, words, noMirDropFlag, beforeTermBits,
-                        reachable, mut inBits, mut inQueue, mut worklist,
+                        beforeTermMustBits, reachable,
+                        mut inBits, mut inMustBits, mut inQueue, mut worklist,
                     )
                 }
             }
@@ -273,32 +314,37 @@ pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
                     noMirDropFlag
                 }
                 propagateBitsToSucc(
-                    term.next.target, blockId, words, clearFlag, beforeTermBits, reachable,
-                    mut inBits, mut inQueue, mut worklist,
+                    term.next.target, blockId, words, clearFlag, beforeTermBits,
+                    beforeTermMustBits, reachable,
+                    mut inBits, mut inMustBits, mut inQueue, mut worklist,
                 )
             }
             .Goto | .Call | .IndirectCall | .DynamicCall => {
                 propagateBitsToSucc(
-                    term.next.target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
-                    mut inBits, mut inQueue, mut worklist,
+                    term.next.target, blockId, words, noMirDropFlag, beforeTermBits,
+                    beforeTermMustBits, reachable,
+                    mut inBits, mut inMustBits, mut inQueue, mut worklist,
                 )
             }
             .AwaitCheck => {
                 propagateBitsToSucc(
-                    term.next.target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
-                    mut inBits, mut inQueue, mut worklist,
+                    term.next.target, blockId, words, noMirDropFlag, beforeTermBits,
+                    beforeTermMustBits, reachable,
+                    mut inBits, mut inMustBits, mut inQueue, mut worklist,
                 )
                 propagateBitsToSucc(
-                    term.otherwise.target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
-                    mut inBits, mut inQueue, mut worklist,
+                    term.otherwise.target, blockId, words, noMirDropFlag, beforeTermBits,
+                    beforeTermMustBits, reachable,
+                    mut inBits, mut inMustBits, mut inQueue, mut worklist,
                 )
             }
             .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
         }
         if term.hasCleanup {
             propagateBitsToSucc(
-                term.cleanup.target, blockId, words, noMirDropFlag, beforeTermBits, reachable,
-                mut inBits, mut inQueue, mut worklist,
+                term.cleanup.target, blockId, words, noMirDropFlag, beforeTermBits,
+                beforeTermMustBits, reachable,
+                mut inBits, mut inMustBits, mut inQueue, mut worklist,
             )
         }
     }
@@ -309,6 +355,7 @@ pub fun analyzeDropFlow(fnItem: MirFunction) -> DropFlowAnalysis {
         wordsPerBlock: words,
         reachable: move reachable,
         beforeTermBits: move beforeTermBits,
+        beforeTermMustBits: move beforeTermMustBits,
     }
 }
 
@@ -399,4 +446,60 @@ example dropFlowBatchBitSetHandlesMultiWordFlagsAndCleanupEdge {
     // Cleanup edge preserves lastFlag.
     expect flow.mayBeSetAt(unwindBlk, lastFlag)
     expect flow.mayBeSetAt(unwindBlk, midFlag)
+    expect flow.mustBeSetAt(dropBlk, 0)
+    expect flow.mustBeSetAt(dropBlk, midFlag)
+    expect flow.mustBeSetAt(dropBlk, lastFlag)
+    expect !flow.mustBeSetAt(dropBlk, 5)
+    expect !flow.mustBeSetAt(normalNext, lastFlag)
+    expect flow.mustBeSetAt(unwindBlk, lastFlag)
+}
+
+example dropFlowMustAndMayDistinguishesStaticAndConditionalDrops {
+    let span = zeroSpan(0)
+    var fnItem = MirFunction.new(0, span, "mustMay", "")
+    let entry = fnItem.addBlock(span, false)
+    let lhs = fnItem.addBlock(span, false)
+    let rhs = fnItem.addBlock(span, false)
+    let join = fnItem.addBlock(span, false)
+    let alwaysFlag = fnItem.addDropFlag(span, 0, true)
+    let condFlag = fnItem.addDropFlag(span, 1, false)
+    let movedFlag = fnItem.addDropFlag(span, 2, true)
+
+    fnItem.blockMut(entry).terminator.kind = .SwitchInt
+    fnItem.blockMut(entry).terminator.otherwise = normalEdge(rhs)
+    fnItem.blockMut(entry).terminator.targets.push(MirSwitchTarget { value: 1, target: normalEdge(lhs) })
+
+    // lhs: condFlag = true, movedFlag = false
+    var s1 = makeNopStmt(span)
+    s1.kind = .SetDropFlag
+    s1.dropFlag = condFlag
+    s1.flagValue = true
+    fnItem.blockMut(lhs).statements.push(move s1)
+    var s2 = makeNopStmt(span)
+    s2.kind = .SetDropFlag
+    s2.dropFlag = movedFlag
+    s2.flagValue = false
+    fnItem.blockMut(lhs).statements.push(move s2)
+    fnItem.blockMut(lhs).terminator.kind = .Goto
+    fnItem.blockMut(lhs).terminator.next = normalEdge(join)
+
+    // rhs: movedFlag = false (condFlag stays false)
+    var s3 = makeNopStmt(span)
+    s3.kind = .SetDropFlag
+    s3.dropFlag = movedFlag
+    s3.flagValue = false
+    fnItem.blockMut(rhs).statements.push(move s3)
+    fnItem.blockMut(rhs).terminator.kind = .Goto
+    fnItem.blockMut(rhs).terminator.next = normalEdge(join)
+
+    let flow = analyzeDropFlow(fnItem)
+    // alwaysFlag is set on BOTH paths: may=true, must=true.
+    expect flow.mayBeSetAt(join, alwaysFlag)
+    expect flow.mustBeSetAt(join, alwaysFlag)
+    // condFlag is set only on lhs: may=true, must=false.
+    expect flow.mayBeSetAt(join, condFlag)
+    expect !flow.mustBeSetAt(join, condFlag)
+    // movedFlag is cleared on BOTH paths: may=false, must=false.
+    expect !flow.mayBeSetAt(join, movedFlag)
+    expect !flow.mustBeSetAt(join, movedFlag)
 }
