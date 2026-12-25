@@ -1,6 +1,6 @@
 # Zeno 仓库指南
 
-Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均由 Zeno 自身实现。本仓库是自举的语言实现、内建库与验收体系：语言设计与语义以 `docs/` 中的规范为准，本文件只给出顶层结构和工程边界。
+Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均由 Zeno 自身实现。本仓库是自举的语言实现、内建库与验收体系：整体设计见 `docs/`，精确语义和工具链契约以 `reference/` 中的规范为准，本文件只给出顶层结构和工程边界。
 
 ## 顶层结构
 
@@ -11,7 +11,9 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 | `tests/` | 语言与工具链规格测试、各包级测试及运行时 C ABI 边界验证 | [tests/AGENTS.md](tests/AGENTS.md) |
 | `scripts/` | 自举门禁、日常验证与验收驱动脚本 | [scripts/AGENTS.md](scripts/AGENTS.md) |
 | `examples/` | 可执行的语言特性示例，同时作为端到端验收样例 | [examples/AGENTS.md](examples/AGENTS.md) |
-| `docs/` | 语言规范、冻结设计与工程契约，是设计与行为的权威说明 | [docs/AGENTS.md](docs/AGENTS.md) |
+| `docs/` | 子系统的整体设计、职责边界与取舍 | [设计索引](docs/README.md) |
+| `reference/` | 精确语义、工程契约与操作手册 | [参考索引](reference/README.md) |
+| `reports/` | 历史实验与测量证据 | [报告索引](reports/README.md) |
 
 ## 整体架构
 
@@ -21,10 +23,10 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 
 ## 工程原则
 
-- **规范先于实现**：修改语法、类型、所有权、契约、清单或工具链行为前，先确认 `docs/` 中对应规范，再同步更新实现、测试与示例。
+- **规范先于实现**：修改语法、类型、所有权、契约、清单或工具链行为前，先确认 `reference/` 中对应规范，再同步更新实现、测试与示例。
 - **接口即契约**：标准库签名与效果、编译器降级与布局、运行时导出符号及 C ABI 头文件必须一起核对，不能只改其中一侧。
 - **确定性优先**：编译器输出、诊断顺序、公开接口摘要与离线缓存必须可复现，才能通过双不动点自举和跨代对比。
 - **测试贴近职责**：包行为测试放在各包同级 `tests/`，语言与工具链契约测试放在 `tests/spec/`，宿主 ABI 验证保留在独立测试中。
 - **隔离构建产物**：临时产物只写入 `out/` 或 `build/`，不要污染源码目录。
 
-标准库日常修改优先补所属包的单元测试，用 `zeno test <pkg> --filter tests.<模块>.` 验证受影响行为；跨包契约和运行时 ABI 变化按[测试范围](docs/TESTING.md#标准库日常改动按行为选测)扩大验证。编译器日常验证使用 `scripts/dev_verify.sh`，完整自举门禁是 `scripts/verify_bootstrap.sh`；命令行见 [CLI 契约](docs/CLI_CONTRACT.md)。
+标准库日常修改优先补所属包的单元测试，用 `zeno test <pkg> --filter tests.<模块>.` 验证受影响行为；跨包契约和运行时 ABI 变化按[测试范围](reference/TESTING.md#标准库日常改动按行为选测)扩大验证。编译器日常验证使用 `scripts/dev_verify.sh`，完整自举门禁是 `scripts/verify_bootstrap.sh`；命令行见 [CLI 契约](reference/CLI_CONTRACT.md)。

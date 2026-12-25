@@ -12,7 +12,7 @@
   - `sys/pal/windows/`（文件头 `@!Os(Windows)`）实现完整的 Win32 后端与 UTF-16 编码辅助（`wide.zn`），不再在 POSIX/Windows 之间保留跨平台空桩。
 - **共享 ABI 视图**：`sys` 中定义跨语言的结构布局和缓冲区协议，供 `std` 及 C 测试头文件共同引用。
 
-本包行为优先在 `tests/` 回归，例如 `zeno test lib/zeno/runtime --filter tests.poll.`。修改实现后先重编并链接当前运行时。跨模块范围见[测试指南](../../../docs/TESTING.md)。
+本包行为优先在 `tests/` 回归，例如 `zeno test lib/zeno/runtime --filter tests.poll.`。修改实现后先重编并链接当前运行时。跨模块范围见[测试指南](../../../reference/TESTING.md)。
 
 ## 设计原则
 

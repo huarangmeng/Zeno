@@ -29,9 +29,9 @@ example removePrefix {
 
 ## 整体架构
 
-- **[自举编译器](docs/COMPILER_ARCHITECTURE.md)** 检查类型、所有权和契约，生成 LLVM IR，再由 `clang` 构建原生程序。增量编译按实际依赖复用检查结果和编译产物。
-- **[标准库与运行时](docs/STDLIB.md)** 按能力分层。`core` 不依赖堆或操作系统，`alloc` 提供支持显式分配器的容器，`runtime` 封装宿主能力，`std` 提供文件、进程和并发等接口。运行时按需链接，无需垃圾回收器。
-- **[开发工具](docs/CLI_CONTRACT.md)** 复用编译器的语义分析，让人和 AI 可以在编辑位置查询可用接口与约束，预检改动并运行相关示例。
+- **[自举编译器](reference/COMPILER_ARCHITECTURE.md)** 检查类型、所有权和契约，生成 LLVM IR，再由 `clang` 构建原生程序。增量编译按实际依赖复用检查结果和编译产物。
+- **[标准库与运行时](reference/STDLIB.md)** 按能力分层。`core` 不依赖堆或操作系统，`alloc` 提供支持显式分配器的容器，`runtime` 封装宿主能力，`std` 提供文件、进程和并发等接口。运行时按需链接，无需垃圾回收器。
+- **[开发工具](reference/CLI_CONTRACT.md)** 复用编译器的语义分析，让人和 AI 可以在编辑位置查询可用接口与约束，预检改动并运行相关示例。
 
 ## 运行示例
 
@@ -46,6 +46,7 @@ zeno build examples/hello.zn -o out/hello
 
 ## 延伸阅读
 
-- [语言规范](docs/SPEC.md) · [所有权与视图](docs/SAFETY.md) · [契约与效果](docs/CONTRACTS.md) · [更多示例](examples/)
-- [增量编译](docs/COMPILATION.md) · [自举与测试](docs/TESTING.md) · [SDK 与编译包](docs/COMPILED_PACKAGES.md)
-- [形式化验证](docs/FORMAL_VERIFICATION.md) · [AI 友好度](docs/AI_UNDERSTANDING.md)（长期设计目标）
+- [系统设计总览](docs/README.md) · [规范与手册](reference/README.md) · [实测报告](reports/README.md)
+- [语言规范](reference/SPEC.md) · [所有权与视图](reference/SAFETY.md) · [契约与效果](reference/CONTRACTS.md) · [更多示例](examples/)
+- [增量编译](reference/COMPILATION.md) · [自举与测试](reference/TESTING.md) · [SDK 与编译包](reference/COMPILED_PACKAGES.md)
+- [形式化验证](reference/FORMAL_VERIFICATION.md) · [AI 友好度](reference/AI_UNDERSTANDING.md)（长期设计目标）

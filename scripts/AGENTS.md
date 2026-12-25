@@ -10,7 +10,7 @@
 - **构建流水线回归 `test_build_pipeline.py`**：验证真实项目的增量编译、构建复用、公开接口摘要、对象/查询缓存和失败路径；它覆盖的是编译器驱动的端到端行为，而不是语言语法本身。
 - **编译遥测**：分阶段耗时与计数器由编译器原生采集并落盘，脚本只负责触发或读取。
 
-已有兼容编译器时，标准库局部改动直接按[测试指南](../docs/TESTING.md)运行相关用例，无需先构建编译器。
+已有兼容编译器时，标准库局部改动直接按[测试指南](../reference/TESTING.md)运行相关用例，无需先构建编译器。
 
 ## 设计原则
 
@@ -18,4 +18,4 @@
 - 所有脚本支持 `--help` 查看参数；默认使用临时或 `out/`/`build/` 下的缓存，避免污染工作区。
 - 完整自举验证以确定性为前提，脚本发现和排序必须稳定；跨代对比只比较可复现的输出。
 
-具体流程见 [docs/TESTING.md](../docs/TESTING.md)、[docs/CLI_CONTRACT.md](../docs/CLI_CONTRACT.md) 与 [docs/PERFORMANCE.md](../docs/PERFORMANCE.md)。
+具体流程见 [reference/TESTING.md](../reference/TESTING.md)、[reference/CLI_CONTRACT.md](../reference/CLI_CONTRACT.md) 与 [reference/PERFORMANCE.md](../reference/PERFORMANCE.md)。

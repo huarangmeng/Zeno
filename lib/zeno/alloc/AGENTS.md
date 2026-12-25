@@ -9,7 +9,7 @@
 - **堆对象与共享所有权**：`Box` 表示独占堆值，`Shared` 表示引用计数共享，并在最后一个持有者离开时完成析构和存储归还。
 - **结构化数据**：可指定分配器的 JSON DOM、保序对象、编码/解码接口与文本构建器。
 
-本包行为优先在 `tests/` 回归，例如 `zeno test lib/zeno/alloc --filter tests.deque.`。跨模块范围见[测试指南](../../../docs/TESTING.md)。
+本包行为优先在 `tests/` 回归，例如 `zeno test lib/zeno/alloc --filter tests.deque.`。跨模块范围见[测试指南](../../../reference/TESTING.md)。
 
 ## 设计原则
 
@@ -18,4 +18,4 @@
 - 编译器只对少数容器头布局和下标/迭代语义有约定，其余操作尽量由库实现，避免语法层膨胀。
 - 映射槽位需要校验所属容器与结构代际，避免扩容或清空后旧句柄误用；查找路径尽量通过借用键视图避免分配。
 
-容器 API 与设计语义见 [docs/STDLIB.md](../../../docs/STDLIB.md)。
+容器 API 与设计语义见 [reference/STDLIB.md](../../../reference/STDLIB.md)。

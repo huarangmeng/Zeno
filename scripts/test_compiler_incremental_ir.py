@@ -1,10 +1,14 @@
 """Compare clean and incremental Dev IR for equal-length edits to the compiler itself."""
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tempfile
+import time
 
 
 def units(path):
@@ -20,8 +24,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[1] / "compiler")
+    parser.add_argument("--stats-out", type=Path, help="also export per-build counts and wall times for native comparisons")
+    parser.add_argument("--edits", type=int, default=3, help="number of distinct equal-length inputs (default 3)")
     args = parser.parse_args()
+    if args.edits < 2 or args.edits > 1000:
+        parser.error("--edits must be in 2..1000")
     exe = args.compiler.resolve(strict=True)
+    samples = []
     with tempfile.TemporaryDirectory(prefix="zeno-self-ir-") as tmp:
         root = Path(tmp)
         project = root / "compiler"
@@ -31,17 +40,29 @@ def main():
         marker = "unknown option '"
         if source.count(marker) != 1:
             raise ValueError("expected one unknown-option diagnostic")
-        for label in ("A", "B", "C"):
+        for i in range(args.edits):
+            label = chr(65 + i) if args.edits <= 26 else f"{i:04d}"
             message = f"unknown option {label} '"
             f.write_text(source.replace(marker, message))
             manifests = []
-            for group in ("warm", "clean-" + label):
+            groups = ("warm", "clean-" + label)
+            for group in groups if i % 2 == 0 else groups[::-1]:
                 w = root / group
                 w.mkdir(exist_ok=True)
                 program = w / ("program.exe" if os.name == "nt" else "program")
                 manifest = w / "ir.txt"
+                stats = w / "stats.json"
+                extra = ["--stats-json", stats] if args.stats_out else []
+                start = time.perf_counter_ns()
                 subprocess.run([exe, "build", project, "--jobs", "8", "--cache-dir", w / "cache",
-                                "--ir-manifest", manifest, "-o", program], cwd=w, check=True)
+                                "--ir-manifest", manifest, "-o", program, *extra], cwd=w, check=True)
+                wall_ns = time.perf_counter_ns() - start
+                if args.stats_out:
+                    values = json.loads(stats.read_text())
+                    samples.append(dict(edit=label, cache=group, wall_ns=wall_ns,
+                                        counts={k: values[k] for k in ("objects_compiled", "objects_reused",
+                                             "packages_compiled", "packages_reused", "functions_materialized")},
+                                        stages_ns=values["stages_ns"]))
                 diagnostic = subprocess.run([program, "build", "--bench-invalid"], cwd=w,
                                             capture_output=True, text=True)
                 if diagnostic.returncode == 0 or message + "--bench-invalid'" not in diagnostic.stderr + diagnostic.stdout:
@@ -52,6 +73,13 @@ def main():
             if changed or manifests[0].read_bytes() != manifests[1].read_bytes():
                 raise AssertionError(f"edit {label}: clean and incremental manifests differ: {changed}")
             print(f"PASS edit {label}: {len(a)} identical unit digests and expected diagnostic", flush=True)
+            shutil.rmtree(root / ("clean-" + label))
+    if args.stats_out:
+        clang = subprocess.check_output([os.environ.get("ZENO_LLVM_CLANG") or "clang", "--version"], text=True)
+        args.stats_out.write_text(json.dumps(dict(platform=platform.platform(), machine=platform.machine(),
+            clang_version=clang.splitlines()[0], logical_cpus=os.cpu_count(),
+            compiler_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(), profile="dev", jobs=8,
+            commit=os.environ.get("GITHUB_SHA"), samples=samples), indent=2) + "\n")
 
 
 if __name__ == "__main__":
