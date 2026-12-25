@@ -1,10 +1,17 @@
 //! Process termination and synchronous child-process execution.
 
+use core.ffi.CPointer
 use core.format.{Debug, FormatError, FormatSink}
-use core.raw.{addressOfMut, ptrAsConst, sliceAsPtr, textAsPtr}
-use runtime.proc.{procExit, procProcessId, procResultFree, procRun}
-use runtime.sys.types.{RuntimeBytes, RuntimeProcCommand, RuntimeProcEnvEntry, RuntimeProcResult}
+use core.raw.{addressOfMut, isNull, mutSliceAsPtr, nullPtr, ptrAsConst, sliceAsPtr, textAsPtr}
+use runtime.proc.{
+    procExit, procKill, procProcessId, procRelease, procResultFree, procRun, procSpawn, procTryWait,
+    procWait, procWaitTimeout,
+}
+use runtime.sys.types.{
+    RuntimeBytes, RuntimeProcCommand, RuntimeProcEnvEntry, RuntimeProcExit, RuntimeProcResult,
+}
 use std.fs.{copyHostBuffer, emptyHostBuffer}
+use runtime.io.{ioFileClose, ioFileRead, ioFileWrite}
 use std.io.IoError
 
 fun runtimeBytes(text: Text) -> RuntimeBytes {
@@ -20,6 +27,7 @@ fun hostProcessError(status: I32) -> ProcessError {
         8 => return .OutOfMemory
         9 => return .SpawnFailed
         10 => return .WaitFailed
+        12 => return .WouldBlock
         _ => return .Other
     }
 }
@@ -43,6 +51,8 @@ pub copy enum ProcessError {
     InvalidUtf8
     /// The host could not allocate memory for spawning or capturing output.
     OutOfMemory
+    /// The child process is still running.
+    WouldBlock
 }
 
 impl Debug for ProcessError {
@@ -56,6 +66,7 @@ impl Debug for ProcessError {
             .InvalidInput => return sink.writeText("InvalidInput")
             .InvalidUtf8 => return sink.writeText("InvalidUtf8")
             .OutOfMemory => return sink.writeText("OutOfMemory")
+            .WouldBlock => return sink.writeText("WouldBlock")
         }
     }
 }
@@ -176,6 +187,61 @@ impl ProcessCommand {
         return self.run(1)
     }
 
+    /// Starts the command with piped stdin, stdout, and stderr.
+    pub fun spawn(self) -> Result<Child, ProcessError> {
+        var args = Vec::<RuntimeBytes>.empty()
+        if args.tryReserve(self.arguments.len()) is Err(_) {
+            return Err(.OutOfMemory)
+        }
+        for i in 0..self.arguments.len() {
+            args.push(runtimeBytes(self.arguments.at(i).view()))
+        }
+        var overrides = Vec::<RuntimeProcEnvEntry>.empty()
+        if overrides.tryReserve(self.overrides.len()) is Err(_) {
+            return Err(.OutOfMemory)
+        }
+        for i in 0..self.overrides.len() {
+            let entry = self.overrides.at(i)
+            overrides.push(RuntimeProcEnvEntry {
+                key: runtimeBytes(entry.key.view()),
+                value: runtimeBytes(entry.value.view()),
+            })
+        }
+        var command = RuntimeProcCommand {
+            abiVersion: 1,
+            reserved: 0,
+            program: runtimeBytes(self.program.view()),
+            args: sliceAsPtr(args.view()),
+            argCount: args.len(),
+            currentDir: runtimeBytes(self.directory.view()),
+            envOverrides: sliceAsPtr(overrides.view()),
+            envOverrideCount: overrides.len(),
+            captureOutput: 0,
+            reserved2: 0,
+        }
+        var process = nullPtr::<U8>()
+        var stdinHandle = nullPtr::<U8>()
+        var stdoutHandle = nullPtr::<U8>()
+        var stderrHandle = nullPtr::<U8>()
+        let status: I32 = procSpawn(
+            ptrAsConst(addressOfMut::<RuntimeProcCommand>(mut command)),
+            7u32,
+            addressOfMut::<CPointer<U8>>(mut process),
+            addressOfMut::<CPointer<U8>>(mut stdinHandle),
+            addressOfMut::<CPointer<U8>>(mut stdoutHandle),
+            addressOfMut::<CPointer<U8>>(mut stderrHandle),
+        )
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        return Ok(Child {
+            process: process,
+            stdin: stdinHandle,
+            stdout: stdoutHandle,
+            stderr: stderrHandle,
+        })
+    }
+
     fun run(self, capture: I32) -> Result<Output, ProcessError> {
         var args = Vec::<RuntimeBytes>.empty()
         if args.tryReserve(self.arguments.len()) is Err(_) {
@@ -248,4 +314,221 @@ fun processCaptureError(error: IoError) -> ProcessError {
         return .OutOfMemory
     }
     return .Other
+}
+
+
+/// Running child process with piped standard streams.
+pub struct Child {
+    process: CPointer<U8>
+    stdin: CPointer<U8>
+    stdout: CPointer<U8>
+    stderr: CPointer<U8>
+}
+
+fun runtimeExitStatus(exit: RuntimeProcExit) -> ExitStatus {
+    var signal: Option<I32> = None
+    if exit.hasSignal != 0 {
+        signal = Some(exit.signalNumber)
+    }
+    return ExitStatus { code: exit.exitCode, signal: signal }
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun processTimeoutMillis(timeoutNanos: U64) -> U64 {
+    let whole = timeoutNanos / 1000000
+    if timeoutNanos % 1000000 != 0 {
+        return whole +% 1
+    }
+    return whole
+}
+
+impl Child {
+    /// Writes bytes to the child's stdin pipe, returning the accepted prefix length.
+    pub fun writeStdin(mut self, data: Bytes) -> Result<USize, ProcessError> {
+        if isNull::<U8>(self.stdin) {
+            return Err(.Other)
+        }
+        var count: USize = 0
+        let status: I32 = ioFileWrite(
+            self.stdin,
+            sliceAsPtr(data),
+            data.len(),
+            addressOfMut::<USize>(mut count),
+        )
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        if count > data.len() {
+            return Err(.Other)
+        }
+        return Ok(count)
+    }
+
+    /// Writes all bytes to the child's stdin pipe, retrying short writes and interrupts.
+    pub fun writeStdinAll(mut self, data: Bytes) -> Result<Unit, ProcessError> {
+        var remaining = data
+        while !remaining.isEmpty() {
+            match self.writeStdin(remaining) {
+                Ok(count) => {
+                    if count == 0 || count > remaining.len() {
+                        return Err(.Other)
+                    }
+                    remaining = remaining.dropFirst(count)
+                }
+                Err(.WouldBlock) => continue
+                Err(error) => { return Err(error) }
+            }
+        }
+        return Ok(())
+    }
+
+    /// Closes the child's stdin pipe, signaling EOF to the child.
+    pub fun closeStdin(mut self) -> Result<Unit, ProcessError> {
+        if isNull::<U8>(self.stdin) {
+            return Ok(())
+        }
+        let handle = self.stdin
+        self.stdin = nullPtr::<U8>()
+        let status: I32 = ioFileClose(handle)
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        return Ok(())
+    }
+
+    /// Reads up to `buf.len()` bytes from the child's stdout pipe (`0` means EOF).
+    pub fun readStdout(mut self, mut buf: MutBytes) -> Result<USize, ProcessError> {
+        if isNull::<U8>(self.stdout) {
+            return Err(.Other)
+        }
+        let length = buf.len()
+        var count: USize = 0
+        let status: I32 = ioFileRead(
+            self.stdout,
+            mutSliceAsPtr(buf),
+            length,
+            addressOfMut::<USize>(mut count),
+        )
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        if count > length {
+            return Err(.Other)
+        }
+        return Ok(count)
+    }
+
+    /// Reads up to `buf.len()` bytes from the child's stderr pipe (`0` means EOF).
+    pub fun readStderr(mut self, mut buf: MutBytes) -> Result<USize, ProcessError> {
+        if isNull::<U8>(self.stderr) {
+            return Err(.Other)
+        }
+        let length = buf.len()
+        var count: USize = 0
+        let status: I32 = ioFileRead(
+            self.stderr,
+            mutSliceAsPtr(buf),
+            length,
+            addressOfMut::<USize>(mut count),
+        )
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        if count > length {
+            return Err(.Other)
+        }
+        return Ok(count)
+    }
+
+    /// Blocks until the child exits and returns its [ExitStatus].
+    pub fun wait(mut self) -> Result<ExitStatus, ProcessError> {
+        var exit = RuntimeProcExit { exitCode: 0, hasSignal: 0, signalNumber: 0, reserved: 0 }
+        let status: I32 = procWait(self.process, addressOfMut::<RuntimeProcExit>(mut exit))
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        return Ok(runtimeExitStatus(exit))
+    }
+
+    /// Checks for child termination without blocking.
+    @NoBlock
+    pub fun tryWait(mut self) -> Result<Option<ExitStatus>, ProcessError> {
+        var exit = RuntimeProcExit { exitCode: 0, hasSignal: 0, signalNumber: 0, reserved: 0 }
+        let status: I32 = procTryWait(self.process, addressOfMut::<RuntimeProcExit>(mut exit))
+        if status == 12 {
+            return Ok(None)
+        }
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        return Ok(Some(runtimeExitStatus(exit)))
+    }
+
+    /// Waits up to `timeoutNanos` (rounded up to milliseconds); returns `None` on timeout.
+    pub fun waitTimeout(mut self, timeoutNanos: U64) -> Result<Option<ExitStatus>, ProcessError> {
+        var exit = RuntimeProcExit { exitCode: 0, hasSignal: 0, signalNumber: 0, reserved: 0 }
+        let status: I32 = procWaitTimeout(
+            self.process,
+            processTimeoutMillis(timeoutNanos),
+            addressOfMut::<RuntimeProcExit>(mut exit),
+        )
+        if status == 12 {
+            return Ok(None)
+        }
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        return Ok(Some(runtimeExitStatus(exit)))
+    }
+
+    /// Sends `signalNumber` to the child process.
+    pub fun kill(self, signalNumber: I32) -> Result<Unit, ProcessError> {
+        let status: I32 = procKill(self.process, signalNumber)
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        return Ok(())
+    }
+
+    /// Releases runtime process state; fails with `WouldBlock` while the child is still running.
+    pub fun release(move self) -> Result<Unit, ProcessError> {
+        var child = move self
+        let process = child.process
+        child.process = nullPtr::<U8>()
+        if !isNull::<U8>(child.stdin) {
+            let _ = ioFileClose(child.stdin)
+            child.stdin = nullPtr::<U8>()
+        }
+        if !isNull::<U8>(child.stdout) {
+            let _ = ioFileClose(child.stdout)
+            child.stdout = nullPtr::<U8>()
+        }
+        if !isNull::<U8>(child.stderr) {
+            let _ = ioFileClose(child.stderr)
+            child.stderr = nullPtr::<U8>()
+        }
+        if isNull::<U8>(process) {
+            return Ok(())
+        }
+        let status: I32 = procRelease(process)
+        if status != 0 {
+            return Err(hostProcessError(status))
+        }
+        return Ok(())
+    }
+
+    destroy {
+        if !isNull::<U8>(self.stdin) {
+            let _ = ioFileClose(self.stdin)
+        }
+        if !isNull::<U8>(self.stdout) {
+            let _ = ioFileClose(self.stdout)
+        }
+        if !isNull::<U8>(self.stderr) {
+            let _ = ioFileClose(self.stderr)
+        }
+        if !isNull::<U8>(self.process) {
+            let _ = procRelease(self.process)
+        }
+    }
 }
