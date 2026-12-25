@@ -1,0 +1,160 @@
+use alloc.json.JsonTextWriter
+use std.fs.{canonicalize, hardLink, readBytes, readToString, tryExists, writeText}
+use std.io.{eprintln, println}
+use std.path.PathBuf
+use std.temp.TempDir
+use zeno.cli.options.{CliOptions, cloneCliOptions, reportDiagnostics, usageError}
+use zeno.diag.{Diagnostic, FileTable}
+use zeno.driver.buildState.discoverCheckSnapshotInputs
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.hir.SourceOverlay
+use zeno.session.snapshot.loadProjectRequest
+use zeno.parse.{ParseResult, parseSource}
+use zeno.session.run.{checkFixOverlays, runSourceCommand}
+use zeno.stableId.{Digest256, fingerprintText}
+
+fun refuse(message: Text) -> I32 {
+    eprintln(message)
+    return 1
+}
+
+fun inFunction(parsed: ParseResult, at: USize) -> Bool {
+    for i in 0..parsed.file.items.len() {
+        let id = parsed.file.items.at(i)
+        if id >= parsed.arena.itemCount() { continue }
+        let item = parsed.arena.item(id)
+        if item.declaration is .Function(_) && item.span.begin.byte <= at && at < item.span.end.byte { return true }
+    }
+    return false
+}
+
+fun planSource(path: Text, source: String, mut edits: JsonTextWriter, mut overlays: Vec<SourceOverlay>) -> Bool {
+    let parsed = parseSource(0, source.view())
+    if parsed.accepted() { return true }
+    if parsed.file.annotations.len() > 0 { return false }
+    let hash = fingerprintText(source.view())
+    var candidate = String.withCapacity(source.len())
+    var end: USize = 0
+    for i in 0..parsed.diagnostics.len() {
+        let d = parsed.diagnostics.at(i)
+        let at = d.primarySpan.begin.byte
+        if d.code != .SyntaxNotAllowed || d.message.view() != "statements are separated by newlines, not ';'" ||
+            at < end || at >= source.len() || d.primarySpan.end.byte != at + 1 ||
+            source.view().byteAt(at) != 59 || !inFunction(parsed, at) {
+            return false
+        }
+        candidate.push(source.view().slice(end, at))
+        candidate.pushChar('\n')
+        end = at + 1
+        edits.beginObject()
+        edits.putString("path", path)
+        edits.putString("sourceFingerprint", hash.view())
+        edits.putU64("startByte", at as U64)
+        edits.putU64("endByte", end as U64)
+        edits.putString("replacement", "\n")
+        edits.endObject()
+    }
+    candidate.push(source.view().dropFirst(end))
+    overlays.push(SourceOverlay { path: String.from(path), text: move candidate })
+    return true
+}
+
+// Include the source inventory as well as its bytes: adding/removing a file
+// during preflight must invalidate the group too. Missing optional lock/API
+// files have distinct identities from present empty ones.
+fun collect(options: CliOptions, single: Bool, plan: Bool, mut edits: JsonTextWriter, mut overlays: Vec<SourceOverlay>) -> Option<String> {
+    var diags = Vec::<Diagnostic>.withCapacity(2)
+    var files = FileTable.new()
+    let request = match loadProjectRequest(options, "check", mut diags, mut files) {
+        Some(value) => move value, None => {
+            let _ = reportDiagnostics(mut diags, files, options.format)
+            return None
+        }
+    }
+    let inputs = discoverCheckSnapshotInputs(options, request, options.input.view())
+    var digest = Digest256.new()
+    let src = pathJoin(options.input.view(), "src")
+    let probe = pathJoin(src.view(), "x")
+    let prefix = probe.view().slice(0, probe.len()-1)
+    var singleSeen = false
+    for i in 0..inputs.len() {
+        let path = inputs.at(i).view()
+        if !single && path == options.input.view() { continue }
+        if single && path == options.input.view() {
+            if singleSeen { continue }
+            singleSeen = true
+        }
+        digest.updateField(path)
+        let present = match tryExists(path) { Ok(value) => value, Err(_) => return None }
+        digest.updateBool(present)
+        if !present { continue }
+        if plan && ((single && path == options.input.view()) ||
+            (!single && path.startsWith(prefix) && path.endsWith(".zn"))) {
+            let source = match readToString(path) { Ok(value) => move value, Err(_) => return None }
+            digest.updateField(source.view())
+            var already = false
+            for j in 0..overlays.len() { if overlays.at(j).path.view() == path { already = true } }
+            if !already && !planSource(path, source, mut edits, mut overlays) { return None }
+        } else {
+            let content = match readBytes(path) { Ok(value) => move value, Err(_) => return None }
+            digest.updateU64(content.len() as U64)
+            digest.updateBytes(content.view())
+        }
+    }
+    return Some(digest.finishHex())
+}
+
+// No portable compare-and-swap on a source path: only publish new files.
+pub fun runFixCommand(options: CliOptions) -> I32 {
+    if !options.hasInput || options.hasManifest || options.hasOverlay || options.hasEdits || options.changed {
+        return usageError("expected check <file-or-package> --fix [-o <new-file>]")
+    }
+    let original = match canonicalize(options.input.view()) {
+        Ok(path) => move path, Err(_) => return refuse("cannot resolve source"),
+    }
+    var check = cloneCliOptions(options)
+    check.input = String.from(original.asText())
+    let single = check.input.view().endsWith(".zn")
+    if check.input.view().contains("/tests/") || check.input.view().contains("\\tests\\") { return refuse("test sources require review") }
+    var edits = JsonTextWriter.compact(256)
+    edits.beginObject()
+    edits.field("edits")
+    edits.beginArray()
+    var overlays = Vec::<SourceOverlay>.withCapacity(2)
+    let before = match collect(check, single, true, mut edits, mut overlays) {
+        Some(value) => move value, None => return refuse("edit group requires review"),
+    }
+    edits.endArray()
+    edits.putString("inputFingerprint", before.view())
+    edits.endObject()
+    if overlays.len() == 0 { return runSourceCommand("check", check) }
+    let temp = match TempDir.create("zeno-fix") {
+        Ok(value) => move value, Err(_) => return refuse("cannot stage candidate"),
+    }
+    let document = edits.finish()
+    let staged = PathBuf.from(temp.path()).join("publication")
+    if options.hasOutput {
+        let content = if single { overlays.at(0).text.view() } else { document.view() }
+        if writeText(staged.asText(), content).isErr() { return refuse("cannot stage publication") }
+    }
+    check.hasOutput = false
+    check.cacheDir = String.from(temp.path())
+    if checkFixOverlays(check, move overlays) != 0 { return refuse("candidate failed semantic check") }
+    var unused = Vec::<SourceOverlay>.withCapacity(0)
+    var writer = JsonTextWriter.compact(0)
+    let after = match collect(check, single, false, mut writer, mut unused) {
+        Some(value) => move value, None => return refuse("cannot recheck input snapshot"),
+    }
+    if after.view() != before.view() { return refuse("source changed during preflight") }
+    match canonicalize(options.input.view()) {
+        Ok(current) => { if current.asText() != original.asText() { return refuse("input path changed during preflight") } }
+        Err(_) => return refuse("input path disappeared during preflight")
+    }
+    if options.hasOutput {
+        if !options.output.view().endsWith(if single { ".zn" } else { ".json" }) || hardLink(staged.asText(), options.output.view()).isErr() {
+            return refuse("cannot publish new source; destination must be absent and on the staging filesystem")
+        }
+    }
+    println(document.view())
+    return 0
+}

@@ -32,6 +32,8 @@ zeno check <dir> --benchmark
 - 传入目录或 `--manifest` 时：按 [MANIFEST.md](MANIFEST.md) 与 [PACKAGE.md](PACKAGE.md) 加载包图，并在存在 `Zeno.api` 时执行一致性比对（不一致报 `E0312`）。
 - `--benchmark` 递归检查包内 `benchmark/**/*.zn` 和生产源码，不加载 `tests/`，不执行用户代码。基准模块使用 `[benchmark.dependencies]`，无需入口函数。
 
+`zeno check <单文件或包> --fix` 只对顶层函数中解析器标出的语句分隔分号提出换行替换。包模式只修复根包生产源码，将所有编辑一起放入覆盖层，运行正式语义检查并复核输入清单及内容。成功输出输入与原文指纹及 UTF-8 字节编辑；无需修复时按普通检查退出。单文件指定 `-o <新.zn>` 发布完整候选，包指定 `-o <新.json>` 发布整组补丁。目标必须不存在并和临时目录在同一文件系统。没有可移植的原子条件覆盖能力时不原地写入。其他语法错误、候选类型错误、测试内编辑或复核时输入变化，均整组拒绝。
+
 ### 2.2 `zeno build`
 
 编译为目标产物或中间表示：
@@ -150,9 +152,11 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 ### 2.9 `zeno outline` 与 `zeno search`
 
+搜索可用 `--returns <规范类型>`、`--effect <声明的效果标注>`、`--failure option|result|plain` 取交集；使用任一过滤器时可省略名称。类型和标注精确匹配返回的 `returnType`、`declaredEffects` 拼写。失败策略依据返回类型的内建身份，`plain` 仅指非 Option/Result，不保证不会 panic；未声明的效果不作为承诺。
+
 `zeno outline <path> [qualified-module]` 列出当前包的公开声明；给定模块限定名时只列该模块。`zeno search <path> <name-fragment>` 在同一范围按区分大小写的限定名子串搜索，包括类型名、方法名与模块路径。例如在 `lib/zeno/alloc` 中搜索 `Vec.tryPush`。同名保留各个位置。
 
-两条命令都输出单行 JSON，可显式加 `--json`。结果含 `schemaVersion: 1`、`tool`、`scope: "root-public"`、`queryStatus`、`items` 与 `diagnostics`。每项给出 `symbol`、`kind`、`module`、文件和字节范围；顶层声明带可用于 `use` 的 `importPath`，成员的该字段为 `null`。不输出实现体或私有项。查无匹配返回空数组与退出码 0；清单或名称解析失败返回 `queryStatus: "error"` 与退出码 1。这里的成功仅指名称解析，不替代 `check`。当前不支持按参数或返回类型检索。
+两条命令都输出单行 JSON，可显式加 `--json`。结果含 `schemaVersion: 1`、`tool`、`scope: "root-public"`、`queryStatus`、`items` 与 `diagnostics`。每项给出 `symbol`、`kind`、`module`、文件和字节范围；顶层声明带可用于 `use` 的 `importPath`，成员的该字段为 `null`。不输出实现体或私有项。查无匹配返回空数组与退出码 0；清单或名称解析失败返回 `queryStatus: "error"` 与退出码 1。这里的成功仅指名称解析，不替代 `check`。当前不支持按参数类型检索。
 
 加 `--deps` 把两条命令的范围扩到根包和清单声明的直接依赖（`scope: "root-and-direct-public"`）。不会列出仅传递可达的包。筛选仍按规范限定名，每项额外给出声明所在的 `package`；`importPath` 与 `receiverImportPath` 则使用根清单中的依赖键。例如 `kit` 指向包 `upstream` 时，找到的类型是 `upstream.api.Reader`，实际导入用 `kit.api.Reader`。
 
@@ -161,6 +165,14 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 对当前包公开类型的固有方法，结果还提供 `receiverImportPath`：例如 `alloc.vec.Vec.tryPush` 的接收者可通过 `use alloc.vec.Vec` 导入。此路径来自解析后的实现目标；接口实现、无可导入目标或非方法项不提供该字段。
 
 解析到的函数和方法附带声明签名 `signature`。当直接依赖已发布为仅含产物的 `.zpkg` 时，按当前目标和编译器身份读取接口摘要；不用还原生产者源码，临时接口计算不会写入用户查询缓存。
+
+### 2.10 `zeno diff`
+
+`zeno diff <包> --api --effects --against <目录或 Git 版本>` 使用与工作区 preview 相同的 JSON 协议、退出码及语义比较。查看 `apiChanges` 的前后值与变化字段、`affected` 的可见调用者，以及 `workspace.blackBoxTests` 的关联黑盒测试。没有执行的测试保留其状态；外部消费者的范围是 `unknown`。命令不会扫描所有下游仓库。
+
+### 2.11 `zeno fmt`
+
+`zeno fmt <源文件.zn>` 将格式化的源码写到标准输出；`--check` 只比较，已符合返回 0，需要格式化返回 1。当前规则是按圆括号、方括号及花括号的嵌套深度统一代码行缩进，不改写字面量或表达式。可执行的[惯用法速查](../../examples/idioms.zn)随 examples 进入 CI。
 
 ## 3. 输出流与诊断 JSON Lines 契约
 
