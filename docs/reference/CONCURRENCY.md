@@ -42,6 +42,8 @@ pub fun count(move data: Buffer) -> Result<USize, ThreadError> {
 
 若所有写入只需在工作线程汇合后可见，另用同目录的 `mapBulk.zn` 比较。分别传 `single`、`striped` 和 `local`，加 `reserve` 测预留容量；该程序计入构造、线程启动与本地表的最终归并，可逐进程比较峰值内存。
 
+对长期共享且同时访问许多不同键的表，可在自己的机器上比较 64 与 128 片：向 `map-bench` 传 `64` 或 `128`，分别测单线程、4/8 线程分散访问和 8 线程单热键；再加 `empty` 测创建 256 张空表的时间和进程峰值内存。加片数不会使同一个键上的操作并行。
+
 ## 3. Future 与 async
 
 ```zeno
