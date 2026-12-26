@@ -12,6 +12,7 @@ prepare_seed_sources() {
     SEED_PROD_BIN="$seed"
     SEED_PROD_COMPILER="$COMPILER_ARG"
     SEED_PROD_RUNTIME="$RUNTIME_ARG"
+    SEED_PROD_CLI="packages/cli"
     if probe=$("$seed" manifest-check "$ROOT/lib/zeno/alloc/Zeno.toml" 2>&1); then
         return 0
     fi
@@ -26,4 +27,5 @@ prepare_seed_sources() {
     SEED_PROD_BIN="$SEED_VIEW/bin/zeno"
     SEED_PROD_COMPILER="$SEED_VIEW/compiler"
     SEED_PROD_RUNTIME="$SEED_VIEW/lib/zeno/runtime"
+    SEED_PROD_CLI="$SEED_VIEW/packages/cli"
 }

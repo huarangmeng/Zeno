@@ -1,41 +1,25 @@
-//! `zeno benchmark` command family.
+//! `zeno benchmark` user-facing orchestration.
 //!
-//!   zeno benchmark <pkg> [--build-only] [--dev] [--out <path>] [-- <runner args>]
-//!   zeno benchmark compare <baseline-dir> <candidate-dir> [options]
-//!   zeno benchmark promote <run-dir> <baseline-dir> [--force]
+//! The compiler is used only to build the benchmark application. Raw sample
+//! parsing, paired comparison, gate decisions, and baseline promotion come from
+//! the `bench` package so the statistical method has one implementation.
 
+use alloc.json.JsonTextWriter
 use alloc.string.String
 use alloc.vec.Vec
 use core.char.{parseF64, parseU64}
-use std.fs.{createDir, createDirAll, exists, readToString, removeDirAll, writeAtomic}
+use std.fs.{createDir, createDirAll, exists}
 use std.io.{eprintln, println}
-use std.path.PathBuf
 use std.process.Command
-use zeno.cli.benchmarkAnalyze.{
-    CompareOptions, CompareRow, Verdict, compareRunDirectories, validateRunDirectory, verdictLabel,
+use bench.analysis.{
+    ComparePolicy, ComparisonResult, ComparisonVerdict, compareReports, comparisonVerdictLabel,
 }
-use zeno.cli.options.{appendQuotedText, defaultCliOptions, usageError}
+use bench.baseline.{BaselineError, promoteBaseline}
+use bench.gate.{GateDecision, GateMode, evaluateGate}
+use bench.protocol.readRunDirectory
+use zeno.cli.options.defaultCliOptions
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.session.run.runSourceCommand
-
-@Derive(Eq, Debug)
-copy enum GateChoice {
-    Never,
-    Regression,
-    NonEquivalent,
-    Strict,
-}
-
-copy struct GateResult {
-    failed: Bool
-    exitCode: I32
-    equivalent: U64
-    improvement: U64
-    regression: U64
-    inconclusive: U64
-    incomparable: U64
-    total: U64
-}
 
 fun benchmarkUsage() {
     eprintln("usage:")
@@ -70,95 +54,52 @@ fun requireArg(args: Vec<String>, mut index: USize, option: Text) -> Option<Stri
     return Some(String.from(args.at(index).view()))
 }
 
-fun gateOf(rows: Slice<CompareRow>, mode: GateChoice) -> GateResult {
-    var equivalent: U64 = 0
-    var improvement: U64 = 0
-    var regression: U64 = 0
-    var inconclusive: U64 = 0
-    var incomparable: U64 = 0
-    var i: USize = 0
-    while i < rows.len() {
-        match rows.at(i).verdict {
-            .Equivalent => { equivalent += 1 }
-            .Improvement => { improvement += 1 }
-            .Regression => { regression += 1 }
-            .Inconclusive => { inconclusive += 1 }
-            .Incomparable => { incomparable += 1 }
-        }
-        i += 1
-    }
-    let total = rows.len() as U64
-    var failed = false
-    match mode {
-        .Never => {}
-        .Regression => { failed = regression > 0 || incomparable > 0 }
-        .NonEquivalent => { failed = regression > 0 || inconclusive > 0 || incomparable > 0 }
-        .Strict => { failed = total == 0 || equivalent != total }
-    }
-    return GateResult {
-        failed: failed,
-        exitCode: if failed { 1 } else { 0 },
-        equivalent: equivalent,
-        improvement: improvement,
-        regression: regression,
-        inconclusive: inconclusive,
-        incomparable: incomparable,
-        total: total,
-    }
-}
-
-fun gateChoiceFromText(text: Text) -> Option<GateChoice> {
+fun gateChoiceFromText(text: Text) -> Option<GateMode> {
     if text == "never" {
         return Some(.Never)
     }
     if text == "regression" {
-        return Some(.Regression)
+        return Some(.RegressionOnly)
     }
     if text == "non-equivalent" {
         return Some(.NonEquivalent)
     }
     if text == "strict" {
-        return Some(.Strict)
+        return Some(.StrictEquivalent)
     }
     return None
 }
 
-fun gateChoiceLabel(mode: GateChoice) -> Text {
+fun gateChoiceLabel(mode: GateMode) -> Text {
     match mode {
         .Never => return "never"
-        .Regression => return "regression"
+        .RegressionOnly => return "regression"
         .NonEquivalent => return "non-equivalent"
-        .Strict => return "strict"
+        .StrictEquivalent => return "strict"
     }
 }
 
-fun appendJsonNumber(mut out: String, value: F64) {
-    out.push(String.fromFormat(value).view())
-}
-
-fun appendCompareRowJson(mut out: String, row: CompareRow) {
-    out.push("{{\"case\":")
-    appendQuotedText(mut out, row.caseId.view())
-    out.push(",\"revision\":")
-    out.pushFormat(row.revision)
-    out.push(",\"verdict\":")
-    appendQuotedText(mut out, verdictLabel(row.verdict))
-    out.push(",\"reason\":")
-    appendQuotedText(mut out, row.reason.view())
-    out.push(",\"paired_replicates\":")
-    out.pushFormat(row.pairedReplicates)
-    out.push(",\"ratio\":")
-    appendJsonNumber(mut out, row.ratio)
-    out.push(",\"lower_ratio\":")
-    appendJsonNumber(mut out, row.lowerRatio)
-    out.push(",\"upper_ratio\":")
-    appendJsonNumber(mut out, row.upperRatio)
-    out.push("}}")
+fun appendCompareResultJson(mut out: JsonTextWriter, result: ComparisonResult) {
+    out.beginObject()
+    out.putString("case", result.caseId.view())
+    out.putU64("revision", result.revision as U64)
+    out.putString("params", result.params.canonical().view())
+    out.putString("verdict", comparisonVerdictLabel(result.verdict))
+    out.putString("reason", result.reason.view())
+    out.putU64("paired_replicates", result.pairedReplicates)
+    out.putF64("ratio", result.ratio)
+    out.putF64("lower_ratio", result.lowerRatio)
+    out.putF64("upper_ratio", result.upperRatio)
+    out.putString("method", result.method.view())
+    out.putF64("confidence", result.confidence)
+    out.putU64("bootstrap_resamples", result.bootstrapResamples)
+    out.putU64("resampling_seed", result.resamplingSeed)
+    out.endObject()
 }
 
 fun runCompare(args: Vec<String>, start: USize) -> I32 {
-    var options = CompareOptions.default()
-    var gate = GateChoice.Regression
+    var policy = ComparePolicy.default()
+    var gate = GateMode.RegressionOnly
     var json = false
     var baselineDir = String.empty()
     var candidateDir = String.empty()
@@ -217,11 +158,11 @@ fun runCompare(args: Vec<String>, start: USize) -> I32 {
                 }
             }
             if text == "--threshold" {
-                options.threshold = number
+                policy.threshold = number
             } else if text == "--band" {
-                options.band = number
+                policy.equivalenceBand = number
             } else {
-                options.confidence = number
+                policy.confidence = number
             }
         } else if text == "--bootstrap" || text == "--min-replicates" || text == "--seed" {
             let value = match requireArg(args, mut index, text) {
@@ -236,28 +177,28 @@ fun runCompare(args: Vec<String>, start: USize) -> I32 {
                 }
             }
             if text == "--bootstrap" {
-                options.bootstrap = number
+                policy.bootstrapResamples = number
             } else if text == "--min-replicates" {
-                options.minReplicates = number
+                policy.minReplicates = number
             } else {
-                options.seed = number
+                policy.seed = number
             }
         } else if text == "--allow-machine" {
-            options.allowMachine = true
+            policy.allowMachine = true
         } else if text == "--allow-os" {
-            options.allowOs = true
+            policy.allowOs = true
         } else if text == "--allow-toolchain" {
-            options.allowToolchain = true
+            policy.allowToolchain = true
         } else if text == "--allow-target" {
-            options.allowTarget = true
+            policy.allowTarget = true
         } else if text == "--allow-optimize" {
-            options.allowOptimize = true
+            policy.allowOptimize = true
         } else if text == "--allow-lto" {
-            options.allowLto = true
+            policy.allowLto = true
         } else if text == "--allow-runtime-variant" {
-            options.allowRuntimeVariant = true
+            policy.allowRuntimeVariant = true
         } else if text == "--allow-allocator" {
-            options.allowAllocator = true
+            policy.allowAllocator = true
         } else if text.startsWith("-") {
             var message = String.from("unknown compare option '")
             message.push(text)
@@ -280,104 +221,90 @@ fun runCompare(args: Vec<String>, start: USize) -> I32 {
         benchmarkUsage()
         return 2
     }
-    let rows = match compareRunDirectories(baselineDir.view(), candidateDir.view(), options) {
+    let baseline = match readRunDirectory(baselineDir.view()) {
         Ok(value) => move value,
-        Err(error) => {
-            eprintln(error.view())
+        Err(_) => {
+            eprintln("cannot read baseline run directory or its samples are invalid")
             return 2
         }
     }
-    let gateResult = gateOf(rows.view(), gate)
+    let candidate = match readRunDirectory(candidateDir.view()) {
+        Ok(value) => move value,
+        Err(_) => {
+            eprintln("cannot read candidate run directory or its samples are invalid")
+            return 2
+        }
+    }
+    let results = match compareReports(baseline, candidate, policy) {
+        Ok(value) => move value,
+        Err(_) => {
+            eprintln("cannot compare reports with the requested policy")
+            return 2
+        }
+    }
+    let decision = evaluateGate(results.view(), gate)
     if json {
-        var out = String.empty()
-        out.push("{{\"baseline\":")
-        appendQuotedText(mut out, baselineDir.view())
-        out.push(",\"candidate\":")
-        appendQuotedText(mut out, candidateDir.view())
-        out.push(",\"gate\":")
-        appendQuotedText(mut out, gateChoiceLabel(gate))
-        out.push(",\"failed\":")
-        out.push(if gateResult.failed { "true" } else { "false" })
-        out.push(",\"exit_code\":")
-        out.pushFormat(gateResult.exitCode)
-        out.push(",\"counts\":{{\"total\":")
-        out.pushFormat(gateResult.total)
-        out.push(",\"equivalent\":")
-        out.pushFormat(gateResult.equivalent)
-        out.push(",\"improvement\":")
-        out.pushFormat(gateResult.improvement)
-        out.push(",\"regression\":")
-        out.pushFormat(gateResult.regression)
-        out.push(",\"inconclusive\":")
-        out.pushFormat(gateResult.inconclusive)
-        out.push(",\"incomparable\":")
-        out.pushFormat(gateResult.incomparable)
-        out.push("}},\"results\":[")
+        var out = JsonTextWriter.compact(4096)
+        out.beginObject()
+        out.putString("baseline", baselineDir.view())
+        out.putString("candidate", candidateDir.view())
+        out.putString("method", "paired-log-ratio-bootstrap/1")
+        out.putString("gate", gateChoiceLabel(gate))
+        out.putBool("failed", decision.failed)
+        out.putU64("exit_code", decision.exitCode as U64)
+        out.field("policy")
+        out.beginObject()
+        out.putF64("threshold", policy.threshold)
+        out.putF64("equivalence_band", policy.equivalenceBand)
+        out.putF64("confidence", policy.confidence)
+        out.putU64("bootstrap_resamples", policy.bootstrapResamples)
+        out.putU64("min_replicates", policy.minReplicates)
+        out.putU64("seed", policy.seed)
+        out.endObject()
+        out.field("counts")
+        out.beginObject()
+        out.putU64("total", decision.total)
+        out.putU64("equivalent", decision.equivalent)
+        out.putU64("improvement", decision.improvement)
+        out.putU64("regression", decision.regression)
+        out.putU64("inconclusive", decision.inconclusive)
+        out.putU64("incomparable", decision.incomparable)
+        out.endObject()
+        out.field("results")
+        out.beginArray()
         var i: USize = 0
-        while i < rows.len() {
-            if i != 0 {
-                out.pushChar(',')
-            }
-            appendCompareRowJson(mut out, rows.at(i))
+        while i < results.len() {
+            appendCompareResultJson(mut out, results.at(i))
             i += 1
         }
-        out.push("]}}")
-        println(out.view())
+        out.endArray()
+        out.endObject()
+        println(out.finish().view())
     } else {
         var i: USize = 0
-        while i < rows.len() {
-            let row = rows.at(i)
+        while i < results.len() {
+            let result = results.at(i)
             var line = String.empty()
-            line.push(row.caseId.view())
+            line.push(result.caseId.view())
             line.push(" ")
-            line.push(verdictLabel(row.verdict))
+            line.push(comparisonVerdictLabel(result.verdict))
             line.push(" paired=")
-            line.pushFormat(row.pairedReplicates)
+            line.pushFormat(result.pairedReplicates)
             line.push(" ratio=")
-            line.push(String.fromFormat(row.ratio).view())
+            line.push(String.fromFormat(result.ratio).view())
             line.push(" reason=")
-            line.push(row.reason.view())
+            line.push(result.reason.view())
             println(line.view())
             i += 1
         }
         var summary = String.from("gate ")
         summary.push(gateChoiceLabel(gate))
-        summary.push(if gateResult.failed { " failed" } else { " passed" })
+        summary.push(if decision.failed { " failed" } else { " passed" })
         summary.push(" verdicts=")
-        summary.pushFormat(gateResult.total)
+        summary.pushFormat(decision.total)
         println(summary.view())
     }
-    return gateResult.exitCode
-}
-
-fun ensureDir(dir: Text) -> Bool {
-    if exists(dir) {
-        return true
-    }
-    match createDirAll(dir) {
-        Ok(_) => return true
-        Err(_) => {
-            match createDir(dir) {
-                Ok(_) => return true
-                Err(_) => return false
-            }
-        }
-    }
-}
-
-fun parentDir(path: Text) -> String {
-    var slash: USize = 0
-    var i: USize = 0
-    while i < path.len() {
-        if path.byteAt(i) == 47 {
-            slash = i
-        }
-        i += 1
-    }
-    if slash == 0 {
-        return String.empty()
-    }
-    return String.from(path.slice(0, slash))
+    return decision.exitCode
 }
 
 fun runPromote(args: Vec<String>, start: USize) -> I32 {
@@ -410,70 +337,57 @@ fun runPromote(args: Vec<String>, start: USize) -> I32 {
         benchmarkUsage()
         return 2
     }
-    let status = match validateRunDirectory(runDir.view()) {
-        Ok(value) => move value,
-        Err(error) => {
-            eprintln(error.view())
-            return 2
+    match promoteBaseline(runDir.view(), baselineDir.view(), force) {
+        Ok(_) => {}
+        Err(.Incomplete) => {
+            eprintln("refusing to promote an incomplete or failing run")
+            return 1
         }
-    }
-    if status.view() != "complete" {
-        eprintln("refusing to promote an incomplete run")
-        return 1
-    }
-    if exists(baselineDir.view()) {
-        if !force {
+        Err(.AlreadyExists) => {
             eprintln("baseline already exists (use --force to replace explicitly)")
             return 1
         }
-        match removeDirAll(baselineDir.view()) {
-            Ok(_) => {}
-            Err(_) => {
-                eprintln("cannot remove existing baseline")
-                return 2
-            }
-        }
-    }
-    if !ensureDir(baselineDir.view()) {
-        eprintln("cannot create baseline directory")
-        return 2
-    }
-    let base = PathBuf.from(runDir.view())
-    let runJsonPath = base.join("run.json")
-    let samplesPath = base.join("samples.jsonl")
-    let runJson = match readToString(runJsonPath.asText()) {
-        Ok(value) => move value,
-        Err(_) => {
-            eprintln("cannot read source run.json")
+        Err(.Invalid) => {
+            eprintln("source run directory is invalid")
             return 2
         }
-    }
-    let samples = match readToString(samplesPath.asText()) {
-        Ok(value) => move value,
-        Err(_) => {
-            eprintln("cannot read source samples.jsonl")
-            return 2
-        }
-    }
-    let target = PathBuf.from(baselineDir.view())
-    let targetRun = target.join("run.json")
-    let targetSamples = target.join("samples.jsonl")
-    match writeAtomic(targetSamples.asText(), samples.asBytes()) {
-        Ok(_) => {}
-        Err(_) => {
-            eprintln("cannot write baseline samples")
-            return 2
-        }
-    }
-    match writeAtomic(targetRun.asText(), runJson.asBytes()) {
-        Ok(_) => {}
-        Err(_) => {
-            eprintln("cannot write baseline report")
+        Err(.Io) => {
+            eprintln("cannot read source run or write baseline directory")
             return 2
         }
     }
     println(baselineDir.view())
     return 0
+}
+
+fun ensureDir(dir: Text) -> Bool {
+    if exists(dir) {
+        return true
+    }
+    match createDirAll(dir) {
+        Ok(_) => return true
+        Err(_) => {
+            match createDir(dir) {
+                Ok(_) => return true
+                Err(_) => return false
+            }
+        }
+    }
+}
+
+fun parentDir(path: Text) -> String {
+    var slash: USize = 0
+    var i: USize = 0
+    while i < path.len() {
+        if path.byteAt(i) == 47 {
+            slash = i
+        }
+        i += 1
+    }
+    if slash == 0 {
+        return String.empty()
+    }
+    return String.from(path.slice(0, slash))
 }
 
 fun runApp(args: Vec<String>, pkgIndex: USize) -> I32 {

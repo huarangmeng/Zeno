@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
 # Zeno 日常快速自验证脚本（单趟构建 + 编译器自查/自测 + 定向测试，不触发完整自举重建）。
 #
-# 默认（不带 --test / --spec）执行 L1 编译器自验证闭环：
-#   1. 本地种子单趟构建 compiler -> out/dev/zeno
+# 默认（不带 --test / --spec）执行 L2 编译器自验证闭环：
+#   1. 本地种子单趟构建独立 CLI（packages/cli，含编译器内核）-> out/dev/zeno
 #   2. 新 out/dev/zeno 反向 check compiler（自查自身源码）
 #   3. 新 out/dev/zeno test compiler（执行编译器全部内置单元测试）
+#   4. test_build_pipeline.py 验证真实增量、缓存与公开摘要回归
+#
+# 分层约定见 docs/reference/TESTING.md：
+#   - --check-only 对应 L0；
+#   - --test/--spec/--filter 是按改动面收敛的 L1/L2；
+#   - --with-runtime 按依赖顺序先重建运行时归档，再构建链接新运行时的 CLI，
+#     最后用新 CLI 重新生成并校验运行时，避免旧归档造成假通过。
 #
 # 用法：
 #   scripts/dev_verify.sh [选项]
 #
 # 示例：
-#   scripts/dev_verify.sh                                   # L1：单趟构建 + 反向 check + 编译器全量自测
+#   scripts/dev_verify.sh                                   # L2：单趟构建 + 反向 check + 编译器自测 + 流水线回归
 #   scripts/dev_verify.sh --check-only                      # L0：仅用种子快速 check compiler
-#   scripts/dev_verify.sh --self-build                      # L1+：额外让 out/dev/zeno 发射自身 LLVM IR 验 codegen
-#   scripts/dev_verify.sh --test lib/zeno/alloc             # 构建并定向运行指定包测试
-#   scripts/dev_verify.sh --test compiler --filter resolve  # 按过滤条件定向跑测试
+#   scripts/dev_verify.sh --self-build                      # L2：额外让 out/dev/zeno 发射自身 LLVM IR 验 codegen
+#   scripts/dev_verify.sh --test packages/cli               # L1/L2：构建并定向运行 CLI 包测试
+#   scripts/dev_verify.sh --test packages/bench --filter coldStart  # 按过滤条件定向跑基准库测试
 #   scripts/dev_verify.sh --spec --category compile-pass    # 构建并跑指定分类 spec
-#   scripts/dev_verify.sh --with-runtime                    # 重编纯 Zeno 运行时并跑 4/4 烟雾测试
+#   scripts/dev_verify.sh --with-runtime                    # 先重建运行时归档，再构建 CLI 并用新 CLI 重验运行时
 
 set -euo pipefail
 
@@ -101,7 +108,7 @@ usage() {
   --self-test          强制执行新编译器 `test compiler`（无 --test/--spec 时默认开启）
   --self-build         让新编译器自编译发射一次 `out/dev/self.ll`，快速验证 codegen 路径
   --no-self            只构建 out/dev/zeno，不运行反向自查与编译器自测
-  --with-runtime       同步重编纯 Zeno 运行时到 out/dev/libzeno-runtime.{a,bc} 并跑 4/4 烟雾测试
+  --with-runtime       按编译顺序重建纯 Zeno 运行时到 out/dev/libzeno-runtime.{a,bc}，再构建链接新运行时的 CLI，并用新 CLI 重验运行时与 4/4 烟雾测试
   --test PATH          构建后用新编译器运行 `zeno test PATH`（可重复指定多个目标）
   --filter PATTERN     透传给 `--test` 与 `--spec` 的过滤关键字
   --spec               构建后运行 scripts/run_spec_tests.py
@@ -303,20 +310,12 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
     exit 0
 fi
 
-BUILD_ARGS=("build" "$SEED_PROD_COMPILER" "-o" "$OUT_BIN")
-if [[ "$RELEASE_MODE" -eq 1 ]]; then
-    BUILD_ARGS+=("--release")
-fi
-
-echo "==> [L1] 单趟构建 $COMPILER_ARG -> $OUT_BIN"
-(cd "$ROOT" && ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" "$SEED_PROD_BIN" "${BUILD_ARGS[@]}")
-
-ACTIVE_RT_DIR="$SEED_RUNTIME_DIR"
-if [[ "$WITH_RUNTIME" -eq 1 ]]; then
+OUT_RT_OBJ="${OUT_RT%.a}.o"
+OUT_RT_BC="${OUT_RT%.a}.bc"
+build_runtime_artifacts() {
+    local compiler="$1"
+    local runtime_dir="$2"
     mkdir -p "$ROOT/$(dirname "$OUT_RT")"
-    OUT_RT_OBJ="${OUT_RT%.a}.o"
-    OUT_RT_BC="${OUT_RT%.a}.bc"
-    echo "==> 重编纯 Zeno 运行时 $RUNTIME_ARG -> $OUT_RT + $OUT_RT_BC"
     (
         cd "$ROOT"
         RUNTIME_BUILD_ARGS=("build" "$RUNTIME_ARG")
@@ -324,14 +323,34 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
             RUNTIME_BUILD_ARGS+=("--release")
         fi
         RUNTIME_BUILD_ARGS+=("--emit" "obj" "-o" "$OUT_RT_OBJ")
-        "$ROOT/$OUT_BIN" "${RUNTIME_BUILD_ARGS[@]}"
+        ZENO_RUNTIME_DIR="$runtime_dir" "$compiler" "${RUNTIME_BUILD_ARGS[@]}"
         rm -f "$OUT_RT"
         ar rcs "$OUT_RT" "$OUT_RT_OBJ"
-        "$ROOT/$OUT_BIN" build "$RUNTIME_ARG" --release --emit bc -o "$OUT_RT_BC"
+        ZENO_RUNTIME_DIR="$runtime_dir" "$compiler" build "$RUNTIME_ARG" --release --emit bc -o "$OUT_RT_BC"
     )
+}
+
+ACTIVE_RT_DIR="$SEED_RUNTIME_DIR"
+if [[ "$WITH_RUNTIME" -eq 1 ]]; then
+    echo "==> [L1/runtime] 先用种子重建当前源码的运行时归档 -> $OUT_RT + $OUT_RT_BC"
+    build_runtime_artifacts "$SEED_PROD_BIN" "$SEED_RUNTIME_DIR"
     ACTIVE_RT_DIR="$(cd "$ROOT/$(dirname "$OUT_RT")" && pwd)"
+fi
+
+BUILD_TARGET="${SEED_PROD_CLI:-packages/cli}"
+BUILD_ARGS=("build" "$BUILD_TARGET" "-o" "$OUT_BIN")
+if [[ "$RELEASE_MODE" -eq 1 ]]; then
+    BUILD_ARGS+=("--release")
+fi
+
+echo "==> [L1] 单趟构建独立 CLI ($BUILD_TARGET) -> $OUT_BIN"
+(cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$SEED_PROD_BIN" "${BUILD_ARGS[@]}")
+
+if [[ "$WITH_RUNTIME" -eq 1 ]]; then
+    echo "==> [L2/runtime] 用新 CLI 重新生成运行时归档并跑 4/4 烟雾测试"
+    build_runtime_artifacts "$ROOT/$OUT_BIN" "$ACTIVE_RT_DIR"
     bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT_DIR/libzeno-runtime.a"
-    echo "==> 跨平台语义检查 (Darwin / Linux / Windows-gnu / Windows-msvc)"
+    echo "==> [L2/runtime] 跨平台语义检查 (Darwin / Linux / Windows-gnu / Windows-msvc)"
     for triple in \
         aarch64-apple-darwin \
         x86_64-unknown-linux-gnu \

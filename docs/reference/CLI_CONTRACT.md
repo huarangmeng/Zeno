@@ -1,6 +1,6 @@
 # Zeno CLI 与测试契约
 
-本文定义 `zeno` 编译器的命令行接口、诊断流、退出码及规格测试协议，作为工具链与测试驱动的唯一边界。
+本文定义 `zeno` 命令行接口、诊断流、退出码及规格测试协议，作为工具链与测试驱动的唯一边界。用户入口是独立 Zeno 应用 `packages/cli`；它在进程内复用 `compiler` 包的检查、构建、查询与编辑会话能力，并直接使用 `packages/bench` 完成基准分析与基线提升。`compiler` 包同时提供仅接受内部 `build` 命令的最小引擎入口，供自举链和 CLI 构建使用。
 
 ---
 
@@ -89,7 +89,7 @@ zeno benchmark promote <run-dir> <baseline-dir> [--force]
 
 - `<pkg>` 默认为 Release 构建标准 runner 应用，`--dev` 显式切换 Dev；`--build-only` 仅构建并输出可执行文件路径。`--` 后的参数原样传给标准 runner。非宿主目标执行目前不支持，驱动不会静默回退到本机二进制。
 - runner 打印 `--list` 描述行与 `--output-dir` 报告目录；`run.json` 的 `status` 必须为 `complete`，`samples.jsonl` 的条数与 SHA-256 摘要必须一致。
-- `compare` 读取两个 run 目录，默认以 `regression` 门禁判定：失败返回 `1`，输入/格式/环境错误返回 `2`，否则返回 `0`。机器可读 JSON 包含每用例的 `verdict`、配对 replicate 数、几何均值比值与 bootstrap 区间，以及门禁计数。
+- `compare` 读取两个 run 目录，默认以 `regression` 门禁判定：失败返回 `1`，输入/格式/环境错误返回 `2`，否则返回 `0`。机器可读 JSON 包含比较方法版本、策略参数、每用例的 `verdict`、配对 replicate 数、几何均值比值与 bootstrap 区间，以及门禁计数。
 - `promote` 只接受完整且校验通过的 run；目标基线已存在时必须显式 `--force`，否则拒绝覆盖。
 
 ### 2.5 `zeno manifest-check` 与 `zeno package-check`

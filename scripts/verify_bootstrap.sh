@@ -8,15 +8,16 @@
 #     -> stages/compiler2.ll + stages/zeno2              (零 C++ 编译器)
 #     -> stages/runtime2.ll + stages/rt2/{libzeno-runtime.a,libzeno-runtime.bc}
 #     -> stages/compiler3.ll + stages/zeno3              (零 C++ 编译器复编)
+#     -> stages/cli2                                     (独立 CLI，用引擎 + rt2 构建)
 #   门禁断言：
 #     1. runtime1.ll == runtime2.ll   (运行时字节级不动点)
 #     2. compiler2.ll == compiler3.ll (编译器字节级不动点)
 #     3. zeno2 / zeno3 零 libc++ / libstdc++ 依赖
 #     4. tests/runtime/run_smoke.sh 4/4 运行时测试通过（148/148 runtime.<mod>.<name> 符号）
 #     5. zeno test compiler 编译器自身全部单元测试通过
-#     6. zeno2 / zeno3 均通过全量 tests/spec + package-tests + examples 且 JSON 诊断字节一致
+#     6. 独立 CLI 通过全量 tests/spec + package-tests + examples，且 zeno2/zeno3 的 JSON 诊断字节一致
 #   最终发布无后缀产物：
-#     out/bootstrap/zeno
+#     out/bootstrap/zeno                              (独立 CLI，兼作下一代种子)
 #     out/bootstrap/libzeno-runtime.a
 #     out/bootstrap/libzeno-runtime.bc
 #
@@ -369,6 +370,10 @@ RT2_BC="$RT2_DIR/libzeno-runtime.bc"
 mkdir -p "$RT0_DIR" "$RT1_DIR" "$RT2_DIR"
 COMP2_LL="$STAGES_PATH/compiler2.ll"
 COMP3_LL="$STAGES_PATH/compiler3.ll"
+CLI2_BIN="$STAGES_PATH/cli2"
+CLI2_CACHE="$STAGES_PATH/cli-cache2"
+CLI3_BIN="$STAGES_PATH/cli3"
+CLI3_CACHE="$STAGES_PATH/cli-cache3"
 FINAL_BIN="$OUT_PATH/zeno"
 FINAL_RT="$OUT_PATH/libzeno-runtime.a"
 FINAL_RT_BC="$OUT_PATH/libzeno-runtime.bc"
@@ -608,24 +613,46 @@ fi
 BOOT_T5="$SECONDS"
 fi
 
+build_standalone_cli() {
+    local engine="$1"
+    local runtime_dir="$2"
+    local output="$3"
+    local cache="$4"
+    rm -rf "$cache"
+    mkdir -p "$(dirname "$output")"
+    (
+        cd "$ROOT"
+        ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build packages/cli \
+            ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+            --cache-dir "$cache" -o "$output"
+    )
+}
+
+echo "==> 构建独立 Zeno CLI (packages/cli) -> $CLI2_BIN"
+if ! build_standalone_cli "$ZENO2_BIN" "$RT2_DIR" "$CLI2_BIN" "$CLI2_CACHE"; then
+    echo "FAIL: 独立 Zeno CLI 构建失败" >&2
+    exit 1
+fi
+
 # 6. 零 C++ 链接 + 并行运行运行时/FFI/编译器单测/端到端流水线门禁
 echo "==> [6/6] 零 C++ 依赖、运行时烟雾、FFI、编译器自测与流水线并发门禁"
 check_zero_cpp_linkage "$ZENO2_BIN" "zeno2"
 if [[ "$BUILT_ZENO3" -eq 1 ]]; then
     check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
 fi
+check_zero_cpp_linkage "$CLI2_BIN" "cli2"
 
 LOGS_DIR="$STAGES_PATH/logs"
 mkdir -p "$LOGS_DIR"
 
 (bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB") >"$LOGS_DIR/runtime_smoke.log" 2>&1 &
 PID_RT=$!
-(ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$ZENO2_BIN" "$RT2_LIB") >"$LOGS_DIR/ffi_smoke.log" 2>&1 &
+(ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$CLI2_BIN" "$RT2_LIB") >"$LOGS_DIR/ffi_smoke.log" 2>&1 &
 PID_FFI=$!
-(cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" test "$COMPILER_ARG") >"$LOGS_DIR/compiler_test.log" 2>&1 &
+(cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG") >"$LOGS_DIR/compiler_test.log" 2>&1 &
 PID_CTEST=$!
 (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
-    "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$ZENO2_BIN" --jobs "$SPEC_JOBS") >"$LOGS_DIR/pipeline.log" 2>&1 &
+    "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$CLI2_BIN" --jobs "$SPEC_JOBS") >"$LOGS_DIR/pipeline.log" 2>&1 &
 PID_PIPE=$!
 (
     set -euo pipefail
@@ -636,9 +663,9 @@ PID_PIPE=$!
         x86_64-pc-windows-gnu \
         x86_64-pc-windows-msvc; do
         echo "==> check $RUNTIME_ARG ($triple)"
-        ZENO_HOST_TRIPLE="$triple" "$ZENO2_BIN" check "$RUNTIME_ARG"
+        ZENO_HOST_TRIPLE="$triple" "$CLI2_BIN" check "$RUNTIME_ARG"
         echo "==> check lib/zeno/std ($triple)"
-        ZENO_HOST_TRIPLE="$triple" "$ZENO2_BIN" check lib/zeno/std
+        ZENO_HOST_TRIPLE="$triple" "$CLI2_BIN" check lib/zeno/std
     done
 ) >"$LOGS_DIR/cross_os_check.log" 2>&1 &
 PID_CROSS_OS=$!
@@ -682,12 +709,12 @@ if [[ "$SINGLE_GEN" -eq 0 && "$COMPILER_ARG" == "compiler" ]]; then
     echo "==> 大工程增量与干净 Dev 构建 IR 清单对照"
     (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
         "$PYTHON_BIN" "$SCRIPT_DIR/test_compiler_incremental_ir.py" \
-        --compiler "$ZENO2_BIN" --project "$ROOT/compiler")
+        --compiler "$CLI2_BIN" --project "$ROOT/compiler")
 fi
 BOOT_T6="$SECONDS"
 
 publish_final_artifacts() {
-    cp "$ZENO2_BIN" "$FINAL_BIN.tmp"
+    cp "$CLI2_BIN" "$FINAL_BIN.tmp"
     chmod +x "$FINAL_BIN.tmp"
     mv "$FINAL_BIN.tmp" "$FINAL_BIN"
     cp "$RT2_LIB" "$FINAL_RT.tmp"
@@ -738,9 +765,14 @@ SPEC_DRIVER="$SCRIPT_DIR/run_spec_tests.py"
 REPORT_DIR="$STAGES_PATH/spec-reports"
 mkdir -p "$REPORT_DIR"
 
-SPEC_TARGETS=("zeno2:$ZENO2_BIN")
+SPEC_TARGETS=("zeno2:$CLI2_BIN")
 if [[ "$COMPARE_SPEC" -eq 1 ]]; then
-    SPEC_TARGETS+=("zeno3:$ZENO3_BIN")
+    echo "==> 构建跨代独立 CLI (packages/cli，由 zeno3 构建) -> $CLI3_BIN"
+    if ! build_standalone_cli "$ZENO3_BIN" "$RT2_DIR" "$CLI3_BIN" "$CLI3_CACHE"; then
+        echo "FAIL: 跨代独立 Zeno CLI 构建失败" >&2
+        exit 1
+    fi
+    SPEC_TARGETS+=("zeno3:$CLI3_BIN")
 fi
 
 for pair in "${SPEC_TARGETS[@]}"; do

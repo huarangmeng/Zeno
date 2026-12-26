@@ -1,6 +1,6 @@
 # Zeno Benchmark：库、执行协议与性能比较的顶层设计
 
-**状态：层次 A 已实现并合入主干；层次 B/C/D 的库模块与 `zeno benchmark` CLI 驱动已实现，硬件计数器与远程目标目前按能力协商显式报告为不受支持。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前已经实现的是 `benchmark/**/*.zn`、`[benchmark.dependencies]`、`zeno check <pkg> --benchmark`，以及 `packages/bench/` 中的作者库、本机同步/异步、冷启动与 allocator 适配器、子进程隔离 runner、版本化样本/报告读写、离线比较、基线提升和门禁策略（层次 A/B/C/D 核心能力）。`iterBatched` 的 fixture 目前通过 `Mutex<T>` 独占租借适配现行可调用签名，校验在停表后逐批执行。`zeno benchmark` 驱动负责构建并在独立进程中执行标准 runner，离线比较与基线提升由 `zeno benchmark compare` / `zeno benchmark promote` 提供。代码示意表达调用和所有权契约，不是现行 Zeno 可编译示例。
+**状态：层次 A 已实现并合入主干；层次 B/C/D 的库模块与 `zeno benchmark` CLI 驱动已实现，硬件计数器与远程目标目前按能力协商显式报告为不受支持。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前已经实现的是 `benchmark/**/*.zn`、`[benchmark.dependencies]`、`zeno check <pkg> --benchmark`，以及 `packages/bench/` 中的作者库、本机同步/异步、冷启动与 allocator 适配器、子进程隔离 runner、版本化样本/报告读写、离线比较、基线提升和门禁策略（层次 A/B/C/D 核心能力）。`iterBatched` 的 fixture 目前通过 `Mutex<T>` 独占租借适配现行可调用签名，校验在停表后逐批执行。独立 Zeno CLI（`packages/cli`）负责使用编译器构建并启动标准 runner；离线比较与基线提升由 `zeno benchmark compare` / `zeno benchmark promote` 直接复用 `packages/bench` 实现。代码示意表达调用和所有权契约，不是现行 Zeno 可编译示例。
 
 ## 1. 总决策：把“如何测”与“如何作出结论”分开
 

@@ -14,6 +14,7 @@
   - tests/spec/codegen-*/<case>/*.toml     zeno layout-check --format json
   - tests/spec/incremental-*/<case>/*.toml zeno incremental-check --format json
   - compiler/runtime/lib/zeno/*/tests/    zeno test <pkg> --diagnostic-format json
+  - packages/{cli,bench}/                  zeno test <pkg> --diagnostic-format json
   - examples/*.zn                         zeno test（hello.zn 额外 build + 运行核对）
 
 脚本只依赖 Python 3 标准库。默认从仓库根解析测试路径，也可用
@@ -78,6 +79,8 @@ PACKAGE_TEST_PACKAGES: tuple[tuple[str, str], ...] = (
     ("core", "lib/zeno/core"),
     ("alloc", "lib/zeno/alloc"),
     ("std", "lib/zeno/std"),
+    ("cli", "packages/cli"),
+    ("bench", "packages/bench"),
 )
 
 

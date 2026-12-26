@@ -29,3 +29,5 @@ if __name__ == "__main__":
     for name in ("core", "alloc", "runtime", "std"):
         source = root / runtime if name == "runtime" else root / "lib/zeno" / name
         copy_package(source, view / "lib/zeno" / name)
+    for name in ("bench", "cli"):
+        copy_package(root / "packages" / name, view / "packages" / name)
