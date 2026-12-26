@@ -20,10 +20,11 @@ use std.time.Instant
 use zeno.arena.CodegenUnitArena
 use zeno.backend.cguCost.{loadCguCostHistoryMicros, saveCguCostHistoryMicros}
 use zeno.backend.link.{
-    ToolchainResult, UnitCompileOutcome, buildDevLinkArgs, buildUnitCompileFlags,
-    clangTargetTriple, compileUnitJob, computeDevLinkInputFingerprint, executableOutputPath,
-    isWindowsTriple, linkCompiledUnitObjects, makeToolchainDiagnostic, persistZln3LinkPlan,
-    verifyLinkOutputMatchesForSkip,
+    ToolchainResult, UnitCompileOutcome, buildDevDylibExecutableLinkArgs,
+    buildDevLinkArgsWithLinker, buildUnitCompileFlagsForOptions, clangTargetTriple,
+    compileUnitJob, computeDevLinkInputFingerprint, executableOutputPath, isWindowsTriple,
+    linkCompiledUnitObjects, makeToolchainDiagnostic, persistZln3LinkPlan,
+    prepareUpstreamDevDylibs, shouldUseDevDylib, verifyLinkOutputMatchesForSkip,
 }
 use zeno.cache.store.{
     VerifiedObject,
@@ -39,6 +40,7 @@ use zeno.emitLlvm.{
 use zeno.hir.HirModule
 use zeno.manifest.TargetProfile
 use zeno.mir.{LlvmEmitOptions, MirModule}
+use zeno.packageArtifactTypes.{UpstreamPackageGroup, cloneUpstreamPackageGroups}
 use zeno.scheduler.{BoundedQueue, BuildScheduler}
 use zeno.stableId.{fastDigestBytes, hash256ToHex}
 
@@ -607,6 +609,10 @@ pub struct StagedOverlappedUnits {
     orderedObjectKeys: Vec<String>
     extraUpstreamObjectStoreDirs: Vec<String>
     extraUpstreamObjectKeys: Vec<String>
+    upstreamPackageGroups: Vec<UpstreamPackageGroup>
+    triple: String
+    profile: TargetProfile
+    runtimePath: String
 }
 
 fun failedStagedUnits(move diags: Vec<Diagnostic>, llvmNs: U64) -> StagedOverlappedUnits {
@@ -629,6 +635,10 @@ fun failedStagedUnits(move diags: Vec<Diagnostic>, llvmNs: U64) -> StagedOverlap
         orderedObjectKeys: Vec::<String>.withCapacity(0),
         extraUpstreamObjectStoreDirs: Vec::<String>.withCapacity(0),
         extraUpstreamObjectKeys: Vec::<String>.withCapacity(0),
+        upstreamPackageGroups: Vec::<UpstreamPackageGroup>.withCapacity(0),
+        triple: String.empty(),
+        profile: .Hosted,
+        runtimePath: String.empty(),
     }
 }
 
@@ -651,11 +661,14 @@ pub fun runOverlappedUnitCodegen(
     objectKeys: Vec<String>,
     extraUpstreamObjectStoreDirs: Vec<String>,
     extraUpstreamObjectKeys: Vec<String>,
+    upstreamPackageGroups: Vec<UpstreamPackageGroup>,
     move verified: Vec<Option<VerifiedObject>>,
 ) -> StagedOverlappedUnits {
     var diagnostics = Vec::<Diagnostic>.withCapacity(4)
     let count = objectKeys.len()
     let upstreamCount = extraUpstreamObjectKeys.len()
+    let useDevDylib = shouldUseDevDylib(options, profile, triple) &&
+        upstreamPackageGroups.len() > 0 && buildRoot.len() > 0
     if count == 0 || count + upstreamCount > 1024 || hits.len() < count ||
         extraUpstreamObjectStoreDirs.len() < upstreamCount {
         diagnostics.push(makeToolchainDiagnostic("invalid codegen unit plan"))
@@ -663,26 +676,29 @@ pub fun runOverlappedUnitCodegen(
     }
     let actualOutput = executableOutputPath(outputPath, triple, false)
     ensureParentDirectory(actualOutput.view())
-    let linkArgs = buildDevLinkArgs(
+    let linkArgs = buildDevLinkArgsWithLinker(
         triple,
         profile,
         runtimePath,
         actualOutput.view(),
         options.compile,
         buildRoot,
+        options.linker.view(),
     )
 
     let canonRootBuild = if buildRoot.len() > 0 { canonicalPathOrRaw(buildRoot) } else { String.empty() }
     var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
     var orderedObjectKeys = Vec::<String>.withCapacity(upstreamCount + count)
-    for ui in 0..upstreamCount {
-        let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
-        if upStore.len() > 0 {
-            orderedStoreDirs.push(String.from(upStore))
-        } else {
-            orderedStoreDirs.push(String.from(canonRootBuild.view()))
+    if !useDevDylib {
+        for ui in 0..upstreamCount {
+            let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
+            if upStore.len() > 0 {
+                orderedStoreDirs.push(String.from(upStore))
+            } else {
+                orderedStoreDirs.push(String.from(canonRootBuild.view()))
+            }
+            orderedObjectKeys.push(String.from(extraUpstreamObjectKeys.at(ui).view()))
         }
-        orderedObjectKeys.push(String.from(extraUpstreamObjectKeys.at(ui).view()))
     }
     for ki in 0..count {
         orderedStoreDirs.push(String.from(canonRootBuild.view()))
@@ -720,7 +736,7 @@ pub fun runOverlappedUnitCodegen(
         }
     }
     let tempDir = String.from(temp.path())
-    let compileFlags = buildUnitCompileFlags(options.compile, triple)
+    let compileFlags = buildUnitCompileFlagsForOptions(options, options.compile, triple)
 
     let prevHistory = loadCguCostHistoryMicros(buildRoot, count)
     var scheduledOrder = Vec::<USize>.withCapacity(dirtyUnitIds.len())
@@ -758,6 +774,7 @@ pub fun runOverlappedUnitCodegen(
         workers = 1
     }
 
+    let objOffset: USize = if useDevDylib { 0 } else { upstreamCount }
     let wallStart = Instant.now()
     let runRes = scheduler.runAsync(runProducerConsumerCodegen(
         move sessionOpt,
@@ -768,7 +785,7 @@ pub fun runOverlappedUnitCodegen(
         String.from(buildRoot),
         move compileFlags,
         String.from(tempDir.view()),
-        upstreamCount,
+        objOffset,
         true,
         workers,
         scheduler.maxQueuedIr,
@@ -861,12 +878,17 @@ pub fun runOverlappedUnitCodegen(
         orderedObjectKeys: move orderedObjectKeys,
         extraUpstreamObjectStoreDirs: extraUpstreamObjectStoreDirs.clone(),
         extraUpstreamObjectKeys: extraUpstreamObjectKeys.clone(),
+        upstreamPackageGroups: cloneUpstreamPackageGroups(upstreamPackageGroups),
+        triple: String.from(triple),
+        profile: profile,
+        runtimePath: String.from(runtimePath),
     }
 }
 
 /// Phase B of root multi-unit compilation: links staged root objects together
-/// with upstream package objects in canonical ascending order once all upstream
-/// `ObjectReady` jobs have completed.
+/// with upstream package objects (or cached Dev package dylibs when `--dev-dylib`
+/// is enabled) in canonical ascending order once all upstream `ObjectReady` jobs
+/// have completed.
 pub fun finishStagedOverlappedLink(
     options: CliOptions,
     buildRoot: Text,
@@ -879,26 +901,73 @@ pub fun finishStagedOverlappedLink(
     if !staged.ok {
         return failedOverlappedOutcome(move diagnostics, llvmNs)
     }
-    let linkRes = linkCompiledUnitObjects(
+    var finalLinkArgs = move staged.linkArgs
+    var finalLinkHash = move staged.linkInputHash
+    var finalExtraDirs = move staged.extraUpstreamObjectStoreDirs
+    var finalExtraKeys = move staged.extraUpstreamObjectKeys
+    var extraCacheRead: USize = 0
+    var dylibLinkNs: U64 = 0
+    if shouldUseDevDylib(options, staged.profile, staged.triple.view()) &&
+        staged.upstreamPackageGroups.len() > 0 && buildRoot.len() > 0 {
+        let prep = prepareUpstreamDevDylibs(
+            options,
+            buildRoot,
+            clangPath,
+            staged.triple.view(),
+            staged.profile,
+            staged.runtimePath.view(),
+            staged.upstreamPackageGroups,
+            mut diagnostics,
+        )
+        if !prep.ok {
+            let _ = move staged.tempDirGuard
+            return failedOverlappedOutcome(move diagnostics, llvmNs)
+        }
+        if prep.active {
+            extraCacheRead = prep.cacheRead
+            dylibLinkNs = prep.linkNs
+            finalLinkArgs = buildDevDylibExecutableLinkArgs(
+                staged.triple.view(),
+                staged.profile,
+                staged.actualOutput.view(),
+                options.compile,
+                buildRoot,
+                options.linker.view(),
+                prep,
+            )
+            finalExtraDirs = Vec::<String>.withCapacity(0)
+            finalExtraKeys = Vec::<String>.withCapacity(0)
+            finalLinkHash = computeDevLinkInputFingerprint(
+                buildRoot,
+                clangPath,
+                staged.runtimePath.view(),
+                finalLinkArgs,
+                staged.orderedStoreDirs,
+                staged.orderedObjectKeys,
+            )
+        }
+    }
+    var linkRes = linkCompiledUnitObjects(
         options,
         buildRoot,
         receipt,
         clangPath,
         staged.actualOutput.view(),
-        staged.linkArgs,
-        staged.linkInputHash.view(),
+        finalLinkArgs,
+        finalLinkHash.view(),
         staged.orderedStoreDirs,
         staged.orderedObjectKeys,
-        staged.extraUpstreamObjectStoreDirs,
-        staged.extraUpstreamObjectKeys,
+        finalExtraDirs,
+        finalExtraKeys,
         staged.tempDirPath.view(),
         staged.totalUnits,
         staged.restoredCount,
         staged.compileWallNs,
-        staged.cacheRead,
+        staged.cacheRead + extraCacheRead,
         staged.cacheWrite,
         mut diagnostics,
     )
+    linkRes.linkNs +%= dylibLinkNs
     // Keep `staged.tempDirGuard` alive until `linkCompiledUnitObjects` returns.
     let _ = move staged.tempDirGuard
     return OverlappedPipelineOutcome {
@@ -928,6 +997,7 @@ pub fun runOverlappedUnitsAndLink(
     objectKeys: Vec<String>,
     extraUpstreamObjectStoreDirs: Vec<String>,
     extraUpstreamObjectKeys: Vec<String>,
+    upstreamPackageGroups: Vec<UpstreamPackageGroup>,
     move verified: Vec<Option<VerifiedObject>>,
 ) -> OverlappedPipelineOutcome {
     var diagnostics = Vec::<Diagnostic>.withCapacity(4)
@@ -948,25 +1018,55 @@ pub fun runOverlappedUnitsAndLink(
     if allHits && buildRoot.len() > 0 {
         let actualOutput = executableOutputPath(outputPath, triple, false)
         ensureParentDirectory(actualOutput.view())
-        let linkArgs = buildDevLinkArgs(
+        let useDevDylib = shouldUseDevDylib(options, profile, triple) &&
+            upstreamPackageGroups.len() > 0
+        var linkArgs = buildDevLinkArgsWithLinker(
             triple,
             profile,
             runtimePath,
             actualOutput.view(),
             options.compile,
             buildRoot,
+            options.linker.view(),
         )
         let canonRootBuild = canonicalPathOrRaw(buildRoot)
         var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
         var orderedObjectKeys = Vec::<String>.withCapacity(upstreamCount + count)
-        for ui in 0..upstreamCount {
-            let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
-            if upStore.len() > 0 {
-                orderedStoreDirs.push(String.from(upStore))
-            } else {
-                orderedStoreDirs.push(String.from(canonRootBuild.view()))
+        if useDevDylib {
+            let prep = prepareUpstreamDevDylibs(
+                options,
+                buildRoot,
+                clangPath,
+                triple,
+                profile,
+                runtimePath,
+                upstreamPackageGroups,
+                mut diagnostics,
+            )
+            if !prep.ok {
+                return failedOverlappedOutcome(move diagnostics, 0)
             }
-            orderedObjectKeys.push(String.from(extraUpstreamObjectKeys.at(ui).view()))
+            if prep.active {
+                linkArgs = buildDevDylibExecutableLinkArgs(
+                    triple,
+                    profile,
+                    actualOutput.view(),
+                    options.compile,
+                    buildRoot,
+                    options.linker.view(),
+                    prep,
+                )
+            }
+        } else {
+            for ui in 0..upstreamCount {
+                let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
+                if upStore.len() > 0 {
+                    orderedStoreDirs.push(String.from(upStore))
+                } else {
+                    orderedStoreDirs.push(String.from(canonRootBuild.view()))
+                }
+                orderedObjectKeys.push(String.from(extraUpstreamObjectKeys.at(ui).view()))
+            }
         }
         for ki in 0..count {
             orderedStoreDirs.push(String.from(canonRootBuild.view()))
@@ -1031,6 +1131,7 @@ pub fun runOverlappedUnitsAndLink(
         objectKeys,
         extraUpstreamObjectStoreDirs,
         extraUpstreamObjectKeys,
+        upstreamPackageGroups,
         move verified,
     )
     return finishStagedOverlappedLink(options, buildRoot, receipt, clangPath, move staged)
@@ -1123,7 +1224,7 @@ pub fun compilePackageUnitsOverlapped(
     }
     let tempDir = String.from(temp.path())
 
-    let compileFlags = buildUnitCompileFlags(options.compile, triple)
+    let compileFlags = buildUnitCompileFlagsForOptions(options, options.compile, triple)
 
     let prevHistory = loadCguCostHistoryMicros(pkgStoreDir, count)
     let scheduledOrder = scheduleDirtyUnitsForSession(session, dirtyUnitIds, prevHistory)

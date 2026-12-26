@@ -1,0 +1,1763 @@
+//! Per-workspace resident compilation daemon (`zenod`) for Stage 2.
+//!
+//! Pure-Zeno implementation (zero `trust`, zero C/Rust FFI) providing:
+//! - Deterministic per-workspace endpoint discovery (`~/.zeno/daemon/<key16>/` or `$ZENO_DAEMON_DIR`)
+//! - Memory-resident `FileSummaryCache` + `ModuleSummaryCache` with bounded memory budget
+//! - Background file watching + monotonic `Revision` tracking
+//! - Low-priority speculative prewarm of changed `.zn` files that yields immediately
+//!   when a foreground request arrives
+//! - Two complementary IPC transports:
+//!   1. Stdio NDJSON (`zeno daemon stdio <workspace>`) for IDE/tool persistent connections
+//!   2. Atomic filesystem mailbox (`zeno daemon start <workspace>`) for thin CLI clients
+//!      (`--daemon` / `ZENO_DAEMON=1`, always bypassed via `--no-daemon`)
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use alloc.shared.Shared
+use core.mem.replace
+use core.traits.Ordering
+use std.buffered.BufReader
+use std.env
+use std.fs.{
+    FileKind, createDirAll, exists, metadata, readDir, readToString, removeFile, writeAtomic,
+    writeText,
+}
+use std.io.{eprint, eprintln, print, println, stdin}
+use std.process.{Command, processId}
+use std.sync.{AtomicBool, Mutex, MutexGuard}
+use std.temp.TempDir
+use std.thread.Thread
+use std.time.{Duration, Instant, SystemTime, sleep, wallUnixNanos}
+use zeno.ast.{Annotation, AstArena, DocComment, ItemId, SourceFile, UseDecl}
+use zeno.cache.store.{cachedToolContentDigest, canonicalPathOrRaw}
+use zeno.cli.contextCmd.editorContext
+use zeno.cli.options.{
+    CliOptions, DiagnosticFormat, cloneCliOptions, defaultCliOptions, parseFormatValue, usageError,
+}
+use zeno.cli.previewCmd.runPreviewCommand
+use zeno.driver.buildState.{projectRootForOptions, resolveCacheLayoutForOptions}
+use zeno.driver.compileConfig.{
+    applyCompileFlag, applyPresetCompileConfig, isCompileFlag, releaseCompileConfig,
+}
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.hir.{LoadedModule, SourceOverlay}
+use zeno.manifest.zeroSpan
+use zeno.parse.parseSource
+use zeno.resolve.fileSummary.{
+    FileSummaryCache, cloneFileSummary, emptyFileSummaryCache, extractFileSummary,
+}
+use zeno.resolve.loader.{collectSourceFiles, computeModulePath, sortStrings}
+use zeno.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
+use zeno.resolve.osFilter.targetOsFromTriple
+use zeno.resolve.types.pathIsDirectory
+use zeno.session.run.{parseUsizeDigits, runResidentSourceCommand}
+use zeno.stableId.{Digest256, fingerprintText}
+use zeno.summaryTypes.{FileSummary, emptyFileSummary, emptyModuleSummary}
+
+// ============================================================================
+// Endpoint discovery & daemon.lock metadata
+// ============================================================================
+
+pub fun daemonBaseDir() -> String {
+    match env.var("ZENO_DAEMON_DIR") {
+        Some(dir) => {
+            if dir.len() > 0 {
+                return canonicalPathOrRaw(dir.view())
+            }
+        }
+        None => {}
+    }
+    match env.var("HOME") {
+        Some(home) => {
+            if home.len() > 0 {
+                return pathJoin(home.view(), ".zeno/daemon")
+            }
+        }
+        None => {}
+    }
+    return canonicalPathOrRaw("out/.zeno-daemon")
+}
+
+/// Computes the deterministic per-workspace daemon endpoint directory keyed on
+/// `(canonicalWorkspaceRoot, compilerDigest, cacheDirOverride)`.
+pub fun daemonEndpointDir(
+    workspaceRoot: Text,
+    compilerDigest: Text,
+    cacheDirOverride: Text,
+) -> String {
+    let canonWs = canonicalPathOrRaw(workspaceRoot)
+    let canonCache = if cacheDirOverride.len() > 0 {
+        canonicalPathOrRaw(cacheDirOverride)
+    } else {
+        String.empty()
+    }
+    var d = Digest256.new()
+    d.updateField("ZENOD_ENDPOINT_V1")
+    d.updateField(canonWs.view())
+    d.updateField(compilerDigest)
+    d.updateField(canonCache.view())
+    let key = d.finishHex()
+    let base = daemonBaseDir()
+    return pathJoin(base.view(), key.view().slice(0, 16))
+}
+
+fun daemonLockPath(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "daemon.lock")
+}
+
+fun daemonInboxDir(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "inbox")
+}
+
+fun daemonOutboxDir(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "outbox")
+}
+
+fun resolveCompilerDigestForDaemon(options: CliOptions) -> String {
+    if options.programPath.len() == 0 {
+        return String.from("dev")
+    }
+    let layout = resolveCacheLayoutForOptions(options)
+    let cacheDir: Text = if layout.queryRoot.len() > 0 {
+        layout.queryRoot.view()
+    } else {
+        layout.buildRoot.view()
+    }
+    if cacheDir.len() > 0 {
+        let dig = cachedToolContentDigest(cacheDir, options.programPath.view())
+        if dig.len() > 0 {
+            return move dig
+        }
+    }
+    var d = Digest256.new()
+    d.updateField("ZENOD_PROG_FALLBACK")
+    d.updateField(canonicalPathOrRaw(options.programPath.view()).view())
+    return d.finishHex()
+}
+
+struct DaemonLockInfo {
+    valid: Bool
+    pid: U64
+    workspace: String
+    compilerDigest: String
+    heartbeatUnixSecs: U64
+    revision: U64
+    requestsServed: U64
+}
+
+fun emptyLockInfo() -> DaemonLockInfo {
+    return DaemonLockInfo {
+        valid: false,
+        pid: 0,
+        workspace: String.empty(),
+        compilerDigest: String.empty(),
+        heartbeatUnixSecs: 0,
+        revision: 0,
+        requestsServed: 0,
+    }
+}
+
+fun jsonTextField(value: JsonValue, key: Text) -> Option<String> {
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return None
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return None
+    }
+    match obj.at(idx).asString() {
+        Some(s) => return Some(String.from(s))
+        None => return None
+    }
+}
+
+fun jsonU64Field(value: JsonValue, key: Text) -> Option<U64> {
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return None
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return None
+    }
+    return obj.at(idx).asU64()
+}
+
+fun jsonI64Field(value: JsonValue, key: Text) -> Option<I64> {
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return None
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return None
+    }
+    return obj.at(idx).asI64()
+}
+
+fun jsonBoolField(value: JsonValue, key: Text) -> Option<Bool> {
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return None
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return None
+    }
+    return obj.at(idx).asBool()
+}
+
+fun jsonStringArrayField(value: JsonValue, key: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(0)
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return move out
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return move out
+    }
+    match obj.at(idx).asArray() {
+        Some(arr) => {
+            for i in 0..arr.len() {
+                match arr.at(i).asString() {
+                    Some(s) => out.push(String.from(s))
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    return move out
+}
+
+fun readDaemonLock(endpointDir: Text) -> DaemonLockInfo {
+    let lockFile = daemonLockPath(endpointDir)
+    let text = match readToString(lockFile.view()) {
+        Ok(s) => move s
+        Err(_) => return emptyLockInfo()
+    }
+    let val = match parseJson(text.view()) {
+        Ok(v) => move v
+        Err(_) => return emptyLockInfo()
+    }
+    let pid = jsonU64Field(val, "pid").unwrapOr(0)
+    let ws = jsonTextField(val, "workspace").unwrapOr(String.empty())
+    let dig = jsonTextField(val, "compilerDigest").unwrapOr(String.empty())
+    let hb = jsonU64Field(val, "heartbeatUnixSecs").unwrapOr(0)
+    let rev = jsonU64Field(val, "revision").unwrapOr(0)
+    let reqs = jsonU64Field(val, "requestsServed").unwrapOr(0)
+    return DaemonLockInfo {
+        valid: pid > 0 && hb > 0,
+        pid: pid,
+        workspace: move ws,
+        compilerDigest: move dig,
+        heartbeatUnixSecs: hb,
+        revision: rev,
+        requestsServed: reqs,
+    }
+}
+
+fun isLockAlive(info: DaemonLockInfo, expectedDigest: Text) -> Bool {
+    if !info.valid {
+        return false
+    }
+    if expectedDigest.len() > 0 && info.compilerDigest.view() != expectedDigest {
+        return false
+    }
+    let now = SystemTime.now().unixSecs()
+    if now >= info.heartbeatUnixSecs && (now - info.heartbeatUnixSecs) > 8 {
+        return false
+    }
+    return true
+}
+
+fun writeDaemonLock(
+    endpointDir: Text,
+    workspace: Text,
+    compilerDigest: Text,
+    revision: U64,
+    requestsServed: U64,
+    watchedCount: USize,
+    residentFiles: USize,
+    residentMods: USize,
+    prewarmRuns: U64,
+    memBudgetMb: U64,
+) {
+    let _ = createDirAll(endpointDir)
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putU64("pid", processId())
+    w.putString("workspace", workspace)
+    w.putString("compilerDigest", compilerDigest)
+    w.putU64("heartbeatUnixSecs", SystemTime.now().unixSecs())
+    w.putU64("revision", revision)
+    w.putU64("requestsServed", requestsServed)
+    w.putU64("watchedFiles", watchedCount as U64)
+    w.putU64("residentFileSummaries", residentFiles as U64)
+    w.putU64("residentModuleSummaries", residentMods as U64)
+    w.putU64("prewarmRuns", prewarmRuns)
+    w.putU64("memBudgetMb", memBudgetMb)
+    w.endObject()
+    let lockText = w.finish()
+    let lockFile = daemonLockPath(endpointDir)
+    let _ = writeAtomic(lockFile.view(), lockText.asBytes())
+}
+
+// ============================================================================
+// File Watching, Revision Tracking, and Low-Priority Speculative Prewarm
+// ============================================================================
+
+pub struct WatchedFileMeta {
+    pub path: String
+    pub size: U64
+    pub modifiedUnixSecs: U64
+}
+
+fun sortWatchedFiles(mut items: Vec<WatchedFileMeta>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j - 1).path.view().cmp(items.at(j).path.view()) == Ordering.Greater {
+            items.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun collectWorkspaceWatchSnapshot(workspaceRoot: Text) -> Vec<WatchedFileMeta> {
+    var out = Vec::<WatchedFileMeta>.withCapacity(32)
+    if workspaceRoot.len() == 0 || !pathIsDirectory(workspaceRoot) {
+        return move out
+    }
+    var candidates = Vec::<String>.withCapacity(32)
+    candidates.push(pathJoin(workspaceRoot, "Zeno.toml"))
+    candidates.push(pathJoin(workspaceRoot, "Zeno.lock"))
+    let srcDir = pathJoin(workspaceRoot, "src")
+    if pathIsDirectory(srcDir.view()) {
+        var rels = Vec::<String>.withCapacity(32)
+        collectSourceFiles(srcDir.view(), "", mut rels)
+        sortStrings(mut rels)
+        for i in 0..rels.len() {
+            candidates.push(pathJoin(srcDir.view(), rels.at(i).view()))
+        }
+    }
+    let testsDir = pathJoin(workspaceRoot, "tests")
+    if pathIsDirectory(testsDir.view()) {
+        var rels = Vec::<String>.withCapacity(16)
+        collectSourceFiles(testsDir.view(), "", mut rels)
+        sortStrings(mut rels)
+        for i in 0..rels.len() {
+            candidates.push(pathJoin(testsDir.view(), rels.at(i).view()))
+        }
+    }
+    for i in 0..candidates.len() {
+        let p = candidates.at(i).view()
+        match metadata(p) {
+            Ok(info) => {
+                if info.kind == FileKind.File {
+                    out.push(WatchedFileMeta {
+                        path: String.from(p),
+                        size: info.size,
+                        modifiedUnixSecs: info.modifiedUnixSecs,
+                    })
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    sortWatchedFiles(mut out)
+    return move out
+}
+
+/// Scans `workspaceRoot` and compares against `prev`, updating `prev` in place
+/// and returning every added, modified, or removed path.
+pub fun scanWorkspaceChanges(workspaceRoot: Text, mut prev: Vec<WatchedFileMeta>) -> Vec<String> {
+    let curr = collectWorkspaceWatchSnapshot(workspaceRoot)
+    var changed = Vec::<String>.withCapacity(8)
+    var pi: USize = 0
+    var ci: USize = 0
+    while pi < prev.len() && ci < curr.len() {
+        let pItem = prev.at(pi)
+        let cItem = curr.at(ci)
+        let ord = pItem.path.view().cmp(cItem.path.view())
+        if ord == Ordering.Equal {
+            if pItem.size != cItem.size || pItem.modifiedUnixSecs != cItem.modifiedUnixSecs {
+                changed.push(String.from(cItem.path.view()))
+            }
+            pi += 1
+            ci += 1
+        } else if ord == Ordering.Less {
+            changed.push(String.from(pItem.path.view()))
+            pi += 1
+        } else {
+            changed.push(String.from(cItem.path.view()))
+            ci += 1
+        }
+    }
+    while pi < prev.len() {
+        changed.push(String.from(prev.at(pi).path.view()))
+        pi += 1
+    }
+    while ci < curr.len() {
+        changed.push(String.from(curr.at(ci).path.view()))
+        ci += 1
+    }
+    prev = move curr
+    return move changed
+}
+
+/// Extracts a standalone `FileSummary` (including `ItemTree` hash) for a single
+/// changed `.zn` file during low-priority speculative background prewarm.
+fun prewarmFileSummaryForPath(workspaceRoot: Text, fullPath: Text, targetOs: U8) -> Option<FileSummary> {
+    if !fullPath.endsWith(".zn") {
+        return None
+    }
+    let srcPrefix = pathJoin(workspaceRoot, "src")
+    var relPath = String.empty()
+    if fullPath.startsWith(srcPrefix.view()) && fullPath.len() > srcPrefix.len() + 1 {
+        relPath = String.from(fullPath.dropFirst(srcPrefix.len() + 1))
+    } else {
+        return None
+    }
+    let source = match readToString(fullPath) {
+        Ok(text) => move text
+        Err(_) => return None
+    }
+    let hash = fingerprintText(source.view())
+    let parsed = parseSource(0, source.view())
+    let modPath = computeModulePath("prewarm", relPath.view())
+    let loaded = LoadedModule {
+        id: 0,
+        fileId: 0,
+        packageName: String.empty(),
+        modulePath: move modPath,
+        filePath: String.from(fullPath),
+        displayPath: String.from(fullPath),
+        sourceText: move source,
+        sourceHash: move hash,
+        builtin: false,
+        hosted: true,
+        isTest: false,
+        parsed: true,
+        osExcluded: false,
+        fileSummaryReused: false,
+        moduleSummaryReused: false,
+        fromPreloadedArtifact: false,
+        installedPackage: false,
+        templateUnavailable: false,
+        ast: move parsed.file,
+        arena: move parsed.arena,
+        importedModules: Vec::<USize>.withCapacity(0),
+        fileSummary: emptyFileSummary(),
+        hasModuleSummary: false,
+        moduleSummary: emptyModuleSummary(),
+    }
+    let summary = extractFileSummary(loaded, targetOs)
+    if !summary.valid {
+        return None
+    }
+    return Some(move summary)
+}
+
+// ============================================================================
+// Resident Workspace Cache & Memory Budget Enforcement
+// ============================================================================
+
+pub struct ResidentWorkspaceCache {
+    pub workspaceRoot: String
+    pub fileSummaries: FileSummaryCache
+    pub moduleSummaries: ModuleSummaryCache
+    pub memBudgetBytes: USize
+    pub estimatedBytes: USize
+}
+
+pub fun newResidentWorkspaceCache(workspaceRoot: Text, memBudgetMb: U64) -> ResidentWorkspaceCache {
+    let clampedMb: U64 = if memBudgetMb < 64 { 64 } else if memBudgetMb > 16384 { 16384 } else { memBudgetMb }
+    return ResidentWorkspaceCache {
+        workspaceRoot: String.from(workspaceRoot),
+        fileSummaries: emptyFileSummaryCache(),
+        moduleSummaries: emptyModuleSummaryCache(),
+        memBudgetBytes: (clampedMb as USize) * 1024 * 1024,
+        estimatedBytes: 0,
+    }
+}
+
+pub fun estimateResidentCacheBytes(cache: ResidentWorkspaceCache) -> USize {
+    var total: USize = 0
+    for i in 0..cache.fileSummaries.summaries.len() {
+        let fs = cache.fileSummaries.summaries.at(i)
+        total += fs.fileSpan.end.byte + fs.modulePath.len() + fs.decls.len() * 192 + 256
+    }
+    for i in 0..cache.moduleSummaries.summaries.len() {
+        let ms = cache.moduleSummaries.summaries.at(i)
+        total += ms.modulePath.len() + ms.typeDecls.len() * 256 +
+            (ms.exportedSymbols.len() + ms.privateSymbols.len()) * 192 + 512
+    }
+    return total
+}
+
+pub fun enforceMemoryBudget(mut cache: ResidentWorkspaceCache) {
+    let est = estimateResidentCacheBytes(cache)
+    cache.estimatedBytes = est
+    if est <= cache.memBudgetBytes {
+        return
+    }
+    // Trim module summaries first (cheapest to rehydrate from sharded .zms),
+    // then trim file summaries if still over budget.
+    if cache.moduleSummaries.summaries.len() > 0 {
+        cache.moduleSummaries = emptyModuleSummaryCache()
+    }
+    let afterMod = estimateResidentCacheBytes(cache)
+    if afterMod > cache.memBudgetBytes {
+        cache.fileSummaries = emptyFileSummaryCache()
+        cache.estimatedBytes = 0
+    } else {
+        cache.estimatedBytes = afterMod
+    }
+}
+
+// ============================================================================
+// Shared Background Watcher State
+// ============================================================================
+
+struct DaemonWatchState {
+    revision: U64
+    lastActivitySecs: U64
+    watchedFiles: Vec<WatchedFileMeta>
+    dirtyPaths: Vec<String>
+    prewarmedSummaries: Vec<FileSummary>
+    prewarmRuns: U64
+    requestsServed: U64
+    residentFiles: USize
+    residentMods: USize
+}
+
+struct DaemonControl {
+    workspaceRoot: String
+    endpointDir: String
+    compilerDigest: String
+    targetOs: U8
+    idleSecs: U64
+    memBudgetMb: U64
+    useMailboxLock: Bool
+    foregroundBusy: AtomicBool
+    stopRequested: AtomicBool
+    state: Mutex<DaemonWatchState>
+}
+
+fun readRevision(ctrl: Shared<DaemonControl>) -> U64 {
+    let g = ctrl.state.lock()
+    let r = g.revision
+    MutexGuard.unlock(move g)
+    return r
+}
+
+fun bumpRevision(ctrl: Shared<DaemonControl>) -> U64 {
+    var g = ctrl.state.lock()
+    g.revision += 1
+    let r = g.revision
+    MutexGuard.unlock(move g)
+    return r
+}
+
+fun touchActivity(ctrl: Shared<DaemonControl>) {
+    var g = ctrl.state.lock()
+    g.lastActivitySecs = SystemTime.now().unixSecs()
+    MutexGuard.unlock(move g)
+}
+
+fun watchDaemonBackground(ctrl: Shared<DaemonControl>) -> USize {
+    var lastHeartbeat = SystemTime.now().unixSecs()
+    loop {
+        if ctrl.stopRequested.load() {
+            break
+        }
+        let now = SystemTime.now().unixSecs()
+        let gAct = ctrl.state.lock()
+        let lastAct = gAct.lastActivitySecs
+        MutexGuard.unlock(move gAct)
+        if ctrl.idleSecs > 0 && now >= lastAct && (now - lastAct) >= ctrl.idleSecs &&
+            !ctrl.foregroundBusy.load() {
+            ctrl.stopRequested.store(true)
+            break
+        }
+
+        // Poll workspace files when foreground is idle
+        if !ctrl.foregroundBusy.load() {
+            var guard = ctrl.state.lock()
+            var prev = replace(mut guard.watchedFiles, Vec::<WatchedFileMeta>.withCapacity(0))
+            let changed = scanWorkspaceChanges(ctrl.workspaceRoot.view(), mut prev)
+            guard.watchedFiles = move prev
+            if changed.len() > 0 {
+                guard.revision += 1
+                for i in 0..changed.len() {
+                    if guard.dirtyPaths.len() < 256 {
+                        guard.dirtyPaths.push(String.from(changed.at(i).view()))
+                    }
+                }
+            }
+            MutexGuard.unlock(move guard)
+
+            // Low-priority speculative prewarm: extract FileSummary + ItemTree for
+            // changed `.zn` files, yielding immediately if a foreground request starts.
+            if changed.len() > 0 {
+                var warmed = Vec::<FileSummary>.withCapacity(changed.len())
+                for ci in 0..changed.len() {
+                    if ctrl.foregroundBusy.load() || ctrl.stopRequested.load() {
+                        break
+                    }
+                    let path = changed.at(ci).view()
+                    match prewarmFileSummaryForPath(ctrl.workspaceRoot.view(), path, ctrl.targetOs) {
+                        Some(fs) => warmed.push(move fs)
+                        None => {}
+                    }
+                }
+                if warmed.len() > 0 {
+                    var g2 = ctrl.state.lock()
+                    g2.prewarmRuns += 1
+                    for wi in 0..warmed.len() {
+                        if g2.prewarmedSummaries.len() < 128 {
+                            g2.prewarmedSummaries.push(cloneFileSummary(warmed.at(wi), 0))
+                        }
+                    }
+                    MutexGuard.unlock(move g2)
+                }
+            }
+        }
+
+        // Periodic heartbeat into daemon.lock (every 1s)
+        if ctrl.useMailboxLock && (now >= lastHeartbeat + 1 || now < lastHeartbeat) {
+            lastHeartbeat = now
+            let g3 = ctrl.state.lock()
+            let curRev = g3.revision
+            let wc = g3.watchedFiles.len()
+            let rf = g3.residentFiles
+            let rm = g3.residentMods
+            let pr = g3.prewarmRuns
+            let rs = g3.requestsServed
+            MutexGuard.unlock(move g3)
+            writeDaemonLock(
+                ctrl.endpointDir.view(),
+                ctrl.workspaceRoot.view(),
+                ctrl.compilerDigest.view(),
+                curRev,
+                rs,
+                wc,
+                rf,
+                rm,
+                pr,
+                ctrl.memBudgetMb,
+            )
+        }
+
+        let _ = sleep(Duration.fromMillis(150))
+    }
+    return 0
+}
+
+// ============================================================================
+// Request Execution Engine (shared by Stdio & Mailbox transports)
+// ============================================================================
+
+struct DaemonExecResult {
+    exitCode: I32
+    revision: U64
+    stdoutText: String
+    stderrText: String
+    reason: String
+    shutdown: Bool
+}
+
+fun applyCliArgsToOptions(command: Text, rawArgs: Vec<String>, base: CliOptions) -> CliOptions {
+    var opts = cloneCliOptions(base)
+    var hasOpt = false
+    var hasLto = false
+    var idx: USize = 0
+    while idx < rawArgs.len() {
+        let text = rawArgs.at(idx).view()
+        if text == "--release" {
+            opts.releaseProfile = true
+            opts.compile = applyPresetCompileConfig(
+                releaseCompileConfig(),
+                opts.compile,
+                hasOpt,
+                hasLto,
+            )
+        } else if isCompileFlag(text) {
+            match applyCompileFlag(opts.compile, text) {
+                Ok(updated) => {
+                    opts.compile = updated
+                    if text.startsWith("-O") { hasOpt = true } else { hasLto = true }
+                }
+                Err(_) => {}
+            }
+        } else if text == "--changed" || text == "--affected" {
+            opts.changed = true
+        } else if text == "--lazy" {
+            opts.lazyCheck = true
+        } else if text == "--eager" {
+            opts.eagerCheck = true
+        } else if text == "--dev-dylib" {
+            opts.devDylib = true
+        } else if text == "--dev-static-link" {
+            opts.devStaticLink = true
+        } else if text == "--timings" {
+            opts.timings = true
+        } else if text == "--stats" {
+            opts.stats = true
+        } else if text == "--explain-rebuild" {
+            opts.explain = true
+        } else if text == "--exact" {
+            opts.testExact = true
+        } else if text == "--list" {
+            opts.testList = true
+        } else if text == "--update" {
+            opts.update = true
+        } else if text == "--check" {
+            opts.checkApi = true
+        } else if text == "--json" {
+            opts.format = DiagnosticFormat.Json
+        } else if text == "--format" || text.startsWith("--format=") ||
+            text == "--diagnostic-format" || text.startsWith("--diagnostic-format=") {
+            var val = String.empty()
+            if text.startsWith("--format=") {
+                val = String.from(text.dropFirst(9))
+            } else if text.startsWith("--diagnostic-format=") {
+                val = String.from(text.dropFirst(20))
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                val = String.from(rawArgs.at(idx).view())
+            }
+            match parseFormatValue(val.view()) {
+                Some(fmt) => { opts.format = fmt }
+                None => {}
+            }
+        } else if text == "-o" || text == "--output" || text.startsWith("--output=") {
+            if text.startsWith("--output=") {
+                opts.output = String.from(text.dropFirst(9))
+                opts.hasOutput = true
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.output = String.from(rawArgs.at(idx).view())
+                opts.hasOutput = true
+            }
+        } else if text == "--emit" || text.startsWith("--emit=") {
+            if text.startsWith("--emit=") {
+                opts.emitKind = String.from(text.dropFirst(7))
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.emitKind = String.from(rawArgs.at(idx).view())
+            }
+        } else if text == "--linker" || text.startsWith("--linker=") {
+            if text.startsWith("--linker=") {
+                opts.linker = String.from(text.dropFirst(9))
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.linker = String.from(rawArgs.at(idx).view())
+            }
+        } else if text == "--cache-dir" || text.startsWith("--cache-dir=") {
+            if text.startsWith("--cache-dir=") {
+                opts.cacheDir = String.from(text.dropFirst(12))
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.cacheDir = String.from(rawArgs.at(idx).view())
+            }
+        } else if text == "--clang" || text.startsWith("--clang=") {
+            if text.startsWith("--clang=") {
+                opts.clangPath = String.from(text.dropFirst(8))
+                opts.hasClang = true
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.clangPath = String.from(rawArgs.at(idx).view())
+                opts.hasClang = true
+            }
+        } else if text == "--filter" || text.startsWith("--filter=") {
+            if text.startsWith("--filter=") {
+                opts.testFilter = String.from(text.dropFirst(9))
+                opts.hasTestFilter = true
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.testFilter = String.from(rawArgs.at(idx).view())
+                opts.hasTestFilter = true
+            }
+        } else if text == "--jobs" || text.startsWith("--jobs=") {
+            var val = String.empty()
+            if text.startsWith("--jobs=") {
+                val = String.from(text.dropFirst(7))
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                val = String.from(rawArgs.at(idx).view())
+            }
+            let c = parseUsizeDigits(val.view()).unwrapOr(0)
+            if c > 0 && c <= 32 { opts.jobs = c }
+        } else if text == "--manifest" || text.startsWith("--manifest=") {
+            if text.startsWith("--manifest=") {
+                opts.manifestPath = String.from(text.dropFirst(11))
+                opts.hasManifest = true
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.manifestPath = String.from(rawArgs.at(idx).view())
+                opts.hasManifest = true
+            }
+        } else if text == "--report-json" || text.startsWith("--report-json=") {
+            if text.startsWith("--report-json=") {
+                opts.reportJsonPath = String.from(text.dropFirst(14))
+                opts.hasReportJson = true
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.reportJsonPath = String.from(rawArgs.at(idx).view())
+                opts.hasReportJson = true
+            }
+        } else if text == "--stats-json" || text.startsWith("--stats-json=") {
+            if text.startsWith("--stats-json=") {
+                opts.statsJsonPath = String.from(text.dropFirst(13))
+            } else if idx + 1 < rawArgs.len() {
+                idx += 1
+                opts.statsJsonPath = String.from(rawArgs.at(idx).view())
+            }
+        } else if text == "--daemon" || text == "--no-daemon" {
+            // handled by client
+        } else if !text.startsWith("-") && text.len() > 0 {
+            opts.input = String.from(text)
+            opts.hasInput = true
+        }
+        idx += 1
+    }
+    if command == "test" {
+        opts.testCommand = true
+    }
+    return move opts
+}
+
+fun buildStatusJson(ctrl: Shared<DaemonControl>, cache: ResidentWorkspaceCache) -> String {
+    let g = ctrl.state.lock()
+    let rev = g.revision
+    let watchedCount = g.watchedFiles.len()
+    let dirtyCount = g.dirtyPaths.len()
+    let prewarmRuns = g.prewarmRuns
+    let reqs = g.requestsServed
+    MutexGuard.unlock(move g)
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putString("status", "running")
+    w.putU64("pid", processId())
+    w.putString("workspace", ctrl.workspaceRoot.view())
+    w.putString("endpoint", ctrl.endpointDir.view())
+    w.putU64("revision", rev)
+    w.putU64("requestsServed", reqs)
+    w.putU64("watchedFiles", watchedCount as U64)
+    w.putU64("dirtyFiles", dirtyCount as U64)
+    w.putU64("prewarmRuns", prewarmRuns)
+    w.putU64("residentFileSummaries", cache.fileSummaries.summaries.len() as U64)
+    w.putU64("residentModuleSummaries", cache.moduleSummaries.summaries.len() as U64)
+    w.putU64("estimatedCacheBytes", estimateResidentCacheBytes(cache) as U64)
+    w.putU64("memBudgetMb", ctrl.memBudgetMb)
+    w.endObject()
+    return w.finish()
+}
+
+fun executeDaemonRequest(
+    base: CliOptions,
+    value: JsonValue,
+    ctrl: Shared<DaemonControl>,
+    mut cache: ResidentWorkspaceCache,
+    captureOutput: Bool,
+) -> DaemonExecResult {
+    touchActivity(ctrl.clone())
+    let method = jsonTextField(value, "method").unwrapOr(String.empty())
+    let m = method.view()
+
+    if m == "status" {
+        let jsonOut = buildStatusJson(ctrl.clone(), cache)
+        var out = String.from(jsonOut.view())
+        out.pushChar('\n')
+        return DaemonExecResult {
+            exitCode: 0,
+            revision: readRevision(ctrl.clone()),
+            stdoutText: move out,
+            stderrText: String.empty(),
+            reason: String.empty(),
+            shutdown: false,
+        }
+    }
+
+    if m == "shutdown" {
+        ctrl.stopRequested.store(true)
+        return DaemonExecResult {
+            exitCode: 0,
+            revision: readRevision(ctrl.clone()),
+            stdoutText: String.from("{{\"status\":\"stopping\"}}\n"),
+            stderrText: String.empty(),
+            reason: String.empty(),
+            shutdown: true,
+        }
+    }
+
+    if m == "notify-change" {
+        let paths = jsonStringArrayField(value, "paths")
+        let newRev = bumpRevision(ctrl.clone())
+        var g = ctrl.state.lock()
+        for pi in 0..paths.len() {
+            if g.dirtyPaths.len() < 256 {
+                g.dirtyPaths.push(String.from(paths.at(pi).view()))
+            }
+        }
+        MutexGuard.unlock(move g)
+        // Also eagerly prewarm any explicitly notified `.zn` paths right away.
+        var warmedCount: U64 = 0
+        for pi in 0..paths.len() {
+            match prewarmFileSummaryForPath(ctrl.workspaceRoot.view(), paths.at(pi).view(), ctrl.targetOs) {
+                Some(fs) => {
+                    if cache.fileSummaries.active {
+                        cache.fileSummaries.remember(fs)
+                    }
+                    warmedCount += 1
+                }
+                None => {}
+            }
+        }
+        var w = JsonTextWriter.compact(128)
+        w.beginObject()
+        w.putString("status", "ok")
+        w.putU64("revision", newRev)
+        w.putU64("notifiedPaths", paths.len() as U64)
+        w.putU64("prewarmed", warmedCount)
+        w.endObject()
+        var out = w.finish()
+        out.pushChar('\n')
+        return DaemonExecResult {
+            exitCode: 0,
+            revision: newRev,
+            stdoutText: move out,
+            stderrText: String.empty(),
+            reason: String.empty(),
+            shutdown: false,
+        }
+    }
+
+    // Foreground compilation / query request: pause speculative prewarm immediately.
+    ctrl.foregroundBusy.store(true)
+
+    // Drain any background-prewarmed FileSummaries into the resident cache
+    var g = ctrl.state.lock()
+    let drained = replace(mut g.prewarmedSummaries, Vec::<FileSummary>.withCapacity(0))
+    g.dirtyPaths.clear()
+    g.requestsServed += 1
+    MutexGuard.unlock(move g)
+    if cache.fileSummaries.active {
+        for di in 0..drained.len() {
+            cache.fileSummaries.remember(drained.at(di))
+        }
+    }
+
+    let rawArgs = jsonStringArrayField(value, "args")
+    var options = if rawArgs.len() > 0 {
+        applyCliArgsToOptions(m, rawArgs, base)
+    } else {
+        cloneCliOptions(base)
+    }
+    match jsonTextField(value, "input") {
+        Some(inp) => {
+            if inp.len() > 0 {
+                options.input = move inp
+                options.hasInput = true
+            }
+        }
+        None => {}
+    }
+    match jsonTextField(value, "output") {
+        Some(outp) => {
+            if outp.len() > 0 {
+                options.output = move outp
+                options.hasOutput = true
+            }
+        }
+        None => {}
+    }
+    match jsonTextField(value, "format") {
+        Some(fmt) => {
+            match parseFormatValue(fmt.view()) {
+                Some(parsedFmt) => { options.format = parsedFmt }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    if jsonBoolField(value, "release").unwrapOr(false) {
+        options.releaseProfile = true
+        options.compile = releaseCompileConfig()
+    }
+    if jsonBoolField(value, "changed").unwrapOr(false) {
+        options.changed = true
+    }
+    if jsonBoolField(value, "lazy").unwrapOr(false) {
+        options.lazyCheck = true
+    }
+    if jsonBoolField(value, "devDylib").unwrapOr(false) {
+        options.devDylib = true
+    }
+    match jsonTextField(value, "linker") {
+        Some(ld) => {
+            if ld.len() > 0 { options.linker = move ld }
+        }
+        None => {}
+    }
+    match jsonTextField(value, "filter") {
+        Some(flt) => {
+            if flt.len() > 0 {
+                options.testFilter = move flt
+                options.hasTestFilter = true
+            }
+        }
+        None => {}
+    }
+    var overlays = Vec::<SourceOverlay>.withCapacity(0)
+    match jsonTextField(value, "path") {
+        Some(ovPath) => {
+            match jsonTextField(value, "text") {
+                Some(ovText) => {
+                    if ovPath.len() > 0 {
+                        options.hasOverlay = true
+                        overlays.push(SourceOverlay { path: move ovPath, text: move ovText })
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    var outStdout = String.empty()
+    var outStderr = String.empty()
+    var code: I32 = 2
+    var reason = String.empty()
+
+    if m == "check" || m == "build" || m == "test" || m == "api" {
+        if m == "test" {
+            options.testCommand = true
+        }
+        code = runResidentSourceCommand(
+            m,
+            options,
+            move overlays,
+            mut cache.fileSummaries,
+            mut cache.moduleSummaries,
+            captureOutput,
+            mut outStdout,
+            mut outStderr,
+        )
+    } else if m == "context" {
+        options.queryAt = jsonTextField(value, "at").unwrapOr(String.empty())
+        options.hasQueryAt = options.queryAt.len() > 0
+        options.queryFunction = jsonTextField(value, "function").unwrapOr(String.empty())
+        options.hasQueryFunction = options.queryFunction.len() > 0
+        options.queryHole = jsonTextField(value, "hole").unwrapOr(String.empty())
+        options.hasQueryHole = options.queryHole.len() > 0
+        if !captureOutput {
+            code = editorContext(options, move overlays, true, mut cache.fileSummaries)
+        } else if options.programPath.len() > 0 {
+            var cmd = Command.new(options.programPath.view())
+            cmd.arg("context")
+            cmd.arg("--no-daemon")
+            for ai in 0..rawArgs.len() {
+                cmd.arg(rawArgs.at(ai).view())
+            }
+            if rawArgs.len() == 0 && options.hasInput {
+                cmd.arg(options.input.view())
+                if options.hasQueryHole {
+                    cmd.arg("--hole")
+                    cmd.arg(options.queryHole.view())
+                }
+                if options.hasQueryAt {
+                    cmd.arg("--at")
+                    cmd.arg(options.queryAt.view())
+                }
+                if options.hasQueryFunction {
+                    cmd.arg("--function")
+                    cmd.arg(options.queryFunction.view())
+                }
+                cmd.arg("--json")
+            }
+            match cmd.output() {
+                Ok(res) => {
+                    code = res.status.code
+                    outStdout = String.fromUtf8(move res.stdout).unwrapOr(String.empty())
+                    outStderr = String.fromUtf8(move res.stderr).unwrapOr(String.empty())
+                }
+                Err(_) => {
+                    code = 2
+                    reason = String.from("failed to run context")
+                }
+            }
+        }
+    } else if m == "preview" {
+        if !captureOutput {
+            code = runPreviewCommand(options)
+        } else if options.programPath.len() > 0 {
+            var cmd = Command.new(options.programPath.view())
+            cmd.arg("preview")
+            cmd.arg("--no-daemon")
+            for ai in 0..rawArgs.len() {
+                cmd.arg(rawArgs.at(ai).view())
+            }
+            match cmd.output() {
+                Ok(res) => {
+                    code = res.status.code
+                    outStdout = String.fromUtf8(move res.stdout).unwrapOr(String.empty())
+                    outStderr = String.fromUtf8(move res.stderr).unwrapOr(String.empty())
+                }
+                Err(_) => {
+                    code = 2
+                    reason = String.from("failed to run preview")
+                }
+            }
+        }
+    } else {
+        code = 2
+        reason = String.from("unknown daemon method")
+    }
+
+    enforceMemoryBudget(mut cache)
+    let rf = cache.fileSummaries.summaries.len()
+    let rm = cache.moduleSummaries.summaries.len()
+    var g2 = ctrl.state.lock()
+    g2.residentFiles = rf
+    g2.residentMods = rm
+    g2.lastActivitySecs = SystemTime.now().unixSecs()
+    let finalRev = g2.revision
+    MutexGuard.unlock(move g2)
+    ctrl.foregroundBusy.store(false)
+
+    return DaemonExecResult {
+        exitCode: code,
+        revision: finalRev,
+        stdoutText: move outStdout,
+        stderrText: move outStderr,
+        reason: move reason,
+        shutdown: false,
+    }
+}
+
+// ============================================================================
+// Transport 1: Stdio NDJSON Server (`zeno daemon stdio <workspace>`)
+// ============================================================================
+
+fun writeStdioDone(id: U64, status: I32, revision: U64, reason: Text) {
+    var w = JsonTextWriter.compact(128)
+    w.beginObject()
+    w.putString("event", "done")
+    w.putU64("id", id)
+    w.putI64("status", status as I64)
+    w.putU64("revision", revision)
+    if reason.len() > 0 {
+        w.putString("reason", reason)
+    }
+    w.endObject()
+    println(w.finish().view())
+}
+
+pub fun runDaemonStdio(options: CliOptions) -> I32 {
+    let wsRoot = projectRootForOptions(options)
+    var base = cloneCliOptions(options)
+    if !base.hasInput {
+        base.input = String.from(wsRoot.view())
+        base.hasInput = true
+    }
+    let compDig = resolveCompilerDigestForDaemon(base)
+    let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), base.cacheDir.view())
+    let initialSnap = collectWorkspaceWatchSnapshot(wsRoot.view())
+    let ctrl = Shared.new(DaemonControl {
+        workspaceRoot: String.from(wsRoot.view()),
+        endpointDir: move epDir,
+        compilerDigest: move compDig,
+        targetOs: targetOsFromTriple(""),
+        idleSecs: base.daemonIdleSecs,
+        memBudgetMb: base.daemonMaxMemMb,
+        useMailboxLock: false,
+        foregroundBusy: AtomicBool.new(false),
+        stopRequested: AtomicBool.new(false),
+        state: Mutex.new(DaemonWatchState {
+            revision: 1,
+            lastActivitySecs: SystemTime.now().unixSecs(),
+            watchedFiles: move initialSnap,
+            dirtyPaths: Vec::<String>.withCapacity(0),
+            prewarmedSummaries: Vec::<FileSummary>.withCapacity(0),
+            prewarmRuns: 0,
+            requestsServed: 0,
+            residentFiles: 0,
+            residentMods: 0,
+        }),
+    })
+    let bgCtrl = ctrl.clone()
+    let watcher = Thread.spawn(|| [move bgCtrl] { watchDaemonBackground(bgCtrl) })
+
+    var cache = newResidentWorkspaceCache(wsRoot.view(), base.daemonMaxMemMb)
+    var reader = BufReader.new(stdin())
+    var status: I32 = 0
+    loop {
+        if ctrl.stopRequested.load() {
+            break
+        }
+        var line = String.empty()
+        match reader.readLine(mut line, 2 * 1024 * 1024) {
+            Ok(false) => break
+            Ok(true) => {}
+            Err(_) => {
+                writeStdioDone(0, 2, readRevision(ctrl.clone()), "invalid or oversized frame")
+                status = 2
+                break
+            }
+        }
+        let trimmed = line.view().trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        match parseJson(trimmed) {
+            Ok(val) => {
+                let reqId = jsonU64Field(val, "id").unwrapOr(jsonU64Field(val, "version").unwrapOr(0))
+                let res = executeDaemonRequest(base, val, ctrl.clone(), mut cache, false)
+                if res.stdoutText.len() > 0 {
+                    print(res.stdoutText.view())
+                }
+                if res.stderrText.len() > 0 {
+                    eprint(res.stderrText.view())
+                }
+                writeStdioDone(reqId, res.exitCode, res.revision, res.reason.view())
+                if res.shutdown {
+                    break
+                }
+            }
+            Err(_) => {
+                writeStdioDone(0, 2, readRevision(ctrl.clone()), "invalid JSON")
+            }
+        }
+    }
+    ctrl.stopRequested.store(true)
+    match move watcher {
+        Ok(handle) => {
+            let _ = handle.join()
+        }
+        Err(_) => {}
+    }
+    return status
+}
+
+// ============================================================================
+// Transport 2: Cross-Platform Atomic Mailbox Server & Client
+// ============================================================================
+
+pub fun encodeMailboxResponse(
+    reqId: Text,
+    exitCode: I32,
+    revision: U64,
+    stdoutText: Text,
+    stderrText: Text,
+    reason: Text,
+) -> String {
+    var w = JsonTextWriter.compact(256 + stdoutText.len() + stderrText.len())
+    w.beginObject()
+    w.putString("id", reqId)
+    w.putI64("status", exitCode as I64)
+    w.putU64("revision", revision)
+    w.putString("stdout", stdoutText)
+    w.putString("stderr", stderrText)
+    if reason.len() > 0 {
+        w.putString("reason", reason)
+    }
+    w.endObject()
+    return w.finish()
+}
+
+pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
+    let wsRoot = projectRootForOptions(options)
+    var base = cloneCliOptions(options)
+    if !base.hasInput {
+        base.input = String.from(wsRoot.view())
+        base.hasInput = true
+    }
+    let compDig = resolveCompilerDigestForDaemon(base)
+    let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), base.cacheDir.view())
+    let inboxDir = daemonInboxDir(epDir.view())
+    let outboxDir = daemonOutboxDir(epDir.view())
+    if createDirAll(inboxDir.view()) is Err(_) || createDirAll(outboxDir.view()) is Err(_) {
+        return 2
+    }
+    let initialSnap = collectWorkspaceWatchSnapshot(wsRoot.view())
+    let initialCount = initialSnap.len()
+    let ctrl = Shared.new(DaemonControl {
+        workspaceRoot: String.from(wsRoot.view()),
+        endpointDir: String.from(epDir.view()),
+        compilerDigest: String.from(compDig.view()),
+        targetOs: targetOsFromTriple(""),
+        idleSecs: base.daemonIdleSecs,
+        memBudgetMb: base.daemonMaxMemMb,
+        useMailboxLock: true,
+        foregroundBusy: AtomicBool.new(false),
+        stopRequested: AtomicBool.new(false),
+        state: Mutex.new(DaemonWatchState {
+            revision: 1,
+            lastActivitySecs: SystemTime.now().unixSecs(),
+            watchedFiles: move initialSnap,
+            dirtyPaths: Vec::<String>.withCapacity(0),
+            prewarmedSummaries: Vec::<FileSummary>.withCapacity(0),
+            prewarmRuns: 0,
+            requestsServed: 0,
+            residentFiles: 0,
+            residentMods: 0,
+        }),
+    })
+    writeDaemonLock(
+        epDir.view(),
+        wsRoot.view(),
+        compDig.view(),
+        1,
+        0,
+        initialCount,
+        0,
+        0,
+        0,
+        base.daemonMaxMemMb,
+    )
+
+    let bgCtrl = ctrl.clone()
+    let watcher = Thread.spawn(|| [move bgCtrl] { watchDaemonBackground(bgCtrl) })
+    var cache = newResidentWorkspaceCache(wsRoot.view(), base.daemonMaxMemMb)
+
+    loop {
+        if ctrl.stopRequested.load() {
+            break
+        }
+        var reqFiles = Vec::<String>.withCapacity(4)
+        match readDir(inboxDir.view()) {
+            Ok(entries) => {
+                for ei in 0..entries.len() {
+                    let name = entries.at(ei).name.view()
+                    if name.endsWith(".req") {
+                        reqFiles.push(String.from(name))
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        if reqFiles.len() == 0 {
+            let _ = sleep(Duration.fromMillis(4))
+            continue
+        }
+        sortStrings(mut reqFiles)
+        for ri in 0..reqFiles.len() {
+            let fileName = reqFiles.at(ri).view()
+            let reqPath = pathJoin(inboxDir.view(), fileName)
+            let reqId = fileName.slice(0, fileName.len() - 4)
+            let rawText = match readToString(reqPath.view()) {
+                Ok(t) => move t
+                Err(_) => {
+                    let _ = removeFile(reqPath.view())
+                    continue
+                }
+            }
+            let _ = removeFile(reqPath.view())
+            var res = DaemonExecResult {
+                exitCode: 2,
+                revision: readRevision(ctrl.clone()),
+                stdoutText: String.empty(),
+                stderrText: String.empty(),
+                reason: String.from("invalid JSON request"),
+                shutdown: false,
+            }
+            match parseJson(rawText.view()) {
+                Ok(val) => {
+                    res = executeDaemonRequest(base, val, ctrl.clone(), mut cache, true)
+                }
+                Err(_) => {}
+            }
+            let respText = encodeMailboxResponse(
+                reqId,
+                res.exitCode,
+                res.revision,
+                res.stdoutText.view(),
+                res.stderrText.view(),
+                res.reason.view(),
+            )
+            var resName = String.from(reqId)
+            resName.push(".res")
+            let resPath = pathJoin(outboxDir.view(), resName.view())
+            let _ = writeAtomic(resPath.view(), respText.asBytes())
+            if res.shutdown {
+                ctrl.stopRequested.store(true)
+                break
+            }
+        }
+    }
+
+    ctrl.stopRequested.store(true)
+    match move watcher {
+        Ok(handle) => {
+            let _ = handle.join()
+        }
+        Err(_) => {}
+    }
+    let _ = removeFile(daemonLockPath(epDir.view()).view())
+    return 0
+}
+
+fun makeUniqueReqId() -> String {
+    var out = String.withCapacity(40)
+    out.pushFormat(processId())
+    out.push("_")
+    let nanos = match wallUnixNanos() {
+        Ok(n) => n
+        Err(_) => Instant.now().elapsed().nanos
+    }
+    out.pushFormat(nanos)
+    return move out
+}
+
+struct MailboxClientReply {
+    ok: Bool
+    exitCode: I32
+    revision: U64
+    stdoutText: String
+    stderrText: String
+}
+
+fun sendMailboxRequest(endpointDir: Text, requestJson: Text, timeoutMs: U64) -> MailboxClientReply {
+    let inboxDir = daemonInboxDir(endpointDir)
+    let outboxDir = daemonOutboxDir(endpointDir)
+    if !pathIsDirectory(inboxDir.view()) || !pathIsDirectory(outboxDir.view()) {
+        return MailboxClientReply {
+            ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
+        }
+    }
+    let reqId = makeUniqueReqId()
+    var reqName = String.from(reqId.view())
+    reqName.push(".req")
+    let reqPath = pathJoin(inboxDir.view(), reqName.view())
+    var resName = String.from(reqId.view())
+    resName.push(".res")
+    let resPath = pathJoin(outboxDir.view(), resName.view())
+    if writeAtomic(reqPath.view(), requestJson.asBytes()) is Err(_) {
+        return MailboxClientReply {
+            ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
+        }
+    }
+    let start = Instant.now()
+    loop {
+        if exists(resPath.view()) {
+            match readToString(resPath.view()) {
+                Ok(text) => {
+                    let _ = removeFile(resPath.view())
+                    match parseJson(text.view()) {
+                        Ok(val) => {
+                            let code = I32.truncate(jsonI64Field(val, "status").unwrapOr(2))
+                            let rev = jsonU64Field(val, "revision").unwrapOr(0)
+                            let outStr = jsonTextField(val, "stdout").unwrapOr(String.empty())
+                            let errStr = jsonTextField(val, "stderr").unwrapOr(String.empty())
+                            return MailboxClientReply {
+                                ok: true,
+                                exitCode: code,
+                                revision: rev,
+                                stdoutText: move outStr,
+                                stderrText: move errStr,
+                            }
+                        }
+                        Err(_) => {
+                            return MailboxClientReply {
+                                ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if start.elapsed().asMillis() >= timeoutMs {
+            let _ = removeFile(reqPath.view())
+            return MailboxClientReply {
+                ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
+            }
+        }
+        let _ = sleep(Duration.fromMillis(3))
+    }
+}
+
+fun spawnBackgroundDaemon(options: CliOptions, wsRoot: Text) -> Bool {
+    if options.programPath.len() == 0 {
+        return false
+    }
+    var cmd = Command.new(options.programPath.view())
+    cmd.arg("daemon")
+    cmd.arg("start")
+    cmd.arg(wsRoot)
+    if options.cacheDir.len() > 0 {
+        cmd.arg("--cache-dir")
+        cmd.arg(options.cacheDir.view())
+    }
+    if options.jobs > 0 {
+        var jobsArg = String.from("--jobs=")
+        jobsArg.pushFormat(options.jobs)
+        cmd.arg(jobsArg.view())
+    }
+    var idleArg = String.from("--idle-secs=")
+    idleArg.pushFormat(options.daemonIdleSecs)
+    cmd.arg(idleArg.view())
+    var memArg = String.from("--max-mem-mb=")
+    memArg.pushFormat(options.daemonMaxMemMb)
+    cmd.arg(memArg.view())
+    match cmd.spawn() {
+        Ok(child) => {
+            // Dropping `Child` calls `procAbandon`, detaching the daemon cleanly.
+            let _ = move child
+            return true
+        }
+        Err(_) => return false
+    }
+}
+
+fun ensureDaemonRunning(options: CliOptions, wsRoot: Text, compDig: Text, epDir: Text) -> Bool {
+    let info = readDaemonLock(epDir)
+    if isLockAlive(info, compDig) {
+        return true
+    }
+    if !spawnBackgroundDaemon(options, wsRoot) {
+        return false
+    }
+    let start = Instant.now()
+    while start.elapsed().asMillis() < 3000 {
+        let next = readDaemonLock(epDir)
+        if isLockAlive(next, compDig) {
+            return true
+        }
+        let _ = sleep(Duration.fromMillis(15))
+    }
+    return false
+}
+
+/// Attempts to dispatch a CLI command (`check`, `build`, `test`, `api`) through the
+/// per-workspace `zenod` daemon when `--daemon` or `ZENO_DAEMON=1` is enabled and
+/// `--no-daemon` is NOT set. Returns `None` to fall back cleanly to in-process execution.
+pub fun tryDispatchViaDaemon(
+    command: Text,
+    options: CliOptions,
+    rawArgs: Vec<String>,
+) -> Option<I32> {
+    if options.noDaemon {
+        return None
+    }
+    var wantDaemon = options.useDaemon
+    if !wantDaemon {
+        match env.var("ZENO_DAEMON") {
+            Some(v) => {
+                wantDaemon = v.view() == "1" || v.view() == "true"
+            }
+            None => {}
+        }
+    }
+    if !wantDaemon {
+        return None
+    }
+    if command != "check" && command != "build" && command != "test" && command != "api" {
+        return None
+    }
+    let wsRoot = projectRootForOptions(options)
+    if !pathIsDirectory(wsRoot.view()) {
+        return None
+    }
+    let compDig = resolveCompilerDigestForDaemon(options)
+    let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), options.cacheDir.view())
+    if !ensureDaemonRunning(options, wsRoot.view(), compDig.view(), epDir.view()) {
+        return None
+    }
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putString("method", command)
+    w.field("args")
+    w.beginArray()
+    // Forward arguments after `argv[0]` (`zeno`) and `argv[1]` (`command`).
+    for i in 2..rawArgs.len() {
+        let arg = rawArgs.at(i).view()
+        if arg != "--daemon" && arg != "--no-daemon" {
+            w.string(arg)
+        }
+    }
+    w.endArray()
+    w.endObject()
+    let reqJson = w.finish()
+    let reply = sendMailboxRequest(epDir.view(), reqJson.view(), 300000)
+    if !reply.ok {
+        return None
+    }
+    if reply.stdoutText.len() > 0 {
+        print(reply.stdoutText.view())
+    }
+    if reply.stderrText.len() > 0 {
+        eprint(reply.stderrText.view())
+    }
+    return Some(reply.exitCode)
+}
+
+// ============================================================================
+// `zeno daemon <start|status|stop|stdio> [workspace]` CLI Subcommand
+// ============================================================================
+
+pub fun runDaemonCommand(options: CliOptions) -> I32 {
+    var action = String.from("start")
+    var workspace = String.from(".")
+    if options.daemonStdio {
+        action = String.from("stdio")
+        if options.hasInput {
+            workspace = String.from(options.input.view())
+        }
+    } else if options.hasInput {
+        let first = options.input.view()
+        if first == "start" || first == "status" || first == "stop" || first == "stdio" {
+            action = String.from(first)
+            if options.hasSecondaryInput {
+                workspace = String.from(options.secondaryInput.view())
+            }
+        } else {
+            workspace = String.from(first)
+        }
+    }
+
+    var wsOpts = cloneCliOptions(options)
+    wsOpts.input = String.from(workspace.view())
+    wsOpts.hasInput = true
+    let wsRoot = projectRootForOptions(wsOpts)
+    let compDig = resolveCompilerDigestForDaemon(wsOpts)
+    let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), wsOpts.cacheDir.view())
+
+    if action.view() == "stdio" {
+        return runDaemonStdio(wsOpts)
+    }
+
+    if action.view() == "start" {
+        if options.daemonBackground {
+            if ensureDaemonRunning(wsOpts, wsRoot.view(), compDig.view(), epDir.view()) {
+                let info = readDaemonLock(epDir.view())
+                var w = JsonTextWriter.compact(128)
+                w.beginObject()
+                w.putString("status", "running")
+                w.putU64("pid", info.pid)
+                w.putString("workspace", wsRoot.view())
+                w.putString("endpoint", epDir.view())
+                w.endObject()
+                println(w.finish().view())
+                return 0
+            }
+            return usageError("failed to start background zeno daemon")
+        }
+        return runDaemonMailboxServer(wsOpts)
+    }
+
+    if action.view() == "status" {
+        let info = readDaemonLock(epDir.view())
+        if !isLockAlive(info, compDig.view()) {
+            println("{{\"status\":\"stopped\"}}")
+            return 1
+        }
+        let reply = sendMailboxRequest(epDir.view(), "{{\"method\":\"status\"}}", 3000)
+        if reply.ok {
+            print(reply.stdoutText.view())
+            return reply.exitCode
+        }
+        println("{{\"status\":\"unresponsive\"}}")
+        return 1
+    }
+
+    if action.view() == "stop" {
+        let info = readDaemonLock(epDir.view())
+        if !isLockAlive(info, compDig.view()) {
+            let _ = removeFile(daemonLockPath(epDir.view()).view())
+            println("{{\"status\":\"stopped\"}}")
+            return 0
+        }
+        let reply = sendMailboxRequest(epDir.view(), "{{\"method\":\"shutdown\"}}", 3000)
+        if reply.ok {
+            print(reply.stdoutText.view())
+        } else {
+            println("{{\"status\":\"stopped\"}}")
+        }
+        let start = Instant.now()
+        while start.elapsed().asMillis() < 1000 && exists(daemonLockPath(epDir.view()).view()) {
+            let _ = sleep(Duration.fromMillis(15))
+        }
+        return 0
+    }
+
+    return usageError("daemon action must be start, status, stop, or stdio")
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+example daemonEndpointDeterminismAndIsolation {
+    let a1 = daemonEndpointDir("compiler", "digest-aaa", "")
+    let a2 = daemonEndpointDir("compiler", "digest-aaa", "")
+    let b1 = daemonEndpointDir("compiler", "digest-bbb", "")
+    let c1 = daemonEndpointDir("examples", "digest-aaa", "")
+    expect a1.view() == a2.view()
+    expect a1.view() != b1.view()
+    expect a1.view() != c1.view()
+}
+
+example daemonFileChangeDetectionAndRevision {
+    let tmp = match TempDir.create("zenod-watch") {
+        Ok(t) => move t
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    let root = tmp.path()
+    let srcDir = pathJoin(root, "src")
+    expect createDirAll(srcDir.view()).isOk()
+    let mainFile = pathJoin(srcDir.view(), "main.zn")
+    expect writeText(mainFile.view(), "pub fun main() -> I32 {{ return 1 }}\n").isOk()
+
+    var snap = collectWorkspaceWatchSnapshot(root)
+    expect snap.len() == 1
+    // Unchanged scan reports 0 changes
+    let diff0 = scanWorkspaceChanges(root, mut snap)
+    expect diff0.len() == 0
+
+    // Adding a new file reports exactly 1 change
+    let utilFile = pathJoin(srcDir.view(), "util.zn")
+    expect writeText(utilFile.view(), "pub fun add(a: I32, b: I32) -> I32 {{ return a + b }}\n").isOk()
+    let diff1 = scanWorkspaceChanges(root, mut snap)
+    expect diff1.len() == 1
+    expect snap.len() == 2
+
+    // Modifying size reports 1 change
+    expect writeText(utilFile.view(), "pub fun add(a: I32, b: I32) -> I32 {{ return a + b + 100 }}\n").isOk()
+    let diff2 = scanWorkspaceChanges(root, mut snap)
+    expect diff2.len() == 1
+
+    // Deleting a file reports 1 change
+    expect removeFile(utilFile.view()).isOk()
+    let diff3 = scanWorkspaceChanges(root, mut snap)
+    expect diff3.len() == 1
+    expect snap.len() == 1
+}
+
+example daemonMemoryBudgetAndMailboxCodec {
+    var cache = newResidentWorkspaceCache(".", 64)
+    expect cache.memBudgetBytes == 64 * 1024 * 1024
+    enforceMemoryBudget(mut cache)
+    expect cache.estimatedBytes == 0
+
+    let frame = encodeMailboxResponse("req-1", 0, 7, "out/dev/app\n", "", "")
+    match parseJson(frame.view()) {
+        Ok(val) => {
+            expect jsonTextField(val, "id").unwrapOr(String.empty()).view() == "req-1"
+            expect jsonI64Field(val, "status").unwrapOr(-1) == 0
+            expect jsonU64Field(val, "revision").unwrapOr(0) == 7
+            expect jsonTextField(val, "stdout").unwrapOr(String.empty()).view() == "out/dev/app\n"
+        }
+        Err(_) => {
+            expect false
+        }
+    }
+}

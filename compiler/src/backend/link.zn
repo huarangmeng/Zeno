@@ -1,6 +1,6 @@
 // Backend link stage: clang invocation, target flags, and direct multi-unit Dev codegen.
 use std.env
-use std.fs.{createDirAll, exists, readBytes}
+use std.fs.{FileKind, createDirAll, exists, metadata, readBytes, removeFile, rename}
 use std.io.eprintln
 use std.path.PathBuf
 use std.process.Command
@@ -8,7 +8,7 @@ use std.task.{Executor, Task, TaskError, offload}
 use std.temp.TempDir
 use std.time.Instant
 use zeno.cache.store.{
-    cachedToolContentDigest, cachedToolContentDigestOr, canonicalPathOrRaw, isValidHex64,
+    cachedToolContentDigest, cachedToolContentDigestOr, canonicalPathOrRaw, dylibDir, isValidHex64,
     linkOutputReceiptPath, linkPlanPath, objectsDir, packageArtifactDir, restoreObjectBlob,
     verifyObjectBlob, writeBytesAtomicSafe, writeObjectBlob,
     VerifiedObject, readVerifiedObject,
@@ -21,6 +21,7 @@ use zeno.driver.compileConfig.{
 }
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.manifest.{TargetProfile, zeroSpan}
+use zeno.packageArtifactTypes.UpstreamPackageGroup
 use zeno.toolchain.{executablePathOf, installedRoot, installedTarget}
 use zeno.stableId.{Digest256, fastDigestBytes, hash256ToHex}
 
@@ -195,8 +196,98 @@ fun appendPgoLinkFlags(mut args: Vec<String>) {
     }
 }
 
+pub fun shouldUseDevDylib(options: CliOptions, profile: TargetProfile, triple: Text) -> Bool {
+    if options.releaseProfile || options.devStaticLink || profile != TargetProfile.Hosted ||
+        isWindowsTriple(triple) || options.emitKind.view() != "bin" {
+        return false
+    }
+    if options.devDylib {
+        return true
+    }
+    match env.var("ZENO_DEV_DYLIB") {
+        Some(v) => return v.view() == "1" || v.view() == "true"
+        None => return false
+    }
+}
+
+fun findExecutableInPath(name: Text) -> Option<String> {
+    if name.len() == 0 {
+        return None
+    }
+    match env.var("PATH") {
+        Some(pathVar) => {
+            let text = pathVar.view()
+            let sep: U8 = if text.contains(";") && !text.contains(":") { 59 } else { 58 }
+            var start: USize = 0
+            var pos: USize = 0
+            while pos <= text.len() {
+                if pos == text.len() || text.byteAt(pos) == sep {
+                    if pos > start {
+                        let dir = text.slice(start, pos)
+                        let candidate = pathJoin(dir, name)
+                        match metadata(candidate.view()) {
+                            Ok(info) => {
+                                if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                                    return Some(move candidate)
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    start = pos + 1
+                }
+                pos += 1
+            }
+        }
+        None => {}
+    }
+    return None
+}
+
+/// Resolves the fast linker `-fuse-ld=...` flag for `triple`.
+/// Precedence: explicit `--linker` > `ZENO_LINKER` env > platform auto-detection
+/// (Linux: `mold` -> `wild` -> `ld.lld`; macOS: Apple `ld` by default unless explicit).
+pub fun resolveFastLinkerArg(explicitLinker: Text, triple: Text, isThinLto: Bool) -> String {
+    var pref = String.from(explicitLinker.trim())
+    if pref.len() == 0 {
+        match env.var("ZENO_LINKER") {
+            Some(v) => {
+                pref = String.from(v.view().trim())
+            }
+            None => {}
+        }
+    }
+    let p = pref.view()
+    if p == "default" || p == "system" || p == "ld" {
+        if isThinLto && triple.contains("linux") {
+            return String.from("-fuse-ld=lld")
+        }
+        return String.empty()
+    }
+    if p.len() > 0 && p != "auto" {
+        var arg = String.from("-fuse-ld=")
+        arg.push(p)
+        return move arg
+    }
+    if triple.contains("linux") {
+        if isThinLto {
+            return String.from("-fuse-ld=lld")
+        }
+        if findExecutableInPath("mold").isSome() {
+            return String.from("-fuse-ld=mold")
+        }
+        if findExecutableInPath("wild").isSome() {
+            return String.from("-fuse-ld=wild")
+        }
+        if findExecutableInPath("ld.lld").isSome() {
+            return String.from("-fuse-ld=lld")
+        }
+    }
+    return String.empty()
+}
+
 pub fun buildUnitCompileFlags(compile: CompileConfig, triple: Text) -> Vec<String> {
-    var flags = Vec::<String>.withCapacity(7)
+    var flags = Vec::<String>.withCapacity(8)
     flags.push(optimizationFlag(compile.optimization))
     if usesThinLto(compile, triple) {
         flags.push(String.from("-flto=thin"))
@@ -208,6 +299,18 @@ pub fun buildUnitCompileFlags(compile: CompileConfig, triple: Text) -> Vec<Strin
         flags.push(move targetArg)
     }
     appendPgoCompileFlags(mut flags)
+    return move flags
+}
+
+pub fun buildUnitCompileFlagsForOptions(
+    options: CliOptions,
+    compile: CompileConfig,
+    triple: Text,
+) -> Vec<String> {
+    var flags = buildUnitCompileFlags(compile, triple)
+    if triple.contains("linux") && shouldUseDevDylib(options, .Hosted, triple) {
+        flags.push(String.from("-fPIC"))
+    }
     return move flags
 }
 
@@ -328,11 +431,14 @@ pub fun runToolchain(
         if runtimePath.len() > 0 {
             command.arg(runtimePath)
         }
+        let linkerFlag = resolveFastLinkerArg(options.linker.view(), triple, thinLto)
+        if linkerFlag.len() > 0 {
+            command.arg(linkerFlag.view())
+        }
         if thinLto {
             if triple.contains("darwin") || triple.contains("apple") {
                 command.arg("-Wl,-reproducible")
             } else if triple.contains("linux") {
-                command.arg("-fuse-ld=lld")
                 command.arg("-Wl,--build-id=none")
             }
         }
@@ -439,7 +545,7 @@ pub fun thinLtoCacheDir(buildRoot: Text) -> String {
     return pathJoin(canon.view(), "thinlto-cache")
 }
 
-fun appendThinLtoLinkFlags(mut args: Vec<String>, triple: Text, buildRoot: Text) {
+fun appendThinLtoLinkFlags(mut args: Vec<String>, triple: Text, buildRoot: Text, hasLinkerFlag: Bool) {
     if triple.contains("darwin") || triple.contains("apple") {
         args.push(String.from("-Wl,-reproducible"))
         if buildRoot.len() > 0 {
@@ -450,7 +556,9 @@ fun appendThinLtoLinkFlags(mut args: Vec<String>, triple: Text, buildRoot: Text)
             args.push(move flag)
         }
     } else if triple.contains("linux") {
-        args.push(String.from("-fuse-ld=lld"))
+        if !hasLinkerFlag {
+            args.push(String.from("-fuse-ld=lld"))
+        }
         args.push(String.from("-Wl,--build-id=none"))
         if buildRoot.len() > 0 {
             let cacheDir = thinLtoCacheDir(buildRoot)
@@ -476,8 +584,20 @@ pub fun buildDevLinkArgs(
     compile: CompileConfig,
     buildRoot: Text,
 ) -> Vec<String> {
+    return buildDevLinkArgsWithLinker(triple, profile, runtimePath, actualOutput, compile, buildRoot, "")
+}
+
+pub fun buildDevLinkArgsWithLinker(
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    actualOutput: Text,
+    compile: CompileConfig,
+    buildRoot: Text,
+    explicitLinker: Text,
+) -> Vec<String> {
     let thinLto = usesThinLto(compile, triple)
-    var args = Vec::<String>.withCapacity(16)
+    var args = Vec::<String>.withCapacity(18)
     args.push(optimizationFlag(compile.optimization))
     if thinLto {
         args.push(String.from("-flto=thin"))
@@ -488,13 +608,18 @@ pub fun buildDevLinkArgs(
         targetArg.push(clangTargetTriple(triple).view())
         args.push(move targetArg)
     }
+    let linkerFlag = resolveFastLinkerArg(explicitLinker, triple, thinLto)
+    let hasLinkerFlag = linkerFlag.len() > 0
+    if hasLinkerFlag {
+        args.push(move linkerFlag)
+    }
     args.push(String.from("-o"))
     args.push(stableAbsoluteLinkPath(actualOutput))
     if runtimePath.len() > 0 {
         args.push(stableAbsoluteLinkPath(runtimePath))
     }
     if thinLto {
-        appendThinLtoLinkFlags(mut args, triple, buildRoot)
+        appendThinLtoLinkFlags(mut args, triple, buildRoot, hasLinkerFlag)
     }
     appendPgoLinkFlags(mut args)
     if profile == TargetProfile.Hosted {
@@ -510,6 +635,435 @@ pub fun buildDevLinkArgs(
     }
     if triple.contains("linux") {
         args.push(String.from("-lm"))
+    }
+    return move args
+}
+
+pub struct DevDylibLinkPrep {
+    pub active: Bool
+    pub ok: Bool
+    pub dylibPaths: Vec<String>
+    pub rpathDirs: Vec<String>
+    pub runtimeDylibPath: String
+    pub dylibsBuilt: USize
+    pub dylibsReused: USize
+    pub cacheRead: USize
+    pub linkNs: U64
+}
+
+fun emptyDevDylibPrep(ok: Bool) -> DevDylibLinkPrep {
+    return DevDylibLinkPrep {
+        active: false,
+        ok: ok,
+        dylibPaths: Vec::<String>.withCapacity(0),
+        rpathDirs: Vec::<String>.withCapacity(0),
+        runtimeDylibPath: String.empty(),
+        dylibsBuilt: 0,
+        dylibsReused: 0,
+        cacheRead: 0,
+        linkNs: 0,
+    }
+}
+
+fun pushUniquePathStr(mut list: Vec<String>, path: Text) {
+    for i in 0..list.len() {
+        if list.at(i).view() == path {
+            return
+        }
+    }
+    list.push(String.from(path))
+}
+
+fun sanitizeDylibPkgName(name: Text) -> String {
+    var out = String.withCapacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byteAt(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if ok {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('_'))
+        } else {
+            out.pushChar('_')
+        }
+    }
+    if out.len() == 0 {
+        out.push("pkg")
+    }
+    return move out
+}
+
+fun ensureRuntimeSharedLib(
+    clangPath: Text,
+    triple: Text,
+    explicitLinker: Text,
+    runtimePath: Text,
+    buildRoot: Text,
+    clangDig: Text,
+    mut diagnostics: Vec<Diagnostic>,
+    mut builtCount: USize,
+    mut reusedCount: USize,
+    mut linkNs: U64,
+) -> Option<String> {
+    if runtimePath.len() == 0 || buildRoot.len() == 0 {
+        return None
+    }
+    let absRuntime = stableAbsoluteLinkPath(runtimePath)
+    let rtDig = cachedToolContentDigest(buildRoot, absRuntime.view())
+    let isDarwin = triple.contains("darwin") || triple.contains("apple")
+    let ext: Text = if isDarwin { ".dylib" } else { ".so" }
+    let rawOutDir = dylibDir(buildRoot)
+    if createDirAll(rawOutDir.view()) is Err(_) {
+        diagnostics.push(makeToolchainDiagnostic("cannot create dev dylib cache directory"))
+        return None
+    }
+    let outDir = canonicalPathOrRaw(rawOutDir.view())
+    var kd = Digest256.new()
+    kd.updateField("ZRT_DYLIB_V1")
+    kd.updateField(triple)
+    kd.updateField(clangDig)
+    kd.updateField(rtDig.view())
+    let keyHex = kd.finishHex()
+    var fileName = String.from("libzeno_runtime_")
+    fileName.push(keyHex.view().slice(0, 16))
+    fileName.push(ext)
+    let finalPath = pathJoin(outDir.view(), fileName.view())
+    match metadata(finalPath.view()) {
+        Ok(info) => {
+            if info.kind == FileKind.File && info.size > 0 {
+                reusedCount += 1
+                return Some(move finalPath)
+            }
+        }
+        Err(_) => {}
+    }
+    var tmpName = String.from(fileName.view())
+    tmpName.push(".tmp.")
+    tmpName.pushFormat(Instant.now().elapsed().nanos +% 1)
+    let tmpPath = pathJoin(outDir.view(), tmpName.view())
+    let linkBin = resolveLinkCommandBinary(clangPath)
+    var cmd = Command.new(linkBin.view())
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(clangTargetTriple(triple).view())
+        cmd.arg(targetArg.view())
+    }
+    let linkerFlag = resolveFastLinkerArg(explicitLinker, triple, false)
+    if linkerFlag.len() > 0 {
+        cmd.arg(linkerFlag.view())
+    }
+    if isDarwin {
+        cmd.arg("-dynamiclib")
+        var installArg = String.from("-Wl,-install_name,@rpath/")
+        installArg.push(fileName.view())
+        cmd.arg(installArg.view())
+        cmd.arg("-Wl,-undefined,dynamic_lookup")
+        var forceArg = String.from("-Wl,-force_load,")
+        forceArg.push(absRuntime.view())
+        cmd.arg(forceArg.view())
+        cmd.arg("-pthread")
+    } else {
+        cmd.arg("-shared")
+        var sonameArg = String.from("-Wl,-soname,")
+        sonameArg.push(fileName.view())
+        cmd.arg(sonameArg.view())
+        cmd.arg("-Wl,--allow-shlib-undefined")
+        cmd.arg("-Wl,--whole-archive")
+        cmd.arg(absRuntime.view())
+        cmd.arg("-Wl,--no-whole-archive")
+        cmd.arg("-pthread")
+        if triple.contains("linux") {
+            cmd.arg("-ldl")
+            cmd.arg("-lm")
+        }
+    }
+    cmd.arg("-o")
+    cmd.arg(tmpPath.view())
+    let start = Instant.now()
+    match cmd.output() {
+        Ok(res) => {
+            linkNs +%= start.elapsed().nanos
+            if res.status.code == 0 && res.status.signal.isNone() {
+                match rename(tmpPath.view(), finalPath.view()) {
+                    Ok(_) => {
+                        builtCount += 1
+                        return Some(move finalPath)
+                    }
+                    Err(_) => {
+                        let _ = removeFile(tmpPath.view())
+                        if exists(finalPath.view()) {
+                            reusedCount += 1
+                            return Some(move finalPath)
+                        }
+                    }
+                }
+            }
+            let _ = removeFile(tmpPath.view())
+            var msg = String.from("failed to build dev runtime shared library: ")
+            msg.push(processSummary(res.stderr.view()).view())
+            diagnostics.push(makeToolchainDiagnostic(msg.view()))
+            return None
+        }
+        Err(_) => {
+            let _ = removeFile(tmpPath.view())
+            diagnostics.push(makeToolchainDiagnostic("failed to start clang for dev runtime dylib"))
+            return None
+        }
+    }
+}
+
+/// Ensures every upstream package in `packageGroups` has a cached Dev shared library
+/// (`libzeno_pkg_<pkg>_<key16>.{dylib,so}`), plus a shared `libzeno_runtime_<key16>.{dylib,so}`.
+/// Unchanged upstream packages hit disk in O(1) stat with zero `.zobj` restores!
+pub fun prepareUpstreamDevDylibs(
+    options: CliOptions,
+    buildRoot: Text,
+    clangPath: Text,
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    packageGroups: Vec<UpstreamPackageGroup>,
+    mut diagnostics: Vec<Diagnostic>,
+) -> DevDylibLinkPrep {
+    if !shouldUseDevDylib(options, profile, triple) || packageGroups.len() == 0 ||
+        buildRoot.len() == 0 {
+        return emptyDevDylibPrep(true)
+    }
+    let clangDig = cachedToolContentDigest(buildRoot, clangPath)
+    let isDarwin = triple.contains("darwin") || triple.contains("apple")
+    let ext: Text = if isDarwin { ".dylib" } else { ".so" }
+    var dylibPaths = Vec::<String>.withCapacity(packageGroups.len() + 1)
+    var rpathDirs = Vec::<String>.withCapacity(packageGroups.len() + 1)
+    var built: USize = 0
+    var reused: USize = 0
+    var cacheRead: USize = 0
+    var linkNs: U64 = 0
+
+    let rtDylib = match ensureRuntimeSharedLib(
+        clangPath,
+        triple,
+        options.linker.view(),
+        runtimePath,
+        buildRoot,
+        clangDig.view(),
+        mut diagnostics,
+        mut built,
+        mut reused,
+        mut linkNs,
+    ) {
+        Some(p) => move p
+        None => return emptyDevDylibPrep(false)
+    }
+    let rtDir = canonicalPathOrRaw(dylibDir(buildRoot).view())
+    pushUniquePathStr(mut rpathDirs, rtDir.view())
+    let rtFileName = match PathBuf.from(rtDylib.view()).fileName() {
+        Some(n) => String.from(n)
+        None => String.from(rtDylib.view())
+    }
+    var dylibNames = Vec::<String>.withCapacity(packageGroups.len())
+
+    for gi in 0..packageGroups.len() {
+        let g = packageGroups.at(gi)
+        if g.objectKeys.len() == 0 {
+            continue
+        }
+        let targetStore: Text = if g.storeDir.len() > 0 { g.storeDir.view() } else { buildRoot }
+        let rawPkgDylibDir = dylibDir(targetStore)
+        var pkgDylibDir = String.empty()
+        if createDirAll(rawPkgDylibDir.view()) is Ok(_) {
+            pkgDylibDir = canonicalPathOrRaw(rawPkgDylibDir.view())
+        } else {
+            let _ = createDirAll(rtDir.view())
+            pkgDylibDir = String.from(rtDir.view())
+        }
+        var kd = Digest256.new()
+        kd.updateField("ZPKG_DYLIB_V1")
+        kd.updateField(g.packageName.view())
+        kd.updateField(triple)
+        kd.updateField(clangDig.view())
+        kd.updateField(rtFileName.view())
+        kd.updateU64(g.objectKeys.len() as U64)
+        for oi in 0..g.objectKeys.len() {
+            kd.updateField(g.objectKeys.at(oi).view())
+        }
+        kd.updateU64(dylibNames.len() as U64)
+        for pi in 0..dylibNames.len() {
+            kd.updateField(dylibNames.at(pi).view())
+        }
+        let keyHex = kd.finishHex()
+        var fileName = String.from("libzeno_pkg_")
+        fileName.push(sanitizeDylibPkgName(g.packageName.view()).view())
+        fileName.push("_")
+        fileName.push(keyHex.view().slice(0, 16))
+        fileName.push(ext)
+        let finalPath = pathJoin(pkgDylibDir.view(), fileName.view())
+
+        var hit = false
+        match metadata(finalPath.view()) {
+            Ok(info) => {
+                if info.kind == FileKind.File && info.size > 0 {
+                    hit = true
+                }
+            }
+            Err(_) => {}
+        }
+        if hit {
+            reused += 1
+            pushUniquePathStr(mut rpathDirs, pkgDylibDir.view())
+            dylibPaths.push(move finalPath)
+            dylibNames.push(move fileName)
+            continue
+        }
+
+        let temp = match TempDir.createIn(pkgDylibDir.view(), ".dylibtmp") {
+            Ok(t) => move t
+            Err(_) => {
+                diagnostics.push(makeToolchainDiagnostic("cannot create dev dylib staging dir"))
+                return emptyDevDylibPrep(false)
+            }
+        }
+        let tempDir = String.from(temp.path())
+        for oi in 0..g.objectKeys.len() {
+            var objName = String.from("obj")
+            objName.pushFormat(oi)
+            objName.push(".o")
+            let objPath = pathJoin(tempDir.view(), objName.view())
+            let bytes = restoreObjectBlob(targetStore, g.objectKeys.at(oi).view(), objPath.view())
+            if bytes == 0 {
+                diagnostics.push(makeToolchainDiagnostic("cannot restore package object for dev dylib"))
+                return emptyDevDylibPrep(false)
+            }
+            cacheRead += bytes
+        }
+        let tmpOut = pathJoin(tempDir.view(), fileName.view())
+        let linkBin = resolveLinkCommandBinary(clangPath)
+        var cmd = Command.new(linkBin.view())
+        cmd.currentDir(tempDir.view())
+        for oi in 0..g.objectKeys.len() {
+            var objName = String.from("obj")
+            objName.pushFormat(oi)
+            objName.push(".o")
+            cmd.arg(objName.view())
+        }
+        if triple.len() > 0 {
+            var targetArg = String.from("--target=")
+            targetArg.push(clangTargetTriple(triple).view())
+            cmd.arg(targetArg.view())
+        }
+        let linkerFlag = resolveFastLinkerArg(options.linker.view(), triple, false)
+        if linkerFlag.len() > 0 {
+            cmd.arg(linkerFlag.view())
+        }
+        if isDarwin {
+            cmd.arg("-dynamiclib")
+            var installArg = String.from("-Wl,-install_name,@rpath/")
+            installArg.push(fileName.view())
+            cmd.arg(installArg.view())
+            cmd.arg("-Wl,-undefined,dynamic_lookup")
+        } else {
+            cmd.arg("-shared")
+            var sonameArg = String.from("-Wl,-soname,")
+            sonameArg.push(fileName.view())
+            cmd.arg(sonameArg.view())
+            cmd.arg("-Wl,--allow-shlib-undefined")
+        }
+        cmd.arg(rtDylib.view())
+        for pi in 0..dylibPaths.len() {
+            cmd.arg(dylibPaths.at(pi).view())
+        }
+        cmd.arg("-pthread")
+        if triple.contains("linux") {
+            cmd.arg("-ldl")
+            cmd.arg("-lm")
+        }
+        cmd.arg("-o")
+        cmd.arg(tmpOut.view())
+        let start = Instant.now()
+        match cmd.output() {
+            Ok(res) => {
+                linkNs +%= start.elapsed().nanos
+                if res.status.code != 0 || res.status.signal.isSome() {
+                    var msg = String.from("failed to link dev dylib for package '")
+                    msg.push(g.packageName.view())
+                    msg.push("': ")
+                    msg.push(processSummary(res.stderr.view()).view())
+                    diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                    return emptyDevDylibPrep(false)
+                }
+            }
+            Err(_) => {
+                diagnostics.push(makeToolchainDiagnostic("failed to start clang for dev package dylib"))
+                return emptyDevDylibPrep(false)
+            }
+        }
+        match rename(tmpOut.view(), finalPath.view()) {
+            Ok(_) => {
+                built += 1
+            }
+            Err(_) => {
+                if exists(finalPath.view()) {
+                    reused += 1
+                } else {
+                    diagnostics.push(makeToolchainDiagnostic("cannot publish dev package dylib"))
+                    return emptyDevDylibPrep(false)
+                }
+            }
+        }
+        pushUniquePathStr(mut rpathDirs, pkgDylibDir.view())
+        dylibPaths.push(move finalPath)
+        dylibNames.push(move fileName)
+    }
+
+    if options.explain || options.timings {
+        var summary = String.from("zeno dev-dylib built=")
+        summary.pushFormat(built)
+        summary.push(" reused=")
+        summary.pushFormat(reused)
+        summary.push(" link_ns=")
+        summary.pushFormat(linkNs)
+        eprintln(summary.view())
+    }
+    return DevDylibLinkPrep {
+        active: true,
+        ok: true,
+        dylibPaths: move dylibPaths,
+        rpathDirs: move rpathDirs,
+        runtimeDylibPath: move rtDylib,
+        dylibsBuilt: built,
+        dylibsReused: reused,
+        cacheRead: cacheRead,
+        linkNs: linkNs,
+    }
+}
+
+/// Builds Dev executable link args referencing cached upstream package dylibs and
+/// `libzeno_runtime` via `@rpath` / `-Wl,-rpath,<dir>`.
+pub fun buildDevDylibExecutableLinkArgs(
+    triple: Text,
+    profile: TargetProfile,
+    actualOutput: Text,
+    compile: CompileConfig,
+    buildRoot: Text,
+    explicitLinker: Text,
+    prep: DevDylibLinkPrep,
+) -> Vec<String> {
+    var args = buildDevLinkArgsWithLinker(
+        triple,
+        profile,
+        "",
+        actualOutput,
+        compile,
+        buildRoot,
+        explicitLinker,
+    )
+    for ri in 0..prep.rpathDirs.len() {
+        var rp = String.from("-Wl,-rpath,")
+        rp.push(prep.rpathDirs.at(ri).view())
+        args.push(move rp)
+    }
+    if prep.runtimeDylibPath.len() > 0 {
+        args.push(String.from(prep.runtimeDylibPath.view()))
+    }
+    for di in 0..prep.dylibPaths.len() {
+        args.push(String.from(prep.dylibPaths.at(di).view()))
     }
     return move args
 }
@@ -740,6 +1294,12 @@ pub fun probeUnitCacheKeysWithDigests(
     idD.updateField(clangDig.view())
     idD.updateField(compileCacheTag(options.compile, triple).view())
     idD.updateField("-Wno-override-module")
+    if shouldUseDevDylib(options, .Hosted, triple) {
+        idD.updateField("-dylib-vis")
+        if triple.contains("linux") {
+            idD.updateField("-fPIC")
+        }
+    }
     if triple.len() > 0 {
         idD.updateField(clangTargetTriple(triple).view())
     }
@@ -1039,13 +1599,14 @@ pub fun runToolchainUnits(
     let unitStart = Instant.now()
     let actualOutput = executableOutputPath(outputPath, triple, false)
     ensureParentDirectory(actualOutput.view())
-    let linkArgs = buildDevLinkArgs(
+    let linkArgs = buildDevLinkArgsWithLinker(
         triple,
         profile,
         runtimePath,
         actualOutput.view(),
         options.compile,
         cache,
+        options.linker.view(),
     )
 
     // Assemble canonical ordered link object list `(storeDir, key64)` once for link-skip
@@ -1133,7 +1694,7 @@ pub fun runToolchainUnits(
         }
     }
     let tempDir = String.from(temp.path())
-    let compileFlags = buildUnitCompileFlags(options.compile, triple)
+    let compileFlags = buildUnitCompileFlagsForOptions(options, options.compile, triple)
     var workers = options.jobs
     if workers == 0 {
         workers = 8
@@ -1490,7 +2051,7 @@ pub fun compilePackageUnitsToObjectCache(
     }
     let tempDir = String.from(temp.path())
 
-    let compileFlags = buildUnitCompileFlags(options.compile, triple)
+    let compileFlags = buildUnitCompileFlagsForOptions(options, options.compile, triple)
 
     if dirtyIndices.len() == 1 {
         let u = dirtyIndices.at(0)
@@ -1673,4 +2234,13 @@ example thinLtoLinkFlagsIncludeCacheAndReproducible {
         }
     }
     expect !winThin
+}
+
+example fastLinkerFlagResolution {
+    expect resolveFastLinkerArg("mold", "x86_64-unknown-linux-gnu", false).view() == "-fuse-ld=mold"
+    expect resolveFastLinkerArg("wild", "x86_64-unknown-linux-gnu", false).view() == "-fuse-ld=wild"
+    expect resolveFastLinkerArg("lld", "aarch64-apple-darwin", false).view() == "-fuse-ld=lld"
+    expect resolveFastLinkerArg("default", "aarch64-apple-darwin", false).view() == ""
+    expect resolveFastLinkerArg("default", "x86_64-unknown-linux-gnu", true).view() == "-fuse-ld=lld"
+    expect sanitizeDylibPkgName("my-pkg.v1").view() == "my_pkg_v1"
 }

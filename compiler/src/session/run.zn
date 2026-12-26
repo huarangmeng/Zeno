@@ -19,7 +19,7 @@ use zeno.driver.packageBuild.{
     canUseSeparatePackageObjects, collectUpstreamLinkSummary, injectUpstreamArtifactEffects,
     prepareUpstreamPackageArtifactsWithDigests,
 }
-use zeno.packageArtifactTypes.UpstreamLinkSummary
+use zeno.packageArtifactTypes.{UpstreamLinkSummary, UpstreamPackageGroup}
 use zeno.driver.queryEngine.{
     PendingAsyncCacheBuild, beginQuerySessionWithDigest, spawnAsyncCacheBuild,
 }
@@ -34,7 +34,8 @@ use zeno.backend.link.{executableOutputPath, resolveClangPath}
 use zeno.driver.compileConfig.usesThinLto
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable, defaultOutputPath,
-    ensureParentDirectory, formatPublicApi, readTextFile, reportDiagnostics, usageError,
+    ensureParentDirectory, formatPublicApi, readTextFile, reportDiagnostics,
+    reportDiagnosticsCaptured, usageError,
 }
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError}
 use zeno.hir.{
@@ -44,11 +45,13 @@ use zeno.hir.{
 use zeno.manifest.zeroSpan
 use zeno.mir.{MirPrelowerCache, emptyMirPrelowerCache}
 use zeno.driver.dependencyGraph.pathJoin
-use zeno.resolve.resolveEditorRequest
+use zeno.resolve.resolveEditorRequestWithCaches
 use zeno.resolve.fileSummary.{FileSummaryCache, emptyFileSummaryCache}
 use zeno.session.sourceStage.SourceStage
 use zeno.resolve.loader.prepareSingleFileManifest
-use zeno.resolve.moduleSummary.emptyStagedModuleSummaryJob
+use zeno.resolve.moduleSummary.{
+    ModuleSummaryCache, emptyModuleSummaryCache, emptyStagedModuleSummaryJob,
+}
 use zeno.resolve.types.cloneManifest
 use zeno.scheduler.BuildScheduler
 use zeno.sema.decls.stageModuleSummaryPublish
@@ -70,7 +73,22 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
     let layout = resolveCacheLayoutForOptions(options)
     var telemetry = emptyTelemetry(command, options.input.view())
     var memo = emptyFileSummaryCache()
-    let exitCode = runSourceCommandInner(command, options, layout, mut telemetry, Vec::<SourceOverlay>.withCapacity(0), false, mut memo)
+    var modMemo = emptyModuleSummaryCache()
+    var unusedOut = String.empty()
+    var unusedErr = String.empty()
+    let exitCode = runSourceCommandInner(
+        command,
+        options,
+        layout,
+        mut telemetry,
+        Vec::<SourceOverlay>.withCapacity(0),
+        false,
+        mut memo,
+        mut modMemo,
+        false,
+        mut unusedOut,
+        mut unusedErr,
+    )
     telemetry.totalNs = totalStart.elapsed().nanos
     telemetry.exitCode = exitCode
     telemetry.status = if exitCode == 0 { String.from("ok") } else { String.from("error") }
@@ -116,13 +134,123 @@ pub fun checkFixOverlays(options: CliOptions, move overlays: Vec<SourceOverlay>)
     let layout = resolveCacheLayoutForOptions(options)
     var telemetry = emptyTelemetry("check", options.input.view())
     var memo = emptyFileSummaryCache()
-    return runSourceCommandInner("check", options, layout, mut telemetry, move overlays, false, mut memo)
+    var modMemo = emptyModuleSummaryCache()
+    var unusedOut = String.empty()
+    var unusedErr = String.empty()
+    return runSourceCommandInner(
+        "check",
+        options,
+        layout,
+        mut telemetry,
+        move overlays,
+        false,
+        mut memo,
+        mut modMemo,
+        false,
+        mut unusedOut,
+        mut unusedErr,
+    )
 }
 
 pub fun editorCheck(options: CliOptions, move overlays: Vec<SourceOverlay>, mut memo: FileSummaryCache) -> I32 {
+    var modMemo = emptyModuleSummaryCache()
+    return editorCheckWithCaches(options, move overlays, mut memo, mut modMemo)
+}
+
+pub fun editorCheckWithCaches(
+    options: CliOptions,
+    move overlays: Vec<SourceOverlay>,
+    mut memo: FileSummaryCache,
+    mut modMemo: ModuleSummaryCache,
+) -> I32 {
     let layout = resolveCacheLayoutForOptions(options)
     var telemetry = emptyTelemetry("check", options.input.view())
-    return runSourceCommandInner("check", options, layout, mut telemetry, move overlays, true, mut memo)
+    var unusedOut = String.empty()
+    var unusedErr = String.empty()
+    return runSourceCommandInner(
+        "check",
+        options,
+        layout,
+        mut telemetry,
+        move overlays,
+        true,
+        mut memo,
+        mut modMemo,
+        false,
+        mut unusedOut,
+        mut unusedErr,
+    )
+}
+
+pub fun runResidentSourceCommand(
+    command: Text,
+    options: CliOptions,
+    move overlays: Vec<SourceOverlay>,
+    mut memo: FileSummaryCache,
+    mut modMemo: ModuleSummaryCache,
+    capture: Bool,
+    mut outStdout: String,
+    mut outStderr: String,
+) -> I32 {
+    if !options.hasInput {
+        var msg = String.withCapacity(command.len() + 24)
+        msg.push(command)
+        msg.push(" requires an input path")
+        if capture {
+            outStderr.push("error: ")
+            outStderr.push(msg.view())
+            outStderr.pushChar('\n')
+            return 2
+        }
+        return usageError(msg.view())
+    }
+    let totalStart = Instant.now()
+    let layout = resolveCacheLayoutForOptions(options)
+    var telemetry = emptyTelemetry(command, options.input.view())
+    let exitCode = runSourceCommandInner(
+        command,
+        options,
+        layout,
+        mut telemetry,
+        move overlays,
+        true,
+        mut memo,
+        mut modMemo,
+        capture,
+        mut outStdout,
+        mut outStderr,
+    )
+    telemetry.totalNs = totalStart.elapsed().nanos
+    telemetry.exitCode = exitCode
+    telemetry.status = if exitCode == 0 { String.from("ok") } else { String.from("error") }
+    persistScopedTelemetry(
+        layout.buildRoot.view(),
+        layout.queryRoot.view(),
+        command == "build",
+        options.statsJsonPath.view(),
+        telemetry,
+    )
+    if !capture {
+        emitTelemetryStderr(telemetry, options.stats, options.timings)
+    }
+    return exitCode
+}
+
+fun emitStdoutLine(text: Text, capture: Bool, mut outStdout: String) {
+    if capture {
+        outStdout.push(text)
+        outStdout.pushChar('\n')
+    } else {
+        println(text)
+    }
+}
+
+fun emitStdoutRaw(text: Text, capture: Bool, mut outStdout: String) {
+    if capture {
+        outStdout.push(text)
+    } else {
+        print(text)
+    }
 }
 
 fun runSourceCommandInner(
@@ -131,7 +259,8 @@ fun runSourceCommandInner(
     layout: CacheLayout,
     mut telemetry: CompileTelemetry,
     move overlays: Vec<SourceOverlay>,
-    resident: Bool, mut memo: FileSummaryCache,
+    resident: Bool, mut memo: FileSummaryCache, mut modMemo: ModuleSummaryCache,
+    capture: Bool, mut outStdout: String, mut outStderr: String,
 ) -> I32 {
     var projectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
     var projectFiles = FileTable.new()
@@ -144,7 +273,7 @@ fun runSourceCommandInner(
         None => {
             telemetry.manifestNs = manifestStart.elapsed().nanos
             elapsed(options, "manifest", manifestStart)
-            return reportDiagnostics(mut projectDiagnostics, projectFiles, options.format)
+            return reportDiagnosticsCaptured(mut projectDiagnostics, projectFiles, options.format, capture, mut outStdout, mut outStderr)
         }
     }
     request.overlays = move overlays
@@ -192,6 +321,9 @@ fun runSourceCommandInner(
                         cachedFiles,
                         mut projectDiagnostics,
                         mut telemetry,
+                        capture,
+                        mut outStdout,
+                        mut outStderr,
                     )
                 }
                 None => {}
@@ -254,7 +386,7 @@ fun runSourceCommandInner(
                     eprintln(msg.view())
                     eprintln("zeno reuse: verified check snapshot, files=0 rechecked=0")
                 }
-                return reportDiagnostics(mut projectDiagnostics, projectFiles, options.format)
+                return reportDiagnosticsCaptured(mut projectDiagnostics, projectFiles, options.format, capture, mut outStdout, mut outStderr)
             }
         }
     }
@@ -316,9 +448,9 @@ fun runSourceCommandInner(
                     explain(options, "zeno reuse: verified objects, rechecked=0 objects=0 links=1")
                 }
                 if options.format == DiagnosticFormat.Text {
-                    println(output.view())
+                    emitStdoutLine(output.view(), capture, mut outStdout)
                 }
-                return reportDiagnostics(mut projectDiagnostics, projectFiles, options.format)
+                return reportDiagnosticsCaptured(mut projectDiagnostics, projectFiles, options.format, capture, mut outStdout, mut outStderr)
             }
             if receipt.len() == 0 {
                 explain(options, "zeno rebuild: cache unavailable")
@@ -367,16 +499,16 @@ fun runSourceCommandInner(
     if !upstream.ok {
         appendDiagnostics(mut diagnostics, upstream.diagnostics)
         if upstream.diagnosticFiles.len() > 0 {
-            return reportDiagnostics(mut diagnostics, upstream.diagnosticFiles, options.format)
+            return reportDiagnosticsCaptured(mut diagnostics, upstream.diagnosticFiles, options.format, capture, mut outStdout, mut outStderr)
         }
-        return reportDiagnostics(mut diagnostics, projectFiles, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, projectFiles, options.format, capture, mut outStdout, mut outStderr)
     }
     if upstream.artifacts.len() > 0 {
         request.preloadedArtifacts = move upstream.artifacts
     }
     let upstreamActive = upstream.active && request.preloadedArtifacts.len() > 0
     let resolveStart = Instant.now()
-    var resolved = resolveEditorRequest(request, move stage, resident, mut memo)
+    var resolved = resolveEditorRequestWithCaches(request, move stage, resident, mut memo, mut modMemo)
     elapsed(options, "resolve", resolveStart)
     printTimingNanos(options, "load", resolved.loadNanos)
     printTimingNanos(options, "resolve-names", resolved.resolveNanos)
@@ -411,9 +543,9 @@ fun runSourceCommandInner(
         }
         if resolved.package.files.len() > 0 {
             let resolvedFiles = cloneFileTable(resolved.package.files)
-            return reportDiagnostics(mut diagnostics, resolvedFiles, options.format)
+            return reportDiagnosticsCaptured(mut diagnostics, resolvedFiles, options.format, capture, mut outStdout, mut outStderr)
         }
-        return reportDiagnostics(mut diagnostics, projectFiles, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, projectFiles, options.format, capture, mut outStdout, mut outStderr)
     }
     var package = move resolved.package
     telemetry.snapshotId = snapshotIdForInput(package, options)
@@ -563,7 +695,7 @@ fun runSourceCommandInner(
         }
         appendDiagnostics(mut diagnostics, state.diagnostics)
         if hasErrorDiagnostic(diagnostics) {
-            return reportDiagnostics(mut diagnostics, files, options.format)
+            return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
         }
         let unitCount = if releaseThinLtoMultiUnit {
             resolvedReleaseThinLtoUnitCount(options.jobs, ownedFnCount)
@@ -581,6 +713,7 @@ fun runSourceCommandInner(
             UpstreamLinkSummary {
                 objectStoreDirs: Vec::<String>.withCapacity(0),
                 objectKeys: Vec::<String>.withCapacity(0),
+                packageGroups: Vec::<UpstreamPackageGroup>.withCapacity(0),
                 definedSymbols: Vec::<String>.withCapacity(0),
                 definedDefIds: Vec::<String>.withCapacity(0),
                 definedInstIds: Vec::<String>.withCapacity(0),
@@ -675,9 +808,9 @@ fun runSourceCommandInner(
         if !ok {
             asyncCache.discard()
             if upstreamDiagFiles.len() > 0 {
-                return reportDiagnostics(mut diagnostics, upstreamDiagFiles, options.format)
+                return reportDiagnosticsCaptured(mut diagnostics, upstreamDiagFiles, options.format, capture, mut outStdout, mut outStderr)
             }
-            return reportDiagnostics(mut diagnostics, files, options.format)
+            return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
         }
         // Priority 1: Publish essential build receipt before committing auxiliary query/module indexes.
         if !isManifestOnly && receipt.len() == 64 {
@@ -712,9 +845,9 @@ fun runSourceCommandInner(
             telemetry.cachePublishNs += qWriteStart.elapsed().nanos
         }
         if options.format == DiagnosticFormat.Text {
-            println(output.view())
+            emitStdoutLine(output.view(), capture, mut outStdout)
         }
-        return reportDiagnostics(mut diagnostics, files, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
 
     let semaStart = Instant.now()
@@ -756,10 +889,10 @@ fun runSourceCommandInner(
     }
     appendDiagnostics(mut diagnostics, sema.diagnostics)
     if hasErrorDiagnostic(diagnostics) {
-        return reportDiagnostics(mut diagnostics, files, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
 
-    if command == "check-benchmark" { return reportDiagnostics(mut diagnostics, files, options.format) }
+    if command == "check-benchmark" { return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr) }
     if command == "check" {
         if sema.hasPublicApi && !isSingleSourceFile(options.input.view()) {
             let rootDir = projectRootDir(options)
@@ -792,10 +925,10 @@ fun runSourceCommandInner(
                 telemetry.cachePublishNs += snapPubStart.elapsed().nanos
             }
         }
-        return reportDiagnostics(mut diagnostics, files, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
     if command == "api" {
-        return runApiCommand(options, sema, files, mut diagnostics)
+        return runApiCommand(options, sema, files, mut diagnostics, capture, mut outStdout, mut outStderr)
     }
     if command == "test" {
         let testRootDir = if request.singleFile { String.empty() } else { projectRootDir(options) }
@@ -803,14 +936,14 @@ fun runSourceCommandInner(
         let _ = package.releaseSourceAndParseArenas()
         return runTestCommand(
             options, layout, package, move sema, move preloweredMir, testInputs, files,
-            mut diagnostics, mut telemetry,
+            mut diagnostics, mut telemetry, capture, mut outStdout, mut outStderr,
         )
     }
     if command == "build" {
         let _ = package.releaseSourceAndParseArenas()
         let status = runBuildCommand(
             options, package, move sema, move preloweredMir, files, mut diagnostics, output.view(),
-            receipt.view(), mut telemetry,
+            receipt.view(), mut telemetry, capture, mut outStdout, mut outStderr,
         )
         if status == 0 && receipt.len() == 64 {
             let publishStart = Instant.now()
@@ -840,7 +973,10 @@ fun runSourceCommandInner(
     return usageError(unknownMsg.view())
 }
 
-fun runApiCommand(options: CliOptions, sema: SemaResult, files: FileTable, mut diagnostics: Vec<Diagnostic>) -> I32 {
+fun runApiCommand(
+    options: CliOptions, sema: SemaResult, files: FileTable, mut diagnostics: Vec<Diagnostic>,
+    capture: Bool, mut outStdout: String, mut outStderr: String,
+) -> I32 {
     if !sema.hasPublicApi {
         diagnostics.push(makeError(
             .ApiMismatch,
@@ -849,7 +985,7 @@ fun runApiCommand(options: CliOptions, sema: SemaResult, files: FileTable, mut d
             "api",
             zeroSpan(0),
         ))
-        return reportDiagnostics(mut diagnostics, files, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
     let apiText = formatPublicApi(sema.publicApi)
     let rootDir = projectRootDir(options)
@@ -861,16 +997,16 @@ fun runApiCommand(options: CliOptions, sema: SemaResult, files: FileTable, mut d
                 if options.format == DiagnosticFormat.Text {
                     var line = String.from("updated ")
                     line.push(apiPath.view())
-                    println(line.view())
+                    emitStdoutLine(line.view(), capture, mut outStdout)
                 }
-                return reportDiagnostics(mut diagnostics, files, options.format)
+                return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
             }
             Err(_) => {
                 var message = String.from("cannot write public API summary '")
                 message.push(apiPath.view())
                 message.push("'")
                 diagnostics.push(makeError(.ApiMismatch, message.view(), "api", "io", zeroSpan(0)))
-                return reportDiagnostics(mut diagnostics, files, options.format)
+                return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
             }
         }
     }
@@ -881,15 +1017,15 @@ fun runApiCommand(options: CliOptions, sema: SemaResult, files: FileTable, mut d
             message.push(apiPath.view())
             message.push("' is missing; run 'zeno api --update'")
             diagnostics.push(makeError(.ApiMismatch, message.view(), "api", "api", zeroSpan(0)))
-            return reportDiagnostics(mut diagnostics, files, options.format)
+            return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
         }
         Err(_) => {
             reportUnreadableApi(apiPath.view(), mut diagnostics)
-            return reportDiagnostics(mut diagnostics, files, options.format)
+            return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
         }
     }
     compareApiSummary(apiPath.view(), apiText.view(), mut diagnostics)
-    return reportDiagnostics(mut diagnostics, files, options.format)
+    return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
 }
 
 fun compareApiSummary(path: Text, apiText: Text, mut diagnostics: Vec<Diagnostic>) {
@@ -917,6 +1053,7 @@ fun runBuildCommand(
     options: CliOptions, package: ResolvedPackage, move sema: SemaResult,
     move preloweredMir: MirPrelowerCache, files: FileTable,
     mut diagnostics: Vec<Diagnostic>, output: Text, receipt: Text, mut telemetry: CompileTelemetry,
+    capture: Bool, mut outStdout: String, mut outStderr: String,
 ) -> I32 {
     let outputPath = String.from(output)
     let ok = compileProduct(
@@ -924,12 +1061,12 @@ fun runBuildCommand(
         mut telemetry,
     )
     if !ok {
-        return reportDiagnostics(mut diagnostics, files, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
     if options.format == DiagnosticFormat.Text {
-        println(outputPath.view())
+        emitStdoutLine(outputPath.view(), capture, mut outStdout)
     }
-    return reportDiagnostics(mut diagnostics, files, options.format)
+    return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
 }
 
 pub fun parseUsizeDigits(text: Text) -> Option<USize> {
@@ -1032,6 +1169,7 @@ fun testMetadataPath(outputPath: Text) -> String {
 fun runTestHarness(
     move entries: Vec<TestCaseEntry>, outputPath: Text, packageName: Text, options: CliOptions,
     files: FileTable, mut diagnostics: Vec<Diagnostic>, mut telemetry: CompileTelemetry,
+    capture: Bool, mut outStdout: String, mut outStderr: String,
 ) -> I32 {
     let totalCount = entries.len()
     var statuses = Vec::<U8>.withCapacity(totalCount)
@@ -1161,7 +1299,7 @@ fun runTestHarness(
                     "toolchain",
                     zeroSpan(0),
                 ))
-                return reportDiagnostics(mut diagnostics, files, options.format)
+                return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
             }
         }
     }
@@ -1197,7 +1335,7 @@ fun runTestHarness(
         }
     }
     if options.format == DiagnosticFormat.Text {
-        print(renderTestReportText(report, options.input.view()).view())
+        emitStdoutRaw(renderTestReportText(report, options.input.view()).view(), capture, mut outStdout)
     }
     for i in 0..report.entries.len() {
         if report.statuses.at(i) != testStatusFailed {
@@ -1218,7 +1356,7 @@ fun runTestHarness(
         }
         diagnostics.push(move diag)
     }
-    return reportDiagnostics(mut diagnostics, files, options.format)
+    return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
 }
 
 fun writeTestMetadataIfPossible(outputPath: Text, entries: Vec<TestCaseEntry>) {
@@ -1235,9 +1373,10 @@ fun runTestCommand(
     options: CliOptions, layout: CacheLayout, package: ResolvedPackage, move sema: SemaResult,
     move preloweredMir: MirPrelowerCache, testInputs: Vec<String>, files: FileTable,
     mut diagnostics: Vec<Diagnostic>, mut telemetry: CompileTelemetry,
+    capture: Bool, mut outStdout: String, mut outStderr: String,
 ) -> I32 {
     if hasErrorDiagnostic(diagnostics) {
-        return reportDiagnostics(mut diagnostics, files, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
     let packageNameCopy = String.from(sema.module.packageName.view())
     let entries = collectTestCaseEntries(
@@ -1252,13 +1391,13 @@ fun runTestCommand(
         message.push(options.testFilter.view())
         message.push("'")
         diagnostics.push(makeError(.ContractViolation, message.view(), "test", "example", zeroSpan(0)))
-        return reportDiagnostics(mut diagnostics, files, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
     if options.testList {
         for i in 0..entries.len() {
-            println(entries.at(i).name.view())
+            emitStdoutLine(entries.at(i).name.view(), capture, mut outStdout)
         }
-        return reportDiagnostics(mut diagnostics, files, options.format)
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
     var testManifest = cloneManifest(package.rootManifest)
     testManifest.target.profile = .Hosted
@@ -1288,7 +1427,7 @@ fun runTestCommand(
             probe.token.view(), mut telemetry,
         )
         if !ok {
-            return reportDiagnostics(mut diagnostics, files, options.format)
+            return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
         }
         if layout.buildRoot.len() > 0 && probe.token.len() == 64 {
             telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
@@ -1316,5 +1455,8 @@ fun runTestCommand(
         files,
         mut diagnostics,
         mut telemetry,
+        capture,
+        mut outStdout,
+        mut outStderr,
     )
 }
